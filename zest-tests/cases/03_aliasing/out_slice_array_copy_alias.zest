@@ -1,0 +1,20 @@
+// EXPECT-ERROR: zest.alias.mut_shared
+// PASS: 2
+// REF: neon-review-pass5-p3/finding-5
+// DESC: Copying an array of OutSlice by value and indexing o2[0].written() must track backing slice mut_shared.
+
+const std = @import("std");
+
+pub fn main() void {
+    var buf1 = [_]u8{ 0, 0, 0, 0 };
+    var buf2 = [_]u8{ 0, 0, 0, 0 };
+    var outs = [2]std.zest.OutSlice(u8){
+        std.zest.OutSlice(u8).init(&buf1),
+        std.zest.OutSlice(u8).init(&buf2),
+    };
+    outs[0].append(1) catch {};
+    const o2 = outs;
+    const w = o2[0].written();
+    buf1[0] = 1;
+    std.mem.doNotOptimizeAway(w);
+}

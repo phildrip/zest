@@ -1,0 +1,28 @@
+// EXPECT-ERROR: zest.race.shared_mut
+// PASS: 4
+// REF: neon-review-pass5-p4/finding-1
+// DESC: 2D array literal of slices must preserve outer and inner indices across load and array_elem_val.
+
+const std = @import("std");
+
+fn worker(s: []u8) void {
+    s[0] +%= 1;
+}
+
+pub fn main() void {
+    var buf1 = [_]u8{ 1, 2 };
+    var buf2 = [_]u8{ 3, 4 };
+    var buf3 = [_]u8{ 5, 6 };
+    var buf4 = [_]u8{ 7, 8 };
+    var mat: [2][2][]u8 = .{
+        .{ &buf1, &buf2 },
+        .{ &buf3, &buf4 },
+    };
+    std.mem.doNotOptimizeAway(&mat);
+    const m = mat;
+    const t1 = std.Thread.spawn(.{}, worker, .{m[0][1]}) catch return;
+    errdefer t1.join();
+    const t2 = std.Thread.spawn(.{}, worker, .{&buf2}) catch return;
+    t1.join();
+    t2.join();
+}

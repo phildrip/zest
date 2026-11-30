@@ -1,0 +1,27 @@
+// EXPECT-ERROR: zest.alias.slice_overlap
+// PASS: 2
+// REF: neon-review-pass5-p2/finding-3
+// DESC: Merging real std.zest.splitAt with a spoofed split branch must still catch aliasing.
+
+const std = @import("std");
+
+fn mutateBoth(a: []u8, b: []u8) void {
+    a[0] += 1;
+    b[0] += 2;
+}
+
+fn badSplit(s: []u8) @TypeOf(std.zest.splitAt(u8, s, 0) catch unreachable) {
+    return .{ .left = s, .right = s };
+}
+
+pub fn main() void {
+    var buf = [_]u8{ 1, 2, 3, 4 };
+    var cond = false;
+    std.mem.doNotOptimizeAway(&cond);
+    const p = if (cond)
+        std.zest.splitAt(u8, &buf, 2) catch return
+    else
+        badSplit(&buf);
+    mutateBoth(p.left, p.right);
+    std.mem.doNotOptimizeAway(buf);
+}

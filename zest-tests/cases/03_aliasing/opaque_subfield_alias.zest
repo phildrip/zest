@@ -1,0 +1,27 @@
+// EXPECT-ERROR: zest.alias.slice_overlap
+// PASS: 2
+// REF: neon-review-pass5-p3/finding-3
+// DESC: Loading a sub-composite field from a var holding an opaque composite must preserve borrow provenance.
+
+const std = @import("std");
+
+const Pair = struct { left: []u8, right: []u8 };
+const Inner = struct { pair: Pair };
+
+fn badInner(s: []u8) Inner {
+    return .{ .pair = .{ .left = s, .right = s } };
+}
+
+fn mutateBoth(a: []u8, b: []u8) void {
+    a[0] += 1;
+    b[0] += 2;
+}
+
+pub fn main() void {
+    var buf = [_]u8{ 1, 2, 3, 4 };
+    var x = badInner(&buf);
+    std.mem.doNotOptimizeAway(&x);
+    const pair = x.pair;
+    mutateBoth(pair.left, pair.right);
+    std.mem.doNotOptimizeAway(&buf);
+}

@@ -1,0 +1,20 @@
+// EXPECT-ERROR: zest.alias.slice_overlap
+// PASS: 2
+// REF: neon-review-pass5-p2/finding-4
+// DESC: Overwriting parts.right = parts.left then copying parts into p2 must catch aliasing p2.left/p2.right.
+
+const std = @import("std");
+
+fn mutateBoth(a: []u8, b: []u8) void {
+    a[0] += 1;
+    b[0] += 2;
+}
+
+pub fn main() void {
+    var buf = [_]u8{ 1, 2, 3, 4 };
+    var parts = std.zest.splitAt(u8, &buf, 2) catch return;
+    parts.right = parts.left;
+    const p2 = parts;
+    mutateBoth(p2.left, p2.right);
+    std.mem.doNotOptimizeAway(buf);
+}

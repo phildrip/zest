@@ -1,0 +1,23 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: std.zest.OutSlice replaces undefined buffers with a tracked initialized-prefix writer.
+
+const std = @import("std");
+
+pub fn main() void {
+    var backing: [32]u8 = @splat(0);
+    var out = std.zest.OutSlice(u8).init(&backing);
+    out.append('h') catch return;
+    out.appendSlice("ello") catch return;
+    if (out.remaining() != 27) @panic("remaining");
+    const msg = out.written();
+    if (!std.mem.eql(u8, msg, "hello")) @panic("written");
+
+    const mut_msg = out.writtenMut();
+    mut_msg[0] = 'H';
+    if (!std.mem.eql(u8, out.written(), "Hello")) @panic("mut");
+
+    out.reset();
+    if (out.written().len != 0) @panic("reset");
+    std.mem.doNotOptimizeAway(backing);
+}

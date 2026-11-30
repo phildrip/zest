@@ -1,0 +1,30 @@
+// EXPECT-ERROR: zest.race.shared_mut
+// PASS: 4
+// REF: neon-review-pass5-p3/finding-4
+// DESC: Nested struct literal wrapping std.zest.splitAt must preserve exact field paths for thread race checks.
+
+const std = @import("std");
+
+fn worker(s: []u8) void {
+    s[0] +%= 1;
+}
+
+pub fn main() void {
+    const Split = @TypeOf(std.zest.splitAt(u8, @as([]u8, &.{}), 0) catch unreachable);
+    const Inner = struct { tag: u32, p: Split };
+    const Outer = struct { inner: Inner };
+
+    var buf = [_]u8{ 1, 2, 3, 4 };
+    var outer: Outer = .{
+        .inner = .{
+            .tag = 0,
+            .p = std.zest.splitAt(u8, &buf, 2) catch return,
+        },
+    };
+    std.mem.doNotOptimizeAway(&outer);
+    const t1 = std.Thread.spawn(.{}, worker, .{outer.inner.p.left}) catch return;
+    errdefer t1.join();
+    const t2 = std.Thread.spawn(.{}, worker, .{buf[0..1]}) catch return;
+    t1.join();
+    t2.join();
+}

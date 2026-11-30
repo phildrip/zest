@@ -1,0 +1,16 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: Storing std.zest.splitAt result in a var and accessing parts.left and parts.right sequentially is safe.
+
+const std = @import("std");
+
+pub fn main() void {
+    var buf = [_]u8{ 1, 2, 3, 4, 5, 6 };
+    var parts = std.zest.splitAt(u8, &buf, 3) catch return;
+    std.mem.doNotOptimizeAway(&parts);
+    const l = parts.left;
+    const r = parts.right;
+    l[0] += 1;
+    r[0] += 2;
+    std.mem.doNotOptimizeAway(buf);
+}

@@ -1,0 +1,24 @@
+// EXPECT-ERROR: zest.alias.slice_overlap
+// PASS: 2
+// REF: neon-review-pass5/finding-7
+// DESC: A user struct named zest with a fake splitAt must not bypass slice aliasing checks.
+
+const std = @import("std");
+
+const zest = struct {
+    pub fn splitAt(comptime T: type, s: []T, _: usize) !struct { left: []T, right: []T } {
+        return .{ .left = s, .right = s };
+    }
+};
+
+fn mutateBoth(a: []u8, b: []u8) void {
+    a[0] += 1;
+    b[0] += 2;
+}
+
+pub fn main() void {
+    var buf = [_]u8{ 1, 2, 3, 4 };
+    const p = zest.splitAt(u8, &buf, 2) catch return;
+    mutateBoth(p.left, p.right);
+    std.mem.doNotOptimizeAway(buf);
+}

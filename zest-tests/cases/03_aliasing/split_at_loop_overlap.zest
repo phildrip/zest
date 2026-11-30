@@ -1,0 +1,25 @@
+// EXPECT-ERROR: zest.alias.slice_overlap
+// PASS: 2
+// REF: neon-review-pass5/finding-1
+// DESC: Slices from two different loop iterations of std.zest.splitAt with different midpoints can overlap.
+
+const std = @import("std");
+
+fn mutateBoth(a: []u8, b: []u8) void {
+    a[0] += 1;
+    b[0] += 2;
+}
+
+pub fn main() void {
+    var buf = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    var s0: []u8 = buf[0..0];
+    var s1: []u8 = buf[0..0];
+    var i: usize = 0;
+    while (i < 2) : (i += 1) {
+        const mid: usize = if (i == 0) 2 else 6;
+        const p = std.zest.splitAt(u8, &buf, mid) catch return;
+        if (i == 0) s0 = p.right else s1 = p.left;
+    }
+    mutateBoth(s0, s1);
+    std.mem.doNotOptimizeAway(buf);
+}

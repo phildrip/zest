@@ -1,0 +1,30 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: std.zest.Pool generational handle insert, get, getMut, remove, and ABA-safe stale lookup.
+
+const std = @import("std");
+
+const Node = struct { value: u32, next_idx: u32 };
+
+pub fn main() void {
+    var pool = std.zest.Pool(Node, 16).init();
+    const h1 = pool.insert(.{ .value = 10, .next_idx = 0 }) catch return;
+    const h2 = pool.insert(.{ .value = 20, .next_idx = 1 }) catch return;
+    if (pool.len() != 2) @panic("len");
+
+    if (pool.getMut(h1)) |n1| {
+        n1.value += 5;
+    } else @panic("getMut");
+
+    if (pool.get(h1)) |n1| {
+        if (n1.value != 15) @panic("value");
+    } else @panic("get");
+
+    if (!pool.remove(h1)) @panic("remove");
+    if (pool.get(h1) != null) @panic("stale handle");
+
+    const h3 = pool.insert(.{ .value = 99, .next_idx = 2 }) catch return;
+    if (pool.get(h1) != null) @panic("ABA collision");
+    if (pool.get(h3).?.value != 99) @panic("reinsert");
+    std.mem.doNotOptimizeAway(pool.get(h2).?.value);
+}

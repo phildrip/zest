@@ -1,0 +1,18 @@
+// EXPECT-ERROR: zest.alias.slice_overlap
+// PASS: 2
+// REF: neon-review-pass5-p2/finding-5
+// DESC: Wrapping OutSlice in a struct field must preserve backing slice borrow/alias tracking.
+
+const std = @import("std");
+
+fn mutateBoth(a: []u8, b: []u8) void {
+    a[0] += 1;
+    b[0] += 2;
+}
+
+pub fn main() void {
+    var buf = [_]u8{ 0, 0, 0, 0 };
+    var s = .{ .out = std.zest.OutSlice(u8).init(&buf) };
+    mutateBoth(s.out.writtenMut(), &buf);
+    std.mem.doNotOptimizeAway(s);
+}

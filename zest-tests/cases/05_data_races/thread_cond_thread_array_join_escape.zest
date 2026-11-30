@@ -1,0 +1,24 @@
+// EXPECT-ERROR: zest.race.stack_escape
+// PASS: 4
+// REF: neon-review-pass5-p5/finding-1
+// DESC: Merging conditional ?std.Thread arrays must not overwrite chunk 0 handles and let t0 escape stack.
+
+const std = @import("std");
+
+fn worker(p: *u64) void {
+    p.* += 1;
+}
+
+fn bad(cond: bool) !void {
+    var local: u64 = 0;
+    const t0 = try std.Thread.spawn(.{}, worker, .{&local});
+    var arr: [2]?std.Thread = if (cond) .{ t0, null } else .{ null, t0 };
+    std.mem.doNotOptimizeAway(&arr);
+    if (arr[1]) |th| th.join();
+}
+
+pub fn main() void {
+    var c: bool = true;
+    std.mem.doNotOptimizeAway(&c);
+    bad(c) catch return;
+}

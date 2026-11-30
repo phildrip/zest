@@ -1,0 +1,30 @@
+// EXPECT-ERROR: zest.alias.slice_overlap
+// PASS: 2
+// REF: neon-review-pass5-p3/finding-2
+// DESC: Wrapping a conditional splitAt/badSplit merge in a struct field must preserve opaque field places.
+
+const std = @import("std");
+
+fn mutateBoth(a: []u8, b: []u8) void {
+    a[0] += 1;
+    b[0] += 2;
+}
+
+fn badSplit(s: []u8) @TypeOf(std.zest.splitAt(u8, s, 0) catch unreachable) {
+    return .{ .left = s, .right = s };
+}
+
+pub fn main() void {
+    var buf = [_]u8{ 1, 2, 3, 4 };
+    var cond = false;
+    std.mem.doNotOptimizeAway(&cond);
+    const Wrapper = struct { p: @TypeOf(std.zest.splitAt(u8, &buf, 2) catch unreachable) };
+    var w: Wrapper = .{
+        .p = if (cond)
+            std.zest.splitAt(u8, &buf, 2) catch return
+        else
+            badSplit(&buf),
+    };
+    mutateBoth(w.p.left, w.p.right);
+    std.mem.doNotOptimizeAway(&w);
+}

@@ -1,0 +1,22 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: Loading an 8-level nested struct holding a slice must not panic in ZestEscapeAlias.
+
+const std = @import("std");
+
+const L8 = struct { s: []u8 };
+const L7 = struct { f: L8 };
+const L6 = struct { f: L7 };
+const L5 = struct { f: L6 };
+const L4 = struct { f: L5 };
+const L3 = struct { f: L4 };
+const L2 = struct { f: L3 };
+const L1 = struct { f: L2 };
+
+pub fn main() void {
+    var buf = [_]u8{ 1, 2, 3, 4 };
+    var x: L1 = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .s = &buf } } } } } } } };
+    std.mem.doNotOptimizeAway(&x);
+    const y = x;
+    std.mem.doNotOptimizeAway(y.f.f.f.f.f.f.f.s[0]);
+}

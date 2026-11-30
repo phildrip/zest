@@ -1,0 +1,18 @@
+// EXPECT-ERROR: zest.escape.local_slice
+// PASS: 2
+// REF: neon-review-pass5/finding-6a
+// DESC: Returning out.written() backed by a local stack array escapes local memory.
+
+const std = @import("std");
+
+fn bad() []const u8 {
+    var backing: [16]u8 = @splat(0);
+    var out = std.zest.OutSlice(u8).init(&backing);
+    out.append('a') catch {};
+    return out.written();
+}
+
+pub fn main() void {
+    const s = bad();
+    std.mem.doNotOptimizeAway(s);
+}

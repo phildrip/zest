@@ -1,0 +1,25 @@
+// EXPECT-ERROR: zest.race.shared_mut
+// PASS: 4
+// REF: neon-review-pass5-p5/finding-3
+// DESC: Storing @splat(&x) into [2]*u64 and passing arr[1] to two threads must detect shared_mut.
+
+const std = @import("std");
+
+fn worker(p: *u64) void {
+    p.* += 1;
+}
+
+fn bad() !void {
+    var x: u64 = 0;
+    var arr: [2]*u64 = @splat(&x);
+    std.mem.doNotOptimizeAway(&arr);
+    const t1 = try std.Thread.spawn(.{}, worker, .{arr[1]});
+    errdefer t1.join();
+    const t2 = try std.Thread.spawn(.{}, worker, .{arr[0]});
+    t1.join();
+    t2.join();
+}
+
+pub fn main() void {
+    bad() catch return;
+}

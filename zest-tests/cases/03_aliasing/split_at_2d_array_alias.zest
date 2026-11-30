@@ -1,0 +1,18 @@
+// EXPECT-ERROR: zest.alias.slice_overlap
+// PASS: 2
+// REF: neon-review-pass5/finding-2
+// DESC: splitAt on a 2D array row &mat[0] must not invert slice_range and allow aliasing parts.right twice.
+
+const std = @import("std");
+
+fn mutateBoth(a: []u8, b: []u8) void {
+    a[0] += 1;
+    b[0] += 2;
+}
+
+pub fn main() void {
+    var mat: [4][8]u8 = @splat(@splat(0));
+    const parts = std.zest.splitAt(u8, &mat[0], 4) catch return;
+    mutateBoth(parts.right, parts.right);
+    std.mem.doNotOptimizeAway(mat);
+}

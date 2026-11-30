@@ -1,0 +1,19 @@
+// EXPECT-ERROR: zest.escape.local_ref
+// PASS: 2
+// REF: neon-review-pass5/finding-6b
+// DESC: Returning pool.getMut(h) from a local Pool escapes local stack memory.
+
+const std = @import("std");
+
+const Node = struct { value: u32 };
+
+fn bad() ?*Node {
+    var pool = std.zest.Pool(Node, 4).init();
+    const h = pool.insert(.{ .value = 1 }) catch return null;
+    return pool.getMut(h);
+}
+
+pub fn main() void {
+    const p = bad();
+    std.mem.doNotOptimizeAway(p);
+}

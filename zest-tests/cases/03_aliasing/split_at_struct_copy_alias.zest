@@ -1,0 +1,20 @@
+// EXPECT-ERROR: zest.alias.slice_overlap
+// PASS: 2
+// REF: neon-review-pass5/finding-4
+// DESC: Copying a SplitPair from a var must preserve provenance and catch aliasing p2.left with p2.left.
+
+const std = @import("std");
+
+fn mutateBoth(a: []u8, b: []u8) void {
+    a[0] += 1;
+    b[0] += 2;
+}
+
+pub fn main() void {
+    var buf = [_]u8{ 1, 2, 3, 4, 5, 6 };
+    var parts = std.zest.splitAt(u8, &buf, 3) catch return;
+    std.mem.doNotOptimizeAway(&parts);
+    const p2 = parts;
+    mutateBoth(p2.left, p2.left);
+    std.mem.doNotOptimizeAway(buf);
+}

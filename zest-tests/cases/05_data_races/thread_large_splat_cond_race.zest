@@ -1,0 +1,27 @@
+// EXPECT-ERROR: zest.race.shared_mut
+// PASS: 4
+// REF: neon-review-pass5-p6/finding-2
+// DESC: Large @splat (>64) merged across conditional branches must preserve borrows for arbitrary elements.
+
+const std = @import("std");
+
+fn worker(p: *u64) void {
+    p.* += 1;
+}
+
+fn bad(cond: bool) !void {
+    var x: u64 = 0;
+    var y: u64 = 0;
+    const arr: [100]*u64 = if (cond) @splat(&x) else @splat(&y);
+    const t1 = try std.Thread.spawn(.{}, worker, .{arr[50]});
+    errdefer t1.join();
+    const t2 = try std.Thread.spawn(.{}, worker, .{&x});
+    t1.join();
+    t2.join();
+}
+
+pub fn main() void {
+    var c: bool = true;
+    std.mem.doNotOptimizeAway(&c);
+    bad(c) catch return;
+}

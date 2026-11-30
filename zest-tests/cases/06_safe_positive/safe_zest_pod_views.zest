@@ -1,0 +1,32 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: std.zest.pod provides bounds-checked, alignment-safe byte views without @ptrCast.
+
+const std = @import("std");
+
+const Header = extern struct {
+    magic: u32,
+    flags: u16,
+    version: u8,
+    reserved: u8,
+};
+
+pub fn main() void {
+    comptime {
+        if (!std.zest.pod.isPod(u32)) @compileError("u32 should be POD");
+        if (!std.zest.pod.isPod(Header)) @compileError("Header should be POD");
+        if (std.zest.pod.isPod(*u8)) @compileError("*u8 must not be POD");
+        if (std.zest.pod.isPod([]const u8)) @compileError("[]const u8 must not be POD");
+    }
+
+    var buf: [16]u8 = @splat(0);
+    std.zest.pod.writeInt(u32, &buf, 0, 0x12345678, .little) catch return;
+    const v = std.zest.pod.readInt(u32, &buf, 0, .little) catch return;
+    if (v != 0x12345678) @panic("readInt");
+
+    const hdr = Header{ .magic = 0x5a455354, .flags = 7, .version = 1, .reserved = 0 };
+    std.zest.pod.writeStruct(Header, &buf, 4, hdr) catch return;
+    const decoded = std.zest.pod.readStruct(Header, &buf, 4) catch return;
+    if (decoded.magic != hdr.magic or decoded.flags != 7) @panic("readStruct");
+    std.mem.doNotOptimizeAway(decoded);
+}

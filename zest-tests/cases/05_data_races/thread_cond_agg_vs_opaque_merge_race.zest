@@ -1,0 +1,35 @@
+// EXPECT-ERROR: zest.race.shared_mut
+// PASS: 4
+// REF: neon-review-pass5-p4/finding-2
+// DESC: Merging an opaque-call branch and an aggregate_init branch before storing must keep both branches' borrows.
+
+const std = @import("std");
+
+const Wrap = struct { p: []u8 };
+
+fn makeWrap(s: []u8) Wrap {
+    return .{ .p = s };
+}
+
+fn worker(s: []u8) void {
+    s[0] +%= 1;
+}
+
+fn bad() !void {
+    var buf1 = [_]u8{ 1, 2 };
+    var buf2 = [_]u8{ 3, 4 };
+    var cond = true;
+    std.mem.doNotOptimizeAway(&cond);
+    const w = if (cond) makeWrap(&buf1) else Wrap{ .p = &buf2 };
+    var dest = w;
+    std.mem.doNotOptimizeAway(&dest);
+    const t1 = try std.Thread.spawn(.{}, worker, .{dest.p});
+    errdefer t1.join();
+    const t2 = try std.Thread.spawn(.{}, worker, .{&buf1});
+    t1.join();
+    t2.join();
+}
+
+pub fn main() void {
+    bad() catch return;
+}

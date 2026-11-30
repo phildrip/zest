@@ -1,0 +1,16 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: Accessing a struct field on splitAt.left while mutating splitAt.right is disjoint and safe.
+
+const std = @import("std");
+
+const Item = struct { x: u32, y: u32 };
+
+pub fn main() void {
+    var items: [8]Item = @splat(.{ .x = 0, .y = 0 });
+    const p = std.zest.splitAt(Item, &items, 4) catch return;
+    const px = &p.left[0].x;
+    p.right[0].y = 1;
+    px.* = 2;
+    std.mem.doNotOptimizeAway(items);
+}

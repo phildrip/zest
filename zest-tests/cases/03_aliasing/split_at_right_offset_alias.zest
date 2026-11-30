@@ -1,0 +1,20 @@
+// EXPECT-ERROR: zest.alias.slice_overlap
+// PASS: 2
+// REF: neon-review-pass5-p2/finding-1
+// DESC: Indexing p.right[0] after runtime-mid splitAt must still conflict with &buf[1].
+
+const std = @import("std");
+
+fn mutateBoth(a: *u8, b: *u8) void {
+    a.* += 1;
+    b.* += 2;
+}
+
+pub fn main() void {
+    var buf = [_]u8{ 1, 2, 3, 4, 5, 6 };
+    var m: usize = 1;
+    std.mem.doNotOptimizeAway(&m);
+    const p = std.zest.splitAt(u8, &buf, m) catch return;
+    mutateBoth(&p.right[0], &buf[1]);
+    std.mem.doNotOptimizeAway(buf);
+}
