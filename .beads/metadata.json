@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "zest",
+  "project_id": "9207e0c0-ef87-42aa-936e-436044cb30db"
+}
