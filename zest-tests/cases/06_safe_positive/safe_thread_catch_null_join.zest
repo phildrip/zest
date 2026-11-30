@@ -1,0 +1,23 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: Handling Thread.spawn failure with catch null and joining inside if (t1) is safe.
+
+const std = @import("std");
+
+fn inc(p: *u64) void {
+    p.* += 1;
+}
+
+fn work() !u64 {
+    var x: u64 = 0;
+    const t1 = std.Thread.spawn(.{}, inc, .{&x}) catch null;
+    if (t1) |th| th.join();
+    const t2 = try std.Thread.spawn(.{}, inc, .{&x});
+    t2.join();
+    return x;
+}
+
+pub fn main() void {
+    const v = work() catch return;
+    std.mem.doNotOptimizeAway(v);
+}

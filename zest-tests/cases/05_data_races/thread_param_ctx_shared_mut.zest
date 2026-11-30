@@ -1,0 +1,25 @@
+// EXPECT-ERROR: zest.race.shared_mut
+// PASS: 4
+// REF: neon-review-pass4-p2/finding-5
+// DESC: Sharing a param *Ctx across two threads taking *const Ctx mutating c.p.* is a data race.
+
+const std = @import("std");
+
+const Ctx = struct { p: *u64 };
+
+fn worker(c: *const Ctx) void {
+    c.p.* += 1;
+}
+
+fn bad(ctx: *Ctx) !void {
+    const t1 = try std.Thread.spawn(.{}, worker, .{ctx});
+    const t2 = try std.Thread.spawn(.{}, worker, .{ctx});
+    t1.join();
+    t2.join();
+}
+
+pub fn main() void {
+    var x: u64 = 0;
+    var ctx = Ctx{ .p = &x };
+    bad(&ctx) catch return;
+}

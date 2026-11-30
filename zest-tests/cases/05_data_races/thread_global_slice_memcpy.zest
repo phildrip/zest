@@ -1,0 +1,23 @@
+// EXPECT-ERROR: zest.race.global_mut
+// PASS: 4
+// REF: neon-review-pass4/finding-7a
+// DESC: Mutating a global slice via @memcpy inside a spawned worker is an unsynchronized global race.
+
+const std = @import("std");
+
+var g_buf: [16]u8 = @splat(0);
+var g_slice: []u8 = &g_buf;
+
+fn workerMemcpy() void {
+    const src: [16]u8 = @splat(1);
+    @memcpy(g_slice, &src);
+}
+
+fn bad() !void {
+    const t = try std.Thread.spawn(.{}, workerMemcpy, .{});
+    t.join();
+}
+
+pub fn main() void {
+    bad() catch return;
+}

@@ -1,0 +1,23 @@
+// EXPECT-ERROR: zest.race.stack_escape
+// PASS: 4
+// REF: neon-review-pass4-p2/finding-6
+// DESC: Conditionally wrapping an active thread in ?std.Thread and joining only when non-null leaves it running on null branch.
+
+const std = @import("std");
+
+fn worker(p: *u64) void {
+    p.* += 1;
+}
+
+fn bad(cond: bool) !void {
+    var local: u64 = 0;
+    const t1 = try std.Thread.spawn(.{}, worker, .{&local});
+    const opt: ?std.Thread = if (cond) t1 else null;
+    if (opt) |th| th.join();
+}
+
+pub fn main() void {
+    var c: bool = false;
+    std.mem.doNotOptimizeAway(&c);
+    bad(c) catch return;
+}

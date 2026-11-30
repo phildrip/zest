@@ -1,0 +1,25 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: Two joined threads reading a variable via *const u64 parameters are race-free.
+
+const std = @import("std");
+
+fn reader(p: *const u64) void {
+    std.mem.doNotOptimizeAway(p.*);
+}
+
+fn work() !u64 {
+    var x: u64 = 10;
+    x += 32;
+    const t1 = try std.Thread.spawn(.{}, reader, .{&x});
+    errdefer t1.join();
+    const t2 = try std.Thread.spawn(.{}, reader, .{&x});
+    t1.join();
+    t2.join();
+    return x;
+}
+
+pub fn main() void {
+    const v = work() catch return;
+    std.mem.doNotOptimizeAway(v);
+}

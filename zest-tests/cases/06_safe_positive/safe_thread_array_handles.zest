@@ -1,0 +1,26 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: Storing two thread handles in [2]?std.Thread and joining both is safe.
+
+const std = @import("std");
+
+fn inc(p: *u64) void {
+    p.* += 1;
+}
+
+fn work() !u64 {
+    var x: u64 = 0;
+    var y: u64 = 0;
+    var threads: [2]?std.Thread = .{ null, null };
+    threads[0] = try std.Thread.spawn(.{}, inc, .{&x});
+    errdefer threads[0].?.join();
+    threads[1] = try std.Thread.spawn(.{}, inc, .{&y});
+    threads[0].?.join();
+    threads[1].?.join();
+    return x + y;
+}
+
+pub fn main() void {
+    const v = work() catch return;
+    std.mem.doNotOptimizeAway(v);
+}

@@ -1,0 +1,23 @@
+// EXPECT-ERROR: zest.race.stack_escape
+// PASS: 4
+// REF: neon-review-pass4/finding-4
+// DESC: Missing errdefer t1.join() before a second try spawn lets t1 outlive local on error.
+
+const std = @import("std");
+
+fn worker(p: *u64) void {
+    p.* += 1;
+}
+
+fn bad() !void {
+    var local: u64 = 0;
+    var other: u64 = 0;
+    const t1 = try std.Thread.spawn(.{}, worker, .{&local});
+    const t2 = try std.Thread.spawn(.{}, worker, .{&other});
+    t1.join();
+    t2.join();
+}
+
+pub fn main() void {
+    bad() catch return;
+}

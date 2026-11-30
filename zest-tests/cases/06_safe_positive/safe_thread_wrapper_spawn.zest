@@ -1,0 +1,25 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: Wrapper function returning !std.Thread with a mutable arg must not self-conflict.
+
+const std = @import("std");
+
+fn worker(p: *u64) void {
+    p.* += 1;
+}
+
+fn spawnHelper(p: *u64) !std.Thread {
+    return try std.Thread.spawn(.{}, worker, .{p});
+}
+
+fn work() !u64 {
+    var x: u64 = 0;
+    const t = try spawnHelper(&x);
+    t.join();
+    return x;
+}
+
+pub fn main() void {
+    const v = work() catch return;
+    std.mem.doNotOptimizeAway(v);
+}

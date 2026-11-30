@@ -1,0 +1,23 @@
+// EXPECT-ERROR: zest.race.shared_mut
+// PASS: 4
+// REF: neon-review-pass4/finding-8
+// DESC: Calling std inline fn (std.mem.readInt) on buffer while worker mutates it is a data race.
+
+const std = @import("std");
+
+fn fill(s: []u8, val: u8) void {
+    for (s) |*b| b.* = val;
+}
+
+fn bad() !u64 {
+    var buf: [8]u8 = @splat(0);
+    const t = try std.Thread.spawn(.{}, fill, .{ buf[0..8], 1 });
+    const v = std.mem.readInt(u64, &buf, .little);
+    t.join();
+    return v;
+}
+
+pub fn main() void {
+    const v = bad() catch return;
+    std.mem.doNotOptimizeAway(v);
+}

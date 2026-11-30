@@ -1,0 +1,22 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: Worker calling a pre-resolved anytype helper must not crash the compiler.
+
+const std = @import("std");
+
+fn touch(p: anytype) void {
+    _ = p;
+}
+
+fn worker(c: *std.atomic.Value(u64)) void {
+    const local: u64 = 1;
+    touch(&local);
+    _ = c.fetchAdd(1, .monotonic);
+}
+
+pub fn main() void {
+    var counter = std.atomic.Value(u64).init(0);
+    touch(&counter);
+    const t = std.Thread.spawn(.{}, worker, .{&counter}) catch return;
+    t.join();
+}

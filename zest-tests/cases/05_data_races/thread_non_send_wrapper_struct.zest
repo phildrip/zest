@@ -1,0 +1,24 @@
+// EXPECT-ERROR: zest.race.non_send
+// PASS: 4
+// REF: neon-review-pass4/finding-10
+// DESC: Sharing a wrapper struct containing ArenaAllocator across threads is non-Send even when field layout is lazy.
+
+const std = @import("std");
+
+const Wrapper = struct { arena: std.heap.ArenaAllocator };
+
+fn worker(w: *Wrapper) void {
+    const s = w.arena.allocator().alloc(u8, 8) catch return;
+    s[0] = 1;
+}
+
+fn bad(w: *Wrapper) !void {
+    const t1 = try std.Thread.spawn(.{}, worker, .{w});
+    t1.join();
+}
+
+pub fn main() void {
+    var w = Wrapper{ .arena = std.heap.ArenaAllocator.init(std.heap.page_allocator) };
+    defer w.arena.deinit();
+    bad(&w) catch return;
+}

@@ -1,0 +1,27 @@
+// EXPECT-ERROR: zest.race.shared_mut
+// PASS: 4
+// REF: neon-review-pass4/finding-3
+// DESC: Spawning two threads writing overlapping slices of a heap allocation is a data race.
+
+const std = @import("std");
+
+fn fill(s: []u8, v: u8) void {
+    for (s) |*b| b.* = v;
+}
+
+fn bad() !u8 {
+    const alloc = std.heap.page_allocator;
+    const buf = try alloc.alloc(u8, 16);
+    defer alloc.free(buf);
+    @memset(buf, 0);
+    const t1 = try std.Thread.spawn(.{}, fill, .{ buf[0..10], 1 });
+    const t2 = try std.Thread.spawn(.{}, fill, .{ buf[6..16], 2 });
+    t1.join();
+    t2.join();
+    return buf[8];
+}
+
+pub fn main() void {
+    const v = bad() catch return;
+    std.mem.doNotOptimizeAway(v);
+}

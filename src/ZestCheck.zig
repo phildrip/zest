@@ -14,6 +14,7 @@ const Zir = std.zig.Zir;
 const log = std.log.scoped(.zest_check);
 const ZestEscapeAlias = @import("ZestEscapeAlias.zig");
 const ZestAffine = @import("ZestAffine.zig");
+const ZestRace = @import("ZestRace.zig");
 
 pub const Note = struct {
     src_loc: Zcu.LazySrcLoc,
@@ -1208,22 +1209,26 @@ pub fn checkFunc(
     const tags = air.instructions.items(.tag);
     log.debug("checkFunc {f} ({d} air insts)", .{ zcu.fmtAnalUnit(anal_unit), tags.len });
 
-    var arena_impl: std.heap.ArenaAllocator = .init(zcu.gpa);
-    defer arena_impl.deinit();
+    {
+        var arena_impl: std.heap.ArenaAllocator = .init(zcu.gpa);
+        defer arena_impl.deinit();
 
-    var checker: UninitChecker = .{
-        .arena = arena_impl.allocator(),
-        .zcu = zcu,
-        .air = air,
-        .anal_unit = anal_unit,
-        .cur_nav = owner_nav,
-        .cur_is_zest = zcu.fileByIndex(zcu.navFileScopeIndex(owner_nav)).isZest(),
-    };
-    var state = try checker.prePopulateAllocs();
-    _ = try checker.analyzeBody(air.getMainBody(), &state, true);
+        var checker: UninitChecker = .{
+            .arena = arena_impl.allocator(),
+            .zcu = zcu,
+            .air = air,
+            .anal_unit = anal_unit,
+            .cur_nav = owner_nav,
+            .cur_is_zest = zcu.fileByIndex(zcu.navFileScopeIndex(owner_nav)).isZest(),
+        };
+        var state = try checker.prePopulateAllocs();
+        _ = try checker.analyzeBody(air.getMainBody(), &state, true);
+    }
 
     try ZestEscapeAlias.checkFunc(zcu, func_index, air, anal_unit);
     try ZestAffine.checkFunc(zcu, func_index, air, anal_unit);
+    if (zcu.failed_analysis.contains(anal_unit)) return;
+    try ZestRace.checkFunc(zcu, func_index, air, anal_unit);
 }
 
 pub const RenderJsonError = std.zig.ErrorBundle.RenderToStderrError || Io.Writer.Error;

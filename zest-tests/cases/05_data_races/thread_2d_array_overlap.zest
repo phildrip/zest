@@ -1,0 +1,28 @@
+// EXPECT-ERROR: zest.race.shared_mut
+// PASS: 4
+// REF: neon-review-pass4/finding-5
+// DESC: Mutating &grid[0] and &grid[0][1] concurrently across threads is a data race.
+
+const std = @import("std");
+
+fn writeRow(row: *[4]u8) void {
+    @memset(row, 1);
+}
+
+fn writeCell(cell: *u8) void {
+    cell.* = 2;
+}
+
+fn bad() !u8 {
+    var grid: [2][4]u8 = .{ @splat(0), @splat(0) };
+    const t1 = try std.Thread.spawn(.{}, writeRow, .{&grid[0]});
+    const t2 = try std.Thread.spawn(.{}, writeCell, .{&grid[0][1]});
+    t1.join();
+    t2.join();
+    return grid[0][1];
+}
+
+pub fn main() void {
+    const v = bad() catch return;
+    std.mem.doNotOptimizeAway(v);
+}

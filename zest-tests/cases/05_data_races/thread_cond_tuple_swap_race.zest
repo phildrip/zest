@@ -1,0 +1,27 @@
+// EXPECT-ERROR: zest.race.shared_mut
+// PASS: 4
+// REF: neon-review-pass4-p3/finding-1
+// DESC: Conditional tuple args .{ &x, &y } vs .{ &y, &x } must preserve positional parameter mutability.
+
+const std = @import("std");
+
+fn worker(r: *const u64, w: *u64) void {
+    w.* += r.*;
+}
+
+fn bad(cond: bool) !u64 {
+    var x: u64 = 1;
+    var y: u64 = 2;
+    const args = if (cond) .{ &x, &y } else .{ &y, &x };
+    const t = try std.Thread.spawn(.{}, worker, args);
+    const v = x;
+    t.join();
+    return v;
+}
+
+pub fn main() void {
+    var c: bool = false;
+    std.mem.doNotOptimizeAway(&c);
+    const v = bad(c) catch return;
+    std.mem.doNotOptimizeAway(v);
+}

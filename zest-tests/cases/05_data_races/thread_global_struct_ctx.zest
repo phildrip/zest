@@ -1,0 +1,26 @@
+// EXPECT-ERROR: zest.race.global_mut
+// PASS: 4
+// REF: neon-review-pass4-p2/finding-4
+// DESC: Worker passing &g_x inside a struct literal to a helper that mutates c.p.* must report global_mut.
+
+const std = @import("std");
+
+var g_x: u64 = 0;
+const Ctx = struct { p: *u64 };
+
+fn helper(c: Ctx) void {
+    c.p.* += 1;
+}
+
+fn worker() void {
+    helper(.{ .p = &g_x });
+}
+
+fn bad() !void {
+    const t = try std.Thread.spawn(.{}, worker, .{});
+    t.join();
+}
+
+pub fn main() void {
+    bad() catch return;
+}

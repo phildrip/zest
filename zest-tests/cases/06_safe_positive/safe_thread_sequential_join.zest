@@ -1,0 +1,23 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: Spawning thread 1, joining it, then spawning thread 2 with &x is sequential and race-free.
+
+const std = @import("std");
+
+fn inc(p: *u64) void {
+    p.* += 1;
+}
+
+fn work() !u64 {
+    var x: u64 = 0;
+    const t1 = try std.Thread.spawn(.{}, inc, .{&x});
+    t1.join();
+    const t2 = try std.Thread.spawn(.{}, inc, .{&x});
+    t2.join();
+    return x;
+}
+
+pub fn main() void {
+    const v = work() catch return;
+    std.mem.doNotOptimizeAway(v);
+}

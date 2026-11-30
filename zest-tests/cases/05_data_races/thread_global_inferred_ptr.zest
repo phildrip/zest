@@ -1,0 +1,23 @@
+// EXPECT-ERROR: zest.race.global_mut
+// PASS: 4
+// REF: neon-review-pass4-p2/finding-3
+// DESC: Worker taking var p = &g_x (resolve_inferred_alloc) and mutating p.* must report global_mut.
+
+const std = @import("std");
+
+var g_x: u64 = 0;
+
+fn worker() void {
+    var p = &g_x;
+    std.mem.doNotOptimizeAway(&p);
+    p.* += 1;
+}
+
+fn bad() !void {
+    const t = try std.Thread.spawn(.{}, worker, .{});
+    t.join();
+}
+
+pub fn main() void {
+    bad() catch return;
+}

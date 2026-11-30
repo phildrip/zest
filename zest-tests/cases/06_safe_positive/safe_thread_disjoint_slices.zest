@@ -1,0 +1,24 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: Two joined threads mutating disjoint sub-slices buf[0..8] and buf[8..16] are race-free.
+
+const std = @import("std");
+
+fn fill(s: []u8, val: u8) void {
+    for (s) |*b| b.* = val;
+}
+
+fn work() !u8 {
+    var buf: [16]u8 = @splat(0);
+    const t1 = try std.Thread.spawn(.{}, fill, .{ buf[0..8], 1 });
+    errdefer t1.join();
+    const t2 = try std.Thread.spawn(.{}, fill, .{ buf[8..16], 2 });
+    t1.join();
+    t2.join();
+    return buf[0] + buf[8];
+}
+
+pub fn main() void {
+    const v = work() catch return;
+    std.mem.doNotOptimizeAway(v);
+}

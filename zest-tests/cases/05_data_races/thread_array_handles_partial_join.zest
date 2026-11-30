@@ -1,0 +1,26 @@
+// EXPECT-ERROR: zest.race.stack_escape
+// PASS: 4
+// REF: neon-review-pass4/finding-6b
+// DESC: Storing threads in [2]?std.Thread and joining only threads[0] leaves threads[1] escaping local.
+
+const std = @import("std");
+
+var g_other: u64 = 0;
+
+fn worker(p: *u64) void {
+    p.* += 1;
+}
+
+fn bad() !u64 {
+    var local: u64 = 0;
+    var threads: [2]?std.Thread = .{ null, null };
+    threads[0] = try std.Thread.spawn(.{}, worker, .{&g_other});
+    threads[1] = try std.Thread.spawn(.{}, worker, .{&local});
+    threads[0].?.join();
+    return local;
+}
+
+pub fn main() void {
+    const v = bad() catch return;
+    std.mem.doNotOptimizeAway(v);
+}

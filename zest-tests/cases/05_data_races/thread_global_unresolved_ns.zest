@@ -1,0 +1,26 @@
+// EXPECT-ERROR: zest.race.global_mut
+// PASS: 4
+// REF: neon-review-pass4/finding-7b
+// DESC: Mutating a global inside a struct namespace only referenced by the spawned worker must be caught.
+
+const std = @import("std");
+
+const Inner = struct {
+    var count: u64 = 0;
+    fn inc() void {
+        count += 1;
+    }
+};
+
+fn workerNs() void {
+    Inner.inc();
+}
+
+fn bad() !void {
+    const t = try std.Thread.spawn(.{}, workerNs, .{});
+    t.join();
+}
+
+pub fn main() void {
+    bad() catch return;
+}
