@@ -1,0 +1,19 @@
+// EXPECT-ERROR: zest.escape.block_scope
+// PASS: 2
+// REF: rust/tests/ui/borrowck/borrowck-block-scope-escape.rs
+// DESC: Pointer to an inner-block local variable must not outlive that block.
+
+const std = @import("std");
+
+fn bad() u32 {
+    var outer: ?*const u32 = null;
+    {
+        var inner: u32 = 99;
+        outer = &inner;
+    }
+    return outer.?.*;
+}
+
+pub fn main() void {
+    std.mem.doNotOptimizeAway(bad());
+}

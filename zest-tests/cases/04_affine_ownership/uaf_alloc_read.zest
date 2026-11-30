@@ -1,0 +1,19 @@
+// EXPECT-ERROR: zest.own.use_after_free
+// PASS: 3
+// REF: rust/miri/tests/fail/dangling_pointers/dangling_pointer_deref.rs
+// DESC: Reading from a heap-allocated slice after calling allocator.free().
+
+const std = @import("std");
+
+fn bad() !u8 {
+    const alloc = std.heap.page_allocator;
+    const buf = try alloc.alloc(u8, 16);
+    buf[0] = 7;
+    alloc.free(buf);
+    return buf[0];
+}
+
+pub fn main() void {
+    const v = bad() catch return;
+    std.mem.doNotOptimizeAway(v);
+}

@@ -1,0 +1,20 @@
+// EXPECT-ERROR: zest.escape.struct_field
+// PASS: 2
+// REF: swift/test/Sema/lifetime_dependence_struct.swift
+// DESC: Returning a struct containing a slice pointing to a local buffer escapes local memory.
+
+const std = @import("std");
+
+const View = struct {
+    data: []const u8,
+};
+
+fn bad() View {
+    var buf = [_]u8{ 10, 20, 30, 40 };
+    return .{ .data = buf[0..] };
+}
+
+pub fn main() void {
+    const v = bad();
+    std.mem.doNotOptimizeAway(v);
+}

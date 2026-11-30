@@ -1,0 +1,15 @@
+// EXPECT-ERROR: zest.raw.int_from_ptr
+// PASS: 1
+// REF: rust/miri/tests/fail/provenance/ptr_int_unexposed.rs
+// DESC: Converting a pointer to a raw integer address via @intFromPtr is forbidden.
+
+const std = @import("std");
+
+fn bad(p: *const u32) usize {
+    return @intFromPtr(p);
+}
+
+pub fn main() void {
+    const x: u32 = 42;
+    std.mem.doNotOptimizeAway(bad(&x));
+}

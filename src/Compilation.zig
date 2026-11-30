@@ -4781,7 +4781,8 @@ fn docsCopyModule(
     while (try walker.next(io)) |entry| {
         switch (entry.kind) {
             .file => {
-                if (!std.mem.endsWith(u8, entry.basename, ".zig")) continue;
+                if (!std.mem.endsWith(u8, entry.basename, ".zig") and
+                    !std.mem.endsWith(u8, entry.basename, ".zest")) continue;
                 if (std.mem.eql(u8, entry.basename, "test.zig")) continue;
                 if (std.mem.endsWith(u8, entry.basename, "_test.zig")) continue;
             },
@@ -7183,7 +7184,7 @@ pub fn classifyFileExt(filename: []const u8) FileExt {
         return .assembly;
     } else if (mem.endsWith(u8, filename, ".S")) {
         return .assembly_with_cpp;
-    } else if (mem.endsWith(u8, filename, ".zig")) {
+    } else if (mem.endsWith(u8, filename, ".zig") or mem.endsWith(u8, filename, ".zest")) {
         return .zig;
     } else if (hasStaticLibraryExt(filename)) {
         return .static_library;
@@ -7217,6 +7218,7 @@ test "classifyFileExt" {
     try std.testing.expectEqual(FileExt.shared_library, classifyFileExt("foo.so.1.2.3.dev4"));
     try std.testing.expectEqual(FileExt.static_library, classifyFileExt("foo.so.1.a"));
     try std.testing.expectEqual(FileExt.zig, classifyFileExt("foo.zig"));
+    try std.testing.expectEqual(FileExt.zig, classifyFileExt("foo.zest"));
 }
 
 fn get_libc_crt_file(comp: *Compilation, arena: Allocator, basename: []const u8) !Cache.Path {

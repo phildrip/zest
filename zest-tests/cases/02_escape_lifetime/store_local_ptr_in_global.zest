@@ -1,0 +1,18 @@
+// EXPECT-ERROR: zest.escape.global
+// PASS: 2
+// REF: rust/tests/ui/lifetimes/static-escape.rs
+// DESC: Storing a pointer to a local variable in a module-level global escapes its stack frame.
+
+const std = @import("std");
+
+var g_ptr: ?*u32 = null;
+
+fn bad() void {
+    var local: u32 = 123;
+    g_ptr = &local;
+}
+
+pub fn main() void {
+    bad();
+    std.mem.doNotOptimizeAway(g_ptr);
+}

@@ -1,0 +1,17 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// REF: rust/tests/ui/uninit/uninit-read.rs
+// DESC: Reading a scalar initialized to undefined is UB and forbidden in Zest.
+
+const std = @import("std");
+
+fn bad() u32 {
+    var x: u32 = undefined;
+    const res = x +% 1;
+    x = 0;
+    return res;
+}
+
+pub fn main() void {
+    std.mem.doNotOptimizeAway(bad());
+}

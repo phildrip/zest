@@ -1,0 +1,21 @@
+// EXPECT-ERROR: zest.alias.mut_mut
+// PASS: 2
+// REF: rust/tests/ui/borrowck/borrowck-slice-and-parent.rs
+// DESC: Passing both a mutable array pointer and a mutable sub-slice of it simultaneously.
+
+const std = @import("std");
+
+fn touch(whole: *[8]u8, sub: []u8) void {
+    whole[0] = 1;
+    sub[0] = 2;
+}
+
+fn bad() u8 {
+    var arr: [8]u8 = @splat(0);
+    touch(&arr, arr[0..4]);
+    return arr[0];
+}
+
+pub fn main() void {
+    std.mem.doNotOptimizeAway(bad());
+}

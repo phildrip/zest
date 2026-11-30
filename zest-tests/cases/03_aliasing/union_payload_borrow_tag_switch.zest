@@ -1,0 +1,22 @@
+// EXPECT-ERROR: zest.alias.union_tag_change
+// PASS: 2
+// REF: rust/tests/ui/borrowck/enum-mutate-while-matched.rs
+// DESC: Switching a tagged union's active tag while holding a pointer to its previous payload.
+
+const std = @import("std");
+
+const Value = union(enum) {
+    num: u64,
+    bytes: [8]u8,
+};
+
+fn bad() u64 {
+    var v: Value = .{ .num = 42 };
+    const num_ptr: *const u64 = &v.num;
+    v = .{ .bytes = .{ 1, 2, 3, 4, 5, 6, 7, 8 } };
+    return num_ptr.*;
+}
+
+pub fn main() void {
+    std.mem.doNotOptimizeAway(bad());
+}

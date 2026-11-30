@@ -1,0 +1,23 @@
+// EXPECT-ERROR: zest.own.leak
+// PASS: 3
+// REF: austral/test-programs/suites/006-linearity/005-early-return-leak.aum
+// DESC: Allocation freed at end of function is leaked on an early return path.
+
+const std = @import("std");
+
+fn bad(flag: bool) !u8 {
+    const alloc = std.heap.page_allocator;
+    const buf = try alloc.alloc(u8, 64);
+    buf[0] = 1;
+    if (flag) return 0;
+    const res = buf[0];
+    alloc.free(buf);
+    return res;
+}
+
+pub fn main() void {
+    var f: bool = false;
+    std.mem.doNotOptimizeAway(&f);
+    const v = bad(f) catch return;
+    std.mem.doNotOptimizeAway(v);
+}

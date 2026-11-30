@@ -32,6 +32,7 @@ const traceNamed = tracy.traceNamed;
 const Type = @import("../Type.zig");
 const Value = @import("../Value.zig");
 const Zcu = @import("../Zcu.zig");
+const ZestCheck = @import("../ZestCheck.zig");
 const Compilation = @import("../Compilation.zig");
 const codegen = @import("../codegen.zig");
 const crash_report = @import("../crash_report.zig");
@@ -2395,7 +2396,10 @@ pub fn discoverImport(
     const io = comp.io;
     const gpa = comp.gpa;
 
-    if (!mem.endsWith(u8, import_string, ".zig") and !mem.endsWith(u8, import_string, ".zon")) {
+    if (!mem.endsWith(u8, import_string, ".zig") and
+        !mem.endsWith(u8, import_string, ".zest") and
+        !mem.endsWith(u8, import_string, ".zon"))
+    {
         return .module;
     }
 
@@ -2482,6 +2486,7 @@ pub fn doImport(
         }
     }
     if (!std.mem.endsWith(u8, import_string, ".zig") and
+        !std.mem.endsWith(u8, import_string, ".zest") and
         !std.mem.endsWith(u8, import_string, ".zon"))
     {
         return error.ModuleNotFound;
@@ -3502,8 +3507,6 @@ fn analyzeFuncBodyInner(
         });
     }
 
-    func.setBranchHint(ip, io, sema.branch_hint orelse .none);
-
     if (zcu.comp.config.any_error_tracing and func.analysisUnordered(ip).has_error_trace and fn_ty_info.cc != .auto) {
         // We're using an error trace, but didn't start out with one from the caller.
         // We'll have to create it at the start of the function.
@@ -3536,19 +3539,28 @@ fn analyzeFuncBodyInner(
             else => |e| return e,
         };
         assert(ies.resolved != .none);
+    }
+
+    var air: Air = .{
+        .instructions = sema.air_instructions.slice(),
+        .extra = sema.air_extra,
+    };
+    sema.air_instructions = .empty;
+    sema.air_extra = .empty;
+    errdefer air.deinit(gpa);
+
+    if (zcu.fileByIndex(zcu.navFileScopeIndex(func.owner_nav)).isZest()) {
+        try ZestCheck.checkFunc(pt, func_index, &air);
+    }
+
+    func.setBranchHint(ip, io, sema.branch_hint orelse .none);
+    if (sema.fn_ret_ty_ies) |ies| {
         func.setResolvedErrorSet(ip, io, ies.resolved);
     }
 
     try sema.flushExports();
 
-    defer {
-        sema.air_instructions = .empty;
-        sema.air_extra = .empty;
-    }
-    return .{
-        .instructions = sema.air_instructions.slice(),
-        .extra = sema.air_extra,
-    };
+    return air;
 }
 
 pub fn createNamespace(pt: Zcu.PerThread, initialization: Zcu.Namespace) !Zcu.Namespace.Index {

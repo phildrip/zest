@@ -1,0 +1,24 @@
+// EXPECT-ERROR: zest.race.shared_mut
+// PASS: 4
+// REF: rust/miri/tests/fail/data_race/overlapping_slice_write.rs
+// DESC: Spawning two threads writing to overlapping mutable slices of the same buffer.
+
+const std = @import("std");
+
+fn fill(s: []u8, val: u8) void {
+    for (s) |*b| b.* = val;
+}
+
+fn bad() !u8 {
+    var buf: [16]u8 = @splat(0);
+    const t1 = try std.Thread.spawn(.{}, fill, .{ buf[0..10], 1 });
+    const t2 = try std.Thread.spawn(.{}, fill, .{ buf[6..16], 2 });
+    t1.join();
+    t2.join();
+    return buf[8];
+}
+
+pub fn main() void {
+    const v = bad() catch return;
+    std.mem.doNotOptimizeAway(v);
+}

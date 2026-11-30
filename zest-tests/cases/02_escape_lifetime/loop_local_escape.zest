@@ -1,0 +1,19 @@
+// EXPECT-ERROR: zest.escape.block_scope
+// PASS: 2
+// REF: rust/tests/ui/borrowck/borrowck-loop-local.rs
+// DESC: Storing pointers to a loop-body local variable into an outer array creates dangling refs.
+
+const std = @import("std");
+
+fn bad() [4]?*const u32 {
+    var ptrs: [4]?*const u32 = .{ null, null, null, null };
+    for (0..4) |i| {
+        var val: u32 = @intCast(i * 10);
+        ptrs[i] = &val;
+    }
+    return ptrs;
+}
+
+pub fn main() void {
+    std.mem.doNotOptimizeAway(bad());
+}

@@ -1,0 +1,17 @@
+// EXPECT-ERROR: zest.escape.out_param
+// PASS: 2
+// REF: swift/test/SILOptimizer/lifetime_dependence/escape_via_inout.swift
+// DESC: Writing a local slice into an out-parameter lets it outlive the callee's stack frame.
+
+const std = @import("std");
+
+fn bad(out: *[]const u8) void {
+    var buf = [_]u8{ 'a', 'b', 'c', 'd' };
+    out.* = buf[0..];
+}
+
+pub fn main() void {
+    var view: []const u8 = "";
+    bad(&view);
+    std.mem.doNotOptimizeAway(view);
+}

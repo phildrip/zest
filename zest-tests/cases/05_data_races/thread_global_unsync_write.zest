@@ -1,0 +1,24 @@
+// EXPECT-ERROR: zest.race.global_mut
+// PASS: 4
+// REF: swift/test/Concurrency/sendable_global_var.swift
+// DESC: Mutating a non-atomic module-level global variable from a spawned thread.
+
+const std = @import("std");
+
+var g_counter: u64 = 0;
+
+fn worker() void {
+    g_counter += 1;
+}
+
+fn bad() !u64 {
+    const t = try std.Thread.spawn(.{}, worker, .{});
+    g_counter += 1;
+    t.join();
+    return g_counter;
+}
+
+pub fn main() void {
+    const v = bad() catch return;
+    std.mem.doNotOptimizeAway(v);
+}

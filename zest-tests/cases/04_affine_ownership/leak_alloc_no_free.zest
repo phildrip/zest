@@ -1,0 +1,18 @@
+// EXPECT-ERROR: zest.own.leak
+// PASS: 3
+// REF: austral/test-programs/suites/006-linearity/001-forget-variable.aum
+// DESC: Heap allocation goes out of scope without being freed or returned.
+
+const std = @import("std");
+
+fn bad() !u8 {
+    const alloc = std.heap.page_allocator;
+    const buf = try alloc.alloc(u8, 64);
+    buf[0] = 5;
+    return buf[0];
+}
+
+pub fn main() void {
+    const v = bad() catch return;
+    std.mem.doNotOptimizeAway(v);
+}

@@ -1,0 +1,21 @@
+// EXPECT-ERROR: zest.own.double_free
+// PASS: 3
+// REF: austral/test-programs/suites/006-linearity/004-branch-double-consume.aum
+// DESC: Freeing an allocation in one if branch and freeing it again unconditionally.
+
+const std = @import("std");
+
+fn bad(cond: bool) !void {
+    const alloc = std.heap.page_allocator;
+    const buf = try alloc.alloc(u8, 32);
+    if (cond) {
+        alloc.free(buf);
+    }
+    alloc.free(buf);
+}
+
+pub fn main() void {
+    var c: bool = false;
+    std.mem.doNotOptimizeAway(&c);
+    bad(c) catch return;
+}

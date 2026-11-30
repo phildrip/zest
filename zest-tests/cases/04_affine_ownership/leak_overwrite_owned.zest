@@ -1,0 +1,17 @@
+// EXPECT-ERROR: zest.own.leak
+// PASS: 3
+// REF: austral/test-programs/suites/006-linearity/007-overwrite-linear.aum
+// DESC: Overwriting a variable holding an owned allocation leaks the previous buffer.
+
+const std = @import("std");
+
+fn bad() !void {
+    const alloc = std.heap.page_allocator;
+    var buf = try alloc.alloc(u8, 16);
+    buf = try alloc.alloc(u8, 32);
+    alloc.free(buf);
+}
+
+pub fn main() void {
+    bad() catch return;
+}

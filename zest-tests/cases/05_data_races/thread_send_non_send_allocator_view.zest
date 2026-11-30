@@ -1,0 +1,24 @@
+// EXPECT-ERROR: zest.race.non_send
+// PASS: 4
+// REF: rust/tests/ui/threads-sendsync/rc-not-send.rs
+// DESC: Sharing a non-thread-safe ArenaAllocator across threads causes unsynchronized mutation.
+
+const std = @import("std");
+
+fn allocWorker(arena: *std.heap.ArenaAllocator) void {
+    const s = arena.allocator().alloc(u8, 16) catch return;
+    s[0] = 1;
+}
+
+fn bad() !void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const t1 = try std.Thread.spawn(.{}, allocWorker, .{&arena});
+    const t2 = try std.Thread.spawn(.{}, allocWorker, .{&arena});
+    t1.join();
+    t2.join();
+}
+
+pub fn main() void {
+    bad() catch return;
+}

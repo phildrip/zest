@@ -1,0 +1,18 @@
+// EXPECT-ERROR: zest.own.double_free
+// PASS: 3
+// REF: swift/test/SILOptimizer/moveonly_double_consume.swift
+// DESC: Calling list.deinit(alloc) twice is a double-free.
+
+const std = @import("std");
+
+fn bad() !void {
+    const alloc = std.heap.page_allocator;
+    var list: std.ArrayList(u32) = .empty;
+    try list.append(alloc, 1);
+    list.deinit(alloc);
+    list.deinit(alloc);
+}
+
+pub fn main() void {
+    bad() catch return;
+}

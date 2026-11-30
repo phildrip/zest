@@ -1,0 +1,19 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: Simultaneously borrowing two distinct fields of a struct mutably is safe.
+
+const std = @import("std");
+
+const Pair = struct { a: u32, b: u32 };
+
+fn swap(x: *u32, y: *u32) void {
+    const tmp = x.*;
+    x.* = y.*;
+    y.* = tmp;
+}
+
+pub fn main() void {
+    var p = Pair{ .a = 1, .b = 2 };
+    swap(&p.a, &p.b);
+    std.mem.doNotOptimizeAway(p);
+}

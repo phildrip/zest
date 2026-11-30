@@ -1,0 +1,25 @@
+// EXPECT-ERROR: zest.escape.context
+// PASS: 2
+// REF: swift/test/SILOptimizer/lifetime_dependence/nonescapable_closure_capture.swift
+// DESC: Storing a pointer to a local stack variable inside a returned callback context.
+
+const std = @import("std");
+
+const Callback = struct {
+    ctx: *u32,
+    func: *const fn (*u32) u32,
+};
+
+fn readCtx(p: *u32) u32 {
+    return p.*;
+}
+
+fn bad() Callback {
+    var x: u32 = 77;
+    return .{ .ctx = &x, .func = &readCtx };
+}
+
+pub fn main() void {
+    const cb = bad();
+    std.mem.doNotOptimizeAway(cb);
+}

@@ -1,0 +1,18 @@
+// EXPECT-ERROR: zest.alias.mut_shared
+// PASS: 2
+// REF: rust/tests/ui/borrowck/mut-and-immut-borrow.rs
+// DESC: Mutating through a mutable pointer while a shared const pointer is still live.
+
+const std = @import("std");
+
+fn bad() u32 {
+    var x: u32 = 10;
+    const r: *const u32 = &x;
+    const w: *u32 = &x;
+    w.* = 20;
+    return r.*;
+}
+
+pub fn main() void {
+    std.mem.doNotOptimizeAway(bad());
+}

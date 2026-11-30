@@ -1,0 +1,15 @@
+// EXPECT-ERROR: zest.raw.align_cast
+// PASS: 1
+// REF: zig/test/cases/safety/@alignCast misaligned.zig
+// DESC: Unsafely tightening pointer alignment with @alignCast is forbidden.
+
+const std = @import("std");
+
+fn bad(p: *align(1) const u32) *const u32 {
+    return @alignCast(p);
+}
+
+pub fn main() void {
+    var x: u32 = 7;
+    std.mem.doNotOptimizeAway(bad(&x));
+}

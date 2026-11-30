@@ -1,0 +1,20 @@
+// EXPECT-ERROR: zest.uninit.conditional
+// PASS: 1
+// REF: rust/tests/ui/uninit/maybe-uninit-branch.rs
+// DESC: Variable initialized only in one branch of an if cannot be read unconditionally.
+
+const std = @import("std");
+
+fn bad(cond: bool) u32 {
+    var x: u32 = undefined;
+    if (cond) {
+        x = 10;
+    }
+    return x;
+}
+
+pub fn main() void {
+    var c: bool = true;
+    std.mem.doNotOptimizeAway(&c);
+    std.mem.doNotOptimizeAway(bad(c));
+}

@@ -1,0 +1,23 @@
+// EXPECT-ERROR: zest.alias.container_mutated
+// PASS: 2
+// REF: rust/tests/ui/borrowck/vec-push-while-borrowed.rs
+// DESC: Appending to an ArrayList while holding a slice into list.items risks reallocation UAF.
+
+const std = @import("std");
+
+fn bad() !u32 {
+    const alloc = std.heap.page_allocator;
+    var list: std.ArrayList(u32) = .empty;
+    defer list.deinit(alloc);
+    try list.append(alloc, 10);
+    const first_ref: *const u32 = &list.items[0];
+    for (0..32) |i| {
+        try list.append(alloc, @intCast(i));
+    }
+    return first_ref.*;
+}
+
+pub fn main() void {
+    const v = bad() catch return;
+    std.mem.doNotOptimizeAway(v);
+}

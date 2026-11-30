@@ -1,0 +1,27 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: Allocating, guarding error paths with errdefer, and transferring ownership to caller.
+
+const std = @import("std");
+
+fn mightFail(fail: bool) !u8 {
+    if (fail) return error.Boom;
+    return 9;
+}
+
+fn makeOwned(alloc: std.mem.Allocator, fail: bool) ![]u8 {
+    const buf = try alloc.alloc(u8, 16);
+    errdefer alloc.free(buf);
+    const fill = try mightFail(fail);
+    @memset(buf, fill);
+    return buf;
+}
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var f: bool = false;
+    std.mem.doNotOptimizeAway(&f);
+    const buf = makeOwned(alloc, f) catch return;
+    defer alloc.free(buf);
+    std.mem.doNotOptimizeAway(buf[0]);
+}

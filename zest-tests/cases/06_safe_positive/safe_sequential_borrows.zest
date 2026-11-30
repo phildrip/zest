@@ -1,0 +1,16 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: Non-overlapping sequential mutable borrows (NLL-style) must compile cleanly.
+
+const std = @import("std");
+
+pub fn main() void {
+    var x: u32 = 10;
+    {
+        const p1: *u32 = &x;
+        p1.* += 5;
+    }
+    const p2: *u32 = &x;
+    p2.* += 7;
+    std.mem.doNotOptimizeAway(x);
+}

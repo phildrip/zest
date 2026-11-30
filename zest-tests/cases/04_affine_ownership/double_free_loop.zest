@@ -1,0 +1,21 @@
+// EXPECT-ERROR: zest.own.double_free
+// PASS: 3
+// REF: austral/test-programs/suites/006-linearity/009-consume-in-loop.aum
+// DESC: Freeing an outer-scoped allocation inside a loop can double-free on iteration 2.
+
+const std = @import("std");
+
+fn bad(n: usize) !void {
+    const alloc = std.heap.page_allocator;
+    const buf = try alloc.alloc(u8, 16);
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        alloc.free(buf);
+    }
+}
+
+pub fn main() void {
+    var n: usize = 1;
+    std.mem.doNotOptimizeAway(&n);
+    bad(n) catch return;
+}

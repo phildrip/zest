@@ -1,0 +1,19 @@
+// EXPECT-ERROR: zest.own.use_after_free
+// PASS: 3
+// REF: swift/test/SILOptimizer/moveonly_deinit_use.swift
+// DESC: Accessing an ArrayList after calling list.deinit(alloc) is use-after-free.
+
+const std = @import("std");
+
+fn bad() !usize {
+    const alloc = std.heap.page_allocator;
+    var list: std.ArrayList(u32) = .empty;
+    try list.append(alloc, 1);
+    list.deinit(alloc);
+    return list.items.len;
+}
+
+pub fn main() void {
+    const v = bad() catch return;
+    std.mem.doNotOptimizeAway(v);
+}

@@ -1,0 +1,28 @@
+// EXPECT-ERROR: zest.own.leak
+// PASS: 3
+// REF: swift/test/SILOptimizer/moveonly_throw_leak.swift
+// DESC: Allocation without errdefer leaks when a subsequent try returns an error.
+
+const std = @import("std");
+
+fn mightFail(fail: bool) !u8 {
+    if (fail) return error.Boom;
+    return 42;
+}
+
+fn bad(fail: bool) !u8 {
+    const alloc = std.heap.page_allocator;
+    const buf = try alloc.alloc(u8, 64);
+    const v = try mightFail(fail);
+    buf[0] = v;
+    const res = buf[0];
+    alloc.free(buf);
+    return res;
+}
+
+pub fn main() void {
+    var f: bool = false;
+    std.mem.doNotOptimizeAway(&f);
+    const v = bad(f) catch return;
+    std.mem.doNotOptimizeAway(v);
+}

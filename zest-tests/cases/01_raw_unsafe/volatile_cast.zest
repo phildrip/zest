@@ -1,0 +1,16 @@
+// EXPECT-ERROR: zest.raw.volatile_cast
+// PASS: 1
+// REF: swift/test/Sema/StrictMemorySafety/unsafe_casts.swift
+// DESC: Stripping volatile qualifier via @volatileCast is forbidden in Zest.
+
+const std = @import("std");
+
+fn bad(p: *volatile u32) *u32 {
+    return @volatileCast(p);
+}
+
+pub fn main() void {
+    var x: u32 = 10;
+    const vp: *volatile u32 = &x;
+    std.mem.doNotOptimizeAway(bad(vp));
+}

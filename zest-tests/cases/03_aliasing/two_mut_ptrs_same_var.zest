@@ -1,0 +1,19 @@
+// EXPECT-ERROR: zest.alias.mut_mut
+// PASS: 2
+// REF: rust/tests/ui/borrowck/two-mut-borrows.rs
+// DESC: Holding two live mutable pointers to the same variable violates exclusivity.
+
+const std = @import("std");
+
+fn bad() u32 {
+    var x: u32 = 10;
+    const p1: *u32 = &x;
+    const p2: *u32 = &x;
+    p1.* += 1;
+    p2.* += 2;
+    return p1.* + p2.*;
+}
+
+pub fn main() void {
+    std.mem.doNotOptimizeAway(bad());
+}

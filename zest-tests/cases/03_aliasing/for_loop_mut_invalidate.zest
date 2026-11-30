@@ -1,0 +1,25 @@
+// EXPECT-ERROR: zest.alias.container_mutated
+// PASS: 2
+// REF: rust/tests/ui/borrowck/iterator-invalidation.rs
+// DESC: Mutating an ArrayList inside a for loop iterating over its items slice.
+
+const std = @import("std");
+
+fn bad() !usize {
+    const alloc = std.heap.page_allocator;
+    var list: std.ArrayList(u32) = .empty;
+    defer list.deinit(alloc);
+    try list.append(alloc, 1);
+    try list.append(alloc, 2);
+    for (list.items) |item| {
+        if (item == 1) {
+            try list.append(alloc, 3);
+        }
+    }
+    return list.items.len;
+}
+
+pub fn main() void {
+    const n = bad() catch return;
+    std.mem.doNotOptimizeAway(n);
+}

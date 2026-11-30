@@ -1059,10 +1059,14 @@ pub const File = struct {
         return modeFromPath(self.path.sub_path).?;
     }
 
+    pub fn isZest(self: File) bool {
+        return std.mem.endsWith(u8, self.path.sub_path, ".zest");
+    }
+
     pub fn modeFromPath(path: []const u8) ?Ast.Mode {
         if (std.mem.endsWith(u8, path, ".zon")) {
             return .zon;
-        } else if (std.mem.endsWith(u8, path, ".zig")) {
+        } else if (std.mem.endsWith(u8, path, ".zig") or std.mem.endsWith(u8, path, ".zest")) {
             return .zig;
         } else {
             return null;

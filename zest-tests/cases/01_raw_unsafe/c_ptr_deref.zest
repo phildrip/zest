@@ -1,0 +1,15 @@
+// EXPECT-ERROR: zest.raw.c_ptr
+// PASS: 1
+// REF: zig/test/cases/safety/deref_null_c_pointer.zig
+// DESC: C pointers ([*c]T) are nullable and unbounded and forbidden in Zest.
+
+const std = @import("std");
+
+fn bad(p: [*c]const u8) u8 {
+    return p[0];
+}
+
+pub fn main() void {
+    var buf = [_]u8{ 9, 8, 7 };
+    std.mem.doNotOptimizeAway(bad(&buf));
+}

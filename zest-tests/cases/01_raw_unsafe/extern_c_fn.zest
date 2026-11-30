@@ -1,0 +1,19 @@
+// EXPECT-ERROR: zest.raw.extern_ffi
+// PASS: 1
+// REF: swift/test/Sema/StrictMemorySafety/c_interop.swift
+// DESC: Direct extern C FFI declarations belong in .zig substrate modules, not .zest.
+
+const std = @import("std");
+
+extern fn zest_dummy_ffi(x: i32) i32;
+
+fn bad(flag: bool) i32 {
+    if (flag) return zest_dummy_ffi(1);
+    return 0;
+}
+
+pub fn main() void {
+    var flag: bool = false;
+    std.mem.doNotOptimizeAway(&flag);
+    std.mem.doNotOptimizeAway(bad(flag));
+}

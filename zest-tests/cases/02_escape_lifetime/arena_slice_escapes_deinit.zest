@@ -1,0 +1,19 @@
+// EXPECT-ERROR: zest.escape.arena
+// PASS: 2
+// REF: rust/tests/ui/lifetimes/arena-escape.rs
+// DESC: Returning a slice allocated from a local ArenaAllocator after arena.deinit() dangles.
+
+const std = @import("std");
+
+fn bad() ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const slice = try arena.allocator().alloc(u8, 32);
+    @memset(slice, 1);
+    return slice;
+}
+
+pub fn main() void {
+    const s = bad() catch return;
+    std.mem.doNotOptimizeAway(s);
+}

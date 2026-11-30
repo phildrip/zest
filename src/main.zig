@@ -30,6 +30,7 @@ const wasi_libc = @import("libs/wasi_libc.zig");
 const target_util = @import("target.zig");
 const crash_report = @import("crash_report.zig");
 const Zcu = @import("Zcu.zig");
+const ZestCheck = @import("ZestCheck.zig");
 const mingw = @import("libs/mingw.zig");
 const dev = @import("dev.zig");
 const Module = @import("Module.zig");
@@ -82,6 +83,7 @@ const normal_usage =
     \\  build-exe        Create executable from source or object files
     \\  build-lib        Create library from source or object files
     \\  build-obj        Create object from source or object files
+    \\  check            Type-check and run safety analysis without emitting a binary
     \\  test             Perform unit testing
     \\  test-obj         Create object for unit testing
     \\  run              Create executable and run immediately
@@ -231,6 +233,7 @@ const Cmd = enum {
     @"build-obj",
     @"test",
     @"test-obj",
+    check,
     run,
 
     dlltool,
@@ -340,6 +343,10 @@ fn mainArgs(
         .@"test-obj" => {
             dev.check(.test_command);
             return buildOutputType(gpa, arena, io, args, .zig_test_obj, environ_map);
+        },
+        .check => {
+            dev.check(.sema);
+            return buildOutputType(gpa, arena, io, args, .check, environ_map);
         },
         .run => {
             dev.check(.run_command);
@@ -512,12 +519,14 @@ const compile_usage =
     \\Usage: zig build-exe   [options] [files]
     \\       zig build-lib   [options] [files]
     \\       zig build-obj   [options] [files]
+    \\       zig check       [options] [files]
     \\       zig test        [options] [files]
     \\       zig run         [options] [files] [-- [args]]
     \\       zig translate-c [options] [file]
     \\
     \\Supported file types:
     \\                         .zig    Zig source code
+    \\                        .zest    Zest safe Zig source code
     \\                           .o    ELF object file
     \\                           .o    Mach-O (macOS) object file
     \\                           .o    WebAssembly object file
@@ -539,8 +548,9 @@ const compile_usage =
     \\                          .bc    LLVM IR Module (requires LLVM extensions)
     \\
     \\General Options:
-    \\  -h, --help                Print this help and exit
-    \\  --color [auto|off|on]     Enable or disable colored error messages
+    \\  -h, --help                 Print this help and exit
+    \\  --color [auto|off|on]      Enable or disable colored error messages
+    \\  --error-format [text|json] Format compile errors as text or JSON
     \\  -j<N>                     Limit concurrent jobs (default is to use all CPU cores)
     \\  -fincremental             Enable incremental compilation
     \\  -fno-incremental          Disable incremental compilation
@@ -857,12 +867,18 @@ const Emit = union(enum) {
 
 const ArgMode = union(enum) {
     build: std.lang.OutputMode,
+    check,
     cc,
     cpp,
     translate_c,
     zig_test,
     zig_test_obj,
     run,
+};
+
+const ErrorFormat = enum {
+    text,
+    json,
 };
 
 const Listen = union(enum) {
@@ -1082,7 +1098,7 @@ fn buildOutputType(
         .opts = .{
             .is_test = switch (arg_mode) {
                 .zig_test, .zig_test_obj => true,
-                .build, .cc, .cpp, .translate_c, .run => false,
+                .build, .check, .cc, .cpp, .translate_c, .run => false,
             },
             // Populated while parsing CLI args.
             .output_mode = undefined,
@@ -1124,13 +1140,19 @@ fn buildOutputType(
     defer create_module.link_inputs.deinit(gpa);
 
     var color: Color = Color.settingFromEnvironment(environ_map);
+    var error_format: ErrorFormat = .text;
     var n_jobs: ?u32 = null;
 
     switch (arg_mode) {
-        .build, .translate_c, .zig_test, .zig_test_obj, .run => {
+        .build, .check, .translate_c, .zig_test, .zig_test_obj, .run => {
             switch (arg_mode) {
                 .build => |m| {
                     create_module.opts.output_mode = m;
+                },
+                .check => {
+                    emit_bin = .no;
+                    emit_implib = .no;
+                    create_module.opts.output_mode = .Exe;
                 },
                 .translate_c => {
                     emit_bin = .no;
@@ -1236,6 +1258,17 @@ fn buildOutputType(
                         };
                         color = stringToEnum(Color, next_arg) orelse {
                             fatal("expected [auto|on|off] after --color, found {q}", .{next_arg});
+                        };
+                    } else if (mem.eql(u8, arg, "--error-format")) {
+                        const next_arg = args_iter.next() orelse {
+                            fatal("expected [text|json] after --error-format", .{});
+                        };
+                        error_format = stringToEnum(ErrorFormat, next_arg) orelse {
+                            fatal("expected [text|json] after --error-format, found {q}", .{next_arg});
+                        };
+                    } else if (mem.cutPrefix(u8, arg, "--error-format=")) |rest| {
+                        error_format = stringToEnum(ErrorFormat, rest) orelse {
+                            fatal("expected [text|json] after --error-format=, found {q}", .{rest});
                         };
                     } else if (mem.cutPrefix(u8, arg, "-j")) |str| {
                         const num = std.fmt.parseUnsigned(u32, str, 10) catch |err| {
@@ -3180,6 +3213,19 @@ fn buildOutputType(
         },
     }
 
+    if (arg_mode == .check) {
+        if (emit_bin != .no or
+            emit_asm != .no or
+            emit_llvm_ir != .no or
+            emit_llvm_bc != .no or
+            emit_docs != .no or
+            emit_h != .no or
+            emit_implib != .no)
+        {
+            fatal("`zig check` does not support -femit-* flags", .{});
+        }
+    }
+
     if (arg_mode == .zig_test_obj and !test_no_exec and listen == .none) {
         fatal("test-obj requires --test-no-exec", .{});
     }
@@ -3266,7 +3312,7 @@ fn buildOutputType(
 
         const name = switch (arg_mode) {
             .zig_test => "test",
-            .build, .cc, .cpp, .translate_c, .zig_test_obj, .run => fs.path.stem(fs.path.basename(src_path)),
+            .build, .check, .cc, .cpp, .translate_c, .zig_test_obj, .run => fs.path.stem(fs.path.basename(src_path)),
         };
 
         try create_module.modules.put(arena, name, .{
@@ -3854,7 +3900,7 @@ fn buildOutputType(
 
     {
         const root_prog_node = std.Progress.start(io, .{
-            .disable_printing = (color == .off),
+            .disable_printing = (color == .off or error_format == .json),
         });
         defer root_prog_node.end();
 
@@ -3862,7 +3908,7 @@ fn buildOutputType(
             return cmdTranslateC(comp, arena, null, null, root_prog_node, environ_map);
         }
 
-        updateModule(comp, color, root_prog_node) catch |err| switch (err) {
+        updateModule(comp, color, error_format, root_prog_node) catch |err| switch (err) {
             error.CompileErrorsReported => {
                 assert(listen == .none);
                 saveState(comp, incremental);
@@ -4869,7 +4915,7 @@ const UpdateModuleError = Compilation.UpdateError || error{
     /// Error occurred printing compilation errors to stderr.
     PrintingErrorsFailed,
 };
-fn updateModule(comp: *Compilation, color: Color, prog_node: std.Progress.Node) UpdateModuleError!void {
+fn updateModule(comp: *Compilation, color: Color, error_format: ErrorFormat, prog_node: std.Progress.Node) UpdateModuleError!void {
     try comp.update(prog_node);
 
     var errors = try comp.getAllErrorsAlloc();
@@ -4877,10 +4923,16 @@ fn updateModule(comp: *Compilation, color: Color, prog_node: std.Progress.Node) 
 
     if (errors.errorMessageCount() > 0) {
         const io = comp.io;
-        errors.renderToStderr(io, .{}, color) catch |err| switch (err) {
-            error.Canceled => |e| return e,
-            else => return error.PrintingErrorsFailed,
-        };
+        switch (error_format) {
+            .text => errors.renderToStderr(io, .{}, color) catch |err| switch (err) {
+                error.Canceled => |e| return e,
+                else => return error.PrintingErrorsFailed,
+            },
+            .json => ZestCheck.renderErrorBundleJson(errors, io) catch |err| switch (err) {
+                error.Canceled => |e| return e,
+                else => return error.PrintingErrorsFailed,
+            },
+        }
         return error.CompileErrorsReported;
     }
 }
@@ -5176,7 +5228,7 @@ fn jitCmdInner(
             }
         } else {
             const color = Color.settingFromEnvironment(environ_map);
-            updateModule(comp, color, root_prog_node) catch |err| switch (err) {
+            updateModule(comp, color, .text, root_prog_node) catch |err| switch (err) {
                 error.CompileErrorsReported => process.exit(2),
                 else => |e| return e,
             };

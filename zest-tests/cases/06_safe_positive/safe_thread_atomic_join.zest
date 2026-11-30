@@ -1,0 +1,23 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: Synchronized std.atomic.Value(u64) shared across joined threads is race-free.
+
+const std = @import("std");
+
+fn worker(counter: *std.atomic.Value(u64)) void {
+    _ = counter.fetchAdd(1, .monotonic);
+}
+
+fn work() !u64 {
+    var counter = std.atomic.Value(u64).init(0);
+    const t1 = try std.Thread.spawn(.{}, worker, .{&counter});
+    const t2 = try std.Thread.spawn(.{}, worker, .{&counter});
+    t1.join();
+    t2.join();
+    return counter.load(.monotonic);
+}
+
+pub fn main() void {
+    const v = work() catch return;
+    std.mem.doNotOptimizeAway(v);
+}

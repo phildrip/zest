@@ -1,0 +1,17 @@
+// EXPECT-ERROR: zest.own.use_after_free
+// PASS: 3
+// REF: rust/miri/tests/fail/dangling_pointers/use_after_free_write.rs
+// DESC: Writing to a heap-allocated slice after calling allocator.free().
+
+const std = @import("std");
+
+fn bad() !void {
+    const alloc = std.heap.page_allocator;
+    const buf = try alloc.alloc(u8, 16);
+    alloc.free(buf);
+    buf[0] = 99;
+}
+
+pub fn main() void {
+    bad() catch return;
+}

@@ -1,0 +1,17 @@
+// EXPECT-ERROR: zest.raw.many_ptr
+// PASS: 1
+// REF: swift/test/Sema/StrictMemorySafety/unsafe_buffer_pointer.swift
+// DESC: Unbounded many-item pointer [*]T indexing bypasses bounds safety.
+
+const std = @import("std");
+
+fn bad(p: [*]const u8, idx: usize) u8 {
+    return p[idx];
+}
+
+pub fn main() void {
+    var buf = [_]u8{ 1, 2, 3, 4 };
+    var idx: usize = 2;
+    std.mem.doNotOptimizeAway(&idx);
+    std.mem.doNotOptimizeAway(bad(&buf, idx));
+}

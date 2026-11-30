@@ -1,0 +1,23 @@
+// EXPECT-ERROR: zest.alias.slice_overlap
+// PASS: 2
+// REF: rust/miri/tests/fail/stacked_borrows/overlapping_mut_slices.rs
+// DESC: Passing two overlapping mutable slices of the same array violates exclusive borrowing.
+
+const std = @import("std");
+
+fn writeBoth(a: []u8, b: []u8) void {
+    a[4] = 1;
+    b[0] = 2;
+}
+
+fn bad() u8 {
+    var buf: [10]u8 = @splat(0);
+    const left = buf[0..6];
+    const right = buf[4..10];
+    writeBoth(left, right);
+    return buf[4];
+}
+
+pub fn main() void {
+    std.mem.doNotOptimizeAway(bad());
+}

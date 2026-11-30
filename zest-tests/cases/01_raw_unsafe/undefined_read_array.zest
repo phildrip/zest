@@ -1,0 +1,18 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// REF: rust/miri/tests/fail/uninit/uninit_byte_read.rs
+// DESC: Reading from an undefined stack array before initialization is forbidden.
+
+const std = @import("std");
+
+fn bad(idx: usize) u8 {
+    var buf: [16]u8 = undefined;
+    buf[0] = 42;
+    return buf[idx];
+}
+
+pub fn main() void {
+    var idx: usize = 5;
+    std.mem.doNotOptimizeAway(&idx);
+    std.mem.doNotOptimizeAway(bad(idx));
+}

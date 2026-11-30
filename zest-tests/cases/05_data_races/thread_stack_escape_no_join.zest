@@ -1,0 +1,20 @@
+// EXPECT-ERROR: zest.race.stack_escape
+// PASS: 4
+// REF: rust/tests/ui/threads-sendsync/spawn-local-ref.rs
+// DESC: Spawning a detached thread holding a pointer to a local stack variable.
+
+const std = @import("std");
+
+fn worker(p: *const u64) void {
+    std.mem.doNotOptimizeAway(p.*);
+}
+
+fn bad() !void {
+    var local: u64 = 42;
+    const t = try std.Thread.spawn(.{}, worker, .{&local});
+    t.detach();
+}
+
+pub fn main() void {
+    bad() catch return;
+}

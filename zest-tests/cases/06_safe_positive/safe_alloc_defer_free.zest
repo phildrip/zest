@@ -1,0 +1,18 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: Heap allocation properly paired with defer allocator.free().
+
+const std = @import("std");
+
+fn work() !u8 {
+    const alloc = std.heap.page_allocator;
+    const buf = try alloc.alloc(u8, 64);
+    defer alloc.free(buf);
+    @memset(buf, 3);
+    return buf[0];
+}
+
+pub fn main() void {
+    const v = work() catch return;
+    std.mem.doNotOptimizeAway(v);
+}

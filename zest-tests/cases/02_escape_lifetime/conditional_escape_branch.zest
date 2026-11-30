@@ -1,0 +1,22 @@
+// EXPECT-ERROR: zest.escape.local_ref
+// PASS: 2
+// REF: rust/tests/ui/nll/conditional-escape.rs
+// DESC: Escaping a local pointer along only one branch of an if is still a lifetime error.
+
+const std = @import("std");
+
+fn bad(cond: bool, fallback: *const u32) *const u32 {
+    var local: u32 = 55;
+    const p: *const u32 = &local;
+    if (cond) {
+        return p;
+    }
+    return fallback;
+}
+
+pub fn main() void {
+    var c: bool = false;
+    const fb: u32 = 1;
+    std.mem.doNotOptimizeAway(&c);
+    std.mem.doNotOptimizeAway(bad(c, &fb));
+}

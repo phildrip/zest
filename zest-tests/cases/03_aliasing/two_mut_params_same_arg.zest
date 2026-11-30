@@ -1,0 +1,21 @@
+// EXPECT-ERROR: zest.alias.mut_mut
+// PASS: 2
+// REF: swift/test/SILOptimizer/exclusivity_static_diagnostics.swift
+// DESC: Passing the same mutable variable as two separate mutable pointer parameters.
+
+const std = @import("std");
+
+fn addBoth(a: *u32, b: *u32) void {
+    a.* += 1;
+    b.* += 2;
+}
+
+fn bad() u32 {
+    var x: u32 = 5;
+    addBoth(&x, &x);
+    return x;
+}
+
+pub fn main() void {
+    std.mem.doNotOptimizeAway(bad());
+}

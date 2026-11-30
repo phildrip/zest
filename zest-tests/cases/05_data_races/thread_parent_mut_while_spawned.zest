@@ -1,0 +1,23 @@
+// EXPECT-ERROR: zest.race.shared_mut
+// PASS: 4
+// REF: rust/miri/tests/fail/data_race/read_write_race.rs
+// DESC: Mutating a variable on the parent thread while a spawned thread holds a borrow to it.
+
+const std = @import("std");
+
+fn reader(p: *const u64) void {
+    std.mem.doNotOptimizeAway(p.*);
+}
+
+fn bad() !u64 {
+    var x: u64 = 1;
+    const t = try std.Thread.spawn(.{}, reader, .{&x});
+    x = 2;
+    t.join();
+    return x;
+}
+
+pub fn main() void {
+    const v = bad() catch return;
+    std.mem.doNotOptimizeAway(v);
+}

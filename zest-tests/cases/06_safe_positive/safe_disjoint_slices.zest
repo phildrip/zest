@@ -1,0 +1,15 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: Non-overlapping mutable sub-slices (buf[0..4] and buf[4..8]) are disjoint and safe.
+
+const std = @import("std");
+
+fn copyDisjoint(dst: []u8, src: []const u8) void {
+    @memcpy(dst, src);
+}
+
+pub fn main() void {
+    var buf = [_]u8{ 1, 2, 3, 4, 0, 0, 0, 0 };
+    copyDisjoint(buf[4..8], buf[0..4]);
+    std.mem.doNotOptimizeAway(buf);
+}

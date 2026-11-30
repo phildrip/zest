@@ -1,0 +1,22 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: Clean ArrayList init, append, iterate (no mutation during borrow), and defer deinit.
+
+const std = @import("std");
+
+fn compute() !u32 {
+    const alloc = std.heap.page_allocator;
+    var list: std.ArrayList(u32) = .empty;
+    defer list.deinit(alloc);
+    for (0..8) |i| {
+        try list.append(alloc, @intCast(i));
+    }
+    var sum: u32 = 0;
+    for (list.items) |v| sum += v;
+    return sum;
+}
+
+pub fn main() void {
+    const v = compute() catch return;
+    std.mem.doNotOptimizeAway(v);
+}

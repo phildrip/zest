@@ -1,0 +1,15 @@
+// EXPECT-ERROR: zest.raw.inline_asm
+// PASS: 1
+// REF: rust/tests/ui/asm/unsafe-asm.rs
+// DESC: Inline assembly bypasses all compiler safety invariants and is forbidden in Zest.
+
+const std = @import("std");
+
+fn bad() void {
+    asm volatile ("nop");
+}
+
+pub fn main() void {
+    bad();
+    std.mem.doNotOptimizeAway(@as(u32, 0));
+}

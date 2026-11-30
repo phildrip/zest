@@ -1,0 +1,17 @@
+// EXPECT-ERROR: zest.raw.const_cast
+// PASS: 1
+// REF: rust/tests/ui/borrowck/borrowck-mutate-in-guard.rs
+// DESC: Stripping constness with @constCast to mutate immutable data is forbidden.
+
+const std = @import("std");
+
+fn bad(p: *const u32) void {
+    const m: *u32 = @constCast(p);
+    m.* = 99;
+}
+
+pub fn main() void {
+    var x: u32 = 1;
+    bad(&x);
+    std.mem.doNotOptimizeAway(x);
+}

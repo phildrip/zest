@@ -1,0 +1,22 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: Pure value arithmetic, structs, enums, and tagged unions with safe switch.
+
+const std = @import("std");
+
+const Shape = union(enum) {
+    circle: f64,
+    rect: struct { w: f64, h: f64 },
+};
+
+fn area(s: Shape) f64 {
+    return switch (s) {
+        .circle => |r| 3.141592653589793 * r * r,
+        .rect => |rc| rc.w * rc.h,
+    };
+}
+
+pub fn main() void {
+    const s: Shape = .{ .rect = .{ .w = 3.0, .h = 4.0 } };
+    std.mem.doNotOptimizeAway(area(s));
+}

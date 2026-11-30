@@ -1,0 +1,18 @@
+// EXPECT-ERROR: zest.raw.ptr_from_int
+// PASS: 1
+// REF: zig/test/cases/safety/@ptrFromInt with misaligned address.zig
+// DESC: Forging a pointer from an arbitrary integer address via @ptrFromInt is forbidden.
+
+const std = @import("std");
+
+fn bad(addr: usize) *u32 {
+    return @ptrFromInt(addr);
+}
+
+pub fn main() void {
+    var addr: usize = 0x1000;
+    std.mem.doNotOptimizeAway(&addr);
+    if (addr == 0) {
+        std.mem.doNotOptimizeAway(bad(addr));
+    }
+}

@@ -1,0 +1,16 @@
+// EXPECT-ERROR: zest.raw.ptr_cast
+// PASS: 1
+// REF: swift/test/Sema/StrictMemorySafety/unsafe_casts.swift
+// DESC: Reinterpreting a pointer type via @ptrCast is forbidden in Zest.
+
+const std = @import("std");
+
+fn bad(p: *u32) f32 {
+    const fp: *f32 = @ptrCast(p);
+    return fp.*;
+}
+
+pub fn main() void {
+    var x: u32 = 0x3f800000;
+    std.mem.doNotOptimizeAway(bad(&x));
+}

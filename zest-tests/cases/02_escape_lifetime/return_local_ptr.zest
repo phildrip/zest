@@ -1,0 +1,17 @@
+// EXPECT-ERROR: zest.escape.local_ref
+// PASS: 2
+// REF: rust/tests/ui/lifetimes/return-local-ref.rs
+// DESC: Returning a pointer to a stack-allocated local variable creates a dangling pointer.
+
+const std = @import("std");
+
+fn bad() *u32 {
+    var local: u32 = 42;
+    const p: *u32 = &local;
+    return p;
+}
+
+pub fn main() void {
+    const p = bad();
+    std.mem.doNotOptimizeAway(p);
+}

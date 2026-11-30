@@ -1,0 +1,22 @@
+// EXPECT-ERROR: zest.raw.bare_union
+// PASS: 1
+// REF: zig/test/cases/safety/bad union field access.zig
+// DESC: Untagged bare unions allow unchecked type punning and are forbidden in Zest.
+
+const std = @import("std");
+
+const Pun = union {
+    i: u32,
+    f: f32,
+};
+
+fn bad(val: u32) f32 {
+    const u = Pun{ .i = val };
+    return u.f;
+}
+
+pub fn main() void {
+    var v: u32 = 0x40000000;
+    std.mem.doNotOptimizeAway(&v);
+    std.mem.doNotOptimizeAway(bad(v));
+}

@@ -1,0 +1,19 @@
+// EXPECT-ERROR: zest.own.use_after_free
+// PASS: 3
+// REF: swift/test/SILOptimizer/moveonly_use_after_consume.swift
+// DESC: Dereferencing a single-item allocation after allocator.destroy().
+
+const std = @import("std");
+
+fn bad() !u64 {
+    const alloc = std.heap.page_allocator;
+    const ptr = try alloc.create(u64);
+    ptr.* = 1234;
+    alloc.destroy(ptr);
+    return ptr.*;
+}
+
+pub fn main() void {
+    const v = bad() catch return;
+    std.mem.doNotOptimizeAway(v);
+}
