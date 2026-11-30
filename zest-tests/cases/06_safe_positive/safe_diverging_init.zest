@@ -1,0 +1,21 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: Uninitialized variable initialized on the only non-returning branch is safe to read.
+
+const std = @import("std");
+
+fn compute(cond: bool) u32 {
+    var x: u32 = undefined;
+    if (cond) {
+        return 0;
+    } else {
+        x = 42;
+    }
+    return x;
+}
+
+pub fn main() void {
+    var c: bool = false;
+    std.mem.doNotOptimizeAway(&c);
+    std.mem.doNotOptimizeAway(compute(c));
+}

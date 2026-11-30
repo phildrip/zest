@@ -1,0 +1,19 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// REF: neon-review-pass1/uninit_via_ptr_var
+// DESC: Reading an uninitialized local indirectly through a pointer variable must be caught.
+
+const std = @import("std");
+
+fn bad() u32 {
+    var x: u32 = undefined;
+    var p: *u32 = &x;
+    std.mem.doNotOptimizeAway(&p);
+    const v = p.*;
+    x = 0;
+    return v;
+}
+
+pub fn main() void {
+    std.mem.doNotOptimizeAway(bad());
+}

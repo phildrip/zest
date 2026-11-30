@@ -1,0 +1,17 @@
+// EXPECT-ERROR: zest.raw.field_parent_ptr
+// PASS: 1
+// REF: neon-review-pass1/field_parent_ptr
+// DESC: @fieldParentPtr can forge OOB parent pointers without runtime checks and is forbidden in .zest.
+
+const std = @import("std");
+
+const Pair = struct { a: u32, b: u32 };
+
+fn bad(p: *u32) *Pair {
+    return @fieldParentPtr("b", p);
+}
+
+pub fn main() void {
+    var pair = Pair{ .a = 1, .b = 2 };
+    std.mem.doNotOptimizeAway(bad(&pair.b));
+}

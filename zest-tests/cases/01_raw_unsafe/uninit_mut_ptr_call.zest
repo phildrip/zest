@@ -1,0 +1,20 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// REF: neon-review-pass1/uninit_mut_ptr_call
+// DESC: Passing a mutable pointer to an uninitialized local into a function that may read it must be caught.
+
+const std = @import("std");
+
+fn readAndInc(p: *u32) void {
+    p.* +%= 1;
+}
+
+fn bad() u32 {
+    var x: u32 = undefined;
+    readAndInc(&x);
+    return x;
+}
+
+pub fn main() void {
+    std.mem.doNotOptimizeAway(bad());
+}

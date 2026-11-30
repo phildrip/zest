@@ -1,0 +1,23 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// REF: neon-review-pass1/uninit_loop_local
+// DESC: Reading an uninitialized local declared inside a while loop must be caught.
+
+const std = @import("std");
+
+fn bad(n: usize) u32 {
+    var sum: u32 = 0;
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        var x: u32 = undefined;
+        sum +%= x;
+        x = 1;
+    }
+    return sum;
+}
+
+pub fn main() void {
+    var n: usize = 1;
+    std.mem.doNotOptimizeAway(&n);
+    std.mem.doNotOptimizeAway(bad(n));
+}

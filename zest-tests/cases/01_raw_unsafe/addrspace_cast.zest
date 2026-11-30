@@ -1,0 +1,15 @@
+// EXPECT-ERROR: zest.raw.addrspace_cast
+// PASS: 1
+// REF: neon-review-pass1/addrspace_cast
+// DESC: @addrSpaceCast is forbidden in .zest files.
+
+const std = @import("std");
+
+fn bad(p: *u32) *u32 {
+    return @addrSpaceCast(p);
+}
+
+pub fn main() void {
+    var x: u32 = 1;
+    std.mem.doNotOptimizeAway(bad(&x));
+}

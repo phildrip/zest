@@ -1,0 +1,20 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// REF: neon-review-pass1/uninit_slice_arg_call
+// DESC: Passing a slice of an uninitialized array to a function that reads it must be caught.
+
+const std = @import("std");
+
+fn first(s: []const u8) u8 {
+    return s[0];
+}
+
+fn bad() u8 {
+    var buf: [16]u8 = undefined;
+    buf[15] = 0;
+    return first(&buf);
+}
+
+pub fn main() void {
+    std.mem.doNotOptimizeAway(bad());
+}

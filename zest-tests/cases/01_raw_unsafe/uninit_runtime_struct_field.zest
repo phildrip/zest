@@ -1,0 +1,19 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// REF: neon-review-pass2/uninit_runtime_struct_field
+// DESC: Reading a field from a runtime-constructed struct with an undefined field must be caught.
+
+const std = @import("std");
+
+const Pair = struct { a: u32, b: u32 };
+
+fn bad(x: u32) u32 {
+    const s = Pair{ .a = x, .b = undefined };
+    return s.b;
+}
+
+pub fn main() void {
+    var x: u32 = 7;
+    std.mem.doNotOptimizeAway(&x);
+    std.mem.doNotOptimizeAway(bad(x));
+}

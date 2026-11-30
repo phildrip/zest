@@ -1,0 +1,21 @@
+// EXPECT-ERROR: zest.alias.mut_mut
+// PASS: 2
+// REF: neon-review-pass2/stored_ptr_alias
+// DESC: Storing two mutable pointers to the same variable in local vars and mutating through both.
+
+const std = @import("std");
+
+fn bad() u32 {
+    var x: u32 = 10;
+    var p: *u32 = &x;
+    var q: *u32 = &x;
+    std.mem.doNotOptimizeAway(&p);
+    std.mem.doNotOptimizeAway(&q);
+    p.* += 1;
+    q.* += 2;
+    return p.* + q.*;
+}
+
+pub fn main() void {
+    std.mem.doNotOptimizeAway(bad());
+}

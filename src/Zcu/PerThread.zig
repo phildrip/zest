@@ -2117,6 +2117,10 @@ fn analyzeNavType(
     const ty_src = block.src(.{ .node_offset_var_decl_ty = .zero });
     const init_src = block.src(.{ .node_offset_var_decl_init = .zero });
 
+    if (zir_decl.linkage == .@"extern") {
+        try ZestCheck.checkExtern(&sema, &block, block.nodeOffset(.zero));
+    }
+
     const type_body = zir_decl.type_body orelse {
         // There is no type annotation, so we just need to use the declaration's value.
         // If the value had already been re-analyzed, it would have resolved the `nav_ty` unit as

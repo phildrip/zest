@@ -36,6 +36,7 @@ const Cache = std.Build.Cache;
 const LowerZon = @import("Sema/LowerZon.zig");
 const arith = @import("Sema/arith.zig");
 const Module = @import("Module.zig");
+const ZestCheck = @import("ZestCheck.zig");
 
 pt: Zcu.PerThread,
 /// Alias to `zcu.gpa`.
@@ -5768,7 +5769,11 @@ fn zirSetFloatMode(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstD
 fn zirSetRuntimeSafety(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!void {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
     const operand_src = block.builtinCallArgSrc(inst_data.src_node, 0);
-    block.want_safety = try sema.resolveConstBool(block, operand_src, inst_data.operand, .{ .simple = .operand_setRuntimeSafety });
+    const want_safety = try sema.resolveConstBool(block, operand_src, inst_data.operand, .{ .simple = .operand_setRuntimeSafety });
+    if (!want_safety) {
+        try ZestCheck.checkSetRuntimeSafetyFalse(sema, block, block.nodeOffset(inst_data.src_node));
+    }
+    block.want_safety = want_safety;
 }
 
 fn zirBreak(sema: *Sema, start_block: *Block, inst: Zir.Inst.Index) CompileError!void {
@@ -7283,7 +7288,11 @@ fn analyzeCall(
         sema.inst_map.putAssumeCapacityNoClobber(fn_zir_info.param_body[arg_idx], arg);
     }
 
-    const need_debug_scope = !block.isComptime() and !block.is_typeof and !block.ownerModule().strip;
+    const owner_is_zest = switch (sema.owner.unwrap()) {
+        .func => |f| zcu.fileByIndex(zcu.navFileScopeIndex(zcu.funcInfo(f).owner_nav)).isZest(),
+        else => block.getFileScope(zcu).isZest(),
+    };
+    const need_debug_scope = !block.isComptime() and !block.is_typeof and (!block.ownerModule().strip or owner_is_zest);
     const block_inst: Air.Inst.Index = @fromBackingInt(@intCast(sema.air_instructions.len));
     try sema.air_instructions.append(gpa, .{
         .tag = if (need_debug_scope) .dbg_inline_block else .block,
@@ -9191,6 +9200,8 @@ fn zirIntFromPtr(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
+    const src = block.nodeOffset(inst_data.src_node);
+    try ZestCheck.checkIntFromPtr(sema, block, src);
     const ptr_src = block.builtinCallArgSrc(inst_data.src_node, 0);
     const operand = sema.resolveInst(inst_data.operand);
     const operand_ty = sema.typeOf(operand);
@@ -15074,6 +15085,8 @@ fn analyzeArithmetic(
     if (lhs_zig_ty_tag == .pointer) {
         if (rhs_zig_ty_tag == .pointer) {
             if (lhs_ty.ptrSize(zcu) != .slice and rhs_ty.ptrSize(zcu) != .slice) {
+                try ZestCheck.checkPtrSize(sema, block, lhs_src, lhs_ty.ptrSize(zcu));
+                try ZestCheck.checkPtrSize(sema, block, rhs_src, rhs_ty.ptrSize(zcu));
                 if (zir_tag != .sub) {
                     return sema.failWithInvalidPtrArithmetic(block, src, "pointer-pointer", "subtraction");
                 }
@@ -15152,6 +15165,7 @@ fn analyzeArithmetic(
             switch (lhs_ty.ptrSize(zcu)) {
                 .one, .slice => {},
                 .many, .c => {
+                    try ZestCheck.checkPtrSize(sema, block, src, lhs_ty.ptrSize(zcu));
                     const air_tag: Air.Inst.Tag = switch (zir_tag) {
                         .add => .ptr_add,
                         .sub => .ptr_sub,
@@ -15349,6 +15363,7 @@ fn zirAsm(
 
     const extra = sema.code.extraData(Zir.Inst.Asm, extended.operand);
     const src = block.nodeOffset(extra.data.src_node);
+    try ZestCheck.checkInlineAsm(sema, block, src);
     const ret_ty_src = block.src(.{ .node_offset_asm_ret_ty = extra.data.src_node });
     const small: Zir.Inst.Asm.Small = @bitCast(extended.small);
     const outputs_len = small.outputs_len;
@@ -18461,6 +18476,7 @@ fn zirPtrType(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air
 
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].ptr_type;
     const extra = sema.code.extraData(Zir.Inst.PtrType, inst_data.payload_index);
+    try ZestCheck.checkPtrSize(sema, block, block.nodeOffset(extra.data.src_node), inst_data.size);
     const elem_ty_src = block.src(.{ .node_offset_ptr_elem = extra.data.src_node });
     const sentinel_src = block.src(.{ .node_offset_ptr_sentinel = extra.data.src_node });
     const align_src = block.src(.{ .node_offset_ptr_align = extra.data.src_node });
@@ -20072,6 +20088,7 @@ fn zirReifyPointer(
     const size_coerced = try sema.coerce(block, size_ty, size_uncoerced, size_src);
     const size_val = try sema.resolveConstDefinedValue(block, size_src, size_coerced, .{ .simple = .pointer_size });
     const size = try sema.interpretStdLangType(block, size_src, size_val, std.lang.Type.Pointer.Size);
+    try ZestCheck.checkPtrSize(sema, block, src, size);
 
     const attrs_uncoerced = sema.resolveInst(extra.attrs);
     const attrs_coerced = try sema.coerce(block, attrs_ty, attrs_uncoerced, attrs_src);
@@ -20646,6 +20663,9 @@ fn zirReifyUnion(
             .auto => break :ty .{ arg_ty.toType(), null },
         }
     };
+    if (explicit_tag_ty == null) {
+        try ZestCheck.checkBareUnion(sema, block, src);
+    }
 
     // `field_types_arr` and `field_attrs_arr` are already deduplicated by the InternPool!
     std.hash.autoHash(&hasher, field_types_arr);
@@ -21150,6 +21170,7 @@ fn zirCVaArg(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) C
     const zcu = sema.pt.zcu;
     const extra = sema.code.extraData(Zir.Inst.BinNode, extended.operand).data;
     const src = block.nodeOffset(extra.node);
+    try ZestCheck.checkExtern(sema, block, src);
     const va_list_src = block.builtinCallArgSrc(extra.node, 0);
     const ty_src = block.builtinCallArgSrc(extra.node, 1);
 
@@ -21176,6 +21197,7 @@ fn zirCVaArg(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) C
 fn zirCVaCopy(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) CompileError!Air.Inst.Ref {
     const extra = sema.code.extraData(Zir.Inst.UnNode, extended.operand).data;
     const src = block.nodeOffset(extra.node);
+    try ZestCheck.checkExtern(sema, block, src);
     const va_list_src = block.builtinCallArgSrc(extra.node, 0);
 
     const va_list_ref = try sema.resolveVaListRef(block, va_list_src, extra.operand);
@@ -21188,6 +21210,7 @@ fn zirCVaCopy(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) 
 fn zirCVaEnd(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) CompileError!Air.Inst.Ref {
     const extra = sema.code.extraData(Zir.Inst.UnNode, extended.operand).data;
     const src = block.nodeOffset(extra.node);
+    try ZestCheck.checkExtern(sema, block, src);
     const va_list_src = block.builtinCallArgSrc(extra.node, 0);
 
     const va_list_ref = try sema.resolveVaListRef(block, va_list_src, extra.operand);
@@ -21200,6 +21223,7 @@ fn zirCVaEnd(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) C
 fn zirCVaStart(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) CompileError!Air.Inst.Ref {
     const src_node: std.zig.Ast.Node.Offset = @fromBackingInt(@intCast(@as(i32, @bitCast(extended.operand))));
     const src = block.nodeOffset(src_node);
+    try ZestCheck.checkExtern(sema, block, src);
 
     const va_list_ty = try sema.getStdLangType(src, .VaList);
     try sema.requireRuntimeBlock(block, src, null);
@@ -21461,6 +21485,7 @@ fn zirPtrFromInt(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = block.nodeOffset(inst_data.src_node);
+    try ZestCheck.checkPtrFromInt(sema, block, src);
 
     const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
 
@@ -21819,6 +21844,8 @@ fn ptrCastFull(
     const comp = zcu.comp;
     const gpa = comp.gpa;
     const io = comp.io;
+
+    try ZestCheck.checkPtrCastFlags(sema, block, src, flags);
 
     const operand_ty = sema.typeOf(operand);
 
@@ -22430,6 +22457,7 @@ fn zirPtrCastNoDest(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.Inst
     const flags: Zir.Inst.FullPtrCastFlags = @bitCast(@as(FlagsInt, @truncate(extended.small)));
     const extra = sema.code.extraData(Zir.Inst.UnNode, extended.operand).data;
     const src = block.nodeOffset(extra.node);
+    try ZestCheck.checkPtrCastFlags(sema, block, src, flags);
     const operand_src = block.src(.{ .node_offset_ptrcast_operand = extra.node });
     const operand = sema.resolveInst(extra.operand);
     const operand_ty = sema.typeOf(operand);
@@ -24044,6 +24072,7 @@ fn zirFieldParentPtr(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.Ins
     const flags: Zir.Inst.FullPtrCastFlags = @bitCast(@as(FlagsInt, @truncate(extended.small)));
     assert(!flags.ptr_cast);
     const inst_src = block.nodeOffset(extra.src_node);
+    try ZestCheck.checkFieldParentPtr(sema, block, inst_src);
     const field_name_src = block.builtinCallArgSrc(extra.src_node, 0);
     const field_ptr_src = block.builtinCallArgSrc(extra.src_node, 1);
 
@@ -25326,6 +25355,7 @@ fn zirBuiltinExtern(
     const ip = &zcu.intern_pool;
     const extra = sema.code.extraData(Zir.Inst.BinNode, extended.operand).data;
     const src = block.nodeOffset(extra.node);
+    try ZestCheck.checkExtern(sema, block, src);
     const ty_src = block.builtinCallArgSrc(extra.node, 0);
     const options_src = block.builtinCallArgSrc(extra.node, 1);
 
@@ -26322,6 +26352,7 @@ fn fieldVal(
             if (field_name.eqlSlice("len", ip)) {
                 return Air.internedToRef((try pt.intValue(.usize, inner_ty.arrayLen(zcu))).toIntern());
             } else if (field_name.eqlSlice("ptr", ip) and is_pointer_to) {
+                try ZestCheck.checkPtrSize(sema, block, field_name_src, .many);
                 const ptr_info = object_ty.ptrInfo(zcu);
                 const result_ty = try pt.ptrType(.{
                     .child = Type.fromInterned(ptr_info.child).childType(zcu).toIntern(),
@@ -26351,6 +26382,7 @@ fn fieldVal(
             const ptr_info = inner_ty.ptrInfo(zcu);
             if (ptr_info.flags.size == .slice) {
                 if (field_name.eqlSlice("ptr", ip)) {
+                    try ZestCheck.checkPtrSize(sema, block, field_name_src, .many);
                     const slice = if (is_pointer_to)
                         try sema.analyzeLoad(block, src, object, object_src)
                     else
@@ -26618,6 +26650,7 @@ fn fieldPtr(
                 const int_val = try pt.intValue(.usize, inner_ty.arrayLen(zcu));
                 return uavRef(sema, int_val);
             } else if (field_name.eqlSlice("ptr", ip) and is_pointer_to) {
+                try ZestCheck.checkPtrSize(sema, block, field_name_src, .many);
                 const ptr_info = object_ty.ptrInfo(zcu);
                 const new_ptr_ty = try pt.ptrType(.{
                     .child = Type.fromInterned(ptr_info.child).childType(zcu).toIntern(),
@@ -26667,6 +26700,7 @@ fn fieldPtr(
             const attr_ptr_ty = if (is_pointer_to) object_ty else object_ptr_ty;
 
             if (field_name.eqlSlice("ptr", ip)) {
+                try ZestCheck.checkPtrSize(sema, block, field_name_src, .many);
                 const result_ty = try attr_ptr_ty.fieldPtrType(Value.slice_ptr_index, pt);
                 if (try sema.resolveDefinedValue(block, object_ptr_src, inner_ptr)) |val| {
                     return Air.internedToRef((try val.ptrField(Value.slice_ptr_index, pt)).toIntern());
@@ -27446,6 +27480,7 @@ fn elemPtrOneLayerOnly(
     switch (indexable_ty.ptrSize(zcu)) {
         .slice => return sema.elemPtrSlice(block, src, indexable_src, indexable, elem_index_src, elem_index, oob_safety),
         .many, .c => {
+            try ZestCheck.checkPtrSize(sema, block, src, indexable_ty.ptrSize(zcu));
             const maybe_ptr_val = try sema.resolveDefinedValue(block, indexable_src, indexable);
             const maybe_index_val = try sema.resolveDefinedValue(block, elem_index_src, elem_index);
             const maybe_index: ?u64 = if (maybe_index_val) |val| val.toUnsignedInt(zcu) else null;
@@ -27509,6 +27544,7 @@ fn elemVal(
             switch (indexable_ty.ptrSize(zcu)) {
                 .slice => return sema.elemValSlice(block, src, indexable_src, indexable, elem_index_src, elem_index, oob_safety),
                 .many, .c => {
+                    try ZestCheck.checkPtrSize(sema, block, src, indexable_ty.ptrSize(zcu));
                     const maybe_indexable_val = try sema.resolveDefinedValue(block, indexable_src, indexable);
                     const maybe_index_val = try sema.resolveDefinedValue(block, elem_index_src, elem_index);
 
@@ -31627,6 +31663,7 @@ fn analyzeSlice(
                 }
             },
             .many, .c => {
+                try ZestCheck.checkPtrSize(sema, block, ptr_src, ptr_ptr_child_ty.ptrSize(zcu));
                 ptr_sentinel = ptr_ptr_child_ty.sentinel(zcu);
                 ptr_or_slice = try sema.analyzeLoad(block, src, ptr_ptr, ptr_src);
                 slice_ty = ptr_ptr_child_ty;
@@ -35531,6 +35568,12 @@ fn zirUnionDecl(
     };
 
     const union_decl = sema.code.getUnionDecl(inst);
+    switch (union_decl.kind) {
+        .tagged_explicit, .tagged_enum, .tagged_enum_explicit => {},
+        .auto, .@"extern", .@"packed", .packed_explicit => {
+            try ZestCheck.checkBareUnion(sema, block, src);
+        },
+    }
 
     const captures = try sema.getCaptures(block, src, union_decl.captures, union_decl.capture_names);
 

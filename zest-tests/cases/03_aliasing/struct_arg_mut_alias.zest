@@ -1,0 +1,23 @@
+// EXPECT-ERROR: zest.alias.mut_mut
+// PASS: 2
+// REF: neon-review-pass2/struct_arg_alias
+// DESC: Passing two mutable pointers to the same variable inside a struct literal argument.
+
+const std = @import("std");
+
+const Refs = struct { a: *u32, b: *u32 };
+
+fn bump(r: Refs) void {
+    r.a.* += 1;
+    r.b.* += 2;
+}
+
+fn bad() u32 {
+    var x: u32 = 10;
+    bump(.{ .a = &x, .b = &x });
+    return x;
+}
+
+pub fn main() void {
+    std.mem.doNotOptimizeAway(bad());
+}

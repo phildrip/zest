@@ -1,0 +1,18 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// REF: neon-review-pass1/uninit_partial_undef_write
+// DESC: Writing undefined to a struct field and then reading it must be caught.
+
+const std = @import("std");
+
+const Pair = struct { a: u32, b: u32 };
+
+fn bad() u32 {
+    var s = Pair{ .a = 1, .b = 2 };
+    s.a = undefined;
+    return s.a;
+}
+
+pub fn main() void {
+    std.mem.doNotOptimizeAway(bad());
+}

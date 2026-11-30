@@ -1,0 +1,18 @@
+// EXPECT-ERROR: zest.raw.runtime_safety_off
+// PASS: 1
+// REF: neon-review-pass1/set_runtime_safety_false
+// DESC: Disabling runtime safety via @setRuntimeSafety(false) is forbidden in .zest.
+
+const std = @import("std");
+
+fn bad(s: []const u8, idx: usize) u8 {
+    @setRuntimeSafety(false);
+    return s[idx];
+}
+
+pub fn main() void {
+    const buf = [_]u8{ 1, 2, 3 };
+    var idx: usize = 1;
+    std.mem.doNotOptimizeAway(&idx);
+    std.mem.doNotOptimizeAway(bad(&buf, idx));
+}

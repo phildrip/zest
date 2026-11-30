@@ -1,0 +1,15 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// REF: neon-review-pass1/uninit_const_undef
+// DESC: Reading a const initialized to undefined must be caught.
+
+const std = @import("std");
+
+fn bad() u32 {
+    const x: u32 = undefined;
+    return x +% 1;
+}
+
+pub fn main() void {
+    std.mem.doNotOptimizeAway(bad());
+}

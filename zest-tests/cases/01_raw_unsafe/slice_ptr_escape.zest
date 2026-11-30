@@ -1,0 +1,16 @@
+// EXPECT-ERROR: zest.raw.many_ptr
+// PASS: 1
+// REF: neon-review-pass1/slice_ptr_escape
+// DESC: Accessing slice.ptr produces an unbounded [*]T many-pointer and is forbidden in .zest.
+
+const std = @import("std");
+
+fn bad(s: []u8) u8 {
+    const p = s.ptr;
+    return p[0];
+}
+
+pub fn main() void {
+    var buf = [_]u8{ 1, 2, 3, 4 };
+    std.mem.doNotOptimizeAway(bad(&buf));
+}
