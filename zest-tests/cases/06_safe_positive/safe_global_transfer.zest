@@ -1,0 +1,21 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: Transferring ownership of a heap allocation to a module-level global is not a leak.
+
+const std = @import("std");
+
+var g_buf: ?[]u8 = null;
+
+fn initGlobal(alloc: std.mem.Allocator) !void {
+    if (g_buf == null) {
+        g_buf = try alloc.alloc(u8, 16);
+    }
+}
+
+pub fn main() void {
+    initGlobal(std.heap.page_allocator) catch return;
+    if (g_buf) |b| {
+        std.heap.page_allocator.free(b);
+        g_buf = null;
+    }
+}

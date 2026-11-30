@@ -1,0 +1,17 @@
+// EXPECT-ERROR: zest.own.use_after_free
+// PASS: 3
+// REF: neon-review-pass3/finding-11b
+// DESC: Calling inline ArrayList.appendNTimes after list.deinit is use-after-free.
+
+const std = @import("std");
+
+fn bad(alloc: std.mem.Allocator) !void {
+    var list: std.ArrayList(u32) = .empty;
+    try list.append(alloc, 1);
+    list.deinit(alloc);
+    try list.appendNTimes(alloc, 42, 4);
+}
+
+pub fn main() void {
+    bad(std.heap.page_allocator) catch return;
+}

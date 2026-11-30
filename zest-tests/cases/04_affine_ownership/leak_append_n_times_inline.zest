@@ -1,0 +1,17 @@
+// EXPECT-ERROR: zest.own.leak
+// PASS: 3
+// REF: neon-review-pass3/finding-11a
+// DESC: Allocating via inline ArrayList.appendNTimes without deinit leaks.
+
+const std = @import("std");
+
+fn bad(alloc: std.mem.Allocator) !usize {
+    var list: std.ArrayList(u32) = .empty;
+    try list.appendNTimes(alloc, 42, 4);
+    return list.items.len;
+}
+
+pub fn main() void {
+    const n = bad(std.heap.page_allocator) catch return;
+    std.mem.doNotOptimizeAway(n);
+}

@@ -1,0 +1,23 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: Distinct constant array element indices holding separate allocations are tracked independently.
+
+const std = @import("std");
+
+fn work(alloc: std.mem.Allocator) !u8 {
+    var arr: [2][]u8 = .{ &.{}, &.{} };
+    arr[0] = try alloc.alloc(u8, 4);
+    errdefer alloc.free(arr[0]);
+    arr[1] = try alloc.alloc(u8, 4);
+    arr[0][0] = 10;
+    arr[1][0] = 20;
+    const sum = arr[0][0] + arr[1][0];
+    alloc.free(arr[0]);
+    alloc.free(arr[1]);
+    return sum;
+}
+
+pub fn main() void {
+    const v = work(std.heap.page_allocator) catch return;
+    std.mem.doNotOptimizeAway(v);
+}

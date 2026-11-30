@@ -1,0 +1,19 @@
+// EXPECT-ERROR: zest.own.leak
+// PASS: 3
+// REF: neon-review-pass3/finding-10
+// DESC: Storing allocator result into an error-union var then unwrapping with try must still track leaks.
+
+const std = @import("std");
+
+fn bad(alloc: std.mem.Allocator) !u8 {
+    var eu = alloc.alloc(u8, 8);
+    std.mem.doNotOptimizeAway(&eu);
+    const buf = try eu;
+    buf[0] = 5;
+    return buf[0];
+}
+
+pub fn main() void {
+    const v = bad(std.heap.page_allocator) catch return;
+    std.mem.doNotOptimizeAway(v);
+}

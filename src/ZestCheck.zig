@@ -13,6 +13,7 @@ const Zir = std.zig.Zir;
 
 const log = std.log.scoped(.zest_check);
 const ZestEscapeAlias = @import("ZestEscapeAlias.zig");
+const ZestAffine = @import("ZestAffine.zig");
 
 pub const Note = struct {
     src_loc: Zcu.LazySrcLoc,
@@ -1222,6 +1223,7 @@ pub fn checkFunc(
     _ = try checker.analyzeBody(air.getMainBody(), &state, true);
 
     try ZestEscapeAlias.checkFunc(zcu, func_index, air, anal_unit);
+    try ZestAffine.checkFunc(zcu, func_index, air, anal_unit);
 }
 
 pub const RenderJsonError = std.zig.ErrorBundle.RenderToStderrError || Io.Writer.Error;

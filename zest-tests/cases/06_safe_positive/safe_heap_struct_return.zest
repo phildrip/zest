@@ -1,0 +1,22 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: Returning a heap-allocated struct containing an owned heap buffer transfers ownership of both.
+
+const std = @import("std");
+
+const Node = struct { val: u32, buf: []u8 };
+
+fn makeNode(alloc: std.mem.Allocator) !*Node {
+    const n = try alloc.create(Node);
+    errdefer alloc.destroy(n);
+    n.val = 1;
+    n.buf = try alloc.alloc(u8, 8);
+    return n;
+}
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    const n = makeNode(alloc) catch return;
+    alloc.free(n.buf);
+    alloc.destroy(n);
+}

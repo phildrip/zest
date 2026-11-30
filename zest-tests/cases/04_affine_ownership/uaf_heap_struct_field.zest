@@ -1,0 +1,22 @@
+// EXPECT-ERROR: zest.own.use_after_free
+// PASS: 3
+// REF: neon-review-pass3/finding-7
+// DESC: Using a buffer stored in a heap-allocated struct field after freeing it is UAF.
+
+const std = @import("std");
+
+const Node = struct { buf: []u8 };
+
+fn bad(alloc: std.mem.Allocator) !u8 {
+    const n = try alloc.create(Node);
+    defer alloc.destroy(n);
+    n.buf = try alloc.alloc(u8, 8);
+    n.buf[0] = 42;
+    alloc.free(n.buf);
+    return n.buf[0];
+}
+
+pub fn main() void {
+    const v = bad(std.heap.page_allocator) catch return;
+    std.mem.doNotOptimizeAway(v);
+}

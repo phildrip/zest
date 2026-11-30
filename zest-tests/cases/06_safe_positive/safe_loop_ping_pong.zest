@@ -1,0 +1,23 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: Ping-pong loop allocating cur before freeing prev and freeing prev after the loop is safe.
+
+const std = @import("std");
+
+fn work(alloc: std.mem.Allocator, n: usize) !void {
+    var prev: ?[]u8 = null;
+    errdefer if (prev) |p| alloc.free(p);
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        const cur = try alloc.alloc(u8, 8);
+        if (prev) |p| alloc.free(p);
+        prev = cur;
+    }
+    if (prev) |p| alloc.free(p);
+}
+
+pub fn main() void {
+    var n: usize = 2;
+    std.mem.doNotOptimizeAway(&n);
+    work(std.heap.page_allocator, n) catch return;
+}

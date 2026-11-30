@@ -1,0 +1,18 @@
+// EXPECT-ERROR: zest.own.leak
+// PASS: 3
+// REF: neon-review-pass3/finding-15
+// DESC: ArenaAllocator used for allocation without arena.deinit() leaks.
+
+const std = @import("std");
+
+fn bad() !u8 {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    const s = try arena.allocator().alloc(u8, 8);
+    s[0] = 1;
+    return s[0];
+}
+
+pub fn main() void {
+    const v = bad() catch return;
+    std.mem.doNotOptimizeAway(v);
+}

@@ -1,0 +1,28 @@
+// EXPECT-ERROR: zest.own.double_free
+// PASS: 3
+// REF: neon-review-pass3-p2/finding-2
+// DESC: Narrowing an optional struct field in if/else must not wipe sibling fields in the struct slot.
+
+const std = @import("std");
+
+const Pair = struct { a: []u8, opt: ?[]u8 };
+
+fn bad(alloc: std.mem.Allocator, cond: bool) !void {
+    const a = try alloc.alloc(u8, 8);
+    errdefer alloc.free(a);
+    const opt: ?[]u8 = if (cond) try alloc.alloc(u8, 8) else null;
+    const p: Pair = .{ .a = a, .opt = opt };
+    if (p.opt) |b| {
+        alloc.free(b);
+        alloc.free(p.a);
+    } else {
+        alloc.free(p.a);
+        alloc.free(p.a);
+    }
+}
+
+pub fn main() void {
+    var c: bool = false;
+    std.mem.doNotOptimizeAway(&c);
+    bad(std.heap.page_allocator, c) catch return;
+}

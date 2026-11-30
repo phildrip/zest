@@ -1,0 +1,27 @@
+// EXPECT-ERROR: zest.own.use_after_free
+// PASS: 3
+// REF: neon-review-pass3/finding-3
+// DESC: Reading an alias after conditional free + variable reassignment must be caught as UAF.
+
+const std = @import("std");
+
+fn bad(alloc: std.mem.Allocator, cond: bool) !u8 {
+    var buf = try alloc.alloc(u8, 16);
+    buf[0] = 7;
+    const alias = buf;
+    if (cond) {
+        alloc.free(buf);
+        buf = try alloc.alloc(u8, 32);
+        buf[0] = 9;
+    }
+    const v = alias[0];
+    alloc.free(buf);
+    return v;
+}
+
+pub fn main() void {
+    var c: bool = true;
+    std.mem.doNotOptimizeAway(&c);
+    const v = bad(std.heap.page_allocator, c) catch return;
+    std.mem.doNotOptimizeAway(v);
+}

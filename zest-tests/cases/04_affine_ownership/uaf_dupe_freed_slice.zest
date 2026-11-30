@@ -1,0 +1,18 @@
+// EXPECT-ERROR: zest.own.use_after_free
+// PASS: 3
+// REF: neon-review-pass3/finding-13a
+// DESC: Passing a freed slice to allocator.dupe() is use-after-free.
+
+const std = @import("std");
+
+fn bad(alloc: std.mem.Allocator) ![]u8 {
+    const buf = try alloc.alloc(u8, 8);
+    buf[0] = 3;
+    alloc.free(buf);
+    return try alloc.dupe(u8, buf);
+}
+
+pub fn main() void {
+    const d = bad(std.heap.page_allocator) catch return;
+    std.heap.page_allocator.free(d);
+}

@@ -80,6 +80,7 @@ const AllocState = struct {
     stored_borrows: []const Borrow = &.{},
     arg_target: bool = false,
     global_target: ?InternPool.Nav.Index = null,
+    spill_src_alloc: ?u32 = null,
 };
 
 const AnalysisState = struct {
@@ -1114,6 +1115,10 @@ const Checker = struct {
                 d.stored_place = s.stored_place;
                 changed = true;
             }
+            if (d.spill_src_alloc == null and s.spill_src_alloc != null) {
+                d.spill_src_alloc = s.spill_src_alloc;
+                changed = true;
+            }
             const merged_sb = try self.mergeBorrowLists(d.stored_borrows, s.stored_borrows);
             if (merged_sb.len != d.stored_borrows.len) {
                 d.stored_borrows = merged_sb;
@@ -1369,10 +1374,10 @@ const Checker = struct {
         state.borrows.items.len = write_idx;
     }
 
-    fn clearBorrowsTargetingAlloc(self: *Checker, state: *AnalysisState, target_aidx: u32) Allocator.Error!void {
+    fn clearBorrowsForRoot(self: *Checker, state: *AnalysisState, target_root: PlaceRoot) Allocator.Error!void {
         var write_idx: usize = 0;
         for (state.borrows.items) |b| {
-            if (b.place.root == .local_alloc and b.place.root.local_alloc == target_aidx) continue;
+            if (rootsEqual(b.place.root, target_root)) continue;
             state.borrows.items[write_idx] = b;
             write_idx += 1;
         }
@@ -1382,7 +1387,7 @@ const Checker = struct {
             if (as.stored_borrows.len == 0) continue;
             var has_target = false;
             for (as.stored_borrows) |sb| {
-                if (sb.place.root == .local_alloc and sb.place.root.local_alloc == target_aidx) {
+                if (rootsEqual(sb.place.root, target_root)) {
                     has_target = true;
                     break;
                 }
@@ -1390,11 +1395,39 @@ const Checker = struct {
             if (!has_target) continue;
             var kept: std.ArrayList(Borrow) = .empty;
             for (as.stored_borrows) |sb| {
-                if (sb.place.root == .local_alloc and sb.place.root.local_alloc == target_aidx) continue;
+                if (rootsEqual(sb.place.root, target_root)) continue;
                 try kept.append(self.arena, sb);
             }
             as.stored_borrows = kept.items;
         }
+    }
+
+    fn clearBorrowsTargetingAlloc(self: *Checker, state: *AnalysisState, target_aidx: u32) Allocator.Error!void {
+        return self.clearBorrowsForRoot(state, .{ .local_alloc = target_aidx });
+    }
+
+    fn isMemAllocatorFreeOrDestroy(self: *const Checker, callee: Air.Inst.Ref, args: []const Air.Inst.Ref) bool {
+        if (args.len < 2) return false;
+        const ip = &self.zcu.intern_pool;
+        if (!isMemAllocatorType(self.air.typeOf(args[0], ip), self.zcu)) return false;
+        const ip_idx = callee.toInterned() orelse return false;
+        const Value = @import("Value.zig");
+        const nav = Value.fromInterned(ip_idx).pointerNav(self.zcu) orelse return false;
+        const nav_obj = ip.getNav(nav);
+        const orig_nav = blk: {
+            if (nav_obj.resolved) |r| {
+                if (r.value != .none and ip.indexToKey(r.value) == .func) {
+                    const f = ip.indexToKey(r.value).func;
+                    if (f.generic_owner != .none) break :blk ip.funcDeclInfo(f.generic_owner).owner_nav;
+                }
+            }
+            break :blk nav;
+        };
+        const orig_obj = ip.getNav(orig_nav);
+        const fqn = orig_obj.fqn.toSlice(ip);
+        const name = orig_obj.name.toSlice(ip);
+        return std.mem.indexOf(u8, fqn, "mem.Allocator.") != null and
+            (std.mem.eql(u8, name, "free") or std.mem.eql(u8, name, "destroy"));
     }
 
     // -----------------------------------------------------------------------
@@ -2038,7 +2071,8 @@ const Checker = struct {
                             for (state.allocs[spill_aidx].stored_borrows) |sb| {
                                 if (sb.place.root == .call_buf and sb.place.field_len == 0 and sb.place.slice_range == null) continue;
                                 if (!propagated) {
-                                    try self.inst_alloc_borrow_src.put(self.arena, inst, spill_aidx);
+                                    const src_aidx = state.allocs[spill_aidx].spill_src_alloc orelse spill_aidx;
+                                    try self.inst_alloc_borrow_src.put(self.arena, inst, src_aidx);
                                     propagated = true;
                                 }
                                 try state.borrows.append(self.arena, .{
@@ -2468,6 +2502,16 @@ const Checker = struct {
                                     state.allocs[aidx].arg_target = self.isArgPtr(rhs);
                                     state.allocs[aidx].global_target = self.getGlobalNav(rhs);
                                     state.allocs[aidx].stored_place = self.getPlace(rhs);
+                                    state.allocs[aidx].spill_src_alloc = if (!has_name) blk: {
+                                        var cur_ref = rhs.toIndex();
+                                        var guard: usize = 0;
+                                        while (cur_ref) |ri| : (guard += 1) {
+                                            if (self.inst_alloc_borrow_src.get(ri)) |sa| break :blk sa;
+                                            if (guard >= 16) break;
+                                            cur_ref = self.inst_borrow_parent.get(ri);
+                                        }
+                                        break :blk null;
+                                    } else null;
                                     if (isTypedPtrOrSlice(rhs_ty, self.zcu)) {
                                         if (self.getPlace(rhs)) |rp| {
                                             const sb = try self.arena.alloc(Borrow, 1);
@@ -2680,7 +2724,10 @@ const Checker = struct {
                         if (pp.root == .local_alloc) {
                             const aidx = pp.root.local_alloc;
                             if (aidx < state.allocs.len) {
-                                if (state.allocs[aidx].stored_borrows.len > 0) {
+                                const is_named = aidx < self.allocs.items.len and self.allocs.items[aidx].has_dbg_name;
+                                if (!is_named and state.allocs[aidx].spill_src_alloc != null) {
+                                    try self.inst_alloc_borrow_src.put(self.arena, inst, state.allocs[aidx].spill_src_alloc.?);
+                                } else if (state.allocs[aidx].stored_borrows.len > 0) {
                                     try self.inst_alloc_borrow_src.put(self.arena, inst, aidx);
                                 }
                                 if (typeCanContainPtrOrSlice(res_ty, self.zcu)) {
@@ -2816,7 +2863,9 @@ const Checker = struct {
                             try self.setEscape(inst, provs);
                         }
                         if (isTypedPtrOrSlice(ret_ty, self.zcu)) {
-                            // Give heap-allocated slices/ptrs their own PlaceRoot so @memcpy/sub-slicing works
+                            // Give heap-allocated slices/ptrs their own PlaceRoot so @memcpy/sub-slicing works,
+                            // and retire any stale borrows from earlier loop iterations of this call site.
+                            try self.clearBorrowsForRoot(state, .{ .call_buf = inst });
                             try self.inst_place.put(self.arena, inst, .{
                                 .root = .{ .call_buf = inst },
                             });
@@ -2826,7 +2875,7 @@ const Checker = struct {
                     // 2. Check aliasing between arguments of the call AND against active live borrows
                     if (self.cur_is_zest) {
                         self.pruneDeadBorrows(state, cur_pos);
-                        if (report_errors) {
+                        if (report_errors and !self.isMemAllocatorFreeOrDestroy(call.callee, call.args)) {
                             var arg_places: std.ArrayList(CallArgPlace) = .empty;
                             for (call.args) |arg| {
                                 try self.collectCallArgPlaces(state, arg, air.typeOf(arg, ip), &arg_places, 0);

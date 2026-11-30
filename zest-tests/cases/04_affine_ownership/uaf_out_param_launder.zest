@@ -1,0 +1,18 @@
+// EXPECT-ERROR: zest.own.use_after_free
+// PASS: 3
+// REF: neon-review-pass3/finding-2
+// DESC: Storing a freed buffer into an out-parameter is UAF and must not launder .freed state.
+
+const std = @import("std");
+
+fn bad(alloc: std.mem.Allocator, out: *[]u8) !void {
+    const buf = try alloc.alloc(u8, 16);
+    alloc.free(buf);
+    out.* = buf;
+}
+
+pub fn main() void {
+    var out: []u8 = &.{};
+    bad(std.heap.page_allocator, &out) catch return;
+    std.mem.doNotOptimizeAway(out);
+}

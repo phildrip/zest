@@ -1,0 +1,16 @@
+// EXPECT-ERROR: zest.own.leak
+// PASS: 3
+// REF: neon-review-pass3/finding-1
+// DESC: Returning buf.len (usize) must not mark buf as transferred or suppress its leak.
+
+const std = @import("std");
+
+fn bad(alloc: std.mem.Allocator) !usize {
+    const buf = try alloc.alloc(u8, 16);
+    return buf.len;
+}
+
+pub fn main() void {
+    const n = bad(std.heap.page_allocator) catch return;
+    std.mem.doNotOptimizeAway(n);
+}

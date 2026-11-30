@@ -1,0 +1,25 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: Reallocating an owned slice inside a loop and freeing once after the loop is safe.
+
+const std = @import("std");
+
+fn work(alloc: std.mem.Allocator, n: usize) !u8 {
+    var buf = try alloc.alloc(u8, 8);
+    errdefer alloc.free(buf);
+    buf[0] = 7;
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        buf = try alloc.realloc(buf, 16 + i);
+    }
+    const v = buf[0];
+    alloc.free(buf);
+    return v;
+}
+
+pub fn main() void {
+    var n: usize = 3;
+    std.mem.doNotOptimizeAway(&n);
+    const v = work(std.heap.page_allocator, n) catch return;
+    std.mem.doNotOptimizeAway(v);
+}

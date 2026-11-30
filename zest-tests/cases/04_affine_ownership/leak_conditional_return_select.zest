@@ -1,0 +1,20 @@
+// EXPECT-ERROR: zest.own.leak
+// PASS: 3
+// REF: neon-review-pass3/finding-4
+// DESC: Returning one of two live allocations via if/else leaks the unchosen allocation.
+
+const std = @import("std");
+
+fn bad(alloc: std.mem.Allocator, cond: bool) ![]u8 {
+    const b1 = try alloc.alloc(u8, 8);
+    errdefer alloc.free(b1);
+    const b2 = try alloc.alloc(u8, 8);
+    return if (cond) b1 else b2;
+}
+
+pub fn main() void {
+    var c: bool = true;
+    std.mem.doNotOptimizeAway(&c);
+    const b = bad(std.heap.page_allocator, c) catch return;
+    std.heap.page_allocator.free(b);
+}

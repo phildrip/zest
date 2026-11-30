@@ -1,0 +1,20 @@
+// EXPECT-ERROR: zest.own.use_after_free
+// PASS: 3
+// REF: neon-review-pass3/finding-13b
+// DESC: Storing a borrowed sub-slice into a var view then reading it after alloc.free(buf) is UAF.
+
+const std = @import("std");
+
+fn bad(alloc: std.mem.Allocator) !u8 {
+    const buf = try alloc.alloc(u8, 8);
+    buf[0] = 99;
+    var view = buf[0..4];
+    std.mem.doNotOptimizeAway(&view);
+    alloc.free(buf);
+    return view[0];
+}
+
+pub fn main() void {
+    const v = bad(std.heap.page_allocator) catch return;
+    std.mem.doNotOptimizeAway(v);
+}

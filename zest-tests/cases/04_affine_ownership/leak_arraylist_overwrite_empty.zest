@@ -1,0 +1,17 @@
+// EXPECT-ERROR: zest.own.leak
+// PASS: 3
+// REF: neon-review-pass3/finding-9a
+// DESC: Overwriting a populated ArrayList with .empty before deinit leaks its buffer.
+
+const std = @import("std");
+
+fn bad(alloc: std.mem.Allocator) !void {
+    var list: std.ArrayList(u32) = .empty;
+    try list.append(alloc, 1);
+    list = .empty;
+    list.deinit(alloc);
+}
+
+pub fn main() void {
+    bad(std.heap.page_allocator) catch return;
+}

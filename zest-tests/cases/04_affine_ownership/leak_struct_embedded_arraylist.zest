@@ -1,0 +1,19 @@
+// EXPECT-ERROR: zest.own.leak
+// PASS: 3
+// REF: neon-review-pass3/finding-8
+// DESC: ArrayList embedded inside a struct field must still be deinited or it leaks.
+
+const std = @import("std");
+
+const Wrapper = struct { list: std.ArrayList(u32) };
+
+fn bad(alloc: std.mem.Allocator) !usize {
+    var w: Wrapper = .{ .list = .empty };
+    try w.list.append(alloc, 1);
+    return w.list.items.len;
+}
+
+pub fn main() void {
+    const n = bad(std.heap.page_allocator) catch return;
+    std.mem.doNotOptimizeAway(n);
+}

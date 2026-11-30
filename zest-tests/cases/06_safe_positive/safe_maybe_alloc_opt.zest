@@ -1,0 +1,21 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: Helper returning !?[]u8 followed by if (opt) |b| alloc.free(b) is safe on null branch.
+
+const std = @import("std");
+
+fn maybeAlloc(alloc: std.mem.Allocator, want: bool) !?[]u8 {
+    if (!want) return null;
+    return try alloc.alloc(u8, 8);
+}
+
+fn work(alloc: std.mem.Allocator, want: bool) !void {
+    const opt = try maybeAlloc(alloc, want);
+    if (opt) |b| alloc.free(b);
+}
+
+pub fn main() void {
+    var w: bool = false;
+    std.mem.doNotOptimizeAway(&w);
+    work(std.heap.page_allocator, w) catch return;
+}

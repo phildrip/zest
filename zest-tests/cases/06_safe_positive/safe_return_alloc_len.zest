@@ -1,0 +1,16 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: Returning buf.len (usize) while freeing buf via defer must pass cleanly.
+
+const std = @import("std");
+
+fn work(alloc: std.mem.Allocator) !usize {
+    const buf = try alloc.alloc(u8, 16);
+    defer alloc.free(buf);
+    return buf.len;
+}
+
+pub fn main() void {
+    const n = work(std.heap.page_allocator) catch return;
+    std.mem.doNotOptimizeAway(n);
+}

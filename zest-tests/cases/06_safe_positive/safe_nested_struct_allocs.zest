@@ -1,0 +1,27 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: Storing two distinct allocations into nested struct fields and freeing both is safe.
+
+const std = @import("std");
+
+const Inner = struct { a: []u8, b: []u8 };
+const Outer = struct { inner: Inner };
+
+fn work(alloc: std.mem.Allocator) !u8 {
+    const a = try alloc.alloc(u8, 4);
+    errdefer alloc.free(a);
+    const b = try alloc.alloc(u8, 4);
+    errdefer alloc.free(b);
+    var o: Outer = .{ .inner = .{ .a = a, .b = b } };
+    o.inner.a[0] = 1;
+    o.inner.b[0] = 2;
+    const sum = o.inner.a[0] + o.inner.b[0];
+    alloc.free(o.inner.a);
+    alloc.free(o.inner.b);
+    return sum;
+}
+
+pub fn main() void {
+    const v = work(std.heap.page_allocator) catch return;
+    std.mem.doNotOptimizeAway(v);
+}
