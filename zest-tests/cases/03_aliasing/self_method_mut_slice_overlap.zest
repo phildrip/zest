@@ -1,0 +1,25 @@
+// EXPECT-ERROR: zest.alias.mut_shared
+// PASS: 2
+// REF: zest-jll.3
+// DESC: Calling *const Self method while passing mutable []u32 slice of self.springs must still conflict.
+
+const std = @import("std");
+
+const Pool = struct {
+    springs: [4]u32 = .{ 10, 20, 30, 40 },
+    tag: u32 = 1,
+
+    fn mutEntries(self: *const Pool, entries: []u32) void {
+        entries[0] = self.tag;
+    }
+
+    fn badCall(self: *Pool) void {
+        self.mutEntries(self.springs[0..4]);
+    }
+};
+
+pub fn main() void {
+    var p: Pool = .{};
+    p.badCall();
+    std.mem.doNotOptimizeAway(&p);
+}

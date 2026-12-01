@@ -1098,6 +1098,49 @@ const Checker = struct {
         };
     }
 
+    /// Returns the instruction position of `cur`'s single runtime use if `cur` is unnamed
+    /// and only pure intervening instructions or safety-check blocks appear between `pos` and that use.
+    fn singleImmediateChainUsePos(self: *const Checker, cur: Air.Inst.Index, pos: u32) ?u32 {
+        if (self.dbg_val_named_insts.contains(cur)) return null;
+        const idx = @backingInt(cur);
+        if (idx >= self.use_offsets.len - 1) return null;
+        const start = self.use_offsets[idx];
+        const end = self.use_offsets[idx + 1];
+        if (end - start != 1) return null;
+        const upos = self.use_positions[start];
+        if (upos <= pos or upos >= self.pos_to_inst.len) return null;
+        const tags = self.air.instructions.items(.tag);
+        var p = pos + 1;
+        while (p < upos) {
+            const mid_inst = self.pos_to_inst[p];
+            const mid_tag = tags[@backingInt(mid_inst)];
+            if (mid_tag == .block and self.isSafetyCheckBlock(mid_inst)) {
+                const end_p = self.inst_end[@backingInt(mid_inst)];
+                if (end_p < p or end_p >= upos) return null;
+                p = end_p + 1;
+                continue;
+            }
+            if (!isPureImmediateLoadInterveningTag(mid_tag)) return null;
+            switch (mid_tag) {
+                .struct_field_ptr_index_0,
+                .struct_field_ptr_index_1,
+                .struct_field_ptr_index_2,
+                .struct_field_ptr_index_3,
+                .struct_field_ptr,
+                .ptr_elem_ptr,
+                .slice_elem_ptr,
+                .ptr_add,
+                .ptr_sub,
+                => {
+                    if (self.isLiveInFuture(mid_inst, upos)) return null;
+                },
+                else => {},
+            }
+            p += 1;
+        }
+        return upos;
+    }
+
     fn isImmediateLoadChain(self: *const Checker, inst: Air.Inst.Index, cur_pos: u32) bool {
         const tags = self.air.instructions.items(.tag);
         const datas = self.air.instructions.items(.data);
@@ -1105,42 +1148,7 @@ const Checker = struct {
         var pos = cur_pos;
         var depth: usize = 0;
         while (depth < 8) : (depth += 1) {
-            if (self.dbg_val_named_insts.contains(cur)) return false;
-            const idx = @backingInt(cur);
-            if (idx >= self.use_offsets.len - 1) return false;
-            const start = self.use_offsets[idx];
-            const end = self.use_offsets[idx + 1];
-            if (end - start != 1) return false;
-            const upos = self.use_positions[start];
-            if (upos <= pos or upos >= self.pos_to_inst.len) return false;
-            var p = pos + 1;
-            while (p < upos) {
-                const mid_inst = self.pos_to_inst[p];
-                const mid_tag = tags[@backingInt(mid_inst)];
-                if (mid_tag == .block and self.isSafetyCheckBlock(mid_inst)) {
-                    const end_p = self.inst_end[@backingInt(mid_inst)];
-                    if (end_p < p or end_p >= upos) return false;
-                    p = end_p + 1;
-                    continue;
-                }
-                if (!isPureImmediateLoadInterveningTag(mid_tag)) return false;
-                switch (mid_tag) {
-                    .struct_field_ptr_index_0,
-                    .struct_field_ptr_index_1,
-                    .struct_field_ptr_index_2,
-                    .struct_field_ptr_index_3,
-                    .struct_field_ptr,
-                    .ptr_elem_ptr,
-                    .slice_elem_ptr,
-                    .ptr_add,
-                    .ptr_sub,
-                    => {
-                        if (self.isLiveInFuture(mid_inst, upos)) return false;
-                    },
-                    else => {},
-                }
-                p += 1;
-            }
+            const upos = self.singleImmediateChainUsePos(cur, pos) orelse return false;
             const u_inst = self.pos_to_inst[upos];
             const utag = tags[@backingInt(u_inst)];
             const udata = datas[@backingInt(u_inst)];
@@ -1164,6 +1172,54 @@ const Checker = struct {
                 },
                 else => return false,
             }
+        }
+        return false;
+    }
+
+    /// Returns true when a mutable intermediate pointer/slice flows along a pure single-use
+    /// derivation chain directly into a non-many immutable pointer/slice (`*const`/`[]const`)
+    /// whose pointee cannot contain mutable pointers or slices.
+    fn isImmediateReadOnlyCoercionChain(self: *const Checker, inst: Air.Inst.Index, cur_pos: u32) bool {
+        const tags = self.air.instructions.items(.tag);
+        const datas = self.air.instructions.items(.data);
+        var cur = inst;
+        var pos = cur_pos;
+        var depth: usize = 0;
+        while (depth < 12) : (depth += 1) {
+            const upos = self.singleImmediateChainUsePos(cur, pos) orelse return false;
+            const u_inst = self.pos_to_inst[upos];
+            const utag = tags[@backingInt(u_inst)];
+            const udata = datas[@backingInt(u_inst)];
+            const cur_ref = cur.toRef();
+            const is_chain_op = switch (utag) {
+                .struct_field_ptr_index_0,
+                .struct_field_ptr_index_1,
+                .struct_field_ptr_index_2,
+                .struct_field_ptr_index_3,
+                => udata.ty_op.operand == cur_ref,
+                .struct_field_ptr => self.air.extraData(Air.StructField, udata.ty_pl.payload).data.struct_operand == cur_ref,
+                .ptr_elem_ptr, .slice_elem_ptr, .ptr_add, .ptr_sub, .slice => blk: {
+                    const bin = self.air.extraData(Air.Bin, udata.ty_pl.payload).data;
+                    break :blk bin.lhs == cur_ref;
+                },
+                .slice_ptr, .bit_cast, .ptr_cast, .addrspace_cast, .array_to_slice => udata.ty_op.operand == cur_ref,
+                else => false,
+            };
+            if (!is_chain_op) return false;
+
+            const ures_ty = self.air.typeOfIndex(u_inst, &self.zcu.intern_pool);
+            if (!isTypedPtrOrSlice(ures_ty, self.zcu)) return false;
+            const unwrapped_ures = unwrapOptAndErr(ures_ty, self.zcu);
+            if (!isMutablePtrOrSlice(ures_ty, self.zcu)) {
+                if (!self.ptrTypeForcesReadonly(ures_ty)) return false;
+                if (unwrapped_ures.ptrSize(self.zcu) != .many and
+                    utag != .ptr_add and utag != .ptr_sub and utag != .slice_ptr)
+                {
+                    return true;
+                }
+            }
+            cur = u_inst;
+            pos = upos;
         }
         return false;
     }
@@ -5449,35 +5505,37 @@ const Checker = struct {
                             !self.isUsedOnlyForMemcpyOrMemmove(inst, 0))
                         {
                             const is_mut = isMutablePtrOrSlice(res_ty, self.zcu);
-                            self.pruneDeadBorrows(state, cur_pos);
-                            for (out_places.items) |new_place| {
-                                if (isUnadornedOwnedCallBuf(new_place)) continue;
-                                const is_slice = unwrapped_res.isSlice(self.zcu) or new_place.slice_range != null or new_place.range_unanchored;
-                                try self.checkBorrowConflict(
-                                    state,
-                                    new_place,
-                                    is_mut,
-                                    is_slice,
-                                    op,
-                                    false,
-                                    false,
-                                    cur_pos,
-                                    report_errors,
-                                );
-                            }
-                            for (out_places.items) |new_place| {
-                                if (isUnadornedOwnedCallBuf(new_place)) continue;
-                                const is_slice = unwrapped_res.isSlice(self.zcu) or new_place.slice_range != null or new_place.range_unanchored;
-                                try state.borrows.append(self.arena, .{
-                                    .def_inst = inst,
-                                    .parent_inst = op.toIndex(),
-                                    .place = new_place,
-                                    .is_mut = is_mut,
-                                    .is_slice = is_slice,
-                                    .scope_inst = self.currentScopeInst(),
-                                    .has_been_used = true,
-                                    .loc = self.currentLoc(),
-                                });
+                            if (!(is_mut and self.isImmediateReadOnlyCoercionChain(inst, cur_pos))) {
+                                self.pruneDeadBorrows(state, cur_pos);
+                                for (out_places.items) |new_place| {
+                                    if (isUnadornedOwnedCallBuf(new_place)) continue;
+                                    const is_slice = unwrapped_res.isSlice(self.zcu) or new_place.slice_range != null or new_place.range_unanchored;
+                                    try self.checkBorrowConflict(
+                                        state,
+                                        new_place,
+                                        is_mut,
+                                        is_slice,
+                                        op,
+                                        false,
+                                        false,
+                                        cur_pos,
+                                        report_errors,
+                                    );
+                                }
+                                for (out_places.items) |new_place| {
+                                    if (isUnadornedOwnedCallBuf(new_place)) continue;
+                                    const is_slice = unwrapped_res.isSlice(self.zcu) or new_place.slice_range != null or new_place.range_unanchored;
+                                    try state.borrows.append(self.arena, .{
+                                        .def_inst = inst,
+                                        .parent_inst = op.toIndex(),
+                                        .place = new_place,
+                                        .is_mut = is_mut,
+                                        .is_slice = is_slice,
+                                        .scope_inst = self.currentScopeInst(),
+                                        .has_been_used = true,
+                                        .loc = self.currentLoc(),
+                                    });
+                                }
                             }
                         }
                     }
@@ -5552,12 +5610,13 @@ const Checker = struct {
                         try self.setInstPlaces(inst, out_places.items);
 
                         const res_ty = air.typeOfIndex(inst, ip);
+                        const is_mut = isMutablePtrOrSlice(res_ty, self.zcu);
                         if (self.cur_is_zest and isTypedPtrOrSlice(res_ty, self.zcu) and
                             self.isLiveInFuture(inst, cur_pos) and
                             !self.isImmediateLoadChain(inst, cur_pos) and
+                            !(is_mut and self.isImmediateReadOnlyCoercionChain(inst, cur_pos)) and
                             !self.isUsedOnlyForMemcpyOrMemmove(inst, 0))
                         {
-                            const is_mut = isMutablePtrOrSlice(res_ty, self.zcu);
                             const is_two_phase = is_mut and self.isTwoPhaseCandidate(inst, cur_pos);
                             self.pruneDeadBorrows(state, cur_pos);
                             for (out_places.items) |new_place| {
@@ -5662,12 +5721,13 @@ const Checker = struct {
                         try self.setInstPlaces(inst, out_places.items);
 
                         const res_ty = air.typeOfIndex(inst, ip);
+                        const is_mut = isMutablePtrOrSlice(res_ty, self.zcu);
                         if (self.cur_is_zest and isTypedPtrOrSlice(res_ty, self.zcu) and
                             self.isLiveInFuture(inst, cur_pos) and
                             !self.isImmediateLoadChain(inst, cur_pos) and
+                            !(is_mut and self.isImmediateReadOnlyCoercionChain(inst, cur_pos)) and
                             !self.isUsedOnlyForMemcpyOrMemmove(inst, 0))
                         {
-                            const is_mut = isMutablePtrOrSlice(res_ty, self.zcu);
                             self.pruneDeadBorrows(state, cur_pos);
                             for (out_places.items) |new_place| {
                                 try self.checkBorrowConflict(
@@ -5740,12 +5800,13 @@ const Checker = struct {
                         }
                         try self.setInstPlaces(inst, out_places.items);
 
+                        const is_mut = isMutablePtrOrSlice(res_ty, self.zcu);
                         if (self.cur_is_zest and isTypedPtrOrSlice(res_ty, self.zcu) and
                             self.isLiveInFuture(inst, cur_pos) and
                             !self.isImmediateLoadChain(inst, cur_pos) and
+                            !(is_mut and self.isImmediateReadOnlyCoercionChain(inst, cur_pos)) and
                             !self.isUsedOnlyForMemcpyOrMemmove(inst, 0))
                         {
-                            const is_mut = isMutablePtrOrSlice(res_ty, self.zcu);
                             const is_two_phase = is_mut and self.isTwoPhaseCandidate(inst, cur_pos);
                             self.pruneDeadBorrows(state, cur_pos);
                             for (out_places.items) |new_place| {

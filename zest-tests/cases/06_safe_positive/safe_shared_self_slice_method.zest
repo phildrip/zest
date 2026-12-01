@@ -1,0 +1,46 @@
+// EXPECT-OK
+// PASS: 0
+// REF: zest-jll.3
+// DESC: Calling a *const Self method while passing &self.field or self.springs[0..N] as []const T must allow shared+shared reads.
+
+const std = @import("std");
+
+const Pool = struct {
+    springs: [4]u32 = .{ 10, 20, 30, 40 },
+    count: usize = 4,
+
+    fn findLruIndex(self: *const Pool, comptime T: type, entries: []const T) usize {
+        var best: usize = 0;
+        for (entries, 0..) |e, i| {
+            if (e < entries[best] and i < self.count) best = i;
+        }
+        return best;
+    }
+
+    fn allocSlot(self: *Pool, active_len: usize) usize {
+        const slot = if (self.count < 4) blk: {
+            const idx = self.count;
+            self.count += 1;
+            break :blk idx;
+        } else self.findLruIndex(u32, self.springs[0..active_len]);
+        self.springs[slot] = 99;
+        return slot;
+    }
+
+    fn allocStaticSlot(self: *Pool) usize {
+        const slot = if (self.count < 4) blk: {
+            const idx = self.count;
+            self.count += 1;
+            break :blk idx;
+        } else self.findLruIndex(u32, self.springs[0..4]);
+        self.springs[slot] = 77;
+        return slot;
+    }
+};
+
+pub fn main() void {
+    var p: Pool = .{};
+    _ = p.allocSlot(4);
+    _ = p.allocStaticSlot();
+    std.mem.doNotOptimizeAway(&p);
+}
