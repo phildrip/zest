@@ -1,0 +1,16 @@
+// EXPECT-ERROR: zest.alias.mut_mut
+// PASS: 2
+// REF: neon-review-huey/finding-3a
+// DESC: Mutating buf via OutSlice.append inside the RHS of buf[0] = ... violates exclusivity.
+
+const std = @import("std");
+
+pub fn main() void {
+    var buf = [_]u32{ 10, 20, 30, 40 };
+    var out = std.zest.OutSlice(u32).init(&buf);
+    buf[0] = blk: {
+        out.append(99) catch {};
+        break :blk 42;
+    };
+    std.mem.doNotOptimizeAway(buf);
+}

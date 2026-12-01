@@ -1,0 +1,24 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// REF: neon-review-pass5-p5/finding-7
+// DESC: Selecting between &good_h and &bad_h (holding .list = .empty) then reading ptr.list.bytes must report uninit.
+
+const std = @import("std");
+const Item = struct { w: f32, r: f32 };
+const Holder = struct { list: std.MultiArrayList(Item) };
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var good: std.MultiArrayList(Item) = .empty;
+    good.append(alloc, .{ .w = 1.0, .r = 2.0 }) catch return;
+    defer good.deinit(alloc);
+    var good_h = Holder{ .list = good };
+    var bad_h = Holder{ .list = .empty };
+    std.mem.doNotOptimizeAway(&good_h);
+    std.mem.doNotOptimizeAway(&bad_h);
+    var cond: bool = false;
+    std.mem.doNotOptimizeAway(&cond);
+    const ptr = if (cond) &good_h else &bad_h;
+    const bad = ptr.list.bytes;
+    std.mem.doNotOptimizeAway(bad);
+}

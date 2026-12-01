@@ -1,0 +1,28 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// REF: neon-review-pass5-p4/finding-8cd
+// DESC: Joining branch writes s[0] = &empty.bytes and s[0] = &good2.bytes must not let good2 clobber empty.
+
+const std = @import("std");
+const Item = struct { w: f32, r: f32 };
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var good1: std.MultiArrayList(Item) = .empty;
+    good1.append(alloc, .{ .w = 1.0, .r = 2.0 }) catch return;
+    defer good1.deinit(alloc);
+    var good2: std.MultiArrayList(Item) = .empty;
+    good2.append(alloc, .{ .w = 3.0, .r = 4.0 }) catch return;
+    defer good2.deinit(alloc);
+    var empty: std.MultiArrayList(Item) = .empty;
+    var cond: bool = true;
+    std.mem.doNotOptimizeAway(&cond);
+    var s = .{&good1.bytes};
+    if (cond) {
+        s[0] = &empty.bytes;
+    } else {
+        s[0] = &good2.bytes;
+    }
+    const bad = s[0].*;
+    std.mem.doNotOptimizeAway(bad);
+}

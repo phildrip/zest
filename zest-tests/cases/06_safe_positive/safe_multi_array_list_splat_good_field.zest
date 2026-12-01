@@ -1,0 +1,19 @@
+// EXPECT-OK
+// PASS: 0
+// REF: neon-review-pass5-p5/finding-8b
+// DESC: Reading initialized arr[0].good.bytes from @splat(.{ .bad = .empty, .good = good }) must succeed.
+
+const std = @import("std");
+const Item = struct { w: f32, r: f32 };
+const Holder = struct { bad: std.MultiArrayList(Item), good: std.MultiArrayList(Item) };
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var good: std.MultiArrayList(Item) = .empty;
+    good.append(alloc, .{ .w = 1.0, .r = 2.0 }) catch return;
+    defer good.deinit(alloc);
+    var arr: [4]Holder = @splat(.{ .bad = .empty, .good = good });
+    std.mem.doNotOptimizeAway(&arr);
+    const ok = arr[0].good.bytes;
+    std.mem.doNotOptimizeAway(ok);
+}

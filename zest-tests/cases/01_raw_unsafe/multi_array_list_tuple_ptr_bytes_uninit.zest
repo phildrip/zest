@@ -1,0 +1,15 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// REF: neon-review-pass5-p3/finding-8
+// DESC: Storing &empty.bytes inside a tuple var s = .{ &empty.bytes } then dereferencing s[0].* must report uninit read.
+
+const std = @import("std");
+
+const Item = struct { w: f32, r: f32 };
+
+pub fn main() void {
+    var empty: std.MultiArrayList(Item) = .empty;
+    var s = .{&empty.bytes};
+    std.mem.doNotOptimizeAway(&s);
+    std.mem.doNotOptimizeAway(s[0].*);
+}

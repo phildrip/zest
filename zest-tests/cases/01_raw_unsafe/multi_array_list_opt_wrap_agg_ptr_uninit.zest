@@ -1,0 +1,20 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// REF: neon-review-pass5-p5/finding-10a
+// DESC: Optional struct wrapping &empty.bytes must preserve agg_ptr_targets across wrap/unwrap.
+
+const std = @import("std");
+const Item = struct { w: f32, r: f32 };
+
+fn WrapType(comptime P: type) type {
+    return struct { p: P };
+}
+
+pub fn main() void {
+    var empty: std.MultiArrayList(Item) = .empty;
+    const PtrT = @TypeOf(&empty.bytes);
+    const Wrap = WrapType(PtrT);
+    const opt_w: ?Wrap = .{ .p = &empty.bytes };
+    const bad = opt_w.?.p.*;
+    std.mem.doNotOptimizeAway(bad);
+}

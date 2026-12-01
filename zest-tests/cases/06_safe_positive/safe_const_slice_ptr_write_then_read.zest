@@ -1,0 +1,14 @@
+// EXPECT-OK
+// PASS: 0
+// REF: neon-review-huey-p4/finding-4
+// DESC: Writing through a *const []u32 then reading through it must not trigger a self-conflict false positive.
+
+const std = @import("std");
+
+pub fn main() void {
+    var buf = [_]u32{ 1, 2, 3 };
+    const s: []u32 = &buf;
+    const p: *const []u32 = &s;
+    p.*[0] = 99;
+    std.mem.doNotOptimizeAway(p.*[0]);
+}

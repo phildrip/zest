@@ -1,0 +1,44 @@
+// EXPECT-ERROR: zest.alias.mut_mut
+// PASS: 2
+// REF: neon-review-pass5-p4/finding-5
+// DESC: Wide structs with 33+ pointer fields must not drop field 32+ due to a 32-entry VisitedAlloc cap.
+
+const std = @import("std");
+const Box = struct { p: *u32 };
+const Big = struct {
+    f0: *const Box, f1: *const Box, f2: *const Box, f3: *const Box,
+    f4: *const Box, f5: *const Box, f6: *const Box, f7: *const Box,
+    f8: *const Box, f9: *const Box, f10: *const Box, f11: *const Box,
+    f12: *const Box, f13: *const Box, f14: *const Box, f15: *const Box,
+    f16: *const Box, f17: *const Box, f18: *const Box, f19: *const Box,
+    f20: *const Box, f21: *const Box, f22: *const Box, f23: *const Box,
+    f24: *const Box, f25: *const Box, f26: *const Box, f27: *const Box,
+    f28: *const Box, f29: *const Box, f30: *const Box, f31: *const Box,
+    f32: *const Box,
+};
+
+fn alias(a: *const Big, b: *u32) void {
+    a.f32.p.* = 1;
+    b.* = 2;
+}
+
+pub fn main() void {
+    var v: [32]u32 = @splat(0);
+    var x: u32 = 99;
+    var b: [32]Box = undefined;
+    inline for (0..32) |i| b[i] = .{ .p = &v[i] };
+    const b32 = Box{ .p = &x };
+    const big = Big{
+        .f0 = &b[0], .f1 = &b[1], .f2 = &b[2], .f3 = &b[3],
+        .f4 = &b[4], .f5 = &b[5], .f6 = &b[6], .f7 = &b[7],
+        .f8 = &b[8], .f9 = &b[9], .f10 = &b[10], .f11 = &b[11],
+        .f12 = &b[12], .f13 = &b[13], .f14 = &b[14], .f15 = &b[15],
+        .f16 = &b[16], .f17 = &b[17], .f18 = &b[18], .f19 = &b[19],
+        .f20 = &b[20], .f21 = &b[21], .f22 = &b[22], .f23 = &b[23],
+        .f24 = &b[24], .f25 = &b[25], .f26 = &b[26], .f27 = &b[27],
+        .f28 = &b[28], .f29 = &b[29], .f30 = &b[30], .f31 = &b[31],
+        .f32 = &b32,
+    };
+    alias(&big, &x);
+    std.mem.doNotOptimizeAway(x);
+}

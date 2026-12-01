@@ -1,0 +1,44 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: Two-phase LHS self-mutation (self.x = f(self.x), tree[p] = tree[2*p], entry.s.snap(entry.s.target)).
+
+const std = @import("std");
+
+const Spring = struct {
+    target: f32,
+    value: f32 = 0.0,
+
+    fn sanitize(v: f32) f32 {
+        return if (std.math.isFinite(v)) v else 0.0;
+    }
+
+    fn snap(self: *Spring, v: f32) void {
+        self.value = v;
+    }
+
+    fn step(self: *Spring) void {
+        self.target = sanitize(self.target);
+        self.snap(self.target);
+    }
+};
+
+const Entry = struct { spring: Spring };
+
+fn sumParents(tree: []f64, size: usize) void {
+    var p: usize = size - 1;
+    while (p >= 1) : (p -= 1) {
+        tree[p] = tree[2 * p] + tree[2 * p + 1];
+    }
+}
+
+pub fn main() void {
+    var entries = [_]Entry{.{ .spring = .{ .target = 1.0 } }};
+    entries[0].spring.step();
+    for (&entries) |*entry| {
+        entry.spring.snap(entry.spring.target);
+    }
+    var tree: [8]f64 = .{ 0, 0, 0, 0, 1, 2, 3, 4 };
+    sumParents(&tree, 4);
+    std.mem.doNotOptimizeAway(entries);
+    std.mem.doNotOptimizeAway(tree);
+}

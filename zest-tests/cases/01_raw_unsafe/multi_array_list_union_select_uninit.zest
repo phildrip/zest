@@ -1,0 +1,21 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// REF: neon-review-pass5-p5/finding-10b
+// DESC: Tagged union wrapping empty MultiArrayList selected conditionally must report uninit read on .bytes.
+
+const std = @import("std");
+const Item = struct { w: f32, r: f32 };
+const U = union(enum) { list: std.MultiArrayList(Item), none: void };
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var good: std.MultiArrayList(Item) = .empty;
+    good.append(alloc, .{ .w = 1.0, .r = 2.0 }) catch return;
+    defer good.deinit(alloc);
+    const empty: std.MultiArrayList(Item) = .empty;
+    var cond: bool = false;
+    std.mem.doNotOptimizeAway(&cond);
+    const u = if (cond) U{ .list = good } else U{ .list = empty };
+    const bad = u.list.bytes;
+    std.mem.doNotOptimizeAway(bad);
+}

@@ -1,0 +1,20 @@
+// EXPECT-ERROR: zest.alias.mut_mut
+// PASS: 2
+// REF: neon-review-huey/finding-2b
+// DESC: Calling slice.deinit(alloc) on a var MultiArrayList.Slice while ws = slice.items(.w) is live must fail.
+
+const std = @import("std");
+
+const Item = struct { w: f32, r: f32 };
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var list: std.MultiArrayList(Item) = .empty;
+    list.append(alloc, .{ .w = 10.0, .r = 0.0 }) catch return;
+
+    var slice = list.slice();
+    const ws = slice.items(.w);
+    slice.deinit(alloc);
+    ws[0] = 99.0;
+    std.mem.doNotOptimizeAway(ws[0]);
+}

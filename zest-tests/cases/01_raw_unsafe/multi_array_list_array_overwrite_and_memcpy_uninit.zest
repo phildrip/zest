@@ -1,0 +1,19 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// REF: neon-review-pass5-p3/finding-7a
+// DESC: Overwriting an initialized array element arr[1] = .empty then reading arr[1].bytes must report uninit read.
+
+const std = @import("std");
+
+const Item = struct { w: f32, r: f32 };
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var good: std.MultiArrayList(Item) = .empty;
+    good.append(alloc, .{ .w = 1.0, .r = 2.0 }) catch return;
+    defer good.deinit(alloc);
+    var arr = [2]std.MultiArrayList(Item){ good, good };
+    arr[1] = .empty;
+    const bad = arr[1].bytes;
+    std.mem.doNotOptimizeAway(bad);
+}

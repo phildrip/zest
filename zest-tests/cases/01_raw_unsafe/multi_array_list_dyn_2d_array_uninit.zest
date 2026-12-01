@@ -1,0 +1,20 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// REF: neon-review-pass5-p4/finding-6b
+// DESC: Dynamic 2D array index arr[i][1].bytes must match mal_undef_paths.
+
+const std = @import("std");
+const Item = struct { w: f32, r: f32 };
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var good: std.MultiArrayList(Item) = .empty;
+    good.append(alloc, .{ .w = 1.0, .r = 2.0 }) catch return;
+    defer good.deinit(alloc);
+    var arr = [2][2]std.MultiArrayList(Item){ .{ good, .empty }, .{ good, good } };
+    std.mem.doNotOptimizeAway(&arr);
+    var i: usize = 0;
+    std.mem.doNotOptimizeAway(&i);
+    const bad = arr[i][1].bytes;
+    std.mem.doNotOptimizeAway(bad);
+}

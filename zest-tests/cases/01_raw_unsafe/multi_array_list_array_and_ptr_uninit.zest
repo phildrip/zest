@@ -1,0 +1,19 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// REF: neon-review-pass5-p2/finding-5bc
+// DESC: Reading .bytes from an array element containing an empty MultiArrayList must report uninit read.
+
+const std = @import("std");
+
+const Item = struct { w: f32, r: f32 };
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var good: std.MultiArrayList(Item) = .empty;
+    good.append(alloc, .{ .w = 1.0, .r = 2.0 }) catch return;
+    defer good.deinit(alloc);
+    var arr = [2]std.MultiArrayList(Item){ good, .empty };
+    std.mem.doNotOptimizeAway(&arr);
+    const bad = arr[1].bytes;
+    std.mem.doNotOptimizeAway(bad);
+}

@@ -1,0 +1,14 @@
+// EXPECT-ERROR: zest.alias.mut_shared
+// PASS: 2
+// REF: neon-review-pass5-p2/finding-1b
+// DESC: Writing s[0] when var s: []u32 = &buf is borrowed by const p: *const []const u32 = &s must conflict.
+
+const std = @import("std");
+
+pub fn main() void {
+    var buf = [_]u32{ 1, 2, 3 };
+    var s: []u32 = &buf;
+    const p: *const []const u32 = &s;
+    s[0] = 99;
+    std.mem.doNotOptimizeAway(p.*[0]);
+}

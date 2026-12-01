@@ -1,0 +1,23 @@
+// EXPECT-ERROR: zest.alias.mut_mut
+// PASS: 2
+// REF: neon-review-pass5-p3/finding-2
+// DESC: Loading composite Box out of a tagged union array variant must preserve rem_path for inner borrow.
+
+const std = @import("std");
+
+const Box = struct { p: *u32 };
+const U = union(enum) { arr: [2]Box, none: void };
+
+pub fn main() void {
+    var x: u32 = 1;
+    var y: u32 = 2;
+    const u: U = .{ .arr = .{ .{ .p = &x }, .{ .p = &y } } };
+    const b = switch (u) {
+        .arr => |a| a[1],
+        .none => return,
+    };
+    y = 99;
+    b.p.* = 42;
+    std.mem.doNotOptimizeAway(x);
+    std.mem.doNotOptimizeAway(y);
+}

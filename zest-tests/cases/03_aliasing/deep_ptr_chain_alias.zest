@@ -1,0 +1,27 @@
+// EXPECT-ERROR: zest.alias.mut_mut
+// PASS: 2
+// REF: neon-review-pass5-p2/finding-2d
+// DESC: Deep pointer chains (>4 hops) must still catch aliasing with the underlying variable.
+
+const std = @import("std");
+
+const H1 = struct { p: *u32 };
+const H2 = struct { p: *const H1 };
+const H3 = struct { p: *const H2 };
+const H4 = struct { p: *const H3 };
+const H5 = struct { p: *const H4 };
+const H6 = struct { p: *const H5 };
+
+pub fn main() void {
+    var val: u32 = 10;
+    var h1 = H1{ .p = &val };
+    var h2 = H2{ .p = &h1 };
+    var h3 = H3{ .p = &h2 };
+    var h4 = H4{ .p = &h3 };
+    var h5 = H5{ .p = &h4 };
+    var h6 = H6{ .p = &h5 };
+    _ = &h6;
+    val = 42;
+    h6.p.p.p.p.p.p.* = 99;
+    std.mem.doNotOptimizeAway(val);
+}

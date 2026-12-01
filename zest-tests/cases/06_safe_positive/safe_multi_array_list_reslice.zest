@@ -1,0 +1,26 @@
+// EXPECT-OK
+// PASS: 0
+// REF: neon-review-pass5-p3/finding-4
+// DESC: Sequential re-slicing s = list.slice() and holder.s = list.slice() must not self-conflict.
+
+const std = @import("std");
+
+const Item = struct { w: f32, r: f32 };
+const Holder = struct { s: std.MultiArrayList(Item).Slice };
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var list: std.MultiArrayList(Item) = .empty;
+    defer list.deinit(alloc);
+    list.append(alloc, .{ .w = 1.0, .r = 2.0 }) catch return;
+
+    var s = list.slice();
+    std.mem.doNotOptimizeAway(s.items(.w)[0]);
+    s = list.slice();
+    std.mem.doNotOptimizeAway(s.items(.w)[0]);
+
+    var holder = Holder{ .s = list.slice() };
+    std.mem.doNotOptimizeAway(holder.s.items(.w)[0]);
+    holder.s = list.slice();
+    std.mem.doNotOptimizeAway(holder.s.items(.w)[0]);
+}

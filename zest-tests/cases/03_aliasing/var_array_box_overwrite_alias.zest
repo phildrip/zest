@@ -1,0 +1,25 @@
+// EXPECT-ERROR: zest.alias.mut_mut
+// PASS: 2
+// REF: neon-review-pass5-p3/finding-1b
+// DESC: Overwriting var array element arr[1] = .{ .p = &y } must record stored borrow so alias2(&arr[1], &y) conflicts.
+
+const std = @import("std");
+
+const Box = struct { p: *u32 };
+
+fn alias2(a: *const Box, b: *u32) void {
+    a.p.* = 1;
+    b.* = 2;
+}
+
+pub fn main() void {
+    var x: u32 = 1;
+    var y: u32 = 2;
+    var z: u32 = 3;
+    var arr: [2]Box = .{ .{ .p = &x }, .{ .p = &z } };
+    arr[1] = .{ .p = &y };
+    alias2(&arr[1], &y);
+    std.mem.doNotOptimizeAway(x);
+    std.mem.doNotOptimizeAway(y);
+    std.mem.doNotOptimizeAway(z);
+}

@@ -1,0 +1,17 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: Sequential writes through a named const pointer to a mutable slice must not self-conflict.
+
+const std = @import("std");
+
+fn ok(s: []u32) void {
+    const p: *const []u32 = &s;
+    p.*[0] = 99;
+    p.*[1] = 100;
+}
+
+pub fn main() void {
+    var buf = [_]u32{ 1, 2, 3, 4 };
+    ok(&buf);
+    std.mem.doNotOptimizeAway(buf);
+}

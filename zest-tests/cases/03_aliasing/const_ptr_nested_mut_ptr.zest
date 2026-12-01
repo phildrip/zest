@@ -1,0 +1,23 @@
+// EXPECT-ERROR: zest.alias.mut_mut
+// PASS: 2
+// REF: neon-review-huey-p4/finding-1
+// DESC: Passing two *const Box pointers holding *const Inner -> *u32 must not downgrade inner mutable borrows to readonly.
+
+const std = @import("std");
+
+const Inner = struct { x: *u32 };
+const Box = struct { p: *const Inner };
+
+fn aliasBox(a: *const Box, b: *const Box) void {
+    a.p.x.* = 1;
+    b.p.x.* = 2;
+}
+
+pub fn main() void {
+    var val: u32 = 0;
+    const inner = Inner{ .x = &val };
+    const b1 = Box{ .p = &inner };
+    const b2 = Box{ .p = &inner };
+    aliasBox(&b1, &b2);
+    std.mem.doNotOptimizeAway(val);
+}

@@ -1,0 +1,26 @@
+// EXPECT-ERROR: zest.alias.mut_mut
+// PASS: 2
+// REF: neon-review-pass5-p4/finding-4b
+// DESC: OverwriteTarget must not skip stored borrow when the store occurs conditionally in an if branch.
+
+const std = @import("std");
+const OptBox = struct { p: ?*u32 };
+
+fn mutateAndMakeNull(p: *u32) OptBox {
+    p.* = 111;
+    return .{ .p = null };
+}
+
+pub fn main() void {
+    var x: u32 = 10;
+    var cond: bool = false;
+    _ = &cond;
+    var holder = OptBox{ .p = &x };
+    const next = mutateAndMakeNull(&x);
+    if (cond) {
+        holder = next;
+    } else {
+        holder.p.?.* = 222;
+    }
+    std.mem.doNotOptimizeAway(x);
+}

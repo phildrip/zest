@@ -1,0 +1,20 @@
+// EXPECT-ERROR: zest.alias.mut_shared
+// PASS: 2
+// REF: neon-review-pass5-p3/finding-3
+// DESC: Anonymous @as(*const []const u32, &s) live across s[0] = 99 must still conflict.
+
+const std = @import("std");
+
+fn id(s: []u32) []u32 {
+    return s;
+}
+
+pub fn main() void {
+    var buf = [_]u32{ 1, 2, 3 };
+    const s: []u32 = id(&buf);
+    const v = @as(*const []const u32, &s).*[blk: {
+        s[0] = 99;
+        break :blk 0;
+    }];
+    std.mem.doNotOptimizeAway(v);
+}

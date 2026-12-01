@@ -1,0 +1,16 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// REF: neon-review-pass5-p2/finding-5c
+// DESC: Reading an empty MultiArrayList .bytes pointer stored through a var pointer p = &list.bytes must report uninit read.
+
+const std = @import("std");
+
+const Item = struct { w: f32, r: f32 };
+
+pub fn main() void {
+    var list: std.MultiArrayList(Item) = .empty;
+    var p = &list.bytes;
+    std.mem.doNotOptimizeAway(&p);
+    const bad = p.*;
+    std.mem.doNotOptimizeAway(bad);
+}

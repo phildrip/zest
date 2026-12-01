@@ -1,0 +1,21 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// REF: neon-review-huey-p4/finding-6
+// DESC: Returning copy.bytes of an empty MultiArrayList through select must preserve undef_values.
+
+const std = @import("std");
+
+const Item = struct { w: f32, r: f32 };
+
+inline fn useCopy(copy: std.MultiArrayList(Item), cond: bool, good: std.MultiArrayList(Item)) void {
+    const bad = if (cond) copy.bytes else good.bytes;
+    std.mem.doNotOptimizeAway(bad);
+}
+
+pub fn main() void {
+    var cond: bool = true;
+    std.mem.doNotOptimizeAway(&cond);
+    var list: std.MultiArrayList(Item) = .empty;
+    std.mem.doNotOptimizeAway(&list);
+    useCopy(list, cond, list);
+}

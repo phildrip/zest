@@ -1,0 +1,23 @@
+// EXPECT-ERROR: zest.alias.mut_mut
+// PASS: 2
+// REF: neon-review-pass5-p2/finding-2a
+// DESC: Passing &arr[0].y alongside &v1 when elem_idx != field_idx must conflict.
+
+const std = @import("std");
+
+const Pair = struct { x: *u32, y: *u32 };
+
+fn alias(a: **u32, b: *u32) void {
+    a.*.* = 1;
+    b.* = 2;
+}
+
+pub fn main() void {
+    var v0: u32 = 0;
+    var v1: u32 = 1;
+    var v2: u32 = 2;
+    var v3: u32 = 3;
+    var arr = [2]Pair{ .{ .x = &v0, .y = &v1 }, .{ .x = &v2, .y = &v3 } };
+    alias(&arr[1].x, &v2);
+    std.mem.doNotOptimizeAway(&arr);
+}

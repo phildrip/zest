@@ -1,0 +1,19 @@
+// EXPECT-ERROR: zest.alias.mut_shared
+// PASS: 2
+// REF: neon-review-pass5-p2/finding-1c
+// DESC: Reading val while Box -> Inner -> &val mutable borrow is live through var b must conflict.
+
+const std = @import("std");
+
+const Inner = struct { x: *u32 };
+const Box = struct { p: *const Inner };
+
+pub fn main() void {
+    var val: u32 = 10;
+    const inner = Inner{ .x = &val };
+    var b = Box{ .p = &inner };
+    _ = &b;
+    const snap = val;
+    b.p.x.* = 99;
+    std.mem.doNotOptimizeAway(snap);
+}

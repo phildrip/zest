@@ -1,0 +1,19 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// REF: neon-review-pass5-p4/finding-7bc
+// DESC: @memcpy from const comptime empty array or sub-element must propagate uninit into dst.
+
+const std = @import("std");
+const Item = struct { w: f32, r: f32 };
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var good: std.MultiArrayList(Item) = .empty;
+    good.append(alloc, .{ .w = 1.0, .r = 2.0 }) catch return;
+    defer good.deinit(alloc);
+    const empty_src = [1]std.MultiArrayList(Item){.empty};
+    var dst = [1]std.MultiArrayList(Item){good};
+    @memcpy(&dst, &empty_src);
+    const bad = dst[0].bytes;
+    std.mem.doNotOptimizeAway(bad);
+}

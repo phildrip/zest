@@ -1,0 +1,25 @@
+// EXPECT-ERROR: zest.alias.slice_overlap
+// PASS: 2
+// REF: neon-review-huey-p4/finding-3
+// DESC: Named wrapper whose last direct reference was &w still holds a live inner borrow through q = &w.
+
+const std = @import("std");
+
+const Wrapper = struct { s: []u32 };
+
+fn testAlias(buf: *[4]u32) void {
+    var w: Wrapper = .{ .s = buf };
+    var q: *Wrapper = &w;
+    _ = &q;
+    var s2: []u32 = buf;
+    var m: *[]u32 = &s2;
+    _ = &m;
+    q.s[0] = 10;
+    m.*[1] = 20;
+}
+
+pub fn main() void {
+    var buf = [_]u32{ 1, 2, 3, 4 };
+    testAlias(&buf);
+    std.mem.doNotOptimizeAway(&buf);
+}

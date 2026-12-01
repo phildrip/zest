@@ -1,0 +1,21 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// REF: neon-review-pass5-p4/finding-6a
+// DESC: Dynamic array index followed by struct field (.list.bytes) must match mal_undef_paths.
+
+const std = @import("std");
+const Item = struct { w: f32, r: f32 };
+const Holder = struct { k: u32, list: std.MultiArrayList(Item) };
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var good: std.MultiArrayList(Item) = .empty;
+    good.append(alloc, .{ .w = 1.0, .r = 2.0 }) catch return;
+    defer good.deinit(alloc);
+    var arr = [2]Holder{ .{ .k = 0, .list = .empty }, .{ .k = 1, .list = good } };
+    std.mem.doNotOptimizeAway(&arr);
+    var i: usize = 0;
+    std.mem.doNotOptimizeAway(&i);
+    const bad = arr[i].list.bytes;
+    std.mem.doNotOptimizeAway(bad);
+}

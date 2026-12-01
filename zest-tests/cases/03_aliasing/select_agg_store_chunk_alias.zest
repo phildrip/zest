@@ -1,0 +1,28 @@
+// EXPECT-ERROR: zest.alias.mut_mut
+// PASS: 2
+// REF: neon-review-pass5-p5/finding-1
+// DESC: Multi-chunk inst_agg_elems from if/select stored into var holder must use ei % arity.
+
+const std = @import("std");
+const Pair = struct { a: *u32, b: *u32 };
+
+pub fn main() void {
+    var x1: u32 = 1;
+    var y1: u32 = 2;
+    var x2: u32 = 3;
+    var y2: u32 = 4;
+    var z: u32 = 5;
+    var cond: bool = false;
+    _ = &cond;
+    const p = if (cond) Pair{ .a = &x1, .b = &y1 } else Pair{ .a = &x2, .b = &y2 };
+    var holder = p;
+    holder.b = &z;
+    const q = holder.a;
+    x2 = 99;
+    q.* = 42;
+    std.mem.doNotOptimizeAway(x1);
+    std.mem.doNotOptimizeAway(y1);
+    std.mem.doNotOptimizeAway(x2);
+    std.mem.doNotOptimizeAway(y2);
+    std.mem.doNotOptimizeAway(z);
+}

@@ -1,0 +1,24 @@
+// EXPECT-ERROR: zest.alias.mut_mut
+// PASS: 2
+// REF: neon-review-huey-p2/finding-1a
+// DESC: Passing *const Wrapper holding a mutable slice alongside that slice must catch aliasing.
+
+const std = @import("std");
+
+const Wrapper = struct { s: []u32 };
+
+fn aliasMutate(w: *const Wrapper, s: []u32) void {
+    w.s[0] = 111;
+    s[0] = 222;
+}
+
+fn bad(s: []u32) void {
+    const w: Wrapper = .{ .s = s };
+    aliasMutate(&w, s);
+}
+
+pub fn main() void {
+    var buf = [_]u32{ 1, 2, 3, 4 };
+    bad(&buf);
+    std.mem.doNotOptimizeAway(buf);
+}

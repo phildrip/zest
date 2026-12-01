@@ -1,0 +1,28 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// REF: neon-review-pass5-p5/finding-10c11
+// DESC: @memcpy of [2]BytesPtr containing &empty.bytes must propagate uninit.
+
+const std = @import("std");
+const Item = struct { w: f32, r: f32 };
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var good1: std.MultiArrayList(Item) = .empty;
+    good1.append(alloc, .{ .w = 1.0, .r = 2.0 }) catch return;
+    defer good1.deinit(alloc);
+    var good2: std.MultiArrayList(Item) = .empty;
+    good2.append(alloc, .{ .w = 3.0, .r = 4.0 }) catch return;
+    defer good2.deinit(alloc);
+    var good3: std.MultiArrayList(Item) = .empty;
+    good3.append(alloc, .{ .w = 5.0, .r = 6.0 }) catch return;
+    defer good3.deinit(alloc);
+    var empty: std.MultiArrayList(Item) = .empty;
+    const BytesPtr = @TypeOf(&empty.bytes);
+    var src = [2]BytesPtr{ &good1.bytes, &empty.bytes };
+    var dst = [2]BytesPtr{ &good2.bytes, &good3.bytes };
+    std.mem.doNotOptimizeAway(&src);
+    @memcpy(&dst, &src);
+    const bad = dst[1].*;
+    std.mem.doNotOptimizeAway(bad);
+}

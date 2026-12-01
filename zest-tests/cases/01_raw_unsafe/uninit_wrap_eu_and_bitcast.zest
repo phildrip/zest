@@ -1,0 +1,16 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// REF: neon-review-pass5-p2/finding-5a-bitcast
+// DESC: @bitCast of a packed struct with an undefined field must trigger uninit read.
+
+const std = @import("std");
+
+const Pair = packed struct { a: u32, b: u32 };
+
+pub fn main() void {
+    var v: u32 = 1;
+    std.mem.doNotOptimizeAway(&v);
+    const p = Pair{ .a = v, .b = undefined };
+    const bad: u64 = @bitCast(p);
+    std.mem.doNotOptimizeAway(bad);
+}

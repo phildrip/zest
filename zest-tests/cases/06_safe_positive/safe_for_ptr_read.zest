@@ -1,0 +1,39 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: Iterating *const ArrayList(Node) with |*node| and reading node fields or returning *const Node is safe.
+
+const std = @import("std");
+
+const Node = struct {
+    id: u32,
+    test_id: []const u8,
+};
+
+const Tree = struct {
+    nodes: std.ArrayList(Node) = .empty,
+
+    fn findById(self: *const Tree, id: u32) ?*const Node {
+        for (self.nodes.items) |*node| {
+            if (node.id == id) return node;
+        }
+        return null;
+    }
+
+    fn findByTestId(self: *const Tree, tid: []const u8) ?*const Node {
+        for (self.nodes.items) |*node| {
+            if (std.mem.eql(u8, node.test_id, tid)) return node;
+        }
+        return null;
+    }
+};
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var t = Tree{};
+    defer t.nodes.deinit(alloc);
+    t.nodes.append(alloc, .{ .id = 1, .test_id = "btn" }) catch return;
+    const n1 = t.findById(1);
+    const n2 = t.findByTestId("btn");
+    std.mem.doNotOptimizeAway(n1);
+    std.mem.doNotOptimizeAway(n2);
+}

@@ -1,0 +1,29 @@
+// EXPECT-OK
+// PASS: 0
+// REF: neon-review-pass5-p5/finding-4
+// DESC: Reading a 9-level deep field o.deep...p must not match a disjoint sibling borrow on o.bad.
+
+const std = @import("std");
+const L8 = struct { p: *u32 };
+const L7 = struct { f: L8 };
+const L6 = struct { f: L7 };
+const L5 = struct { f: L6 };
+const L4 = struct { f: L5 };
+const L3 = struct { f: L4 };
+const L2 = struct { f: L3 };
+const L1 = struct { f: L2 };
+const L0 = struct { bad: *u32, deep: L1 };
+
+pub fn main() void {
+    var x: u32 = 1;
+    var y: u32 = 2;
+    var z: u32 = 3;
+    var o: L0 = .{ .bad = &y, .deep = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .p = &x } } } } } } } } };
+    o.bad = &z;
+    const q = o.deep.f.f.f.f.f.f.f.p;
+    z = 99;
+    q.* = 42;
+    std.mem.doNotOptimizeAway(x);
+    std.mem.doNotOptimizeAway(y);
+    std.mem.doNotOptimizeAway(z);
+}

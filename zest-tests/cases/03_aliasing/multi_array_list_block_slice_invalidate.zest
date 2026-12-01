@@ -1,0 +1,23 @@
+// EXPECT-ERROR: zest.alias.mut_mut
+// PASS: 2
+// REF: neon-review-huey-p2/finding-3b
+// DESC: Returning list.slice() from a block must preserve active borrow across list.append.
+
+const std = @import("std");
+
+const Item = struct { w: f32, r: f32 };
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var list: std.MultiArrayList(Item) = .empty;
+    defer list.deinit(alloc);
+    list.append(alloc, .{ .w = 10.0, .r = 0.0 }) catch return;
+
+    const slice = blk: {
+        break :blk list.slice();
+    };
+    list.append(alloc, .{ .w = 20.0, .r = 0.0 }) catch return;
+    const ws = slice.items(.w);
+    ws[0] = 99.0;
+    std.mem.doNotOptimizeAway(ws[0]);
+}

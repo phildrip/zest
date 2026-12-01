@@ -1,0 +1,16 @@
+// EXPECT-OK
+// PASS: 0
+// REF: neon-review-pass5-p5/finding-5
+// DESC: @memcpy from a global const [2]*const u32 array into var dst must not self-conflict.
+
+const std = @import("std");
+
+const c1: u32 = 1;
+const c2: u32 = 2;
+const src: [2]*const u32 = .{ &c1, &c2 };
+
+pub fn main() void {
+    var dst: [2]*const u32 = .{ &c1, &c2 };
+    @memcpy(&dst, &src);
+    std.mem.doNotOptimizeAway(dst[0].*);
+}

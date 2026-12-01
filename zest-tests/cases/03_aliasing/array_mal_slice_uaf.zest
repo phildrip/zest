@@ -1,0 +1,19 @@
+// EXPECT-ERROR: zest.alias.mut_mut
+// PASS: 2
+// REF: neon-review-pass5-p2/finding-4b
+// DESC: Storing list.slice() in an array element arr[0] and mutating list while arr[0].items(.w) is live must conflict.
+
+const std = @import("std");
+
+const Item = struct { w: f32, r: f32 };
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var list: std.MultiArrayList(Item) = .empty;
+    defer list.deinit(alloc);
+    list.append(alloc, .{ .w = 10.0, .r = 0.0 }) catch return;
+    var arr = [1]std.MultiArrayList(Item).Slice{list.slice()};
+    const ws = arr[0].items(.w);
+    list.append(alloc, .{ .w = 20.0, .r = 1.0 }) catch return;
+    std.mem.doNotOptimizeAway(ws[0]);
+}

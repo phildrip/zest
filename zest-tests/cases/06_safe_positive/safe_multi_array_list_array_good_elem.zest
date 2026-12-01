@@ -1,0 +1,19 @@
+// EXPECT-OK
+// PASS: 0
+// REF: neon-review-pass5-p3/finding-6
+// DESC: Reading arr[0].bytes from an initialized MultiArrayList array element while arr[1] is .empty must pass.
+
+const std = @import("std");
+
+const Item = struct { w: f32, r: f32 };
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var good: std.MultiArrayList(Item) = .empty;
+    good.append(alloc, .{ .w = 1.0, .r = 2.0 }) catch return;
+    defer good.deinit(alloc);
+    var arr = [2]std.MultiArrayList(Item){ good, .empty };
+    std.mem.doNotOptimizeAway(&arr);
+    const ok = arr[0].bytes;
+    std.mem.doNotOptimizeAway(ok);
+}

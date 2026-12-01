@@ -1,0 +1,22 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// REF: neon-review-pass5-p2/finding-5d
+// DESC: Selecting between &good.bytes and &empty.bytes then dereferencing must report uninit read.
+
+const std = @import("std");
+
+const Item = struct { w: f32, r: f32 };
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var list1: std.MultiArrayList(Item) = .empty;
+    list1.append(alloc, .{ .w = 1.0, .r = 2.0 }) catch return;
+    defer list1.deinit(alloc);
+    var list2: std.MultiArrayList(Item) = .empty;
+    std.mem.doNotOptimizeAway(&list2);
+    var cond: bool = false;
+    std.mem.doNotOptimizeAway(&cond);
+    const p = if (cond) &list1.bytes else &list2.bytes;
+    const bad = p.*;
+    std.mem.doNotOptimizeAway(bad);
+}

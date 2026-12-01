@@ -1,0 +1,31 @@
+// EXPECT-ERROR: zest.alias.mut_mut
+// PASS: 2
+// REF: neon-review-pass5-p4/finding-3
+// DESC: @memcpy of pointer arrays must propagate stored_borrows from src to dst.
+
+const std = @import("std");
+
+fn alias(a: **u32, b: *u32) void {
+    a.*.* = 1;
+    b.* = 2;
+}
+
+pub fn main() void {
+    var x: u32 = 1;
+    var y: u32 = 2;
+    var z0: u32 = 3;
+    var z1: u32 = 4;
+    var dst = [2]*u32{ &z0, &z1 };
+    {
+        const src = [2]*u32{ &x, &y };
+        @memcpy(&dst, &src);
+    }
+    x = 99;
+    dst[0].* = 42;
+    alias(&dst[0], &x);
+    std.mem.doNotOptimizeAway(&dst);
+    std.mem.doNotOptimizeAway(x);
+    std.mem.doNotOptimizeAway(y);
+    std.mem.doNotOptimizeAway(z0);
+    std.mem.doNotOptimizeAway(z1);
+}

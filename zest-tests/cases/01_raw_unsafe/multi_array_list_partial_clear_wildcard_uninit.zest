@@ -1,0 +1,21 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// REF: neon-review-pass5-p4/finding-7a
+// DESC: Partial arr[0].bytes write after dynamic arr[i] = .empty must not clear wildcard uninit for arr[1].
+
+const std = @import("std");
+const Item = struct { w: f32, r: f32 };
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var good: std.MultiArrayList(Item) = .empty;
+    good.append(alloc, .{ .w = 1.0, .r = 2.0 }) catch return;
+    defer good.deinit(alloc);
+    var arr = [2]std.MultiArrayList(Item){ good, good };
+    var i: usize = 1;
+    std.mem.doNotOptimizeAway(&i);
+    arr[i] = .empty;
+    arr[0].bytes = good.bytes;
+    const bad = arr[1].bytes;
+    std.mem.doNotOptimizeAway(bad);
+}

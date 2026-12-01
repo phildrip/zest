@@ -1,0 +1,33 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: Returning a nested struct-of-structs containing newly allocated slices transfers all ownership cleanly.
+
+const std = @import("std");
+
+const Inner = struct {
+    a: []u8,
+    b: []u8,
+};
+
+const Outer = struct {
+    desc: Inner,
+    tag: u32,
+};
+
+fn makeOuter(alloc: std.mem.Allocator) !Outer {
+    const a = try alloc.dupe(u8, "hello");
+    errdefer alloc.free(a);
+    const b = try alloc.dupe(u8, "world");
+    return .{
+        .desc = .{ .a = a, .b = b },
+        .tag = 1,
+    };
+}
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    const o = makeOuter(alloc) catch return;
+    defer alloc.free(o.desc.a);
+    defer alloc.free(o.desc.b);
+    std.mem.doNotOptimizeAway(o.desc.a[0] + o.desc.b[0]);
+}

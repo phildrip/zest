@@ -1,0 +1,20 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// REF: neon-review-pass5-p5/finding-11
+// DESC: @memcpy from single-item comptime slice (&empty_h)[0..1] must report uninit read on dst[0].bad.bytes.
+
+const std = @import("std");
+const Item = struct { w: f32, r: f32 };
+const Holder = struct { pad: u32, bad: std.MultiArrayList(Item) };
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var good: std.MultiArrayList(Item) = .empty;
+    good.append(alloc, .{ .w = 1.0, .r = 2.0 }) catch return;
+    defer good.deinit(alloc);
+    const empty_h: Holder = .{ .pad = 0, .bad = .empty };
+    var dst = [1]Holder{.{ .pad = 1, .bad = good }};
+    @memcpy(&dst, (&empty_h)[0..1]);
+    const bad = dst[0].bad.bytes;
+    std.mem.doNotOptimizeAway(bad);
+}

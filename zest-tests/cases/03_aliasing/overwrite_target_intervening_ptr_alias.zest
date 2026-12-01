@@ -1,0 +1,26 @@
+// EXPECT-ERROR: zest.alias.mut_mut
+// PASS: 2
+// REF: neon-review-pass5-p4/finding-4a
+// DESC: OverwriteTarget must not skip stored borrow when an intervening pointer alias p_inner uses outer.inner before overwrite.
+
+const std = @import("std");
+const Box = struct { p: *u32 };
+const Outer = struct { inner: Box };
+
+fn mutateAndMakeBox(p: *u32, other: *u32) Box {
+    p.* = 111;
+    return .{ .p = other };
+}
+
+pub fn main() void {
+    var x: u32 = 10;
+    var y: u32 = 20;
+    var outer = Outer{ .inner = .{ .p = &x } };
+    const p_inner: *Box = &outer.inner;
+    const next = mutateAndMakeBox(&x, &y);
+    p_inner.p.* = 222;
+    outer.inner = next;
+    std.mem.doNotOptimizeAway(&outer);
+    std.mem.doNotOptimizeAway(x);
+    std.mem.doNotOptimizeAway(y);
+}

@@ -1,0 +1,18 @@
+// EXPECT-ERROR: zest.alias.mut_shared
+// PASS: 2
+// REF: neon-review-huey-p2/finding-2
+// DESC: Mutating s[0] while a read-only spill pointer p = &s is live must conflict.
+
+const std = @import("std");
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var list: std.ArrayList(u32) = .empty;
+    defer list.deinit(alloc);
+    list.append(alloc, 1) catch return;
+
+    const s = list.items;
+    const p: *const []const u32 = &s;
+    s[0] = 99;
+    std.mem.doNotOptimizeAway(p.*[0]);
+}

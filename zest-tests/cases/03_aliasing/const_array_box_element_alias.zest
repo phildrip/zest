@@ -1,0 +1,20 @@
+// EXPECT-ERROR: zest.alias.mut_mut
+// PASS: 2
+// REF: neon-review-pass5-p3/finding-1a
+// DESC: const 1-element Box array must store inner borrows so alias2(&arr[0], &y) conflicts.
+
+const std = @import("std");
+
+const Box = struct { p: *u32 };
+
+fn alias2(a: *const Box, b: *u32) void {
+    a.p.* = 1;
+    b.* = 2;
+}
+
+pub fn main() void {
+    var y: u32 = 2;
+    const arr: [1]Box = .{.{ .p = &y }};
+    alias2(&arr[0], &y);
+    std.mem.doNotOptimizeAway(y);
+}

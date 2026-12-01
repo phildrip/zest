@@ -1,0 +1,23 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// REF: neon-review-pass5-p5/finding-9
+// DESC: 9-level nested empty MultiArrayList initialized via nested struct literal must report uninit read on .bytes.
+
+const std = @import("std");
+const Item = struct { w: f32, r: f32 };
+const L8 = struct { list: std.MultiArrayList(Item) };
+const L7 = struct { f: L8 };
+const L6 = struct { f: L7 };
+const L5 = struct { f: L6 };
+const L4 = struct { f: L5 };
+const L3 = struct { f: L4 };
+const L2 = struct { f: L3 };
+const L1 = struct { f: L2 };
+const L0 = struct { f: L1 };
+
+pub fn main() void {
+    var h: L0 = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .list = .empty } } } } } } } } };
+    std.mem.doNotOptimizeAway(&h);
+    const bad = h.f.f.f.f.f.f.f.f.list.bytes;
+    std.mem.doNotOptimizeAway(bad);
+}

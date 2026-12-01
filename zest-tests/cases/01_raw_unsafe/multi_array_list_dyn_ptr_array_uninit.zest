@@ -1,0 +1,21 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// REF: neon-review-pass5-p4/finding-8ab
+// DESC: Dynamic array element dereference arr[i].* when array holds &empty.bytes must report uninit read.
+
+const std = @import("std");
+const Item = struct { w: f32, r: f32 };
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var good: std.MultiArrayList(Item) = .empty;
+    good.append(alloc, .{ .w = 1.0, .r = 2.0 }) catch return;
+    defer good.deinit(alloc);
+    var empty: std.MultiArrayList(Item) = .empty;
+    var arr = [2]@TypeOf(&empty.bytes){ &good.bytes, &empty.bytes };
+    std.mem.doNotOptimizeAway(&arr);
+    var i: usize = 1;
+    std.mem.doNotOptimizeAway(&i);
+    const bad = arr[i].*;
+    std.mem.doNotOptimizeAway(bad);
+}

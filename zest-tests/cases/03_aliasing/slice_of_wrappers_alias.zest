@@ -1,0 +1,21 @@
+// EXPECT-ERROR: zest.alias.slice_overlap
+// PASS: 2
+// REF: neon-review-pass5-p2/finding-2b
+// DESC: Passing slice of pointer-bearing structs alongside aliased inner slice s must conflict.
+
+const std = @import("std");
+
+const Wrapper = struct { s: []u32 };
+
+fn alias(ws: []const Wrapper, s: []u32) void {
+    ws[0].s[0] = 1;
+    s[1] = 2;
+}
+
+pub fn main() void {
+    var buf = [_]u32{ 10, 20, 30 };
+    const s: []u32 = &buf;
+    var arr = [_]Wrapper{.{ .s = s }};
+    alias(&arr, s);
+    std.mem.doNotOptimizeAway(&buf);
+}

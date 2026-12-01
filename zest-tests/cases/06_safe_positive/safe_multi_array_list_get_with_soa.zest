@@ -1,0 +1,18 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: Calling shared slice.get(0) while holding a const SoA slice items(.r) is safe.
+
+const std = @import("std");
+
+const Item = struct { w: f32, r: f32 };
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var list: std.MultiArrayList(Item) = .empty;
+    defer list.deinit(alloc);
+    list.append(alloc, .{ .w = 10.0, .r = 2.0 }) catch return;
+    const slice = list.slice();
+    const r: []const f32 = slice.items(.r);
+    const item = slice.get(0);
+    std.mem.doNotOptimizeAway(r[0] + item.w);
+}

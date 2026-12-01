@@ -1,0 +1,22 @@
+// EXPECT-ERROR: zest.alias.mut_mut
+// PASS: 2
+// REF: neon-review-huey/finding-1a
+// DESC: Taking &s on a mutable slice parameter and passing both &s and s to a call must fail.
+
+const std = @import("std");
+
+fn aliasMutate(p: *const []u32, s: []u32) void {
+    p.*[0] = 111;
+    s[0] = 222;
+}
+
+fn bad(s: []u32) void {
+    const p: *const []u32 = &s;
+    aliasMutate(p, s);
+}
+
+pub fn main() void {
+    var buf = [_]u32{ 1, 2, 3, 4 };
+    bad(&buf);
+    std.mem.doNotOptimizeAway(buf);
+}

@@ -1,0 +1,17 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// REF: neon-review-pass5-p2/finding-5a-eu
+// DESC: Wrapping an empty MultiArrayList in an error union, unwrapping, and reading .bytes must report uninit read.
+
+const std = @import("std");
+
+const Item = struct { w: f32, r: f32 };
+
+pub fn main() void {
+    var list: std.MultiArrayList(Item) = .empty;
+    std.mem.doNotOptimizeAway(&list);
+    const eu: anyerror!std.MultiArrayList(Item) = list;
+    const unwrapped = eu catch unreachable;
+    const bad = unwrapped.bytes;
+    std.mem.doNotOptimizeAway(bad);
+}

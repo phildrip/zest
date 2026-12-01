@@ -1,0 +1,15 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: Storing list.slice() in a var and calling slice.deinit(alloc) must not self-conflict.
+
+const std = @import("std");
+
+const Item = struct { w: f32, r: f32 };
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var list: std.MultiArrayList(Item) = .empty;
+    list.append(alloc, .{ .w = 10.0, .r = 0.0 }) catch return;
+    var slice = list.slice();
+    slice.deinit(alloc);
+}

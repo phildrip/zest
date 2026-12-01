@@ -1,0 +1,32 @@
+// EXPECT-ERROR: zest.alias.mut_mut
+// PASS: 2
+// REF: neon-review-pass5-p4/finding-2
+// DESC: Storing into a 1-element subarray slice *[1]Pair must preserve element/field borrow paths.
+
+const std = @import("std");
+const Pair = struct { a: *u32, b: *u32 };
+
+pub fn main() void {
+    var x: u32 = 1;
+    var y: u32 = 2;
+    var z0: u32 = 3;
+    var w0: u32 = 4;
+    var z1: u32 = 5;
+    var w1: u32 = 6;
+    var arr: [2]Pair = .{ .{ .a = &z0, .b = &w0 }, .{ .a = &z1, .b = &w1 } };
+    const sub: *[1]Pair = arr[1..2];
+    {
+        var tmp: [1]Pair = .{ .{ .a = &x, .b = &y } };
+        sub.* = tmp;
+        _ = &tmp;
+    }
+    const p = arr[1].b;
+    y = 99;
+    p.* = 42;
+    std.mem.doNotOptimizeAway(x);
+    std.mem.doNotOptimizeAway(y);
+    std.mem.doNotOptimizeAway(z0);
+    std.mem.doNotOptimizeAway(w0);
+    std.mem.doNotOptimizeAway(z1);
+    std.mem.doNotOptimizeAway(w1);
+}

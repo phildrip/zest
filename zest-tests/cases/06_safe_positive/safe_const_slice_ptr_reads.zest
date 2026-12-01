@@ -1,0 +1,20 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: Passing two *const []const u32 shared pointers to the same slice is safe.
+
+const std = @import("std");
+
+fn readBoth(a: *const []const u32, b: *const []const u32) u32 {
+    return a.*[0] + b.*[0];
+}
+
+fn ok(s: []u32) u32 {
+    const p1: *const []const u32 = &s;
+    const p2: *const []const u32 = &s;
+    return readBoth(p1, p2);
+}
+
+pub fn main() void {
+    var buf = [_]u32{ 1, 2, 3, 4 };
+    std.mem.doNotOptimizeAway(ok(&buf));
+}

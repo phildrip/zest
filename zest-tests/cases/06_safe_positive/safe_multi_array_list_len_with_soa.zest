@@ -1,0 +1,19 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: Reading list.len while holding slice.items(.r) (column 1) must not collide with struct field 1.
+
+const std = @import("std");
+
+const Item = struct { w: f32, r: f32 };
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var list: std.MultiArrayList(Item) = .empty;
+    defer list.deinit(alloc);
+    list.append(alloc, .{ .w = 10.0, .r = 1.0 }) catch return;
+
+    const slice = list.slice();
+    const rs = slice.items(.r);
+    const n = list.len;
+    std.mem.doNotOptimizeAway(rs[0] + @as(f32, @floatFromInt(n)));
+}

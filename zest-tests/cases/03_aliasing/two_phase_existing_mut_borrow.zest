@@ -1,0 +1,15 @@
+// EXPECT-ERROR: zest.alias.mut_mut
+// PASS: 2
+// REF: neon-review-huey/finding-3b
+// DESC: Writing p.a = r.* + 1 while an active mutable borrow r = &p.a is live must conflict.
+
+const std = @import("std");
+
+const Pair = struct { a: u32, b: u32 };
+
+pub fn main() void {
+    var p = Pair{ .a = 1, .b = 2 };
+    const r: *u32 = &p.a;
+    p.a = r.* + 1;
+    std.mem.doNotOptimizeAway(p);
+}
