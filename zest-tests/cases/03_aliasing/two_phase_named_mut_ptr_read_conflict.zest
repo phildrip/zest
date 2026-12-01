@@ -1,0 +1,23 @@
+// EXPECT-ERROR: zest.alias.mut_shared
+// PASS: 2
+// REF: zest-jll.1/neon-finding-1
+// DESC: Named mutable pointer borrow m = &s.arr[0] used once in mutElem(m) must NOT be treated as two-phase across s.arr[i] read.
+
+const std = @import("std");
+
+const S = struct { arr: [4]i32 = .{ 1, 2, 3, 4 } };
+
+fn mutElem(p: *i32) void {
+    p.* = 99;
+}
+
+pub fn main() void {
+    var s = S{};
+    const m: *i32 = &s.arr[0];
+    var i: usize = 0;
+    _ = &i;
+    const v = s.arr[i];
+    mutElem(m);
+    std.mem.doNotOptimizeAway(v);
+    std.mem.doNotOptimizeAway(&s);
+}

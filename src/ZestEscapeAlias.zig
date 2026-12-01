@@ -904,12 +904,208 @@ const Checker = struct {
         return utag == .load or utag == .atomic_load;
     }
 
+    fn bodyAlwaysAborts(self: *const Checker, body: []const Air.Inst.Index, depth: u8) bool {
+        if (body.len == 0 or depth >= 8) return false;
+        const tags = self.air.instructions.items(.tag);
+        const last = body[body.len - 1];
+        return switch (tags[@backingInt(last)]) {
+            .unreach, .trap => true,
+            .cond_br => blk: {
+                const cb = self.air.unwrapCondBr(last);
+                break :blk self.bodyAlwaysAborts(cb.then_body, depth + 1) and
+                    self.bodyAlwaysAborts(cb.else_body, depth + 1);
+            },
+            else => false,
+        };
+    }
+
+    fn isSafetyCheckBlock(self: *const Checker, block_inst: Air.Inst.Index) bool {
+        const tags = self.air.instructions.items(.tag);
+        const datas = self.air.instructions.items(.data);
+        if (tags[@backingInt(block_inst)] != .block) return false;
+        const blk = self.air.unwrapBlock(block_inst);
+        if (blk.body.len != 1) return false;
+        const inner = blk.body[0];
+        if (tags[@backingInt(inner)] != .cond_br) return false;
+        const cb = self.air.unwrapCondBr(inner);
+        const then_is_br = cb.then_body.len == 1 and
+            tags[@backingInt(cb.then_body[0])] == .br and
+            datas[@backingInt(cb.then_body[0])].br.block_inst == block_inst;
+        const else_is_br = cb.else_body.len == 1 and
+            tags[@backingInt(cb.else_body[0])] == .br and
+            datas[@backingInt(cb.else_body[0])].br.block_inst == block_inst;
+        if (then_is_br and self.bodyAlwaysAborts(cb.else_body, 0)) return true;
+        if (else_is_br and self.bodyAlwaysAborts(cb.then_body, 0)) return true;
+        return false;
+    }
+
+    fn isPureImmediateLoadInterveningTag(tag: Air.Inst.Tag) bool {
+        return switch (tag) {
+            .dbg_stmt,
+            .dbg_empty_stmt,
+            .dbg_var_val,
+            .dbg_var_ptr,
+            .dbg_arg_inline,
+            .add,
+            .add_safe,
+            .add_optimized,
+            .add_wrap,
+            .add_sat,
+            .add_with_overflow,
+            .sub,
+            .sub_safe,
+            .sub_optimized,
+            .sub_wrap,
+            .sub_sat,
+            .sub_with_overflow,
+            .mul,
+            .mul_safe,
+            .mul_optimized,
+            .mul_wrap,
+            .mul_sat,
+            .mul_with_overflow,
+            .div_float,
+            .div_float_optimized,
+            .div_trunc,
+            .div_trunc_optimized,
+            .div_floor,
+            .div_floor_optimized,
+            .div_ceil,
+            .div_ceil_optimized,
+            .div_exact,
+            .div_exact_optimized,
+            .rem,
+            .rem_optimized,
+            .mod,
+            .mod_optimized,
+            .max,
+            .min,
+            .mul_add,
+            .bit_and,
+            .bit_or,
+            .shr,
+            .shr_exact,
+            .shl,
+            .shl_exact,
+            .shl_sat,
+            .shl_with_overflow,
+            .xor,
+            .not,
+            .clz,
+            .ctz,
+            .popcount,
+            .byte_swap,
+            .bit_reverse,
+            .sqrt,
+            .sin,
+            .cos,
+            .tan,
+            .exp,
+            .exp2,
+            .log,
+            .log2,
+            .log10,
+            .abs,
+            .floor,
+            .ceil,
+            .round,
+            .trunc_float,
+            .neg,
+            .neg_optimized,
+            .cmp_lt,
+            .cmp_lt_optimized,
+            .cmp_lte,
+            .cmp_lte_optimized,
+            .cmp_eq,
+            .cmp_eq_optimized,
+            .cmp_gte,
+            .cmp_gte_optimized,
+            .cmp_gt,
+            .cmp_gt_optimized,
+            .cmp_neq,
+            .cmp_neq_optimized,
+            .cmp_vector,
+            .cmp_vector_optimized,
+            .cmp_lte_errors_len,
+            .bit_cast,
+            .bit_cast_safe,
+            .ptr_cast,
+            .addrspace_cast,
+            .int_cast,
+            .int_cast_safe,
+            .trunc,
+            .fptrunc,
+            .fpext,
+            .int_from_float,
+            .int_from_float_optimized,
+            .int_from_float_safe,
+            .int_from_float_optimized_safe,
+            .float_from_int,
+            .error_cast,
+            .error_from_int,
+            .int_from_error,
+            .union_from_enum,
+            .int_from_ptr,
+            .is_null,
+            .is_non_null,
+            .is_null_ptr,
+            .is_non_null_ptr,
+            .is_err,
+            .is_non_err,
+            .is_err_ptr,
+            .is_non_err_ptr,
+            .is_named_enum_value,
+            .error_set_has_value,
+            .optional_payload,
+            .optional_payload_ptr,
+            .unwrap_errunion_payload,
+            .unwrap_errunion_err,
+            .unwrap_errunion_payload_ptr,
+            .unwrap_errunion_err_ptr,
+            .wrap_optional,
+            .wrap_errunion_payload,
+            .wrap_errunion_err,
+            .agg_field_val,
+            .array_elem_val,
+            .slice_len,
+            .slice_ptr,
+            .slice_elem_val,
+            .ptr_elem_val,
+            .get_union_tag,
+            .select,
+            .aggregate_init,
+            .union_init,
+            .splat,
+            .reduce,
+            .reduce_optimized,
+            .shuffle_one,
+            .shuffle_two,
+            .array_to_slice,
+            .array_to_vector,
+            .struct_field_ptr_index_0,
+            .struct_field_ptr_index_1,
+            .struct_field_ptr_index_2,
+            .struct_field_ptr_index_3,
+            .struct_field_ptr,
+            .ptr_elem_ptr,
+            .slice_elem_ptr,
+            .ptr_add,
+            .ptr_sub,
+            .load,
+            .atomic_load,
+            => true,
+            else => false,
+        };
+    }
+
     fn isImmediateLoadChain(self: *const Checker, inst: Air.Inst.Index, cur_pos: u32) bool {
         const tags = self.air.instructions.items(.tag);
+        const datas = self.air.instructions.items(.data);
         var cur = inst;
         var pos = cur_pos;
         var depth: usize = 0;
         while (depth < 8) : (depth += 1) {
+            if (self.dbg_val_named_insts.contains(cur)) return false;
             const idx = @backingInt(cur);
             if (idx >= self.use_offsets.len - 1) return false;
             const start = self.use_offsets[idx];
@@ -918,14 +1114,38 @@ const Checker = struct {
             const upos = self.use_positions[start];
             if (upos <= pos or upos >= self.pos_to_inst.len) return false;
             var p = pos + 1;
-            while (p < upos) : (p += 1) {
-                switch (tags[@backingInt(self.pos_to_inst[p])]) {
-                    .dbg_stmt, .dbg_empty_stmt, .dbg_var_val, .dbg_var_ptr, .dbg_arg_inline => {},
-                    else => return false,
+            while (p < upos) {
+                const mid_inst = self.pos_to_inst[p];
+                const mid_tag = tags[@backingInt(mid_inst)];
+                if (mid_tag == .block and self.isSafetyCheckBlock(mid_inst)) {
+                    const end_p = self.inst_end[@backingInt(mid_inst)];
+                    if (end_p < p or end_p >= upos) return false;
+                    p = end_p + 1;
+                    continue;
                 }
+                if (!isPureImmediateLoadInterveningTag(mid_tag)) return false;
+                switch (mid_tag) {
+                    .struct_field_ptr_index_0,
+                    .struct_field_ptr_index_1,
+                    .struct_field_ptr_index_2,
+                    .struct_field_ptr_index_3,
+                    .struct_field_ptr,
+                    .ptr_elem_ptr,
+                    .slice_elem_ptr,
+                    .ptr_add,
+                    .ptr_sub,
+                    => {
+                        if (self.isLiveInFuture(mid_inst, upos)) return false;
+                    },
+                    else => {},
+                }
+                p += 1;
             }
             const u_inst = self.pos_to_inst[upos];
-            switch (tags[@backingInt(u_inst)]) {
+            const utag = tags[@backingInt(u_inst)];
+            const udata = datas[@backingInt(u_inst)];
+            const cur_ref = cur.toRef();
+            switch (utag) {
                 .load, .atomic_load => return true,
                 .struct_field_ptr_index_0,
                 .struct_field_ptr_index_1,
@@ -933,6 +1153,12 @@ const Checker = struct {
                 .struct_field_ptr_index_3,
                 .struct_field_ptr,
                 => {
+                    cur = u_inst;
+                    pos = upos;
+                },
+                .ptr_elem_ptr, .slice_elem_ptr, .ptr_add, .ptr_sub => {
+                    const bin = self.air.extraData(Air.Bin, udata.ty_pl.payload).data;
+                    if (bin.lhs != cur_ref) return false;
                     cur = u_inst;
                     pos = upos;
                 },
@@ -994,30 +1220,99 @@ const Checker = struct {
     }
 
     fn isTwoPhaseCandidate(self: *const Checker, inst: Air.Inst.Index, cur_pos: u32) bool {
-        const idx = @backingInt(inst);
-        if (idx >= self.use_offsets.len - 1) return false;
-        const start = self.use_offsets[idx];
-        const end = self.use_offsets[idx + 1];
-        if (end - start != 1) return false;
-        const upos = self.use_positions[start];
-        if (upos <= cur_pos or upos >= self.pos_to_inst.len) return false;
-        const u_inst = self.pos_to_inst[upos];
-        const utag = self.air.instructions.items(.tag)[@backingInt(u_inst)];
-        const udata = self.air.instructions.items(.data)[@backingInt(u_inst)];
-        const inst_ref = inst.toRef();
-        switch (utag) {
-            .store, .store_safe => {
-                return udata.bin_op.lhs == inst_ref and udata.bin_op.rhs != inst_ref;
-            },
-            .call, .call_always_tail, .call_never_tail, .call_never_inline => {
-                const call = self.air.unwrapCall(u_inst);
-                if (call.args.len == 0 or call.args[0] != inst_ref) return false;
-                for (call.args[1..]) |arg| {
-                    if (arg == inst_ref) return false;
+        const tags = self.air.instructions.items(.tag);
+        const datas = self.air.instructions.items(.data);
+        var cur = inst;
+        var pos = cur_pos;
+        var depth: usize = 0;
+        while (depth < 8) : (depth += 1) {
+            if (self.dbg_val_named_insts.contains(cur)) return false;
+            const idx = @backingInt(cur);
+            if (idx >= self.use_offsets.len - 1) return false;
+            const start = self.use_offsets[idx];
+            const end = self.use_offsets[idx + 1];
+            if (start == end) return false;
+            const cur_ref = cur.toRef();
+
+            if (end - start > 1) {
+                const last_upos = self.use_positions[end - 1];
+                if (last_upos <= pos or last_upos >= self.pos_to_inst.len) return false;
+                for (self.use_positions[start .. end - 1]) |upos| {
+                    if (upos <= pos or upos >= last_upos or upos >= self.pos_to_inst.len) return false;
+                    const u_inst = self.pos_to_inst[upos];
+                    const utag = tags[@backingInt(u_inst)];
+                    if (utag != .load and utag != .atomic_load) return false;
                 }
-                return call.callee != inst_ref;
-            },
-            else => return false,
+                const last_inst = self.pos_to_inst[last_upos];
+                const last_tag = tags[@backingInt(last_inst)];
+                const last_data = datas[@backingInt(last_inst)];
+                return switch (last_tag) {
+                    .store,
+                    .store_safe,
+                    .atomic_store_unordered,
+                    .atomic_store_monotonic,
+                    .atomic_store_release,
+                    .atomic_store_seq_cst,
+                    => last_data.bin_op.lhs == cur_ref and last_data.bin_op.rhs != cur_ref,
+                    else => false,
+                };
+            }
+
+            const upos = self.use_positions[start];
+            if (upos <= pos or upos >= self.pos_to_inst.len) return false;
+            const u_inst = self.pos_to_inst[upos];
+            const utag = tags[@backingInt(u_inst)];
+            const udata = datas[@backingInt(u_inst)];
+            switch (utag) {
+                .store,
+                .store_safe,
+                .atomic_store_unordered,
+                .atomic_store_monotonic,
+                .atomic_store_release,
+                .atomic_store_seq_cst,
+                => {
+                    return udata.bin_op.lhs == cur_ref and udata.bin_op.rhs != cur_ref;
+                },
+                .call, .call_always_tail, .call_never_tail, .call_never_inline => {
+                    const call = self.air.unwrapCall(u_inst);
+                    if (call.args.len == 0 or call.args[0] != cur_ref) return false;
+                    for (call.args[1..]) |arg| {
+                        if (arg == cur_ref) return false;
+                    }
+                    return call.callee != cur_ref;
+                },
+                .struct_field_ptr_index_0,
+                .struct_field_ptr_index_1,
+                .struct_field_ptr_index_2,
+                .struct_field_ptr_index_3,
+                .struct_field_ptr,
+                => {
+                    cur = u_inst;
+                    pos = upos;
+                },
+                .ptr_elem_ptr, .slice_elem_ptr, .ptr_add, .ptr_sub => {
+                    const bin = self.air.extraData(Air.Bin, udata.ty_pl.payload).data;
+                    if (bin.lhs != cur_ref) return false;
+                    cur = u_inst;
+                    pos = upos;
+                },
+                else => return false,
+            }
+        }
+        return false;
+    }
+
+    fn activateTwoPhaseChain(self: *const Checker, state: *AnalysisState, ref: Air.Inst.Ref) void {
+        var cur_inst = ref.toIndex();
+        var depth: u8 = 0;
+        while (cur_inst) |ci| : (depth += 1) {
+            if (depth >= 16) break;
+            for (state.borrows.items) |*b| {
+                if (b.is_two_phase and b.def_inst == ci) {
+                    b.is_two_phase = false;
+                }
+            }
+            cur_inst = self.inst_borrow_parent.get(ci);
         }
     }
 
@@ -5321,7 +5616,7 @@ const Checker = struct {
                         const res_ty = air.typeOfIndex(inst, ip);
                         if (self.cur_is_zest and isTypedPtrOrSlice(res_ty, self.zcu) and
                             self.isLiveInFuture(inst, cur_pos) and
-                            !self.isImmediateLoad(inst, cur_pos) and
+                            !self.isImmediateLoadChain(inst, cur_pos) and
                             !self.isUsedOnlyForMemcpyOrMemmove(inst, 0))
                         {
                             const is_mut = isMutablePtrOrSlice(res_ty, self.zcu);
@@ -5399,7 +5694,7 @@ const Checker = struct {
 
                         if (self.cur_is_zest and isTypedPtrOrSlice(res_ty, self.zcu) and
                             self.isLiveInFuture(inst, cur_pos) and
-                            !self.isImmediateLoad(inst, cur_pos) and
+                            !self.isImmediateLoadChain(inst, cur_pos) and
                             !self.isUsedOnlyForMemcpyOrMemmove(inst, 0))
                         {
                             const is_mut = isMutablePtrOrSlice(res_ty, self.zcu);
@@ -5874,13 +6169,7 @@ const Checker = struct {
                     const rhs = data.bin_op.rhs;
                     try self.checkEscapeOnStore(state, lhs, rhs, report_errors);
 
-                    if (lhs.toIndex()) |lhs_inst| {
-                        for (state.borrows.items) |*b| {
-                            if (b.is_two_phase and b.def_inst == lhs_inst) {
-                                b.is_two_phase = false;
-                            }
-                        }
-                    }
+                    self.activateTwoPhaseChain(state, lhs);
 
                     const dst_places = self.getPlaces(lhs);
                     const is_may_alias = dst_places.len > 1;
@@ -6818,13 +7107,7 @@ const Checker = struct {
                     const ret_ty = air.typeOfIndex(inst, ip);
 
                     if (call.args.len >= 1) {
-                        if (call.args[0].toIndex()) |recv_inst| {
-                            for (state.borrows.items) |*b| {
-                                if (b.is_two_phase and b.def_inst == recv_inst) {
-                                    b.is_two_phase = false;
-                                }
-                            }
-                        }
+                        self.activateTwoPhaseChain(state, call.args[0]);
                     }
 
                     // 1. ArenaAllocator & std.zest (splitAt / OutSlice / Pool / MultiArrayList) provenance propagation

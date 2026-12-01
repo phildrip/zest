@@ -1,0 +1,25 @@
+// EXPECT-OK
+// PASS: 0
+// REF: zest-jll.1/neon-finding-2
+// DESC: Method call o.s.takeMut(&other, o.s.x) taking a disjoint mutable pointer arg must still allow two-phase read of o.s.x.
+
+const std = @import("std");
+
+const S = struct {
+    x: i32 = 1,
+
+    fn takeMut(self: *S, p: *i32, v: i32) void {
+        self.x += v;
+        p.* += 1;
+    }
+};
+
+const Outer = struct { s: S = .{} };
+
+pub fn main() void {
+    var other: i32 = 10;
+    var o = Outer{};
+    o.s.takeMut(&other, o.s.x);
+    std.mem.doNotOptimizeAway(&o);
+    std.mem.doNotOptimizeAway(&other);
+}

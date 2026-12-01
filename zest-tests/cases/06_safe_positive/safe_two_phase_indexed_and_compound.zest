@@ -1,0 +1,47 @@
+// EXPECT-OK
+// PASS: 0
+// REF: zest-jll.1
+// DESC: Two-phase self-assignment works on indexed array elements, compound ops (+=), and struct pointer fields.
+
+const std = @import("std");
+
+const S = struct {
+    arr: [8]u32 = .{ 1, 2, 3, 4, 5, 6, 7, 8 },
+    vel_x: f32 = 1.0,
+
+    fn shift(self: *S, i: usize) void {
+        self.arr[i] = self.arr[i + 1];
+    }
+
+    fn seg(self: *S, p: usize) void {
+        self.arr[p] = self.arr[2 * p] + self.arr[2 * p + 1];
+    }
+
+    fn drag(self: *S, inst_vx: f32, blend: f32) void {
+        self.vel_x += (inst_vx - self.vel_x) * blend;
+    }
+};
+
+const Q = struct { params: [4]f32 };
+
+fn sanitize(x: f32) f32 {
+    return if (std.math.isFinite(x)) x else 0.0;
+}
+
+fn fixQ(q: *Q, flag: bool) void {
+    q.params[0] = if (flag) sanitize(q.params[0]) else sanitize(q.params[0]) + 1.0;
+    var local_q = Q{ .params = q.params };
+    local_q.params[0] = if (flag) sanitize(local_q.params[0]) else sanitize(local_q.params[0]);
+    q.params = local_q.params;
+}
+
+pub fn main() void {
+    var s: S = .{};
+    s.shift(0);
+    s.seg(1);
+    s.drag(2.0, 0.5);
+    var q = Q{ .params = .{ 1, 2, 3, 4 } };
+    fixQ(&q, true);
+    std.mem.doNotOptimizeAway(&s);
+    std.mem.doNotOptimizeAway(&q);
+}

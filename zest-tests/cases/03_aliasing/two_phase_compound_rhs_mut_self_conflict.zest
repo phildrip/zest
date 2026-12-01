@@ -1,0 +1,25 @@
+// EXPECT-ERROR: zest.alias.mut_mut
+// PASS: 2
+// REF: zest-jll.1
+// DESC: Mutably borrowing self on the RHS of compound assignment self.vel_x += ... must conflict with LHS two-phase reservation.
+
+const std = @import("std");
+
+const S = struct {
+    vel_x: f32 = 1.0,
+};
+
+fn mutSelf(s: *S) f32 {
+    s.vel_x += 1.0;
+    return s.vel_x;
+}
+
+fn bad(self: *S) void {
+    self.vel_x += mutSelf(self);
+}
+
+pub fn main() void {
+    var s: S = .{};
+    bad(&s);
+    std.mem.doNotOptimizeAway(&s);
+}
