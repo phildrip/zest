@@ -1060,7 +1060,9 @@ pub const File = struct {
     }
 
     pub fn isZest(self: File) bool {
-        return std.mem.endsWith(u8, self.path.sub_path, ".zest");
+        if (std.mem.endsWith(u8, self.path.sub_path, ".zest")) return true;
+        if (self.mod) |m| return m.zest;
+        return false;
     }
 
     pub fn modeFromPath(path: []const u8) ?Ast.Mode {

@@ -1286,6 +1286,7 @@ pub const cache_helpers = struct {
         hh.add(mod.unwind_tables);
         hh.add(mod.no_builtin);
         hh.add(mod.patchable_function_entry);
+        hh.add(mod.zest);
         hh.addListOfBytes(mod.cc_argv);
     }
 
@@ -1658,7 +1659,6 @@ fn addModuleTableToCacheHash(zcu: *Zcu, hash: *Cache.HashHelper) error{ OutOfMem
     assert(zcu.module_roots.count() != 0); // module_roots is populated
 
     for (zcu.module_roots.keys(), zcu.module_roots.values()) |mod, opt_mod_root_file| {
-        if (mod == zcu.std_mod) continue; // redundant
         if (opt_mod_root_file.unwrap()) |mod_root_file| {
             if (zcu.fileByIndex(mod_root_file).is_builtin) continue; // redundant
         }
@@ -1813,6 +1813,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
                     .stack_check = false,
                     .stack_protector = 0,
                     .no_builtin = true,
+                    .zest = false,
                 },
                 .global = options.config,
                 .parent = options.root_mod,
@@ -1872,7 +1873,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
                 },
                 .fully_qualified_name = "ubsan_rt",
                 .cc_argv = &.{},
-                .inherited = .{},
+                .inherited = .{ .zest = false },
                 .global = options.config,
                 .parent = options.root_mod,
             }) catch |err| switch (err) {
@@ -1918,6 +1919,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
                     .stack_check = false,
                     .stack_protector = 0,
                     .no_builtin = true,
+                    .zest = false,
                 },
                 .global = options.config,
                 .parent = options.root_mod,
@@ -2051,7 +2053,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
                 },
                 .fully_qualified_name = "std",
                 .cc_argv = &.{},
-                .inherited = .{},
+                .inherited = .{ .zest = false },
                 .global = options.config,
                 .parent = options.root_mod,
             }) catch |err| switch (err) {

@@ -43,6 +43,7 @@ link_libc: ?bool,
 link_libcpp: ?bool,
 no_builtin: ?bool,
 patchable_function_entry: u16,
+zest: ?bool = null,
 
 /// Symbols to be exported when compiling to WebAssembly.
 export_symbol_names: []const []const u8 = &.{},
@@ -232,6 +233,9 @@ pub const CreateOptions = struct {
     error_tracing: ?bool = null,
     no_builtin: ?bool = null,
     patchable_function_entry: u16 = 0,
+    /// Enables Zest strict static safety checks for files in this module.
+    /// Does not inherit from parent modules; defaults to `false` when `null`.
+    zest: ?bool = null,
 };
 
 pub const Import = struct {
@@ -281,6 +285,7 @@ pub fn init(
                 .export_symbol_names = &.{},
                 .no_builtin = options.no_builtin,
                 .patchable_function_entry = options.patchable_function_entry,
+                .zest = options.zest,
             };
 
             m.import_table.ensureUnusedCapacity(arena, options.imports.len) catch @panic("OOM");

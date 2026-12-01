@@ -668,6 +668,8 @@ const compile_usage =
     \\  -fno-single-threaded      Code may not assume there is only one thread
     \\  -fstrip                   Omit debug symbols
     \\  -fno-strip                Keep debug symbols
+    \\  -fzest                    Enable Zest static safety checks for this module
+    \\  -fno-zest                 Disable Zest static safety checks for .zig files in this module
     \\  -idirafter [dir]          Add directory to AFTER include search path
     \\  -isystem  [dir]           Add directory to SYSTEM include search path
     \\  -I[dir]                   Add directory to include search path
@@ -1722,6 +1724,10 @@ fn buildOutputType(
                         mod_opts.strip = true;
                     } else if (mem.eql(u8, arg, "-fno-strip")) {
                         mod_opts.strip = false;
+                    } else if (mem.eql(u8, arg, "-fzest")) {
+                        mod_opts.zest = true;
+                    } else if (mem.eql(u8, arg, "-fno-zest")) {
+                        mod_opts.zest = false;
                     } else if (mem.eql(u8, arg, "-gdwarf32")) {
                         create_module.opts.debug_format = .{ .dwarf = .@"32" };
                     } else if (mem.eql(u8, arg, "-gdwarf64")) {

@@ -372,6 +372,11 @@ fn runInfraSuite(
         .{ .name = "check_rejects_femit_bin", .func = infraCheckRejectsEmitBin },
         .{ .name = "fmt_dir_formats_zest_files", .func = infraFmtDirZest },
         .{ .name = "json_includes_compile_log", .func = infraJsonCompileLog },
+        .{ .name = "fzest_checks_plain_zig_file", .func = infraFzestChecksPlainZig },
+        .{ .name = "fzest_safe_zig_with_std_passes", .func = infraFzestSafeZigWithStd },
+        .{ .name = "no_fzest_plain_zig_allows_unsafe", .func = infraNoFzestAllowsUnsafe },
+        .{ .name = "zest_file_ignores_fno_zest", .func = infraZestFileIgnoresFnoZest },
+        .{ .name = "fzest_multi_module_isolation", .func = infraFzestMultiModuleIsolation },
     };
 
     var passed: usize = 0;
@@ -583,6 +588,169 @@ fn infraJsonCompileLog(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler:
     };
     const clog = parsed.value.compile_log orelse return error.MissingCompileLogField;
     if (mem.indexOf(u8, clog, "zest_sentinel") == null) return error.MissingCompileLogText;
+}
+
+fn infraFzestChecksPlainZig(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    const src = try Dir.path.join(arena, &.{ dir, "bad.zig" });
+    try Dir.cwd().writeFile(io, .{
+        .sub_path = src,
+        .data =
+        \\const std = @import("std");
+        \\fn bad(p: *u32) f32 {
+        \\    const fp: *f32 = @ptrCast(p);
+        \\    return fp.*;
+        \\}
+        \\pub fn main() void {
+        \\    var x: u32 = 0x3f800000;
+        \\    std.mem.doNotOptimizeAway(bad(&x));
+        \\}
+        \\
+        ,
+    });
+    const res = try std.process.run(arena, io, .{
+        .argv = &.{ compiler, "check", "-fzest", "--zig-lib-dir", lib_dir, "--global-cache-dir", global_cache, src },
+        .cwd = .{ .path = dir },
+    });
+    if (res.term == .exited and res.term.exited == 0) {
+        return error.ExpectedFzestError;
+    }
+    if (mem.indexOf(u8, res.stderr, "zest.raw.ptr_cast") == null) {
+        std.debug.print("stderr:\n{s}\n", .{res.stderr});
+        return error.MissingExpectedZestErrorCode;
+    }
+}
+
+fn infraFzestSafeZigWithStd(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    const src = try Dir.path.join(arena, &.{ dir, "safe.zig" });
+    try Dir.cwd().writeFile(io, .{
+        .sub_path = src,
+        .data =
+        \\const std = @import("std");
+        \\fn compute() !u32 {
+        \\    const alloc = std.heap.page_allocator;
+        \\    var list: std.ArrayList(u32) = .empty;
+        \\    defer list.deinit(alloc);
+        \\    try list.append(alloc, 42);
+        \\    return list.items[0];
+        \\}
+        \\pub fn main() void {
+        \\    const v = compute() catch return;
+        \\    std.mem.doNotOptimizeAway(v);
+        \\}
+        \\
+        ,
+    });
+    const res = try std.process.run(arena, io, .{
+        .argv = &.{ compiler, "check", "-fzest", "--zig-lib-dir", lib_dir, "--global-cache-dir", global_cache, src },
+        .cwd = .{ .path = dir },
+    });
+    if (res.term != .exited or res.term.exited != 0) {
+        std.debug.print("stderr:\n{s}\n", .{res.stderr});
+        return error.FzestSafeZigFailed;
+    }
+}
+
+fn infraNoFzestAllowsUnsafe(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    const src = try Dir.path.join(arena, &.{ dir, "bad.zig" });
+    try Dir.cwd().writeFile(io, .{
+        .sub_path = src,
+        .data =
+        \\const std = @import("std");
+        \\fn bad(p: *u32) f32 {
+        \\    const fp: *f32 = @ptrCast(p);
+        \\    return fp.*;
+        \\}
+        \\pub fn main() void {
+        \\    var x: u32 = 0x3f800000;
+        \\    std.mem.doNotOptimizeAway(bad(&x));
+        \\}
+        \\
+        ,
+    });
+    const res = try std.process.run(arena, io, .{
+        .argv = &.{ compiler, "check", "--zig-lib-dir", lib_dir, "--global-cache-dir", global_cache, src },
+        .cwd = .{ .path = dir },
+    });
+    if (res.term != .exited or res.term.exited != 0) {
+        std.debug.print("stderr:\n{s}\n", .{res.stderr});
+        return error.PlainZigCompatBroken;
+    }
+}
+
+fn infraZestFileIgnoresFnoZest(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    const src = try Dir.path.join(arena, &.{ dir, "bad.zest" });
+    try Dir.cwd().writeFile(io, .{
+        .sub_path = src,
+        .data =
+        \\const std = @import("std");
+        \\fn bad(p: *u32) f32 {
+        \\    const fp: *f32 = @ptrCast(p);
+        \\    return fp.*;
+        \\}
+        \\pub fn main() void {
+        \\    var x: u32 = 0x3f800000;
+        \\    std.mem.doNotOptimizeAway(bad(&x));
+        \\}
+        \\
+        ,
+    });
+    const res = try std.process.run(arena, io, .{
+        .argv = &.{ compiler, "check", "-fno-zest", "--zig-lib-dir", lib_dir, "--global-cache-dir", global_cache, src },
+        .cwd = .{ .path = dir },
+    });
+    if (res.term == .exited and res.term.exited == 0) {
+        return error.ExpectedZestFileError;
+    }
+    if (mem.indexOf(u8, res.stderr, "zest.raw.ptr_cast") == null) {
+        std.debug.print("stderr:\n{s}\n", .{res.stderr});
+        return error.MissingExpectedZestErrorCode;
+    }
+}
+
+fn infraFzestMultiModuleIsolation(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    const dep_src = try Dir.path.join(arena, &.{ dir, "dep.zig" });
+    try Dir.cwd().writeFile(io, .{
+        .sub_path = dep_src,
+        .data =
+        \\pub fn bits(x: u32) f32 {
+        \\    const fp: *const f32 = @ptrCast(&x);
+        \\    return fp.*;
+        \\}
+        \\
+        ,
+    });
+    const root_src = try Dir.path.join(arena, &.{ dir, "root.zig" });
+    try Dir.cwd().writeFile(io, .{
+        .sub_path = root_src,
+        .data =
+        \\const std = @import("std");
+        \\const dep = @import("dep");
+        \\pub fn main() void {
+        \\    std.mem.doNotOptimizeAway(dep.bits(0x3f800000));
+        \\}
+        \\
+        ,
+    });
+    const res = try std.process.run(arena, io, .{
+        .argv = &.{
+            compiler,
+            "check",
+            "--zig-lib-dir",
+            lib_dir,
+            "--global-cache-dir",
+            global_cache,
+            "--dep",
+            "dep",
+            "-fzest",
+            try std.fmt.allocPrint(arena, "-Mroot={s}", .{root_src}),
+            try std.fmt.allocPrint(arena, "-Mdep={s}", .{dep_src}),
+        },
+        .cwd = .{ .path = dir },
+    });
+    if (res.term != .exited or res.term.exited != 0) {
+        std.debug.print("stderr:\n{s}\n", .{res.stderr});
+        return error.FzestLeakedToDepModule;
+    }
 }
 
 fn fatal(comptime fmt: []const u8, args: anytype) noreturn {

@@ -44,6 +44,7 @@ unwind_tables: std.lang.UnwindTables,
 cc_argv: []const []const u8,
 no_builtin: bool,
 patchable_function_entry: u16,
+zest: bool = false,
 
 pub const Deps = std.array_hash_map.String(*Module);
 
@@ -86,6 +87,7 @@ pub const CreateOptions = struct {
         fuzz: ?bool = null,
         no_builtin: ?bool = null,
         patchable_function_entry: u16 = 0,
+        zest: ?bool = null,
     };
 };
 
@@ -360,6 +362,8 @@ pub fn create(arena: Allocator, options: CreateOptions) !*Module {
         break :b 0;
     };
 
+    const zest = options.inherited.zest orelse false;
+
     const llvm_cpu_features: ?[*:0]const u8 = b: {
         if (resolved_target.llvm_cpu_features) |x| break :b x;
         if (!options.global.use_llvm) break :b null;
@@ -435,6 +439,7 @@ pub fn create(arena: Allocator, options: CreateOptions) !*Module {
         .cc_argv = options.cc_argv,
         .no_builtin = no_builtin,
         .patchable_function_entry = patchable_function_entry,
+        .zest = zest,
     };
     return mod;
 }
@@ -474,6 +479,7 @@ pub fn createLimited(gpa: Allocator, options: LimitedOptions) Allocator.Error!*M
         .cc_argv = undefined,
         .no_builtin = undefined,
         .patchable_function_entry = undefined,
+        .zest = false,
     };
     return mod;
 }
@@ -513,6 +519,7 @@ pub fn createBuiltin(arena: Allocator, opts: Builtin, dirs: std.zig.Directories)
         .sanitize_c = .off,
         .no_builtin = false,
         .patchable_function_entry = 0,
+        .zest = false,
     };
     return new;
 }
