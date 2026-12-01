@@ -2976,6 +2976,54 @@ const Checker = struct {
         return std.math.cast(u32, field_val);
     }
 
+    /// Returns the SoA column index when `inst` is an unnamed `.load`/`.atomic_load` of a
+    /// `std.MultiArrayList` value whose sole use is `args[0]` of a direct `.items(.col)` call
+    /// with no intervening side-effecting instructions.
+    fn getImmediateMultiArrayListItemsCol(self: *const Checker, inst: Air.Inst.Index, cur_pos: u32) ?u32 {
+        if (self.dbg_val_named_insts.contains(inst)) return null;
+        const ip = &self.zcu.intern_pool;
+        const res_ty = self.air.typeOfIndex(inst, ip);
+        if (isMultiArrayListSliceStruct(res_ty, self.zcu)) return null;
+
+        const idx = @backingInt(inst);
+        if (idx >= self.use_offsets.len - 1) return null;
+        const start = self.use_offsets[idx];
+        const end = self.use_offsets[idx + 1];
+        if (end - start != 1) return null;
+        const upos = self.use_positions[start];
+        if (upos <= cur_pos or upos >= self.pos_to_inst.len) return null;
+
+        const u_inst = self.pos_to_inst[upos];
+        if (instBodyIndex(self.cur_body, u_inst) == null) return null;
+
+        const tags = self.air.instructions.items(.tag);
+        var p = cur_pos + 1;
+        while (p < upos) {
+            const mid_inst = self.pos_to_inst[p];
+            const mid_tag = tags[@backingInt(mid_inst)];
+            if (mid_tag == .block and self.isSafetyCheckBlock(mid_inst)) {
+                const end_p = self.inst_end[@backingInt(mid_inst)];
+                if (end_p < p or end_p >= upos) return null;
+                p = end_p + 1;
+                continue;
+            }
+            if (!isPureImmediateLoadInterveningTag(mid_tag)) return null;
+            p += 1;
+        }
+
+        switch (tags[@backingInt(u_inst)]) {
+            .call, .call_always_tail, .call_never_tail, .call_never_inline => {
+                const ucall = self.air.unwrapCall(u_inst);
+                if (ucall.args.len < 1 or ucall.args[0] != inst.toRef()) return null;
+                for (ucall.args[1..]) |arg| {
+                    if (arg == inst.toRef()) return null;
+                }
+                return self.getMultiArrayListItemsFieldIndex(ucall.callee, ucall.args);
+            },
+            else => return null,
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Diagnostics
     // -----------------------------------------------------------------------
@@ -7010,7 +7058,8 @@ const Checker = struct {
                         if (loaded_places.len > 0) {
                             try self.setInstPlaces(inst, loaded_places);
                         }
-                        const skip_load_read = blk: {
+                        const is_mal_items_load = self.getImmediateMultiArrayListItemsCol(inst, cur_pos) != null;
+                        const skip_load_read = !is_mal_items_load and blk: {
                             const uidx = @backingInt(inst);
                             if (uidx >= self.use_offsets.len - 1) break :blk false;
                             const ustart = self.use_offsets[uidx];
@@ -7048,8 +7097,40 @@ const Checker = struct {
                                     }
                                 }
                             }
-                            for (read_check_places.items) |pp| {
-                                try self.checkReadConflictWithOverwrite(state, ptr, pp, overwrite_target, cur_pos, report_errors);
+                            if (is_mal_items_load) {
+                                const u_res_ty = unwrapOptAndErr(res_ty, self.zcu);
+                                var header_places: std.ArrayList(Place) = .empty;
+                                if (!isPoisonOrNone(u_res_ty) and u_res_ty.zigTypeTag(self.zcu) == .@"struct") {
+                                    const nfields = u_res_ty.structFieldCount(self.zcu);
+                                    for (read_check_places.items) |pp| {
+                                        const base_place = if (pp.slice_range != null or pp.range_unanchored)
+                                            pp.promoteSliceRange()
+                                        else
+                                            pp;
+                                        if (base_place.field_len < base_place.field_path.len) {
+                                            for (0..nfields) |fi| {
+                                                const fname = (u_res_ty.structFieldName(fi, self.zcu).unwrap() orelse continue).toSlice(ip);
+                                                if (!std.mem.eql(u8, fname, "len") and !std.mem.eql(u8, fname, "capacity")) continue;
+                                                var hp = base_place;
+                                                hp.field_path[hp.field_len] = @intCast(fi);
+                                                hp.field_len += 1;
+                                                try header_places.append(self.arena, hp);
+                                            }
+                                        } else {
+                                            var hp = base_place;
+                                            hp.field_truncated = true;
+                                            try header_places.append(self.arena, hp);
+                                        }
+                                    }
+                                }
+                                const check_places = if (header_places.items.len > 0) header_places.items else read_check_places.items;
+                                for (check_places) |hp| {
+                                    try self.checkReadConflictWithOverwrite(state, ptr, hp, overwrite_target, cur_pos, report_errors);
+                                }
+                            } else {
+                                for (read_check_places.items) |pp| {
+                                    try self.checkReadConflictWithOverwrite(state, ptr, pp, overwrite_target, cur_pos, report_errors);
+                                }
                             }
                         }
                     }
@@ -7484,7 +7565,9 @@ const Checker = struct {
                                     );
                                 }
 
-                                // Check against existing live borrows (e.g. `list.append` while `list.items` is live)
+                                // Check against existing live borrows (e.g. `list.append` while `list.items` is live).
+                                // `MultiArrayList.items(.col)` produces a new slice borrow rather than passing an
+                                // existing borrow as a call arg, so overlapping slices report `zest.alias.slice_overlap`.
                                 try self.checkBorrowConflictWithOverwrite(
                                     state,
                                     ai.place,
@@ -7492,7 +7575,7 @@ const Checker = struct {
                                     ai.is_slice,
                                     ai.ref,
                                     false,
-                                    true,
+                                    !(ai.arg_pos == 0 and mal_items_places.len > 0),
                                     call_overwrite_target,
                                     cur_pos,
                                     report_errors,

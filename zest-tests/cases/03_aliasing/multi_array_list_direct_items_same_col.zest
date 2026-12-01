@@ -1,0 +1,19 @@
+// EXPECT-ERROR: zest.alias.slice_overlap
+// PASS: 2
+// REF: zest-jll.2
+// DESC: Calling direct MultiArrayList.items(.parent) twice while both mutable column slices are live must conflict.
+
+const std = @import("std");
+
+const Node = struct { parent: ?u16, disabled: bool };
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var nodes: std.MultiArrayList(Node) = .empty;
+    defer nodes.deinit(alloc);
+    nodes.append(alloc, .{ .parent = null, .disabled = false }) catch return;
+    const p1 = nodes.items(.parent);
+    const p2 = nodes.items(.parent);
+    p1[0] = 1;
+    p2[0] = 2;
+}

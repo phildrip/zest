@@ -1,0 +1,48 @@
+// EXPECT-OK
+// PASS: 0
+// REF: zest-jll.2
+// DESC: Direct MultiArrayList.items(.col) calls for distinct fields must be disjoint SoA borrows.
+
+const std = @import("std");
+
+const Node = struct {
+    parent: ?u16,
+    first_child: ?u16,
+    next_sibling: ?u16,
+    disabled: bool,
+};
+
+const Arena = struct {
+    nodes: std.MultiArrayList(Node) = .empty,
+
+    fn link(self: *Arena, p_idx: u16, c_idx: u16) void {
+        const parents = self.nodes.items(.parent);
+        const first_children = self.nodes.items(.first_child);
+        const next_siblings = self.nodes.items(.next_sibling);
+
+        parents[c_idx] = p_idx;
+        if (first_children[p_idx]) |fc| {
+            next_siblings[c_idx] = fc;
+        }
+        first_children[p_idx] = c_idx;
+    }
+
+    fn isEnabled(self: *const Arena, idx: u16) bool {
+        const disabled_items = self.nodes.items(.disabled);
+        const parents = self.nodes.items(.parent);
+        const n = self.nodes.len;
+        if (idx >= n) return false;
+        if (disabled_items[idx]) return false;
+        return parents[idx] == null;
+    }
+};
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var a: Arena = .{};
+    defer a.nodes.deinit(alloc);
+    a.nodes.append(alloc, .{ .parent = null, .first_child = null, .next_sibling = null, .disabled = false }) catch return;
+    a.nodes.append(alloc, .{ .parent = null, .first_child = null, .next_sibling = null, .disabled = false }) catch return;
+    a.link(0, 1);
+    std.mem.doNotOptimizeAway(a.isEnabled(0));
+}

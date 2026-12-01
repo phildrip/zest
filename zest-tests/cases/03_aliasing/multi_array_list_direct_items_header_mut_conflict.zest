@@ -1,0 +1,19 @@
+// EXPECT-ERROR: zest.alias.mut_shared
+// PASS: 2
+// REF: zest-jll.2/neon-finding-1
+// DESC: Calling nodes.items(.parent) while a mutable borrow &nodes.len or &nodes.capacity is live must conflict.
+
+const std = @import("std");
+
+const Node = struct { parent: ?u16, disabled: bool };
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var nodes: std.MultiArrayList(Node) = .empty;
+    defer nodes.deinit(alloc);
+    nodes.append(alloc, .{ .parent = null, .disabled = false }) catch return;
+    const lp: *usize = &nodes.len;
+    const p = nodes.items(.parent);
+    lp.* = 0;
+    p[0] = 1;
+}
