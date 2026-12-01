@@ -1,0 +1,17 @@
+// EXPECT-ERROR: zest.escape.out_param
+// PASS: 2
+// REF: neon-review-zest-f2w.1
+// DESC: Appending &local into an out-parameter *BoundedArray must fail out_param escape.
+
+const std = @import("std");
+
+fn bad(out: *std.zest.BoundedArray(*u32, 4)) void {
+    var x: u32 = 42;
+    out.append(&x) catch {};
+}
+
+pub fn main() void {
+    var ba = std.zest.BoundedArray(*u32, 4).init();
+    bad(&ba);
+    std.mem.doNotOptimizeAway(ba.constSlice());
+}

@@ -1,0 +1,13 @@
+// EXPECT-OK
+// PASS: 0
+// REF: neon-review-zest-f2w.1
+// DESC: Constructing OutSlice via struct literal with .pos = 0 and undefined backing must pass.
+
+const std = @import("std");
+
+pub fn main() void {
+    var backing: [16]u8 = undefined;
+    const out: std.zest.OutSlice(u8) = .{ .buf = &backing };
+    std.mem.doNotOptimizeAway(out.written());
+    std.mem.doNotOptimizeAway(out.buf.len);
+}

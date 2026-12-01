@@ -1,0 +1,27 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: std.zest.BoundedArray(T, capacity) works safely in .zest for integers and non-zeroable pointer structs.
+
+const std = @import("std");
+
+const RefHolder = struct {
+    ptr: *const u8,
+};
+
+pub fn main() void {
+    var ba = std.zest.BoundedArray(u32, 4).init();
+    ba.append(10) catch return;
+    ba.appendAssumeCapacity(20);
+    ba.appendSlice(&.{ 30, 40 }) catch return;
+    if (ba.slice().len != 4) @panic("len");
+    if (ba.pop() != 40) @panic("pop");
+    if (ba.swapRemove(0) != 10) @panic("swapRemove");
+    if (ba.orderedRemove(0) != 30) @panic("orderedRemove");
+    ba.clear();
+    if (ba.constSlice().len != 0) @panic("clear");
+
+    const x: u8 = 42;
+    var holders: std.zest.BoundedArray(RefHolder, 4) = .{};
+    holders.append(.{ .ptr = &x }) catch return;
+    if (holders.constSlice()[0].ptr.* != 42) @panic("holder");
+}

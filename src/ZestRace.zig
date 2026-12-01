@@ -10,6 +10,7 @@ const Value = @import("Value.zig");
 const Zcu = @import("Zcu.zig");
 const Zir = std.zig.Zir;
 const ZestCheck = @import("ZestCheck.zig");
+const ZestEscapeAlias = @import("ZestEscapeAlias.zig");
 const DbgLoc = ZestCheck.DbgLoc;
 const Note = ZestCheck.Note;
 
@@ -5083,6 +5084,7 @@ const Checker = struct {
                             } else {
                                 const out_slice_kind = classifyOutSliceCall(self.zcu, air, call.callee, call.args, ret_ty);
                                 const pool_kind = classifyPoolCall(self.zcu, air, call.callee, call.args);
+                                const ba_kind = ZestEscapeAlias.classifyBoundedArrayCall(self.zcu, air, call.callee, call.args);
                                 if (out_slice_kind == .init) {
                                     const buf_arg = call.args[0];
                                     const buf_places = self.getPlaces(buf_arg);
@@ -5119,18 +5121,125 @@ const Checker = struct {
                                     } else {
                                         try self.setInstPlace(inst, .{ .root = .{ .call_buf = inst } });
                                     }
-                                } else if (pool_kind != .none) {
+                                } else if (pool_kind != .none or ba_kind == .slice or ba_kind == .const_slice) {
                                     const recv = call.args[0];
                                     const recv_ps = self.getPlaces(recv);
+                                    const is_mut = if (pool_kind != .none) (pool_kind == .get_mut) else (ba_kind == .slice);
                                     if (self.inZestContext() and report_errors) {
                                         for (recv_ps) |pp| {
-                                            try self.checkParentAccessWithSync(state, pp, false, pool_kind == .get_mut, false, report_errors);
+                                            try self.checkParentAccessWithSync(state, pp, false, is_mut, false, report_errors);
                                         }
                                     }
                                     if (recv_ps.len > 0) {
                                         try self.setInstPlaces(inst, recv_ps);
                                     } else {
                                         try self.setInstPlace(inst, .{ .root = .{ .call_buf = inst } });
+                                    }
+                                } else if (ba_kind == .get or ba_kind == .pop or ba_kind == .ordered_remove or ba_kind == .swap_remove) {
+                                    const recv = call.args[0];
+                                    const recv_ps = self.getPlaces(recv);
+                                    const is_mut = (ba_kind != .get);
+                                    if (self.inZestContext() and report_errors) {
+                                        for (recv_ps) |pp| {
+                                            try self.checkParentAccessWithSync(state, pp, false, is_mut, false, report_errors);
+                                        }
+                                    }
+                                    if (typeCanContainPtrOrSlice(ret_ty, self.zcu, 0)) {
+                                        var elem_places: []const Place = &.{};
+                                        var elem_borrows: []const ThreadBorrow = &.{};
+                                        for (recv_ps) |pp| {
+                                            if (pp.root == .local_alloc and pp.root.local_alloc < state.slot_borrows.len) {
+                                                for (state.slot_borrows[pp.root.local_alloc]) |sb| {
+                                                    if (pp.stepsOverlap(sb.path)) {
+                                                        const single_p = [1]Place{sb.borrow.place};
+                                                        elem_places = try self.mergePlaceLists(elem_places, &single_p);
+                                                        const single_b = [1]ThreadBorrow{sb.borrow};
+                                                        elem_borrows = try self.mergeThreadBorrowLists(elem_borrows, &single_b);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if (elem_places.len > 0) {
+                                            try self.setInstPlaces(inst, elem_places);
+                                        } else {
+                                            try self.setInstPlace(inst, .{ .root = .{ .call_buf = inst } });
+                                        }
+                                        if (elem_borrows.len > 0) {
+                                            try self.inst_borrows.put(self.arena, inst, elem_borrows);
+                                        }
+                                    }
+                                } else if (ba_kind == .append or ba_kind == .append_assume_capacity or ba_kind == .append_slice or ba_kind == .set) {
+                                    const recv = call.args[0];
+                                    const recv_ps = self.getPlaces(recv);
+                                    if (self.inZestContext() and report_errors) {
+                                        for (recv_ps) |pp| {
+                                            try self.checkParentAccessWithSync(state, pp, false, true, false, report_errors);
+                                        }
+                                        for (call.args[1..]) |arg| {
+                                            var arg_borrows: std.ArrayList(ThreadBorrow) = .empty;
+                                            try self.collectBorrowsFromRef(state, arg, air.typeOf(arg, ip), null, &arg_borrows, 0);
+                                            for (arg_borrows.items) |ab| {
+                                                try self.checkParentAccessWithSync(state, ab.place, ab.is_sync, ab.is_mut, false, report_errors);
+                                            }
+                                        }
+                                    }
+                                    const elem_arg_opt: ?Air.Inst.Ref = if (ba_kind == .set)
+                                        (if (call.args.len >= 3) call.args[2] else null)
+                                    else
+                                        (if (call.args.len >= 2) call.args[1] else null);
+                                    if (elem_arg_opt) |elem_arg| {
+                                        var elem_borrows: std.ArrayList(ThreadBorrow) = .empty;
+                                        const elem_ty = air.typeOf(elem_arg, ip);
+                                        if (ba_kind == .append_slice) {
+                                            const u_elem = unwrapOptAndErr(elem_ty, self.zcu);
+                                            const child_has_ptr = !isPoisonOrNone(u_elem) and
+                                                u_elem.isSlice(self.zcu) and
+                                                typeCanContainPtrOrSlice(u_elem.childType(self.zcu), self.zcu, 0);
+                                            if (child_has_ptr) {
+                                                for (self.getPlaces(elem_arg)) |ep| {
+                                                    if (ep.root == .local_alloc and ep.root.local_alloc < state.slot_borrows.len) {
+                                                        for (state.slot_borrows[ep.root.local_alloc]) |sb| {
+                                                            if (ep.stepsOverlap(sb.path)) {
+                                                                try elem_borrows.append(self.arena, sb.borrow);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                if (elem_arg.toIndex()) |ei| {
+                                                    if (self.inst_borrows.get(ei)) |ibs| {
+                                                        try elem_borrows.appendSlice(self.arena, ibs);
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            try self.collectBorrowsFromRef(state, elem_arg, elem_ty, null, &elem_borrows, 0);
+                                        }
+                                        if (elem_borrows.items.len > 0) {
+                                            for (recv_ps) |pp| {
+                                                if (pp.root == .local_alloc and pp.root.local_alloc < state.slot_borrows.len) {
+                                                    const aidx = pp.root.local_alloc;
+                                                    var new_entries: std.ArrayList(StoredBorrow) = .empty;
+                                                    for (elem_borrows.items) |eb| {
+                                                        var clean_eb = eb;
+                                                        clean_eb.sub_len = 0;
+                                                        try new_entries.append(self.arena, .{ .path = pp, .borrow = clean_eb });
+                                                    }
+                                                    state.slot_borrows[aidx] = (try self.mergeStoredBorrows(state.slot_borrows[aidx], new_entries.items)).items;
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else if (ba_kind == .clear) {
+                                    const recv_ps = self.getPlaces(call.args[0]);
+                                    if (self.inZestContext() and report_errors) {
+                                        for (recv_ps) |pp| {
+                                            try self.checkParentAccessWithSync(state, pp, false, true, false, report_errors);
+                                        }
+                                    }
+                                    if (recv_ps.len == 1 and recv_ps[0].root == .local_alloc and recv_ps[0].len == 0 and
+                                        recv_ps[0].root.local_alloc < state.slot_borrows.len)
+                                    {
+                                        state.slot_borrows[recv_ps[0].root.local_alloc] = &.{};
                                     }
                                 } else {
                                     if (isTypedPtrOrSlice(unwrapped_ret, self.zcu)) {

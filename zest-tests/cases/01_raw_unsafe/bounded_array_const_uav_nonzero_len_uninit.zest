@@ -1,0 +1,23 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// REF: neon-review-zest-f2w.1
+// DESC: Reading from const BoundedArray with buffer = undefined and non-zero len via get/constSlice must fail.
+
+const std = @import("std");
+
+fn badGet() u32 {
+    const ba: std.zest.BoundedArray(u32, 4) = .{ .buffer = undefined, .len = 1 };
+    return ba.get(0);
+}
+
+fn badSlice(idx: usize) u32 {
+    const ba: std.zest.BoundedArray(u32, 4) = .{ .buffer = .{ 1, undefined, 3, 4 }, .len = 2 };
+    return ba.constSlice()[idx];
+}
+
+pub fn main() void {
+    var idx: usize = 1;
+    std.mem.doNotOptimizeAway(&idx);
+    std.mem.doNotOptimizeAway(badGet());
+    std.mem.doNotOptimizeAway(badSlice(idx));
+}

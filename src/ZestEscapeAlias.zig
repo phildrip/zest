@@ -2679,6 +2679,34 @@ const Checker = struct {
         get_mut,
     };
 
+    fn classifyBoundedArrayCallImpl(
+        zcu: *Zcu,
+        air: *const Air,
+        callee: Air.Inst.Ref,
+        args: []const Air.Inst.Ref,
+    ) BoundedArrayCallKind {
+        if (args.len < 1) return .none;
+        const orig_nav = resolveOrigCalleeNav(zcu, callee) orelse return .none;
+        if (!isStdModNav(zcu, orig_nav)) return .none;
+        const ip = &zcu.intern_pool;
+        const recv_ty = unwrapOptAndErr(air.typeOf(args[0], ip), zcu);
+        if (isPoisonOrNone(recv_ty) or recv_ty.zigTypeTag(zcu) != .pointer) return .none;
+        if (!isStdZestStructType(recv_ty.childType(zcu), zcu, "zest.BoundedArray(")) return .none;
+        const name = ip.getNav(orig_nav).name.toSlice(ip);
+        if (std.mem.eql(u8, name, "slice")) return .slice;
+        if (std.mem.eql(u8, name, "constSlice")) return .const_slice;
+        if (std.mem.eql(u8, name, "get")) return .get;
+        if (std.mem.eql(u8, name, "pop")) return .pop;
+        if (std.mem.eql(u8, name, "orderedRemove")) return .ordered_remove;
+        if (std.mem.eql(u8, name, "swapRemove")) return .swap_remove;
+        if (std.mem.eql(u8, name, "append")) return .append;
+        if (std.mem.eql(u8, name, "appendAssumeCapacity")) return .append_assume_capacity;
+        if (std.mem.eql(u8, name, "appendSlice")) return .append_slice;
+        if (std.mem.eql(u8, name, "set")) return .set;
+        if (std.mem.eql(u8, name, "clear")) return .clear;
+        return .none;
+    }
+
     const OutSliceBacking = struct {
         esc: []const EscapeSource,
         places: []const Place,
@@ -5113,6 +5141,7 @@ const Checker = struct {
                         .loc = self.currentLoc(),
                         .stored_field_path = base_path,
                         .stored_field_len = base_len,
+                        .is_opaque_composite = true,
                     });
                 }
                 state.allocs[aidx].stored_field_places = try self.mergeStoredFieldPlaces(
@@ -7353,6 +7382,7 @@ const Checker = struct {
                     const unwrapped_ret = unwrapOptAndErr(ret_ty, self.zcu);
                     const out_slice_kind = classifyOutSliceCall(self.zcu, air, call.callee, call.args, ret_ty);
                     const pool_kind = classifyPoolCall(self.zcu, air, call.callee, call.args);
+                    const ba_kind = classifyBoundedArrayCall(self.zcu, air, call.callee, call.args);
                     const mal_field_idx = self.getMultiArrayListItemsFieldIndex(call.callee, call.args);
                     const mal_val_kind = self.classifyMultiArrayListValCall(call.callee, call.args);
                     var mal_items_places: []const Place = &.{};
@@ -7483,7 +7513,7 @@ const Checker = struct {
                             },
                             .none => unreachable,
                         }
-                    } else if (pool_kind != .none) {
+                    } else if (pool_kind != .none or ba_kind == .slice or ba_kind == .const_slice) {
                         const recv = call.args[0];
                         try self.setEscape(inst, self.getEscape(recv));
                         if (self.isArgPtr(recv)) try self.inst_arg_ptr.put(self.arena, inst, true);
@@ -7497,8 +7527,91 @@ const Checker = struct {
                         }
                         pending_borrow_places = out_ps;
                         pending_borrow_ref = recv;
-                        pending_borrow_is_mut = (pool_kind == .get_mut);
-                        pending_borrow_is_slice = false;
+                        pending_borrow_is_mut = if (pool_kind != .none) (pool_kind == .get_mut) else (ba_kind == .slice);
+                        pending_borrow_is_slice = (ba_kind != .none);
+                    } else if (ba_kind == .get or ba_kind == .pop or ba_kind == .ordered_remove or ba_kind == .swap_remove) {
+                        const recv = call.args[0];
+                        if (typeCanContainPtrOrSlice(ret_ty, self.zcu)) {
+                            var elem_esc: []const EscapeSource = &.{};
+                            var elem_places: []const Place = &.{};
+                            var elem_arg_target = false;
+                            var elem_global_target: ?InternPool.Nav.Index = null;
+                            for (self.getPlaces(recv)) |pp| {
+                                if (pp.root == .local_alloc and pp.root.local_alloc < state.allocs.len) {
+                                    const as = state.allocs[pp.root.local_alloc];
+                                    elem_esc = try self.mergeEscapeLists(elem_esc, as.escape_provs);
+                                    elem_places = try self.mergePlaceLists(elem_places, as.stored_places);
+                                    if (as.arg_target) elem_arg_target = true;
+                                    if (elem_global_target == null) elem_global_target = as.global_target;
+                                }
+                            }
+                            try self.setEscape(inst, elem_esc);
+                            if (elem_arg_target) try self.inst_arg_ptr.put(self.arena, inst, true);
+                            if (elem_global_target) |gn| try self.inst_global_ptr.put(self.arena, inst, gn);
+                            if (elem_places.len > 0) {
+                                try self.setInstPlaces(inst, elem_places);
+                            } else {
+                                try self.setInstPlace(inst, .{ .root = .{ .call_buf = inst } });
+                            }
+                        }
+                    } else if (ba_kind == .append or ba_kind == .append_assume_capacity or ba_kind == .append_slice or ba_kind == .set) {
+                        const recv = call.args[0];
+                        const elem_arg_opt: ?Air.Inst.Ref = if (ba_kind == .set)
+                            (if (call.args.len >= 3) call.args[2] else null)
+                        else
+                            (if (call.args.len >= 2) call.args[1] else null);
+                        if (elem_arg_opt) |elem_arg| {
+                            const raw_elem_ty = air.typeOf(elem_arg, ip);
+                            const u_raw = unwrapOptAndErr(raw_elem_ty, self.zcu);
+                            const elem_ty = if (ba_kind == .append_slice and !isPoisonOrNone(u_raw) and u_raw.isSlice(self.zcu))
+                                u_raw.childType(self.zcu)
+                            else
+                                raw_elem_ty;
+                            if (typeCanContainPtrOrSlice(elem_ty, self.zcu)) {
+                                var store_esc: []const EscapeSource = &.{};
+                                var store_places: []const Place = &.{};
+                                var store_arg_target = false;
+                                var store_global_target: ?InternPool.Nav.Index = null;
+                                if (ba_kind == .append_slice) {
+                                    for (self.getPlaces(elem_arg)) |ep| {
+                                        if (ep.root == .local_alloc and ep.root.local_alloc < state.allocs.len) {
+                                            const as = state.allocs[ep.root.local_alloc];
+                                            store_esc = try self.mergeEscapeLists(store_esc, as.escape_provs);
+                                            store_places = try self.mergePlaceLists(store_places, as.stored_places);
+                                            if (as.arg_target) store_arg_target = true;
+                                            if (store_global_target == null) store_global_target = as.global_target;
+                                        }
+                                    }
+                                    store_places = try self.mergePlaceLists(store_places, self.getOpaqueFieldPlaces(elem_arg));
+                                } else {
+                                    store_esc = self.getEscape(elem_arg);
+                                    store_places = self.getPlaces(elem_arg);
+                                    store_arg_target = self.isArgPtr(elem_arg);
+                                    store_global_target = self.getGlobalNav(elem_arg);
+                                }
+                                try self.checkEscapeProvsAgainstDest(state, recv, store_esc, report_errors);
+                                for (self.getPlaces(recv)) |pp| {
+                                    if (pp.root == .local_alloc and pp.root.local_alloc < state.allocs.len) {
+                                        const aidx = pp.root.local_alloc;
+                                        state.allocs[aidx].escape_provs = try self.mergeEscapeLists(state.allocs[aidx].escape_provs, store_esc);
+                                        state.allocs[aidx].stored_places = try self.mergePlaceLists(state.allocs[aidx].stored_places, store_places);
+                                        if (store_arg_target) state.allocs[aidx].arg_target = true;
+                                        if (state.allocs[aidx].global_target == null) state.allocs[aidx].global_target = store_global_target;
+                                    }
+                                }
+                            }
+                        }
+                    } else if (ba_kind == .clear) {
+                        const recv_ps = self.getPlaces(call.args[0]);
+                        if (recv_ps.len == 1 and recv_ps[0].root == .local_alloc and
+                            recv_ps[0].field_len == 0 and recv_ps[0].slice_range == null and
+                            !recv_ps[0].range_unanchored and recv_ps[0].outer_len == 0 and
+                            recv_ps[0].root.local_alloc < state.allocs.len)
+                        {
+                            const aidx = recv_ps[0].root.local_alloc;
+                            state.allocs[aidx].escape_provs = &.{};
+                            state.allocs[aidx].stored_places = &.{};
+                        }
                     } else if (mal_field_idx) |field_idx| {
                         const recv = call.args[0];
                         try self.setEscape(inst, self.getEscape(recv));
@@ -8346,6 +8459,30 @@ const Checker = struct {
         return .fallthrough;
     }
 };
+
+pub const BoundedArrayCallKind = enum {
+    none,
+    slice,
+    const_slice,
+    get,
+    pop,
+    ordered_remove,
+    swap_remove,
+    append,
+    append_assume_capacity,
+    append_slice,
+    set,
+    clear,
+};
+
+pub fn classifyBoundedArrayCall(
+    zcu: *Zcu,
+    air: *const Air,
+    callee: Air.Inst.Ref,
+    args: []const Air.Inst.Ref,
+) BoundedArrayCallKind {
+    return Checker.classifyBoundedArrayCallImpl(zcu, air, callee, args);
+}
 
 pub fn checkFunc(
     zcu: *Zcu,

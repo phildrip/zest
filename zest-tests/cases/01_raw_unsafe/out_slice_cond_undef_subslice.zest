@@ -1,0 +1,14 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// DESC: Sub-slicing a conditionally undefined slice before OutSlice.init must still fail uninit read.
+
+const std = @import("std");
+
+pub fn main() void {
+    var backing: [16]u8 = undefined;
+    var cond: bool = false;
+    std.mem.doNotOptimizeAway(&cond);
+    const s: []u8 = if (cond) &backing else undefined;
+    var out = std.zest.OutSlice(u8).init(s[0..4]);
+    out.append('a') catch return;
+}

@@ -1,0 +1,37 @@
+// EXPECT-ERROR: zest.race.shared_mut
+// PASS: 4
+// REF: neon-review-zest-f2w.1
+// DESC: Spawning a thread with &ba or ba.constSlice() after ba.append(&x) while mutating x must detect data race.
+
+const std = @import("std");
+
+fn worker(ba: *const std.zest.BoundedArray(*const u64, 4)) void {
+    std.mem.doNotOptimizeAway(ba.get(0).*);
+}
+
+fn sliceWorker(s: []const *const u64) void {
+    std.mem.doNotOptimizeAway(s[0].*);
+}
+
+fn badPtr() !void {
+    var x: u64 = 1;
+    var ba = std.zest.BoundedArray(*const u64, 4).init();
+    ba.append(&x) catch return;
+    const t = try std.Thread.spawn(.{}, worker, .{&ba});
+    x = 2;
+    t.join();
+}
+
+fn badSlice() !void {
+    var x: u64 = 1;
+    var ba = std.zest.BoundedArray(*const u64, 4).init();
+    ba.append(&x) catch return;
+    const t = try std.Thread.spawn(.{}, sliceWorker, .{ba.constSlice()});
+    x = 2;
+    t.join();
+}
+
+pub fn main() void {
+    badPtr() catch return;
+    badSlice() catch return;
+}

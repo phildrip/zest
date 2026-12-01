@@ -1,0 +1,15 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// DESC: Reading OutSlice.buf directly inside a helper receiving *const OutSlice must fail uninit read.
+
+const std = @import("std");
+
+fn leakOut(out: *const std.zest.OutSlice(u8)) u8 {
+    return out.buf[0];
+}
+
+pub fn main() void {
+    var backing: [16]u8 = undefined;
+    const out = std.zest.OutSlice(u8).init(&backing);
+    std.mem.doNotOptimizeAway(leakOut(&out));
+}

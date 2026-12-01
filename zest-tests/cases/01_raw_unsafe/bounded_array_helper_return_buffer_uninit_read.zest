@@ -1,0 +1,13 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// DESC: Reading BoundedArray.buffer on a BoundedArray returned from a helper must fail uninit read.
+
+const std = @import("std");
+
+fn makeEmpty() std.zest.BoundedArray(u32, 4) {
+    return std.zest.BoundedArray(u32, 4).init();
+}
+
+pub fn main() void {
+    std.mem.doNotOptimizeAway(makeEmpty().buffer[0]);
+}

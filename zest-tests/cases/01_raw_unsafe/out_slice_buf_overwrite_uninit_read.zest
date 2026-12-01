@@ -1,0 +1,15 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// DESC: Overwriting OutSlice.buf directly after append breaks initialized-prefix tracking.
+
+const std = @import("std");
+
+pub fn main() void {
+    var good: [16]u8 = @splat(0);
+    var backing: [16]u8 = undefined;
+    var out = std.zest.OutSlice(u8).init(&good);
+    out.append('a') catch return;
+    out.buf = &backing;
+    const b = out.written()[0];
+    std.mem.doNotOptimizeAway(b);
+}

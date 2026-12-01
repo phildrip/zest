@@ -1,0 +1,15 @@
+// EXPECT-ERROR: zest.escape.local_slice
+// PASS: 2
+// DESC: Returning a slice of a local BoundedArray escapes local stack memory.
+
+const std = @import("std");
+
+fn bad() []const u32 {
+    var ba = std.zest.BoundedArray(u32, 4).init();
+    ba.append(1) catch return &.{};
+    return ba.constSlice();
+}
+
+pub fn main() void {
+    std.mem.doNotOptimizeAway(bad());
+}

@@ -1,0 +1,14 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// DESC: Passing an uninitialized buffer to OutSlice.init does not allow reading the raw buffer outside OutSlice.
+
+const std = @import("std");
+
+pub fn main() void {
+    var backing: [16]u8 = undefined;
+    var out = std.zest.OutSlice(u8).init(&backing);
+    out.append('a') catch return;
+    // Reading raw backing directly bypasses OutSlice's initialized-prefix tracking.
+    const raw_byte: u8 = backing[1];
+    std.mem.doNotOptimizeAway(raw_byte);
+}

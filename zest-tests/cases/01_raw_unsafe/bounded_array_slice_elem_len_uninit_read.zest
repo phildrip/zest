@@ -1,0 +1,12 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// DESC: Reading .len of an uninitialized slice element in BoundedArray.buffer must fail uninit read.
+
+const std = @import("std");
+
+pub fn main() void {
+    var ba = std.zest.BoundedArray([]const u8, 4).init();
+    std.mem.doNotOptimizeAway(&ba);
+    const x = ba.buffer[0].len;
+    std.mem.doNotOptimizeAway(x);
+}

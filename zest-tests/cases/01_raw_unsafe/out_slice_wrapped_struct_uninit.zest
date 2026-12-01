@@ -1,0 +1,22 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// REF: neon-review-zest-f2w.1
+// DESC: Reading OutSlice.buf[0] from a wrapper struct returned by a helper must fail uninit read.
+
+const std = @import("std");
+
+const Holder = struct {
+    out: std.zest.OutSlice(u8),
+};
+
+fn makeHolder(buf: []u8) Holder {
+    return .{ .out = std.zest.OutSlice(u8).init(buf) };
+}
+
+pub fn main() void {
+    var good: [16]u8 = @splat(0);
+    var h = makeHolder(&good);
+    std.mem.doNotOptimizeAway(&h);
+    const b = h.out.buf[0];
+    std.mem.doNotOptimizeAway(b);
+}

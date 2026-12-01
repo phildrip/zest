@@ -1,0 +1,10 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// DESC: Passing a direct undefined literal to std.zest.OutSlice.init must fail uninit read.
+
+const std = @import("std");
+
+pub fn main() void {
+    var out = std.zest.OutSlice(u8).init(undefined);
+    std.mem.doNotOptimizeAway(&out);
+}

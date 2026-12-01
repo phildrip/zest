@@ -1,0 +1,12 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// DESC: Constructing OutSlice directly via struct literal with uninitialized backing and non-zero pos must fail.
+
+const std = @import("std");
+
+pub fn main() void {
+    var backing: [16]u8 = undefined;
+    var out: std.zest.OutSlice(u8) = .{ .buf = &backing, .pos = 4 };
+    const b = out.written()[0];
+    std.mem.doNotOptimizeAway(b);
+}

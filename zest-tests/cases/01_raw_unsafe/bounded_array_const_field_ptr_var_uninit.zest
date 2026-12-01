@@ -1,0 +1,28 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// REF: neon-review-zest-f2w.1
+// DESC: Storing &const_ba.buffer into a var pointer or conditional branch and reading must fail uninit read.
+
+const std = @import("std");
+
+fn badVarPtr() u32 {
+    const ba: std.zest.BoundedArray(u32, 4) = .{};
+    var p = &ba.buffer;
+    std.mem.doNotOptimizeAway(&p);
+    return p[0];
+}
+
+fn badBranch(cond: bool) u32 {
+    const ba: std.zest.BoundedArray(u32, 4) = .{};
+    var good: [4]u32 = @splat(7);
+    std.mem.doNotOptimizeAway(&good);
+    const q: *const [4]u32 = if (cond) &ba.buffer else &good;
+    return q[0];
+}
+
+pub fn main() void {
+    var cond: bool = true;
+    std.mem.doNotOptimizeAway(&cond);
+    std.mem.doNotOptimizeAway(badVarPtr());
+    std.mem.doNotOptimizeAway(badBranch(cond));
+}

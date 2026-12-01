@@ -1,0 +1,12 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// DESC: Mutating BoundedArray.len directly in .zest breaks initialized-prefix tracking.
+
+const std = @import("std");
+
+pub fn main() void {
+    var ba = std.zest.BoundedArray(u32, 4).init();
+    ba.len = 2;
+    const raw = ba.get(0);
+    std.mem.doNotOptimizeAway(raw);
+}

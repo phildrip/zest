@@ -1,0 +1,31 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: Passing an uninitialized buffer to std.zest.OutSlice.init is safe and exposes only initialized elements via written/writtenMut.
+
+const std = @import("std");
+
+const Item = struct {
+    id: u32,
+    tag: u8,
+};
+
+fn fillItems(out: *std.zest.OutSlice(Item), count: u32) !void {
+    var i: u32 = 0;
+    while (i < count) : (i += 1) {
+        try out.append(.{ .id = i, .tag = 7 });
+    }
+}
+
+pub fn main() void {
+    var backing: [32]u8 = undefined;
+    var out = std.zest.OutSlice(u8).init(&backing);
+    out.append('h') catch return;
+    out.appendSlice("ello") catch return;
+    if (!std.mem.eql(u8, out.written(), "hello")) @panic("written");
+
+    var items_buf: [8]Item = undefined;
+    var item_out = std.zest.OutSlice(Item).init(items_buf[0..]);
+    fillItems(&item_out, 3) catch return;
+    if (item_out.written().len != 3) @panic("len");
+    if (item_out.written()[2].id != 2) @panic("val");
+}

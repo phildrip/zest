@@ -1,0 +1,13 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// DESC: Reading out.buf directly when OutSlice was initialized with an uninitialized buffer must fail uninit read.
+
+const std = @import("std");
+
+pub fn main() void {
+    var backing: [16]u8 = undefined;
+    var out = std.zest.OutSlice(u8).init(&backing);
+    out.append('a') catch return;
+    const raw_byte: u8 = out.buf[1];
+    std.mem.doNotOptimizeAway(raw_byte);
+}

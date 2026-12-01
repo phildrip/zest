@@ -1,0 +1,13 @@
+// EXPECT-ERROR: zest.alias.mut_shared
+// PASS: 2
+// DESC: Mutating BoundedArray via append while constSlice borrow is live violates aliasing.
+
+const std = @import("std");
+
+pub fn main() void {
+    var ba = std.zest.BoundedArray(u32, 4).init();
+    ba.append(1) catch return;
+    const s = ba.constSlice();
+    ba.append(2) catch return;
+    std.mem.doNotOptimizeAway(s[0]);
+}

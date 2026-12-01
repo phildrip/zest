@@ -1,0 +1,14 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// DESC: Reading BoundedArray.buffer directly inside a helper receiving *const BoundedArray must fail uninit read.
+
+const std = @import("std");
+
+fn leakBA(ba: *const std.zest.BoundedArray(u32, 4)) u32 {
+    return ba.buffer[0];
+}
+
+pub fn main() void {
+    const ba = std.zest.BoundedArray(u32, 4).init();
+    std.mem.doNotOptimizeAway(leakBA(&ba));
+}

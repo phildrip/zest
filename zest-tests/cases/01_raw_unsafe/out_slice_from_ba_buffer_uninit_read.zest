@@ -1,0 +1,12 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// DESC: Wrapping BoundedArray.buffer in OutSlice.init and reading out.buf[0] must fail uninit read.
+
+const std = @import("std");
+
+pub fn main() void {
+    var ba = std.zest.BoundedArray(u32, 4).init();
+    const out = std.zest.OutSlice(u32).init(&ba.buffer);
+    const raw = out.buf[0];
+    std.mem.doNotOptimizeAway(raw);
+}

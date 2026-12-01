@@ -1,0 +1,12 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// DESC: Passing an undefined slice header to std.zest.OutSlice.init must still fail uninit read.
+
+const std = @import("std");
+
+pub fn main() void {
+    var s: []u8 = undefined;
+    std.mem.doNotOptimizeAway(&s);
+    var out = std.zest.OutSlice(u8).init(s);
+    std.mem.doNotOptimizeAway(&out);
+}

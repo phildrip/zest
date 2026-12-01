@@ -1,0 +1,14 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// DESC: Reading a struct field of BoundedArray.buffer[0] must fail uninit read.
+
+const std = @import("std");
+
+const Box = struct { a: u32, b: u32 };
+
+pub fn main() void {
+    var ba = std.zest.BoundedArray(Box, 4).init();
+    std.mem.doNotOptimizeAway(&ba);
+    const x = ba.buffer[0].a;
+    std.mem.doNotOptimizeAway(x);
+}

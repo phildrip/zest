@@ -1,0 +1,13 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// DESC: Runtime indexing into const BoundedArray.buffer initialized via .{} must fail uninit read.
+
+const std = @import("std");
+
+pub fn main() void {
+    const ba: std.zest.BoundedArray(u32, 4) = .{};
+    var i: usize = 0;
+    std.mem.doNotOptimizeAway(&i);
+    const raw = ba.buffer[i];
+    std.mem.doNotOptimizeAway(raw);
+}

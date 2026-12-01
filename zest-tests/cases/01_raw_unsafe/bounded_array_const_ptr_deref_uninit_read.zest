@@ -1,0 +1,13 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// DESC: Dereferencing an uninitialized pointer inside const BoundedArray.buffer must fail uninit read.
+
+const std = @import("std");
+
+const PtrBox = struct { ptr: *const u8 };
+
+pub fn main() void {
+    const ba = std.zest.BoundedArray(PtrBox, 4).init();
+    const x = ba.buffer[0].ptr.*;
+    std.mem.doNotOptimizeAway(x);
+}

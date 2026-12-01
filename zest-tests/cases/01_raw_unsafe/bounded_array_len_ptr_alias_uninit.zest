@@ -1,0 +1,29 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// REF: neon-review-zest-f2w.1
+// DESC: Mutating BoundedArray.len through an aliased pointer var or helper call must fail.
+
+const std = @import("std");
+
+fn tweakLen(p: *usize) void {
+    p.* = 2;
+}
+
+fn badAlias() u32 {
+    var ba = std.zest.BoundedArray(u32, 4).init();
+    var p = &ba.len;
+    std.mem.doNotOptimizeAway(&p);
+    p.* = 2;
+    return ba.get(0);
+}
+
+fn badHelper() u32 {
+    var ba = std.zest.BoundedArray(u32, 4).init();
+    tweakLen(&ba.len);
+    return ba.get(0);
+}
+
+pub fn main() void {
+    std.mem.doNotOptimizeAway(badAlias());
+    std.mem.doNotOptimizeAway(badHelper());
+}

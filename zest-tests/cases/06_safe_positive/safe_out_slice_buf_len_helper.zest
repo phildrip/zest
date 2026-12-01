@@ -1,0 +1,16 @@
+// EXPECT-OK
+// PASS: 0
+// REF: neon-review-zest-f2w.1
+// DESC: Reading out.buf.len inside a helper taking *const OutSlice only reads the slice length header and must pass.
+
+const std = @import("std");
+
+fn cap(out: *const std.zest.OutSlice(u8)) usize {
+    return out.buf.len;
+}
+
+pub fn main() void {
+    var backing: [16]u8 = undefined;
+    const out = std.zest.OutSlice(u8).init(&backing);
+    std.mem.doNotOptimizeAway(cap(&out));
+}

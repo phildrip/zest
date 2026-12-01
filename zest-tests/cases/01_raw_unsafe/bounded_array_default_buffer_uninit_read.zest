@@ -1,0 +1,11 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// DESC: Reading BoundedArray.buffer directly after default .{} initialization must fail uninit read.
+
+const std = @import("std");
+
+pub fn main() void {
+    const ba: std.zest.BoundedArray(u32, 4) = .{};
+    const raw: u32 = ba.buffer[0];
+    std.mem.doNotOptimizeAway(raw);
+}

@@ -1,0 +1,11 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// DESC: Initializing BoundedArray with buffer = undefined and non-zero len must fail uninit read.
+
+const std = @import("std");
+
+pub fn main() void {
+    var ba: std.zest.BoundedArray(u32, 4) = .{ .buffer = undefined, .len = 1 };
+    ba.append(1) catch return;
+    std.mem.doNotOptimizeAway(ba.constSlice());
+}

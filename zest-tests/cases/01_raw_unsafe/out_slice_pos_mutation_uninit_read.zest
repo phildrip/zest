@@ -1,0 +1,13 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// DESC: Mutating OutSlice.pos directly in .zest breaks initialized-prefix tracking.
+
+const std = @import("std");
+
+pub fn main() void {
+    var backing: [16]u8 = undefined;
+    var out = std.zest.OutSlice(u8).init(&backing);
+    out.pos = 4;
+    const b = out.written()[0];
+    std.mem.doNotOptimizeAway(b);
+}

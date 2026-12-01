@@ -1,0 +1,34 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// REF: neon-review-zest-f2w.1
+// DESC: Accessing BoundedArray.buffer inside returned union or slice parameter must fail uninit read.
+
+const std = @import("std");
+
+const Entry = union(enum) {
+    ba: std.zest.BoundedArray(u32, 4),
+    out: std.zest.OutSlice(u8),
+};
+
+fn makeEntry() Entry {
+    return .{ .ba = std.zest.BoundedArray(u32, 4).init() };
+}
+
+fn badUnion() u32 {
+    const e = makeEntry();
+    return switch (e) {
+        .ba => |ba| ba.buffer[0],
+        .out => 0,
+    };
+}
+
+fn badSlice(s: []const std.zest.BoundedArray(u32, 4)) u32 {
+    return s[0].buffer[0];
+}
+
+pub fn main() void {
+    var arr = [1]std.zest.BoundedArray(u32, 4){std.zest.BoundedArray(u32, 4).init()};
+    std.mem.doNotOptimizeAway(&arr);
+    std.mem.doNotOptimizeAway(badUnion());
+    std.mem.doNotOptimizeAway(badSlice(&arr));
+}

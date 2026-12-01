@@ -3,6 +3,7 @@
 //! Provides:
 //! - `PoolHandle(T, capacity)`, `Handle(T)`, and `Pool(T, capacity)`: generational index/slot arena with ABA protection.
 //! - `OutSlice(T)`: bounded initialized-prefix writer over a caller-owned slice.
+//! - `BoundedArray(T, capacity)`: fixed-capacity array-backed list tracking an initialized prefix.
 //! - `pod`: alignment-safe, bounds-checked byte views for plain-old-data types.
 //! - `splitAt` and `splitAtConst`: bounds-checked disjoint slice splitting.
 
@@ -274,6 +275,142 @@ pub fn OutSlice(comptime T: type) type {
         pub fn reset(self: *Self) void {
             assert(self.pos <= self.buf.len);
             self.pos = 0;
+        }
+    };
+}
+
+/// Fixed-capacity array-backed list tracking an initialized prefix `0..len` without
+/// exposing uninitialized tail storage.
+pub fn BoundedArray(comptime T: type, comptime capacity: usize) type {
+    return struct {
+        const Self = @This();
+
+        /// Maximum number of elements this array can store.
+        pub const Capacity: usize = capacity;
+
+        buffer: [capacity]T = undefined,
+        len: usize = 0,
+
+        /// Initializes an empty `BoundedArray` with `len == 0`.
+        pub fn init() Self {
+            return .{};
+        }
+
+        /// Returns a mutable slice over the initialized elements `0..self.len`.
+        pub fn slice(self: *Self) []T {
+            assert(self.len <= capacity);
+            return self.buffer[0..self.len];
+        }
+
+        /// Returns a read-only slice over the initialized elements `0..self.len`.
+        pub fn constSlice(self: *const Self) []const T {
+            assert(self.len <= capacity);
+            return self.buffer[0..self.len];
+        }
+
+        /// Returns the element at `index` within `0..self.len`.
+        pub fn get(self: *const Self, index: usize) T {
+            assert(self.len <= capacity);
+            if (index >= self.len) @panic("BoundedArray: index out of bounds");
+            if (comptime capacity == 0) unreachable;
+            return self.buffer[index];
+        }
+
+        /// Overwrites the element at `index` within `0..self.len`.
+        pub fn set(self: *Self, index: usize, item: T) void {
+            assert(self.len <= capacity);
+            if (index >= self.len) @panic("BoundedArray: index out of bounds");
+            if (comptime capacity == 0) unreachable;
+            self.buffer[index] = item;
+        }
+
+        /// Appends `item` to the end of the array, returning `error.Overflow` if full.
+        pub fn append(self: *Self, item: T) error{Overflow}!void {
+            assert(self.len <= capacity);
+            if (comptime capacity == 0) return error.Overflow;
+            if (self.len >= capacity) return error.Overflow;
+
+            self.buffer[self.len] = item;
+            self.len += 1;
+            assert(self.len <= capacity);
+        }
+
+        /// Appends `item` assuming spare capacity exists (`self.len < capacity`).
+        pub fn appendAssumeCapacity(self: *Self, item: T) void {
+            if (self.len >= capacity) @panic("BoundedArray: out of capacity");
+            if (comptime capacity == 0) unreachable;
+            self.buffer[self.len] = item;
+            self.len += 1;
+            assert(self.len <= capacity);
+        }
+
+        /// Appends all elements of `items`, returning `error.Overflow` without partial writes
+        /// if remaining capacity is insufficient.
+        pub fn appendSlice(self: *Self, items: []const T) error{Overflow}!void {
+            assert(self.len <= capacity);
+            if (comptime capacity == 0) {
+                return if (items.len == 0) {} else error.Overflow;
+            }
+            // Subtract rather than adding self.len + items.len to avoid usize overflow.
+            if (items.len > capacity - self.len) return error.Overflow;
+            if (items.len == 0) return;
+
+            @memmove(self.buffer[self.len..][0..items.len], items);
+            self.len += items.len;
+            assert(self.len <= capacity);
+        }
+
+        /// Removes and returns the last element, or `null` if the array is empty.
+        pub fn pop(self: *Self) ?T {
+            assert(self.len <= capacity);
+            if (comptime capacity == 0) return null;
+            if (self.len == 0) return null;
+
+            self.len -= 1;
+            const item = self.buffer[self.len];
+            self.buffer[self.len] = undefined;
+            return item;
+        }
+
+        /// Removes and returns the element at `index`, shifting subsequent elements left.
+        pub fn orderedRemove(self: *Self, index: usize) T {
+            assert(self.len <= capacity);
+            if (index >= self.len) @panic("BoundedArray: index out of bounds");
+            if (comptime capacity == 0) unreachable;
+
+            const item = self.buffer[index];
+            const tail_start = index + 1;
+            if (tail_start < self.len) {
+                @memmove(self.buffer[index .. self.len - 1], self.buffer[tail_start..self.len]);
+            }
+            self.len -= 1;
+            self.buffer[self.len] = undefined;
+            return item;
+        }
+
+        /// Removes and returns the element at `index` by swapping in the last element in O(1).
+        pub fn swapRemove(self: *Self, index: usize) T {
+            assert(self.len <= capacity);
+            if (index >= self.len) @panic("BoundedArray: index out of bounds");
+            if (comptime capacity == 0) unreachable;
+
+            const item = self.buffer[index];
+            self.len -= 1;
+            if (index < self.len) {
+                self.buffer[index] = self.buffer[self.len];
+            }
+            self.buffer[self.len] = undefined;
+            return item;
+        }
+
+        /// Resets `len` to `0`, discarding all elements.
+        pub fn clear(self: *Self) void {
+            assert(self.len <= capacity);
+            const old_len = self.len;
+            self.len = 0;
+            for (self.buffer[0..old_len]) |*slot| {
+                slot.* = undefined;
+            }
         }
     };
 }
@@ -744,4 +881,49 @@ test "splitAt and splitAtConst" {
 
     try std.testing.expectError(error.OutOfBounds, splitAt(u8, &data, data.len + 1));
     try std.testing.expectError(error.OutOfBounds, splitAtConst(u8, &data, data.len + 1));
+}
+
+test "BoundedArray init, append, appendAssumeCapacity, appendSlice, get, set, pop, remove, and clear" {
+    // Verify capacity invariants, overflow rejection, element mutation, removals, and zero-capacity.
+    const BA = BoundedArray(u32, 4);
+    comptime assert(BA.Capacity == 4);
+
+    var ba = BA.init();
+    try std.testing.expectEqual(@as(usize, 0), ba.constSlice().len);
+    try std.testing.expect(ba.pop() == null);
+
+    try ba.append(10);
+    ba.appendAssumeCapacity(20);
+    try ba.appendSlice(&.{ 30, 40 });
+    try std.testing.expectEqualSlices(u32, &.{ 10, 20, 30, 40 }, ba.constSlice());
+    try std.testing.expectError(error.Overflow, ba.append(50));
+    try std.testing.expectError(error.Overflow, ba.appendSlice(&.{50}));
+    try ba.appendSlice(&.{});
+
+    try std.testing.expectEqual(@as(u32, 20), ba.get(1));
+    ba.set(1, 25);
+    ba.slice()[2] = 35;
+    try std.testing.expectEqualSlices(u32, &.{ 10, 25, 35, 40 }, ba.constSlice());
+
+    try std.testing.expectEqual(@as(?u32, 40), ba.pop());
+    try std.testing.expectEqualSlices(u32, &.{ 10, 25, 35 }, ba.constSlice());
+
+    try std.testing.expectEqual(@as(u32, 10), ba.swapRemove(0));
+    try std.testing.expectEqualSlices(u32, &.{ 35, 25 }, ba.constSlice());
+
+    try std.testing.expectEqual(@as(u32, 35), ba.orderedRemove(0));
+    try std.testing.expectEqualSlices(u32, &.{25}, ba.constSlice());
+    try std.testing.expectEqual(@as(u32, 25), ba.orderedRemove(0));
+    try std.testing.expectEqual(@as(usize, 0), ba.constSlice().len);
+
+    try ba.append(99);
+    ba.clear();
+    try std.testing.expectEqual(@as(usize, 0), ba.constSlice().len);
+    try std.testing.expect(ba.pop() == null);
+
+    var zero = BoundedArray(u8, 0){};
+    try std.testing.expectEqual(@as(usize, 0), zero.slice().len);
+    try std.testing.expect(zero.pop() == null);
+    try zero.appendSlice(&.{});
+    try std.testing.expectError(error.Overflow, zero.append(1));
 }

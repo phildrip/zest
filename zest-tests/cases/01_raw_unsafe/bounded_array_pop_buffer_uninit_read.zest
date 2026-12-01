@@ -1,0 +1,13 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// DESC: Reading BoundedArray.buffer directly after pop() overwrote tail slot with undefined must fail.
+
+const std = @import("std");
+
+pub fn main() void {
+    var ba: std.zest.BoundedArray(u32, 4) = .{ .buffer = @splat(0), .len = 0 };
+    ba.append(1) catch return;
+    _ = ba.pop();
+    const raw = ba.buffer[0];
+    std.mem.doNotOptimizeAway(raw);
+}

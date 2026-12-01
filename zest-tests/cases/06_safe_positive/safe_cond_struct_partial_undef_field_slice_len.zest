@@ -1,0 +1,25 @@
+// EXPECT-OK
+// PASS: 0
+// REF: neon-review-zest-f2w.1
+// DESC: Reading an initialized sibling field (.slice.len) from a conditionally built struct with another undefined field must pass.
+
+const std = @import("std");
+
+const S = struct {
+    slice: []const u8,
+    scratch: u32,
+};
+
+fn readLen(cond: bool) usize {
+    const s: S = if (cond)
+        .{ .slice = "hello", .scratch = undefined }
+    else
+        .{ .slice = "world", .scratch = 42 };
+    return s.slice.len;
+}
+
+pub fn main() void {
+    var cond: bool = true;
+    std.mem.doNotOptimizeAway(&cond);
+    std.mem.doNotOptimizeAway(readLen(cond));
+}

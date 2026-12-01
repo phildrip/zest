@@ -1,0 +1,28 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: BoundedArray with explicitly initialized buffer and helpers using constSlice/get/set remain valid.
+
+const std = @import("std");
+
+fn sumBA(ba: *const std.zest.BoundedArray(u32, 4)) u32 {
+    var total: u32 = 0;
+    for (ba.constSlice()) |v| {
+        total +%= v;
+    }
+    return total;
+}
+
+pub fn main() void {
+    const ba_const: std.zest.BoundedArray(u32, 4) = .{ .buffer = @splat(1), .len = 0 };
+    if (ba_const.buffer[0] != 1) @panic("const buffer");
+
+    var ba = std.zest.BoundedArray(u32, 4).init();
+    ba.append(10) catch return;
+    ba.set(0, 12);
+    if (ba.get(0) != 12) @panic("get");
+    if (sumBA(&ba) != 12) @panic("sum");
+
+    var good_buf: [8]u8 = @splat(5);
+    const out = std.zest.OutSlice(u8).init(&good_buf);
+    if (out.buf[0] != 5) @panic("out.buf");
+}

@@ -1,0 +1,17 @@
+// EXPECT-ERROR: zest.escape.local_ref
+// PASS: 2
+// REF: neon-review-zest-f2w.1
+// DESC: Returning a pointer retrieved from BoundedArray.get after appending &local must fail local_ref.
+
+const std = @import("std");
+
+fn bad() ?*u32 {
+    var x: u32 = 42;
+    var ba = std.zest.BoundedArray(*u32, 4).init();
+    ba.append(&x) catch return null;
+    return ba.get(0);
+}
+
+pub fn main() void {
+    std.mem.doNotOptimizeAway(bad());
+}
