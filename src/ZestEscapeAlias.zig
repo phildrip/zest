@@ -833,6 +833,98 @@ const Checker = struct {
         return false;
     }
 
+    /// Returns true if all uses of `inst` are solely compiler-internal accesses
+    /// (loads, slice header reads, null/err checks, or unnamed field/unwrap ptrs
+    /// whose own uses are solely compiler-internal accesses).
+    fn usesAreCompilerSpillAccessOnly(self: *const Checker, inst: Air.Inst.Index, depth: u8) bool {
+        if (depth >= 4) return false;
+        const idx = @backingInt(inst);
+        if (idx >= self.use_offsets.len - 1) return false;
+        const start = self.use_offsets[idx];
+        const end = self.use_offsets[idx + 1];
+        if (start == end) return false;
+        const tags = self.air.instructions.items(.tag);
+        for (self.use_positions[start..end]) |upos| {
+            if (upos == 0 or upos >= self.pos_to_inst.len) return false;
+            const u_inst = self.pos_to_inst[upos];
+            const utag = tags[@backingInt(u_inst)];
+            switch (utag) {
+                .load,
+                .atomic_load,
+                .slice_len,
+                .slice_ptr,
+                .is_null,
+                .is_non_null,
+                .is_null_ptr,
+                .is_non_null_ptr,
+                .is_err,
+                .is_non_err,
+                .is_err_ptr,
+                .is_non_err_ptr,
+                => {},
+                .ptr_slice_len_ptr,
+                .ptr_slice_ptr_ptr,
+                .struct_field_ptr_index_0,
+                .struct_field_ptr_index_1,
+                .struct_field_ptr_index_2,
+                .struct_field_ptr_index_3,
+                .struct_field_ptr,
+                .optional_payload_ptr,
+                .unwrap_errunion_payload_ptr,
+                .unwrap_errunion_err_ptr,
+                => {
+                    if (self.dbg_val_named_insts.contains(u_inst)) return false;
+                    if (!self.usesAreCompilerSpillAccessOnly(u_inst, depth + 1)) return false;
+                },
+                else => return false,
+            }
+        }
+        return true;
+    }
+
+    /// Returns true when `cast_inst` is an unnamed Zig Sema prologue spill cast
+    /// (`ptr_cast(*const ParamTy, %spill)`) of raw `.arg` parameter borrows,
+    /// used exclusively for compiler-internal accesses rather than user borrows.
+    fn isUnnamedCompilerParamSpillCast(
+        self: *const Checker,
+        cast_inst: Air.Inst.Index,
+        res_ty: Type,
+        spill_aidx: u32,
+        stored_borrows: []const Borrow,
+    ) bool {
+        if (self.dbg_val_named_insts.contains(cast_inst)) return false;
+        if (spill_aidx >= self.allocs.items.len or self.allocs.items[spill_aidx].has_dbg_name) return false;
+        if (stored_borrows.len == 0) return false;
+
+        const tags = self.air.instructions.items(.tag);
+        for (stored_borrows) |sb| {
+            if (sb.place.root != .param or
+                sb.place.field_len != 0 or
+                sb.place.slice_range != null or
+                sb.place.range_unanchored or
+                sb.place.outer_len != 0 or
+                sb.place.split_len != 0 or
+                sb.stored_field_len != 0 or
+                sb.is_opaque_composite)
+            {
+                return false;
+            }
+            const p_inst = sb.parent_inst orelse return false;
+            if (tags[@backingInt(p_inst)] != .arg) return false;
+        }
+
+        const unwrapped_res = unwrapOptAndErr(res_ty, self.zcu);
+        if (unwrapped_res.zigTypeTag(self.zcu) != .pointer or unwrapped_res.ptrSize(self.zcu) != .one) return false;
+        if (unwrapped_res.ptrIsMutable(self.zcu)) return false;
+        const alloc_ptr_ty = self.air.typeOfIndex(self.allocs.items[spill_aidx].inst, &self.zcu.intern_pool);
+        if (alloc_ptr_ty.zigTypeTag(self.zcu) != .pointer) return false;
+        const alloc_child_ty = alloc_ptr_ty.childType(self.zcu);
+        const res_child_ty = unwrapped_res.childType(self.zcu);
+        if (res_child_ty.toIntern() != alloc_child_ty.toIntern()) return false;
+
+        return self.usesAreCompilerSpillAccessOnly(cast_inst, 0);
+    }
+
     fn isAliasCheckOnly(self: *const Checker, inst: Air.Inst.Index, depth: u8) bool {
         if (depth >= 4) return false;
         const tags = self.air.instructions.items(.tag);
@@ -5472,29 +5564,34 @@ const Checker = struct {
                         {
                             entered_spill_prop = true;
                             const spill_aidx = first_base.root.local_alloc;
-                            const is_named_const_spill = self.dbg_val_named_insts.contains(inst) and !isMutablePtrOrSlice(res_ty, self.zcu);
-                            var propagated = false;
-                            for (state.allocs[spill_aidx].stored_borrows) |sb| {
-                                if (sb.place.root == .call_buf and sb.place.field_len == 0 and sb.place.slice_range == null) continue;
-                                if (!propagated) {
-                                    const src_aidx = state.allocs[spill_aidx].spill_src_alloc orelse spill_aidx;
-                                    try self.inst_alloc_borrow_src.put(self.arena, inst, src_aidx);
-                                    propagated = true;
+                            if (self.isUnnamedCompilerParamSpillCast(inst, res_ty, spill_aidx, state.allocs[spill_aidx].stored_borrows)) {
+                                const src_aidx = state.allocs[spill_aidx].spill_src_alloc orelse spill_aidx;
+                                try self.inst_alloc_borrow_src.put(self.arena, inst, src_aidx);
+                            } else {
+                                const is_named_const_spill = self.dbg_val_named_insts.contains(inst) and !isMutablePtrOrSlice(res_ty, self.zcu);
+                                var propagated = false;
+                                for (state.allocs[spill_aidx].stored_borrows) |sb| {
+                                    if (sb.place.root == .call_buf and sb.place.field_len == 0 and sb.place.slice_range == null) continue;
+                                    if (!propagated) {
+                                        const src_aidx = state.allocs[spill_aidx].spill_src_alloc orelse spill_aidx;
+                                        try self.inst_alloc_borrow_src.put(self.arena, inst, src_aidx);
+                                        propagated = true;
+                                    }
+                                    try state.borrows.append(self.arena, .{
+                                        .def_inst = inst,
+                                        .parent_inst = op.toIndex(),
+                                        .place = sb.place,
+                                        .is_mut = if (is_named_const_spill) false else sb.is_mut,
+                                        .is_slice = sb.is_slice,
+                                        .scope_inst = self.currentScopeInst(),
+                                        .has_been_used = true,
+                                        .loc = sb.loc,
+                                        .spill_origin_inst = sb.parent_inst,
+                                    });
                                 }
-                                try state.borrows.append(self.arena, .{
-                                    .def_inst = inst,
-                                    .parent_inst = op.toIndex(),
-                                    .place = sb.place,
-                                    .is_mut = if (is_named_const_spill) false else sb.is_mut,
-                                    .is_slice = sb.is_slice,
-                                    .scope_inst = self.currentScopeInst(),
-                                    .has_been_used = true,
-                                    .loc = sb.loc,
-                                    .spill_origin_inst = sb.parent_inst,
-                                });
-                            }
-                            if (!propagated and self.ptrTypeForcesReadonly(res_ty)) {
-                                entered_spill_prop = false;
+                                if (!propagated and self.ptrTypeForcesReadonly(res_ty)) {
+                                    entered_spill_prop = false;
+                                }
                             }
                         }
                         if (!entered_spill_prop and self.cur_is_zest and tag != .error_cast and

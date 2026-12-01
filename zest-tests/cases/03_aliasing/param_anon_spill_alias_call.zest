@@ -1,0 +1,20 @@
+// EXPECT-ERROR: zest.alias.mut_shared
+// PASS: 2
+// REF: zest-jll.4
+// DESC: Passing &param as *const []const u32 alongside mutable param to a call must still conflict.
+
+const std = @import("std");
+
+fn aliasCall(a: *const []const u32, b: []u32) void {
+    b[0] = 99;
+    std.mem.doNotOptimizeAway(a.*[0]);
+}
+
+fn bad(s: []u32) void {
+    aliasCall(&s, s);
+}
+
+pub fn main() void {
+    var buf = [_]u32{ 1, 2, 3 };
+    bad(&buf);
+}

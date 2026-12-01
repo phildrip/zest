@@ -1,0 +1,17 @@
+// EXPECT-ERROR: zest.alias.mut_shared
+// PASS: 2
+// REF: zest-jll.4
+// DESC: Explicit user pointer p: *const []const u32 = &param must still conflict with mutating param[0].
+
+const std = @import("std");
+
+fn bad(s: []u32) void {
+    const p: *const []const u32 = &s;
+    s[0] = 99;
+    std.mem.doNotOptimizeAway(p.*[0]);
+}
+
+pub fn main() void {
+    var buf = [_]u32{ 1, 2, 3 };
+    bad(&buf);
+}

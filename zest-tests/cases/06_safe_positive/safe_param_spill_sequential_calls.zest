@@ -1,0 +1,56 @@
+// EXPECT-OK
+// PASS: 0
+// REF: zest-jll.4
+// DESC: Prologue compiler spills of pointer/slice params must not self-conflict across sequential calls or const-arg calls.
+
+const std = @import("std");
+
+const Quad = struct { x: f32, y: f32 };
+
+fn validateEmitArgs(w: f32, out_quads: []Quad) bool {
+    return w > 0.0 and out_quads.len > 0;
+}
+
+fn pushQuad(out_quads: []Quad, count: *usize, q: Quad) void {
+    if (count.* >= out_quads.len) return;
+    out_quads[count.*] = q;
+    count.* += 1;
+}
+
+fn emitQuads(w: f32, out_quads: []Quad) usize {
+    if (!validateEmitArgs(w, out_quads)) return 0;
+    var count: usize = 0;
+    for (0..4) |i| {
+        if (count >= out_quads.len) break;
+        pushQuad(out_quads, &count, .{ .x = @floatFromInt(i), .y = w });
+    }
+    return count;
+}
+
+const Arena = struct { count: usize = 0 };
+
+const Router = struct {
+    valid: bool = false,
+
+    fn validateHandles(self: *Router, arena: *const Arena) void {
+        self.valid = arena.count > 0;
+    }
+
+    fn dispatch(self: *Router, arena: *Arena, flag: bool) void {
+        self.validateHandles(arena);
+        if (flag) {
+            arena.count += 1;
+        }
+    }
+};
+
+pub fn main() void {
+    var quads: [8]Quad = @splat(.{ .x = 0, .y = 0 });
+    const n = emitQuads(10.0, &quads);
+    std.mem.doNotOptimizeAway(n);
+    var arena = Arena{ .count = 1 };
+    var router = Router{};
+    router.dispatch(&arena, true);
+    std.mem.doNotOptimizeAway(&arena);
+    std.mem.doNotOptimizeAway(&router);
+}
