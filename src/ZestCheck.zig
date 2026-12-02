@@ -238,101 +238,34 @@ pub fn resolveLoc(zcu: *Zcu, loc: DbgLoc) Zcu.LazySrcLoc {
     };
 }
 
-const WILD_ELEM: u16 = std.math.maxInt(u16);
-
-const MalFieldPath = struct {
-    len: u8 = 0,
-    elems: [8]u16 = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
-    truncated: bool = false,
-
-    fn eql(a: MalFieldPath, b: MalFieldPath) bool {
-        if (a.len != b.len or a.truncated != b.truncated) return false;
-        return std.mem.eql(u16, a.elems[0..a.len], b.elems[0..b.len]);
+fn pathEql(a: []const ?u32, b: []const ?u32) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |ae, be| {
+        if (ae != be) return false;
     }
+    return true;
+}
 
-    fn hasWildcard(self: MalFieldPath) bool {
-        for (self.elems[0..self.len]) |e| {
-            if (e == WILD_ELEM) return true;
-        }
-        return false;
+fn pathHasWildcard(path: []const ?u32) bool {
+    for (path) |e| {
+        if (e == null) return true;
     }
+    return false;
+}
 
-    fn elemMatches(a: u16, b: u16) bool {
-        return a == b or a == WILD_ELEM or b == WILD_ELEM;
-    }
+fn appendPathElem(arena: Allocator, base: []const ?u32, elem: ?u32) Allocator.Error![]const ?u32 {
+    const out = try arena.alloc(?u32, base.len + 1);
+    @memcpy(out[0..base.len], base);
+    out[base.len] = elem;
+    return out;
+}
 
-    fn hasExactPrefix(prefix: MalFieldPath, full: MalFieldPath) bool {
-        if (prefix.truncated or full.len < prefix.len) return false;
-        return std.mem.eql(u16, prefix.elems[0..prefix.len], full.elems[0..prefix.len]);
-    }
-
-    fn matchesPrefixWildcard(prefix: MalFieldPath, full: MalFieldPath) bool {
-        if (full.len < prefix.len) return false;
-        for (0..prefix.len) |i| {
-            if (!elemMatches(prefix.elems[i], full.elems[i])) return false;
-        }
-        return true;
-    }
-
-    fn appendField(base: MalFieldPath, field_idx: usize) MalFieldPath {
-        var out = base;
-        if (out.len < out.elems.len and field_idx < WILD_ELEM) {
-            out.elems[out.len] = @intCast(field_idx);
-            out.len += 1;
-        } else {
-            out.truncated = true;
-        }
-        return out;
-    }
-
-    fn appendWildcard(base: MalFieldPath) MalFieldPath {
-        var out = base;
-        if (out.len < out.elems.len) {
-            out.elems[out.len] = WILD_ELEM;
-            out.len += 1;
-        } else {
-            out.truncated = true;
-        }
-        return out;
-    }
-
-    fn concat(prefix: MalFieldPath, suffix: MalFieldPath) MalFieldPath {
-        var out = prefix;
-        if (suffix.truncated) out.truncated = true;
-        for (suffix.elems[0..suffix.len]) |elem| {
-            if (out.len < out.elems.len) {
-                out.elems[out.len] = elem;
-                out.len += 1;
-            } else {
-                out.truncated = true;
-                break;
-            }
-        }
-        return out;
-    }
-
-    fn stripExactPrefix(full: MalFieldPath, prefix: MalFieldPath) ?MalFieldPath {
-        if (!prefix.hasExactPrefix(full)) return null;
-        var out: MalFieldPath = .{ .truncated = full.truncated };
-        const rem = full.len - prefix.len;
-        for (0..rem) |i| {
-            out.elems[i] = full.elems[prefix.len + i];
-        }
-        out.len = rem;
-        return out;
-    }
-
-    fn stripPrefixWildcard(full: MalFieldPath, prefix: MalFieldPath) ?MalFieldPath {
-        if (!prefix.matchesPrefixWildcard(full)) return null;
-        var out: MalFieldPath = .{ .truncated = full.truncated };
-        const rem = full.len - prefix.len;
-        for (0..rem) |i| {
-            out.elems[i] = full.elems[prefix.len + i];
-        }
-        out.len = rem;
-        return out;
-    }
-};
+fn replaceLastPathElem(arena: Allocator, base: []const ?u32, elem: ?u32) Allocator.Error![]const ?u32 {
+    if (base.len == 0) return &.{};
+    const out = try arena.dupe(?u32, base);
+    out[out.len - 1] = elem;
+    return out;
+}
 
 const MAX_ORIGINS = 16;
 
@@ -440,21 +373,49 @@ const OriginList = struct {
     }
 };
 
-const AggPtrTarget = struct {
-    field_path: MalFieldPath,
-    targets: OriginList = .{},
-    is_mal_bytes: bool,
-    is_always_uninit: bool = false,
-    is_invariant_field: bool = false,
-    is_out_slice_buf_field: bool = false,
+const ValKind = enum {
+    defined,
+    partial_undef,
+    undef,
+};
 
-    fn eql(a: AggPtrTarget, b: AggPtrTarget) bool {
-        return a.is_mal_bytes == b.is_mal_bytes and
-            a.is_always_uninit == b.is_always_uninit and
-            a.is_invariant_field == b.is_invariant_field and
-            a.is_out_slice_buf_field == b.is_out_slice_buf_field and
-            a.field_path.eql(b.field_path) and
-            a.targets.eql(b.targets);
+const PtrTaint = packed struct {
+    mal_bytes: bool = false,
+    always_uninit: bool = false,
+    invariant_field: bool = false,
+};
+
+const FieldVal = struct {
+    index: ?u32,
+    val: AbsVal,
+};
+
+/// Unified recursive abstract value lattice for uninitialized memory, container
+/// empty-buffer state, pointer origins, pointee views, and pointer taint across arbitrary depth.
+const AbsVal = struct {
+    kind: ValKind = .defined,
+    mal_bytes_undef: bool = false,
+    is_untrusted_container: bool = false,
+    origins: OriginList = .{},
+    ptr_taint: PtrTaint = .{},
+    deref: ?*const AbsVal = null,
+    /// Sorted by index: `null` (wildcard) first if present, then ascending `u32`.
+    fields: []const FieldVal = &.{},
+};
+
+const RlsEntry = struct {
+    path: []const ?u32 = &.{},
+    finalized: bool = false,
+    field_mask: u8 = 0,
+    nonzero_len: bool = false,
+    uninit_buf: bool = false,
+
+    fn eql(a: RlsEntry, b: RlsEntry) bool {
+        return a.finalized == b.finalized and
+            a.field_mask == b.field_mask and
+            a.nonzero_len == b.nonzero_len and
+            a.uninit_buf == b.uninit_buf and
+            pathEql(a.path, b.path);
     }
 };
 
@@ -463,43 +424,45 @@ const AllocSlot = struct {
     is_zest: bool,
     var_name: ?[:0]const u8,
     undef_loc: ?DbgLoc,
-    ptr_targets: OriginList = .{},
-    ptr_target_is_mal_bytes: bool = false,
-    ptr_target_is_always_uninit: bool = false,
-    ptr_target_is_invariant_field: bool = false,
-    ptr_target_is_out_slice_buf_field: bool = false,
-    ptr_target_is_untrusted_container: bool = false,
-    mal_undef_paths: []const MalFieldPath = &.{},
-    undef_paths: []const MalFieldPath = &.{},
-    has_exact_field_undefs: bool = false,
-    rls_finalized: bool = false,
-    rls_field_mask: u8 = 0,
-    rls_nonzero_len: bool = false,
-    rls_uninit_buf: bool = false,
-    field_ptr_targets: []const AggPtrTarget = &.{},
+    val: AbsVal = .{},
+    rls_entries: []const RlsEntry = &.{},
 };
 
 const PtrOrigin = struct {
     alloc_idx: u32,
     is_partial: bool,
-    field_path: MalFieldPath = .{},
+    path: []const ?u32 = &.{},
     has_untracked_offset: bool = false,
+    is_elem_view: bool = false,
+    mal_depths: []const u32 = &.{},
 
-    fn effectiveFieldPath(self: PtrOrigin) MalFieldPath {
-        return if (self.has_untracked_offset) self.field_path.appendWildcard() else self.field_path;
+    fn effectivePath(self: PtrOrigin, arena: Allocator) Allocator.Error![]const ?u32 {
+        if (!self.has_untracked_offset or self.is_elem_view) return self.path;
+        return appendPathElem(arena, self.path, null);
     }
 };
 
-fn originEql(ao: PtrOrigin, bo: PtrOrigin) bool {
-    return ao.alloc_idx == bo.alloc_idx and ao.is_partial == bo.is_partial and
-        ao.has_untracked_offset == bo.has_untracked_offset and ao.field_path.eql(bo.field_path);
+fn depthsEql(a: []const u32, b: []const u32) bool {
+    return std.mem.eql(u32, a, b);
 }
 
-const UndefKind = enum {
-    defined,
-    partial_undef,
-    full_undef,
-};
+fn appendDepth(arena: Allocator, base: []const u32, d: u32) Allocator.Error![]const u32 {
+    for (base) |existing| {
+        if (existing == d) return base;
+    }
+    const out = try arena.alloc(u32, base.len + 1);
+    @memcpy(out[0..base.len], base);
+    out[base.len] = d;
+    return out;
+}
+
+fn originEql(ao: PtrOrigin, bo: PtrOrigin) bool {
+    return ao.alloc_idx == bo.alloc_idx and ao.is_partial == bo.is_partial and
+        ao.has_untracked_offset == bo.has_untracked_offset and
+        ao.is_elem_view == bo.is_elem_view and
+        pathEql(ao.path, bo.path) and
+        depthsEql(ao.mal_depths, bo.mal_depths);
+}
 
 const StateVec = std.ArrayList(AllocSlot);
 
@@ -507,6 +470,411 @@ const ExitKind = enum {
     terminated,
     fallthrough,
 };
+
+fn allocVal(arena: Allocator, v: AbsVal) Allocator.Error!*const AbsVal {
+    const p = try arena.create(AbsVal);
+    p.* = v;
+    return p;
+}
+
+fn targetVal(v: AbsVal) AbsVal {
+    return if (v.deref) |d| d.* else v;
+}
+
+fn isTrivialDefined(v: AbsVal) bool {
+    return v.kind == .defined and
+        !v.mal_bytes_undef and
+        !v.is_untrusted_container and
+        v.origins.isEmpty() and
+        v.ptr_taint == PtrTaint{} and
+        v.deref == null and
+        v.fields.len == 0;
+}
+
+fn isTrivialUndef(v: AbsVal) bool {
+    return v.kind == .undef and
+        !v.mal_bytes_undef and
+        !v.is_untrusted_container and
+        v.origins.isEmpty() and
+        v.ptr_taint == PtrTaint{} and
+        v.deref == null and
+        v.fields.len == 0;
+}
+
+fn fieldIndexLessThan(a: ?u32, b: ?u32) bool {
+    if (a == null) return b != null;
+    if (b == null) return false;
+    return a.? < b.?;
+}
+
+fn findField(v: AbsVal, idx: ?u32) ?AbsVal {
+    if (idx == null) {
+        return if (v.fields.len > 0 and v.fields[0].index == null) v.fields[0].val else null;
+    }
+    const target = idx.?;
+    var lo: usize = if (v.fields.len > 0 and v.fields[0].index == null) 1 else 0;
+    var hi: usize = v.fields.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        const mid_idx = v.fields[mid].index.?;
+        if (mid_idx == target) return v.fields[mid].val;
+        if (mid_idx < target) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return null;
+}
+
+fn valEql(a: AbsVal, b: AbsVal) bool {
+    if (a.kind != b.kind) return false;
+    if (a.mal_bytes_undef != b.mal_bytes_undef) return false;
+    if (a.is_untrusted_container != b.is_untrusted_container) return false;
+    if (a.ptr_taint != b.ptr_taint) return false;
+    if (!a.origins.eql(b.origins)) return false;
+    if ((a.deref == null) != (b.deref == null)) return false;
+    if (a.deref) |ad| {
+        if (!valEql(ad.*, b.deref.?.*)) return false;
+    }
+    if (a.fields.len != b.fields.len) return false;
+    for (a.fields, b.fields) |af, bf| {
+        if (af.index != bf.index or !valEql(af.val, bf.val)) return false;
+    }
+    return true;
+}
+
+fn implicitDefault(v: AbsVal) AbsVal {
+    if (findField(v, null)) |wv| {
+        if (v.kind == .undef) {
+            var out = wv;
+            out.kind = .undef;
+            return out;
+        }
+        return wv;
+    }
+    return .{ .kind = if (v.kind == .undef) .undef else .defined };
+}
+
+fn matchesImplicit(v: AbsVal, parent_kind: ValKind, wild_opt: ?AbsVal) bool {
+    if (wild_opt) |w| return valEql(v, w);
+    return if (parent_kind == .undef) isTrivialUndef(v) else isTrivialDefined(v);
+}
+
+fn joinVal(arena: Allocator, a: AbsVal, b: AbsVal) Allocator.Error!AbsVal {
+    if (a.fields.len == 0 and b.fields.len == 0 and a.deref == null and b.deref == null and
+        a.kind == b.kind and a.mal_bytes_undef == b.mal_bytes_undef and
+        a.is_untrusted_container == b.is_untrusted_container and
+        a.ptr_taint == b.ptr_taint and a.origins.eql(b.origins))
+    {
+        return a;
+    }
+    const joined_kind: ValKind = if (a.kind == .undef or b.kind == .undef)
+        .undef
+    else if (a.kind == .partial_undef or b.kind == .partial_undef)
+        .partial_undef
+    else
+        .defined;
+
+    const a_wild = findField(a, null);
+    const b_wild = findField(b, null);
+    const a_def = implicitDefault(a);
+    const b_def = implicitDefault(b);
+
+    var jw_opt: ?AbsVal = null;
+    if (a_wild != null or b_wild != null) {
+        const jw = try joinVal(arena, a_def, b_def);
+        const drop_wild = if (joined_kind == .undef) isTrivialUndef(jw) else isTrivialDefined(jw);
+        if (!drop_wild) jw_opt = jw;
+    }
+
+    var out_fields: std.ArrayList(FieldVal) = .empty;
+    if (jw_opt) |jw| {
+        try out_fields.append(arena, .{ .index = null, .val = jw });
+    }
+    var ia: usize = if (a_wild != null) 1 else 0;
+    var ib: usize = if (b_wild != null) 1 else 0;
+    while (ia < a.fields.len or ib < b.fields.len) {
+        if (ia < a.fields.len and (ib >= b.fields.len or a.fields[ia].index.? < b.fields[ib].index.?)) {
+            const af = a.fields[ia];
+            ia += 1;
+            const jv = try joinVal(arena, af.val, b_def);
+            if (!matchesImplicit(jv, joined_kind, jw_opt)) {
+                try out_fields.append(arena, .{ .index = af.index, .val = jv });
+            }
+        } else if (ib < b.fields.len and (ia >= a.fields.len or b.fields[ib].index.? < a.fields[ia].index.?)) {
+            const bf = b.fields[ib];
+            ib += 1;
+            const jv = try joinVal(arena, a_def, bf.val);
+            if (!matchesImplicit(jv, joined_kind, jw_opt)) {
+                try out_fields.append(arena, .{ .index = bf.index, .val = jv });
+            }
+        } else {
+            const af = a.fields[ia];
+            const bf = b.fields[ib];
+            ia += 1;
+            ib += 1;
+            const jv = try joinVal(arena, af.val, bf.val);
+            if (!matchesImplicit(jv, joined_kind, jw_opt)) {
+                try out_fields.append(arena, .{ .index = af.index, .val = jv });
+            }
+        }
+    }
+
+    const joined_deref: ?*const AbsVal = if (a.deref != null and b.deref != null)
+        try allocVal(arena, try joinVal(arena, a.deref.?.*, b.deref.?.*))
+    else if (a.deref) |ad|
+        ad
+    else
+        b.deref;
+
+    return .{
+        .kind = joined_kind,
+        .mal_bytes_undef = a.mal_bytes_undef or b.mal_bytes_undef,
+        .is_untrusted_container = a.is_untrusted_container or b.is_untrusted_container,
+        .origins = try OriginList.join(arena, a.origins, b.origins),
+        .ptr_taint = .{
+            .mal_bytes = a.ptr_taint.mal_bytes or b.ptr_taint.mal_bytes,
+            .always_uninit = a.ptr_taint.always_uninit or b.ptr_taint.always_uninit,
+            .invariant_field = a.ptr_taint.invariant_field or b.ptr_taint.invariant_field,
+        },
+        .deref = joined_deref,
+        .fields = out_fields.items,
+    };
+}
+
+fn projectVal(arena: Allocator, v: AbsVal, index_opt: ?u32) Allocator.Error!AbsVal {
+    if (index_opt) |idx| {
+        if (findField(v, idx)) |fv| return fv;
+        if (findField(v, null)) |wv| {
+            if (v.kind == .undef) {
+                var out = wv;
+                out.kind = .undef;
+                return out;
+            }
+            return wv;
+        }
+        return .{ .kind = if (v.kind == .undef) .undef else .defined };
+    }
+    var acc: AbsVal = if (findField(v, null)) |wv|
+        wv
+    else
+        .{ .kind = if (v.kind == .undef) .undef else .defined };
+    if (v.kind == .undef) acc.kind = .undef;
+    for (v.fields) |f| {
+        if (f.index == null) continue;
+        acc = try joinVal(arena, acc, f.val);
+    }
+    if (v.kind == .undef) acc.kind = .undef;
+    return acc;
+}
+
+fn projectPath(arena: Allocator, v: AbsVal, path: []const ?u32) Allocator.Error!AbsVal {
+    var cur = v;
+    for (path) |step| {
+        cur = try projectVal(arena, cur, step);
+    }
+    return cur;
+}
+
+fn recomputeKindFromFields(base_kind: ValKind, fields: []const FieldVal) ValKind {
+    if (base_kind == .undef) return .undef;
+    for (fields) |f| {
+        if (f.val.kind != .defined) return .partial_undef;
+    }
+    return .defined;
+}
+
+fn putField(arena: Allocator, v: AbsVal, idx: ?u32, child: AbsVal) Allocator.Error!AbsVal {
+    const wild_opt: ?AbsVal = if (idx == null)
+        (if ((v.kind == .undef and isTrivialUndef(child)) or (v.kind != .undef and isTrivialDefined(child))) null else child)
+    else
+        findField(v, null);
+
+    var out_fields: std.ArrayList(FieldVal) = .empty;
+    var inserted = false;
+    for (v.fields) |f| {
+        if (!inserted and fieldIndexLessThan(idx, f.index)) {
+            inserted = true;
+            if (idx == null) {
+                if (wild_opt) |w| try out_fields.append(arena, .{ .index = null, .val = w });
+            } else if (!matchesImplicit(child, v.kind, wild_opt)) {
+                try out_fields.append(arena, .{ .index = idx, .val = child });
+            }
+        }
+        if (f.index == idx) {
+            inserted = true;
+            if (idx == null) {
+                if (wild_opt) |w| try out_fields.append(arena, .{ .index = null, .val = w });
+            } else if (!matchesImplicit(child, v.kind, wild_opt)) {
+                try out_fields.append(arena, .{ .index = idx, .val = child });
+            }
+        } else {
+            try out_fields.append(arena, f);
+        }
+    }
+    if (!inserted) {
+        if (idx == null) {
+            if (wild_opt) |w| try out_fields.append(arena, .{ .index = null, .val = w });
+        } else if (!matchesImplicit(child, v.kind, wild_opt)) {
+            try out_fields.append(arena, .{ .index = idx, .val = child });
+        }
+    }
+
+    var out = v;
+    out.kind = recomputeKindFromFields(v.kind, out_fields.items);
+    out.fields = out_fields.items;
+    return out;
+}
+
+fn writeValAtPath(
+    arena: Allocator,
+    root: AbsVal,
+    path: []const ?u32,
+    new_val: AbsVal,
+    exact: bool,
+) Allocator.Error!AbsVal {
+    if (path.len == 0) {
+        if (exact) return new_val;
+        return joinVal(arena, root, new_val);
+    }
+    const step = path[0];
+    const rest = path[1..];
+    if (step == null) {
+        const wild_base = implicitDefault(root);
+        const wild_u = try writeValAtPath(arena, wild_base, rest, new_val, false);
+        const wild_drop = if (root.kind == .undef) isTrivialUndef(wild_u) else isTrivialDefined(wild_u);
+        const wild_u_opt: ?AbsVal = if (wild_drop) null else wild_u;
+
+        var raw_fields: std.ArrayList(FieldVal) = .empty;
+        if (wild_u_opt) |w| try raw_fields.append(arena, .{ .index = null, .val = w });
+        for (root.fields) |f| {
+            if (f.index == null) continue;
+            const u = try writeValAtPath(arena, f.val, rest, new_val, false);
+            if (!matchesImplicit(u, root.kind, wild_u_opt)) {
+                try raw_fields.append(arena, .{ .index = f.index, .val = u });
+            }
+        }
+        var cur = root;
+        cur.kind = recomputeKindFromFields(root.kind, raw_fields.items);
+        cur.fields = raw_fields.items;
+        return cur;
+    }
+    const idx = step.?;
+    const existing = findField(root, idx) orelse implicitDefault(root);
+    const updated = try writeValAtPath(arena, existing, rest, new_val, exact);
+    return putField(arena, root, idx, updated);
+}
+
+fn clearMalInSubtree(arena: Allocator, v: AbsVal) Allocator.Error!AbsVal {
+    var out = v;
+    out.mal_bytes_undef = false;
+    if (v.fields.len == 0) return out;
+
+    const wild_opt: ?AbsVal = if (findField(v, null)) |wv| blk: {
+        const cw = try clearMalInSubtree(arena, wv);
+        break :blk if (matchesImplicit(cw, out.kind, null)) null else cw;
+    } else null;
+
+    var next_fields: std.ArrayList(FieldVal) = .empty;
+    if (wild_opt) |w| {
+        try next_fields.append(arena, .{ .index = null, .val = w });
+    }
+    for (v.fields) |f| {
+        if (f.index == null) continue;
+        const cf = try clearMalInSubtree(arena, f.val);
+        if (!matchesImplicit(cf, out.kind, wild_opt)) {
+            try next_fields.append(arena, .{ .index = f.index, .val = cf });
+        }
+    }
+    out.fields = next_fields.items;
+    return out;
+}
+
+fn clearMalUnderPath(arena: Allocator, root: AbsVal, path: []const ?u32) Allocator.Error!AbsVal {
+    if (path.len == 0) return clearMalInSubtree(arena, root);
+    const step = path[0] orelse return root;
+    const existing = findField(root, step) orelse implicitDefault(root);
+    const updated = try clearMalUnderPath(arena, existing, path[1..]);
+    return putField(arena, root, step, updated);
+}
+
+fn setMalAtPath(arena: Allocator, root: AbsVal, path: []const ?u32, exact: bool) Allocator.Error!AbsVal {
+    if (path.len == 0) {
+        var out = root;
+        out.mal_bytes_undef = true;
+        return out;
+    }
+    const step = path[0];
+    const rest = path[1..];
+    if (step == null) {
+        const wild_base = implicitDefault(root);
+        const wild_u = try setMalAtPath(arena, wild_base, rest, false);
+        var next_fields: std.ArrayList(FieldVal) = .empty;
+        try next_fields.append(arena, .{ .index = null, .val = wild_u });
+        for (root.fields) |f| {
+            if (f.index == null) continue;
+            const u = try setMalAtPath(arena, f.val, rest, false);
+            if (!valEql(u, wild_u)) {
+                try next_fields.append(arena, .{ .index = f.index, .val = u });
+            }
+        }
+        var cur = root;
+        cur.fields = next_fields.items;
+        return cur;
+    }
+    const idx = step.?;
+    const existing = findField(root, idx) orelse implicitDefault(root);
+    const updated = try setMalAtPath(arena, existing, rest, exact);
+    return putField(arena, root, idx, updated);
+}
+
+fn depthsContains(depths: []const u32, d: u32) bool {
+    for (depths) |x| {
+        if (x == d) return true;
+    }
+    return false;
+}
+
+fn hasMalBytesAtDepths(v: AbsVal, path: []const ?u32, depths: []const u32, cur_depth: u32) bool {
+    if (v.mal_bytes_undef and depthsContains(depths, cur_depth)) return true;
+    if (path.len == 0) return false;
+    if (path[0]) |idx| {
+        if (findField(v, idx)) |fv| return hasMalBytesAtDepths(fv, path[1..], depths, cur_depth + 1);
+        if (findField(v, null)) |wv| return hasMalBytesAtDepths(wv, path[1..], depths, cur_depth + 1);
+        return false;
+    }
+    for (v.fields) |f| {
+        if (hasMalBytesAtDepths(f.val, path[1..], depths, cur_depth + 1)) return true;
+    }
+    return false;
+}
+
+fn hasAnyMalBytes(v: AbsVal) bool {
+    if (v.mal_bytes_undef) return true;
+    for (v.fields) |f| {
+        if (hasAnyMalBytes(f.val)) return true;
+    }
+    return false;
+}
+
+fn hasUndefAtPath(v: AbsVal, path: []const ?u32) bool {
+    if (v.kind == .undef and v.fields.len == 0) return true;
+    if (path.len == 0) return v.kind != .defined;
+    if (path[0]) |idx| {
+        if (findField(v, idx)) |fv| return hasUndefAtPath(fv, path[1..]);
+        if (findField(v, null)) |wv| {
+            if (v.kind == .undef) return true;
+            return hasUndefAtPath(wv, path[1..]);
+        }
+        return v.kind == .undef;
+    }
+    if (v.kind == .undef) return true;
+    for (v.fields) |f| {
+        if (hasUndefAtPath(f.val, path[1..])) return true;
+    }
+    return false;
+}
 
 const UninitChecker = struct {
     arena: Allocator,
@@ -517,26 +885,9 @@ const UninitChecker = struct {
     cur_dbg: ?struct { line: u32, column: u32 } = null,
     cur_is_zest: bool,
     alloc_indices: std.AutoHashMapUnmanaged(Air.Inst.Index, u32) = .empty,
-    ptr_origins: std.AutoHashMapUnmanaged(Air.Inst.Index, OriginList) = .empty,
-    mal_bytes_ptrs: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
-    always_uninit_ptrs: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
-    out_slice_buf_field_ptrs: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
-    invariant_field_ptrs: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
-    arg_untrusted_containers: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
-    mal_empty_aggs: std.AutoHashMapUnmanaged(Air.Inst.Index, []const MalFieldPath) = .empty,
-    agg_ptr_targets: std.AutoHashMapUnmanaged(Air.Inst.Index, []const AggPtrTarget) = .empty,
-    undef_values: std.AutoHashMapUnmanaged(Air.Inst.Index, UndefKind) = .empty,
-    undef_field_paths: std.AutoHashMapUnmanaged(Air.Inst.Index, []const MalFieldPath) = .empty,
+    inst_vals: std.AutoHashMapUnmanaged(Air.Inst.Index, AbsVal) = .empty,
     block_joins: std.AutoHashMapUnmanaged(Air.Inst.Index, ?StateVec) = .empty,
-    block_result_origins: std.AutoHashMapUnmanaged(Air.Inst.Index, OriginList) = .empty,
-    block_result_mal_paths: std.AutoHashMapUnmanaged(Air.Inst.Index, []const MalFieldPath) = .empty,
-    block_result_agg_ptr_targets: std.AutoHashMapUnmanaged(Air.Inst.Index, []const AggPtrTarget) = .empty,
-    block_result_mal_bytes_ptr: std.AutoHashMapUnmanaged(Air.Inst.Index, bool) = .empty,
-    block_result_always_uninit_ptr: std.AutoHashMapUnmanaged(Air.Inst.Index, bool) = .empty,
-    block_result_invariant_field_ptr: std.AutoHashMapUnmanaged(Air.Inst.Index, bool) = .empty,
-    block_result_out_slice_buf_field_ptr: std.AutoHashMapUnmanaged(Air.Inst.Index, bool) = .empty,
-    block_result_undef: std.AutoHashMapUnmanaged(Air.Inst.Index, UndefKind) = .empty,
-    block_result_undef_paths: std.AutoHashMapUnmanaged(Air.Inst.Index, []const MalFieldPath) = .empty,
+    block_result_vals: std.AutoHashMapUnmanaged(Air.Inst.Index, AbsVal) = .empty,
     loop_repeats: std.AutoHashMapUnmanaged(Air.Inst.Index, ?StateVec) = .empty,
 
     fn prePopulateAllocs(self: *UninitChecker) Allocator.Error!StateVec {
@@ -560,7 +911,7 @@ const UninitChecker = struct {
                     const inst: Air.Inst.Index = @enumFromInt(raw_idx);
                     const arg_ty = self.air.typeOfIndex(inst, ip);
                     if (typeMayContainUntrustedZestContainer(self.zcu, arg_ty, 0)) {
-                        try self.arg_untrusted_containers.put(self.arena, inst, {});
+                        try self.inst_vals.put(self.arena, inst, .{ .is_untrusted_container = true });
                     }
                 },
                 else => {},
@@ -593,21 +944,42 @@ const UninitChecker = struct {
         return copy;
     }
 
-    fn malOriginMatches(slot: AllocSlot, origin: PtrOrigin) bool {
-        if (slot.mal_undef_paths.len == 0) return false;
-        const eff_path = origin.effectiveFieldPath();
-        for (slot.mal_undef_paths) |mp| {
-            if (mp.matchesPrefixWildcard(eff_path)) return true;
+    fn joinRlsEntries(arena: Allocator, a: []const RlsEntry, b: []const RlsEntry) Allocator.Error![]const RlsEntry {
+        if (a.len == 0) return b;
+        if (b.len == 0) return a;
+        var out: std.ArrayList(RlsEntry) = .empty;
+        for (a) |ae| {
+            var merged = ae;
+            for (b) |be| {
+                if (pathEql(ae.path, be.path)) {
+                    merged.finalized = ae.finalized or be.finalized;
+                    merged.field_mask = ae.field_mask | be.field_mask;
+                    merged.nonzero_len = ae.nonzero_len or be.nonzero_len;
+                    merged.uninit_buf = ae.uninit_buf or be.uninit_buf;
+                    break;
+                }
+            }
+            try out.append(arena, merged);
         }
-        return false;
+        for (b) |be| {
+            var found = false;
+            for (a) |ae| {
+                if (pathEql(ae.path, be.path)) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) try out.append(arena, be);
+        }
+        return out.items;
     }
 
-    fn malPathsEql(a: []const MalFieldPath, b: []const MalFieldPath) bool {
+    fn rlsEntriesEql(a: []const RlsEntry, b: []const RlsEntry) bool {
         if (a.len != b.len) return false;
-        for (a) |ap| {
+        for (a) |ae| {
             var found = false;
-            for (b) |bp| {
-                if (ap.eql(bp)) {
+            for (b) |be| {
+                if (ae.eql(be)) {
                     found = true;
                     break;
                 }
@@ -617,64 +989,51 @@ const UninitChecker = struct {
         return true;
     }
 
-    fn joinMalPaths(arena: Allocator, a: []const MalFieldPath, b: []const MalFieldPath) Allocator.Error![]const MalFieldPath {
-        if (a.len == 0) return b;
-        if (b.len == 0) return a;
-        if (malPathsEql(a, b)) return a;
-        var out: std.ArrayList(MalFieldPath) = .empty;
-        try out.appendSlice(arena, a);
-        for (b) |bp| {
-            var dup = false;
-            for (out.items) |ep| {
-                if (ep.eql(bp)) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (!dup) try out.append(arena, bp);
-        }
-        return out.items;
-    }
-
-    fn aggPtrTargetsEql(a: []const AggPtrTarget, b: []const AggPtrTarget) bool {
-        if (a.len != b.len) return false;
-        for (a) |ap| {
-            var found = false;
-            for (b) |bp| {
-                if (ap.eql(bp)) {
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) return false;
+    fn pathsOverlap(a: []const ?u32, b: []const ?u32) bool {
+        const min_len = @min(a.len, b.len);
+        for (0..min_len) |i| {
+            if (a[i] != null and b[i] != null and a[i].? != b[i].?) return false;
         }
         return true;
     }
 
-    fn joinAggPtrTargets(arena: Allocator, a: []const AggPtrTarget, b: []const AggPtrTarget) Allocator.Error![]const AggPtrTarget {
-        if (a.len == 0) return b;
-        if (b.len == 0) return a;
-        if (aggPtrTargetsEql(a, b)) return a;
-        var out: std.ArrayList(AggPtrTarget) = .empty;
-        try out.appendSlice(arena, a);
-        for (b) |bp| {
-            var dup = false;
-            for (out.items) |ep| {
-                if (ep.eql(bp)) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (!dup) try out.append(arena, bp);
+    fn pathIsPrefix(prefix: []const ?u32, full: []const ?u32) bool {
+        if (prefix.len > full.len) return false;
+        for (prefix, full[0..prefix.len]) |p, f| {
+            if (p != null and (f == null or p.? != f.?)) return false;
         }
-        return out.items;
+        return true;
     }
 
-    fn joinSlot(
-        arena: Allocator,
-        a: AllocSlot,
-        b: AllocSlot,
-    ) Allocator.Error!AllocSlot {
+    fn finalizeRlsMatchingPath(arena: Allocator, slot: *AllocSlot, path: []const ?u32) Allocator.Error!void {
+        for (slot.rls_entries) |e| {
+            if (e.finalized and pathIsPrefix(e.path, path)) return;
+        }
+        if (path.len == 0) {
+            const single = try arena.alloc(RlsEntry, 1);
+            single[0] = .{ .path = &.{}, .finalized = true };
+            slot.rls_entries = single;
+            return;
+        }
+        var out: std.ArrayList(RlsEntry) = .empty;
+        var exact_present = false;
+        for (slot.rls_entries) |e| {
+            if (pathIsPrefix(path, e.path) and !pathEql(path, e.path)) continue;
+            var copy = e;
+            if (pathsOverlap(e.path, path)) copy.finalized = true;
+            if (pathEql(e.path, path)) exact_present = true;
+            try out.append(arena, copy);
+        }
+        if (!exact_present) {
+            try out.append(arena, .{
+                .path = try arena.dupe(?u32, path),
+                .finalized = true,
+            });
+        }
+        slot.rls_entries = out.items;
+    }
+
+    fn joinSlot(arena: Allocator, a: AllocSlot, b: AllocSlot) Allocator.Error!AllocSlot {
         const state: InitState = if (a.state == b.state)
             a.state
         else if (a.state == .maybe_init or b.state == .maybe_init)
@@ -683,33 +1042,13 @@ const UninitChecker = struct {
             .maybe_init
         else
             .partial;
-        const both_exact = (a.state == .init or a.has_exact_field_undefs) and
-            (b.state == .init or b.has_exact_field_undefs) and
-            a.state != .uninit and b.state != .uninit;
-        const joined_undef_paths = if (both_exact)
-            try joinMalPaths(arena, a.undef_paths, b.undef_paths)
-        else
-            &.{};
-        const has_exact = both_exact and joined_undef_paths.len > 0;
         return .{
             .state = state,
             .is_zest = a.is_zest or b.is_zest,
             .var_name = a.var_name orelse b.var_name,
             .undef_loc = a.undef_loc orelse b.undef_loc,
-            .ptr_targets = try OriginList.join(arena, a.ptr_targets, b.ptr_targets),
-            .ptr_target_is_mal_bytes = a.ptr_target_is_mal_bytes or b.ptr_target_is_mal_bytes,
-            .ptr_target_is_always_uninit = a.ptr_target_is_always_uninit or b.ptr_target_is_always_uninit,
-            .ptr_target_is_invariant_field = a.ptr_target_is_invariant_field or b.ptr_target_is_invariant_field,
-            .ptr_target_is_out_slice_buf_field = a.ptr_target_is_out_slice_buf_field or b.ptr_target_is_out_slice_buf_field,
-            .ptr_target_is_untrusted_container = a.ptr_target_is_untrusted_container or b.ptr_target_is_untrusted_container,
-            .mal_undef_paths = try joinMalPaths(arena, a.mal_undef_paths, b.mal_undef_paths),
-            .undef_paths = joined_undef_paths,
-            .has_exact_field_undefs = has_exact,
-            .rls_finalized = a.rls_finalized or b.rls_finalized,
-            .rls_field_mask = a.rls_field_mask | b.rls_field_mask,
-            .rls_nonzero_len = a.rls_nonzero_len or b.rls_nonzero_len,
-            .rls_uninit_buf = a.rls_uninit_buf or b.rls_uninit_buf,
-            .field_ptr_targets = try joinAggPtrTargets(arena, a.field_ptr_targets, b.field_ptr_targets),
+            .val = try joinVal(arena, a.val, b.val),
+            .rls_entries = try joinRlsEntries(arena, a.rls_entries, b.rls_entries),
         };
     }
 
@@ -719,20 +1058,8 @@ const UninitChecker = struct {
         for (dst.items[0..n], src.items[0..n]) |*d, s| {
             const joined = try joinSlot(arena, d.*, s);
             if (joined.state != d.state or
-                joined.ptr_target_is_mal_bytes != d.ptr_target_is_mal_bytes or
-                joined.ptr_target_is_always_uninit != d.ptr_target_is_always_uninit or
-                joined.ptr_target_is_invariant_field != d.ptr_target_is_invariant_field or
-                joined.ptr_target_is_out_slice_buf_field != d.ptr_target_is_out_slice_buf_field or
-                joined.ptr_target_is_untrusted_container != d.ptr_target_is_untrusted_container or
-                joined.has_exact_field_undefs != d.has_exact_field_undefs or
-                joined.rls_finalized != d.rls_finalized or
-                joined.rls_field_mask != d.rls_field_mask or
-                joined.rls_nonzero_len != d.rls_nonzero_len or
-                joined.rls_uninit_buf != d.rls_uninit_buf or
-                !malPathsEql(joined.mal_undef_paths, d.mal_undef_paths) or
-                !malPathsEql(joined.undef_paths, d.undef_paths) or
-                !aggPtrTargetsEql(joined.field_ptr_targets, d.field_ptr_targets) or
-                !joined.ptr_targets.eql(d.ptr_targets))
+                !rlsEntriesEql(joined.rls_entries, d.rls_entries) or
+                !valEql(joined.val, d.val))
             {
                 changed = true;
             }
@@ -741,77 +1068,17 @@ const UninitChecker = struct {
         return changed;
     }
 
-    fn joinUndef(a: UndefKind, b: UndefKind) UndefKind {
-        if (a == b) return a;
-        if (a == .defined and b == .defined) return .defined;
-        return .partial_undef;
-    }
-
-    fn getUndefFieldPaths(self: *UninitChecker, ref: Air.Inst.Ref) Allocator.Error![]const MalFieldPath {
-        if (ref.toInterned()) |ip_idx| {
-            var out: std.ArrayList(MalFieldPath) = .empty;
-            try self.collectIpUndefFieldPaths(ip_idx, .{}, &out, 0);
-            return out.items;
-        }
-        if (ref.toIndex()) |inst| {
-            return self.undef_field_paths.get(inst) orelse &.{};
-        }
-        return &.{};
-    }
-
     fn mergeBlockJoin(self: *UninitChecker, block_inst: Air.Inst.Index, state: *const StateVec, result_ref: Air.Inst.Ref) Allocator.Error!void {
         const slot = self.block_joins.getPtr(block_inst) orelse return;
-        const res_mal = try self.getMalEmptyPaths(result_ref);
-        const res_pts: []const AggPtrTarget = if (result_ref.toIndex()) |ri|
-            (self.agg_ptr_targets.get(ri) orelse &.{})
-        else
-            &.{};
-        const res_is_mal_ptr = if (result_ref.toIndex()) |ri| self.mal_bytes_ptrs.contains(ri) else false;
-        const res_is_always_uninit_ptr = try self.isRefAlwaysUninitPtr(result_ref);
-        const res_is_invariant_field_ptr = self.isRefInvariantFieldPtr(result_ref);
-        const res_is_out_slice_buf_field_ptr = self.isRefOutSliceBufFieldPtr(result_ref);
-        const res_undef = self.classifyRefUndef(result_ref);
-        const res_undef_paths = try self.getUndefFieldPaths(result_ref);
+        const res_val = try self.getVal(result_ref);
         if (slot.*) |*existing| {
-            if (self.block_result_origins.getPtr(block_inst)) |res_ptr| {
-                res_ptr.* = try OriginList.join(self.arena, res_ptr.*, self.getOrigins(result_ref));
-            }
-            if (self.block_result_mal_paths.getPtr(block_inst)) |mal_ptr| {
-                mal_ptr.* = try joinMalPaths(self.arena, mal_ptr.*, res_mal);
-            }
-            if (self.block_result_agg_ptr_targets.getPtr(block_inst)) |pts_ptr| {
-                pts_ptr.* = try joinAggPtrTargets(self.arena, pts_ptr.*, res_pts);
-            }
-            if (self.block_result_mal_bytes_ptr.getPtr(block_inst)) |mbp| {
-                mbp.* = mbp.* or res_is_mal_ptr;
-            }
-            if (self.block_result_always_uninit_ptr.getPtr(block_inst)) |aup| {
-                aup.* = aup.* or res_is_always_uninit_ptr;
-            }
-            if (self.block_result_invariant_field_ptr.getPtr(block_inst)) |ifp| {
-                ifp.* = ifp.* or res_is_invariant_field_ptr;
-            }
-            if (self.block_result_out_slice_buf_field_ptr.getPtr(block_inst)) |obfp| {
-                obfp.* = obfp.* or res_is_out_slice_buf_field_ptr;
-            }
-            if (self.block_result_undef.getPtr(block_inst)) |undef_ptr| {
-                undef_ptr.* = joinUndef(undef_ptr.*, res_undef);
-            }
-            if (self.block_result_undef_paths.getPtr(block_inst)) |up_ptr| {
-                up_ptr.* = try joinMalPaths(self.arena, up_ptr.*, res_undef_paths);
+            if (self.block_result_vals.getPtr(block_inst)) |res_ptr| {
+                res_ptr.* = try joinVal(self.arena, res_ptr.*, res_val);
             }
             _ = try joinInto(self.arena, existing, state);
         } else {
             slot.* = try self.cloneState(state);
-            try self.block_result_origins.put(self.arena, block_inst, self.getOrigins(result_ref));
-            try self.block_result_mal_paths.put(self.arena, block_inst, res_mal);
-            try self.block_result_agg_ptr_targets.put(self.arena, block_inst, res_pts);
-            try self.block_result_mal_bytes_ptr.put(self.arena, block_inst, res_is_mal_ptr);
-            try self.block_result_always_uninit_ptr.put(self.arena, block_inst, res_is_always_uninit_ptr);
-            try self.block_result_invariant_field_ptr.put(self.arena, block_inst, res_is_invariant_field_ptr);
-            try self.block_result_out_slice_buf_field_ptr.put(self.arena, block_inst, res_is_out_slice_buf_field_ptr);
-            try self.block_result_undef.put(self.arena, block_inst, res_undef);
-            try self.block_result_undef_paths.put(self.arena, block_inst, res_undef_paths);
+            try self.block_result_vals.put(self.arena, block_inst, res_val);
         }
     }
 
@@ -892,8 +1159,8 @@ const UninitChecker = struct {
         return isStdZestStructType(zcu, ty, "zest.BoundedArray(");
     }
 
-    fn typeMayContainUntrustedZestContainer(zcu: *Zcu, ty: Type, depth: u8) bool {
-        if (depth >= 8) return false;
+    fn typeMayContainUntrustedZestContainer(zcu: *Zcu, ty: Type, depth: u32) bool {
+        if (depth >= 32) return false;
         if (isPoisonOrNone(ty)) return false;
         const raw = ty.toIntern();
         return switch (ty.zigTypeTag(zcu)) {
@@ -935,62 +1202,80 @@ const UninitChecker = struct {
         };
     }
 
-    fn collectTypeZestContainerPaths(
+    fn buildUntrustedTypeVal(
         self: *UninitChecker,
         ty: Type,
-        prefix: MalFieldPath,
-        ba_out: *std.ArrayList(MalFieldPath),
-        out_slice_buf_out: ?*std.ArrayList(MalFieldPath),
-        depth: u8,
-    ) Allocator.Error!void {
-        if (depth >= 8) return;
-        if (isPoisonOrNone(ty)) return;
+        include_out_slice_buf: bool,
+        depth: u32,
+        ptr_depth: u8,
+    ) Allocator.Error!AbsVal {
+        if (depth >= 64 or isPoisonOrNone(ty)) return .{};
         const raw = ty.toIntern();
-        switch (ty.zigTypeTag(self.zcu)) {
-            .optional => try self.collectTypeZestContainerPaths(ty.optionalChild(self.zcu), prefix, ba_out, out_slice_buf_out, depth + 1),
-            .error_union => try self.collectTypeZestContainerPaths(ty.errorUnionPayload(self.zcu), prefix, ba_out, out_slice_buf_out, depth + 1),
-            .array => try self.collectTypeZestContainerPaths(ty.childType(self.zcu), prefix.appendWildcard(), ba_out, out_slice_buf_out, depth + 1),
+        const ip = &self.zcu.intern_pool;
+        return switch (ty.zigTypeTag(self.zcu)) {
+            .pointer => blk: {
+                if (ptr_depth >= 4) break :blk .{};
+                const child_ty = ty.childType(self.zcu);
+                if (!typeMayContainUntrustedZestContainer(self.zcu, child_ty, 0)) break :blk .{};
+                const pv = try self.buildUntrustedTypeVal(child_ty, include_out_slice_buf, depth + 1, ptr_depth + 1);
+                break :blk .{
+                    .is_untrusted_container = true,
+                    .deref = if (isTrivialDefined(pv)) null else try allocVal(self.arena, pv),
+                };
+            },
+            .optional => self.buildUntrustedTypeVal(ty.optionalChild(self.zcu), include_out_slice_buf, depth + 1, ptr_depth),
+            .error_union => self.buildUntrustedTypeVal(ty.errorUnionPayload(self.zcu), include_out_slice_buf, depth + 1, ptr_depth),
+            .array => {
+                const ev = try self.buildUntrustedTypeVal(ty.childType(self.zcu), include_out_slice_buf, depth + 1, ptr_depth);
+                if (isTrivialDefined(ev)) return .{};
+                return .{ .fields = try self.arena.dupe(FieldVal, &.{.{ .index = null, .val = ev }}) };
+            },
             .@"struct" => {
                 if (isBoundedArrayStructType(self.zcu, ty)) {
-                    try ba_out.append(self.arena, prefix);
-                    return;
+                    return .{ .mal_bytes_undef = true };
                 }
-                if (out_slice_buf_out) |os_out| {
-                    if (isOutSliceStructType(self.zcu, ty)) {
-                        if (structFieldIndexByName(self.zcu, ty, "buf")) |buf_idx| {
-                            try os_out.append(self.arena, prefix.appendField(buf_idx));
-                        }
-                        return;
+                if (include_out_slice_buf and isOutSliceStructType(self.zcu, ty)) {
+                    if (structFieldIndexByName(self.zcu, ty, "buf")) |buf_idx| {
+                        return .{ .fields = try self.arena.dupe(FieldVal, &.{.{
+                            .index = @intCast(buf_idx),
+                            .val = .{ .ptr_taint = .{ .always_uninit = true } },
+                        }}) };
                     }
+                    return .{};
                 }
-                const ip = &self.zcu.intern_pool;
+                var out_fields: std.ArrayList(FieldVal) = .empty;
                 if (ty.isTuple(self.zcu)) {
                     const tuple = ip.indexToKey(raw).tuple_type;
                     for (tuple.types.get(ip), 0..) |fty_ip, i| {
-                        try self.collectTypeZestContainerPaths(.fromInterned(fty_ip), prefix.appendField(i), ba_out, out_slice_buf_out, depth + 1);
+                        const fv = try self.buildUntrustedTypeVal(.fromInterned(fty_ip), include_out_slice_buf, depth + 1, ptr_depth);
+                        if (!isTrivialDefined(fv)) try out_fields.append(self.arena, .{ .index = @intCast(i), .val = fv });
                     }
-                    return;
+                } else if (ip.indexToKey(raw) == .struct_type) {
+                    const st = ip.loadStructType(raw);
+                    if (st.want_layout) {
+                        for (st.field_types.get(ip), 0..) |fty_ip, i| {
+                            if (fty_ip == .none) continue;
+                            const fv = try self.buildUntrustedTypeVal(.fromInterned(fty_ip), include_out_slice_buf, depth + 1, ptr_depth);
+                            if (!isTrivialDefined(fv)) try out_fields.append(self.arena, .{ .index = @intCast(i), .val = fv });
+                        }
+                    }
                 }
-                if (ip.indexToKey(raw) != .struct_type) return;
-                const st = ip.loadStructType(raw);
-                if (!st.want_layout) return;
-                for (st.field_types.get(ip), 0..) |fty_ip, i| {
-                    if (fty_ip == .none) continue;
-                    try self.collectTypeZestContainerPaths(.fromInterned(fty_ip), prefix.appendField(i), ba_out, out_slice_buf_out, depth + 1);
-                }
+                return .{ .fields = out_fields.items };
             },
             .@"union" => {
-                const ip = &self.zcu.intern_pool;
-                if (ip.indexToKey(raw) != .union_type) return;
+                if (ip.indexToKey(raw) != .union_type) return .{};
                 const un = ip.loadUnionType(raw);
-                if (!un.want_layout) return;
+                if (!un.want_layout) return .{};
+                var out_fields: std.ArrayList(FieldVal) = .empty;
                 for (un.field_types.get(ip), 0..) |fty_ip, i| {
                     if (fty_ip == .none) continue;
-                    try self.collectTypeZestContainerPaths(.fromInterned(fty_ip), prefix.appendField(i), ba_out, out_slice_buf_out, depth + 1);
+                    const fv = try self.buildUntrustedTypeVal(.fromInterned(fty_ip), include_out_slice_buf, depth + 1, ptr_depth);
+                    if (!isTrivialDefined(fv)) try out_fields.append(self.arena, .{ .index = @intCast(i), .val = fv });
                 }
+                return .{ .fields = out_fields.items };
             },
-            else => {},
-        }
+            else => .{},
+        };
     }
 
     fn structFieldIndexByName(zcu: *Zcu, struct_ty: Type, target_name: []const u8) ?usize {
@@ -1032,6 +1317,37 @@ const UninitChecker = struct {
             navFqnHasStructPrefixAndSuffix(zcu, nav, "zest.BoundedArray(", ").orderedRemove") or
             navFqnHasStructPrefixAndSuffix(zcu, nav, "zest.BoundedArray(", ").swapRemove") or
             navFqnHasStructPrefixAndSuffix(zcu, nav, "zest.BoundedArray(", ").clear");
+    }
+
+    const MalCallKind = enum { other, alloc_init, deinit_empty };
+
+    fn classifyMultiArrayListCall(zcu: *Zcu, callee: Air.Inst.Ref) MalCallKind {
+        const nav = resolveOrigCalleeNav(zcu, callee) orelse return .other;
+        if (!isStdModNav(zcu, nav)) return .other;
+        const p = "multi_array_list.MultiArrayList(";
+        if (navFqnHasStructPrefixAndSuffix(zcu, nav, p, ").deinit") or
+            navFqnHasStructPrefixAndSuffix(zcu, nav, p, ").clearAndFree") or
+            navFqnHasStructPrefixAndSuffix(zcu, nav, p, ").toOwnedSlice"))
+        {
+            return .deinit_empty;
+        }
+        if (navFqnHasStructPrefixAndSuffix(zcu, nav, p, ").append") or
+            navFqnHasStructPrefixAndSuffix(zcu, nav, p, ").appendAssumeCapacity") or
+            navFqnHasStructPrefixAndSuffix(zcu, nav, p, ").appendBounded") or
+            navFqnHasStructPrefixAndSuffix(zcu, nav, p, ").addOne") or
+            navFqnHasStructPrefixAndSuffix(zcu, nav, p, ").addOneAssumeCapacity") or
+            navFqnHasStructPrefixAndSuffix(zcu, nav, p, ").addOneBounded") or
+            navFqnHasStructPrefixAndSuffix(zcu, nav, p, ").insert") or
+            navFqnHasStructPrefixAndSuffix(zcu, nav, p, ").insertAssumeCapacity") or
+            navFqnHasStructPrefixAndSuffix(zcu, nav, p, ").insertBounded") or
+            navFqnHasStructPrefixAndSuffix(zcu, nav, p, ").resize") or
+            navFqnHasStructPrefixAndSuffix(zcu, nav, p, ").ensureTotalCapacity") or
+            navFqnHasStructPrefixAndSuffix(zcu, nav, p, ").ensureUnusedCapacity") or
+            navFqnHasStructPrefixAndSuffix(zcu, nav, p, ").setCapacity"))
+        {
+            return .alloc_init;
+        }
+        return .other;
     }
 
     fn isInvariantContainerField(zcu: *Zcu, agg_ty: Type, field_idx: usize) bool {
@@ -1092,792 +1408,6 @@ const UninitChecker = struct {
         return if (is_ba) len_zero else (len_zero and cap_zero);
     }
 
-    fn classifyIpUndef(zcu: *Zcu, idx: InternPool.Index) UndefKind {
-        const ip = &zcu.intern_pool;
-        if (ip.isUndef(idx)) return .full_undef;
-        return switch (ip.indexToKey(idx)) {
-            .aggregate => |agg| switch (agg.storage) {
-                .bytes => .defined,
-                .repeated_elem => |elem| classifyIpUndef(zcu, elem),
-                .elems => |elems| {
-                    const agg_ty: Type = .fromInterned(agg.ty);
-                    var any_undef = false;
-                    var all_full_undef = elems.len > 0;
-                    for (elems, 0..) |elem, i| {
-                        const kind = classifyIpUndef(zcu, elem);
-                        if (kind != .defined) {
-                            if ((kind == .full_undef and isNonZestOpaqueCtxField(zcu, agg_ty, i)) or
-                                ((kind == .full_undef or isBoundedArrayStructType(zcu, agg_ty)) and
-                                    isMultiArrayListEmptyElem(zcu, agg_ty, i, InternPool.Index, elems)))
-                            {
-                                all_full_undef = false;
-                                continue;
-                            }
-                            any_undef = true;
-                        }
-                        if (kind != .full_undef) all_full_undef = false;
-                    }
-                    if (!any_undef) return .defined;
-                    return if (all_full_undef) .full_undef else .partial_undef;
-                },
-            },
-            .un => |un| {
-                if (un.tag != .none and classifyIpUndef(zcu, un.val) != .defined) {
-                    return .partial_undef;
-                }
-                return .defined;
-            },
-            .opt => |opt| if (opt.val != .none) classifyIpUndef(zcu, opt.val) else .defined,
-            .error_union => |eu| switch (eu.val) {
-                .payload => |p| classifyIpUndef(zcu, p),
-                .err_name => .defined,
-            },
-            else => .defined,
-        };
-    }
-
-    fn classifyRefUndef(self: *const UninitChecker, ref: Air.Inst.Ref) UndefKind {
-        if (ref.toInterned()) |ip_idx| {
-            return classifyIpUndef(self.zcu, ip_idx);
-        }
-        if (ref.toIndex()) |inst| {
-            return self.undef_values.get(inst) orelse .defined;
-        }
-        return .defined;
-    }
-
-    fn checkValueDefined(self: *const UninitChecker, ref: Air.Inst.Ref, report_errors: bool) Zcu.SemaError!void {
-        if (!report_errors or !self.cur_is_zest) return;
-        if (self.classifyRefUndef(ref) == .defined) return;
-        const read_src = self.resolveLoc(self.currentLoc());
-        if (ref.toIndex()) |inst| {
-            if (self.mal_bytes_ptrs.contains(inst) or self.always_uninit_ptrs.contains(inst)) {
-                return reportError(
-                    self.zcu,
-                    self.anal_unit,
-                    read_src,
-                    null,
-                    "zest.uninit.read: read of uninitialized buffer on empty container",
-                    .{},
-                );
-            }
-        }
-        return reportError(
-            self.zcu,
-            self.anal_unit,
-            read_src,
-            null,
-            "zest.uninit.read: read of undefined value",
-            .{},
-        );
-    }
-
-    fn collectIpUndefFieldPaths(
-        self: *UninitChecker,
-        idx: InternPool.Index,
-        prefix: MalFieldPath,
-        out: *std.ArrayList(MalFieldPath),
-        depth: u8,
-    ) Allocator.Error!void {
-        if (depth >= 32) return;
-        const ip = &self.zcu.intern_pool;
-        if (ip.isUndef(idx)) {
-            try out.append(self.arena, prefix);
-            return;
-        }
-        switch (ip.indexToKey(idx)) {
-            .aggregate => |agg| switch (agg.storage) {
-                .bytes => {},
-                .repeated_elem => |elem| {
-                    try self.collectIpUndefFieldPaths(elem, prefix.appendWildcard(), out, depth + 1);
-                },
-                .elems => |elems| {
-                    const agg_ty: Type = .fromInterned(agg.ty);
-                    for (elems, 0..) |elem, i| {
-                        const kind = classifyIpUndef(self.zcu, elem);
-                        if (kind != .defined) {
-                            if (kind == .full_undef and isNonZestOpaqueCtxField(self.zcu, agg_ty, i)) continue;
-                            if ((kind == .full_undef or isBoundedArrayStructType(self.zcu, agg_ty)) and
-                                isMultiArrayListEmptyElem(self.zcu, agg_ty, i, InternPool.Index, elems))
-                            {
-                                continue;
-                            }
-                            try self.collectIpUndefFieldPaths(elem, prefix.appendField(i), out, depth + 1);
-                        }
-                    }
-                },
-            },
-            .un => |un| {
-                if (un.tag != .none) {
-                    const union_ty: Type = .fromInterned(un.ty);
-                    if (union_ty.unionTagFieldIndex(.fromInterned(un.tag), self.zcu)) |fidx| {
-                        try self.collectIpUndefFieldPaths(un.val, prefix.appendField(fidx), out, depth + 1);
-                    }
-                }
-            },
-            .opt => |opt| {
-                if (opt.val != .none) try self.collectIpUndefFieldPaths(opt.val, prefix, out, depth + 1);
-            },
-            .error_union => |eu| switch (eu.val) {
-                .payload => |p| try self.collectIpUndefFieldPaths(p, prefix, out, depth + 1),
-                .err_name => {},
-            },
-            else => {},
-        }
-    }
-
-    fn collectIpMalEmptyPaths(
-        self: *UninitChecker,
-        idx: InternPool.Index,
-        prefix: MalFieldPath,
-        out: *std.ArrayList(MalFieldPath),
-        depth: u8,
-    ) Allocator.Error!void {
-        if (depth >= 32) return;
-        const ip = &self.zcu.intern_pool;
-        if (ip.isUndef(idx)) return;
-        switch (ip.indexToKey(idx)) {
-            .aggregate => |agg| switch (agg.storage) {
-                .elems => |elems| {
-                    const agg_ty: Type = .fromInterned(agg.ty);
-                    var found_empty_header = false;
-                    for (elems, 0..) |elem, i| {
-                        const elem_undef = classifyIpUndef(self.zcu, elem);
-                        if (elem_undef != .defined and
-                            (elem_undef == .full_undef or isBoundedArrayStructType(self.zcu, agg_ty)) and
-                            isMultiArrayListEmptyElem(self.zcu, agg_ty, i, InternPool.Index, elems))
-                        {
-                            try out.append(self.arena, prefix);
-                            found_empty_header = true;
-                            break;
-                        }
-                    }
-                    if (!found_empty_header) {
-                        for (elems, 0..) |elem, i| {
-                            try self.collectIpMalEmptyPaths(elem, prefix.appendField(i), out, depth + 1);
-                        }
-                    }
-                },
-                .repeated_elem => |elem| {
-                    const agg_ty: Type = .fromInterned(agg.ty);
-                    const len = @as(usize, @intCast(agg_ty.arrayLen(self.zcu)));
-                    var sub_out: std.ArrayList(MalFieldPath) = .empty;
-                    try self.collectIpMalEmptyPaths(elem, .{}, &sub_out, depth + 1);
-                    if (sub_out.items.len > 0) {
-                        if (len <= 16) {
-                            for (0..len) |i| {
-                                for (sub_out.items) |sub| {
-                                    try out.append(self.arena, prefix.appendField(i).concat(sub));
-                                }
-                            }
-                        } else {
-                            for (sub_out.items) |sub| {
-                                try out.append(self.arena, prefix.appendWildcard().concat(sub));
-                            }
-                        }
-                    }
-                },
-                else => {},
-            },
-            .un => |un| {
-                if (un.tag != .none) {
-                    const union_ty: Type = .fromInterned(un.ty);
-                    if (union_ty.unionTagFieldIndex(.fromInterned(un.tag), self.zcu)) |fidx| {
-                        try self.collectIpMalEmptyPaths(un.val, prefix.appendField(fidx), out, depth + 1);
-                    }
-                }
-            },
-            .opt => |opt| {
-                if (opt.val != .none) try self.collectIpMalEmptyPaths(opt.val, prefix, out, depth + 1);
-            },
-            .error_union => |eu| switch (eu.val) {
-                .payload => |p| try self.collectIpMalEmptyPaths(p, prefix, out, depth + 1),
-                .err_name => {},
-            },
-            else => {},
-        }
-    }
-
-    fn appendSlicePrefixFromVal(
-        self: *UninitChecker,
-        val_idx: InternPool.Index,
-        ptr_ty: Type,
-        byte_offset: u64,
-        slice_len: ?u64,
-        out: *std.ArrayList(MalFieldPath),
-        depth: u8,
-    ) Allocator.Error!void {
-        const val_ty = Value.fromInterned(val_idx).typeOf(self.zcu);
-        var raw_paths: std.ArrayList(MalFieldPath) = .empty;
-        try self.collectIpMalEmptyPaths(val_idx, .{}, &raw_paths, depth + 1);
-        if (raw_paths.items.len == 0) return;
-
-        var cur_ty = val_ty;
-        var rem_off = byte_offset;
-        var base_path: MalFieldPath = .{};
-        const is_slice_view = slice_len != null;
-        const ptr_is_one = ptr_ty.zigTypeTag(self.zcu) == .pointer and ptr_ty.ptrSize(self.zcu) == .one;
-        const target_elem_ty: ?Type = if (slice_len != null and ptr_ty.zigTypeTag(self.zcu) == .pointer)
-            ptr_ty.childType(self.zcu)
-        else if (ptr_is_one and ptr_ty.childType(self.zcu).zigTypeTag(self.zcu) == .array)
-            ptr_ty.childType(self.zcu).childType(self.zcu)
-        else
-            null;
-
-        var steps: usize = 0;
-        while (steps < 16) : (steps += 1) {
-            if (!is_slice_view and ptr_is_one and rem_off == 0 and
-                cur_ty.toIntern() == ptr_ty.childType(self.zcu).toIntern())
-            {
-                for (raw_paths.items) |mp| {
-                    if (mp.stripExactPrefix(base_path)) |sub| {
-                        try out.append(self.arena, sub);
-                    } else if (base_path.truncated and base_path.hasExactPrefix(mp)) {
-                        try out.append(self.arena, .{ .truncated = true });
-                    }
-                }
-                return;
-            }
-            switch (cur_ty.zigTypeTag(self.zcu)) {
-                .array => {
-                    const elem_ty = cur_ty.childType(self.zcu);
-                    const arr_len = cur_ty.arrayLen(self.zcu);
-                    const at_slice_dim = if (target_elem_ty) |te| blk: {
-                        if (elem_ty.toIntern() != te.toIntern()) break :blk false;
-                        // Avoid matching *const [N]T when pointing directly to [N]T (e.g. &empty_2d[1] when rem_off==0 handled above,
-                        // or &arr[0] cast to *const [N]T where N == arr_len).
-                        if (!is_slice_view and ptr_is_one and cur_ty.toIntern() == ptr_ty.childType(self.zcu).toIntern()) {
-                            break :blk false;
-                        }
-                        break :blk true;
-                    } else false;
-
-                    const stride: u64 = if (rem_off > 0 and !elem_ty.comptimeOnly(self.zcu) and elem_ty.hasRuntimeBits(self.zcu))
-                        elem_ty.abiSize(self.zcu)
-                    else
-                        0;
-
-                    if (at_slice_dim) {
-                        if (rem_off > 0 and stride == 0) break;
-                        const start_idx: u64 = if (rem_off > 0) rem_off / stride else 0;
-                        const in_elem_off: u64 = if (rem_off > 0) rem_off % stride else 0;
-                        if (in_elem_off != 0) break;
-                        const vlen: u64 = slice_len orelse ptr_ty.childType(self.zcu).arrayLen(self.zcu);
-                        for (raw_paths.items) |mp| {
-                            if (mp.stripExactPrefix(base_path)) |sub| {
-                                if (sub.len == 0) {
-                                    try out.append(self.arena, sub);
-                                } else if (sub.elems[0] == WILD_ELEM) {
-                                    try out.append(self.arena, sub);
-                                } else if (sub.elems[0] >= start_idx and sub.elems[0] < start_idx +| vlen) {
-                                    var shifted = sub;
-                                    shifted.elems[0] -= @intCast(start_idx);
-                                    try out.append(self.arena, shifted);
-                                }
-                            }
-                        }
-                        return;
-                    }
-
-                    if (rem_off > 0 and stride == 0) break;
-                    const idx: u64 = if (rem_off > 0) rem_off / stride else 0;
-                    if (idx >= arr_len) break;
-                    if (rem_off > 0) rem_off = rem_off % stride;
-                    base_path = base_path.appendField(@intCast(idx));
-                    cur_ty = elem_ty;
-                },
-                .@"struct" => {
-                    if (rem_off == 0) {
-                        if (is_slice_view or (ptr_is_one and ptr_ty.childType(self.zcu).zigTypeTag(self.zcu) == .array)) {
-                            const vlen: u64 = slice_len orelse ptr_ty.childType(self.zcu).arrayLen(self.zcu);
-                            const pfx = if (vlen == 1) MalFieldPath.appendField(.{}, 0) else MalFieldPath.appendWildcard(.{});
-                            for (raw_paths.items) |mp| {
-                                if (mp.stripExactPrefix(base_path)) |sub| {
-                                    try out.append(self.arena, pfx.concat(sub));
-                                }
-                            }
-                            return;
-                        }
-                        break;
-                    }
-                    if (cur_ty.containerLayout(self.zcu) != .@"extern" or cur_ty.isTuple(self.zcu)) break;
-                    const n = cur_ty.structFieldCount(self.zcu);
-                    var advanced = false;
-                    for (0..n) |fi| {
-                        const foff = cur_ty.structFieldOffset(fi, self.zcu);
-                        const fty = cur_ty.fieldType(fi, self.zcu);
-                        const fsz: u64 = if (!fty.comptimeOnly(self.zcu) and fty.hasRuntimeBits(self.zcu)) fty.abiSize(self.zcu) else 0;
-                        if (fsz > 0 and rem_off >= foff and rem_off < foff + fsz) {
-                            rem_off -= foff;
-                            base_path = base_path.appendField(fi);
-                            cur_ty = fty;
-                            advanced = true;
-                            break;
-                        }
-                    }
-                    if (!advanced) break;
-                },
-                else => {
-                    if (rem_off == 0 and (is_slice_view or (ptr_is_one and ptr_ty.childType(self.zcu).zigTypeTag(self.zcu) == .array))) {
-                        const vlen: u64 = slice_len orelse ptr_ty.childType(self.zcu).arrayLen(self.zcu);
-                        const pfx = if (vlen == 1) MalFieldPath.appendField(.{}, 0) else MalFieldPath.appendWildcard(.{});
-                        for (raw_paths.items) |mp| {
-                            if (mp.stripExactPrefix(base_path)) |sub| {
-                                try out.append(self.arena, pfx.concat(sub));
-                            }
-                        }
-                        return;
-                    }
-                    break;
-                },
-            }
-        }
-
-        // Fallback if layout resolution could not step offset
-        if (byte_offset == 0) {
-            try out.appendSlice(self.arena, raw_paths.items);
-        }
-    }
-
-    fn collectIpPtrMalEmptyPaths(
-        self: *UninitChecker,
-        ptr_idx: InternPool.Index,
-        slice_len: ?u64,
-        out: *std.ArrayList(MalFieldPath),
-        depth: u8,
-    ) Allocator.Error!void {
-        if (depth >= 32) return;
-        const ip = &self.zcu.intern_pool;
-        if (ip.isUndef(ptr_idx)) return;
-        switch (ip.indexToKey(ptr_idx)) {
-            .slice => |sl| {
-                const len_opt: ?u64 = if (!ip.isUndef(sl.len) and ip.indexToKey(sl.len) == .int)
-                    Value.fromInterned(sl.len).getUnsignedInt(self.zcu)
-                else
-                    null;
-                try self.collectIpPtrMalEmptyPaths(sl.ptr, len_opt, out, depth + 1);
-            },
-            .ptr => |ptr| {
-                const ptr_ty: Type = .fromInterned(ptr.ty);
-                switch (ptr.base_addr) {
-                    .uav => |uav| try self.appendSlicePrefixFromVal(uav.val, ptr_ty, ptr.byte_offset, slice_len, out, depth),
-                    .nav => |nav| {
-                        const nav_obj = ip.getNav(nav);
-                        if (nav_obj.resolved) |r| {
-                            if (r.@"const" and r.value != .none) {
-                                try self.appendSlicePrefixFromVal(r.value, ptr_ty, ptr.byte_offset, slice_len, out, depth);
-                            }
-                        }
-                    },
-                    .comptime_field => |val| try self.appendSlicePrefixFromVal(val, ptr_ty, ptr.byte_offset, slice_len, out, depth),
-                    .eu_payload, .opt_payload => |base| try self.collectIpPtrMalEmptyPaths(base, slice_len, out, depth + 1),
-                    .field => |f| {
-                        var sub_out: std.ArrayList(MalFieldPath) = .empty;
-                        try self.collectIpPtrMalEmptyPaths(f.base, null, &sub_out, depth + 1);
-                        const base_ty = Value.fromInterned(f.base).typeOf(self.zcu);
-                        const is_header_field = !isPoisonOrNone(base_ty) and
-                            base_ty.zigTypeTag(self.zcu) == .pointer and blk: {
-                            const agg_ty = base_ty.childType(self.zcu);
-                            if (isPoisonOrNone(agg_ty) or agg_ty.zigTypeTag(self.zcu) != .@"struct" or agg_ty.isTuple(self.zcu)) {
-                                break :blk false;
-                            }
-                            break :blk isMultiArrayListEmptyFieldHeader(self.zcu, agg_ty, @intCast(f.index), agg_ty.structFieldCount(self.zcu));
-                        };
-                        const prefix = MalFieldPath.appendField(.{}, @intCast(f.index));
-                        for (sub_out.items) |mp| {
-                            if (mp.len == 0 and is_header_field) {
-                                try out.append(self.arena, .{ .truncated = mp.truncated });
-                            } else if (mp.stripExactPrefix(prefix)) |sub| {
-                                try out.append(self.arena, sub);
-                            }
-                        }
-                    },
-                    .arr_elem => |e| {
-                        var sub_out: std.ArrayList(MalFieldPath) = .empty;
-                        try self.collectIpPtrMalEmptyPaths(e.base, null, &sub_out, depth + 1);
-                        const base_ty = Value.fromInterned(e.base).typeOf(self.zcu);
-                        const base_is_non_array = base_ty.zigTypeTag(self.zcu) == .pointer and
-                            base_ty.ptrSize(self.zcu) == .one and
-                            base_ty.childType(self.zcu).zigTypeTag(self.zcu) != .array;
-                        if (base_is_non_array) {
-                            const pfx = if (slice_len == 1 or (ptr_ty.zigTypeTag(self.zcu) == .pointer and
-                                ptr_ty.ptrSize(self.zcu) == .one and
-                                ptr_ty.childType(self.zcu).zigTypeTag(self.zcu) == .array and
-                                ptr_ty.childType(self.zcu).arrayLen(self.zcu) == 1))
-                                MalFieldPath.appendField(.{}, 0)
-                            else
-                                MalFieldPath.appendWildcard(.{});
-                            for (sub_out.items) |mp| {
-                                try out.append(self.arena, pfx.concat(mp));
-                            }
-                            return;
-                        }
-                        const view_len: ?u64 = blk: {
-                            if (slice_len) |sl| break :blk sl;
-                            if (ptr_ty.zigTypeTag(self.zcu) == .pointer and ptr_ty.ptrSize(self.zcu) == .one) {
-                                const ptr_child = ptr_ty.childType(self.zcu);
-                                if (ptr_child.zigTypeTag(self.zcu) == .array and base_ty.zigTypeTag(self.zcu) == .pointer) {
-                                    const base_elem_ty = if (base_ty.ptrSize(self.zcu) == .one and
-                                        base_ty.childType(self.zcu).zigTypeTag(self.zcu) == .array)
-                                        base_ty.childType(self.zcu).childType(self.zcu)
-                                    else
-                                        base_ty.childType(self.zcu);
-                                    if (ptr_child.toIntern() != base_elem_ty.toIntern() and
-                                        ptr_child.childType(self.zcu).toIntern() == base_elem_ty.toIntern())
-                                    {
-                                        break :blk ptr_child.arrayLen(self.zcu);
-                                    }
-                                }
-                            }
-                            break :blk null;
-                        };
-                        if (view_len) |vlen| {
-                            for (sub_out.items) |mp| {
-                                if (mp.len > 0) {
-                                    if (mp.elems[0] == WILD_ELEM) {
-                                        try out.append(self.arena, mp);
-                                    } else if (mp.elems[0] >= e.index and mp.elems[0] < e.index +| vlen) {
-                                        var shifted = mp;
-                                        shifted.elems[0] -= @intCast(e.index);
-                                        try out.append(self.arena, shifted);
-                                    }
-                                }
-                            }
-                        } else {
-                            for (sub_out.items) |mp| {
-                                if (mp.len > 0 and (mp.elems[0] == e.index or mp.elems[0] == WILD_ELEM)) {
-                                    var stripped: MalFieldPath = .{ .len = mp.len - 1, .truncated = mp.truncated };
-                                    for (0..stripped.len) |i| {
-                                        stripped.elems[i] = mp.elems[i + 1];
-                                    }
-                                    try out.append(self.arena, stripped);
-                                }
-                            }
-                        }
-                    },
-                    else => {},
-                }
-            },
-            else => {},
-        }
-    }
-
-    fn getMalEmptyPaths(self: *UninitChecker, ref: Air.Inst.Ref) Allocator.Error![]const MalFieldPath {
-        if (ref.toInterned()) |ip_idx| {
-            var out: std.ArrayList(MalFieldPath) = .empty;
-            try self.collectIpMalEmptyPaths(ip_idx, .{}, &out, 0);
-            return out.items;
-        }
-        if (ref.toIndex()) |inst| {
-            return self.mal_empty_aggs.get(inst) orelse &.{};
-        }
-        return &.{};
-    }
-
-    fn getPtrMalEmptyPaths(self: *UninitChecker, ptr_ref: Air.Inst.Ref) Allocator.Error![]const MalFieldPath {
-        if (ptr_ref.toInterned()) |ip_idx| {
-            var out: std.ArrayList(MalFieldPath) = .empty;
-            try self.collectIpPtrMalEmptyPaths(ip_idx, null, &out, 0);
-            return out.items;
-        }
-        if (ptr_ref.toIndex()) |inst| {
-            return self.mal_empty_aggs.get(inst) orelse &.{};
-        }
-        return &.{};
-    }
-
-    fn stripMalPathsAtElem(
-        self: *UninitChecker,
-        paths: []const MalFieldPath,
-        idx_const: ?u64,
-    ) Allocator.Error![]const MalFieldPath {
-        if (paths.len == 0) return &.{};
-        var rem: std.ArrayList(MalFieldPath) = .empty;
-        for (paths) |mp| {
-            if (mp.len == 0) {
-                if (mp.truncated) try rem.append(self.arena, mp);
-            } else if (idx_const) |iv| {
-                if (iv < WILD_ELEM) {
-                    const prefix = MalFieldPath.appendField(.{}, @intCast(iv));
-                    if (mp.stripPrefixWildcard(prefix)) |sub| {
-                        try rem.append(self.arena, sub);
-                    }
-                }
-            } else {
-                var sub: MalFieldPath = .{ .len = mp.len - 1, .truncated = mp.truncated };
-                for (0..sub.len) |i| {
-                    sub.elems[i] = mp.elems[i + 1];
-                }
-                try rem.append(self.arena, sub);
-            }
-        }
-        return rem.items;
-    }
-
-    fn isPtrToNonArray(self: *const UninitChecker, ty: Type) bool {
-        if (ty.zigTypeTag(self.zcu) != .pointer) return false;
-        if (ty.ptrSize(self.zcu) != .one) return false;
-        return ty.childType(self.zcu).zigTypeTag(self.zcu) != .array;
-    }
-
-    fn getMemcpySrcMalPaths(
-        self: *UninitChecker,
-        state: *const StateVec,
-        ref: Air.Inst.Ref,
-        dst_has_offset: bool,
-    ) Allocator.Error![]const MalFieldPath {
-        var out: std.ArrayList(MalFieldPath) = .empty;
-        var obuf: [MAX_ORIGINS]PtrOrigin = undefined;
-        for (self.getOrigins(ref).slice(&obuf)) |src_origin| {
-            if (src_origin.alloc_idx >= state.items.len) continue;
-            for (state.items[src_origin.alloc_idx].mal_undef_paths) |mp| {
-                if (!src_origin.has_untracked_offset) {
-                    if (mp.stripPrefixWildcard(src_origin.field_path)) |sub| {
-                        if (dst_has_offset and sub.len > 0) {
-                            var elem_sub: MalFieldPath = .{ .len = sub.len - 1, .truncated = sub.truncated };
-                            for (0..elem_sub.len) |i| {
-                                elem_sub.elems[i] = sub.elems[i + 1];
-                            }
-                            try out.append(self.arena, elem_sub);
-                        } else {
-                            try out.append(self.arena, sub);
-                        }
-                    } else if (mp.matchesPrefixWildcard(src_origin.field_path)) {
-                        try out.append(self.arena, .{});
-                    }
-                } else {
-                    if (mp.stripPrefixWildcard(src_origin.field_path)) |after_base| {
-                        if (dst_has_offset) {
-                            if (after_base.len > 0) {
-                                var elem_sub: MalFieldPath = .{ .len = after_base.len - 1, .truncated = after_base.truncated };
-                                for (0..elem_sub.len) |i| {
-                                    elem_sub.elems[i] = after_base.elems[i + 1];
-                                }
-                                try out.append(self.arena, elem_sub);
-                            } else {
-                                try out.append(self.arena, .{});
-                            }
-                        } else {
-                            if (after_base.len > 0) {
-                                var elem_sub = after_base;
-                                elem_sub.elems[0] = WILD_ELEM;
-                                try out.append(self.arena, elem_sub);
-                            } else {
-                                try out.append(self.arena, MalFieldPath.appendWildcard(.{}));
-                            }
-                        }
-                    } else if (mp.matchesPrefixWildcard(src_origin.field_path)) {
-                        try out.append(self.arena, if (dst_has_offset) .{} else MalFieldPath.appendWildcard(.{}));
-                    }
-                }
-            }
-        }
-
-        const tags = self.air.instructions.items(.tag);
-        const datas = self.air.instructions.items(.data);
-        const ip = &self.zcu.intern_pool;
-        var cur = ref;
-        var saw_slice_or_add = false;
-        var steps: usize = 0;
-        while (steps < 16) : (steps += 1) {
-            if (cur.toInterned()) |ip_idx| {
-                var ip_paths: std.ArrayList(MalFieldPath) = .empty;
-                try self.collectIpPtrMalEmptyPaths(ip_idx, null, &ip_paths, 0);
-                const cur_is_non_array = self.isPtrToNonArray(Value.fromInterned(ip_idx).typeOf(self.zcu));
-                for (ip_paths.items) |mp| {
-                    if (saw_slice_or_add) {
-                        if (cur_is_non_array) {
-                            try out.append(self.arena, if (dst_has_offset) mp else MalFieldPath.appendWildcard(.{}).concat(mp));
-                        } else if (dst_has_offset and mp.len > 0) {
-                            var elem_sub: MalFieldPath = .{ .len = mp.len - 1, .truncated = mp.truncated };
-                            for (0..elem_sub.len) |i| {
-                                elem_sub.elems[i] = mp.elems[i + 1];
-                            }
-                            try out.append(self.arena, elem_sub);
-                        } else if (!dst_has_offset and mp.len > 0) {
-                            var elem_sub = mp;
-                            elem_sub.elems[0] = WILD_ELEM;
-                            try out.append(self.arena, elem_sub);
-                        } else {
-                            try out.append(self.arena, mp);
-                        }
-                    } else if (dst_has_offset and mp.len > 0) {
-                        var elem_sub: MalFieldPath = .{ .len = mp.len - 1, .truncated = mp.truncated };
-                        for (0..elem_sub.len) |i| {
-                            elem_sub.elems[i] = mp.elems[i + 1];
-                        }
-                        try out.append(self.arena, elem_sub);
-                    } else {
-                        try out.append(self.arena, mp);
-                    }
-                }
-                break;
-            }
-            const inst = cur.toIndex() orelse break;
-            const cur_is_non_array = self.isPtrToNonArray(self.air.typeOf(cur, ip));
-            for (try self.getMalEmptyPaths(cur)) |mp| {
-                if (saw_slice_or_add) {
-                    if (cur_is_non_array) {
-                        try out.append(self.arena, if (dst_has_offset) mp else MalFieldPath.appendWildcard(.{}).concat(mp));
-                    } else if (dst_has_offset and mp.len > 0) {
-                        var elem_sub: MalFieldPath = .{ .len = mp.len - 1, .truncated = mp.truncated };
-                        for (0..elem_sub.len) |i| {
-                            elem_sub.elems[i] = mp.elems[i + 1];
-                        }
-                        try out.append(self.arena, elem_sub);
-                    } else if (!dst_has_offset and mp.len > 0) {
-                        var elem_sub = mp;
-                        elem_sub.elems[0] = WILD_ELEM;
-                        try out.append(self.arena, elem_sub);
-                    } else {
-                        try out.append(self.arena, mp);
-                    }
-                } else if (dst_has_offset and mp.len > 0) {
-                    var elem_sub: MalFieldPath = .{ .len = mp.len - 1, .truncated = mp.truncated };
-                    for (0..elem_sub.len) |i| {
-                        elem_sub.elems[i] = mp.elems[i + 1];
-                    }
-                    try out.append(self.arena, elem_sub);
-                } else {
-                    try out.append(self.arena, mp);
-                }
-            }
-            const tag = tags[@backingInt(inst)];
-            const data = datas[@backingInt(inst)];
-            switch (tag) {
-                .bit_cast, .ptr_cast, .addrspace_cast, .array_to_slice, .slice_ptr => {
-                    cur = data.ty_op.operand;
-                },
-                .slice, .ptr_add, .ptr_sub => {
-                    saw_slice_or_add = true;
-                    cur = self.air.extraData(Air.Bin, data.ty_pl.payload).data.lhs;
-                },
-                else => break,
-            }
-        }
-        return out.items;
-    }
-
-    fn getMemcpySrcFieldPtrTargets(
-        self: *UninitChecker,
-        state: *const StateVec,
-        ref: Air.Inst.Ref,
-        dst_has_offset: bool,
-    ) Allocator.Error![]const AggPtrTarget {
-        var out: std.ArrayList(AggPtrTarget) = .empty;
-        var obuf: [MAX_ORIGINS]PtrOrigin = undefined;
-        for (self.getOrigins(ref).slice(&obuf)) |src_origin| {
-            if (src_origin.alloc_idx >= state.items.len) continue;
-            const slot = state.items[src_origin.alloc_idx];
-            if (!slot.ptr_targets.isEmpty() or slot.ptr_target_is_mal_bytes or slot.ptr_target_is_always_uninit) {
-                if (!src_origin.is_partial or src_origin.has_untracked_offset) {
-                    const fp: MalFieldPath = if (dst_has_offset) .{} else MalFieldPath.appendWildcard(.{});
-                    try out.append(self.arena, .{
-                        .field_path = fp,
-                        .targets = slot.ptr_targets,
-                        .is_mal_bytes = slot.ptr_target_is_mal_bytes,
-                        .is_always_uninit = slot.ptr_target_is_always_uninit,
-                    });
-                }
-            }
-            for (slot.field_ptr_targets) |fpt| {
-                if (!src_origin.has_untracked_offset) {
-                    if (fpt.field_path.stripPrefixWildcard(src_origin.field_path)) |sub| {
-                        if (dst_has_offset and sub.len > 0) {
-                            var elem_sub: MalFieldPath = .{ .len = sub.len - 1, .truncated = sub.truncated };
-                            for (0..elem_sub.len) |i| {
-                                elem_sub.elems[i] = sub.elems[i + 1];
-                            }
-                            try out.append(self.arena, .{
-                                .field_path = elem_sub,
-                                .targets = fpt.targets,
-                                .is_mal_bytes = fpt.is_mal_bytes,
-                                .is_always_uninit = fpt.is_always_uninit,
-                            });
-                        } else {
-                            try out.append(self.arena, .{
-                                .field_path = sub,
-                                .targets = fpt.targets,
-                                .is_mal_bytes = fpt.is_mal_bytes,
-                                .is_always_uninit = fpt.is_always_uninit,
-                            });
-                        }
-                    }
-                } else {
-                    if (fpt.field_path.stripPrefixWildcard(src_origin.field_path)) |after_base| {
-                        if (dst_has_offset) {
-                            const elem_sub: MalFieldPath = if (after_base.len > 0) blk: {
-                                var s: MalFieldPath = .{ .len = after_base.len - 1, .truncated = after_base.truncated };
-                                for (0..s.len) |i| s.elems[i] = after_base.elems[i + 1];
-                                break :blk s;
-                            } else .{};
-                            try out.append(self.arena, .{
-                                .field_path = elem_sub,
-                                .targets = fpt.targets,
-                                .is_mal_bytes = fpt.is_mal_bytes,
-                                .is_always_uninit = fpt.is_always_uninit,
-                            });
-                        } else {
-                            const elem_sub: MalFieldPath = if (after_base.len > 0) blk: {
-                                var s = after_base;
-                                s.elems[0] = WILD_ELEM;
-                                break :blk s;
-                            } else MalFieldPath.appendWildcard(.{});
-                            try out.append(self.arena, .{
-                                .field_path = elem_sub,
-                                .targets = fpt.targets,
-                                .is_mal_bytes = fpt.is_mal_bytes,
-                                .is_always_uninit = fpt.is_always_uninit,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
-        const tags = self.air.instructions.items(.tag);
-        const datas = self.air.instructions.items(.data);
-        const ip = &self.zcu.intern_pool;
-        var cur = ref;
-        var saw_slice_or_add = false;
-        var steps: usize = 0;
-        while (steps < 16) : (steps += 1) {
-            const inst = cur.toIndex() orelse break;
-            if (self.agg_ptr_targets.get(inst)) |pts| {
-                const cur_is_non_array = self.isPtrToNonArray(self.air.typeOf(cur, ip));
-                for (pts) |pt| {
-                    if (saw_slice_or_add and cur_is_non_array) {
-                        const fp = if (dst_has_offset) pt.field_path else MalFieldPath.appendWildcard(.{}).concat(pt.field_path);
-                        try out.append(self.arena, .{ .field_path = fp, .targets = pt.targets, .is_mal_bytes = pt.is_mal_bytes, .is_always_uninit = pt.is_always_uninit });
-                    } else if ((saw_slice_or_add or dst_has_offset) and dst_has_offset and pt.field_path.len > 0) {
-                        var elem_sub: MalFieldPath = .{ .len = pt.field_path.len - 1, .truncated = pt.field_path.truncated };
-                        for (0..elem_sub.len) |i| elem_sub.elems[i] = pt.field_path.elems[i + 1];
-                        try out.append(self.arena, .{ .field_path = elem_sub, .targets = pt.targets, .is_mal_bytes = pt.is_mal_bytes, .is_always_uninit = pt.is_always_uninit });
-                    } else if (saw_slice_or_add and !dst_has_offset and pt.field_path.len > 0) {
-                        var elem_sub = pt.field_path;
-                        elem_sub.elems[0] = WILD_ELEM;
-                        try out.append(self.arena, .{ .field_path = elem_sub, .targets = pt.targets, .is_mal_bytes = pt.is_mal_bytes, .is_always_uninit = pt.is_always_uninit });
-                    } else {
-                        try out.append(self.arena, pt);
-                    }
-                }
-            }
-            const tag = tags[@backingInt(inst)];
-            const data = datas[@backingInt(inst)];
-            switch (tag) {
-                .bit_cast, .ptr_cast, .addrspace_cast, .array_to_slice, .slice_ptr => {
-                    cur = data.ty_op.operand;
-                },
-                .slice, .ptr_add, .ptr_sub => {
-                    saw_slice_or_add = true;
-                    cur = self.air.extraData(Air.Bin, data.ty_pl.payload).data.lhs;
-                },
-                else => break,
-            }
-        }
-        return out.items;
-    }
-
     fn isNonEmptyUninitBoundedArray(zcu: *Zcu, val_idx: InternPool.Index) bool {
         const ip = &zcu.intern_pool;
         if (ip.isUndef(val_idx)) return false;
@@ -1899,368 +1429,560 @@ const UninitChecker = struct {
             const name_nts = agg_ty.structFieldName(i, zcu).unwrap() orelse continue;
             const name = name_nts.toSlice(ip);
             if (std.mem.eql(u8, name, "len")) len_zero = isIpZeroInt(zcu, elems[i]);
-            if (std.mem.eql(u8, name, "buffer")) buf_undef = classifyIpUndef(zcu, elems[i]) != .defined;
+            if (std.mem.eql(u8, name, "buffer")) {
+                if (ip.isUndef(elems[i])) {
+                    buf_undef = true;
+                } else if (ip.indexToKey(elems[i]) == .aggregate) {
+                    const buf_agg = ip.indexToKey(elems[i]).aggregate;
+                    switch (buf_agg.storage) {
+                        .bytes => {},
+                        .repeated_elem => |re| buf_undef = ip.isUndef(re),
+                        .elems => |bes| for (bes) |be| {
+                            if (ip.isUndef(be)) {
+                                buf_undef = true;
+                                break;
+                            }
+                        },
+                    }
+                }
+            }
         }
         return !len_zero and buf_undef;
     }
 
-    fn isIpTargetUninit(zcu: *Zcu, val_idx: InternPool.Index) bool {
-        return classifyIpUndef(zcu, val_idx) == .full_undef or isNonEmptyUninitBoundedArray(zcu, val_idx);
-    }
-
-    fn resolveIpPtrValue(zcu: *Zcu, ptr_idx: InternPool.Index, depth: u8) ?InternPool.Index {
-        if (depth >= 32) return null;
-        const ip = &zcu.intern_pool;
-        if (ip.isUndef(ptr_idx)) return null;
-        return switch (ip.indexToKey(ptr_idx)) {
-            .slice => |sl| resolveIpPtrValue(zcu, sl.ptr, depth + 1),
-            .ptr => |ptr| switch (ptr.base_addr) {
-                .uav => |uav| if (ptr.byte_offset == 0) uav.val else null,
-                .nav => |nav| blk: {
-                    const nav_obj = ip.getNav(nav);
-                    if (nav_obj.resolved) |r| {
-                        if (r.@"const" and r.value != .none and ptr.byte_offset == 0) {
-                            break :blk r.value;
-                        }
-                    }
-                    break :blk null;
-                },
-                .comptime_field => |val| if (ptr.byte_offset == 0) val else null,
-                .opt_payload => |base| blk: {
-                    const bv = resolveIpPtrValue(zcu, base, depth + 1) orelse break :blk null;
-                    if (ip.isUndef(bv)) break :blk bv;
-                    if (ip.indexToKey(bv) == .opt) {
-                        const opt = ip.indexToKey(bv).opt;
-                        if (opt.val != .none) break :blk opt.val;
-                    }
-                    break :blk null;
-                },
-                .eu_payload => |base| blk: {
-                    const bv = resolveIpPtrValue(zcu, base, depth + 1) orelse break :blk null;
-                    if (ip.isUndef(bv)) break :blk bv;
-                    if (ip.indexToKey(bv) == .error_union) {
-                        switch (ip.indexToKey(bv).error_union.val) {
-                            .payload => |p| break :blk p,
-                            .err_name => {},
-                        }
-                    }
-                    break :blk null;
-                },
-                .field => |f| blk: {
-                    const bv = resolveIpPtrValue(zcu, f.base, depth + 1) orelse break :blk null;
-                    if (ip.isUndef(bv)) break :blk bv;
-                    switch (ip.indexToKey(bv)) {
-                        .aggregate => |agg| switch (agg.storage) {
-                            .elems => |elems| if (f.index < elems.len) break :blk elems[f.index],
-                            .repeated_elem => |elem| break :blk elem,
-                            .bytes => {},
-                        },
-                        .un => |un| if (un.tag != .none) break :blk un.val,
-                        else => {},
-                    }
-                    break :blk null;
-                },
-                .arr_elem => |e| blk: {
-                    const bv = resolveIpPtrValue(zcu, e.base, depth + 1) orelse break :blk null;
-                    if (ip.isUndef(bv)) break :blk bv;
-                    switch (ip.indexToKey(bv)) {
-                        .aggregate => |agg| switch (agg.storage) {
-                            .elems => |elems| if (e.index < elems.len) break :blk elems[e.index],
-                            .repeated_elem => |elem| break :blk elem,
-                            .bytes => {},
-                        },
-                        else => {},
-                    }
-                    break :blk null;
-                },
-                else => null,
-            },
-            else => null,
+    fn makePtrToTarget(
+        self: *UninitChecker,
+        target: AbsVal,
+        target_ty: ?Type,
+        always_uninit_override: bool,
+    ) Allocator.Error!AbsVal {
+        const is_nonempty_ba = if (target_ty) |tty|
+            (!isPoisonOrNone(tty) and isBoundedArrayStructType(self.zcu, tty) and
+                target.kind != .defined and !target.mal_bytes_undef)
+        else
+            false;
+        const always_uninit = always_uninit_override or target.kind == .undef or is_nonempty_ba;
+        const deref_ptr: ?*const AbsVal = if (isTrivialDefined(target)) null else try allocVal(self.arena, target);
+        return .{
+            .kind = .defined,
+            .ptr_taint = .{ .always_uninit = always_uninit },
+            .deref = deref_ptr,
         };
     }
 
-    fn isIpPtrToUninitBuffer(self: *UninitChecker, ptr_idx: InternPool.Index, depth: u8) Allocator.Error!bool {
-        if (depth >= 32) return false;
+    fn fromIpVal(self: *UninitChecker, idx: InternPool.Index, depth: u32, ptr_depth: u8) Allocator.Error!AbsVal {
+        if (depth >= 64) return .{};
         const ip = &self.zcu.intern_pool;
-        if (ip.isUndef(ptr_idx)) return true;
-        switch (ip.indexToKey(ptr_idx)) {
+        if (ip.isUndef(idx)) return .{ .kind = .undef };
+        return switch (ip.indexToKey(idx)) {
+            .aggregate => |agg| switch (agg.storage) {
+                .bytes => .{},
+                .repeated_elem => |elem| blk: {
+                    const ev = try self.fromIpVal(elem, depth + 1, ptr_depth);
+                    if (isTrivialDefined(ev)) break :blk .{};
+                    if (isTrivialUndef(ev)) break :blk .{ .kind = .undef };
+                    const agg_ty: Type = .fromInterned(agg.ty);
+                    if (agg_ty.arrayLen(self.zcu) == 0) break :blk .{};
+                    break :blk .{
+                        .kind = ev.kind,
+                        .fields = try self.arena.dupe(FieldVal, &.{.{ .index = null, .val = ev }}),
+                    };
+                },
+                .elems => |elems| blk: {
+                    const agg_ty: Type = .fromInterned(agg.ty);
+                    const is_ba = isBoundedArrayStructType(self.zcu, agg_ty);
+                    var any_undef = false;
+                    var all_full_undef = elems.len > 0;
+                    var mal_bytes_undef = false;
+                    var out_fields: std.ArrayList(FieldVal) = .empty;
+                    for (elems, 0..) |elem, i| {
+                        const ev = try self.fromIpVal(elem, depth + 1, ptr_depth);
+                        if (ev.kind != .defined) {
+                            if (ev.kind == .undef and isNonZestOpaqueCtxField(self.zcu, agg_ty, i)) {
+                                all_full_undef = false;
+                                continue;
+                            }
+                            if ((ev.kind == .undef or is_ba) and
+                                isMultiArrayListEmptyElem(self.zcu, agg_ty, i, InternPool.Index, elems))
+                            {
+                                mal_bytes_undef = true;
+                                all_full_undef = false;
+                                continue;
+                            }
+                            any_undef = true;
+                        }
+                        if (ev.kind != .undef) all_full_undef = false;
+                        if (!isTrivialDefined(ev)) {
+                            try out_fields.append(self.arena, .{ .index = @intCast(i), .val = ev });
+                        }
+                    }
+                    if (all_full_undef and !mal_bytes_undef) {
+                        var has_meta = false;
+                        for (out_fields.items) |f| {
+                            if (!isTrivialUndef(f.val)) {
+                                has_meta = true;
+                                break;
+                            }
+                        }
+                        if (!has_meta) break :blk .{ .kind = .undef };
+                    }
+                    break :blk .{
+                        .kind = if (all_full_undef) .undef else if (any_undef) .partial_undef else .defined,
+                        .mal_bytes_undef = mal_bytes_undef,
+                        .fields = out_fields.items,
+                    };
+                },
+            },
+            .un => |un| blk: {
+                if (un.tag == .none) break :blk .{};
+                const uv = try self.fromIpVal(un.val, depth + 1, ptr_depth);
+                if (isTrivialDefined(uv)) break :blk .{};
+                const union_ty: Type = .fromInterned(un.ty);
+                const fidx = union_ty.unionTagFieldIndex(.fromInterned(un.tag), self.zcu) orelse break :blk .{};
+                break :blk .{
+                    .kind = if (uv.kind != .defined) .partial_undef else .defined,
+                    .fields = try self.arena.dupe(FieldVal, &.{.{ .index = @intCast(fidx), .val = uv }}),
+                };
+            },
+            .opt => |opt| if (opt.val != .none) self.fromIpVal(opt.val, depth + 1, ptr_depth) else .{},
+            .error_union => |eu| switch (eu.val) {
+                .payload => |p| self.fromIpVal(p, depth + 1, ptr_depth),
+                .err_name => .{},
+            },
+            .ptr, .slice => if (ptr_depth < 4) self.fromIpPtr(idx, null, depth + 1, ptr_depth + 1) else .{},
+            else => .{},
+        };
+    }
+
+    fn sliceValRange(self: *UninitChecker, arr_val: AbsVal, elem_ty_opt: ?Type, start_idx: u64, vlen: u64) Allocator.Error!AbsVal {
+        if (vlen == 0) return .{};
+        const elem_is_ba = if (elem_ty_opt) |et| (!isPoisonOrNone(et) and isBoundedArrayStructType(self.zcu, et)) else false;
+        var always_uninit = arr_val.kind == .undef;
+        var any_partial = false;
+        var out_fields: std.ArrayList(FieldVal) = .empty;
+        for (arr_val.fields) |f| {
+            if (f.index == null) {
+                if (f.val.kind == .undef or (elem_is_ba and f.val.kind != .defined and !f.val.mal_bytes_undef)) always_uninit = true;
+                if (f.val.kind != .defined) any_partial = true;
+                try out_fields.append(self.arena, f);
+            } else if (f.index.? >= start_idx and f.index.? < start_idx +| vlen) {
+                if (f.val.kind == .undef or (elem_is_ba and f.val.kind != .defined and !f.val.mal_bytes_undef)) always_uninit = true;
+                if (f.val.kind != .defined) any_partial = true;
+                try out_fields.append(self.arena, .{
+                    .index = @intCast(f.index.? - start_idx),
+                    .val = f.val,
+                });
+            }
+        }
+        const target: AbsVal = .{
+            .kind = if (arr_val.kind == .undef) .undef else if (any_partial) .partial_undef else .defined,
+            .fields = out_fields.items,
+        };
+        return .{
+            .kind = .defined,
+            .ptr_taint = .{ .always_uninit = always_uninit },
+            .deref = if (isTrivialDefined(target)) null else try allocVal(self.arena, target),
+        };
+    }
+
+    fn stepValAtByteOffset(
+        self: *UninitChecker,
+        base_val: AbsVal,
+        start_ty: Type,
+        ptr_ty: Type,
+        byte_offset: u64,
+        slice_len: ?u64,
+        root_val_idx: ?InternPool.Index,
+    ) Allocator.Error!AbsVal {
+        const ip = &self.zcu.intern_pool;
+        var cur_val = base_val;
+        var cur_ty = start_ty;
+        var rem_off = byte_offset;
+        const is_slice_view = slice_len != null;
+        const ptr_is_one = ptr_ty.zigTypeTag(self.zcu) == .pointer and ptr_ty.ptrSize(self.zcu) == .one;
+        const target_elem_ty: ?Type = if (slice_len != null and ptr_ty.zigTypeTag(self.zcu) == .pointer)
+            ptr_ty.childType(self.zcu)
+        else if (ptr_is_one and ptr_ty.childType(self.zcu).zigTypeTag(self.zcu) == .array)
+            ptr_ty.childType(self.zcu).childType(self.zcu)
+        else
+            null;
+
+        var steps: usize = 0;
+        while (steps < 64) : (steps += 1) {
+            if (!is_slice_view and ptr_is_one and rem_off == 0 and
+                cur_ty.toIntern() == ptr_ty.childType(self.zcu).toIntern())
+            {
+                const extra_ba = steps == 0 and root_val_idx != null and isNonEmptyUninitBoundedArray(self.zcu, root_val_idx.?);
+                return self.makePtrToTarget(cur_val, cur_ty, extra_ba);
+            }
+            if (isPoisonOrNone(cur_ty)) break;
+            switch (cur_ty.zigTypeTag(self.zcu)) {
+                .array => {
+                    const elem_ty = cur_ty.childType(self.zcu);
+                    const arr_len = cur_ty.arrayLen(self.zcu);
+                    const at_slice_dim = if (target_elem_ty) |te| blk: {
+                        if (elem_ty.toIntern() != te.toIntern()) break :blk false;
+                        if (!is_slice_view and ptr_is_one and cur_ty.toIntern() == ptr_ty.childType(self.zcu).toIntern()) {
+                            break :blk false;
+                        }
+                        break :blk true;
+                    } else false;
+
+                    const stride: u64 = if (rem_off > 0 and !elem_ty.comptimeOnly(self.zcu) and elem_ty.hasRuntimeBits(self.zcu))
+                        elem_ty.abiSize(self.zcu)
+                    else
+                        0;
+
+                    if (at_slice_dim) {
+                        if (rem_off > 0 and stride == 0) break;
+                        const start_idx: u64 = if (rem_off > 0) rem_off / stride else 0;
+                        const in_elem_off: u64 = if (rem_off > 0) rem_off % stride else 0;
+                        if (in_elem_off != 0) break;
+                        const vlen: u64 = slice_len orelse ptr_ty.childType(self.zcu).arrayLen(self.zcu);
+                        return self.sliceValRange(cur_val, elem_ty, start_idx, vlen);
+                    }
+
+                    if (rem_off > 0 and stride == 0) break;
+                    const idx: u64 = if (rem_off > 0) rem_off / stride else 0;
+                    if (idx >= arr_len) break;
+                    if (rem_off > 0) rem_off = rem_off % stride;
+                    cur_val = try projectVal(self.arena, cur_val, std.math.cast(u32, idx));
+                    cur_ty = elem_ty;
+                },
+                .@"struct" => {
+                    if (rem_off == 0) {
+                        if (is_slice_view or (ptr_is_one and ptr_ty.childType(self.zcu).zigTypeTag(self.zcu) == .array)) {
+                            const vlen: u64 = slice_len orelse ptr_ty.childType(self.zcu).arrayLen(self.zcu);
+                            if (vlen == 0) return .{};
+                            const elem_idx: ?u32 = if (vlen == 1) 0 else null;
+                            const always_uninit = cur_val.kind == .undef or
+                                (isBoundedArrayStructType(self.zcu, cur_ty) and cur_val.kind != .defined and !cur_val.mal_bytes_undef);
+                            if (isTrivialDefined(cur_val)) return .{};
+                            const target: AbsVal = .{
+                                .kind = if (cur_val.kind != .defined) .partial_undef else .defined,
+                                .fields = try self.arena.dupe(FieldVal, &.{.{ .index = elem_idx, .val = cur_val }}),
+                            };
+                            return .{
+                                .kind = .defined,
+                                .ptr_taint = .{ .always_uninit = always_uninit },
+                                .deref = try allocVal(self.arena, target),
+                            };
+                        }
+                        break;
+                    }
+                    if (cur_ty.containerLayout(self.zcu) == .@"packed") break;
+                    if (!cur_ty.isTuple(self.zcu)) {
+                        if (ip.indexToKey(cur_ty.toIntern()) != .struct_type) break;
+                        if (!ip.loadStructType(cur_ty.toIntern()).want_layout) break;
+                    }
+                    const n = cur_ty.structFieldCount(self.zcu);
+                    var advanced = false;
+                    for (0..n) |fi| {
+                        const fty = cur_ty.fieldType(fi, self.zcu);
+                        if (fty.comptimeOnly(self.zcu) or !fty.hasRuntimeBits(self.zcu)) continue;
+                        const foff = cur_ty.structFieldOffset(fi, self.zcu);
+                        const fsz = fty.abiSize(self.zcu);
+                        if (fsz > 0 and rem_off >= foff and rem_off < foff + fsz) {
+                            rem_off -= foff;
+                            cur_val = try projectVal(self.arena, cur_val, @intCast(fi));
+                            cur_ty = fty;
+                            advanced = true;
+                            break;
+                        }
+                    }
+                    if (!advanced) break;
+                },
+                else => {
+                    if (rem_off == 0 and (is_slice_view or (ptr_is_one and ptr_ty.childType(self.zcu).zigTypeTag(self.zcu) == .array))) {
+                        const vlen: u64 = slice_len orelse ptr_ty.childType(self.zcu).arrayLen(self.zcu);
+                        if (vlen == 0) return .{};
+                        const elem_idx: ?u32 = if (vlen == 1) 0 else null;
+                        const always_uninit = cur_val.kind == .undef;
+                        if (isTrivialDefined(cur_val)) return .{};
+                        const target: AbsVal = .{
+                            .kind = if (cur_val.kind != .defined) .partial_undef else .defined,
+                            .fields = try self.arena.dupe(FieldVal, &.{.{ .index = elem_idx, .val = cur_val }}),
+                        };
+                        return .{
+                            .kind = .defined,
+                            .ptr_taint = .{ .always_uninit = always_uninit },
+                            .deref = try allocVal(self.arena, target),
+                        };
+                    }
+                    break;
+                },
+            }
+        }
+
+        if (byte_offset == 0) {
+            const extra_ba = root_val_idx != null and isNonEmptyUninitBoundedArray(self.zcu, root_val_idx.?);
+            return self.makePtrToTarget(base_val, start_ty, extra_ba);
+        }
+        return .{};
+    }
+
+    fn fromIpPtr(
+        self: *UninitChecker,
+        ptr_idx: InternPool.Index,
+        slice_len: ?u64,
+        depth: u32,
+        ptr_depth: u8,
+    ) Allocator.Error!AbsVal {
+        if (depth >= 64) return .{};
+        const ip = &self.zcu.intern_pool;
+        if (ip.isUndef(ptr_idx)) return .{ .ptr_taint = .{ .always_uninit = true } };
+        return switch (ip.indexToKey(ptr_idx)) {
             .slice => |sl| {
-                if (sl.len != .none and !ip.isUndef(sl.len) and ip.indexToKey(sl.len) == .int) {
-                    const sl_len = Value.fromInterned(sl.len).getUnsignedInt(self.zcu) orelse 0;
-                    if (sl_len == 0) return false;
-                    // Check sliced range elements when sl.ptr is .arr_elem into an IP array
-                    if (!ip.isUndef(sl.ptr) and ip.indexToKey(sl.ptr) == .ptr) {
-                        const sptr = ip.indexToKey(sl.ptr).ptr;
-                        if (sptr.base_addr == .arr_elem) {
-                            const ae = sptr.base_addr.arr_elem;
-                            if (resolveIpPtrValue(self.zcu, ae.base, 0)) |arr_val| {
-                                if (ip.isUndef(arr_val)) return true;
-                                if (ip.indexToKey(arr_val) == .aggregate) {
-                                    switch (ip.indexToKey(arr_val).aggregate.storage) {
-                                        .elems => |elems| {
-                                            const end = @min(elems.len, ae.index +| sl_len);
-                                            var idx = ae.index;
-                                            while (idx < end) : (idx += 1) {
-                                                if (classifyIpUndef(self.zcu, elems[idx]) == .full_undef) return true;
-                                            }
-                                        },
-                                        .repeated_elem => |re| {
-                                            if (classifyIpUndef(self.zcu, re) == .full_undef) return true;
-                                        },
-                                        .bytes => {},
-                                    }
+                const len_opt: ?u64 = if (sl.len != .none and !ip.isUndef(sl.len) and ip.indexToKey(sl.len) == .int)
+                    Value.fromInterned(sl.len).getUnsignedInt(self.zcu)
+                else
+                    null;
+                if (len_opt) |l| {
+                    if (l == 0) return .{};
+                }
+                return self.fromIpPtr(sl.ptr, len_opt, depth + 1, ptr_depth);
+            },
+            .ptr => |ptr| {
+                const ptr_ty: Type = .fromInterned(ptr.ty);
+                return switch (ptr.base_addr) {
+                    .uav => |uav| blk: {
+                        const base_val = try self.fromIpVal(uav.val, depth + 1, ptr_depth);
+                        const start_ty = Value.fromInterned(uav.val).typeOf(self.zcu);
+                        break :blk self.stepValAtByteOffset(base_val, start_ty, ptr_ty, ptr.byte_offset, slice_len, uav.val);
+                    },
+                    .nav => |nav| blk: {
+                        const nav_obj = ip.getNav(nav);
+                        if (nav_obj.resolved) |r| {
+                            if (r.@"const" and r.value != .none) {
+                                const base_val = try self.fromIpVal(r.value, depth + 1, ptr_depth);
+                                const start_ty = Value.fromInterned(r.value).typeOf(self.zcu);
+                                break :blk self.stepValAtByteOffset(base_val, start_ty, ptr_ty, ptr.byte_offset, slice_len, r.value);
+                            }
+                        }
+                        break :blk .{};
+                    },
+                    .comptime_field => |val| blk: {
+                        const base_val = try self.fromIpVal(val, depth + 1, ptr_depth);
+                        const start_ty = Value.fromInterned(val).typeOf(self.zcu);
+                        break :blk self.stepValAtByteOffset(base_val, start_ty, ptr_ty, ptr.byte_offset, slice_len, val);
+                    },
+                    .eu_payload, .opt_payload => |base| blk: {
+                        const base_val = try self.fromIpPtr(base, null, depth + 1, ptr_depth);
+                        if (ptr.byte_offset != 0 or slice_len != null) {
+                            const base_ty = Value.fromInterned(base).typeOf(self.zcu);
+                            if (!isPoisonOrNone(base_ty) and base_ty.zigTypeTag(self.zcu) == .pointer) {
+                                const child_ty = base_ty.childType(self.zcu);
+                                const payload_ty = if (child_ty.zigTypeTag(self.zcu) == .optional)
+                                    child_ty.optionalChild(self.zcu)
+                                else if (child_ty.zigTypeTag(self.zcu) == .error_union)
+                                    child_ty.errorUnionPayload(self.zcu)
+                                else
+                                    child_ty;
+                                var stepped = try self.stepValAtByteOffset(targetVal(base_val), payload_ty, ptr_ty, ptr.byte_offset, slice_len, null);
+                                if (base_val.ptr_taint.always_uninit) stepped.ptr_taint.always_uninit = true;
+                                break :blk stepped;
+                            }
+                        }
+                        if (slice_len == 0) break :blk .{};
+                        break :blk base_val;
+                    },
+                    .field => |f| blk: {
+                        const base_val = try self.fromIpPtr(f.base, null, depth + 1, ptr_depth);
+                        const base_target = targetVal(base_val);
+                        const base_ty = Value.fromInterned(f.base).typeOf(self.zcu);
+                        var field_ty_opt: ?Type = null;
+                        var is_header_field = false;
+                        if (!isPoisonOrNone(base_ty) and base_ty.zigTypeTag(self.zcu) == .pointer) {
+                            const agg_ty = base_ty.childType(self.zcu);
+                            if (!isPoisonOrNone(agg_ty) and (agg_ty.zigTypeTag(self.zcu) == .@"struct" or agg_ty.zigTypeTag(self.zcu) == .@"union")) {
+                                const fc = if (agg_ty.zigTypeTag(self.zcu) == .@"struct")
+                                    agg_ty.structFieldCount(self.zcu)
+                                else if (self.zcu.typeToUnion(agg_ty)) |un_obj|
+                                    un_obj.field_types.len
+                                else
+                                    0;
+                                if (f.index < fc) field_ty_opt = agg_ty.fieldType(@intCast(f.index), self.zcu);
+                                if (agg_ty.zigTypeTag(self.zcu) == .@"struct" and !agg_ty.isTuple(self.zcu)) {
+                                    is_header_field = isMultiArrayListEmptyFieldHeader(self.zcu, agg_ty, @intCast(f.index), agg_ty.structFieldCount(self.zcu));
                                 }
                             }
                         }
-                    }
-                }
-                return self.isIpPtrToUninitBuffer(sl.ptr, depth + 1);
-            },
-            .ptr => |ptr| switch (ptr.base_addr) {
-                .field => |f| {
-                    const base_ty = Value.fromInterned(f.base).typeOf(self.zcu);
-                    if (!isPoisonOrNone(base_ty) and base_ty.zigTypeTag(self.zcu) == .pointer) {
-                        const agg_ty = base_ty.childType(self.zcu);
-                        if (!isPoisonOrNone(agg_ty) and agg_ty.zigTypeTag(self.zcu) == .@"struct" and !agg_ty.isTuple(self.zcu) and
-                            isMultiArrayListEmptyFieldHeader(self.zcu, agg_ty, @intCast(f.index), agg_ty.structFieldCount(self.zcu)))
-                        {
-                            var sub_out: std.ArrayList(MalFieldPath) = .empty;
-                            try self.collectIpPtrMalEmptyPaths(f.base, null, &sub_out, 0);
-                            for (sub_out.items) |mp| {
-                                if (mp.len == 0) return true;
+                        if (is_header_field and base_target.mal_bytes_undef and ptr.byte_offset == 0 and slice_len == null) {
+                            break :blk .{ .ptr_taint = .{ .mal_bytes = true, .always_uninit = true } };
+                        }
+                        const proj = try projectVal(self.arena, base_target, @intCast(f.index));
+                        if (field_ty_opt) |fty| {
+                            if (ptr.byte_offset != 0 or slice_len != null or (ptr_ty.zigTypeTag(self.zcu) == .pointer and ptr_ty.ptrSize(self.zcu) == .one and ptr_ty.childType(self.zcu).toIntern() != fty.toIntern())) {
+                                var stepped = try self.stepValAtByteOffset(proj, fty, ptr_ty, ptr.byte_offset, slice_len, null);
+                                if (base_val.ptr_taint.always_uninit) stepped.ptr_taint.always_uninit = true;
+                                break :blk stepped;
                             }
                         }
-                    }
-                    if (resolveIpPtrValue(self.zcu, ptr_idx, 0)) |target_val| {
-                        return isIpTargetUninit(self.zcu, target_val);
-                    }
-                    return self.isIpPtrToUninitBuffer(f.base, depth + 1);
-                },
-                .arr_elem => |e| {
-                    if (resolveIpPtrValue(self.zcu, ptr_idx, 0)) |target_val| {
-                        return isIpTargetUninit(self.zcu, target_val);
-                    }
-                    return self.isIpPtrToUninitBuffer(e.base, depth + 1);
-                },
-                .eu_payload, .opt_payload => |base| {
-                    if (resolveIpPtrValue(self.zcu, ptr_idx, 0)) |target_val| {
-                        return isIpTargetUninit(self.zcu, target_val);
-                    }
-                    return self.isIpPtrToUninitBuffer(base, depth + 1);
-                },
-                .uav, .nav, .comptime_field => {
-                    if (resolveIpPtrValue(self.zcu, ptr_idx, 0)) |target_val| {
-                        if (isIpTargetUninit(self.zcu, target_val)) return true;
-                    }
-                    // Also handle non-zero byte_offset or *BoundedArray.buffer coerced at offset 0
-                    const base_val: ?InternPool.Index = switch (ptr.base_addr) {
-                        .uav => |uav| uav.val,
-                        .nav => |nav| blk: {
-                            const nav_obj = ip.getNav(nav);
-                            if (nav_obj.resolved) |r| {
-                                if (r.@"const" and r.value != .none) break :blk r.value;
+                        break :blk self.makePtrToTarget(proj, field_ty_opt, base_val.ptr_taint.always_uninit);
+                    },
+                    .arr_elem => |e| blk: {
+                        const base_val = try self.fromIpPtr(e.base, null, depth + 1, ptr_depth);
+                        const base_target = targetVal(base_val);
+                        const base_ty = Value.fromInterned(e.base).typeOf(self.zcu);
+                        if (self.isPtrToNonArray(base_ty)) {
+                            const is_single = slice_len == 1 or (ptr_ty.zigTypeTag(self.zcu) == .pointer and
+                                ptr_ty.ptrSize(self.zcu) == .one and
+                                ptr_ty.childType(self.zcu).zigTypeTag(self.zcu) == .array and
+                                ptr_ty.childType(self.zcu).arrayLen(self.zcu) == 1);
+                            if (slice_len == 0) break :blk .{};
+                            const elem_idx: ?u32 = if (is_single) 0 else null;
+                            if (isTrivialDefined(base_target) and !base_val.ptr_taint.always_uninit) break :blk .{};
+                            const target: AbsVal = .{
+                                .kind = if (base_target.kind != .defined) .partial_undef else .defined,
+                                .fields = try self.arena.dupe(FieldVal, &.{.{ .index = elem_idx, .val = base_target }}),
+                            };
+                            break :blk .{
+                                .kind = .defined,
+                                .ptr_taint = .{ .always_uninit = base_val.ptr_taint.always_uninit or base_target.kind == .undef },
+                                .deref = try allocVal(self.arena, target),
+                            };
+                        }
+                        const arr_elem_ty: ?Type = if (!isPoisonOrNone(base_ty) and base_ty.zigTypeTag(self.zcu) == .pointer) blk2: {
+                            const bt_child = base_ty.childType(self.zcu);
+                            break :blk2 if (bt_child.zigTypeTag(self.zcu) == .array) bt_child.childType(self.zcu) else bt_child;
+                        } else null;
+                        const view_len: ?u64 = blk2: {
+                            if (slice_len) |sl| break :blk2 sl;
+                            if (ptr_ty.zigTypeTag(self.zcu) == .pointer and ptr_ty.ptrSize(self.zcu) == .one) {
+                                const ptr_child = ptr_ty.childType(self.zcu);
+                                if (ptr_child.zigTypeTag(self.zcu) == .array and arr_elem_ty != null) {
+                                    if (ptr_child.toIntern() != arr_elem_ty.?.toIntern() and
+                                        ptr_child.childType(self.zcu).toIntern() == arr_elem_ty.?.toIntern())
+                                    {
+                                        break :blk2 ptr_child.arrayLen(self.zcu);
+                                    }
+                                }
                             }
-                            break :blk null;
-                        },
-                        .comptime_field => |v| v,
-                        else => null,
-                    };
-                    if (base_val) |bv| {
-                        if (ptr.byte_offset == 0 and isNonEmptyUninitBoundedArray(self.zcu, bv)) return true;
-                    }
-                    return false;
-                },
-                else => return false,
+                            break :blk2 null;
+                        };
+                        if (view_len) |vlen| {
+                            var slv = try self.sliceValRange(base_target, arr_elem_ty, e.index, vlen);
+                            if (base_val.ptr_taint.always_uninit) slv.ptr_taint.always_uninit = true;
+                            break :blk slv;
+                        }
+                        const proj = try projectVal(self.arena, base_target, std.math.cast(u32, e.index));
+                        if (ptr.byte_offset != 0 and arr_elem_ty != null) {
+                            var stepped = try self.stepValAtByteOffset(proj, arr_elem_ty.?, ptr_ty, ptr.byte_offset, slice_len, null);
+                            if (base_val.ptr_taint.always_uninit) stepped.ptr_taint.always_uninit = true;
+                            break :blk stepped;
+                        }
+                        break :blk self.makePtrToTarget(proj, arr_elem_ty, base_val.ptr_taint.always_uninit);
+                    },
+                    else => .{},
+                };
             },
-            else => return false,
-        }
+            else => .{},
+        };
     }
 
-    fn isRefAlwaysUninitPtr(self: *UninitChecker, ref: Air.Inst.Ref) Allocator.Error!bool {
+    fn getVal(self: *UninitChecker, ref: Air.Inst.Ref) Allocator.Error!AbsVal {
         if (ref.toInterned()) |ip_idx| {
-            return self.isIpPtrToUninitBuffer(ip_idx, 0);
+            return self.fromIpVal(ip_idx, 0, 0);
         }
-        const inst = ref.toIndex() orelse return false;
-        return self.always_uninit_ptrs.contains(inst);
+        if (ref.toIndex()) |inst| {
+            return self.inst_vals.get(inst) orelse .{};
+        }
+        return .{};
     }
 
-    fn isRefInvariantFieldPtr(self: *const UninitChecker, ref: Air.Inst.Ref) bool {
-        const inst = ref.toIndex() orelse return false;
-        return self.invariant_field_ptrs.contains(inst);
-    }
-
-    fn isRefOutSliceBufFieldPtr(self: *const UninitChecker, ref: Air.Inst.Ref) bool {
-        const inst = ref.toIndex() orelse return false;
-        return self.out_slice_buf_field_ptrs.contains(inst);
-    }
-
-    fn propagatePtrFlags(self: *UninitChecker, dst: Air.Inst.Index, src_ref: Air.Inst.Ref) Allocator.Error!void {
-        return self.propagatePtrFlagsOpts(dst, src_ref, true);
-    }
-
-    fn propagatePtrFlagsOpts(
-        self: *UninitChecker,
-        dst: Air.Inst.Index,
-        src_ref: Air.Inst.Ref,
-        include_out_slice_buf_field: bool,
-    ) Allocator.Error!void {
-        if (src_ref.toInterned()) |ip_idx| {
-            if (try self.isIpPtrToUninitBuffer(ip_idx, 0)) {
-                try self.always_uninit_ptrs.put(self.arena, dst, {});
-            }
-            return;
-        }
-        const src_inst = src_ref.toIndex() orelse return;
-        if (self.mal_bytes_ptrs.contains(src_inst)) {
-            try self.mal_bytes_ptrs.put(self.arena, dst, {});
-        }
-        if (self.always_uninit_ptrs.contains(src_inst)) {
-            try self.always_uninit_ptrs.put(self.arena, dst, {});
-        }
-        if (include_out_slice_buf_field and self.out_slice_buf_field_ptrs.contains(src_inst)) {
-            try self.out_slice_buf_field_ptrs.put(self.arena, dst, {});
-        }
-        if (self.invariant_field_ptrs.contains(src_inst)) {
-            try self.invariant_field_ptrs.put(self.arena, dst, {});
-        }
-        if (self.arg_untrusted_containers.contains(src_inst)) {
-            try self.arg_untrusted_containers.put(self.arena, dst, {});
+    fn setInstVal(self: *UninitChecker, inst: Air.Inst.Index, val: AbsVal) Allocator.Error!void {
+        if (isTrivialDefined(val)) {
+            _ = self.inst_vals.remove(inst);
+        } else {
+            try self.inst_vals.put(self.arena, inst, val);
         }
     }
 
-    fn getOrigins(self: *const UninitChecker, ref: Air.Inst.Ref) OriginList {
-        const inst = ref.toIndex() orelse return .{};
-        return self.ptr_origins.get(inst) orelse .{};
+    fn isPtrToNonArray(self: *const UninitChecker, ty: Type) bool {
+        if (ty.zigTypeTag(self.zcu) != .pointer) return false;
+        if (ty.ptrSize(self.zcu) != .one) return false;
+        return ty.childType(self.zcu).zigTypeTag(self.zcu) != .array;
     }
 
-    fn recordOrigin(self: *UninitChecker, inst: Air.Inst.Index, base_ref: Air.Inst.Ref, force_partial: bool, set_untracked_offset: bool) Allocator.Error!void {
-        const base_list = self.getOrigins(base_ref);
-        if (base_list.isEmpty()) return;
-        var buf: [MAX_ORIGINS]PtrOrigin = undefined;
-        const bases = base_list.slice(&buf);
-        var out: [MAX_ORIGINS]PtrOrigin = undefined;
-        for (bases, 0..) |bo, i| {
-            out[i] = .{
-                .alloc_idx = bo.alloc_idx,
-                .is_partial = bo.is_partial or force_partial,
-                .field_path = bo.field_path,
-                .has_untracked_offset = bo.has_untracked_offset or set_untracked_offset,
-            };
+    fn checkValueDefined(self: *UninitChecker, ref: Air.Inst.Ref, report_errors: bool) Zcu.SemaError!void {
+        if (!report_errors or !self.cur_is_zest) return;
+        const val = try self.getVal(ref);
+        if (val.kind == .defined) return;
+        const read_src = self.resolveLoc(self.currentLoc());
+        if (val.ptr_taint.mal_bytes or val.ptr_taint.always_uninit) {
+            return reportError(
+                self.zcu,
+                self.anal_unit,
+                read_src,
+                null,
+                "zest.uninit.read: read of uninitialized buffer on empty container",
+                .{},
+            );
         }
-        try self.ptr_origins.put(self.arena, inst, try OriginList.fromSlice(self.arena, out[0..bases.len]));
-    }
-
-    fn recordFieldOrigin(self: *UninitChecker, inst: Air.Inst.Index, base_ref: Air.Inst.Ref, field_idx: usize) Allocator.Error!void {
-        const base_list = self.getOrigins(base_ref);
-        if (base_list.isEmpty()) return;
-        var buf: [MAX_ORIGINS]PtrOrigin = undefined;
-        const bases = base_list.slice(&buf);
-        var out: [MAX_ORIGINS]PtrOrigin = undefined;
-        for (bases, 0..) |bo, i| {
-            const base_path = bo.effectiveFieldPath();
-            out[i] = .{
-                .alloc_idx = bo.alloc_idx,
-                .is_partial = true,
-                .field_path = base_path.appendField(field_idx),
-                .has_untracked_offset = false,
-            };
-        }
-        try self.ptr_origins.put(self.arena, inst, try OriginList.fromSlice(self.arena, out[0..bases.len]));
-    }
-
-    fn recordWildcardOrigin(self: *UninitChecker, inst: Air.Inst.Index, base_ref: Air.Inst.Ref) Allocator.Error!void {
-        const base_list = self.getOrigins(base_ref);
-        if (base_list.isEmpty()) return;
-        var buf: [MAX_ORIGINS]PtrOrigin = undefined;
-        const bases = base_list.slice(&buf);
-        var out: [MAX_ORIGINS]PtrOrigin = undefined;
-        for (bases, 0..) |bo, i| {
-            out[i] = .{
-                .alloc_idx = bo.alloc_idx,
-                .is_partial = true,
-                .field_path = bo.field_path.appendWildcard(),
-                .has_untracked_offset = false,
-            };
-        }
-        try self.ptr_origins.put(self.arena, inst, try OriginList.fromSlice(self.arena, out[0..bases.len]));
+        return reportError(
+            self.zcu,
+            self.anal_unit,
+            read_src,
+            null,
+            "zest.uninit.read: read of undefined value",
+            .{},
+        );
     }
 
     fn checkRead(self: *UninitChecker, state: *const StateVec, ptr_ref: Air.Inst.Ref, report_errors: bool) Zcu.SemaError!void {
         if (!report_errors) return;
-        if (self.cur_is_zest) {
-            if (ptr_ref.toIndex()) |p_inst| {
-                if (self.always_uninit_ptrs.contains(p_inst)) {
-                    return reportError(
-                        self.zcu,
-                        self.anal_unit,
-                        self.resolveLoc(self.currentLoc()),
-                        null,
-                        "zest.uninit.read: read of uninitialized buffer",
-                        .{},
-                    );
-                }
-            } else if (ptr_ref.toInterned()) |ip_idx| {
-                if (try self.isIpPtrToUninitBuffer(ip_idx, 0)) {
-                    return reportError(
-                        self.zcu,
-                        self.anal_unit,
-                        self.resolveLoc(self.currentLoc()),
-                        null,
-                        "zest.uninit.read: read of uninitialized buffer",
-                        .{},
-                    );
-                }
-            }
+        const ptr_val = try self.getVal(ptr_ref);
+        if (self.cur_is_zest and ptr_val.ptr_taint.always_uninit) {
+            return reportError(
+                self.zcu,
+                self.anal_unit,
+                self.resolveLoc(self.currentLoc()),
+                null,
+                "zest.uninit.read: read of uninitialized buffer",
+                .{},
+            );
         }
-        const origins = self.getOrigins(ptr_ref);
-        if (origins.isEmpty()) return;
+        if (ptr_val.origins.isEmpty()) return;
         var buf: [MAX_ORIGINS]PtrOrigin = undefined;
-        for (origins.slice(&buf)) |origin| {
+        for (ptr_val.origins.slice(&buf)) |origin| {
             if (origin.alloc_idx >= state.items.len) continue;
             const slot = state.items[origin.alloc_idx];
             if (!slot.is_zest) continue;
 
-            if (ptr_ref.toIndex()) |p_inst| {
-                if (self.mal_bytes_ptrs.contains(p_inst) and malOriginMatches(slot, origin)) {
-                    const read_src = self.resolveLoc(self.currentLoc());
-                    const note: ?Note = if (slot.undef_loc) |ul| .{
-                        .src_loc = self.resolveLoc(ul),
-                        .msg = "initialized with undefined buffer here",
-                    } else null;
-                    if (slot.var_name) |name| {
-                        return reportError(
-                            self.zcu,
-                            self.anal_unit,
-                            read_src,
-                            note,
-                            "zest.uninit.read: read of uninitialized field on empty '{s}'",
-                            .{name},
-                        );
-                    }
+            const eff_path = try origin.effectivePath(self.arena);
+            if (ptr_val.ptr_taint.mal_bytes and origin.mal_depths.len > 0 and
+                hasMalBytesAtDepths(slot.val, eff_path, origin.mal_depths, 0))
+            {
+                const read_src = self.resolveLoc(self.currentLoc());
+                const note: ?Note = if (slot.undef_loc) |ul| .{
+                    .src_loc = self.resolveLoc(ul),
+                    .msg = "initialized with undefined buffer here",
+                } else null;
+                if (slot.var_name) |name| {
                     return reportError(
                         self.zcu,
                         self.anal_unit,
                         read_src,
                         note,
-                        "zest.uninit.read: read of uninitialized buffer on empty container",
-                        .{},
+                        "zest.uninit.read: read of uninitialized field on empty '{s}'",
+                        .{name},
                     );
                 }
+                return reportError(
+                    self.zcu,
+                    self.anal_unit,
+                    read_src,
+                    note,
+                    "zest.uninit.read: read of uninitialized buffer on empty container",
+                    .{},
+                );
             }
 
             switch (slot.state) {
                 .init => {},
                 .uninit, .partial => {
-                    if (slot.state == .partial and origin.is_partial and slot.has_exact_field_undefs) {
-                        const eff_path = origin.effectiveFieldPath();
-                        var overlaps = false;
-                        for (slot.undef_paths) |up| {
-                            if (up.matchesPrefixWildcard(eff_path) or eff_path.matchesPrefixWildcard(up)) {
-                                overlaps = true;
-                                break;
-                            }
-                        }
-                        if (!overlaps) continue;
+                    if (slot.state == .partial and origin.is_partial and !hasUndefAtPath(slot.val, eff_path)) {
+                        continue;
                     }
                     const read_src = self.resolveLoc(self.currentLoc());
                     const note: ?Note = if (slot.undef_loc) |ul| .{
@@ -2287,16 +2009,8 @@ const UninitChecker = struct {
                     );
                 },
                 .maybe_init => {
-                    if (origin.is_partial and slot.has_exact_field_undefs) {
-                        const eff_path = origin.effectiveFieldPath();
-                        var overlaps = false;
-                        for (slot.undef_paths) |up| {
-                            if (up.matchesPrefixWildcard(eff_path) or eff_path.matchesPrefixWildcard(up)) {
-                                overlaps = true;
-                                break;
-                            }
-                        }
-                        if (!overlaps) continue;
+                    if (origin.is_partial and !hasUndefAtPath(slot.val, eff_path)) {
+                        continue;
                     }
                     const read_src = self.resolveLoc(self.currentLoc());
                     const note: ?Note = if (slot.undef_loc) |ul| .{
@@ -2326,226 +2040,57 @@ const UninitChecker = struct {
         }
     }
 
-    fn applyWrite(
-        self: *UninitChecker,
-        state: *StateVec,
-        ptr_ref: Air.Inst.Ref,
-        undef_kind: UndefKind,
-        rhs_undef_paths: []const MalFieldPath,
-        ptr_targets: OriginList,
-        rhs_is_mal_bytes: bool,
-        rhs_is_always_uninit: bool,
-        rhs_is_invariant_field: bool,
-        rhs_is_out_slice_buf_field: bool,
-    ) Allocator.Error!void {
-        const origin_list = self.getOrigins(ptr_ref);
-        if (origin_list.isEmpty()) return;
-        var buf: [MAX_ORIGINS]PtrOrigin = undefined;
-        const origins = origin_list.slice(&buf);
-        const multi_origin = origins.len > 1;
-        for (origins) |origin| {
-            if (origin.alloc_idx >= state.items.len) continue;
-            const slot = &state.items[origin.alloc_idx];
-            if (origin.is_partial) {
-                const eff_path = origin.effectiveFieldPath();
-                const is_exact = !origin.has_untracked_offset and !origin.field_path.hasWildcard();
-                switch (undef_kind) {
-                    .defined => {
-                        if (slot.state == .uninit) {
-                            slot.state = .partial;
-                            slot.has_exact_field_undefs = false;
-                            slot.undef_paths = &.{};
-                        } else if ((slot.state == .partial or slot.state == .maybe_init) and
-                            slot.has_exact_field_undefs and is_exact)
-                        {
-                            var kept: std.ArrayList(MalFieldPath) = .empty;
-                            for (slot.undef_paths) |up| {
-                                if (eff_path.hasExactPrefix(up)) continue;
-                                try kept.append(self.arena, up);
-                            }
-                            slot.undef_paths = kept.items;
-                            if (kept.items.len == 0) {
-                                slot.state = .init;
-                                slot.has_exact_field_undefs = false;
-                                slot.undef_loc = null;
-                            }
-                        }
-                    },
-                    .partial_undef, .full_undef => {
-                        const was_exact_or_init = (slot.state == .init) or slot.has_exact_field_undefs;
-                        if (slot.state != .uninit) {
-                            slot.state = .partial;
-                        }
-                        slot.undef_loc = self.currentLoc();
-                        if (was_exact_or_init) {
-                            slot.has_exact_field_undefs = true;
-                            var next_paths: std.ArrayList(MalFieldPath) = .empty;
-                            for (slot.undef_paths) |up| {
-                                if (is_exact and eff_path.hasExactPrefix(up)) continue;
-                                try next_paths.append(self.arena, up);
-                            }
-                            if (undef_kind == .full_undef or rhs_undef_paths.len == 0) {
-                                try next_paths.append(self.arena, eff_path);
-                            } else {
-                                for (rhs_undef_paths) |sub| {
-                                    try next_paths.append(self.arena, eff_path.concat(sub));
-                                }
-                            }
-                            slot.undef_paths = next_paths.items;
-                        } else {
-                            slot.has_exact_field_undefs = false;
-                            slot.undef_paths = &.{};
-                        }
-                    },
-                }
-                continue;
-            }
-            if (multi_origin) {
-                switch (undef_kind) {
-                    .defined => {
-                        if (slot.state == .uninit) {
-                            slot.state = .maybe_init;
-                            slot.has_exact_field_undefs = false;
-                            slot.undef_paths = &.{};
-                        }
-                        slot.ptr_targets = try OriginList.join(self.arena, slot.ptr_targets, ptr_targets);
-                        slot.ptr_target_is_mal_bytes = slot.ptr_target_is_mal_bytes or rhs_is_mal_bytes;
-                        slot.ptr_target_is_always_uninit = slot.ptr_target_is_always_uninit or rhs_is_always_uninit;
-                        slot.ptr_target_is_invariant_field = slot.ptr_target_is_invariant_field or rhs_is_invariant_field;
-                        slot.ptr_target_is_out_slice_buf_field = slot.ptr_target_is_out_slice_buf_field or rhs_is_out_slice_buf_field;
-                    },
-                    .partial_undef, .full_undef => {
-                        if (slot.state != .uninit) slot.state = .partial;
-                        slot.has_exact_field_undefs = false;
-                        slot.undef_paths = &.{};
-                        slot.undef_loc = self.currentLoc();
-                        slot.ptr_targets = try OriginList.join(self.arena, slot.ptr_targets, ptr_targets);
-                        slot.ptr_target_is_mal_bytes = slot.ptr_target_is_mal_bytes or rhs_is_mal_bytes;
-                        slot.ptr_target_is_always_uninit = slot.ptr_target_is_always_uninit or rhs_is_always_uninit;
-                        slot.ptr_target_is_invariant_field = slot.ptr_target_is_invariant_field or rhs_is_invariant_field;
-                        slot.ptr_target_is_out_slice_buf_field = slot.ptr_target_is_out_slice_buf_field or rhs_is_out_slice_buf_field;
-                    },
-                }
-                continue;
-            }
-            switch (undef_kind) {
-                .defined => {
-                    slot.state = .init;
-                    slot.undef_loc = null;
-                    slot.undef_paths = &.{};
-                    slot.has_exact_field_undefs = false;
-                    slot.ptr_targets = ptr_targets;
-                    slot.ptr_target_is_mal_bytes = rhs_is_mal_bytes;
-                    slot.ptr_target_is_always_uninit = rhs_is_always_uninit;
-                    slot.ptr_target_is_invariant_field = rhs_is_invariant_field;
-                    slot.ptr_target_is_out_slice_buf_field = rhs_is_out_slice_buf_field;
-                },
-                .partial_undef => {
-                    slot.state = .partial;
-                    slot.undef_loc = self.currentLoc();
-                    slot.has_exact_field_undefs = rhs_undef_paths.len > 0;
-                    slot.undef_paths = if (rhs_undef_paths.len > 0) rhs_undef_paths else &.{};
-                    slot.ptr_targets = ptr_targets;
-                    slot.ptr_target_is_mal_bytes = rhs_is_mal_bytes;
-                    slot.ptr_target_is_always_uninit = rhs_is_always_uninit;
-                    slot.ptr_target_is_invariant_field = rhs_is_invariant_field;
-                    slot.ptr_target_is_out_slice_buf_field = rhs_is_out_slice_buf_field;
-                },
-                .full_undef => {
-                    slot.state = .uninit;
-                    slot.undef_loc = self.currentLoc();
-                    slot.undef_paths = &.{};
-                    slot.has_exact_field_undefs = false;
-                    slot.ptr_targets = .{};
-                    slot.ptr_target_is_mal_bytes = false;
-                    slot.ptr_target_is_always_uninit = false;
-                    slot.ptr_target_is_invariant_field = false;
-                    slot.ptr_target_is_out_slice_buf_field = false;
-                },
-            }
-        }
-    }
+    const MemcpySrc = struct {
+        array_val: AbsVal,
+        elem_val: AbsVal,
+    };
 
-    fn clearMalPathsUnder(self: *UninitChecker, state: *StateVec, alloc_idx: u32, prefix: MalFieldPath) Allocator.Error!void {
-        if (alloc_idx >= state.items.len or prefix.hasWildcard()) return;
-        const cur = state.items[alloc_idx].mal_undef_paths;
-        if (cur.len == 0) return;
-        var kept: std.ArrayList(MalFieldPath) = .empty;
-        for (cur) |mp| {
-            if (prefix.hasExactPrefix(mp) or mp.hasExactPrefix(prefix)) continue;
-            try kept.append(self.arena, mp);
-        }
-        state.items[alloc_idx].mal_undef_paths = kept.items;
-    }
+    fn resolveMemcpySrc(self: *UninitChecker, state: *const StateVec, ref: Air.Inst.Ref) Allocator.Error!MemcpySrc {
+        const ref_val = try self.getVal(ref);
+        var array_val: AbsVal = .{};
+        var elem_val: AbsVal = .{};
 
-    fn setMalPathsAtOrigin(
-        self: *UninitChecker,
-        state: *StateVec,
-        origin: PtrOrigin,
-        new_sub_paths: []const MalFieldPath,
-    ) Allocator.Error!void {
-        if (origin.has_untracked_offset or origin.field_path.hasWildcard() or origin.alloc_idx >= state.items.len) return;
-        const cur = state.items[origin.alloc_idx].mal_undef_paths;
-        var out: std.ArrayList(MalFieldPath) = .empty;
-        for (cur) |mp| {
-            if (origin.field_path.hasExactPrefix(mp)) continue;
-            try out.append(self.arena, mp);
+        if (ref_val.origins.isEmpty()) {
+            array_val = targetVal(ref_val);
+            array_val.origins = .{};
+            array_val.ptr_taint = .{};
+            array_val.deref = null;
+            elem_val = try projectVal(self.arena, array_val, null);
+            return .{ .array_val = array_val, .elem_val = elem_val };
         }
-        for (new_sub_paths) |sub| {
-            const full = origin.field_path.concat(sub);
-            var dup = false;
-            for (out.items) |ep| {
-                if (ep.eql(full)) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (!dup) try out.append(self.arena, full);
-        }
-        state.items[origin.alloc_idx].mal_undef_paths = out.items;
-        if (new_sub_paths.len > 0) {
-            state.items[origin.alloc_idx].undef_loc = self.currentLoc();
-        }
-    }
 
-    fn mergeMalPathsAtWildcardOrigin(
-        self: *UninitChecker,
-        state: *StateVec,
-        origin: PtrOrigin,
-        new_sub_paths: []const MalFieldPath,
-    ) Allocator.Error!void {
-        if (origin.alloc_idx >= state.items.len or new_sub_paths.len == 0) return;
-        const base = origin.effectiveFieldPath();
-        const cur = state.items[origin.alloc_idx].mal_undef_paths;
-        var out: std.ArrayList(MalFieldPath) = .empty;
-        try out.appendSlice(self.arena, cur);
-        for (new_sub_paths) |sub| {
-            const full = base.concat(sub);
-            var dup = false;
-            for (out.items) |ep| {
-                if (ep.eql(full)) {
-                    dup = true;
-                    break;
-                }
+        var obuf: [MAX_ORIGINS]PtrOrigin = undefined;
+        for (ref_val.origins.slice(&obuf)) |so| {
+            if (so.alloc_idx >= state.items.len) continue;
+            const slot = state.items[so.alloc_idx];
+            if (so.is_elem_view) {
+                const ev = try projectPath(self.arena, slot.val, so.path);
+                elem_val = try joinVal(self.arena, elem_val, ev);
+                const av: AbsVal = if (isTrivialDefined(ev)) .{} else .{
+                    .kind = ev.kind,
+                    .fields = try self.arena.dupe(FieldVal, &.{.{ .index = null, .val = ev }}),
+                };
+                array_val = try joinVal(self.arena, array_val, av);
+            } else {
+                const base = try projectPath(self.arena, slot.val, so.path);
+                const av = if (so.has_untracked_offset) blk: {
+                    const ev = try projectVal(self.arena, base, null);
+                    break :blk if (isTrivialDefined(ev)) AbsVal{} else AbsVal{
+                        .kind = ev.kind,
+                        .fields = try self.arena.dupe(FieldVal, &.{.{ .index = null, .val = ev }}),
+                    };
+                } else base;
+                array_val = try joinVal(self.arena, array_val, av);
+                elem_val = try joinVal(self.arena, elem_val, try projectVal(self.arena, av, null));
             }
-            if (!dup) try out.append(self.arena, full);
         }
-        state.items[origin.alloc_idx].mal_undef_paths = out.items;
-        state.items[origin.alloc_idx].undef_loc = self.currentLoc();
+        return .{ .array_val = array_val, .elem_val = elem_val };
     }
 
     const SavedBlockJoin = struct {
         inst: Air.Inst.Index,
         state: ?StateVec,
-        res_origins: OriginList,
-        res_mal_paths: []const MalFieldPath,
-        res_agg_ptr_targets: []const AggPtrTarget,
-        res_mal_bytes_ptr: bool,
-        res_always_uninit_ptr: bool,
-        res_invariant_field_ptr: bool,
-        res_out_slice_buf_field_ptr: bool,
-        res_undef: UndefKind,
-        res_undef_paths: []const MalFieldPath,
+        res_val: AbsVal,
     };
 
     fn saveBlockJoins(self: *UninitChecker) Allocator.Error![]SavedBlockJoin {
@@ -2556,15 +2101,7 @@ const UninitChecker = struct {
             try list.append(self.arena, .{
                 .inst = inst,
                 .state = if (entry.value_ptr.*) |*sv| try self.cloneState(sv) else null,
-                .res_origins = self.block_result_origins.get(inst) orelse .{},
-                .res_mal_paths = self.block_result_mal_paths.get(inst) orelse &.{},
-                .res_agg_ptr_targets = self.block_result_agg_ptr_targets.get(inst) orelse &.{},
-                .res_mal_bytes_ptr = self.block_result_mal_bytes_ptr.get(inst) orelse false,
-                .res_always_uninit_ptr = self.block_result_always_uninit_ptr.get(inst) orelse false,
-                .res_invariant_field_ptr = self.block_result_invariant_field_ptr.get(inst) orelse false,
-                .res_out_slice_buf_field_ptr = self.block_result_out_slice_buf_field_ptr.get(inst) orelse false,
-                .res_undef = self.block_result_undef.get(inst) orelse .defined,
-                .res_undef_paths = self.block_result_undef_paths.get(inst) orelse &.{},
+                .res_val = self.block_result_vals.get(inst) orelse .{},
             });
         }
         return list.items;
@@ -2577,25 +2114,25 @@ const UninitChecker = struct {
             else
                 null;
             self.block_joins.putAssumeCapacity(sj.inst, val);
-            try self.block_result_origins.put(self.arena, sj.inst, sj.res_origins);
-            try self.block_result_mal_paths.put(self.arena, sj.inst, sj.res_mal_paths);
-            try self.block_result_agg_ptr_targets.put(self.arena, sj.inst, sj.res_agg_ptr_targets);
-            try self.block_result_mal_bytes_ptr.put(self.arena, sj.inst, sj.res_mal_bytes_ptr);
-            try self.block_result_always_uninit_ptr.put(self.arena, sj.inst, sj.res_always_uninit_ptr);
-            try self.block_result_invariant_field_ptr.put(self.arena, sj.inst, sj.res_invariant_field_ptr);
-            try self.block_result_out_slice_buf_field_ptr.put(self.arena, sj.inst, sj.res_out_slice_buf_field_ptr);
-            try self.block_result_undef.put(self.arena, sj.inst, sj.res_undef);
-            try self.block_result_undef_paths.put(self.arena, sj.inst, sj.res_undef_paths);
+            try self.block_result_vals.put(self.arena, sj.inst, sj.res_val);
         }
     }
 
-    fn widenChanged(header: *StateVec, repeat: *const StateVec) void {
+    fn widenChanged(arena: Allocator, header: *StateVec, repeat: *const StateVec) Allocator.Error!void {
         const n = @min(header.items.len, repeat.items.len);
         for (header.items[0..n], repeat.items[0..n]) |*h, r| {
-            if (h.state != r.state) {
-                h.state = .maybe_init;
-                h.has_exact_field_undefs = false;
-                h.undef_paths = &.{};
+            if (h.state != r.state or !valEql(h.val, r.val)) {
+                if (h.state != r.state) {
+                    h.state = .maybe_init;
+                    h.val.kind = .undef;
+                    h.val.fields = &.{};
+                } else {
+                    h.val = try joinVal(arena, h.val, r.val);
+                    if (h.val.kind != .defined) {
+                        h.val.kind = .undef;
+                        h.val.fields = &.{};
+                    }
+                }
                 if (h.undef_loc == null) h.undef_loc = r.undef_loc;
             }
         }
@@ -2613,7 +2150,7 @@ const UninitChecker = struct {
         const saved_dbg = self.cur_dbg;
 
         var iter: usize = 0;
-        const max_iters: usize = 6;
+        const max_iters: usize = 32;
         while (iter < max_iters) : (iter += 1) {
             try self.restoreBlockJoins(saved_joins, true);
             self.cur_dbg = saved_dbg;
@@ -2626,7 +2163,7 @@ const UninitChecker = struct {
             if (repeat_opt) |repeat_state| {
                 if (!try joinInto(self.arena, &header_state, &repeat_state)) break;
                 if (iter + 1 == max_iters) {
-                    widenChanged(&header_state, &repeat_state);
+                    try widenChanged(self.arena, &header_state, &repeat_state);
                 }
             } else {
                 break;
@@ -2641,99 +2178,51 @@ const UninitChecker = struct {
         _ = self.loop_repeats.fetchRemove(loop_inst);
     }
 
-    fn propagateAggPtrTargetsThroughPrefix(
-        self: *UninitChecker,
-        dst: Air.Inst.Index,
-        src_inst: Air.Inst.Index,
-        prefix: MalFieldPath,
-    ) Allocator.Error!void {
-        const pts = self.agg_ptr_targets.get(src_inst) orelse return;
-        var rem_pts: std.ArrayList(AggPtrTarget) = .empty;
-        var merged_targets: OriginList = self.ptr_origins.get(dst) orelse .{};
-        for (pts) |pt| {
-            if (pt.field_path.stripPrefixWildcard(prefix)) |sub| {
-                if (sub.len == 0) {
-                    merged_targets = try OriginList.join(self.arena, merged_targets, pt.targets);
-                    if (pt.is_mal_bytes) try self.mal_bytes_ptrs.put(self.arena, dst, {});
-                    if (pt.is_always_uninit) try self.always_uninit_ptrs.put(self.arena, dst, {});
-                    if (pt.is_invariant_field) try self.invariant_field_ptrs.put(self.arena, dst, {});
-                    if (pt.is_out_slice_buf_field) try self.out_slice_buf_field_ptrs.put(self.arena, dst, {});
-                } else {
-                    try rem_pts.append(self.arena, .{
-                        .field_path = sub,
-                        .targets = pt.targets,
-                        .is_mal_bytes = pt.is_mal_bytes,
-                        .is_always_uninit = pt.is_always_uninit,
-                        .is_invariant_field = pt.is_invariant_field,
-                        .is_out_slice_buf_field = pt.is_out_slice_buf_field,
-                    });
-                }
-            }
-        }
-        if (!merged_targets.isEmpty()) {
-            try self.ptr_origins.put(self.arena, dst, merged_targets);
-        }
-        if (rem_pts.items.len > 0) {
-            try self.agg_ptr_targets.put(self.arena, dst, rem_pts.items);
-        }
-    }
-
-    fn initBlockResultMaps(self: *UninitChecker, inst: Air.Inst.Index) Allocator.Error!void {
+    fn initBlockResult(self: *UninitChecker, inst: Air.Inst.Index) Allocator.Error!void {
         try self.block_joins.put(self.arena, inst, null);
-        try self.block_result_origins.put(self.arena, inst, .{});
-        try self.block_result_mal_paths.put(self.arena, inst, &.{});
-        try self.block_result_agg_ptr_targets.put(self.arena, inst, &.{});
-        try self.block_result_mal_bytes_ptr.put(self.arena, inst, false);
-        try self.block_result_always_uninit_ptr.put(self.arena, inst, false);
-        try self.block_result_invariant_field_ptr.put(self.arena, inst, false);
-        try self.block_result_out_slice_buf_field_ptr.put(self.arena, inst, false);
-        try self.block_result_undef.put(self.arena, inst, .defined);
-        try self.block_result_undef_paths.put(self.arena, inst, &.{});
+        try self.block_result_vals.put(self.arena, inst, .{});
     }
 
-    fn applyBlockResultMaps(self: *UninitChecker, inst: Air.Inst.Index, state: *StateVec) Allocator.Error!bool {
-        const res_origins = self.block_result_origins.fetchRemove(inst).?.value;
-        const res_mal = self.block_result_mal_paths.fetchRemove(inst).?.value;
-        const res_pts = self.block_result_agg_ptr_targets.fetchRemove(inst).?.value;
-        const res_mal_ptr = self.block_result_mal_bytes_ptr.fetchRemove(inst).?.value;
-        const res_always_uninit_ptr = self.block_result_always_uninit_ptr.fetchRemove(inst).?.value;
-        const res_invariant_field_ptr = self.block_result_invariant_field_ptr.fetchRemove(inst).?.value;
-        const res_out_slice_buf_field_ptr = self.block_result_out_slice_buf_field_ptr.fetchRemove(inst).?.value;
-        const res_undef = self.block_result_undef.fetchRemove(inst).?.value;
-        const res_undef_paths = self.block_result_undef_paths.fetchRemove(inst).?.value;
+    fn applyBlockResult(self: *UninitChecker, inst: Air.Inst.Index, state: *StateVec) Allocator.Error!bool {
+        const res_val = self.block_result_vals.fetchRemove(inst).?.value;
         const join_opt = self.block_joins.fetchRemove(inst).?.value;
         if (join_opt) |join_state| {
             state.* = join_state;
-            if (!res_origins.isEmpty()) {
-                try self.ptr_origins.put(self.arena, inst, res_origins);
-            }
-            if (res_mal.len > 0) {
-                try self.mal_empty_aggs.put(self.arena, inst, res_mal);
-            }
-            if (res_pts.len > 0) {
-                try self.agg_ptr_targets.put(self.arena, inst, res_pts);
-            }
-            if (res_mal_ptr) {
-                try self.mal_bytes_ptrs.put(self.arena, inst, {});
-            }
-            if (res_always_uninit_ptr) {
-                try self.always_uninit_ptrs.put(self.arena, inst, {});
-            }
-            if (res_invariant_field_ptr) {
-                try self.invariant_field_ptrs.put(self.arena, inst, {});
-            }
-            if (res_out_slice_buf_field_ptr) {
-                try self.out_slice_buf_field_ptrs.put(self.arena, inst, {});
-            }
-            if (res_undef != .defined) {
-                try self.undef_values.put(self.arena, inst, res_undef);
-            }
-            if (res_undef_paths.len > 0) {
-                try self.undef_field_paths.put(self.arena, inst, res_undef_paths);
-            }
+            try self.setInstVal(inst, res_val);
             return true;
         }
         return false;
+    }
+
+    fn derivePtrVal(
+        self: *UninitChecker,
+        base_val: AbsVal,
+        force_partial: bool,
+        set_untracked_offset: bool,
+        preserve_deref: bool,
+    ) Allocator.Error!AbsVal {
+        var res = base_val;
+        res.kind = .defined;
+        res.fields = &.{};
+        res.mal_bytes_undef = false;
+        if (!preserve_deref) res.deref = null;
+        if (!base_val.origins.isEmpty()) {
+            var buf: [MAX_ORIGINS]PtrOrigin = undefined;
+            const bases = base_val.origins.slice(&buf);
+            var out: [MAX_ORIGINS]PtrOrigin = undefined;
+            for (bases, 0..) |bo, i| {
+                out[i] = .{
+                    .alloc_idx = bo.alloc_idx,
+                    .is_partial = bo.is_partial or force_partial,
+                    .path = bo.path,
+                    .has_untracked_offset = bo.has_untracked_offset or set_untracked_offset,
+                    .is_elem_view = bo.is_elem_view,
+                    .mal_depths = bo.mal_depths,
+                };
+            }
+            res.origins = try OriginList.fromSlice(self.arena, out[0..bases.len]);
+        }
+        return res;
     }
 
     fn handleStructFieldPtr(
@@ -2742,61 +2231,95 @@ const UninitChecker = struct {
         base_ref: Air.Inst.Ref,
         field_idx: usize,
     ) Allocator.Error!void {
-        try self.recordFieldOrigin(inst, base_ref, field_idx);
-        try self.propagatePtrFlags(inst, base_ref);
+        const base_val = try self.getVal(base_ref);
+        var res: AbsVal = .{
+            .ptr_taint = base_val.ptr_taint,
+            .is_untrusted_container = base_val.is_untrusted_container,
+        };
         const ip = &self.zcu.intern_pool;
         const base_ty = self.air.typeOf(base_ref, ip);
-        if (isPoisonOrNone(base_ty) or base_ty.zigTypeTag(self.zcu) != .pointer) return;
-        const agg_ty = base_ty.childType(self.zcu);
-        if (agg_ty.zigTypeTag(self.zcu) == .@"union") {
-            const rem = try self.stripMalPathsAtElem(try self.getPtrMalEmptyPaths(base_ref), field_idx);
-            if (rem.len > 0) try self.mal_empty_aggs.put(self.arena, inst, rem);
-            return;
+
+        var agg_ty_opt: ?Type = null;
+        var is_header_field = false;
+        if (!isPoisonOrNone(base_ty) and base_ty.zigTypeTag(self.zcu) == .pointer) {
+            const agg_ty = base_ty.childType(self.zcu);
+            agg_ty_opt = agg_ty;
+            if (!isPoisonOrNone(agg_ty) and agg_ty.zigTypeTag(self.zcu) == .@"struct" and !agg_ty.isTuple(self.zcu)) {
+                if (isInvariantContainerField(self.zcu, agg_ty, field_idx)) {
+                    res.ptr_taint.invariant_field = true;
+                }
+                is_header_field = isMultiArrayListEmptyFieldHeader(self.zcu, agg_ty, field_idx, agg_ty.structFieldCount(self.zcu));
+            }
         }
-        if (isPoisonOrNone(agg_ty) or agg_ty.zigTypeTag(self.zcu) != .@"struct" or agg_ty.isTuple(self.zcu)) return;
-        if (isInvariantContainerField(self.zcu, agg_ty, field_idx)) {
-            try self.invariant_field_ptrs.put(self.arena, inst, {});
+
+        if (!base_val.origins.isEmpty()) {
+            var buf: [MAX_ORIGINS]PtrOrigin = undefined;
+            const bases = base_val.origins.slice(&buf);
+            var out: [MAX_ORIGINS]PtrOrigin = undefined;
+            for (bases, 0..) |bo, i| {
+                const bp = try bo.effectivePath(self.arena);
+                out[i] = .{
+                    .alloc_idx = bo.alloc_idx,
+                    .is_partial = true,
+                    .path = try appendPathElem(self.arena, bp, @intCast(field_idx)),
+                    .mal_depths = if (is_header_field)
+                        try appendDepth(self.arena, bo.mal_depths, @intCast(bp.len))
+                    else
+                        bo.mal_depths,
+                };
+            }
+            res.origins = try OriginList.fromSlice(self.arena, out[0..bases.len]);
+            if (is_header_field) res.ptr_taint.mal_bytes = true;
         }
-        if (isMultiArrayListEmptyFieldHeader(self.zcu, agg_ty, field_idx, agg_ty.structFieldCount(self.zcu))) {
-            if (base_ref.toInterned()) |ip_idx| {
-                var sub_out: std.ArrayList(MalFieldPath) = .empty;
-                try self.collectIpPtrMalEmptyPaths(ip_idx, null, &sub_out, 0);
-                for (sub_out.items) |mp| {
-                    if (mp.len == 0) {
-                        try self.always_uninit_ptrs.put(self.arena, inst, {});
-                        break;
+
+        if (agg_ty_opt) |agg_ty| {
+            const base_target = targetVal(base_val);
+            if (is_header_field) {
+                if (base_val.origins.isEmpty() and (base_target.mal_bytes_undef or base_val.is_untrusted_container)) {
+                    res.ptr_taint.always_uninit = true;
+                }
+            } else {
+                var proj = try projectVal(self.arena, base_target, @intCast(field_idx));
+                var field_ty_opt: ?Type = null;
+                if (!isPoisonOrNone(agg_ty)) {
+                    const tag = agg_ty.zigTypeTag(self.zcu);
+                    if (tag == .@"struct" or tag == .@"union") {
+                        const fc = if (tag == .@"struct")
+                            agg_ty.structFieldCount(self.zcu)
+                        else if (self.zcu.typeToUnion(agg_ty)) |un_obj|
+                            un_obj.field_types.len
+                        else
+                            0;
+                        if (field_idx < fc) field_ty_opt = agg_ty.fieldType(field_idx, self.zcu);
                     }
                 }
-            } else if (!self.getOrigins(base_ref).isEmpty()) {
-                try self.mal_bytes_ptrs.put(self.arena, inst, {});
-            } else if (base_ref.toIndex()) |bi| {
-                var has_empty_mal = false;
-                if (self.mal_empty_aggs.get(bi)) |mps| {
-                    for (mps) |mp| {
-                        if (mp.len == 0) {
-                            has_empty_mal = true;
-                            break;
+                if (base_val.is_untrusted_container) {
+                    if (isOutSliceStructType(self.zcu, agg_ty) and field_idx < agg_ty.structFieldCount(self.zcu)) {
+                        if (agg_ty.structFieldName(field_idx, self.zcu).unwrap()) |name_nts| {
+                            if (std.mem.eql(u8, name_nts.toSlice(ip), "buf") and base_val.origins.isEmpty()) {
+                                proj.ptr_taint.always_uninit = true;
+                            }
+                        }
+                    } else if (field_ty_opt) |fty| {
+                        if (typeMayContainUntrustedZestContainer(self.zcu, fty, 0)) {
+                            proj.is_untrusted_container = true;
                         }
                     }
                 }
-                if (has_empty_mal or self.arg_untrusted_containers.contains(bi)) {
-                    try self.always_uninit_ptrs.put(self.arena, inst, {});
+                const is_nonempty_ba = if (field_ty_opt) |fty|
+                    (!isPoisonOrNone(fty) and isBoundedArrayStructType(self.zcu, fty) and
+                        proj.kind != .defined and !proj.mal_bytes_undef)
+                else
+                    false;
+                if (base_val.origins.isEmpty() and (proj.kind == .undef or is_nonempty_ba)) {
+                    res.ptr_taint.always_uninit = true;
                 }
-            }
-        } else {
-            const rem = try self.stripMalPathsAtElem(try self.getPtrMalEmptyPaths(base_ref), field_idx);
-            if (rem.len > 0) try self.mal_empty_aggs.put(self.arena, inst, rem);
-            if (isOutSliceStructType(self.zcu, agg_ty) and field_idx < agg_ty.structFieldCount(self.zcu)) {
-                const fname = (agg_ty.structFieldName(field_idx, self.zcu).unwrap() orelse return).toSlice(ip);
-                if (std.mem.eql(u8, fname, "buf")) {
-                    if (base_ref.toIndex()) |bi| {
-                        if (self.getOrigins(base_ref).isEmpty() and self.arg_untrusted_containers.contains(bi)) {
-                            try self.out_slice_buf_field_ptrs.put(self.arena, inst, {});
-                        }
-                    }
+                if (!isTrivialDefined(proj)) {
+                    res.deref = try allocVal(self.arena, proj);
                 }
             }
         }
+        try self.setInstVal(inst, res);
     }
 
     fn analyzeBody(
@@ -2822,10 +2345,9 @@ const UninitChecker = struct {
                     };
                 },
                 .dbg_var_ptr => {
-                    const ptr_ref = data.pl_op.operand;
-                    const origins = self.getOrigins(ptr_ref);
-                    if (origins.count() == 1) {
-                        const origin = origins.first.?;
+                    const ptr_val = try self.getVal(data.pl_op.operand);
+                    if (ptr_val.origins.count() == 1) {
+                        const origin = ptr_val.origins.first.?;
                         if (!origin.is_partial and origin.alloc_idx < state.items.len) {
                             const nts: Air.NullTerminatedString = @enumFromInt(data.pl_op.payload);
                             state.items[origin.alloc_idx].var_name = nts.toSlice(air.*);
@@ -2840,15 +2362,74 @@ const UninitChecker = struct {
                         .var_name = state.items[idx].var_name,
                         .undef_loc = null,
                     };
-                    try self.ptr_origins.put(self.arena, inst, OriginList.single(.{
+                    try self.setInstVal(inst, .{ .origins = OriginList.single(.{
                         .alloc_idx = idx,
                         .is_partial = false,
-                    }));
+                    }) });
                 },
 
-                // Pointer derivations
-                .bit_cast,
-                .ptr_cast,
+                // Pointer derivations and wrapper passthroughs
+                .bit_cast => {
+                    var res = try self.getVal(data.ty_op.operand);
+                    if (res.kind != .defined) {
+                        res.kind = .undef;
+                        res.fields = &.{};
+                    }
+                    res.deref = null;
+                    try self.setInstVal(inst, res);
+                },
+                .ptr_cast => {
+                    const op_val = try self.getVal(data.ty_op.operand);
+                    const op_ty = air.typeOf(data.ty_op.operand, ip);
+                    const dst_ty = air.typeOfIndex(inst, ip);
+                    var res = op_val;
+                    if (!isPoisonOrNone(op_ty) and !isPoisonOrNone(dst_ty) and
+                        op_ty.zigTypeTag(self.zcu) == .pointer and dst_ty.zigTypeTag(self.zcu) == .pointer)
+                    {
+                        const op_size = op_ty.ptrSize(self.zcu);
+                        const dst_size = dst_ty.ptrSize(self.zcu);
+                        const src_arr = op_size == .one and op_ty.childType(self.zcu).zigTypeTag(self.zcu) == .array;
+                        const dst_arr = dst_size == .one and dst_ty.childType(self.zcu).zigTypeTag(self.zcu) == .array;
+                        if (self.isPtrToNonArray(op_ty) and (dst_arr or dst_size == .many or dst_size == .c)) {
+                            res = try self.derivePtrVal(op_val, true, true, false);
+                            if (!res.origins.isEmpty()) {
+                                var obuf: [MAX_ORIGINS]PtrOrigin = undefined;
+                                const origins = res.origins.slice(&obuf);
+                                var out: [MAX_ORIGINS]PtrOrigin = undefined;
+                                for (origins, 0..) |o, i| {
+                                    out[i] = o;
+                                    out[i].is_elem_view = true;
+                                }
+                                res.origins = try OriginList.fromSlice(self.arena, out[0..origins.len]);
+                            } else {
+                                const elem_v = targetVal(op_val);
+                                if (!isTrivialDefined(elem_v)) {
+                                    res.deref = try allocVal(self.arena, .{
+                                        .fields = try self.arena.dupe(FieldVal, &.{.{ .index = null, .val = elem_v }}),
+                                    });
+                                }
+                            }
+                        } else if (src_arr and (dst_size == .many or dst_size == .c or
+                            (dst_arr and dst_ty.childType(self.zcu).arrayLen(self.zcu) < op_ty.childType(self.zcu).arrayLen(self.zcu))))
+                        {
+                            res = try self.derivePtrVal(op_val, true, true, false);
+                            if (op_val.origins.isEmpty()) {
+                                const tv = targetVal(op_val);
+                                if (dst_arr) {
+                                    const d_arr_ty = dst_ty.childType(self.zcu);
+                                    const sr = try self.sliceValRange(tv, d_arr_ty.childType(self.zcu), 0, d_arr_ty.arrayLen(self.zcu));
+                                    res.deref = sr.deref;
+                                    if (sr.ptr_taint.always_uninit) res.ptr_taint.always_uninit = true;
+                                } else if (!isTrivialDefined(tv)) {
+                                    res.deref = try allocVal(self.arena, tv);
+                                }
+                            }
+                        } else if (src_arr and self.isPtrToNonArray(dst_ty)) {
+                            res = try self.derivePtrVal(op_val, true, true, true);
+                        }
+                    }
+                    try self.setInstVal(inst, res);
+                },
                 .addrspace_cast,
                 .array_to_slice,
                 .wrap_optional,
@@ -2856,48 +2437,23 @@ const UninitChecker = struct {
                 .unwrap_errunion_payload,
                 .wrap_errunion_payload,
                 => {
-                    try self.recordOrigin(inst, data.ty_op.operand, false, false);
-                    try self.propagatePtrFlags(inst, data.ty_op.operand);
-                    const op_ty = air.typeOf(data.ty_op.operand, ip);
-                    const mal_eps = if (!isPoisonOrNone(op_ty) and (op_ty.isPtrAtRuntime(self.zcu) or op_ty.isSlice(self.zcu)))
-                        try self.getPtrMalEmptyPaths(data.ty_op.operand)
-                    else
-                        try self.getMalEmptyPaths(data.ty_op.operand);
-                    if (mal_eps.len > 0) try self.mal_empty_aggs.put(self.arena, inst, mal_eps);
-                    if (data.ty_op.operand.toIndex()) |op_inst| {
-                        if (self.agg_ptr_targets.get(op_inst)) |pts| {
-                            try self.agg_ptr_targets.put(self.arena, inst, pts);
-                        }
-                    }
-                    const op_undef = self.classifyRefUndef(data.ty_op.operand);
-                    if (op_undef != .defined) {
-                        const res_undef: UndefKind = if (tag == .bit_cast) .full_undef else op_undef;
-                        try self.undef_values.put(self.arena, inst, res_undef);
-                        if (tag != .bit_cast) {
-                            const op_ups = try self.getUndefFieldPaths(data.ty_op.operand);
-                            if (op_ups.len > 0) try self.undef_field_paths.put(self.arena, inst, op_ups);
-                        }
-                    }
+                    try self.setInstVal(inst, try self.getVal(data.ty_op.operand));
                 },
                 .optional_payload_ptr,
                 .optional_payload_ptr_set,
                 .unwrap_errunion_payload_ptr,
                 .errunion_payload_ptr_set,
                 .ptr_slice_ptr_ptr,
+                .slice_ptr,
                 => {
-                    try self.recordOrigin(inst, data.ty_op.operand, true, false);
-                    try self.propagatePtrFlags(inst, data.ty_op.operand);
+                    const op_val = try self.getVal(data.ty_op.operand);
+                    var res = try self.derivePtrVal(op_val, tag != .slice_ptr, false, true);
+                    if (tag == .slice_ptr and op_val.kind != .defined) res.kind = .undef;
+                    try self.setInstVal(inst, res);
                 },
                 .ptr_slice_len_ptr => {
-                    try self.recordOrigin(inst, data.ty_op.operand, true, false);
-                    try self.propagatePtrFlagsOpts(inst, data.ty_op.operand, false);
-                },
-                .slice_ptr => {
-                    try self.recordOrigin(inst, data.ty_op.operand, false, false);
-                    try self.propagatePtrFlags(inst, data.ty_op.operand);
-                    if (self.classifyRefUndef(data.ty_op.operand) != .defined) {
-                        try self.undef_values.put(self.arena, inst, .full_undef);
-                    }
+                    const op_val = try self.getVal(data.ty_op.operand);
+                    try self.setInstVal(inst, try self.derivePtrVal(op_val, true, false, false));
                 },
                 .slice_len => {
                     try self.checkValueDefined(data.ty_op.operand, report_errors);
@@ -2905,8 +2461,7 @@ const UninitChecker = struct {
                 .unwrap_errunion_err_ptr => {
                     try self.checkValueDefined(data.ty_op.operand, report_errors);
                     try self.checkRead(state, data.ty_op.operand, report_errors);
-                    try self.recordOrigin(inst, data.ty_op.operand, true, false);
-                    try self.propagatePtrFlags(inst, data.ty_op.operand);
+                    try self.setInstVal(inst, try self.derivePtrVal(try self.getVal(data.ty_op.operand), true, false, true));
                 },
                 .struct_field_ptr_index_0,
                 .struct_field_ptr_index_1,
@@ -2930,104 +2485,196 @@ const UninitChecker = struct {
                     const bin = air.extraData(Air.Bin, data.ty_pl.payload).data;
                     try self.checkValueDefined(bin.lhs, report_errors);
                     try self.checkValueDefined(bin.rhs, report_errors);
-                    if (self.classifyRefUndef(bin.lhs) != .defined) {
-                        try self.undef_values.put(self.arena, inst, .full_undef);
-                    }
-                    const idx_const: ?usize = if (bin.rhs.toInterned()) |idx_ip| blk: {
+                    const lhs_val = try self.getVal(bin.lhs);
+                    const idx_const: ?u32 = if (bin.rhs.toInterned()) |idx_ip| blk: {
                         if (!ip.isUndef(idx_ip) and ip.indexToKey(idx_ip) == .int) {
                             const val = Value.fromInterned(idx_ip).getUnsignedInt(self.zcu) orelse break :blk null;
-                            break :blk std.math.cast(usize, val);
+                            break :blk std.math.cast(u32, val);
                         }
                         break :blk null;
                     } else null;
-                    const base_origins = self.getOrigins(bin.lhs);
-                    if (!base_origins.isEmpty()) {
-                        var bbuf: [MAX_ORIGINS]PtrOrigin = undefined;
-                        const bases = base_origins.slice(&bbuf);
-                        var out: [MAX_ORIGINS]PtrOrigin = undefined;
-                        for (bases, 0..) |bo, i| {
-                            if (!bo.has_untracked_offset and idx_const != null) {
-                                out[i] = .{
-                                    .alloc_idx = bo.alloc_idx,
-                                    .is_partial = true,
-                                    .field_path = bo.field_path.appendField(idx_const.?),
-                                    .has_untracked_offset = false,
-                                };
-                            } else {
-                                out[i] = .{
-                                    .alloc_idx = bo.alloc_idx,
-                                    .is_partial = true,
-                                    .field_path = bo.field_path.appendWildcard(),
-                                    .has_untracked_offset = false,
-                                };
+                    var proj = try projectVal(self.arena, targetVal(lhs_val), idx_const);
+                    const res_ty = air.typeOfIndex(inst, ip);
+                    const elem_ty_opt: ?Type = if (!isPoisonOrNone(res_ty) and res_ty.zigTypeTag(self.zcu) == .pointer)
+                        res_ty.childType(self.zcu)
+                    else
+                        null;
+                    if (lhs_val.is_untrusted_container) {
+                        if (elem_ty_opt) |ety| {
+                            if (typeMayContainUntrustedZestContainer(self.zcu, ety, 0)) {
+                                proj.is_untrusted_container = true;
                             }
                         }
-                        try self.ptr_origins.put(self.arena, inst, try OriginList.fromSlice(self.arena, out[0..bases.len]));
                     }
-                    try self.propagatePtrFlags(inst, bin.lhs);
-                    const lhs_mal = try self.getPtrMalEmptyPaths(bin.lhs);
-                    const stripped_mal = try self.stripMalPathsAtElem(lhs_mal, idx_const);
-                    if (stripped_mal.len > 0) {
-                        try self.mal_empty_aggs.put(self.arena, inst, stripped_mal);
+                    var res: AbsVal = .{
+                        .kind = if (lhs_val.kind != .defined) .undef else .defined,
+                        .ptr_taint = lhs_val.ptr_taint,
+                        .is_untrusted_container = proj.is_untrusted_container,
+                    };
+                    if (lhs_val.origins.isEmpty()) {
+                        const is_nonempty_ba = if (elem_ty_opt) |ety|
+                            (!isPoisonOrNone(ety) and isBoundedArrayStructType(self.zcu, ety) and
+                                proj.kind != .defined and !proj.mal_bytes_undef)
+                        else
+                            false;
+                        if (proj.kind == .undef or is_nonempty_ba) {
+                            res.ptr_taint.always_uninit = true;
+                        }
                     }
+                    if (!isTrivialDefined(proj)) {
+                        res.deref = try allocVal(self.arena, proj);
+                    }
+                    if (!lhs_val.origins.isEmpty()) {
+                        var bbuf: [MAX_ORIGINS]PtrOrigin = undefined;
+                        const bases = lhs_val.origins.slice(&bbuf);
+                        var out: [MAX_ORIGINS]PtrOrigin = undefined;
+                        for (bases, 0..) |bo, i| {
+                            out[i] = .{
+                                .alloc_idx = bo.alloc_idx,
+                                .is_partial = true,
+                                .path = if (bo.is_elem_view)
+                                    bo.path
+                                else
+                                    try appendPathElem(self.arena, bo.path, if (!bo.has_untracked_offset) idx_const else null),
+                                .mal_depths = bo.mal_depths,
+                            };
+                        }
+                        res.origins = try OriginList.fromSlice(self.arena, out[0..bases.len]);
+                    }
+                    try self.setInstVal(inst, res);
                 },
                 .slice_elem_ptr => {
                     const bin = air.extraData(Air.Bin, data.ty_pl.payload).data;
                     try self.checkValueDefined(bin.lhs, report_errors);
                     try self.checkValueDefined(bin.rhs, report_errors);
-                    if (self.classifyRefUndef(bin.lhs) != .defined) {
-                        try self.undef_values.put(self.arena, inst, .full_undef);
+                    const lhs_val = try self.getVal(bin.lhs);
+                    var proj = try projectVal(self.arena, targetVal(lhs_val), null);
+                    const res_ty = air.typeOfIndex(inst, ip);
+                    const elem_ty_opt: ?Type = if (!isPoisonOrNone(res_ty) and res_ty.zigTypeTag(self.zcu) == .pointer)
+                        res_ty.childType(self.zcu)
+                    else
+                        null;
+                    if (lhs_val.is_untrusted_container) {
+                        if (elem_ty_opt) |ety| {
+                            if (typeMayContainUntrustedZestContainer(self.zcu, ety, 0)) {
+                                proj.is_untrusted_container = true;
+                            }
+                        }
                     }
-                    try self.recordWildcardOrigin(inst, bin.lhs);
-                    try self.propagatePtrFlags(inst, bin.lhs);
-                    const lhs_mal = try self.getPtrMalEmptyPaths(bin.lhs);
-                    const stripped_mal = try self.stripMalPathsAtElem(lhs_mal, null);
-                    if (stripped_mal.len > 0) {
-                        try self.mal_empty_aggs.put(self.arena, inst, stripped_mal);
+                    var res: AbsVal = .{
+                        .kind = if (lhs_val.kind != .defined) .undef else .defined,
+                        .ptr_taint = lhs_val.ptr_taint,
+                        .is_untrusted_container = proj.is_untrusted_container,
+                    };
+                    if (lhs_val.origins.isEmpty()) {
+                        const is_nonempty_ba = if (elem_ty_opt) |ety|
+                            (!isPoisonOrNone(ety) and isBoundedArrayStructType(self.zcu, ety) and
+                                proj.kind != .defined and !proj.mal_bytes_undef)
+                        else
+                            false;
+                        if (proj.kind == .undef or is_nonempty_ba) {
+                            res.ptr_taint.always_uninit = true;
+                        }
                     }
+                    if (!isTrivialDefined(proj)) {
+                        res.deref = try allocVal(self.arena, proj);
+                    }
+                    if (!lhs_val.origins.isEmpty()) {
+                        var bbuf: [MAX_ORIGINS]PtrOrigin = undefined;
+                        const bases = lhs_val.origins.slice(&bbuf);
+                        var out: [MAX_ORIGINS]PtrOrigin = undefined;
+                        for (bases, 0..) |bo, i| {
+                            out[i] = .{
+                                .alloc_idx = bo.alloc_idx,
+                                .is_partial = true,
+                                .path = if (bo.is_elem_view) bo.path else try appendPathElem(self.arena, bo.path, null),
+                                .mal_depths = bo.mal_depths,
+                            };
+                        }
+                        res.origins = try OriginList.fromSlice(self.arena, out[0..bases.len]);
+                    }
+                    try self.setInstVal(inst, res);
                 },
                 .ptr_add, .ptr_sub, .slice => {
                     const bin = air.extraData(Air.Bin, data.ty_pl.payload).data;
                     try self.checkValueDefined(bin.lhs, report_errors);
                     try self.checkValueDefined(bin.rhs, report_errors);
-                    if (self.classifyRefUndef(bin.lhs) != .defined) {
-                        try self.undef_values.put(self.arena, inst, .full_undef);
+                    const lhs_val = try self.getVal(bin.lhs);
+                    var res = try self.derivePtrVal(lhs_val, true, true, true);
+                    if (lhs_val.kind != .defined) {
+                        res.kind = .undef;
+                    } else {
+                        const len_is_one: bool = tag == .slice and blk: {
+                            if (bin.rhs.toInterned()) |len_ip| {
+                                if (!ip.isUndef(len_ip) and ip.indexToKey(len_ip) == .int) {
+                                    break :blk (Value.fromInterned(len_ip).getUnsignedInt(self.zcu) orelse 0) == 1;
+                                }
+                            }
+                            break :blk false;
+                        };
+                        const lhs_from_elem_ptr = if (bin.lhs.toIndex()) |li|
+                            (tags[@backingInt(li)] == .ptr_elem_ptr or tags[@backingInt(li)] == .slice_elem_ptr)
+                        else
+                            false;
+                        if (!lhs_val.origins.isEmpty()) {
+                            var bbuf: [MAX_ORIGINS]PtrOrigin = undefined;
+                            const bases = lhs_val.origins.slice(&bbuf);
+                            var out: [MAX_ORIGINS]PtrOrigin = undefined;
+                            for (bases, 0..) |bo, i| {
+                                if (lhs_from_elem_ptr and bo.path.len > 0) {
+                                    out[i] = .{
+                                        .alloc_idx = bo.alloc_idx,
+                                        .is_partial = true,
+                                        .path = if (len_is_one) bo.path else try replaceLastPathElem(self.arena, bo.path, null),
+                                        .has_untracked_offset = true,
+                                        .is_elem_view = true,
+                                        .mal_depths = bo.mal_depths,
+                                    };
+                                } else if (self.isPtrToNonArray(air.typeOf(bin.lhs, ip))) {
+                                    out[i] = .{
+                                        .alloc_idx = bo.alloc_idx,
+                                        .is_partial = true,
+                                        .path = bo.path,
+                                        .has_untracked_offset = true,
+                                        .is_elem_view = true,
+                                        .mal_depths = bo.mal_depths,
+                                    };
+                                } else {
+                                    out[i] = .{
+                                        .alloc_idx = bo.alloc_idx,
+                                        .is_partial = true,
+                                        .path = bo.path,
+                                        .has_untracked_offset = true,
+                                        .is_elem_view = bo.is_elem_view,
+                                        .mal_depths = bo.mal_depths,
+                                    };
+                                }
+                            }
+                            res.origins = try OriginList.fromSlice(self.arena, out[0..bases.len]);
+                        } else {
+                            const tv = targetVal(lhs_val);
+                            if (self.isPtrToNonArray(air.typeOf(bin.lhs, ip))) {
+                                if (!isTrivialDefined(tv)) {
+                                    const elem_idx: ?u32 = if (len_is_one) 0 else null;
+                                    res.deref = try allocVal(self.arena, .{
+                                        .fields = try self.arena.dupe(FieldVal, &.{.{ .index = elem_idx, .val = tv }}),
+                                    });
+                                }
+                            } else if (!isTrivialDefined(tv)) {
+                                res.deref = try allocVal(self.arena, tv);
+                            }
+                        }
                     }
-                    try self.recordOrigin(inst, bin.lhs, true, true);
-                    try self.propagatePtrFlags(inst, bin.lhs);
+                    try self.setInstVal(inst, res);
                 },
                 .select => {
                     try self.checkValueDefined(data.pl_op.operand, report_errors);
                     const bin = air.extraData(Air.Bin, data.pl_op.payload).data;
-                    const joined_origins = try OriginList.join(self.arena, self.getOrigins(bin.lhs), self.getOrigins(bin.rhs));
-                    if (!joined_origins.isEmpty()) {
-                        try self.ptr_origins.put(self.arena, inst, joined_origins);
-                    }
-                    const sel_mal = try joinMalPaths(self.arena, try self.getMalEmptyPaths(bin.lhs), try self.getMalEmptyPaths(bin.rhs));
-                    if (sel_mal.len > 0) try self.mal_empty_aggs.put(self.arena, inst, sel_mal);
-                    const sel_pts = try joinAggPtrTargets(
-                        self.arena,
-                        if (bin.lhs.toIndex()) |li| (self.agg_ptr_targets.get(li) orelse &.{}) else &.{},
-                        if (bin.rhs.toIndex()) |ri| (self.agg_ptr_targets.get(ri) orelse &.{}) else &.{},
-                    );
-                    if (sel_pts.len > 0) try self.agg_ptr_targets.put(self.arena, inst, sel_pts);
-                    try self.propagatePtrFlags(inst, bin.lhs);
-                    try self.propagatePtrFlags(inst, bin.rhs);
-                    const sel_undef = joinUndef(self.classifyRefUndef(bin.lhs), self.classifyRefUndef(bin.rhs));
-                    if (sel_undef != .defined) {
-                        try self.undef_values.put(self.arena, inst, sel_undef);
-                    }
-                    const sel_undef_paths = try joinMalPaths(
-                        self.arena,
-                        try self.getUndefFieldPaths(bin.lhs),
-                        try self.getUndefFieldPaths(bin.rhs),
-                    );
-                    if (sel_undef_paths.len > 0) {
-                        try self.undef_field_paths.put(self.arena, inst, sel_undef_paths);
-                    }
+                    const res = try joinVal(self.arena, try self.getVal(bin.lhs), try self.getVal(bin.rhs));
+                    try self.setInstVal(inst, res);
                 },
 
-                // Aggregate / composite constructors (track internal undef)
+                // Aggregate / composite constructors
                 .aggregate_init => {
                     const agg_ty = data.ty_pl.ty;
                     const len = @as(usize, @intCast(agg_ty.arrayLen(self.zcu)));
@@ -3052,411 +2699,122 @@ const UninitChecker = struct {
                     }
                     var any_undef = false;
                     var all_full_undef = len > 0;
-                    var mal_paths: std.ArrayList(MalFieldPath) = .empty;
-                    var undef_paths_out: std.ArrayList(MalFieldPath) = .empty;
-                    var ptr_targets: std.ArrayList(AggPtrTarget) = .empty;
+                    var mal_bytes_undef = false;
+                    var out_fields: std.ArrayList(FieldVal) = .empty;
                     const is_ba_agg = isBoundedArrayStructType(self.zcu, agg_ty);
                     for (elems, 0..) |elem, i| {
-                        const elem_origins = self.getOrigins(elem);
-                        const elem_mal_bytes = if (elem.toIndex()) |ei| self.mal_bytes_ptrs.contains(ei) else false;
-                        const elem_always_uninit = try self.isRefAlwaysUninitPtr(elem);
-                        const elem_inv = self.isRefInvariantFieldPtr(elem);
-                        const elem_os_buf = self.isRefOutSliceBufFieldPtr(elem);
-                        if (!elem_origins.isEmpty() or elem_mal_bytes or elem_always_uninit or elem_inv or elem_os_buf) {
-                            try ptr_targets.append(self.arena, .{
-                                .field_path = MalFieldPath.appendField(.{}, i),
-                                .targets = elem_origins,
-                                .is_mal_bytes = elem_mal_bytes,
-                                .is_always_uninit = elem_always_uninit,
-                                .is_invariant_field = elem_inv,
-                                .is_out_slice_buf_field = elem_os_buf,
-                            });
-                        }
-                        if (elem.toIndex()) |ei| {
-                            if (self.agg_ptr_targets.get(ei)) |sub_targets| {
-                                for (sub_targets) |st| {
-                                    try ptr_targets.append(self.arena, .{
-                                        .field_path = MalFieldPath.appendField(.{}, i).concat(st.field_path),
-                                        .targets = st.targets,
-                                        .is_mal_bytes = st.is_mal_bytes,
-                                        .is_always_uninit = st.is_always_uninit,
-                                        .is_invariant_field = st.is_invariant_field,
-                                        .is_out_slice_buf_field = st.is_out_slice_buf_field,
-                                    });
-                                }
-                            }
-                        }
-                        const kind = self.classifyRefUndef(elem);
-                        if (kind != .defined) {
-                            if (kind == .full_undef and isNonZestOpaqueCtxField(self.zcu, agg_ty, i)) {
+                        const ev = try self.getVal(elem);
+                        if (ev.kind != .defined) {
+                            if (ev.kind == .undef and isNonZestOpaqueCtxField(self.zcu, agg_ty, i)) {
                                 all_full_undef = false;
                                 continue;
                             }
-                            if ((kind == .full_undef or is_ba_agg) and isMultiArrayListEmptyElem(self.zcu, agg_ty, i, Air.Inst.Ref, elems)) {
-                                try mal_paths.append(self.arena, .{});
+                            if ((ev.kind == .undef or is_ba_agg) and isMultiArrayListEmptyElem(self.zcu, agg_ty, i, Air.Inst.Ref, elems)) {
+                                mal_bytes_undef = true;
                                 all_full_undef = false;
                                 continue;
                             }
                             any_undef = true;
-                            const elem_ups = try self.getUndefFieldPaths(elem);
-                            if (kind == .full_undef or elem_ups.len == 0) {
-                                try undef_paths_out.append(self.arena, MalFieldPath.appendField(.{}, i));
-                            } else {
-                                for (elem_ups) |ep| {
-                                    try undef_paths_out.append(self.arena, MalFieldPath.appendField(.{}, i).concat(ep));
-                                }
+                        }
+                        if (ev.kind != .undef) all_full_undef = false;
+                        if (!isTrivialDefined(ev)) {
+                            try out_fields.append(self.arena, .{ .index = @intCast(i), .val = ev });
+                        }
+                    }
+                    if (all_full_undef and !mal_bytes_undef) {
+                        var has_meta = false;
+                        for (out_fields.items) |f| {
+                            if (!isTrivialUndef(f.val)) {
+                                has_meta = true;
+                                break;
                             }
                         }
-                        if (kind != .full_undef) all_full_undef = false;
-                        for (try self.getMalEmptyPaths(elem)) |ep| {
-                            try mal_paths.append(self.arena, MalFieldPath.appendField(.{}, i).concat(ep));
+                        if (!has_meta) {
+                            try self.setInstVal(inst, .{ .kind = .undef });
+                            continue;
                         }
                     }
-                    if (mal_paths.items.len > 0) {
-                        try self.mal_empty_aggs.put(self.arena, inst, mal_paths.items);
-                    }
-                    if (ptr_targets.items.len > 0) {
-                        try self.agg_ptr_targets.put(self.arena, inst, ptr_targets.items);
-                    }
-                    if (any_undef) {
-                        try self.undef_values.put(self.arena, inst, if (all_full_undef) .full_undef else .partial_undef);
-                    }
-                    if (undef_paths_out.items.len > 0) {
-                        try self.undef_field_paths.put(self.arena, inst, undef_paths_out.items);
-                    }
+                    try self.setInstVal(inst, .{
+                        .kind = if (all_full_undef) .undef else if (any_undef) .partial_undef else .defined,
+                        .mal_bytes_undef = mal_bytes_undef,
+                        .fields = out_fields.items,
+                    });
                 },
                 .union_init => {
                     const ui = air.extraData(Air.UnionInit, data.ty_pl.payload).data;
-                    const field_prefix = MalFieldPath.appendField(.{}, ui.field_index);
-                    const init_mal = try self.getMalEmptyPaths(ui.init);
-                    if (init_mal.len > 0) {
-                        var mal_paths: std.ArrayList(MalFieldPath) = .empty;
-                        for (init_mal) |ep| {
-                            try mal_paths.append(self.arena, field_prefix.concat(ep));
-                        }
-                        if (mal_paths.items.len > 0) {
-                            try self.mal_empty_aggs.put(self.arena, inst, mal_paths.items);
-                        }
-                    }
-                    var ptr_targets: std.ArrayList(AggPtrTarget) = .empty;
-                    const init_origins = self.getOrigins(ui.init);
-                    const init_mal_bytes = if (ui.init.toIndex()) |ii| self.mal_bytes_ptrs.contains(ii) else false;
-                    const init_always_uninit = try self.isRefAlwaysUninitPtr(ui.init);
-                    const init_inv = self.isRefInvariantFieldPtr(ui.init);
-                    const init_os_buf = self.isRefOutSliceBufFieldPtr(ui.init);
-                    if (!init_origins.isEmpty() or init_mal_bytes or init_always_uninit or init_inv or init_os_buf) {
-                        try ptr_targets.append(self.arena, .{
-                            .field_path = field_prefix,
-                            .targets = init_origins,
-                            .is_mal_bytes = init_mal_bytes,
-                            .is_always_uninit = init_always_uninit,
-                            .is_invariant_field = init_inv,
-                            .is_out_slice_buf_field = init_os_buf,
+                    const init_val = try self.getVal(ui.init);
+                    if (!isTrivialDefined(init_val)) {
+                        try self.setInstVal(inst, .{
+                            .kind = if (init_val.kind != .defined) .partial_undef else .defined,
+                            .fields = try self.arena.dupe(FieldVal, &.{.{ .index = ui.field_index, .val = init_val }}),
                         });
-                    }
-                    if (ui.init.toIndex()) |ii| {
-                        if (self.agg_ptr_targets.get(ii)) |sub_targets| {
-                            for (sub_targets) |st| {
-                                try ptr_targets.append(self.arena, .{
-                                    .field_path = field_prefix.concat(st.field_path),
-                                    .targets = st.targets,
-                                    .is_mal_bytes = st.is_mal_bytes,
-                                    .is_always_uninit = st.is_always_uninit,
-                                    .is_invariant_field = st.is_invariant_field,
-                                    .is_out_slice_buf_field = st.is_out_slice_buf_field,
-                                });
-                            }
-                        }
-                    }
-                    if (ptr_targets.items.len > 0) {
-                        try self.agg_ptr_targets.put(self.arena, inst, ptr_targets.items);
-                    }
-                    const init_kind = self.classifyRefUndef(ui.init);
-                    if (init_kind != .defined) {
-                        try self.undef_values.put(self.arena, inst, .partial_undef);
-                        var up_out: std.ArrayList(MalFieldPath) = .empty;
-                        const init_ups = try self.getUndefFieldPaths(ui.init);
-                        if (init_kind == .full_undef or init_ups.len == 0) {
-                            try up_out.append(self.arena, field_prefix);
-                        } else {
-                            for (init_ups) |ep| {
-                                try up_out.append(self.arena, field_prefix.concat(ep));
-                            }
-                        }
-                        try self.undef_field_paths.put(self.arena, inst, up_out.items);
                     }
                 },
                 .splat => {
-                    const op = data.ty_op.operand;
-                    const kind = self.classifyRefUndef(op);
-                    const wild_prefix = MalFieldPath.appendWildcard(.{});
-                    if (kind != .defined) {
-                        try self.undef_values.put(self.arena, inst, kind);
-                        var up_out: std.ArrayList(MalFieldPath) = .empty;
-                        const op_ups = try self.getUndefFieldPaths(op);
-                        if (kind == .full_undef or op_ups.len == 0) {
-                            try up_out.append(self.arena, wild_prefix);
-                        } else {
-                            for (op_ups) |ep| {
-                                try up_out.append(self.arena, wild_prefix.concat(ep));
-                            }
-                        }
-                        try self.undef_field_paths.put(self.arena, inst, up_out.items);
-                    }
-                    const mal_eps = try self.getMalEmptyPaths(op);
-                    if (mal_eps.len > 0) {
-                        var splat_mal: std.ArrayList(MalFieldPath) = .empty;
-                        for (mal_eps) |ep| {
-                            try splat_mal.append(self.arena, wild_prefix.concat(ep));
-                        }
-                        if (splat_mal.items.len > 0) {
-                            try self.mal_empty_aggs.put(self.arena, inst, splat_mal.items);
-                        }
-                    }
-                    var splat_pts: std.ArrayList(AggPtrTarget) = .empty;
-                    const op_origins = self.getOrigins(op);
-                    const op_mal_bytes = if (op.toIndex()) |oi| self.mal_bytes_ptrs.contains(oi) else false;
-                    const op_always_uninit = try self.isRefAlwaysUninitPtr(op);
-                    const op_inv = self.isRefInvariantFieldPtr(op);
-                    const op_os_buf = self.isRefOutSliceBufFieldPtr(op);
-                    if (!op_origins.isEmpty() or op_mal_bytes or op_always_uninit or op_inv or op_os_buf) {
-                        try splat_pts.append(self.arena, .{
-                            .field_path = wild_prefix,
-                            .targets = op_origins,
-                            .is_mal_bytes = op_mal_bytes,
-                            .is_always_uninit = op_always_uninit,
-                            .is_invariant_field = op_inv,
-                            .is_out_slice_buf_field = op_os_buf,
+                    const op_val = try self.getVal(data.ty_op.operand);
+                    if (isTrivialUndef(op_val)) {
+                        try self.setInstVal(inst, .{ .kind = .undef });
+                    } else if (!isTrivialDefined(op_val)) {
+                        try self.setInstVal(inst, .{
+                            .kind = op_val.kind,
+                            .fields = try self.arena.dupe(FieldVal, &.{.{ .index = null, .val = op_val }}),
                         });
-                    }
-                    if (op.toIndex()) |oi| {
-                        if (self.agg_ptr_targets.get(oi)) |sub_pts| {
-                            for (sub_pts) |st| {
-                                try splat_pts.append(self.arena, .{
-                                    .field_path = wild_prefix.concat(st.field_path),
-                                    .targets = st.targets,
-                                    .is_mal_bytes = st.is_mal_bytes,
-                                    .is_always_uninit = st.is_always_uninit,
-                                    .is_invariant_field = st.is_invariant_field,
-                                    .is_out_slice_buf_field = st.is_out_slice_buf_field,
-                                });
-                            }
-                        }
-                    }
-                    if (splat_pts.items.len > 0) {
-                        try self.agg_ptr_targets.put(self.arena, inst, splat_pts.items);
                     }
                 },
                 .agg_field_val => {
                     const sf = air.extraData(Air.StructField, data.ty_pl.payload).data;
                     const agg_ty = air.typeOf(sf.struct_operand, ip);
+                    const base_val = try self.getVal(sf.struct_operand);
                     const is_header_field = !isPoisonOrNone(agg_ty) and
                         agg_ty.zigTypeTag(self.zcu) == .@"struct" and
                         !agg_ty.isTuple(self.zcu) and
                         isMultiArrayListEmptyFieldHeader(self.zcu, agg_ty, sf.field_index, agg_ty.structFieldCount(self.zcu));
-                    var is_mal_undef_field = false;
-                    var is_untrusted_mal_field = false;
-                    var is_untrusted_out_buf_field = false;
-                    const mal_paths = try self.getMalEmptyPaths(sf.struct_operand);
-                    const field_prefix = MalFieldPath.appendField(.{}, sf.field_index);
-                    if (mal_paths.len > 0) {
-                        var rem_paths: std.ArrayList(MalFieldPath) = .empty;
-                        for (mal_paths) |mp| {
-                            if (mp.len == 0) {
-                                if (is_header_field) {
-                                    is_mal_undef_field = true;
-                                } else if (mp.truncated) {
-                                    try rem_paths.append(self.arena, mp);
-                                }
-                            } else if (mp.stripPrefixWildcard(field_prefix)) |sub| {
-                                try rem_paths.append(self.arena, sub);
-                            }
-                        }
-                        if (rem_paths.items.len > 0) {
-                            try self.mal_empty_aggs.put(self.arena, inst, rem_paths.items);
-                        }
+
+                    if (is_header_field and (base_val.mal_bytes_undef or base_val.is_untrusted_container)) {
+                        try self.setInstVal(inst, .{
+                            .kind = .undef,
+                            .ptr_taint = .{
+                                .mal_bytes = true,
+                                .always_uninit = base_val.is_untrusted_container,
+                            },
+                        });
+                        continue;
                     }
-                    if (sf.struct_operand.toIndex()) |agg_inst| {
-                        if (self.arg_untrusted_containers.contains(agg_inst)) {
-                            if (is_header_field) {
-                                is_untrusted_mal_field = true;
-                            } else if (isOutSliceStructType(self.zcu, agg_ty) and sf.field_index < agg_ty.structFieldCount(self.zcu)) {
-                                const fname = (agg_ty.structFieldName(sf.field_index, self.zcu).unwrap() orelse unreachable).toSlice(ip);
-                                if (std.mem.eql(u8, fname, "buf")) is_untrusted_out_buf_field = true;
-                            } else if (typeMayContainUntrustedZestContainer(self.zcu, air.typeOfIndex(inst, ip), 0)) {
-                                try self.arg_untrusted_containers.put(self.arena, inst, {});
-                            }
-                        }
+
+                    var proj = try projectVal(self.arena, base_val, sf.field_index);
+                    if (proj.kind == .undef and isNonZestOpaqueCtxField(self.zcu, agg_ty, sf.field_index)) {
+                        proj.kind = .defined;
                     }
-                    var rem_undef_paths: std.ArrayList(MalFieldPath) = .empty;
-                    const parent_ups = try self.getUndefFieldPaths(sf.struct_operand);
-                    for (parent_ups) |up| {
-                        if (up.len == 0) {
-                            try rem_undef_paths.append(self.arena, up);
-                        } else if (up.stripPrefixWildcard(field_prefix)) |sub| {
-                            try rem_undef_paths.append(self.arena, sub);
-                        }
-                    }
-                    const field_kind: UndefKind = fk: {
-                        if (is_mal_undef_field or is_untrusted_mal_field) break :fk .full_undef;
-                        if (sf.struct_operand.toIndex()) |agg_inst| {
-                            if (tags[@backingInt(agg_inst)] == .aggregate_init) {
-                                const agg_pl = datas[@backingInt(agg_inst)].ty_pl;
-                                const init_agg_ty = agg_pl.ty;
-                                const len = @as(usize, @intCast(init_agg_ty.arrayLen(self.zcu)));
-                                if (sf.field_index < len) {
-                                    const elems: []const Air.Inst.Ref = @ptrCast(air.extra.items[agg_pl.payload..][0..len]);
-                                    const k = self.classifyRefUndef(elems[sf.field_index]);
-                                    if (k == .full_undef and isNonZestOpaqueCtxField(self.zcu, init_agg_ty, sf.field_index)) {
-                                        break :fk .defined;
-                                    }
-                                    break :fk k;
+                    if (base_val.is_untrusted_container) {
+                        if (isOutSliceStructType(self.zcu, agg_ty) and sf.field_index < agg_ty.structFieldCount(self.zcu)) {
+                            if (agg_ty.structFieldName(sf.field_index, self.zcu).unwrap()) |name_nts| {
+                                if (std.mem.eql(u8, name_nts.toSlice(ip), "buf")) {
+                                    proj.ptr_taint.always_uninit = true;
                                 }
                             }
-                        } else if (sf.struct_operand.toInterned()) |ip_idx| {
-                            const ip_key = ip.indexToKey(ip_idx);
-                            if (ip.isUndef(ip_idx)) break :fk .full_undef;
-                            if (ip_key == .aggregate) {
-                                switch (ip_key.aggregate.storage) {
-                                    .bytes => break :fk .defined,
-                                    .repeated_elem => |elem| break :fk classifyIpUndef(self.zcu, elem),
-                                    .elems => |elems| if (sf.field_index < elems.len) {
-                                        const ip_agg_ty: Type = .fromInterned(ip_key.aggregate.ty);
-                                        const k = classifyIpUndef(self.zcu, elems[sf.field_index]);
-                                        if (k == .full_undef and isNonZestOpaqueCtxField(self.zcu, ip_agg_ty, sf.field_index)) {
-                                            break :fk .defined;
-                                        }
-                                        break :fk k;
-                                    },
-                                }
-                            }
+                        } else if (typeMayContainUntrustedZestContainer(self.zcu, air.typeOfIndex(inst, ip), 0)) {
+                            proj.is_untrusted_container = true;
                         }
-                        const parent_kind = self.classifyRefUndef(sf.struct_operand);
-                        if (parent_kind == .full_undef) break :fk .full_undef;
-                        if (rem_undef_paths.items.len > 0) {
-                            for (rem_undef_paths.items) |rp| {
-                                if (rp.len == 0) break :fk parent_kind;
-                            }
-                            break :fk .partial_undef;
-                        }
-                        break :fk .defined;
-                    };
-                    if (is_mal_undef_field or is_untrusted_mal_field) {
-                        try self.mal_bytes_ptrs.put(self.arena, inst, {});
                     }
-                    if (is_untrusted_mal_field or is_untrusted_out_buf_field) {
-                        try self.always_uninit_ptrs.put(self.arena, inst, {});
-                    }
-                    if (sf.struct_operand.toIndex()) |agg_inst| {
-                        try self.propagateAggPtrTargetsThroughPrefix(inst, agg_inst, field_prefix);
-                    }
-                    if (field_kind != .defined) {
-                        try self.undef_values.put(self.arena, inst, field_kind);
-                    }
-                    if (rem_undef_paths.items.len > 0) {
-                        try self.undef_field_paths.put(self.arena, inst, rem_undef_paths.items);
-                    }
+                    try self.setInstVal(inst, proj);
                 },
                 .array_elem_val => {
                     try self.checkValueDefined(data.bin_op.rhs, report_errors);
-                    const idx_const: ?u64 = if (data.bin_op.rhs.toInterned()) |idx_ip| blk: {
+                    const idx_const: ?u32 = if (data.bin_op.rhs.toInterned()) |idx_ip| blk: {
                         if (!ip.isUndef(idx_ip) and ip.indexToKey(idx_ip) == .int) {
-                            break :blk Value.fromInterned(idx_ip).getUnsignedInt(self.zcu);
+                            const val = Value.fromInterned(idx_ip).getUnsignedInt(self.zcu) orelse break :blk null;
+                            break :blk std.math.cast(u32, val);
                         }
                         break :blk null;
                     } else null;
-                    const elem_prefix: ?MalFieldPath = if (idx_const) |iv|
-                        (if (iv < WILD_ELEM) MalFieldPath.appendField(.{}, @intCast(iv)) else null)
-                    else
-                        MalFieldPath.appendWildcard(.{});
-                    if (data.bin_op.lhs.toIndex()) |lhs_inst| {
-                        if (elem_prefix) |pfx| {
-                            try self.propagateAggPtrTargetsThroughPrefix(inst, lhs_inst, pfx);
-                        }
-                        if (self.arg_untrusted_containers.contains(lhs_inst) and
-                            typeMayContainUntrustedZestContainer(self.zcu, air.typeOfIndex(inst, ip), 0))
-                        {
-                            try self.arg_untrusted_containers.put(self.arena, inst, {});
-                        }
+                    const lhs_val = try self.getVal(data.bin_op.lhs);
+                    var proj = try projectVal(self.arena, lhs_val, idx_const);
+                    if (lhs_val.is_untrusted_container and
+                        typeMayContainUntrustedZestContainer(self.zcu, air.typeOfIndex(inst, ip), 0))
+                    {
+                        proj.is_untrusted_container = true;
                     }
-                    const lhs_mal = try self.getMalEmptyPaths(data.bin_op.lhs);
-                    if (lhs_mal.len > 0) {
-                        var rem: std.ArrayList(MalFieldPath) = .empty;
-                        for (lhs_mal) |mp| {
-                            if (mp.len == 0) {
-                                try rem.append(self.arena, mp);
-                            } else if (idx_const) |iv| {
-                                if (iv < WILD_ELEM) {
-                                    const prefix = MalFieldPath.appendField(.{}, @intCast(iv));
-                                    if (mp.stripPrefixWildcard(prefix)) |sub| {
-                                        try rem.append(self.arena, sub);
-                                    }
-                                }
-                            } else {
-                                var sub: MalFieldPath = .{ .len = mp.len - 1, .truncated = mp.truncated };
-                                for (0..sub.len) |i| {
-                                    sub.elems[i] = mp.elems[i + 1];
-                                }
-                                try rem.append(self.arena, sub);
-                            }
-                        }
-                        if (rem.items.len > 0) {
-                            try self.mal_empty_aggs.put(self.arena, inst, rem.items);
-                        }
-                    }
-                    var rem_ups: std.ArrayList(MalFieldPath) = .empty;
-                    for (try self.getUndefFieldPaths(data.bin_op.lhs)) |up| {
-                        if (up.len == 0) {
-                            try rem_ups.append(self.arena, up);
-                        } else if (elem_prefix) |pfx| {
-                            if (up.stripPrefixWildcard(pfx)) |sub| {
-                                try rem_ups.append(self.arena, sub);
-                            }
-                        }
-                    }
-                    const lhs_kind = self.classifyRefUndef(data.bin_op.lhs);
-                    if (lhs_kind != .defined) {
-                        const elem_kind: UndefKind = ek: {
-                            if (lhs_kind == .full_undef) break :ek .full_undef;
-                            if (idx_const) |idx_val| {
-                                if (data.bin_op.lhs.toIndex()) |agg_inst| {
-                                    if (tags[@backingInt(agg_inst)] == .aggregate_init) {
-                                        const agg_pl = datas[@backingInt(agg_inst)].ty_pl;
-                                        const len = @as(usize, @intCast(agg_pl.ty.arrayLen(self.zcu)));
-                                        if (idx_val < len) {
-                                            const elems: []const Air.Inst.Ref = @ptrCast(air.extra.items[agg_pl.payload..][0..len]);
-                                            break :ek self.classifyRefUndef(elems[@intCast(idx_val)]);
-                                        }
-                                    }
-                                } else if (data.bin_op.lhs.toInterned()) |ip_idx| {
-                                    const ip_key = ip.indexToKey(ip_idx);
-                                    if (ip_key == .aggregate) {
-                                        switch (ip_key.aggregate.storage) {
-                                            .bytes => break :ek .defined,
-                                            .repeated_elem => |elem| break :ek classifyIpUndef(self.zcu, elem),
-                                            .elems => |elems| if (idx_val < elems.len) {
-                                                break :ek classifyIpUndef(self.zcu, elems[@intCast(idx_val)]);
-                                            },
-                                        }
-                                    }
-                                }
-                            }
-                            if (rem_ups.items.len > 0) {
-                                for (rem_ups.items) |rp| {
-                                    if (rp.len == 0) break :ek lhs_kind;
-                                }
-                                break :ek .partial_undef;
-                            }
-                            if (idx_const == null) break :ek lhs_kind;
-                            break :ek .defined;
-                        };
-                        if (elem_kind != .defined) {
-                            try self.undef_values.put(self.arena, inst, elem_kind);
-                        }
-                    }
-                    if (rem_ups.items.len > 0) {
-                        try self.undef_field_paths.put(self.arena, inst, rem_ups.items);
-                    }
+                    try self.setInstVal(inst, proj);
                 },
 
                 // Writes
@@ -3468,16 +2826,16 @@ const UninitChecker = struct {
                 .atomic_store_seq_cst,
                 => {
                     try self.checkValueDefined(data.bin_op.lhs, report_errors);
-                    const rhs_kind = self.classifyRefUndef(data.bin_op.rhs);
-                    const rhs_undef_paths = try self.getUndefFieldPaths(data.bin_op.rhs);
-                    const rhs_is_mal_bytes = if (data.bin_op.rhs.toIndex()) |ri| self.mal_bytes_ptrs.contains(ri) else false;
-                    const rhs_is_always_uninit = try self.isRefAlwaysUninitPtr(data.bin_op.rhs);
-                    const rhs_is_invariant_field = self.isRefInvariantFieldPtr(data.bin_op.rhs);
-                    const rhs_is_out_slice_buf_field = self.isRefOutSliceBufFieldPtr(data.bin_op.rhs);
-                    const rhs_origins = self.getOrigins(data.bin_op.rhs);
+                    const lhs_val = try self.getVal(data.bin_op.lhs);
+                    var rhs_val = try self.getVal(data.bin_op.rhs);
+                    if (rhs_val.is_untrusted_container) {
+                        const rhs_ty = air.typeOf(data.bin_op.rhs, ip);
+                        rhs_val = try joinVal(self.arena, rhs_val, try self.buildUntrustedTypeVal(rhs_ty, true, 0, 0));
+                    }
 
-                    // Allow first-time RLS field initialization on fresh local OutSlice/BoundedArray slots,
-                    // while rejecting post-init direct mutations of invariant container fields.
+                    // Allow first-time RLS field initialization on fresh local OutSlice/BoundedArray slots
+                    // (including nested fields like `s.ba`), while rejecting post-init direct mutations of
+                    // invariant container fields.
                     var rls_ba_undef_buf = false;
                     var is_rls_container_init = false;
                     if (self.cur_is_zest) {
@@ -3495,44 +2853,56 @@ const UninitChecker = struct {
                                 else => null,
                             };
                             if (field_info) |fi| {
-                                const base_origins = self.getOrigins(fi.base);
-                                if (base_origins.count() == 1) {
-                                    const bo = base_origins.first.?;
-                                    if (!bo.is_partial and !bo.has_untracked_offset and bo.alloc_idx < state.items.len) {
+                                const base_val = try self.getVal(fi.base);
+                                if (base_val.origins.count() == 1) {
+                                    const bo = base_val.origins.first.?;
+                                    if (!bo.has_untracked_offset and !bo.is_elem_view and !pathHasWildcard(bo.path) and bo.alloc_idx < state.items.len) {
                                         const bslot = &state.items[bo.alloc_idx];
                                         const bty = air.typeOf(fi.base, ip);
-                                        if (bslot.is_zest and !bslot.rls_finalized and !isPoisonOrNone(bty) and bty.zigTypeTag(self.zcu) == .pointer) {
+                                        if (bslot.is_zest and !isPoisonOrNone(bty) and bty.zigTypeTag(self.zcu) == .pointer) {
                                             const agg_ty = bty.childType(self.zcu);
                                             const is_os = isOutSliceStructType(self.zcu, agg_ty);
                                             const is_ba = !is_os and isBoundedArrayStructType(self.zcu, agg_ty);
                                             if ((is_os or is_ba) and fi.idx < agg_ty.structFieldCount(self.zcu)) {
+                                                var rls_blocked = false;
+                                                var rls_idx: ?usize = null;
+                                                for (bslot.rls_entries, 0..) |re, i| {
+                                                    if (re.finalized and pathsOverlap(re.path, bo.path)) {
+                                                        rls_blocked = true;
+                                                        break;
+                                                    }
+                                                    if (pathEql(re.path, bo.path)) {
+                                                        rls_idx = i;
+                                                    }
+                                                }
+                                                var next_entry: RlsEntry = if (rls_idx) |ri| bslot.rls_entries[ri] else .{ .path = bo.path };
                                                 const bit: u8 = @as(u8, 1) << @intCast(@min(fi.idx, 7));
-                                                if ((bslot.rls_field_mask & bit) == 0) {
-                                                    bslot.rls_field_mask |= bit;
+                                                if (!rls_blocked and !next_entry.finalized and (next_entry.field_mask & bit) == 0) {
+                                                    next_entry.field_mask |= bit;
                                                     is_rls_container_init = true;
                                                     const fname = (agg_ty.structFieldName(fi.idx, self.zcu).unwrap() orelse unreachable).toSlice(ip);
                                                     if (is_os) {
                                                         if (std.mem.eql(u8, fname, "buf")) {
                                                             try self.checkValueDefined(data.bin_op.rhs, report_errors);
-                                                            var buf_uninit = rhs_is_always_uninit or rhs_is_mal_bytes;
+                                                            var buf_uninit = rhs_val.ptr_taint.always_uninit or rhs_val.ptr_taint.mal_bytes;
                                                             if (!buf_uninit) {
                                                                 var rbuf: [MAX_ORIGINS]PtrOrigin = undefined;
-                                                                for (rhs_origins.slice(&rbuf)) |ro| {
+                                                                for (rhs_val.origins.slice(&rbuf)) |ro| {
                                                                     if (ro.alloc_idx < state.items.len and state.items[ro.alloc_idx].state != .init) {
                                                                         buf_uninit = true;
                                                                         break;
                                                                     }
                                                                 }
                                                             }
-                                                            if (buf_uninit) bslot.rls_uninit_buf = true;
-                                                            if (bslot.rls_nonzero_len) {
+                                                            if (buf_uninit) next_entry.uninit_buf = true;
+                                                            if (next_entry.nonzero_len) {
                                                                 try self.checkRead(state, data.bin_op.rhs, report_errors);
                                                             }
                                                         } else if (std.mem.eql(u8, fname, "pos")) {
                                                             const is_zero = if (data.bin_op.rhs.toInterned()) |rip| isIpZeroInt(self.zcu, rip) else false;
                                                             if (!is_zero) {
-                                                                bslot.rls_nonzero_len = true;
-                                                                if (bslot.rls_uninit_buf and report_errors) {
+                                                                next_entry.nonzero_len = true;
+                                                                if (next_entry.uninit_buf and report_errors) {
                                                                     return reportError(
                                                                         self.zcu,
                                                                         self.anal_unit,
@@ -3546,9 +2916,9 @@ const UninitChecker = struct {
                                                         }
                                                     } else if (is_ba) {
                                                         if (std.mem.eql(u8, fname, "buffer")) {
-                                                            if (rhs_kind != .defined) {
-                                                                bslot.rls_uninit_buf = true;
-                                                                if (bslot.rls_nonzero_len and report_errors) {
+                                                            if (rhs_val.kind != .defined) {
+                                                                next_entry.uninit_buf = true;
+                                                                if (next_entry.nonzero_len and report_errors) {
                                                                     return reportError(
                                                                         self.zcu,
                                                                         self.anal_unit,
@@ -3563,8 +2933,8 @@ const UninitChecker = struct {
                                                         } else if (std.mem.eql(u8, fname, "len")) {
                                                             const is_zero = if (data.bin_op.rhs.toInterned()) |rip| isIpZeroInt(self.zcu, rip) else false;
                                                             if (!is_zero) {
-                                                                bslot.rls_nonzero_len = true;
-                                                                if (bslot.rls_uninit_buf and report_errors) {
+                                                                next_entry.nonzero_len = true;
+                                                                if (next_entry.uninit_buf and report_errors) {
                                                                     return reportError(
                                                                         self.zcu,
                                                                         self.anal_unit,
@@ -3577,13 +2947,23 @@ const UninitChecker = struct {
                                                             }
                                                         }
                                                     }
+                                                    if (rls_idx) |ri| {
+                                                        const duped = try self.arena.dupe(RlsEntry, bslot.rls_entries);
+                                                        duped[ri] = next_entry;
+                                                        bslot.rls_entries = duped;
+                                                    } else {
+                                                        const grown = try self.arena.alloc(RlsEntry, bslot.rls_entries.len + 1);
+                                                        @memcpy(grown[0..bslot.rls_entries.len], bslot.rls_entries);
+                                                        grown[bslot.rls_entries.len] = next_entry;
+                                                        bslot.rls_entries = grown;
+                                                    }
                                                 }
                                             }
                                         }
                                     }
                                 }
                             }
-                            if (!is_rls_container_init and report_errors and self.invariant_field_ptrs.contains(lhs_inst)) {
+                            if (!is_rls_container_init and report_errors and lhs_val.ptr_taint.invariant_field) {
                                 return reportError(
                                     self.zcu,
                                     self.anal_unit,
@@ -3596,153 +2976,172 @@ const UninitChecker = struct {
                         }
                     }
 
-                    const effective_write_kind: UndefKind = if (rls_ba_undef_buf) .defined else rhs_kind;
-                    const effective_write_paths: []const MalFieldPath = if (rls_ba_undef_buf) &.{} else rhs_undef_paths;
-                    try self.applyWrite(
-                        state,
-                        data.bin_op.lhs,
-                        effective_write_kind,
-                        effective_write_paths,
-                        rhs_origins,
-                        rhs_is_mal_bytes,
-                        rhs_is_always_uninit,
-                        rhs_is_invariant_field,
-                        rhs_is_out_slice_buf_field,
-                    );
-                    const lhs_origin_list = self.getOrigins(data.bin_op.lhs);
-                    if (!lhs_origin_list.isEmpty()) {
-                        var rhs_mal_list: std.ArrayList(MalFieldPath) = .empty;
-                        try rhs_mal_list.appendSlice(self.arena, try self.getMalEmptyPaths(data.bin_op.rhs));
-                        if (data.bin_op.rhs.toInterned()) |rhs_ip| {
-                            const rhs_ip_ty = Value.fromInterned(rhs_ip).typeOf(self.zcu);
-                            if (rhs_ip_ty.zigTypeTag(self.zcu) == .pointer) {
-                                try self.collectIpPtrMalEmptyPaths(rhs_ip, null, &rhs_mal_list, 0);
-                            }
-                        }
-                        const rhs_is_untrusted = if (data.bin_op.rhs.toIndex()) |ri|
-                            self.arg_untrusted_containers.contains(ri)
-                        else
-                            false;
-                        const rhs_ty = air.typeOf(data.bin_op.rhs, ip);
-                        var untrusted_out_buf_paths: std.ArrayList(MalFieldPath) = .empty;
-                        if (rhs_is_untrusted) {
-                            try self.collectTypeZestContainerPaths(rhs_ty, .{}, &rhs_mal_list, &untrusted_out_buf_paths, 0);
-                        }
-                        const rhs_mal = rhs_mal_list.items;
+                    if (!lhs_val.origins.isEmpty()) {
                         var lbuf: [MAX_ORIGINS]PtrOrigin = undefined;
-                        const lhs_origins = lhs_origin_list.slice(&lbuf);
+                        const lhs_origins = lhs_val.origins.slice(&lbuf);
                         const single_lhs = lhs_origins.len == 1;
                         for (lhs_origins) |origin| {
-                            const is_exact = single_lhs and !origin.field_path.hasWildcard() and !origin.has_untracked_offset;
-                            if (!origin.is_partial and origin.alloc_idx < state.items.len) {
-                                state.items[origin.alloc_idx].rls_finalized = true;
-                            }
-                            if (rls_ba_undef_buf and origin.alloc_idx < state.items.len) {
-                                const ba_empty = [1]MalFieldPath{.{}};
-                                try self.mergeMalPathsAtWildcardOrigin(state, .{ .alloc_idx = origin.alloc_idx, .is_partial = false }, &ba_empty);
-                            } else if (is_exact) {
-                                if (data.bin_op.lhs.toIndex()) |lhs_inst| {
-                                    if (self.mal_bytes_ptrs.contains(lhs_inst) and rhs_kind == .defined and
-                                        tags[@backingInt(lhs_inst)] != .ptr_elem_ptr and tags[@backingInt(lhs_inst)] != .slice_elem_ptr)
-                                    {
-                                        try self.clearMalPathsUnder(state, origin.alloc_idx, origin.field_path);
+                            if (origin.alloc_idx >= state.items.len) continue;
+                            const slot = &state.items[origin.alloc_idx];
+                            const exact = single_lhs and !origin.has_untracked_offset and !pathHasWildcard(origin.path);
+                            if (!origin.is_partial) {
+                                try finalizeRlsMatchingPath(self.arena, slot, &.{});
+                                if (!single_lhs) {
+                                    if (rhs_val.kind == .defined) {
+                                        if (slot.state == .uninit) slot.state = .maybe_init;
+                                    } else {
+                                        if (slot.state != .uninit) slot.state = .partial;
+                                        slot.undef_loc = self.currentLoc();
                                     }
+                                    slot.val = try joinVal(self.arena, slot.val, rhs_val);
+                                } else {
+                                    slot.state = switch (rhs_val.kind) {
+                                        .defined => .init,
+                                        .partial_undef => .partial,
+                                        .undef => .uninit,
+                                    };
+                                    slot.undef_loc = if (rhs_val.kind == .defined) null else self.currentLoc();
+                                    slot.val = rhs_val;
                                 }
-                                try self.setMalPathsAtOrigin(state, origin, rhs_mal);
-                            } else if (rhs_mal.len > 0) {
-                                try self.mergeMalPathsAtWildcardOrigin(state, origin, rhs_mal);
-                            }
-
-                            if (origin.alloc_idx < state.items.len) {
-                                const store_path = origin.effectiveFieldPath();
-                                var kept_pts: std.ArrayList(AggPtrTarget) = .empty;
-                                for (state.items[origin.alloc_idx].field_ptr_targets) |existing| {
-                                    if (is_exact and store_path.hasExactPrefix(existing.field_path)) continue;
-                                    try kept_pts.append(self.arena, existing);
+                            } else {
+                                const eff_path = try origin.effectivePath(self.arena);
+                                if (!is_rls_container_init) {
+                                    try finalizeRlsMatchingPath(self.arena, slot, eff_path);
                                 }
-                                if (data.bin_op.rhs.toIndex()) |ri| {
-                                    if (self.agg_ptr_targets.get(ri)) |rhs_pts| {
-                                        for (rhs_pts) |rpt| {
-                                            try kept_pts.append(self.arena, .{
-                                                .field_path = store_path.concat(rpt.field_path),
-                                                .targets = rpt.targets,
-                                                .is_mal_bytes = rpt.is_mal_bytes,
-                                                .is_always_uninit = rpt.is_always_uninit,
-                                                .is_invariant_field = rpt.is_invariant_field,
-                                                .is_out_slice_buf_field = rpt.is_out_slice_buf_field,
-                                            });
+                                if (rls_ba_undef_buf) {
+                                    const parent_path = if (eff_path.len > 0) eff_path[0 .. eff_path.len - 1] else &.{};
+                                    slot.val = try setMalAtPath(self.arena, slot.val, parent_path, false);
+                                } else {
+                                    if (exact and lhs_val.ptr_taint.mal_bytes and rhs_val.kind == .defined) {
+                                        if (data.bin_op.lhs.toIndex()) |lhs_inst| {
+                                            if (tags[@backingInt(lhs_inst)] != .ptr_elem_ptr and tags[@backingInt(lhs_inst)] != .slice_elem_ptr) {
+                                                const parent_path = if (eff_path.len > 0) eff_path[0 .. eff_path.len - 1] else &.{};
+                                                slot.val = try clearMalUnderPath(self.arena, slot.val, parent_path);
+                                            }
                                         }
                                     }
+                                    slot.val = try writeValAtPath(self.arena, slot.val, eff_path, rhs_val, exact);
+                                    if (rhs_val.kind == .defined) {
+                                        if (slot.state == .uninit) {
+                                            slot.state = .partial;
+                                        } else if ((slot.state == .partial or slot.state == .maybe_init) and
+                                            exact and slot.val.kind == .defined)
+                                        {
+                                            slot.state = .init;
+                                            slot.undef_loc = null;
+                                        }
+                                    } else {
+                                        if (slot.state != .uninit) slot.state = .partial;
+                                        slot.undef_loc = self.currentLoc();
+                                    }
                                 }
-                                for (untrusted_out_buf_paths.items) |obp| {
-                                    try kept_pts.append(self.arena, .{
-                                        .field_path = store_path.concat(obp),
-                                        .targets = .{},
-                                        .is_mal_bytes = false,
-                                        .is_always_uninit = true,
-                                    });
-                                }
-                                if (!rhs_origins.isEmpty() or rhs_is_mal_bytes or rhs_is_always_uninit or rhs_is_invariant_field or rhs_is_out_slice_buf_field) {
-                                    try kept_pts.append(self.arena, .{
-                                        .field_path = store_path,
-                                        .targets = rhs_origins,
-                                        .is_mal_bytes = rhs_is_mal_bytes,
-                                        .is_always_uninit = rhs_is_always_uninit,
-                                        .is_invariant_field = rhs_is_invariant_field,
-                                        .is_out_slice_buf_field = rhs_is_out_slice_buf_field,
-                                    });
-                                }
-                                state.items[origin.alloc_idx].field_ptr_targets = kept_pts.items;
-                                if (!origin.is_partial) {
-                                    state.items[origin.alloc_idx].ptr_target_is_untrusted_container =
-                                        if (single_lhs) rhs_is_untrusted else (state.items[origin.alloc_idx].ptr_target_is_untrusted_container or rhs_is_untrusted);
-                                }
+                            }
+                            if (slot.undef_loc == null and (rhs_val.mal_bytes_undef or hasAnyMalBytes(rhs_val))) {
+                                slot.undef_loc = self.currentLoc();
                             }
                         }
                     }
                 },
                 .memset, .memset_safe => {
                     try self.checkValueDefined(data.bin_op.lhs, report_errors);
-                    try self.applyWrite(state, data.bin_op.lhs, self.classifyRefUndef(data.bin_op.rhs), &.{}, .{}, false, false, false, false);
+                    const lhs_val = try self.getVal(data.bin_op.lhs);
+                    const rhs_val = try self.getVal(data.bin_op.rhs);
+                    if (!lhs_val.origins.isEmpty()) {
+                        var lbuf: [MAX_ORIGINS]PtrOrigin = undefined;
+                        const origins = lhs_val.origins.slice(&lbuf);
+                        const multi_origin = origins.len > 1;
+                        for (origins) |origin| {
+                            if (origin.alloc_idx >= state.items.len) continue;
+                            const slot = &state.items[origin.alloc_idx];
+                            const exact = !multi_origin and !origin.has_untracked_offset and !pathHasWildcard(origin.path);
+                            if (!origin.is_partial) {
+                                try finalizeRlsMatchingPath(self.arena, slot, &.{});
+                                if (multi_origin) {
+                                    if (rhs_val.kind == .defined) {
+                                        if (slot.state == .uninit) slot.state = .maybe_init;
+                                    } else {
+                                        if (slot.state != .uninit) slot.state = .partial;
+                                        slot.undef_loc = self.currentLoc();
+                                    }
+                                    slot.val = try joinVal(self.arena, slot.val, rhs_val);
+                                } else {
+                                    slot.state = switch (rhs_val.kind) {
+                                        .defined => .init,
+                                        .partial_undef => .partial,
+                                        .undef => .uninit,
+                                    };
+                                    slot.undef_loc = if (rhs_val.kind == .defined) null else self.currentLoc();
+                                    slot.val = rhs_val;
+                                }
+                            } else {
+                                const eff_path = try origin.effectivePath(self.arena);
+                                try finalizeRlsMatchingPath(self.arena, slot, eff_path);
+                                slot.val = try writeValAtPath(self.arena, slot.val, eff_path, rhs_val, exact);
+                                if (rhs_val.kind == .defined) {
+                                    if (slot.state == .uninit) slot.state = .partial;
+                                } else {
+                                    if (slot.state != .uninit) slot.state = .partial;
+                                    slot.undef_loc = self.currentLoc();
+                                }
+                            }
+                        }
+                    }
                 },
                 .memcpy, .memmove => {
                     try self.checkValueDefined(data.bin_op.lhs, report_errors);
                     try self.checkValueDefined(data.bin_op.rhs, report_errors);
                     try self.checkRead(state, data.bin_op.rhs, report_errors);
-                    try self.applyWrite(state, data.bin_op.lhs, .defined, &.{}, .{}, false, false, false, false);
-                    const dst_origin_list = self.getOrigins(data.bin_op.lhs);
-                    if (!dst_origin_list.isEmpty()) {
+                    const dst_val = try self.getVal(data.bin_op.lhs);
+                    if (!dst_val.origins.isEmpty()) {
+                        const src_info = try self.resolveMemcpySrc(state, data.bin_op.rhs);
                         var dbuf: [MAX_ORIGINS]PtrOrigin = undefined;
-                        const dst_origins = dst_origin_list.slice(&dbuf);
+                        const dst_origins = dst_val.origins.slice(&dbuf);
                         const single_dst = dst_origins.len == 1;
                         for (dst_origins) |dst_origin| {
-                            const src_mal = try self.getMemcpySrcMalPaths(state, data.bin_op.rhs, dst_origin.has_untracked_offset);
-                            const is_exact = single_dst and !dst_origin.has_untracked_offset and !dst_origin.field_path.hasWildcard();
-                            if (is_exact) {
-                                try self.setMalPathsAtOrigin(state, dst_origin, src_mal);
-                            } else if (src_mal.len > 0) {
-                                try self.mergeMalPathsAtWildcardOrigin(state, dst_origin, src_mal);
+                            if (dst_origin.alloc_idx >= state.items.len) continue;
+                            const slot = &state.items[dst_origin.alloc_idx];
+                            if (!dst_origin.is_partial) {
+                                try finalizeRlsMatchingPath(self.arena, slot, &.{});
+                                if (single_dst) {
+                                    slot.state = switch (src_info.array_val.kind) {
+                                        .defined => .init,
+                                        .partial_undef => .partial,
+                                        .undef => .uninit,
+                                    };
+                                    slot.undef_loc = if (src_info.array_val.kind == .defined) null else self.currentLoc();
+                                    slot.val = src_info.array_val;
+                                } else {
+                                    if (src_info.array_val.kind == .defined) {
+                                        if (slot.state == .uninit) slot.state = .maybe_init;
+                                    } else {
+                                        if (slot.state != .uninit) slot.state = .partial;
+                                        slot.undef_loc = self.currentLoc();
+                                    }
+                                    slot.val = try joinVal(self.arena, slot.val, src_info.array_val);
+                                }
+                            } else {
+                                const write_path = if (dst_origin.is_elem_view or !dst_origin.has_untracked_offset)
+                                    dst_origin.path
+                                else
+                                    try dst_origin.effectivePath(self.arena);
+                                try finalizeRlsMatchingPath(self.arena, slot, write_path);
+                                const exact = single_dst and !dst_origin.is_elem_view and !dst_origin.has_untracked_offset and !pathHasWildcard(dst_origin.path);
+                                const write_val = if (dst_origin.is_elem_view or dst_origin.has_untracked_offset) src_info.elem_val else src_info.array_val;
+                                slot.val = try writeValAtPath(self.arena, slot.val, write_path, write_val, exact);
+                                if (write_val.kind == .defined) {
+                                    if (slot.state == .uninit) {
+                                        slot.state = .partial;
+                                    } else if ((slot.state == .partial or slot.state == .maybe_init) and exact and slot.val.kind == .defined) {
+                                        slot.state = .init;
+                                        slot.undef_loc = null;
+                                    }
+                                } else {
+                                    if (slot.state != .uninit) slot.state = .partial;
+                                    slot.undef_loc = self.currentLoc();
+                                }
                             }
-                            if (dst_origin.alloc_idx < state.items.len) {
-                                state.items[dst_origin.alloc_idx].rls_finalized = true;
-                                const src_pts = try self.getMemcpySrcFieldPtrTargets(state, data.bin_op.rhs, dst_origin.has_untracked_offset);
-                                const dst_path = dst_origin.effectiveFieldPath();
-                                var kept_pts: std.ArrayList(AggPtrTarget) = .empty;
-                                for (state.items[dst_origin.alloc_idx].field_ptr_targets) |existing| {
-                                    if (is_exact and dst_path.hasExactPrefix(existing.field_path)) continue;
-                                    try kept_pts.append(self.arena, existing);
-                                }
-                                for (src_pts) |spt| {
-                                    try kept_pts.append(self.arena, .{
-                                        .field_path = dst_path.concat(spt.field_path),
-                                        .targets = spt.targets,
-                                        .is_mal_bytes = spt.is_mal_bytes,
-                                        .is_always_uninit = spt.is_always_uninit,
-                                        .is_invariant_field = spt.is_invariant_field,
-                                        .is_out_slice_buf_field = spt.is_out_slice_buf_field,
-                                    });
-                                }
-                                state.items[dst_origin.alloc_idx].field_ptr_targets = kept_pts.items;
+                            if (slot.undef_loc == null and (src_info.array_val.mal_bytes_undef or hasAnyMalBytes(src_info.array_val))) {
+                                slot.undef_loc = self.currentLoc();
                             }
                         }
                     }
@@ -3752,109 +3151,26 @@ const UninitChecker = struct {
                 .load => {
                     try self.checkValueDefined(data.ty_op.operand, report_errors);
                     try self.checkRead(state, data.ty_op.operand, report_errors);
-                    if (data.ty_op.operand.toIndex()) |op_inst| {
-                        if (self.arg_untrusted_containers.contains(op_inst)) {
-                            try self.arg_untrusted_containers.put(self.arena, inst, {});
-                        }
-                        if (self.out_slice_buf_field_ptrs.contains(op_inst)) {
-                            try self.always_uninit_ptrs.put(self.arena, inst, {});
-                        }
-                    }
-                    const op_origins = self.getOrigins(data.ty_op.operand);
-                    if (!op_origins.isEmpty()) {
+                    const ptr_val = try self.getVal(data.ty_op.operand);
+                    var res: AbsVal = .{};
+                    if (!ptr_val.origins.isEmpty()) {
                         var obuf: [MAX_ORIGINS]PtrOrigin = undefined;
-                        var merged_targets: OriginList = .{};
-                        var loaded_pts: std.ArrayList(AggPtrTarget) = .empty;
-                        var loaded_mal: std.ArrayList(MalFieldPath) = .empty;
-                        var loaded_undef_paths: std.ArrayList(MalFieldPath) = .empty;
-                        for (op_origins.slice(&obuf)) |origin| {
-                            if (origin.alloc_idx < state.items.len) {
-                                state.items[origin.alloc_idx].rls_finalized = true;
-                            }
-                            if (!origin.is_partial and origin.alloc_idx < state.items.len) {
-                                merged_targets = try OriginList.join(self.arena, merged_targets, state.items[origin.alloc_idx].ptr_targets);
-                                if (state.items[origin.alloc_idx].ptr_target_is_mal_bytes) {
-                                    try self.mal_bytes_ptrs.put(self.arena, inst, {});
-                                }
-                                if (state.items[origin.alloc_idx].ptr_target_is_always_uninit) {
-                                    try self.always_uninit_ptrs.put(self.arena, inst, {});
-                                }
-                                if (state.items[origin.alloc_idx].ptr_target_is_invariant_field) {
-                                    try self.invariant_field_ptrs.put(self.arena, inst, {});
-                                }
-                                if (state.items[origin.alloc_idx].ptr_target_is_out_slice_buf_field) {
-                                    try self.out_slice_buf_field_ptrs.put(self.arena, inst, {});
-                                }
-                                if (state.items[origin.alloc_idx].ptr_target_is_untrusted_container) {
-                                    try self.arg_untrusted_containers.put(self.arena, inst, {});
-                                }
-                            }
-                            const eff_path = origin.effectiveFieldPath();
-                            if (origin.alloc_idx < state.items.len and
-                                state.items[origin.alloc_idx].field_ptr_targets.len > 0)
-                            {
-                                for (state.items[origin.alloc_idx].field_ptr_targets) |fpt| {
-                                    if (fpt.field_path.len == eff_path.len and fpt.field_path.matchesPrefixWildcard(eff_path)) {
-                                        merged_targets = try OriginList.join(self.arena, merged_targets, fpt.targets);
-                                        if (fpt.is_mal_bytes) {
-                                            try self.mal_bytes_ptrs.put(self.arena, inst, {});
-                                        }
-                                        if (fpt.is_always_uninit) {
-                                            try self.always_uninit_ptrs.put(self.arena, inst, {});
-                                        }
-                                        if (fpt.is_invariant_field) {
-                                            try self.invariant_field_ptrs.put(self.arena, inst, {});
-                                        }
-                                        if (fpt.is_out_slice_buf_field) {
-                                            try self.out_slice_buf_field_ptrs.put(self.arena, inst, {});
-                                        }
-                                    } else if (fpt.field_path.stripPrefixWildcard(eff_path)) |sub| {
-                                        try loaded_pts.append(self.arena, .{
-                                            .field_path = sub,
-                                            .targets = fpt.targets,
-                                            .is_mal_bytes = fpt.is_mal_bytes,
-                                            .is_always_uninit = fpt.is_always_uninit,
-                                            .is_invariant_field = fpt.is_invariant_field,
-                                            .is_out_slice_buf_field = fpt.is_out_slice_buf_field,
-                                        });
-                                    }
-                                }
-                            }
-                            if (origin.alloc_idx < state.items.len and
-                                state.items[origin.alloc_idx].mal_undef_paths.len > 0)
-                            {
-                                for (state.items[origin.alloc_idx].mal_undef_paths) |mp| {
-                                    if (mp.stripPrefixWildcard(eff_path)) |sub| {
-                                        try loaded_mal.append(self.arena, sub);
-                                    } else if (mp.truncated and mp.len < eff_path.len and mp.matchesPrefixWildcard(eff_path)) {
-                                        try loaded_mal.append(self.arena, .{ .truncated = true });
-                                    }
-                                }
-                            }
-                            if (origin.alloc_idx < state.items.len and
-                                state.items[origin.alloc_idx].has_exact_field_undefs and
-                                state.items[origin.alloc_idx].undef_paths.len > 0)
-                            {
-                                for (state.items[origin.alloc_idx].undef_paths) |up| {
-                                    if (up.stripPrefixWildcard(eff_path)) |sub| {
-                                        try loaded_undef_paths.append(self.arena, sub);
-                                    }
-                                }
-                            }
+                        for (ptr_val.origins.slice(&obuf)) |origin| {
+                            if (origin.alloc_idx >= state.items.len) continue;
+                            const eff_path = try origin.effectivePath(self.arena);
+                            try finalizeRlsMatchingPath(self.arena, &state.items[origin.alloc_idx], eff_path);
+                            const loaded = try projectPath(self.arena, state.items[origin.alloc_idx].val, eff_path);
+                            res = try joinVal(self.arena, res, loaded);
                         }
-                        if (!merged_targets.isEmpty()) {
-                            try self.ptr_origins.put(self.arena, inst, merged_targets);
-                        }
-                        if (loaded_pts.items.len > 0) {
-                            try self.agg_ptr_targets.put(self.arena, inst, loaded_pts.items);
-                        }
-                        if (loaded_mal.items.len > 0) {
-                            try self.mal_empty_aggs.put(self.arena, inst, loaded_mal.items);
-                        }
-                        if (loaded_undef_paths.items.len > 0) {
-                            try self.undef_field_paths.put(self.arena, inst, loaded_undef_paths.items);
-                        }
+                    } else if (ptr_val.deref) |d| {
+                        res = d.*;
                     }
+                    if (ptr_val.is_untrusted_container and
+                        typeMayContainUntrustedZestContainer(self.zcu, air.typeOfIndex(inst, ip), 0))
+                    {
+                        res.is_untrusted_container = true;
+                    }
+                    try self.setInstVal(inst, res);
                 },
                 .ret_load => {
                     try self.checkValueDefined(data.un_op, report_errors);
@@ -3864,47 +3180,62 @@ const UninitChecker = struct {
                 .atomic_load => {
                     try self.checkValueDefined(data.atomic_load.ptr, report_errors);
                     try self.checkRead(state, data.atomic_load.ptr, report_errors);
+                    const ptr_val = try self.getVal(data.atomic_load.ptr);
+                    var res: AbsVal = .{};
+                    if (!ptr_val.origins.isEmpty()) {
+                        var obuf: [MAX_ORIGINS]PtrOrigin = undefined;
+                        for (ptr_val.origins.slice(&obuf)) |origin| {
+                            if (origin.alloc_idx >= state.items.len) continue;
+                            const eff_path = try origin.effectivePath(self.arena);
+                            try finalizeRlsMatchingPath(self.arena, &state.items[origin.alloc_idx], eff_path);
+                            const loaded = try projectPath(self.arena, state.items[origin.alloc_idx].val, eff_path);
+                            res = try joinVal(self.arena, res, loaded);
+                        }
+                    } else if (ptr_val.deref) |d| {
+                        res = d.*;
+                    }
+                    try self.setInstVal(inst, res);
                 },
                 .atomic_rmw => {
+                    const rmw = air.extraData(Air.AtomicRmw, data.pl_op.payload).data;
                     try self.checkValueDefined(data.pl_op.operand, report_errors);
                     try self.checkRead(state, data.pl_op.operand, report_errors);
+                    try self.checkValueDefined(rmw.operand, report_errors);
                 },
                 .cmpxchg_weak, .cmpxchg_strong => {
                     const cx = air.extraData(Air.Cmpxchg, data.ty_pl.payload).data;
                     try self.checkValueDefined(cx.ptr, report_errors);
                     try self.checkRead(state, cx.ptr, report_errors);
+                    try self.checkValueDefined(cx.expected_value, report_errors);
+                    try self.checkValueDefined(cx.new_value, report_errors);
                 },
                 .slice_elem_val, .ptr_elem_val => {
                     try self.checkValueDefined(data.bin_op.lhs, report_errors);
                     try self.checkRead(state, data.bin_op.lhs, report_errors);
                     try self.checkValueDefined(data.bin_op.rhs, report_errors);
-                    if (data.bin_op.lhs.toIndex()) |lhs_inst| {
-                        const elem_ty = air.typeOfIndex(inst, ip);
-                        if (self.arg_untrusted_containers.contains(lhs_inst) and
-                            typeMayContainUntrustedZestContainer(self.zcu, elem_ty, 0))
-                        {
-                            try self.arg_untrusted_containers.put(self.arena, inst, {});
-                            var ba_paths: std.ArrayList(MalFieldPath) = .empty;
-                            var out_buf_paths: std.ArrayList(MalFieldPath) = .empty;
-                            try self.collectTypeZestContainerPaths(elem_ty, .{}, &ba_paths, &out_buf_paths, 0);
-                            if (ba_paths.items.len > 0) {
-                                try self.mal_empty_aggs.put(self.arena, inst, ba_paths.items);
-                            }
-                            if (out_buf_paths.items.len > 0) {
-                                const pts = try self.arena.alloc(AggPtrTarget, out_buf_paths.items.len);
-                                for (out_buf_paths.items, 0..) |obp, oi| {
-                                    pts[oi] = .{
-                                        .field_path = obp,
-                                        .targets = .{},
-                                        .is_mal_bytes = false,
-                                        .is_always_uninit = true,
-                                    };
-                                }
-                                try self.agg_ptr_targets.put(self.arena, inst, pts);
-                            }
+                    const lhs_val = try self.getVal(data.bin_op.lhs);
+                    var res: AbsVal = .{};
+                    if (!lhs_val.origins.isEmpty()) {
+                        var obuf: [MAX_ORIGINS]PtrOrigin = undefined;
+                        for (lhs_val.origins.slice(&obuf)) |origin| {
+                            if (origin.alloc_idx >= state.items.len) continue;
+                            const eff_path = try origin.effectivePath(self.arena);
+                            try finalizeRlsMatchingPath(self.arena, &state.items[origin.alloc_idx], eff_path);
+                            const elem_path = if (origin.is_elem_view) eff_path else try appendPathElem(self.arena, eff_path, null);
+                            const loaded = try projectPath(self.arena, state.items[origin.alloc_idx].val, elem_path);
+                            res = try joinVal(self.arena, res, loaded);
                         }
-                        try self.propagateAggPtrTargetsThroughPrefix(inst, lhs_inst, MalFieldPath.appendWildcard(.{}));
+                    } else {
+                        res = try projectVal(self.arena, targetVal(lhs_val), null);
                     }
+                    if (lhs_val.is_untrusted_container) {
+                        const elem_ty = air.typeOfIndex(inst, ip);
+                        if (typeMayContainUntrustedZestContainer(self.zcu, elem_ty, 0)) {
+                            res = try joinVal(self.arena, res, try self.buildUntrustedTypeVal(elem_ty, true, 0, 0));
+                            res.is_untrusted_container = true;
+                        }
+                    }
+                    try self.setInstVal(inst, res);
                 },
                 .is_null_ptr, .is_non_null_ptr, .is_err_ptr, .is_non_err_ptr => {
                     try self.checkValueDefined(data.un_op, report_errors);
@@ -3917,6 +3248,7 @@ const UninitChecker = struct {
                     const is_do_not_opt = isStdMemDoNotOptimizeAway(self.zcu, call.callee);
                     const orig_nav = resolveOrigCalleeNav(self.zcu, call.callee);
                     const is_std_callee = if (orig_nav) |n| isStdModNav(self.zcu, n) else false;
+                    const mal_call_kind = classifyMultiArrayListCall(self.zcu, call.callee);
                     for (call.args, 0..) |arg, arg_idx| {
                         try self.checkValueDefined(arg, report_errors);
                         const arg_ty = air.typeOf(arg, ip);
@@ -3924,149 +3256,154 @@ const UninitChecker = struct {
                             if (!(is_out_slice_init and arg_idx == 0)) {
                                 try self.checkRead(state, arg, report_errors);
                             }
+                            const arg_val = try self.getVal(arg);
                             {
                                 var obuf: [MAX_ORIGINS]PtrOrigin = undefined;
-                                for (self.getOrigins(arg).slice(&obuf)) |ao| {
+                                for (arg_val.origins.slice(&obuf)) |ao| {
                                     if (ao.alloc_idx < state.items.len) {
-                                        state.items[ao.alloc_idx].rls_finalized = true;
+                                        try finalizeRlsMatchingPath(self.arena, &state.items[ao.alloc_idx], ao.path);
                                     }
                                 }
                             }
                             if (self.cur_is_zest and report_errors and !is_do_not_opt and
                                 arg_ty.zigTypeTag(self.zcu) == .pointer and arg_ty.ptrIsMutable(self.zcu))
                             {
-                                if (arg.toIndex()) |arg_inst| {
-                                    if (self.invariant_field_ptrs.contains(arg_inst)) {
-                                        return reportError(
-                                            self.zcu,
-                                            self.anal_unit,
-                                            self.resolveLoc(self.currentLoc()),
-                                            null,
-                                            "zest.uninit.read: direct mutation of internal container field breaks initialized-prefix invariant",
-                                            .{},
-                                        );
-                                    }
+                                if (arg_val.ptr_taint.invariant_field) {
+                                    return reportError(
+                                        self.zcu,
+                                        self.anal_unit,
+                                        self.resolveLoc(self.currentLoc()),
+                                        null,
+                                        "zest.uninit.read: direct mutation of internal container field breaks initialized-prefix invariant",
+                                        .{},
+                                    );
                                 }
                             }
                             if (!is_do_not_opt and
                                 arg_ty.zigTypeTag(self.zcu) == .pointer and
-                                arg_ty.ptrSize(self.zcu) != .slice and
-                                arg_ty.ptrIsMutable(self.zcu))
+                                arg_ty.ptrIsMutable(self.zcu) and
+                                !arg_val.origins.isEmpty())
                             {
-                                const recv_ty = arg_ty.childType(self.zcu);
-                                if (isMultiArrayListStructType(self.zcu, recv_ty)) {
-                                    const arg_origins = self.getOrigins(arg);
-                                    if (arg_origins.count() == 1) {
-                                        const origin = arg_origins.first.?;
-                                        if (!origin.has_untracked_offset and !origin.field_path.hasWildcard()) {
-                                            try self.clearMalPathsUnder(state, origin.alloc_idx, origin.field_path);
-                                        }
-                                    }
-                                } else if (arg_idx == 0 and
-                                    isBoundedArrayStructType(self.zcu, recv_ty) and
-                                    isBoundedArrayShrinkCall(self.zcu, call.callee))
-                                {
-                                    const arg_origins = self.getOrigins(arg);
-                                    var obuf: [MAX_ORIGINS]PtrOrigin = undefined;
-                                    const origins = arg_origins.slice(&obuf);
-                                    const single = origins.len == 1;
-                                    const ba_empty = [1]MalFieldPath{.{}};
-                                    for (origins) |origin| {
-                                        if (single and !origin.has_untracked_offset and !origin.field_path.hasWildcard()) {
-                                            try self.setMalPathsAtOrigin(state, origin, &ba_empty);
-                                        } else {
-                                            try self.mergeMalPathsAtWildcardOrigin(state, origin, &ba_empty);
-                                        }
-                                    }
-                                } else if (!is_std_callee and typeMayContainUntrustedZestContainer(self.zcu, recv_ty, 0)) {
-                                    var arg_ba_paths: std.ArrayList(MalFieldPath) = .empty;
-                                    var arg_out_buf_paths: std.ArrayList(MalFieldPath) = .empty;
-                                    try self.collectTypeZestContainerPaths(recv_ty, .{}, &arg_ba_paths, &arg_out_buf_paths, 0);
-                                    const arg_origins = self.getOrigins(arg);
-                                    var obuf: [MAX_ORIGINS]PtrOrigin = undefined;
-                                    const origins = arg_origins.slice(&obuf);
-                                    const single = origins.len == 1;
-                                    for (origins) |origin| {
-                                        if (arg_ba_paths.items.len > 0) {
-                                            if (single and !origin.has_untracked_offset and !origin.field_path.hasWildcard()) {
-                                                try self.setMalPathsAtOrigin(state, origin, arg_ba_paths.items);
-                                            } else {
-                                                try self.mergeMalPathsAtWildcardOrigin(state, origin, arg_ba_paths.items);
+                                if (arg_ty.ptrSize(self.zcu) == .slice) {
+                                    const elem_ty = arg_ty.childType(self.zcu);
+                                    if (!is_std_callee and typeMayContainUntrustedZestContainer(self.zcu, elem_ty, 0)) {
+                                        const untrusted_val = try self.buildUntrustedTypeVal(elem_ty, true, 0, 0);
+                                        if (!isTrivialDefined(untrusted_val)) {
+                                            var obuf: [MAX_ORIGINS]PtrOrigin = undefined;
+                                            for (arg_val.origins.slice(&obuf)) |origin| {
+                                                if (origin.alloc_idx >= state.items.len) continue;
+                                                const eff_path = try origin.effectivePath(self.arena);
+                                                const elem_path = if (origin.is_elem_view)
+                                                    eff_path
+                                                else
+                                                    try appendPathElem(self.arena, eff_path, null);
+                                                state.items[origin.alloc_idx].val = try writeValAtPath(
+                                                    self.arena,
+                                                    state.items[origin.alloc_idx].val,
+                                                    elem_path,
+                                                    untrusted_val,
+                                                    false,
+                                                );
+                                                state.items[origin.alloc_idx].undef_loc = self.currentLoc();
                                             }
                                         }
-                                        if (arg_out_buf_paths.items.len > 0 and origin.alloc_idx < state.items.len) {
-                                            const base_path = origin.effectiveFieldPath();
-                                            var next_pts: std.ArrayList(AggPtrTarget) = .empty;
-                                            try next_pts.appendSlice(self.arena, state.items[origin.alloc_idx].field_ptr_targets);
-                                            for (arg_out_buf_paths.items) |obp| {
-                                                const full_p = base_path.concat(obp);
-                                                var updated = false;
-                                                for (next_pts.items) |*existing| {
-                                                    if (existing.field_path.eql(full_p)) {
-                                                        existing.is_always_uninit = true;
-                                                        updated = true;
+                                    }
+                                } else {
+                                    const recv_ty = arg_ty.childType(self.zcu);
+                                    if (isMultiArrayListStructType(self.zcu, recv_ty)) {
+                                        switch (mal_call_kind) {
+                                            .alloc_init => {
+                                                if (arg_val.origins.count() == 1) {
+                                                    const origin = arg_val.origins.first.?;
+                                                    if (!origin.has_untracked_offset and !pathHasWildcard(origin.path) and origin.alloc_idx < state.items.len) {
+                                                        state.items[origin.alloc_idx].val = try clearMalUnderPath(
+                                                            self.arena,
+                                                            state.items[origin.alloc_idx].val,
+                                                            origin.path,
+                                                        );
                                                     }
                                                 }
-                                                if (!updated) {
-                                                    try next_pts.append(self.arena, .{
-                                                        .field_path = full_p,
-                                                        .targets = .{},
-                                                        .is_mal_bytes = false,
-                                                        .is_always_uninit = true,
-                                                    });
+                                            },
+                                            .deinit_empty => {
+                                                var obuf: [MAX_ORIGINS]PtrOrigin = undefined;
+                                                const origins = arg_val.origins.slice(&obuf);
+                                                const single = origins.len == 1;
+                                                for (origins) |origin| {
+                                                    if (origin.alloc_idx >= state.items.len) continue;
+                                                    const exact = single and !origin.has_untracked_offset and !pathHasWildcard(origin.path);
+                                                    const eff_path = try origin.effectivePath(self.arena);
+                                                    state.items[origin.alloc_idx].val = try setMalAtPath(
+                                                        self.arena,
+                                                        state.items[origin.alloc_idx].val,
+                                                        eff_path,
+                                                        exact,
+                                                    );
+                                                    state.items[origin.alloc_idx].undef_loc = self.currentLoc();
                                                 }
+                                            },
+                                            .other => {},
+                                        }
+                                    } else if (arg_idx == 0 and
+                                        isBoundedArrayStructType(self.zcu, recv_ty) and
+                                        isBoundedArrayShrinkCall(self.zcu, call.callee))
+                                    {
+                                        var obuf: [MAX_ORIGINS]PtrOrigin = undefined;
+                                        const origins = arg_val.origins.slice(&obuf);
+                                        const single = origins.len == 1;
+                                        for (origins) |origin| {
+                                            if (origin.alloc_idx >= state.items.len) continue;
+                                            const exact = single and !origin.has_untracked_offset and !pathHasWildcard(origin.path);
+                                            const eff_path = try origin.effectivePath(self.arena);
+                                            state.items[origin.alloc_idx].val = try setMalAtPath(
+                                                self.arena,
+                                                state.items[origin.alloc_idx].val,
+                                                eff_path,
+                                                exact,
+                                            );
+                                            state.items[origin.alloc_idx].undef_loc = self.currentLoc();
+                                        }
+                                    } else if (!is_std_callee and typeMayContainUntrustedZestContainer(self.zcu, recv_ty, 0)) {
+                                        const untrusted_val = try self.buildUntrustedTypeVal(recv_ty, true, 0, 0);
+                                        if (!isTrivialDefined(untrusted_val)) {
+                                            var obuf: [MAX_ORIGINS]PtrOrigin = undefined;
+                                            const origins = arg_val.origins.slice(&obuf);
+                                            for (origins) |origin| {
+                                                if (origin.alloc_idx >= state.items.len) continue;
+                                                const eff_path = try origin.effectivePath(self.arena);
+                                                state.items[origin.alloc_idx].val = try writeValAtPath(
+                                                    self.arena,
+                                                    state.items[origin.alloc_idx].val,
+                                                    eff_path,
+                                                    untrusted_val,
+                                                    false,
+                                                );
+                                                state.items[origin.alloc_idx].undef_loc = self.currentLoc();
                                             }
-                                            state.items[origin.alloc_idx].field_ptr_targets = next_pts.items;
                                         }
                                     }
                                 }
                             }
                         }
                     }
+
+                    var ret_val = try self.buildUntrustedTypeVal(ret_ty, !is_out_slice_init, 0, 0);
                     if (is_out_slice_init) {
-                        const buf_arg = call.args[0];
-                        const buf_origins = self.getOrigins(buf_arg);
-                        const buf_is_mal = if (buf_arg.toIndex()) |bi| self.mal_bytes_ptrs.contains(bi) else false;
-                        const buf_is_always_uninit = try self.isRefAlwaysUninitPtr(buf_arg);
-                        if (!buf_origins.isEmpty() or buf_is_mal or buf_is_always_uninit) {
+                        const buf_val = try self.getVal(call.args[0]);
+                        if (!buf_val.origins.isEmpty() or buf_val.ptr_taint.mal_bytes or buf_val.ptr_taint.always_uninit) {
                             if (structFieldIndexByName(self.zcu, ret_ty, "buf")) |buf_idx| {
-                                const pts = try self.arena.alloc(AggPtrTarget, 1);
-                                pts[0] = .{
-                                    .field_path = MalFieldPath.appendField(.{}, buf_idx),
-                                    .targets = buf_origins,
-                                    .is_mal_bytes = buf_is_mal,
-                                    .is_always_uninit = buf_is_always_uninit,
-                                };
-                                try self.agg_ptr_targets.put(self.arena, inst, pts);
+                                ret_val = try putField(self.arena, ret_val, @intCast(buf_idx), .{
+                                    .origins = buf_val.origins,
+                                    .ptr_taint = .{
+                                        .mal_bytes = buf_val.ptr_taint.mal_bytes,
+                                        .always_uninit = buf_val.ptr_taint.always_uninit,
+                                    },
+                                });
                             }
                         }
                     } else if (typeMayContainUntrustedZestContainer(self.zcu, ret_ty, 0)) {
-                        try self.arg_untrusted_containers.put(self.arena, inst, {});
+                        ret_val.is_untrusted_container = true;
                     }
-                    var ba_paths: std.ArrayList(MalFieldPath) = .empty;
-                    var out_buf_paths: std.ArrayList(MalFieldPath) = .empty;
-                    try self.collectTypeZestContainerPaths(
-                        ret_ty,
-                        .{},
-                        &ba_paths,
-                        if (is_out_slice_init) null else &out_buf_paths,
-                        0,
-                    );
-                    if (ba_paths.items.len > 0) {
-                        try self.mal_empty_aggs.put(self.arena, inst, ba_paths.items);
-                    }
-                    if (!is_out_slice_init and out_buf_paths.items.len > 0) {
-                        const pts = try self.arena.alloc(AggPtrTarget, out_buf_paths.items.len);
-                        for (out_buf_paths.items, 0..) |obp, oi| {
-                            pts[oi] = .{
-                                .field_path = obp,
-                                .targets = .{},
-                                .is_mal_bytes = false,
-                                .is_always_uninit = true,
-                            };
-                        }
-                        try self.agg_ptr_targets.put(self.arena, inst, pts);
-                    }
+                    try self.setInstVal(inst, ret_val);
                 },
 
                 // Value consumers (reject direct undefined values)
@@ -4143,8 +3480,49 @@ const UninitChecker = struct {
                 .int_from_float_safe,
                 .int_from_float_optimized_safe,
                 .float_from_int,
+                .error_cast,
+                .unwrap_errunion_err,
+                .wrap_errunion_err,
+                .union_from_enum,
+                .error_set_has_value,
                 => {
                     try self.checkValueDefined(data.ty_op.operand, report_errors);
+                },
+                .array_to_vector => {
+                    try self.setInstVal(inst, try self.getVal(data.ty_op.operand));
+                },
+                .get_union_tag => {
+                    const op_val = try self.getVal(data.ty_op.operand);
+                    if (report_errors and self.cur_is_zest and op_val.kind == .undef) {
+                        return reportError(
+                            self.zcu,
+                            self.anal_unit,
+                            self.resolveLoc(self.currentLoc()),
+                            null,
+                            "zest.uninit.read: read of undefined value",
+                            .{},
+                        );
+                    }
+                },
+                .add_with_overflow,
+                .sub_with_overflow,
+                .mul_with_overflow,
+                .shl_with_overflow,
+                .cmp_vector,
+                .cmp_vector_optimized,
+                => {
+                    const bin = air.extraData(Air.Bin, data.ty_pl.payload).data;
+                    try self.checkValueDefined(bin.lhs, report_errors);
+                    try self.checkValueDefined(bin.rhs, report_errors);
+                },
+                .mul_add => {
+                    const bin = air.extraData(Air.Bin, data.pl_op.payload).data;
+                    try self.checkValueDefined(data.pl_op.operand, report_errors);
+                    try self.checkValueDefined(bin.lhs, report_errors);
+                    try self.checkValueDefined(bin.rhs, report_errors);
+                },
+                .reduce, .reduce_optimized => {
+                    try self.checkValueDefined(data.reduce.operand, report_errors);
                 },
                 .neg,
                 .neg_optimized,
@@ -4165,6 +3543,9 @@ const UninitChecker = struct {
                 .is_non_null,
                 .is_err,
                 .is_non_err,
+                .is_named_enum_value,
+                .tag_name,
+                .error_name,
                 => {
                     try self.checkValueDefined(data.un_op, report_errors);
                 },
@@ -4172,9 +3553,9 @@ const UninitChecker = struct {
                 // Control flow
                 .block => {
                     const blk = air.unwrapBlock(inst);
-                    try self.initBlockResultMaps(inst);
+                    try self.initBlockResult(inst);
                     _ = try self.analyzeBody(blk.body, state, report_errors);
-                    if (!try self.applyBlockResultMaps(inst, state)) {
+                    if (!try self.applyBlockResult(inst, state)) {
                         return .terminated;
                     }
                 },
@@ -4193,29 +3574,16 @@ const UninitChecker = struct {
                         self.cur_is_zest = saved_is_zest;
                     }
 
-                    try self.initBlockResultMaps(inst);
+                    try self.initBlockResult(inst);
                     const exit = try self.analyzeBody(dbg_blk.body, state, report_errors);
-                    if (!try self.applyBlockResultMaps(inst, state) and exit == .terminated) {
+                    if (!try self.applyBlockResult(inst, state) and exit == .terminated) {
                         return .terminated;
                     }
                 },
                 .@"try", .try_cold => {
                     const tr = air.unwrapTry(inst);
-                    try self.recordOrigin(inst, tr.error_union, false, false);
-                    try self.propagatePtrFlags(inst, tr.error_union);
-                    const tr_mal = try self.getMalEmptyPaths(tr.error_union);
-                    if (tr_mal.len > 0) try self.mal_empty_aggs.put(self.arena, inst, tr_mal);
-                    if (tr.error_union.toIndex()) |ei| {
-                        if (self.agg_ptr_targets.get(ei)) |pts| {
-                            try self.agg_ptr_targets.put(self.arena, inst, pts);
-                        }
-                    }
-                    const tr_undef = self.classifyRefUndef(tr.error_union);
-                    if (tr_undef != .defined) {
-                        try self.undef_values.put(self.arena, inst, tr_undef);
-                        const tr_ups = try self.getUndefFieldPaths(tr.error_union);
-                        if (tr_ups.len > 0) try self.undef_field_paths.put(self.arena, inst, tr_ups);
-                    }
+                    try self.checkValueDefined(tr.error_union, report_errors);
+                    try self.setInstVal(inst, try self.getVal(tr.error_union));
                     var err_state = try self.cloneState(state);
                     const saved_dbg = self.cur_dbg;
                     _ = try self.analyzeBody(tr.else_body, &err_state, report_errors);
@@ -4225,8 +3593,7 @@ const UninitChecker = struct {
                     const tp = air.unwrapTryPtr(inst);
                     try self.checkValueDefined(tp.error_union_ptr, report_errors);
                     try self.checkRead(state, tp.error_union_ptr, report_errors);
-                    try self.recordOrigin(inst, tp.error_union_ptr, true, false);
-                    try self.propagatePtrFlags(inst, tp.error_union_ptr);
+                    try self.setInstVal(inst, try self.derivePtrVal(try self.getVal(tp.error_union_ptr), true, false, true));
                     var err_state = try self.cloneState(state);
                     const saved_dbg = self.cur_dbg;
                     _ = try self.analyzeBody(tp.else_body, &err_state, report_errors);
@@ -4271,7 +3638,7 @@ const UninitChecker = struct {
                     const saved_joins = try self.saveBlockJoins();
                     const saved_dbg = self.cur_dbg;
                     var iter: usize = 0;
-                    const max_iters: usize = 6;
+                    const max_iters: usize = 32;
                     while (iter < max_iters) : (iter += 1) {
                         try self.restoreBlockJoins(saved_joins, true);
                         try self.loop_repeats.put(self.arena, inst, null);
@@ -4291,7 +3658,7 @@ const UninitChecker = struct {
                         if (repeat_opt) |repeat_state| {
                             if (!try joinInto(self.arena, &header_state, &repeat_state)) break;
                             if (iter + 1 == max_iters) {
-                                widenChanged(&header_state, &repeat_state);
+                                try widenChanged(self.arena, &header_state, &repeat_state);
                             }
                         } else break;
                     }
@@ -4320,6 +3687,7 @@ const UninitChecker = struct {
                     return .terminated;
                 },
                 .switch_dispatch => {
+                    try self.checkValueDefined(data.br.operand, report_errors);
                     try self.mergeLoopRepeat(data.br.block_inst, state);
                     return .terminated;
                 },

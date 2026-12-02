@@ -1,0 +1,37 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// REF: zest-pg4/part-b
+// DESC: 10-level nested empty MultiArrayList / BoundedArray (> MAX_MAL_PATH = 8) must report uninit read on .bytes and .buffer[0].
+
+const std = @import("std");
+const Item = struct { w: f32, r: f32 };
+const L10 = struct { list: std.MultiArrayList(Item), ba: std.zest.BoundedArray(u32, 4) };
+const L9 = struct { pad: u32, f: L10 };
+const L8 = struct { f: L9 };
+const L7 = struct { arr: [2]L8 };
+const L6 = struct { f: L7 };
+const L5 = struct { f: L6 };
+const L4 = struct { f: L5 };
+const L3 = struct { f: L4 };
+const L2 = struct { f: L3 };
+const L1 = struct { f: L2 };
+
+fn badBa() u32 {
+    var h: L1 = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .arr = .{
+        .{ .f = .{ .pad = 1, .f = .{ .list = .empty, .ba = .{ .buffer = @splat(1), .len = 0 } } } },
+        .{ .f = .{ .pad = 2, .f = .{ .list = .empty, .ba = .{} } } },
+    } } } } } } } };
+    std.mem.doNotOptimizeAway(&h);
+    return h.f.f.f.f.f.f.arr[1].f.f.ba.buffer[0];
+}
+
+pub fn main() void {
+    var h: L1 = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .arr = .{
+        .{ .f = .{ .pad = 1, .f = .{ .list = .empty, .ba = .{} } } },
+        .{ .f = .{ .pad = 2, .f = .{ .list = .empty, .ba = .{} } } },
+    } } } } } } } };
+    std.mem.doNotOptimizeAway(&h);
+    const bad = h.f.f.f.f.f.f.arr[1].f.f.list.bytes;
+    std.mem.doNotOptimizeAway(bad);
+    std.mem.doNotOptimizeAway(badBa());
+}

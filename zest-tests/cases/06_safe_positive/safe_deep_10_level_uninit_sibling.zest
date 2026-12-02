@@ -1,0 +1,39 @@
+// EXPECT-OK
+// PASS: 0
+// REF: zest-pg4/part-b
+// DESC: Reading an initialized sibling field at depth 10 next to an undefined sibling field must pass without truncation false positives.
+
+const std = @import("std");
+
+const Leaf = struct {
+    ok: u32,
+    bad: u32,
+};
+const L9 = struct { pad: u32, leaf: Leaf };
+const L8 = struct { f: L9 };
+const L7 = struct { arr: [2]L8 };
+const L6 = struct { f: L7 };
+const L5 = struct { f: L6 };
+const L4 = struct { f: L5 };
+const L3 = struct { f: L4 };
+const L2 = struct { f: L3 };
+const L1 = struct { f: L2 };
+
+fn readSibling(cond: bool) u32 {
+    var h: L1 = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .arr = .{
+        .{ .f = .{ .pad = 1, .leaf = .{ .ok = 42, .bad = 99 } } },
+        .{ .f = .{ .pad = 2, .leaf = .{ .ok = 7, .bad = if (cond) undefined else 11 } } },
+    } } } } } } } };
+    h.f.f.f.f.f.f.arr[0].f.pad = 3;
+    const s: L1 = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .arr = .{
+        .{ .f = .{ .pad = 1, .leaf = .{ .ok = 42, .bad = 99 } } },
+        .{ .f = .{ .pad = 2, .leaf = .{ .ok = 10, .bad = if (cond) undefined else 11 } } },
+    } } } } } } } };
+    return h.f.f.f.f.f.f.arr[1].f.leaf.ok + s.f.f.f.f.f.f.arr[1].f.leaf.ok;
+}
+
+pub fn main() void {
+    var cond: bool = true;
+    std.mem.doNotOptimizeAway(&cond);
+    if (readSibling(cond) != 17) @panic("sibling");
+}
