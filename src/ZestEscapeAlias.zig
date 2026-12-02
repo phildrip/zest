@@ -106,11 +106,16 @@ const Borrow = struct {
     spill_origin_inst: ?Air.Inst.Index = null,
 };
 
+const OpaquePlace = struct {
+    place: Place,
+    is_mut: bool = true,
+};
+
 const AllocState = struct {
     escape_provs: []const EscapeSource = &.{},
     stored_places: []const Place = &.{},
     stored_field_places: []const StoredPlace = &.{},
-    stored_opaque_field_places: []const Place = &.{},
+    stored_opaque_field_places: []const OpaquePlace = &.{},
     stored_split_pairs: []const StoredSplitPair = &.{},
     stored_borrows: []const Borrow = &.{},
     out_slice_paths: []const ProjPath = &.{},
@@ -150,7 +155,7 @@ const ExitKind = enum {
 const InstVal = struct {
     escape: []const EscapeSource = &.{},
     places: []const Place = &.{},
-    opaque_field_places: []const Place = &.{},
+    opaque_field_places: []const OpaquePlace = &.{},
     split_pair: ?SplitPair = null,
     nested_split_pairs: []const StoredSplitPair = &.{},
     field_borrows: []const Borrow = &.{},
@@ -2488,6 +2493,70 @@ const Checker = struct {
         return out.items;
     }
 
+    fn opaquePlaceListEql(a: []const OpaquePlace, b: []const OpaquePlace) bool {
+        if (a.len != b.len) return false;
+        for (a, b) |x, y| {
+            if (x.is_mut != y.is_mut or !placeEql(x.place, y.place)) return false;
+        }
+        return true;
+    }
+
+    fn allOpaquePlacesReadOnly(ops: []const OpaquePlace) bool {
+        for (ops) |op| {
+            if (op.is_mut) return false;
+        }
+        return ops.len > 0;
+    }
+
+    fn clampOpaquePlacesForType(
+        self: *const Checker,
+        ops: []const OpaquePlace,
+        ty: Type,
+    ) Allocator.Error![]const OpaquePlace {
+        if (ops.len == 0 or typeCanContainMutablePtrOrSlice(ty, self.zcu)) return ops;
+        const out = try self.arena.alloc(OpaquePlace, ops.len);
+        for (ops, 0..) |op, i| {
+            out[i] = .{ .place = op.place, .is_mut = false };
+        }
+        return out;
+    }
+
+    fn opaquePlacesCanMutField(
+        self: *const Checker,
+        ops: []const OpaquePlace,
+        field_ty: Type,
+    ) bool {
+        if (self.ptrTypeForcesReadonly(field_ty)) return false;
+        if (isMutablePtrOrSlice(field_ty, self.zcu)) return true;
+        for (ops) |op| {
+            if (op.is_mut) return true;
+        }
+        return false;
+    }
+
+    fn mergeOpaquePlaceLists(
+        self: *const Checker,
+        a: []const OpaquePlace,
+        b: []const OpaquePlace,
+    ) Allocator.Error![]const OpaquePlace {
+        if (b.len == 0) return a;
+        if (a.len == 0) return try self.arena.dupe(OpaquePlace, b);
+        var out: std.ArrayList(OpaquePlace) = .empty;
+        try out.appendSlice(self.arena, a);
+        for (b) |item| {
+            var found = false;
+            for (out.items) |*existing| {
+                if (placeEql(existing.place, item.place)) {
+                    existing.is_mut = existing.is_mut or item.is_mut;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) try out.append(self.arena, item);
+        }
+        return out.items;
+    }
+
     fn mergeSplitPairs(self: *const Checker, a: ?SplitPair, b: ?SplitPair) Allocator.Error!?SplitPair {
         const av = a orelse return b;
         const bv = b orelse return a;
@@ -2672,9 +2741,12 @@ const Checker = struct {
             d.stored_field_places = try self.mergeStoredFieldPlaces(d.stored_field_places, s.stored_field_places);
             if (d.stored_field_places.len != prev_fplen) changed = true;
 
-            const prev_oplen = d.stored_opaque_field_places.len;
-            d.stored_opaque_field_places = try self.mergePlaceLists(d.stored_opaque_field_places, s.stored_opaque_field_places);
-            if (d.stored_opaque_field_places.len != prev_oplen) changed = true;
+            const prev_ofp = d.stored_opaque_field_places;
+            const merged_ofp = try self.mergeOpaquePlaceLists(prev_ofp, s.stored_opaque_field_places);
+            if (!opaquePlaceListEql(prev_ofp, merged_ofp)) {
+                d.stored_opaque_field_places = merged_ofp;
+                changed = true;
+            }
 
             const m_ssp = try self.mergeStoredSplitPairs(d.stored_split_pairs, s.stored_split_pairs);
             if (m_ssp.changed) changed = true;
@@ -2760,6 +2832,39 @@ const Checker = struct {
         return single;
     }
 
+    fn singleOpaquePlaceSlice(self: *const Checker, op: OpaquePlace) Allocator.Error![]const OpaquePlace {
+        const single = try self.arena.alloc(OpaquePlace, 1);
+        single[0] = op;
+        return single;
+    }
+
+    fn toPlaces(self: *const Checker, ops: []const OpaquePlace) Allocator.Error![]const Place {
+        if (ops.len == 0) return &.{};
+        const out = try self.arena.alloc(Place, ops.len);
+        for (ops, 0..) |op, i| out[i] = op.place;
+        return out;
+    }
+
+    fn mergeOpaqueAsPlaces(
+        self: *const Checker,
+        dst: []const Place,
+        ops: []const OpaquePlace,
+    ) Allocator.Error![]const Place {
+        if (ops.len == 0) return dst;
+        return self.mergePlaceLists(dst, try self.toPlaces(ops));
+    }
+
+    fn placesToOpaque(
+        self: *const Checker,
+        ps: []const Place,
+        is_mut: bool,
+    ) Allocator.Error![]const OpaquePlace {
+        if (ps.len == 0) return &.{};
+        const out = try self.arena.alloc(OpaquePlace, ps.len);
+        for (ps, 0..) |p, i| out[i] = .{ .place = p, .is_mut = is_mut };
+        return out;
+    }
+
     fn getEscape(self: *const Checker, ref: Air.Inst.Ref) []const EscapeSource {
         const inst = ref.toIndex() orelse return &.{};
         return self.getInstVal(inst).escape;
@@ -2770,7 +2875,7 @@ const Checker = struct {
         (try self.getOrCreateInstVal(inst)).escape = provs;
     }
 
-    fn getOpaqueFieldPlaces(self: *const Checker, ref: Air.Inst.Ref) []const Place {
+    fn getOpaqueFieldPlaces(self: *const Checker, ref: Air.Inst.Ref) []const OpaquePlace {
         const inst = ref.toIndex() orelse return &.{};
         return self.getInstVal(inst).opaque_field_places;
     }
@@ -2779,19 +2884,19 @@ const Checker = struct {
         return p.root == .call_buf and p.projs.len == 0 and p.splits.len == 0;
     }
 
-    fn stripUnadornedCallBufs(self: *const Checker, ps: []const Place) Allocator.Error![]const Place {
+    fn stripUnadornedCallBufsOpaque(self: *const Checker, ops: []const OpaquePlace) Allocator.Error![]const OpaquePlace {
         var has_call_buf = false;
-        for (ps) |p| {
-            if (isUnadornedOwnedCallBuf(p)) {
+        for (ops) |op| {
+            if (isUnadornedOwnedCallBuf(op.place)) {
                 has_call_buf = true;
                 break;
             }
         }
-        if (!has_call_buf) return ps;
-        var out: std.ArrayList(Place) = .empty;
-        for (ps) |p| {
-            if (!isUnadornedOwnedCallBuf(p)) {
-                try out.append(self.arena, p);
+        if (!has_call_buf) return ops;
+        var out: std.ArrayList(OpaquePlace) = .empty;
+        for (ops) |op| {
+            if (!isUnadornedOwnedCallBuf(op.place)) {
+                try out.append(self.arena, op);
             }
         }
         return out.items;
@@ -3054,7 +3159,7 @@ const Checker = struct {
     ) Allocator.Error!void {
         dst.escape = try self.mergeEscapeLists(dst.escape, src.escape);
         dst.places = try self.mergePlaceLists(dst.places, src.places);
-        dst.opaque_field_places = try self.mergePlaceLists(dst.opaque_field_places, src.opaque_field_places);
+        dst.opaque_field_places = try self.mergeOpaquePlaceLists(dst.opaque_field_places, src.opaque_field_places);
         dst.split_pair = try self.mergeSplitPairs(dst.split_pair, src.split_pair);
         const m_nsp = try self.mergeStoredSplitPairs(dst.nested_split_pairs, src.nested_split_pairs);
         dst.nested_split_pairs = m_nsp.items;
@@ -3132,12 +3237,12 @@ const Checker = struct {
                 isMultiArrayListSliceStruct(unwrapOptAndErr(blk_ty, self.zcu), self.zcu))
             {
                 for (join.res.opaque_field_places) |op| {
-                    if (isUnadornedOwnedCallBuf(op)) continue;
+                    if (isUnadornedOwnedCallBuf(op.place)) continue;
                     try state.borrows.append(self.arena, .{
                         .def_inst = inst,
                         .parent_inst = join.res.borrow_parent,
-                        .place = op,
-                        .is_mut = true,
+                        .place = op.place,
+                        .is_mut = op.is_mut,
                         .is_slice = true,
                         .scope_inst = self.currentScopeInst(),
                         .has_been_used = true,
@@ -3553,11 +3658,10 @@ const Checker = struct {
         return self.ptrTypeForcesReadonly(self.air.typeOf(pi.toRef(), &self.zcu.intern_pool));
     }
 
-    fn hasOnlyReadOnlyOpaqueStoredBorrow(
+    fn hasMutOpaqueStoredBorrow(
         stored_borrows: []const Borrow,
         pp_opt: ?Place,
     ) bool {
-        var saw_ro = false;
         for (stored_borrows) |sb| {
             if (!sb.is_opaque_composite or sb.is_mal_alias) continue;
             if (pp_opt) |pp| {
@@ -3566,10 +3670,9 @@ const Checker = struct {
             } else if (sb.stored_projs.len != 0) {
                 continue;
             }
-            if (sb.is_mut) return false;
-            saw_ro = true;
+            if (sb.is_mut) return true;
         }
-        return saw_ro;
+        return false;
     }
 
     const StoredPathMatch = struct {
@@ -3729,7 +3832,7 @@ const Checker = struct {
         recv: Air.Inst.Ref,
     ) Allocator.Error!OutSliceBacking {
         var out_esc = self.getEscape(recv);
-        var out_places: []const Place = self.getOpaqueFieldPlaces(recv);
+        var out_places: []const Place = try self.toPlaces(self.getOpaqueFieldPlaces(recv));
         var out_arg = self.isArgPtr(recv);
         var out_global = self.getGlobalNav(recv);
 
@@ -3742,9 +3845,9 @@ const Checker = struct {
                 if (out_global == null) out_global = as.global_target;
                 if (pp.projs.len == 0) {
                     out_places = try self.mergePlaceLists(out_places, as.stored_places);
-                    out_places = try self.mergePlaceLists(out_places, as.stored_opaque_field_places);
+                    out_places = try self.mergeOpaqueAsPlaces(out_places, as.stored_opaque_field_places);
                 } else if (hasAnyRangeProj(pp.projs) and as.stored_opaque_field_places.len > 0) {
-                    out_places = try self.mergePlaceLists(out_places, as.stored_opaque_field_places);
+                    out_places = try self.mergeOpaqueAsPlaces(out_places, as.stored_opaque_field_places);
                 }
                 for (as.stored_field_places) |sfp| {
                     if (pp.projs.len == 0 or
@@ -4976,6 +5079,7 @@ const Checker = struct {
         chunk_root: ?Air.Inst.Index = null,
         chunk_idx: u16 = 0,
         is_inner_borrow: bool = false,
+        can_interior_mut: bool = false,
     };
 
     fn collectAllocInnerBorrows(
@@ -5004,6 +5108,7 @@ const Checker = struct {
                 }
             }
             const eff_mut = if (force_readonly) false else sb.is_mut;
+            const inner_can_mut = !force_readonly and !eff_mut and !sb.is_opaque_composite and !self.storedBorrowForcesReadonly(sb);
             var already_in_direct = false;
             for (direct_places) |dp| {
                 if (placeEql(dp, sb.place)) {
@@ -5019,6 +5124,7 @@ const Checker = struct {
                     .ref = ref,
                     .arg_pos = arg_pos,
                     .is_inner_borrow = true,
+                    .can_interior_mut = inner_can_mut,
                 });
             }
             // Synthetic `is_mal_alias` entries point back to the source MultiArrayList value itself
@@ -5042,17 +5148,25 @@ const Checker = struct {
         }
         if (include_opaque_slice and (filter_place == null or !hasFieldProj(filter_place.?.projs))) {
             for (state.allocs[start_aidx].stored_opaque_field_places) |op| {
-                if (isUnadornedOwnedCallBuf(op)) continue;
+                if (isUnadornedOwnedCallBuf(op.place)) continue;
+                const want_mut = !force_readonly and op.is_mut;
                 var already_emitted = false;
                 for (state.allocs[start_aidx].stored_borrows) |sb| {
-                    if (sb.is_opaque_composite and placeEql(sb.place, op)) {
-                        already_emitted = true;
-                        break;
+                    if (sb.is_opaque_composite and placeEql(sb.place, op.place)) {
+                        if (filter_place) |fp| {
+                            if (!matchStoredProjs(sb.stored_projs, fp.projs, true, true).matched) continue;
+                        }
+                        if (sb.is_mut or !want_mut) {
+                            already_emitted = true;
+                            break;
+                        }
                     }
                 }
                 if (!already_emitted) {
-                    for (out.items) |existing| {
-                        if (existing.arg_pos == arg_pos and existing.ref == ref and placeEql(existing.place, op)) {
+                    for (out.items) |*existing| {
+                        if (existing.arg_pos == arg_pos and existing.ref == ref and placeEql(existing.place, op.place)) {
+                            if (want_mut and !existing.is_mut) existing.is_mut = true;
+                            existing.is_slice = true;
                             already_emitted = true;
                             break;
                         }
@@ -5060,8 +5174,8 @@ const Checker = struct {
                 }
                 if (already_emitted) continue;
                 try out.append(self.arena, .{
-                    .place = op,
-                    .is_mut = !force_readonly,
+                    .place = op.place,
+                    .is_mut = want_mut,
                     .is_slice = true,
                     .ref = ref,
                     .arg_pos = arg_pos,
@@ -5089,7 +5203,8 @@ const Checker = struct {
             const elem_ty = unwrapOptAndErr(unwrapped_ty.childType(self.zcu), self.zcu);
             const is_mal_slice_ptr = is_ptr_to_val and unwrapped_ty.ptrSize(self.zcu) == .one and
                 (isMultiArrayListSliceStruct(elem_ty, self.zcu) or isMultiArrayListStruct(elem_ty, self.zcu));
-            const force_readonly = !ptr_is_mut and !typeCanContainMutablePtrOrSlice(elem_ty, self.zcu);
+            const can_interior_mut = !ptr_is_mut and typeCanContainMutablePtrOrSlice(elem_ty, self.zcu);
+            const force_readonly = !ptr_is_mut and !can_interior_mut;
             var visited: std.ArrayList(VisitedAlloc) = .empty;
             if (is_ptr_to_val) {
                 if (ref.toIndex()) |ri| {
@@ -5117,6 +5232,7 @@ const Checker = struct {
                     .is_slice = ptr_is_slice or hasTrailingRange(p),
                     .ref = ref,
                     .arg_pos = arg_pos,
+                    .can_interior_mut = can_interior_mut,
                 });
                 if ((is_ptr_to_val or ptr_is_slice) and p.root == .local_alloc) {
                     try self.collectAllocInnerBorrows(
@@ -5137,7 +5253,7 @@ const Checker = struct {
             return;
         }
         if (ZestCommon.isOutSliceStructType(ty, self.zcu, .{})) {
-            const out_ps = try self.mergePlaceLists(self.getPlaces(ref), self.getOpaqueFieldPlaces(ref));
+            const out_ps = try self.mergeOpaqueAsPlaces(self.getPlaces(ref), self.getOpaqueFieldPlaces(ref));
             if (out_ps.len > 0) {
                 for (out_ps) |p| {
                     try out.append(self.arena, .{
@@ -5181,8 +5297,8 @@ const Checker = struct {
             const has_mut = !is_readonly_mal and typeCanContainMutablePtrOrSlice(ty, self.zcu);
             for (iv.opaque_field_places) |op| {
                 try out.append(self.arena, .{
-                    .place = op,
-                    .is_mut = has_mut,
+                    .place = op.place,
+                    .is_mut = has_mut and op.is_mut,
                     .is_slice = true,
                     .ref = ref,
                     .arg_pos = arg_pos,
@@ -5412,7 +5528,7 @@ const Checker = struct {
             } else {
                 state.allocs[dst_aidx].stored_places = try self.mergePlaceLists(state.allocs[dst_aidx].stored_places, src_state.stored_places);
                 state.allocs[dst_aidx].stored_field_places = try self.mergeStoredFieldPlaces(state.allocs[dst_aidx].stored_field_places, src_state.stored_field_places);
-                state.allocs[dst_aidx].stored_opaque_field_places = try self.mergePlaceLists(state.allocs[dst_aidx].stored_opaque_field_places, src_state.stored_opaque_field_places);
+                state.allocs[dst_aidx].stored_opaque_field_places = try self.mergeOpaquePlaceLists(state.allocs[dst_aidx].stored_opaque_field_places, src_state.stored_opaque_field_places);
                 const m_ssp = try self.mergeStoredSplitPairs(state.allocs[dst_aidx].stored_split_pairs, src_state.stored_split_pairs);
                 state.allocs[dst_aidx].stored_split_pairs = m_ssp.items;
                 state.allocs[dst_aidx].stored_borrows = try self.mergeBorrowLists(state.allocs[dst_aidx].stored_borrows, src_state.stored_borrows);
@@ -5495,8 +5611,8 @@ const Checker = struct {
                     try remapped_sb.append(self.arena, .{
                         .def_inst = null,
                         .parent_inst = null,
-                        .place = op,
-                        .is_mut = true,
+                        .place = op.place,
+                        .is_mut = op.is_mut,
                         .is_slice = true,
                         .scope_inst = null,
                         .has_been_used = true,
@@ -5590,8 +5706,8 @@ const Checker = struct {
             try opaque_sb.append(self.arena, .{
                 .def_inst = null,
                 .parent_inst = null,
-                .place = op,
-                .is_mut = true,
+                .place = op.place,
+                .is_mut = op.is_mut,
                 .is_slice = true,
                 .scope_inst = null,
                 .has_been_used = true,
@@ -5622,14 +5738,14 @@ const Checker = struct {
                 opaque_sb.items,
             );
         }
-        state.allocs[dst_aidx].stored_opaque_field_places = try self.mergePlaceLists(
+        state.allocs[dst_aidx].stored_opaque_field_places = try self.mergeOpaquePlaceLists(
             state.allocs[dst_aidx].stored_opaque_field_places,
             src_state.stored_opaque_field_places,
         );
         if (src_whole) {
-            state.allocs[dst_aidx].stored_opaque_field_places = try self.mergePlaceLists(
+            state.allocs[dst_aidx].stored_opaque_field_places = try self.mergeOpaquePlaceLists(
                 state.allocs[dst_aidx].stored_opaque_field_places,
-                src_state.stored_places,
+                try self.placesToOpaque(src_state.stored_places, true),
             );
         }
     }
@@ -5661,7 +5777,8 @@ const Checker = struct {
 
         const dst_places = self.getPlaces(lhs);
         const src_places = self.getPlaces(rhs);
-        const src_has_mut_ptr = typeCanContainMutablePtrOrSlice(src_elem_ty, self.zcu);
+        const copy_has_mut_ptr = typeCanContainMutablePtrOrSlice(src_elem_ty, self.zcu) or
+            typeCanContainMutablePtrOrSlice(dst_elem_ty, self.zcu);
         for (src_places) |sp| {
             if (sp.root == .local_alloc and sp.root.local_alloc < state.allocs.len) {
                 const src_aidx = sp.root.local_alloc;
@@ -5693,8 +5810,8 @@ const Checker = struct {
                 for (dst_places) |dp| {
                     if (dp.root == .local_alloc and dp.root.local_alloc < state.allocs.len) {
                         const dst_aidx = dp.root.local_alloc;
-                        const single = [1]Place{sp};
-                        state.allocs[dst_aidx].stored_opaque_field_places = try self.mergePlaceLists(
+                        const single = [1]OpaquePlace{.{ .place = sp, .is_mut = copy_has_mut_ptr }};
+                        state.allocs[dst_aidx].stored_opaque_field_places = try self.mergeOpaquePlaceLists(
                             state.allocs[dst_aidx].stored_opaque_field_places,
                             &single,
                         );
@@ -5702,7 +5819,7 @@ const Checker = struct {
                             .def_inst = null,
                             .parent_inst = rhs.toIndex(),
                             .place = sp,
-                            .is_mut = src_has_mut_ptr,
+                            .is_mut = copy_has_mut_ptr,
                             .is_slice = true,
                             .scope_inst = null,
                             .has_been_used = true,
@@ -5757,7 +5874,7 @@ const Checker = struct {
                         .def_inst = null,
                         .parent_inst = cap.ref.toIndex() orelse ref.toIndex(),
                         .place = cap.place,
-                        .is_mut = cap.is_mut,
+                        .is_mut = cap.is_mut or cap.can_interior_mut,
                         .is_slice = cap.is_slice,
                         .scope_inst = null,
                         .has_been_used = true,
@@ -5819,16 +5936,17 @@ const Checker = struct {
         const ofp = self.getOpaqueFieldPlaces(ref);
         if (ofp.len > 0) {
             if (elem_is_mal) {
-                try self.appendMalAliasBorrows(state, aidx, ref.toIndex(), base_projs, ofp);
+                try self.appendMalAliasBorrows(state, aidx, ref.toIndex(), base_projs, try self.toPlaces(ofp));
             } else {
-                const has_mut = typeCanContainMutablePtrOrSlice(elem_ty, self.zcu);
+                const is_readonly_mal = if (ref.toIndex()) |ri| self.readonly_mal_insts.contains(ri) else false;
+                const has_mut = !is_readonly_mal and typeCanContainMutablePtrOrSlice(elem_ty, self.zcu);
                 var new_sb: std.ArrayList(Borrow) = .empty;
                 for (ofp) |op| {
                     try new_sb.append(self.arena, .{
                         .def_inst = null,
                         .parent_inst = ref.toIndex(),
-                        .place = op,
-                        .is_mut = has_mut,
+                        .place = op.place,
+                        .is_mut = has_mut and op.is_mut,
                         .is_slice = true,
                         .scope_inst = null,
                         .has_been_used = true,
@@ -5950,7 +6068,7 @@ const Checker = struct {
             const osp_entry = [1]ProjPath{.{ .projs = base_projs }};
             state.allocs[aidx].out_slice_paths = try self.mergeOutSlicePaths(state.allocs[aidx].out_slice_paths, &osp_entry);
 
-            const ref_places = try self.mergePlaceLists(self.getPlaces(ref), self.getOpaqueFieldPlaces(ref));
+            const ref_places = try self.mergeOpaqueAsPlaces(self.getPlaces(ref), self.getOpaqueFieldPlaces(ref));
             if (ref_places.len > 0) {
                 var new_fp: std.ArrayList(StoredPlace) = .empty;
                 var new_sb: std.ArrayList(Borrow) = .empty;
@@ -5987,7 +6105,7 @@ const Checker = struct {
         const ofp = self.getOpaqueFieldPlaces(ref);
         if (ofp.len > 0) {
             if (isMultiArrayListStruct(ref_ty, self.zcu)) {
-                try self.appendMalAliasBorrows(state, aidx, ref.toIndex(), base_projs, ofp);
+                try self.appendMalAliasBorrows(state, aidx, ref.toIndex(), base_projs, try self.toPlaces(ofp));
             } else {
                 const is_readonly_mal = if (ref.toIndex()) |ri| self.readonly_mal_insts.contains(ri) else false;
                 const has_mut = !is_readonly_mal and typeCanContainMutablePtrOrSlice(ref_ty, self.zcu);
@@ -5996,8 +6114,8 @@ const Checker = struct {
                     try new_sb.append(self.arena, .{
                         .def_inst = null,
                         .parent_inst = ref.toIndex(),
-                        .place = op,
-                        .is_mut = has_mut,
+                        .place = op.place,
+                        .is_mut = has_mut and op.is_mut,
                         .is_slice = true,
                         .scope_inst = null,
                         .has_been_used = true,
@@ -6220,7 +6338,10 @@ const Checker = struct {
                     {
                         try self.setInstVal(inst, .{
                             .arg_ptr = true,
-                            .opaque_field_places = try self.singlePlaceSlice(.{ .root = .{ .param = data.arg.zir_param_index } }),
+                            .opaque_field_places = try self.singleOpaquePlaceSlice(.{
+                                .place = .{ .root = .{ .param = data.arg.zir_param_index } },
+                                .is_mut = typeCanContainMutablePtrOrSlice(ty, self.zcu),
+                            }),
                         });
                     }
                 },
@@ -6280,6 +6401,8 @@ const Checker = struct {
                     const op_is_readonly_mal = if (op.toIndex()) |oi| self.readonly_mal_insts.contains(oi) else false;
                     if (op_is_readonly_mal and tag != .error_cast) {
                         try self.readonly_mal_insts.put(self.arena, inst, {});
+                    } else {
+                        _ = self.readonly_mal_insts.remove(inst);
                     }
 
                     const base_places = self.getPlaces(op);
@@ -6800,18 +6923,23 @@ const Checker = struct {
                     const res_ty = air.typeOfIndex(inst, ip);
                     var out_esc: []const EscapeSource = &.{};
                     var out_places: []const Place = &.{};
-                    var out_opaque_fp: []const Place = &.{};
+                    var out_opaque_fp: []const OpaquePlace = &.{};
                     var out_split: ?SplitPair = null;
                     var out_nested_sp: []const StoredSplitPair = &.{};
                     var out_field_borrows: []const Borrow = &.{};
                     var out_out_slice_paths: []const ProjPath = &.{};
+                    var opaque_mut = false;
 
                     const lhs_ofp = self.getOpaqueFieldPlaces(lhs);
                     if (lhs_ofp.len > 0) {
                         if (isTypedPtrOrSlice(res_ty, self.zcu)) {
-                            out_places = try self.mergePlaceLists(out_places, lhs_ofp);
+                            out_places = try self.mergeOpaqueAsPlaces(out_places, lhs_ofp);
+                            if (self.opaquePlacesCanMutField(lhs_ofp, res_ty)) opaque_mut = true;
                         } else if (typeCanContainPtrOrSlice(res_ty, self.zcu)) {
-                            out_opaque_fp = try self.mergePlaceLists(out_opaque_fp, lhs_ofp);
+                            out_opaque_fp = try self.mergeOpaquePlaceLists(
+                                out_opaque_fp,
+                                try self.clampOpaquePlacesForType(lhs_ofp, res_ty),
+                            );
                         }
                     }
 
@@ -6846,9 +6974,15 @@ const Checker = struct {
                                             if (isTypedPtrOrSlice(res_ty, self.zcu)) {
                                                 const single = [1]Place{fb.place};
                                                 out_places = try self.mergePlaceLists(out_places, &single);
+                                                if (!self.ptrTypeForcesReadonly(res_ty) and
+                                                    (isMutablePtrOrSlice(res_ty, self.zcu) or fb.is_mut))
+                                                {
+                                                    opaque_mut = true;
+                                                }
                                             } else if (typeCanContainPtrOrSlice(res_ty, self.zcu)) {
-                                                const single = [1]Place{fb.place};
-                                                out_opaque_fp = try self.mergePlaceLists(out_opaque_fp, &single);
+                                                const can_mut = typeCanContainMutablePtrOrSlice(res_ty, self.zcu);
+                                                const single = [1]OpaquePlace{.{ .place = fb.place, .is_mut = fb.is_mut and can_mut }};
+                                                out_opaque_fp = try self.mergeOpaquePlaceLists(out_opaque_fp, &single);
                                             }
                                         } else if (isTypedPtrOrSlice(res_ty, self.zcu) or
                                             ZestCommon.isOutSliceStructType(res_ty, self.zcu, .{}))
@@ -6889,7 +7023,7 @@ const Checker = struct {
                                         const elem = elems[k];
                                         out_esc = try self.mergeEscapeLists(out_esc, self.getEscape(elem));
                                         out_places = try self.mergePlaceLists(out_places, self.getPlaces(elem));
-                                        out_opaque_fp = try self.mergePlaceLists(out_opaque_fp, self.getOpaqueFieldPlaces(elem));
+                                        out_opaque_fp = try self.mergeOpaquePlaceLists(out_opaque_fp, self.getOpaqueFieldPlaces(elem));
                                         out_split = try self.mergeSplitPairs(out_split, self.getSplitPair(elem));
                                         const m_nsp = try self.mergeStoredSplitPairs(out_nested_sp, self.getNestedSplitPairs(elem));
                                         out_nested_sp = m_nsp.items;
@@ -6901,7 +7035,7 @@ const Checker = struct {
                                 for (elems) |elem| {
                                     out_esc = try self.mergeEscapeLists(out_esc, self.getEscape(elem));
                                     out_places = try self.mergePlaceLists(out_places, self.getPlaces(elem));
-                                    out_opaque_fp = try self.mergePlaceLists(out_opaque_fp, self.getOpaqueFieldPlaces(elem));
+                                    out_opaque_fp = try self.mergeOpaquePlaceLists(out_opaque_fp, self.getOpaqueFieldPlaces(elem));
                                     out_split = try self.mergeSplitPairs(out_split, self.getSplitPair(elem));
                                     const m_nsp = try self.mergeStoredSplitPairs(out_nested_sp, self.getNestedSplitPairs(elem));
                                     out_nested_sp = m_nsp.items;
@@ -6920,7 +7054,45 @@ const Checker = struct {
                         .nested_split_pairs = out_nested_sp,
                         .field_borrows = out_field_borrows,
                         .out_slice_paths = out_out_slice_paths,
+                        .borrow_parent = lhs.toIndex(),
                     });
+                    if (out_places.len > 0) {
+                        try self.setInstPlaces(inst, out_places);
+                        if (self.cur_is_zest and isTypedPtrOrSlice(res_ty, self.zcu) and
+                            self.isLiveInFuture(inst, cur_pos) and
+                            !self.isUsedOnlyForMemcpyOrMemmove(inst, 0))
+                        {
+                            const is_mut = isMutablePtrOrSlice(res_ty, self.zcu) or opaque_mut;
+                            self.pruneDeadBorrows(state, cur_pos);
+                            for (out_places) |part_place| {
+                                const is_slice = unwrapOptAndErr(res_ty, self.zcu).isSlice(self.zcu) or hasTrailingRange(part_place);
+                                try self.checkBorrowConflict(
+                                    state,
+                                    part_place,
+                                    is_mut,
+                                    is_slice,
+                                    lhs,
+                                    false,
+                                    false,
+                                    cur_pos,
+                                    report_errors,
+                                );
+                            }
+                            for (out_places) |part_place| {
+                                const is_slice = unwrapOptAndErr(res_ty, self.zcu).isSlice(self.zcu) or hasTrailingRange(part_place);
+                                try state.borrows.append(self.arena, .{
+                                    .def_inst = inst,
+                                    .parent_inst = lhs.toIndex(),
+                                    .place = part_place,
+                                    .is_mut = is_mut,
+                                    .is_slice = is_slice,
+                                    .scope_inst = self.currentScopeInst(),
+                                    .has_been_used = true,
+                                    .loc = self.currentLoc(),
+                                });
+                            }
+                        }
+                    }
                 },
                 .agg_field_val => {
                     const sf = air.extraData(Air.StructField, data.ty_pl.payload).data;
@@ -6928,7 +7100,7 @@ const Checker = struct {
                         const agg_val = self.getInstVal(agg_inst);
                         const res_ty = air.typeOfIndex(inst, ip);
                         var out_places: []const Place = &.{};
-                        var out_opaque_fp: []const Place = &.{};
+                        var out_opaque_fp: []const OpaquePlace = &.{};
                         var out_esc: []const EscapeSource = self.getEscape(sf.struct_operand);
                         var out_arg = self.isArgPtr(sf.struct_operand);
                         var out_global = self.getGlobalNav(sf.struct_operand);
@@ -6939,6 +7111,7 @@ const Checker = struct {
                         var out_alloc_borrow_src: ?u32 = null;
                         var saw_split_part = false;
                         var split_is_mut = false;
+                        var opaque_mut = false;
 
                         if (agg_val.split_pair) |sp| {
                             if (sf.field_index == 0 or sf.field_index == 1) {
@@ -6951,9 +7124,13 @@ const Checker = struct {
                         if (agg_val.opaque_field_places.len > 0) {
                             const ofp = agg_val.opaque_field_places;
                             if (isTypedPtrOrSlice(res_ty, self.zcu)) {
-                                out_places = try self.mergePlaceLists(out_places, ofp);
+                                out_places = try self.mergeOpaqueAsPlaces(out_places, ofp);
+                                if (self.opaquePlacesCanMutField(ofp, res_ty)) opaque_mut = true;
                             } else if (typeCanContainPtrOrSlice(res_ty, self.zcu)) {
-                                out_opaque_fp = try self.mergePlaceLists(out_opaque_fp, ofp);
+                                out_opaque_fp = try self.mergeOpaquePlaceLists(
+                                    out_opaque_fp,
+                                    try self.clampOpaquePlacesForType(ofp, res_ty),
+                                );
                             }
                         }
                         for (agg_val.nested_split_pairs) |nssp| {
@@ -6975,9 +7152,15 @@ const Checker = struct {
                                         if (isTypedPtrOrSlice(res_ty, self.zcu)) {
                                             const single = [1]Place{fb.place};
                                             out_places = try self.mergePlaceLists(out_places, &single);
+                                            if (!self.ptrTypeForcesReadonly(res_ty) and
+                                                (isMutablePtrOrSlice(res_ty, self.zcu) or fb.is_mut))
+                                            {
+                                                opaque_mut = true;
+                                            }
                                         } else if (typeCanContainPtrOrSlice(res_ty, self.zcu)) {
-                                            const single = [1]Place{fb.place};
-                                            out_opaque_fp = try self.mergePlaceLists(out_opaque_fp, &single);
+                                            const can_mut = typeCanContainMutablePtrOrSlice(res_ty, self.zcu);
+                                            const single = [1]OpaquePlace{.{ .place = fb.place, .is_mut = fb.is_mut and can_mut }};
+                                            out_opaque_fp = try self.mergeOpaquePlaceLists(out_opaque_fp, &single);
                                         }
                                     } else if (isTypedPtrOrSlice(res_ty, self.zcu) or
                                         ZestCommon.isOutSliceStructType(res_ty, self.zcu, .{}))
@@ -7006,7 +7189,7 @@ const Checker = struct {
                                     if (k % arity == sf.field_index) {
                                         out_esc = try self.mergeEscapeLists(out_esc, self.getEscape(elem));
                                         out_places = try self.mergePlaceLists(out_places, self.getPlaces(elem));
-                                        out_opaque_fp = try self.mergePlaceLists(out_opaque_fp, self.getOpaqueFieldPlaces(elem));
+                                        out_opaque_fp = try self.mergeOpaquePlaceLists(out_opaque_fp, self.getOpaqueFieldPlaces(elem));
                                         out_split = try self.mergeSplitPairs(out_split, self.getSplitPair(elem));
                                         for (self.getNestedSplitPairs(elem)) |nssp| {
                                             try out_nested_sp.append(self.arena, nssp);
@@ -7051,7 +7234,7 @@ const Checker = struct {
                                 self.isLiveInFuture(inst, cur_pos) and
                                 !self.isUsedOnlyForMemcpyOrMemmove(inst, 0))
                             {
-                                const is_mut = isMutablePtrOrSlice(res_ty, self.zcu);
+                                const is_mut = isMutablePtrOrSlice(res_ty, self.zcu) or opaque_mut;
                                 self.pruneDeadBorrows(state, cur_pos);
                                 for (out_places) |part_place| {
                                     const is_slice = saw_split_part or unwrapOptAndErr(res_ty, self.zcu).isSlice(self.zcu) or hasTrailingRange(part_place);
@@ -7306,7 +7489,7 @@ const Checker = struct {
                                     state.allocs[aidx].stored_places,
                                     rhs_places,
                                 );
-                                state.allocs[aidx].stored_opaque_field_places = try self.mergePlaceLists(
+                                state.allocs[aidx].stored_opaque_field_places = try self.mergeOpaquePlaceLists(
                                     state.allocs[aidx].stored_opaque_field_places,
                                     rhs_ofp,
                                 );
@@ -7538,7 +7721,7 @@ const Checker = struct {
                     }
 
                     var loaded_places: []const Place = &.{};
-                    var loaded_opaque_fp: []const Place = &.{};
+                    var loaded_opaque_fp: []const OpaquePlace = &.{};
                     var loaded_split_pair: ?SplitPair = null;
                     var loaded_nested_sp: std.ArrayList(StoredSplitPair) = .empty;
                     var loaded_field_borrows: std.ArrayList(Borrow) = .empty;
@@ -7579,8 +7762,10 @@ const Checker = struct {
                                     if (pp.projs.len == 0) {
                                         loaded_places = try self.mergePlaceLists(loaded_places, state.allocs[aidx].stored_places);
                                         if (state.allocs[aidx].stored_opaque_field_places.len > 0) {
-                                            loaded_opaque_fp = try self.mergePlaceLists(loaded_opaque_fp, state.allocs[aidx].stored_opaque_field_places);
-                                            if (hasOnlyReadOnlyOpaqueStoredBorrow(state.allocs[aidx].stored_borrows, null)) {
+                                            loaded_opaque_fp = try self.mergeOpaquePlaceLists(loaded_opaque_fp, state.allocs[aidx].stored_opaque_field_places);
+                                            if (allOpaquePlacesReadOnly(state.allocs[aidx].stored_opaque_field_places) and
+                                                !hasMutOpaqueStoredBorrow(state.allocs[aidx].stored_borrows, null))
+                                            {
                                                 pp_confirmed_ro_opaque = true;
                                                 loaded_opaque_saw_ro = true;
                                             } else {
@@ -7615,13 +7800,24 @@ const Checker = struct {
                                         }
                                     }
                                     if (pp.projs.len > 0) {
-                                        var pp_saw_opaque_fp = false;
-                                        var pp_matched_non_mut_sb = false;
+                                        const res_forces_ro = self.ptrTypeForcesReadonly(res_ty);
+                                        const res_is_direct_mut = isMutablePtrOrSlice(res_ty, self.zcu);
                                         if (state.allocs[aidx].stored_opaque_field_places.len > 0) {
-                                            loaded_places = try self.mergePlaceLists(loaded_places, state.allocs[aidx].stored_opaque_field_places);
+                                            loaded_places = try self.mergeOpaqueAsPlaces(loaded_places, state.allocs[aidx].stored_opaque_field_places);
                                             saw_stored_slice = true;
                                             pp_matched_stored = true;
-                                            pp_saw_opaque_fp = true;
+                                            if (!res_forces_ro) {
+                                                if (res_is_direct_mut) {
+                                                    saw_stored_slice_mut = true;
+                                                } else {
+                                                    for (state.allocs[aidx].stored_opaque_field_places) |op| {
+                                                        if (op.is_mut) {
+                                                            saw_stored_slice_mut = true;
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
                                         for (state.allocs[aidx].stored_borrows) |sb| {
                                             const m = matchStoredProjs(sb.stored_projs, pp.projs, sb.is_opaque_composite, false);
@@ -7630,16 +7826,14 @@ const Checker = struct {
                                                 loaded_places = try self.mergePlaceLists(loaded_places, &single);
                                                 saw_stored_slice = true;
                                                 pp_matched_stored = true;
-                                                const sb_eff_mut = if (sb.is_opaque_composite and self.ptrTypeForcesReadonly(res_ty)) false else sb.is_mut;
+                                                const sb_eff_mut = if (sb.is_opaque_composite)
+                                                    (!res_forces_ro and (res_is_direct_mut or sb.is_mut))
+                                                else
+                                                    sb.is_mut;
                                                 if (sb_eff_mut) {
                                                     saw_stored_slice_mut = true;
-                                                } else {
-                                                    pp_matched_non_mut_sb = true;
                                                 }
                                             }
-                                        }
-                                        if (pp_saw_opaque_fp and !pp_matched_non_mut_sb and !self.ptrTypeForcesReadonly(res_ty)) {
-                                            saw_stored_slice_mut = true;
                                         }
                                     }
                                 } else if (tag == .load and !isTypedPtrOrSlice(res_ty, self.zcu) and typeCanContainPtrOrSlice(res_ty, self.zcu)) {
@@ -7658,12 +7852,14 @@ const Checker = struct {
                                     }
                                     if (state.allocs[aidx].stored_opaque_field_places.len > 0) {
                                         const add_ofp = if (hasFieldProj(pp.projs) and isMultiArrayListStruct(res_ty, self.zcu))
-                                            try self.stripUnadornedCallBufs(state.allocs[aidx].stored_opaque_field_places)
+                                            try self.stripUnadornedCallBufsOpaque(state.allocs[aidx].stored_opaque_field_places)
                                         else
                                             state.allocs[aidx].stored_opaque_field_places;
                                         if (add_ofp.len > 0) {
-                                            loaded_opaque_fp = try self.mergePlaceLists(loaded_opaque_fp, add_ofp);
-                                            if (hasOnlyReadOnlyOpaqueStoredBorrow(state.allocs[aidx].stored_borrows, pp)) {
+                                            loaded_opaque_fp = try self.mergeOpaquePlaceLists(loaded_opaque_fp, add_ofp);
+                                            if (allOpaquePlacesReadOnly(add_ofp) and
+                                                !hasMutOpaqueStoredBorrow(state.allocs[aidx].stored_borrows, pp))
+                                            {
                                                 pp_confirmed_ro_opaque = true;
                                                 loaded_opaque_saw_ro = true;
                                             } else {
@@ -7691,8 +7887,8 @@ const Checker = struct {
                                                 {
                                                     continue;
                                                 }
-                                                const single = [1]Place{sb.place};
-                                                loaded_opaque_fp = try self.mergePlaceLists(loaded_opaque_fp, &single);
+                                                const single = [1]OpaquePlace{.{ .place = sb.place, .is_mut = sb.is_mut }};
+                                                loaded_opaque_fp = try self.mergeOpaquePlaceLists(loaded_opaque_fp, &single);
                                                 if (sb.is_mut) {
                                                     loaded_opaque_all_ro = false;
                                                 } else {
@@ -7730,8 +7926,8 @@ const Checker = struct {
                         }
 
                         if (isMultiArrayListStruct(res_ty, self.zcu)) {
-                            const single = [1]Place{pp};
-                            loaded_opaque_fp = try self.mergePlaceLists(loaded_opaque_fp, &single);
+                            const single = [1]OpaquePlace{.{ .place = pp, .is_mut = true }};
+                            loaded_opaque_fp = try self.mergeOpaquePlaceLists(loaded_opaque_fp, &single);
                         } else if (tag == .load and typeContainsMultiArrayList(res_ty, self.zcu)) {
                             try self.collectMultiArrayListAliasBorrows(res_ty, pp, &.{}, inst, &loaded_field_borrows, 0);
                         }
@@ -7748,11 +7944,13 @@ const Checker = struct {
 
                     if (loaded_opaque_fp.len > 0) {
                         load_val.opaque_field_places = loaded_opaque_fp;
-                        if (loaded_opaque_all_ro and loaded_opaque_saw_ro and
-                            isMultiArrayListSliceStruct(unwrapOptAndErr(res_ty, self.zcu), self.zcu))
-                        {
-                            try self.readonly_mal_insts.put(self.arena, inst, {});
-                        }
+                    }
+                    if (loaded_opaque_fp.len > 0 and loaded_opaque_all_ro and loaded_opaque_saw_ro and
+                        isMultiArrayListSliceStruct(unwrapOptAndErr(res_ty, self.zcu), self.zcu))
+                    {
+                        try self.readonly_mal_insts.put(self.arena, inst, {});
+                    } else {
+                        _ = self.readonly_mal_insts.remove(inst);
                     }
                     load_val.split_pair = loaded_split_pair;
                     if (loaded_nested_sp.items.len > 0) {
@@ -8176,7 +8374,7 @@ const Checker = struct {
                                             if (store_global_target == null) store_global_target = as.global_target;
                                         }
                                     }
-                                    store_places = try self.mergePlaceLists(store_places, self.getOpaqueFieldPlaces(elem_arg));
+                                    store_places = try self.mergeOpaqueAsPlaces(store_places, self.getOpaqueFieldPlaces(elem_arg));
                                 } else {
                                     store_esc = self.getEscape(elem_arg);
                                     store_places = self.getPlaces(elem_arg);
@@ -8207,7 +8405,7 @@ const Checker = struct {
                         }
                     } else if (mal_field_idx) |field_idx| {
                         const recv = call.args[0];
-                        var backing_ps = try self.mergePlaceLists(self.getPlaces(recv), self.getOpaqueFieldPlaces(recv));
+                        var backing_ps = try self.mergeOpaqueAsPlaces(self.getPlaces(recv), self.getOpaqueFieldPlaces(recv));
                         if (backing_ps.len == 0) {
                             if (recv.toIndex()) |ri| {
                                 if (tags[@backingInt(ri)] == .load) {
@@ -8245,7 +8443,7 @@ const Checker = struct {
                         is_mal_slice_call = true;
                         const recv = call.args[0];
                         var src_ref = recv;
-                        var backing_ps = try self.mergePlaceLists(self.getPlaces(recv), self.getOpaqueFieldPlaces(recv));
+                        var backing_ps = try self.mergeOpaqueAsPlaces(self.getPlaces(recv), self.getOpaqueFieldPlaces(recv));
                         if (backing_ps.len == 0) {
                             if (recv.toIndex()) |ri| {
                                 if (tags[@backingInt(ri)] == .load) {
@@ -8257,19 +8455,19 @@ const Checker = struct {
                         if (backing_ps.len == 0) {
                             backing_ps = try self.singlePlaceSlice(.{ .root = .{ .call_buf = inst } });
                         }
-                        try self.setInstVal(inst, .{
-                            .escape = try self.mergeEscapeLists(self.getEscape(recv), self.getEscape(src_ref)),
-                            .arg_ptr = self.isArgPtr(recv) or self.isArgPtr(src_ref),
-                            .global_ptr = self.getGlobalNav(recv) orelse self.getGlobalNav(src_ref),
-                            .opaque_field_places = backing_ps,
-                            .borrow_parent = recv.toIndex(),
-                        });
-                        pending_borrow_places = backing_ps;
-                        pending_borrow_ref = recv;
                         const mal_val_readonly = self.isMultiArrayListSliceResultReadOnly(inst);
                         if (mal_val_readonly) {
                             try self.readonly_mal_insts.put(self.arena, inst, {});
                         }
+                        try self.setInstVal(inst, .{
+                            .escape = try self.mergeEscapeLists(self.getEscape(recv), self.getEscape(src_ref)),
+                            .arg_ptr = self.isArgPtr(recv) or self.isArgPtr(src_ref),
+                            .global_ptr = self.getGlobalNav(recv) orelse self.getGlobalNav(src_ref),
+                            .opaque_field_places = try self.placesToOpaque(backing_ps, !mal_val_readonly),
+                            .borrow_parent = recv.toIndex(),
+                        });
+                        pending_borrow_places = backing_ps;
+                        pending_borrow_ref = recv;
                         pending_borrow_is_mut = !mal_val_readonly;
                         pending_borrow_is_slice = true;
                     } else if (mal_val_kind != .none) {
@@ -8286,7 +8484,10 @@ const Checker = struct {
                         out_slice_mut_is_mut = (mal_val_kind == .mut);
                         if (mal_val_kind == .clone and typeCanContainPtrOrSlice(ret_ty, self.zcu)) {
                             try self.propagateAllocatorArgEscape(inst, call.args);
-                            (try self.getOrCreateInstVal(inst)).opaque_field_places = try self.singlePlaceSlice(.{ .root = .{ .call_buf = inst } });
+                            (try self.getOrCreateInstVal(inst)).opaque_field_places = try self.singleOpaquePlaceSlice(.{
+                                .place = .{ .root = .{ .call_buf = inst } },
+                                .is_mut = true,
+                            });
                         }
                     } else if (isMemAllocatorType(unwrapped_ret, self.zcu)) {
                         for (call.args) |arg| {
@@ -8312,7 +8513,8 @@ const Checker = struct {
                             // Non-splitAt call returning a composite value containing pointers/slices:
                             // conservatively track pointer/slice args (or call_buf) so distinct fields of a
                             // spoofed or opaque return struct cannot silently alias each other.
-                            var opaque_ps: []const Place = &.{};
+                            const ret_can_mut = typeCanContainMutablePtrOrSlice(ret_ty, self.zcu);
+                            var opaque_ps: []const OpaquePlace = &.{};
                             var arg_caps: std.ArrayList(CallArgPlace) = .empty;
                             for (call.args, 0..) |arg, arg_idx| {
                                 const arg_ty = air.typeOf(arg, ip);
@@ -8320,12 +8522,18 @@ const Checker = struct {
                                 arg_caps.clearRetainingCapacity();
                                 try self.collectCallArgPlaces(state, arg, arg_ty, &arg_caps, 0, @intCast(arg_idx));
                                 for (arg_caps.items) |cap| {
-                                    const single = [1]Place{cap.place};
-                                    opaque_ps = try self.mergePlaceLists(opaque_ps, &single);
+                                    const single = [1]OpaquePlace{.{
+                                        .place = cap.place,
+                                        .is_mut = (cap.is_mut or cap.can_interior_mut) and ret_can_mut,
+                                    }};
+                                    opaque_ps = try self.mergeOpaquePlaceLists(opaque_ps, &single);
                                 }
                             }
                             if (opaque_ps.len == 0) {
-                                opaque_ps = try self.singlePlaceSlice(.{ .root = .{ .call_buf = inst } });
+                                opaque_ps = try self.singleOpaquePlaceSlice(.{
+                                    .place = .{ .root = .{ .call_buf = inst } },
+                                    .is_mut = ret_can_mut,
+                                });
                             }
                             (try self.getOrCreateInstVal(inst)).opaque_field_places = opaque_ps;
                         }

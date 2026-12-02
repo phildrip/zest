@@ -1,0 +1,36 @@
+// EXPECT-OK
+// PASS: 2
+// REF: zest-2pl
+// DESC: Passing a const slice into a constructor returning a mutable-bearing composite must not promote the const arg to a mutable borrow.
+
+const std = @import("std");
+
+const Client = struct {
+    allocator: std.mem.Allocator,
+    recv_buf: []u8,
+
+    fn connect(allocator: std.mem.Allocator, sock_path: [:0]const u8) !Client {
+        const buf = try allocator.alloc(u8, @max(@as(usize, 1), sock_path.len));
+        return .{ .allocator = allocator, .recv_buf = buf };
+    }
+
+    fn deinit(self: *Client) void {
+        self.allocator.free(self.recv_buf);
+    }
+};
+
+fn readConstPath(sock_path: [:0]const u8) u8 {
+    return if (sock_path.len > 0) sock_path[0] else 0;
+}
+
+pub fn main() !void {
+    var sock_buf: [16:0]u8 = @splat(0);
+    sock_buf[0] = 'x';
+    const sock_path: [:0]const u8 = sock_buf[0..1 :0];
+
+    var client = try Client.connect(std.heap.page_allocator, sock_path);
+    defer client.deinit();
+
+    const first = readConstPath(sock_path);
+    std.mem.doNotOptimizeAway(first);
+}

@@ -1,0 +1,36 @@
+// EXPECT-ERROR: zest.alias.mut_shared
+// PASS: 2
+// REF: zest-2pl
+// DESC: Passing a mutable slice into a constructor returning an opaque composite must still track a mutable borrow.
+
+const std = @import("std");
+
+const Client = struct {
+    allocator: std.mem.Allocator,
+    recv_buf: []u8,
+
+    fn connect(allocator: std.mem.Allocator, sock_slice: []u8) !Client {
+        if (sock_slice.len > 0) sock_slice[0] = 'a';
+        const buf = try allocator.alloc(u8, 8);
+        return .{ .allocator = allocator, .recv_buf = buf };
+    }
+
+    fn deinit(self: *Client) void {
+        self.allocator.free(self.recv_buf);
+    }
+};
+
+fn readSlice(s: []const u8) u8 {
+    return if (s.len > 0) s[0] else 0;
+}
+
+pub fn main() !void {
+    var sock_buf: [16]u8 = @splat(0);
+    const sock_slice: []u8 = &sock_buf;
+
+    var client = try Client.connect(std.heap.page_allocator, sock_slice);
+    defer client.deinit();
+
+    const first = readSlice(&sock_buf);
+    std.mem.doNotOptimizeAway(first);
+}

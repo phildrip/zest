@@ -1,0 +1,33 @@
+// EXPECT-ERROR: zest.alias.mut_mut
+// PASS: 2
+// REF: zest-2pl/neon-3
+// DESC: Extracting a *const Wrapper field with interior mutability from an opaque composite param must catch mut_mut when passed twice.
+
+const std = @import("std");
+
+const Box = struct { p: *u32 };
+const Outer = struct { bp: *const Box, extra: []u8 };
+
+fn makeOuter(alloc: std.mem.Allocator, b: *const Box) !Outer {
+    const buf = try alloc.alloc(u8, @max(@as(usize, 1), b.p.*));
+    return .{ .bp = b, .extra = buf };
+}
+
+fn mutateTwo(a: *const Box, b: *const Box) void {
+    a.p.* = 1;
+    b.p.* = 2;
+}
+
+fn checkHelper(alloc: std.mem.Allocator, b: *const Box) !void {
+    const outer = try makeOuter(alloc, b);
+    defer alloc.free(outer.extra);
+    const bp1: *const Box = outer.bp;
+    const bp2: *const Box = outer.bp;
+    mutateTwo(bp1, bp2);
+}
+
+pub fn main() !void {
+    var val: u32 = 10;
+    const box = Box{ .p = &val };
+    try checkHelper(std.heap.page_allocator, &box);
+}

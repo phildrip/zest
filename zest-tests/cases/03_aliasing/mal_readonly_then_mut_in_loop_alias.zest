@@ -1,0 +1,37 @@
+// EXPECT-ERROR: zest.alias.slice_overlap
+// PASS: 2
+// REF: zest-2pl/neon-4
+// DESC: Reassigning a spilled MultiArrayList.Slice from readonly to mutable inside a loop must invalidate readonly_mal_insts on subsequent iteration.
+
+const std = @import("std");
+
+const Node = struct { x: u32 };
+
+fn useTwo(a: std.MultiArrayList(Node).Slice, b: std.MultiArrayList(Node).Slice) void {
+    std.mem.doNotOptimizeAway(a.items(.x)[0] + b.items(.x)[0]);
+}
+
+fn checkLoop(mal_ro: *const std.MultiArrayList(Node), mal_mut: *std.MultiArrayList(Node)) void {
+    var s = mal_ro.slice();
+    var i: usize = 0;
+    while (i < 2) : (i += 1) {
+        const loaded = s;
+        if (i == 1) {
+            s = mal_mut.slice();
+        }
+        useTwo(loaded, loaded);
+    }
+}
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var mal_ro: std.MultiArrayList(Node) = .empty;
+    defer mal_ro.deinit(alloc);
+    mal_ro.append(alloc, .{ .x = 1 }) catch return;
+
+    var mal_mut: std.MultiArrayList(Node) = .empty;
+    defer mal_mut.deinit(alloc);
+    mal_mut.append(alloc, .{ .x = 2 }) catch return;
+
+    checkLoop(&mal_ro, &mal_mut);
+}

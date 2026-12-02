@@ -1,0 +1,40 @@
+// EXPECT-ERROR: zest.alias.mut_shared
+// PASS: 2
+// REF: zest-2pl/neon-1
+// DESC: Passing a *const Wrapper param with interior mutable *u32 into opaque composite constructor twice must detect mut_shared aliasing.
+
+const std = @import("std");
+
+const Box = struct { p: *u32 };
+
+const Client = struct {
+    allocator: std.mem.Allocator,
+    recv_buf: []u8,
+
+    fn connect(allocator: std.mem.Allocator, box: *const Box) !Client {
+        const buf = try allocator.alloc(u8, @max(@as(usize, 1), box.p.*));
+        return .{ .allocator = allocator, .recv_buf = buf };
+    }
+
+    fn deinit(self: *Client) void {
+        self.allocator.free(self.recv_buf);
+    }
+};
+
+fn useTwo(a: Client, b: Client) void {
+    std.mem.doNotOptimizeAway(a.recv_buf.len + b.recv_buf.len);
+}
+
+fn checkWithParam(alloc: std.mem.Allocator, box: *const Box) !void {
+    var c1 = try Client.connect(alloc, box);
+    defer c1.deinit();
+    var c2 = try Client.connect(alloc, box);
+    defer c2.deinit();
+    useTwo(c1, c2);
+}
+
+pub fn main() !void {
+    var x: u32 = 4;
+    const b = Box{ .p = &x };
+    try checkWithParam(std.heap.page_allocator, &b);
+}

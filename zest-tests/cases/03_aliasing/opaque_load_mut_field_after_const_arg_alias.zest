@@ -1,0 +1,33 @@
+// EXPECT-ERROR: zest.alias.slice_overlap
+// PASS: 2
+// REF: zest-2pl/neon-2
+// DESC: Loading a mutable []u8 field twice from an opaque composite constructed with a const slice arg must catch slice_overlap aliasing at load time.
+
+const std = @import("std");
+
+const Client = struct {
+    allocator: std.mem.Allocator,
+    recv_buf: []u8,
+
+    fn connect(allocator: std.mem.Allocator, sock_path: [:0]const u8) !Client {
+        const buf = try allocator.alloc(u8, @max(@as(usize, 1), sock_path.len));
+        return .{ .allocator = allocator, .recv_buf = buf };
+    }
+
+    fn deinit(self: *Client) void {
+        self.allocator.free(self.recv_buf);
+    }
+};
+
+pub fn main() !void {
+    var sock_buf: [16:0]u8 = @splat(0);
+    sock_buf[0] = 'x';
+    const sock_path: [:0]const u8 = sock_buf[0..1 :0];
+
+    var client = try Client.connect(std.heap.page_allocator, sock_path);
+    defer client.deinit();
+
+    const a: []u8 = client.recv_buf;
+    const b: []u8 = client.recv_buf;
+    std.mem.doNotOptimizeAway(a[0] + b[0]);
+}

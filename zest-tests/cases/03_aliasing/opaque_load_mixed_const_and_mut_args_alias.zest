@@ -1,0 +1,41 @@
+// EXPECT-ERROR: zest.alias.mut_mut
+// PASS: 2
+// REF: zest-2pl/neon-5
+// DESC: Loading a *const Box field with interior mutability from an opaque composite constructed with both const and mut args must not suppress mut_mut.
+
+const std = @import("std");
+
+const Box = struct { p: *u32 };
+const Outer = struct {
+    bp: *const Box,
+    extra: []u8,
+
+    fn deinit(self: *Outer, alloc: std.mem.Allocator) void {
+        alloc.free(self.extra);
+    }
+};
+
+fn makeOuter(alloc: std.mem.Allocator, ro_tag: [:0]const u8, b: *const Box) !Outer {
+    const buf = try alloc.alloc(u8, @max(@as(usize, 1), ro_tag.len));
+    buf[0] = if (ro_tag.len > 0) ro_tag[0] else 0;
+    return .{ .bp = b, .extra = buf };
+}
+
+fn mutateTwo(a: *const Box, b: *const Box) void {
+    a.p.* = 1;
+    b.p.* = 2;
+}
+
+fn checkHelper(alloc: std.mem.Allocator, ro_tag: [:0]const u8, b: *const Box) !void {
+    var outer = try makeOuter(alloc, ro_tag, b);
+    defer outer.deinit(alloc);
+    const bp1: *const Box = outer.bp;
+    const bp2: *const Box = outer.bp;
+    mutateTwo(bp1, bp2);
+}
+
+pub fn main() !void {
+    var val: u32 = 10;
+    const box = Box{ .p = &val };
+    try checkHelper(std.heap.page_allocator, "tag", &box);
+}
