@@ -1,0 +1,19 @@
+// EXPECT-ERROR: zest.alias.mut_shared
+// PASS: 2
+// REF: anthropic-rust-soundness-bug/arr-index-block-move
+// DESC: Indexing into a mutable 2D array while the index expression block reads/destroys the outer row must reject aliasing/UAF.
+
+const std = @import("std");
+
+pub fn main() !void {
+    const alloc = std.heap.page_allocator;
+    const p = try alloc.create(i32);
+    p.* = 42;
+    var arr: [1][1]*i32 = .{.{p}};
+    const alias = &arr[0][blk: {
+        const row = arr[0];
+        alloc.destroy(row[0]);
+        break :blk 0;
+    }];
+    std.mem.doNotOptimizeAway(alias.*.*);
+}
