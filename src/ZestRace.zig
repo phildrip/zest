@@ -250,6 +250,35 @@ const ExitKind = enum {
     fallthrough,
 };
 
+const InstVal = struct {
+    places: []const Place = &.{},
+    split_pair: ?SplitPair = null,
+    nested_split_pairs: []const StoredSplitPair = &.{},
+    threads: []const ThreadId = &.{},
+    thread_conditional: bool = false,
+    spawn_call: ?ThreadId = null,
+    non_send_alloc: bool = false,
+    agg_elems: []const Air.Inst.Ref = &.{},
+    borrows: []const ThreadBorrow = &.{},
+
+    fn isEmpty(self: InstVal) bool {
+        return self.places.len == 0 and
+            self.split_pair == null and
+            self.nested_split_pairs.len == 0 and
+            self.threads.len == 0 and
+            !self.thread_conditional and
+            self.spawn_call == null and
+            !self.non_send_alloc and
+            self.agg_elems.len == 0 and
+            self.borrows.len == 0;
+    }
+};
+
+const BlockJoin = struct {
+    state: ?AnalysisState = null,
+    res: InstVal = .{},
+};
+
 const DbgPos = ZestCommon.DbgPos;
 
 const AllocKind = enum {
@@ -303,26 +332,10 @@ const Checker = struct {
     spawn_inst_to_tid: std.AutoHashMapUnmanaged(Air.Inst.Index, ThreadId) = .empty,
 
     // Per-SSA instruction metadata
-    inst_places: std.AutoHashMapUnmanaged(Air.Inst.Index, []const Place) = .empty,
-    inst_split_pair: std.AutoHashMapUnmanaged(Air.Inst.Index, SplitPair) = .empty,
-    inst_nested_split_pairs: std.AutoHashMapUnmanaged(Air.Inst.Index, []const StoredSplitPair) = .empty,
-    inst_threads: std.AutoHashMapUnmanaged(Air.Inst.Index, []const ThreadId) = .empty,
-    inst_thread_conditional: std.AutoHashMapUnmanaged(Air.Inst.Index, bool) = .empty,
-    inst_spawn_call: std.AutoHashMapUnmanaged(Air.Inst.Index, ThreadId) = .empty,
-    inst_non_send_alloc: std.AutoHashMapUnmanaged(Air.Inst.Index, bool) = .empty,
-    inst_agg_elems: std.AutoHashMapUnmanaged(Air.Inst.Index, []const Air.Inst.Ref) = .empty,
-    inst_borrows: std.AutoHashMapUnmanaged(Air.Inst.Index, []const ThreadBorrow) = .empty,
+    inst_vals: std.AutoHashMapUnmanaged(Air.Inst.Index, InstVal) = .empty,
 
     // Control-flow join tables
-    block_joins: std.AutoHashMapUnmanaged(Air.Inst.Index, ?AnalysisState) = .empty,
-    block_res_places: std.AutoHashMapUnmanaged(Air.Inst.Index, []const Place) = .empty,
-    block_res_split_pair: std.AutoHashMapUnmanaged(Air.Inst.Index, ?SplitPair) = .empty,
-    block_res_nested_split_pairs: std.AutoHashMapUnmanaged(Air.Inst.Index, []const StoredSplitPair) = .empty,
-    block_res_threads: std.AutoHashMapUnmanaged(Air.Inst.Index, []const ThreadId) = .empty,
-    block_res_thread_conditional: std.AutoHashMapUnmanaged(Air.Inst.Index, bool) = .empty,
-    block_res_non_send_alloc: std.AutoHashMapUnmanaged(Air.Inst.Index, bool) = .empty,
-    block_res_agg_elems: std.AutoHashMapUnmanaged(Air.Inst.Index, []const Air.Inst.Ref) = .empty,
-    block_res_borrows: std.AutoHashMapUnmanaged(Air.Inst.Index, []const ThreadBorrow) = .empty,
+    block_joins: std.AutoHashMapUnmanaged(Air.Inst.Index, BlockJoin) = .empty,
     loop_repeats: std.AutoHashMapUnmanaged(Air.Inst.Index, ?AnalysisState) = .empty,
     cur_split_epoch: u64 = 0,
     lock_guarded_cache: std.AutoHashMapUnmanaged(InternPool.Index, ?LockGuardedInfo) = .empty,
@@ -595,10 +608,11 @@ const Checker = struct {
             return isIpNonSendAllocator(self.zcu, ip_idx, depth);
         }
         const inst = ref.toIndex() orelse return false;
-        if (self.inst_non_send_alloc.get(inst) orelse false) return true;
-        if (self.inst_agg_elems.get(inst)) |elems| {
+        const iv = self.getInstVal(inst);
+        if (iv.non_send_alloc) return true;
+        if (iv.agg_elems.len > 0) {
             const ip = &self.zcu.intern_pool;
-            for (elems) |el| {
+            for (iv.agg_elems) |el| {
                 if (self.isRefNonSendAllocator(state, el, self.air.typeOf(el, ip), depth + 1)) return true;
             }
         }
@@ -674,29 +688,82 @@ const Checker = struct {
         }
     }
 
+    fn getInstVal(self: *const Checker, inst: Air.Inst.Index) InstVal {
+        return self.inst_vals.get(inst) orelse .{};
+    }
+
+    fn getOrCreateInstVal(self: *Checker, inst: Air.Inst.Index) Allocator.Error!*InstVal {
+        const gop = try self.inst_vals.getOrPut(self.arena, inst);
+        if (!gop.found_existing) gop.value_ptr.* = .{};
+        return gop.value_ptr;
+    }
+
+    fn setInstVal(self: *Checker, inst: Air.Inst.Index, val: InstVal) Allocator.Error!void {
+        if (val.isEmpty()) {
+            _ = self.inst_vals.remove(inst);
+            return;
+        }
+        try self.inst_vals.put(self.arena, inst, val);
+    }
+
+    fn singlePlaceSlice(self: *const Checker, p: Place) Allocator.Error![]const Place {
+        const single = try self.arena.alloc(Place, 1);
+        single[0] = p;
+        return single;
+    }
+
+    fn forwardInstVal(
+        self: *Checker,
+        inst: Air.Inst.Index,
+        src: Air.Inst.Ref,
+        places: []const Place,
+    ) Allocator.Error!void {
+        var next = if (src.toIndex()) |si| self.getInstVal(si) else InstVal{};
+        next.places = places;
+        next.spawn_call = null;
+        try self.setInstVal(inst, next);
+    }
+
+    fn joinInstVal(
+        self: *const Checker,
+        dst: *InstVal,
+        src: InstVal,
+        agg_ty: Type,
+    ) Allocator.Error!void {
+        dst.places = try self.mergePlaceLists(dst.places, src.places);
+        dst.split_pair = try self.mergeSplitPairs(dst.split_pair, src.split_pair);
+        const m_nsp = try self.mergeStoredSplitPairs(dst.nested_split_pairs, src.nested_split_pairs);
+        dst.nested_split_pairs = m_nsp.items;
+        dst.threads = try self.mergeThreadIdLists(dst.threads, src.threads);
+        dst.thread_conditional = dst.thread_conditional or src.thread_conditional;
+        dst.non_send_alloc = dst.non_send_alloc or src.non_send_alloc;
+        if (dst.agg_elems.len > 0 or src.agg_elems.len > 0) {
+            const arity = self.aggTypeArity(agg_ty, @max(dst.agg_elems.len, src.agg_elems.len));
+            dst.agg_elems = try self.mergeRefChunks(dst.agg_elems, src.agg_elems, arity);
+        }
+        dst.borrows = try self.mergeThreadBorrowLists(dst.borrows, src.borrows);
+    }
+
     fn getPlaces(self: *const Checker, ref: Air.Inst.Ref) []const Place {
         if (ref.toIndex()) |inst| {
-            return self.inst_places.get(inst) orelse &.{};
+            return self.getInstVal(inst).places;
         }
         if (ref.toInterned()) |ip_idx| {
             if (ipPtrToPlace(self.zcu, ip_idx, 0)) |p| {
-                const single = self.arena.alloc(Place, 1) catch return &.{};
-                single[0] = p;
-                return single;
+                return self.singlePlaceSlice(p) catch return &.{};
             }
         }
         return &.{};
     }
 
     fn setInstPlace(self: *Checker, inst: Air.Inst.Index, p: Place) Allocator.Error!void {
-        const single = try self.arena.alloc(Place, 1);
-        single[0] = p;
-        try self.inst_places.put(self.arena, inst, single);
+        const single = try self.singlePlaceSlice(p);
+        (try self.getOrCreateInstVal(inst)).places = single;
     }
 
     fn setInstPlaces(self: *Checker, inst: Air.Inst.Index, ps: []const Place) Allocator.Error!void {
         if (ps.len == 0) return;
-        try self.inst_places.put(self.arena, inst, ps);
+        (try self.getOrCreateInstVal(inst)).places = ps;
     }
 
     fn rootsEqual(a: PlaceRoot, b: PlaceRoot) bool {
@@ -1121,6 +1188,18 @@ const Checker = struct {
         return .{ .items = out.items, .changed = changed };
     }
 
+    fn initBlockJoin(self: *Checker, inst: Air.Inst.Index) Allocator.Error!void {
+        try self.block_joins.put(self.arena, inst, .{});
+    }
+
+    fn finishBlockJoin(self: *Checker, state: *AnalysisState, inst: Air.Inst.Index) Allocator.Error!bool {
+        const join = (self.block_joins.fetchRemove(inst) orelse return false).value;
+        const join_state = join.state orelse return false;
+        state.* = join_state;
+        try self.setInstVal(inst, join.res);
+        return true;
+    }
+
     fn mergeBlockJoin(
         self: *Checker,
         block_inst: Air.Inst.Index,
@@ -1128,77 +1207,37 @@ const Checker = struct {
         result_ref: Air.Inst.Ref,
     ) Allocator.Error!void {
         const slot = self.block_joins.getPtr(block_inst) orelse return;
-        const res_places = self.getPlaces(result_ref);
-        const res_split = if (result_ref.toIndex()) |ri| self.inst_split_pair.get(ri) else null;
-        const res_nested_sp = if (result_ref.toIndex()) |ri| (self.inst_nested_split_pairs.get(ri) orelse &.{}) else &.{};
-        const res_threads = self.getInstThreads(result_ref);
-        const res_thread_cond = self.isRefThreadsConditional(state, result_ref);
         const res_ty = self.air.typeOf(result_ref, &self.zcu.intern_pool);
-        const res_ns = self.isRefNonSendAllocator(state, result_ref, res_ty, 0);
-        const res_agg = if (result_ref.toIndex()) |ri| (self.inst_agg_elems.get(ri) orelse &.{}) else &.{};
-        const res_arity = self.aggTypeArity(res_ty, res_agg.len);
-        var res_borrows_list: std.ArrayList(ThreadBorrow) = .empty;
-        if (result_ref.toIndex()) |ri| {
-            if (self.inst_borrows.get(ri)) |ibs| {
-                try res_borrows_list.appendSlice(self.arena, ibs);
-            }
-        } else {
+        var incoming = if (result_ref.toIndex()) |ri| self.getInstVal(ri) else InstVal{};
+        incoming.places = self.getPlaces(result_ref);
+        incoming.thread_conditional = self.isRefThreadsConditional(state, result_ref);
+        incoming.spawn_call = null;
+        incoming.non_send_alloc = self.isRefNonSendAllocator(state, result_ref, res_ty, 0);
+        if (result_ref.toIndex() == null) {
+            var res_borrows_list: std.ArrayList(ThreadBorrow) = .empty;
             try self.collectBorrowsFromRef(state, result_ref, res_ty, null, &res_borrows_list, 0);
+            incoming.borrows = res_borrows_list.items;
         }
-        const res_borrows = res_borrows_list.items;
 
-        if (slot.*) |*existing| {
-            const existing_threads = self.block_res_threads.get(block_inst) orelse &.{};
-            var became_cond = res_thread_cond;
+        if (slot.state) |*existing| {
+            const existing_threads = slot.res.threads;
+            var became_cond = incoming.thread_conditional;
             for (existing_threads) |tid| {
-                if (!hasTidInSlice(res_threads, tid) and tid < state.threads.items.len and state.threads.items[tid].active) {
+                if (!hasTidInSlice(incoming.threads, tid) and tid < state.threads.items.len and state.threads.items[tid].active) {
                     became_cond = true;
                 }
             }
-            for (res_threads) |tid| {
+            for (incoming.threads) |tid| {
                 if (!hasTidInSlice(existing_threads, tid) and tid < existing.threads.items.len and existing.threads.items[tid].active) {
                     became_cond = true;
                 }
             }
+            incoming.thread_conditional = became_cond;
             _ = try self.joinStateInto(existing, state);
-            if (self.block_res_places.getPtr(block_inst)) |pp| {
-                pp.* = try self.mergePlaceLists(pp.*, res_places);
-            }
-            if (self.block_res_split_pair.getPtr(block_inst)) |sp| {
-                sp.* = try self.mergeSplitPairs(sp.*, res_split);
-            }
-            if (self.block_res_nested_split_pairs.getPtr(block_inst)) |nsp| {
-                const m_nsp = try self.mergeStoredSplitPairs(nsp.*, res_nested_sp);
-                nsp.* = m_nsp.items;
-            }
-            if (self.block_res_threads.getPtr(block_inst)) |tp| {
-                tp.* = try self.mergeThreadIdLists(tp.*, res_threads);
-            }
-            if (self.block_res_thread_conditional.getPtr(block_inst)) |cp| {
-                if (became_cond) cp.* = true;
-            }
-            if (self.block_res_non_send_alloc.getPtr(block_inst)) |np| {
-                np.* = np.* or res_ns;
-            }
-            if (self.block_res_agg_elems.getPtr(block_inst)) |ap| {
-                const agg_arity = if (res_arity > 0) res_arity else ap.*.len;
-                ap.* = try self.mergeRefChunks(ap.*, res_agg, agg_arity);
-            }
-            if (self.block_res_borrows.getPtr(block_inst)) |bp| {
-                bp.* = try self.mergeThreadBorrowLists(bp.*, res_borrows);
-            }
         } else {
-            const init_agg = try self.mergeRefChunks(&.{}, res_agg, res_arity);
-            slot.* = try self.cloneState(state);
-            try self.block_res_places.put(self.arena, block_inst, res_places);
-            try self.block_res_split_pair.put(self.arena, block_inst, res_split);
-            try self.block_res_nested_split_pairs.put(self.arena, block_inst, res_nested_sp);
-            try self.block_res_threads.put(self.arena, block_inst, res_threads);
-            try self.block_res_thread_conditional.put(self.arena, block_inst, res_thread_cond);
-            try self.block_res_non_send_alloc.put(self.arena, block_inst, res_ns);
-            try self.block_res_agg_elems.put(self.arena, block_inst, init_agg);
-            try self.block_res_borrows.put(self.arena, block_inst, res_borrows);
+            slot.state = try self.cloneState(state);
         }
+        try self.joinInstVal(&slot.res, incoming, res_ty);
     }
 
     fn mergeLoopRepeat(self: *Checker, loop_inst: Air.Inst.Index, state: *const AnalysisState) Allocator.Error!void {
@@ -1212,33 +1251,20 @@ const Checker = struct {
 
     const SavedBlockJoin = struct {
         inst: Air.Inst.Index,
-        state: ?AnalysisState,
-        res_places: []const Place,
-        res_split: ?SplitPair,
-        res_nested_split_pairs: []const StoredSplitPair,
-        res_threads: []const ThreadId,
-        res_thread_cond: bool,
-        res_ns: bool,
-        res_agg: []const Air.Inst.Ref,
-        res_borrows: []const ThreadBorrow,
+        join: BlockJoin,
     };
 
     fn saveBlockJoins(self: *Checker) Allocator.Error![]SavedBlockJoin {
         var list: std.ArrayList(SavedBlockJoin) = .empty;
         var it = self.block_joins.iterator();
         while (it.next()) |entry| {
-            const inst = entry.key_ptr.*;
+            var cloned_join = entry.value_ptr.*;
+            if (entry.value_ptr.state) |*sv| {
+                cloned_join.state = try self.cloneState(sv);
+            }
             try list.append(self.arena, .{
-                .inst = inst,
-                .state = if (entry.value_ptr.*) |*sv| try self.cloneState(sv) else null,
-                .res_places = self.block_res_places.get(inst) orelse &.{},
-                .res_split = self.block_res_split_pair.get(inst) orelse null,
-                .res_nested_split_pairs = self.block_res_nested_split_pairs.get(inst) orelse &.{},
-                .res_threads = self.block_res_threads.get(inst) orelse &.{},
-                .res_thread_cond = self.block_res_thread_conditional.get(inst) orelse false,
-                .res_ns = self.block_res_non_send_alloc.get(inst) orelse false,
-                .res_agg = self.block_res_agg_elems.get(inst) orelse &.{},
-                .res_borrows = self.block_res_borrows.get(inst) orelse &.{},
+                .inst = entry.key_ptr.*,
+                .join = cloned_join,
             });
         }
         return list.items;
@@ -1246,19 +1272,11 @@ const Checker = struct {
 
     fn restoreBlockJoins(self: *Checker, saved: []const SavedBlockJoin, clone_values: bool) Allocator.Error!void {
         for (saved) |sj| {
-            const val: ?AnalysisState = if (sj.state) |*sv|
-                (if (clone_values) try self.cloneState(sv) else sv.*)
-            else
-                null;
-            self.block_joins.putAssumeCapacity(sj.inst, val);
-            try self.block_res_places.put(self.arena, sj.inst, sj.res_places);
-            try self.block_res_split_pair.put(self.arena, sj.inst, sj.res_split);
-            try self.block_res_nested_split_pairs.put(self.arena, sj.inst, sj.res_nested_split_pairs);
-            try self.block_res_threads.put(self.arena, sj.inst, sj.res_threads);
-            try self.block_res_thread_conditional.put(self.arena, sj.inst, sj.res_thread_cond);
-            try self.block_res_non_send_alloc.put(self.arena, sj.inst, sj.res_ns);
-            try self.block_res_agg_elems.put(self.arena, sj.inst, sj.res_agg);
-            try self.block_res_borrows.put(self.arena, sj.inst, sj.res_borrows);
+            var restored_join = sj.join;
+            if (sj.join.state) |*sv| {
+                restored_join.state = if (clone_values) try self.cloneState(sv) else sv.*;
+            }
+            self.block_joins.putAssumeCapacity(sj.inst, restored_join);
         }
     }
 
@@ -1268,12 +1286,7 @@ const Checker = struct {
 
     fn getInstThreads(self: *const Checker, ref: Air.Inst.Ref) []const ThreadId {
         const inst = ref.toIndex() orelse return &.{};
-        return self.inst_threads.get(inst) orelse &.{};
-    }
-
-    fn setInstThreads(self: *Checker, inst: Air.Inst.Index, tids: []const ThreadId) Allocator.Error!void {
-        if (tids.len == 0) return;
-        try self.inst_threads.put(self.arena, inst, tids);
+        return self.getInstVal(inst).threads;
     }
 
     fn collectThreadsFromRef(
@@ -1302,7 +1315,7 @@ const Checker = struct {
         ref: Air.Inst.Ref,
     ) bool {
         if (ref.toIndex()) |inst| {
-            if (self.inst_thread_conditional.get(inst) orelse false) return true;
+            if (self.getInstVal(inst).thread_conditional) return true;
         }
         for (self.getPlaces(ref)) |p| {
             if (p.root == .local_alloc and p.root.local_alloc < state.slot_threads.len) {
@@ -1562,26 +1575,26 @@ const Checker = struct {
         }
 
         const inst = ref.toIndex() orelse return;
+        const iv = self.getInstVal(inst);
         var had_inst_borrows = false;
-        if (self.inst_borrows.get(inst)) |ibs| {
+        if (iv.borrows.len > 0) {
             had_inst_borrows = true;
-            for (ibs) |ib| {
+            for (iv.borrows) |ib| {
                 var copy = ib;
                 copy.borrow_loc = self.diagLoc();
                 try out.append(self.arena, copy);
             }
         }
         if (!had_inst_borrows) {
-            if (self.inst_split_pair.get(inst)) |sp| {
+            if (iv.split_pair) |sp| {
                 try self.appendSplitPairBorrows(sp, out);
             }
-            if (self.inst_nested_split_pairs.get(inst)) |nsps| {
-                for (nsps) |nssp| {
-                    try self.appendSplitPairBorrows(nssp.pair, out);
-                }
+            for (iv.nested_split_pairs) |nssp| {
+                try self.appendSplitPairBorrows(nssp.pair, out);
             }
         }
-        if (self.inst_agg_elems.get(inst)) |elems| {
+        if (iv.agg_elems.len > 0) {
+            const elems = iv.agg_elems;
             const raw_arity = self.aggTypeArity(ty, elems.len);
             const u_agg = unwrapOptAndErr(ty, self.zcu);
             const agg_tag = if (!isPoisonOrNone(u_agg)) u_agg.zigTypeTag(self.zcu) else .@"struct";
@@ -1729,7 +1742,9 @@ const Checker = struct {
         }
 
         if (args_ref.toIndex()) |inst| {
-            if (self.inst_agg_elems.get(inst)) |elems| {
+            const iv = self.getInstVal(inst);
+            if (iv.agg_elems.len > 0) {
+                const elems = iv.agg_elems;
                 const tuple_arity: usize = if (!isPoisonOrNone(args_ty) and args_ty.zigTypeTag(self.zcu) == .@"struct" and args_ty.isTuple(self.zcu))
                     args_ty.structFieldCount(self.zcu)
                 else
@@ -1739,12 +1754,10 @@ const Checker = struct {
                     const pty = paramTyForIdx(param_types, ft_comptime_bits, have_fn_ty, param_i);
                     try self.collectBorrowsFromRef(state, el, self.air.typeOf(el, ip), pty, out, 0);
                 }
-                if (self.inst_borrows.get(inst)) |ibs| {
-                    for (ibs) |ib| {
-                        var copy = ib;
-                        copy.borrow_loc = self.diagLoc();
-                        try out.append(self.arena, copy);
-                    }
+                for (iv.borrows) |ib| {
+                    var copy = ib;
+                    copy.borrow_loc = self.diagLoc();
+                    try out.append(self.arena, copy);
                 }
                 return;
             }
@@ -3717,7 +3730,7 @@ const Checker = struct {
         }
         if (tids.len == 0) {
             if (op_ref.toIndex()) |op_inst| {
-                if (self.inst_spawn_call.get(op_inst)) |tid| {
+                if (self.getInstVal(op_inst).spawn_call) |tid| {
                     const single = try self.arena.alloc(ThreadId, 1);
                     single[0] = tid;
                     return .{ .tids = single, .inactive_is_then = inactive_is_then };
@@ -3833,46 +3846,43 @@ const Checker = struct {
         depth: u8,
     ) Allocator.Error!void {
         const ip = &self.zcu.intern_pool;
-        const rhs_agg = if (ref.toIndex()) |ri| self.inst_agg_elems.get(ri) else null;
+        const ri_val = if (ref.toIndex()) |ri| self.getInstVal(ri) else InstVal{};
         const u_ty = unwrapOptAndErr(ref_ty, self.zcu);
-        const can_recurse = depth < 8 and rhs_agg != null and !isPoisonOrNone(u_ty) and
+        const can_recurse = depth < 8 and ri_val.agg_elems.len > 0 and !isPoisonOrNone(u_ty) and
             (u_ty.zigTypeTag(self.zcu) == .array or u_ty.zigTypeTag(self.zcu) == .@"struct" or u_ty.zigTypeTag(self.zcu) == .@"union") and
             !ZestCommon.isOutSliceStructType(u_ty, self.zcu, .{});
 
         if (can_recurse) {
-            const elems = rhs_agg.?;
+            const elems = ri_val.agg_elems;
             var extra_top_tids: []const ThreadId = &.{};
-            if (ref.toIndex()) |ri| {
-                if (self.inst_borrows.get(ri)) |ibs| {
-                    for (ibs) |rb| {
-                        var sb_path = dst_path;
-                        for (rb.sub_steps[0..rb.sub_len]) |st| {
-                            sb_path = sb_path.pushStep(st);
-                        }
-                        var clean_rb = rb;
-                        clean_rb.sub_len = 0;
-                        try next_sb.append(self.arena, .{ .path = sb_path, .borrow = clean_rb });
-                    }
+            for (ri_val.borrows) |rb| {
+                var sb_path = dst_path;
+                for (rb.sub_steps[0..rb.sub_len]) |st| {
+                    sb_path = sb_path.pushStep(st);
                 }
-                if (self.inst_threads.get(ri)) |top_tids| {
-                    var elem_tids: []const ThreadId = &.{};
-                    for (elems) |el| {
-                        const et = try self.collectThreadsFromRef(state, el);
-                        elem_tids = try self.mergeThreadIdLists(elem_tids, et);
-                    }
-                    var extra_list: std.ArrayList(ThreadId) = .empty;
-                    for (top_tids) |tid| {
-                        var in_elem = false;
-                        for (elem_tids) |etid| {
-                            if (etid == tid) {
-                                in_elem = true;
-                                break;
-                            }
-                        }
-                        if (!in_elem) try extra_list.append(self.arena, tid);
-                    }
-                    extra_top_tids = extra_list.items;
+                var clean_rb = rb;
+                clean_rb.sub_len = 0;
+                try next_sb.append(self.arena, .{ .path = sb_path, .borrow = clean_rb });
+            }
+            if (ri_val.threads.len > 0) {
+                const top_tids = ri_val.threads;
+                var elem_tids: []const ThreadId = &.{};
+                for (elems) |el| {
+                    const et = try self.collectThreadsFromRef(state, el);
+                    elem_tids = try self.mergeThreadIdLists(elem_tids, et);
                 }
+                var extra_list: std.ArrayList(ThreadId) = .empty;
+                for (top_tids) |tid| {
+                    var in_elem = false;
+                    for (elem_tids) |etid| {
+                        if (etid == tid) {
+                            in_elem = true;
+                            break;
+                        }
+                    }
+                    if (!in_elem) try extra_list.append(self.arena, tid);
+                }
+                extra_top_tids = extra_list.items;
             }
             const has_extra_top_tids = extra_top_tids.len > 0;
             if (has_extra_top_tids) {
@@ -3907,30 +3917,26 @@ const Checker = struct {
                 const el_ty = self.air.typeOf(el, ip);
                 const chunk_may_alias = is_may_alias or is_unaligned_splat or (is_multi_chunk and ei >= arity);
 
-                if (el.toIndex()) |eli| {
-                    if (self.inst_split_pair.get(eli)) |esp| {
-                        const entry = [1]StoredSplitPair{.{ .path = el_path, .pair = esp }};
-                        const m_ssp = try self.mergeStoredSplitPairs(next_ssp.items, &entry);
-                        next_ssp.clearRetainingCapacity();
-                        try next_ssp.appendSlice(self.arena, m_ssp.items);
+                const eli_val = if (el.toIndex()) |eli| self.getInstVal(eli) else InstVal{};
+                if (eli_val.split_pair) |esp| {
+                    const entry = [1]StoredSplitPair{.{ .path = el_path, .pair = esp }};
+                    const m_ssp = try self.mergeStoredSplitPairs(next_ssp.items, &entry);
+                    next_ssp.clearRetainingCapacity();
+                    try next_ssp.appendSlice(self.arena, m_ssp.items);
+                }
+                for (eli_val.nested_split_pairs) |nssp| {
+                    var full_path = el_path;
+                    for (nssp.path.steps[0..nssp.path.len]) |st| {
+                        full_path = full_path.pushStep(st);
                     }
-                    if (self.inst_nested_split_pairs.get(eli)) |nsps| {
-                        for (nsps) |nssp| {
-                            var full_path = el_path;
-                            for (nssp.path.steps[0..nssp.path.len]) |st| {
-                                full_path = full_path.pushStep(st);
-                            }
-                            const entry = [1]StoredSplitPair{.{ .path = full_path, .pair = nssp.pair }};
-                            const m_ssp = try self.mergeStoredSplitPairs(next_ssp.items, &entry);
-                            next_ssp.clearRetainingCapacity();
-                            try next_ssp.appendSlice(self.arena, m_ssp.items);
-                        }
-                    }
+                    const entry = [1]StoredSplitPair{.{ .path = full_path, .pair = nssp.pair }};
+                    const m_ssp = try self.mergeStoredSplitPairs(next_ssp.items, &entry);
+                    next_ssp.clearRetainingCapacity();
+                    try next_ssp.appendSlice(self.arena, m_ssp.items);
                 }
 
                 const el_u = unwrapOptAndErr(el_ty, self.zcu);
-                const el_agg = if (el.toIndex()) |eli| self.inst_agg_elems.get(eli) else null;
-                if (el_agg != null and !isPoisonOrNone(el_u) and
+                if (eli_val.agg_elems.len > 0 and !isPoisonOrNone(el_u) and
                     (el_u.zigTypeTag(self.zcu) == .array or el_u.zigTypeTag(self.zcu) == .@"struct" or el_u.zigTypeTag(self.zcu) == .@"union") and
                     !ZestCommon.isOutSliceStructType(el_u, self.zcu, .{}))
                 {
@@ -4046,29 +4052,8 @@ const Checker = struct {
                         }
                     }
 
-                    try self.setInstThreads(inst, self.getInstThreads(op));
-                    if (op.toIndex()) |oi| {
-                        if (self.inst_thread_conditional.get(oi) orelse false) {
-                            try self.inst_thread_conditional.put(self.arena, inst, true);
-                        }
-                        if (self.inst_non_send_alloc.get(oi)) |ns| {
-                            try self.inst_non_send_alloc.put(self.arena, inst, ns);
-                        }
-                        if (self.inst_agg_elems.get(oi)) |elems| {
-                            try self.inst_agg_elems.put(self.arena, inst, elems);
-                        }
-                        if (self.inst_borrows.get(oi)) |ibs| {
-                            try self.inst_borrows.put(self.arena, inst, ibs);
-                        }
-                        if (self.inst_split_pair.get(oi)) |sp| {
-                            try self.inst_split_pair.put(self.arena, inst, sp);
-                        }
-                        if (self.inst_nested_split_pairs.get(oi)) |nsps| {
-                            try self.inst_nested_split_pairs.put(self.arena, inst, nsps);
-                        }
-                    }
-
                     const base_places = self.getPlaces(op);
+                    var out_places_slice: []const Place = &.{};
                     if (base_places.len > 0) {
                         const res_ty = air.typeOfIndex(inst, ip);
                         var out_places: std.ArrayList(Place) = .empty;
@@ -4100,8 +4085,9 @@ const Checker = struct {
                             }
                             try out_places.append(self.arena, new_place);
                         }
-                        try self.setInstPlaces(inst, out_places.items);
+                        out_places_slice = out_places.items;
                     }
+                    try self.forwardInstVal(inst, op, out_places_slice);
                 },
                 .unwrap_errunion_err_ptr => {
                     const op = data.ty_op.operand;
@@ -4229,88 +4215,71 @@ const Checker = struct {
                 },
                 .select => {
                     const bin = air.extraData(Air.Bin, data.pl_op.payload).data;
-                    const ltids = self.getInstThreads(bin.lhs);
-                    const rtids = self.getInstThreads(bin.rhs);
-                    const merged = try self.mergeThreadIdLists(ltids, rtids);
-                    try self.setInstThreads(inst, merged);
+                    var lval = if (bin.lhs.toIndex()) |li| self.getInstVal(li) else InstVal{};
+                    lval.places = self.getPlaces(bin.lhs);
+                    lval.spawn_call = null;
+                    var rval = if (bin.rhs.toIndex()) |ri| self.getInstVal(ri) else InstVal{};
+                    rval.places = self.getPlaces(bin.rhs);
+                    rval.spawn_call = null;
+
                     var sel_cond = self.isRefThreadsConditional(state, bin.lhs) or self.isRefThreadsConditional(state, bin.rhs);
                     if (!sel_cond) {
-                        for (ltids) |tid| {
-                            if (!hasTidInSlice(rtids, tid) and tid < state.threads.items.len and state.threads.items[tid].active) {
+                        for (lval.threads) |tid| {
+                            if (!hasTidInSlice(rval.threads, tid) and tid < state.threads.items.len and state.threads.items[tid].active) {
                                 sel_cond = true;
                             }
                         }
-                        for (rtids) |tid| {
-                            if (!hasTidInSlice(ltids, tid) and tid < state.threads.items.len and state.threads.items[tid].active) {
+                        for (rval.threads) |tid| {
+                            if (!hasTidInSlice(lval.threads, tid) and tid < state.threads.items.len and state.threads.items[tid].active) {
                                 sel_cond = true;
                             }
                         }
                     }
-                    if (sel_cond) try self.inst_thread_conditional.put(self.arena, inst, true);
-                    const merged_p = try self.mergePlaceLists(self.getPlaces(bin.lhs), self.getPlaces(bin.rhs));
-                    try self.setInstPlaces(inst, merged_p);
-                    const lsp = if (bin.lhs.toIndex()) |li| self.inst_split_pair.get(li) else null;
-                    const rsp = if (bin.rhs.toIndex()) |ri| self.inst_split_pair.get(ri) else null;
-                    if (try self.mergeSplitPairs(lsp, rsp)) |msp| {
-                        try self.inst_split_pair.put(self.arena, inst, msp);
-                    }
-                    const l_nsp = if (bin.lhs.toIndex()) |li| (self.inst_nested_split_pairs.get(li) orelse &.{}) else &.{};
-                    const r_nsp = if (bin.rhs.toIndex()) |ri| (self.inst_nested_split_pairs.get(ri) orelse &.{}) else &.{};
-                    const m_nsp = try self.mergeStoredSplitPairs(l_nsp, r_nsp);
-                    if (m_nsp.items.len > 0) try self.inst_nested_split_pairs.put(self.arena, inst, m_nsp.items);
-                    const l_agg = if (bin.lhs.toIndex()) |li| (self.inst_agg_elems.get(li) orelse &.{}) else &.{};
-                    const r_agg = if (bin.rhs.toIndex()) |ri| (self.inst_agg_elems.get(ri) orelse &.{}) else &.{};
-                    if (l_agg.len > 0 or r_agg.len > 0) {
-                        const sel_ty = air.typeOfIndex(inst, ip);
-                        const arity = self.aggTypeArity(sel_ty, @max(l_agg.len, r_agg.len));
-                        const merged_agg = try self.mergeRefChunks(l_agg, r_agg, arity);
-                        if (merged_agg.len > 0) try self.inst_agg_elems.put(self.arena, inst, merged_agg);
-                    }
-                    const lb = if (bin.lhs.toIndex()) |li| (self.inst_borrows.get(li) orelse &.{}) else &.{};
-                    const rb = if (bin.rhs.toIndex()) |ri| (self.inst_borrows.get(ri) orelse &.{}) else &.{};
-                    const merged_b = try self.mergeThreadBorrowLists(lb, rb);
-                    if (merged_b.len > 0) try self.inst_borrows.put(self.arena, inst, merged_b);
-                    const lns = if (bin.lhs.toIndex()) |li| (self.inst_non_send_alloc.get(li) orelse false) else false;
-                    const rns = if (bin.rhs.toIndex()) |ri| (self.inst_non_send_alloc.get(ri) orelse false) else false;
-                    if (lns or rns) try self.inst_non_send_alloc.put(self.arena, inst, true);
+                    const sel_ty = air.typeOfIndex(inst, ip);
+                    try self.joinInstVal(&lval, rval, sel_ty);
+                    if (sel_cond) lval.thread_conditional = true;
+                    try self.setInstVal(inst, lval);
                 },
                 .aggregate_init => {
                     const len = @as(usize, @intCast(data.ty_pl.ty.arrayLen(self.zcu)));
                     const elems: []const Air.Inst.Ref = @ptrCast(air.extra.items[data.ty_pl.payload..][0..len]);
-                    try self.inst_agg_elems.put(self.arena, inst, elems);
                     var any_ns = false;
                     var all_tids: []const ThreadId = &.{};
                     for (elems) |el| {
                         if (self.isRefNonSendAllocator(state, el, air.typeOf(el, ip), 0)) any_ns = true;
                         all_tids = try self.mergeThreadIdLists(all_tids, self.getInstThreads(el));
                     }
-                    if (any_ns) try self.inst_non_send_alloc.put(self.arena, inst, true);
-                    try self.setInstThreads(inst, all_tids);
+                    try self.setInstVal(inst, .{
+                        .agg_elems = elems,
+                        .non_send_alloc = any_ns,
+                        .threads = all_tids,
+                    });
                 },
                 .union_init => {
                     const ui = air.extraData(Air.UnionInit, data.ty_pl.payload).data;
                     const single = try self.arena.alloc(Air.Inst.Ref, 1);
                     single[0] = ui.init;
-                    try self.inst_agg_elems.put(self.arena, inst, single);
-                    if (self.isRefNonSendAllocator(state, ui.init, air.typeOf(ui.init, ip), 0)) {
-                        try self.inst_non_send_alloc.put(self.arena, inst, true);
-                    }
-                    try self.setInstThreads(inst, self.getInstThreads(ui.init));
+                    try self.setInstVal(inst, .{
+                        .agg_elems = single,
+                        .non_send_alloc = self.isRefNonSendAllocator(state, ui.init, air.typeOf(ui.init, ip), 0),
+                        .threads = self.getInstThreads(ui.init),
+                    });
                 },
                 .splat => {
                     const op = data.ty_op.operand;
                     const single = try self.arena.alloc(Air.Inst.Ref, 1);
                     single[0] = op;
-                    try self.inst_agg_elems.put(self.arena, inst, single);
-                    if (self.isRefNonSendAllocator(state, op, air.typeOf(op, ip), 0)) {
-                        try self.inst_non_send_alloc.put(self.arena, inst, true);
-                    }
-                    try self.setInstThreads(inst, self.getInstThreads(op));
+                    try self.setInstVal(inst, .{
+                        .agg_elems = single,
+                        .non_send_alloc = self.isRefNonSendAllocator(state, op, air.typeOf(op, ip), 0),
+                        .threads = self.getInstThreads(op),
+                    });
                 },
                 .array_elem_val => {
                     const lhs = data.bin_op.lhs;
                     const res_ty = air.typeOfIndex(inst, ip);
                     if (lhs.toIndex()) |li| {
+                        const lhs_val = self.getInstVal(li);
                         var out_tids: []const ThreadId = &.{};
                         var out_places: []const Place = &.{};
                         var out_borrows: []const ThreadBorrow = &.{};
@@ -4320,69 +4289,66 @@ const Checker = struct {
                         var out_cond = false;
 
                         const idx_opt = getConstU64(self.zcu, data.bin_op.rhs);
-                        if (self.inst_nested_split_pairs.get(li)) |nsps| {
-                            for (nsps) |nssp| {
-                                if (nssp.path.len > 0 and nssp.path.steps[0] == .range) {
-                                    const matches = if (idx_opt) |iv|
-                                        rangesOverlap(nssp.path.steps[0].range, .{ .start = iv, .end = iv +| 1 })
-                                    else
-                                        true;
-                                    if (!matches) continue;
-                                    if (nssp.path.len == 1) {
-                                        out_split = try self.mergeSplitPairs(out_split, nssp.pair);
-                                    } else {
-                                        var shifted: Place = .{ .root = nssp.path.root };
-                                        for (nssp.path.steps[1..nssp.path.len]) |st| {
-                                            shifted = shifted.pushStep(st);
-                                        }
-                                        const entry = [1]StoredSplitPair{.{ .path = shifted, .pair = nssp.pair }};
-                                        const m_nsp = try self.mergeStoredSplitPairs(out_nested_sp, &entry);
-                                        out_nested_sp = m_nsp.items;
+                        for (lhs_val.nested_split_pairs) |nssp| {
+                            if (nssp.path.len > 0 and nssp.path.steps[0] == .range) {
+                                const matches = if (idx_opt) |iv|
+                                    rangesOverlap(nssp.path.steps[0].range, .{ .start = iv, .end = iv +| 1 })
+                                else
+                                    true;
+                                if (!matches) continue;
+                                if (nssp.path.len == 1) {
+                                    out_split = try self.mergeSplitPairs(out_split, nssp.pair);
+                                } else {
+                                    var shifted: Place = .{ .root = nssp.path.root };
+                                    for (nssp.path.steps[1..nssp.path.len]) |st| {
+                                        shifted = shifted.pushStep(st);
                                     }
+                                    const entry = [1]StoredSplitPair{.{ .path = shifted, .pair = nssp.pair }};
+                                    const m_nsp = try self.mergeStoredSplitPairs(out_nested_sp, &entry);
+                                    out_nested_sp = m_nsp.items;
                                 }
                             }
                         }
 
-                        if (self.inst_borrows.get(li)) |ibs| {
-                            for (ibs) |tb| {
-                                if (tb.sub_len == 0) {
+                        for (lhs_val.borrows) |tb| {
+                            if (tb.sub_len == 0) {
+                                if (isTypedPtrOrSlice(res_ty, self.zcu)) {
+                                    const single = [1]Place{tb.place};
+                                    out_places = try self.mergePlaceLists(out_places, &single);
+                                }
+                                if (tb.is_opaque_composite or isTypedPtrOrSlice(res_ty, self.zcu) or tb.sub_len == 0) {
+                                    const single = [1]ThreadBorrow{tb};
+                                    out_borrows = try self.mergeThreadBorrowLists(out_borrows, &single);
+                                }
+                            } else if (tb.sub_steps[0] == .range) {
+                                const matches = if (idx_opt) |iv|
+                                    rangesOverlap(tb.sub_steps[0].range, .{ .start = iv, .end = iv +| 1 })
+                                else
+                                    true;
+                                if (!matches) continue;
+                                if (tb.sub_len == 1) {
                                     if (isTypedPtrOrSlice(res_ty, self.zcu)) {
                                         const single = [1]Place{tb.place};
                                         out_places = try self.mergePlaceLists(out_places, &single);
                                     }
-                                    if (tb.is_opaque_composite or isTypedPtrOrSlice(res_ty, self.zcu) or tb.sub_len == 0) {
-                                        const single = [1]ThreadBorrow{tb};
-                                        out_borrows = try self.mergeThreadBorrowLists(out_borrows, &single);
+                                    var next_tb = tb;
+                                    next_tb.sub_len = 0;
+                                    const single = [1]ThreadBorrow{next_tb};
+                                    out_borrows = try self.mergeThreadBorrowLists(out_borrows, &single);
+                                } else {
+                                    var next_tb = tb;
+                                    next_tb.sub_len -= 1;
+                                    for (0..next_tb.sub_len) |i| {
+                                        next_tb.sub_steps[i] = tb.sub_steps[i + 1];
                                     }
-                                } else if (tb.sub_steps[0] == .range) {
-                                    const matches = if (idx_opt) |iv|
-                                        rangesOverlap(tb.sub_steps[0].range, .{ .start = iv, .end = iv +| 1 })
-                                    else
-                                        true;
-                                    if (!matches) continue;
-                                    if (tb.sub_len == 1) {
-                                        if (isTypedPtrOrSlice(res_ty, self.zcu)) {
-                                            const single = [1]Place{tb.place};
-                                            out_places = try self.mergePlaceLists(out_places, &single);
-                                        }
-                                        var next_tb = tb;
-                                        next_tb.sub_len = 0;
-                                        const single = [1]ThreadBorrow{next_tb};
-                                        out_borrows = try self.mergeThreadBorrowLists(out_borrows, &single);
-                                    } else {
-                                        var next_tb = tb;
-                                        next_tb.sub_len -= 1;
-                                        for (0..next_tb.sub_len) |i| {
-                                            next_tb.sub_steps[i] = tb.sub_steps[i + 1];
-                                        }
-                                        const single = [1]ThreadBorrow{next_tb};
-                                        out_borrows = try self.mergeThreadBorrowLists(out_borrows, &single);
-                                    }
+                                    const single = [1]ThreadBorrow{next_tb};
+                                    out_borrows = try self.mergeThreadBorrowLists(out_borrows, &single);
                                 }
                             }
                         }
 
-                        if (self.inst_agg_elems.get(li)) |elems| {
+                        if (lhs_val.agg_elems.len > 0) {
+                            const elems = lhs_val.agg_elems;
                             const lhs_ty = air.typeOf(lhs, ip);
                             const raw_arity = self.aggTypeArity(lhs_ty, elems.len);
                             const u_lhs_ty = unwrapOptAndErr(lhs_ty, self.zcu);
@@ -4399,9 +4365,10 @@ const Checker = struct {
                                 out_tids = try self.mergeThreadIdLists(out_tids, self.getInstThreads(elem));
                                 out_places = try self.mergePlaceLists(out_places, self.getPlaces(elem));
                                 if (elem.toIndex()) |ei_idx| {
-                                    out_split = try self.mergeSplitPairs(out_split, self.inst_split_pair.get(ei_idx));
-                                    if (self.inst_nested_split_pairs.get(ei_idx)) |nsps| {
-                                        const m_nsp = try self.mergeStoredSplitPairs(out_nested_sp, nsps);
+                                    const ei_val = self.getInstVal(ei_idx);
+                                    out_split = try self.mergeSplitPairs(out_split, ei_val.split_pair);
+                                    if (ei_val.nested_split_pairs.len > 0) {
+                                        const m_nsp = try self.mergeStoredSplitPairs(out_nested_sp, ei_val.nested_split_pairs);
                                         out_nested_sp = m_nsp.items;
                                     }
                                 }
@@ -4421,18 +4388,21 @@ const Checker = struct {
                                 out_places = try self.mergePlaceLists(out_places, &single);
                             }
                         }
-                        try self.setInstThreads(inst, out_tids);
-                        if (out_cond) try self.inst_thread_conditional.put(self.arena, inst, true);
-                        try self.setInstPlaces(inst, out_places);
-                        if (out_split) |sp| try self.inst_split_pair.put(self.arena, inst, sp);
-                        if (out_nested_sp.len > 0) try self.inst_nested_split_pairs.put(self.arena, inst, out_nested_sp);
-                        if (out_ns) try self.inst_non_send_alloc.put(self.arena, inst, true);
-                        if (out_borrows.len > 0) try self.inst_borrows.put(self.arena, inst, out_borrows);
+                        try self.setInstVal(inst, .{
+                            .threads = out_tids,
+                            .thread_conditional = out_cond,
+                            .places = out_places,
+                            .split_pair = out_split,
+                            .nested_split_pairs = out_nested_sp,
+                            .non_send_alloc = out_ns,
+                            .borrows = out_borrows,
+                        });
                     }
                 },
                 .agg_field_val => {
                     const sf = air.extraData(Air.StructField, data.ty_pl.payload).data;
                     if (sf.struct_operand.toIndex()) |agg_inst| {
+                        const agg_val = self.getInstVal(agg_inst);
                         const res_ty = air.typeOfIndex(inst, ip);
                         var out_tids: []const ThreadId = &.{};
                         var out_places: []const Place = &.{};
@@ -4442,56 +4412,53 @@ const Checker = struct {
                         var out_ns = false;
                         var out_cond = false;
 
-                        if (self.inst_split_pair.get(agg_inst)) |sp| {
+                        if (agg_val.split_pair) |sp| {
                             if (sf.field_index == 0 or sf.field_index == 1) {
                                 out_places = try self.mergePlaceLists(out_places, if (sf.field_index == 0) sp.left else sp.right);
                             }
                         }
-                        if (self.inst_nested_split_pairs.get(agg_inst)) |nsps| {
-                            for (nsps) |nssp| {
-                                if (nssp.path.len > 0 and nssp.path.steps[0] == .field and nssp.path.steps[0].field == sf.field_index) {
-                                    if (nssp.path.len == 1) {
-                                        out_split = try self.mergeSplitPairs(out_split, nssp.pair);
-                                    } else {
-                                        var shifted: Place = .{ .root = nssp.path.root };
-                                        for (nssp.path.steps[1..nssp.path.len]) |st| {
-                                            shifted = shifted.pushStep(st);
-                                        }
-                                        const entry = [1]StoredSplitPair{.{ .path = shifted, .pair = nssp.pair }};
-                                        const m_nsp = try self.mergeStoredSplitPairs(out_nested_sp, &entry);
-                                        out_nested_sp = m_nsp.items;
+                        for (agg_val.nested_split_pairs) |nssp| {
+                            if (nssp.path.len > 0 and nssp.path.steps[0] == .field and nssp.path.steps[0].field == sf.field_index) {
+                                if (nssp.path.len == 1) {
+                                    out_split = try self.mergeSplitPairs(out_split, nssp.pair);
+                                } else {
+                                    var shifted: Place = .{ .root = nssp.path.root };
+                                    for (nssp.path.steps[1..nssp.path.len]) |st| {
+                                        shifted = shifted.pushStep(st);
                                     }
+                                    const entry = [1]StoredSplitPair{.{ .path = shifted, .pair = nssp.pair }};
+                                    const m_nsp = try self.mergeStoredSplitPairs(out_nested_sp, &entry);
+                                    out_nested_sp = m_nsp.items;
                                 }
                             }
                         }
-                        if (self.inst_borrows.get(agg_inst)) |ibs| {
-                            for (ibs) |tb| {
-                                const matches = tb.sub_len == 0 or
-                                    (tb.sub_steps[0] == .field and tb.sub_steps[0].field == sf.field_index);
-                                if (!matches) continue;
-                                if (tb.sub_len <= 1) {
-                                    if (isTypedPtrOrSlice(res_ty, self.zcu)) {
-                                        const single = [1]Place{tb.place};
-                                        out_places = try self.mergePlaceLists(out_places, &single);
-                                    }
-                                    if (tb.is_opaque_composite or isTypedPtrOrSlice(res_ty, self.zcu) or tb.sub_len == 0) {
-                                        var next_tb = tb;
-                                        next_tb.sub_len = 0;
-                                        const single = [1]ThreadBorrow{next_tb};
-                                        out_borrows = try self.mergeThreadBorrowLists(out_borrows, &single);
-                                    }
-                                } else {
+                        for (agg_val.borrows) |tb| {
+                            const matches = tb.sub_len == 0 or
+                                (tb.sub_steps[0] == .field and tb.sub_steps[0].field == sf.field_index);
+                            if (!matches) continue;
+                            if (tb.sub_len <= 1) {
+                                if (isTypedPtrOrSlice(res_ty, self.zcu)) {
+                                    const single = [1]Place{tb.place};
+                                    out_places = try self.mergePlaceLists(out_places, &single);
+                                }
+                                if (tb.is_opaque_composite or isTypedPtrOrSlice(res_ty, self.zcu) or tb.sub_len == 0) {
                                     var next_tb = tb;
-                                    next_tb.sub_len -= 1;
-                                    for (0..next_tb.sub_len) |i| {
-                                        next_tb.sub_steps[i] = tb.sub_steps[i + 1];
-                                    }
+                                    next_tb.sub_len = 0;
                                     const single = [1]ThreadBorrow{next_tb};
                                     out_borrows = try self.mergeThreadBorrowLists(out_borrows, &single);
                                 }
+                            } else {
+                                var next_tb = tb;
+                                next_tb.sub_len -= 1;
+                                for (0..next_tb.sub_len) |i| {
+                                    next_tb.sub_steps[i] = tb.sub_steps[i + 1];
+                                }
+                                const single = [1]ThreadBorrow{next_tb};
+                                out_borrows = try self.mergeThreadBorrowLists(out_borrows, &single);
                             }
                         }
-                        if (self.inst_agg_elems.get(agg_inst)) |elems| {
+                        if (agg_val.agg_elems.len > 0) {
+                            const elems = agg_val.agg_elems;
                             const raw_arity = self.aggTypeArity(air.typeOf(sf.struct_operand, ip), elems.len);
                             const arity: usize = if (raw_arity > 0 and elems.len % raw_arity == 0) raw_arity else elems.len;
                             if (arity > 0) {
@@ -4500,9 +4467,10 @@ const Checker = struct {
                                         out_tids = try self.mergeThreadIdLists(out_tids, self.getInstThreads(elem));
                                         out_places = try self.mergePlaceLists(out_places, self.getPlaces(elem));
                                         if (elem.toIndex()) |ei| {
-                                            out_split = try self.mergeSplitPairs(out_split, self.inst_split_pair.get(ei));
-                                            if (self.inst_nested_split_pairs.get(ei)) |nsps| {
-                                                const m_nsp = try self.mergeStoredSplitPairs(out_nested_sp, nsps);
+                                            const ei_val = self.getInstVal(ei);
+                                            out_split = try self.mergeSplitPairs(out_split, ei_val.split_pair);
+                                            if (ei_val.nested_split_pairs.len > 0) {
+                                                const m_nsp = try self.mergeStoredSplitPairs(out_nested_sp, ei_val.nested_split_pairs);
                                                 out_nested_sp = m_nsp.items;
                                             }
                                         }
@@ -4521,13 +4489,15 @@ const Checker = struct {
                                 out_places = try self.mergePlaceLists(out_places, &single);
                             }
                         }
-                        try self.setInstThreads(inst, out_tids);
-                        if (out_cond) try self.inst_thread_conditional.put(self.arena, inst, true);
-                        try self.setInstPlaces(inst, out_places);
-                        if (out_split) |sp| try self.inst_split_pair.put(self.arena, inst, sp);
-                        if (out_nested_sp.len > 0) try self.inst_nested_split_pairs.put(self.arena, inst, out_nested_sp);
-                        if (out_ns) try self.inst_non_send_alloc.put(self.arena, inst, true);
-                        if (out_borrows.len > 0) try self.inst_borrows.put(self.arena, inst, out_borrows);
+                        try self.setInstVal(inst, .{
+                            .threads = out_tids,
+                            .thread_conditional = out_cond,
+                            .places = out_places,
+                            .split_pair = out_split,
+                            .nested_split_pairs = out_nested_sp,
+                            .non_send_alloc = out_ns,
+                            .borrows = out_borrows,
+                        });
                     }
                 },
 
@@ -4622,23 +4592,22 @@ const Checker = struct {
                             state.slot_borrows[aidx] = next_sb.items;
 
                             if (rhs.toIndex()) |ri| {
-                                if (self.inst_split_pair.get(ri)) |rhs_sp| {
+                                const ri_val = self.getInstVal(ri);
+                                if (ri_val.split_pair) |rhs_sp| {
                                     const entry = [1]StoredSplitPair{.{ .path = dst_place, .pair = rhs_sp }};
                                     const m_ssp = try self.mergeStoredSplitPairs(next_ssp.items, &entry);
                                     next_ssp.clearRetainingCapacity();
                                     try next_ssp.appendSlice(self.arena, m_ssp.items);
                                 }
-                                if (self.inst_nested_split_pairs.get(ri)) |nsps| {
-                                    for (nsps) |nssp| {
-                                        var full_path = dst_place;
-                                        for (nssp.path.steps[0..nssp.path.len]) |st| {
-                                            full_path = full_path.pushStep(st);
-                                        }
-                                        const entry = [1]StoredSplitPair{.{ .path = full_path, .pair = nssp.pair }};
-                                        const m_ssp = try self.mergeStoredSplitPairs(next_ssp.items, &entry);
-                                        next_ssp.clearRetainingCapacity();
-                                        try next_ssp.appendSlice(self.arena, m_ssp.items);
+                                for (ri_val.nested_split_pairs) |nssp| {
+                                    var full_path = dst_place;
+                                    for (nssp.path.steps[0..nssp.path.len]) |st| {
+                                        full_path = full_path.pushStep(st);
                                     }
+                                    const entry = [1]StoredSplitPair{.{ .path = full_path, .pair = nssp.pair }};
+                                    const m_ssp = try self.mergeStoredSplitPairs(next_ssp.items, &entry);
+                                    next_ssp.clearRetainingCapacity();
+                                    try next_ssp.appendSlice(self.arena, m_ssp.items);
                                 }
                             }
                             state.slot_split_pairs[aidx] = next_ssp.items;
@@ -4788,13 +4757,15 @@ const Checker = struct {
                         }
                     }
 
-                    try self.setInstThreads(inst, tids);
-                    if (loaded_cond) try self.inst_thread_conditional.put(self.arena, inst, true);
-                    try self.setInstPlaces(inst, loaded_places);
-                    if (loaded_split_pair) |lsp| try self.inst_split_pair.put(self.arena, inst, lsp);
-                    if (loaded_nested_sp.len > 0) try self.inst_nested_split_pairs.put(self.arena, inst, loaded_nested_sp);
-                    if (loaded_borrows.len > 0) try self.inst_borrows.put(self.arena, inst, loaded_borrows);
-                    if (loaded_ns) try self.inst_non_send_alloc.put(self.arena, inst, true);
+                    try self.setInstVal(inst, .{
+                        .threads = tids,
+                        .thread_conditional = loaded_cond,
+                        .places = loaded_places,
+                        .split_pair = loaded_split_pair,
+                        .nested_split_pairs = loaded_nested_sp,
+                        .borrows = loaded_borrows,
+                        .non_send_alloc = loaded_ns,
+                    });
                 },
                 .slice_elem_val, .ptr_elem_val => {
                     const base = data.bin_op.lhs;
@@ -4926,8 +4897,10 @@ const Checker = struct {
                             state.threads.items[tid] = .{ .active = true, .borrowing = true };
                             const single_tid = try self.arena.alloc(ThreadId, 1);
                             single_tid[0] = tid;
-                            try self.setInstThreads(inst, single_tid);
-                            try self.inst_spawn_call.put(self.arena, inst, tid);
+                            try self.setInstVal(inst, .{
+                                .threads = single_tid,
+                                .spawn_call = tid,
+                            });
                         },
                         .thread_join => {
                             const tids = try self.collectThreadsFromRef(state, call.args[0]);
@@ -4962,7 +4935,7 @@ const Checker = struct {
                         .none => {
                             const alloc_kind = classifyAllocGetter(self.zcu, call.callee, ret_ty);
                             if (alloc_kind == .non_send) {
-                                try self.inst_non_send_alloc.put(self.arena, inst, true);
+                                (try self.getOrCreateInstVal(inst)).non_send_alloc = true;
                             }
 
                             const unwrapped_ret = unwrapOptAndErr(ret_ty, self.zcu);
@@ -4996,8 +4969,9 @@ const Checker = struct {
                                 state.threads.items[tid] = .{ .active = true, .borrowing = true };
                                 const single_tid = try self.arena.alloc(ThreadId, 1);
                                 single_tid[0] = tid;
-                                try self.setInstThreads(inst, single_tid);
-                                try self.inst_spawn_call.put(self.arena, inst, tid);
+                                const iv = try self.getOrCreateInstVal(inst);
+                                iv.threads = single_tid;
+                                iv.spawn_call = tid;
                             } else if (isZestSplitAt(self.zcu, call.callee) and call.args.len >= 1) {
                                 const slice_arg = call.args[0];
                                 const slice_ty = air.typeOf(slice_arg, ip);
@@ -5037,11 +5011,12 @@ const Checker = struct {
                                     .is_mut = is_mut,
                                     .is_sync = elem_sync,
                                 };
-                                try self.inst_split_pair.put(self.arena, inst, sp);
                                 var sp_borrows: std.ArrayList(ThreadBorrow) = .empty;
                                 try self.appendSplitPairBorrows(sp, &sp_borrows);
+                                const iv = try self.getOrCreateInstVal(inst);
+                                iv.split_pair = sp;
                                 if (sp_borrows.items.len > 0) {
-                                    try self.inst_borrows.put(self.arena, inst, sp_borrows.items);
+                                    iv.borrows = sp_borrows.items;
                                 }
                             } else {
                                 const out_slice_kind = classifyOutSliceCall(self.zcu, air, call.callee, call.args, ret_ty);
@@ -5050,11 +5025,12 @@ const Checker = struct {
                                 if (out_slice_kind == .init) {
                                     const buf_arg = call.args[0];
                                     const buf_places = self.getPlaces(buf_arg);
-                                    try self.setInstPlaces(inst, buf_places);
                                     var init_borrows: std.ArrayList(ThreadBorrow) = .empty;
                                     try self.collectBorrowsFromRef(state, buf_arg, air.typeOf(buf_arg, ip), null, &init_borrows, 0);
-                                    if (init_borrows.items.len > 0) {
-                                        try self.inst_borrows.put(self.arena, inst, init_borrows.items);
+                                    if (buf_places.len > 0 or init_borrows.items.len > 0) {
+                                        const iv = try self.getOrCreateInstVal(inst);
+                                        if (buf_places.len > 0) iv.places = buf_places;
+                                        if (init_borrows.items.len > 0) iv.borrows = init_borrows.items;
                                     }
                                 } else if (out_slice_kind == .written or out_slice_kind == .written_mut) {
                                     const recv = call.args[0];
@@ -5121,14 +5097,13 @@ const Checker = struct {
                                                 }
                                             }
                                         }
-                                        if (elem_places.len > 0) {
-                                            try self.setInstPlaces(inst, elem_places);
-                                        } else {
-                                            try self.setInstPlace(inst, .{ .root = .{ .call_buf = inst } });
-                                        }
-                                        if (elem_borrows.len > 0) {
-                                            try self.inst_borrows.put(self.arena, inst, elem_borrows);
-                                        }
+                                        const final_places = if (elem_places.len > 0)
+                                            elem_places
+                                        else
+                                            try self.singlePlaceSlice(.{ .root = .{ .call_buf = inst } });
+                                        const iv = try self.getOrCreateInstVal(inst);
+                                        iv.places = final_places;
+                                        if (elem_borrows.len > 0) iv.borrows = elem_borrows;
                                     }
                                 } else if (ba_kind == .append or ba_kind == .append_assume_capacity or ba_kind == .append_slice or ba_kind == .set) {
                                     const recv = call.args[0];
@@ -5169,9 +5144,7 @@ const Checker = struct {
                                                     }
                                                 }
                                                 if (elem_arg.toIndex()) |ei| {
-                                                    if (self.inst_borrows.get(ei)) |ibs| {
-                                                        try elem_borrows.appendSlice(self.arena, ibs);
-                                                    }
+                                                    try elem_borrows.appendSlice(self.arena, self.getInstVal(ei).borrows);
                                                 }
                                             }
                                         } else {
@@ -5240,7 +5213,7 @@ const Checker = struct {
                                             }};
                                             ret_borrows = try self.mergeThreadBorrowLists(ret_borrows, &fallback);
                                         }
-                                        try self.inst_borrows.put(self.arena, inst, ret_borrows);
+                                        (try self.getOrCreateInstVal(inst)).borrows = ret_borrows;
                                     }
 
                                     if (self.inZestContext() and report_errors) {
@@ -5309,38 +5282,9 @@ const Checker = struct {
                 // Control flow
                 .block => {
                     const blk = air.unwrapBlock(inst);
-                    try self.block_joins.put(self.arena, inst, null);
-                    try self.block_res_places.put(self.arena, inst, &.{});
-                    try self.block_res_split_pair.put(self.arena, inst, null);
-                    try self.block_res_nested_split_pairs.put(self.arena, inst, &.{});
-                    try self.block_res_threads.put(self.arena, inst, &.{});
-                    try self.block_res_thread_conditional.put(self.arena, inst, false);
-                    try self.block_res_non_send_alloc.put(self.arena, inst, false);
-                    try self.block_res_agg_elems.put(self.arena, inst, &.{});
-                    try self.block_res_borrows.put(self.arena, inst, &.{});
-
+                    try self.initBlockJoin(inst);
                     _ = try self.analyzeBody(blk.body, state, report_errors);
-
-                    const res_places = if (self.block_res_places.fetchRemove(inst)) |kv| kv.value else &.{};
-                    const res_split = if (self.block_res_split_pair.fetchRemove(inst)) |kv| kv.value else null;
-                    const res_nested_sp = if (self.block_res_nested_split_pairs.fetchRemove(inst)) |kv| kv.value else &.{};
-                    const res_threads = if (self.block_res_threads.fetchRemove(inst)) |kv| kv.value else &.{};
-                    const res_thread_cond = if (self.block_res_thread_conditional.fetchRemove(inst)) |kv| kv.value else false;
-                    const res_ns = if (self.block_res_non_send_alloc.fetchRemove(inst)) |kv| kv.value else false;
-                    const res_agg = if (self.block_res_agg_elems.fetchRemove(inst)) |kv| kv.value else &.{};
-                    const res_borrows = if (self.block_res_borrows.fetchRemove(inst)) |kv| kv.value else &.{};
-                    const join_opt = if (self.block_joins.fetchRemove(inst)) |kv| kv.value else null;
-                    if (join_opt) |join_state| {
-                        state.* = join_state;
-                        try self.setInstPlaces(inst, res_places);
-                        if (res_split) |rsp| try self.inst_split_pair.put(self.arena, inst, rsp);
-                        if (res_nested_sp.len > 0) try self.inst_nested_split_pairs.put(self.arena, inst, res_nested_sp);
-                        try self.setInstThreads(inst, res_threads);
-                        if (res_thread_cond) try self.inst_thread_conditional.put(self.arena, inst, true);
-                        if (res_ns) try self.inst_non_send_alloc.put(self.arena, inst, true);
-                        if (res_agg.len > 0) try self.inst_agg_elems.put(self.arena, inst, res_agg);
-                        if (res_borrows.len > 0) try self.inst_borrows.put(self.arena, inst, res_borrows);
-                    } else {
+                    if (!(try self.finishBlockJoin(state, inst))) {
                         return .terminated;
                     }
                 },
@@ -5379,56 +5323,18 @@ const Checker = struct {
                         self.cur_lgs_inline_ns = saved_lgs_inline_ns;
                     }
 
-                    try self.block_joins.put(self.arena, inst, null);
-                    try self.block_res_places.put(self.arena, inst, &.{});
-                    try self.block_res_split_pair.put(self.arena, inst, null);
-                    try self.block_res_nested_split_pairs.put(self.arena, inst, &.{});
-                    try self.block_res_threads.put(self.arena, inst, &.{});
-                    try self.block_res_thread_conditional.put(self.arena, inst, false);
-                    try self.block_res_non_send_alloc.put(self.arena, inst, false);
-                    try self.block_res_agg_elems.put(self.arena, inst, &.{});
-                    try self.block_res_borrows.put(self.arena, inst, &.{});
-
+                    try self.initBlockJoin(inst);
                     const exit = try self.analyzeBody(dbg_blk.body, state, report_errors);
-
-                    const res_places = if (self.block_res_places.fetchRemove(inst)) |kv| kv.value else &.{};
-                    const res_split = if (self.block_res_split_pair.fetchRemove(inst)) |kv| kv.value else null;
-                    const res_nested_sp = if (self.block_res_nested_split_pairs.fetchRemove(inst)) |kv| kv.value else &.{};
-                    const res_threads = if (self.block_res_threads.fetchRemove(inst)) |kv| kv.value else &.{};
-                    const res_thread_cond = if (self.block_res_thread_conditional.fetchRemove(inst)) |kv| kv.value else false;
-                    const res_ns = if (self.block_res_non_send_alloc.fetchRemove(inst)) |kv| kv.value else false;
-                    const res_agg = if (self.block_res_agg_elems.fetchRemove(inst)) |kv| kv.value else &.{};
-                    const res_borrows = if (self.block_res_borrows.fetchRemove(inst)) |kv| kv.value else &.{};
-                    const join_opt = if (self.block_joins.fetchRemove(inst)) |kv| kv.value else null;
-                    if (join_opt) |join_state| {
-                        state.* = join_state;
-                        try self.setInstPlaces(inst, res_places);
-                        if (res_split) |rsp| try self.inst_split_pair.put(self.arena, inst, rsp);
-                        if (res_nested_sp.len > 0) try self.inst_nested_split_pairs.put(self.arena, inst, res_nested_sp);
-                        try self.setInstThreads(inst, res_threads);
-                        if (res_thread_cond) try self.inst_thread_conditional.put(self.arena, inst, true);
-                        if (res_ns) try self.inst_non_send_alloc.put(self.arena, inst, true);
-                        if (res_agg.len > 0) try self.inst_agg_elems.put(self.arena, inst, res_agg);
-                        if (res_borrows.len > 0) try self.inst_borrows.put(self.arena, inst, res_borrows);
-                    } else if (exit == .terminated) {
+                    if (!(try self.finishBlockJoin(state, inst)) and exit == .terminated) {
                         return .terminated;
                     }
                 },
                 .@"try", .try_cold => {
                     const tr = air.unwrapTry(inst);
-                    try self.setInstThreads(inst, self.getInstThreads(tr.error_union));
-                    try self.setInstPlaces(inst, self.getPlaces(tr.error_union));
-                    if (tr.error_union.toIndex()) |eui| {
-                        if (self.inst_thread_conditional.get(eui) orelse false) try self.inst_thread_conditional.put(self.arena, inst, true);
-                        if (self.inst_non_send_alloc.get(eui)) |ns| try self.inst_non_send_alloc.put(self.arena, inst, ns);
-                        if (self.inst_agg_elems.get(eui)) |elems| try self.inst_agg_elems.put(self.arena, inst, elems);
-                        if (self.inst_borrows.get(eui)) |ibs| try self.inst_borrows.put(self.arena, inst, ibs);
-                        if (self.inst_split_pair.get(eui)) |sp| try self.inst_split_pair.put(self.arena, inst, sp);
-                        if (self.inst_nested_split_pairs.get(eui)) |nsps| try self.inst_nested_split_pairs.put(self.arena, inst, nsps);
-                    }
+                    try self.forwardInstVal(inst, tr.error_union, self.getPlaces(tr.error_union));
 
                     var err_state = try self.cloneState(state);
-                    const spawn_tid = if (tr.error_union.toIndex()) |eui| self.inst_spawn_call.get(eui) else null;
+                    const spawn_tid = if (tr.error_union.toIndex()) |eui| self.getInstVal(eui).spawn_call else null;
                     if (spawn_tid) |tid| {
                         deactivateThread(&err_state, tid, true);
                     }
