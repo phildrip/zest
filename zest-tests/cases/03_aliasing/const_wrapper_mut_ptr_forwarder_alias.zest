@@ -1,0 +1,26 @@
+// EXPECT-ERROR: zest.alias.mut_mut
+// PASS: 2
+// REF: zest-tcr.1/neon-review
+// DESC: Passing *const Forwarder wrapping *const Box -> *u32 alongside rw: *u32 must catch mut_mut aliasing.
+
+const std = @import("std");
+
+const Box = struct { p: *u32 };
+const Forwarder = struct { box: *const Box };
+
+fn borrowBoth(ro: *const Forwarder, rw: *u32) void {
+    ro.box.p.* = 1;
+    rw.* = 2;
+}
+
+fn forwardBorrow(ro: *const Forwarder, rw: *u32) void {
+    borrowBoth(ro, rw);
+}
+
+pub fn main() void {
+    var val: u32 = 0;
+    const box = Box{ .p = &val };
+    const fwd = Forwarder{ .box = &box };
+    forwardBorrow(&fwd, &val);
+    std.mem.doNotOptimizeAway(val);
+}

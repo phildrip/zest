@@ -12,56 +12,13 @@ const Zcu = @import("Zcu.zig");
 const Zir = std.zig.Zir;
 
 const log = std.log.scoped(.zest_check);
+const ZestCommon = @import("ZestCommon.zig");
 const ZestEscapeAlias = @import("ZestEscapeAlias.zig");
 const ZestAffine = @import("ZestAffine.zig");
 const ZestRace = @import("ZestRace.zig");
 
-pub const Note = struct {
-    src_loc: Zcu.LazySrcLoc,
-    msg: []const u8,
-};
-
-fn createErrorMsg(
-    zcu: *Zcu,
-    src_loc: Zcu.LazySrcLoc,
-    note: ?Note,
-    comptime format: []const u8,
-    args: anytype,
-) Allocator.Error!*Zcu.ErrorMsg {
-    const gpa = zcu.gpa;
-    const err_msg = try Zcu.ErrorMsg.create(gpa, src_loc, format, args);
-    errdefer err_msg.destroy(gpa);
-
-    if (note) |n| {
-        try zcu.errNote(n.src_loc, err_msg, "{s}", .{n.msg});
-    }
-    return err_msg;
-}
-
-/// Emits a primary diagnostic (and optional secondary note) for `anal_unit` into
-/// `zcu.failed_analysis` and returns `error.AlreadyReported`.
-pub fn reportError(
-    zcu: *Zcu,
-    anal_unit: InternPool.AnalUnit,
-    src_loc: Zcu.LazySrcLoc,
-    note: ?Note,
-    comptime format: []const u8,
-    args: anytype,
-) Zcu.SemaError {
-    std.debug.assert(!zcu.transitive_failed_analysis.contains(anal_unit));
-
-    const gpa = zcu.gpa;
-    if (zcu.failed_analysis.contains(anal_unit)) return error.AlreadyReported;
-
-    const err_msg = try createErrorMsg(zcu, src_loc, note, format, args);
-    err_msg.reference_trace_root = anal_unit.toOptional();
-
-    zcu.failed_analysis.putNoClobber(gpa, anal_unit, err_msg) catch |err| {
-        err_msg.destroy(gpa);
-        return err;
-    };
-    return error.AlreadyReported;
-}
+const Note = ZestCommon.Note;
+const reportError = ZestCommon.reportError;
 
 // ---------------------------------------------------------------------------
 // Pass 1: Sema-level raw unsafe checks (active only for `.zest` source files)
@@ -209,34 +166,7 @@ const InitState = enum {
     uninit,
 };
 
-pub const DbgLoc = struct {
-    nav: InternPool.Nav.Index,
-    line: u32,
-    column: u32,
-    has_dbg: bool,
-};
-
-pub fn resolveLoc(zcu: *Zcu, loc: DbgLoc) Zcu.LazySrcLoc {
-    if (!loc.has_dbg) return zcu.navSrcLoc(loc.nav);
-    const ip = &zcu.intern_pool;
-    const nav_obj = ip.getNav(loc.nav);
-    const tracked = nav_obj.srcInst(ip);
-    const resolved = tracked.resolveFull(ip) orelse return zcu.navSrcLoc(loc.nav);
-    const file = zcu.fileByIndex(resolved.file);
-    const source = file.getSource(zcu) catch return zcu.navSrcLoc(loc.nav);
-    const target_line = zcu.navSrcLine(loc.nav) + loc.line;
-    var byte_off: usize = 0;
-    var line_num: u32 = 0;
-    while (line_num < target_line and byte_off < source.len) : (byte_off += 1) {
-        if (source[byte_off] == '\n') line_num += 1;
-    }
-    byte_off += loc.column;
-    if (byte_off >= source.len) return zcu.navSrcLoc(loc.nav);
-    return .{
-        .baseline = .{ .inst = tracked, .node = .main },
-        .offset = .{ .byte_abs = @intCast(byte_off) },
-    };
-}
+const DbgLoc = ZestCommon.DbgLoc;
 
 fn pathEql(a: []const ?u32, b: []const ?u32) bool {
     if (a.len != b.len) return false;
@@ -882,7 +812,7 @@ const UninitChecker = struct {
     air: *const Air,
     anal_unit: InternPool.AnalUnit,
     cur_nav: InternPool.Nav.Index,
-    cur_dbg: ?struct { line: u32, column: u32 } = null,
+    cur_dbg: ?ZestCommon.DbgPos = null,
     cur_is_zest: bool,
     alloc_indices: std.AutoHashMapUnmanaged(Air.Inst.Index, u32) = .empty,
     inst_vals: std.AutoHashMapUnmanaged(Air.Inst.Index, AbsVal) = .empty,
@@ -921,21 +851,11 @@ const UninitChecker = struct {
     }
 
     fn currentLoc(self: *const UninitChecker) DbgLoc {
-        return if (self.cur_dbg) |d| .{
-            .nav = self.cur_nav,
-            .line = d.line,
-            .column = d.column,
-            .has_dbg = true,
-        } else .{
-            .nav = self.cur_nav,
-            .line = 0,
-            .column = 0,
-            .has_dbg = false,
-        };
+        return ZestCommon.makeDbgLoc(self.cur_nav, self.cur_dbg);
     }
 
     fn resolveLoc(self: *const UninitChecker, loc: DbgLoc) Zcu.LazySrcLoc {
-        return @import("ZestCheck.zig").resolveLoc(self.zcu, loc);
+        return ZestCommon.resolveLoc(self.zcu, loc);
     }
 
     fn cloneState(self: *UninitChecker, src: *const StateVec) Allocator.Error!StateVec {
@@ -1091,20 +1011,10 @@ const UninitChecker = struct {
         }
     }
 
-    fn isPoisonOrNone(ty: Type) bool {
-        const raw = ty.toIntern();
-        return raw == .none or raw == .generic_poison_type or raw == .undef;
-    }
-
-    fn fqnMatchesPrefix(fqn: []const u8, prefix: []const u8) bool {
-        return std.mem.startsWith(u8, fqn, prefix) or
-            (fqn.len > prefix.len and blk: {
-                if (std.mem.indexOf(u8, fqn, prefix)) |idx| {
-                    break :blk idx > 0 and fqn[idx - 1] == '.';
-                }
-                break :blk false;
-            });
-    }
+    const isPoisonOrNone = ZestCommon.isPoisonOrNone;
+    const fqnMatchesPrefix = ZestCommon.fqnMatchesPrefix;
+    const resolveOrigCalleeNav = ZestCommon.resolveOrigCalleeNav;
+    const isStdModNav = ZestCommon.isStdModNav;
 
     fn isNonZestOpaqueCtxField(zcu: *Zcu, agg_ty: Type, field_idx: usize) bool {
         if (isPoisonOrNone(agg_ty)) return false;
@@ -1122,41 +1032,16 @@ const UninitChecker = struct {
         return fty.zigTypeTag(zcu) == .pointer and fty.childType(zcu).toIntern() == .anyopaque_type;
     }
 
-    fn resolveOrigCalleeNav(zcu: *const Zcu, callee: Air.Inst.Ref) ?InternPool.Nav.Index {
-        const ip = &zcu.intern_pool;
-        const ip_idx = callee.toInterned() orelse return null;
-        const nav = Value.fromInterned(ip_idx).pointerNav(zcu) orelse return null;
-        const nav_obj = ip.getNav(nav);
-        if (nav_obj.resolved) |r| {
-            if (r.value != .none and ip.indexToKey(r.value) == .func) {
-                const f = ip.indexToKey(r.value).func;
-                if (f.generic_owner != .none) return ip.funcDeclInfo(f.generic_owner).owner_nav;
-            }
-        }
-        return nav;
-    }
-
-    fn isStdModNav(zcu: *Zcu, nav: InternPool.Nav.Index) bool {
-        return zcu.fileByIndex(zcu.navFileScopeIndex(nav)).mod == zcu.std_mod;
-    }
-
     fn isStdZestStructType(zcu: *Zcu, ty: Type, prefix: []const u8) bool {
-        if (isPoisonOrNone(ty)) return false;
-        const ip = &zcu.intern_pool;
-        if (ip.indexToKey(ty.toIntern()) != .struct_type) return false;
-        const st = ip.loadStructType(ty.toIntern());
-        if (!st.want_layout) return false;
-        const ns = ty.getNamespace(zcu).unwrap() orelse return false;
-        if (zcu.namespacePtr(ns).fileScope(zcu).mod != zcu.std_mod) return false;
-        return fqnMatchesPrefix(st.fqn.toSlice(ip), prefix);
+        return ZestCommon.isStdZestStructType(ty, zcu, prefix, .{ .unwrap_opt_err = false, .require_layout = true });
     }
 
     fn isOutSliceStructType(zcu: *Zcu, ty: Type) bool {
-        return isStdZestStructType(zcu, ty, "zest.OutSlice(");
+        return ZestCommon.isOutSliceStructType(ty, zcu, .{ .unwrap_opt_err = false, .require_layout = true });
     }
 
     fn isBoundedArrayStructType(zcu: *Zcu, ty: Type) bool {
-        return isStdZestStructType(zcu, ty, "zest.BoundedArray(");
+        return ZestCommon.isBoundedArrayStructType(ty, zcu, .{ .unwrap_opt_err = false, .require_layout = true });
     }
 
     fn typeMayContainUntrustedZestContainer(zcu: *Zcu, ty: Type, depth: u32) bool {

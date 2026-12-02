@@ -7,9 +7,9 @@ const InternPool = @import("InternPool.zig");
 const Type = @import("Type.zig");
 const Value = @import("Value.zig");
 const Zcu = @import("Zcu.zig");
-const ZestCheck = @import("ZestCheck.zig");
-const DbgLoc = ZestCheck.DbgLoc;
-const Note = ZestCheck.Note;
+const ZestCommon = @import("ZestCommon.zig");
+const DbgLoc = ZestCommon.DbgLoc;
+const Note = ZestCommon.Note;
 
 const ResId = u32;
 
@@ -208,10 +208,7 @@ const ExitKind = enum {
     fallthrough,
 };
 
-const DbgPos = struct {
-    line: u32,
-    column: u32,
-};
+const DbgPos = ZestCommon.DbgPos;
 
 const CalleeMethod = enum {
     allocator_alloc,
@@ -273,17 +270,7 @@ const Checker = struct {
     loop_repeats: std.AutoHashMapUnmanaged(Air.Inst.Index, ?AnalysisState) = .empty,
 
     fn currentLoc(self: *const Checker) DbgLoc {
-        return if (self.cur_dbg) |d| .{
-            .nav = self.cur_nav,
-            .line = d.line,
-            .column = d.column,
-            .has_dbg = true,
-        } else .{
-            .nav = self.cur_nav,
-            .line = 0,
-            .column = 0,
-            .has_dbg = false,
-        };
+        return ZestCommon.makeDbgLoc(self.cur_nav, self.cur_dbg);
     }
 
     fn diagLoc(self: *const Checker) DbgLoc {
@@ -299,57 +286,25 @@ const Checker = struct {
     // Type & callee classification helpers
     // -----------------------------------------------------------------------
 
-    fn isStructNamed(ty: Type, zcu: *const Zcu, suffix: []const u8) bool {
-        const ip = &zcu.intern_pool;
-        if (ip.indexToKey(ty.toIntern()) != .struct_type) return false;
-        const fqn = ip.loadStructType(ty.toIntern()).fqn.toSlice(ip);
-        return std.mem.eql(u8, fqn, suffix) or
-            (fqn.len > suffix.len and fqn[fqn.len - suffix.len - 1] == '.' and std.mem.endsWith(u8, fqn, suffix));
-    }
-
-    fn isMemAllocatorType(ty: Type, zcu: *const Zcu) bool {
-        return isStructNamed(ty, zcu, "mem.Allocator");
-    }
-
-    fn isArenaAllocatorType(ty: Type, zcu: *const Zcu) bool {
-        return isStructNamed(ty, zcu, "heap.ArenaAllocator");
-    }
+    const isMemAllocatorType = ZestCommon.isMemAllocatorType;
+    const isArenaAllocatorType = ZestCommon.isArenaAllocatorType;
+    const unwrapOptAndErr = ZestCommon.unwrapOptAndErr;
+    const isTypedPtrOrSlice = ZestCommon.isTypedPtrOrSlice;
+    const resolveCalleeNav = ZestCommon.resolveOrigCalleeNav;
 
     fn isArrayListType(ty: Type, zcu: *const Zcu) bool {
-        const ip = &zcu.intern_pool;
-        if (ip.indexToKey(ty.toIntern()) != .struct_type) return false;
-        const fqn = ip.loadStructType(ty.toIntern()).fqn.toSlice(ip);
-        return std.mem.startsWith(u8, fqn, "array_list.Aligned(") or
-            std.mem.startsWith(u8, fqn, "array_list.AlignedManaged(") or
-            std.mem.indexOf(u8, fqn, ".array_list.Aligned(") != null or
-            std.mem.indexOf(u8, fqn, ".array_list.AlignedManaged(") != null;
-    }
-
-    fn unwrapOptAndErr(ty: Type, zcu: *const Zcu) Type {
-        var cur = ty;
-        while (true) {
-            switch (cur.zigTypeTag(zcu)) {
-                .optional => cur = cur.optionalChild(zcu),
-                .error_union => cur = cur.errorUnionPayload(zcu),
-                else => return cur,
-            }
-        }
+        const fqn = ZestCommon.structFqn(ty, zcu) orelse return false;
+        return ZestCommon.fqnMatchesPrefix(fqn, "array_list.Aligned(") or
+            ZestCommon.fqnMatchesPrefix(fqn, "array_list.AlignedManaged(");
     }
 
     fn unwrapPtrOnce(ty: Type, zcu: *const Zcu) Type {
         const u = unwrapOptAndErr(ty, zcu);
+        if (ZestCommon.isPoisonOrNone(u)) return u;
         if (u.zigTypeTag(zcu) == .pointer and u.ptrSize(zcu) == .one) {
             return u.childType(zcu);
         }
         return u;
-    }
-
-    fn isTypedPtrOrSlice(ty: Type, zcu: *const Zcu) bool {
-        const u = unwrapOptAndErr(ty, zcu);
-        if (u.zigTypeTag(zcu) != .pointer) return false;
-        const child = u.childType(zcu);
-        const ctag = child.zigTypeTag(zcu);
-        return ctag != .@"fn" and ctag != .@"opaque";
     }
 
     fn isGlobalPtrRef(self: *const Checker, ref: Air.Inst.Ref) bool {
@@ -360,22 +315,6 @@ const Checker = struct {
             return self.zcu.intern_pool.indexToKey(ip_idx) == .ptr;
         }
         return false;
-    }
-
-    fn resolveCalleeNav(zcu: *const Zcu, callee: Air.Inst.Ref) ?InternPool.Nav.Index {
-        const ip = &zcu.intern_pool;
-        const ip_idx = callee.toInterned() orelse return null;
-        const nav = Value.fromInterned(ip_idx).pointerNav(zcu) orelse return null;
-        const nav_obj = ip.getNav(nav);
-        if (nav_obj.resolved) |r| {
-            if (r.value != .none and ip.indexToKey(r.value) == .func) {
-                const f = ip.indexToKey(r.value).func;
-                if (f.generic_owner != .none) {
-                    return ip.funcDeclInfo(f.generic_owner).owner_nav;
-                }
-            }
-        }
-        return nav;
     }
 
     fn classifyCallee(self: *const Checker, callee: Air.Inst.Ref, args: []const Air.Inst.Ref, ret_ty: Type) CalleeMethod {
@@ -570,17 +509,7 @@ const Checker = struct {
                         .arena
                     else
                         null;
-                    const loc: DbgLoc = if (cur_dbg.*) |d| .{
-                        .nav = cur_nav.*,
-                        .line = d.line,
-                        .column = d.column,
-                        .has_dbg = true,
-                    } else .{
-                        .nav = cur_nav.*,
-                        .line = 0,
-                        .column = 0,
-                        .has_dbg = false,
-                    };
+                    const loc: DbgLoc = ZestCommon.makeDbgLoc(cur_nav.*, cur_dbg.*);
                     const cres: ?ResId = if (cur_is_zest and ckind != null)
                         try self.allocResource(.{ .kind = ckind.?, .alloc_loc = loc, .owner_is_zest = true })
                     else
@@ -624,17 +553,7 @@ const Checker = struct {
                         else => null,
                     };
                     if (rkind) |rk| {
-                        const loc: DbgLoc = if (cur_dbg.*) |d| .{
-                            .nav = cur_nav.*,
-                            .line = d.line,
-                            .column = d.column,
-                            .has_dbg = true,
-                        } else .{
-                            .nav = cur_nav.*,
-                            .line = 0,
-                            .column = 0,
-                            .has_dbg = false,
-                        };
+                        const loc: DbgLoc = ZestCommon.makeDbgLoc(cur_nav.*, cur_dbg.*);
                         const cur_rid = try self.allocResource(.{ .kind = rk, .alloc_loc = loc, .owner_is_zest = true });
                         const prev_rid = try self.allocResource(.{ .kind = rk, .alloc_loc = loc, .owner_is_zest = true });
                         try self.call_res_pairs.put(self.arena, inst, .{ .cur = cur_rid, .prev = prev_rid });
@@ -1142,23 +1061,23 @@ const Checker = struct {
                 const cur_entry = effectiveState(state, .{ .res_id = sb.res_id, .from_slot = from_slot });
                 if (cur_entry.state.alive) {
                     const note: ?Note = if (cur_entry.alloc_loc) |al| .{
-                        .src_loc = ZestCheck.resolveLoc(self.zcu, al),
+                        .src_loc = ZestCommon.resolveLoc(self.zcu, al),
                         .msg = "previous allocation created here",
                     } else null;
                     if (self.resources.items[sb.res_id].var_name) |vname| {
-                        return ZestCheck.reportError(
+                        return ZestCommon.reportError(
                             self.zcu,
                             self.anal_unit,
-                            ZestCheck.resolveLoc(self.zcu, self.diagLoc()),
+                            ZestCommon.resolveLoc(self.zcu, self.diagLoc()),
                             note,
                             "zest.own.leak: overwriting '{s}' leaks previously allocated memory",
                             .{vname},
                         );
                     }
-                    return ZestCheck.reportError(
+                    return ZestCommon.reportError(
                         self.zcu,
                         self.anal_unit,
-                        ZestCheck.resolveLoc(self.zcu, self.diagLoc()),
+                        ZestCommon.resolveLoc(self.zcu, self.diagLoc()),
                         note,
                         "zest.own.leak: overwriting owned variable leaks previously allocated memory",
                         .{},
@@ -1225,27 +1144,27 @@ const Checker = struct {
 
     fn reportUaf(self: *const Checker, rid: ResId, entry: ResEntry) Zcu.SemaError {
         const note: ?Note = if (entry.free_loc) |fl| .{
-            .src_loc = ZestCheck.resolveLoc(self.zcu, fl),
+            .src_loc = ZestCommon.resolveLoc(self.zcu, fl),
             .msg = "freed here",
         } else if (entry.alloc_loc) |al| .{
-            .src_loc = ZestCheck.resolveLoc(self.zcu, al),
+            .src_loc = ZestCommon.resolveLoc(self.zcu, al),
             .msg = "allocated here",
         } else null;
 
         if (self.resources.items[rid].var_name) |vname| {
-            return ZestCheck.reportError(
+            return ZestCommon.reportError(
                 self.zcu,
                 self.anal_unit,
-                ZestCheck.resolveLoc(self.zcu, self.diagLoc()),
+                ZestCommon.resolveLoc(self.zcu, self.diagLoc()),
                 note,
                 "zest.own.use_after_free: use of '{s}' after free",
                 .{vname},
             );
         }
-        return ZestCheck.reportError(
+        return ZestCommon.reportError(
             self.zcu,
             self.anal_unit,
-            ZestCheck.resolveLoc(self.zcu, self.diagLoc()),
+            ZestCommon.resolveLoc(self.zcu, self.diagLoc()),
             note,
             "zest.own.use_after_free: use of memory after free",
             .{},
@@ -1254,27 +1173,27 @@ const Checker = struct {
 
     fn reportDoubleFree(self: *const Checker, rid: ResId, entry: ResEntry) Zcu.SemaError {
         const note: ?Note = if (entry.free_loc) |fl| .{
-            .src_loc = ZestCheck.resolveLoc(self.zcu, fl),
+            .src_loc = ZestCommon.resolveLoc(self.zcu, fl),
             .msg = "previously freed here",
         } else if (entry.alloc_loc) |al| .{
-            .src_loc = ZestCheck.resolveLoc(self.zcu, al),
+            .src_loc = ZestCommon.resolveLoc(self.zcu, al),
             .msg = "allocated here",
         } else null;
 
         if (self.resources.items[rid].var_name) |vname| {
-            return ZestCheck.reportError(
+            return ZestCommon.reportError(
                 self.zcu,
                 self.anal_unit,
-                ZestCheck.resolveLoc(self.zcu, self.diagLoc()),
+                ZestCommon.resolveLoc(self.zcu, self.diagLoc()),
                 note,
                 "zest.own.double_free: double free of '{s}'",
                 .{vname},
             );
         }
-        return ZestCheck.reportError(
+        return ZestCommon.reportError(
             self.zcu,
             self.anal_unit,
-            ZestCheck.resolveLoc(self.zcu, self.diagLoc()),
+            ZestCommon.resolveLoc(self.zcu, self.diagLoc()),
             note,
             "zest.own.double_free: double free of allocated memory",
             .{},
@@ -1283,24 +1202,24 @@ const Checker = struct {
 
     fn reportLeak(self: *const Checker, rid: ResId, entry: ResEntry, msg_loc: DbgLoc) Zcu.SemaError {
         const note: ?Note = if (entry.alloc_loc) |al| .{
-            .src_loc = ZestCheck.resolveLoc(self.zcu, al),
+            .src_loc = ZestCommon.resolveLoc(self.zcu, al),
             .msg = "allocation created here",
         } else null;
 
         if (self.resources.items[rid].var_name) |vname| {
-            return ZestCheck.reportError(
+            return ZestCommon.reportError(
                 self.zcu,
                 self.anal_unit,
-                ZestCheck.resolveLoc(self.zcu, msg_loc),
+                ZestCommon.resolveLoc(self.zcu, msg_loc),
                 note,
                 "zest.own.leak: '{s}' leaks allocated memory without being freed",
                 .{vname},
             );
         }
-        return ZestCheck.reportError(
+        return ZestCommon.reportError(
             self.zcu,
             self.anal_unit,
-            ZestCheck.resolveLoc(self.zcu, msg_loc),
+            ZestCommon.resolveLoc(self.zcu, msg_loc),
             note,
             "zest.own.leak: allocated memory leaks without being freed",
             .{},

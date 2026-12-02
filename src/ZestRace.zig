@@ -9,10 +9,9 @@ const Type = @import("Type.zig");
 const Value = @import("Value.zig");
 const Zcu = @import("Zcu.zig");
 const Zir = std.zig.Zir;
-const ZestCheck = @import("ZestCheck.zig");
-const ZestEscapeAlias = @import("ZestEscapeAlias.zig");
-const DbgLoc = ZestCheck.DbgLoc;
-const Note = ZestCheck.Note;
+const ZestCommon = @import("ZestCommon.zig");
+const DbgLoc = ZestCommon.DbgLoc;
+const Note = ZestCommon.Note;
 
 const ThreadId = u32;
 
@@ -24,20 +23,8 @@ const PlaceRoot = union(enum) {
     uav: InternPool.Index,
 };
 
-const SliceRange = struct {
-    start: ?u64,
-    end: ?u64,
-};
-
-fn rangesOverlap(a: SliceRange, b: SliceRange) bool {
-    if (a.start != null and a.end != null and a.start.? == a.end.?) return false;
-    if (b.start != null and b.end != null and b.start.? == b.end.?) return false;
-    if (a.start != null and a.end != null and a.start.? > a.end.?) return true;
-    if (b.start != null and b.end != null and b.start.? > b.end.?) return true;
-    if (a.end != null and b.start != null and a.end.? <= b.start.?) return false;
-    if (b.end != null and a.start != null and b.end.? <= a.start.?) return false;
-    return true;
-}
+const SliceRange = ZestCommon.SliceRange;
+const rangesOverlap = ZestCommon.rangesOverlap;
 
 const SplitStep = struct {
     call_inst: Air.Inst.Index,
@@ -262,10 +249,7 @@ const ExitKind = enum {
     fallthrough,
 };
 
-const DbgPos = struct {
-    line: u32,
-    column: u32,
-};
+const DbgPos = ZestCommon.DbgPos;
 
 const AllocKind = enum {
     none,
@@ -314,17 +298,7 @@ const Checker = struct {
     cur_split_epoch: u64 = 0,
 
     fn currentLoc(self: *const Checker) DbgLoc {
-        return if (self.cur_dbg) |d| .{
-            .nav = self.cur_nav,
-            .line = d.line,
-            .column = d.column,
-            .has_dbg = true,
-        } else .{
-            .nav = self.cur_nav,
-            .line = 0,
-            .column = 0,
-            .has_dbg = false,
-        };
+        return ZestCommon.makeDbgLoc(self.cur_nav, self.cur_dbg);
     }
 
     fn diagLoc(self: *const Checker) DbgLoc {
@@ -373,17 +347,7 @@ const Checker = struct {
                 .alloc, .ret_ptr => {
                     const aidx: u32 = @intCast(self.allocs.items.len);
                     try self.alloc_indices.put(self.arena, inst, aidx);
-                    const loc: DbgLoc = if (cur_dbg.*) |d| .{
-                        .nav = cur_nav.*,
-                        .line = d.line,
-                        .column = d.column,
-                        .has_dbg = true,
-                    } else .{
-                        .nav = cur_nav.*,
-                        .line = 0,
-                        .column = 0,
-                        .has_dbg = false,
-                    };
+                    const loc: DbgLoc = ZestCommon.makeDbgLoc(cur_nav.*, cur_dbg.*);
                     try self.allocs.append(self.arena, .{
                         .inst = inst,
                         .is_ret_ptr = tag == .ret_ptr,
@@ -446,130 +410,24 @@ const Checker = struct {
     // Type, Callee & InternPool Classification Helpers
     // -----------------------------------------------------------------------
 
-    fn isPoisonOrNone(ty: Type) bool {
-        const raw = ty.toIntern();
-        return raw == .none or raw == .generic_poison_type or raw == .undef;
-    }
-
-    fn structFieldsAreResolved(st: InternPool.LoadedStructType, ip: *const InternPool) bool {
-        if (!st.want_layout or st.layout == .@"packed") return false;
-        for (st.field_types.get(ip)) |fty_ip| {
-            if (fty_ip == .none) return false;
-        }
-        return true;
-    }
-
-    fn unionFieldsAreResolved(un: InternPool.LoadedUnionType, ip: *const InternPool) bool {
-        if (!un.want_layout or un.layout == .@"packed") return false;
-        for (un.field_types.get(ip)) |fty_ip| {
-            if (fty_ip == .none) return false;
-        }
-        return true;
-    }
-
-    fn isStructNamed(ty: Type, zcu: *const Zcu, suffix: []const u8) bool {
-        if (isPoisonOrNone(ty)) return false;
-        const ip = &zcu.intern_pool;
-        if (ip.indexToKey(ty.toIntern()) != .struct_type) return false;
-        const fqn = ip.loadStructType(ty.toIntern()).fqn.toSlice(ip);
-        return std.mem.eql(u8, fqn, suffix) or
-            (fqn.len > suffix.len and fqn[fqn.len - suffix.len - 1] == '.' and std.mem.endsWith(u8, fqn, suffix));
-    }
-
-    fn structFqn(ty: Type, zcu: *const Zcu) ?[]const u8 {
-        if (isPoisonOrNone(ty)) return null;
-        const ip = &zcu.intern_pool;
-        if (ip.indexToKey(ty.toIntern()) != .struct_type) return null;
-        return ip.loadStructType(ty.toIntern()).fqn.toSlice(ip);
-    }
-
-    fn fqnMatchesPrefix(fqn: []const u8, prefix: []const u8) bool {
-        return std.mem.startsWith(u8, fqn, prefix) or
-            (fqn.len > prefix.len and blk: {
-                if (std.mem.indexOf(u8, fqn, prefix)) |idx| {
-                    break :blk idx > 0 and fqn[idx - 1] == '.';
-                }
-                break :blk false;
-            });
-    }
+    const isPoisonOrNone = ZestCommon.isPoisonOrNone;
+    const structFieldsAreResolved = ZestCommon.structFieldsAreResolved;
+    const unionFieldsAreResolved = ZestCommon.unionFieldsAreResolved;
+    const isStructNamed = ZestCommon.isStructNamed;
+    const structFqn = ZestCommon.structFqn;
+    const fqnMatchesPrefix = ZestCommon.fqnMatchesPrefix;
 
     fn isThreadType(ty: Type, zcu: *const Zcu) bool {
         return isStructNamed(ty, zcu, "Thread");
     }
 
-    fn isMemAllocatorType(ty: Type, zcu: *const Zcu) bool {
-        return isStructNamed(ty, zcu, "mem.Allocator");
-    }
-
-    fn unwrapOptAndErr(ty: Type, zcu: *const Zcu) Type {
-        var cur = ty;
-        while (true) {
-            if (isPoisonOrNone(cur)) return cur;
-            switch (cur.zigTypeTag(zcu)) {
-                .optional => cur = cur.optionalChild(zcu),
-                .error_union => cur = cur.errorUnionPayload(zcu),
-                else => return cur,
-            }
-        }
-    }
-
-    fn isTypedPtrOrSlice(ty: Type, zcu: *const Zcu) bool {
-        const u = unwrapOptAndErr(ty, zcu);
-        if (isPoisonOrNone(u)) return false;
-        if (u.zigTypeTag(zcu) != .pointer) return false;
-        const child = u.childType(zcu);
-        if (isPoisonOrNone(child)) return false;
-        const ctag = child.zigTypeTag(zcu);
-        return ctag != .@"fn" and ctag != .@"opaque";
-    }
-
-    fn isMutablePtrOrSlice(ty: Type, zcu: *const Zcu) bool {
-        const u = unwrapOptAndErr(ty, zcu);
-        if (isPoisonOrNone(u)) return false;
-        if (u.zigTypeTag(zcu) != .pointer) return false;
-        return u.ptrIsMutable(zcu);
-    }
+    const isMemAllocatorType = ZestCommon.isMemAllocatorType;
+    const unwrapOptAndErr = ZestCommon.unwrapOptAndErr;
+    const isTypedPtrOrSlice = ZestCommon.isTypedPtrOrSlice;
+    const isMutablePtrOrSlice = ZestCommon.isMutablePtrOrSlice;
 
     fn typeCanContainPtrOrSlice(ty: Type, zcu: *const Zcu, depth: u8) bool {
-        if (depth >= 8) return false;
-        const u = unwrapOptAndErr(ty, zcu);
-        if (isPoisonOrNone(u)) return false;
-        const ip = &zcu.intern_pool;
-        switch (u.zigTypeTag(zcu)) {
-            .pointer => {
-                const child = u.childType(zcu);
-                if (isPoisonOrNone(child)) return true;
-                const ctag = child.zigTypeTag(zcu);
-                return ctag != .@"fn" and ctag != .@"opaque";
-            },
-            .array, .vector => return typeCanContainPtrOrSlice(u.childType(zcu), zcu, depth + 1),
-            .@"struct" => {
-                if (u.isTuple(zcu)) {
-                    const tuple = ip.indexToKey(u.toIntern()).tuple_type;
-                    for (tuple.types.get(ip)) |fty_ip| {
-                        if (typeCanContainPtrOrSlice(.fromInterned(fty_ip), zcu, depth + 1)) return true;
-                    }
-                    return false;
-                }
-                const st = ip.loadStructType(u.toIntern());
-                if (st.layout == .@"packed") return false;
-                if (!structFieldsAreResolved(st, ip)) return false;
-                for (st.field_types.get(ip)) |fty_ip| {
-                    if (typeCanContainPtrOrSlice(.fromInterned(fty_ip), zcu, depth + 1)) return true;
-                }
-                return false;
-            },
-            .@"union" => {
-                const un = ip.loadUnionType(u.toIntern());
-                if (un.layout == .@"packed") return false;
-                if (!unionFieldsAreResolved(un, ip)) return false;
-                for (un.field_types.get(ip)) |fty_ip| {
-                    if (typeCanContainPtrOrSlice(.fromInterned(fty_ip), zcu, depth + 1)) return true;
-                }
-                return false;
-            },
-            else => return false,
-        }
+        return ZestCommon.typeCanContainPtrOrSlice(ty, zcu, depth, .{ .allow_opaque = false, .max_depth = 8 });
     }
 
     fn isSyncStructFqn(fqn: []const u8) bool {
@@ -874,111 +732,11 @@ const Checker = struct {
         }
     }
 
-    fn resolveCalleeNav(zcu: *const Zcu, callee: Air.Inst.Ref) ?InternPool.Nav.Index {
-        const ip = &zcu.intern_pool;
-        const ip_idx = callee.toInterned() orelse return null;
-        const nav = Value.fromInterned(ip_idx).pointerNav(zcu) orelse return null;
-        const nav_obj = ip.getNav(nav);
-        if (nav_obj.resolved) |r| {
-            if (r.value != .none and ip.indexToKey(r.value) == .func) {
-                const f = ip.indexToKey(r.value).func;
-                if (f.generic_owner != .none) {
-                    return ip.funcDeclInfo(f.generic_owner).owner_nav;
-                }
-            }
-        }
-        return nav;
-    }
-
-    fn isStdModNav(zcu: *Zcu, nav: InternPool.Nav.Index) bool {
-        const file_idx = zcu.navFileScopeIndex(nav);
-        return zcu.fileByIndex(file_idx).mod == zcu.std_mod;
-    }
-
-    fn isStdZestStructType(ty: Type, zcu: *Zcu, prefix: []const u8) bool {
-        const u = unwrapOptAndErr(ty, zcu);
-        const fqn = structFqn(u, zcu) orelse return false;
-        const ns = u.getNamespace(zcu).unwrap() orelse return false;
-        const file = zcu.namespacePtr(ns).fileScope(zcu);
-        if (file.mod != zcu.std_mod) return false;
-        return fqnMatchesPrefix(fqn, prefix);
-    }
-
-    fn isZestSplitAt(zcu: *Zcu, callee: Air.Inst.Ref) bool {
-        const ip = &zcu.intern_pool;
-        const nav = resolveCalleeNav(zcu, callee) orelse return false;
-        if (!isStdModNav(zcu, nav)) return false;
-        const fqn = ip.getNav(nav).fqn.toSlice(ip);
-        return std.mem.eql(u8, fqn, "zest.splitAt") or
-            std.mem.endsWith(u8, fqn, ".zest.splitAt") or
-            std.mem.eql(u8, fqn, "zest.splitAtConst") or
-            std.mem.endsWith(u8, fqn, ".zest.splitAtConst");
-    }
-
-    const OutSliceCallKind = enum {
-        none,
-        init,
-        written,
-        written_mut,
-        mut_method,
-    };
-
-    fn classifyOutSliceCall(
-        zcu: *Zcu,
-        air: *const Air,
-        callee: Air.Inst.Ref,
-        args: []const Air.Inst.Ref,
-        ret_ty: Type,
-    ) OutSliceCallKind {
-        const nav = resolveCalleeNav(zcu, callee) orelse return .none;
-        if (!isStdModNav(zcu, nav)) return .none;
-        const ip = &zcu.intern_pool;
-        const name = ip.getNav(nav).name.toSlice(ip);
-        if (std.mem.eql(u8, name, "init") and args.len >= 1 and isStdZestStructType(ret_ty, zcu, "zest.OutSlice(")) {
-            return .init;
-        }
-        if (args.len >= 1) {
-            const recv_ty = unwrapOptAndErr(air.typeOf(args[0], ip), zcu);
-            if (!isPoisonOrNone(recv_ty) and recv_ty.zigTypeTag(zcu) == .pointer and
-                isStdZestStructType(recv_ty.childType(zcu), zcu, "zest.OutSlice("))
-            {
-                if (std.mem.eql(u8, name, "written")) return .written;
-                if (std.mem.eql(u8, name, "writtenMut")) return .written_mut;
-                if (std.mem.eql(u8, name, "append") or
-                    std.mem.eql(u8, name, "appendSlice") or
-                    std.mem.eql(u8, name, "reset"))
-                {
-                    return .mut_method;
-                }
-            }
-        }
-        return .none;
-    }
-
-    const PoolCallKind = enum {
-        none,
-        get,
-        get_mut,
-    };
-
-    fn classifyPoolCall(
-        zcu: *Zcu,
-        air: *const Air,
-        callee: Air.Inst.Ref,
-        args: []const Air.Inst.Ref,
-    ) PoolCallKind {
-        if (args.len < 2) return .none;
-        const nav = resolveCalleeNav(zcu, callee) orelse return .none;
-        if (!isStdModNav(zcu, nav)) return .none;
-        const ip = &zcu.intern_pool;
-        const recv_ty = unwrapOptAndErr(air.typeOf(args[0], ip), zcu);
-        if (isPoisonOrNone(recv_ty) or recv_ty.zigTypeTag(zcu) != .pointer) return .none;
-        if (!isStdZestStructType(recv_ty.childType(zcu), zcu, "zest.Pool(")) return .none;
-        const name = ip.getNav(nav).name.toSlice(ip);
-        if (std.mem.eql(u8, name, "get")) return .get;
-        if (std.mem.eql(u8, name, "getMut")) return .get_mut;
-        return .none;
-    }
+    const resolveCalleeNav = ZestCommon.resolveOrigCalleeNav;
+    const isStdModNav = ZestCommon.isStdModNav;
+    const isZestSplitAt = ZestCommon.isZestSplitAt;
+    const classifyOutSliceCall = ZestCommon.classifyOutSliceCall;
+    const classifyPoolCall = ZestCommon.classifyPoolCall;
 
     const ThreadCallKind = enum {
         none,
@@ -1118,19 +876,7 @@ const Checker = struct {
     // Place & Slice Overlap Helpers
     // -----------------------------------------------------------------------
 
-    fn getConstU64(zcu: *const Zcu, ref: Air.Inst.Ref) ?u64 {
-        const ip_idx = ref.toInterned() orelse return null;
-        const ip = &zcu.intern_pool;
-        if (ip.isUndef(ip_idx)) return null;
-        return switch (ip.indexToKey(ip_idx)) {
-            .int => |int_val| switch (int_val.storage) {
-                .u64 => |v| v,
-                .i64 => |v| if (v >= 0) @intCast(v) else null,
-                .big_int => |bi| if (bi.positive) bi.toInt(u64) catch null else null,
-            },
-            else => null,
-        };
-    }
+    const getConstU64 = ZestCommon.getConstU64;
 
     fn ipPtrToPlace(zcu: *const Zcu, ip_idx: InternPool.Index, depth: u8) ?Place {
         if (depth >= 16) return null;
@@ -1580,14 +1326,7 @@ const Checker = struct {
     }
 
     fn aggTypeArity(self: *const Checker, ty: Type, fallback: usize) usize {
-        const u = unwrapOptAndErr(ty, self.zcu);
-        if (isPoisonOrNone(u)) return fallback;
-        return switch (u.zigTypeTag(self.zcu)) {
-            .@"struct" => u.structFieldCount(self.zcu),
-            .array, .vector => @intCast(u.arrayLen(self.zcu)),
-            .@"union" => 1,
-            else => fallback,
-        };
+        return ZestCommon.aggTypeArity(self.zcu, ty, fallback);
     }
 
     fn mergeSplitPairs(self: *const Checker, a: ?SplitPair, b: ?SplitPair) Allocator.Error!?SplitPair {
@@ -2211,23 +1950,23 @@ const Checker = struct {
                     if (!placesOverlap(nb.place, ab.place)) continue;
 
                     const note: ?Note = .{
-                        .src_loc = ZestCheck.resolveLoc(self.zcu, ab.borrow_loc),
+                        .src_loc = ZestCommon.resolveLoc(self.zcu, ab.borrow_loc),
                         .msg = "previously borrowed by active spawned thread here",
                     };
                     if (nb.is_slice and ab.is_slice) {
-                        return ZestCheck.reportError(
+                        return ZestCommon.reportError(
                             self.zcu,
                             self.anal_unit,
-                            ZestCheck.resolveLoc(self.zcu, self.diagLoc()),
+                            ZestCommon.resolveLoc(self.zcu, self.diagLoc()),
                             note,
                             "zest.race.shared_mut: cannot pass overlapping mutable slices to concurrent spawned threads",
                             .{},
                         );
                     }
-                    return ZestCheck.reportError(
+                    return ZestCommon.reportError(
                         self.zcu,
                         self.anal_unit,
-                        ZestCheck.resolveLoc(self.zcu, self.diagLoc()),
+                        ZestCommon.resolveLoc(self.zcu, self.diagLoc()),
                         note,
                         "zest.race.shared_mut: cannot share mutable reference across concurrent spawned threads",
                         .{},
@@ -2276,23 +2015,23 @@ const Checker = struct {
                 if (!placesOverlap(place, ab.place)) continue;
 
                 const note: ?Note = .{
-                    .src_loc = ZestCheck.resolveLoc(self.zcu, ab.borrow_loc),
+                    .src_loc = ZestCommon.resolveLoc(self.zcu, ab.borrow_loc),
                     .msg = "borrowed by active spawned thread here",
                 };
                 if (is_write) {
-                    return ZestCheck.reportError(
+                    return ZestCommon.reportError(
                         self.zcu,
                         self.anal_unit,
-                        ZestCheck.resolveLoc(self.zcu, self.diagLoc()),
+                        ZestCommon.resolveLoc(self.zcu, self.diagLoc()),
                         note,
                         "zest.race.shared_mut: parent thread cannot mutate value while borrowed by an active spawned thread",
                         .{},
                     );
                 }
-                return ZestCheck.reportError(
+                return ZestCommon.reportError(
                     self.zcu,
                     self.anal_unit,
-                    ZestCheck.resolveLoc(self.zcu, self.diagLoc()),
+                    ZestCommon.resolveLoc(self.zcu, self.diagLoc()),
                     note,
                     "zest.race.shared_mut: parent thread cannot read value while mutably borrowed by an active spawned thread",
                     .{},
@@ -2313,13 +2052,13 @@ const Checker = struct {
             if (!meta.has_local_stack_borrow) continue;
 
             const note: ?Note = .{
-                .src_loc = ZestCheck.resolveLoc(self.zcu, meta.spawn_loc),
+                .src_loc = ZestCommon.resolveLoc(self.zcu, meta.spawn_loc),
                 .msg = "thread spawned with reference to local stack variable here without being joined",
             };
-            return ZestCheck.reportError(
+            return ZestCommon.reportError(
                 self.zcu,
                 self.anal_unit,
-                ZestCheck.resolveLoc(self.zcu, self.diagLoc()),
+                ZestCommon.resolveLoc(self.zcu, self.diagLoc()),
                 note,
                 "zest.race.stack_escape: spawned thread referencing local stack variable may outlive stack frame",
                 .{},
@@ -3188,25 +2927,15 @@ const Checker = struct {
             if (!self.report_errors) return;
             const zcu = self.checker.zcu;
             const gname = target.nameSlice(zcu);
-            const write_loc: DbgLoc = if (cur_dbg) |d| .{
-                .nav = worker_nav,
-                .line = d.line,
-                .column = d.column,
-                .has_dbg = true,
-            } else .{
-                .nav = worker_nav,
-                .line = 0,
-                .column = 0,
-                .has_dbg = false,
-            };
+            const write_loc: DbgLoc = ZestCommon.makeDbgLoc(worker_nav, cur_dbg);
             const note: ?Note = .{
-                .src_loc = ZestCheck.resolveLoc(zcu, write_loc),
+                .src_loc = ZestCommon.resolveLoc(zcu, write_loc),
                 .msg = "unsynchronized write to global variable occurs here",
             };
-            return ZestCheck.reportError(
+            return ZestCommon.reportError(
                 zcu,
                 self.checker.anal_unit,
-                ZestCheck.resolveLoc(zcu, self.spawn_loc),
+                ZestCommon.resolveLoc(zcu, self.spawn_loc),
                 note,
                 "zest.race.global_mut: spawned thread writes to unsynchronized global variable '{s}'",
                 .{gname},
@@ -3897,7 +3626,7 @@ const Checker = struct {
         const u_ty = unwrapOptAndErr(ref_ty, self.zcu);
         const can_recurse = depth < 8 and rhs_agg != null and !isPoisonOrNone(u_ty) and
             (u_ty.zigTypeTag(self.zcu) == .array or u_ty.zigTypeTag(self.zcu) == .@"struct" or u_ty.zigTypeTag(self.zcu) == .@"union") and
-            !isStdZestStructType(u_ty, self.zcu, "zest.OutSlice(");
+            !ZestCommon.isOutSliceStructType(u_ty, self.zcu, .{});
 
         if (can_recurse) {
             const elems = rhs_agg.?;
@@ -3992,7 +3721,7 @@ const Checker = struct {
                 const el_agg = if (el.toIndex()) |eli| self.inst_agg_elems.get(eli) else null;
                 if (el_agg != null and !isPoisonOrNone(el_u) and
                     (el_u.zigTypeTag(self.zcu) == .array or el_u.zigTypeTag(self.zcu) == .@"struct" or el_u.zigTypeTag(self.zcu) == .@"union") and
-                    !isStdZestStructType(el_u, self.zcu, "zest.OutSlice("))
+                    !ZestCommon.isOutSliceStructType(el_u, self.zcu, .{}))
                 {
                     try self.storeAggregateRef(state, aidx, el_path, el, el_ty, chunk_may_alias, child_force_cond, next_sb, next_ssp, depth + 1);
                 } else {
@@ -4887,20 +4616,20 @@ const Checker = struct {
                             if (self.cur_is_zest and report_errors) {
                                 // 1. zest.race.non_send
                                 if (isNonSendType(args_ty, self.zcu, 0)) |bad_name| {
-                                    return ZestCheck.reportError(
+                                    return ZestCommon.reportError(
                                         self.zcu,
                                         self.anal_unit,
-                                        ZestCheck.resolveLoc(self.zcu, self.diagLoc()),
+                                        ZestCommon.resolveLoc(self.zcu, self.diagLoc()),
                                         null,
                                         "zest.race.non_send: cannot pass non-Send type '{s}' across thread boundary",
                                         .{bad_name},
                                     );
                                 }
                                 if (self.isRefNonSendAllocator(state, args_ref, args_ty, 0)) {
-                                    return ZestCheck.reportError(
+                                    return ZestCommon.reportError(
                                         self.zcu,
                                         self.anal_unit,
-                                        ZestCheck.resolveLoc(self.zcu, self.diagLoc()),
+                                        ZestCommon.resolveLoc(self.zcu, self.diagLoc()),
                                         null,
                                         "zest.race.non_send: cannot pass non-thread-safe std.mem.Allocator across thread boundary",
                                         .{},
@@ -4980,13 +4709,13 @@ const Checker = struct {
                                     const meta = self.thread_metas.items[tid];
                                     if (meta.has_local_stack_borrow) {
                                         const note: ?Note = .{
-                                            .src_loc = ZestCheck.resolveLoc(self.zcu, meta.spawn_loc),
+                                            .src_loc = ZestCommon.resolveLoc(self.zcu, meta.spawn_loc),
                                             .msg = "spawned thread borrows local stack variable here",
                                         };
-                                        return ZestCheck.reportError(
+                                        return ZestCommon.reportError(
                                             self.zcu,
                                             self.anal_unit,
-                                            ZestCheck.resolveLoc(self.zcu, self.diagLoc()),
+                                            ZestCommon.resolveLoc(self.zcu, self.diagLoc()),
                                             note,
                                             "zest.race.stack_escape: cannot detach thread holding pointer to local stack variable",
                                             .{},
@@ -5084,7 +4813,7 @@ const Checker = struct {
                             } else {
                                 const out_slice_kind = classifyOutSliceCall(self.zcu, air, call.callee, call.args, ret_ty);
                                 const pool_kind = classifyPoolCall(self.zcu, air, call.callee, call.args);
-                                const ba_kind = ZestEscapeAlias.classifyBoundedArrayCall(self.zcu, air, call.callee, call.args);
+                                const ba_kind = ZestCommon.classifyBoundedArrayCall(self.zcu, air, call.callee, call.args);
                                 if (out_slice_kind == .init) {
                                     const buf_arg = call.args[0];
                                     const buf_places = self.getPlaces(buf_arg);

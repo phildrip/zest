@@ -6,9 +6,9 @@ const Air = @import("Air.zig");
 const InternPool = @import("InternPool.zig");
 const Type = @import("Type.zig");
 const Zcu = @import("Zcu.zig");
-const ZestCheck = @import("ZestCheck.zig");
-const DbgLoc = ZestCheck.DbgLoc;
-const Note = ZestCheck.Note;
+const ZestCommon = @import("ZestCommon.zig");
+const DbgLoc = ZestCommon.DbgLoc;
+const Note = ZestCommon.Note;
 
 const AllocKind = enum {
     local_var,
@@ -46,10 +46,7 @@ const PlaceRoot = union(enum) {
     global_nav: InternPool.Nav.Index,
 };
 
-const SliceRange = struct {
-    start: ?u64,
-    end: ?u64,
-};
+const SliceRange = ZestCommon.SliceRange;
 
 const SplitStep = struct {
     call_inst: Air.Inst.Index,
@@ -150,10 +147,7 @@ const ExitKind = enum {
     fallthrough,
 };
 
-const DbgPos = struct {
-    line: u32,
-    column: u32,
-};
+const DbgPos = ZestCommon.DbgPos;
 
 const Checker = struct {
     arena: Allocator,
@@ -214,17 +208,7 @@ const Checker = struct {
     scope_stack: std.ArrayList(ScopeFrame) = .empty,
 
     fn currentLoc(self: *const Checker) DbgLoc {
-        return if (self.cur_dbg) |d| .{
-            .nav = self.cur_nav,
-            .line = d.line,
-            .column = d.column,
-            .has_dbg = true,
-        } else .{
-            .nav = self.cur_nav,
-            .line = 0,
-            .column = 0,
-            .has_dbg = false,
-        };
+        return ZestCommon.makeDbgLoc(self.cur_nav, self.cur_dbg);
     }
 
     fn allocToLoc(self: *const Checker, alloc_idx: u32) ?Note {
@@ -237,7 +221,7 @@ const Checker = struct {
             .local_var => "local variable declared here",
         };
         return .{
-            .src_loc = ZestCheck.resolveLoc(self.zcu, dl),
+            .src_loc = ZestCommon.resolveLoc(self.zcu, dl),
             .msg = msg,
         };
     }
@@ -352,17 +336,7 @@ const Checker = struct {
                         .arena
                     else
                         .local_var;
-                    const loc: ?DbgLoc = if (cur_dbg.*) |d| .{
-                        .nav = cur_nav.*,
-                        .line = d.line,
-                        .column = d.column,
-                        .has_dbg = true,
-                    } else .{
-                        .nav = cur_nav.*,
-                        .line = 0,
-                        .column = 0,
-                        .has_dbg = false,
-                    };
+                    const loc: ?DbgLoc = ZestCommon.makeDbgLoc(cur_nav.*, cur_dbg.*);
                     try self.allocs.append(self.arena, .{
                         .inst = inst,
                         .is_ret_ptr = tag == .ret_ptr,
@@ -2102,68 +2076,36 @@ const Checker = struct {
     // Type & InternPool helpers
     // -----------------------------------------------------------------------
 
-    fn isPoisonOrNone(ty: Type) bool {
-        const raw = ty.toIntern();
-        return raw == .none or raw == .generic_poison_type or raw == .undef;
-    }
-
-    fn isStructNamed(ty: Type, zcu: *const Zcu, suffix: []const u8) bool {
-        if (isPoisonOrNone(ty)) return false;
-        const ip = &zcu.intern_pool;
-        if (ip.indexToKey(ty.toIntern()) != .struct_type) return false;
-        const fqn = ip.loadStructType(ty.toIntern()).fqn.toSlice(ip);
-        return std.mem.eql(u8, fqn, suffix) or
-            (fqn.len > suffix.len and fqn[fqn.len - suffix.len - 1] == '.' and std.mem.endsWith(u8, fqn, suffix));
-    }
-
-    fn fqnMatchesPrefix(fqn: []const u8, prefix: []const u8) bool {
-        return std.mem.startsWith(u8, fqn, prefix) or
-            (fqn.len > prefix.len and blk: {
-                if (std.mem.indexOf(u8, fqn, prefix)) |idx| {
-                    break :blk idx > 0 and fqn[idx - 1] == '.';
-                }
-                break :blk false;
-            });
-    }
-
-    fn isStdModNav(zcu: *Zcu, nav: InternPool.Nav.Index) bool {
-        const file_idx = zcu.navFileScopeIndex(nav);
-        return zcu.fileByIndex(file_idx).mod == zcu.std_mod;
-    }
+    const isPoisonOrNone = ZestCommon.isPoisonOrNone;
+    const isStructNamed = ZestCommon.isStructNamed;
+    const isStdModNav = ZestCommon.isStdModNav;
 
     fn isStdZestStructType(ty: Type, zcu: *Zcu, prefix: []const u8) bool {
-        const u = unwrapOptAndErr(ty, zcu);
-        if (isPoisonOrNone(u)) return false;
-        const ip = &zcu.intern_pool;
-        if (ip.indexToKey(u.toIntern()) != .struct_type) return false;
-        const ns = u.getNamespace(zcu).unwrap() orelse return false;
-        const file = zcu.namespacePtr(ns).fileScope(zcu);
-        if (file.mod != zcu.std_mod) return false;
-        const fqn = ip.loadStructType(u.toIntern()).fqn.toSlice(ip);
-        return fqnMatchesPrefix(fqn, prefix);
+        return ZestCommon.isStdZestStructType(ty, zcu, prefix, .{ .unwrap_opt_err = true, .require_layout = false });
     }
 
-    fn isArenaAllocatorType(ty: Type, zcu: *const Zcu) bool {
-        return isStructNamed(ty, zcu, "heap.ArenaAllocator");
-    }
+    const isArenaAllocatorType = ZestCommon.isArenaAllocatorType;
 
     fn typeContainsArenaAllocator(ty: Type, zcu: *const Zcu) bool {
+        if (isPoisonOrNone(ty)) return false;
         if (isArenaAllocatorType(ty, zcu)) return true;
         return switch (ty.zigTypeTag(zcu)) {
             .optional => typeContainsArenaAllocator(ty.optionalChild(zcu), zcu),
             .error_union => typeContainsArenaAllocator(ty.errorUnionPayload(zcu), zcu),
             .array => typeContainsArenaAllocator(ty.childType(zcu), zcu),
             .@"struct" => {
+                const ip = &zcu.intern_pool;
                 if (ty.isTuple(zcu)) {
-                    const tuple = zcu.intern_pool.indexToKey(ty.toIntern()).tuple_type;
-                    for (tuple.types.get(&zcu.intern_pool)) |fty_ip| {
+                    const tuple = ip.indexToKey(ty.toIntern()).tuple_type;
+                    for (tuple.types.get(ip)) |fty_ip| {
                         if (typeContainsArenaAllocator(.fromInterned(fty_ip), zcu)) return true;
                     }
                     return false;
                 }
-                const n = ty.structFieldCount(zcu);
-                for (0..n) |i| {
-                    if (typeContainsArenaAllocator(ty.fieldType(i, zcu), zcu)) return true;
+                const st = ip.loadStructType(ty.toIntern());
+                if (!ZestCommon.structFieldsAreResolved(st, ip)) return false;
+                for (st.field_types.get(ip)) |fty_ip| {
+                    if (typeContainsArenaAllocator(.fromInterned(fty_ip), zcu)) return true;
                 }
                 return false;
             },
@@ -2171,9 +2113,7 @@ const Checker = struct {
         };
     }
 
-    fn isMemAllocatorType(ty: Type, zcu: *const Zcu) bool {
-        return isStructNamed(ty, zcu, "mem.Allocator");
-    }
+    const isMemAllocatorType = ZestCommon.isMemAllocatorType;
 
     fn isStdThreadType(ty: Type, zcu: *Zcu) bool {
         if (!isStructNamed(ty, zcu, "Thread")) return false;
@@ -2181,37 +2121,33 @@ const Checker = struct {
         return zcu.namespacePtr(ns).fileScope(zcu).mod == zcu.std_mod;
     }
 
-    fn unwrapOptAndErr(ty: Type, zcu: *const Zcu) Type {
-        var cur = ty;
-        while (!isPoisonOrNone(cur)) {
-            switch (cur.zigTypeTag(zcu)) {
-                .optional => cur = cur.optionalChild(zcu),
-                .error_union => cur = cur.errorUnionPayload(zcu),
-                else => return cur,
-            }
-        }
-        return cur;
-    }
+    const unwrapOptAndErr = ZestCommon.unwrapOptAndErr;
 
     fn isFnPtrType(ty: Type, zcu: *const Zcu) bool {
         const u = unwrapOptAndErr(ty, zcu);
-        return u.zigTypeTag(zcu) == .pointer and u.childType(zcu).zigTypeTag(zcu) == .@"fn";
+        if (isPoisonOrNone(u)) return false;
+        if (u.zigTypeTag(zcu) != .pointer) return false;
+        const child = u.childType(zcu);
+        return !isPoisonOrNone(child) and child.zigTypeTag(zcu) == .@"fn";
     }
 
     fn typeHasFnPtr(ty: Type, zcu: *const Zcu) bool {
         const u = unwrapOptAndErr(ty, zcu);
+        if (isPoisonOrNone(u)) return false;
         switch (u.zigTypeTag(zcu)) {
             .@"struct" => {
+                const ip = &zcu.intern_pool;
                 if (u.isTuple(zcu)) {
-                    const tuple = zcu.intern_pool.indexToKey(u.toIntern()).tuple_type;
-                    for (tuple.types.get(&zcu.intern_pool)) |fty_ip| {
+                    const tuple = ip.indexToKey(u.toIntern()).tuple_type;
+                    for (tuple.types.get(ip)) |fty_ip| {
                         if (isFnPtrType(.fromInterned(fty_ip), zcu)) return true;
                     }
                     return false;
                 }
-                const n = u.structFieldCount(zcu);
-                for (0..n) |i| {
-                    if (isFnPtrType(u.fieldType(i, zcu), zcu)) return true;
+                const st = ip.loadStructType(u.toIntern());
+                if (!ZestCommon.structFieldsAreResolved(st, ip)) return false;
+                for (st.field_types.get(ip)) |fty_ip| {
+                    if (isFnPtrType(.fromInterned(fty_ip), zcu)) return true;
                 }
                 return false;
             },
@@ -2220,106 +2156,13 @@ const Checker = struct {
     }
 
     fn typeCanContainPtrOrSlice(ty: Type, zcu: *const Zcu) bool {
-        if (isPoisonOrNone(ty)) return false;
-        return switch (ty.zigTypeTag(zcu)) {
-            .pointer => ty.childType(zcu).zigTypeTag(zcu) != .@"fn",
-            .optional => typeCanContainPtrOrSlice(ty.optionalChild(zcu), zcu),
-            .error_union => typeCanContainPtrOrSlice(ty.errorUnionPayload(zcu), zcu),
-            .array, .vector => typeCanContainPtrOrSlice(ty.childType(zcu), zcu),
-            .@"struct" => {
-                if (ty.isTuple(zcu)) {
-                    const tuple = zcu.intern_pool.indexToKey(ty.toIntern()).tuple_type;
-                    for (tuple.types.get(&zcu.intern_pool)) |fty_ip| {
-                        if (typeCanContainPtrOrSlice(.fromInterned(fty_ip), zcu)) return true;
-                    }
-                    return false;
-                }
-                const n = ty.structFieldCount(zcu);
-                for (0..n) |i| {
-                    if (typeCanContainPtrOrSlice(ty.fieldType(i, zcu), zcu)) return true;
-                }
-                return false;
-            },
-            .@"union" => {
-                const union_obj = zcu.intern_pool.loadUnionType(ty.toIntern());
-                for (union_obj.field_types.get(&zcu.intern_pool)) |fty_ip| {
-                    if (typeCanContainPtrOrSlice(.fromInterned(fty_ip), zcu)) return true;
-                }
-                return false;
-            },
-            else => false,
-        };
+        return ZestCommon.typeCanContainPtrOrSlice(ty, zcu, 0, .{ .allow_opaque = true, .max_depth = 32 });
     }
 
-    fn typeCanContainMutablePtrOrSlice(ty: Type, zcu: *const Zcu) bool {
-        return typeCanContainMutablePtrOrSliceDepth(ty, zcu, 0);
-    }
-
-    fn typeCanContainMutablePtrOrSliceDepth(ty: Type, zcu: *const Zcu, depth: u8) bool {
-        if (isPoisonOrNone(ty)) return false;
-        if (depth >= 32) return true;
-        return switch (ty.zigTypeTag(zcu)) {
-            .pointer => {
-                const child = ty.childType(zcu);
-                if (child.zigTypeTag(zcu) == .@"fn") return false;
-                if (ty.ptrIsMutable(zcu)) return true;
-                return typeCanContainMutablePtrOrSliceDepth(child, zcu, depth + 1);
-            },
-            .optional => typeCanContainMutablePtrOrSliceDepth(ty.optionalChild(zcu), zcu, depth + 1),
-            .error_union => typeCanContainMutablePtrOrSliceDepth(ty.errorUnionPayload(zcu), zcu, depth + 1),
-            .array, .vector => typeCanContainMutablePtrOrSliceDepth(ty.childType(zcu), zcu, depth + 1),
-            .@"struct" => {
-                if (ty.isTuple(zcu)) {
-                    const tuple = zcu.intern_pool.indexToKey(ty.toIntern()).tuple_type;
-                    for (tuple.types.get(&zcu.intern_pool)) |fty_ip| {
-                        if (typeCanContainMutablePtrOrSliceDepth(.fromInterned(fty_ip), zcu, depth + 1)) return true;
-                    }
-                    return false;
-                }
-                const n = ty.structFieldCount(zcu);
-                for (0..n) |i| {
-                    if (typeCanContainMutablePtrOrSliceDepth(ty.fieldType(i, zcu), zcu, depth + 1)) return true;
-                }
-                return false;
-            },
-            .@"union" => {
-                const union_obj = zcu.intern_pool.loadUnionType(ty.toIntern());
-                for (union_obj.field_types.get(&zcu.intern_pool)) |fty_ip| {
-                    if (typeCanContainMutablePtrOrSliceDepth(.fromInterned(fty_ip), zcu, depth + 1)) return true;
-                }
-                return false;
-            },
-            else => false,
-        };
-    }
-
-    fn isTypedPtrOrSlice(ty: Type, zcu: *const Zcu) bool {
-        const u = unwrapOptAndErr(ty, zcu);
-        if (u.zigTypeTag(zcu) != .pointer) return false;
-        const child = u.childType(zcu);
-        const ctag = child.zigTypeTag(zcu);
-        return ctag != .@"fn" and ctag != .@"opaque";
-    }
-
-    fn isMutablePtrOrSlice(ty: Type, zcu: *const Zcu) bool {
-        const u = unwrapOptAndErr(ty, zcu);
-        if (u.zigTypeTag(zcu) != .pointer) return false;
-        return u.ptrIsMutable(zcu);
-    }
-
-    fn getConstU64(zcu: *const Zcu, ref: Air.Inst.Ref) ?u64 {
-        const ip_idx = ref.toInterned() orelse return null;
-        const ip = &zcu.intern_pool;
-        if (ip.isUndef(ip_idx)) return null;
-        return switch (ip.indexToKey(ip_idx)) {
-            .int => |int_val| switch (int_val.storage) {
-                .u64 => |v| v,
-                .i64 => |v| if (v >= 0) @intCast(v) else null,
-                .big_int => |bi| if (bi.positive) bi.toInt(u64) catch null else null,
-            },
-            else => null,
-        };
-    }
+    const typeCanContainMutablePtrOrSlice = ZestCommon.typeCanContainMutablePtrOrSlice;
+    const isTypedPtrOrSlice = ZestCommon.isTypedPtrOrSlice;
+    const isMutablePtrOrSlice = ZestCommon.isMutablePtrOrSlice;
+    const getConstU64 = ZestCommon.getConstU64;
 
     fn appendProjArena(arena: Allocator, projs: []const Projection, p: Projection) Allocator.Error![]const Projection {
         const out = try arena.alloc(Projection, projs.len + 1);
@@ -2677,14 +2520,7 @@ const Checker = struct {
     }
 
     fn aggTypeArity(self: *const Checker, ty: Type, fallback: usize) usize {
-        const u = unwrapOptAndErr(ty, self.zcu);
-        if (isPoisonOrNone(u)) return fallback;
-        return switch (u.zigTypeTag(self.zcu)) {
-            .@"struct" => u.structFieldCount(self.zcu),
-            .array, .vector => @intCast(u.arrayLen(self.zcu)),
-            .@"union" => 1,
-            else => fallback,
-        };
+        return ZestCommon.aggTypeArity(self.zcu, ty, fallback);
     }
 
     fn mergeRefChunks(
@@ -3368,15 +3204,7 @@ const Checker = struct {
         };
     }
 
-    fn rangesOverlap(a: SliceRange, b: SliceRange) bool {
-        if (a.start != null and a.end != null and a.start.? == a.end.?) return false;
-        if (b.start != null and b.end != null and b.start.? == b.end.?) return false;
-        if (a.start != null and a.end != null and a.start.? > a.end.?) return true;
-        if (b.start != null and b.end != null and b.start.? > b.end.?) return true;
-        if (a.end != null and b.start != null and a.end.? <= b.start.?) return false;
-        if (b.end != null and a.start != null and b.end.? <= a.start.?) return false;
-        return true;
-    }
+    const rangesOverlap = ZestCommon.rangesOverlap;
 
     fn pushSplit(self: *const Checker, base: Place, call_inst: Air.Inst.Index, side: u1, epoch: u64) Allocator.Error!Place {
         var next = base;
@@ -3525,20 +3353,7 @@ const Checker = struct {
         return self.clearBorrowsForRoot(state, .{ .local_alloc = target_aidx });
     }
 
-    fn resolveOrigCalleeNav(zcu: *const Zcu, callee: Air.Inst.Ref) ?InternPool.Nav.Index {
-        const ip = &zcu.intern_pool;
-        const ip_idx = callee.toInterned() orelse return null;
-        const Value = @import("Value.zig");
-        const nav = Value.fromInterned(ip_idx).pointerNav(zcu) orelse return null;
-        const nav_obj = ip.getNav(nav);
-        if (nav_obj.resolved) |r| {
-            if (r.value != .none and ip.indexToKey(r.value) == .func) {
-                const f = ip.indexToKey(r.value).func;
-                if (f.generic_owner != .none) return ip.funcDeclInfo(f.generic_owner).owner_nav;
-            }
-        }
-        return nav;
-    }
+    const resolveOrigCalleeNav = ZestCommon.resolveOrigCalleeNav;
 
     fn isMemAllocatorFreeOrDestroy(self: *const Checker, callee: Air.Inst.Ref, args: []const Air.Inst.Ref) bool {
         if (args.len < 2) return false;
@@ -3574,91 +3389,9 @@ const Checker = struct {
         return !typeCanContainMutablePtrOrSlice(dst_ty.childType(self.zcu), self.zcu);
     }
 
-    fn isZestSplitAt(zcu: *Zcu, callee: Air.Inst.Ref) bool {
-        const orig_nav = resolveOrigCalleeNav(zcu, callee) orelse return false;
-        if (!isStdModNav(zcu, orig_nav)) return false;
-        const ip = &zcu.intern_pool;
-        const orig_obj = ip.getNav(orig_nav);
-        const fqn = orig_obj.fqn.toSlice(ip);
-        return std.mem.eql(u8, fqn, "zest.splitAt") or
-            std.mem.endsWith(u8, fqn, ".zest.splitAt") or
-            std.mem.eql(u8, fqn, "zest.splitAtConst") or
-            std.mem.endsWith(u8, fqn, ".zest.splitAtConst");
-    }
-
-    const OutSliceCallKind = enum {
-        none,
-        init,
-        written,
-        written_mut,
-        mut_method,
-    };
-
-    fn classifyOutSliceCall(
-        zcu: *Zcu,
-        air: *const Air,
-        callee: Air.Inst.Ref,
-        args: []const Air.Inst.Ref,
-        ret_ty: Type,
-    ) OutSliceCallKind {
-        const orig_nav = resolveOrigCalleeNav(zcu, callee) orelse return .none;
-        if (!isStdModNav(zcu, orig_nav)) return .none;
-        const ip = &zcu.intern_pool;
-        const name = ip.getNav(orig_nav).name.toSlice(ip);
-        if (std.mem.eql(u8, name, "init") and args.len >= 1 and isStdZestStructType(ret_ty, zcu, "zest.OutSlice(")) {
-            return .init;
-        }
-        if (args.len >= 1) {
-            const recv_ty = unwrapOptAndErr(air.typeOf(args[0], ip), zcu);
-            if (!isPoisonOrNone(recv_ty) and recv_ty.zigTypeTag(zcu) == .pointer and
-                isStdZestStructType(recv_ty.childType(zcu), zcu, "zest.OutSlice("))
-            {
-                if (std.mem.eql(u8, name, "written")) return .written;
-                if (std.mem.eql(u8, name, "writtenMut")) return .written_mut;
-                if (std.mem.eql(u8, name, "append") or
-                    std.mem.eql(u8, name, "appendSlice") or
-                    std.mem.eql(u8, name, "reset"))
-                {
-                    return .mut_method;
-                }
-            }
-        }
-        return .none;
-    }
-
-    const PoolCallKind = enum {
-        none,
-        get,
-        get_mut,
-    };
-
-    fn classifyBoundedArrayCallImpl(
-        zcu: *Zcu,
-        air: *const Air,
-        callee: Air.Inst.Ref,
-        args: []const Air.Inst.Ref,
-    ) BoundedArrayCallKind {
-        if (args.len < 1) return .none;
-        const orig_nav = resolveOrigCalleeNav(zcu, callee) orelse return .none;
-        if (!isStdModNav(zcu, orig_nav)) return .none;
-        const ip = &zcu.intern_pool;
-        const recv_ty = unwrapOptAndErr(air.typeOf(args[0], ip), zcu);
-        if (isPoisonOrNone(recv_ty) or recv_ty.zigTypeTag(zcu) != .pointer) return .none;
-        if (!isStdZestStructType(recv_ty.childType(zcu), zcu, "zest.BoundedArray(")) return .none;
-        const name = ip.getNav(orig_nav).name.toSlice(ip);
-        if (std.mem.eql(u8, name, "slice")) return .slice;
-        if (std.mem.eql(u8, name, "constSlice")) return .const_slice;
-        if (std.mem.eql(u8, name, "get")) return .get;
-        if (std.mem.eql(u8, name, "pop")) return .pop;
-        if (std.mem.eql(u8, name, "orderedRemove")) return .ordered_remove;
-        if (std.mem.eql(u8, name, "swapRemove")) return .swap_remove;
-        if (std.mem.eql(u8, name, "append")) return .append;
-        if (std.mem.eql(u8, name, "appendAssumeCapacity")) return .append_assume_capacity;
-        if (std.mem.eql(u8, name, "appendSlice")) return .append_slice;
-        if (std.mem.eql(u8, name, "set")) return .set;
-        if (std.mem.eql(u8, name, "clear")) return .clear;
-        return .none;
-    }
+    const isZestSplitAt = ZestCommon.isZestSplitAt;
+    const classifyOutSliceCall = ZestCommon.classifyOutSliceCall;
+    const classifyBoundedArrayCall = ZestCommon.classifyBoundedArrayCall;
 
     const OutSliceBacking = struct {
         esc: []const EscapeSource,
@@ -3944,39 +3677,9 @@ const Checker = struct {
         };
     }
 
-    fn classifyPoolCall(
-        zcu: *Zcu,
-        air: *const Air,
-        callee: Air.Inst.Ref,
-        args: []const Air.Inst.Ref,
-    ) PoolCallKind {
-        if (args.len < 2) return .none;
-        const orig_nav = resolveOrigCalleeNav(zcu, callee) orelse return .none;
-        if (!isStdModNav(zcu, orig_nav)) return .none;
-        const ip = &zcu.intern_pool;
-        const recv_ty = unwrapOptAndErr(air.typeOf(args[0], ip), zcu);
-        if (isPoisonOrNone(recv_ty) or recv_ty.zigTypeTag(zcu) != .pointer) return .none;
-        if (!isStdZestStructType(recv_ty.childType(zcu), zcu, "zest.Pool(")) return .none;
-        const name = ip.getNav(orig_nav).name.toSlice(ip);
-        if (std.mem.eql(u8, name, "get")) return .get;
-        if (std.mem.eql(u8, name, "getMut")) return .get_mut;
-        return .none;
-    }
-
-    fn isMultiArrayListStruct(ty: Type, zcu: *Zcu) bool {
-        const u = unwrapOptAndErr(ty, zcu);
-        if (isPoisonOrNone(u) or !isStdZestStructType(u, zcu, "multi_array_list.MultiArrayList(")) return false;
-        const ip = &zcu.intern_pool;
-        const fqn = ip.loadStructType(u.toIntern()).fqn.toSlice(ip);
-        return std.mem.endsWith(u8, fqn, ")");
-    }
-
-    fn isMultiArrayListSliceStruct(ty: Type, zcu: *Zcu) bool {
-        if (isPoisonOrNone(ty) or !isStdZestStructType(ty, zcu, "multi_array_list.MultiArrayList(")) return false;
-        const ip = &zcu.intern_pool;
-        const fqn = ip.loadStructType(ty.toIntern()).fqn.toSlice(ip);
-        return std.mem.endsWith(u8, fqn, ").Slice");
-    }
+    const classifyPoolCall = ZestCommon.classifyPoolCall;
+    const isMultiArrayListStruct = ZestCommon.isMultiArrayListStruct;
+    const isMultiArrayListSliceStruct = ZestCommon.isMultiArrayListSliceStruct;
 
     fn isMultiArrayListSliceCall(self: *const Checker, callee: Air.Inst.Ref, args: []const Air.Inst.Ref, ret_ty: Type) bool {
         if (args.len < 1) return false;
@@ -4107,9 +3810,9 @@ const Checker = struct {
         loc: DbgLoc,
     ) Zcu.SemaError!void {
         if (!self.cur_is_zest) return;
-        const primary = ZestCheck.resolveLoc(self.zcu, loc);
+        const primary = ZestCommon.resolveLoc(self.zcu, loc);
         const note = self.allocToLoc(src.alloc_idx);
-        return ZestCheck.reportError(
+        return ZestCommon.reportError(
             self.zcu,
             self.anal_unit,
             primary,
@@ -4276,12 +3979,12 @@ const Checker = struct {
         prev_loc: ?DbgLoc,
     ) Zcu.SemaError!void {
         if (!self.cur_is_zest) return;
-        const primary = ZestCheck.resolveLoc(self.zcu, primary_loc);
+        const primary = ZestCommon.resolveLoc(self.zcu, primary_loc);
         const note: ?Note = if (prev_loc) |pl| .{
-            .src_loc = ZestCheck.resolveLoc(self.zcu, pl),
+            .src_loc = ZestCommon.resolveLoc(self.zcu, pl),
             .msg = "conflicting borrow created here",
         } else null;
-        return ZestCheck.reportError(
+        return ZestCommon.reportError(
             self.zcu,
             self.anal_unit,
             primary,
@@ -5337,7 +5040,7 @@ const Checker = struct {
             }
             return;
         }
-        if (isStdZestStructType(ty, self.zcu, "zest.OutSlice(")) {
+        if (ZestCommon.isOutSliceStructType(ty, self.zcu, .{})) {
             const out_ps = try self.mergePlaceLists(self.getPlaces(ref), self.getOpaqueFieldPlaces(ref));
             if (out_ps.len > 0) {
                 for (out_ps) |p| {
@@ -5928,7 +5631,7 @@ const Checker = struct {
         ref_ty: Type,
         allow_top_ptr_store: bool,
     ) Allocator.Error!void {
-        if (isStdZestStructType(ref_ty, self.zcu, "zest.OutSlice(")) {
+        if (ZestCommon.isOutSliceStructType(ref_ty, self.zcu, .{})) {
             if (base_projs.len == 0) state.allocs[aidx].is_out_slice = true;
             const osp_entry = [1]ProjPath{.{ .projs = base_projs }};
             state.allocs[aidx].out_slice_paths = try self.mergeOutSlicePaths(state.allocs[aidx].out_slice_paths, &osp_entry);
@@ -6145,7 +5848,7 @@ const Checker = struct {
             }
         }
 
-        if (isStdZestStructType(ref_ty, self.zcu, "zest.OutSlice(")) {
+        if (ZestCommon.isOutSliceStructType(ref_ty, self.zcu, .{})) {
             if (base_projs.len == 0) state.allocs[aidx].is_out_slice = true;
             const osp_entry = [1]ProjPath{.{ .projs = base_projs }};
             state.allocs[aidx].out_slice_paths = try self.mergeOutSlicePaths(state.allocs[aidx].out_slice_paths, &osp_entry);
@@ -7100,7 +6803,7 @@ const Checker = struct {
                                                 out_opaque_fp = try self.mergePlaceLists(out_opaque_fp, &single);
                                             }
                                         } else if (isTypedPtrOrSlice(res_ty, self.zcu) or
-                                            isStdZestStructType(res_ty, self.zcu, "zest.OutSlice("))
+                                            ZestCommon.isOutSliceStructType(res_ty, self.zcu, .{}))
                                         {
                                             const single = [1]Place{fb.place};
                                             out_places = try self.mergePlaceLists(out_places, &single);
@@ -7226,7 +6929,7 @@ const Checker = struct {
                                                 out_opaque_fp = try self.mergePlaceLists(out_opaque_fp, &single);
                                             }
                                         } else if (isTypedPtrOrSlice(res_ty, self.zcu) or
-                                            isStdZestStructType(res_ty, self.zcu, "zest.OutSlice("))
+                                            ZestCommon.isOutSliceStructType(res_ty, self.zcu, .{}))
                                         {
                                             const single = [1]Place{fb.place};
                                             out_places = try self.mergePlaceLists(out_places, &single);
@@ -7495,7 +7198,7 @@ const Checker = struct {
                     }
 
                     // Update alloc stored escape provenance, place, global target, and stored borrows
-                    const rhs_is_out_slice = isStdZestStructType(rhs_ty, self.zcu, "zest.OutSlice(");
+                    const rhs_is_out_slice = ZestCommon.isOutSliceStructType(rhs_ty, self.zcu, .{});
                     const rhs_ofp = self.getOpaqueFieldPlaces(rhs);
                     for (dst_places) |dst_place| {
                         if (dst_place.root != .local_alloc) continue;
@@ -7920,7 +7623,7 @@ const Checker = struct {
                                     for (state.allocs[aidx].stored_field_places) |sfp| {
                                         const m = matchStoredProjs(sfp.projs, pp.projs, false, false);
                                         if (m.matched and m.rem_projs.len == 0 and
-                                            isStdZestStructType(res_ty, self.zcu, "zest.OutSlice("))
+                                            ZestCommon.isOutSliceStructType(res_ty, self.zcu, .{}))
                                         {
                                             const single = [1]Place{sfp.place};
                                             loaded_places = try self.mergePlaceLists(loaded_places, &single);
@@ -7945,7 +7648,7 @@ const Checker = struct {
                                                     pp_confirmed_ro_opaque = true;
                                                     loaded_opaque_saw_ro = true;
                                                 }
-                                            } else if (isStdZestStructType(res_ty, self.zcu, "zest.OutSlice(")) {
+                                            } else if (ZestCommon.isOutSliceStructType(res_ty, self.zcu, .{})) {
                                                 const single = [1]Place{sb.place};
                                                 loaded_places = try self.mergePlaceLists(loaded_places, &single);
                                             }
@@ -9313,30 +9016,6 @@ const Checker = struct {
         return .fallthrough;
     }
 };
-
-pub const BoundedArrayCallKind = enum {
-    none,
-    slice,
-    const_slice,
-    get,
-    pop,
-    ordered_remove,
-    swap_remove,
-    append,
-    append_assume_capacity,
-    append_slice,
-    set,
-    clear,
-};
-
-pub fn classifyBoundedArrayCall(
-    zcu: *Zcu,
-    air: *const Air,
-    callee: Air.Inst.Ref,
-    args: []const Air.Inst.Ref,
-) BoundedArrayCallKind {
-    return Checker.classifyBoundedArrayCallImpl(zcu, air, callee, args);
-}
 
 pub fn checkFunc(
     zcu: *Zcu,
