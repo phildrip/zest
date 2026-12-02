@@ -1,0 +1,12 @@
+// EXPECT-ERROR: zest.alias.mut_shared
+// PASS: 2
+// DESC: std.mem.copyForwards still rejects dest overlapping an unrelated live borrow outside the call.
+
+const std = @import("std");
+
+pub fn main() void {
+    var queue = [_]u32{ 10, 20, 30, 40 };
+    const view: []const u32 = queue[0..2];
+    std.mem.copyForwards(u32, queue[0..3], queue[1..4]);
+    std.mem.doNotOptimizeAway(view[0]);
+}

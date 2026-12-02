@@ -883,9 +883,49 @@ const Checker = struct {
         return true;
     }
 
+    /// Shared check for an unnamed compiler spill cast `*const ChildTy` of `spill_aidx`
+    /// whose uses are solely compiler-internal accesses. Returns the unwrapped child
+    /// type on match, or `null` otherwise.
+    fn isUnnamedSpillCastCore(
+        self: *const Checker,
+        cast_inst: Air.Inst.Index,
+        raw_res_ty: Type,
+        spill_aidx: u32,
+    ) ?Type {
+        if (self.dbg_val_named_insts.contains(cast_inst)) return null;
+        if (spill_aidx >= self.allocs.items.len or self.allocs.items[spill_aidx].has_dbg_name) return null;
+        if (isPoisonOrNone(raw_res_ty)) return null;
+        const res_ty = unwrapOptAndErr(raw_res_ty, self.zcu);
+        if (isPoisonOrNone(res_ty) or res_ty.zigTypeTag(self.zcu) != .pointer or res_ty.ptrSize(self.zcu) != .one) return null;
+        if (res_ty.ptrIsMutable(self.zcu)) return null;
+        const raw_alloc_ptr_ty = self.air.typeOfIndex(self.allocs.items[spill_aidx].inst, &self.zcu.intern_pool);
+        if (isPoisonOrNone(raw_alloc_ptr_ty)) return null;
+        const alloc_ptr_ty = unwrapOptAndErr(raw_alloc_ptr_ty, self.zcu);
+        if (isPoisonOrNone(alloc_ptr_ty) or alloc_ptr_ty.zigTypeTag(self.zcu) != .pointer) return null;
+        const child_ty = res_ty.childType(self.zcu);
+        if (child_ty.toIntern() != alloc_ptr_ty.childType(self.zcu).toIntern()) return null;
+        if (!self.usesAreCompilerSpillAccessOnly(cast_inst, 0)) return null;
+        return child_ty;
+    }
+
     /// Returns true when `cast_inst` is an unnamed Zig Sema prologue spill cast
     /// (`ptr_cast(*const ParamTy, %spill)`) of raw `.arg` parameter borrows,
     /// used exclusively for compiler-internal accesses rather than user borrows.
+    fn isUnnamedSameTypeCompilerSpillCast(self: *const Checker, cast_inst: Air.Inst.Index) bool {
+        const tags = self.air.instructions.items(.tag);
+        const datas = self.air.instructions.items(.data);
+        switch (tags[@backingInt(cast_inst)]) {
+            .ptr_cast, .bit_cast, .addrspace_cast => {},
+            else => return false,
+        }
+        const op = datas[@backingInt(cast_inst)].ty_op.operand;
+        const op_inst = op.toIndex() orelse return false;
+        const spill_aidx = self.alloc_indices.get(op_inst) orelse return false;
+        const ip = &self.zcu.intern_pool;
+        const child_ty = self.isUnnamedSpillCastCore(cast_inst, self.air.typeOfIndex(cast_inst, ip), spill_aidx) orelse return false;
+        return isTypedPtrOrSlice(child_ty, self.zcu);
+    }
+
     fn isUnnamedCompilerParamSpillCast(
         self: *const Checker,
         cast_inst: Air.Inst.Index,
@@ -893,10 +933,7 @@ const Checker = struct {
         spill_aidx: u32,
         stored_borrows: []const Borrow,
     ) bool {
-        if (self.dbg_val_named_insts.contains(cast_inst)) return false;
-        if (spill_aidx >= self.allocs.items.len or self.allocs.items[spill_aidx].has_dbg_name) return false;
         if (stored_borrows.len == 0) return false;
-
         const tags = self.air.instructions.items(.tag);
         for (stored_borrows) |sb| {
             if (sb.place.root != .param or
@@ -913,21 +950,11 @@ const Checker = struct {
             const p_inst = sb.parent_inst orelse return false;
             if (tags[@backingInt(p_inst)] != .arg) return false;
         }
-
-        const unwrapped_res = unwrapOptAndErr(res_ty, self.zcu);
-        if (unwrapped_res.zigTypeTag(self.zcu) != .pointer or unwrapped_res.ptrSize(self.zcu) != .one) return false;
-        if (unwrapped_res.ptrIsMutable(self.zcu)) return false;
-        const alloc_ptr_ty = self.air.typeOfIndex(self.allocs.items[spill_aidx].inst, &self.zcu.intern_pool);
-        if (alloc_ptr_ty.zigTypeTag(self.zcu) != .pointer) return false;
-        const alloc_child_ty = alloc_ptr_ty.childType(self.zcu);
-        const res_child_ty = unwrapped_res.childType(self.zcu);
-        if (res_child_ty.toIntern() != alloc_child_ty.toIntern()) return false;
-
-        return self.usesAreCompilerSpillAccessOnly(cast_inst, 0);
+        return self.isUnnamedSpillCastCore(cast_inst, res_ty, spill_aidx) != null;
     }
 
     fn isAliasCheckOnly(self: *const Checker, inst: Air.Inst.Index, depth: u8) bool {
-        if (depth >= 4) return false;
+        if (depth >= 16) return false;
         const tags = self.air.instructions.items(.tag);
         const datas = self.air.instructions.items(.data);
         const tag = tags[@backingInt(inst)];
@@ -983,6 +1010,110 @@ const Checker = struct {
             }
         }
         return saw_copy;
+    }
+
+    fn mergeCopyOverlapTarget(target_call: *?Air.Inst.Index, cand: Air.Inst.Index) bool {
+        if (target_call.*) |prev| return prev == cand;
+        target_call.* = cand;
+        return true;
+    }
+
+    fn checkCopyOverlapUseChain(
+        self: *const Checker,
+        u_inst: Air.Inst.Index,
+        depth: u8,
+        target_call: *?Air.Inst.Index,
+        allow_alias_check: bool,
+    ) bool {
+        if (self.usedOnlyAsCopyOverlapSource(u_inst, depth + 1)) |tc| {
+            return mergeCopyOverlapTarget(target_call, tc);
+        }
+        return allow_alias_check and self.isAliasCheckOnly(u_inst, depth + 1);
+    }
+
+    fn usedOnlyAsCopyOverlapSource(self: *const Checker, inst: Air.Inst.Index, depth: u8) ?Air.Inst.Index {
+        if (depth >= 16) return null;
+        if (self.dbg_val_named_insts.contains(inst)) return null;
+        const idx = @backingInt(inst);
+        if (idx >= self.use_offsets.len - 1) return null;
+        const start = self.use_offsets[idx];
+        const end = self.use_offsets[idx + 1];
+        if (start == end) return null;
+
+        const tags = self.air.instructions.items(.tag);
+        const datas = self.air.instructions.items(.data);
+        const cur_ref = inst.toRef();
+        var target_call: ?Air.Inst.Index = null;
+
+        for (self.use_positions[start..end]) |upos| {
+            if (upos == 0 or upos >= self.pos_to_inst.len) return null;
+            const u_inst = self.pos_to_inst[upos];
+            const utag = tags[@backingInt(u_inst)];
+            const udata = datas[@backingInt(u_inst)];
+            switch (utag) {
+                .call, .call_always_tail, .call_never_tail, .call_never_inline => {
+                    const call = self.air.unwrapCall(u_inst);
+                    if (call.callee == cur_ref) return null;
+                    if (!self.isStdMemCopyOverlapSafeCall(call.callee, call.args)) return null;
+                    if (call.args.len < 2 or call.args[1] != cur_ref or call.args[0] == cur_ref) return null;
+                    for (call.args[2..]) |arg| {
+                        if (arg == cur_ref) return null;
+                    }
+                    if (!mergeCopyOverlapTarget(&target_call, u_inst)) return null;
+                },
+                .load, .atomic_load => {
+                    const u_ptr = if (utag == .load) udata.ty_op.operand else udata.atomic_load.ptr;
+                    if (u_ptr != cur_ref) return null;
+                    if (!self.checkCopyOverlapUseChain(u_inst, depth, &target_call, false)) return null;
+                },
+                .array_to_slice,
+                .slice_ptr,
+                .ptr_cast,
+                .bit_cast,
+                .addrspace_cast,
+                .struct_field_ptr_index_0,
+                .struct_field_ptr_index_1,
+                .struct_field_ptr_index_2,
+                .struct_field_ptr_index_3,
+                => {
+                    if (udata.ty_op.operand != cur_ref) return null;
+                    if (!self.checkCopyOverlapUseChain(u_inst, depth, &target_call, true)) return null;
+                },
+                .struct_field_ptr => {
+                    const sf = self.air.extraData(Air.StructField, udata.ty_pl.payload).data;
+                    if (sf.struct_operand != cur_ref) return null;
+                    if (!self.checkCopyOverlapUseChain(u_inst, depth, &target_call, true)) return null;
+                },
+                .slice, .slice_elem_ptr, .ptr_elem_ptr, .ptr_add, .ptr_sub => {
+                    const bin = self.air.extraData(Air.Bin, udata.ty_pl.payload).data;
+                    if (bin.lhs != cur_ref or bin.rhs == cur_ref) return null;
+                    if (!self.checkCopyOverlapUseChain(u_inst, depth, &target_call, true)) return null;
+                },
+                else => {
+                    if (!self.isAliasCheckOnly(u_inst, depth + 1)) return null;
+                },
+            }
+        }
+        return target_call;
+    }
+
+    fn isImmediateArrayToSliceCallArg(self: *const Checker, cur_pos: u32) bool {
+        if (cur_pos == 0 or cur_pos >= self.pos_to_inst.len) return false;
+        const cur_inst = self.pos_to_inst[cur_pos];
+        const tags = self.air.instructions.items(.tag);
+        if (tags[@backingInt(cur_inst)] != .array_to_slice) return false;
+        const idx = @backingInt(cur_inst);
+        if (idx >= self.use_offsets.len - 1) return false;
+        const start = self.use_offsets[idx];
+        const end = self.use_offsets[idx + 1];
+        if (end - start != 1) return false;
+        const upos = self.use_positions[start];
+        if (upos <= cur_pos or upos >= self.pos_to_inst.len) return false;
+        const u_inst = self.pos_to_inst[upos];
+        return switch (tags[@backingInt(u_inst)]) {
+            .call, .call_always_tail, .call_never_tail, .call_never_inline => true,
+            else => false,
+        };
     }
 
     fn isImmediateLoad(self: *const Checker, inst: Air.Inst.Index, cur_pos: u32) bool {
@@ -1584,6 +1715,43 @@ const Checker = struct {
         return self.isSliceResultReadOnlyWalk(slice_inst, &visited, 0);
     }
 
+    fn isUnnamedSliceFieldPtrReadOnly(self: *const Checker, ptr_inst: Air.Inst.Index) bool {
+        if (self.dbg_val_named_insts.contains(ptr_inst)) return false;
+        const ip = &self.zcu.intern_pool;
+        const raw_ptr_ty = self.air.typeOfIndex(ptr_inst, ip);
+        if (isPoisonOrNone(raw_ptr_ty)) return false;
+        const ptr_ty = unwrapOptAndErr(raw_ptr_ty, self.zcu);
+        if (isPoisonOrNone(ptr_ty) or ptr_ty.zigTypeTag(self.zcu) != .pointer or ptr_ty.ptrSize(self.zcu) != .one) return false;
+        if (!ptr_ty.childType(self.zcu).isSlice(self.zcu)) return false;
+
+        const use_positions = self.instUsesAfterDef(ptr_inst) orelse return false;
+        if (use_positions.len == 0) return false;
+        const cur_ref = ptr_inst.toRef();
+        const tags = self.air.instructions.items(.tag);
+        const datas = self.air.instructions.items(.data);
+        var visited: UseWalkState = .{};
+        defer visited.deinit(self.arena);
+
+        for (use_positions) |upos| {
+            const u_inst = self.pos_to_inst[upos];
+            const utag = tags[@backingInt(u_inst)];
+            const udata = datas[@backingInt(u_inst)];
+            switch (utag) {
+                .ptr_slice_len_ptr => {
+                    if (udata.ty_op.operand != cur_ref) return false;
+                    if (!self.isPtrScalarLoadOnly(u_inst, &visited, 0)) return false;
+                },
+                .load, .atomic_load => {
+                    const u_ptr = if (utag == .load) udata.ty_op.operand else udata.atomic_load.ptr;
+                    if (u_ptr != cur_ref) return false;
+                    if (!self.isSliceResultReadOnlyWalk(u_inst, &visited, 0)) return false;
+                },
+                else => return false,
+            }
+        }
+        return true;
+    }
+
     fn isSliceResultReadOnlyWalk(
         self: *const Checker,
         cur: Air.Inst.Index,
@@ -1608,8 +1776,6 @@ const Checker = struct {
             const udata = datas[@backingInt(u_inst)];
             switch (utag) {
                 .slice_len,
-                .load,
-                .atomic_load,
                 .is_null,
                 .is_non_null,
                 .is_err,
@@ -1619,6 +1785,9 @@ const Checker = struct {
                 .is_err_ptr,
                 .is_non_err_ptr,
                 => {},
+                .load, .atomic_load => {
+                    if (typeCanContainMutablePtrOrSlice(self.air.typeOfIndex(u_inst, ip), self.zcu)) return false;
+                },
                 .cmp_lt,
                 .cmp_lt_optimized,
                 .cmp_lte,
@@ -1634,9 +1803,15 @@ const Checker = struct {
                 => {},
                 .slice_elem_val, .ptr_elem_val => {
                     if (udata.bin_op.lhs != cur_ref or udata.bin_op.rhs == cur_ref) return false;
+                    if (typeCanContainMutablePtrOrSlice(self.air.typeOfIndex(u_inst, ip), self.zcu)) return false;
                 },
                 .memcpy, .memmove => {
                     if (udata.bin_op.rhs != cur_ref or udata.bin_op.lhs == cur_ref) return false;
+                    const raw_cur_ty = self.air.typeOf(cur_ref, ip);
+                    if (isPoisonOrNone(raw_cur_ty)) return false;
+                    const cur_ty = unwrapOptAndErr(raw_cur_ty, self.zcu);
+                    if (isPoisonOrNone(cur_ty) or cur_ty.zigTypeTag(self.zcu) != .pointer) return false;
+                    if (typeCanContainMutablePtrOrSlice(cur_ty.childType(self.zcu), self.zcu)) return false;
                 },
                 .store, .store_safe => {
                     if (udata.bin_op.rhs != cur_ref or udata.bin_op.lhs == cur_ref) return false;
@@ -1749,6 +1924,7 @@ const Checker = struct {
                         if (!self.isSliceResultReadOnlyWalk(u_inst, visited, depth + 1)) return false;
                     } else if (self.classifyMultiArrayListValCall(ucall.callee, ucall.args) == .read) {
                         // `MultiArrayList.Slice.get(...)` only reads by value.
+                        if (typeCanContainMutablePtrOrSlice(self.air.typeOfIndex(u_inst, ip), self.zcu)) return false;
                     } else if (self.isMultiArrayListSliceCall(ucall.callee, ucall.args, self.air.typeOfIndex(u_inst, ip))) {
                         if (!self.isMultiArrayListSliceResultReadOnlyWalk(u_inst, visited, depth + 1)) return false;
                     } else {
@@ -1780,6 +1956,31 @@ const Checker = struct {
             if (end - start > 1) {
                 const last_upos = self.use_positions[end - 1];
                 if (last_upos <= pos or last_upos >= self.pos_to_inst.len) return false;
+                const raw_cur_ty = self.air.typeOfIndex(cur, &self.zcu.intern_pool);
+                const cur_ty = if (isPoisonOrNone(raw_cur_ty)) raw_cur_ty else unwrapOptAndErr(raw_cur_ty, self.zcu);
+                if (!isPoisonOrNone(cur_ty) and cur_ty.isSlice(self.zcu)) {
+                    var all_alias_checks = true;
+                    for (self.use_positions[start .. end - 1]) |upos| {
+                        if (upos <= pos or upos >= last_upos or upos >= self.pos_to_inst.len) {
+                            all_alias_checks = false;
+                            break;
+                        }
+                        if (!self.isAliasCheckOnly(self.pos_to_inst[upos], 0)) {
+                            all_alias_checks = false;
+                            break;
+                        }
+                    }
+                    const last_inst = self.pos_to_inst[last_upos];
+                    const last_tag = tags[@backingInt(last_inst)];
+                    if (all_alias_checks and (last_tag == .slice_elem_ptr or last_tag == .ptr_elem_ptr)) {
+                        const last_bin = self.air.extraData(Air.Bin, datas[@backingInt(last_inst)].ty_pl.payload).data;
+                        if (last_bin.lhs == cur_ref and last_bin.rhs != cur_ref) {
+                            cur = last_inst;
+                            pos = last_upos;
+                            continue;
+                        }
+                    }
+                }
                 for (self.use_positions[start .. end - 1]) |upos| {
                     if (upos <= pos or upos >= last_upos or upos >= self.pos_to_inst.len) return false;
                     const u_inst = self.pos_to_inst[upos];
@@ -1823,6 +2024,16 @@ const Checker = struct {
                         if (arg == cur_ref) return false;
                     }
                     return call.callee != cur_ref;
+                },
+                .load, .atomic_load => {
+                    const u_ptr = if (utag == .load) udata.ty_op.operand else udata.atomic_load.ptr;
+                    if (u_ptr != cur_ref) return false;
+                    const raw_u_ty = self.air.typeOfIndex(u_inst, &self.zcu.intern_pool);
+                    if (isPoisonOrNone(raw_u_ty)) return false;
+                    const u_ty = unwrapOptAndErr(raw_u_ty, self.zcu);
+                    if (isPoisonOrNone(u_ty) or !u_ty.isSlice(self.zcu)) return false;
+                    cur = u_inst;
+                    pos = upos;
                 },
                 .struct_field_ptr_index_0,
                 .struct_field_ptr_index_1,
@@ -1959,13 +2170,14 @@ const Checker = struct {
 
     fn unwrapOptAndErr(ty: Type, zcu: *const Zcu) Type {
         var cur = ty;
-        while (true) {
+        while (!isPoisonOrNone(cur)) {
             switch (cur.zigTypeTag(zcu)) {
                 .optional => cur = cur.optionalChild(zcu),
                 .error_union => cur = cur.errorUnionPayload(zcu),
                 else => return cur,
             }
         }
+        return cur;
     }
 
     fn isFnPtrType(ty: Type, zcu: *const Zcu) bool {
@@ -1995,6 +2207,7 @@ const Checker = struct {
     }
 
     fn typeCanContainPtrOrSlice(ty: Type, zcu: *const Zcu) bool {
+        if (isPoisonOrNone(ty)) return false;
         return switch (ty.zigTypeTag(zcu)) {
             .pointer => ty.childType(zcu).zigTypeTag(zcu) != .@"fn",
             .optional => typeCanContainPtrOrSlice(ty.optionalChild(zcu), zcu),
@@ -2030,6 +2243,7 @@ const Checker = struct {
     }
 
     fn typeCanContainMutablePtrOrSliceDepth(ty: Type, zcu: *const Zcu, depth: u8) bool {
+        if (isPoisonOrNone(ty)) return false;
         if (depth >= 8) return true;
         return switch (ty.zigTypeTag(zcu)) {
             .pointer => {
@@ -3014,6 +3228,28 @@ const Checker = struct {
         const name = orig_obj.name.toSlice(ip);
         return std.mem.indexOf(u8, fqn, "mem.Allocator.") != null and
             (std.mem.eql(u8, name, "free") or std.mem.eql(u8, name, "destroy"));
+    }
+
+    fn isStdMemCopyCall(self: *const Checker, callee: Air.Inst.Ref, args: []const Air.Inst.Ref) bool {
+        if (args.len < 2) return false;
+        const orig_nav = resolveOrigCalleeNav(self.zcu, callee) orelse return false;
+        if (!isStdModNav(self.zcu, orig_nav)) return false;
+        const ip = &self.zcu.intern_pool;
+        const fqn = ip.getNav(orig_nav).fqn.toSlice(ip);
+        return std.mem.eql(u8, fqn, "mem.copyForwards") or
+            std.mem.endsWith(u8, fqn, ".mem.copyForwards") or
+            std.mem.eql(u8, fqn, "mem.copyBackwards") or
+            std.mem.endsWith(u8, fqn, ".mem.copyBackwards");
+    }
+
+    fn isStdMemCopyOverlapSafeCall(self: *const Checker, callee: Air.Inst.Ref, args: []const Air.Inst.Ref) bool {
+        if (!self.isStdMemCopyCall(callee, args)) return false;
+        const ip = &self.zcu.intern_pool;
+        const raw_dst_ty = self.air.typeOf(args[0], ip);
+        if (isPoisonOrNone(raw_dst_ty)) return false;
+        const dst_ty = unwrapOptAndErr(raw_dst_ty, self.zcu);
+        if (isPoisonOrNone(dst_ty) or dst_ty.zigTypeTag(self.zcu) != .pointer) return false;
+        return !typeCanContainMutablePtrOrSlice(dst_ty.childType(self.zcu), self.zcu);
     }
 
     fn isZestSplitAt(zcu: *Zcu, callee: Air.Inst.Ref) bool {
@@ -4220,6 +4456,7 @@ const Checker = struct {
             is_call_arg,
             false,
             null,
+            null,
             cur_pos,
             report_errors,
         );
@@ -4235,6 +4472,7 @@ const Checker = struct {
         is_direct_write: bool,
         is_call_arg: bool,
         overwrite_target: ?OverwriteTarget,
+        skip_copy_dest_ref: ?Air.Inst.Ref,
         cur_pos: u32,
         report_errors: bool,
     ) Zcu.SemaError!void {
@@ -4248,9 +4486,25 @@ const Checker = struct {
             is_call_arg,
             false,
             overwrite_target,
+            skip_copy_dest_ref,
             cur_pos,
             report_errors,
         );
+    }
+
+    fn isBorrowOrSpillAncestor(
+        self: *const Checker,
+        b: Borrow,
+        di: Air.Inst.Index,
+        target_ref: Air.Inst.Ref,
+        allow_same_type_spill: bool,
+    ) bool {
+        if (self.isAncestorBorrow(di, target_ref)) return true;
+        if (!allow_same_type_spill) return false;
+        const soi = b.spill_origin_inst orelse return false;
+        return self.air.instructions.items(.tag)[@backingInt(soi)] != .alloc and
+            self.isUnnamedSameTypeCompilerSpillCast(di) and
+            self.isAncestorBorrow(soi, target_ref);
     }
 
     fn shouldSkipActiveBorrow(
@@ -4261,19 +4515,26 @@ const Checker = struct {
         new_ref: Air.Inst.Ref,
         is_direct_write: bool,
         is_call_arg: bool,
+        skip_copy_dest_ref: ?Air.Inst.Ref,
         cur_pos: u32,
     ) bool {
         if (b.def_inst) |di| {
             if (!self.isLiveInFuture(di, cur_pos)) return true;
-            if (self.isAncestorBorrow(di, new_ref)) return true;
+            const allow_new_spill = !is_direct_write and
+                (!new_is_mut or is_call_arg or self.isImmediateArrayToSliceCallArg(cur_pos));
+            if (self.isBorrowOrSpillAncestor(b, di, new_ref, allow_new_spill)) return true;
             if (b.spill_origin_inst) |soi| {
                 const di_ty = self.air.typeOfIndex(di, &self.zcu.intern_pool);
                 if (((!new_is_mut and !is_call_arg and !is_direct_write) or
                     (!self.dbg_val_named_insts.contains(di) and !is_call_arg and !self.ptrTypeForcesReadonly(di_ty))) and
-                    self.isReadOnlyBorrowSpill(di, soi))
+                    self.isReadOnlyBorrowSpill(di, soi) and
+                    self.isAncestorBorrow(soi, new_ref))
                 {
-                    if (self.isAncestorBorrow(soi, new_ref)) return true;
+                    return true;
                 }
+            }
+            if (skip_copy_dest_ref) |dest_ref| {
+                if (!new_is_mut and self.isBorrowOrSpillAncestor(b, di, dest_ref, true)) return true;
             }
         } else {
             // NamedDirectBorrow: if this is a direct write through the same alloc (no other borrows), allow it.
@@ -4297,6 +4558,7 @@ const Checker = struct {
         is_call_arg: bool,
         is_two_phase_reserve: bool,
         overwrite_target: ?OverwriteTarget,
+        skip_copy_dest_ref: ?Air.Inst.Ref,
         cur_pos: u32,
         report_errors: bool,
     ) Zcu.SemaError!void {
@@ -4306,7 +4568,7 @@ const Checker = struct {
 
         // Check active SSA & NamedDirect borrows (direct overlaps first, then nested stored_borrows)
         for (state.borrows.items) |b| {
-            if (self.shouldSkipActiveBorrow(b, new_place, new_is_mut, new_ref, is_direct_write, is_call_arg, cur_pos)) continue;
+            if (self.shouldSkipActiveBorrow(b, new_place, new_is_mut, new_ref, is_direct_write, is_call_arg, skip_copy_dest_ref, cur_pos)) continue;
             if (!placesOverlap(b.place, new_place)) continue;
             const b_effective_mut = if (b.is_two_phase) false else b.is_mut;
             if (!b_effective_mut and !new_effective_mut) continue;
@@ -4314,7 +4576,7 @@ const Checker = struct {
         }
 
         for (state.borrows.items) |b| {
-            if (self.shouldSkipActiveBorrow(b, new_place, new_is_mut, new_ref, is_direct_write, is_call_arg, cur_pos)) continue;
+            if (self.shouldSkipActiveBorrow(b, new_place, new_is_mut, new_ref, is_direct_write, is_call_arg, skip_copy_dest_ref, cur_pos)) continue;
             if (placesOverlap(b.place, new_place)) continue;
             if (b.place.root == .local_alloc) {
                 const inner_aidx = b.place.root.local_alloc;
@@ -4336,6 +4598,7 @@ const Checker = struct {
                         is_two_phase_reserve,
                         new_effective_mut,
                         overwrite_target,
+                        null,
                         0,
                         &visited,
                     )) return;
@@ -4351,6 +4614,7 @@ const Checker = struct {
             if (!self.isLiveInFuture(self.allocs.items[aidx].inst, cur_pos)) continue;
             if (self.isDerivedFromAllocBorrow(state, new_ref, @intCast(aidx))) continue;
 
+            const rec_skip_dest: ?Air.Inst.Ref = if (!new_is_mut) skip_copy_dest_ref else null;
             var visited: std.ArrayList(VisitedAlloc) = .empty;
             if (try self.checkStoredBorrowConflictRec(
                 state,
@@ -4365,10 +4629,63 @@ const Checker = struct {
                 is_two_phase_reserve,
                 new_effective_mut,
                 overwrite_target,
+                rec_skip_dest,
                 0,
                 &visited,
             )) return;
         }
+    }
+
+    fn skipCopyDestMatchesStoredBorrow(
+        self: *const Checker,
+        target_aidx: u32,
+        sb: Borrow,
+        dest_ref: Air.Inst.Ref,
+    ) bool {
+        if (sb.is_opaque_composite) return false;
+        const tags = self.air.instructions.items(.tag);
+        const datas = self.air.instructions.items(.data);
+        var cur_ref = dest_ref;
+        var ptr_ref: ?Air.Inst.Ref = null;
+        var depth: u8 = 0;
+        while (depth < 16) : (depth += 1) {
+            const cur_inst = cur_ref.toIndex() orelse return false;
+            const idx = @backingInt(cur_inst);
+            switch (tags[idx]) {
+                .load => {
+                    ptr_ref = datas[idx].ty_op.operand;
+                    break;
+                },
+                .atomic_load => {
+                    ptr_ref = datas[idx].atomic_load.ptr;
+                    break;
+                },
+                .slice, .ptr_add, .ptr_sub => {
+                    cur_ref = self.air.extraData(Air.Bin, datas[idx].ty_pl.payload).data.lhs;
+                },
+                .bit_cast,
+                .ptr_cast,
+                .addrspace_cast,
+                .array_to_slice,
+                .slice_ptr,
+                .optional_payload,
+                .optional_payload_ptr,
+                .unwrap_errunion_payload,
+                .unwrap_errunion_payload_ptr,
+                => {
+                    cur_ref = datas[idx].ty_op.operand;
+                },
+                else => return false,
+            }
+        }
+        const resolved_ptr = ptr_ref orelse return false;
+        const dest_places = self.getPlaces(resolved_ptr);
+        if (dest_places.len != 1) return false;
+        const pp = dest_places[0];
+        if (pp.root != .local_alloc or pp.root.local_alloc != target_aidx) return false;
+        if (pp.field_truncated) return false;
+        const built = self.buildStoredPathForPlace(target_aidx, pp) orelse return false;
+        return fieldPathEql(built.path, built.len, sb.stored_field_path, sb.stored_field_len);
     }
 
     fn checkStoredBorrowConflictRec(
@@ -4385,6 +4702,7 @@ const Checker = struct {
         is_two_phase_reserve: bool,
         new_effective_mut: bool,
         overwrite_target: ?OverwriteTarget,
+        skip_copy_dest_ref: ?Air.Inst.Ref,
         depth: u8,
         visited: *std.ArrayList(VisitedAlloc),
     ) Zcu.SemaError!bool {
@@ -4395,6 +4713,9 @@ const Checker = struct {
             if (depth == 0) {
                 if (overwrite_target) |ot| {
                     if (ot.matchesStoredBorrow(target_aidx, sb)) continue;
+                }
+                if (skip_copy_dest_ref) |dest_ref| {
+                    if (self.skipCopyDestMatchesStoredBorrow(target_aidx, sb, dest_ref)) continue;
                 }
             }
             if (filter_place) |fp| {
@@ -4428,6 +4749,7 @@ const Checker = struct {
                         is_call_arg,
                         is_two_phase_reserve,
                         new_effective_mut,
+                        null,
                         null,
                         depth + 1,
                         visited,
@@ -4600,6 +4922,7 @@ const Checker = struct {
         arg_pos: u16 = 0,
         chunk_root: ?Air.Inst.Index = null,
         chunk_idx: u16 = 0,
+        is_inner_borrow: bool = false,
     };
 
     fn collectAllocInnerBorrows(
@@ -4642,6 +4965,7 @@ const Checker = struct {
                     .is_slice = if (sb.is_opaque_composite or preserve_inner_slice) sb.is_slice else false,
                     .ref = ref,
                     .arg_pos = arg_pos,
+                    .is_inner_borrow = true,
                 });
             }
             if (sb.place.root == .local_alloc) {
@@ -4686,6 +5010,7 @@ const Checker = struct {
                     .is_slice = true,
                     .ref = ref,
                     .arg_pos = arg_pos,
+                    .is_inner_borrow = true,
                 });
             }
         }
@@ -4880,22 +5205,24 @@ const Checker = struct {
             return;
         }
         if (handled_direct) return;
-        if (self.inst_alloc_borrow_src.get(inst)) |src_aidx| {
-            if (src_aidx < state.allocs.len) {
-                var visited: std.ArrayList(VisitedAlloc) = .empty;
-                try self.collectAllocInnerBorrows(
-                    state,
-                    src_aidx,
-                    null,
-                    ref,
-                    arg_pos,
-                    true,
-                    !typeCanContainMutablePtrOrSlice(ty, self.zcu),
-                    true,
-                    out,
-                    0,
-                    &visited,
-                );
+        if (typeCanContainPtrOrSlice(ty, self.zcu)) {
+            if (self.inst_alloc_borrow_src.get(inst)) |src_aidx| {
+                if (src_aidx < state.allocs.len) {
+                    var visited: std.ArrayList(VisitedAlloc) = .empty;
+                    try self.collectAllocInnerBorrows(
+                        state,
+                        src_aidx,
+                        null,
+                        ref,
+                        arg_pos,
+                        true,
+                        !typeCanContainMutablePtrOrSlice(ty, self.zcu),
+                        true,
+                        out,
+                        0,
+                        &visited,
+                    );
+                }
             }
         }
     }
@@ -5233,6 +5560,93 @@ const Checker = struct {
                 state.allocs[dst_aidx].stored_opaque_field_places,
                 src_state.stored_places,
             );
+        }
+    }
+
+    fn propagatePtrBearingCopy(
+        self: *Checker,
+        state: *AnalysisState,
+        lhs: Air.Inst.Ref,
+        rhs: Air.Inst.Ref,
+        report_errors: bool,
+    ) Zcu.SemaError!void {
+        const air = self.air;
+        const ip = &self.zcu.intern_pool;
+        const raw_src_ty = air.typeOf(rhs, ip);
+        const raw_dst_ty = air.typeOf(lhs, ip);
+        const src_ty = if (isPoisonOrNone(raw_src_ty)) raw_src_ty else unwrapOptAndErr(raw_src_ty, self.zcu);
+        const dst_ty = if (isPoisonOrNone(raw_dst_ty)) raw_dst_ty else unwrapOptAndErr(raw_dst_ty, self.zcu);
+        const src_elem_ty = if (!isPoisonOrNone(src_ty) and src_ty.zigTypeTag(self.zcu) == .pointer)
+            src_ty.childType(self.zcu)
+        else
+            src_ty;
+        const dst_elem_ty = if (!isPoisonOrNone(dst_ty) and dst_ty.zigTypeTag(self.zcu) == .pointer)
+            dst_ty.childType(self.zcu)
+        else
+            dst_ty;
+        const ptr_bearing_copy = typeCanContainPtrOrSlice(src_elem_ty, self.zcu) or
+            typeCanContainPtrOrSlice(dst_elem_ty, self.zcu);
+        if (!ptr_bearing_copy) return;
+
+        const dst_places = self.getPlaces(lhs);
+        const src_places = self.getPlaces(rhs);
+        const src_has_mut_ptr = typeCanContainMutablePtrOrSlice(src_elem_ty, self.zcu);
+        for (src_places) |sp| {
+            if (sp.root == .local_alloc and sp.root.local_alloc < state.allocs.len) {
+                const src_aidx = sp.root.local_alloc;
+                const src_snapshot = state.allocs[src_aidx];
+                try self.checkEscapeProvsAgainstDest(state, lhs, src_snapshot.escape_provs, report_errors);
+                for (dst_places) |dp| {
+                    if (dp.root == .local_alloc and dp.root.local_alloc < state.allocs.len) {
+                        const dst_aidx = dp.root.local_alloc;
+                        state.allocs[dst_aidx].escape_provs = try self.mergeEscapeLists(
+                            state.allocs[dst_aidx].escape_provs,
+                            src_snapshot.escape_provs,
+                        );
+                        if (src_snapshot.arg_target) state.allocs[dst_aidx].arg_target = true;
+                        if (state.allocs[dst_aidx].global_target == null) {
+                            state.allocs[dst_aidx].global_target = src_snapshot.global_target;
+                        }
+                        try self.propagateMemcpyAllocState(
+                            state,
+                            src_aidx,
+                            src_snapshot,
+                            sp,
+                            dst_aidx,
+                            dp,
+                            dst_places.len == 1 and src_places.len == 1,
+                        );
+                    }
+                }
+            } else {
+                for (dst_places) |dp| {
+                    if (dp.root == .local_alloc and dp.root.local_alloc < state.allocs.len) {
+                        const dst_aidx = dp.root.local_alloc;
+                        const single = [1]Place{sp};
+                        state.allocs[dst_aidx].stored_opaque_field_places = try self.mergePlaceLists(
+                            state.allocs[dst_aidx].stored_opaque_field_places,
+                            &single,
+                        );
+                        const sb = [1]Borrow{.{
+                            .def_inst = null,
+                            .parent_inst = rhs.toIndex(),
+                            .place = sp,
+                            .is_mut = src_has_mut_ptr,
+                            .is_slice = true,
+                            .scope_inst = null,
+                            .has_been_used = true,
+                            .loc = self.currentLoc(),
+                            .stored_field_path = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
+                            .stored_field_len = 0,
+                            .is_opaque_composite = true,
+                        }};
+                        state.allocs[dst_aidx].stored_borrows = try self.mergeBorrowLists(
+                            state.allocs[dst_aidx].stored_borrows,
+                            &sb,
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -5931,8 +6345,10 @@ const Checker = struct {
                         if (self.inst_agg_elems.get(op_inst)) |elems| {
                             try self.inst_agg_elems.put(self.arena, inst, elems);
                         }
-                        if (self.inst_alloc_borrow_src.get(op_inst)) |src_aidx| {
-                            try self.inst_alloc_borrow_src.put(self.arena, inst, src_aidx);
+                        if (typeCanContainPtrOrSlice(air.typeOfIndex(inst, ip), self.zcu)) {
+                            if (self.inst_alloc_borrow_src.get(op_inst)) |src_aidx| {
+                                try self.inst_alloc_borrow_src.put(self.arena, inst, src_aidx);
+                            }
                         }
                     }
 
@@ -6053,13 +6469,15 @@ const Checker = struct {
                             if (op_is_readonly_mal) {
                                 try self.readonly_mal_insts.put(self.arena, inst, {});
                             }
-                            const is_mut = !op_is_readonly_mal and isMutablePtrOrSlice(res_ty, self.zcu);
+                            const copy_src_call = self.usedOnlyAsCopyOverlapSource(inst, 0);
+                            const skip_copy_dest_ref: ?Air.Inst.Ref = if (copy_src_call) |cc| air.unwrapCall(cc).args[0] else null;
+                            const is_mut = !op_is_readonly_mal and copy_src_call == null and isMutablePtrOrSlice(res_ty, self.zcu);
                             if (!(is_mut and self.isImmediateReadOnlyCoercionChain(inst, cur_pos))) {
                                 self.pruneDeadBorrows(state, cur_pos);
                                 for (out_places.items) |new_place| {
                                     if (isUnadornedOwnedCallBuf(new_place)) continue;
                                     const is_slice = unwrapped_res.isSlice(self.zcu) or new_place.slice_range != null or new_place.range_unanchored;
-                                    try self.checkBorrowConflict(
+                                    try self.checkBorrowConflictEx(
                                         state,
                                         new_place,
                                         is_mut,
@@ -6067,6 +6485,9 @@ const Checker = struct {
                                         op,
                                         false,
                                         false,
+                                        false,
+                                        null,
+                                        skip_copy_dest_ref,
                                         cur_pos,
                                         report_errors,
                                     );
@@ -6159,7 +6580,9 @@ const Checker = struct {
                         try self.setInstPlaces(inst, out_places.items);
 
                         const res_ty = air.typeOfIndex(inst, ip);
-                        const is_mut = isMutablePtrOrSlice(res_ty, self.zcu);
+                        const copy_src_call = self.usedOnlyAsCopyOverlapSource(inst, 0);
+                        const skip_copy_dest_ref: ?Air.Inst.Ref = if (copy_src_call) |cc| air.unwrapCall(cc).args[0] else null;
+                        const is_mut = isMutablePtrOrSlice(res_ty, self.zcu) and copy_src_call == null and !self.isUnnamedSliceFieldPtrReadOnly(inst);
                         if (self.cur_is_zest and isTypedPtrOrSlice(res_ty, self.zcu) and
                             self.isLiveInFuture(inst, cur_pos) and
                             !self.isImmediateLoadChain(inst, cur_pos) and
@@ -6179,6 +6602,7 @@ const Checker = struct {
                                     false,
                                     is_two_phase,
                                     null,
+                                    skip_copy_dest_ref,
                                     cur_pos,
                                     report_errors,
                                 );
@@ -6270,7 +6694,9 @@ const Checker = struct {
                         try self.setInstPlaces(inst, out_places.items);
 
                         const res_ty = air.typeOfIndex(inst, ip);
-                        const is_mut = isMutablePtrOrSlice(res_ty, self.zcu);
+                        const copy_src_call = self.usedOnlyAsCopyOverlapSource(inst, 0);
+                        const skip_copy_dest_ref: ?Air.Inst.Ref = if (copy_src_call) |cc| air.unwrapCall(cc).args[0] else null;
+                        const is_mut = isMutablePtrOrSlice(res_ty, self.zcu) and copy_src_call == null;
                         if (self.cur_is_zest and isTypedPtrOrSlice(res_ty, self.zcu) and
                             self.isLiveInFuture(inst, cur_pos) and
                             !self.isImmediateLoadChain(inst, cur_pos) and
@@ -6279,7 +6705,7 @@ const Checker = struct {
                         {
                             self.pruneDeadBorrows(state, cur_pos);
                             for (out_places.items) |new_place| {
-                                try self.checkBorrowConflict(
+                                try self.checkBorrowConflictEx(
                                     state,
                                     new_place,
                                     is_mut,
@@ -6287,6 +6713,9 @@ const Checker = struct {
                                     bin.lhs,
                                     false,
                                     false,
+                                    false,
+                                    null,
+                                    skip_copy_dest_ref,
                                     cur_pos,
                                     report_errors,
                                 );
@@ -6369,6 +6798,7 @@ const Checker = struct {
                                     false,
                                     false,
                                     is_two_phase,
+                                    null,
                                     null,
                                     cur_pos,
                                     report_errors,
@@ -6747,13 +7177,15 @@ const Checker = struct {
                                         for (self.getOutSlicePaths(elem)) |osp| {
                                             try out_out_slice_paths.append(self.arena, osp);
                                         }
-                                        if (self.isArgPtr(elem)) out_arg = true;
-                                        if (out_global == null) out_global = self.getGlobalNav(elem);
-                                        if (elem.toIndex()) |ei| {
-                                            if (self.inst_alloc_borrow_src.get(ei)) |sa| {
-                                                try self.inst_alloc_borrow_src.put(self.arena, inst, sa);
-                                            }
-                                        }
+                                         if (self.isArgPtr(elem)) out_arg = true;
+                                         if (out_global == null) out_global = self.getGlobalNav(elem);
+                                         if (typeCanContainPtrOrSlice(res_ty, self.zcu)) {
+                                             if (elem.toIndex()) |ei| {
+                                                 if (self.inst_alloc_borrow_src.get(ei)) |sa| {
+                                                     try self.inst_alloc_borrow_src.put(self.arena, inst, sa);
+                                                 }
+                                             }
+                                         }
                                     }
                                 }
                             }
@@ -7197,17 +7629,6 @@ const Checker = struct {
                         }
                     }
                     // Escape propagation and destination escape check for pointer-bearing memcpy/memmove
-                    const src_ty = air.typeOf(rhs, ip);
-                    const dst_ty = air.typeOf(lhs, ip);
-                    const src_elem_ty = if (src_ty.zigTypeTag(self.zcu) == .pointer)
-                        src_ty.childType(self.zcu)
-                    else
-                        src_ty;
-                    const dst_elem_ty = if (dst_ty.zigTypeTag(self.zcu) == .pointer)
-                        dst_ty.childType(self.zcu)
-                    else
-                        dst_ty;
-                    const ptr_bearing_copy = typeCanContainPtrOrSlice(src_elem_ty, self.zcu) or typeCanContainPtrOrSlice(dst_elem_ty, self.zcu);
                     self.pruneDeadBorrows(state, cur_pos);
                     for (dst_places) |dp| {
                         try self.checkBorrowConflict(state, dp, true, false, lhs, true, false, cur_pos, report_errors);
@@ -7225,66 +7646,7 @@ const Checker = struct {
                             report_errors,
                         );
                     }
-                    const src_has_mut_ptr = typeCanContainMutablePtrOrSlice(src_elem_ty, self.zcu);
-                    for (src_places) |sp| {
-                        if (sp.root == .local_alloc and sp.root.local_alloc < state.allocs.len) {
-                            if (ptr_bearing_copy) {
-                                const src_aidx = sp.root.local_alloc;
-                                const src_snapshot = state.allocs[src_aidx];
-                                try self.checkEscapeProvsAgainstDest(state, lhs, src_snapshot.escape_provs, report_errors);
-                                for (dst_places) |dp| {
-                                    if (dp.root == .local_alloc and dp.root.local_alloc < state.allocs.len) {
-                                        const dst_aidx = dp.root.local_alloc;
-                                        state.allocs[dst_aidx].escape_provs = try self.mergeEscapeLists(
-                                            state.allocs[dst_aidx].escape_provs,
-                                            src_snapshot.escape_provs,
-                                        );
-                                        if (src_snapshot.arg_target) state.allocs[dst_aidx].arg_target = true;
-                                        if (state.allocs[dst_aidx].global_target == null) {
-                                            state.allocs[dst_aidx].global_target = src_snapshot.global_target;
-                                        }
-                                        try self.propagateMemcpyAllocState(
-                                            state,
-                                            src_aidx,
-                                            src_snapshot,
-                                            sp,
-                                            dst_aidx,
-                                            dp,
-                                            dst_places.len == 1 and src_places.len == 1,
-                                        );
-                                    }
-                                }
-                            }
-                        } else if (ptr_bearing_copy) {
-                            for (dst_places) |dp| {
-                                if (dp.root == .local_alloc and dp.root.local_alloc < state.allocs.len) {
-                                    const dst_aidx = dp.root.local_alloc;
-                                    const single = [1]Place{sp};
-                                    state.allocs[dst_aidx].stored_opaque_field_places = try self.mergePlaceLists(
-                                        state.allocs[dst_aidx].stored_opaque_field_places,
-                                        &single,
-                                    );
-                                    const sb = [1]Borrow{.{
-                                        .def_inst = null,
-                                        .parent_inst = rhs.toIndex(),
-                                        .place = sp,
-                                        .is_mut = src_has_mut_ptr,
-                                        .is_slice = true,
-                                        .scope_inst = null,
-                                        .has_been_used = true,
-                                        .loc = self.currentLoc(),
-                                        .stored_field_path = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
-                                        .stored_field_len = 0,
-                                        .is_opaque_composite = true,
-                                    }};
-                                    state.allocs[dst_aidx].stored_borrows = try self.mergeBorrowLists(
-                                        state.allocs[dst_aidx].stored_borrows,
-                                        &sb,
-                                    );
-                                }
-                            }
-                        }
-                    }
+                    try self.propagatePtrBearingCopy(state, lhs, rhs, report_errors);
                 },
                 .set_union_tag => {
                     const lhs = data.bin_op.lhs;
@@ -7422,12 +7784,12 @@ const Checker = struct {
                                 if (!is_named and pp.field_len == 0 and state.allocs[aidx].spill_parent_insts.len > 0) {
                                     try self.inst_spill_parents.put(self.arena, inst, state.allocs[aidx].spill_parent_insts);
                                 }
-                                if (!is_named and state.allocs[aidx].spill_src_alloc != null) {
-                                    try self.inst_alloc_borrow_src.put(self.arena, inst, state.allocs[aidx].spill_src_alloc.?);
-                                } else if (state.allocs[aidx].stored_borrows.len > 0 or state.allocs[aidx].stored_split_pairs.len > 0) {
-                                    try self.inst_alloc_borrow_src.put(self.arena, inst, aidx);
-                                }
                                 if (typeCanContainPtrOrSlice(res_ty, self.zcu)) {
+                                    if (!is_named and state.allocs[aidx].spill_src_alloc != null) {
+                                        try self.inst_alloc_borrow_src.put(self.arena, inst, state.allocs[aidx].spill_src_alloc.?);
+                                    } else if (state.allocs[aidx].stored_borrows.len > 0 or state.allocs[aidx].stored_split_pairs.len > 0) {
+                                        try self.inst_alloc_borrow_src.put(self.arena, inst, aidx);
+                                    }
                                     try self.setEscape(inst, state.allocs[aidx].escape_provs);
                                     if (state.allocs[aidx].arg_target) {
                                         try self.inst_arg_ptr.put(self.arena, inst, true);
@@ -7646,14 +8008,16 @@ const Checker = struct {
                             !self.isImmediateLoad(inst, cur_pos) and
                             !self.isUsedOnlyForMemcpyOrMemmove(inst, 0))
                         {
-                            const is_mut = if (!saw_split_part and saw_stored_slice)
+                            const copy_src_call = self.usedOnlyAsCopyOverlapSource(inst, 0);
+                            const skip_copy_dest_ref: ?Air.Inst.Ref = if (copy_src_call) |cc| air.unwrapCall(cc).args[0] else null;
+                            const is_mut = copy_src_call == null and if (!saw_split_part and saw_stored_slice)
                                 saw_stored_slice_mut
                             else
                                 isMutablePtrOrSlice(res_ty, self.zcu);
                             self.pruneDeadBorrows(state, cur_pos);
                             for (loaded_places) |part_place| {
                                 const is_slice = saw_split_part or unwrapOptAndErr(res_ty, self.zcu).isSlice(self.zcu) or part_place.slice_range != null or part_place.range_unanchored;
-                                try self.checkBorrowConflict(
+                                try self.checkBorrowConflictWithOverwrite(
                                     state,
                                     part_place,
                                     is_mut,
@@ -7661,6 +8025,8 @@ const Checker = struct {
                                     inst.toRef(),
                                     false,
                                     false,
+                                    null,
+                                    skip_copy_dest_ref,
                                     cur_pos,
                                     report_errors,
                                 );
@@ -7694,10 +8060,13 @@ const Checker = struct {
                         }
                         try self.setInstPlaces(inst, cont_places.items);
                         if (self.cur_is_zest and self.isLiveInFuture(inst, cur_pos)) {
-                            const is_mut = isMutablePtrOrSlice(res_ty, self.zcu);
+                            const copy_src_call = self.usedOnlyAsCopyOverlapSource(inst, 0);
+                            const skip_copy_dest_ref: ?Air.Inst.Ref = if (copy_src_call) |cc| air.unwrapCall(cc).args[0] else null;
+                            const is_mut = isMutablePtrOrSlice(res_ty, self.zcu) and copy_src_call == null and !self.isSliceResultReadOnly(inst);
+                            const is_two_phase = is_mut and self.isTwoPhaseCandidate(inst, cur_pos);
                             self.pruneDeadBorrows(state, cur_pos);
                             for (cont_places.items) |cont_place| {
-                                try self.checkBorrowConflict(
+                                try self.checkBorrowConflictEx(
                                     state,
                                     cont_place,
                                     is_mut,
@@ -7705,6 +8074,9 @@ const Checker = struct {
                                     inst.toRef(),
                                     false,
                                     false,
+                                    is_two_phase,
+                                    null,
+                                    skip_copy_dest_ref,
                                     cur_pos,
                                     report_errors,
                                 );
@@ -7719,6 +8091,7 @@ const Checker = struct {
                                     .scope_inst = self.currentScopeInst(),
                                     .has_been_used = true,
                                     .loc = self.currentLoc(),
+                                    .is_two_phase = is_two_phase,
                                 });
                             }
                         }
@@ -8293,11 +8666,15 @@ const Checker = struct {
                                 }
                             }
 
+                            const is_copy_overlap_safe = self.isStdMemCopyOverlapSafeCall(call.callee, call.args);
                             for (arg_places.items, 0..) |ai, i| {
                                 for (arg_places.items[i + 1 ..]) |aj| {
                                     if (ai.arg_pos == aj.arg_pos and
                                         ai.chunk_root != null and ai.chunk_root == aj.chunk_root and
                                         ai.chunk_idx != aj.chunk_idx) continue;
+                                    if (is_copy_overlap_safe and !ai.is_inner_borrow and !aj.is_inner_borrow and
+                                        ((ai.arg_pos == 0 and aj.arg_pos == 1) or
+                                            (ai.arg_pos == 1 and aj.arg_pos == 0))) continue;
                                     if (!ai.is_mut and !aj.is_mut) continue;
                                     if (!placesOverlap(ai.place, aj.place)) continue;
 
@@ -8328,6 +8705,10 @@ const Checker = struct {
                                 // Check against existing live borrows (e.g. `list.append` while `list.items` is live).
                                 // `MultiArrayList.items(.col)` produces a new slice borrow rather than passing an
                                 // existing borrow as a call arg, so overlapping slices report `zest.alias.slice_overlap`.
+                                const skip_copy_dest_ref: ?Air.Inst.Ref = if (is_copy_overlap_safe and ai.arg_pos == 1 and call.args.len >= 1)
+                                    call.args[0]
+                                else
+                                    null;
                                 try self.checkBorrowConflictWithOverwrite(
                                     state,
                                     ai.place,
@@ -8337,6 +8718,7 @@ const Checker = struct {
                                     false,
                                     !(ai.arg_pos == 0 and mal_items_places.len > 0),
                                     call_overwrite_target,
+                                    skip_copy_dest_ref,
                                     cur_pos,
                                     report_errors,
                                 );
@@ -8353,11 +8735,16 @@ const Checker = struct {
                                         false,
                                         true,
                                         call_overwrite_target,
+                                        null,
                                         cur_pos,
                                         report_errors,
                                     );
                                 }
                             }
+                        }
+
+                        if (self.isStdMemCopyCall(call.callee, call.args)) {
+                            try self.propagatePtrBearingCopy(state, call.args[0], call.args[1], report_errors);
                         }
 
                         if (pending_borrow_places.len > 0 and self.isLiveInFuture(inst, cur_pos) and
@@ -8373,6 +8760,7 @@ const Checker = struct {
                                     false,
                                     false,
                                     call_overwrite_target,
+                                    null,
                                     cur_pos,
                                     report_errors,
                                 );
@@ -8689,7 +9077,9 @@ const Checker = struct {
                     if (tr.error_union.toIndex()) |eu_inst| {
                         try self.inst_borrow_parent.put(self.arena, inst, eu_inst);
                         if (self.inst_agg_elems.get(eu_inst)) |elems| try self.inst_agg_elems.put(self.arena, inst, elems);
-                        if (self.inst_alloc_borrow_src.get(eu_inst)) |sa| try self.inst_alloc_borrow_src.put(self.arena, inst, sa);
+                        if (typeCanContainPtrOrSlice(air.typeOfIndex(inst, ip), self.zcu)) {
+                            if (self.inst_alloc_borrow_src.get(eu_inst)) |sa| try self.inst_alloc_borrow_src.put(self.arena, inst, sa);
+                        }
                     }
 
                     var err_state = try self.cloneState(state);

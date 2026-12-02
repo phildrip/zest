@@ -1,0 +1,30 @@
+// EXPECT-OK
+// PASS: 0
+// REF: neon-review/finding-4-5
+// DESC: std.mem.copyForwards on derived struct slice and deep nested struct slice must be accepted.
+
+const std = @import("std");
+
+const S = struct {
+    a: []u32,
+};
+
+const Inner = struct {
+    buf: []u32,
+};
+
+const Outer = struct {
+    inner: Inner,
+};
+
+pub fn main() void {
+    var q = [_]u32{ 1, 2, 3, 4, 5 };
+    var s = S{ .a = q[0..4] };
+    std.mem.copyForwards(u32, s.a[0..3], q[1..4]);
+
+    var buf = [_]u32{ 10, 20, 30, 40, 50 };
+    var o = Outer{ .inner = .{ .buf = buf[0..5] } };
+    std.mem.copyForwards(u32, o.inner.buf[0..3], o.inner.buf[1..4]);
+    std.mem.doNotOptimizeAway(q[0]);
+    std.mem.doNotOptimizeAway(buf[0]);
+}

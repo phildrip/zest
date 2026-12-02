@@ -1,0 +1,21 @@
+// EXPECT-ERROR: zest.alias.mut_shared
+// PASS: 2
+// REF: neon-review/finding-3
+// DESC: @memcpy copying *u32 slice must not treat source slice as read-only when an immutable view ro is also live.
+
+const std = @import("std");
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var x: u32 = 10;
+    var list: std.ArrayList(*u32) = .empty;
+    defer list.deinit(alloc);
+    list.append(alloc, &x) catch return;
+
+    var dummy: u32 = 0;
+    var dst_arr = [_]*u32{&dummy};
+    const ro: []const *const u32 = list.items;
+    @memcpy(&dst_arr, list.items[0..1]);
+    dst_arr[0].* = 99;
+    std.mem.doNotOptimizeAway(ro[0].*);
+}

@@ -1,0 +1,19 @@
+// EXPECT-ERROR: zest.alias.mut_shared
+// PASS: 2
+// REF: adversarial-review/finding-4
+// DESC: Slice field whose elements contain mutable pointers (*u32) must not be treated as read-only when mutated through element.
+
+const std = @import("std");
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var x: u32 = 10;
+    var list: std.ArrayList(*u32) = .empty;
+    defer list.deinit(alloc);
+    list.append(alloc, &x) catch return;
+
+    const s1 = list.items;
+    const s2: []const *const u32 = list.items;
+    s1[0].* = 99;
+    std.mem.doNotOptimizeAway(s2[0].*);
+}

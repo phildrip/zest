@@ -1,0 +1,28 @@
+// EXPECT-ERROR: zest.alias.slice_overlap
+// PASS: 2
+// DESC: Passing both a mutable slice and its subslice to the same call must still fail with slice_overlap.
+
+const std = @import("std");
+
+const Candidate = struct {
+    idx: usize,
+    frame: u64,
+};
+
+fn touchBoth(a: []Candidate, b: []Candidate) void {
+    a[0].frame = 1;
+    b[0].frame = 2;
+}
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    const candidates = alloc.alloc(Candidate, 8) catch return;
+    defer alloc.free(candidates);
+    candidates[0] = .{ .idx = 0, .frame = 10 };
+    candidates[1] = .{ .idx = 1, .frame = 20 };
+    var total: usize = 2;
+    total += 0;
+    const active = candidates[0..total];
+    touchBoth(active, active[0..2]);
+    std.mem.doNotOptimizeAway(active[0].frame);
+}

@@ -1,0 +1,19 @@
+// EXPECT-ERROR: zest.escape.out_param
+// PASS: 2
+// REF: neon-review/finding-1b
+// DESC: Escaping a local pointer via std.mem.copyForwards of *const u32 into an out slice.
+
+const std = @import("std");
+
+fn bad(out: []*const u32) void {
+    var local: u32 = 77;
+    const local_ptrs = [_]*const u32{&local};
+    std.mem.copyForwards(*const u32, out, &local_ptrs);
+}
+
+pub fn main() void {
+    const sentinel: u32 = 0;
+    var out = [_]*const u32{&sentinel};
+    bad(&out);
+    std.mem.doNotOptimizeAway(out);
+}

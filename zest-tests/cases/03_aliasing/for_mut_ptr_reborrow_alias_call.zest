@@ -1,0 +1,21 @@
+// EXPECT-ERROR: zest.alias.mut_shared
+// PASS: 2
+// DESC: Passing a mutable *T element pointer as both *const T and *T in the same call must still conflict.
+
+const std = @import("std");
+
+const Quad = struct {
+    alpha: f32,
+};
+
+fn inspectAndMut(ro: *const Quad, rw: *Quad) void {
+    rw.alpha = ro.alpha + 1.0;
+}
+
+pub fn main() void {
+    var quads = [_]Quad{.{ .alpha = 0.5 }};
+    for (&quads) |*q| {
+        inspectAndMut(q, q);
+    }
+    std.mem.doNotOptimizeAway(quads[0].alpha);
+}

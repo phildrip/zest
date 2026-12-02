@@ -1,0 +1,20 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: Reading a mutable slice field's .len while indexing the same slice field in an expression is safe.
+
+const std = @import("std");
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var fwd: std.ArrayList(usize) = .empty;
+    defer fwd.deinit(alloc);
+    var rev: std.ArrayList(usize) = .empty;
+    defer rev.deinit(alloc);
+
+    fwd.appendSlice(alloc, &.{ 0, 2, 5 }) catch return;
+    rev.appendSlice(alloc, &.{ 5, 2, 0 }) catch return;
+
+    for (fwd.items, 0..) |b, idx| {
+        if (b != rev.items[rev.items.len - 1 - idx]) @panic("mismatch");
+    }
+}

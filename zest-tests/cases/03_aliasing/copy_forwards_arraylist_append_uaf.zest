@@ -1,0 +1,18 @@
+// EXPECT-ERROR: zest.alias.container_mutated
+// PASS: 2
+// REF: adversarial-review/finding-2a
+// DESC: Reallocating an ArrayList between taking dst = list.items[0..2] and copyForwards must fail with container_mutated.
+
+const std = @import("std");
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var list: std.ArrayList(u32) = .empty;
+    defer list.deinit(alloc);
+    list.appendSlice(alloc, &.{ 1, 2, 3, 4 }) catch return;
+
+    const dst = list.items[0..2];
+    list.append(alloc, 5) catch return;
+    std.mem.copyForwards(u32, dst, &.{ 10, 20 });
+    std.mem.doNotOptimizeAway(list.items[0]);
+}

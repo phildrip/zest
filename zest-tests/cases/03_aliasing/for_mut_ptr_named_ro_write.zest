@@ -1,0 +1,19 @@
+// EXPECT-ERROR: zest.alias.mut_shared
+// PASS: 2
+// DESC: Holding a named const *const T reborrow of a for-loop element pointer across a mutation must fail with mut_shared.
+
+const std = @import("std");
+
+const Quad = struct {
+    alpha: f32,
+};
+
+pub fn main() void {
+    var quads = [_]Quad{.{ .alpha = 0.5 }};
+    for (&quads) |*q| {
+        const ro: *const Quad = q;
+        q.alpha = 2.0;
+        std.mem.doNotOptimizeAway(ro.alpha);
+    }
+    std.mem.doNotOptimizeAway(quads[0].alpha);
+}

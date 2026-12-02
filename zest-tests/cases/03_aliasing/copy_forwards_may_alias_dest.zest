@@ -1,0 +1,23 @@
+// EXPECT-ERROR: zest.alias.mut_shared
+// PASS: 2
+// REF: neon-review/finding-2c
+// DESC: copyForwards(u32, p.*, q2[0..2]) with may-alias destination pointer p must still detect live s.b borrowing q2[0..2].
+
+const std = @import("std");
+
+const Pair = struct {
+    a: []u32,
+    b: []u32,
+};
+
+pub fn main() void {
+    var q1 = [_]u32{ 1, 2, 3, 4 };
+    var q2 = [_]u32{ 5, 6, 7, 8 };
+    var s = Pair{ .a = q1[0..2], .b = q2[0..2] };
+    var cond: bool = true;
+    std.mem.doNotOptimizeAway(&cond);
+    const p = if (cond) &s.a else &s.b;
+    std.mem.copyForwards(u32, p.*, q2[0..2]);
+    s.b[0] = 99;
+    std.mem.doNotOptimizeAway(q1[0]);
+}

@@ -1,0 +1,32 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: Temporary *T -> *const T reborrow of a for-loop element pointer is safe when not aliased by another argument.
+
+const std = @import("std");
+
+const Quad = struct {
+    alpha: f32,
+    border: f32,
+};
+
+fn isForeground(q: *const Quad) bool {
+    return q.alpha > 0.5 and q.border == 0.0;
+}
+
+pub fn main() void {
+    var quads = [_]Quad{
+        .{ .alpha = 1.0, .border = 0.0 },
+        .{ .alpha = 0.2, .border = 1.0 },
+    };
+    for (&quads) |*q| {
+        q.alpha = 1.0;
+        if (q.border > 0.0) {
+            q.border = 0.5;
+            continue;
+        }
+        if (isForeground(q)) {
+            q.border = 2.0;
+        }
+    }
+    std.mem.doNotOptimizeAway(quads[0].border);
+}

@@ -1,0 +1,15 @@
+// EXPECT-ERROR: zest.alias.slice_overlap
+// PASS: 2
+// REF: adversarial-review/finding-1b
+// DESC: Mutating s[0..3] via copyForwards while a mutable element borrow p = &s[0] is live must fail.
+
+const std = @import("std");
+
+pub fn main() void {
+    var queue = [_]u32{ 10, 20, 30, 40 };
+    const s: []u32 = queue[0..4];
+    const p = &s[0];
+    std.mem.copyForwards(u32, s[0..3], queue[1..4]);
+    p.* = 42;
+    std.mem.doNotOptimizeAway(queue[0]);
+}

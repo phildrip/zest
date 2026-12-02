@@ -1,0 +1,20 @@
+// EXPECT-ERROR: zest.alias.mut_shared
+// PASS: 2
+// REF: adversarial-review/finding-3
+// DESC: copyForwards(u32, s.a, q2[0..2]) must still detect live unrelated mutable field s.b borrowing q2[0..2].
+
+const std = @import("std");
+
+const Pair = struct {
+    a: []u32,
+    b: []u32,
+};
+
+pub fn main() void {
+    var q1 = [_]u32{ 1, 2, 3, 4 };
+    var q2 = [_]u32{ 5, 6, 7, 8 };
+    var s = Pair{ .a = q1[0..2], .b = q2[0..2] };
+    std.mem.copyForwards(u32, s.a, q2[0..2]);
+    s.b[0] = 99;
+    std.mem.doNotOptimizeAway(q1[0]);
+}

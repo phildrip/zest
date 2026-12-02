@@ -1,0 +1,30 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: Scalar field copied out of a MultiArrayList SoA struct column does not inherit a borrow into unrelated calls.
+
+const std = @import("std");
+
+const GridProps = struct {
+    cols: u16,
+    gap: f32,
+};
+
+const Node = struct {
+    gp: GridProps,
+    rect: f32,
+};
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var nodes: std.MultiArrayList(Node) = .empty;
+    defer nodes.deinit(alloc);
+    nodes.append(alloc, .{ .gp = .{ .cols = 3, .gap = 4.0 }, .rect = 0.0 }) catch return;
+
+    const slice = nodes.slice();
+    const gps = slice.items(.gp);
+    const parent_gp = gps[0];
+    const clamped: u16 = std.math.clamp(parent_gp.cols, 1, 8);
+    const rects = slice.items(.rect);
+    rects[0] = @floatFromInt(clamped);
+    std.mem.doNotOptimizeAway(rects[0]);
+}

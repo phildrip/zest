@@ -1,0 +1,25 @@
+// EXPECT-ERROR: zest.alias.mut_shared
+// PASS: 2
+// REF: adversarial-review/finding-4-mal
+// DESC: MultiArrayList.items(.p) with *u32 elements must not be treated as read-only when mutating through p.*.
+
+const std = @import("std");
+
+const Item = struct {
+    p: *u32,
+};
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var x: u32 = 10;
+    var mal: std.MultiArrayList(Item) = .empty;
+    defer mal.deinit(alloc);
+    mal.append(alloc, .{ .p = &x }) catch return;
+
+    const ps = mal.items(.p);
+    const ro: []const *const u32 = mal.items(.p);
+    for (ps) |p| {
+        p.* = 99;
+    }
+    std.mem.doNotOptimizeAway(ro[0].*);
+}

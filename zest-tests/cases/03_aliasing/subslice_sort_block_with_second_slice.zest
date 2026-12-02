@@ -1,0 +1,31 @@
+// EXPECT-ERROR: zest.alias.slice_overlap
+// PASS: 2
+// DESC: Calling std.sort.block on active while a second distinct overlapping slice s2 is live must still conflict.
+
+const std = @import("std");
+
+const Candidate = struct {
+    idx: usize,
+    frame: u64,
+};
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    const candidates = alloc.alloc(Candidate, 8) catch return;
+    defer alloc.free(candidates);
+    candidates[0] = .{ .idx = 0, .frame = 10 };
+    candidates[1] = .{ .idx = 1, .frame = 2 };
+    var total: usize = 2;
+    total += 0;
+    const active = candidates[0..total];
+    const s2 = candidates[0..total];
+    std.sort.block(Candidate, active, @as(u64, 5), struct {
+        fn lessThan(pf: u64, a: Candidate, b: Candidate) bool {
+            const ap = a.frame >= pf;
+            const bp = b.frame >= pf;
+            if (ap != bp) return ap;
+            return a.frame > b.frame;
+        }
+    }.lessThan);
+    std.mem.doNotOptimizeAway(s2[0].frame);
+}

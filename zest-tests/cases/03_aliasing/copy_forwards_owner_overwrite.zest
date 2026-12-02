@@ -1,0 +1,18 @@
+// EXPECT-ERROR: zest.alias.owner_mutated
+// PASS: 2
+// REF: adversarial-review/finding-2c
+// DESC: Overwriting struct s while dst = s.buf[0..3] is live before copyForwards must fail with owner_mutated.
+
+const std = @import("std");
+
+const S = struct {
+    buf: [4]u32,
+};
+
+pub fn main() void {
+    var s = S{ .buf = .{ 1, 2, 3, 4 } };
+    const dst = s.buf[0..3];
+    s = S{ .buf = .{ 5, 6, 7, 8 } };
+    std.mem.copyForwards(u32, dst, s.buf[1..4]);
+    std.mem.doNotOptimizeAway(s.buf[0]);
+}

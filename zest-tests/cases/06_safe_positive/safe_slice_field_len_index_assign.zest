@@ -1,0 +1,16 @@
+// EXPECT-OK
+// PASS: 0
+// REF: adversarial-review/finding-5
+// DESC: Assigning to list.items[list.items.len - 1] is safe when list.items.len only reads the slice header length.
+
+const std = @import("std");
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var list: std.ArrayList(usize) = .empty;
+    defer list.deinit(alloc);
+    list.appendSlice(alloc, &.{ 1, 2, 3 }) catch return;
+
+    list.items[list.items.len - 1] = 42;
+    std.mem.doNotOptimizeAway(list.items[2]);
+}

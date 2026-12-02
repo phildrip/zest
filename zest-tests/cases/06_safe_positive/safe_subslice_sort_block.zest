@@ -1,0 +1,31 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: Passing a mutable subslice `active = candidates[0..total]` to std.sort.block and reading active afterward is safe.
+
+const std = @import("std");
+
+const Candidate = struct {
+    idx: usize,
+    frame: u64,
+};
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    const candidates = alloc.alloc(Candidate, 8) catch return;
+    defer alloc.free(candidates);
+    candidates[0] = .{ .idx = 0, .frame = 10 };
+    candidates[1] = .{ .idx = 1, .frame = 2 };
+    const total: usize = 2;
+    const active = candidates[0..total];
+    std.sort.block(Candidate, active, @as(u64, 5), struct {
+        fn lessThan(pf: u64, a: Candidate, b: Candidate) bool {
+            const ap = a.frame >= pf;
+            const bp = b.frame >= pf;
+            if (ap != bp) return ap;
+            return a.frame > b.frame;
+        }
+    }.lessThan);
+    for (active[1..total]) |cand| {
+        std.mem.doNotOptimizeAway(cand.frame);
+    }
+}

@@ -1,0 +1,17 @@
+// EXPECT-ERROR: zest.alias.slice_overlap
+// PASS: 2
+// REF: adversarial-review/finding-2b
+// DESC: Mutating queue in copyForwards source expression while dest queue[0..3] is already borrowed must fail.
+
+const std = @import("std");
+
+fn mutAndSlice(q: []u32) []const u32 {
+    q[0] = 99;
+    return q[1..4];
+}
+
+pub fn main() void {
+    var queue = [_]u32{ 10, 20, 30, 40 };
+    std.mem.copyForwards(u32, queue[0..3], mutAndSlice(&queue));
+    std.mem.doNotOptimizeAway(queue[0]);
+}
