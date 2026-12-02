@@ -203,6 +203,31 @@ const AnalysisState = struct {
     slot_ptrs: []?PtrOrigin,
 };
 
+const InstVal = struct {
+    res: []const ResRef = &.{},
+    ptr: ?PtrOrigin = null,
+    is_heap_ptr: bool = false,
+    is_arena_alloc: ?bool = null,
+    guaranteed_non_err: bool = false,
+    agg_elems: []const Air.Inst.Ref = &.{},
+    loaded_bindings: []const SlotBinding = &.{},
+
+    fn isEmpty(v: InstVal) bool {
+        return v.res.len == 0 and
+            v.ptr == null and
+            !v.is_heap_ptr and
+            v.is_arena_alloc == null and
+            !v.guaranteed_non_err and
+            v.agg_elems.len == 0 and
+            v.loaded_bindings.len == 0;
+    }
+};
+
+const BlockJoin = struct {
+    state: ?AnalysisState = null,
+    res: InstVal = .{},
+};
+
 const ExitKind = enum {
     terminated,
     fallthrough,
@@ -252,21 +277,11 @@ const Checker = struct {
     pending_by_res: std.AutoHashMapUnmanaged(ResId, PendingCall) = .empty,
 
     // Per-SSA instruction provenance
-    inst_res: std.AutoHashMapUnmanaged(Air.Inst.Index, []const ResRef) = .empty,
-    inst_ptr: std.AutoHashMapUnmanaged(Air.Inst.Index, PtrOrigin) = .empty,
-    inst_is_heap_ptr: std.AutoHashMapUnmanaged(Air.Inst.Index, bool) = .empty,
-    inst_is_arena_alloc: std.AutoHashMapUnmanaged(Air.Inst.Index, bool) = .empty,
-    inst_agg_elems: std.AutoHashMapUnmanaged(Air.Inst.Index, []const Air.Inst.Ref) = .empty,
-    inst_loaded_bindings: std.AutoHashMapUnmanaged(Air.Inst.Index, []const SlotBinding) = .empty,
+    inst_vals: std.AutoHashMapUnmanaged(Air.Inst.Index, InstVal) = .empty,
     pending_calls: std.AutoHashMapUnmanaged(Air.Inst.Index, PendingCall) = .empty,
 
     // Control-flow join tables
-    block_joins: std.AutoHashMapUnmanaged(Air.Inst.Index, ?AnalysisState) = .empty,
-    block_res_refs: std.AutoHashMapUnmanaged(Air.Inst.Index, []const ResRef) = .empty,
-    block_res_ptr: std.AutoHashMapUnmanaged(Air.Inst.Index, ?PtrOrigin) = .empty,
-    block_res_heap_ptr: std.AutoHashMapUnmanaged(Air.Inst.Index, bool) = .empty,
-    block_res_arena: std.AutoHashMapUnmanaged(Air.Inst.Index, ?bool) = .empty,
-    block_res_guaranteed_non_err: std.AutoHashMapUnmanaged(Air.Inst.Index, bool) = .empty,
+    block_joins: std.AutoHashMapUnmanaged(Air.Inst.Index, BlockJoin) = .empty,
     loop_repeats: std.AutoHashMapUnmanaged(Air.Inst.Index, ?AnalysisState) = .empty,
 
     fn currentLoc(self: *const Checker) DbgLoc {
@@ -875,40 +890,66 @@ const Checker = struct {
         };
     }
 
+    fn getInstVal(self: *const Checker, ref: Air.Inst.Ref) InstVal {
+        const inst = ref.toIndex() orelse return .{};
+        return self.inst_vals.get(inst) orelse .{};
+    }
+
+    fn getOrCreateInstVal(self: *Checker, inst: Air.Inst.Index) Allocator.Error!*InstVal {
+        const gop = try self.inst_vals.getOrPut(self.arena, inst);
+        if (!gop.found_existing) gop.value_ptr.* = .{};
+        return gop.value_ptr;
+    }
+
+    fn setInstVal(self: *Checker, inst: Air.Inst.Index, val: InstVal) Allocator.Error!void {
+        var next = val;
+        if (next.is_arena_alloc == false) next.is_arena_alloc = null;
+        if (!next.isEmpty()) {
+            try self.inst_vals.put(self.arena, inst, next);
+        } else {
+            _ = self.inst_vals.remove(inst);
+        }
+    }
+
     fn getInstRes(self: *const Checker, ref: Air.Inst.Ref) []const ResRef {
-        const inst = ref.toIndex() orelse return &.{};
-        return self.inst_res.get(inst) orelse &.{};
+        return self.getInstVal(ref).res;
     }
 
     fn setInstRes(self: *Checker, inst: Air.Inst.Index, refs: []const ResRef) Allocator.Error!void {
-        if (refs.len > 0) try self.inst_res.put(self.arena, inst, refs);
+        if (refs.len > 0) (try self.getOrCreateInstVal(inst)).res = refs;
+    }
+
+    fn setInstHeapVal(self: *Checker, inst: Air.Inst.Index, refs: []const ResRef, is_ptr: bool) Allocator.Error!void {
+        if (refs.len == 0) return;
+        const v = try self.getOrCreateInstVal(inst);
+        v.res = refs;
+        if (is_ptr) {
+            v.ptr = .{ .heap = .{ .refs = refs, .path = .{} } };
+            v.is_heap_ptr = true;
+        }
     }
 
     fn getInstPtr(self: *const Checker, ref: Air.Inst.Ref) ?PtrOrigin {
-        const inst = ref.toIndex() orelse return null;
-        return self.inst_ptr.get(inst);
+        return self.getInstVal(ref).ptr;
     }
 
     fn isHeapPtr(self: *const Checker, ref: Air.Inst.Ref) bool {
-        const inst = ref.toIndex() orelse return false;
-        return self.inst_is_heap_ptr.get(inst) orelse false;
+        return self.getInstVal(ref).is_heap_ptr;
     }
 
     fn isArenaAllocRef(self: *const Checker, ref: Air.Inst.Ref) bool {
-        const inst = ref.toIndex() orelse return false;
-        return self.inst_is_arena_alloc.get(inst) orelse false;
+        return self.getInstVal(ref).is_arena_alloc == true;
+    }
+
+    fn inheritedMetadata(self: *const Checker, src_ref: Air.Inst.Ref) InstVal {
+        var val = self.getInstVal(src_ref);
+        val.agg_elems = &.{};
+        val.guaranteed_non_err = false;
+        return val;
     }
 
     fn propagateMetadata(self: *Checker, dst: Air.Inst.Index, src_ref: Air.Inst.Ref) Allocator.Error!void {
-        try self.setInstRes(dst, self.getInstRes(src_ref));
-        if (self.getInstPtr(src_ref)) |p| try self.inst_ptr.put(self.arena, dst, p);
-        if (self.isHeapPtr(src_ref)) try self.inst_is_heap_ptr.put(self.arena, dst, true);
-        if (self.isArenaAllocRef(src_ref)) try self.inst_is_arena_alloc.put(self.arena, dst, true);
-        if (src_ref.toIndex()) |src_inst| {
-            if (self.inst_loaded_bindings.get(src_inst)) |lb| {
-                try self.inst_loaded_bindings.put(self.arena, dst, lb);
-            }
-        }
+        try self.setInstVal(dst, self.inheritedMetadata(src_ref));
     }
 
     fn effectiveState(state: *const AnalysisState, rr: ResRef) ResEntry {
@@ -1553,82 +1594,78 @@ const Checker = struct {
     // Block join & loop fixed-point machinery
     // -----------------------------------------------------------------------
 
+    fn initBlockJoin(self: *Checker, inst: Air.Inst.Index) Allocator.Error!void {
+        try self.block_joins.put(self.arena, inst, .{});
+    }
+
+    fn finishBlockJoin(self: *Checker, inst: Air.Inst.Index, state: *AnalysisState) Allocator.Error!bool {
+        const join = self.block_joins.fetchRemove(inst).?.value;
+        const join_state = join.state orelse return false;
+        state.* = join_state;
+        try self.setInstVal(inst, join.res);
+        return true;
+    }
+
+    fn collectUntransferredAlive(
+        self: *Checker,
+        state: *const AnalysisState,
+        refs: []const ResRef,
+    ) Allocator.Error![]const ResId {
+        var list: std.ArrayList(ResId) = .empty;
+        for (state.res, 0..) |entry, raw_rid| {
+            if (!entry.state.alive) continue;
+            const rid: ResId = @intCast(raw_rid);
+            var in_res = false;
+            for (refs) |rr| {
+                if (rr.res_id == rid and !rr.is_borrowed_view) {
+                    in_res = true;
+                    break;
+                }
+            }
+            if (!in_res) try list.append(self.arena, rid);
+        }
+        return list.items;
+    }
+
     fn mergeBlockJoin(
         self: *Checker,
         block_inst: Air.Inst.Index,
         state: *const AnalysisState,
         result_ref: Air.Inst.Ref,
     ) Allocator.Error!void {
-        const slot = self.block_joins.getPtr(block_inst) orelse return;
-        const res_refs = self.getInstRes(result_ref);
-        const res_ptr = self.getInstPtr(result_ref);
-        const res_heap = self.isHeapPtr(result_ref);
+        const join = self.block_joins.getPtr(block_inst) orelse return;
+        const src = self.getInstVal(result_ref);
         const res_arena: ?bool = if (isMemAllocatorType(unwrapOptAndErr(self.air.typeOf(result_ref, &self.zcu.intern_pool), self.zcu), self.zcu))
-            self.isArenaAllocRef(result_ref)
+            src.is_arena_alloc == true
         else
             null;
         const res_non_err = self.isGuaranteedNonErrRef(result_ref);
 
-        var cur_untransferred: std.ArrayList(ResId) = .empty;
-        for (state.res, 0..) |entry, raw_rid| {
-            if (!entry.state.alive) continue;
-            const rid: ResId = @intCast(raw_rid);
-            var in_res = false;
-            for (res_refs) |rr| {
-                if (rr.res_id == rid and !rr.is_borrowed_view) {
-                    in_res = true;
-                    break;
-                }
-            }
-            if (!in_res) try cur_untransferred.append(self.arena, rid);
-        }
-
-        if (slot.*) |*existing| {
-            var prev_untransferred: std.ArrayList(ResId) = .empty;
-            const prev_refs = self.block_res_refs.get(block_inst) orelse &.{};
-            for (existing.res, 0..) |entry, raw_rid| {
-                if (!entry.state.alive) continue;
-                const rid: ResId = @intCast(raw_rid);
-                var in_prev = false;
-                for (prev_refs) |rr| {
-                    if (rr.res_id == rid and !rr.is_borrowed_view) {
-                        in_prev = true;
-                        break;
-                    }
-                }
-                if (!in_prev) try prev_untransferred.append(self.arena, rid);
-            }
-
+        if (join.state) |*existing| {
+            const cur_untransferred = try self.collectUntransferredAlive(state, src.res);
+            const prev_untransferred = try self.collectUntransferredAlive(existing, join.res.res);
             _ = try self.joinStateInto(existing, state);
-            if (self.block_res_refs.getPtr(block_inst)) |rr_ptr| {
-                rr_ptr.* = try self.mergeBranchResRefs(
-                    rr_ptr.*,
-                    prev_untransferred.items,
-                    res_refs,
-                    cur_untransferred.items,
-                );
+            join.res.res = try self.mergeBranchResRefs(
+                join.res.res,
+                prev_untransferred,
+                src.res,
+                cur_untransferred,
+            );
+            join.res.ptr = try self.joinPtrOrigin(join.res.ptr, src.ptr);
+            join.res.is_heap_ptr = join.res.is_heap_ptr or src.is_heap_ptr;
+            if (res_arena) |ra| {
+                join.res.is_arena_alloc = if (join.res.is_arena_alloc) |prev| (prev and ra) else ra;
             }
-            if (self.block_res_ptr.getPtr(block_inst)) |rp_ptr| {
-                rp_ptr.* = try self.joinPtrOrigin(rp_ptr.*, res_ptr);
-            }
-            if (self.block_res_heap_ptr.getPtr(block_inst)) |rh_ptr| {
-                rh_ptr.* = rh_ptr.* or res_heap;
-            }
-            if (self.block_res_arena.getPtr(block_inst)) |ra_ptr| {
-                if (res_arena) |ra| {
-                    ra_ptr.* = if (ra_ptr.*) |prev| (prev and ra) else ra;
-                }
-            }
-            if (self.block_res_guaranteed_non_err.getPtr(block_inst)) |gne_ptr| {
-                gne_ptr.* = gne_ptr.* and res_non_err;
-            }
+            join.res.guaranteed_non_err = join.res.guaranteed_non_err and res_non_err;
         } else {
-            slot.* = try self.cloneState(state);
-            try self.block_res_refs.put(self.arena, block_inst, res_refs);
-            try self.block_res_ptr.put(self.arena, block_inst, res_ptr);
-            try self.block_res_heap_ptr.put(self.arena, block_inst, res_heap);
-            try self.block_res_arena.put(self.arena, block_inst, res_arena);
-            try self.block_res_guaranteed_non_err.put(self.arena, block_inst, res_non_err);
+            join.state = try self.cloneState(state);
+            join.res = .{
+                .res = src.res,
+                .ptr = src.ptr,
+                .is_heap_ptr = src.is_heap_ptr,
+                .is_arena_alloc = res_arena,
+                .guaranteed_non_err = res_non_err,
+            };
         }
     }
 
@@ -1642,11 +1679,11 @@ const Checker = struct {
         }
         const inst = ref.toIndex() orelse return false;
         const tag = self.air.instructions.items(.tag)[@backingInt(inst)];
-        if (tag == .wrap_errunion_payload) return true;
-        if (tag == .block) {
-            return self.block_res_guaranteed_non_err.get(inst) orelse false;
-        }
-        return false;
+        return switch (tag) {
+            .wrap_errunion_payload => true,
+            .block, .dbg_inline_block, .select, .error_cast => self.getInstVal(ref).guaranteed_non_err,
+            else => false,
+        };
     }
 
     fn mergeLoopRepeat(self: *Checker, loop_inst: Air.Inst.Index, state: *const AnalysisState) Allocator.Error!void {
@@ -1660,27 +1697,18 @@ const Checker = struct {
 
     const SavedBlockJoin = struct {
         inst: Air.Inst.Index,
-        state: ?AnalysisState,
-        res_refs: []const ResRef,
-        res_ptr: ?PtrOrigin,
-        res_heap: bool,
-        res_arena: ?bool,
-        res_non_err: bool,
+        join: BlockJoin,
     };
 
     fn saveBlockJoins(self: *Checker) Allocator.Error![]SavedBlockJoin {
         var list: std.ArrayList(SavedBlockJoin) = .empty;
         var it = self.block_joins.iterator();
         while (it.next()) |entry| {
-            const inst = entry.key_ptr.*;
+            var join = entry.value_ptr.*;
+            if (join.state) |*sv| join.state = try self.cloneState(sv);
             try list.append(self.arena, .{
-                .inst = inst,
-                .state = if (entry.value_ptr.*) |*sv| try self.cloneState(sv) else null,
-                .res_refs = self.block_res_refs.get(inst) orelse &.{},
-                .res_ptr = self.block_res_ptr.get(inst) orelse null,
-                .res_heap = self.block_res_heap_ptr.get(inst) orelse false,
-                .res_arena = self.block_res_arena.get(inst) orelse null,
-                .res_non_err = self.block_res_guaranteed_non_err.get(inst) orelse false,
+                .inst = entry.key_ptr.*,
+                .join = join,
             });
         }
         return list.items;
@@ -1688,16 +1716,11 @@ const Checker = struct {
 
     fn restoreBlockJoins(self: *Checker, saved: []const SavedBlockJoin, clone_values: bool) Allocator.Error!void {
         for (saved) |sj| {
-            const val: ?AnalysisState = if (sj.state) |*sv|
-                (if (clone_values) try self.cloneState(sv) else sv.*)
-            else
-                null;
-            self.block_joins.putAssumeCapacity(sj.inst, val);
-            try self.block_res_refs.put(self.arena, sj.inst, sj.res_refs);
-            try self.block_res_ptr.put(self.arena, sj.inst, sj.res_ptr);
-            try self.block_res_heap_ptr.put(self.arena, sj.inst, sj.res_heap);
-            try self.block_res_arena.put(self.arena, sj.inst, sj.res_arena);
-            try self.block_res_guaranteed_non_err.put(self.arena, sj.inst, sj.res_non_err);
+            var join = sj.join;
+            if (clone_values) {
+                if (join.state) |*sv| join.state = try self.cloneState(sv);
+            }
+            self.block_joins.putAssumeCapacity(sj.inst, join);
         }
     }
 
@@ -1881,11 +1904,11 @@ const Checker = struct {
                 .arg => {
                     const ty = air.typeOfIndex(inst, ip);
                     if (ty.zigTypeTag(self.zcu) == .pointer) {
-                        try self.inst_ptr.put(self.arena, inst, .arg_or_global);
+                        (try self.getOrCreateInstVal(inst)).ptr = .arg_or_global;
                     }
                 },
                 .runtime_nav_ptr => {
-                    try self.inst_ptr.put(self.arena, inst, .arg_or_global);
+                    (try self.getOrCreateInstVal(inst)).ptr = .arg_or_global;
                 },
 
                 .alloc, .ret_ptr => {
@@ -1918,14 +1941,14 @@ const Checker = struct {
                     state.slots[aidx] = &.{};
                     state.slot_arena_paths[aidx] = &.{};
                     state.slot_ptrs[aidx] = null;
-                    try self.inst_ptr.put(self.arena, inst, .{
+                    (try self.getOrCreateInstVal(inst)).ptr = .{
                         .slot = .{
                             .alloc_idx = aidx,
                             .path = .{},
                             .is_container_field = false,
                             .is_slice_meta = false,
                         },
-                    });
+                    };
                 },
 
                 // Pointer & value derivations
@@ -1935,9 +1958,13 @@ const Checker = struct {
                 .array_to_slice,
                 .wrap_optional,
                 .wrap_errunion_payload,
-                .error_cast,
                 => {
                     try self.propagateMetadata(inst, data.ty_op.operand);
+                },
+                .error_cast => {
+                    var val = self.inheritedMetadata(data.ty_op.operand);
+                    val.guaranteed_non_err = self.isGuaranteedNonErrRef(data.ty_op.operand);
+                    try self.setInstVal(inst, val);
                 },
                 .optional_payload,
                 .unwrap_errunion_payload,
@@ -1956,14 +1983,15 @@ const Checker = struct {
                     try self.propagateMetadata(inst, data.ty_op.operand);
                 },
                 .ptr_slice_ptr_ptr, .ptr_slice_len_ptr => {
-                    try self.propagateMetadata(inst, data.ty_op.operand);
-                    if (self.getInstPtr(data.ty_op.operand)) |po| {
+                    var val = self.inheritedMetadata(data.ty_op.operand);
+                    if (val.ptr) |po| {
                         if (po == .slot) {
                             var sp = po.slot;
                             sp.is_slice_meta = true;
-                            try self.inst_ptr.put(self.arena, inst, .{ .slot = sp });
+                            val.ptr = .{ .slot = sp };
                         }
                     }
+                    try self.setInstVal(inst, val);
                 },
                 .struct_field_ptr_index_0,
                 .struct_field_ptr_index_1,
@@ -1986,10 +2014,9 @@ const Checker = struct {
                 .ptr_add, .ptr_sub, .slice, .ptr_elem_ptr, .slice_elem_ptr => {
                     const bin = air.extraData(Air.Bin, data.ty_pl.payload).data;
                     try self.checkRefUse(state, bin.lhs, report_errors);
-                    try self.propagateMetadata(inst, bin.lhs);
-                    if (self.getInstRes(bin.lhs).len > 0) {
-                        try self.inst_is_heap_ptr.put(self.arena, inst, true);
-                    }
+                    var val = self.inheritedMetadata(bin.lhs);
+                    if (val.res.len > 0) val.is_heap_ptr = true;
+                    try self.setInstVal(inst, val);
                     if (tag == .ptr_elem_ptr) {
                         const base_ty = air.typeOf(bin.lhs, ip);
                         if (base_ty.zigTypeTag(self.zcu) == .pointer and
@@ -2015,114 +2042,97 @@ const Checker = struct {
                 },
                 .select => {
                     const bin = air.extraData(Air.Bin, data.pl_op.payload).data;
+                    const lhs = self.getInstVal(bin.lhs);
+                    const rhs = self.getInstVal(bin.rhs);
                     var alive_rids: std.ArrayList(ResId) = .empty;
                     for (state.res, 0..) |entry, raw_rid| {
                         if (entry.state.alive) try alive_rids.append(self.arena, @intCast(raw_rid));
                     }
-                    const merged = try self.mergeBranchResRefs(
-                        self.getInstRes(bin.lhs),
-                        alive_rids.items,
-                        self.getInstRes(bin.rhs),
-                        alive_rids.items,
-                    );
-                    try self.setInstRes(inst, merged);
-                    if (try self.joinPtrOrigin(self.getInstPtr(bin.lhs), self.getInstPtr(bin.rhs))) |po| {
-                        try self.inst_ptr.put(self.arena, inst, po);
-                    }
-                    if (self.isHeapPtr(bin.lhs) or self.isHeapPtr(bin.rhs)) {
-                        try self.inst_is_heap_ptr.put(self.arena, inst, true);
-                    }
-                    if (self.isArenaAllocRef(bin.lhs) and self.isArenaAllocRef(bin.rhs)) {
-                        try self.inst_is_arena_alloc.put(self.arena, inst, true);
-                    }
+                    try self.setInstVal(inst, .{
+                        .res = try self.mergeBranchResRefs(lhs.res, alive_rids.items, rhs.res, alive_rids.items),
+                        .ptr = try self.joinPtrOrigin(lhs.ptr, rhs.ptr),
+                        .is_heap_ptr = lhs.is_heap_ptr or rhs.is_heap_ptr,
+                        .is_arena_alloc = if (lhs.is_arena_alloc == true and rhs.is_arena_alloc == true) true else null,
+                        .guaranteed_non_err = self.isGuaranteedNonErrRef(bin.lhs) and self.isGuaranteedNonErrRef(bin.rhs),
+                    });
                 },
                 .aggregate_init => {
                     const agg_ty = data.ty_pl.ty;
                     const len = @as(usize, @intCast(agg_ty.arrayLen(self.zcu)));
                     const elems: []const Air.Inst.Ref = @ptrCast(air.extra.items[data.ty_pl.payload..][0..len]);
-                    try self.inst_agg_elems.put(self.arena, inst, elems);
                     var acc: []const ResRef = &.{};
                     for (elems) |elem| {
                         acc = try self.mergeResRefSlices(acc, self.getInstRes(elem));
                     }
-                    try self.setInstRes(inst, acc);
+                    try self.setInstVal(inst, .{
+                        .res = acc,
+                        .agg_elems = elems,
+                    });
                 },
                 .union_init => {
                     const ui = air.extraData(Air.UnionInit, data.ty_pl.payload).data;
                     const single = try self.arena.alloc(Air.Inst.Ref, 1);
                     single[0] = ui.init;
-                    try self.inst_agg_elems.put(self.arena, inst, single);
-                    try self.setInstRes(inst, self.getInstRes(ui.init));
+                    try self.setInstVal(inst, .{
+                        .res = self.getInstRes(ui.init),
+                        .agg_elems = single,
+                    });
                 },
                 .splat => {
                     try self.setInstRes(inst, self.getInstRes(data.ty_op.operand));
                 },
                 .array_elem_val => {
                     const lhs = data.bin_op.lhs;
-                    if (lhs.toIndex()) |agg_inst| {
-                        if (self.inst_agg_elems.get(agg_inst)) |elems| {
-                            if (data.bin_op.rhs.toInterned()) |idx_ip| {
-                                if (!ip.isUndef(idx_ip)) {
-                                    const iv = Value.fromInterned(idx_ip).toUnsignedInt(self.zcu);
-                                    if (iv < elems.len) {
-                                        try self.propagateMetadata(inst, elems[@intCast(iv)]);
-                                        continue;
-                                    }
+                    const lhs_val = self.getInstVal(lhs);
+                    if (lhs_val.agg_elems.len > 0) {
+                        if (data.bin_op.rhs.toInterned()) |idx_ip| {
+                            if (!ip.isUndef(idx_ip)) {
+                                const iv = Value.fromInterned(idx_ip).toUnsignedInt(self.zcu);
+                                if (iv < lhs_val.agg_elems.len) {
+                                    try self.propagateMetadata(inst, lhs_val.agg_elems[@intCast(iv)]);
+                                    continue;
                                 }
                             }
                         }
                     }
-                    const lhs_refs = self.getInstRes(lhs);
-                    try self.setInstRes(inst, lhs_refs);
-                    if (lhs_refs.len > 0 and isTypedPtrOrSlice(air.typeOfIndex(inst, ip), self.zcu)) {
-                        try self.inst_ptr.put(self.arena, inst, .{ .heap = .{ .refs = lhs_refs, .path = .{} } });
-                        try self.inst_is_heap_ptr.put(self.arena, inst, true);
-                    }
+                    try self.setInstHeapVal(inst, lhs_val.res, isTypedPtrOrSlice(air.typeOfIndex(inst, ip), self.zcu));
                 },
                 .agg_field_val => {
                     const sf = air.extraData(Air.StructField, data.ty_pl.payload).data;
-                    if (sf.struct_operand.toIndex()) |agg_inst| {
-                        if (self.inst_agg_elems.get(agg_inst)) |elems| {
-                            if (sf.field_index < elems.len) {
-                                try self.propagateMetadata(inst, elems[sf.field_index]);
-                                continue;
-                            }
-                        }
-                        if (self.inst_loaded_bindings.get(agg_inst)) |lbs| {
-                            var matched_refs: std.ArrayList(ResRef) = .empty;
-                            var sub_bindings: std.ArrayList(SlotBinding) = .empty;
-                            for (lbs) |lb| {
-                                if (lb.path.len > 0 and lb.path.indices[0] == sf.field_index) {
-                                    const stripped = lb.path.stripPrefix(1);
-                                    try matched_refs.append(self.arena, .{
-                                        .res_id = lb.res_id,
-                                        .is_borrowed_view = lb.is_borrowed_view,
-                                        .is_conditional = lb.is_conditional,
-                                    });
-                                    if (stripped.len > 0) {
-                                        var sb_copy = lb;
-                                        sb_copy.path = stripped;
-                                        try sub_bindings.append(self.arena, sb_copy);
-                                    }
+                    const agg_val = self.getInstVal(sf.struct_operand);
+                    if (agg_val.agg_elems.len > 0 and sf.field_index < agg_val.agg_elems.len) {
+                        try self.propagateMetadata(inst, agg_val.agg_elems[sf.field_index]);
+                        continue;
+                    }
+                    if (agg_val.loaded_bindings.len > 0) {
+                        var matched_refs: std.ArrayList(ResRef) = .empty;
+                        var sub_bindings: std.ArrayList(SlotBinding) = .empty;
+                        for (agg_val.loaded_bindings) |lb| {
+                            if (lb.path.len > 0 and lb.path.indices[0] == sf.field_index) {
+                                const stripped = lb.path.stripPrefix(1);
+                                try matched_refs.append(self.arena, .{
+                                    .res_id = lb.res_id,
+                                    .is_borrowed_view = lb.is_borrowed_view,
+                                    .is_conditional = lb.is_conditional,
+                                });
+                                if (stripped.len > 0) {
+                                    var sb_copy = lb;
+                                    sb_copy.path = stripped;
+                                    try sub_bindings.append(self.arena, sb_copy);
                                 }
                             }
-                            if (sub_bindings.items.len > 0) {
-                                try self.inst_loaded_bindings.put(self.arena, inst, sub_bindings.items);
-                            }
-                            try self.setInstRes(inst, matched_refs.items);
-                            if (matched_refs.items.len > 0 and isTypedPtrOrSlice(air.typeOfIndex(inst, ip), self.zcu)) {
-                                try self.inst_ptr.put(self.arena, inst, .{ .heap = .{ .refs = matched_refs.items, .path = .{} } });
-                                try self.inst_is_heap_ptr.put(self.arena, inst, true);
-                            }
-                            continue;
                         }
+                        const refs = matched_refs.items;
+                        const is_ptr = refs.len > 0 and isTypedPtrOrSlice(air.typeOfIndex(inst, ip), self.zcu);
+                        try self.setInstVal(inst, .{
+                            .res = refs,
+                            .ptr = if (is_ptr) .{ .heap = .{ .refs = refs, .path = .{} } } else null,
+                            .is_heap_ptr = is_ptr,
+                            .loaded_bindings = sub_bindings.items,
+                        });
+                        continue;
                     }
-                    const op_refs = self.getInstRes(sf.struct_operand);
-                    try self.setInstRes(inst, op_refs);
-                    if (op_refs.len > 0 and isTypedPtrOrSlice(air.typeOfIndex(inst, ip), self.zcu)) {
-                        try self.inst_ptr.put(self.arena, inst, .{ .heap = .{ .refs = op_refs, .path = .{} } });
-                        try self.inst_is_heap_ptr.put(self.arena, inst, true);
-                    }
+                    try self.setInstHeapVal(inst, agg_val.res, isTypedPtrOrSlice(air.typeOfIndex(inst, ip), self.zcu));
                 },
 
                 // Memory writes
@@ -2188,28 +2198,9 @@ const Checker = struct {
                 // Control flow
                 .block => {
                     const blk = air.unwrapBlock(inst);
-                    try self.block_joins.put(self.arena, inst, null);
-                    try self.block_res_refs.put(self.arena, inst, &.{});
-                    try self.block_res_ptr.put(self.arena, inst, null);
-                    try self.block_res_heap_ptr.put(self.arena, inst, false);
-                    try self.block_res_arena.put(self.arena, inst, null);
-                    try self.block_res_guaranteed_non_err.put(self.arena, inst, false);
-
+                    try self.initBlockJoin(inst);
                     _ = try self.analyzeBody(blk.body, state, report_errors);
-
-                    const res_refs = self.block_res_refs.fetchRemove(inst).?.value;
-                    const res_ptr = self.block_res_ptr.fetchRemove(inst).?.value;
-                    const res_heap = self.block_res_heap_ptr.fetchRemove(inst).?.value;
-                    const res_arena = self.block_res_arena.fetchRemove(inst).?.value;
-                    _ = self.block_res_guaranteed_non_err.fetchRemove(inst);
-                    const join_opt = self.block_joins.fetchRemove(inst).?.value;
-                    if (join_opt) |join_state| {
-                        state.* = join_state;
-                        try self.setInstRes(inst, res_refs);
-                        if (res_ptr) |rp| try self.inst_ptr.put(self.arena, inst, rp);
-                        if (res_heap) try self.inst_is_heap_ptr.put(self.arena, inst, true);
-                        if (res_arena == true) try self.inst_is_arena_alloc.put(self.arena, inst, true);
-                    } else {
+                    if (!try self.finishBlockJoin(inst, state)) {
                         return .terminated;
                     }
                 },
@@ -2234,28 +2225,9 @@ const Checker = struct {
                         self.zest_call_loc = saved_zest_loc;
                     }
 
-                    try self.block_joins.put(self.arena, inst, null);
-                    try self.block_res_refs.put(self.arena, inst, &.{});
-                    try self.block_res_ptr.put(self.arena, inst, null);
-                    try self.block_res_heap_ptr.put(self.arena, inst, false);
-                    try self.block_res_arena.put(self.arena, inst, null);
-                    try self.block_res_guaranteed_non_err.put(self.arena, inst, false);
-
+                    try self.initBlockJoin(inst);
                     const exit = try self.analyzeBody(dbg_blk.body, state, report_errors);
-
-                    const res_refs = self.block_res_refs.fetchRemove(inst).?.value;
-                    const res_ptr = self.block_res_ptr.fetchRemove(inst).?.value;
-                    const res_heap = self.block_res_heap_ptr.fetchRemove(inst).?.value;
-                    const res_arena = self.block_res_arena.fetchRemove(inst).?.value;
-                    _ = self.block_res_guaranteed_non_err.fetchRemove(inst);
-                    const join_opt = self.block_joins.fetchRemove(inst).?.value;
-                    if (join_opt) |join_state| {
-                        state.* = join_state;
-                        try self.setInstRes(inst, res_refs);
-                        if (res_ptr) |rp| try self.inst_ptr.put(self.arena, inst, rp);
-                        if (res_heap) try self.inst_is_heap_ptr.put(self.arena, inst, true);
-                        if (res_arena == true) try self.inst_is_arena_alloc.put(self.arena, inst, true);
-                    } else if (exit == .terminated) {
+                    if (!(try self.finishBlockJoin(inst, state)) and exit == .terminated) {
                         return .terminated;
                     }
                 },
@@ -2415,37 +2387,25 @@ const Checker = struct {
         base_ref: Air.Inst.Ref,
         field_idx: u32,
     ) Allocator.Error!void {
-        if (self.isHeapPtr(base_ref)) {
-            if (self.getInstPtr(base_ref)) |po| {
-                if (po == .heap) {
-                    const hp = po.heap;
-                    try self.inst_ptr.put(self.arena, inst, .{ .heap = .{
-                        .refs = hp.refs,
-                        .path = hp.path.push(field_idx),
-                    } });
-                    try self.inst_is_heap_ptr.put(self.arena, inst, true);
-                    try self.setInstRes(inst, hp.refs);
-                    return;
-                }
-            }
-            const refs = self.getInstRes(base_ref);
-            try self.inst_ptr.put(self.arena, inst, .{ .heap = .{
-                .refs = refs,
-                .path = (FieldPath{}).push(field_idx),
-            } });
-            try self.inst_is_heap_ptr.put(self.arena, inst, true);
-            try self.setInstRes(inst, refs);
+        const base = self.getInstVal(base_ref);
+        if (base.is_heap_ptr) {
+            const refs, const path = if (base.ptr) |po| switch (po) {
+                .heap => |hp| .{ hp.refs, hp.path.push(field_idx) },
+                else => .{ base.res, (FieldPath{}).push(field_idx) },
+            } else .{ base.res, (FieldPath{}).push(field_idx) };
+            const v = try self.getOrCreateInstVal(inst);
+            v.ptr = .{ .heap = .{ .refs = refs, .path = path } };
+            v.is_heap_ptr = true;
+            v.res = refs;
             return;
         }
-        if (self.getInstPtr(base_ref)) |po| {
+        if (base.ptr) |po| {
             switch (po) {
                 .heap => |hp| {
-                    try self.inst_ptr.put(self.arena, inst, .{ .heap = .{
-                        .refs = hp.refs,
-                        .path = hp.path.push(field_idx),
-                    } });
-                    try self.inst_is_heap_ptr.put(self.arena, inst, true);
-                    try self.setInstRes(inst, hp.refs);
+                    const v = try self.getOrCreateInstVal(inst);
+                    v.ptr = .{ .heap = .{ .refs = hp.refs, .path = hp.path.push(field_idx) } };
+                    v.is_heap_ptr = true;
+                    v.res = hp.refs;
                 },
                 .slot => |sp| {
                     const next_path = if (sp.is_container_field or
@@ -2454,21 +2414,21 @@ const Checker = struct {
                     else
                         sp.path.push(field_idx);
                     const is_container = sp.is_container_field or self.isInsideContainer(sp.alloc_idx, next_path);
-                    try self.inst_ptr.put(self.arena, inst, .{
+                    (try self.getOrCreateInstVal(inst)).ptr = .{
                         .slot = .{
                             .alloc_idx = sp.alloc_idx,
                             .path = next_path,
                             .is_container_field = is_container,
                             .is_slice_meta = sp.is_slice_meta,
                         },
-                    });
+                    };
                 },
                 .arg_or_global => {
-                    try self.inst_ptr.put(self.arena, inst, .arg_or_global);
+                    (try self.getOrCreateInstVal(inst)).ptr = .arg_or_global;
                 },
             }
         } else if (self.isGlobalPtrRef(base_ref)) {
-            try self.inst_ptr.put(self.arena, inst, .arg_or_global);
+            (try self.getOrCreateInstVal(inst)).ptr = .arg_or_global;
         }
     }
 
@@ -2489,96 +2449,97 @@ const Checker = struct {
         if (depth >= 8) return;
         const ip = &self.zcu.intern_pool;
 
+        const rhs_val = self.getInstVal(rhs);
         if (aidx_opt) |aidx| {
-            if (self.isArenaAllocRef(rhs)) {
+            if (rhs_val.is_arena_alloc == true) {
                 try self.markSlotArenaPath(state, aidx, path);
             } else if (isMemAllocatorType(self.air.typeOf(rhs, ip), self.zcu)) {
                 try self.clearSlotArenaPath(state, aidx, path);
             }
         }
 
-        if (rhs.toIndex()) |rhs_inst| {
-            if (self.inst_agg_elems.get(rhs_inst)) |elems| {
-                if (clear_first) {
-                    var all_refs: std.ArrayList(ResRef) = .empty;
-                    for (self.getInstRes(rhs)) |rr| {
-                        try all_refs.append(self.arena, rr);
-                    }
-                    try self.setBindingsAtPath(
-                        state,
-                        bindings_ptr,
-                        from_slot,
-                        var_name,
-                        allow_overwrite_leak,
-                        path,
-                        all_refs.items,
-                        true,
-                        report_errors,
-                    );
-                    // Remove temporary whole-path entries so individual field paths are stored cleanly.
-                    var kept: std.ArrayList(SlotBinding) = .empty;
-                    for (bindings_ptr.*) |sb| {
-                        if (!path.overlap(sb.path)) try kept.append(self.arena, sb);
-                    }
-                    bindings_ptr.* = kept.items;
+        if (rhs_val.agg_elems.len > 0) {
+            const elems = rhs_val.agg_elems;
+            if (clear_first) {
+                var all_refs: std.ArrayList(ResRef) = .empty;
+                for (rhs_val.res) |rr| {
+                    try all_refs.append(self.arena, rr);
                 }
-                for (elems, 0..) |el, fi| {
-                    try self.bindAggregateIntoPath(
-                        state,
-                        bindings_ptr,
-                        from_slot,
-                        var_name,
-                        false,
-                        aidx_opt,
-                        path.push(@intCast(fi)),
-                        el,
-                        false,
-                        depth + 1,
-                        report_errors,
-                    );
+                try self.setBindingsAtPath(
+                    state,
+                    bindings_ptr,
+                    from_slot,
+                    var_name,
+                    allow_overwrite_leak,
+                    path,
+                    all_refs.items,
+                    true,
+                    report_errors,
+                );
+                // Remove temporary whole-path entries so individual field paths are stored cleanly.
+                var kept: std.ArrayList(SlotBinding) = .empty;
+                for (bindings_ptr.*) |sb| {
+                    if (!path.overlap(sb.path)) try kept.append(self.arena, sb);
                 }
-                return;
+                bindings_ptr.* = kept.items;
             }
-            if (self.inst_loaded_bindings.get(rhs_inst)) |lbs| {
-                if (clear_first) {
-                    var all_refs: std.ArrayList(ResRef) = .empty;
-                    for (lbs) |lb| try all_refs.append(self.arena, .{
-                        .res_id = lb.res_id,
-                        .is_borrowed_view = lb.is_borrowed_view,
-                        .is_conditional = lb.is_conditional,
-                    });
-                    try self.setBindingsAtPath(
-                        state,
-                        bindings_ptr,
-                        from_slot,
-                        var_name,
-                        allow_overwrite_leak,
-                        path,
-                        all_refs.items,
-                        true,
-                        report_errors,
-                    );
-                    var kept: std.ArrayList(SlotBinding) = .empty;
-                    for (bindings_ptr.*) |sb| {
-                        if (!path.overlap(sb.path)) try kept.append(self.arena, sb);
-                    }
-                    bindings_ptr.* = kept.items;
-                }
-                for (lbs) |lb| {
-                    var target_path = path;
-                    for (0..lb.path.len) |i| target_path = target_path.push(lb.path.indices[i]);
-                    const single = [1]ResRef{.{
-                        .res_id = lb.res_id,
-                        .is_borrowed_view = lb.is_borrowed_view,
-                        .is_conditional = lb.is_conditional,
-                    }};
-                    try self.setBindingsAtPath(state, bindings_ptr, from_slot, var_name, false, target_path, &single, false, false);
-                }
-                return;
+            for (elems, 0..) |el, fi| {
+                try self.bindAggregateIntoPath(
+                    state,
+                    bindings_ptr,
+                    from_slot,
+                    var_name,
+                    false,
+                    aidx_opt,
+                    path.push(@intCast(fi)),
+                    el,
+                    false,
+                    depth + 1,
+                    report_errors,
+                );
             }
+            return;
+        }
+        if (rhs_val.loaded_bindings.len > 0) {
+            const lbs = rhs_val.loaded_bindings;
+            if (clear_first) {
+                var all_refs: std.ArrayList(ResRef) = .empty;
+                for (lbs) |lb| try all_refs.append(self.arena, .{
+                    .res_id = lb.res_id,
+                    .is_borrowed_view = lb.is_borrowed_view,
+                    .is_conditional = lb.is_conditional,
+                });
+                try self.setBindingsAtPath(
+                    state,
+                    bindings_ptr,
+                    from_slot,
+                    var_name,
+                    allow_overwrite_leak,
+                    path,
+                    all_refs.items,
+                    true,
+                    report_errors,
+                );
+                var kept: std.ArrayList(SlotBinding) = .empty;
+                for (bindings_ptr.*) |sb| {
+                    if (!path.overlap(sb.path)) try kept.append(self.arena, sb);
+                }
+                bindings_ptr.* = kept.items;
+            }
+            for (lbs) |lb| {
+                var target_path = path;
+                for (0..lb.path.len) |i| target_path = target_path.push(lb.path.indices[i]);
+                const single = [1]ResRef{.{
+                    .res_id = lb.res_id,
+                    .is_borrowed_view = lb.is_borrowed_view,
+                    .is_conditional = lb.is_conditional,
+                }};
+                try self.setBindingsAtPath(state, bindings_ptr, from_slot, var_name, false, target_path, &single, false, false);
+            }
+            return;
         }
 
-        const rhs_refs = self.getInstRes(rhs);
+        const rhs_refs = rhs_val.res;
         if (rhs_refs.len == 0) {
             if (aidx_opt) |aidx| {
                 const container_id: ?ResId = if (path.len == 0)
@@ -2762,8 +2723,9 @@ const Checker = struct {
     ) Zcu.SemaError!void {
         const ip = &self.zcu.intern_pool;
 
-        const src_ptr = self.getInstPtr(ptr) orelse {
-            if (self.isHeapPtr(ptr)) {
+        const ptr_val = self.getInstVal(ptr);
+        const src_ptr = ptr_val.ptr orelse {
+            if (ptr_val.is_heap_ptr) {
                 try self.checkPtrAccess(state, ptr, report_errors);
             }
             return;
@@ -2791,16 +2753,11 @@ const Checker = struct {
                             }
                         }
                     }
-                    if (loaded_refs.items.len > 0) {
-                        try self.setInstRes(inst, loaded_refs.items);
-                        if (has_heap_alloc and isTypedPtrOrSlice(self.air.typeOfIndex(inst, ip), self.zcu)) {
-                            try self.inst_ptr.put(self.arena, inst, .{ .heap = .{
-                                .refs = loaded_refs.items,
-                                .path = .{},
-                            } });
-                            try self.inst_is_heap_ptr.put(self.arena, inst, true);
-                        }
-                    }
+                    try self.setInstHeapVal(
+                        inst,
+                        loaded_refs.items,
+                        has_heap_alloc and isTypedPtrOrSlice(self.air.typeOfIndex(inst, ip), self.zcu),
+                    );
                 }
             },
             .arg_or_global => {},
@@ -2823,22 +2780,15 @@ const Checker = struct {
                                 .epoch_at_load = state.res[sb.res_id].free_epoch,
                             });
                         }
-                        try self.setInstRes(inst, view_refs.items);
-                        if (view_refs.items.len > 0) {
-                            try self.inst_ptr.put(self.arena, inst, .{ .heap = .{
-                                .refs = view_refs.items,
-                                .path = .{},
-                            } });
-                            try self.inst_is_heap_ptr.put(self.arena, inst, true);
-                        }
+                        try self.setInstHeapVal(inst, view_refs.items, true);
                     }
                     return;
                 }
 
-                if (hasSlotArenaPath(state, aidx, sp.path) and
-                    isMemAllocatorType(self.air.typeOfIndex(inst, ip), self.zcu))
-                {
-                    try self.inst_is_arena_alloc.put(self.arena, inst, true);
+                const loaded_ty = self.air.typeOfIndex(inst, ip);
+                var next: InstVal = .{};
+                if (hasSlotArenaPath(state, aidx, sp.path) and isMemAllocatorType(loaded_ty, self.zcu)) {
+                    next.is_arena_alloc = true;
                 }
 
                 var loaded_refs: std.ArrayList(ResRef) = .empty;
@@ -2865,26 +2815,21 @@ const Checker = struct {
                         }
                     }
                 }
-                if (loaded_bindings.items.len > 0) {
-                    try self.inst_loaded_bindings.put(self.arena, inst, loaded_bindings.items);
-                }
+                next.loaded_bindings = loaded_bindings.items;
                 if (loaded_refs.items.len > 0) {
-                    try self.setInstRes(inst, loaded_refs.items);
-                    const loaded_ty = self.air.typeOfIndex(inst, ip);
+                    next.res = loaded_refs.items;
                     if (has_heap_alloc and isTypedPtrOrSlice(loaded_ty, self.zcu)) {
-                        try self.inst_ptr.put(self.arena, inst, .{ .heap = .{
-                            .refs = loaded_refs.items,
-                            .path = .{},
-                        } });
-                        try self.inst_is_heap_ptr.put(self.arena, inst, true);
+                        next.ptr = .{ .heap = .{ .refs = loaded_refs.items, .path = .{} } };
+                        next.is_heap_ptr = true;
                     }
                 } else if (sp.path.len == 0) {
                     if (state.slot_ptrs[aidx]) |saved_ptr| {
-                        if (self.air.typeOfIndex(inst, ip).zigTypeTag(self.zcu) == .pointer) {
-                            try self.inst_ptr.put(self.arena, inst, saved_ptr);
+                        if (loaded_ty.zigTypeTag(self.zcu) == .pointer) {
+                            next.ptr = saved_ptr;
                         }
                     }
                 }
+                try self.setInstVal(inst, next);
             },
         }
     }
@@ -3004,7 +2949,7 @@ const Checker = struct {
                         try self.checkRefUse(state, args[0], report_errors);
                     }
                 }
-                try self.inst_is_arena_alloc.put(self.arena, inst, true);
+                (try self.getOrCreateInstVal(inst)).is_arena_alloc = true;
                 return;
             },
             .arena_reset => {
@@ -3022,11 +2967,7 @@ const Checker = struct {
                 self.resources.items[rid].from_optional_call = payload_ty.zigTypeTag(self.zcu) == .optional;
                 const single = try self.arena.alloc(ResRef, 1);
                 single[0] = .{ .res_id = rid };
-                try self.setInstRes(inst, single);
-                if (isTypedPtrOrSlice(ret_ty, self.zcu)) {
-                    try self.inst_ptr.put(self.arena, inst, .{ .heap = .{ .refs = single, .path = .{} } });
-                    try self.inst_is_heap_ptr.put(self.arena, inst, true);
-                }
+                try self.setInstHeapVal(inst, single, isTypedPtrOrSlice(ret_ty, self.zcu));
                 if (arena_backed) return;
                 try self.checkLoopSiteLeak(state, pair, loc, true, report_errors);
                 try self.registerPendingCall(state, inst, rid, .{
@@ -3049,11 +2990,7 @@ const Checker = struct {
                 const rid = pair.cur;
                 const single = try self.arena.alloc(ResRef, 1);
                 single[0] = .{ .res_id = rid };
-                try self.setInstRes(inst, single);
-                if (isTypedPtrOrSlice(ret_ty, self.zcu)) {
-                    try self.inst_ptr.put(self.arena, inst, .{ .heap = .{ .refs = single, .path = .{} } });
-                    try self.inst_is_heap_ptr.put(self.arena, inst, true);
-                }
+                try self.setInstHeapVal(inst, single, isTypedPtrOrSlice(ret_ty, self.zcu));
                 if (!arena_backed) {
                     var consumed_self = false;
                     for (old_refs.items) |rr| {
@@ -3174,11 +3111,7 @@ const Checker = struct {
                 const rid = pair.cur;
                 const single = try self.arena.alloc(ResRef, 1);
                 single[0] = .{ .res_id = rid };
-                try self.setInstRes(inst, single);
-                if (isTypedPtrOrSlice(ret_ty, self.zcu)) {
-                    try self.inst_ptr.put(self.arena, inst, .{ .heap = .{ .refs = single, .path = .{} } });
-                    try self.inst_is_heap_ptr.put(self.arena, inst, true);
-                }
+                try self.setInstHeapVal(inst, single, isTypedPtrOrSlice(ret_ty, self.zcu));
                 const consumed = if (cid_opt) |cid| blk: {
                     const arr = try self.arena.alloc(ResRef, 1);
                     arr[0] = .{ .res_id = cid };
