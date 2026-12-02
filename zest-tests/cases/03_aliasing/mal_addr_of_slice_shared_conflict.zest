@@ -1,0 +1,30 @@
+// EXPECT-ERROR: zest.alias.mut_shared
+// PASS: 2
+// DESC: Mutating through a const pointer to a MultiArrayList.Slice while holding a shared *const read must fail.
+
+const std = @import("std");
+
+const Item = struct { x: u32, y: u32 };
+
+const Holder = struct {
+    list: std.MultiArrayList(Item) = .empty,
+
+    fn readLen(self: *const Holder) usize {
+        return self.list.len;
+    }
+
+    fn mutAndRead(self: *Holder) usize {
+        const p = &self.list.slice();
+        const n = self.readLen();
+        p.items(.x)[0] = 99;
+        return n + p.items(.x)[0];
+    }
+};
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var h: Holder = .{};
+    defer h.list.deinit(alloc);
+    h.list.append(alloc, .{ .x = 1, .y = 2 }) catch return;
+    std.mem.doNotOptimizeAway(h.mutAndRead());
+}

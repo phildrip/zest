@@ -1,7 +1,7 @@
-// EXPECT-ERROR: zest.alias.mut_mut
+// EXPECT-ERROR: zest.alias.mut_shared
 // PASS: 2
 // REF: neon-review-pass5-p2/finding-4b
-// DESC: Storing list.slice() in an array element arr[0] and mutating list while arr[0].items(.w) is live must conflict.
+// DESC: Storing list.slice() in an array element arr[0] and mutating list while read-only arr[0].items(.w) is live must conflict with mut_shared.
 
 const std = @import("std");
 

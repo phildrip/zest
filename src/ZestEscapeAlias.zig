@@ -225,6 +225,7 @@ const Checker = struct {
     inst_alloc_borrow_src: std.AutoHashMapUnmanaged(Air.Inst.Index, u32) = .empty,
     inst_agg_elems: std.AutoHashMapUnmanaged(Air.Inst.Index, []const Air.Inst.Ref) = .empty,
     dbg_val_named_insts: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
+    readonly_mal_insts: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
 
     // Block/loop join state for flow-sensitive escape & borrow propagation
     block_joins: std.AutoHashMapUnmanaged(Air.Inst.Index, ?AnalysisState) = .empty,
@@ -1364,6 +1365,400 @@ const Checker = struct {
             if (utag != .load and utag != .atomic_load) return false;
             if (!self.isReadOnlySliceVal(u_inst, 0)) return false;
         }
+        return true;
+    }
+
+    const UseWalkState = struct {
+        map: std.AutoHashMapUnmanaged(Air.Inst.Index, bool) = .empty,
+
+        const max_visits: usize = 512;
+
+        const EnterResult = union(enum) {
+            enter,
+            already_done,
+            reject,
+        };
+
+        fn deinit(self: *UseWalkState, allocator: Allocator) void {
+            self.map.deinit(allocator);
+        }
+
+        fn begin(self: *UseWalkState, allocator: Allocator, inst: Air.Inst.Index) EnterResult {
+            if (self.map.get(inst)) |done| {
+                return if (done) .already_done else .reject;
+            }
+            if (self.map.count() >= max_visits) return .reject;
+            self.map.put(allocator, inst, false) catch return .reject;
+            return .enter;
+        }
+
+        fn finish(self: *UseWalkState, inst: Air.Inst.Index) void {
+            self.map.putAssumeCapacity(inst, true);
+        }
+    };
+
+    const SpillWalkKind = enum { slice_val, mal_slice_val };
+
+    fn instUsesAfterDef(self: *const Checker, inst: Air.Inst.Index) ?[]const u32 {
+        const idx = @backingInt(inst);
+        if (idx >= self.use_offsets.len - 1) return null;
+        const start = self.use_offsets[idx];
+        const end = self.use_offsets[idx + 1];
+        const def_pos = self.inst_pos[idx];
+        const positions = self.use_positions[start..end];
+        for (positions) |upos| {
+            if (upos == 0 or upos >= self.pos_to_inst.len or upos <= def_pos) return null;
+        }
+        return positions;
+    }
+
+    fn isMalSliceHeaderField(self: *const Checker, ty: Type, field_idx: u32) bool {
+        const u = unwrapOptAndErr(ty, self.zcu);
+        if (!isMultiArrayListSliceStruct(u, self.zcu)) return false;
+        if (field_idx >= u.structFieldCount(self.zcu)) return false;
+        const fname = (u.structFieldName(field_idx, self.zcu).unwrap() orelse return false).toSlice(&self.zcu.intern_pool);
+        return std.mem.eql(u8, fname, "len") or std.mem.eql(u8, fname, "capacity");
+    }
+
+    fn isPtrScalarLoadOnly(
+        self: *const Checker,
+        ptr_inst: Air.Inst.Index,
+        visited: *UseWalkState,
+        depth: u8,
+    ) bool {
+        if (depth >= 16) return false;
+        switch (visited.begin(self.arena, ptr_inst)) {
+            .already_done => return true,
+            .reject => return false,
+            .enter => {},
+        }
+        const use_positions = self.instUsesAfterDef(ptr_inst) orelse return false;
+        const cur_ref = ptr_inst.toRef();
+        const ip = &self.zcu.intern_pool;
+        const tags = self.air.instructions.items(.tag);
+        const datas = self.air.instructions.items(.data);
+        for (use_positions) |upos| {
+            const u_inst = self.pos_to_inst[upos];
+            const utag = tags[@backingInt(u_inst)];
+            const udata = datas[@backingInt(u_inst)];
+            switch (utag) {
+                .load, .atomic_load => {
+                    if (typeCanContainPtrOrSlice(self.air.typeOfIndex(u_inst, ip), self.zcu)) return false;
+                },
+                .is_null_ptr, .is_non_null_ptr, .is_err_ptr, .is_non_err_ptr => {},
+                .ptr_cast, .bit_cast, .bit_cast_safe, .addrspace_cast => {
+                    if (udata.ty_op.operand != cur_ref) return false;
+                    const ures_ty = self.air.typeOfIndex(u_inst, ip);
+                    if (!isTypedPtrOrSlice(ures_ty, self.zcu) or isMutablePtrOrSlice(ures_ty, self.zcu)) return false;
+                    if (!self.isPtrScalarLoadOnly(u_inst, visited, depth + 1)) return false;
+                },
+                else => return false,
+            }
+        }
+        visited.finish(ptr_inst);
+        return true;
+    }
+
+    fn isConstSpillPtrReadOnly(
+        self: *const Checker,
+        ptr_inst: Air.Inst.Index,
+        spill_ty: Type,
+        kind: SpillWalkKind,
+        visited: *UseWalkState,
+        depth: u8,
+    ) bool {
+        if (depth >= 16) return false;
+        switch (visited.begin(self.arena, ptr_inst)) {
+            .already_done => return true,
+            .reject => return false,
+            .enter => {},
+        }
+        const use_positions = self.instUsesAfterDef(ptr_inst) orelse return false;
+        const ptr_ty = unwrapOptAndErr(self.air.typeOfIndex(ptr_inst, &self.zcu.intern_pool), self.zcu);
+        const ptr_matches_spill = !isPoisonOrNone(ptr_ty) and
+            ptr_ty.zigTypeTag(self.zcu) == .pointer and
+            ptr_ty.childType(self.zcu).toIntern() == spill_ty.toIntern();
+        const cur_ref = ptr_inst.toRef();
+        const tags = self.air.instructions.items(.tag);
+        const datas = self.air.instructions.items(.data);
+        for (use_positions) |upos| {
+            const u_inst = self.pos_to_inst[upos];
+            const utag = tags[@backingInt(u_inst)];
+            const udata = datas[@backingInt(u_inst)];
+            switch (utag) {
+                .load, .atomic_load => {
+                    const ok = switch (kind) {
+                        .slice_val => self.isSliceResultReadOnlyWalk(u_inst, visited, depth + 1),
+                        .mal_slice_val => self.isMultiArrayListSliceResultReadOnlyWalk(u_inst, visited, depth + 1),
+                    };
+                    if (!ok) return false;
+                },
+                .is_null_ptr, .is_non_null_ptr, .is_err_ptr, .is_non_err_ptr => {},
+                .ptr_slice_len_ptr => {
+                    if (kind != .slice_val or udata.ty_op.operand != cur_ref) return false;
+                    if (!self.isPtrScalarLoadOnly(u_inst, visited, depth + 1)) return false;
+                },
+                .struct_field_ptr_index_1, .struct_field_ptr_index_2 => {
+                    if (kind != .mal_slice_val or udata.ty_op.operand != cur_ref) return false;
+                    if (!ptr_matches_spill) return false;
+                    const fidx: u32 = if (utag == .struct_field_ptr_index_1) 1 else 2;
+                    if (!self.isMalSliceHeaderField(spill_ty, fidx)) return false;
+                    if (!self.isPtrScalarLoadOnly(u_inst, visited, depth + 1)) return false;
+                },
+                .struct_field_ptr => {
+                    if (kind != .mal_slice_val) return false;
+                    const sf = self.air.extraData(Air.StructField, udata.ty_pl.payload).data;
+                    if (sf.struct_operand != cur_ref) return false;
+                    if (!ptr_matches_spill) return false;
+                    if (!self.isMalSliceHeaderField(spill_ty, sf.field_index)) return false;
+                    if (!self.isPtrScalarLoadOnly(u_inst, visited, depth + 1)) return false;
+                },
+                else => return false,
+            }
+        }
+        visited.finish(ptr_inst);
+        return true;
+    }
+
+    fn isUnnamedSpillAllocReadOnly(
+        self: *const Checker,
+        alloc_inst: Air.Inst.Index,
+        store_inst: Air.Inst.Index,
+        kind: SpillWalkKind,
+        visited: *UseWalkState,
+        depth: u8,
+    ) bool {
+        if (depth >= 16) return false;
+        const tags = self.air.instructions.items(.tag);
+        const datas = self.air.instructions.items(.data);
+        if (tags[@backingInt(alloc_inst)] != .alloc) return false;
+        const aidx = self.alloc_indices.get(alloc_inst) orelse return false;
+        if (aidx >= self.allocs.items.len or self.allocs.items[aidx].has_dbg_name) return false;
+        switch (visited.begin(self.arena, alloc_inst)) {
+            .already_done => return true,
+            .reject => return false,
+            .enter => {},
+        }
+        const use_positions = self.instUsesAfterDef(alloc_inst) orelse return false;
+        const alloc_ref = alloc_inst.toRef();
+        const alloc_ptr_ty = unwrapOptAndErr(self.air.typeOfIndex(alloc_inst, &self.zcu.intern_pool), self.zcu);
+        if (isPoisonOrNone(alloc_ptr_ty) or alloc_ptr_ty.zigTypeTag(self.zcu) != .pointer) return false;
+        const spill_ty = alloc_ptr_ty.childType(self.zcu);
+
+        for (use_positions) |upos| {
+            const u_inst = self.pos_to_inst[upos];
+            if (u_inst == store_inst) continue;
+            const utag = tags[@backingInt(u_inst)];
+            const udata = datas[@backingInt(u_inst)];
+            switch (utag) {
+                .load, .atomic_load => {
+                    const ok = switch (kind) {
+                        .slice_val => self.isSliceResultReadOnlyWalk(u_inst, visited, depth + 1),
+                        .mal_slice_val => self.isMultiArrayListSliceResultReadOnlyWalk(u_inst, visited, depth + 1),
+                    };
+                    if (!ok) return false;
+                },
+                .ptr_cast, .bit_cast, .bit_cast_safe, .addrspace_cast => {
+                    if (udata.ty_op.operand != alloc_ref) return false;
+                    const ures_ty = self.air.typeOfIndex(u_inst, &self.zcu.intern_pool);
+                    const u_unwrapped = unwrapOptAndErr(ures_ty, self.zcu);
+                    if (!isTypedPtrOrSlice(ures_ty, self.zcu) or
+                        isMutablePtrOrSlice(ures_ty, self.zcu) or
+                        u_unwrapped.ptrSize(self.zcu) != .one or
+                        u_unwrapped.childType(self.zcu).toIntern() != spill_ty.toIntern())
+                    {
+                        return false;
+                    }
+                    if (!self.isConstSpillPtrReadOnly(u_inst, spill_ty, kind, visited, depth + 1)) return false;
+                },
+                else => return false,
+            }
+        }
+        visited.finish(alloc_inst);
+        return true;
+    }
+
+    fn isSliceResultReadOnly(self: *const Checker, slice_inst: Air.Inst.Index) bool {
+        var visited: UseWalkState = .{};
+        defer visited.deinit(self.arena);
+        return self.isSliceResultReadOnlyWalk(slice_inst, &visited, 0);
+    }
+
+    fn isSliceResultReadOnlyWalk(
+        self: *const Checker,
+        cur: Air.Inst.Index,
+        visited: *UseWalkState,
+        depth: u8,
+    ) bool {
+        if (depth >= 16) return false;
+        switch (visited.begin(self.arena, cur)) {
+            .already_done => return true,
+            .reject => return false,
+            .enter => {},
+        }
+        const use_positions = self.instUsesAfterDef(cur) orelse return false;
+        const cur_ref = cur.toRef();
+        const ip = &self.zcu.intern_pool;
+        const tags = self.air.instructions.items(.tag);
+        const datas = self.air.instructions.items(.data);
+
+        for (use_positions) |upos| {
+            const u_inst = self.pos_to_inst[upos];
+            const utag = tags[@backingInt(u_inst)];
+            const udata = datas[@backingInt(u_inst)];
+            switch (utag) {
+                .slice_len,
+                .load,
+                .atomic_load,
+                .is_null,
+                .is_non_null,
+                .is_err,
+                .is_non_err,
+                .is_null_ptr,
+                .is_non_null_ptr,
+                .is_err_ptr,
+                .is_non_err_ptr,
+                => {},
+                .cmp_lt,
+                .cmp_lt_optimized,
+                .cmp_lte,
+                .cmp_lte_optimized,
+                .cmp_eq,
+                .cmp_eq_optimized,
+                .cmp_gte,
+                .cmp_gte_optimized,
+                .cmp_gt,
+                .cmp_gt_optimized,
+                .cmp_neq,
+                .cmp_neq_optimized,
+                => {},
+                .slice_elem_val, .ptr_elem_val => {
+                    if (udata.bin_op.lhs != cur_ref or udata.bin_op.rhs == cur_ref) return false;
+                },
+                .memcpy, .memmove => {
+                    if (udata.bin_op.rhs != cur_ref or udata.bin_op.lhs == cur_ref) return false;
+                },
+                .store, .store_safe => {
+                    if (udata.bin_op.rhs != cur_ref or udata.bin_op.lhs == cur_ref) return false;
+                    const alloc_inst = udata.bin_op.lhs.toIndex() orelse return false;
+                    if (!self.isUnnamedSpillAllocReadOnly(alloc_inst, u_inst, .slice_val, visited, depth + 1)) return false;
+                },
+                .slice_ptr, .addrspace_cast, .array_to_slice => {
+                    if (udata.ty_op.operand != cur_ref) return false;
+                    if (!self.isSliceResultReadOnlyWalk(u_inst, visited, depth + 1)) return false;
+                },
+                .ptr_cast, .bit_cast, .bit_cast_safe => {
+                    if (udata.ty_op.operand != cur_ref) return false;
+                    const ures_ty = unwrapOptAndErr(self.air.typeOfIndex(u_inst, ip), self.zcu);
+                    if (isPoisonOrNone(ures_ty) or ures_ty.zigTypeTag(self.zcu) != .pointer) return false;
+                    if (!self.isSliceResultReadOnlyWalk(u_inst, visited, depth + 1)) return false;
+                },
+                .struct_field_ptr_index_0,
+                .struct_field_ptr_index_1,
+                .struct_field_ptr_index_2,
+                .struct_field_ptr_index_3,
+                .optional_payload_ptr,
+                .unwrap_errunion_payload_ptr,
+                .unwrap_errunion_err_ptr,
+                .ptr_slice_len_ptr,
+                .ptr_slice_ptr_ptr,
+                => {
+                    if (udata.ty_op.operand != cur_ref) return false;
+                    if (!self.isSliceResultReadOnlyWalk(u_inst, visited, depth + 1)) return false;
+                },
+                .struct_field_ptr => {
+                    const sf = self.air.extraData(Air.StructField, udata.ty_pl.payload).data;
+                    if (sf.struct_operand != cur_ref) return false;
+                    if (!self.isSliceResultReadOnlyWalk(u_inst, visited, depth + 1)) return false;
+                },
+                .slice_elem_ptr, .ptr_elem_ptr, .ptr_add, .ptr_sub, .slice => {
+                    const bin = self.air.extraData(Air.Bin, udata.ty_pl.payload).data;
+                    if (bin.lhs != cur_ref or bin.rhs == cur_ref) return false;
+                    if (!self.isSliceResultReadOnlyWalk(u_inst, visited, depth + 1)) return false;
+                },
+                .call, .call_always_tail, .call_never_tail, .call_never_inline => {
+                    const ucall = self.air.unwrapCall(u_inst);
+                    if (ucall.callee == cur_ref) return false;
+                    for (ucall.args) |arg| {
+                        if (arg != cur_ref) continue;
+                        const arg_ty = self.air.typeOf(arg, ip);
+                        const u_arg_ty = unwrapOptAndErr(arg_ty, self.zcu);
+                        if (!isTypedPtrOrSlice(arg_ty, self.zcu)) return false;
+                        if (isMutablePtrOrSlice(arg_ty, self.zcu)) return false;
+                        if (u_arg_ty.ptrSize(self.zcu) == .c) return false;
+                        if (typeCanContainMutablePtrOrSlice(u_arg_ty.childType(self.zcu), self.zcu)) return false;
+                    }
+                },
+                else => return false,
+            }
+        }
+        visited.finish(cur);
+        return true;
+    }
+
+    fn isMultiArrayListSliceResultReadOnly(
+        self: *const Checker,
+        mal_slice_inst: Air.Inst.Index,
+    ) bool {
+        var visited: UseWalkState = .{};
+        defer visited.deinit(self.arena);
+        return self.isMultiArrayListSliceResultReadOnlyWalk(mal_slice_inst, &visited, 0);
+    }
+
+    fn isMultiArrayListSliceResultReadOnlyWalk(
+        self: *const Checker,
+        cur: Air.Inst.Index,
+        visited: *UseWalkState,
+        depth: u8,
+    ) bool {
+        if (depth >= 16) return false;
+        switch (visited.begin(self.arena, cur)) {
+            .already_done => return true,
+            .reject => return false,
+            .enter => {},
+        }
+        const use_positions = self.instUsesAfterDef(cur) orelse return false;
+        const cur_ref = cur.toRef();
+        const ip = &self.zcu.intern_pool;
+        const tags = self.air.instructions.items(.tag);
+        const datas = self.air.instructions.items(.data);
+
+        for (use_positions) |upos| {
+            const u_inst = self.pos_to_inst[upos];
+            const utag = tags[@backingInt(u_inst)];
+            const udata = datas[@backingInt(u_inst)];
+            switch (utag) {
+                .store, .store_safe => {
+                    if (udata.bin_op.rhs != cur_ref or udata.bin_op.lhs == cur_ref) return false;
+                    const alloc_inst = udata.bin_op.lhs.toIndex() orelse return false;
+                    if (!self.isUnnamedSpillAllocReadOnly(alloc_inst, u_inst, .mal_slice_val, visited, depth + 1)) return false;
+                },
+                .agg_field_val => {
+                    const sf = self.air.extraData(Air.StructField, udata.ty_pl.payload).data;
+                    if (sf.struct_operand != cur_ref) return false;
+                    if (!self.isMalSliceHeaderField(self.air.typeOf(cur_ref, ip), sf.field_index)) return false;
+                },
+                .call, .call_always_tail, .call_never_tail, .call_never_inline => {
+                    const ucall = self.air.unwrapCall(u_inst);
+                    if (ucall.callee == cur_ref) return false;
+                    if (ucall.args.len < 1 or ucall.args[0] != cur_ref) return false;
+                    for (ucall.args[1..]) |arg| {
+                        if (arg == cur_ref) return false;
+                    }
+                    if (self.getMultiArrayListItemsFieldIndex(ucall.callee, ucall.args) != null) {
+                        if (!self.isSliceResultReadOnlyWalk(u_inst, visited, depth + 1)) return false;
+                    } else if (self.classifyMultiArrayListValCall(ucall.callee, ucall.args) == .read) {
+                        // `MultiArrayList.Slice.get(...)` only reads by value.
+                    } else if (self.isMultiArrayListSliceCall(ucall.callee, ucall.args, self.air.typeOfIndex(u_inst, ip))) {
+                        if (!self.isMultiArrayListSliceResultReadOnlyWalk(u_inst, visited, depth + 1)) return false;
+                    } else {
+                        return false;
+                    }
+                },
+                else => return false,
+            }
+        }
+        visited.finish(cur);
         return true;
     }
 
@@ -2789,6 +3184,27 @@ const Checker = struct {
         if (sb.is_mut) return false;
         const pi = sb.parent_inst orelse return false;
         return self.ptrTypeForcesReadonly(self.air.typeOf(pi.toRef(), &self.zcu.intern_pool));
+    }
+
+    fn hasOnlyReadOnlyOpaqueStoredBorrow(
+        self: *const Checker,
+        stored_borrows: []const Borrow,
+        pp_opt: ?Place,
+        aidx: u32,
+    ) bool {
+        var saw_ro = false;
+        for (stored_borrows) |sb| {
+            if (!sb.is_opaque_composite) continue;
+            if (pp_opt) |pp| {
+                const m = self.matchStoredPathAtPlace(aidx, sb.stored_field_path, sb.stored_field_len, pp, true, false);
+                if (!m.matched) continue;
+            } else if (sb.stored_field_len != 0) {
+                continue;
+            }
+            if (sb.is_mut) return false;
+            saw_ro = true;
+        }
+        return saw_ro;
     }
 
     fn prependZeroToStoredMatch(m: *StoredPathMatch) bool {
@@ -4380,7 +4796,8 @@ const Checker = struct {
         }
         if (self.inst_opaque_field_places.get(inst)) |ofp| {
             handled_direct = true;
-            const has_mut = typeCanContainMutablePtrOrSlice(ty, self.zcu);
+            const is_readonly_mal = self.readonly_mal_insts.contains(inst);
+            const has_mut = !is_readonly_mal and typeCanContainMutablePtrOrSlice(ty, self.zcu);
             for (ofp) |op| {
                 try out.append(self.arena, .{
                     .place = op,
@@ -5158,7 +5575,8 @@ const Checker = struct {
 
         const ofp = self.getOpaqueFieldPlaces(ref);
         if (ofp.len > 0) {
-            const has_mut = typeCanContainMutablePtrOrSlice(ref_ty, self.zcu);
+            const is_readonly_mal = if (ref.toIndex()) |ri| self.readonly_mal_insts.contains(ri) else false;
+            const has_mut = !is_readonly_mal and typeCanContainMutablePtrOrSlice(ref_ty, self.zcu);
             var new_sb: std.ArrayList(Borrow) = .empty;
             for (ofp) |op| {
                 try new_sb.append(self.arena, .{
@@ -5284,13 +5702,14 @@ const Checker = struct {
 
         if (isTypedPtrOrSlice(ref_ty, self.zcu)) {
             if (depth > 0 or allow_top_ptr_store) {
+                const is_readonly_mal = if (ref.toIndex()) |ri| self.readonly_mal_insts.contains(ri) else false;
                 var new_sb: std.ArrayList(Borrow) = .empty;
                 for (self.getPlaces(ref)) |rp| {
                     try new_sb.append(self.arena, .{
                         .def_inst = null,
                         .parent_inst = ref.toIndex(),
                         .place = rp,
-                        .is_mut = isMutablePtrOrSlice(ref_ty, self.zcu),
+                        .is_mut = !is_readonly_mal and isMutablePtrOrSlice(ref_ty, self.zcu),
                         .is_slice = unwrapOptAndErr(ref_ty, self.zcu).isSlice(self.zcu) or rp.slice_range != null or rp.range_unanchored,
                         .scope_inst = null,
                         .has_been_used = true,
@@ -5597,7 +6016,7 @@ const Checker = struct {
                                 const src_aidx = state.allocs[spill_aidx].spill_src_alloc orelse spill_aidx;
                                 try self.inst_alloc_borrow_src.put(self.arena, inst, src_aidx);
                             } else {
-                                const is_named_const_spill = self.dbg_val_named_insts.contains(inst) and !isMutablePtrOrSlice(res_ty, self.zcu);
+                                const is_named_const_spill = self.dbg_val_named_insts.contains(inst) and self.ptrTypeForcesReadonly(res_ty);
                                 var propagated = false;
                                 for (state.allocs[spill_aidx].stored_borrows) |sb| {
                                     if (sb.place.root == .call_buf and sb.place.field_len == 0 and sb.place.slice_range == null) continue;
@@ -5630,7 +6049,11 @@ const Checker = struct {
                             self.isLiveInFuture(inst, cur_pos) and
                             !self.isUsedOnlyForMemcpyOrMemmove(inst, 0))
                         {
-                            const is_mut = isMutablePtrOrSlice(res_ty, self.zcu);
+                            const op_is_readonly_mal = if (op.toIndex()) |oi| self.readonly_mal_insts.contains(oi) else false;
+                            if (op_is_readonly_mal) {
+                                try self.readonly_mal_insts.put(self.arena, inst, {});
+                            }
+                            const is_mut = !op_is_readonly_mal and isMutablePtrOrSlice(res_ty, self.zcu);
                             if (!(is_mut and self.isImmediateReadOnlyCoercionChain(inst, cur_pos))) {
                                 self.pruneDeadBorrows(state, cur_pos);
                                 for (out_places.items) |new_place| {
@@ -6983,9 +7406,15 @@ const Checker = struct {
                     var loaded_out_slice_paths: std.ArrayList(FieldPath) = .empty;
                     var saw_split_part = false;
                     var saw_stored_slice = false;
+                    var saw_stored_slice_mut = false;
                     var read_check_places: std.ArrayList(Place) = .empty;
+                    var loaded_opaque_all_ro = true;
+                    var loaded_opaque_saw_ro = false;
 
                     for (ptr_places) |pp| {
+                        var pp_matched_split = false;
+                        var pp_matched_stored = false;
+                        var pp_confirmed_ro_opaque = false;
                         if (pp.root == .local_alloc) {
                             const aidx = pp.root.local_alloc;
                             if (aidx < state.allocs.len) {
@@ -7008,7 +7437,15 @@ const Checker = struct {
                                     }
                                     if (pp.field_len == 0 and pp.slice_range == null and !pp.range_unanchored and pp.outer_len == 0) {
                                         loaded_places = try self.mergePlaceLists(loaded_places, state.allocs[aidx].stored_places);
-                                        loaded_opaque_fp = try self.mergePlaceLists(loaded_opaque_fp, state.allocs[aidx].stored_opaque_field_places);
+                                        if (state.allocs[aidx].stored_opaque_field_places.len > 0) {
+                                            loaded_opaque_fp = try self.mergePlaceLists(loaded_opaque_fp, state.allocs[aidx].stored_opaque_field_places);
+                                            if (self.hasOnlyReadOnlyOpaqueStoredBorrow(state.allocs[aidx].stored_borrows, null, aidx)) {
+                                                pp_confirmed_ro_opaque = true;
+                                                loaded_opaque_saw_ro = true;
+                                            } else {
+                                                loaded_opaque_all_ro = false;
+                                            }
+                                        }
                                     }
                                 }
 
@@ -7039,14 +7476,19 @@ const Checker = struct {
                                                     if (part_idx == 0) ssp.pair.left else ssp.pair.right,
                                                 );
                                                 saw_split_part = true;
+                                                pp_matched_split = true;
                                             }
                                         }
                                     }
                                 }
                                 if (tag == .load and isTypedPtrOrSlice(res_ty, self.zcu) and (pp.field_len > 0 or has_range)) {
+                                    var pp_saw_opaque_fp = false;
+                                    var pp_matched_non_mut_sb = false;
                                     if (state.allocs[aidx].stored_opaque_field_places.len > 0) {
                                         loaded_places = try self.mergePlaceLists(loaded_places, state.allocs[aidx].stored_opaque_field_places);
                                         saw_stored_slice = true;
+                                        pp_matched_stored = true;
+                                        pp_saw_opaque_fp = true;
                                     }
                                     for (state.allocs[aidx].stored_borrows) |sb| {
                                         const m = self.matchStoredPathAtPlace(aidx, sb.stored_field_path, sb.stored_field_len, pp, sb.is_opaque_composite, false);
@@ -7054,7 +7496,17 @@ const Checker = struct {
                                             const single = [1]Place{sb.place};
                                             loaded_places = try self.mergePlaceLists(loaded_places, &single);
                                             saw_stored_slice = true;
+                                            pp_matched_stored = true;
+                                            const sb_eff_mut = if (sb.is_opaque_composite and self.ptrTypeForcesReadonly(res_ty)) false else sb.is_mut;
+                                            if (sb_eff_mut) {
+                                                saw_stored_slice_mut = true;
+                                            } else {
+                                                pp_matched_non_mut_sb = true;
+                                            }
                                         }
+                                    }
+                                    if (pp_saw_opaque_fp and !pp_matched_non_mut_sb and !self.ptrTypeForcesReadonly(res_ty)) {
+                                        saw_stored_slice_mut = true;
                                     }
                                 } else if (tag == .load and !isTypedPtrOrSlice(res_ty, self.zcu) and typeCanContainPtrOrSlice(res_ty, self.zcu)) {
                                     const u_res_ty = unwrapOptAndErr(res_ty, self.zcu);
@@ -7086,6 +7538,12 @@ const Checker = struct {
                                     }
                                     if (state.allocs[aidx].stored_opaque_field_places.len > 0) {
                                         loaded_opaque_fp = try self.mergePlaceLists(loaded_opaque_fp, state.allocs[aidx].stored_opaque_field_places);
+                                        if (self.hasOnlyReadOnlyOpaqueStoredBorrow(state.allocs[aidx].stored_borrows, pp, aidx)) {
+                                            pp_confirmed_ro_opaque = true;
+                                            loaded_opaque_saw_ro = true;
+                                        } else {
+                                            loaded_opaque_all_ro = false;
+                                        }
                                     }
                                     for (state.allocs[aidx].stored_field_places) |sfp| {
                                         const m = self.matchStoredPathAtPlace(aidx, sfp.field_path, sfp.field_len, pp, false, false);
@@ -7104,6 +7562,12 @@ const Checker = struct {
                                             if (sb.is_opaque_composite) {
                                                 const single = [1]Place{sb.place};
                                                 loaded_opaque_fp = try self.mergePlaceLists(loaded_opaque_fp, &single);
+                                                if (sb.is_mut) {
+                                                    loaded_opaque_all_ro = false;
+                                                } else {
+                                                    pp_confirmed_ro_opaque = true;
+                                                    loaded_opaque_saw_ro = true;
+                                                }
                                             } else if (isStdZestStructType(res_ty, self.zcu, "zest.OutSlice(")) {
                                                 const single = [1]Place{sb.place};
                                                 loaded_places = try self.mergePlaceLists(loaded_places, &single);
@@ -7138,13 +7602,24 @@ const Checker = struct {
                             }
                         }
 
-                        if (!saw_split_part and !saw_stored_slice) {
+                        if (!pp_confirmed_ro_opaque) {
+                            loaded_opaque_all_ro = false;
+                        }
+                        if (!pp_matched_split and !pp_matched_stored) {
                             try read_check_places.append(self.arena, pp);
+                            if (isMutablePtrOrSlice(res_ty, self.zcu)) {
+                                saw_stored_slice_mut = true;
+                            }
                         }
                     }
 
                     if (loaded_opaque_fp.len > 0) {
                         try self.inst_opaque_field_places.put(self.arena, inst, loaded_opaque_fp);
+                        if (loaded_opaque_all_ro and loaded_opaque_saw_ro and
+                            isMultiArrayListSliceStruct(unwrapOptAndErr(res_ty, self.zcu), self.zcu))
+                        {
+                            try self.readonly_mal_insts.put(self.arena, inst, {});
+                        }
                     }
                     if (loaded_split_pair) |lsp| {
                         try self.inst_split_pair.put(self.arena, inst, lsp);
@@ -7164,11 +7639,17 @@ const Checker = struct {
 
                     if ((saw_split_part or saw_stored_slice) and loaded_places.len > 0) {
                         try self.setInstPlaces(inst, loaded_places);
+                        for (read_check_places.items) |rcp| {
+                            try self.checkReadConflictWithOverwrite(state, ptr, rcp, null, cur_pos, report_errors);
+                        }
                         if (self.cur_is_zest and self.isLiveInFuture(inst, cur_pos) and
                             !self.isImmediateLoad(inst, cur_pos) and
                             !self.isUsedOnlyForMemcpyOrMemmove(inst, 0))
                         {
-                            const is_mut = isMutablePtrOrSlice(res_ty, self.zcu);
+                            const is_mut = if (!saw_split_part and saw_stored_slice)
+                                saw_stored_slice_mut
+                            else
+                                isMutablePtrOrSlice(res_ty, self.zcu);
                             self.pruneDeadBorrows(state, cur_pos);
                             for (loaded_places) |part_place| {
                                 const is_slice = saw_split_part or unwrapOptAndErr(res_ty, self.zcu).isSlice(self.zcu) or part_place.slice_range != null or part_place.range_unanchored;
@@ -7646,7 +8127,11 @@ const Checker = struct {
                         }
                         pending_borrow_places = mal_items_places;
                         pending_borrow_ref = recv;
-                        pending_borrow_is_mut = isMutablePtrOrSlice(ret_ty, self.zcu);
+                        const mal_slice_readonly = isMutablePtrOrSlice(ret_ty, self.zcu) and self.isSliceResultReadOnly(inst);
+                        if (mal_slice_readonly) {
+                            try self.readonly_mal_insts.put(self.arena, inst, {});
+                        }
+                        pending_borrow_is_mut = isMutablePtrOrSlice(ret_ty, self.zcu) and !mal_slice_readonly;
                         pending_borrow_is_slice = true;
                     } else if (self.isMultiArrayListSliceCall(call.callee, call.args, ret_ty)) {
                         const recv = call.args[0];
@@ -7674,7 +8159,11 @@ const Checker = struct {
                         }
                         pending_borrow_places = backing_ps;
                         pending_borrow_ref = recv;
-                        pending_borrow_is_mut = true;
+                        const mal_val_readonly = self.isMultiArrayListSliceResultReadOnly(inst);
+                        if (mal_val_readonly) {
+                            try self.readonly_mal_insts.put(self.arena, inst, {});
+                        }
+                        pending_borrow_is_mut = !mal_val_readonly;
                         pending_borrow_is_slice = true;
                     } else if (mal_val_kind != .none) {
                         const recv = call.args[0];

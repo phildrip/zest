@@ -1,0 +1,59 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: Read-only MultiArrayList.slice() must act as a shared borrow allowing .len reads and *const method calls.
+
+const std = @import("std");
+
+const Node = struct {
+    kind: u8,
+    rect: [4]f32,
+    grid_cols: u16,
+    next: ?u16,
+};
+
+const Arena = struct {
+    nodes: std.MultiArrayList(Node) = .empty,
+
+    fn inspectLen(self: *const Arena) usize {
+        const slice = self.nodes.slice();
+        const n = self.nodes.len;
+        const k = slice.items(.kind)[0];
+        return n + k;
+    }
+
+    fn recursiveRead(self: *const Arena, idx: u16) f32 {
+        const slice = self.nodes.slice();
+        const rects = slice.items(.rect);
+        const grid_cols = slice.items(.grid_cols);
+        const c = grid_cols[idx];
+        const cols: u16 = std.math.clamp(c, 1, 8);
+        var acc: f32 = rects[idx][0] + @as(f32, @floatFromInt(cols));
+        if (slice.items(.next)[idx]) |n| {
+            acc += self.recursiveRead(n);
+        }
+        return acc;
+    }
+};
+
+fn readHelper(arena: *const Arena) usize {
+    return arena.nodes.len;
+}
+
+fn readSliceWithHelper(arena: *const Arena) usize {
+    const slice = arena.nodes.slice();
+    const kinds = slice.items(.kind);
+    const other = readHelper(arena);
+    return kinds[0] + other;
+}
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var arena: Arena = .{};
+    defer arena.nodes.deinit(alloc);
+    arena.nodes.append(alloc, .{ .kind = 1, .rect = .{ 1, 2, 3, 4 }, .grid_cols = 2, .next = null }) catch return;
+
+    const a = arena.inspectLen();
+    const b = arena.recursiveRead(0);
+    const c = readSliceWithHelper(&arena);
+    std.mem.doNotOptimizeAway(a + @as(usize, @intFromFloat(b)) + c);
+}

@@ -1,0 +1,29 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: Passing a read-only MultiArrayList.Slice to subslice() while items() is live must not spuriously conflict.
+
+const std = @import("std");
+
+const Node = struct {
+    kind: u8,
+    value: u32,
+};
+
+const Arena = struct {
+    nodes: std.MultiArrayList(Node) = .empty,
+};
+
+fn readWithSubslice(arena: *const Arena) u8 {
+    const slice = arena.nodes.slice();
+    const kinds = slice.items(.kind);
+    const sub = slice.subslice(0, 1);
+    return kinds[0] + sub.items(.kind)[0];
+}
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var arena: Arena = .{};
+    defer arena.nodes.deinit(alloc);
+    arena.nodes.append(alloc, .{ .kind = 3, .value = 42 }) catch return;
+    std.mem.doNotOptimizeAway(readWithSubslice(&arena));
+}
