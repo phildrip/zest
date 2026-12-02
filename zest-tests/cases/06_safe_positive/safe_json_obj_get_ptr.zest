@@ -1,0 +1,23 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: Calling obj.getPtr on a borrowed &parsed.value.object must not emit a self-conflicting slice_overlap.
+
+const std = @import("std");
+
+fn handleReq(alloc: std.mem.Allocator, req: []const u8) !bool {
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, req, .{});
+    defer parsed.deinit();
+
+    const obj = switch (parsed.value) {
+        .object => |*o| o,
+        else => return false,
+    };
+
+    const val = obj.getPtr("value") orelse return false;
+    return val.* == .integer;
+}
+
+pub fn main() void {
+    const ok = handleReq(std.heap.page_allocator, "{\"value\": 42}") catch return;
+    if (!ok) @panic("expected integer");
+}

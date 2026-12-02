@@ -5222,7 +5222,9 @@ const Checker = struct {
                     .is_inner_borrow = true,
                 });
             }
-            if (sb.place.root == .local_alloc) {
+            // Synthetic `is_mal_alias` entries point back to the source MultiArrayList value itself
+            // rather than a stored pointer target; its transitive borrows are already copied/loaded.
+            if (sb.place.root == .local_alloc and !sb.is_mal_alias) {
                 const next_ro = force_readonly or self.storedBorrowForcesReadonly(sb);
                 try self.collectAllocInnerBorrows(
                     state,
@@ -5421,7 +5423,9 @@ const Checker = struct {
                     .ref = ref,
                     .arg_pos = arg_pos,
                 });
-                if (fb.place.root == .local_alloc) {
+                // Do not re-enter the loaded alloc for synthetic MultiArrayList value-copy aliases,
+                // whose enclosing borrows are already collected into `ofp` / `fbs` during `.load`.
+                if (fb.place.root == .local_alloc and !fb.is_mal_alias) {
                     try self.collectAllocInnerBorrows(
                         state,
                         fb.place.root.local_alloc,
