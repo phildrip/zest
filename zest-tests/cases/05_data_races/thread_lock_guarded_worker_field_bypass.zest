@@ -1,0 +1,31 @@
+// EXPECT-ERROR: zest.race.shared_mut
+// PASS: 4
+// REF: zest-168
+// DESC: Spawned worker directly mutating a field of a lock-guarded struct outside its methods must fail shared_mut.
+
+const std = @import("std");
+
+const GoodCounter = struct {
+    m: std.atomic.Mutex = .unlocked,
+    count: u64 = 0,
+
+    fn inc(self: *GoodCounter) void {
+        while (!self.m.tryLock()) {}
+        defer self.m.unlock();
+        self.count += 1;
+    }
+};
+
+const Ctx = struct { c: *GoodCounter };
+
+fn badWorker(ctx: Ctx) void {
+    ctx.c.count += 1;
+}
+
+pub fn main() !void {
+    var c = GoodCounter{};
+    var t1 = try std.Thread.spawn(.{}, badWorker, .{Ctx{ .c = &c }});
+    var t2 = try std.Thread.spawn(.{}, badWorker, .{Ctx{ .c = &c }});
+    t1.join();
+    t2.join();
+}

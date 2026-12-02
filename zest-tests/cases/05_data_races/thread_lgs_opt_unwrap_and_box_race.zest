@@ -1,0 +1,31 @@
+// EXPECT-ERROR: zest.race.shared_mut
+// PASS: 4
+// REF: zest-168/neon-1.3
+// DESC: Wrapping self in a struct or optional inside a method and mutating unlocked must fail shared_mut.
+
+const std = @import("std");
+
+const Counter = struct {
+    m: std.atomic.Mutex = .unlocked,
+    count: u64 = 0,
+
+    const Box = struct { p: *Counter };
+
+    fn badWrap(self: *Counter) void {
+        const b = Box{ .p = self };
+        b.p.count += 1;
+    }
+};
+
+fn worker(c: *Counter) void {
+    c.badWrap();
+}
+
+pub fn main() !void {
+    var c = Counter{};
+    var t1 = try std.Thread.spawn(.{}, worker, .{&c});
+    errdefer t1.join();
+    var t2 = try std.Thread.spawn(.{}, worker, .{&c});
+    t1.join();
+    t2.join();
+}

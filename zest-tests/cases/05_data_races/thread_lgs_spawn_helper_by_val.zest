@@ -1,0 +1,36 @@
+// EXPECT-ERROR: zest.race.shared_mut
+// PASS: 4
+// REF: zest-168/neon-1.6
+// DESC: Spawning a worker from a helper taking wrapper struct by value must still enforce lock-guarded struct rules on worker.
+
+const std = @import("std");
+
+const Counter = struct {
+    m: std.atomic.Mutex = .unlocked,
+    count: u64 = 0,
+
+    fn inc(self: *Counter) void {
+        while (!self.m.tryLock()) {}
+        defer self.m.unlock();
+        self.count += 1;
+    }
+};
+
+const Ctx = struct { c: *Counter };
+
+fn badWorker(ctx: Ctx) void {
+    ctx.c.count += 1;
+}
+
+fn spawnHelper(ctx: Ctx) !void {
+    var t1 = try std.Thread.spawn(.{}, badWorker, .{ctx});
+    errdefer t1.join();
+    var t2 = try std.Thread.spawn(.{}, badWorker, .{ctx});
+    t1.join();
+    t2.join();
+}
+
+pub fn main() !void {
+    var c = Counter{};
+    try spawnHelper(.{ .c = &c });
+}

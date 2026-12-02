@@ -1,0 +1,52 @@
+// EXPECT-OK
+// PASS: 4
+// REF: zest-168
+// DESC: Pure-Zig struct guarded by std.atomic.Mutex with verified lock discipline across methods can be shared safely across threads.
+
+const std = @import("std");
+
+const GuardedCounter = struct {
+    m: std.atomic.Mutex = .unlocked,
+    count: u64 = 0,
+    seq: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+
+    fn inc(self: *GuardedCounter, delta: u64) void {
+        while (!self.m.tryLock()) {
+            std.atomic.spinLoopHint();
+        }
+        defer self.m.unlock();
+        self.count += delta;
+        _ = self.seq.fetchAdd(1, .monotonic);
+    }
+
+    fn read(self: *GuardedCounter) u64 {
+        while (!self.m.tryLock()) {
+            std.atomic.spinLoopHint();
+        }
+        defer self.m.unlock();
+        return self.count;
+    }
+
+    fn readSeq(self: *const GuardedCounter) u32 {
+        return self.seq.load(.acquire);
+    }
+};
+
+fn worker(c: *GuardedCounter) void {
+    var i: usize = 0;
+    while (i < 16) : (i += 1) {
+        c.inc(1);
+    }
+}
+
+pub fn main() !void {
+    var c = GuardedCounter{};
+    var t1 = try std.Thread.spawn(.{}, worker, .{&c});
+    errdefer t1.join();
+    var t2 = try std.Thread.spawn(.{}, worker, .{&c});
+    _ = c.read();
+    _ = c.readSeq();
+    t1.join();
+    t2.join();
+    std.mem.doNotOptimizeAway(c.read());
+}

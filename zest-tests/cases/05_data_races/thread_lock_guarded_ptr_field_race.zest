@@ -1,0 +1,30 @@
+// EXPECT-ERROR: zest.race.shared_mut
+// PASS: 4
+// REF: zest-168
+// DESC: Mutex-guarded struct containing a pointer/slice field must still fail shared_mut (aliased heap/stack memory not encapsulated).
+
+const std = @import("std");
+
+const PtrHolder = struct {
+    m: std.atomic.Mutex = .unlocked,
+    slice: []u8,
+
+    fn writeZero(self: *PtrHolder) void {
+        while (!self.m.tryLock()) {}
+        defer self.m.unlock();
+        if (self.slice.len > 0) self.slice[0] = 1;
+    }
+};
+
+fn worker(h: *PtrHolder) void {
+    h.writeZero();
+}
+
+pub fn main() !void {
+    var buf: [4]u8 = @splat(0);
+    var h = PtrHolder{ .slice = &buf };
+    var t1 = try std.Thread.spawn(.{}, worker, .{&h});
+    var t2 = try std.Thread.spawn(.{}, worker, .{&h});
+    t1.join();
+    t2.join();
+}

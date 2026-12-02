@@ -1,0 +1,30 @@
+// EXPECT-ERROR: zest.race.shared_mut
+// PASS: 4
+// REF: zest-168/neon-1.4
+// DESC: Generic lock-guarded struct method mutating field without lock must fail shared_mut.
+
+const std = @import("std");
+
+fn GenericCounter(comptime T: type) type {
+    return struct {
+        m: std.atomic.Mutex = .unlocked,
+        val: T = 0,
+
+        pub fn bad(self: *GenericCounter(T)) void {
+            self.val += 1;
+        }
+    };
+}
+
+fn worker(c: *GenericCounter(u64)) void {
+    c.bad();
+}
+
+pub fn main() !void {
+    var c = GenericCounter(u64){};
+    var t1 = try std.Thread.spawn(.{}, worker, .{&c});
+    errdefer t1.join();
+    var t2 = try std.Thread.spawn(.{}, worker, .{&c});
+    t1.join();
+    t2.join();
+}

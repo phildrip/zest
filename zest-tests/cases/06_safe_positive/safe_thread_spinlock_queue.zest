@@ -1,0 +1,84 @@
+// EXPECT-OK
+// PASS: 4
+// REF: zest-168
+// DESC: AsyncWakeQueue-style pure-Zig struct guarded by atomic spinlock lock()/unlock() methods can be shared safely across threads.
+
+const std = @import("std");
+
+const SpinQueue = struct {
+    buf: [16]u32 = @splat(0),
+    head: usize = 0,
+    tail: usize = 0,
+    len: usize = 0,
+    dropped: usize = 0,
+    lock_state: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
+    wake_flag: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
+
+    fn lock(self: *SpinQueue) void {
+        while (self.lock_state.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+            while (self.lock_state.load(.monotonic) != 0) {
+                std.atomic.spinLoopHint();
+            }
+        }
+    }
+
+    fn unlock(self: *SpinQueue) void {
+        self.lock_state.store(0, .release);
+    }
+
+    fn signal(self: *SpinQueue) void {
+        self.wake_flag.store(1, .release);
+    }
+
+    fn push(self: *SpinQueue, v: u32) bool {
+        self.lock();
+        if (self.len >= 16) {
+            self.dropped += 1;
+            self.unlock();
+            return false;
+        }
+        const was_empty = (self.len == 0);
+        self.buf[self.tail] = v;
+        self.tail = (self.tail + 1) % 16;
+        self.len += 1;
+        self.unlock();
+        if (was_empty) self.signal();
+        return true;
+    }
+
+    fn drainSum(self: *SpinQueue) u64 {
+        self.lock();
+        defer self.unlock();
+        var sum: u64 = 0;
+        while (self.len > 0) {
+            sum += self.buf[self.head];
+            self.head = (self.head + 1) % 16;
+            self.len -= 1;
+        }
+        return sum;
+    }
+
+    fn droppedCount(self: *SpinQueue) usize {
+        self.lock();
+        defer self.unlock();
+        return self.dropped;
+    }
+};
+
+fn producer(q: *SpinQueue, base: u32) void {
+    var i: u32 = 0;
+    while (i < 8) : (i += 1) {
+        _ = q.push(base + i);
+    }
+}
+
+pub fn main() !void {
+    var q = SpinQueue{};
+    var t1 = try std.Thread.spawn(.{}, producer, .{ &q, 100 });
+    errdefer t1.join();
+    var t2 = try std.Thread.spawn(.{}, producer, .{ &q, 200 });
+    const s = q.drainSum();
+    t1.join();
+    t2.join();
+    std.mem.doNotOptimizeAway(s + q.drainSum() + q.droppedCount());
+}

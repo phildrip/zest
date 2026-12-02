@@ -1,0 +1,52 @@
+// EXPECT-ERROR: zest.race.shared_mut
+// PASS: 4
+// REF: zest-168/neon-1.8
+// DESC: Worker passing wrapper struct to generic anytype helper after SafeCtx call must not hit ZirFuncKey cache and bypass field check.
+
+const std = @import("std");
+
+const Counter = struct {
+    m: std.atomic.Mutex = .unlocked,
+    count: u64 = 0,
+
+    fn inc(self: *Counter) void {
+        while (!self.m.tryLock()) {}
+        defer self.m.unlock();
+        self.count += 1;
+    }
+};
+
+const SafeCtx = struct { count: u64 = 0 };
+const UnsafeCtx = struct { c: *Counter };
+
+fn helper(ctx: anytype) void {
+    ctx.count += 1;
+}
+
+fn badHelper(ctx: anytype) void {
+    ctx.c.count += 1;
+}
+
+fn callEither(ctx: anytype, comptime is_safe: bool) void {
+    if (is_safe) {
+        helper(ctx);
+    } else {
+        badHelper(ctx);
+    }
+}
+
+fn worker(c: *Counter) void {
+    var s = SafeCtx{};
+    callEither(&s, true);
+    const u = UnsafeCtx{ .c = c };
+    callEither(u, false);
+}
+
+pub fn main() !void {
+    var c = Counter{};
+    var t1 = try std.Thread.spawn(.{}, worker, .{&c});
+    errdefer t1.join();
+    var t2 = try std.Thread.spawn(.{}, worker, .{&c});
+    t1.join();
+    t2.join();
+}

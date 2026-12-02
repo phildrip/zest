@@ -1,0 +1,30 @@
+// EXPECT-ERROR: zest.race.shared_mut
+// PASS: 4
+// REF: zest-168
+// DESC: Struct with mutex whose method returns early without unlocking on error/branch path must fail shared_mut.
+
+const std = @import("std");
+
+const BadCounter = struct {
+    m: std.atomic.Mutex = .unlocked,
+    count: u64 = 0,
+
+    fn maybeInc(self: *BadCounter, skip: bool) void {
+        while (!self.m.tryLock()) {}
+        if (skip) return;
+        self.count += 1;
+        self.m.unlock();
+    }
+};
+
+fn worker(c: *BadCounter) void {
+    c.maybeInc(false);
+}
+
+pub fn main() !void {
+    var c = BadCounter{};
+    var t1 = try std.Thread.spawn(.{}, worker, .{&c});
+    var t2 = try std.Thread.spawn(.{}, worker, .{&c});
+    t1.join();
+    t2.join();
+}

@@ -183,6 +183,7 @@ const ThreadBorrow = struct {
     sub_steps: [12]PlaceStep = undefined,
     sub_len: u8 = 0,
     is_opaque_composite: bool = false,
+    lock_guarded_struct: ?InternPool.Index = null,
 
     fn subStepsEqual(a: ThreadBorrow, b: ThreadBorrow) bool {
         if (a.sub_len != b.sub_len) return false;
@@ -257,6 +258,74 @@ const AllocKind = enum {
     thread_safe,
 };
 
+const LockKind = enum {
+    mutex,
+    rwlock,
+    spinlock,
+};
+
+const LockGuardedInfo = struct {
+    struct_ip: InternPool.Index,
+    namespace: Zcu.Namespace.Index,
+    lock_field_name: []const u8,
+    lock_field_idx: u32 = 0,
+    lock_kind: LockKind,
+    lock_fn_name: ?[]const u8 = null,
+    unlock_fn_name: ?[]const u8 = null,
+    sync_fields: []const []const u8,
+    non_sync_fields: []const []const u8,
+
+    fn isSyncField(self: LockGuardedInfo, fname: []const u8) bool {
+        for (self.sync_fields) |sf| {
+            if (std.mem.eql(u8, sf, fname)) return true;
+        }
+        return false;
+    }
+
+    fn isNonSyncField(self: LockGuardedInfo, fname: []const u8) bool {
+        for (self.non_sync_fields) |nf| {
+            if (std.mem.eql(u8, nf, fname)) return true;
+        }
+        return false;
+    }
+
+    fn isSpinlockHelperName(self: LockGuardedInfo, fname: []const u8) bool {
+        if (self.lock_kind != .spinlock) return false;
+        if (self.lock_fn_name) |ln| {
+            if (std.mem.eql(u8, ln, fname)) return true;
+        }
+        if (self.unlock_fn_name) |un| {
+            if (std.mem.eql(u8, un, fname)) return true;
+        }
+        return false;
+    }
+
+    fn placeTouchesLockField(self: LockGuardedInfo, access_place: Place, borrow_place: Place) bool {
+        if (access_place.len <= borrow_place.len) return true;
+        const step = access_place.steps[borrow_place.len];
+        return switch (step) {
+            .field => |fidx| fidx == self.lock_field_idx,
+            else => true,
+        };
+    }
+
+    fn placeTargetsNonLockSyncField(self: LockGuardedInfo, zcu: *const Zcu, access_place: Place, borrow_place: Place) bool {
+        if (access_place.len <= borrow_place.len) return false;
+        const step = access_place.steps[borrow_place.len];
+        const fidx = switch (step) {
+            .field => |fi| fi,
+            else => return false,
+        };
+        if (fidx == self.lock_field_idx) return false;
+        const ip = &zcu.intern_pool;
+        const st = ip.loadStructType(self.struct_ip);
+        if (!ZestCommon.structFieldsAreResolved(st, ip)) return false;
+        const ftypes = st.field_types.get(ip);
+        if (fidx >= ftypes.len) return false;
+        return Checker.isSynchronizedType(.fromInterned(ftypes[fidx]), zcu, 0);
+    }
+};
+
 const Checker = struct {
     arena: Allocator,
     zcu: *Zcu,
@@ -296,6 +365,8 @@ const Checker = struct {
     block_res_borrows: std.AutoHashMapUnmanaged(Air.Inst.Index, []const ThreadBorrow) = .empty,
     loop_repeats: std.AutoHashMapUnmanaged(Air.Inst.Index, ?AnalysisState) = .empty,
     cur_split_epoch: u64 = 0,
+    lock_guarded_cache: std.AutoHashMapUnmanaged(InternPool.Index, ?LockGuardedInfo) = .empty,
+    cur_lgs_inline_ns: ?Zcu.Namespace.Index = null,
 
     fn currentLoc(self: *const Checker) DbgLoc {
         return ZestCommon.makeDbgLoc(self.cur_nav, self.cur_dbg);
@@ -725,6 +796,49 @@ const Checker = struct {
                             }
                         }
                     }
+                }
+                return false;
+            },
+            else => return false,
+        }
+    }
+
+    fn typeContainsFnPtr(ty: Type, zcu: *const Zcu, depth: u8) bool {
+        if (depth >= 8) return true;
+        const u = unwrapOptAndErr(ty, zcu);
+        if (isPoisonOrNone(u)) return false;
+        const ip = &zcu.intern_pool;
+        switch (u.zigTypeTag(zcu)) {
+            .@"fn" => return true,
+            .pointer => {
+                const child = u.childType(zcu);
+                if (isPoisonOrNone(child)) return true;
+                if (child.zigTypeTag(zcu) == .@"fn") return true;
+                return typeContainsFnPtr(child, zcu, depth + 1);
+            },
+            .array, .vector => return typeContainsFnPtr(u.childType(zcu), zcu, depth + 1),
+            .@"struct" => {
+                if (u.isTuple(zcu)) {
+                    const tuple = ip.indexToKey(u.toIntern()).tuple_type;
+                    for (tuple.types.get(ip)) |fty_ip| {
+                        if (typeContainsFnPtr(.fromInterned(fty_ip), zcu, depth + 1)) return true;
+                    }
+                    return false;
+                }
+                const st = ip.loadStructType(u.toIntern());
+                if (st.layout == .@"packed") return false;
+                if (!structFieldsAreResolved(st, ip)) return true;
+                for (st.field_types.get(ip)) |fty_ip| {
+                    if (typeContainsFnPtr(.fromInterned(fty_ip), zcu, depth + 1)) return true;
+                }
+                return false;
+            },
+            .@"union" => {
+                const un = ip.loadUnionType(u.toIntern());
+                if (un.layout == .@"packed") return false;
+                if (!unionFieldsAreResolved(un, ip)) return true;
+                for (un.field_types.get(ip)) |fty_ip| {
+                    if (typeContainsFnPtr(.fromInterned(fty_ip), zcu, depth + 1)) return true;
                 }
                 return false;
             },
@@ -1228,6 +1342,7 @@ const Checker = struct {
                 if (ex.path.stepsEqual(sb.path) and
                     ex.borrow.is_mut == sb.borrow.is_mut and
                     ex.borrow.is_opaque_composite == sb.borrow.is_opaque_composite and
+                    ex.borrow.lock_guarded_struct == sb.borrow.lock_guarded_struct and
                     placeEql(ex.borrow.place, sb.borrow.place))
                 {
                     found = true;
@@ -1256,6 +1371,7 @@ const Checker = struct {
             for (out.items) |ex| {
                 if (ex.is_mut == tb.is_mut and
                     ex.is_opaque_composite == tb.is_opaque_composite and
+                    ex.lock_guarded_struct == tb.lock_guarded_struct and
                     ex.subStepsEqual(tb) and
                     placeEql(ex.place, tb.place))
                 {
@@ -1617,7 +1733,7 @@ const Checker = struct {
     // -----------------------------------------------------------------------
 
     fn collectBorrowsFromIp(
-        self: *const Checker,
+        self: *Checker,
         ip_idx: InternPool.Index,
         ty: Type,
         override_ptr_ty: ?Type,
@@ -1632,7 +1748,10 @@ const Checker = struct {
         if (isTypedPtrOrSlice(effective_ty, self.zcu)) {
             const u = unwrapOptAndErr(effective_ty, self.zcu);
             const child = u.childType(self.zcu);
-            const is_sync = isSynchronizedType(child, self.zcu, 0);
+            const is_intrinsic_sync = isSynchronizedType(child, self.zcu, 0);
+            const lgs_info = if (!is_intrinsic_sync and !u.isSlice(self.zcu)) self.verifyLockGuardedStruct(child) else null;
+            const is_sync = is_intrinsic_sync or (lgs_info != null);
+            const lgs_ip: ?InternPool.Index = if (lgs_info) |info| info.struct_ip else null;
             const ptr_is_mut = isMutablePtrOrSlice(effective_ty, self.zcu);
             const child_has_mut_ptr = !is_sync and typeHasMutablePtr(self.zcu, child, 0);
             if (ipPtrToPlace(self.zcu, ip_idx, 0)) |p| {
@@ -1644,6 +1763,7 @@ const Checker = struct {
                     .is_local_stack = false,
                     .local_alloc_idx = null,
                     .borrow_loc = self.diagLoc(),
+                    .lock_guarded_struct = lgs_ip,
                 });
             }
             if (ip.indexToKey(ip_idx) == .ptr) {
@@ -1690,8 +1810,72 @@ const Checker = struct {
         }
     }
 
+    fn collectTypePtrBorrows(
+        self: *Checker,
+        base_place: Place,
+        ty: Type,
+        out: *std.ArrayList(ThreadBorrow),
+        depth: u8,
+    ) Allocator.Error!void {
+        if (depth >= 8) return;
+        const u = unwrapOptAndErr(ty, self.zcu);
+        if (isPoisonOrNone(u)) return;
+        const ip = &self.zcu.intern_pool;
+
+        if (isTypedPtrOrSlice(u, self.zcu)) {
+            const child = u.childType(self.zcu);
+            const is_intrinsic_sync = isSynchronizedType(child, self.zcu, 0);
+            const is_slice_ty = u.isSlice(self.zcu);
+            const lgs_info = if (!is_intrinsic_sync and !is_slice_ty) self.verifyLockGuardedStruct(child) else null;
+            const is_sync = is_intrinsic_sync or (lgs_info != null);
+            const lgs_ip: ?InternPool.Index = if (lgs_info) |info| info.struct_ip else null;
+            const ptr_is_mut = isMutablePtrOrSlice(u, self.zcu);
+            const child_has_mut_ptr = !is_sync and typeHasMutablePtr(self.zcu, child, 0);
+            try out.append(self.arena, .{
+                .place = base_place,
+                .is_mut = ptr_is_mut or child_has_mut_ptr,
+                .is_slice = is_slice_ty or (base_place.len > 0 and base_place.steps[base_place.len - 1] == .range),
+                .is_sync = is_sync,
+                .is_local_stack = false,
+                .local_alloc_idx = null,
+                .borrow_loc = self.diagLoc(),
+                .lock_guarded_struct = lgs_ip,
+            });
+            return;
+        }
+
+        switch (u.zigTypeTag(self.zcu)) {
+            .@"struct" => {
+                if (u.isTuple(self.zcu)) {
+                    const tuple = ip.indexToKey(u.toIntern()).tuple_type;
+                    for (tuple.types.get(ip), 0..) |fty_ip, fi| {
+                        try self.collectTypePtrBorrows(base_place.pushStep(.{ .field = @intCast(fi) }), .fromInterned(fty_ip), out, depth + 1);
+                    }
+                    return;
+                }
+                const st = ip.loadStructType(u.toIntern());
+                if (st.layout == .@"packed" or !structFieldsAreResolved(st, ip)) return;
+                for (st.field_types.get(ip), 0..) |fty_ip, fi| {
+                    try self.collectTypePtrBorrows(base_place.pushStep(.{ .field = @intCast(fi) }), .fromInterned(fty_ip), out, depth + 1);
+                }
+            },
+            .@"union" => {
+                const un = ip.loadUnionType(u.toIntern());
+                if (un.layout == .@"packed" or !unionFieldsAreResolved(un, ip)) return;
+                for (un.field_types.get(ip), 0..) |fty_ip, fi| {
+                    try self.collectTypePtrBorrows(base_place.pushStep(.{ .union_field = @intCast(fi) }), .fromInterned(fty_ip), out, depth + 1);
+                }
+            },
+            .array => {
+                const elem_place = base_place.pushStep(.{ .range = .{ .start = 0, .end = u.arrayLen(self.zcu) } });
+                try self.collectTypePtrBorrows(elem_place, u.childType(self.zcu), out, depth + 1);
+            },
+            else => {},
+        }
+    }
+
     fn collectBorrowsFromRef(
-        self: *const Checker,
+        self: *Checker,
         state: *const AnalysisState,
         ref: Air.Inst.Ref,
         ty: Type,
@@ -1709,10 +1893,13 @@ const Checker = struct {
         if (isTypedPtrOrSlice(effective_ty, self.zcu)) {
             const u = unwrapOptAndErr(effective_ty, self.zcu);
             const child = u.childType(self.zcu);
-            const is_sync = isSynchronizedType(child, self.zcu, 0);
+            const is_intrinsic_sync = isSynchronizedType(child, self.zcu, 0);
+            const is_slice_ty = u.isSlice(self.zcu);
+            const lgs_info = if (!is_intrinsic_sync and !is_slice_ty) self.verifyLockGuardedStruct(child) else null;
+            const is_sync = is_intrinsic_sync or (lgs_info != null);
+            const lgs_ip: ?InternPool.Index = if (lgs_info) |info| info.struct_ip else null;
             const ptr_is_mut = isMutablePtrOrSlice(effective_ty, self.zcu);
             const child_has_mut_ptr = !is_sync and typeHasMutablePtr(self.zcu, child, 0);
-            const is_slice_ty = u.isSlice(self.zcu);
 
             for (self.getPlaces(ref)) |p| {
                 const is_local = p.root == .local_alloc and
@@ -1738,6 +1925,7 @@ const Checker = struct {
                     .is_local_stack = is_local,
                     .local_alloc_idx = if (is_local) p.root.local_alloc else null,
                     .borrow_loc = self.diagLoc(),
+                    .lock_guarded_struct = lgs_ip,
                 });
             }
             return;
@@ -1817,6 +2005,8 @@ const Checker = struct {
                         }
                     }
                 }
+            } else if (!had_inst_borrows and p.root != .local_alloc) {
+                try self.collectTypePtrBorrows(p, effective_ty, out, depth);
             }
         }
     }
@@ -1863,7 +2053,7 @@ const Checker = struct {
     }
 
     fn collectSpawnBorrows(
-        self: *const Checker,
+        self: *Checker,
         state: *const AnalysisState,
         args_ref: Air.Inst.Ref,
         args_ty: Type,
@@ -1995,11 +2185,36 @@ const Checker = struct {
         );
     }
 
+    const SyncAccessKind = enum {
+        none,
+        sync_type,
+        verified_lgs_method,
+    };
+
     fn checkParentAccessWithSync(
         self: *const Checker,
         state: *const AnalysisState,
         place: Place,
         target_sync: bool,
+        is_write: bool,
+        is_atomic_op: bool,
+        report_errors: bool,
+    ) Zcu.SemaError!void {
+        return self.checkParentAccessWithSyncKind(
+            state,
+            place,
+            if (target_sync) .sync_type else .none,
+            is_write,
+            is_atomic_op,
+            report_errors,
+        );
+    }
+
+    fn checkParentAccessWithSyncKind(
+        self: *const Checker,
+        state: *const AnalysisState,
+        place: Place,
+        sync_kind: SyncAccessKind,
         is_write: bool,
         is_atomic_op: bool,
         report_errors: bool,
@@ -2010,9 +2225,26 @@ const Checker = struct {
             if (!ts.borrowing) continue;
             const meta = self.thread_metas.items[raw_tid];
             for (meta.borrows) |ab| {
-                if (ab.is_sync and (target_sync or is_atomic_op or !self.cur_is_zest)) continue;
                 if (!is_write and !ab.is_mut) continue;
                 if (!placesOverlap(place, ab.place)) continue;
+                if (ab.lock_guarded_struct) |lgs_ip| {
+                    const info_opt = self.lock_guarded_cache.get(lgs_ip) orelse null;
+                    if (info_opt) |info| {
+                        if (self.cur_lgs_inline_ns != null and self.cur_lgs_inline_ns.? == info.namespace) {
+                            continue;
+                        }
+                        if (sync_kind == .verified_lgs_method) {
+                            continue;
+                        }
+                        if (!info.placeTouchesLockField(place, ab.place) and
+                            (sync_kind == .sync_type or ((is_atomic_op or !self.cur_is_zest) and info.placeTargetsNonLockSyncField(self.zcu, place, ab.place))))
+                        {
+                            continue;
+                        }
+                    }
+                } else if (ab.is_sync and (sync_kind != .none or is_atomic_op or !self.cur_is_zest)) {
+                    continue;
+                }
 
                 const note: ?Note = .{
                     .src_loc = ZestCommon.resolveLoc(self.zcu, ab.borrow_loc),
@@ -2233,121 +2465,200 @@ const Checker = struct {
         return null;
     }
 
-    fn zirBodyLooksSynchronized(zcu: *Zcu, zir: *const Zir, body: []const Zir.Inst.Index, scope: ?*const ScopeRef, depth: u8) bool {
-        if (depth >= 4) return false;
+    fn isSyncTypeBaseName(name: []const u8) bool {
+        return std.mem.eql(u8, name, "Mutex") or
+            std.mem.eql(u8, name, "RwLock") or
+            std.mem.eql(u8, name, "Semaphore") or
+            std.mem.eql(u8, name, "ResetEvent") or
+            std.mem.eql(u8, name, "Condition") or
+            std.mem.eql(u8, name, "Futex");
+    }
+
+    fn zirRefLooksSynchronized(zcu: *Zcu, file_idx: Zcu.File.Index, zir: *const Zir, ref: Zir.Inst.Ref, scope: ?*const ScopeRef, depth: u8) bool {
+        if (depth >= 8) return false;
+        const inst = ref.toIndexAllowNone() orelse return false;
         const tags = zir.instructions.items(.tag);
         const datas = zir.instructions.items(.data);
-        var saw_std = false;
-        var saw_atomic = false;
-        var saw_sync_ns = false;
-        var saw_value = false;
+        const idx = @backingInt(inst);
+        const tag = tags[idx];
+        const data = datas[idx];
+        switch (tag) {
+            .as_node, .as_shift_operand => {
+                const as_d = zir.extraData(Zir.Inst.As, data.pl_node.payload_index).data;
+                return zirRefLooksSynchronized(zcu, file_idx, zir, as_d.dest_type, scope, depth + 1) or
+                    zirRefLooksSynchronized(zcu, file_idx, zir, as_d.operand, scope, depth + 1);
+            },
+            .struct_init_empty => return zirRefLooksSynchronized(zcu, file_idx, zir, data.un_node.operand, scope, depth + 1),
+            .struct_init, .struct_init_ref => {
+                const ex = zir.extraData(Zir.Inst.StructInit, data.pl_node.payload_index);
+                if (ex.data.fields_len == 0) return false;
+                const item = zir.extraData(Zir.Inst.StructInit.Item, ex.end).data;
+                const ft_idx = @backingInt(item.field_type);
+                if (tags[ft_idx] == .struct_init_field_type) {
+                    const ft = zir.extraData(Zir.Inst.FieldType, datas[ft_idx].pl_node.payload_index).data;
+                    return zirRefLooksSynchronized(zcu, file_idx, zir, ft.container_type, scope, depth + 1);
+                }
+                return false;
+            },
+            .field_ptr_load, .field_ptr => {
+                const f = zir.extraData(Zir.Inst.Field, data.pl_node.payload_index).data;
+                const name = zir.nullTerminatedString(f.field_name_start);
+                if (std.mem.eql(u8, name, "Value") or isSyncTypeBaseName(name)) {
+                    if (f.lhs.toIndexAllowNone()) |li| {
+                        const ltag = tags[@backingInt(li)];
+                        if (ltag == .field_ptr_load or ltag == .field_ptr) {
+                            const lf = zir.extraData(Zir.Inst.Field, datas[@backingInt(li)].pl_node.payload_index).data;
+                            const lname = zir.nullTerminatedString(lf.field_name_start);
+                            if (std.mem.eql(u8, name, "Value") and std.mem.eql(u8, lname, "atomic")) return true;
+                            if (isSyncTypeBaseName(name) and (std.mem.eql(u8, lname, "atomic") or std.mem.eql(u8, lname, "Io") or std.mem.eql(u8, lname, "Thread"))) return true;
+                        } else if (ltag == .decl_val or ltag == .decl_ref) {
+                            const lname = datas[@backingInt(li)].str_tok.get(zir.*);
+                            if (std.mem.eql(u8, name, "Value") and std.mem.eql(u8, lname, "atomic")) return true;
+                            if (isSyncTypeBaseName(name) and (std.mem.eql(u8, lname, "atomic") or std.mem.eql(u8, lname, "Io") or std.mem.eql(u8, lname, "Thread"))) return true;
+                        }
+                    }
+                }
+                if (resolveZirTypeInstTarget(zcu, file_idx, zir, inst, scope, 0)) |target| {
+                    return targetLooksSynchronized(zcu, target, depth + 1);
+                }
+                return false;
+            },
+            .field_call => {
+                const fc = zir.extraData(Zir.Inst.FieldCall, data.pl_node.payload_index).data;
+                const name = zir.nullTerminatedString(fc.field_name_start);
+                if (std.mem.eql(u8, name, "Value")) {
+                    if (fc.obj_ptr.toIndexAllowNone()) |oi| {
+                        if (tags[@backingInt(oi)] == .field_ptr_load or tags[@backingInt(oi)] == .field_ptr) {
+                            const lf = zir.extraData(Zir.Inst.Field, datas[@backingInt(oi)].pl_node.payload_index).data;
+                            if (std.mem.eql(u8, zir.nullTerminatedString(lf.field_name_start), "atomic")) return true;
+                        } else if (tags[@backingInt(oi)] == .decl_val or tags[@backingInt(oi)] == .decl_ref) {
+                            if (std.mem.eql(u8, datas[@backingInt(oi)].str_tok.get(zir.*), "atomic")) return true;
+                        }
+                    }
+                }
+                if (std.mem.eql(u8, name, "init")) {
+                    return zirRefLooksSynchronized(zcu, file_idx, zir, fc.obj_ptr, scope, depth + 1);
+                }
+                return false;
+            },
+            .call => {
+                const c = zir.extraData(Zir.Inst.Call, data.pl_node.payload_index).data;
+                return zirRefLooksSynchronized(zcu, file_idx, zir, c.callee, scope, depth + 1);
+            },
+            .block, .block_inline => {
+                const ex = zir.extraData(Zir.Inst.Block, data.pl_node.payload_index);
+                return zirBlockBreaksLookSynchronized(zcu, file_idx, zir, inst, zir.bodySlice(ex.end, ex.data.body_len), scope, depth + 1);
+            },
+            .block_comptime => {
+                const ex = zir.extraData(Zir.Inst.BlockComptime, data.pl_node.payload_index);
+                return zirBlockBreaksLookSynchronized(zcu, file_idx, zir, inst, zir.bodySlice(ex.end, ex.data.body_len), scope, depth + 1);
+            },
+            .decl_val, .decl_ref => {
+                const name = data.str_tok.get(zir.*);
+                if (scope) |sc| {
+                    if (lookupInScopeChain(zcu, sc, name)) |target| {
+                        return targetLooksSynchronized(zcu, target, depth + 1);
+                    }
+                }
+                return false;
+            },
+            else => return false,
+        }
+    }
+
+    fn zirBlockBreaksLookSynchronized(
+        zcu: *Zcu,
+        file_idx: Zcu.File.Index,
+        zir: *const Zir,
+        target_block: Zir.Inst.Index,
+        body: []const Zir.Inst.Index,
+        scope: ?*const ScopeRef,
+        depth: u8,
+    ) bool {
+        if (depth >= 8) return false;
+        const tags = zir.instructions.items(.tag);
+        const datas = zir.instructions.items(.data);
+        var saw_any = false;
         for (body) |inst| {
-            const tag = tags[@backingInt(inst)];
-            const data = datas[@backingInt(inst)];
+            const idx = @backingInt(inst);
+            const tag = tags[idx];
+            const data = datas[idx];
             switch (tag) {
-                .field_ptr_load, .field_ptr, .decl_literal, .decl_literal_no_coerce => {
-                    const f = zir.extraData(Zir.Inst.Field, data.pl_node.payload_index).data;
-                    const name = zir.nullTerminatedString(f.field_name_start);
-                    if (std.mem.eql(u8, name, "atomic")) saw_atomic = true;
-                    if (std.mem.eql(u8, name, "Io") or std.mem.eql(u8, name, "Thread")) saw_sync_ns = true;
-                    if (std.mem.eql(u8, name, "Value") and saw_atomic) return true;
-                    if ((saw_std or saw_sync_ns or saw_atomic) and
-                        (std.mem.eql(u8, name, "Mutex") or
-                            std.mem.eql(u8, name, "RwLock") or
-                            std.mem.eql(u8, name, "Semaphore") or
-                            std.mem.eql(u8, name, "ResetEvent") or
-                            std.mem.eql(u8, name, "Condition") or
-                            std.mem.eql(u8, name, "Futex")))
-                    {
-                        return true;
+                .@"break", .break_inline => {
+                    const b_target = zir.extraData(Zir.Inst.Break, data.@"break".payload_index).data.block_inst;
+                    if (b_target == target_block) {
+                        if (!zirRefLooksSynchronized(zcu, file_idx, zir, data.@"break".operand, scope, depth + 1)) return false;
+                        saw_any = true;
                     }
                 },
-                .field_call => {
-                    const pl = data.pl_node;
-                    const fc = zir.extraData(Zir.Inst.FieldCall, pl.payload_index);
-                    const name = zir.nullTerminatedString(fc.data.field_name_start);
-                    if (std.mem.eql(u8, name, "Value")) {
-                        saw_value = true;
-                        if (saw_atomic) return true;
-                    }
-                    if (std.mem.eql(u8, name, "init") and saw_atomic and saw_value) return true;
-                    const args_len = fc.data.flags.args_len;
-                    if (args_len > 0) {
-                        const final_off = zir.extra[fc.end + args_len - 1];
-                        const args_body = zir.bodySlice(fc.end + args_len, final_off - args_len);
-                        if (zirBodyLooksSynchronized(zcu, zir, args_body, scope, depth + 1)) return true;
-                    }
-                },
-                .call => {
-                    const pl = data.pl_node;
-                    const c = zir.extraData(Zir.Inst.Call, pl.payload_index);
-                    const args_len = c.data.flags.args_len;
-                    if (c.data.callee.toIndexAllowNone()) |ci| {
-                        if (tags[@backingInt(ci)] == .field_ptr_load or tags[@backingInt(ci)] == .field_ptr) {
-                            const f = zir.extraData(Zir.Inst.Field, datas[@backingInt(ci)].pl_node.payload_index).data;
-                            if (std.mem.eql(u8, zir.nullTerminatedString(f.field_name_start), "Value")) saw_value = true;
-                        }
-                    }
-                    if (saw_atomic and saw_value) return true;
-                    if (args_len > 0) {
-                        const final_off = zir.extra[c.end + args_len - 1];
-                        const args_body = zir.bodySlice(c.end + args_len, final_off - args_len);
-                        if (zirBodyLooksSynchronized(zcu, zir, args_body, scope, depth + 1)) return true;
-                    }
-                },
-                .block, .block_inline => {
-                    const ex = zir.extraData(Zir.Inst.Block, data.pl_node.payload_index);
-                    if (zirBodyLooksSynchronized(zcu, zir, zir.bodySlice(ex.end, ex.data.body_len), scope, depth + 1)) return true;
-                },
-                .block_comptime => {
-                    const ex = zir.extraData(Zir.Inst.BlockComptime, data.pl_node.payload_index);
-                    if (zirBodyLooksSynchronized(zcu, zir, zir.bodySlice(ex.end, ex.data.body_len), scope, depth + 1)) return true;
-                },
-                .decl_val, .decl_ref => {
-                    const name = data.str_tok.get(zir.*);
-                    if (std.mem.eql(u8, name, "std")) saw_std = true;
-                    if (std.mem.eql(u8, name, "atomic")) saw_atomic = true;
-                    if (scope) |sc| {
-                        if (lookupInScopeChain(zcu, sc, name)) |target| {
-                            switch (target) {
-                                .nav => |tnav| {
-                                    if (zcu.intern_pool.getNav(tnav).resolved) |r| {
-                                        if (r.value != .none and r.type == .type_type and !zcu.intern_pool.isUndef(r.value)) {
-                                            if (isSynchronizedType(.fromInterned(r.value), zcu, 0)) return true;
-                                        }
-                                    } else if (zcu.intern_pool.getNav(tnav).analysis) |ta| {
-                                        if (ta.zir_index.resolveFull(&zcu.intern_pool)) |tres| {
-                                            if (zcu.fileByIndex(tres.file).zir) |*tzir| {
-                                                if (tzir.instructions.items(.tag)[@backingInt(tres.inst)] == .declaration) {
-                                                    const tdecl = tzir.getDeclaration(tres.inst);
-                                                    if (tdecl.kind == .@"const") {
-                                                        if (tdecl.value_body) |tvb| {
-                                                            if (zirBodyLooksSynchronized(zcu, tzir, tvb, sc, depth + 1)) return true;
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                },
-                                .zir_decl => |zd| {
-                                    if (zcu.fileByIndex(zd.file).zir) |*tzir| {
-                                        const tdecl = tzir.getDeclaration(zd.inst);
-                                        if (tdecl.kind == .@"const") {
-                                            if (tdecl.value_body) |tvb| {
-                                                if (zirBodyLooksSynchronized(zcu, tzir, tvb, zd.parent_scope, depth + 1)) return true;
-                                            }
-                                        }
-                                    }
-                                },
-                            }
-                        }
-                    }
+                .condbr, .condbr_inline => {
+                    const ex = zir.extraData(Zir.Inst.CondBr, data.pl_node.payload_index);
+                    const tb = zir.bodySlice(ex.end, ex.data.then_body_len);
+                    const eb = zir.bodySlice(ex.end + tb.len, ex.data.else_body_len);
+                    if (zirBlockBreaksLookSynchronized(zcu, file_idx, zir, target_block, tb, scope, depth + 1)) saw_any = true else return false;
+                    if (zirBlockBreaksLookSynchronized(zcu, file_idx, zir, target_block, eb, scope, depth + 1)) saw_any = true else return false;
                 },
                 else => {},
             }
         }
-        return false;
+        return saw_any;
+    }
+
+    fn targetLooksSynchronized(zcu: *Zcu, target: DeclTarget, depth: u8) bool {
+        if (depth >= 8) return false;
+        const ip = &zcu.intern_pool;
+        switch (target) {
+            .nav => |tnav| {
+                if (ip.getNav(tnav).resolved) |r| {
+                    if (r.value != .none and r.type == .type_type and !ip.isUndef(r.value)) {
+                        return isSynchronizedType(.fromInterned(r.value), zcu, 0);
+                    }
+                    const rty: Type = .fromInterned(r.type);
+                    if (!isPoisonOrNone(rty) and rty.zigTypeTag(zcu) != .type and rty.zigTypeTag(zcu) != .@"fn") {
+                        return isSynchronizedType(rty, zcu, 0);
+                    }
+                    return false;
+                } else if (ip.getNav(tnav).analysis) |ta| {
+                    if (ta.zir_index.resolveFull(ip)) |tres| {
+                        if (zcu.fileByIndex(tres.file).zir) |*tzir| {
+                            if (tzir.instructions.items(.tag)[@backingInt(tres.inst)] == .declaration) {
+                                const tdecl = tzir.getDeclaration(tres.inst);
+                                if (tdecl.kind == .@"const") {
+                                    const nsc: ScopeRef = .{ .zcu_ns = ta.namespace };
+                                    if (tdecl.type_body) |ttb| {
+                                        return zirBodyLooksSynchronized(zcu, tres.file, tzir, ttb, &nsc, depth + 1);
+                                    }
+                                    if (tdecl.value_body) |tvb| {
+                                        return zirBodyLooksSynchronized(zcu, tres.file, tzir, tvb, &nsc, depth + 1);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return false;
+            },
+            .zir_decl => |zd| {
+                if (zcu.fileByIndex(zd.file).zir) |*tzir| {
+                    const tdecl = tzir.getDeclaration(zd.inst);
+                    if (tdecl.kind == .@"const") {
+                        if (tdecl.type_body) |ttb| {
+                            return zirBodyLooksSynchronized(zcu, zd.file, tzir, ttb, zd.parent_scope, depth + 1);
+                        }
+                        if (tdecl.value_body) |tvb| {
+                            return zirBodyLooksSynchronized(zcu, zd.file, tzir, tvb, zd.parent_scope, depth + 1);
+                        }
+                    }
+                }
+                return false;
+            },
+        }
+    }
+
+    fn zirBodyLooksSynchronized(zcu: *Zcu, file_idx: Zcu.File.Index, zir: *const Zir, body: []const Zir.Inst.Index, scope: ?*const ScopeRef, depth: u8) bool {
+        if (depth >= 8 or body.len == 0) return false;
+        const res_ref = ZirMethodVerifier.argBodyResultRef(zir, body);
+        return zirRefLooksSynchronized(zcu, file_idx, zir, res_ref, scope, depth);
     }
 
     fn targetHasMutablePtrType(zcu: *Zcu, target: DeclTarget, depth: u8) bool {
@@ -2488,7 +2799,7 @@ const Checker = struct {
         depth: u8,
     ) bool {
         if (depth >= 8) return false;
-        if (zirBodyLooksSynchronized(zcu, zir, body, scope, 0)) return false;
+        if (zirBodyLooksSynchronized(zcu, file_idx, zir, body, scope, 0)) return false;
         const tags = zir.instructions.items(.tag);
         const datas = zir.instructions.items(.data);
         for (body) |inst| {
@@ -2591,10 +2902,9 @@ const Checker = struct {
                 if (decl.kind != .@"var" or decl.is_threadlocal) return false;
                 const sc: ScopeRef = .{ .zcu_ns = a.namespace };
                 if (decl.type_body) |tb| {
-                    if (zirBodyLooksSynchronized(zcu, zir, tb, &sc, 0)) return false;
-                }
-                if (decl.value_body) |vb| {
-                    if (zirBodyLooksSynchronized(zcu, zir, vb, &sc, 0)) return false;
+                    if (zirBodyLooksSynchronized(zcu, res.file, zir, tb, &sc, 0)) return false;
+                } else if (decl.value_body) |vb| {
+                    if (zirBodyLooksSynchronized(zcu, res.file, zir, vb, &sc, 0)) return false;
                 }
                 return true;
             },
@@ -2605,10 +2915,9 @@ const Checker = struct {
                 const decl = zir.getDeclaration(zd.inst);
                 if (decl.kind != .@"var" or decl.is_threadlocal) return false;
                 if (decl.type_body) |tb| {
-                    if (zirBodyLooksSynchronized(zcu, zir, tb, zd.parent_scope, 0)) return false;
-                }
-                if (decl.value_body) |vb| {
-                    if (zirBodyLooksSynchronized(zcu, zir, vb, zd.parent_scope, 0)) return false;
+                    if (zirBodyLooksSynchronized(zcu, zd.file, zir, tb, zd.parent_scope, 0)) return false;
+                } else if (decl.value_body) |vb| {
+                    if (zirBodyLooksSynchronized(zcu, zd.file, zir, vb, zd.parent_scope, 0)) return false;
                 }
                 return true;
             },
@@ -2638,11 +2947,11 @@ const Checker = struct {
                 if (decl.is_threadlocal) return false;
                 const sc: ScopeRef = .{ .zcu_ns = a.namespace };
                 if (decl.type_body) |tb| {
-                    if (zirBodyLooksSynchronized(zcu, zir, tb, &sc, 0)) return false;
+                    if (zirBodyLooksSynchronized(zcu, res.file, zir, tb, &sc, 0)) return false;
                     if (zirBodyHasMutablePtrType(zcu, res.file, zir, tb, &sc, 0)) return true;
                 }
                 if (decl.value_body) |vb| {
-                    if (zirBodyLooksSynchronized(zcu, zir, vb, &sc, 0)) return false;
+                    if (decl.type_body == null and zirBodyLooksSynchronized(zcu, res.file, zir, vb, &sc, 0)) return false;
                     if (decl.kind == .@"const" and zirBodyRefersUnsyncGlobalRef(zcu, zir, vb, &sc)) return true;
                 }
                 return false;
@@ -2654,11 +2963,11 @@ const Checker = struct {
                 const decl = zir.getDeclaration(zd.inst);
                 if (decl.is_threadlocal) return false;
                 if (decl.type_body) |tb| {
-                    if (zirBodyLooksSynchronized(zcu, zir, tb, zd.parent_scope, 0)) return false;
+                    if (zirBodyLooksSynchronized(zcu, zd.file, zir, tb, zd.parent_scope, 0)) return false;
                     if (zirBodyHasMutablePtrType(zcu, zd.file, zir, tb, zd.parent_scope, 0)) return true;
                 }
                 if (decl.value_body) |vb| {
-                    if (zirBodyLooksSynchronized(zcu, zir, vb, zd.parent_scope, 0)) return false;
+                    if (decl.type_body == null and zirBodyLooksSynchronized(zcu, zd.file, zir, vb, zd.parent_scope, 0)) return false;
                     if (decl.kind == .@"const" and zirBodyRefersUnsyncGlobalRef(zcu, zir, vb, zd.parent_scope)) return true;
                 }
                 return false;
@@ -2750,6 +3059,11 @@ const Checker = struct {
     };
 
     fn resolveTargetToZirFunc(arena: Allocator, zcu: *Zcu, fallback_owner_nav: InternPool.Nav.Index, target: DeclTarget) Allocator.Error!?ZirCalleeTarget {
+        return resolveTargetToZirFuncDepth(arena, zcu, fallback_owner_nav, target, 0);
+    }
+
+    fn resolveTargetToZirFuncDepth(arena: Allocator, zcu: *Zcu, fallback_owner_nav: InternPool.Nav.Index, target: DeclTarget, depth: u8) Allocator.Error!?ZirCalleeTarget {
+        if (depth >= 8) return null;
         const ip = &zcu.intern_pool;
         switch (target) {
             .nav => |nav| {
@@ -2800,6 +3114,14 @@ const Checker = struct {
                         };
                     }
                 }
+                const alias_ref = ZirMethodVerifier.argBodyResultRef(zir, vb);
+                if (alias_ref.toIndexAllowNone()) |ai| {
+                    const sc = try arena.create(ScopeRef);
+                    sc.* = .{ .zcu_ns = a.namespace };
+                    if (resolveZirTypeInstTarget(zcu, res.file, zir, ai, sc, 0)) |alias_target| {
+                        return resolveTargetToZirFuncDepth(arena, zcu, nav, alias_target, depth + 1);
+                    }
+                }
                 return null;
             },
             .zir_decl => |zd| {
@@ -2824,22 +3146,3527 @@ const Checker = struct {
                         };
                     }
                 }
+                const alias_ref = ZirMethodVerifier.argBodyResultRef(zir, vb);
+                if (alias_ref.toIndexAllowNone()) |ai| {
+                    if (resolveZirTypeInstTarget(zcu, zd.file, zir, ai, zd.parent_scope, 0)) |alias_target| {
+                        return resolveTargetToZirFuncDepth(arena, zcu, fallback_owner_nav, alias_target, depth + 1);
+                    }
+                }
                 return null;
             },
         }
     }
 
+    // -----------------------------------------------------------------------
+    // Pure-Zig Lock-Guarded Struct Verification (zest-168)
+    // -----------------------------------------------------------------------
+
+    fn calleeNamespace(zcu: *Zcu, callee: Air.Inst.Ref) ?Zcu.Namespace.Index {
+        const ip = &zcu.intern_pool;
+        const nav = resolveCalleeNav(zcu, callee) orelse return null;
+        const nav_obj = ip.getNav(nav);
+        if (nav_obj.analysis) |a| return a.namespace;
+        if (nav_obj.resolved) |r| {
+            if (resolveFuncIp(zcu, r.value)) |fip| {
+                return funcNamespace(zcu, fip);
+            }
+        }
+        return null;
+    }
+
+    fn calleeMethodName(zcu: *const Zcu, callee: Air.Inst.Ref) ?[]const u8 {
+        const ip = &zcu.intern_pool;
+        const nav = resolveCalleeNav(zcu, callee) orelse return null;
+        return ip.getNav(nav).name.toSlice(ip);
+    }
+
+    fn classifyLockFieldKind(ty: Type, zcu: *const Zcu) ?LockKind {
+        if (isPoisonOrNone(ty)) return null;
+        const ip = &zcu.intern_pool;
+        switch (ty.zigTypeTag(zcu)) {
+            .@"enum" => {
+                const fqn = ip.loadEnumType(ty.toIntern()).fqn.toSlice(ip);
+                if (std.mem.eql(u8, fqn, "atomic.Mutex") or std.mem.endsWith(u8, fqn, ".atomic.Mutex")) {
+                    return .mutex;
+                }
+                return null;
+            },
+            .@"struct" => {
+                if (ty.isTuple(zcu)) return null;
+                const fqn = structFqn(ty, zcu) orelse return null;
+                if (std.mem.eql(u8, fqn, "atomic.Mutex") or std.mem.endsWith(u8, fqn, ".atomic.Mutex") or
+                    std.mem.eql(u8, fqn, "Io.Mutex") or std.mem.endsWith(u8, fqn, ".Io.Mutex") or
+                    std.mem.eql(u8, fqn, "Thread.Mutex") or std.mem.endsWith(u8, fqn, ".Thread.Mutex"))
+                {
+                    return .mutex;
+                }
+                if (std.mem.eql(u8, fqn, "Io.RwLock") or std.mem.endsWith(u8, fqn, ".Io.RwLock") or
+                    std.mem.eql(u8, fqn, "Thread.RwLock") or std.mem.endsWith(u8, fqn, ".Thread.RwLock"))
+                {
+                    return .rwlock;
+                }
+                return null;
+            },
+            else => return null,
+        }
+    }
+
+    fn isStdIoHandleType(ty: Type, zcu: *const Zcu) bool {
+        const u = unwrapOptAndErr(ty, zcu);
+        if (isPoisonOrNone(u) or u.zigTypeTag(zcu) != .@"struct") return false;
+        const ip = &zcu.intern_pool;
+        const st = ip.loadStructType(u.toIntern());
+        const fqn = st.fqn.toSlice(ip);
+        if (!std.mem.eql(u8, fqn, "Io") and !std.mem.endsWith(u8, fqn, ".Io")) return false;
+        const zir_res = st.zir_index.resolveFull(ip) orelse return false;
+        return zcu.fileByIndex(zir_res.file).mod == zcu.std_mod;
+    }
+
+    fn isIoLockFieldType(ty: Type, zcu: *const Zcu) bool {
+        const fqn = structFqn(ty, zcu) orelse return false;
+        return std.mem.eql(u8, fqn, "Io.Mutex") or std.mem.endsWith(u8, fqn, ".Io.Mutex") or
+            std.mem.eql(u8, fqn, "Io.RwLock") or std.mem.endsWith(u8, fqn, ".Io.RwLock");
+    }
+
+    fn isAtomicValueLockCandidate(ty: Type, zcu: *const Zcu) bool {
+        if (isPoisonOrNone(ty) or ty.zigTypeTag(zcu) != .@"struct" or ty.isTuple(zcu)) return false;
+        const fqn = structFqn(ty, zcu) orelse return false;
+        if (!fqnMatchesPrefix(fqn, "atomic.Value(")) return false;
+        const ip = &zcu.intern_pool;
+        const st = ip.loadStructType(ty.toIntern());
+        if (!structFieldsAreResolved(st, ip) or st.field_types.len != 1) return false;
+        const raw_ty: Type = .fromInterned(st.field_types.get(ip)[0]);
+        if (isPoisonOrNone(raw_ty)) return false;
+        return switch (raw_ty.zigTypeTag(zcu)) {
+            .int, .bool, .@"enum" => true,
+            else => false,
+        };
+    }
+
+    fn verifyLockGuardedStruct(self: *Checker, ty: Type) ?LockGuardedInfo {
+        const u = unwrapOptAndErr(ty, self.zcu);
+        if (isPoisonOrNone(u) or u.zigTypeTag(self.zcu) != .@"struct" or u.isTuple(self.zcu)) return null;
+        const u_ip = u.toIntern();
+        if (self.lock_guarded_cache.get(u_ip)) |cached| return cached;
+
+        // Cycle guard before analyzing methods
+        self.lock_guarded_cache.put(self.arena, u_ip, null) catch return null;
+
+        if (isSynchronizedType(u, self.zcu, 0)) return null;
+        const ip = &self.zcu.intern_pool;
+        const st = ip.loadStructType(u_ip);
+        if (st.is_reified or st.layout == .@"packed" or !structFieldsAreResolved(st, ip)) return null;
+        const zir_res = st.zir_index.resolveFull(ip) orelse return null;
+        const decl_file = self.zcu.fileByIndex(zir_res.file);
+        const decl_zir = if (decl_file.zir) |*z| z else return null;
+        if (decl_zir.instructions.items(.tag)[@backingInt(zir_res.inst)] != .extended or
+            decl_zir.instructions.items(.data)[@backingInt(zir_res.inst)].extended.opcode != .struct_decl)
+        {
+            return null;
+        }
+
+        const fnames = st.field_names.get(ip);
+        const ftypes = st.field_types.get(ip);
+        if (fnames.len != ftypes.len or ftypes.len == 0) return null;
+
+        const MutexCand = struct { name: []const u8, idx: u32, kind: LockKind, is_io: bool };
+        const AtomicCand = struct { name: []const u8, idx: u32 };
+        var mutex_cands: std.ArrayList(MutexCand) = .empty;
+        var atomic_cands: std.ArrayList(AtomicCand) = .empty;
+        var sync_fields: std.ArrayList([]const u8) = .empty;
+        var non_sync_fields: std.ArrayList([]const u8) = .empty;
+
+        for (fnames, ftypes, 0..) |fname_nts, fty_ip, fi| {
+            const fname = fname_nts.toSlice(ip);
+            const fty: Type = .fromInterned(fty_ip);
+            if (ZestCommon.typeCanContainPtrOrSlice(fty, self.zcu, 0, .{ .allow_opaque = true, .max_depth = 8 })) {
+                return null;
+            }
+            if (typeContainsFnPtr(fty, self.zcu, 0)) {
+                return null;
+            }
+            if (isNonSendType(fty, self.zcu, 0) != null) return null;
+
+            if (classifyLockFieldKind(fty, self.zcu)) |lk| {
+                mutex_cands.append(self.arena, .{
+                    .name = fname,
+                    .idx = @intCast(fi),
+                    .kind = lk,
+                    .is_io = isIoLockFieldType(fty, self.zcu),
+                }) catch return null;
+            }
+            if (isAtomicValueLockCandidate(fty, self.zcu)) {
+                atomic_cands.append(self.arena, .{ .name = fname, .idx = @intCast(fi) }) catch return null;
+            }
+            if (isSynchronizedType(fty, self.zcu, 0)) {
+                sync_fields.append(self.arena, fname) catch return null;
+            } else {
+                non_sync_fields.append(self.arena, fname) catch return null;
+            }
+        }
+
+        if (non_sync_fields.items.len == 0) return null;
+
+        const filterSyncFields = struct {
+            fn call(arena: Allocator, all_sync: []const []const u8, lock_name: []const u8) ?[]const []const u8 {
+                var out: std.ArrayList([]const u8) = .empty;
+                for (all_sync) |sf| {
+                    if (!std.mem.eql(u8, sf, lock_name)) {
+                        out.append(arena, sf) catch return null;
+                    }
+                }
+                return out.items;
+            }
+        }.call;
+
+        var info: LockGuardedInfo = undefined;
+        var lock_field_is_io = false;
+        if (mutex_cands.items.len == 1) {
+            const non_lock_sync = filterSyncFields(self.arena, sync_fields.items, mutex_cands.items[0].name) orelse return null;
+            info = .{
+                .struct_ip = u_ip,
+                .namespace = st.namespace,
+                .lock_field_name = mutex_cands.items[0].name,
+                .lock_field_idx = mutex_cands.items[0].idx,
+                .lock_kind = mutex_cands.items[0].kind,
+                .sync_fields = non_lock_sync,
+                .non_sync_fields = non_sync_fields.items,
+            };
+            lock_field_is_io = mutex_cands.items[0].is_io;
+        } else if (mutex_cands.items.len == 0 and atomic_cands.items.len > 0) {
+            const lock_nav = lookupNavInSingleNamespace(self.zcu, st.namespace, "lock") orelse return null;
+            const unlock_nav = lookupNavInSingleNamespace(self.zcu, st.namespace, "unlock") orelse return null;
+            var matched_field: ?[]const u8 = null;
+            for (atomic_cands.items) |cand| {
+                const non_lock_sync = filterSyncFields(self.arena, sync_fields.items, cand.name) orelse return null;
+                var cand_info: LockGuardedInfo = .{
+                    .struct_ip = u_ip,
+                    .namespace = st.namespace,
+                    .lock_field_name = cand.name,
+                    .lock_field_idx = cand.idx,
+                    .lock_kind = .spinlock,
+                    .lock_fn_name = "lock",
+                    .unlock_fn_name = "unlock",
+                    .sync_fields = non_lock_sync,
+                    .non_sync_fields = non_sync_fields.items,
+                };
+                var verifier: ZirMethodVerifier = .{
+                    .checker = self,
+                    .info = cand_info,
+                    .struct_zir_file = zir_res.file,
+                    .struct_zir_inst = zir_res.inst,
+                    .lock_field_is_io = false,
+                };
+                if (verifier.verifySpinlockPair(lock_nav, unlock_nav)) {
+                    matched_field = cand.name;
+                    info = cand_info;
+                    break;
+                }
+                _ = &cand_info;
+            }
+            if (matched_field == null) return null;
+        } else {
+            return null;
+        }
+
+        var verifier: ZirMethodVerifier = .{
+            .checker = self,
+            .info = info,
+            .struct_zir_file = zir_res.file,
+            .struct_zir_inst = zir_res.inst,
+            .lock_field_is_io = lock_field_is_io,
+        };
+        if (!verifier.verifyAllNamespaceDecls()) return null;
+
+        self.lock_guarded_cache.put(self.arena, u_ip, info) catch return null;
+        return info;
+    }
+
+    const ZirMethodVerifier = struct {
+        checker: *Checker,
+        info: LockGuardedInfo,
+        struct_zir_file: Zcu.File.Index,
+        struct_zir_inst: Zir.Inst.Index,
+        lock_field_is_io: bool,
+        method_summaries: std.AutoHashMapUnmanaged(InternPool.Nav.Index, MethodSummary) = .empty,
+
+        const LockState = enum {
+            unlocked,
+            locked_exclusive,
+            locked_shared,
+            maybe,
+
+            fn join(a: LockState, b: LockState) LockState {
+                if (a == b) return a;
+                return .maybe;
+            }
+        };
+
+        const MethodSummary = enum {
+            visiting,
+            sync_only,
+            balanced,
+            invalid,
+        };
+
+        const MethodEnv = struct {
+            held: [4]LockState = .{ .unlocked, .unlocked, .unlocked, .unlocked },
+            reachable: bool = true,
+
+            fn eql(a: MethodEnv, b: MethodEnv, n: usize) bool {
+                if (a.reachable != b.reachable) return false;
+                for (0..n) |i| {
+                    if (a.held[i] != b.held[i]) return false;
+                }
+                return true;
+            }
+
+            fn joinFrom(dst: *MethodEnv, src: MethodEnv, n: usize) bool {
+                if (!src.reachable) return false;
+                if (!dst.reachable) {
+                    dst.* = src;
+                    return true;
+                }
+                var changed = false;
+                for (0..n) |i| {
+                    const next = LockState.join(dst.held[i], src.held[i]);
+                    if (next != dst.held[i]) {
+                        dst.held[i] = next;
+                        changed = true;
+                    }
+                }
+                return changed;
+            }
+        };
+
+        const TryLockKind = enum {
+            boolean,
+            opt_cmpxchg,
+            swap,
+        };
+
+        const InstVal = union(enum) {
+            self_ptr: struct { self_idx: u2, is_mut: bool },
+            self_field_ptr: struct { self_idx: u2, is_lock_field: bool, is_sync: bool, sub_field: bool },
+            anytype_param,
+            local_alloc: Zir.Inst.Index,
+            may_alias_self,
+            try_lock_res: struct {
+                self_idx: u2,
+                lock_mode: LockState,
+                kind: TryLockKind,
+                true_means_locked: bool,
+            },
+            fallible_lock_res: struct {
+                self_idx: u2,
+                lock_mode: LockState,
+            },
+        };
+
+        const BlockExitVal = struct {
+            set: bool = false,
+            val: ?InstVal = null,
+        };
+
+        const SpinlockMode = enum {
+            none,
+            verify_lock,
+            verify_unlock,
+        };
+
+        const RunContext = struct {
+            zir: *const Zir,
+            zir_file: Zcu.File.Index,
+            scope: *const ScopeRef,
+            num_self_params: usize,
+            expected_exit: LockState,
+            spinlock_mode: SpinlockMode,
+            inst_vals: std.AutoHashMapUnmanaged(Zir.Inst.Index, InstVal) = .empty,
+            alloc_holding: std.AutoHashMapUnmanaged(Zir.Inst.Index, InstVal) = .empty,
+            inst_scope: std.AutoHashMapUnmanaged(Zir.Inst.Index, *const ScopeRef) = .empty,
+            inst_decl: std.AutoHashMapUnmanaged(Zir.Inst.Index, DeclTarget) = .empty,
+            block_exits: std.AutoHashMapUnmanaged(Zir.Inst.Index, MethodEnv) = .empty,
+            block_exit_vals: std.AutoHashMapUnmanaged(Zir.Inst.Index, BlockExitVal) = .empty,
+            cur_loop_repeat: ?*MethodEnv = null,
+            cur_inline_loop_repeat: ?*MethodEnv = null,
+            saw_non_sync: bool = false,
+            saw_lock_op: bool = false,
+            saw_spinlock_acquire: bool = false,
+            saw_spinlock_release: bool = false,
+            failed: bool = false,
+        };
+
+        fn zirConstU64(zir: *const Zir, ref: Zir.Inst.Ref) ?u64 {
+            var cur = ref;
+            var guard: usize = 0;
+            while (guard < 8) : (guard += 1) {
+                switch (cur) {
+                    .zero, .zero_usize, .zero_u1, .zero_u8 => return 0,
+                    .one, .one_usize, .one_u1, .one_u8 => return 1,
+                    .four_u8 => return 4,
+                    else => {},
+                }
+                const idx = cur.toIndexAllowNone() orelse return null;
+                const tag = zir.instructions.items(.tag)[@backingInt(idx)];
+                const data = zir.instructions.items(.data)[@backingInt(idx)];
+                switch (tag) {
+                    .int => return data.int,
+                    .as_node, .as_shift_operand => {
+                        const as_d = zir.extraData(Zir.Inst.As, data.pl_node.payload_index).data;
+                        cur = as_d.operand;
+                    },
+                    else => return null,
+                }
+            }
+            return null;
+        }
+
+        fn zirBoolConst(zir: *const Zir, ref: Zir.Inst.Ref) ?bool {
+            var cur = ref;
+            var guard: usize = 0;
+            while (guard < 8) : (guard += 1) {
+                switch (cur) {
+                    .bool_true => return true,
+                    .bool_false => return false,
+                    else => {},
+                }
+                const idx = cur.toIndexAllowNone() orelse return null;
+                const tag = zir.instructions.items(.tag)[@backingInt(idx)];
+                const data = zir.instructions.items(.data)[@backingInt(idx)];
+                switch (tag) {
+                    .as_node, .as_shift_operand => {
+                        const as_d = zir.extraData(Zir.Inst.As, data.pl_node.payload_index).data;
+                        cur = as_d.operand;
+                    },
+                    else => return null,
+                }
+            }
+            return null;
+        }
+
+        fn zirIsNullConst(zir: *const Zir, ref: Zir.Inst.Ref) bool {
+            var cur = ref;
+            var guard: usize = 0;
+            while (guard < 8) : (guard += 1) {
+                if (cur == .null_value) return true;
+                const idx = cur.toIndexAllowNone() orelse return false;
+                const tag = zir.instructions.items(.tag)[@backingInt(idx)];
+                const data = zir.instructions.items(.data)[@backingInt(idx)];
+                switch (tag) {
+                    .as_node, .as_shift_operand => {
+                        const as_d = zir.extraData(Zir.Inst.As, data.pl_node.payload_index).data;
+                        cur = as_d.operand;
+                    },
+                    else => return false,
+                }
+            }
+            return false;
+        }
+
+        fn zirEnumLiteralName(zir: *const Zir, ref: Zir.Inst.Ref) ?[]const u8 {
+            var cur = ref;
+            var guard: usize = 0;
+            while (guard < 8) : (guard += 1) {
+                const idx = cur.toIndexAllowNone() orelse return null;
+                const tag = zir.instructions.items(.tag)[@backingInt(idx)];
+                const data = zir.instructions.items(.data)[@backingInt(idx)];
+                switch (tag) {
+                    .enum_literal => return data.str_tok.get(zir.*),
+                    .decl_literal, .decl_literal_no_coerce => {
+                        const f = zir.extraData(Zir.Inst.Field, data.pl_node.payload_index).data;
+                        return zir.nullTerminatedString(f.field_name_start);
+                    },
+                    .as_node, .as_shift_operand => {
+                        const as_d = zir.extraData(Zir.Inst.As, data.pl_node.payload_index).data;
+                        cur = as_d.operand;
+                    },
+                    else => return null,
+                }
+            }
+            return null;
+        }
+
+        fn isUnlockedVal(zir: *const Zir, ref: Zir.Inst.Ref) bool {
+            if (zirConstU64(zir, ref)) |v| return v == 0;
+            if (zirBoolConst(zir, ref)) |b| return !b;
+            if (zirEnumLiteralName(zir, ref)) |ename| return std.mem.eql(u8, ename, "unlocked");
+            return false;
+        }
+
+        fn isLockedVal(zir: *const Zir, ref: Zir.Inst.Ref) bool {
+            if (zirConstU64(zir, ref)) |v| return v == 1;
+            if (zirBoolConst(zir, ref)) |b| return b;
+            if (zirEnumLiteralName(zir, ref)) |ename| return std.mem.eql(u8, ename, "locked");
+            return false;
+        }
+
+        fn isAcquireOrder(zir: *const Zir, ref: Zir.Inst.Ref) bool {
+            const name = zirEnumLiteralName(zir, ref) orelse return false;
+            return std.mem.eql(u8, name, "acquire") or
+                std.mem.eql(u8, name, "acq_rel") or
+                std.mem.eql(u8, name, "seq_cst");
+        }
+
+        fn isReleaseOrder(zir: *const Zir, ref: Zir.Inst.Ref) bool {
+            const name = zirEnumLiteralName(zir, ref) orelse return false;
+            return std.mem.eql(u8, name, "release") or
+                std.mem.eql(u8, name, "acq_rel") or
+                std.mem.eql(u8, name, "seq_cst");
+        }
+
+        fn argBodyResultRef(zir: *const Zir, arg_body: []const Zir.Inst.Index) Zir.Inst.Ref {
+            if (arg_body.len == 0) return .none;
+            const last_inst = arg_body[arg_body.len - 1];
+            const tags = zir.instructions.items(.tag);
+            const datas = zir.instructions.items(.data);
+            if (tags[@backingInt(last_inst)] == .break_inline) {
+                return datas[@backingInt(last_inst)].@"break".operand;
+            }
+            return last_inst.toRef();
+        }
+
+        const ParamSelfKind = enum {
+            none,
+            self_mut_ptr,
+            self_const_ptr,
+            anytype_param,
+            bad_container_ptr,
+        };
+
+        fn typeContainsPtrToStruct(ty: Type, target_ip: InternPool.Index, zcu: *const Zcu, depth: u8) bool {
+            if (depth >= 8 or isPoisonOrNone(ty)) return false;
+            const u = unwrapOptAndErr(ty, zcu);
+            if (isPoisonOrNone(u)) return false;
+            const ip = &zcu.intern_pool;
+            switch (u.zigTypeTag(zcu)) {
+                .pointer => {
+                    const child = unwrapOptAndErr(u.childType(zcu), zcu);
+                    if (!isPoisonOrNone(child) and child.toIntern() == target_ip) return true;
+                    return typeContainsPtrToStruct(child, target_ip, zcu, depth + 1);
+                },
+                .array, .vector => return typeContainsPtrToStruct(u.childType(zcu), target_ip, zcu, depth + 1),
+                .@"struct" => {
+                    if (u.isTuple(zcu)) {
+                        const tuple = ip.indexToKey(u.toIntern()).tuple_type;
+                        for (tuple.types.get(ip)) |fty| {
+                            if (typeContainsPtrToStruct(.fromInterned(fty), target_ip, zcu, depth + 1)) return true;
+                        }
+                        return false;
+                    }
+                    const st = ip.loadStructType(u.toIntern());
+                    if (!structFieldsAreResolved(st, ip)) return false;
+                    for (st.field_types.get(ip)) |fty| {
+                        if (typeContainsPtrToStruct(.fromInterned(fty), target_ip, zcu, depth + 1)) return true;
+                    }
+                    return false;
+                },
+                .@"union" => {
+                    const un = ip.loadUnionType(u.toIntern());
+                    if (!unionFieldsAreResolved(un, ip)) return false;
+                    for (un.field_types.get(ip)) |fty| {
+                        if (typeContainsPtrToStruct(.fromInterned(fty), target_ip, zcu, depth + 1)) return true;
+                    }
+                    return false;
+                },
+                else => return false,
+            }
+        }
+
+        fn zirBodyProducesStructDecl(
+            zir: *const Zir,
+            zir_file: Zcu.File.Index,
+            body: []const Zir.Inst.Index,
+            target_file: Zcu.File.Index,
+            target_inst: Zir.Inst.Index,
+            depth: u8,
+        ) bool {
+            if (zir_file != target_file or depth >= 8) return false;
+            const tags = zir.instructions.items(.tag);
+            const datas = zir.instructions.items(.data);
+            for (body) |inst| {
+                const idx = @backingInt(inst);
+                const tag = tags[idx];
+                const data = datas[idx];
+                switch (tag) {
+                    .ret_node => {
+                        if (data.un_node.operand.toIndexAllowNone()) |oi| {
+                            if (oi == target_inst) return true;
+                        }
+                    },
+                    .ret_implicit => {
+                        if (data.un_tok.operand.toIndexAllowNone()) |oi| {
+                            if (oi == target_inst) return true;
+                        }
+                    },
+                    .store_node, .store_to_inferred_ptr => {
+                        const bin = zir.extraData(Zir.Inst.Bin, data.pl_node.payload_index).data;
+                        if (bin.rhs.toIndexAllowNone()) |ri| {
+                            if (ri == target_inst) return true;
+                        }
+                    },
+                    .block, .block_inline => {
+                        const ex = zir.extraData(Zir.Inst.Block, data.pl_node.payload_index);
+                        if (zirBodyProducesStructDecl(zir, zir_file, zir.bodySlice(ex.end, ex.data.body_len), target_file, target_inst, depth + 1)) return true;
+                    },
+                    .block_comptime => {
+                        const ex = zir.extraData(Zir.Inst.BlockComptime, data.pl_node.payload_index);
+                        if (zirBodyProducesStructDecl(zir, zir_file, zir.bodySlice(ex.end, ex.data.body_len), target_file, target_inst, depth + 1)) return true;
+                    },
+                    .condbr, .condbr_inline => {
+                        const ex = zir.extraData(Zir.Inst.CondBr, data.pl_node.payload_index);
+                        const tb = zir.bodySlice(ex.end, ex.data.then_body_len);
+                        const eb = zir.bodySlice(ex.end + tb.len, ex.data.else_body_len);
+                        if (zirBodyProducesStructDecl(zir, zir_file, tb, target_file, target_inst, depth + 1)) return true;
+                        if (zirBodyProducesStructDecl(zir, zir_file, eb, target_file, target_inst, depth + 1)) return true;
+                    },
+                    else => {},
+                }
+            }
+            return false;
+        }
+
+        fn zirRefResolvesToTargetStruct(
+            self: *const ZirMethodVerifier,
+            zir: *const Zir,
+            zir_file: Zcu.File.Index,
+            tb: []const Zir.Inst.Index,
+            target_ref: Zir.Inst.Ref,
+            depth: u8,
+        ) bool {
+            if (depth >= 8) return false;
+            const zcu = self.checker.zcu;
+            const ip = &zcu.intern_pool;
+            const tags = zir.instructions.items(.tag);
+            const datas = zir.instructions.items(.data);
+            const target_inst = target_ref.toIndexAllowNone() orelse return false;
+            const idx = @backingInt(target_inst);
+            switch (tags[idx]) {
+                .extended => {
+                    if (datas[idx].extended.opcode == .this) {
+                        return zir_file == self.struct_zir_file;
+                    }
+                    return false;
+                },
+                .decl_val, .decl_ref => {
+                    const name = datas[idx].str_tok.get(zir.*);
+                    const nav = lookupNavInNamespaceChain(zcu, self.info.namespace, name) orelse return false;
+                    return self.navResolvesToTargetStruct(nav, depth + 1);
+                },
+                .field_ptr, .field_ptr_load => {
+                    const sc: ScopeRef = .{ .zcu_ns = self.info.namespace };
+                    if (resolveZirTypeInstTarget(zcu, zir_file, zir, target_inst, &sc, 0)) |target| {
+                        return self.declTargetResolvesToTargetStruct(target, depth + 1);
+                    }
+                    return false;
+                },
+                .call => {
+                    const c = zir.extraData(Zir.Inst.Call, datas[idx].pl_node.payload_index).data;
+                    const ci = c.callee.toIndexAllowNone() orelse return false;
+                    const sc: ScopeRef = .{ .zcu_ns = self.info.namespace };
+                    const dt = resolveZirTypeInstTarget(zcu, zir_file, zir, ci, &sc, 0) orelse return false;
+                    const zt = (resolveTargetToZirFunc(self.checker.arena, zcu, self.checker.cur_nav, dt) catch return false) orelse return false;
+                    const cz = if (zcu.fileByIndex(zt.zir_file).zir) |*z| z else return false;
+                    const ctag = cz.instructions.items(.tag)[@backingInt(zt.zir_fn_inst)];
+                    if (ctag != .func and ctag != .func_inferred and ctag != .func_fancy) return false;
+                    const cfn = cz.getFnInfo(zt.zir_fn_inst);
+                    return zirBodyProducesStructDecl(cz, zt.zir_file, cfn.body, self.struct_zir_file, self.struct_zir_inst, 0);
+                },
+                .field_call => {
+                    const fc = zir.extraData(Zir.Inst.FieldCall, datas[idx].pl_node.payload_index).data;
+                    const oi = fc.obj_ptr.toIndexAllowNone() orelse return false;
+                    const sc: ScopeRef = .{ .zcu_ns = self.info.namespace };
+                    const base_dt = resolveZirTypeInstTarget(zcu, zir_file, zir, oi, &sc, 0) orelse return false;
+                    const base_sc = (resolveTargetScope(self.checker.arena, zcu, base_dt) catch return false) orelse return false;
+                    const fname = zir.nullTerminatedString(fc.field_name_start);
+                    const dt = lookupInScopeSingle(zcu, base_sc, fname) orelse return false;
+                    const zt = (resolveTargetToZirFunc(self.checker.arena, zcu, self.checker.cur_nav, dt) catch return false) orelse return false;
+                    const cz = if (zcu.fileByIndex(zt.zir_file).zir) |*z| z else return false;
+                    const ctag = cz.instructions.items(.tag)[@backingInt(zt.zir_fn_inst)];
+                    if (ctag != .func and ctag != .func_inferred and ctag != .func_fancy) return false;
+                    const cfn = cz.getFnInfo(zt.zir_fn_inst);
+                    return zirBodyProducesStructDecl(cz, zt.zir_file, cfn.body, self.struct_zir_file, self.struct_zir_inst, 0);
+                },
+                .as_node, .as_shift_operand => {
+                    const as_d = zir.extraData(Zir.Inst.As, datas[idx].pl_node.payload_index).data;
+                    return self.zirRefResolvesToTargetStruct(zir, zir_file, tb, as_d.operand, depth + 1);
+                },
+                else => {
+                    _ = ip;
+                    return false;
+                },
+            }
+        }
+
+        fn navResolvesToTargetStruct(self: *const ZirMethodVerifier, nav: InternPool.Nav.Index, depth: u8) bool {
+            if (depth >= 8) return false;
+            const zcu = self.checker.zcu;
+            const ip = &zcu.intern_pool;
+            const nav_obj = ip.getNav(nav);
+            if (nav_obj.resolved) |r| {
+                if (r.type == .type_type and r.value != .none and !ip.isUndef(r.value)) {
+                    const u = unwrapOptAndErr(.fromInterned(r.value), zcu);
+                    return !isPoisonOrNone(u) and u.toIntern() == self.info.struct_ip;
+                }
+                return false;
+            }
+            const a = nav_obj.analysis orelse return false;
+            const a_res = a.zir_index.resolveFull(ip) orelse return false;
+            const a_zir = if (zcu.fileByIndex(a_res.file).zir) |*z| z else return false;
+            if (a_zir.instructions.items(.tag)[@backingInt(a_res.inst)] != .declaration) return false;
+            const decl = a_zir.getDeclaration(a_res.inst);
+            const vb = decl.value_body orelse return false;
+            for (vb) |vi| {
+                const vt = a_zir.instructions.items(.tag)[@backingInt(vi)];
+                const vd = a_zir.instructions.items(.data)[@backingInt(vi)];
+                if (vt == .extended and vd.extended.opcode == .this) {
+                    return a.namespace == self.info.namespace;
+                }
+                if (vt == .extended and vd.extended.opcode == .struct_decl) {
+                    return a_res.file == self.struct_zir_file and vi == self.struct_zir_inst;
+                }
+            }
+            const alias_ref = argBodyResultRef(a_zir, vb);
+            return self.zirRefResolvesToTargetStruct(a_zir, a_res.file, vb, alias_ref, depth + 1);
+        }
+
+        fn declTargetResolvesToTargetStruct(self: *const ZirMethodVerifier, target: DeclTarget, depth: u8) bool {
+            if (depth >= 8) return false;
+            switch (target) {
+                .nav => |nav| return self.navResolvesToTargetStruct(nav, depth + 1),
+                .zir_decl => |zd| {
+                    const zcu = self.checker.zcu;
+                    const a_zir = if (zcu.fileByIndex(zd.file).zir) |*z| z else return false;
+                    if (a_zir.instructions.items(.tag)[@backingInt(zd.inst)] != .declaration) return false;
+                    const vb = a_zir.getDeclaration(zd.inst).value_body orelse return false;
+                    for (vb) |vi| {
+                        const vt = a_zir.instructions.items(.tag)[@backingInt(vi)];
+                        const vd = a_zir.instructions.items(.data)[@backingInt(vi)];
+                        if (vt == .extended and vd.extended.opcode == .struct_decl) {
+                            return zd.file == self.struct_zir_file and vi == self.struct_zir_inst;
+                        }
+                    }
+                    const alias_ref = argBodyResultRef(a_zir, vb);
+                    return self.zirRefResolvesToTargetStruct(a_zir, zd.file, vb, alias_ref, depth + 1);
+                },
+            }
+        }
+
+        fn zirTypeRefDefinitelyDisjointFromStruct(
+            self: *const ZirMethodVerifier,
+            zir: *const Zir,
+            zir_file: Zcu.File.Index,
+            scope: ?*const ScopeRef,
+            ref: Zir.Inst.Ref,
+            depth: u8,
+        ) bool {
+            if (depth >= 8 or ref == .none) return false;
+            const inst = ref.toIndexAllowNone() orelse {
+                // Static primitive/builtin ZIR ref (e.g. u8_type, usize_type, bool_type)
+                return @backingInt(ref) < @intFromEnum(Zir.Inst.Ref.generic_poison_type);
+            };
+            const zcu = self.checker.zcu;
+            const ip = &zcu.intern_pool;
+            const tags = zir.instructions.items(.tag);
+            const datas = zir.instructions.items(.data);
+            const idx = @backingInt(inst);
+            switch (tags[idx]) {
+                .int_type, .error_set_decl => return true,
+                .optional_type => return self.zirTypeRefDefinitelyDisjointFromStruct(zir, zir_file, scope, datas[idx].un_node.operand, depth + 1),
+                .error_union_type => {
+                    const bin = zir.extraData(Zir.Inst.Bin, datas[idx].pl_node.payload_index).data;
+                    return self.zirTypeRefDefinitelyDisjointFromStruct(zir, zir_file, scope, bin.rhs, depth + 1);
+                },
+                .array_type => {
+                    const bin = zir.extraData(Zir.Inst.Bin, datas[idx].pl_node.payload_index).data;
+                    return self.zirTypeRefDefinitelyDisjointFromStruct(zir, zir_file, scope, bin.rhs, depth + 1);
+                },
+                .array_type_sentinel => {
+                    const ats = zir.extraData(Zir.Inst.ArrayTypeSentinel, datas[idx].pl_node.payload_index).data;
+                    return self.zirTypeRefDefinitelyDisjointFromStruct(zir, zir_file, scope, ats.elem_type, depth + 1);
+                },
+                .vector_type => {
+                    const bin = zir.extraData(Zir.Inst.Bin, datas[idx].pl_node.payload_index).data;
+                    return self.zirTypeRefDefinitelyDisjointFromStruct(zir, zir_file, scope, bin.rhs, depth + 1);
+                },
+                .ptr_type => {
+                    const pt_ex = zir.extraData(Zir.Inst.PtrType, datas[idx].ptr_type.payload_index).data;
+                    return self.zirTypeRefDefinitelyDisjointFromStruct(zir, zir_file, scope, pt_ex.elem_type, depth + 1);
+                },
+                .as_node, .as_shift_operand => {
+                    const as_d = zir.extraData(Zir.Inst.As, datas[idx].pl_node.payload_index).data;
+                    return self.zirTypeRefDefinitelyDisjointFromStruct(zir, zir_file, scope, as_d.operand, depth + 1);
+                },
+                .extended => {
+                    const ext = datas[idx].extended;
+                    if (ext.opcode == .enum_decl) return true;
+                    if (ext.opcode == .struct_decl) {
+                        if (zir_file == self.struct_zir_file and inst == self.struct_zir_inst) return false;
+                        const sd = zir.getStructDecl(inst);
+                        const sub_sc: ScopeRef = .{ .zir_container = .{
+                            .file = zir_file,
+                            .decls = sd.decls,
+                            .parent = scope,
+                        } };
+                        var it = sd.iterateFields();
+                        while (it.next()) |field| {
+                            const fref = argBodyResultRef(zir, field.type_body);
+                            if (!self.zirTypeRefDefinitelyDisjointFromStruct(zir, zir_file, &sub_sc, fref, depth + 1)) return false;
+                        }
+                        return true;
+                    }
+                    if (ext.opcode == .union_decl) {
+                        const ud = zir.getUnionDecl(inst);
+                        const sub_sc: ScopeRef = .{ .zir_container = .{
+                            .file = zir_file,
+                            .decls = ud.decls,
+                            .parent = scope,
+                        } };
+                        var it = ud.iterateFields();
+                        while (it.next()) |field| {
+                            if (field.type_body) |tb| {
+                                const fref = argBodyResultRef(zir, tb);
+                                if (!self.zirTypeRefDefinitelyDisjointFromStruct(zir, zir_file, &sub_sc, fref, depth + 1)) return false;
+                            }
+                        }
+                        return true;
+                    }
+                    return false;
+                },
+                .decl_val, .decl_ref, .field_ptr, .field_ptr_load => {
+                    const sc = scope orelse &ScopeRef{ .zcu_ns = self.info.namespace };
+                    const target = resolveZirTypeInstTarget(zcu, zir_file, zir, inst, sc, 0) orelse return false;
+                    switch (target) {
+                        .nav => |nav| {
+                            const nav_obj = ip.getNav(nav);
+                            if (nav_obj.resolved) |r| {
+                                if (r.type == .type_type and r.value != .none and !ip.isUndef(r.value)) {
+                                    const ty: Type = .fromInterned(r.value);
+                                    const u = unwrapOptAndErr(ty, zcu);
+                                    if (!isPoisonOrNone(u) and u.toIntern() == self.info.struct_ip) return false;
+                                    if (typeContainsPtrToStruct(ty, self.info.struct_ip, zcu, 0)) return false;
+                                    if (!isStdIoHandleType(ty, zcu) and typeContainsFnPtr(ty, zcu, 0)) return false;
+                                    return true;
+                                }
+                                return false;
+                            }
+                            const a = nav_obj.analysis orelse return false;
+                            const a_res = a.zir_index.resolveFull(ip) orelse return false;
+                            const a_file = zcu.fileByIndex(a_res.file);
+                            // Types from std / external modules cannot refer to a user-defined struct S
+                            if (a_file.mod != zcu.fileByIndex(self.struct_zir_file).mod and isStdModNav(zcu, nav)) {
+                                return true;
+                            }
+                            const a_zir = if (a_file.zir) |*z| z else return false;
+                            if (a_zir.instructions.items(.tag)[@backingInt(a_res.inst)] != .declaration) return false;
+                            const decl = a_zir.getDeclaration(a_res.inst);
+                            if (decl.kind != .@"const") return false;
+                            const vb = decl.value_body orelse return false;
+                            const sub_sc: ScopeRef = .{ .zcu_ns = a.namespace };
+                            return self.zirTypeRefDefinitelyDisjointFromStruct(a_zir, a_res.file, &sub_sc, argBodyResultRef(a_zir, vb), depth + 1);
+                        },
+                        .zir_decl => |zd| {
+                            const z_file = zcu.fileByIndex(zd.file);
+                            const z_zir = if (z_file.zir) |*z| z else return false;
+                            if (z_zir.instructions.items(.tag)[@backingInt(zd.inst)] != .declaration) return false;
+                            const decl = z_zir.getDeclaration(zd.inst);
+                            if (decl.kind != .@"const") return false;
+                            const vb = decl.value_body orelse return false;
+                            return self.zirTypeRefDefinitelyDisjointFromStruct(z_zir, zd.file, zd.parent_scope, argBodyResultRef(z_zir, vb), depth + 1);
+                        },
+                    }
+                },
+                else => return false,
+            }
+        }
+
+        fn classifyParamKind(
+            self: *const ZirMethodVerifier,
+            fn_type_params: ?[]const InternPool.Index,
+            fn_comptime_bits: u32,
+            zir: *const Zir,
+            zir_file: Zcu.File.Index,
+            param_inst: Zir.Inst.Index,
+            param_idx: usize,
+        ) ParamSelfKind {
+            const zcu = self.checker.zcu;
+            if (fn_type_params) |ptypes| {
+                if (param_idx < ptypes.len) {
+                    if (param_idx < 32 and ((fn_comptime_bits >> @as(u5, @intCast(param_idx))) & 1) != 0) {
+                        return .none;
+                    }
+                    const pty: Type = .fromInterned(ptypes[param_idx]);
+                    if (!isPoisonOrNone(pty)) {
+                        const u = unwrapOptAndErr(pty, zcu);
+                        if (!isPoisonOrNone(u)) {
+                            if (u.zigTypeTag(zcu) == .pointer) {
+                                const child = unwrapOptAndErr(u.childType(zcu), zcu);
+                                if (!isPoisonOrNone(child) and child.toIntern() == self.info.struct_ip) {
+                                    if (u.ptrInfo(zcu).flags.size == .one) {
+                                        return if (u.ptrIsMutable(zcu)) .self_mut_ptr else .self_const_ptr;
+                                    }
+                                    return .bad_container_ptr;
+                                }
+                                if (typeContainsPtrToStruct(child, self.info.struct_ip, zcu, 0) or typeContainsFnPtr(u, zcu, 0)) {
+                                    return .bad_container_ptr;
+                                }
+                                return .none;
+                            }
+                            if (typeContainsPtrToStruct(u, self.info.struct_ip, zcu, 0) or (!isStdIoHandleType(u, zcu) and typeContainsFnPtr(u, zcu, 0))) {
+                                return .bad_container_ptr;
+                            }
+                            return .none;
+                        }
+                    }
+                }
+            }
+
+            const tags = zir.instructions.items(.tag);
+            const datas = zir.instructions.items(.data);
+            const ptag = tags[@backingInt(param_inst)];
+            if (ptag == .param_comptime or ptag == .param_anytype_comptime) return .none;
+            if (ptag == .param_anytype) return .bad_container_ptr;
+            if (ptag != .param) return .none;
+
+            const ex = zir.extraData(Zir.Inst.Param, datas[@backingInt(param_inst)].pl_tok.payload_index);
+            const tb = zir.bodySlice(ex.end, ex.data.type.body_len);
+            if (tb.len == 0) return .none;
+            const res_ref = argBodyResultRef(zir, tb);
+            const last = res_ref.toIndexAllowNone() orelse {
+                return if (@backingInt(res_ref) < @intFromEnum(Zir.Inst.Ref.generic_poison_type)) .none else .bad_container_ptr;
+            };
+            const ltag = tags[@backingInt(last)];
+            if (ltag == .ptr_type) {
+                const pt_d = datas[@backingInt(last)].ptr_type;
+                const pt_ex = zir.extraData(Zir.Inst.PtrType, pt_d.payload_index).data;
+                if (self.zirRefResolvesToTargetStruct(zir, zir_file, tb, pt_ex.elem_type, 0)) {
+                    if (pt_d.size == .one) {
+                        return if (pt_d.flags.is_mutable) .self_mut_ptr else .self_const_ptr;
+                    }
+                    return .bad_container_ptr;
+                }
+                const sc: ScopeRef = .{ .zcu_ns = self.info.namespace };
+                if (!self.zirTypeRefDefinitelyDisjointFromStruct(zir, zir_file, &sc, pt_ex.elem_type, 0)) {
+                    return .bad_container_ptr;
+                }
+                return .none;
+            }
+            const sc: ScopeRef = .{ .zcu_ns = self.info.namespace };
+            if (!self.zirTypeRefDefinitelyDisjointFromStruct(zir, zir_file, &sc, res_ref, 0)) {
+                return .bad_container_ptr;
+            }
+            return .none;
+        }
+
+        fn verifySpinlockPair(
+            self: *ZirMethodVerifier,
+            lock_nav: InternPool.Nav.Index,
+            unlock_nav: InternPool.Nav.Index,
+        ) bool {
+            const zcu = self.checker.zcu;
+            const lock_zt = (resolveTargetToZirFunc(self.checker.arena, zcu, lock_nav, .{ .nav = lock_nav }) catch return false) orelse return false;
+            const unlock_zt = (resolveTargetToZirFunc(self.checker.arena, zcu, unlock_nav, .{ .nav = unlock_nav }) catch return false) orelse return false;
+
+            const lock_res = self.verifySingleFunc(lock_zt, .verify_lock) orelse return false;
+            if (lock_res == .invalid) return false;
+            const unlock_res = self.verifySingleFunc(unlock_zt, .verify_unlock) orelse return false;
+            if (unlock_res == .invalid) return false;
+            return true;
+        }
+
+        fn verifyAllNamespaceDecls(self: *ZirMethodVerifier) bool {
+            var visited_ns: std.AutoHashMapUnmanaged(Zcu.Namespace.Index, void) = .empty;
+            return self.verifyNamespaceDecls(self.info.namespace, &visited_ns, 0);
+        }
+
+        fn verifyNamespaceDecls(
+            self: *ZirMethodVerifier,
+            ns_idx: Zcu.Namespace.Index,
+            visited_ns: *std.AutoHashMapUnmanaged(Zcu.Namespace.Index, void),
+            depth: u8,
+        ) bool {
+            if (depth >= 8) return false;
+            if (visited_ns.contains(ns_idx)) return true;
+            visited_ns.put(self.checker.arena, ns_idx, {}) catch return false;
+
+            const zcu = self.checker.zcu;
+            const ns = zcu.namespacePtr(ns_idx);
+            for (ns.pub_decls.keys()) |nav| {
+                if (!self.verifyNamespaceNav(nav, visited_ns, depth)) return false;
+            }
+            for (ns.priv_decls.keys()) |nav| {
+                if (!self.verifyNamespaceNav(nav, visited_ns, depth)) return false;
+            }
+            return true;
+        }
+
+        fn verifyZirContainerDecls(
+            self: *ZirMethodVerifier,
+            file_idx: Zcu.File.Index,
+            zir: *const Zir,
+            decls: []const Zir.Inst.Index,
+            parent_scope: *const ScopeRef,
+            depth: u8,
+        ) bool {
+            if (depth >= 8) return false;
+            const zcu = self.checker.zcu;
+            const tags = zir.instructions.items(.tag);
+            const datas = zir.instructions.items(.data);
+            const cur_scope = self.checker.arena.create(ScopeRef) catch return false;
+            cur_scope.* = .{ .zir_container = .{ .file = file_idx, .decls = decls, .parent = parent_scope } };
+
+            for (decls) |di| {
+                if (tags[@backingInt(di)] != .declaration) return false;
+                const dt: DeclTarget = .{ .zir_decl = .{ .file = file_idx, .inst = di, .parent_scope = cur_scope } };
+                if (isTargetUnsyncGlobalVar(zcu, dt)) return false;
+                const decl = zir.getDeclaration(di);
+                const vb = decl.value_body orelse continue;
+                var has_fn = false;
+                var sub_container: ?[]const Zir.Inst.Index = null;
+                for (vb) |vi| {
+                    const t = tags[@backingInt(vi)];
+                    if (t == .func or t == .func_inferred or t == .func_fancy) {
+                        has_fn = true;
+                        break;
+                    }
+                    if (t == .extended) {
+                        sub_container = switch (datas[@backingInt(vi)].extended.opcode) {
+                            .struct_decl => zir.getStructDecl(vi).decls,
+                            .union_decl => zir.getUnionDecl(vi).decls,
+                            .enum_decl => zir.getEnumDecl(vi).decls,
+                            .opaque_decl => zir.getOpaqueDecl(vi).decls,
+                            else => null,
+                        };
+                    }
+                }
+                if (has_fn) {
+                    const zt = (resolveTargetToZirFunc(self.checker.arena, zcu, self.checker.cur_nav, dt) catch return false) orelse return false;
+                    const res = self.verifySingleFunc(zt, .none) orelse return false;
+                    if (res == .invalid) return false;
+                } else if (sub_container) |sub_decls| {
+                    if (!self.verifyZirContainerDecls(file_idx, zir, sub_decls, cur_scope, depth + 1)) return false;
+                } else if (!self.zirValueBodyIsPureData(zir, vb)) {
+                    if (resolveTargetToZirFunc(self.checker.arena, zcu, self.checker.cur_nav, dt) catch null) |zt| {
+                        const res = self.verifySingleFunc(zt, .none) orelse return false;
+                        if (res == .invalid) return false;
+                    } else {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+
+        fn zirValueBodyIsPureData(self: *const ZirMethodVerifier, zir: *const Zir, vb: []const Zir.Inst.Index) bool {
+            const tags = zir.instructions.items(.tag);
+            const datas = zir.instructions.items(.data);
+            const ref = argBodyResultRef(zir, vb);
+            const inst = ref.toIndexAllowNone() orelse {
+                return @backingInt(ref) < @intFromEnum(Zir.Inst.Ref.generic_poison_type);
+            };
+            const tag = tags[@backingInt(inst)];
+            return switch (tag) {
+                .int, .int_big, .float, .float128, .str, .enum_literal, .int_type, .error_set_decl => true,
+                .extended => switch (datas[@backingInt(inst)].extended.opcode) {
+                    .this => self.checker.zcu.fileByIndex(self.struct_zir_file).zir != null,
+                    .enum_decl => true,
+                    else => false,
+                },
+                else => false,
+            };
+        }
+
+        fn verifyNamespaceNav(
+            self: *ZirMethodVerifier,
+            nav: InternPool.Nav.Index,
+            visited_ns: *std.AutoHashMapUnmanaged(Zcu.Namespace.Index, void),
+            depth: u8,
+        ) bool {
+            const zcu = self.checker.zcu;
+            const ip = &zcu.intern_pool;
+            const nav_obj = ip.getNav(nav);
+            const nav_name = nav_obj.name.toSlice(ip);
+            if (self.info.isSpinlockHelperName(nav_name)) return true;
+
+            if (isTargetUnsyncGlobalVar(zcu, .{ .nav = nav })) return false;
+
+            if (nav_obj.resolved) |r| {
+                if (r.type == .type_type) {
+                    if (r.value != .none and !ip.isUndef(r.value)) {
+                        const ty: Type = .fromInterned(r.value);
+                        if (ty.getNamespace(zcu).unwrap()) |sub_ns| {
+                            return self.verifyNamespaceDecls(sub_ns, visited_ns, depth + 1);
+                        }
+                    }
+                    return true;
+                }
+                if (r.value != .none and ip.indexToKey(r.value) == .@"extern") {
+                    const ext_ty: Type = .fromInterned(r.type);
+                    if (typeContainsPtrToStruct(ext_ty, self.info.struct_ip, zcu, 0) or typeContainsFnPtr(ext_ty, zcu, 0)) return false;
+                    return true;
+                }
+                if (resolveFuncIp(zcu, r.value) == null) {
+                    if (ip.indexToKey(r.type) != .func_type) {
+                        const val_ty: Type = .fromInterned(r.type);
+                        if (typeContainsFnPtr(val_ty, zcu, 0) or typeContainsPtrToStruct(val_ty, self.info.struct_ip, zcu, 0)) return false;
+                        return true;
+                    }
+                }
+            } else if (nav_obj.analysis) |a| {
+                const res = a.zir_index.resolveFull(ip) orelse return false;
+                const file = zcu.fileByIndex(res.file);
+                const zir = if (file.zir) |*z| z else return false;
+                if (zir.instructions.items(.tag)[@backingInt(res.inst)] != .declaration) return false;
+                const decl = zir.getDeclaration(res.inst);
+                const vb = decl.value_body orelse return false;
+                var has_fn = false;
+                var sub_container: ?[]const Zir.Inst.Index = null;
+                const tags = zir.instructions.items(.tag);
+                const datas = zir.instructions.items(.data);
+                for (vb) |vi| {
+                    const t = tags[@backingInt(vi)];
+                    if (t == .func or t == .func_inferred or t == .func_fancy) {
+                        has_fn = true;
+                        break;
+                    }
+                    if (t == .extended) {
+                        sub_container = switch (datas[@backingInt(vi)].extended.opcode) {
+                            .struct_decl => zir.getStructDecl(vi).decls,
+                            .union_decl => zir.getUnionDecl(vi).decls,
+                            .enum_decl => zir.getEnumDecl(vi).decls,
+                            .opaque_decl => zir.getOpaqueDecl(vi).decls,
+                            else => null,
+                        };
+                    }
+                }
+                if (!has_fn) {
+                    if (sub_container) |sub_decls| {
+                        const parent_sc = self.checker.arena.create(ScopeRef) catch return false;
+                        parent_sc.* = .{ .zcu_ns = a.namespace };
+                        return self.verifyZirContainerDecls(res.file, zir, sub_decls, parent_sc, depth + 1);
+                    }
+                    if (self.zirValueBodyIsPureData(zir, vb)) return true;
+                    const alias_ref = argBodyResultRef(zir, vb);
+                    const sc: ScopeRef = .{ .zcu_ns = a.namespace };
+                    if (alias_ref.toIndexAllowNone()) |ai| {
+                        if (resolveZirTypeInstTarget(zcu, res.file, zir, ai, &sc, 0)) |target| {
+                            if ((resolveTargetToZirFunc(self.checker.arena, zcu, nav, target) catch null) != null) {
+                                return self.verifyMethodNav(nav) != .invalid;
+                            }
+                            if (self.declTargetResolvesToTargetStruct(target, 0)) return true;
+                            if (self.zirTypeRefDefinitelyDisjointFromStruct(zir, res.file, &sc, alias_ref, 0)) return true;
+                        }
+                    }
+                    return false;
+                }
+            }
+
+            return self.verifyMethodNav(nav) != .invalid;
+        }
+
+        fn verifyMethodNav(self: *ZirMethodVerifier, nav: InternPool.Nav.Index) MethodSummary {
+            if (self.method_summaries.get(nav)) |cached| {
+                if (cached == .visiting) return .invalid;
+                return cached;
+            }
+            self.method_summaries.put(self.checker.arena, nav, .visiting) catch return .invalid;
+
+            const zcu = self.checker.zcu;
+            const zt = (resolveTargetToZirFunc(self.checker.arena, zcu, nav, .{ .nav = nav }) catch return .invalid) orelse {
+                self.method_summaries.put(self.checker.arena, nav, .invalid) catch {};
+                return .invalid;
+            };
+
+            const res = self.verifySingleFunc(zt, .none) orelse .invalid;
+            self.method_summaries.put(self.checker.arena, nav, res) catch {};
+            return res;
+        }
+
+        fn verifySingleFunc(
+            self: *ZirMethodVerifier,
+            zt: ZirCalleeTarget,
+            spinlock_mode: SpinlockMode,
+        ) ?MethodSummary {
+            const zcu = self.checker.zcu;
+            const ip = &zcu.intern_pool;
+            const file = zcu.fileByIndex(zt.zir_file);
+            const zir = if (file.zir) |*z| z else return null;
+            const tags = zir.instructions.items(.tag);
+            const fn_tag = tags[@backingInt(zt.zir_fn_inst)];
+            if (fn_tag != .func and fn_tag != .func_inferred and fn_tag != .func_fancy) return null;
+            const fn_info = zir.getFnInfo(zt.zir_fn_inst);
+
+            var fn_type_params: ?[]const InternPool.Index = null;
+            var fn_comptime_bits: u32 = 0;
+            if (zt.func_ip) |fip| {
+                const fty_ip = ip.typeOf(fip);
+                if (ip.indexToKey(fty_ip) == .func_type) {
+                    const ft = ip.indexToKey(fty_ip).func_type;
+                    fn_type_params = ft.param_types.get(ip);
+                    fn_comptime_bits = ft.comptime_bits;
+                }
+            }
+
+            var ctx: RunContext = .{
+                .zir = zir,
+                .zir_file = zt.zir_file,
+                .scope = zt.scope,
+                .num_self_params = 0,
+                .expected_exit = switch (spinlock_mode) {
+                    .verify_lock => .locked_exclusive,
+                    .none, .verify_unlock => .unlocked,
+                },
+                .spinlock_mode = spinlock_mode,
+            };
+
+            var p_idx: usize = 0;
+            var first_self_is_mut = false;
+            for (fn_info.param_body) |pi| {
+                const pt = tags[@backingInt(pi)];
+                if (pt != .param and pt != .param_comptime and pt != .param_anytype and pt != .param_anytype_comptime) continue;
+                defer p_idx += 1;
+                const pkind = self.classifyParamKind(fn_type_params, fn_comptime_bits, zir, zt.zir_file, pi, p_idx);
+                switch (pkind) {
+                    .self_mut_ptr, .self_const_ptr => {
+                        if (ctx.num_self_params >= 4) return .invalid;
+                        const s_idx: u2 = @intCast(ctx.num_self_params);
+                        if (s_idx == 0) first_self_is_mut = (pkind == .self_mut_ptr);
+                        ctx.num_self_params += 1;
+                        ctx.inst_vals.put(self.checker.arena, pi, .{
+                            .self_ptr = .{ .self_idx = s_idx, .is_mut = (pkind == .self_mut_ptr) },
+                        }) catch return .invalid;
+                    },
+                    .anytype_param => {
+                        ctx.inst_vals.put(self.checker.arena, pi, .anytype_param) catch return .invalid;
+                    },
+                    .bad_container_ptr => return .invalid,
+                    .none => {},
+                }
+            }
+
+            if (spinlock_mode != .none) {
+                if (ctx.num_self_params != 1 or !first_self_is_mut) return .invalid;
+            }
+
+            var env: MethodEnv = .{};
+            if (spinlock_mode == .verify_unlock) {
+                env.held[0] = .locked_exclusive;
+            }
+
+            self.analyzeMethodBody(&ctx, fn_info.body, &env, false);
+            if (ctx.failed) return .invalid;
+
+            if (env.reachable) {
+                for (0..ctx.num_self_params) |i| {
+                    if (env.held[i] != ctx.expected_exit) return .invalid;
+                }
+            }
+
+            if (spinlock_mode == .verify_lock) {
+                if (!ctx.saw_spinlock_acquire or ctx.saw_non_sync or ctx.saw_spinlock_release) return .invalid;
+            } else if (spinlock_mode == .verify_unlock) {
+                if (!ctx.saw_spinlock_release or ctx.saw_non_sync or ctx.saw_spinlock_acquire) return .invalid;
+            }
+
+            if (!ctx.saw_non_sync and !ctx.saw_lock_op) return .sync_only;
+            return .balanced;
+        }
+
+        fn lookupInstVal(ctx: *const RunContext, ref: Zir.Inst.Ref) ?InstVal {
+            const idx = ref.toIndexAllowNone() orelse return null;
+            return ctx.inst_vals.get(idx);
+        }
+
+        fn isTaintedVal(ctx: *const RunContext, val: InstVal, depth: u8) bool {
+            return switch (val) {
+                .self_ptr, .self_field_ptr, .may_alias_self, .anytype_param => true,
+                .local_alloc => |alloc_inst| {
+                    if (depth >= 8) return true;
+                    if (ctx.alloc_holding.get(alloc_inst)) |hv| {
+                        return isTaintedVal(ctx, hv, depth + 1);
+                    }
+                    return false;
+                },
+                .try_lock_res, .fallible_lock_res => false,
+            };
+        }
+
+        fn isValOrRefTainted(ctx: *const RunContext, ref: Zir.Inst.Ref) bool {
+            const val = lookupInstVal(ctx, ref) orelse return false;
+            return isTaintedVal(ctx, val, 0);
+        }
+
+        fn resolveInstValForAccess(ctx: *const RunContext, val: InstVal) InstVal {
+            if (val == .local_alloc) {
+                const alloc_inst = val.local_alloc;
+                if (ctx.zir.instructions.items(.tag)[@backingInt(alloc_inst)] == .ref) {
+                    if (ctx.alloc_holding.get(alloc_inst)) |hv| return hv;
+                }
+            }
+            return val;
+        }
+
+        fn joinInstVal(ctx: *const RunContext, a_opt: ?InstVal, b_opt: ?InstVal) ?InstVal {
+            if (a_opt == null and b_opt == null) return null;
+            if (a_opt == null) {
+                return if (isTaintedVal(ctx, b_opt.?, 0)) .may_alias_self else null;
+            }
+            if (b_opt == null) {
+                return if (isTaintedVal(ctx, a_opt.?, 0)) .may_alias_self else null;
+            }
+            const a = a_opt.?;
+            const b = b_opt.?;
+            if (std.meta.eql(a, b)) return a;
+            if (a == .try_lock_res or a == .fallible_lock_res or b == .try_lock_res or b == .fallible_lock_res) {
+                return null;
+            }
+            if (a == .self_field_ptr and b == .self_field_ptr) {
+                const sa = a.self_field_ptr;
+                const sb = b.self_field_ptr;
+                if (sa.self_idx == sb.self_idx and !sa.is_lock_field and !sb.is_lock_field) {
+                    return .{ .self_field_ptr = .{
+                        .self_idx = sa.self_idx,
+                        .is_lock_field = false,
+                        .is_sync = sa.is_sync and sb.is_sync,
+                        .sub_field = sa.sub_field or sb.sub_field,
+                    } };
+                }
+                return .may_alias_self;
+            }
+            if (isTaintedVal(ctx, a, 0) or isTaintedVal(ctx, b, 0)) {
+                return .may_alias_self;
+            }
+            return null;
+        }
+
+        fn recordBlockExitVal(ctx: *RunContext, target_block: Zir.Inst.Index, val_opt: ?InstVal) void {
+            if (ctx.block_exit_vals.getPtr(target_block)) |slot| {
+                if (!slot.set) {
+                    slot.* = .{ .set = true, .val = val_opt };
+                } else {
+                    slot.val = joinInstVal(ctx, slot.val, val_opt);
+                }
+            }
+        }
+
+        fn bodyHasRepeatInline(zir: *const Zir, body: []const Zir.Inst.Index) bool {
+            const tags = zir.instructions.items(.tag);
+            const datas = zir.instructions.items(.data);
+            for (body) |inst| {
+                const idx = @backingInt(inst);
+                const tag = tags[idx];
+                const data = datas[idx];
+                switch (tag) {
+                    .repeat_inline => return true,
+                    .condbr, .condbr_inline => {
+                        const ex = zir.extraData(Zir.Inst.CondBr, data.pl_node.payload_index);
+                        const tb = zir.bodySlice(ex.end, ex.data.then_body_len);
+                        const eb = zir.bodySlice(ex.end + tb.len, ex.data.else_body_len);
+                        if (bodyHasRepeatInline(zir, tb) or bodyHasRepeatInline(zir, eb)) return true;
+                    },
+                    .@"try", .try_ptr => {
+                        const ex = zir.extraData(Zir.Inst.Try, data.pl_node.payload_index);
+                        if (bodyHasRepeatInline(zir, zir.bodySlice(ex.end, ex.data.body_len))) return true;
+                    },
+                    .bool_br_and, .bool_br_or => {
+                        const ex = zir.extraData(Zir.Inst.BoolBr, data.pl_node.payload_index);
+                        if (bodyHasRepeatInline(zir, zir.bodySlice(ex.end, ex.data.body_len))) return true;
+                    },
+                    .switch_block, .switch_block_ref, .switch_block_err_union => {
+                        const sw = zir.getSwitchBlock(inst);
+                        if (sw.non_err_case) |nec| {
+                            if (bodyHasRepeatInline(zir, nec.body)) return true;
+                        }
+                        if (sw.else_case) |ec| {
+                            if (bodyHasRepeatInline(zir, ec.body)) return true;
+                        }
+                        var extra_index = sw.end;
+                        var case_it = sw.iterateCases();
+                        while (case_it.next()) |case| {
+                            const prong_body = zir.bodySlice(extra_index, case.prong_info.body_len);
+                            extra_index += prong_body.len;
+                            if (bodyHasRepeatInline(zir, prong_body)) return true;
+                            for (case.item_infos) |ii| {
+                                if (ii.bodyLen()) |bl| extra_index += bl;
+                            }
+                            for (case.range_infos) |ri| {
+                                if (ri[0].bodyLen()) |bl| extra_index += bl;
+                                if (ri[1].bodyLen()) |bl| extra_index += bl;
+                            }
+                        }
+                    },
+                    else => {},
+                }
+            }
+            return false;
+        }
+
+        fn propagateDeclAndScope(arena: Allocator, ctx: *RunContext, dst: Zir.Inst.Index, src: Zir.Inst.Ref) bool {
+            const oi = src.toIndexAllowNone() orelse return true;
+            if (ctx.inst_scope.get(oi)) |sc| {
+                ctx.inst_scope.put(arena, dst, sc) catch return false;
+            }
+            if (ctx.inst_decl.get(oi)) |dt| {
+                ctx.inst_decl.put(arena, dst, dt) catch return false;
+            }
+            return true;
+        }
+
+        fn isSpinLoopHintTarget(zcu: *Zcu, target: DeclTarget) bool {
+            if (target != .nav) return false;
+            const ip = &zcu.intern_pool;
+            const name = ip.getNav(target.nav).name.toSlice(ip);
+            return std.mem.eql(u8, name, "spinLoopHint") and isStdModNav(zcu, target.nav);
+        }
+
+        fn isGlobalTarget(zcu: *Zcu, target: DeclTarget) bool {
+            return isTargetUnsyncGlobalVar(zcu, target) or isTargetMutableGlobalPtrOrSlice(zcu, target);
+        }
+
+        fn refIsGlobalTarget(zcu: *Zcu, ctx: *const RunContext, ref: Zir.Inst.Ref) bool {
+            const idx = ref.toIndexAllowNone() orelse return false;
+            const dt = ctx.inst_decl.get(idx) orelse return false;
+            return isGlobalTarget(zcu, dt);
+        }
+
+        fn checkUnhandledInstTaint(ctx: *const RunContext, inst: Zir.Inst.Index) bool {
+            const zir = ctx.zir;
+            const idx = @backingInt(inst);
+            const tag = zir.instructions.items(.tag)[idx];
+            const data = zir.instructions.items(.data)[idx];
+            const df = Zir.Inst.Tag.data_tags[@intFromEnum(tag)];
+            switch (df) {
+                .un_node => return isValOrRefTainted(ctx, data.un_node.operand),
+                .un_tok => return isValOrRefTainted(ctx, data.un_tok.operand),
+                .inst_node => return isValOrRefTainted(ctx, data.inst_node.inst.toRef()),
+                .bin => return isValOrRefTainted(ctx, data.bin.lhs) or isValOrRefTainted(ctx, data.bin.rhs),
+                .str_op => return isValOrRefTainted(ctx, data.str_op.operand),
+                .elem_val_imm => return isValOrRefTainted(ctx, data.elem_val_imm.operand),
+                .save_err_ret_index => return isValOrRefTainted(ctx, data.save_err_ret_index.operand),
+                .int, .float, .node, .tok, .str, .str_tok, .int_type, .@"unreachable", .dbg_stmt => return false,
+                .ptr_type, .declaration, .@"defer", .@"break" => return false,
+                .pl_tok => return false,
+                .extended => {
+                    const ext = data.extended;
+                    switch (ext.opcode) {
+                        .branch_hint,
+                        .breakpoint,
+                        .disable_instrumentation,
+                        .disable_intrinsics,
+                        .dbg_empty_stmt,
+                        .in_comptime,
+                        .builtin_src,
+                        .ret_addr,
+                        .frame_address,
+                        .error_return_trace,
+                        .restore_err_ret_index,
+                        .inplace_arith_result_ty,
+                        .std_lang_value,
+                        .closure_get,
+                        .astgen_error,
+                        .c_va_start,
+                        .this,
+                        => return false,
+                        .@"asm", .asm_expr => {
+                            const small: Zir.Inst.Asm.Small = @bitCast(ext.small);
+                            const ex = zir.extraData(Zir.Inst.Asm, ext.operand);
+                            if (ext.opcode == .asm_expr) {
+                                const src_ref: Zir.Inst.Ref = @enumFromInt(@intFromEnum(ex.data.asm_source));
+                                if (isValOrRefTainted(ctx, src_ref)) return true;
+                            }
+                            if (isValOrRefTainted(ctx, ex.data.clobbers)) return true;
+                            var off = ex.end;
+                            var oi: u16 = 0;
+                            while (oi < small.outputs_len) : (oi += 1) {
+                                const out_ex = zir.extraData(Zir.Inst.Asm.Output, off);
+                                off = out_ex.end;
+                                if (isValOrRefTainted(ctx, out_ex.data.operand)) return true;
+                            }
+                            var ii: u16 = 0;
+                            while (ii < small.inputs_len) : (ii += 1) {
+                                const in_ex = zir.extraData(Zir.Inst.Asm.Input, off);
+                                off = in_ex.end;
+                                if (isValOrRefTainted(ctx, in_ex.data.operand)) return true;
+                            }
+                            return false;
+                        },
+                        .add_with_overflow,
+                        .sub_with_overflow,
+                        .mul_with_overflow,
+                        .shl_with_overflow,
+                        .round_op,
+                        .wasm_memory_grow,
+                        .prefetch,
+                        .c_va_arg,
+                        .reify_enum_value_slice_ty,
+                        => {
+                            const bin = zir.extraData(Zir.Inst.BinNode, ext.operand).data;
+                            return isValOrRefTainted(ctx, bin.lhs) or isValOrRefTainted(ctx, bin.rhs);
+                        },
+                        .round_op_ty,
+                        .wasm_memory_size,
+                        .set_float_mode,
+                        .int_from_error,
+                        .error_from_int,
+                        .reify_slice_arg_ty,
+                        .reify_pointer_sentinel_ty,
+                        .reify_tuple,
+                        .c_va_copy,
+                        .c_va_end,
+                        .work_item_id,
+                        .work_group_size,
+                        .work_group_id,
+                        .float_op_result_ty,
+                        => {
+                            const un = zir.extraData(Zir.Inst.UnNode, ext.operand).data;
+                            return isValOrRefTainted(ctx, un.operand);
+                        },
+                        .compile_log, .min_multi, .max_multi => {
+                            const nm = zir.extraData(Zir.Inst.NodeMultiOp, ext.operand);
+                            const refs = zir.refSlice(nm.end, ext.small);
+                            for (refs) |r| {
+                                if (isValOrRefTainted(ctx, r)) return true;
+                            }
+                            return false;
+                        },
+                        else => return true,
+                    }
+                },
+                .pl_node => {
+                    const pl_idx = data.pl_node.payload_index;
+                    switch (tag) {
+                        .add,
+                        .addwrap,
+                        .add_sat,
+                        .add_unsafe,
+                        .sub,
+                        .subwrap,
+                        .sub_sat,
+                        .mul,
+                        .mulwrap,
+                        .mul_sat,
+                        .div,
+                        .div_exact,
+                        .div_floor,
+                        .div_ceil,
+                        .div_trunc,
+                        .mod,
+                        .mod_rem,
+                        .rem,
+                        .shl,
+                        .shl_exact,
+                        .shl_sat,
+                        .shr,
+                        .shr_exact,
+                        .bit_and,
+                        .bit_or,
+                        .xor,
+                        .cmp_lt,
+                        .cmp_lte,
+                        .cmp_eq,
+                        .cmp_gte,
+                        .cmp_gt,
+                        .cmp_neq,
+                        .min,
+                        .max,
+                        .array_cat,
+                        .array_type,
+                        .vector_type,
+                        .error_union_type,
+                        .merge_error_sets,
+                        .bitcast,
+                        .int_cast,
+                        .float_cast,
+                        .int_from_float,
+                        .float_from_int,
+                        .ptr_from_int,
+                        .enum_from_int,
+                        .from_backing_int,
+                        .truncate,
+                        .splat,
+                        .reduce,
+                        .has_decl,
+                        .has_field,
+                        .bit_offset_of,
+                        .offset_of,
+                        .reify_int,
+                        => {
+                            const bin = zir.extraData(Zir.Inst.Bin, pl_idx).data;
+                            return isValOrRefTainted(ctx, bin.lhs) or isValOrRefTainted(ctx, bin.rhs);
+                        },
+                        .mul_add => {
+                            const ma = zir.extraData(Zir.Inst.MulAdd, pl_idx).data;
+                            return isValOrRefTainted(ctx, ma.mulend1) or isValOrRefTainted(ctx, ma.mulend2) or isValOrRefTainted(ctx, ma.addend);
+                        },
+                        .shuffle => {
+                            const sh = zir.extraData(Zir.Inst.Shuffle, pl_idx).data;
+                            return isValOrRefTainted(ctx, sh.a) or isValOrRefTainted(ctx, sh.b) or isValOrRefTainted(ctx, sh.mask);
+                        },
+                        .validate_destructure => {
+                            const vd = zir.extraData(Zir.Inst.ValidateDestructure, pl_idx).data;
+                            return isValOrRefTainted(ctx, vd.operand);
+                        },
+                        .array_type_sentinel => {
+                            const ats = zir.extraData(Zir.Inst.ArrayTypeSentinel, pl_idx).data;
+                            return isValOrRefTainted(ctx, ats.elem_type) or isValOrRefTainted(ctx, ats.len) or isValOrRefTainted(ctx, ats.sentinel);
+                        },
+                        .decl_literal, .decl_literal_no_coerce => {
+                            const f = zir.extraData(Zir.Inst.Field, pl_idx).data;
+                            return isValOrRefTainted(ctx, f.lhs);
+                        },
+                        .struct_init_field_type,
+                        .validate_array_init_ty,
+                        .validate_array_init_result_ty,
+                        .validate_array_init_ref_ty,
+                        .validate_ptr_struct_init,
+                        .validate_ptr_array_init,
+                        .float128,
+                        .error_set_decl,
+                        => return false,
+                        else => return true,
+                    }
+                },
+            }
+        }
+
+        fn analyzeMethodBody(
+            self: *ZirMethodVerifier,
+            ctx: *RunContext,
+            body: []const Zir.Inst.Index,
+            env: *MethodEnv,
+            in_defer: bool,
+        ) void {
+            const zcu = self.checker.zcu;
+            const arena = self.checker.arena;
+            const zir = ctx.zir;
+            const tags = zir.instructions.items(.tag);
+            const datas = zir.instructions.items(.data);
+
+            for (body) |inst| {
+                if (ctx.failed or !env.reachable) return;
+                const idx = @backingInt(inst);
+                const tag = tags[idx];
+                const data = datas[idx];
+
+                switch (tag) {
+                    .dbg_stmt,
+                    .dbg_var_ptr,
+                    .dbg_var_val,
+                    .validate_const,
+                    .validate_ref_ty,
+                    .validate_struct_init_ty,
+                    .validate_struct_init_result_ty,
+                    .ensure_result_used,
+                    .ensure_result_non_error,
+                    .ensure_err_union_payload_void,
+                    .typeof,
+                    .typeof_builtin,
+                    .size_of,
+                    .align_of,
+                    .bit_size_of,
+                    .type_info,
+                    .restore_err_ret_index_unconditional,
+                    .restore_err_ret_index_fn_entry,
+                    .struct_init_empty,
+                    .struct_init_empty_result,
+                    .struct_init_empty_ref_result,
+                    => {},
+                    .alloc,
+                    .alloc_mut,
+                    .alloc_inferred,
+                    .alloc_inferred_mut,
+                    => {
+                        ctx.inst_vals.put(arena, inst, .{ .local_alloc = inst }) catch {
+                            ctx.failed = true;
+                            return;
+                        };
+                    },
+                    .ret_ptr => {
+                        ctx.inst_vals.put(arena, inst, .{ .local_alloc = inst }) catch {
+                            ctx.failed = true;
+                            return;
+                        };
+                    },
+                    .struct_init_field_ptr => {
+                        const f = zir.extraData(Zir.Inst.Field, data.pl_node.payload_index).data;
+                        if (lookupInstVal(ctx, f.lhs)) |lv| {
+                            if (lv == .local_alloc) {
+                                ctx.inst_vals.put(arena, inst, lv) catch {
+                                    ctx.failed = true;
+                                    return;
+                                };
+                            } else if (isTaintedVal(ctx, lv, 0)) {
+                                ctx.failed = true;
+                                return;
+                            }
+                        }
+                    },
+                    .array_init_elem_ptr => {
+                        const ep = zir.extraData(Zir.Inst.ElemPtrImm, data.pl_node.payload_index).data;
+                        if (lookupInstVal(ctx, ep.ptr)) |pv| {
+                            if (pv == .local_alloc) {
+                                ctx.inst_vals.put(arena, inst, pv) catch {
+                                    ctx.failed = true;
+                                    return;
+                                };
+                            } else if (isTaintedVal(ctx, pv, 0)) {
+                                ctx.failed = true;
+                                return;
+                            }
+                        }
+                    },
+                    .resolve_inferred_alloc, .make_ptr_const => {
+                        if (lookupInstVal(ctx, data.un_node.operand)) |iv| {
+                            ctx.inst_vals.put(arena, inst, iv) catch {
+                                ctx.failed = true;
+                                return;
+                            };
+                        }
+                        if (!propagateDeclAndScope(arena, ctx, inst, data.un_node.operand)) {
+                            ctx.failed = true;
+                            return;
+                        }
+                    },
+                    .decl_ref, .decl_val => {
+                        const name = data.str_tok.get(zir.*);
+                        if (lookupInScopeChain(zcu, ctx.scope, name)) |target| {
+                            if (ctx.spinlock_mode != .none and isGlobalTarget(zcu, target)) {
+                                ctx.failed = true;
+                                return;
+                            }
+                            ctx.inst_decl.put(arena, inst, target) catch {
+                                ctx.failed = true;
+                                return;
+                            };
+                            if (resolveTargetScope(arena, zcu, target) catch null) |sub_sc| {
+                                ctx.inst_scope.put(arena, inst, sub_sc) catch {
+                                    ctx.failed = true;
+                                    return;
+                                };
+                            }
+                        }
+                    },
+                    .field_ptr, .field_ptr_load => {
+                        const f = zir.extraData(Zir.Inst.Field, data.pl_node.payload_index).data;
+                        const fname = zir.nullTerminatedString(f.field_name_start);
+                        const lhs_inst = f.lhs.toIndexAllowNone() orelse continue;
+
+                        if (ctx.inst_scope.get(lhs_inst)) |sub_sc| {
+                            if (lookupInScopeSingle(zcu, sub_sc, fname)) |target| {
+                                if (ctx.spinlock_mode != .none and isGlobalTarget(zcu, target)) {
+                                    ctx.failed = true;
+                                    return;
+                                }
+                                ctx.inst_decl.put(arena, inst, target) catch {
+                                    ctx.failed = true;
+                                    return;
+                                };
+                                if (resolveTargetScope(arena, zcu, target) catch null) |next_sc| {
+                                    ctx.inst_scope.put(arena, inst, next_sc) catch {
+                                        ctx.failed = true;
+                                        return;
+                                    };
+                                }
+                                continue;
+                            }
+                        }
+                        if (ctx.inst_decl.get(lhs_inst)) |dt| {
+                            if (tag == .field_ptr_load and isGlobalTarget(zcu, dt)) {
+                                ctx.failed = true;
+                                return;
+                            }
+                            ctx.inst_decl.put(arena, inst, dt) catch {
+                                ctx.failed = true;
+                                return;
+                            };
+                        }
+
+                        if (ctx.inst_vals.get(lhs_inst)) |raw_lhs_val| {
+                            const lhs_val = resolveInstValForAccess(ctx, raw_lhs_val);
+                            switch (lhs_val) {
+                                .self_ptr => |sp| {
+                                    if (std.mem.eql(u8, fname, self.info.lock_field_name)) {
+                                        if (tag == .field_ptr_load) {
+                                            ctx.failed = true;
+                                            return;
+                                        }
+                                        ctx.inst_vals.put(arena, inst, .{ .self_field_ptr = .{
+                                            .self_idx = sp.self_idx,
+                                            .is_lock_field = true,
+                                            .is_sync = false,
+                                            .sub_field = false,
+                                        } }) catch {
+                                            ctx.failed = true;
+                                            return;
+                                        };
+                                    } else if (self.info.isSyncField(fname)) {
+                                        if (tag == .field_ptr_load) {
+                                            ctx.saw_non_sync = true;
+                                            if (env.held[sp.self_idx] != .locked_exclusive and env.held[sp.self_idx] != .locked_shared) {
+                                                ctx.failed = true;
+                                                return;
+                                            }
+                                        } else {
+                                            ctx.inst_vals.put(arena, inst, .{ .self_field_ptr = .{
+                                                .self_idx = sp.self_idx,
+                                                .is_lock_field = false,
+                                                .is_sync = true,
+                                                .sub_field = false,
+                                            } }) catch {
+                                                ctx.failed = true;
+                                                return;
+                                            };
+                                        }
+                                    } else if (self.info.isNonSyncField(fname)) {
+                                        ctx.saw_non_sync = true;
+                                        if (env.held[sp.self_idx] != .locked_exclusive and env.held[sp.self_idx] != .locked_shared) {
+                                            ctx.failed = true;
+                                            return;
+                                        }
+                                        if (tag == .field_ptr) {
+                                            ctx.inst_vals.put(arena, inst, .{ .self_field_ptr = .{
+                                                .self_idx = sp.self_idx,
+                                                .is_lock_field = false,
+                                                .is_sync = false,
+                                                .sub_field = false,
+                                            } }) catch {
+                                                ctx.failed = true;
+                                                return;
+                                            };
+                                        }
+                                    } else {
+                                        ctx.failed = true;
+                                        return;
+                                    }
+                                },
+                                .self_field_ptr => |sf| {
+                                    ctx.saw_non_sync = true;
+                                    if (env.held[sf.self_idx] != .locked_exclusive and env.held[sf.self_idx] != .locked_shared) {
+                                        ctx.failed = true;
+                                        return;
+                                    }
+                                    if (tag == .field_ptr) {
+                                        ctx.inst_vals.put(arena, inst, .{ .self_field_ptr = .{
+                                            .self_idx = sf.self_idx,
+                                            .is_lock_field = false,
+                                            .is_sync = false,
+                                            .sub_field = true,
+                                        } }) catch {
+                                            ctx.failed = true;
+                                            return;
+                                        };
+                                    }
+                                },
+                                .may_alias_self, .anytype_param => {
+                                    ctx.failed = true;
+                                    return;
+                                },
+                                .local_alloc => {
+                                    if (isTaintedVal(ctx, lhs_val, 0)) {
+                                        ctx.failed = true;
+                                        return;
+                                    }
+                                },
+                                else => {},
+                            }
+                        }
+                    },
+                    .field_ptr_named, .field_ptr_named_load => {
+                        const fn_d = zir.extraData(Zir.Inst.FieldNamed, data.pl_node.payload_index).data;
+                        if (isValOrRefTainted(ctx, fn_d.lhs) or isValOrRefTainted(ctx, fn_d.field_name)) {
+                            ctx.failed = true;
+                            return;
+                        }
+                        if (refIsGlobalTarget(zcu, ctx, fn_d.lhs)) {
+                            ctx.failed = true;
+                            return;
+                        }
+                    },
+                    .elem_ptr, .elem_ptr_node => {
+                        const bin = zir.extraData(Zir.Inst.Bin, data.pl_node.payload_index).data;
+                        if (isValOrRefTainted(ctx, bin.rhs)) {
+                            ctx.failed = true;
+                            return;
+                        }
+                        if (!propagateDeclAndScope(arena, ctx, inst, bin.lhs)) {
+                            ctx.failed = true;
+                            return;
+                        }
+                        if (lookupInstVal(ctx, bin.lhs)) |raw_lv| {
+                            const lv = resolveInstValForAccess(ctx, raw_lv);
+                            switch (lv) {
+                                .self_field_ptr, .self_ptr => {
+                                    ctx.inst_vals.put(arena, inst, lv) catch {
+                                        ctx.failed = true;
+                                        return;
+                                    };
+                                },
+                                .may_alias_self, .anytype_param => {
+                                    ctx.failed = true;
+                                    return;
+                                },
+                                .local_alloc => {
+                                    if (isTaintedVal(ctx, lv, 0)) {
+                                        ctx.failed = true;
+                                        return;
+                                    }
+                                },
+                                else => {},
+                            }
+                        }
+                    },
+                    .elem_ptr_load, .elem_val, .elem_val_imm => {
+                        const lhs_ref, const rhs_ref = switch (tag) {
+                            .elem_val_imm => .{ data.elem_val_imm.operand, Zir.Inst.Ref.none },
+                            else => blk: {
+                                const bin = zir.extraData(Zir.Inst.Bin, data.pl_node.payload_index).data;
+                                break :blk .{ bin.lhs, bin.rhs };
+                            },
+                        };
+                        if (isValOrRefTainted(ctx, rhs_ref)) {
+                            ctx.failed = true;
+                            return;
+                        }
+                        if (refIsGlobalTarget(zcu, ctx, lhs_ref)) {
+                            ctx.failed = true;
+                            return;
+                        }
+                        if (lookupInstVal(ctx, lhs_ref)) |raw_lv| {
+                            const lv = resolveInstValForAccess(ctx, raw_lv);
+                            switch (lv) {
+                                .self_field_ptr => |sf| {
+                                    ctx.saw_non_sync = true;
+                                    if (env.held[sf.self_idx] != .locked_exclusive and env.held[sf.self_idx] != .locked_shared) {
+                                        ctx.failed = true;
+                                        return;
+                                    }
+                                },
+                                .self_ptr => |sp| {
+                                    ctx.saw_non_sync = true;
+                                    if (env.held[sp.self_idx] != .locked_exclusive and env.held[sp.self_idx] != .locked_shared) {
+                                        ctx.failed = true;
+                                        return;
+                                    }
+                                },
+                                .may_alias_self, .anytype_param => {
+                                    ctx.failed = true;
+                                    return;
+                                },
+                                .local_alloc => {
+                                    if (isTaintedVal(ctx, lv, 0)) {
+                                        ctx.failed = true;
+                                        return;
+                                    }
+                                },
+                                else => {},
+                            }
+                        }
+                    },
+                    .for_len => {
+                        const bin = zir.extraData(Zir.Inst.Bin, data.pl_node.payload_index).data;
+                        if (lookupInstVal(ctx, bin.rhs)) |raw_rv| {
+                            const rv = resolveInstValForAccess(ctx, raw_rv);
+                            switch (rv) {
+                                .self_ptr, .may_alias_self, .anytype_param => {
+                                    ctx.failed = true;
+                                    return;
+                                },
+                                .self_field_ptr => |sf| {
+                                    if (!sf.is_sync) {
+                                        ctx.saw_non_sync = true;
+                                        if (env.held[sf.self_idx] != .locked_exclusive and env.held[sf.self_idx] != .locked_shared) {
+                                            ctx.failed = true;
+                                            return;
+                                        }
+                                    }
+                                },
+                                .local_alloc => {
+                                    if (isTaintedVal(ctx, rv, 0)) {
+                                        ctx.failed = true;
+                                        return;
+                                    }
+                                },
+                                else => {},
+                            }
+                        }
+                    },
+                    .slice_start => {
+                        const ss = zir.extraData(Zir.Inst.SliceStart, data.pl_node.payload_index).data;
+                        if (isValOrRefTainted(ctx, ss.start)) {
+                            ctx.failed = true;
+                            return;
+                        }
+                        if (!propagateDeclAndScope(arena, ctx, inst, ss.lhs)) {
+                            ctx.failed = true;
+                            return;
+                        }
+                        if (lookupInstVal(ctx, ss.lhs)) |raw_lv| {
+                            const lv = resolveInstValForAccess(ctx, raw_lv);
+                            if (lv == .may_alias_self or lv == .anytype_param or (lv == .local_alloc and isTaintedVal(ctx, lv, 0))) {
+                                ctx.failed = true;
+                                return;
+                            }
+                            ctx.inst_vals.put(arena, inst, lv) catch {
+                                ctx.failed = true;
+                                return;
+                            };
+                        }
+                    },
+                    .slice_end => {
+                        const se = zir.extraData(Zir.Inst.SliceEnd, data.pl_node.payload_index).data;
+                        if (isValOrRefTainted(ctx, se.start) or isValOrRefTainted(ctx, se.end)) {
+                            ctx.failed = true;
+                            return;
+                        }
+                        if (!propagateDeclAndScope(arena, ctx, inst, se.lhs)) {
+                            ctx.failed = true;
+                            return;
+                        }
+                        if (lookupInstVal(ctx, se.lhs)) |raw_lv| {
+                            const lv = resolveInstValForAccess(ctx, raw_lv);
+                            if (lv == .may_alias_self or lv == .anytype_param or (lv == .local_alloc and isTaintedVal(ctx, lv, 0))) {
+                                ctx.failed = true;
+                                return;
+                            }
+                            ctx.inst_vals.put(arena, inst, lv) catch {
+                                ctx.failed = true;
+                                return;
+                            };
+                        }
+                    },
+                    .slice_sentinel => {
+                        const ss = zir.extraData(Zir.Inst.SliceSentinel, data.pl_node.payload_index).data;
+                        if (isValOrRefTainted(ctx, ss.start) or isValOrRefTainted(ctx, ss.end) or isValOrRefTainted(ctx, ss.sentinel)) {
+                            ctx.failed = true;
+                            return;
+                        }
+                        if (!propagateDeclAndScope(arena, ctx, inst, ss.lhs)) {
+                            ctx.failed = true;
+                            return;
+                        }
+                        if (lookupInstVal(ctx, ss.lhs)) |raw_lv| {
+                            const lv = resolveInstValForAccess(ctx, raw_lv);
+                            if (lv == .may_alias_self or lv == .anytype_param or (lv == .local_alloc and isTaintedVal(ctx, lv, 0))) {
+                                ctx.failed = true;
+                                return;
+                            }
+                            ctx.inst_vals.put(arena, inst, lv) catch {
+                                ctx.failed = true;
+                                return;
+                            };
+                        }
+                    },
+                    .slice_length => {
+                        const sl = zir.extraData(Zir.Inst.SliceLength, data.pl_node.payload_index).data;
+                        if (isValOrRefTainted(ctx, sl.start) or isValOrRefTainted(ctx, sl.len) or isValOrRefTainted(ctx, sl.sentinel)) {
+                            ctx.failed = true;
+                            return;
+                        }
+                        if (!propagateDeclAndScope(arena, ctx, inst, sl.lhs)) {
+                            ctx.failed = true;
+                            return;
+                        }
+                        if (lookupInstVal(ctx, sl.lhs)) |raw_lv| {
+                            const lv = resolveInstValForAccess(ctx, raw_lv);
+                            if (lv == .may_alias_self or lv == .anytype_param or (lv == .local_alloc and isTaintedVal(ctx, lv, 0))) {
+                                ctx.failed = true;
+                                return;
+                            }
+                            ctx.inst_vals.put(arena, inst, lv) catch {
+                                ctx.failed = true;
+                                return;
+                            };
+                        }
+                    },
+                    .ptr_cast, .coerce_ptr_elem_ty => {
+                        const bin = zir.extraData(Zir.Inst.Bin, data.pl_node.payload_index).data;
+                        if (!propagateDeclAndScope(arena, ctx, inst, bin.rhs)) {
+                            ctx.failed = true;
+                            return;
+                        }
+                        if (lookupInstVal(ctx, bin.rhs)) |rv| {
+                            ctx.inst_vals.put(arena, inst, rv) catch {
+                                ctx.failed = true;
+                                return;
+                            };
+                        }
+                    },
+                    .as_node, .as_shift_operand => {
+                        const as_d = zir.extraData(Zir.Inst.As, data.pl_node.payload_index).data;
+                        if (lookupInstVal(ctx, as_d.operand)) |ov| {
+                            ctx.inst_vals.put(arena, inst, ov) catch {
+                                ctx.failed = true;
+                                return;
+                            };
+                        }
+                        if (!propagateDeclAndScope(arena, ctx, inst, as_d.operand)) {
+                            ctx.failed = true;
+                            return;
+                        }
+                    },
+                    .ref => {
+                        if (!propagateDeclAndScope(arena, ctx, inst, data.un_tok.operand)) {
+                            ctx.failed = true;
+                            return;
+                        }
+                        if (lookupInstVal(ctx, data.un_tok.operand)) |ov| {
+                            if (ov == .local_alloc or isTaintedVal(ctx, ov, 0)) {
+                                ctx.inst_vals.put(arena, inst, .{ .local_alloc = inst }) catch {
+                                    ctx.failed = true;
+                                    return;
+                                };
+                                ctx.alloc_holding.put(arena, inst, ov) catch {
+                                    ctx.failed = true;
+                                    return;
+                                };
+                            }
+                        }
+                    },
+                    .ref_deref,
+                    .optional_payload_safe_ptr,
+                    .optional_payload_unsafe_ptr,
+                    .err_union_payload_unsafe_ptr,
+                    .optional_payload_safe,
+                    .optional_payload_unsafe,
+                    .err_union_payload_unsafe,
+                    => {
+                        if (!propagateDeclAndScope(arena, ctx, inst, data.un_node.operand)) {
+                            ctx.failed = true;
+                            return;
+                        }
+                        if (lookupInstVal(ctx, data.un_node.operand)) |ov| {
+                            if (ov != .fallible_lock_res and ov != .try_lock_res) {
+                                ctx.inst_vals.put(arena, inst, ov) catch {
+                                    ctx.failed = true;
+                                    return;
+                                };
+                            }
+                        }
+                    },
+                    .load, .deref => {
+                        if (refIsGlobalTarget(zcu, ctx, data.un_node.operand)) {
+                            ctx.failed = true;
+                            return;
+                        }
+                        if (lookupInstVal(ctx, data.un_node.operand)) |ov| {
+                            switch (ov) {
+                                .local_alloc => |alloc_inst| {
+                                    if (ctx.alloc_holding.get(alloc_inst)) |hv| {
+                                        ctx.inst_vals.put(arena, inst, hv) catch {
+                                            ctx.failed = true;
+                                            return;
+                                        };
+                                    }
+                                },
+                                .self_ptr => |sp| {
+                                    ctx.saw_non_sync = true;
+                                    if (env.held[sp.self_idx] != .locked_exclusive and env.held[sp.self_idx] != .locked_shared) {
+                                        ctx.failed = true;
+                                        return;
+                                    }
+                                },
+                                .self_field_ptr => |sf| {
+                                    ctx.saw_non_sync = true;
+                                    if (env.held[sf.self_idx] != .locked_exclusive and env.held[sf.self_idx] != .locked_shared) {
+                                        ctx.failed = true;
+                                        return;
+                                    }
+                                },
+                                .may_alias_self, .anytype_param => {
+                                    ctx.failed = true;
+                                    return;
+                                },
+                                else => {},
+                            }
+                        }
+                    },
+                    .store_node, .store_to_inferred_ptr => {
+                        const bin = zir.extraData(Zir.Inst.Bin, data.pl_node.payload_index).data;
+                        const lhs_val_opt = lookupInstVal(ctx, bin.lhs);
+                        const rhs_val_opt = lookupInstVal(ctx, bin.rhs);
+                        if (lhs_val_opt) |lv| {
+                            switch (lv) {
+                                .self_ptr => |sp| {
+                                    ctx.saw_non_sync = true;
+                                    if (env.held[sp.self_idx] != .locked_exclusive) {
+                                        ctx.failed = true;
+                                        return;
+                                    }
+                                },
+                                .self_field_ptr => |sf| {
+                                    ctx.saw_non_sync = true;
+                                    if (env.held[sf.self_idx] != .locked_exclusive) {
+                                        ctx.failed = true;
+                                        return;
+                                    }
+                                },
+                                .may_alias_self, .anytype_param => {
+                                    ctx.failed = true;
+                                    return;
+                                },
+                                .local_alloc => |alloc_inst| {
+                                    const existing = ctx.alloc_holding.get(alloc_inst);
+                                    if (existing) |ev| {
+                                        const joined = joinInstVal(ctx, ev, rhs_val_opt);
+                                        if (joined) |jv| {
+                                            ctx.alloc_holding.put(arena, alloc_inst, jv) catch {
+                                                ctx.failed = true;
+                                                return;
+                                            };
+                                        } else {
+                                            _ = ctx.alloc_holding.remove(alloc_inst);
+                                        }
+                                    } else if (rhs_val_opt) |rv| {
+                                        if (rv == .local_alloc or isTaintedVal(ctx, rv, 0)) {
+                                            ctx.alloc_holding.put(arena, alloc_inst, rv) catch {
+                                                ctx.failed = true;
+                                                return;
+                                            };
+                                        }
+                                    }
+                                },
+                                else => {},
+                            }
+                        }
+                        if (refIsGlobalTarget(zcu, ctx, bin.lhs)) {
+                            ctx.failed = true;
+                            return;
+                        }
+                        if (rhs_val_opt) |rv| {
+                            if (isTaintedVal(ctx, rv, 0)) {
+                                const is_local_target = if (lhs_val_opt) |lv| (lv == .local_alloc) else false;
+                                if (!is_local_target) {
+                                    ctx.failed = true;
+                                    return;
+                                }
+                            }
+                        }
+                    },
+                    .memcpy, .memmove => {
+                        const bin = zir.extraData(Zir.Inst.Bin, data.pl_node.payload_index).data;
+                        if (refIsGlobalTarget(zcu, ctx, bin.lhs)) {
+                            ctx.failed = true;
+                            return;
+                        }
+                        if (lookupInstVal(ctx, bin.lhs)) |raw_lv| {
+                            const lv = resolveInstValForAccess(ctx, raw_lv);
+                            switch (lv) {
+                                .self_ptr => |sp| {
+                                    ctx.saw_non_sync = true;
+                                    if (env.held[sp.self_idx] != .locked_exclusive) {
+                                        ctx.failed = true;
+                                        return;
+                                    }
+                                },
+                                .self_field_ptr => |sf| {
+                                    ctx.saw_non_sync = true;
+                                    if (env.held[sf.self_idx] != .locked_exclusive) {
+                                        ctx.failed = true;
+                                        return;
+                                    }
+                                },
+                                .may_alias_self, .anytype_param => {
+                                    ctx.failed = true;
+                                    return;
+                                },
+                                .local_alloc => {
+                                    if (isTaintedVal(ctx, lv, 0)) {
+                                        ctx.failed = true;
+                                        return;
+                                    }
+                                },
+                                else => {},
+                            }
+                        }
+                        if (lookupInstVal(ctx, bin.rhs)) |rv| {
+                            switch (rv) {
+                                .self_ptr => |sp| {
+                                    ctx.saw_non_sync = true;
+                                    if (env.held[sp.self_idx] != .locked_exclusive and env.held[sp.self_idx] != .locked_shared) {
+                                        ctx.failed = true;
+                                        return;
+                                    }
+                                },
+                                .self_field_ptr => |sf| {
+                                    ctx.saw_non_sync = true;
+                                    if (env.held[sf.self_idx] != .locked_exclusive and env.held[sf.self_idx] != .locked_shared) {
+                                        ctx.failed = true;
+                                        return;
+                                    }
+                                },
+                                .may_alias_self, .anytype_param => {
+                                    ctx.failed = true;
+                                    return;
+                                },
+                                .local_alloc => {
+                                    if (isTaintedVal(ctx, rv, 0)) {
+                                        ctx.failed = true;
+                                        return;
+                                    }
+                                },
+                                else => {},
+                            }
+                        }
+                    },
+                    .memset => {
+                        const bin = zir.extraData(Zir.Inst.Bin, data.pl_node.payload_index).data;
+                        if (refIsGlobalTarget(zcu, ctx, bin.lhs)) {
+                            ctx.failed = true;
+                            return;
+                        }
+                        if (lookupInstVal(ctx, bin.lhs)) |raw_lv| {
+                            const lv = resolveInstValForAccess(ctx, raw_lv);
+                            switch (lv) {
+                                .self_ptr => |sp| {
+                                    ctx.saw_non_sync = true;
+                                    if (env.held[sp.self_idx] != .locked_exclusive) {
+                                        ctx.failed = true;
+                                        return;
+                                    }
+                                },
+                                .self_field_ptr => |sf| {
+                                    ctx.saw_non_sync = true;
+                                    if (env.held[sf.self_idx] != .locked_exclusive) {
+                                        ctx.failed = true;
+                                        return;
+                                    }
+                                },
+                                .may_alias_self, .anytype_param => {
+                                    ctx.failed = true;
+                                    return;
+                                },
+                                .local_alloc => {
+                                    if (isTaintedVal(ctx, lv, 0)) {
+                                        ctx.failed = true;
+                                        return;
+                                    }
+                                },
+                                else => {},
+                            }
+                        }
+                        if (isValOrRefTainted(ctx, bin.rhs)) {
+                            ctx.failed = true;
+                            return;
+                        }
+                    },
+                    .atomic_load => {
+                        const al = zir.extraData(Zir.Inst.AtomicLoad, data.pl_node.payload_index).data;
+                        if (isValOrRefTainted(ctx, al.ptr) or refIsGlobalTarget(zcu, ctx, al.ptr)) {
+                            ctx.failed = true;
+                            return;
+                        }
+                    },
+                    .atomic_store => {
+                        const as_d = zir.extraData(Zir.Inst.AtomicStore, data.pl_node.payload_index).data;
+                        if (isValOrRefTainted(ctx, as_d.ptr) or isValOrRefTainted(ctx, as_d.operand) or refIsGlobalTarget(zcu, ctx, as_d.ptr)) {
+                            ctx.failed = true;
+                            return;
+                        }
+                    },
+                    .atomic_rmw => {
+                        const rmw = zir.extraData(Zir.Inst.AtomicRmw, data.pl_node.payload_index).data;
+                        if (isValOrRefTainted(ctx, rmw.ptr) or isValOrRefTainted(ctx, rmw.operand) or refIsGlobalTarget(zcu, ctx, rmw.ptr)) {
+                            ctx.failed = true;
+                            return;
+                        }
+                    },
+                    .struct_init, .struct_init_ref => {
+                        const ex = zir.extraData(Zir.Inst.StructInit, data.pl_node.payload_index);
+                        var item_idx: usize = ex.end;
+                        var fi: u32 = 0;
+                        while (fi < ex.data.fields_len) : (fi += 1) {
+                            const item = zir.extraData(Zir.Inst.StructInit.Item, item_idx);
+                            item_idx = item.end;
+                            if (isValOrRefTainted(ctx, item.data.init)) {
+                                ctx.inst_vals.put(arena, inst, .may_alias_self) catch {
+                                    ctx.failed = true;
+                                    return;
+                                };
+                            }
+                        }
+                    },
+                    .struct_init_anon => {
+                        const ex = zir.extraData(Zir.Inst.StructInitAnon, data.pl_node.payload_index);
+                        var item_idx: usize = ex.end;
+                        var fi: u32 = 0;
+                        while (fi < ex.data.fields_len) : (fi += 1) {
+                            const item = zir.extraData(Zir.Inst.StructInitAnon.Item, item_idx);
+                            item_idx = item.end;
+                            if (isValOrRefTainted(ctx, item.data.init)) {
+                                ctx.inst_vals.put(arena, inst, .may_alias_self) catch {
+                                    ctx.failed = true;
+                                    return;
+                                };
+                            }
+                        }
+                    },
+                    .array_init_anon, .array_init, .array_init_ref => {
+                        const ex = zir.extraData(Zir.Inst.MultiOp, data.pl_node.payload_index);
+                        const ops = zir.refSlice(ex.end, ex.data.operands_len);
+                        const elem_ops = if (tag == .array_init_anon) ops else if (ops.len > 1) ops[1..] else &.{};
+                        for (elem_ops) |op_ref| {
+                            if (isValOrRefTainted(ctx, op_ref)) {
+                                ctx.inst_vals.put(arena, inst, .may_alias_self) catch {
+                                    ctx.failed = true;
+                                    return;
+                                };
+                                break;
+                            }
+                        }
+                    },
+                    .union_init => {
+                        const ui = zir.extraData(Zir.Inst.UnionInit, data.pl_node.payload_index).data;
+                        if (isValOrRefTainted(ctx, ui.init)) {
+                            ctx.inst_vals.put(arena, inst, .may_alias_self) catch {
+                                ctx.failed = true;
+                                return;
+                            };
+                        }
+                    },
+                    .bool_not => {
+                        if (lookupInstVal(ctx, data.un_node.operand)) |ov| {
+                            if (ov == .try_lock_res and ov.try_lock_res.kind == .boolean) {
+                                var next = ov.try_lock_res;
+                                next.true_means_locked = !next.true_means_locked;
+                                ctx.inst_vals.put(arena, inst, .{ .try_lock_res = next }) catch {
+                                    ctx.failed = true;
+                                    return;
+                                };
+                            } else if (isTaintedVal(ctx, ov, 0)) {
+                                ctx.failed = true;
+                                return;
+                            }
+                        }
+                    },
+                    .is_non_null, .is_non_err => {
+                        if (lookupInstVal(ctx, data.un_node.operand)) |ov| {
+                            if (ov == .try_lock_res and ov.try_lock_res.kind == .opt_cmpxchg) {
+                                ctx.inst_vals.put(arena, inst, .{ .try_lock_res = .{
+                                    .self_idx = ov.try_lock_res.self_idx,
+                                    .lock_mode = ov.try_lock_res.lock_mode,
+                                    .kind = .boolean,
+                                    .true_means_locked = false,
+                                } }) catch {
+                                    ctx.failed = true;
+                                    return;
+                                };
+                            }
+                            // Testing nullness/errorness of a pointer/optional does not dereference or escape it
+                        }
+                    },
+                    .is_non_null_ptr, .is_non_err_ptr => {
+                        if (lookupInstVal(ctx, data.un_node.operand)) |ov| {
+                            switch (ov) {
+                                .self_ptr => |sp| {
+                                    ctx.saw_non_sync = true;
+                                    if (env.held[sp.self_idx] != .locked_exclusive and env.held[sp.self_idx] != .locked_shared) {
+                                        ctx.failed = true;
+                                        return;
+                                    }
+                                },
+                                .self_field_ptr => |sf| {
+                                    ctx.saw_non_sync = true;
+                                    if (env.held[sf.self_idx] != .locked_exclusive and env.held[sf.self_idx] != .locked_shared) {
+                                        ctx.failed = true;
+                                        return;
+                                    }
+                                },
+                                .may_alias_self, .anytype_param => {
+                                    ctx.failed = true;
+                                    return;
+                                },
+                                .local_alloc => {
+                                    if (isTaintedVal(ctx, ov, 0)) {
+                                        ctx.failed = true;
+                                        return;
+                                    }
+                                },
+                                else => {},
+                            }
+                        }
+                    },
+                    .cmp_eq, .cmp_neq => {
+                        const bin = zir.extraData(Zir.Inst.Bin, data.pl_node.payload_index).data;
+                        const is_eq = (tag == .cmp_eq);
+                        const lhs_v = lookupInstVal(ctx, bin.lhs);
+                        const rhs_v = lookupInstVal(ctx, bin.rhs);
+                        const tl_opt, const other_ref = if (lhs_v != null and lhs_v.? == .try_lock_res)
+                            .{ lhs_v.?.try_lock_res, bin.rhs }
+                        else if (rhs_v != null and rhs_v.? == .try_lock_res)
+                            .{ rhs_v.?.try_lock_res, bin.lhs }
+                        else
+                            .{ null, .none };
+                        if (tl_opt) |tl| {
+                            var new_true_means_locked: ?bool = null;
+                            switch (tl.kind) {
+                                .boolean => {
+                                    if (zirBoolConst(zir, other_ref)) |b| {
+                                        new_true_means_locked = if (b == is_eq) tl.true_means_locked else !tl.true_means_locked;
+                                    }
+                                },
+                                .opt_cmpxchg => {
+                                    if (zirIsNullConst(zir, other_ref)) {
+                                        new_true_means_locked = is_eq;
+                                    }
+                                },
+                                .swap => {
+                                    if (isUnlockedVal(zir, other_ref)) {
+                                        new_true_means_locked = is_eq;
+                                    } else if (isLockedVal(zir, other_ref)) {
+                                        new_true_means_locked = !is_eq;
+                                    }
+                                },
+                            }
+                            if (new_true_means_locked) |tml| {
+                                ctx.inst_vals.put(arena, inst, .{ .try_lock_res = .{
+                                    .self_idx = tl.self_idx,
+                                    .lock_mode = tl.lock_mode,
+                                    .kind = .boolean,
+                                    .true_means_locked = tml,
+                                } }) catch {
+                                    ctx.failed = true;
+                                    return;
+                                };
+                            }
+                        } else if (isValOrRefTainted(ctx, bin.lhs) or isValOrRefTainted(ctx, bin.rhs)) {
+                            ctx.failed = true;
+                            return;
+                        }
+                    },
+                    .int_from_ptr => {
+                        if (isValOrRefTainted(ctx, data.un_node.operand)) {
+                            ctx.failed = true;
+                            return;
+                        }
+                    },
+                    .builtin_call => {
+                        if (ctx.spinlock_mode != .none) {
+                            ctx.failed = true;
+                            return;
+                        }
+                        const bc = zir.extraData(Zir.Inst.BuiltinCall, data.pl_node.payload_index).data;
+                        if (isValOrRefTainted(ctx, bc.args) or isValOrRefTainted(ctx, bc.callee) or isValOrRefTainted(ctx, bc.modifier)) {
+                            ctx.failed = true;
+                            return;
+                        }
+                    },
+                    .field_call => {
+                        const pl = data.pl_node;
+                        const fc = zir.extraData(Zir.Inst.FieldCall, pl.payload_index);
+                        const fname = zir.nullTerminatedString(fc.data.field_name_start);
+                        const args_len = fc.data.flags.args_len;
+                        var arg_refs: std.ArrayList(Zir.Inst.Ref) = .empty;
+                        if (args_len > 0) {
+                            var arg_i: u32 = 0;
+                            var prev_off: u32 = args_len;
+                            while (arg_i < args_len) : (arg_i += 1) {
+                                const end_off = zir.extra[fc.end + arg_i];
+                                const arg_body = zir.bodySlice(fc.end + prev_off, end_off - prev_off);
+                                prev_off = end_off;
+                                self.analyzeMethodBody(ctx, arg_body, env, in_defer);
+                                if (ctx.failed or !env.reachable) return;
+                                arg_refs.append(arena, argBodyResultRef(zir, arg_body)) catch {
+                                    ctx.failed = true;
+                                    return;
+                                };
+                            }
+                        }
+                        const args_slice = arg_refs.items;
+
+                        if (refIsGlobalTarget(zcu, ctx, fc.data.obj_ptr)) {
+                            ctx.failed = true;
+                            return;
+                        }
+                        for (args_slice) |ar| {
+                            if (refIsGlobalTarget(zcu, ctx, ar)) {
+                                ctx.failed = true;
+                                return;
+                            }
+                        }
+
+                        const recv_val_opt = lookupInstVal(ctx, fc.data.obj_ptr);
+                        if (recv_val_opt) |raw_rv| {
+                            const rv = resolveInstValForAccess(ctx, raw_rv);
+                            switch (rv) {
+                                .self_field_ptr => |sf| {
+                                    if (sf.is_lock_field and !sf.sub_field) {
+                                        self.handleLockFieldCall(ctx, inst, sf.self_idx, fname, args_slice, env);
+                                    } else if (sf.is_sync and !sf.sub_field and ctx.spinlock_mode == .none) {
+                                        for (args_slice) |ar| {
+                                            if (isValOrRefTainted(ctx, ar)) {
+                                                ctx.failed = true;
+                                                return;
+                                            }
+                                        }
+                                    } else {
+                                        if (ctx.spinlock_mode != .none) {
+                                            ctx.failed = true;
+                                            return;
+                                        }
+                                        ctx.saw_non_sync = true;
+                                        if (env.held[sf.self_idx] != .locked_exclusive) {
+                                            ctx.failed = true;
+                                            return;
+                                        }
+                                        ctx.inst_vals.put(arena, inst, .may_alias_self) catch {
+                                            ctx.failed = true;
+                                            return;
+                                        };
+                                    }
+                                    continue;
+                                },
+                                .self_ptr => |sp| {
+                                    if (ctx.spinlock_mode != .none) {
+                                        ctx.failed = true;
+                                        return;
+                                    }
+                                    self.handleSelfMethodCall(ctx, sp.self_idx, fname, args_slice, env);
+                                    continue;
+                                },
+                                .anytype_param, .may_alias_self => {
+                                    ctx.failed = true;
+                                    return;
+                                },
+                                .local_alloc => {
+                                    if (isTaintedVal(ctx, rv, 0)) {
+                                        ctx.failed = true;
+                                        return;
+                                    }
+                                },
+                                else => {},
+                            }
+                        }
+
+                        if (ctx.spinlock_mode != .none) {
+                            const is_spin_hint = if (args_slice.len == 0) blk: {
+                                const oi = fc.data.obj_ptr.toIndexAllowNone() orelse break :blk false;
+                                const sc = ctx.inst_scope.get(oi) orelse break :blk false;
+                                const target = lookupInScopeSingle(zcu, sc, fname) orelse break :blk false;
+                                break :blk isSpinLoopHintTarget(zcu, target);
+                            } else false;
+                            if (!is_spin_hint) {
+                                ctx.failed = true;
+                                return;
+                            }
+                            continue;
+                        }
+                        for (args_slice) |ar| {
+                            if (isValOrRefTainted(ctx, ar)) {
+                                ctx.failed = true;
+                                return;
+                            }
+                        }
+                    },
+                    .call => {
+                        const pl = data.pl_node;
+                        const c = zir.extraData(Zir.Inst.Call, pl.payload_index);
+                        const args_len = c.data.flags.args_len;
+                        var arg_refs: std.ArrayList(Zir.Inst.Ref) = .empty;
+                        if (args_len > 0) {
+                            var arg_i: u32 = 0;
+                            var prev_off: u32 = args_len;
+                            while (arg_i < args_len) : (arg_i += 1) {
+                                const end_off = zir.extra[c.end + arg_i];
+                                const arg_body = zir.bodySlice(c.end + prev_off, end_off - prev_off);
+                                prev_off = end_off;
+                                self.analyzeMethodBody(ctx, arg_body, env, in_defer);
+                                if (ctx.failed or !env.reachable) return;
+                                arg_refs.append(arena, argBodyResultRef(zir, arg_body)) catch {
+                                    ctx.failed = true;
+                                    return;
+                                };
+                            }
+                        }
+                        const args_slice = arg_refs.items;
+
+                        if (isValOrRefTainted(ctx, c.data.callee) or refIsGlobalTarget(zcu, ctx, c.data.callee)) {
+                            ctx.failed = true;
+                            return;
+                        }
+                        if (ctx.spinlock_mode != .none) {
+                            const is_spin_hint = if (c.data.callee.toIndexAllowNone()) |ci| blk: {
+                                const dt = ctx.inst_decl.get(ci) orelse break :blk false;
+                                break :blk args_slice.len == 0 and isSpinLoopHintTarget(zcu, dt);
+                            } else false;
+                            if (!is_spin_hint) {
+                                ctx.failed = true;
+                                return;
+                            }
+                            continue;
+                        }
+
+                        var handled_self_ns_call = false;
+                        if (c.data.callee.toIndexAllowNone()) |ci| {
+                            if (ctx.inst_decl.get(ci)) |dt| {
+                                if (dt == .nav) {
+                                    const nav = dt.nav;
+                                    const nav_obj = zcu.intern_pool.getNav(nav);
+                                    const in_s_ns = if (nav_obj.analysis) |a| a.namespace == self.info.namespace else false;
+                                    if (in_s_ns and args_slice.len > 0) {
+                                        if (lookupInstVal(ctx, args_slice[0])) |av0| {
+                                            if (av0 == .self_ptr) {
+                                                const fname = nav_obj.name.toSlice(&zcu.intern_pool);
+                                                self.handleSelfMethodCall(ctx, av0.self_ptr.self_idx, fname, args_slice[1..], env);
+                                                handled_self_ns_call = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (!handled_self_ns_call) {
+                            for (args_slice) |ar| {
+                                if (isValOrRefTainted(ctx, ar) or refIsGlobalTarget(zcu, ctx, ar)) {
+                                    ctx.failed = true;
+                                    return;
+                                }
+                            }
+                        }
+                    },
+                    .extended => {
+                        const ext = data.extended;
+                        switch (ext.opcode) {
+                            .alloc => {
+                                ctx.inst_vals.put(arena, inst, .{ .local_alloc = inst }) catch {
+                                    ctx.failed = true;
+                                    return;
+                                };
+                            },
+                            .ptr_cast_full, .error_cast => {
+                                const bin = zir.extraData(Zir.Inst.BinNode, ext.operand).data;
+                                if (!propagateDeclAndScope(arena, ctx, inst, bin.rhs)) {
+                                    ctx.failed = true;
+                                    return;
+                                }
+                                if (lookupInstVal(ctx, bin.rhs)) |rv| {
+                                    ctx.inst_vals.put(arena, inst, rv) catch {
+                                        ctx.failed = true;
+                                        return;
+                                    };
+                                }
+                            },
+                            .ptr_cast_no_dest => {
+                                const un = zir.extraData(Zir.Inst.UnNode, ext.operand).data;
+                                if (!propagateDeclAndScope(arena, ctx, inst, un.operand)) {
+                                    ctx.failed = true;
+                                    return;
+                                }
+                                if (lookupInstVal(ctx, un.operand)) |ov| {
+                                    ctx.inst_vals.put(arena, inst, ov) catch {
+                                        ctx.failed = true;
+                                        return;
+                                    };
+                                }
+                            },
+                            .select => {
+                                const sel = zir.extraData(Zir.Inst.Select, ext.operand).data;
+                                if (isValOrRefTainted(ctx, sel.pred)) {
+                                    ctx.failed = true;
+                                    return;
+                                }
+                                if (joinInstVal(ctx, lookupInstVal(ctx, sel.a), lookupInstVal(ctx, sel.b))) |jv| {
+                                    ctx.inst_vals.put(arena, inst, jv) catch {
+                                        ctx.failed = true;
+                                        return;
+                                    };
+                                }
+                            },
+                            .cmpxchg => {
+                                const cx = zir.extraData(Zir.Inst.Cmpxchg, ext.operand).data;
+                                if (isValOrRefTainted(ctx, cx.ptr) or
+                                    isValOrRefTainted(ctx, cx.expected_value) or
+                                    isValOrRefTainted(ctx, cx.new_value) or
+                                    refIsGlobalTarget(zcu, ctx, cx.ptr))
+                                {
+                                    ctx.failed = true;
+                                    return;
+                                }
+                            },
+                            .field_parent_ptr => {
+                                ctx.failed = true;
+                                return;
+                            },
+                            else => {
+                                if (checkUnhandledInstTaint(ctx, inst)) {
+                                    ctx.failed = true;
+                                    return;
+                                }
+                            },
+                        }
+                    },
+
+                    // Exits
+                    .ret_node => {
+                        if (isValOrRefTainted(ctx, data.un_node.operand)) {
+                            ctx.failed = true;
+                            return;
+                        }
+                        for (0..ctx.num_self_params) |i| {
+                            if (env.held[i] != ctx.expected_exit) {
+                                ctx.failed = true;
+                                return;
+                            }
+                        }
+                        env.reachable = false;
+                    },
+                    .ret_implicit => {
+                        if (isValOrRefTainted(ctx, data.un_tok.operand)) {
+                            ctx.failed = true;
+                            return;
+                        }
+                        for (0..ctx.num_self_params) |i| {
+                            if (env.held[i] != ctx.expected_exit) {
+                                ctx.failed = true;
+                                return;
+                            }
+                        }
+                        env.reachable = false;
+                    },
+                    .ret_load => {
+                        if (isValOrRefTainted(ctx, data.un_node.operand)) {
+                            ctx.failed = true;
+                            return;
+                        }
+                        for (0..ctx.num_self_params) |i| {
+                            if (env.held[i] != ctx.expected_exit) {
+                                ctx.failed = true;
+                                return;
+                            }
+                        }
+                        env.reachable = false;
+                    },
+                    .ret_err_value => {
+                        for (0..ctx.num_self_params) |i| {
+                            if (env.held[i] != ctx.expected_exit) {
+                                ctx.failed = true;
+                                return;
+                            }
+                        }
+                        env.reachable = false;
+                    },
+                    .@"unreachable", .trap => {
+                        env.reachable = false;
+                    },
+
+                    // Control flow
+                    .@"defer" => {
+                        const d = data.@"defer";
+                        const sub = zir.bodySlice(d.index, d.len);
+                        self.analyzeMethodBody(ctx, sub, env, true);
+                    },
+                    .@"break", .break_inline => {
+                        const br = zir.extraData(Zir.Inst.Break, data.@"break".payload_index).data;
+                        const target_block = br.block_inst;
+                        if (in_defer and target_block == @as(Zir.Inst.Index, @enumFromInt(0))) {
+                            return;
+                        }
+                        if (ctx.block_exits.getPtr(target_block)) |exit_slot| {
+                            _ = MethodEnv.joinFrom(exit_slot, env.*, ctx.num_self_params);
+                            recordBlockExitVal(ctx, target_block, lookupInstVal(ctx, data.@"break".operand));
+                            env.reachable = false;
+                        } else if (tag == .break_inline) {
+                            return;
+                        } else {
+                            ctx.failed = true;
+                            return;
+                        }
+                    },
+                    .repeat => {
+                        if (ctx.cur_loop_repeat) |slot| {
+                            _ = MethodEnv.joinFrom(slot, env.*, ctx.num_self_params);
+                        } else {
+                            ctx.failed = true;
+                            return;
+                        }
+                        env.reachable = false;
+                    },
+                    .repeat_inline => {
+                        if (ctx.cur_inline_loop_repeat) |slot| {
+                            _ = MethodEnv.joinFrom(slot, env.*, ctx.num_self_params);
+                        } else {
+                            ctx.failed = true;
+                            return;
+                        }
+                        env.reachable = false;
+                    },
+                    .block, .block_inline => {
+                        const ex = zir.extraData(Zir.Inst.Block, data.pl_node.payload_index);
+                        const sub = zir.bodySlice(ex.end, ex.data.body_len);
+                        if (tag == .block_inline and bodyHasRepeatInline(zir, sub)) {
+                            var header_env = env.*;
+                            var exit_acc: MethodEnv = .{ .reachable = false };
+                            var exit_val_acc: BlockExitVal = .{};
+                            const saved_inline_repeat = ctx.cur_inline_loop_repeat;
+                            defer ctx.cur_inline_loop_repeat = saved_inline_repeat;
+
+                            var iter: usize = 0;
+                            while (iter < 6) : (iter += 1) {
+                                ctx.block_exits.put(arena, inst, .{ .reachable = false }) catch {
+                                    ctx.failed = true;
+                                    return;
+                                };
+                                ctx.block_exit_vals.put(arena, inst, .{}) catch {
+                                    ctx.failed = true;
+                                    return;
+                                };
+                                var rep_env: MethodEnv = .{ .reachable = false };
+                                ctx.cur_inline_loop_repeat = &rep_env;
+                                var iter_env = header_env;
+                                self.analyzeMethodBody(ctx, sub, &iter_env, in_defer);
+                                if (ctx.failed) {
+                                    _ = ctx.block_exits.fetchRemove(inst);
+                                    _ = ctx.block_exit_vals.fetchRemove(inst);
+                                    return;
+                                }
+                                if (iter_env.reachable) {
+                                    if (ctx.block_exits.getPtr(inst)) |es| {
+                                        _ = MethodEnv.joinFrom(es, iter_env, ctx.num_self_params);
+                                    }
+                                }
+                                const iter_exit = if (ctx.block_exits.fetchRemove(inst)) |kv| kv.value else MethodEnv{ .reachable = false };
+                                _ = MethodEnv.joinFrom(&exit_acc, iter_exit, ctx.num_self_params);
+                                if (ctx.block_exit_vals.fetchRemove(inst)) |ev_kv| {
+                                    if (ev_kv.value.set) {
+                                        if (!exit_val_acc.set) {
+                                            exit_val_acc = ev_kv.value;
+                                        } else {
+                                            exit_val_acc.val = joinInstVal(ctx, exit_val_acc.val, ev_kv.value.val);
+                                        }
+                                    }
+                                }
+                                if (!rep_env.reachable) break;
+                                if (!MethodEnv.joinFrom(&header_env, rep_env, ctx.num_self_params)) break;
+                            }
+                            env.* = exit_acc;
+                            if (exit_val_acc.set) {
+                                if (exit_val_acc.val) |ev| {
+                                    ctx.inst_vals.put(arena, inst, ev) catch {
+                                        ctx.failed = true;
+                                        return;
+                                    };
+                                }
+                            }
+                        } else {
+                            ctx.block_exits.put(arena, inst, .{ .reachable = false }) catch {
+                                ctx.failed = true;
+                                return;
+                            };
+                            ctx.block_exit_vals.put(arena, inst, .{}) catch {
+                                ctx.failed = true;
+                                return;
+                            };
+                            self.analyzeMethodBody(ctx, sub, env, in_defer);
+                            if (ctx.failed) {
+                                _ = ctx.block_exits.fetchRemove(inst);
+                                _ = ctx.block_exit_vals.fetchRemove(inst);
+                                return;
+                            }
+                            if (env.reachable) {
+                                if (ctx.block_exits.getPtr(inst)) |exit_slot| {
+                                    _ = MethodEnv.joinFrom(exit_slot, env.*, ctx.num_self_params);
+                                }
+                            }
+                            const exit_env = if (ctx.block_exits.fetchRemove(inst)) |kv| kv.value else MethodEnv{ .reachable = false };
+                            env.* = exit_env;
+                            if (ctx.block_exit_vals.fetchRemove(inst)) |ev_kv| {
+                                if (ev_kv.value.set) {
+                                    if (ev_kv.value.val) |ev| {
+                                        ctx.inst_vals.put(arena, inst, ev) catch {
+                                            ctx.failed = true;
+                                            return;
+                                        };
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    .loop => {
+                        const ex = zir.extraData(Zir.Inst.Block, data.pl_node.payload_index);
+                        const sub = zir.bodySlice(ex.end, ex.data.body_len);
+                        var header_env = env.*;
+                        var exit_acc: MethodEnv = .{ .reachable = false };
+                        var exit_val_acc: BlockExitVal = .{};
+                        const saved_repeat = ctx.cur_loop_repeat;
+                        defer ctx.cur_loop_repeat = saved_repeat;
+
+                        var iter: usize = 0;
+                        while (iter < 6) : (iter += 1) {
+                            ctx.block_exits.put(arena, inst, .{ .reachable = false }) catch {
+                                ctx.failed = true;
+                                return;
+                            };
+                            ctx.block_exit_vals.put(arena, inst, .{}) catch {
+                                ctx.failed = true;
+                                return;
+                            };
+                            var rep_env: MethodEnv = .{ .reachable = false };
+                            ctx.cur_loop_repeat = &rep_env;
+                            var iter_env = header_env;
+                            self.analyzeMethodBody(ctx, sub, &iter_env, in_defer);
+                            if (ctx.failed) {
+                                _ = ctx.block_exits.fetchRemove(inst);
+                                _ = ctx.block_exit_vals.fetchRemove(inst);
+                                return;
+                            }
+                            if (iter_env.reachable) {
+                                if (ctx.block_exits.getPtr(inst)) |es| {
+                                    _ = MethodEnv.joinFrom(es, iter_env, ctx.num_self_params);
+                                }
+                            }
+                            const iter_exit = if (ctx.block_exits.fetchRemove(inst)) |kv| kv.value else MethodEnv{ .reachable = false };
+                            _ = MethodEnv.joinFrom(&exit_acc, iter_exit, ctx.num_self_params);
+                            if (ctx.block_exit_vals.fetchRemove(inst)) |ev_kv| {
+                                if (ev_kv.value.set) {
+                                    if (!exit_val_acc.set) {
+                                        exit_val_acc = ev_kv.value;
+                                    } else {
+                                        exit_val_acc.val = joinInstVal(ctx, exit_val_acc.val, ev_kv.value.val);
+                                    }
+                                }
+                            }
+                            if (!rep_env.reachable) break;
+                            if (!MethodEnv.joinFrom(&header_env, rep_env, ctx.num_self_params)) break;
+                        }
+                        env.* = exit_acc;
+                        if (exit_val_acc.set) {
+                            if (exit_val_acc.val) |ev| {
+                                ctx.inst_vals.put(arena, inst, ev) catch {
+                                    ctx.failed = true;
+                                    return;
+                                };
+                            }
+                        }
+                    },
+                    .condbr, .condbr_inline => {
+                        const ex = zir.extraData(Zir.Inst.CondBr, data.pl_node.payload_index);
+                        const then_b = zir.bodySlice(ex.end, ex.data.then_body_len);
+                        const else_b = zir.bodySlice(ex.end + then_b.len, ex.data.else_body_len);
+
+                        var then_env = env.*;
+                        var else_env = env.*;
+                        if (lookupInstVal(ctx, ex.data.condition)) |cv| {
+                            if (cv == .try_lock_res and cv.try_lock_res.kind == .boolean) {
+                                const tl = cv.try_lock_res;
+                                if (tl.true_means_locked) {
+                                    if (then_env.held[tl.self_idx] == .unlocked) {
+                                        then_env.held[tl.self_idx] = tl.lock_mode;
+                                    } else {
+                                        then_env.held[tl.self_idx] = .maybe;
+                                    }
+                                    if (else_env.held[tl.self_idx] != .unlocked) {
+                                        else_env.held[tl.self_idx] = .maybe;
+                                    }
+                                } else {
+                                    if (then_env.held[tl.self_idx] != .unlocked) {
+                                        then_env.held[tl.self_idx] = .maybe;
+                                    }
+                                    if (else_env.held[tl.self_idx] == .unlocked) {
+                                        else_env.held[tl.self_idx] = tl.lock_mode;
+                                    } else {
+                                        else_env.held[tl.self_idx] = .maybe;
+                                    }
+                                }
+                            } else if (isTaintedVal(ctx, cv, 0)) {
+                                ctx.failed = true;
+                                return;
+                            }
+                        }
+
+                        self.analyzeMethodBody(ctx, then_b, &then_env, in_defer);
+                        if (ctx.failed) return;
+                        self.analyzeMethodBody(ctx, else_b, &else_env, in_defer);
+                        if (ctx.failed) return;
+
+                        var joined: MethodEnv = .{ .reachable = false };
+                        _ = MethodEnv.joinFrom(&joined, then_env, ctx.num_self_params);
+                        _ = MethodEnv.joinFrom(&joined, else_env, ctx.num_self_params);
+                        env.* = joined;
+                    },
+                    .@"try", .try_ptr => {
+                        const ex = zir.extraData(Zir.Inst.Try, data.pl_node.payload_index);
+                        const err_b = zir.bodySlice(ex.end, ex.data.body_len);
+                        var err_env = env.*;
+                        self.analyzeMethodBody(ctx, err_b, &err_env, in_defer);
+                        if (ctx.failed) return;
+                        if (err_env.reachable) {
+                            _ = MethodEnv.joinFrom(env, err_env, ctx.num_self_params);
+                        }
+
+                        if (!propagateDeclAndScope(arena, ctx, inst, ex.data.operand)) {
+                            ctx.failed = true;
+                            return;
+                        }
+                        if (lookupInstVal(ctx, ex.data.operand)) |ov| {
+                            if (ov == .fallible_lock_res) {
+                                const fl = ov.fallible_lock_res;
+                                if (env.held[fl.self_idx] == .unlocked) {
+                                    env.held[fl.self_idx] = fl.lock_mode;
+                                } else {
+                                    env.held[fl.self_idx] = .maybe;
+                                }
+                            } else if (ov != .try_lock_res) {
+                                ctx.inst_vals.put(arena, inst, ov) catch {
+                                    ctx.failed = true;
+                                    return;
+                                };
+                            }
+                        }
+                    },
+                    .switch_block, .switch_block_ref, .switch_block_err_union => {
+                        const sw = zir.getSwitchBlock(inst);
+                        if (sw.has_continue) {
+                            ctx.failed = true;
+                            return;
+                        }
+                        ctx.block_exits.put(arena, inst, .{ .reachable = false }) catch {
+                            ctx.failed = true;
+                            return;
+                        };
+                        ctx.block_exit_vals.put(arena, inst, .{}) catch {
+                            ctx.failed = true;
+                            return;
+                        };
+                        const fallible_opt = if (tag == .switch_block_err_union) blk: {
+                            if (lookupInstVal(ctx, sw.main_operand)) |ov| {
+                                if (ov == .fallible_lock_res) break :blk ov.fallible_lock_res;
+                            }
+                            break :blk null;
+                        } else null;
+
+                        if (sw.payload_capture_placeholder.unwrap()) |ph| {
+                            _ = propagateDeclAndScope(arena, ctx, ph, sw.main_operand);
+                            if (lookupInstVal(ctx, sw.main_operand)) |ov| {
+                                if (ov != .fallible_lock_res and ov != .try_lock_res) {
+                                    ctx.inst_vals.put(arena, ph, ov) catch {
+                                        ctx.failed = true;
+                                        return;
+                                    };
+                                }
+                            }
+                        }
+
+                        if (sw.non_err_case) |nec| {
+                            var case_env = env.*;
+                            if (fallible_opt) |fl| {
+                                if (case_env.held[fl.self_idx] == .unlocked) {
+                                    case_env.held[fl.self_idx] = fl.lock_mode;
+                                } else {
+                                    case_env.held[fl.self_idx] = .maybe;
+                                }
+                            }
+                            self.analyzeMethodBody(ctx, nec.body, &case_env, in_defer);
+                            if (ctx.failed) {
+                                _ = ctx.block_exits.fetchRemove(inst);
+                                _ = ctx.block_exit_vals.fetchRemove(inst);
+                                return;
+                            }
+                            if (case_env.reachable) {
+                                if (ctx.block_exits.getPtr(inst)) |es| _ = MethodEnv.joinFrom(es, case_env, ctx.num_self_params);
+                            }
+                        }
+                        if (sw.else_case) |ec| {
+                            var case_env = env.*;
+                            self.analyzeMethodBody(ctx, ec.body, &case_env, in_defer);
+                            if (ctx.failed) {
+                                _ = ctx.block_exits.fetchRemove(inst);
+                                _ = ctx.block_exit_vals.fetchRemove(inst);
+                                return;
+                            }
+                            if (case_env.reachable) {
+                                if (ctx.block_exits.getPtr(inst)) |es| _ = MethodEnv.joinFrom(es, case_env, ctx.num_self_params);
+                            }
+                        }
+                        var extra_index = sw.end;
+                        var case_it = sw.iterateCases();
+                        while (case_it.next()) |case| {
+                            const prong_body = zir.bodySlice(extra_index, case.prong_info.body_len);
+                            extra_index += prong_body.len;
+                            var case_env = env.*;
+                            self.analyzeMethodBody(ctx, prong_body, &case_env, in_defer);
+                            if (ctx.failed) {
+                                _ = ctx.block_exits.fetchRemove(inst);
+                                _ = ctx.block_exit_vals.fetchRemove(inst);
+                                return;
+                            }
+                            if (case_env.reachable) {
+                                if (ctx.block_exits.getPtr(inst)) |es| _ = MethodEnv.joinFrom(es, case_env, ctx.num_self_params);
+                            }
+                            for (case.item_infos) |ii| {
+                                if (ii.bodyLen()) |bl| extra_index += bl;
+                            }
+                            for (case.range_infos) |ri| {
+                                if (ri[0].bodyLen()) |bl| extra_index += bl;
+                                if (ri[1].bodyLen()) |bl| extra_index += bl;
+                            }
+                        }
+                        const exit_env = if (ctx.block_exits.fetchRemove(inst)) |kv| kv.value else MethodEnv{ .reachable = false };
+                        env.* = exit_env;
+                        if (ctx.block_exit_vals.fetchRemove(inst)) |ev_kv| {
+                            if (ev_kv.value.set) {
+                                if (ev_kv.value.val) |ev| {
+                                    ctx.inst_vals.put(arena, inst, ev) catch {
+                                        ctx.failed = true;
+                                        return;
+                                    };
+                                }
+                            }
+                        }
+                    },
+                    .bool_br_and, .bool_br_or => {
+                        const ex = zir.extraData(Zir.Inst.BoolBr, data.pl_node.payload_index);
+                        if (isValOrRefTainted(ctx, ex.data.lhs)) {
+                            ctx.failed = true;
+                            return;
+                        }
+                        const sub = zir.bodySlice(ex.end, ex.data.body_len);
+                        var sub_env = env.*;
+                        self.analyzeMethodBody(ctx, sub, &sub_env, in_defer);
+                        if (ctx.failed) return;
+                        _ = MethodEnv.joinFrom(env, sub_env, ctx.num_self_params);
+                    },
+                    .block_comptime => {
+                        const ex = zir.extraData(Zir.Inst.BlockComptime, data.pl_node.payload_index);
+                        const sub = zir.bodySlice(ex.end, ex.data.body_len);
+                        self.analyzeMethodBody(ctx, sub, env, in_defer);
+                    },
+                    else => {
+                        if (checkUnhandledInstTaint(ctx, inst)) {
+                            ctx.failed = true;
+                            return;
+                        }
+                    },
+                }
+            }
+        }
+
+        fn handleLockFieldCall(
+            self: *ZirMethodVerifier,
+            ctx: *RunContext,
+            inst: Zir.Inst.Index,
+            self_idx: u2,
+            fname: []const u8,
+            args: []const Zir.Inst.Ref,
+            env: *MethodEnv,
+        ) void {
+            const arena = self.checker.arena;
+            const zir = ctx.zir;
+            switch (self.info.lock_kind) {
+                .mutex, .rwlock => {
+                    ctx.saw_lock_op = true;
+                    if (std.mem.eql(u8, fname, "lock")) {
+                        if (self.lock_field_is_io) {
+                            ctx.inst_vals.put(arena, inst, .{ .fallible_lock_res = .{
+                                .self_idx = self_idx,
+                                .lock_mode = .locked_exclusive,
+                            } }) catch {
+                                ctx.failed = true;
+                            };
+                        } else {
+                            if (env.held[self_idx] == .unlocked) {
+                                env.held[self_idx] = .locked_exclusive;
+                            } else {
+                                ctx.failed = true;
+                            }
+                        }
+                        return;
+                    }
+                    if (std.mem.eql(u8, fname, "lockUncancelable")) {
+                        if (env.held[self_idx] == .unlocked) {
+                            env.held[self_idx] = .locked_exclusive;
+                        } else {
+                            ctx.failed = true;
+                        }
+                        return;
+                    }
+                    if (std.mem.eql(u8, fname, "tryLock")) {
+                        ctx.inst_vals.put(arena, inst, .{ .try_lock_res = .{
+                            .self_idx = self_idx,
+                            .lock_mode = .locked_exclusive,
+                            .kind = .boolean,
+                            .true_means_locked = true,
+                        } }) catch {
+                            ctx.failed = true;
+                        };
+                        return;
+                    }
+                    if (std.mem.eql(u8, fname, "unlock")) {
+                        if (env.held[self_idx] != .locked_exclusive) {
+                            ctx.failed = true;
+                            return;
+                        }
+                        env.held[self_idx] = .unlocked;
+                        return;
+                    }
+                    if (self.info.lock_kind == .rwlock) {
+                        if (std.mem.eql(u8, fname, "lockShared")) {
+                            if (self.lock_field_is_io) {
+                                ctx.inst_vals.put(arena, inst, .{ .fallible_lock_res = .{
+                                    .self_idx = self_idx,
+                                    .lock_mode = .locked_shared,
+                                } }) catch {
+                                    ctx.failed = true;
+                                };
+                            } else if (env.held[self_idx] == .unlocked) {
+                                env.held[self_idx] = .locked_shared;
+                            } else {
+                                ctx.failed = true;
+                            }
+                            return;
+                        }
+                        if (std.mem.eql(u8, fname, "lockSharedUncancelable")) {
+                            if (env.held[self_idx] == .unlocked) {
+                                env.held[self_idx] = .locked_shared;
+                            } else {
+                                ctx.failed = true;
+                            }
+                            return;
+                        }
+                        if (std.mem.eql(u8, fname, "tryLockShared")) {
+                            ctx.inst_vals.put(arena, inst, .{ .try_lock_res = .{
+                                .self_idx = self_idx,
+                                .lock_mode = .locked_shared,
+                                .kind = .boolean,
+                                .true_means_locked = true,
+                            } }) catch {
+                                ctx.failed = true;
+                            };
+                            return;
+                        }
+                        if (std.mem.eql(u8, fname, "unlockShared")) {
+                            if (env.held[self_idx] != .locked_shared) {
+                                ctx.failed = true;
+                                return;
+                            }
+                            env.held[self_idx] = .unlocked;
+                            return;
+                        }
+                    }
+                    ctx.failed = true;
+                },
+                .spinlock => {
+                    if (ctx.spinlock_mode == .verify_lock) {
+                        if (std.mem.eql(u8, fname, "load")) return;
+                        if ((std.mem.eql(u8, fname, "cmpxchgWeak") or std.mem.eql(u8, fname, "cmpxchgStrong")) and args.len >= 3) {
+                            if (isUnlockedVal(zir, args[0]) and isLockedVal(zir, args[1]) and isAcquireOrder(zir, args[2])) {
+                                ctx.saw_spinlock_acquire = true;
+                                ctx.inst_vals.put(arena, inst, .{ .try_lock_res = .{
+                                    .self_idx = self_idx,
+                                    .lock_mode = .locked_exclusive,
+                                    .kind = .opt_cmpxchg,
+                                    .true_means_locked = false,
+                                } }) catch {
+                                    ctx.failed = true;
+                                };
+                                return;
+                            }
+                        } else if (std.mem.eql(u8, fname, "swap") and args.len >= 2) {
+                            if (isLockedVal(zir, args[0]) and isAcquireOrder(zir, args[1])) {
+                                ctx.saw_spinlock_acquire = true;
+                                ctx.inst_vals.put(arena, inst, .{ .try_lock_res = .{
+                                    .self_idx = self_idx,
+                                    .lock_mode = .locked_exclusive,
+                                    .kind = .swap,
+                                    .true_means_locked = false,
+                                } }) catch {
+                                    ctx.failed = true;
+                                };
+                                return;
+                            }
+                        }
+                        ctx.failed = true;
+                        return;
+                    }
+                    if (ctx.spinlock_mode == .verify_unlock) {
+                        if ((std.mem.eql(u8, fname, "store") or std.mem.eql(u8, fname, "swap")) and args.len >= 2) {
+                            if (isUnlockedVal(zir, args[0]) and isReleaseOrder(zir, args[1])) {
+                                if (env.held[self_idx] != .locked_exclusive) {
+                                    ctx.failed = true;
+                                    return;
+                                }
+                                ctx.saw_spinlock_release = true;
+                                env.held[self_idx] = .unlocked;
+                                return;
+                            }
+                        }
+                        ctx.failed = true;
+                        return;
+                    }
+                    // Normal method touching spinlock field directly: allow read-only .load(), forbid direct lock state mutation
+                    if (std.mem.eql(u8, fname, "load")) return;
+                    ctx.failed = true;
+                },
+            }
+        }
+
+        fn handleSelfMethodCall(
+            self: *ZirMethodVerifier,
+            ctx: *RunContext,
+            self_idx: u2,
+            fname: []const u8,
+            args: []const Zir.Inst.Ref,
+            env: *MethodEnv,
+        ) void {
+            for (args) |ar| {
+                if (isValOrRefTainted(ctx, ar)) {
+                    ctx.failed = true;
+                    return;
+                }
+            }
+            if (self.info.lock_kind == .spinlock) {
+                if (self.info.lock_fn_name) |lfn| {
+                    if (std.mem.eql(u8, fname, lfn)) {
+                        if (ctx.spinlock_mode != .none or env.held[self_idx] != .unlocked) {
+                            ctx.failed = true;
+                            return;
+                        }
+                        ctx.saw_lock_op = true;
+                        env.held[self_idx] = .locked_exclusive;
+                        return;
+                    }
+                }
+                if (self.info.unlock_fn_name) |ufn| {
+                    if (std.mem.eql(u8, fname, ufn)) {
+                        if (ctx.spinlock_mode != .none or env.held[self_idx] != .locked_exclusive) {
+                            ctx.failed = true;
+                            return;
+                        }
+                        ctx.saw_lock_op = true;
+                        env.held[self_idx] = .unlocked;
+                        return;
+                    }
+                }
+            }
+            const zcu = self.checker.zcu;
+            const callee_nav = lookupNavInSingleNamespace(zcu, self.info.namespace, fname) orelse {
+                ctx.failed = true;
+                return;
+            };
+            const summary = self.verifyMethodNav(callee_nav);
+            switch (summary) {
+                .sync_only => {},
+                .balanced => {
+                    if (ctx.spinlock_mode != .none or env.held[self_idx] != .unlocked) {
+                        ctx.failed = true;
+                        return;
+                    }
+                    ctx.saw_non_sync = true;
+                },
+                .visiting, .invalid => {
+                    ctx.failed = true;
+                },
+            }
+        }
+    };
+
+    const ZirLgsVal = struct {
+        info: LockGuardedInfo,
+        is_alloc_slot: bool = false,
+        is_sync_field: bool = false,
+        wrapped_field: ?[]const u8 = null,
+        wrapped_any_field: bool = false,
+
+        fn eql(a: ZirLgsVal, b: ZirLgsVal) bool {
+            if (a.info.struct_ip != b.info.struct_ip or
+                a.is_alloc_slot != b.is_alloc_slot or
+                a.is_sync_field != b.is_sync_field or
+                a.wrapped_any_field != b.wrapped_any_field)
+            {
+                return false;
+            }
+            if (a.wrapped_field == null and b.wrapped_field == null) return true;
+            if (a.wrapped_field == null or b.wrapped_field == null) return false;
+            return std.mem.eql(u8, a.wrapped_field.?, b.wrapped_field.?);
+        }
+
+        fn isWrapper(self: ZirLgsVal) bool {
+            return self.wrapped_any_field or self.wrapped_field != null;
+        }
+    };
+
     const ZirFuncKey = struct {
         file: Zcu.File.Index,
         inst: Zir.Inst.Index,
+        param_lgs: []const ?ZirLgsVal = &.{},
+        param_tys: []const InternPool.Index = &.{},
+
+        const Context = struct {
+            pub fn hash(_: Context, k: ZirFuncKey) u64 {
+                var h = std.hash.Wyhash.init(0);
+                const f_int = @intFromEnum(k.file);
+                const i_int = @intFromEnum(k.inst);
+                h.update(std.mem.asBytes(&f_int));
+                h.update(std.mem.asBytes(&i_int));
+                h.update(std.mem.asBytes(&k.param_lgs.len));
+                for (k.param_lgs) |pl_opt| {
+                    if (pl_opt) |pl| {
+                        const sip = @intFromEnum(pl.info.struct_ip);
+                        h.update(&.{1});
+                        h.update(std.mem.asBytes(&sip));
+                        const flags: u8 = (@as(u8, @intFromBool(pl.is_alloc_slot)) << 2) |
+                            (@as(u8, @intFromBool(pl.is_sync_field)) << 1) |
+                            @intFromBool(pl.wrapped_any_field);
+                        h.update(&.{flags});
+                        if (pl.wrapped_field) |wf| {
+                            h.update(wf);
+                        }
+                    } else {
+                        h.update(&.{0});
+                    }
+                }
+                h.update(std.mem.asBytes(&k.param_tys.len));
+                for (k.param_tys) |ty_ip| {
+                    const tip = @intFromEnum(ty_ip);
+                    h.update(std.mem.asBytes(&tip));
+                }
+                return h.final();
+            }
+
+            pub fn eql(_: Context, a: ZirFuncKey, b: ZirFuncKey) bool {
+                if (a.file != b.file or a.inst != b.inst) return false;
+                if (a.param_lgs.len != b.param_lgs.len) return false;
+                if (a.param_tys.len != b.param_tys.len) return false;
+                for (a.param_lgs, b.param_lgs) |al, bl| {
+                    if (al == null and bl == null) continue;
+                    if (al == null or bl == null) return false;
+                    if (!al.?.eql(bl.?)) return false;
+                }
+                for (a.param_tys, b.param_tys) |at, bt| {
+                    if (at != bt) return false;
+                }
+                return true;
+            }
+        };
     };
 
     const ZirGlobalChecker = struct {
         checker: *Checker,
         spawn_loc: DbgLoc,
         report_errors: bool = true,
-        visited_funcs: std.AutoHashMapUnmanaged(ZirFuncKey, void) = .empty,
+        visited_funcs: std.HashMapUnmanaged(ZirFuncKey, void, ZirFuncKey.Context, 80) = .empty,
         read_globals: std.ArrayList(InternPool.Nav.Index) = .empty,
+        lock_guarded_structs: std.AutoHashMapUnmanaged(InternPool.Index, LockGuardedInfo) = .empty,
+
+        const BlockVal = struct {
+            set: bool = false,
+            lgs: ?ZirLgsVal = null,
+            ty: ?Type = null,
+            global: ?DeclTarget = null,
+            scope: ?*const ScopeRef = null,
+            isc: ?*const ScopeRef = null,
+            decl: ?DeclTarget = null,
+        };
+
+        const ScanCtx = struct {
+            inst_global: std.AutoHashMapUnmanaged(Zir.Inst.Index, DeclTarget) = .empty,
+            inst_scope: std.AutoHashMapUnmanaged(Zir.Inst.Index, *const ScopeRef) = .empty,
+            inst_instance_scope: std.AutoHashMapUnmanaged(Zir.Inst.Index, *const ScopeRef) = .empty,
+            inst_decl: std.AutoHashMapUnmanaged(Zir.Inst.Index, DeclTarget) = .empty,
+            inst_lgs: std.AutoHashMapUnmanaged(Zir.Inst.Index, ZirLgsVal) = .empty,
+            inst_resolved_ty: std.AutoHashMapUnmanaged(Zir.Inst.Index, Type) = .empty,
+            inst_local_init_target: std.AutoHashMapUnmanaged(Zir.Inst.Index, Zir.Inst.Index) = .empty,
+            block_exits: std.AutoHashMapUnmanaged(Zir.Inst.Index, BlockVal) = .empty,
+            defers: std.AutoHashMapUnmanaged(u32, void) = .empty,
+            cur_dbg: ?DbgPos = null,
+        };
 
         fn checkWorker(self: *ZirGlobalChecker, worker_func_ip: InternPool.Index) Zcu.SemaError!void {
             const ip = &self.checker.zcu.intern_pool;
@@ -2857,15 +6684,299 @@ const Checker = struct {
                 .zir_file = res.file,
                 .zir_fn_inst = res.inst,
                 .scope = s,
-            }, 0);
+            }, &.{}, &.{}, 0);
         }
 
-        fn visitFunc(self: *ZirGlobalChecker, target: ZirCalleeTarget, depth: u8) Zcu.SemaError!void {
-            if (depth >= 16) return;
+        fn lgsFromType(
+            ty: Type,
+            zcu: *const Zcu,
+            map: *const std.AutoHashMapUnmanaged(InternPool.Index, LockGuardedInfo),
+        ) ?LockGuardedInfo {
+            if (map.count() == 0 or isPoisonOrNone(ty)) return null;
+            const u = unwrapOptAndErr(ty, zcu);
+            if (isPoisonOrNone(u)) return null;
+            if (u.zigTypeTag(zcu) == .pointer) {
+                const child = unwrapOptAndErr(u.childType(zcu), zcu);
+                if (isPoisonOrNone(child)) return null;
+                return map.get(child.toIntern());
+            }
+            return map.get(u.toIntern());
+        }
+
+        fn typeContainsLgs(
+            ty: Type,
+            zcu: *const Zcu,
+            map: *const std.AutoHashMapUnmanaged(InternPool.Index, LockGuardedInfo),
+            depth: u8,
+        ) ?LockGuardedInfo {
+            if (map.count() == 0 or depth >= 8 or isPoisonOrNone(ty)) return null;
+            const u = unwrapOptAndErr(ty, zcu);
+            if (isPoisonOrNone(u)) return null;
+            if (map.get(u.toIntern())) |info| return info;
+            const ip = &zcu.intern_pool;
+            switch (u.zigTypeTag(zcu)) {
+                .pointer => {
+                    const child = unwrapOptAndErr(u.childType(zcu), zcu);
+                    if (isPoisonOrNone(child)) return null;
+                    return typeContainsLgs(child, zcu, map, depth + 1);
+                },
+                .array, .vector => return typeContainsLgs(u.childType(zcu), zcu, map, depth + 1),
+                .@"struct" => {
+                    if (u.isTuple(zcu)) {
+                        const tuple = ip.indexToKey(u.toIntern()).tuple_type;
+                        for (tuple.types.get(ip)) |fty| {
+                            if (typeContainsLgs(.fromInterned(fty), zcu, map, depth + 1)) |info| return info;
+                        }
+                        return null;
+                    }
+                    const st = ip.loadStructType(u.toIntern());
+                    if (!structFieldsAreResolved(st, ip)) return null;
+                    for (st.field_types.get(ip)) |fty| {
+                        if (typeContainsLgs(.fromInterned(fty), zcu, map, depth + 1)) |info| return info;
+                    }
+                    return null;
+                },
+                .@"union" => {
+                    const un = ip.loadUnionType(u.toIntern());
+                    if (!unionFieldsAreResolved(un, ip)) return null;
+                    for (un.field_types.get(ip)) |fty| {
+                        if (typeContainsLgs(.fromInterned(fty), zcu, map, depth + 1)) |info| return info;
+                    }
+                    return null;
+                },
+                else => return null,
+            }
+        }
+
+        fn resolveFieldTypeOnType(ty: Type, fname: []const u8, zcu: *const Zcu) ?Type {
+            if (isPoisonOrNone(ty)) return null;
+            var u = unwrapOptAndErr(ty, zcu);
+            if (isPoisonOrNone(u)) return null;
+            if (u.zigTypeTag(zcu) == .pointer) {
+                u = unwrapOptAndErr(u.childType(zcu), zcu);
+                if (isPoisonOrNone(u)) return null;
+            }
+            const ip = &zcu.intern_pool;
+            switch (u.zigTypeTag(zcu)) {
+                .@"struct" => {
+                    if (u.isTuple(zcu)) {
+                        const idx = std.fmt.parseInt(usize, fname, 10) catch return null;
+                        const tuple = ip.indexToKey(u.toIntern()).tuple_type;
+                        const types = tuple.types.get(ip);
+                        if (idx >= types.len) return null;
+                        return .fromInterned(types[idx]);
+                    }
+                    const st = ip.loadStructType(u.toIntern());
+                    if (!structFieldsAreResolved(st, ip)) return null;
+                    const fnames = st.field_names.get(ip);
+                    const ftypes = st.field_types.get(ip);
+                    for (fnames, ftypes) |fn_nts, fty_ip| {
+                        if (std.mem.eql(u8, fn_nts.toSlice(ip), fname)) {
+                            return .fromInterned(fty_ip);
+                        }
+                    }
+                    return null;
+                },
+                .@"union" => {
+                    const un = ip.loadUnionType(u.toIntern());
+                    if (!unionFieldsAreResolved(un, ip)) return null;
+                    const ftypes = un.field_types.get(ip);
+                    const fnames = if (un.is_reified)
+                        un.reified_field_names.get(ip)
+                    else if (un.enum_tag_type != .none and ip.indexToKey(un.enum_tag_type) == .enum_type)
+                        ip.loadEnumType(un.enum_tag_type).field_names.get(ip)
+                    else
+                        return null;
+                    if (fnames.len != ftypes.len) return null;
+                    for (fnames, ftypes) |fn_nts, fty_ip| {
+                        if (std.mem.eql(u8, fn_nts.toSlice(ip), fname)) {
+                            return .fromInterned(fty_ip);
+                        }
+                    }
+                    return null;
+                },
+                else => return null,
+            }
+        }
+
+        fn unwrapPtrAndOptType(ty: Type, zcu: *const Zcu) ?Type {
+            if (isPoisonOrNone(ty)) return null;
+            const u = unwrapOptAndErr(ty, zcu);
+            if (isPoisonOrNone(u)) return null;
+            if (u.zigTypeTag(zcu) == .pointer) return u.childType(zcu);
+            return u;
+        }
+
+        fn isInsideLgsNamespace(scope: *const ScopeRef, info: LockGuardedInfo) bool {
+            return scope.* == .zcu_ns and scope.zcu_ns == info.namespace;
+        }
+
+        fn isZirLocalAlloc(zir: *const Zir, inst: Zir.Inst.Index) bool {
+            const tags = zir.instructions.items(.tag);
+            const datas = zir.instructions.items(.data);
+            return switch (tags[@backingInt(inst)]) {
+                .alloc, .alloc_mut, .alloc_inferred, .alloc_inferred_mut, .resolve_inferred_alloc, .make_ptr_const => true,
+                .extended => datas[@backingInt(inst)].extended.opcode == .alloc,
+                else => false,
+            };
+        }
+
+        fn joinLgsVals(a_opt: ?ZirLgsVal, b_opt: ?ZirLgsVal) ?ZirLgsVal {
+            if (a_opt == null) return b_opt;
+            if (b_opt == null) return a_opt;
+            const a = a_opt.?;
+            const b = b_opt.?;
+            if (a.info.struct_ip != b.info.struct_ip) return a;
+            const same_wf = if (a.wrapped_field != null and b.wrapped_field != null)
+                std.mem.eql(u8, a.wrapped_field.?, b.wrapped_field.?)
+            else
+                a.wrapped_field == null and b.wrapped_field == null;
+            const any_wrap = a.wrapped_any_field or b.wrapped_any_field or
+                ((a.isWrapper() or b.isWrapper()) and !same_wf);
+            return .{
+                .info = a.info,
+                .is_alloc_slot = a.is_alloc_slot or b.is_alloc_slot,
+                .is_sync_field = a.is_sync_field and b.is_sync_field,
+                .wrapped_field = if (!any_wrap and same_wf) a.wrapped_field else null,
+                .wrapped_any_field = any_wrap,
+            };
+        }
+
+        fn recordBlockExit(
+            self: *const ZirGlobalChecker,
+            sctx: *ScanCtx,
+            target_block: Zir.Inst.Index,
+            operand: Zir.Inst.Ref,
+        ) void {
+            const exit = sctx.block_exits.getPtr(target_block) orelse return;
+            const op_i = operand.toIndexAllowNone() orelse {
+                exit.set = true;
+                return;
+            };
+            const op_lgs = sctx.inst_lgs.get(op_i);
+            const op_ty = sctx.inst_resolved_ty.get(op_i);
+            const op_global = sctx.inst_global.get(op_i);
+            const op_scope = sctx.inst_scope.get(op_i);
+            const op_isc = sctx.inst_instance_scope.get(op_i);
+            const op_decl = sctx.inst_decl.get(op_i);
+
+            if (!exit.set) {
+                exit.* = .{
+                    .set = true,
+                    .lgs = op_lgs,
+                    .ty = op_ty,
+                    .global = op_global,
+                    .scope = op_scope,
+                    .isc = op_isc,
+                    .decl = op_decl,
+                };
+                return;
+            }
+            exit.lgs = joinLgsVals(exit.lgs, op_lgs);
+            if (exit.ty == null) {
+                exit.ty = op_ty;
+            } else if (op_ty) |ot| {
+                const zcu = self.checker.zcu;
+                if (typeContainsLgs(exit.ty.?, zcu, &self.lock_guarded_structs, 0) == null and
+                    typeContainsLgs(ot, zcu, &self.lock_guarded_structs, 0) != null)
+                {
+                    exit.ty = ot;
+                }
+            }
+            if (exit.global == null) exit.global = op_global;
+            if (exit.scope == null) exit.scope = op_scope;
+            if (exit.isc == null) exit.isc = op_isc;
+            if (exit.decl == null) exit.decl = op_decl;
+        }
+
+        fn applyBlockExitToInst(
+            self: *const ZirGlobalChecker,
+            sctx: *ScanCtx,
+            block_inst: Zir.Inst.Index,
+        ) Allocator.Error!void {
+            const arena = self.checker.arena;
+            const kv = sctx.block_exits.fetchRemove(block_inst) orelse return;
+            const exit = kv.value;
+            if (!exit.set) return;
+            if (exit.lgs) |lgs| try sctx.inst_lgs.put(arena, block_inst, lgs);
+            if (exit.ty) |ty| try sctx.inst_resolved_ty.put(arena, block_inst, ty);
+            if (exit.global) |g| try sctx.inst_global.put(arena, block_inst, g);
+            if (exit.scope) |sc| try sctx.inst_scope.put(arena, block_inst, sc);
+            if (exit.isc) |isc| try sctx.inst_instance_scope.put(arena, block_inst, isc);
+            if (exit.decl) |dt| try sctx.inst_decl.put(arena, block_inst, dt);
+        }
+
+        fn reportLgsBypass(
+            self: *const ZirGlobalChecker,
+            msg: []const u8,
+            worker_nav: InternPool.Nav.Index,
+            cur_dbg: ?DbgPos,
+        ) Zcu.SemaError!void {
+            if (!self.report_errors) return;
             const zcu = self.checker.zcu;
+            const access_loc: DbgLoc = ZestCommon.makeDbgLoc(worker_nav, cur_dbg);
+            const note: ?Note = .{
+                .src_loc = ZestCommon.resolveLoc(zcu, access_loc),
+                .msg = "unsynchronized access to lock-guarded struct occurs here",
+            };
+            return ZestCommon.reportError(
+                zcu,
+                self.checker.anal_unit,
+                ZestCommon.resolveLoc(zcu, self.spawn_loc),
+                note,
+                "zest.race.shared_mut: {s}",
+                .{msg},
+            );
+        }
+
+        fn hasTrackedLgsArgs(
+            self: *const ZirGlobalChecker,
+            scope: *const ScopeRef,
+            param_lgs: []const ?ZirLgsVal,
+            param_tys: []const InternPool.Index,
+        ) bool {
+            for (param_lgs) |pl_opt| {
+                if (pl_opt) |pl| {
+                    if (!pl.is_sync_field and !isInsideLgsNamespace(scope, pl.info)) return true;
+                }
+            }
+            for (param_tys) |tip| {
+                const ty: Type = .fromInterned(tip);
+                if (typeContainsLgs(ty, self.checker.zcu, &self.lock_guarded_structs, 0)) |info| {
+                    if (!isInsideLgsNamespace(scope, info)) return true;
+                }
+            }
+            return false;
+        }
+
+        fn visitFunc(
+            self: *ZirGlobalChecker,
+            target: ZirCalleeTarget,
+            param_lgs: []const ?ZirLgsVal,
+            param_tys: []const InternPool.Index,
+            depth: u8,
+        ) Zcu.SemaError!void {
+            const zcu = self.checker.zcu;
+            const ip = &zcu.intern_pool;
             const file = zcu.fileByIndex(target.zir_file);
-            if (!file.isZest() and file.mod != self.checker.main_mod) return;
-            const fk: ZirFuncKey = .{ .file = target.key_file, .inst = target.key_inst };
+            if (depth >= 16) {
+                if (self.hasTrackedLgsArgs(target.scope, param_lgs, param_tys)) {
+                    try self.reportLgsBypass("cannot pass lock-guarded struct across call depth limit", target.owner_nav, null);
+                }
+                return;
+            }
+            if (!file.isZest() and file.mod != self.checker.main_mod) {
+                if (self.hasTrackedLgsArgs(target.scope, param_lgs, param_tys)) {
+                    try self.reportLgsBypass("cannot pass lock-guarded struct to external unverified module", target.owner_nav, null);
+                }
+                return;
+            }
+            const fk: ZirFuncKey = .{
+                .file = target.key_file,
+                .inst = target.key_inst,
+                .param_lgs = param_lgs,
+                .param_tys = param_tys,
+            };
             if (self.visited_funcs.contains(fk)) return;
             try self.visited_funcs.put(self.checker.arena, fk, {});
 
@@ -2875,12 +6986,52 @@ const Checker = struct {
             if (fn_tag != .func and fn_tag != .func_inferred and fn_tag != .func_fancy) return;
             const fn_info = zir.getFnInfo(target.zir_fn_inst);
 
-            var inst_global = std.AutoHashMapUnmanaged(Zir.Inst.Index, DeclTarget).empty;
-            var inst_scope = std.AutoHashMapUnmanaged(Zir.Inst.Index, *const ScopeRef).empty;
-            var inst_instance_scope = std.AutoHashMapUnmanaged(Zir.Inst.Index, *const ScopeRef).empty;
-            var inst_decl = std.AutoHashMapUnmanaged(Zir.Inst.Index, DeclTarget).empty;
-            var defers = std.AutoHashMapUnmanaged(u32, void).empty;
-            var cur_dbg: ?DbgPos = null;
+            var sctx: ScanCtx = .{};
+
+            if (self.lock_guarded_structs.count() > 0) {
+                var fn_type_params: ?[]const InternPool.Index = null;
+                var fn_comptime_bits: u32 = 0;
+                if (target.func_ip) |fip| {
+                    const fty_ip = ip.typeOf(fip);
+                    if (ip.indexToKey(fty_ip) == .func_type) {
+                        const ft = ip.indexToKey(fty_ip).func_type;
+                        fn_type_params = ft.param_types.get(ip);
+                        fn_comptime_bits = ft.comptime_bits;
+                    }
+                }
+                var p_idx: usize = 0;
+                for (fn_info.param_body) |pi| {
+                    const pt = tags[@backingInt(pi)];
+                    if (pt != .param and pt != .param_comptime and pt != .param_anytype and pt != .param_anytype_comptime) continue;
+                    defer p_idx += 1;
+                    var pty_opt: ?Type = if (p_idx < param_tys.len and param_tys[p_idx] != .none) .fromInterned(param_tys[p_idx]) else null;
+                    if (fn_type_params) |ptypes| {
+                        if (p_idx < ptypes.len and !(p_idx < 32 and ((fn_comptime_bits >> @as(u5, @intCast(p_idx))) & 1) != 0)) {
+                            const pty: Type = .fromInterned(ptypes[p_idx]);
+                            if (!isPoisonOrNone(pty)) pty_opt = pty;
+                        }
+                    }
+                    if (pty_opt) |pty| {
+                        try sctx.inst_resolved_ty.put(self.checker.arena, pi, pty);
+                        if (lgsFromType(pty, zcu, &self.lock_guarded_structs)) |linfo| {
+                            try sctx.inst_lgs.put(self.checker.arena, pi, .{ .info = linfo });
+                            const s = try self.checker.arena.create(ScopeRef);
+                            s.* = .{ .zcu_ns = linfo.namespace };
+                            try sctx.inst_instance_scope.put(self.checker.arena, pi, s);
+                        }
+                    }
+                    if (p_idx < param_lgs.len) {
+                        if (param_lgs[p_idx]) |pl| {
+                            try sctx.inst_lgs.put(self.checker.arena, pi, pl);
+                            if (!pl.isWrapper()) {
+                                const s = try self.checker.arena.create(ScopeRef);
+                                s.* = .{ .zcu_ns = pl.info.namespace };
+                                try sctx.inst_instance_scope.put(self.checker.arena, pi, s);
+                            }
+                        }
+                    }
+                }
+            }
 
             try self.scanZirBody(
                 zir,
@@ -2888,12 +7039,7 @@ const Checker = struct {
                 target.owner_nav,
                 target.scope,
                 fn_info.body,
-                &inst_global,
-                &inst_scope,
-                &inst_instance_scope,
-                &inst_decl,
-                &defers,
-                &cur_dbg,
+                &sctx,
                 depth,
             );
         }
@@ -3039,18 +7185,14 @@ const Checker = struct {
             worker_nav: InternPool.Nav.Index,
             scope: *const ScopeRef,
             body: []const Zir.Inst.Index,
-            inst_global: *std.AutoHashMapUnmanaged(Zir.Inst.Index, DeclTarget),
-            inst_scope: *std.AutoHashMapUnmanaged(Zir.Inst.Index, *const ScopeRef),
-            inst_instance_scope: *std.AutoHashMapUnmanaged(Zir.Inst.Index, *const ScopeRef),
-            inst_decl: *std.AutoHashMapUnmanaged(Zir.Inst.Index, DeclTarget),
-            defers: *std.AutoHashMapUnmanaged(u32, void),
-            cur_dbg: *?DbgPos,
+            sctx: *ScanCtx,
             depth: u8,
         ) Zcu.SemaError!void {
             const zcu = self.checker.zcu;
             const arena = self.checker.arena;
             const tags = zir.instructions.items(.tag);
             const datas = zir.instructions.items(.data);
+            const check_lgs = self.lock_guarded_structs.count() > 0;
 
             for (body) |inst| {
                 const idx = @backingInt(inst);
@@ -3059,114 +7201,294 @@ const Checker = struct {
 
                 switch (tag) {
                     .dbg_stmt => {
-                        cur_dbg.* = .{ .line = data.dbg_stmt.line, .column = data.dbg_stmt.column };
+                        sctx.cur_dbg = .{ .line = data.dbg_stmt.line, .column = data.dbg_stmt.column };
                     },
                     .decl_ref => {
                         const name = data.str_tok.get(zir.*);
                         if (lookupInScopeChain(zcu, scope, name)) |target| {
-                            try inst_decl.put(arena, inst, target);
+                            try sctx.inst_decl.put(arena, inst, target);
                             if (try resolveTargetScope(arena, zcu, target)) |sub_sc| {
-                                try inst_scope.put(arena, inst, sub_sc);
+                                try sctx.inst_scope.put(arena, inst, sub_sc);
                             }
                             if (isTargetUnsyncGlobalVar(zcu, target)) {
-                                try inst_global.put(arena, inst, target);
+                                try sctx.inst_global.put(arena, inst, target);
                             }
                         }
                     },
                     .decl_val => {
                         const name = data.str_tok.get(zir.*);
                         if (lookupInScopeChain(zcu, scope, name)) |target| {
-                            try inst_decl.put(arena, inst, target);
+                            try sctx.inst_decl.put(arena, inst, target);
                             if (try resolveTargetScope(arena, zcu, target)) |sub_sc| {
-                                try inst_scope.put(arena, inst, sub_sc);
+                                try sctx.inst_scope.put(arena, inst, sub_sc);
                             }
                             if (isTargetMutableGlobalPtrOrSlice(zcu, target)) {
-                                try inst_global.put(arena, inst, target);
+                                try sctx.inst_global.put(arena, inst, target);
                             }
                             if (isTargetUnsyncGlobalVar(zcu, target)) {
                                 try self.recordGlobalRead(target);
                             }
                         }
                     },
+                    .struct_init_field_ptr => {
+                        const f = zir.extraData(Zir.Inst.Field, data.pl_node.payload_index).data;
+                        if (f.lhs.toIndexAllowNone()) |li| {
+                            if (isZirLocalAlloc(zir, li)) {
+                                try sctx.inst_local_init_target.put(arena, inst, li);
+                            } else if (sctx.inst_local_init_target.get(li)) |root_alloc| {
+                                try sctx.inst_local_init_target.put(arena, inst, root_alloc);
+                            }
+                        }
+                    },
+                    .array_init_elem_ptr => {
+                        const ep = zir.extraData(Zir.Inst.ElemPtrImm, data.pl_node.payload_index).data;
+                        if (ep.ptr.toIndexAllowNone()) |pi| {
+                            if (isZirLocalAlloc(zir, pi)) {
+                                try sctx.inst_local_init_target.put(arena, inst, pi);
+                            } else if (sctx.inst_local_init_target.get(pi)) |root_alloc| {
+                                try sctx.inst_local_init_target.put(arena, inst, root_alloc);
+                            }
+                        }
+                    },
                     .field_ptr => {
                         const extra = zir.extraData(Zir.Inst.Field, data.pl_node.payload_index).data;
+                        const fname = zir.nullTerminatedString(extra.field_name_start);
                         if (extra.lhs.toIndexAllowNone()) |lhs_inst| {
-                            if (inst_scope.get(lhs_inst)) |sub_sc| {
-                                const fname = zir.nullTerminatedString(extra.field_name_start);
+                            var resolved_decl = false;
+                            if (sctx.inst_scope.get(lhs_inst)) |sub_sc| {
                                 if (lookupInScopeSingle(zcu, sub_sc, fname)) |target| {
-                                    try inst_decl.put(arena, inst, target);
+                                    resolved_decl = true;
+                                    try sctx.inst_decl.put(arena, inst, target);
                                     if (try resolveTargetScope(arena, zcu, target)) |next_sc| {
-                                        try inst_scope.put(arena, inst, next_sc);
+                                        try sctx.inst_scope.put(arena, inst, next_sc);
                                     }
                                     if (isTargetUnsyncGlobalVar(zcu, target)) {
-                                        try inst_global.put(arena, inst, target);
+                                        try sctx.inst_global.put(arena, inst, target);
                                     }
                                 }
-                            } else if (inst_global.get(lhs_inst)) |gtarget| {
-                                try inst_global.put(arena, inst, gtarget);
+                            }
+                            if (!resolved_decl) {
+                                if (sctx.inst_global.get(lhs_inst)) |gtarget| {
+                                    try sctx.inst_global.put(arena, inst, gtarget);
+                                } else if (check_lgs) {
+                                    if (sctx.inst_lgs.get(lhs_inst)) |lgs| {
+                                        if (lgs.isWrapper()) {
+                                            if (lgs.wrapped_any_field or (lgs.wrapped_field != null and std.mem.eql(u8, lgs.wrapped_field.?, fname))) {
+                                                try sctx.inst_lgs.put(arena, inst, .{ .info = lgs.info, .is_alloc_slot = true });
+                                                const s = try arena.create(ScopeRef);
+                                                s.* = .{ .zcu_ns = lgs.info.namespace };
+                                                try sctx.inst_instance_scope.put(arena, inst, s);
+                                            }
+                                        } else if (!isInsideLgsNamespace(scope, lgs.info)) {
+                                            if (lgs.is_sync_field) {
+                                                try self.reportLgsBypass("cannot access raw sub-field of synchronized field inside lock-guarded struct outside its verified methods", worker_nav, sctx.cur_dbg);
+                                            } else if (std.mem.eql(u8, fname, lgs.info.lock_field_name)) {
+                                                try self.reportLgsBypass("cannot access lock field of lock-guarded struct outside its verified methods", worker_nav, sctx.cur_dbg);
+                                            } else if (lgs.info.isSyncField(fname)) {
+                                                try sctx.inst_lgs.put(arena, inst, .{ .info = lgs.info, .is_sync_field = true });
+                                            } else {
+                                                const msg = try std.fmt.allocPrint(arena, "cannot access field '{s}' of lock-guarded struct outside its verified methods", .{fname});
+                                                try self.reportLgsBypass(msg, worker_nav, sctx.cur_dbg);
+                                            }
+                                        }
+                                    } else if (sctx.inst_resolved_ty.get(lhs_inst)) |lhs_ty| {
+                                        if (resolveFieldTypeOnType(lhs_ty, fname, zcu)) |fty| {
+                                            try sctx.inst_resolved_ty.put(arena, inst, fty);
+                                            if (lgsFromType(fty, zcu, &self.lock_guarded_structs)) |f_info| {
+                                                try sctx.inst_lgs.put(arena, inst, .{
+                                                    .info = f_info,
+                                                    .is_alloc_slot = isTypedPtrOrSlice(fty, zcu),
+                                                });
+                                                const s = try arena.create(ScopeRef);
+                                                s.* = .{ .zcu_ns = f_info.namespace };
+                                                try sctx.inst_instance_scope.put(arena, inst, s);
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     },
                     .field_ptr_load => {
                         const extra = zir.extraData(Zir.Inst.Field, data.pl_node.payload_index).data;
+                        const fname = zir.nullTerminatedString(extra.field_name_start);
                         if (extra.lhs.toIndexAllowNone()) |lhs_inst| {
-                            if (inst_scope.get(lhs_inst)) |sub_sc| {
-                                const fname = zir.nullTerminatedString(extra.field_name_start);
+                            var resolved_decl = false;
+                            if (sctx.inst_scope.get(lhs_inst)) |sub_sc| {
                                 if (lookupInScopeSingle(zcu, sub_sc, fname)) |target| {
-                                    try inst_decl.put(arena, inst, target);
+                                    resolved_decl = true;
+                                    try sctx.inst_decl.put(arena, inst, target);
                                     if (try resolveTargetScope(arena, zcu, target)) |next_sc| {
-                                        try inst_scope.put(arena, inst, next_sc);
+                                        try sctx.inst_scope.put(arena, inst, next_sc);
                                     }
                                     if (isTargetMutableGlobalPtrOrSlice(zcu, target)) {
-                                        try inst_global.put(arena, inst, target);
+                                        try sctx.inst_global.put(arena, inst, target);
                                     }
                                     if (isTargetUnsyncGlobalVar(zcu, target)) {
                                         try self.recordGlobalRead(target);
                                     }
                                 }
-                            } else if (inst_global.get(lhs_inst)) |gtarget| {
+                            }
+                            if (!resolved_decl) {
+                                if (sctx.inst_global.get(lhs_inst)) |gtarget| {
+                                    try self.recordGlobalRead(gtarget);
+                                } else if (check_lgs) {
+                                    if (sctx.inst_lgs.get(lhs_inst)) |lgs| {
+                                        if (lgs.isWrapper()) {
+                                            if (lgs.wrapped_any_field or (lgs.wrapped_field != null and std.mem.eql(u8, lgs.wrapped_field.?, fname))) {
+                                                try sctx.inst_lgs.put(arena, inst, .{ .info = lgs.info, .is_alloc_slot = false });
+                                                const s = try arena.create(ScopeRef);
+                                                s.* = .{ .zcu_ns = lgs.info.namespace };
+                                                try sctx.inst_instance_scope.put(arena, inst, s);
+                                            }
+                                        } else if (!isInsideLgsNamespace(scope, lgs.info)) {
+                                            const msg = try std.fmt.allocPrint(arena, "cannot read field '{s}' of lock-guarded struct outside its verified methods", .{fname});
+                                            try self.reportLgsBypass(msg, worker_nav, sctx.cur_dbg);
+                                        }
+                                    } else if (sctx.inst_resolved_ty.get(lhs_inst)) |lhs_ty| {
+                                        if (resolveFieldTypeOnType(lhs_ty, fname, zcu)) |fty| {
+                                            try sctx.inst_resolved_ty.put(arena, inst, fty);
+                                            if (lgsFromType(fty, zcu, &self.lock_guarded_structs)) |f_info| {
+                                                try sctx.inst_lgs.put(arena, inst, .{ .info = f_info });
+                                                const s = try arena.create(ScopeRef);
+                                                s.* = .{ .zcu_ns = f_info.namespace };
+                                                try sctx.inst_instance_scope.put(arena, inst, s);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    .field_ptr_named, .field_ptr_named_load => {
+                        const fn_d = zir.extraData(Zir.Inst.FieldNamed, data.pl_node.payload_index).data;
+                        if (refGlobal(&sctx.inst_global, fn_d.lhs)) |gtarget| {
+                            if (tag == .field_ptr_named) {
+                                try sctx.inst_global.put(arena, inst, gtarget);
+                            } else {
                                 try self.recordGlobalRead(gtarget);
+                            }
+                        }
+                        if (check_lgs) {
+                            if (fn_d.lhs.toIndexAllowNone()) |lhs_inst| {
+                                if (sctx.inst_lgs.get(lhs_inst)) |lgs| {
+                                    if (!isInsideLgsNamespace(scope, lgs.info)) {
+                                        try self.reportLgsBypass("cannot access field of lock-guarded struct outside its verified methods", worker_nav, sctx.cur_dbg);
+                                    }
+                                } else if (sctx.inst_resolved_ty.get(lhs_inst)) |lhs_ty| {
+                                    if (typeContainsLgs(lhs_ty, zcu, &self.lock_guarded_structs, 0)) |info| {
+                                        if (!isInsideLgsNamespace(scope, info)) {
+                                            try self.reportLgsBypass("cannot access field of lock-guarded struct outside its verified methods", worker_nav, sctx.cur_dbg);
+                                        }
+                                    }
+                                }
                             }
                         }
                     },
                     .elem_ptr, .elem_ptr_node => {
                         const bin = zir.extraData(Zir.Inst.Bin, data.pl_node.payload_index).data;
-                        if (refGlobal(inst_global, bin.lhs)) |gtarget| {
-                            try inst_global.put(arena, inst, gtarget);
+                        if (refGlobal(&sctx.inst_global, bin.lhs)) |gtarget| {
+                            try sctx.inst_global.put(arena, inst, gtarget);
+                        }
+                        if (check_lgs) {
+                            if (bin.lhs.toIndexAllowNone()) |li| {
+                                if (sctx.inst_lgs.get(li)) |lgs| {
+                                    if (lgs.isWrapper()) {
+                                        try sctx.inst_lgs.put(arena, inst, .{ .info = lgs.info, .is_alloc_slot = true });
+                                        const s = try arena.create(ScopeRef);
+                                        s.* = .{ .zcu_ns = lgs.info.namespace };
+                                        try sctx.inst_instance_scope.put(arena, inst, s);
+                                    } else {
+                                        try sctx.inst_lgs.put(arena, inst, lgs);
+                                    }
+                                }
+                                if (sctx.inst_resolved_ty.get(li)) |lty| {
+                                    if (unwrapPtrAndOptType(lty, zcu)) |child| {
+                                        if (child.zigTypeTag(zcu) == .array or child.zigTypeTag(zcu) == .vector or child.zigTypeTag(zcu) == .pointer) {
+                                            const elem_ty = child.childType(zcu);
+                                            try sctx.inst_resolved_ty.put(arena, inst, elem_ty);
+                                            if (lgsFromType(elem_ty, zcu, &self.lock_guarded_structs)) |ei| {
+                                                try sctx.inst_lgs.put(arena, inst, .{ .info = ei, .is_alloc_slot = isTypedPtrOrSlice(elem_ty, zcu) });
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     },
-                    .elem_ptr_load => {
-                        const bin = zir.extraData(Zir.Inst.Bin, data.pl_node.payload_index).data;
-                        if (refGlobal(inst_global, bin.lhs)) |gtarget| {
-                            try self.recordGlobalRead(gtarget);
+                    .elem_ptr_load, .elem_val, .elem_val_imm => {
+                        const lhs_ref = switch (tag) {
+                            .elem_val_imm => data.elem_val_imm.operand,
+                            else => zir.extraData(Zir.Inst.Bin, data.pl_node.payload_index).data.lhs,
+                        };
+                        if (tag == .elem_ptr_load) {
+                            if (refGlobal(&sctx.inst_global, lhs_ref)) |gtarget| {
+                                try self.recordGlobalRead(gtarget);
+                            }
+                        }
+                        if (check_lgs) {
+                            if (lhs_ref.toIndexAllowNone()) |li| {
+                                if (sctx.inst_lgs.get(li)) |lgs| {
+                                    if (lgs.isWrapper()) {
+                                        try sctx.inst_lgs.put(arena, inst, .{ .info = lgs.info, .is_alloc_slot = false });
+                                        const s = try arena.create(ScopeRef);
+                                        s.* = .{ .zcu_ns = lgs.info.namespace };
+                                        try sctx.inst_instance_scope.put(arena, inst, s);
+                                    } else {
+                                        try sctx.inst_lgs.put(arena, inst, .{ .info = lgs.info });
+                                    }
+                                }
+                                if (sctx.inst_resolved_ty.get(li)) |lty| {
+                                    if (unwrapPtrAndOptType(lty, zcu)) |child| {
+                                        if (child.zigTypeTag(zcu) == .array or child.zigTypeTag(zcu) == .vector or child.zigTypeTag(zcu) == .pointer) {
+                                            const elem_ty = child.childType(zcu);
+                                            try sctx.inst_resolved_ty.put(arena, inst, elem_ty);
+                                            if (lgsFromType(elem_ty, zcu, &self.lock_guarded_structs)) |ei| {
+                                                try sctx.inst_lgs.put(arena, inst, .{ .info = ei });
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     },
-                    .slice_start => {
-                        const ss = zir.extraData(Zir.Inst.SliceStart, data.pl_node.payload_index).data;
-                        if (refGlobal(inst_global, ss.lhs)) |gtarget| try inst_global.put(arena, inst, gtarget);
-                    },
-                    .slice_end => {
-                        const se = zir.extraData(Zir.Inst.SliceEnd, data.pl_node.payload_index).data;
-                        if (refGlobal(inst_global, se.lhs)) |gtarget| try inst_global.put(arena, inst, gtarget);
-                    },
-                    .slice_sentinel => {
-                        const ss = zir.extraData(Zir.Inst.SliceSentinel, data.pl_node.payload_index).data;
-                        if (refGlobal(inst_global, ss.lhs)) |gtarget| try inst_global.put(arena, inst, gtarget);
-                    },
-                    .slice_length => {
-                        const sl = zir.extraData(Zir.Inst.SliceLength, data.pl_node.payload_index).data;
-                        if (refGlobal(inst_global, sl.lhs)) |gtarget| try inst_global.put(arena, inst, gtarget);
+                    .slice_start, .slice_end, .slice_sentinel, .slice_length => {
+                        const lhs_ref = switch (tag) {
+                            .slice_start => zir.extraData(Zir.Inst.SliceStart, data.pl_node.payload_index).data.lhs,
+                            .slice_end => zir.extraData(Zir.Inst.SliceEnd, data.pl_node.payload_index).data.lhs,
+                            .slice_sentinel => zir.extraData(Zir.Inst.SliceSentinel, data.pl_node.payload_index).data.lhs,
+                            .slice_length => zir.extraData(Zir.Inst.SliceLength, data.pl_node.payload_index).data.lhs,
+                            else => unreachable,
+                        };
+                        if (refGlobal(&sctx.inst_global, lhs_ref)) |gtarget| try sctx.inst_global.put(arena, inst, gtarget);
+                        if (check_lgs) {
+                            if (lhs_ref.toIndexAllowNone()) |li| {
+                                if (sctx.inst_lgs.get(li)) |lgs| try sctx.inst_lgs.put(arena, inst, lgs);
+                                if (sctx.inst_resolved_ty.get(li)) |lty| try sctx.inst_resolved_ty.put(arena, inst, lty);
+                            }
+                        }
                     },
                     .ptr_cast => {
                         const bin = zir.extraData(Zir.Inst.Bin, data.pl_node.payload_index).data;
-                        if (refGlobal(inst_global, bin.rhs)) |gtarget| try inst_global.put(arena, inst, gtarget);
+                        if (refGlobal(&sctx.inst_global, bin.rhs)) |gtarget| try sctx.inst_global.put(arena, inst, gtarget);
+                        if (check_lgs) {
+                            if (bin.rhs.toIndexAllowNone()) |ri| {
+                                if (sctx.inst_lgs.get(ri)) |lgs| try sctx.inst_lgs.put(arena, inst, lgs);
+                                if (sctx.inst_resolved_ty.get(ri)) |rty| try sctx.inst_resolved_ty.put(arena, inst, rty);
+                            }
+                        }
                     },
                     .as_node, .as_shift_operand => {
                         const as_d = zir.extraData(Zir.Inst.As, data.pl_node.payload_index).data;
-                        if (refGlobal(inst_global, as_d.operand)) |gtarget| try inst_global.put(arena, inst, gtarget);
+                        if (refGlobal(&sctx.inst_global, as_d.operand)) |gtarget| try sctx.inst_global.put(arena, inst, gtarget);
                         if (as_d.operand.toIndexAllowNone()) |oi| {
-                            if (inst_scope.get(oi)) |sc| try inst_scope.put(arena, inst, sc);
-                            if (inst_instance_scope.get(oi)) |isc| try inst_instance_scope.put(arena, inst, isc);
+                            if (sctx.inst_scope.get(oi)) |sc| try sctx.inst_scope.put(arena, inst, sc);
+                            if (sctx.inst_instance_scope.get(oi)) |isc| try sctx.inst_instance_scope.put(arena, inst, isc);
+                            if (sctx.inst_decl.get(oi)) |dt| try sctx.inst_decl.put(arena, inst, dt);
+                            if (check_lgs) {
+                                if (sctx.inst_lgs.get(oi)) |lgs| try sctx.inst_lgs.put(arena, inst, lgs);
+                                if (sctx.inst_resolved_ty.get(oi)) |oty| try sctx.inst_resolved_ty.put(arena, inst, oty);
+                            }
                         }
                     },
                     .ref_deref,
@@ -3177,86 +7499,189 @@ const Checker = struct {
                     .optional_payload_unsafe,
                     .err_union_payload_unsafe,
                     => {
-                        if (refGlobal(inst_global, data.un_node.operand)) |gtarget| {
-                            try inst_global.put(arena, inst, gtarget);
+                        if (refGlobal(&sctx.inst_global, data.un_node.operand)) |gtarget| {
+                            try sctx.inst_global.put(arena, inst, gtarget);
                         }
                         if (data.un_node.operand.toIndexAllowNone()) |oi| {
-                            if (inst_instance_scope.get(oi)) |isc| try inst_instance_scope.put(arena, inst, isc);
+                            if (sctx.inst_instance_scope.get(oi)) |isc| try sctx.inst_instance_scope.put(arena, inst, isc);
+                            if (sctx.inst_scope.get(oi)) |sc| try sctx.inst_scope.put(arena, inst, sc);
+                            if (sctx.inst_decl.get(oi)) |dt| try sctx.inst_decl.put(arena, inst, dt);
+                            if (check_lgs) {
+                                if (sctx.inst_lgs.get(oi)) |lgs| try sctx.inst_lgs.put(arena, inst, lgs);
+                                if (sctx.inst_resolved_ty.get(oi)) |oty| try sctx.inst_resolved_ty.put(arena, inst, oty);
+                            }
                         }
                     },
                     .resolve_inferred_alloc, .make_ptr_const => {
-                        if (refGlobal(inst_global, data.un_node.operand)) |gtarget| {
-                            try inst_global.put(arena, inst, gtarget);
+                        if (refGlobal(&sctx.inst_global, data.un_node.operand)) |gtarget| {
+                            try sctx.inst_global.put(arena, inst, gtarget);
                         }
                         if (data.un_node.operand.toIndexAllowNone()) |oi| {
-                            if (inst_instance_scope.get(oi)) |isc| try inst_instance_scope.put(arena, inst, isc);
+                            if (sctx.inst_instance_scope.get(oi)) |isc| try sctx.inst_instance_scope.put(arena, inst, isc);
+                            if (sctx.inst_scope.get(oi)) |sc| try sctx.inst_scope.put(arena, inst, sc);
+                            if (sctx.inst_decl.get(oi)) |dt| try sctx.inst_decl.put(arena, inst, dt);
+                            if (check_lgs) {
+                                if (sctx.inst_lgs.get(oi)) |lgs| try sctx.inst_lgs.put(arena, inst, lgs);
+                                if (sctx.inst_resolved_ty.get(oi)) |oty| try sctx.inst_resolved_ty.put(arena, inst, oty);
+                            }
                         }
                     },
                     .deref => {
-                        if (refGlobal(inst_global, data.un_node.operand)) |gtarget| {
+                        if (refGlobal(&sctx.inst_global, data.un_node.operand)) |gtarget| {
                             try self.recordGlobalRead(gtarget);
-                            try inst_global.put(arena, inst, gtarget);
+                            try sctx.inst_global.put(arena, inst, gtarget);
                         }
                         if (data.un_node.operand.toIndexAllowNone()) |oi| {
-                            if (inst_instance_scope.get(oi)) |isc| try inst_instance_scope.put(arena, inst, isc);
+                            if (sctx.inst_instance_scope.get(oi)) |isc| try sctx.inst_instance_scope.put(arena, inst, isc);
+                            if (check_lgs) {
+                                if (sctx.inst_lgs.get(oi)) |lgs| {
+                                    if (!lgs.is_alloc_slot and !lgs.isWrapper() and !isInsideLgsNamespace(scope, lgs.info)) {
+                                        try self.reportLgsBypass("cannot dereference lock-guarded struct outside its verified methods", worker_nav, sctx.cur_dbg);
+                                    }
+                                    try sctx.inst_lgs.put(arena, inst, .{
+                                        .info = lgs.info,
+                                        .wrapped_field = lgs.wrapped_field,
+                                        .wrapped_any_field = lgs.wrapped_any_field,
+                                    });
+                                }
+                                if (sctx.inst_resolved_ty.get(oi)) |oty| {
+                                    if (unwrapPtrAndOptType(oty, zcu)) |cty| try sctx.inst_resolved_ty.put(arena, inst, cty);
+                                }
+                            }
                         }
                     },
                     .load => {
                         if (data.un_node.operand.toIndexAllowNone()) |op_i| {
-                            if (inst_instance_scope.get(op_i)) |isc| try inst_instance_scope.put(arena, inst, isc);
+                            if (sctx.inst_instance_scope.get(op_i)) |isc| try sctx.inst_instance_scope.put(arena, inst, isc);
+                            if (check_lgs) {
+                                if (sctx.inst_lgs.get(op_i)) |lgs| {
+                                    if (lgs.is_alloc_slot or lgs.isWrapper()) {
+                                        try sctx.inst_lgs.put(arena, inst, .{
+                                            .info = lgs.info,
+                                            .wrapped_field = lgs.wrapped_field,
+                                            .wrapped_any_field = lgs.wrapped_any_field,
+                                        });
+                                    } else if (!isInsideLgsNamespace(scope, lgs.info)) {
+                                        try self.reportLgsBypass("cannot read lock-guarded struct by value outside its verified methods", worker_nav, sctx.cur_dbg);
+                                    }
+                                }
+                                if (sctx.inst_resolved_ty.get(op_i)) |oty| {
+                                    try sctx.inst_resolved_ty.put(arena, inst, oty);
+                                }
+                            }
                         }
-                        if (refGlobal(inst_global, data.un_node.operand)) |gtarget| {
+                        if (refGlobal(&sctx.inst_global, data.un_node.operand)) |gtarget| {
                             try self.recordGlobalRead(gtarget);
-                            // If loading a pointer/slice variable (like `var p = &g_x` or `const s: []u8 = g_slice`), propagate!
                             if (data.un_node.operand.toIndexAllowNone()) |op_i| {
-                                const op_tag = tags[@backingInt(op_i)];
-                                const is_local_alloc = switch (op_tag) {
-                                    .alloc, .alloc_mut, .alloc_inferred, .alloc_inferred_mut, .resolve_inferred_alloc, .make_ptr_const => true,
-                                    .extended => datas[@backingInt(op_i)].extended.opcode == .alloc,
-                                    else => false,
-                                };
+                                const is_local_alloc = isZirLocalAlloc(zir, op_i);
                                 if (is_local_alloc or isTargetMutableGlobalPtrOrSlice(zcu, gtarget)) {
-                                    try inst_global.put(arena, inst, gtarget);
+                                    try sctx.inst_global.put(arena, inst, gtarget);
                                 }
                             }
                         }
                     },
                     .ref => {
-                        if (refGlobal(inst_global, data.un_tok.operand)) |gtarget| {
-                            try inst_global.put(arena, inst, gtarget);
+                        if (refGlobal(&sctx.inst_global, data.un_tok.operand)) |gtarget| {
+                            try sctx.inst_global.put(arena, inst, gtarget);
                         }
                         if (data.un_tok.operand.toIndexAllowNone()) |oi| {
-                            if (inst_instance_scope.get(oi)) |isc| try inst_instance_scope.put(arena, inst, isc);
+                            if (sctx.inst_instance_scope.get(oi)) |isc| try sctx.inst_instance_scope.put(arena, inst, isc);
+                            if (check_lgs) {
+                                if (sctx.inst_lgs.get(oi)) |lgs| {
+                                    try sctx.inst_lgs.put(arena, inst, .{
+                                        .info = lgs.info,
+                                        .is_alloc_slot = !lgs.is_alloc_slot,
+                                        .wrapped_field = lgs.wrapped_field,
+                                        .wrapped_any_field = lgs.wrapped_any_field,
+                                    });
+                                }
+                                if (sctx.inst_resolved_ty.get(oi)) |oty| try sctx.inst_resolved_ty.put(arena, inst, oty);
+                            }
                         }
                     },
                     .store_node, .store_to_inferred_ptr => {
                         const bin = zir.extraData(Zir.Inst.Bin, data.pl_node.payload_index).data;
-                        if (refGlobal(inst_global, bin.lhs)) |gtarget| {
-                            try self.reportGlobalMut(gtarget, worker_nav, cur_dbg.*);
+                        if (refGlobal(&sctx.inst_global, bin.lhs)) |gtarget| {
+                            try self.reportGlobalMut(gtarget, worker_nav, sctx.cur_dbg);
                         }
                         if (bin.lhs.toIndexAllowNone()) |lhs_inst| {
-                            if (refGlobal(inst_global, bin.rhs)) |gtarget| {
-                                try inst_global.put(arena, lhs_inst, gtarget);
+                            const init_root = sctx.inst_local_init_target.get(lhs_inst);
+                            const is_local_target = isZirLocalAlloc(zir, lhs_inst) or (init_root != null);
+                            const target_alloc = init_root orelse lhs_inst;
+
+                            if (check_lgs) {
+                                if (sctx.inst_lgs.get(lhs_inst)) |lhs_lgs| {
+                                    if (!lhs_lgs.is_alloc_slot and !lhs_lgs.isWrapper() and !isInsideLgsNamespace(scope, lhs_lgs.info)) {
+                                        try self.reportLgsBypass("cannot write lock-guarded struct outside its verified methods", worker_nav, sctx.cur_dbg);
+                                    }
+                                }
+                            }
+                            if (refGlobal(&sctx.inst_global, bin.rhs)) |gtarget| {
+                                try sctx.inst_global.put(arena, target_alloc, gtarget);
                             }
                             if (bin.rhs.toIndexAllowNone()) |rhs_inst| {
-                                if (inst_scope.get(rhs_inst)) |sc| {
-                                    try inst_scope.put(arena, lhs_inst, sc);
+                                if (sctx.inst_scope.get(rhs_inst)) |sc| {
+                                    try sctx.inst_scope.put(arena, target_alloc, sc);
                                 }
-                                if (inst_instance_scope.get(rhs_inst)) |isc| {
-                                    try inst_instance_scope.put(arena, lhs_inst, isc);
+                                if (sctx.inst_instance_scope.get(rhs_inst)) |isc| {
+                                    try sctx.inst_instance_scope.put(arena, target_alloc, isc);
+                                }
+                                if (check_lgs) {
+                                    const rhs_lgs_opt = sctx.inst_lgs.get(rhs_inst);
+                                    const rhs_ty_opt = sctx.inst_resolved_ty.get(rhs_inst);
+                                    const rhs_has_lgs = (rhs_lgs_opt != null and !rhs_lgs_opt.?.is_sync_field and !isInsideLgsNamespace(scope, rhs_lgs_opt.?.info)) or
+                                        (if (rhs_ty_opt) |rty| (if (typeContainsLgs(rty, zcu, &self.lock_guarded_structs, 0)) |info| !isInsideLgsNamespace(scope, info) else false) else false);
+                                    if (rhs_has_lgs and !is_local_target) {
+                                        try self.reportLgsBypass("cannot store lock-guarded struct into non-local memory", worker_nav, sctx.cur_dbg);
+                                    }
+                                    if (is_local_target) {
+                                        if (rhs_lgs_opt) |rhs_lgs| {
+                                            const wrapped_field = if (init_root != null and tags[@backingInt(lhs_inst)] == .struct_init_field_ptr) blk: {
+                                                const f = zir.extraData(Zir.Inst.Field, datas[@backingInt(lhs_inst)].pl_node.payload_index).data;
+                                                break :blk zir.nullTerminatedString(f.field_name_start);
+                                            } else rhs_lgs.wrapped_field;
+                                            const wrapped_any = (init_root != null and tags[@backingInt(lhs_inst)] == .array_init_elem_ptr) or rhs_lgs.wrapped_any_field;
+                                            const new_val: ZirLgsVal = .{
+                                                .info = rhs_lgs.info,
+                                                .is_alloc_slot = (init_root == null),
+                                                .is_sync_field = rhs_lgs.is_sync_field,
+                                                .wrapped_field = wrapped_field,
+                                                .wrapped_any_field = wrapped_any,
+                                            };
+                                            const merged = joinLgsVals(sctx.inst_lgs.get(target_alloc), new_val).?;
+                                            try sctx.inst_lgs.put(arena, target_alloc, merged);
+                                        }
+                                        if (init_root == null) {
+                                            if (rhs_ty_opt) |rty| {
+                                                try sctx.inst_resolved_ty.put(arena, target_alloc, rty);
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
                     },
                     .struct_init_empty => {
                         if (data.un_node.operand.toIndexAllowNone()) |ti| {
-                            if (inst_scope.get(ti)) |sc| try inst_instance_scope.put(arena, inst, sc);
+                            if (sctx.inst_scope.get(ti)) |sc| try sctx.inst_instance_scope.put(arena, inst, sc);
+                            if (check_lgs) {
+                                if (sctx.inst_decl.get(ti)) |dt| {
+                                    if (dt == .nav) {
+                                        if (zcu.intern_pool.getNav(dt.nav).resolved) |r| {
+                                            if (r.type == .type_type and r.value != .none) {
+                                                try sctx.inst_resolved_ty.put(arena, inst, .fromInterned(r.value));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     },
                     .struct_init_field_type => {
                         const ft = zir.extraData(Zir.Inst.FieldType, data.pl_node.payload_index).data;
                         if (ft.container_type.toIndexAllowNone()) |ti| {
-                            if (inst_scope.get(ti)) |sc| try inst_instance_scope.put(arena, inst, sc);
+                            if (sctx.inst_scope.get(ti)) |sc| try sctx.inst_instance_scope.put(arena, inst, sc);
+                            if (sctx.inst_decl.get(ti)) |dt| try sctx.inst_decl.put(arena, inst, dt);
                         }
                     },
                     .struct_init, .struct_init_ref => {
@@ -3264,52 +7689,245 @@ const Checker = struct {
                         const flen = ex.data.fields_len;
                         var item_idx: usize = ex.end;
                         var fi: u32 = 0;
+                        var agg_lgs: ?ZirLgsVal = null;
                         while (fi < flen) : (fi += 1) {
                             const item = zir.extraData(Zir.Inst.StructInit.Item, item_idx);
                             item_idx = item.end;
                             if (fi == 0) {
-                                if (inst_instance_scope.get(item.data.field_type)) |sc| {
-                                    try inst_instance_scope.put(arena, inst, sc);
+                                if (sctx.inst_instance_scope.get(item.data.field_type)) |sc| {
+                                    try sctx.inst_instance_scope.put(arena, inst, sc);
+                                }
+                                if (check_lgs) {
+                                    if (sctx.inst_decl.get(item.data.field_type)) |dt| {
+                                        if (dt == .nav) {
+                                            if (zcu.intern_pool.getNav(dt.nav).resolved) |r| {
+                                                if (r.type == .type_type and r.value != .none) {
+                                                    try sctx.inst_resolved_ty.put(arena, inst, .fromInterned(r.value));
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
-                            if (refGlobal(inst_global, item.data.init)) |gtarget| {
-                                try inst_global.put(arena, inst, gtarget);
+                            if (refGlobal(&sctx.inst_global, item.data.init)) |gtarget| {
+                                try sctx.inst_global.put(arena, inst, gtarget);
+                            }
+                            if (check_lgs) {
+                                if (item.data.init.toIndexAllowNone()) |ii| {
+                                    if (sctx.inst_lgs.get(ii)) |ilgs| {
+                                        if (!ilgs.is_sync_field and !isInsideLgsNamespace(scope, ilgs.info)) {
+                                            const ft_data = zir.extraData(Zir.Inst.FieldType, datas[@backingInt(item.data.field_type)].pl_node.payload_index).data;
+                                            const fname = zir.nullTerminatedString(ft_data.name_start);
+                                            agg_lgs = joinLgsVals(agg_lgs, .{
+                                                .info = ilgs.info,
+                                                .wrapped_field = if (ilgs.isWrapper()) null else fname,
+                                                .wrapped_any_field = ilgs.isWrapper(),
+                                            });
+                                        }
+                                    } else if (sctx.inst_resolved_ty.get(ii)) |ity| {
+                                        if (typeContainsLgs(ity, zcu, &self.lock_guarded_structs, 0)) |info| {
+                                            if (!isInsideLgsNamespace(scope, info)) {
+                                                agg_lgs = joinLgsVals(agg_lgs, .{ .info = info, .wrapped_any_field = true });
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (agg_lgs) |al| try sctx.inst_lgs.put(arena, inst, al);
+                    },
+                    .struct_init_anon => {
+                        const ex = zir.extraData(Zir.Inst.StructInitAnon, data.pl_node.payload_index);
+                        var item_idx: usize = ex.end;
+                        var fi: u32 = 0;
+                        var agg_lgs: ?ZirLgsVal = null;
+                        while (fi < ex.data.fields_len) : (fi += 1) {
+                            const item = zir.extraData(Zir.Inst.StructInitAnon.Item, item_idx);
+                            item_idx = item.end;
+                            if (refGlobal(&sctx.inst_global, item.data.init)) |gtarget| {
+                                try sctx.inst_global.put(arena, inst, gtarget);
+                            }
+                            if (check_lgs) {
+                                if (item.data.init.toIndexAllowNone()) |ii| {
+                                    if (sctx.inst_lgs.get(ii)) |ilgs| {
+                                        if (!ilgs.is_sync_field and !isInsideLgsNamespace(scope, ilgs.info)) {
+                                            const fname = zir.nullTerminatedString(item.data.field_name);
+                                            agg_lgs = joinLgsVals(agg_lgs, .{
+                                                .info = ilgs.info,
+                                                .wrapped_field = if (ilgs.isWrapper()) null else fname,
+                                                .wrapped_any_field = ilgs.isWrapper(),
+                                            });
+                                        }
+                                    } else if (sctx.inst_resolved_ty.get(ii)) |ity| {
+                                        if (typeContainsLgs(ity, zcu, &self.lock_guarded_structs, 0)) |info| {
+                                            if (!isInsideLgsNamespace(scope, info)) {
+                                                agg_lgs = joinLgsVals(agg_lgs, .{ .info = info, .wrapped_any_field = true });
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (agg_lgs) |al| try sctx.inst_lgs.put(arena, inst, al);
+                    },
+                    .array_init_anon, .array_init, .array_init_ref => {
+                        const ex = zir.extraData(Zir.Inst.MultiOp, data.pl_node.payload_index);
+                        const ops = zir.refSlice(ex.end, ex.data.operands_len);
+                        const elem_ops = if (tag == .array_init_anon) ops else if (ops.len > 1) ops[1..] else &.{};
+                        var agg_lgs: ?ZirLgsVal = null;
+                        for (elem_ops) |op_ref| {
+                            if (refGlobal(&sctx.inst_global, op_ref)) |gtarget| {
+                                try sctx.inst_global.put(arena, inst, gtarget);
+                            }
+                            if (check_lgs) {
+                                if (op_ref.toIndexAllowNone()) |ei| {
+                                    if (sctx.inst_lgs.get(ei)) |elgs| {
+                                        if (!elgs.is_sync_field and !isInsideLgsNamespace(scope, elgs.info)) {
+                                            agg_lgs = joinLgsVals(agg_lgs, .{ .info = elgs.info, .wrapped_any_field = true });
+                                        }
+                                    } else if (sctx.inst_resolved_ty.get(ei)) |ety| {
+                                        if (typeContainsLgs(ety, zcu, &self.lock_guarded_structs, 0)) |info| {
+                                            if (!isInsideLgsNamespace(scope, info)) {
+                                                agg_lgs = joinLgsVals(agg_lgs, .{ .info = info, .wrapped_any_field = true });
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (agg_lgs) |al| try sctx.inst_lgs.put(arena, inst, al);
+                    },
+                    .union_init => {
+                        const ui = zir.extraData(Zir.Inst.UnionInit, data.pl_node.payload_index).data;
+                        if (refGlobal(&sctx.inst_global, ui.init)) |gtarget| {
+                            try sctx.inst_global.put(arena, inst, gtarget);
+                        }
+                        if (check_lgs) {
+                            if (ui.init.toIndexAllowNone()) |ii| {
+                                if (sctx.inst_lgs.get(ii)) |ilgs| {
+                                    if (!ilgs.is_sync_field and !isInsideLgsNamespace(scope, ilgs.info)) {
+                                        try sctx.inst_lgs.put(arena, inst, .{ .info = ilgs.info, .wrapped_any_field = true });
+                                    }
+                                } else if (sctx.inst_resolved_ty.get(ii)) |ity| {
+                                    if (typeContainsLgs(ity, zcu, &self.lock_guarded_structs, 0)) |info| {
+                                        if (!isInsideLgsNamespace(scope, info)) {
+                                            try sctx.inst_lgs.put(arena, inst, .{ .info = info, .wrapped_any_field = true });
+                                        }
+                                    }
+                                }
                             }
                         }
                     },
                     .memcpy, .memmove, .memset => {
                         const bin = zir.extraData(Zir.Inst.Bin, data.pl_node.payload_index).data;
-                        if (refGlobal(inst_global, bin.lhs)) |gtarget| {
-                            try self.reportGlobalMut(gtarget, worker_nav, cur_dbg.*);
+                        if (refGlobal(&sctx.inst_global, bin.lhs)) |gtarget| {
+                            try self.reportGlobalMut(gtarget, worker_nav, sctx.cur_dbg);
+                        }
+                        if (check_lgs) {
+                            if (bin.lhs.toIndexAllowNone()) |li| {
+                                if (sctx.inst_lgs.get(li)) |lgs| {
+                                    if (!lgs.is_alloc_slot and !lgs.isWrapper() and !isInsideLgsNamespace(scope, lgs.info)) {
+                                        try self.reportLgsBypass("cannot mutate lock-guarded struct outside its verified methods", worker_nav, sctx.cur_dbg);
+                                    }
+                                }
+                            }
+                            if (tag != .memset) {
+                                if (bin.rhs.toIndexAllowNone()) |ri| {
+                                    if (sctx.inst_lgs.get(ri)) |lgs| {
+                                        if (!lgs.is_alloc_slot and !lgs.isWrapper() and !isInsideLgsNamespace(scope, lgs.info)) {
+                                            try self.reportLgsBypass("cannot read lock-guarded struct outside its verified methods", worker_nav, sctx.cur_dbg);
+                                        }
+                                    }
+                                }
+                            }
                         }
                     },
                     .atomic_store => {
                         const as_d = zir.extraData(Zir.Inst.AtomicStore, data.pl_node.payload_index).data;
-                        if (refGlobal(inst_global, as_d.ptr)) |gtarget| {
-                            try self.reportGlobalMut(gtarget, worker_nav, cur_dbg.*);
+                        if (refGlobal(&sctx.inst_global, as_d.ptr)) |gtarget| {
+                            try self.reportGlobalMut(gtarget, worker_nav, sctx.cur_dbg);
+                        }
+                        if (check_lgs) {
+                            if (as_d.ptr.toIndexAllowNone()) |pi| {
+                                if (sctx.inst_lgs.get(pi)) |lgs| {
+                                    if (!lgs.is_sync_field and !lgs.is_alloc_slot and !isInsideLgsNamespace(scope, lgs.info)) {
+                                        try self.reportLgsBypass("cannot access lock-guarded struct outside its verified methods", worker_nav, sctx.cur_dbg);
+                                    }
+                                }
+                            }
                         }
                     },
                     .atomic_rmw => {
                         const rmw = zir.extraData(Zir.Inst.AtomicRmw, data.pl_node.payload_index).data;
-                        if (refGlobal(inst_global, rmw.ptr)) |gtarget| {
-                            try self.reportGlobalMut(gtarget, worker_nav, cur_dbg.*);
+                        if (refGlobal(&sctx.inst_global, rmw.ptr)) |gtarget| {
+                            try self.reportGlobalMut(gtarget, worker_nav, sctx.cur_dbg);
+                        }
+                        if (check_lgs) {
+                            if (rmw.ptr.toIndexAllowNone()) |pi| {
+                                if (sctx.inst_lgs.get(pi)) |lgs| {
+                                    if (!lgs.is_sync_field and !lgs.is_alloc_slot and !isInsideLgsNamespace(scope, lgs.info)) {
+                                        try self.reportLgsBypass("cannot access lock-guarded struct outside its verified methods", worker_nav, sctx.cur_dbg);
+                                    }
+                                }
+                            }
                         }
                     },
                     .extended => {
                         const ext = data.extended;
                         switch (ext.opcode) {
-                            .ptr_cast_full => {
+                            .ptr_cast_full, .error_cast => {
                                 const bin = zir.extraData(Zir.Inst.BinNode, ext.operand).data;
-                                if (refGlobal(inst_global, bin.rhs)) |gtarget| try inst_global.put(arena, inst, gtarget);
+                                if (refGlobal(&sctx.inst_global, bin.rhs)) |gtarget| try sctx.inst_global.put(arena, inst, gtarget);
+                                if (check_lgs) {
+                                    if (bin.rhs.toIndexAllowNone()) |ri| {
+                                        if (sctx.inst_lgs.get(ri)) |lgs| try sctx.inst_lgs.put(arena, inst, lgs);
+                                        if (sctx.inst_resolved_ty.get(ri)) |rty| try sctx.inst_resolved_ty.put(arena, inst, rty);
+                                    }
+                                }
                             },
                             .ptr_cast_no_dest => {
                                 const un = zir.extraData(Zir.Inst.UnNode, ext.operand).data;
-                                if (refGlobal(inst_global, un.operand)) |gtarget| try inst_global.put(arena, inst, gtarget);
+                                if (refGlobal(&sctx.inst_global, un.operand)) |gtarget| try sctx.inst_global.put(arena, inst, gtarget);
+                                if (check_lgs) {
+                                    if (un.operand.toIndexAllowNone()) |oi| {
+                                        if (sctx.inst_lgs.get(oi)) |lgs| try sctx.inst_lgs.put(arena, inst, lgs);
+                                        if (sctx.inst_resolved_ty.get(oi)) |oty| try sctx.inst_resolved_ty.put(arena, inst, oty);
+                                    }
+                                }
+                            },
+                            .select => {
+                                const sel = zir.extraData(Zir.Inst.Select, ext.operand).data;
+                                if (refGlobal(&sctx.inst_global, sel.a)) |gtarget| {
+                                    try sctx.inst_global.put(arena, inst, gtarget);
+                                } else if (refGlobal(&sctx.inst_global, sel.b)) |gtarget| {
+                                    try sctx.inst_global.put(arena, inst, gtarget);
+                                }
+                                if (check_lgs) {
+                                    const algs = if (sel.a.toIndexAllowNone()) |ai| sctx.inst_lgs.get(ai) else null;
+                                    const blgs = if (sel.b.toIndexAllowNone()) |bi| sctx.inst_lgs.get(bi) else null;
+                                    if (joinLgsVals(algs, blgs)) |jl| {
+                                        try sctx.inst_lgs.put(arena, inst, jl);
+                                    }
+                                    if (sel.a.toIndexAllowNone()) |ai| {
+                                        if (sctx.inst_resolved_ty.get(ai)) |aty| try sctx.inst_resolved_ty.put(arena, inst, aty);
+                                    } else if (sel.b.toIndexAllowNone()) |bi| {
+                                        if (sctx.inst_resolved_ty.get(bi)) |bty| try sctx.inst_resolved_ty.put(arena, inst, bty);
+                                    }
+                                }
                             },
                             .cmpxchg => {
                                 const cx = zir.extraData(Zir.Inst.Cmpxchg, ext.operand).data;
-                                if (refGlobal(inst_global, cx.ptr)) |gtarget| {
-                                    try self.reportGlobalMut(gtarget, worker_nav, cur_dbg.*);
+                                if (refGlobal(&sctx.inst_global, cx.ptr)) |gtarget| {
+                                    try self.reportGlobalMut(gtarget, worker_nav, sctx.cur_dbg);
+                                }
+                                if (check_lgs) {
+                                    if (cx.ptr.toIndexAllowNone()) |pi| {
+                                        if (sctx.inst_lgs.get(pi)) |lgs| {
+                                            if (!lgs.is_sync_field and !lgs.is_alloc_slot and !isInsideLgsNamespace(scope, lgs.info)) {
+                                                try self.reportLgsBypass("cannot access lock-guarded struct outside its verified methods", worker_nav, sctx.cur_dbg);
+                                            }
+                                        }
+                                    }
                                 }
                             },
                             else => {},
@@ -3318,26 +7936,43 @@ const Checker = struct {
                     .call, .field_call => {
                         const pl = data.pl_node;
                         const is_field_call = (tag == .field_call);
+                        var field_call_recv_lgs: ?ZirLgsVal = null;
+                        var field_call_recv_ty: ?Type = null;
+                        var field_call_fname: ?[]const u8 = null;
+                        var field_call_is_ns = false;
                         const args_len: u32, const extra_end: usize, const callee_target_opt: ?DeclTarget = if (!is_field_call) blk: {
                             const ex = zir.extraData(Zir.Inst.Call, pl.payload_index);
-                            const ct = if (ex.data.callee.toIndexAllowNone()) |ci| inst_decl.get(ci) else null;
+                            const ct = if (ex.data.callee.toIndexAllowNone()) |ci| sctx.inst_decl.get(ci) else null;
                             break :blk .{ ex.data.flags.args_len, ex.end, ct };
                         } else blk: {
                             const ex = zir.extraData(Zir.Inst.FieldCall, pl.payload_index);
                             const fname = zir.nullTerminatedString(ex.data.field_name_start);
+                            field_call_fname = fname;
                             var ct: ?DeclTarget = null;
                             if (ex.data.obj_ptr.toIndexAllowNone()) |oi| {
-                                if (inst_scope.get(oi)) |sub_sc| {
+                                if (sctx.inst_scope.get(oi)) |sub_sc| {
+                                    field_call_is_ns = true;
                                     ct = lookupInScopeSingle(zcu, sub_sc, fname);
                                 } else {
-                                    if (inst_instance_scope.get(oi)) |isc| {
+                                    if (sctx.inst_instance_scope.get(oi)) |isc| {
                                         ct = lookupInScopeSingle(zcu, isc, fname);
-                                    } else if (inst_decl.get(oi)) |dt| {
+                                    } else if (sctx.inst_decl.get(oi)) |dt| {
                                         if (try resolveTargetScope(arena, zcu, dt)) |dsc| {
                                             ct = lookupInScopeSingle(zcu, dsc, fname);
                                         }
                                     }
-                                    if (inst_global.get(oi)) |gtarget| {
+                                    if (check_lgs) {
+                                        field_call_recv_lgs = sctx.inst_lgs.get(oi);
+                                        field_call_recv_ty = sctx.inst_resolved_ty.get(oi);
+                                        if (field_call_recv_lgs) |rlgs| {
+                                            if (ct == null and !rlgs.is_sync_field and !rlgs.isWrapper()) {
+                                                const s = try arena.create(ScopeRef);
+                                                s.* = .{ .zcu_ns = rlgs.info.namespace };
+                                                ct = lookupInScopeSingle(zcu, s, fname);
+                                            }
+                                        }
+                                    }
+                                    if (sctx.inst_global.get(oi)) |gtarget| {
                                         if (ct == null) {
                                             if (try resolveTargetScope(arena, zcu, gtarget)) |gsc| {
                                                 ct = lookupInScopeSingle(zcu, gsc, fname);
@@ -3348,7 +7983,7 @@ const Checker = struct {
                                         else
                                             false;
                                         if (!is_const_method) {
-                                            try self.reportGlobalMut(gtarget, worker_nav, cur_dbg.*);
+                                            try self.reportGlobalMut(gtarget, worker_nav, sctx.cur_dbg);
                                         } else {
                                             try self.recordGlobalRead(gtarget);
                                         }
@@ -3358,6 +7993,52 @@ const Checker = struct {
                             break :blk .{ ex.data.flags.args_len, ex.end, ct };
                         };
 
+                        if (check_lgs) {
+                            if (field_call_recv_lgs) |rlgs| {
+                                if (!rlgs.is_sync_field and !rlgs.isWrapper() and !isInsideLgsNamespace(scope, rlgs.info)) {
+                                    if (callee_target_opt == null) {
+                                        try self.reportLgsBypass("cannot call unresolved method on lock-guarded struct", worker_nav, sctx.cur_dbg);
+                                    } else if (field_call_fname) |fname| {
+                                        if (rlgs.info.isSpinlockHelperName(fname)) {
+                                            try self.reportLgsBypass("cannot call internal spinlock lock/unlock method directly outside struct methods", worker_nav, sctx.cur_dbg);
+                                        }
+                                        const ct = callee_target_opt.?;
+                                        const in_s_ns = switch (ct) {
+                                            .nav => |cnav| if (zcu.intern_pool.getNav(cnav).analysis) |ca| ca.namespace == rlgs.info.namespace else false,
+                                            .zir_decl => false,
+                                        };
+                                        if (!in_s_ns) {
+                                            try self.reportLgsBypass("cannot call method outside lock-guarded struct namespace", worker_nav, sctx.cur_dbg);
+                                        } else if (try resolveTargetToZirFunc(arena, zcu, worker_nav, ct)) |zt| {
+                                            if (!zirFirstParamIsPointer(zcu, zt.zir_file, zt.zir_fn_inst)) {
+                                                try self.reportLgsBypass("cannot call by-value method on shared lock-guarded struct", worker_nav, sctx.cur_dbg);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        const total_params: usize = args_len + @as(usize, @intFromBool(is_field_call and !field_call_is_ns));
+                        const call_param_lgs = try arena.alloc(?ZirLgsVal, total_params);
+                        @memset(call_param_lgs, null);
+                        const call_param_tys = try arena.alloc(InternPool.Index, total_params);
+                        @memset(call_param_tys, .none);
+                        var has_any_param_meta = false;
+
+                        if (is_field_call and !field_call_is_ns and total_params > 0) {
+                            if (field_call_recv_lgs) |rlgs| {
+                                if (!rlgs.is_sync_field) {
+                                    call_param_lgs[0] = rlgs;
+                                    has_any_param_meta = true;
+                                }
+                            }
+                            if (field_call_recv_ty) |rty| {
+                                call_param_tys[0] = rty.toIntern();
+                                has_any_param_meta = true;
+                            }
+                        }
+
                         if (args_len > 0) {
                             var arg_i: u32 = 0;
                             var prev_off: u32 = args_len;
@@ -3365,25 +8046,66 @@ const Checker = struct {
                                 const end_off = zir.extra[extra_end + arg_i];
                                 const arg_body = zir.bodySlice(extra_end + prev_off, end_off - prev_off);
                                 prev_off = end_off;
-                                try self.scanZirBody(zir, cur_file, worker_nav, scope, arg_body, inst_global, inst_scope, inst_instance_scope, inst_decl, defers, cur_dbg, depth);
+                                try self.scanZirBody(zir, cur_file, worker_nav, scope, arg_body, sctx, depth);
                                 if (arg_body.len > 0) {
                                     const last_inst = arg_body[arg_body.len - 1];
-                                    const gtarget_opt: ?DeclTarget = if (tags[@backingInt(last_inst)] == .break_inline)
-                                        refGlobal(inst_global, datas[@backingInt(last_inst)].@"break".operand)
+                                    const arg_res_inst_opt: ?Zir.Inst.Index = if (tags[@backingInt(last_inst)] == .break_inline)
+                                        datas[@backingInt(last_inst)].@"break".operand.toIndexAllowNone()
                                     else
-                                        inst_global.get(last_inst);
+                                        last_inst;
+                                    const gtarget_opt: ?DeclTarget = if (arg_res_inst_opt) |ari| sctx.inst_global.get(ari) else null;
+                                    const param_idx: usize = if (is_field_call and !field_call_is_ns) arg_i + 1 else arg_i;
                                     if (gtarget_opt) |gtarget| {
-                                        const param_idx: usize = if (is_field_call and callee_target_opt != null) blk: {
-                                            // Method call on a value/pointer (not namespace) shifts arg index by +1 for `self`
-                                            const ex = zir.extraData(Zir.Inst.FieldCall, pl.payload_index).data;
-                                            const is_ns_call = if (ex.obj_ptr.toIndexAllowNone()) |oi| inst_scope.contains(oi) else false;
-                                            break :blk if (is_ns_call) arg_i else arg_i + 1;
-                                        } else arg_i;
                                         const is_const = if (callee_target_opt) |ct| calleeArgIsKnownConstPtr(arena, zcu, worker_nav, ct, param_idx) else false;
                                         if (!is_const) {
-                                            try self.reportGlobalMut(gtarget, worker_nav, cur_dbg.*);
+                                            try self.reportGlobalMut(gtarget, worker_nav, sctx.cur_dbg);
                                         } else {
                                             try self.recordGlobalRead(gtarget);
+                                        }
+                                    }
+                                    if (check_lgs) {
+                                        if (arg_res_inst_opt) |ari| {
+                                            var arg_tracks_lgs: ?LockGuardedInfo = null;
+                                            if (sctx.inst_resolved_ty.get(ari)) |aty| {
+                                                if (param_idx < call_param_tys.len) {
+                                                    call_param_tys[param_idx] = aty.toIntern();
+                                                    has_any_param_meta = true;
+                                                }
+                                                if (typeContainsLgs(aty, zcu, &self.lock_guarded_structs, 0)) |info| {
+                                                    if (!isInsideLgsNamespace(scope, info)) arg_tracks_lgs = info;
+                                                }
+                                            }
+                                            if (sctx.inst_lgs.get(ari)) |algs| {
+                                                if (!algs.is_sync_field and !isInsideLgsNamespace(scope, algs.info)) {
+                                                    if (param_idx < call_param_lgs.len) {
+                                                        call_param_lgs[param_idx] = algs;
+                                                        has_any_param_meta = true;
+                                                    }
+                                                    arg_tracks_lgs = algs.info;
+                                                }
+                                            }
+                                            if (arg_tracks_lgs) |linfo| {
+                                                if (callee_target_opt == null) {
+                                                    try self.reportLgsBypass("cannot pass lock-guarded struct to unverified call", worker_nav, sctx.cur_dbg);
+                                                } else if (callee_target_opt) |ct| {
+                                                    const callee_z = try resolveTargetToZirFunc(arena, zcu, worker_nav, ct);
+                                                    if (callee_z == null) {
+                                                        try self.reportLgsBypass("cannot pass lock-guarded struct to external unverified function", worker_nav, sctx.cur_dbg);
+                                                    } else {
+                                                        const cz_file = zcu.fileByIndex(callee_z.?.zir_file);
+                                                        const in_s_ns = callee_z.?.scope.* == .zcu_ns and callee_z.?.scope.zcu_ns == linfo.namespace;
+                                                        if (!in_s_ns and !cz_file.isZest() and cz_file.mod != self.checker.main_mod) {
+                                                            try self.reportLgsBypass("cannot pass lock-guarded struct to external unverified function", worker_nav, sctx.cur_dbg);
+                                                        }
+                                                        if (in_s_ns and ct == .nav) {
+                                                            const cname = zcu.intern_pool.getNav(ct.nav).name.toSlice(&zcu.intern_pool);
+                                                            if (linfo.isSpinlockHelperName(cname)) {
+                                                                try self.reportLgsBypass("cannot call internal spinlock lock/unlock method directly outside struct methods", worker_nav, sctx.cur_dbg);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -3392,68 +8114,118 @@ const Checker = struct {
 
                         if (callee_target_opt) |ct| {
                             if (try resolveTargetToZirFunc(arena, zcu, worker_nav, ct)) |callee_target| {
-                                try self.visitFunc(callee_target, depth + 1);
+                                const pass_lgs = if (has_any_param_meta) call_param_lgs else &.{};
+                                const pass_tys = if (has_any_param_meta) call_param_tys else &.{};
+                                try self.visitFunc(callee_target, pass_lgs, pass_tys, depth + 1);
                             }
                         }
                     },
 
-                    // Sub-bodies
-                    .block, .block_inline, .typeof_builtin, .loop => {
+                    // Control flow & Sub-bodies
+                    .@"break", .break_inline => {
+                        const br = zir.extraData(Zir.Inst.Break, data.@"break".payload_index).data;
+                        self.recordBlockExit(sctx, br.block_inst, data.@"break".operand);
+                    },
+                    .block, .block_inline, .loop => {
                         const ex = zir.extraData(Zir.Inst.Block, data.pl_node.payload_index);
                         const sub = zir.bodySlice(ex.end, ex.data.body_len);
-                        const saved_dbg = cur_dbg.*;
-                        try self.scanZirBody(zir, cur_file, worker_nav, scope, sub, inst_global, inst_scope, inst_instance_scope, inst_decl, defers, cur_dbg, depth);
-                        cur_dbg.* = saved_dbg;
+                        try sctx.block_exits.put(arena, inst, .{});
+                        const saved_dbg = sctx.cur_dbg;
+                        try self.scanZirBody(zir, cur_file, worker_nav, scope, sub, sctx, depth);
+                        sctx.cur_dbg = saved_dbg;
+                        try self.applyBlockExitToInst(sctx, inst);
+                    },
+                    .typeof_builtin => {
+                        const ex = zir.extraData(Zir.Inst.Block, data.pl_node.payload_index);
+                        const sub = zir.bodySlice(ex.end, ex.data.body_len);
+                        const saved_dbg = sctx.cur_dbg;
+                        try self.scanZirBody(zir, cur_file, worker_nav, scope, sub, sctx, depth);
+                        sctx.cur_dbg = saved_dbg;
                     },
                     .block_comptime => {
                         const ex = zir.extraData(Zir.Inst.BlockComptime, data.pl_node.payload_index);
                         const sub = zir.bodySlice(ex.end, ex.data.body_len);
-                        const saved_dbg = cur_dbg.*;
-                        try self.scanZirBody(zir, cur_file, worker_nav, scope, sub, inst_global, inst_scope, inst_instance_scope, inst_decl, defers, cur_dbg, depth);
-                        cur_dbg.* = saved_dbg;
+                        try sctx.block_exits.put(arena, inst, .{});
+                        const saved_dbg = sctx.cur_dbg;
+                        try self.scanZirBody(zir, cur_file, worker_nav, scope, sub, sctx, depth);
+                        sctx.cur_dbg = saved_dbg;
+                        try self.applyBlockExitToInst(sctx, inst);
                     },
                     .bool_br_and, .bool_br_or => {
                         const ex = zir.extraData(Zir.Inst.BoolBr, data.pl_node.payload_index);
                         const sub = zir.bodySlice(ex.end, ex.data.body_len);
-                        const saved_dbg = cur_dbg.*;
-                        try self.scanZirBody(zir, cur_file, worker_nav, scope, sub, inst_global, inst_scope, inst_instance_scope, inst_decl, defers, cur_dbg, depth);
-                        cur_dbg.* = saved_dbg;
+                        const saved_dbg = sctx.cur_dbg;
+                        try self.scanZirBody(zir, cur_file, worker_nav, scope, sub, sctx, depth);
+                        sctx.cur_dbg = saved_dbg;
                     },
                     .condbr, .condbr_inline => {
                         const ex = zir.extraData(Zir.Inst.CondBr, data.pl_node.payload_index);
                         const then_b = zir.bodySlice(ex.end, ex.data.then_body_len);
                         const else_b = zir.bodySlice(ex.end + then_b.len, ex.data.else_body_len);
-                        const saved_dbg = cur_dbg.*;
-                        try self.scanZirBody(zir, cur_file, worker_nav, scope, then_b, inst_global, inst_scope, inst_instance_scope, inst_decl, defers, cur_dbg, depth);
-                        cur_dbg.* = saved_dbg;
-                        try self.scanZirBody(zir, cur_file, worker_nav, scope, else_b, inst_global, inst_scope, inst_instance_scope, inst_decl, defers, cur_dbg, depth);
-                        cur_dbg.* = saved_dbg;
+                        const saved_dbg = sctx.cur_dbg;
+                        try self.scanZirBody(zir, cur_file, worker_nav, scope, then_b, sctx, depth);
+                        sctx.cur_dbg = saved_dbg;
+                        try self.scanZirBody(zir, cur_file, worker_nav, scope, else_b, sctx, depth);
+                        sctx.cur_dbg = saved_dbg;
                     },
                     .@"try", .try_ptr => {
                         const ex = zir.extraData(Zir.Inst.Try, data.pl_node.payload_index);
                         const sub = zir.bodySlice(ex.end, ex.data.body_len);
-                        const saved_dbg = cur_dbg.*;
-                        try self.scanZirBody(zir, cur_file, worker_nav, scope, sub, inst_global, inst_scope, inst_instance_scope, inst_decl, defers, cur_dbg, depth);
-                        cur_dbg.* = saved_dbg;
+                        const saved_dbg = sctx.cur_dbg;
+                        try self.scanZirBody(zir, cur_file, worker_nav, scope, sub, sctx, depth);
+                        sctx.cur_dbg = saved_dbg;
+                        if (refGlobal(&sctx.inst_global, ex.data.operand)) |gtarget| {
+                            try sctx.inst_global.put(arena, inst, gtarget);
+                        }
+                        if (ex.data.operand.toIndexAllowNone()) |oi| {
+                            if (sctx.inst_instance_scope.get(oi)) |isc| try sctx.inst_instance_scope.put(arena, inst, isc);
+                            if (sctx.inst_scope.get(oi)) |sc| try sctx.inst_scope.put(arena, inst, sc);
+                            if (sctx.inst_decl.get(oi)) |dt| try sctx.inst_decl.put(arena, inst, dt);
+                            if (check_lgs) {
+                                if (sctx.inst_lgs.get(oi)) |lgs| try sctx.inst_lgs.put(arena, inst, lgs);
+                                if (sctx.inst_resolved_ty.get(oi)) |oty| {
+                                    const unwrapped = unwrapOptAndErr(oty, zcu);
+                                    if (!isPoisonOrNone(unwrapped)) try sctx.inst_resolved_ty.put(arena, inst, unwrapped);
+                                }
+                            }
+                        }
                     },
                     .switch_block, .switch_block_ref, .switch_block_err_union => {
                         const sw = zir.getSwitchBlock(inst);
-                        const saved_dbg = cur_dbg.*;
+                        try sctx.block_exits.put(arena, inst, .{});
+                        if (sw.payload_capture_placeholder.unwrap()) |ph| {
+                            if (refGlobal(&sctx.inst_global, sw.main_operand)) |gtarget| {
+                                try sctx.inst_global.put(arena, ph, gtarget);
+                            }
+                            if (sw.main_operand.toIndexAllowNone()) |mi| {
+                                if (sctx.inst_instance_scope.get(mi)) |isc| try sctx.inst_instance_scope.put(arena, ph, isc);
+                                if (sctx.inst_scope.get(mi)) |sc| try sctx.inst_scope.put(arena, ph, sc);
+                                if (sctx.inst_decl.get(mi)) |dt| try sctx.inst_decl.put(arena, ph, dt);
+                                if (check_lgs) {
+                                    if (sctx.inst_lgs.get(mi)) |lgs| try sctx.inst_lgs.put(arena, ph, lgs);
+                                    if (sctx.inst_resolved_ty.get(mi)) |mty| {
+                                        const unwrapped = unwrapOptAndErr(mty, zcu);
+                                        if (!isPoisonOrNone(unwrapped)) try sctx.inst_resolved_ty.put(arena, ph, unwrapped);
+                                    }
+                                }
+                            }
+                        }
+                        const saved_dbg = sctx.cur_dbg;
                         if (sw.non_err_case) |nec| {
-                            cur_dbg.* = saved_dbg;
-                            try self.scanZirBody(zir, cur_file, worker_nav, scope, nec.body, inst_global, inst_scope, inst_instance_scope, inst_decl, defers, cur_dbg, depth);
+                            sctx.cur_dbg = saved_dbg;
+                            try self.scanZirBody(zir, cur_file, worker_nav, scope, nec.body, sctx, depth);
                         }
                         if (sw.else_case) |ec| {
-                            cur_dbg.* = saved_dbg;
-                            try self.scanZirBody(zir, cur_file, worker_nav, scope, ec.body, inst_global, inst_scope, inst_instance_scope, inst_decl, defers, cur_dbg, depth);
+                            sctx.cur_dbg = saved_dbg;
+                            try self.scanZirBody(zir, cur_file, worker_nav, scope, ec.body, sctx, depth);
                         }
                         var extra_index = sw.end;
                         var case_it = sw.iterateCases();
                         while (case_it.next()) |case| {
                             const prong_body = zir.bodySlice(extra_index, case.prong_info.body_len);
                             extra_index += prong_body.len;
-                            cur_dbg.* = saved_dbg;
-                            try self.scanZirBody(zir, cur_file, worker_nav, scope, prong_body, inst_global, inst_scope, inst_instance_scope, inst_decl, defers, cur_dbg, depth);
+                            sctx.cur_dbg = saved_dbg;
+                            try self.scanZirBody(zir, cur_file, worker_nav, scope, prong_body, sctx, depth);
                             for (case.item_infos) |ii| {
                                 if (ii.bodyLen()) |bl| extra_index += bl;
                             }
@@ -3462,21 +8234,44 @@ const Checker = struct {
                                 if (ri[1].bodyLen()) |bl| extra_index += bl;
                             }
                         }
-                        cur_dbg.* = saved_dbg;
+                        sctx.cur_dbg = saved_dbg;
+                        try self.applyBlockExitToInst(sctx, inst);
                     },
                     .@"defer" => {
                         const d = data.@"defer";
-                        const gop = try defers.getOrPut(arena, d.index);
+                        const gop = try sctx.defers.getOrPut(arena, d.index);
                         if (!gop.found_existing) {
                             const sub = zir.bodySlice(d.index, d.len);
-                            const saved_dbg = cur_dbg.*;
-                            try self.scanZirBody(zir, cur_file, worker_nav, scope, sub, inst_global, inst_scope, inst_instance_scope, inst_decl, defers, cur_dbg, depth);
-                            cur_dbg.* = saved_dbg;
+                            const saved_dbg = sctx.cur_dbg;
+                            try self.scanZirBody(zir, cur_file, worker_nav, scope, sub, sctx, depth);
+                            sctx.cur_dbg = saved_dbg;
                         }
                     },
                     else => {},
                 }
             }
+        }
+
+        fn zirFirstParamIsPointer(zcu: *Zcu, file_idx: Zcu.File.Index, fn_inst: Zir.Inst.Index) bool {
+            const file = zcu.fileByIndex(file_idx);
+            const zir = if (file.zir) |*z| z else return false;
+            const pbody = zir.getParamBody(fn_inst);
+            const tags = zir.instructions.items(.tag);
+            const datas = zir.instructions.items(.data);
+            for (pbody) |pi| {
+                const pt = tags[@backingInt(pi)];
+                if (pt == .param or pt == .param_comptime) {
+                    const ex = zir.extraData(Zir.Inst.Param, datas[@backingInt(pi)].pl_tok.payload_index);
+                    const tb = zir.bodySlice(ex.end, ex.data.type.body_len);
+                    if (tb.len == 0) return false;
+                    const res_ref = ZirMethodVerifier.argBodyResultRef(zir, tb);
+                    const res_inst = res_ref.toIndexAllowNone() orelse return false;
+                    return tags[@backingInt(res_inst)] == .ptr_type;
+                } else if (pt == .param_anytype or pt == .param_anytype_comptime) {
+                    return false;
+                }
+            }
+            return false;
         }
     };
 
@@ -3544,7 +8339,7 @@ const Checker = struct {
             var iter_state = try self.cloneState(&header_state);
             _ = try self.analyzeBody(body, &iter_state, false);
 
-            const repeat_opt = self.loop_repeats.fetchRemove(loop_inst).?.value;
+            const repeat_opt = if (self.loop_repeats.fetchRemove(loop_inst)) |kv| kv.value else null;
             if (repeat_opt) |repeat_state| {
                 if (!(try self.joinStateInto(&header_state, &repeat_state))) break;
             } else {
@@ -3785,7 +8580,7 @@ const Checker = struct {
                     };
                 },
                 .arg => {
-                    if (isTypedPtrOrSlice(data.arg.ty, self.zcu)) {
+                    if (isTypedPtrOrSlice(data.arg.ty, self.zcu) or typeCanContainPtrOrSlice(data.arg.ty, self.zcu, 0)) {
                         try self.setInstPlace(inst, .{
                             .root = .{ .param = data.arg.zir_param_index },
                         });
@@ -4203,6 +8998,13 @@ const Checker = struct {
                             if (idx_opt == null and out_tids.len > 0) out_cond = true;
                         }
 
+                        if (out_places.len == 0 and (isTypedPtrOrSlice(res_ty, self.zcu) or typeCanContainPtrOrSlice(res_ty, self.zcu, 0))) {
+                            const r: SliceRange = if (idx_opt) |iv| .{ .start = iv, .end = iv +| 1 } else .{ .start = null, .end = null };
+                            for (self.getPlaces(lhs)) |bp| {
+                                const single = [1]Place{bp.pushStep(.{ .range = r })};
+                                out_places = try self.mergePlaceLists(out_places, &single);
+                            }
+                        }
                         try self.setInstThreads(inst, out_tids);
                         if (out_cond) try self.inst_thread_conditional.put(self.arena, inst, true);
                         try self.setInstPlaces(inst, out_places);
@@ -4295,6 +9097,12 @@ const Checker = struct {
                                         out_borrows = try self.mergeThreadBorrowLists(out_borrows, elem_borrows.items);
                                     }
                                 }
+                            }
+                        }
+                        if (out_places.len == 0 and (isTypedPtrOrSlice(res_ty, self.zcu) or typeCanContainPtrOrSlice(res_ty, self.zcu, 0))) {
+                            for (self.getPlaces(sf.struct_operand)) |bp| {
+                                const single = [1]Place{bp.pushStep(.{ .field = sf.field_index })};
+                                out_places = try self.mergePlaceLists(out_places, &single);
                             }
                         }
                         try self.setInstThreads(inst, out_tids);
@@ -4643,13 +9451,22 @@ const Checker = struct {
                             var new_borrows: std.ArrayList(ThreadBorrow) = .empty;
                             try self.collectSpawnBorrows(state, args_ref, args_ty, worker_ip, &new_borrows);
 
-                            // 4. zest.race.global_mut in spawned worker & transitive callees (also collect global reads)
+                            // 4. zest.race.global_mut & lock-guarded struct field encapsulation in spawned worker & transitive callees
                             if (worker_ip) |wip| {
                                 var gchecker: ZirGlobalChecker = .{
                                     .checker = self,
                                     .spawn_loc = self.diagLoc(),
                                     .report_errors = self.cur_is_zest and report_errors,
                                 };
+                                for (new_borrows.items) |nb| {
+                                    if (nb.lock_guarded_struct) |lgs_ip| {
+                                        if (self.lock_guarded_cache.get(lgs_ip)) |info_opt| {
+                                            if (info_opt) |info| {
+                                                try gchecker.lock_guarded_structs.put(self.arena, lgs_ip, info);
+                                            }
+                                        }
+                                    }
+                                }
                                 try gchecker.checkWorker(wip);
                                 for (gchecker.read_globals.items) |rg_nav| {
                                     try new_borrows.append(self.arena, .{
@@ -4908,7 +9725,8 @@ const Checker = struct {
                                             var arg_borrows: std.ArrayList(ThreadBorrow) = .empty;
                                             try self.collectBorrowsFromRef(state, arg, air.typeOf(arg, ip), null, &arg_borrows, 0);
                                             for (arg_borrows.items) |ab| {
-                                                try self.checkParentAccessWithSync(state, ab.place, ab.is_sync, ab.is_mut, false, report_errors);
+                                                const target_sync = if (ab.lock_guarded_struct != null) false else ab.is_sync;
+                                                try self.checkParentAccessWithSync(state, ab.place, target_sync, ab.is_mut, false, report_errors);
                                             }
                                         }
                                     }
@@ -5010,12 +9828,23 @@ const Checker = struct {
                                     }
 
                                     if (self.inZestContext() and report_errors) {
+                                        const c_ns = calleeNamespace(self.zcu, call.callee);
+                                        const c_name = calleeMethodName(self.zcu, call.callee);
                                         for (call.args) |arg| {
                                             const arg_ty = air.typeOf(arg, ip);
                                             var arg_borrows: std.ArrayList(ThreadBorrow) = .empty;
                                             try self.collectBorrowsFromRef(state, arg, arg_ty, null, &arg_borrows, 0);
                                             for (arg_borrows.items) |ab| {
-                                                try self.checkParentAccessWithSync(state, ab.place, ab.is_sync, ab.is_mut, false, report_errors);
+                                                const sync_kind: SyncAccessKind = if (ab.lock_guarded_struct) |lgs_ip| blk: {
+                                                    const info_opt = self.lock_guarded_cache.get(lgs_ip) orelse null;
+                                                    if (info_opt) |info| {
+                                                        const in_ns = c_ns != null and c_ns.? == info.namespace;
+                                                        const is_spin_helper = if (c_name) |mn| info.isSpinlockHelperName(mn) else false;
+                                                        if (in_ns and !is_spin_helper) break :blk .verified_lgs_method;
+                                                    }
+                                                    break :blk .none;
+                                                } else if (ab.is_sync) .sync_type else .none;
+                                                try self.checkParentAccessWithSyncKind(state, ab.place, sync_kind, ab.is_mut, false, report_errors);
                                             }
                                         }
                                     }
@@ -5076,15 +9905,15 @@ const Checker = struct {
 
                     _ = try self.analyzeBody(blk.body, state, report_errors);
 
-                    const res_places = self.block_res_places.fetchRemove(inst).?.value;
-                    const res_split = self.block_res_split_pair.fetchRemove(inst).?.value;
-                    const res_nested_sp = self.block_res_nested_split_pairs.fetchRemove(inst).?.value;
-                    const res_threads = self.block_res_threads.fetchRemove(inst).?.value;
-                    const res_thread_cond = self.block_res_thread_conditional.fetchRemove(inst).?.value;
-                    const res_ns = self.block_res_non_send_alloc.fetchRemove(inst).?.value;
-                    const res_agg = self.block_res_agg_elems.fetchRemove(inst).?.value;
-                    const res_borrows = self.block_res_borrows.fetchRemove(inst).?.value;
-                    const join_opt = self.block_joins.fetchRemove(inst).?.value;
+                    const res_places = if (self.block_res_places.fetchRemove(inst)) |kv| kv.value else &.{};
+                    const res_split = if (self.block_res_split_pair.fetchRemove(inst)) |kv| kv.value else null;
+                    const res_nested_sp = if (self.block_res_nested_split_pairs.fetchRemove(inst)) |kv| kv.value else &.{};
+                    const res_threads = if (self.block_res_threads.fetchRemove(inst)) |kv| kv.value else &.{};
+                    const res_thread_cond = if (self.block_res_thread_conditional.fetchRemove(inst)) |kv| kv.value else false;
+                    const res_ns = if (self.block_res_non_send_alloc.fetchRemove(inst)) |kv| kv.value else false;
+                    const res_agg = if (self.block_res_agg_elems.fetchRemove(inst)) |kv| kv.value else &.{};
+                    const res_borrows = if (self.block_res_borrows.fetchRemove(inst)) |kv| kv.value else &.{};
+                    const join_opt = if (self.block_joins.fetchRemove(inst)) |kv| kv.value else null;
                     if (join_opt) |join_state| {
                         state.* = join_state;
                         try self.setInstPlaces(inst, res_places);
@@ -5105,10 +9934,23 @@ const Checker = struct {
                     const saved_dbg = self.cur_dbg;
                     const saved_is_zest = self.cur_is_zest;
                     const saved_zest_loc = self.zest_call_loc;
+                    const saved_lgs_inline_ns = self.cur_lgs_inline_ns;
                     const inline_nav = self.zcu.funcInfo(dbg_blk.func).owner_nav;
                     const inline_is_zest = self.zcu.fileByIndex(self.zcu.navFileScopeIndex(inline_nav)).isZest();
                     if (saved_is_zest and !inline_is_zest) {
                         self.zest_call_loc = self.currentLoc();
+                    }
+                    if (funcNamespace(self.zcu, dbg_blk.func)) |inline_ns| {
+                        const inline_name = ip.getNav(inline_nav).name.toSlice(ip);
+                        var it = self.lock_guarded_cache.valueIterator();
+                        while (it.next()) |info_opt_ptr| {
+                            if (info_opt_ptr.*) |info| {
+                                if (inline_ns == info.namespace and !info.isSpinlockHelperName(inline_name)) {
+                                    self.cur_lgs_inline_ns = info.namespace;
+                                    break;
+                                }
+                            }
+                        }
                     }
                     self.cur_nav = inline_nav;
                     self.cur_dbg = null;
@@ -5118,6 +9960,7 @@ const Checker = struct {
                         self.cur_dbg = saved_dbg;
                         self.cur_is_zest = saved_is_zest;
                         self.zest_call_loc = saved_zest_loc;
+                        self.cur_lgs_inline_ns = saved_lgs_inline_ns;
                     }
 
                     try self.block_joins.put(self.arena, inst, null);
@@ -5132,15 +9975,15 @@ const Checker = struct {
 
                     const exit = try self.analyzeBody(dbg_blk.body, state, report_errors);
 
-                    const res_places = self.block_res_places.fetchRemove(inst).?.value;
-                    const res_split = self.block_res_split_pair.fetchRemove(inst).?.value;
-                    const res_nested_sp = self.block_res_nested_split_pairs.fetchRemove(inst).?.value;
-                    const res_threads = self.block_res_threads.fetchRemove(inst).?.value;
-                    const res_thread_cond = self.block_res_thread_conditional.fetchRemove(inst).?.value;
-                    const res_ns = self.block_res_non_send_alloc.fetchRemove(inst).?.value;
-                    const res_agg = self.block_res_agg_elems.fetchRemove(inst).?.value;
-                    const res_borrows = self.block_res_borrows.fetchRemove(inst).?.value;
-                    const join_opt = self.block_joins.fetchRemove(inst).?.value;
+                    const res_places = if (self.block_res_places.fetchRemove(inst)) |kv| kv.value else &.{};
+                    const res_split = if (self.block_res_split_pair.fetchRemove(inst)) |kv| kv.value else null;
+                    const res_nested_sp = if (self.block_res_nested_split_pairs.fetchRemove(inst)) |kv| kv.value else &.{};
+                    const res_threads = if (self.block_res_threads.fetchRemove(inst)) |kv| kv.value else &.{};
+                    const res_thread_cond = if (self.block_res_thread_conditional.fetchRemove(inst)) |kv| kv.value else false;
+                    const res_ns = if (self.block_res_non_send_alloc.fetchRemove(inst)) |kv| kv.value else false;
+                    const res_agg = if (self.block_res_agg_elems.fetchRemove(inst)) |kv| kv.value else &.{};
+                    const res_borrows = if (self.block_res_borrows.fetchRemove(inst)) |kv| kv.value else &.{};
+                    const join_opt = if (self.block_joins.fetchRemove(inst)) |kv| kv.value else null;
                     if (join_opt) |join_state| {
                         state.* = join_state;
                         try self.setInstPlaces(inst, res_places);
@@ -5255,7 +10098,7 @@ const Checker = struct {
                             var else_state = try self.cloneState(&header_state);
                             _ = try self.analyzeBody(else_body, &else_state, false);
                         }
-                        const repeat_opt = self.loop_repeats.fetchRemove(inst).?.value;
+                        const repeat_opt = if (self.loop_repeats.fetchRemove(inst)) |kv| kv.value else null;
                         if (repeat_opt) |repeat_state| {
                             if (!(try self.joinStateInto(&header_state, &repeat_state))) break;
                         } else break;

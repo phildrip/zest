@@ -1,0 +1,32 @@
+// EXPECT-ERROR: zest.race.shared_mut
+// PASS: 4
+// REF: zest-168/neon-1.1
+// DESC: inline for unlocking a mutex inside a method must still fail shared_mut when field is mutated afterwards.
+
+const std = @import("std");
+
+const Counter = struct {
+    m: std.atomic.Mutex = .unlocked,
+    count: u64 = 0,
+
+    fn bad(self: *Counter) void {
+        while (!self.m.tryLock()) {}
+        inline for (0..1) |_| {
+            self.m.unlock();
+        }
+        self.count += 1;
+    }
+};
+
+fn worker(c: *Counter) void {
+    c.bad();
+}
+
+pub fn main() !void {
+    var c = Counter{};
+    var t1 = try std.Thread.spawn(.{}, worker, .{&c});
+    errdefer t1.join();
+    var t2 = try std.Thread.spawn(.{}, worker, .{&c});
+    t1.join();
+    t2.join();
+}

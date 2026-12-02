@@ -1,0 +1,28 @@
+// EXPECT-ERROR: zest.race.shared_mut
+// PASS: 4
+// REF: zest-168
+// DESC: Parent directly reading or writing a field of a lock-guarded struct while spawned worker is active must fail shared_mut.
+
+const std = @import("std");
+
+const GoodCounter = struct {
+    m: std.atomic.Mutex = .unlocked,
+    count: u64 = 0,
+
+    fn inc(self: *GoodCounter) void {
+        while (!self.m.tryLock()) {}
+        defer self.m.unlock();
+        self.count += 1;
+    }
+};
+
+fn worker(c: *GoodCounter) void {
+    c.inc();
+}
+
+pub fn main() !void {
+    var c = GoodCounter{};
+    var t1 = try std.Thread.spawn(.{}, worker, .{&c});
+    c.count = 99;
+    t1.join();
+}
