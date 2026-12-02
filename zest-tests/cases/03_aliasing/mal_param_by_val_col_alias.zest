@@ -1,0 +1,25 @@
+// EXPECT-ERROR: zest.alias.slice_overlap
+// PASS: 2
+// REF: zest-aik/neon-7
+// DESC: Value-copying a by-value MultiArrayList parameter must alias items(.col).
+
+const std = @import("std");
+
+const Node = struct { x: u32, y: u32 };
+
+fn bad(nodes: std.MultiArrayList(Node)) void {
+    const copy = nodes;
+    const x1 = nodes.items(.x);
+    const x2 = copy.items(.x);
+    x1[0] = 10;
+    x2[0] = 20;
+    std.mem.doNotOptimizeAway(x1[0] + x2[0]);
+}
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var nodes: std.MultiArrayList(Node) = .empty;
+    defer nodes.deinit(alloc);
+    nodes.append(alloc, .{ .x = 1, .y = 2 }) catch return;
+    bad(nodes);
+}

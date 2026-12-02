@@ -1,0 +1,20 @@
+// EXPECT-ERROR: zest.alias.mut_mut
+// PASS: 2
+// REF: zest-aik/2
+// DESC: Deinitializing a MultiArrayList while a slice from its value copy is live must fail.
+
+const std = @import("std");
+
+const Node = struct { x: u32, y: u32 };
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var nodes: std.MultiArrayList(Node) = .empty;
+    nodes.append(alloc, .{ .x = 1, .y = 2 }) catch return;
+
+    const copy = nodes;
+    const xs = copy.items(.x);
+    nodes.deinit(alloc);
+    xs[0] = 1;
+    std.mem.doNotOptimizeAway(xs[0]);
+}

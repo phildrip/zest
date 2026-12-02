@@ -1,0 +1,20 @@
+// EXPECT-OK
+// PASS: 0
+// REF: zest-aik/1
+// DESC: Disjoint MultiArrayList.items(.col) slices on an initCapacity-initialized container must be safe.
+
+const std = @import("std");
+
+const Node = struct { x: u32, y: u32 };
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var nodes = std.MultiArrayList(Node).initCapacity(alloc, 4) catch return;
+    defer nodes.deinit(alloc);
+    nodes.appendAssumeCapacity(.{ .x = 1, .y = 2 });
+    const xs = nodes.items(.x);
+    const ys = nodes.items(.y);
+    xs[0] = 10;
+    ys[0] = 20;
+    std.mem.doNotOptimizeAway(xs[0] + ys[0]);
+}

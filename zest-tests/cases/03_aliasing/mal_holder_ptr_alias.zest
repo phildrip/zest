@@ -1,0 +1,25 @@
+// EXPECT-ERROR: zest.alias.mut_mut
+// PASS: 2
+// REF: zest-aik/neon-5
+// DESC: Passing a pointer to a Holder wrapping an aliased MultiArrayList alongside the source MultiArrayList must conflict.
+
+const std = @import("std");
+
+const Node = struct { x: u32, y: u32 };
+const Holder = struct { nodes: std.MultiArrayList(Node) };
+
+fn mutateBoth(h: *Holder, nodes: *std.MultiArrayList(Node)) void {
+    h.nodes.items(.x)[0] = 1;
+    nodes.items(.x)[0] = 2;
+}
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var nodes: std.MultiArrayList(Node) = .empty;
+    defer nodes.deinit(alloc);
+    nodes.append(alloc, .{ .x = 1, .y = 2 }) catch return;
+
+    var h = Holder{ .nodes = nodes };
+    mutateBoth(&h, &nodes);
+    std.mem.doNotOptimizeAway(nodes.items(.x)[0]);
+}

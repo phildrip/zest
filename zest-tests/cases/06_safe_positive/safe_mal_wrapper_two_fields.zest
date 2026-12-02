@@ -1,0 +1,30 @@
+// EXPECT-OK
+// PASS: 0
+// REF: zest-aik/neon-3b
+// DESC: Distinct MultiArrayList fields in a helper-returned wrapper struct must not alias each other.
+
+const std = @import("std");
+
+const Node = struct { x: u32, y: u32 };
+const Pair = struct { a: std.MultiArrayList(Node), b: std.MultiArrayList(Node) };
+
+fn initPair(alloc: std.mem.Allocator) !Pair {
+    return .{
+        .a = try std.MultiArrayList(Node).initCapacity(alloc, 4),
+        .b = try std.MultiArrayList(Node).initCapacity(alloc, 4),
+    };
+}
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var r = initPair(alloc) catch return;
+    defer r.a.deinit(alloc);
+    defer r.b.deinit(alloc);
+    r.a.appendAssumeCapacity(.{ .x = 1, .y = 2 });
+    r.b.appendAssumeCapacity(.{ .x = 3, .y = 4 });
+    const xa = r.a.items(.x);
+    const xb = r.b.items(.x);
+    xa[0] = 10;
+    xb[0] = 20;
+    std.mem.doNotOptimizeAway(xa[0] + xb[0]);
+}

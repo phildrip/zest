@@ -1,0 +1,23 @@
+// EXPECT-ERROR: zest.alias.mut_mut
+// PASS: 2
+// REF: zest-aik/neon-3
+// DESC: Deinitializing a MultiArrayList inside a helper-returned wrapper struct while items(.col) is live must fail.
+
+const std = @import("std");
+
+const Node = struct { x: u32, y: u32 };
+const Res = struct { list: std.MultiArrayList(Node) };
+
+fn initRes(alloc: std.mem.Allocator) !Res {
+    return .{ .list = try std.MultiArrayList(Node).initCapacity(alloc, 4) };
+}
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var r = initRes(alloc) catch return;
+    r.list.appendAssumeCapacity(.{ .x = 1, .y = 2 });
+    const xs = r.list.items(.x);
+    r.list.deinit(alloc);
+    xs[0] = 99;
+    std.mem.doNotOptimizeAway(xs[0]);
+}

@@ -1,0 +1,19 @@
+// EXPECT-ERROR: zest.alias.mut_mut
+// PASS: 2
+// REF: zest-aik/neon-2
+// DESC: Copying a const initCapacity MultiArrayList into var copy and deiniting copy while nodes.items(.col) is live must fail.
+
+const std = @import("std");
+
+const Node = struct { x: u32, y: u32 };
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    const nodes = std.MultiArrayList(Node).initCapacity(alloc, 4) catch return;
+    var copy = nodes;
+    copy.appendAssumeCapacity(.{ .x = 1, .y = 2 });
+    const xs = nodes.items(.x);
+    copy.deinit(alloc);
+    xs[0] = 99;
+    std.mem.doNotOptimizeAway(xs[0]);
+}

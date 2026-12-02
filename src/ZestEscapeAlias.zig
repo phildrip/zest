@@ -139,6 +139,7 @@ const Borrow = struct {
     stored_field_len: u8 = 0,
     is_opaque_composite: bool = false,
     is_two_phase: bool = false,
+    is_mal_alias: bool = false,
     spill_origin_inst: ?Air.Inst.Index = null,
 };
 
@@ -2577,7 +2578,8 @@ const Checker = struct {
     fn borrowSameKey(a: Borrow, b: Borrow) bool {
         if (a.def_inst != b.def_inst or a.is_mut != b.is_mut or a.is_slice != b.is_slice or
             a.scope_inst != b.scope_inst or a.is_opaque_composite != b.is_opaque_composite or
-            a.is_two_phase != b.is_two_phase or a.spill_origin_inst != b.spill_origin_inst) return false;
+            a.is_two_phase != b.is_two_phase or a.is_mal_alias != b.is_mal_alias or
+            a.spill_origin_inst != b.spill_origin_inst) return false;
         if (!fieldPathEql(a.stored_field_path, a.stored_field_len, b.stored_field_path, b.stored_field_len)) return false;
         return placeEql(a.place, b.place);
     }
@@ -2744,6 +2746,223 @@ const Checker = struct {
 
     fn isUnadornedOwnedCallBuf(p: Place) bool {
         return p.root == .call_buf and p.field_len == 0 and p.slice_range == null and !p.range_unanchored and p.outer_len == 0 and p.split_len == 0;
+    }
+
+    fn stripUnadornedCallBufs(self: *const Checker, ps: []const Place) Allocator.Error![]const Place {
+        var has_call_buf = false;
+        for (ps) |p| {
+            if (isUnadornedOwnedCallBuf(p)) {
+                has_call_buf = true;
+                break;
+            }
+        }
+        if (!has_call_buf) return ps;
+        var out: std.ArrayList(Place) = .empty;
+        for (ps) |p| {
+            if (!isUnadornedOwnedCallBuf(p)) {
+                try out.append(self.arena, p);
+            }
+        }
+        return out.items;
+    }
+
+    fn appendMalAliasBorrows(
+        self: *Checker,
+        state: *AnalysisState,
+        aidx: u32,
+        parent_inst: ?Air.Inst.Index,
+        field_path: [8]u32,
+        field_len: u8,
+        places: []const Place,
+    ) Allocator.Error!void {
+        if (places.len == 0) return;
+        var new_sb: std.ArrayList(Borrow) = .empty;
+        for (places) |p| {
+            try new_sb.append(self.arena, .{
+                .def_inst = null,
+                .parent_inst = parent_inst,
+                .place = p,
+                .is_mut = true,
+                .is_slice = false,
+                .scope_inst = null,
+                .has_been_used = true,
+                .loc = self.currentLoc(),
+                .stored_field_path = field_path,
+                .stored_field_len = field_len,
+                .is_opaque_composite = true,
+                .is_mal_alias = true,
+            });
+        }
+        state.allocs[aidx].stored_borrows = try self.mergeBorrowLists(
+            state.allocs[aidx].stored_borrows,
+            new_sb.items,
+        );
+    }
+
+    fn typeContainsMultiArrayList(ty: Type, zcu: *Zcu) bool {
+        return typeContainsMultiArrayListDepth(ty, zcu, 0);
+    }
+
+    fn typeContainsMultiArrayListDepth(ty: Type, zcu: *Zcu, depth: u8) bool {
+        if (depth >= 16 or isPoisonOrNone(ty)) return false;
+        const u = unwrapOptAndErr(ty, zcu);
+        if (isPoisonOrNone(u)) return false;
+        if (isMultiArrayListStruct(u, zcu)) return true;
+        return switch (u.zigTypeTag(zcu)) {
+            .array => typeContainsMultiArrayListDepth(u.childType(zcu), zcu, depth + 1),
+            .@"struct" => {
+                if (u.isTuple(zcu)) {
+                    const ip = &zcu.intern_pool;
+                    const tuple = ip.indexToKey(u.toIntern()).tuple_type;
+                    for (tuple.types.get(ip)) |fty_ip| {
+                        if (typeContainsMultiArrayListDepth(.fromInterned(fty_ip), zcu, depth + 1)) return true;
+                    }
+                    return false;
+                }
+                const n = u.structFieldCount(zcu);
+                for (0..n) |i| {
+                    if (typeContainsMultiArrayListDepth(u.fieldType(i, zcu), zcu, depth + 1)) return true;
+                }
+                return false;
+            },
+            else => false,
+        };
+    }
+
+    fn appendFieldIndexToPlace(raw_p: Place, field_idx: u32) Place {
+        var p = if (raw_p.slice_range != null or raw_p.range_unanchored)
+            raw_p.promoteSliceRange()
+        else
+            raw_p;
+        if (p.field_len < p.field_path.len) {
+            p.field_path[p.field_len] = field_idx;
+            p.field_len += 1;
+        } else {
+            p.field_truncated = true;
+        }
+        return p;
+    }
+
+    fn appendRangeToPlace(raw_p: Place, range: SliceRange) Place {
+        var p = raw_p;
+        if (p.slice_range != null or p.range_unanchored) {
+            p = p.promoteSliceRange();
+        }
+        p.slice_range = range;
+        p.last_range_is_elem_subarray = true;
+        return p;
+    }
+
+    fn collectMultiArrayListAliasBorrows(
+        self: *const Checker,
+        ty: Type,
+        cur_place: Place,
+        sb_path: [8]u32,
+        sb_len: u8,
+        parent_inst: ?Air.Inst.Index,
+        out: *std.ArrayList(Borrow),
+        depth: u8,
+    ) Allocator.Error!void {
+        if (depth >= 8 or isPoisonOrNone(ty)) return;
+        const u = unwrapOptAndErr(ty, self.zcu);
+        if (isPoisonOrNone(u)) return;
+        if (isMultiArrayListStruct(u, self.zcu)) {
+            try out.append(self.arena, .{
+                .def_inst = null,
+                .parent_inst = parent_inst,
+                .place = cur_place,
+                .is_mut = true,
+                .is_slice = false,
+                .scope_inst = null,
+                .has_been_used = true,
+                .loc = self.currentLoc(),
+                .stored_field_path = sb_path,
+                .stored_field_len = sb_len,
+                .is_opaque_composite = true,
+                .is_mal_alias = true,
+            });
+            return;
+        }
+        if (sb_len >= sb_path.len) return;
+        switch (u.zigTypeTag(self.zcu)) {
+            .array => {
+                const len = u.arrayLen(self.zcu);
+                const child = u.childType(self.zcu);
+                if (!typeContainsMultiArrayListDepth(child, self.zcu, depth + 1)) return;
+                if (len <= 8) {
+                    for (0..@intCast(len)) |idx| {
+                        var next_path = sb_path;
+                        next_path[sb_len] = @intCast(idx);
+                        const next_place = appendRangeToPlace(cur_place, .{ .start = @intCast(idx), .end = @intCast(idx + 1) });
+                        try self.collectMultiArrayListAliasBorrows(child, next_place, next_path, sb_len + 1, parent_inst, out, depth + 1);
+                    }
+                } else {
+                    const next_place = appendRangeToPlace(cur_place, .{ .start = null, .end = null });
+                    try out.append(self.arena, .{
+                        .def_inst = null,
+                        .parent_inst = parent_inst,
+                        .place = next_place,
+                        .is_mut = true,
+                        .is_slice = false,
+                        .scope_inst = null,
+                        .has_been_used = true,
+                        .loc = self.currentLoc(),
+                        .stored_field_path = sb_path,
+                        .stored_field_len = sb_len,
+                        .is_opaque_composite = true,
+                        .is_mal_alias = true,
+                    });
+                }
+            },
+            .@"struct" => {
+                if (u.isTuple(self.zcu)) {
+                    const ip = &self.zcu.intern_pool;
+                    const tuple = ip.indexToKey(u.toIntern()).tuple_type;
+                    for (tuple.types.get(ip), 0..) |fty_ip, fi| {
+                        const fty: Type = .fromInterned(fty_ip);
+                        if (!typeContainsMultiArrayListDepth(fty, self.zcu, depth + 1)) continue;
+                        var next_path = sb_path;
+                        next_path[sb_len] = @intCast(fi);
+                        const next_place = appendFieldIndexToPlace(cur_place, @intCast(fi));
+                        try self.collectMultiArrayListAliasBorrows(fty, next_place, next_path, sb_len + 1, parent_inst, out, depth + 1);
+                    }
+                    return;
+                }
+                const n = u.structFieldCount(self.zcu);
+                for (0..n) |fi| {
+                    const fty = u.fieldType(fi, self.zcu);
+                    if (!typeContainsMultiArrayListDepth(fty, self.zcu, depth + 1)) continue;
+                    var next_path = sb_path;
+                    next_path[sb_len] = @intCast(fi);
+                    const next_place = appendFieldIndexToPlace(cur_place, @intCast(fi));
+                    try self.collectMultiArrayListAliasBorrows(fty, next_place, next_path, sb_len + 1, parent_inst, out, depth + 1);
+                }
+            },
+            else => {},
+        }
+    }
+
+    fn propagateAllocatorArgEscape(self: *Checker, inst: Air.Inst.Index, args: []const Air.Inst.Ref) Allocator.Error!void {
+        const ip = &self.zcu.intern_pool;
+        var mem_alloc_arg_count: usize = 0;
+        var arena_src: ?EscapeSource = null;
+        for (args) |arg| {
+            const arg_ty = unwrapOptAndErr(self.air.typeOf(arg, ip), self.zcu);
+            if (isMemAllocatorType(arg_ty, self.zcu)) {
+                mem_alloc_arg_count += 1;
+                for (self.getEscape(arg)) |es| {
+                    if (es.kind == .arena_allocator) {
+                        arena_src = .{ .alloc_idx = es.alloc_idx, .kind = .arena_alloc };
+                        break;
+                    }
+                }
+            }
+        }
+        if (arena_src != null and mem_alloc_arg_count == 1) {
+            const provs = try self.arena.alloc(EscapeSource, 1);
+            provs[0] = arena_src.?;
+            try self.setEscape(inst, provs);
+        }
     }
 
     fn getSplitPair(self: *const Checker, ref: Air.Inst.Ref) ?SplitPair {
@@ -3430,7 +3649,7 @@ const Checker = struct {
     ) bool {
         var saw_ro = false;
         for (stored_borrows) |sb| {
-            if (!sb.is_opaque_composite) continue;
+            if (!sb.is_opaque_composite or sb.is_mal_alias) continue;
             if (pp_opt) |pp| {
                 const m = self.matchStoredPathAtPlace(aidx, sb.stored_field_path, sb.stored_field_len, pp, true, false);
                 if (!m.matched) continue;
@@ -3729,6 +3948,14 @@ const Checker = struct {
         return .none;
     }
 
+    fn isMultiArrayListStruct(ty: Type, zcu: *Zcu) bool {
+        const u = unwrapOptAndErr(ty, zcu);
+        if (isPoisonOrNone(u) or !isStdZestStructType(u, zcu, "multi_array_list.MultiArrayList(")) return false;
+        const ip = &zcu.intern_pool;
+        const fqn = ip.loadStructType(u.toIntern()).fqn.toSlice(ip);
+        return std.mem.endsWith(u8, fqn, ")");
+    }
+
     fn isMultiArrayListSliceStruct(ty: Type, zcu: *Zcu) bool {
         if (isPoisonOrNone(ty) or !isStdZestStructType(ty, zcu, "multi_array_list.MultiArrayList(")) return false;
         const ip = &zcu.intern_pool;
@@ -3748,7 +3975,7 @@ const Checker = struct {
         return isMultiArrayListSliceStruct(unwrapOptAndErr(ret_ty, self.zcu), self.zcu);
     }
 
-    const MultiArrayListValCallKind = enum { none, mut, read };
+    const MultiArrayListValCallKind = enum { none, mut, read, clone };
 
     fn classifyMultiArrayListValCall(self: *const Checker, callee: Air.Inst.Ref, args: []const Air.Inst.Ref) MultiArrayListValCallKind {
         if (args.len < 1) return .none;
@@ -3776,6 +4003,7 @@ const Checker = struct {
             return .mut;
         }
         if (std.mem.eql(u8, name, "get")) return .read;
+        if (std.mem.eql(u8, name, "clone")) return .clone;
         return .none;
     }
 
@@ -4547,6 +4775,14 @@ const Checker = struct {
         return false;
     }
 
+    fn placeHasSoaColumn(p: Place) bool {
+        const soa_col_base: u32 = 0x8000_0000;
+        for (p.field_path[0..p.field_len]) |f| {
+            if (f >= soa_col_base) return true;
+        }
+        return false;
+    }
+
     fn checkBorrowConflictEx(
         self: *const Checker,
         state: *const AnalysisState,
@@ -4597,6 +4833,7 @@ const Checker = struct {
                         is_call_arg,
                         is_two_phase_reserve,
                         new_effective_mut,
+                        !placeHasSoaColumn(b.place),
                         overwrite_target,
                         null,
                         0,
@@ -4628,6 +4865,7 @@ const Checker = struct {
                 is_call_arg,
                 is_two_phase_reserve,
                 new_effective_mut,
+                false,
                 overwrite_target,
                 rec_skip_dest,
                 0,
@@ -4701,6 +4939,7 @@ const Checker = struct {
         is_call_arg: bool,
         is_two_phase_reserve: bool,
         new_effective_mut: bool,
+        include_mal_aliases: bool,
         overwrite_target: ?OverwriteTarget,
         skip_copy_dest_ref: ?Air.Inst.Ref,
         depth: u8,
@@ -4711,6 +4950,7 @@ const Checker = struct {
 
         for (state.allocs[target_aidx].stored_borrows) |sb| {
             if (depth == 0) {
+                if (!include_mal_aliases and sb.is_mal_alias) continue;
                 if (overwrite_target) |ot| {
                     if (ot.matchesStoredBorrow(target_aidx, sb)) continue;
                 }
@@ -4749,6 +4989,7 @@ const Checker = struct {
                         is_call_arg,
                         is_two_phase_reserve,
                         new_effective_mut,
+                        true,
                         null,
                         null,
                         depth + 1,
@@ -4767,6 +5008,7 @@ const Checker = struct {
         filter_place: ?Place,
         outer_force_readonly: bool,
         read_place: Place,
+        include_mal_aliases: bool,
         overwrite_target: ?OverwriteTarget,
         depth: u8,
         visited: *std.ArrayList(VisitedAlloc),
@@ -4776,6 +5018,7 @@ const Checker = struct {
 
         for (state.allocs[target_aidx].stored_borrows) |sb| {
             if (depth == 0) {
+                if (!include_mal_aliases and sb.is_mal_alias) continue;
                 if (overwrite_target) |ot| {
                     if (ot.matchesStoredBorrow(target_aidx, sb)) continue;
                 }
@@ -4808,6 +5051,7 @@ const Checker = struct {
                         sb.place,
                         outer_force_readonly or sb_force_readonly,
                         read_place,
+                        true,
                         null,
                         depth + 1,
                         visited,
@@ -4885,6 +5129,7 @@ const Checker = struct {
                         b.place,
                         self.borrowForcesReadonly(b.*),
                         read_place,
+                        !placeHasSoaColumn(b.place),
                         overwrite_target,
                         0,
                         &visited,
@@ -4907,6 +5152,7 @@ const Checker = struct {
                 null,
                 false,
                 read_place,
+                false,
                 overwrite_target,
                 0,
                 &visited,
@@ -4944,7 +5190,7 @@ const Checker = struct {
 
         const direct_places = self.getPlaces(ref);
         for (state.allocs[start_aidx].stored_borrows) |sb| {
-            if (isUnadornedOwnedCallBuf(sb.place)) continue;
+            if (isUnadornedOwnedCallBuf(sb.place) and !sb.is_mal_alias) continue;
             if (filter_place) |fp| {
                 if (!self.matchStoredPathAtPlace(start_aidx, sb.stored_field_path, sb.stored_field_len, fp, sb.is_opaque_composite, true).matched) {
                     continue;
@@ -5033,7 +5279,7 @@ const Checker = struct {
             const is_ptr_to_val = !ptr_is_slice and unwrapped_ty.zigTypeTag(self.zcu) == .pointer;
             const elem_ty = unwrapOptAndErr(unwrapped_ty.childType(self.zcu), self.zcu);
             const is_mal_slice_ptr = is_ptr_to_val and unwrapped_ty.ptrSize(self.zcu) == .one and
-                isMultiArrayListSliceStruct(elem_ty, self.zcu);
+                (isMultiArrayListSliceStruct(elem_ty, self.zcu) or isMultiArrayListStruct(elem_ty, self.zcu));
             const force_readonly = !ptr_is_mut and !typeCanContainMutablePtrOrSlice(elem_ty, self.zcu);
             var visited: std.ArrayList(VisitedAlloc) = .empty;
             if (is_ptr_to_val) {
@@ -5362,6 +5608,15 @@ const Checker = struct {
                 state.allocs[dst_aidx].stored_borrows = try self.mergeBorrowLists(state.allocs[dst_aidx].stored_borrows, src_state.stored_borrows);
                 state.allocs[dst_aidx].out_slice_paths = try self.mergeOutSlicePaths(state.allocs[dst_aidx].out_slice_paths, src_state.out_slice_paths);
             }
+            if (self.allocChildType(src_aidx)) |src_ty| {
+                if (typeContainsMultiArrayList(src_ty, self.zcu)) {
+                    var mal_sb: std.ArrayList(Borrow) = .empty;
+                    try self.collectMultiArrayListAliasBorrows(src_ty, sp, .{ 0, 0, 0, 0, 0, 0, 0, 0 }, 0, null, &mal_sb, 0);
+                    if (mal_sb.items.len > 0) {
+                        state.allocs[dst_aidx].stored_borrows = try self.mergeBorrowLists(state.allocs[dst_aidx].stored_borrows, mal_sb.items);
+                    }
+                }
+            }
             return;
         }
 
@@ -5413,6 +5668,11 @@ const Checker = struct {
                         .stored_field_len = dst_built.len,
                         .is_opaque_composite = true,
                     });
+                }
+            }
+            if (src_built_opt.?.slot_ty) |st| {
+                if (typeContainsMultiArrayList(st, self.zcu)) {
+                    try self.collectMultiArrayListAliasBorrows(st, sp, dst_built.path, dst_built.len, null, &remapped_sb, 0);
                 }
             }
             if (remapped_sb.items.len > 0) {
@@ -5677,29 +5937,38 @@ const Checker = struct {
 
         if (!allow_top_ptr_store and clamped_len == 0 and isTypedPtrOrSlice(ref_ty, self.zcu)) return;
 
+        const ref_is_mal = isMultiArrayListStruct(ref_ty, self.zcu);
         var caps: std.ArrayList(CallArgPlace) = .empty;
         try self.collectCallArgPlaces(state, ref, ref_ty, &caps, 0, 0);
         if (caps.items.len > 0) {
-            var new_sb: std.ArrayList(Borrow) = .empty;
-            for (caps.items) |cap| {
-                try new_sb.append(self.arena, .{
-                    .def_inst = null,
-                    .parent_inst = cap.ref.toIndex() orelse ref.toIndex(),
-                    .place = cap.place,
-                    .is_mut = cap.is_mut,
-                    .is_slice = cap.is_slice,
-                    .scope_inst = null,
-                    .has_been_used = true,
-                    .loc = self.currentLoc(),
-                    .stored_field_path = prefix_path,
-                    .stored_field_len = clamped_len,
-                    .is_opaque_composite = true,
-                });
+            if (ref_is_mal) {
+                var ps: std.ArrayList(Place) = .empty;
+                for (caps.items) |cap| {
+                    try ps.append(self.arena, cap.place);
+                }
+                try self.appendMalAliasBorrows(state, aidx, ref.toIndex(), prefix_path, clamped_len, ps.items);
+            } else {
+                var new_sb: std.ArrayList(Borrow) = .empty;
+                for (caps.items) |cap| {
+                    try new_sb.append(self.arena, .{
+                        .def_inst = null,
+                        .parent_inst = cap.ref.toIndex() orelse ref.toIndex(),
+                        .place = cap.place,
+                        .is_mut = cap.is_mut,
+                        .is_slice = cap.is_slice,
+                        .scope_inst = null,
+                        .has_been_used = true,
+                        .loc = self.currentLoc(),
+                        .stored_field_path = prefix_path,
+                        .stored_field_len = clamped_len,
+                        .is_opaque_composite = true,
+                    });
+                }
+                state.allocs[aidx].stored_borrows = try self.mergeBorrowLists(
+                    state.allocs[aidx].stored_borrows,
+                    new_sb.items,
+                );
             }
-            state.allocs[aidx].stored_borrows = try self.mergeBorrowLists(
-                state.allocs[aidx].stored_borrows,
-                new_sb.items,
-            );
         }
     }
 
@@ -5762,29 +6031,34 @@ const Checker = struct {
             }
         }
 
+        const elem_is_mal = isMultiArrayListStruct(elem_ty, self.zcu);
         const ofp = self.getOpaqueFieldPlaces(ref);
         if (ofp.len > 0) {
-            const has_mut = typeCanContainMutablePtrOrSlice(elem_ty, self.zcu);
-            var new_sb: std.ArrayList(Borrow) = .empty;
-            for (ofp) |op| {
-                try new_sb.append(self.arena, .{
-                    .def_inst = null,
-                    .parent_inst = ref.toIndex(),
-                    .place = op,
-                    .is_mut = has_mut,
-                    .is_slice = true,
-                    .scope_inst = null,
-                    .has_been_used = true,
-                    .loc = self.currentLoc(),
-                    .stored_field_path = base_path,
-                    .stored_field_len = base_len,
-                    .is_opaque_composite = true,
-                });
+            if (elem_is_mal) {
+                try self.appendMalAliasBorrows(state, aidx, ref.toIndex(), base_path, base_len, ofp);
+            } else {
+                const has_mut = typeCanContainMutablePtrOrSlice(elem_ty, self.zcu);
+                var new_sb: std.ArrayList(Borrow) = .empty;
+                for (ofp) |op| {
+                    try new_sb.append(self.arena, .{
+                        .def_inst = null,
+                        .parent_inst = ref.toIndex(),
+                        .place = op,
+                        .is_mut = has_mut,
+                        .is_slice = true,
+                        .scope_inst = null,
+                        .has_been_used = true,
+                        .loc = self.currentLoc(),
+                        .stored_field_path = base_path,
+                        .stored_field_len = base_len,
+                        .is_opaque_composite = true,
+                    });
+                }
+                state.allocs[aidx].stored_borrows = try self.mergeBorrowLists(
+                    state.allocs[aidx].stored_borrows,
+                    new_sb.items,
+                );
             }
-            state.allocs[aidx].stored_borrows = try self.mergeBorrowLists(
-                state.allocs[aidx].stored_borrows,
-                new_sb.items,
-            );
         }
 
         const nsps = self.getNestedSplitPairs(ref);
@@ -5989,28 +6263,32 @@ const Checker = struct {
 
         const ofp = self.getOpaqueFieldPlaces(ref);
         if (ofp.len > 0) {
-            const is_readonly_mal = if (ref.toIndex()) |ri| self.readonly_mal_insts.contains(ri) else false;
-            const has_mut = !is_readonly_mal and typeCanContainMutablePtrOrSlice(ref_ty, self.zcu);
-            var new_sb: std.ArrayList(Borrow) = .empty;
-            for (ofp) |op| {
-                try new_sb.append(self.arena, .{
-                    .def_inst = null,
-                    .parent_inst = ref.toIndex(),
-                    .place = op,
-                    .is_mut = has_mut,
-                    .is_slice = true,
-                    .scope_inst = null,
-                    .has_been_used = true,
-                    .loc = self.currentLoc(),
-                    .stored_field_path = base_path,
-                    .stored_field_len = base_len,
-                    .is_opaque_composite = true,
-                });
+            if (isMultiArrayListStruct(ref_ty, self.zcu)) {
+                try self.appendMalAliasBorrows(state, aidx, ref.toIndex(), base_path, base_len, ofp);
+            } else {
+                const is_readonly_mal = if (ref.toIndex()) |ri| self.readonly_mal_insts.contains(ri) else false;
+                const has_mut = !is_readonly_mal and typeCanContainMutablePtrOrSlice(ref_ty, self.zcu);
+                var new_sb: std.ArrayList(Borrow) = .empty;
+                for (ofp) |op| {
+                    try new_sb.append(self.arena, .{
+                        .def_inst = null,
+                        .parent_inst = ref.toIndex(),
+                        .place = op,
+                        .is_mut = has_mut,
+                        .is_slice = true,
+                        .scope_inst = null,
+                        .has_been_used = true,
+                        .loc = self.currentLoc(),
+                        .stored_field_path = base_path,
+                        .stored_field_len = base_len,
+                        .is_opaque_composite = true,
+                    });
+                }
+                state.allocs[aidx].stored_borrows = try self.mergeBorrowLists(
+                    state.allocs[aidx].stored_borrows,
+                    new_sb.items,
+                );
             }
-            state.allocs[aidx].stored_borrows = try self.mergeBorrowLists(
-                state.allocs[aidx].stored_borrows,
-                new_sb.items,
-            );
         }
 
         const nsps = self.getNestedSplitPairs(ref);
@@ -6280,6 +6558,13 @@ const Checker = struct {
                         try self.setInstPlace(inst, .{
                             .root = .{ .param = data.arg.zir_param_index },
                         });
+                    } else if (isMultiArrayListStruct(ty, self.zcu) or
+                        isMultiArrayListSliceStruct(unwrapOptAndErr(ty, self.zcu), self.zcu))
+                    {
+                        try self.inst_arg_ptr.put(self.arena, inst, true);
+                        const single = try self.arena.alloc(Place, 1);
+                        single[0] = .{ .root = .{ .param = data.arg.zir_param_index } };
+                        try self.inst_opaque_field_places.put(self.arena, inst, single);
                     }
                 },
                 .runtime_nav_ptr => {
@@ -6435,6 +6720,7 @@ const Checker = struct {
                                 const is_named_const_spill = self.dbg_val_named_insts.contains(inst) and self.ptrTypeForcesReadonly(res_ty);
                                 var propagated = false;
                                 for (state.allocs[spill_aidx].stored_borrows) |sb| {
+                                    if (sb.is_mal_alias) continue;
                                     if (sb.place.root == .call_buf and sb.place.field_len == 0 and sb.place.slice_range == null) continue;
                                     if (!propagated) {
                                         const src_aidx = state.allocs[spill_aidx].spill_src_alloc orelse spill_aidx;
@@ -7433,6 +7719,8 @@ const Checker = struct {
 
                     // Update alloc stored escape provenance, place, global target, and stored borrows
                     const rhs_is_out_slice = isStdZestStructType(rhs_ty, self.zcu, "zest.OutSlice(");
+                    const rhs_is_mal = isMultiArrayListStruct(rhs_ty, self.zcu);
+                    const rhs_ofp = self.getOpaqueFieldPlaces(rhs);
                     for (dst_places) |dst_place| {
                         if (dst_place.root != .local_alloc) continue;
                         const aidx = dst_place.root.local_alloc;
@@ -7447,7 +7735,7 @@ const Checker = struct {
                             state.allocs[aidx].arg_target = self.isArgPtr(rhs);
                             state.allocs[aidx].global_target = self.getGlobalNav(rhs);
                             state.allocs[aidx].stored_places = rhs_places;
-                            state.allocs[aidx].stored_opaque_field_places = self.getOpaqueFieldPlaces(rhs);
+                            state.allocs[aidx].stored_opaque_field_places = rhs_ofp;
                             state.allocs[aidx].is_out_slice = rhs_is_out_slice;
                             state.allocs[aidx].spill_parent_insts = if (!has_name) blk_sp: {
                                 if (rhs.toIndex()) |ri| {
@@ -7493,7 +7781,7 @@ const Checker = struct {
                                 );
                                 state.allocs[aidx].stored_opaque_field_places = try self.mergePlaceLists(
                                     state.allocs[aidx].stored_opaque_field_places,
-                                    self.getOpaqueFieldPlaces(rhs),
+                                    rhs_ofp,
                                 );
                             }
                         }
@@ -7555,26 +7843,34 @@ const Checker = struct {
                             var caps: std.ArrayList(CallArgPlace) = .empty;
                             try self.collectCallArgPlaces(state, rhs, rhs_ty, &caps, 0, 0);
                             if (caps.items.len > 0) {
-                                var new_sb: std.ArrayList(Borrow) = .empty;
-                                for (caps.items) |cap| {
-                                    try new_sb.append(self.arena, .{
-                                        .def_inst = null,
-                                        .parent_inst = rhs.toIndex(),
-                                        .place = cap.place,
-                                        .is_mut = cap.is_mut,
-                                        .is_slice = cap.is_slice,
-                                        .scope_inst = null,
-                                        .has_been_used = true,
-                                        .loc = self.currentLoc(),
-                                        .stored_field_path = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
-                                        .stored_field_len = 0,
-                                        .is_opaque_composite = true,
-                                    });
+                                if (rhs_is_mal) {
+                                    var ps: std.ArrayList(Place) = .empty;
+                                    for (caps.items) |cap| {
+                                        try ps.append(self.arena, cap.place);
+                                    }
+                                    try self.appendMalAliasBorrows(state, aidx, rhs.toIndex(), .{ 0, 0, 0, 0, 0, 0, 0, 0 }, 0, ps.items);
+                                } else {
+                                    var new_sb: std.ArrayList(Borrow) = .empty;
+                                    for (caps.items) |cap| {
+                                        try new_sb.append(self.arena, .{
+                                            .def_inst = null,
+                                            .parent_inst = rhs.toIndex(),
+                                            .place = cap.place,
+                                            .is_mut = cap.is_mut,
+                                            .is_slice = cap.is_slice,
+                                            .scope_inst = null,
+                                            .has_been_used = true,
+                                            .loc = self.currentLoc(),
+                                            .stored_field_path = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
+                                            .stored_field_len = 0,
+                                            .is_opaque_composite = true,
+                                        });
+                                    }
+                                    state.allocs[aidx].stored_borrows = try self.mergeBorrowLists(
+                                        state.allocs[aidx].stored_borrows,
+                                        new_sb.items,
+                                    );
                                 }
-                                state.allocs[aidx].stored_borrows = try self.mergeBorrowLists(
-                                    state.allocs[aidx].stored_borrows,
-                                    new_sb.items,
-                                );
                             }
                         }
                     }
@@ -7899,12 +8195,18 @@ const Checker = struct {
                                         }
                                     }
                                     if (state.allocs[aidx].stored_opaque_field_places.len > 0) {
-                                        loaded_opaque_fp = try self.mergePlaceLists(loaded_opaque_fp, state.allocs[aidx].stored_opaque_field_places);
-                                        if (self.hasOnlyReadOnlyOpaqueStoredBorrow(state.allocs[aidx].stored_borrows, pp, aidx)) {
-                                            pp_confirmed_ro_opaque = true;
-                                            loaded_opaque_saw_ro = true;
-                                        } else {
-                                            loaded_opaque_all_ro = false;
+                                        const add_ofp = if (pp.field_len > 0 and isMultiArrayListStruct(res_ty, self.zcu))
+                                            try self.stripUnadornedCallBufs(state.allocs[aidx].stored_opaque_field_places)
+                                        else
+                                            state.allocs[aidx].stored_opaque_field_places;
+                                        if (add_ofp.len > 0) {
+                                            loaded_opaque_fp = try self.mergePlaceLists(loaded_opaque_fp, add_ofp);
+                                            if (self.hasOnlyReadOnlyOpaqueStoredBorrow(state.allocs[aidx].stored_borrows, pp, aidx)) {
+                                                pp_confirmed_ro_opaque = true;
+                                                loaded_opaque_saw_ro = true;
+                                            } else {
+                                                loaded_opaque_all_ro = false;
+                                            }
                                         }
                                     }
                                     for (state.allocs[aidx].stored_field_places) |sfp| {
@@ -7922,6 +8224,11 @@ const Checker = struct {
                                         const truncated = if (is_unit_subarray_slice_load) prependZeroToStoredMatch(&m) else false;
                                         if (m.rem_len == 0) {
                                             if (sb.is_opaque_composite) {
+                                                if (pp.field_len > 0 and isMultiArrayListStruct(res_ty, self.zcu) and
+                                                    sb.stored_field_len == 0 and isUnadornedOwnedCallBuf(sb.place))
+                                                {
+                                                    continue;
+                                                }
                                                 const single = [1]Place{sb.place};
                                                 loaded_opaque_fp = try self.mergePlaceLists(loaded_opaque_fp, &single);
                                                 if (sb.is_mut) {
@@ -7964,6 +8271,12 @@ const Checker = struct {
                             }
                         }
 
+                        if (isMultiArrayListStruct(res_ty, self.zcu)) {
+                            const single = [1]Place{pp};
+                            loaded_opaque_fp = try self.mergePlaceLists(loaded_opaque_fp, &single);
+                        } else if (tag == .load and typeContainsMultiArrayList(res_ty, self.zcu)) {
+                            try self.collectMultiArrayListAliasBorrows(res_ty, pp, .{ 0, 0, 0, 0, 0, 0, 0, 0 }, 0, inst, &loaded_field_borrows, 0);
+                        }
                         if (!pp_confirmed_ro_opaque) {
                             loaded_opaque_all_ro = false;
                         }
@@ -8239,6 +8552,7 @@ const Checker = struct {
                     const ba_kind = classifyBoundedArrayCall(self.zcu, air, call.callee, call.args);
                     const mal_field_idx = self.getMultiArrayListItemsFieldIndex(call.callee, call.args);
                     const mal_val_kind = self.classifyMultiArrayListValCall(call.callee, call.args);
+                    var is_mal_slice_call = false;
                     var mal_items_places: []const Place = &.{};
                     var pending_borrow_places: []const Place = &.{};
                     var pending_borrow_ref: Air.Inst.Ref = .none;
@@ -8507,6 +8821,7 @@ const Checker = struct {
                         pending_borrow_is_mut = isMutablePtrOrSlice(ret_ty, self.zcu) and !mal_slice_readonly;
                         pending_borrow_is_slice = true;
                     } else if (self.isMultiArrayListSliceCall(call.callee, call.args, ret_ty)) {
+                        is_mal_slice_call = true;
                         const recv = call.args[0];
                         var src_ref = recv;
                         var backing_ps = try self.mergePlaceLists(self.getPlaces(recv), self.getOpaqueFieldPlaces(recv));
@@ -8550,6 +8865,12 @@ const Checker = struct {
                         }
                         out_slice_mut_backing = backing_ps;
                         out_slice_mut_is_mut = (mal_val_kind == .mut);
+                        if (mal_val_kind == .clone and typeCanContainPtrOrSlice(ret_ty, self.zcu)) {
+                            try self.propagateAllocatorArgEscape(inst, call.args);
+                            const single = try self.arena.alloc(Place, 1);
+                            single[0] = .{ .root = .{ .call_buf = inst } };
+                            try self.inst_opaque_field_places.put(self.arena, inst, single);
+                        }
                     } else if (isMemAllocatorType(unwrapped_ret, self.zcu)) {
                         for (call.args) |arg| {
                             for (self.getEscape(arg)) |es| {
@@ -8562,25 +8883,7 @@ const Checker = struct {
                             }
                         }
                     } else if (typeCanContainPtrOrSlice(ret_ty, self.zcu)) {
-                        var mem_alloc_arg_count: usize = 0;
-                        var arena_src: ?EscapeSource = null;
-                        for (call.args) |arg| {
-                            const arg_ty = unwrapOptAndErr(air.typeOf(arg, ip), self.zcu);
-                            if (isMemAllocatorType(arg_ty, self.zcu)) {
-                                mem_alloc_arg_count += 1;
-                                for (self.getEscape(arg)) |es| {
-                                    if (es.kind == .arena_allocator) {
-                                        arena_src = .{ .alloc_idx = es.alloc_idx, .kind = .arena_alloc };
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        if (arena_src != null and mem_alloc_arg_count == 1) {
-                            const provs = try self.arena.alloc(EscapeSource, 1);
-                            provs[0] = arena_src.?;
-                            try self.setEscape(inst, provs);
-                        }
+                        try self.propagateAllocatorArgEscape(inst, call.args);
                         if (isTypedPtrOrSlice(ret_ty, self.zcu)) {
                             // Give heap-allocated slices/ptrs their own PlaceRoot so @memcpy/sub-slicing works,
                             // and retire any stale borrows from earlier loop iterations of this call site.
@@ -8661,6 +8964,8 @@ const Checker = struct {
                                             .arg_pos = 0,
                                         });
                                     }
+                                } else if (arg_idx == 0 and is_mal_slice_call and !isMultiArrayListSliceStruct(unwrapOptAndErr(air.typeOf(arg, ip), self.zcu), self.zcu)) {
+                                    // `MultiArrayList.slice()` borrow-checking uses `pending_borrow_places` with `!mal_val_readonly`.
                                 } else {
                                     try self.collectCallArgPlaces(state, arg, air.typeOf(arg, ip), &arg_places, 0, @intCast(arg_idx));
                                 }

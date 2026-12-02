@@ -1,0 +1,27 @@
+// EXPECT-OK
+// PASS: 0
+// REF: zest-aik/neon-1
+// DESC: MultiArrayList.clone() allocates an independent buffer and only reads the source list.
+
+const std = @import("std");
+
+const Node = struct { x: u32, y: u32 };
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var nodes: std.MultiArrayList(Node) = .empty;
+    defer nodes.deinit(alloc);
+    nodes.append(alloc, .{ .x = 1, .y = 2 }) catch return;
+
+    const ro_xs = nodes.items(.x);
+    const v = ro_xs[0];
+
+    var cloned = nodes.clone(alloc) catch return;
+    defer cloned.deinit(alloc);
+
+    const x1 = nodes.items(.x);
+    const x2 = cloned.items(.x);
+    x1[0] = 10 + v;
+    x2[0] = 20;
+    std.mem.doNotOptimizeAway(x1[0] + x2[0]);
+}
