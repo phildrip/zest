@@ -1,0 +1,28 @@
+// EXPECT-ERROR: zest.alias.mut_mut
+// PASS: 2
+// DESC: Aliasing the same field at nesting depth 10 must still report mut_mut.
+
+const std = @import("std");
+
+const L10 = struct { a: u32, b: u32 };
+const L9 = struct { arr: [2]L10 };
+const L8 = struct { f: L9 };
+const L7 = struct { f: L8 };
+const L6 = struct { f: L7 };
+const L5 = struct { f: L6 };
+const L4 = struct { f: L5 };
+const L3 = struct { f: L4 };
+const L2 = struct { f: L3 };
+const L1 = struct { f: L2 };
+
+fn takeTwo(x: *u32, y: *u32) void {
+    x.* += 1;
+    y.* += 2;
+}
+
+pub fn main() void {
+    var root: L1 = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{
+        .arr = .{ .{ .a = 1, .b = 2 }, .{ .a = 3, .b = 4 } },
+    } } } } } } } } };
+    takeTwo(&root.f.f.f.f.f.f.f.f.arr[0].a, &root.f.f.f.f.f.f.f.f.arr[0].a);
+}

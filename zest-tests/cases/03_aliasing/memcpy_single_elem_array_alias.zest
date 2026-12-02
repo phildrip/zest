@@ -1,0 +1,31 @@
+// EXPECT-ERROR: zest.alias.mut_mut
+// PASS: 2
+// DESC: @memcpy from [1]Pair into dst[0..1] of [2]Pair must propagate exact field borrows on dst[0].
+
+const std = @import("std");
+
+const Pair = struct { a: *u32, b: *u32 };
+
+pub fn main() void {
+    var x: u32 = 1;
+    var y: u32 = 2;
+    var z0: u32 = 3;
+    var w0: u32 = 4;
+    var z1: u32 = 5;
+    var w1: u32 = 6;
+    var dst: [2]Pair = .{ .{ .a = &z0, .b = &w0 }, .{ .a = &z1, .b = &w1 } };
+    {
+        const src: [1]Pair = .{ .{ .a = &x, .b = &y } };
+        @memcpy(dst[0..1], &src);
+    }
+    const pa = dst[0].a;
+    x = 99;
+    pa.* = 42;
+    std.mem.doNotOptimizeAway(&dst);
+    std.mem.doNotOptimizeAway(x);
+    std.mem.doNotOptimizeAway(y);
+    std.mem.doNotOptimizeAway(z0);
+    std.mem.doNotOptimizeAway(w0);
+    std.mem.doNotOptimizeAway(z1);
+    std.mem.doNotOptimizeAway(w1);
+}

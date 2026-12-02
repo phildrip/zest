@@ -1,0 +1,20 @@
+// EXPECT-ERROR: zest.alias.mut_mut
+// PASS: 2
+// DESC: Slicing through a single-item pointer to a pointer (&s.p)[0..1] must still match stored borrow at s.p.
+
+const std = @import("std");
+
+const Holder = struct { p: *u32 };
+
+fn takeTwo(a: *u32, b: *u32) void {
+    a.* += 1;
+    b.* += 2;
+}
+
+pub fn main() void {
+    var x: u32 = 10;
+    var s: Holder = .{ .p = &x };
+    const sl: []const *u32 = @as(*const [1]*u32, &s.p);
+    takeTwo(sl[0], &x);
+    std.mem.doNotOptimizeAway(x);
+}

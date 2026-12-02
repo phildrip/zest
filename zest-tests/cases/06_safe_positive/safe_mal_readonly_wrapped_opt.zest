@@ -1,0 +1,21 @@
+// EXPECT-OK
+// PASS: 0
+// DESC: Wrapping a read-only MultiArrayList items() or slice() into an optional or struct must preserve readonly_mal_insts.
+
+const std = @import("std");
+
+const Pair = struct { a: u32, b: u32 };
+const Holder = struct { col: ?[]u32 };
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var list: std.MultiArrayList(Pair) = .empty;
+    defer list.deinit(alloc);
+    list.append(alloc, .{ .a = 1, .b = 2 }) catch return;
+
+    const h: Holder = .{ .col = list.items(.a) };
+    const b_col = list.items(.b);
+    if (h.col) |a_col| {
+        std.mem.doNotOptimizeAway(a_col[0] + b_col[0]);
+    }
+}
