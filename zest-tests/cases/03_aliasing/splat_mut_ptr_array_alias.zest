@@ -1,0 +1,18 @@
+// EXPECT-ERROR: zest.alias.mut_mut
+// PASS: 2
+// REF: zest-u9r.2/rt2-5
+// DESC: Replicating mutable pointer via @splat(&x) into [2]*u32 must reject duplicate mutable borrows.
+
+const std = @import("std");
+
+fn takeArr(a: [2]*u32) u32 {
+    a[0].* += 1;
+    a[1].* += 2;
+    return a[0].* + a[1].*;
+}
+
+pub fn main() void {
+    var x: u32 = 10;
+    const arr: [2]*u32 = @splat(&x);
+    std.mem.doNotOptimizeAway(takeArr(arr));
+}

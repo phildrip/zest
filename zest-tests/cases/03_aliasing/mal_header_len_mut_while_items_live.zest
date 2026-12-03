@@ -1,0 +1,21 @@
+// EXPECT-ERROR: zest.alias.mut_mut
+// PASS: 2
+// REF: zest-u9r.2/rt2-9a
+// DESC: Mutating MultiArrayList.len while nodes.items(.col) is live must fail aliasing check.
+
+const std = @import("std");
+
+const Node = struct { parent: ?u16, disabled: bool };
+
+pub fn main() !void {
+    const alloc = std.heap.page_allocator;
+    var nodes: std.MultiArrayList(Node) = .empty;
+    defer nodes.deinit(alloc);
+    try nodes.append(alloc, .{ .parent = 1, .disabled = false });
+
+    const p = nodes.items(.parent);
+    const lp: *usize = &nodes.len;
+    lp.* = 0;
+    p[0] = 42;
+    std.mem.doNotOptimizeAway(p[0]);
+}

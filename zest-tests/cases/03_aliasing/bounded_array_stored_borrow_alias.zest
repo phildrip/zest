@@ -1,0 +1,16 @@
+// EXPECT-ERROR: zest.alias.mut_mut
+// PASS: 2
+// REF: zest-u9r.2/rt2-8b
+// DESC: Mutating x while BoundedArray or Pool holds &x must catch mut_mut.
+
+const std = @import("std");
+
+pub fn main() !void {
+    var x: u32 = 42;
+    var ba = std.zest.BoundedArray(*u32, 4).init();
+    try ba.append(&x);
+    x = 99;
+    const s = ba.slice();
+    s[0].* = 1;
+    std.mem.doNotOptimizeAway(s[0].*);
+}

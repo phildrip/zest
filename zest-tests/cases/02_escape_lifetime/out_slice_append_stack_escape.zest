@@ -1,0 +1,18 @@
+// EXPECT-ERROR: zest.escape.out_param
+// PASS: 2
+// REF: zest-u9r.2/rt2-8a
+// DESC: Appending stack pointer into OutSlice or inserting into caller *Pool must reject out_param escape.
+
+const std = @import("std");
+
+fn badOutSliceAppend(buf: []?*u32) void {
+    var out = std.zest.OutSlice(?*u32).init(buf);
+    var x: u32 = 42;
+    out.append(&x) catch {};
+}
+
+pub fn main() void {
+    var buf: [4]?*u32 = .{ null, null, null, null };
+    badOutSliceAppend(&buf);
+    std.mem.doNotOptimizeAway(buf[0].?.*);
+}

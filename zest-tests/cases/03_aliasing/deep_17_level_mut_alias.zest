@@ -1,0 +1,53 @@
+// EXPECT-ERROR: zest.alias.mut_mut
+// PASS: 2
+// REF: zest-u9r.2/rt2-11
+// DESC: 17-level deep wrapper aliasing must not silently fail open at depth >= 16.
+
+const std = @import("std");
+
+const H1 = struct { p: *u32 };
+const H2 = struct { p: *const H1 };
+const H3 = struct { p: *const H2 };
+const H4 = struct { p: *const H3 };
+const H5 = struct { p: *const H4 };
+const H6 = struct { p: *const H5 };
+const H7 = struct { p: *const H6 };
+const H8 = struct { p: *const H7 };
+const H9 = struct { p: *const H8 };
+const H10 = struct { p: *const H9 };
+const H11 = struct { p: *const H10 };
+const H12 = struct { p: *const H11 };
+const H13 = struct { p: *const H12 };
+const H14 = struct { p: *const H13 };
+const H15 = struct { p: *const H14 };
+const H16 = struct { p: *const H15 };
+const H17 = struct { p: *const H16 };
+
+fn alias17(a: *const H17, b: *u32) void {
+    a.p.p.p.p.p.p.p.p.p.p.p.p.p.p.p.p.p.* = 1;
+    b.* = 2;
+}
+
+pub fn main() void {
+    var val: u32 = 10;
+    var h1 = H1{ .p = &val };
+    var h2 = H2{ .p = &h1 };
+    var h3 = H3{ .p = &h2 };
+    var h4 = H4{ .p = &h3 };
+    var h5 = H5{ .p = &h4 };
+    var h6 = H6{ .p = &h5 };
+    var h7 = H7{ .p = &h6 };
+    var h8 = H8{ .p = &h7 };
+    var h9 = H9{ .p = &h8 };
+    var h10 = H10{ .p = &h9 };
+    var h11 = H11{ .p = &h10 };
+    var h12 = H12{ .p = &h11 };
+    var h13 = H13{ .p = &h12 };
+    var h14 = H14{ .p = &h13 };
+    var h15 = H15{ .p = &h14 };
+    var h16 = H16{ .p = &h15 };
+    var h17 = H17{ .p = &h16 };
+    _ = &h17;
+    alias17(&h17, &val);
+    std.mem.doNotOptimizeAway(val);
+}

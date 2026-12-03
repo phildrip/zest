@@ -94,6 +94,8 @@ pub const Borrow = struct {
     is_two_phase: bool = false,
     is_mal_alias: bool = false,
     spill_origin_inst: ?Air.Inst.Index = null,
+    named_borrow_name: ?[:0]const u8 = null,
+    named_alloc_inst: ?Air.Inst.Index = null,
 };
 
 pub const OpaquePlace = struct {
@@ -389,18 +391,18 @@ pub fn projsHasPrefix(prefix: []const Projection, full: []const Projection) bool
     return true;
 }
 
-fn projsOverlap(a: []const Projection, b: []const Projection) bool {
+fn projsOverlap(a: []const Projection, a_mut: bool, b: []const Projection, b_mut: bool) bool {
     const common = @min(a.len, b.len);
     for (a[0..common], b[0..common]) |pa, pb| {
         switch (pa) {
             .field => |fa| switch (pb) {
                 .field => |fb| if (fa != fb) return false,
-                .soa_col => return false,
+                .soa_col => if (!a_mut) return false,
                 .subslice, .elem_subarray => {},
             },
             .soa_col => |ca| switch (pb) {
                 .soa_col => |cb| if (ca != cb) return false,
-                .field => return false,
+                .field => if (!b_mut) return false,
                 .subslice, .elem_subarray => {},
             },
             .subslice, .elem_subarray => |ra| switch (pb) {
@@ -446,6 +448,10 @@ pub fn placeEql(a: Place, b: Place) bool {
 }
 
 pub fn placesOverlap(a: Place, b: Place) bool {
+    return placesOverlapEx(a, false, b, false);
+}
+
+pub fn placesOverlapEx(a: Place, a_mut: bool, b: Place, b_mut: bool) bool {
     if (!rootsEqual(a.root, b.root)) return false;
 
     const split_common = @min(a.splits.len, b.splits.len);
@@ -455,7 +461,7 @@ pub fn placesOverlap(a: Place, b: Place) bool {
         if (a.splits[i].side != b.splits[i].side) return false;
     }
 
-    return projsOverlap(a.projs, b.projs);
+    return projsOverlap(a.projs, a_mut, b.projs, b_mut);
 }
 
 fn opaquePlaceListEql(a: []const OpaquePlace, b: []const OpaquePlace) bool {
@@ -502,9 +508,14 @@ pub fn opaquePlacesCanMutField(
 
 fn borrowSameKey(a: Borrow, b: Borrow) bool {
     if (a.def_inst != b.def_inst or a.is_mut != b.is_mut or a.is_slice != b.is_slice or
+        a.place.is_container_slice != b.place.is_container_slice or
         a.scope_inst != b.scope_inst or a.is_opaque_composite != b.is_opaque_composite or
         a.is_two_phase != b.is_two_phase or a.is_mal_alias != b.is_mal_alias or
-        a.spill_origin_inst != b.spill_origin_inst) return false;
+        a.spill_origin_inst != b.spill_origin_inst or a.named_alloc_inst != b.named_alloc_inst) return false;
+    if ((a.named_borrow_name == null) != (b.named_borrow_name == null)) return false;
+    if (a.named_borrow_name) |an| {
+        if (!std.mem.eql(u8, an, b.named_borrow_name.?)) return false;
+    }
     if (!storedProjsEql(a.stored_projs, b.stored_projs)) return false;
     return placeEql(a.place, b.place);
 }

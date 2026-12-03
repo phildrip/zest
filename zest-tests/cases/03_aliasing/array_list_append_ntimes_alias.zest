@@ -1,0 +1,17 @@
+// EXPECT-ERROR: zest.alias.mut_mut
+// PASS: 2
+// REF: zest-u9r.2/neon-3f
+// DESC: Storing &x via ArrayList.appendNTimes and mutating x before using element must fail mut_mut.
+
+const std = @import("std");
+
+pub fn main() !void {
+    const alloc = std.heap.page_allocator;
+    var x: u32 = 10;
+    var list: std.ArrayList(*u32) = .empty;
+    defer list.deinit(alloc);
+    try list.appendNTimes(alloc, &x, 1);
+    x = 99;
+    list.items[0].* = 1;
+    std.mem.doNotOptimizeAway(list.items[0].*);
+}

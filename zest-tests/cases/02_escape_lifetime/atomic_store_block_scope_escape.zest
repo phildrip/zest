@@ -1,0 +1,19 @@
+// EXPECT-ERROR: zest.escape.block_scope
+// PASS: 2
+// REF: zest-u9r.2/rt2-10a
+// DESC: Storing stack pointer into std.atomic.Value inside inner block or out-param must still enforce escape checks.
+
+const std = @import("std");
+
+fn badAtomicBlockScopeDeref() u32 {
+    var a = std.atomic.Value(?*u32).init(null);
+    {
+        var inner: u32 = 42;
+        a.store(&inner, .seq_cst);
+    }
+    return a.load(.seq_cst).?.*;
+}
+
+pub fn main() void {
+    std.mem.doNotOptimizeAway(badAtomicBlockScopeDeref());
+}

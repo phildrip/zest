@@ -1,0 +1,19 @@
+// EXPECT-ERROR: zest.alias.mut_shared
+// PASS: 2
+// REF: zest-u9r.2/neon-2a
+// DESC: Mutating a struct field while a *const getter borrow is live must still fail mut_shared.
+
+const std = @import("std");
+
+const S = struct { a: u32, b: u32 };
+
+fn getA(s: *const S) *const u32 {
+    return &s.a;
+}
+
+pub fn main() void {
+    var s: S = .{ .a = 10, .b = 20 };
+    const p = getA(&s);
+    s.a = 99;
+    std.mem.doNotOptimizeAway(p.*);
+}

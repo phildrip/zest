@@ -1,0 +1,24 @@
+// EXPECT-ERROR: zest.escape.arena
+// PASS: 2
+// REF: zest-u9r.2/rt2-1b
+// DESC: Escaping ArenaAllocator allocation via AllocCtx struct, two allocators, or idSlice must fail.
+
+const std = @import("std");
+
+const AllocCtx = struct { a: std.mem.Allocator };
+
+fn allocFromCtx(ctx: AllocCtx) ![]u8 {
+    return try ctx.a.alloc(u8, 8);
+}
+
+fn badCtxArena() ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const s = try allocFromCtx(.{ .a = arena.allocator() });
+    @memset(s, 2);
+    return s;
+}
+
+pub fn main() !void {
+    std.mem.doNotOptimizeAway((try badCtxArena())[0]);
+}

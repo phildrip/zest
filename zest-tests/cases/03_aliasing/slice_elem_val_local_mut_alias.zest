@@ -1,0 +1,21 @@
+// EXPECT-ERROR: zest.alias.mut_mut
+// PASS: 2
+// REF: zest-u9r.2/neon-3g
+// DESC: Loading mutable *u32 twice from a local slice ([]*u32) must catch mut_mut aliasing.
+
+const std = @import("std");
+
+fn mutateBoth(a: *u32, b: *u32) void {
+    a.* = 1;
+    b.* = 2;
+}
+
+pub fn main() void {
+    var x: u32 = 5;
+    var buf = [_]*u32{&x};
+    const s: []*u32 = &buf;
+    const p = s[0];
+    const q = s[0];
+    mutateBoth(p, q);
+    std.mem.doNotOptimizeAway(x);
+}

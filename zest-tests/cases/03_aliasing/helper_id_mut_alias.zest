@@ -1,0 +1,22 @@
+// EXPECT-ERROR: zest.alias.mut_mut
+// PASS: 2
+// REF: zest-u9r.2/rt2-1c
+// DESC: Aliasing a local pointer via identity helper id(&x) must still catch mut_mut.
+
+const std = @import("std");
+
+fn id(p: *u32) *u32 {
+    return p;
+}
+
+fn mutateBoth(a: *u32, b: *u32) void {
+    a.* = 1;
+    b.* = 2;
+}
+
+pub fn main() void {
+    var x: u32 = 10;
+    const p = id(&x);
+    mutateBoth(p, &x);
+    std.mem.doNotOptimizeAway(x);
+}

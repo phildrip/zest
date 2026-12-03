@@ -5,7 +5,9 @@ const Allocator = std.mem.Allocator;
 const Air = @import("Air.zig");
 const InternPool = @import("InternPool.zig");
 const Type = @import("Type.zig");
+const Value = @import("Value.zig");
 const Zcu = @import("Zcu.zig");
+const Zir = std.zig.Zir;
 const ZestCommon = @import("ZestCommon.zig");
 const ZestPlace = @import("ZestPlace.zig");
 const DbgLoc = ZestCommon.DbgLoc;
@@ -77,6 +79,7 @@ const InstVal = struct {
     borrow_parent: ?Air.Inst.Index = null,
     spill_parents: []const Air.Inst.Index = &.{},
     alloc_borrow_src: ?u32 = null,
+    alloc_borrow_srcs: []const u32 = &.{},
     agg_elems: []const Air.Inst.Ref = &.{},
 
     fn isEmpty(self: InstVal) bool {
@@ -92,8 +95,16 @@ const InstVal = struct {
             self.borrow_parent == null and
             self.spill_parents.len == 0 and
             self.alloc_borrow_src == null and
+            self.alloc_borrow_srcs.len == 0 and
             self.agg_elems.len == 0;
     }
+};
+
+const InlineArgUse = struct {
+    use_pos: u32,
+    blk_end: u32,
+    callsite_loc: DbgLoc,
+    param_name: [:0]const u8,
 };
 
 const BlockJoin = struct {
@@ -112,6 +123,8 @@ const Checker = struct {
     cur_nav: InternPool.Nav.Index,
     cur_dbg: ?DbgPos = null,
     cur_is_zest: bool,
+    caller_is_zest: bool = false,
+    skip_inline_container_borrows: bool = false,
     cur_body: []const Air.Inst.Index = &.{},
 
     allocs: std.ArrayList(AllocInfo) = .empty,
@@ -120,11 +133,13 @@ const Checker = struct {
     // Pre-pass CFG & liveness tables indexed by `@backingInt(inst)`
     inst_pos: []u32 = &.{},
     inst_end: []u32 = &.{},
+    inst_dbg: []DbgLoc = &.{},
     pos_to_inst: []Air.Inst.Index = &.{},
     use_offsets: []u32 = &.{},
     use_counts: []u32 = &.{},
     use_positions: []u32 = &.{},
     next_pos: u32 = 1,
+    inline_arg_uses: std.AutoHashMapUnmanaged(Air.Inst.Index, std.ArrayListUnmanaged(InlineArgUse)) = .empty,
 
     // Per-SSA value tracked properties
     inst_vals: std.AutoHashMapUnmanaged(Air.Inst.Index, InstVal) = .empty,
@@ -137,6 +152,10 @@ const Checker = struct {
     cur_split_epoch: u64 = 0,
 
     scope_stack: std.ArrayList(ScopeFrame) = .empty,
+
+    fn isAliasCheckActive(self: *const Checker) bool {
+        return (self.cur_is_zest or self.caller_is_zest) and !self.skip_inline_container_borrows;
+    }
 
     fn currentLoc(self: *const Checker) DbgLoc {
         return ZestCommon.makeDbgLoc(self.cur_nav, self.cur_dbg);
@@ -165,9 +184,11 @@ const Checker = struct {
         const n = self.air.instructions.len;
         self.inst_pos = try self.arena.alloc(u32, n);
         self.inst_end = try self.arena.alloc(u32, n);
+        self.inst_dbg = try self.arena.alloc(DbgLoc, n);
         self.use_counts = try self.arena.alloc(u32, n);
         @memset(self.inst_pos, 0);
         @memset(self.inst_end, 0);
+        @memset(self.inst_dbg, ZestCommon.makeDbgLoc(self.cur_nav, null));
         @memset(self.use_counts, 0);
 
         // Pass 1: positions, allocs, scope depths, and operand use counts
@@ -228,6 +249,7 @@ const Checker = struct {
                 const p = self.next_pos;
                 self.next_pos += 1;
                 self.inst_pos[idx] = p;
+                self.inst_dbg[idx] = ZestCommon.makeDbgLoc(cur_nav.*, cur_dbg.*);
                 break :blk p;
             } else blk: {
                 const p = self.inst_pos[idx];
@@ -302,16 +324,39 @@ const Checker = struct {
                 },
                 .block => {
                     const blk = air.unwrapBlock(inst);
+                    const saved_dbg = cur_dbg.*;
                     const sub_end = try self.prePassBody(blk.body, scope_depth + 1, cur_nav, cur_dbg, count_only);
+                    cur_dbg.* = saved_dbg;
                     end_pos = @max(end_pos, sub_end);
                 },
                 .loop => {
                     const blk = air.unwrapBlock(inst);
+                    const saved_dbg = cur_dbg.*;
                     const sub_end = try self.prePassBody(blk.body, scope_depth + 1, cur_nav, cur_dbg, count_only);
+                    cur_dbg.* = saved_dbg;
                     end_pos = @max(end_pos, sub_end);
                 },
                 .dbg_inline_block => {
                     const dbg_blk = air.unwrapDbgBlock(inst);
+                    if (!count_only) {
+                        const callsite_loc = self.inst_dbg[idx];
+                        const blk_end = self.inst_end[idx];
+                        for (dbg_blk.body) |sub_inst| {
+                            const sidx = @backingInt(sub_inst);
+                            if (tags[sidx] != .dbg_arg_inline) continue;
+                            if (datas[sidx].pl_op.operand.toIndex()) |arg_inst| {
+                                const nts: Air.NullTerminatedString = @enumFromInt(datas[sidx].pl_op.payload);
+                                const gop = try self.inline_arg_uses.getOrPut(self.arena, arg_inst);
+                                if (!gop.found_existing) gop.value_ptr.* = .empty;
+                                try gop.value_ptr.append(self.arena, .{
+                                    .use_pos = pos,
+                                    .blk_end = blk_end,
+                                    .callsite_loc = callsite_loc,
+                                    .param_name = nts.toSlice(air.*),
+                                });
+                            }
+                        }
+                    }
                     const saved_nav = cur_nav.*;
                     const saved_dbg = cur_dbg.*;
                     cur_nav.* = self.zcu.funcInfo(dbg_blk.func).owner_nav;
@@ -1253,6 +1298,10 @@ const Checker = struct {
                 .struct_field_ptr_index_2,
                 .struct_field_ptr_index_3,
                 .struct_field_ptr,
+                .bit_cast,
+                .bit_cast_safe,
+                .ptr_cast,
+                .addrspace_cast,
                 => {
                     cur = u_inst;
                     pos = upos;
@@ -1267,6 +1316,102 @@ const Checker = struct {
             }
         }
         return false;
+    }
+
+    /// Narrow immediate load chain used on `.load` so loading a `*const Struct`
+    /// pointer from a spill right before `struct_field_ptr` -> `.load` does not emit
+    /// an intermediate outer-struct borrow, while slice element loads keep their borrow.
+    fn isImmediateStructFieldLoadChain(self: *const Checker, inst: Air.Inst.Index, cur_pos: u32) bool {
+        const raw_ty = self.air.typeOfIndex(inst, &self.zcu.intern_pool);
+        if (isPoisonOrNone(raw_ty)) return false;
+        const u_ty = unwrapOptAndErr(raw_ty, self.zcu);
+        if (isPoisonOrNone(u_ty) or u_ty.zigTypeTag(self.zcu) != .pointer or u_ty.ptrSize(self.zcu) != .one) return false;
+
+        const tags = self.air.instructions.items(.tag);
+        const datas = self.air.instructions.items(.data);
+        var cur = inst;
+        var pos = cur_pos;
+        var saw_field_ptr = false;
+        var depth: usize = 0;
+        while (depth < 64) : (depth += 1) {
+            const upos = self.singleImmediateChainUsePos(cur, pos) orelse return false;
+            const u_inst = self.pos_to_inst[upos];
+            const utag = tags[@backingInt(u_inst)];
+            const udata = datas[@backingInt(u_inst)];
+            const cur_ref = cur.toRef();
+            switch (utag) {
+                .load, .atomic_load => return saw_field_ptr,
+                .struct_field_ptr_index_0,
+                .struct_field_ptr_index_1,
+                .struct_field_ptr_index_2,
+                .struct_field_ptr_index_3,
+                => {
+                    if (udata.ty_op.operand != cur_ref) return false;
+                    saw_field_ptr = true;
+                    cur = u_inst;
+                    pos = upos;
+                },
+                .bit_cast,
+                .bit_cast_safe,
+                .ptr_cast,
+                .addrspace_cast,
+                => {
+                    if (udata.ty_op.operand != cur_ref) return false;
+                    cur = u_inst;
+                    pos = upos;
+                },
+                .struct_field_ptr => {
+                    if (self.air.extraData(Air.StructField, udata.ty_pl.payload).data.struct_operand != cur_ref) return false;
+                    saw_field_ptr = true;
+                    cur = u_inst;
+                    pos = upos;
+                },
+                .ptr_elem_ptr, .slice_elem_ptr, .ptr_add, .ptr_sub => {
+                    if (!saw_field_ptr) return false;
+                    const bin = self.air.extraData(Air.Bin, udata.ty_pl.payload).data;
+                    if (bin.lhs != cur_ref) return false;
+                    cur = u_inst;
+                    pos = upos;
+                },
+                else => return false,
+            }
+        }
+        return false;
+    }
+
+    fn isUnnamedSingleAllocImmediateLoadChain(
+        self: *const Checker,
+        inst: Air.Inst.Index,
+        ptr_places: []const Place,
+        cur_pos: u32,
+    ) bool {
+        if (self.dbg_val_named_insts.contains(inst)) return false;
+        if (ptr_places.len == 0) return false;
+        for (ptr_places) |pp| {
+            if (pp.root != .local_alloc or pp.projs.len != 0 or pp.root.local_alloc >= self.allocs.items.len) return false;
+            if (self.allocs.items[pp.root.local_alloc].has_dbg_name) return false;
+        }
+        return self.isImmediateLoadChain(inst, cur_pos);
+    }
+
+    fn isStoredOnlyIntoLocalAlloc(self: *const Checker, inst: Air.Inst.Index) bool {
+        const idx = @backingInt(inst);
+        if (idx >= self.use_offsets.len - 1) return false;
+        const start = self.use_offsets[idx];
+        const end = self.use_offsets[idx + 1];
+        if (end - start != 1) return false;
+        const upos = self.use_positions[start];
+        if (upos == 0 or upos >= self.pos_to_inst.len) return false;
+        const u_inst = self.pos_to_inst[upos];
+        const utag = self.air.instructions.items(.tag)[@backingInt(u_inst)];
+        if (utag != .store and utag != .store_safe) return false;
+        const bin = self.air.instructions.items(.data)[@backingInt(u_inst)].bin_op;
+        if (bin.rhs != inst.toRef()) return false;
+        const lhs_inst = bin.lhs.toIndex() orelse return false;
+        const aidx = self.alloc_indices.get(lhs_inst) orelse return false;
+        if (aidx >= self.allocs.items.len) return false;
+        const info = self.allocs.items[aidx];
+        return !info.is_ret_ptr and info.has_dbg_name;
     }
 
     /// Returns true when a mutable intermediate pointer/slice flows along a pure single-use
@@ -1909,6 +2054,10 @@ const Checker = struct {
                 .struct_field_ptr_index_2,
                 .struct_field_ptr_index_3,
                 .struct_field_ptr,
+                .bit_cast,
+                .bit_cast_safe,
+                .ptr_cast,
+                .addrspace_cast,
                 => {
                     cur = u_inst;
                     pos = upos;
@@ -2018,25 +2167,78 @@ const Checker = struct {
     const isArenaAllocatorType = ZestCommon.isArenaAllocatorType;
 
     fn typeContainsArenaAllocator(ty: Type, zcu: *const Zcu) bool {
-        if (isPoisonOrNone(ty)) return false;
+        return typeContainsArenaAllocatorDepth(ty, zcu, 0);
+    }
+
+    fn typeContainsArenaAllocatorDepth(ty: Type, zcu: *const Zcu, depth: u8) bool {
+        if (depth >= 32 or isPoisonOrNone(ty)) return false;
         if (isArenaAllocatorType(ty, zcu)) return true;
         return switch (ty.zigTypeTag(zcu)) {
-            .optional => typeContainsArenaAllocator(ty.optionalChild(zcu), zcu),
-            .error_union => typeContainsArenaAllocator(ty.errorUnionPayload(zcu), zcu),
-            .array => typeContainsArenaAllocator(ty.childType(zcu), zcu),
+            .optional => typeContainsArenaAllocatorDepth(ty.optionalChild(zcu), zcu, depth + 1),
+            .error_union => typeContainsArenaAllocatorDepth(ty.errorUnionPayload(zcu), zcu, depth + 1),
+            .array => typeContainsArenaAllocatorDepth(ty.childType(zcu), zcu, depth + 1),
             .@"struct" => {
                 const ip = &zcu.intern_pool;
                 if (ty.isTuple(zcu)) {
                     const tuple = ip.indexToKey(ty.toIntern()).tuple_type;
                     for (tuple.types.get(ip)) |fty_ip| {
-                        if (typeContainsArenaAllocator(.fromInterned(fty_ip), zcu)) return true;
+                        if (typeContainsArenaAllocatorDepth(.fromInterned(fty_ip), zcu, depth + 1)) return true;
                     }
                     return false;
                 }
                 const st = ip.loadStructType(ty.toIntern());
                 if (!ZestCommon.structFieldsAreResolved(st, ip)) return false;
                 for (st.field_types.get(ip)) |fty_ip| {
-                    if (typeContainsArenaAllocator(.fromInterned(fty_ip), zcu)) return true;
+                    if (typeContainsArenaAllocatorDepth(.fromInterned(fty_ip), zcu, depth + 1)) return true;
+                }
+                return false;
+            },
+            .@"union" => {
+                const ip = &zcu.intern_pool;
+                const un = ip.loadUnionType(ty.toIntern());
+                if (!ZestCommon.unionFieldsAreResolved(un, ip)) return false;
+                for (un.field_types.get(ip)) |fty_ip| {
+                    if (typeContainsArenaAllocatorDepth(.fromInterned(fty_ip), zcu, depth + 1)) return true;
+                }
+                return false;
+            },
+            else => false,
+        };
+    }
+
+    fn typeContainsMemAllocator(ty: Type, zcu: *const Zcu) bool {
+        return typeContainsMemAllocatorDepth(ty, zcu, 0);
+    }
+
+    fn typeContainsMemAllocatorDepth(ty: Type, zcu: *const Zcu, depth: u8) bool {
+        if (depth >= 32 or isPoisonOrNone(ty)) return false;
+        const u = unwrapOptAndErr(ty, zcu);
+        if (isPoisonOrNone(u)) return false;
+        if (isMemAllocatorType(u, zcu)) return true;
+        return switch (u.zigTypeTag(zcu)) {
+            .array, .vector => typeContainsMemAllocatorDepth(u.childType(zcu), zcu, depth + 1),
+            .@"struct" => {
+                const ip = &zcu.intern_pool;
+                if (u.isTuple(zcu)) {
+                    const tuple = ip.indexToKey(u.toIntern()).tuple_type;
+                    for (tuple.types.get(ip)) |fty_ip| {
+                        if (typeContainsMemAllocatorDepth(.fromInterned(fty_ip), zcu, depth + 1)) return true;
+                    }
+                    return false;
+                }
+                const st = ip.loadStructType(u.toIntern());
+                if (!ZestCommon.structFieldsAreResolved(st, ip)) return false;
+                for (st.field_types.get(ip)) |fty_ip| {
+                    if (typeContainsMemAllocatorDepth(.fromInterned(fty_ip), zcu, depth + 1)) return true;
+                }
+                return false;
+            },
+            .@"union" => {
+                const ip = &zcu.intern_pool;
+                const un = ip.loadUnionType(u.toIntern());
+                if (!ZestCommon.unionFieldsAreResolved(un, ip)) return false;
+                for (un.field_types.get(ip)) |fty_ip| {
+                    if (typeContainsMemAllocatorDepth(.fromInterned(fty_ip), zcu, depth + 1)) return true;
                 }
                 return false;
             },
@@ -2276,21 +2478,31 @@ const Checker = struct {
         if (depth >= 32 or isPoisonOrNone(ty)) return false;
         const u = unwrapOptAndErr(ty, zcu);
         if (isPoisonOrNone(u)) return false;
-        if (isMultiArrayListStruct(u, zcu)) return true;
+        if (isMultiArrayListStruct(u, zcu) or isArrayListStruct(u, zcu)) return true;
         return switch (u.zigTypeTag(zcu)) {
             .array => typeContainsMultiArrayListDepth(u.childType(zcu), zcu, depth + 1),
             .@"struct" => {
+                const ip = &zcu.intern_pool;
                 if (u.isTuple(zcu)) {
-                    const ip = &zcu.intern_pool;
                     const tuple = ip.indexToKey(u.toIntern()).tuple_type;
                     for (tuple.types.get(ip)) |fty_ip| {
                         if (typeContainsMultiArrayListDepth(.fromInterned(fty_ip), zcu, depth + 1)) return true;
                     }
                     return false;
                 }
-                const n = u.structFieldCount(zcu);
-                for (0..n) |i| {
-                    if (typeContainsMultiArrayListDepth(u.fieldType(i, zcu), zcu, depth + 1)) return true;
+                const st = ip.loadStructType(u.toIntern());
+                if (!ZestCommon.structFieldsAreResolved(st, ip)) return false;
+                for (st.field_types.get(ip)) |fty_ip| {
+                    if (typeContainsMultiArrayListDepth(.fromInterned(fty_ip), zcu, depth + 1)) return true;
+                }
+                return false;
+            },
+            .@"union" => {
+                const ip = &zcu.intern_pool;
+                const un = ip.loadUnionType(u.toIntern());
+                if (!ZestCommon.unionFieldsAreResolved(un, ip)) return false;
+                for (un.field_types.get(ip)) |fty_ip| {
+                    if (typeContainsMultiArrayListDepth(.fromInterned(fty_ip), zcu, depth + 1)) return true;
                 }
                 return false;
             },
@@ -2310,7 +2522,7 @@ const Checker = struct {
         if (depth >= 32 or isPoisonOrNone(ty)) return;
         const u = unwrapOptAndErr(ty, self.zcu);
         if (isPoisonOrNone(u)) return;
-        if (isMultiArrayListStruct(u, self.zcu)) {
+        if (isMultiArrayListStruct(u, self.zcu) or isArrayListStruct(u, self.zcu)) {
             try out.append(self.arena, .{
                 .def_inst = null,
                 .parent_inst = parent_inst,
@@ -2357,8 +2569,8 @@ const Checker = struct {
                 }
             },
             .@"struct" => {
+                const ip = &self.zcu.intern_pool;
                 if (u.isTuple(self.zcu)) {
-                    const ip = &self.zcu.intern_pool;
                     const tuple = ip.indexToKey(u.toIntern()).tuple_type;
                     for (tuple.types.get(ip), 0..) |fty_ip, fi| {
                         const fty: Type = .fromInterned(fty_ip);
@@ -2370,9 +2582,23 @@ const Checker = struct {
                     }
                     return;
                 }
-                const n = u.structFieldCount(self.zcu);
-                for (0..n) |fi| {
-                    const fty = u.fieldType(fi, self.zcu);
+                const st = ip.loadStructType(u.toIntern());
+                if (!ZestCommon.structFieldsAreResolved(st, ip)) return;
+                for (st.field_types.get(ip), 0..) |fty_ip, fi| {
+                    const fty: Type = .fromInterned(fty_ip);
+                    if (!typeContainsMultiArrayListDepth(fty, self.zcu, depth + 1)) continue;
+                    const proj: Projection = .{ .field = @intCast(fi) };
+                    const next_projs = try self.appendProj(sb_projs, proj);
+                    const next_place = try ZestPlace.appendProjToPlace(self.arena, cur_place, proj);
+                    try self.collectMultiArrayListAliasBorrows(fty, next_place, next_projs, parent_inst, out, depth + 1);
+                }
+            },
+            .@"union" => {
+                const ip = &self.zcu.intern_pool;
+                const un = ip.loadUnionType(u.toIntern());
+                if (!ZestCommon.unionFieldsAreResolved(un, ip)) return;
+                for (un.field_types.get(ip), 0..) |fty_ip, fi| {
+                    const fty: Type = .fromInterned(fty_ip);
                     if (!typeContainsMultiArrayListDepth(fty, self.zcu, depth + 1)) continue;
                     const proj: Projection = .{ .field = @intCast(fi) };
                     const next_projs = try self.appendProj(sb_projs, proj);
@@ -2384,26 +2610,129 @@ const Checker = struct {
         }
     }
 
-    fn propagateAllocatorArgEscape(self: *Checker, inst: Air.Inst.Index, args: []const Air.Inst.Ref) Allocator.Error!void {
-        const ip = &self.zcu.intern_pool;
-        var mem_alloc_arg_count: usize = 0;
-        var arena_src: ?EscapeSource = null;
-        for (args) |arg| {
-            const arg_ty = unwrapOptAndErr(self.air.typeOf(arg, ip), self.zcu);
-            if (isMemAllocatorType(arg_ty, self.zcu)) {
-                mem_alloc_arg_count += 1;
-                for (self.getEscape(arg)) |es| {
-                    if (es.kind == .arena_allocator) {
-                        arena_src = .{ .alloc_idx = es.alloc_idx, .kind = .arena_alloc };
-                        break;
+    fn collectArenaAllocatorEscapes(
+        self: *const Checker,
+        state: *const AnalysisState,
+        ref: Air.Inst.Ref,
+        ty: Type,
+        out: *std.ArrayList(EscapeSource),
+        depth: u8,
+    ) Allocator.Error!void {
+        if (depth >= 32 or isPoisonOrNone(ty)) return;
+        const u_ty = unwrapOptAndErr(ty, self.zcu);
+        if (isPoisonOrNone(u_ty)) return;
+        if (typeContainsMemAllocator(u_ty, self.zcu)) {
+            for (self.getEscape(ref)) |es| {
+                if (es.kind == .arena_allocator) {
+                    const converted: EscapeSource = .{ .alloc_idx = es.alloc_idx, .kind = .arena_alloc };
+                    var found = false;
+                    for (out.items) |ex| {
+                        if (ex.alloc_idx == converted.alloc_idx and ex.kind == converted.kind) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) try out.append(self.arena, converted);
+                }
+            }
+            if (ref.toIndex()) |ri| {
+                const iv = self.getInstVal(ri);
+                if (iv.agg_elems.len > 0) {
+                    const ip = &self.zcu.intern_pool;
+                    for (iv.agg_elems) |el| {
+                        try self.collectArenaAllocatorEscapes(state, el, self.air.typeOf(el, ip), out, depth + 1);
+                    }
+                }
+            }
+        } else if (isTypedPtrOrSlice(u_ty, self.zcu) and
+            typeContainsMemAllocator(u_ty.childType(self.zcu), self.zcu))
+        {
+            for (self.getPlaces(ref)) |p| {
+                if (p.root == .local_alloc and p.root.local_alloc < state.allocs.len) {
+                    for (state.allocs[p.root.local_alloc].escape_provs) |es| {
+                        if (es.kind == .arena_allocator) {
+                            const converted: EscapeSource = .{ .alloc_idx = es.alloc_idx, .kind = .arena_alloc };
+                            var found = false;
+                            for (out.items) |ex| {
+                                if (ex.alloc_idx == converted.alloc_idx and ex.kind == converted.kind) {
+                                    found = true;
+                                    break;
+                                }
+                            }
+                            if (!found) try out.append(self.arena, converted);
+                        }
                     }
                 }
             }
         }
-        if (arena_src != null and mem_alloc_arg_count == 1) {
-            const provs = try self.arena.alloc(EscapeSource, 1);
-            provs[0] = arena_src.?;
-            try self.setEscape(inst, provs);
+    }
+
+    fn collectNonAllocArgEscapes(
+        self: *const Checker,
+        state: *const AnalysisState,
+        ref: Air.Inst.Ref,
+        ty: Type,
+        out: *std.ArrayList(EscapeSource),
+        depth: u8,
+    ) Allocator.Error!void {
+        if (depth >= 32 or isPoisonOrNone(ty)) return;
+        for (self.getEscape(ref)) |es| {
+            switch (es.kind) {
+                .local_ref, .local_slice, .temporary, .arena_alloc => {
+                    var found = false;
+                    for (out.items) |ex| {
+                        if (ex.alloc_idx == es.alloc_idx and ex.kind == es.kind) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) try out.append(self.arena, es);
+                },
+                .arena_allocator => {},
+            }
+        }
+        const u_ty = unwrapOptAndErr(ty, self.zcu);
+        if (!isPoisonOrNone(u_ty) and isTypedPtrOrSlice(u_ty, self.zcu)) {
+            for (self.getPlaces(ref)) |p| {
+                if (p.root == .local_alloc and p.root.local_alloc < state.allocs.len) {
+                    for (state.allocs[p.root.local_alloc].escape_provs) |es| {
+                        switch (es.kind) {
+                            .local_ref, .local_slice, .temporary, .arena_alloc => {
+                                var found = false;
+                                for (out.items) |ex| {
+                                    if (ex.alloc_idx == es.alloc_idx and ex.kind == es.kind) {
+                                        found = true;
+                                        break;
+                                    }
+                                }
+                                if (!found) try out.append(self.arena, es);
+                            },
+                            .arena_allocator => {},
+                        }
+                    }
+                }
+            }
+        }
+        if (ref.toIndex()) |ri| {
+            const iv = self.getInstVal(ri);
+            if (iv.agg_elems.len > 0) {
+                const ip = &self.zcu.intern_pool;
+                for (iv.agg_elems) |el| {
+                    try self.collectNonAllocArgEscapes(state, el, self.air.typeOf(el, ip), out, depth + 1);
+                }
+            }
+        }
+    }
+
+    fn propagateAllocatorArgEscape(self: *Checker, state: *const AnalysisState, inst: Air.Inst.Index, args: []const Air.Inst.Ref) Allocator.Error!void {
+        const ip = &self.zcu.intern_pool;
+        var out: std.ArrayList(EscapeSource) = .empty;
+        for (args) |arg| {
+            try self.collectArenaAllocatorEscapes(state, arg, self.air.typeOf(arg, ip), &out, 0);
+        }
+        if (out.items.len > 0) {
+            const merged = try self.mergeEscapeLists(self.getEscape(inst.toRef()), out.items);
+            try self.setEscape(inst, merged);
         }
     }
 
@@ -2458,6 +2787,7 @@ const Checker = struct {
             if (opts.res_ty) |rt| {
                 if (typeCanContainPtrOrSlice(rt, self.zcu)) {
                     next.alloc_borrow_src = src_val.alloc_borrow_src;
+                    next.alloc_borrow_srcs = src_val.alloc_borrow_srcs;
                 }
             }
         }
@@ -2474,8 +2804,35 @@ const Checker = struct {
         val.global_ptr = self.getGlobalNav(ref);
         val.borrow_parent = borrow_parent_override;
         val.spill_parents = &.{};
-        val.alloc_borrow_src = null;
         return val;
+    }
+
+    fn mergeAllocBorrowSrcs(
+        self: *const Checker,
+        dst: *InstVal,
+        src_one: ?u32,
+        src_many: []const u32,
+    ) Allocator.Error!void {
+        var list: std.ArrayList(u32) = .empty;
+        for (dst.alloc_borrow_srcs) |id| {
+            try list.append(self.arena, id);
+        }
+        const addId = struct {
+            fn f(arena: Allocator, d: *InstVal, l: *std.ArrayList(u32), id: u32) Allocator.Error!void {
+                if (d.alloc_borrow_src == null) {
+                    d.alloc_borrow_src = id;
+                    return;
+                }
+                if (d.alloc_borrow_src.? == id) return;
+                for (l.items) |ex| {
+                    if (ex == id) return;
+                }
+                try l.append(arena, id);
+            }
+        }.f;
+        if (src_one) |id| try addId(self.arena, dst, &list, id);
+        for (src_many) |id| try addId(self.arena, dst, &list, id);
+        dst.alloc_borrow_srcs = list.items;
     }
 
     fn joinInstVal(
@@ -2493,6 +2850,7 @@ const Checker = struct {
         dst.field_borrows = try self.mergeBorrowLists(dst.field_borrows, src.field_borrows);
         dst.out_slice_paths = try self.mergeOutSlicePaths(dst.out_slice_paths, src.out_slice_paths);
         if (dst.borrow_parent == null) dst.borrow_parent = src.borrow_parent;
+        try self.mergeAllocBorrowSrcs(dst, src.alloc_borrow_src, src.alloc_borrow_srcs);
         dst.arg_ptr = dst.arg_ptr or src.arg_ptr;
         if (dst.global_ptr == null) dst.global_ptr = src.global_ptr;
         if (dst.agg_elems.len > 0 or src.agg_elems.len > 0) {
@@ -2513,37 +2871,77 @@ const Checker = struct {
         });
     }
 
+    fn appendSpillParent(self: *const Checker, list: []const Air.Inst.Index, p_opt: ?Air.Inst.Index) Allocator.Error![]const Air.Inst.Index {
+        const p = p_opt orelse return list;
+        for (list) |ex| {
+            if (ex == p) return list;
+        }
+        if (list.len >= 8) return list;
+        const out = try self.arena.alloc(Air.Inst.Index, list.len + 1);
+        @memcpy(out[0..list.len], list);
+        out[list.len] = p;
+        return out;
+    }
+
     fn finishBlockJoin(
         self: *Checker,
         state: *AnalysisState,
         inst: Air.Inst.Index,
         cur_pos: u32,
-    ) Allocator.Error!bool {
+        report_errors: bool,
+    ) Zcu.SemaError!bool {
         const join = self.block_joins.fetchRemove(inst).?.value;
         const join_state = join.state orelse return false;
         state.* = join_state;
         ZestPlace.popScopeBorrows(state, inst);
         try self.setInstVal(inst, join.res);
 
-        if (self.cur_is_zest and self.isLiveInFuture(inst, cur_pos) and
+        const end_pos = self.inst_end[@backingInt(inst)];
+        if (self.isAliasCheckActive() and self.isLiveInFuture(inst, cur_pos) and
             !self.isUsedOnlyForMemcpyOrMemmove(inst, 0))
         {
             const blk_ty = self.air.typeOfIndex(inst, &self.zcu.intern_pool);
-            if (join.has_borrow and join.res.places.len > 0 and isTypedPtrOrSlice(blk_ty, self.zcu)) {
-                const is_mut = isMutablePtrOrSlice(blk_ty, self.zcu);
-                for (join.res.places) |rp| {
-                    if (ZestPlace.isUnadornedOwnedCallBuf(rp)) continue;
-                    const is_slice = unwrapOptAndErr(blk_ty, self.zcu).isSlice(self.zcu) or ZestPlace.hasTrailingRange(rp);
-                    try state.borrows.append(self.arena, .{
-                        .def_inst = inst,
-                        .parent_inst = join.res.borrow_parent,
-                        .place = rp,
-                        .is_mut = is_mut,
-                        .is_slice = is_slice,
-                        .scope_inst = self.currentScopeInst(),
-                        .has_been_used = true,
-                        .loc = self.currentLoc(),
-                    });
+            if (join.res.places.len > 0 and isTypedPtrOrSlice(blk_ty, self.zcu)) {
+                const copy_src_call = self.usedOnlyAsCopyOverlapSource(inst, 0);
+                const skip_copy_dest_ref: ?Air.Inst.Ref = if (copy_src_call) |cc| self.air.unwrapCall(cc).args[0] else null;
+                const is_mut = copy_src_call == null and isMutablePtrOrSlice(blk_ty, self.zcu);
+                const skip_for_imm = self.isImmediateLoadChain(inst, end_pos) or
+                    (is_mut and self.isImmediateReadOnlyCoercionChain(inst, end_pos));
+                if (!skip_for_imm) {
+                    const check_pos = if (end_pos > cur_pos) end_pos else cur_pos;
+                    self.pruneDeadBorrows(state, check_pos);
+                    for (join.res.places) |rp| {
+                        if (ZestPlace.isUnadornedOwnedCallBuf(rp)) continue;
+                        const is_slice = unwrapOptAndErr(blk_ty, self.zcu).isSlice(self.zcu) or ZestPlace.hasTrailingRange(rp);
+                        try self.checkBorrowConflictEx(
+                            state,
+                            rp,
+                            is_mut,
+                            is_slice,
+                            inst.toRef(),
+                            false,
+                            false,
+                            false,
+                            null,
+                            skip_copy_dest_ref,
+                            check_pos,
+                            report_errors,
+                        );
+                    }
+                    for (join.res.places) |rp| {
+                        if (ZestPlace.isUnadornedOwnedCallBuf(rp)) continue;
+                        const is_slice = unwrapOptAndErr(blk_ty, self.zcu).isSlice(self.zcu) or ZestPlace.hasTrailingRange(rp);
+                        try state.borrows.append(self.arena, .{
+                            .def_inst = inst,
+                            .parent_inst = join.res.borrow_parent,
+                            .place = rp,
+                            .is_mut = is_mut,
+                            .is_slice = is_slice,
+                            .scope_inst = self.currentScopeInst(),
+                            .has_been_used = true,
+                            .loc = self.currentLoc(),
+                        });
+                    }
                 }
             } else if (join.res.split_pair) |rsp| {
                 for ([_][]const Place{ rsp.left, rsp.right }) |side_places| {
@@ -2628,6 +3026,7 @@ const Checker = struct {
             slot.state = cloned;
         }
         try self.joinInstVal(&slot.res, incoming, res_ty);
+        slot.res.spill_parents = try self.appendSpillParent(slot.res.spill_parents, result_ref.toIndex());
         slot.has_borrow = slot.has_borrow or res_has_borrow;
     }
 
@@ -2750,11 +3149,113 @@ const Checker = struct {
         return false;
     }
 
+    fn isIdentChar(c: u8) bool {
+        return std.ascii.isAlphanumeric(c) or c == '_';
+    }
+
+    fn locSourceSlice(self: *const Checker, loc: DbgLoc) ?[]const u8 {
+        if (!loc.has_dbg) return null;
+        const ip = &self.zcu.intern_pool;
+        const tracked = ip.getNav(loc.nav).srcInst(ip);
+        const resolved = tracked.resolveFull(ip) orelse return null;
+        const file = self.zcu.fileByIndex(resolved.file);
+        const source = file.getSource(self.zcu) catch return null;
+        const target_line = self.zcu.navSrcLine(loc.nav) + loc.line;
+        var byte_off: usize = 0;
+        var line_num: u32 = 0;
+        while (line_num < target_line and byte_off < source.len) : (byte_off += 1) {
+            if (source[byte_off] == '\n') line_num += 1;
+        }
+        byte_off += loc.column;
+        if (byte_off >= source.len) return null;
+        return source[byte_off..];
+    }
+
+    fn locStartsWithIdent(self: *const Checker, loc: DbgLoc, ident: []const u8) bool {
+        const rest = self.locSourceSlice(loc) orelse return false;
+        if (!std.mem.startsWith(u8, rest, ident)) return false;
+        return rest.len == ident.len or !isIdentChar(rest[ident.len]);
+    }
+
+    fn locExprMentionsIdent(self: *const Checker, loc: DbgLoc, ident: []const u8) bool {
+        const rest = self.locSourceSlice(loc) orelse return false;
+        const limit = @min(rest.len, 256);
+        const end = std.mem.indexOfScalar(u8, rest[0..limit], ';') orelse limit;
+        const stmt = rest[0..end];
+        var pos: usize = 0;
+        while (std.mem.indexOfPos(u8, stmt, pos, ident)) |idx| {
+            const left_ok = idx == 0 or !isIdentChar(stmt[idx - 1]);
+            const right_idx = idx + ident.len;
+            const right_ok = right_idx >= stmt.len or !isIdentChar(stmt[right_idx]);
+            if (left_ok and right_ok) return true;
+            pos = idx + 1;
+        }
+        return false;
+    }
+
+    fn isNamedDirectBorrowLive(self: *const Checker, b: Borrow, cur_pos: u32) bool {
+        const alloc_inst = b.named_alloc_inst orelse return true;
+        const name = b.named_borrow_name orelse return true;
+        const idx = @backingInt(alloc_inst);
+        const uses: []const u32 = if (idx < self.use_offsets.len - 1) blk: {
+            const start = self.use_offsets[idx];
+            const end = self.use_offsets[idx + 1];
+            break :blk self.use_positions[start..end];
+        } else &.{};
+        const inline_uses: []const InlineArgUse = if (self.inline_arg_uses.getPtr(alloc_inst)) |l| l.items else &.{};
+        if (uses.len == 0 and inline_uses.len == 0) return false;
+        const def_pos = self.inst_pos[idx];
+
+        var lo: u32 = cur_pos + 1;
+        var i: usize = self.scope_stack.items.len;
+        while (i > 0) {
+            i -= 1;
+            const frame = self.scope_stack.items[i];
+            if (frame.kind == .loop and def_pos < frame.start_pos) {
+                for (uses) |upos| {
+                    if (upos >= frame.start_pos and upos <= frame.end_pos and upos < self.pos_to_inst.len) {
+                        const u_inst = self.pos_to_inst[upos];
+                        if (self.locExprMentionsIdent(self.inst_dbg[@backingInt(u_inst)], name)) return true;
+                    }
+                }
+                for (inline_uses) |iau| {
+                    if (iau.use_pos >= frame.start_pos and iau.use_pos <= frame.end_pos) {
+                        if (self.locExprMentionsIdent(iau.callsite_loc, name)) return true;
+                    }
+                }
+            } else {
+                for (uses) |upos| {
+                    if (upos >= lo and upos <= frame.end_pos and upos < self.pos_to_inst.len) {
+                        const u_inst = self.pos_to_inst[upos];
+                        if (self.locExprMentionsIdent(self.inst_dbg[@backingInt(u_inst)], name)) return true;
+                    }
+                }
+                for (inline_uses) |iau| {
+                    if (!self.locExprMentionsIdent(iau.callsite_loc, name)) continue;
+                    if (iau.use_pos >= lo and iau.use_pos <= frame.end_pos) return true;
+                    if (cur_pos >= iau.use_pos and cur_pos <= iau.blk_end) {
+                        for (uses) |upos| {
+                            if (upos >= lo and upos <= iau.blk_end and upos < self.pos_to_inst.len) {
+                                const u_inst = self.pos_to_inst[upos];
+                                if (self.locExprMentionsIdent(self.inst_dbg[@backingInt(u_inst)], iau.param_name)) return true;
+                            }
+                        }
+                    }
+                }
+            }
+            if (frame.never_resumes_parent) break;
+            lo = frame.container_end_pos + 1;
+        }
+        return false;
+    }
+
     fn pruneDeadBorrows(self: *const Checker, state: *AnalysisState, cur_pos: u32) void {
         var write_idx: usize = 0;
         for (state.borrows.items) |b| {
             if (b.def_inst) |di| {
                 if (!self.isLiveInFuture(di, cur_pos)) continue;
+            } else if (b.named_borrow_name != null) {
+                if (!self.isNamedDirectBorrowLive(b, cur_pos)) continue;
             }
             state.borrows.items[write_idx] = b;
             write_idx += 1;
@@ -2934,6 +3435,7 @@ const Checker = struct {
 
     const classifyPoolCall = ZestCommon.classifyPoolCall;
     const isMultiArrayListStruct = ZestCommon.isMultiArrayListStruct;
+    const isArrayListStruct = ZestCommon.isArrayListStruct;
     const isMultiArrayListSliceStruct = ZestCommon.isMultiArrayListSliceStruct;
 
     fn isMultiArrayListSliceCall(self: *const Checker, callee: Air.Inst.Ref, args: []const Air.Inst.Ref, ret_ty: Type) bool {
@@ -2984,7 +3486,6 @@ const Checker = struct {
         if (args.len < 1) return null;
         const zcu = self.zcu;
         const ip = &zcu.intern_pool;
-        const Value = @import("Value.zig");
         const callee_ip = callee.toInterned() orelse return null;
         const nav = Value.fromInterned(callee_ip).pointerNav(zcu) orelse return null;
         const resolved = ip.getNav(nav).resolved orelse return null;
@@ -3053,6 +3554,735 @@ const Checker = struct {
         }
     }
 
+    const ZirParamOrigin = union(enum) {
+        none,
+        self_ptr,
+        self_slot,
+        field_mask: u64,
+
+        fn merge(a: ZirParamOrigin, b: ZirParamOrigin) ZirParamOrigin {
+            return switch (a) {
+                .none => b,
+                .self_ptr => .self_ptr,
+                .self_slot => switch (b) {
+                    .none, .self_slot => .self_slot,
+                    else => .self_ptr,
+                },
+                .field_mask => |ma| switch (b) {
+                    .none => a,
+                    .self_ptr, .self_slot => .self_ptr,
+                    .field_mask => |mb| .{ .field_mask = ma | mb },
+                },
+            };
+        }
+    };
+
+    const ZirParam0Summary = struct {
+        ret_fields_mask: u64 = 0,
+        ret_unknown: bool = false,
+        mut_fields_mask: u64 = 0,
+        read_fields_mask: u64 = 0,
+        access_unknown: bool = false,
+    };
+
+    const ZirMethodTarget = struct {
+        zir: *const Zir,
+        fn_inst: Zir.Inst.Index,
+    };
+
+    const ZirParamCtx = struct {
+        arena: Allocator,
+        zcu: *Zcu,
+        zir: *const Zir,
+        struct_ty: Type,
+        nfields: usize,
+        field_can_ptr_mask: u64,
+        origins: std.AutoHashMapUnmanaged(Zir.Inst.Index, ZirParamOrigin) = .empty,
+        summary: ZirParam0Summary = .{},
+        depth: u8,
+
+        fn getOrigin(self: *const ZirParamCtx, ref: Zir.Inst.Ref) ZirParamOrigin {
+            if (ref == .none) return .none;
+            const inst = ref.toIndex() orelse return .none;
+            return self.origins.get(inst) orelse .none;
+        }
+
+        fn putOrigin(self: *ZirParamCtx, inst: Zir.Inst.Index, orig: ZirParamOrigin) bool {
+            if (orig == .none) return true;
+            const gop = self.origins.getOrPut(self.arena, inst) catch return false;
+            if (gop.found_existing) {
+                gop.value_ptr.* = gop.value_ptr.merge(orig);
+            } else {
+                gop.value_ptr.* = orig;
+            }
+            return true;
+        }
+
+        fn resolveStructFieldIdx(self: *const ZirParamCtx, fname: []const u8) ?u6 {
+            const ip = &self.zcu.intern_pool;
+            for (0..self.nfields) |fi| {
+                const fn_str = (self.struct_ty.structFieldName(fi, self.zcu).unwrap() orelse continue).toSlice(ip);
+                if (std.mem.eql(u8, fn_str, fname)) return @intCast(fi);
+            }
+            return null;
+        }
+
+        fn walkArgSliceAndCheckNone(self: *ZirParamCtx, body: []const Zir.Inst.Index) bool {
+            if (!self.walkBody(body)) return false;
+            if (body.len == 0) return true;
+            const last = body[body.len - 1];
+            const tags = self.zir.instructions.items(.tag);
+            const datas = self.zir.instructions.items(.data);
+            if (tags[@backingInt(last)] == .break_inline or tags[@backingInt(last)] == .@"break") {
+                return self.getOrigin(datas[@backingInt(last)].@"break".operand) == .none;
+            }
+            return self.getOrigin(last.toRef()) == .none;
+        }
+
+        fn lookupMethodZir(self: *const ZirParamCtx, method_name: []const u8) ?ZirMethodTarget {
+            const ip = &self.zcu.intern_pool;
+            const ns_idx = self.struct_ty.getNamespace(self.zcu).unwrap() orelse return null;
+            const ns = self.zcu.namespacePtr(ns_idx);
+            for ([_][]const InternPool.Nav.Index{ ns.pub_decls.keys(), ns.priv_decls.keys() }) |navs| {
+                for (navs) |nav| {
+                    const nav_obj = ip.getNav(nav);
+                    if (!std.mem.eql(u8, nav_obj.name.toSlice(ip), method_name)) continue;
+                    if (nav_obj.resolved) |resolved| {
+                        if (resolved.value != .none and ip.indexToKey(resolved.value) == .func) {
+                            const f_res = self.zcu.funcInfo(resolved.value).zir_body_inst.resolveFull(ip) orelse return null;
+                            const mzir = &(self.zcu.fileByIndex(f_res.file).zir orelse return null);
+                            return .{ .zir = mzir, .fn_inst = f_res.inst };
+                        }
+                    }
+                    if (nav_obj.analysis) |an| {
+                        const d_res = an.zir_index.resolveFull(ip) orelse return null;
+                        const mzir = &(self.zcu.fileByIndex(d_res.file).zir orelse return null);
+                        const mtags = mzir.instructions.items(.tag);
+                        const mdatas = mzir.instructions.items(.data);
+                        if (mtags[@backingInt(d_res.inst)] != .declaration) return null;
+                        const decl = mzir.getDeclaration(d_res.inst);
+                        const vb = decl.value_body orelse return null;
+                        if (vb.len == 0) return null;
+                        const last = vb[vb.len - 1];
+                        const cand: Zir.Inst.Index = switch (mtags[@backingInt(last)]) {
+                            .break_inline, .@"break" => blk: {
+                                const op = mdatas[@backingInt(last)].@"break".operand;
+                                if (op == .none) return null;
+                                break :blk op.toIndex() orelse return null;
+                            },
+                            .func, .func_inferred, .func_fancy => last,
+                            else => return null,
+                        };
+                        switch (mtags[@backingInt(cand)]) {
+                            .func, .func_inferred, .func_fancy => return .{ .zir = mzir, .fn_inst = cand },
+                            else => return null,
+                        }
+                    }
+                    return null;
+                }
+            }
+            return null;
+        }
+
+        fn walkBody(self: *ZirParamCtx, body: []const Zir.Inst.Index) bool {
+            const tags = self.zir.instructions.items(.tag);
+            const datas = self.zir.instructions.items(.data);
+            for (body, 0..) |inst, b_i| {
+                const idx = @backingInt(inst);
+                const tag = tags[idx];
+                const data = datas[idx];
+                const fail_here = false;
+                _ = .{ b_i, fail_here };
+                switch (tag) {
+                    .dbg_stmt,
+                    .dbg_var_ptr,
+                    .dbg_var_val,
+                    .save_err_ret_index,
+                    .restore_err_ret_index_unconditional,
+                    .restore_err_ret_index_fn_entry,
+                    .check_comptime_control_flow,
+                    .repeat,
+                    .repeat_inline,
+                    .@"unreachable",
+                    .ret_err_value,
+                    .ret_type,
+                    .ret_ptr,
+                    .int,
+                    .int_big,
+                    .float,
+                    .float128,
+                    .str,
+                    .enum_literal,
+                    .error_value,
+                    .decl_val,
+                    .decl_ref,
+                    .typeof,
+                    .int_type,
+                    .ptr_type,
+                    .optional_type,
+                    .error_union_type,
+                    .array_type,
+                    .array_type_sentinel,
+                    .vector_type,
+                    .elem_type,
+                    .indexable_ptr_elem_type,
+                    .splat_op_result_ty,
+                    .from_backing_int_arg_ty,
+                    .alloc,
+                    .alloc_mut,
+                    .alloc_inferred,
+                    .alloc_inferred_mut,
+                    .resolve_inferred_alloc,
+                    .struct_init_empty,
+                    .struct_init_empty_result,
+                    .struct_init_empty_ref_result,
+                    .struct_init_field_type,
+                    .param,
+                    .param_comptime,
+                    .param_anytype,
+                    .param_anytype_comptime,
+                    => {},
+
+                    .extended => switch (data.extended.opcode) {
+                        .this, .ret_addr, .in_comptime, .dbg_empty_stmt, .branch_hint, .std_lang_value, .inplace_arith_result_ty => {},
+                        .restore_err_ret_index => {},
+                        .ptr_cast_full => {
+                            const extra = self.zir.extraData(Zir.Inst.BinNode, data.extended.operand).data;
+                            if (!self.putOrigin(inst, self.getOrigin(extra.rhs))) return false;
+                        },
+                        .ptr_cast_no_dest => {
+                            const extra = self.zir.extraData(Zir.Inst.UnNode, data.extended.operand).data;
+                            if (!self.putOrigin(inst, self.getOrigin(extra.operand))) return false;
+                        },
+                        else => return false,
+                    },
+
+                    .as_node, .as_shift_operand => {
+                        const extra = self.zir.extraData(Zir.Inst.As, data.pl_node.payload_index).data;
+                        if (self.getOrigin(extra.dest_type) != .none) return false;
+                        if (!self.putOrigin(inst, self.getOrigin(extra.operand))) return false;
+                    },
+
+                    .make_ptr_const,
+                    .validate_const,
+                    .opt_eu_base_ptr_init,
+                    .ensure_result_used,
+                    .ensure_result_non_error,
+                    .ensure_err_union_payload_void,
+                    .optional_payload_safe,
+                    .optional_payload_unsafe,
+                    .optional_payload_safe_ptr,
+                    .optional_payload_unsafe_ptr,
+                    .err_union_payload_unsafe,
+                    .err_union_payload_unsafe_ptr,
+                    .err_union_code,
+                    .err_union_code_ptr,
+                    => {
+                        if (!self.putOrigin(inst, self.getOrigin(data.un_node.operand))) return false;
+                    },
+
+                    .validate_ref_ty => {
+                        if (self.getOrigin(data.un_tok.operand) != .none) return false;
+                    },
+
+                    .load => {
+                        switch (self.getOrigin(data.un_node.operand)) {
+                            .none => {},
+                            .self_slot => {
+                                if (!self.putOrigin(inst, .self_ptr)) return false;
+                            },
+                            .self_ptr => return false,
+                            .field_mask => |m| {
+                                self.summary.read_fields_mask |= m;
+                                if ((m & self.field_can_ptr_mask) != 0) return false;
+                            },
+                        }
+                    },
+
+                    .is_non_null, .is_non_null_ptr, .is_non_err, .is_non_err_ptr, .ret_is_non_err => {
+                        switch (self.getOrigin(data.un_node.operand)) {
+                            .none => {},
+                            .self_ptr, .self_slot => return false,
+                            .field_mask => |m| {
+                                if (tag == .is_non_null_ptr or tag == .is_non_err_ptr) {
+                                    self.summary.read_fields_mask |= m;
+                                }
+                            },
+                        }
+                    },
+
+                    .bool_not, .bit_not, .negate, .negate_wrap, .typeof_log2_int_type => {
+                        if (self.getOrigin(data.un_node.operand) != .none) return false;
+                    },
+
+                    .field_ptr, .field_ptr_load => {
+                        const extra = self.zir.extraData(Zir.Inst.Field, data.pl_node.payload_index).data;
+                        const fname = self.zir.nullTerminatedString(extra.field_name_start);
+                        switch (self.getOrigin(extra.lhs)) {
+                            .none => {},
+                            .self_ptr, .self_slot => {
+                                const fi = self.resolveStructFieldIdx(fname) orelse return false;
+                                const bit = @as(u64, 1) << fi;
+                                self.summary.read_fields_mask |= bit;
+                                if (tag == .field_ptr) {
+                                    if (!self.putOrigin(inst, .{ .field_mask = bit })) return false;
+                                } else {
+                                    if ((bit & self.field_can_ptr_mask) != 0) return false;
+                                }
+                            },
+                            .field_mask => |m| {
+                                self.summary.read_fields_mask |= m;
+                                if (tag == .field_ptr) {
+                                    if (!self.putOrigin(inst, .{ .field_mask = m })) return false;
+                                } else {
+                                    if ((m & self.field_can_ptr_mask) != 0) return false;
+                                }
+                            },
+                        }
+                    },
+
+                    .elem_ptr, .elem_ptr_node, .elem_ptr_load => {
+                        const extra = self.zir.extraData(Zir.Inst.Bin, data.pl_node.payload_index).data;
+                        if (self.getOrigin(extra.rhs) != .none) return false;
+                        switch (self.getOrigin(extra.lhs)) {
+                            .none => {},
+                            .self_ptr, .self_slot => return false,
+                            .field_mask => |m| {
+                                self.summary.read_fields_mask |= m;
+                                if (tag == .elem_ptr_load) {
+                                    if ((m & self.field_can_ptr_mask) != 0) return false;
+                                } else {
+                                    if (!self.putOrigin(inst, .{ .field_mask = m })) return false;
+                                }
+                            },
+                        }
+                    },
+
+                    .elem_val => {
+                        const extra = self.zir.extraData(Zir.Inst.Bin, data.pl_node.payload_index).data;
+                        if (self.getOrigin(extra.rhs) != .none) return false;
+                        switch (self.getOrigin(extra.lhs)) {
+                            .none => {},
+                            .self_ptr, .self_slot => return false,
+                            .field_mask => |m| {
+                                self.summary.read_fields_mask |= m;
+                                if ((m & self.field_can_ptr_mask) != 0) return false;
+                            },
+                        }
+                    },
+
+                    .elem_val_imm => {
+                        switch (self.getOrigin(data.elem_val_imm.operand)) {
+                            .none => {},
+                            .self_ptr, .self_slot => return false,
+                            .field_mask => |m| {
+                                self.summary.read_fields_mask |= m;
+                                if ((m & self.field_can_ptr_mask) != 0) return false;
+                            },
+                        }
+                    },
+
+                    .slice_start => {
+                        const extra = self.zir.extraData(Zir.Inst.SliceStart, data.pl_node.payload_index).data;
+                        if (self.getOrigin(extra.start) != .none) return false;
+                        switch (self.getOrigin(extra.lhs)) {
+                            .none => {},
+                            .self_ptr, .self_slot => return false,
+                            .field_mask => |m| {
+                                self.summary.read_fields_mask |= m;
+                                if (!self.putOrigin(inst, .{ .field_mask = m })) return false;
+                            },
+                        }
+                    },
+
+                    .slice_end => {
+                        const extra = self.zir.extraData(Zir.Inst.SliceEnd, data.pl_node.payload_index).data;
+                        if (self.getOrigin(extra.start) != .none or self.getOrigin(extra.end) != .none) return false;
+                        switch (self.getOrigin(extra.lhs)) {
+                            .none => {},
+                            .self_ptr, .self_slot => return false,
+                            .field_mask => |m| {
+                                self.summary.read_fields_mask |= m;
+                                if (!self.putOrigin(inst, .{ .field_mask = m })) return false;
+                            },
+                        }
+                    },
+
+                    .slice_length => {
+                        const extra = self.zir.extraData(Zir.Inst.SliceLength, data.pl_node.payload_index).data;
+                        if (self.getOrigin(extra.start) != .none or self.getOrigin(extra.len) != .none or self.getOrigin(extra.sentinel) != .none) return false;
+                        switch (self.getOrigin(extra.lhs)) {
+                            .none => {},
+                            .self_ptr, .self_slot => return false,
+                            .field_mask => |m| {
+                                self.summary.read_fields_mask |= m;
+                                if (!self.putOrigin(inst, .{ .field_mask = m })) return false;
+                            },
+                        }
+                    },
+
+                    .slice_sentinel => {
+                        const extra = self.zir.extraData(Zir.Inst.SliceSentinel, data.pl_node.payload_index).data;
+                        if (self.getOrigin(extra.start) != .none or self.getOrigin(extra.end) != .none or self.getOrigin(extra.sentinel) != .none) return false;
+                        switch (self.getOrigin(extra.lhs)) {
+                            .none => {},
+                            .self_ptr, .self_slot => return false,
+                            .field_mask => |m| {
+                                self.summary.read_fields_mask |= m;
+                                if (!self.putOrigin(inst, .{ .field_mask = m })) return false;
+                            },
+                        }
+                    },
+
+                    .store_node, .store_to_inferred_ptr => {
+                        const extra = self.zir.extraData(Zir.Inst.Bin, data.pl_node.payload_index).data;
+                        if (self.getOrigin(extra.rhs) != .none) return false;
+                        switch (self.getOrigin(extra.lhs)) {
+                            .none => {},
+                            .self_ptr, .self_slot => return false,
+                            .field_mask => |m| {
+                                self.summary.mut_fields_mask |= m;
+                            },
+                        }
+                    },
+
+                    .ret_node => {
+                        switch (self.getOrigin(data.un_node.operand)) {
+                            .none => {},
+                            .self_ptr, .self_slot => return false,
+                            .field_mask => |m| {
+                                self.summary.ret_fields_mask |= m;
+                            },
+                        }
+                    },
+
+                    .ret_implicit => {
+                        switch (self.getOrigin(data.un_tok.operand)) {
+                            .none => {},
+                            .self_ptr, .self_slot => return false,
+                            .field_mask => |m| {
+                                self.summary.ret_fields_mask |= m;
+                            },
+                        }
+                    },
+
+                    .ret_load => {
+                        if (self.getOrigin(data.un_node.operand) != .none) return false;
+                    },
+
+                    .block, .block_inline, .loop => {
+                        const extra = self.zir.extraData(Zir.Inst.Block, data.pl_node.payload_index);
+                        const sub_body = self.zir.bodySlice(extra.end, extra.data.body_len);
+                        if (!self.walkBody(sub_body)) return false;
+                    },
+
+                    .@"break", .break_inline => {
+                        const extra = self.zir.extraData(Zir.Inst.Break, data.@"break".payload_index).data;
+                        const orig = self.getOrigin(data.@"break".operand);
+                        if (!self.putOrigin(extra.block_inst, orig)) return false;
+                    },
+
+                    .condbr, .condbr_inline => {
+                        const extra = self.zir.extraData(Zir.Inst.CondBr, data.pl_node.payload_index);
+                        if (self.getOrigin(extra.data.condition) != .none) return false;
+                        const then_body = self.zir.bodySlice(extra.end, extra.data.then_body_len);
+                        const else_body = self.zir.bodySlice(extra.end + then_body.len, extra.data.else_body_len);
+                        if (!self.walkBody(then_body)) return false;
+                        if (!self.walkBody(else_body)) return false;
+                    },
+
+                    .bool_br_and, .bool_br_or => {
+                        const extra = self.zir.extraData(Zir.Inst.BoolBr, data.pl_node.payload_index);
+                        if (self.getOrigin(extra.data.lhs) != .none) return false;
+                        const sub_body = self.zir.bodySlice(extra.end, extra.data.body_len);
+                        if (!self.walkBody(sub_body)) return false;
+                    },
+
+                    .@"try", .try_ptr => {
+                        const extra = self.zir.extraData(Zir.Inst.Try, data.pl_node.payload_index);
+                        const orig = self.getOrigin(extra.data.operand);
+                        const err_body = self.zir.bodySlice(extra.end, extra.data.body_len);
+                        if (!self.walkBody(err_body)) return false;
+                        if (!self.putOrigin(inst, orig)) return false;
+                    },
+
+                    .switch_block, .switch_block_ref, .switch_block_err_union => {
+                        const sw = self.zir.getSwitchBlock(inst);
+                        const main_orig = self.getOrigin(sw.main_operand);
+                        if (sw.payload_capture_placeholder.unwrap()) |ph| {
+                            if (!self.putOrigin(ph, main_orig)) return false;
+                        }
+                        if (sw.non_err_case) |ne| {
+                            if (ne.capture == .by_ref or ne.capture == .by_val) {
+                                // Payload capture is tracked at `payload_capture_placeholder` above if present.
+                            }
+                            if (!self.walkBody(ne.body)) return false;
+                        }
+                        if (sw.else_case) |ec| {
+                            if (!self.walkBody(ec.body)) return false;
+                        }
+                        var extra_index = sw.end;
+                        var it = sw.iterateCases();
+                        while (it.next()) |c| {
+                            const prong_body = self.zir.bodySlice(extra_index, c.prong_info.body_len);
+                            extra_index += prong_body.len;
+                            for (c.item_infos) |ii| {
+                                if (ii.kind == .body_len) {
+                                    const ib = self.zir.bodySlice(extra_index, ii.data);
+                                    extra_index += ib.len;
+                                    if (!self.walkBody(ib)) return false;
+                                }
+                            }
+                            for (c.range_infos) |ri| {
+                                if (ri[0].kind == .body_len) {
+                                    const fb = self.zir.bodySlice(extra_index, ri[0].data);
+                                    extra_index += fb.len;
+                                    if (!self.walkBody(fb)) return false;
+                                }
+                                if (ri[1].kind == .body_len) {
+                                    const lb = self.zir.bodySlice(extra_index, ri[1].data);
+                                    extra_index += lb.len;
+                                    if (!self.walkBody(lb)) return false;
+                                }
+                            }
+                            if (!self.walkBody(prong_body)) return false;
+                        }
+                    },
+
+                    .for_len => {
+                        const extra = self.zir.extraData(Zir.Inst.MultiOp, data.pl_node.payload_index);
+                        const all_args = self.zir.refSlice(extra.end, extra.data.operands_len);
+                        const arg_pairs: []const [2]Zir.Inst.Ref = @as([*]const [2]Zir.Inst.Ref, @ptrCast(all_args))[0..@divExact(all_args.len, 2)];
+                        for (arg_pairs) |pair| {
+                            if (pair[1] == .none and pair[0] != .none) {
+                                switch (self.getOrigin(pair[0])) {
+                                    .none => {},
+                                    .self_ptr, .self_slot => return false,
+                                    .field_mask => |m| self.summary.read_fields_mask |= m,
+                                }
+                            } else {
+                                if (self.getOrigin(pair[0]) != .none or self.getOrigin(pair[1]) != .none) return false;
+                            }
+                        }
+                    },
+
+                    .cmp_lt,
+                    .cmp_lte,
+                    .cmp_eq,
+                    .cmp_gte,
+                    .cmp_gt,
+                    .cmp_neq,
+                    .add,
+                    .addwrap,
+                    .add_sat,
+                    .add_unsafe,
+                    .sub,
+                    .subwrap,
+                    .sub_sat,
+                    .mul,
+                    .mulwrap,
+                    .mul_sat,
+                    .div,
+                    .div_exact,
+                    .div_floor,
+                    .div_ceil,
+                    .div_trunc,
+                    .mod,
+                    .rem,
+                    .mod_rem,
+                    .shl,
+                    .shl_exact,
+                    .shl_sat,
+                    .shr,
+                    .shr_exact,
+                    .bit_and,
+                    .bit_or,
+                    .xor,
+                    => {
+                        const extra = self.zir.extraData(Zir.Inst.Bin, data.pl_node.payload_index).data;
+                        const lo = self.getOrigin(extra.lhs);
+                        const ro = self.getOrigin(extra.rhs);
+                        if (tag == .cmp_eq or tag == .cmp_neq) {
+                            if (lo == .self_ptr or lo == .self_slot or ro == .self_ptr or ro == .self_slot) return false;
+                        } else {
+                            if (lo != .none or ro != .none) return false;
+                        }
+                    },
+
+                    .struct_init => {
+                        const extra = self.zir.extraData(Zir.Inst.StructInit, data.pl_node.payload_index);
+                        const items: []const Zir.Inst.StructInit.Item = @ptrCast(self.zir.extra[extra.end..][0 .. extra.data.fields_len * 2]);
+                        for (items) |item| {
+                            if (self.getOrigin(item.init) != .none) return false;
+                        }
+                    },
+
+                    .struct_init_anon, .struct_init_ref => {
+                        const extra = self.zir.extraData(Zir.Inst.StructInitAnon, data.pl_node.payload_index);
+                        const items: []const Zir.Inst.StructInitAnon.Item = @ptrCast(self.zir.extra[extra.end..][0 .. extra.data.fields_len * 2]);
+                        for (items) |item| {
+                            if (self.getOrigin(item.init) != .none) return false;
+                        }
+                    },
+
+                    .field_call => {
+                        const extra = self.zir.extraData(Zir.Inst.FieldCall, data.pl_node.payload_index);
+                        const args_len = extra.data.flags.args_len;
+                        const args_body: []const Zir.Inst.Index = @ptrCast(self.zir.extra[extra.end..]);
+                        var arg_start: u32 = args_len;
+                        for (0..args_len) |ai| {
+                            const arg_end: u32 = @backingInt(args_body[ai]);
+                            const arg_body = args_body[arg_start..arg_end];
+                            if (!self.walkArgSliceAndCheckNone(arg_body)) return false;
+                            arg_start = arg_end;
+                        }
+                        switch (self.getOrigin(extra.data.obj_ptr)) {
+                            .none => {},
+                            .self_ptr, .self_slot => {
+                                const mname = self.zir.nullTerminatedString(extra.data.field_name_start);
+                                const target = self.lookupMethodZir(mname) orelse return false;
+                                const sub = summarizeZirBodyParam0(self.arena, self.zcu, target.zir, target.fn_inst, self.struct_ty, self.nfields, self.field_can_ptr_mask, self.depth + 1) orelse return false;
+                                if (sub.access_unknown or sub.ret_unknown) return false;
+                                self.summary.mut_fields_mask |= sub.mut_fields_mask;
+                                self.summary.read_fields_mask |= sub.read_fields_mask;
+                                if (sub.ret_fields_mask != 0) {
+                                    if (!self.putOrigin(inst, .{ .field_mask = sub.ret_fields_mask })) return false;
+                                }
+                            },
+                            .field_mask => |m| {
+                                self.summary.mut_fields_mask |= m;
+                                self.summary.read_fields_mask |= m;
+                                if ((m & self.field_can_ptr_mask) != 0) return false;
+                            },
+                        }
+                    },
+
+                    .call => {
+                        const extra = self.zir.extraData(Zir.Inst.Call, data.pl_node.payload_index);
+                        if (self.getOrigin(extra.data.callee) != .none) return false;
+                        const args_len = extra.data.flags.args_len;
+                        const args_body: []const Zir.Inst.Index = @ptrCast(self.zir.extra[extra.end..]);
+                        var arg_start: u32 = args_len;
+                        for (0..args_len) |ai| {
+                            const arg_end: u32 = @backingInt(args_body[ai]);
+                            const arg_body = args_body[arg_start..arg_end];
+                            if (!self.walkArgSliceAndCheckNone(arg_body)) return false;
+                            arg_start = arg_end;
+                        }
+                    },
+
+                    .ref => {
+                        switch (self.getOrigin(data.un_tok.operand)) {
+                            .none => {},
+                            .self_ptr => {
+                                if (!self.putOrigin(inst, .self_slot)) return false;
+                            },
+                            .self_slot => return false,
+                            .field_mask => |m| {
+                                if (!self.putOrigin(inst, .{ .field_mask = m })) return false;
+                            },
+                        }
+                    },
+
+                    else => return false,
+                }
+            }
+            return true;
+        }
+    };
+
+    fn summarizeZirBodyParam0(
+        arena: Allocator,
+        zcu: *Zcu,
+        zir: *const Zir,
+        fn_inst: Zir.Inst.Index,
+        struct_ty: Type,
+        nfields: usize,
+        field_can_ptr_mask: u64,
+        depth: u8,
+    ) ?ZirParam0Summary {
+        if (depth >= 4) return null;
+        const fn_zir_info = zir.getFnInfo(fn_inst);
+        const tags = zir.instructions.items(.tag);
+        var param0_opt: ?Zir.Inst.Index = null;
+        for (fn_zir_info.param_body) |pinst| {
+            switch (tags[@backingInt(pinst)]) {
+                .param, .param_comptime, .param_anytype, .param_anytype_comptime => {
+                    param0_opt = pinst;
+                    break;
+                },
+                else => {},
+            }
+        }
+        const param0 = param0_opt orelse return null;
+        var ctx: ZirParamCtx = .{
+            .arena = arena,
+            .zcu = zcu,
+            .zir = zir,
+            .struct_ty = struct_ty,
+            .nfields = nfields,
+            .field_can_ptr_mask = field_can_ptr_mask,
+            .depth = depth,
+        };
+        if (!ctx.putOrigin(param0, .self_ptr)) return null;
+        if (!ctx.walkBody(fn_zir_info.body)) return null;
+        return ctx.summary;
+    }
+
+    fn summarizeZirFuncParam0(
+        arena: Allocator,
+        zcu: *Zcu,
+        func_index: InternPool.Index,
+        struct_ty: Type,
+        nfields: usize,
+        field_can_ptr_mask: u64,
+        depth: u8,
+    ) ?ZirParam0Summary {
+        if (depth >= 4) return null;
+        const ip = &zcu.intern_pool;
+        const f_info = zcu.funcInfo(func_index);
+        const resolved = f_info.zir_body_inst.resolveFull(ip) orelse return null;
+        const file = zcu.fileByIndex(resolved.file);
+        const zir = &(file.zir orelse return null);
+        return summarizeZirBodyParam0(arena, zcu, zir, resolved.inst, struct_ty, nfields, field_can_ptr_mask, depth);
+    }
+
+    fn summarizeCalleeParam0Fields(
+        self: *const Checker,
+        callee: Air.Inst.Ref,
+        arg0: Air.Inst.Ref,
+    ) ?ZirParam0Summary {
+        const ip = &self.zcu.intern_pool;
+        const callee_ip = callee.toInterned() orelse return null;
+        const func_index: InternPool.Index = switch (ip.indexToKey(callee_ip)) {
+            .func => callee_ip,
+            else => blk: {
+                const nav = resolveOrigCalleeNav(self.zcu, callee) orelse return null;
+                const resolved = ip.getNav(nav).resolved orelse return null;
+                if (resolved.value == .none or ip.indexToKey(resolved.value) != .func) return null;
+                break :blk resolved.value;
+            },
+        };
+        const raw_arg0_ty = self.air.typeOf(arg0, ip);
+        if (isPoisonOrNone(raw_arg0_ty)) return null;
+        const u_arg0 = unwrapOptAndErr(raw_arg0_ty, self.zcu);
+        if (isPoisonOrNone(u_arg0) or u_arg0.zigTypeTag(self.zcu) != .pointer or u_arg0.ptrSize(self.zcu) != .one) return null;
+        const struct_ty = u_arg0.childType(self.zcu);
+        if (isPoisonOrNone(struct_ty) or struct_ty.zigTypeTag(self.zcu) != .@"struct") return null;
+        const st = ip.loadStructType(struct_ty.toIntern());
+        if (!st.want_layout or !ZestCommon.structFieldsAreResolved(st, ip)) return null;
+        const nfields = st.field_types.len;
+        if (nfields == 0 or nfields > 64) return null;
+        var field_can_ptr_mask: u64 = 0;
+        for (st.field_types.get(ip), 0..) |fty_ip, fi| {
+            const fty: Type = .fromInterned(fty_ip);
+            if (typeCanContainPtrOrSlice(fty, self.zcu)) {
+                field_can_ptr_mask |= (@as(u64, 1) << @intCast(fi));
+            }
+        }
+        return summarizeZirFuncParam0(self.arena, self.zcu, func_index, struct_ty, nfields, field_can_ptr_mask, 0);
+    }
+
     // -----------------------------------------------------------------------
     // Diagnostics
     // -----------------------------------------------------------------------
@@ -3064,7 +4294,7 @@ const Checker = struct {
         src: EscapeSource,
         loc: DbgLoc,
     ) Zcu.SemaError!void {
-        if (!self.cur_is_zest) return;
+        if (!self.cur_is_zest and !self.caller_is_zest) return;
         const primary = ZestCommon.resolveLoc(self.zcu, loc);
         const note = self.allocToLoc(src.alloc_idx);
         return ZestCommon.reportError(
@@ -3084,7 +4314,7 @@ const Checker = struct {
         provs: []const EscapeSource,
         report_errors: bool,
     ) Zcu.SemaError!void {
-        if (!report_errors or !self.cur_is_zest or provs.len == 0) return;
+        if (!report_errors or (!self.cur_is_zest and !self.caller_is_zest) or provs.len == 0) return;
 
         const loc = self.currentLoc();
 
@@ -3233,7 +4463,7 @@ const Checker = struct {
         primary_loc: DbgLoc,
         prev_loc: ?DbgLoc,
     ) Zcu.SemaError!void {
-        if (!self.cur_is_zest) return;
+        if (!self.isAliasCheckActive()) return;
         const primary = ZestCommon.resolveLoc(self.zcu, primary_loc);
         const note: ?Note = if (prev_loc) |pl| .{
             .src_loc = ZestCommon.resolveLoc(self.zcu, pl),
@@ -3259,11 +4489,33 @@ const Checker = struct {
         const tags = self.air.instructions.items(.tag);
         const ip = &self.zcu.intern_pool;
 
-        var cur_opt = child_ref.toIndex();
-        var guard: usize = 0;
-        while (cur_opt) |cur| : (guard += 1) {
+        var stack: [64]Air.Inst.Index = undefined;
+        var visited: [64]Air.Inst.Index = undefined;
+        var sp: usize = 0;
+        var vis_len: usize = 0;
+        if (child_ref.toIndex()) |start| {
+            stack[0] = start;
+            sp = 1;
+        }
+        while (sp > 0 and vis_len < visited.len) {
+            sp -= 1;
+            const cur = stack[sp];
+            var seen = false;
+            for (visited[0..vis_len]) |v| {
+                if (v == cur) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (seen) continue;
+            visited[vis_len] = cur;
+            vis_len += 1;
+
             const iv = self.getInstVal(cur);
             if (iv.alloc_borrow_src) |src_aidx| {
+                if (src_aidx == aidx) return true;
+            }
+            for (iv.alloc_borrow_srcs) |src_aidx| {
                 if (src_aidx == aidx) return true;
             }
             if (has_stored) {
@@ -3280,8 +4532,17 @@ const Checker = struct {
                     }
                 }
             }
-            if (guard >= 64) break;
-            cur_opt = iv.borrow_parent;
+            if (iv.borrow_parent) |bp| {
+                if (sp < stack.len) {
+                    stack[sp] = bp;
+                    sp += 1;
+                }
+            }
+            for (iv.spill_parents) |sp_inst| {
+                if (sp >= stack.len) break;
+                stack[sp] = sp_inst;
+                sp += 1;
+            }
         }
         return false;
     }
@@ -3734,11 +4995,16 @@ const Checker = struct {
                 if (!new_is_mut and self.isBorrowOrSpillAncestor(b, di, dest_ref, true)) return true;
             }
         } else {
-            // NamedDirectBorrow: if this is a direct write through the same alloc (no other borrows), allow it.
-            if (is_direct_write and new_place.root == .local_alloc and b.place.root == .local_alloc and
-                new_place.root.local_alloc == b.place.root.local_alloc and new_place.projs.len == 0 and b.place.projs.len == 0)
-            {
-                return true;
+            // NamedDirectBorrow: only allow accesses that go through the named pointer `p` itself,
+            // never direct writes to the underlying variable `x` while `p` is still live.
+            if (b.named_borrow_name) |bname| {
+                if (!self.isNamedDirectBorrowLive(b, cur_pos)) return true;
+                if (new_place.root == .local_alloc and b.place.root == .local_alloc and
+                    new_place.root.local_alloc == b.place.root.local_alloc and
+                    new_place.projs.len == 0 and b.place.projs.len == 0)
+                {
+                    if (is_direct_write and self.locStartsWithIdent(self.currentLoc(), bname)) return true;
+                }
             }
         }
         return false;
@@ -3759,22 +5025,63 @@ const Checker = struct {
         cur_pos: u32,
         report_errors: bool,
     ) Zcu.SemaError!void {
-        if (!report_errors or !self.cur_is_zest) return;
+        return self.checkBorrowConflictEx2(
+            state,
+            new_place,
+            new_is_mut,
+            new_is_slice,
+            new_ref,
+            is_direct_write,
+            is_call_arg,
+            is_two_phase_reserve,
+            overwrite_target,
+            skip_copy_dest_ref,
+            cur_pos,
+            report_errors,
+            false,
+            false,
+        );
+    }
+
+    fn checkBorrowConflictEx2(
+        self: *const Checker,
+        state: *const AnalysisState,
+        new_place: Place,
+        new_is_mut: bool,
+        new_is_slice: bool,
+        new_ref: Air.Inst.Ref,
+        is_direct_write: bool,
+        is_call_arg: bool,
+        is_two_phase_reserve: bool,
+        overwrite_target: ?OverwriteTarget,
+        skip_copy_dest_ref: ?Air.Inst.Ref,
+        cur_pos: u32,
+        report_errors: bool,
+        include_mal_aliases: bool,
+        is_depth_overflow: bool,
+    ) Zcu.SemaError!void {
+        if (!report_errors or !self.isAliasCheckActive()) return;
 
         const new_effective_mut = if (is_two_phase_reserve) false else new_is_mut;
 
         // Check active SSA & NamedDirect borrows (direct overlaps first, then nested stored_borrows)
         for (state.borrows.items) |b| {
+            if (!include_mal_aliases and b.is_mal_alias) continue;
             if (self.shouldSkipActiveBorrow(b, new_place, new_is_mut, new_ref, is_direct_write, is_call_arg, skip_copy_dest_ref, cur_pos)) continue;
-            if (!ZestPlace.placesOverlap(b.place, new_place)) continue;
             const b_effective_mut = if (b.is_two_phase) false else b.is_mut;
+            if (is_depth_overflow and (b_effective_mut or new_effective_mut)) {
+                return self.reportConflictForBorrow(b, new_place, new_is_mut, new_is_slice and !is_two_phase_reserve, is_direct_write, is_call_arg);
+            }
+            if (!ZestPlace.placesOverlapEx(b.place, b_effective_mut, new_place, new_effective_mut)) continue;
             if (!b_effective_mut and !new_effective_mut) continue;
             return self.reportConflictForBorrow(b, new_place, new_is_mut, new_is_slice and !is_two_phase_reserve, is_direct_write, is_call_arg);
         }
 
         for (state.borrows.items) |b| {
+            if (!include_mal_aliases and b.is_mal_alias) continue;
             if (self.shouldSkipActiveBorrow(b, new_place, new_is_mut, new_ref, is_direct_write, is_call_arg, skip_copy_dest_ref, cur_pos)) continue;
-            if (ZestPlace.placesOverlap(b.place, new_place)) continue;
+            const b_effective_mut = if (b.is_two_phase) false else b.is_mut;
+            if (ZestPlace.placesOverlapEx(b.place, b_effective_mut, new_place, new_effective_mut)) continue;
             if (b.place.root == .local_alloc) {
                 const inner_aidx = b.place.root.local_alloc;
                 if (inner_aidx < state.allocs.len and inner_aidx < self.allocs.items.len and
@@ -3826,7 +5133,7 @@ const Checker = struct {
                 is_call_arg,
                 is_two_phase_reserve,
                 new_effective_mut,
-                false,
+                include_mal_aliases,
                 overwrite_target,
                 rec_skip_dest,
                 0,
@@ -3905,7 +5212,24 @@ const Checker = struct {
         depth: u8,
         visited: *std.ArrayList(VisitedAlloc),
     ) Zcu.SemaError!bool {
-        if (depth >= 16 or target_aidx >= state.allocs.len or target_aidx >= self.allocs.items.len) return false;
+        if (target_aidx >= state.allocs.len or target_aidx >= self.allocs.items.len) return false;
+        if (depth >= 64) {
+            if (outer_force_readonly and !new_effective_mut) return false;
+            const err_code = if (!outer_force_readonly and new_effective_mut)
+                "zest.alias.mut_mut"
+            else
+                "zest.alias.mut_shared";
+            try self.reportAliasConflict(
+                err_code,
+                "pointer indirection depth exceeded analysis limit; failing closed",
+                self.currentLoc(),
+                filter_place_loc: {
+                    for (state.allocs[target_aidx].stored_borrows) |sb| break :filter_place_loc sb.loc;
+                    break :filter_place_loc null;
+                },
+            );
+            return true;
+        }
         if (!(try ZestPlace.markVisitedAlloc(self.arena, visited, target_aidx, filter_place, outer_force_readonly, false))) return false;
 
         for (state.allocs[target_aidx].stored_borrows) |sb| {
@@ -3924,7 +5248,7 @@ const Checker = struct {
                 }
             }
             const sb_effective_mut = if (outer_force_readonly or sb.is_two_phase) false else sb.is_mut;
-            if (ZestPlace.placesOverlap(sb.place, new_place)) {
+            if (ZestPlace.placesOverlapEx(sb.place, sb_effective_mut, new_place, new_effective_mut)) {
                 if (sb_effective_mut or new_effective_mut) {
                     var reported = sb;
                     if (outer_force_readonly) reported.is_mut = false;
@@ -3973,7 +5297,20 @@ const Checker = struct {
         depth: u8,
         visited: *std.ArrayList(VisitedAlloc),
     ) Zcu.SemaError!bool {
-        if (depth >= 16 or target_aidx >= state.allocs.len or target_aidx >= self.allocs.items.len) return false;
+        if (target_aidx >= state.allocs.len or target_aidx >= self.allocs.items.len) return false;
+        if (depth >= 64) {
+            if (outer_force_readonly) return false;
+            try self.reportAliasConflict(
+                "zest.alias.mut_shared",
+                "pointer indirection depth exceeded analysis limit; failing closed",
+                self.currentLoc(),
+                filter_place_loc: {
+                    for (state.allocs[target_aidx].stored_borrows) |sb| break :filter_place_loc sb.loc;
+                    break :filter_place_loc null;
+                },
+            );
+            return true;
+        }
         if (!(try ZestPlace.markVisitedAlloc(self.arena, visited, target_aidx, filter_place, outer_force_readonly, false))) return false;
 
         for (state.allocs[target_aidx].stored_borrows) |sb| {
@@ -3989,7 +5326,7 @@ const Checker = struct {
                 }
             }
             const sb_effective_mut = if (outer_force_readonly or sb.is_two_phase) false else sb.is_mut;
-            if (ZestPlace.placesOverlap(sb.place, read_place)) {
+            if (ZestPlace.placesOverlapEx(sb.place, sb_effective_mut, read_place, false)) {
                 if (sb_effective_mut) {
                     try self.reportAliasConflict(
                         "zest.alias.mut_shared",
@@ -4042,7 +5379,7 @@ const Checker = struct {
         cur_pos: u32,
         report_errors: bool,
     ) Zcu.SemaError!void {
-        if (!report_errors or !self.cur_is_zest) return;
+        if (!report_errors or !self.isAliasCheckActive()) return;
         if (read_place.root == .local_alloc and read_place.root.local_alloc < self.allocs.items.len and
             !self.allocs.items[read_place.root.local_alloc].has_dbg_name)
         {
@@ -4064,11 +5401,14 @@ const Checker = struct {
                 read_place.root.local_alloc == b.place.root.local_alloc and
                 b.place.projs.len == 0 and read_place.projs.len == 0)
             {
-                // Reading through `p.*` (NamedDirectBorrow) or after `p`'s last write
-                b.has_been_used = true;
-                continue;
+                if (b.named_borrow_name) |bname| {
+                    if (self.locStartsWithIdent(self.currentLoc(), bname)) {
+                        b.has_been_used = true;
+                        continue;
+                    }
+                }
             }
-            if (ZestPlace.placesOverlap(b.place, read_place)) {
+            if (ZestPlace.placesOverlapEx(b.place, b.is_mut, read_place, false)) {
                 if (b.is_mut) {
                     return self.reportAliasConflict(
                         "zest.alias.mut_shared",
@@ -4130,6 +5470,8 @@ const Checker = struct {
         chunk_idx: u16 = 0,
         is_inner_borrow: bool = false,
         can_interior_mut: bool = false,
+        is_mal_alias: bool = false,
+        is_depth_overflow: bool = false,
     };
 
     fn collectAllocInnerBorrows(
@@ -4146,7 +5488,22 @@ const Checker = struct {
         depth: u8,
         visited: *std.ArrayList(VisitedAlloc),
     ) Allocator.Error!void {
-        if (depth >= 16 or start_aidx >= state.allocs.len) return;
+        if (start_aidx >= state.allocs.len) return;
+        if (depth >= 64) {
+            const as = state.allocs[start_aidx];
+            if (as.stored_borrows.len > 0 or as.stored_opaque_field_places.len > 0 or as.stored_split_pairs.len > 0) {
+                try out.append(self.arena, .{
+                    .place = .{ .root = .{ .local_alloc = start_aidx } },
+                    .is_mut = !force_readonly,
+                    .is_slice = preserve_inner_slice,
+                    .ref = ref,
+                    .arg_pos = arg_pos,
+                    .is_inner_borrow = true,
+                    .is_depth_overflow = true,
+                });
+            }
+            return;
+        }
         if (!(try ZestPlace.markVisitedAlloc(self.arena, visited, start_aidx, filter_place, force_readonly, preserve_inner_slice))) return;
 
         const direct_places = self.getPlaces(ref);
@@ -4175,6 +5532,7 @@ const Checker = struct {
                     .arg_pos = arg_pos,
                     .is_inner_borrow = true,
                     .can_interior_mut = inner_can_mut,
+                    .is_mal_alias = sb.is_mal_alias,
                 });
             }
             // Synthetic `is_mal_alias` entries point back to the source MultiArrayList value itself
@@ -4244,7 +5602,21 @@ const Checker = struct {
         depth: u8,
         arg_pos: u16,
     ) Allocator.Error!void {
-        if (depth >= 64) return;
+        if (depth >= 64) {
+            if (typeCanContainPtrOrSlice(ty, self.zcu)) {
+                const can_mut = typeCanContainMutablePtrOrSlice(ty, self.zcu);
+                try out.append(self.arena, .{
+                    .place = .{ .root = .{ .call_buf = ref.toIndex() orelse @enumFromInt(0) } },
+                    .is_mut = can_mut,
+                    .is_slice = false,
+                    .ref = ref,
+                    .arg_pos = arg_pos,
+                    .can_interior_mut = can_mut,
+                    .is_depth_overflow = true,
+                });
+            }
+            return;
+        }
         const unwrapped_ty = unwrapOptAndErr(ty, self.zcu);
         if (isTypedPtrOrSlice(unwrapped_ty, self.zcu)) {
             const ptr_is_mut = isMutablePtrOrSlice(unwrapped_ty, self.zcu);
@@ -4252,13 +5624,14 @@ const Checker = struct {
             const is_ptr_to_val = !ptr_is_slice and unwrapped_ty.zigTypeTag(self.zcu) == .pointer;
             const elem_ty = unwrapOptAndErr(unwrapped_ty.childType(self.zcu), self.zcu);
             const is_mal_slice_ptr = is_ptr_to_val and unwrapped_ty.ptrSize(self.zcu) == .one and
-                (isMultiArrayListSliceStruct(elem_ty, self.zcu) or isMultiArrayListStruct(elem_ty, self.zcu));
+                (isMultiArrayListSliceStruct(elem_ty, self.zcu) or isMultiArrayListStruct(elem_ty, self.zcu) or isArrayListStruct(elem_ty, self.zcu));
             const can_interior_mut = !ptr_is_mut and typeCanContainMutablePtrOrSlice(elem_ty, self.zcu);
             const force_readonly = !ptr_is_mut and !can_interior_mut;
             var visited: std.ArrayList(VisitedAlloc) = .empty;
-            if (is_ptr_to_val) {
-                if (ref.toIndex()) |ri| {
-                    if (self.getInstVal(ri).alloc_borrow_src) |src_aidx| {
+            if (ref.toIndex()) |ri| {
+                const iv = self.getInstVal(ri);
+                if (is_ptr_to_val and (typeCanContainPtrOrSlice(elem_ty, self.zcu) or is_mal_slice_ptr)) {
+                    if (iv.alloc_borrow_src) |src_aidx| {
                         try self.collectAllocInnerBorrows(
                             state,
                             src_aidx,
@@ -4268,6 +5641,50 @@ const Checker = struct {
                             is_mal_slice_ptr,
                             force_readonly,
                             false,
+                            out,
+                            0,
+                            &visited,
+                        );
+                    }
+                    for (iv.alloc_borrow_srcs) |src_aidx| {
+                        try self.collectAllocInnerBorrows(
+                            state,
+                            src_aidx,
+                            null,
+                            ref,
+                            arg_pos,
+                            is_mal_slice_ptr,
+                            force_readonly,
+                            false,
+                            out,
+                            0,
+                            &visited,
+                        );
+                    }
+                }
+                for (iv.field_borrows) |fb| {
+                    const eff_mut = if (force_readonly) false else fb.is_mut;
+                    try out.append(self.arena, .{
+                        .place = fb.place,
+                        .is_mut = eff_mut,
+                        .is_slice = fb.is_slice,
+                        .ref = ref,
+                        .arg_pos = arg_pos,
+                        .is_inner_borrow = true,
+                        .can_interior_mut = !force_readonly and !eff_mut and !fb.is_opaque_composite and !ZestPlace.storedBorrowForcesReadonly(self.air, self.zcu, fb),
+                        .is_mal_alias = fb.is_mal_alias,
+                    });
+                    if (fb.place.root == .local_alloc and !fb.is_mal_alias) {
+                        const next_ro = force_readonly or ZestPlace.storedBorrowForcesReadonly(self.air, self.zcu, fb);
+                        try self.collectAllocInnerBorrows(
+                            state,
+                            fb.place.root.local_alloc,
+                            fb.place,
+                            ref,
+                            arg_pos,
+                            false,
+                            next_ro,
+                            ptr_is_slice,
                             out,
                             0,
                             &visited,
@@ -4345,6 +5762,7 @@ const Checker = struct {
             handled_direct = true;
             const is_readonly_mal = self.readonly_mal_insts.contains(inst);
             const has_mut = !is_readonly_mal and typeCanContainMutablePtrOrSlice(ty, self.zcu);
+            const is_shallow_cont = isMultiArrayListStruct(ty, self.zcu) or isArrayListStruct(ty, self.zcu);
             for (iv.opaque_field_places) |op| {
                 try out.append(self.arena, .{
                     .place = op.place,
@@ -4352,6 +5770,7 @@ const Checker = struct {
                     .is_slice = true,
                     .ref = ref,
                     .arg_pos = arg_pos,
+                    .is_mal_alias = is_shallow_cont,
                 });
             }
         }
@@ -4388,6 +5807,7 @@ const Checker = struct {
                     .is_slice = fb.is_slice,
                     .ref = ref,
                     .arg_pos = arg_pos,
+                    .is_mal_alias = fb.is_mal_alias,
                 });
                 // Do not re-enter the loaded alloc for synthetic MultiArrayList value-copy aliases,
                 // whose enclosing borrows are already collected into `ofp` / `fbs` during `.load`.
@@ -4431,9 +5851,39 @@ const Checker = struct {
         }
         if (handled_direct) return;
         if (typeCanContainPtrOrSlice(ty, self.zcu)) {
+            if (iv.places.len > 0) {
+                const can_mut = typeCanContainMutablePtrOrSlice(ty, self.zcu);
+                for (iv.places) |p| {
+                    try out.append(self.arena, .{
+                        .place = p,
+                        .is_mut = can_mut,
+                        .is_slice = false,
+                        .ref = ref,
+                        .arg_pos = arg_pos,
+                        .can_interior_mut = can_mut,
+                    });
+                }
+            }
+            var visited: std.ArrayList(VisitedAlloc) = .empty;
             if (iv.alloc_borrow_src) |src_aidx| {
                 if (src_aidx < state.allocs.len) {
-                    var visited: std.ArrayList(VisitedAlloc) = .empty;
+                    try self.collectAllocInnerBorrows(
+                        state,
+                        src_aidx,
+                        null,
+                        ref,
+                        arg_pos,
+                        true,
+                        !typeCanContainMutablePtrOrSlice(ty, self.zcu),
+                        true,
+                        out,
+                        0,
+                        &visited,
+                    );
+                }
+            }
+            for (iv.alloc_borrow_srcs) |src_aidx| {
+                if (src_aidx < state.allocs.len) {
                     try self.collectAllocInnerBorrows(
                         state,
                         src_aidx,
@@ -4907,7 +6357,7 @@ const Checker = struct {
 
         if (!allow_top_ptr_store and base_projs.len == 0 and isTypedPtrOrSlice(ref_ty, self.zcu)) return;
 
-        const ref_is_mal = isMultiArrayListStruct(ref_ty, self.zcu);
+        const ref_is_mal = isMultiArrayListStruct(ref_ty, self.zcu) or isArrayListStruct(ref_ty, self.zcu);
         var caps: std.ArrayList(CallArgPlace) = .empty;
         try self.collectCallArgPlaces(state, ref, ref_ty, &caps, 0, 0);
         if (caps.items.len > 0) {
@@ -4982,7 +6432,7 @@ const Checker = struct {
             }
         }
 
-        const elem_is_mal = isMultiArrayListStruct(elem_ty, self.zcu);
+        const elem_is_mal = isMultiArrayListStruct(elem_ty, self.zcu) or isArrayListStruct(elem_ty, self.zcu);
         const ofp = self.getOpaqueFieldPlaces(ref);
         if (ofp.len > 0) {
             if (elem_is_mal) {
@@ -5103,7 +6553,7 @@ const Checker = struct {
                 state.allocs[aidx].stored_borrows,
                 new_sb.items,
             );
-            if (depth == 0 and base_projs.len == 0 and self.cur_is_zest and self.isLiveInFuture(alloc_inst, cur_pos)) {
+            if (depth == 0 and base_projs.len == 0 and self.isAliasCheckActive() and self.isLiveInFuture(alloc_inst, cur_pos)) {
                 for (new_sb.items) |item| {
                     var live_b = item;
                     live_b.def_inst = alloc_inst;
@@ -5154,7 +6604,7 @@ const Checker = struct {
 
         const ofp = self.getOpaqueFieldPlaces(ref);
         if (ofp.len > 0) {
-            if (isMultiArrayListStruct(ref_ty, self.zcu)) {
+            if (isMultiArrayListStruct(ref_ty, self.zcu) or isArrayListStruct(ref_ty, self.zcu)) {
                 try self.appendMalAliasBorrows(state, aidx, ref.toIndex(), base_projs, try ZestPlace.toPlaces(self.arena, ofp));
             } else {
                 const is_readonly_mal = if (ref.toIndex()) |ri| self.readonly_mal_insts.contains(ri) else false;
@@ -5252,19 +6702,50 @@ const Checker = struct {
         }
 
         if (ref.toIndex()) |ri| {
-            const elems = self.getInstVal(ri).agg_elems;
-            if (elems.len > 0) {
-                const is_union_init = self.air.instructions.items(.tag)[@backingInt(ri)] == .union_init;
+            const raw_elems = self.getInstVal(ri).agg_elems;
+            if (raw_elems.len > 0) {
+                const ri_tag = self.air.instructions.items(.tag)[@backingInt(ri)];
+                const is_union_init = ri_tag == .union_init;
                 const union_field_idx: u32 = if (is_union_init)
                     self.air.extraData(Air.UnionInit, self.air.instructions.items(.data)[@backingInt(ri)].ty_pl.payload).data.field_index
                 else
                     0;
                 const u_ref_ty = unwrapOptAndErr(ref_ty, self.zcu);
+                if (!is_union_init and !isPoisonOrNone(u_ref_ty) and u_ref_ty.zigTypeTag(self.zcu) == .@"union") {
+                    const union_obj = ip.loadUnionType(u_ref_ty.toIntern());
+                    const field_types = union_obj.field_types.get(ip);
+                    for (raw_elems) |el| {
+                        const el_ty = self.air.typeOf(el, ip);
+                        var matched_any = false;
+                        for (field_types, 0..) |fty_ip, fi| {
+                            const fty: Type = .fromInterned(fty_ip);
+                            if (!typeCanContainPtrOrSlice(fty, self.zcu)) continue;
+                            if (!isPoisonOrNone(el_ty) and el_ty.toIntern() == fty.toIntern()) {
+                                matched_any = true;
+                                const sub_projs = try self.appendProj(base_projs, .{ .field = @intCast(fi) });
+                                try self.storeCompositeRef(state, aidx, sub_projs, el, fty, allow_top_ptr_store, cur_pos, depth + 1);
+                            }
+                        }
+                        if (!matched_any and (isPoisonOrNone(el_ty) or typeCanContainPtrOrSlice(el_ty, self.zcu))) {
+                            for (field_types, 0..) |fty_ip, fi| {
+                                const fty: Type = .fromInterned(fty_ip);
+                                if (!typeCanContainPtrOrSlice(fty, self.zcu)) continue;
+                                const sub_projs = try self.appendProj(base_projs, .{ .field = @intCast(fi) });
+                                try self.storeCompositeRef(state, aidx, sub_projs, el, fty, allow_top_ptr_store, cur_pos, depth + 1);
+                            }
+                        }
+                    }
+                    return;
+                }
                 const is_array_agg = !is_union_init and !isPoisonOrNone(u_ref_ty) and
                     (u_ref_ty.zigTypeTag(self.zcu) == .array or u_ref_ty.zigTypeTag(self.zcu) == .vector);
-                const raw_arity = self.aggTypeArity(ref_ty, elems.len);
-                const arity: usize = if (raw_arity > 0 and elems.len % raw_arity == 0) raw_arity else elems.len;
-                for (elems, 0..) |el, ei| {
+                const raw_arity = self.aggTypeArity(ref_ty, raw_elems.len);
+                const arity: usize = if (raw_arity > 0 and raw_elems.len % raw_arity == 0) raw_arity else raw_elems.len;
+                const is_large_splat = ri_tag == .splat and is_array_agg and raw_arity > 64;
+                const expand_splat = ri_tag == .splat and raw_elems.len == 1 and raw_arity > 1 and raw_arity <= 64;
+                const loop_len: usize = if (is_large_splat) 1 else if (expand_splat) raw_arity else raw_elems.len;
+                for (0..loop_len) |ei| {
+                    const el = if (is_large_splat or expand_splat) raw_elems[0] else raw_elems[ei];
                     const field_idx: u32 = if (is_union_init)
                         union_field_idx
                     else if (arity > 0)
@@ -5293,7 +6774,9 @@ const Checker = struct {
                             else => break :blk self.air.typeOf(el, ip),
                         }
                     };
-                    const sub_proj: Projection = if (is_array_agg)
+                    const sub_proj: Projection = if (is_large_splat)
+                        .{ .elem_subarray = .{ .start = 0, .end = raw_arity } }
+                    else if (is_array_agg)
                         .{ .elem_subarray = .{ .start = field_idx, .end = field_idx + 1 } }
                     else
                         .{ .field = field_idx };
@@ -5309,6 +6792,314 @@ const Checker = struct {
                         depth + 1,
                     );
                 }
+            }
+        }
+    }
+
+    const ContainerElemInfo = struct {
+        esc: []const EscapeSource = &.{},
+        places: []const Place = &.{},
+        borrows: []const Borrow = &.{},
+        arg_target: bool = false,
+        global_target: ?InternPool.Nav.Index = null,
+    };
+
+    fn collectSliceAllocElemInfo(
+        self: *const Checker,
+        state: *const AnalysisState,
+        aidx: u32,
+        ep_projs: []const Projection,
+        is_container_slice: bool,
+        info: *ContainerElemInfo,
+        borrows: *std.ArrayList(Borrow),
+        visited: *std.ArrayList(u32),
+    ) Allocator.Error!void {
+        if (aidx >= state.allocs.len) return;
+        for (visited.items) |va| {
+            if (va == aidx) return;
+        }
+        if (visited.items.len >= 32) return;
+        try visited.append(self.arena, aidx);
+
+        const as = state.allocs[aidx];
+        info.esc = try self.mergeEscapeLists(info.esc, as.escape_provs);
+        info.places = try self.mergePlaceLists(info.places, as.stored_places);
+        if (as.arg_target) info.arg_target = true;
+        if (info.global_target == null) info.global_target = as.global_target;
+        for (as.stored_borrows) |sb| {
+            if (sb.is_mal_alias) {
+                if (sb.place.root == .local_alloc) {
+                    try self.collectSliceAllocElemInfo(state, sb.place.root.local_alloc, sb.place.projs, true, info, borrows, visited);
+                }
+                continue;
+            }
+            if (is_container_slice or ZestPlace.matchStoredProjs(sb.stored_projs, ep_projs, sb.is_opaque_composite, true).matched) {
+                var norm = sb;
+                norm.stored_projs = &.{};
+                norm.is_opaque_composite = true;
+                try borrows.append(self.arena, norm);
+            }
+        }
+    }
+
+    fn collectContainerElemInfo(
+        self: *const Checker,
+        state: *const AnalysisState,
+        elem_arg: Air.Inst.Ref,
+        is_slice_arg: bool,
+    ) Allocator.Error!ContainerElemInfo {
+        var info: ContainerElemInfo = .{};
+        var borrows: std.ArrayList(Borrow) = .empty;
+        const ip = &self.zcu.intern_pool;
+
+        if (is_slice_arg) {
+            var visited: std.ArrayList(u32) = .empty;
+            if (elem_arg.toIndex()) |ei| {
+                const eiv = self.getInstVal(ei);
+                if (eiv.alloc_borrow_src) |sa| {
+                    try self.collectSliceAllocElemInfo(state, sa, &.{}, true, &info, &borrows, &visited);
+                }
+                for (eiv.alloc_borrow_srcs) |sa| {
+                    try self.collectSliceAllocElemInfo(state, sa, &.{}, true, &info, &borrows, &visited);
+                }
+                for (eiv.field_borrows) |fb| {
+                    if (fb.is_mal_alias) {
+                        if (fb.place.root == .local_alloc) {
+                            try self.collectSliceAllocElemInfo(state, fb.place.root.local_alloc, fb.place.projs, true, &info, &borrows, &visited);
+                        }
+                        continue;
+                    }
+                    var norm = fb;
+                    norm.stored_projs = &.{};
+                    norm.is_opaque_composite = true;
+                    try borrows.append(self.arena, norm);
+                }
+            }
+            for (self.getPlaces(elem_arg)) |ep| {
+                if (ep.root == .local_alloc and ep.root.local_alloc < state.allocs.len) {
+                    const act = self.allocChildType(ep.root.local_alloc);
+                    const is_cont = ep.is_container_slice or (act != null and (isArrayListStruct(act.?, self.zcu) or isMultiArrayListStruct(act.?, self.zcu)));
+                    if (is_cont or ep.projs.len == 0 or ZestPlace.hasAnyRangeProj(ep.projs)) {
+                        try self.collectSliceAllocElemInfo(state, ep.root.local_alloc, ep.projs, is_cont, &info, &borrows, &visited);
+                    }
+                }
+            }
+            const ofp = self.getOpaqueFieldPlaces(elem_arg);
+            info.places = try self.mergeOpaqueAsPlaces(info.places, ofp);
+            for (ofp) |op| {
+                try borrows.append(self.arena, .{
+                    .def_inst = null,
+                    .parent_inst = elem_arg.toIndex(),
+                    .place = op.place,
+                    .is_mut = op.is_mut,
+                    .is_slice = true,
+                    .scope_inst = null,
+                    .has_been_used = true,
+                    .loc = self.currentLoc(),
+                    .stored_projs = &.{},
+                    .is_opaque_composite = true,
+                });
+            }
+            info.esc = try self.mergeEscapeLists(info.esc, self.getEscape(elem_arg));
+        } else {
+            info.esc = self.getEscape(elem_arg);
+            info.places = self.getPlaces(elem_arg);
+            info.arg_target = self.isArgPtr(elem_arg);
+            info.global_target = self.getGlobalNav(elem_arg);
+            var caps: std.ArrayList(CallArgPlace) = .empty;
+            try self.collectCallArgPlaces(state, elem_arg, self.air.typeOf(elem_arg, ip), &caps, 0, 0);
+            for (caps.items) |cap| {
+                try borrows.append(self.arena, .{
+                    .def_inst = null,
+                    .parent_inst = cap.ref.toIndex() orelse elem_arg.toIndex(),
+                    .place = cap.place,
+                    .is_mut = cap.is_mut or cap.can_interior_mut,
+                    .is_slice = cap.is_slice,
+                    .scope_inst = null,
+                    .has_been_used = true,
+                    .loc = self.currentLoc(),
+                    .stored_projs = &.{},
+                    .is_opaque_composite = true,
+                });
+            }
+        }
+        if (borrows.items.len > 0) {
+            info.borrows = try self.mergeBorrowLists(&.{}, borrows.items);
+        }
+        return info;
+    }
+
+    const ArrayListStoredInfo = struct {
+        elem: ContainerElemInfo = .{},
+        src_aidx: ?u32 = null,
+    };
+
+    fn collectArrayListStoredInfo(
+        self: *const Checker,
+        state: *const AnalysisState,
+        recv: Air.Inst.Ref,
+    ) Allocator.Error!ArrayListStoredInfo {
+        var out: ArrayListStoredInfo = .{};
+        var borrows: std.ArrayList(Borrow) = .empty;
+        var visited: std.ArrayList(u32) = .empty;
+
+        const addAlloc = struct {
+            fn f(
+                chk: *const Checker,
+                st: *const AnalysisState,
+                aidx: u32,
+                res: *ArrayListStoredInfo,
+                bs: *std.ArrayList(Borrow),
+                vis: *std.ArrayList(u32),
+            ) Allocator.Error!void {
+                if (res.src_aidx == null) res.src_aidx = aidx;
+                try chk.collectSliceAllocElemInfo(st, aidx, &.{}, true, &res.elem, bs, vis);
+            }
+        }.f;
+
+        for (self.getPlaces(recv)) |pp| {
+            if (pp.root == .local_alloc and pp.root.local_alloc < state.allocs.len) {
+                try addAlloc(self, state, pp.root.local_alloc, &out, &borrows, &visited);
+            }
+        }
+        for (self.getOpaqueFieldPlaces(recv)) |op| {
+            if (op.place.root == .local_alloc and op.place.root.local_alloc < state.allocs.len) {
+                try addAlloc(self, state, op.place.root.local_alloc, &out, &borrows, &visited);
+            }
+        }
+        if (recv.toIndex()) |ri| {
+            const riv = self.getInstVal(ri);
+            if (riv.alloc_borrow_src) |sa| {
+                try addAlloc(self, state, sa, &out, &borrows, &visited);
+            }
+            for (riv.alloc_borrow_srcs) |sa| {
+                try addAlloc(self, state, sa, &out, &borrows, &visited);
+            }
+            for (riv.field_borrows) |fb| {
+                if (fb.is_mal_alias) {
+                    if (fb.place.root == .local_alloc) {
+                        try addAlloc(self, state, fb.place.root.local_alloc, &out, &borrows, &visited);
+                    }
+                    continue;
+                }
+                var norm = fb;
+                norm.stored_projs = &.{};
+                norm.is_opaque_composite = true;
+                try borrows.append(self.arena, norm);
+            }
+        }
+        if (borrows.items.len > 0) {
+            out.elem.borrows = try self.mergeBorrowLists(&.{}, borrows.items);
+        }
+        return out;
+    }
+
+    fn clearSingleWholeAllocContents(state: *AnalysisState, recv_places: []const Place) void {
+        if (recv_places.len == 1 and recv_places[0].root == .local_alloc and
+            recv_places[0].projs.len == 0 and
+            recv_places[0].root.local_alloc < state.allocs.len)
+        {
+            const aidx = recv_places[0].root.local_alloc;
+            state.allocs[aidx].escape_provs = &.{};
+            state.allocs[aidx].stored_places = &.{};
+            state.allocs[aidx].stored_borrows = &.{};
+        }
+    }
+
+    fn recordContainerElemIntoPlaces(
+        self: *const Checker,
+        state: *AnalysisState,
+        dest_places: []const Place,
+        info: ContainerElemInfo,
+    ) Allocator.Error!void {
+        for (dest_places) |pp| {
+            if (pp.root == .local_alloc and pp.root.local_alloc < state.allocs.len) {
+                const aidx = pp.root.local_alloc;
+                state.allocs[aidx].escape_provs = try self.mergeEscapeLists(state.allocs[aidx].escape_provs, info.esc);
+                state.allocs[aidx].stored_places = try self.mergePlaceLists(state.allocs[aidx].stored_places, info.places);
+                if (info.borrows.len > 0) {
+                    state.allocs[aidx].stored_borrows = try self.mergeBorrowLists(state.allocs[aidx].stored_borrows, info.borrows);
+                }
+                if (info.arg_target) state.allocs[aidx].arg_target = true;
+                if (state.allocs[aidx].global_target == null) state.allocs[aidx].global_target = info.global_target;
+            }
+        }
+    }
+
+    fn checkEscapeProvsAgainstBacking(
+        self: *const Checker,
+        backing: OutSliceBacking,
+        provs: []const EscapeSource,
+        report_errors: bool,
+    ) Zcu.SemaError!void {
+        if (!report_errors or (!self.cur_is_zest and !self.caller_is_zest) or provs.len == 0) return;
+        const loc = self.currentLoc();
+        if (backing.global_target != null) {
+            return self.reportEscape(
+                "zest.escape.global",
+                "cannot store pointer or slice referencing local memory into global variable",
+                provs[0],
+                loc,
+            );
+        }
+        if (backing.arg_target) {
+            return self.reportEscape(
+                "zest.escape.out_param",
+                "cannot store pointer or slice referencing local memory into out-parameter",
+                provs[0],
+                loc,
+            );
+        }
+        for (backing.places) |bp| {
+            switch (bp.root) {
+                .local_alloc => |dst_idx| {
+                    if (dst_idx < self.allocs.items.len) {
+                        const dst_depth = self.allocs.items[dst_idx].scope_depth;
+                        for (provs) |p| {
+                            if (p.alloc_idx < self.allocs.items.len and
+                                self.allocs.items[p.alloc_idx].scope_depth > dst_depth)
+                            {
+                                return self.reportEscape(
+                                    "zest.escape.block_scope",
+                                    "pointer or slice to inner-block local variable escapes into outer scope",
+                                    p,
+                                    loc,
+                                );
+                            }
+                        }
+                    }
+                },
+                .call_buf => {
+                    for (provs) |p| {
+                        if (p.kind == .local_ref or p.kind == .local_slice or p.kind == .temporary) {
+                            return self.reportEscape(
+                                "zest.escape.local_ref",
+                                "cannot store pointer or slice referencing local stack memory into heap allocation",
+                                p,
+                                loc,
+                            );
+                        }
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+
+    fn propagateArenaAllocToRecv(
+        self: *const Checker,
+        state: *AnalysisState,
+        recv: Air.Inst.Ref,
+        alloc_arg: Air.Inst.Ref,
+    ) Allocator.Error!void {
+        const ip = &self.zcu.intern_pool;
+        var arena_provs: std.ArrayList(EscapeSource) = .empty;
+        try self.collectArenaAllocatorEscapes(state, alloc_arg, self.air.typeOf(alloc_arg, ip), &arena_provs, 0);
+        if (arena_provs.items.len == 0) return;
+        for (self.getPlaces(recv)) |pp| {
+            if (pp.root == .local_alloc and pp.root.local_alloc < state.allocs.len) {
+                const aidx = pp.root.local_alloc;
+                state.allocs[aidx].escape_provs = try self.mergeEscapeLists(state.allocs[aidx].escape_provs, arena_provs.items);
             }
         }
     }
@@ -5341,7 +7132,7 @@ const Checker = struct {
                     };
                 },
                 .dbg_var_val => {
-                    if (self.cur_is_zest) {
+                    if (self.isAliasCheckActive()) {
                         const op = data.pl_op.operand;
                         if (op.toIndex()) |op_inst| {
                             if (self.alloc_indices.get(op_inst)) |aidx| {
@@ -5361,6 +7152,7 @@ const Checker = struct {
                                         cur_pos,
                                         report_errors,
                                     );
+                                    const nts: Air.NullTerminatedString = @enumFromInt(data.pl_op.payload);
                                     try state.borrows.append(self.arena, .{
                                         .def_inst = null,
                                         .parent_inst = null,
@@ -5370,6 +7162,8 @@ const Checker = struct {
                                         .scope_inst = self.currentScopeInst(),
                                         .has_been_used = false,
                                         .loc = self.currentLoc(),
+                                        .named_borrow_name = nts.toSlice(air.*),
+                                        .named_alloc_inst = op_inst,
                                     });
                                 }
                             }
@@ -5384,6 +7178,7 @@ const Checker = struct {
                             .places = try self.singlePlaceSlice(.{ .root = .{ .param = data.arg.zir_param_index } }),
                         });
                     } else if (isMultiArrayListStruct(ty, self.zcu) or
+                        isArrayListStruct(ty, self.zcu) or
                         isMultiArrayListSliceStruct(unwrapOptAndErr(ty, self.zcu), self.zcu))
                     {
                         try self.setInstVal(inst, .{
@@ -5392,6 +7187,11 @@ const Checker = struct {
                                 .place = .{ .root = .{ .param = data.arg.zir_param_index } },
                                 .is_mut = typeCanContainMutablePtrOrSlice(ty, self.zcu),
                             }),
+                        });
+                    } else if (typeCanContainMutablePtrOrSlice(ty, self.zcu)) {
+                        try self.setInstVal(inst, .{
+                            .arg_ptr = true,
+                            .places = try self.singlePlaceSlice(.{ .root = .{ .param = data.arg.zir_param_index } }),
                         });
                     }
                 },
@@ -5519,7 +7319,7 @@ const Checker = struct {
                         const unwrapped_res = unwrapOptAndErr(res_ty, self.zcu);
                         const first_base = base_places[0];
                         var entered_spill_prop = false;
-                        if (self.cur_is_zest and (tag == .ptr_cast or tag == .bit_cast or tag == .addrspace_cast) and
+                        if (self.isAliasCheckActive() and (tag == .ptr_cast or tag == .bit_cast or tag == .addrspace_cast) and
                             base_places.len == 1 and
                             first_base.root == .local_alloc and first_base.projs.len == 0 and
                             first_base.root.local_alloc < state.allocs.len and
@@ -5530,42 +7330,75 @@ const Checker = struct {
                         {
                             entered_spill_prop = true;
                             const spill_aidx = first_base.root.local_alloc;
+                            if (state.allocs[spill_aidx].spill_parent_insts.len > 0) {
+                                (try self.getOrCreateInstVal(inst)).spill_parents = state.allocs[spill_aidx].spill_parent_insts;
+                            }
                             if (self.isUnnamedCompilerParamSpillCast(inst, res_ty, spill_aidx, state.allocs[spill_aidx].stored_borrows)) {
                                 const src_aidx = state.allocs[spill_aidx].spill_src_alloc orelse spill_aidx;
                                 (try self.getOrCreateInstVal(inst)).alloc_borrow_src = src_aidx;
                             } else {
-                                const is_named_const_spill = self.dbg_val_named_insts.contains(inst) and self.ptrTypeForcesReadonly(res_ty);
-                                var propagated = false;
+                                const forces_ro = self.ptrTypeForcesReadonly(res_ty);
+                                var has_valid_sb = false;
                                 for (state.allocs[spill_aidx].stored_borrows) |sb| {
                                     if (sb.is_mal_alias) continue;
                                     if (sb.place.root == .call_buf and sb.place.projs.len == 0) continue;
-                                    if (!propagated) {
-                                        const src_aidx = state.allocs[spill_aidx].spill_src_alloc orelse spill_aidx;
-                                        (try self.getOrCreateInstVal(inst)).alloc_borrow_src = src_aidx;
-                                        propagated = true;
-                                    }
-                                    try state.borrows.append(self.arena, .{
-                                        .def_inst = inst,
-                                        .parent_inst = op.toIndex(),
-                                        .place = sb.place,
-                                        .is_mut = if (is_named_const_spill) false else sb.is_mut,
-                                        .is_slice = sb.is_slice,
-                                        .scope_inst = self.currentScopeInst(),
-                                        .has_been_used = true,
-                                        .loc = sb.loc,
-                                        .spill_origin_inst = sb.parent_inst,
-                                    });
+                                    has_valid_sb = true;
+                                    break;
                                 }
-                                if (!propagated and self.ptrTypeForcesReadonly(res_ty)) {
+                                if (has_valid_sb) {
+                                    const src_aidx = state.allocs[spill_aidx].spill_src_alloc orelse spill_aidx;
+                                    (try self.getOrCreateInstVal(inst)).alloc_borrow_src = src_aidx;
+                                    const check_spill_conflict = !self.isImmediateLoadChain(inst, cur_pos) and
+                                        !self.isImmediateProjectionChain(inst, cur_pos) and
+                                        !self.isUsedOnlyForMemcpyOrMemmove(inst, 0);
+                                    if (check_spill_conflict) {
+                                        self.pruneDeadBorrows(state, cur_pos);
+                                        for (state.allocs[spill_aidx].stored_borrows) |sb| {
+                                            if (sb.is_mal_alias) continue;
+                                            if (sb.place.root == .call_buf and sb.place.projs.len == 0) continue;
+                                            const eff_mut = if (forces_ro) false else sb.is_mut;
+                                            try self.checkBorrowConflictEx(
+                                                state,
+                                                sb.place,
+                                                eff_mut,
+                                                sb.is_slice,
+                                                inst.toRef(),
+                                                false,
+                                                false,
+                                                false,
+                                                null,
+                                                null,
+                                                cur_pos,
+                                                report_errors,
+                                            );
+                                        }
+                                    }
+                                    for (state.allocs[spill_aidx].stored_borrows) |sb| {
+                                        if (sb.is_mal_alias) continue;
+                                        if (sb.place.root == .call_buf and sb.place.projs.len == 0) continue;
+                                        try state.borrows.append(self.arena, .{
+                                            .def_inst = inst,
+                                            .parent_inst = op.toIndex(),
+                                            .place = sb.place,
+                                            .is_mut = if (forces_ro) false else sb.is_mut,
+                                            .is_slice = sb.is_slice,
+                                            .scope_inst = self.currentScopeInst(),
+                                            .has_been_used = true,
+                                            .loc = sb.loc,
+                                            .spill_origin_inst = sb.parent_inst,
+                                        });
+                                    }
+                                } else if (self.ptrTypeForcesReadonly(res_ty)) {
                                     entered_spill_prop = false;
                                 }
                             }
                         }
-                        if (!entered_spill_prop and self.cur_is_zest and tag != .error_cast and
+                        if (!entered_spill_prop and self.isAliasCheckActive() and tag != .error_cast and
                             unwrapped_res.zigTypeTag(self.zcu) == .pointer and
                             unwrapped_res.ptrSize(self.zcu) != .many and
                             isTypedPtrOrSlice(res_ty, self.zcu) and
                             self.isLiveInFuture(inst, cur_pos) and
+                            !self.isImmediateLoadChain(inst, cur_pos) and
                             !self.isImmediateProjectionChain(inst, cur_pos) and
                             !self.isUsedOnlyForMemcpyOrMemmove(inst, 0))
                         {
@@ -5662,7 +7495,7 @@ const Checker = struct {
                         const copy_src_call = self.usedOnlyAsCopyOverlapSource(inst, 0);
                         const skip_copy_dest_ref: ?Air.Inst.Ref = if (copy_src_call) |cc| air.unwrapCall(cc).args[0] else null;
                         const is_mut = isMutablePtrOrSlice(res_ty, self.zcu) and copy_src_call == null and !self.isUnnamedSliceFieldPtrReadOnly(inst);
-                        if (self.cur_is_zest and isTypedPtrOrSlice(res_ty, self.zcu) and
+                        if (self.isAliasCheckActive() and isTypedPtrOrSlice(res_ty, self.zcu) and
                             self.isLiveInFuture(inst, cur_pos) and
                             !self.isImmediateLoadChain(inst, cur_pos) and
                             !self.isImmediateProjectionChain(inst, cur_pos) and
@@ -5759,7 +7592,7 @@ const Checker = struct {
                         const copy_src_call = self.usedOnlyAsCopyOverlapSource(inst, 0);
                         const skip_copy_dest_ref: ?Air.Inst.Ref = if (copy_src_call) |cc| air.unwrapCall(cc).args[0] else null;
                         const is_mut = isMutablePtrOrSlice(res_ty, self.zcu) and copy_src_call == null;
-                        if (self.cur_is_zest and isTypedPtrOrSlice(res_ty, self.zcu) and
+                        if (self.isAliasCheckActive() and isTypedPtrOrSlice(res_ty, self.zcu) and
                             self.isLiveInFuture(inst, cur_pos) and
                             !self.isImmediateLoadChain(inst, cur_pos) and
                             !self.isImmediateProjectionChain(inst, cur_pos) and
@@ -5810,8 +7643,18 @@ const Checker = struct {
                     const base_places = self.getPlaces(bin.lhs);
                     if (base_places.len > 0) {
                         const idx_const = getConstU64(self.zcu, bin.rhs);
+                        var has_cont_slice = false;
+                        if (tag == .slice_elem_ptr) {
+                            for (base_places) |bp| {
+                                if (bp.is_container_slice) {
+                                    has_cont_slice = true;
+                                    break;
+                                }
+                            }
+                        }
                         var out_places: std.ArrayList(Place) = .empty;
                         for (base_places) |bp| {
+                            if (has_cont_slice and !bp.is_container_slice) continue;
                             var new_place = bp;
                             const base_start: ?u64 = if (bp.has_pending_offset)
                                 bp.pending_elem_offset
@@ -5832,7 +7675,7 @@ const Checker = struct {
                         try self.setInstPlaces(inst, out_places.items);
 
                         const is_mut = isMutablePtrOrSlice(res_ty, self.zcu);
-                        if (self.cur_is_zest and isTypedPtrOrSlice(res_ty, self.zcu) and
+                        if (self.isAliasCheckActive() and isTypedPtrOrSlice(res_ty, self.zcu) and
                             self.isLiveInFuture(inst, cur_pos) and
                             !self.isImmediateLoadChain(inst, cur_pos) and
                             !self.isImmediateProjectionChain(inst, cur_pos) and
@@ -5881,7 +7724,54 @@ const Checker = struct {
                     var out: InstVal = .{};
                     try self.joinInstVal(&out, self.readRefValForJoin(bin.lhs, null), sel_ty);
                     try self.joinInstVal(&out, self.readRefValForJoin(bin.rhs, null), sel_ty);
+                    out.spill_parents = try self.appendSpillParent(out.spill_parents, bin.lhs.toIndex());
+                    out.spill_parents = try self.appendSpillParent(out.spill_parents, bin.rhs.toIndex());
                     try self.setInstVal(inst, out);
+
+                    if (self.isAliasCheckActive() and isTypedPtrOrSlice(sel_ty, self.zcu) and
+                        out.places.len > 0 and self.isLiveInFuture(inst, cur_pos) and
+                        !self.isImmediateLoadChain(inst, cur_pos) and
+                        !self.isUsedOnlyForMemcpyOrMemmove(inst, 0))
+                    {
+                        const copy_src_call = self.usedOnlyAsCopyOverlapSource(inst, 0);
+                        const skip_copy_dest_ref: ?Air.Inst.Ref = if (copy_src_call) |cc| air.unwrapCall(cc).args[0] else null;
+                        const is_mut = copy_src_call == null and isMutablePtrOrSlice(sel_ty, self.zcu);
+                        if (!(is_mut and self.isImmediateReadOnlyCoercionChain(inst, cur_pos))) {
+                            self.pruneDeadBorrows(state, cur_pos);
+                            for (out.places) |rp| {
+                                if (ZestPlace.isUnadornedOwnedCallBuf(rp)) continue;
+                                const is_slice = unwrapOptAndErr(sel_ty, self.zcu).isSlice(self.zcu) or ZestPlace.hasTrailingRange(rp);
+                                try self.checkBorrowConflictEx(
+                                    state,
+                                    rp,
+                                    is_mut,
+                                    is_slice,
+                                    inst.toRef(),
+                                    false,
+                                    false,
+                                    false,
+                                    null,
+                                    skip_copy_dest_ref,
+                                    cur_pos,
+                                    report_errors,
+                                );
+                            }
+                            for (out.places) |rp| {
+                                if (ZestPlace.isUnadornedOwnedCallBuf(rp)) continue;
+                                const is_slice = unwrapOptAndErr(sel_ty, self.zcu).isSlice(self.zcu) or ZestPlace.hasTrailingRange(rp);
+                                try state.borrows.append(self.arena, .{
+                                    .def_inst = inst,
+                                    .parent_inst = out.borrow_parent,
+                                    .place = rp,
+                                    .is_mut = is_mut,
+                                    .is_slice = is_slice,
+                                    .scope_inst = self.currentScopeInst(),
+                                    .has_been_used = true,
+                                    .loc = self.currentLoc(),
+                                });
+                            }
+                        }
+                    }
                 },
                 .aggregate_init => {
                     const agg_ty = data.ty_pl.ty;
@@ -5896,19 +7786,20 @@ const Checker = struct {
                         .agg_elems = elems,
                     });
 
-                    if (self.cur_is_zest and self.isLiveInFuture(inst, cur_pos)) {
+                    if (self.isAliasCheckActive() and self.isLiveInFuture(inst, cur_pos)) {
                         var elem_caps: std.ArrayList(CallArgPlace) = .empty;
-                        for (elems) |elem| {
-                            try self.collectCallArgPlaces(state, elem, air.typeOf(elem, ip), &elem_caps, 0, 0);
+                        for (elems, 0..) |elem, elem_idx| {
+                            try self.collectCallArgPlaces(state, elem, air.typeOf(elem, ip), &elem_caps, 0, @intCast(elem_idx));
                         }
                         if (report_errors) {
                             for (elem_caps.items, 0..) |ai, i| {
                                 for (elem_caps.items[i + 1 ..]) |aj| {
-                                    if (ai.arg_pos == aj.arg_pos and
-                                        ai.chunk_root != null and ai.chunk_root == aj.chunk_root and
+                                    if (ai.arg_pos == aj.arg_pos) continue;
+                                    if (ai.chunk_root != null and ai.chunk_root == aj.chunk_root and
                                         ai.chunk_idx != aj.chunk_idx) continue;
                                     if (!ai.is_mut and !aj.is_mut) continue;
-                                    if (!ZestPlace.placesOverlap(ai.place, aj.place)) continue;
+                                    if (!ai.is_depth_overflow and !aj.is_depth_overflow and
+                                        !ZestPlace.placesOverlapEx(ai.place, ai.is_mut, aj.place, aj.is_mut)) continue;
                                     if (ai.is_mut and aj.is_mut and ai.is_slice and aj.is_slice) {
                                         try self.reportAliasConflict(
                                             "zest.alias.slice_overlap",
@@ -5959,11 +7850,19 @@ const Checker = struct {
                 },
                 .splat => {
                     const op = data.ty_op.operand;
-                    const single = try self.arena.alloc(Air.Inst.Ref, 1);
-                    single[0] = op;
+                    const splat_ty = air.typeOfIndex(inst, ip);
+                    const u_splat_ty = unwrapOptAndErr(splat_ty, self.zcu);
+                    const agg_len: usize = if (!isPoisonOrNone(u_splat_ty) and
+                        (u_splat_ty.zigTypeTag(self.zcu) == .array or u_splat_ty.zigTypeTag(self.zcu) == .vector))
+                        (std.math.cast(usize, u_splat_ty.arrayLen(self.zcu)) orelse 1)
+                    else
+                        1;
+                    const store_len: usize = if (agg_len > 0 and agg_len <= 64) agg_len else if (agg_len > 64) 2 else 1;
+                    const elems = try self.arena.alloc(Air.Inst.Ref, store_len);
+                    @memset(elems, op);
                     try self.setInstVal(inst, .{
                         .escape = self.getEscape(op),
-                        .agg_elems = single,
+                        .agg_elems = elems,
                         .arg_ptr = self.isArgPtr(op),
                         .global_ptr = self.getGlobalNav(op),
                     });
@@ -5993,9 +7892,26 @@ const Checker = struct {
                         }
                     }
 
+                    var out_arg = self.isArgPtr(lhs);
+                    var out_global = self.getGlobalNav(lhs);
+                    const idx_opt = getConstU64(self.zcu, data.bin_op.rhs);
                     if (lhs.toIndex()) |agg_inst| {
                         const agg_val = self.getInstVal(agg_inst);
-                        const idx_opt = getConstU64(self.zcu, data.bin_op.rhs);
+                        if (agg_val.places.len > 0 and !isTypedPtrOrSlice(air.typeOf(lhs, ip), self.zcu) and
+                            (isTypedPtrOrSlice(res_ty, self.zcu) or typeCanContainMutablePtrOrSlice(res_ty, self.zcu)))
+                        {
+                            const sr: SliceRange = if (idx_opt) |iv|
+                                .{ .start = iv, .end = iv +| 1 }
+                            else
+                                .{ .start = null, .end = null };
+                            for (agg_val.places) |ap| {
+                                if (ap.root == .param) {
+                                    const sub_p = try ZestPlace.appendProjToPlace(self.arena, ap, .{ .subslice = sr });
+                                    const single = [1]Place{sub_p};
+                                    out_places = try self.mergePlaceLists(out_places, &single);
+                                }
+                            }
+                        }
                         if (agg_val.nested_split_pairs.len > 0) {
                             var shifted_nsps: std.ArrayList(StoredSplitPair) = .empty;
                             for (agg_val.nested_split_pairs) |nssp| {
@@ -6079,6 +7995,8 @@ const Checker = struct {
                                         out_nested_sp = m_nsp.items;
                                         out_field_borrows = try self.mergeBorrowLists(out_field_borrows, self.getFieldBorrows(elem));
                                         out_out_slice_paths = try self.mergeOutSlicePaths(out_out_slice_paths, self.getOutSlicePaths(elem));
+                                        if (self.isArgPtr(elem)) out_arg = true;
+                                        if (out_global == null) out_global = self.getGlobalNav(elem);
                                     }
                                 }
                             } else {
@@ -6091,6 +8009,8 @@ const Checker = struct {
                                     out_nested_sp = m_nsp.items;
                                     out_field_borrows = try self.mergeBorrowLists(out_field_borrows, self.getFieldBorrows(elem));
                                     out_out_slice_paths = try self.mergeOutSlicePaths(out_out_slice_paths, self.getOutSlicePaths(elem));
+                                    if (self.isArgPtr(elem)) out_arg = true;
+                                    if (out_global == null) out_global = self.getGlobalNav(elem);
                                 }
                             }
                         }
@@ -6104,11 +8024,13 @@ const Checker = struct {
                         .nested_split_pairs = out_nested_sp,
                         .field_borrows = out_field_borrows,
                         .out_slice_paths = out_out_slice_paths,
+                        .arg_ptr = out_arg,
+                        .global_ptr = out_global,
                         .borrow_parent = lhs.toIndex(),
                     });
                     if (out_places.len > 0) {
                         try self.setInstPlaces(inst, out_places);
-                        if (self.cur_is_zest and isTypedPtrOrSlice(res_ty, self.zcu) and
+                        if (self.isAliasCheckActive() and isTypedPtrOrSlice(res_ty, self.zcu) and
                             self.isLiveInFuture(inst, cur_pos) and
                             !self.isUsedOnlyForMemcpyOrMemmove(inst, 0))
                         {
@@ -6171,9 +8093,30 @@ const Checker = struct {
                                 split_is_mut = sp.is_mut;
                             }
                         }
+                        const agg_ty = air.typeOf(sf.struct_operand, ip);
+                        const is_al_items = isArrayListStruct(agg_ty, self.zcu) and sf.field_index == 0 and isTypedPtrOrSlice(res_ty, self.zcu) and res_ty.isSlice(self.zcu);
+                        if (agg_val.places.len > 0 and !isTypedPtrOrSlice(agg_ty, self.zcu) and
+                            (isTypedPtrOrSlice(res_ty, self.zcu) or typeCanContainMutablePtrOrSlice(res_ty, self.zcu)))
+                        {
+                            for (agg_val.places) |ap| {
+                                if (ap.root == .param) {
+                                    const sub_p = try ZestPlace.appendProjToPlace(self.arena, ap, .{ .field = sf.field_index });
+                                    const single = [1]Place{sub_p};
+                                    out_places = try self.mergePlaceLists(out_places, &single);
+                                }
+                            }
+                        }
                         if (agg_val.opaque_field_places.len > 0) {
                             const ofp = agg_val.opaque_field_places;
-                            if (isTypedPtrOrSlice(res_ty, self.zcu)) {
+                            if (is_al_items) {
+                                for (ofp) |op| {
+                                    var cont_p = try ZestPlace.appendProjToPlace(self.arena, op.place, .{ .field = 0 });
+                                    cont_p.is_container_slice = true;
+                                    const single = [1]Place{cont_p};
+                                    out_places = try self.mergePlaceLists(out_places, &single);
+                                    if (ZestPlace.opaquePlacesCanMutField(self.zcu, ofp, res_ty)) opaque_mut = true;
+                                }
+                            } else if (isTypedPtrOrSlice(res_ty, self.zcu)) {
                                 out_places = try self.mergeOpaqueAsPlaces(out_places, ofp);
                                 if (ZestPlace.opaquePlacesCanMutField(self.zcu, ofp, res_ty)) opaque_mut = true;
                             } else if (typeCanContainPtrOrSlice(res_ty, self.zcu)) {
@@ -6280,7 +8223,7 @@ const Checker = struct {
 
                         if (out_places.len > 0) {
                             try self.setInstPlaces(inst, out_places);
-                            if (self.cur_is_zest and isTypedPtrOrSlice(res_ty, self.zcu) and
+                            if (self.isAliasCheckActive() and isTypedPtrOrSlice(res_ty, self.zcu) and
                                 self.isLiveInFuture(inst, cur_pos) and
                                 !self.isUsedOnlyForMemcpyOrMemmove(inst, 0))
                             {
@@ -6358,8 +8301,12 @@ const Checker = struct {
                             }
                         }
 
+                        const is_al_elem_slot = dst_place.is_container_slice or
+                            (dst_place.root == .local_alloc and dst_place.projs.len >= 1 and
+                                dst_place.projs[0] == .field and dst_place.projs[0].field == 0 and
+                                (if (self.allocChildType(dst_place.root.local_alloc)) |act| isArrayListStruct(act, self.zcu) else false));
                         // Before checking rhs borrow conflicts, retire the overwritten slot's own prior stored_borrow/split_pair
-                        if (!is_may_alias and dst_place.root == .local_alloc) {
+                        if (!is_may_alias and dst_place.root == .local_alloc and !is_al_elem_slot) {
                             const aidx = dst_place.root.local_alloc;
                             if (aidx < state.allocs.len and ZestPlace.isExactStoredProjs(dst_place.projs)) {
                                 const alloc_inst = self.allocs.items[aidx].inst;
@@ -6546,7 +8493,16 @@ const Checker = struct {
                             }
                         }
 
-                        if (ZestPlace.isExactStoredProjs(dst_place.projs)) {
+                        const is_al_elem_store = dst_place.is_container_slice or
+                            (dst_place.projs.len >= 1 and dst_place.projs[0] == .field and dst_place.projs[0].field == 0 and
+                                (if (self.allocChildType(aidx)) |act| isArrayListStruct(act, self.zcu) else false));
+                        if (is_al_elem_store) {
+                            if (typeCanContainPtrOrSlice(rhs_ty, self.zcu)) {
+                                const elem_info = try self.collectContainerElemInfo(state, rhs, false);
+                                const target = [1]Place{.{ .root = .{ .local_alloc = aidx } }};
+                                try self.recordContainerElemIntoPlaces(state, &target, elem_info);
+                            }
+                        } else if (ZestPlace.isExactStoredProjs(dst_place.projs)) {
                             const slot_ty_opt = self.slotTypeAtProjs(aidx, dst_place.projs);
                             const is_single_subarray_store = if (slot_ty_opt) |st| blk: {
                                 if (rhs_ty.zigTypeTag(self.zcu) != .array or rhs_ty.arrayLen(self.zcu) != 1) break :blk false;
@@ -6623,7 +8579,7 @@ const Checker = struct {
                     const rhs = data.bin_op.rhs;
                     const dst_places = self.getPlaces(lhs);
                     const src_places = self.getPlaces(rhs);
-                    if (tag == .memcpy and report_errors and self.cur_is_zest) {
+                    if (tag == .memcpy and report_errors and self.isAliasCheckActive()) {
                         for (dst_places) |dp| {
                             for (src_places) |sp| {
                                 if (ZestPlace.placesOverlap(dp, sp)) {
@@ -6659,7 +8615,7 @@ const Checker = struct {
                 },
                 .set_union_tag => {
                     const lhs = data.bin_op.lhs;
-                    if (report_errors and self.cur_is_zest) {
+                    if (report_errors and self.isAliasCheckActive()) {
                         self.pruneDeadBorrows(state, cur_pos);
                         for (self.getPlaces(lhs)) |dst_place| {
                             for (state.borrows.items) |b| {
@@ -6849,11 +8805,33 @@ const Checker = struct {
                                             }
                                         }
                                     }
-                                    if (pp.projs.len > 0) {
+                                    if (pp.projs.len > 0 or (is_named and state.allocs[aidx].stored_borrows.len > 0)) {
                                         const res_forces_ro = self.ptrTypeForcesReadonly(res_ty);
                                         const res_is_direct_mut = isMutablePtrOrSlice(res_ty, self.zcu);
-                                        if (state.allocs[aidx].stored_opaque_field_places.len > 0) {
-                                            loaded_places = try self.mergeOpaqueAsPlaces(loaded_places, state.allocs[aidx].stored_opaque_field_places);
+                                        const is_al_slice_load = res_ty.isSlice(self.zcu) and ZestPlace.hasFieldProj(pp.projs) and
+                                            (if (self.allocChildType(aidx)) |act| isArrayListStruct(act, self.zcu) else false);
+                                        if (is_al_slice_load and state.allocs[aidx].stored_borrows.len > 0) {
+                                            var cont_place = pp;
+                                            cont_place.is_container_slice = true;
+                                            const single_cont = [1]Place{cont_place};
+                                            loaded_places = try self.mergePlaceLists(loaded_places, &single_cont);
+                                            saw_stored_slice = true;
+                                            pp_matched_stored = true;
+                                        }
+                                        if (pp.projs.len > 0 and state.allocs[aidx].stored_opaque_field_places.len > 0) {
+                                            if (res_ty.isSlice(self.zcu) and ZestPlace.hasFieldProj(pp.projs) and
+                                                (if (self.allocChildType(aidx)) |act| isArrayListStruct(act, self.zcu) else false))
+                                            {
+                                                var al_places: std.ArrayList(Place) = .empty;
+                                                for (state.allocs[aidx].stored_opaque_field_places) |op| {
+                                                    var target_place = try ZestPlace.appendProjToPlace(self.arena, op.place, pp.projs[pp.projs.len - 1]);
+                                                    target_place.is_container_slice = true;
+                                                    try al_places.append(self.arena, target_place);
+                                                }
+                                                loaded_places = try self.mergePlaceLists(loaded_places, al_places.items);
+                                            } else {
+                                                loaded_places = try self.mergeOpaqueAsPlaces(loaded_places, state.allocs[aidx].stored_opaque_field_places);
+                                            }
                                             saw_stored_slice = true;
                                             pp_matched_stored = true;
                                             if (!res_forces_ro) {
@@ -6870,9 +8848,19 @@ const Checker = struct {
                                             }
                                         }
                                         for (state.allocs[aidx].stored_borrows) |sb| {
-                                            const m = ZestPlace.matchStoredProjs(sb.stored_projs, pp.projs, sb.is_opaque_composite, false);
-                                            if (m.matched and (m.rem_projs.len == 0 or sb.is_opaque_composite)) {
-                                                const single = [1]Place{sb.place};
+                                            const matched = if (pp.projs.len == 0)
+                                                (sb.stored_projs.len == 0 and !sb.is_mal_alias)
+                                            else blk_m: {
+                                                const m = ZestPlace.matchStoredProjs(sb.stored_projs, pp.projs, sb.is_opaque_composite, false);
+                                                break :blk_m m.matched and (m.rem_projs.len == 0 or sb.is_opaque_composite);
+                                            };
+                                            if (matched) {
+                                                var target_place = sb.place;
+                                                if (sb.is_mal_alias and res_ty.isSlice(self.zcu) and ZestPlace.hasFieldProj(pp.projs)) {
+                                                    target_place = try ZestPlace.appendProjToPlace(self.arena, target_place, pp.projs[pp.projs.len - 1]);
+                                                    target_place.is_container_slice = true;
+                                                }
+                                                const single = [1]Place{target_place};
                                                 loaded_places = try self.mergePlaceLists(loaded_places, &single);
                                                 saw_stored_slice = true;
                                                 pp_matched_stored = true;
@@ -6901,7 +8889,7 @@ const Checker = struct {
                                         }
                                     }
                                     if (state.allocs[aidx].stored_opaque_field_places.len > 0) {
-                                        const add_ofp = if (ZestPlace.hasFieldProj(pp.projs) and isMultiArrayListStruct(res_ty, self.zcu))
+                                        const add_ofp = if (ZestPlace.hasFieldProj(pp.projs) and (isMultiArrayListStruct(res_ty, self.zcu) or isArrayListStruct(res_ty, self.zcu)))
                                             try ZestPlace.stripUnadornedCallBufsOpaque(self.arena, state.allocs[aidx].stored_opaque_field_places)
                                         else
                                             state.allocs[aidx].stored_opaque_field_places;
@@ -6932,7 +8920,7 @@ const Checker = struct {
                                         const adj = try ZestPlace.adjustSubarraySliceLoadRemProjs(self.arena, self.zcu, pp, res_ty, sb.stored_projs, m.rem_projs);
                                         if (adj.projs.len == 0) {
                                             if (sb.is_opaque_composite) {
-                                                if (ZestPlace.hasFieldProj(pp.projs) and isMultiArrayListStruct(res_ty, self.zcu) and
+                                                if (ZestPlace.hasFieldProj(pp.projs) and (isMultiArrayListStruct(res_ty, self.zcu) or isArrayListStruct(res_ty, self.zcu)) and
                                                     sb.stored_projs.len == 0 and ZestPlace.isUnadornedOwnedCallBuf(sb.place))
                                                 {
                                                     continue;
@@ -6975,7 +8963,7 @@ const Checker = struct {
                             }
                         }
 
-                        if (isMultiArrayListStruct(res_ty, self.zcu)) {
+                        if (isMultiArrayListStruct(res_ty, self.zcu) or isArrayListStruct(res_ty, self.zcu)) {
                             const single = [1]OpaquePlace{.{ .place = pp, .is_mut = true }};
                             loaded_opaque_fp = try self.mergeOpaquePlaceLists(loaded_opaque_fp, &single);
                         } else if (tag == .load and typeContainsMultiArrayList(res_ty, self.zcu)) {
@@ -7019,27 +9007,38 @@ const Checker = struct {
                         for (read_check_places.items) |rcp| {
                             try self.checkReadConflictWithOverwrite(state, ptr, rcp, null, cur_pos, report_errors);
                         }
-                        if (self.cur_is_zest and self.isLiveInFuture(inst, cur_pos) and
+                        const copy_src_call = self.usedOnlyAsCopyOverlapSource(inst, 0);
+                        const skip_copy_dest_ref: ?Air.Inst.Ref = if (copy_src_call) |cc| air.unwrapCall(cc).args[0] else null;
+                        const is_mut = copy_src_call == null and if (!saw_split_part and saw_stored_slice)
+                            saw_stored_slice_mut
+                        else
+                            isMutablePtrOrSlice(res_ty, self.zcu);
+                        if (self.isAliasCheckActive() and self.isLiveInFuture(inst, cur_pos) and
                             !self.isImmediateLoad(inst, cur_pos) and
+                            !self.isImmediateStructFieldLoadChain(inst, cur_pos) and
+                            !(is_mut and self.isUnnamedSingleAllocImmediateLoadChain(inst, ptr_places, cur_pos)) and
+                            !(is_mut and self.isImmediateReadOnlyCoercionChain(inst, cur_pos)) and
                             !self.isUsedOnlyForMemcpyOrMemmove(inst, 0))
                         {
-                            const copy_src_call = self.usedOnlyAsCopyOverlapSource(inst, 0);
-                            const skip_copy_dest_ref: ?Air.Inst.Ref = if (copy_src_call) |cc| air.unwrapCall(cc).args[0] else null;
-                            const is_mut = copy_src_call == null and if (!saw_split_part and saw_stored_slice)
-                                saw_stored_slice_mut
-                            else
-                                isMutablePtrOrSlice(res_ty, self.zcu);
+                            const is_slice_ro = res_ty.isSlice(self.zcu) and self.isSliceResultReadOnly(inst);
+                            const cont_is_mut = isMutablePtrOrSlice(res_ty, self.zcu) and copy_src_call == null and !is_slice_ro;
                             self.pruneDeadBorrows(state, cur_pos);
                             for (loaded_places) |part_place| {
-                                const is_slice = saw_split_part or unwrapOptAndErr(res_ty, self.zcu).isSlice(self.zcu) or ZestPlace.hasTrailingRange(part_place);
-                                try self.checkBorrowConflictWithOverwrite(
+                                const part_is_mut = if (saw_stored_slice and !saw_split_part and part_place.is_container_slice)
+                                    cont_is_mut
+                                else
+                                    is_mut;
+                                const is_two_phase = part_is_mut and self.isTwoPhaseCandidate(inst, cur_pos);
+                                const is_slice = saw_split_part or part_place.is_container_slice or unwrapOptAndErr(res_ty, self.zcu).isSlice(self.zcu) or ZestPlace.hasTrailingRange(part_place);
+                                try self.checkBorrowConflictEx(
                                     state,
                                     part_place,
-                                    is_mut,
+                                    part_is_mut,
                                     is_slice,
                                     inst.toRef(),
                                     false,
                                     false,
+                                    is_two_phase,
                                     null,
                                     skip_copy_dest_ref,
                                     cur_pos,
@@ -7047,45 +9046,72 @@ const Checker = struct {
                                 );
                             }
                             for (loaded_places) |part_place| {
-                                const is_slice = saw_split_part or unwrapOptAndErr(res_ty, self.zcu).isSlice(self.zcu) or ZestPlace.hasTrailingRange(part_place);
+                                const part_is_mut = if (saw_stored_slice and !saw_split_part and part_place.is_container_slice)
+                                    cont_is_mut
+                                else
+                                    is_mut;
+                                const is_two_phase = part_is_mut and self.isTwoPhaseCandidate(inst, cur_pos);
+                                const is_slice = saw_split_part or part_place.is_container_slice or unwrapOptAndErr(res_ty, self.zcu).isSlice(self.zcu) or ZestPlace.hasTrailingRange(part_place);
                                 try state.borrows.append(self.arena, .{
                                     .def_inst = inst,
                                     .parent_inst = ptr.toIndex(),
                                     .place = part_place,
-                                    .is_mut = is_mut,
+                                    .is_mut = part_is_mut,
                                     .is_slice = is_slice,
                                     .scope_inst = self.currentScopeInst(),
                                     .has_been_used = true,
                                     .loc = self.currentLoc(),
+                                    .is_two_phase = is_two_phase,
                                 });
                             }
                         }
-                    } else if (tag == .load and isTypedPtrOrSlice(res_ty, self.zcu) and res_ty.isSlice(self.zcu) and
+                    } else if (tag == .load and isTypedPtrOrSlice(res_ty, self.zcu) and
                         ptr_places.len > 0 and blk: {
-                        for (ptr_places) |pp| {
-                            if (ZestPlace.hasFieldProj(pp.projs)) break :blk true;
+                        if (res_ty.isSlice(self.zcu)) {
+                            for (ptr_places) |pp| {
+                                if (ZestPlace.hasFieldProj(pp.projs)) break :blk true;
+                            }
+                        }
+                        if (isMutablePtrOrSlice(res_ty, self.zcu)) {
+                            for (ptr_places) |pp| {
+                                if (pp.root == .param or pp.root == .call_buf) break :blk true;
+                            }
                         }
                         break :blk false;
                     }) {
+                        const is_slice_ty = unwrapOptAndErr(res_ty, self.zcu).isSlice(self.zcu);
                         var cont_places: std.ArrayList(Place) = .empty;
                         for (ptr_places) |pp| {
                             var cont_place = pp;
-                            if (ZestPlace.hasFieldProj(pp.projs)) cont_place.is_container_slice = true;
+                            if (is_slice_ty and ZestPlace.hasFieldProj(pp.projs)) cont_place.is_container_slice = true;
                             try cont_places.append(self.arena, cont_place);
                         }
                         try self.setInstPlaces(inst, cont_places.items);
-                        if (self.cur_is_zest and self.isLiveInFuture(inst, cur_pos)) {
-                            const copy_src_call = self.usedOnlyAsCopyOverlapSource(inst, 0);
-                            const skip_copy_dest_ref: ?Air.Inst.Ref = if (copy_src_call) |cc| air.unwrapCall(cc).args[0] else null;
-                            const is_mut = isMutablePtrOrSlice(res_ty, self.zcu) and copy_src_call == null and !self.isSliceResultReadOnly(inst);
+                        const copy_src_call = self.usedOnlyAsCopyOverlapSource(inst, 0);
+                        const skip_copy_dest_ref: ?Air.Inst.Ref = if (copy_src_call) |cc| air.unwrapCall(cc).args[0] else null;
+                        const is_mut = isMutablePtrOrSlice(res_ty, self.zcu) and copy_src_call == null and
+                            !(is_slice_ty and self.isSliceResultReadOnly(inst));
+                        const will_check_borrow = self.isAliasCheckActive() and self.isLiveInFuture(inst, cur_pos) and
+                            !self.isImmediateLoad(inst, cur_pos) and
+                            !self.isImmediateStructFieldLoadChain(inst, cur_pos) and
+                            !(is_mut and self.isUnnamedSingleAllocImmediateLoadChain(inst, ptr_places, cur_pos)) and
+                            !(is_mut and self.isImmediateReadOnlyCoercionChain(inst, cur_pos)) and
+                            !self.isUsedOnlyForMemcpyOrMemmove(inst, 0);
+                        if (!will_check_borrow and !self.isImmediateProjectionChain(inst, cur_pos)) {
+                            for (read_check_places.items) |rcp| {
+                                try self.checkReadConflictWithOverwrite(state, ptr, rcp, null, cur_pos, report_errors);
+                            }
+                        }
+                        if (will_check_borrow) {
                             const is_two_phase = is_mut and self.isTwoPhaseCandidate(inst, cur_pos);
                             self.pruneDeadBorrows(state, cur_pos);
                             for (cont_places.items) |cont_place| {
+                                const is_slice = is_slice_ty or ZestPlace.hasTrailingRange(cont_place);
                                 try self.checkBorrowConflictEx(
                                     state,
                                     cont_place,
                                     is_mut,
-                                    true,
+                                    is_slice,
                                     inst.toRef(),
                                     false,
                                     false,
@@ -7097,12 +9123,13 @@ const Checker = struct {
                                 );
                             }
                             for (cont_places.items) |cont_place| {
+                                const is_slice = is_slice_ty or ZestPlace.hasTrailingRange(cont_place);
                                 try state.borrows.append(self.arena, .{
                                     .def_inst = inst,
                                     .parent_inst = ptr.toIndex(),
                                     .place = cont_place,
                                     .is_mut = is_mut,
-                                    .is_slice = true,
+                                    .is_slice = is_slice,
                                     .scope_inst = self.currentScopeInst(),
                                     .has_been_used = true,
                                     .loc = self.currentLoc(),
@@ -7181,13 +9208,41 @@ const Checker = struct {
                             }
                         }
                     }
+
+                    if (tag == .load and (isMultiArrayListStruct(res_ty, self.zcu) or isArrayListStruct(res_ty, self.zcu)) and
+                        self.isAliasCheckActive() and self.isLiveInFuture(inst, cur_pos) and
+                        !self.isStoredOnlyIntoLocalAlloc(inst))
+                    {
+                        for (ptr_places) |pp| {
+                            if (ZestPlace.isUnadornedOwnedCallBuf(pp)) continue;
+                            try state.borrows.append(self.arena, .{
+                                .def_inst = inst,
+                                .parent_inst = ptr.toIndex(),
+                                .place = pp,
+                                .is_mut = true,
+                                .is_slice = false,
+                                .scope_inst = self.currentScopeInst(),
+                                .has_been_used = true,
+                                .loc = self.currentLoc(),
+                                .is_mal_alias = true,
+                            });
+                        }
+                    }
                 },
                 .slice_elem_val, .ptr_elem_val => {
                     const base = data.bin_op.lhs;
                     const index = data.bin_op.rhs;
                     const res_ty = air.typeOfIndex(inst, ip);
                     const idx_opt = getConstU64(self.zcu, index);
-                    var elem_val: InstVal = .{};
+                    var elem_val: InstVal = .{ .borrow_parent = base.toIndex() };
+                    var tracked_places: std.ArrayList(Place) = .empty;
+                    const res_is_mut_ptr = isTypedPtrOrSlice(res_ty, self.zcu) and isMutablePtrOrSlice(res_ty, self.zcu);
+                    const emit_elem_borrow = self.isAliasCheckActive() and res_is_mut_ptr and
+                        self.isLiveInFuture(inst, cur_pos) and
+                        !self.isImmediateLoad(inst, cur_pos) and
+                        !self.isImmediateReadOnlyCoercionChain(inst, cur_pos) and
+                        !self.isUsedOnlyForMemcpyOrMemmove(inst, 0);
+
                     for (self.getPlaces(base)) |bp| {
                         if (bp.root == .local_alloc and bp.root.local_alloc < state.allocs.len and
                             typeCanContainPtrOrSlice(res_ty, self.zcu))
@@ -7216,9 +9271,68 @@ const Checker = struct {
                         elem_place.projs = try self.setTrailingSubslice(bp.projs, .{ .subslice = sr });
                         elem_place.has_pending_offset = false;
                         elem_place.pending_elem_offset = null;
-                        try self.checkReadConflict(state, base, elem_place, cur_pos, report_errors);
+                        elem_place.is_container_slice = false;
+                        if (res_is_mut_ptr) {
+                            var matched_stored = false;
+                            if (bp.root == .local_alloc and bp.root.local_alloc < state.allocs.len) {
+                                for (state.allocs[bp.root.local_alloc].stored_borrows) |sb| {
+                                    if (sb.is_mal_alias) continue;
+                                    if (ZestPlace.matchStoredProjs(sb.stored_projs, elem_place.projs, sb.is_opaque_composite, false).matched) {
+                                        try tracked_places.append(self.arena, sb.place);
+                                        matched_stored = true;
+                                    }
+                                }
+                            } else if (bp.root == .call_buf) {
+                                for (self.getFieldBorrows(base)) |fb| {
+                                    if (fb.is_mal_alias) continue;
+                                    try tracked_places.append(self.arena, fb.place);
+                                    matched_stored = true;
+                                }
+                            }
+                            if (!bp.is_container_slice or !matched_stored) {
+                                try tracked_places.append(self.arena, elem_place);
+                            }
+                            if (!emit_elem_borrow) {
+                                try self.checkReadConflict(state, base, elem_place, cur_pos, report_errors);
+                            }
+                        } else {
+                            try self.checkReadConflict(state, base, elem_place, cur_pos, report_errors);
+                        }
+                    }
+                    if (tracked_places.items.len > 0) {
+                        elem_val.places = tracked_places.items;
                     }
                     try self.setInstVal(inst, elem_val);
+                    if (emit_elem_borrow and tracked_places.items.len > 0) {
+                        self.pruneDeadBorrows(state, cur_pos);
+                        for (tracked_places.items) |ep| {
+                            const is_slice = unwrapOptAndErr(res_ty, self.zcu).isSlice(self.zcu) or ZestPlace.hasTrailingRange(ep);
+                            try self.checkBorrowConflict(
+                                state,
+                                ep,
+                                true,
+                                is_slice,
+                                inst.toRef(),
+                                false,
+                                false,
+                                cur_pos,
+                                report_errors,
+                            );
+                        }
+                        for (tracked_places.items) |ep| {
+                            const is_slice = unwrapOptAndErr(res_ty, self.zcu).isSlice(self.zcu) or ZestPlace.hasTrailingRange(ep);
+                            try state.borrows.append(self.arena, .{
+                                .def_inst = inst,
+                                .parent_inst = base.toIndex(),
+                                .place = ep,
+                                .is_mut = true,
+                                .is_slice = is_slice,
+                                .scope_inst = self.currentScopeInst(),
+                                .has_been_used = true,
+                                .loc = self.currentLoc(),
+                            });
+                        }
+                    }
                 },
 
                 // Function calls (ArenaAllocator tracking + argument aliasing + active borrow checks)
@@ -7235,6 +9349,7 @@ const Checker = struct {
                     const out_slice_kind = classifyOutSliceCall(self.zcu, air, call.callee, call.args, ret_ty);
                     const pool_kind = classifyPoolCall(self.zcu, air, call.callee, call.args);
                     const ba_kind = classifyBoundedArrayCall(self.zcu, air, call.callee, call.args);
+                    const al_kind = ZestCommon.classifyArrayListCall(self.zcu, air, call.callee, call.args, ret_ty);
                     const mal_field_idx = self.getMultiArrayListItemsFieldIndex(call.callee, call.args);
                     const mal_val_kind = self.classifyMultiArrayListValCall(call.callee, call.args);
                     var is_mal_slice_call = false;
@@ -7245,6 +9360,10 @@ const Checker = struct {
                     var pending_borrow_is_slice = false;
                     var out_slice_mut_backing: []const Place = &.{};
                     var out_slice_mut_is_mut = true;
+                    var al_read_val_arg0 = false;
+                    var pending_store_info: ?ContainerElemInfo = null;
+                    var pending_store_dests_a: []const Place = &.{};
+                    var pending_store_dests_b: []const Place = &.{};
 
                     if (isZestSplitAt(self.zcu, call.callee) and call.args.len >= 1) {
                         const slice_arg = call.args[0];
@@ -7354,8 +9473,38 @@ const Checker = struct {
                                 const recv = call.args[0];
                                 const backing = try self.collectOutSliceBacking(state, recv);
                                 out_slice_mut_backing = backing.places;
+                                const callee_nav = resolveOrigCalleeNav(self.zcu, call.callee);
+                                const mname = if (callee_nav) |cn| ip.getNav(cn).name.toSlice(ip) else "";
+                                const is_append = std.mem.eql(u8, mname, "append");
+                                const is_append_slice = std.mem.eql(u8, mname, "appendSlice");
+                                if ((is_append or is_append_slice) and call.args.len >= 2) {
+                                    const elem_arg = call.args[1];
+                                    const raw_elem_ty = air.typeOf(elem_arg, ip);
+                                    const u_raw = unwrapOptAndErr(raw_elem_ty, self.zcu);
+                                    const elem_ty = if (is_append_slice and !isPoisonOrNone(u_raw) and u_raw.isSlice(self.zcu))
+                                        u_raw.childType(self.zcu)
+                                    else
+                                        raw_elem_ty;
+                                    if (typeCanContainPtrOrSlice(elem_ty, self.zcu)) {
+                                        const info = try self.collectContainerElemInfo(state, elem_arg, is_append_slice);
+                                        try self.checkEscapeProvsAgainstDest(state, recv, info.esc, report_errors);
+                                        try self.checkEscapeProvsAgainstBacking(backing, info.esc, report_errors);
+                                        pending_store_info = info;
+                                        pending_store_dests_a = self.getPlaces(recv);
+                                        pending_store_dests_b = backing.places;
+                                    }
+                                }
                             },
                             .none => unreachable,
+                        }
+                    } else if (pool_kind == .insert) {
+                        const recv = call.args[0];
+                        const val_arg = call.args[1];
+                        if (typeCanContainPtrOrSlice(air.typeOf(val_arg, ip), self.zcu)) {
+                            const info = try self.collectContainerElemInfo(state, val_arg, false);
+                            try self.checkEscapeProvsAgainstDest(state, recv, info.esc, report_errors);
+                            pending_store_info = info;
+                            pending_store_dests_a = self.getPlaces(recv);
                         }
                     } else if (pool_kind != .none or ba_kind == .slice or ba_kind == .const_slice) {
                         const recv = call.args[0];
@@ -7410,37 +9559,10 @@ const Checker = struct {
                             else
                                 raw_elem_ty;
                             if (typeCanContainPtrOrSlice(elem_ty, self.zcu)) {
-                                var store_esc: []const EscapeSource = &.{};
-                                var store_places: []const Place = &.{};
-                                var store_arg_target = false;
-                                var store_global_target: ?InternPool.Nav.Index = null;
-                                if (ba_kind == .append_slice) {
-                                    for (self.getPlaces(elem_arg)) |ep| {
-                                        if (ep.root == .local_alloc and ep.root.local_alloc < state.allocs.len) {
-                                            const as = state.allocs[ep.root.local_alloc];
-                                            store_esc = try self.mergeEscapeLists(store_esc, as.escape_provs);
-                                            store_places = try self.mergePlaceLists(store_places, as.stored_places);
-                                            if (as.arg_target) store_arg_target = true;
-                                            if (store_global_target == null) store_global_target = as.global_target;
-                                        }
-                                    }
-                                    store_places = try self.mergeOpaqueAsPlaces(store_places, self.getOpaqueFieldPlaces(elem_arg));
-                                } else {
-                                    store_esc = self.getEscape(elem_arg);
-                                    store_places = self.getPlaces(elem_arg);
-                                    store_arg_target = self.isArgPtr(elem_arg);
-                                    store_global_target = self.getGlobalNav(elem_arg);
-                                }
-                                try self.checkEscapeProvsAgainstDest(state, recv, store_esc, report_errors);
-                                for (self.getPlaces(recv)) |pp| {
-                                    if (pp.root == .local_alloc and pp.root.local_alloc < state.allocs.len) {
-                                        const aidx = pp.root.local_alloc;
-                                        state.allocs[aidx].escape_provs = try self.mergeEscapeLists(state.allocs[aidx].escape_provs, store_esc);
-                                        state.allocs[aidx].stored_places = try self.mergePlaceLists(state.allocs[aidx].stored_places, store_places);
-                                        if (store_arg_target) state.allocs[aidx].arg_target = true;
-                                        if (state.allocs[aidx].global_target == null) state.allocs[aidx].global_target = store_global_target;
-                                    }
-                                }
+                                const info = try self.collectContainerElemInfo(state, elem_arg, ba_kind == .append_slice);
+                                try self.checkEscapeProvsAgainstDest(state, recv, info.esc, report_errors);
+                                pending_store_info = info;
+                                pending_store_dests_a = self.getPlaces(recv);
                             }
                         }
                     } else if (ba_kind == .clear) {
@@ -7452,6 +9574,215 @@ const Checker = struct {
                             const aidx = recv_ps[0].root.local_alloc;
                             state.allocs[aidx].escape_provs = &.{};
                             state.allocs[aidx].stored_places = &.{};
+                            state.allocs[aidx].stored_borrows = &.{};
+                        }
+                    } else if (al_kind != .none) {
+                        switch (al_kind) {
+                            .init_ret => {
+                                try self.propagateAllocatorArgEscape(state, inst, call.args);
+                            },
+                            .init_from_slice => {
+                                if (call.args.len >= 1) {
+                                    const slice_arg = call.args[call.args.len - 1];
+                                    const ofp = try ZestPlace.placesToOpaque(self.arena, self.getPlaces(slice_arg), true);
+                                    try self.setInstVal(inst, .{
+                                        .escape = self.getEscape(slice_arg),
+                                        .arg_ptr = self.isArgPtr(slice_arg),
+                                        .global_ptr = self.getGlobalNav(slice_arg),
+                                        .opaque_field_places = try self.mergeOpaquePlaceLists(ofp, self.getOpaqueFieldPlaces(slice_arg)),
+                                        .borrow_parent = slice_arg.toIndex(),
+                                    });
+                                }
+                            },
+                            .clone => {
+                                al_read_val_arg0 = true;
+                                try self.propagateAllocatorArgEscape(state, inst, call.args);
+                                if (call.args.len >= 1) {
+                                    var arg_escs: std.ArrayList(EscapeSource) = .empty;
+                                    try self.collectNonAllocArgEscapes(state, call.args[0], air.typeOf(call.args[0], ip), &arg_escs, 0);
+                                    const al_info = try self.collectArrayListStoredInfo(state, call.args[0]);
+                                    const merged_esc = try self.mergeEscapeLists(
+                                        try self.mergeEscapeLists(self.getEscape(inst.toRef()), arg_escs.items),
+                                        al_info.elem.esc,
+                                    );
+                                    try self.setInstVal(inst, .{
+                                        .escape = merged_esc,
+                                        .places = al_info.elem.places,
+                                        .field_borrows = al_info.elem.borrows,
+                                        .arg_ptr = al_info.elem.arg_target,
+                                        .global_ptr = al_info.elem.global_target,
+                                        .alloc_borrow_src = al_info.src_aidx,
+                                    });
+                                }
+                            },
+                            .mut_store_item, .mut_store_ntimes, .mut_store_slice => {
+                                const recv = call.args[0];
+                                if (call.args.len >= 2 and
+                                    isMemAllocatorType(unwrapOptAndErr(air.typeOf(call.args[1], ip), self.zcu), self.zcu))
+                                {
+                                    try self.propagateArenaAllocToRecv(state, recv, call.args[1]);
+                                }
+                                const elem_arg_opt: ?Air.Inst.Ref = if (al_kind == .mut_store_ntimes)
+                                    (if (call.args.len >= 3) call.args[call.args.len - 2] else null)
+                                else if (call.args.len >= 2)
+                                    call.args[call.args.len - 1]
+                                else
+                                    null;
+                                if (elem_arg_opt) |elem_arg| {
+                                    const raw_elem_ty = air.typeOf(elem_arg, ip);
+                                    const u_raw = unwrapOptAndErr(raw_elem_ty, self.zcu);
+                                    const elem_ty = if (al_kind == .mut_store_slice and !isPoisonOrNone(u_raw) and u_raw.isSlice(self.zcu))
+                                        u_raw.childType(self.zcu)
+                                    else
+                                        raw_elem_ty;
+                                    if (typeCanContainPtrOrSlice(elem_ty, self.zcu)) {
+                                        const info = try self.collectContainerElemInfo(state, elem_arg, al_kind == .mut_store_slice);
+                                        try self.checkEscapeProvsAgainstDest(state, recv, info.esc, report_errors);
+                                        pending_store_info = info;
+                                        pending_store_dests_a = self.getPlaces(recv);
+                                    }
+                                }
+                            },
+                            .mut_clear => {
+                                const recv = call.args[0];
+                                const recv_ps = self.getPlaces(recv);
+                                if (recv_ps.len == 1 and recv_ps[0].root == .local_alloc and
+                                    recv_ps[0].projs.len == 0 and
+                                    recv_ps[0].root.local_alloc < state.allocs.len)
+                                {
+                                    const aidx = recv_ps[0].root.local_alloc;
+                                    const callee_nav = resolveOrigCalleeNav(self.zcu, call.callee);
+                                    const mname = if (callee_nav) |cn| ip.getNav(cn).name.toSlice(ip) else "";
+                                    if (std.mem.eql(u8, mname, "clearRetainingCapacity")) {
+                                        var kept_esc: std.ArrayList(EscapeSource) = .empty;
+                                        for (state.allocs[aidx].escape_provs) |es| {
+                                            if (es.kind == .arena_alloc or es.kind == .arena_allocator) {
+                                                try kept_esc.append(self.arena, es);
+                                            }
+                                        }
+                                        state.allocs[aidx].escape_provs = kept_esc.items;
+                                    } else {
+                                        state.allocs[aidx].escape_provs = &.{};
+                                    }
+                                    state.allocs[aidx].stored_places = &.{};
+                                    state.allocs[aidx].stored_borrows = &.{};
+                                }
+                            },
+                            .mut_other, .read_val => {
+                                const recv = call.args[0];
+                                if (al_kind == .read_val) al_read_val_arg0 = true;
+                                if (al_kind == .mut_other and call.args.len >= 2 and
+                                    isMemAllocatorType(unwrapOptAndErr(air.typeOf(call.args[1], ip), self.zcu), self.zcu))
+                                {
+                                    try self.propagateArenaAllocToRecv(state, recv, call.args[1]);
+                                }
+                                const callee_nav = resolveOrigCalleeNav(self.zcu, call.callee);
+                                const mname = if (callee_nav) |cn| ip.getNav(cn).name.toSlice(ip) else "";
+                                const is_to_owned = std.mem.startsWith(u8, mname, "toOwnedSlice");
+                                const is_to_managed = std.mem.eql(u8, mname, "toManaged");
+                                const is_elem_val_ret = std.mem.eql(u8, mname, "pop") or
+                                    std.mem.eql(u8, mname, "orderedRemove") or
+                                    std.mem.eql(u8, mname, "swapRemove") or
+                                    std.mem.eql(u8, mname, "getLast") or
+                                    std.mem.eql(u8, mname, "last");
+                                if (typeCanContainPtrOrSlice(ret_ty, self.zcu)) {
+                                    const al_info = try self.collectArrayListStoredInfo(state, recv);
+                                    if (is_to_managed) {
+                                        try self.setInstVal(inst, .{
+                                            .escape = al_info.elem.esc,
+                                            .places = al_info.elem.places,
+                                            .field_borrows = al_info.elem.borrows,
+                                            .arg_ptr = al_info.elem.arg_target,
+                                            .global_ptr = al_info.elem.global_target,
+                                            .alloc_borrow_src = al_info.src_aidx,
+                                        });
+                                        try self.propagateAllocatorArgEscape(state, inst, call.args);
+                                        clearSingleWholeAllocContents(state, self.getPlaces(recv));
+                                    } else if (isTypedPtrOrSlice(ret_ty, self.zcu)) {
+                                        if (is_to_owned) {
+                                            try ZestPlace.clearBorrowsForRoot(self.arena, state, .{ .call_buf = inst });
+                                            try self.setInstVal(inst, .{
+                                                .escape = al_info.elem.esc,
+                                                .places = try self.singlePlaceSlice(.{ .root = .{ .call_buf = inst } }),
+                                                .field_borrows = al_info.elem.borrows,
+                                                .arg_ptr = al_info.elem.arg_target,
+                                                .global_ptr = al_info.elem.global_target,
+                                                .alloc_borrow_src = al_info.src_aidx,
+                                            });
+                                            try self.propagateAllocatorArgEscape(state, inst, call.args);
+                                            clearSingleWholeAllocContents(state, self.getPlaces(recv));
+                                            if (al_info.elem.borrows.len > 0) {
+                                                var owned_b_places: std.ArrayList(Place) = .empty;
+                                                var any_mut = false;
+                                                for (al_info.elem.borrows) |sb| {
+                                                    try owned_b_places.append(self.arena, sb.place);
+                                                    if (sb.is_mut) any_mut = true;
+                                                }
+                                                pending_borrow_places = owned_b_places.items;
+                                                pending_borrow_ref = inst.toRef();
+                                                pending_borrow_is_mut = any_mut;
+                                                pending_borrow_is_slice = false;
+                                            }
+                                        } else if (is_elem_val_ret) {
+                                            const recv_esc = try self.mergeEscapeLists(self.getEscape(recv), al_info.elem.esc);
+                                            const fallback = [1]Place{.{ .root = .{ .call_buf = inst } }};
+                                            const out_ps = if (al_info.elem.places.len > 0) al_info.elem.places else &fallback;
+                                            try self.setInstVal(inst, .{
+                                                .escape = recv_esc,
+                                                .arg_ptr = self.isArgPtr(recv) or al_info.elem.arg_target,
+                                                .global_ptr = self.getGlobalNav(recv) orelse al_info.elem.global_target,
+                                                .places = out_ps,
+                                                .field_borrows = al_info.elem.borrows,
+                                                .borrow_parent = recv.toIndex(),
+                                                .alloc_borrow_src = al_info.src_aidx,
+                                            });
+                                            if (al_info.elem.places.len > 0) {
+                                                pending_borrow_places = out_ps;
+                                                pending_borrow_ref = recv;
+                                                pending_borrow_is_mut = isMutablePtrOrSlice(ret_ty, self.zcu);
+                                                pending_borrow_is_slice = false;
+                                            }
+                                        } else {
+                                            const recv_esc = try self.mergeEscapeLists(self.getEscape(recv), al_info.elem.esc);
+                                            try self.setEscape(inst, recv_esc);
+                                            var backing_ps = try self.mergeOpaqueAsPlaces(self.getPlaces(recv), self.getOpaqueFieldPlaces(recv));
+                                            if (backing_ps.len == 0) {
+                                                if (recv.toIndex()) |ri| {
+                                                    if (tags[@backingInt(ri)] == .load) {
+                                                        backing_ps = self.getPlaces(datas[@backingInt(ri)].ty_op.operand);
+                                                    }
+                                                }
+                                            }
+                                            var cont_ps: std.ArrayList(Place) = .empty;
+                                            for (backing_ps) |bp| {
+                                                var p = try ZestPlace.appendProjToPlace(self.arena, bp, .{ .field = 0 });
+                                                p.is_container_slice = true;
+                                                try cont_ps.append(self.arena, p);
+                                            }
+                                            const fallback = [1]Place{.{ .root = .{ .call_buf = inst } }};
+                                            const out_ps = if (cont_ps.items.len > 0) cont_ps.items else &fallback;
+                                            try self.setInstVal(inst, .{
+                                                .escape = recv_esc,
+                                                .arg_ptr = self.isArgPtr(recv),
+                                                .global_ptr = self.getGlobalNav(recv),
+                                                .places = out_ps,
+                                                .borrow_parent = recv.toIndex(),
+                                                .alloc_borrow_src = al_info.src_aidx,
+                                            });
+                                            pending_borrow_places = out_ps;
+                                            pending_borrow_ref = recv;
+                                            const ret_ro = isMutablePtrOrSlice(ret_ty, self.zcu) and unwrapped_ret.isSlice(self.zcu) and self.isSliceResultReadOnly(inst);
+                                            pending_borrow_is_mut = isMutablePtrOrSlice(ret_ty, self.zcu) and !ret_ro;
+                                            pending_borrow_is_slice = unwrapped_ret.isSlice(self.zcu);
+                                        }
+                                    } else {
+                                        try self.setEscape(inst, try self.mergeEscapeLists(self.getEscape(recv), al_info.elem.esc));
+                                    }
+                                } else if (is_to_owned or is_to_managed) {
+                                    clearSingleWholeAllocContents(state, self.getPlaces(recv));
+                                }
+                            },
+                            .none => unreachable,
                         }
                     } else if (mal_field_idx) |field_idx| {
                         const recv = call.args[0];
@@ -7533,7 +9864,7 @@ const Checker = struct {
                         out_slice_mut_backing = backing_ps;
                         out_slice_mut_is_mut = (mal_val_kind == .mut);
                         if (mal_val_kind == .clone and typeCanContainPtrOrSlice(ret_ty, self.zcu)) {
-                            try self.propagateAllocatorArgEscape(inst, call.args);
+                            try self.propagateAllocatorArgEscape(state, inst, call.args);
                             (try self.getOrCreateInstVal(inst)).opaque_field_places = try ZestPlace.singleOpaquePlaceSlice(self.arena, .{
                                 .place = .{ .root = .{ .call_buf = inst } },
                                 .is_mut = true,
@@ -7551,14 +9882,121 @@ const Checker = struct {
                             }
                         }
                     } else if (typeCanContainPtrOrSlice(ret_ty, self.zcu)) {
-                        try self.propagateAllocatorArgEscape(inst, call.args);
+                        try self.propagateAllocatorArgEscape(state, inst, call.args);
+                        if (!ZestCommon.isStdMemAllocatorDupeScalar(self.zcu, air, call.callee, call.args)) {
+                            var arg_escs: std.ArrayList(EscapeSource) = .empty;
+                            for (call.args) |arg| {
+                                try self.collectNonAllocArgEscapes(state, arg, air.typeOf(arg, ip), &arg_escs, 0);
+                            }
+                            if (arg_escs.items.len > 0) {
+                                const merged = try self.mergeEscapeLists(self.getEscape(inst.toRef()), arg_escs.items);
+                                try self.setEscape(inst, merged);
+                            }
+                        }
                         if (isTypedPtrOrSlice(ret_ty, self.zcu)) {
-                            // Give heap-allocated slices/ptrs their own PlaceRoot so @memcpy/sub-slicing works,
-                            // and retire any stale borrows from earlier loop iterations of this call site.
-                            try ZestPlace.clearBorrowsForRoot(self.arena, state, .{ .call_buf = inst });
-                            try self.setInstPlace(inst, .{
-                                .root = .{ .call_buf = inst },
-                            });
+                            var has_allocator_arg = false;
+                            for (call.args) |arg| {
+                                const arg_ty = air.typeOf(arg, ip);
+                                const u_arg_ty = unwrapOptAndErr(arg_ty, self.zcu);
+                                if (typeContainsMemAllocator(arg_ty, self.zcu) or
+                                    (!isPoisonOrNone(u_arg_ty) and isTypedPtrOrSlice(u_arg_ty, self.zcu) and
+                                        typeContainsMemAllocator(u_arg_ty.childType(self.zcu), self.zcu)))
+                                {
+                                    has_allocator_arg = true;
+                                    break;
+                                }
+                            }
+                            if (!has_allocator_arg) {
+                                const ret_is_mut = isMutablePtrOrSlice(ret_ty, self.zcu);
+                                const ret_is_slice = unwrapped_ret.isSlice(self.zcu);
+                                var out_ps: []const Place = &.{};
+                                {
+                                    var non_alloc_caps: std.ArrayList(CallArgPlace) = .empty;
+                                    var arg_spills: []const Air.Inst.Index = &.{};
+                                    for (call.args, 0..) |arg, arg_idx| {
+                                        const arg_ty = air.typeOf(arg, ip);
+                                        if (isMemAllocatorType(unwrapOptAndErr(arg_ty, self.zcu), self.zcu)) continue;
+                                        try self.collectCallArgPlaces(state, arg, arg_ty, &non_alloc_caps, 0, @intCast(arg_idx));
+                                        arg_spills = try self.appendSpillParent(arg_spills, arg.toIndex());
+                                    }
+                                    if (non_alloc_caps.items.len > 0) {
+                                        var chosen: std.ArrayList(Place) = .empty;
+                                        if (ret_is_mut) {
+                                            for (non_alloc_caps.items) |cap| {
+                                                if (cap.is_mut or cap.can_interior_mut) {
+                                                    try chosen.append(self.arena, cap.place);
+                                                }
+                                            }
+                                        }
+                                        if (chosen.items.len == 0) {
+                                            for (non_alloc_caps.items) |cap| {
+                                                try chosen.append(self.arena, cap.place);
+                                            }
+                                        }
+                                        var narrowed = false;
+                                        const ret_child_ty = unwrapOptAndErr(unwrapped_ret.childType(self.zcu), self.zcu);
+                                        if (!isPoisonOrNone(ret_child_ty) and
+                                            !typeCanContainMutablePtrOrSlice(ret_child_ty, self.zcu) and
+                                            call.args.len >= 1)
+                                        {
+                                            var only_direct_arg0 = true;
+                                            for (non_alloc_caps.items) |cap| {
+                                                if (cap.arg_pos != 0 or cap.is_inner_borrow) {
+                                                    only_direct_arg0 = false;
+                                                    break;
+                                                }
+                                            }
+                                            if (only_direct_arg0) {
+                                                if (self.summarizeCalleeParam0Fields(call.callee, call.args[0])) |sum| {
+                                                    if (!sum.ret_unknown and sum.ret_fields_mask != 0) {
+                                                        var proj_list: std.ArrayList(Place) = .empty;
+                                                        for (chosen.items) |cp| {
+                                                            var m = sum.ret_fields_mask;
+                                                            while (m != 0) {
+                                                                const fi: u32 = @intCast(@ctz(m));
+                                                                m &= m - 1;
+                                                                try proj_list.append(self.arena, try ZestPlace.appendProjToPlace(self.arena, cp, .{ .field = fi }));
+                                                            }
+                                                        }
+                                                        out_ps = try self.mergePlaceLists(&.{}, proj_list.items);
+                                                        narrowed = true;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if (!narrowed) {
+                                            out_ps = try self.mergePlaceLists(&.{}, chosen.items);
+                                        }
+                                    }
+                                    if (arg_spills.len > 0 and out_ps.len > 0) {
+                                        (try self.getOrCreateInstVal(inst)).spill_parents = arg_spills;
+                                    }
+                                }
+                                if (out_ps.len > 0) {
+                                    try self.setInstPlaces(inst, out_ps);
+                                    const ret_ro = ret_is_mut and ret_is_slice and self.isSliceResultReadOnly(inst);
+                                    const eff_mut = ret_is_mut and !ret_ro and self.usedOnlyAsCopyOverlapSource(inst, 0) == null;
+                                    if (!(eff_mut and self.isImmediateReadOnlyCoercionChain(inst, cur_pos)) and
+                                        !self.isImmediateLoad(inst, cur_pos) and
+                                        !self.isStoredOnlyIntoLocalAlloc(inst))
+                                    {
+                                        pending_borrow_places = out_ps;
+                                        pending_borrow_ref = inst.toRef();
+                                        pending_borrow_is_mut = eff_mut;
+                                        pending_borrow_is_slice = ret_is_slice;
+                                    }
+                                } else {
+                                    try ZestPlace.clearBorrowsForRoot(self.arena, state, .{ .call_buf = inst });
+                                    try self.setInstPlace(inst, .{ .root = .{ .call_buf = inst } });
+                                }
+                            } else {
+                                // Give heap-allocated slices/ptrs their own PlaceRoot so @memcpy/sub-slicing works,
+                                // and retire any stale borrows from earlier loop iterations of this call site.
+                                try ZestPlace.clearBorrowsForRoot(self.arena, state, .{ .call_buf = inst });
+                                try self.setInstPlace(inst, .{
+                                    .root = .{ .call_buf = inst },
+                                });
+                            }
                         } else if (!isStdThreadType(unwrapped_ret, self.zcu)) {
                             // Non-splitAt call returning a composite value containing pointers/slices:
                             // conservatively track pointer/slice args (or call_buf) so distinct fields of a
@@ -7566,6 +10004,7 @@ const Checker = struct {
                             const ret_can_mut = typeCanContainMutablePtrOrSlice(ret_ty, self.zcu);
                             var opaque_ps: []const OpaquePlace = &.{};
                             var arg_caps: std.ArrayList(CallArgPlace) = .empty;
+                            var comp_iv: InstVal = .{};
                             for (call.args, 0..) |arg, arg_idx| {
                                 const arg_ty = air.typeOf(arg, ip);
                                 if (isMemAllocatorType(unwrapOptAndErr(arg_ty, self.zcu), self.zcu)) continue;
@@ -7578,6 +10017,20 @@ const Checker = struct {
                                     }};
                                     opaque_ps = try self.mergeOpaquePlaceLists(opaque_ps, &single);
                                 }
+                                if (arg.toIndex()) |ai| {
+                                    const aiv = self.getInstVal(ai);
+                                    try self.mergeAllocBorrowSrcs(&comp_iv, aiv.alloc_borrow_src, aiv.alloc_borrow_srcs);
+                                }
+                                if (isTypedPtrOrSlice(arg_ty, self.zcu)) {
+                                    for (self.getPlaces(arg)) |ap| {
+                                        if (ap.root == .local_alloc and ap.projs.len == 0 and ap.root.local_alloc < state.allocs.len) {
+                                            const as = state.allocs[ap.root.local_alloc];
+                                            if (as.stored_borrows.len > 0 or as.is_out_slice) {
+                                                try self.mergeAllocBorrowSrcs(&comp_iv, ap.root.local_alloc, &.{});
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             if (opaque_ps.len == 0) {
                                 opaque_ps = try ZestPlace.singleOpaquePlaceSlice(self.arena, .{
@@ -7585,12 +10038,17 @@ const Checker = struct {
                                     .is_mut = ret_can_mut,
                                 });
                             }
-                            (try self.getOrCreateInstVal(inst)).opaque_field_places = opaque_ps;
+                            const iv_ptr = try self.getOrCreateInstVal(inst);
+                            iv_ptr.opaque_field_places = opaque_ps;
+                            try self.mergeAllocBorrowSrcs(iv_ptr, comp_iv.alloc_borrow_src, comp_iv.alloc_borrow_srcs);
                         }
                     }
 
                     // 2. Check aliasing between arguments of the call AND against active live borrows
-                    if (self.cur_is_zest) {
+                    const call_include_mal = al_kind == .mut_clear or al_kind == .mut_other or
+                        al_kind == .mut_store_item or al_kind == .mut_store_ntimes or
+                        al_kind == .mut_store_slice or mal_val_kind == .mut;
+                    if (self.isAliasCheckActive()) {
                         self.pruneDeadBorrows(state, cur_pos);
                         const call_overwrite_target = self.getImmediateOverwriteTargetForCall(state, inst, cur_pos, cur_pos);
                         if (report_errors and !self.isMemAllocatorFreeOrDestroy(call.callee, call.args)) {
@@ -7639,14 +10097,60 @@ const Checker = struct {
                                     }
                                 } else if (arg_idx == 0 and is_mal_slice_call and !isMultiArrayListSliceStruct(unwrapOptAndErr(air.typeOf(arg, ip), self.zcu), self.zcu)) {
                                     // `MultiArrayList.slice()` borrow-checking uses `pending_borrow_places` with `!mal_val_readonly`.
+                                } else if (arg_idx == 0 and al_read_val_arg0) {
+                                    const start_cap_idx = arg_places.items.len;
+                                    try self.collectCallArgPlaces(state, arg, air.typeOf(arg, ip), &arg_places, 0, @intCast(arg_idx));
+                                    for (arg_places.items[start_cap_idx..]) |*cap| {
+                                        cap.is_mut = false;
+                                    }
+                                } else if (arg_idx == 0) {
+                                    const start_cap_idx = arg_places.items.len;
+                                    try self.collectCallArgPlaces(state, arg, air.typeOf(arg, ip), &arg_places, 0, @intCast(arg_idx));
+                                    var has_inner = false;
+                                    for (arg_places.items[start_cap_idx..]) |cap| {
+                                        if (cap.is_inner_borrow or cap.is_depth_overflow) {
+                                            has_inner = true;
+                                            break;
+                                        }
+                                    }
+                                    if (!has_inner) {
+                                        if (self.summarizeCalleeParam0Fields(call.callee, arg)) |sum| {
+                                            if (!sum.access_unknown) {
+                                                const touched_mask = sum.mut_fields_mask | sum.read_fields_mask;
+                                                var narrowed_caps: std.ArrayList(CallArgPlace) = .empty;
+                                                for (arg_places.items[start_cap_idx..]) |cap| {
+                                                    var m = touched_mask;
+                                                    while (m != 0) {
+                                                        const fi: u32 = @intCast(@ctz(m));
+                                                        const bit = @as(u64, 1) << @intCast(fi);
+                                                        m &= m - 1;
+                                                        var ncap = cap;
+                                                        ncap.place = try ZestPlace.appendProjToPlace(self.arena, cap.place, .{ .field = fi });
+                                                        ncap.is_mut = cap.is_mut and ((sum.mut_fields_mask & bit) != 0);
+                                                        try narrowed_caps.append(self.arena, ncap);
+                                                    }
+                                                }
+                                                arg_places.items.len = start_cap_idx;
+                                                try arg_places.appendSlice(self.arena, narrowed_caps.items);
+                                            }
+                                        }
+                                    }
                                 } else {
                                     try self.collectCallArgPlaces(state, arg, air.typeOf(arg, ip), &arg_places, 0, @intCast(arg_idx));
                                 }
                             }
 
                             const is_copy_overlap_safe = self.isStdMemCopyOverlapSafeCall(call.callee, call.args);
+                            const is_do_not_optimize_away = blk_dnoa: {
+                                const nav = resolveOrigCalleeNav(self.zcu, call.callee) orelse break :blk_dnoa false;
+                                if (!ZestCommon.isStdModNav(self.zcu, nav)) break :blk_dnoa false;
+                                const obj = ip.getNav(nav);
+                                break :blk_dnoa std.mem.indexOf(u8, obj.fqn.toSlice(ip), "mem.") != null and
+                                    std.mem.eql(u8, obj.name.toSlice(ip), "doNotOptimizeAway");
+                            };
                             for (arg_places.items, 0..) |ai, i| {
                                 for (arg_places.items[i + 1 ..]) |aj| {
+                                    if (is_do_not_optimize_away and ai.arg_pos == aj.arg_pos) continue;
                                     if (ai.arg_pos == aj.arg_pos and
                                         ai.chunk_root != null and ai.chunk_root == aj.chunk_root and
                                         ai.chunk_idx != aj.chunk_idx) continue;
@@ -7654,7 +10158,8 @@ const Checker = struct {
                                         ((ai.arg_pos == 0 and aj.arg_pos == 1) or
                                             (ai.arg_pos == 1 and aj.arg_pos == 0))) continue;
                                     if (!ai.is_mut and !aj.is_mut) continue;
-                                    if (!ZestPlace.placesOverlap(ai.place, aj.place)) continue;
+                                    if (!ai.is_depth_overflow and !aj.is_depth_overflow and
+                                        !ZestPlace.placesOverlapEx(ai.place, ai.is_mut, aj.place, aj.is_mut)) continue;
 
                                     if (ai.is_mut and aj.is_mut and ai.is_slice and aj.is_slice) {
                                         try self.reportAliasConflict(
@@ -7687,7 +10192,7 @@ const Checker = struct {
                                     call.args[0]
                                 else
                                     null;
-                                try self.checkBorrowConflictWithOverwrite(
+                                try self.checkBorrowConflictEx2(
                                     state,
                                     ai.place,
                                     ai.is_mut,
@@ -7695,16 +10200,19 @@ const Checker = struct {
                                     ai.ref,
                                     false,
                                     !(ai.arg_pos == 0 and mal_items_places.len > 0),
+                                    false,
                                     call_overwrite_target,
                                     skip_copy_dest_ref,
                                     cur_pos,
                                     report_errors,
+                                    call_include_mal,
+                                    ai.is_depth_overflow,
                                 );
                             }
 
                             if (mal_val_kind == .none) {
                                 for (out_slice_mut_backing) |bp| {
-                                    try self.checkBorrowConflictWithOverwrite(
+                                    try self.checkBorrowConflictEx2(
                                         state,
                                         bp,
                                         out_slice_mut_is_mut,
@@ -7712,10 +10220,13 @@ const Checker = struct {
                                         call.args[0],
                                         false,
                                         true,
+                                        false,
                                         call_overwrite_target,
                                         null,
                                         cur_pos,
                                         report_errors,
+                                        call_include_mal,
+                                        false,
                                     );
                                 }
                             }
@@ -7725,11 +10236,20 @@ const Checker = struct {
                             try self.propagatePtrBearingCopy(state, call.args[0], call.args[1], report_errors);
                         }
 
+                        if (pending_store_info) |psi| {
+                            if (pending_store_dests_a.len > 0) {
+                                try self.recordContainerElemIntoPlaces(state, pending_store_dests_a, psi);
+                            }
+                            if (pending_store_dests_b.len > 0) {
+                                try self.recordContainerElemIntoPlaces(state, pending_store_dests_b, psi);
+                            }
+                        }
+
                         if (pending_borrow_places.len > 0 and self.isLiveInFuture(inst, cur_pos) and
                             !self.isUsedOnlyForMemcpyOrMemmove(inst, 0))
                         {
                             for (pending_borrow_places) |bp| {
-                                try self.checkBorrowConflictWithOverwrite(
+                                try self.checkBorrowConflictEx2(
                                     state,
                                     bp,
                                     pending_borrow_is_mut,
@@ -7737,10 +10257,13 @@ const Checker = struct {
                                     pending_borrow_ref,
                                     false,
                                     false,
+                                    false,
                                     call_overwrite_target,
                                     null,
                                     cur_pos,
                                     report_errors,
+                                    call_include_mal,
+                                    false,
                                 );
                             }
                             for (pending_borrow_places) |bp| {
@@ -7781,12 +10304,14 @@ const Checker = struct {
                 // Control flow
                 .block => {
                     const blk = air.unwrapBlock(inst);
+                    const saved_dbg = self.cur_dbg;
                     try self.initBlockJoin(inst, cur_pos, self.inst_end[idx]);
                     _ = try self.analyzeBody(blk.body, state, report_errors);
                     _ = self.scope_stack.pop();
+                    self.cur_dbg = saved_dbg;
 
                     ZestPlace.popScopeBorrows(state, inst);
-                    if (!(try self.finishBlockJoin(state, inst, cur_pos))) {
+                    if (!(try self.finishBlockJoin(state, inst, cur_pos, report_errors))) {
                         return .terminated;
                     }
                 },
@@ -7795,22 +10320,121 @@ const Checker = struct {
                     const saved_nav = self.cur_nav;
                     const saved_dbg = self.cur_dbg;
                     const saved_is_zest = self.cur_is_zest;
+                    const saved_caller_is_zest = self.caller_is_zest;
+                    const saved_skip_inline = self.skip_inline_container_borrows;
                     const inline_nav = self.zcu.funcInfo(dbg_blk.func).owner_nav;
+                    const is_handled_container = ZestCommon.isHandledStdContainerNav(self.zcu, inline_nav);
+
+                    var inline_store_info: ?ContainerElemInfo = null;
+                    var inline_store_dests: []const Place = &.{};
+                    if (is_handled_container and self.isAliasCheckActive()) {
+                        var inline_args: std.ArrayList(Air.Inst.Ref) = .empty;
+                        for (dbg_blk.body) |sub_inst| {
+                            const sidx = @backingInt(sub_inst);
+                            if (tags[sidx] != .dbg_arg_inline) continue;
+                            try inline_args.append(self.arena, datas[sidx].pl_op.operand);
+                        }
+                        const ret_ty = air.typeOfIndex(inst, ip);
+                        const inl_al_kind = ZestCommon.classifyArrayListNav(self.zcu, air, inline_nav, inline_args.items, ret_ty);
+                        if (inl_al_kind != .none and inline_args.items.len >= 1) {
+                            const recv = inline_args.items[0];
+                            if (inl_al_kind == .mut_store_item or inl_al_kind == .mut_store_ntimes or inl_al_kind == .mut_store_slice) {
+                                if (inline_args.items.len >= 2 and
+                                    isMemAllocatorType(unwrapOptAndErr(air.typeOf(inline_args.items[1], ip), self.zcu), self.zcu))
+                                {
+                                    try self.propagateArenaAllocToRecv(state, recv, inline_args.items[1]);
+                                }
+                                const elem_arg_opt: ?Air.Inst.Ref = if (inl_al_kind == .mut_store_ntimes)
+                                    (if (inline_args.items.len >= 3) inline_args.items[inline_args.items.len - 2] else null)
+                                else if (inline_args.items.len >= 2)
+                                    inline_args.items[inline_args.items.len - 1]
+                                else
+                                    null;
+                                if (elem_arg_opt) |elem_arg| {
+                                    const raw_elem_ty = air.typeOf(elem_arg, ip);
+                                    const u_raw = unwrapOptAndErr(raw_elem_ty, self.zcu);
+                                    const elem_ty = if (inl_al_kind == .mut_store_slice and !isPoisonOrNone(u_raw) and u_raw.isSlice(self.zcu))
+                                        u_raw.childType(self.zcu)
+                                    else
+                                        raw_elem_ty;
+                                    if (typeCanContainPtrOrSlice(elem_ty, self.zcu)) {
+                                        const info = try self.collectContainerElemInfo(state, elem_arg, inl_al_kind == .mut_store_slice);
+                                        try self.checkEscapeProvsAgainstDest(state, recv, info.esc, report_errors);
+                                        inline_store_info = info;
+                                        inline_store_dests = self.getPlaces(recv);
+                                    }
+                                }
+                            }
+                            if (report_errors) {
+                                self.pruneDeadBorrows(state, cur_pos);
+                                var arg_places: std.ArrayList(CallArgPlace) = .empty;
+                                for (inline_args.items, 0..) |arg, arg_idx| {
+                                    if (arg_idx == 0 and inl_al_kind == .read_val) {
+                                        const start_cap_idx = arg_places.items.len;
+                                        try self.collectCallArgPlaces(state, arg, air.typeOf(arg, ip), &arg_places, 0, @intCast(arg_idx));
+                                        for (arg_places.items[start_cap_idx..]) |*cap| {
+                                            cap.is_mut = false;
+                                        }
+                                    } else {
+                                        try self.collectCallArgPlaces(state, arg, air.typeOf(arg, ip), &arg_places, 0, @intCast(arg_idx));
+                                    }
+                                }
+                                const inl_include_mal = inl_al_kind == .mut_clear or inl_al_kind == .mut_other or
+                                    inl_al_kind == .mut_store_item or inl_al_kind == .mut_store_ntimes or inl_al_kind == .mut_store_slice;
+                                for (arg_places.items, 0..) |ai, i| {
+                                    for (arg_places.items[i + 1 ..]) |aj| {
+                                        if (!ai.is_mut and !aj.is_mut) continue;
+                                        if (!ai.is_depth_overflow and !aj.is_depth_overflow and
+                                            !ZestPlace.placesOverlapEx(ai.place, ai.is_mut, aj.place, aj.is_mut)) continue;
+                                        if (ai.is_mut and aj.is_mut) {
+                                            try self.reportAliasConflict("zest.alias.mut_mut", "cannot pass overlapping mutable pointers to the same call", self.currentLoc(), null);
+                                        }
+                                        try self.reportAliasConflict("zest.alias.mut_shared", "cannot pass overlapping mutable and shared pointers to the same call", self.currentLoc(), null);
+                                    }
+                                    try self.checkBorrowConflictEx2(
+                                        state,
+                                        ai.place,
+                                        ai.is_mut,
+                                        ai.is_slice,
+                                        ai.ref,
+                                        false,
+                                        true,
+                                        false,
+                                        null,
+                                        null,
+                                        cur_pos,
+                                        report_errors,
+                                        inl_include_mal,
+                                        ai.is_depth_overflow,
+                                    );
+                                }
+                            }
+                        }
+                    }
+
                     self.cur_nav = inline_nav;
                     self.cur_dbg = null;
+                    self.caller_is_zest = saved_caller_is_zest or saved_is_zest;
                     self.cur_is_zest = self.zcu.fileByIndex(self.zcu.navFileScopeIndex(inline_nav)).isZest();
-                    defer {
-                        self.cur_nav = saved_nav;
-                        self.cur_dbg = saved_dbg;
-                        self.cur_is_zest = saved_is_zest;
-                    }
+                    self.skip_inline_container_borrows = saved_skip_inline or is_handled_container;
 
                     try self.initBlockJoin(inst, cur_pos, self.inst_end[idx]);
                     const exit = try self.analyzeBody(dbg_blk.body, state, report_errors);
                     _ = self.scope_stack.pop();
 
-                    if (!(try self.finishBlockJoin(state, inst, cur_pos)) and exit == .terminated) {
+                    self.cur_nav = saved_nav;
+                    self.cur_dbg = saved_dbg;
+                    self.cur_is_zest = saved_is_zest;
+                    self.caller_is_zest = saved_caller_is_zest;
+                    self.skip_inline_container_borrows = saved_skip_inline;
+
+                    if (!(try self.finishBlockJoin(state, inst, cur_pos, report_errors)) and exit == .terminated) {
                         return .terminated;
+                    }
+                    if (inline_store_info) |isi| {
+                        if (inline_store_dests.len > 0) {
+                            try self.recordContainerElemIntoPlaces(state, inline_store_dests, isi);
+                        }
                     }
                 },
                 .@"try", .try_cold => {

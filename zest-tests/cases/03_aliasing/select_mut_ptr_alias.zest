@@ -1,0 +1,23 @@
+// EXPECT-ERROR: zest.alias.mut_mut
+// PASS: 2
+// REF: zest-u9r.2/rt2-4
+// DESC: Two conditional select mutable pointers possibly aliasing the same local must fail mut_mut.
+
+const std = @import("std");
+
+pub fn main() void {
+    var c1: bool = true;
+    var c2: bool = true;
+    std.mem.doNotOptimizeAway(&c1);
+    std.mem.doNotOptimizeAway(&c2);
+
+    var x: u32 = 10;
+    var y: u32 = 20;
+    var z: u32 = 30;
+    const r: *u32 = if (c1) &x else &y;
+    const s: *u32 = if (c2) &x else &z;
+    r.* = 1;
+    s.* = 2;
+    r.* += 3;
+    std.mem.doNotOptimizeAway(r.* + s.*);
+}

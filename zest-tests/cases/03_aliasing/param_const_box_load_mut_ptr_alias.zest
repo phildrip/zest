@@ -1,0 +1,26 @@
+// EXPECT-ERROR: zest.alias.mut_mut
+// PASS: 2
+// REF: zest-u9r.2/rt2-6
+// DESC: Duplicating mutable *u32 loaded repeatedly from param slice, *const Box param, or **u32 must fail mut_mut.
+
+const std = @import("std");
+
+const Box = struct { p: *u32 };
+
+fn mutateBoth(a: *u32, b: *u32) void {
+    a.* = 1;
+    b.* = 2;
+}
+
+fn badConstBoxParam(ro: *const Box) u32 {
+    const p = ro.p;
+    const q = ro.p;
+    mutateBoth(p, q);
+    return p.* + q.*;
+}
+
+pub fn main() void {
+    var x: u32 = 5;
+    const box = Box{ .p = &x };
+    std.mem.doNotOptimizeAway(badConstBoxParam(&box));
+}

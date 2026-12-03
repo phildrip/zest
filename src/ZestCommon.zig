@@ -378,6 +378,20 @@ pub fn isMultiArrayListStruct(ty: Type, zcu: *Zcu) bool {
     return std.mem.endsWith(u8, fqn, ")");
 }
 
+/// Returns true if `ty` (unwrapping optionals/error unions) is `std.ArrayList(...)`
+/// (`array_list.Aligned(...)` or `array_list.AlignedManaged(...)`).
+pub fn isArrayListStruct(ty: Type, zcu: *Zcu) bool {
+    const u = unwrapOptAndErr(ty, zcu);
+    if (!isStdZestStructType(u, zcu, "array_list.Aligned(", .{ .unwrap_opt_err = false }) and
+        !isStdZestStructType(u, zcu, "array_list.AlignedManaged(", .{ .unwrap_opt_err = false }))
+    {
+        return false;
+    }
+    const ip = &zcu.intern_pool;
+    const fqn = ip.loadStructType(u.toIntern()).fqn.toSlice(ip);
+    return std.mem.endsWith(u8, fqn, ")");
+}
+
 /// Returns true if `ty` is `std.MultiArrayList(T).Slice`.
 pub fn isMultiArrayListSliceStruct(ty: Type, zcu: *Zcu) bool {
     if (!isStdZestStructType(ty, zcu, "multi_array_list.MultiArrayList(", .{ .unwrap_opt_err = false })) return false;
@@ -398,6 +412,20 @@ pub fn isZestSplitAt(zcu: *Zcu, callee: Air.Inst.Ref) bool {
         std.mem.endsWith(u8, fqn, ".zest.splitAtConst");
 }
 
+/// Returns true if `nav` is a method declared on a Zest-handled std container
+/// (`ArrayList`, `MultiArrayList`, `BoundedArray`, `OutSlice`, or `Pool`).
+pub fn isHandledStdContainerNav(zcu: *Zcu, nav: InternPool.Nav.Index) bool {
+    if (!isStdModNav(zcu, nav)) return false;
+    const ip = &zcu.intern_pool;
+    const fqn = ip.getNav(nav).fqn.toSlice(ip);
+    return fqnMatchesPrefix(fqn, "array_list.Aligned(") or
+        fqnMatchesPrefix(fqn, "array_list.AlignedManaged(") or
+        fqnMatchesPrefix(fqn, "multi_array_list.MultiArrayList(") or
+        fqnMatchesPrefix(fqn, "zest.BoundedArray(") or
+        fqnMatchesPrefix(fqn, "zest.OutSlice(") or
+        fqnMatchesPrefix(fqn, "zest.Pool(");
+}
+
 /// Classification of `std.zest.OutSlice` calls.
 pub const OutSliceCallKind = enum {
     none,
@@ -416,6 +444,17 @@ pub fn classifyOutSliceCall(
     ret_ty: Type,
 ) OutSliceCallKind {
     const nav = resolveOrigCalleeNav(zcu, callee) orelse return .none;
+    return classifyOutSliceNav(zcu, air, nav, args, ret_ty);
+}
+
+/// Classifies a `Nav.Index` call targeting `std.zest.OutSlice`.
+pub fn classifyOutSliceNav(
+    zcu: *Zcu,
+    air: *const Air,
+    nav: InternPool.Nav.Index,
+    args: []const Air.Inst.Ref,
+    ret_ty: Type,
+) OutSliceCallKind {
     if (!isStdModNav(zcu, nav)) return .none;
     const ip = &zcu.intern_pool;
     const name = ip.getNav(nav).name.toSlice(ip);
@@ -443,6 +482,7 @@ pub fn classifyOutSliceCall(
 /// Classification of `std.zest.Pool` calls.
 pub const PoolCallKind = enum {
     none,
+    insert,
     get,
     get_mut,
 };
@@ -454,17 +494,168 @@ pub fn classifyPoolCall(
     callee: Air.Inst.Ref,
     args: []const Air.Inst.Ref,
 ) PoolCallKind {
-    if (args.len < 2) return .none;
     const nav = resolveOrigCalleeNav(zcu, callee) orelse return .none;
+    return classifyPoolNav(zcu, air, nav, args);
+}
+
+/// Classifies a `Nav.Index` call targeting `std.zest.Pool`.
+pub fn classifyPoolNav(
+    zcu: *Zcu,
+    air: *const Air,
+    nav: InternPool.Nav.Index,
+    args: []const Air.Inst.Ref,
+) PoolCallKind {
+    if (args.len < 2) return .none;
     if (!isStdModNav(zcu, nav)) return .none;
     const ip = &zcu.intern_pool;
     const recv_ty = unwrapOptAndErr(air.typeOf(args[0], ip), zcu);
     if (isPoisonOrNone(recv_ty) or recv_ty.zigTypeTag(zcu) != .pointer) return .none;
     if (!isStdZestStructType(recv_ty.childType(zcu), zcu, "zest.Pool(", .{})) return .none;
     const name = ip.getNav(nav).name.toSlice(ip);
+    if (std.mem.eql(u8, name, "insert")) return .insert;
     if (std.mem.eql(u8, name, "get")) return .get;
     if (std.mem.eql(u8, name, "getMut")) return .get_mut;
     return .none;
+}
+
+/// Classification of `std.ArrayList` (`Aligned` / `AlignedManaged`) calls.
+pub const ArrayListCallKind = enum {
+    none,
+    init_ret,
+    init_from_slice,
+    clone,
+    mut_store_item,
+    mut_store_ntimes,
+    mut_store_slice,
+    mut_clear,
+    mut_other,
+    read_val,
+};
+
+/// Classifies a call targeting `std.array_list.Aligned` or `std.array_list.AlignedManaged`.
+pub fn classifyArrayListCall(
+    zcu: *Zcu,
+    air: *const Air,
+    callee: Air.Inst.Ref,
+    args: []const Air.Inst.Ref,
+    ret_ty: Type,
+) ArrayListCallKind {
+    const nav = resolveOrigCalleeNav(zcu, callee) orelse return .none;
+    return classifyArrayListNav(zcu, air, nav, args, ret_ty);
+}
+
+/// Classifies a `Nav.Index` call targeting `std.array_list.Aligned` or `std.array_list.AlignedManaged`.
+pub fn classifyArrayListNav(
+    zcu: *Zcu,
+    air: *const Air,
+    nav: InternPool.Nav.Index,
+    args: []const Air.Inst.Ref,
+    ret_ty: Type,
+) ArrayListCallKind {
+    if (!isStdModNav(zcu, nav)) return .none;
+    const ip = &zcu.intern_pool;
+    const name = ip.getNav(nav).name.toSlice(ip);
+
+    if (args.len >= 1) {
+        const recv_ty = unwrapOptAndErr(air.typeOf(args[0], ip), zcu);
+        if (!isPoisonOrNone(recv_ty)) {
+            if (recv_ty.zigTypeTag(zcu) == .pointer and
+                recv_ty.ptrSize(zcu) == .one and
+                isArrayListStruct(recv_ty.childType(zcu), zcu))
+            {
+                if (std.mem.eql(u8, name, "append") or
+                    std.mem.eql(u8, name, "appendAssumeCapacity") or
+                    std.mem.eql(u8, name, "appendBounded") or
+                    std.mem.eql(u8, name, "insert") or
+                    std.mem.eql(u8, name, "insertAssumeCapacity") or
+                    std.mem.eql(u8, name, "insertBounded"))
+                {
+                    return .mut_store_item;
+                }
+                if (std.mem.eql(u8, name, "appendNTimes") or
+                    std.mem.eql(u8, name, "appendNTimesAssumeCapacity") or
+                    std.mem.eql(u8, name, "appendNTimesBounded"))
+                {
+                    return .mut_store_ntimes;
+                }
+                if (std.mem.eql(u8, name, "appendSlice") or
+                    std.mem.eql(u8, name, "appendSliceAssumeCapacity") or
+                    std.mem.eql(u8, name, "appendSliceBounded") or
+                    std.mem.eql(u8, name, "appendUnalignedSlice") or
+                    std.mem.eql(u8, name, "appendUnalignedSliceAssumeCapacity") or
+                    std.mem.eql(u8, name, "appendUnalignedSliceBounded") or
+                    std.mem.eql(u8, name, "insertSlice") or
+                    std.mem.eql(u8, name, "insertSliceAssumeCapacity") or
+                    std.mem.eql(u8, name, "insertSliceBounded") or
+                    std.mem.eql(u8, name, "replaceRange") or
+                    std.mem.eql(u8, name, "replaceRangeAssumeCapacity") or
+                    std.mem.eql(u8, name, "replaceRangeBounded"))
+                {
+                    return .mut_store_slice;
+                }
+                if (std.mem.eql(u8, name, "deinit") or
+                    std.mem.eql(u8, name, "clearRetainingCapacity") or
+                    std.mem.eql(u8, name, "clearAndFree"))
+                {
+                    return .mut_clear;
+                }
+                if (std.mem.eql(u8, name, "lockPointers") or
+                    std.mem.eql(u8, name, "unlockPointers"))
+                {
+                    return .none;
+                }
+                return .mut_other;
+            }
+            if (isArrayListStruct(recv_ty, zcu)) {
+                if (std.mem.eql(u8, name, "clone")) return .clone;
+                if (std.mem.eql(u8, name, "deinit")) return .mut_clear;
+                if (std.mem.eql(u8, name, "allocatedSlice") or
+                    std.mem.eql(u8, name, "unusedCapacitySlice") or
+                    std.mem.eql(u8, name, "lastPtr") or
+                    std.mem.eql(u8, name, "getLast") or
+                    std.mem.eql(u8, name, "last"))
+                {
+                    return .read_val;
+                }
+            }
+        }
+    }
+
+    if (isArrayListStruct(ret_ty, zcu)) {
+        if (std.mem.eql(u8, name, "init") or std.mem.eql(u8, name, "initCapacity")) {
+            return .init_ret;
+        }
+        if (std.mem.eql(u8, name, "initBuffer") or
+            std.mem.eql(u8, name, "fromOwnedSlice") or
+            std.mem.eql(u8, name, "fromOwnedSliceSentinel"))
+        {
+            return .init_from_slice;
+        }
+    }
+    return .none;
+}
+
+/// Returns true when `callee` is `std.mem.Allocator.dupe` or `dupeZ` whose element type
+/// cannot contain pointers or slices (making the returned slice an independent byte copy).
+pub fn isStdMemAllocatorDupeScalar(
+    zcu: *Zcu,
+    air: *const Air,
+    callee: Air.Inst.Ref,
+    args: []const Air.Inst.Ref,
+) bool {
+    if (args.len < 2) return false;
+    const ip = &zcu.intern_pool;
+    if (!isMemAllocatorType(unwrapOptAndErr(air.typeOf(args[0], ip), zcu), zcu)) return false;
+    const nav = resolveOrigCalleeNav(zcu, callee) orelse return false;
+    if (!isStdModNav(zcu, nav)) return false;
+    const obj = ip.getNav(nav);
+    const fqn = obj.fqn.toSlice(ip);
+    const name = obj.name.toSlice(ip);
+    if (std.mem.indexOf(u8, fqn, "mem.Allocator.") == null) return false;
+    if (!std.mem.eql(u8, name, "dupe") and !std.mem.eql(u8, name, "dupeZ")) return false;
+    const slice_ty = unwrapOptAndErr(air.typeOf(args[args.len - 1], ip), zcu);
+    if (isPoisonOrNone(slice_ty) or slice_ty.zigTypeTag(zcu) != .pointer) return false;
+    return !typeCanContainPtrOrSlice(slice_ty.childType(zcu), zcu, 0, .{ .allow_opaque = true, .max_depth = 32 });
 }
 
 /// Classification of `std.zest.BoundedArray` method calls.
@@ -490,8 +681,18 @@ pub fn classifyBoundedArrayCall(
     callee: Air.Inst.Ref,
     args: []const Air.Inst.Ref,
 ) BoundedArrayCallKind {
-    if (args.len < 1) return .none;
     const nav = resolveOrigCalleeNav(zcu, callee) orelse return .none;
+    return classifyBoundedArrayNav(zcu, air, nav, args);
+}
+
+/// Classifies a `Nav.Index` call targeting `std.zest.BoundedArray`.
+pub fn classifyBoundedArrayNav(
+    zcu: *Zcu,
+    air: *const Air,
+    nav: InternPool.Nav.Index,
+    args: []const Air.Inst.Ref,
+) BoundedArrayCallKind {
+    if (args.len < 1) return .none;
     if (!isStdModNav(zcu, nav)) return .none;
     const ip = &zcu.intern_pool;
     const recv_ty = unwrapOptAndErr(air.typeOf(args[0], ip), zcu);
