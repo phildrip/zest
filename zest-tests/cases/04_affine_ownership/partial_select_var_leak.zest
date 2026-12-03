@@ -1,0 +1,21 @@
+// EXPECT-ERROR: zest.own.leak
+// PASS: 3
+// REF: zest-u9r.3/neon-p1-7
+// DESC: Partial select stored into a struct field in a var must preserve from_partial_select and report leak.
+
+const std = @import("std");
+
+const Box = struct { ptr: ?*u32 };
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    const p = alloc.create(u32) catch return;
+    p.* = 5;
+    var cond: bool = false;
+    std.mem.doNotOptimizeAway(&cond);
+    var box: Box = if (cond) .{ .ptr = p } else .{ .ptr = null };
+    if (box.ptr) |q| {
+        alloc.destroy(q);
+        box.ptr = null;
+    }
+}

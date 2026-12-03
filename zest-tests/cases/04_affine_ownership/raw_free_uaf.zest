@@ -1,0 +1,15 @@
+// EXPECT-ERROR: zest.own.use_after_free
+// PASS: 3
+// REF: zest-u9r.3/rt3-20b
+// DESC: Freeing slice via alloc.rawFree then accessing/freeing must catch use_after_free or double_free.
+
+const std = @import("std");
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    const s = alloc.alloc(u8, 16) catch return;
+    s[0] = 1;
+    alloc.rawFree(s, .@"1", 0);
+    s[0] = 2;
+    alloc.free(s);
+}

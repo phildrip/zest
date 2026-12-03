@@ -9506,7 +9506,7 @@ const Checker = struct {
                             pending_store_info = info;
                             pending_store_dests_a = self.getPlaces(recv);
                         }
-                    } else if (pool_kind != .none or ba_kind == .slice or ba_kind == .const_slice) {
+                    } else if (pool_kind == .get or pool_kind == .get_mut or ba_kind == .slice or ba_kind == .const_slice) {
                         const recv = call.args[0];
                         const fallback = [1]Place{.{ .root = .{ .call_buf = inst } }};
                         const recv_ps = self.getPlaces(recv);

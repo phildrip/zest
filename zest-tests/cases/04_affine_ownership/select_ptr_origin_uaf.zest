@@ -1,0 +1,26 @@
+// EXPECT-ERROR: zest.own.use_after_free
+// PASS: 3
+// REF: zest-u9r.3/rt3-1
+// DESC: Conditional select over &a and &b must preserve both PtrOrigins instead of dropping one branch.
+
+const std = @import("std");
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    const a = alloc.create(u32) catch return;
+    a.* = 1;
+    const b = alloc.create(u32) catch {
+        alloc.destroy(a);
+        return;
+    };
+    b.* = 2;
+
+    var cond: bool = false;
+    std.mem.doNotOptimizeAway(&cond);
+    const pp: *const *u32 = if (cond) &a else &b;
+
+    alloc.destroy(b);
+    pp.*.* = 42;
+    alloc.destroy(pp.*);
+    alloc.destroy(a);
+}

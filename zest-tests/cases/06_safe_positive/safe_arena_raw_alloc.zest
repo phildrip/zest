@@ -1,0 +1,27 @@
+// EXPECT-OK
+// PASS: 0
+// REF: zest-u9r.3/neon-p1-8
+// DESC: ArenaAllocator alloc/realloc/free (inlining rawAlloc/rawRemap/rawFree) and arena-backed containers must not leak or double-free.
+
+const std = @import("std");
+
+pub fn main() void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const p = aa.create(u32) catch return;
+    p.* = 7;
+    const s = aa.alloc(u32, 4) catch return;
+    s[0] = 10;
+    const r = aa.realloc(s, 8) catch return;
+    r[7] = 20;
+    aa.free(r);
+
+    var list: std.ArrayList(u32) = .empty;
+    list.append(aa, 42) catch return;
+
+    var map = std.AutoHashMap(u32, u32).init(aa);
+    map.put(1, 2) catch return;
+
+    std.mem.doNotOptimizeAway(p.* + list.items[0] + (map.get(1) orelse 0));
+}

@@ -5062,7 +5062,7 @@ const Checker = struct {
                                 } else if (pool_kind != .none or ba_kind == .slice or ba_kind == .const_slice) {
                                     const recv = call.args[0];
                                     const recv_ps = self.getPlaces(recv);
-                                    const is_mut = if (pool_kind != .none) (pool_kind == .get_mut) else (ba_kind == .slice);
+                                    const is_mut = if (pool_kind != .none) (pool_kind == .get_mut or pool_kind == .remove) else (ba_kind == .slice);
                                     if (self.inZestContext() and report_errors) {
                                         for (recv_ps) |pp| {
                                             try self.checkParentAccessWithSync(state, pp, false, is_mut, false, report_errors);

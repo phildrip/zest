@@ -1,0 +1,17 @@
+// EXPECT-ERROR: zest.own.use_after_free
+// PASS: 3
+// REF: zest-u9r.3/rt3-19
+// DESC: Calling ArrayList.deinit via indirect runtime fn pointer then accessing/deiniting list must fail.
+
+const std = @import("std");
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var deinit_fn: *const fn (*std.ArrayList(u32), std.mem.Allocator) void = &std.ArrayList(u32).deinit;
+    std.mem.doNotOptimizeAway(&deinit_fn);
+    var list: std.ArrayList(u32) = .empty;
+    list.append(alloc, 1) catch return;
+    deinit_fn(&list, alloc);
+    list.items[0] = 42;
+    list.deinit(alloc);
+}

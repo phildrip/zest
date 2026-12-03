@@ -1,0 +1,19 @@
+// EXPECT-ERROR: zest.own.use_after_free
+// PASS: 3
+// REF: zest-u9r.3/rt3-2
+// DESC: Storing &p in struct field must preserve PtrOrigin across field load.
+
+const std = @import("std");
+
+const Holder = struct { pp: *const *u32 };
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    const p = alloc.create(u32) catch return;
+    p.* = 10;
+    var h: Holder = .{ .pp = &p };
+    std.mem.doNotOptimizeAway(&h);
+    alloc.destroy(p);
+    h.pp.*.* = 42;
+    alloc.destroy(h.pp.*);
+}

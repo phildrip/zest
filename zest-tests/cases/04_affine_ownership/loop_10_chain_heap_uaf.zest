@@ -1,0 +1,40 @@
+// EXPECT-ERROR: zest.own.use_after_free
+// PASS: 3
+// REF: zest-u9r.3/rt3-4
+// DESC: Shifting heap pointer through >8 variables in a loop must widen/converge instead of stopping at max_iters=8.
+
+const std = @import("std");
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    const p = alloc.create(u32) catch return;
+    p.* = 123;
+
+    var v0: ?*const u32 = null;
+    var v1: ?*const u32 = null;
+    var v2: ?*const u32 = null;
+    var v3: ?*const u32 = null;
+    var v4: ?*const u32 = null;
+    var v5: ?*const u32 = null;
+    var v6: ?*const u32 = null;
+    var v7: ?*const u32 = null;
+    var v8: ?*const u32 = null;
+    var v9: ?*const u32 = null;
+
+    var i: usize = 0;
+    while (i < 10) : (i += 1) {
+        v0 = v1;
+        v1 = v2;
+        v2 = v3;
+        v3 = v4;
+        v4 = v5;
+        v5 = v6;
+        v6 = v7;
+        v7 = v8;
+        v8 = v9;
+        v9 = p;
+    }
+
+    alloc.destroy(p);
+    std.mem.doNotOptimizeAway(v0.?.*);
+}

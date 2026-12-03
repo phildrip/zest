@@ -1,0 +1,15 @@
+// EXPECT-OK
+// PASS: 0
+// REF: zest-u9r.3/neon-p1-11
+// DESC: @memset on arr[1..2] must not clobber owned pointer in arr[0].
+
+const std = @import("std");
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    const p0 = alloc.create(u32) catch return;
+    p0.* = 1;
+    var arr: [2]?*u32 = .{ p0, null };
+    @memset(arr[1..2], null);
+    alloc.destroy(arr[0].?);
+}

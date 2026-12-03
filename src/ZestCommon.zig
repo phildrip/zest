@@ -400,6 +400,29 @@ pub fn isMultiArrayListSliceStruct(ty: Type, zcu: *Zcu) bool {
     return std.mem.endsWith(u8, fqn, ").Slice");
 }
 
+/// Returns true if `ty` (unwrapping optionals/error unions) is `std.zest.Pool(...)`.
+pub fn isPoolStruct(ty: Type, zcu: *Zcu) bool {
+    const u = unwrapOptAndErr(ty, zcu);
+    if (!isStdZestStructType(u, zcu, "zest.Pool(", .{ .unwrap_opt_err = false })) return false;
+    const ip = &zcu.intern_pool;
+    const fqn = ip.loadStructType(u.toIntern()).fqn.toSlice(ip);
+    return std.mem.endsWith(u8, fqn, ")");
+}
+
+/// Returns true if `ty` (unwrapping optionals/error unions) is `std.hash_map.HashMap(...)`
+/// or `std.hash_map.HashMapUnmanaged(...)`.
+pub fn isHashMapStruct(ty: Type, zcu: *Zcu) bool {
+    const u = unwrapOptAndErr(ty, zcu);
+    if (!isStdZestStructType(u, zcu, "hash_map.HashMap(", .{ .unwrap_opt_err = false }) and
+        !isStdZestStructType(u, zcu, "hash_map.HashMapUnmanaged(", .{ .unwrap_opt_err = false }))
+    {
+        return false;
+    }
+    const ip = &zcu.intern_pool;
+    const fqn = ip.loadStructType(u.toIntern()).fqn.toSlice(ip);
+    return std.mem.endsWith(u8, fqn, ")");
+}
+
 /// Returns true if `callee` is `std.zest.splitAt` or `std.zest.splitAtConst`.
 pub fn isZestSplitAt(zcu: *Zcu, callee: Air.Inst.Ref) bool {
     const nav = resolveOrigCalleeNav(zcu, callee) orelse return false;
@@ -485,6 +508,7 @@ pub const PoolCallKind = enum {
     insert,
     get,
     get_mut,
+    remove,
 };
 
 /// Classifies a call targeting `std.zest.Pool`.
@@ -510,11 +534,12 @@ pub fn classifyPoolNav(
     const ip = &zcu.intern_pool;
     const recv_ty = unwrapOptAndErr(air.typeOf(args[0], ip), zcu);
     if (isPoisonOrNone(recv_ty) or recv_ty.zigTypeTag(zcu) != .pointer) return .none;
-    if (!isStdZestStructType(recv_ty.childType(zcu), zcu, "zest.Pool(", .{})) return .none;
+    if (!isPoolStruct(recv_ty.childType(zcu), zcu)) return .none;
     const name = ip.getNav(nav).name.toSlice(ip);
     if (std.mem.eql(u8, name, "insert")) return .insert;
     if (std.mem.eql(u8, name, "get")) return .get;
     if (std.mem.eql(u8, name, "getMut")) return .get_mut;
+    if (std.mem.eql(u8, name, "remove")) return .remove;
     return .none;
 }
 

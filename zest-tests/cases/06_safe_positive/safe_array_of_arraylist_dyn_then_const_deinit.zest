@@ -1,0 +1,20 @@
+// EXPECT-OK
+// PASS: 0
+// REF: zest-u9r.3/neon-p1-12
+// DESC: Indexing [2]ArrayList dynamically then deiniting each element at constant indices 0 and 1 must not double_free.
+
+const std = @import("std");
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var lists: [2]std.ArrayList(u32) = .{ .empty, .empty };
+    var idx: usize = 0;
+    std.mem.doNotOptimizeAway(&idx);
+    lists[idx].append(alloc, 10) catch {
+        lists[0].deinit(alloc);
+        lists[1].deinit(alloc);
+        return;
+    };
+    lists[0].deinit(alloc);
+    lists[1].deinit(alloc);
+}

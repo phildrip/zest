@@ -1,0 +1,21 @@
+// EXPECT-ERROR: zest.own.leak
+// PASS: 3
+// REF: zest-u9r.3/adv-partial-select
+// DESC: Freeing a select of two distinct owned pointers must still flag the unfreed branch as a leak.
+
+const std = @import("std");
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    const a = alloc.create(u32) catch return;
+    a.* = 1;
+    const b = alloc.create(u32) catch {
+        alloc.destroy(a);
+        return;
+    };
+    b.* = 2;
+    var cond: bool = false;
+    std.mem.doNotOptimizeAway(&cond);
+    const q = if (cond) a else b;
+    alloc.destroy(q);
+}

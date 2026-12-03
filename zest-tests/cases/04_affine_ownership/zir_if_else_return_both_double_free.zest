@@ -1,0 +1,26 @@
+// EXPECT-ERROR: zest.own.double_free
+// PASS: 3
+// REF: zest-u9r.3/neon-p0-1
+// DESC: ZIR condbr where both if/else branches return in an error-returning helper must still analyze else_body.
+
+const std = @import("std");
+
+fn releaseCond(alloc: std.mem.Allocator, p: *u32, flag: bool) !u32 {
+    if (flag) {
+        return p.*;
+    } else {
+        alloc.destroy(p);
+        return 0;
+    }
+}
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    const p = alloc.create(u32) catch return;
+    p.* = 7;
+    var f: bool = false;
+    std.mem.doNotOptimizeAway(&f);
+    const v = releaseCond(alloc, p, f) catch return;
+    std.mem.doNotOptimizeAway(v);
+    alloc.destroy(p);
+}

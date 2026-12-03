@@ -1,0 +1,12 @@
+// EXPECT-ERROR: zest.own.leak
+// PASS: 3
+// REF: zest-u9r.3/adv-raw-alloc
+// DESC: Allocating memory via alloc.rawAlloc without freeing must report zest.own.leak.
+
+const std = @import("std");
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    const p = alloc.rawAlloc(16, .@"1", 0) orelse return;
+    std.mem.doNotOptimizeAway(p);
+}

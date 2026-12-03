@@ -1,0 +1,23 @@
+// EXPECT-OK
+// PASS: 0
+// REF: zest-u9r.3/neon-p0-5a
+// DESC: Appending loop-allocated pointers into an ArrayList and freeing all items in defer must be safe.
+
+const std = @import("std");
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var list: std.ArrayList(*u32) = .empty;
+    defer {
+        for (list.items) |it| alloc.destroy(it);
+        list.deinit(alloc);
+    }
+    for (0..3) |i| {
+        const p = alloc.create(u32) catch return;
+        p.* = @intCast(i);
+        list.append(alloc, p) catch {
+            alloc.destroy(p);
+            return;
+        };
+    }
+}

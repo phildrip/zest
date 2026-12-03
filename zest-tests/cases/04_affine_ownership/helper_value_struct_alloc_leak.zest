@@ -1,0 +1,19 @@
+// EXPECT-ERROR: zest.own.leak
+// PASS: 3
+// REF: zest-u9r.3/rt3-18c
+// DESC: Returning owning slice inside value struct from helper without caller freeing must fail leak check.
+
+const std = @import("std");
+
+const Box = struct { buf: []u8 };
+
+fn makeBox(alloc: std.mem.Allocator) !Box {
+    return .{ .buf = try alloc.alloc(u8, 16) };
+}
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    const b = makeBox(alloc) catch return;
+    b.buf[0] = 7;
+    std.mem.doNotOptimizeAway(b.buf[0]);
+}

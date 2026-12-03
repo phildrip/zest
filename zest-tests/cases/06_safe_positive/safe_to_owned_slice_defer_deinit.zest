@@ -1,0 +1,21 @@
+// EXPECT-OK
+// PASS: 0
+// REF: zest-u9r.3/neon-p0-2a
+// DESC: defer list.deinit(alloc) paired with try list.toOwnedSlice(alloc) must not trigger false double_free.
+
+const std = @import("std");
+
+fn buildSlice(alloc: std.mem.Allocator) ![]u32 {
+    var list: std.ArrayList(u32) = .empty;
+    defer list.deinit(alloc);
+    try list.append(alloc, 10);
+    try list.append(alloc, 20);
+    return try list.toOwnedSlice(alloc);
+}
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    const s = buildSlice(alloc) catch return;
+    defer alloc.free(s);
+    std.mem.doNotOptimizeAway(s[0]);
+}
