@@ -1,0 +1,85 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// REF: zest-u9r.1/rt1-4
+// DESC: Loop chain >32 hops shifting &undefined pointer must widen soundly instead of stopping at max_iters.
+
+const std = @import("std");
+
+pub fn main() void {
+    var u: u32 = undefined;
+    _ = &u;
+    const d: u32 = 1;
+    var p0: *const u32 = &d;
+    var p1: *const u32 = &d;
+    var p2: *const u32 = &d;
+    var p3: *const u32 = &d;
+    var p4: *const u32 = &d;
+    var p5: *const u32 = &d;
+    var p6: *const u32 = &d;
+    var p7: *const u32 = &d;
+    var p8: *const u32 = &d;
+    var p9: *const u32 = &d;
+    var p10: *const u32 = &d;
+    var p11: *const u32 = &d;
+    var p12: *const u32 = &d;
+    var p13: *const u32 = &d;
+    var p14: *const u32 = &d;
+    var p15: *const u32 = &d;
+    var p16: *const u32 = &d;
+    var p17: *const u32 = &d;
+    var p18: *const u32 = &d;
+    var p19: *const u32 = &d;
+    var p20: *const u32 = &d;
+    var p21: *const u32 = &d;
+    var p22: *const u32 = &d;
+    var p23: *const u32 = &d;
+    var p24: *const u32 = &d;
+    var p25: *const u32 = &d;
+    var p26: *const u32 = &d;
+    var p27: *const u32 = &d;
+    var p28: *const u32 = &d;
+    var p29: *const u32 = &d;
+    var p30: *const u32 = &d;
+    var p31: *const u32 = &d;
+    var p32: *const u32 = &d;
+    var p33: *const u32 = &d;
+
+    var k: usize = 0;
+    while (k < 40) : (k += 1) {
+        p0 = p1;
+        p1 = p2;
+        p2 = p3;
+        p3 = p4;
+        p4 = p5;
+        p5 = p6;
+        p6 = p7;
+        p7 = p8;
+        p8 = p9;
+        p9 = p10;
+        p10 = p11;
+        p11 = p12;
+        p12 = p13;
+        p13 = p14;
+        p14 = p15;
+        p15 = p16;
+        p16 = p17;
+        p17 = p18;
+        p18 = p19;
+        p19 = p20;
+        p20 = p21;
+        p21 = p22;
+        p22 = p23;
+        p23 = p24;
+        p24 = p25;
+        p25 = p26;
+        p26 = p27;
+        p27 = p28;
+        p28 = p29;
+        p29 = p30;
+        p30 = p31;
+        p31 = p32;
+        p32 = p33;
+        p33 = &u;
+    }
+    std.mem.doNotOptimizeAway(p0.*);
+}

@@ -1,0 +1,12 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// REF: zest-u9r.1/rt1-8
+// DESC: Calling std inline fn (std.mem.readInt) on partial undefined byte array must catch uninit read.
+
+const std = @import("std");
+
+pub fn main() void {
+    const arr = [_]u8{ 1, 2, 3, undefined };
+    const x = std.mem.readInt(u32, &arr, .little);
+    std.mem.doNotOptimizeAway(x);
+}

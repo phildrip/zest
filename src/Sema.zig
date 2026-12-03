@@ -3493,6 +3493,24 @@ fn resolveComptimeKnownAllocPtr(sema: *Sema, block: *Block, alloc: Air.Inst.Ref,
     const comptime_info = sema.maybe_comptime_allocs.fetchRemove(alloc_inst) orelse return null;
     const stores = comptime_info.value.stores.items(.inst);
 
+    // Packed struct/union comptime memory drops `undefined` metadata in `writeToPackedMemory`.
+    // Keep runtime AIR in `.zest` files so `ZestCheck` can see and reject reading/bitcasting it.
+    if (!block.isComptime() and !elem_ty.comptimeOnly(zcu) and block.getFileScope(zcu).isZest() and
+        ZestCheck.typeContainsPacked(zcu, elem_ty, 0))
+    {
+        for (stores) |store_inst_idx| {
+            const st_inst = sema.air_instructions.get(@backingInt(store_inst_idx));
+            switch (st_inst.tag) {
+                .store, .store_safe => {
+                    if (sema.resolveValue(st_inst.data.bin_op.rhs)) |sv| {
+                        if (ZestCheck.ipValContainsUndef(zcu, sv.toIntern(), 0)) return null;
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+
     // If the elem type is OPV, no need to faff about with `stores`; just use the OPV.
     if (try elem_ty.onePossibleValue(pt)) |opv| {
         return sema.finishResolveComptimeKnownAllocPtr(block, alloc_ty, opv.toIntern(), null, alloc_inst, comptime_info.value);
@@ -6966,6 +6984,15 @@ fn analyzeCall(
         };
     }
 
+    try ZestCheck.checkTypeAllowZero(sema, block, call_src, resolved_ret_ty);
+    for (args, 0..) |arg, arg_idx| {
+        try ZestCheck.checkTypeAllowZero(sema, block, args_info.argSrc(block, arg_idx), sema.typeOf(arg));
+    }
+    if (func_val) |fv| {
+        const arg0_ty: ?Type = if (args.len > 0) sema.typeOf(args[0]) else null;
+        try ZestCheck.checkCallRaw(sema, block, call_src, fv, arg0_ty, resolved_ret_ty);
+    }
+
     if (call_dbg_node) |some| try sema.zirDbgStmt(block, some);
 
     const is_inline_call = block.isComptime() or inline_requested;
@@ -9491,6 +9518,9 @@ fn zirBitcast(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air
             !dest_ty.isNonexhaustiveEnum(zcu);
         if (dest_is_exhaustive_enum and operand_val.isUndef(zcu)) {
             return sema.failWithUseOfUndef(block, operand_src, null);
+        }
+        if (!block.isComptime()) {
+            try ZestCheck.checkComptimeBitCast(sema, block, src, operand_val);
         }
 
         const result_val = try sema.bitCastVal(operand_val, dest_ty);
@@ -18477,6 +18507,7 @@ fn zirPtrType(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].ptr_type;
     const extra = sema.code.extraData(Zir.Inst.PtrType, inst_data.payload_index);
     try ZestCheck.checkPtrSize(sema, block, block.nodeOffset(extra.data.src_node), inst_data.size);
+    try ZestCheck.checkPtrAllowZero(sema, block, block.nodeOffset(extra.data.src_node), inst_data.flags.is_allowzero);
     const elem_ty_src = block.src(.{ .node_offset_ptr_elem = extra.data.src_node });
     const sentinel_src = block.src(.{ .node_offset_ptr_sentinel = extra.data.src_node });
     const align_src = block.src(.{ .node_offset_ptr_align = extra.data.src_node });
@@ -19037,7 +19068,37 @@ fn finishStructInit(
         }
     } else null;
 
-    const runtime_index = opt_runtime_index orelse switch (struct_ty.containerLayout(zcu)) {
+    const is_zest_packed_undef = opt_runtime_index == null and
+        struct_ty.containerLayout(zcu) == .@"packed" and
+        !struct_ty.comptimeOnly(zcu) and
+        block.getFileScope(zcu).isZest() and
+        blk: {
+            for (field_inits) |field_init| {
+                if (sema.resolveValue(field_init)) |fv| {
+                    if (ZestCheck.ipValContainsUndef(zcu, fv.toIntern(), 0)) break :blk true;
+                }
+            }
+            break :blk false;
+        };
+
+    if (is_zest_packed_undef and block.isComptime()) {
+        const allow_comptime_packed_undef = switch (sema.owner.unwrap()) {
+            .struct_defaults, .type_layout => true,
+            else => false,
+        };
+        if (!allow_comptime_packed_undef) {
+            return sema.fail(
+                block,
+                init_src,
+                "zest.uninit.read: comptime packed struct initializer cannot contain undefined fields",
+                .{},
+            );
+        }
+    }
+
+    const runtime_index = opt_runtime_index orelse (if (is_zest_packed_undef and !block.isComptime())
+        @as(usize, 0)
+    else switch (struct_ty.containerLayout(zcu)) {
         .auto, .@"extern" => {
             const elems = try sema.arena.alloc(InternPool.Index, field_inits.len);
             for (elems, field_inits) |*elem, field_init| {
@@ -19061,7 +19122,7 @@ fn finishStructInit(
             const final_val_ref = try sema.coerce(block, result_ty, .fromValue(struct_val), init_src);
             return sema.addConstantMaybeRef(sema.resolveValue(final_val_ref).?, is_ref);
         },
-    };
+    });
 
     if (struct_ty.comptimeOnly(zcu)) {
         return sema.failWithNeededComptime(block, block.src(.{ .init_elem = .{
@@ -20094,6 +20155,7 @@ fn zirReifyPointer(
     const attrs_coerced = try sema.coerce(block, attrs_ty, attrs_uncoerced, attrs_src);
     const attrs_val = try sema.resolveConstDefinedValue(block, attrs_src, attrs_coerced, .{ .simple = .pointer_attrs });
     const attrs = try sema.interpretStdLangType(block, attrs_src, attrs_val, std.lang.Type.Pointer.Attributes);
+    try ZestCheck.checkPtrAllowZero(sema, block, src, attrs.@"allowzero");
 
     const @"align": Alignment = if (attrs.@"align") |bytes| a: {
         break :a try sema.validateAlign(block, attrs_src, bytes);

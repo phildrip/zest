@@ -1,0 +1,13 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// REF: zest-u9r.1/neon-6
+// DESC: std.mem.toBytes on padded struct exposes uninitialized padding bytes.
+
+const std = @import("std");
+
+const Padded = struct { a: u8, b: u32 };
+
+pub fn main() void {
+    const bytes = std.mem.toBytes(Padded{ .a = 1, .b = 2 });
+    std.mem.doNotOptimizeAway(bytes[1]);
+}

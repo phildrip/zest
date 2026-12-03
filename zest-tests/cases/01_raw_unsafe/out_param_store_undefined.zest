@@ -1,0 +1,16 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// REF: zest-u9r.1/rt1-5b
+// DESC: Storing undefined through an out-param pointer or container slice/mut getter must be rejected.
+
+const std = @import("std");
+
+fn clobber(p: *u32) void {
+    p.* = undefined;
+}
+
+pub fn main() void {
+    var x: u32 = 0;
+    clobber(&x);
+    std.mem.doNotOptimizeAway(x + 1);
+}

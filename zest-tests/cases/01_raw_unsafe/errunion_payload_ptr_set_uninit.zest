@@ -1,0 +1,24 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// REF: zest-u9r.1/rt1-1c
+// DESC: Reading payload inside RLS initializer after errunion_payload_ptr_set marks non-error must fail.
+
+const std = @import("std");
+
+const S = struct { a: u32, b: u32 };
+
+pub fn main() void {
+    var eu: error{Fail}!S = error.Fail;
+    eu = .{
+        .a = 1,
+        .b = blk: {
+            if (eu) |v| {
+                break :blk v.b;
+            } else |_| {
+                break :blk 42;
+            }
+        },
+    };
+    const v = eu catch unreachable;
+    std.mem.doNotOptimizeAway(v.b);
+}

@@ -1,0 +1,21 @@
+// EXPECT-ERROR: zest.uninit.read
+// PASS: 1
+// REF: zest-u9r.1/rt1-1b
+// DESC: Reading payload inside RLS initializer after optional_payload_ptr_set marks optional non-null must fail.
+
+const std = @import("std");
+
+const S = struct { a: u32, p: *const u8 };
+
+pub fn main() void {
+    const dummy: u8 = 7;
+    var opt: ?S = null;
+    opt = .{
+        .a = 1,
+        .p = blk: {
+            if (opt) |v| break :blk v.p;
+            break :blk &dummy;
+        },
+    };
+    std.mem.doNotOptimizeAway(opt.?.p.*);
+}
