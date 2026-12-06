@@ -1,0 +1,507 @@
+// EXPECT-MULTI
+// PASS: 2
+// DESC: Compacted 03_aliasing/alias_multi_array_list (23 cases)
+
+const std = @import("std");
+const case_mal_addr_of_items_shared_conflict = struct {
+
+    const Item = struct { x: u32, y: u32 };
+
+    const Holder = struct {
+        list: std.MultiArrayList(Item) = .empty,
+
+        fn readLen(self: *const Holder) usize {
+            return self.list.len;
+        }
+
+        fn mutAndRead(self: *Holder) usize {
+            const p = &self.list.items(.x);
+            const n = self.readLen(); //~ ERROR: zest.core.alias_conflict
+            p.*[0] = 99;
+            return n + p.*[0];
+        }
+    };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var h: Holder = .{};
+        defer h.list.deinit(alloc);
+        h.list.append(alloc, .{ .x = 1, .y = 2 }) catch return;
+        std.mem.doNotOptimizeAway(h.mutAndRead());
+    }
+};
+
+const case_mal_addr_of_slice_shared_conflict = struct {
+
+    const Item = struct { x: u32, y: u32 };
+
+    const Holder = struct {
+        list: std.MultiArrayList(Item) = .empty,
+
+        fn readLen(self: *const Holder) usize {
+            return self.list.len;
+        }
+
+        fn mutAndRead(self: *Holder) usize {
+            const p = &self.list.slice();
+            const n = self.readLen(); //~ ERROR: zest.core.alias_conflict
+            p.items(.x)[0] = 99;
+            return n + p.items(.x)[0];
+        }
+    };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var h: Holder = .{};
+        defer h.list.deinit(alloc);
+        h.list.append(alloc, .{ .x = 1, .y = 2 }) catch return;
+        std.mem.doNotOptimizeAway(h.mutAndRead());
+    }
+};
+
+const case_mal_cond_overwrite_alias = struct {
+
+    const Node = struct { x: u32, y: u32 };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var nodes: std.MultiArrayList(Node) = .empty;
+        defer nodes.deinit(alloc);
+        nodes.append(alloc, .{ .x = 1, .y = 2 }) catch return;
+
+        var other: std.MultiArrayList(Node) = .empty;
+        defer other.deinit(alloc); //~ ERROR: zest.core.double_free
+        other.append(alloc, .{ .x = 3, .y = 4 }) catch return;
+
+        var cond = false;
+        std.mem.doNotOptimizeAway(&cond);
+
+        const backup = nodes;
+        if (cond) {
+            nodes = other;
+        }
+        const x1 = nodes.items(.x);
+        const x2 = backup.items(.x);
+        x1[0] = 10;
+        x2[0] = 20;
+        std.mem.doNotOptimizeAway(x1[0] + x2[0]);
+    }
+};
+
+const case_mal_const_init_capacity_var_copy = struct {
+
+    const Node = struct { x: u32, y: u32 };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const nodes = std.MultiArrayList(Node).initCapacity(alloc, 4) catch return;
+        var copy = nodes;
+        copy.appendAssumeCapacity(.{ .x = 1, .y = 2 });
+        const xs = nodes.items(.x);
+        copy.deinit(alloc);
+        xs[0] = 99;
+        std.mem.doNotOptimizeAway(xs[0]); //~ ERROR: zest.core.leak
+    }
+};
+
+const case_mal_header_len_mut_while_items_live = struct {
+
+    const Node = struct { parent: ?u16, disabled: bool };
+
+    pub fn zest_entry() anyerror!void {
+        const alloc = std.heap.page_allocator;
+        var nodes: std.MultiArrayList(Node) = .empty;
+        defer nodes.deinit(alloc);
+        try nodes.append(alloc, .{ .parent = 1, .disabled = false });
+
+        const p = nodes.items(.parent);
+        const lp: *usize = &nodes.len; //~ ERROR: zest.core.alias_conflict
+        lp.* = 0;
+        p[0] = 42;
+        std.mem.doNotOptimizeAway(p[0]);
+    }
+};
+
+const case_mal_holder_copy_col_alias = struct {
+
+    const Node = struct { x: u32, y: u32 };
+    const Holder = struct { nodes: std.MultiArrayList(Node) };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var h = Holder{ .nodes = .empty };
+        defer h.nodes.deinit(alloc);
+        h.nodes.append(alloc, .{ .x = 1, .y = 2 }) catch return;
+
+        var h2 = h;
+        const x1 = h.nodes.items(.x); //~ ERROR: zest.core.use_after_move
+        const x2 = h2.nodes.items(.x);
+        x1[0] = 10;
+        x2[0] = 20;
+        std.mem.doNotOptimizeAway(x1[0] + x2[0]);
+    }
+};
+
+const case_mal_holder_ptr_alias = struct {
+
+    const Node = struct { x: u32, y: u32 };
+    const Holder = struct { nodes: std.MultiArrayList(Node) };
+
+    fn mutateBoth(h: *Holder, nodes: *std.MultiArrayList(Node)) void {
+        h.nodes.items(.x)[0] = 1;
+        nodes.items(.x)[0] = 2;
+    }
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var nodes: std.MultiArrayList(Node) = .empty;
+        defer nodes.deinit(alloc);
+        nodes.append(alloc, .{ .x = 1, .y = 2 }) catch return;
+
+        var h = Holder{ .nodes = nodes };
+        mutateBoth(&h, &nodes); //~ ERROR: zest.core.use_after_move
+        std.mem.doNotOptimizeAway(nodes.items(.x)[0]);
+    }
+};
+
+const case_mal_init_capacity_deinit_while_sliced = struct {
+
+    const Node = struct { x: u32, y: u32 };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var nodes = std.MultiArrayList(Node).initCapacity(alloc, 4) catch return;
+        nodes.appendAssumeCapacity(.{ .x = 1, .y = 2 });
+        const xs = nodes.items(.x);
+        nodes.deinit(alloc); //~ ERROR: zest.core.alias_conflict
+        xs[0] = 99;
+        std.mem.doNotOptimizeAway(xs[0]);
+    }
+};
+
+const case_mal_mut_ptr_elem_alias = struct {
+
+    const Item = struct {
+        p: *u32,
+    };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var x: u32 = 10;
+        var mal: std.MultiArrayList(Item) = .empty; //~ ERROR: zest.core.type_wall
+        defer mal.deinit(alloc);
+        mal.append(alloc, .{ .p = &x }) catch return;
+
+        const ps = mal.items(.p);
+        const ro: []const *const u32 = mal.items(.p);
+        for (ps) |p| {
+            p.* = 99;
+        }
+        std.mem.doNotOptimizeAway(ro[0].*);
+    }
+};
+
+const case_mal_mut_slice_col_shared_conflict = struct {
+
+    const Item = struct { x: u32, y: u32 };
+
+    const Holder = struct {
+        list: std.MultiArrayList(Item) = .empty,
+
+        fn readLen(self: *const Holder) usize {
+            return self.list.len;
+        }
+
+        fn mutAndRead(self: *Holder) usize {
+            const slice = self.list.slice();
+            const xs = slice.items(.x);
+            const n = self.readLen(); //~ ERROR: zest.core.alias_conflict
+            xs[0] = 99;
+            return n + xs[0];
+        }
+    };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var h: Holder = .{};
+        defer h.list.deinit(alloc);
+        h.list.append(alloc, .{ .x = 1, .y = 2 }) catch return;
+        std.mem.doNotOptimizeAway(h.mutAndRead());
+    }
+};
+
+const case_mal_param_by_val_col_alias = struct {
+
+    const Node = struct { x: u32, y: u32 };
+
+    fn bad(nodes: std.MultiArrayList(Node)) void {
+        const copy = nodes;
+        const x1 = nodes.items(.x);
+        const x2 = copy.items(.x); //~ ERROR: zest.core.alias_conflict
+        x1[0] = 10;
+        x2[0] = 20;
+        std.mem.doNotOptimizeAway(x1[0] + x2[0]);
+    }
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var nodes: std.MultiArrayList(Node) = .empty;
+        defer nodes.deinit(alloc);
+        nodes.append(alloc, .{ .x = 1, .y = 2 }) catch return;
+        bad(nodes);
+    }
+};
+
+const case_mal_readonly_slice_container_mutated = struct {
+
+    const Item = struct { x: u32, y: u32 };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.MultiArrayList(Item) = .empty;
+        defer list.deinit(alloc);
+        list.append(alloc, .{ .x = 1, .y = 2 }) catch return;
+
+        const slice = list.slice();
+        const xs = slice.items(.x);
+        list.append(alloc, .{ .x = 3, .y = 4 }) catch return; //~ ERROR: zest.core.alias_conflict
+        std.mem.doNotOptimizeAway(xs[0]);
+    }
+};
+
+const case_mal_readonly_then_mut_in_loop_alias = struct {
+
+    const Node = struct { x: u32 };
+
+    fn useTwo(a: std.MultiArrayList(Node).Slice, b: std.MultiArrayList(Node).Slice) void {
+        std.mem.doNotOptimizeAway(a.items(.x)[0] + b.items(.x)[0]);
+    }
+
+    fn checkLoop(mal_ro: *const std.MultiArrayList(Node), mal_mut: *std.MultiArrayList(Node)) void {
+        var s = mal_ro.slice();
+        var i: usize = 0;
+        while (i < 2) : (i += 1) {
+            const loaded = s;
+            if (i == 1) {
+                s = mal_mut.slice(); //~ ERROR: zest.core.reassigned_ref
+            }
+            useTwo(loaded, loaded);
+        }
+    }
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var mal_ro: std.MultiArrayList(Node) = .empty;
+        defer mal_ro.deinit(alloc);
+        mal_ro.append(alloc, .{ .x = 1 }) catch return;
+
+        var mal_mut: std.MultiArrayList(Node) = .empty;
+        defer mal_mut.deinit(alloc);
+        mal_mut.append(alloc, .{ .x = 2 }) catch return;
+
+        checkLoop(&mal_ro, &mal_mut);
+    }
+};
+
+const case_mal_value_copy_col_alias = struct {
+
+    const Node = struct { x: u32, y: u32 };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var nodes: std.MultiArrayList(Node) = .empty;
+        defer nodes.deinit(alloc);
+        nodes.append(alloc, .{ .x = 1, .y = 2 }) catch return;
+
+        const copy = nodes;
+        const x1 = nodes.items(.x); //~ ERROR: zest.core.use_after_move
+        const x2 = copy.items(.x);
+        x1[0] = 10;
+        x2[0] = 20;
+        std.mem.doNotOptimizeAway(x1[0] + x2[0]);
+    }
+};
+
+const case_mal_value_copy_deinit_conflict = struct {
+
+    const Node = struct { x: u32, y: u32 };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var nodes: std.MultiArrayList(Node) = .empty;
+        nodes.append(alloc, .{ .x = 1, .y = 2 }) catch return;
+
+        const copy = nodes;
+        const xs = copy.items(.x);
+        nodes.deinit(alloc); //~ ERROR: zest.core.double_free
+        xs[0] = 1;
+        std.mem.doNotOptimizeAway(xs[0]);
+    }
+};
+
+const case_mal_wrapper_init_capacity_deinit = struct {
+
+    const Node = struct { x: u32, y: u32 };
+    const Res = struct { list: std.MultiArrayList(Node) };
+
+    fn initRes(alloc: std.mem.Allocator) !Res {
+        return .{ .list = try std.MultiArrayList(Node).initCapacity(alloc, 4) };
+    }
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var r = initRes(alloc) catch return;
+        r.list.appendAssumeCapacity(.{ .x = 1, .y = 2 });
+        const xs = r.list.items(.x);
+        r.list.deinit(alloc); //~ ERROR: zest.core.alias_conflict
+        xs[0] = 99;
+        std.mem.doNotOptimizeAway(xs[0]);
+    }
+};
+
+const case_multi_array_list_block_slice_invalidate = struct {
+
+    const Item = struct { w: f32, r: f32 };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.MultiArrayList(Item) = .empty;
+        defer list.deinit(alloc);
+        list.append(alloc, .{ .w = 10.0, .r = 0.0 }) catch return;
+
+        const slice = blk: {
+            break :blk list.slice();
+        };
+        list.append(alloc, .{ .w = 20.0, .r = 0.0 }) catch return; //~ ERROR: zest.core.alias_conflict
+        const ws = slice.items(.w);
+        ws[0] = 99.0;
+        std.mem.doNotOptimizeAway(ws[0]);
+    }
+};
+
+const case_multi_array_list_direct_items_header_mut_conflict = struct {
+
+    const Node = struct { parent: ?u16, disabled: bool };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var nodes: std.MultiArrayList(Node) = .empty;
+        defer nodes.deinit(alloc);
+        nodes.append(alloc, .{ .parent = null, .disabled = false }) catch return;
+        const lp: *usize = &nodes.len;
+        const p = nodes.items(.parent); //~ ERROR: zest.core.alias_conflict
+        lp.* = 0;
+        p[0] = 1;
+    }
+};
+
+const case_multi_array_list_direct_items_same_col = struct {
+
+    const Node = struct { parent: ?u16, disabled: bool };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var nodes: std.MultiArrayList(Node) = .empty;
+        defer nodes.deinit(alloc);
+        nodes.append(alloc, .{ .parent = null, .disabled = false }) catch return;
+        const p1 = nodes.items(.parent);
+        const p2 = nodes.items(.parent); //~ ERROR: zest.core.alias_conflict
+        p1[0] = 1;
+        p2[0] = 2;
+    }
+};
+
+const case_multi_array_list_slice_deinit_while_const_ptr_live = struct {
+
+    const Item = struct { w: f32, r: f32 };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.MultiArrayList(Item) = .empty;
+        list.append(alloc, .{ .w = 10.0, .r = 0.0 }) catch return;
+        var slice = list.slice();
+        const p: *const std.MultiArrayList(Item).Slice = &slice;
+        slice.deinit(alloc); //~ ERROR: zest.core.alias_conflict
+        const x = p.len;
+        _ = x;
+    }
+};
+
+const case_multi_array_list_slice_invalidate = struct {
+
+    const Item = struct { w: f32, r: f32 };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.MultiArrayList(Item) = .empty;
+        defer list.deinit(alloc);
+        list.append(alloc, .{ .w = 10.0, .r = 0.0 }) catch return;
+
+        const slice = list.slice();
+        list.append(alloc, .{ .w = 20.0, .r = 0.0 }) catch return; //~ ERROR: zest.core.alias_conflict
+        const ws = slice.items(.w);
+        ws[0] = 99.0;
+        std.mem.doNotOptimizeAway(ws[0]);
+    }
+};
+
+const case_multi_array_list_swap_while_sliced = struct {
+
+    const Item = struct { w: f32, r: f32 };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.MultiArrayList(Item) = .empty;
+        defer list.deinit(alloc);
+        list.append(alloc, .{ .w = 10.0, .r = 0.0 }) catch return;
+        list.append(alloc, .{ .w = 20.0, .r = 0.0 }) catch return;
+
+        const ws = list.items(.w);
+        list.swap(0, 1); //~ ERROR: zest.core.alias_conflict
+        ws[0] = 99.0;
+        std.mem.doNotOptimizeAway(ws[0]);
+    }
+};
+
+const case_multi_array_list_var_slice_deinit = struct {
+
+    const Item = struct { w: f32, r: f32 };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.MultiArrayList(Item) = .empty;
+        list.append(alloc, .{ .w = 10.0, .r = 0.0 }) catch return;
+
+        var slice = list.slice();
+        const ws = slice.items(.w);
+        slice.deinit(alloc); //~ ERROR: zest.core.alias_conflict
+        ws[0] = 99.0;
+        std.mem.doNotOptimizeAway(ws[0]);
+    }
+};
+
+pub fn main() void {
+    case_mal_addr_of_items_shared_conflict.zest_entry();
+    case_mal_addr_of_slice_shared_conflict.zest_entry();
+    case_mal_cond_overwrite_alias.zest_entry();
+    case_mal_const_init_capacity_var_copy.zest_entry();
+    case_mal_header_len_mut_while_items_live.zest_entry() catch {};
+    case_mal_holder_copy_col_alias.zest_entry();
+    case_mal_holder_ptr_alias.zest_entry();
+    case_mal_init_capacity_deinit_while_sliced.zest_entry();
+    case_mal_mut_ptr_elem_alias.zest_entry();
+    case_mal_mut_slice_col_shared_conflict.zest_entry();
+    case_mal_param_by_val_col_alias.zest_entry();
+    case_mal_readonly_slice_container_mutated.zest_entry();
+    case_mal_readonly_then_mut_in_loop_alias.zest_entry();
+    case_mal_value_copy_col_alias.zest_entry();
+    case_mal_value_copy_deinit_conflict.zest_entry();
+    case_mal_wrapper_init_capacity_deinit.zest_entry();
+    case_multi_array_list_block_slice_invalidate.zest_entry();
+    case_multi_array_list_direct_items_header_mut_conflict.zest_entry();
+    case_multi_array_list_direct_items_same_col.zest_entry();
+    case_multi_array_list_slice_deinit_while_const_ptr_live.zest_entry();
+    case_multi_array_list_slice_invalidate.zest_entry();
+    case_multi_array_list_swap_while_sliced.zest_entry();
+    case_multi_array_list_var_slice_deinit.zest_entry();
+}

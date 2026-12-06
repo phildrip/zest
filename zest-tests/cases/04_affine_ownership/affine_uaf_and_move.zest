@@ -1,0 +1,482 @@
+// EXPECT-MULTI
+// PASS: 3
+// DESC: Compacted 04_affine_ownership/affine_uaf_and_move (26 cases)
+
+const std = @import("std");
+const case_arena_reset_uaf = struct {
+
+    pub fn zest_entry() void {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        const aa = arena.allocator();
+        const p = aa.create(u32) catch { //~ ERROR: zest.core.raw_alloc
+            arena.deinit();
+            return;
+        };
+        p.* = 10;
+        _ = arena.reset(.free_all);
+        p.* = 20;
+        std.mem.doNotOptimizeAway(p.*);
+        arena.deinit();
+    }
+};
+
+const case_array_list_clear_alias_uaf = struct {
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list1: std.ArrayList(u32) = .empty;
+        list1.append(alloc, 1) catch return;
+        var list2 = list1;
+        list1.clearAndFree(alloc); //~ ERROR: zest.core.use_after_move
+        list2.items[0] = 99;
+        list2.deinit(alloc);
+    }
+};
+
+const case_for_slice_ptr_uaf = struct {
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const a = alloc.create(u32) catch return; //~ ERROR: zest.core.raw_alloc
+        a.* = 10;
+        const b = alloc.create(u32) catch {
+            alloc.destroy(a);
+            return;
+        };
+        b.* = 20;
+        var items = [_]*u32{ a, b };
+        alloc.destroy(b);
+        var sum: u32 = 0;
+        for (items[0..]) |it| {
+            sum +%= it.*;
+        }
+        std.mem.doNotOptimizeAway(sum);
+        alloc.destroy(a);
+    }
+};
+
+const case_heap_pool_get_mut_destroy_uaf = struct {
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const pool = alloc.create(std.zest.Pool(u32, 4)) catch return; //~ ERROR: zest.core.raw_alloc
+        pool.* = .init();
+        const h = pool.insert(10) catch {
+            alloc.destroy(pool);
+            return;
+        };
+        const p = pool.getMut(h).?;
+        alloc.destroy(pool);
+        p.* = 20;
+        std.mem.doNotOptimizeAway(p.*);
+    }
+};
+
+const case_heap_slice_ptr_elem_uaf = struct {
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const s = alloc.alloc(*u32, 2) catch return; //~ ERROR: zest.core.raw_alloc
+        defer alloc.free(s);
+        const p = alloc.create(u32) catch return;
+        p.* = 10;
+        s[0] = p;
+        alloc.destroy(p);
+        s[0].* = 42;
+        alloc.destroy(s[0]);
+    }
+};
+
+const case_helper_free_uaf = struct {
+
+    fn freeHelper(alloc: std.mem.Allocator, p: *u32) void {
+        alloc.destroy(p); //~ ERROR: zest.core.raw_alloc
+    }
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const p = alloc.create(u32) catch return;
+        p.* = 10;
+        freeHelper(alloc, p);
+        p.* = 20;
+        alloc.destroy(p);
+    }
+};
+
+const case_indirect_fn_deinit_uaf = struct {
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var deinit_fn: *const fn (*std.ArrayList(u32), std.mem.Allocator) void = &std.ArrayList(u32).deinit; //~ ERROR: zest.core.type_wall
+        std.mem.doNotOptimizeAway(&deinit_fn);
+        var list: std.ArrayList(u32) = .empty;
+        list.append(alloc, 1) catch return;
+        deinit_fn(&list, alloc);
+        list.items[0] = 42;
+        list.deinit(alloc);
+    }
+};
+
+const case_loop_10_chain_heap_uaf = struct {
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const p = alloc.create(u32) catch return; //~ ERROR: zest.core.raw_alloc
+        p.* = 123;
+
+        var v0: ?*const u32 = null;
+        var v1: ?*const u32 = null;
+        var v2: ?*const u32 = null;
+        var v3: ?*const u32 = null;
+        var v4: ?*const u32 = null;
+        var v5: ?*const u32 = null;
+        var v6: ?*const u32 = null;
+        var v7: ?*const u32 = null;
+        var v8: ?*const u32 = null;
+        var v9: ?*const u32 = null;
+
+        var i: usize = 0;
+        while (i < 10) : (i += 1) {
+            v0 = v1;
+            v1 = v2;
+            v2 = v3;
+            v3 = v4;
+            v4 = v5;
+            v5 = v6;
+            v6 = v7;
+            v7 = v8;
+            v8 = v9;
+            v9 = p;
+        }
+
+        alloc.destroy(p);
+        std.mem.doNotOptimizeAway(v0.?.*);
+    }
+};
+
+const case_memcpy_ptr_binding_uaf = struct {
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const p = alloc.create(u32) catch return; //~ ERROR: zest.core.raw_alloc
+        p.* = 10;
+        const src: [1]*u32 = .{p};
+        var dst: [1]*u32 = undefined;
+        @memcpy(&dst, &src);
+        alloc.destroy(p);
+        dst[0].* = 42;
+        alloc.destroy(dst[0]);
+    }
+};
+
+const case_pool_ptr_elem_uaf = struct {
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var pool = std.zest.Pool(*u32, 4).init(); //~ ERROR: zest.core.type_wall
+        const p = alloc.create(u32) catch return;
+        p.* = 10;
+        const h = pool.insert(p) catch {
+            alloc.destroy(p);
+            return;
+        };
+        alloc.destroy(p);
+        const dangling = pool.get(h).?.*;
+        dangling.* = 42;
+        alloc.destroy(dangling);
+    }
+};
+
+const case_raw_free_uaf = struct {
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const s = alloc.alloc(u8, 16) catch return; //~ ERROR: zest.core.raw_alloc
+        s[0] = 1;
+        alloc.rawFree(s, .@"1", 0);
+        s[0] = 2;
+        alloc.free(s);
+    }
+};
+
+const case_select_ptr_origin_uaf = struct {
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const a = alloc.create(u32) catch return; //~ ERROR: zest.core.raw_alloc
+        a.* = 1;
+        const b = alloc.create(u32) catch {
+            alloc.destroy(a);
+            return;
+        };
+        b.* = 2;
+
+        var cond: bool = false;
+        std.mem.doNotOptimizeAway(&cond);
+        const pp: *const *u32 = if (cond) &a else &b;
+
+        alloc.destroy(b);
+        pp.*.* = 42;
+        alloc.destroy(pp.*);
+        alloc.destroy(a);
+    }
+};
+
+const case_splat_struct_ptr_uaf = struct {
+
+    const Box = struct { p: *u32 };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const p = alloc.create(u32) catch return; //~ ERROR: zest.core.raw_alloc
+        p.* = 5;
+        const arr: [2]Box = @splat(.{ .p = p });
+        alloc.destroy(p);
+        arr[1].p.* = 9;
+        alloc.destroy(arr[1].p);
+    }
+};
+
+const case_struct_field_ptr_origin_uaf = struct {
+
+    const Holder = struct { pp: *const *u32 };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const p = alloc.create(u32) catch return; //~ ERROR: zest.core.raw_alloc
+        p.* = 10;
+        var h: Holder = .{ .pp = &p };
+        std.mem.doNotOptimizeAway(&h);
+        alloc.destroy(p);
+        h.pp.*.* = 42;
+        alloc.destroy(h.pp.*);
+    }
+};
+
+const case_transferred_global_uaf = struct {
+
+    var global_ptr: ?*u32 = null;
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const p = alloc.create(u32) catch return; //~ ERROR: zest.core.raw_alloc
+        p.* = 10;
+        global_ptr = p;
+        alloc.destroy(p);
+        global_ptr.?.* = 42;
+        alloc.destroy(global_ptr.?);
+    }
+};
+
+const case_uaf_alias_cond_reassign = struct {
+
+    fn bad(alloc: std.mem.Allocator, cond: bool) !u8 {
+        var buf = try alloc.alloc(u8, 16); //~ ERROR: zest.core.raw_alloc
+        buf[0] = 7;
+        const alias = buf;
+        if (cond) {
+            alloc.free(buf);
+            buf = try alloc.alloc(u8, 32);
+            buf[0] = 9;
+        }
+        const v = alias[0];
+        alloc.free(buf);
+        return v;
+    }
+
+    pub fn zest_entry() void {
+        var c: bool = true;
+        std.mem.doNotOptimizeAway(&c);
+        const v = bad(std.heap.page_allocator, c) catch return;
+        std.mem.doNotOptimizeAway(v);
+    }
+};
+
+const case_uaf_alloc_read = struct {
+
+    fn bad() !u8 {
+        const alloc = std.heap.page_allocator;
+        const buf = try alloc.alloc(u8, 16); //~ ERROR: zest.core.raw_alloc
+        buf[0] = 7;
+        alloc.free(buf);
+        return buf[0];
+    }
+
+    pub fn zest_entry() void {
+        const v = bad() catch return;
+        std.mem.doNotOptimizeAway(v);
+    }
+};
+
+const case_uaf_alloc_write = struct {
+
+    fn bad() !void {
+        const alloc = std.heap.page_allocator;
+        const buf = try alloc.alloc(u8, 16); //~ ERROR: zest.core.raw_alloc
+        alloc.free(buf);
+        buf[0] = 99;
+    }
+
+    pub fn zest_entry() void {
+        bad() catch return;
+    }
+};
+
+const case_uaf_append_n_times_inline = struct {
+
+    fn bad(alloc: std.mem.Allocator) !void {
+        var list: std.ArrayList(u32) = .empty;
+        try list.append(alloc, 1);
+        list.deinit(alloc);
+        try list.appendNTimes(alloc, 42, 4); //~ ERROR: zest.core.use_after_move
+    }
+
+    pub fn zest_entry() void {
+        bad(std.heap.page_allocator) catch return;
+    }
+};
+
+const case_uaf_arraylist_deinit = struct {
+
+    fn bad() !usize {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(u32) = .empty;
+        try list.append(alloc, 1);
+        list.deinit(alloc);
+        return list.items.len; //~ ERROR: zest.core.use_after_move
+    }
+
+    pub fn zest_entry() void {
+        const v = bad() catch return;
+        std.mem.doNotOptimizeAway(v);
+    }
+};
+
+const case_uaf_borrowed_var_view = struct {
+
+    fn bad(alloc: std.mem.Allocator) !u8 {
+        const buf = try alloc.alloc(u8, 8);
+        buf[0] = 99;
+        var view = buf[0..4];
+        std.mem.doNotOptimizeAway(&view);
+        alloc.free(buf);
+        return view[0]; //~ ERROR: zest.uninit.read
+    }
+
+    pub fn zest_entry() void {
+        const v = bad(std.heap.page_allocator) catch return;
+        std.mem.doNotOptimizeAway(v);
+    }
+};
+
+const case_uaf_destroy_single = struct {
+
+    fn bad() !u64 {
+        const alloc = std.heap.page_allocator;
+        const ptr = try alloc.create(u64); //~ ERROR: zest.core.raw_alloc
+        ptr.* = 1234;
+        alloc.destroy(ptr);
+        return ptr.*;
+    }
+
+    pub fn zest_entry() void {
+        const v = bad() catch return;
+        std.mem.doNotOptimizeAway(v);
+    }
+};
+
+const case_uaf_dupe_freed_slice = struct {
+
+    fn bad(alloc: std.mem.Allocator) ![]u8 {
+        const buf = try alloc.alloc(u8, 8); //~ ERROR: zest.core.raw_alloc
+        buf[0] = 3;
+        alloc.free(buf);
+        return try alloc.dupe(u8, buf);
+    }
+
+    pub fn zest_entry() void {
+        const d = bad(std.heap.page_allocator) catch return;
+        std.heap.page_allocator.free(d);
+    }
+};
+
+const case_uaf_heap_struct_field = struct {
+
+    const Node = struct { buf: []u8 };
+
+    fn bad(alloc: std.mem.Allocator) !u8 {
+        const n = try alloc.create(Node); //~ ERROR: zest.core.raw_alloc
+        defer alloc.destroy(n);
+        n.buf = try alloc.alloc(u8, 8);
+        n.buf[0] = 42;
+        alloc.free(n.buf);
+        return n.buf[0];
+    }
+
+    pub fn zest_entry() void {
+        const v = bad(std.heap.page_allocator) catch return;
+        std.mem.doNotOptimizeAway(v);
+    }
+};
+
+const case_uaf_out_param_launder = struct {
+
+    fn bad(alloc: std.mem.Allocator, out: *[]u8) !void { //~ ERROR: zest.core.type_wall
+        const buf = try alloc.alloc(u8, 16);
+        alloc.free(buf);
+        out.* = buf;
+    }
+
+    pub fn zest_entry() void {
+        var out: []u8 = &.{};
+        bad(std.heap.page_allocator, &out) catch return;
+        std.mem.doNotOptimizeAway(out);
+    }
+};
+
+const case_union_second_variant_ptr_uaf = struct {
+
+    const Item = union(enum) {
+        empty: u32,
+        owned: *u32,
+    };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const p = alloc.create(u32) catch return; //~ ERROR: zest.core.raw_alloc
+        p.* = 12;
+        const u: Item = .{ .owned = p };
+        alloc.destroy(p);
+        u.owned.* = 99;
+        alloc.destroy(u.owned);
+    }
+};
+
+pub fn main() void {
+    case_arena_reset_uaf.zest_entry();
+    case_array_list_clear_alias_uaf.zest_entry();
+    case_for_slice_ptr_uaf.zest_entry();
+    case_heap_pool_get_mut_destroy_uaf.zest_entry();
+    case_heap_slice_ptr_elem_uaf.zest_entry();
+    case_helper_free_uaf.zest_entry();
+    case_indirect_fn_deinit_uaf.zest_entry();
+    case_loop_10_chain_heap_uaf.zest_entry();
+    case_memcpy_ptr_binding_uaf.zest_entry();
+    case_pool_ptr_elem_uaf.zest_entry();
+    case_raw_free_uaf.zest_entry();
+    case_select_ptr_origin_uaf.zest_entry();
+    case_splat_struct_ptr_uaf.zest_entry();
+    case_struct_field_ptr_origin_uaf.zest_entry();
+    case_transferred_global_uaf.zest_entry();
+    case_uaf_alias_cond_reassign.zest_entry();
+    case_uaf_alloc_read.zest_entry();
+    case_uaf_alloc_write.zest_entry();
+    case_uaf_append_n_times_inline.zest_entry();
+    case_uaf_arraylist_deinit.zest_entry();
+    case_uaf_borrowed_var_view.zest_entry();
+    case_uaf_destroy_single.zest_entry();
+    case_uaf_dupe_freed_slice.zest_entry();
+    case_uaf_heap_struct_field.zest_entry();
+    case_uaf_out_param_launder.zest_entry();
+    case_union_second_variant_ptr_uaf.zest_entry();
+}

@@ -1,0 +1,66 @@
+// EXPECT-MULTI
+// PASS: 2
+// DESC: Compacted 03_aliasing/alias_array_list (4 cases)
+
+const std = @import("std");
+const case_array_list_append_ntimes_alias = struct {
+
+    pub fn zest_entry() anyerror!void {
+        const alloc = std.heap.page_allocator;
+        var x: u32 = 10;
+        var list: std.ArrayList(*u32) = .empty; //~ ERROR: zest.core.type_wall
+        defer list.deinit(alloc);
+        try list.appendNTimes(alloc, &x, 1);
+        x = 99;
+        list.items[0].* = 1;
+        std.mem.doNotOptimizeAway(list.items[0].*);
+    }
+};
+
+const case_array_list_copy_realloc_uaf = struct {
+
+    pub fn zest_entry() anyerror!void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(u32) = .empty;
+        defer list.deinit(alloc);
+        try list.append(alloc, 10);
+
+        const copy = list;
+        const p = &copy.items[0];
+        for (0..32) |i| try list.append(alloc, @intCast(i)); //~ ERROR: zest.core.use_after_move
+        std.mem.doNotOptimizeAway(p.*);
+    }
+};
+
+const case_array_list_ptr_elem_resize_uaf = struct {
+
+    pub fn zest_entry() anyerror!void {
+        const alloc = std.heap.page_allocator;
+        var y: u32 = 10;
+        var list: std.ArrayList(*u32) = .empty; //~ ERROR: zest.core.type_wall
+        defer list.deinit(alloc);
+        try list.append(alloc, &y);
+        const p = &list.items[0];
+        try list.resize(alloc, 100);
+        std.mem.doNotOptimizeAway(p.*.*);
+    }
+};
+
+const case_array_list_var_copy_double_free = struct {
+
+    pub fn zest_entry() anyerror!void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(u32) = .empty;
+        try list.append(alloc, 10);
+        var copy = list;
+        list.deinit(alloc); //~ ERROR: zest.core.double_free
+        copy.deinit(alloc);
+    }
+};
+
+pub fn main() void {
+    case_array_list_append_ntimes_alias.zest_entry() catch {};
+    case_array_list_copy_realloc_uaf.zest_entry() catch {};
+    case_array_list_ptr_elem_resize_uaf.zest_entry() catch {};
+    case_array_list_var_copy_double_free.zest_entry() catch {};
+}

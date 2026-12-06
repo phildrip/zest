@@ -1,0 +1,290 @@
+// EXPECT-MULTI
+// PASS: 1
+// DESC: Compacted 01_raw_unsafe/uninit_bounded_array (19 cases)
+
+const std = @import("std");
+const case_bounded_array_const_field_ptr_var_uninit = struct {
+
+    fn badVarPtr() u32 {
+        const ba: std.zest.BoundedArray(u32, 4) = .{};
+        var p = &ba.buffer;
+        std.mem.doNotOptimizeAway(&p);
+        return p[0]; //~ ERROR: zest.uninit.read
+    }
+
+    fn badBranch(cond: bool) u32 {
+        const ba: std.zest.BoundedArray(u32, 4) = .{};
+        var good: [4]u32 = @splat(7);
+        std.mem.doNotOptimizeAway(&good);
+        const q: *const [4]u32 = if (cond) &ba.buffer else &good;
+        return q[0];
+    }
+
+    pub fn zest_entry() void {
+        var cond: bool = true;
+        std.mem.doNotOptimizeAway(&cond);
+        std.mem.doNotOptimizeAway(badVarPtr());
+        std.mem.doNotOptimizeAway(badBranch(cond));
+    }
+};
+
+const case_bounded_array_const_ptr_deref_uninit_read = struct {
+
+    const PtrBox = struct { ptr: *const u8 };
+
+    pub fn zest_entry() void {
+        const ba = std.zest.BoundedArray(PtrBox, 4).init();
+        const x = ba.buffer[0].ptr.*; //~ ERROR: zest.uninit.read
+        std.mem.doNotOptimizeAway(x);
+    }
+};
+
+const case_bounded_array_const_slice_len_uninit_read = struct {
+
+    pub fn zest_entry() void {
+        const ba = std.zest.BoundedArray([]const u8, 4).init();
+        const x = ba.buffer[0].len; //~ ERROR: zest.uninit.read
+        std.mem.doNotOptimizeAway(x);
+    }
+};
+
+const case_bounded_array_const_uav_nonzero_len_uninit = struct {
+
+    fn badGet() u32 {
+        const ba: std.zest.BoundedArray(u32, 4) = .{ .buffer = undefined, .len = 1 };
+        return ba.get(0); //~ ERROR: zest.uninit.read
+    }
+
+    fn badSlice(idx: usize) u32 {
+        const ba: std.zest.BoundedArray(u32, 4) = .{ .buffer = .{ 1, undefined, 3, 4 }, .len = 2 };
+        return ba.constSlice()[idx];
+    }
+
+    pub fn zest_entry() void {
+        var idx: usize = 1;
+        std.mem.doNotOptimizeAway(&idx);
+        std.mem.doNotOptimizeAway(badGet());
+        std.mem.doNotOptimizeAway(badSlice(idx));
+    }
+};
+
+const case_bounded_array_const_uav_ptr_var_uninit_read = struct {
+
+    pub fn zest_entry() void {
+        const ba: std.zest.BoundedArray(u32, 4) = .{};
+        var p = &ba;
+        std.mem.doNotOptimizeAway(&p);
+        const raw = p.buffer[0]; //~ ERROR: zest.uninit.read
+        std.mem.doNotOptimizeAway(raw);
+    }
+};
+
+const case_bounded_array_const_uav_runtime_idx_uninit_read = struct {
+
+    pub fn zest_entry() void {
+        const ba: std.zest.BoundedArray(u32, 4) = .{};
+        var i: usize = 0;
+        std.mem.doNotOptimizeAway(&i);
+        const raw = ba.buffer[i];
+        std.mem.doNotOptimizeAway(raw); //~ ERROR: zest.uninit.read
+    }
+};
+
+const case_bounded_array_default_buffer_uninit_read = struct {
+
+    pub fn zest_entry() void {
+        const ba: std.zest.BoundedArray(u32, 4) = .{};
+        const raw: u32 = ba.buffer[0];
+        std.mem.doNotOptimizeAway(raw); //~ ERROR: zest.uninit.read
+    }
+};
+
+const case_bounded_array_helper_buffer_uninit_read = struct {
+
+    fn leakBA(ba: *const std.zest.BoundedArray(u32, 4)) u32 {
+        return ba.buffer[0]; //~ ERROR: zest.uninit.read
+    }
+
+    pub fn zest_entry() void {
+        const ba = std.zest.BoundedArray(u32, 4).init();
+        std.mem.doNotOptimizeAway(leakBA(&ba));
+    }
+};
+
+const case_bounded_array_helper_pop_uninit = struct {
+
+    fn shrink(ba: *std.zest.BoundedArray(u32, 4)) void {
+        _ = ba.pop();
+    }
+
+    pub fn zest_entry() void {
+        var ba: std.zest.BoundedArray(u32, 4) = .{ .buffer = @splat(0), .len = 0 };
+        ba.append(1) catch return;
+        shrink(&ba);
+        const raw = ba.buffer[0]; //~ ERROR: zest.uninit.read
+        std.mem.doNotOptimizeAway(raw);
+    }
+};
+
+const case_bounded_array_helper_return_buffer_uninit_read = struct {
+
+    fn makeEmpty() std.zest.BoundedArray(u32, 4) {
+        return std.zest.BoundedArray(u32, 4).init();
+    }
+
+    pub fn zest_entry() void {
+        std.mem.doNotOptimizeAway(makeEmpty().buffer[0]); //~ ERROR: zest.uninit.read
+    }
+};
+
+const case_bounded_array_init_buffer_uninit_read = struct {
+
+    pub fn zest_entry() void {
+        var ba = std.zest.BoundedArray(u32, 4).init();
+        ba.append(1) catch return;
+        const raw: u32 = ba.buffer[1]; //~ ERROR: zest.uninit.read
+        std.mem.doNotOptimizeAway(raw);
+    }
+};
+
+const case_bounded_array_len_mutation_uninit_read = struct {
+
+    pub fn zest_entry() void {
+        var ba = std.zest.BoundedArray(u32, 4).init();
+        ba.len = 2; //~ ERROR: zest.uninit.read
+        const raw = ba.get(0);
+        std.mem.doNotOptimizeAway(raw);
+    }
+};
+
+const case_bounded_array_len_ptr_alias_uninit = struct {
+
+    fn tweakLen(p: *usize) void {
+        p.* = 2;
+    }
+
+    fn badAlias() u32 {
+        var ba = std.zest.BoundedArray(u32, 4).init();
+        var p = &ba.len;
+        std.mem.doNotOptimizeAway(&p);
+        p.* = 2; //~ ERROR: zest.uninit.read
+        return ba.get(0);
+    }
+
+    fn badHelper() u32 {
+        var ba = std.zest.BoundedArray(u32, 4).init();
+        tweakLen(&ba.len);
+        return ba.get(0);
+    }
+
+    pub fn zest_entry() void {
+        std.mem.doNotOptimizeAway(badAlias());
+        std.mem.doNotOptimizeAway(badHelper());
+    }
+};
+
+const case_bounded_array_nonzero_len_undef_buffer = struct {
+
+    pub fn zest_entry() void {
+        var ba: std.zest.BoundedArray(u32, 4) = .{ .buffer = undefined, .len = 1 }; //~ ERROR: zest.uninit.read
+        ba.append(1) catch return;
+        std.mem.doNotOptimizeAway(ba.constSlice());
+    }
+};
+
+const case_bounded_array_pop_buffer_uninit_read = struct {
+
+    pub fn zest_entry() void {
+        var ba: std.zest.BoundedArray(u32, 4) = .{ .buffer = @splat(0), .len = 0 };
+        ba.append(1) catch return;
+        _ = ba.pop();
+        const raw = ba.buffer[0]; //~ ERROR: zest.uninit.read
+        std.mem.doNotOptimizeAway(raw);
+    }
+};
+
+const case_bounded_array_slice_elem_len_uninit_read = struct {
+
+    pub fn zest_entry() void {
+        var ba = std.zest.BoundedArray([]const u8, 4).init();
+        std.mem.doNotOptimizeAway(&ba);
+        const x = ba.buffer[0].len; //~ ERROR: zest.uninit.read
+        std.mem.doNotOptimizeAway(x);
+    }
+};
+
+const case_bounded_array_splat_large_array_uninit = struct {
+
+    pub fn zest_entry() void {
+        const arr: [32]std.zest.BoundedArray(u32, 4) = @splat(.{});
+        var idx: usize = 1;
+        std.mem.doNotOptimizeAway(&idx);
+        const raw = arr[idx].buffer[0]; //~ ERROR: zest.uninit.read
+        std.mem.doNotOptimizeAway(raw);
+    }
+};
+
+const case_bounded_array_struct_field_uninit_read = struct {
+
+    const Box = struct { a: u32, b: u32 };
+
+    pub fn zest_entry() void {
+        var ba = std.zest.BoundedArray(Box, 4).init();
+        std.mem.doNotOptimizeAway(&ba);
+        const x = ba.buffer[0].a; //~ ERROR: zest.uninit.read
+        std.mem.doNotOptimizeAway(x);
+    }
+};
+
+const case_bounded_array_union_and_slice_uninit = struct {
+
+    const Entry = union(enum) {
+        ba: std.zest.BoundedArray(u32, 4),
+        out: std.zest.OutSlice(u8),
+    };
+
+    fn makeEntry() Entry {
+        return .{ .ba = std.zest.BoundedArray(u32, 4).init() }; //~ ERROR: zest.core.type_wall
+    }
+
+    fn badUnion() u32 {
+        const e = makeEntry();
+        return switch (e) {
+            .ba => |ba| ba.buffer[0],
+            .out => 0,
+        };
+    }
+
+    fn badSlice(s: []const std.zest.BoundedArray(u32, 4)) u32 {
+        return s[0].buffer[0];
+    }
+
+    pub fn zest_entry() void {
+        var arr = [1]std.zest.BoundedArray(u32, 4){std.zest.BoundedArray(u32, 4).init()};
+        std.mem.doNotOptimizeAway(&arr);
+        std.mem.doNotOptimizeAway(badUnion());
+        std.mem.doNotOptimizeAway(badSlice(&arr));
+    }
+};
+
+pub fn main() void {
+    case_bounded_array_const_field_ptr_var_uninit.zest_entry();
+    case_bounded_array_const_ptr_deref_uninit_read.zest_entry();
+    case_bounded_array_const_slice_len_uninit_read.zest_entry();
+    case_bounded_array_const_uav_nonzero_len_uninit.zest_entry();
+    case_bounded_array_const_uav_ptr_var_uninit_read.zest_entry();
+    case_bounded_array_const_uav_runtime_idx_uninit_read.zest_entry();
+    case_bounded_array_default_buffer_uninit_read.zest_entry();
+    case_bounded_array_helper_buffer_uninit_read.zest_entry();
+    case_bounded_array_helper_pop_uninit.zest_entry();
+    case_bounded_array_helper_return_buffer_uninit_read.zest_entry();
+    case_bounded_array_init_buffer_uninit_read.zest_entry();
+    case_bounded_array_len_mutation_uninit_read.zest_entry();
+    case_bounded_array_len_ptr_alias_uninit.zest_entry();
+    case_bounded_array_nonzero_len_undef_buffer.zest_entry();
+    case_bounded_array_pop_buffer_uninit_read.zest_entry();
+    case_bounded_array_slice_elem_len_uninit_read.zest_entry();
+    case_bounded_array_splat_large_array_uninit.zest_entry();
+    case_bounded_array_struct_field_uninit_read.zest_entry();
+    case_bounded_array_union_and_slice_uninit.zest_entry();
+}

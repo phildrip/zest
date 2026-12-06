@@ -1,0 +1,393 @@
+// EXPECT-MULTI
+// PASS: 4
+// DESC: Compacted 05_data_races/races_threads_and_shared_1 (15 cases)
+
+const std = @import("std");
+const case_bounded_array_ptr_elem_race = struct {
+
+    fn worker(ba: *const std.zest.BoundedArray(*const u64, 4)) void { //~ ERROR: zest.core.type_wall
+        std.mem.doNotOptimizeAway(ba.get(0).*);
+    }
+
+    fn sliceWorker(s: []const *const u64) void {
+        std.mem.doNotOptimizeAway(s[0].*);
+    }
+
+    fn badPtr() !void {
+        var x: u64 = 1;
+        var ba = std.zest.BoundedArray(*const u64, 4).init();
+        ba.append(&x) catch return;
+        const t = try std.Thread.spawn(.{}, worker, .{&ba});
+        x = 2;
+        t.join();
+    }
+
+    fn badSlice() !void {
+        var x: u64 = 1;
+        var ba = std.zest.BoundedArray(*const u64, 4).init();
+        ba.append(&x) catch return;
+        const t = try std.Thread.spawn(.{}, sliceWorker, .{ba.constSlice()});
+        x = 2;
+        t.join();
+    }
+
+    pub fn zest_entry() void {
+        badPtr() catch return;
+        badSlice() catch return;
+    }
+};
+
+const case_thread_2d_array_overlap = struct {
+
+    fn writeRow(row: *[4]u8) void {
+        @memset(row, 1);
+    }
+
+    fn writeCell(cell: *u8) void {
+        cell.* = 2;
+    }
+
+    fn bad() !u8 {
+        var grid: [2][4]u8 = .{ @splat(0), @splat(0) };
+        const t1 = try std.Thread.spawn(.{}, writeRow, .{&grid[0]}); //~ ERROR: zest.core.type_wall
+        const t2 = try std.Thread.spawn(.{}, writeCell, .{&grid[0][1]});
+        t1.join();
+        t2.join();
+        return grid[0][1];
+    }
+
+    pub fn zest_entry() void {
+        const v = bad() catch return;
+        std.mem.doNotOptimizeAway(v);
+    }
+};
+
+const case_thread_2d_slice_array_literal_race = struct {
+
+    fn worker(s: []u8) void {
+        s[0] +%= 1;
+    }
+
+    pub fn zest_entry() void {
+        var buf1 = [_]u8{ 1, 2 };
+        var buf2 = [_]u8{ 3, 4 };
+        var buf3 = [_]u8{ 5, 6 };
+        var buf4 = [_]u8{ 7, 8 };
+        var mat: [2][2][]u8 = .{
+            .{ &buf1, &buf2 },
+            .{ &buf3, &buf4 },
+        };
+        std.mem.doNotOptimizeAway(&mat); //~ ERROR: zest.core.type_wall
+        const m = mat;
+        const t1 = std.Thread.spawn(.{}, worker, .{m[0][1]}) catch return;
+        errdefer t1.join();
+        const t2 = std.Thread.spawn(.{}, worker, .{&buf2}) catch return;
+        t1.join();
+        t2.join();
+    }
+};
+
+const case_thread_array_handles_partial_join = struct {
+
+    var g_other: u64 = 0;
+
+    fn worker(p: *u64) void {
+        p.* += 1;
+    }
+
+    fn bad() !u64 {
+        var local: u64 = 0;
+        var threads: [2]?std.Thread = .{ null, null }; //~ ERROR: zest.core.type_wall
+        threads[0] = try std.Thread.spawn(.{}, worker, .{&g_other});
+        threads[1] = try std.Thread.spawn(.{}, worker, .{&local});
+        threads[0].?.join();
+        return local;
+    }
+
+    pub fn zest_entry() void {
+        const v = bad() catch return;
+        std.mem.doNotOptimizeAway(v);
+    }
+};
+
+const case_thread_cond_agg_vs_opaque_merge_race = struct {
+
+    const Wrap = struct { p: []u8 };
+
+    fn makeWrap(s: []u8) Wrap {
+        return .{ .p = s };
+    }
+
+    fn worker(s: []u8) void {
+        s[0] +%= 1;
+    }
+
+    fn bad() !void {
+        var buf1 = [_]u8{ 1, 2 };
+        var buf2 = [_]u8{ 3, 4 };
+        var cond = true;
+        std.mem.doNotOptimizeAway(&cond);
+        const w = if (cond) makeWrap(&buf1) else Wrap{ .p = &buf2 }; //~ ERROR: zest.core.alias_conflict
+        var dest = w;
+        std.mem.doNotOptimizeAway(&dest);
+        const t1 = try std.Thread.spawn(.{}, worker, .{dest.p});
+        errdefer t1.join();
+        const t2 = try std.Thread.spawn(.{}, worker, .{&buf1});
+        t1.join();
+        t2.join();
+    }
+
+    pub fn zest_entry() void {
+        bad() catch return;
+    }
+};
+
+const case_thread_cond_join_escape = struct {
+
+    fn worker(p: *u64) void {
+        p.* += 1;
+    }
+
+    fn bad(cond: bool) !void {
+        var local: u64 = 0;
+        const t1 = try std.Thread.spawn(.{}, worker, .{&local}); //~ ERROR: zest.core.type_wall
+        const opt: ?std.Thread = if (cond) t1 else null;
+        if (opt) |th| th.join();
+    }
+
+    pub fn zest_entry() void {
+        var c: bool = false;
+        std.mem.doNotOptimizeAway(&c);
+        bad(c) catch return;
+    }
+};
+
+const case_thread_cond_thread_array_join_escape = struct {
+
+    fn worker(p: *u64) void {
+        p.* += 1;
+    }
+
+    fn bad(cond: bool) !void {
+        var local: u64 = 0;
+        const t0 = try std.Thread.spawn(.{}, worker, .{&local}); //~ ERROR: zest.core.type_wall
+        var arr: [2]?std.Thread = if (cond) .{ t0, null } else .{ null, t0 };
+        std.mem.doNotOptimizeAway(&arr);
+        if (arr[1]) |th| th.join();
+    }
+
+    pub fn zest_entry() void {
+        var c: bool = true;
+        std.mem.doNotOptimizeAway(&c);
+        bad(c) catch return;
+    }
+};
+
+const case_thread_cond_tuple_swap_race = struct {
+
+    fn worker(r: *const u64, w: *u64) void {
+        w.* += r.*;
+    }
+
+    fn bad(cond: bool) !u64 {
+        var x: u64 = 1;
+        var y: u64 = 2;
+        const args = if (cond) .{ &x, &y } else .{ &y, &x }; //~ ERROR: zest.core.alias_conflict
+        const t = try std.Thread.spawn(.{}, worker, args);
+        const v = x;
+        t.join();
+        return v;
+    }
+
+    pub fn zest_entry() void {
+        var c: bool = false;
+        std.mem.doNotOptimizeAway(&c);
+        const v = bad(c) catch return;
+        std.mem.doNotOptimizeAway(v);
+    }
+};
+
+const case_thread_dynamic_array_elem_race = struct {
+
+    fn worker(s: []u8) void {
+        s[0] +%= 1;
+    }
+
+    pub fn zest_entry() void {
+        var buf1 = [_]u8{ 1, 2 };
+        var buf2 = [_]u8{ 3, 4 };
+        var idx: usize = 0;
+        std.mem.doNotOptimizeAway(&idx);
+        const arr = [2][]u8{ &buf1, &buf2 };
+        const t1 = std.Thread.spawn(.{}, worker, .{arr[idx]}) catch return; //~ ERROR: zest.core.type_wall
+        errdefer t1.join();
+        const t2 = std.Thread.spawn(.{}, worker, .{&buf1}) catch return;
+        t1.join();
+        t2.join();
+    }
+};
+
+const case_thread_heap_slice_overlap = struct {
+
+    fn fill(s: []u8, v: u8) void {
+        for (s) |*b| b.* = v;
+    }
+
+    fn bad() !u8 {
+        const alloc = std.heap.page_allocator;
+        const buf = try alloc.alloc(u8, 16); //~ ERROR: zest.core.raw_alloc
+        defer alloc.free(buf);
+        @memset(buf, 0);
+        const t1 = try std.Thread.spawn(.{}, fill, .{ buf[0..10], 1 });
+        const t2 = try std.Thread.spawn(.{}, fill, .{ buf[6..16], 2 });
+        t1.join();
+        t2.join();
+        return buf[8];
+    }
+
+    pub fn zest_entry() void {
+        const v = bad() catch return;
+        std.mem.doNotOptimizeAway(v);
+    }
+};
+
+const case_thread_inline_read_int_race = struct {
+
+    fn fill(s: []u8, val: u8) void {
+        for (s) |*b| b.* = val;
+    }
+
+    fn bad() !u64 {
+        var buf: [8]u8 = @splat(0);
+        const t = try std.Thread.spawn(.{}, fill, .{ buf[0..8], 1 }); //~ ERROR: zest.core.type_wall
+        const v = std.mem.readInt(u64, &buf, .little);
+        t.join();
+        return v;
+    }
+
+    pub fn zest_entry() void {
+        const v = bad() catch return;
+        std.mem.doNotOptimizeAway(v);
+    }
+};
+
+const case_thread_large_splat_cond_race = struct {
+
+    fn worker(p: *u64) void {
+        p.* += 1;
+    }
+
+    fn bad(cond: bool) !void {
+        var x: u64 = 0;
+        var y: u64 = 0;
+        const arr: [100]*u64 = if (cond) @splat(&x) else @splat(&y); //~ ERROR: zest.core.alias_conflict
+        const t1 = try std.Thread.spawn(.{}, worker, .{arr[50]});
+        errdefer t1.join();
+        const t2 = try std.Thread.spawn(.{}, worker, .{&x});
+        t1.join();
+        t2.join();
+    }
+
+    pub fn zest_entry() void {
+        var c: bool = true;
+        std.mem.doNotOptimizeAway(&c);
+        bad(c) catch return;
+    }
+};
+
+const case_thread_lgs_condbr_alias_race = struct {
+
+    const Counter = struct {
+        m: std.atomic.Mutex = .unlocked,
+        count: u64 = 0,
+
+        fn badCond(self: *Counter, flag: bool) void {
+            const p = if (flag) &self.count else &self.count;
+            p.* += 1;
+        }
+    };
+
+    fn worker(c: *Counter) void {
+        c.badCond(true);
+    }
+
+    pub fn zest_entry() anyerror!void {
+        var c = Counter{};
+        var t1 = try std.Thread.spawn(.{}, worker, .{&c}); //~ ERROR: zest.core.type_wall
+        errdefer t1.join();
+        var t2 = try std.Thread.spawn(.{}, worker, .{&c});
+        t1.join();
+        t2.join();
+    }
+};
+
+const case_thread_lgs_opt_unwrap_and_box_race = struct {
+
+    const Counter = struct {
+        m: std.atomic.Mutex = .unlocked,
+        count: u64 = 0,
+
+        const Box = struct { p: *Counter };
+
+        fn badWrap(self: *Counter) void {
+            const b = Box{ .p = self };
+            b.p.count += 1;
+        }
+    };
+
+    fn worker(c: *Counter) void {
+        c.badWrap();
+    }
+
+    pub fn zest_entry() anyerror!void {
+        var c = Counter{};
+        var t1 = try std.Thread.spawn(.{}, worker, .{&c}); //~ ERROR: zest.core.type_wall
+        errdefer t1.join();
+        var t2 = try std.Thread.spawn(.{}, worker, .{&c});
+        t1.join();
+        t2.join();
+    }
+};
+
+const case_thread_lgs_parent_atomic_bypass = struct {
+
+    const Counter = struct {
+        m: std.atomic.Mutex = .unlocked,
+        count: u64 = 0,
+
+        fn inc(self: *Counter) void {
+            while (!self.m.tryLock()) {}
+            defer self.m.unlock();
+            self.count += 1;
+        }
+    };
+
+    fn worker(c: *Counter) void {
+        c.inc();
+    }
+
+    pub fn zest_entry() anyerror!void {
+        var c = Counter{};
+        var t1 = try std.Thread.spawn(.{}, worker, .{&c}); //~ ERROR: zest.core.type_wall
+        defer t1.join();
+        @atomicStore(u64, &c.count, 99, .monotonic);
+    }
+};
+
+pub fn main() void {
+    case_bounded_array_ptr_elem_race.zest_entry();
+    case_thread_2d_array_overlap.zest_entry();
+    case_thread_2d_slice_array_literal_race.zest_entry();
+    case_thread_array_handles_partial_join.zest_entry();
+    case_thread_cond_agg_vs_opaque_merge_race.zest_entry();
+    case_thread_cond_join_escape.zest_entry();
+    case_thread_cond_thread_array_join_escape.zest_entry();
+    case_thread_cond_tuple_swap_race.zest_entry();
+    case_thread_dynamic_array_elem_race.zest_entry();
+    case_thread_heap_slice_overlap.zest_entry();
+    case_thread_inline_read_int_race.zest_entry();
+    case_thread_large_splat_cond_race.zest_entry();
+    case_thread_lgs_condbr_alias_race.zest_entry() catch {};
+    case_thread_lgs_opt_unwrap_and_box_race.zest_entry() catch {};
+    case_thread_lgs_parent_atomic_bypass.zest_entry() catch {};
+}

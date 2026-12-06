@@ -1,0 +1,398 @@
+// EXPECT-OK
+// CHECKS: 15
+// PASS: 0
+// DESC: Compacted 06_safe_positive/pos_owners_and_containers (15 cases)
+
+const std = @import("std");
+const case_safe_array_of_arraylist_dyn_then_const_deinit = struct {
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var lists: [2]std.ArrayList(u32) = .{ .empty, .empty };
+        var idx: usize = 0;
+        std.mem.doNotOptimizeAway(&idx);
+        lists[idx].append(alloc, 10) catch {
+            lists[0].deinit(alloc);
+            lists[1].deinit(alloc);
+            return;
+        };
+        lists[0].deinit(alloc);
+        lists[1].deinit(alloc);
+    }
+};
+
+const case_safe_arraylist_lifecycle = struct {
+
+    fn compute() !u32 {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(u32) = .empty;
+        defer list.deinit(alloc);
+        for (0..8) |i| {
+            try list.append(alloc, @intCast(i));
+        }
+        var sum: u32 = 0;
+        for (list.items) |v| sum += v;
+        return sum;
+    }
+
+    pub fn zest_entry() void {
+        const v = compute() catch return;
+        std.mem.doNotOptimizeAway(v);
+    }
+};
+
+const case_safe_loop_arraylist = struct {
+
+    fn work(alloc: std.mem.Allocator, n: usize) !usize {
+        var total: usize = 0;
+        var i: usize = 0;
+        while (i < n) : (i += 1) {
+            var list: std.ArrayList(u32) = .empty;
+            defer list.deinit(alloc);
+            try list.append(alloc, @intCast(i));
+            total += list.items.len;
+        }
+        return total;
+    }
+
+    pub fn zest_entry() void {
+        var n: usize = 3;
+        std.mem.doNotOptimizeAway(&n);
+        const v = work(std.heap.page_allocator, n) catch return;
+        std.mem.doNotOptimizeAway(v);
+    }
+};
+
+const case_safe_mal_clone_disjoint = struct {
+
+    const Node = struct { x: u32, y: u32 };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var nodes: std.MultiArrayList(Node) = .empty;
+        defer nodes.deinit(alloc);
+        nodes.append(alloc, .{ .x = 1, .y = 2 }) catch return;
+
+        const ro_xs = nodes.items(.x);
+        const v = ro_xs[0];
+
+        var cloned = nodes.clone(alloc) catch return;
+        defer cloned.deinit(alloc);
+
+        const x1 = nodes.items(.x);
+        const x2 = cloned.items(.x);
+        x1[0] = 10 + v;
+        x2[0] = 20;
+        std.mem.doNotOptimizeAway(x1[0] + x2[0]);
+    }
+};
+
+const case_safe_mal_init_capacity_disjoint_soa = struct {
+
+    const Node = struct { x: u32, y: u32 };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var nodes = std.MultiArrayList(Node).initCapacity(alloc, 4) catch return;
+        defer nodes.deinit(alloc);
+        nodes.appendAssumeCapacity(.{ .x = 1, .y = 2 });
+        const xs = nodes.items(.x);
+        const ys = nodes.items(.y);
+        xs[0] = 10;
+        ys[0] = 20;
+        std.mem.doNotOptimizeAway(xs[0] + ys[0]);
+    }
+};
+
+const case_safe_mal_readonly_subslice = struct {
+
+    const Node = struct {
+        kind: u8,
+        value: u32,
+    };
+
+    const Arena = struct {
+        nodes: std.MultiArrayList(Node) = .empty,
+    };
+
+    fn readWithSubslice(arena: *const Arena) u8 {
+        const slice = arena.nodes.slice();
+        const kinds = slice.items(.kind);
+        const sub = slice.subslice(0, 1);
+        return kinds[0] + sub.items(.kind)[0];
+    }
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var arena: Arena = .{};
+        defer arena.nodes.deinit(alloc);
+        arena.nodes.append(alloc, .{ .kind = 3, .value = 42 }) catch return;
+        std.mem.doNotOptimizeAway(readWithSubslice(&arena));
+    }
+};
+
+const case_safe_mal_readonly_wrapped_opt = struct {
+
+    const Pair = struct { a: u32, b: u32 };
+    const Holder = struct { col: ?[]u32 };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.MultiArrayList(Pair) = .empty;
+        defer list.deinit(alloc);
+        list.append(alloc, .{ .a = 1, .b = 2 }) catch return;
+
+        const h: Holder = .{ .col = list.items(.a) };
+        const b_col = list.items(.b);
+        if (h.col) |a_col| {
+            std.mem.doNotOptimizeAway(a_col[0] + b_col[0]);
+        }
+    }
+};
+
+const case_safe_mal_scalar_copy_in_call = struct {
+
+    const GridProps = struct {
+        cols: u16,
+        gap: f32,
+    };
+
+    const Node = struct {
+        gp: GridProps,
+        rect: f32,
+    };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var nodes: std.MultiArrayList(Node) = .empty;
+        defer nodes.deinit(alloc);
+        nodes.append(alloc, .{ .gp = .{ .cols = 3, .gap = 4.0 }, .rect = 0.0 }) catch return;
+
+        const slice = nodes.slice();
+        const gps = slice.items(.gp);
+        const parent_gp = gps[0];
+        const clamped: u16 = std.math.clamp(parent_gp.cols, 1, 8);
+        const rects = slice.items(.rect);
+        rects[0] = @floatFromInt(clamped);
+        std.mem.doNotOptimizeAway(rects[0]);
+    }
+};
+
+const case_safe_mal_slice_readonly_huey = struct {
+
+    const Node = struct {
+        kind: u8,
+        rect: [4]f32,
+        grid_cols: u16,
+        next: ?u16,
+    };
+
+    const Arena = struct {
+        nodes: std.MultiArrayList(Node) = .empty,
+
+        fn inspectLen(self: *const Arena) usize {
+            const slice = self.nodes.slice();
+            const n = self.nodes.len;
+            const k = slice.items(.kind)[0];
+            return n + k;
+        }
+
+        fn recursiveRead(self: *const Arena, idx: u16) f32 {
+            const slice = self.nodes.slice();
+            const rects = slice.items(.rect);
+            const grid_cols = slice.items(.grid_cols);
+            const c = grid_cols[idx];
+            const cols: u16 = std.math.clamp(c, 1, 8);
+            var acc: f32 = rects[idx][0] + @as(f32, @floatFromInt(cols));
+            if (slice.items(.next)[idx]) |n| {
+                acc += self.recursiveRead(n);
+            }
+            return acc;
+        }
+    };
+
+    fn readHelper(arena: *const Arena) usize {
+        return arena.nodes.len;
+    }
+
+    fn readSliceWithHelper(arena: *const Arena) usize {
+        const slice = arena.nodes.slice();
+        const kinds = slice.items(.kind);
+        const other = readHelper(arena);
+        return kinds[0] + other;
+    }
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var arena: Arena = .{};
+        defer arena.nodes.deinit(alloc);
+        arena.nodes.append(alloc, .{ .kind = 1, .rect = .{ 1, 2, 3, 4 }, .grid_cols = 2, .next = null }) catch return;
+
+        const a = arena.inspectLen();
+        const b = arena.recursiveRead(0);
+        const c = readSliceWithHelper(&arena);
+        std.mem.doNotOptimizeAway(a + @as(usize, @intFromFloat(b)) + c);
+    }
+};
+
+const case_safe_mal_wrapper_two_fields = struct {
+
+    const Node = struct { x: u32, y: u32 };
+    const Pair = struct { a: std.MultiArrayList(Node), b: std.MultiArrayList(Node) };
+
+    fn initPair(alloc: std.mem.Allocator) !Pair {
+        var a = try std.MultiArrayList(Node).initCapacity(alloc, 4);
+        errdefer a.deinit(alloc);
+        return .{
+            .a = a,
+            .b = try std.MultiArrayList(Node).initCapacity(alloc, 4),
+        };
+    }
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var r = initPair(alloc) catch return;
+        defer r.a.deinit(alloc);
+        defer r.b.deinit(alloc);
+        r.a.appendAssumeCapacity(.{ .x = 1, .y = 2 });
+        r.b.appendAssumeCapacity(.{ .x = 3, .y = 4 });
+        const xa = r.a.items(.x);
+        const xb = r.b.items(.x);
+        xa[0] = 10;
+        xb[0] = 20;
+        std.mem.doNotOptimizeAway(xa[0] + xb[0]);
+    }
+};
+
+const case_safe_multi_array_list_direct_items_soa = struct {
+
+    const Node = struct {
+        parent: ?u16,
+        first_child: ?u16,
+        next_sibling: ?u16,
+        disabled: bool,
+    };
+
+    const Arena = struct {
+        nodes: std.MultiArrayList(Node) = .empty,
+
+        fn link(self: *Arena, p_idx: u16, c_idx: u16) void {
+            const parents = self.nodes.items(.parent);
+            const first_children = self.nodes.items(.first_child);
+            const next_siblings = self.nodes.items(.next_sibling);
+
+            parents[c_idx] = p_idx;
+            if (first_children[p_idx]) |fc| {
+                next_siblings[c_idx] = fc;
+            }
+            first_children[p_idx] = c_idx;
+        }
+
+        fn isEnabled(self: *const Arena, idx: u16) bool {
+            const disabled_items = self.nodes.items(.disabled);
+            const parents = self.nodes.items(.parent);
+            const n = self.nodes.len;
+            if (idx >= n) return false;
+            if (disabled_items[idx]) return false;
+            return parents[idx] == null;
+        }
+    };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var a: Arena = .{};
+        defer a.nodes.deinit(alloc);
+        a.nodes.append(alloc, .{ .parent = null, .first_child = null, .next_sibling = null, .disabled = false }) catch return;
+        a.nodes.append(alloc, .{ .parent = null, .first_child = null, .next_sibling = null, .disabled = false }) catch return;
+        a.link(0, 1);
+        std.mem.doNotOptimizeAway(a.isEnabled(0));
+    }
+};
+
+const case_safe_multi_array_list_get_with_soa = struct {
+
+    const Item = struct { w: f32, r: f32 };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.MultiArrayList(Item) = .empty;
+        defer list.deinit(alloc);
+        list.append(alloc, .{ .w = 10.0, .r = 2.0 }) catch return;
+        const slice = list.slice();
+        const r: []const f32 = slice.items(.r);
+        const item = slice.get(0);
+        std.mem.doNotOptimizeAway(r[0] + item.w);
+    }
+};
+
+const case_safe_multi_array_list_len_with_soa = struct {
+
+    const Item = struct { w: f32, r: f32 };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.MultiArrayList(Item) = .empty;
+        defer list.deinit(alloc);
+        list.append(alloc, .{ .w = 10.0, .r = 1.0 }) catch return;
+
+        const slice = list.slice();
+        const rs = slice.items(.r);
+        const n = list.len;
+        std.mem.doNotOptimizeAway(rs[0] + @as(f32, @floatFromInt(n)));
+    }
+};
+
+const case_safe_multi_array_list_soa = struct {
+
+    const Item = struct {
+        w: f32,
+        r: f32,
+    };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.MultiArrayList(Item) = .empty;
+        defer list.deinit(alloc);
+        list.append(alloc, .{ .w = 10.0, .r = 0.0 }) catch return;
+        list.append(alloc, .{ .w = 20.0, .r = 0.0 }) catch return;
+
+        const slice = list.slice();
+        const ws = slice.items(.w);
+        const rs = slice.items(.r);
+        for (ws, rs) |w, *r| {
+            r.* = w * 2.0;
+        }
+        std.mem.doNotOptimizeAway(rs[0]);
+    }
+};
+
+const case_safe_multi_array_list_var_slice_deinit = struct {
+
+    const Item = struct { w: f32, r: f32 };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.MultiArrayList(Item) = .empty;
+        list.append(alloc, .{ .w = 10.0, .r = 0.0 }) catch return;
+        var slice = list.slice();
+        slice.deinit(alloc);
+    }
+};
+
+pub fn main() void {
+    case_safe_array_of_arraylist_dyn_then_const_deinit.zest_entry();
+    case_safe_arraylist_lifecycle.zest_entry();
+    case_safe_loop_arraylist.zest_entry();
+    case_safe_mal_clone_disjoint.zest_entry();
+    case_safe_mal_init_capacity_disjoint_soa.zest_entry();
+    case_safe_mal_readonly_subslice.zest_entry();
+    case_safe_mal_readonly_wrapped_opt.zest_entry();
+    case_safe_mal_scalar_copy_in_call.zest_entry();
+    case_safe_mal_slice_readonly_huey.zest_entry();
+    case_safe_mal_wrapper_two_fields.zest_entry();
+    case_safe_multi_array_list_direct_items_soa.zest_entry();
+    case_safe_multi_array_list_get_with_soa.zest_entry();
+    case_safe_multi_array_list_len_with_soa.zest_entry();
+    case_safe_multi_array_list_soa.zest_entry();
+    case_safe_multi_array_list_var_slice_deinit.zest_entry();
+}

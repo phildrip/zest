@@ -1,0 +1,243 @@
+// EXPECT-MULTI
+// CORE-ONLY
+// PASS: 0
+// DESC: Compacted 07_core_zest/core_neg_redteam_2 (13 cases)
+
+const std = @import("std");
+const case_core_rt14_cond_owner_ptr_dfree = struct {
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list1 = std.ArrayList(u8).initCapacity(alloc, 4) catch return;
+        var list2 = std.ArrayList(u8).initCapacity(alloc, 4) catch {
+            list1.deinit(alloc);
+            return;
+        };
+        var cond: bool = false;
+        std.mem.doNotOptimizeAway(&cond);
+        const p = if (cond) &list1 else &list2;
+        p.deinit(alloc); //~ ERROR: zest.core.double_free
+        list2.deinit(alloc);
+    }
+};
+
+const case_core_rt15_nested_owner_container = struct {
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(std.ArrayList(u32)) = .empty; //~ ERROR: zest.core.type_wall
+        defer list.deinit(alloc);
+        var inner: std.ArrayList(u32) = .empty;
+        inner.append(alloc, 1) catch {
+            inner.deinit(alloc);
+            return;
+        };
+        list.append(alloc, inner) catch return;
+    }
+};
+
+const case_core_rt16_to_owned_slice_assert = struct {
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list = std.ArrayList(u8).initCapacity(alloc, 4) catch return;
+        defer list.deinit(alloc);
+        list.appendSliceAssumeCapacity("abcd");
+        const s = list.toOwnedSliceAssert(); //~ ERROR: zest.core.raw_alloc
+        std.mem.doNotOptimizeAway(s[0]);
+    }
+};
+
+const case_core_rt17_composite_wrap_owner_leak = struct {
+
+    const Box = struct {
+        list: std.ArrayList(u8),
+    };
+
+    fn leakAggregate() void {
+        const alloc = std.heap.page_allocator;
+        const list = std.ArrayList(u8).initCapacity(alloc, 4) catch return;
+        _ = Box{ .list = list }; //~ ERROR: zest.core.leak
+    }
+
+    fn leakOptional() void {
+        const alloc = std.heap.page_allocator;
+        _ = @as(?std.zest.OwnedSlice(u8), std.zest.OwnedSlice(u8).init(alloc, 4) catch return);
+    }
+
+    pub fn zest_entry() void {
+        leakAggregate();
+        leakOptional();
+    }
+};
+
+const case_core_rt18_loop_overwrite_owner_leak = struct {
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(u8) = .empty;
+        var i: usize = 0;
+        while (i < 3) : (i += 1) { //~ ERROR: zest.core.leak
+            list = std.ArrayList(u8).initCapacity(alloc, 16) catch break;
+        }
+        list.deinit(alloc);
+    }
+};
+
+const case_core_rt19_arena_uaf = struct {
+
+    pub fn zest_entry() void {
+        const gpa = std.heap.page_allocator;
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        const aa = arena.allocator();
+        var os = std.zest.OwnedSlice(u8).init(aa, 4) catch {
+            arena.deinit();
+            return;
+        };
+        os.slice()[0] = 42;
+        arena.deinit(); //~ ERROR: zest.core.alias_conflict
+        std.mem.doNotOptimizeAway(os.constSlice()[0]);
+        os.deinit(aa);
+    }
+};
+
+const case_core_rt20_spoofed_stacktrace_name = struct {
+
+    const StackTrace = struct {
+        slice: []const u8,
+    };
+
+    pub fn zest_entry() void {
+        var a = [_]u8{ 1, 2 };
+        var b = [_]u8{ 3, 4 };
+        var st: StackTrace = .{ .slice = &a };
+        st = .{ .slice = &b }; //~ ERROR: zest.core.reassigned_ref
+        std.mem.doNotOptimizeAway(st.slice[0]);
+    }
+};
+
+const case_core_rt21_cond_branch_alias = struct {
+
+    fn idConst(p: *const u32) *const u32 {
+        return p;
+    }
+
+    pub fn zest_entry() void {
+        var x: u32 = 1;
+        var y: u32 = 2;
+        var cond: bool = false;
+        std.mem.doNotOptimizeAway(&cond);
+        const opt: ?*const u32 = if (cond) &x else &y;
+        const r = idConst(opt.?);
+        y = 99; //~ ERROR: zest.core.alias_conflict
+        std.mem.doNotOptimizeAway(r.*);
+    }
+};
+
+const case_core_rt22_twophase_nested_store_uaf = struct {
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(?u32) = .empty;
+        defer list.deinit(alloc);
+        list.append(alloc, 1) catch return;
+        list.items[0].? = blk: {
+            list.clearAndFree(alloc); //~ ERROR: zest.core.alias_conflict
+            break :blk 42;
+        };
+    }
+};
+
+const case_core_rt23_deep_place_truncation_alias = struct {
+
+    const L17 = struct { x: u32 };
+    const L16 = struct { f: L17 };
+    const L15 = struct { f: L16 };
+    const L14 = struct { f: L15 };
+    const L13 = struct { f: L14 };
+    const L12 = struct { f: L13 };
+    const L11 = struct { f: L12 };
+    const L10 = struct { f: L11 };
+    const L9 = struct { f: L10 };
+    const L8 = struct { f: L9 };
+    const L7 = struct { f: L8 };
+    const L6 = struct { f: L7 };
+    const L5 = struct { f: L6 };
+    const L4 = struct { f: L5 };
+    const L3 = struct { f: L4 };
+    const L2 = struct { f: L3 };
+    const L1 = struct { f: L2 };
+    const L0 = struct { f: L1 };
+
+    pub fn zest_entry() void {
+        var root: L0 = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .x = 1 } } } } } } } } } } } } } } } } } };
+        const p = &root.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.x;
+        root.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.x = 99; //~ ERROR: zest.core.alias_conflict
+        std.mem.doNotOptimizeAway(p.*);
+    }
+};
+
+const case_core_rt24_semicolon_string_borrow_bypass = struct {
+
+    fn consume(tag: []const u8, val: u32) void {
+        std.mem.doNotOptimizeAway(tag);
+        std.mem.doNotOptimizeAway(val);
+    }
+
+    pub fn zest_entry() void {
+        var x: u32 = 1;
+        const p = &x;
+        x = 2; //~ ERROR: zest.core.alias_conflict
+        consume(";", p.*);
+    }
+};
+
+const case_core_rt25_reassigned_view_field = struct {
+
+    const View = struct {
+        a: []const u8,
+        b: []const u8,
+    };
+
+    pub fn zest_entry() void {
+        var x = [_]u8{ 1, 2 };
+        var y = [_]u8{ 3, 4 };
+        var v: View = undefined;
+        v.a = &x;
+        v.b = &x;
+        v.a = &y; //~ ERROR: zest.core.reassigned_ref
+        std.mem.doNotOptimizeAway(v.a[0] + v.b[0]);
+    }
+};
+
+const case_core_rt26_user_deinit_uninit = struct {
+
+    const Box = struct {
+        x: u32,
+        pub fn deinit(self: *Box) void {
+            self.* = undefined; //~ ERROR: zest.uninit.read
+        }
+    };
+
+    pub fn zest_entry() void {
+        var b: Box = .{ .x = 42 };
+        b.deinit();
+        std.mem.doNotOptimizeAway(b.x);
+    }
+};
+
+pub fn main() void {
+    case_core_rt14_cond_owner_ptr_dfree.zest_entry();
+    case_core_rt15_nested_owner_container.zest_entry();
+    case_core_rt16_to_owned_slice_assert.zest_entry();
+    case_core_rt17_composite_wrap_owner_leak.zest_entry();
+    case_core_rt18_loop_overwrite_owner_leak.zest_entry();
+    case_core_rt19_arena_uaf.zest_entry();
+    case_core_rt20_spoofed_stacktrace_name.zest_entry();
+    case_core_rt21_cond_branch_alias.zest_entry();
+    case_core_rt22_twophase_nested_store_uaf.zest_entry();
+    case_core_rt23_deep_place_truncation_alias.zest_entry();
+    case_core_rt24_semicolon_string_borrow_bypass.zest_entry();
+    case_core_rt25_reassigned_view_field.zest_entry();
+    case_core_rt26_user_deinit_uninit.zest_entry();
+}

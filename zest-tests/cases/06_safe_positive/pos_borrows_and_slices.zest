@@ -1,0 +1,475 @@
+// EXPECT-OK
+// CHECKS: 18
+// PASS: 0
+// DESC: Compacted 06_safe_positive/pos_borrows_and_slices (18 cases)
+
+const std = @import("std");
+const case_safe_cond_struct_partial_undef_field_slice_len = struct {
+
+    const S = struct {
+        slice: []const u8,
+        scratch: u32,
+    };
+
+    fn readLen(cond: bool) usize {
+        const s: S = if (cond)
+            .{ .slice = "hello", .scratch = undefined }
+        else
+            .{ .slice = "world", .scratch = 42 };
+        return s.slice.len;
+    }
+
+    pub fn zest_entry() void {
+        var cond: bool = true;
+        std.mem.doNotOptimizeAway(&cond);
+        std.mem.doNotOptimizeAway(readLen(cond));
+    }
+};
+
+const case_safe_const_ptr_to_mut_slice_writes = struct {
+
+    fn ok(s: []u32) void {
+        const p: *const []u32 = &s;
+        p.*[0] = 99;
+        p.*[1] = 100;
+    }
+
+    pub fn zest_entry() void {
+        var buf = [_]u32{ 1, 2, 3, 4 };
+        ok(&buf);
+        std.mem.doNotOptimizeAway(buf);
+    }
+};
+
+const case_safe_copy_forwards_derived_struct_slice = struct {
+
+    const S = struct {
+        a: []u32,
+    };
+
+    const Inner = struct {
+        buf: []u32,
+    };
+
+    const Outer = struct {
+        inner: Inner,
+    };
+
+    pub fn zest_entry() void {
+        var q = [_]u32{ 1, 2, 3, 4, 5 };
+        var s = S{ .a = q[0..4] };
+        std.mem.copyForwards(u32, s.a[0..3], q[1..4]);
+
+        var buf = [_]u32{ 10, 20, 30, 40, 50 };
+        var o = Outer{ .inner = .{ .buf = buf[0..5] } };
+        std.mem.copyForwards(u32, o.inner.buf[0..3], o.inner.buf[1..4]);
+        std.mem.doNotOptimizeAway(q[0]);
+        std.mem.doNotOptimizeAway(buf[0]);
+    }
+};
+
+const case_safe_deep_10_level_disjoint = struct {
+
+    const L10 = struct { a: u32, b: u32 };
+    const L9 = struct { arr: [2]L10 };
+    const L8 = struct { f: L9 };
+    const L7 = struct { f: L8 };
+    const L6 = struct { f: L7 };
+    const L5 = struct { f: L6 };
+    const L4 = struct { f: L5 };
+    const L3 = struct { f: L4 };
+    const L2 = struct { f: L3 };
+    const L1 = struct { f: L2 };
+
+    fn swapPair(x: *u32, y: *u32) void {
+        const tmp = x.*;
+        x.* = y.*;
+        y.* = tmp;
+    }
+
+    pub fn zest_entry() void {
+        var root: L1 = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{
+            .arr = .{ .{ .a = 1, .b = 2 }, .{ .a = 3, .b = 4 } },
+        } } } } } } } } };
+        swapPair(&root.f.f.f.f.f.f.f.f.arr[0].a, &root.f.f.f.f.f.f.f.f.arr[0].b);
+        swapPair(&root.f.f.f.f.f.f.f.f.arr[0].a, &root.f.f.f.f.f.f.f.f.arr[1].a);
+        std.mem.doNotOptimizeAway(root.f.f.f.f.f.f.f.f.arr[0].a);
+    }
+};
+
+const case_safe_deep_8_field_load = struct {
+
+    const L8 = struct { s: []u8 };
+    const L7 = struct { f: L8 };
+    const L6 = struct { f: L7 };
+    const L5 = struct { f: L6 };
+    const L4 = struct { f: L5 };
+    const L3 = struct { f: L4 };
+    const L2 = struct { f: L3 };
+    const L1 = struct { f: L2 };
+
+    pub fn zest_entry() void {
+        var buf = [_]u8{ 1, 2, 3, 4 };
+        var x: L1 = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .s = &buf } } } } } } } };
+        std.mem.doNotOptimizeAway(&x);
+        const y = x;
+        std.mem.doNotOptimizeAway(y.f.f.f.f.f.f.f.s[0]);
+    }
+};
+
+const case_safe_disjoint_fields = struct {
+
+    const Pair = struct { a: u32, b: u32 };
+
+    fn swap(x: *u32, y: *u32) void {
+        const tmp = x.*;
+        x.* = y.*;
+        y.* = tmp;
+    }
+
+    pub fn zest_entry() void {
+        var p = Pair{ .a = 1, .b = 2 };
+        swap(&p.a, &p.b);
+        std.mem.doNotOptimizeAway(p);
+    }
+};
+
+const case_safe_disjoint_slices = struct {
+
+    fn copyDisjoint(dst: []u8, src: []const u8) void {
+        @memcpy(dst, src);
+    }
+
+    pub fn zest_entry() void {
+        var buf = [_]u8{ 1, 2, 3, 4, 0, 0, 0, 0 };
+        copyDisjoint(buf[4..8], buf[0..4]);
+        std.mem.doNotOptimizeAway(buf);
+    }
+};
+
+const case_safe_for_mut_ptr_const_reborrow = struct {
+
+    const Quad = struct {
+        alpha: f32,
+        border: f32,
+    };
+
+    fn isForeground(q: *const Quad) bool {
+        return q.alpha > 0.5 and q.border == 0.0;
+    }
+
+    pub fn zest_entry() void {
+        var quads = [_]Quad{
+            .{ .alpha = 1.0, .border = 0.0 },
+            .{ .alpha = 0.2, .border = 1.0 },
+        };
+        for (&quads) |*q| {
+            q.alpha = 1.0;
+            if (q.border > 0.0) {
+                q.border = 0.5;
+                continue;
+            }
+            if (isForeground(q)) {
+                q.border = 2.0;
+            }
+        }
+        std.mem.doNotOptimizeAway(quads[0].border);
+    }
+};
+
+const case_safe_param_spill_sequential_calls = struct {
+
+    const Quad = struct { x: f32, y: f32 };
+
+    fn validateEmitArgs(w: f32, out_quads: []Quad) bool {
+        return w > 0.0 and out_quads.len > 0;
+    }
+
+    fn pushQuad(out_quads: []Quad, count: *usize, q: Quad) void {
+        if (count.* >= out_quads.len) return;
+        out_quads[count.*] = q;
+        count.* += 1;
+    }
+
+    fn emitQuads(w: f32, out_quads: []Quad) usize {
+        if (!validateEmitArgs(w, out_quads)) return 0;
+        var count: usize = 0;
+        for (0..4) |i| {
+            if (count >= out_quads.len) break;
+            pushQuad(out_quads, &count, .{ .x = @floatFromInt(i), .y = w });
+        }
+        return count;
+    }
+
+    const Arena = struct { count: usize = 0 };
+
+    const Router = struct {
+        valid: bool = false,
+
+        fn validateHandles(self: *Router, arena: *const Arena) void {
+            self.valid = arena.count > 0;
+        }
+
+        fn dispatch(self: *Router, arena: *Arena, flag: bool) void {
+            self.validateHandles(arena);
+            if (flag) {
+                arena.count += 1;
+            }
+        }
+    };
+
+    pub fn zest_entry() void {
+        var quads: [8]Quad = @splat(.{ .x = 0, .y = 0 });
+        const n = emitQuads(10.0, &quads);
+        std.mem.doNotOptimizeAway(n);
+        var arena = Arena{ .count = 1 };
+        var router = Router{};
+        router.dispatch(&arena, true);
+        std.mem.doNotOptimizeAway(&arena);
+        std.mem.doNotOptimizeAway(&router);
+    }
+};
+
+const case_safe_sequential_borrows = struct {
+
+    pub fn zest_entry() void {
+        var x: u32 = 10;
+        {
+            const p1: *u32 = &x;
+            p1.* += 5;
+        }
+        const p2: *u32 = &x;
+        p2.* += 7;
+        std.mem.doNotOptimizeAway(x);
+    }
+};
+
+const case_safe_shared_self_slice_method = struct {
+
+    const Pool = struct {
+        springs: [4]u32 = .{ 10, 20, 30, 40 },
+        count: usize = 4,
+
+        fn findLruIndex(self: *const Pool, comptime T: type, entries: []const T) usize {
+            var best: usize = 0;
+            for (entries, 0..) |e, i| {
+                if (e < entries[best] and i < self.count) best = i;
+            }
+            return best;
+        }
+
+        fn allocSlot(self: *Pool, active_len: usize) usize {
+            const slot = if (self.count < 4) blk: {
+                const idx = self.count;
+                self.count += 1;
+                break :blk idx;
+            } else self.findLruIndex(u32, self.springs[0..active_len]);
+            self.springs[slot] = 99;
+            return slot;
+        }
+
+        fn allocStaticSlot(self: *Pool) usize {
+            const slot = if (self.count < 4) blk: {
+                const idx = self.count;
+                self.count += 1;
+                break :blk idx;
+            } else self.findLruIndex(u32, self.springs[0..4]);
+            self.springs[slot] = 77;
+            return slot;
+        }
+    };
+
+    pub fn zest_entry() void {
+        var p: Pool = .{};
+        _ = p.allocSlot(4);
+        _ = p.allocStaticSlot();
+        std.mem.doNotOptimizeAway(&p);
+    }
+};
+
+const case_safe_slice_field_len_and_index = struct {
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var fwd: std.ArrayList(usize) = .empty;
+        defer fwd.deinit(alloc);
+        var rev: std.ArrayList(usize) = .empty;
+        defer rev.deinit(alloc);
+
+        fwd.appendSlice(alloc, &.{ 0, 2, 5 }) catch return;
+        rev.appendSlice(alloc, &.{ 5, 2, 0 }) catch return;
+
+        for (fwd.items, 0..) |b, idx| {
+            if (b != rev.items[rev.items.len - 1 - idx]) @panic("mismatch");
+        }
+    }
+};
+
+const case_safe_slice_field_len_index_assign = struct {
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(usize) = .empty;
+        defer list.deinit(alloc);
+        list.appendSlice(alloc, &.{ 1, 2, 3 }) catch return;
+
+        list.items[list.items.len - 1] = 42;
+        std.mem.doNotOptimizeAway(list.items[2]);
+    }
+};
+
+const case_safe_slice_iteration = struct {
+
+    fn sumSlice(s: []const u32) u32 {
+        var total: u32 = 0;
+        for (s) |v| total +%= v;
+        return total;
+    }
+
+    pub fn zest_entry() void {
+        var buf = [_]u32{ 1, 2, 3, 4, 5 };
+        buf[2] = 10;
+        std.mem.doNotOptimizeAway(sumSlice(buf[1..4]));
+    }
+};
+
+const case_safe_std_mem_copy_forwards_overlap = struct {
+
+    pub fn zest_entry() void {
+        var queue = [_]u32{ 10, 20, 30, 40, 50 };
+        var len: usize = queue.len;
+        std.mem.copyForwards(u32, queue[0 .. len - 1], queue[1..len]);
+        len -= 1;
+        std.mem.copyBackwards(u32, queue[1 .. len + 1], queue[0..len]);
+        std.mem.doNotOptimizeAway(queue[1]);
+    }
+};
+
+const case_safe_two_phase_assign = struct {
+
+    const Spring = struct {
+        target: f32,
+        value: f32 = 0.0,
+
+        fn sanitize(v: f32) f32 {
+            return if (std.math.isFinite(v)) v else 0.0;
+        }
+
+        fn snap(self: *Spring, v: f32) void {
+            self.value = v;
+        }
+
+        fn step(self: *Spring) void {
+            self.target = sanitize(self.target);
+            self.snap(self.target);
+        }
+    };
+
+    const Entry = struct { spring: Spring };
+
+    fn sumParents(tree: []f64, size: usize) void {
+        var p: usize = size - 1;
+        while (p >= 1) : (p -= 1) {
+            tree[p] = tree[2 * p] + tree[2 * p + 1];
+        }
+    }
+
+    pub fn zest_entry() void {
+        var entries = [_]Entry{.{ .spring = .{ .target = 1.0 } }};
+        entries[0].spring.step();
+        for (&entries) |*entry| {
+            entry.spring.snap(entry.spring.target);
+        }
+        var tree: [8]f64 = .{ 0, 0, 0, 0, 1, 2, 3, 4 };
+        sumParents(&tree, 4);
+        std.mem.doNotOptimizeAway(entries);
+        std.mem.doNotOptimizeAway(tree);
+    }
+};
+
+const case_safe_two_phase_disjoint_mut_arg = struct {
+
+    const S = struct {
+        x: i32 = 1,
+
+        fn takeMut(self: *S, p: *i32, v: i32) void {
+            self.x += v;
+            p.* += 1;
+        }
+    };
+
+    const Outer = struct { s: S = .{} };
+
+    pub fn zest_entry() void {
+        var other: i32 = 10;
+        var o = Outer{};
+        o.s.takeMut(&other, o.s.x);
+        std.mem.doNotOptimizeAway(&o);
+        std.mem.doNotOptimizeAway(&other);
+    }
+};
+
+const case_safe_two_phase_indexed_and_compound = struct {
+
+    const S = struct {
+        arr: [8]u32 = .{ 1, 2, 3, 4, 5, 6, 7, 8 },
+        vel_x: f32 = 1.0,
+
+        fn shift(self: *S, i: usize) void {
+            self.arr[i] = self.arr[i + 1];
+        }
+
+        fn seg(self: *S, p: usize) void {
+            self.arr[p] = self.arr[2 * p] + self.arr[2 * p + 1];
+        }
+
+        fn drag(self: *S, inst_vx: f32, blend: f32) void {
+            self.vel_x += (inst_vx - self.vel_x) * blend;
+        }
+    };
+
+    const Q = struct { params: [4]f32 };
+
+    fn sanitize(x: f32) f32 {
+        return if (std.math.isFinite(x)) x else 0.0;
+    }
+
+    fn fixQ(q: *Q, flag: bool) void {
+        q.params[0] = if (flag) sanitize(q.params[0]) else sanitize(q.params[0]) + 1.0;
+        var local_q = Q{ .params = q.params };
+        local_q.params[0] = if (flag) sanitize(local_q.params[0]) else sanitize(local_q.params[0]);
+        q.params = local_q.params;
+    }
+
+    pub fn zest_entry() void {
+        var s: S = .{};
+        s.shift(0);
+        s.seg(1);
+        s.drag(2.0, 0.5);
+        var q = Q{ .params = .{ 1, 2, 3, 4 } };
+        fixQ(&q, true);
+        std.mem.doNotOptimizeAway(&s);
+        std.mem.doNotOptimizeAway(&q);
+    }
+};
+
+pub fn main() void {
+    case_safe_cond_struct_partial_undef_field_slice_len.zest_entry();
+    case_safe_const_ptr_to_mut_slice_writes.zest_entry();
+    case_safe_copy_forwards_derived_struct_slice.zest_entry();
+    case_safe_deep_10_level_disjoint.zest_entry();
+    case_safe_deep_8_field_load.zest_entry();
+    case_safe_disjoint_fields.zest_entry();
+    case_safe_disjoint_slices.zest_entry();
+    case_safe_for_mut_ptr_const_reborrow.zest_entry();
+    case_safe_param_spill_sequential_calls.zest_entry();
+    case_safe_sequential_borrows.zest_entry();
+    case_safe_shared_self_slice_method.zest_entry();
+    case_safe_slice_field_len_and_index.zest_entry();
+    case_safe_slice_field_len_index_assign.zest_entry();
+    case_safe_slice_iteration.zest_entry();
+    case_safe_std_mem_copy_forwards_overlap.zest_entry();
+    case_safe_two_phase_assign.zest_entry();
+    case_safe_two_phase_disjoint_mut_arg.zest_entry();
+    case_safe_two_phase_indexed_and_compound.zest_entry();
+}

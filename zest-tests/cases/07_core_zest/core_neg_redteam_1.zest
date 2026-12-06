@@ -1,0 +1,306 @@
+// EXPECT-MULTI
+// CORE-ONLY
+// PASS: 0
+// DESC: Compacted 07_core_zest/core_neg_redteam_1 (13 cases)
+
+const std = @import("std");
+const case_core_rt01_raw_heap_and_agg_wall = struct {
+
+    pub fn zest_entry() void {
+        var buf: [64]u8 = @splat(0);
+        var fba = std.heap.FixedBufferAllocator.init(&buf);
+        const a = fba.allocator();
+        const raw_ok = std.heap.FixedBufferAllocator.alloc(a.ptr, 8, .@"1", 0) != null; //~ ERROR: zest.core.type_wall
+        const map_ok = std.heap.PageAllocator.map(16, .@"1") != null;
+        std.mem.doNotOptimizeAway(raw_ok);
+        std.mem.doNotOptimizeAway(map_ok);
+    }
+};
+
+const case_core_rt02_dangling_allocator = struct {
+
+    fn makeDanglingAlloc() std.mem.Allocator {
+        var buf: [64]u8 = @splat(0);
+        var fba = std.heap.FixedBufferAllocator.init(&buf);
+        return fba.allocator(); //~ ERROR: zest.core.dangling_return
+    }
+
+    pub fn zest_entry() void {
+        const a = makeDanglingAlloc();
+        var os = std.zest.OwnedSlice(u8).init(a, 4) catch return;
+        os.deinit(a);
+    }
+};
+
+const case_core_rt03_multi_field_view_escape = struct {
+
+    const View = struct {
+        a: []const u8,
+        b: []const u8,
+    };
+
+    fn getB(v: View) []const u8 {
+        return v.b;
+    }
+
+    fn bad(p0: []const u8) []const u8 {
+        var local = [_]u8{ 1, 2, 3 };
+        return getB(.{ .a = p0, .b = &local }); //~ ERROR: zest.core.dangling_return
+    }
+
+    pub fn zest_entry() void {
+        var x = [_]u8{ 4, 5, 6 };
+        const s = bad(&x);
+        std.mem.doNotOptimizeAway(s[0]);
+    }
+};
+
+const case_core_rt04_swap_outslice_escape = struct {
+
+    fn escapeViaSwap(out: *std.zest.OutSlice(u8)) void {
+        var local = [_]u8{ 1, 2, 3, 4 };
+        var tmp = std.zest.OutSlice(u8).init(&local);
+        std.mem.swap(std.zest.OutSlice(u8), out, &tmp); //~ ERROR: zest.uninit.read
+    }
+
+    pub fn zest_entry() void {
+        var backing = [_]u8{ 0, 0, 0, 0 };
+        var out = std.zest.OutSlice(u8).init(&backing);
+        escapeViaSwap(&out);
+        std.mem.doNotOptimizeAway(out.written());
+    }
+};
+
+const case_core_rt05_scope_spawn_uaf_and_escape = struct {
+
+    fn readWorker(p: *const u32) void {
+        std.mem.doNotOptimizeAway(p.*);
+    }
+
+    fn uafBeforeWaitAll() void {
+        var x: u32 = 1;
+        var sc = std.zest.Scope.init();
+        defer sc.deinit();
+        const px: *const u32 = &x;
+        sc.spawn(readWorker, .{px}) catch return;
+        x = 2; //~ ERROR: zest.core.alias_conflict
+    }
+
+    fn escapeScope() std.zest.Scope {
+        var x: u32 = 1;
+        var sc = std.zest.Scope.init();
+        const px: *const u32 = &x;
+        sc.spawn(readWorker, .{px}) catch return sc;
+        return sc;
+    }
+
+    pub fn zest_entry() void {
+        uafBeforeWaitAll();
+        var sc = escapeScope();
+        sc.deinit();
+    }
+};
+
+const case_core_rt06_agg_global_mut = struct {
+
+    var g_a: u32 = 1;
+    var g_b: u32 = 2;
+
+    pub fn zest_entry() void {
+        var idx: usize = 0;
+        std.mem.doNotOptimizeAway(&idx);
+        const ptrs = [2]*u32{ &g_a, &g_b };
+        ptrs[idx].* = 42; //~ ERROR: zest.core.global_mut
+        std.mem.doNotOptimizeAway(ptrs[idx].*);
+    }
+};
+
+const case_core_rt07_mutex_global_overwrite_and_owner = struct {
+
+    var g_mu = std.zest.Mutex(u32).init(0);
+    var g_atom = std.atomic.Value(u32).init(0);
+
+    fn overwriteGlobals() void {
+        g_mu = std.zest.Mutex(u32).init(1); //~ ERROR: zest.core.global_mut
+        g_atom = std.atomic.Value(u32).init(1);
+    }
+
+    fn copyMutex() void {
+        var mu = std.zest.Mutex(u32).init(5);
+        var copy = mu;
+        const f = struct {
+            fn inc(v: *u32) void {
+                v.* += 1;
+            }
+        }.inc;
+        copy.withLock(f, {});
+        mu.withLock(f, {});
+    }
+
+    fn mutexOwner() void {
+        var mu = std.zest.Mutex(std.mem.Allocator).init(std.heap.page_allocator);
+        const f = struct {
+            fn touch(a: *std.mem.Allocator) void {
+                var os = std.zest.OwnedSlice(u8).init(a.*, 4) catch return;
+                os.deinit(a.*);
+            }
+        }.touch;
+        mu.withLock(f, {});
+    }
+
+    pub fn zest_entry() void {
+        overwriteGlobals();
+        copyMutex();
+        mutexOwner();
+    }
+};
+
+const case_core_rt08_const_view_interior_mut = struct {
+
+    const Pair = struct { a: u32, b: u32 };
+
+    fn mutateConstOut(out: *const std.zest.OutSlice(u8)) void {
+        out.buf[0] = 99; //~ ERROR: zest.core.const_interior_mut
+    }
+
+    fn mutateConstMalSlice(s: *const std.MultiArrayList(Pair).Slice) void {
+        s.items(.a)[0] = 99;
+    }
+
+    pub fn zest_entry() void {
+        var backing = [_]u8{ 1, 2, 3, 4 };
+        const out = std.zest.OutSlice(u8).init(&backing);
+        mutateConstOut(&out);
+
+        const alloc = std.heap.page_allocator;
+        var list: std.MultiArrayList(Pair) = .empty;
+        defer list.deinit(alloc);
+        list.append(alloc, .{ .a = 1, .b = 2 }) catch return;
+        const s = list.slice();
+        mutateConstMalSlice(&s);
+    }
+};
+
+const case_core_rt09_loop_switch_owner = struct {
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list = std.ArrayList(u8).initCapacity(alloc, 4) catch return;
+        var state: u8 = 0;
+        std.mem.doNotOptimizeAway(&state);
+        sw: switch (state) {
+            0 => {
+                list.deinit(alloc);
+                state = 1;
+                continue :sw state; //~ ERROR: zest.core.loop_move
+            },
+            1 => list.deinit(alloc),
+            else => list.deinit(alloc),
+        }
+    }
+};
+
+const case_core_rt10_loop_switch_borrow = struct {
+
+    pub fn zest_entry() void {
+        var x: u32 = 1;
+        const p: *u32 = &x;
+        var state: u8 = 0;
+        std.mem.doNotOptimizeAway(&state);
+        sw: switch (state) {
+            0 => {
+                p.* += 1; //~ ERROR: zest.core.alias_conflict
+                x = 2;
+                state = 1;
+                continue :sw state;
+            },
+            else => {},
+        }
+        std.mem.doNotOptimizeAway(x);
+    }
+};
+
+const case_core_rt11_param_deinit_double_free = struct {
+
+    fn badDestroy(l: *std.ArrayList(u8), alloc: std.mem.Allocator) void {
+        l.deinit(alloc); //~ ERROR: zest.core.double_free
+    }
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(u8) = .empty;
+        list.append(alloc, 1) catch return;
+        badDestroy(&list, alloc);
+        list.deinit(alloc);
+    }
+};
+
+const case_core_rt12_std_container_converters = struct {
+
+    const Pair = struct { a: u32, b: u32 };
+
+    fn badArrayListConverters() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(u32) = .empty;
+        defer list.deinit(alloc);
+        list.append(alloc, 1) catch return;
+        var managed = list.toManaged(alloc); //~ ERROR: zest.core.unsupported_op
+        defer managed.deinit();
+        var unmanaged = managed.moveToUnmanaged();
+        unmanaged.deinit(alloc);
+    }
+
+    fn badMalConverter() void {
+        const alloc = std.heap.page_allocator;
+        var mal: std.MultiArrayList(Pair) = .empty;
+        mal.append(alloc, .{ .a = 1, .b = 2 }) catch return;
+        const s = mal.slice();
+        var mal2 = s.toMultiArrayList();
+        mal2.deinit(alloc);
+        mal.deinit(alloc);
+    }
+
+    pub fn zest_entry() void {
+        badArrayListConverters();
+        badMalConverter();
+    }
+};
+
+const case_core_rt13_cond_refine_sibling_field = struct {
+
+    const Pair = struct {
+        a: std.ArrayList(u8),
+        b: ?std.ArrayList(u8),
+    };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var p: Pair = .{
+            .a = .empty,
+            .b = std.ArrayList(u8).initCapacity(alloc, 4) catch null,
+        };
+        p.a.append(alloc, 1) catch {
+            if (p.b) |*b| b.deinit(alloc);
+            return;
+        };
+        if (p.b) |_| {} else return; //~ ERROR: zest.core.leak
+        p.a.deinit(alloc);
+        p.b.?.deinit(alloc);
+    }
+};
+
+pub fn main() void {
+    case_core_rt01_raw_heap_and_agg_wall.zest_entry();
+    case_core_rt02_dangling_allocator.zest_entry();
+    case_core_rt03_multi_field_view_escape.zest_entry();
+    case_core_rt04_swap_outslice_escape.zest_entry();
+    case_core_rt05_scope_spawn_uaf_and_escape.zest_entry();
+    case_core_rt06_agg_global_mut.zest_entry();
+    case_core_rt07_mutex_global_overwrite_and_owner.zest_entry();
+    case_core_rt08_const_view_interior_mut.zest_entry();
+    case_core_rt09_loop_switch_owner.zest_entry();
+    case_core_rt10_loop_switch_borrow.zest_entry();
+    case_core_rt11_param_deinit_double_free.zest_entry();
+    case_core_rt12_std_container_converters.zest_entry();
+    case_core_rt13_cond_refine_sibling_field.zest_entry();
+}

@@ -1,0 +1,459 @@
+// EXPECT-MULTI
+// PASS: 1
+// DESC: Compacted 01_raw_unsafe/uninit_multi_array_list (25 cases)
+
+const std = @import("std");
+const case_mal_ensure_zero_cap_uninit = struct {
+
+    const S = struct { a: u32, b: u8 };
+
+    pub fn zest_entry() void {
+        var mal = std.MultiArrayList(S){};
+        mal.ensureTotalCapacity(std.heap.page_allocator, 0) catch return;
+        std.mem.doNotOptimizeAway(mal.bytes); //~ ERROR: zest.uninit.read
+    }
+};
+
+const case_mal_shrink_zero_uninit = struct {
+
+    const S = struct { a: u32, b: u8 };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var mal = std.MultiArrayList(S){};
+        mal.append(alloc, .{ .a = 1, .b = 2 }) catch return;
+        mal.shrinkAndFree(alloc, 0);
+        std.mem.doNotOptimizeAway(mal.bytes); //~ ERROR: zest.uninit.read
+    }
+};
+
+const case_multi_array_list_array_and_ptr_uninit = struct {
+
+    const Item = struct { w: f32, r: f32 };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var good: std.MultiArrayList(Item) = .empty;
+        good.append(alloc, .{ .w = 1.0, .r = 2.0 }) catch return;
+        defer good.deinit(alloc);
+        var arr = [2]std.MultiArrayList(Item){ good, .empty };
+        std.mem.doNotOptimizeAway(&arr);
+        const bad = arr[1].bytes; //~ ERROR: zest.uninit.read
+        std.mem.doNotOptimizeAway(bad);
+    }
+};
+
+const case_multi_array_list_array_overwrite_and_memcpy_uninit = struct {
+
+    const Item = struct { w: f32, r: f32 };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var good: std.MultiArrayList(Item) = .empty;
+        good.append(alloc, .{ .w = 1.0, .r = 2.0 }) catch return;
+        defer good.deinit(alloc);
+        var arr = [2]std.MultiArrayList(Item){ good, good };
+        arr[1] = .empty;
+        const bad = arr[1].bytes; //~ ERROR: zest.uninit.read
+        std.mem.doNotOptimizeAway(bad);
+    }
+};
+
+const case_multi_array_list_branch_agg_ptr_uninit = struct {
+    const Item = struct { w: f32, r: f32 };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var good1: std.MultiArrayList(Item) = .empty;
+        good1.append(alloc, .{ .w = 1.0, .r = 2.0 }) catch return;
+        defer good1.deinit(alloc);
+        var good2: std.MultiArrayList(Item) = .empty;
+        good2.append(alloc, .{ .w = 3.0, .r = 4.0 }) catch return;
+        defer good2.deinit(alloc);
+        var empty: std.MultiArrayList(Item) = .empty;
+        var cond: bool = true;
+        std.mem.doNotOptimizeAway(&cond);
+        var s = .{&good1.bytes};
+        if (cond) {
+            s[0] = &empty.bytes;
+        } else {
+            s[0] = &good2.bytes;
+        }
+        const bad = s[0].*; //~ ERROR: zest.uninit.read
+        std.mem.doNotOptimizeAway(bad);
+    }
+};
+
+const case_multi_array_list_copy_bytes_block_uninit = struct {
+
+    const Item = struct { w: f32, r: f32 };
+
+    inline fn useCopy(copy: std.MultiArrayList(Item), cond: bool, good: std.MultiArrayList(Item)) void {
+        const bad = if (cond) copy.bytes else good.bytes; //~ ERROR: zest.uninit.read
+        std.mem.doNotOptimizeAway(bad);
+    }
+
+    pub fn zest_entry() void {
+        var cond: bool = true;
+        std.mem.doNotOptimizeAway(&cond);
+        var list: std.MultiArrayList(Item) = .empty;
+        std.mem.doNotOptimizeAway(&list);
+        useCopy(list, cond, list);
+    }
+};
+
+const case_multi_array_list_copy_bytes_uninit = struct {
+
+    const Item = struct { w: f32, r: f32 };
+
+    pub fn zest_entry() void {
+        var list: std.MultiArrayList(Item) = .empty;
+        std.mem.doNotOptimizeAway(&list);
+        const copy = list;
+        const bad = copy.bytes; //~ ERROR: zest.uninit.read
+        std.mem.doNotOptimizeAway(bad);
+    }
+};
+
+const case_multi_array_list_deep_nested_9_uninit = struct {
+    const Item = struct { w: f32, r: f32 };
+    const L8 = struct { list: std.MultiArrayList(Item) };
+    const L7 = struct { f: L8 };
+    const L6 = struct { f: L7 };
+    const L5 = struct { f: L6 };
+    const L4 = struct { f: L5 };
+    const L3 = struct { f: L4 };
+    const L2 = struct { f: L3 };
+    const L1 = struct { f: L2 };
+    const L0 = struct { f: L1 };
+
+    pub fn zest_entry() void {
+        var h: L0 = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .list = .empty } } } } } } } } };
+        std.mem.doNotOptimizeAway(&h);
+        const bad = h.f.f.f.f.f.f.f.f.list.bytes; //~ ERROR: zest.uninit.read
+        std.mem.doNotOptimizeAway(bad);
+    }
+};
+
+const case_multi_array_list_dyn_2d_array_uninit = struct {
+    const Item = struct { w: f32, r: f32 };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var good: std.MultiArrayList(Item) = .empty;
+        good.append(alloc, .{ .w = 1.0, .r = 2.0 }) catch return;
+        defer good.deinit(alloc);
+        var arr = [2][2]std.MultiArrayList(Item){ .{ good, .empty }, .{ good, good } };
+        std.mem.doNotOptimizeAway(&arr);
+        var i: usize = 0;
+        std.mem.doNotOptimizeAway(&i);
+        const bad = arr[i][1].bytes; //~ ERROR: zest.uninit.read
+        std.mem.doNotOptimizeAway(bad);
+    }
+};
+
+const case_multi_array_list_dyn_idx_struct_field_uninit = struct {
+    const Item = struct { w: f32, r: f32 };
+    const Holder = struct { k: u32, list: std.MultiArrayList(Item) };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var good: std.MultiArrayList(Item) = .empty;
+        good.append(alloc, .{ .w = 1.0, .r = 2.0 }) catch return;
+        defer good.deinit(alloc);
+        var arr = [2]Holder{ .{ .k = 0, .list = .empty }, .{ .k = 1, .list = good } };
+        std.mem.doNotOptimizeAway(&arr);
+        var i: usize = 0;
+        std.mem.doNotOptimizeAway(&i);
+        const bad = arr[i].list.bytes; //~ ERROR: zest.uninit.read
+        std.mem.doNotOptimizeAway(bad);
+    }
+};
+
+const case_multi_array_list_dyn_ptr_array_uninit = struct {
+    const Item = struct { w: f32, r: f32 };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var good: std.MultiArrayList(Item) = .empty;
+        good.append(alloc, .{ .w = 1.0, .r = 2.0 }) catch return;
+        defer good.deinit(alloc);
+        var empty: std.MultiArrayList(Item) = .empty;
+        var arr = [2]@TypeOf(&empty.bytes){ &good.bytes, &empty.bytes };
+        std.mem.doNotOptimizeAway(&arr);
+        var i: usize = 1;
+        std.mem.doNotOptimizeAway(&i);
+        const bad = arr[i].*; //~ ERROR: zest.uninit.read
+        std.mem.doNotOptimizeAway(bad);
+    }
+};
+
+const case_multi_array_list_eu_wrap_uninit = struct {
+
+    const Item = struct { w: f32, r: f32 };
+
+    pub fn zest_entry() void {
+        var list: std.MultiArrayList(Item) = .empty;
+        std.mem.doNotOptimizeAway(&list);
+        const eu: anyerror!std.MultiArrayList(Item) = list;
+        const unwrapped = eu catch unreachable;
+        const bad = unwrapped.bytes; //~ ERROR: zest.uninit.read
+        std.mem.doNotOptimizeAway(bad);
+    }
+};
+
+const case_multi_array_list_join_origin_container_uninit = struct {
+    const Item = struct { w: f32, r: f32 };
+    const Holder = struct { list: std.MultiArrayList(Item) };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var good: std.MultiArrayList(Item) = .empty;
+        good.append(alloc, .{ .w = 1.0, .r = 2.0 }) catch return;
+        defer good.deinit(alloc);
+        var good_h = Holder{ .list = good };
+        var bad_h = Holder{ .list = .empty };
+        std.mem.doNotOptimizeAway(&good_h);
+        std.mem.doNotOptimizeAway(&bad_h);
+        var cond: bool = false;
+        std.mem.doNotOptimizeAway(&cond);
+        const ptr = if (cond) &good_h else &bad_h;
+        const bad = ptr.list.bytes; //~ ERROR: zest.uninit.read
+        std.mem.doNotOptimizeAway(bad);
+    }
+};
+
+const case_multi_array_list_memcpy_comptime_2d_slice_uninit = struct {
+    const Item = struct { w: f32, r: f32 };
+    const Holder = struct { pad: u32, bad: std.MultiArrayList(Item) };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var good: std.MultiArrayList(Item) = .empty;
+        good.append(alloc, .{ .w = 1.0, .r = 2.0 }) catch return;
+        defer good.deinit(alloc);
+        const empty_h: Holder = .{ .pad = 0, .bad = .empty };
+        var dst = [1]Holder{.{ .pad = 1, .bad = good }};
+        @memcpy(&dst, (&empty_h)[0..1]);
+        const bad = dst[0].bad.bytes; //~ ERROR: zest.uninit.read
+        std.mem.doNotOptimizeAway(bad);
+    }
+};
+
+const case_multi_array_list_memcpy_const_empty_uninit = struct {
+    const Item = struct { w: f32, r: f32 };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var good: std.MultiArrayList(Item) = .empty;
+        good.append(alloc, .{ .w = 1.0, .r = 2.0 }) catch return;
+        defer good.deinit(alloc);
+        const empty_src = [1]std.MultiArrayList(Item){.empty};
+        var dst = [1]std.MultiArrayList(Item){good};
+        @memcpy(&dst, &empty_src);
+        const bad = dst[0].bytes; //~ ERROR: zest.uninit.read
+        std.mem.doNotOptimizeAway(bad);
+    }
+};
+
+const case_multi_array_list_memcpy_ptr_array_uninit = struct {
+    const Item = struct { w: f32, r: f32 };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var good1: std.MultiArrayList(Item) = .empty;
+        good1.append(alloc, .{ .w = 1.0, .r = 2.0 }) catch return;
+        defer good1.deinit(alloc);
+        var good2: std.MultiArrayList(Item) = .empty;
+        good2.append(alloc, .{ .w = 3.0, .r = 4.0 }) catch return;
+        defer good2.deinit(alloc);
+        var good3: std.MultiArrayList(Item) = .empty;
+        good3.append(alloc, .{ .w = 5.0, .r = 6.0 }) catch return;
+        defer good3.deinit(alloc);
+        var empty: std.MultiArrayList(Item) = .empty;
+        const BytesPtr = @TypeOf(&empty.bytes);
+        var src = [2]BytesPtr{ &good1.bytes, &empty.bytes };
+        var dst = [2]BytesPtr{ &good2.bytes, &good3.bytes };
+        std.mem.doNotOptimizeAway(&src);
+        @memcpy(&dst, &src);
+        const bad = dst[1].*; //~ ERROR: zest.uninit.read
+        std.mem.doNotOptimizeAway(bad);
+    }
+};
+
+const case_multi_array_list_memcpy_slice_uninit = struct {
+
+    const Item = struct { w: f32, r: f32 };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var good: std.MultiArrayList(Item) = .empty;
+        good.append(alloc, .{ .w = 1.0, .r = 2.0 }) catch return;
+        defer good.deinit(alloc);
+        var src = [1]std.MultiArrayList(Item){.empty};
+        var dst = [1]std.MultiArrayList(Item){good};
+        std.mem.doNotOptimizeAway(&src);
+        @memcpy(dst[0..1], src[0..1]);
+        const bad = dst[0].bytes; //~ ERROR: zest.uninit.read
+        std.mem.doNotOptimizeAway(bad);
+    }
+};
+
+const case_multi_array_list_opt_wrap_agg_ptr_uninit = struct {
+    const Item = struct { w: f32, r: f32 };
+
+    fn WrapType(comptime P: type) type {
+        return struct { p: P };
+    }
+
+    pub fn zest_entry() void {
+        var empty: std.MultiArrayList(Item) = .empty;
+        const PtrT = @TypeOf(&empty.bytes);
+        const Wrap = WrapType(PtrT);
+        const opt_w: ?Wrap = .{ .p = &empty.bytes };
+        const bad = opt_w.?.p.*; //~ ERROR: zest.uninit.read
+        std.mem.doNotOptimizeAway(bad);
+    }
+};
+
+const case_multi_array_list_partial_clear_wildcard_uninit = struct {
+    const Item = struct { w: f32, r: f32 };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var good: std.MultiArrayList(Item) = .empty;
+        good.append(alloc, .{ .w = 1.0, .r = 2.0 }) catch return;
+        defer good.deinit(alloc);
+        var arr = [2]std.MultiArrayList(Item){ good, good };
+        var i: usize = 1;
+        std.mem.doNotOptimizeAway(&i);
+        arr[i] = .empty;
+        arr[0].bytes = good.bytes;
+        const bad = arr[1].bytes; //~ ERROR: zest.uninit.read
+        std.mem.doNotOptimizeAway(bad);
+    }
+};
+
+const case_multi_array_list_ptrs_partial_uninit = struct {
+
+    const Item = struct { w: f32, r: f32 };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.MultiArrayList(Item) = .empty;
+        defer list.deinit(alloc);
+        list.append(alloc, .{ .w = 1.0, .r = 2.0 }) catch return;
+        const good = list.slice();
+
+        var empty_slice: std.MultiArrayList(Item).Slice = .empty;
+        empty_slice.ptrs[0] = good.ptrs[0];
+        const undef_ptr = empty_slice.ptrs[1]; //~ ERROR: zest.uninit.read
+        std.mem.doNotOptimizeAway(undef_ptr);
+    }
+};
+
+const case_multi_array_list_select_ptr_bytes_uninit = struct {
+
+    const Item = struct { w: f32, r: f32 };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list1: std.MultiArrayList(Item) = .empty;
+        list1.append(alloc, .{ .w = 1.0, .r = 2.0 }) catch return;
+        defer list1.deinit(alloc);
+        var list2: std.MultiArrayList(Item) = .empty;
+        std.mem.doNotOptimizeAway(&list2);
+        var cond: bool = false;
+        std.mem.doNotOptimizeAway(&cond);
+        const p = if (cond) &list1.bytes else &list2.bytes;
+        const bad = p.*; //~ ERROR: zest.uninit.read
+        std.mem.doNotOptimizeAway(bad);
+    }
+};
+
+const case_multi_array_list_splat_field_uninit = struct {
+    const Item = struct { w: f32, r: f32 };
+    const Holder = struct { bad: std.MultiArrayList(Item), good: std.MultiArrayList(Item) };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var good: std.MultiArrayList(Item) = .empty;
+        good.append(alloc, .{ .w = 1.0, .r = 2.0 }) catch return;
+        defer good.deinit(alloc);
+        var arr: [4]Holder = @splat(.{ .bad = .empty, .good = good });
+        std.mem.doNotOptimizeAway(&arr);
+        const p = arr[1].bad.bytes; //~ ERROR: zest.uninit.read
+        std.mem.doNotOptimizeAway(p);
+    }
+};
+
+const case_multi_array_list_tuple_ptr_bytes_uninit = struct {
+
+    const Item = struct { w: f32, r: f32 };
+
+    pub fn zest_entry() void {
+        var empty: std.MultiArrayList(Item) = .empty;
+        var s = .{&empty.bytes};
+        std.mem.doNotOptimizeAway(&s);
+        std.mem.doNotOptimizeAway(s[0].*); //~ ERROR: zest.uninit.read
+    }
+};
+
+const case_multi_array_list_union_select_uninit = struct {
+    const Item = struct { w: f32, r: f32 };
+    const U = union(enum) { list: std.MultiArrayList(Item), none: void };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var good: std.MultiArrayList(Item) = .empty;
+        good.append(alloc, .{ .w = 1.0, .r = 2.0 }) catch return;
+        defer good.deinit(alloc);
+        const empty: std.MultiArrayList(Item) = .empty;
+        var cond: bool = false;
+        std.mem.doNotOptimizeAway(&cond);
+        const u = if (cond) U{ .list = good } else U{ .list = empty };
+        const bad = u.list.bytes; //~ ERROR: zest.uninit.read
+        std.mem.doNotOptimizeAway(bad);
+    }
+};
+
+const case_multi_array_list_var_ptr_bytes_uninit = struct {
+
+    const Item = struct { w: f32, r: f32 };
+
+    pub fn zest_entry() void {
+        var list: std.MultiArrayList(Item) = .empty;
+        var p = &list.bytes;
+        std.mem.doNotOptimizeAway(&p);
+        const bad = p.*; //~ ERROR: zest.uninit.read
+        std.mem.doNotOptimizeAway(bad);
+    }
+};
+
+pub fn main() void {
+    case_mal_ensure_zero_cap_uninit.zest_entry();
+    case_mal_shrink_zero_uninit.zest_entry();
+    case_multi_array_list_array_and_ptr_uninit.zest_entry();
+    case_multi_array_list_array_overwrite_and_memcpy_uninit.zest_entry();
+    case_multi_array_list_branch_agg_ptr_uninit.zest_entry();
+    case_multi_array_list_copy_bytes_block_uninit.zest_entry();
+    case_multi_array_list_copy_bytes_uninit.zest_entry();
+    case_multi_array_list_deep_nested_9_uninit.zest_entry();
+    case_multi_array_list_dyn_2d_array_uninit.zest_entry();
+    case_multi_array_list_dyn_idx_struct_field_uninit.zest_entry();
+    case_multi_array_list_dyn_ptr_array_uninit.zest_entry();
+    case_multi_array_list_eu_wrap_uninit.zest_entry();
+    case_multi_array_list_join_origin_container_uninit.zest_entry();
+    case_multi_array_list_memcpy_comptime_2d_slice_uninit.zest_entry();
+    case_multi_array_list_memcpy_const_empty_uninit.zest_entry();
+    case_multi_array_list_memcpy_ptr_array_uninit.zest_entry();
+    case_multi_array_list_memcpy_slice_uninit.zest_entry();
+    case_multi_array_list_opt_wrap_agg_ptr_uninit.zest_entry();
+    case_multi_array_list_partial_clear_wildcard_uninit.zest_entry();
+    case_multi_array_list_ptrs_partial_uninit.zest_entry();
+    case_multi_array_list_select_ptr_bytes_uninit.zest_entry();
+    case_multi_array_list_splat_field_uninit.zest_entry();
+    case_multi_array_list_tuple_ptr_bytes_uninit.zest_entry();
+    case_multi_array_list_union_select_uninit.zest_entry();
+    case_multi_array_list_var_ptr_bytes_uninit.zest_entry();
+}

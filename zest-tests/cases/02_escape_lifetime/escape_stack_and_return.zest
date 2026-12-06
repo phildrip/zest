@@ -1,0 +1,180 @@
+// EXPECT-MULTI
+// PASS: 2
+// DESC: Compacted 02_escape_lifetime/escape_stack_and_return (10 cases)
+
+const std = @import("std");
+const case_array_list_block_scope_escape = struct {
+
+    pub fn zest_entry() anyerror!void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(*u32) = .empty; //~ ERROR: zest.core.type_wall
+        defer list.deinit(alloc);
+        {
+            var x: u32 = 42;
+            try list.append(alloc, &x);
+        }
+        std.mem.doNotOptimizeAway(list.items[0].*);
+    }
+};
+
+const case_bounded_array_ptr_get_escape = struct {
+
+    fn bad() ?*u32 {
+        var x: u32 = 42;
+        var ba = std.zest.BoundedArray(*u32, 4).init(); //~ ERROR: zest.core.type_wall
+        ba.append(&x) catch return null;
+        return ba.get(0);
+    }
+
+    pub fn zest_entry() void {
+        std.mem.doNotOptimizeAway(bad());
+    }
+};
+
+const case_conditional_escape_branch = struct {
+
+    fn bad(cond: bool, fallback: *const u32) *const u32 {
+        var local: u32 = 55;
+        const p: *const u32 = &local;
+        if (cond) {
+            return p; //~ ERROR: zest.core.return_borrow
+        }
+        return fallback;
+    }
+
+    pub fn zest_entry() void {
+        var c: bool = false;
+        const fb: u32 = 1;
+        std.mem.doNotOptimizeAway(&c);
+        std.mem.doNotOptimizeAway(bad(c, &fb));
+    }
+};
+
+const case_copy_forwards_const_ptr_escape = struct {
+
+    fn bad(out: []*const u32) void { //~ ERROR: zest.core.type_wall
+        var local: u32 = 77;
+        const local_ptrs = [_]*const u32{&local};
+        std.mem.copyForwards(*const u32, out, &local_ptrs);
+    }
+
+    pub fn zest_entry() void {
+        const sentinel: u32 = 0;
+        var out = [_]*const u32{&sentinel};
+        bad(&out);
+        std.mem.doNotOptimizeAway(out);
+    }
+};
+
+const case_dangling_closure_context = struct {
+
+    const Callback = struct {
+        ctx: *u32,
+        func: *const fn (*u32) u32,
+    };
+
+    fn readCtx(p: *u32) u32 {
+        return p.*;
+    }
+
+    fn bad() Callback {
+        var x: u32 = 77;
+        return .{ .ctx = &x, .func = &readCtx }; //~ ERROR: zest.core.type_wall
+    }
+
+    pub fn zest_entry() void {
+        const cb = bad();
+        std.mem.doNotOptimizeAway(cb);
+    }
+};
+
+const case_helper_id_stack_ptr_escape = struct {
+
+    fn id(p: *u32) *u32 {
+        return p;
+    }
+
+    fn badStackPtrEscape() *u32 {
+        var x: u32 = 42;
+        return id(&x); //~ ERROR: zest.core.return_borrow
+    }
+
+    pub fn zest_entry() void {
+        std.mem.doNotOptimizeAway(badStackPtrEscape().*);
+    }
+};
+
+const case_loop_local_escape = struct {
+
+    fn bad() [4]?*const u32 {
+        var ptrs: [4]?*const u32 = .{ null, null, null, null };
+        for (0..4) |i| {
+            var val: u32 = @intCast(i * 10);
+            ptrs[i] = &val; //~ ERROR: zest.core.reassigned_ref
+        }
+        return ptrs;
+    }
+
+    pub fn zest_entry() void {
+        std.mem.doNotOptimizeAway(bad());
+    }
+};
+
+const case_memcpy_ptr_escape = struct {
+
+    fn bad(out: []*const u32) void { //~ ERROR: zest.core.type_wall
+        var local: u32 = 77;
+        const src = [_]*const u32{&local};
+        @memcpy(out[0..1], src[0..1]);
+    }
+
+    pub fn zest_entry() void {
+        const sentinel: u32 = 0;
+        var out = [_]*const u32{&sentinel};
+        bad(&out);
+        std.mem.doNotOptimizeAway(out);
+    }
+};
+
+const case_pool_get_mut_escape = struct {
+
+    const Node = struct { value: u32 };
+
+    fn bad() ?*Node {
+        var pool = std.zest.Pool(Node, 4).init();
+        const h = pool.insert(.{ .value = 1 }) catch return null; //~ ERROR: zest.core.return_borrow
+        return pool.getMut(h);
+    }
+
+    pub fn zest_entry() void {
+        const p = bad();
+        std.mem.doNotOptimizeAway(p);
+    }
+};
+
+const case_return_local_ptr = struct {
+
+    fn bad() *u32 {
+        var local: u32 = 42;
+        const p: *u32 = &local;
+        return p; //~ ERROR: zest.core.return_borrow
+    }
+
+    pub fn zest_entry() void {
+        const p = bad();
+        std.mem.doNotOptimizeAway(p);
+    }
+};
+
+pub fn main() void {
+    case_array_list_block_scope_escape.zest_entry() catch {};
+    case_bounded_array_ptr_get_escape.zest_entry();
+    case_conditional_escape_branch.zest_entry();
+    case_copy_forwards_const_ptr_escape.zest_entry();
+    case_dangling_closure_context.zest_entry();
+    case_helper_id_stack_ptr_escape.zest_entry();
+    case_loop_local_escape.zest_entry();
+    case_memcpy_ptr_escape.zest_entry();
+    case_pool_get_mut_escape.zest_entry();
+    case_return_local_ptr.zest_entry();
+}

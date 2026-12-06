@@ -1,0 +1,103 @@
+// EXPECT-MULTI
+// CORE-ONLY
+// PASS: 0
+// DESC: Compacted 07_core_zest/core_neg_uninit (7 cases)
+
+const std = @import("std");
+const case_core_loop_elem_read_before_init = struct {
+
+    pub fn zest_entry() void {
+        var handles: [4]i64 = undefined;
+        for (&handles) |*slot_h| {
+            std.mem.doNotOptimizeAway(slot_h.*); //~ ERROR: zest.uninit.read
+            slot_h.* = 42;
+        }
+    }
+};
+
+const case_core_uninit_elem_ptr_stale_overwrite = struct {
+
+    pub fn zest_entry() void {
+        var arr: [4]u32 = .{ 1, 2, 3, 4 };
+        const p = &arr[0];
+        p.* = undefined;
+        std.mem.doNotOptimizeAway(p.*); //~ ERROR: zest.uninit.read
+    }
+};
+
+const case_core_uninit_loop_break_before_write = struct {
+
+    pub fn zest_entry() void {
+        var arr: [4]u32 = undefined;
+        for (&arr, 0..) |*slot, i| {
+            if (i == 0) break;
+            slot.* = 42;
+        }
+        std.mem.doNotOptimizeAway(arr[0]); //~ ERROR: zest.uninit.read
+    }
+};
+
+const case_core_uninit_maybe_init_and_heap_elem = struct {
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const buf = alloc.alloc(u32, 4) catch return;
+        defer alloc.free(buf);
+        const p = &buf[0];
+        std.mem.doNotOptimizeAway(p.*); //~ ERROR: zest.uninit.read
+    }
+};
+
+const case_core_uninit_partial_heap_slice_dyn_idx = struct {
+
+    fn bad(gpa: std.mem.Allocator, i: usize) !u32 {
+        const buf = try gpa.alloc(u32, 4);
+        defer gpa.free(buf);
+        buf[0] = 42;
+        const p = &buf[i];
+        return p.*; //~ ERROR: zest.uninit.read
+    }
+
+    pub fn zest_entry() anyerror!void {
+        const v = try bad(std.heap.page_allocator, 3);
+        std.mem.doNotOptimizeAway(v);
+    }
+};
+
+const case_core_uninit_partial_loop_stride = struct {
+
+    pub fn zest_entry() void {
+        var arr: [4]u32 = undefined;
+        var i: usize = 0;
+        while (i < 4) : (i += 2) {
+            arr[i] = 42;
+        }
+        std.mem.doNotOptimizeAway(arr[3]); //~ ERROR: zest.uninit.read
+    }
+};
+
+const case_core_uninit_slice_alias_overwrite = struct {
+
+    fn bad() u32 {
+        var arr: [4]u32 = .{ 1, 2, 3, 4 };
+        const s: []u32 = &arr;
+        const p = &s[0];
+        const q = &s[0];
+        p.* = undefined;
+        return q.*; //~ ERROR: zest.uninit.read
+    }
+
+    pub fn zest_entry() void {
+        std.mem.doNotOptimizeAway(bad());
+    }
+};
+
+pub fn main() void {
+    case_core_loop_elem_read_before_init.zest_entry();
+    case_core_uninit_elem_ptr_stale_overwrite.zest_entry();
+    case_core_uninit_loop_break_before_write.zest_entry();
+    case_core_uninit_maybe_init_and_heap_elem.zest_entry();
+    case_core_uninit_partial_heap_slice_dyn_idx.zest_entry() catch {};
+    case_core_uninit_partial_loop_stride.zest_entry();
+    case_core_uninit_slice_alias_overwrite.zest_entry();
+}

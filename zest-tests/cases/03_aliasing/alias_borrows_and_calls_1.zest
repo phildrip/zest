@@ -1,0 +1,527 @@
+// EXPECT-MULTI
+// PASS: 2
+// DESC: Compacted 03_aliasing/alias_borrows_and_calls_1 (22 cases)
+
+const std = @import("std");
+const case_anon_readonly_spill_ptr_mut = struct {
+
+    fn id(s: []u32) []u32 {
+        return s;
+    }
+
+    pub fn zest_entry() void {
+        var buf = [_]u32{ 1, 2, 3 };
+        const s: []u32 = id(&buf);
+        const v = @as(*const []const u32, &s).*[blk: { //~ ERROR: zest.core.unsafe_cast
+            s[0] = 99;
+            break :blk 0;
+        }];
+        std.mem.doNotOptimizeAway(v);
+    }
+};
+
+const case_atomic_inline_mut_alias = struct {
+
+    pub fn zest_entry() void {
+        var v = std.atomic.Value(u32).init(10);
+        const p: *u32 = &v.raw;
+        v.store(99, .seq_cst); //~ ERROR: zest.core.alias_conflict
+        p.* += 1;
+        std.mem.doNotOptimizeAway(v.load(.seq_cst));
+    }
+};
+
+const case_bounded_array_stored_borrow_alias = struct {
+
+    pub fn zest_entry() anyerror!void {
+        var x: u32 = 42;
+        var ba = std.zest.BoundedArray(*u32, 4).init(); //~ ERROR: zest.core.type_wall
+        try ba.append(&x);
+        x = 99;
+        const s = ba.slice();
+        s[0].* = 1;
+        std.mem.doNotOptimizeAway(s[0].*);
+    }
+};
+
+const case_byval_nested_box_alias = struct {
+
+    const Inner = struct { x: *u32 };
+    const Box = struct { p: *const Inner };
+
+    fn aliasBoxVal(a: Box, b: Box) void { //~ ERROR: zest.core.type_wall
+        a.p.x.* = 1;
+        b.p.x.* = 2;
+    }
+
+    pub fn zest_entry() void {
+        var val: u32 = 0;
+        const inner = Inner{ .x = &val };
+        const b1 = Box{ .p = &inner };
+        const b2 = Box{ .p = &inner };
+        aliasBoxVal(b1, b2);
+        std.mem.doNotOptimizeAway(val);
+    }
+};
+
+const case_const_array_box_element_alias = struct {
+
+    const Box = struct { p: *u32 };
+
+    fn alias2(a: *const Box, b: *u32) void { //~ ERROR: zest.core.type_wall
+        a.p.* = 1;
+        b.* = 2;
+    }
+
+    pub fn zest_entry() void {
+        var y: u32 = 2;
+        const arr: [1]Box = .{.{ .p = &y }};
+        alias2(&arr[0], &y);
+        std.mem.doNotOptimizeAway(y);
+    }
+};
+
+const case_const_ptr_nested_mut_ptr = struct {
+
+    const Inner = struct { x: *u32 };
+    const Box = struct { p: *const Inner };
+
+    fn aliasBox(a: *const Box, b: *const Box) void { //~ ERROR: zest.core.type_wall
+        a.p.x.* = 1;
+        b.p.x.* = 2;
+    }
+
+    pub fn zest_entry() void {
+        var val: u32 = 0;
+        const inner = Inner{ .x = &val };
+        const b1 = Box{ .p = &inner };
+        const b2 = Box{ .p = &inner };
+        aliasBox(&b1, &b2);
+        std.mem.doNotOptimizeAway(val);
+    }
+};
+
+const case_const_wrapper_mut_ptr_forwarder_alias = struct {
+
+    const Box = struct { p: *u32 };
+    const Forwarder = struct { box: *const Box };
+
+    fn borrowBoth(ro: *const Forwarder, rw: *u32) void { //~ ERROR: zest.core.type_wall
+        ro.box.p.* = 1;
+        rw.* = 2;
+    }
+
+    fn forwardBorrow(ro: *const Forwarder, rw: *u32) void {
+        borrowBoth(ro, rw);
+    }
+
+    pub fn zest_entry() void {
+        var val: u32 = 0;
+        const box = Box{ .p = &val };
+        const fwd = Forwarder{ .box = &box };
+        forwardBorrow(&fwd, &val);
+        std.mem.doNotOptimizeAway(val);
+    }
+};
+
+const case_deep_10_level_overlap_alias = struct {
+
+    const L10 = struct { a: u32, b: u32 };
+    const L9 = struct { arr: [2]L10 };
+    const L8 = struct { f: L9 };
+    const L7 = struct { f: L8 };
+    const L6 = struct { f: L7 };
+    const L5 = struct { f: L6 };
+    const L4 = struct { f: L5 };
+    const L3 = struct { f: L4 };
+    const L2 = struct { f: L3 };
+    const L1 = struct { f: L2 };
+
+    fn takeTwo(x: *u32, y: *u32) void {
+        x.* += 1;
+        y.* += 2;
+    }
+
+    pub fn zest_entry() void {
+        var root: L1 = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{
+            .arr = .{ .{ .a = 1, .b = 2 }, .{ .a = 3, .b = 4 } },
+        } } } } } } } } };
+        takeTwo(&root.f.f.f.f.f.f.f.f.arr[0].a, &root.f.f.f.f.f.f.f.f.arr[0].a); //~ ERROR: zest.core.alias_conflict
+    }
+};
+
+const case_deep_17_level_mut_alias = struct {
+
+    const H1 = struct { p: *u32 };
+    const H2 = struct { p: *const H1 };
+    const H3 = struct { p: *const H2 };
+    const H4 = struct { p: *const H3 };
+    const H5 = struct { p: *const H4 };
+    const H6 = struct { p: *const H5 };
+    const H7 = struct { p: *const H6 };
+    const H8 = struct { p: *const H7 };
+    const H9 = struct { p: *const H8 };
+    const H10 = struct { p: *const H9 };
+    const H11 = struct { p: *const H10 };
+    const H12 = struct { p: *const H11 };
+    const H13 = struct { p: *const H12 };
+    const H14 = struct { p: *const H13 };
+    const H15 = struct { p: *const H14 };
+    const H16 = struct { p: *const H15 };
+    const H17 = struct { p: *const H16 };
+
+    fn alias17(a: *const H17, b: *u32) void { //~ ERROR: zest.core.type_wall
+        a.p.p.p.p.p.p.p.p.p.p.p.p.p.p.p.p.p.* = 1;
+        b.* = 2;
+    }
+
+    pub fn zest_entry() void {
+        var val: u32 = 10;
+        var h1 = H1{ .p = &val };
+        var h2 = H2{ .p = &h1 };
+        var h3 = H3{ .p = &h2 };
+        var h4 = H4{ .p = &h3 };
+        var h5 = H5{ .p = &h4 };
+        var h6 = H6{ .p = &h5 };
+        var h7 = H7{ .p = &h6 };
+        var h8 = H8{ .p = &h7 };
+        var h9 = H9{ .p = &h8 };
+        var h10 = H10{ .p = &h9 };
+        var h11 = H11{ .p = &h10 };
+        var h12 = H12{ .p = &h11 };
+        var h13 = H13{ .p = &h12 };
+        var h14 = H14{ .p = &h13 };
+        var h15 = H15{ .p = &h14 };
+        var h16 = H16{ .p = &h15 };
+        var h17 = H17{ .p = &h16 };
+        _ = &h17;
+        alias17(&h17, &val);
+        std.mem.doNotOptimizeAway(val);
+    }
+};
+
+const case_deep_nested_path_overflow_alias = struct {
+    const S8 = struct { p: *u32 };
+    const S7 = struct { f: S8 };
+    const S6 = struct { f: S7 };
+    const S5 = struct { f: S6 };
+    const S4 = struct { f: S5 };
+    const S3 = struct { f: S4 };
+    const S2 = struct { f: S3 };
+    const S1 = struct { f: S2 };
+    const Outer = struct { sub: S1 };
+
+    fn alias(a: *const Outer, b: *u32) void { //~ ERROR: zest.core.type_wall
+        a.sub.f.f.f.f.f.f.f.p.* = 1;
+        b.* = 2;
+    }
+
+    pub fn zest_entry() void {
+        var x: u32 = 10;
+        var y: u32 = 20;
+        var s1: S1 = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .p = &x } } } } } } } };
+        var outer: Outer = .{ .sub = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .p = &y } } } } } } } } };
+        outer.sub = s1;
+        _ = &s1;
+        x = 99;
+        outer.sub.f.f.f.f.f.f.f.p.* = 42;
+        alias(&outer, &x);
+        std.mem.doNotOptimizeAway(x);
+        std.mem.doNotOptimizeAway(y);
+    }
+};
+
+const case_deep_ptr_chain_alias = struct {
+
+    const H1 = struct { p: *u32 };
+    const H2 = struct { p: *const H1 };
+    const H3 = struct { p: *const H2 };
+    const H4 = struct { p: *const H3 };
+    const H5 = struct { p: *const H4 };
+    const H6 = struct { p: *const H5 };
+
+    pub fn zest_entry() void {
+        var val: u32 = 10;
+        var h1 = H1{ .p = &val };
+        var h2 = H2{ .p = &h1 }; //~ ERROR: zest.core.type_wall
+        var h3 = H3{ .p = &h2 };
+        var h4 = H4{ .p = &h3 };
+        var h5 = H5{ .p = &h4 };
+        var h6 = H6{ .p = &h5 };
+        _ = &h6;
+        val = 42;
+        h6.p.p.p.p.p.p.* = 99;
+        std.mem.doNotOptimizeAway(val);
+    }
+};
+
+const case_direct_write_while_mut_ptr_live = struct {
+
+    pub fn zest_entry() void {
+        var x: u32 = 10;
+        const p: *u32 = &x;
+        x = 99; //~ ERROR: zest.core.alias_conflict
+        std.mem.doNotOptimizeAway(p.*);
+    }
+};
+
+const case_for_mut_ptr_named_ro_write = struct {
+
+    const Quad = struct {
+        alpha: f32,
+    };
+
+    pub fn zest_entry() void {
+        var quads = [_]Quad{.{ .alpha = 0.5 }};
+        for (&quads) |*q| {
+            const ro: *const Quad = q;
+            q.alpha = 2.0; //~ ERROR: zest.core.alias_conflict
+            std.mem.doNotOptimizeAway(ro.alpha);
+        }
+        std.mem.doNotOptimizeAway(quads[0].alpha);
+    }
+};
+
+const case_for_mut_ptr_reborrow_alias_call = struct {
+
+    const Quad = struct {
+        alpha: f32,
+    };
+
+    fn inspectAndMut(ro: *const Quad, rw: *Quad) void {
+        rw.alpha = ro.alpha + 1.0;
+    }
+
+    pub fn zest_entry() void {
+        var quads = [_]Quad{.{ .alpha = 0.5 }};
+        for (&quads) |*q| {
+            inspectAndMut(q, q); //~ ERROR: zest.core.alias_conflict
+        }
+        std.mem.doNotOptimizeAway(quads[0].alpha);
+    }
+};
+
+const case_helper_id_mut_alias = struct {
+
+    fn id(p: *u32) *u32 {
+        return p;
+    }
+
+    fn mutateBoth(a: *u32, b: *u32) void {
+        a.* = 1;
+        b.* = 2;
+    }
+
+    pub fn zest_entry() void {
+        var x: u32 = 10;
+        const p = id(&x);
+        mutateBoth(p, &x); //~ ERROR: zest.core.alias_conflict
+        std.mem.doNotOptimizeAway(x);
+    }
+};
+
+const case_mut_and_const_ref_overlap = struct {
+
+    fn bad() u32 {
+        var x: u32 = 10;
+        const r: *const u32 = &x;
+        const w: *u32 = &x; //~ ERROR: zest.core.alias_conflict
+        w.* = 20;
+        return r.*;
+    }
+
+    pub fn zest_entry() void {
+        std.mem.doNotOptimizeAway(bad());
+    }
+};
+
+const case_named_alloc_dead_alias_through_ptr = struct {
+
+    const Wrapper = struct { s: []u32 };
+
+    fn testAlias(buf: *[4]u32) void {
+        var w: Wrapper = .{ .s = buf };
+        var q: *Wrapper = &w; //~ ERROR: zest.core.type_wall
+        _ = &q;
+        var s2: []u32 = buf;
+        var m: *[]u32 = &s2;
+        _ = &m;
+        q.s[0] = 10;
+        m.*[1] = 20;
+    }
+
+    pub fn zest_entry() void {
+        var buf = [_]u32{ 1, 2, 3, 4 };
+        testAlias(&buf);
+        std.mem.doNotOptimizeAway(&buf);
+    }
+};
+
+const case_named_borrow_block_escape_alias = struct {
+
+    pub fn zest_entry() void {
+        var x: u32 = 10;
+        const p: *u32 = &x;
+        p.* = blk: {
+            x = 99; //~ ERROR: zest.core.alias_conflict
+            break :blk 1;
+        };
+        std.mem.doNotOptimizeAway(p.*);
+    }
+};
+
+const case_opaque_composite_mut_arg_alias = struct {
+
+    const Client = struct {
+        allocator: std.mem.Allocator,
+        recv_buf: []u8,
+
+        fn connect(allocator: std.mem.Allocator, sock_slice: []u8) !Client {
+            if (sock_slice.len > 0) sock_slice[0] = 'a';
+            const buf = try allocator.alloc(u8, 8); //~ ERROR: zest.core.raw_alloc
+            return .{ .allocator = allocator, .recv_buf = buf };
+        }
+
+        fn deinit(self: *Client) void {
+            self.allocator.free(self.recv_buf);
+        }
+    };
+
+    fn readSlice(s: []const u8) u8 {
+        return if (s.len > 0) s[0] else 0;
+    }
+
+    pub fn zest_entry() anyerror!void {
+        var sock_buf: [16]u8 = @splat(0);
+        const sock_slice: []u8 = &sock_buf;
+
+        var client = try Client.connect(std.heap.page_allocator, sock_slice);
+        defer client.deinit();
+
+        const first = readSlice(&sock_buf);
+        std.mem.doNotOptimizeAway(first);
+    }
+};
+
+const case_opaque_const_wrapper_interior_mut_alias = struct {
+
+    const Box = struct { p: *u32 };
+
+    const Client = struct {
+        allocator: std.mem.Allocator,
+        recv_buf: []u8,
+
+        fn connect(allocator: std.mem.Allocator, box: *const Box) !Client { //~ ERROR: zest.core.type_wall
+            const buf = try allocator.alloc(u8, @max(@as(usize, 1), box.p.*));
+            return .{ .allocator = allocator, .recv_buf = buf };
+        }
+
+        fn deinit(self: *Client) void {
+            self.allocator.free(self.recv_buf);
+        }
+    };
+
+    fn useTwo(a: Client, b: Client) void {
+        std.mem.doNotOptimizeAway(a.recv_buf.len + b.recv_buf.len);
+    }
+
+    fn checkWithParam(alloc: std.mem.Allocator, box: *const Box) !void {
+        var c1 = try Client.connect(alloc, box);
+        defer c1.deinit();
+        var c2 = try Client.connect(alloc, box);
+        defer c2.deinit();
+        useTwo(c1, c2);
+    }
+
+    pub fn zest_entry() anyerror!void {
+        var x: u32 = 4;
+        const b = Box{ .p = &x };
+        try checkWithParam(std.heap.page_allocator, &b);
+    }
+};
+
+const case_opaque_load_mixed_const_and_mut_args_alias = struct {
+
+    const Box = struct { p: *u32 };
+    const Outer = struct {
+        bp: *const Box,
+        extra: []u8,
+
+        fn deinit(self: *Outer, alloc: std.mem.Allocator) void {
+            alloc.free(self.extra);
+        }
+    };
+
+    fn makeOuter(alloc: std.mem.Allocator, ro_tag: [:0]const u8, b: *const Box) !Outer { //~ ERROR: zest.core.type_wall
+        const buf = try alloc.alloc(u8, @max(@as(usize, 1), ro_tag.len));
+        buf[0] = if (ro_tag.len > 0) ro_tag[0] else 0;
+        return .{ .bp = b, .extra = buf };
+    }
+
+    fn mutateTwo(a: *const Box, b: *const Box) void {
+        a.p.* = 1;
+        b.p.* = 2;
+    }
+
+    fn checkHelper(alloc: std.mem.Allocator, ro_tag: [:0]const u8, b: *const Box) !void {
+        var outer = try makeOuter(alloc, ro_tag, b);
+        defer outer.deinit(alloc);
+        const bp1: *const Box = outer.bp;
+        const bp2: *const Box = outer.bp;
+        mutateTwo(bp1, bp2);
+    }
+
+    pub fn zest_entry() anyerror!void {
+        var val: u32 = 10;
+        const box = Box{ .p = &val };
+        try checkHelper(std.heap.page_allocator, "tag", &box);
+    }
+};
+
+const case_overwrite_target_conditional_store = struct {
+    const OptBox = struct { p: ?*u32 };
+
+    fn mutateAndMakeNull(p: *u32) OptBox {
+        p.* = 111;
+        return .{ .p = null }; //~ ERROR: zest.core.return_borrow
+    }
+
+    pub fn zest_entry() void {
+        var x: u32 = 10;
+        var cond: bool = false;
+        _ = &cond;
+        var holder = OptBox{ .p = &x };
+        const next = mutateAndMakeNull(&x);
+        if (cond) {
+            holder = next;
+        } else {
+            holder.p.?.* = 222;
+        }
+        std.mem.doNotOptimizeAway(x);
+    }
+};
+
+pub fn main() void {
+    case_anon_readonly_spill_ptr_mut.zest_entry();
+    case_atomic_inline_mut_alias.zest_entry();
+    case_bounded_array_stored_borrow_alias.zest_entry() catch {};
+    case_byval_nested_box_alias.zest_entry();
+    case_const_array_box_element_alias.zest_entry();
+    case_const_ptr_nested_mut_ptr.zest_entry();
+    case_const_wrapper_mut_ptr_forwarder_alias.zest_entry();
+    case_deep_10_level_overlap_alias.zest_entry();
+    case_deep_17_level_mut_alias.zest_entry();
+    case_deep_nested_path_overflow_alias.zest_entry();
+    case_deep_ptr_chain_alias.zest_entry();
+    case_direct_write_while_mut_ptr_live.zest_entry();
+    case_for_mut_ptr_named_ro_write.zest_entry();
+    case_for_mut_ptr_reborrow_alias_call.zest_entry();
+    case_helper_id_mut_alias.zest_entry();
+    case_mut_and_const_ref_overlap.zest_entry();
+    case_named_alloc_dead_alias_through_ptr.zest_entry();
+    case_named_borrow_block_escape_alias.zest_entry();
+    case_opaque_composite_mut_arg_alias.zest_entry() catch {};
+    case_opaque_const_wrapper_interior_mut_alias.zest_entry() catch {};
+    case_opaque_load_mixed_const_and_mut_args_alias.zest_entry() catch {};
+    case_overwrite_target_conditional_store.zest_entry();
+}

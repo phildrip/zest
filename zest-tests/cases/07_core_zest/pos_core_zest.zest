@@ -1,0 +1,144 @@
+// EXPECT-OK
+// CHECKS: 4
+// CORE-ONLY
+// PASS: 0
+// DESC: Compacted 07_core_zest/pos_core_zest (4 cases)
+
+const std = @import("std");
+const case_core_loop_elem_init_then_read = struct {
+
+    pub fn zest_entry() void {
+        var handles: [4]i64 = undefined;
+        for (&handles) |*slot_h| {
+            slot_h.* = 42;
+            std.mem.doNotOptimizeAway(slot_h.*);
+        }
+    }
+};
+
+const case_core_loop_full_for_init_then_read_array = struct {
+
+    pub fn zest_entry() anyerror!void {
+        var handles: [4]i64 = undefined;
+        for (&handles) |*slot_h| {
+            slot_h.* = 42;
+            try std.testing.expect(slot_h.* > 0);
+        }
+        for (handles) |h| std.mem.doNotOptimizeAway(h);
+    }
+};
+
+const case_core_pos_opt_method_unwrap_mutate = struct {
+    const Filter = struct {
+        val: f32 = 0,
+        pub fn reset(self: *Filter) void {
+            self.val = 0;
+        }
+        pub fn update(self: *Filter, x: f32) f32 {
+            self.val += x;
+            return self.val;
+        }
+    };
+
+    const Slot = struct {
+        filter: Filter = .{},
+        active: bool = false,
+    };
+
+    const Registry = struct {
+        slots: [4]Slot = @splat(.{}),
+        locked: bool = false,
+
+        fn acquire(self: *Registry) void {
+            self.locked = true;
+        }
+
+        fn release(self: *Registry) void {
+            self.locked = false;
+        }
+
+        fn resolve(self: *Registry, idx: usize) ?*Slot {
+            if (idx >= self.slots.len) return null;
+            const slot = &self.slots[idx];
+            if (!slot.active) return null;
+            return slot;
+        }
+
+        pub fn destroy(self: *Registry, idx: usize) void {
+            self.acquire();
+            defer self.release();
+            const slot = self.resolve(idx) orelse return;
+            slot.active = false;
+        }
+
+        pub fn reset(self: *Registry, idx: usize) void {
+            self.acquire();
+            defer self.release();
+            const slot = self.resolve(idx) orelse return;
+            slot.filter.reset();
+        }
+
+        pub fn update(self: *Registry, idx: usize, x: f32) f32 {
+            self.acquire();
+            defer self.release();
+            const slot = self.resolve(idx) orelse return x;
+            return slot.filter.update(x);
+        }
+    };
+
+    pub fn zest_entry() void {
+        var reg: Registry = .{};
+        reg.slots[0].active = true;
+        _ = reg.update(0, 1.5);
+        reg.reset(0);
+        reg.destroy(0);
+    }
+};
+
+const case_core_pos_owned_mutex_scope = struct {
+
+    fn incLocked(val: *u32, delta: u32) void {
+        val.* +%= delta;
+    }
+
+    fn worker(mu: *std.zest.Mutex(u32)) void {
+        mu.withLock(incLocked, @as(u32, 1));
+    }
+
+    fn pickFirst(a: []const u8, flag: bool) []const u8 {
+        if (flag) return a[0..1];
+        return a;
+    }
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var buf = std.zest.OwnedSlice(u8).init(alloc, 4) catch return;
+        defer buf.deinit(alloc);
+        buf.slice()[0] = 7;
+
+        const sub = pickFirst(buf.constSlice(), true);
+        std.mem.doNotOptimizeAway(sub[0]);
+
+        var mu = std.zest.Mutex(u32).init(0);
+        var sc = std.zest.Scope.init();
+        defer sc.deinit();
+        sc.spawn(worker, .{&mu}) catch return;
+        sc.waitAll();
+        mu.withLock(incLocked, @as(u32, 2));
+
+        var i: usize = 0;
+        while (i < 3) : (i += 1) {
+            var tmp = std.zest.OwnedSlice(u8).init(alloc, 2) catch return;
+            defer tmp.deinit(alloc);
+            tmp.slice()[0] = @intCast(i);
+            std.mem.doNotOptimizeAway(tmp.constSlice()[0]);
+        }
+    }
+};
+
+pub fn main() void {
+    case_core_loop_elem_init_then_read.zest_entry();
+    case_core_loop_full_for_init_then_read_array.zest_entry() catch {};
+    case_core_pos_opt_method_unwrap_mutate.zest_entry();
+    case_core_pos_owned_mutex_scope.zest_entry();
+}

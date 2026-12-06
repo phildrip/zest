@@ -90,7 +90,7 @@ The resulting compiler binary is `./zig-out/bin/zig`.
 See [zest-tests/README.md](zest-tests/README.md) for test directives and categories. Run suites sequentially (they share test scratch directories):
 
 ```bash
-# Run all 472 compile-pass / compile-fail Zest safety tests
+# Run all 32 compacted compile-pass / compile-fail Zest safety test files (472 checks, ~1.4s)
 ./zig-out/bin/zig run zest-tests/runner.zig -- --compiler ./zig-out/bin/zig
 
 # Run CLI & module isolation tests (13 tests)
@@ -112,7 +112,7 @@ See [zest-tests/README.md](zest-tests/README.md) for test directives and categor
 - [src/ZestCheck.zig](src/ZestCheck.zig) — Sema raw-unsafe checks, `UninitChecker` (`AbsVal` definite-initialization pass), JSON diagnostics, and pass orchestration
 - [src/ZestCommon.zig](src/ZestCommon.zig) — Shared diagnostics, type/nav inspection, call classifiers, and range math
 - [lib/std/zest.zig](lib/std/zest.zig) — Safe `std.zest` primitives
-- [zest-tests/](zest-tests/) — Compile-pass/compile-fail safety corpus (472 tests) and CLI/infrastructure test suite (13 tests)
+- [zest-tests/](zest-tests/) — Compile-pass/compile-fail safety corpus (32 thematic files, 472 checks) and CLI/infrastructure test suite (13 tests)
 
 ---
 

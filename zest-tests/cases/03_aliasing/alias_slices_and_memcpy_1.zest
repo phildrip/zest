@@ -1,0 +1,409 @@
+// EXPECT-MULTI
+// PASS: 2
+// DESC: Compacted 03_aliasing/alias_slices_and_memcpy_1 (22 cases)
+
+const std = @import("std");
+const case_array_mal_slice_uaf = struct {
+
+    const Item = struct { w: f32, r: f32 };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.MultiArrayList(Item) = .empty;
+        defer list.deinit(alloc);
+        list.append(alloc, .{ .w = 10.0, .r = 0.0 }) catch return;
+        var arr = [1]std.MultiArrayList(Item).Slice{list.slice()};
+        const ws = arr[0].items(.w);
+        list.append(alloc, .{ .w = 20.0, .r = 1.0 }) catch return; //~ ERROR: zest.core.alias_conflict
+        std.mem.doNotOptimizeAway(ws[0]);
+    }
+};
+
+const case_bounded_array_slice_mut_alias = struct {
+
+    pub fn zest_entry() void {
+        var ba = std.zest.BoundedArray(u32, 4).init();
+        ba.append(1) catch return;
+        const s = ba.constSlice();
+        ba.append(2) catch return; //~ ERROR: zest.core.alias_conflict
+        std.mem.doNotOptimizeAway(s[0]);
+    }
+};
+
+const case_copy_forwards_arraylist_append_uaf = struct {
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(u32) = .empty;
+        defer list.deinit(alloc);
+        list.appendSlice(alloc, &.{ 1, 2, 3, 4 }) catch return;
+
+        const dst = list.items[0..2];
+        list.append(alloc, 5) catch return; //~ ERROR: zest.core.alias_conflict
+        std.mem.copyForwards(u32, dst, &.{ 10, 20 });
+        std.mem.doNotOptimizeAway(list.items[0]);
+    }
+};
+
+const case_copy_forwards_dyn_idx_array_unrelated = struct {
+
+    pub fn zest_entry() void {
+        var q1 = [_]u32{ 1, 2, 3, 4 };
+        var q2 = [_]u32{ 5, 6, 7, 8 };
+        var arr = [2][]u32{ q1[0..2], q2[0..2] };
+        var idx: usize = 0;
+        std.mem.doNotOptimizeAway(&idx);
+        std.mem.copyForwards(u32, arr[idx], q2[0..2]); //~ ERROR: zest.core.alias_conflict
+        arr[1][0] = 99;
+        std.mem.doNotOptimizeAway(q1[0]);
+    }
+};
+
+const case_copy_forwards_may_alias_dest = struct {
+
+    const Pair = struct {
+        a: []u32,
+        b: []u32,
+    };
+
+    pub fn zest_entry() void {
+        var q1 = [_]u32{ 1, 2, 3, 4 };
+        var q2 = [_]u32{ 5, 6, 7, 8 };
+        var s = Pair{ .a = q1[0..2], .b = q2[0..2] };
+        var cond: bool = true;
+        std.mem.doNotOptimizeAway(&cond);
+        const p = if (cond) &s.a else &s.b;
+        std.mem.copyForwards(u32, p.*, q2[0..2]); //~ ERROR: zest.core.alias_conflict
+        s.b[0] = 99;
+        std.mem.doNotOptimizeAway(q1[0]);
+    }
+};
+
+const case_copy_forwards_mut_ptr_elem_alias = struct {
+
+    pub fn zest_entry() void {
+        var x: u32 = 1;
+        var y: u32 = 2;
+        var z: u32 = 3;
+        var ptrs = [_]*u32{ &x, &y, &z };
+        std.mem.copyForwards(*u32, ptrs[0..2], ptrs[1..3]); //~ ERROR: zest.core.type_wall
+        ptrs[1].* = 10;
+        ptrs[2].* = 20;
+        std.mem.doNotOptimizeAway(z);
+    }
+};
+
+const case_copy_forwards_mut_slice_overlap = struct {
+
+    pub fn zest_entry() void {
+        var queue = [_]u32{ 10, 20, 30, 40 };
+        const other: []u32 = queue[0..2];
+        std.mem.copyForwards(u32, queue[0..3], queue[1..4]); //~ ERROR: zest.core.alias_conflict
+        other[0] = 99;
+        std.mem.doNotOptimizeAway(queue[0]);
+    }
+};
+
+const case_copy_forwards_opaque_pair_unrelated = struct {
+
+    const Pair = struct {
+        a: []u32,
+        b: []u32,
+    };
+
+    fn makePair(a: []u32, b: []u32) Pair {
+        return .{ .a = a, .b = b }; //~ ERROR: zest.core.return_borrow
+    }
+
+    pub fn zest_entry() void {
+        var q1 = [_]u32{ 1, 2, 3, 4 };
+        var q2 = [_]u32{ 5, 6, 7, 8 };
+        var s = makePair(q1[0..2], q2[0..2]);
+        std.mem.copyForwards(u32, s.a, q2[0..2]);
+        s.b[0] = 99;
+        std.mem.doNotOptimizeAway(q1[0]);
+    }
+};
+
+const case_copy_forwards_owner_overwrite = struct {
+
+    const S = struct {
+        buf: [4]u32,
+    };
+
+    pub fn zest_entry() void {
+        var s = S{ .buf = .{ 1, 2, 3, 4 } };
+        const dst = s.buf[0..3];
+        s = S{ .buf = .{ 5, 6, 7, 8 } }; //~ ERROR: zest.core.alias_conflict
+        std.mem.copyForwards(u32, dst, s.buf[1..4]);
+        std.mem.doNotOptimizeAway(s.buf[0]);
+    }
+};
+
+const case_copy_forwards_rhs_mut_overlap = struct {
+
+    fn mutAndSlice(q: []u32) []const u32 {
+        q[0] = 99;
+        return q[1..4];
+    }
+
+    pub fn zest_entry() void {
+        var queue = [_]u32{ 10, 20, 30, 40 };
+        std.mem.copyForwards(u32, queue[0..3], mutAndSlice(&queue)); //~ ERROR: zest.core.alias_conflict
+        std.mem.doNotOptimizeAway(queue[0]);
+    }
+};
+
+const case_copy_forwards_struct_unrelated_field = struct {
+
+    const Pair = struct {
+        a: []u32,
+        b: []u32,
+    };
+
+    pub fn zest_entry() void {
+        var q1 = [_]u32{ 1, 2, 3, 4 };
+        var q2 = [_]u32{ 5, 6, 7, 8 };
+        var s = Pair{ .a = q1[0..2], .b = q2[0..2] };
+        std.mem.copyForwards(u32, s.a, q2[0..2]); //~ ERROR: zest.core.alias_conflict
+        s.b[0] = 99;
+        std.mem.doNotOptimizeAway(q1[0]);
+    }
+};
+
+const case_copy_forwards_with_other_live_borrow = struct {
+
+    pub fn zest_entry() void {
+        var queue = [_]u32{ 10, 20, 30, 40 };
+        const view: []const u32 = queue[0..2];
+        std.mem.copyForwards(u32, queue[0..3], queue[1..4]); //~ ERROR: zest.core.alias_conflict
+        std.mem.doNotOptimizeAway(view[0]);
+    }
+};
+
+const case_many_ptr_matrix_slice_alias = struct {
+
+    fn touchRows(a: *[2]u32, b: *[2]u32) void {
+        a[0] += 1;
+        b[1] += 2;
+    }
+
+    pub fn zest_entry() void {
+        var mat: [4][2]u32 = .{
+            .{ 1, 2 },
+            .{ 3, 4 },
+            .{ 5, 6 },
+            .{ 7, 8 },
+        };
+        const sl: [][2]u32 = mat[1..3]; //~ ERROR: zest.core.unsafe_cast
+        touchRows(&sl[1], &mat[2]);
+        std.mem.doNotOptimizeAway(&mat);
+    }
+};
+
+const case_memcpy_mut_ptr_slice_read_conflict = struct {
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var x: u32 = 10;
+        var list: std.ArrayList(*u32) = .empty; //~ ERROR: zest.core.type_wall
+        defer list.deinit(alloc);
+        list.append(alloc, &x) catch return;
+
+        var dummy: u32 = 0;
+        var dst_arr = [_]*u32{&dummy};
+        const ro: []const *const u32 = list.items;
+        @memcpy(&dst_arr, list.items[0..1]);
+        dst_arr[0].* = 99;
+        std.mem.doNotOptimizeAway(ro[0].*);
+    }
+};
+
+const case_memcpy_overlapping = struct {
+
+    fn bad() u8 {
+        var buf = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+        @memcpy(buf[2..6], buf[0..4]); //~ ERROR: zest.core.alias_conflict
+        return buf[3];
+    }
+
+    pub fn zest_entry() void {
+        std.mem.doNotOptimizeAway(bad());
+    }
+};
+
+const case_memcpy_ptr_array_alias = struct {
+
+    fn alias(a: **u32, b: *u32) void { //~ ERROR: zest.core.type_wall
+        a.*.* = 1;
+        b.* = 2;
+    }
+
+    pub fn zest_entry() void {
+        var x: u32 = 1;
+        var y: u32 = 2;
+        var z0: u32 = 3;
+        var z1: u32 = 4;
+        var dst = [2]*u32{ &z0, &z1 };
+        {
+            const src = [2]*u32{ &x, &y };
+            @memcpy(&dst, &src);
+        }
+        x = 99;
+        dst[0].* = 42;
+        alias(&dst[0], &x);
+        std.mem.doNotOptimizeAway(&dst);
+        std.mem.doNotOptimizeAway(x);
+        std.mem.doNotOptimizeAway(y);
+        std.mem.doNotOptimizeAway(z0);
+        std.mem.doNotOptimizeAway(z1);
+    }
+};
+
+const case_memcpy_single_elem_array_alias = struct {
+
+    const Pair = struct { a: *u32, b: *u32 };
+
+    pub fn zest_entry() void {
+        var x: u32 = 1;
+        var y: u32 = 2;
+        var z0: u32 = 3;
+        var w0: u32 = 4;
+        var z1: u32 = 5;
+        var w1: u32 = 6;
+        var dst: [2]Pair = .{ .{ .a = &z0, .b = &w0 }, .{ .a = &z1, .b = &w1 } };
+        {
+            const src: [1]Pair = .{ .{ .a = &x, .b = &y } };
+            @memcpy(dst[0..1], &src); //~ ERROR: zest.core.unsafe_mem
+        }
+        const pa = dst[0].a;
+        x = 99;
+        pa.* = 42;
+        std.mem.doNotOptimizeAway(&dst);
+        std.mem.doNotOptimizeAway(x);
+        std.mem.doNotOptimizeAway(y);
+        std.mem.doNotOptimizeAway(z0);
+        std.mem.doNotOptimizeAway(w0);
+        std.mem.doNotOptimizeAway(z1);
+        std.mem.doNotOptimizeAway(w1);
+    }
+};
+
+const case_mutate_arraylist_while_sliced = struct {
+
+    fn bad() !u32 {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(u32) = .empty;
+        defer list.deinit(alloc);
+        try list.append(alloc, 10);
+        const first_ref: *const u32 = &list.items[0];
+        for (0..32) |i| {
+            try list.append(alloc, @intCast(i)); //~ ERROR: zest.core.alias_conflict
+        }
+        return first_ref.*;
+    }
+
+    pub fn zest_entry() void {
+        const v = bad() catch return;
+        std.mem.doNotOptimizeAway(v);
+    }
+};
+
+const case_out_slice_array_copy_alias = struct {
+
+    pub fn zest_entry() void {
+        var buf1 = [_]u8{ 0, 0, 0, 0 };
+        var buf2 = [_]u8{ 0, 0, 0, 0 };
+        var outs = [2]std.zest.OutSlice(u8){
+            std.zest.OutSlice(u8).init(&buf1),
+            std.zest.OutSlice(u8).init(&buf2),
+        };
+        outs[0].append(1) catch {};
+        const o2 = outs;
+        const w = o2[0].written();
+        buf1[0] = 1; //~ ERROR: zest.core.alias_conflict
+        std.mem.doNotOptimizeAway(w);
+    }
+};
+
+const case_out_slice_struct_wrapped_alias = struct {
+
+    fn mutateBoth(a: []u8, b: []u8) void {
+        a[0] += 1;
+        b[0] += 2;
+    }
+
+    pub fn zest_entry() void {
+        var buf = [_]u8{ 0, 0, 0, 0 };
+        var s = .{ .out = std.zest.OutSlice(u8).init(&buf) };
+        mutateBoth(s.out.writtenMut(), &buf); //~ ERROR: zest.core.alias_conflict
+        std.mem.doNotOptimizeAway(s);
+    }
+};
+
+const case_overlapping_mut_slices = struct {
+
+    fn writeBoth(a: []u8, b: []u8) void {
+        a[4] = 1;
+        b[0] = 2;
+    }
+
+    fn bad() u8 {
+        var buf: [10]u8 = @splat(0);
+        const left = buf[0..6];
+        const right = buf[4..10]; //~ ERROR: zest.core.alias_conflict
+        writeBoth(left, right);
+        return buf[4];
+    }
+
+    pub fn zest_entry() void {
+        std.mem.doNotOptimizeAway(bad());
+    }
+};
+
+const case_self_method_mut_slice_overlap = struct {
+
+    const Pool = struct {
+        springs: [4]u32 = .{ 10, 20, 30, 40 },
+        tag: u32 = 1,
+
+        fn mutEntries(self: *const Pool, entries: []u32) void {
+            entries[0] = self.tag;
+        }
+
+        fn badCall(self: *Pool) void {
+            self.mutEntries(self.springs[0..4]); //~ ERROR: zest.core.alias_conflict
+        }
+    };
+
+    pub fn zest_entry() void {
+        var p: Pool = .{};
+        p.badCall();
+        std.mem.doNotOptimizeAway(&p);
+    }
+};
+
+pub fn main() void {
+    case_array_mal_slice_uaf.zest_entry();
+    case_bounded_array_slice_mut_alias.zest_entry();
+    case_copy_forwards_arraylist_append_uaf.zest_entry();
+    case_copy_forwards_dyn_idx_array_unrelated.zest_entry();
+    case_copy_forwards_may_alias_dest.zest_entry();
+    case_copy_forwards_mut_ptr_elem_alias.zest_entry();
+    case_copy_forwards_mut_slice_overlap.zest_entry();
+    case_copy_forwards_opaque_pair_unrelated.zest_entry();
+    case_copy_forwards_owner_overwrite.zest_entry();
+    case_copy_forwards_rhs_mut_overlap.zest_entry();
+    case_copy_forwards_struct_unrelated_field.zest_entry();
+    case_copy_forwards_with_other_live_borrow.zest_entry();
+    case_many_ptr_matrix_slice_alias.zest_entry();
+    case_memcpy_mut_ptr_slice_read_conflict.zest_entry();
+    case_memcpy_overlapping.zest_entry();
+    case_memcpy_ptr_array_alias.zest_entry();
+    case_memcpy_single_elem_array_alias.zest_entry();
+    case_mutate_arraylist_while_sliced.zest_entry();
+    case_out_slice_array_copy_alias.zest_entry();
+    case_out_slice_struct_wrapped_alias.zest_entry();
+    case_overlapping_mut_slices.zest_entry();
+    case_self_method_mut_slice_overlap.zest_entry();
+}

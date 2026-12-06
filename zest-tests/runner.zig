@@ -3,11 +3,19 @@ const Io = std.Io;
 const Dir = Io.Dir;
 const mem = std.mem;
 
+const ExpectedLineError = struct {
+    line: usize,
+    code: ?[]const u8,
+};
+
 const TestCase = struct {
     rel_path: []const u8,
     abs_path: []const u8,
     expect_error: ?[]const u8,
     expect_core_error: ?[]const u8,
+    expect_multi: bool = false,
+    expected_errors: []const ExpectedLineError = &.{},
+    check_count: usize = 1,
     core_skip: ?[]const u8,
     core_only: bool,
     pass_num: u32,
@@ -135,8 +143,11 @@ pub fn main(init: std.process.Init) !void {
         fatal("no test cases matched", .{});
     }
 
+    var total_checks_all: usize = 0;
+    for (cases) |tc| total_checks_all += tc.check_count;
+
     const mode_label = if (verify_baseline) "BASELINE (Zig 0.17.1)" else "ZEST";
-    std.debug.print("Running {d} tests in {s} mode using {s}...\n", .{ cases.len, mode_label, compiler });
+    std.debug.print("Running {d} test files ({d} checks) in {s} mode using {s}...\n", .{ cases.len, total_checks_all, mode_label, compiler });
 
     const work_root = try Dir.path.join(arena, &.{ cwd_path, ".zig-cache", "zest-test-work" });
     try Dir.cwd().deleteTree(io, work_root);
@@ -165,7 +176,10 @@ pub fn main(init: std.process.Init) !void {
     var passed: usize = 0;
     var failed: usize = 0;
     var skipped: usize = 0;
+    var passed_checks: usize = 0;
+    var total_checks: usize = 0;
     for (results) |r| {
+        total_checks += r.case.check_count;
         if (r.skipped) {
             skipped += 1;
             if (verbose) {
@@ -173,8 +187,9 @@ pub fn main(init: std.process.Init) !void {
             }
         } else if (r.passed) {
             passed += 1;
+            passed_checks += r.case.check_count;
             if (verbose) {
-                std.debug.print("[PASS] {s}\n", .{r.case.rel_path});
+                std.debug.print("[PASS] {s} ({d} checks)\n", .{ r.case.rel_path, r.case.check_count });
             }
         } else {
             failed += 1;
@@ -183,7 +198,7 @@ pub fn main(init: std.process.Init) !void {
                 var lines = mem.splitScalar(u8, r.detail, '\n');
                 var count: usize = 0;
                 while (lines.next()) |line| : (count += 1) {
-                    if (count >= 12) break;
+                    if (count >= 20) break;
                     std.debug.print("       {s}\n", .{line});
                 }
             }
@@ -193,7 +208,7 @@ pub fn main(init: std.process.Init) !void {
     if (!verify_baseline) {
         try printBreakdown(arena, results);
     }
-    std.debug.print("\nSummary ({s}): {d}/{d} passed, {d} failed, {d} skipped\n", .{ mode_label, passed, results.len, failed, skipped });
+    std.debug.print("\nSummary ({s}): {d}/{d} files passed ({d}/{d} checks), {d} failed, {d} skipped\n", .{ mode_label, passed, results.len, passed_checks, total_checks, failed, skipped });
     if (failed > 0) std.process.exit(1);
 }
 
@@ -204,6 +219,7 @@ fn printBreakdown(arena: mem.Allocator, results: []const TestResult) !void {
         passed: usize = 0,
         failed: usize = 0,
         skipped: usize = 0,
+        checks: usize = 0,
     };
     var cats: std.ArrayList(CatStat) = .empty;
 
@@ -231,6 +247,7 @@ fn printBreakdown(arena: mem.Allocator, results: []const TestResult) !void {
         }
         const cs = &cats.items[cat_idx.?];
         cs.total += 1;
+        cs.checks += r.case.check_count;
         if (r.skipped) {
             cs.skipped += 1;
         } else if (r.passed) {
@@ -262,8 +279,8 @@ fn printBreakdown(arena: mem.Allocator, results: []const TestResult) !void {
 
     std.debug.print("\nPer-category breakdown (ZEST):\n", .{});
     for (cats.items) |c| {
-        std.debug.print("  {s}: total={d}, passed={d}, failed={d}, skipped={d}\n", .{
-            c.name, c.total, c.passed, c.failed, c.skipped,
+        std.debug.print("  {s}: files={d} (passed={d}, failed={d}, skipped={d}), checks={d}\n", .{
+            c.name, c.total, c.passed, c.failed, c.skipped, c.checks,
         });
     }
 
@@ -389,7 +406,49 @@ fn runOneCase(
     };
     const has_panic = mem.indexOf(u8, combined, "panic:") != null;
 
-    if (tc.expect_error != null) {
+    if (tc.expect_multi) {
+        if (exited_ok) {
+            return .{
+                .case = tc,
+                .passed = false,
+                .error_code = "EXIT=0",
+                .detail = try std.fmt.allocPrint(gpa, "EXIT=0: expected {d} errors, but compiled cleanly!", .{tc.expected_errors.len}),
+            };
+        }
+        if (is_signal_or_crash or has_panic) {
+            return .{
+                .case = tc,
+                .passed = false,
+                .error_code = "PANIC/CRASH",
+                .detail = try std.fmt.allocPrint(gpa, "compiler panicked/crashed ({f}):\n{s}", .{ res.term, trimmed }),
+            };
+        }
+        const basename = Dir.path.basename(tc.rel_path);
+        var missed_buf: std.ArrayList(u8) = .empty;
+        var missed_count: usize = 0;
+        for (tc.expected_errors) |exp| {
+            const matched = try stderrHasLineError(a, res.stderr, basename, exp.line, exp.code);
+            if (!matched) {
+                missed_count += 1;
+                if (exp.code) |code| {
+                    try missed_buf.appendSlice(a, try std.fmt.allocPrint(a, "  missed line {d}: expected '{s}'\n", .{ exp.line, code }));
+                } else {
+                    try missed_buf.appendSlice(a, try std.fmt.allocPrint(a, "  missed line {d}: expected any zest error\n", .{exp.line}));
+                }
+            }
+        }
+        if (missed_count == 0) {
+            return .{ .case = tc, .passed = true };
+        }
+        return .{
+            .case = tc,
+            .passed = false,
+            .error_code = "MISSED-LINE",
+            .detail = try std.fmt.allocPrint(gpa, "{d}/{d} expected error line(s) missing:\n{s}--- stderr ---\n{s}", .{
+                missed_count, tc.expected_errors.len, missed_buf.items, trimmed,
+            }),
+        };
+    } else if (tc.expect_error != null) {
         if (exited_ok) {
             return .{
                 .case = tc,
@@ -418,11 +477,7 @@ fn runOneCase(
                 .detail = try std.fmt.allocPrint(gpa, "failed ({s}), but stderr missing EXPECT-CORE-ERROR '{s}':\n{s}", .{ err_code, expected_core, trimmed }),
             };
         }
-        const has_zest_core = mem.indexOf(u8, res.stderr, "zest.core.") != null;
-        const has_zest_raw = mem.indexOf(u8, res.stderr, "zest.raw.") != null;
-        const has_zest_uninit = mem.indexOf(u8, res.stderr, "zest.uninit.") != null;
-        const has_expired = mem.indexOf(u8, res.stderr, "returning address of expired local variable") != null;
-        if (has_zest_core or has_zest_raw or has_zest_uninit or has_expired) {
+        if (isValidZestError(res.stderr)) {
             return .{ .case = tc, .passed = true };
         }
         const err_code = extractErrorCode(res.stderr);
@@ -445,6 +500,30 @@ fn runOneCase(
             .detail = try std.fmt.allocPrint(gpa, "expected OK, but failed ({s}, {f}):\n{s}", .{ err_code, res.term, trimmed }),
         };
     }
+}
+
+fn isValidZestError(text: []const u8) bool {
+    return mem.indexOf(u8, text, "zest.core.") != null or
+        mem.indexOf(u8, text, "zest.raw.") != null or
+        mem.indexOf(u8, text, "zest.uninit.") != null or
+        mem.indexOf(u8, text, "returning address of expired local variable") != null;
+}
+
+fn stderrHasLineError(a: mem.Allocator, stderr: []const u8, basename: []const u8, line_num: usize, expected_code: ?[]const u8) !bool {
+    const needle = try std.fmt.allocPrint(a, "{s}:{d}:", .{ basename, line_num });
+    var lines = mem.splitScalar(u8, stderr, '\n');
+    while (lines.next()) |line| {
+        const idx = mem.indexOf(u8, line, needle) orelse continue;
+        const after_line = line[idx + needle.len ..];
+        const err_idx = mem.indexOf(u8, after_line, "error:") orelse continue;
+        const after_err = after_line[err_idx + "error:".len ..];
+        if (expected_code) |code| {
+            if (mem.indexOf(u8, after_err, code) != null) return true;
+        } else {
+            if (isValidZestError(after_err)) return true;
+        }
+    }
+    return false;
 }
 
 fn extractErrorCode(stderr: []const u8) []const u8 {
@@ -514,6 +593,8 @@ fn parseCase(arena: mem.Allocator, io: Io, rel: []const u8, abs: []const u8) !Te
     const content = try Dir.cwd().readFileAlloc(io, abs, arena, .unlimited);
     var expect_error: ?[]const u8 = null;
     var expect_core_error: ?[]const u8 = null;
+    var expect_multi = false;
+    var checks_header: ?usize = null;
     var core_skip: ?[]const u8 = null;
     var core_only = false;
     var expect_ok = false;
@@ -530,6 +611,11 @@ fn parseCase(arena: mem.Allocator, io: Io, rel: []const u8, abs: []const u8) !Te
         } else if (mem.startsWith(u8, line, "// EXPECT-CORE-ERROR:")) {
             const rest = mem.trim(u8, line["// EXPECT-CORE-ERROR:".len..], " \t");
             expect_core_error = rest;
+        } else if (mem.startsWith(u8, line, "// EXPECT-MULTI")) {
+            expect_multi = true;
+        } else if (mem.startsWith(u8, line, "// CHECKS:")) {
+            const rest = mem.trim(u8, line["// CHECKS:".len..], " \t");
+            checks_header = try std.fmt.parseInt(usize, rest, 10);
         } else if (mem.startsWith(u8, line, "// CORE-SKIP:")) {
             const rest = mem.trim(u8, line["// CORE-SKIP:".len..], " \t");
             core_skip = rest;
@@ -543,14 +629,49 @@ fn parseCase(arena: mem.Allocator, io: Io, rel: []const u8, abs: []const u8) !Te
         }
     }
 
-    if (expect_error == null and !expect_ok) {
-        fatal("{s}: missing '// EXPECT-ERROR:' or '// EXPECT-OK'", .{rel});
+    var expected_errors: std.ArrayList(ExpectedLineError) = .empty;
+    if (expect_multi) {
+        var all_lines = mem.splitScalar(u8, content, '\n');
+        var line_num: usize = 1;
+        while (all_lines.next()) |raw| : (line_num += 1) {
+            var target_line: usize = 0;
+            var after_marker: ?[]const u8 = null;
+            if (mem.indexOf(u8, raw, "//~^ ERROR")) |pos| {
+                if (line_num <= 1) fatal("{s}:1: '//~^ ERROR' cannot appear on line 1", .{rel});
+                target_line = line_num - 1;
+                after_marker = raw[pos + "//~^ ERROR".len ..];
+            } else if (mem.indexOf(u8, raw, "//~ ERROR")) |pos| {
+                target_line = line_num;
+                after_marker = raw[pos + "//~ ERROR".len ..];
+            }
+            if (after_marker) |am| {
+                const trimmed_am = mem.trim(u8, am, " \t\r");
+                const code: ?[]const u8 = if (trimmed_am.len > 0 and trimmed_am[0] == ':') blk: {
+                    const c = mem.trim(u8, trimmed_am[1..], " \t\r");
+                    break :blk if (c.len > 0) c else null;
+                } else null;
+                try expected_errors.append(arena, .{
+                    .line = target_line,
+                    .code = code,
+                });
+            }
+        }
+        if (expected_errors.items.len == 0) {
+            fatal("{s}: '// EXPECT-MULTI' has no '//~ ERROR' markers", .{rel});
+        }
+    } else if (expect_error == null and !expect_ok) {
+        fatal("{s}: missing '// EXPECT-ERROR:', '// EXPECT-MULTI', or '// EXPECT-OK'", .{rel});
     }
+
+    const check_count = if (expect_multi) expected_errors.items.len else (checks_header orelse 1);
     return .{
         .rel_path = rel,
         .abs_path = abs,
         .expect_error = expect_error,
         .expect_core_error = expect_core_error,
+        .expect_multi = expect_multi,
+        .expected_errors = expected_errors.items,
+        .check_count = check_count,
         .core_skip = core_skip,
         .core_only = core_only,
         .pass_num = pass_num,

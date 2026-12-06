@@ -1,0 +1,258 @@
+// EXPECT-MULTI
+// PASS: 2
+// DESC: Compacted 02_escape_lifetime/escape_containers_and_globals (15 cases)
+
+const std = @import("std");
+const case_arena_ctx_struct_escape = struct {
+
+    const AllocCtx = struct { a: std.mem.Allocator };
+
+    fn allocFromCtx(ctx: AllocCtx) ![]u8 {
+        return try ctx.a.alloc(u8, 8); //~ ERROR: zest.core.raw_alloc
+    }
+
+    fn badCtxArena() ![]u8 {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const s = try allocFromCtx(.{ .a = arena.allocator() });
+        @memset(s, 2);
+        return s;
+    }
+
+    pub fn zest_entry() anyerror!void {
+        std.mem.doNotOptimizeAway((try badCtxArena())[0]);
+    }
+};
+
+const case_arena_slice_escapes_deinit = struct {
+
+    fn bad() ![]u8 {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const slice = try arena.allocator().alloc(u8, 32); //~ ERROR: zest.core.raw_alloc
+        @memset(slice, 1);
+        return slice;
+    }
+
+    pub fn zest_entry() void {
+        const s = bad() catch return;
+        std.mem.doNotOptimizeAway(s);
+    }
+};
+
+const case_atomic_store_block_scope_escape = struct {
+
+    fn badAtomicBlockScopeDeref() u32 {
+        var a = std.atomic.Value(?*u32).init(null); //~ ERROR: zest.core.type_wall
+        {
+            var inner: u32 = 42;
+            a.store(&inner, .seq_cst);
+        }
+        return a.load(.seq_cst).?.*;
+    }
+
+    pub fn zest_entry() void {
+        std.mem.doNotOptimizeAway(badAtomicBlockScopeDeref());
+    }
+};
+
+const case_bounded_array_ptr_out_param_escape = struct {
+
+    fn bad(out: *std.zest.BoundedArray(*u32, 4)) void { //~ ERROR: zest.core.type_wall
+        var x: u32 = 42;
+        out.append(&x) catch {};
+    }
+
+    pub fn zest_entry() void {
+        var ba = std.zest.BoundedArray(*u32, 4).init();
+        bad(&ba);
+        std.mem.doNotOptimizeAway(ba.constSlice());
+    }
+};
+
+const case_bounded_array_slice_escape = struct {
+
+    fn bad() []const u32 {
+        var ba = std.zest.BoundedArray(u32, 4).init();
+        ba.append(1) catch return &.{};
+        return ba.constSlice(); //~ ERROR: zest.core.dangling_return
+    }
+
+    pub fn zest_entry() void {
+        std.mem.doNotOptimizeAway(bad());
+    }
+};
+
+const case_by_val_struct_out_param_escape = struct {
+
+    const OutBox = struct { out: *?*const u32 };
+
+    fn badOutBoxParamEscape(box: OutBox) void { //~ ERROR: zest.core.type_wall
+        var x: u32 = 42;
+        box.out.* = &x;
+    }
+
+    pub fn zest_entry() void {
+        var outer: ?*const u32 = null;
+        badOutBoxParamEscape(.{ .out = &outer });
+        std.mem.doNotOptimizeAway(outer.?.*);
+    }
+};
+
+const case_out_slice_append_stack_escape = struct {
+
+    fn badOutSliceAppend(buf: []?*u32) void { //~ ERROR: zest.core.type_wall
+        var out = std.zest.OutSlice(?*u32).init(buf);
+        var x: u32 = 42;
+        out.append(&x) catch {};
+    }
+
+    pub fn zest_entry() void {
+        var buf: [4]?*u32 = .{ null, null, null, null };
+        badOutSliceAppend(&buf);
+        std.mem.doNotOptimizeAway(buf[0].?.*);
+    }
+};
+
+const case_out_slice_escape = struct {
+
+    fn bad() []const u8 {
+        var backing: [16]u8 = @splat(0);
+        var out = std.zest.OutSlice(u8).init(&backing);
+        out.append('a') catch {};
+        return out.written(); //~ ERROR: zest.core.return_borrow
+    }
+
+    pub fn zest_entry() void {
+        const s = bad();
+        std.mem.doNotOptimizeAway(s);
+    }
+};
+
+const case_return_local_slice = struct {
+
+    fn bad() []u8 {
+        var buf = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+        return buf[0..4]; //~ ERROR: zest.core.return_borrow
+    }
+
+    pub fn zest_entry() void {
+        const s = bad();
+        std.mem.doNotOptimizeAway(s);
+    }
+};
+
+const case_return_temp_slice = struct {
+
+    fn makeArray(seed: u8) [4]u8 {
+        return .{ seed, seed +% 1, seed +% 2, seed +% 3 };
+    }
+
+    fn bad(seed: u8) []const u8 {
+        var tmp = makeArray(seed);
+        return tmp[1..3]; //~ ERROR: zest.core.return_borrow
+    }
+
+    pub fn zest_entry() void {
+        var s: u8 = 5;
+        std.mem.doNotOptimizeAway(&s);
+        std.mem.doNotOptimizeAway(bad(s));
+    }
+};
+
+const case_store_inner_block_ptr = struct {
+
+    fn bad() u32 {
+        var outer: ?*const u32 = null;
+        {
+            var inner: u32 = 99;
+            outer = &inner; //~ ERROR: zest.core.reassigned_ref
+        }
+        return outer.?.*;
+    }
+
+    pub fn zest_entry() void {
+        std.mem.doNotOptimizeAway(bad());
+    }
+};
+
+const case_store_local_ptr_in_global = struct {
+
+    var g_ptr: ?*u32 = null;
+
+    fn bad() void {
+        var local: u32 = 123;
+        g_ptr = &local; //~ ERROR: zest.core.global_mut
+    }
+
+    pub fn zest_entry() void {
+        bad();
+        std.mem.doNotOptimizeAway(g_ptr);
+    }
+};
+
+const case_store_local_slice_in_out_param = struct {
+
+    fn bad(out: *[]const u8) void { //~ ERROR: zest.core.type_wall
+        var buf = [_]u8{ 'a', 'b', 'c', 'd' };
+        out.* = buf[0..];
+    }
+
+    pub fn zest_entry() void {
+        var view: []const u8 = "";
+        bad(&view);
+        std.mem.doNotOptimizeAway(view);
+    }
+};
+
+const case_store_ref_in_struct_return = struct {
+
+    const View = struct {
+        data: []const u8,
+    };
+
+    fn bad() View {
+        var buf = [_]u8{ 10, 20, 30, 40 };
+        return .{ .data = buf[0..] }; //~ ERROR: zest.core.return_borrow
+    }
+
+    pub fn zest_entry() void {
+        const v = bad();
+        std.mem.doNotOptimizeAway(v);
+    }
+};
+
+const case_union_arena_allocator_escape = struct {
+
+    const ArenaUnion = union(enum) { arena: std.heap.ArenaAllocator, none: void };
+
+    fn badUnionArena() ![]u8 {
+        var u: ArenaUnion = .{ .arena = .init(std.heap.page_allocator) };
+        defer u.arena.deinit();
+        const s = try u.arena.allocator().alloc(u8, 8); //~ ERROR: zest.core.raw_alloc
+        @memset(s, 7);
+        return s;
+    }
+
+    pub fn zest_entry() anyerror!void {
+        std.mem.doNotOptimizeAway((try badUnionArena())[0]);
+    }
+};
+
+pub fn main() void {
+    case_arena_ctx_struct_escape.zest_entry() catch {};
+    case_arena_slice_escapes_deinit.zest_entry();
+    case_atomic_store_block_scope_escape.zest_entry();
+    case_bounded_array_ptr_out_param_escape.zest_entry();
+    case_bounded_array_slice_escape.zest_entry();
+    case_by_val_struct_out_param_escape.zest_entry();
+    case_out_slice_append_stack_escape.zest_entry();
+    case_out_slice_escape.zest_entry();
+    case_return_local_slice.zest_entry();
+    case_return_temp_slice.zest_entry();
+    case_store_inner_block_ptr.zest_entry();
+    case_store_local_ptr_in_global.zest_entry();
+    case_store_local_slice_in_out_param.zest_entry();
+    case_store_ref_in_struct_return.zest_entry();
+    case_union_arena_allocator_escape.zest_entry() catch {};
+}

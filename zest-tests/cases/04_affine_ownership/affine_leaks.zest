@@ -1,0 +1,434 @@
+// EXPECT-MULTI
+// PASS: 3
+// DESC: Compacted 04_affine_ownership/affine_leaks (25 cases)
+
+const std = @import("std");
+const case_helper_value_struct_alloc_leak = struct {
+
+    const Box = struct { buf: []u8 };
+
+    fn makeBox(alloc: std.mem.Allocator) !Box {
+        return .{ .buf = try alloc.alloc(u8, 16) }; //~ ERROR: zest.core.raw_alloc
+    }
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const b = makeBox(alloc) catch return;
+        b.buf[0] = 7;
+        std.mem.doNotOptimizeAway(b.buf[0]);
+    }
+};
+
+const case_leak_alloc_no_free = struct {
+
+    fn bad() !u8 {
+        const alloc = std.heap.page_allocator;
+        const buf = try alloc.alloc(u8, 64); //~ ERROR: zest.core.raw_alloc
+        buf[0] = 5;
+        return buf[0];
+    }
+
+    pub fn zest_entry() void {
+        const v = bad() catch return;
+        std.mem.doNotOptimizeAway(v);
+    }
+};
+
+const case_leak_append_n_times_inline = struct {
+
+    fn bad(alloc: std.mem.Allocator) !usize {
+        var list: std.ArrayList(u32) = .empty;
+        try list.appendNTimes(alloc, 42, 4);
+        return list.items.len; //~ ERROR: zest.core.leak
+    }
+
+    pub fn zest_entry() void {
+        const n = bad(std.heap.page_allocator) catch return;
+        std.mem.doNotOptimizeAway(n);
+    }
+};
+
+const case_leak_arena_no_deinit = struct {
+
+    fn bad() !u8 {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        const s = try arena.allocator().alloc(u8, 8); //~ ERROR: zest.core.raw_alloc
+        s[0] = 1;
+        return s[0];
+    }
+
+    pub fn zest_entry() void {
+        const v = bad() catch return;
+        std.mem.doNotOptimizeAway(v);
+    }
+};
+
+const case_leak_arraylist_overwrite_empty = struct {
+
+    fn bad(alloc: std.mem.Allocator) !void {
+        var list: std.ArrayList(u32) = .empty;
+        try list.append(alloc, 1);
+        list = .empty; //~ ERROR: zest.core.leak
+        list.deinit(alloc);
+    }
+
+    pub fn zest_entry() void {
+        bad(std.heap.page_allocator) catch return;
+    }
+};
+
+const case_leak_conditional_return_select = struct {
+
+    fn bad(alloc: std.mem.Allocator, cond: bool) ![]u8 {
+        const b1 = try alloc.alloc(u8, 8); //~ ERROR: zest.core.raw_alloc
+        errdefer alloc.free(b1);
+        const b2 = try alloc.alloc(u8, 8);
+        return if (cond) b1 else b2;
+    }
+
+    pub fn zest_entry() void {
+        var c: bool = true;
+        std.mem.doNotOptimizeAway(&c);
+        const b = bad(std.heap.page_allocator, c) catch return;
+        std.heap.page_allocator.free(b);
+    }
+};
+
+const case_leak_early_return = struct {
+
+    fn bad(flag: bool) !u8 {
+        const alloc = std.heap.page_allocator;
+        const buf = try alloc.alloc(u8, 64); //~ ERROR: zest.core.raw_alloc
+        buf[0] = 1;
+        if (flag) return 0;
+        const res = buf[0];
+        alloc.free(buf);
+        return res;
+    }
+
+    pub fn zest_entry() void {
+        var f: bool = false;
+        std.mem.doNotOptimizeAway(&f);
+        const v = bad(f) catch return;
+        std.mem.doNotOptimizeAway(v);
+    }
+};
+
+const case_leak_out_param_conditional_select = struct {
+
+    fn bad(alloc: std.mem.Allocator, cond: bool) ![]u8 {
+        const b1 = try alloc.alloc(u8, 8); //~ ERROR: zest.core.raw_alloc
+        errdefer alloc.free(b1);
+        const b2 = try alloc.alloc(u8, 8);
+        var out: []u8 = b1;
+        if (!cond) {
+            out = b2;
+        }
+        return out;
+    }
+
+    pub fn zest_entry() void {
+        var c: bool = true;
+        std.mem.doNotOptimizeAway(&c);
+        const out = bad(std.heap.page_allocator, c) catch return;
+        std.heap.page_allocator.free(out);
+    }
+};
+
+const case_leak_overwrite_owned = struct {
+
+    fn bad() !void {
+        const alloc = std.heap.page_allocator;
+        var buf = try alloc.alloc(u8, 16); //~ ERROR: zest.core.raw_alloc
+        buf = try alloc.alloc(u8, 32);
+        alloc.free(buf);
+    }
+
+    pub fn zest_entry() void {
+        bad() catch return;
+    }
+};
+
+const case_leak_struct_embedded_arraylist = struct {
+
+    const Wrapper = struct { list: std.ArrayList(u32) };
+
+    fn bad(alloc: std.mem.Allocator) !usize {
+        var w: Wrapper = .{ .list = .empty };
+        try w.list.append(alloc, 1);
+        return w.list.items.len; //~ ERROR: zest.core.leak
+    }
+
+    pub fn zest_entry() void {
+        const n = bad(std.heap.page_allocator) catch return;
+        std.mem.doNotOptimizeAway(n);
+    }
+};
+
+const case_leak_to_owned_slice_try = struct {
+
+    fn bad(alloc: std.mem.Allocator) ![]u32 {
+        var list: std.ArrayList(u32) = .empty;
+        try list.append(alloc, 1);
+        return try list.toOwnedSlice(alloc); //~ ERROR: zest.core.raw_alloc
+    }
+
+    pub fn zest_entry() void {
+        const s = bad(std.heap.page_allocator) catch return;
+        std.heap.page_allocator.free(s);
+    }
+};
+
+const case_leak_try_error_path = struct {
+
+    fn mightFail(fail: bool) !u8 {
+        if (fail) return error.Boom;
+        return 42;
+    }
+
+    fn bad(fail: bool) !u8 {
+        const alloc = std.heap.page_allocator;
+        const buf = try alloc.alloc(u8, 64); //~ ERROR: zest.core.raw_alloc
+        const v = try mightFail(fail);
+        buf[0] = v;
+        const res = buf[0];
+        alloc.free(buf);
+        return res;
+    }
+
+    pub fn zest_entry() void {
+        var f: bool = false;
+        std.mem.doNotOptimizeAway(&f);
+        const v = bad(f) catch return;
+        std.mem.doNotOptimizeAway(v);
+    }
+};
+
+const case_leak_try_via_var_errunion = struct {
+
+    fn bad(alloc: std.mem.Allocator) !u8 {
+        var eu = alloc.alloc(u8, 8); //~ ERROR: zest.core.raw_alloc
+        std.mem.doNotOptimizeAway(&eu);
+        const buf = try eu;
+        buf[0] = 5;
+        return buf[0];
+    }
+
+    pub fn zest_entry() void {
+        const v = bad(std.heap.page_allocator) catch return;
+        std.mem.doNotOptimizeAway(v);
+    }
+};
+
+const case_leak_via_slice_len = struct {
+
+    fn bad(alloc: std.mem.Allocator) !usize {
+        const buf = try alloc.alloc(u8, 16); //~ ERROR: zest.core.raw_alloc
+        return buf.len;
+    }
+
+    pub fn zest_entry() void {
+        const n = bad(std.heap.page_allocator) catch return;
+        std.mem.doNotOptimizeAway(n);
+    }
+};
+
+const case_loop_two_slot_shift_leak = struct {
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var prev1: ?[]const u8 = null;
+        var prev2: ?[]const u8 = null;
+        defer if (prev1) |p| alloc.free(p);
+        defer if (prev2) |p| alloc.free(p);
+        for (0..4) |_| {
+            const cur = alloc.alloc(u8, 8) catch return; //~ ERROR: zest.core.raw_alloc
+            prev2 = prev1;
+            prev1 = cur;
+        }
+    }
+};
+
+const case_mal_to_owned_slice_leak = struct {
+
+    const Item = struct { x: u32, y: u32 };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.MultiArrayList(Item) = .empty;
+        defer list.deinit(alloc);
+        list.append(alloc, .{ .x = 1, .y = 2 }) catch return;
+
+        const owned = list.toOwnedSlice(); //~ ERROR: zest.core.raw_alloc
+        std.mem.doNotOptimizeAway(owned.items(.x)[0]);
+    }
+};
+
+const case_partial_select_var_leak = struct {
+
+    const Box = struct { ptr: ?*u32 };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const p = alloc.create(u32) catch return; //~ ERROR: zest.core.raw_alloc
+        p.* = 5;
+        var cond: bool = false;
+        std.mem.doNotOptimizeAway(&cond);
+        var box: Box = if (cond) .{ .ptr = p } else .{ .ptr = null };
+        if (box.ptr) |q| {
+            alloc.destroy(q);
+            box.ptr = null;
+        }
+    }
+};
+
+const case_pending_errunion_overwrite_leak = struct {
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var eu: anyerror!*u32 = alloc.create(u32); //~ ERROR: zest.core.raw_alloc
+        eu = error.OutOfMemory;
+        _ = eu catch return;
+    }
+};
+
+const case_raw_alloc_leak = struct {
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const p = alloc.rawAlloc(16, .@"1", 0) orelse return; //~ ERROR: zest.core.raw_alloc
+        std.mem.doNotOptimizeAway(p);
+    }
+};
+
+const case_select_two_ptrs_leak = struct {
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const a = alloc.create(u32) catch return; //~ ERROR: zest.core.raw_alloc
+        a.* = 1;
+        const b = alloc.create(u32) catch {
+            alloc.destroy(a);
+            return;
+        };
+        b.* = 2;
+        var cond: bool = false;
+        std.mem.doNotOptimizeAway(&cond);
+        const q = if (cond) a else b;
+        alloc.destroy(q);
+    }
+};
+
+const case_slice_len_zero_before_free_leak = struct {
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var buf = alloc.alloc(u8, 16) catch return; //~ ERROR: zest.core.raw_alloc
+        buf[0] = 1;
+        buf.len = 0;
+        alloc.free(buf);
+    }
+};
+
+const case_std_fmt_alloc_print_leak = struct {
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const s = std.fmt.allocPrint(alloc, "hello {d}", .{42}) catch return; //~ ERROR: zest.core.raw_alloc
+        std.mem.doNotOptimizeAway(s[0]);
+    }
+};
+
+const case_to_owned_slice_elem_leak = struct {
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(*u32) = .empty; //~ ERROR: zest.core.type_wall
+        defer list.deinit(alloc);
+        const p = alloc.create(u32) catch return;
+        p.* = 42;
+        list.append(alloc, p) catch {
+            alloc.destroy(p);
+            return;
+        };
+        const s = list.toOwnedSlice(alloc) catch return;
+        alloc.free(s);
+    }
+};
+
+const case_unrelated_optional_cond_leak = struct {
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var cond: bool = true;
+        var cond2: bool = false;
+        std.mem.doNotOptimizeAway(&cond);
+        std.mem.doNotOptimizeAway(&cond2);
+
+        var p: ?*u32 = null;
+        if (cond) {
+            p = alloc.create(u32) catch return;
+            p.?.* = 7;
+        }
+        const q: ?*u32 = if (cond2) p else null;
+        if (q) |_| {
+            if (p) |pp| alloc.destroy(pp);
+        } else {
+            std.mem.doNotOptimizeAway(p); //~ ERROR: zest.uninit.conditional
+        }
+    }
+};
+
+const case_zir_if_else_return_both_leak = struct {
+
+    fn allocCond(alloc: std.mem.Allocator, flag: bool) !*u32 {
+        if (flag) {
+            const a = try alloc.create(u32); //~ ERROR: zest.core.raw_alloc
+            a.* = 1;
+            return a;
+        } else {
+            const b = try alloc.create(u32);
+            b.* = 2;
+            const c = try alloc.create(u32);
+            c.* = 3;
+            std.mem.doNotOptimizeAway(c.*);
+            return b;
+        }
+    }
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var f: bool = false;
+        std.mem.doNotOptimizeAway(&f);
+        const p = allocCond(alloc, f) catch return;
+        alloc.destroy(p);
+    }
+};
+
+pub fn main() void {
+    case_helper_value_struct_alloc_leak.zest_entry();
+    case_leak_alloc_no_free.zest_entry();
+    case_leak_append_n_times_inline.zest_entry();
+    case_leak_arena_no_deinit.zest_entry();
+    case_leak_arraylist_overwrite_empty.zest_entry();
+    case_leak_conditional_return_select.zest_entry();
+    case_leak_early_return.zest_entry();
+    case_leak_out_param_conditional_select.zest_entry();
+    case_leak_overwrite_owned.zest_entry();
+    case_leak_struct_embedded_arraylist.zest_entry();
+    case_leak_to_owned_slice_try.zest_entry();
+    case_leak_try_error_path.zest_entry();
+    case_leak_try_via_var_errunion.zest_entry();
+    case_leak_via_slice_len.zest_entry();
+    case_loop_two_slot_shift_leak.zest_entry();
+    case_mal_to_owned_slice_leak.zest_entry();
+    case_partial_select_var_leak.zest_entry();
+    case_pending_errunion_overwrite_leak.zest_entry();
+    case_raw_alloc_leak.zest_entry();
+    case_select_two_ptrs_leak.zest_entry();
+    case_slice_len_zero_before_free_leak.zest_entry();
+    case_std_fmt_alloc_print_leak.zest_entry();
+    case_to_owned_slice_elem_leak.zest_entry();
+    case_unrelated_optional_cond_leak.zest_entry();
+    case_zir_if_else_return_both_leak.zest_entry();
+}

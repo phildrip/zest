@@ -1,0 +1,456 @@
+// EXPECT-MULTI
+// PASS: 2
+// DESC: Compacted 03_aliasing/alias_slices_and_memcpy_2 (22 cases)
+
+const std = @import("std");
+const case_slice_and_parent_mut_call = struct {
+
+    fn touch(whole: *[8]u8, sub: []u8) void {
+        whole[0] = 1;
+        sub[0] = 2;
+    }
+
+    fn bad() u8 {
+        var arr: [8]u8 = @splat(0);
+        touch(&arr, arr[0..4]); //~ ERROR: zest.core.alias_conflict
+        return arr[0];
+    }
+
+    pub fn zest_entry() void {
+        std.mem.doNotOptimizeAway(bad());
+    }
+};
+
+const case_slice_elem_val_local_mut_alias = struct {
+
+    fn mutateBoth(a: *u32, b: *u32) void {
+        a.* = 1;
+        b.* = 2;
+    }
+
+    pub fn zest_entry() void {
+        var x: u32 = 5;
+        var buf = [_]*u32{&x};
+        const s: []*u32 = &buf; //~ ERROR: zest.core.type_wall
+        const p = s[0];
+        const q = s[0];
+        mutateBoth(p, q);
+        std.mem.doNotOptimizeAway(x);
+    }
+};
+
+const case_slice_field_mut_ptr_elem_alias = struct {
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var x: u32 = 10;
+        var list: std.ArrayList(*u32) = .empty; //~ ERROR: zest.core.type_wall
+        defer list.deinit(alloc);
+        list.append(alloc, &x) catch return;
+
+        const s1 = list.items;
+        const s2: []const *const u32 = list.items;
+        s1[0].* = 99;
+        std.mem.doNotOptimizeAway(s2[0].*);
+    }
+};
+
+const case_slice_of_wrappers_alias = struct {
+
+    const Wrapper = struct { s: []u32 };
+
+    fn alias(ws: []const Wrapper, s: []u32) void { //~ ERROR: zest.core.type_wall
+        ws[0].s[0] = 1;
+        s[1] = 2;
+    }
+
+    pub fn zest_entry() void {
+        var buf = [_]u32{ 10, 20, 30 };
+        const s: []u32 = &buf;
+        var arr = [_]Wrapper{.{ .s = s }};
+        alias(&arr, s);
+        std.mem.doNotOptimizeAway(&buf);
+    }
+};
+
+const case_slice_through_field_ptr_alias = struct {
+
+    const Holder = struct { p: *u32 };
+
+    fn takeTwo(a: *u32, b: *u32) void {
+        a.* += 1;
+        b.* += 2;
+    }
+
+    pub fn zest_entry() void {
+        var x: u32 = 10;
+        var s: Holder = .{ .p = &x };
+        const sl: []const *u32 = @as(*const [1]*u32, &s.p); //~ ERROR: zest.core.type_wall
+        takeTwo(sl[0], &x);
+        std.mem.doNotOptimizeAway(x);
+    }
+};
+
+const case_slice_through_root_ptr_alias = struct {
+
+    fn takeTwo(a: *u32, b: *u32) void {
+        a.* += 1;
+        b.* += 2;
+    }
+
+    pub fn zest_entry() void {
+        var x: u32 = 10;
+        var p: *u32 = &x;
+        const sl: []const *u32 = @as(*const [1]*u32, &p); //~ ERROR: zest.core.type_wall
+        takeTwo(sl[0], &x);
+        std.mem.doNotOptimizeAway(x);
+    }
+};
+
+const case_spill_copy_forwards_during_slice_index = struct {
+
+    pub fn zest_entry() void {
+        var queue = [_]u32{ 10, 20, 30, 40 };
+        const s: []u32 = queue[0..4];
+        const p = &s[0];
+        std.mem.copyForwards(u32, s[0..3], queue[1..4]); //~ ERROR: zest.core.alias_conflict
+        p.* = 42;
+        std.mem.doNotOptimizeAway(queue[0]);
+    }
+};
+
+const case_spill_slice_ptr_alias_call = struct {
+
+    fn aliasMutate(p: *const []u32, s: []u32) void { //~ ERROR: zest.core.type_wall
+        p.*[0] = 111;
+        s[0] = 222;
+    }
+
+    fn bad(s: []u32) void {
+        const p: *const []u32 = &s;
+        aliasMutate(p, s);
+    }
+
+    pub fn zest_entry() void {
+        var buf = [_]u32{ 1, 2, 3, 4 };
+        bad(&buf);
+        std.mem.doNotOptimizeAway(buf);
+    }
+};
+
+const case_split_at_2d_array_alias = struct {
+
+    fn mutateBoth(a: []u8, b: []u8) void {
+        a[0] += 1;
+        b[0] += 2;
+    }
+
+    pub fn zest_entry() void {
+        var mat: [4][8]u8 = @splat(@splat(0));
+        const parts = std.zest.splitAt(u8, &mat[0], 4) catch return;
+        mutateBoth(parts.right, parts.right); //~ ERROR: zest.core.alias_conflict
+        std.mem.doNotOptimizeAway(mat);
+    }
+};
+
+const case_split_at_cond_spoof_merge = struct {
+
+    fn mutateBoth(a: []u8, b: []u8) void {
+        a[0] += 1;
+        b[0] += 2;
+    }
+
+    fn badSplit(s: []u8) @TypeOf(std.zest.splitAt(u8, s, 0) catch unreachable) {
+        return .{ .left = s, .right = s }; //~ ERROR: zest.core.alias_conflict
+    }
+
+    pub fn zest_entry() void {
+        var buf = [_]u8{ 1, 2, 3, 4 };
+        var cond = false;
+        std.mem.doNotOptimizeAway(&cond);
+        const p = if (cond)
+            std.zest.splitAt(u8, &buf, 2) catch return
+        else
+            badSplit(&buf);
+        mutateBoth(p.left, p.right);
+        std.mem.doNotOptimizeAway(buf);
+    }
+};
+
+const case_split_at_field_overwrite_copy = struct {
+
+    fn mutateBoth(a: []u8, b: []u8) void {
+        a[0] += 1;
+        b[0] += 2;
+    }
+
+    pub fn zest_entry() void {
+        var buf = [_]u8{ 1, 2, 3, 4 };
+        var parts = std.zest.splitAt(u8, &buf, 2) catch return;
+        parts.right = parts.left; //~ ERROR: zest.core.reassigned_ref
+        const p2 = parts;
+        mutateBoth(p2.left, p2.right);
+        std.mem.doNotOptimizeAway(buf);
+    }
+};
+
+const case_split_at_loop_overlap = struct {
+
+    fn mutateBoth(a: []u8, b: []u8) void {
+        a[0] += 1;
+        b[0] += 2;
+    }
+
+    pub fn zest_entry() void {
+        var buf = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+        var s0: []u8 = buf[0..0];
+        var s1: []u8 = buf[0..0];
+        var i: usize = 0;
+        while (i < 2) : (i += 1) {
+            const mid: usize = if (i == 0) 2 else 6;
+            const p = std.zest.splitAt(u8, &buf, mid) catch return; //~ ERROR: zest.core.alias_conflict
+            if (i == 0) s0 = p.right else s1 = p.left;
+        }
+        mutateBoth(s0, s1);
+        std.mem.doNotOptimizeAway(buf);
+    }
+};
+
+const case_split_at_right_offset_alias = struct {
+
+    fn mutateBoth(a: *u8, b: *u8) void {
+        a.* += 1;
+        b.* += 2;
+    }
+
+    pub fn zest_entry() void {
+        var buf = [_]u8{ 1, 2, 3, 4, 5, 6 };
+        var m: usize = 1;
+        std.mem.doNotOptimizeAway(&m);
+        const p = std.zest.splitAt(u8, &buf, m) catch return;
+        mutateBoth(&p.right[0], &buf[1]); //~ ERROR: zest.core.alias_conflict
+        std.mem.doNotOptimizeAway(buf);
+    }
+};
+
+const case_split_at_spoof_zest = struct {
+
+    const zest = struct {
+        pub fn splitAt(comptime T: type, s: []T, _: usize) !struct { left: []T, right: []T } {
+            return .{ .left = s, .right = s }; //~ ERROR: zest.core.alias_conflict
+        }
+    };
+
+    fn mutateBoth(a: []u8, b: []u8) void {
+        a[0] += 1;
+        b[0] += 2;
+    }
+
+    pub fn zest_entry() void {
+        var buf = [_]u8{ 1, 2, 3, 4 };
+        const p = zest.splitAt(u8, &buf, 2) catch return;
+        mutateBoth(p.left, p.right);
+        std.mem.doNotOptimizeAway(buf);
+    }
+};
+
+const case_split_at_struct_copy_alias = struct {
+
+    fn mutateBoth(a: []u8, b: []u8) void {
+        a[0] += 1;
+        b[0] += 2;
+    }
+
+    pub fn zest_entry() void {
+        var buf = [_]u8{ 1, 2, 3, 4, 5, 6 };
+        var parts = std.zest.splitAt(u8, &buf, 3) catch return;
+        std.mem.doNotOptimizeAway(&parts);
+        const p2 = parts;
+        mutateBoth(p2.left, p2.left); //~ ERROR: zest.core.alias_conflict
+        std.mem.doNotOptimizeAway(buf);
+    }
+};
+
+const case_split_at_wrapper_cond_merge = struct {
+
+    fn mutateBoth(a: []u8, b: []u8) void {
+        a[0] += 1;
+        b[0] += 2;
+    }
+
+    fn badSplit(s: []u8) @TypeOf(std.zest.splitAt(u8, s, 0) catch unreachable) {
+        return .{ .left = s, .right = s }; //~ ERROR: zest.core.alias_conflict
+    }
+
+    pub fn zest_entry() void {
+        var buf = [_]u8{ 1, 2, 3, 4 };
+        var cond = false;
+        std.mem.doNotOptimizeAway(&cond);
+        const Wrapper = struct { p: @TypeOf(std.zest.splitAt(u8, &buf, 2) catch unreachable) };
+        var w: Wrapper = .{
+            .p = if (cond)
+                std.zest.splitAt(u8, &buf, 2) catch return
+            else
+                badSplit(&buf),
+        };
+        mutateBoth(w.p.left, w.p.right);
+        std.mem.doNotOptimizeAway(&w);
+    }
+};
+
+const case_subarray_slice_load_copy_alias = struct {
+    const Pair = struct { a: *u32, b: *u32 };
+
+    pub fn zest_entry() void {
+        var z0: u32 = 1;
+        var w0: u32 = 2;
+        var z1: u32 = 3;
+        var w1: u32 = 4;
+        var fresh: u32 = 5;
+        const arr: [2]Pair = .{ .{ .a = &z0, .b = &w0 }, .{ .a = &z1, .b = &w1 } };
+        const sub: *const [1]Pair = arr[1..2];
+        var arr2: [1]Pair = sub.*;
+        arr2[0].a = &fresh; //~ ERROR: zest.core.reassigned_ref
+        const p = arr2[0].b;
+        w1 = 99;
+        p.* = 42;
+        std.mem.doNotOptimizeAway(z0);
+        std.mem.doNotOptimizeAway(w0);
+        std.mem.doNotOptimizeAway(z1);
+        std.mem.doNotOptimizeAway(w1);
+        std.mem.doNotOptimizeAway(fresh);
+    }
+};
+
+const case_subarray_slice_store_alias = struct {
+    const Pair = struct { a: *u32, b: *u32 };
+
+    pub fn zest_entry() void {
+        var x: u32 = 1;
+        var y: u32 = 2;
+        var z0: u32 = 3;
+        var w0: u32 = 4;
+        var z1: u32 = 5;
+        var w1: u32 = 6;
+        var arr: [2]Pair = .{ .{ .a = &z0, .b = &w0 }, .{ .a = &z1, .b = &w1 } };
+        const sub: *[1]Pair = arr[1..2];
+        {
+            var tmp: [1]Pair = .{ .{ .a = &x, .b = &y } };
+            sub.* = tmp; //~ ERROR: zest.core.reassigned_ref
+            _ = &tmp;
+        }
+        const p = arr[1].b;
+        y = 99;
+        p.* = 42;
+        std.mem.doNotOptimizeAway(x);
+        std.mem.doNotOptimizeAway(y);
+        std.mem.doNotOptimizeAway(z0);
+        std.mem.doNotOptimizeAway(w0);
+        std.mem.doNotOptimizeAway(z1);
+        std.mem.doNotOptimizeAway(w1);
+    }
+};
+
+const case_subslice_call_with_subslice_arg = struct {
+
+    const Candidate = struct {
+        idx: usize,
+        frame: u64,
+    };
+
+    fn touchBoth(a: []Candidate, b: []Candidate) void {
+        a[0].frame = 1;
+        b[0].frame = 2;
+    }
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const candidates = alloc.alloc(Candidate, 8) catch return;
+        defer alloc.free(candidates);
+        candidates[0] = .{ .idx = 0, .frame = 10 };
+        candidates[1] = .{ .idx = 1, .frame = 20 };
+        var total: usize = 2;
+        total += 0;
+        const active = candidates[0..total];
+        touchBoth(active, active[0..2]);
+        std.mem.doNotOptimizeAway(active[0].frame); //~ ERROR: zest.uninit.read
+    }
+};
+
+const case_subslice_sort_block_with_second_slice = struct {
+
+    const Candidate = struct {
+        idx: usize,
+        frame: u64,
+    };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const candidates = alloc.alloc(Candidate, 8) catch return;
+        defer alloc.free(candidates);
+        candidates[0] = .{ .idx = 0, .frame = 10 };
+        candidates[1] = .{ .idx = 1, .frame = 2 };
+        var total: usize = 2;
+        total += 0;
+        const active = candidates[0..total];
+        const s2 = candidates[0..total];
+        std.sort.block(Candidate, active, @as(u64, 5), struct {
+            fn lessThan(pf: u64, a: Candidate, b: Candidate) bool {
+                const ap = a.frame >= pf;
+                const bp = b.frame >= pf;
+                if (ap != bp) return ap;
+                return a.frame > b.frame;
+            }
+        }.lessThan);
+        std.mem.doNotOptimizeAway(s2[0].frame); //~ ERROR: zest.uninit.read
+    }
+};
+
+const case_two_phase_out_slice_rhs_mut = struct {
+
+    pub fn zest_entry() void {
+        var buf = [_]u32{ 10, 20, 30, 40 };
+        var out = std.zest.OutSlice(u32).init(&buf);
+        buf[0] = blk: { //~ ERROR: zest.core.alias_conflict
+            out.append(99) catch {};
+            break :blk 42;
+        };
+        std.mem.doNotOptimizeAway(buf);
+    }
+};
+
+const case_var_slice_const_ptr_spill_alias = struct {
+
+    pub fn zest_entry() void {
+        var buf = [_]u32{ 1, 2, 3 };
+        var s: []u32 = &buf;
+        const p: *const []const u32 = &s; //~ ERROR: zest.core.unsafe_cast
+        s[0] = 99;
+        std.mem.doNotOptimizeAway(p.*[0]);
+    }
+};
+
+pub fn main() void {
+    case_slice_and_parent_mut_call.zest_entry();
+    case_slice_elem_val_local_mut_alias.zest_entry();
+    case_slice_field_mut_ptr_elem_alias.zest_entry();
+    case_slice_of_wrappers_alias.zest_entry();
+    case_slice_through_field_ptr_alias.zest_entry();
+    case_slice_through_root_ptr_alias.zest_entry();
+    case_spill_copy_forwards_during_slice_index.zest_entry();
+    case_spill_slice_ptr_alias_call.zest_entry();
+    case_split_at_2d_array_alias.zest_entry();
+    case_split_at_cond_spoof_merge.zest_entry();
+    case_split_at_field_overwrite_copy.zest_entry();
+    case_split_at_loop_overlap.zest_entry();
+    case_split_at_right_offset_alias.zest_entry();
+    case_split_at_spoof_zest.zest_entry();
+    case_split_at_struct_copy_alias.zest_entry();
+    case_split_at_wrapper_cond_merge.zest_entry();
+    case_subarray_slice_load_copy_alias.zest_entry();
+    case_subarray_slice_store_alias.zest_entry();
+    case_subslice_call_with_subslice_arg.zest_entry();
+    case_subslice_sort_block_with_second_slice.zest_entry();
+    case_two_phase_out_slice_rhs_mut.zest_entry();
+    case_var_slice_const_ptr_spill_alias.zest_entry();
+}

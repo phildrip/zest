@@ -1,0 +1,256 @@
+// EXPECT-MULTI
+// PASS: 3
+// DESC: Compacted 04_affine_ownership/affine_double_free (14 cases)
+
+const std = @import("std");
+const case_array_list_free_items_double_free = struct {
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(u32) = .empty;
+        list.append(alloc, 1) catch return;
+        alloc.free(list.items); //~ ERROR: zest.core.raw_alloc
+        list.deinit(alloc);
+    }
+};
+
+const case_array_list_from_owned_double_free = struct {
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const s = alloc.alloc(u32, 4) catch return; //~ ERROR: zest.core.raw_alloc
+        s[0] = 1;
+        var list = std.ArrayList(u32).fromOwnedSlice(s);
+        alloc.free(s);
+        list.deinit(alloc);
+    }
+};
+
+const case_array_list_pop_double_free = struct {
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(*u32) = .empty; //~ ERROR: zest.core.type_wall
+        defer list.deinit(alloc);
+        const p = alloc.create(u32) catch return;
+        p.* = 1;
+        list.append(alloc, p) catch {
+            alloc.destroy(p);
+            return;
+        };
+        alloc.destroy(p);
+        alloc.destroy(list.pop().?);
+    }
+};
+
+const case_array_list_to_owned_double_free = struct {
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(u32) = .empty;
+        defer list.deinit(alloc);
+        list.append(alloc, 1) catch return;
+        const s = list.toOwnedSlice(alloc) catch return; //~ ERROR: zest.core.raw_alloc
+        alloc.free(s);
+        alloc.free(s);
+    }
+};
+
+const case_array_of_array_list_double_free = struct {
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var lists: [2]std.ArrayList(u32) = .{ .empty, .empty };
+        lists[0].append(alloc, 1) catch return;
+        lists[0].deinit(alloc);
+        lists[0].deinit(alloc); //~ ERROR: zest.core.double_free
+    }
+};
+
+const case_double_deinit_arraylist = struct {
+
+    fn bad() !void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(u32) = .empty;
+        try list.append(alloc, 1);
+        list.deinit(alloc);
+        list.deinit(alloc); //~ ERROR: zest.core.double_free
+    }
+
+    pub fn zest_entry() void {
+        bad() catch return;
+    }
+};
+
+const case_double_free_branch = struct {
+
+    fn bad(cond: bool) !void {
+        const alloc = std.heap.page_allocator;
+        const buf = try alloc.alloc(u8, 32); //~ ERROR: zest.core.raw_alloc
+        if (cond) {
+            alloc.free(buf);
+        }
+        alloc.free(buf);
+    }
+
+    pub fn zest_entry() void {
+        var c: bool = false;
+        std.mem.doNotOptimizeAway(&c);
+        bad(c) catch return;
+    }
+};
+
+const case_double_free_loop = struct {
+
+    fn bad(n: usize) !void {
+        const alloc = std.heap.page_allocator;
+        const buf = try alloc.alloc(u8, 16); //~ ERROR: zest.core.raw_alloc
+        var i: usize = 0;
+        while (i < n) : (i += 1) {
+            alloc.free(buf);
+        }
+    }
+
+    pub fn zest_entry() void {
+        var n: usize = 1;
+        std.mem.doNotOptimizeAway(&n);
+        bad(n) catch return;
+    }
+};
+
+const case_double_free_sibling_after_opt = struct {
+
+    const Pair = struct { a: []u8, opt: ?[]u8 };
+
+    fn bad(alloc: std.mem.Allocator, cond: bool) !void {
+        const a = try alloc.alloc(u8, 8); //~ ERROR: zest.core.raw_alloc
+        errdefer alloc.free(a);
+        const opt: ?[]u8 = if (cond) try alloc.alloc(u8, 8) else null;
+        const p: Pair = .{ .a = a, .opt = opt };
+        if (p.opt) |b| {
+            alloc.free(b);
+            alloc.free(p.a);
+        } else {
+            alloc.free(p.a);
+            alloc.free(p.a);
+        }
+    }
+
+    pub fn zest_entry() void {
+        var c: bool = false;
+        std.mem.doNotOptimizeAway(&c);
+        bad(std.heap.page_allocator, c) catch return;
+    }
+};
+
+const case_double_free_slice = struct {
+
+    fn bad() !void {
+        const alloc = std.heap.page_allocator;
+        const buf = try alloc.alloc(u8, 32); //~ ERROR: zest.core.raw_alloc
+        alloc.free(buf);
+        alloc.free(buf);
+    }
+
+    pub fn zest_entry() void {
+        bad() catch return;
+    }
+};
+
+const case_idempotent_deinit_after_direct_free_double_free = struct {
+
+    const Box = struct {
+        freed: bool = false,
+        p: *u32,
+
+        fn deinit(self: *Box, alloc: std.mem.Allocator) void { //~ ERROR: zest.core.type_wall
+            if (self.freed) return;
+            alloc.destroy(self.p);
+            self.freed = true;
+        }
+    };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const p = alloc.create(u32) catch return;
+        p.* = 1;
+        var box: Box = .{ .p = p };
+        alloc.destroy(box.p);
+        box.deinit(alloc);
+    }
+};
+
+const case_mal_double_free = struct {
+
+    const Item = struct { a: u32, b: u64 };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var mal: std.MultiArrayList(Item) = .empty;
+        mal.append(alloc, .{ .a = 1, .b = 2 }) catch return;
+        mal.deinit(alloc);
+        mal.deinit(alloc); //~ ERROR: zest.core.double_free
+    }
+};
+
+const case_non_deinit_bool_guard_double_free = struct {
+
+    const Box = struct {
+        skip: bool,
+        p: *u32,
+
+        fn releaseWithoutSettingGuard(self: *Box, alloc: std.mem.Allocator) void { //~ ERROR: zest.core.type_wall
+            if (self.skip) return;
+            alloc.destroy(self.p);
+        }
+    };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const p = alloc.create(u32) catch return;
+        p.* = 1;
+        var box: Box = .{ .skip = false, .p = p };
+        box.releaseWithoutSettingGuard(alloc);
+        box.releaseWithoutSettingGuard(alloc);
+    }
+};
+
+const case_zir_if_else_return_both_double_free = struct {
+
+    fn releaseCond(alloc: std.mem.Allocator, p: *u32, flag: bool) !u32 {
+        if (flag) {
+            return p.*;
+        } else {
+            alloc.destroy(p); //~ ERROR: zest.core.raw_alloc
+            return 0;
+        }
+    }
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const p = alloc.create(u32) catch return;
+        p.* = 7;
+        var f: bool = false;
+        std.mem.doNotOptimizeAway(&f);
+        const v = releaseCond(alloc, p, f) catch return;
+        std.mem.doNotOptimizeAway(v);
+        alloc.destroy(p);
+    }
+};
+
+pub fn main() void {
+    case_array_list_free_items_double_free.zest_entry();
+    case_array_list_from_owned_double_free.zest_entry();
+    case_array_list_pop_double_free.zest_entry();
+    case_array_list_to_owned_double_free.zest_entry();
+    case_array_of_array_list_double_free.zest_entry();
+    case_double_deinit_arraylist.zest_entry();
+    case_double_free_branch.zest_entry();
+    case_double_free_loop.zest_entry();
+    case_double_free_sibling_after_opt.zest_entry();
+    case_double_free_slice.zest_entry();
+    case_idempotent_deinit_after_direct_free_double_free.zest_entry();
+    case_mal_double_free.zest_entry();
+    case_non_deinit_bool_guard_double_free.zest_entry();
+    case_zir_if_else_return_both_double_free.zest_entry();
+}

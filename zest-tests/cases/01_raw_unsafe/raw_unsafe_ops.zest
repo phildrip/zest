@@ -1,0 +1,230 @@
+// EXPECT-MULTI
+// PASS: 1
+// DESC: Compacted 01_raw_unsafe/raw_unsafe_ops (16 cases)
+
+const std = @import("std");
+const case_addrspace_cast = struct {
+
+    fn bad(p: *u32) *u32 {
+        return @addrSpaceCast(p); //~ ERROR: zest.raw.addrspace_cast
+    }
+
+    pub fn zest_entry() void {
+        var x: u32 = 1;
+        std.mem.doNotOptimizeAway(bad(&x));
+    }
+};
+
+const case_align_cast = struct {
+
+    fn bad(p: *align(1) const u32) *const u32 {
+        return @alignCast(p); //~ ERROR: zest.raw.align_cast
+    }
+
+    pub fn zest_entry() void {
+        var x: u32 = 7;
+        std.mem.doNotOptimizeAway(bad(&x));
+    }
+};
+
+const case_bare_union_pun = struct {
+
+    const Pun = union {
+        i: u32,
+        f: f32,
+    };
+
+    fn bad(val: u32) f32 {
+        const u = Pun{ .i = val }; //~ ERROR: zest.core.type_wall
+        return u.f;
+    }
+
+    pub fn zest_entry() void {
+        var v: u32 = 0x40000000;
+        std.mem.doNotOptimizeAway(&v);
+        std.mem.doNotOptimizeAway(bad(v));
+    }
+};
+
+const case_c_ptr_deref = struct {
+
+    fn bad(p: [*c]const u8) u8 { //~ ERROR: zest.raw.c_ptr
+        return p[0];
+    }
+
+    pub fn zest_entry() void {
+        var buf = [_]u8{ 9, 8, 7 };
+        std.mem.doNotOptimizeAway(bad(&buf));
+    }
+};
+
+const case_const_cast = struct {
+
+    fn bad(p: *const u32) void {
+        const m: *u32 = @constCast(p); //~ ERROR: zest.raw.const_cast
+        m.* = 99;
+    }
+
+    pub fn zest_entry() void {
+        var x: u32 = 1;
+        bad(&x);
+        std.mem.doNotOptimizeAway(x);
+    }
+};
+
+const case_field_parent_ptr = struct {
+
+    const Pair = struct { a: u32, b: u32 };
+
+    fn bad(p: *u32) *Pair {
+        return @fieldParentPtr("b", p); //~ ERROR: zest.raw.field_parent_ptr
+    }
+
+    pub fn zest_entry() void {
+        var pair = Pair{ .a = 1, .b = 2 };
+        std.mem.doNotOptimizeAway(bad(&pair.b));
+    }
+};
+
+const case_inline_asm = struct {
+
+    fn bad() void {
+        asm volatile ("nop"); //~ ERROR: zest.raw.inline_asm
+    }
+
+    pub fn zest_entry() void {
+        bad();
+        std.mem.doNotOptimizeAway(@as(u32, 0));
+    }
+};
+
+const case_int_from_ptr = struct {
+
+    fn bad(p: *const u32) usize {
+        return @intFromPtr(p); //~ ERROR: zest.raw.int_from_ptr
+    }
+
+    pub fn zest_entry() void {
+        const x: u32 = 42;
+        std.mem.doNotOptimizeAway(bad(&x));
+    }
+};
+
+const case_many_ptr_arith = struct {
+
+    fn bad(p: [*]const u8, idx: usize) u8 { //~ ERROR: zest.raw.many_ptr
+        return p[idx];
+    }
+
+    pub fn zest_entry() void {
+        var buf = [_]u8{ 1, 2, 3, 4 };
+        var idx: usize = 2;
+        std.mem.doNotOptimizeAway(&idx);
+        std.mem.doNotOptimizeAway(bad(&buf, idx));
+    }
+};
+
+const case_mem_bytes_to_ptr_raw = struct {
+
+    pub fn zest_entry() void {
+        const raw = [_]u8{ 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41 };
+        const ptr = std.mem.bytesToValue(*const u8, &raw); //~ ERROR: zest.raw.ptr_cast
+        std.mem.doNotOptimizeAway(ptr.*);
+    }
+};
+
+const case_ptr_cast = struct {
+
+    fn bad(p: *u32) f32 {
+        const fp: *f32 = @ptrCast(p); //~ ERROR: zest.raw.ptr_cast
+        return fp.*;
+    }
+
+    pub fn zest_entry() void {
+        var x: u32 = 0x3f800000;
+        std.mem.doNotOptimizeAway(bad(&x));
+    }
+};
+
+const case_ptr_from_int = struct {
+
+    fn bad(addr: usize) *u32 {
+        return @ptrFromInt(addr); //~ ERROR: zest.raw.ptr_from_int
+    }
+
+    pub fn zest_entry() void {
+        var addr: usize = 0x1000;
+        std.mem.doNotOptimizeAway(&addr);
+        if (addr == 0) {
+            std.mem.doNotOptimizeAway(bad(addr));
+        }
+    }
+};
+
+const case_raw_allowzero_ptr = struct {
+
+    pub fn zest_entry() void {
+        const p = std.mem.zeroes(*allowzero const u8); //~ ERROR: zest.raw.ptr_cast
+        std.mem.doNotOptimizeAway(p.*);
+    }
+};
+
+const case_set_runtime_safety_false = struct {
+
+    fn bad(s: []const u8, idx: usize) u8 {
+        @setRuntimeSafety(false); //~ ERROR: zest.raw.runtime_safety_off
+        return s[idx];
+    }
+
+    pub fn zest_entry() void {
+        const buf = [_]u8{ 1, 2, 3 };
+        var idx: usize = 1;
+        std.mem.doNotOptimizeAway(&idx);
+        std.mem.doNotOptimizeAway(bad(&buf, idx));
+    }
+};
+
+const case_slice_ptr_escape = struct {
+
+    fn bad(s: []u8) u8 {
+        const p = s.ptr; //~ ERROR: zest.raw.many_ptr
+        return p[0];
+    }
+
+    pub fn zest_entry() void {
+        var buf = [_]u8{ 1, 2, 3, 4 };
+        std.mem.doNotOptimizeAway(bad(&buf));
+    }
+};
+
+const case_volatile_cast = struct {
+
+    fn bad(p: *volatile u32) *u32 {
+        return @volatileCast(p); //~ ERROR: zest.raw.volatile_cast
+    }
+
+    pub fn zest_entry() void {
+        var x: u32 = 10;
+        const vp: *volatile u32 = &x;
+        std.mem.doNotOptimizeAway(bad(vp));
+    }
+};
+
+pub fn main() void {
+    case_addrspace_cast.zest_entry();
+    case_align_cast.zest_entry();
+    case_bare_union_pun.zest_entry();
+    case_c_ptr_deref.zest_entry();
+    case_const_cast.zest_entry();
+    case_field_parent_ptr.zest_entry();
+    case_inline_asm.zest_entry();
+    case_int_from_ptr.zest_entry();
+    case_many_ptr_arith.zest_entry();
+    case_mem_bytes_to_ptr_raw.zest_entry();
+    case_ptr_cast.zest_entry();
+    case_ptr_from_int.zest_entry();
+    case_raw_allowzero_ptr.zest_entry();
+    case_set_runtime_safety_false.zest_entry();
+    case_slice_ptr_escape.zest_entry();
+    case_volatile_cast.zest_entry();
+}

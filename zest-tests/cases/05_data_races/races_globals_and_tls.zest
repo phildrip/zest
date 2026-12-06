@@ -1,0 +1,140 @@
+// EXPECT-MULTI
+// PASS: 4
+// DESC: Compacted 05_data_races/races_globals_and_tls (6 cases)
+
+const std = @import("std");
+const case_thread_global_inferred_ptr = struct {
+
+    var g_x: u64 = 0;
+
+    fn worker() void {
+        var p = &g_x; //~ ERROR: zest.core.global_mut
+        std.mem.doNotOptimizeAway(&p);
+        p.* += 1;
+    }
+
+    fn bad() !void {
+        const t = try std.Thread.spawn(.{}, worker, .{});
+        t.join();
+    }
+
+    pub fn zest_entry() void {
+        bad() catch return;
+    }
+};
+
+const case_thread_global_slice_memcpy = struct {
+
+    var g_buf: [16]u8 = @splat(0);
+    var g_slice: []u8 = &g_buf;
+
+    fn workerMemcpy() void {
+        const src: [16]u8 = @splat(1);
+        @memcpy(g_slice, &src); //~ ERROR: zest.core.global_mut
+    }
+
+    fn bad() !void {
+        const t = try std.Thread.spawn(.{}, workerMemcpy, .{});
+        t.join();
+    }
+
+    pub fn zest_entry() void {
+        bad() catch return;
+    }
+};
+
+const case_thread_global_struct_ctx = struct {
+
+    var g_x: u64 = 0;
+    const Ctx = struct { p: *u64 };
+
+    fn helper(c: Ctx) void {
+        c.p.* += 1;
+    }
+
+    fn worker() void {
+        helper(.{ .p = &g_x }); //~ ERROR: zest.core.global_mut
+    }
+
+    fn bad() !void {
+        const t = try std.Thread.spawn(.{}, worker, .{});
+        t.join();
+    }
+
+    pub fn zest_entry() void {
+        bad() catch return;
+    }
+};
+
+const case_thread_global_unresolved_ns = struct {
+
+    const Inner = struct {
+        var count: u64 = 0;
+        fn inc() void {
+            count += 1; //~ ERROR: zest.core.global_mut
+        }
+    };
+
+    fn workerNs() void {
+        Inner.inc();
+    }
+
+    fn bad() !void {
+        const t = try std.Thread.spawn(.{}, workerNs, .{});
+        t.join();
+    }
+
+    pub fn zest_entry() void {
+        bad() catch return;
+    }
+};
+
+const case_thread_global_unsync_write = struct {
+
+    var g_counter: u64 = 0;
+
+    fn worker() void {
+        g_counter += 1; //~ ERROR: zest.core.global_mut
+    }
+
+    fn bad() !u64 {
+        const t = try std.Thread.spawn(.{}, worker, .{});
+        g_counter += 1;
+        t.join();
+        return g_counter;
+    }
+
+    pub fn zest_entry() void {
+        const v = bad() catch return;
+        std.mem.doNotOptimizeAway(v);
+    }
+};
+
+const case_thread_ret_load_global_race = struct {
+
+    var g_x: u64 = 0;
+
+    fn writer(p: *u64) void {
+        p.* += 1;
+    }
+
+    fn bad() !u64 {
+        const t = try std.Thread.spawn(.{}, writer, .{&g_x}); //~ ERROR: zest.core.type_wall
+        _ = t;
+        return g_x;
+    }
+
+    pub fn zest_entry() void {
+        const v = bad() catch return;
+        std.mem.doNotOptimizeAway(v);
+    }
+};
+
+pub fn main() void {
+    case_thread_global_inferred_ptr.zest_entry();
+    case_thread_global_slice_memcpy.zest_entry();
+    case_thread_global_struct_ctx.zest_entry();
+    case_thread_global_unresolved_ns.zest_entry();
+    case_thread_global_unsync_write.zest_entry();
+    case_thread_ret_load_global_race.zest_entry();
+}

@@ -1,0 +1,221 @@
+// EXPECT-OK
+// CHECKS: 10
+// PASS: 0
+// DESC: Compacted 06_safe_positive/pos_zest_primitives (10 cases)
+
+const std = @import("std");
+const case_safe_out_slice_buf_len_helper = struct {
+
+    fn cap(out: *const std.zest.OutSlice(u8)) usize {
+        return out.buf.len;
+    }
+
+    pub fn zest_entry() void {
+        var backing: [16]u8 = undefined;
+        const out = std.zest.OutSlice(u8).init(&backing);
+        std.mem.doNotOptimizeAway(cap(&out));
+    }
+};
+
+const case_safe_zest_bounded_array_const_init_buf = struct {
+
+    fn sumBA(ba: *const std.zest.BoundedArray(u32, 4)) u32 {
+        var total: u32 = 0;
+        for (ba.constSlice()) |v| {
+            total +%= v;
+        }
+        return total;
+    }
+
+    pub fn zest_entry() void {
+        const ba_const: std.zest.BoundedArray(u32, 4) = .{ .buffer = @splat(1), .len = 0 };
+        if (ba_const.buffer[0] != 1) @panic("const buffer");
+
+        var ba = std.zest.BoundedArray(u32, 4).init();
+        ba.append(10) catch return;
+        ba.set(0, 12);
+        if (ba.get(0) != 12) @panic("get");
+        if (sumBA(&ba) != 12) @panic("sum");
+
+        var good_buf: [8]u8 = @splat(5);
+        const out = std.zest.OutSlice(u8).init(&good_buf);
+        if (out.buf[0] != 5) @panic("out.buf");
+    }
+};
+
+const case_safe_zest_out_slice = struct {
+
+    pub fn zest_entry() void {
+        var backing: [32]u8 = @splat(0);
+        var out = std.zest.OutSlice(u8).init(&backing);
+        out.append('h') catch return;
+        out.appendSlice("ello") catch return;
+        if (out.remaining() != 27) @panic("remaining");
+        const msg = out.written();
+        if (!std.mem.eql(u8, msg, "hello")) @panic("written");
+
+        const mut_msg = out.writtenMut();
+        mut_msg[0] = 'H';
+        if (!std.mem.eql(u8, out.written(), "Hello")) @panic("mut");
+
+        out.reset();
+        if (out.written().len != 0) @panic("reset");
+        std.mem.doNotOptimizeAway(backing);
+    }
+};
+
+const case_safe_zest_out_slice_undef_buf = struct {
+
+    const Item = struct {
+        id: u32,
+        tag: u8,
+    };
+
+    fn fillItems(out: *std.zest.OutSlice(Item), count: u32) !void {
+        var i: u32 = 0;
+        while (i < count) : (i += 1) {
+            try out.append(.{ .id = i, .tag = 7 });
+        }
+    }
+
+    pub fn zest_entry() void {
+        var backing: [32]u8 = undefined;
+        var out = std.zest.OutSlice(u8).init(&backing);
+        out.append('h') catch return;
+        out.appendSlice("ello") catch return;
+        if (!std.mem.eql(u8, out.written(), "hello")) @panic("written");
+
+        var items_buf: [8]Item = undefined;
+        var item_out = std.zest.OutSlice(Item).init(items_buf[0..]);
+        fillItems(&item_out, 3) catch return;
+        if (item_out.written().len != 3) @panic("len");
+        if (item_out.written()[2].id != 2) @panic("val");
+    }
+};
+
+const case_safe_zest_out_slice_zero_pos_literal = struct {
+
+    pub fn zest_entry() void {
+        var backing: [16]u8 = undefined;
+        const out: std.zest.OutSlice(u8) = .{ .buf = &backing };
+        std.mem.doNotOptimizeAway(out.written());
+        std.mem.doNotOptimizeAway(out.buf.len);
+    }
+};
+
+const case_safe_zest_pod_views = struct {
+
+    const Header = extern struct {
+        magic: u32,
+        flags: u16,
+        version: u8,
+        reserved: u8,
+    };
+
+    pub fn zest_entry() void {
+        comptime {
+            if (!std.zest.pod.isPod(u32)) @compileError("u32 should be POD");
+            if (!std.zest.pod.isPod(Header)) @compileError("Header should be POD");
+            if (std.zest.pod.isPod(*u8)) @compileError("*u8 must not be POD");
+            if (std.zest.pod.isPod([]const u8)) @compileError("[]const u8 must not be POD");
+        }
+
+        var buf: [16]u8 = @splat(0);
+        std.zest.pod.writeInt(u32, &buf, 0, 0x12345678, .little) catch return;
+        const v = std.zest.pod.readInt(u32, &buf, 0, .little) catch return;
+        if (v != 0x12345678) @panic("readInt");
+
+        const hdr = Header{ .magic = 0x5a455354, .flags = 7, .version = 1, .reserved = 0 };
+        std.zest.pod.writeStruct(Header, &buf, 4, hdr) catch return;
+        const decoded = std.zest.pod.readStruct(Header, &buf, 4) catch return;
+        if (decoded.magic != hdr.magic or decoded.flags != 7) @panic("readStruct");
+        std.mem.doNotOptimizeAway(decoded);
+    }
+};
+
+const case_safe_zest_pool_handle = struct {
+
+    const Node = struct { value: u32, next_idx: u32 };
+
+    pub fn zest_entry() void {
+        var pool = std.zest.Pool(Node, 16).init();
+        const h1 = pool.insert(.{ .value = 10, .next_idx = 0 }) catch return;
+        const h2 = pool.insert(.{ .value = 20, .next_idx = 1 }) catch return;
+        if (pool.len() != 2) @panic("len");
+
+        if (pool.getMut(h1)) |n1| {
+            n1.value += 5;
+        } else @panic("getMut");
+
+        if (pool.get(h1)) |n1| {
+            if (n1.value != 15) @panic("value");
+        } else @panic("get");
+
+        if (!pool.remove(h1)) @panic("remove");
+        if (pool.get(h1) != null) @panic("stale handle");
+
+        const h3 = pool.insert(.{ .value = 99, .next_idx = 2 }) catch return;
+        if (pool.get(h1) != null) @panic("ABA collision");
+        if (pool.get(h3).?.value != 99) @panic("reinsert");
+        std.mem.doNotOptimizeAway(pool.get(h2).?.value);
+    }
+};
+
+const case_safe_zest_split_at = struct {
+
+    fn mutateBoth(left: []u8, right: []u8) void {
+        for (left) |*b| b.* +%= 1;
+        for (right) |*b| b.* +%= 2;
+    }
+
+    pub fn zest_entry() void {
+        var buf = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+        const parts = std.zest.splitAt(u8, &buf, 3) catch return;
+        mutateBoth(parts.left, parts.right);
+
+        const cparts = std.zest.splitAtConst(u8, &buf, 3) catch return;
+        if (cparts.left[0] != 2 or cparts.right[0] != 6) @panic("splitAt");
+        std.mem.doNotOptimizeAway(buf);
+    }
+};
+
+const case_safe_zest_split_at_struct_fields = struct {
+
+    const Item = struct { x: u32, y: u32 };
+
+    pub fn zest_entry() void {
+        var items: [8]Item = @splat(.{ .x = 0, .y = 0 });
+        const p = std.zest.splitAt(Item, &items, 4) catch return;
+        const px = &p.left[0].x;
+        p.right[0].y = 1;
+        px.* = 2;
+        std.mem.doNotOptimizeAway(items);
+    }
+};
+
+const case_safe_zest_split_at_var = struct {
+
+    pub fn zest_entry() void {
+        var buf = [_]u8{ 1, 2, 3, 4, 5, 6 };
+        var parts = std.zest.splitAt(u8, &buf, 3) catch return;
+        std.mem.doNotOptimizeAway(&parts);
+        const l = parts.left;
+        const r = parts.right;
+        l[0] += 1;
+        r[0] += 2;
+        std.mem.doNotOptimizeAway(buf);
+    }
+};
+
+pub fn main() void {
+    case_safe_out_slice_buf_len_helper.zest_entry();
+    case_safe_zest_bounded_array_const_init_buf.zest_entry();
+    case_safe_zest_out_slice.zest_entry();
+    case_safe_zest_out_slice_undef_buf.zest_entry();
+    case_safe_zest_out_slice_zero_pos_literal.zest_entry();
+    case_safe_zest_pod_views.zest_entry();
+    case_safe_zest_pool_handle.zest_entry();
+    case_safe_zest_split_at.zest_entry();
+    case_safe_zest_split_at_struct_fields.zest_entry();
+    case_safe_zest_split_at_var.zest_entry();
+}

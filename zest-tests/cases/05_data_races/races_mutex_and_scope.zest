@@ -1,0 +1,237 @@
+// EXPECT-MULTI
+// PASS: 4
+// DESC: Compacted 05_data_races/races_mutex_and_scope (8 cases)
+
+const std = @import("std");
+const case_thread_lgs_generic_struct_forgot_lock = struct {
+
+    fn GenericCounter(comptime T: type) type {
+        return struct {
+            m: std.atomic.Mutex = .unlocked,
+            val: T = 0,
+
+            pub fn bad(self: *GenericCounter(T)) void {
+                self.val += 1;
+            }
+        };
+    }
+
+    fn worker(c: *GenericCounter(u64)) void {
+        c.bad();
+    }
+
+    pub fn zest_entry() anyerror!void {
+        var c = GenericCounter(u64){};
+        var t1 = try std.Thread.spawn(.{}, worker, .{&c}); //~ ERROR: zest.core.type_wall
+        errdefer t1.join();
+        var t2 = try std.Thread.spawn(.{}, worker, .{&c});
+        t1.join();
+        t2.join();
+    }
+};
+
+const case_thread_lgs_inline_loop_unlock_race = struct {
+
+    const Counter = struct {
+        m: std.atomic.Mutex = .unlocked,
+        count: u64 = 0,
+
+        fn bad(self: *Counter) void {
+            while (!self.m.tryLock()) {}
+            inline for (0..1) |_| {
+                self.m.unlock();
+            }
+            self.count += 1;
+        }
+    };
+
+    fn worker(c: *Counter) void {
+        c.bad();
+    }
+
+    pub fn zest_entry() anyerror!void {
+        var c = Counter{};
+        var t1 = try std.Thread.spawn(.{}, worker, .{&c}); //~ ERROR: zest.core.type_wall
+        errdefer t1.join();
+        var t2 = try std.Thread.spawn(.{}, worker, .{&c});
+        t1.join();
+        t2.join();
+    }
+};
+
+const case_thread_lgs_worker_direct_unlock = struct {
+
+    const Counter = struct {
+        m: std.atomic.Mutex = .unlocked,
+        count: u64 = 0,
+
+        fn inc(self: *Counter) void {
+            while (!self.m.tryLock()) {}
+            defer self.m.unlock();
+            self.count += 1;
+        }
+    };
+
+    fn badWorker(c: *Counter) void {
+        c.inc();
+        c.m.unlock();
+    }
+
+    pub fn zest_entry() anyerror!void {
+        var c = Counter{};
+        var t1 = try std.Thread.spawn(.{}, badWorker, .{&c}); //~ ERROR: zest.core.type_wall
+        errdefer t1.join();
+        var t2 = try std.Thread.spawn(.{}, badWorker, .{&c});
+        t1.join();
+        t2.join();
+    }
+};
+
+const case_thread_lock_guarded_forgot_lock = struct {
+
+    const BadCounter = struct {
+        m: std.atomic.Mutex = .unlocked,
+        count: u64 = 0,
+
+        fn inc(self: *BadCounter) void {
+            while (!self.m.tryLock()) {}
+            defer self.m.unlock();
+            self.count += 1;
+        }
+
+        fn unlockedReset(self: *BadCounter) void {
+            self.count = 0;
+        }
+    };
+
+    fn worker(c: *BadCounter) void {
+        c.inc();
+        c.unlockedReset();
+    }
+
+    pub fn zest_entry() anyerror!void {
+        var c = BadCounter{};
+        var t1 = try std.Thread.spawn(.{}, worker, .{&c}); //~ ERROR: zest.core.type_wall
+        var t2 = try std.Thread.spawn(.{}, worker, .{&c});
+        t1.join();
+        t2.join();
+    }
+};
+
+const case_thread_lock_guarded_forgot_unlock = struct {
+
+    const BadCounter = struct {
+        m: std.atomic.Mutex = .unlocked,
+        count: u64 = 0,
+
+        fn maybeInc(self: *BadCounter, skip: bool) void {
+            while (!self.m.tryLock()) {}
+            if (skip) return;
+            self.count += 1;
+            self.m.unlock();
+        }
+    };
+
+    fn worker(c: *BadCounter) void {
+        c.maybeInc(false);
+    }
+
+    pub fn zest_entry() anyerror!void {
+        var c = BadCounter{};
+        var t1 = try std.Thread.spawn(.{}, worker, .{&c}); //~ ERROR: zest.core.type_wall
+        var t2 = try std.Thread.spawn(.{}, worker, .{&c});
+        t1.join();
+        t2.join();
+    }
+};
+
+const case_thread_lock_guarded_parent_field_bypass = struct {
+
+    const GoodCounter = struct {
+        m: std.atomic.Mutex = .unlocked,
+        count: u64 = 0,
+
+        fn inc(self: *GoodCounter) void {
+            while (!self.m.tryLock()) {}
+            defer self.m.unlock();
+            self.count += 1;
+        }
+    };
+
+    fn worker(c: *GoodCounter) void {
+        c.inc();
+    }
+
+    pub fn zest_entry() anyerror!void {
+        var c = GoodCounter{};
+        var t1 = try std.Thread.spawn(.{}, worker, .{&c}); //~ ERROR: zest.core.type_wall
+        c.count = 99;
+        t1.join();
+    }
+};
+
+const case_thread_lock_guarded_ptr_field_race = struct {
+
+    const PtrHolder = struct {
+        m: std.atomic.Mutex = .unlocked,
+        slice: []u8,
+
+        fn writeZero(self: *PtrHolder) void { //~ ERROR: zest.core.type_wall
+            while (!self.m.tryLock()) {}
+            defer self.m.unlock();
+            if (self.slice.len > 0) self.slice[0] = 1;
+        }
+    };
+
+    fn worker(h: *PtrHolder) void {
+        h.writeZero();
+    }
+
+    pub fn zest_entry() anyerror!void {
+        var buf: [4]u8 = @splat(0);
+        var h = PtrHolder{ .slice = &buf };
+        var t1 = try std.Thread.spawn(.{}, worker, .{&h});
+        var t2 = try std.Thread.spawn(.{}, worker, .{&h});
+        t1.join();
+        t2.join();
+    }
+};
+
+const case_thread_lock_guarded_worker_field_bypass = struct {
+
+    const GoodCounter = struct {
+        m: std.atomic.Mutex = .unlocked,
+        count: u64 = 0,
+
+        fn inc(self: *GoodCounter) void {
+            while (!self.m.tryLock()) {}
+            defer self.m.unlock();
+            self.count += 1;
+        }
+    };
+
+    const Ctx = struct { c: *GoodCounter };
+
+    fn badWorker(ctx: Ctx) void {
+        ctx.c.count += 1;
+    }
+
+    pub fn zest_entry() anyerror!void {
+        var c = GoodCounter{};
+        var t1 = try std.Thread.spawn(.{}, badWorker, .{Ctx{ .c = &c }}); //~ ERROR: zest.core.type_wall
+        var t2 = try std.Thread.spawn(.{}, badWorker, .{Ctx{ .c = &c }});
+        t1.join();
+        t2.join();
+    }
+};
+
+pub fn main() void {
+    case_thread_lgs_generic_struct_forgot_lock.zest_entry() catch {};
+    case_thread_lgs_inline_loop_unlock_race.zest_entry() catch {};
+    case_thread_lgs_worker_direct_unlock.zest_entry() catch {};
+    case_thread_lock_guarded_forgot_lock.zest_entry() catch {};
+    case_thread_lock_guarded_forgot_unlock.zest_entry() catch {};
+    case_thread_lock_guarded_parent_field_bypass.zest_entry() catch {};
+    case_thread_lock_guarded_ptr_field_race.zest_entry() catch {};
+    case_thread_lock_guarded_worker_field_bypass.zest_entry() catch {};
+}

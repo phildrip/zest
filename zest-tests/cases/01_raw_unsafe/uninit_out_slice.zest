@@ -1,0 +1,178 @@
+// EXPECT-MULTI
+// PASS: 1
+// DESC: Compacted 01_raw_unsafe/uninit_out_slice (13 cases)
+
+const std = @import("std");
+const case_out_slice_buf_escape_uninit = struct {
+
+    fn leakBuf(o: std.zest.OutSlice(u8)) []u8 {
+        return o.buf; //~ ERROR: zest.uninit.read
+    }
+
+    pub fn zest_entry() void {
+        var uninit_buf: [8]u8 = undefined;
+        const out = std.zest.OutSlice(u8).init(&uninit_buf);
+        const s = leakBuf(out);
+        std.mem.doNotOptimizeAway(s[0]);
+    }
+};
+
+const case_out_slice_buf_overwrite_uninit_read = struct {
+
+    pub fn zest_entry() void {
+        var good: [16]u8 = @splat(0);
+        var backing: [16]u8 = undefined;
+        var out = std.zest.OutSlice(u8).init(&good);
+        out.append('a') catch return;
+        out.buf = &backing; //~ ERROR: zest.uninit.read
+        const b = out.written()[0];
+        std.mem.doNotOptimizeAway(b);
+    }
+};
+
+const case_out_slice_cond_undef_subslice = struct {
+
+    pub fn zest_entry() void {
+        var backing: [16]u8 = undefined;
+        var cond: bool = false;
+        std.mem.doNotOptimizeAway(&cond);
+        const s: []u8 = if (cond) &backing else undefined;
+        var out = std.zest.OutSlice(u8).init(s[0..4]); //~ ERROR: zest.uninit.read
+        out.append('a') catch return;
+    }
+};
+
+const case_out_slice_from_ba_buffer_uninit_read = struct {
+
+    pub fn zest_entry() void {
+        var ba = std.zest.BoundedArray(u32, 4).init();
+        const out = std.zest.OutSlice(u32).init(&ba.buffer);
+        const raw = out.buf[0]; //~ ERROR: zest.uninit.read
+        std.mem.doNotOptimizeAway(raw);
+    }
+};
+
+const case_out_slice_helper_buf_uninit_read = struct {
+
+    fn leakOut(out: *const std.zest.OutSlice(u8)) u8 {
+        return out.buf[0]; //~ ERROR: zest.uninit.read
+    }
+
+    pub fn zest_entry() void {
+        var backing: [16]u8 = undefined;
+        const out = std.zest.OutSlice(u8).init(&backing);
+        std.mem.doNotOptimizeAway(leakOut(&out));
+    }
+};
+
+const case_out_slice_literal_undef_buf = struct {
+
+    pub fn zest_entry() void {
+        var backing: [16]u8 = undefined;
+        var out: std.zest.OutSlice(u8) = .{ .buf = &backing, .pos = 4 }; //~ ERROR: zest.uninit.read
+        const b = out.written()[0];
+        std.mem.doNotOptimizeAway(b);
+    }
+};
+
+const case_out_slice_out_param_escape = struct {
+
+    fn leak(dst: *[]u8, o: std.zest.OutSlice(u8)) void {
+        dst.* = o.buf; //~ ERROR: zest.uninit.read
+    }
+
+    pub fn zest_entry() void {
+        var uninit_buf: [8]u8 = undefined;
+        const out = std.zest.OutSlice(u8).init(&uninit_buf);
+        var dst: []u8 = &.{};
+        leak(&dst, out);
+        std.mem.doNotOptimizeAway(dst[0]);
+    }
+};
+
+const case_out_slice_pos_mutation_uninit_read = struct {
+
+    pub fn zest_entry() void {
+        var backing: [16]u8 = undefined;
+        var out = std.zest.OutSlice(u8).init(&backing);
+        out.pos = 4; //~ ERROR: zest.uninit.read
+        const b = out.written()[0];
+        std.mem.doNotOptimizeAway(b);
+    }
+};
+
+const case_out_slice_raw_buf_uninit_read = struct {
+
+    pub fn zest_entry() void {
+        var backing: [16]u8 = undefined;
+        var out = std.zest.OutSlice(u8).init(&backing);
+        out.append('a') catch return;
+        // Reading raw backing directly bypasses OutSlice's initialized-prefix tracking.
+        const raw_byte: u8 = backing[1]; //~ ERROR: zest.uninit.read
+        std.mem.doNotOptimizeAway(raw_byte);
+    }
+};
+
+const case_out_slice_raw_field_uninit_read = struct {
+
+    pub fn zest_entry() void {
+        var backing: [16]u8 = undefined;
+        var out = std.zest.OutSlice(u8).init(&backing);
+        out.append('a') catch return;
+        const raw_byte: u8 = out.buf[1]; //~ ERROR: zest.uninit.read
+        std.mem.doNotOptimizeAway(raw_byte);
+    }
+};
+
+const case_out_slice_undef_literal = struct {
+
+    pub fn zest_entry() void {
+        var out = std.zest.OutSlice(u8).init(undefined); //~ ERROR: zest.uninit.read
+        std.mem.doNotOptimizeAway(&out);
+    }
+};
+
+const case_out_slice_undef_slice_header = struct {
+
+    pub fn zest_entry() void {
+        var s: []u8 = undefined;
+        std.mem.doNotOptimizeAway(&s); //~ ERROR: zest.uninit.read
+        var out = std.zest.OutSlice(u8).init(s);
+        std.mem.doNotOptimizeAway(&out);
+    }
+};
+
+const case_out_slice_wrapped_struct_uninit = struct {
+
+    const Holder = struct {
+        out: std.zest.OutSlice(u8),
+    };
+
+    fn makeHolder(buf: []u8) Holder {
+        return .{ .out = std.zest.OutSlice(u8).init(buf) };
+    }
+
+    pub fn zest_entry() void {
+        var good: [16]u8 = @splat(0);
+        var h = makeHolder(&good);
+        std.mem.doNotOptimizeAway(&h);
+        const b = h.out.buf[0]; //~ ERROR: zest.uninit.read
+        std.mem.doNotOptimizeAway(b);
+    }
+};
+
+pub fn main() void {
+    case_out_slice_buf_escape_uninit.zest_entry();
+    case_out_slice_buf_overwrite_uninit_read.zest_entry();
+    case_out_slice_cond_undef_subslice.zest_entry();
+    case_out_slice_from_ba_buffer_uninit_read.zest_entry();
+    case_out_slice_helper_buf_uninit_read.zest_entry();
+    case_out_slice_literal_undef_buf.zest_entry();
+    case_out_slice_out_param_escape.zest_entry();
+    case_out_slice_pos_mutation_uninit_read.zest_entry();
+    case_out_slice_raw_buf_uninit_read.zest_entry();
+    case_out_slice_raw_field_uninit_read.zest_entry();
+    case_out_slice_undef_literal.zest_entry();
+    case_out_slice_undef_slice_header.zest_entry();
+    case_out_slice_wrapped_struct_uninit.zest_entry();
+}
