@@ -1,0 +1,19 @@
+// CORE-ONLY
+// EXPECT-ERROR: zest.core.double_free
+// EXPECT-CORE-ERROR: zest.core.double_free
+// PASS: 0
+// DESC: Calling a destroying method (deinit) on a .param-rooted owner pointer inside a Core Zest helper must be rejected.
+
+const std = @import("std");
+
+fn badDestroy(l: *std.ArrayList(u8), alloc: std.mem.Allocator) void {
+    l.deinit(alloc);
+}
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var list: std.ArrayList(u8) = .empty;
+    list.append(alloc, 1) catch return;
+    badDestroy(&list, alloc);
+    list.deinit(alloc);
+}

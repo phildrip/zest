@@ -1,4 +1,5 @@
 // EXPECT-OK
+// CORE-SKIP: reassigns stored *u32 pointer field inside struct (forbidden in Core Zest)
 // PASS: 0
 // REF: neon-review-pass5-p5/finding-4
 // DESC: Reading a 9-level deep field o.deep...p must not match a disjoint sibling borrow on o.bad.

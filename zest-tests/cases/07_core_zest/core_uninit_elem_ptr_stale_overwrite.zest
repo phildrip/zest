@@ -1,0 +1,14 @@
+// CORE-ONLY
+// EXPECT-ERROR: zest.uninit.read
+// EXPECT-CORE-ERROR: zest.uninit.read
+// PASS: 0
+// DESC: Writing undefined through element pointer must invalidate element slot and fail on subsequent read.
+
+const std = @import("std");
+
+pub fn main() void {
+    var arr: [4]u32 = .{ 1, 2, 3, 4 };
+    const p = &arr[0];
+    p.* = undefined;
+    std.mem.doNotOptimizeAway(p.*);
+}

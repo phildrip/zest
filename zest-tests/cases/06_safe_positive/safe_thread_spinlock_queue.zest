@@ -1,4 +1,5 @@
 // EXPECT-OK
+// CORE-SKIP: uses std.Thread (Core Zest uses std.zest.Scope)
 // PASS: 4
 // REF: zest-168
 // DESC: AsyncWakeQueue-style pure-Zig struct guarded by atomic spinlock lock()/unlock() methods can be shared safely across threads.

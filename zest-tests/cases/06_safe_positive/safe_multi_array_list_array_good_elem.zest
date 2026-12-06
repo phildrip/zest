@@ -1,4 +1,5 @@
 // EXPECT-OK
+// CORE-SKIP: copies affine MultiArrayList into array while defer deinit is active and reads raw [*]u8 bytes (forbidden in Core Zest)
 // PASS: 0
 // REF: neon-review-pass5-p3/finding-6
 // DESC: Reading arr[0].bytes from an initialized MultiArrayList array element while arr[1] is .empty must pass.

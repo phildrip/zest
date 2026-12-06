@@ -1,0 +1,44 @@
+// CORE-ONLY
+// EXPECT-ERROR: zest.core.
+// EXPECT-CORE-ERROR: zest.core.
+// PASS: 0
+// DESC: Overwriting global Mutex/atomic.Value, copying Mutex values, or wrapping an Owner inside std.zest.Mutex must be rejected.
+
+const std = @import("std");
+
+var g_mu = std.zest.Mutex(u32).init(0);
+var g_atom = std.atomic.Value(u32).init(0);
+
+fn overwriteGlobals() void {
+    g_mu = std.zest.Mutex(u32).init(1);
+    g_atom = std.atomic.Value(u32).init(1);
+}
+
+fn copyMutex() void {
+    var mu = std.zest.Mutex(u32).init(5);
+    var copy = mu;
+    const f = struct {
+        fn inc(v: *u32) void {
+            v.* += 1;
+        }
+    }.inc;
+    copy.withLock(f, {});
+    mu.withLock(f, {});
+}
+
+fn mutexOwner() void {
+    var mu = std.zest.Mutex(std.mem.Allocator).init(std.heap.page_allocator);
+    const f = struct {
+        fn touch(a: *std.mem.Allocator) void {
+            var os = std.zest.OwnedSlice(u8).init(a.*, 4) catch return;
+            os.deinit(a.*);
+        }
+    }.touch;
+    mu.withLock(f, {});
+}
+
+pub fn main() void {
+    overwriteGlobals();
+    copyMutex();
+    mutexOwner();
+}

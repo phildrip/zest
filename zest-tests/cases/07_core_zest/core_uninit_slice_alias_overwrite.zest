@@ -1,0 +1,20 @@
+// CORE-ONLY
+// EXPECT-ERROR: zest.uninit.
+// EXPECT-CORE-ERROR: zest.uninit.
+// PASS: 0
+// DESC: Overwriting a slice element with undefined must invalidate aliased element pointers to the same base.
+
+const std = @import("std");
+
+fn bad() u32 {
+    var arr: [4]u32 = .{ 1, 2, 3, 4 };
+    const s: []u32 = &arr;
+    const p = &s[0];
+    const q = &s[0];
+    p.* = undefined;
+    return q.*;
+}
+
+pub fn main() void {
+    std.mem.doNotOptimizeAway(bad());
+}

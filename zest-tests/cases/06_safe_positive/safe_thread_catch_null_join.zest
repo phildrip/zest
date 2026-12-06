@@ -1,4 +1,5 @@
 // EXPECT-OK
+// CORE-SKIP: uses std.Thread (Core Zest uses std.zest.Scope)
 // PASS: 0
 // DESC: Handling Thread.spawn failure with catch null and joining inside if (t1) is safe.
 

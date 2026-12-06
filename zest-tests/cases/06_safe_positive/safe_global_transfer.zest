@@ -1,4 +1,5 @@
 // EXPECT-OK
+// CORE-SKIP: mutable global without atomic or Mutex (forbidden in Core Zest)
 // PASS: 0
 // DESC: Transferring ownership of a heap allocation to a module-level global is not a leak.
 

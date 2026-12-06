@@ -1,0 +1,17 @@
+// CORE-ONLY
+// EXPECT-ERROR: zest.core.
+// EXPECT-CORE-ERROR: zest.core.
+// PASS: 0
+// DESC: Reading Allocator.ptr (*anyopaque) or calling raw std.heap.PageAllocator/FixedBufferAllocator methods must be rejected in Core Zest.
+
+const std = @import("std");
+
+pub fn main() void {
+    var buf: [64]u8 = @splat(0);
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    const a = fba.allocator();
+    const raw_ok = std.heap.FixedBufferAllocator.alloc(a.ptr, 8, .@"1", 0) != null;
+    const map_ok = std.heap.PageAllocator.map(16, .@"1") != null;
+    std.mem.doNotOptimizeAway(raw_ok);
+    std.mem.doNotOptimizeAway(map_ok);
+}

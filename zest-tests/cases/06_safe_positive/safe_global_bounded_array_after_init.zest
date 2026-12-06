@@ -1,4 +1,5 @@
 // EXPECT-OK
+// CORE-SKIP: mutable global without atomic or Mutex (forbidden in Core Zest)
 // PASS: 0
 // REF: neon-review-zest-f2w.1
 // DESC: Mutable global BoundedArray initialized/mutated at runtime or zero-initialized must pass without static-init FP.

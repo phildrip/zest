@@ -1,0 +1,16 @@
+// CORE-ONLY
+// EXPECT-ERROR: zest.core.double_free
+// EXPECT-CORE-ERROR: zest.core.double_free
+// PASS: 0
+// DESC: Dynamic-index deinit on [N]Owner must fail closed so double-free cannot bypass affine tracking.
+
+const std = @import("std");
+
+pub fn main() void {
+    const gpa = std.heap.page_allocator;
+    var lists: [2]std.ArrayList(u32) = .{ .empty, .empty };
+    var idx: usize = 0;
+    std.mem.doNotOptimizeAway(&idx);
+    lists[idx].deinit(gpa);
+    lists[idx].deinit(gpa);
+}

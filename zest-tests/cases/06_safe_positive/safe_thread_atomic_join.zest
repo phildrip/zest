@@ -1,4 +1,5 @@
 // EXPECT-OK
+// CORE-SKIP: uses std.Thread (Core Zest uses std.zest.Scope)
 // PASS: 0
 // DESC: Synchronized std.atomic.Value(u64) shared across joined threads is race-free.
 

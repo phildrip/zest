@@ -1,4 +1,5 @@
 // EXPECT-OK
+// CORE-SKIP: reassigns var MultiArrayList.Slice view (forbidden in Core Zest)
 // PASS: 0
 // REF: zest-u9r.3/neon-p0-3a
 // DESC: MultiArrayList.toOwnedSlice freed with slice.deinit(alloc) and reassigning mal.slice() views must pass.

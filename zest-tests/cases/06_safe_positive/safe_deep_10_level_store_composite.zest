@@ -1,4 +1,5 @@
 // EXPECT-OK
+// CORE-SKIP: reassigns stored *u32 pointer field inside struct (forbidden in Core Zest)
 // PASS: 0
 // DESC: Storing composite pointers at depth > 8 (.f...arr[0].p) and mutating .f...arr[1] cleanly must stay disjoint.
 

@@ -1,4 +1,5 @@
 // EXPECT-OK
+// CORE-SKIP: @splat duplicates affine MultiArrayList owner and reads raw [*]u8 bytes (forbidden in Core Zest)
 // PASS: 0
 // REF: neon-review-pass5-p5/finding-8b
 // DESC: Reading initialized arr[0].good.bytes from @splat(.{ .bad = .empty, .good = good }) must succeed.

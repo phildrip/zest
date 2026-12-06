@@ -1,4 +1,5 @@
 // EXPECT-OK
+// CORE-SKIP: takes mutable *View pointer to struct storing []const u8 slice (forbidden by Core Zest type wall)
 // PASS: 0
 // DESC: Iterating *const ArrayList(Node) with |*node| and reading node fields or returning *const Node is safe.
 

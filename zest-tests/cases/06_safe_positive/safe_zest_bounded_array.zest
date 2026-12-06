@@ -1,4 +1,5 @@
 // EXPECT-OK
+// CORE-SKIP: stores RefHolder pointers inside BoundedArray struct (forbidden by Core Zest)
 // PASS: 0
 // DESC: std.zest.BoundedArray(T, capacity) works safely in .zest for integers and non-zeroable pointer structs.
 

@@ -1,4 +1,5 @@
 // EXPECT-OK
+// CORE-SKIP: uses std.Thread (Core Zest uses std.zest.Scope)
 // PASS: 4
 // REF: zest-168
 // DESC: Pure-Zig struct guarded by std.atomic.Mutex with verified lock discipline across methods can be shared safely across threads.

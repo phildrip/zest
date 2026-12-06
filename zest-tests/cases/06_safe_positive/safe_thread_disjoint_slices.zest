@@ -1,4 +1,5 @@
 // EXPECT-OK
+// CORE-SKIP: uses std.Thread (Core Zest uses std.zest.Scope)
 // PASS: 0
 // DESC: Two joined threads mutating disjoint sub-slices buf[0..8] and buf[8..16] are race-free.
 

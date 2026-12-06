@@ -1,0 +1,16 @@
+// CORE-ONLY
+// EXPECT-ERROR: zest.uninit.read
+// EXPECT-CORE-ERROR: zest.uninit.read
+// PASS: 0
+// DESC: A strided loop initializing only some array elements must not promote the whole array to init.
+
+const std = @import("std");
+
+pub fn main() void {
+    var arr: [4]u32 = undefined;
+    var i: usize = 0;
+    while (i < 4) : (i += 2) {
+        arr[i] = 42;
+    }
+    std.mem.doNotOptimizeAway(arr[3]);
+}

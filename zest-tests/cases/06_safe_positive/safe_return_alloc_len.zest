@@ -1,4 +1,5 @@
 // EXPECT-OK
+// CORE-SKIP: tests raw Allocator.alloc/free (forbidden in Core Zest; use OwnedSlice/ArrayList)
 // PASS: 0
 // DESC: Returning buf.len (usize) while freeing buf via defer must pass cleanly.
 

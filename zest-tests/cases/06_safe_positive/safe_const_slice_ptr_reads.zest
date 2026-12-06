@@ -1,4 +1,5 @@
 // EXPECT-OK
+// CORE-SKIP: uses pointer-to-slice *const []const u32 (forbidden by Core Zest type wall)
 // PASS: 0
 // DESC: Passing two *const []const u32 shared pointers to the same slice is safe.
 

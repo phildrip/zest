@@ -1,0 +1,13 @@
+// EXPECT-OK
+// CORE-ONLY
+// DESC: Writing through element pointer in a loop initializes the element on that path before reading.
+
+const std = @import("std");
+
+pub fn main() void {
+    var handles: [4]i64 = undefined;
+    for (&handles) |*slot_h| {
+        slot_h.* = 42;
+        std.mem.doNotOptimizeAway(slot_h.*);
+    }
+}

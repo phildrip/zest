@@ -1,4 +1,5 @@
 // EXPECT-OK
+// CORE-SKIP: takes mutable *Holder pointer to view struct and reassigns holder.s = .empty (forbidden in Core Zest)
 // PASS: 0
 // REF: neon-review-pass5-p2/finding-4a
 // DESC: Sequential p_holder.s.deinit(alloc) then resetting holder.s = .empty must not self-conflict.

@@ -1,4 +1,5 @@
 // EXPECT-OK
+// CORE-SKIP: uses **u32 and [2]*u32 stored pointers (forbidden by Core Zest type wall)
 // PASS: 0
 // REF: neon-review-pass5-p3/finding-1c
 // DESC: Passing disjoint pointer element &arr[0] (holding &x) alongside &y when arr is dead must succeed.

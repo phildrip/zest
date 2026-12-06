@@ -1,4 +1,5 @@
 // EXPECT-OK
+// CORE-SKIP: allocates raw *Node struct storing bare []u8 slice (forbidden by Core Zest)
 // PASS: 0
 // DESC: Returning a heap-allocated struct containing an owned heap buffer transfers ownership of both.
 

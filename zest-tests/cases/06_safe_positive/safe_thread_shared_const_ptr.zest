@@ -1,4 +1,5 @@
 // EXPECT-OK
+// CORE-SKIP: uses std.Thread (Core Zest uses std.zest.Scope)
 // PASS: 0
 // DESC: Two joined threads reading a variable via *const u64 parameters are race-free.
 

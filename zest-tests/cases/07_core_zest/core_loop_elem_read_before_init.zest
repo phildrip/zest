@@ -1,0 +1,13 @@
+// EXPECT-ERROR: zest.uninit.read
+// CORE-ONLY
+// DESC: Reading through element pointer before initializing must fail with zest.uninit.read.
+
+const std = @import("std");
+
+pub fn main() void {
+    var handles: [4]i64 = undefined;
+    for (&handles) |*slot_h| {
+        std.mem.doNotOptimizeAway(slot_h.*);
+        slot_h.* = 42;
+    }
+}

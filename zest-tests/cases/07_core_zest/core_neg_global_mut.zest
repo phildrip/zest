@@ -1,0 +1,14 @@
+// CORE-ONLY
+// EXPECT-ERROR: zest.core.global_mut
+// EXPECT-CORE-ERROR: zest.core.global_mut
+// PASS: 0
+// DESC: Accessing a non-atomic, non-Mutex mutable global in Core Zest must be rejected as global_mut.
+
+const std = @import("std");
+
+var global_counter: u32 = 0;
+
+pub fn main() void {
+    global_counter += 1;
+    std.mem.doNotOptimizeAway(global_counter);
+}

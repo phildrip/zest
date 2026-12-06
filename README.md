@@ -29,11 +29,46 @@ Zest checks `.zest` files unconditionally, and checks plain `.zig` modules whene
 
 Defined in [lib/std/zest.zig](lib/std/zest.zig):
 
+- `std.zest.OwnedSlice(T)` — affine owned heap slice (`Owner` universe) requiring `deinit` or move
+- `std.zest.Mutex(T)` — lock-bound mutex container; data is only accessible inside `withLock`
+- `std.zest.Scope` / `std.zest.scope` — fixed-capacity structured concurrency scope joining all spawned tasks on exit
 - `std.zest.OutSlice(T)` — safe uninitialized write-then-commit output slice wrapper
 - `std.zest.BoundedArray(T, capacity)` — value-semantics stack-allocated growable array
 - `std.zest.Pool(T, capacity)` / `PoolHandle(T, capacity)` / `Handle(T)` — affine checked object pool
 - `std.zest.pod` — safe byte-reinterpretation helpers (`bytesOf`, `asBytes`, `sliceAsBytes`, `read`, `write`, etc.) without raw `@ptrCast`
-- `std.zest.splitAt` / `splitAtConst` — disjoint mutable/const slice splitting verified by `ZestEscapeAlias`
+- `std.zest.splitAt` / `splitAtConst` — disjoint mutable/const slice splitting verified by Zest
+
+---
+
+## Core Zest (`-fzest-core`)
+
+Core Zest is an opt-in, **fail-closed** statically memory-safe and data-race-free subset of Zig 0.17 (`-fzest-core` on the CLI, or `.zest_core = true` on a `std.Build.Module` in `build.zig`). The goal is Rust-class memory and concurrency guarantees for application/core logic without lifetime annotations, while thin unsafe/FFI shells stay in regular Zig outside the Core module boundary.
+
+### What Core Zest Checks
+
+1. **Statically enforced at compile time (`src/ZestCore.zig` + `UninitChecker`):**
+   - **Use-after-free, double-free, and leaks:** Affine `Owner` state tracking (`OwnedSlice`, `ArrayList`, `MultiArrayList`, `HashMap`, `ArenaAllocator`, `Scope`, etc.) across branches, loops, `try`/error returns, and moves.
+   - **Dangling stack pointers & escaping references:** Returned `Ref`/`View` values must provably originate from parameter 0 (or static literals/`null`/error); refs/views cannot escape into heap, globals, or owner structs.
+   - **Mutable aliasing & iterator invalidation:** Local exclusivity (`alias_conflict`) banning overlapping mutable + mutable/shared borrows (allowing disjoint struct fields, constant indices/slice ranges, `splitAt`, and `copyForwards`).
+   - **Data races:** Bans unsynchronized mutable globals (`var` is only allowed for `std.atomic.Value` or `std.zest.Mutex`) and raw `std.Thread`; `std.zest.Scope.spawn` enforces `Send`/sync-safe arguments; `std.zest.Mutex(T)` fields cannot be accessed outside `withLock`.
+   - **Uninitialized memory reads:** `UninitChecker` rejects reads of `undefined` and uninitialized struct padding.
+   - **Raw/unsafe UB & FFI escapes:** Closed AIR instruction allowlist rejects unsafe casts (`@ptrCast` changing pointee, runtime `@ptrFromInt`, `@fieldParentPtr`, non-`Value` `@bitCast`), `[*]T`/`[*c]T`/`*anyopaque`/`allowzero`, untagged unions, inline asm, `extern` FFI, `std.posix`/`std.os`/`std.c`, and calls to non-Core user modules.
+2. **Handled by Zig's type system & runtime safety (Debug / ReleaseSafe):**
+   - Non-null `*T` pointers (`allowzero` and runtime `@ptrFromInt(0)` are banned); unwrapping `?*T` (`.?`), slice bounds checks, integer overflow, and active union tag checks remain runtime-checked in Debug/`ReleaseSafe`.
+3. **Outside scope (not prevented):**
+   - Deadlocks, runtime panics/OOM, logic bugs, or unsafe code inside trusted `std` or non-Core FFI modules.
+
+### Concessions vs Unrestricted Zig
+
+To keep checking small, predictable, and fail-closed without lifetime annotations or whole-program points-to analysis, Core Zest enforces seven deliberate restrictions:
+
+1. **3-Universe Type Wall (`Value` / `Owner` / `Ref`–`View`):** No `[*]T`, `[*c]T`, `*anyopaque`, `allowzero`, untagged unions, runtime function pointers/`**T`, or structs/unions mixing `Owner` + `Ref`.
+2. **Second-class borrows:** Refs and views (`*T`, `[]T`, view structs) cannot be stored in heap/global/owner structs and cannot be reassigned via `var` bindings.
+3. **Single-source return borrow rule:** Returning a `Ref`/`View` may only borrow from **parameter 0** (or a static literal/`null`/error).
+4. **Structured concurrency & encapsulated locks only:** No raw `std.Thread` or free-floating mutexes — concurrency uses `std.zest.Scope` with `std.zest.Mutex(T).withLock` or `std.atomic.Value`.
+5. **No arbitrary mutable globals:** Module-level `var` is restricted to `std.atomic.Value` or `std.zest.Mutex`.
+6. **Strict module boundary:** Core modules cannot call `extern`, `std.posix`/`os`/`c`, or non-Core user modules directly.
+7. **Fail-closed AIR allowlist:** Any AIR op not explicitly allowlisted is rejected by default.
 
 ---
 
@@ -43,7 +78,10 @@ Defined in [lib/std/zest.zig](lib/std/zest.zig):
 # Type-check and safety-check a .zest file (no binary emission)
 zig check path/to/file.zest
 
-# Check plain .zig code with Zest enabled
+# Check plain .zig code with Core Zest fail-closed safety enabled
+zig test -fno-emit-bin -fzest-core src/my_core_module.zig
+
+# Check plain .zig code with standard Zest enabled
 zig test -fno-emit-bin -fzest src/my_module.zig
 
 # Machine-readable JSON diagnostics (compatible with IDE / CI tooling)
@@ -96,6 +134,9 @@ See [zest-tests/README.md](zest-tests/README.md) for test directives and categor
 # Fast inner-loop filtering
 ./zig-out/bin/zig run zest-tests/runner.zig -- --pass 2
 ./zig-out/bin/zig run zest-tests/runner.zig -- --filter spinlock
+
+# Run corpus under Core Zest mode (-fzest-core), including 07_core_zest/
+./zig-out/bin/zig run zest-tests/runner.zig -- --core
 ```
 
 ---
@@ -112,6 +153,7 @@ Verified with the `ReleaseFast` build (`-Doptimize=ReleaseFast -Denable-llvm=fal
 
 ## Codebase Layout
 
+- [src/ZestCore.zig](src/ZestCore.zig) — Core Zest (`-fzest-core`) fail-closed checker
 - [src/ZestCommon.zig](src/ZestCommon.zig) — Shared diagnostics, type/nav inspection, call classifiers, and range math
 - [src/ZestCheck.zig](src/ZestCheck.zig) — Pass 1 (`AbsVal` initialization/raw checks) and multi-pass orchestration
 - [src/ZestEscapeAlias.zig](src/ZestEscapeAlias.zig) & [src/ZestPlace.zig](src/ZestPlace.zig) — Pass 2 (escape lifetime, `InstVal`/`BlockJoin`, place algebra, aliasing)

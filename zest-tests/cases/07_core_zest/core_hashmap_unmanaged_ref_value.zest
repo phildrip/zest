@@ -1,0 +1,14 @@
+// CORE-ONLY
+// EXPECT-ERROR: zest.core.type_wall
+// EXPECT-CORE-ERROR: zest.core.type_wall
+// DESC: AutoHashMapUnmanaged.put with a pointer value type must be rejected by the Core-Zest type wall.
+
+const std = @import("std");
+
+pub fn main() !void {
+    const gpa = std.heap.page_allocator;
+    var x: u32 = 42;
+    var map: std.AutoHashMapUnmanaged(u32, *u32) = .empty;
+    defer map.deinit(gpa);
+    try map.put(gpa, 1, &x);
+}

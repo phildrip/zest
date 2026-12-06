@@ -1726,8 +1726,12 @@ fn buildOutputType(
                         mod_opts.strip = false;
                     } else if (mem.eql(u8, arg, "-fzest")) {
                         mod_opts.zest = true;
+                    } else if (mem.eql(u8, arg, "-fzest-core")) {
+                        mod_opts.zest = true;
+                        mod_opts.zest_core = true;
                     } else if (mem.eql(u8, arg, "-fno-zest")) {
                         mod_opts.zest = false;
+                        mod_opts.zest_core = false;
                     } else if (mem.eql(u8, arg, "-gdwarf32")) {
                         create_module.opts.debug_format = .{ .dwarf = .@"32" };
                     } else if (mem.eql(u8, arg, "-gdwarf64")) {

@@ -1,4 +1,5 @@
 // EXPECT-OK
+// CORE-SKIP: tests raw Allocator.alloc/free (forbidden in Core Zest; use OwnedSlice/ArrayList)
 // PASS: 0
 // DESC: Local ArenaAllocator where slices stay strictly within the arena's scope.
 

@@ -1,0 +1,22 @@
+// CORE-ONLY
+// EXPECT-ERROR: zest.core.alias_conflict
+// EXPECT-CORE-ERROR: zest.core.alias_conflict
+// PASS: 0
+// DESC: Passing a multi-origin conditional pointer through wrappers/projections and an identity helper must preserve all branch origins for alias checking.
+
+const std = @import("std");
+
+fn idConst(p: *const u32) *const u32 {
+    return p;
+}
+
+pub fn main() void {
+    var x: u32 = 1;
+    var y: u32 = 2;
+    var cond: bool = false;
+    std.mem.doNotOptimizeAway(&cond);
+    const opt: ?*const u32 = if (cond) &x else &y;
+    const r = idConst(opt.?);
+    y = 99;
+    std.mem.doNotOptimizeAway(r.*);
+}

@@ -1,4 +1,5 @@
 // EXPECT-OK
+// CORE-SKIP: tests raw Allocator.alloc/free (forbidden in Core Zest; use OwnedSlice/ArrayList)
 // PASS: 0
 // REF: zest-u9r.3/neon-p1-8
 // DESC: ArenaAllocator alloc/realloc/free (inlining rawAlloc/rawRemap/rawFree) and arena-backed containers must not leak or double-free.

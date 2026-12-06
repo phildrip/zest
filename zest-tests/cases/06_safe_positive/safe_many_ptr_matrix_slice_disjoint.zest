@@ -1,4 +1,5 @@
 // EXPECT-OK
+// CORE-SKIP: lowers slice to raw many-pointer [*]T (forbidden in Core Zest)
 // PASS: 0
 // DESC: Slicing a local 2D array (mat[1..3]) and indexing &sl[1] must stay disjoint from &mat[0] and &mat[1].
 

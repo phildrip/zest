@@ -1,0 +1,19 @@
+// CORE-ONLY
+// EXPECT-ERROR: zest.core.type_wall
+// EXPECT-CORE-ERROR: zest.core.type_wall
+// PASS: 0
+// DESC: Nesting affine Owner types inside ArrayList, MultiArrayList, OwnedSlice, Pool, BoundedArray, or HashMap must be rejected by type_wall.
+
+const std = @import("std");
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var list: std.ArrayList(std.ArrayList(u32)) = .empty;
+    defer list.deinit(alloc);
+    var inner: std.ArrayList(u32) = .empty;
+    inner.append(alloc, 1) catch {
+        inner.deinit(alloc);
+        return;
+    };
+    list.append(alloc, inner) catch return;
+}

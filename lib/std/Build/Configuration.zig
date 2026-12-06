@@ -1779,7 +1779,8 @@ pub const Module = struct {
         link_libcpp: DefaultingBool,
         no_builtin: DefaultingBool,
         zest: DefaultingBool = .default,
-        _: u14 = 0,
+        zest_core: DefaultingBool = .default,
+        _: u12 = 0,
     };
 
     pub const IncludeDir = union(enum(u3)) {

@@ -1,4 +1,5 @@
 // EXPECT-OK
+// CORE-SKIP: reassigns var []u8 ref in loop (forbidden in Core Zest)
 // PASS: 0
 // DESC: Reallocating an owned slice inside a loop and freeing once after the loop is safe.
 

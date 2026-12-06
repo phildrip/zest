@@ -1,4 +1,5 @@
 // EXPECT-OK
+// CORE-SKIP: reassigns var ?[]u8 ref in loop (forbidden in Core Zest)
 // PASS: 0
 // DESC: Ping-pong loop allocating cur before freeing prev and freeing prev after the loop is safe.
 

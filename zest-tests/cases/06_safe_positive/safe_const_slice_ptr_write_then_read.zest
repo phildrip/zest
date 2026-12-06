@@ -1,4 +1,5 @@
 // EXPECT-OK
+// CORE-SKIP: uses pointer-to-slice *const []u32 (forbidden by Core Zest type wall)
 // PASS: 0
 // REF: neon-review-huey-p4/finding-4
 // DESC: Writing through a *const []u32 then reading through it must not trigger a self-conflict false positive.

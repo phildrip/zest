@@ -1,4 +1,5 @@
 // EXPECT-OK
+// CORE-SKIP: @memcpy on struct with pointer elements (Core Zest requires Value elements)
 // PASS: 0
 // DESC: @memcpy from [1]Pair into dst[0..1] of [2]Pair must keep dst[0].a, dst[0].b, and dst[1].a disjoint.
 

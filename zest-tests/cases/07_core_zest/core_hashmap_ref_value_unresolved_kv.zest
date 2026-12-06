@@ -1,0 +1,16 @@
+// CORE-ONLY
+// EXPECT-ERROR: zest.core.type_wall
+// EXPECT-CORE-ERROR: zest.core.type_wall
+// PASS: 0
+// DESC: AutoHashMap with pointer value must be rejected as type_wall even if KV decl is unresolved.
+
+const std = @import("std");
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var map = std.AutoHashMap(u32, *u32).init(alloc);
+    defer map.deinit();
+
+    var x: u32 = 42;
+    map.put(1, &x) catch return;
+}

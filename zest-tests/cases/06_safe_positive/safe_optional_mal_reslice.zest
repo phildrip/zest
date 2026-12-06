@@ -1,4 +1,5 @@
 // EXPECT-OK
+// CORE-SKIP: reassigns var ?MultiArrayList.Slice view (forbidden in Core Zest)
 // PASS: 0
 // REF: neon-review-pass5-p5/finding-6
 // DESC: Sequential re-slicing into optional MultiArrayList.Slice var s = list.slice() must not self-conflict.

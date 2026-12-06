@@ -1,4 +1,5 @@
 // EXPECT-OK
+// CORE-SKIP: tests raw Allocator.alloc/free (forbidden in Core Zest; use OwnedSlice/ArrayList)
 // PASS: 0
 // DESC: Passing a mutable subslice `active = candidates[0..total]` to std.sort.block and reading active afterward is safe.
 

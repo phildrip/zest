@@ -1,4 +1,5 @@
 // EXPECT-OK
+// CORE-SKIP: reassigns var ?[]u8 ref in loop (forbidden in Core Zest)
 // PASS: 0
 // DESC: Conditional loop break capturing an allocation in an optional and freeing via if (opt) is safe.
 

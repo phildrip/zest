@@ -1,0 +1,35 @@
+// CORE-ONLY
+// EXPECT-ERROR: zest.core.
+// EXPECT-CORE-ERROR: zest.core.
+// PASS: 0
+// DESC: Calling toManaged, moveToUnmanaged, or toMultiArrayList in Core Zest must be rejected.
+
+const std = @import("std");
+
+const Pair = struct { a: u32, b: u32 };
+
+fn badArrayListConverters() void {
+    const alloc = std.heap.page_allocator;
+    var list: std.ArrayList(u32) = .empty;
+    defer list.deinit(alloc);
+    list.append(alloc, 1) catch return;
+    var managed = list.toManaged(alloc);
+    defer managed.deinit();
+    var unmanaged = managed.moveToUnmanaged();
+    unmanaged.deinit(alloc);
+}
+
+fn badMalConverter() void {
+    const alloc = std.heap.page_allocator;
+    var mal: std.MultiArrayList(Pair) = .empty;
+    mal.append(alloc, .{ .a = 1, .b = 2 }) catch return;
+    const s = mal.slice();
+    var mal2 = s.toMultiArrayList();
+    mal2.deinit(alloc);
+    mal.deinit(alloc);
+}
+
+pub fn main() void {
+    badArrayListConverters();
+    badMalConverter();
+}

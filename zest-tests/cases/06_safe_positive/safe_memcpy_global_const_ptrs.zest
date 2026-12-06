@@ -1,4 +1,5 @@
 // EXPECT-OK
+// CORE-SKIP: @memcpy on pointer elements (Core Zest requires Value elements)
 // PASS: 0
 // REF: neon-review-pass5-p5/finding-5
 // DESC: @memcpy from a global const [2]*const u32 array into var dst must not self-conflict.

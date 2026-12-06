@@ -1,4 +1,5 @@
 // EXPECT-OK
+// CORE-SKIP: struct mixes Allocator owner and []u8 ref (forbidden by Core Zest type wall)
 // PASS: 2
 // REF: zest-2pl
 // DESC: Passing a const slice into a constructor returning a mutable-bearing composite must not promote the const arg to a mutable borrow.

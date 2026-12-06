@@ -1,0 +1,19 @@
+// CORE-ONLY
+// EXPECT-ERROR: zest.core.dangling_return
+// EXPECT-CORE-ERROR: zest.core.dangling_return
+// PASS: 0
+// DESC: Returning a stack-local slice in one branch while returning param 0 in another must be rejected as dangling_return.
+
+const std = @import("std");
+
+fn pickOrLocal(a: []const u8, take_local: bool) []const u8 {
+    var local = [_]u8{ 1, 2, 3 };
+    const local_slice: []const u8 = &local;
+    if (take_local) return local_slice;
+    return a;
+}
+
+pub fn main() void {
+    const s = pickOrLocal("hello", true);
+    std.mem.doNotOptimizeAway(s.len);
+}

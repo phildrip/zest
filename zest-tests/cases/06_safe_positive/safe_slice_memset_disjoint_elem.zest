@@ -1,4 +1,5 @@
 // EXPECT-OK
+// CORE-SKIP: @memset on optional pointer elements (Core Zest requires Value elements)
 // PASS: 0
 // REF: zest-u9r.3/neon-p1-11
 // DESC: @memset on arr[1..2] must not clobber owned pointer in arr[0].

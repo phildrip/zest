@@ -1,0 +1,23 @@
+// CORE-ONLY
+// EXPECT-ERROR: zest.core.loop_move
+// EXPECT-CORE-ERROR: zest.core.loop_move
+// PASS: 0
+// DESC: Freeing an outer affine owner across a labeled-switch backedge (loop_switch_br / switch_dispatch) must be rejected as loop_move.
+
+const std = @import("std");
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var list = std.ArrayList(u8).initCapacity(alloc, 4) catch return;
+    var state: u8 = 0;
+    std.mem.doNotOptimizeAway(&state);
+    sw: switch (state) {
+        0 => {
+            list.deinit(alloc);
+            state = 1;
+            continue :sw state;
+        },
+        1 => list.deinit(alloc),
+        else => list.deinit(alloc),
+    }
+}

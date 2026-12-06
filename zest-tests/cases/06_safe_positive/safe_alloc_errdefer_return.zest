@@ -1,4 +1,5 @@
 // EXPECT-OK
+// CORE-SKIP: raw allocator.alloc returning bare []u8 slice rather than OwnedSlice
 // PASS: 0
 // DESC: Allocating, guarding error paths with errdefer, and transferring ownership to caller.
 

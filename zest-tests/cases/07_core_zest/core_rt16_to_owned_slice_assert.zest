@@ -1,0 +1,16 @@
+// CORE-ONLY
+// EXPECT-ERROR: zest.core.raw_alloc
+// EXPECT-CORE-ERROR: zest.core.raw_alloc
+// PASS: 0
+// DESC: Calling ArrayList.toOwnedSliceAssert or toOwnedSliceSentinelAssert must be rejected as raw_alloc in Core Zest.
+
+const std = @import("std");
+
+pub fn main() void {
+    const alloc = std.heap.page_allocator;
+    var list = std.ArrayList(u8).initCapacity(alloc, 4) catch return;
+    defer list.deinit(alloc);
+    list.appendSliceAssumeCapacity("abcd");
+    const s = list.toOwnedSliceAssert();
+    std.mem.doNotOptimizeAway(s[0]);
+}

@@ -1,4 +1,5 @@
 // EXPECT-OK
+// CORE-SKIP: uses std.json.Parsed(std.json.Value) (recursive dynamic union + *ArenaAllocator; violates Core Zest Type Wall)
 // PASS: 0
 // DESC: Calling obj.getPtr on a borrowed &parsed.value.object must not emit a self-conflicting slice_overlap.
 

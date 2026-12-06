@@ -1061,7 +1061,12 @@ pub const File = struct {
 
     pub fn isZest(self: File) bool {
         if (std.mem.endsWith(u8, self.path.sub_path, ".zest")) return true;
-        if (self.mod) |m| return m.zest;
+        if (self.mod) |m| return m.zest or m.zest_core;
+        return false;
+    }
+
+    pub fn isZestCore(self: File) bool {
+        if (self.mod) |m| return m.zest_core;
         return false;
     }
 

@@ -1,0 +1,33 @@
+// CORE-ONLY
+// EXPECT-ERROR: zest.core.alias_conflict
+// EXPECT-CORE-ERROR: zest.core.alias_conflict
+// PASS: 0
+// DESC: Mutating a >16-level deep field while a pointer to it is still live must fail closed as alias_conflict instead of truncating to null.
+
+const std = @import("std");
+
+const L17 = struct { x: u32 };
+const L16 = struct { f: L17 };
+const L15 = struct { f: L16 };
+const L14 = struct { f: L15 };
+const L13 = struct { f: L14 };
+const L12 = struct { f: L13 };
+const L11 = struct { f: L12 };
+const L10 = struct { f: L11 };
+const L9 = struct { f: L10 };
+const L8 = struct { f: L9 };
+const L7 = struct { f: L8 };
+const L6 = struct { f: L7 };
+const L5 = struct { f: L6 };
+const L4 = struct { f: L5 };
+const L3 = struct { f: L4 };
+const L2 = struct { f: L3 };
+const L1 = struct { f: L2 };
+const L0 = struct { f: L1 };
+
+pub fn main() void {
+    var root: L0 = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .f = .{ .x = 1 } } } } } } } } } } } } } } } } } };
+    const p = &root.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.x;
+    root.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.x = 99;
+    std.mem.doNotOptimizeAway(p.*);
+}

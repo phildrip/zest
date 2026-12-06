@@ -171,14 +171,35 @@ pub fn isStructNamed(ty: Type, zcu: *const Zcu, suffix: []const u8) bool {
         (fqn.len > suffix.len and fqn[fqn.len - suffix.len - 1] == '.' and std.mem.endsWith(u8, fqn, suffix));
 }
 
+/// Returns true if `ty` is a struct type defined in the `std` module.
+pub fn isTypeInStdMod(ty: Type, zcu: *const Zcu) bool {
+    const u = unwrapOptAndErr(ty, zcu);
+    if (isPoisonOrNone(u)) return false;
+    const ip = &zcu.intern_pool;
+    if (ip.indexToKey(u.toIntern()) != .struct_type) return false;
+    const st = ip.loadStructType(u.toIntern());
+    const ns = @constCast(zcu).namespacePtr(st.namespace);
+    return zcu.fileByIndex(ns.file_scope).mod == zcu.std_mod;
+}
+
 /// Returns true if `ty` is `std.mem.Allocator`.
 pub fn isMemAllocatorType(ty: Type, zcu: *const Zcu) bool {
-    return isStructNamed(ty, zcu, "mem.Allocator");
+    return isTypeInStdMod(ty, zcu) and isStructNamed(ty, zcu, "mem.Allocator");
 }
 
 /// Returns true if `ty` is `std.heap.ArenaAllocator`.
 pub fn isArenaAllocatorType(ty: Type, zcu: *const Zcu) bool {
-    return isStructNamed(ty, zcu, "heap.ArenaAllocator");
+    return isTypeInStdMod(ty, zcu) and isStructNamed(ty, zcu, "heap.ArenaAllocator");
+}
+
+/// Returns true if `ty` is `std.heap.FixedBufferAllocator`.
+pub fn isFixedBufferAllocatorType(ty: Type, zcu: *const Zcu) bool {
+    return isTypeInStdMod(ty, zcu) and isStructNamed(ty, zcu, "heap.FixedBufferAllocator");
+}
+
+/// Returns true if `ty` is `std.builtin.StackTrace` or `std.debug.StackTrace`.
+pub fn isStdStackTraceType(ty: Type, zcu: *const Zcu) bool {
+    return isTypeInStdMod(ty, zcu) and isStructNamed(ty, zcu, "StackTrace");
 }
 
 /// Returns true if `ty` (unwrapping optionals/error unions) is a non-fn, non-opaque pointer/slice.
@@ -318,6 +339,14 @@ pub fn aggTypeArity(zcu: *const Zcu, ty: Type, fallback: usize) usize {
         .@"union" => 1,
         else => fallback,
     };
+}
+
+/// Resolves an InternPool function index to its underlying `Nav.Index`, unwrapping generic owners.
+pub fn resolveFuncOrigNav(zcu: *const Zcu, func_index: InternPool.Index) InternPool.Nav.Index {
+    const ip = &zcu.intern_pool;
+    const f = zcu.funcInfo(func_index);
+    if (f.generic_owner != .none) return ip.funcDeclInfo(f.generic_owner).owner_nav;
+    return f.owner_nav;
 }
 
 /// Resolves a direct AIR callee reference to its underlying `Nav.Index`, unwrapping generic owners.

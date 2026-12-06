@@ -1,0 +1,20 @@
+// CORE-ONLY
+// EXPECT-ERROR: zest.uninit.read
+// EXPECT-CORE-ERROR: zest.uninit.read
+// PASS: 0
+// DESC: User-defined struct deinit() setting self.* = undefined or reading a user struct after deinit() must fail uninit check.
+
+const std = @import("std");
+
+const Box = struct {
+    x: u32,
+    pub fn deinit(self: *Box) void {
+        self.* = undefined;
+    }
+};
+
+pub fn main() void {
+    var b: Box = .{ .x = 42 };
+    b.deinit();
+    std.mem.doNotOptimizeAway(b.x);
+}

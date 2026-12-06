@@ -1,0 +1,30 @@
+// CORE-ONLY
+// EXPECT-ERROR: zest.core.
+// EXPECT-CORE-ERROR: zest.core.
+// PASS: 0
+// DESC: Interior mutability through *const OutSlice or *const MultiArrayList.Slice must be rejected.
+
+const std = @import("std");
+
+const Pair = struct { a: u32, b: u32 };
+
+fn mutateConstOut(out: *const std.zest.OutSlice(u8)) void {
+    out.buf[0] = 99;
+}
+
+fn mutateConstMalSlice(s: *const std.MultiArrayList(Pair).Slice) void {
+    s.items(.a)[0] = 99;
+}
+
+pub fn main() void {
+    var backing = [_]u8{ 1, 2, 3, 4 };
+    const out = std.zest.OutSlice(u8).init(&backing);
+    mutateConstOut(&out);
+
+    const alloc = std.heap.page_allocator;
+    var list: std.MultiArrayList(Pair) = .empty;
+    defer list.deinit(alloc);
+    list.append(alloc, .{ .a = 1, .b = 2 }) catch return;
+    const s = list.slice();
+    mutateConstMalSlice(&s);
+}

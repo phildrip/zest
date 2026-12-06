@@ -927,3 +927,136 @@ test "BoundedArray init, append, appendAssumeCapacity, appendSlice, get, set, po
     try zero.appendSlice(&.{});
     try std.testing.expectError(error.Overflow, zero.append(1));
 }
+
+/// Affine owned heap slice for Core Zest (`Owner` universe).
+pub fn OwnedSlice(comptime T: type) type {
+    return struct {
+        const Self = @This();
+        items: []T = &.{},
+
+        pub const empty: Self = .{ .items = &.{} };
+
+        pub fn init(alloc: std.mem.Allocator, n: usize) std.mem.Allocator.Error!Self {
+            if (n == 0) return .empty;
+            return .{ .items = try alloc.alloc(T, n) };
+        }
+
+        pub fn dupe(alloc: std.mem.Allocator, src: []const T) std.mem.Allocator.Error!Self {
+            if (src.len == 0) return .empty;
+            return .{ .items = try alloc.dupe(T, src) };
+        }
+
+        pub fn len(self: *const Self) usize {
+            return self.items.len;
+        }
+
+        pub fn slice(self: *Self) []T {
+            return self.items;
+        }
+
+        pub fn constSlice(self: *const Self) []const T {
+            return self.items;
+        }
+
+        pub fn deinit(self: *Self, alloc: std.mem.Allocator) void {
+            if (self.items.len > 0) alloc.free(self.items);
+            self.items = &.{};
+        }
+    };
+}
+
+test "OwnedSlice init, dupe, slice, and deinit" {
+    var os = try OwnedSlice(u8).dupe(std.testing.allocator, "zest");
+    defer os.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 4), os.len());
+    try std.testing.expectEqualSlices(u8, "zest", os.constSlice());
+    os.slice()[0] = 'Z';
+    try std.testing.expectEqualSlices(u8, "Zest", os.constSlice());
+}
+
+/// Lock-bound mutex owner for Core Zest: data can only be accessed inside `withLock`.
+pub fn Mutex(comptime T: type) type {
+    return struct {
+        const Self = @This();
+
+        raw: std.atomic.Mutex = .unlocked,
+        value: T,
+
+        pub fn init(value: T) Self {
+            return .{ .value = value };
+        }
+
+        pub fn withLock(
+            self: *Self,
+            comptime func: anytype,
+            ctx: anytype,
+        ) @typeInfo(@TypeOf(func)).@"fn".return_type.? {
+            while (!self.raw.tryLock()) std.atomic.spinLoopHint();
+            defer self.raw.unlock();
+            if (@TypeOf(ctx) == void) {
+                return func(&self.value);
+            } else {
+                return func(&self.value, ctx);
+            }
+        }
+    };
+}
+
+/// Fixed-capacity structured concurrency scope that joins all spawned tasks before exit.
+pub const Scope = struct {
+    pub const max_tasks = 16;
+
+    threads: [max_tasks]?std.Thread = @splat(null),
+    len: usize = 0,
+
+    pub fn init() Scope {
+        return .{};
+    }
+
+    pub fn spawn(self: *Scope, comptime func: anytype, args: anytype) !void {
+        if (self.len >= max_tasks) return error.ScopeFull;
+        const t = try std.Thread.spawn(.{}, func, args);
+        self.threads[self.len] = t;
+        self.len += 1;
+    }
+
+    pub fn waitAll(self: *Scope) void {
+        for (self.threads[0..self.len]) |*slot| {
+            if (slot.*) |t| {
+                t.join();
+                slot.* = null;
+            }
+        }
+        self.len = 0;
+    }
+
+    pub fn deinit(self: *Scope) void {
+        self.waitAll();
+    }
+};
+
+/// Run `body(&scope, ctx)` (or `body(&scope)` when `ctx` is `{}`) and join all spawned tasks on exit.
+pub fn scope(
+    comptime body: anytype,
+    ctx: anytype,
+) @typeInfo(@TypeOf(body)).@"fn".return_type.? {
+    var s: Scope = .{};
+    defer s.deinit();
+    if (@TypeOf(ctx) == void) {
+        return body(&s);
+    } else {
+        return body(&s, ctx);
+    }
+}
+
+test "Mutex and Scope basic usage" {
+    var m = Mutex(u32).init(10);
+    const inc = struct {
+        fn run(v: *u32, d: u32) u32 {
+            v.* += d;
+            return v.*;
+        }
+    }.run;
+    try std.testing.expectEqual(@as(u32, 15), m.withLock(inc, @as(u32, 5)));
+}
+

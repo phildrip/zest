@@ -1,0 +1,13 @@
+// CORE-ONLY
+// EXPECT-ERROR: zest.core.mutex_bypass
+// EXPECT-CORE-ERROR: zest.core.mutex_bypass
+// PASS: 0
+// DESC: Direct field access on std.zest.Mutex bypassing withLock must be rejected as mutex_bypass.
+
+const std = @import("std");
+
+pub fn main() void {
+    var mu = std.zest.Mutex(u32).init(10);
+    mu.value += 1;
+    std.mem.doNotOptimizeAway(mu.value);
+}

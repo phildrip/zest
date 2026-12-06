@@ -1,0 +1,22 @@
+// CORE-ONLY
+// EXPECT-ERROR: zest.core.global_mut
+// EXPECT-CORE-ERROR: zest.core.global_mut
+// PASS: 0
+// DESC: User-defined atomic.Value spoofing std.atomic.Value must not bypass global_mut check.
+
+const std = @import("std");
+
+const atomic = struct {
+    pub fn Value(comptime T: type) type {
+        return struct {
+            x: T,
+        };
+    }
+};
+
+var global_spoof: atomic.Value(u32) = .{ .x = 1 };
+
+pub fn main() void {
+    global_spoof.x += 1;
+    std.mem.doNotOptimizeAway(global_spoof.x);
+}

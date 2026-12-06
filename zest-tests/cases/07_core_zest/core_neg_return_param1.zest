@@ -1,0 +1,19 @@
+// CORE-ONLY
+// EXPECT-ERROR: zest.core.return_borrow
+// EXPECT-CORE-ERROR: zest.core.return_borrow
+// PASS: 0
+// DESC: Returning a slice borrowed from param 1 instead of param 0 must be rejected as return_borrow.
+
+const std = @import("std");
+
+fn secondSlice(a: []const u8, b: []const u8) []const u8 {
+    _ = a;
+    return b;
+}
+
+pub fn main() void {
+    var x = [_]u8{ 1, 2 };
+    var y = [_]u8{ 3, 4 };
+    const r = secondSlice(&x, &y);
+    std.mem.doNotOptimizeAway(r[0]);
+}

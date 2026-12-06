@@ -1,0 +1,24 @@
+// CORE-ONLY
+// EXPECT-ERROR: zest.core.alias_conflict
+// EXPECT-CORE-ERROR: zest.core.alias_conflict
+// PASS: 0
+// DESC: Mutating a borrowed variable inside a labeled switch before switch_dispatch must conflict across the backedge.
+
+const std = @import("std");
+
+pub fn main() void {
+    var x: u32 = 1;
+    const p: *u32 = &x;
+    var state: u8 = 0;
+    std.mem.doNotOptimizeAway(&state);
+    sw: switch (state) {
+        0 => {
+            p.* += 1;
+            x = 2;
+            state = 1;
+            continue :sw state;
+        },
+        else => {},
+    }
+    std.mem.doNotOptimizeAway(x);
+}

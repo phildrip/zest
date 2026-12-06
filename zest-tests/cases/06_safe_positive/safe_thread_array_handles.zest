@@ -1,4 +1,5 @@
 // EXPECT-OK
+// CORE-SKIP: uses std.Thread (Core Zest uses std.zest.Scope)
 // PASS: 0
 // DESC: Storing two thread handles in [2]?std.Thread and joining both is safe.
 
