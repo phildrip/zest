@@ -1251,7 +1251,6 @@ fn addModule(s: *Serialize, m: *std.Build.Module) !Configuration.Module.Index {
             .link_libcpp = .init(m.link_libcpp),
             .no_builtin = .init(m.no_builtin),
             .zest = .init(m.zest),
-            .zest_core = .init(m.zest_core),
         },
         .owner = try s.builderToPackage(m.owner),
         .root_source_file = try s.addOptionalLazyPathEnum(m.root_source_file),

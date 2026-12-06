@@ -14,9 +14,6 @@ const Zir = std.zig.Zir;
 const log = std.log.scoped(.zest_check);
 const ZestCommon = @import("ZestCommon.zig");
 const ZestCore = @import("ZestCore.zig");
-const ZestEscapeAlias = @import("ZestEscapeAlias.zig");
-const ZestAffine = @import("ZestAffine.zig");
-const ZestRace = @import("ZestRace.zig");
 
 const Note = ZestCommon.Note;
 const reportError = ZestCommon.reportError;
@@ -147,14 +144,10 @@ pub fn checkBareUnion(
     block: *Sema.Block,
     src: Zcu.LazySrcLoc,
 ) Zcu.CompileError!void {
-    if (block.getFileScope(sema.pt.zcu).isZestCore()) return;
-    if (!block.getFileScope(sema.pt.zcu).isZest()) return;
-    return sema.fail(
-        block,
-        src,
-        "zest.raw.bare_union: untagged bare unions are forbidden in .zest files; use a tagged union 'union(enum)'",
-        .{},
-    );
+    _ = sema;
+    _ = block;
+    _ = src;
+    // Handled by ZestCore (allows packed unions of pure value types, forbids untagged bare unions).
 }
 
 pub fn checkPtrAllowZero(
@@ -1310,7 +1303,6 @@ const UninitChecker = struct {
     cur_nav: InternPool.Nav.Index,
     cur_dbg: ?ZestCommon.DbgPos = null,
     cur_is_zest: bool,
-    cur_is_core: bool,
     enclosing_is_zest: bool,
     alloc_indices: std.AutoHashMapUnmanaged(Air.Inst.Index, u32) = .empty,
     heap_alloc_slots: std.AutoHashMapUnmanaged(Air.Inst.Index, u32) = .empty,
@@ -1734,7 +1726,7 @@ const UninitChecker = struct {
                 },
                 .call, .call_always_tail, .call_never_tail, .call_never_inline => {
                     const call = air.unwrapCall(inst);
-                    if (self.cur_is_core and call.args.len >= 1 and ZestCommon.isMemAllocatorType(air.typeOf(call.args[0], ip), self.zcu)) {
+                    if (self.cur_is_zest and call.args.len >= 1 and ZestCommon.isMemAllocatorType(air.typeOf(call.args[0], ip), self.zcu)) {
                         if (resolveOrigCalleeNav(self.zcu, call.callee)) |n| {
                             if (isStdModNav(self.zcu, n)) {
                                 const callee_name = ip.getNav(n).name.toSlice(ip);
@@ -6638,7 +6630,7 @@ pub fn checkFunc(
     if (zcu.failed_analysis.contains(anal_unit)) return;
     const owner_nav = zcu.funcInfo(func_index).owner_nav;
     const owner_file = zcu.fileByIndex(zcu.navFileScopeIndex(owner_nav));
-    const is_core = owner_file.isZestCore();
+    const is_zest = owner_file.isZest();
     const tags = air.instructions.items(.tag);
     log.debug("checkFunc {f} ({d} air insts)", .{ zcu.fmtAnalUnit(anal_unit), tags.len });
 
@@ -6646,7 +6638,6 @@ pub fn checkFunc(
         var arena_impl: std.heap.ArenaAllocator = .init(zcu.gpa);
         defer arena_impl.deinit();
 
-        const is_zest = owner_file.isZest() or is_core;
         var checker: UninitChecker = .{
             .arena = arena_impl.allocator(),
             .pt = pt,
@@ -6655,7 +6646,6 @@ pub fn checkFunc(
             .anal_unit = anal_unit,
             .cur_nav = owner_nav,
             .cur_is_zest = is_zest,
-            .cur_is_core = is_core,
             .enclosing_is_zest = is_zest,
         };
         var state = try checker.prePopulateAllocs();
@@ -6664,14 +6654,9 @@ pub fn checkFunc(
 
     if (zcu.failed_analysis.contains(anal_unit)) return;
 
-    if (is_core) {
+    if (is_zest) {
         try ZestCore.checkFunc(pt, func_index, air);
-        return;
     }
-    try ZestEscapeAlias.checkFunc(zcu, func_index, air, anal_unit);
-    try ZestAffine.checkFunc(zcu, func_index, air, anal_unit);
-    if (zcu.failed_analysis.contains(anal_unit)) return;
-    try ZestRace.checkFunc(zcu, func_index, air, anal_unit);
 }
 
 pub const RenderJsonError = std.zig.ErrorBundle.RenderToStderrError || Io.Writer.Error;

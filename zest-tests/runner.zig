@@ -62,6 +62,7 @@ pub fn main(init: std.process.Init) !void {
         if (mem.eql(u8, arg, "--verify-baseline")) {
             verify_baseline = true;
         } else if (mem.eql(u8, arg, "--core")) {
+            // Harmless alias: Core Zest is now the default Zest mode.
             core_mode = true;
         } else if (mem.eql(u8, arg, "--infra")) {
             run_infra = true;
@@ -83,7 +84,7 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print(
                 \\Usage: zig run zest-tests/runner.zig -- [options]
                 \\  --compiler <path>    Path to compiler binary (default: ./zig-out/bin/zig)
-                \\  --core               Run cases with -fzest-core and core-mode expectations
+                \\  --core               (Alias; Core Zest is now the default mode)
                 \\  --infra              Run CLI/infra tests (check, .zest imports, JSON diagnostics)
                 \\  --verify-baseline    Verify all .zest cases compile cleanly as plain Zig 0.17.1
                 \\  --pass <N>           Run only tests for PASS N (0 = positive safe cases)
@@ -134,7 +135,7 @@ pub fn main(init: std.process.Init) !void {
         fatal("no test cases matched", .{});
     }
 
-    const mode_label = if (verify_baseline) "BASELINE (Zig 0.17.1)" else if (core_mode) "ZEST-CORE" else "ZEST";
+    const mode_label = if (verify_baseline) "BASELINE (Zig 0.17.1)" else "ZEST";
     std.debug.print("Running {d} tests in {s} mode using {s}...\n", .{ cases.len, mode_label, compiler });
 
     const work_root = try Dir.path.join(arena, &.{ cwd_path, ".zig-cache", "zest-test-work" });
@@ -189,18 +190,14 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    if (core_mode) {
-        try printCoreBreakdown(arena, results);
-        std.debug.print("\nSummary ({s}): {d}/{d} passed, {d} failed, {d} skipped\n", .{ mode_label, passed, results.len, failed, skipped });
-    } else if (skipped > 0) {
-        std.debug.print("\nSummary ({s}): {d}/{d} passed, {d} failed, {d} skipped\n", .{ mode_label, passed, results.len, failed, skipped });
-    } else {
-        std.debug.print("\nSummary ({s}): {d}/{d} passed, {d} failed\n", .{ mode_label, passed, results.len, failed });
+    if (!verify_baseline) {
+        try printBreakdown(arena, results);
     }
+    std.debug.print("\nSummary ({s}): {d}/{d} passed, {d} failed, {d} skipped\n", .{ mode_label, passed, results.len, failed, skipped });
     if (failed > 0) std.process.exit(1);
 }
 
-fn printCoreBreakdown(arena: mem.Allocator, results: []const TestResult) !void {
+fn printBreakdown(arena: mem.Allocator, results: []const TestResult) !void {
     const CatStat = struct {
         name: []const u8,
         total: usize = 0,
@@ -263,7 +260,7 @@ fn printCoreBreakdown(arena: mem.Allocator, results: []const TestResult) !void {
         }
     }
 
-    std.debug.print("\nPer-category breakdown (ZEST-CORE):\n", .{});
+    std.debug.print("\nPer-category breakdown (ZEST):\n", .{});
     for (cats.items) |c| {
         std.debug.print("  {s}: total={d}, passed={d}, failed={d}, skipped={d}\n", .{
             c.name, c.total, c.passed, c.failed, c.skipped,
@@ -321,7 +318,16 @@ fn runOneCase(
     verify_baseline: bool,
     core_mode: bool,
 ) !TestResult {
-    if (core_mode) {
+    _ = core_mode;
+    if (verify_baseline and tc.core_only) {
+        return .{
+            .case = tc,
+            .passed = false,
+            .skipped = true,
+            .detail = "CORE-ONLY",
+        };
+    }
+    if (!verify_baseline) {
         if (tc.core_skip) |reason| {
             return .{
                 .case = tc,
@@ -330,13 +336,6 @@ fn runOneCase(
                 .detail = try gpa.dupe(u8, reason),
             };
         }
-    } else if (tc.core_only) {
-        return .{
-            .case = tc,
-            .passed = false,
-            .skipped = true,
-            .detail = "CORE-ONLY",
-        };
     }
 
     var local_arena = std.heap.ArenaAllocator.init(gpa);
@@ -360,8 +359,6 @@ fn runOneCase(
 
     const argv: []const []const u8 = if (verify_baseline)
         &.{ compiler, "build-exe", "-fno-emit-bin", "--zig-lib-dir", lib_dir, "--cache-dir", local_cache, "--global-cache-dir", global_cache, src_path }
-    else if (core_mode)
-        &.{ compiler, "check", "-fzest-core", "--zig-lib-dir", lib_dir, "--cache-dir", local_cache, "--global-cache-dir", global_cache, src_path }
     else
         &.{ compiler, "check", "--zig-lib-dir", lib_dir, "--cache-dir", local_cache, "--global-cache-dir", global_cache, src_path };
 
@@ -386,47 +383,31 @@ fn runOneCase(
         };
     }
 
-    if (core_mode) {
-        const is_signal_or_crash = switch (res.term) {
-            .exited => |code| code >= 128,
-            else => true,
-        };
-        const has_panic = mem.indexOf(u8, combined, "panic:") != null;
+    const is_signal_or_crash = switch (res.term) {
+        .exited => |code| code >= 128,
+        else => true,
+    };
+    const has_panic = mem.indexOf(u8, combined, "panic:") != null;
 
-        if (tc.expect_error != null) {
-            if (exited_ok) {
-                return .{
-                    .case = tc,
-                    .passed = false,
-                    .error_code = "EXIT=0",
-                    .detail = try std.fmt.allocPrint(gpa, "EXIT=0: expected core/raw error, but compiled cleanly!", .{}),
-                };
-            }
-            if (is_signal_or_crash or has_panic) {
-                return .{
-                    .case = tc,
-                    .passed = false,
-                    .error_code = "PANIC/CRASH",
-                    .detail = try std.fmt.allocPrint(gpa, "compiler panicked/crashed ({f}):\n{s}", .{ res.term, trimmed }),
-                };
-            }
-            if (tc.expect_core_error) |expected_core| {
-                if (mem.indexOf(u8, res.stderr, expected_core) != null) {
-                    return .{ .case = tc, .passed = true };
-                }
-                const err_code = extractErrorCode(res.stderr);
-                return .{
-                    .case = tc,
-                    .passed = false,
-                    .error_code = try gpa.dupe(u8, err_code),
-                    .detail = try std.fmt.allocPrint(gpa, "failed ({s}), but stderr missing EXPECT-CORE-ERROR '{s}':\n{s}", .{ err_code, expected_core, trimmed }),
-                };
-            }
-            const has_zest_core = mem.indexOf(u8, res.stderr, "zest.core.") != null;
-            const has_zest_raw = mem.indexOf(u8, res.stderr, "zest.raw.") != null;
-            const has_zest_uninit = mem.indexOf(u8, res.stderr, "zest.uninit.") != null;
-            const has_expired = mem.indexOf(u8, res.stderr, "returning address of expired local variable") != null;
-            if (has_zest_core or has_zest_raw or has_zest_uninit or has_expired) {
+    if (tc.expect_error != null) {
+        if (exited_ok) {
+            return .{
+                .case = tc,
+                .passed = false,
+                .error_code = "EXIT=0",
+                .detail = try std.fmt.allocPrint(gpa, "EXIT=0: expected zest error, but compiled cleanly!", .{}),
+            };
+        }
+        if (is_signal_or_crash or has_panic) {
+            return .{
+                .case = tc,
+                .passed = false,
+                .error_code = "PANIC/CRASH",
+                .detail = try std.fmt.allocPrint(gpa, "compiler panicked/crashed ({f}):\n{s}", .{ res.term, trimmed }),
+            };
+        }
+        if (tc.expect_core_error) |expected_core| {
+            if (mem.indexOf(u8, res.stderr, expected_core) != null) {
                 return .{ .case = tc, .passed = true };
             }
             const err_code = extractErrorCode(res.stderr);
@@ -434,45 +415,34 @@ fn runOneCase(
                 .case = tc,
                 .passed = false,
                 .error_code = try gpa.dupe(u8, err_code),
-                .detail = try std.fmt.allocPrint(gpa, "failed with non-zest error ({s}):\n{s}", .{ err_code, trimmed }),
-            };
-        } else {
-            if (exited_ok) return .{ .case = tc, .passed = true };
-            const err_code = if (is_signal_or_crash or has_panic)
-                "PANIC/CRASH"
-            else
-                extractErrorCode(res.stderr);
-            return .{
-                .case = tc,
-                .passed = false,
-                .error_code = try gpa.dupe(u8, err_code),
-                .detail = try std.fmt.allocPrint(gpa, "expected OK, but failed ({s}, {f}):\n{s}", .{ err_code, res.term, trimmed }),
+                .detail = try std.fmt.allocPrint(gpa, "failed ({s}), but stderr missing EXPECT-CORE-ERROR '{s}':\n{s}", .{ err_code, expected_core, trimmed }),
             };
         }
-    }
-
-    if (tc.expect_error) |expected| {
-        if (exited_ok) {
-            return .{
-                .case = tc,
-                .passed = false,
-                .detail = try std.fmt.allocPrint(gpa, "expected error '{s}', but compiled cleanly!", .{expected}),
-            };
-        }
-        if (mem.indexOf(u8, trimmed, expected) != null) {
+        const has_zest_core = mem.indexOf(u8, res.stderr, "zest.core.") != null;
+        const has_zest_raw = mem.indexOf(u8, res.stderr, "zest.raw.") != null;
+        const has_zest_uninit = mem.indexOf(u8, res.stderr, "zest.uninit.") != null;
+        const has_expired = mem.indexOf(u8, res.stderr, "returning address of expired local variable") != null;
+        if (has_zest_core or has_zest_raw or has_zest_uninit or has_expired) {
             return .{ .case = tc, .passed = true };
         }
+        const err_code = extractErrorCode(res.stderr);
         return .{
             .case = tc,
             .passed = false,
-            .detail = try std.fmt.allocPrint(gpa, "failed, but output missing '{s}':\n{s}", .{ expected, trimmed }),
+            .error_code = try gpa.dupe(u8, err_code),
+            .detail = try std.fmt.allocPrint(gpa, "failed with non-zest error ({s}):\n{s}", .{ err_code, trimmed }),
         };
     } else {
         if (exited_ok) return .{ .case = tc, .passed = true };
+        const err_code = if (is_signal_or_crash or has_panic)
+            "PANIC/CRASH"
+        else
+            extractErrorCode(res.stderr);
         return .{
             .case = tc,
             .passed = false,
-            .detail = try std.fmt.allocPrint(gpa, "expected OK, but failed:\n{s}", .{trimmed}),
+            .error_code = try gpa.dupe(u8, err_code),
+            .detail = try std.fmt.allocPrint(gpa, "expected OK, but failed ({s}, {f}):\n{s}", .{ err_code, res.term, trimmed }),
         };
     }
 }
@@ -668,18 +638,18 @@ fn infraCheckZest(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []co
 
 fn infraZestImports(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
     try Dir.cwd().writeFile(io, .{
-        .sub_path = try Dir.path.join(arena, &.{ dir, "sub.zig" }),
+        .sub_path = try Dir.path.join(arena, &.{ dir, "sub.zest" }),
         .data = "pub fn add(a: u32, b: u32) u32 { return a + b; }\n",
     });
     try Dir.cwd().writeFile(io, .{
         .sub_path = try Dir.path.join(arena, &.{ dir, "helper.zest" }),
         .data =
-        \\const sub = @import("sub.zig");
+        \\const sub = @import("sub.zest");
         \\pub fn doubleAdd(a: u32, b: u32) u32 { return sub.add(a, b) * 2; }
         \\
         ,
     });
-    const main_src = try Dir.path.join(arena, &.{ dir, "main.zest" });
+    const main_src = try Dir.path.join(arena, &.{ dir, "main.zig" });
     try Dir.cwd().writeFile(io, .{
         .sub_path = main_src,
         .data =
@@ -961,14 +931,25 @@ fn infraFzestMultiModuleIsolation(_: mem.Allocator, arena: mem.Allocator, io: Io
         \\
         ,
     });
+    const core_src = try Dir.path.join(arena, &.{ dir, "core.zig" });
+    try Dir.cwd().writeFile(io, .{
+        .sub_path = core_src,
+        .data =
+        \\pub fn add(a: u32, b: u32) u32 {
+        \\    return a + b;
+        \\}
+        \\
+        ,
+    });
     const root_src = try Dir.path.join(arena, &.{ dir, "root.zig" });
     try Dir.cwd().writeFile(io, .{
         .sub_path = root_src,
         .data =
         \\const std = @import("std");
         \\const dep = @import("dep");
+        \\const core = @import("core");
         \\pub fn main() void {
-        \\    std.mem.doNotOptimizeAway(dep.bits(0x3f800000));
+        \\    std.mem.doNotOptimizeAway(dep.bits(core.add(0x3f800000, 0)));
         \\}
         \\
         ,
@@ -983,9 +964,12 @@ fn infraFzestMultiModuleIsolation(_: mem.Allocator, arena: mem.Allocator, io: Io
             global_cache,
             "--dep",
             "dep",
-            "-fzest",
+            "--dep",
+            "core",
             try std.fmt.allocPrint(arena, "-Mroot={s}", .{root_src}),
             try std.fmt.allocPrint(arena, "-Mdep={s}", .{dep_src}),
+            "-fzest",
+            try std.fmt.allocPrint(arena, "-Mcore={s}", .{core_src}),
         },
         .cwd = .{ .path = dir },
     });

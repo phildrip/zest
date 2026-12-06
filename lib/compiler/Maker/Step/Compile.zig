@@ -1245,11 +1245,7 @@ fn appendModuleFlags(
     try addFlag(gpa, zig_args, "valgrind", m.flags2.valgrind.toBool());
     try addFlag(gpa, zig_args, "PIC", m.flags2.pic.toBool());
     try addFlag(gpa, zig_args, "no-builtin", m.flags2.no_builtin.toBool());
-    if (m.flags2.zest_core.toBool() == true) {
-        try zig_args.append(gpa, "-fzest-core");
-    } else {
-        try addFlag(gpa, zig_args, "zest", m.flags2.zest.toBool());
-    }
+    try addFlag(gpa, zig_args, "zest", m.flags2.zest.toBool());
 
     try addArchFlag(gpa, zig_args, "red-zone", m.flags2.red_zone.toBool());
     {

@@ -45,7 +45,6 @@ cc_argv: []const []const u8,
 no_builtin: bool,
 patchable_function_entry: u16,
 zest: bool = false,
-zest_core: bool = false,
 
 pub const Deps = std.array_hash_map.String(*Module);
 
@@ -89,7 +88,6 @@ pub const CreateOptions = struct {
         no_builtin: ?bool = null,
         patchable_function_entry: u16 = 0,
         zest: ?bool = null,
-        zest_core: ?bool = null,
     };
 };
 
@@ -365,7 +363,6 @@ pub fn create(arena: Allocator, options: CreateOptions) !*Module {
     };
 
     const zest = options.inherited.zest orelse false;
-    const zest_core = options.inherited.zest_core orelse false;
 
     const llvm_cpu_features: ?[*:0]const u8 = b: {
         if (resolved_target.llvm_cpu_features) |x| break :b x;
@@ -443,7 +440,6 @@ pub fn create(arena: Allocator, options: CreateOptions) !*Module {
         .no_builtin = no_builtin,
         .patchable_function_entry = patchable_function_entry,
         .zest = zest,
-        .zest_core = zest_core,
     };
     return mod;
 }

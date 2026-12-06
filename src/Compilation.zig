@@ -1287,7 +1287,6 @@ pub const cache_helpers = struct {
         hh.add(mod.no_builtin);
         hh.add(mod.patchable_function_entry);
         hh.add(mod.zest);
-        hh.add(mod.zest_core);
         hh.addListOfBytes(mod.cc_argv);
     }
 

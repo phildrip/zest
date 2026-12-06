@@ -1,4 +1,4 @@
-//! Core Zest v2 (`-fzest-core`) — fail-closed prototype pass.
+//! Core Zest (`-fzest` / `.zest`) — fail-closed static safety pass.
 //! Enforces:
 //!   1. 3-universe Type Wall (`Value`, `Owner`, `Ref` / second-class `View`)
 //!   2. Explicit closed AIR instruction allowlist (`else => error`)
@@ -3691,7 +3691,7 @@ const CoreChecker = struct {
         }
         const callee_file = self.zcu.fileByIndex(self.zcu.navFileScopeIndex(orig_nav));
         const is_std = callee_file.mod == self.zcu.std_mod;
-        if (!callee_file.isZestCore()) {
+        if (!callee_file.isZest()) {
             if (callee_file.mod != null and !is_std) {
                 return self.fail("zest.core.untrusted_call: cannot call non-Core-Zest function '{s}' from Core Zest module", .{callee_name});
             }
@@ -5145,7 +5145,7 @@ const CoreChecker = struct {
                     }
                     self.cur_nav = inline_nav;
                     self.cur_dbg = null;
-                    self.cur_is_core = inline_file.isZestCore();
+                    self.cur_is_core = inline_file.isZest();
                     defer {
                         self.cur_nav = saved_nav;
                         self.cur_dbg = saved_dbg;
@@ -5953,7 +5953,7 @@ pub fn checkFunc(
     const anal_unit = InternPool.AnalUnit.wrap(.{ .func = func_index });
     if (zcu.failed_analysis.contains(anal_unit)) return;
     const owner_nav = zcu.funcInfo(func_index).owner_nav;
-    if (!zcu.fileByIndex(zcu.navFileScopeIndex(owner_nav)).isZestCore()) return;
+    if (!zcu.fileByIndex(zcu.navFileScopeIndex(owner_nav)).isZest()) return;
 
     var checker: CoreChecker = .{
         .pt = pt,
