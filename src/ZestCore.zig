@@ -727,6 +727,34 @@ fn classifyTypeRec(ty: Type, zcu: *Zcu, pt: ?Zcu.PerThread, stack: *[32]InternPo
                         }
                     }
                 }
+                if (key_ty == null or val_ty == null) {
+                    const fnames = st.field_names.get(ip);
+                    const ftypes = st.field_types.get(ip);
+                    for (fnames, ftypes) |fn_ip, ft_ip| {
+                        if (std.mem.eql(u8, fn_ip.toSlice(ip), "entries")) {
+                            const entries_ty = Type.fromInterned(ft_ip);
+                            if (ZestCommon.isMultiArrayListStruct(entries_ty, zcu)) {
+                                if (extractMultiArrayListElemType(entries_ty, zcu)) |data_ty| {
+                                    if (data_ty.zigTypeTag(zcu) == .@"struct") {
+                                        const data_st = ip.loadStructType(data_ty.toIntern());
+                                        if (ZestCommon.structFieldsAreResolved(data_st, ip)) {
+                                            const dfnames = data_st.field_names.get(ip);
+                                            const dftypes = data_st.field_types.get(ip);
+                                            for (dfnames, dftypes) |dfn_ip, dft_ip| {
+                                                if (std.mem.eql(u8, dfn_ip.toSlice(ip), "key")) {
+                                                    key_ty = Type.fromInterned(dft_ip);
+                                                } else if (std.mem.eql(u8, dfn_ip.toSlice(ip), "value")) {
+                                                    val_ty = Type.fromInterned(dft_ip);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
                 const k_ty = key_ty orelse return .forbidden;
                 const v_ty = val_ty orelse return .forbidden;
                 const ku = classifyTypeRec(k_ty, zcu, pt, stack, depth + 1);
@@ -754,7 +782,6 @@ fn classifyTypeRec(ty: Type, zcu: *Zcu, pt: ?Zcu.PerThread, stack: *[32]InternPo
                 return .value;
             }
             var st = ip.loadStructType(key_ip);
-            if (st.layout == .@"packed") return .forbidden;
             var st_ftypes = st.field_types.get(ip);
             var needs_resolve = !st.want_layout;
             for (st_ftypes) |fty_ip| if (fty_ip == .none) {
@@ -770,6 +797,13 @@ fn classifyTypeRec(ty: Type, zcu: *Zcu, pt: ?Zcu.PerThread, stack: *[32]InternPo
                         st_ftypes = st.field_types.get(ip);
                     }
                 }
+            }
+            if (st.layout == .@"packed") {
+                for (st_ftypes) |fty_ip| {
+                    if (fty_ip == .none) return .forbidden;
+                    if (classifyTypeRec(.fromInterned(fty_ip), zcu, pt, stack, depth + 1) != .value) return .forbidden;
+                }
+                return .value;
             }
             if (!ZestCommon.structFieldsAreResolved(st, ip)) return .forbidden;
             var has_owner = false;
@@ -1161,6 +1195,10 @@ const CoreChecker = struct {
     ret_ptr_ref_places: std.ArrayListUnmanaged(Place) = .empty,
     ret_ptr_unknown_origin: bool = false,
     ret_ptr_alloc_origins: std.ArrayListUnmanaged(Place) = .empty,
+    ret_ptr_has_static_store: bool = false,
+    ssa_static_refs: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
+    slot_all_static: std.AutoHashMapUnmanaged(Air.Inst.Index, bool) = .empty,
+    blk_all_static: std.AutoHashMapUnmanaged(Air.Inst.Index, bool) = .empty,
     blk_joins: std.AutoHashMapUnmanaged(Air.Inst.Index, OwnerMap) = .empty,
     blk_ssa_owners: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
     blk_scope_joins: std.AutoHashMapUnmanaged(Air.Inst.Index, std.ArrayListUnmanaged(ScopeBorrow)) = .empty,
@@ -1207,6 +1245,9 @@ const CoreChecker = struct {
         self.ret_ptr_moved.deinit(gpa);
         self.ret_ptr_ref_places.deinit(gpa);
         self.ret_ptr_alloc_origins.deinit(gpa);
+        self.ssa_static_refs.deinit(gpa);
+        self.slot_all_static.deinit(gpa);
+        self.blk_all_static.deinit(gpa);
         var it = self.blk_joins.valueIterator();
         while (it.next()) |m| m.deinit(gpa);
         self.blk_joins.deinit(gpa);
@@ -1494,7 +1535,9 @@ const CoreChecker = struct {
                 },
 
                 .ret, .ret_safe, .ret_load, .is_null, .is_non_null, .is_null_ptr, .is_non_null_ptr,
-                .is_err, .is_non_err, .is_err_ptr, .is_non_err_ptr => {
+                .is_err, .is_non_err, .is_err_ptr, .is_non_err_ptr, .is_named_enum_value,
+                .neg, .neg_optimized, .sqrt, .sin, .cos, .tan, .exp, .exp2,
+                .log, .log2, .log10, .floor, .ceil, .round, .trunc_float => {
                     try self.touchRef(data.un_op, pos);
                 },
 
@@ -1505,10 +1548,8 @@ const CoreChecker = struct {
                 .unwrap_errunion_payload, .unwrap_errunion_payload_ptr,
                 .errunion_payload_ptr_set, .unwrap_errunion_err, .unwrap_errunion_err_ptr,
                 .wrap_optional, .wrap_errunion_payload, .wrap_errunion_err,
-                .int_cast, .int_cast_safe, .error_cast, .int_from_float, .int_from_float_safe, .float_from_int, .trunc,
-                .clz, .ctz, .popcount, .byte_swap, .bit_reverse, .not,
-                .neg, .neg_optimized, .abs, .sqrt, .sin, .cos, .tan, .exp, .exp2,
-                .log, .log2, .log10, .floor, .ceil, .round, .trunc_float => {
+                .int_cast, .int_cast_safe, .error_cast, .int_from_float, .int_from_float_safe, .float_from_int, .fpext, .fptrunc, .trunc,
+                .clz, .ctz, .popcount, .byte_swap, .bit_reverse, .not, .abs => {
                     try self.touchRef(data.ty_op.operand, pos);
                 },
 
@@ -3325,6 +3366,7 @@ const CoreChecker = struct {
         if (depth >= 8) return false;
         if (self.isStaticByteSlice(ref) or self.isNullRef(ref)) return true;
         const inst = ref.toIndex() orelse return false;
+        if (self.ssa_static_refs.contains(inst)) return true;
         const ip = &self.zcu.intern_pool;
         const tags = self.air.instructions.items(.tag);
         const datas = self.air.instructions.items(.data);
@@ -3332,6 +3374,10 @@ const CoreChecker = struct {
         return switch (tags[idx]) {
             .wrap_errunion_err => true,
             .wrap_optional, .wrap_errunion_payload, .ptr_cast, .array_to_slice, .slice_ptr => self.isStaticRefValue(datas[idx].ty_op.operand, depth + 1),
+            .select => blk_s: {
+                const b = self.air.extraData(Air.Bin, datas[idx].pl_op.payload).data;
+                break :blk_s self.isStaticRefValue(b.lhs, depth + 1) and self.isStaticRefValue(b.rhs, depth + 1);
+            },
             .aggregate_init => {
                 const ty = self.air.typeOfIndex(inst, ip);
                 const len: usize = @intCast(ty.arrayLen(self.zcu));
@@ -3578,6 +3624,7 @@ const CoreChecker = struct {
         const u = classifyType(ret_ty, self.zcu);
         if (u != .ref and u != .view) return;
         if (self.isStaticRefValue(val_ref, 0)) return;
+        if (is_ret_load and self.ret_ptr_has_static_store and !self.ret_ptr_unknown_origin and self.ret_ptr_ref_places.items.len == 0) return;
 
         var origins: std.ArrayListUnmanaged(Place) = .empty;
         defer origins.deinit(self.zcu.gpa);
@@ -3838,7 +3885,15 @@ const CoreChecker = struct {
     }
 
     fn checkTerminatingBranchBody(self: *CoreChecker, body: []const Air.Inst.Index) Zcu.SemaError!bool {
-        if (!self.cur_is_core or !self.bodyTerminatesReturn(body)) {
+        return self.checkBranchBody(body, null);
+    }
+
+    fn checkBranchBody(self: *CoreChecker, body: []const Air.Inst.Index, branch_set_end: ?u32) Zcu.SemaError!bool {
+        if (!self.cur_is_core) {
+            return self.checkBody(body);
+        }
+        const terminates = self.bodyTerminatesReturn(body);
+        if (!terminates and branch_set_end == null) {
             return self.checkBody(body);
         }
         const range = self.body_ranges.get(@intFromPtr(body.ptr)) orelse {
@@ -3851,6 +3906,31 @@ const CoreChecker = struct {
         for (self.active_borrows.items[0..saved_len], 0..) |*b, i| {
             saved_exp[i] = b.expires_at;
             if (b.named_borrow != null or b.is_reservation) continue;
+            if (!terminates) {
+                const bse = branch_set_end.?;
+                var used_after = false;
+                for (self.use_events.items) |ev| {
+                    if (ev.inst == b.holder and ev.pos >= bse and ev.pos <= b.expires_at) {
+                        used_after = true;
+                        break;
+                    }
+                }
+                if (used_after) continue;
+                const def_p = self.def_pos.get(b.holder) orelse 0;
+                var live_across_loop = false;
+                for (self.loop_ranges.items) |lr| {
+                    if (def_p < lr.start and lr.start <= range.start and range.end <= lr.end) {
+                        for (self.use_events.items) |ev| {
+                            if (ev.inst == b.holder and ev.pos >= lr.start and ev.pos < lr.end) {
+                                live_across_loop = true;
+                                break;
+                            }
+                        }
+                        if (live_across_loop) break;
+                    }
+                }
+                if (live_across_loop) continue;
+            }
             var max_use_in_branch: u32 = 0;
             for (self.use_events.items) |ev| {
                 if (ev.inst == b.holder and ev.pos >= range.start and ev.pos < range.end) {
@@ -3865,7 +3945,9 @@ const CoreChecker = struct {
             for (0..saved_len) |i| {
                 self.active_borrows.items[i].expires_at = saved_exp[i];
             }
-            self.active_borrows.shrinkRetainingCapacity(saved_len);
+            if (terminates) {
+                self.active_borrows.shrinkRetainingCapacity(saved_len);
+            }
         }
         return self.checkBody(body);
     }
@@ -4502,7 +4584,15 @@ const CoreChecker = struct {
                                             try self.recordBorrowExp(reuse_holder, alloc_inst, bp);
                                         }
                                     } else {
+                                        const prev_holder = bp.holder;
                                         const transferred = if (rhs_inst) |ri| self.transferBorrowsToSlot(ri, alloc_inst) else false;
+                                        if (!transferred) {
+                                            if (prev_holder) |ph| {
+                                                if (ph != alloc_inst and !self.borrow_parent.contains(alloc_inst)) {
+                                                    try self.borrow_parent.put(self.zcu.gpa, alloc_inst, ph);
+                                                }
+                                            }
+                                        }
                                         bp.holder = alloc_inst;
                                         try self.slot_places.put(self.zcu.gpa, alloc_inst, bp);
                                         if (!transferred) {
@@ -4601,9 +4691,24 @@ const CoreChecker = struct {
                                         }
                                         try self.copyAltPlacesToInst(ri, alloc_inst);
                                     }
+                                    if (!has_dyn_or_trunc and fw_key.len == 0 and !ZestCommon.typeCanContainMutablePtrOrSlice(rhs_ty, self.zcu)) {
+                                        const rhs_static = self.isStaticRefValue(data.bin_op.rhs, 0);
+                                        if (self.slot_all_static.getPtr(alloc_inst)) |sas| {
+                                            if (!rhs_static) sas.* = false;
+                                        } else {
+                                            try self.slot_all_static.put(self.zcu.gpa, alloc_inst, rhs_static);
+                                        }
+                                    } else {
+                                        try self.slot_all_static.put(self.zcu.gpa, alloc_inst, false);
+                                    }
                                     if (self.resolvePlace(data.bin_op.rhs)) |src_p| {
                                         if (!has_dyn_or_trunc and fw_key.len > 0 and !self.isUndefRef(data.bin_op.rhs) and !self.isStaticRefValue(data.bin_op.rhs, 0)) {
                                             try self.checkAndRecordFieldPlace(fw_key, src_p, rhs_ty);
+                                        }
+                                        if (src_p.holder) |ph| {
+                                            if (ph != alloc_inst and !self.borrow_parent.contains(alloc_inst)) {
+                                                try self.borrow_parent.put(self.zcu.gpa, alloc_inst, ph);
+                                            }
                                         }
                                         var bp = src_p;
                                         bp.holder = alloc_inst;
@@ -4644,7 +4749,9 @@ const CoreChecker = struct {
                             const vu = classifyType(val_ty, self.zcu);
                             if (self.isRetPtrRooted(dst_ptr)) {
                                 if (vu == .ref or vu == .view) {
-                                    if (!self.isStaticRefValue(data.bin_op.rhs, 0)) {
+                                    if (self.isStaticRefValue(data.bin_op.rhs, 0) and !ZestCommon.typeCanContainMutablePtrOrSlice(val_ty, self.zcu)) {
+                                        self.ret_ptr_has_static_store = true;
+                                    } else if (!self.isStaticRefValue(data.bin_op.rhs, 0)) {
                                         var rps: std.ArrayListUnmanaged(Place) = .empty;
                                         defer rps.deinit(self.zcu.gpa);
                                         var has_unk = false;
@@ -4741,6 +4848,9 @@ const CoreChecker = struct {
                                 }
                                 const maybe_slot = self.resolveAllocRoot(data.ty_op.operand);
                                 if (maybe_slot) |slot| {
+                                    if (rp.len == 0 and (self.slot_all_static.get(slot) orelse false)) {
+                                        try self.ssa_static_refs.put(self.zcu.gpa, inst, {});
+                                    }
                                     if (!self.slot_places.contains(slot) or (rp.len == 0 and self.countBorrowsForHolder(slot) > 1)) {
                                         try self.copyBorrowsToHolder(slot, inst);
                                     }
@@ -4852,7 +4962,9 @@ const CoreChecker = struct {
                         if (!self.ret_checked) {
                             const u = try self.checkTypeAllowed(ret_ty, "return type");
                             if (u == .ref or u == .view) {
-                                if (!self.isStaticByteSlice(data.un_op)) {
+                                const is_const_static_ret = !ZestCommon.typeCanContainMutablePtrOrSlice(ret_ty, self.zcu) and
+                                    self.isStaticRefValue(data.un_op, 0);
+                                if (!is_const_static_ret) {
                                     const p0_ok = if (self.param0_univ) |pu| (pu == .ref or pu == .view or pu == .owner) else false;
                                     if (!p0_ok) {
                                         return self.fail("zest.core.return_borrow: returning ref/view '{f}' requires param 0 to be Ref/View/Owner or a static literal", .{ret_ty.fmt(self.zcu)});
@@ -4886,9 +4998,13 @@ const CoreChecker = struct {
                         if (!self.ret_checked) {
                             const u = try self.checkTypeAllowed(ret_ty, "return type");
                             if (u == .ref or u == .view) {
-                                const p0_ok = if (self.param0_univ) |pu| (pu == .ref or pu == .view or pu == .owner) else false;
-                                if (!p0_ok) {
-                                    return self.fail("zest.core.return_borrow: returning ref/view '{f}' requires param 0 to be Ref/View/Owner", .{ret_ty.fmt(self.zcu)});
+                                const is_ret_static = self.isStaticRefValue(data.un_op, 0) or
+                                    (self.ret_ptr_has_static_store and !self.ret_ptr_unknown_origin and self.ret_ptr_ref_places.items.len == 0);
+                                if (!is_ret_static) {
+                                    const p0_ok = if (self.param0_univ) |pu| (pu == .ref or pu == .view or pu == .owner) else false;
+                                    if (!p0_ok) {
+                                        return self.fail("zest.core.return_borrow: returning ref/view '{f}' requires param 0 to be Ref/View/Owner", .{ret_ty.fmt(self.zcu)});
+                                    }
                                 }
                             }
                             self.ret_checked = true;
@@ -4947,6 +5063,13 @@ const CoreChecker = struct {
                             sp.holder = inst;
                             if (self.cur_is_core) {
                                 const transferred = if (bp.holder) |bh| self.transferBorrowsToSlot(bh, inst) else false;
+                                if (!transferred) {
+                                    if (bp.holder) |bh| {
+                                        if (bh != inst and !self.borrow_parent.contains(inst)) {
+                                            try self.borrow_parent.put(self.zcu.gpa, inst, bh);
+                                        }
+                                    }
+                                }
                                 try self.checkAccessAgainstBorrows(sp, pos);
                                 if (!transferred) {
                                     try self.recordBorrow(inst, sp);
@@ -4991,6 +5114,11 @@ const CoreChecker = struct {
                                 }
                                 if (!dup) try self.recordBorrow(inst, sp);
                             }
+                        }
+                    }
+                    if (self.blk_all_static.fetchRemove(inst)) |skv| {
+                        if (skv.value and self.cur_is_core) {
+                            try self.ssa_static_refs.put(self.zcu.gpa, inst, {});
                         }
                     }
                     if (self.blk_unknown_origins.fetchRemove(inst) != null and self.cur_is_core) {
@@ -5071,38 +5199,47 @@ const CoreChecker = struct {
                             for (br_aos.items) |ao| try self.appendUniquePlace(gop_ao.value_ptr, ao);
                         }
                         const bu = classifyType(blk_ty, self.zcu);
-                        if ((bu == .ref or bu == .view) and !self.isStaticRefValue(br_op, 0)) {
-                            const br_p = self.resolvePlace(br_op);
-                            var br_alts: std.ArrayListUnmanaged(Place) = .empty;
-                            defer br_alts.deinit(self.zcu.gpa);
-                            var br_unk = false;
-                            try self.collectRefOriginPlaces(br_op, false, &br_alts, &br_unk);
-                            if (br_unk or br_alts.items.len == 0) {
-                                try self.blk_unknown_origins.put(self.zcu.gpa, target_blk, {});
+                        if (bu == .ref or bu == .view) {
+                            const br_is_static = self.isStaticRefValue(br_op, 0);
+                            const br_can_be_static = br_is_static and !ZestCommon.typeCanContainMutablePtrOrSlice(blk_ty, self.zcu);
+                            if (self.blk_all_static.getPtr(target_blk)) |all_s| {
+                                if (!br_can_be_static) all_s.* = false;
+                            } else {
+                                try self.blk_all_static.put(self.zcu.gpa, target_blk, br_can_be_static);
                             }
-                            if (br_alts.items.len > 0) {
-                                const gop = try self.blk_alt_places.getOrPut(self.zcu.gpa, target_blk);
-                                if (!gop.found_existing) gop.value_ptr.* = .empty;
-                                for (br_alts.items) |ap| try self.appendUniquePlace(gop.value_ptr, ap);
-                            }
-                            if (self.blk_places.getPtr(target_blk)) |existing| {
-                                if (existing.*) |ep| {
-                                    if (ep.root == .alloc) {
-                                        // Preserve stack allocation provenance so dangling_return fires.
-                                    } else if (br_p) |bp| {
-                                        if (bp.root == .alloc) {
-                                            existing.* = bp;
-                                        } else if (!PlaceRoot.eql(ep.root, bp.root)) {
+                            if (!br_is_static) {
+                                const br_p = self.resolvePlace(br_op);
+                                var br_alts: std.ArrayListUnmanaged(Place) = .empty;
+                                defer br_alts.deinit(self.zcu.gpa);
+                                var br_unk = false;
+                                try self.collectRefOriginPlaces(br_op, false, &br_alts, &br_unk);
+                                if (br_unk or br_alts.items.len == 0) {
+                                    try self.blk_unknown_origins.put(self.zcu.gpa, target_blk, {});
+                                }
+                                if (br_alts.items.len > 0) {
+                                    const gop = try self.blk_alt_places.getOrPut(self.zcu.gpa, target_blk);
+                                    if (!gop.found_existing) gop.value_ptr.* = .empty;
+                                    for (br_alts.items) |ap| try self.appendUniquePlace(gop.value_ptr, ap);
+                                }
+                                if (self.blk_places.getPtr(target_blk)) |existing| {
+                                    if (existing.*) |ep| {
+                                        if (ep.root == .alloc) {
+                                            // Preserve stack allocation provenance so dangling_return fires.
+                                        } else if (br_p) |bp| {
+                                            if (bp.root == .alloc) {
+                                                existing.* = bp;
+                                            } else if (!PlaceRoot.eql(ep.root, bp.root)) {
+                                                existing.* = null;
+                                            }
+                                        } else {
                                             existing.* = null;
                                         }
-                                    } else {
-                                        existing.* = null;
+                                    } else if (br_p) |bp| {
+                                        if (bp.root == .alloc) existing.* = bp;
                                     }
-                                } else if (br_p) |bp| {
-                                    if (bp.root == .alloc) existing.* = bp;
+                                } else {
+                                    try self.blk_places.put(self.zcu.gpa, target_blk, br_p);
                                 }
-                            } else {
-                                try self.blk_places.put(self.zcu.gpa, target_blk, br_p);
                             }
                         }
                     }
@@ -5272,8 +5409,21 @@ const CoreChecker = struct {
                     defer base_ssa_owners.deinit(gpa);
                     const saved_ret_moved = self.ret_ptr_moved.items.len;
 
+                    var cond_end: u32 = 0;
+                    if (cb.then_body.len > 0) {
+                        if (self.body_ranges.get(@intFromPtr(cb.then_body.ptr))) |r| {
+                            if (r.end > cond_end) cond_end = r.end;
+                        }
+                    }
+                    if (cb.else_body.len > 0) {
+                        if (self.body_ranges.get(@intFromPtr(cb.else_body.ptr))) |r| {
+                            if (r.end > cond_end) cond_end = r.end;
+                        }
+                    }
+                    const cond_end_opt: ?u32 = if (cond_end > 0) cond_end else null;
+
                     self.applyCondOwnerRefinement(data.pl_op.operand, true);
-                    const then_term = try self.checkTerminatingBranchBody(cb.then_body);
+                    const then_term = try self.checkBranchBody(cb.then_body, cond_end_opt);
                     var then_owners = try self.cloneOwners();
                     defer then_owners.deinit(gpa);
                     var then_writes = try self.cloneWriteState();
@@ -5290,7 +5440,7 @@ const CoreChecker = struct {
                     try self.restoreScopeBorrows(&base_scope_borrows);
                     try self.restoreSsaOwners(&base_ssa_owners);
                     self.applyCondOwnerRefinement(data.pl_op.operand, false);
-                    const else_term = try self.checkTerminatingBranchBody(cb.else_body);
+                    const else_term = try self.checkBranchBody(cb.else_body, cond_end_opt);
 
                     if (then_term and else_term) return true;
                     if (!then_term and !else_term) {
@@ -5346,6 +5496,25 @@ const CoreChecker = struct {
                     var acc_ssa_owners: ?std.AutoHashMapUnmanaged(Air.Inst.Index, void) = null;
                     defer if (acc_ssa_owners) |*aso| aso.deinit(gpa);
 
+                    var sw_end: u32 = 0;
+                    {
+                        var end_it = sw.iterateCases();
+                        while (end_it.next()) |c| {
+                            if (c.body.len > 0) {
+                                if (self.body_ranges.get(@intFromPtr(c.body.ptr))) |r| {
+                                    if (r.end > sw_end) sw_end = r.end;
+                                }
+                            }
+                        }
+                        const eb_end = end_it.elseBody();
+                        if (eb_end.len > 0) {
+                            if (self.body_ranges.get(@intFromPtr(eb_end.ptr))) |r| {
+                                if (r.end > sw_end) sw_end = r.end;
+                            }
+                        }
+                    }
+                    const sw_end_opt: ?u32 = if (sw_end > 0) sw_end else null;
+
                     var it = sw.iterateCases();
                     while (it.next()) |c| {
                         self.ret_ptr_moved.shrinkRetainingCapacity(saved_ret_moved);
@@ -5354,7 +5523,7 @@ const CoreChecker = struct {
                         try self.restoreWriteState(&base_writes);
                         try self.restoreScopeBorrows(&base_scope_borrows);
                         try self.restoreSsaOwners(&base_ssa_owners);
-                        if (!try self.checkTerminatingBranchBody(c.body)) {
+                        if (!try self.checkBranchBody(c.body, sw_end_opt)) {
                             if (acc) |*a| {
                                 try self.joinOwnersInto(a, &self.owners);
                             } else {
@@ -5386,7 +5555,7 @@ const CoreChecker = struct {
                         try self.restoreWriteState(&base_writes);
                         try self.restoreScopeBorrows(&base_scope_borrows);
                         try self.restoreSsaOwners(&base_ssa_owners);
-                        if (!try self.checkTerminatingBranchBody(else_body)) {
+                        if (!try self.checkBranchBody(else_body, sw_end_opt)) {
                             if (acc) |*a| {
                                 try self.joinOwnersInto(a, &self.owners);
                             } else {
@@ -5742,7 +5911,33 @@ const CoreChecker = struct {
                             }
                             var wp = dp;
                             wp.is_mut = true;
-                            try self.checkAccessAgainstAllBorrows(wp, pos, false);
+                            try self.checkAccessAgainstScopeBorrows(wp, false);
+                            for (self.active_borrows.items) |b| {
+                                if (pos > b.expires_at) continue;
+                                if (b.is_reservation and PlaceRoot.eql(wp.root, b.place.root) and wp.len <= b.place.len and Place.overlaps(wp, b.place)) {
+                                    continue;
+                                }
+                                if (b.named_borrow) |bname| {
+                                    if (wp.root.eql(b.place.root) and wp.len == 0 and b.place.len == 0 and
+                                        self.locStartsWithIdent(bname))
+                                    {
+                                        const mentions_orig = if (b.place.root == .alloc and self.cur_dbg != null) blk_m: {
+                                            const vname = self.alloc_names.get(b.place.root.alloc) orelse break :blk_m false;
+                                            break :blk_m self.locExprMentionsIdent(self.cur_nav, self.cur_dbg.?, vname);
+                                        } else false;
+                                        if (!mentions_orig) continue;
+                                    }
+                                } else {
+                                    if (wp.holder) |ah| {
+                                        if (ah == b.holder or self.isBorrowDescendant(ah, b.holder)) continue;
+                                    }
+                                }
+                                if (Place.overlaps(wp, b.place)) {
+                                    return self.fail("zest.core.alias_conflict: conflicting mutable access while active {s} borrow is still live", .{
+                                        if (b.place.is_mut) "mutable" else "shared",
+                                    });
+                                }
+                            }
                         }
                     }
                 },
@@ -5831,6 +6026,11 @@ const CoreChecker = struct {
                         const ret_ty = self.air.typeOfIndex(inst, ip);
                         const ru = classifyType(ret_ty, self.zcu);
                         if (ru == .ref or ru == .view) {
+                            if (!ZestCommon.typeCanContainMutablePtrOrSlice(ret_ty, self.zcu) and
+                                self.isStaticRefValue(b.lhs, 0) and self.isStaticRefValue(b.rhs, 0))
+                            {
+                                try self.ssa_static_refs.put(self.zcu.gpa, inst, {});
+                            }
                             const lp = self.resolvePlace(b.lhs);
                             const rp = self.resolvePlace(b.rhs);
                             const chosen: ?Place = blk: {
@@ -5908,7 +6108,7 @@ const CoreChecker = struct {
                 .ret_ptr,
                 .slice_len, .ptr_slice_len_ptr, .ptr_slice_ptr_ptr,
                 .ptr_add, .ptr_sub, .shuffle_one, .shuffle_two,
-                .get_union_tag,
+                .get_union_tag, .is_named_enum_value,
                 .is_non_null, .is_non_null_ptr, .is_null, .is_null_ptr,
                 .is_err, .is_err_ptr, .is_non_err, .is_non_err_ptr,
                 .unwrap_errunion_err, .unwrap_errunion_err_ptr, .wrap_errunion_err,
@@ -5926,7 +6126,7 @@ const CoreChecker = struct {
                 .cmp_gt, .cmp_gt_optimized, .cmp_neq, .cmp_neq_optimized,
                 .cmp_vector, .cmp_vector_optimized,
                 .int_cast, .int_cast_safe, .error_cast, .int_from_float, .int_from_float_safe,
-                .float_from_int, .trunc,
+                .float_from_int, .fpext, .fptrunc, .trunc,
                 .neg, .neg_optimized, .abs, .sqrt, .sin, .cos, .tan, .exp, .exp2,
                 .log, .log2, .log10, .floor, .ceil, .round, .trunc_float, .min, .max,
                 .mul_add, .reduce, .reduce_optimized,

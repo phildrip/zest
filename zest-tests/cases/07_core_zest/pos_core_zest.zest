@@ -1,8 +1,8 @@
 // EXPECT-OK
-// CHECKS: 4
+// CHECKS: 9
 // CORE-ONLY
 // PASS: 0
-// DESC: Compacted 07_core_zest/pos_core_zest (4 cases)
+// DESC: Compacted 07_core_zest/pos_core_zest (9 cases)
 
 const std = @import("std");
 const case_core_loop_elem_init_then_read = struct {
@@ -136,9 +136,183 @@ const case_core_pos_owned_mutex_scope = struct {
     }
 };
 
+const case_core_pos_fpext_fptrunc_enum_named = struct {
+    const Code = enum(u8) {
+        ok = 0,
+        busy = 1,
+        _,
+    };
+
+    fn widenAndNarrow(x: f32) f32 {
+        const wide: f64 = @floatCast(x);
+        const doubled = wide * 2.0;
+        return @floatCast(doubled);
+    }
+
+    fn describe(c: Code) u8 {
+        return switch (c) {
+            .ok => 1,
+            .busy => 2,
+            _ => 9,
+        };
+    }
+
+    pub fn zest_entry() void {
+        var f: f32 = 1.5;
+        std.mem.doNotOptimizeAway(&f);
+        std.mem.doNotOptimizeAway(widenAndNarrow(f));
+        var raw: u8 = 7;
+        std.mem.doNotOptimizeAway(&raw);
+        const c: Code = @enumFromInt(raw);
+        std.mem.doNotOptimizeAway(describe(c));
+    }
+};
+
+const case_core_pos_static_switch_if_slices = struct {
+    const State = enum(u8) { probe, replicate, snapshot };
+    const PAT_A = [_]u32{ 0, 18 };
+    const PAT_B = [_]u32{ 0, 45 };
+
+    fn stateName(s: State) []const u8 {
+        return switch (s) {
+            .probe => "StateProbe",
+            .replicate => "StateReplicate",
+            .snapshot => "StateSnapshot",
+        };
+    }
+
+    fn patternFor(flag: bool) []const u32 {
+        return if (flag) &PAT_A else &PAT_B;
+    }
+
+    pub fn zest_entry() void {
+        var s: State = .replicate;
+        var b: bool = true;
+        std.mem.doNotOptimizeAway(&s);
+        std.mem.doNotOptimizeAway(&b);
+        std.mem.doNotOptimizeAway(stateName(s).len);
+        std.mem.doNotOptimizeAway(patternFor(b).len);
+    }
+};
+
+const case_core_pos_packed_struct_and_array_hash_map = struct {
+    const Flags = packed struct(u8) {
+        hover: bool = false,
+        active: bool = false,
+        _pad: u6 = 0,
+    };
+
+    fn isHighlighted(f: Flags) bool {
+        return f.hover or f.active;
+    }
+
+    pub fn zest_entry() void {
+        const f: Flags = .{ .hover = true };
+        std.mem.doNotOptimizeAway(isHighlighted(f));
+
+        const alloc = std.heap.page_allocator;
+        var map: std.AutoArrayHashMapUnmanaged(u64, u32) = .empty;
+        defer map.deinit(alloc);
+        map.put(alloc, 42, 7) catch return;
+        std.mem.doNotOptimizeAway(map.get(42) orelse 0);
+    }
+};
+
+const case_core_pos_crypto_hash_out_buf = struct {
+    fn digest(in: []const u8) [20]u8 {
+        var out: [20]u8 = undefined;
+        std.crypto.hash.Sha1.hash(in, &out, .{});
+        return out;
+    }
+
+    pub fn zest_entry() void {
+        const d = digest("hello");
+        std.mem.doNotOptimizeAway(d[0]);
+    }
+};
+
+const case_core_pos_union_payload_and_opt_borrow = struct {
+    const Inner = union(enum) {
+        empty,
+        active: struct { count: u32 },
+    };
+    const Phase = union(enum) {
+        idle,
+        wait_quiet: struct { start_ns: ?i64 = null },
+        nested: struct { dir: i8, inner: Inner },
+    };
+    const Detector = struct {
+        phase: Phase = .idle,
+        fn enterWaitQuiet(self: *Detector) void {
+            self.phase = .{ .wait_quiet = .{} };
+        }
+        fn step(self: *Detector, quiet: bool, done: bool, now: i64) void {
+            switch (self.phase) {
+                .idle => self.enterWaitQuiet(),
+                .wait_quiet => |*wq| {
+                    if (quiet) {
+                        if (wq.start_ns) |_| {
+                            if (done) {
+                                self.phase = .idle;
+                            }
+                        } else {
+                            wq.start_ns = now;
+                        }
+                    } else {
+                        wq.start_ns = null;
+                    }
+                },
+                .nested => |*n| {
+                    switch (n.inner) {
+                        .empty => {},
+                        .active => |*a| {
+                            if (n.dir > 0) a.count += 1;
+                        },
+                    }
+                },
+            }
+        }
+    };
+
+    const Cmd = struct { domain: u32, action: u32 };
+    const Queue = struct {
+        items: [4]Cmd,
+        head: usize,
+        count: usize,
+        fn getFront(self: *Queue) ?*Cmd {
+            if (self.count == 0) return null;
+            return &self.items[self.head];
+        }
+    };
+
+    fn peekAndCopy(q: *Queue) Cmd {
+        const cmd = q.getFront().?;
+        const sum = cmd.domain + cmd.action;
+        std.mem.doNotOptimizeAway(sum);
+        return cmd.*;
+    }
+
+    pub fn zest_entry() void {
+        var det: Detector = .{};
+        det.step(true, false, 10);
+        det.step(true, true, 20);
+        det.phase = .{ .nested = .{ .dir = 1, .inner = .{ .active = .{ .count = 0 } } } };
+        det.step(false, false, 30);
+
+        var q: Queue = .{ .items = @splat(.{ .domain = 1, .action = 2 }), .head = 0, .count = 1 };
+        const c = peekAndCopy(&q);
+        std.mem.doNotOptimizeAway(c.domain);
+    }
+};
+
 pub fn main() void {
     case_core_loop_elem_init_then_read.zest_entry();
     case_core_loop_full_for_init_then_read_array.zest_entry() catch {};
     case_core_pos_opt_method_unwrap_mutate.zest_entry();
     case_core_pos_owned_mutex_scope.zest_entry();
+    case_core_pos_fpext_fptrunc_enum_named.zest_entry();
+    case_core_pos_static_switch_if_slices.zest_entry();
+    case_core_pos_packed_struct_and_array_hash_map.zest_entry();
+    case_core_pos_crypto_hash_out_buf.zest_entry();
+    case_core_pos_union_payload_and_opt_borrow.zest_entry();
 }

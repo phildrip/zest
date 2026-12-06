@@ -2311,6 +2311,56 @@ const UninitChecker = struct {
             isOutSliceStructType(zcu, ret_ty);
     }
 
+    fn isMutByteBufPtr(zcu: *Zcu, ty: Type) bool {
+        if (isPoisonOrNone(ty) or ty.zigTypeTag(zcu) != .pointer) return false;
+        if (!ty.ptrIsMutable(zcu)) return false;
+        const child = ty.childType(zcu);
+        if (isPoisonOrNone(child)) return false;
+        return switch (child.zigTypeTag(zcu)) {
+            .int => child.intInfo(zcu).bits == 8 and child.intInfo(zcu).signedness == .unsigned,
+            .array => blk: {
+                const elem = child.childType(zcu);
+                break :blk !isPoisonOrNone(elem) and elem.zigTypeTag(zcu) == .int and
+                    elem.intInfo(zcu).bits == 8 and elem.intInfo(zcu).signedness == .unsigned;
+            },
+            else => false,
+        };
+    }
+
+    fn isStdCryptoOutBufferParam(
+        zcu: *Zcu,
+        nav_opt: ?InternPool.Nav.Index,
+        is_std_callee: bool,
+        arg_idx: usize,
+        arg_ty: Type,
+        num_args: usize,
+    ) bool {
+        if (!is_std_callee) return false;
+        const nav = nav_opt orelse return false;
+        if (!isMutByteBufPtr(zcu, arg_ty)) return false;
+        const ip = &zcu.intern_pool;
+        const fqn = ip.getNav(nav).fqn.toSlice(ip);
+        if (!fqnMatchesPrefix(fqn, "crypto.")) return false;
+        const cname = ip.getNav(nav).name.toSlice(ip);
+        if (std.mem.eql(u8, cname, "hash") or std.mem.eql(u8, cname, "final")) {
+            return arg_idx == 1;
+        }
+        if (std.mem.eql(u8, cname, "create")) {
+            return arg_idx == 0;
+        }
+        if (std.mem.eql(u8, cname, "encrypt")) {
+            if (num_args == 3) return arg_idx == 1;
+            if (num_args >= 5) return arg_idx == 0 or arg_idx == 1;
+            return false;
+        }
+        if (std.mem.eql(u8, cname, "decrypt")) {
+            if (num_args == 3) return arg_idx == 1;
+            if (num_args >= 5) return arg_idx == 0;
+            return false;
+        }
+        return false;
+    }
+
     fn isBoundedArrayShrinkCall(zcu: *Zcu, callee: Air.Inst.Ref) bool {
         const nav = resolveOrigCalleeNav(zcu, callee) orelse return false;
         if (!isStdModNav(zcu, nav)) return false;
@@ -6064,12 +6114,16 @@ const UninitChecker = struct {
                             }
                             break :blk true;
                         };
-                        if (!is_do_not_opt and !(is_out_slice_init and arg_idx == 0) and !(is_alloc_mem_mgmt and arg_idx >= 1) and !skip_heap_partial_read) {
+                        const is_crypto_out_buf = isStdCryptoOutBufferParam(self.zcu, orig_nav, is_std_callee, arg_idx, arg_ty, call.args.len);
+                        if (!is_do_not_opt and !(is_out_slice_init and arg_idx == 0) and !(is_alloc_mem_mgmt and arg_idx >= 1) and !skip_heap_partial_read and !is_crypto_out_buf) {
                             try self.checkValNestedReads(state, arg_val, arg_ty, report_errors, 0);
                         }
                         if (arg_ty.isPtrAtRuntime(self.zcu) or arg_ty.isSlice(self.zcu)) {
-                            if (!(is_out_slice_init and arg_idx == 0) and !(is_alloc_mem_mgmt and arg_idx >= 1) and !skip_heap_partial_read) {
+                            if (!(is_out_slice_init and arg_idx == 0) and !(is_alloc_mem_mgmt and arg_idx >= 1) and !skip_heap_partial_read and !is_crypto_out_buf) {
                                 try self.checkRead(state, arg, report_errors);
+                            }
+                            if (is_crypto_out_buf) {
+                                try self.markTargetSlot(state, arg_val, .{ .kind = .defined });
                             }
                             for (arg_val.origins.slice()) |ao| {
                                 if (ao.alloc_idx < state.slots.items.len) {

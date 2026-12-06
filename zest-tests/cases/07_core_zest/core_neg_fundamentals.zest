@@ -1,7 +1,7 @@
 // EXPECT-MULTI
 // CORE-ONLY
 // PASS: 0
-// DESC: Compacted 07_core_zest/core_neg_fundamentals (22 cases)
+// DESC: Compacted 07_core_zest/core_neg_fundamentals (23 cases)
 
 const std = @import("std");
 const case_core_hashmap_ref_value_unresolved_kv = struct {
@@ -318,6 +318,21 @@ const case_core_std_concat_raw_alloc = struct {
     }
 };
 
+const case_core_switch_mixed_static_and_local_return = struct {
+    fn bad(flag: bool, other: []const u8) []const u8 {
+        return switch (flag) { //~ ERROR: zest.core.return_borrow
+            true => "static",
+            false => other,
+        };
+    }
+
+    pub fn zest_entry() void {
+        var f: bool = false;
+        std.mem.doNotOptimizeAway(&f);
+        std.mem.doNotOptimizeAway(bad(f, "dyn").len);
+    }
+};
+
 pub fn main() void {
     case_core_hashmap_ref_value_unresolved_kv.zest_entry();
     case_core_hashmap_unmanaged_ref_value.zest_entry() catch {};
@@ -341,4 +356,5 @@ pub fn main() void {
     case_core_splat_runtime_owner.zest_entry();
     case_core_spoofed_std_names.zest_entry();
     case_core_std_concat_raw_alloc.zest_entry();
+    case_core_switch_mixed_static_and_local_return.zest_entry();
 }

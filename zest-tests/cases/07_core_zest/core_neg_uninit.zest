@@ -1,7 +1,7 @@
 // EXPECT-MULTI
 // CORE-ONLY
 // PASS: 0
-// DESC: Compacted 07_core_zest/core_neg_uninit (7 cases)
+// DESC: Compacted 07_core_zest/core_neg_uninit (8 cases)
 
 const std = @import("std");
 const case_core_loop_elem_read_before_init = struct {
@@ -92,6 +92,15 @@ const case_core_uninit_slice_alias_overwrite = struct {
     }
 };
 
+const case_core_uninit_crypto_hash_input = struct {
+    pub fn zest_entry() void {
+        var in: [16]u8 = undefined;
+        var out: [20]u8 = undefined;
+        std.crypto.hash.Sha1.hash(&in, &out, .{}); //~ ERROR: zest.uninit.read
+        std.mem.doNotOptimizeAway(out[0]);
+    }
+};
+
 pub fn main() void {
     case_core_loop_elem_read_before_init.zest_entry();
     case_core_uninit_elem_ptr_stale_overwrite.zest_entry();
@@ -100,4 +109,5 @@ pub fn main() void {
     case_core_uninit_partial_heap_slice_dyn_idx.zest_entry() catch {};
     case_core_uninit_partial_loop_stride.zest_entry();
     case_core_uninit_slice_alias_overwrite.zest_entry();
+    case_core_uninit_crypto_hash_input.zest_entry();
 }
