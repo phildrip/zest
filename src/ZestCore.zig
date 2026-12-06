@@ -4213,18 +4213,21 @@ const CoreChecker = struct {
     }
 
     fn ensureActiveBorrowsForAltPlaces(self: *CoreChecker, inst: Air.Inst.Index) !void {
+        const eff_holder = if (self.ssa_places.get(inst)) |sp| (sp.holder orelse inst) else inst;
+        const inst_exp = self.last_use.get(inst) orelse 0;
         if (self.alt_places.get(inst)) |alts| {
             for (alts.items) |alt| {
                 var ap = alt;
-                ap.holder = inst;
+                ap.holder = eff_holder;
                 var has_b = false;
-                for (self.active_borrows.items) |b| {
-                    if (b.holder == inst and b.named_borrow == null and !b.is_reservation and Place.eql(b.place, ap)) {
+                for (self.active_borrows.items) |*b| {
+                    if (b.holder == eff_holder and b.named_borrow == null and !b.is_reservation and Place.eql(b.place, ap)) {
+                        if (inst_exp > b.expires_at) b.expires_at = inst_exp;
                         has_b = true;
                         break;
                     }
                 }
-                if (!has_b) try self.recordBorrow(inst, ap);
+                if (!has_b) try self.recordBorrowExp(eff_holder, inst, ap);
             }
         }
     }

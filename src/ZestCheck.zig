@@ -1310,6 +1310,7 @@ const UninitChecker = struct {
     cur_nav: InternPool.Nav.Index,
     cur_dbg: ?ZestCommon.DbgPos = null,
     cur_is_zest: bool,
+    cur_is_core: bool,
     enclosing_is_zest: bool,
     alloc_indices: std.AutoHashMapUnmanaged(Air.Inst.Index, u32) = .empty,
     heap_alloc_slots: std.AutoHashMapUnmanaged(Air.Inst.Index, u32) = .empty,
@@ -1733,7 +1734,7 @@ const UninitChecker = struct {
                 },
                 .call, .call_always_tail, .call_never_tail, .call_never_inline => {
                     const call = air.unwrapCall(inst);
-                    if (call.args.len >= 1 and ZestCommon.isMemAllocatorType(air.typeOf(call.args[0], ip), self.zcu)) {
+                    if (self.cur_is_core and call.args.len >= 1 and ZestCommon.isMemAllocatorType(air.typeOf(call.args[0], ip), self.zcu)) {
                         if (resolveOrigCalleeNav(self.zcu, call.callee)) |n| {
                             if (isStdModNav(self.zcu, n)) {
                                 const callee_name = ip.getNav(n).name.toSlice(ip);
@@ -5860,7 +5861,22 @@ const UninitChecker = struct {
                                     if (bo.alloc_idx < state.slots.items.len) {
                                         const bslot = state.slots.items[bo.alloc_idx];
                                         if (bslot.state == .init or bslot.state == .partial) {
+                                            const eff_path = try bo.effectivePath(self.arena);
+                                            try finalizeRlsMatchingPath(self.arena, &state.slots.items[bo.alloc_idx], eff_path);
+                                            const loaded = try projectPath(self.arena, state.slots.items[bo.alloc_idx].val, eff_path);
                                             res = state.slots.items[slot_idx].val;
+                                            if (bslot.state == .init) {
+                                                res = try joinVal(self.arena, res, loaded);
+                                            } else {
+                                                res.origins = try OriginList.join(self.arena, res.origins, loaded.origins);
+                                                res.ptr_taint = .{
+                                                    .mal_bytes = res.ptr_taint.mal_bytes or loaded.ptr_taint.mal_bytes,
+                                                    .always_uninit = res.ptr_taint.always_uninit or loaded.ptr_taint.always_uninit,
+                                                    .invariant_field = res.ptr_taint.invariant_field or loaded.ptr_taint.invariant_field,
+                                                };
+                                                res.mal_bytes_undef = res.mal_bytes_undef or loaded.mal_bytes_undef;
+                                                res.is_untrusted_container = res.is_untrusted_container or loaded.is_untrusted_container;
+                                            }
                                             loaded_from_elem = true;
                                         }
                                     }
@@ -6639,6 +6655,7 @@ pub fn checkFunc(
             .anal_unit = anal_unit,
             .cur_nav = owner_nav,
             .cur_is_zest = is_zest,
+            .cur_is_core = is_core,
             .enclosing_is_zest = is_zest,
         };
         var state = try checker.prePopulateAllocs();
