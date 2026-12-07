@@ -1,0 +1,1174 @@
+//! AIR-level small function inlining and inline cache management for ZestOpt.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+
+const Air = @import("../Air.zig");
+const InternPool = @import("../InternPool.zig");
+const Type = @import("../Type.zig");
+const Value = @import("../Value.zig");
+const Zcu = @import("../Zcu.zig");
+
+// ============================================================================
+// AIR-Level Small Function Inlining
+// ============================================================================
+
+const MAX_INLINE_INSTS: usize = 96;
+const MAX_CONST_ARG_INLINE_INSTS: usize = 256;
+const MAX_INLINE_DEPTH: usize = 3;
+const MAX_INLINE_GROWTH: usize = 1024;
+const MAX_PREPARE_DEPTH: u32 = 4;
+
+threadlocal var prepare_depth: u32 = 0;
+
+pub const CachedAir = struct {
+    air: Air,
+    /// Number of non-debug AIR instructions in `air` (excludes `dbg_*` which are stripped on inline).
+    non_dbg_len: u32,
+    /// Number of arguments at a `.call` site (`fn_info.param_types.len`, including OPV params).
+    call_arg_count: u32,
+    /// For each `.arg` instruction in `air` (non-OPV params in order), its index into `call.args`.
+    arg_param_indices: []u32,
+    /// Expected type for each `.arg` instruction in `air` (parallel to `arg_param_indices`).
+    arg_types: []InternPool.Index,
+    ret_ty: InternPool.Index,
+    /// If `ret_ty` is a one-possible-value type (e.g. `void`, `struct {}`), that interned value.
+    ret_opv: ?InternPool.Index,
+
+    fn deinit(self: *CachedAir, gpa: Allocator) void {
+        self.air.deinit(gpa);
+        gpa.free(self.arg_param_indices);
+        gpa.free(self.arg_types);
+        gpa.destroy(self);
+    }
+};
+
+pub const DeferredCodegen = struct {
+    func_index: InternPool.Index,
+    air: Air,
+};
+
+pub const InlineCache = struct {
+    mutex: std.Io.Mutex,
+    entries: std.AutoHashMapUnmanaged(InternPool.Index, ?*const CachedAir),
+    all_allocs: std.ArrayListUnmanaged(*CachedAir),
+    /// Functions analyzed while `zcu.analysis_in_progress` was non-empty (e.g. inferred error set
+    /// functions triggered mid-Sema). Their inline-cache preparation & codegen dispatch is deferred
+    /// until `analysis_in_progress` returns to 0 on the Sema thread.
+    deferred_codegen: std.ArrayListUnmanaged(DeferredCodegen),
+
+    pub const empty: InlineCache = .{
+        .mutex = .init,
+        .entries = .empty,
+        .all_allocs = .empty,
+        .deferred_codegen = .empty,
+    };
+
+    pub fn deinit(self: *InlineCache, gpa: Allocator) void {
+        for (self.all_allocs.items) |entry| {
+            entry.deinit(gpa);
+        }
+        self.all_allocs.deinit(gpa);
+        self.entries.deinit(gpa);
+        for (self.deferred_codegen.items) |*entry| {
+            entry.air.deinit(gpa);
+        }
+        self.deferred_codegen.deinit(gpa);
+    }
+
+    pub fn contains(self: *InlineCache, io: std.Io, func_index: InternPool.Index) bool {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.entries.contains(func_index);
+    }
+
+    pub fn get(self: *InlineCache, io: std.Io, func_index: InternPool.Index) ?*const CachedAir {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.entries.get(func_index) orelse null;
+    }
+
+    pub fn put(self: *InlineCache, io: std.Io, gpa: Allocator, func_index: InternPool.Index, cached: ?*CachedAir) Allocator.Error!void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (cached) |c| {
+            try self.all_allocs.append(gpa, c);
+        }
+        try self.entries.put(gpa, func_index, cached);
+    }
+};
+
+/// Caches `func_index`'s AIR in `zcu.zest_inline_cache` if eligible (Step 1 of `prepareInlineCache`).
+/// Safe to call even while `zcu.analysis_in_progress` is non-empty.
+pub fn cacheFuncAir(pt: Zcu.PerThread, func_index: InternPool.Index, air: *const Air) Zcu.SemaError!void {
+    const zcu = pt.zcu;
+    const gpa = zcu.gpa;
+    const io = zcu.comp.io;
+
+    const func = zcu.funcInfo(func_index);
+    const mod = zcu.fileByIndex(zcu.navFileScopeIndex(func.owner_nav)).mod orelse return;
+    if (mod.optimize_mode == .debug) return;
+
+    if (!zcu.zest_inline_cache.contains(io, func_index)) {
+        const cached = try maybeCloneCalleeAir(pt, func_index, air);
+        try zcu.zest_inline_cache.put(io, gpa, func_index, cached);
+    }
+}
+
+/// Called on the Sema thread in `Zcu.PerThread.analyzeFuncBody` (or `flushDeferredZestCodegen`)
+/// before dispatching codegen.
+/// 1. Caches `func_index`'s AIR if it is a small inlineable candidate.
+/// 2. Eagerly ensures direct small candidate callees are analyzed so their AIR is in the cache
+///    before this caller's codegen worker runs.
+pub fn prepareInlineCache(pt: Zcu.PerThread, func_index: InternPool.Index, air: *const Air) Zcu.SemaError!void {
+    const zcu = pt.zcu;
+    const gpa = zcu.gpa;
+    const io = zcu.comp.io;
+
+    const func = zcu.funcInfo(func_index);
+    const mod = zcu.fileByIndex(zcu.navFileScopeIndex(func.owner_nav)).mod orelse return;
+    if (mod.optimize_mode == .debug) return;
+
+    // Step 1: Cache `func_index` itself if eligible (or record `null` sentinel so we don't re-check).
+    try cacheFuncAir(pt, func_index, air);
+
+    // Step 2: Eagerly analyze direct callees if we are not nested inside an in-progress Sema
+    // dependency chain and within the recursion cap.
+    if (zcu.analysis_in_progress.count() != 0) return;
+    if (prepare_depth >= MAX_PREPARE_DEPTH) return;
+
+    prepare_depth += 1;
+    defer prepare_depth -= 1;
+
+    var callees: std.ArrayListUnmanaged(InternPool.Index) = .empty;
+    defer callees.deinit(gpa);
+    try collectDirectCallTargets(zcu, func_index, air, air.getMainBody(), &callees);
+
+    for (callees.items) |callee_func_index| {
+        if (zcu.zest_inline_cache.contains(io, callee_func_index)) continue;
+        if (zcu.analysis_in_progress.contains(.wrap(.{ .func = callee_func_index }))) continue;
+
+        pt.ensureFuncBodyUpToDate(callee_func_index, null) catch |err| switch (err) {
+            error.AnalysisFail => continue,
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => return error.Canceled,
+        };
+    }
+}
+
+fn isCandidateCalleeFunc(zcu: *Zcu, callee_func_index: InternPool.Index) bool {
+    const ip = &zcu.intern_pool;
+    const key = ip.indexToKey(callee_func_index);
+    if (key != .func) return false;
+    const f = key.func;
+    if (f.ty != f.uncoerced_ty) return false;
+    const ty_key = ip.indexToKey(f.ty);
+    if (ty_key != .func_type) return false;
+    const fn_info = ty_key.func_type;
+    if (fn_info.cc != .auto) return false;
+    if (fn_info.is_var_args) return false;
+    if (fn_info.is_noinline) return false;
+    if (fn_info.return_type == .noreturn_type) return false;
+    const callee_mod = zcu.fileByIndex(zcu.navFileScopeIndex(f.owner_nav)).mod orelse return false;
+    if (callee_mod.optimize_mode == .debug) return false;
+    return true;
+}
+
+fn collectDirectCallTargets(
+    zcu: *Zcu,
+    self_func: InternPool.Index,
+    air: *const Air,
+    body: []const Air.Inst.Index,
+    out: *std.ArrayListUnmanaged(InternPool.Index),
+) Allocator.Error!void {
+    const ip = &zcu.intern_pool;
+    const tags = air.instructions.items(.tag);
+    for (body) |inst| {
+        switch (tags[@backingInt(inst)]) {
+            .call => {
+                const call = air.unwrapCall(inst);
+                if (call.callee.toInterned()) |ip_idx| {
+                    if (ip_idx != self_func and isCandidateCalleeFunc(zcu, ip_idx)) {
+                        var dup = false;
+                        for (out.items) |existing| {
+                            if (existing == ip_idx) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup) try out.append(zcu.gpa, ip_idx);
+                    }
+                }
+            },
+            .block, .loop => try collectDirectCallTargets(zcu, self_func, air, air.unwrapBlock(inst).body, out),
+            .dbg_inline_block => try collectDirectCallTargets(zcu, self_func, air, air.unwrapDbgBlock(inst).body, out),
+            .cond_br => {
+                const cb = air.unwrapCondBr(inst);
+                try collectDirectCallTargets(zcu, self_func, air, cb.then_body, out);
+                try collectDirectCallTargets(zcu, self_func, air, cb.else_body, out);
+            },
+            .switch_br, .loop_switch_br => {
+                const sw = air.unwrapSwitch(inst);
+                var it = sw.iterateCases();
+                while (it.next()) |case| try collectDirectCallTargets(zcu, self_func, air, case.body, out);
+                const eb = it.elseBody();
+                if (eb.len > 0) try collectDirectCallTargets(zcu, self_func, air, eb, out);
+            },
+            .@"try", .try_cold => try collectDirectCallTargets(zcu, self_func, air, air.unwrapTry(inst).else_body, out),
+            .try_ptr, .try_ptr_cold => try collectDirectCallTargets(zcu, self_func, air, air.unwrapTryPtr(inst).else_body, out),
+            else => {},
+        }
+    }
+    _ = ip;
+}
+
+pub fn isTagCloneableForInline(tag: Air.Inst.Tag) bool {
+    return switch (tag) {
+        // Forbidden / frame-dependent / exotic payloads we skip inlining:
+        .err_return_trace,
+        .save_err_return_trace_index,
+        .set_err_return_trace,
+        .ret_addr,
+        .frame_addr,
+        .c_va_start,
+        .c_va_arg,
+        .c_va_copy,
+        .c_va_end,
+        .call_always_tail,
+        .assembly,
+        .cmpxchg_strong,
+        .cmpxchg_weak,
+        .atomic_rmw,
+        .shuffle_one,
+        .shuffle_two,
+        .cmp_vector,
+        .cmp_vector_optimized,
+        .reduce,
+        .reduce_optimized,
+        .array_to_vector,
+        .legalize_compiler_rt_call,
+        .inferred_alloc,
+        .inferred_alloc_comptime,
+        => false,
+        else => true,
+    };
+}
+
+fn checkBodyInlineable(
+    air: *const Air,
+    body: []const Air.Inst.Index,
+    self_func: InternPool.Index,
+    arg_count: *usize,
+    ret_count: *usize,
+) bool {
+    const tags = air.instructions.items(.tag);
+    for (body) |inst| {
+        const tag = tags[@backingInt(inst)];
+        if (!isTagCloneableForInline(tag)) return false;
+        switch (tag) {
+            .arg => arg_count.* += 1,
+            .ret, .ret_safe, .ret_load => ret_count.* += 1,
+            .call, .call_never_tail, .call_never_inline => {
+                const call = air.unwrapCall(inst);
+                if (call.callee.toInterned()) |ip_idx| {
+                    if (ip_idx == self_func) return false; // direct recursion
+                }
+            },
+            .block, .loop => {
+                if (!checkBodyInlineable(air, air.unwrapBlock(inst).body, self_func, arg_count, ret_count)) return false;
+            },
+            .dbg_inline_block => {
+                if (!checkBodyInlineable(air, air.unwrapDbgBlock(inst).body, self_func, arg_count, ret_count)) return false;
+            },
+            .cond_br => {
+                const cb = air.unwrapCondBr(inst);
+                if (!checkBodyInlineable(air, cb.then_body, self_func, arg_count, ret_count)) return false;
+                if (!checkBodyInlineable(air, cb.else_body, self_func, arg_count, ret_count)) return false;
+            },
+            .switch_br, .loop_switch_br => {
+                const sw = air.unwrapSwitch(inst);
+                var it = sw.iterateCases();
+                while (it.next()) |case| {
+                    if (!checkBodyInlineable(air, case.body, self_func, arg_count, ret_count)) return false;
+                }
+                const eb = it.elseBody();
+                if (eb.len > 0 and !checkBodyInlineable(air, eb, self_func, arg_count, ret_count)) return false;
+            },
+            .@"try", .try_cold => {
+                if (!checkBodyInlineable(air, air.unwrapTry(inst).else_body, self_func, arg_count, ret_count)) return false;
+            },
+            .try_ptr, .try_ptr_cold => {
+                if (!checkBodyInlineable(air, air.unwrapTryPtr(inst).else_body, self_func, arg_count, ret_count)) return false;
+            },
+            else => {},
+        }
+    }
+    return true;
+}
+
+fn maybeCloneCalleeAir(pt: Zcu.PerThread, func_index: InternPool.Index, air: *const Air) Zcu.SemaError!?*CachedAir {
+    const zcu = pt.zcu;
+    if (!isCandidateCalleeFunc(zcu, func_index)) return null;
+    if (air.instructions.len == 0) return null;
+
+    var non_dbg_len: usize = 0;
+    for (air.instructions.items(.tag)) |t| {
+        switch (t) {
+            .dbg_stmt, .dbg_empty_stmt, .dbg_var_val, .dbg_var_ptr, .dbg_arg_inline => {},
+            else => non_dbg_len += 1,
+        }
+    }
+    if (non_dbg_len == 0 or non_dbg_len > MAX_CONST_ARG_INLINE_INSTS) return null;
+
+    var arg_count: usize = 0;
+    var ret_count: usize = 0;
+    if (!checkBodyInlineable(air, air.getMainBody(), func_index, &arg_count, &ret_count)) return null;
+    // A non-noreturn `.block` MUST be targeted by at least one `.br` (from a callee `.ret`/`.ret_safe`/`.ret_load`),
+    // otherwise `Air.Liveness` rejects it as an unterminated block. Skip callees whose body never returns
+    // (e.g. `std.process.cleanExit` in Release mode, which has return type `void` but ends in `exit(0)`).
+    if (ret_count == 0) return null;
+
+    const ip = &zcu.intern_pool;
+    const fn_info = ip.indexToKey(ip.indexToKey(func_index).func.ty).func_type;
+    const param_types = fn_info.param_types.get(ip);
+
+    // Count non-OPV (non-one-possible-value) parameters. `PerThread.analyzeFuncBody` emits `.arg`
+    // instructions only for non-OPV params, whereas `.call` sites pass all `param_types.len` args.
+    var non_opv_count: usize = 0;
+    for (param_types) |pt_ip| {
+        const pty: Type = .fromInterned(pt_ip);
+        if (pty.isGenericPoison()) return null;
+        if (pty.classify(zcu) != .one_possible_value) {
+            non_opv_count += 1;
+        }
+    }
+    if (arg_count != non_opv_count) return null;
+
+    const ret_type: Type = .fromInterned(fn_info.return_type);
+    if (ret_type.isGenericPoison()) return null;
+    const ret_opv: ?InternPool.Index = if (ret_type.classify(zcu) == .one_possible_value)
+        (if (try ret_type.onePossibleValue(pt)) |v| v.toIntern() else return null)
+    else
+        null;
+
+    const gpa = zcu.gpa;
+    const arg_param_indices = try gpa.alloc(u32, arg_count);
+    errdefer gpa.free(arg_param_indices);
+    const arg_types = try gpa.alloc(InternPool.Index, arg_count);
+    errdefer gpa.free(arg_types);
+
+    var mapped_k: usize = 0;
+    for (param_types, 0..) |pt_ip, param_i| {
+        const pty: Type = .fromInterned(pt_ip);
+        if (pty.classify(zcu) != .one_possible_value) {
+            arg_param_indices[mapped_k] = @intCast(param_i);
+            arg_types[mapped_k] = pt_ip;
+            mapped_k += 1;
+        }
+    }
+
+    // Verify `.arg` instructions in main body match the expected non-OPV parameter types in order.
+    var next_arg: usize = 0;
+    const tags = air.instructions.items(.tag);
+    const datas = air.instructions.items(.data);
+    for (air.getMainBody()) |inst| {
+        if (tags[@backingInt(inst)] == .arg) {
+            if (next_arg >= arg_count or datas[@backingInt(inst)].arg.ty.toIntern() != arg_types[next_arg]) {
+                gpa.free(arg_param_indices);
+                gpa.free(arg_types);
+                return null;
+            }
+            next_arg += 1;
+        }
+    }
+    if (next_arg != arg_count) {
+        gpa.free(arg_param_indices);
+        gpa.free(arg_types);
+        return null;
+    }
+
+    // Clone `air.instructions` and `air.extra`.
+    var cloned_insts: std.MultiArrayList(Air.Inst) = .empty;
+    errdefer cloned_insts.deinit(gpa);
+    try cloned_insts.ensureTotalCapacity(gpa, air.instructions.len);
+    for (0..air.instructions.len) |i| {
+        cloned_insts.appendAssumeCapacity(.{
+            .tag = tags[i],
+            .data = datas[i],
+        });
+    }
+
+    var cloned_extra: std.ArrayList(u32) = .empty;
+    errdefer cloned_extra.deinit(gpa);
+    try cloned_extra.appendSlice(gpa, air.extra.items);
+
+    const entry = try gpa.create(CachedAir);
+    entry.* = .{
+        .air = .{
+            .instructions = cloned_insts.slice(),
+            .extra = cloned_extra,
+        },
+        .non_dbg_len = @intCast(non_dbg_len),
+        .call_arg_count = @intCast(param_types.len),
+        .arg_param_indices = arg_param_indices,
+        .arg_types = arg_types,
+        .ret_ty = fn_info.return_type,
+        .ret_opv = ret_opv,
+    };
+    return entry;
+}
+
+/// Runs on the codegen thread before `air.legalize` and `ZestOpt.optimize`.
+/// Replaces direct `.call`s to small cached callees with inlined `.block`s.
+pub fn inlineSmallCalls(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air) Allocator.Error!void {
+    const zcu = pt.zcu;
+    const gpa = zcu.gpa;
+
+    var ctx: InlineCtx = .{
+        .zcu = zcu,
+        .gpa = gpa,
+        .air = air,
+        .air_instructions = air.instructions.toMultiArrayList(),
+        .remaining_budget = MAX_INLINE_GROWTH,
+        .stack = undefined,
+    };
+    ctx.stack[0] = func_index;
+    defer {
+        air.instructions = ctx.air_instructions.slice();
+    }
+
+    try ctx.inlineBody(air.getMainBody(), 0);
+}
+
+const InlineCtx = struct {
+    zcu: *Zcu,
+    gpa: Allocator,
+    air: *Air,
+    air_instructions: std.MultiArrayList(Air.Inst),
+    remaining_budget: usize,
+    stack: [MAX_INLINE_DEPTH + 1]InternPool.Index,
+
+    fn inStack(ctx: *const InlineCtx, depth: usize, func_index: InternPool.Index) bool {
+        for (ctx.stack[0 .. depth + 1]) |f| {
+            if (f == func_index) return true;
+        }
+        return false;
+    }
+
+    fn inlineBody(ctx: *InlineCtx, body: []const Air.Inst.Index, depth: usize) Allocator.Error!void {
+        // Copy body indices because inlining appends to `air.extra` and may reallocate it.
+        const body_copy = try ctx.gpa.dupe(Air.Inst.Index, body);
+        defer ctx.gpa.free(body_copy);
+
+        const io = ctx.zcu.comp.io;
+        const ip = &ctx.zcu.intern_pool;
+
+        for (body_copy) |inst| {
+            ctx.air.instructions = ctx.air_instructions.slice();
+            const tag = ctx.air.instructions.items(.tag)[@backingInt(inst)];
+            switch (tag) {
+                .call => {
+                    if (depth >= MAX_INLINE_DEPTH) continue;
+                    const call = ctx.air.unwrapCall(inst);
+                    const callee_func_index = call.callee.toInterned() orelse continue;
+                    if (ctx.inStack(depth, callee_func_index)) continue;
+
+                    const cached = ctx.zcu.zest_inline_cache.get(io, callee_func_index) orelse continue;
+                    if (cached.non_dbg_len > ctx.remaining_budget) continue;
+                    if (call.args.len != cached.call_arg_count) continue;
+                    if (ctx.air.typeOfIndex(inst, ip).toIntern() != cached.ret_ty) continue;
+
+                    // Callees larger than `MAX_INLINE_INSTS` are only inlined when a call site
+                    // passes a compile-time constant or fixed-length `array_to_slice` argument
+                    // (which unlocks constant-condition dead-branch folding).
+                    if (cached.non_dbg_len > MAX_INLINE_INSTS) {
+                        var has_const_arg = false;
+                        for (cached.arg_param_indices) |param_idx| {
+                            const arg_ref = call.args[param_idx];
+                            if (arg_ref.toInterned() != null) {
+                                has_const_arg = true;
+                                break;
+                            }
+                            if (arg_ref.toIndexAllowNone()) |arg_idx| {
+                                if (ctx.air.instructions.items(.tag)[@backingInt(arg_idx)] == .array_to_slice) {
+                                    has_const_arg = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!has_const_arg) continue;
+                    }
+
+                    var types_ok = true;
+                    for (cached.arg_param_indices, cached.arg_types) |param_idx, expected_ty| {
+                        if (ctx.air.typeOf(call.args[param_idx], ip).toIntern() != expected_ty) {
+                            types_ok = false;
+                            break;
+                        }
+                    }
+                    if (!types_ok) continue;
+
+                    const args_copy = try ctx.gpa.dupe(Air.Inst.Ref, call.args);
+                    defer ctx.gpa.free(args_copy);
+
+                    try ctx.spliceCallee(inst, args_copy, cached);
+                    ctx.remaining_budget -= cached.non_dbg_len;
+
+                    // Recurse into the newly inlined `.block` body for nested inlining (A -> B -> C).
+                    ctx.air.instructions = ctx.air_instructions.slice();
+                    ctx.stack[depth + 1] = callee_func_index;
+                    try ctx.inlineBody(ctx.air.unwrapBlock(inst).body, depth + 1);
+                },
+                .block, .loop => try ctx.inlineBody(ctx.air.unwrapBlock(inst).body, depth),
+                .dbg_inline_block => try ctx.inlineBody(ctx.air.unwrapDbgBlock(inst).body, depth),
+                .cond_br => {
+                    const cb = ctx.air.unwrapCondBr(inst);
+                    const else_copy = try ctx.gpa.dupe(Air.Inst.Index, cb.else_body);
+                    defer ctx.gpa.free(else_copy);
+                    try ctx.inlineBody(cb.then_body, depth);
+                    try ctx.inlineBody(else_copy, depth);
+                },
+                .switch_br, .loop_switch_br => {
+                    const sw = ctx.air.unwrapSwitch(inst);
+                    var bodies: std.ArrayListUnmanaged([]Air.Inst.Index) = .empty;
+                    defer {
+                        for (bodies.items) |b| ctx.gpa.free(b);
+                        bodies.deinit(ctx.gpa);
+                    }
+                    var it = sw.iterateCases();
+                    while (it.next()) |case| {
+                        try bodies.append(ctx.gpa, try ctx.gpa.dupe(Air.Inst.Index, case.body));
+                    }
+                    const eb = it.elseBody();
+                    if (eb.len > 0) {
+                        try bodies.append(ctx.gpa, try ctx.gpa.dupe(Air.Inst.Index, eb));
+                    }
+                    for (bodies.items) |b| {
+                        try ctx.inlineBody(b, depth);
+                    }
+                },
+                .@"try", .try_cold => try ctx.inlineBody(ctx.air.unwrapTry(inst).else_body, depth),
+                .try_ptr, .try_ptr_cold => try ctx.inlineBody(ctx.air.unwrapTryPtr(inst).else_body, depth),
+                else => {},
+            }
+        }
+    }
+
+    fn spliceCallee(
+        ctx: *InlineCtx,
+        call_inst: Air.Inst.Index,
+        call_args: []const Air.Inst.Ref,
+        cached: *const CachedAir,
+    ) Allocator.Error!void {
+        const inst_map = try ctx.gpa.alloc(Air.Inst.Ref, cached.air.instructions.len);
+        defer ctx.gpa.free(inst_map);
+        @memset(inst_map, .none);
+
+        // Pass 1: Pre-allocate fresh caller instruction indices for every reachable callee inst.
+        var next_arg: usize = 0;
+        try ctx.allocForCalleeBody(&cached.air, cached.air.getMainBody(), call_args, cached.arg_param_indices, &next_arg, inst_map);
+
+        // Pass 2: Clone and remap all instructions and control-flow bodies.
+        const new_block_payload = try ctx.cloneBodyAsBlock(cached, cached.air.getMainBody(), call_inst, inst_map);
+
+        // Overwrite `call_inst` in-place with `.block`.
+        ctx.air_instructions.items(.tag)[@backingInt(call_inst)] = .block;
+        ctx.air_instructions.items(.data)[@backingInt(call_inst)] = .{
+            .ty_pl = .{
+                .ty = Type.fromInterned(cached.ret_ty),
+                .payload = new_block_payload,
+            },
+        };
+        ctx.air.instructions = ctx.air_instructions.slice();
+    }
+
+    fn allocForCalleeBody(
+        ctx: *InlineCtx,
+        callee_air: *const Air,
+        body: []const Air.Inst.Index,
+        call_args: []const Air.Inst.Ref,
+        arg_param_indices: []const u32,
+        next_arg: *usize,
+        inst_map: []Air.Inst.Ref,
+    ) Allocator.Error!void {
+        const ctags = callee_air.instructions.items(.tag);
+        for (body) |cinst| {
+            const ci = @backingInt(cinst);
+            const ctag = ctags[ci];
+            switch (ctag) {
+                .arg => {
+                    const param_idx = arg_param_indices[next_arg.*];
+                    inst_map[ci] = call_args[param_idx];
+                    next_arg.* += 1;
+                },
+                .dbg_stmt, .dbg_empty_stmt, .dbg_var_val, .dbg_var_ptr, .dbg_arg_inline => {
+                    inst_map[ci] = .none;
+                },
+                else => {
+                    const new_idx: Air.Inst.Index = @fromBackingInt(@as(u32, @intCast(ctx.air_instructions.len)));
+                    try ctx.air_instructions.append(ctx.gpa, .{
+                        .tag = switch (ctag) {
+                            .ret, .ret_safe, .ret_load => .br,
+                            .ret_ptr => .alloc,
+                            .dbg_inline_block => .block,
+                            else => ctag,
+                        },
+                        .data = undefined,
+                    });
+                    inst_map[ci] = new_idx.toRef();
+
+                    switch (ctag) {
+                        .block, .loop => try ctx.allocForCalleeBody(callee_air, callee_air.unwrapBlock(cinst).body, call_args, arg_param_indices, next_arg, inst_map),
+                        .dbg_inline_block => try ctx.allocForCalleeBody(callee_air, callee_air.unwrapDbgBlock(cinst).body, call_args, arg_param_indices, next_arg, inst_map),
+                        .cond_br => {
+                            const cb = callee_air.unwrapCondBr(cinst);
+                            try ctx.allocForCalleeBody(callee_air, cb.then_body, call_args, arg_param_indices, next_arg, inst_map);
+                            try ctx.allocForCalleeBody(callee_air, cb.else_body, call_args, arg_param_indices, next_arg, inst_map);
+                        },
+                        .switch_br, .loop_switch_br => {
+                            const sw = callee_air.unwrapSwitch(cinst);
+                            var it = sw.iterateCases();
+                            while (it.next()) |case| {
+                                try ctx.allocForCalleeBody(callee_air, case.body, call_args, arg_param_indices, next_arg, inst_map);
+                            }
+                            const eb = it.elseBody();
+                            if (eb.len > 0) try ctx.allocForCalleeBody(callee_air, eb, call_args, arg_param_indices, next_arg, inst_map);
+                        },
+                        .@"try", .try_cold => try ctx.allocForCalleeBody(callee_air, callee_air.unwrapTry(cinst).else_body, call_args, arg_param_indices, next_arg, inst_map),
+                        .try_ptr, .try_ptr_cold => try ctx.allocForCalleeBody(callee_air, callee_air.unwrapTryPtr(cinst).else_body, call_args, arg_param_indices, next_arg, inst_map),
+                        else => {},
+                    }
+                },
+            }
+        }
+    }
+
+    fn remapRef(inst_map: []const Air.Inst.Ref, ref: Air.Inst.Ref) Air.Inst.Ref {
+        const idx = ref.toIndexAllowNone() orelse return ref;
+        const mapped = inst_map[@backingInt(idx)];
+        assert(mapped != .none);
+        return mapped;
+    }
+
+    fn remapIdx(inst_map: []const Air.Inst.Ref, idx: Air.Inst.Index) Air.Inst.Index {
+        const mapped = inst_map[@backingInt(idx)];
+        return mapped.toIndex().?;
+    }
+
+    fn appendBlockExtra(ctx: *InlineCtx, body: []const Air.Inst.Index) Allocator.Error!u32 {
+        const start: u32 = @intCast(ctx.air.extra.items.len);
+        try ctx.air.extra.ensureUnusedCapacity(ctx.gpa, 1 + body.len);
+        ctx.air.extra.appendAssumeCapacity(@intCast(body.len));
+        ctx.air.extra.appendSliceAssumeCapacity(@ptrCast(body));
+        return start;
+    }
+
+    fn cloneBody(
+        ctx: *InlineCtx,
+        cached: *const CachedAir,
+        body: []const Air.Inst.Index,
+        call_inst: Air.Inst.Index,
+        inst_map: []const Air.Inst.Ref,
+        out: *std.ArrayListUnmanaged(Air.Inst.Index),
+    ) Allocator.Error!void {
+        const callee_air = &cached.air;
+        const ctags = callee_air.instructions.items(.tag);
+        const cdatas = callee_air.instructions.items(.data);
+        for (body) |cinst| {
+            const ci = @backingInt(cinst);
+            const ctag = ctags[ci];
+            switch (ctag) {
+                .arg, .dbg_stmt, .dbg_empty_stmt, .dbg_var_val, .dbg_var_ptr, .dbg_arg_inline => continue,
+                .ret_load => {
+                    const mapped_ptr = remapRef(inst_map, cdatas[ci].un_op);
+                    const br_val: Air.Inst.Ref = if (cached.ret_opv) |opv|
+                        Air.internedToRef(opv)
+                    else blk: {
+                        const load_idx: Air.Inst.Index = @fromBackingInt(@as(u32, @intCast(ctx.air_instructions.len)));
+                        try ctx.air_instructions.append(ctx.gpa, .{
+                            .tag = .load,
+                            .data = .{ .ty_op = .{
+                                .ty = Type.fromInterned(cached.ret_ty),
+                                .operand = mapped_ptr,
+                            } },
+                        });
+                        try out.append(ctx.gpa, load_idx);
+                        break :blk load_idx.toRef();
+                    };
+                    const br_idx = inst_map[ci].toIndex().?;
+                    ctx.air_instructions.items(.data)[@backingInt(br_idx)] = .{ .br = .{
+                        .block_inst = call_inst,
+                        .operand = br_val,
+                    } };
+                    try out.append(ctx.gpa, br_idx);
+                    continue;
+                },
+                else => {},
+            }
+            const new_idx = inst_map[ci].toIndex().?;
+            const new_data = try ctx.cloneInstData(cached, cinst, call_inst, inst_map);
+            ctx.air_instructions.items(.data)[@backingInt(new_idx)] = new_data;
+            try out.append(ctx.gpa, new_idx);
+        }
+    }
+
+    fn cloneBodyAsBlock(
+        ctx: *InlineCtx,
+        cached: *const CachedAir,
+        body: []const Air.Inst.Index,
+        call_inst: Air.Inst.Index,
+        inst_map: []const Air.Inst.Ref,
+    ) Allocator.Error!u32 {
+        var new_body: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+        defer new_body.deinit(ctx.gpa);
+        try ctx.cloneBody(cached, body, call_inst, inst_map, &new_body);
+        return try ctx.appendBlockExtra(new_body.items);
+    }
+
+    fn cloneInstData(
+        ctx: *InlineCtx,
+        cached: *const CachedAir,
+        cinst: Air.Inst.Index,
+        call_inst: Air.Inst.Index,
+        inst_map: []const Air.Inst.Ref,
+    ) Allocator.Error!Air.Inst.Data {
+        const callee_air = &cached.air;
+        const ip = &ctx.zcu.intern_pool;
+        const ctag = callee_air.instructions.items(.tag)[@backingInt(cinst)];
+        const cdata = callee_air.instructions.items(.data)[@backingInt(cinst)];
+
+        switch (ctag) {
+            .ret, .ret_safe => {
+                return .{ .br = .{
+                    .block_inst = call_inst,
+                    .operand = remapRef(inst_map, cdata.un_op),
+                } };
+            },
+
+            .br, .switch_dispatch => {
+                return .{ .br = .{
+                    .block_inst = remapIdx(inst_map, cdata.br.block_inst),
+                    .operand = remapRef(inst_map, cdata.br.operand),
+                } };
+            },
+
+            .repeat => {
+                return .{ .repeat = .{
+                    .loop_inst = remapIdx(inst_map, cdata.repeat.loop_inst),
+                } };
+            },
+
+            .block, .loop => {
+                const payload = try ctx.cloneBodyAsBlock(cached, callee_air.unwrapBlock(cinst).body, call_inst, inst_map);
+                return .{ .ty_pl = .{ .ty = cdata.ty_pl.ty, .payload = payload } };
+            },
+
+            .dbg_inline_block => {
+                const payload = try ctx.cloneBodyAsBlock(cached, callee_air.unwrapDbgBlock(cinst).body, call_inst, inst_map);
+                return .{ .ty_pl = .{ .ty = cdata.ty_pl.ty, .payload = payload } };
+            },
+
+            .@"try", .try_cold => {
+                const payload = try ctx.cloneBodyAsBlock(cached, callee_air.unwrapTry(cinst).else_body, call_inst, inst_map);
+                return .{ .pl_op = .{
+                    .operand = remapRef(inst_map, cdata.pl_op.operand),
+                    .payload = payload,
+                } };
+            },
+
+            .try_ptr, .try_ptr_cold => {
+                const tr = callee_air.unwrapTryPtr(cinst);
+                var new_else: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+                defer new_else.deinit(ctx.gpa);
+                try ctx.cloneBody(cached, tr.else_body, call_inst, inst_map, &new_else);
+
+                const start: u32 = @intCast(ctx.air.extra.items.len);
+                try ctx.air.extra.ensureUnusedCapacity(ctx.gpa, 2 + new_else.items.len);
+                ctx.air.extra.appendAssumeCapacity(@backingInt(remapRef(inst_map, tr.error_union_ptr)));
+                ctx.air.extra.appendAssumeCapacity(@intCast(new_else.items.len));
+                ctx.air.extra.appendSliceAssumeCapacity(@ptrCast(new_else.items));
+                return .{ .ty_pl = .{ .ty = cdata.ty_pl.ty, .payload = start } };
+            },
+
+            .cond_br => {
+                const header = callee_air.extraData(Air.CondBr, cdata.pl_op.payload);
+                const cb = callee_air.unwrapCondBr(cinst);
+                var new_then: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+                defer new_then.deinit(ctx.gpa);
+                try ctx.cloneBody(cached, cb.then_body, call_inst, inst_map, &new_then);
+
+                var new_else: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+                defer new_else.deinit(ctx.gpa);
+                try ctx.cloneBody(cached, cb.else_body, call_inst, inst_map, &new_else);
+
+                const start: u32 = @intCast(ctx.air.extra.items.len);
+                try ctx.air.extra.ensureUnusedCapacity(ctx.gpa, 3 + new_then.items.len + new_else.items.len);
+                ctx.air.extra.appendAssumeCapacity(@intCast(new_then.items.len));
+                ctx.air.extra.appendAssumeCapacity(@intCast(new_else.items.len));
+                ctx.air.extra.appendAssumeCapacity(@bitCast(header.data.branch_hints));
+                ctx.air.extra.appendSliceAssumeCapacity(@ptrCast(new_then.items));
+                ctx.air.extra.appendSliceAssumeCapacity(@ptrCast(new_else.items));
+                return .{ .pl_op = .{
+                    .operand = remapRef(inst_map, cdata.pl_op.operand),
+                    .payload = start,
+                } };
+            },
+
+            .switch_br, .loop_switch_br => {
+                const sw = callee_air.unwrapSwitch(cinst);
+                const cases_len = sw.cases_len;
+                const hint_bag_count = @divCeil(cases_len + 1, 10);
+                const hints = callee_air.extra.items[sw.branch_hints_start..][0..hint_bag_count];
+
+                const BuiltCase = struct {
+                    items: []const Air.Inst.Ref,
+                    ranges: []const [2]Air.Inst.Ref,
+                    body: std.ArrayListUnmanaged(Air.Inst.Index),
+                };
+                const built_cases = try ctx.gpa.alloc(BuiltCase, cases_len);
+                var built_count: usize = 0;
+                defer {
+                    for (built_cases[0..built_count]) |*bc| bc.body.deinit(ctx.gpa);
+                    ctx.gpa.free(built_cases);
+                }
+
+                var it = sw.iterateCases();
+                while (it.next()) |case| {
+                    var nb: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+                    errdefer nb.deinit(ctx.gpa);
+                    try ctx.cloneBody(cached, case.body, call_inst, inst_map, &nb);
+                    built_cases[built_count] = .{
+                        .items = case.items,
+                        .ranges = case.ranges,
+                        .body = nb,
+                    };
+                    built_count += 1;
+                }
+
+                var new_else: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+                defer new_else.deinit(ctx.gpa);
+                const eb = it.elseBody();
+                if (eb.len > 0) {
+                    try ctx.cloneBody(cached, eb, call_inst, inst_map, &new_else);
+                }
+
+                const start: u32 = @intCast(ctx.air.extra.items.len);
+                try ctx.air.extra.append(ctx.gpa, cases_len);
+                try ctx.air.extra.append(ctx.gpa, @intCast(new_else.items.len));
+                try ctx.air.extra.appendSlice(ctx.gpa, hints);
+                for (built_cases) |bc| {
+                    try ctx.air.extra.append(ctx.gpa, @intCast(bc.items.len));
+                    try ctx.air.extra.append(ctx.gpa, @intCast(bc.ranges.len));
+                    try ctx.air.extra.append(ctx.gpa, @intCast(bc.body.items.len));
+                    for (bc.items) |item| {
+                        try ctx.air.extra.append(ctx.gpa, @backingInt(remapRef(inst_map, item)));
+                    }
+                    for (bc.ranges) |r| {
+                        try ctx.air.extra.append(ctx.gpa, @backingInt(remapRef(inst_map, r[0])));
+                        try ctx.air.extra.append(ctx.gpa, @backingInt(remapRef(inst_map, r[1])));
+                    }
+                    try ctx.air.extra.appendSlice(ctx.gpa, @ptrCast(bc.body.items));
+                }
+                try ctx.air.extra.appendSlice(ctx.gpa, @ptrCast(new_else.items));
+                return .{ .pl_op = .{
+                    .operand = remapRef(inst_map, cdata.pl_op.operand),
+                    .payload = start,
+                } };
+            },
+
+            .add,
+            .add_safe,
+            .add_optimized,
+            .add_wrap,
+            .add_sat,
+            .sub,
+            .sub_safe,
+            .sub_optimized,
+            .sub_wrap,
+            .sub_sat,
+            .mul,
+            .mul_safe,
+            .mul_optimized,
+            .mul_wrap,
+            .mul_sat,
+            .div_float,
+            .div_float_optimized,
+            .div_trunc,
+            .div_trunc_optimized,
+            .div_floor,
+            .div_floor_optimized,
+            .div_exact,
+            .div_exact_optimized,
+            .div_ceil,
+            .div_ceil_optimized,
+            .rem,
+            .rem_optimized,
+            .mod,
+            .mod_optimized,
+            .bit_and,
+            .bit_or,
+            .xor,
+            .cmp_lt,
+            .cmp_lt_optimized,
+            .cmp_lte,
+            .cmp_lte_optimized,
+            .cmp_eq,
+            .cmp_eq_optimized,
+            .cmp_gte,
+            .cmp_gte_optimized,
+            .cmp_gt,
+            .cmp_gt_optimized,
+            .cmp_neq,
+            .cmp_neq_optimized,
+            .store,
+            .store_safe,
+            .array_elem_val,
+            .slice_elem_val,
+            .ptr_elem_val,
+            .shl,
+            .shl_exact,
+            .shl_sat,
+            .shr,
+            .shr_exact,
+            .atomic_store_unordered,
+            .atomic_store_monotonic,
+            .atomic_store_release,
+            .atomic_store_seq_cst,
+            .set_union_tag,
+            .min,
+            .max,
+            .memset,
+            .memset_safe,
+            .memcpy,
+            .memmove,
+            .legalize_vec_elem_val,
+            => {
+                return .{ .bin_op = .{
+                    .lhs = remapRef(inst_map, cdata.bin_op.lhs),
+                    .rhs = remapRef(inst_map, cdata.bin_op.rhs),
+                } };
+            },
+
+            .not,
+            .bit_cast,
+            .bit_cast_safe,
+            .ptr_cast,
+            .ptr_from_int,
+            .int_from_ptr,
+            .error_cast,
+            .error_from_int,
+            .int_from_error,
+            .union_from_enum,
+            .load,
+            .fpext,
+            .fptrunc,
+            .int_cast,
+            .int_cast_safe,
+            .trunc,
+            .optional_payload,
+            .optional_payload_ptr,
+            .optional_payload_ptr_set,
+            .errunion_payload_ptr_set,
+            .wrap_optional,
+            .unwrap_errunion_payload,
+            .unwrap_errunion_err,
+            .unwrap_errunion_payload_ptr,
+            .unwrap_errunion_err_ptr,
+            .wrap_errunion_payload,
+            .wrap_errunion_err,
+            .slice_ptr,
+            .slice_len,
+            .ptr_slice_len_ptr,
+            .ptr_slice_ptr_ptr,
+            .struct_field_ptr_index_0,
+            .struct_field_ptr_index_1,
+            .struct_field_ptr_index_2,
+            .struct_field_ptr_index_3,
+            .array_to_slice,
+            .array_to_vector,
+            .int_from_float,
+            .int_from_float_optimized,
+            .int_from_float_safe,
+            .int_from_float_optimized_safe,
+            .float_from_int,
+            .get_union_tag,
+            .clz,
+            .ctz,
+            .popcount,
+            .byte_swap,
+            .bit_reverse,
+            .splat,
+            .error_set_has_value,
+            .addrspace_cast,
+            .abs,
+            => {
+                return .{ .ty_op = .{
+                    .ty = cdata.ty_op.ty,
+                    .operand = remapRef(inst_map, cdata.ty_op.operand),
+                } };
+            },
+
+            .is_null,
+            .is_non_null,
+            .is_null_ptr,
+            .is_non_null_ptr,
+            .is_err,
+            .is_non_err,
+            .is_err_ptr,
+            .is_non_err_ptr,
+            .is_named_enum_value,
+            .tag_name,
+            .error_name,
+            .sqrt,
+            .sin,
+            .cos,
+            .tan,
+            .exp,
+            .exp2,
+            .log,
+            .log2,
+            .log10,
+            .floor,
+            .ceil,
+            .round,
+            .trunc_float,
+            .neg,
+            .neg_optimized,
+            .cmp_lte_errors_len,
+            => {
+                return .{ .un_op = remapRef(inst_map, cdata.un_op) };
+            },
+
+            .alloc,
+            .ret_ptr,
+            .breakpoint,
+            .wasm_memory_size,
+            .runtime_nav_ptr,
+            .work_item_id,
+            .work_group_size,
+            .work_group_id,
+            .trap,
+            .unreach,
+            => return cdata,
+
+            .add_with_overflow,
+            .sub_with_overflow,
+            .mul_with_overflow,
+            .shl_with_overflow,
+            .ptr_add,
+            .ptr_sub,
+            .ptr_elem_ptr,
+            .slice_elem_ptr,
+            .slice,
+            => {
+                const bin = callee_air.extraData(Air.Bin, cdata.ty_pl.payload).data;
+                const start: u32 = @intCast(ctx.air.extra.items.len);
+                try ctx.air.extra.ensureUnusedCapacity(ctx.gpa, 2);
+                ctx.air.extra.appendAssumeCapacity(@backingInt(remapRef(inst_map, bin.lhs)));
+                ctx.air.extra.appendAssumeCapacity(@backingInt(remapRef(inst_map, bin.rhs)));
+                return .{ .ty_pl = .{ .ty = cdata.ty_pl.ty, .payload = start } };
+            },
+
+            .select, .mul_add, .legalize_vec_store_elem => {
+                const bin = callee_air.extraData(Air.Bin, cdata.pl_op.payload).data;
+                const start: u32 = @intCast(ctx.air.extra.items.len);
+                try ctx.air.extra.ensureUnusedCapacity(ctx.gpa, 2);
+                ctx.air.extra.appendAssumeCapacity(@backingInt(remapRef(inst_map, bin.lhs)));
+                ctx.air.extra.appendAssumeCapacity(@backingInt(remapRef(inst_map, bin.rhs)));
+                return .{ .pl_op = .{
+                    .operand = remapRef(inst_map, cdata.pl_op.operand),
+                    .payload = start,
+                } };
+            },
+
+            .call, .call_never_tail, .call_never_inline => {
+                const call = callee_air.unwrapCall(cinst);
+                const start: u32 = @intCast(ctx.air.extra.items.len);
+                try ctx.air.extra.ensureUnusedCapacity(ctx.gpa, 1 + call.args.len);
+                ctx.air.extra.appendAssumeCapacity(@intCast(call.args.len));
+                for (call.args) |arg_ref| {
+                    ctx.air.extra.appendAssumeCapacity(@backingInt(remapRef(inst_map, arg_ref)));
+                }
+                return .{ .pl_op = .{
+                    .operand = remapRef(inst_map, cdata.pl_op.operand),
+                    .payload = start,
+                } };
+            },
+
+            .cmp_vector, .cmp_vector_optimized => {
+                const old_p = cdata.ty_pl.payload;
+                const lhs: Air.Inst.Ref = @fromBackingInt(callee_air.extra.items[old_p]);
+                const rhs: Air.Inst.Ref = @fromBackingInt(callee_air.extra.items[old_p + 1]);
+                const op_raw: u32 = callee_air.extra.items[old_p + 2];
+                const start: u32 = @intCast(ctx.air.extra.items.len);
+                try ctx.air.extra.ensureUnusedCapacity(ctx.gpa, 3);
+                ctx.air.extra.appendAssumeCapacity(@backingInt(remapRef(inst_map, lhs)));
+                ctx.air.extra.appendAssumeCapacity(@backingInt(remapRef(inst_map, rhs)));
+                ctx.air.extra.appendAssumeCapacity(op_raw);
+                return .{ .ty_pl = .{ .ty = cdata.ty_pl.ty, .payload = start } };
+            },
+
+            .aggregate_init => {
+                const len = @as(usize, @intCast(cdata.ty_pl.ty.arrayLenIp(ip)));
+                const elems: []const Air.Inst.Ref = @ptrCast(callee_air.extra.items[cdata.ty_pl.payload..][0..len]);
+                const start: u32 = @intCast(ctx.air.extra.items.len);
+                try ctx.air.extra.ensureUnusedCapacity(ctx.gpa, len);
+                for (elems) |e| {
+                    ctx.air.extra.appendAssumeCapacity(@backingInt(remapRef(inst_map, e)));
+                }
+                return .{ .ty_pl = .{ .ty = cdata.ty_pl.ty, .payload = start } };
+            },
+
+            .union_init => {
+                const old_p = cdata.ty_pl.payload;
+                const field_index = callee_air.extra.items[old_p];
+                const init_ref: Air.Inst.Ref = @fromBackingInt(callee_air.extra.items[old_p + 1]);
+                const start: u32 = @intCast(ctx.air.extra.items.len);
+                try ctx.air.extra.ensureUnusedCapacity(ctx.gpa, 2);
+                ctx.air.extra.appendAssumeCapacity(field_index);
+                ctx.air.extra.appendAssumeCapacity(@backingInt(remapRef(inst_map, init_ref)));
+                return .{ .ty_pl = .{ .ty = cdata.ty_pl.ty, .payload = start } };
+            },
+
+            .struct_field_ptr, .agg_field_val, .spirv_runtime_array_len, .field_parent_ptr => {
+                const old_p = cdata.ty_pl.payload;
+                const op_ref: Air.Inst.Ref = @fromBackingInt(callee_air.extra.items[old_p]);
+                const field_index = callee_air.extra.items[old_p + 1];
+                const start: u32 = @intCast(ctx.air.extra.items.len);
+                try ctx.air.extra.ensureUnusedCapacity(ctx.gpa, 2);
+                ctx.air.extra.appendAssumeCapacity(@backingInt(remapRef(inst_map, op_ref)));
+                ctx.air.extra.appendAssumeCapacity(field_index);
+                return .{ .ty_pl = .{ .ty = cdata.ty_pl.ty, .payload = start } };
+            },
+
+            .reduce, .reduce_optimized => {
+                return .{ .reduce = .{
+                    .operand = remapRef(inst_map, cdata.reduce.operand),
+                    .operation = cdata.reduce.operation,
+                } };
+            },
+
+            .prefetch => {
+                var pf = cdata.prefetch;
+                pf.ptr = remapRef(inst_map, pf.ptr);
+                return .{ .prefetch = pf };
+            },
+
+            .atomic_load => {
+                var al = cdata.atomic_load;
+                al.ptr = remapRef(inst_map, al.ptr);
+                return .{ .atomic_load = al };
+            },
+
+            .wasm_memory_grow => {
+                return .{ .pl_op = .{
+                    .operand = remapRef(inst_map, cdata.pl_op.operand),
+                    .payload = cdata.pl_op.payload,
+                } };
+            },
+
+            else => unreachable, // Excluded by `isTagCloneableForInline` or skipped above.
+        }
+    }
+};

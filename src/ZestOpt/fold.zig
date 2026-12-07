@@ -1,0 +1,778 @@
+//! Algebraic identities, constant folding, and constant switch/aggregate evaluation for ZestOpt.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+
+const Air = @import("../Air.zig");
+const InternPool = @import("../InternPool.zig");
+const Type = @import("../Type.zig");
+const Value = @import("../Value.zig");
+const Zcu = @import("../Zcu.zig");
+
+const DataflowCtx = @import("dataflow.zig");
+
+pub const FoldedBranch = union(enum) {
+    cond_then,
+    cond_else,
+    switch_case: u32,
+    switch_else,
+};
+
+pub fn isConcreteIntKey(ip: *const InternPool, idx: InternPool.Index) bool {
+    return ip.indexToKey(idx) == .int;
+}
+
+pub fn isConcreteComparableIntOrEnum(ip: *const InternPool, idx: InternPool.Index) bool {
+    if (idx == .undef or idx == .unreachable_value or ip.isUndef(idx)) return false;
+    return switch (ip.indexToKey(idx)) {
+        .int => true,
+        .enum_tag => |et| isConcreteIntKey(ip, et.int),
+        else => false,
+    };
+}
+
+pub fn tryMatchConstSwitch(opt: *const DataflowCtx, sw: Air.UnwrappedSwitch) Allocator.Error!?FoldedBranch {
+    const zcu = opt.pt.zcu;
+    const ip = &zcu.intern_pool;
+    const op_ip = sw.operand.toInterned() orelse return null;
+    if (op_ip == .undef or op_ip == .unreachable_value or ip.isUndef(op_ip)) return null;
+
+    const is_exact_only = (op_ip == .bool_true or op_ip == .bool_false or ip.indexToKey(op_ip) == .err);
+    if (!is_exact_only and !isConcreteComparableIntOrEnum(ip, op_ip)) return null;
+
+    const op_val = Value.fromInterned(op_ip);
+    var it = sw.iterateCases();
+    while (it.next()) |case| {
+        for (case.items) |item_ref| {
+            const item_ip = item_ref.toInterned() orelse return null;
+            if (is_exact_only) {
+                if (item_ip == op_ip) return .{ .switch_case = case.idx };
+            } else {
+                if (!isConcreteComparableIntOrEnum(ip, item_ip)) return null;
+                if (op_val.order(Value.fromInterned(item_ip), zcu) == .eq) {
+                    return .{ .switch_case = case.idx };
+                }
+            }
+        }
+        for (case.ranges) |range| {
+            if (is_exact_only) return null;
+            const lo_ip = range[0].toInterned() orelse return null;
+            const hi_ip = range[1].toInterned() orelse return null;
+            if (!isConcreteComparableIntOrEnum(ip, lo_ip) or !isConcreteComparableIntOrEnum(ip, hi_ip)) return null;
+            const lo_val = Value.fromInterned(lo_ip);
+            const hi_val = Value.fromInterned(hi_ip);
+            if (op_val.order(lo_val, zcu) != .lt and op_val.order(hi_val, zcu) != .gt) {
+                return .{ .switch_case = case.idx };
+            }
+        }
+    }
+    if (it.elseBody().len > 0) return .switch_else;
+    return null;
+}
+
+pub fn getConstU64(zcu: *const Zcu, ref: Air.Inst.Ref) ?u64 {
+    const ip = &zcu.intern_pool;
+    const ip_idx = ref.toInterned() orelse return null;
+    return switch (ip.indexToKey(ip_idx)) {
+        .int => |int| switch (int.storage) {
+            .u64 => |v| v,
+            .i64 => |v| if (v >= 0) @as(u64, @intCast(v)) else null,
+            else => null,
+        },
+        else => null,
+    };
+}
+
+pub fn isConstInt(opt: *const DataflowCtx, ref: Air.Inst.Ref, expected: u64) bool {
+    const v = getConstU64(opt.pt.zcu, ref) orelse return false;
+    return v == expected;
+}
+
+pub fn isZeroInt(opt: *const DataflowCtx, ref: Air.Inst.Ref) bool {
+    return isConstInt(opt, ref, 0);
+}
+
+pub fn isOneInt(opt: *const DataflowCtx, ref: Air.Inst.Ref) bool {
+    return isConstInt(opt, ref, 1);
+}
+
+pub fn foldIntBitOp(pt: Zcu.PerThread, gpa: Allocator, tag: Air.Inst.Tag, val: Value, ty: Type) Allocator.Error!Value {
+    const zcu = pt.zcu;
+    const info = ty.intInfo(zcu);
+    var val_space: Value.BigIntSpace = undefined;
+    const val_bigint = val.toBigInt(&val_space, zcu);
+    const limbs = try gpa.alloc(
+        std.math.big.Limb,
+        std.math.big.int.calcTwosCompLimbCount(info.bits),
+    );
+    defer gpa.free(limbs);
+    var result_bigint: std.math.big.int.Mutable = .{ .limbs = limbs, .positive = undefined, .len = undefined };
+    switch (tag) {
+        .bit_reverse => result_bigint.bitReverse(val_bigint, info.signedness, info.bits),
+        .byte_swap => result_bigint.byteSwap(val_bigint, info.signedness, @divExact(info.bits, 8)),
+        else => unreachable,
+    }
+    return pt.intValue_big(ty, result_bigint.toConst());
+}
+
+pub fn tryFoldAlgebraic(opt: *const DataflowCtx, inst: Air.Inst.Index) Allocator.Error!?Air.Inst.Ref {
+    const zcu = opt.pt.zcu;
+    const ip = &zcu.intern_pool;
+    const tag = opt.air.instructions.items(.tag)[@backingInt(inst)];
+    const data = opt.air.instructions.items(.data)[@backingInt(inst)];
+
+    switch (tag) {
+        .splat => {
+            // Sema always folds `@splat` of a comptime-known scalar into a constant aggregate,
+            // so x86_64 codegen does not expect a constant immediate operand on `.splat`.
+            // When inlining + block flattening exposes a constant operand, fold `.splat` to
+            // a constant aggregate as well.
+            const ty_op = data.ty_op;
+            if (ty_op.operand.toInterned()) |scalar_ip| {
+                const dest_ty = ty_op.ty;
+                const scalar_val = Value.fromInterned(scalar_ip);
+                switch (dest_ty.zigTypeTag(zcu)) {
+                    .vector => {
+                        return Air.Inst.Ref.fromValue(try opt.pt.aggregateSplatValue(dest_ty, scalar_val));
+                    },
+                    .array => {
+                        const len = dest_ty.arrayLen(zcu);
+                        if (len == 0) {
+                            return Air.Inst.Ref.fromValue(try opt.pt.aggregateValue(dest_ty, &.{}));
+                        }
+                        if (dest_ty.sentinel(zcu)) |sentinel| {
+                            if (sentinel.toIntern() != scalar_ip) {
+                                const elems = try opt.gpa.alloc(InternPool.Index, @intCast(len + 1));
+                                defer opt.gpa.free(elems);
+                                @memset(elems[0..@intCast(len)], scalar_ip);
+                                elems[@intCast(len)] = sentinel.toIntern();
+                                return Air.Inst.Ref.fromValue(try opt.pt.aggregateValue(dest_ty, elems));
+                            }
+                        }
+                        return Air.Inst.Ref.fromValue(try opt.pt.aggregateSplatValue(dest_ty, scalar_val));
+                    },
+                    else => {},
+                }
+            }
+        },
+        .clz, .ctz, .popcount => {
+            const ty_op = data.ty_op;
+            if (ty_op.operand.toInterned()) |op_ip| {
+                const op_val = Value.fromInterned(op_ip);
+                const op_ty = opt.air.typeOf(ty_op.operand, ip);
+                const res_ty = ty_op.ty;
+                if (op_val.isUndef(zcu)) return try opt.pt.undefRef(res_ty);
+                switch (op_ty.zigTypeTag(zcu)) {
+                    .int => {
+                        const count: u64 = switch (tag) {
+                            .clz => op_val.clz(op_ty, zcu),
+                            .ctz => op_val.ctz(op_ty, zcu),
+                            .popcount => op_val.popCount(op_ty, zcu),
+                            else => unreachable,
+                        };
+                        return try opt.pt.intRef(res_ty, count);
+                    },
+                    .vector => {
+                        const vec_len = op_ty.vectorLen(zcu);
+                        const scalar_ty = op_ty.scalarType(zcu);
+                        const res_scalar_ty = res_ty.scalarType(zcu);
+                        const elems = try opt.gpa.alloc(InternPool.Index, vec_len);
+                        defer opt.gpa.free(elems);
+                        for (elems, 0..) |*elem, i| {
+                            const elem_val = try op_val.elemValue(opt.pt, i);
+                            if (elem_val.isUndef(zcu)) {
+                                elem.* = (try opt.pt.undefValue(res_scalar_ty)).toIntern();
+                            } else {
+                                const count: u64 = switch (tag) {
+                                    .clz => elem_val.clz(scalar_ty, zcu),
+                                    .ctz => elem_val.ctz(scalar_ty, zcu),
+                                    .popcount => elem_val.popCount(scalar_ty, zcu),
+                                    else => unreachable,
+                                };
+                                elem.* = (try opt.pt.intValue(res_scalar_ty, count)).toIntern();
+                            }
+                        }
+                        return Air.Inst.Ref.fromValue(try opt.pt.aggregateValue(res_ty, elems));
+                    },
+                    else => {},
+                }
+            }
+        },
+        .bit_reverse, .byte_swap => {
+            const ty_op = data.ty_op;
+            if (ty_op.operand.toInterned()) |op_ip| {
+                const op_val = Value.fromInterned(op_ip);
+                const res_ty = ty_op.ty;
+                if (op_val.isUndef(zcu)) return try opt.pt.undefRef(res_ty);
+                switch (res_ty.zigTypeTag(zcu)) {
+                    .int => {
+                        return Air.Inst.Ref.fromValue(try foldIntBitOp(opt.pt, opt.gpa, tag, op_val, res_ty));
+                    },
+                    .vector => {
+                        const vec_len = res_ty.vectorLen(zcu);
+                        const elem_ty = res_ty.childType(zcu);
+                        const elems = try opt.gpa.alloc(InternPool.Index, vec_len);
+                        defer opt.gpa.free(elems);
+                        for (elems, 0..) |*elem, i| {
+                            const elem_val = try op_val.elemValue(opt.pt, i);
+                            elem.* = if (elem_val.isUndef(zcu))
+                                elem_val.toIntern()
+                            else
+                                (try foldIntBitOp(opt.pt, opt.gpa, tag, elem_val, elem_ty)).toIntern();
+                        }
+                        return Air.Inst.Ref.fromValue(try opt.pt.aggregateValue(res_ty, elems));
+                    },
+                    else => {},
+                }
+            }
+        },
+        .add, .add_wrap, .add_sat, .bit_or, .xor => {
+            const bin = data.bin_op;
+            const lhs_ty = opt.air.typeOf(bin.lhs, ip);
+            const zig_tag = lhs_ty.zigTypeTag(zcu);
+            if (zig_tag == .int) {
+                if (isZeroInt(opt, bin.rhs)) return bin.lhs;
+                if (isZeroInt(opt, bin.lhs)) return bin.rhs;
+                if (bin.lhs == bin.rhs) {
+                    if (tag == .bit_or) return bin.lhs;
+                }
+                const info = lhs_ty.intInfo(zcu);
+                if (info.signedness == .unsigned and info.bits <= 64) {
+                    if (getConstU64(zcu, bin.lhs)) |a| {
+                        if (getConstU64(zcu, bin.rhs)) |b| {
+                            const mask: u64 = if (info.bits == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(info.bits)) - 1;
+                            switch (tag) {
+                                .bit_or => return try opt.pt.intRef(lhs_ty, (a | b) & mask),
+                                .xor => return try opt.pt.intRef(lhs_ty, (a ^ b) & mask),
+                                .add_wrap => return try opt.pt.intRef(lhs_ty, (a +% b) & mask),
+                                .add => {
+                                    const sum = @addWithOverflow(a, b);
+                                    if (sum[1] == 0 and sum[0] <= mask) return try opt.pt.intRef(lhs_ty, sum[0]);
+                                },
+                                else => {},
+                            }
+                        }
+                    }
+                }
+            } else if (zig_tag == .bool) {
+                if (tag == .bit_or) {
+                    if (bin.lhs == .bool_true or bin.rhs == .bool_true) return .bool_true;
+                    if (bin.lhs == .bool_false) return bin.rhs;
+                    if (bin.rhs == .bool_false) return bin.lhs;
+                    if (bin.lhs == bin.rhs) return bin.lhs;
+                } else if (tag == .xor) {
+                    if (bin.lhs == .bool_false) return bin.rhs;
+                    if (bin.rhs == .bool_false) return bin.lhs;
+                    if (bin.lhs == bin.rhs) return .bool_false;
+                }
+            }
+        },
+        .sub, .sub_wrap, .sub_sat => {
+            const bin = data.bin_op;
+            const lhs_ty = opt.air.typeOf(bin.lhs, ip);
+            if (lhs_ty.zigTypeTag(zcu) == .int) {
+                if (isZeroInt(opt, bin.rhs)) return bin.lhs;
+                const info = lhs_ty.intInfo(zcu);
+                if (info.signedness == .unsigned and info.bits <= 64) {
+                    if (getConstU64(zcu, bin.lhs)) |a| {
+                        if (getConstU64(zcu, bin.rhs)) |b| {
+                            const mask: u64 = if (info.bits == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(info.bits)) - 1;
+                            if (tag == .sub_wrap) {
+                                return try opt.pt.intRef(lhs_ty, (a -% b) & mask);
+                            } else if (tag == .sub and a >= b) {
+                                return try opt.pt.intRef(lhs_ty, a - b);
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        .mul, .mul_wrap, .mul_sat => {
+            const bin = data.bin_op;
+            const lhs_ty = opt.air.typeOf(bin.lhs, ip);
+            if (lhs_ty.zigTypeTag(zcu) == .int) {
+                if (isOneInt(opt, bin.rhs)) return bin.lhs;
+                if (isOneInt(opt, bin.lhs)) return bin.rhs;
+                if (isZeroInt(opt, bin.rhs)) return bin.rhs;
+                if (isZeroInt(opt, bin.lhs)) return bin.lhs;
+
+                // Strength-reduce `mul` / `mul_wrap` by a power of 2 to `shl` in-place.
+                if (tag == .mul or tag == .mul_wrap) {
+                    const bits = lhs_ty.intInfo(zcu).bits;
+                    if (bits == 8 or bits == 16 or bits == 32 or bits == 64) {
+                        const rhs_c = getConstU64(zcu, bin.rhs);
+                        const lhs_c = if (rhs_c == null) getConstU64(zcu, bin.lhs) else null;
+                        const pow2_val = rhs_c orelse lhs_c;
+                        const other_op = if (rhs_c != null) bin.lhs else bin.rhs;
+                        if (pow2_val) |v| {
+                            if (v >= 2 and (v & (v - 1)) == 0) {
+                                const shift_amt: u64 = @ctz(v);
+                                if (shift_amt < bits) {
+                                    const shift_ty = try opt.pt.intType(.unsigned, std.math.log2_int(u16, bits));
+                                    const shift_ref = try opt.pt.intRef(shift_ty, shift_amt);
+                                    opt.air.instructions.items(.tag)[@backingInt(inst)] = .shl;
+                                    opt.air.instructions.items(.data)[@backingInt(inst)] = .{
+                                        .bin_op = .{ .lhs = other_op, .rhs = shift_ref },
+                                    };
+                                    return null;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        .bit_and => {
+            const bin = data.bin_op;
+            const lhs_ty = opt.air.typeOf(bin.lhs, ip);
+            const zig_tag = lhs_ty.zigTypeTag(zcu);
+            if (zig_tag == .int) {
+                if (isZeroInt(opt, bin.rhs)) return bin.rhs;
+                if (isZeroInt(opt, bin.lhs)) return bin.lhs;
+                if (bin.lhs == bin.rhs) return bin.lhs;
+                const info = lhs_ty.intInfo(zcu);
+                if (info.signedness == .unsigned and info.bits <= 64) {
+                    if (getConstU64(zcu, bin.lhs)) |a| {
+                        if (getConstU64(zcu, bin.rhs)) |b| {
+                            return try opt.pt.intRef(lhs_ty, a & b);
+                        }
+                    }
+                }
+            } else if (zig_tag == .bool) {
+                if (bin.lhs == .bool_false or bin.rhs == .bool_false) return .bool_false;
+                if (bin.lhs == .bool_true) return bin.rhs;
+                if (bin.rhs == .bool_true) return bin.lhs;
+                if (bin.lhs == bin.rhs) return bin.lhs;
+            }
+        },
+        .not => {
+            const ty_op = data.ty_op;
+            if (ty_op.ty.toIntern() == .bool_type) {
+                if (ty_op.operand == .bool_true) return .bool_false;
+                if (ty_op.operand == .bool_false) return .bool_true;
+                if (ty_op.operand.toIndexAllowNone()) |op_idx| {
+                    if (opt.air.instructions.items(.tag)[@backingInt(op_idx)] == .not) {
+                        const inner = opt.air.instructions.items(.data)[@backingInt(op_idx)].ty_op;
+                        if (inner.ty.toIntern() == .bool_type) {
+                            return opt.resolve(inner.operand);
+                        }
+                    }
+                }
+            }
+        },
+        .cmp_eq,
+        .cmp_eq_optimized,
+        .cmp_neq,
+        .cmp_neq_optimized,
+        .cmp_lt,
+        .cmp_lt_optimized,
+        .cmp_lte,
+        .cmp_lte_optimized,
+        .cmp_gt,
+        .cmp_gt_optimized,
+        .cmp_gte,
+        .cmp_gte_optimized,
+        => {
+            const bin = data.bin_op;
+            const op_ty = opt.air.typeOf(bin.lhs, ip);
+            const zig_tag = op_ty.zigTypeTag(zcu);
+            const cmp_op: std.math.CompareOperator = switch (tag) {
+                .cmp_eq, .cmp_eq_optimized => .eq,
+                .cmp_neq, .cmp_neq_optimized => .neq,
+                .cmp_lt, .cmp_lt_optimized => .lt,
+                .cmp_lte, .cmp_lte_optimized => .lte,
+                .cmp_gt, .cmp_gt_optimized => .gt,
+                .cmp_gte, .cmp_gte_optimized => .gte,
+                else => unreachable,
+            };
+            if (bin.lhs == bin.rhs) {
+                if (zig_tag == .int or zig_tag == .bool or zig_tag == .@"enum" or zig_tag == .error_set) {
+                    const res = switch (cmp_op) {
+                        .eq, .lte, .gte => true,
+                        .neq, .lt, .gt => false,
+                    };
+                    return if (res) .bool_true else .bool_false;
+                }
+            }
+            if (bin.lhs.toInterned()) |lhs_ip| {
+                if (bin.rhs.toInterned()) |rhs_ip| {
+                    if (zig_tag == .bool) {
+                        if ((lhs_ip == .bool_true or lhs_ip == .bool_false) and
+                            (rhs_ip == .bool_true or rhs_ip == .bool_false))
+                        {
+                            const res = switch (cmp_op) {
+                                .eq => lhs_ip == rhs_ip,
+                                .neq => lhs_ip != rhs_ip,
+                                else => return null,
+                            };
+                            return if (res) .bool_true else .bool_false;
+                        }
+                    } else if (zig_tag == .error_set) {
+                        if (ip.indexToKey(lhs_ip) == .err and ip.indexToKey(rhs_ip) == .err) {
+                            const res = switch (cmp_op) {
+                                .eq => lhs_ip == rhs_ip,
+                                .neq => lhs_ip != rhs_ip,
+                                else => return null,
+                            };
+                            return if (res) .bool_true else .bool_false;
+                        }
+                    } else if (zig_tag == .int or zig_tag == .@"enum") {
+                        if (isConcreteComparableIntOrEnum(ip, lhs_ip) and isConcreteComparableIntOrEnum(ip, rhs_ip)) {
+                            const ord = Value.fromInterned(lhs_ip).order(Value.fromInterned(rhs_ip), zcu);
+                            return if (ord.compare(cmp_op)) .bool_true else .bool_false;
+                        }
+                    }
+                }
+            }
+        },
+        .is_null, .is_non_null => {
+            const operand = data.un_op;
+            const want_null = (tag == .is_null);
+            if (operand.toInterned()) |op_ip| {
+                if (op_ip != .undef and op_ip != .unreachable_value and !ip.isUndef(op_ip)) {
+                    const is_null_val: ?bool = if (op_ip == .null_value)
+                        true
+                    else switch (ip.indexToKey(op_ip)) {
+                        .opt => |o| o.val == .none,
+                        else => null,
+                    };
+                    if (is_null_val) |n| {
+                        const res = if (want_null) n else !n;
+                        return if (res) .bool_true else .bool_false;
+                    }
+                }
+            } else if (operand.toIndexAllowNone()) |op_idx| {
+                if (opt.air.instructions.items(.tag)[@backingInt(op_idx)] == .wrap_optional) {
+                    return if (want_null) .bool_false else .bool_true;
+                }
+            }
+        },
+        .is_err, .is_non_err => {
+            const operand = data.un_op;
+            const want_err = (tag == .is_err);
+            if (operand.toInterned()) |op_ip| {
+                if (op_ip != .undef and op_ip != .unreachable_value and !ip.isUndef(op_ip)) {
+                    switch (ip.indexToKey(op_ip)) {
+                        .error_union => |eu| {
+                            const is_err_val = (eu.val == .err_name);
+                            const res = if (want_err) is_err_val else !is_err_val;
+                            return if (res) .bool_true else .bool_false;
+                        },
+                        else => {},
+                    }
+                }
+            } else if (operand.toIndexAllowNone()) |op_idx| {
+                switch (opt.air.instructions.items(.tag)[@backingInt(op_idx)]) {
+                    .wrap_errunion_payload => return if (want_err) .bool_false else .bool_true,
+                    .wrap_errunion_err => return if (want_err) .bool_true else .bool_false,
+                    else => {},
+                }
+            }
+        },
+        .shl, .shl_exact, .shl_sat, .shr, .shr_exact => {
+            const bin = data.bin_op;
+            const lhs_ty = opt.air.typeOf(bin.lhs, ip);
+            if (lhs_ty.zigTypeTag(zcu) == .int) {
+                if (isZeroInt(opt, bin.rhs)) return bin.lhs;
+                const info = lhs_ty.intInfo(zcu);
+                if (info.signedness == .unsigned and info.bits <= 64) {
+                    if (getConstU64(zcu, bin.lhs)) |a| {
+                        if (getConstU64(zcu, bin.rhs)) |b| {
+                            if (b < info.bits) {
+                                const shift: u6 = @intCast(b);
+                                const mask: u64 = if (info.bits == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(info.bits)) - 1;
+                                switch (tag) {
+                                    .shl, .shl_exact => return try opt.pt.intRef(lhs_ty, (a << shift) & mask),
+                                    .shr, .shr_exact => return try opt.pt.intRef(lhs_ty, a >> shift),
+                                    else => {},
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        .bit_cast => {
+            const ty_op = data.ty_op;
+            if (opt.air.typeOf(ty_op.operand, ip).toIntern() == ty_op.ty.toIntern()) {
+                return ty_op.operand;
+            }
+        },
+        .int_cast => {
+            const ty_op = data.ty_op;
+            const src_ty = opt.air.typeOf(ty_op.operand, ip);
+            if (ty_op.ty.toIntern() == src_ty.toIntern()) {
+                return ty_op.operand;
+            }
+            if (ty_op.ty.zigTypeTag(zcu) == .int and src_ty.zigTypeTag(zcu) == .int) {
+                const dst_info = ty_op.ty.intInfo(zcu);
+                const src_info = src_ty.intInfo(zcu);
+                if (dst_info.signedness == .unsigned and src_info.signedness == .unsigned and
+                    src_info.bits <= 64 and dst_info.bits >= src_info.bits)
+                {
+                    if (getConstU64(zcu, ty_op.operand)) |val| {
+                        return try opt.pt.intRef(ty_op.ty, val);
+                    }
+                }
+            }
+        },
+        .slice_ptr => {
+            const ty_op = data.ty_op;
+            if (ty_op.operand.toIndexAllowNone()) |op_idx| {
+                if (opt.air.instructions.items(.tag)[@backingInt(op_idx)] == .slice) {
+                    const extra = opt.air.extraData(Air.Bin, opt.air.instructions.items(.data)[@backingInt(op_idx)].ty_pl.payload).data;
+                    if (opt.air.typeOf(extra.lhs, ip).toIntern() == ty_op.ty.toIntern()) {
+                        return extra.lhs;
+                    }
+                }
+            }
+        },
+        .slice_len => {
+            const ty_op = data.ty_op;
+            if (ty_op.operand.toIndexAllowNone()) |op_idx| {
+                const op_tag = opt.air.instructions.items(.tag)[@backingInt(op_idx)];
+                if (op_tag == .slice) {
+                    const extra = opt.air.extraData(Air.Bin, opt.air.instructions.items(.data)[@backingInt(op_idx)].ty_pl.payload).data;
+                    if (opt.air.typeOf(extra.rhs, ip).toIntern() == .usize_type) {
+                        return extra.rhs;
+                    }
+                } else if (op_tag == .array_to_slice) {
+                    const arr_ptr_ref = opt.air.instructions.items(.data)[@backingInt(op_idx)].ty_op.operand;
+                    const arr_ptr_ty = opt.air.typeOf(arr_ptr_ref, ip);
+                    if (arr_ptr_ty.zigTypeTag(zcu) == .pointer and arr_ptr_ty.ptrSize(zcu) == .one) {
+                        const arr_ty = arr_ptr_ty.childType(zcu);
+                        if (arr_ty.zigTypeTag(zcu) == .array) {
+                            return try opt.pt.intRef(Type.usize, arr_ty.arrayLen(zcu));
+                        }
+                    }
+                }
+            }
+        },
+        .agg_field_val => {
+            const ty_pl = data.ty_pl;
+            const extra = opt.air.extraData(Air.StructField, ty_pl.payload).data;
+            const field_idx = extra.field_index;
+            const op = extra.struct_operand;
+            if (op.toIndexAllowNone()) |op_idx| {
+                if (opt.air.instructions.items(.tag)[@backingInt(op_idx)] == .aggregate_init) {
+                    const init_ty_pl = opt.air.instructions.items(.data)[@backingInt(op_idx)].ty_pl;
+                    const len: usize = @intCast(init_ty_pl.ty.arrayLenIp(ip));
+                    if (field_idx < len) {
+                        const elems: []const Air.Inst.Ref = @ptrCast(opt.air.extra.items[init_ty_pl.payload..][0..len]);
+                        const elem_ref = opt.resolve(elems[field_idx]);
+                        if (elem_ref != .none and opt.air.typeOf(elem_ref, ip).toIntern() == ty_pl.ty.toIntern()) {
+                            return elem_ref;
+                        }
+                    }
+                }
+            } else if (op.toInterned()) |val_ip| {
+                if (val_ip != .undef and val_ip != .unreachable_value and !ip.isUndef(val_ip)) {
+                    const key = ip.indexToKey(val_ip);
+                    if (key == .aggregate) {
+                        switch (key.aggregate.storage) {
+                            .elems => |elems| {
+                                if (field_idx < elems.len) {
+                                    const elem_ref = Air.internedToRef(elems[field_idx]);
+                                    if (opt.air.typeOf(elem_ref, ip).toIntern() == ty_pl.ty.toIntern()) {
+                                        return elem_ref;
+                                    }
+                                }
+                            },
+                            .repeated_elem => |elem_ip| {
+                                const elem_ref = Air.internedToRef(elem_ip);
+                                if (opt.air.typeOf(elem_ref, ip).toIntern() == ty_pl.ty.toIntern()) {
+                                    return elem_ref;
+                                }
+                            },
+                            .bytes => {},
+                        }
+                    }
+                }
+            }
+        },
+        .array_elem_val => {
+            const bin = data.bin_op;
+            if (getConstU64(zcu, bin.rhs)) |elem_idx| {
+                const res_ty = opt.air.typeOfIndex(inst, ip);
+                if (try tryFoldConstArrayElem(opt, bin.lhs, elem_idx, res_ty)) |folded| {
+                    return folded;
+                }
+            }
+        },
+        .ptr_elem_val => {
+            const bin = data.bin_op;
+            if (getConstU64(zcu, bin.rhs)) |elem_idx| {
+                if (resolveConstPtrAggregate(zcu, opt.air, bin.lhs)) |agg_ip| {
+                    const res_ty = opt.air.typeOfIndex(inst, ip);
+                    if (try tryFoldInternedAggregateElem(opt, agg_ip, elem_idx, res_ty)) |folded| {
+                        return folded;
+                    }
+                }
+            }
+        },
+        .load => {
+            const ty_op = data.ty_op;
+            if (ty_op.operand.toIndexAllowNone()) |op_idx| {
+                if (opt.air.instructions.items(.tag)[@backingInt(op_idx)] == .ptr_elem_ptr) {
+                    const extra = opt.air.extraData(Air.Bin, opt.air.instructions.items(.data)[@backingInt(op_idx)].ty_pl.payload).data;
+                    const lhs = opt.resolve(extra.lhs);
+                    const rhs = opt.resolve(extra.rhs);
+                    if (getConstU64(zcu, rhs)) |elem_idx| {
+                        if (resolveConstPtrAggregate(zcu, opt.air, lhs)) |agg_ip| {
+                            if (try tryFoldInternedAggregateElem(opt, agg_ip, elem_idx, ty_op.ty)) |folded| {
+                                return folded;
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        .ptr_add, .ptr_sub => {
+            const ty_pl = data.ty_pl;
+            const extra = opt.air.extraData(Air.Bin, ty_pl.payload).data;
+            if (isZeroInt(opt, extra.rhs) and
+                opt.air.typeOf(extra.lhs, ip).toIntern() == ty_pl.ty.toIntern())
+            {
+                return extra.lhs;
+            }
+        },
+        else => {},
+    }
+    return null;
+}
+
+pub fn tryFoldInternedAggregateElem(
+    opt: *const DataflowCtx,
+    val_ip: InternPool.Index,
+    elem_idx: u64,
+    res_ty: Type,
+) Allocator.Error!?Air.Inst.Ref {
+    const zcu = opt.pt.zcu;
+    const ip = &zcu.intern_pool;
+    if (val_ip == .undef or val_ip == .unreachable_value or ip.isUndef(val_ip)) return null;
+    const key = ip.indexToKey(val_ip);
+    if (key != .aggregate) return null;
+    const agg_ty = Type.fromInterned(key.aggregate.ty);
+    switch (key.aggregate.storage) {
+        .elems => |elems| {
+            if (elem_idx < elems.len) {
+                const elem_ref = Air.internedToRef(elems[@intCast(elem_idx)]);
+                if (opt.air.typeOf(elem_ref, ip).toIntern() == res_ty.toIntern()) {
+                    return elem_ref;
+                }
+            }
+        },
+        .repeated_elem => |elem_ip| {
+            const max_len: u64 = switch (agg_ty.zigTypeTag(zcu)) {
+                .array => agg_ty.arrayLen(zcu),
+                .vector => agg_ty.vectorLen(zcu),
+                else => return null,
+            };
+            if (elem_idx < max_len) {
+                const elem_ref = Air.internedToRef(elem_ip);
+                if (opt.air.typeOf(elem_ref, ip).toIntern() == res_ty.toIntern()) {
+                    return elem_ref;
+                }
+            }
+        },
+        .bytes => |bytes| {
+            const max_len: u64 = switch (agg_ty.zigTypeTag(zcu)) {
+                .array => agg_ty.arrayLenIncludingSentinel(zcu),
+                .vector => agg_ty.vectorLen(zcu),
+                else => return null,
+            };
+            if (elem_idx < max_len and
+                res_ty.zigTypeTag(zcu) == .int and
+                res_ty.intInfo(zcu).signedness == .unsigned and
+                res_ty.intInfo(zcu).bits == 8)
+            {
+                return try opt.pt.intRef(res_ty, bytes.at(@intCast(elem_idx), ip));
+            }
+        },
+    }
+    return null;
+}
+
+pub fn tryFoldConstArrayElem(
+    opt: *const DataflowCtx,
+    arr_ref: Air.Inst.Ref,
+    elem_idx: u64,
+    res_ty: Type,
+) Allocator.Error!?Air.Inst.Ref {
+    const ip = &opt.pt.zcu.intern_pool;
+    if (arr_ref.toIndexAllowNone()) |op_idx| {
+        if (opt.air.instructions.items(.tag)[@backingInt(op_idx)] == .aggregate_init) {
+            const init_ty_pl = opt.air.instructions.items(.data)[@backingInt(op_idx)].ty_pl;
+            const len: u64 = init_ty_pl.ty.arrayLenIp(ip);
+            if (elem_idx < len) {
+                const elems: []const Air.Inst.Ref = @ptrCast(opt.air.extra.items[init_ty_pl.payload..][0..@intCast(len)]);
+                const elem_ref = opt.resolve(elems[@intCast(elem_idx)]);
+                if (elem_ref != .none and opt.air.typeOf(elem_ref, ip).toIntern() == res_ty.toIntern()) {
+                    return elem_ref;
+                }
+            }
+        }
+    } else if (arr_ref.toInterned()) |val_ip| {
+        return tryFoldInternedAggregateElem(opt, val_ip, elem_idx, res_ty);
+    }
+    return null;
+}
+
+pub fn resolveConstPtrAggregate(zcu: *const Zcu, air: *const Air, ptr_ref: Air.Inst.Ref) ?InternPool.Index {
+    const ip = &zcu.intern_pool;
+    var cur = ptr_ref;
+    var depth: u32 = 0;
+    while (depth < 8) : (depth += 1) {
+        if (cur.toIndexAllowNone()) |idx| {
+            const tag = air.instructions.items(.tag)[@backingInt(idx)];
+            if (tag == .ptr_cast) {
+                const ty_op = air.instructions.items(.data)[@backingInt(idx)].ty_op;
+                if (ty_op.ty.zigTypeTag(zcu) == .pointer and
+                    ty_op.ty.isConstPtr(zcu) and
+                    !ty_op.ty.isVolatilePtr(zcu))
+                {
+                    cur = ty_op.operand;
+                    continue;
+                }
+            }
+            return null;
+        }
+        const ptr_ip = cur.toInterned() orelse return null;
+        const ptr_ty = air.typeOf(cur, ip);
+        if (ptr_ty.zigTypeTag(zcu) != .pointer or !ptr_ty.isConstPtr(zcu) or ptr_ty.isVolatilePtr(zcu)) {
+            return null;
+        }
+        return resolveConstPtrIp(ip, ptr_ip, 0);
+    }
+    return null;
+}
+
+pub fn resolveConstPtrIp(ip: *const InternPool, ptr_ip: InternPool.Index, depth: u32) ?InternPool.Index {
+    if (depth >= 8) return null;
+    if (ptr_ip == .undef or ptr_ip == .unreachable_value or ip.isUndef(ptr_ip)) return null;
+    switch (ip.indexToKey(ptr_ip)) {
+        .ptr => |p| {
+            if (p.byte_offset != 0) return null;
+            switch (p.base_addr) {
+                .uav => |uav| return uav.val,
+                .field => |f| {
+                    const parent_val = resolveConstPtrIp(ip, f.base, depth + 1) orelse return null;
+                    const parent_key = ip.indexToKey(parent_val);
+                    if (parent_key == .aggregate) {
+                        switch (parent_key.aggregate.storage) {
+                            .elems => |elems| {
+                                if (f.index < elems.len) return elems[@intCast(f.index)];
+                            },
+                            .repeated_elem => |elem_ip| return elem_ip,
+                            .bytes => {},
+                        }
+                    }
+                    return null;
+                },
+                else => return null,
+            }
+        },
+        else => return null,
+    }
+}
