@@ -1707,3 +1707,58 @@ test "pure-AIR wave: read-only loop load LICM, const-len slice spec, and lexer s
     };
     try testing.expectEqual(expected_lex, runMiniLexer(7));
 }
+
+// Regression test: read-only loop load LICM must use `abiSize` (not `bitSize`),
+// because `Type.bitSize` panics on non-packed structs, slices, and non-pointer optionals.
+const NonPackedPair = struct { a: u32, b: u32 };
+const LargeNonPacked = struct { a: u64, b: u64, c: u64 };
+const RoStructHolder = struct {
+    pair: NonPackedPair,
+    slice: []const u8,
+    opt: ?u64,
+    large: LargeNonPacked,
+};
+
+noinline fn licmReadOnlyNonPackedLoads(h: *const RoStructHolder, n: usize) u64 {
+    var acc: u64 = 0;
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        const p: NonPackedPair = h.pair;
+        const s: []const u8 = h.slice;
+        const o: ?u64 = h.opt;
+        const l: LargeNonPacked = h.large;
+        acc +%= @as(u64, p.a) +% @as(u64, p.b) +% s.len +% (o orelse 0) +% l.a +% l.c;
+    }
+    return acc;
+}
+
+test "regression: read-only loop load LICM on non-packed structs, slices, and optionals" {
+    const h: RoStructHolder = .{
+        .pair = .{ .a = 7, .b = 11 },
+        .slice = "hello",
+        .opt = 19,
+        .large = .{ .a = 100, .b = 200, .c = 300 },
+    };
+    const per_iter: u64 = 7 + 11 + 5 + 19 + 100 + 300;
+    try testing.expectEqual(per_iter * 6, licmReadOnlyNonPackedLoads(&h, 6));
+    try testing.expectEqual(@as(u64, 0), licmReadOnlyNonPackedLoads(&h, 0));
+}
+
+fn alwaysOkVoid(flag: bool) error{Boom}!void {
+    if (flag) return error.Boom;
+}
+
+fn alwaysOkVal(x: u64, flag: bool) error{Boom}!u64 {
+    if (flag) return error.Boom;
+    return x +% 1;
+}
+
+noinline fn tryInlinedConstOk(x: u64) error{Boom}!u64 {
+    try alwaysOkVoid(false);
+    const v = try alwaysOkVal(x, false);
+    return v *% 2;
+}
+
+test "regression: try on inlined constant-ok error union folds cleanly" {
+    try testing.expectEqual(@as(u64, 84), try tryInlinedConstOk(41));
+}

@@ -964,7 +964,7 @@ fn forwardBody(
     const tags = opt.air.instructions.items(.tag);
     const datas = opt.air.instructions.items(.data);
 
-    for (body) |inst| {
+    for (body, 0..) |inst, bi| {
         const tag = tags[@backingInt(inst)];
 
         // First, rewrite all operands of `inst` through `repl`.
@@ -1431,6 +1431,39 @@ fn forwardBody(
                 }
             },
             .@"try", .try_cold => {
+                const operand = datas[@backingInt(inst)].pl_op.operand;
+                const try_else = opt.air.unwrapTry(inst).else_body;
+                // Fold `try` / `try_cold` when operand is a known non-error payload
+                // (interned `.error_union` with `.payload`, or `wrap_errunion_payload`).
+                // Also avoids passing an interned immediate error-union to x86_64 `isErr`.
+                const known_ok_payload: ?Air.Inst.Ref = blk: {
+                    if (operand.toInterned()) |op_ip| {
+                        if (op_ip != .undef and op_ip != .unreachable_value and !ip.isUndef(op_ip)) {
+                            switch (ip.indexToKey(op_ip)) {
+                                .error_union => |eu| switch (eu.val) {
+                                    .payload => |payload_ip| break :blk Air.internedToRef(payload_ip),
+                                    .err_name => {},
+                                },
+                                else => {},
+                            }
+                        }
+                    } else if (operand.toIndexAllowNone()) |op_idx| {
+                        if (tags[@backingInt(op_idx)] == .wrap_errunion_payload) {
+                            break :blk datas[@backingInt(op_idx)].ty_op.operand;
+                        }
+                    }
+                    break :blk null;
+                };
+                if (known_ok_payload) |payload_ref| {
+                    if (opt.air.typeOf(payload_ref, ip).toIntern() == opt.air.typeOfIndex(inst, ip).toIntern() and
+                        try opt.canSafelyDropDeadBranches(body[bi + 1 ..], &.{try_else}))
+                    {
+                        opt.repl[@backingInt(inst)] = payload_ref;
+                        opt.markDead(inst);
+                        opt.any_structural_change = true;
+                        continue;
+                    }
+                }
                 last_store.clearRetainingCapacity();
                 field_last_store.clearRetainingCapacity();
                 var else_known = try known.clone(opt.gpa);
@@ -1441,7 +1474,7 @@ fn forwardBody(
                 defer else_fknown.deinit(opt.gpa);
                 var else_flast: FieldLastStoreMap = .empty;
                 defer else_flast.deinit(opt.gpa);
-                try opt.forwardBody(opt.air.unwrapTry(inst).else_body, &else_known, &else_last, &else_fknown, &else_flast);
+                try opt.forwardBody(try_else, &else_known, &else_last, &else_fknown, &else_flast);
                 // Fallthrough after `try` keeps `known` / `field_known` intact (else_body never breaks out).
             },
             .try_ptr, .try_ptr_cold => {
@@ -2559,7 +2592,7 @@ fn canHoistReadOnlyLoad(
     const ip = &zcu.intern_pool;
     const ty_op = opt.air.instructions.items(.data)[@backingInt(load_inst)].ty_op;
     if (!ty_op.ty.hasRuntimeBits(zcu)) return null;
-    if (ty_op.ty.bitSize(zcu) > 128) return null;
+    if (ty_op.ty.abiSize(zcu) > 16) return null;
 
     const ptr_ty = opt.air.typeOf(ty_op.operand, ip);
     if (ptr_ty.zigTypeTag(zcu) != .pointer or ptr_ty.isVolatilePtr(zcu)) return null;
@@ -2581,7 +2614,7 @@ fn canHoistReadOnlyLoad(
     const op_ref = ty_op.operand;
     var tracked = false;
     if (op_ref.toIndexAllowNone()) |op_idx| {
-        const direct_alloc: ?Air.Inst.Index = if (opt.promotable.isSet(@backingInt(op_idx)))
+        const direct_alloc: ?Air.Inst.Index = if (@backingInt(op_idx) < opt.promotable.bit_length and opt.promotable.isSet(@backingInt(op_idx)))
             op_idx
         else if (opt.const_alias_of.get(op_idx)) |a|
             (if (opt.promotable.isSet(@backingInt(a))) a else null)

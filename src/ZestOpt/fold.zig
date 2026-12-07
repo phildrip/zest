@@ -487,6 +487,37 @@ pub fn tryFoldAlgebraic(opt: *const DataflowCtx, inst: Air.Inst.Index) Allocator
                 }
             }
         },
+        .unwrap_errunion_payload => {
+            const ty_op = data.ty_op;
+            if (ty_op.operand.toInterned()) |op_ip| {
+                if (op_ip != .undef and op_ip != .unreachable_value and !ip.isUndef(op_ip)) {
+                    switch (ip.indexToKey(op_ip)) {
+                        .error_union => |eu| switch (eu.val) {
+                            .payload => |payload_ip| {
+                                const res = Air.internedToRef(payload_ip);
+                                if (opt.air.typeOf(res, ip).toIntern() == ty_op.ty.toIntern()) return res;
+                            },
+                            .err_name => {},
+                        },
+                        else => {},
+                    }
+                }
+            } else if (ty_op.operand.toIndexAllowNone()) |op_idx| {
+                if (opt.air.instructions.items(.tag)[@backingInt(op_idx)] == .wrap_errunion_payload) {
+                    const res = opt.air.instructions.items(.data)[@backingInt(op_idx)].ty_op.operand;
+                    if (opt.air.typeOf(res, ip).toIntern() == ty_op.ty.toIntern()) return res;
+                }
+            }
+        },
+        .unwrap_errunion_err => {
+            const ty_op = data.ty_op;
+            if (ty_op.operand.toIndexAllowNone()) |op_idx| {
+                if (opt.air.instructions.items(.tag)[@backingInt(op_idx)] == .wrap_errunion_err) {
+                    const res = opt.air.instructions.items(.data)[@backingInt(op_idx)].ty_op.operand;
+                    if (opt.air.typeOf(res, ip).toIntern() == ty_op.ty.toIntern()) return res;
+                }
+            }
+        },
         .shl, .shl_exact, .shl_sat, .shr, .shr_exact => {
             const bin = data.bin_op;
             const lhs_ty = opt.air.typeOf(bin.lhs, ip);
