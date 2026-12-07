@@ -148,6 +148,8 @@ reg_allocs: std.AutoHashMapUnmanaged(Air.Inst.Index, Register) = .empty,
 /// Hot scalar SSA instructions pinned to callee-saved GPRs for their lifetime.
 pinned_ssa: std.AutoHashMapUnmanaged(Air.Inst.Index, Register) = .empty,
 pinned_ssa_pair: std.AutoHashMapUnmanaged(Air.Inst.Index, [2]Register) = .empty,
+/// Callee-saved GPR pinned to hold the indirect return pointer (`ret_mcv.long`).
+pinned_ret_ptr: ?Register = null,
 /// Maximum number of callee-saved GPRs to pin in this function (reduced on OutOfRegisters retry).
 max_pinned_regs: usize = 5,
 
@@ -1135,7 +1137,7 @@ fn generateWithPinBudget(
 
     function.gen(&file.zir.?, func_zir.inst, &func, call_info.air_arg_count) catch |err| switch (err) {
         error.OutOfRegisters => {
-            if (max_pinned_regs > 0 and (function.reg_allocs.count() > 0 or function.pinned_ssa.count() > 0 or function.pinned_ssa_pair.count() > 0)) {
+            if (max_pinned_regs > 0 and (function.reg_allocs.count() > 0 or function.pinned_ssa.count() > 0 or function.pinned_ssa_pair.count() > 0 or function.pinned_ret_ptr != null)) {
                 return error.OutOfRegisters;
             }
             return function.fail("ran out of registers (Zig compiler bug)", .{});
@@ -2152,22 +2154,34 @@ fn gen(
         const backpatch_stack_alloc = try self.asmPlaceholder();
         const backpatch_stack_alloc_extra = try self.asmPlaceholder();
 
+        try self.analyzePinnedRegs();
+
         switch (self.ret_mcv.long) {
             .none, .unreach => {},
             .indirect => {
-                // The address where to store the return value for the caller is in a
-                // register which the callee is free to clobber. Therefore, we purposely
-                // spill it to stack immediately.
-                const frame_index = try self.allocFrameIndex(.initSpill(.usize, zcu));
-                try self.genSetMem(
-                    .{ .frame = frame_index },
-                    0,
-                    .usize,
-                    self.ret_mcv.long.address().offset(-self.ret_mcv.short.indirect.off),
-                    .{},
-                );
-                self.ret_mcv.long = .{ .load_frame = .{ .index = frame_index } };
-                tracking_log.debug("spill {f} to {f}", .{ self.ret_mcv.long, frame_index });
+                if (self.pinned_ret_ptr) |pinned_reg| {
+                    try self.genSetReg(
+                        pinned_reg,
+                        .usize,
+                        self.ret_mcv.long.address().offset(-self.ret_mcv.short.indirect.off),
+                        .{},
+                    );
+                    self.ret_mcv.long = .{ .register = pinned_reg };
+                } else {
+                    // The address where to store the return value for the caller is in a
+                    // register which the callee is free to clobber. Therefore, we purposely
+                    // spill it to stack immediately.
+                    const frame_index = try self.allocFrameIndex(.initSpill(.usize, zcu));
+                    try self.genSetMem(
+                        .{ .frame = frame_index },
+                        0,
+                        .usize,
+                        self.ret_mcv.long.address().offset(-self.ret_mcv.short.indirect.off),
+                        .{},
+                    );
+                    self.ret_mcv.long = .{ .load_frame = .{ .index = frame_index } };
+                    tracking_log.debug("spill {f} to {f}", .{ self.ret_mcv.long, frame_index });
+                }
             },
             else => unreachable,
         }
@@ -2370,7 +2384,6 @@ fn genMainBody(
     const ip = &zcu.intern_pool;
 
     const main_body = cg.air.getMainBody();
-    try cg.analyzePinnedRegs();
     const air_args_body = main_body[0..air_arg_count];
     try cg.genBody(air_args_body);
 
@@ -2442,6 +2455,10 @@ fn isEligibleScalarType(cg: *CodeGen, ty: Type) bool {
             ty.ptrInfo(zcu).flags.vector_index == .none and
             !ty.isVolatilePtr(zcu),
         .optional => abi_size == 8 and ty.optionalReprIsPayload(zcu),
+        .@"struct" => ty.containerLayout(zcu) == .@"packed" and switch (ty.bitSize(zcu)) {
+            8, 16, 32, 64 => true,
+            else => false,
+        },
         else => false,
     };
 }
@@ -3170,7 +3187,7 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
             .end = e,
         });
     }
-    if (cands.items.len == 0) return;
+    if (cands.items.len == 0 and cg.ret_mcv.long != .indirect) return;
 
     // Sort candidates descending by weighted score.
     std.mem.sort(Candidate, cands.items, {}, struct {
@@ -3247,6 +3264,19 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
                 } else {
                     try cg.pinned_ssa.putNoClobber(gpa, cand.inst, reg);
                 }
+                break;
+            }
+        }
+    }
+
+    // Pin indirect `ret_ptr` in an unused callee-saved GPR when available.
+    if (cg.ret_mcv.long == .indirect and !ctx.has_assembly) {
+        for (0..avail_len) |k| {
+            if (!reg_used[k]) {
+                const reg = avail_regs[k];
+                reg_used[k] = true;
+                cg.register_manager.pinReg(reg);
+                cg.pinned_ret_ptr = reg;
                 break;
             }
         }
@@ -3421,6 +3451,102 @@ fn tryFusePtrOffsetLoadStore(cg: *CodeGen, body: []const Air.Inst.Index, body_i:
     return false;
 }
 
+/// Fuses `wrap_errunion_payload` / `wrap_errunion_err` immediately followed by
+/// `ret` / `ret_safe` when returning via hidden pointer (`.indirect`), writing
+/// payload and error tag directly into `ret_ptr` without a stack temporary or STLF copy.
+fn tryFuseWrapErrUnionRet(cg: *CodeGen, body: []const Air.Inst.Index, body_i: *usize) InnerError!bool {
+    const zcu = cg.pt.zcu;
+    const air_tags = cg.air.instructions.items(.tag);
+    const air_datas = cg.air.instructions.items(.data);
+
+    const inst = body[body_i.*];
+    const inst_tag = air_tags[@backingInt(inst)];
+    if (inst_tag != .wrap_errunion_payload and inst_tag != .wrap_errunion_err) return false;
+
+    const reg_off = switch (cg.ret_mcv.short) {
+        .indirect => |ro| ro,
+        else => return false,
+    };
+
+    var next_i = body_i.* + 1;
+    while (next_i < body.len and air_tags[@backingInt(body[next_i])] == .dbg_empty_stmt) : (next_i += 1) {}
+    if (next_i >= body.len) return false;
+
+    const ret_inst = body[next_i];
+    const ret_tag = air_tags[@backingInt(ret_inst)];
+    if (ret_tag != .ret and ret_tag != .ret_safe) return false;
+    if (air_datas[@backingInt(ret_inst)].un_op != inst.toRef()) return false;
+    if (!cg.liveness.operandDies(ret_inst, 0)) return false;
+
+    const ty_op = air_datas[@backingInt(inst)].ty_op;
+    const eu_ty = ty_op.ty;
+    const safety = (ret_tag == .ret_safe);
+
+    try cg.register_manager.getReg(reg_off.reg, null);
+    const lock = cg.register_manager.lockRegAssumeUnused(reg_off.reg);
+    defer cg.register_manager.unlockReg(lock);
+
+    try cg.genSetReg(reg_off.reg, .usize, cg.ret_mcv.long, .{});
+
+    if (inst_tag == .wrap_errunion_payload) {
+        const eu_err_ty = eu_ty.errorUnionSet(zcu);
+        const eu_pl_ty = cg.typeOf(ty_op.operand);
+        const eu_err_off: i32 = reg_off.off + @as(i32, @intCast(codegen.errUnionErrorOffset(eu_pl_ty, zcu)));
+        const eu_pl_off: i32 = reg_off.off + @as(i32, @intCast(codegen.errUnionPayloadOffset(eu_pl_ty, zcu)));
+        if (eu_pl_ty.hasRuntimeBits(zcu)) {
+            try cg.genSetMem(
+                .{ .reg = reg_off.reg },
+                eu_pl_off,
+                eu_pl_ty,
+                .{ .air_ref = ty_op.operand },
+                .{ .safety = safety },
+            );
+        }
+        try cg.genSetMem(
+            .{ .reg = reg_off.reg },
+            eu_err_off,
+            eu_err_ty,
+            .{ .immediate = 0 },
+            .{},
+        );
+    } else {
+        const eu_pl_ty = eu_ty.errorUnionPayload(zcu);
+        const eu_err_ty = cg.typeOf(ty_op.operand);
+        const eu_err_off: i32 = reg_off.off + @as(i32, @intCast(codegen.errUnionErrorOffset(eu_pl_ty, zcu)));
+        try cg.genSetMem(
+            .{ .reg = reg_off.reg },
+            eu_err_off,
+            eu_err_ty,
+            .{ .air_ref = ty_op.operand },
+            .{ .safety = safety },
+        );
+    }
+
+    cg.ret_mcv.liveOut(cg, ret_inst);
+
+    if (cg.err_ret_trace_reg != .none) {
+        if (cg.inst_tracking.getPtr(err_ret_trace_index)) |err_ret_trace| {
+            if (switch (err_ret_trace.short) {
+                .register => |reg| cg.err_ret_trace_reg != reg,
+                else => true,
+            }) try cg.genSetReg(cg.err_ret_trace_reg, .usize, err_ret_trace.short, .{});
+            err_ret_trace.liveOut(cg, err_ret_trace_index);
+        }
+    }
+
+    if (cg.liveness.operandDies(inst, 0)) {
+        if (ty_op.operand.toIndexAllowNone()) |op_inst| {
+            try cg.processDeath(op_inst, .{});
+        }
+    }
+    try cg.finishAir(ret_inst, .unreach, .{ .none, .none, .none });
+
+    const jmp_reloc = try cg.asmJmpReloc(undefined);
+    try cg.epilogue_relocs.append(cg.gpa, jmp_reloc);
+    body_i.* = next_i;
+    return true;
+}
+
 fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
     @setEvalBranchQuota(31_000);
     const pt = cg.pt;
@@ -3438,7 +3564,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
 
         cg.reused_operands = .empty;
         try cg.inst_tracking.ensureUnusedCapacity(cg.gpa, 1);
-        if (try cg.tryFusePtrOffsetLoadStore(body, &body_i)) {} else switch (air_tags[@backingInt(inst)]) {
+        if (try cg.tryFusePtrOffsetLoadStore(body, &body_i) or try cg.tryFuseWrapErrUnionRet(body, &body_i)) {} else switch (air_tags[@backingInt(inst)]) {
             .select => try cg.airSelect(inst),
             .shuffle_one, .shuffle_two => @panic("x86_64 TODO: shuffle_one/shuffle_two"),
 
@@ -61969,6 +62095,12 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } }),
                     .load_frame => slot: {
                         var slot = try cg.tempInit(ty, cg.ret_mcv.long);
+                        try slot.toOffset(cg.ret_mcv.short.indirect.off, cg);
+                        break :slot slot;
+                    },
+                    .register => |pinned_reg| slot: {
+                        var slot = try cg.tempAllocReg(ty, abi.RegisterClass.gp);
+                        try cg.genSetReg(slot.tracking(cg).short.register, .usize, .{ .register = pinned_reg }, .{});
                         try slot.toOffset(cg.ret_mcv.short.indirect.off, cg);
                         break :slot slot;
                     },

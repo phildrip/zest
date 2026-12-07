@@ -368,6 +368,403 @@ fn emitRhsBranch(
     try out_body.append(ctx.gpa, cb);
 }
 
+const BoundKind = enum {
+    lower,
+    upper,
+};
+
+const IntBound = struct {
+    x: Air.Inst.Ref,
+    ty: Type,
+    bits: u16,
+    signed: bool,
+    kind: BoundKind,
+    /// Two's-complement bit pattern masked to `bits` (or raw unsigned value).
+    u_val: u64,
+    /// Signed value when `signed == true`.
+    s_val: i64,
+};
+
+const RangeCheck = struct {
+    x: Air.Inst.Ref,
+    ty: Type,
+    bits: u16,
+    signed: bool,
+    u_lo: u64,
+    span: u64,
+};
+
+const ConstSetMatch = struct {
+    x: Air.Inst.Ref,
+    ty: Type,
+    bits: u16,
+    mask: u64,
+    max_c: u64,
+    new_outer_prefix: []const Air.Inst.Index,
+};
+
+fn bitMask(bits: u16) u64 {
+    return if (bits == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(bits)) - 1;
+}
+
+fn getConstU64(zcu: *const Zcu, ref: Air.Inst.Ref) ?u64 {
+    const ip = &zcu.intern_pool;
+    const ip_idx = ref.toInterned() orelse return null;
+    return switch (ip.indexToKey(ip_idx)) {
+        .int => |int| switch (int.storage) {
+            .u64 => |v| v,
+            .i64 => |v| if (v >= 0) @as(u64, @intCast(v)) else null,
+            else => null,
+        },
+        else => null,
+    };
+}
+
+fn getConstI64(zcu: *const Zcu, ref: Air.Inst.Ref) ?i64 {
+    const ip = &zcu.intern_pool;
+    const ip_idx = ref.toInterned() orelse return null;
+    return switch (ip.indexToKey(ip_idx)) {
+        .int => |int| switch (int.storage) {
+            .i64 => |v| v,
+            .u64 => |v| if (v <= @as(u64, std.math.maxInt(i64))) @as(i64, @intCast(v)) else null,
+            else => null,
+        },
+        else => null,
+    };
+}
+
+fn matchIntBound(ctx: *ShortCircuitCtx, cmp_idx: Air.Inst.Index) ?IntBound {
+    ctx.air.instructions = ctx.air_instructions.slice();
+    const zcu = ctx.pt.zcu;
+    const ip = &zcu.intern_pool;
+    const raw = @backingInt(cmp_idx);
+    const tag = ctx.air.instructions.items(.tag)[raw];
+    const op: enum { lt, lte, gt, gte } = switch (tag) {
+        .cmp_lt, .cmp_lt_optimized => .lt,
+        .cmp_lte, .cmp_lte_optimized => .lte,
+        .cmp_gt, .cmp_gt_optimized => .gt,
+        .cmp_gte, .cmp_gte_optimized => .gte,
+        else => return null,
+    };
+    const bin = ctx.air.instructions.items(.data)[raw].bin_op;
+    const ty = ctx.air.typeOf(bin.lhs, ip);
+    if (ty.zigTypeTag(zcu) != .int) return null;
+    const info = ty.intInfo(zcu);
+    const bits = info.bits;
+    if (bits != 8 and bits != 16 and bits != 32 and bits != 64) return null;
+    const signed = info.signedness == .signed;
+
+    // Normalize so `x` is runtime SSA and `c_ref` is constant; flip `op` if constant is on LHS.
+    var x: Air.Inst.Ref = undefined;
+    var c_ref: Air.Inst.Ref = undefined;
+    var norm_op = op;
+    if (bin.lhs.toIndexAllowNone() != null and bin.rhs.toInterned() != null) {
+        x = bin.lhs;
+        c_ref = bin.rhs;
+    } else if (bin.rhs.toIndexAllowNone() != null and bin.lhs.toInterned() != null) {
+        x = bin.rhs;
+        c_ref = bin.lhs;
+        norm_op = switch (op) {
+            .lt => .gt,
+            .lte => .gte,
+            .gt => .lt,
+            .gte => .lte,
+        };
+    } else {
+        return null;
+    }
+
+    const mask = bitMask(bits);
+    if (!signed) {
+        const c = getConstU64(zcu, c_ref) orelse return null;
+        if (c > mask) return null;
+        return switch (norm_op) {
+            .gte => .{ .x = x, .ty = ty, .bits = bits, .signed = false, .kind = .lower, .u_val = c, .s_val = 0 },
+            .lte => .{ .x = x, .ty = ty, .bits = bits, .signed = false, .kind = .upper, .u_val = c, .s_val = 0 },
+            .gt => if (c < mask)
+                .{ .x = x, .ty = ty, .bits = bits, .signed = false, .kind = .lower, .u_val = c + 1, .s_val = 0 }
+            else
+                null,
+            .lt => if (c > 0)
+                .{ .x = x, .ty = ty, .bits = bits, .signed = false, .kind = .upper, .u_val = c - 1, .s_val = 0 }
+            else
+                null,
+        };
+    } else {
+        const c = getConstI64(zcu, c_ref) orelse return null;
+        const min_s: i64 = if (bits == 64) std.math.minInt(i64) else -(@as(i64, 1) << @intCast(bits - 1));
+        const max_s: i64 = if (bits == 64) std.math.maxInt(i64) else (@as(i64, 1) << @intCast(bits - 1)) - 1;
+        if (c < min_s or c > max_s) return null;
+        return switch (norm_op) {
+            .gte => .{ .x = x, .ty = ty, .bits = bits, .signed = true, .kind = .lower, .u_val = @as(u64, @bitCast(c)) & mask, .s_val = c },
+            .lte => .{ .x = x, .ty = ty, .bits = bits, .signed = true, .kind = .upper, .u_val = @as(u64, @bitCast(c)) & mask, .s_val = c },
+            .gt => if (c < max_s)
+                .{ .x = x, .ty = ty, .bits = bits, .signed = true, .kind = .lower, .u_val = @as(u64, @bitCast(c + 1)) & mask, .s_val = c + 1 }
+            else
+                null,
+            .lt => if (c > min_s)
+                .{ .x = x, .ty = ty, .bits = bits, .signed = true, .kind = .upper, .u_val = @as(u64, @bitCast(c - 1)) & mask, .s_val = c - 1 }
+            else
+                null,
+        };
+    }
+}
+
+fn tryMatchRangeFromMatch(ctx: *ShortCircuitCtx, m: ShortCircuitMatch) ?RangeCheck {
+    if (m.kind != .logical_and) return null;
+    ctx.air.instructions = ctx.air_instructions.slice();
+    const tags = ctx.air.instructions.items(.tag);
+
+    // `m.rhs_prefix` must contain ONLY the single comparison instruction `rhs_idx` (plus optional dbg).
+    const rhs_only = onlyTrailingInst(tags, m.rhs_prefix) orelse return null;
+    const rhs_idx = m.rhs_val.toIndexAllowNone() orelse return null;
+    if (rhs_only != rhs_idx) return null;
+
+    const lhs_idx = m.lhs_cond.toIndexAllowNone() orelse return null;
+    const b1 = matchIntBound(ctx, lhs_idx) orelse return null;
+    const b2 = matchIntBound(ctx, rhs_idx) orelse return null;
+    if (b1.x != b2.x or b1.ty.toIntern() != b2.ty.toIntern()) return null;
+    if (b1.kind == b2.kind) return null;
+
+    const lo_b = if (b1.kind == .lower) b1 else b2;
+    const hi_b = if (b1.kind == .upper) b1 else b2;
+    if (lo_b.signed) {
+        if (lo_b.s_val > hi_b.s_val) return null;
+    } else {
+        if (lo_b.u_val > hi_b.u_val) return null;
+    }
+
+    const mask = bitMask(lo_b.bits);
+    const span = (hi_b.u_val -% lo_b.u_val) & mask;
+    if (span >= mask) return null; // full type range (always true) — don't emit constant cond_br
+
+    return .{
+        .x = lo_b.x,
+        .ty = lo_b.ty,
+        .bits = lo_b.bits,
+        .signed = lo_b.signed,
+        .u_lo = lo_b.u_val,
+        .span = span,
+    };
+}
+
+/// Checks that `slice` contains only debug instructions, plus optionally `allowed_inst` once.
+fn prefixOnlyDbgOrInst(tags: []const Air.Inst.Tag, slice: []const Air.Inst.Index, allowed_inst: ?Air.Inst.Index) bool {
+    for (slice) |inst| {
+        if (isDbgOnly(tags[@backingInt(inst)])) continue;
+        if (allowed_inst) |a| {
+            if (inst == a) continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+fn emitRangeCheck(
+    ctx: *ShortCircuitCtx,
+    rc: RangeCheck,
+    true_blk: Air.Inst.Index,
+    false_blk: Air.Inst.Index,
+    out_body: *std.ArrayListUnmanaged(Air.Inst.Index),
+) Allocator.Error!void {
+    const u_ty = if (rc.signed) try ctx.pt.intType(.unsigned, rc.bits) else rc.ty;
+    var ux_ref = rc.x;
+    if (rc.signed) {
+        const bc = try appendInst(ctx, .{
+            .tag = .bit_cast,
+            .data = .{ .ty_op = .{ .ty = u_ty, .operand = rc.x } },
+        });
+        try out_body.append(ctx.gpa, bc);
+        ux_ref = bc.toRef();
+    }
+
+    var val_ref = ux_ref;
+    if (rc.u_lo != 0) {
+        const lo_ref = try ctx.pt.intRef(u_ty, rc.u_lo);
+        const sub = try appendInst(ctx, .{
+            .tag = .sub_wrap,
+            .data = .{ .bin_op = .{ .lhs = ux_ref, .rhs = lo_ref } },
+        });
+        try out_body.append(ctx.gpa, sub);
+        val_ref = sub.toRef();
+    }
+
+    const span_ref = try ctx.pt.intRef(u_ty, rc.span);
+    const cmp = try appendInst(ctx, .{
+        .tag = .cmp_lte,
+        .data = .{ .bin_op = .{ .lhs = val_ref, .rhs = span_ref } },
+    });
+    try out_body.append(ctx.gpa, cmp);
+
+    const br_t = try appendBrVoidInst(ctx, true_blk);
+    const br_f = try appendBrVoidInst(ctx, false_blk);
+    const cb = try appendCondBrInst(ctx, cmp.toRef(), &.{br_t}, &.{br_f});
+    try out_body.append(ctx.gpa, cb);
+}
+
+fn matchEqConstUnsigned(ctx: *ShortCircuitCtx, cmp_idx: Air.Inst.Index) ?struct { x: Air.Inst.Ref, ty: Type, bits: u16, c: u64 } {
+    ctx.air.instructions = ctx.air_instructions.slice();
+    const zcu = ctx.pt.zcu;
+    const ip = &zcu.intern_pool;
+    const raw = @backingInt(cmp_idx);
+    const tag = ctx.air.instructions.items(.tag)[raw];
+    if (tag != .cmp_eq and tag != .cmp_eq_optimized) return null;
+    const bin = ctx.air.instructions.items(.data)[raw].bin_op;
+    const ty = ctx.air.typeOf(bin.lhs, ip);
+    if (ty.zigTypeTag(zcu) != .int) return null;
+    const info = ty.intInfo(zcu);
+    if (info.signedness != .unsigned) return null;
+    if (info.bits != 8 and info.bits != 16 and info.bits != 32 and info.bits != 64) return null;
+
+    if (bin.lhs.toIndexAllowNone() != null) {
+        if (getConstU64(zcu, bin.rhs)) |c| {
+            if (c <= 63) return .{ .x = bin.lhs, .ty = ty, .bits = info.bits, .c = c };
+        }
+    } else if (bin.rhs.toIndexAllowNone() != null) {
+        if (getConstU64(zcu, bin.lhs)) |c| {
+            if (c <= 63) return .{ .x = bin.rhs, .ty = ty, .bits = info.bits, .c = c };
+        }
+    }
+    return null;
+}
+
+/// Matches a left-associated short-circuit `or` chain of 3..8 `x == c_i` comparisons
+/// where all `c_i` are in `[0, 63]` on the same unsigned integer `x`.
+fn tryMatchConstSetOr(
+    ctx: *ShortCircuitCtx,
+    blk_idx: Air.Inst.Index,
+    outer_prefix: []const Air.Inst.Index,
+) ?ConstSetMatch {
+    ctx.air.instructions = ctx.air_instructions.slice();
+    const tags = ctx.air.instructions.items(.tag);
+
+    var cur_blk = blk_idx;
+    var cur_outer = outer_prefix;
+    var x_ref: ?Air.Inst.Ref = null;
+    var x_ty: Type = undefined;
+    var x_bits: u16 = 0;
+    var mask: u64 = 0;
+    var max_c: u64 = 0;
+    var count: u32 = 0;
+
+    while (count < 8) {
+        const m = matchShortCircuitBlock(ctx, cur_blk) orelse return null;
+        if (m.kind != .logical_or) return null;
+
+        // RHS must be just `cmp_eq(x, c)` with `c <= 63`.
+        const rhs_only = onlyTrailingInst(tags, m.rhs_prefix) orelse return null;
+        const rhs_idx = m.rhs_val.toIndexAllowNone() orelse return null;
+        if (rhs_only != rhs_idx) return null;
+        const rhs_eq = matchEqConstUnsigned(ctx, rhs_idx) orelse return null;
+        if (x_ref) |xr| {
+            if (xr != rhs_eq.x or x_ty.toIntern() != rhs_eq.ty.toIntern()) return null;
+        } else {
+            x_ref = rhs_eq.x;
+            x_ty = rhs_eq.ty;
+            x_bits = rhs_eq.bits;
+        }
+        mask |= (@as(u64, 1) << @intCast(rhs_eq.c));
+        if (rhs_eq.c > max_c) max_c = rhs_eq.c;
+        count += 1;
+
+        const lhs_idx = m.lhs_cond.toIndexAllowNone() orelse return null;
+
+        // Check if LHS is another `logical_or` block in `m.prefix` or `cur_outer`.
+        if (findLastNonDbg(tags, m.prefix)) |lhs_pos| {
+            if (m.prefix[lhs_pos] == lhs_idx and matchShortCircuitBlock(ctx, lhs_idx) != null) {
+                if (!prefixOnlyDbgOrInst(tags, m.prefix[0..lhs_pos], null)) return null;
+                cur_blk = lhs_idx;
+                continue;
+            }
+            // Otherwise, LHS must be the base `cmp_eq(x, c0)` as the only non-dbg inst in `m.prefix`.
+            if (onlyTrailingInst(tags, m.prefix) != lhs_idx) return null;
+            const lhs_eq = matchEqConstUnsigned(ctx, lhs_idx) orelse return null;
+            if (lhs_eq.x != x_ref.? or lhs_eq.ty.toIntern() != x_ty.toIntern()) return null;
+            mask |= (@as(u64, 1) << @intCast(lhs_eq.c));
+            if (lhs_eq.c > max_c) max_c = lhs_eq.c;
+            count += 1;
+            break;
+        } else {
+            // `m.prefix` has no non-dbg insts; look in `cur_outer`.
+            if (findLastNonDbg(tags, cur_outer)) |outer_pos| {
+                if (cur_outer[outer_pos] == lhs_idx and matchShortCircuitBlock(ctx, lhs_idx) != null) {
+                    cur_outer = cur_outer[0..outer_pos];
+                    cur_blk = lhs_idx;
+                    continue;
+                }
+            }
+            // Otherwise, `lhs_idx` is the base `cmp_eq(x, c0)` (defined earlier in `cur_outer`).
+            const lhs_eq = matchEqConstUnsigned(ctx, lhs_idx) orelse return null;
+            if (lhs_eq.x != x_ref.? or lhs_eq.ty.toIntern() != x_ty.toIntern()) return null;
+            mask |= (@as(u64, 1) << @intCast(lhs_eq.c));
+            if (lhs_eq.c > max_c) max_c = lhs_eq.c;
+            count += 1;
+            break;
+        }
+    }
+
+    if (count < 3 or count > 8) return null;
+    if (max_c >= bitMask(x_bits)) return null;
+
+    return .{
+        .x = x_ref.?,
+        .ty = x_ty,
+        .bits = x_bits,
+        .mask = mask,
+        .max_c = max_c,
+        .new_outer_prefix = cur_outer,
+    };
+}
+
+fn emitConstSetCheck(
+    ctx: *ShortCircuitCtx,
+    cs: ConstSetMatch,
+    true_blk: Air.Inst.Index,
+    false_blk: Air.Inst.Index,
+    out_body: *std.ArrayListUnmanaged(Air.Inst.Index),
+) Allocator.Error!void {
+    const max_ref = try ctx.pt.intRef(cs.ty, cs.max_c);
+    const in_range = try appendInst(ctx, .{
+        .tag = .cmp_lte,
+        .data = .{ .bin_op = .{ .lhs = cs.x, .rhs = max_ref } },
+    });
+    try out_body.append(ctx.gpa, in_range);
+
+    const u6_ty = try ctx.pt.intType(.unsigned, 6);
+    const u64_ty = Type.u64;
+    const sh = try appendInst(ctx, .{
+        .tag = .trunc,
+        .data = .{ .ty_op = .{ .ty = u6_ty, .operand = cs.x } },
+    });
+    const one_u64 = try ctx.pt.intRef(u64_ty, 1);
+    const bit = try appendInst(ctx, .{
+        .tag = .shl,
+        .data = .{ .bin_op = .{ .lhs = one_u64, .rhs = sh.toRef() } },
+    });
+    const mask_u64 = try ctx.pt.intRef(u64_ty, cs.mask);
+    const masked = try appendInst(ctx, .{
+        .tag = .bit_and,
+        .data = .{ .bin_op = .{ .lhs = bit.toRef(), .rhs = mask_u64 } },
+    });
+    const zero_u64 = try ctx.pt.intRef(u64_ty, 0);
+    const nz = try appendInst(ctx, .{
+        .tag = .cmp_neq,
+        .data = .{ .bin_op = .{ .lhs = masked.toRef(), .rhs = zero_u64 } },
+    });
+    const br_t = try appendBrVoidInst(ctx, true_blk);
+    const br_f1 = try appendBrVoidInst(ctx, false_blk);
+    const inner_cb = try appendCondBrInst(ctx, nz.toRef(), &.{br_t}, &.{br_f1});
+
+    const br_f2 = try appendBrVoidInst(ctx, false_blk);
+    const outer_cb = try appendCondBrInst(
+        ctx,
+        in_range.toRef(),
+        &.{ sh, bit, masked, nz, inner_cb },
+        &.{br_f2},
+    );
+    try out_body.append(ctx.gpa, outer_cb);
+}
+
 fn buildShortCircuitBody(
     ctx: *ShortCircuitCtx,
     blk_idx: Air.Inst.Index,
@@ -383,6 +780,23 @@ fn buildShortCircuitBody(
     defer ctx.gpa.free(prefix_copy);
     const rhs_prefix_copy = try ctx.gpa.dupe(Air.Inst.Index, m.rhs_prefix);
     defer ctx.gpa.free(rhs_prefix_copy);
+
+    // Fold 1: Single range check `x >= lo and x <= hi` -> `(x -% lo) <= (hi - lo)`.
+    if (tryMatchRangeFromMatch(ctx, m)) |rc| {
+        try rewritePrefixInsts(ctx, prefix_copy, out_body);
+        try emitRangeCheck(ctx, rc, true_blk, false_blk, out_body);
+        return;
+    }
+
+    // Fold 3: Small constant-set `or` chain `x == c1 or x == c2 or x == c3 ...` (3..8 consts in 0..63)
+    // -> `x <= max_c and ((@as(u64, 1) << @truncate(x)) & MASK) != 0`.
+    if (m.kind == .logical_or) {
+        if (tryMatchConstSetOr(ctx, blk_idx, outer_prefix.*)) |cs| {
+            outer_prefix.* = cs.new_outer_prefix;
+            try emitConstSetCheck(ctx, cs, true_blk, false_blk, out_body);
+            return;
+        }
+    }
 
     // Check if `lhs_cond` is itself a single-use short-circuit `block(bool)`,
     // either as the last non-debug instruction of `prefix_copy`, OR (when `prefix_copy`
@@ -417,6 +831,62 @@ fn buildShortCircuitBody(
     }
 
     if (nested_lhs_idx) |lhs_idx| {
+        // Fold 2: Dual-range case-mask `(x >= 'a' and x <= 'z') or (x >= 'A' and x <= 'Z')`
+        // -> `((x & ~diff) -% lo_base) <= span` when `diff = lo1 ^ lo2` is a single bit
+        // disjoint from `[lo_base, lo_base + span]`.
+        if (m.kind == .logical_or) {
+            if (findLastNonDbg(tags, rhs_prefix_copy)) |rhs_pos| {
+                if (m.rhs_val.toIndexAllowNone()) |rhs_idx| {
+                    if (rhs_prefix_copy[rhs_pos] == rhs_idx) {
+                        if (matchShortCircuitBlock(ctx, lhs_idx)) |lhs_m| {
+                            if (matchShortCircuitBlock(ctx, rhs_idx)) |rhs_m| {
+                                if (tryMatchRangeFromMatch(ctx, lhs_m)) |rc1| {
+                                    if (tryMatchRangeFromMatch(ctx, rhs_m)) |rc2| {
+                                        const lhs_ok = prefixOnlyDbgOrInst(tags, lhs_m.prefix, lhs_m.lhs_cond.toIndexAllowNone());
+                                        const rhs_ok = prefixOnlyDbgOrInst(tags, rhs_m.prefix, rhs_m.lhs_cond.toIndexAllowNone()) and
+                                            prefixOnlyDbgOrInst(tags, rhs_prefix_copy[0..rhs_pos], rhs_m.lhs_cond.toIndexAllowNone());
+                                        if (lhs_ok and rhs_ok and
+                                            !rc1.signed and !rc2.signed and
+                                            rc1.x == rc2.x and rc1.ty.toIntern() == rc2.ty.toIntern() and
+                                            rc1.span == rc2.span)
+                                        {
+                                            const diff = rc1.u_lo ^ rc2.u_lo;
+                                            const mask = bitMask(rc1.bits);
+                                            const lo_base = rc1.u_lo & ~diff;
+                                            if (diff != 0 and (diff & (diff - 1)) == 0 and
+                                                lo_base <= mask - rc1.span and
+                                                ((lo_base + rc1.span) ^ lo_base) < diff)
+                                            {
+                                                if (!lhs_from_outer) {
+                                                    try rewritePrefixInsts(ctx, prefix_slice, out_body);
+                                                }
+                                                const clear_mask = (~diff) & mask;
+                                                const mask_ref = try ctx.pt.intRef(rc1.ty, clear_mask);
+                                                const masked = try appendInst(ctx, .{
+                                                    .tag = .bit_and,
+                                                    .data = .{ .bin_op = .{ .lhs = rc1.x, .rhs = mask_ref } },
+                                                });
+                                                try out_body.append(ctx.gpa, masked);
+                                                try emitRangeCheck(ctx, .{
+                                                    .x = masked.toRef(),
+                                                    .ty = rc1.ty,
+                                                    .bits = rc1.bits,
+                                                    .signed = false,
+                                                    .u_lo = lo_base,
+                                                    .span = rc1.span,
+                                                }, true_blk, false_blk, out_body);
+                                                return;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // `next_blk` lands right before RHS evaluation:
         // - For `and`: LHS true -> `next_blk`, LHS false -> `false_blk` directly!
         // - For `or`:  LHS true -> `true_blk` directly, LHS false -> `next_blk`!

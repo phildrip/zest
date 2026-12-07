@@ -350,9 +350,37 @@ pub fn tryFoldAlgebraic(opt: *const DataflowCtx, inst: Air.Inst.Index) Allocator
                 if (bin.lhs == bin.rhs) return bin.lhs;
                 const info = lhs_ty.intInfo(zcu);
                 if (info.signedness == .unsigned and info.bits <= 64) {
-                    if (getConstU64(zcu, bin.lhs)) |a| {
-                        if (getConstU64(zcu, bin.rhs)) |b| {
-                            return try opt.pt.intRef(lhs_ty, a & b);
+                    const lhs_c = getConstU64(zcu, bin.lhs);
+                    const rhs_c = getConstU64(zcu, bin.rhs);
+                    if (lhs_c != null and rhs_c != null) {
+                        return try opt.pt.intRef(lhs_ty, lhs_c.? & rhs_c.?);
+                    }
+                    // Fold redundant `bit_and` when mask covers all possible non-zero bits:
+                    //   - `x & all_ones` -> `x`
+                    //   - `(x >> k) & mask` -> `x >> k` when `mask` keeps all `N - k` low bits
+                    const mask_c = rhs_c orelse lhs_c;
+                    const other_op = if (rhs_c != null) bin.lhs else bin.rhs;
+                    if (mask_c) |mask| {
+                        const all_ones: u64 = if (info.bits == 64)
+                            std.math.maxInt(u64)
+                        else
+                            (@as(u64, 1) << @intCast(info.bits)) - 1;
+                        if ((mask & all_ones) == all_ones) return other_op;
+                        if (other_op.toIndexAllowNone()) |op_idx| {
+                            const op_tag = opt.air.instructions.items(.tag)[@backingInt(op_idx)];
+                            if (op_tag == .shr or op_tag == .shr_exact) {
+                                const shr_bin = opt.air.instructions.items(.data)[@backingInt(op_idx)].bin_op;
+                                if (getConstU64(zcu, shr_bin.rhs)) |k| {
+                                    if (k < info.bits) {
+                                        const rem_bits: u16 = info.bits - @as(u16, @intCast(k));
+                                        const max_possible: u64 = if (rem_bits == 64)
+                                            std.math.maxInt(u64)
+                                        else
+                                            (@as(u64, 1) << @intCast(rem_bits)) - 1;
+                                        if ((mask & max_possible) == max_possible) return other_op;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -520,6 +548,70 @@ pub fn tryFoldAlgebraic(opt: *const DataflowCtx, inst: Air.Inst.Index) Allocator
                         if (isConcreteComparableIntOrEnum(ip, lhs_ip) and isConcreteComparableIntOrEnum(ip, rhs_ip)) {
                             const ord = Value.fromInterned(lhs_ip).order(Value.fromInterned(rhs_ip), zcu);
                             return if (ord.compare(cmp_op)) .bool_true else .bool_false;
+                        }
+                    }
+                }
+            }
+            // Fold unsigned high-bit / shift-zero tests (e.g. packed-struct `u1` MSB field):
+            //   `shr(x: uN, k) == 0`                 -> `x < (1 << k)`
+            //   `shr(x: uN, k) != 0`                 -> `x >= (1 << k)`
+            //   `shr(x: uN, N-1) == 1`               -> `x >= (1 << (N-1))`
+            //   `shr(x: uN, N-1) != 1`               -> `x < (1 << (N-1))`
+            // Also handles lossless `trunc(uM, shr(x: uN, k))` where `k + M >= N`.
+            if (zig_tag == .int and (cmp_op == .eq or cmp_op == .neq)) {
+                const rhs_c = getConstU64(zcu, bin.rhs);
+                const lhs_c = if (rhs_c == null) getConstU64(zcu, bin.lhs) else null;
+                const const_val = rhs_c orelse lhs_c;
+                const other_ref = if (rhs_c != null) bin.lhs else bin.rhs;
+                if (const_val) |c| {
+                    if (c <= 1) {
+                        if (other_ref.toIndexAllowNone()) |op_idx| {
+                            var shr_idx_opt: ?Air.Inst.Index = op_idx;
+                            var trunc_bits: ?u16 = null;
+                            if (opt.air.instructions.items(.tag)[@backingInt(op_idx)] == .trunc) {
+                                const t_op = opt.air.instructions.items(.data)[@backingInt(op_idx)].ty_op;
+                                if (t_op.ty.zigTypeTag(zcu) == .int and t_op.ty.intInfo(zcu).signedness == .unsigned) {
+                                    trunc_bits = t_op.ty.intInfo(zcu).bits;
+                                    shr_idx_opt = opt.resolve(t_op.operand).toIndexAllowNone();
+                                } else {
+                                    shr_idx_opt = null;
+                                }
+                            }
+                            if (shr_idx_opt) |shr_idx| {
+                                const shr_tag = opt.air.instructions.items(.tag)[@backingInt(shr_idx)];
+                                if (shr_tag == .shr or shr_tag == .shr_exact) {
+                                    const shr_bin = opt.air.instructions.items(.data)[@backingInt(shr_idx)].bin_op;
+                                    const src_ref = opt.resolve(shr_bin.lhs);
+                                    const src_ty = opt.air.typeOf(src_ref, ip);
+                                    if (src_ty.zigTypeTag(zcu) == .int) {
+                                        const src_info = src_ty.intInfo(zcu);
+                                        if (src_info.signedness == .unsigned and
+                                            (src_info.bits == 8 or src_info.bits == 16 or src_info.bits == 32 or src_info.bits == 64))
+                                        {
+                                            if (getConstU64(zcu, shr_bin.rhs)) |k| {
+                                                const lossless = if (trunc_bits) |tb| (k + tb >= src_info.bits) else true;
+                                                if (lossless and k >= 1 and k < src_info.bits) {
+                                                    const new_tag: ?Air.Inst.Tag = if (c == 0)
+                                                        (if (cmp_op == .eq) .cmp_lt else .cmp_gte)
+                                                    else if (c == 1 and k == src_info.bits - 1)
+                                                        (if (cmp_op == .eq) .cmp_gte else .cmp_lt)
+                                                    else
+                                                        null;
+                                                    if (new_tag) |nt| {
+                                                        const threshold: u64 = @as(u64, 1) << @intCast(k);
+                                                        const thresh_ref = try opt.pt.intRef(src_ty, threshold);
+                                                        opt.air.instructions.items(.tag)[@backingInt(inst)] = nt;
+                                                        opt.air.instructions.items(.data)[@backingInt(inst)] = .{
+                                                            .bin_op = .{ .lhs = src_ref, .rhs = thresh_ref },
+                                                        };
+                                                        return null;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }

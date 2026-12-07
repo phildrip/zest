@@ -84,6 +84,11 @@ const BrTargetMode = enum {
     optional,
 };
 
+const ActiveRetBrRewrite = struct {
+    orig_blk: Air.Inst.Index,
+    ret_tag: Air.Inst.Tag,
+};
+
 const ActiveBrRewrite = struct {
     orig_blk: Air.Inst.Index,
     mode: BrTargetMode,
@@ -120,6 +125,7 @@ const Ctx = struct {
     unwrap_rules: std.ArrayListUnmanaged(UnwrapRule),
     br_rewrites: std.ArrayListUnmanaged(ActiveBrRewrite),
     union_br_rewrites: std.ArrayListUnmanaged(ActiveUnionBrRewrite),
+    ret_br_rewrites: std.ArrayListUnmanaged(ActiveRetBrRewrite),
     changed: bool,
 };
 
@@ -163,6 +169,7 @@ fn runOnce(pt: Zcu.PerThread, air: *Air) Allocator.Error!bool {
         .unwrap_rules = .empty,
         .br_rewrites = .empty,
         .union_br_rewrites = .empty,
+        .ret_br_rewrites = .empty,
         .changed = false,
     };
     defer {
@@ -170,6 +177,7 @@ fn runOnce(pt: Zcu.PerThread, air: *Air) Allocator.Error!bool {
         ctx.unwrap_rules.deinit(gpa);
         ctx.br_rewrites.deinit(gpa);
         ctx.union_br_rewrites.deinit(gpa);
+        ctx.ret_br_rewrites.deinit(gpa);
         air.instructions = ctx.air_instructions.slice();
     }
 
@@ -191,12 +199,16 @@ fn runOnce(pt: Zcu.PerThread, air: *Air) Allocator.Error!bool {
 fn hasCandidateInBody(zcu: *const Zcu, air: *const Air, body: []const Air.Inst.Index) bool {
     const ip = &zcu.intern_pool;
     const tags = air.instructions.items(.tag);
-    for (body) |inst| {
+    for (body, 0..) |inst, pos| {
         switch (tags[@backingInt(inst)]) {
             .block => {
                 const ty = air.typeOfIndex(inst, ip);
                 const zt = ty.zigTypeTag(zcu);
                 if (zt == .error_union or zt == .optional or zt == .@"union") return true;
+                if (skipDbg(tags, body, pos + 1)) |next_pos| {
+                    const next_tag = tags[@backingInt(body[next_pos])];
+                    if (next_tag == .ret or next_tag == .ret_safe) return true;
+                }
                 if (hasCandidateInBody(zcu, air, air.unwrapBlock(inst).body)) return true;
             },
             .alloc => {
@@ -862,6 +874,15 @@ fn appendCondBrInst(
     return idx;
 }
 
+fn findActiveRetBrRewrite(ctx: *const Ctx, target: Air.Inst.Index) ?ActiveRetBrRewrite {
+    var i = ctx.ret_br_rewrites.items.len;
+    while (i > 0) {
+        i -= 1;
+        if (ctx.ret_br_rewrites.items[i].orig_blk == target) return ctx.ret_br_rewrites.items[i];
+    }
+    return null;
+}
+
 fn findActiveBrRewrite(ctx: *const Ctx, target: Air.Inst.Index) ?ActiveBrRewrite {
     var i = ctx.br_rewrites.items.len;
     while (i > 0) {
@@ -937,14 +958,42 @@ fn tryRewriteAt(
 
     if (tags[blk_raw] != .block) return null;
 
-    const blk_ty = ctx.air.typeOfIndex(blk_idx, ip);
-    const zt = blk_ty.zigTypeTag(zcu);
-    if (zt != .error_union and zt != .optional) return null;
-
     const next_pos = skipDbg(tags, body_copy, pos + 1) orelse return null;
     const next_inst = body_copy[next_pos];
     const next_raw = @backingInt(next_inst);
     const next_tag = tags[next_raw];
+
+    // ========================================================================
+    // Pattern 4: Return-Block Tail Distribution
+    //   `%b = block(T) { ... }; [dbg...]; ret(%b) / ret_safe(%b)`
+    // Distributes `ret`/`ret_safe` into every `br(%b, val)` and splices `%b`'s body
+    // directly into the enclosing body, eliminating the block's stack slot and copy.
+    // ========================================================================
+    if ((next_tag == .ret or next_tag == .ret_safe) and next_pos == body_copy.len - 1) {
+        const ret_op = resolveSubst(ctx, ctx.air.instructions.items(.data)[next_raw].un_op).toIndexAllowNone();
+        if (ret_op == blk_idx and ctx.use_counts[blk_raw] == 1) {
+            const orig_blk_body = ctx.air.unwrapBlock(blk_idx).body;
+            if (orig_blk_body.len > 0) {
+                const blk_body_copy = try ctx.gpa.dupe(Air.Inst.Index, orig_blk_body);
+                defer ctx.gpa.free(blk_body_copy);
+
+                try ctx.ret_br_rewrites.append(ctx.gpa, .{
+                    .orig_blk = blk_idx,
+                    .ret_tag = next_tag,
+                });
+                {
+                    defer _ = ctx.ret_br_rewrites.pop();
+                    try rewriteBody(ctx, blk_body_copy, out_body);
+                }
+                ctx.changed = true;
+                return body_copy.len;
+            }
+        }
+    }
+
+    const blk_ty = ctx.air.typeOfIndex(blk_idx, ip);
+    const zt = blk_ty.zigTypeTag(zcu);
+    if (zt != .error_union and zt != .optional) return null;
 
     // ========================================================================
     // Pattern 1A: `block(!T)` + `try` / `try_cold`
@@ -1338,6 +1387,12 @@ fn rewriteBody(
         const tag = ctx.air.instructions.items(.tag)[@backingInt(inst)];
         if (tag == .br) {
             const br = ctx.air.instructions.items(.data)[@backingInt(inst)].br;
+            if (findActiveRetBrRewrite(ctx, br.block_inst)) |rrw| {
+                const new_ret = try appendUnOpInst(ctx, rrw.ret_tag, br.operand);
+                try out_body.append(ctx.gpa, new_ret);
+                ctx.changed = true;
+                continue;
+            }
             if (findActiveUnionBrRewrite(ctx, br.block_inst)) |urw| {
                 try rewriteUnionBrInst(ctx, br.operand, urw, out_body);
                 ctx.changed = true;

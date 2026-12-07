@@ -3411,3 +3411,169 @@ test "tagged-union block threading, small-array SROA, and small-struct block sca
     try testing.expectEqual(@as(u64, 100 + 205 + 20), testStructBlockScalarize(100, 200, 1));
     try testing.expectEqual(@as(u64, 200 + 10), testStructBlockScalarize(100, 200, 2));
 }
+
+// ============================================================================
+// Return-Block Tail Distribution, Packed-Struct Bit-Test & Mask Folding,
+// Range Check / Dual-Range / Constant-Set Bitmask Folding
+// ============================================================================
+
+const RetBlockErr = error{ OutOfBounds, BadOp };
+
+const RetEvalNode = union(enum) {
+    lit: i64,
+    add: struct { lhs: u32, rhs: u32 },
+    sub: struct { lhs: u32, rhs: u32 },
+    fail: void,
+};
+
+noinline fn retBlockEval(nodes: []const RetEvalNode, idx: u32) RetBlockErr!i64 {
+    if (idx >= nodes.len) return error.OutOfBounds;
+    return switch (nodes[idx]) {
+        .lit => |v| v,
+        .add => |b| (try retBlockEval(nodes, b.lhs)) +% (try retBlockEval(nodes, b.rhs)),
+        .sub => |b| (try retBlockEval(nodes, b.lhs)) -% (try retBlockEval(nodes, b.rhs)),
+        .fail => error.BadOp,
+    };
+}
+
+const BigRetStruct = struct {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+};
+
+noinline fn retBlockBigStruct(sel: u32, seed: u64) BigRetStruct {
+    return switch (sel) {
+        0 => .{ .a = seed, .b = seed +% 1, .c = seed +% 2, .d = seed +% 3 },
+        1 => .{ .a = seed *% 2, .b = seed *% 3, .c = seed *% 5, .d = seed *% 7 },
+        else => blk: {
+            if ((seed & 1) == 0) break :blk .{ .a = 10, .b = 20, .c = 30, .d = 40 };
+            break :blk .{ .a = 11, .b = 22, .c = 33, .d = 44 };
+        },
+    };
+}
+
+const PackedMeta = packed struct(u8) {
+    fingerprint: u7 = 0,
+    used: u1 = 0,
+
+    fn isUsed(self: PackedMeta) bool {
+        return self.used == 1;
+    }
+
+    fn isFree(self: PackedMeta) bool {
+        return self.used == 0;
+    }
+};
+
+noinline fn testBitMaskAndSignFoldU8(x: u8) u8 {
+    var out: u8 = 0;
+    const m: PackedMeta = @bitCast(x);
+    if (m.isUsed()) out |= 1;
+    if (m.isFree()) out |= 2;
+    // Redundant mask after unsigned shift: (x >> 7) & 1
+    if (((x >> 7) & 1) == 1) out |= 4;
+    if (((x >> 7) & 1) == 0) out |= 8;
+    // Non-MSB bit test (must NOT be misfolded!)
+    if (@as(u1, @truncate(x >> 4)) == 1) out |= 16;
+    if (((x >> 4) & 0x0f) == 0) out |= 32;
+    return out;
+}
+
+noinline fn testBitMaskAndSignFoldU64(x: u64) u8 {
+    var out: u8 = 0;
+    if (((x >> 63) & 1) == 1) out |= 1;
+    if ((x >> 63) == 0) out |= 2;
+    if (((x >> 56) & 0xff) == 0) out |= 4;
+    return out;
+}
+
+noinline fn testRangeCheckU8(c: u8) u8 {
+    var mask: u8 = 0;
+    if (c >= 'a' and c <= 'z') mask |= 1;
+    if (c >= '0' and c <= '9') mask |= 2;
+    if ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z')) mask |= 4;
+    if ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_') mask |= 8;
+    if (c == ' ' or c == '\t' or c == '\n' or c == '\r') mask |= 16;
+    return mask;
+}
+
+noinline fn testRangeCheckI8(x: i8) u8 {
+    var mask: u8 = 0;
+    if (x >= -10 and x <= 10) mask |= 1;
+    if (x > -5 and x < 5) mask |= 2;
+    if (x >= -128 and x <= -120) mask |= 4;
+    if (x >= 120 and x <= 127) mask |= 8;
+    return mask;
+}
+
+test "return-block tail distribution, packed-struct bit-test folding, and range/bitmask folding" {
+    // 1. Return-block tail distribution (`!i64` recursive eval + `BigRetStruct`)
+    const nodes = [_]RetEvalNode{
+        .{ .lit = 10 },
+        .{ .lit = 32 },
+        .{ .add = .{ .lhs = 0, .rhs = 1 } }, // 42
+        .{ .sub = .{ .lhs = 2, .rhs = 0 } }, // 32
+        .{ .fail = {} },
+        .{ .add = .{ .lhs = 0, .rhs = 4 } }, // propagates BadOp
+        .{ .add = .{ .lhs = 0, .rhs = 99 } }, // propagates OutOfBounds
+    };
+    try testing.expectEqual(@as(i64, 10), try retBlockEval(&nodes, 0));
+    try testing.expectEqual(@as(i64, 42), try retBlockEval(&nodes, 2));
+    try testing.expectEqual(@as(i64, 32), try retBlockEval(&nodes, 3));
+    try testing.expectError(error.BadOp, retBlockEval(&nodes, 4));
+    try testing.expectError(error.BadOp, retBlockEval(&nodes, 5));
+    try testing.expectError(error.OutOfBounds, retBlockEval(&nodes, 6));
+    try testing.expectError(error.OutOfBounds, retBlockEval(&nodes, 7));
+
+    const bs0 = retBlockBigStruct(0, 100);
+    try testing.expectEqual(BigRetStruct{ .a = 100, .b = 101, .c = 102, .d = 103 }, bs0);
+    const bs1 = retBlockBigStruct(1, 10);
+    try testing.expectEqual(BigRetStruct{ .a = 20, .b = 30, .c = 50, .d = 70 }, bs1);
+    try testing.expectEqual(BigRetStruct{ .a = 10, .b = 20, .c = 30, .d = 40 }, retBlockBigStruct(2, 4));
+    try testing.expectEqual(BigRetStruct{ .a = 11, .b = 22, .c = 33, .d = 44 }, retBlockBigStruct(2, 5));
+
+    // 2. Packed-struct bit-test & mask folding (exhaustive over all 256 u8 values + u64 edges)
+    for (0..256) |v_usize| {
+        const x: u8 = @intCast(v_usize);
+        var exp: u8 = 0;
+        if ((x & 0x80) != 0) exp |= 1 | 4 else exp |= 2 | 8;
+        if (((x >> 4) & 1) == 1) exp |= 16;
+        if (x < 16) exp |= 32;
+        try testing.expectEqual(exp, testBitMaskAndSignFoldU8(x));
+    }
+    try testing.expectEqual(@as(u8, 2 | 4), testBitMaskAndSignFoldU64(0));
+    try testing.expectEqual(@as(u8, 2 | 4), testBitMaskAndSignFoldU64(0x00ff_ffff_ffff_ffff));
+    try testing.expectEqual(@as(u8, 2), testBitMaskAndSignFoldU64(0x7fff_ffff_ffff_ffff));
+    try testing.expectEqual(@as(u8, 1), testBitMaskAndSignFoldU64(0x8000_0000_0000_0000));
+    try testing.expectEqual(@as(u8, 1), testBitMaskAndSignFoldU64(0xffff_ffff_ffff_ffff));
+
+    // 3. Range check, dual-range case-mask, and constant-set bitmask folding (exhaustive over all 256 u8 values)
+    for (0..256) |v_usize| {
+        const c: u8 = @intCast(v_usize);
+        const is_lower = (v_usize >= 'a') and (v_usize <= 'z');
+        const is_upper = (v_usize >= 'A') and (v_usize <= 'Z');
+        const is_digit = (v_usize >= '0') and (v_usize <= '9');
+        const is_ws = (v_usize == ' ') or (v_usize == '\t') or (v_usize == '\n') or (v_usize == '\r');
+        var exp: u8 = 0;
+        if (is_lower) exp |= 1;
+        if (is_digit) exp |= 2;
+        if (is_lower or is_upper) exp |= 4;
+        if (is_lower or is_upper or is_digit or v_usize == '_') exp |= 8;
+        if (is_ws) exp |= 16;
+        try testing.expectEqual(exp, testRangeCheckU8(c));
+    }
+
+    // 4. Signed range check folding (exhaustive over all 256 i8 values including min/max)
+    for (0..256) |v_usize| {
+        const x: i8 = @bitCast(@as(u8, @intCast(v_usize)));
+        const xi: i32 = x;
+        var exp: u8 = 0;
+        if (xi >= -10 and xi <= 10) exp |= 1;
+        if (xi > -5 and xi < 5) exp |= 2;
+        if (xi >= -128 and xi <= -120) exp |= 4;
+        if (xi >= 120 and xi <= 127) exp |= 8;
+        try testing.expectEqual(exp, testRangeCheckI8(x));
+    }
+}
