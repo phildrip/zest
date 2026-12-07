@@ -500,6 +500,9 @@ fn forwardBody(
                         // in the same block!
                         try known.put(opt.gpa, alloc_idx, inst.toRef());
                         opt.remaining_loads[@backingInt(alloc_idx)] += 1;
+                        // This load reads from `alloc_idx`, so the preceding store is live
+                        // and must NOT be dead-store eliminated by a later store or `ret`.
+                        _ = last_store.remove(alloc_idx);
                         continue;
                     }
 
@@ -519,6 +522,9 @@ fn forwardBody(
                                 }
                             }
                             opt.remaining_loads[@backingInt(alloc_idx)] += 1;
+                            // This load reads the slice length from `alloc_idx`, so the preceding
+                            // store is live and must NOT be dead-store eliminated by a later store or `ret`.
+                            _ = last_store.remove(alloc_idx);
                         }
                     }
                 }
@@ -658,7 +664,7 @@ fn forwardBody(
             },
             else => {
                 // Algebraic identities on pure instructions.
-                if (opt.tryFoldAlgebraic(inst)) |folded| {
+                if (try opt.tryFoldAlgebraic(inst)) |folded| {
                     opt.repl[@backingInt(inst)] = folded;
                     opt.markDead(inst);
                 }
@@ -689,13 +695,46 @@ fn isOneInt(opt: *const ZestOpt, ref: Air.Inst.Ref) bool {
     return opt.isConstInt(ref, 1);
 }
 
-fn tryFoldAlgebraic(opt: *const ZestOpt, inst: Air.Inst.Index) ?Air.Inst.Ref {
+fn tryFoldAlgebraic(opt: *const ZestOpt, inst: Air.Inst.Index) Allocator.Error!?Air.Inst.Ref {
     const zcu = opt.pt.zcu;
     const ip = &zcu.intern_pool;
     const tag = opt.air.instructions.items(.tag)[@backingInt(inst)];
     const data = opt.air.instructions.items(.data)[@backingInt(inst)];
 
     switch (tag) {
+        .splat => {
+            // Sema always folds `@splat` of a comptime-known scalar into a constant aggregate,
+            // so x86_64 codegen does not expect a constant immediate operand on `.splat`.
+            // When inlining + block flattening exposes a constant operand, fold `.splat` to
+            // a constant aggregate as well.
+            const ty_op = data.ty_op;
+            if (ty_op.operand.toInterned()) |scalar_ip| {
+                const dest_ty = ty_op.ty;
+                const scalar_val = Value.fromInterned(scalar_ip);
+                switch (dest_ty.zigTypeTag(zcu)) {
+                    .vector => {
+                        return Air.Inst.Ref.fromValue(try opt.pt.aggregateSplatValue(dest_ty, scalar_val));
+                    },
+                    .array => {
+                        const len = dest_ty.arrayLen(zcu);
+                        if (len == 0) {
+                            return Air.Inst.Ref.fromValue(try opt.pt.aggregateValue(dest_ty, &.{}));
+                        }
+                        if (dest_ty.sentinel(zcu)) |sentinel| {
+                            if (sentinel.toIntern() != scalar_ip) {
+                                const elems = try opt.gpa.alloc(InternPool.Index, @intCast(len + 1));
+                                defer opt.gpa.free(elems);
+                                @memset(elems[0..@intCast(len)], scalar_ip);
+                                elems[@intCast(len)] = sentinel.toIntern();
+                                return Air.Inst.Ref.fromValue(try opt.pt.aggregateValue(dest_ty, elems));
+                            }
+                        }
+                        return Air.Inst.Ref.fromValue(try opt.pt.aggregateSplatValue(dest_ty, scalar_val));
+                    },
+                    else => {},
+                }
+            }
+        },
         .add, .add_wrap, .add_sat, .bit_or, .xor => {
             const bin = data.bin_op;
             if (opt.air.typeOf(bin.lhs, ip).zigTypeTag(zcu) == .int) {
@@ -849,16 +888,14 @@ fn eliminateWriteOnlyAllocs(opt: *ZestOpt, body: []const Air.Inst.Index) void {
 // ============================================================================
 
 fn isLicmSafePure(tag: Air.Inst.Tag) bool {
+    // Note: intentionally exclude `struct_field_ptr*`, `ptr_slice_ptr_ptr`, and
+    // `ptr_slice_len_ptr` from LICM. On x86_64 these fold into `[reg + disp]`
+    // addressing modes (zero extra instructions) and hoisting many of them out of
+    // a loop bloats register pressure / stack spills and triggers an upstream
+    // x86_64 `register_offset` spill bug when the base pointer register is evicted.
     return switch (tag) {
         .slice_ptr,
         .slice_len,
-        .ptr_slice_ptr_ptr,
-        .ptr_slice_len_ptr,
-        .struct_field_ptr,
-        .struct_field_ptr_index_0,
-        .struct_field_ptr_index_1,
-        .struct_field_ptr_index_2,
-        .struct_field_ptr_index_3,
         .agg_field_val,
         .array_to_slice,
         .bit_cast,
@@ -1078,8 +1115,10 @@ fn hoistFromLoopBody(
                 const eb = it.elseBody();
                 if (eb.len > 0) try opt.hoistFromLoopBody(eb, defined, hoisted_list, hoisted_slice_ptrs);
             },
-            .@"try", .try_cold => try opt.hoistFromLoopBody(opt.air.unwrapTry(inst).else_body, defined, hoisted_list, hoisted_slice_ptrs),
-            .try_ptr, .try_ptr_cold => try opt.hoistFromLoopBody(opt.air.unwrapTryPtr(inst).else_body, defined, hoisted_list, hoisted_slice_ptrs),
+            // Intentionally do NOT hoist out of cold error paths (`try` / `try_ptr` else_body):
+            // hoisting cold-path computations into a hot loop preheader adds dead work and
+            // register pressure on the common non-error path.
+            .@"try", .try_cold, .try_ptr, .try_ptr_cold => {},
             else => {},
         }
     }
@@ -1993,6 +2032,7 @@ fn checkBodyInlineable(
     body: []const Air.Inst.Index,
     self_func: InternPool.Index,
     arg_count: *usize,
+    ret_count: *usize,
 ) bool {
     const tags = air.instructions.items(.tag);
     for (body) |inst| {
@@ -2000,6 +2040,7 @@ fn checkBodyInlineable(
         if (!isTagCloneableForInline(tag)) return false;
         switch (tag) {
             .arg => arg_count.* += 1,
+            .ret, .ret_safe => ret_count.* += 1,
             .call, .call_never_tail, .call_never_inline => {
                 const call = air.unwrapCall(inst);
                 if (call.callee.toInterned()) |ip_idx| {
@@ -2007,30 +2048,30 @@ fn checkBodyInlineable(
                 }
             },
             .block, .loop => {
-                if (!checkBodyInlineable(air, air.unwrapBlock(inst).body, self_func, arg_count)) return false;
+                if (!checkBodyInlineable(air, air.unwrapBlock(inst).body, self_func, arg_count, ret_count)) return false;
             },
             .dbg_inline_block => {
-                if (!checkBodyInlineable(air, air.unwrapDbgBlock(inst).body, self_func, arg_count)) return false;
+                if (!checkBodyInlineable(air, air.unwrapDbgBlock(inst).body, self_func, arg_count, ret_count)) return false;
             },
             .cond_br => {
                 const cb = air.unwrapCondBr(inst);
-                if (!checkBodyInlineable(air, cb.then_body, self_func, arg_count)) return false;
-                if (!checkBodyInlineable(air, cb.else_body, self_func, arg_count)) return false;
+                if (!checkBodyInlineable(air, cb.then_body, self_func, arg_count, ret_count)) return false;
+                if (!checkBodyInlineable(air, cb.else_body, self_func, arg_count, ret_count)) return false;
             },
             .switch_br, .loop_switch_br => {
                 const sw = air.unwrapSwitch(inst);
                 var it = sw.iterateCases();
                 while (it.next()) |case| {
-                    if (!checkBodyInlineable(air, case.body, self_func, arg_count)) return false;
+                    if (!checkBodyInlineable(air, case.body, self_func, arg_count, ret_count)) return false;
                 }
                 const eb = it.elseBody();
-                if (eb.len > 0 and !checkBodyInlineable(air, eb, self_func, arg_count)) return false;
+                if (eb.len > 0 and !checkBodyInlineable(air, eb, self_func, arg_count, ret_count)) return false;
             },
             .@"try", .try_cold => {
-                if (!checkBodyInlineable(air, air.unwrapTry(inst).else_body, self_func, arg_count)) return false;
+                if (!checkBodyInlineable(air, air.unwrapTry(inst).else_body, self_func, arg_count, ret_count)) return false;
             },
             .try_ptr, .try_ptr_cold => {
-                if (!checkBodyInlineable(air, air.unwrapTryPtr(inst).else_body, self_func, arg_count)) return false;
+                if (!checkBodyInlineable(air, air.unwrapTryPtr(inst).else_body, self_func, arg_count, ret_count)) return false;
             },
             else => {},
         }
@@ -2043,7 +2084,12 @@ fn maybeCloneCalleeAir(zcu: *Zcu, func_index: InternPool.Index, air: *const Air)
     if (air.instructions.len == 0 or air.instructions.len > MAX_INLINE_INSTS) return null;
 
     var arg_count: usize = 0;
-    if (!checkBodyInlineable(air, air.getMainBody(), func_index, &arg_count)) return null;
+    var ret_count: usize = 0;
+    if (!checkBodyInlineable(air, air.getMainBody(), func_index, &arg_count, &ret_count)) return null;
+    // A non-noreturn `.block` MUST be targeted by at least one `.br` (from a callee `.ret`/`.ret_safe`),
+    // otherwise `Air.Liveness` rejects it as an unterminated block. Skip callees whose body never returns
+    // (e.g. `std.process.cleanExit` in Release mode, which has return type `void` but ends in `exit(0)`).
+    if (ret_count == 0) return null;
 
     const ip = &zcu.intern_pool;
     const fn_info = ip.indexToKey(ip.indexToKey(func_index).func.ty).func_type;

@@ -393,6 +393,129 @@ test "small-function inlining edge cases" {
     try testing.expectEqual(@as(u64, 68), p.b);
 }
 
+// 3i. Regression: non-returning callee with non-noreturn declared return type
+// (mirrors `std.process.cleanExit` in Release mode, which has return type `void`
+//  but 0 `.ret` instructions in its AIR body).
+noinline fn neverReturnsTrap() noreturn {
+    @panic("should not be reached");
+}
+
+fn voidBodyNeverReturns() void {
+    if (comptime @import("builtin").mode == .debug) return;
+    neverReturnsTrap();
+}
+
+noinline fn callerWithNonReturningVoidCallee(do_trap: bool, x: u64) u64 {
+    if (do_trap) {
+        voidBodyNeverReturns();
+        return 0;
+    }
+    return x *% 3 +% 1;
+}
+
+// 3j. Regression: inlining a trivial identity helper into `@splat(...)` exposes
+// an InternPool constant operand to `.splat`, which must be folded to a constant
+// aggregate rather than emitted as `.splat(Vec, <imm>)` (invalid x86_64 encoding).
+fn identityU16(v: u16) u16 {
+    return v;
+}
+
+noinline fn splatAfterInline(x: u16) u16 {
+    const mask: @Vector(16, u16) = @splat(identityU16(0x7F));
+    const v: @Vector(16, u16) = @splat(x);
+    return @reduce(.Or, v | mask);
+}
+
+noinline fn splatSentinelArrayAfterInline() [4:0]u8 {
+    const arr: [4:0]u8 = @splat(@truncate(identityU16('A')));
+    return arr;
+}
+
+test "stage3 self-host regressions: non-returning void callee & splat-of-inlined-const" {
+    try testing.expectEqual(@as(u64, 31), callerWithNonReturningVoidCallee(false, 10));
+
+    try testing.expectEqual(@as(u16, 0x7F), splatAfterInline('a'));
+    try testing.expectEqual(@as(u16, 0x017F), splatAfterInline(0x0100));
+
+    const arr = splatSentinelArrayAfterInline();
+    try testing.expectEqualStrings("AAAA", &arr);
+    try testing.expectEqual(@as(u8, 0), arr[4]);
+}
+
+// 3k. Regression: DSE before `.ret` MUST NOT eliminate a store to a promotable
+// slice `.alloc` when a subsequent unforwarded `ptr_slice_len_ptr` load reads it
+// (broke `std.ArrayList(u8).toOwnedSliceSentinel`, returning garbage length).
+noinline fn makeDynamicSlice(buf: []u8, n: usize) []u8 {
+    return buf[0..n];
+}
+
+noinline fn returnSliceTrimmed(buf: []u8, n: usize) []u8 {
+    const result = makeDynamicSlice(buf, n);
+    return result[0 .. result.len - 1];
+}
+
+test "stage3 self-host regression: DSE preserves store read by ptr_slice_len_ptr" {
+    var buf: [16]u8 = @splat('x');
+    const s = returnSliceTrimmed(&buf, 13);
+    try testing.expectEqual(@as(usize, 12), s.len);
+}
+
+// 3l. Regression: LICM must not hoist `struct_field_ptr*` out of loops (which
+// breaks `[reg + disp]` addressing-mode folding and triggers x86_64 register_offset
+// spill corruption in `std.zig.Parse.parseSwitchProngList`).
+const ManyFields = struct {
+    f0: u64 = 0,
+    f1: u64 = 0,
+    f2: u64 = 0,
+    f3: u64 = 0,
+    f4: u64 = 0,
+    f5: u64 = 0,
+    f6: u64 = 0,
+    f7: u64 = 0,
+    f8: u64 = 0,
+    f9: u64 = 0,
+    tok_i: usize = 0,
+};
+
+noinline fn stepParser(p: *ManyFields, tokens: []const u8) bool {
+    if (p.tok_i >= tokens.len) return false;
+    p.f0 +%= tokens[p.tok_i];
+    p.tok_i += 1;
+    return true;
+}
+
+noinline fn parseLoopManyFields(p: *ManyFields, tokens: []const u8) u64 {
+    while (true) {
+        if (!stepParser(p, tokens)) break;
+        p.f1 +%= 1;
+        p.f2 +%= p.f1;
+        p.f3 +%= p.f2;
+        p.f4 +%= p.f3;
+        p.f5 +%= p.f4;
+        p.f6 +%= p.f5;
+        p.f7 +%= p.f6;
+        p.f8 +%= p.f7;
+        p.f9 +%= p.f8;
+        if (p.tok_i < tokens.len) {
+            switch (tokens[p.tok_i]) {
+                ',' => p.tok_i += 1,
+                '}' => break,
+                else => {},
+            }
+        }
+    }
+    return p.f0 +% p.f9 +% p.tok_i;
+}
+
+test "stage3 self-host regression: many struct_field_ptr in loop with calls" {
+    const toks = "a,b,c}";
+    var mf: ManyFields = .{};
+    const out = parseLoopManyFields(&mf, toks);
+    try testing.expectEqual(@as(usize, 5), mf.tok_i);
+    try testing.expectEqual(@as(u64, 'a' + 'b' + 'c'), mf.f0);
+    try testing.expect(out != 0);
+}
+
 // ============================================================================
 // 4. Golden-Value Checks for the 4 Benchmark Kernels
 // ============================================================================
