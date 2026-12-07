@@ -935,3 +935,247 @@ test "inliner: ret_ptr/ret_load structs, OPV params, and unary bit ops" {
     try testing.expect(r1 != r2);
     try testing.expect(r0 != r2);
 }
+
+// ============================================================================
+// 11. Constant-Condition Dead-Branch Folding (`cond_br` & `switch_br`),
+//     Constant Predicate Folding, and Slice-Load Element Lowering
+// ============================================================================
+
+const FoldMode = enum(i8) {
+    neg_two = -2,
+    zero = 0,
+    one = 1,
+    five = 5,
+    ten = 10,
+};
+
+fn condBrHelper(flag: bool, x: u64, side: *u64) u64 {
+    var acc: u64 = x;
+    if (flag) {
+        acc = acc *% 3 +% 1;
+    } else {
+        // Must NOT execute when flag is constant true!
+        side.* += 1000;
+        if (side.* == 999999) unreachable;
+        acc = 0;
+    }
+    return acc;
+}
+
+fn condBrFalseHelper(flag: bool, x: u64, side: *u64) u64 {
+    var acc: u64 = x;
+    if (!flag) {
+        acc = acc +% 42;
+    } else {
+        side.* += 500;
+        @panic("dead true branch executed");
+    }
+    return acc;
+}
+
+fn condBrPredicateHelper(a: i32, b: i32, x: u64, side: *u64) u64 {
+    const cond = (a < b) and (a != b) and (a <= b) and !(a > b) and !(a >= b) and ((a == a) or (b == 0));
+    if (cond) {
+        return x *% 7;
+    } else {
+        side.* += 1;
+        @panic("dead predicate branch executed");
+    }
+}
+
+fn condBrOptionalErrHelper(opt: ?u64, eu: TestErr!u64, side: *u64) u64 {
+    var total: u64 = 0;
+    if (opt) |v| {
+        total +%= v;
+    } else {
+        side.* += 10;
+    }
+    if (eu) |v| {
+        total +%= v *% 2;
+    } else |_| {
+        side.* += 100;
+    }
+    return total;
+}
+
+fn condBrEarlyReturnEdge(flag: bool, x: u64) u64 {
+    // Tests Liveness safety when dead branch breaks to enclosing block while taken branch returns.
+    if (flag) {
+        return x +% 11;
+    }
+    return x *% 2;
+}
+
+fn condBrNeverLoopEdge(flag: bool, x: u64) u64 {
+    // Tests Liveness safety when a loop condition is constant false (`repeat` only in dead branch).
+    var acc: u64 = x;
+    while (flag) {
+        acc +%= 1;
+        break;
+    }
+    return acc;
+}
+
+fn switchBrSignedRangeHelper(v: i32, x: u64, side: *u64) u64 {
+    return switch (v) {
+        -100...-10 => x +% 1,
+        -9...-1 => x +% 2,
+        0 => x +% 3,
+        1, 2, 3 => x +% 4,
+        10...20 => x +% 5,
+        else => blk: {
+            side.* += 1;
+            break :blk x +% 6;
+        },
+    };
+}
+
+fn switchBrEnumHelper(m: FoldMode, x: u64, side: *u64) u64 {
+    return switch (m) {
+        .neg_two => x *% 2,
+        .zero, .one => x *% 3,
+        .five => x *% 5,
+        .ten => {
+            side.* += 77;
+            @panic("dead enum switch arm executed");
+        },
+    };
+}
+
+fn sliceLenConstBranchHelper(data: []const u8) u64 {
+    // When called with `&fixed_array`, `slice_len(array_to_slice)` folds to constant length,
+    // folding the `data.len <= 8` branch!
+    if (data.len <= 8) {
+        var sum: u64 = data.len;
+        for (data) |b| sum +%= b;
+        return sum;
+    } else {
+        @panic("dead slice len branch executed");
+    }
+}
+
+noinline fn runConstBranchFoldSuite(x: u64, n: usize) u64 {
+    var side: u64 = 0;
+    var acc: u64 = 0;
+
+    // Inside a loop with constant args to inlined helpers
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        const xi = x +% @as(u64, i);
+        acc +%= condBrHelper(true, xi, &side);
+        acc +%= condBrFalseHelper(false, xi, &side);
+        acc +%= condBrPredicateHelper(-5, 10, xi, &side);
+        acc +%= condBrOptionalErrHelper(xi, xi +% 1, &side);
+        acc +%= condBrOptionalErrHelper(null, error.Boom, &side);
+        acc +%= condBrEarlyReturnEdge(true, xi);
+        acc +%= condBrEarlyReturnEdge(false, xi);
+        acc +%= condBrNeverLoopEdge(false, xi);
+        acc +%= switchBrSignedRangeHelper(-50, xi, &side);
+        acc +%= switchBrSignedRangeHelper(-1, xi, &side);
+        acc +%= switchBrSignedRangeHelper(0, xi, &side);
+        acc +%= switchBrSignedRangeHelper(2, xi, &side);
+        acc +%= switchBrSignedRangeHelper(15, xi, &side);
+        acc +%= switchBrSignedRangeHelper(999, xi, &side);
+        acc +%= switchBrEnumHelper(.neg_two, xi, &side);
+        acc +%= switchBrEnumHelper(.one, xi, &side);
+        acc +%= switchBrEnumHelper(.five, xi, &side);
+    }
+
+    const fixed_arr = [4]u8{ 10, 20, 30, @truncate(x) };
+    acc +%= sliceLenConstBranchHelper(&fixed_arr);
+
+    // `side` must be incremented by:
+    // - condBrOptionalErrHelper(null, error.Boom): +10 +100 = +110 per iter
+    // - switchBrSignedRangeHelper(999): +1 per iter
+    // = 111 * n
+    return acc ^ (side *% 1000003);
+}
+
+const SliceHolder = struct {
+    src: []const u8,
+    sent: [:0]const u8,
+};
+
+noinline fn readSliceHolder(h: *const SliceHolder, dst: []u32) u64 {
+    var acc: u64 = 0;
+    // Read through `h.src[i]` (`slice_elem_val` of `load(*const []const u8)`)
+    var i: usize = 0;
+    while (i < h.src.len) : (i += 1) {
+        acc +%= h.src[i];
+    }
+    // Write through `dst[i]`
+    i = 0;
+    while (i < dst.len) : (i += 1) {
+        dst[i] = @as(u32, @intCast(i * 3 + 1));
+        acc +%= dst[i];
+    }
+    // Read sentinel-terminated slice `h.sent[i]`
+    i = 0;
+    while (i < h.sent.len) : (i += 1) {
+        acc +%= h.sent[i];
+    }
+    return acc;
+}
+
+noinline fn sliceHolderOps(src: []const u8, alt_src: []const u8, dst: []u32, sent: [:0]const u8) u64 {
+    const h1: SliceHolder = .{ .src = src, .sent = sent };
+    var acc: u64 = readSliceHolder(&h1, dst);
+    const h2: SliceHolder = .{ .src = alt_src, .sent = sent };
+    var i: usize = 0;
+    while (i < h2.src.len) : (i += 1) {
+        acc +%= @as(u64, h2.src[i]) *% 10;
+    }
+    return acc;
+}
+
+test "constant cond_br/switch_br folding and slice-load element lowering" {
+    var side: u64 = 0;
+    try testing.expectEqual(@as(u64, 31), condBrHelper(true, 10, &side));
+    try testing.expectEqual(@as(u64, 0), side);
+    try testing.expectEqual(@as(u64, 52), condBrFalseHelper(false, 10, &side));
+    try testing.expectEqual(@as(u64, 0), side);
+    try testing.expectEqual(@as(u64, 70), condBrPredicateHelper(-5, 10, 10, &side));
+    try testing.expectEqual(@as(u64, 0), side);
+
+    try testing.expectEqual(@as(u64, 11), switchBrSignedRangeHelper(-50, 10, &side));
+    try testing.expectEqual(@as(u64, 12), switchBrSignedRangeHelper(-1, 10, &side));
+    try testing.expectEqual(@as(u64, 13), switchBrSignedRangeHelper(0, 10, &side));
+    try testing.expectEqual(@as(u64, 14), switchBrSignedRangeHelper(2, 10, &side));
+    try testing.expectEqual(@as(u64, 15), switchBrSignedRangeHelper(15, 10, &side));
+    try testing.expectEqual(@as(u64, 16), switchBrSignedRangeHelper(999, 10, &side));
+    try testing.expectEqual(@as(u64, 1), side);
+
+    try testing.expectEqual(@as(u64, 20), switchBrEnumHelper(.neg_two, 10, &side));
+    try testing.expectEqual(@as(u64, 30), switchBrEnumHelper(.zero, 10, &side));
+    try testing.expectEqual(@as(u64, 50), switchBrEnumHelper(.five, 10, &side));
+
+    // Verify full inlined loop suite against direct calculation for x=5, n=4
+    const got = runConstBranchFoldSuite(5, 4);
+    var exp_acc: u64 = 0;
+    var exp_side: u64 = 0;
+    for (0..4) |i| {
+        const xi: u64 = 5 + i;
+        exp_acc +%= xi *% 3 +% 1; // condBrHelper
+        exp_acc +%= xi +% 42; // condBrFalseHelper
+        exp_acc +%= xi *% 7; // condBrPredicateHelper
+        exp_acc +%= xi +% (xi +% 1) *% 2; // condBrOptionalErrHelper(some, ok)
+        exp_side += 110; // condBrOptionalErrHelper(null, err)
+        exp_acc +%= xi +% 11; // early return true
+        exp_acc +%= xi *% 2; // early return false
+        exp_acc +%= xi; // never loop
+        exp_acc +%= (xi +% 1) +% (xi +% 2) +% (xi +% 3) +% (xi +% 4) +% (xi +% 5) +% (xi +% 6);
+        exp_side += 1;
+        exp_acc +%= (xi *% 2) +% (xi *% 3) +% (xi *% 5);
+    }
+    exp_acc +%= 4 + 10 + 20 + 30 + 5;
+    try testing.expectEqual(exp_acc ^ (exp_side *% 1000003), got);
+
+    // Slice-load element lowering test
+    const s1 = [_]u8{ 1, 2, 3, 4 }; // sum = 10
+    const s2 = [_]u8{ 5, 6 }; // sum*10 = 110
+    var dst = [_]u32{ 0, 0, 0, 0 }; // written: 1, 4, 7, 10 -> sum = 22
+    const sent: [:0]const u8 = "AB"; // 65 + 66 = 131
+    const sh_res = sliceHolderOps(&s1, &s2, &dst, sent);
+    try testing.expectEqual(@as(u64, 10 + 110 + 22 + 131), sh_res);
+    try testing.expectEqualSlices(u32, &.{ 1, 4, 7, 10 }, &dst);
+}
