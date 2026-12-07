@@ -22,8 +22,10 @@ const Zcu = @import("Zcu.zig");
 const dataflow = @import("ZestOpt/dataflow.zig");
 const inline_pass = @import("ZestOpt/inline.zig");
 const short_circuit = @import("ZestOpt/short_circuit.zig");
+const sroa = @import("ZestOpt/sroa.zig");
 const swap_widen = @import("ZestOpt/swap_widen.zig");
 const unroll = @import("ZestOpt/unroll.zig");
+const unwrap_block = @import("ZestOpt/unwrap_block.zig");
 
 pub const CachedAir = inline_pass.CachedAir;
 pub const DeferredCodegen = inline_pass.DeferredCodegen;
@@ -46,13 +48,18 @@ pub fn optimize(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air) Allo
         try unroll.unrollCountedLoops(pt, air);
     }
 
-    // Run up to 4 dataflow passes: if pass 1 eliminates a promotable pointer `.alloc`
-    // or folds constant branches/array indices, subsequent passes can promote
-    // newly non-escaped local struct `.alloc` fields and eliminate write-only allocs!
-    var pass: u32 = 0;
+    // Run dataflow + SROA passes:
+    // Pass 0 dataflow first forwards/eliminates inlined `self: *T` pointer allocs and dead
+    // struct temporaries; then SROA splits newly non-escaped local struct `.alloc`s into
+    // independent per-field `.alloc`s, always followed by a dataflow pass to forward/CSE/DSE
+    // each field so x86_64 Tier 2 can pin hot scalar fields in callee-saved registers.
+    var keep_going = try dataflow.runDataflowPass(pt, air, opt_mode, is_zest, false);
+    var pass: u32 = 1;
     while (pass < 4) : (pass += 1) {
-        const eliminated_alloc = try dataflow.runDataflowPass(pt, air, opt_mode, is_zest, pass > 0);
-        if (!eliminated_alloc) break;
+        const unwrap_changed = try unwrap_block.unwrapBlocks(pt, air);
+        const sroa_changed = try sroa.runSroaPass(pt, air, opt_mode);
+        if (!keep_going and !unwrap_changed and !sroa_changed) break;
+        keep_going = try dataflow.runDataflowPass(pt, air, opt_mode, is_zest, true);
     }
 
     // Widen small constant-trip-count byte-by-byte swap loops (e.g. `std.mem.swap`)

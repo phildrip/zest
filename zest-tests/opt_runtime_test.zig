@@ -2616,3 +2616,631 @@ test "struct_field_ptr + load/store fusion: offsets 0, small, >127, nested, slic
     const expected: u64 = 17 + (6 * 3 + 1) + 115 + 220 + 8 + 6077;
     try testing.expectEqual(expected, res);
 }
+
+// ============================================================================
+// Tier 2: Callee-Saved Register Pinning & Scalar `.alloc` Promotion Tests
+// ============================================================================
+
+noinline fn clobberScratchAndReturn(x: u64) u64 {
+    var acc: u64 = x ^ 0x55aa55aa12345678;
+    var i: usize = 0;
+    while (i < 5) : (i += 1) {
+        acc = (acc *% 0x9e3779b97f4a7c15) ^ (acc >> 13);
+    }
+    return acc;
+}
+
+noinline fn mutateEscapedU64(p: *u64, delta: u64) void {
+    p.* +%= delta;
+}
+
+noinline fn exercisePinnedScalarsAcrossCalls(data: []const u64) u64 {
+    var acc_u8: u8 = 1;
+    var acc_i8: i8 = -3;
+    var acc_u16: u16 = 100;
+    var acc_i16: i16 = -200;
+    var acc_u32: u32 = 1000;
+    var acc_i32: i32 = -2000;
+    var acc_u64: u64 = 0;
+    var acc_i64: i64 = -7;
+    var flag: bool = false;
+    const elem_ref: *const u64 = &data[0];
+    var opt_val: u64 = 0;
+
+    var outer: usize = 0;
+    while (outer < 4) : (outer += 1) {
+        var i: usize = 0;
+        while (i < data.len) : (i += 1) {
+            const v = data[i];
+            const mix = clobberScratchAndReturn(v +% outer);
+            acc_u8 +%= @truncate(mix);
+            acc_i8 +%= @as(i8, @bitCast(@as(u8, @truncate(mix >> 8))));
+            acc_u16 +%= @truncate(mix >> 16);
+            acc_i16 -%= @as(i16, @bitCast(@as(u16, @truncate(mix >> 24))));
+            acc_u32 +%= @truncate(mix >> 32);
+            acc_i32 +%= @as(i32, @bitCast(@as(u32, @truncate(mix))));
+            acc_u64 +%= mix ^ elem_ref.* ^ data[(i + outer) % data.len];
+            acc_i64 -%= @as(i64, @bitCast(v));
+            flag = !flag;
+            if (flag) opt_val = data[(i + outer) % data.len];
+        }
+    }
+    return acc_u64 +%
+        @as(u64, acc_u8) +%
+        @as(u64, @bitCast(@as(i64, acc_i8))) +%
+        @as(u64, acc_u16) +%
+        @as(u64, @bitCast(@as(i64, acc_i16))) +%
+        @as(u64, acc_u32) +%
+        @as(u64, @bitCast(@as(i64, acc_i32))) +%
+        @as(u64, @bitCast(acc_i64)) +%
+        @as(u64, @intFromBool(flag)) +%
+        opt_val;
+}
+
+noinline fn exerciseEscapedAndDisjointLoops(data: []const u64) u64 {
+    var escaped: u64 = 10;
+    var sum1: u64 = 0;
+    var i: usize = 0;
+    while (i < data.len) : (i += 1) {
+        sum1 +%= data[i] *% 3;
+        mutateEscapedU64(&escaped, data[i]);
+    }
+    // Disjoint second loop reusing the same callee-saved register pool
+    var sum2: u64 = 0;
+    var j: usize = 0;
+    while (j < data.len) : (j += 1) {
+        const old = sum2;
+        sum2 = old +% data[j] ^ escaped;
+        if (old > sum2) sum2 +%= 1;
+    }
+    // Disjoint third loop
+    var sum3: u64 = 0;
+    var k: usize = 0;
+    while (k < data.len) : (k += 1) {
+        sum3 ^= (data[k] +% sum1 +% sum2);
+    }
+    return escaped +% sum1 +% sum2 +% sum3;
+}
+
+noinline fn exerciseHighRegisterPressure(data: []const u64, dst: []u8, src: []const u8) u64 {
+    var a0: u64 = 1;
+    var a1: u64 = 2;
+    var a2: u64 = 3;
+    var a3: u64 = 4;
+    var a4: u64 = 5;
+    var a5: u64 = 6;
+    var a6: u64 = 7;
+    var a7: u64 = 8;
+    var i: usize = 0;
+    while (i < data.len) : (i += 1) {
+        const v = data[i];
+        const shift: u6 = @truncate(v & 31);
+        const prod: u128 = @as(u128, v) * @as(u128, a0 +% 17);
+        const lo: u64 = @truncate(prod);
+        const hi: u64 = @truncate(prod >> 64);
+        const denom: u64 = (v & 63) + 1;
+        const q = lo / denom;
+        const r = lo % denom;
+        const s1 = (v << shift) ^ (hi >> shift);
+        if (dst.len == src.len and dst.len > 0) {
+            @memcpy(dst, src);
+        }
+        a0 +%= q +% s1;
+        a1 ^= r +% a0;
+        a2 +%= a1 +% v;
+        a3 ^= a2 -% hi;
+        a4 +%= a3 +% lo;
+        a5 ^= a4 +% @as(u64, dst[i % dst.len]);
+        a6 +%= a5 +% q;
+        a7 ^= a6 +% r;
+    }
+    return a0 +% a1 +% a2 +% a3 +% a4 +% a5 +% a6 +% a7;
+}
+
+test "tier 2 register pinning: scalar alloc widths, calls, escaped allocs, disjoint loops, high pressure" {
+    const data = [_]u64{ 11, 23, 37, 53, 71, 97, 131, 173 };
+    const r1 = exercisePinnedScalarsAcrossCalls(&data);
+    // Re-compute expected in a simple reference check via determinism + non-zero sanity
+    const r1_again = exercisePinnedScalarsAcrossCalls(&data);
+    try testing.expectEqual(r1, r1_again);
+    try testing.expect(r1 != 0);
+
+    // Verify exact value for escaped + disjoint loops
+    var ref_escaped: u64 = 10;
+    var ref_sum1: u64 = 0;
+    for (data) |v| {
+        ref_sum1 +%= v *% 3;
+        ref_escaped +%= v;
+    }
+    var ref_sum2: u64 = 0;
+    for (data) |v| {
+        const old = ref_sum2;
+        ref_sum2 = old +% v ^ ref_escaped;
+        if (old > ref_sum2) ref_sum2 +%= 1;
+    }
+    var ref_sum3: u64 = 0;
+    for (data) |v| {
+        ref_sum3 ^= (v +% ref_sum1 +% ref_sum2);
+    }
+    try testing.expectEqual(ref_escaped +% ref_sum1 +% ref_sum2 +% ref_sum3, exerciseEscapedAndDisjointLoops(&data));
+
+    var dst: [16]u8 = @splat(0);
+    const src = "0123456789abcdef";
+    const r3 = exerciseHighRegisterPressure(&data, &dst, src);
+    try testing.expectEqualStrings(src, &dst);
+    try testing.expect(r3 != 0);
+    try testing.expectEqual(r3, exerciseHighRegisterPressure(&data, &dst, src));
+}
+
+// ============================================================================
+// 26. Scalar Replacement of Aggregates (SROA) & Field-Load Splitting
+// ============================================================================
+
+const SroaEmpty = struct {};
+
+const SroaPairWithZero = struct {
+    x: u64,
+    z0: void = {},
+    y: u32,
+    z1: SroaEmpty = .{},
+
+    fn readSum(self: *const SroaPairWithZero) u64 {
+        return self.x +% @as(u64, self.y);
+    }
+};
+
+const SroaQuad = struct {
+    a: u64,
+    b: u64,
+    c: u32,
+    d: u16,
+};
+
+const SroaOuter = struct {
+    inner: SroaPairWithZero,
+    tag: u8,
+};
+
+noinline fn sroaConsumePair(p: SroaPairWithZero) u64 {
+    return p.x *% 3 +% @as(u64, p.y) *% 5;
+}
+
+noinline fn sroaMutatePairPtr(p: *SroaPairWithZero) void {
+    p.x +%= 100;
+    p.y +%= 7;
+}
+
+const SroaParent = struct {
+    header: u64,
+    child: u64,
+    footer: u64,
+};
+
+noinline fn sroaMutateFieldPtr(child_ptr: *u64) void {
+    child_ptr.* +%= 50;
+}
+
+noinline fn sroaExerciseCopyAndConstMethod(n: u64) SroaPairWithZero {
+    var a: SroaPairWithZero = .{ .x = n +% 1, .y = @truncate(n *% 3) };
+    var b = a;
+    b.x +%= 10;
+    b.y +%= 20;
+
+    // Loop modifying both `a` and `b` independently + `*const` method calls (`ptr_cast`).
+    var i: u64 = 0;
+    while (i < 8) : (i += 1) {
+        a.x +%= i;
+        b.y +%= @truncate(i *% 2);
+        if ((i & 1) == 0) {
+            a.y +%= @truncate(b.readSum() & 0xff);
+        }
+    }
+
+    // Pass SROA'd struct by value to a `noinline` callee and verify `a` was not mutated by `b`.
+    const from_b = sroaConsumePair(b);
+    return .{
+        .x = a.x ^ from_b,
+        .y = a.y,
+    };
+}
+
+noinline fn sroaExerciseQuadAndNested(seed: u64) u64 {
+    var q: SroaQuad = .{
+        .a = seed,
+        .b = seed +% 1,
+        .c = @truncate(seed +% 2),
+        .d = @truncate(seed +% 3),
+    };
+    var outer: SroaOuter = .{
+        .inner = .{ .x = seed *% 5, .y = @truncate(seed *% 7) },
+        .tag = @truncate(seed),
+    };
+
+    var i: u64 = 0;
+    while (i < 16) : (i += 1) {
+        q.a +%= q.b ^ i;
+        q.b +%= @as(u64, q.c);
+        q.c +%= @as(u32, q.d);
+        q.d +%= 1;
+
+        outer.inner.x +%= q.a & 0xff;
+        outer.inner.y +%= @truncate(outer.tag);
+        outer.tag +%= 3;
+    }
+    return q.a ^ q.b ^ @as(u64, q.c) ^ @as(u64, q.d) ^ outer.inner.readSum() ^ @as(u64, outer.tag);
+}
+
+noinline fn sroaExerciseEscaped(seed: u64) u64 {
+    // Escapes via `noinline` pointer mutator (must NOT be mis-split).
+    var p: SroaPairWithZero = .{ .x = seed, .y = @truncate(seed +% 1) };
+    sroaMutatePairPtr(&p);
+    const r1 = p.readSum();
+
+    // Field pointer escapes to a `noinline` mutator (must NOT be mis-split!).
+    var parent: SroaParent = .{
+        .header = seed *% 11,
+        .child = seed *% 13,
+        .footer = seed *% 17,
+    };
+    sroaMutateFieldPtr(&parent.child);
+    const r2 = parent.header +% parent.child +% parent.footer;
+    return r1 +% r2;
+}
+
+test "sroa: 2/3/4-field structs, zero-sized fields, copies, const methods, nested, and escapes" {
+    // 1. Copy independence + `*const` method + return + `noinline` by-value pass
+    const res = sroaExerciseCopyAndConstMethod(42);
+    // Compute expected directly without optimization ambiguity
+    var ref_a_x: u64 = 43;
+    var ref_a_y: u32 = 126;
+    const ref_b_x: u64 = 53;
+    var ref_b_y: u32 = 146;
+    var i: u64 = 0;
+    while (i < 8) : (i += 1) {
+        ref_a_x +%= i;
+        ref_b_y +%= @truncate(i *% 2);
+        if ((i & 1) == 0) {
+            ref_a_y +%= @truncate((ref_b_x +% @as(u64, ref_b_y)) & 0xff);
+        }
+    }
+    const ref_from_b = ref_b_x *% 3 +% @as(u64, ref_b_y) *% 5;
+    try testing.expectEqual(ref_a_x ^ ref_from_b, res.x);
+    try testing.expectEqual(ref_a_y, res.y);
+
+    // 2. 4-field struct + nested struct with zero-sized fields
+    var qa: u64 = 19;
+    var qb: u64 = 20;
+    var qc: u32 = 21;
+    var qd: u16 = 22;
+    var ox: u64 = 95;
+    var oy: u32 = 133;
+    var otag: u8 = 19;
+    for (0..16) |k| {
+        qa +%= qb ^ k;
+        qb +%= @as(u64, qc);
+        qc +%= @as(u32, qd);
+        qd +%= 1;
+        ox +%= qa & 0xff;
+        oy +%= @as(u32, otag);
+        otag +%= 3;
+    }
+    const expected_qn = qa ^ qb ^ @as(u64, qc) ^ @as(u64, qd) ^ (ox +% @as(u64, oy)) ^ @as(u64, otag);
+    try testing.expectEqual(expected_qn, sroaExerciseQuadAndNested(19));
+
+    // 3. Escaped structs (`noinline` struct pointer & field pointer mutators)
+    const seed: u64 = 77;
+    const expected_esc = ((seed +% 100) +% @as(u64, @as(u32, @truncate(seed +% 1)) +% 7)) +%
+        (seed *% 11 +% (seed *% 13 +% 50) +% seed *% 17);
+    try testing.expectEqual(expected_esc, sroaExerciseEscaped(seed));
+}
+
+// ============================================================================
+// 29. UnwrapBlock: block(!T)+try/catch and block(?T)+is_non_null/is_null
+// ============================================================================
+
+const UnwrapErr = error{ FailA, FailB, OutOfRange };
+
+const UnwrapBig = struct {
+    k: u64,
+    v: u64,
+    tag: u32,
+    found: bool,
+};
+
+noinline fn unwrapExternalMaybeFail(x: u64) UnwrapErr!UnwrapBig {
+    if (x == 13) return error.FailB;
+    if (x == 99) return error.OutOfRange;
+    return .{ .k = x, .v = x *% 11, .tag = @truncate(x ^ 0x55), .found = (x & 1) != 0 };
+}
+
+fn unwrapLayer1(x: u64) UnwrapErr!UnwrapBig {
+    if (x == 7) return error.FailA;
+    if (x >= 10) return unwrapExternalMaybeFail(x); // runtime !T passthrough!
+    return .{ .k = x +% 1, .v = x *% 3, .tag = @truncate(x), .found = true };
+}
+
+fn unwrapLayer2(x: u64) UnwrapErr!UnwrapBig {
+    var r = try unwrapLayer1(x);
+    r.v +%= 5;
+    return r;
+}
+
+fn unwrapLayer3(x: u64) UnwrapErr!UnwrapBig {
+    var r = try unwrapLayer2(x);
+    r.k ^= 0xaa;
+    return r;
+}
+
+noinline fn unwrapNestedTryCaller(x: u64) UnwrapErr!u64 {
+    const r = try unwrapLayer3(x);
+    return r.k +% r.v +% @as(u64, r.tag) +% @intFromBool(r.found);
+}
+
+fn unwrapVoidInner(x: u64, out: *u64) UnwrapErr!void {
+    if (x == 0) return error.FailA;
+    if (x == 1) return error.FailB;
+    out.* +%= x *% 7;
+}
+
+noinline fn unwrapVoidTryAndCatch(x: u64, out: *u64) UnwrapErr!u64 {
+    try unwrapVoidInner(x, out);
+    // Also exercise `block(!T) + is_non_err/is_err + cond_br` via `catch`.
+    const caught: u64 = blk: {
+        const res: UnwrapErr!u64 = if (x == 2) error.OutOfRange else x +% 100;
+        break :blk res catch |err| switch (err) {
+            error.OutOfRange => 999,
+            else => 888,
+        };
+    };
+    return out.* +% caught;
+}
+
+noinline fn unwrapExternalOpt(x: u64) ?UnwrapBig {
+    if ((x & 3) == 0) return null;
+    return .{ .k = x, .v = x *% 5, .tag = @truncate(x), .found = true };
+}
+
+fn unwrapFindIndex(slice: []const u64, needle: u64) ?usize {
+    for (slice, 0..) |item, idx| {
+        if (item == needle) return idx;
+    }
+    return null;
+}
+
+fn unwrapFindPtr(slice: []u64, needle: u64) ?*u64 {
+    if (unwrapFindIndex(slice, needle)) |idx| {
+        return &slice[idx];
+    }
+    return null;
+}
+
+noinline fn unwrapOptPatterns(slice: []u64, needle: u64, x: u64, side_log: *u64) u64 {
+    var acc: u64 = 0;
+
+    // 1. `block(?*u64)` + `is_non_null` (exercises `ptr_cast(?*T, *T)` + nested `block(?usize)`!)
+    if (unwrapFindPtr(slice, needle)) |ptr| {
+        ptr.* +%= 10;
+        side_log.* +%= 1;
+        acc +%= ptr.*;
+    } else {
+        side_log.* +%= 100;
+        acc +%= 7;
+    }
+
+    // 2. `block(?BigStruct)` with `is_null` (negated condition) + runtime `?T` passthrough
+    const maybe_big: ?UnwrapBig = blk: {
+        if (x == 1) break :blk null;
+        if (x == 2) break :blk .{ .k = 20, .v = 30, .tag = 4, .found = false };
+        break :blk unwrapExternalOpt(x);
+    };
+    if (maybe_big == null) {
+        side_log.* +%= 1000;
+        acc +%= 33;
+    } else {
+        const b = maybe_big.?;
+        side_log.* +%= 10;
+        acc +%= b.k +% b.v +% @as(u64, b.tag);
+    }
+
+    return acc;
+}
+
+fn unwrapAlwaysOk(x: u64) UnwrapErr!u64 {
+    if ((x & 1) == 0) return x +% 11;
+    return x +% 22;
+}
+
+fn unwrapAlwaysNonNull(x: u64) ?u64 {
+    if ((x & 1) == 0) return x *% 3;
+    return x *% 5;
+}
+
+noinline fn unwrapSingleSidedBlocks(x: u64) UnwrapErr!u64 {
+    // All-OK `!u64` block inside a function that CAN error elsewhere (stresses Air.Liveness!)
+    if (x == 42) return error.FailA;
+    const a = try unwrapAlwaysOk(x);
+    // All-non-null `?u64` block
+    const b: u64 = if (unwrapAlwaysNonNull(x)) |v| v +% 1 else 0xdead;
+    return a +% b;
+}
+
+test "unwrap_block: nested !BigStruct try, !void try/catch, ?usize/?*u64/?BigStruct, single-sided" {
+    // 1. Nested !BigStruct + try + runtime !T passthrough
+    try testing.expectError(error.FailA, unwrapNestedTryCaller(7));
+    try testing.expectError(error.FailB, unwrapNestedTryCaller(13));
+    try testing.expectError(error.OutOfRange, unwrapNestedTryCaller(99));
+
+    // x = 4: layer1 -> {5, 12, 4, true}, layer2 -> v=17, layer3 -> k=5^0xaa=175
+    try testing.expectEqual(@as(u64, (5 ^ 0xaa) + 17 + 4 + 1), try unwrapNestedTryCaller(4));
+    // x = 20 (passthrough OK): {20, 220, 20^0x55, false} -> v=225, k=20^0xaa
+    try testing.expectEqual(@as(u64, (20 ^ 0xaa) + 225 + (20 ^ 0x55) + 0), try unwrapNestedTryCaller(20));
+
+    // 2. !void + try + catch
+    var out: u64 = 10;
+    try testing.expectError(error.FailA, unwrapVoidTryAndCatch(0, &out));
+    try testing.expectEqual(@as(u64, 10), out);
+    try testing.expectError(error.FailB, unwrapVoidTryAndCatch(1, &out));
+    try testing.expectEqual(@as(u64, 10), out);
+    try testing.expectEqual(@as(u64, (10 + 14) + 999), try unwrapVoidTryAndCatch(2, &out));
+    try testing.expectEqual(@as(u64, 24), out);
+    try testing.expectEqual(@as(u64, (24 + 35) + 105), try unwrapVoidTryAndCatch(5, &out));
+
+    // 3. ?usize + ?*u64 (ptr_cast) + ?BigStruct (is_null + passthrough)
+    var buf = [_]u64{ 10, 20, 30, 40 };
+    var log: u64 = 0;
+    // Hit needle=30 (becomes 40), x=1 (null)
+    try testing.expectEqual(@as(u64, 40 + 33), unwrapOptPatterns(&buf, 30, 1, &log));
+    try testing.expectEqual(@as(u64, 40), buf[2]);
+    try testing.expectEqual(@as(u64, 1 + 1000), log);
+
+    // Miss needle=99, x=2 (inline non-null)
+    log = 0;
+    try testing.expectEqual(@as(u64, 7 + 20 + 30 + 4), unwrapOptPatterns(&buf, 99, 2, &log));
+    try testing.expectEqual(@as(u64, 100 + 10), log);
+
+    // Hit needle=10 (becomes 20), x=8 (passthrough null: 8&3==0)
+    log = 0;
+    try testing.expectEqual(@as(u64, 20 + 33), unwrapOptPatterns(&buf, 10, 8, &log));
+    try testing.expectEqual(@as(u64, 1 + 1000), log);
+
+    // Miss needle=99, x=9 (passthrough non-null: {9, 45, 9, true})
+    log = 0;
+    try testing.expectEqual(@as(u64, 7 + 9 + 45 + 9), unwrapOptPatterns(&buf, 99, 9, &log));
+    try testing.expectEqual(@as(u64, 100 + 10), log);
+
+    // 4. All-OK !T and all-non-null ?T single-sided blocks
+    try testing.expectError(error.FailA, unwrapSingleSidedBlocks(42));
+    try testing.expectEqual(@as(u64, (6 + 11) + (6 * 3 + 1)), try unwrapSingleSidedBlocks(6));
+    try testing.expectEqual(@as(u64, (7 + 22) + (7 * 5 + 1)), try unwrapSingleSidedBlocks(7));
+}
+
+// ============================================================================
+// 26. Cross-Call Callee-Saved Pinning + Tagged-Union Load Splitting + ?Union Unwrap
+// ============================================================================
+
+const TestTreeNode = union(enum) {
+    lit: i64,
+    add: struct { lhs: u32, rhs: u32 },
+    sub: struct { lhs: u32, rhs: u32 },
+    mux: struct { cond: u32, t: u32, f: u32 },
+};
+
+const TestTreeErr = error{OutOfBounds};
+
+noinline fn evalTestTree(nodes: []const TestTreeNode, idx: u32) TestTreeErr!i64 {
+    if (idx >= nodes.len) return error.OutOfBounds;
+    return switch (nodes[idx]) {
+        .lit => |v| v,
+        .add => |b| (try evalTestTree(nodes, b.lhs)) +% (try evalTestTree(nodes, b.rhs)),
+        .sub => |b| (try evalTestTree(nodes, b.lhs)) -% (try evalTestTree(nodes, b.rhs)),
+        .mux => |m| if ((try evalTestTree(nodes, m.cond)) & 1 != 0)
+            try evalTestTree(nodes, m.t)
+        else
+            try evalTestTree(nodes, m.f),
+    };
+}
+
+/// Alias-safety regression test: mutates `nodes[idx]` AFTER loading `const node = nodes[idx]`.
+/// Tagged-union load splitting MUST NOT move tag/payload loads past the intervening store!
+noinline fn unionLoadAliasSafety(nodes: []TestTreeNode, idx: usize) i64 {
+    const node = nodes[idx];
+    nodes[idx] = .{ .lit = -999999 };
+    return switch (node) {
+        .lit => |v| v,
+        .add => |b| @as(i64, b.lhs) + @as(i64, b.rhs),
+        .sub => |b| @as(i64, b.lhs) - @as(i64, b.rhs),
+        .mux => |m| @as(i64, m.cond) + @as(i64, m.t) + @as(i64, m.f),
+    };
+}
+
+const MiniTok = union(enum) {
+    ident: u32,
+    num: u64,
+    sym: u8,
+};
+
+fn miniScanNext(buf: []const u8, pos: *usize) ?MiniTok {
+    if (pos.* >= buf.len) return null;
+    const c = buf[pos.*];
+    pos.* += 1;
+    if (c >= 'a' and c <= 'z') return .{ .ident = @as(u32, c) *% 31 };
+    if (c >= '0' and c <= '9') return .{ .num = @as(u64, c - '0') *% 100 };
+    return .{ .sym = c };
+}
+
+noinline fn runMiniScanner(input: []const u8) u64 {
+    var pos: usize = 0;
+    var acc: u64 = 0;
+    while (miniScanNext(input, &pos)) |tok| {
+        switch (tok) {
+            .ident => |h| acc +%= h,
+            .num => |n| acc ^= n,
+            .sym => |s| acc +%= s,
+        }
+    }
+    return acc;
+}
+
+fn maybeOverwriteNull(x: u32) ?MiniTok {
+    var res: ?MiniTok = .{ .ident = x };
+    if ((x & 1) != 0) {
+        res = null;
+    }
+    return res;
+}
+
+noinline fn runMaybeOverwriteNull(x: u32) u64 {
+    if (maybeOverwriteNull(x)) |tok| {
+        return switch (tok) {
+            .ident => |h| h + 10,
+            .num => |n| n,
+            .sym => |s| s,
+        };
+    }
+    return 777;
+}
+
+test "cross-call pinning, tagged-union load splitting (alias-safe), and ?Union unwrap" {
+    // 1. Recursive tree eval (exercises cross-call slice+scalar pinning and union load splitting)
+    const tree = [_]TestTreeNode{
+        .{ .lit = 10 }, // 0
+        .{ .lit = 25 }, // 1
+        .{ .lit = 7 }, // 2 (odd)
+        .{ .lit = 4 }, // 3 (even)
+        .{ .add = .{ .lhs = 0, .rhs = 1 } }, // 4: 35
+        .{ .sub = .{ .lhs = 4, .rhs = 2 } }, // 5: 28
+        .{ .mux = .{ .cond = 2, .t = 5, .f = 0 } }, // 6: odd -> 28
+        .{ .mux = .{ .cond = 3, .t = 5, .f = 1 } }, // 7: even -> 25
+        .{ .add = .{ .lhs = 6, .rhs = 7 } }, // 8: 53
+        .{ .add = .{ .lhs = 0, .rhs = 99 } }, // 9: OOB error
+    };
+    try testing.expectEqual(@as(i64, 10), try evalTestTree(&tree, 0));
+    try testing.expectEqual(@as(i64, 35), try evalTestTree(&tree, 4));
+    try testing.expectEqual(@as(i64, 28), try evalTestTree(&tree, 5));
+    try testing.expectEqual(@as(i64, 28), try evalTestTree(&tree, 6));
+    try testing.expectEqual(@as(i64, 25), try evalTestTree(&tree, 7));
+    try testing.expectEqual(@as(i64, 53), try evalTestTree(&tree, 8));
+    try testing.expectError(error.OutOfBounds, evalTestTree(&tree, 9));
+    try testing.expectError(error.OutOfBounds, evalTestTree(&tree, 100));
+
+    // 2. Tagged-union load splitting alias-safety: mutation after load MUST NOT be observed
+    var mut_nodes = [_]TestTreeNode{
+        .{ .lit = 12345 },
+        .{ .add = .{ .lhs = 40, .rhs = 60 } },
+        .{ .mux = .{ .cond = 3, .t = 4, .f = 5 } },
+    };
+    try testing.expectEqual(@as(i64, 12345), unionLoadAliasSafety(&mut_nodes, 0));
+    try testing.expectEqual(@as(i64, 100), unionLoadAliasSafety(&mut_nodes, 1));
+    try testing.expectEqual(@as(i64, 12), unionLoadAliasSafety(&mut_nodes, 2));
+    // Verify the mutations actually happened
+    try testing.expectEqual(@as(i64, -999999), mut_nodes[0].lit);
+    try testing.expectEqual(@as(i64, -999999), mut_nodes[1].lit);
+    try testing.expectEqual(@as(i64, -999999), mut_nodes[2].lit);
+
+    // 3. ?MiniTok unwrap_block payload-ptr recognition + overwrite-with-null safety
+    const expected_scan: u64 = ((@as(u64, 'a') * 31) ^ 500) + '!' + (@as(u64, 'z') * 31);
+    try testing.expectEqual(expected_scan, runMiniScanner("a5!z"));
+    try testing.expectEqual(@as(u64, 0), runMiniScanner(""));
+    try testing.expectEqual(@as(u64, 14), runMaybeOverwriteNull(4));
+    try testing.expectEqual(@as(u64, 777), runMaybeOverwriteNull(5));
+}

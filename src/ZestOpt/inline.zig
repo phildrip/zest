@@ -16,7 +16,7 @@ const Zcu = @import("../Zcu.zig");
 
 const MAX_TINY_INLINE_INSTS: usize = 32;
 const MAX_INLINE_INSTS: usize = 96;
-const MAX_LOOP_INLINE_INSTS: usize = 192;
+const MAX_LOOP_INLINE_INSTS: usize = 240;
 const MAX_CONST_ARG_INLINE_INSTS: usize = 768;
 const MAX_INLINE_DEPTH: usize = 10;
 const MAX_INLINE_GROWTH: usize = 4096;
