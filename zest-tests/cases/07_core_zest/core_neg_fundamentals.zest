@@ -1,7 +1,7 @@
 // EXPECT-MULTI
 // CORE-ONLY
 // PASS: 0
-// DESC: Compacted 07_core_zest/core_neg_fundamentals (23 cases)
+// DESC: Compacted 07_core_zest/core_neg_fundamentals (24 cases)
 
 const std = @import("std");
 const case_core_hashmap_ref_value_unresolved_kv = struct {
@@ -319,7 +319,8 @@ const case_core_std_concat_raw_alloc = struct {
 };
 
 const case_core_switch_mixed_static_and_local_return = struct {
-    fn bad(flag: bool, other: []const u8) []const u8 {
+    fn bad(flag: bool, first: []const u8, other: []const u8) []const u8 {
+        _ = first;
         return switch (flag) { //~ ERROR: zest.core.return_borrow
             true => "static",
             false => other,
@@ -329,7 +330,28 @@ const case_core_switch_mixed_static_and_local_return = struct {
     pub fn zest_entry() void {
         var f: bool = false;
         std.mem.doNotOptimizeAway(&f);
-        std.mem.doNotOptimizeAway(bad(f, "dyn").len);
+        std.mem.doNotOptimizeAway(bad(f, "first", "dyn").len);
+    }
+};
+
+const case_core_neg_value_method_return_param1_alias = struct {
+    const Stamp = struct {
+        wall: u64,
+        logical: u32,
+
+        fn format(self: Stamp, buf: []u8) []const u8 {
+            if (buf.len == 0) return buf;
+            buf[0] = @truncate(self.wall +% self.logical);
+            return buf[0..1];
+        }
+    };
+
+    pub fn zest_entry() void {
+        const stamp: Stamp = .{ .wall = 42, .logical = 7 };
+        var buf: [16]u8 = @splat(0);
+        const s = stamp.format(&buf);
+        buf[0] = 1; //~ ERROR: zest.core.alias_conflict
+        std.mem.doNotOptimizeAway(s[0]);
     }
 };
 
@@ -357,4 +379,5 @@ pub fn main() void {
     case_core_spoofed_std_names.zest_entry();
     case_core_std_concat_raw_alloc.zest_entry();
     case_core_switch_mixed_static_and_local_return.zest_entry();
+    case_core_neg_value_method_return_param1_alias.zest_entry();
 }

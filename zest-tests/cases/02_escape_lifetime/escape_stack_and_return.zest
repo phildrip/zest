@@ -37,7 +37,7 @@ const case_conditional_escape_branch = struct {
         var local: u32 = 55;
         const p: *const u32 = &local;
         if (cond) {
-            return p; //~ ERROR: zest.core.return_borrow
+            return p; //~ ERROR: zest.core.dangling_return
         }
         return fallback;
     }

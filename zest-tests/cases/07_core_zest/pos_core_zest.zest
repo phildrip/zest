@@ -1,8 +1,8 @@
 // EXPECT-OK
-// CHECKS: 9
+// CHECKS: 10
 // CORE-ONLY
 // PASS: 0
-// DESC: Compacted 07_core_zest/pos_core_zest (9 cases)
+// DESC: Compacted 07_core_zest/pos_core_zest (10 cases)
 
 const std = @import("std");
 const case_core_loop_elem_init_then_read = struct {
@@ -305,6 +305,26 @@ const case_core_pos_union_payload_and_opt_borrow = struct {
     }
 };
 
+const case_core_pos_value_method_return_param1 = struct {
+    const Stamp = struct {
+        wall: u64,
+        logical: u32,
+
+        fn format(self: Stamp, buf: []u8) []const u8 {
+            if (buf.len == 0) return buf;
+            buf[0] = @truncate(self.wall +% self.logical);
+            return buf[0..1];
+        }
+    };
+
+    pub fn zest_entry() void {
+        const stamp: Stamp = .{ .wall = 42, .logical = 7 };
+        var buf: [16]u8 = @splat(0);
+        const s = stamp.format(&buf);
+        std.mem.doNotOptimizeAway(s[0]);
+    }
+};
+
 pub fn main() void {
     case_core_loop_elem_init_then_read.zest_entry();
     case_core_loop_full_for_init_then_read_array.zest_entry() catch {};
@@ -315,4 +335,5 @@ pub fn main() void {
     case_core_pos_packed_struct_and_array_hash_map.zest_entry();
     case_core_pos_crypto_hash_out_buf.zest_entry();
     case_core_pos_union_payload_and_opt_borrow.zest_entry();
+    case_core_pos_value_method_return_param1.zest_entry();
 }
