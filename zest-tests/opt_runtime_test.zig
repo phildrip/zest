@@ -1370,3 +1370,170 @@ test "IES caller inlining, mutual recursion, full const-loop unrolling, and Mult
     }
     try testing.expectEqual(exp_mal, got_mal);
 }
+
+// ============================================================================
+// 11. u128/i128 Shifts, Widening Casts/Multiplies, and Wyhash.hash
+// ============================================================================
+
+noinline fn u128ShrFull(x: u128, comptime k: u7) u128 {
+    return x >> k;
+}
+
+noinline fn u128ShrTruncU64(x: u128, comptime k: u7) u64 {
+    return @truncate(x >> k);
+}
+
+noinline fn u128ShrTruncI64(x: u128, comptime k: u7) i64 {
+    return @truncate(@as(i128, @bitCast(x >> k)));
+}
+
+noinline fn u128ShrMultiUse(x: u128, comptime k: u7) struct { full: u128, lo: u64 } {
+    const shifted = x >> k;
+    return .{
+        .full = shifted +% 1,
+        .lo = @truncate(shifted),
+    };
+}
+
+noinline fn i128ShrFull(x: i128, comptime k: u7) i128 {
+    return x >> k;
+}
+
+noinline fn i128ShrTruncI64(x: i128, comptime k: u7) i64 {
+    return @truncate(x >> k);
+}
+
+noinline fn i128ShrTruncU64(x: i128, comptime k: u7) u64 {
+    return @truncate(@as(u128, @bitCast(x >> k)));
+}
+
+noinline fn i128ShrMultiUse(x: i128, comptime k: u7) struct { full: i128, lo: i64 } {
+    const shifted = x >> k;
+    return .{
+        .full = shifted +% 1,
+        .lo = @truncate(shifted),
+    };
+}
+
+noinline fn mumRuntime(a: u64, b: u64) u64 {
+    const x: u128 = @as(u128, a) *% @as(u128, b);
+    return @as(u64, @truncate(x)) ^ @as(u64, @truncate(x >> 64));
+}
+
+noinline fn mumConstRhs(a: u64) u64 {
+    const x: u128 = @as(u128, a) *% @as(u128, 0xe7037ed1a0b428db);
+    return @as(u64, @truncate(x)) ^ @as(u64, @truncate(x >> 64));
+}
+
+noinline fn wyhashRuntime(seed: u64, data: []const u8) u64 {
+    return std.hash.Wyhash.hash(seed, data);
+}
+
+test "u128/i128 shifts, widening multiplies, and Wyhash.hash" {
+    const u_vals = [_]u128{
+        0,
+        1,
+        std.math.maxInt(u64),
+        (@as(u128, 1) << 64),
+        (@as(u128, 0x123456789ABCDEF0) << 64) | 0xFEDCBA9876543210,
+        (@as(u128, 0x8000000000000001) << 64) | 0x7FFFFFFFFFFFFFFE,
+        std.math.maxInt(u128),
+    };
+
+    inline for ([_]u7{ 0, 1, 63, 64, 65, 127 }) |k| {
+        for (u_vals) |x| {
+            const exp: u128 = if (k == 0) x else if (k < 64)
+                x >> k
+            else if (k == 64)
+                @as(u128, @as(u64, @truncate(x >> 64)))
+            else
+                @as(u128, @as(u64, @truncate(x >> 64)) >> @intCast(k - 64));
+            try testing.expectEqual(exp, u128ShrFull(x, k));
+            try testing.expectEqual(@as(u64, @truncate(exp)), u128ShrTruncU64(x, k));
+            try testing.expectEqual(@as(i64, @bitCast(@as(u64, @truncate(exp)))), u128ShrTruncI64(x, k));
+            const mu = u128ShrMultiUse(x, k);
+            try testing.expectEqual(exp +% 1, mu.full);
+            try testing.expectEqual(@as(u64, @truncate(exp)), mu.lo);
+        }
+    }
+
+    const i_vals = [_]i128{
+        0,
+        1,
+        -1,
+        std.math.maxInt(i64),
+        std.math.minInt(i64),
+        std.math.maxInt(i128),
+        std.math.minInt(i128),
+        @as(i128, 0x123456789ABCDEF0) << 64 | 0xFEDCBA9876543210,
+        -(@as(i128, 0x123456789ABCDEF0) << 64 | 0xFEDCBA9876543210),
+        -(@as(i128, 1) << 64),
+        -(@as(i128, 1) << 64) + 1,
+        -(@as(i128, 1) << 64) - 1,
+    };
+
+    inline for ([_]u7{ 0, 1, 63, 64, 65, 127 }) |k| {
+        for (i_vals) |x| {
+            // Compute exact reference via bit-level arithmetic right shift.
+            const exp: i128 = blk: {
+                if (k == 0) break :blk x;
+                const u: u128 = @bitCast(x);
+                const logical: u128 = u >> k;
+                if (x < 0) {
+                    const fill_mask: u128 = ~(@as(u128, std.math.maxInt(u128)) >> k);
+                    break :blk @bitCast(logical | fill_mask);
+                } else {
+                    break :blk @bitCast(logical);
+                }
+            };
+            try testing.expectEqual(exp, i128ShrFull(x, k));
+            try testing.expectEqual(@as(i64, @truncate(exp)), i128ShrTruncI64(x, k));
+            try testing.expectEqual(@as(u64, @truncate(@as(u128, @bitCast(exp)))), i128ShrTruncU64(x, k));
+            const mu = i128ShrMultiUse(x, k);
+            try testing.expectEqual(exp +% 1, mu.full);
+            try testing.expectEqual(@as(i64, @truncate(exp)), mu.lo);
+        }
+    }
+
+    // Widening multiply (mum) checks
+    try testing.expectEqual(@as(u64, 0), mumRuntime(0, 0x123456789abcdef0));
+    try testing.expectEqual(@as(u64, 0x123456789abcdef0), mumRuntime(1, 0x123456789abcdef0));
+    try testing.expectEqual(
+        comptime blk: {
+            const x: u128 = @as(u128, 0xa0761d6478bd642f) *% @as(u128, 0xe7037ed1a0b428db);
+            break :blk @as(u64, @truncate(x)) ^ @as(u64, @truncate(x >> 64));
+        },
+        mumRuntime(0xa0761d6478bd642f, 0xe7037ed1a0b428db),
+    );
+    try testing.expectEqual(
+        comptime blk: {
+            const x: u128 = @as(u128, 0xa0761d6478bd642f) *% @as(u128, 0xe7037ed1a0b428db);
+            break :blk @as(u64, @truncate(x)) ^ @as(u64, @truncate(x >> 64));
+        },
+        mumConstRhs(0xa0761d6478bd642f),
+    );
+
+    // Official Wyhash test vectors
+    try testing.expectEqual(@as(u64, 0x0409638ee2bde459), wyhashRuntime(0, ""));
+    try testing.expectEqual(@as(u64, 0xa8412d091b5fe0a9), wyhashRuntime(1, "a"));
+    try testing.expectEqual(@as(u64, 0x32dd92e4b2915153), wyhashRuntime(2, "abc"));
+    try testing.expectEqual(@as(u64, 0x8619124089a3a16b), wyhashRuntime(3, "message digest"));
+    try testing.expectEqual(@as(u64, 0x7a43afb61d7f5f40), wyhashRuntime(4, "abcdefghijklmnopqrstuvwxyz"));
+    try testing.expectEqual(@as(u64, 0xff42329b90e50d58), wyhashRuntime(5, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"));
+    try testing.expectEqual(@as(u64, 0xc39cab13b115aad3), wyhashRuntime(6, "12345678901234567890123456789012345678901234567890123456789012345678901234567890"));
+
+    // Wyhash.hash across all requested lengths verified against exact comptime golden values
+    const payload = comptime blk: {
+        var buf: [128]u8 = undefined;
+        for (&buf, 0..) |*b, idx| {
+            b.* = @truncate(idx *% 37 +% 13);
+        }
+        break :blk buf;
+    };
+    const lengths = [_]usize{ 0, 1, 3, 4, 7, 8, 15, 16, 17, 32, 47, 48, 49, 64, 128 };
+    inline for (lengths, 0..) |len, idx| {
+        const seed: u64 = @as(u64, idx) *% 0x9e3779b97f4a7c15;
+        const expected = comptime std.hash.Wyhash.hash(seed, payload[0..len]);
+        try testing.expectEqual(expected, wyhashRuntime(seed, payload[0..len]));
+    }
+}

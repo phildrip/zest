@@ -67,7 +67,7 @@ flattened_blocks: std.DynamicBitSetUnmanaged,
 /// `cond_br` / `switch_br` instructions with constant conditions folded to their taken branch.
 folded_branches: std.AutoHashMapUnmanaged(Air.Inst.Index, FoldedBranch),
 /// Newly synthesized instructions to emit immediately before a target instruction during compaction.
-prepend_before: std.AutoHashMapUnmanaged(Air.Inst.Index, Air.Inst.Index),
+prepend_before: std.AutoHashMapUnmanaged(Air.Inst.Index, std.ArrayListUnmanaged(Air.Inst.Index)),
 /// Tracks whether any instruction was marked dead or hoisted (to skip compaction if nothing changed).
 any_structural_change: bool,
 
@@ -184,6 +184,8 @@ fn runDataflowPass(
         opt.zest_param_alias_of.deinit(gpa);
         opt.field_ptr_of.deinit(gpa);
         opt.folded_branches.deinit(gpa);
+        var it_prep = opt.prepend_before.valueIterator();
+        while (it_prep.next()) |list| list.deinit(gpa);
         opt.prepend_before.deinit(gpa);
     }
 
@@ -231,6 +233,11 @@ fn runDataflowPass(
     // `slice_elem_ptr`) into `ptr_slice_ptr_ptr` + `load([*]T)` + `ptr_elem_val`/`ptr_elem_ptr`,
     // eliminating 16-byte `vmovdqu` slice loads and stack spills on every `self.slice[i]` access!
     try opt.lowerSliceLoads();
+
+    // Step 4c: Lower 128-bit integer right-shifts by constant 64..127 (and fuse `trunc(u64/i64, x >> k)`)
+    // to straight-line 64-bit `[2]u64`/`[2]i64` bitcast/extract operations, eliminating slow multi-word
+    // `shrd` shift loops (e.g. in `Wyhash.hash`).
+    try opt.lowerU128Ops();
 
     // Step 5: Top-down Loop-Invariant Code Motion (LICM) for pure, always-safe ops.
     if (!is_second_pass) {
@@ -2000,6 +2007,24 @@ fn tryFoldAlgebraic(opt: *const ZestOpt, inst: Air.Inst.Index) Allocator.Error!?
                 return ty_op.operand;
             }
         },
+        .int_cast => {
+            const ty_op = data.ty_op;
+            const src_ty = opt.air.typeOf(ty_op.operand, ip);
+            if (ty_op.ty.toIntern() == src_ty.toIntern()) {
+                return ty_op.operand;
+            }
+            if (ty_op.ty.zigTypeTag(zcu) == .int and src_ty.zigTypeTag(zcu) == .int) {
+                const dst_info = ty_op.ty.intInfo(zcu);
+                const src_info = src_ty.intInfo(zcu);
+                if (dst_info.signedness == .unsigned and src_info.signedness == .unsigned and
+                    src_info.bits <= 64 and dst_info.bits >= src_info.bits)
+                {
+                    if (getConstU64(zcu, ty_op.operand)) |val| {
+                        return try opt.pt.intRef(ty_op.ty, val);
+                    }
+                }
+            }
+        },
         .slice_ptr => {
             const ty_op = data.ty_op;
             if (ty_op.operand.toIndexAllowNone()) |op_idx| {
@@ -2574,7 +2599,7 @@ fn lowerSliceLoads(opt: *ZestOpt) Allocator.Error!void {
         opt.air.instructions.items(.data)[raw_idx] = .{
             .ty_op = .{ .ty = elem_ptr_ty, .operand = ptr_ptr_idx.toRef() },
         };
-        try opt.prepend_before.put(opt.gpa, load_inst, ptr_ptr_idx);
+        try opt.appendPrependBefore(load_inst, ptr_ptr_idx);
         lowered.set(raw_idx);
         any_lowered = true;
     }
@@ -2582,6 +2607,278 @@ fn lowerSliceLoads(opt: *ZestOpt) Allocator.Error!void {
     if (any_lowered) {
         opt.air.instructions = opt.air_instructions.slice();
         opt.rewriteSliceLoadUsersBody(opt.air.getMainBody(), &lowered);
+        opt.any_structural_change = true;
+    }
+}
+
+fn appendPrependBefore(opt: *ZestOpt, anchor: Air.Inst.Index, inst: Air.Inst.Index) Allocator.Error!void {
+    const gop = try opt.prepend_before.getOrPut(opt.gpa, anchor);
+    if (!gop.found_existing) gop.value_ptr.* = .empty;
+    try gop.value_ptr.append(opt.gpa, inst);
+}
+
+fn emitInstBefore(opt: *ZestOpt, anchor: Air.Inst.Index, inst_val: Air.Inst) Allocator.Error!Air.Inst.Index {
+    const new_idx: Air.Inst.Index = @fromBackingInt(@as(u32, @intCast(opt.air_instructions.len)));
+    try opt.air_instructions.append(opt.gpa, inst_val);
+    opt.air.instructions = opt.air_instructions.slice();
+    try opt.appendPrependBefore(anchor, new_idx);
+    return new_idx;
+}
+
+const U128UseCtx = struct {
+    use_counts: []u32,
+};
+
+fn countU128UseCb(ctx: *U128UseCtx, ref_ptr: *Air.Inst.Ref) void {
+    if (ref_ptr.*.toIndexAllowNone()) |idx| {
+        const raw = @backingInt(idx);
+        if (raw < ctx.use_counts.len) {
+            ctx.use_counts[raw] += 1;
+        }
+    }
+}
+
+fn scanU128UsesBody(
+    opt: *const ZestOpt,
+    body: []const Air.Inst.Index,
+    ctx: *U128UseCtx,
+    live_truncs: *std.ArrayListUnmanaged(Air.Inst.Index),
+    shr_candidates: *const std.DynamicBitSetUnmanaged,
+) Allocator.Error!void {
+    const tags = opt.air.instructions.items(.tag);
+    const datas = opt.air.instructions.items(.data);
+    for (body) |inst| {
+        const raw = @backingInt(inst);
+        if (raw < opt.dead.bit_length and opt.dead.isSet(raw)) continue;
+
+        const tag = tags[raw];
+        if (tag == .trunc) {
+            if (datas[raw].ty_op.operand.toIndexAllowNone()) |op_idx| {
+                const op_raw = @backingInt(op_idx);
+                if (op_raw < shr_candidates.bit_length and shr_candidates.isSet(op_raw)) {
+                    try live_truncs.append(opt.gpa, inst);
+                }
+            }
+        }
+
+        forEachOperandAir(opt.pt.zcu, opt.air, inst, ctx, countU128UseCb);
+
+        switch (tag) {
+            .block, .loop => try opt.scanU128UsesBody(opt.air.unwrapBlock(inst).body, ctx, live_truncs, shr_candidates),
+            .dbg_inline_block => try opt.scanU128UsesBody(opt.air.unwrapDbgBlock(inst).body, ctx, live_truncs, shr_candidates),
+            .cond_br => {
+                if (opt.folded_branches.get(inst)) |fb| {
+                    try opt.scanU128UsesBody(opt.getFoldedBranchBody(inst, fb), ctx, live_truncs, shr_candidates);
+                } else {
+                    const cb = opt.air.unwrapCondBr(inst);
+                    try opt.scanU128UsesBody(cb.then_body, ctx, live_truncs, shr_candidates);
+                    try opt.scanU128UsesBody(cb.else_body, ctx, live_truncs, shr_candidates);
+                }
+            },
+            .switch_br, .loop_switch_br => {
+                if (opt.folded_branches.get(inst)) |fb| {
+                    try opt.scanU128UsesBody(opt.getFoldedBranchBody(inst, fb), ctx, live_truncs, shr_candidates);
+                } else {
+                    const sw = opt.air.unwrapSwitch(inst);
+                    var it = sw.iterateCases();
+                    while (it.next()) |case| try opt.scanU128UsesBody(case.body, ctx, live_truncs, shr_candidates);
+                    const eb = it.elseBody();
+                    if (eb.len > 0) try opt.scanU128UsesBody(eb, ctx, live_truncs, shr_candidates);
+                }
+            },
+            .@"try", .try_cold => try opt.scanU128UsesBody(opt.air.unwrapTry(inst).else_body, ctx, live_truncs, shr_candidates),
+            .try_ptr, .try_ptr_cold => try opt.scanU128UsesBody(opt.air.unwrapTryPtr(inst).else_body, ctx, live_truncs, shr_candidates),
+            else => {},
+        }
+    }
+}
+
+fn lowerU128Ops(opt: *ZestOpt) Allocator.Error!void {
+    const zcu = opt.pt.zcu;
+    const ip = &zcu.intern_pool;
+    opt.air.instructions = opt.air_instructions.slice();
+    const inst_count = opt.air.instructions.len;
+    if (inst_count == 0) return;
+
+    var shr_candidates = try std.DynamicBitSetUnmanaged.initEmpty(opt.gpa, inst_count);
+    defer shr_candidates.deinit(opt.gpa);
+
+    var any_shr = false;
+
+    const tags = opt.air.instructions.items(.tag);
+    const datas = opt.air.instructions.items(.data);
+
+    for (tags, 0..) |tag, i| {
+        if (i < opt.dead.bit_length and opt.dead.isSet(i)) continue;
+        if (tag == .shr) {
+            const bin = datas[i].bin_op;
+            if (bin.lhs.toInterned() != null) continue;
+            const lhs_ty = opt.air.typeOf(bin.lhs, ip);
+            if (lhs_ty.zigTypeTag(zcu) != .int) continue;
+            if (lhs_ty.intInfo(zcu).bits != 128) continue;
+            const shift_amt = getConstU64(zcu, bin.rhs) orelse continue;
+            if (shift_amt >= 64 and shift_amt < 128) {
+                shr_candidates.set(i);
+                any_shr = true;
+            }
+        }
+    }
+
+    if (!any_shr) return;
+
+    const endian = zcu.getTarget().cpu.arch.endian();
+    const hi_idx: u64 = if (endian == .little) 1 else 0;
+    const hi_idx_ref = try opt.pt.intRef(Type.usize, hi_idx);
+    const u64_arr_ty = try opt.pt.arrayType(.{ .len = 2, .child = .u64_type });
+    const zero_u64_ref = try opt.pt.intRef(Type.u64, 0);
+
+    var any_changed = false;
+
+    if (any_shr) {
+        const use_counts = try opt.gpa.alloc(u32, inst_count);
+        defer opt.gpa.free(use_counts);
+        @memset(use_counts, 0);
+
+        var live_truncs: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+        defer live_truncs.deinit(opt.gpa);
+
+        var ctx: U128UseCtx = .{ .use_counts = use_counts };
+        try opt.scanU128UsesBody(opt.air.getMainBody(), &ctx, &live_truncs, &shr_candidates);
+
+        const i64_arr_ty = try opt.pt.arrayType(.{ .len = 2, .child = .i64_type });
+        const u6_ty = try opt.pt.intType(.unsigned, 6);
+
+        // Case A: Fuse `trunc(u64/i64, shr(u128/i128, x, k))` where `64 <= k < 128`.
+        for (live_truncs.items) |trunc_inst| {
+            opt.air.instructions = opt.air_instructions.slice();
+            const trunc_raw = @backingInt(trunc_inst);
+            if (trunc_raw < opt.dead.bit_length and opt.dead.isSet(trunc_raw)) continue;
+            const ty_op = opt.air.instructions.items(.data)[trunc_raw].ty_op;
+            const dst_ty = ty_op.ty;
+            if (dst_ty.zigTypeTag(zcu) != .int) continue;
+            const dst_info = dst_ty.intInfo(zcu);
+            if (dst_info.bits != 64) continue;
+
+            const shr_inst = ty_op.operand.toIndexAllowNone() orelse continue;
+            const shr_raw = @backingInt(shr_inst);
+            if (!shr_candidates.isSet(shr_raw)) continue;
+
+            const shr_bin = opt.air.instructions.items(.data)[shr_raw].bin_op;
+            const src_x = shr_bin.lhs;
+            const src_ty = opt.air.typeOf(src_x, ip);
+            const is_signed_src = (src_ty.intInfo(zcu).signedness == .signed);
+            const shift_amt = getConstU64(zcu, shr_bin.rhs) orelse continue;
+
+            if (shift_amt == 64) {
+                // Shifting right by 64 moves bits 64..127 directly into bits 0..63 regardless of signedness.
+                const arr_ty = if (dst_info.signedness == .signed) i64_arr_ty else u64_arr_ty;
+                const arr_idx = try opt.emitInstBefore(trunc_inst, .{
+                    .tag = .bit_cast,
+                    .data = .{ .ty_op = .{ .ty = arr_ty, .operand = src_x } },
+                });
+                opt.air.instructions.items(.tag)[trunc_raw] = .array_elem_val;
+                opt.air.instructions.items(.data)[trunc_raw] = .{
+                    .bin_op = .{ .lhs = arr_idx.toRef(), .rhs = hi_idx_ref },
+                };
+            } else {
+                // 65 <= shift_amt <= 127: extract hi word in source signedness, shift by (k - 64).
+                const arr_ty = if (is_signed_src) i64_arr_ty else u64_arr_ty;
+                const arr_idx = try opt.emitInstBefore(trunc_inst, .{
+                    .tag = .bit_cast,
+                    .data = .{ .ty_op = .{ .ty = arr_ty, .operand = src_x } },
+                });
+                const hi_idx_inst = try opt.emitInstBefore(trunc_inst, .{
+                    .tag = .array_elem_val,
+                    .data = .{ .bin_op = .{ .lhs = arr_idx.toRef(), .rhs = hi_idx_ref } },
+                });
+                const rem_ref = try opt.pt.intRef(u6_ty, shift_amt - 64);
+                if (is_signed_src == (dst_info.signedness == .signed)) {
+                    opt.air.instructions.items(.tag)[trunc_raw] = .shr;
+                    opt.air.instructions.items(.data)[trunc_raw] = .{
+                        .bin_op = .{ .lhs = hi_idx_inst.toRef(), .rhs = rem_ref },
+                    };
+                } else {
+                    const shifted_idx = try opt.emitInstBefore(trunc_inst, .{
+                        .tag = .shr,
+                        .data = .{ .bin_op = .{ .lhs = hi_idx_inst.toRef(), .rhs = rem_ref } },
+                    });
+                    opt.air.instructions.items(.tag)[trunc_raw] = .bit_cast;
+                    opt.air.instructions.items(.data)[trunc_raw] = .{
+                        .ty_op = .{ .ty = dst_ty, .operand = shifted_idx.toRef() },
+                    };
+                }
+            }
+
+            any_changed = true;
+            if (use_counts[shr_raw] > 0) {
+                use_counts[shr_raw] -= 1;
+                if (use_counts[shr_raw] == 0) {
+                    opt.markDead(shr_inst);
+                }
+            }
+        }
+
+        // Case B: Lower remaining live `shr(u128/i128, x, k)` (`64 <= k < 128`) to straight-line 64-bit ops.
+        var shr_it = shr_candidates.iterator(.{});
+        while (shr_it.next()) |shr_raw| {
+            if (shr_raw < opt.dead.bit_length and opt.dead.isSet(shr_raw)) continue;
+            if (use_counts[shr_raw] == 0) continue;
+            opt.air.instructions = opt.air_instructions.slice();
+            const shr_inst: Air.Inst.Index = @fromBackingInt(@as(u32, @intCast(shr_raw)));
+            const shr_bin = opt.air.instructions.items(.data)[shr_raw].bin_op;
+            const src_x = shr_bin.lhs;
+            const src_ty = opt.air.typeOf(src_x, ip);
+            const is_signed = (src_ty.intInfo(zcu).signedness == .signed);
+            const shift_amt = getConstU64(zcu, shr_bin.rhs) orelse continue;
+
+            const arr_ty = if (is_signed) i64_arr_ty else u64_arr_ty;
+            const arr_idx = try opt.emitInstBefore(shr_inst, .{
+                .tag = .bit_cast,
+                .data = .{ .ty_op = .{ .ty = arr_ty, .operand = src_x } },
+            });
+            const hi_inst = try opt.emitInstBefore(shr_inst, .{
+                .tag = .array_elem_val,
+                .data = .{ .bin_op = .{ .lhs = arr_idx.toRef(), .rhs = hi_idx_ref } },
+            });
+            const lo_res_ref: Air.Inst.Ref = if (shift_amt == 64)
+                hi_inst.toRef()
+            else blk: {
+                const rem_ref = try opt.pt.intRef(u6_ty, shift_amt - 64);
+                const shifted_inst = try opt.emitInstBefore(shr_inst, .{
+                    .tag = .shr,
+                    .data = .{ .bin_op = .{ .lhs = hi_inst.toRef(), .rhs = rem_ref } },
+                });
+                break :blk shifted_inst.toRef();
+            };
+            const hi_res_ref: Air.Inst.Ref = if (is_signed) blk: {
+                const s63_ref = try opt.pt.intRef(u6_ty, 63);
+                const sign_inst = try opt.emitInstBefore(shr_inst, .{
+                    .tag = .shr,
+                    .data = .{ .bin_op = .{ .lhs = hi_inst.toRef(), .rhs = s63_ref } },
+                });
+                break :blk sign_inst.toRef();
+            } else zero_u64_ref;
+
+            const extra_payload: u32 = @intCast(opt.air.extra.items.len);
+            if (endian == .little) {
+                try opt.air.extra.appendSlice(opt.gpa, &.{ @backingInt(lo_res_ref), @backingInt(hi_res_ref) });
+            } else {
+                try opt.air.extra.appendSlice(opt.gpa, &.{ @backingInt(hi_res_ref), @backingInt(lo_res_ref) });
+            }
+            const agg_inst = try opt.emitInstBefore(shr_inst, .{
+                .tag = .aggregate_init,
+                .data = .{ .ty_pl = .{ .ty = arr_ty, .payload = extra_payload } },
+            });
+            opt.air.instructions.items(.tag)[shr_raw] = .bit_cast;
+            opt.air.instructions.items(.data)[shr_raw] = .{
+                .ty_op = .{ .ty = src_ty, .operand = agg_inst.toRef() },
+            };
+            any_changed = true;
+        }
+    }
+
+    if (any_changed) {
+        opt.air.instructions = opt.air_instructions.slice();
         opt.any_structural_change = true;
     }
 }
@@ -2623,8 +2920,10 @@ fn markDefinedInLoop(opt: *const ZestOpt, body: []const Air.Inst.Index, defined:
         if (@backingInt(inst) < opt.dead.bit_length and
             (opt.dead.isSet(@backingInt(inst)) or opt.hoisted_set.isSet(@backingInt(inst)))) continue;
         defined.set(@backingInt(inst));
-        if (opt.prepend_before.get(inst)) |prep| {
-            defined.set(@backingInt(prep));
+        if (opt.prepend_before.get(inst)) |prep_list| {
+            for (prep_list.items) |prep| {
+                defined.set(@backingInt(prep));
+            }
         }
         switch (tags[@backingInt(inst)]) {
             .block, .loop => opt.markDefinedInLoop(opt.air.unwrapBlock(inst).body, defined),
@@ -2814,7 +3113,7 @@ fn hoistFromLoopBody(
             }
         }
 
-        if (isLicmSafePure(tag)) {
+        if (isLicmSafePure(tag) and !opt.prepend_before.contains(inst)) {
             if (opt.allOperandsOutsideLoop(inst, defined)) {
                 opt.hoisted_set.set(@backingInt(inst));
                 defined.unset(@backingInt(inst));
@@ -2932,9 +3231,9 @@ fn buildCompactedBody(
             try out.appendSlice(opt.gpa, hoisted.items);
         }
 
-        // If a newly synthesized instruction must precede `inst` (e.g. `ptr_slice_ptr_ptr`), emit it now!
-        if (opt.prepend_before.get(inst)) |prep| {
-            try out.append(opt.gpa, prep);
+        // If newly synthesized instructions must precede `inst`, emit them now!
+        if (opt.prepend_before.get(inst)) |prep_list| {
+            try out.appendSlice(opt.gpa, prep_list.items);
         }
 
         // Recursively compact child bodies of control-flow instructions.
