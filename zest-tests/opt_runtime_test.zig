@@ -598,3 +598,181 @@ test "golden values for 4 benchmark kernels" {
     try testing.expectEqual(@as(u64, 0xf6f8e07907a400), g_slice_sum);
     try testing.expectEqual(@as(u64, 0xaa8f7f2ed235622), g_straight);
 }
+
+// ============================================================================
+// 5. Zest `noalias` Pointer & Struct-Field Forwarding / Invalidation
+// ============================================================================
+
+const Accum = struct {
+    a: u64,
+    b: u64,
+    c: u64,
+};
+
+noinline fn bumpAccum(p: *Accum) void {
+    p.a +%= 100;
+    p.b +%= 200;
+}
+
+noinline fn disjointParamForwardAndInvalidate(dst: *Accum, src: *const Accum) u64 {
+    // Load-to-load CSE on `src.a` and `dst.b`
+    const s0 = src.a;
+    dst.a = dst.a +% s0;
+    const d0 = dst.a; // store-to-load forward
+    const s1 = src.a; // must remain valid across `dst.a` store (disjoint noalias params!)
+    const b0 = dst.b;
+
+    // Call mutates `dst` -> MUST invalidate `dst.a`, `dst.b`, `dst.c`,
+    // while `src` (`*const Accum`) remains immutable!
+    bumpAccum(dst);
+
+    const d_after = dst.a; // MUST NOT forward `d0`!
+    const b_after = dst.b; // MUST NOT forward `b0`!
+    const s2 = src.a;
+
+    // Whole-struct store invalidates old fields and populates new ones:
+    dst.* = .{ .a = d_after +% 1, .b = b_after +% 2, .c = s2 +% 3 };
+    return d0 +% s1 +% b0 +% dst.a +% dst.b +% dst.c;
+}
+
+noinline fn standaloneKalmanUpdate(self: *Kalman, z: f64) f64 {
+    const pred = self.err_cov + self.q;
+    const k = pred / (pred + self.r);
+    self.est = self.est + k * (z - self.est);
+    self.err_cov = (1.0 - k) * pred;
+    return self.est;
+}
+
+test "Zest noalias param field forwarding & invalidation" {
+    var dst: Accum = .{ .a = 10, .b = 20, .c = 30 };
+    const src: Accum = .{ .a = 5, .b = 6, .c = 7 };
+    const res = disjointParamForwardAndInvalidate(&dst, &src);
+    // s0=5, dst.a=15, d0=15, s1=5, b0=20
+    // bumpAccum -> dst.a=115, dst.b=220
+    // d_after=115, b_after=220, s2=5
+    // dst.* = {116, 222, 8}
+    // res = 15 + 5 + 20 + 116 + 222 + 8 = 386
+    try testing.expectEqual(@as(u64, 116), dst.a);
+    try testing.expectEqual(@as(u64, 222), dst.b);
+    try testing.expectEqual(@as(u64, 8), dst.c);
+    try testing.expectEqual(@as(u64, 386), res);
+
+    var kf: Kalman = .{ .est = -60.0, .err_cov = 16.0, .q = 2.0, .r = 36.0 };
+    const out1 = standaloneKalmanUpdate(&kf, -70.0);
+    // pred = 18.0, k = 18 / 54 = 1/3, est = -60 + (1/3)*(-10) = -63.333...
+    try testing.expectApproxEqAbs(@as(f64, -60.0 - 10.0 / 3.0), out1, 1e-12);
+    try testing.expectApproxEqAbs(out1, kf.est, 1e-12);
+    try testing.expectApproxEqAbs(@as(f64, 12.0), kf.err_cov, 1e-12);
+}
+
+// ============================================================================
+// 6. Counted-Loop 4x Unrolling Edge Cases & Strength Reduction
+// ============================================================================
+
+noinline fn unrollSumUsize(n: usize) u64 {
+    var acc: u64 = 0;
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        acc +%= @as(u64, i) *% 4 +% 1;
+    }
+    return acc;
+}
+
+noinline fn unrollNonZeroStart(start: usize, end: usize) u64 {
+    var acc: u64 = 0;
+    var i: usize = start;
+    while (i < end) : (i += 1) {
+        acc +%= @as(u64, i);
+    }
+    return acc;
+}
+
+noinline fn unrollWithEarlyBreak(data: []const u64, stop_val: u64) u64 {
+    var acc: u64 = 0;
+    var i: usize = 0;
+    while (i < data.len) : (i += 1) {
+        if (data[i] == stop_val) break;
+        acc +%= data[i];
+    }
+    return acc;
+}
+
+noinline fn unrollWithContinue(data: []const u64) u64 {
+    var acc: u64 = 0;
+    var i: usize = 0;
+    while (i < data.len) : (i += 1) {
+        if ((data[i] & 1) == 0) continue;
+        acc +%= data[i];
+    }
+    return acc;
+}
+
+noinline fn unrollNearMaxU32(start: u32, bound: u32) u64 {
+    var count: u64 = 0;
+    var i: u32 = start;
+    while (i < bound) : (i += 1) {
+        count +%= @as(u64, i & 0xFF);
+    }
+    return count;
+}
+
+noinline fn unrollNearMaxUsize(start: usize, bound: usize) u64 {
+    var count: u64 = 0;
+    var i: usize = start;
+    while (i < bound) : (i += 1) {
+        count +%= 1;
+    }
+    return count;
+}
+
+noinline fn strengthReducePow2Mul(x: u64, y: i32) u64 {
+    const a = x *% 2;
+    const b = x *% 8;
+    const c = 64 *% x;
+    const d: i32 = y *% 4;
+    return a +% b +% c +% @as(u64, @bitCast(@as(i64, d)));
+}
+
+test "counted-loop 4x unrolling edge cases & strength reduction" {
+    // Test all small & boundary trip counts: 0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 100
+    const counts = [_]usize{ 0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 100 };
+    for (counts) |n| {
+        const expected: u64 = @as(u64, n) *% (@as(u64, n) -% 1) *% 2 +% @as(u64, n);
+        try testing.expectEqual(expected, unrollSumUsize(n));
+    }
+
+    // Non-zero initial `i` (including start > end, start == end, rem 0..3)
+    try testing.expectEqual(@as(u64, 0), unrollNonZeroStart(3, 0));
+    try testing.expectEqual(@as(u64, 0), unrollNonZeroStart(3, 2));
+    try testing.expectEqual(@as(u64, 0), unrollNonZeroStart(3, 3));
+    try testing.expectEqual(@as(u64, 3), unrollNonZeroStart(3, 4));
+    try testing.expectEqual(@as(u64, 3 + 4 + 5), unrollNonZeroStart(3, 6));
+    try testing.expectEqual(@as(u64, 3 + 4 + 5 + 6), unrollNonZeroStart(3, 7));
+    try testing.expectEqual(@as(u64, 3 + 4 + 5 + 6 + 7), unrollNonZeroStart(3, 8));
+    try testing.expectEqual(@as(u64, 3 + 4 + 5 + 6 + 7 + 8 + 9 + 10), unrollNonZeroStart(3, 11));
+
+    // Early break (must NOT be mis-unrolled) & continue (must preserve continue-expr)
+    const vals = [_]u64{ 1, 2, 3, 4, 5, 99, 7, 8, 9, 10 };
+    try testing.expectEqual(@as(u64, 1 + 2 + 3 + 4 + 5), unrollWithEarlyBreak(&vals, 99));
+    try testing.expectEqual(@as(u64, 0), unrollWithEarlyBreak(&vals, 1));
+    try testing.expectEqual(@as(u64, 1 + 3 + 5 + 99 + 7 + 9), unrollWithContinue(&vals));
+
+    // Large bounds near maxInt(u32) and maxInt(usize) (MUST NOT underflow/overflow!)
+    const max32: u32 = std.math.maxInt(u32);
+    try testing.expectEqual(@as(u64, 0), unrollNearMaxU32(max32, max32));
+    // i in [max32-3, max32): low bytes 252, 253, 254 -> sum = 759
+    try testing.expectEqual(@as(u64, 252 + 253 + 254), unrollNearMaxU32(max32 - 3, max32));
+    // i in [max32-4, max32): low bytes 251, 252, 253, 254 -> sum = 1010
+    try testing.expectEqual(@as(u64, 251 + 252 + 253 + 254), unrollNearMaxU32(max32 - 4, max32));
+    // i in [max32-10, max32): low bytes 245..254 -> sum = 2495
+    try testing.expectEqual(@as(u64, 2495), unrollNearMaxU32(max32 - 10, max32));
+
+    const max_us: usize = std.math.maxInt(usize);
+    try testing.expectEqual(@as(u64, 0), unrollNearMaxUsize(max_us, max_us));
+    try testing.expectEqual(@as(u64, 3), unrollNearMaxUsize(max_us - 3, max_us));
+    try testing.expectEqual(@as(u64, 4), unrollNearMaxUsize(max_us - 4, max_us));
+    try testing.expectEqual(@as(u64, 9), unrollNearMaxUsize(max_us - 9, max_us));
+
+    // Power-of-2 multiply strength reduction (unsigned & negative signed)
+    try testing.expectEqual(@as(u64, 74 * 10 - 20), strengthReducePow2Mul(10, -5));
+}
