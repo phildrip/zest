@@ -22,6 +22,7 @@ const UNROLL_FACTOR: usize = 4;
 const MAX_FULL_UNROLL_TRIPS: u64 = 8;
 const MAX_FULL_UNROLL_TOTAL_INSTS: usize = 256;
 const MAX_UNROLL_BODY_INSTS: usize = 64;
+const MAX_SPLIT_REDUCTIONS: usize = 2;
 
 pub fn unrollCountedLoops(pt: Zcu.PerThread, air: *Air) Allocator.Error!void {
     const zcu = pt.zcu;
@@ -31,6 +32,9 @@ pub fn unrollCountedLoops(pt: Zcu.PerThread, air: *Air) Allocator.Error!void {
 
     var counter_allocs = try std.DynamicBitSetUnmanaged.initEmpty(gpa, orig_len);
     defer counter_allocs.deinit(gpa);
+
+    var reduction_allocs = try std.DynamicBitSetUnmanaged.initEmpty(gpa, orig_len);
+    defer reduction_allocs.deinit(gpa);
 
     var slice_allocs = try std.DynamicBitSetUnmanaged.initEmpty(gpa, orig_len);
     defer slice_allocs.deinit(gpa);
@@ -42,6 +46,7 @@ pub fn unrollCountedLoops(pt: Zcu.PerThread, air: *Air) Allocator.Error!void {
         .air = air,
         .air_instructions = air.instructions.toMultiArrayList(),
         .counter_allocs = counter_allocs,
+        .reduction_allocs = reduction_allocs,
         .slice_allocs = slice_allocs,
         .const_alias_of = .empty,
         .slice_len_ptr_of = .empty,
@@ -69,6 +74,7 @@ const UnrollCtx = struct {
     air: *Air,
     air_instructions: std.MultiArrayList(Air.Inst),
     counter_allocs: std.DynamicBitSetUnmanaged,
+    reduction_allocs: std.DynamicBitSetUnmanaged,
     slice_allocs: std.DynamicBitSetUnmanaged,
     const_alias_of: std.AutoHashMapUnmanaged(Air.Inst.Index, Air.Inst.Index),
     slice_len_ptr_of: std.AutoHashMapUnmanaged(Air.Inst.Index, Air.Inst.Index),
@@ -91,6 +97,9 @@ const UnrollCtx = struct {
                         if (info.signedness == .unsigned and (info.bits == 32 or info.bits == 64)) {
                             uctx.counter_allocs.set(i);
                         }
+                        if (info.bits == 8 or info.bits == 16 or info.bits == 32 or info.bits == 64) {
+                            uctx.reduction_allocs.set(i);
+                        }
                     } else if (child_ty.zigTypeTag(zcu) == .pointer and child_ty.ptrSize(zcu) == .slice) {
                         uctx.slice_allocs.set(i);
                     }
@@ -105,11 +114,13 @@ const UnrollCtx = struct {
         const raw = @backingInt(idx);
         if (raw < uctx.counter_allocs.bit_length) {
             uctx.counter_allocs.unset(raw);
+            uctx.reduction_allocs.unset(raw);
             uctx.slice_allocs.unset(raw);
         }
         if (uctx.const_alias_of.get(idx)) |alloc_idx| {
             if (@backingInt(alloc_idx) < uctx.counter_allocs.bit_length) {
                 uctx.counter_allocs.unset(@backingInt(alloc_idx));
+                uctx.reduction_allocs.unset(@backingInt(alloc_idx));
                 uctx.slice_allocs.unset(@backingInt(alloc_idx));
             }
         }
@@ -137,6 +148,7 @@ const UnrollCtx = struct {
                     if (bin.lhs.toIndexAllowNone()) |lhs_idx| {
                         if (uctx.const_alias_of.get(lhs_idx)) |alloc_idx| {
                             uctx.counter_allocs.unset(@backingInt(alloc_idx));
+                            uctx.reduction_allocs.unset(@backingInt(alloc_idx));
                             uctx.slice_allocs.unset(@backingInt(alloc_idx));
                         }
                         if (uctx.slice_len_ptr_of.get(lhs_idx)) |alloc_idx| {
@@ -149,7 +161,9 @@ const UnrollCtx = struct {
                     const ty_op = datas[@backingInt(inst)].ty_op;
                     if (ty_op.operand.toIndexAllowNone()) |op_idx| {
                         const base: ?Air.Inst.Index = if (@backingInt(op_idx) < uctx.counter_allocs.bit_length and
-                            (uctx.counter_allocs.isSet(@backingInt(op_idx)) or uctx.slice_allocs.isSet(@backingInt(op_idx))))
+                            (uctx.counter_allocs.isSet(@backingInt(op_idx)) or
+                                uctx.reduction_allocs.isSet(@backingInt(op_idx)) or
+                                uctx.slice_allocs.isSet(@backingInt(op_idx))))
                             op_idx
                         else
                             uctx.const_alias_of.get(op_idx);
@@ -231,6 +245,222 @@ const UnrollCtx = struct {
             }
         }
         return null;
+    }
+
+    fn resolveReductionAlloc(uctx: *const UnrollCtx, ref: Air.Inst.Ref) ?Air.Inst.Index {
+        const idx = ref.toIndexAllowNone() orelse return null;
+        const raw = @backingInt(idx);
+        if (raw < uctx.reduction_allocs.bit_length and uctx.reduction_allocs.isSet(raw)) return idx;
+        if (uctx.const_alias_of.get(idx)) |alloc_idx| {
+            if (@backingInt(alloc_idx) < uctx.reduction_allocs.bit_length and uctx.reduction_allocs.isSet(@backingInt(alloc_idx))) {
+                return alloc_idx;
+            }
+        }
+        return null;
+    }
+
+    const ReductionInfo = struct {
+        alloc: Air.Inst.Index,
+        elem_ty: Type,
+        op_tag: Air.Inst.Tag,
+        acc_load: Air.Inst.Index,
+        red_op: Air.Inst.Index,
+        acc_store: Air.Inst.Index,
+        alias_inst: ?Air.Inst.Index,
+        rhs_ref: Air.Inst.Ref,
+    };
+
+    const RedVerifyCtx = struct {
+        uctx: *const UnrollCtx,
+        acc: Air.Inst.Index,
+        acc_load: Air.Inst.Index,
+        red_op: Air.Inst.Index,
+        acc_store: Air.Inst.Index,
+        alias_inst: ?Air.Inst.Index,
+        cur_inst: Air.Inst.Index = undefined,
+        ok: bool = true,
+
+        fn checkOperandCb(self: *RedVerifyCtx, ref_ptr: *Air.Inst.Ref) void {
+            if (!self.ok) return;
+            const ref = ref_ptr.*;
+            const idx = ref.toIndexAllowNone() orelse return;
+            const cur = self.cur_inst;
+            const cur_tag = self.uctx.air.instructions.items(.tag)[@backingInt(cur)];
+            if (cur_tag == .dbg_var_val or cur_tag == .dbg_var_ptr or cur_tag == .dbg_arg_inline) return;
+
+            if (self.uctx.resolveReductionAlloc(ref)) |resolved| {
+                if (resolved == self.acc) {
+                    if (cur == self.acc_store and ref == self.acc.toRef()) return;
+                    if (cur == self.acc_load) return;
+                    if (self.alias_inst) |a| {
+                        if (cur == a) return;
+                    }
+                    self.ok = false;
+                    return;
+                }
+            }
+            if (idx == self.acc_load) {
+                if (cur != self.red_op) self.ok = false;
+                return;
+            }
+            if (idx == self.red_op) {
+                if (cur != self.acc_store) self.ok = false;
+                return;
+            }
+            if (self.alias_inst) |a| {
+                if (idx == a and cur != self.acc_load) {
+                    self.ok = false;
+                    return;
+                }
+            }
+        }
+
+        fn scanBody(self: *RedVerifyCtx, body: []const Air.Inst.Index) void {
+            if (!self.ok) return;
+            const zcu = self.uctx.zcu;
+            const tags = self.uctx.air.instructions.items(.tag);
+            for (body) |inst| {
+                self.cur_inst = inst;
+                air_walk.forEachOperandAir(zcu, self.uctx.air, inst, self, checkOperandCb);
+                if (!self.ok) return;
+                switch (tags[@backingInt(inst)]) {
+                    .block => self.scanBody(self.uctx.air.unwrapBlock(inst).body),
+                    .dbg_inline_block => self.scanBody(self.uctx.air.unwrapDbgBlock(inst).body),
+                    .cond_br => {
+                        const cb = self.uctx.air.unwrapCondBr(inst);
+                        self.scanBody(cb.then_body);
+                        self.scanBody(cb.else_body);
+                    },
+                    .switch_br => {
+                        const sw = self.uctx.air.unwrapSwitch(inst);
+                        var it = sw.iterateCases();
+                        while (it.next()) |case| self.scanBody(case.body);
+                        const eb = it.elseBody();
+                        if (eb.len > 0) self.scanBody(eb);
+                    },
+                    else => {},
+                }
+                if (!self.ok) return;
+            }
+        }
+    };
+
+    fn detectReductions(
+        uctx: *const UnrollCtx,
+        i_alloc: Air.Inst.Index,
+        header_insts: []const Air.Inst.Index,
+        iter_body: []const Air.Inst.Index,
+        out: *[MAX_SPLIT_REDUCTIONS]ReductionInfo,
+    ) usize {
+        const zcu = uctx.zcu;
+        const ip = &zcu.intern_pool;
+        const tags = uctx.air.instructions.items(.tag);
+        const datas = uctx.air.instructions.items(.data);
+        var count: usize = 0;
+
+        for (iter_body) |inst| {
+            if (count >= MAX_SPLIT_REDUCTIONS) break;
+            const tag = tags[@backingInt(inst)];
+            if (tag != .store and tag != .store_safe) continue;
+            const store_bin = datas[@backingInt(inst)].bin_op;
+            const acc = store_bin.lhs.toIndexAllowNone() orelse continue;
+            const acc_raw = @backingInt(acc);
+            if (acc == i_alloc) continue;
+            if (acc_raw >= uctx.reduction_allocs.bit_length or !uctx.reduction_allocs.isSet(acc_raw)) continue;
+            if (sliceContains(iter_body, acc)) continue;
+
+            // Avoid duplicate entries for the same accumulator.
+            var dup = false;
+            for (out[0..count]) |existing| {
+                if (existing.alloc == acc) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+
+            const red_op = store_bin.rhs.toIndexAllowNone() orelse continue;
+            if (!sliceContains(iter_body, red_op)) continue;
+            const op_tag = tags[@backingInt(red_op)];
+            switch (op_tag) {
+                .add_wrap, .xor, .bit_or, .bit_and => {},
+                else => continue,
+            }
+
+            const ptr_ty = datas[acc_raw].ty;
+            const elem_ty = ptr_ty.childType(zcu);
+            if (uctx.air.typeOf(red_op.toRef(), ip).toIntern() != elem_ty.toIntern()) continue;
+
+            const op_bin = datas[@backingInt(red_op)].bin_op;
+            if (op_bin.lhs == op_bin.rhs) continue;
+
+            var acc_load_opt: ?Air.Inst.Index = null;
+            var alias_opt: ?Air.Inst.Index = null;
+            var rhs_ref: Air.Inst.Ref = .none;
+            for ([2]struct { cand: Air.Inst.Ref, other: Air.Inst.Ref }{
+                .{ .cand = op_bin.lhs, .other = op_bin.rhs },
+                .{ .cand = op_bin.rhs, .other = op_bin.lhs },
+            }) |pair| {
+                const cand_idx = pair.cand.toIndexAllowNone() orelse continue;
+                if (!sliceContains(iter_body, cand_idx)) continue;
+                if (tags[@backingInt(cand_idx)] != .load) continue;
+                const load_op = datas[@backingInt(cand_idx)].ty_op.operand;
+                if (load_op == acc.toRef()) {
+                    acc_load_opt = cand_idx;
+                    alias_opt = null;
+                    rhs_ref = pair.other;
+                    break;
+                } else if (load_op.toIndexAllowNone()) |alias_idx| {
+                    if (sliceContains(iter_body, alias_idx) and
+                        tags[@backingInt(alias_idx)] == .ptr_cast and
+                        datas[@backingInt(alias_idx)].ty_op.operand == acc.toRef())
+                    {
+                        acc_load_opt = cand_idx;
+                        alias_opt = alias_idx;
+                        rhs_ref = pair.other;
+                        break;
+                    }
+                }
+            }
+            const acc_load = acc_load_opt orelse continue;
+
+            // Verify `acc` is not referenced in `header_insts` and that `acc`, `acc_load`,
+            // `red_op`, and optional `alias_opt` have no other uses anywhere in `iter_body`.
+            var vctx: RedVerifyCtx = .{
+                .uctx = uctx,
+                .acc = acc,
+                .acc_load = acc_load,
+                .red_op = red_op,
+                .acc_store = inst,
+                .alias_inst = alias_opt,
+            };
+            vctx.scanBody(header_insts);
+            vctx.scanBody(iter_body);
+            if (!vctx.ok) continue;
+
+            out[count] = .{
+                .alloc = acc,
+                .elem_ty = elem_ty,
+                .op_tag = op_tag,
+                .acc_load = acc_load,
+                .red_op = red_op,
+                .acc_store = inst,
+                .alias_inst = alias_opt,
+                .rhs_ref = rhs_ref,
+            };
+            count += 1;
+        }
+        return count;
+    }
+
+    fn isSkippedReductionInst(reds: []const ReductionInfo, inst: Air.Inst.Index) bool {
+        for (reds) |r| {
+            if (inst == r.acc_load or inst == r.red_op or inst == r.acc_store) return true;
+            if (r.alias_inst) |a| {
+                if (inst == a) return true;
+            }
+        }
+        return false;
     }
 
     fn visitBody(
@@ -788,7 +1018,7 @@ const UnrollCtx = struct {
             for (bound_setup.items) |h| {
                 const new_h = try uctx.appendInst(uctx.air_instructions.items(.tag)[@backingInt(h)], undefined);
                 base_map[@backingInt(h)] = new_h.toRef();
-                const new_data = try uctx.cloneInstData(h, base_map);
+                const new_data = try uctx.cloneInstData(h, base_map, &.{}, null, undefined, null);
                 uctx.air_instructions.items(.data)[@backingInt(new_h)] = new_data;
                 try new_outer_body.append(uctx.gpa, new_h);
             }
@@ -821,6 +1051,9 @@ const UnrollCtx = struct {
         // ====================================================================
         // Emit the 4x Unrolled Main Loop + Guard + Original Scalar Tail Loop!
         // ====================================================================
+        var reds: [MAX_SPLIT_REDUCTIONS]ReductionInfo = undefined;
+        const num_reds = uctx.detectReductions(i_alloc, header_insts, iter_body_copy, &reds);
+
         const orig_inst_len = uctx.air_instructions.len;
         const base_map = try uctx.gpa.alloc(Air.Inst.Ref, orig_inst_len);
         defer uctx.gpa.free(base_map);
@@ -833,7 +1066,7 @@ const UnrollCtx = struct {
         for (bound_setup.items) |h| {
             const new_h = try uctx.appendInst(uctx.air_instructions.items(.tag)[@backingInt(h)], undefined);
             base_map[@backingInt(h)] = new_h.toRef();
-            const new_data = try uctx.cloneInstData(h, base_map);
+            const new_data = try uctx.cloneInstData(h, base_map, &.{}, null, undefined, null);
             uctx.air_instructions.items(.data)[@backingInt(new_h)] = new_data;
             try new_outer_body.append(uctx.gpa, new_h);
         }
@@ -867,17 +1100,49 @@ const UnrollCtx = struct {
         const unroll_rep = try uctx.appendInst(.repeat, .{ .repeat = .{ .loop_inst = unroll_lp } });
 
         // 4. Clone `iter_body_copy` 4 times consecutively into `unroll_then_body`.
+        //    For any split associative reduction, skip the per-lane `load/op/store` on `acc`
+        //    and combine the 4 lane values in a balanced tree `((r0 op r1) op (r2 op r3))`
+        //    before a single `acc = acc op t0123` update — zero extra allocs, 1-cycle dep!
         var unroll_then_body: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
         defer unroll_then_body.deinit(uctx.gpa);
 
         const copy_map = try uctx.gpa.alloc(Air.Inst.Ref, orig_inst_len);
         defer uctx.gpa.free(copy_map);
 
-        for (0..UNROLL_FACTOR) |_| {
+        const active_reds = reds[0..num_reds];
+        var lane_rhs: [MAX_SPLIT_REDUCTIONS][UNROLL_FACTOR]Air.Inst.Ref = undefined;
+
+        for (0..UNROLL_FACTOR) |lane| {
             @memcpy(copy_map, base_map);
-            try uctx.allocForBody(iter_body_copy, copy_map);
+            const lane_i_ref: Air.Inst.Ref = if (lane == 0)
+                ui_idx.toRef()
+            else blk: {
+                const k_ref = try uctx.pt.intRef(counter_ty, @as(u64, lane));
+                const ik = try uctx.appendInst(.add_wrap, .{ .bin_op = .{ .lhs = ui_idx.toRef(), .rhs = k_ref } });
+                try unroll_then_body.append(uctx.gpa, ik);
+                break :blk ik.toRef();
+            };
+            try uctx.allocForBodySkipping(iter_body_copy, copy_map, active_reds, i_alloc, counter_ty, inc_store, lane_i_ref);
             uctx.air.instructions = uctx.air_instructions.slice();
-            try uctx.cloneBody(iter_body_copy, copy_map, &unroll_then_body);
+            try uctx.cloneBodySkipping(iter_body_copy, copy_map, &unroll_then_body, active_reds, i_alloc, counter_ty, inc_store);
+            for (active_reds, 0..) |red, r_i| {
+                lane_rhs[r_i][lane] = remapRefKeepOuter(copy_map, red.rhs_ref);
+            }
+        }
+
+        const const_4_ctr = try uctx.pt.intRef(counter_ty, @as(u64, UNROLL_FACTOR));
+        const i_next = try uctx.appendInst(.add_wrap, .{ .bin_op = .{ .lhs = ui_idx.toRef(), .rhs = const_4_ctr } });
+        const i_st = try uctx.appendInst(.store, .{ .bin_op = .{ .lhs = i_alloc.toRef(), .rhs = i_next.toRef() } });
+        try unroll_then_body.appendSlice(uctx.gpa, &.{ i_next, i_st });
+
+        for (active_reds, 0..) |red, r_i| {
+            const t01 = try uctx.appendInst(red.op_tag, .{ .bin_op = .{ .lhs = lane_rhs[r_i][0], .rhs = lane_rhs[r_i][1] } });
+            const t23 = try uctx.appendInst(red.op_tag, .{ .bin_op = .{ .lhs = lane_rhs[r_i][2], .rhs = lane_rhs[r_i][3] } });
+            const t0123 = try uctx.appendInst(red.op_tag, .{ .bin_op = .{ .lhs = t01.toRef(), .rhs = t23.toRef() } });
+            const cur = try uctx.appendInst(.load, .{ .ty_op = .{ .ty = red.elem_ty, .operand = red.alloc.toRef() } });
+            const next = try uctx.appendInst(red.op_tag, .{ .bin_op = .{ .lhs = cur.toRef(), .rhs = t0123.toRef() } });
+            const st = try uctx.appendInst(.store, .{ .bin_op = .{ .lhs = red.alloc.toRef(), .rhs = next.toRef() } });
+            try unroll_then_body.appendSlice(uctx.gpa, &.{ t01, t23, t0123, cur, next, st });
         }
         try unroll_then_body.append(uctx.gpa, unroll_cont_br);
 
@@ -962,9 +1227,35 @@ const UnrollCtx = struct {
         body: []const Air.Inst.Index,
         inst_map: []Air.Inst.Ref,
     ) Allocator.Error!void {
+        return uctx.allocForBodySkipping(body, inst_map, &.{}, null, undefined, null, .none);
+    }
+
+    fn allocForBodySkipping(
+        uctx: *UnrollCtx,
+        body: []const Air.Inst.Index,
+        inst_map: []Air.Inst.Ref,
+        skip_reds: []const ReductionInfo,
+        sub_i_alloc: ?Air.Inst.Index,
+        sub_i_ty: Type,
+        skip_inc_store: ?Air.Inst.Index,
+        lane_i_ref: Air.Inst.Ref,
+    ) Allocator.Error!void {
         for (body) |cinst| {
             const ci = @backingInt(cinst);
+            if (isSkippedReductionInst(skip_reds, cinst) or (skip_inc_store != null and cinst == skip_inc_store.?)) {
+                inst_map[ci] = .none;
+                continue;
+            }
             const ctag = uctx.air_instructions.items(.tag)[ci];
+            if (sub_i_alloc) |ia| {
+                if (ctag == .load) {
+                    const ty_op = uctx.air_instructions.items(.data)[ci].ty_op;
+                    if (ty_op.ty.toIntern() == sub_i_ty.toIntern() and uctx.resolveCounterAlloc(ty_op.operand) == ia) {
+                        inst_map[ci] = lane_i_ref;
+                        continue;
+                    }
+                }
+            }
             switch (ctag) {
                 .dbg_stmt, .dbg_empty_stmt, .dbg_var_val, .dbg_var_ptr, .dbg_arg_inline => {
                     inst_map[ci] = .none;
@@ -976,19 +1267,19 @@ const UnrollCtx = struct {
             inst_map[ci] = new_idx.toRef();
             uctx.air.instructions = uctx.air_instructions.slice();
             switch (ctag) {
-                .block => try uctx.allocForBody(uctx.air.unwrapBlock(cinst).body, inst_map),
-                .dbg_inline_block => try uctx.allocForBody(uctx.air.unwrapDbgBlock(cinst).body, inst_map),
+                .block => try uctx.allocForBodySkipping(uctx.air.unwrapBlock(cinst).body, inst_map, skip_reds, sub_i_alloc, sub_i_ty, skip_inc_store, lane_i_ref),
+                .dbg_inline_block => try uctx.allocForBodySkipping(uctx.air.unwrapDbgBlock(cinst).body, inst_map, skip_reds, sub_i_alloc, sub_i_ty, skip_inc_store, lane_i_ref),
                 .cond_br => {
                     const cb = uctx.air.unwrapCondBr(cinst);
-                    try uctx.allocForBody(cb.then_body, inst_map);
-                    try uctx.allocForBody(cb.else_body, inst_map);
+                    try uctx.allocForBodySkipping(cb.then_body, inst_map, skip_reds, sub_i_alloc, sub_i_ty, skip_inc_store, lane_i_ref);
+                    try uctx.allocForBodySkipping(cb.else_body, inst_map, skip_reds, sub_i_alloc, sub_i_ty, skip_inc_store, lane_i_ref);
                 },
                 .switch_br => {
                     const sw = uctx.air.unwrapSwitch(cinst);
                     var it = sw.iterateCases();
-                    while (it.next()) |case| try uctx.allocForBody(case.body, inst_map);
+                    while (it.next()) |case| try uctx.allocForBodySkipping(case.body, inst_map, skip_reds, sub_i_alloc, sub_i_ty, skip_inc_store, lane_i_ref);
                     const eb = it.elseBody();
-                    if (eb.len > 0) try uctx.allocForBody(eb, inst_map);
+                    if (eb.len > 0) try uctx.allocForBodySkipping(eb, inst_map, skip_reds, sub_i_alloc, sub_i_ty, skip_inc_store, lane_i_ref);
                 },
                 else => {},
             }
@@ -1001,18 +1292,40 @@ const UnrollCtx = struct {
         inst_map: []const Air.Inst.Ref,
         out: *std.ArrayListUnmanaged(Air.Inst.Index),
     ) Allocator.Error!void {
+        return uctx.cloneBodySkipping(body, inst_map, out, &.{}, null, undefined, null);
+    }
+
+    fn cloneBodySkipping(
+        uctx: *UnrollCtx,
+        body: []const Air.Inst.Index,
+        inst_map: []const Air.Inst.Ref,
+        out: *std.ArrayListUnmanaged(Air.Inst.Index),
+        skip_reds: []const ReductionInfo,
+        sub_i_alloc: ?Air.Inst.Index,
+        sub_i_ty: Type,
+        skip_inc_store: ?Air.Inst.Index,
+    ) Allocator.Error!void {
         const body_copy = try uctx.gpa.dupe(Air.Inst.Index, body);
         defer uctx.gpa.free(body_copy);
 
         for (body_copy) |cinst| {
+            if (isSkippedReductionInst(skip_reds, cinst) or (skip_inc_store != null and cinst == skip_inc_store.?)) continue;
             const ci = @backingInt(cinst);
             const ctag = uctx.air_instructions.items(.tag)[ci];
+            if (sub_i_alloc) |ia| {
+                if (ctag == .load) {
+                    const ty_op = uctx.air_instructions.items(.data)[ci].ty_op;
+                    if (ty_op.ty.toIntern() == sub_i_ty.toIntern() and uctx.resolveCounterAlloc(ty_op.operand) == ia) {
+                        continue;
+                    }
+                }
+            }
             switch (ctag) {
                 .dbg_stmt, .dbg_empty_stmt, .dbg_var_val, .dbg_var_ptr, .dbg_arg_inline => continue,
                 else => {},
             }
             const new_idx = inst_map[ci].toIndex().?;
-            const new_data = try uctx.cloneInstData(cinst, inst_map);
+            const new_data = try uctx.cloneInstData(cinst, inst_map, skip_reds, sub_i_alloc, sub_i_ty, skip_inc_store);
             uctx.air_instructions.items(.data)[@backingInt(new_idx)] = new_data;
             try out.append(uctx.gpa, new_idx);
         }
@@ -1022,6 +1335,10 @@ const UnrollCtx = struct {
         uctx: *UnrollCtx,
         cinst: Air.Inst.Index,
         inst_map: []const Air.Inst.Ref,
+        skip_reds: []const ReductionInfo,
+        sub_i_alloc: ?Air.Inst.Index,
+        sub_i_ty: Type,
+        skip_inc_store: ?Air.Inst.Index,
     ) Allocator.Error!Air.Inst.Data {
         const ip = &uctx.zcu.intern_pool;
         const ctag = uctx.air_instructions.items(.tag)[@backingInt(cinst)];
@@ -1037,13 +1354,13 @@ const UnrollCtx = struct {
             .block => {
                 var nb: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
                 defer nb.deinit(uctx.gpa);
-                try uctx.cloneBody(uctx.air.unwrapBlock(cinst).body, inst_map, &nb);
+                try uctx.cloneBodySkipping(uctx.air.unwrapBlock(cinst).body, inst_map, &nb, skip_reds, sub_i_alloc, sub_i_ty, skip_inc_store);
                 return .{ .ty_pl = .{ .ty = cdata.ty_pl.ty, .payload = try uctx.appendBlockExtra(nb.items) } };
             },
             .dbg_inline_block => {
                 var nb: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
                 defer nb.deinit(uctx.gpa);
-                try uctx.cloneBody(uctx.air.unwrapDbgBlock(cinst).body, inst_map, &nb);
+                try uctx.cloneBodySkipping(uctx.air.unwrapDbgBlock(cinst).body, inst_map, &nb, skip_reds, sub_i_alloc, sub_i_ty, skip_inc_store);
                 return .{ .ty_pl = .{ .ty = cdata.ty_pl.ty, .payload = try uctx.appendBlockExtra(nb.items) } };
             },
             .cond_br => {
@@ -1055,11 +1372,11 @@ const UnrollCtx = struct {
 
                 var new_then: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
                 defer new_then.deinit(uctx.gpa);
-                try uctx.cloneBody(cb.then_body, inst_map, &new_then);
+                try uctx.cloneBodySkipping(cb.then_body, inst_map, &new_then, skip_reds, sub_i_alloc, sub_i_ty, skip_inc_store);
 
                 var new_else: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
                 defer new_else.deinit(uctx.gpa);
-                try uctx.cloneBody(else_copy, inst_map, &new_else);
+                try uctx.cloneBodySkipping(else_copy, inst_map, &new_else, skip_reds, sub_i_alloc, sub_i_ty, skip_inc_store);
 
                 const start: u32 = @intCast(uctx.air.extra.items.len);
                 try uctx.air.extra.ensureUnusedCapacity(uctx.gpa, 3 + new_then.items.len + new_else.items.len);
@@ -1117,13 +1434,13 @@ const UnrollCtx = struct {
                 for (saved) |sc| {
                     var nb: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
                     errdefer nb.deinit(uctx.gpa);
-                    try uctx.cloneBody(sc.body, inst_map, &nb);
+                    try uctx.cloneBodySkipping(sc.body, inst_map, &nb, skip_reds, sub_i_alloc, sub_i_ty, skip_inc_store);
                     built_bodies[built_n] = nb;
                     built_n += 1;
                 }
                 var new_else: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
                 defer new_else.deinit(uctx.gpa);
-                if (else_copy.len > 0) try uctx.cloneBody(else_copy, inst_map, &new_else);
+                if (else_copy.len > 0) try uctx.cloneBodySkipping(else_copy, inst_map, &new_else, skip_reds, sub_i_alloc, sub_i_ty, skip_inc_store);
 
                 const start: u32 = @intCast(uctx.air.extra.items.len);
                 try uctx.air.extra.append(uctx.gpa, cases_len);

@@ -979,6 +979,9 @@ const FieldLoadCand = struct {
     struct_ty: Type,
     used_mask: u32 = 0,
     has_runtime_extract: bool = false,
+    load_epoch: u32 = 0,
+    sink_safe: bool = true,
+    sink_to_extract: bool = false,
     /// Populated when emitting replacement field loads at the `.load` site:
     field_vals: [32]Air.Inst.Ref = @splat(.none),
 };
@@ -995,6 +998,7 @@ const FieldLoadCtx = struct {
     air_instructions: std.MultiArrayList(Air.Inst),
     strip_dbg_locals: bool,
     orig_inst_count: usize,
+    mem_epoch: u32 = 0,
 
     eligible: std.DynamicBitSetUnmanaged,
     cands: std.AutoHashMapUnmanaged(Air.Inst.Index, FieldLoadCand),
@@ -1082,17 +1086,31 @@ fn lowerStructFieldLoads(
         while (it.next()) |entry| {
             const bi = @backingInt(entry.key_ptr.*);
             if (!ctx.eligible.isSet(bi)) continue;
-            // Split a whole-struct `.load(ptr)` when it extracts 1 field (always strictly
-            // cheaper) or 2 fields from a small (<=16B) struct (e.g. HashMapUnmanaged,
-            // Iterator, slice-like structs). Avoid splitting 3+ field loads of larger
-            // structs (e.g. 24B Record in sort comparators) where hoisting cold field
-            // loads increases register pressure across branches.
+            // Split a whole-struct `.load(ptr)` when it extracts:
+            //  1) 1 field (always strictly cheaper, emitted at `.load` site),
+            //  2) 2 fields from a small (<=16B) struct (emitted at `.load` site), OR
+            //  3) 2-3 scalar fields (<=8B each) from a larger (>16B) struct when no
+            //     memory writes intervene between `.load` and its `.agg_field_val`s —
+            //     sunk directly to each `.agg_field_val` site so cold fields (e.g.
+            //     `Record.tag` in `if (a.key != b.key) ... else a.tag < b.tag`) are
+            //     NEVER loaded on the hot path and zero 24B stack copies are emitted!
             const pc = @popCount(entry.value_ptr.used_mask);
-            const ok_count = pc == 1 or (pc == 2 and entry.value_ptr.struct_ty.abiSize(zcu) <= 16);
-            if (!ok_count or !entry.value_ptr.has_runtime_extract) {
+            const eager_ok = pc == 1 or (pc == 2 and entry.value_ptr.struct_ty.abiSize(zcu) <= 16);
+            const sink_ok = !eager_ok and pc >= 2 and pc <= 3 and entry.value_ptr.sink_safe and blk: {
+                var mask = entry.value_ptr.used_mask;
+                while (mask != 0) {
+                    const fi: u5 = @intCast(@ctz(mask));
+                    mask &= mask - 1;
+                    const fty = entry.value_ptr.struct_ty.fieldType(fi, zcu);
+                    if (fty.hasRuntimeBits(zcu) and fty.abiSize(zcu) > 8) break :blk false;
+                }
+                break :blk true;
+            };
+            if ((!eager_ok and !sink_ok) or !entry.value_ptr.has_runtime_extract) {
                 ctx.eligible.unset(bi);
                 continue;
             }
+            entry.value_ptr.sink_to_extract = sink_ok;
             surviving += 1;
         }
     }
@@ -1115,6 +1133,151 @@ fn lowerStructFieldLoads(
     return true;
 }
 
+fn isReadOnlyForFieldSink(tag: Air.Inst.Tag) bool {
+    return switch (tag) {
+        .arg,
+        .alloc,
+        .load,
+        .agg_field_val,
+        .struct_field_ptr,
+        .struct_field_ptr_index_0,
+        .struct_field_ptr_index_1,
+        .struct_field_ptr_index_2,
+        .struct_field_ptr_index_3,
+        .ptr_add,
+        .ptr_sub,
+        .ptr_elem_ptr,
+        .ptr_elem_val,
+        .ptr_cast,
+        .ptr_from_int,
+        .int_from_ptr,
+        .slice,
+        .slice_ptr,
+        .slice_len,
+        .slice_elem_ptr,
+        .slice_elem_val,
+        .ptr_slice_len_ptr,
+        .ptr_slice_ptr_ptr,
+        .array_elem_val,
+        .array_to_slice,
+        .aggregate_init,
+        .union_init,
+        .get_union_tag,
+        .add,
+        .add_safe,
+        .add_optimized,
+        .add_wrap,
+        .add_sat,
+        .add_with_overflow,
+        .sub,
+        .sub_safe,
+        .sub_optimized,
+        .sub_wrap,
+        .sub_sat,
+        .sub_with_overflow,
+        .mul,
+        .mul_safe,
+        .mul_optimized,
+        .mul_wrap,
+        .mul_sat,
+        .mul_with_overflow,
+        .div_float,
+        .div_float_optimized,
+        .div_trunc,
+        .div_trunc_optimized,
+        .div_floor,
+        .div_floor_optimized,
+        .div_exact,
+        .div_exact_optimized,
+        .div_ceil,
+        .div_ceil_optimized,
+        .rem,
+        .rem_optimized,
+        .mod,
+        .mod_optimized,
+        .bit_and,
+        .bit_or,
+        .xor,
+        .not,
+        .neg,
+        .neg_optimized,
+        .shl,
+        .shl_exact,
+        .shl_sat,
+        .shl_with_overflow,
+        .shr,
+        .shr_exact,
+        .cmp_lt,
+        .cmp_lt_optimized,
+        .cmp_lte,
+        .cmp_lte_optimized,
+        .cmp_eq,
+        .cmp_eq_optimized,
+        .cmp_gte,
+        .cmp_gte_optimized,
+        .cmp_gt,
+        .cmp_gt_optimized,
+        .cmp_neq,
+        .cmp_neq_optimized,
+        .int_cast,
+        .int_cast_safe,
+        .bit_cast,
+        .bit_cast_safe,
+        .trunc,
+        .fpext,
+        .fptrunc,
+        .float_from_int,
+        .int_from_float,
+        .int_from_float_optimized,
+        .int_from_float_safe,
+        .int_from_float_optimized_safe,
+        .select,
+        .min,
+        .max,
+        .clz,
+        .ctz,
+        .popcount,
+        .byte_swap,
+        .bit_reverse,
+        .abs,
+        .is_null,
+        .is_non_null,
+        .is_null_ptr,
+        .is_non_null_ptr,
+        .is_err,
+        .is_non_err,
+        .is_err_ptr,
+        .is_non_err_ptr,
+        .optional_payload,
+        .optional_payload_ptr,
+        .wrap_optional,
+        .unwrap_errunion_payload,
+        .unwrap_errunion_err,
+        .unwrap_errunion_payload_ptr,
+        .unwrap_errunion_err_ptr,
+        .wrap_errunion_payload,
+        .wrap_errunion_err,
+        .block,
+        .dbg_inline_block,
+        .cond_br,
+        .switch_br,
+        .br,
+        .switch_dispatch,
+        .ret,
+        .ret_safe,
+        .ret_load,
+        .trap,
+        .unreach,
+        .dbg_stmt,
+        .dbg_empty_stmt,
+        .dbg_var_val,
+        .dbg_var_ptr,
+        .dbg_arg_inline,
+        => true,
+        else => false,
+    };
+}
+
 fn scanFieldLoadsBody(ctx: *FieldLoadCtx, body: []const Air.Inst.Index) Allocator.Error!void {
     const zcu = ctx.pt.zcu;
     const ip = &zcu.intern_pool;
@@ -1124,6 +1287,9 @@ fn scanFieldLoadsBody(ctx: *FieldLoadCtx, body: []const Air.Inst.Index) Allocato
     for (body) |inst| {
         const bi = @backingInt(inst);
         const tag = tags[bi];
+        if (!isReadOnlyForFieldSink(tag)) {
+            ctx.mem_epoch +%= 1;
+        }
         switch (tag) {
             .load => {
                 const ty_op = datas[bi].ty_op;
@@ -1146,6 +1312,7 @@ fn scanFieldLoadsBody(ctx: *FieldLoadCtx, body: []const Air.Inst.Index) Allocato
                                 .ptr_ref = ty_op.operand,
                                 .ptr_ty = ptr_ty,
                                 .struct_ty = struct_ty,
+                                .load_epoch = ctx.mem_epoch,
                             });
                         }
                     }
@@ -1162,6 +1329,9 @@ fn scanFieldLoadsBody(ctx: *FieldLoadCtx, body: []const Air.Inst.Index) Allocato
                         if (fi < 32 and !cand.struct_ty.structFieldIsComptime(fi, zcu)) {
                             const field_ty = cand.struct_ty.fieldType(fi, zcu);
                             cand.used_mask |= (@as(u32, 1) << @intCast(fi));
+                            if (ctx.mem_epoch != cand.load_epoch) {
+                                cand.sink_safe = false;
+                            }
                             if (field_ty.hasRuntimeBits(zcu)) {
                                 cand.has_runtime_extract = true;
                             }
@@ -1223,6 +1393,47 @@ fn rewriteFieldLoadOperandCallback(ctx: *FieldLoadCtx, ref_ptr: *Air.Inst.Ref) v
     ref_ptr.* = ctx.resolveRepl(ref_ptr.*);
 }
 
+fn emitFieldLoad(
+    ctx: *FieldLoadCtx,
+    cand: *const FieldLoadCand,
+    fi: u5,
+    out: *std.ArrayListUnmanaged(Air.Inst.Index),
+) Allocator.Error!Air.Inst.Ref {
+    const pt = ctx.pt;
+    const zcu = pt.zcu;
+    const field_ty = cand.struct_ty.fieldType(fi, zcu);
+    if (!field_ty.hasRuntimeBits(zcu)) {
+        const opv = (try cand.struct_ty.structFieldValueComptime(pt, fi)).?;
+        return Air.internedToRef(opv.toIntern());
+    }
+    const ptr_ref = ctx.resolveRepl(cand.ptr_ref);
+    const ptr_align = cand.ptr_ty.ptrAlignment(zcu);
+    const is_const = cand.ptr_ty.isConstPtr(zcu);
+    const field_off = cand.struct_ty.structFieldOffset(fi, zcu);
+    const field_align = ptr_align.offset(field_off);
+    const nat_align = field_ty.abiAlignment(zcu);
+    const align_flag: InternPool.Alignment = if (field_align == nat_align) .none else field_align;
+    const field_ptr_ty = try pt.ptrType(.{
+        .child = field_ty.toIntern(),
+        .flags = .{ .size = .one, .is_const = is_const, .alignment = align_flag },
+    });
+    const fp = switch (fi) {
+        0 => try ctx.appendInst(.struct_field_ptr_index_0, .{ .ty_op = .{ .ty = field_ptr_ty, .operand = ptr_ref } }),
+        1 => try ctx.appendInst(.struct_field_ptr_index_1, .{ .ty_op = .{ .ty = field_ptr_ty, .operand = ptr_ref } }),
+        2 => try ctx.appendInst(.struct_field_ptr_index_2, .{ .ty_op = .{ .ty = field_ptr_ty, .operand = ptr_ref } }),
+        3 => try ctx.appendInst(.struct_field_ptr_index_3, .{ .ty_op = .{ .ty = field_ptr_ty, .operand = ptr_ref } }),
+        else => blk: {
+            const payload: u32 = @intCast(ctx.air.extra.items.len);
+            try ctx.air.extra.appendSlice(ctx.gpa, &.{ @backingInt(ptr_ref), @as(u32, fi) });
+            break :blk try ctx.appendInst(.struct_field_ptr, .{ .ty_pl = .{ .ty = field_ptr_ty, .payload = payload } });
+        },
+    };
+    try out.append(ctx.gpa, fp);
+    const fv = try ctx.appendInst(.load, .{ .ty_op = .{ .ty = field_ty, .operand = fp.toRef() } });
+    try out.append(ctx.gpa, fv);
+    return fv.toRef();
+}
+
 fn rewriteFieldLoadsBody(
     ctx: *FieldLoadCtx,
     orig_body: []const Air.Inst.Index,
@@ -1238,42 +1449,14 @@ fn rewriteFieldLoadsBody(
 
         if (tag == .load and bi < ctx.orig_inst_count and ctx.eligible.isSet(bi)) {
             const cand = ctx.cands.getPtr(inst).?;
-            const ptr_ref = ctx.resolveRepl(cand.ptr_ref);
-            const ptr_align = cand.ptr_ty.ptrAlignment(zcu);
-            const is_const = cand.ptr_ty.isConstPtr(zcu);
+            if (cand.sink_to_extract) {
+                continue;
+            }
             var mask = cand.used_mask;
             while (mask != 0) {
                 const fi: u5 = @intCast(@ctz(mask));
                 mask &= mask - 1;
-                const field_ty = cand.struct_ty.fieldType(fi, zcu);
-                if (!field_ty.hasRuntimeBits(zcu)) {
-                    const opv = (try cand.struct_ty.structFieldValueComptime(pt, fi)).?;
-                    cand.field_vals[fi] = Air.internedToRef(opv.toIntern());
-                    continue;
-                }
-                const field_off = cand.struct_ty.structFieldOffset(fi, zcu);
-                const field_align = ptr_align.offset(field_off);
-                const nat_align = field_ty.abiAlignment(zcu);
-                const align_flag: InternPool.Alignment = if (field_align == nat_align) .none else field_align;
-                const field_ptr_ty = try pt.ptrType(.{
-                    .child = field_ty.toIntern(),
-                    .flags = .{ .size = .one, .is_const = is_const, .alignment = align_flag },
-                });
-                const fp = switch (fi) {
-                    0 => try ctx.appendInst(.struct_field_ptr_index_0, .{ .ty_op = .{ .ty = field_ptr_ty, .operand = ptr_ref } }),
-                    1 => try ctx.appendInst(.struct_field_ptr_index_1, .{ .ty_op = .{ .ty = field_ptr_ty, .operand = ptr_ref } }),
-                    2 => try ctx.appendInst(.struct_field_ptr_index_2, .{ .ty_op = .{ .ty = field_ptr_ty, .operand = ptr_ref } }),
-                    3 => try ctx.appendInst(.struct_field_ptr_index_3, .{ .ty_op = .{ .ty = field_ptr_ty, .operand = ptr_ref } }),
-                    else => blk: {
-                        const payload: u32 = @intCast(ctx.air.extra.items.len);
-                        try ctx.air.extra.appendSlice(ctx.gpa, &.{ @backingInt(ptr_ref), @as(u32, fi) });
-                        break :blk try ctx.appendInst(.struct_field_ptr, .{ .ty_pl = .{ .ty = field_ptr_ty, .payload = payload } });
-                    },
-                };
-                try out.append(ctx.gpa, fp);
-                const fv = try ctx.appendInst(.load, .{ .ty_op = .{ .ty = field_ty, .operand = fp.toRef() } });
-                try out.append(ctx.gpa, fv);
-                cand.field_vals[fi] = fv.toRef();
+                cand.field_vals[fi] = try emitFieldLoad(ctx, cand, fi, out);
             }
             continue;
         }
@@ -1282,7 +1465,10 @@ fn rewriteFieldLoadsBody(
             if (ctx.extracts.get(inst)) |ex| {
                 if (ctx.eligible.isSet(@backingInt(ex.load_inst))) {
                     const cand = ctx.cands.get(ex.load_inst).?;
-                    ctx.repl[bi] = cand.field_vals[ex.field_idx];
+                    ctx.repl[bi] = if (cand.sink_to_extract)
+                        try emitFieldLoad(ctx, &cand, ex.field_idx, out)
+                    else
+                        cand.field_vals[ex.field_idx];
                     continue;
                 }
             }

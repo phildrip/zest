@@ -23323,6 +23323,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 var res: [1]Temp = undefined;
                 if (cg.isWideningU64ToU128Mul(ty, bin_op.lhs, bin_op.rhs)) {
                     try cg.selectMulWideU128(&res, ty, &ops);
+                } else if (cg.mulByLeaScale(ty, bin_op.lhs, bin_op.rhs)) |lea_info| {
+                    try cg.selectMulByLea(&res, ty, &ops, lea_info);
                 } else cg.select(&res, &.{ty}, &ops, comptime &.{ .{
                     .src_constraints = .{ .{ .signed_int = .byte }, .{ .signed_int = .byte }, .any },
                     .patterns = &.{
@@ -26263,6 +26265,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 var res: [1]Temp = undefined;
                 if (cg.isWideningU64ToU128Mul(ty, bin_op.lhs, bin_op.rhs)) {
                     try cg.selectMulWideU128(&res, ty, &ops);
+                } else if (cg.mulByLeaScale(ty, bin_op.lhs, bin_op.rhs)) |lea_info| {
+                    try cg.selectMulByLea(&res, ty, &ops, lea_info);
                 } else cg.select(&res, &.{ty}, &ops, comptime &.{ .{
                     .src_constraints = .{ .{ .signed_int = .byte }, .{ .signed_int = .byte }, .any },
                     .patterns = &.{
@@ -178651,6 +178655,104 @@ fn selectMulWideU128(cg: *CodeGen, res: *[1]Temp, ty: Type, ops: *[2]Temp) Inner
     };
 }
 
+const MulLeaInfo = struct {
+    scale: enum { @"2", @"4", @"8" },
+    imm_is_lhs: bool,
+};
+
+fn constMulLeaScale(cg: *CodeGen, ref: Air.Inst.Ref) ?@FieldType(MulLeaInfo, "scale") {
+    const zcu = cg.pt.zcu;
+    const ip_index = ref.toInterned() orelse return null;
+    const val = Value.fromInterned(ip_index);
+    if (val.isUndef(zcu)) return null;
+    var space: Value.BigIntSpace = undefined;
+    const big = val.toBigInt(&space, zcu);
+    const v = big.toInt(u64) catch return null;
+    return switch (v) {
+        3 => .@"2",
+        5 => .@"4",
+        9 => .@"8",
+        else => null,
+    };
+}
+
+fn mulByLeaScale(cg: *CodeGen, ty: Type, lhs: Air.Inst.Ref, rhs: Air.Inst.Ref) ?MulLeaInfo {
+    const zcu = cg.pt.zcu;
+    if (!ty.isInt(zcu)) return null;
+    const info = ty.intInfo(zcu);
+    if (info.bits != 32 and !(info.bits == 64 and cg.target.cpu.arch == .x86_64)) return null;
+    if (cg.constMulLeaScale(rhs)) |scale| return .{ .scale = scale, .imm_is_lhs = false };
+    if (cg.constMulLeaScale(lhs)) |scale| return .{ .scale = scale, .imm_is_lhs = true };
+    return null;
+}
+
+fn selectMulByLea(
+    cg: *CodeGen,
+    res: *[1]Temp,
+    ty: Type,
+    ops: *[2]Temp,
+    lea_info: MulLeaInfo,
+) InnerError!void {
+    switch (lea_info.scale) {
+        inline else => |scale| {
+            const mem_scale: Memory.Scale = switch (scale) {
+                .@"2" => .@"2",
+                .@"4" => .@"4",
+                .@"8" => .@"8",
+            };
+            if (!lea_info.imm_is_lhs) {
+                cg.select(res, &.{ty}, ops, comptime &.{ .{
+                    .src_constraints = .{ .{ .int = .dword }, .{ .int = .dword }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .to_gpr, .imm32, .none } },
+                    },
+                    .dst_temps = .{ .{ .mut_rc = .{ .ref = .src0, .rc = .general_purpose } }, .unused },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .lea, .dst0d, .leasi(.src0d, mem_scale, .src0), ._, ._ },
+                    } },
+                }, .{
+                    .required_features = .{ .@"64bit", null, null, null },
+                    .src_constraints = .{ .{ .int = .qword }, .{ .int = .qword }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .to_gpr, .simm32, .none } },
+                    },
+                    .dst_temps = .{ .{ .mut_rc = .{ .ref = .src0, .rc = .general_purpose } }, .unused },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .lea, .dst0q, .leasi(.src0q, mem_scale, .src0), ._, ._ },
+                    } },
+                } }) catch |err| switch (err) {
+                    error.SelectFailed => unreachable,
+                    else => |e| return e,
+                };
+            } else {
+                cg.select(res, &.{ty}, ops, comptime &.{ .{
+                    .src_constraints = .{ .{ .int = .dword }, .{ .int = .dword }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .imm32, .to_gpr, .none }, .commute = .{ 0, 1 } },
+                    },
+                    .dst_temps = .{ .{ .mut_rc = .{ .ref = .src0, .rc = .general_purpose } }, .unused },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .lea, .dst0d, .leasi(.src0d, mem_scale, .src0), ._, ._ },
+                    } },
+                }, .{
+                    .required_features = .{ .@"64bit", null, null, null },
+                    .src_constraints = .{ .{ .int = .qword }, .{ .int = .qword }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .simm32, .to_gpr, .none }, .commute = .{ 0, 1 } },
+                    },
+                    .dst_temps = .{ .{ .mut_rc = .{ .ref = .src0, .rc = .general_purpose } }, .unused },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .lea, .dst0q, .leasi(.src0q, mem_scale, .src0), ._, ._ },
+                    } },
+                } }) catch |err| switch (err) {
+                    error.SelectFailed => unreachable,
+                    else => |e| return e,
+                };
+            }
+        },
+    }
+}
+
 fn airCondBr(self: *CodeGen, inst: Air.Inst.Index) !void {
     const cond_br = self.air.unwrapCondBr(inst);
     const then_body = cond_br.then_body;
@@ -181710,7 +181812,7 @@ fn genConstMemcpy(
     }
     if (!dst_ptr.isAddress()) return false;
 
-    const sse_reg = if (len >= 16 and cg.hasFeature(.sse))
+    const sse_reg = if ((len >= 16 and cg.hasFeature(.sse)) or (len >= 4 and cg.hasFeature(.sse2)))
         cg.register_manager.tryAllocReg(null, abi.RegisterClass.sse)
     else
         null;
@@ -181738,9 +181840,13 @@ fn genConstMemcpy(
     defer if (src_lock) |l| cg.register_manager.unlockReg(l);
 
     const gp_reg = if (len % 16 != 0 or sse_reg == null)
-        cg.register_manager.tryAllocReg(null, abi.RegisterClass.gp) orelse return false
+        cg.register_manager.tryAllocReg(null, abi.RegisterClass.gp)
     else
         null;
+    const sse_can_finish = sse_reg != null and cg.hasFeature(.sse2) and (len % 4 == 0);
+    if (gp_reg == null and (len % 16 != 0 or sse_reg == null) and !sse_can_finish) {
+        return false;
+    }
 
     const src_ptr: MCValue = src_ptr: {
         const reg = src_reg orelse break :src_ptr orig_src_ptr;
@@ -181763,6 +181869,20 @@ fn genConstMemcpy(
             try cg.memcpyPart(dst_ptr, src_ptr, len, &offset, .{ ._dqu, .mov }, temp_reg, .xword);
         } else if (cg.hasFeature(.sse)) {
             try cg.memcpyPart(dst_ptr, src_ptr, len, &offset, .{ ._ps, .movu }, temp_reg, .xword);
+        }
+        if (gp_reg == null and cg.hasFeature(.sse2)) {
+            const qtag: Mir.Inst.FixedTag = if (cg.hasFeature(.avx)) .{ .v_q, .mov } else .{ ._q, .mov };
+            const dtag: Mir.Inst.FixedTag = if (cg.hasFeature(.avx)) .{ .v_d, .mov } else .{ ._d, .mov };
+            while (len - offset >= 8) {
+                try cg.asmRegisterMemory(qtag, temp_reg.to128(), try src_ptr.deref().mem(cg, .{ .size = .qword, .disp = @intCast(offset) }));
+                try cg.asmMemoryRegister(qtag, try dst_ptr.deref().mem(cg, .{ .size = .qword, .disp = @intCast(offset) }), temp_reg.to128());
+                offset += 8;
+            }
+            while (len - offset >= 4) {
+                try cg.asmRegisterMemory(dtag, temp_reg.to128(), try src_ptr.deref().mem(cg, .{ .size = .dword, .disp = @intCast(offset) }));
+                try cg.asmMemoryRegister(dtag, try dst_ptr.deref().mem(cg, .{ .size = .dword, .disp = @intCast(offset) }), temp_reg.to128());
+                offset += 4;
+            }
         }
     }
 

@@ -3577,3 +3577,174 @@ test "return-block tail distribution, packed-struct bit-test folding, and range/
         try testing.expectEqual(exp, testRangeCheckI8(x));
     }
 }
+
+// ============================================================================
+// 23. x86_64 LEA Mul-by-3/5/9, 4-Way Associative Reduction Splitting,
+//     and Sunk >16B Struct Field Loads (with alias-safety mutation check)
+// ============================================================================
+
+noinline fn mulLeaU32(x: u32) [6]u32 {
+    return .{ x *% 3, 3 *% x, x *% 5, 5 *% x, x *% 9, 9 *% x };
+}
+
+noinline fn mulLeaI32(x: i32) [6]i32 {
+    return .{ x *% 3, 3 *% x, x *% 5, 5 *% x, x *% 9, 9 *% x };
+}
+
+noinline fn mulLeaU64(x: u64) [6]u64 {
+    return .{ x *% 3, 3 *% x, x *% 5, 5 *% x, x *% 9, 9 *% x };
+}
+
+noinline fn mulLeaI64(x: i64) [6]i64 {
+    return .{ x *% 3, 3 *% x, x *% 5, 5 *% x, x *% 9, 9 *% x };
+}
+
+noinline fn mulExactLeaI64(x: i64) i64 {
+    return (x * 3) + (5 * x) + (x * 9);
+}
+
+noinline fn reduceAddWrapU64(data: []const u64, init: u64) u64 {
+    var acc: u64 = init;
+    var i: usize = 0;
+    while (i < data.len) : (i += 1) {
+        acc +%= data[i];
+    }
+    return acc;
+}
+
+noinline fn reduceXorU64(data: []const u64, init: u64) u64 {
+    var acc: u64 = init;
+    var i: usize = 0;
+    while (i < data.len) : (i += 1) {
+        acc ^= data[i];
+    }
+    return acc;
+}
+
+noinline fn reduceBitOrU32(data: []const u32, init: u32) u32 {
+    var acc: u32 = init;
+    var i: usize = 0;
+    while (i < data.len) : (i += 1) {
+        acc |= data[i];
+    }
+    return acc;
+}
+
+noinline fn reduceBitAndI32(data: []const i32, init: i32) i32 {
+    var acc: i32 = init;
+    var i: usize = 0;
+    while (i < data.len) : (i += 1) {
+        acc &= data[i];
+    }
+    return acc;
+}
+
+const BigRecord24 = struct {
+    key: u64,
+    val: u64,
+    tag: u32,
+    flags: u32,
+};
+
+noinline fn bigRecordLessThan(a_ptr: *const BigRecord24, b_ptr: *const BigRecord24) bool {
+    const a = a_ptr.*;
+    const b = b_ptr.*;
+    if (a.key != b.key) return a.key < b.key;
+    return a.tag < b.tag;
+}
+
+noinline fn bigRecordLoadThenMutate(rec: *BigRecord24) u64 {
+    // Whole-struct load BEFORE mutation: must NOT sink field loads past the store!
+    const snap = rec.*;
+    rec.key = 0xdeadbeef;
+    rec.tag = 0xbad0cafe;
+    return snap.key +% @as(u64, snap.tag);
+}
+
+test "x86_64 LEA mul 3/5/9, 4-way associative reductions, and sunk >16B field loads" {
+    // 1. LEA mul by 3, 5, 9 on u32, i32, u64, i64 (including wraparound / min / max)
+    const u32_cases = [_]u32{ 0, 1, 2, 7, 0x5555_5555, 0x8000_0000, std.math.maxInt(u32) };
+    for (u32_cases) |x| {
+        const got = mulLeaU32(x);
+        const w: u64 = x;
+        const e3: u32 = @truncate(w * 3);
+        const e5: u32 = @truncate(w * 5);
+        const e9: u32 = @truncate(w * 9);
+        try testing.expectEqual([6]u32{ e3, e3, e5, e5, e9, e9 }, got);
+    }
+
+    const i32_cases = [_]i32{ 0, 1, -1, -7, 42, std.math.minInt(i32), std.math.maxInt(i32) };
+    for (i32_cases) |x| {
+        const got = mulLeaI32(x);
+        const w: i64 = x;
+        const e3: i32 = @truncate(w * 3);
+        const e5: i32 = @truncate(w * 5);
+        const e9: i32 = @truncate(w * 9);
+        try testing.expectEqual([6]i32{ e3, e3, e5, e5, e9, e9 }, got);
+    }
+
+    const u64_cases = [_]u64{ 0, 1, 2, 13, 0x5555_5555_5555_5555, 0x8000_0000_0000_0000, std.math.maxInt(u64) };
+    for (u64_cases) |x| {
+        const got = mulLeaU64(x);
+        const w: u128 = x;
+        const e3: u64 = @truncate(w * 3);
+        const e5: u64 = @truncate(w * 5);
+        const e9: u64 = @truncate(w * 9);
+        try testing.expectEqual([6]u64{ e3, e3, e5, e5, e9, e9 }, got);
+    }
+
+    const i64_cases = [_]i64{ 0, 1, -1, -19, 1234567, std.math.minInt(i64), std.math.maxInt(i64) };
+    for (i64_cases) |x| {
+        const got = mulLeaI64(x);
+        const w: i128 = x;
+        const e3: i64 = @truncate(w * 3);
+        const e5: i64 = @truncate(w * 5);
+        const e9: i64 = @truncate(w * 9);
+        try testing.expectEqual([6]i64{ e3, e3, e5, e5, e9, e9 }, got);
+    }
+    try testing.expectEqual(@as(i64, -170), mulExactLeaI64(-10));
+    try testing.expectEqual(@as(i64, 1700), mulExactLeaI64(100));
+
+    // 2. 4-way associative reduction splitting across edge lengths
+    var data64: [100]u64 = @splat(0);
+    var data32: [100]u32 = @splat(0);
+    var datai32: [100]i32 = @splat(0);
+    for (0..100) |i| {
+        const v = (@as(u64, i) *% 0x9e3779b97f4a7c15) ^ 0x1234_5678_9abc_def0;
+        data64[i] = v;
+        data32[i] = @truncate(v);
+        datai32[i] = @bitCast(@as(u32, 0xffff_ff00) | @as(u32, @intCast(i)));
+    }
+    const lens = [_]usize{ 0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 100 };
+    for (lens) |n| {
+        var exp_add: u64 = 0xfeed_face;
+        var exp_xor: u64 = 0xcafe_babe;
+        var exp_or: u32 = 0x1001;
+        var exp_and: i32 = -1;
+        for (0..n) |i| {
+            exp_add +%= data64[i];
+            exp_xor ^= data64[i];
+            exp_or |= data32[i];
+            exp_and &= datai32[i];
+        }
+        try testing.expectEqual(exp_add, reduceAddWrapU64(data64[0..n], 0xfeed_face));
+        try testing.expectEqual(exp_xor, reduceXorU64(data64[0..n], 0xcafe_babe));
+        try testing.expectEqual(exp_or, reduceBitOrU32(data32[0..n], 0x1001));
+        try testing.expectEqual(exp_and, reduceBitAndI32(datai32[0..n], -1));
+    }
+
+    // 3. Sunk >16B struct field loads + alias-safety mutation test
+    const r1: BigRecord24 = .{ .key = 10, .val = 111, .tag = 5, .flags = 1 };
+    const r2: BigRecord24 = .{ .key = 20, .val = 222, .tag = 1, .flags = 2 };
+    const r3: BigRecord24 = .{ .key = 10, .val = 333, .tag = 9, .flags = 3 };
+    try testing.expect(bigRecordLessThan(&r1, &r2));
+    try testing.expect(!bigRecordLessThan(&r2, &r1));
+    try testing.expect(bigRecordLessThan(&r1, &r3));
+    try testing.expect(!bigRecordLessThan(&r3, &r1));
+    try testing.expect(!bigRecordLessThan(&r1, &r1));
+
+    var mut_rec: BigRecord24 = .{ .key = 42, .val = 999, .tag = 7, .flags = 3 };
+    try testing.expectEqual(@as(u64, 49), bigRecordLoadThenMutate(&mut_rec));
+    try testing.expectEqual(@as(u64, 0xdeadbeef), mut_rec.key);
+    try testing.expectEqual(@as(u32, 0xbad0cafe), mut_rec.tag);
+}
