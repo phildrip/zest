@@ -353,7 +353,7 @@ noinline fn runInliningSuite(seed: u64) TestErr!u64 {
 
     const nested = nestA(seed);
     const fact6 = smallFact(6); // 720
-    const mut_val: u64 = @intFromBool(mutualEven(10)) + @intFromBool(mutualOdd(9)) + @intFromBool(!mutualEven(7));
+    const mut_val: u64 = @as(u64, @intFromBool(mutualEven(10))) + @as(u64, @intFromBool(mutualOdd(9))) + @as(u64, @intFromBool(!mutualEven(7)));
 
     const ni = explicitlyNoinline(seed, 3);
 
@@ -775,4 +775,163 @@ test "counted-loop 4x unrolling edge cases & strength reduction" {
 
     // Power-of-2 multiply strength reduction (unsigned & negative signed)
     try testing.expectEqual(@as(u64, 74 * 10 - 20), strengthReducePow2Mul(10, -5));
+}
+
+// ============================================================================
+// 8. Inliner: .ret_ptr/.ret_load, OPV Parameters, and Unary Bit Ops
+// ============================================================================
+
+const BigStruct = struct {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+};
+
+const EmptyCtx = struct {};
+
+fn makeBigSingle(x: u64, y: u64) BigStruct {
+    return .{
+        .a = x +% 1,
+        .b = y *% 3,
+        .c = x ^ y,
+        .d = (x +% y) *% 7,
+    };
+}
+
+fn makeBigMultiBranch(sel: u32, x: u64) BigStruct {
+    if (sel == 0) {
+        return .{ .a = x, .b = x +% 1, .c = x +% 2, .d = x +% 3 };
+    }
+    if (sel == 1) {
+        return .{ .a = x *% 2, .b = x *% 4, .c = x *% 8, .d = x *% 16 };
+    }
+    return .{ .a = 100, .b = 200, .c = 300, .d = x };
+}
+
+fn makeBigNested(x: u64, y: u64) BigStruct {
+    const p = makeBigSingle(x, y);
+    const q = makeBigMultiBranch(@truncate(x & 1), y);
+    return .{
+        .a = p.a +% q.a,
+        .b = p.b +% q.b,
+        .c = p.c ^ q.c,
+        .d = p.d +% q.d,
+    };
+}
+
+fn returnEmptyCtx(x: *u64) EmptyCtx {
+    x.* +%= 5;
+    return .{};
+}
+
+fn opvFirst(_: void, a: u64, b: u64) u64 {
+    return a *% 3 +% b;
+}
+
+fn opvMiddle(a: u64, _: EmptyCtx, b: u64) u64 {
+    return (a ^ b) +% 11;
+}
+
+fn opvLast(a: u64, b: u64, _: EmptyCtx) u64 {
+    return a +% b *% 5;
+}
+
+fn opvMixed(_: void, a: u64, _: EmptyCtx, b: u64, _: void) u64 {
+    return a *% 13 +% b *% 17;
+}
+
+fn opvAll(_: void, _: EmptyCtx) u64 {
+    return 0xCAFE;
+}
+
+fn bumpSideEffect(counter: *u64) void {
+    counter.* +%= 1;
+}
+
+fn bitOpsRuntime(x: u32, y: u64) u64 {
+    const lz: u64 = @clz(x);
+    const tz: u64 = @ctz(x);
+    const pc: u64 = @popCount(x);
+    const bs: u64 = @byteSwap(x);
+    const br: u64 = @bitReverse(x);
+    const y_bs: u64 = @byteSwap(y);
+    return (lz +% tz +% pc) ^ bs ^ br ^ y_bs;
+}
+
+fn bitOpsSingle(x: u32) u32 {
+    return @bitReverse(x) ^ @byteSwap(x) ^ @as(u32, @clz(x)) ^ @as(u32, @ctz(x)) ^ @as(u32, @popCount(x));
+}
+
+noinline fn runRetPtrOpvBitOpsSuite(x: u64, y: u64, sel: u32) u64 {
+    const s1 = makeBigSingle(x, y);
+    const s2 = makeBigMultiBranch(sel, x);
+    const s3 = makeBigNested(x, y);
+
+    var side: u64 = 0;
+    _ = returnEmptyCtx(&side);
+
+    // OPV params in first, middle, last, mixed, and all-OPV positions,
+    // including a side-effecting void argument at the call site.
+    const o1 = opvFirst(bumpSideEffect(&side), x, y);
+    const o2 = opvMiddle(x, .{}, y);
+    const o3 = opvLast(x, y, .{});
+    const o4 = opvMixed({}, x, .{}, y, {});
+    const o5 = opvAll({}, .{});
+
+    // Unary bit ops with both runtime args and constant args (tests constant-folding after inlining).
+    const b_rt = bitOpsRuntime(@truncate(x), y);
+    const b_const = @as(u64, bitOpsSingle(0x12345678)) +% @as(u64, bitOpsSingle(0));
+
+    return (s1.a +% s1.b +% s1.c +% s1.d) ^
+        (s2.a +% s2.b +% s2.c +% s2.d) ^
+        (s3.a +% s3.b +% s3.c +% s3.d) ^
+        (o1 +% o2 +% o3 +% o4 +% o5 +% side) ^
+        b_rt ^ b_const;
+}
+
+test "inliner: ret_ptr/ret_load structs, OPV params, and unary bit ops" {
+    // Direct checks on struct-returning callees
+    const s1 = makeBigSingle(10, 20);
+    try testing.expectEqual(@as(u64, 11), s1.a);
+    try testing.expectEqual(@as(u64, 60), s1.b);
+    try testing.expectEqual(@as(u64, 10 ^ 20), s1.c);
+    try testing.expectEqual(@as(u64, 210), s1.d);
+
+    const mb0 = makeBigMultiBranch(0, 7);
+    try testing.expectEqual(BigStruct{ .a = 7, .b = 8, .c = 9, .d = 10 }, mb0);
+    const mb1 = makeBigMultiBranch(1, 7);
+    try testing.expectEqual(BigStruct{ .a = 14, .b = 28, .c = 56, .d = 112 }, mb1);
+    const mb2 = makeBigMultiBranch(2, 7);
+    try testing.expectEqual(BigStruct{ .a = 100, .b = 200, .c = 300, .d = 7 }, mb2);
+
+    const nested = makeBigNested(5, 9);
+    // p = makeBigSingle(5, 9) = {6, 27, 12, 98}
+    // q = makeBigMultiBranch(1, 9) = {18, 36, 72, 144}
+    try testing.expectEqual(BigStruct{ .a = 24, .b = 63, .c = 12 ^ 72, .d = 242 }, nested);
+
+    // Direct checks on OPV params & side-effect preservation
+    var side: u64 = 0;
+    _ = returnEmptyCtx(&side);
+    try testing.expectEqual(@as(u64, 5), side);
+    try testing.expectEqual(@as(u64, 3 * 10 + 4), opvFirst(bumpSideEffect(&side), 10, 4));
+    try testing.expectEqual(@as(u64, 6), side);
+    try testing.expectEqual(@as(u64, (10 ^ 4) + 11), opvMiddle(10, .{}, 4));
+    try testing.expectEqual(@as(u64, 10 + 4 * 5), opvLast(10, 4, .{}));
+    try testing.expectEqual(@as(u64, 10 * 13 + 4 * 17), opvMixed({}, 10, .{}, 4, {}));
+    try testing.expectEqual(@as(u64, 0xCAFE), opvAll({}, .{}));
+
+    // Direct checks on unary bit ops (constant and runtime)
+    const exp_const: u32 = @bitReverse(@as(u32, 0x12345678)) ^ @byteSwap(@as(u32, 0x12345678)) ^
+        @as(u32, @clz(@as(u32, 0x12345678))) ^ @as(u32, @ctz(@as(u32, 0x12345678))) ^ @as(u32, @popCount(@as(u32, 0x12345678)));
+    try testing.expectEqual(exp_const, bitOpsSingle(0x12345678));
+    try testing.expectEqual(@as(u32, 32 ^ 32 ^ 0), bitOpsSingle(0));
+
+    // Combined inlined suite across all branches
+    const r0 = runRetPtrOpvBitOpsSuite(10, 20, 0);
+    const r1 = runRetPtrOpvBitOpsSuite(10, 20, 1);
+    const r2 = runRetPtrOpvBitOpsSuite(10, 20, 2);
+    try testing.expect(r0 != r1);
+    try testing.expect(r1 != r2);
+    try testing.expect(r0 != r2);
 }

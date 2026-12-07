@@ -1209,6 +1209,25 @@ fn isOneInt(opt: *const ZestOpt, ref: Air.Inst.Ref) bool {
     return opt.isConstInt(ref, 1);
 }
 
+fn foldIntBitOp(pt: Zcu.PerThread, gpa: Allocator, tag: Air.Inst.Tag, val: Value, ty: Type) Allocator.Error!Value {
+    const zcu = pt.zcu;
+    const info = ty.intInfo(zcu);
+    var val_space: Value.BigIntSpace = undefined;
+    const val_bigint = val.toBigInt(&val_space, zcu);
+    const limbs = try gpa.alloc(
+        std.math.big.Limb,
+        std.math.big.int.calcTwosCompLimbCount(info.bits),
+    );
+    defer gpa.free(limbs);
+    var result_bigint: std.math.big.int.Mutable = .{ .limbs = limbs, .positive = undefined, .len = undefined };
+    switch (tag) {
+        .bit_reverse => result_bigint.bitReverse(val_bigint, info.signedness, info.bits),
+        .byte_swap => result_bigint.byteSwap(val_bigint, info.signedness, @divExact(info.bits, 8)),
+        else => unreachable,
+    }
+    return pt.intValue_big(ty, result_bigint.toConst());
+}
+
 fn tryFoldAlgebraic(opt: *const ZestOpt, inst: Air.Inst.Index) Allocator.Error!?Air.Inst.Ref {
     const zcu = opt.pt.zcu;
     const ip = &zcu.intern_pool;
@@ -1244,6 +1263,77 @@ fn tryFoldAlgebraic(opt: *const ZestOpt, inst: Air.Inst.Index) Allocator.Error!?
                             }
                         }
                         return Air.Inst.Ref.fromValue(try opt.pt.aggregateSplatValue(dest_ty, scalar_val));
+                    },
+                    else => {},
+                }
+            }
+        },
+        .clz, .ctz, .popcount => {
+            const ty_op = data.ty_op;
+            if (ty_op.operand.toInterned()) |op_ip| {
+                const op_val = Value.fromInterned(op_ip);
+                const op_ty = opt.air.typeOf(ty_op.operand, ip);
+                const res_ty = ty_op.ty;
+                if (op_val.isUndef(zcu)) return try opt.pt.undefRef(res_ty);
+                switch (op_ty.zigTypeTag(zcu)) {
+                    .int => {
+                        const count: u64 = switch (tag) {
+                            .clz => op_val.clz(op_ty, zcu),
+                            .ctz => op_val.ctz(op_ty, zcu),
+                            .popcount => op_val.popCount(op_ty, zcu),
+                            else => unreachable,
+                        };
+                        return try opt.pt.intRef(res_ty, count);
+                    },
+                    .vector => {
+                        const vec_len = op_ty.vectorLen(zcu);
+                        const scalar_ty = op_ty.scalarType(zcu);
+                        const res_scalar_ty = res_ty.scalarType(zcu);
+                        const elems = try opt.gpa.alloc(InternPool.Index, vec_len);
+                        defer opt.gpa.free(elems);
+                        for (elems, 0..) |*elem, i| {
+                            const elem_val = try op_val.elemValue(opt.pt, i);
+                            if (elem_val.isUndef(zcu)) {
+                                elem.* = (try opt.pt.undefValue(res_scalar_ty)).toIntern();
+                            } else {
+                                const count: u64 = switch (tag) {
+                                    .clz => elem_val.clz(scalar_ty, zcu),
+                                    .ctz => elem_val.ctz(scalar_ty, zcu),
+                                    .popcount => elem_val.popCount(scalar_ty, zcu),
+                                    else => unreachable,
+                                };
+                                elem.* = (try opt.pt.intValue(res_scalar_ty, count)).toIntern();
+                            }
+                        }
+                        return Air.Inst.Ref.fromValue(try opt.pt.aggregateValue(res_ty, elems));
+                    },
+                    else => {},
+                }
+            }
+        },
+        .bit_reverse, .byte_swap => {
+            const ty_op = data.ty_op;
+            if (ty_op.operand.toInterned()) |op_ip| {
+                const op_val = Value.fromInterned(op_ip);
+                const res_ty = ty_op.ty;
+                if (op_val.isUndef(zcu)) return try opt.pt.undefRef(res_ty);
+                switch (res_ty.zigTypeTag(zcu)) {
+                    .int => {
+                        return Air.Inst.Ref.fromValue(try foldIntBitOp(opt.pt, opt.gpa, tag, op_val, res_ty));
+                    },
+                    .vector => {
+                        const vec_len = res_ty.vectorLen(zcu);
+                        const elem_ty = res_ty.childType(zcu);
+                        const elems = try opt.gpa.alloc(InternPool.Index, vec_len);
+                        defer opt.gpa.free(elems);
+                        for (elems, 0..) |*elem, i| {
+                            const elem_val = try op_val.elemValue(opt.pt, i);
+                            elem.* = if (elem_val.isUndef(zcu))
+                                elem_val.toIntern()
+                            else
+                                (try foldIntBitOp(opt.pt, opt.gpa, tag, elem_val, elem_ty)).toIntern();
+                        }
+                        return Air.Inst.Ref.fromValue(try opt.pt.aggregateValue(res_ty, elems));
                     },
                     else => {},
                 }
@@ -2369,20 +2459,28 @@ fn hasBrTargeting(
 // AIR-Level Small Function Inlining
 // ============================================================================
 
-const MAX_INLINE_INSTS: usize = 64;
+const MAX_INLINE_INSTS: usize = 96;
 const MAX_INLINE_DEPTH: usize = 3;
-const MAX_INLINE_GROWTH: usize = 256;
+const MAX_INLINE_GROWTH: usize = 384;
 const MAX_PREPARE_DEPTH: u32 = 4;
 
 threadlocal var prepare_depth: u32 = 0;
 
 pub const CachedAir = struct {
     air: Air,
+    /// Number of arguments at a `.call` site (`fn_info.param_types.len`, including OPV params).
+    call_arg_count: u32,
+    /// For each `.arg` instruction in `air` (non-OPV params in order), its index into `call.args`.
+    arg_param_indices: []u32,
+    /// Expected type for each `.arg` instruction in `air` (parallel to `arg_param_indices`).
     arg_types: []InternPool.Index,
     ret_ty: InternPool.Index,
+    /// If `ret_ty` is a one-possible-value type (e.g. `void`, `struct {}`), that interned value.
+    ret_opv: ?InternPool.Index,
 
     fn deinit(self: *CachedAir, gpa: Allocator) void {
         self.air.deinit(gpa);
+        gpa.free(self.arg_param_indices);
         gpa.free(self.arg_types);
         gpa.destroy(self);
     }
@@ -2444,7 +2542,7 @@ pub fn prepareInlineCache(pt: Zcu.PerThread, func_index: InternPool.Index, air: 
 
     // Step 1: Cache `func_index` itself if eligible (or record `null` sentinel so we don't re-check).
     if (!zcu.zest_inline_cache.contains(io, func_index)) {
-        const cached = try maybeCloneCalleeAir(zcu, func_index, air);
+        const cached = try maybeCloneCalleeAir(pt, func_index, air);
         try zcu.zest_inline_cache.put(io, gpa, func_index, cached);
     }
 
@@ -2541,8 +2639,6 @@ fn collectDirectCallTargets(
 fn isTagCloneableForInline(tag: Air.Inst.Tag) bool {
     return switch (tag) {
         // Forbidden / frame-dependent / exotic payloads we skip inlining:
-        .ret_ptr,
-        .ret_load,
         .err_return_trace,
         .save_err_return_trace_index,
         .set_err_return_trace,
@@ -2563,13 +2659,7 @@ fn isTagCloneableForInline(tag: Air.Inst.Tag) bool {
         .cmp_vector_optimized,
         .reduce,
         .reduce_optimized,
-        .splat,
         .array_to_vector,
-        .bit_reverse,
-        .byte_swap,
-        .popcount,
-        .clz,
-        .ctz,
         .legalize_compiler_rt_call,
         .inferred_alloc,
         .inferred_alloc_comptime,
@@ -2591,7 +2681,7 @@ fn checkBodyInlineable(
         if (!isTagCloneableForInline(tag)) return false;
         switch (tag) {
             .arg => arg_count.* += 1,
-            .ret, .ret_safe => ret_count.* += 1,
+            .ret, .ret_safe, .ret_load => ret_count.* += 1,
             .call, .call_never_tail, .call_never_inline => {
                 const call = air.unwrapCall(inst);
                 if (call.callee.toInterned()) |ip_idx| {
@@ -2630,39 +2720,74 @@ fn checkBodyInlineable(
     return true;
 }
 
-fn maybeCloneCalleeAir(zcu: *Zcu, func_index: InternPool.Index, air: *const Air) Allocator.Error!?*CachedAir {
+fn maybeCloneCalleeAir(pt: Zcu.PerThread, func_index: InternPool.Index, air: *const Air) Zcu.SemaError!?*CachedAir {
+    const zcu = pt.zcu;
     if (!isCandidateCalleeFunc(zcu, func_index)) return null;
     if (air.instructions.len == 0 or air.instructions.len > MAX_INLINE_INSTS) return null;
 
     var arg_count: usize = 0;
     var ret_count: usize = 0;
     if (!checkBodyInlineable(air, air.getMainBody(), func_index, &arg_count, &ret_count)) return null;
-    // A non-noreturn `.block` MUST be targeted by at least one `.br` (from a callee `.ret`/`.ret_safe`),
+    // A non-noreturn `.block` MUST be targeted by at least one `.br` (from a callee `.ret`/`.ret_safe`/`.ret_load`),
     // otherwise `Air.Liveness` rejects it as an unterminated block. Skip callees whose body never returns
     // (e.g. `std.process.cleanExit` in Release mode, which has return type `void` but ends in `exit(0)`).
     if (ret_count == 0) return null;
 
     const ip = &zcu.intern_pool;
     const fn_info = ip.indexToKey(ip.indexToKey(func_index).func.ty).func_type;
-    // Require 1-to-1 correspondence between runtime params and `.arg` instructions (skips OPV params).
-    if (arg_count != fn_info.param_types.len) return null;
+    const param_types = fn_info.param_types.get(ip);
+
+    // Count non-OPV (non-one-possible-value) parameters. `PerThread.analyzeFuncBody` emits `.arg`
+    // instructions only for non-OPV params, whereas `.call` sites pass all `param_types.len` args.
+    var non_opv_count: usize = 0;
+    for (param_types) |pt_ip| {
+        const pty: Type = .fromInterned(pt_ip);
+        if (pty.isGenericPoison()) return null;
+        if (pty.classify(zcu) != .one_possible_value) {
+            non_opv_count += 1;
+        }
+    }
+    if (arg_count != non_opv_count) return null;
+
+    const ret_type: Type = .fromInterned(fn_info.return_type);
+    if (ret_type.isGenericPoison()) return null;
+    const ret_opv: ?InternPool.Index = if (ret_type.classify(zcu) == .one_possible_value)
+        (if (try ret_type.onePossibleValue(pt)) |v| v.toIntern() else return null)
+    else
+        null;
 
     const gpa = zcu.gpa;
+    const arg_param_indices = try gpa.alloc(u32, arg_count);
+    errdefer gpa.free(arg_param_indices);
     const arg_types = try gpa.alloc(InternPool.Index, arg_count);
     errdefer gpa.free(arg_types);
 
-    // Record exact `.arg` types in body order.
+    var mapped_k: usize = 0;
+    for (param_types, 0..) |pt_ip, param_i| {
+        const pty: Type = .fromInterned(pt_ip);
+        if (pty.classify(zcu) != .one_possible_value) {
+            arg_param_indices[mapped_k] = @intCast(param_i);
+            arg_types[mapped_k] = pt_ip;
+            mapped_k += 1;
+        }
+    }
+
+    // Verify `.arg` instructions in main body match the expected non-OPV parameter types in order.
     var next_arg: usize = 0;
     const tags = air.instructions.items(.tag);
     const datas = air.instructions.items(.data);
     for (air.getMainBody()) |inst| {
         if (tags[@backingInt(inst)] == .arg) {
-            if (next_arg >= arg_count) return null;
-            arg_types[next_arg] = datas[@backingInt(inst)].arg.ty.toIntern();
+            if (next_arg >= arg_count or datas[@backingInt(inst)].arg.ty.toIntern() != arg_types[next_arg]) {
+                gpa.free(arg_param_indices);
+                gpa.free(arg_types);
+                return null;
+            }
             next_arg += 1;
         }
     }
     if (next_arg != arg_count) {
+        gpa.free(arg_param_indices);
         gpa.free(arg_types);
         return null;
     }
@@ -2688,8 +2813,11 @@ fn maybeCloneCalleeAir(zcu: *Zcu, func_index: InternPool.Index, air: *const Air)
             .instructions = cloned_insts.slice(),
             .extra = cloned_extra,
         },
+        .call_arg_count = @intCast(param_types.len),
+        .arg_param_indices = arg_param_indices,
         .arg_types = arg_types,
         .ret_ty = fn_info.return_type,
+        .ret_opv = ret_opv,
     };
     return entry;
 }
@@ -2751,12 +2879,12 @@ const InlineCtx = struct {
 
                     const cached = ctx.zcu.zest_inline_cache.get(io, callee_func_index) orelse continue;
                     if (cached.air.instructions.len > ctx.remaining_budget) continue;
-                    if (call.args.len != cached.arg_types.len) continue;
+                    if (call.args.len != cached.call_arg_count) continue;
                     if (ctx.air.typeOfIndex(inst, ip).toIntern() != cached.ret_ty) continue;
 
                     var types_ok = true;
-                    for (call.args, cached.arg_types) |arg_ref, expected_ty| {
-                        if (ctx.air.typeOf(arg_ref, ip).toIntern() != expected_ty) {
+                    for (cached.arg_param_indices, cached.arg_types) |param_idx, expected_ty| {
+                        if (ctx.air.typeOf(call.args[param_idx], ip).toIntern() != expected_ty) {
                             types_ok = false;
                             break;
                         }
@@ -2821,10 +2949,10 @@ const InlineCtx = struct {
 
         // Pass 1: Pre-allocate fresh caller instruction indices for every reachable callee inst.
         var next_arg: usize = 0;
-        try ctx.allocForCalleeBody(&cached.air, cached.air.getMainBody(), call_args, &next_arg, inst_map);
+        try ctx.allocForCalleeBody(&cached.air, cached.air.getMainBody(), call_args, cached.arg_param_indices, &next_arg, inst_map);
 
         // Pass 2: Clone and remap all instructions and control-flow bodies.
-        const new_block_payload = try ctx.cloneBodyAsBlock(&cached.air, cached.air.getMainBody(), call_inst, inst_map);
+        const new_block_payload = try ctx.cloneBodyAsBlock(cached, cached.air.getMainBody(), call_inst, inst_map);
 
         // Overwrite `call_inst` in-place with `.block`.
         ctx.air_instructions.items(.tag)[@backingInt(call_inst)] = .block;
@@ -2842,6 +2970,7 @@ const InlineCtx = struct {
         callee_air: *const Air,
         body: []const Air.Inst.Index,
         call_args: []const Air.Inst.Ref,
+        arg_param_indices: []const u32,
         next_arg: *usize,
         inst_map: []Air.Inst.Ref,
     ) Allocator.Error!void {
@@ -2851,7 +2980,8 @@ const InlineCtx = struct {
             const ctag = ctags[ci];
             switch (ctag) {
                 .arg => {
-                    inst_map[ci] = call_args[next_arg.*];
+                    const param_idx = arg_param_indices[next_arg.*];
+                    inst_map[ci] = call_args[param_idx];
                     next_arg.* += 1;
                 },
                 .dbg_stmt, .dbg_empty_stmt, .dbg_var_val, .dbg_var_ptr, .dbg_arg_inline => {
@@ -2861,7 +2991,8 @@ const InlineCtx = struct {
                     const new_idx: Air.Inst.Index = @fromBackingInt(@as(u32, @intCast(ctx.air_instructions.len)));
                     try ctx.air_instructions.append(ctx.gpa, .{
                         .tag = switch (ctag) {
-                            .ret, .ret_safe => .br,
+                            .ret, .ret_safe, .ret_load => .br,
+                            .ret_ptr => .alloc,
                             .dbg_inline_block => .block,
                             else => ctag,
                         },
@@ -2870,24 +3001,24 @@ const InlineCtx = struct {
                     inst_map[ci] = new_idx.toRef();
 
                     switch (ctag) {
-                        .block, .loop => try ctx.allocForCalleeBody(callee_air, callee_air.unwrapBlock(cinst).body, call_args, next_arg, inst_map),
-                        .dbg_inline_block => try ctx.allocForCalleeBody(callee_air, callee_air.unwrapDbgBlock(cinst).body, call_args, next_arg, inst_map),
+                        .block, .loop => try ctx.allocForCalleeBody(callee_air, callee_air.unwrapBlock(cinst).body, call_args, arg_param_indices, next_arg, inst_map),
+                        .dbg_inline_block => try ctx.allocForCalleeBody(callee_air, callee_air.unwrapDbgBlock(cinst).body, call_args, arg_param_indices, next_arg, inst_map),
                         .cond_br => {
                             const cb = callee_air.unwrapCondBr(cinst);
-                            try ctx.allocForCalleeBody(callee_air, cb.then_body, call_args, next_arg, inst_map);
-                            try ctx.allocForCalleeBody(callee_air, cb.else_body, call_args, next_arg, inst_map);
+                            try ctx.allocForCalleeBody(callee_air, cb.then_body, call_args, arg_param_indices, next_arg, inst_map);
+                            try ctx.allocForCalleeBody(callee_air, cb.else_body, call_args, arg_param_indices, next_arg, inst_map);
                         },
                         .switch_br, .loop_switch_br => {
                             const sw = callee_air.unwrapSwitch(cinst);
                             var it = sw.iterateCases();
                             while (it.next()) |case| {
-                                try ctx.allocForCalleeBody(callee_air, case.body, call_args, next_arg, inst_map);
+                                try ctx.allocForCalleeBody(callee_air, case.body, call_args, arg_param_indices, next_arg, inst_map);
                             }
                             const eb = it.elseBody();
-                            if (eb.len > 0) try ctx.allocForCalleeBody(callee_air, eb, call_args, next_arg, inst_map);
+                            if (eb.len > 0) try ctx.allocForCalleeBody(callee_air, eb, call_args, arg_param_indices, next_arg, inst_map);
                         },
-                        .@"try", .try_cold => try ctx.allocForCalleeBody(callee_air, callee_air.unwrapTry(cinst).else_body, call_args, next_arg, inst_map),
-                        .try_ptr, .try_ptr_cold => try ctx.allocForCalleeBody(callee_air, callee_air.unwrapTryPtr(cinst).else_body, call_args, next_arg, inst_map),
+                        .@"try", .try_cold => try ctx.allocForCalleeBody(callee_air, callee_air.unwrapTry(cinst).else_body, call_args, arg_param_indices, next_arg, inst_map),
+                        .try_ptr, .try_ptr_cold => try ctx.allocForCalleeBody(callee_air, callee_air.unwrapTryPtr(cinst).else_body, call_args, arg_param_indices, next_arg, inst_map),
                         else => {},
                     }
                 },
@@ -2917,22 +3048,48 @@ const InlineCtx = struct {
 
     fn cloneBody(
         ctx: *InlineCtx,
-        callee_air: *const Air,
+        cached: *const CachedAir,
         body: []const Air.Inst.Index,
         call_inst: Air.Inst.Index,
         inst_map: []const Air.Inst.Ref,
         out: *std.ArrayListUnmanaged(Air.Inst.Index),
     ) Allocator.Error!void {
+        const callee_air = &cached.air;
         const ctags = callee_air.instructions.items(.tag);
+        const cdatas = callee_air.instructions.items(.data);
         for (body) |cinst| {
             const ci = @backingInt(cinst);
             const ctag = ctags[ci];
             switch (ctag) {
                 .arg, .dbg_stmt, .dbg_empty_stmt, .dbg_var_val, .dbg_var_ptr, .dbg_arg_inline => continue,
+                .ret_load => {
+                    const mapped_ptr = remapRef(inst_map, cdatas[ci].un_op);
+                    const br_val: Air.Inst.Ref = if (cached.ret_opv) |opv|
+                        Air.internedToRef(opv)
+                    else blk: {
+                        const load_idx: Air.Inst.Index = @fromBackingInt(@as(u32, @intCast(ctx.air_instructions.len)));
+                        try ctx.air_instructions.append(ctx.gpa, .{
+                            .tag = .load,
+                            .data = .{ .ty_op = .{
+                                .ty = Type.fromInterned(cached.ret_ty),
+                                .operand = mapped_ptr,
+                            } },
+                        });
+                        try out.append(ctx.gpa, load_idx);
+                        break :blk load_idx.toRef();
+                    };
+                    const br_idx = inst_map[ci].toIndex().?;
+                    ctx.air_instructions.items(.data)[@backingInt(br_idx)] = .{ .br = .{
+                        .block_inst = call_inst,
+                        .operand = br_val,
+                    } };
+                    try out.append(ctx.gpa, br_idx);
+                    continue;
+                },
                 else => {},
             }
             const new_idx = inst_map[ci].toIndex().?;
-            const new_data = try ctx.cloneInstData(callee_air, cinst, call_inst, inst_map);
+            const new_data = try ctx.cloneInstData(cached, cinst, call_inst, inst_map);
             ctx.air_instructions.items(.data)[@backingInt(new_idx)] = new_data;
             try out.append(ctx.gpa, new_idx);
         }
@@ -2940,24 +3097,25 @@ const InlineCtx = struct {
 
     fn cloneBodyAsBlock(
         ctx: *InlineCtx,
-        callee_air: *const Air,
+        cached: *const CachedAir,
         body: []const Air.Inst.Index,
         call_inst: Air.Inst.Index,
         inst_map: []const Air.Inst.Ref,
     ) Allocator.Error!u32 {
         var new_body: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
         defer new_body.deinit(ctx.gpa);
-        try ctx.cloneBody(callee_air, body, call_inst, inst_map, &new_body);
+        try ctx.cloneBody(cached, body, call_inst, inst_map, &new_body);
         return try ctx.appendBlockExtra(new_body.items);
     }
 
     fn cloneInstData(
         ctx: *InlineCtx,
-        callee_air: *const Air,
+        cached: *const CachedAir,
         cinst: Air.Inst.Index,
         call_inst: Air.Inst.Index,
         inst_map: []const Air.Inst.Ref,
     ) Allocator.Error!Air.Inst.Data {
+        const callee_air = &cached.air;
         const ip = &ctx.zcu.intern_pool;
         const ctag = callee_air.instructions.items(.tag)[@backingInt(cinst)];
         const cdata = callee_air.instructions.items(.data)[@backingInt(cinst)];
@@ -2984,17 +3142,17 @@ const InlineCtx = struct {
             },
 
             .block, .loop => {
-                const payload = try ctx.cloneBodyAsBlock(callee_air, callee_air.unwrapBlock(cinst).body, call_inst, inst_map);
+                const payload = try ctx.cloneBodyAsBlock(cached, callee_air.unwrapBlock(cinst).body, call_inst, inst_map);
                 return .{ .ty_pl = .{ .ty = cdata.ty_pl.ty, .payload = payload } };
             },
 
             .dbg_inline_block => {
-                const payload = try ctx.cloneBodyAsBlock(callee_air, callee_air.unwrapDbgBlock(cinst).body, call_inst, inst_map);
+                const payload = try ctx.cloneBodyAsBlock(cached, callee_air.unwrapDbgBlock(cinst).body, call_inst, inst_map);
                 return .{ .ty_pl = .{ .ty = cdata.ty_pl.ty, .payload = payload } };
             },
 
             .@"try", .try_cold => {
-                const payload = try ctx.cloneBodyAsBlock(callee_air, callee_air.unwrapTry(cinst).else_body, call_inst, inst_map);
+                const payload = try ctx.cloneBodyAsBlock(cached, callee_air.unwrapTry(cinst).else_body, call_inst, inst_map);
                 return .{ .pl_op = .{
                     .operand = remapRef(inst_map, cdata.pl_op.operand),
                     .payload = payload,
@@ -3005,7 +3163,7 @@ const InlineCtx = struct {
                 const tr = callee_air.unwrapTryPtr(cinst);
                 var new_else: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
                 defer new_else.deinit(ctx.gpa);
-                try ctx.cloneBody(callee_air, tr.else_body, call_inst, inst_map, &new_else);
+                try ctx.cloneBody(cached, tr.else_body, call_inst, inst_map, &new_else);
 
                 const start: u32 = @intCast(ctx.air.extra.items.len);
                 try ctx.air.extra.ensureUnusedCapacity(ctx.gpa, 2 + new_else.items.len);
@@ -3020,11 +3178,11 @@ const InlineCtx = struct {
                 const cb = callee_air.unwrapCondBr(cinst);
                 var new_then: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
                 defer new_then.deinit(ctx.gpa);
-                try ctx.cloneBody(callee_air, cb.then_body, call_inst, inst_map, &new_then);
+                try ctx.cloneBody(cached, cb.then_body, call_inst, inst_map, &new_then);
 
                 var new_else: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
                 defer new_else.deinit(ctx.gpa);
-                try ctx.cloneBody(callee_air, cb.else_body, call_inst, inst_map, &new_else);
+                try ctx.cloneBody(cached, cb.else_body, call_inst, inst_map, &new_else);
 
                 const start: u32 = @intCast(ctx.air.extra.items.len);
                 try ctx.air.extra.ensureUnusedCapacity(ctx.gpa, 3 + new_then.items.len + new_else.items.len);
@@ -3061,7 +3219,7 @@ const InlineCtx = struct {
                 while (it.next()) |case| {
                     var nb: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
                     errdefer nb.deinit(ctx.gpa);
-                    try ctx.cloneBody(callee_air, case.body, call_inst, inst_map, &nb);
+                    try ctx.cloneBody(cached, case.body, call_inst, inst_map, &nb);
                     built_cases[built_count] = .{
                         .items = case.items,
                         .ranges = case.ranges,
@@ -3074,7 +3232,7 @@ const InlineCtx = struct {
                 defer new_else.deinit(ctx.gpa);
                 const eb = it.elseBody();
                 if (eb.len > 0) {
-                    try ctx.cloneBody(callee_air, eb, call_inst, inst_map, &new_else);
+                    try ctx.cloneBody(cached, eb, call_inst, inst_map, &new_else);
                 }
 
                 const start: u32 = @intCast(ctx.air.extra.items.len);
@@ -3265,6 +3423,7 @@ const InlineCtx = struct {
             },
 
             .alloc,
+            .ret_ptr,
             .breakpoint,
             .wasm_memory_size,
             .runtime_nav_ptr,
@@ -4523,6 +4682,7 @@ const UnrollCtx = struct {
             },
 
             .alloc,
+            .ret_ptr,
             .breakpoint,
             .wasm_memory_size,
             .runtime_nav_ptr,
