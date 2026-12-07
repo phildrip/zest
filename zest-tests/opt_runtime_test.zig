@@ -3982,3 +3982,233 @@ test "Push 2: overlap-safe load+store fusion, mul {3,5,9}*2^k, opt ptr/slice reg
         try testing.expectEqualSlices(u8, &src, &dst);
     }
 }
+
+// ============================================================================
+// Push 3 regression tests:
+//   1. Zero-spill widening u64 * u64 -> (lo, hi) (`tryFuseWideU128Mul` / Wyhash.mum)
+//   2. `asBytes(&key)` scalar sub-word forwarding (+ negative mutation test)
+//   3. Pure-AIR `@Vector(4, T)` associative reduction vectorization
+//   4. Indexed SIB `ptr_elem_ptr` / `slice_elem_ptr` / `ptr_add` + `load`/`store` fusion
+// ============================================================================
+
+noinline fn wideMulLoHi(a: u64, b: u64) struct { lo: u64, hi: u64 } {
+    const x: u128 = @as(u128, a) *% @as(u128, b);
+    return .{ .lo = @truncate(x), .hi = @truncate(x >> 64) };
+}
+
+noinline fn wideMulHiLo(a: u64, b: u64) struct { lo: u64, hi: u64 } {
+    const x: u128 = @as(u128, a) *% @as(u128, b);
+    const hi: u64 = @truncate(x >> 64);
+    const lo: u64 = @truncate(x);
+    return .{ .lo = lo, .hi = hi };
+}
+
+noinline fn wideMulHiOnly(a: u64, b: u64) u64 {
+    const x: u128 = @as(u128, a) *% @as(u128, b);
+    return @truncate(x >> 64);
+}
+
+noinline fn wideMulSquareAndKeep(a: u64) u64 {
+    const x: u128 = @as(u128, a) *% @as(u128, a);
+    const lo: u64 = @truncate(x);
+    const hi: u64 = @truncate(x >> 64);
+    return (lo ^ hi) +% a;
+}
+
+noinline fn wyhashKeyU64(key: u64) u64 {
+    return std.hash.Wyhash.hash(0, std.mem.asBytes(&key));
+}
+
+noinline fn subwordReadU64(key: u64) u64 {
+    const bytes = std.mem.asBytes(&key);
+    const lo32 = std.mem.readInt(u32, bytes[0..4], .little);
+    const hi32 = std.mem.readInt(u32, bytes[4..8], .little);
+    const w0 = std.mem.readInt(u16, bytes[0..2], .little);
+    const w1 = std.mem.readInt(u16, bytes[2..4], .little);
+    const w2 = std.mem.readInt(u16, bytes[4..6], .little);
+    const w3 = std.mem.readInt(u16, bytes[6..8], .little);
+    var bsum: u64 = 0;
+    inline for (0..8) |i| {
+        bsum +%= std.mem.readInt(u8, bytes[i..][0..1], .little);
+    }
+    return (@as(u64, hi32) << 32) | @as(u64, lo32) ^
+        (@as(u64, w0) +% (@as(u64, w1) << 16) +% (@as(u64, w2) << 32) +% (@as(u64, w3) << 48)) ^
+        bsum;
+}
+
+noinline fn subwordMutateNegative(init_key: u64, patch_byte: u8) u64 {
+    var key: u64 = init_key;
+    const lo32: u32, const hi32: u32, const b3: u8 = blk: {
+        const bytes = std.mem.asBytes(&key);
+        bytes[3] = patch_byte;
+        break :blk .{
+            std.mem.readInt(u32, bytes[0..4], .little),
+            std.mem.readInt(u32, bytes[4..8], .little),
+            bytes[3],
+        };
+    };
+    return key ^ ((@as(u64, hi32) << 32) | lo32) ^ @as(u64, b3);
+}
+
+noinline fn vecRedAddU64(data: []const u64) u64 {
+    var s: u64 = 0;
+    var i: usize = 0;
+    while (i < data.len) : (i += 1) s +%= data[i];
+    return s;
+}
+
+noinline fn vecRedXorU64(data: []const u64) u64 {
+    var s: u64 = 0x1234_5678_9abc_def0;
+    var i: usize = 0;
+    while (i < data.len) : (i += 1) s ^= data[i];
+    return s;
+}
+
+noinline fn vecRedOrU32(data: []const u32) u32 {
+    var s: u32 = 0;
+    var i: usize = 0;
+    while (i < data.len) : (i += 1) s |= data[i];
+    return s;
+}
+
+noinline fn vecRedAndI32(data: []const i32) i32 {
+    var s: i32 = -1;
+    var i: usize = 0;
+    while (i < data.len) : (i += 1) s &= data[i];
+    return s;
+}
+
+noinline fn vecRedAddI64(data: []const i64) i64 {
+    var s: i64 = 0;
+    var i: usize = 0;
+    while (i < data.len) : (i += 1) s +%= data[i];
+    return s;
+}
+
+const sib_global_bytes = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!@";
+
+noinline fn sibIndexedOps(
+    b8: []u8,
+    b16: []u16,
+    b32: []u32,
+    b64: []u64,
+    n: usize,
+) u64 {
+    var acc: u64 = 0;
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        const g = sib_global_bytes[i & 63];
+        b8[i] = g;
+        b16[i] = @as(u16, g) *% 3;
+        b32[i] = @as(u32, g) *% 7;
+        b64[i] = @as(u64, g) *% 11;
+    }
+    i = 0;
+    while (i < n) : (i += 1) {
+        acc +%= @as(u64, b8[i]) +% @as(u64, b16[i]) +% @as(u64, b32[i]) +% b64[i];
+    }
+    return acc;
+}
+
+test "Push 3: wide u128 mul, asBytes sub-word forwarding, SIMD reduction, SIB indexed load/store" {
+    // 1. Widening u64 * u64 -> (lo, hi)
+    const vals = [_]u64{
+        0,
+        1,
+        2,
+        0xffff_ffff,
+        0x8000_0000_0000_0000,
+        0xdead_beef_cafe_babe,
+        std.math.maxInt(u64),
+    };
+    for (vals) |a| {
+        for (vals) |b| {
+            const ref: u128 = @as(u128, a) * @as(u128, b);
+            const exp_lo: u64 = @truncate(ref);
+            const exp_hi: u64 = @truncate(ref >> 64);
+            const r1 = wideMulLoHi(a, b);
+            const r2 = wideMulHiLo(a, b);
+            try testing.expectEqual(exp_lo, r1.lo);
+            try testing.expectEqual(exp_hi, r1.hi);
+            try testing.expectEqual(exp_lo, r2.lo);
+            try testing.expectEqual(exp_hi, r2.hi);
+            try testing.expectEqual(exp_hi, wideMulHiOnly(a, b));
+        }
+        const sq: u128 = @as(u128, a) * @as(u128, a);
+        try testing.expectEqual((@as(u64, @truncate(sq)) ^ @as(u64, @truncate(sq >> 64))) +% a, wideMulSquareAndKeep(a));
+    }
+
+    // 2. asBytes(&key) sub-word forwarding + Wyhash + negative mutation test
+    for (vals) |k| {
+        var bytes: [8]u8 = undefined;
+        std.mem.writeInt(u64, &bytes, k, .little);
+        try testing.expectEqual(std.hash.Wyhash.hash(0, &bytes), wyhashKeyU64(k));
+
+        const lo32 = std.mem.readInt(u32, bytes[0..4], .little);
+        const hi32 = std.mem.readInt(u32, bytes[4..8], .little);
+        const w0 = std.mem.readInt(u16, bytes[0..2], .little);
+        const w1 = std.mem.readInt(u16, bytes[2..4], .little);
+        const w2 = std.mem.readInt(u16, bytes[4..6], .little);
+        const w3 = std.mem.readInt(u16, bytes[6..8], .little);
+        var bsum: u64 = 0;
+        for (bytes) |b| bsum +%= b;
+        const exp = (@as(u64, hi32) << 32) | @as(u64, lo32) ^
+            (@as(u64, w0) +% (@as(u64, w1) << 16) +% (@as(u64, w2) << 32) +% (@as(u64, w3) << 48)) ^
+            bsum;
+        try testing.expectEqual(exp, subwordReadU64(k));
+
+        var patched = bytes;
+        patched[3] = 0xAA;
+        const patched_u64 = std.mem.readInt(u64, &patched, .little);
+        try testing.expectEqual(patched_u64 ^ patched_u64 ^ 0xAA, subwordMutateNegative(k, 0xAA));
+    }
+
+    // 3. Vectorized associative reductions across all edge lengths + unaligned sub-slices
+    var u64_buf: [1025]u64 = @splat(0);
+    var i64_buf: [1025]i64 = @splat(0);
+    var u32_buf: [1025]u32 = @splat(0);
+    var i32_buf: [1025]i32 = @splat(0);
+    for (0..1025) |i| {
+        const v: u64 = @as(u64, i) *% 0x9e37_79b9_7f4a_7c15 +% 13;
+        const v32: u32 = @truncate(v);
+        u64_buf[i] = v;
+        i64_buf[i] = @bitCast(v);
+        u32_buf[i] = v32;
+        i32_buf[i] = @bitCast(v32 | 0x0f0f_0f0f);
+    }
+    const lengths = [_]usize{ 0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 63, 64, 65, 1024 };
+    for (lengths) |len| {
+        // Test both aligned [0..len] and unaligned [1..len+1]
+        for ([2]usize{ 0, 1 }) |off| {
+            var exp_add_u64: u64 = 0;
+            var exp_xor_u64: u64 = 0x1234_5678_9abc_def0;
+            var exp_add_i64: i64 = 0;
+            var exp_or_u32: u32 = 0;
+            var exp_and_i32: i32 = -1;
+            for (0..len) |k| {
+                exp_add_u64 +%= u64_buf[off + k];
+                exp_xor_u64 ^= u64_buf[off + k];
+                exp_add_i64 +%= i64_buf[off + k];
+                exp_or_u32 |= u32_buf[off + k];
+                exp_and_i32 &= i32_buf[off + k];
+            }
+            try testing.expectEqual(exp_add_u64, vecRedAddU64(u64_buf[off .. off + len]));
+            try testing.expectEqual(exp_xor_u64, vecRedXorU64(u64_buf[off .. off + len]));
+            try testing.expectEqual(exp_add_i64, vecRedAddI64(i64_buf[off .. off + len]));
+            try testing.expectEqual(exp_or_u32, vecRedOrU32(u32_buf[off .. off + len]));
+            try testing.expectEqual(exp_and_i32, vecRedAndI32(i32_buf[off .. off + len]));
+        }
+    }
+
+    // 4. Indexed SIB load/store fusion
+    var s8: [64]u8 = @splat(0);
+    var s16: [64]u16 = @splat(0);
+    var s32: [64]u32 = @splat(0);
+    var s64: [64]u64 = @splat(0);
+    var exp_sib: u64 = 0;
+    for (0..64) |i| {
+        const g: u64 = sib_global_bytes[i];
+        exp_sib +%= g +% (g * 3) +% (g * 7) +% (g * 11);
+    }
+    try testing.expectEqual(exp_sib, sibIndexedOps(&s8, &s16, &s32, &s64, 64));
+}

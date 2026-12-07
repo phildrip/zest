@@ -453,6 +453,178 @@ const UnrollCtx = struct {
         return count;
     }
 
+    const VecReductionInfo = struct {
+        red: ReductionInfo,
+        /// Base slice or many/c-pointer source:
+        /// - If `base_alloc != null`: load from this loop-invariant `.alloc` (e.g. `*[]const T` or `*[*]const T`).
+        /// - Else: use `base_ref` directly (defined outside the loop).
+        base_alloc: ?Air.Inst.Index,
+        base_ref: Air.Inst.Ref,
+        base_ty: Type,
+    };
+
+    fn isLoopIndexRef(
+        uctx: *const UnrollCtx,
+        ref: Air.Inst.Ref,
+        i_alloc: Air.Inst.Index,
+        header_insts: []const Air.Inst.Index,
+        iter_body: []const Air.Inst.Index,
+    ) bool {
+        const idx = ref.toIndexAllowNone() orelse return false;
+        const tags = uctx.air.instructions.items(.tag);
+        const datas = uctx.air.instructions.items(.data);
+        var cur = idx;
+        var depth: u32 = 0;
+        while (depth < 4) : (depth += 1) {
+            if (!sliceContains(header_insts, cur) and !sliceContains(iter_body, cur)) return false;
+            switch (tags[@backingInt(cur)]) {
+                .load => {
+                    const op = datas[@backingInt(cur)].ty_op.operand;
+                    if (op == i_alloc.toRef()) return true;
+                    if (op.toIndexAllowNone()) |alias_idx| {
+                        if (uctx.const_alias_of.get(alias_idx) == i_alloc) return true;
+                    }
+                    return false;
+                },
+                .bit_cast, .int_cast => {
+                    cur = datas[@backingInt(cur)].ty_op.operand.toIndexAllowNone() orelse return false;
+                },
+                else => return false,
+            }
+        }
+        return false;
+    }
+
+    fn detectVecReduction(
+        uctx: *const UnrollCtx,
+        i_alloc: Air.Inst.Index,
+        inc_store: Air.Inst.Index,
+        header_insts: []const Air.Inst.Index,
+        iter_body: []const Air.Inst.Index,
+        red: ReductionInfo,
+    ) ?VecReductionInfo {
+        const zcu = uctx.zcu;
+        const ip = &zcu.intern_pool;
+        const target = zcu.getTarget();
+        if (target.cpu.arch != .x86_64) return null;
+
+        const elem_ty = red.elem_ty;
+        if (elem_ty.zigTypeTag(zcu) != .int) return null;
+        const elem_bits = elem_ty.intInfo(zcu).bits;
+        if (elem_bits == 64) {
+            if (!target.cpu.has(.x86, .avx2)) return null;
+        } else if (elem_bits == 32) {
+            if (!target.cpu.has(.x86, .sse2)) return null;
+        } else return null;
+
+        const tags = uctx.air.instructions.items(.tag);
+        const datas = uctx.air.instructions.items(.data);
+
+        // Verify `iter_body` has NO side effects or control flow other than `red.acc_store` and `inc_store`.
+        for (iter_body) |inst| {
+            if (inst == red.acc_store or inst == inc_store) continue;
+            switch (tags[@backingInt(inst)]) {
+                .dbg_stmt,
+                .dbg_empty_stmt,
+                .dbg_var_ptr,
+                .dbg_var_val,
+                .dbg_arg_inline,
+                .load,
+                .ptr_cast,
+                .bit_cast,
+                .int_cast,
+                .slice_ptr,
+                .slice_len,
+                .ptr_slice_ptr_ptr,
+                .ptr_slice_len_ptr,
+                .slice_elem_val,
+                .ptr_elem_val,
+                .slice_elem_ptr,
+                .ptr_elem_ptr,
+                .ptr_add,
+                .add,
+                .add_optimized,
+                .add_wrap,
+                .xor,
+                .bit_or,
+                .bit_and,
+                => {},
+                else => return null,
+            }
+        }
+
+        // Match `red.rhs_ref` as a contiguous stride-1 load `base[i]`.
+        const rhs_idx = red.rhs_ref.toIndexAllowNone() orelse return null;
+        if (!sliceContains(iter_body, rhs_idx)) return null;
+
+        var raw_base_ref: Air.Inst.Ref = .none;
+        var idx_ref: Air.Inst.Ref = .none;
+        switch (tags[@backingInt(rhs_idx)]) {
+            .slice_elem_val, .ptr_elem_val => {
+                const bin = datas[@backingInt(rhs_idx)].bin_op;
+                raw_base_ref = bin.lhs;
+                idx_ref = bin.rhs;
+            },
+            .load => {
+                const ptr_idx = datas[@backingInt(rhs_idx)].ty_op.operand.toIndexAllowNone() orelse return null;
+                if (!sliceContains(iter_body, ptr_idx)) return null;
+                switch (tags[@backingInt(ptr_idx)]) {
+                    .slice_elem_ptr, .ptr_elem_ptr, .ptr_add => {
+                        const extra = uctx.air.extraData(Air.Bin, datas[@backingInt(ptr_idx)].ty_pl.payload).data;
+                        raw_base_ref = extra.lhs;
+                        idx_ref = extra.rhs;
+                    },
+                    else => return null,
+                }
+            },
+            else => return null,
+        }
+
+        if (!uctx.isLoopIndexRef(idx_ref, i_alloc, header_insts, iter_body)) return null;
+
+        // Verify `raw_base_ref` is a loop-invariant slice or many/c pointer to `elem_ty` (non-volatile).
+        var base_alloc: ?Air.Inst.Index = null;
+        var base_ref: Air.Inst.Ref = raw_base_ref;
+        if (raw_base_ref.toIndexAllowNone()) |bidx| {
+            if (sliceContains(header_insts, bidx) or sliceContains(iter_body, bidx)) {
+                if (tags[@backingInt(bidx)] == .load) {
+                    const op = datas[@backingInt(bidx)].ty_op.operand;
+                    const op_idx = op.toIndexAllowNone() orelse return null;
+                    const resolved_alloc: ?Air.Inst.Index = blk: {
+                        const raw = @backingInt(op_idx);
+                        if (raw < uctx.slice_allocs.bit_length and uctx.slice_allocs.isSet(raw)) break :blk op_idx;
+                        if (uctx.const_alias_of.get(op_idx)) |a| {
+                            if (@backingInt(a) < uctx.slice_allocs.bit_length and uctx.slice_allocs.isSet(@backingInt(a))) break :blk a;
+                        }
+                        break :blk null;
+                    };
+                    const sa = resolved_alloc orelse return null;
+                    if (sliceContains(header_insts, sa) or sliceContains(iter_body, sa)) return null;
+                    base_alloc = sa;
+                    base_ref = .none;
+                } else return null;
+            }
+        }
+
+        const base_ty: Type = if (base_alloc) |sa|
+            datas[@backingInt(sa)].ty.childType(zcu)
+        else
+            uctx.air.typeOf(base_ref, ip);
+
+        if (base_ty.zigTypeTag(zcu) != .pointer) return null;
+        if (base_ty.isVolatilePtr(zcu)) return null;
+        const psize = base_ty.ptrSize(zcu);
+        if (psize != .slice and psize != .many and psize != .c) return null;
+        if (base_ty.childType(zcu).toIntern() != elem_ty.toIntern()) return null;
+
+        return .{
+            .red = red,
+            .base_alloc = base_alloc,
+            .base_ref = base_ref,
+            .base_ty = base_ty,
+        };
+    }
+
     fn isSkippedReductionInst(reds: []const ReductionInfo, inst: Air.Inst.Index) bool {
         for (reds) |r| {
             if (inst == r.acc_load or inst == r.red_op or inst == r.acc_store) return true;
@@ -1054,6 +1226,11 @@ const UnrollCtx = struct {
         var reds: [MAX_SPLIT_REDUCTIONS]ReductionInfo = undefined;
         const num_reds = uctx.detectReductions(i_alloc, header_insts, iter_body_copy, &reds);
 
+        const vec_red_opt: ?VecReductionInfo = if (num_reds == 1)
+            uctx.detectVecReduction(i_alloc, inc_store, header_insts, iter_body_copy, reds[0])
+        else
+            null;
+
         const orig_inst_len = uctx.air_instructions.len;
         const base_map = try uctx.gpa.alloc(Air.Inst.Ref, orig_inst_len);
         defer uctx.gpa.free(base_map);
@@ -1099,55 +1276,159 @@ const UnrollCtx = struct {
         const unroll_exit_br = try uctx.appendInst(.br, .{ .br = .{ .block_inst = guard_blk, .operand = .void_value } });
         const unroll_rep = try uctx.appendInst(.repeat, .{ .repeat = .{ .loop_inst = unroll_lp } });
 
-        // 4. Clone `iter_body_copy` 4 times consecutively into `unroll_then_body`.
-        //    For any split associative reduction, skip the per-lane `load/op/store` on `acc`
-        //    and combine the 4 lane values in a balanced tree `((r0 op r1) op (r2 op r3))`
-        //    before a single `acc = acc op t0123` update — zero extra allocs, 1-cycle dep!
+        // 4. Either emit a SIMD `@Vector(4, T)` reduction main loop, or clone `iter_body_copy` 4 times.
         var unroll_then_body: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
         defer unroll_then_body.deinit(uctx.gpa);
+        var unroll_exit_body: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+        defer unroll_exit_body.deinit(uctx.gpa);
+        var guard_then_body: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+        defer guard_then_body.deinit(uctx.gpa);
 
-        const copy_map = try uctx.gpa.alloc(Air.Inst.Ref, orig_inst_len);
-        defer uctx.gpa.free(copy_map);
+        if (vec_red_opt) |vred| {
+            const elem_ty = vred.red.elem_ty;
+            const elem_info = elem_ty.intInfo(zcu);
+            const vec_ty = try uctx.pt.vectorType(.{ .len = 4, .child = elem_ty.toIntern() });
+            const vec_alloc_ptr_ty = try uctx.pt.ptrType(.{
+                .child = vec_ty.toIntern(),
+                .flags = .{ .size = .one },
+            });
+            const vec_load_ptr_ty = try uctx.pt.ptrType(.{
+                .child = vec_ty.toIntern(),
+                .flags = .{ .size = .one, .is_const = true, .alignment = .@"1" },
+            });
 
-        const active_reds = reds[0..num_reds];
-        var lane_rhs: [MAX_SPLIT_REDUCTIONS][UNROLL_FACTOR]Air.Inst.Ref = undefined;
-
-        for (0..UNROLL_FACTOR) |lane| {
-            @memcpy(copy_map, base_map);
-            const lane_i_ref: Air.Inst.Ref = if (lane == 0)
-                ui_idx.toRef()
-            else blk: {
-                const k_ref = try uctx.pt.intRef(counter_ty, @as(u64, lane));
-                const ik = try uctx.appendInst(.add_wrap, .{ .bin_op = .{ .lhs = ui_idx.toRef(), .rhs = k_ref } });
-                try unroll_then_body.append(uctx.gpa, ik);
-                break :blk ik.toRef();
+            const identity_ref: Air.Inst.Ref = switch (vred.red.op_tag) {
+                .add_wrap, .xor, .bit_or => try uctx.pt.intRef(elem_ty, 0),
+                .bit_and => if (elem_info.signedness == .signed)
+                    try uctx.pt.intRef(elem_ty, @as(i64, -1))
+                else if (elem_info.bits == 64)
+                    try uctx.pt.intRef(elem_ty, std.math.maxInt(u64))
+                else
+                    try uctx.pt.intRef(elem_ty, std.math.maxInt(u32)),
+                else => unreachable,
             };
-            try uctx.allocForBodySkipping(iter_body_copy, copy_map, active_reds, i_alloc, counter_ty, inc_store, lane_i_ref);
-            uctx.air.instructions = uctx.air_instructions.slice();
-            try uctx.cloneBodySkipping(iter_body_copy, copy_map, &unroll_then_body, active_reds, i_alloc, counter_ty, inc_store);
-            for (active_reds, 0..) |red, r_i| {
-                lane_rhs[r_i][lane] = remapRefKeepOuter(copy_map, red.rhs_ref);
+            const reduce_op: std.lang.ReduceOp = switch (vred.red.op_tag) {
+                .add_wrap => .Add,
+                .xor => .Xor,
+                .bit_or => .Or,
+                .bit_and => .And,
+                else => unreachable,
+            };
+
+            const vec_acc_alloc = try uctx.appendInst(.alloc, .{ .ty = vec_alloc_ptr_ty });
+            try new_outer_body.append(uctx.gpa, vec_acc_alloc);
+
+            const splat_init = try uctx.appendInst(.splat, .{ .ty_op = .{ .ty = vec_ty, .operand = identity_ref } });
+            const init_st = try uctx.appendInst(.store, .{ .bin_op = .{ .lhs = vec_acc_alloc.toRef(), .rhs = splat_init.toRef() } });
+            try guard_then_body.appendSlice(uctx.gpa, &.{ splat_init, init_st, limit_idx });
+
+            // Compute loop-invariant base many-pointer once before `unroll_lp`!
+            var base_many_ref: Air.Inst.Ref = undefined;
+            var base_many_ty: Type = undefined;
+            if (vred.base_ty.ptrSize(zcu) == .slice) {
+                const slice_val_ref: Air.Inst.Ref = if (vred.base_alloc) |sa| blk: {
+                    const s_ld = try uctx.appendInst(.load, .{ .ty_op = .{ .ty = vred.base_ty, .operand = sa.toRef() } });
+                    try guard_then_body.append(uctx.gpa, s_ld);
+                    break :blk s_ld.toRef();
+                } else remapRefKeepOuter(base_map, vred.base_ref);
+
+                const pinfo = vred.base_ty.ptrInfo(zcu);
+                base_many_ty = try uctx.pt.ptrType(.{
+                    .child = elem_ty.toIntern(),
+                    .flags = .{
+                        .size = .many,
+                        .is_const = pinfo.flags.is_const,
+                        .alignment = pinfo.flags.alignment,
+                    },
+                });
+                const sp_inst = try uctx.appendInst(.slice_ptr, .{ .ty_op = .{ .ty = base_many_ty, .operand = slice_val_ref } });
+                try guard_then_body.append(uctx.gpa, sp_inst);
+                base_many_ref = sp_inst.toRef();
+            } else {
+                base_many_ty = vred.base_ty;
+                base_many_ref = if (vred.base_alloc) |sa| blk: {
+                    const p_ld = try uctx.appendInst(.load, .{ .ty_op = .{ .ty = vred.base_ty, .operand = sa.toRef() } });
+                    try guard_then_body.append(uctx.gpa, p_ld);
+                    break :blk p_ld.toRef();
+                } else remapRefKeepOuter(base_map, vred.base_ref);
             }
-        }
+            try guard_then_body.append(uctx.gpa, unroll_lp);
 
-        const const_4_ctr = try uctx.pt.intRef(counter_ty, @as(u64, UNROLL_FACTOR));
-        const i_next = try uctx.appendInst(.add_wrap, .{ .bin_op = .{ .lhs = ui_idx.toRef(), .rhs = const_4_ctr } });
-        const i_st = try uctx.appendInst(.store, .{ .bin_op = .{ .lhs = i_alloc.toRef(), .rhs = i_next.toRef() } });
-        try unroll_then_body.appendSlice(uctx.gpa, &.{ i_next, i_st });
+            // Vectorized loop body: load 4 contiguous elements, fold into `vec_acc_alloc`, advance `i += 4`.
+            const idx_usize_ref: Air.Inst.Ref = if (counter_ty.toIntern() != .usize_type) blk: {
+                const ic = try uctx.appendInst(.int_cast, .{ .ty_op = .{ .ty = Type.usize, .operand = ui_idx.toRef() } });
+                try unroll_then_body.append(uctx.gpa, ic);
+                break :blk ic.toRef();
+            } else ui_idx.toRef();
 
-        for (active_reds, 0..) |red, r_i| {
-            const t01 = try uctx.appendInst(red.op_tag, .{ .bin_op = .{ .lhs = lane_rhs[r_i][0], .rhs = lane_rhs[r_i][1] } });
-            const t23 = try uctx.appendInst(red.op_tag, .{ .bin_op = .{ .lhs = lane_rhs[r_i][2], .rhs = lane_rhs[r_i][3] } });
-            const t0123 = try uctx.appendInst(red.op_tag, .{ .bin_op = .{ .lhs = t01.toRef(), .rhs = t23.toRef() } });
-            const cur = try uctx.appendInst(.load, .{ .ty_op = .{ .ty = red.elem_ty, .operand = red.alloc.toRef() } });
-            const next = try uctx.appendInst(red.op_tag, .{ .bin_op = .{ .lhs = cur.toRef(), .rhs = t0123.toRef() } });
-            const st = try uctx.appendInst(.store, .{ .bin_op = .{ .lhs = red.alloc.toRef(), .rhs = next.toRef() } });
-            try unroll_then_body.appendSlice(uctx.gpa, &.{ t01, t23, t0123, cur, next, st });
+            const ep_payload: u32 = @intCast(uctx.air.extra.items.len);
+            try uctx.air.extra.appendSlice(uctx.gpa, &.{ @backingInt(base_many_ref), @backingInt(idx_usize_ref) });
+            const ep_inst = try uctx.appendInst(.ptr_add, .{ .ty_pl = .{ .ty = base_many_ty, .payload = ep_payload } });
+            const vp_inst = try uctx.appendInst(.ptr_cast, .{ .ty_op = .{ .ty = vec_load_ptr_ty, .operand = ep_inst.toRef() } });
+            const vval_inst = try uctx.appendInst(.load, .{ .ty_op = .{ .ty = vec_ty, .operand = vp_inst.toRef() } });
+            const vacc_inst = try uctx.appendInst(.load, .{ .ty_op = .{ .ty = vec_ty, .operand = vec_acc_alloc.toRef() } });
+            const vnext_inst = try uctx.appendInst(vred.red.op_tag, .{ .bin_op = .{ .lhs = vacc_inst.toRef(), .rhs = vval_inst.toRef() } });
+            const vst_inst = try uctx.appendInst(.store, .{ .bin_op = .{ .lhs = vec_acc_alloc.toRef(), .rhs = vnext_inst.toRef() } });
+            const const_4_ctr = try uctx.pt.intRef(counter_ty, @as(u64, UNROLL_FACTOR));
+            const i_next = try uctx.appendInst(.add_wrap, .{ .bin_op = .{ .lhs = ui_idx.toRef(), .rhs = const_4_ctr } });
+            const i_st = try uctx.appendInst(.store, .{ .bin_op = .{ .lhs = i_alloc.toRef(), .rhs = i_next.toRef() } });
+            try unroll_then_body.appendSlice(uctx.gpa, &.{
+                ep_inst, vp_inst, vval_inst, vacc_inst, vnext_inst, vst_inst, i_next, i_st, unroll_cont_br,
+            });
+
+            // Loop exit: horizontal reduce `vec_acc_alloc` into `vred.red.alloc`!
+            const vfinal = try uctx.appendInst(.load, .{ .ty_op = .{ .ty = vec_ty, .operand = vec_acc_alloc.toRef() } });
+            const hred = try uctx.appendInst(.reduce, .{ .reduce = .{ .operand = vfinal.toRef(), .operation = reduce_op } });
+            const cur_acc = try uctx.appendInst(.load, .{ .ty_op = .{ .ty = elem_ty, .operand = vred.red.alloc.toRef() } });
+            const new_acc = try uctx.appendInst(vred.red.op_tag, .{ .bin_op = .{ .lhs = cur_acc.toRef(), .rhs = hred.toRef() } });
+            const acc_st = try uctx.appendInst(.store, .{ .bin_op = .{ .lhs = vred.red.alloc.toRef(), .rhs = new_acc.toRef() } });
+            try unroll_exit_body.appendSlice(uctx.gpa, &.{ vfinal, hred, cur_acc, new_acc, acc_st, unroll_exit_br });
+        } else {
+            const copy_map = try uctx.gpa.alloc(Air.Inst.Ref, orig_inst_len);
+            defer uctx.gpa.free(copy_map);
+
+            const active_reds = reds[0..num_reds];
+            var lane_rhs: [MAX_SPLIT_REDUCTIONS][UNROLL_FACTOR]Air.Inst.Ref = undefined;
+
+            for (0..UNROLL_FACTOR) |lane| {
+                @memcpy(copy_map, base_map);
+                const lane_i_ref: Air.Inst.Ref = if (lane == 0)
+                    ui_idx.toRef()
+                else blk: {
+                    const k_ref = try uctx.pt.intRef(counter_ty, @as(u64, lane));
+                    const ik = try uctx.appendInst(.add_wrap, .{ .bin_op = .{ .lhs = ui_idx.toRef(), .rhs = k_ref } });
+                    try unroll_then_body.append(uctx.gpa, ik);
+                    break :blk ik.toRef();
+                };
+                try uctx.allocForBodySkipping(iter_body_copy, copy_map, active_reds, i_alloc, counter_ty, inc_store, lane_i_ref);
+                uctx.air.instructions = uctx.air_instructions.slice();
+                try uctx.cloneBodySkipping(iter_body_copy, copy_map, &unroll_then_body, active_reds, i_alloc, counter_ty, inc_store);
+                for (active_reds, 0..) |red, r_i| {
+                    lane_rhs[r_i][lane] = remapRefKeepOuter(copy_map, red.rhs_ref);
+                }
+            }
+
+            const const_4_ctr = try uctx.pt.intRef(counter_ty, @as(u64, UNROLL_FACTOR));
+            const i_next = try uctx.appendInst(.add_wrap, .{ .bin_op = .{ .lhs = ui_idx.toRef(), .rhs = const_4_ctr } });
+            const i_st = try uctx.appendInst(.store, .{ .bin_op = .{ .lhs = i_alloc.toRef(), .rhs = i_next.toRef() } });
+            try unroll_then_body.appendSlice(uctx.gpa, &.{ i_next, i_st });
+
+            for (active_reds, 0..) |red, r_i| {
+                const t01 = try uctx.appendInst(red.op_tag, .{ .bin_op = .{ .lhs = lane_rhs[r_i][0], .rhs = lane_rhs[r_i][1] } });
+                const t23 = try uctx.appendInst(red.op_tag, .{ .bin_op = .{ .lhs = lane_rhs[r_i][2], .rhs = lane_rhs[r_i][3] } });
+                const t0123 = try uctx.appendInst(red.op_tag, .{ .bin_op = .{ .lhs = t01.toRef(), .rhs = t23.toRef() } });
+                const cur = try uctx.appendInst(.load, .{ .ty_op = .{ .ty = red.elem_ty, .operand = red.alloc.toRef() } });
+                const next = try uctx.appendInst(red.op_tag, .{ .bin_op = .{ .lhs = cur.toRef(), .rhs = t0123.toRef() } });
+                const st = try uctx.appendInst(.store, .{ .bin_op = .{ .lhs = red.alloc.toRef(), .rhs = next.toRef() } });
+                try unroll_then_body.appendSlice(uctx.gpa, &.{ t01, t23, t0123, cur, next, st });
+            }
+            try unroll_then_body.append(uctx.gpa, unroll_cont_br);
+            try unroll_exit_body.append(uctx.gpa, unroll_exit_br);
+            try guard_then_body.appendSlice(uctx.gpa, &.{ limit_idx, unroll_lp });
         }
-        try unroll_then_body.append(uctx.gpa, unroll_cont_br);
 
         // 5. Wire up all extra payloads!
-        const unroll_cb_payload = try uctx.appendCondBrExtra(unroll_then_body.items, &.{unroll_exit_br});
+        const unroll_cb_payload = try uctx.appendCondBrExtra(unroll_then_body.items, unroll_exit_body.items);
         uctx.air_instructions.items(.data)[@backingInt(unroll_cb)] = .{
             .pl_op = .{ .operand = ucond_idx.toRef(), .payload = unroll_cb_payload },
         };
@@ -1161,7 +1442,7 @@ const UnrollCtx = struct {
         const unroll_lp_payload = try uctx.appendBlockExtra(&.{ unroll_cond_blk, unroll_rep });
         uctx.air_instructions.items(.data)[@backingInt(unroll_lp)].ty_pl.payload = unroll_lp_payload;
 
-        const guard_cb_payload = try uctx.appendCondBrExtra(&.{ limit_idx, unroll_lp }, &.{guard_else_br});
+        const guard_cb_payload = try uctx.appendCondBrExtra(guard_then_body.items, &.{guard_else_br});
         uctx.air_instructions.items(.data)[@backingInt(guard_cb)] = .{
             .pl_op = .{ .operand = has_4_idx.toRef(), .payload = guard_cb_payload },
         };

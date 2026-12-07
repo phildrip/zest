@@ -55,6 +55,11 @@ zest_param_ptrs: std.AutoHashMapUnmanaged(Air.Inst.Index, bool),
 zest_param_alias_of: std.AutoHashMapUnmanaged(Air.Inst.Index, Air.Inst.Index),
 /// Maps `struct_field_ptr*` (on a tracked base) to its `(base, field_index)`.
 field_ptr_of: std.AutoHashMapUnmanaged(Air.Inst.Index, FieldKey),
+/// Maps read-only byte-reinterpreted pointer (`ptr_cast`/`bit_cast`/`ptr_add`/`ptr_elem_ptr`/
+/// `slice_ptr`/`slice_elem_ptr`) derived from a promotable scalar integer `.alloc` to `(alloc, byte_off)`.
+subword_ptr_of: std.AutoHashMapUnmanaged(Air.Inst.Index, SubwordPtr),
+/// Maps read-only `slice(subword_ptr, len)` derived from a promotable scalar integer `.alloc`.
+subword_slice_of: std.AutoHashMapUnmanaged(Air.Inst.Index, SubwordPtr),
 /// Number of remaining live `.load`s per `.alloc` after forwarding.
 remaining_loads: []u32,
 /// For each `.loop`, `.block`, `.dbg_inline_block`, `.loop_switch_br`,
@@ -76,6 +81,9 @@ prepend_before: std.AutoHashMapUnmanaged(Air.Inst.Index, std.ArrayListUnmanaged(
 /// Deferred rewrites of `load(struct_field_ptr(alloc, fi))` -> `agg_field_val(whole_val, fi)`,
 /// applied right after `forwardBody` (so `air.extra` appends don't invalidate `body` slices).
 pending_agg_field_vals: std.ArrayListUnmanaged(PendingAggFieldVal),
+/// Deferred rewrites of sub-word `load`s from read-only byte-reinterpreted pointers of a
+/// promotable scalar integer `.alloc` -> `trunc(shr(val, off * 8))` (little-endian).
+pending_subword_loads: std.ArrayListUnmanaged(PendingSubwordLoad),
 /// Tracks whether any instruction was marked dead or hoisted (to skip compaction if nothing changed).
 any_structural_change: bool,
 
@@ -134,6 +142,8 @@ pub fn runDataflowPass(
         .zest_param_ptrs = .empty,
         .zest_param_alias_of = .empty,
         .field_ptr_of = .empty,
+        .subword_ptr_of = .empty,
+        .subword_slice_of = .empty,
         .remaining_loads = remaining_loads,
         .modified_in_scope = .empty,
         .field_mods_in_scope = .empty,
@@ -143,6 +153,7 @@ pub fn runDataflowPass(
         .folded_branches = .empty,
         .prepend_before = .empty,
         .pending_agg_field_vals = .empty,
+        .pending_subword_loads = .empty,
         .any_structural_change = false,
     };
     defer {
@@ -167,11 +178,14 @@ pub fn runDataflowPass(
         opt.zest_param_ptrs.deinit(gpa);
         opt.zest_param_alias_of.deinit(gpa);
         opt.field_ptr_of.deinit(gpa);
+        opt.subword_ptr_of.deinit(gpa);
+        opt.subword_slice_of.deinit(gpa);
         opt.folded_branches.deinit(gpa);
         var it_prep = opt.prepend_before.valueIterator();
         while (it_prep.next()) |list| list.deinit(gpa);
         opt.prepend_before.deinit(gpa);
         opt.pending_agg_field_vals.deinit(gpa);
+        opt.pending_subword_loads.deinit(gpa);
     }
 
     // Step 1: Identify candidate non-escaped `.alloc`s, local struct `.alloc`s,
@@ -229,6 +243,75 @@ pub fn runDataflowPass(
         opt.air.instructions = opt.air_instructions.slice();
     }
 
+    // Apply deferred sub-word scalar `.alloc` load forwarding (`asBytes(&key)` -> `trunc(shr(val, off*8))`).
+    if (opt.pending_subword_loads.items.len > 0) {
+        const ip = &zcu.intern_pool;
+        for (opt.pending_subword_loads.items) |p| {
+            if (opt.dead.isSet(@backingInt(p.load_inst))) continue;
+            opt.air.instructions = opt.air_instructions.slice();
+            const src_val = opt.resolve(p.src_val);
+            const src_ty = opt.air.typeOf(src_val, ip);
+            const src_info = src_ty.intInfo(zcu);
+            const src_bits: u16 = src_info.bits;
+            const dst_bytes = subwordLoadByteSize(zcu, p.dst_ty) orelse continue;
+            const dst_bits: u16 = @intCast(dst_bytes * 8);
+
+            const u_src_ty: Type = switch (src_bits) {
+                16 => Type.u16,
+                32 => Type.u32,
+                64 => Type.u64,
+                else => continue,
+            };
+            const u_dst_ty: Type = switch (dst_bits) {
+                8 => Type.u8,
+                16 => Type.u16,
+                32 => Type.u32,
+                64 => Type.u64,
+                else => continue,
+            };
+
+            var cur_ref = src_val;
+            if (src_info.signedness == .signed) {
+                const cast_idx = try opt.emitInstBefore(p.load_inst, .{
+                    .tag = .bit_cast,
+                    .data = .{ .ty_op = .{ .ty = u_src_ty, .operand = cur_ref } },
+                });
+                cur_ref = cast_idx.toRef();
+            }
+            if (p.byte_off > 0) {
+                const shift_ty = try opt.pt.intType(.unsigned, std.math.log2_int(u16, src_bits));
+                const shift_ref = try opt.pt.intRef(shift_ty, @as(u64, p.byte_off) * 8);
+                const shr_idx = try opt.emitInstBefore(p.load_inst, .{
+                    .tag = .shr,
+                    .data = .{ .bin_op = .{ .lhs = cur_ref, .rhs = shift_ref } },
+                });
+                cur_ref = shr_idx.toRef();
+            }
+            const load_raw = @backingInt(p.load_inst);
+            if (p.dst_ty.toIntern() == u_dst_ty.toIntern()) {
+                if (dst_bits < src_bits) {
+                    opt.air_instructions.items(.tag)[load_raw] = .trunc;
+                    opt.air_instructions.items(.data)[load_raw] = .{ .ty_op = .{ .ty = u_dst_ty, .operand = cur_ref } };
+                } else {
+                    opt.air_instructions.items(.tag)[load_raw] = .bit_cast;
+                    opt.air_instructions.items(.data)[load_raw] = .{ .ty_op = .{ .ty = p.dst_ty, .operand = cur_ref } };
+                }
+            } else {
+                if (dst_bits < src_bits) {
+                    const trunc_idx = try opt.emitInstBefore(p.load_inst, .{
+                        .tag = .trunc,
+                        .data = .{ .ty_op = .{ .ty = u_dst_ty, .operand = cur_ref } },
+                    });
+                    cur_ref = trunc_idx.toRef();
+                }
+                opt.air_instructions.items(.tag)[load_raw] = .bit_cast;
+                opt.air_instructions.items(.data)[load_raw] = .{ .ty_op = .{ .ty = p.dst_ty, .operand = cur_ref } };
+            }
+            opt.air.instructions = opt.air_instructions.slice();
+            opt.any_structural_change = true;
+        }
+    }
+
     // Step 4: Write-only `.alloc` elimination:
     // First eliminate any unused non-volatile `.load`s of promotable/field_promotable local
     // `.alloc`s (e.g. a struct-return `.load` whose consumer `.store` was eliminated on the
@@ -260,7 +343,7 @@ pub fn runDataflowPass(
         try opt.compactMainBody();
     }
 
-    return eliminated_any_alloc or opt.folded_branches.count() > 0;
+    return eliminated_any_alloc or opt.folded_branches.count() > 0 or opt.any_structural_change;
 }
 
 const KnownMap = std.AutoHashMapUnmanaged(Air.Inst.Index, Air.Inst.Ref);
@@ -288,6 +371,57 @@ const PendingAggFieldVal = struct {
     field_index: u32,
     field_ty: Type,
 };
+
+const SubwordPtr = struct {
+    alloc: Air.Inst.Index,
+    byte_off: u32,
+};
+
+const PendingSubwordLoad = struct {
+    load_inst: Air.Inst.Index,
+    src_val: Air.Inst.Ref,
+    byte_off: u32,
+    dst_ty: Type,
+};
+
+fn isSubwordScalarAlloc(zcu: *const Zcu, alloc_ptr_ty: Type) ?u32 {
+    if (zcu.getTarget().cpu.arch.endian() != .little) return null;
+    if (alloc_ptr_ty.zigTypeTag(zcu) != .pointer or alloc_ptr_ty.ptrSize(zcu) != .one) return null;
+    const child = alloc_ptr_ty.childType(zcu);
+    if (child.zigTypeTag(zcu) != .int) return null;
+    const bits = child.intInfo(zcu).bits;
+    return switch (bits) {
+        16 => 2,
+        32 => 4,
+        64 => 8,
+        else => null,
+    };
+}
+
+fn subwordLoadByteSize(zcu: *const Zcu, dst_ty: Type) ?u32 {
+    switch (dst_ty.zigTypeTag(zcu)) {
+        .int => {
+            const bits = dst_ty.intInfo(zcu).bits;
+            return switch (bits) {
+                8 => 1,
+                16 => 2,
+                32 => 4,
+                64 => 8,
+                else => null,
+            };
+        },
+        .array => {
+            const child = dst_ty.childType(zcu);
+            if (child.toIntern() != .u8_type) return null;
+            const len = dst_ty.arrayLen(zcu);
+            return switch (len) {
+                1, 2, 4, 8 => @intCast(len),
+                else => null,
+            };
+        },
+        else => return null,
+    }
+}
 
 const ScopeFieldMods = struct {
     keys: std.ArrayListUnmanaged(FieldKey) = .empty,
@@ -395,6 +529,14 @@ fn markEscaped(opt: *DataflowCtx, ref: Air.Inst.Ref) void {
         opt.promotable.unset(@backingInt(fk.base));
         opt.field_promotable.unset(@backingInt(fk.base));
     }
+    if (opt.subword_ptr_of.get(idx)) |sp| {
+        opt.promotable.unset(@backingInt(sp.alloc));
+        opt.field_promotable.unset(@backingInt(sp.alloc));
+    }
+    if (opt.subword_slice_of.get(idx)) |sp| {
+        opt.promotable.unset(@backingInt(sp.alloc));
+        opt.field_promotable.unset(@backingInt(sp.alloc));
+    }
 }
 
 fn scanEscapesBody(opt: *DataflowCtx, body: []const Air.Inst.Index) Allocator.Error!void {
@@ -430,6 +572,10 @@ fn scanEscapesBody(opt: *DataflowCtx, body: []const Air.Inst.Index) Allocator.Er
                     if (opt.field_slice_ptr_ptr_of.get(lhs_idx)) |fk| {
                         opt.promotable.unset(@backingInt(fk.base));
                         opt.field_promotable.unset(@backingInt(fk.base));
+                    }
+                    if (opt.subword_ptr_of.get(lhs_idx)) |sp| {
+                        opt.promotable.unset(@backingInt(sp.alloc));
+                        opt.field_promotable.unset(@backingInt(sp.alloc));
                     }
                 }
                 // Note: in `.safe` mode, don't promote allocs touched by `store_safe`
@@ -520,6 +666,145 @@ fn scanEscapesBody(opt: *DataflowCtx, body: []const Air.Inst.Index) Allocator.Er
                             }
                         }
                     }
+                    if (opt.subword_ptr_of.get(op_idx)) |sp| {
+                        if (fold.getConstU64(zcu, extra.rhs)) |elem_idx| {
+                            if (ty_pl.ty.zigTypeTag(zcu) == .pointer and
+                                !ty_pl.ty.isVolatilePtr(zcu) and
+                                ty_pl.ty.childType(zcu).hasRuntimeBits(zcu))
+                            {
+                                const elem_size = ty_pl.ty.childType(zcu).abiSize(zcu);
+                                if (std.math.mul(u64, elem_idx, elem_size)) |delta| {
+                                    if (std.math.add(u64, sp.byte_off, delta)) |new_off| {
+                                        if (new_off <= 8) {
+                                            try opt.subword_ptr_of.put(opt.gpa, inst, .{
+                                                .alloc = sp.alloc,
+                                                .byte_off = @intCast(new_off),
+                                            });
+                                            continue;
+                                        }
+                                    } else |_| {}
+                                } else |_| {}
+                            }
+                        }
+                    }
+                }
+                opt.markEscaped(extra.lhs);
+                opt.markEscaped(extra.rhs);
+            },
+            .ptr_add => {
+                const ty_pl = datas[@backingInt(inst)].ty_pl;
+                const extra = opt.air.extraData(Air.Bin, ty_pl.payload).data;
+                if (extra.lhs.toIndexAllowNone()) |op_idx| {
+                    const maybe_sp: ?SubwordPtr = opt.subword_ptr_of.get(op_idx) orelse opt.subword_slice_of.get(op_idx);
+                    if (maybe_sp) |sp| {
+                        if (fold.getConstU64(zcu, extra.rhs)) |elem_idx| {
+                            if (ty_pl.ty.zigTypeTag(zcu) == .pointer and
+                                !ty_pl.ty.isVolatilePtr(zcu) and
+                                ty_pl.ty.childType(zcu).hasRuntimeBits(zcu))
+                            {
+                                const elem_size = ty_pl.ty.childType(zcu).abiSize(zcu);
+                                if (std.math.mul(u64, elem_idx, elem_size)) |delta| {
+                                    if (std.math.add(u64, sp.byte_off, delta)) |new_off| {
+                                        if (new_off <= 8) {
+                                            const new_sp: SubwordPtr = .{
+                                                .alloc = sp.alloc,
+                                                .byte_off = @intCast(new_off),
+                                            };
+                                            if (ty_pl.ty.ptrSize(zcu) == .slice) {
+                                                try opt.subword_slice_of.put(opt.gpa, inst, new_sp);
+                                            } else {
+                                                try opt.subword_ptr_of.put(opt.gpa, inst, new_sp);
+                                            }
+                                            continue;
+                                        }
+                                    } else |_| {}
+                                } else |_| {}
+                            }
+                        }
+                    }
+                }
+                opt.markEscaped(extra.lhs);
+                opt.markEscaped(extra.rhs);
+            },
+            .array_to_slice => {
+                const ty_op = datas[@backingInt(inst)].ty_op;
+                if (ty_op.operand.toIndexAllowNone()) |op_idx| {
+                    if (opt.subword_ptr_of.get(op_idx)) |sp| {
+                        if (ty_op.ty.zigTypeTag(zcu) == .pointer and
+                            ty_op.ty.ptrSize(zcu) == .slice and
+                            !ty_op.ty.isVolatilePtr(zcu))
+                        {
+                            try opt.subword_slice_of.put(opt.gpa, inst, sp);
+                            continue;
+                        }
+                    }
+                }
+                opt.markEscaped(ty_op.operand);
+            },
+            .slice => {
+                const ty_pl = datas[@backingInt(inst)].ty_pl;
+                const extra = opt.air.extraData(Air.Bin, ty_pl.payload).data;
+                if (extra.lhs.toIndexAllowNone()) |op_idx| {
+                    if (opt.subword_ptr_of.get(op_idx)) |sp| {
+                        if (ty_pl.ty.zigTypeTag(zcu) == .pointer and
+                            ty_pl.ty.ptrSize(zcu) == .slice and
+                            !ty_pl.ty.isVolatilePtr(zcu))
+                        {
+                            try opt.subword_slice_of.put(opt.gpa, inst, sp);
+                            opt.markEscaped(extra.rhs);
+                            continue;
+                        }
+                    }
+                }
+                opt.markEscaped(extra.lhs);
+                opt.markEscaped(extra.rhs);
+            },
+            .slice_ptr => {
+                const ty_op = datas[@backingInt(inst)].ty_op;
+                if (ty_op.operand.toIndexAllowNone()) |op_idx| {
+                    if (opt.subword_slice_of.get(op_idx)) |sp| {
+                        if (ty_op.ty.zigTypeTag(zcu) == .pointer and
+                            !ty_op.ty.isVolatilePtr(zcu))
+                        {
+                            try opt.subword_ptr_of.put(opt.gpa, inst, sp);
+                            continue;
+                        }
+                    }
+                }
+                opt.markEscaped(ty_op.operand);
+            },
+            .slice_len => {
+                const ty_op = datas[@backingInt(inst)].ty_op;
+                if (ty_op.operand.toIndexAllowNone()) |op_idx| {
+                    if (opt.subword_slice_of.contains(op_idx)) continue;
+                }
+                opt.markEscaped(ty_op.operand);
+            },
+            .slice_elem_ptr => {
+                const ty_pl = datas[@backingInt(inst)].ty_pl;
+                const extra = opt.air.extraData(Air.Bin, ty_pl.payload).data;
+                if (extra.lhs.toIndexAllowNone()) |op_idx| {
+                    if (opt.subword_slice_of.get(op_idx)) |sp| {
+                        if (fold.getConstU64(zcu, extra.rhs)) |elem_idx| {
+                            if (ty_pl.ty.zigTypeTag(zcu) == .pointer and
+                                !ty_pl.ty.isVolatilePtr(zcu) and
+                                ty_pl.ty.childType(zcu).hasRuntimeBits(zcu))
+                            {
+                                const elem_size = ty_pl.ty.childType(zcu).abiSize(zcu);
+                                if (std.math.mul(u64, elem_idx, elem_size)) |delta| {
+                                    if (std.math.add(u64, sp.byte_off, delta)) |new_off| {
+                                        if (new_off <= 8) {
+                                            try opt.subword_ptr_of.put(opt.gpa, inst, .{
+                                                .alloc = sp.alloc,
+                                                .byte_off = @intCast(new_off),
+                                            });
+                                            continue;
+                                        }
+                                    } else |_| {}
+                                } else |_| {}
+                            }
+                        }
+                    }
                 }
                 opt.markEscaped(extra.lhs);
                 opt.markEscaped(extra.rhs);
@@ -582,6 +867,53 @@ fn scanEscapesBody(opt: *DataflowCtx, body: []const Air.Inst.Index) Allocator.Er
                         {
                             try opt.field_ptr_of.put(opt.gpa, inst, fk);
                             continue;
+                        }
+                    }
+                    // Byte-reinterpretation of a promotable scalar integer `.alloc`
+                    // (e.g. `std.mem.asBytes(&key)` -> `*[8]u8` / `*const [8]u8` / `[*]const u8` / `*align(1) const [4]u8`).
+                    // Any write or escaping use through the derived pointer unsets `promotable[alloc]`.
+                    if (ty_op.ty.zigTypeTag(zcu) == .pointer and
+                        ty_op.ty.ptrSize(zcu) != .slice and
+                        !ty_op.ty.isVolatilePtr(zcu))
+                    {
+                        if (opt.subword_ptr_of.get(op_idx)) |sp| {
+                            try opt.subword_ptr_of.put(opt.gpa, inst, sp);
+                            continue;
+                        }
+                        if (base_alloc) |alloc_idx| {
+                            if (opt.promotable.isSet(@backingInt(alloc_idx)) and
+                                isSubwordScalarAlloc(zcu, datas[@backingInt(alloc_idx)].ty) != null)
+                            {
+                                try opt.subword_ptr_of.put(opt.gpa, inst, .{ .alloc = alloc_idx, .byte_off = 0 });
+                                continue;
+                            }
+                        }
+                    }
+                }
+                opt.markEscaped(ty_op.operand);
+            },
+            .bit_cast => {
+                const ty_op = datas[@backingInt(inst)].ty_op;
+                if (ty_op.operand.toIndexAllowNone()) |op_idx| {
+                    if (ty_op.ty.zigTypeTag(zcu) == .pointer and
+                        ty_op.ty.ptrSize(zcu) != .slice and
+                        !ty_op.ty.isVolatilePtr(zcu))
+                    {
+                        if (opt.subword_ptr_of.get(op_idx)) |sp| {
+                            try opt.subword_ptr_of.put(opt.gpa, inst, sp);
+                            continue;
+                        }
+                        const base_alloc: ?Air.Inst.Index = if (opt.promotable.isSet(@backingInt(op_idx)))
+                            op_idx
+                        else
+                            opt.const_alias_of.get(op_idx);
+                        if (base_alloc) |alloc_idx| {
+                            if (opt.promotable.isSet(@backingInt(alloc_idx)) and
+                                isSubwordScalarAlloc(zcu, datas[@backingInt(alloc_idx)].ty) != null)
+                            {
+                                try opt.subword_ptr_of.put(opt.gpa, inst, .{ .alloc = alloc_idx, .byte_off = 0 });
+                                continue;
+                            }
                         }
                     }
                 }
@@ -1138,6 +1470,35 @@ fn forwardBody(
                             }
                             opt.remaining_loads[@backingInt(alloc_idx)] += 1;
                             _ = last_store.remove(alloc_idx);
+                            continue;
+                        }
+                    }
+
+                    // Case B3: sub-word load from read-only byte-reinterpreted pointer of a promotable scalar `.alloc`
+                    // (e.g. `Wyhash.hash(0, std.mem.asBytes(&key))` reading `u32`/`[4]u8` at byte offsets 0 and 4).
+                    if (opt.subword_ptr_of.get(op_idx)) |sp| {
+                        if (opt.promotable.isSet(@backingInt(sp.alloc))) {
+                            if (known.get(sp.alloc)) |val| {
+                                const src_ty = opt.air.typeOf(val, ip);
+                                if (src_ty.zigTypeTag(zcu) == .int) {
+                                    const src_bits = src_ty.intInfo(zcu).bits;
+                                    if (src_bits == 16 or src_bits == 32 or src_bits == 64) {
+                                        if (subwordLoadByteSize(zcu, ty_op.ty)) |dst_bytes| {
+                                            if (sp.byte_off + dst_bytes <= src_bits / 8) {
+                                                try opt.pending_subword_loads.append(opt.gpa, .{
+                                                    .load_inst = inst,
+                                                    .src_val = val,
+                                                    .byte_off = sp.byte_off,
+                                                    .dst_ty = ty_op.ty,
+                                                });
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            opt.remaining_loads[@backingInt(sp.alloc)] += 1;
+                            _ = last_store.remove(sp.alloc);
                             continue;
                         }
                     }
@@ -1957,6 +2318,24 @@ fn eliminateWriteOnlyAllocs(opt: *DataflowCtx, body: []const Air.Inst.Index, eli
                     if (opt.isWriteOnlyAlloc(fk.base)) {
                         opt.markDead(inst);
                     }
+                } else if (opt.subword_ptr_of.get(inst)) |sp| {
+                    if (opt.isWriteOnlyAlloc(sp.alloc)) {
+                        opt.markDead(inst);
+                    }
+                }
+            },
+            .ptr_add, .slice_ptr, .slice_elem_ptr, .bit_cast => {
+                if (opt.subword_ptr_of.get(inst)) |sp| {
+                    if (opt.isWriteOnlyAlloc(sp.alloc)) {
+                        opt.markDead(inst);
+                    }
+                }
+            },
+            .slice, .array_to_slice => {
+                if (opt.subword_slice_of.get(inst)) |sp| {
+                    if (opt.isWriteOnlyAlloc(sp.alloc)) {
+                        opt.markDead(inst);
+                    }
                 }
             },
             .ptr_cast => {
@@ -1966,6 +2345,10 @@ fn eliminateWriteOnlyAllocs(opt: *DataflowCtx, body: []const Air.Inst.Index, eli
                     }
                 } else if (opt.field_ptr_of.get(inst)) |fk| {
                     if (opt.isWriteOnlyAlloc(fk.base)) {
+                        opt.markDead(inst);
+                    }
+                } else if (opt.subword_ptr_of.get(inst)) |sp| {
+                    if (opt.isWriteOnlyAlloc(sp.alloc)) {
                         opt.markDead(inst);
                     }
                 }
