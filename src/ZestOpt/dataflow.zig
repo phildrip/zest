@@ -73,6 +73,9 @@ flattened_blocks: std.DynamicBitSetUnmanaged,
 folded_branches: std.AutoHashMapUnmanaged(Air.Inst.Index, FoldedBranch),
 /// Newly synthesized instructions to emit immediately before a target instruction during compaction.
 prepend_before: std.AutoHashMapUnmanaged(Air.Inst.Index, std.ArrayListUnmanaged(Air.Inst.Index)),
+/// Deferred rewrites of `load(struct_field_ptr(alloc, fi))` -> `agg_field_val(whole_val, fi)`,
+/// applied right after `forwardBody` (so `air.extra` appends don't invalidate `body` slices).
+pending_agg_field_vals: std.ArrayListUnmanaged(PendingAggFieldVal),
 /// Tracks whether any instruction was marked dead or hoisted (to skip compaction if nothing changed).
 any_structural_change: bool,
 
@@ -139,6 +142,7 @@ pub fn runDataflowPass(
         .flattened_blocks = flattened_blocks,
         .folded_branches = .empty,
         .prepend_before = .empty,
+        .pending_agg_field_vals = .empty,
         .any_structural_change = false,
     };
     defer {
@@ -167,6 +171,7 @@ pub fn runDataflowPass(
         var it_prep = opt.prepend_before.valueIterator();
         while (it_prep.next()) |list| list.deinit(gpa);
         opt.prepend_before.deinit(gpa);
+        opt.pending_agg_field_vals.deinit(gpa);
     }
 
     // Step 1: Identify candidate non-escaped `.alloc`s, local struct `.alloc`s,
@@ -200,7 +205,28 @@ pub fn runDataflowPass(
         defer field_known.deinit(gpa);
         var field_last_store: FieldLastStoreMap = .empty;
         defer field_last_store.deinit(gpa);
-        try opt.forwardBody(air.getMainBody(), &known, &last_store, &field_known, &field_last_store);
+        var agg_field_known: AggFieldKnownMap = .empty;
+        defer agg_field_known.deinit(gpa);
+        try opt.forwardBody(air.getMainBody(), &known, &last_store, &field_known, &field_last_store, &agg_field_known);
+    }
+
+    // Apply deferred `load(struct_field_ptr(copy_alloc, fi))` -> `agg_field_val(whole_val, fi)` rewrites
+    // before Step 4 so `countLiveUsesBody` sees the `agg_field_val` operand and `copy_alloc` has 0 loads!
+    if (opt.pending_agg_field_vals.items.len > 0) {
+        for (opt.pending_agg_field_vals.items) |p| {
+            if (opt.dead.isSet(@backingInt(p.load_inst))) continue;
+            const resolved_op = opt.resolve(p.struct_operand);
+            const extra_idx: u32 = @intCast(opt.air.extra.items.len);
+            try opt.air.extra.appendSlice(opt.gpa, &.{ @backingInt(resolved_op), p.field_index });
+            opt.air_instructions.items(.tag)[@backingInt(p.load_inst)] = .agg_field_val;
+            opt.air_instructions.items(.data)[@backingInt(p.load_inst)] = .{
+                .ty_pl = .{
+                    .ty = p.field_ty,
+                    .payload = extra_idx,
+                },
+            };
+        }
+        opt.air.instructions = opt.air_instructions.slice();
     }
 
     // Step 4: Write-only `.alloc` elimination:
@@ -250,6 +276,18 @@ const FieldKey = struct {
 };
 const FieldKnownMap = std.AutoHashMapUnmanaged(FieldKey, Air.Inst.Ref);
 const FieldLastStoreMap = std.AutoHashMapUnmanaged(FieldKey, Air.Inst.Index);
+
+const AggFieldKey = struct {
+    val: Air.Inst.Index,
+    field: u32,
+};
+const AggFieldKnownMap = std.AutoHashMapUnmanaged(AggFieldKey, Air.Inst.Ref);
+const PendingAggFieldVal = struct {
+    load_inst: Air.Inst.Index,
+    struct_operand: Air.Inst.Ref,
+    field_index: u32,
+    field_ty: Type,
+};
 
 const ScopeFieldMods = struct {
     keys: std.ArrayListUnmanaged(FieldKey) = .empty,
@@ -958,6 +996,7 @@ fn forwardBody(
     last_store: *LastStoreMap,
     field_known: *FieldKnownMap,
     field_last_store: *FieldLastStoreMap,
+    agg_field_known: *AggFieldKnownMap,
 ) Allocator.Error!void {
     const zcu = opt.pt.zcu;
     const ip = &zcu.intern_pool;
@@ -1156,6 +1195,43 @@ fn forwardBody(
                                 continue;
                             }
                         }
+                        // By-value struct copy elimination: if this is a field load from a local struct
+                        // `.alloc` whose whole value was stored from an SSA struct value `whole_val` (e.g.
+                        // an `.arg` or `.load` passed by value to an inlined helper) and no field of the
+                        // copy has been mutated, rewrite `load(struct_field_ptr(alloc, fi))` directly to
+                        // `agg_field_val(whole_val, fi)` (with dominance-scoped CSE)!
+                        if (tf.is_local_alloc and tf.key.field != null and tf.key.elem == null) {
+                            const fi = tf.key.field.?;
+                            if (field_known.get(.{ .base = tf.key.base, .field = null })) |whole_val| {
+                                if (whole_val.toIndexAllowNone()) |whole_idx| {
+                                    const agg_ty = opt.air.typeOf(whole_val, ip);
+                                    if (agg_ty.zigTypeTag(zcu) == .@"struct" and
+                                        agg_ty.containerLayout(zcu) != .@"packed" and
+                                        ty_op.ty.hasRuntimeBits(zcu) and
+                                        fi < agg_ty.structFieldCount(zcu) and
+                                        agg_ty.fieldType(fi, zcu).toIntern() == ty_op.ty.toIntern())
+                                    {
+                                        const agg_key: AggFieldKey = .{ .val = whole_idx, .field = fi };
+                                        if (agg_field_known.get(agg_key)) |prev_ref| {
+                                            if (opt.air.typeOf(prev_ref, ip).toIntern() == ty_op.ty.toIntern()) {
+                                                opt.repl[@backingInt(inst)] = prev_ref;
+                                                opt.markDead(inst);
+                                                continue;
+                                            }
+                                        }
+                                        try opt.pending_agg_field_vals.append(opt.gpa, .{
+                                            .load_inst = inst,
+                                            .struct_operand = whole_val,
+                                            .field_index = fi,
+                                            .field_ty = ty_op.ty,
+                                        });
+                                        try field_known.put(opt.gpa, tf.key, inst.toRef());
+                                        try agg_field_known.put(opt.gpa, agg_key, inst.toRef());
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
                         // Load-to-load CSE: cache this loaded value.
                         try field_known.put(opt.gpa, tf.key, inst.toRef());
                         if (tf.is_local_alloc) {
@@ -1249,7 +1325,7 @@ fn forwardBody(
                     const last = blk_body[blk_body.len - 1];
                     opt.flattened_blocks.set(@backingInt(inst));
                     opt.markDead(last);
-                    try opt.forwardBody(blk_body[0 .. blk_body.len - 1], known, last_store, field_known, field_last_store);
+                    try opt.forwardBody(blk_body[0 .. blk_body.len - 1], known, last_store, field_known, field_last_store, agg_field_known);
                     // Rewrite the trailing `.br` operand through `repl` and bind `inst -> br_val`.
                     const br_val = opt.resolve(datas[@backingInt(last)].br.operand);
                     opt.repl[@backingInt(inst)] = br_val;
@@ -1265,7 +1341,9 @@ fn forwardBody(
                 defer child_fknown.deinit(opt.gpa);
                 var child_flast: FieldLastStoreMap = .empty;
                 defer child_flast.deinit(opt.gpa);
-                try opt.forwardBody(blk_body, &child_known, &child_last, &child_fknown, &child_flast);
+                var child_afknown = try agg_field_known.clone(opt.gpa);
+                defer child_afknown.deinit(opt.gpa);
+                try opt.forwardBody(blk_body, &child_known, &child_last, &child_fknown, &child_flast, &child_afknown);
                 if (opt.modified_in_scope.get(inst)) |mods| {
                     for (mods.items) |m| _ = known.remove(m);
                 }
@@ -1282,7 +1360,9 @@ fn forwardBody(
                 defer child_fknown.deinit(opt.gpa);
                 var child_flast: FieldLastStoreMap = .empty;
                 defer child_flast.deinit(opt.gpa);
-                try opt.forwardBody(opt.air.unwrapDbgBlock(inst).body, &child_known, &child_last, &child_fknown, &child_flast);
+                var child_afknown = try agg_field_known.clone(opt.gpa);
+                defer child_afknown.deinit(opt.gpa);
+                try opt.forwardBody(opt.air.unwrapDbgBlock(inst).body, &child_known, &child_last, &child_fknown, &child_flast, &child_afknown);
                 if (opt.modified_in_scope.get(inst)) |mods| {
                     for (mods.items) |m| _ = known.remove(m);
                 }
@@ -1305,7 +1385,9 @@ fn forwardBody(
                 defer child_fknown.deinit(opt.gpa);
                 var child_flast: FieldLastStoreMap = .empty;
                 defer child_flast.deinit(opt.gpa);
-                try opt.forwardBody(opt.air.unwrapBlock(inst).body, &child_known, &child_last, &child_fknown, &child_flast);
+                var child_afknown = try agg_field_known.clone(opt.gpa);
+                defer child_afknown.deinit(opt.gpa);
+                try opt.forwardBody(opt.air.unwrapBlock(inst).body, &child_known, &child_last, &child_fknown, &child_flast, &child_afknown);
             },
             .cond_br => {
                 const cb = opt.air.unwrapCondBr(inst);
@@ -1316,7 +1398,7 @@ fn forwardBody(
                     if (taken_body.len > 0 and try opt.canSafelyDropDeadBranches(taken_body, &.{dead_body})) {
                         try opt.folded_branches.put(opt.gpa, inst, if (take_then) .cond_then else .cond_else);
                         opt.any_structural_change = true;
-                        try opt.forwardBody(taken_body, known, last_store, field_known, field_last_store);
+                        try opt.forwardBody(taken_body, known, last_store, field_known, field_last_store, agg_field_known);
                         continue;
                     }
                 }
@@ -1331,7 +1413,9 @@ fn forwardBody(
                     defer then_fknown.deinit(opt.gpa);
                     var then_flast: FieldLastStoreMap = .empty;
                     defer then_flast.deinit(opt.gpa);
-                    try opt.forwardBody(cb.then_body, &then_known, &then_last, &then_fknown, &then_flast);
+                    var then_afknown = try agg_field_known.clone(opt.gpa);
+                    defer then_afknown.deinit(opt.gpa);
+                    try opt.forwardBody(cb.then_body, &then_known, &then_last, &then_fknown, &then_flast, &then_afknown);
                 }
                 {
                     var else_known = try known.clone(opt.gpa);
@@ -1342,7 +1426,9 @@ fn forwardBody(
                     defer else_fknown.deinit(opt.gpa);
                     var else_flast: FieldLastStoreMap = .empty;
                     defer else_flast.deinit(opt.gpa);
-                    try opt.forwardBody(cb.else_body, &else_known, &else_last, &else_fknown, &else_flast);
+                    var else_afknown = try agg_field_known.clone(opt.gpa);
+                    defer else_afknown.deinit(opt.gpa);
+                    try opt.forwardBody(cb.else_body, &else_known, &else_last, &else_fknown, &else_flast, &else_afknown);
                 }
             },
             .switch_br => {
@@ -1365,7 +1451,7 @@ fn forwardBody(
                         if (try opt.canSafelyDropDeadBranches(taken_body, dead_bodies.items)) {
                             try opt.folded_branches.put(opt.gpa, inst, matched);
                             opt.any_structural_change = true;
-                            try opt.forwardBody(taken_body, known, last_store, field_known, field_last_store);
+                            try opt.forwardBody(taken_body, known, last_store, field_known, field_last_store, agg_field_known);
                             continue;
                         }
                     }
@@ -1382,7 +1468,9 @@ fn forwardBody(
                     defer case_fknown.deinit(opt.gpa);
                     var case_flast: FieldLastStoreMap = .empty;
                     defer case_flast.deinit(opt.gpa);
-                    try opt.forwardBody(case.body, &case_known, &case_last, &case_fknown, &case_flast);
+                    var case_afknown = try agg_field_known.clone(opt.gpa);
+                    defer case_afknown.deinit(opt.gpa);
+                    try opt.forwardBody(case.body, &case_known, &case_last, &case_fknown, &case_flast, &case_afknown);
                 }
                 const eb = it.elseBody();
                 if (eb.len > 0) {
@@ -1394,7 +1482,9 @@ fn forwardBody(
                     defer else_fknown.deinit(opt.gpa);
                     var else_flast: FieldLastStoreMap = .empty;
                     defer else_flast.deinit(opt.gpa);
-                    try opt.forwardBody(eb, &else_known, &else_last, &else_fknown, &else_flast);
+                    var else_afknown = try agg_field_known.clone(opt.gpa);
+                    defer else_afknown.deinit(opt.gpa);
+                    try opt.forwardBody(eb, &else_known, &else_last, &else_fknown, &else_flast, &else_afknown);
                 }
             },
             .loop_switch_br => {
@@ -1415,7 +1505,9 @@ fn forwardBody(
                     defer case_fknown.deinit(opt.gpa);
                     var case_flast: FieldLastStoreMap = .empty;
                     defer case_flast.deinit(opt.gpa);
-                    try opt.forwardBody(case.body, &case_known, &case_last, &case_fknown, &case_flast);
+                    var case_afknown = try agg_field_known.clone(opt.gpa);
+                    defer case_afknown.deinit(opt.gpa);
+                    try opt.forwardBody(case.body, &case_known, &case_last, &case_fknown, &case_flast, &case_afknown);
                 }
                 const eb = it.elseBody();
                 if (eb.len > 0) {
@@ -1427,7 +1519,9 @@ fn forwardBody(
                     defer else_fknown.deinit(opt.gpa);
                     var else_flast: FieldLastStoreMap = .empty;
                     defer else_flast.deinit(opt.gpa);
-                    try opt.forwardBody(eb, &else_known, &else_last, &else_fknown, &else_flast);
+                    var else_afknown = try agg_field_known.clone(opt.gpa);
+                    defer else_afknown.deinit(opt.gpa);
+                    try opt.forwardBody(eb, &else_known, &else_last, &else_fknown, &else_flast, &else_afknown);
                 }
             },
             .@"try", .try_cold => {
@@ -1474,7 +1568,9 @@ fn forwardBody(
                 defer else_fknown.deinit(opt.gpa);
                 var else_flast: FieldLastStoreMap = .empty;
                 defer else_flast.deinit(opt.gpa);
-                try opt.forwardBody(try_else, &else_known, &else_last, &else_fknown, &else_flast);
+                var else_afknown = try agg_field_known.clone(opt.gpa);
+                defer else_afknown.deinit(opt.gpa);
+                try opt.forwardBody(try_else, &else_known, &else_last, &else_fknown, &else_flast, &else_afknown);
                 // Fallthrough after `try` keeps `known` / `field_known` intact (else_body never breaks out).
             },
             .try_ptr, .try_ptr_cold => {
@@ -1488,7 +1584,9 @@ fn forwardBody(
                 defer else_fknown.deinit(opt.gpa);
                 var else_flast: FieldLastStoreMap = .empty;
                 defer else_flast.deinit(opt.gpa);
-                try opt.forwardBody(opt.air.unwrapTryPtr(inst).else_body, &else_known, &else_last, &else_fknown, &else_flast);
+                var else_afknown = try agg_field_known.clone(opt.gpa);
+                defer else_afknown.deinit(opt.gpa);
+                try opt.forwardBody(opt.air.unwrapTryPtr(inst).else_body, &else_known, &else_last, &else_fknown, &else_flast, &else_afknown);
             },
             .ret, .ret_safe, .ret_load, .trap, .unreach => {
                 // Any store to a non-escaped local `.alloc` (or local struct `.alloc` field)
@@ -1503,6 +1601,26 @@ fn forwardBody(
                     opt.markDead(store_inst.*);
                 }
                 field_last_store.clearRetainingCapacity();
+            },
+            .agg_field_val => {
+                if (try fold.tryFoldAlgebraic(opt, inst)) |folded| {
+                    opt.repl[@backingInt(inst)] = folded;
+                    opt.markDead(inst);
+                    continue;
+                }
+                const ty_pl = datas[@backingInt(inst)].ty_pl;
+                const extra = opt.air.extraData(Air.StructField, ty_pl.payload).data;
+                if (extra.struct_operand.toIndexAllowNone()) |whole_idx| {
+                    const agg_key: AggFieldKey = .{ .val = whole_idx, .field = extra.field_index };
+                    if (agg_field_known.get(agg_key)) |prev_ref| {
+                        if (opt.air.typeOf(prev_ref, ip).toIntern() == ty_pl.ty.toIntern()) {
+                            opt.repl[@backingInt(inst)] = prev_ref;
+                            opt.markDead(inst);
+                            continue;
+                        }
+                    }
+                    try agg_field_known.put(opt.gpa, agg_key, inst.toRef());
+                }
             },
             else => {
                 // Algebraic identities on pure instructions.
@@ -2234,6 +2352,8 @@ fn lowerU128Ops(opt: *DataflowCtx) Allocator.Error!void {
     const tags = opt.air.instructions.items(.tag);
     const datas = opt.air.instructions.items(.data);
 
+    const is_x86_64 = (zcu.getTarget().cpu.arch == .x86_64);
+
     for (tags, 0..) |tag, i| {
         if (i < opt.dead.bit_length and opt.dead.isSet(i)) continue;
         if (tag == .shr) {
@@ -2241,13 +2361,17 @@ fn lowerU128Ops(opt: *DataflowCtx) Allocator.Error!void {
             if (bin.lhs.toInterned() != null) continue;
             const lhs_ty = opt.air.typeOf(bin.lhs, ip);
             if (lhs_ty.zigTypeTag(zcu) != .int) continue;
-            if (lhs_ty.intInfo(zcu).bits != 128) continue;
+            const lhs_info = lhs_ty.intInfo(zcu);
+            if (lhs_info.bits != 128) continue;
             const shift_amt = fold.getConstU64(zcu, bin.rhs) orelse continue;
+            // On x86_64, `u128 >> 64` is lowered directly in register pairs by CodeGen.zig
+            // without spilling through `[2]u64` stack temporaries.
+            if (is_x86_64 and lhs_info.signedness == .unsigned and shift_amt == 64) continue;
             if (shift_amt >= 64 and shift_amt < 128) {
                 shr_candidates.set(i);
                 any_shr = true;
             }
-        } else if (tag == .int_cast) {
+        } else if (tag == .int_cast and !is_x86_64) {
             const ty_op = datas[i].ty_op;
             if (ty_op.operand.toInterned() != null) continue;
             if (ty_op.ty.zigTypeTag(zcu) != .int) continue;

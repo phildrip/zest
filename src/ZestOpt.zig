@@ -21,6 +21,8 @@ const Zcu = @import("Zcu.zig");
 
 const dataflow = @import("ZestOpt/dataflow.zig");
 const inline_pass = @import("ZestOpt/inline.zig");
+const short_circuit = @import("ZestOpt/short_circuit.zig");
+const swap_widen = @import("ZestOpt/swap_widen.zig");
 const unroll = @import("ZestOpt/unroll.zig");
 
 pub const CachedAir = inline_pass.CachedAir;
@@ -52,4 +54,14 @@ pub fn optimize(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air) Allo
         const eliminated_alloc = try dataflow.runDataflowPass(pt, air, opt_mode, is_zest, pass > 0);
         if (!eliminated_alloc) break;
     }
+
+    // Widen small constant-trip-count byte-by-byte swap loops (e.g. `std.mem.swap`)
+    // into straight-line aligned word swaps (`u64`/`u32`/`u16`/`u8`).
+    if (opt_mode == .fast) {
+        try swap_widen.widenByteSwapLoops(pt, air);
+    }
+
+    // Rewrite single-use short-circuit `cond_br(block(bool))` chains into direct
+    // `block(void)` jump targets (eliminating `setcc`/`xor`/`test` materialization).
+    try short_circuit.lowerShortCircuitBranches(pt, air);
 }

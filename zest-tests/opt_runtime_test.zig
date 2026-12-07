@@ -1947,3 +1947,407 @@ test "not(cmp) inversion, NaN safety, const-index ptr_elem_ptr, and jump threadi
     try testing.expectEqual(@as(u32, 3), shortCircuitJumpThreading('\n'));
     try testing.expectEqual(@as(u32, 0), shortCircuitJumpThreading('+'));
 }
+
+// ============================================================================
+// 16. By-Value Struct Copy Elimination (`agg_field_val` + CSE) &
+//     Hot-Before-Cold Inlining Priority
+// ============================================================================
+
+const ByValHandle = struct {
+    ptr: *const [4]u64,
+    len: u64,
+
+    fn getLen(self: ByValHandle) u64 {
+        return self.len;
+    }
+
+    fn getPtr(self: ByValHandle) *const [4]u64 {
+        return self.ptr;
+    }
+
+    fn readAt(self: ByValHandle, idx: usize) u64 {
+        if (idx >= self.getLen()) return 0;
+        return self.getPtr()[idx];
+    }
+
+    fn mutatedCopySum(self: ByValHandle, bump: u64, mutate_branch: bool) u64 {
+        var copy = self;
+        const orig_len = self.getLen();
+        copy.len = copy.len +% bump;
+        const after_first_mut = copy.len;
+        if (mutate_branch) {
+            copy.len = copy.len *% 3 +% 1;
+        }
+        var acc: u64 = orig_len +% after_first_mut +% copy.len;
+        var i: usize = 0;
+        while (i < orig_len) : (i += 1) {
+            acc +%= self.readAt(i);
+            copy.len +%= 2;
+        }
+        return acc +% copy.len +% self.getLen();
+    }
+};
+
+noinline fn byValStructHelperSuite(h: ByValHandle, bump: u64, mutate_branch: bool) u64 {
+    const a = h.getLen();
+    const b = h.readAt(0);
+    const c = h.readAt(1);
+    const d = h.mutatedCopySum(bump, mutate_branch);
+    return a +% b +% c +% d;
+}
+
+fn coldSetupErrorHelper(alloc: std.mem.Allocator, list: *std.ArrayList(u64), n: usize) !void {
+    try list.ensureTotalCapacity(alloc, n);
+    for (0..n) |i| {
+        try list.append(alloc, @as(u64, i) *% 11 +% 3);
+    }
+}
+
+fn hotLoopLeaf(x: u64, y: u64) u64 {
+    return (x *% 31 +% y) ^ (x >> 3);
+}
+
+noinline fn hotBeforeColdCaller(alloc: std.mem.Allocator, n: usize) !u64 {
+    var list: std.ArrayList(u64) = .empty;
+    defer list.deinit(alloc);
+    try coldSetupErrorHelper(alloc, &list, n);
+    var acc: u64 = 0;
+    var i: usize = 0;
+    while (i < list.items.len) : (i += 1) {
+        acc = hotLoopLeaf(acc, list.items[i]);
+    }
+    return acc;
+}
+
+test "by-value struct agg_field_val forwarding, mutation soundness, and hot-before-cold inlining" {
+    const data = [_]u64{ 10, 20, 30, 40 };
+    const h: ByValHandle = .{ .ptr = &data, .len = data.len };
+
+    // Expected for bump=5, mutate_branch=false:
+    // orig_len=4, after_first_mut=9, copy.len after branch=9
+    // acc = 4 + 9 + 9 = 22
+    // loop (4 iters): acc += 10+20+30+40 (100) => 122; copy.len = 9 + 8 = 17
+    // mutatedCopySum = 122 + 17 + 4 = 143
+    // suite = 4 + 10 + 20 + 143 = 177
+    try testing.expectEqual(@as(u64, 177), byValStructHelperSuite(h, 5, false));
+
+    // Expected for bump=5, mutate_branch=true:
+    // orig_len=4, after_first_mut=9, copy.len after branch = 9*3+1 = 28
+    // acc = 4 + 9 + 28 = 41
+    // loop (4 iters): acc += 100 => 141; copy.len = 28 + 8 = 36
+    // mutatedCopySum = 141 + 36 + 4 = 181
+    // suite = 4 + 10 + 20 + 181 = 215
+    try testing.expectEqual(@as(u64, 215), byValStructHelperSuite(h, 5, true));
+
+    // Verify hot-before-cold inlining with allocating error-returning setup
+    var backing: [512]u8 = @splat(0);
+    var fba = std.heap.FixedBufferAllocator.init(&backing);
+    const got = try hotBeforeColdCaller(fba.allocator(), 16);
+    var exp: u64 = 0;
+    for (0..16) |i| {
+        exp = hotLoopLeaf(exp, @as(u64, i) *% 11 +% 3);
+    }
+    try testing.expectEqual(exp, got);
+}
+
+// ============================================================================
+// 21. Wave 2: u128 Widening Mul + Shr64 + Trunc, Short-Circuit Branches,
+//     and Byte-Swap Loop Widening (std.mem.swap)
+// ============================================================================
+
+noinline fn wideMulMumPair(a: u64, b: u64) struct { lo: u64, hi: u64, xored: u64, sum: u64 } {
+    const r: u128 = @as(u128, a) * @as(u128, b);
+    const lo: u64 = @truncate(r);
+    const hi: u64 = @truncate(r >> 64);
+    // Keep `a` and `b` live across the widening multiply as well.
+    return .{
+        .lo = lo,
+        .hi = hi,
+        .xored = lo ^ hi,
+        .sum = a +% b,
+    };
+}
+
+noinline fn wideMulMemShr64(ptr: *const u128) u64 {
+    const v = ptr.*;
+    const hi: u64 = @truncate(v >> 64);
+    const lo: u64 = @truncate(v);
+    return hi ^ (lo *% 3);
+}
+
+test "u128 widening mul, int_cast(u64->u128), shr 64, and trunc(u64)" {
+    const cases = [_][2]u64{
+        .{ 0, 0 },
+        .{ 0, 0xffff_ffff_ffff_ffff },
+        .{ 1, 0x1234_5678_9abc_def0 },
+        .{ 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff },
+        .{ 0x8000_0000_0000_0000, 0x8000_0000_0000_0000 },
+        .{ 0xa076_1d64_78bd_642f, 0xe703_7ed1_a0b4_28db },
+    };
+    for (cases) |pair| {
+        const res = wideMulMumPair(pair[0], pair[1]);
+        // Reference via 32-bit split multiplication (no u128 mul).
+        const a0: u64 = @as(u32, @truncate(pair[0]));
+        const a1: u64 = pair[0] >> 32;
+        const b0: u64 = @as(u32, @truncate(pair[1]));
+        const b1: u64 = pair[1] >> 32;
+        const p00 = a0 * b0;
+        const p01 = a0 * b1;
+        const p10 = a1 * b0;
+        const p11 = a1 * b1;
+        const mid = (p00 >> 32) + (p01 & 0xffff_ffff) + (p10 & 0xffff_ffff);
+        const exp_lo = (p00 & 0xffff_ffff) | ((mid & 0xffff_ffff) << 32);
+        const exp_hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+
+        try testing.expectEqual(exp_lo, res.lo);
+        try testing.expectEqual(exp_hi, res.hi);
+        try testing.expectEqual(exp_lo ^ exp_hi, res.xored);
+        try testing.expectEqual(pair[0] +% pair[1], res.sum);
+
+        const mem_val: u128 = (@as(u128, exp_hi) << 64) | @as(u128, exp_lo);
+        try testing.expectEqual(exp_hi ^ (exp_lo *% 3), wideMulMemShr64(&mem_val));
+    }
+}
+
+noinline fn sideEffectPred(counter: *u32, ret: bool) bool {
+    counter.* += 1;
+    return ret;
+}
+
+noinline fn shortCircuitSideEffectAnd(lhs: bool, rhs_ret: bool, counter: *u32) u32 {
+    if (lhs and sideEffectPred(counter, rhs_ret)) {
+        return 100;
+    } else {
+        return 200;
+    }
+}
+
+noinline fn shortCircuitSideEffectOr(lhs: bool, rhs_ret: bool, counter: *u32) u32 {
+    if (lhs or sideEffectPred(counter, rhs_ret)) {
+        return 300;
+    } else {
+        return 400;
+    }
+}
+
+noinline fn shortCircuitIdentChain(c: u8) bool {
+    if ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_') {
+        return true;
+    } else {
+        return false;
+    }
+}
+
+noinline fn shortCircuitMultiUseBool(a: bool, b: bool) struct { taken: u32, raw: bool } {
+    const cond = a and b;
+    const taken: u32 = if (cond) 1 else 0;
+    return .{ .taken = taken, .raw = cond };
+}
+
+test "short-circuit and/or branch lowering preserves side effects and multi-use bools" {
+    var count: u32 = 0;
+
+    // `false and sideEffect()` MUST NOT call sideEffect!
+    try testing.expectEqual(@as(u32, 200), shortCircuitSideEffectAnd(false, true, &count));
+    try testing.expectEqual(@as(u32, 0), count);
+
+    // `true and sideEffect(false)` MUST call sideEffect once and take else.
+    try testing.expectEqual(@as(u32, 200), shortCircuitSideEffectAnd(true, false, &count));
+    try testing.expectEqual(@as(u32, 1), count);
+
+    // `true and sideEffect(true)` MUST call sideEffect once and take then.
+    try testing.expectEqual(@as(u32, 100), shortCircuitSideEffectAnd(true, true, &count));
+    try testing.expectEqual(@as(u32, 2), count);
+
+    // `true or sideEffect()` MUST NOT call sideEffect!
+    try testing.expectEqual(@as(u32, 300), shortCircuitSideEffectOr(true, false, &count));
+    try testing.expectEqual(@as(u32, 2), count);
+
+    // `false or sideEffect(true)` MUST call sideEffect once and take then.
+    try testing.expectEqual(@as(u32, 300), shortCircuitSideEffectOr(false, true, &count));
+    try testing.expectEqual(@as(u32, 3), count);
+
+    // `false or sideEffect(false)` MUST call sideEffect once and take else.
+    try testing.expectEqual(@as(u32, 400), shortCircuitSideEffectOr(false, false, &count));
+    try testing.expectEqual(@as(u32, 4), count);
+
+    // Chained `(a and b) or (c and d) or (e and f) or g` across all 256 byte values.
+    for (0..256) |i| {
+        const ch: u8 = @intCast(i);
+        const expected = std.ascii.isAlphanumeric(ch) or ch == '_';
+        try testing.expectEqual(expected, shortCircuitIdentChain(ch));
+    }
+
+    // Multi-use boolean must retain its exact value.
+    try testing.expectEqual(@as(u32, 1), shortCircuitMultiUseBool(true, true).taken);
+    try testing.expectEqual(true, shortCircuitMultiUseBool(true, true).raw);
+    try testing.expectEqual(@as(u32, 0), shortCircuitMultiUseBool(true, false).taken);
+    try testing.expectEqual(false, shortCircuitMultiUseBool(true, false).raw);
+}
+
+const SwapRec24 = struct {
+    k: u64,
+    v: u64,
+    tag: u32,
+    pad: u32,
+};
+
+const SwapRec20 = struct {
+    a: u64,
+    b: u64,
+    c: u32,
+};
+
+const SwapRec12 = struct {
+    x: u32,
+    y: u32,
+    z: u32,
+};
+
+noinline fn swapRec24(a: *SwapRec24, b: *SwapRec24) void {
+    std.mem.swap(SwapRec24, a, b);
+}
+
+noinline fn swapRec20(a: *SwapRec20, b: *SwapRec20) void {
+    std.mem.swap(SwapRec20, a, b);
+}
+
+noinline fn swapRec12(a: *SwapRec12, b: *SwapRec12) void {
+    std.mem.swap(SwapRec12, a, b);
+}
+
+noinline fn swapByte(a: *u8, b: *u8) void {
+    std.mem.swap(u8, a, b);
+}
+
+noinline fn swapOverlappingAligned(base: *align(8) [32]u8) void {
+    // Deliberately overlapping 24-byte swap at an 8-byte offset (`base[0..24]` <-> `base[8..32]`).
+    var i: usize = 0;
+    while (i < 24) : (i += 1) {
+        const tmp = base[i];
+        base[i] = base[i + 8];
+        base[i + 8] = tmp;
+    }
+}
+
+test "byte-swap loop widening (std.mem.swap) for 24B, 20B, 12B, 1B, and overlapping aligned" {
+    var r1: SwapRec24 = .{ .k = 0x1111_2222_3333_4444, .v = 0x5555_6666_7777_8888, .tag = 10, .pad = 20 };
+    var r2: SwapRec24 = .{ .k = 0xaaaa_bbbb_cccc_dddd, .v = 0xeeee_ffff_0000_1111, .tag = 30, .pad = 40 };
+    swapRec24(&r1, &r2);
+    try testing.expectEqual(@as(u64, 0xaaaa_bbbb_cccc_dddd), r1.k);
+    try testing.expectEqual(@as(u64, 0xeeee_ffff_0000_1111), r1.v);
+    try testing.expectEqual(@as(u32, 30), r1.tag);
+    try testing.expectEqual(@as(u32, 40), r1.pad);
+    try testing.expectEqual(@as(u64, 0x1111_2222_3333_4444), r2.k);
+    try testing.expectEqual(@as(u64, 0x5555_6666_7777_8888), r2.v);
+    try testing.expectEqual(@as(u32, 10), r2.tag);
+    try testing.expectEqual(@as(u32, 20), r2.pad);
+
+    var m1: SwapRec20 = .{ .a = 1, .b = 2, .c = 3 };
+    var m2: SwapRec20 = .{ .a = 4, .b = 5, .c = 6 };
+    swapRec20(&m1, &m2);
+    try testing.expectEqual(SwapRec20{ .a = 4, .b = 5, .c = 6 }, m1);
+    try testing.expectEqual(SwapRec20{ .a = 1, .b = 2, .c = 3 }, m2);
+
+    var s1: SwapRec12 = .{ .x = 7, .y = 8, .z = 9 };
+    var s2: SwapRec12 = .{ .x = 11, .y = 12, .z = 13 };
+    swapRec12(&s1, &s2);
+    try testing.expectEqual(SwapRec12{ .x = 11, .y = 12, .z = 13 }, s1);
+    try testing.expectEqual(SwapRec12{ .x = 7, .y = 8, .z = 9 }, s2);
+
+    var b1: u8 = 0x42;
+    var b2: u8 = 0x99;
+    swapByte(&b1, &b2);
+    try testing.expectEqual(@as(u8, 0x99), b1);
+    try testing.expectEqual(@as(u8, 0x42), b2);
+
+    // Overlapping 8-byte-aligned swap must match byte-by-byte ascending swap identically.
+    var buf: [32]u8 align(8) = @splat(0);
+    var ref: [32]u8 align(8) = @splat(0);
+    for (0..32) |i| {
+        buf[i] = @intCast(i + 1);
+        ref[i] = @intCast(i + 1);
+    }
+    swapOverlappingAligned(&buf);
+    for (0..24) |i| {
+        const tmp = ref[i];
+        ref[i] = ref[i + 8];
+        ref[i + 8] = tmp;
+    }
+    try testing.expectEqualSlices(u8, &ref, &buf);
+}
+
+// Regression test for Stage3 Liveness crash in `short_circuit.zig`:
+// When `dataflow` folds a runtime-looking boolean (e.g. from a local `var` or
+// inlined helper) into comptime `bool_true`/`bool_false` inside a short-circuit
+// `and`/`or` condition, lowering it to `block(void)` without checking that both
+// `then_blk` and `else_blk` have at least one `br` violates `Air.Liveness`
+// (`post-live-set should be a subset of pre-live-set`).
+fn helperFalse() bool {
+    return false;
+}
+
+fn helperTrue() bool {
+    return true;
+}
+
+noinline fn shortCircuitConstFoldedAnd(a: bool, x: u64, y: u64) u64 {
+    var f: bool = false;
+    _ = &f;
+    // `a and helperFalse()` -> rhs folds to `bool_false` after inlining/dataflow.
+    // Distinct live values `x` (then-only) and `y` (else-only) exercise Liveness block deaths.
+    if (a and helperFalse()) {
+        return x *% 3 +% 7;
+    } else {
+        return y *% 5 +% 11;
+    }
+}
+
+noinline fn shortCircuitConstFoldedOr(a: bool, x: u64, y: u64) u64 {
+    if (a or helperTrue()) {
+        return x *% 7 +% 13;
+    } else {
+        return y *% 11 +% 17;
+    }
+}
+
+noinline fn shortCircuitConstFoldedLhsAnd(b: bool, x: u64, y: u64) u64 {
+    var flag: bool = true;
+    flag = false;
+    if (flag and b) {
+        return x +% 100;
+    } else {
+        return y +% 200;
+    }
+}
+
+noinline fn shortCircuitConstFoldedLhsOr(b: bool, x: u64, y: u64) u64 {
+    var flag: bool = false;
+    flag = true;
+    if (flag or b) {
+        return x +% 300;
+    } else {
+        return y +% 400;
+    }
+}
+
+noinline fn shortCircuitConstFoldedNested(a: bool, b: bool, x: u64, y: u64) u64 {
+    if ((a and helperFalse()) and b) {
+        return x ^ 0x1234;
+    } else {
+        return y ^ 0x5678;
+    }
+}
+
+test "short-circuit branch lowering: constant-folded bool operands preserve Liveness" {
+    try testing.expectEqual(@as(u64, 20 * 5 + 11), shortCircuitConstFoldedAnd(true, 10, 20));
+    try testing.expectEqual(@as(u64, 20 * 5 + 11), shortCircuitConstFoldedAnd(false, 10, 20));
+    try testing.expectEqual(@as(u64, 10 * 7 + 13), shortCircuitConstFoldedOr(true, 10, 20));
+    try testing.expectEqual(@as(u64, 10 * 7 + 13), shortCircuitConstFoldedOr(false, 10, 20));
+    try testing.expectEqual(@as(u64, 220), shortCircuitConstFoldedLhsAnd(true, 10, 20));
+    try testing.expectEqual(@as(u64, 220), shortCircuitConstFoldedLhsAnd(false, 10, 20));
+    try testing.expectEqual(@as(u64, 310), shortCircuitConstFoldedLhsOr(true, 10, 20));
+    try testing.expectEqual(@as(u64, 310), shortCircuitConstFoldedLhsOr(false, 10, 20));
+    try testing.expectEqual(@as(u64, 20 ^ 0x5678), shortCircuitConstFoldedNested(true, true, 10, 20));
+    try testing.expectEqual(@as(u64, 20 ^ 0x5678), shortCircuitConstFoldedNested(false, true, 10, 20));
+}

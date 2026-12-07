@@ -61323,6 +61323,30 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
                 var res: [1]Temp = undefined;
                 cg.select(&res, &.{cg.typeOf(bin_op.lhs)}, &ops, comptime &.{ .{
+                    .required_features = .{ .@"64bit", null, null, null },
+                    .src_constraints = .{ .{ .exact_unsigned_int = 128 }, .{ .unsigned_int = .byte }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .gpr_pair, .{ .imm = 64 }, .none } },
+                    },
+                    .dst_temps = .{ .{ .rc_pair = .general_purpose }, .unused },
+                    .clobbers = .{ .eflags = true },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .mov, .dst0q0, .src0q1, ._, ._ },
+                        .{ ._, ._, .xor, .dst0d1, .dst0d1, ._, ._ },
+                    } },
+                }, .{
+                    .required_features = .{ .@"64bit", null, null, null },
+                    .src_constraints = .{ .{ .exact_unsigned_int = 128 }, .{ .unsigned_int = .byte }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .mem, .{ .imm = 64 }, .none } },
+                    },
+                    .dst_temps = .{ .{ .rc_pair = .general_purpose }, .unused },
+                    .clobbers = .{ .eflags = true },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .mov, .dst0q0, .memd(.src0q, 8), ._, ._ },
+                        .{ ._, ._, .xor, .dst0d1, .dst0d1, ._, ._ },
+                    } },
+                }, .{
                     .src_constraints = .{ .{ .signed_int = .byte }, .{ .unsigned_int = .byte }, .any },
                     .patterns = &.{
                         .{ .src = .{ .mut_mem, .imm8, .none } },
@@ -94620,6 +94644,20 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_features = .{ .@"64bit", null, null, null },
+                    .src_constraints = .{ .{ .exact_unsigned_int = 64 }, .any, .any },
+                    .dst_constraints = .{ .{ .exact_unsigned_int = 128 }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .mem, .none, .none } },
+                        .{ .src = .{ .to_gpr, .none, .none } },
+                    },
+                    .dst_temps = .{ .{ .rc_pair = .general_purpose }, .unused },
+                    .clobbers = .{ .eflags = true },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .mov, .dst0q0, .src0q, ._, ._ },
+                        .{ ._, ._, .xor, .dst0d1, .dst0d1, ._, ._ },
+                    } },
+                }, .{
+                    .required_features = .{ .@"64bit", null, null, null },
                     .src_constraints = .{ .{ .signed_int = .byte }, .any, .any },
                     .dst_constraints = .{ .{ .remainder_signed_int = .{ .of = .qword, .is = .qword } }, .any },
                     .patterns = &.{
@@ -98445,6 +98483,17 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .each = .{ .once = &.{
                         .{ ._, ._, .mov, .dst0d, .mem(.src0d), ._, ._ },
                         .{ ._, ._, .@"and", .dst0d, .sa(.dst0, .add_umax), ._, ._ },
+                    } },
+                }, .{
+                    .required_features = .{ .@"64bit", null, null, null },
+                    .src_constraints = .{ .{ .int = .xword }, .any, .any },
+                    .dst_constraints = .{ .{ .exact_int = 64 }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .gpr_pair, .none, .none } },
+                    },
+                    .dst_temps = .{ .{ .rc = .general_purpose }, .unused },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .mov, .dst0q, .src0q0, ._, ._ },
                     } },
                 }, .{
                     .required_features = .{ .@"64bit", null, null, null },
@@ -177312,7 +177361,32 @@ fn isWideningU64ToU128Mul(cg: *CodeGen, ty: Type, lhs: Air.Inst.Ref, rhs: Air.In
 }
 
 fn selectMulWideU128(cg: *CodeGen, res: *[1]Temp, ty: Type, ops: *[2]Temp) InnerError!void {
-    cg.select(res, &.{ty}, ops, comptime &.{.{
+    cg.select(res, &.{ty}, ops, comptime &.{ .{
+        .required_features = .{ .@"64bit", null, null, null },
+        .src_constraints = .{ .{ .unsigned_int = .xword }, .{ .unsigned_int = .xword }, .any },
+        .patterns = &.{
+            .{ .src = .{ .gpr_pair, .gpr_pair, .none } },
+        },
+        .dst_temps = .{ .{ .reg_pair = .{ .rax, .rdx } }, .unused },
+        .clobbers = .{ .eflags = true },
+        .each = .{ .once = &.{
+            .{ ._, ._, .mov, .dst0q0, .src0q0, ._, ._ },
+            .{ ._, ._, .mul, .src1q0, ._, ._, ._ },
+        } },
+    }, .{
+        .required_features = .{ .@"64bit", null, null, null },
+        .src_constraints = .{ .{ .unsigned_int = .xword }, .{ .unsigned_int = .xword }, .any },
+        .patterns = &.{
+            .{ .src = .{ .gpr_pair, .mem, .none } },
+            .{ .src = .{ .mem, .gpr_pair, .none }, .commute = .{ 0, 1 } },
+        },
+        .dst_temps = .{ .{ .reg_pair = .{ .rax, .rdx } }, .unused },
+        .clobbers = .{ .eflags = true },
+        .each = .{ .once = &.{
+            .{ ._, ._, .mov, .dst0q0, .src0q0, ._, ._ },
+            .{ ._, ._, .mul, .src1q, ._, ._, ._ },
+        } },
+    }, .{
         .required_features = .{ .@"64bit", null, null, null },
         .src_constraints = .{ .{ .unsigned_int = .xword }, .{ .unsigned_int = .xword }, .any },
         .patterns = &.{
@@ -177327,7 +177401,7 @@ fn selectMulWideU128(cg: *CodeGen, res: *[1]Temp, ty: Type, ops: *[2]Temp) Inner
             .{ ._, ._, .mov, .dst0q0, .src0q, ._, ._ },
             .{ ._, ._, .mul, .src1q, ._, ._, ._ },
         } },
-    }}) catch |err| switch (err) {
+    } }) catch |err| switch (err) {
         error.SelectFailed => unreachable,
         else => |e| return e,
     };
@@ -183380,6 +183454,34 @@ const Temp = struct {
         for (new_regs) |new_reg| try cg.register_manager.getReg(new_reg, new_temp_index.toIndex());
         cg.temp_type[@backingInt(new_temp_index)] = ty;
         new_temp_index.tracking(cg).* = .init(.{ .register_pair = new_regs });
+        while (try temp.toBase(false, cg)) {}
+        for (new_regs, 0..) |new_reg, reg_index| try temp.readTo(
+            .usize,
+            .{ .register = new_reg },
+            .{ .disp = @intCast(8 * reg_index) },
+            cg,
+        );
+        try temp.die(cg);
+        temp.* = .{ .index = new_temp_index.toIndex() };
+        return true;
+    }
+
+    fn toRegPairClass(temp: *Temp, rc: Register.Class, cg: *CodeGen) InnerError!bool {
+        switch (temp.tracking(cg).short) {
+            .register_pair => |regs| if (regs[0].isClass(rc) and regs[1].isClass(rc)) return false,
+            else => {},
+        }
+        const ty = temp.typeOf(cg);
+        const new_temp_index = cg.next_temp_index;
+        cg.next_temp_index = @fromBackingInt(@intCast(@backingInt(new_temp_index) + 1));
+        const new_regs = try cg.register_manager.allocRegs(2, @splat(new_temp_index.toIndex()), regSetForRegClass(rc));
+        cg.temp_type[@backingInt(new_temp_index)] = ty;
+        new_temp_index.tracking(cg).* = .init(.{ .register_pair = new_regs });
+        const locks = [2]?RegisterLock{
+            cg.register_manager.lockReg(new_regs[0]),
+            cg.register_manager.lockReg(new_regs[1]),
+        };
+        defer for (locks) |lock| if (lock) |l| cg.register_manager.unlockReg(l);
         while (try temp.toBase(false, cg)) {}
         for (new_regs, 0..) |new_reg, reg_index| try temp.readTo(
             .usize,
@@ -190809,6 +190911,7 @@ const Select = struct {
             simm32,
             to_reg: Register,
             to_reg_pair: [2]Register,
+            gpr_pair,
             to_param_gpr: TempSpec.Kind.CallConvRegSpec,
             to_param_gpr_pair: TempSpec.Kind.CallConvRegSpec,
             to_param_sse: TempSpec.Kind.CallConvRegSpec,
@@ -190923,6 +191026,10 @@ const Select = struct {
                     .to_mem, .to_mut_mem => true,
                     .mut_mem => temp.isMut(cg) and temp.tracking(cg).short.isMemory(),
                     .to_reg, .to_reg_pair, .to_param_gpr, .to_param_gpr_pair, .to_param_sse, .to_ret_gpr, .to_ret_gpr_pair => true,
+                    .gpr_pair => temp.typeOf(cg).abiSize(cg.pt.zcu) == 16 and switch (temp.tracking(cg).short) {
+                        .register_pair => |regs| regs[0].isClass(.general_purpose) and regs[1].isClass(.general_purpose),
+                        else => false,
+                    },
                     .gpr => temp.typeOf(cg).abiSize(cg.pt.zcu) <= 8 and switch (temp.tracking(cg).short) {
                         .register => |reg| reg.isClass(.general_purpose),
                         .register_offset => |reg_off| reg_off.reg.isClass(.general_purpose) and reg_off.off == 0,
@@ -190988,6 +191095,7 @@ const Select = struct {
                     .mut_mem, .to_mut_mem => try temp.toBase(true, cg),
                     .to_reg => |reg| try temp.toReg(reg, cg),
                     .to_reg_pair => |regs| try temp.toRegPair(regs, cg),
+                    .gpr_pair => try temp.toRegPairClass(.general_purpose, cg),
                     .to_param_gpr => |param_spec| try temp.toReg(abi.getCAbiIntParamRegs(param_spec.tag(cg))[param_spec.index(cg)], cg),
                     .to_param_gpr_pair => |param_spec| try temp.toRegPair(abi.getCAbiIntParamRegs(param_spec.tag(cg))[param_spec.index(cg)..][0..2].*, cg),
                     .to_param_sse => |param_spec| try temp.toReg(abi.getCAbiSseParamRegs(param_spec.tag(cg), cg.target)[param_spec.index(cg)], cg),
