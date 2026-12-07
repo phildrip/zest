@@ -33,6 +33,7 @@ const Type = @import("../Type.zig");
 const Value = @import("../Value.zig");
 const Zcu = @import("../Zcu.zig");
 const ZestCheck = @import("../ZestCheck.zig");
+const ZestOpt = @import("../ZestOpt.zig");
 const Compilation = @import("../Compilation.zig");
 const codegen = @import("../codegen.zig");
 const crash_report = @import("../crash_report.zig");
@@ -2316,6 +2317,9 @@ fn analyzeFuncBody(
     const dump_llvm_ir = build_options.enable_debug_extensions and (comp.verbose_llvm_ir != null or comp.verbose_llvm_bc != null);
 
     if (comp.bin_file != null or zcu.llvm_object != null or dump_air or dump_llvm_ir) {
+        if (zcu.llvm_object == null) {
+            try ZestOpt.prepareInlineCache(pt, func_index, &air);
+        }
         zcu.codegen_prog_node.increaseEstimatedTotalItems(1);
         comp.link_prog_node.increaseEstimatedTotalItems(1);
 
@@ -4544,10 +4548,28 @@ fn runCodegenInner(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air) e
 
     Air.Verify.run(pt, func_index, air);
 
+    if (zcu.llvm_object == null) {
+        if (zcu.fileByIndex(zcu.navFileScopeIndex(nav)).mod) |mod| {
+            if (mod.optimize_mode != .debug) {
+                try ZestOpt.inlineSmallCalls(pt, func_index, air);
+                Air.Verify.run(pt, func_index, air);
+            }
+        }
+    }
+
     if (codegen.legalizeFeatures(pt, nav)) |features| {
         try air.legalize(pt, features);
         // Verify the AIR again post-legalization.
         Air.Verify.run(pt, func_index, air);
+    }
+
+    if (zcu.llvm_object == null) {
+        if (zcu.fileByIndex(zcu.navFileScopeIndex(nav)).mod) |mod| {
+            if (mod.optimize_mode != .debug) {
+                try ZestOpt.optimize(pt, func_index, air);
+                Air.Verify.run(pt, func_index, air);
+            }
+        }
     }
 
     var liveness: ?Air.Liveness = if (codegen.wantsLiveness(pt, nav))

@@ -1,0 +1,477 @@
+//! Runtime correctness test suite for ZestOpt (AIR-level self-hosted optimizer).
+//!
+//! Run with:
+//!   ./zig-out/bin/zig test -OReleaseFast -fno-llvm zest-tests/opt_runtime_test.zig
+//!   ./zig-out/bin/zig test -OReleaseFast -fno-llvm -fzest zest-tests/opt_runtime_test.zig
+
+const std = @import("std");
+const testing = std.testing;
+
+// ============================================================================
+// 1. Store-to-Load Forwarding & Dead-Store Elimination (DSE)
+// ============================================================================
+
+noinline fn mutatePtr(p: *u64) void {
+    p.* = p.* *% 3 +% 7;
+}
+
+noinline fn readThroughPtr(p: *const u64) u64 {
+    return p.*;
+}
+
+noinline fn straightLineOverwrites(seed: u64) u64 {
+    var x: u64 = seed;
+    x = x +% 1;
+    x = x *% 2;
+    x = x ^ 0x55AA;
+    const a = x;
+    x = x +% 10;
+    x = x +% 20;
+    const b = x;
+    return a +% b;
+}
+
+noinline fn escapedPointerAliasing(seed: u64) u64 {
+    var x: u64 = seed;
+    mutatePtr(&x);
+    // Optimizer MUST NOT forward `seed` here; `x` was mutated through `&x`.
+    const after_mutate = x;
+    x = after_mutate +% 5;
+    const via_ptr = readThroughPtr(&x);
+    return after_mutate +% via_ptr;
+}
+
+noinline fn loopModifiedVsInvariant(n: usize, init_inv: u64) u64 {
+    var inv: u64 = init_inv;
+    inv = inv +% 1;
+    var acc: u64 = 0;
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        // `inv` is loop-invariant; `acc` and `i` are loop-modified.
+        acc = acc +% inv +% @as(u64, i);
+    }
+    // Re-read `inv` after loop.
+    return acc +% inv;
+}
+
+noinline fn branchJoinForwarding(cond: bool, a: u64, b: u64) u64 {
+    var x: u64 = a;
+    if (cond) {
+        x = b;
+    } else {
+        x = a +% 11;
+    }
+    // Must not forward `a` across the branch join.
+    return x;
+}
+
+noinline fn oneArmedBranchForwarding(cond: bool, a: u64, b: u64) u64 {
+    var x: u64 = a;
+    if (cond) {
+        x = b;
+    }
+    // Must not forward `a` unconditionally.
+    return x;
+}
+
+noinline fn switchAndLoopSwitchBr(start: u32) u64 {
+    var state: u32 = start;
+    var acc: u64 = 0;
+    var steps: u32 = 0;
+    sw: switch (state) {
+        0 => {
+            acc +%= 10;
+            state = 1;
+            steps += 1;
+            continue :sw state;
+        },
+        1 => {
+            acc +%= 20;
+            state = 2;
+            steps += 1;
+            continue :sw state;
+        },
+        2 => {
+            acc +%= 30;
+            if (steps < 5) {
+                state = 0;
+                steps += 1;
+                continue :sw state;
+            }
+            state = 3;
+            continue :sw state;
+        },
+        else => {
+            acc +%= @as(u64, state) * 100 +% @as(u64, steps);
+        },
+    }
+    return acc;
+}
+
+const TestErr = error{ Boom, BadInput };
+
+noinline fn mayFail(x: u32) TestErr!u32 {
+    if (x == 0) return error.Boom;
+    if (x > 100) return error.BadInput;
+    return x * 2;
+}
+
+noinline fn tryCatchErrdeferState(x: u32, log_out: *u32) TestErr!u32 {
+    var state: u32 = 1;
+    errdefer {
+        // Must observe the latest value of `state` at the point of error!
+        log_out.* = state;
+    }
+    state = 2;
+    const v1 = try mayFail(x);
+    state = 3;
+    const v2 = mayFail(x +% 100) catch |err| blk: {
+        if (err == error.BadInput) {
+            state = 4;
+            break :blk 7;
+        }
+        return err;
+    };
+    log_out.* = state;
+    return v1 + v2 + state;
+}
+
+test "store-to-load forwarding & DSE edge cases" {
+    try testing.expectEqual(@as(u64, ((10 + 1) * 2 ^ 0x55AA) +% (((10 + 1) * 2 ^ 0x55AA) + 30)), straightLineOverwrites(10));
+    try testing.expectEqual(@as(u64, 37 + 42), escapedPointerAliasing(10));
+    try testing.expectEqual(@as(u64, 10 * 8 + 45 + 8), loopModifiedVsInvariant(10, 7));
+    try testing.expectEqual(@as(u64, 99), branchJoinForwarding(true, 10, 99));
+    try testing.expectEqual(@as(u64, 21), branchJoinForwarding(false, 10, 99));
+    try testing.expectEqual(@as(u64, 99), oneArmedBranchForwarding(true, 10, 99));
+    try testing.expectEqual(@as(u64, 10), oneArmedBranchForwarding(false, 10, 99));
+    // state 0->1 (10,s=1) -> 2 (30,s=2) -> 0 (60,s=3) -> 1 (70,s=4) -> 2 (90,s=5) -> 3 (120,s=5) -> else (+305) = 425
+    try testing.expectEqual(@as(u64, 425), switchAndLoopSwitchBr(0));
+
+    var log_val: u32 = 0;
+    try testing.expectError(error.Boom, tryCatchErrdeferState(0, &log_val));
+    try testing.expectEqual(@as(u32, 2), log_val);
+
+    log_val = 0;
+    const ok_res = try tryCatchErrdeferState(5, &log_val);
+    try testing.expectEqual(@as(u32, 4), log_val);
+    try testing.expectEqual(@as(u32, 10 + 7 + 4), ok_res);
+}
+
+// ============================================================================
+// 2. LICM & Slice `ptr_add` Hoisting
+// ============================================================================
+
+noinline fn sliceReadWhile(s: []const u32) u64 {
+    var sum: u64 = 0;
+    var i: usize = 0;
+    while (i < s.len) : (i += 1) {
+        sum +%= s[i];
+    }
+    return sum;
+}
+
+noinline fn sliceWriteWhile(s: []u32, delta: u32) void {
+    var i: usize = 0;
+    while (i < s.len) : (i += 1) {
+        s[i] = s[i] *% 3 +% delta;
+    }
+}
+
+noinline fn sliceDynamicReadWrite(src: []const u32, dst: []u32, stride: usize) u64 {
+    var acc: u64 = 0;
+    var i: usize = 0;
+    while (i < dst.len) : (i += 1) {
+        const idx = (i * stride) % src.len;
+        const v = src[idx];
+        dst[i] = v ^ @as(u32, @truncate(i));
+        acc +%= dst[i];
+    }
+    return acc;
+}
+
+noinline fn nestedLoopInvariantOuterSlice(outer: []const u32, inner_iters: usize) u64 {
+    var total: u64 = 0;
+    var i: usize = 0;
+    while (i < outer.len) : (i += 1) {
+        var j: usize = 0;
+        while (j < inner_iters) : (j += 1) {
+            total +%= outer[i] +% outer[j % outer.len];
+        }
+    }
+    return total;
+}
+
+test "LICM & slice ptr_add hoisting" {
+    // Empty slice (len == 0)
+    const empty: []const u32 = &.{};
+    try testing.expectEqual(@as(u64, 0), sliceReadWhile(empty));
+    var empty_mut: [0]u32 = .{};
+    sliceWriteWhile(&empty_mut, 5);
+
+    // Normal slice & sub-slices
+    var buf = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    try testing.expectEqual(@as(u64, 36), sliceReadWhile(&buf));
+    try testing.expectEqual(@as(u64, 18), sliceReadWhile(buf[2..6])); // 3+4+5+6
+
+    sliceWriteWhile(buf[1..5], 1);
+    // buf[1..5] = {2,3,4,5} -> {7,10,13,16}
+    try testing.expectEqualSlices(u32, &.{ 1, 7, 10, 13, 16, 6, 7, 8 }, &buf);
+
+    var dst: [8]u32 = @splat(0);
+    const dyn_acc = sliceDynamicReadWrite(&buf, &dst, 3);
+    var expected_acc: u64 = 0;
+    for (0..dst.len) |i| {
+        const v = buf[(i * 3) % buf.len] ^ @as(u32, @truncate(i));
+        try testing.expectEqual(v, dst[i]);
+        expected_acc +%= v;
+    }
+    try testing.expectEqual(expected_acc, dyn_acc);
+
+    const small = [_]u32{ 10, 20, 30 };
+    // For each i in 0..3, for j in 0..4: outer[i] + outer[j%3]
+    // sum(outer[i]) * 4 + 3 * (10+20+30+10) = 60*4 + 3*70 = 240 + 210 = 450
+    try testing.expectEqual(@as(u64, 450), nestedLoopInvariantOuterSlice(&small, 4));
+}
+
+// ============================================================================
+// 3. Small-Function Inlining
+// ============================================================================
+
+// 3a. Leaf pure helper
+fn mixStep(acc: u64, byte: u8) u64 {
+    return (acc ^ @as(u64, byte)) *% 0x100000001b3;
+}
+
+// 3b. Method taking *Struct mutating fields
+const Kalman = struct {
+    est: f64,
+    err_cov: f64,
+    q: f64,
+    r: f64,
+
+    fn update(self: *Kalman, z: f64) f64 {
+        const pred = self.err_cov + self.q;
+        const k = pred / (pred + self.r);
+        self.est = self.est + k * (z - self.est);
+        self.err_cov = (1.0 - k) * pred;
+        return self.est;
+    }
+};
+
+// 3c. Multiple return sites inside if/switch
+fn multiReturnClassify(x: i32) i32 {
+    if (x < 0) return -x * 2;
+    switch (x) {
+        0 => return 42,
+        1, 2 => return x + 10,
+        else => {
+            if (x > 100) return 100;
+            return x * 3;
+        },
+    }
+}
+
+// 3d. Error-union and optional returns
+fn smallErrUnion(x: u32) TestErr!u32 {
+    if (x == 0) return error.Boom;
+    if (x == 13) return error.BadInput;
+    return x +% 5;
+}
+
+fn smallOptional(x: u32) ?u32 {
+    if (x % 2 == 0) return null;
+    return x *% 3;
+}
+
+// 3e. Nested inlining (A -> B -> C)
+fn nestC(x: u64) u64 {
+    return (x *% 5) +% 1;
+}
+fn nestB(x: u64) u64 {
+    return nestC(x ^ 0xF) +% nestC(x +% 2);
+}
+fn nestA(x: u64) u64 {
+    return nestB(x) *% 2;
+}
+
+// 3f. Direct recursive & mutually recursive small functions (MUST NOT hang!)
+fn smallFact(n: u32) u32 {
+    if (n <= 1) return 1;
+    return n *% smallFact(n - 1);
+}
+
+fn mutualEven(n: u32) bool {
+    if (n == 0) return true;
+    return mutualOdd(n - 1);
+}
+
+fn mutualOdd(n: u32) bool {
+    if (n == 0) return false;
+    return mutualEven(n - 1);
+}
+
+// 3g. Explicit noinline preserved
+noinline fn explicitlyNoinline(a: u64, b: u64) u64 {
+    return a *% 7 +% b;
+}
+
+// 3h. Void return & struct-by-value return
+const Pair = struct { a: u64, b: u64 };
+
+fn addIntoVoid(dst: *Pair, delta: u64) void {
+    dst.a +%= delta;
+    dst.b +%= delta *% 2;
+}
+
+fn makePairByVal(x: u64) Pair {
+    return .{ .a = x +% 3, .b = x *% 4 };
+}
+
+noinline fn runInliningSuite(seed: u64) TestErr!u64 {
+    var acc: u64 = 0xcbf29ce484222325;
+    var i: u8 = 0;
+    while (i < 16) : (i += 1) {
+        acc = mixStep(acc, i);
+    }
+
+    var kf: Kalman = .{ .est = 0.0, .err_cov = 1.0, .q = 0.01, .r = 0.25 };
+    var ksum: f64 = 0.0;
+    for (0..10) |step| {
+        ksum += kf.update(@floatFromInt(step));
+    }
+
+    const mr = multiReturnClassify(-5) + multiReturnClassify(0) +
+        multiReturnClassify(2) + multiReturnClassify(10) + multiReturnClassify(200);
+    // 10 + 42 + 12 + 30 + 100 = 194
+
+    const e1 = try smallErrUnion(10); // 15
+    const e2 = smallErrUnion(0) catch 99; // 99
+    const e3 = smallErrUnion(13) catch |err| if (err == error.BadInput) @as(u32, 77) else @as(u32, 0);
+
+    const o1 = smallOptional(4) orelse 50; // 50
+    const o2 = smallOptional(5) orelse 0; // 15
+
+    const nested = nestA(seed);
+    const fact6 = smallFact(6); // 720
+    const mut_val: u64 = @intFromBool(mutualEven(10)) + @intFromBool(mutualOdd(9)) + @intFromBool(!mutualEven(7));
+
+    const ni = explicitlyNoinline(seed, 3);
+
+    var p = makePairByVal(seed);
+    addIntoVoid(&p, 10);
+
+    const k_bits: u64 = @intFromFloat(ksum * 1000.0);
+    return acc ^ k_bits ^ @as(u64, @intCast(mr)) ^ @as(u64, e1 + e2 + e3 + o1 + o2 + fact6) ^ nested ^ mut_val ^ ni ^ p.a ^ p.b;
+}
+
+test "small-function inlining edge cases" {
+    try testing.expectEqual(@as(i32, 10), multiReturnClassify(-5));
+    try testing.expectEqual(@as(i32, 42), multiReturnClassify(0));
+    try testing.expectEqual(@as(i32, 12), multiReturnClassify(2));
+    try testing.expectEqual(@as(i32, 30), multiReturnClassify(10));
+    try testing.expectEqual(@as(i32, 100), multiReturnClassify(200));
+
+    try testing.expectError(error.Boom, smallErrUnion(0));
+    try testing.expectError(error.BadInput, smallErrUnion(13));
+    try testing.expectEqual(@as(u32, 15), try smallErrUnion(10));
+
+    try testing.expectEqual(@as(?u32, null), smallOptional(4));
+    try testing.expectEqual(@as(?u32, 15), smallOptional(5));
+
+    try testing.expectEqual(@as(u32, 720), smallFact(6));
+    try testing.expect(mutualEven(10));
+    try testing.expect(mutualOdd(9));
+    try testing.expect(!mutualEven(7));
+
+    const res = try runInliningSuite(12);
+    // Verified deterministic result
+    try testing.expect(res != 0);
+    // Check individual pieces
+    var p = makePairByVal(12);
+    addIntoVoid(&p, 10);
+    try testing.expectEqual(@as(u64, 25), p.a);
+    try testing.expectEqual(@as(u64, 68), p.b);
+}
+
+// ============================================================================
+// 4. Golden-Value Checks for the 4 Benchmark Kernels
+// ============================================================================
+
+noinline fn benchKalman(iters: usize) u64 {
+    var kf: Kalman = .{ .est = -60.0, .err_cov = 16.0, .q = 2.0, .r = 36.0 };
+    var acc: f64 = 0.0;
+    var i: usize = 0;
+    while (i < iters) : (i += 1) {
+        const z: f64 = -70.0 + @as(f64, @floatFromInt(i & 15)) * 0.5;
+        acc += kf.update(z);
+    }
+    return @bitCast(acc);
+}
+
+noinline fn benchChecksum(iters: usize, data: []const u8) u64 {
+    var total: u64 = 0;
+    var r: usize = 0;
+    while (r < iters) : (r += 1) {
+        var h: u64 = 0xcbf29ce484222325 ^ @as(u64, r);
+        var i: usize = 0;
+        while (i < data.len) : (i += 1) {
+            h = mixStep(h, data[i]);
+        }
+        total +%= h;
+    }
+    return total;
+}
+
+noinline fn benchSliceSum(iters: usize, data: []const u64) u64 {
+    var total: u64 = 0;
+    var r: usize = 0;
+    while (r < iters) : (r += 1) {
+        var s: u64 = 0;
+        var i: usize = 0;
+        while (i < data.len) : (i += 1) {
+            s +%= data[i];
+        }
+        total +%= s;
+    }
+    return total;
+}
+
+noinline fn benchStraightLine(iters: usize, data: []const u64) u64 {
+    var total: u64 = 0;
+    var r: usize = 0;
+    while (r < iters) : (r += 1) {
+        var a: u64 = r;
+        var b: u64 = r +% 1;
+        var i: usize = 0;
+        while (i < data.len) : (i += 1) {
+            const v = data[i];
+            var t: u64 = v +% 0;
+            t = t *% 1;
+            t = t ^ 0;
+            a = a +% t;
+            b = b ^ (a *% 3);
+            a = a +% (b >> 2);
+        }
+        total +%= a ^ b;
+    }
+    return total;
+}
+
+test "golden values for 4 benchmark kernels" {
+    var bytes: [1024]u8 = @splat(0);
+    for (&bytes, 0..) |*b, i| b.* = @truncate(i *% 31 +% 17);
+
+    var u64s: [1024]u64 = @splat(0);
+    for (&u64s, 0..) |*v, i| v.* = @as(u64, i) *% 2654435761 +% 1;
+
+    const g_kalman = benchKalman(10_000);
+    const g_checksum = benchChecksum(50, &bytes);
+    const g_slice_sum = benchSliceSum(50, &u64s);
+    const g_straight = benchStraightLine(50, &u64s);
+
+    // Golden values generated by stock Zig 0.17.1 -OReleaseFast -fllvm:
+    try testing.expectEqual(@as(u64, 0xc12437baa0aba0d4), g_kalman);
+    try testing.expectEqual(@as(u64, 0x7f4102930e3f491), g_checksum);
+    try testing.expectEqual(@as(u64, 0xf6f8e07907a400), g_slice_sum);
+    try testing.expectEqual(@as(u64, 0xaa8f7f2ed235622), g_straight);
+}

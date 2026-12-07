@@ -43,6 +43,7 @@ const LlvmObject = @import("codegen/llvm.zig").Object;
 const dev = @import("dev.zig");
 const Zoir = std.zig.Zoir;
 const ZonGen = std.zig.ZonGen;
+const ZestOpt = @import("ZestOpt.zig");
 
 comptime {
     @setEvalBranchQuota(4000);
@@ -179,6 +180,7 @@ intern_pool: InternPool = .empty,
 /// Value explains why this `AnalUnit` is being analyzed. It is `null` for the topmost analysis
 /// (index 0), and non-`null` for all others.
 analysis_in_progress: std.array_hash_map.Auto(AnalUnit, ?*const DependencyReason) = .empty,
+zest_inline_cache: ZestOpt.InlineCache = .empty,
 /// The ErrorMsg memory is owned by the `AnalUnit`, using Module's general purpose allocator.
 failed_analysis: std.array_hash_map.Auto(AnalUnit, *ErrorMsg) = .empty,
 /// This `AnalUnit` failed semantic analysis because it required analysis of another `AnalUnit` which itself failed.
@@ -2938,6 +2940,7 @@ pub fn deinit(zcu: *Zcu) void {
         for (zcu.failed_codegen.values()) |value| value.destroy(gpa);
         for (zcu.failed_types.values()) |value| value.destroy(gpa);
         zcu.analysis_in_progress.deinit(gpa);
+        zcu.zest_inline_cache.deinit(gpa);
         zcu.failed_analysis.deinit(gpa);
         zcu.transitive_failed_analysis.deinit(gpa);
         zcu.dependency_loops.deinit(gpa);
