@@ -31,6 +31,7 @@ const FieldPtrInfo = struct {
 const CandidateInfo = struct {
     struct_ty: Type,
     field_count: u32,
+    is_array: bool = false,
     has_field_ptr_use: bool = false,
     field_tys: [max_sroa_fields]Type = undefined,
     field_has_bits: [max_sroa_fields]bool = @splat(false),
@@ -135,9 +136,10 @@ pub fn runSroaPass(
     var round: u32 = 0;
     while (round < max_sroa_rounds) : (round += 1) {
         const sroa_changed = try runSroaRound(pt, air, opt_mode);
+        const blk_changed = try scalarizeStructBlocks(pt, air, opt_mode);
         const union_load_changed = try lowerUnionFieldLoads(pt, air, opt_mode);
         const load_changed = try lowerStructFieldLoads(pt, air, opt_mode);
-        if (!sroa_changed and !union_load_changed and !load_changed) break;
+        if (!sroa_changed and !blk_changed and !union_load_changed and !load_changed) break;
         any_changed = true;
     }
     return any_changed;
@@ -237,6 +239,29 @@ fn runSroaRound(
     return true;
 }
 
+fn isSmallSroaArray(zcu: *const Zcu, ty: Type) bool {
+    if (ty.zigTypeTag(zcu) != .array) return false;
+    if (ty.sentinel(zcu) != null) return false;
+    const len = ty.arrayLen(zcu);
+    if (len < 1 or len > 4) return false;
+    const elem_ty = ty.childType(zcu);
+    if (!elem_ty.hasRuntimeBits(zcu)) return false;
+    return elem_ty.abiSize(zcu) <= 8;
+}
+
+fn getConstArrayIndex(zcu: *const Zcu, ref: Air.Inst.Ref, len: u32) ?u32 {
+    const ip = &zcu.intern_pool;
+    const ip_idx = ref.toInterned() orelse return null;
+    return switch (ip.indexToKey(ip_idx)) {
+        .int => |int| switch (int.storage) {
+            .u64 => |v| if (v < len) @intCast(v) else null,
+            .i64 => |v| if (v >= 0 and v < len) @intCast(v) else null,
+            else => null,
+        },
+        else => null,
+    };
+}
+
 fn tryRegisterCandidate(ctx: *SroaCtx, alloc_idx: Air.Inst.Index) Allocator.Error!void {
     const pt = ctx.pt;
     const zcu = pt.zcu;
@@ -247,7 +272,29 @@ fn tryRegisterCandidate(ctx: *SroaCtx, alloc_idx: Air.Inst.Index) Allocator.Erro
     if (ptr_ty.isVolatilePtr(zcu)) return;
     if (ptr_ty.ptrAddressSpace(zcu) != .generic) return;
 
-    const struct_ty = ptr_ty.childType(zcu);
+    const child_ty = ptr_ty.childType(zcu);
+
+    // Small constant-indexed array SROA: `[N]ElemTy` with `1 <= N <= 4` and `ElemTy <= 8B`.
+    if (isSmallSroaArray(zcu, child_ty)) {
+        const len: u32 = @intCast(child_ty.arrayLen(zcu));
+        const elem_ty = child_ty.childType(zcu);
+        var info: CandidateInfo = .{
+            .struct_ty = child_ty,
+            .field_count = len,
+            .is_array = true,
+        };
+        for (0..len) |fi| {
+            info.field_tys[fi] = elem_ty;
+            info.field_has_bits[fi] = true;
+            info.field_needs_alloc[fi] = true;
+            info.field_max_align[fi] = .none;
+        }
+        ctx.eligible.set(i);
+        try ctx.candidates.put(ctx.gpa, alloc_idx, info);
+        return;
+    }
+
+    const struct_ty = child_ty;
     if (struct_ty.zigTypeTag(zcu) != .@"struct") return;
     if (struct_ty.containerLayout(zcu) == .@"packed") return;
     if (!struct_ty.hasRuntimeBits(zcu)) return;
@@ -270,11 +317,13 @@ fn tryRegisterCandidate(ctx: *SroaCtx, alloc_idx: Air.Inst.Index) Allocator.Erro
             info.field_needs_alloc[fi] = false;
             info.field_opv_ref[fi] = Air.internedToRef(opv.toIntern());
         } else {
-            // Skip splitting structs that contain large aggregate/array fields (>16 bytes,
-            // e.g. `Wyhash.buf: [48]u8`, or multi-word arrays like `MultiArrayList.Slice.ptrs: [2][*]u8`),
-            // since splitting them forces per-field copies without making them scalar-promotable.
-            if (field_ty.abiSize(zcu) > 16) return;
-            if (field_ty.zigTypeTag(zcu) == .array and field_ty.abiSize(zcu) > 8) return;
+            // Allow small scalar/pointer arrays (`1 <= N <= 4`, elem <= 8B, e.g. `MultiArrayList.Slice.ptrs`)
+            // so the next SROA round splits them into independent scalar element allocs.
+            // Skip other large aggregate/array fields (>16 bytes, e.g. `Wyhash.buf: [48]u8`).
+            if (!isSmallSroaArray(zcu, field_ty)) {
+                if (field_ty.abiSize(zcu) > 16) return;
+                if (field_ty.zigTypeTag(zcu) == .array and field_ty.abiSize(zcu) > 8) return;
+            }
             has_runtime_field = true;
             info.field_has_bits[fi] = true;
             info.field_needs_alloc[fi] = true;
@@ -342,7 +391,7 @@ fn scanBody(ctx: *SroaCtx, body: []const Air.Inst.Index) Allocator.Error!void {
                 {
                     if (ctx.resolveCandidateBase(base_ref)) |alloc_idx| {
                         const info = ctx.candidates.getPtr(alloc_idx).?;
-                        if (field_idx < info.field_count and !info.struct_ty.structFieldIsComptime(field_idx, zcu)) {
+                        if (!info.is_array and field_idx < info.field_count and !info.struct_ty.structFieldIsComptime(field_idx, zcu)) {
                             info.has_field_ptr_use = true;
                             info.field_needs_alloc[field_idx] = true;
                             info.field_max_align[field_idx] = info.field_max_align[field_idx].max(res_ty.ptrAlignment(zcu));
@@ -417,7 +466,23 @@ fn scanBody(ctx: *SroaCtx, body: []const Air.Inst.Index) Allocator.Error!void {
                     !ty_pl.ty.isVolatilePtr(zcu) and
                     ty_pl.ty.ptrAddressSpace(zcu) == .generic)
                 {
-                    if (ctx.resolveDerivedBase(extra.lhs)) |alloc_idx| {
+                    if (ctx.resolveCandidateBase(extra.lhs)) |alloc_idx| {
+                        const info = ctx.candidates.getPtr(alloc_idx).?;
+                        if (info.is_array) {
+                            if (getConstArrayIndex(zcu, extra.rhs, info.field_count)) |elem_idx| {
+                                info.has_field_ptr_use = true;
+                                info.field_needs_alloc[elem_idx] = true;
+                                info.field_max_align[elem_idx] = info.field_max_align[elem_idx].max(ty_pl.ty.ptrAlignment(zcu));
+                                try ctx.field_ptr_info.put(ctx.gpa, inst, .{
+                                    .alloc = alloc_idx,
+                                    .field_idx = elem_idx,
+                                    .res_ty = ty_pl.ty,
+                                });
+                                try ctx.derived_of.put(ctx.gpa, inst, alloc_idx);
+                                continue;
+                            }
+                        }
+                    } else if (ctx.resolveDerivedBase(extra.lhs)) |alloc_idx| {
                         try ctx.derived_of.put(ctx.gpa, inst, alloc_idx);
                         continue;
                     }
@@ -696,16 +761,24 @@ fn emitSplitStructStore(
         }
     }
 
-    // Case C: General SSA struct `rhs` — extract each runtime field via `.agg_field_val` and store.
+    // Case C: General SSA aggregate `rhs` — extract each runtime element/field and store.
     for (0..info.field_count) |fi| {
         if (!info.field_has_bits[fi]) continue;
         const fa = info.field_allocs[fi].?;
-        const payload: u32 = @intCast(ctx.air.extra.items.len);
-        try ctx.air.extra.appendSlice(ctx.gpa, &.{ @backingInt(rhs), @intCast(fi) });
-        const fv = try ctx.appendInst(.agg_field_val, .{ .ty_pl = .{
-            .ty = info.field_tys[fi],
-            .payload = payload,
-        } });
+        const fv = if (info.is_array) blk: {
+            const idx_val = try pt.intValue(.usize, fi);
+            break :blk try ctx.appendInst(.array_elem_val, .{ .bin_op = .{
+                .lhs = rhs,
+                .rhs = Air.internedToRef(idx_val.toIntern()),
+            } });
+        } else blk: {
+            const payload: u32 = @intCast(ctx.air.extra.items.len);
+            try ctx.air.extra.appendSlice(ctx.gpa, &.{ @backingInt(rhs), @intCast(fi) });
+            break :blk try ctx.appendInst(.agg_field_val, .{ .ty_pl = .{
+                .ty = info.field_tys[fi],
+                .payload = payload,
+            } });
+        };
         try out.append(ctx.gpa, fv);
         const st = try ctx.appendInst(store_tag, .{ .bin_op = .{
             .lhs = fa.toRef(),
@@ -2014,6 +2087,700 @@ fn rewriteUnionLoadChildBodies(ctx: *UnionLoadCtx, inst: Air.Inst.Index) Allocat
             defer new_else.deinit(ctx.gpa);
             if (else_copy.len > 0) {
                 try rewriteUnionLoadsBody(ctx, else_copy, &new_else);
+            }
+
+            const start: u32 = @intCast(ctx.air.extra.items.len);
+            try ctx.air.extra.append(ctx.gpa, cases_len);
+            try ctx.air.extra.append(ctx.gpa, @intCast(new_else.items.len));
+            try ctx.air.extra.appendSlice(ctx.gpa, hints_copy);
+            for (saved_cases, new_case_bodies) |sc, nb| {
+                try ctx.air.extra.append(ctx.gpa, @intCast(sc.items.len));
+                try ctx.air.extra.append(ctx.gpa, @intCast(sc.ranges.len));
+                try ctx.air.extra.append(ctx.gpa, @intCast(nb.items.len));
+                try ctx.air.extra.appendSlice(ctx.gpa, @ptrCast(sc.items));
+                for (sc.ranges) |r| {
+                    try ctx.air.extra.append(ctx.gpa, @backingInt(r[0]));
+                    try ctx.air.extra.append(ctx.gpa, @backingInt(r[1]));
+                }
+                try ctx.air.extra.appendSlice(ctx.gpa, @ptrCast(nb.items));
+            }
+            try ctx.air.extra.appendSlice(ctx.gpa, @ptrCast(new_else.items));
+            ctx.air_instructions.items(.data)[bi].pl_op.payload = start;
+            ctx.air.instructions = ctx.air_instructions.slice();
+        },
+        else => {},
+    }
+}
+
+// ============================================================================
+// Small-Struct Block Scalarization (`scalarizeStructBlocks`)
+// ============================================================================
+//
+// Transforms `%b = block(S)` where `S` is a non-packed struct (`abiSize > 8`,
+// `1 <= field_count <= 4`, all runtime fields `<= 8B`) whose only live uses are
+// `.agg_field_val(%b, fi)` into per-field scalar `.alloc(*FieldTy)`s + `block(void)`.
+// Unused fields are not allocated or stored (dead-field elimination across block joins),
+// and live fields become independent scalar `.alloc`s that `dataflow` + Tier 2 pin in GPRs.
+
+const max_block_sroa_fields: usize = 4;
+
+const StructBlockCand = struct {
+    struct_ty: Type,
+    field_count: u32,
+    br_count: u32 = 0,
+    used_mask: u4 = 0,
+    field_tys: [max_block_sroa_fields]Type = undefined,
+    field_has_bits: [max_block_sroa_fields]bool = @splat(false),
+    field_opv_ref: [max_block_sroa_fields]Air.Inst.Ref = @splat(.none),
+    field_allocs: [max_block_sroa_fields]?Air.Inst.Index = @splat(null),
+};
+
+const StructBlockExtract = struct {
+    blk: Air.Inst.Index,
+    field_idx: u2,
+};
+
+const StructBlockCtx = struct {
+    pt: Zcu.PerThread,
+    gpa: Allocator,
+    air: *Air,
+    air_instructions: std.MultiArrayList(Air.Inst),
+    strip_dbg_locals: bool,
+    orig_inst_count: usize,
+    use_counts: []u32,
+
+    eligible: std.DynamicBitSetUnmanaged,
+    cands: std.AutoHashMapUnmanaged(Air.Inst.Index, StructBlockCand),
+    extracts: std.AutoHashMapUnmanaged(Air.Inst.Index, StructBlockExtract),
+    repl: []Air.Inst.Ref,
+
+    fn disqualify(ctx: *StructBlockCtx, ref: Air.Inst.Ref) void {
+        const idx = ref.toIndexAllowNone() orelse return;
+        const bi = @backingInt(idx);
+        if (bi < ctx.orig_inst_count) {
+            ctx.eligible.unset(bi);
+        }
+    }
+
+    fn resolveRepl(ctx: *const StructBlockCtx, ref: Air.Inst.Ref) Air.Inst.Ref {
+        var cur = ref;
+        var steps: u32 = 0;
+        while (steps < 16) : (steps += 1) {
+            const idx = cur.toIndexAllowNone() orelse return cur;
+            const bi = @backingInt(idx);
+            if (bi >= ctx.repl.len) return cur;
+            const next = ctx.repl[bi];
+            if (next == .none) return cur;
+            cur = next;
+        }
+        return cur;
+    }
+
+    fn appendInst(ctx: *StructBlockCtx, tag: Air.Inst.Tag, data: Air.Inst.Data) Allocator.Error!Air.Inst.Index {
+        const idx: Air.Inst.Index = @fromBackingInt(@as(u32, @intCast(ctx.air_instructions.len)));
+        try ctx.air_instructions.append(ctx.gpa, .{ .tag = tag, .data = data });
+        ctx.air.instructions = ctx.air_instructions.slice();
+        return idx;
+    }
+
+    fn appendBlockExtra(ctx: *StructBlockCtx, body: []const Air.Inst.Index) Allocator.Error!u32 {
+        const start: u32 = @intCast(ctx.air.extra.items.len);
+        try ctx.air.extra.ensureUnusedCapacity(ctx.gpa, 1 + body.len);
+        ctx.air.extra.appendAssumeCapacity(@intCast(body.len));
+        ctx.air.extra.appendSliceAssumeCapacity(@ptrCast(body));
+        return start;
+    }
+};
+
+fn countStructBlockUses(zcu: *const Zcu, air: *Air, body: []const Air.Inst.Index, use_counts: []u32) void {
+    const UC = struct { counts: []u32 };
+    var u: UC = .{ .counts = use_counts };
+    const tags = air.instructions.items(.tag);
+    for (body) |inst| {
+        air_walk.forEachOperandAir(zcu, air, inst, &u, struct {
+            fn cb(c: *UC, ref_ptr: *Air.Inst.Ref) void {
+                if (ref_ptr.toIndexAllowNone()) |idx| {
+                    const raw = @backingInt(idx);
+                    if (raw < c.counts.len) c.counts[raw] += 1;
+                }
+            }
+        }.cb);
+        switch (tags[@backingInt(inst)]) {
+            .block, .loop => countStructBlockUses(zcu, air, air.unwrapBlock(inst).body, use_counts),
+            .dbg_inline_block => countStructBlockUses(zcu, air, air.unwrapDbgBlock(inst).body, use_counts),
+            .@"try", .try_cold => countStructBlockUses(zcu, air, air.unwrapTry(inst).else_body, use_counts),
+            .try_ptr, .try_ptr_cold => countStructBlockUses(zcu, air, air.unwrapTryPtr(inst).else_body, use_counts),
+            .cond_br => {
+                const cb = air.unwrapCondBr(inst);
+                countStructBlockUses(zcu, air, cb.then_body, use_counts);
+                countStructBlockUses(zcu, air, cb.else_body, use_counts);
+            },
+            .switch_br, .loop_switch_br => {
+                const sw = air.unwrapSwitch(inst);
+                var it = sw.iterateCases();
+                while (it.next()) |case| countStructBlockUses(zcu, air, case.body, use_counts);
+                const eb = it.elseBody();
+                if (eb.len > 0) countStructBlockUses(zcu, air, eb, use_counts);
+            },
+            else => {},
+        }
+    }
+}
+
+fn scalarizeStructBlocks(
+    pt: Zcu.PerThread,
+    air: *Air,
+    opt_mode: std.builtin.OptimizeMode,
+) Allocator.Error!bool {
+    const zcu = pt.zcu;
+    const gpa = zcu.gpa;
+    const inst_count = air.instructions.len;
+    if (inst_count < 2) return false;
+
+    const use_counts = try gpa.alloc(u32, inst_count);
+    defer gpa.free(use_counts);
+    @memset(use_counts, 0);
+    countStructBlockUses(zcu, air, air.getMainBody(), use_counts);
+
+    var eligible = try std.DynamicBitSetUnmanaged.initEmpty(gpa, inst_count);
+    defer eligible.deinit(gpa);
+
+    const repl = try gpa.alloc(Air.Inst.Ref, inst_count);
+    defer gpa.free(repl);
+    @memset(repl, .none);
+
+    var ctx: StructBlockCtx = .{
+        .pt = pt,
+        .gpa = gpa,
+        .air = air,
+        .air_instructions = air.instructions.toMultiArrayList(),
+        .strip_dbg_locals = (opt_mode == .fast or opt_mode == .small),
+        .orig_inst_count = inst_count,
+        .use_counts = use_counts,
+        .eligible = eligible,
+        .cands = .empty,
+        .extracts = .empty,
+        .repl = repl,
+    };
+    defer {
+        air.instructions = ctx.air_instructions.slice();
+        ctx.cands.deinit(gpa);
+        ctx.extracts.deinit(gpa);
+    }
+
+    try scanStructBlocksBody(&ctx, air.getMainBody());
+
+    var surviving: usize = 0;
+    {
+        var it = ctx.cands.iterator();
+        while (it.next()) |entry| {
+            const bi = @backingInt(entry.key_ptr.*);
+            if (!ctx.eligible.isSet(bi)) continue;
+            if (entry.value_ptr.br_count == 0) {
+                ctx.eligible.unset(bi);
+                continue;
+            }
+            surviving += 1;
+        }
+    }
+    if (surviving == 0) return false;
+
+    // Pre-create per-field `.alloc(*FieldTy)` only for used runtime fields.
+    {
+        var it = ctx.cands.iterator();
+        while (it.next()) |entry| {
+            const blk_idx = entry.key_ptr.*;
+            if (!ctx.eligible.isSet(@backingInt(blk_idx))) continue;
+            const cand = entry.value_ptr;
+            for (0..cand.field_count) |fi| {
+                if ((cand.used_mask & (@as(u4, 1) << @intCast(fi))) == 0) continue;
+                if (!cand.field_has_bits[fi]) continue;
+                const field_ptr_ty = try pt.ptrType(.{
+                    .child = cand.field_tys[fi].toIntern(),
+                    .flags = .{ .size = .one },
+                });
+                cand.field_allocs[fi] = try ctx.appendInst(.alloc, .{ .ty = field_ptr_ty });
+            }
+        }
+    }
+
+    const main_idx = ctx.air.extra.items[@backingInt(Air.ExtraIndex.main_block)];
+    const main_extra = ctx.air.extraData(Air.Block, main_idx);
+    const orig_body = try gpa.dupe(
+        Air.Inst.Index,
+        @ptrCast(ctx.air.extra.items[main_extra.end..][0..main_extra.data.body_len]),
+    );
+    defer gpa.free(orig_body);
+
+    var new_body: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+    defer new_body.deinit(gpa);
+    try rewriteStructBlocksBody(&ctx, orig_body, &new_body);
+
+    const new_payload = try ctx.appendBlockExtra(new_body.items);
+    ctx.air.extra.items[@backingInt(Air.ExtraIndex.main_block)] = new_payload;
+    return true;
+}
+
+fn tryRegisterStructBlock(ctx: *StructBlockCtx, blk_idx: Air.Inst.Index) Allocator.Error!void {
+    const pt = ctx.pt;
+    const zcu = pt.zcu;
+    const ip = &zcu.intern_pool;
+    const struct_ty = ctx.air.typeOfIndex(blk_idx, ip);
+    if (struct_ty.zigTypeTag(zcu) != .@"struct") return;
+    if (struct_ty.containerLayout(zcu) == .@"packed") return;
+    if (!struct_ty.hasRuntimeBits(zcu)) return;
+    if (struct_ty.abiSize(zcu) <= 8) return;
+
+    const fc = struct_ty.structFieldCount(zcu);
+    if (fc == 0 or fc > max_block_sroa_fields) return;
+
+    var cand: StructBlockCand = .{
+        .struct_ty = struct_ty,
+        .field_count = fc,
+    };
+    var has_runtime = false;
+    for (0..fc) |fi| {
+        const field_ty = struct_ty.fieldType(fi, zcu);
+        cand.field_tys[fi] = field_ty;
+        const is_comptime = struct_ty.structFieldIsComptime(fi, zcu);
+        if (is_comptime or !field_ty.hasRuntimeBits(zcu)) {
+            const opv = (try struct_ty.structFieldValueComptime(pt, fi)) orelse return;
+            cand.field_has_bits[fi] = false;
+            cand.field_opv_ref[fi] = Air.internedToRef(opv.toIntern());
+        } else {
+            if (field_ty.abiSize(zcu) > 8) return;
+            cand.field_has_bits[fi] = true;
+            has_runtime = true;
+        }
+    }
+    if (!has_runtime) return;
+
+    ctx.eligible.set(@backingInt(blk_idx));
+    try ctx.cands.put(ctx.gpa, blk_idx, cand);
+}
+
+fn scanStructBlocksBody(ctx: *StructBlockCtx, body: []const Air.Inst.Index) Allocator.Error!void {
+    const zcu = ctx.pt.zcu;
+    const tags = ctx.air.instructions.items(.tag);
+    const datas = ctx.air.instructions.items(.data);
+
+    for (body) |inst| {
+        const bi = @backingInt(inst);
+        const tag = tags[bi];
+        switch (tag) {
+            .block => {
+                try tryRegisterStructBlock(ctx, inst);
+                try scanStructBlocksBody(ctx, ctx.air.unwrapBlock(inst).body);
+            },
+            .loop => try scanStructBlocksBody(ctx, ctx.air.unwrapBlock(inst).body),
+            .dbg_inline_block => try scanStructBlocksBody(ctx, ctx.air.unwrapDbgBlock(inst).body),
+            .br => {
+                const br = datas[bi].br;
+                ctx.disqualify(br.operand);
+                const tbi = @backingInt(br.block_inst);
+                if (tbi < ctx.orig_inst_count and ctx.eligible.isSet(tbi)) {
+                    ctx.cands.getPtr(br.block_inst).?.br_count += 1;
+                }
+            },
+            .agg_field_val => {
+                const ty_pl = datas[bi].ty_pl;
+                const extra = ctx.air.extraData(Air.StructField, ty_pl.payload).data;
+                if (extra.struct_operand.toIndexAllowNone()) |op_idx| {
+                    const op_bi = @backingInt(op_idx);
+                    if (op_bi < ctx.orig_inst_count and ctx.eligible.isSet(op_bi)) {
+                        const cand = ctx.cands.getPtr(op_idx).?;
+                        const fi = extra.field_index;
+                        if (fi < cand.field_count and !cand.struct_ty.structFieldIsComptime(fi, zcu)) {
+                            cand.used_mask |= (@as(u4, 1) << @intCast(fi));
+                            try ctx.extracts.put(ctx.gpa, inst, .{
+                                .blk = op_idx,
+                                .field_idx = @intCast(fi),
+                            });
+                            continue;
+                        }
+                    }
+                }
+                ctx.disqualify(extra.struct_operand);
+            },
+            .wrap_errunion_payload, .wrap_optional => {
+                if (bi < ctx.orig_inst_count and ctx.use_counts[bi] == 0) {
+                    continue;
+                }
+                ctx.disqualify(datas[bi].ty_op.operand);
+            },
+            .dbg_var_val => {
+                if (!ctx.strip_dbg_locals) {
+                    ctx.disqualify(datas[bi].pl_op.operand);
+                }
+            },
+            .cond_br => {
+                const cb = ctx.air.unwrapCondBr(inst);
+                ctx.disqualify(cb.condition);
+                try scanStructBlocksBody(ctx, cb.then_body);
+                try scanStructBlocksBody(ctx, cb.else_body);
+            },
+            .switch_br, .loop_switch_br => {
+                const sw = ctx.air.unwrapSwitch(inst);
+                ctx.disqualify(sw.operand);
+                var it = sw.iterateCases();
+                while (it.next()) |case| try scanStructBlocksBody(ctx, case.body);
+                const eb = it.elseBody();
+                if (eb.len > 0) try scanStructBlocksBody(ctx, eb);
+            },
+            .@"try", .try_cold => {
+                const tr = ctx.air.unwrapTry(inst);
+                ctx.disqualify(tr.error_union);
+                try scanStructBlocksBody(ctx, tr.else_body);
+            },
+            .try_ptr, .try_ptr_cold => {
+                const tr = ctx.air.unwrapTryPtr(inst);
+                ctx.disqualify(tr.error_union_ptr);
+                try scanStructBlocksBody(ctx, tr.else_body);
+            },
+            else => {
+                air_walk.forEachOperandAir(zcu, ctx.air, inst, ctx, disqualifyStructBlockCallback);
+            },
+        }
+    }
+}
+
+fn disqualifyStructBlockCallback(ctx: *StructBlockCtx, ref_ptr: *Air.Inst.Ref) void {
+    ctx.disqualify(ref_ptr.*);
+}
+
+fn rewriteStructBlockOperandCallback(ctx: *StructBlockCtx, ref_ptr: *Air.Inst.Ref) void {
+    ref_ptr.* = ctx.resolveRepl(ref_ptr.*);
+}
+
+fn emitStructBlockBrStores(
+    ctx: *StructBlockCtx,
+    cand: StructBlockCand,
+    rhs: Air.Inst.Ref,
+    out: *std.ArrayListUnmanaged(Air.Inst.Index),
+) Allocator.Error!void {
+    const pt = ctx.pt;
+    const zcu = pt.zcu;
+    const ip = &zcu.intern_pool;
+
+    // Case A: `rhs` is an `.aggregate_init` instruction.
+    if (rhs.toIndexAllowNone()) |rhs_idx| {
+        ctx.air.instructions = ctx.air_instructions.slice();
+        if (ctx.air.instructions.items(.tag)[@backingInt(rhs_idx)] == .aggregate_init) {
+            const ty_pl = ctx.air.instructions.items(.data)[@backingInt(rhs_idx)].ty_pl;
+            var elems: [max_block_sroa_fields]Air.Inst.Ref = undefined;
+            const src_elems: []const Air.Inst.Ref = @ptrCast(ctx.air.extra.items[ty_pl.payload..][0..cand.field_count]);
+            for (0..cand.field_count) |fi| {
+                elems[fi] = ctx.resolveRepl(src_elems[fi]);
+            }
+            for (0..cand.field_count) |fi| {
+                const fa = cand.field_allocs[fi] orelse continue;
+                const st = try ctx.appendInst(.store, .{ .bin_op = .{
+                    .lhs = fa.toRef(),
+                    .rhs = elems[fi],
+                } });
+                try out.append(ctx.gpa, st);
+            }
+            return;
+        }
+    }
+
+    // Case B: `rhs` is an interned constant (`.undef` or `.aggregate`).
+    if (rhs.toInterned()) |val_ip| {
+        if (ip.isUndef(val_ip)) {
+            for (0..cand.field_count) |fi| {
+                const fa = cand.field_allocs[fi] orelse continue;
+                const undef_ref = try pt.undefRef(cand.field_tys[fi]);
+                const st = try ctx.appendInst(.store, .{ .bin_op = .{
+                    .lhs = fa.toRef(),
+                    .rhs = undef_ref,
+                } });
+                try out.append(ctx.gpa, st);
+            }
+            return;
+        }
+        switch (ip.indexToKey(val_ip)) {
+            .aggregate => |agg| switch (agg.storage) {
+                .elems => |elems| {
+                    for (0..cand.field_count) |fi| {
+                        const fa = cand.field_allocs[fi] orelse continue;
+                        const st = try ctx.appendInst(.store, .{ .bin_op = .{
+                            .lhs = fa.toRef(),
+                            .rhs = Air.internedToRef(elems[fi]),
+                        } });
+                        try out.append(ctx.gpa, st);
+                    }
+                    return;
+                },
+                .repeated_elem => |elem_ip| {
+                    for (0..cand.field_count) |fi| {
+                        const fa = cand.field_allocs[fi] orelse continue;
+                        const st = try ctx.appendInst(.store, .{ .bin_op = .{
+                            .lhs = fa.toRef(),
+                            .rhs = Air.internedToRef(elem_ip),
+                        } });
+                        try out.append(ctx.gpa, st);
+                    }
+                    return;
+                },
+                .bytes => {},
+            },
+            else => {},
+        }
+    }
+
+    // Case C: General SSA struct `rhs` — extract each used field via `.agg_field_val` and store.
+    for (0..cand.field_count) |fi| {
+        const fa = cand.field_allocs[fi] orelse continue;
+        const payload: u32 = @intCast(ctx.air.extra.items.len);
+        try ctx.air.extra.appendSlice(ctx.gpa, &.{ @backingInt(rhs), @intCast(fi) });
+        const fv = try ctx.appendInst(.agg_field_val, .{ .ty_pl = .{
+            .ty = cand.field_tys[fi],
+            .payload = payload,
+        } });
+        try out.append(ctx.gpa, fv);
+        const st = try ctx.appendInst(.store, .{ .bin_op = .{
+            .lhs = fa.toRef(),
+            .rhs = fv.toRef(),
+        } });
+        try out.append(ctx.gpa, st);
+    }
+}
+
+fn rewriteStructBlocksBody(
+    ctx: *StructBlockCtx,
+    orig_body: []const Air.Inst.Index,
+    out: *std.ArrayListUnmanaged(Air.Inst.Index),
+) Allocator.Error!void {
+    const zcu = ctx.pt.zcu;
+
+    for (orig_body) |inst| {
+        ctx.air.instructions = ctx.air_instructions.slice();
+        const bi = @backingInt(inst);
+        const tag = ctx.air.instructions.items(.tag)[bi];
+
+        if (tag == .block and bi < ctx.orig_inst_count and ctx.eligible.isSet(bi)) {
+            const cand = ctx.cands.get(inst).?;
+            for (0..cand.field_count) |fi| {
+                if (cand.field_allocs[fi]) |fa| {
+                    try out.append(ctx.gpa, fa);
+                }
+            }
+            ctx.air_instructions.items(.data)[bi].ty_pl.ty = .void;
+            ctx.air.instructions = ctx.air_instructions.slice();
+            try rewriteStructBlockChildBodies(ctx, inst);
+            try out.append(ctx.gpa, inst);
+            continue;
+        }
+
+        if (tag == .br) {
+            const br = ctx.air.instructions.items(.data)[bi].br;
+            const tbi = @backingInt(br.block_inst);
+            if (tbi < ctx.orig_inst_count and ctx.eligible.isSet(tbi)) {
+                const cand = ctx.cands.get(br.block_inst).?;
+                const rhs = ctx.resolveRepl(br.operand);
+                try emitStructBlockBrStores(ctx, cand, rhs, out);
+                ctx.air_instructions.items(.data)[bi].br.operand = .void_value;
+                ctx.air.instructions = ctx.air_instructions.slice();
+                try out.append(ctx.gpa, inst);
+                continue;
+            }
+        }
+
+        if (tag == .agg_field_val) {
+            if (ctx.extracts.get(inst)) |ex| {
+                if (ctx.eligible.isSet(@backingInt(ex.blk))) {
+                    const cand = ctx.cands.get(ex.blk).?;
+                    if (!cand.field_has_bits[ex.field_idx]) {
+                        ctx.repl[bi] = cand.field_opv_ref[ex.field_idx];
+                    } else {
+                        const fa = cand.field_allocs[ex.field_idx].?;
+                        const lv = try ctx.appendInst(.load, .{ .ty_op = .{
+                            .ty = cand.field_tys[ex.field_idx],
+                            .operand = fa.toRef(),
+                        } });
+                        try out.append(ctx.gpa, lv);
+                        ctx.repl[bi] = lv.toRef();
+                    }
+                    continue;
+                }
+            }
+        }
+
+        if (tag == .wrap_errunion_payload or tag == .wrap_optional) {
+            if (bi < ctx.orig_inst_count and ctx.use_counts[bi] == 0) {
+                const op = ctx.air.instructions.items(.data)[bi].ty_op.operand;
+                if (op.toIndexAllowNone()) |op_idx| {
+                    if (@backingInt(op_idx) < ctx.orig_inst_count and ctx.eligible.isSet(@backingInt(op_idx))) {
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if (tag == .dbg_var_val and ctx.strip_dbg_locals) {
+            const op = ctx.air.instructions.items(.data)[bi].pl_op.operand;
+            if (op.toIndexAllowNone()) |op_idx| {
+                if (@backingInt(op_idx) < ctx.orig_inst_count and ctx.eligible.isSet(@backingInt(op_idx))) {
+                    continue;
+                }
+            }
+        }
+
+        air_walk.forEachOperandAir(zcu, ctx.air, inst, ctx, rewriteStructBlockOperandCallback);
+        try rewriteStructBlockChildBodies(ctx, inst);
+        try out.append(ctx.gpa, inst);
+    }
+}
+
+fn rewriteStructBlockChildBodies(ctx: *StructBlockCtx, inst: Air.Inst.Index) Allocator.Error!void {
+    ctx.air.instructions = ctx.air_instructions.slice();
+    const bi = @backingInt(inst);
+    const tag = ctx.air.instructions.items(.tag)[bi];
+    switch (tag) {
+        .block, .loop => {
+            const orig_body = try ctx.gpa.dupe(Air.Inst.Index, ctx.air.unwrapBlock(inst).body);
+            defer ctx.gpa.free(orig_body);
+            var new_body: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+            defer new_body.deinit(ctx.gpa);
+            try rewriteStructBlocksBody(ctx, orig_body, &new_body);
+            const new_payload = try ctx.appendBlockExtra(new_body.items);
+            ctx.air_instructions.items(.data)[bi].ty_pl.payload = new_payload;
+            ctx.air.instructions = ctx.air_instructions.slice();
+        },
+        .dbg_inline_block => {
+            const unwrapped = ctx.air.unwrapDbgBlock(inst);
+            const func = unwrapped.func;
+            const orig_body = try ctx.gpa.dupe(Air.Inst.Index, unwrapped.body);
+            defer ctx.gpa.free(orig_body);
+            var new_body: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+            defer new_body.deinit(ctx.gpa);
+            try rewriteStructBlocksBody(ctx, orig_body, &new_body);
+            const start: u32 = @intCast(ctx.air.extra.items.len);
+            try ctx.air.extra.ensureUnusedCapacity(ctx.gpa, 2 + new_body.items.len);
+            ctx.air.extra.appendAssumeCapacity(@backingInt(func));
+            ctx.air.extra.appendAssumeCapacity(@intCast(new_body.items.len));
+            ctx.air.extra.appendSliceAssumeCapacity(@ptrCast(new_body.items));
+            ctx.air_instructions.items(.data)[bi].ty_pl.payload = start;
+            ctx.air.instructions = ctx.air_instructions.slice();
+        },
+        .@"try", .try_cold => {
+            const orig_body = try ctx.gpa.dupe(Air.Inst.Index, ctx.air.unwrapTry(inst).else_body);
+            defer ctx.gpa.free(orig_body);
+            var new_body: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+            defer new_body.deinit(ctx.gpa);
+            try rewriteStructBlocksBody(ctx, orig_body, &new_body);
+            const new_payload = try ctx.appendBlockExtra(new_body.items);
+            ctx.air_instructions.items(.data)[bi].pl_op.payload = new_payload;
+            ctx.air.instructions = ctx.air_instructions.slice();
+        },
+        .try_ptr, .try_ptr_cold => {
+            const unwrapped = ctx.air.unwrapTryPtr(inst);
+            const ptr = unwrapped.error_union_ptr;
+            const orig_body = try ctx.gpa.dupe(Air.Inst.Index, unwrapped.else_body);
+            defer ctx.gpa.free(orig_body);
+            var new_body: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+            defer new_body.deinit(ctx.gpa);
+            try rewriteStructBlocksBody(ctx, orig_body, &new_body);
+            const start: u32 = @intCast(ctx.air.extra.items.len);
+            try ctx.air.extra.ensureUnusedCapacity(ctx.gpa, 2 + new_body.items.len);
+            ctx.air.extra.appendAssumeCapacity(@backingInt(ptr));
+            ctx.air.extra.appendAssumeCapacity(@intCast(new_body.items.len));
+            ctx.air.extra.appendSliceAssumeCapacity(@ptrCast(new_body.items));
+            ctx.air_instructions.items(.data)[bi].ty_pl.payload = start;
+            ctx.air.instructions = ctx.air_instructions.slice();
+        },
+        .cond_br => {
+            const old_payload = ctx.air.instructions.items(.data)[bi].pl_op.payload;
+            const header = ctx.air.extraData(Air.CondBr, old_payload);
+            const hints = header.data.branch_hints;
+            const then_copy = try ctx.gpa.dupe(
+                Air.Inst.Index,
+                @ptrCast(ctx.air.extra.items[header.end..][0..header.data.then_body_len]),
+            );
+            defer ctx.gpa.free(then_copy);
+            const else_copy = try ctx.gpa.dupe(
+                Air.Inst.Index,
+                @ptrCast(ctx.air.extra.items[header.end + header.data.then_body_len ..][0..header.data.else_body_len]),
+            );
+            defer ctx.gpa.free(else_copy);
+
+            var new_then: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+            defer new_then.deinit(ctx.gpa);
+            try rewriteStructBlocksBody(ctx, then_copy, &new_then);
+
+            var new_else: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+            defer new_else.deinit(ctx.gpa);
+            try rewriteStructBlocksBody(ctx, else_copy, &new_else);
+
+            const start: u32 = @intCast(ctx.air.extra.items.len);
+            try ctx.air.extra.ensureUnusedCapacity(ctx.gpa, 3 + new_then.items.len + new_else.items.len);
+            ctx.air.extra.appendAssumeCapacity(@intCast(new_then.items.len));
+            ctx.air.extra.appendAssumeCapacity(@intCast(new_else.items.len));
+            ctx.air.extra.appendAssumeCapacity(@bitCast(hints));
+            ctx.air.extra.appendSliceAssumeCapacity(@ptrCast(new_then.items));
+            ctx.air.extra.appendSliceAssumeCapacity(@ptrCast(new_else.items));
+            ctx.air_instructions.items(.data)[bi].pl_op.payload = start;
+            ctx.air.instructions = ctx.air_instructions.slice();
+        },
+        .switch_br, .loop_switch_br => {
+            const sw = ctx.air.unwrapSwitch(inst);
+            const cases_len = sw.cases_len;
+            const hint_bag_count = @divCeil(cases_len + 1, 10);
+
+            const hints_copy = try ctx.gpa.dupe(u32, ctx.air.extra.items[sw.branch_hints_start..][0..hint_bag_count]);
+            defer ctx.gpa.free(hints_copy);
+
+            const SavedCase = struct {
+                items: []Air.Inst.Ref,
+                ranges: [][2]Air.Inst.Ref,
+                body: []Air.Inst.Index,
+            };
+            const saved_cases = try ctx.gpa.alloc(SavedCase, cases_len);
+            var saved_count: usize = 0;
+            defer {
+                for (saved_cases[0..saved_count]) |sc| {
+                    ctx.gpa.free(sc.items);
+                    ctx.gpa.free(sc.ranges);
+                    ctx.gpa.free(sc.body);
+                }
+                ctx.gpa.free(saved_cases);
+            }
+
+            var it = sw.iterateCases();
+            while (it.next()) |case| {
+                const items_copy = try ctx.gpa.dupe(Air.Inst.Ref, case.items);
+                errdefer ctx.gpa.free(items_copy);
+                const ranges_copy = try ctx.gpa.dupe([2]Air.Inst.Ref, case.ranges);
+                errdefer ctx.gpa.free(ranges_copy);
+                const body_copy = try ctx.gpa.dupe(Air.Inst.Index, case.body);
+                saved_cases[saved_count] = .{
+                    .items = items_copy,
+                    .ranges = ranges_copy,
+                    .body = body_copy,
+                };
+                saved_count += 1;
+            }
+            const else_copy = try ctx.gpa.dupe(Air.Inst.Index, it.elseBody());
+            defer ctx.gpa.free(else_copy);
+
+            const new_case_bodies = try ctx.gpa.alloc(std.ArrayListUnmanaged(Air.Inst.Index), cases_len);
+            var built_count: usize = 0;
+            defer {
+                for (new_case_bodies[0..built_count]) |*b| b.deinit(ctx.gpa);
+                ctx.gpa.free(new_case_bodies);
+            }
+            for (saved_cases) |sc| {
+                var nb: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+                errdefer nb.deinit(ctx.gpa);
+                try rewriteStructBlocksBody(ctx, sc.body, &nb);
+                new_case_bodies[built_count] = nb;
+                built_count += 1;
+            }
+
+            var new_else: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+            defer new_else.deinit(ctx.gpa);
+            if (else_copy.len > 0) {
+                try rewriteStructBlocksBody(ctx, else_copy, &new_else);
             }
 
             const start: u32 = @intCast(ctx.air.extra.items.len);

@@ -42,15 +42,41 @@ const Allocator = std.mem.Allocator;
 const Air = @import("../Air.zig");
 const InternPool = @import("../InternPool.zig");
 const Type = @import("../Type.zig");
+const Value = @import("../Value.zig");
 const Zcu = @import("../Zcu.zig");
 
 const air_walk = @import("air_walk.zig");
+
+const max_union_cases: usize = 16;
 
 const UnwrapRule = struct {
     blk: Air.Inst.Index,
     unwrap_tag: Air.Inst.Tag,
     expected_ty: InternPool.Index,
+    field_index: u32 = 0,
     replacement: Air.Inst.Ref,
+};
+
+const UnionCaseTarget = struct {
+    case_idx: u32,
+    target_blk: Air.Inst.Index,
+    payload_ty: InternPool.Index,
+    field_idx: ?u32,
+};
+
+const UnionTagTarget = struct {
+    tag_ip: InternPool.Index,
+    case_slot: u32,
+};
+
+const ActiveUnionBrRewrite = struct {
+    orig_blk: Air.Inst.Index,
+    union_ty: Type,
+    tag_ty: Type,
+    union_alloc: ?Air.Inst.Index,
+    drop_union_alloc: bool,
+    cases: []const UnionCaseTarget,
+    tag_map: []const UnionTagTarget,
 };
 
 const BrTargetMode = enum {
@@ -93,6 +119,7 @@ const Ctx = struct {
     subst: std.AutoHashMapUnmanaged(Air.Inst.Index, Air.Inst.Ref),
     unwrap_rules: std.ArrayListUnmanaged(UnwrapRule),
     br_rewrites: std.ArrayListUnmanaged(ActiveBrRewrite),
+    union_br_rewrites: std.ArrayListUnmanaged(ActiveUnionBrRewrite),
     changed: bool,
 };
 
@@ -135,12 +162,14 @@ fn runOnce(pt: Zcu.PerThread, air: *Air) Allocator.Error!bool {
         .subst = .empty,
         .unwrap_rules = .empty,
         .br_rewrites = .empty,
+        .union_br_rewrites = .empty,
         .changed = false,
     };
     defer {
         ctx.subst.deinit(gpa);
         ctx.unwrap_rules.deinit(gpa);
         ctx.br_rewrites.deinit(gpa);
+        ctx.union_br_rewrites.deinit(gpa);
         air.instructions = ctx.air_instructions.slice();
     }
 
@@ -167,8 +196,18 @@ fn hasCandidateInBody(zcu: *const Zcu, air: *const Air, body: []const Air.Inst.I
             .block => {
                 const ty = air.typeOfIndex(inst, ip);
                 const zt = ty.zigTypeTag(zcu);
-                if (zt == .error_union or zt == .optional) return true;
+                if (zt == .error_union or zt == .optional or zt == .@"union") return true;
                 if (hasCandidateInBody(zcu, air, air.unwrapBlock(inst).body)) return true;
+            },
+            .alloc => {
+                const ptr_ty = air.instructions.items(.data)[@backingInt(inst)].ty;
+                if (ptr_ty.zigTypeTag(zcu) == .pointer and
+                    ptr_ty.ptrSize(zcu) == .one and
+                    !ptr_ty.isVolatilePtr(zcu) and
+                    ptr_ty.ptrAddressSpace(zcu) == .generic)
+                {
+                    if (ptr_ty.childType(zcu).zigTypeTag(zcu) == .@"union") return true;
+                }
             },
             .loop => if (hasCandidateInBody(zcu, air, air.unwrapBlock(inst).body)) return true,
             .dbg_inline_block => if (hasCandidateInBody(zcu, air, air.unwrapDbgBlock(inst).body)) return true,
@@ -836,20 +875,40 @@ fn findMatchingUnwrapRule(ctx: *const Ctx, inst: Air.Inst.Index) ?Air.Inst.Ref {
     if (ctx.unwrap_rules.items.len == 0) return null;
     const raw = @backingInt(inst);
     const tag = ctx.air.instructions.items(.tag)[raw];
-    if (tag != .unwrap_errunion_err and tag != .unwrap_errunion_payload and tag != .optional_payload) {
-        return null;
+    switch (tag) {
+        .unwrap_errunion_err, .unwrap_errunion_payload, .optional_payload, .bit_cast => {
+            const ty_op = ctx.air.instructions.items(.data)[raw].ty_op;
+            const op_idx = resolveSubst(ctx, ty_op.operand).toIndexAllowNone() orelse return null;
+            var i = ctx.unwrap_rules.items.len;
+            while (i > 0) {
+                i -= 1;
+                const rule = ctx.unwrap_rules.items[i];
+                if (rule.blk == op_idx and rule.unwrap_tag == tag and rule.expected_ty == ty_op.ty.toIntern()) {
+                    return rule.replacement;
+                }
+            }
+            return null;
+        },
+        .agg_field_val => {
+            const ty_pl = ctx.air.instructions.items(.data)[raw].ty_pl;
+            const extra = ctx.air.extraData(Air.StructField, ty_pl.payload).data;
+            const op_idx = resolveSubst(ctx, extra.struct_operand).toIndexAllowNone() orelse return null;
+            var i = ctx.unwrap_rules.items.len;
+            while (i > 0) {
+                i -= 1;
+                const rule = ctx.unwrap_rules.items[i];
+                if (rule.blk == op_idx and
+                    rule.unwrap_tag == .agg_field_val and
+                    rule.field_index == extra.field_index and
+                    rule.expected_ty == ty_pl.ty.toIntern())
+                {
+                    return rule.replacement;
+                }
+            }
+            return null;
+        },
+        else => return null,
     }
-    const ty_op = ctx.air.instructions.items(.data)[raw].ty_op;
-    const op_idx = resolveSubst(ctx, ty_op.operand).toIndexAllowNone() orelse return null;
-    var i = ctx.unwrap_rules.items.len;
-    while (i > 0) {
-        i -= 1;
-        const rule = ctx.unwrap_rules.items[i];
-        if (rule.blk == op_idx and rule.unwrap_tag == tag and rule.expected_ty == ty_op.ty.toIntern()) {
-            return rule.replacement;
-        }
-    }
-    return null;
 }
 
 /// Attempts to match and rewrite Pattern 1A (`block(!T)` + `try`/`try_cold`),
@@ -870,6 +929,12 @@ fn tryRewriteAt(
     const blk_raw = @backingInt(blk_idx);
     if (blk_raw >= ctx.orig_inst_count) return null;
     const tags = ctx.air.instructions.items(.tag);
+
+    // Pattern 3: Tagged-union `block(U)` or `alloc(*U)`+`block(void)`+`load(U)` + `switch_br(get_union_tag)`.
+    if (try tryRewriteTaggedUnionAt(ctx, body_copy, pos, out_body)) |next_pos_u| {
+        return next_pos_u;
+    }
+
     if (tags[blk_raw] != .block) return null;
 
     const blk_ty = ctx.air.typeOfIndex(blk_idx, ip);
@@ -1273,6 +1338,11 @@ fn rewriteBody(
         const tag = ctx.air.instructions.items(.tag)[@backingInt(inst)];
         if (tag == .br) {
             const br = ctx.air.instructions.items(.data)[@backingInt(inst)].br;
+            if (findActiveUnionBrRewrite(ctx, br.block_inst)) |urw| {
+                try rewriteUnionBrInst(ctx, br.operand, urw, out_body);
+                ctx.changed = true;
+                continue;
+            }
             if (findActiveBrRewrite(ctx, br.block_inst)) |rw| {
                 const cls = try classifyBrOperand(ctx, br.operand, out_body.items, rw.mode, rw.ty_a, rw.ty_b);
                 switch (cls) {
@@ -1541,4 +1611,1389 @@ fn rewriteChildBodies(ctx: *Ctx, inst: Air.Inst.Index) Allocator.Error!void {
         },
         else => {},
     }
+}
+
+// ============================================================================
+// Pattern 3: Tagged-Union `block(U)` (and `alloc(*U)`+`block(void)`+`load(U)`)
+//            + `switch_br(get_union_tag)` Threading
+// ============================================================================
+
+const UnionPtrInitKind = enum {
+    void_val,
+    direct_val,
+    struct_fields,
+    load_field,
+};
+
+const UnionPtrInit = struct {
+    tag_ip: InternPool.Index,
+    field_idx: u32,
+    ptr_ref: Air.Inst.Ref,
+    kind: UnionPtrInitKind,
+    direct_val: Air.Inst.Ref = .none,
+    sub_vals: [4]Air.Inst.Ref = @splat(.none),
+    field_ptr_inst: ?Air.Inst.Index = null,
+    load_inst: ?Air.Inst.Index = null,
+};
+
+const UnionBrClass = union(enum) {
+    direct: struct {
+        tag_ip: InternPool.Index,
+        field_idx: u32,
+        payload: Air.Inst.Ref,
+    },
+    from_ptr: UnionPtrInit,
+    unclassifiable,
+};
+
+fn isThreadableTaggedUnion(zcu: *const Zcu, ty: Type) ?Type {
+    if (ty.zigTypeTag(zcu) != .@"union") return null;
+    if (!ty.hasRuntimeBits(zcu)) return null;
+    const union_obj = zcu.typeToUnion(ty) orelse return null;
+    if (!union_obj.has_runtime_tag) return null;
+    const tag_ty: Type = .fromInterned(union_obj.enum_tag_type);
+    if (!tag_ty.hasRuntimeBits(zcu)) return null;
+    const layout = ty.unionGetLayout(zcu);
+    if (layout.tag_size == 0) return null;
+    return tag_ty;
+}
+
+fn findSwitchCaseForTag(zcu: *const Zcu, sw: Air.UnwrappedSwitch, tag_ip: InternPool.Index) ?u32 {
+    const ip = &zcu.intern_pool;
+    if (tag_ip == .undef or tag_ip == .unreachable_value or ip.isUndef(tag_ip)) return null;
+    const tag_val = Value.fromInterned(tag_ip);
+
+    var it = sw.iterateCases();
+    while (it.next()) |case| {
+        for (case.items) |item_ref| {
+            const item_ip = item_ref.toInterned() orelse return null;
+            if (item_ip == tag_ip) return case.idx;
+            if (tag_val.order(Value.fromInterned(item_ip), zcu) == .eq) return case.idx;
+        }
+        for (case.ranges) |range| {
+            const lo_ip = range[0].toInterned() orelse return null;
+            const hi_ip = range[1].toInterned() orelse return null;
+            const lo_val = Value.fromInterned(lo_ip);
+            const hi_val = Value.fromInterned(hi_ip);
+            if (tag_val.order(lo_val, zcu) != .lt and tag_val.order(hi_val, zcu) != .gt) {
+                return case.idx;
+            }
+        }
+    }
+    if (it.elseBody().len > 0) return sw.cases_len;
+    return null;
+}
+
+fn countUnionPayloadExtracts(
+    ctx: *const Ctx,
+    body: []const Air.Inst.Index,
+    u_val: Air.Inst.Index,
+    field_idx: u32,
+    field_ty: InternPool.Index,
+    allow_bit_cast: bool,
+) u32 {
+    const tags = ctx.air.instructions.items(.tag);
+    const datas = ctx.air.instructions.items(.data);
+    var count: u32 = 0;
+    for (body) |inst| {
+        const raw = @backingInt(inst);
+        const tag = tags[raw];
+        if (tag == .agg_field_val) {
+            const ty_pl = datas[raw].ty_pl;
+            const extra = ctx.air.extraData(Air.StructField, ty_pl.payload).data;
+            if (extra.field_index == field_idx and ty_pl.ty.toIntern() == field_ty) {
+                if (resolveSubst(ctx, extra.struct_operand).toIndexAllowNone()) |op_idx| {
+                    if (op_idx == u_val) count += 1;
+                }
+            }
+        } else if (allow_bit_cast and tag == .bit_cast) {
+            const ty_op = datas[raw].ty_op;
+            if (ty_op.ty.toIntern() == field_ty) {
+                if (resolveSubst(ctx, ty_op.operand).toIndexAllowNone()) |op_idx| {
+                    if (op_idx == u_val) count += 1;
+                }
+            }
+        }
+        switch (tag) {
+            .block, .loop => count += countUnionPayloadExtracts(ctx, ctx.air.unwrapBlock(inst).body, u_val, field_idx, field_ty, allow_bit_cast),
+            .dbg_inline_block => count += countUnionPayloadExtracts(ctx, ctx.air.unwrapDbgBlock(inst).body, u_val, field_idx, field_ty, allow_bit_cast),
+            .@"try", .try_cold => count += countUnionPayloadExtracts(ctx, ctx.air.unwrapTry(inst).else_body, u_val, field_idx, field_ty, allow_bit_cast),
+            .try_ptr, .try_ptr_cold => count += countUnionPayloadExtracts(ctx, ctx.air.unwrapTryPtr(inst).else_body, u_val, field_idx, field_ty, allow_bit_cast),
+            .cond_br => {
+                const cb = ctx.air.unwrapCondBr(inst);
+                count += countUnionPayloadExtracts(ctx, cb.then_body, u_val, field_idx, field_ty, allow_bit_cast);
+                count += countUnionPayloadExtracts(ctx, cb.else_body, u_val, field_idx, field_ty, allow_bit_cast);
+            },
+            .switch_br, .loop_switch_br => {
+                const sw = ctx.air.unwrapSwitch(inst);
+                var it = sw.iterateCases();
+                while (it.next()) |case| {
+                    count += countUnionPayloadExtracts(ctx, case.body, u_val, field_idx, field_ty, allow_bit_cast);
+                }
+                const eb = it.elseBody();
+                if (eb.len > 0) count += countUnionPayloadExtracts(ctx, eb, u_val, field_idx, field_ty, allow_bit_cast);
+            },
+            else => {},
+        }
+    }
+    return count;
+}
+
+fn isDerivedFromUnionPtr(ctx: *const Ctx, ref_in: Air.Inst.Ref, root_ref: Air.Inst.Ref) bool {
+    const tags = ctx.air.instructions.items(.tag);
+    const datas = ctx.air.instructions.items(.data);
+    var cur = resolveSubst(ctx, ref_in);
+    var steps: u32 = 0;
+    while (steps < 12) : (steps += 1) {
+        if (cur == root_ref) return true;
+        const idx = cur.toIndexAllowNone() orelse return false;
+        const bi = @backingInt(idx);
+        switch (tags[bi]) {
+            .struct_field_ptr_index_0,
+            .struct_field_ptr_index_1,
+            .struct_field_ptr_index_2,
+            .struct_field_ptr_index_3,
+            .ptr_slice_ptr_ptr,
+            .ptr_slice_len_ptr,
+            .optional_payload_ptr,
+            .optional_payload_ptr_set,
+            .unwrap_errunion_payload_ptr,
+            .errunion_payload_ptr_set,
+            .ptr_cast,
+            => cur = resolveSubst(ctx, datas[bi].ty_op.operand),
+            .struct_field_ptr => {
+                const sf = ctx.air.extraData(Air.StructField, datas[bi].ty_pl.payload).data;
+                cur = resolveSubst(ctx, sf.struct_operand);
+            },
+            else => return false,
+        }
+    }
+    return false;
+}
+
+fn getStructFieldPtrInfo(ctx: *const Ctx, idx: Air.Inst.Index) ?struct { base: Air.Inst.Ref, field_idx: u32 } {
+    const bi = @backingInt(idx);
+    const tag = ctx.air.instructions.items(.tag)[bi];
+    const data = ctx.air.instructions.items(.data)[bi];
+    return switch (tag) {
+        .struct_field_ptr_index_0 => .{ .base = resolveSubst(ctx, data.ty_op.operand), .field_idx = 0 },
+        .struct_field_ptr_index_1 => .{ .base = resolveSubst(ctx, data.ty_op.operand), .field_idx = 1 },
+        .struct_field_ptr_index_2 => .{ .base = resolveSubst(ctx, data.ty_op.operand), .field_idx = 2 },
+        .struct_field_ptr_index_3 => .{ .base = resolveSubst(ctx, data.ty_op.operand), .field_idx = 3 },
+        .struct_field_ptr => blk: {
+            const sf = ctx.air.extraData(Air.StructField, data.ty_pl.payload).data;
+            break :blk .{ .base = resolveSubst(ctx, sf.struct_operand), .field_idx = sf.field_index };
+        },
+        else => null,
+    };
+}
+
+fn findUnionInitInPrefix(
+    ctx: *const Ctx,
+    prefix: []const Air.Inst.Index,
+    stop_inst: ?Air.Inst.Index,
+    union_ty: Type,
+    tag_ty: Type,
+    target_ptr_ref: Air.Inst.Ref,
+) Allocator.Error!?UnionPtrInit {
+    const zcu = ctx.pt.zcu;
+    const ip = &zcu.intern_pool;
+    const tags = ctx.air.instructions.items(.tag);
+    const datas = ctx.air.instructions.items(.data);
+
+    var seen_stop = (stop_inst == null);
+    var whole_store_seen = false;
+    var whole_store_fi: u32 = 0;
+    var whole_store_val: Air.Inst.Ref = .none;
+    var whole_store_fp: ?Air.Inst.Index = null;
+    var sub_store_seen = false;
+    var sub_parent_fi: u32 = 0;
+    var sub_vals: [4]Air.Inst.Ref = @splat(.none);
+    var sub_mask: u4 = 0;
+    var sub_dirty = false;
+    var any_other_ptr_store = false;
+
+    var j: usize = prefix.len;
+    while (j > 0) {
+        j -= 1;
+        const cur = prefix[j];
+        if (!seen_stop) {
+            if (cur == stop_inst.?) {
+                seen_stop = true;
+            }
+            continue;
+        }
+        const bi = @backingInt(cur);
+        const tag = tags[bi];
+        if (tag == .set_union_tag) {
+            const bin = datas[bi].bin_op;
+            if (resolveSubst(ctx, bin.lhs) == target_ptr_ref) {
+                const tag_ref = resolveSubst(ctx, bin.rhs);
+                const tag_ip = tag_ref.toInterned() orelse return null;
+                if (tag_ip == .undef or tag_ip == .unreachable_value or ip.isUndef(tag_ip)) return null;
+                const field_idx = tag_ty.enumTagFieldIndex(Value.fromInterned(tag_ip), zcu) orelse return null;
+                const field_ty = union_ty.fieldType(field_idx, zcu);
+
+                if (!field_ty.hasRuntimeBits(zcu)) {
+                    return .{
+                        .tag_ip = tag_ip,
+                        .field_idx = field_idx,
+                        .ptr_ref = target_ptr_ref,
+                        .kind = .void_val,
+                        .load_inst = stop_inst,
+                    };
+                }
+
+                // Case 1: Single whole-field store to `struct_field_ptr*(target_ptr_ref, field_idx)`.
+                if (whole_store_seen and !sub_store_seen and !any_other_ptr_store and
+                    whole_store_fi == field_idx and
+                    ctx.air.typeOf(whole_store_val, ip).toIntern() == field_ty.toIntern())
+                {
+                    return .{
+                        .tag_ip = tag_ip,
+                        .field_idx = field_idx,
+                        .ptr_ref = target_ptr_ref,
+                        .kind = .direct_val,
+                        .direct_val = whole_store_val,
+                        .field_ptr_inst = whole_store_fp,
+                        .load_inst = stop_inst,
+                    };
+                }
+
+                // Case 2: Struct payload initialized field-by-field in the same basic block.
+                if (sub_store_seen and !whole_store_seen and !sub_dirty and !any_other_ptr_store and
+                    sub_parent_fi == field_idx and
+                    field_ty.zigTypeTag(zcu) == .@"struct" and
+                    field_ty.containerLayout(zcu) != .@"packed")
+                {
+                    const fc = field_ty.structFieldCount(zcu);
+                    if (fc >= 1 and fc <= 4) {
+                        var all_ok = true;
+                        var final_vals: [4]Air.Inst.Ref = @splat(.none);
+                        for (0..fc) |fi| {
+                            const sfty = field_ty.fieldType(fi, zcu);
+                            if (field_ty.structFieldIsComptime(fi, zcu) or !sfty.hasRuntimeBits(zcu)) {
+                                if (try field_ty.structFieldValueComptime(ctx.pt, fi)) |opv| {
+                                    final_vals[fi] = Air.internedToRef(opv.toIntern());
+                                } else {
+                                    all_ok = false;
+                                    break;
+                                }
+                            } else {
+                                if ((sub_mask & (@as(u4, 1) << @intCast(fi))) == 0) {
+                                    all_ok = false;
+                                    break;
+                                }
+                                if (ctx.air.typeOf(sub_vals[fi], ip).toIntern() != sfty.toIntern()) {
+                                    all_ok = false;
+                                    break;
+                                }
+                                final_vals[fi] = sub_vals[fi];
+                            }
+                        }
+                        if (all_ok) {
+                            return .{
+                                .tag_ip = tag_ip,
+                                .field_idx = field_idx,
+                                .ptr_ref = target_ptr_ref,
+                                .kind = .struct_fields,
+                                .sub_vals = final_vals,
+                                .load_inst = stop_inst,
+                            };
+                        }
+                    }
+                }
+
+                // Case 3: General fallback — load the payload field from `target_ptr_ref`.
+                return .{
+                    .tag_ip = tag_ip,
+                    .field_idx = field_idx,
+                    .ptr_ref = target_ptr_ref,
+                    .kind = .load_field,
+                    .field_ptr_inst = if (whole_store_seen and whole_store_fi == field_idx) whole_store_fp else null,
+                    .load_inst = stop_inst,
+                };
+            }
+            if (!isDerivedFromUnionPtr(ctx, bin.lhs, target_ptr_ref)) return null;
+            any_other_ptr_store = true;
+            continue;
+        }
+        switch (tag) {
+            .store, .store_safe => {
+                const bin = datas[bi].bin_op;
+                if (!isDerivedFromUnionPtr(ctx, bin.lhs, target_ptr_ref)) return null;
+                const dst = resolveSubst(ctx, bin.lhs);
+                const val = resolveSubst(ctx, bin.rhs);
+                if (dst.toIndexAllowNone()) |dst_idx| {
+                    if (getStructFieldPtrInfo(ctx, dst_idx)) |sf1| {
+                        if (sf1.base == target_ptr_ref) {
+                            if (!whole_store_seen and !sub_store_seen) {
+                                whole_store_seen = true;
+                                whole_store_fi = sf1.field_idx;
+                                whole_store_val = val;
+                                whole_store_fp = dst_idx;
+                            } else {
+                                any_other_ptr_store = true;
+                            }
+                            continue;
+                        }
+                        if (sf1.base.toIndexAllowNone()) |parent_idx| {
+                            if (getStructFieldPtrInfo(ctx, parent_idx)) |sf0| {
+                                if (sf0.base == target_ptr_ref and sf1.field_idx < 4) {
+                                    if (!sub_store_seen) {
+                                        sub_store_seen = true;
+                                        sub_parent_fi = sf0.field_idx;
+                                    } else if (sub_parent_fi != sf0.field_idx) {
+                                        sub_dirty = true;
+                                    }
+                                    const bit = @as(u4, 1) << @intCast(sf1.field_idx);
+                                    if ((sub_mask & bit) == 0) {
+                                        sub_mask |= bit;
+                                        sub_vals[sf1.field_idx] = val;
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+                any_other_ptr_store = true;
+            },
+            .dbg_stmt,
+            .dbg_empty_stmt,
+            .dbg_var_val,
+            .dbg_var_ptr,
+            .dbg_arg_inline,
+            .alloc,
+            .load,
+            .struct_field_ptr,
+            .struct_field_ptr_index_0,
+            .struct_field_ptr_index_1,
+            .struct_field_ptr_index_2,
+            .struct_field_ptr_index_3,
+            .ptr_slice_ptr_ptr,
+            .ptr_slice_len_ptr,
+            .ptr_elem_ptr,
+            .slice_elem_ptr,
+            .ptr_add,
+            .ptr_sub,
+            .ptr_cast,
+            .bit_cast,
+            .bit_cast_safe,
+            .int_cast,
+            .int_cast_safe,
+            .trunc,
+            .add,
+            .add_wrap,
+            .sub,
+            .sub_wrap,
+            .mul,
+            .mul_wrap,
+            .xor,
+            .bit_and,
+            .bit_or,
+            .shl,
+            .shr,
+            .not,
+            .cmp_eq,
+            .cmp_neq,
+            .cmp_lt,
+            .cmp_lte,
+            .cmp_gt,
+            .cmp_gte,
+            .aggregate_init,
+            .agg_field_val,
+            .union_init,
+            .slice,
+            .slice_ptr,
+            .slice_len,
+            => {},
+            else => return null,
+        }
+    }
+    return null;
+}
+
+fn classifyUnionBrOperand(
+    ctx: *Ctx,
+    val_in: Air.Inst.Ref,
+    prefix: []const Air.Inst.Index,
+    union_ty: Type,
+    tag_ty: Type,
+    union_alloc: ?Air.Inst.Index,
+) Allocator.Error!UnionBrClass {
+    const zcu = ctx.pt.zcu;
+    const ip = &zcu.intern_pool;
+
+    // Pattern 3B: `block(void)` initializing `union_alloc`.
+    if (union_alloc) |ua| {
+        if (try findUnionInitInPrefix(ctx, prefix, null, union_ty, tag_ty, ua.toRef())) |pinit| {
+            return .{ .from_ptr = pinit };
+        }
+        return .unclassifiable;
+    }
+
+    // Pattern 3A: `block(U)` with `br(blk, val)`.
+    const val = resolveSubst(ctx, val_in);
+
+    // Form C: interned `.@"union"` constant.
+    if (val.toInterned()) |val_ip| {
+        if (val_ip == .undef or val_ip == .unreachable_value or ip.isUndef(val_ip)) {
+            return .unclassifiable;
+        }
+        switch (ip.indexToKey(val_ip)) {
+            .un => |u| {
+                if (u.tag == .none) return .unclassifiable;
+                const field_idx = tag_ty.enumTagFieldIndex(Value.fromInterned(u.tag), zcu) orelse return .unclassifiable;
+                return .{ .direct = .{
+                    .tag_ip = u.tag,
+                    .field_idx = field_idx,
+                    .payload = Air.internedToRef(u.val),
+                } };
+            },
+            else => return .unclassifiable,
+        }
+    }
+
+    const val_idx = val.toIndexAllowNone() orelse return .unclassifiable;
+    const bi = @backingInt(val_idx);
+    const tag = ctx.air.instructions.items(.tag)[bi];
+
+    // Form A: `union_init(field_index, init)`.
+    if (tag == .union_init) {
+        const ty_pl = ctx.air.instructions.items(.data)[bi].ty_pl;
+        const ui = ctx.air.extraData(Air.UnionInit, ty_pl.payload).data;
+        const tag_val = try ctx.pt.enumValueFieldIndex(tag_ty, ui.field_index);
+        return .{ .direct = .{
+            .tag_ip = tag_val.toIntern(),
+            .field_idx = ui.field_index,
+            .payload = resolveSubst(ctx, ui.init),
+        } };
+    }
+
+    // Form B: `load(U, ptr)` initialized in same basic block via `set_union_tag(ptr, tag)`.
+    if (tag == .load) {
+        const ptr_ref = resolveSubst(ctx, ctx.air.instructions.items(.data)[bi].ty_op.operand);
+        if (ptr_ref.toIndexAllowNone() != null) {
+            if (try findUnionInitInPrefix(ctx, prefix, val_idx, union_ty, tag_ty, ptr_ref)) |pinit| {
+                return .{ .from_ptr = pinit };
+            }
+        }
+    }
+
+    return .unclassifiable;
+}
+
+const UnionBrAnalysis = struct {
+    unclassifiable: bool = false,
+    needs_alloc_load: bool = false,
+    br_count: u32 = 0,
+    /// Reachable switch case indices (deduplicated, order of discovery).
+    reachable_cases: [max_union_cases]u32 = undefined,
+    reachable_count: usize = 0,
+    /// Mapping from static `tag_ip` -> index into `reachable_cases`.
+    tag_map: [max_union_cases * 2]UnionTagTarget = undefined,
+    tag_count: usize = 0,
+
+    fn recordTag(self: *UnionBrAnalysis, tag_ip: InternPool.Index, case_idx: u32) bool {
+        var case_slot: ?u32 = null;
+        for (self.reachable_cases[0..self.reachable_count], 0..) |c, i| {
+            if (c == case_idx) {
+                case_slot = @intCast(i);
+                break;
+            }
+        }
+        if (case_slot == null) {
+            if (self.reachable_count >= max_union_cases) return false;
+            case_slot = @intCast(self.reachable_count);
+            self.reachable_cases[self.reachable_count] = case_idx;
+            self.reachable_count += 1;
+        }
+        for (self.tag_map[0..self.tag_count]) |tm| {
+            if (tm.tag_ip == tag_ip) return true;
+        }
+        if (self.tag_count >= self.tag_map.len) return false;
+        self.tag_map[self.tag_count] = .{ .tag_ip = tag_ip, .case_slot = case_slot.? };
+        self.tag_count += 1;
+        return true;
+    }
+};
+
+fn analyzeUnionBrsInBody(
+    ctx: *Ctx,
+    body: []const Air.Inst.Index,
+    target_blk: Air.Inst.Index,
+    union_ty: Type,
+    tag_ty: Type,
+    union_alloc: ?Air.Inst.Index,
+    sw: Air.UnwrappedSwitch,
+    out: *UnionBrAnalysis,
+) Allocator.Error!void {
+    const zcu = ctx.pt.zcu;
+    const tags = ctx.air.instructions.items(.tag);
+    const datas = ctx.air.instructions.items(.data);
+    for (body, 0..) |inst, bi| {
+        const raw = @backingInt(inst);
+        switch (tags[raw]) {
+            .br => {
+                const br = datas[raw].br;
+                if (br.block_inst == target_blk) {
+                    out.br_count += 1;
+                    const cls = try classifyUnionBrOperand(ctx, br.operand, body[0..bi], union_ty, tag_ty, union_alloc);
+                    switch (cls) {
+                        .direct => |d| {
+                            const cidx = findSwitchCaseForTag(zcu, sw, d.tag_ip) orelse {
+                                out.unclassifiable = true;
+                                return;
+                            };
+                            if (!out.recordTag(d.tag_ip, cidx)) {
+                                out.unclassifiable = true;
+                                return;
+                            }
+                        },
+                        .from_ptr => |p| {
+                            if (p.kind == .load_field) out.needs_alloc_load = true;
+                            const cidx = findSwitchCaseForTag(zcu, sw, p.tag_ip) orelse {
+                                out.unclassifiable = true;
+                                return;
+                            };
+                            if (!out.recordTag(p.tag_ip, cidx)) {
+                                out.unclassifiable = true;
+                                return;
+                            }
+                        },
+                        .unclassifiable => {
+                            out.unclassifiable = true;
+                            return;
+                        },
+                    }
+                }
+            },
+            .block, .loop => try analyzeUnionBrsInBody(ctx, ctx.air.unwrapBlock(inst).body, target_blk, union_ty, tag_ty, union_alloc, sw, out),
+            .dbg_inline_block => try analyzeUnionBrsInBody(ctx, ctx.air.unwrapDbgBlock(inst).body, target_blk, union_ty, tag_ty, union_alloc, sw, out),
+            .@"try", .try_cold => try analyzeUnionBrsInBody(ctx, ctx.air.unwrapTry(inst).else_body, target_blk, union_ty, tag_ty, union_alloc, sw, out),
+            .try_ptr, .try_ptr_cold => try analyzeUnionBrsInBody(ctx, ctx.air.unwrapTryPtr(inst).else_body, target_blk, union_ty, tag_ty, union_alloc, sw, out),
+            .cond_br => {
+                const cb = ctx.air.unwrapCondBr(inst);
+                try analyzeUnionBrsInBody(ctx, cb.then_body, target_blk, union_ty, tag_ty, union_alloc, sw, out);
+                if (out.unclassifiable) return;
+                try analyzeUnionBrsInBody(ctx, cb.else_body, target_blk, union_ty, tag_ty, union_alloc, sw, out);
+            },
+            .switch_br, .loop_switch_br => {
+                const inner_sw = ctx.air.unwrapSwitch(inst);
+                var it = inner_sw.iterateCases();
+                while (it.next()) |case| {
+                    try analyzeUnionBrsInBody(ctx, case.body, target_blk, union_ty, tag_ty, union_alloc, sw, out);
+                    if (out.unclassifiable) return;
+                }
+                const eb = it.elseBody();
+                if (eb.len > 0) try analyzeUnionBrsInBody(ctx, eb, target_blk, union_ty, tag_ty, union_alloc, sw, out);
+            },
+            else => {},
+        }
+        if (out.unclassifiable) return;
+    }
+}
+
+fn countInstRefsInBody(zcu: *const Zcu, air: *Air, body: []const Air.Inst.Index, target: Air.Inst.Index) u32 {
+    const RC = struct { target: Air.Inst.Index, count: u32 = 0 };
+    var rc: RC = .{ .target = target };
+    const tags = air.instructions.items(.tag);
+    for (body) |inst| {
+        air_walk.forEachOperandAir(zcu, air, inst, &rc, struct {
+            fn cb(c: *RC, ref_ptr: *Air.Inst.Ref) void {
+                if (ref_ptr.toIndexAllowNone()) |idx| {
+                    if (idx == c.target) c.count += 1;
+                }
+            }
+        }.cb);
+        switch (tags[@backingInt(inst)]) {
+            .block, .loop => rc.count += countInstRefsInBody(zcu, air, air.unwrapBlock(inst).body, target),
+            .dbg_inline_block => rc.count += countInstRefsInBody(zcu, air, air.unwrapDbgBlock(inst).body, target),
+            .@"try", .try_cold => rc.count += countInstRefsInBody(zcu, air, air.unwrapTry(inst).else_body, target),
+            .try_ptr, .try_ptr_cold => rc.count += countInstRefsInBody(zcu, air, air.unwrapTryPtr(inst).else_body, target),
+            .cond_br => {
+                const cb = air.unwrapCondBr(inst);
+                rc.count += countInstRefsInBody(zcu, air, cb.then_body, target);
+                rc.count += countInstRefsInBody(zcu, air, cb.else_body, target);
+            },
+            .switch_br, .loop_switch_br => {
+                const sw = air.unwrapSwitch(inst);
+                var it = sw.iterateCases();
+                while (it.next()) |case| rc.count += countInstRefsInBody(zcu, air, case.body, target);
+                const eb = it.elseBody();
+                if (eb.len > 0) rc.count += countInstRefsInBody(zcu, air, eb, target);
+            },
+            else => {},
+        }
+    }
+    return rc.count;
+}
+
+fn bodyDefinesInst(air: *const Air, body: []const Air.Inst.Index, target: Air.Inst.Index) bool {
+    const tags = air.instructions.items(.tag);
+    for (body) |inst| {
+        if (inst == target) return true;
+        switch (tags[@backingInt(inst)]) {
+            .block, .loop => if (bodyDefinesInst(air, air.unwrapBlock(inst).body, target)) return true,
+            .dbg_inline_block => if (bodyDefinesInst(air, air.unwrapDbgBlock(inst).body, target)) return true,
+            .@"try", .try_cold => if (bodyDefinesInst(air, air.unwrapTry(inst).else_body, target)) return true,
+            .try_ptr, .try_ptr_cold => if (bodyDefinesInst(air, air.unwrapTryPtr(inst).else_body, target)) return true,
+            .cond_br => {
+                const cb = air.unwrapCondBr(inst);
+                if (bodyDefinesInst(air, cb.then_body, target) or bodyDefinesInst(air, cb.else_body, target)) return true;
+            },
+            .switch_br, .loop_switch_br => {
+                const sw = air.unwrapSwitch(inst);
+                var it = sw.iterateCases();
+                while (it.next()) |case| if (bodyDefinesInst(air, case.body, target)) return true;
+                const eb = it.elseBody();
+                if (eb.len > 0 and bodyDefinesInst(air, eb, target)) return true;
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
+fn isAllocNonEscapedInBody(zcu: *const Zcu, air: *Air, body: []const Air.Inst.Index, alloc_idx: Air.Inst.Index) bool {
+    const tags = air.instructions.items(.tag);
+    const datas = air.instructions.items(.data);
+    for (body) |inst| {
+        const bi = @backingInt(inst);
+        const tag = tags[bi];
+        switch (tag) {
+            .load => {},
+            .store, .store_safe => {
+                if (datas[bi].bin_op.rhs.toIndexAllowNone() == alloc_idx) return false;
+            },
+            .dbg_var_ptr => {},
+            .block, .loop => if (!isAllocNonEscapedInBody(zcu, air, air.unwrapBlock(inst).body, alloc_idx)) return false,
+            .dbg_inline_block => if (!isAllocNonEscapedInBody(zcu, air, air.unwrapDbgBlock(inst).body, alloc_idx)) return false,
+            .@"try", .try_cold => {
+                const tr = air.unwrapTry(inst);
+                if (tr.error_union.toIndexAllowNone() == alloc_idx) return false;
+                if (!isAllocNonEscapedInBody(zcu, air, tr.else_body, alloc_idx)) return false;
+            },
+            .try_ptr, .try_ptr_cold => {
+                const tr = air.unwrapTryPtr(inst);
+                if (tr.error_union_ptr.toIndexAllowNone() == alloc_idx) return false;
+                if (!isAllocNonEscapedInBody(zcu, air, tr.else_body, alloc_idx)) return false;
+            },
+            .cond_br => {
+                const cb = air.unwrapCondBr(inst);
+                if (cb.condition.toIndexAllowNone() == alloc_idx) return false;
+                if (!isAllocNonEscapedInBody(zcu, air, cb.then_body, alloc_idx)) return false;
+                if (!isAllocNonEscapedInBody(zcu, air, cb.else_body, alloc_idx)) return false;
+            },
+            .switch_br, .loop_switch_br => {
+                const sw = air.unwrapSwitch(inst);
+                if (sw.operand.toIndexAllowNone() == alloc_idx) return false;
+                var it = sw.iterateCases();
+                while (it.next()) |case| {
+                    if (!isAllocNonEscapedInBody(zcu, air, case.body, alloc_idx)) return false;
+                }
+                const eb = it.elseBody();
+                if (eb.len > 0 and !isAllocNonEscapedInBody(zcu, air, eb, alloc_idx)) return false;
+            },
+            else => {
+                const FC = struct { target: Air.Inst.Index, found: bool = false };
+                var fc: FC = .{ .target = alloc_idx };
+                air_walk.forEachOperandAir(zcu, air, inst, &fc, struct {
+                    fn cb(c: *FC, ref_ptr: *Air.Inst.Ref) void {
+                        if (ref_ptr.toIndexAllowNone() == c.target) c.found = true;
+                    }
+                }.cb);
+                if (fc.found) return false;
+            },
+        }
+    }
+    return true;
+}
+
+fn canHoistMidBeforeBlock(
+    ctx: *Ctx,
+    mid: []const Air.Inst.Index,
+    u_blk: Air.Inst.Index,
+    u_val: Air.Inst.Index,
+    union_alloc: ?Air.Inst.Index,
+) bool {
+    const zcu = ctx.pt.zcu;
+    const tags = ctx.air.instructions.items(.tag);
+    const datas = ctx.air.instructions.items(.data);
+    const u_blk_body = ctx.air.unwrapBlock(u_blk).body;
+
+    for (mid) |inst| {
+        const bi = @backingInt(inst);
+        const tag = tags[bi];
+        switch (tag) {
+            .dbg_stmt, .dbg_empty_stmt => continue,
+            .bit_cast,
+            .int_cast,
+            .trunc,
+            .add_wrap,
+            .sub_wrap,
+            .mul_wrap,
+            .bit_and,
+            .bit_or,
+            .xor,
+            .shl,
+            .shr,
+            .not,
+            .cmp_eq,
+            .cmp_neq,
+            .cmp_lt,
+            .cmp_lte,
+            .cmp_gt,
+            .cmp_gte,
+            .agg_field_val,
+            .slice_ptr,
+            .slice_len,
+            => {},
+            .load => {
+                const ptr_idx = resolveSubst(ctx, datas[bi].ty_op.operand).toIndexAllowNone() orelse return false;
+                if (tags[@backingInt(ptr_idx)] != .alloc) return false;
+                if (union_alloc != null and ptr_idx == union_alloc.?) return false;
+                if (countInstRefsInBody(zcu, ctx.air, u_blk_body, ptr_idx) > 0) return false;
+                if (!isAllocNonEscapedInBody(zcu, ctx.air, ctx.air.getMainBody(), ptr_idx)) return false;
+            },
+            .store => {
+                const ptr_idx = resolveSubst(ctx, datas[bi].bin_op.lhs).toIndexAllowNone() orelse return false;
+                if (tags[@backingInt(ptr_idx)] != .alloc) return false;
+                if (union_alloc != null and ptr_idx == union_alloc.?) return false;
+                if (countInstRefsInBody(zcu, ctx.air, u_blk_body, ptr_idx) > 0) return false;
+                if (!isAllocNonEscapedInBody(zcu, ctx.air, ctx.air.getMainBody(), ptr_idx)) return false;
+            },
+            else => return false,
+        }
+
+        // Ensure no operand of `inst` depends on `u_val`, `union_alloc`, or anything defined inside `u_blk`.
+        const DC = struct {
+            ctx: *const Ctx,
+            u_blk_body: []const Air.Inst.Index,
+            u_val: Air.Inst.Index,
+            union_alloc: ?Air.Inst.Index,
+            bad: bool = false,
+        };
+        var dc: DC = .{
+            .ctx = ctx,
+            .u_blk_body = u_blk_body,
+            .u_val = u_val,
+            .union_alloc = union_alloc,
+        };
+        air_walk.forEachOperandAir(zcu, ctx.air, inst, &dc, struct {
+            fn cb(c: *DC, ref_ptr: *Air.Inst.Ref) void {
+                const idx = resolveSubst(c.ctx, ref_ptr.*).toIndexAllowNone() orelse return;
+                if (idx == c.u_val or (c.union_alloc != null and idx == c.union_alloc.?)) {
+                    c.bad = true;
+                    return;
+                }
+                if (bodyDefinesInst(c.ctx.air, c.u_blk_body, idx)) {
+                    c.bad = true;
+                }
+            }
+        }.cb);
+        if (dc.bad) return false;
+    }
+    return true;
+}
+
+fn canSafelyDropDeadBranchesMulti(
+    air: *const Air,
+    gpa: Allocator,
+    taken_bodies: []const []const Air.Inst.Index,
+    dead_bodies: []const []const Air.Inst.Index,
+) Allocator.Error!bool {
+    var taken_targets: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+    defer taken_targets.deinit(gpa);
+    for (taken_bodies) |tb| {
+        try collectBranchTargets(air, gpa, tb, &taken_targets);
+    }
+    var local_scopes: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+    defer local_scopes.deinit(gpa);
+    for (dead_bodies) |db| {
+        if (try deadBranchHasUncoveredOuterTarget(air, gpa, db, &local_scopes, taken_targets.items)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn tryRewriteTaggedUnionAt(
+    ctx: *Ctx,
+    body_copy: []const Air.Inst.Index,
+    pos: usize,
+    out_body: *std.ArrayListUnmanaged(Air.Inst.Index),
+) Allocator.Error!?usize {
+    const zcu = ctx.pt.zcu;
+    const ip = &zcu.intern_pool;
+    const tags = ctx.air.instructions.items(.tag);
+    const datas = ctx.air.instructions.items(.data);
+
+    const first_inst = body_copy[pos];
+    const first_raw = @backingInt(first_inst);
+    if (first_raw >= ctx.orig_inst_count) return null;
+
+    var u_blk: Air.Inst.Index = undefined;
+    var u_val: Air.Inst.Index = undefined;
+    var union_alloc: ?Air.Inst.Index = null;
+    var union_ty: Type = undefined;
+    var tag_ty: Type = undefined;
+    var after_u_pos: usize = undefined;
+
+    if (tags[first_raw] == .block) {
+        const blk_ty = ctx.air.typeOfIndex(first_inst, ip);
+        tag_ty = isThreadableTaggedUnion(zcu, blk_ty) orelse return null;
+        union_ty = blk_ty;
+        u_blk = first_inst;
+        u_val = first_inst;
+        after_u_pos = pos + 1;
+    } else if (tags[first_raw] == .alloc) {
+        const ptr_ty = datas[first_raw].ty;
+        if (ptr_ty.zigTypeTag(zcu) != .pointer or
+            ptr_ty.ptrSize(zcu) != .one or
+            ptr_ty.isVolatilePtr(zcu) or
+            ptr_ty.ptrAddressSpace(zcu) != .generic) return null;
+        const child_ty = ptr_ty.childType(zcu);
+        tag_ty = isThreadableTaggedUnion(zcu, child_ty) orelse return null;
+        union_ty = child_ty;
+        union_alloc = first_inst;
+
+        const blk_pos = skipDbg(tags, body_copy, pos + 1) orelse return null;
+        const blk_i = body_copy[blk_pos];
+        if (@backingInt(blk_i) >= ctx.orig_inst_count or tags[@backingInt(blk_i)] != .block) return null;
+        if (ctx.air.typeOfIndex(blk_i, ip).toIntern() != .void_type) return null;
+        u_blk = blk_i;
+
+        // Skip dbg stmts and any dead `load(U, union_alloc)` right after `u_blk`.
+        var scan_pos = blk_pos + 1;
+        var dead_loads: u32 = 0;
+        while (scan_pos < body_copy.len) : (scan_pos += 1) {
+            const si = body_copy[scan_pos];
+            const sraw = @backingInt(si);
+            const stag = tags[sraw];
+            if (isDbgOnly(stag)) continue;
+            if (stag == .load and sraw < ctx.orig_inst_count and ctx.use_counts[sraw] == 0 and
+                resolveSubst(ctx, datas[sraw].ty_op.operand).toIndexAllowNone() == first_inst)
+            {
+                dead_loads += 1;
+                continue;
+            }
+            break;
+        }
+        if (scan_pos >= body_copy.len) return null;
+        const load_i = body_copy[scan_pos];
+        const lraw = @backingInt(load_i);
+        if (lraw >= ctx.orig_inst_count or tags[lraw] != .load) return null;
+        if (datas[lraw].ty_op.ty.toIntern() != union_ty.toIntern()) return null;
+        if (resolveSubst(ctx, datas[lraw].ty_op.operand).toIndexAllowNone() != first_inst) return null;
+
+        // Ensure `union_alloc` is ONLY used inside `u_blk`, the skipped dead loads, and `load_i`.
+        const uses_in_blk = countInstRefsInBody(zcu, ctx.air, ctx.air.unwrapBlock(u_blk).body, first_inst);
+        if (ctx.use_counts[first_raw] != uses_in_blk + dead_loads + 1) return null;
+
+        u_val = load_i;
+        after_u_pos = scan_pos + 1;
+    } else {
+        return null;
+    }
+
+    // Find `get_union_tag(tag_ty, u_val)` within a small window after `after_u_pos`.
+    var tag_pos: ?usize = null;
+    {
+        const limit = @min(body_copy.len, after_u_pos + 16);
+        var p = after_u_pos;
+        while (p < limit) : (p += 1) {
+            const ci = body_copy[p];
+            const craw = @backingInt(ci);
+            if (craw < ctx.orig_inst_count and tags[craw] == .get_union_tag and ctx.use_counts[craw] == 1) {
+                if (resolveSubst(ctx, datas[craw].ty_op.operand).toIndexAllowNone() == u_val) {
+                    tag_pos = p;
+                    break;
+                }
+            }
+        }
+    }
+    const tpos = tag_pos orelse return null;
+    const tag_inst = body_copy[tpos];
+
+    // Verify any intervening instructions between `after_u_pos` and `tpos` can be hoisted before `u_blk`.
+    const mid = body_copy[after_u_pos..tpos];
+    if (mid.len > 0 and !canHoistMidBeforeBlock(ctx, mid, u_blk, u_val, union_alloc)) {
+        return null;
+    }
+
+    // Find `switch_br(tag_inst, ...)` either directly at tail of `body_copy` or wrapped in `block(ResTy, { switch_br })`.
+    const sw_pos = skipDbg(tags, body_copy, tpos + 1) orelse return null;
+    const sw_holder = body_copy[sw_pos];
+    const sw_holder_raw = @backingInt(sw_holder);
+    var sw_blk: ?Air.Inst.Index = null;
+    var sw_inst: Air.Inst.Index = undefined;
+    if (tags[sw_holder_raw] == .switch_br and sw_pos == body_copy.len - 1) {
+        sw_inst = sw_holder;
+    } else if (tags[sw_holder_raw] == .block) {
+        const sb_body = ctx.air.unwrapBlock(sw_holder).body;
+        const inner_sw_pos = skipDbg(tags, sb_body, 0) orelse return null;
+        if (inner_sw_pos != sb_body.len - 1) return null;
+        const candidate_sw = sb_body[inner_sw_pos];
+        if (tags[@backingInt(candidate_sw)] != .switch_br) return null;
+        sw_blk = sw_holder;
+        sw_inst = candidate_sw;
+    } else {
+        return null;
+    }
+
+    const sw = ctx.air.unwrapSwitch(sw_inst);
+    if (resolveSubst(ctx, sw.operand).toIndexAllowNone() != tag_inst) return null;
+
+    const layout = union_ty.unionGetLayout(zcu);
+    const allow_bit_cast = (layout.payloadOffset() == 0);
+
+    // Inspect every switch case to identify single-tag cases and count payload extracts of `u_val`.
+    const total_slots = sw.cases_len + 1; // +1 for else_body
+    const CaseMeta = struct {
+        body: []const Air.Inst.Index,
+        field_idx: ?u32 = null,
+        payload_ty: InternPool.Index = .void_type,
+        extract_count: u32 = 0,
+    };
+    const case_metas = try ctx.gpa.alloc(CaseMeta, total_slots);
+    defer ctx.gpa.free(case_metas);
+    for (case_metas) |*cm| cm.* = .{ .body = &.{} };
+
+    var total_extracts: u32 = 0;
+    {
+        var it = sw.iterateCases();
+        while (it.next()) |case| {
+            var cm: CaseMeta = .{ .body = case.body };
+            if (case.items.len == 1 and case.ranges.len == 0) {
+                if (case.items[0].toInterned()) |item_ip| {
+                    if (tag_ty.enumTagFieldIndex(Value.fromInterned(item_ip), zcu)) |fi| {
+                        const fty = union_ty.fieldType(fi, zcu);
+                        const fty_ip = fty.toIntern();
+                        const ex = countUnionPayloadExtracts(ctx, case.body, u_val, fi, fty_ip, allow_bit_cast);
+                        cm.field_idx = fi;
+                        cm.extract_count = ex;
+                        if (ex > 0 and fty.hasRuntimeBits(zcu)) {
+                            cm.payload_ty = fty_ip;
+                        }
+                        total_extracts += ex;
+                    }
+                }
+            }
+            case_metas[case.idx] = cm;
+        }
+        case_metas[sw.cases_len] = .{ .body = it.elseBody() };
+    }
+
+    // Verify `u_val` is ONLY used by `get_union_tag` + valid single-tag payload extracts.
+    if (ctx.use_counts[@backingInt(u_val)] != 1 + total_extracts) return null;
+
+    // Classify every `br(u_blk, ...)` inside `u_blk`.
+    const orig_u_blk_body = ctx.air.unwrapBlock(u_blk).body;
+    var analysis: UnionBrAnalysis = .{};
+    try analyzeUnionBrsInBody(ctx, orig_u_blk_body, u_blk, union_ty, tag_ty, union_alloc, sw, &analysis);
+    if (analysis.unclassifiable or analysis.br_count == 0 or analysis.reachable_count == 0) return null;
+
+    // Check if any switch case is unreachable and verify `canSafelyDropDeadBranchesMulti`.
+    var taken_bodies: std.ArrayListUnmanaged([]const Air.Inst.Index) = .empty;
+    defer taken_bodies.deinit(ctx.gpa);
+    var dead_bodies: std.ArrayListUnmanaged([]const Air.Inst.Index) = .empty;
+    defer dead_bodies.deinit(ctx.gpa);
+
+    for (0..total_slots) |slot| {
+        if (case_metas[slot].body.len == 0) continue;
+        var is_reachable = false;
+        for (analysis.reachable_cases[0..analysis.reachable_count]) |rc| {
+            if (rc == slot) {
+                is_reachable = true;
+                break;
+            }
+        }
+        if (is_reachable) {
+            try taken_bodies.append(ctx.gpa, case_metas[slot].body);
+        } else {
+            try dead_bodies.append(ctx.gpa, case_metas[slot].body);
+        }
+    }
+    if (dead_bodies.items.len > 0) {
+        if (ctx.br_rewrites.items.len > 0 or ctx.union_br_rewrites.items.len > 0) return null;
+        if (!(try canSafelyDropDeadBranchesMulti(ctx.air, ctx.gpa, taken_bodies.items, dead_bodies.items))) {
+            return null;
+        }
+    }
+
+    // Snapshot all bodies before mutating `air.extra`.
+    const u_blk_copy = try ctx.gpa.dupe(Air.Inst.Index, orig_u_blk_body);
+    defer ctx.gpa.free(u_blk_copy);
+
+    const k = analysis.reachable_count;
+    const saved_case_bodies = try ctx.gpa.alloc([]Air.Inst.Index, k);
+    var saved_k: usize = 0;
+    defer {
+        for (saved_case_bodies[0..saved_k]) |sb| ctx.gpa.free(sb);
+        ctx.gpa.free(saved_case_bodies);
+    }
+    for (0..k) |r| {
+        const cidx = analysis.reachable_cases[r];
+        saved_case_bodies[r] = try ctx.gpa.dupe(Air.Inst.Index, case_metas[cidx].body);
+        saved_k += 1;
+    }
+
+    // Emit hoisted `mid` instructions (with substitutions applied) BEFORE the rewritten union block.
+    for (mid) |mi| {
+        applySubstToInst(ctx, mi);
+        try out_body.append(ctx.gpa, mi);
+    }
+
+    // For Pattern 3B, keep `union_alloc` only if at least one `br` needed a fallback `load`.
+    const drop_union_alloc = (union_alloc != null and !analysis.needs_alloc_load);
+    if (union_alloc) |ua| {
+        if (!drop_union_alloc) {
+            try out_body.append(ctx.gpa, ua);
+        }
+    }
+    for (body_copy[tpos + 1 .. sw_pos]) |dbg_inst| {
+        try out_body.append(ctx.gpa, dbg_inst);
+    }
+
+    // Create k block placeholders: blk_0 (innermost) .. blk_{k-1} (outermost).
+    var targets: [max_union_cases]UnionCaseTarget = undefined;
+    for (0..k) |r| {
+        const cidx = analysis.reachable_cases[r];
+        const pty = case_metas[cidx].payload_ty;
+        const blk_r = try appendBlockPlaceholder(ctx, Type.fromInterned(pty));
+        targets[r] = .{
+            .case_idx = cidx,
+            .target_blk = blk_r,
+            .payload_ty = pty,
+            .field_idx = case_metas[cidx].field_idx,
+        };
+    }
+
+    // Rewrite `u_blk_copy` with active union br rewrite -> `blk_0`'s body.
+    try ctx.union_br_rewrites.append(ctx.gpa, .{
+        .orig_blk = u_blk,
+        .union_ty = union_ty,
+        .tag_ty = tag_ty,
+        .union_alloc = union_alloc,
+        .drop_union_alloc = drop_union_alloc,
+        .cases = targets[0..k],
+        .tag_map = analysis.tag_map[0..analysis.tag_count],
+    });
+    var new_inner: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+    defer new_inner.deinit(ctx.gpa);
+    {
+        defer _ = ctx.union_br_rewrites.pop();
+        try rewriteBody(ctx, u_blk_copy, &new_inner);
+    }
+    const inner_payload = try appendBlockExtra(ctx, new_inner.items);
+    ctx.air_instructions.items(.data)[@backingInt(targets[0].target_blk)].ty_pl.payload = inner_payload;
+    ctx.air.instructions = ctx.air_instructions.slice();
+
+    // Build nested blocks: blk_{r+1} = { blk_r, rewritten case r } for r = 0..k-2,
+    // and final tail = { blk_{k-1}, rewritten case k-1 }.
+    var tail_case_body: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+    defer tail_case_body.deinit(ctx.gpa);
+
+    for (0..k) |r| {
+        const t = targets[r];
+        var pushed_rules: usize = 0;
+        if (t.field_idx) |fi| {
+            const fty_ip = union_ty.fieldType(fi, zcu).toIntern();
+            const repl: Air.Inst.Ref = if (t.payload_ty == .void_type) .void_value else t.target_blk.toRef();
+            try ctx.unwrap_rules.append(ctx.gpa, .{
+                .blk = u_val,
+                .unwrap_tag = .agg_field_val,
+                .expected_ty = fty_ip,
+                .field_index = fi,
+                .replacement = repl,
+            });
+            pushed_rules += 1;
+            if (allow_bit_cast) {
+                try ctx.unwrap_rules.append(ctx.gpa, .{
+                    .blk = u_val,
+                    .unwrap_tag = .bit_cast,
+                    .expected_ty = fty_ip,
+                    .replacement = repl,
+                });
+                pushed_rules += 1;
+            }
+        }
+        var new_case: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+        defer new_case.deinit(ctx.gpa);
+        {
+            defer {
+                var p: usize = 0;
+                while (p < pushed_rules) : (p += 1) _ = ctx.unwrap_rules.pop();
+            }
+            try rewriteBody(ctx, saved_case_bodies[r], &new_case);
+        }
+
+        if (r + 1 < k) {
+            var next_blk_body: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+            defer next_blk_body.deinit(ctx.gpa);
+            try next_blk_body.ensureTotalCapacity(ctx.gpa, 1 + new_case.items.len);
+            next_blk_body.appendAssumeCapacity(t.target_blk);
+            next_blk_body.appendSliceAssumeCapacity(new_case.items);
+            const next_payload = try appendBlockExtra(ctx, next_blk_body.items);
+            ctx.air_instructions.items(.data)[@backingInt(targets[r + 1].target_blk)].ty_pl.payload = next_payload;
+            ctx.air.instructions = ctx.air_instructions.slice();
+        } else {
+            try tail_case_body.ensureTotalCapacity(ctx.gpa, 1 + new_case.items.len);
+            tail_case_body.appendAssumeCapacity(t.target_blk);
+            tail_case_body.appendSliceAssumeCapacity(new_case.items);
+        }
+    }
+
+    ctx.changed = true;
+    if (sw_blk) |sb| {
+        const sb_payload = try appendBlockExtra(ctx, tail_case_body.items);
+        ctx.air_instructions.items(.data)[@backingInt(sb)].ty_pl.payload = sb_payload;
+        ctx.air.instructions = ctx.air_instructions.slice();
+        try out_body.append(ctx.gpa, sb);
+        return sw_pos + 1;
+    } else {
+        try out_body.appendSlice(ctx.gpa, tail_case_body.items);
+        return body_copy.len;
+    }
+}
+
+fn findActiveUnionBrRewrite(ctx: *const Ctx, target: Air.Inst.Index) ?ActiveUnionBrRewrite {
+    var i = ctx.union_br_rewrites.items.len;
+    while (i > 0) {
+        i -= 1;
+        if (ctx.union_br_rewrites.items[i].orig_blk == target) return ctx.union_br_rewrites.items[i];
+    }
+    return null;
+}
+
+fn findRootAlloc(ctx: *const Ctx, ref_in: Air.Inst.Ref) ?Air.Inst.Index {
+    const tags = ctx.air.instructions.items(.tag);
+    const datas = ctx.air.instructions.items(.data);
+    var cur = resolveSubst(ctx, ref_in);
+    var steps: u32 = 0;
+    while (steps < 12) : (steps += 1) {
+        const idx = cur.toIndexAllowNone() orelse return null;
+        const bi = @backingInt(idx);
+        switch (tags[bi]) {
+            .alloc => return idx,
+            .struct_field_ptr_index_0,
+            .struct_field_ptr_index_1,
+            .struct_field_ptr_index_2,
+            .struct_field_ptr_index_3,
+            .optional_payload_ptr,
+            .optional_payload_ptr_set,
+            .unwrap_errunion_payload_ptr,
+            .errunion_payload_ptr_set,
+            .ptr_cast,
+            => cur = resolveSubst(ctx, datas[bi].ty_op.operand),
+            .struct_field_ptr => {
+                const sf = ctx.air.extraData(Air.StructField, datas[bi].ty_pl.payload).data;
+                cur = resolveSubst(ctx, sf.struct_operand);
+            },
+            else => return null,
+        }
+    }
+    return null;
+}
+
+fn stripDeadUnionInitFromOutBody(
+    ctx: *const Ctx,
+    out_body: *std.ArrayListUnmanaged(Air.Inst.Index),
+    root_alloc: Air.Inst.Index,
+    known_dead_externally: bool,
+) void {
+    const tags = ctx.air.instructions.items(.tag);
+    const datas = ctx.air.instructions.items(.data);
+    const root_ref = root_alloc.toRef();
+
+    if (!known_dead_externally) {
+        // Verify `root_alloc` is defined in `out_body` and all its uses in `ctx.use_counts`
+        // are dead local union-init instructions inside `out_body`.
+        const rbi = @backingInt(root_alloc);
+        if (rbi >= ctx.orig_inst_count) return;
+        var found_alloc = false;
+        var local_root_uses: u32 = 0;
+        for (out_body.items) |inst| {
+            if (inst == root_alloc) {
+                found_alloc = true;
+                continue;
+            }
+            if (!found_alloc) continue;
+            const bi = @backingInt(inst);
+            const tag = tags[bi];
+            switch (tag) {
+                .optional_payload_ptr_set,
+                .errunion_payload_ptr_set,
+                .struct_field_ptr_index_0,
+                .struct_field_ptr_index_1,
+                .struct_field_ptr_index_2,
+                .struct_field_ptr_index_3,
+                .ptr_cast,
+                => {
+                    if (resolveSubst(ctx, datas[bi].ty_op.operand) == root_ref) local_root_uses += 1;
+                },
+                .struct_field_ptr => {
+                    const sf = ctx.air.extraData(Air.StructField, datas[bi].ty_pl.payload).data;
+                    if (resolveSubst(ctx, sf.struct_operand) == root_ref) local_root_uses += 1;
+                },
+                .set_union_tag, .store, .store_safe => {
+                    if (resolveSubst(ctx, datas[bi].bin_op.lhs) == root_ref) local_root_uses += 1;
+                },
+                .load => {
+                    if (resolveSubst(ctx, datas[bi].ty_op.operand) == root_ref) {
+                        if (bi < ctx.orig_inst_count and ctx.use_counts[bi] <= 1) {
+                            local_root_uses += 1;
+                        } else return;
+                    }
+                },
+                else => {},
+            }
+        }
+        if (!found_alloc or local_root_uses != ctx.use_counts[rbi]) return;
+    }
+
+    var write_i: usize = 0;
+    for (out_body.items) |inst| {
+        const bi = @backingInt(inst);
+        const tag = tags[bi];
+        const is_dead = blk: {
+            if (inst == root_alloc) break :blk true;
+            switch (tag) {
+                .optional_payload_ptr_set,
+                .errunion_payload_ptr_set,
+                .struct_field_ptr_index_0,
+                .struct_field_ptr_index_1,
+                .struct_field_ptr_index_2,
+                .struct_field_ptr_index_3,
+                .ptr_cast,
+                => break :blk isDerivedFromUnionPtr(ctx, datas[bi].ty_op.operand, root_ref),
+                .struct_field_ptr => {
+                    const sf = ctx.air.extraData(Air.StructField, datas[bi].ty_pl.payload).data;
+                    break :blk isDerivedFromUnionPtr(ctx, sf.struct_operand, root_ref);
+                },
+                .set_union_tag, .store, .store_safe => break :blk isDerivedFromUnionPtr(ctx, datas[bi].bin_op.lhs, root_ref),
+                .load => break :blk isDerivedFromUnionPtr(ctx, datas[bi].ty_op.operand, root_ref),
+                else => break :blk false,
+            }
+        };
+        if (!is_dead) {
+            out_body.items[write_i] = inst;
+            write_i += 1;
+        }
+    }
+    out_body.shrinkRetainingCapacity(write_i);
+}
+
+fn rewriteUnionBrInst(
+    ctx: *Ctx,
+    br_operand: Air.Inst.Ref,
+    urw: ActiveUnionBrRewrite,
+    out_body: *std.ArrayListUnmanaged(Air.Inst.Index),
+) Allocator.Error!void {
+    const zcu = ctx.pt.zcu;
+    const cls = try classifyUnionBrOperand(ctx, br_operand, out_body.items, urw.union_ty, urw.tag_ty, urw.union_alloc);
+
+    const tag_ip: InternPool.Index = switch (cls) {
+        .direct => |d| d.tag_ip,
+        .from_ptr => |p| p.tag_ip,
+        .unclassifiable => unreachable,
+    };
+
+    var target_case: UnionCaseTarget = undefined;
+    var found = false;
+    for (urw.tag_map) |tm| {
+        if (tm.tag_ip == tag_ip) {
+            target_case = urw.cases[tm.case_slot];
+            found = true;
+            break;
+        }
+    }
+    std.debug.assert(found);
+
+    const payload_ref: Air.Inst.Ref = blk: {
+        if (target_case.payload_ty == .void_type) {
+            // Even when payload is void/unused, strip dead local union init if safe.
+            if (cls == .from_ptr) {
+                if (urw.drop_union_alloc) {
+                    stripDeadUnionInitFromOutBody(ctx, out_body, urw.union_alloc.?, true);
+                } else if (findRootAlloc(ctx, cls.from_ptr.ptr_ref)) |ra| {
+                    stripDeadUnionInitFromOutBody(ctx, out_body, ra, false);
+                }
+            }
+            break :blk .void_value;
+        }
+        switch (cls) {
+            .direct => |d| break :blk d.payload,
+            .from_ptr => |p| switch (p.kind) {
+                .void_val => break :blk .void_value,
+                .direct_val => {
+                    if (urw.drop_union_alloc) {
+                        stripDeadUnionInitFromOutBody(ctx, out_body, urw.union_alloc.?, true);
+                    } else if (findRootAlloc(ctx, p.ptr_ref)) |ra| {
+                        stripDeadUnionInitFromOutBody(ctx, out_body, ra, false);
+                    }
+                    break :blk p.direct_val;
+                },
+                .struct_fields => {
+                    if (urw.drop_union_alloc) {
+                        stripDeadUnionInitFromOutBody(ctx, out_body, urw.union_alloc.?, true);
+                    } else if (findRootAlloc(ctx, p.ptr_ref)) |ra| {
+                        stripDeadUnionInitFromOutBody(ctx, out_body, ra, false);
+                    }
+                    const field_ty = Type.fromInterned(target_case.payload_ty);
+                    const fc = field_ty.structFieldCount(zcu);
+                    const payload: u32 = @intCast(ctx.air.extra.items.len);
+                    try ctx.air.extra.ensureUnusedCapacity(ctx.gpa, fc);
+                    for (0..fc) |fi| {
+                        ctx.air.extra.appendAssumeCapacity(@backingInt(p.sub_vals[fi]));
+                    }
+                    const agg: Air.Inst.Index = @fromBackingInt(@as(u32, @intCast(ctx.air_instructions.len)));
+                    try ctx.air_instructions.append(ctx.gpa, .{
+                        .tag = .aggregate_init,
+                        .data = .{ .ty_pl = .{ .ty = field_ty, .payload = payload } },
+                    });
+                    ctx.air.instructions = ctx.air_instructions.slice();
+                    try out_body.append(ctx.gpa, agg);
+                    break :blk agg.toRef();
+                },
+                .load_field => {
+                    const field_ty = Type.fromInterned(target_case.payload_ty);
+                    const fp: Air.Inst.Index = if (p.field_ptr_inst) |existing_fp| existing_fp else fp_blk: {
+                        const field_ptr_ty = try ctx.pt.ptrType(.{
+                            .child = target_case.payload_ty,
+                            .flags = .{ .size = .one },
+                        });
+                        const fp_inst: Air.Inst.Index = switch (p.field_idx) {
+                            0 => try appendTyOpInst(ctx, .struct_field_ptr_index_0, field_ptr_ty.toIntern(), p.ptr_ref),
+                            1 => try appendTyOpInst(ctx, .struct_field_ptr_index_1, field_ptr_ty.toIntern(), p.ptr_ref),
+                            2 => try appendTyOpInst(ctx, .struct_field_ptr_index_2, field_ptr_ty.toIntern(), p.ptr_ref),
+                            3 => try appendTyOpInst(ctx, .struct_field_ptr_index_3, field_ptr_ty.toIntern(), p.ptr_ref),
+                            else => other_fp: {
+                                const pl: u32 = @intCast(ctx.air.extra.items.len);
+                                try ctx.air.extra.appendSlice(ctx.gpa, &.{ @backingInt(p.ptr_ref), p.field_idx });
+                                const idx: Air.Inst.Index = @fromBackingInt(@as(u32, @intCast(ctx.air_instructions.len)));
+                                try ctx.air_instructions.append(ctx.gpa, .{
+                                    .tag = .struct_field_ptr,
+                                    .data = .{ .ty_pl = .{ .ty = field_ptr_ty, .payload = pl } },
+                                });
+                                ctx.air.instructions = ctx.air_instructions.slice();
+                                break :other_fp idx;
+                            },
+                        };
+                        try out_body.append(ctx.gpa, fp_inst);
+                        break :fp_blk fp_inst;
+                    };
+                    const load_inst = try appendTyOpInst(ctx, .load, field_ty.toIntern(), fp.toRef());
+                    try out_body.append(ctx.gpa, load_inst);
+                    break :blk load_inst.toRef();
+                },
+            },
+            .unclassifiable => unreachable,
+        }
+    };
+
+    const new_br = try appendBrInst(ctx, target_case.target_blk, payload_ref);
+    try out_body.append(ctx.gpa, new_br);
 }

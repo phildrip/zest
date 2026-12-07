@@ -3244,3 +3244,170 @@ test "cross-call pinning, tagged-union load splitting (alias-safe), and ?Union u
     try testing.expectEqual(@as(u64, 14), runMaybeOverwriteNull(4));
     try testing.expectEqual(@as(u64, 777), runMaybeOverwriteNull(5));
 }
+
+// ============================================================================
+// 26. Tagged-Union Block Threading, Small-Array SROA, and Small-Struct Block Scalarization
+// ============================================================================
+
+const MixedTag = enum(u8) { empty, small_int, pair, big_val };
+
+const MixedUnion = union(MixedTag) {
+    empty: void,
+    small_int: u16,
+    pair: struct { a: u32, flag: bool },
+    big_val: u64,
+};
+
+fn buildMixedUnion(sel: u32, x: u64) MixedUnion {
+    return switch (sel & 3) {
+        0 => .empty,
+        1 => .{ .small_int = @truncate(x +% 7) },
+        2 => .{ .pair = .{ .a = @truncate(x *% 3), .flag = (x & 1) != 0 } },
+        else => .{ .big_val = x *% 11 +% 5 },
+    };
+}
+
+noinline fn testMixedUnionSwitch(sel: u32, x: u64) u64 {
+    var acc: u64 = 0;
+    const u = buildMixedUnion(sel, x);
+    // Intervening independent local update between union production and switch
+    acc +%= @as(u64, sel) *% 2;
+    const delta: u64 = switch (u) {
+        .empty => 42,
+        .small_int => |v| @as(u64, v) +% 100,
+        .pair => |p| @as(u64, p.a) *% 5 +% @intFromBool(p.flag),
+        .big_val => |b| b ^ 0xFF,
+    };
+    return acc +% delta;
+}
+
+noinline fn testUnionMultiTagAndElse(sel: u32, x: u64) u64 {
+    const u: MixedUnion = blk: {
+        if (sel == 0) break :blk .empty;
+        if (sel == 1) break :blk .{ .small_int = @truncate(x) };
+        if (sel == 2) break :blk .{ .pair = .{ .a = @truncate(x), .flag = true } };
+        break :blk .{ .big_val = x +% 9 };
+    };
+    return switch (u) {
+        .empty, .small_int => 111,
+        .big_val => |b| b *% 2,
+        else => 999,
+    };
+}
+
+noinline fn testUnionSingleReachableTag(x: u64) u64 {
+    const u: MixedUnion = blk: {
+        if (x > 10) {
+            break :blk .{ .big_val = x +% 1 };
+        }
+        break :blk .{ .big_val = x *% 2 };
+    };
+    return switch (u) {
+        .empty => 0,
+        .small_int => |v| v,
+        .pair => |p| p.a,
+        .big_val => |b| b +% 3,
+    };
+}
+
+const FakeSlice = struct {
+    ptrs: [2]*[4]u8,
+    len: usize,
+    cap: usize,
+};
+
+noinline fn testSmallArraySroaStruct(buf0: *[4]u8, buf1: *[4]u8, n: usize) u64 {
+    var s: FakeSlice = .{
+        .ptrs = undefined,
+        .len = n,
+        .cap = n * 2,
+    };
+    s.ptrs[0] = buf0;
+    s.ptrs[1] = buf1;
+    var acc: u64 = 0;
+    for (0..s.len) |i| {
+        acc +%= @as(u64, s.ptrs[0][i]) +% @as(u64, s.ptrs[1][i]) *% 3;
+    }
+    return acc +% s.cap;
+}
+
+noinline fn testSmallArraySroaConstAndDynamic(seed: u64, dyn_idx: usize) u64 {
+    // Constant-indexed `[4]u64` (eligible for small-array SROA)
+    var c_arr: [4]u64 = .{ seed, seed +% 1, seed +% 2, seed +% 3 };
+    c_arr[1] +%= 10;
+    c_arr[3] ^= 0x55;
+    const c_sum = c_arr[0] +% c_arr[1] +% c_arr[2] +% c_arr[3];
+
+    // Dynamically-indexed `[4]u64` (MUST NOT be mis-split!)
+    var d_arr: [4]u64 = .{ seed *% 2, seed *% 3, seed *% 5, seed *% 7 };
+    d_arr[dyn_idx & 3] +%= 100;
+    const d_val = d_arr[(dyn_idx +% 1) & 3] +% d_arr[dyn_idx & 3];
+
+    return c_sum ^ d_val;
+}
+
+const ThreeField24 = struct {
+    key_val: u64,
+    val: u64,
+    found: bool,
+};
+
+noinline fn testStructBlockScalarize(a: u64, b: u64, mode: u32) u64 {
+    // Nested 24-byte 3-field struct blocks where `key_val` is unused at outer level
+    // and `found` + `val` are used on all paths.
+    var bonus: u64 = 0;
+    const outer: ThreeField24 = outer_blk: {
+        const inner: ThreeField24 = inner_blk: {
+            if (mode == 0) {
+                break :inner_blk .{ .key_val = a, .val = b, .found = true };
+            }
+            if (mode == 1) {
+                break :inner_blk .{ .key_val = b, .val = a, .found = false };
+            }
+            break :inner_blk .{ .key_val = a +% b, .val = a *% 2, .found = true };
+        };
+        if (!inner.found) {
+            bonus +%= inner.key_val +% 5;
+        }
+        break :outer_blk inner;
+    };
+    return outer.val +% bonus +% (if (outer.found) @as(u64, 10) else @as(u64, 20));
+}
+
+test "tagged-union block threading, small-array SROA, and small-struct block scalarization" {
+    // 1. 4-way tagged union (void, u16, struct, u64) + intervening local update
+    try testing.expectEqual(@as(u64, 0 + 42), testMixedUnionSwitch(0, 10));
+    try testing.expectEqual(@as(u64, 2 + (17 + 100)), testMixedUnionSwitch(1, 10));
+    try testing.expectEqual(@as(u64, 4 + (33 * 5 + 1)), testMixedUnionSwitch(2, 11));
+    try testing.expectEqual(@as(u64, 6 + ((10 * 11 + 5) ^ 0xFF)), testMixedUnionSwitch(3, 10));
+
+    // 2. Multi-tag case & else case
+    try testing.expectEqual(@as(u64, 111), testUnionMultiTagAndElse(0, 5));
+    try testing.expectEqual(@as(u64, 111), testUnionMultiTagAndElse(1, 5));
+    try testing.expectEqual(@as(u64, 999), testUnionMultiTagAndElse(2, 5));
+    try testing.expectEqual(@as(u64, (5 + 9) * 2), testUnionMultiTagAndElse(3, 5));
+
+    // 3. Single reachable tag (k == 1)
+    try testing.expectEqual(@as(u64, 20 + 1 + 3), testUnionSingleReachableTag(20));
+    try testing.expectEqual(@as(u64, 4 * 2 + 3), testUnionSingleReachableTag(4));
+
+    // 4. Small-array SROA inside struct ([2][*]u8) + const/dynamic [4]u64
+    var b0 = [_]u8{ 1, 2, 3, 4 };
+    var b1 = [_]u8{ 10, 20, 30, 40 };
+    // sum(b0) = 10, sum(b1)*3 = 300, cap = 8 => 318
+    try testing.expectEqual(@as(u64, 318), testSmallArraySroaStruct(&b0, &b1, 4));
+
+    for (0..4) |di| {
+        const seed: u64 = 17;
+        const c_sum: u64 = seed +% (seed +% 1 +% 10) +% (seed +% 2) +% ((seed +% 3) ^ 0x55);
+        var exp_d = [4]u64{ seed *% 2, seed *% 3, seed *% 5, seed *% 7 };
+        exp_d[di] +%= 100;
+        const d_val = exp_d[(di + 1) & 3] +% exp_d[di];
+        try testing.expectEqual(c_sum ^ d_val, testSmallArraySroaConstAndDynamic(seed, di));
+    }
+
+    // 5. 24-byte 3-field block(SmallStruct) scalarization
+    try testing.expectEqual(@as(u64, 210), testStructBlockScalarize(100, 200, 0));
+    try testing.expectEqual(@as(u64, 100 + 205 + 20), testStructBlockScalarize(100, 200, 1));
+    try testing.expectEqual(@as(u64, 200 + 10), testStructBlockScalarize(100, 200, 2));
+}
