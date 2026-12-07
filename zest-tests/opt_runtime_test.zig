@@ -3748,3 +3748,237 @@ test "x86_64 LEA mul 3/5/9, 4-way associative reductions, and sunk >16B field lo
     try testing.expectEqual(@as(u64, 0xdeadbeef), mut_rec.key);
     try testing.expectEqual(@as(u32, 0xbad0cafe), mut_rec.tag);
 }
+
+// ============================================================================
+// Push 2 regression tests:
+// 1. Overlap-safe direct `load + store` fusion (12B, 16B, 24B, 32B, >32B)
+// 2. `mul` by `{3, 5, 9} * 2^k` (u32, i32, u64, i64 + ptr_elem_ptr strides)
+// 3. `.is_null` / `.is_non_null` & `.optional_payload` register fast paths
+// 4. `pinned_load_alias` + `tryFusePinnedRegRmw` (interval-sharing & clobber safety)
+// 5. Constant-size `.memcpy` inline fast path (0..=64 bytes)
+// ============================================================================
+
+const Copy12 = extern struct { a: u32, b: u32, c: u32 };
+const Copy16 = extern struct { a: u64, b: u64 };
+const Copy24 = extern struct { a: u64, b: u64, c: u64 };
+const Copy32 = extern struct { a: u64, b: u64, c: u64, d: u64 };
+const Copy48 = extern struct { a: u64, b: u64, c: u64, d: u64, e: u64, f: u64 };
+
+noinline fn copyOverlap12(b: []u32, dst_off: usize, src_off: usize) void {
+    b[dst_off..][0..3].* = b[src_off..][0..3].*;
+}
+noinline fn copyOverlap16(b: []u64, dst_off: usize, src_off: usize) void {
+    b[dst_off..][0..2].* = b[src_off..][0..2].*;
+}
+noinline fn copyOverlap24(b: []u64, dst_off: usize, src_off: usize) void {
+    b[dst_off..][0..3].* = b[src_off..][0..3].*;
+}
+noinline fn copyOverlap32(b: []u64, dst_off: usize, src_off: usize) void {
+    b[dst_off..][0..4].* = b[src_off..][0..4].*;
+}
+noinline fn copyAgg24Self(p: *[3]u64) void {
+    p.* = p.*;
+}
+noinline fn copyAgg48Local(src: *const Copy48) u64 {
+    var local: Copy48 = src.*;
+    local.a +%= local.f;
+    return local.a +% local.c +% local.e;
+}
+
+noinline fn mulScaleShiftU32(x: u32) [10]u32 {
+    return .{
+        x *% 6,  x *% 10, x *% 12, x *% 18, x *% 20,
+        x *% 24, x *% 36, x *% 40, x *% 48, x *% 72,
+    };
+}
+
+noinline fn mulScaleShiftI32(x: i32) [10]i32 {
+    return .{
+        x *% 6,  x *% 10, x *% 12, x *% 18, x *% 20,
+        x *% 24, x *% 36, x *% 40, x *% 48, x *% 72,
+    };
+}
+
+noinline fn mulScaleShiftU64(x: u64) [10]u64 {
+    return .{
+        x *% 6,  x *% 10, x *% 12, x *% 18, x *% 20,
+        x *% 24, x *% 36, x *% 40, x *% 48, x *% 72,
+    };
+}
+
+noinline fn mulScaleShiftI64(x: i64) [10]i64 {
+    return .{
+        x *% 6,  x *% 10, x *% 12, x *% 18, x *% 20,
+        x *% 24, x *% 36, x *% 40, x *% 48, x *% 72,
+    };
+}
+
+noinline fn strideIndexSum12(slice: []const Copy12, idx: usize) u64 {
+    const e = slice[idx];
+    return @as(u64, e.a) +% @as(u64, e.b) +% @as(u64, e.c);
+}
+
+noinline fn strideIndexSum24(slice: []const Copy24, idx: usize) u64 {
+    const e = slice[idx];
+    return e.a +% e.b +% e.c;
+}
+
+noinline fn strideIndexSum48(slice: []const Copy48, idx: usize) u64 {
+    const e = slice[idx];
+    return e.a +% e.d +% e.f;
+}
+
+noinline fn optPtrAndSliceLoop(p0: ?*const u64, p1: ?*const u64, s0: ?[]const u64, s1: ?[]const u64, n: usize) u64 {
+    var sum: u64 = 0;
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        const mp: ?*const u64 = if ((i & 1) == 0) p0 else p1;
+        if (mp != null) {
+            sum +%= mp.?.*;
+        } else {
+            sum +%= 1;
+        }
+        const ms: ?[]const u64 = if ((i & 1) == 0) s0 else s1;
+        if (ms) |s| {
+            for (s) |v| sum +%= v;
+        } else {
+            sum +%= 7;
+        }
+    }
+    return sum;
+}
+
+noinline fn pinnedAliasClobberAndSequentialLoops(n: usize) u64 {
+    var i: usize = 0;
+    var acc: u64 = 0;
+    var last_old: u64 = 0;
+    while (i < n) {
+        const old = i;
+        i += 1;
+        // `old` is used AFTER `i` is incremented — must NOT alias `i`'s pinned reg!
+        acc +%= @as(u64, old) *% 3 +% @as(u64, i);
+        last_old = old;
+    }
+    // Second disjoint loop reusing callee-saved registers while `last_old` stays live!
+    var j: usize = 0;
+    var xor_acc: u64 = 0x55aa;
+    while (j < n) : (j += 1) {
+        xor_acc ^= (@as(u64, j) +% 17);
+    }
+    return acc +% xor_acc +% last_old;
+}
+
+noinline fn constMemcpySizes(dst: []u8, src: []const u8) void {
+    @memcpy(dst[0..0], src[0..0]);
+    @memcpy(dst[0..1], src[0..1]);
+    @memcpy(dst[1..3], src[1..3]);
+    @memcpy(dst[3..7], src[3..7]);
+    @memcpy(dst[7..15], src[7..15]);
+    @memcpy(dst[15..27], src[15..27]);
+    @memcpy(dst[27..43], src[27..43]);
+    @memcpy(dst[43..67], src[43..67]);
+    @memcpy(dst[67..99], src[67..99]);
+    @memcpy(dst[99..163], src[99..163]);
+}
+
+test "Push 2: overlap-safe load+store fusion, mul {3,5,9}*2^k, opt ptr/slice reg fast path, pinned alias/rmw, const memcpy" {
+    // 1. Overlap-safe load+store fusion: non-overlapping, self, forward (+8B), backward (-8B)
+    {
+        var buf: [10]u64 = .{ 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xa0 };
+
+        // 12B forward overlap (+4B) and backward overlap (-4B)
+        var b12: [6]u32 = .{ 1, 2, 3, 4, 5, 6 };
+        copyOverlap12(&b12, 1, 0);
+        try testing.expectEqual([6]u32{ 1, 1, 2, 3, 5, 6 }, b12);
+        copyOverlap12(&b12, 0, 2);
+        try testing.expectEqual([6]u32{ 2, 3, 5, 3, 5, 6 }, b12);
+
+        // 16B forward (+8B) and backward (-8B)
+        copyOverlap16(&buf, 1, 0);
+        try testing.expectEqual([4]u64{ 0x10, 0x10, 0x20, 0x40 }, buf[0..4].*);
+        copyOverlap16(&buf, 0, 1);
+        try testing.expectEqual([4]u64{ 0x10, 0x20, 0x20, 0x40 }, buf[0..4].*);
+
+        // 24B forward (+8B), backward (-8B), and self-copy
+        buf = .{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
+        copyOverlap24(&buf, 1, 0);
+        try testing.expectEqual([5]u64{ 1, 1, 2, 3, 5 }, buf[0..5].*);
+        buf = .{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
+        copyOverlap24(&buf, 0, 1);
+        try testing.expectEqual([5]u64{ 2, 3, 4, 4, 5 }, buf[0..5].*);
+        copyAgg24Self(buf[2..5]);
+        try testing.expectEqual([5]u64{ 2, 3, 4, 4, 5 }, buf[0..5].*);
+
+        // 32B forward (+8B) and backward (-8B)
+        buf = .{ 11, 22, 33, 44, 55, 66, 77, 88, 99, 110 };
+        copyOverlap32(&buf, 1, 0);
+        try testing.expectEqual([6]u64{ 11, 11, 22, 33, 44, 66 }, buf[0..6].*);
+        buf = .{ 11, 22, 33, 44, 55, 66, 77, 88, 99, 110 };
+        copyOverlap32(&buf, 0, 1);
+        try testing.expectEqual([6]u64{ 22, 33, 44, 55, 55, 66 }, buf[0..6].*);
+
+        // >32B (48B) local alloc copy
+        const c48: Copy48 = .{ .a = 10, .b = 20, .c = 30, .d = 40, .e = 50, .f = 60 };
+        try testing.expectEqual(@as(u64, 150), copyAgg48Local(&c48));
+    }
+
+    // 2. mul by {3, 5, 9} * 2^k on u32, i32, u64, i64 + stride ptr_elem_ptr
+    {
+        const factors = [_]u64{ 6, 10, 12, 18, 20, 24, 36, 40, 48, 72 };
+        for ([_]u32{ 0, 1, 7, 1000, 0x1234_5678, 0xffff_ffff }) |x| {
+            const got = mulScaleShiftU32(x);
+            for (factors, 0..) |f, k| try testing.expectEqual(x *% @as(u32, @intCast(f)), got[k]);
+        }
+        for ([_]i32{ 0, 1, -1, -42, 123456, std.math.minInt(i32), std.math.maxInt(i32) }) |x| {
+            const got = mulScaleShiftI32(x);
+            const w: i64 = x;
+            for (factors, 0..) |f, k| try testing.expectEqual(@as(i32, @truncate(w * @as(i64, @intCast(f)))), got[k]);
+        }
+        for ([_]u64{ 0, 1, 9, 0x0123_4567_89ab_cdef, 0xffff_ffff_ffff_ffff }) |x| {
+            const got = mulScaleShiftU64(x);
+            for (factors, 0..) |f, k| try testing.expectEqual(x *% f, got[k]);
+        }
+        for ([_]i64{ 0, 1, -1, -99, 0x0123_4567_89ab, std.math.minInt(i64), std.math.maxInt(i64) }) |x| {
+            const got = mulScaleShiftI64(x);
+            const w: i128 = x;
+            for (factors, 0..) |f, k| try testing.expectEqual(@as(i64, @truncate(w * @as(i128, @intCast(f)))), got[k]);
+        }
+
+        const arr12 = [_]Copy12{ .{ .a = 1, .b = 2, .c = 3 }, .{ .a = 10, .b = 20, .c = 30 }, .{ .a = 7, .b = 8, .c = 9 } };
+        try testing.expectEqual(@as(u64, 60), strideIndexSum12(&arr12, 1));
+        try testing.expectEqual(@as(u64, 24), strideIndexSum12(&arr12, 2));
+        const arr24 = [_]Copy24{ .{ .a = 1, .b = 2, .c = 3 }, .{ .a = 100, .b = 200, .c = 300 } };
+        try testing.expectEqual(@as(u64, 600), strideIndexSum24(&arr24, 1));
+        const arr48 = [_]Copy48{ .{ .a = 1, .b = 2, .c = 3, .d = 4, .e = 5, .f = 6 }, .{ .a = 10, .b = 20, .c = 30, .d = 40, .e = 50, .f = 60 } };
+        try testing.expectEqual(@as(u64, 110), strideIndexSum48(&arr48, 1));
+    }
+
+    // 3. Optional ptr & optional slice register fast paths
+    {
+        const v1: u64 = 100;
+        const s1 = [_]u64{ 10, 20, 30 };
+        try testing.expectEqual(@as(u64, (100 + 60) * 2 + (1 + 7) * 2), optPtrAndSliceLoop(&v1, null, &s1, null, 4));
+    }
+
+    // 4. pinned_load_alias clobber & interval-sharing safety + tryFusePinnedRegRmw
+    {
+        var exp_acc: u64 = 0;
+        var exp_last: u64 = 0;
+        for (0..25) |i| {
+            exp_acc +%= @as(u64, i) *% 3 +% @as(u64, i + 1);
+            exp_last = i;
+        }
+        var exp_xor: u64 = 0x55aa;
+        for (0..25) |j| exp_xor ^= (@as(u64, j) +% 17);
+        try testing.expectEqual(exp_acc +% exp_xor +% exp_last, pinnedAliasClobberAndSequentialLoops(25));
+    }
+
+    // 5. Constant-size inline .memcpy (0..=64 bytes)
+    {
+        var src: [163]u8 = undefined;
+        var dst: [163]u8 = @splat(0);
+        for (&src, 0..) |*b, i| b.* = @truncate(i *% 13 +% 5);
+        constMemcpySizes(&dst, &src);
+        try testing.expectEqualSlices(u8, &src, &dst);
+    }
+}
