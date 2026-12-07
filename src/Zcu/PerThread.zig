@@ -349,6 +349,9 @@ pub fn update(
 
             error.AnalysisFail => {},
         };
+        if (zcu.llvm_object == null) {
+            try pt.flushDeferredZestCodegen();
+        }
     }
 }
 fn workerUpdateBuiltinFile(comp: *Compilation, file: *Zcu.File) void {
@@ -2318,25 +2321,71 @@ fn analyzeFuncBody(
 
     if (comp.bin_file != null or zcu.llvm_object != null or dump_air or dump_llvm_ir) {
         if (zcu.llvm_object == null) {
+            const defer_for_zest = zcu.analysis_in_progress.count() != 0 and
+                if (zcu.fileByIndex(zcu.navFileScopeIndex(func.owner_nav)).mod) |m|
+                    m.optimize_mode != .debug
+                else
+                    false;
+            if (defer_for_zest) {
+                try ZestOpt.cacheFuncAir(pt, func_index, &air);
+                try zcu.zest_inline_cache.deferred_codegen.append(gpa, .{
+                    .func_index = func_index,
+                    .air = air,
+                });
+                air_owned = false;
+                return .{ .ies_outdated = ies_outdated };
+            }
             try ZestOpt.prepareInlineCache(pt, func_index, &air);
         }
-        zcu.codegen_prog_node.increaseEstimatedTotalItems(1);
-        comp.link_prog_node.increaseEstimatedTotalItems(1);
-
-        // Some linkers need to refer to the AIR. In that case, the linker is not running
-        // concurrently, so we'll just keep ownership of the AIR for ourselves instead of
-        // letting the codegen job destroy it.
-        const disown_air = zcu.backendSupportsFeature(.separate_thread);
-
-        // Begin the codegen task. If the codegen/link queue is backed up, this might
-        // block until the linker is able to process some tasks.
-        const codegen_task = try zcu.codegen_task_pool.start(zcu, func_index, &air, disown_air);
-        if (disown_air) air_owned = false;
-
-        try comp.link_queue.enqueueZcu(comp, pt.tid, .{ .link_func = codegen_task });
+        try pt.dispatchFuncCodegen(func_index, &air, &air_owned);
     }
 
     return .{ .ies_outdated = ies_outdated };
+}
+
+fn dispatchFuncCodegen(
+    pt: Zcu.PerThread,
+    func_index: InternPool.Index,
+    air: *Air,
+    air_owned: *bool,
+) error{ OutOfMemory, Canceled }!void {
+    const zcu = pt.zcu;
+    const comp = zcu.comp;
+    zcu.codegen_prog_node.increaseEstimatedTotalItems(1);
+    comp.link_prog_node.increaseEstimatedTotalItems(1);
+
+    // Some linkers need to refer to the AIR. In that case, the linker is not running
+    // concurrently, so we'll just keep ownership of the AIR for ourselves instead of
+    // letting the codegen job destroy it.
+    const disown_air = zcu.backendSupportsFeature(.separate_thread);
+
+    // Begin the codegen task. If the codegen/link queue is backed up, this might
+    // block until the linker is able to process some tasks.
+    const codegen_task = try zcu.codegen_task_pool.start(zcu, func_index, air, disown_air);
+    if (disown_air) air_owned.* = false;
+
+    try comp.link_queue.enqueueZcu(comp, pt.tid, .{ .link_func = codegen_task });
+}
+
+fn flushDeferredZestCodegen(pt: Zcu.PerThread) error{ OutOfMemory, Canceled }!void {
+    const zcu = pt.zcu;
+    const gpa = zcu.gpa;
+    assert(zcu.analysis_in_progress.count() == 0);
+    while (zcu.zest_inline_cache.deferred_codegen.items.len > 0) {
+        const batch = zcu.zest_inline_cache.deferred_codegen.toOwnedSlice(gpa) catch return error.OutOfMemory;
+        defer gpa.free(batch);
+        for (batch, 0..) |entry, idx| {
+            var air = entry.air;
+            var air_owned = true;
+            defer if (air_owned) air.deinit(gpa);
+            errdefer for (batch[idx + 1 ..]) |*rest| rest.air.deinit(gpa);
+            ZestOpt.prepareInlineCache(pt, entry.func_index, &air) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => |e| return e,
+                error.AlreadyReported => {},
+            };
+            try pt.dispatchFuncCodegen(entry.func_index, &air, &air_owned);
+        }
+    }
 }
 
 /// The given file has been modified on this incremental update, so if it has a populated root

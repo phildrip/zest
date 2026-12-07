@@ -1179,3 +1179,194 @@ test "constant cond_br/switch_br folding and slice-load element lowering" {
     try testing.expectEqual(@as(u64, 10 + 110 + 22 + 131), sh_res);
     try testing.expectEqualSlices(u32, &.{ 1, 4, 7, 10 }, &dst);
 }
+
+// ============================================================================
+// 12. Inferred-Error-Set (`!T`) Inlining, Full Constant-Trip-Count Unrolling,
+//     Constant Array Element Folding, and `MultiArrayList.slice()`
+// ============================================================================
+
+fn iesSmallLeaf(x: u64) u64 {
+    return x *% 5 +% 3;
+}
+
+fn iesSmallMid(x: u64) u64 {
+    return iesSmallLeaf(x +% 1) ^ 0x55;
+}
+
+noinline fn iesCallerWithSmallCallees(n: usize, fail_at: usize) !u64 {
+    var acc: u64 = 0;
+    for (0..n) |i| {
+        if (i == fail_at) return error.BadInput;
+        acc +%= iesSmallMid(@as(u64, i));
+    }
+    return acc;
+}
+
+fn iesMutualA(n: u32) !u64 {
+    if (n == 0) return 1;
+    if (n == 99) return error.BoomA;
+    return iesSmallLeaf(n) +% try iesMutualB(n - 1);
+}
+
+fn iesMutualB(n: u32) error{ BoomA, BoomB }!u64 {
+    if (n == 0) return 2;
+    if (n == 98) return error.BoomB;
+    return iesSmallMid(n) +% try iesMutualA(n - 1);
+}
+
+noinline fn constLoopUnroll2(scale: usize) usize {
+    const weights = [2]usize{ 4, 1 };
+    const slots = [2]usize{ 1, 0 };
+    var out: [2]usize = .{ 0, 0 };
+    var acc: usize = 10;
+    for (weights, slots) |w, slot| {
+        out[slot] = acc;
+        acc += w * scale;
+    }
+    return out[0] * 3 + out[1] * 7 + acc;
+}
+
+noinline fn constLoopUnroll3(x: usize) usize {
+    const coeffs = [3]usize{ 11, 23, 37 };
+    var sum: usize = 0;
+    for (coeffs) |c| {
+        sum +%= c *% x +% 1;
+    }
+    return sum;
+}
+
+noinline fn constLoopUnroll4(x: u8) u64 {
+    const table = [4]u8{ 3, 7, 13, 29 };
+    var acc: u64 = 0;
+    for (table, 0..) |v, idx| {
+        acc +%= @as(u64, v +% x) *% (@as(u64, idx) +% 1);
+    }
+    return acc;
+}
+
+noinline fn constLoopUnroll8(base: usize) usize {
+    const offsets = [8]usize{ 2, 3, 5, 7, 11, 13, 17, 19 };
+    var acc: usize = 0;
+    for (offsets, 0..) |off, i| {
+        acc +%= (base +% off) *% (i +% 1);
+    }
+    return acc;
+}
+
+const ArrayFieldHolder = struct {
+    vals: [4]u64,
+    tag: u32,
+};
+
+noinline fn arrayFieldMixedConstAndDynamic(a: u64, b: u64, dyn_idx: usize) u64 {
+    var h: ArrayFieldHolder = .{
+        .vals = .{ 0, 0, 0, 0 },
+        .tag = 42,
+    };
+    h.vals[0] = a +% 1;
+    h.vals[1] = b +% 2;
+    h.vals[2] = a *% 3;
+    h.vals[3] = b *% 4;
+    // Constant reads (forwarded) + dynamic read (must preserve all prior stores!)
+    return h.vals[0] +% h.vals[3] +% h.vals[dyn_idx] +% h.tag;
+}
+
+const MalItem2 = struct {
+    tag: u8,
+    data: u32,
+};
+
+const MalItem4 = struct {
+    a: u64,
+    b: u8,
+    c: u32,
+    d: u16,
+};
+
+noinline fn testMultiArrayListHelper(alloc: std.mem.Allocator, count: usize) !u64 {
+    var list2: std.MultiArrayList(MalItem2) = .empty;
+    defer list2.deinit(alloc);
+    try list2.ensureTotalCapacity(alloc, count);
+    for (0..count) |i| {
+        list2.appendAssumeCapacity(.{
+            .tag = @truncate(i *% 3 +% 1),
+            .data = @intCast(i *% 17 +% 5),
+        });
+    }
+
+    var sum: u64 = 0;
+    const s2 = list2.slice();
+    const tags2 = s2.items(.tag);
+    const datas2 = s2.items(.data);
+    for (0..count) |i| {
+        sum +%= @as(u64, tags2[i]) +% datas2[i];
+        sum +%= list2.items(.tag)[i];
+        sum +%= list2.items(.data)[i];
+    }
+
+    var list4: std.MultiArrayList(MalItem4) = .empty;
+    defer list4.deinit(alloc);
+    try list4.ensureTotalCapacity(alloc, count);
+    for (0..count) |i| {
+        list4.appendAssumeCapacity(.{
+            .a = @as(u64, i) *% 100,
+            .b = @truncate(i),
+            .c = @intCast(i *% 7),
+            .d = @truncate(i *% 11),
+        });
+    }
+    const s4 = list4.slice();
+    for (0..count) |i| {
+        sum +%= s4.items(.a)[i] +% s4.items(.b)[i] +% s4.items(.c)[i] +% s4.items(.d)[i];
+    }
+    return sum;
+}
+
+test "IES caller inlining, mutual recursion, full const-loop unrolling, and MultiArrayList.slice" {
+    // 1. Inferred-error-set caller inlining
+    var exp_ies: u64 = 0;
+    for (0..10) |i| {
+        exp_ies +%= ((@as(u64, i) +% 1) *% 5 +% 3) ^ 0x55;
+    }
+    try testing.expectEqual(exp_ies, try iesCallerWithSmallCallees(10, 999));
+    try testing.expectError(error.BadInput, iesCallerWithSmallCallees(10, 5));
+
+    // 2. Mutually recursive inferred-error-set functions (must compile & run without cycle/panic)
+    const m6 = try iesMutualA(6);
+    const exp_m6: u64 = iesSmallLeaf(6) +% iesSmallMid(5) +% iesSmallLeaf(4) +%
+        iesSmallMid(3) +% iesSmallLeaf(2) +% iesSmallMid(1) +% 1;
+    try testing.expectEqual(exp_m6, m6);
+    try testing.expectError(error.BoomA, iesMutualA(99));
+    try testing.expectError(error.BoomB, iesMutualB(98));
+
+    // 3. Full constant-trip-count loop unrolling (2, 3, 4, 8 iterations) + const array folding
+    // scale=5: iter0: out[1]=10, acc=30; iter1: out[0]=30, acc=35 -> 30*3 + 10*7 + 35 = 195
+    try testing.expectEqual(@as(usize, 195), constLoopUnroll2(5));
+    // x=4: (11*4+1) + (23*4+1) + (37*4+1) = 45 + 93 + 149 = 287
+    try testing.expectEqual(@as(usize, 287), constLoopUnroll3(4));
+    // x=2: (5*1) + (9*2) + (15*3) + (31*4) = 5 + 18 + 45 + 124 = 192
+    try testing.expectEqual(@as(u64, 192), constLoopUnroll4(2));
+    var exp8: usize = 0;
+    const offs = [8]usize{ 2, 3, 5, 7, 11, 13, 17, 19 };
+    for (offs, 0..) |off, i| exp8 +%= (10 +% off) *% (i +% 1);
+    try testing.expectEqual(exp8, constLoopUnroll8(10));
+
+    // 4. Struct array field constant + dynamic read soundness
+    try testing.expectEqual(@as(u64, 11 + 80 + 11 + 42), arrayFieldMixedConstAndDynamic(10, 20, 0));
+    try testing.expectEqual(@as(u64, 11 + 80 + 22 + 42), arrayFieldMixedConstAndDynamic(10, 20, 1));
+    try testing.expectEqual(@as(u64, 11 + 80 + 30 + 42), arrayFieldMixedConstAndDynamic(10, 20, 2));
+    try testing.expectEqual(@as(u64, 11 + 80 + 80 + 42), arrayFieldMixedConstAndDynamic(10, 20, 3));
+
+    // 5. std.MultiArrayList .slice() / .items() (2-field and 4-field)
+    var buf: [16384]u8 = @splat(0);
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    const got_mal = try testMultiArrayListHelper(fba.allocator(), 32);
+    var exp_mal: u64 = 0;
+    for (0..32) |i| {
+        const t: u8 = @truncate(i *% 3 +% 1);
+        const d: u32 = @intCast(i *% 17 +% 5);
+        exp_mal +%= 2 * (@as(u64, t) +% d);
+        exp_mal +%= (@as(u64, i) *% 100) +% @as(u8, @truncate(i)) +% @as(u32, @intCast(i *% 7)) +% @as(u16, @truncate(i *% 11));
+    }
+    try testing.expectEqual(exp_mal, got_mal);
+}
