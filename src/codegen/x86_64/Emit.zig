@@ -20,6 +20,88 @@ pub const Error = Lower.Error || codegen.Error || std.Io.Writer.Error || error{
     EmitFail,
 } || std.posix.MMapError || std.posix.MRemapError || link.File.UpdateDebugInfoError;
 
+fn isZeroBytePseudo(inst: Mir.Inst) bool {
+    if (inst.tag != .pseudo) return false;
+    return switch (inst.ops) {
+        .pseudo_dead_none,
+        .pseudo_cfi_def_cfa_ri_s,
+        .pseudo_cfi_def_cfa_register_r,
+        .pseudo_cfi_def_cfa_offset_i_s,
+        .pseudo_cfi_adjust_cfa_offset_i_s,
+        .pseudo_cfi_offset_ri_s,
+        .pseudo_cfi_val_offset_ri_s,
+        .pseudo_cfi_rel_offset_ri_s,
+        .pseudo_cfi_register_rr,
+        .pseudo_cfi_restore_r,
+        .pseudo_cfi_undefined_r,
+        .pseudo_cfi_same_value_r,
+        .pseudo_cfi_remember_state_none,
+        .pseudo_cfi_restore_state_none,
+        .pseudo_cfi_escape_bytes,
+        .pseudo_dbg_prologue_end_none,
+        .pseudo_dbg_line_stmt_line_column,
+        .pseudo_dbg_line_line_column,
+        .pseudo_dbg_epilogue_begin_line_column,
+        .pseudo_dbg_enter_block_none,
+        .pseudo_dbg_leave_block_none,
+        .pseudo_dbg_enter_inline_func,
+        .pseudo_dbg_leave_inline_func,
+        .pseudo_dbg_end_none,
+        .pseudo_dbg_arg_i_s,
+        .pseudo_dbg_arg_i_u,
+        .pseudo_dbg_arg_i_64,
+        .pseudo_dbg_arg_ro,
+        .pseudo_dbg_arg_fa,
+        .pseudo_dbg_arg_m,
+        .pseudo_dbg_arg_val,
+        .pseudo_dbg_var_args_none,
+        .pseudo_dbg_var_i_s,
+        .pseudo_dbg_var_i_u,
+        .pseudo_dbg_var_i_64,
+        .pseudo_dbg_var_ro,
+        .pseudo_dbg_var_fa,
+        .pseudo_dbg_var_m,
+        .pseudo_dbg_var_val,
+        => true,
+        else => false,
+    };
+}
+
+fn resolveJumpTarget(mir: Mir, start: Mir.Inst.Index) Mir.Inst.Index {
+    var cur = start;
+    var steps: u32 = 0;
+    while (steps < 32 and cur < mir.instructions.len) : (steps += 1) {
+        const inst = mir.instructions.get(cur);
+        if (inst.tag == .j and inst.ops == .inst and inst.data.inst.fixes == ._mp) {
+            const next = inst.data.inst.inst;
+            if (next == cur) break;
+            cur = next;
+        } else if (isZeroBytePseudo(inst)) {
+            if (cur + 1 >= mir.instructions.len) break;
+            cur += 1;
+        } else {
+            break;
+        }
+    }
+    return cur;
+}
+
+fn isFallthrough(mir: Mir, from_next: Mir.Inst.Index, target: Mir.Inst.Index) bool {
+    if (target < from_next or target >= mir.instructions.len) return false;
+    var cur = from_next;
+    while (cur < target) : (cur += 1) {
+        const inst = mir.instructions.get(cur);
+        if (isZeroBytePseudo(inst)) continue;
+        if (inst.tag == .j and inst.ops == .inst and inst.data.inst.fixes == ._mp and
+            resolveJumpTarget(mir, inst.data.inst.inst) == target)
+        {
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
 pub fn emitMir(emit: *Emit) Error!void {
     const comp = emit.bin_file.comp;
     const gpa = comp.gpa;
@@ -97,7 +179,10 @@ pub fn emitMir(emit: *Emit) Error!void {
                 .op_index = lowered_relocs[0].op_index,
                 .off = lowered_relocs[0].off,
                 .target = target: switch (lowered_relocs[0].target) {
-                    .inst => |inst| .{ .inst = inst },
+                    .inst => |inst| .{ .inst = if (lowered_relocs[0].off == 0)
+                        resolveJumpTarget(emit.lower.mir, inst)
+                    else
+                        inst },
                     .table => .table,
                     .nav => |nav| {
                         const symbol_id = try emit.bin_file.navSymbol(nav);
@@ -448,6 +533,15 @@ pub fn emitMir(emit: *Emit) Error!void {
                     continue :lowered_inst;
                 },
             };
+            if (lowered.insts.len == 1 and
+                lowered_inst.encoding.mnemonic == .jmp and
+                reloc_info.len == 1 and
+                reloc_info[0].off == 0 and
+                reloc_info[0].target == .inst and
+                isFallthrough(emit.lower.mir, mir_index + 1, reloc_info[0].target.inst))
+            {
+                continue :lowered_inst;
+            }
             try emit.encodeInst(lowered_inst, reloc_info);
         }
         assert(lowered_relocs.len == 0);

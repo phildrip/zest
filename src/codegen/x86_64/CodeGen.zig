@@ -22170,7 +22170,9 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 const ty = cg.typeOf(bin_op.lhs);
                 var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
                 var res: [1]Temp = undefined;
-                cg.select(&res, &.{ty}, &ops, comptime &.{ .{
+                if (cg.isWideningU64ToU128Mul(ty, bin_op.lhs, bin_op.rhs)) {
+                    try cg.selectMulWideU128(&res, ty, &ops);
+                } else cg.select(&res, &.{ty}, &ops, comptime &.{ .{
                     .src_constraints = .{ .{ .signed_int = .byte }, .{ .signed_int = .byte }, .any },
                     .patterns = &.{
                         .{ .src = .{ .{ .to_reg = .al }, .mem, .none } },
@@ -25108,7 +25110,9 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 const ty = cg.typeOf(bin_op.lhs);
                 var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
                 var res: [1]Temp = undefined;
-                cg.select(&res, &.{ty}, &ops, comptime &.{ .{
+                if (cg.isWideningU64ToU128Mul(ty, bin_op.lhs, bin_op.rhs)) {
+                    try cg.selectMulWideU128(&res, ty, &ops);
+                } else cg.select(&res, &.{ty}, &ops, comptime &.{ .{
                     .src_constraints = .{ .{ .signed_int = .byte }, .{ .signed_int = .byte }, .any },
                     .patterns = &.{
                         .{ .src = .{ .{ .to_reg = .al }, .mem, .none } },
@@ -104465,6 +104469,16 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 zero_offset: {
                     const elem_size = dst_ty.childType(zcu).abiSize(zcu);
                     if (hack_around_sema_opv_bugs and elem_size == 0) break :zero_offset;
+                    if (ops[1].tracking(cg).short == .immediate) {
+                        const imm = ops[1].tracking(cg).short.immediate;
+                        if (imm == 0) break :zero_offset;
+                        if (std.math.mul(u64, elem_size, imm)) |byte_off| {
+                            if (std.math.cast(i32, byte_off)) |disp| {
+                                try ops[0].toOffset(disp, cg);
+                                break :zero_offset;
+                            }
+                        } else |_| {}
+                    }
                     while (true) for (&ops) |*op| {
                         if (try op.toRegClass(true, .general_purpose, cg)) break;
                     } else break;
@@ -177221,6 +177235,102 @@ fn genCondBrMir(self: *CodeGen, ty: Type, mcv: MCValue) !?Mir.Inst.Index {
             ty.fmt(self.pt.zcu), @tagName(mcv),
         }),
     }
+}
+
+fn isZeroConst(cg: *CodeGen, ref: Air.Inst.Ref) bool {
+    const zcu = cg.pt.zcu;
+    const ip_index = ref.toInterned() orelse return false;
+    const val = Value.fromInterned(ip_index);
+    if (val.isUndef(zcu)) return false;
+    var space: Value.BigIntSpace = undefined;
+    return val.toBigInt(&space, zcu).eqlZero();
+}
+
+fn isZeroExtendedFromU64(cg: *CodeGen, ref: Air.Inst.Ref) bool {
+    const zcu = cg.pt.zcu;
+    if (ref.toIndex()) |idx| {
+        const tag = cg.air.instructions.items(.tag)[@backingInt(idx)];
+        switch (tag) {
+            .int_cast, .int_cast_safe => {
+                const operand = cg.air.instructions.items(.data)[@backingInt(idx)].ty_op.operand;
+                const src_ty = cg.typeOf(operand);
+                if (!src_ty.isInt(zcu)) return false;
+                const info = src_ty.intInfo(zcu);
+                return info.signedness == .unsigned and info.bits <= 64;
+            },
+            .bit_cast => {
+                const operand = cg.air.instructions.items(.data)[@backingInt(idx)].ty_op.operand;
+                const op_idx = operand.toIndex() orelse return cg.isZeroExtendedFromU64(operand);
+                const op_tag = cg.air.instructions.items(.tag)[@backingInt(op_idx)];
+                switch (op_tag) {
+                    .int_cast, .int_cast_safe => return cg.isZeroExtendedFromU64(operand),
+                    .aggregate_init => {
+                        const ty_pl = cg.air.instructions.items(.data)[@backingInt(op_idx)].ty_pl;
+                        const agg_ty = ty_pl.ty;
+                        switch (zcu.intern_pool.indexToKey(agg_ty.toIntern())) {
+                            inline .array_type, .vector_type => |seq| {
+                                if (seq.len != 2) return false;
+                                const elem_ty = Type.fromInterned(seq.child);
+                                if (!elem_ty.isInt(zcu) or elem_ty.intInfo(zcu).bits != 64) return false;
+                                const elems: []const Air.Inst.Ref = @ptrCast(cg.air.extra.items[ty_pl.payload..][0..2]);
+                                return cg.isZeroConst(elems[1]);
+                            },
+                            .struct_type => {
+                                if (agg_ty.structFieldCount(zcu) != 2) return false;
+                                if (agg_ty.structFieldOffset(0, zcu) != 0 or agg_ty.structFieldOffset(1, zcu) != 8) return false;
+                                const f0_ty = agg_ty.fieldType(0, zcu);
+                                const f1_ty = agg_ty.fieldType(1, zcu);
+                                if (!f0_ty.isInt(zcu) or f0_ty.intInfo(zcu).bits != 64) return false;
+                                if (!f1_ty.isInt(zcu) or f1_ty.intInfo(zcu).bits != 64) return false;
+                                const elems: []const Air.Inst.Ref = @ptrCast(cg.air.extra.items[ty_pl.payload..][0..2]);
+                                return cg.isZeroConst(elems[1]);
+                            },
+                            else => return false,
+                        }
+                    },
+                    else => return false,
+                }
+            },
+            else => return false,
+        }
+    }
+    const ip_index = ref.toInterned() orelse return false;
+    const val = Value.fromInterned(ip_index);
+    if (val.isUndef(zcu)) return false;
+    var space: Value.BigIntSpace = undefined;
+    const big = val.toBigInt(&space, zcu);
+    return if (big.toInt(u64)) |_| true else |_| false;
+}
+
+fn isWideningU64ToU128Mul(cg: *CodeGen, ty: Type, lhs: Air.Inst.Ref, rhs: Air.Inst.Ref) bool {
+    const zcu = cg.pt.zcu;
+    if (cg.target.cpu.arch != .x86_64) return false;
+    if (!ty.isInt(zcu)) return false;
+    const info = ty.intInfo(zcu);
+    if (info.signedness != .unsigned or info.bits != 128) return false;
+    return cg.isZeroExtendedFromU64(lhs) and cg.isZeroExtendedFromU64(rhs);
+}
+
+fn selectMulWideU128(cg: *CodeGen, res: *[1]Temp, ty: Type, ops: *[2]Temp) InnerError!void {
+    cg.select(res, &.{ty}, ops, comptime &.{.{
+        .required_features = .{ .@"64bit", null, null, null },
+        .src_constraints = .{ .{ .unsigned_int = .xword }, .{ .unsigned_int = .xword }, .any },
+        .patterns = &.{
+            .{ .src = .{ .mem, .mem, .none } },
+            .{ .src = .{ .to_mem, .mem, .none } },
+            .{ .src = .{ .mem, .to_mem, .none } },
+            .{ .src = .{ .to_mem, .to_mem, .none } },
+        },
+        .dst_temps = .{ .{ .reg_pair = .{ .rax, .rdx } }, .unused },
+        .clobbers = .{ .eflags = true },
+        .each = .{ .once = &.{
+            .{ ._, ._, .mov, .dst0q0, .src0q, ._, ._ },
+            .{ ._, ._, .mul, .src1q, ._, ._, ._ },
+        } },
+    }}) catch |err| switch (err) {
+        error.SelectFailed => unreachable,
+        else => |e| return e,
+    };
 }
 
 fn airCondBr(self: *CodeGen, inst: Air.Inst.Index) !void {

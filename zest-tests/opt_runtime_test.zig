@@ -1762,3 +1762,188 @@ noinline fn tryInlinedConstOk(x: u64) error{Boom}!u64 {
 test "regression: try on inlined constant-ok error union folds cleanly" {
     try testing.expectEqual(@as(u64, 84), try tryInlinedConstOk(41));
 }
+
+// ============================================================================
+// 15. Surgical x86_64 CodeGen & ZestOpt Wins:
+//     - u128 widening multiply (@as(u128, u64) * @as(u128, u64))
+//     - Unsigned power-of-2 rem/mod/div strength reduction + math.rotr
+//     - not(cmp_*) inversion (scalar int/ptr/bool, NOT float NaN)
+//     - ptr_elem_ptr / slice_elem_ptr constant index folding
+//     - Emit.zig fallthrough jmp elimination & jump-to-jump threading
+// ============================================================================
+
+noinline fn wideMulU64Wrap(a: u64, b: u64) u128 {
+    return @as(u128, a) *% @as(u128, b);
+}
+
+noinline fn wideMulU64Exact(a: u64, b: u64) u128 {
+    return @as(u128, a) * @as(u128, b);
+}
+
+noinline fn wideMulU64Const(a: u64) u128 {
+    return @as(u128, a) *% @as(u128, 0x9e3779b97f4a7c15);
+}
+
+noinline fn wideMulU32ToU128(a: u32, b: u32) u128 {
+    return @as(u128, a) * @as(u128, b);
+}
+
+noinline fn fullMulU128(a: u128, b: u128) u128 {
+    return a *% b;
+}
+
+noinline fn signedMulI128(a: i128, b: i128) i128 {
+    return a *% b;
+}
+
+test "x86_64 u128 widening multiply and full/signed 128-bit multiply" {
+    const max64: u64 = std.math.maxInt(u64);
+    try testing.expectEqual(@as(u128, 0), wideMulU64Wrap(0, 0));
+    try testing.expectEqual(@as(u128, 0), wideMulU64Wrap(0, max64));
+    try testing.expectEqual(@as(u128, max64), wideMulU64Wrap(1, max64));
+    try testing.expectEqual(@as(u128, 0xfffffffffffffffe_0000000000000001), wideMulU64Wrap(max64, max64));
+    try testing.expectEqual(@as(u128, 0xfffffffffffffffe_0000000000000001), wideMulU64Exact(max64, max64));
+    try testing.expectEqual(@as(u128, 0x123456789abcdef0) * @as(u128, 0xfedcba9876543210), wideMulU64Exact(0x123456789abcdef0, 0xfedcba9876543210));
+    try testing.expectEqual(@as(u128, max64) * @as(u128, 0x9e3779b97f4a7c15), wideMulU64Const(max64));
+    try testing.expectEqual(@as(u128, std.math.maxInt(u32)) * @as(u128, std.math.maxInt(u32)), wideMulU32ToU128(std.math.maxInt(u32), std.math.maxInt(u32)));
+
+    // Negative test: full 128-bit operands with non-zero upper 64 bits MUST NOT drop high terms!
+    const big_a: u128 = (@as(u128, 0x12345678) << 64) | 0x9abcdef012345678;
+    const big_b: u128 = (@as(u128, 0x00000003) << 64) | 0x0000000000000005;
+    try testing.expectEqual(big_a *% big_b, fullMulU128(big_a, big_b));
+    try testing.expectEqual(@as(u128, 1) << 65, fullMulU128(@as(u128, 1) << 64, 2));
+
+    // Negative test: signed i128 multiply
+    try testing.expectEqual(@as(i128, -35), signedMulI128(-5, 7));
+    try testing.expectEqual(@as(i128, 35), signedMulI128(-5, -7));
+}
+
+noinline fn unsignedPow2DivRem(x64: u64, x32: u32, x16: u16, x8: u8) u64 {
+    const r1 = x64 % 1;
+    const r2 = x64 % 32;
+    const r3 = @mod(x32, 64);
+    const r4 = x16 % 32;
+    const r5 = x8 % 16;
+    const d1 = x64 / 1;
+    const d2 = x64 / 64;
+    const d3 = @divFloor(x32, 8);
+    const d4 = @divExact(x16 & 0xfff0, 16);
+    const d5 = x8 / 4;
+    const non_pow2 = (x64 / 7) +% (x64 % 7);
+    return r1 +% r2 +% r3 +% r4 +% r5 +% d1 +% d2 +% d3 +% d4 +% d5 +% non_pow2;
+}
+
+noinline fn signedDivRemCheck(a: i32) i32 {
+    const q = @divTrunc(a, 2);
+    const r = @rem(a, 2);
+    return q * 10 + r;
+}
+
+noinline fn rotrU32Wrapper(x: u32, r: u8) u32 {
+    return std.math.rotr(u32, x, r);
+}
+
+noinline fn rotrU64Wrapper(x: u64, r: u16) u64 {
+    return std.math.rotr(u64, x, r);
+}
+
+test "unsigned power-of-2 div/rem strength reduction and math.rotr" {
+    const cases = [_]u64{ 0, 1, 7, 31, 32, 33, 63, 64, 255, 0x123456789abcdef0, std.math.maxInt(u64) };
+    for (cases) |x| {
+        const x32: u32 = @truncate(x);
+        const x16: u16 = @truncate(x);
+        const x8: u8 = @truncate(x);
+        const expected: u64 = (x % 1) +% (x % 32) +% (x32 % 64) +% (x16 % 32) +% (x8 % 16) +%
+            (x / 1) +% (x / 64) +% (x32 / 8) +% ((x16 & 0xfff0) / 16) +% (x8 / 4) +%
+            ((x / 7) +% (x % 7));
+        try testing.expectEqual(expected, unsignedPow2DivRem(x, x32, x16, x8));
+    }
+
+    // Signed negative divTrunc / rem MUST NOT be mis-lowered to unsigned shift/mask
+    try testing.expectEqual(@as(i32, -31), signedDivRemCheck(-7)); // (-3)*10 + (-1)
+    try testing.expectEqual(@as(i32, 31), signedDivRemCheck(7)); // 3*10 + 1
+
+    // math.rotr across shift boundaries (0, 1, 31, 32, 33, 63, 64, 255)
+    try testing.expectEqual(@as(u32, 0x12345678), rotrU32Wrapper(0x12345678, 0));
+    try testing.expectEqual(@as(u32, 0x12345678), rotrU32Wrapper(0x12345678, 32));
+    try testing.expectEqual(@as(u32, 0x81234567), rotrU32Wrapper(0x12345678, 4));
+    try testing.expectEqual(@as(u32, 0x81234567), rotrU32Wrapper(0x12345678, 36));
+    try testing.expectEqual(@as(u32, 0x2468acf0), rotrU32Wrapper(0x12345678, 31));
+    try testing.expectEqual(@as(u64, 0x0123456789abcdef), rotrU64Wrapper(0x0123456789abcdef, 64));
+    try testing.expectEqual(@as(u64, 0xf0123456789abcde), rotrU64Wrapper(0x0123456789abcdef, 4));
+    try testing.expectEqual(@as(u64, 0xf0123456789abcde), rotrU64Wrapper(0x0123456789abcdef, 68));
+}
+
+noinline fn notCmpInt(a: i32, b: i32) u32 {
+    var mask: u32 = 0;
+    if (!(a == b)) mask |= 1 << 0;
+    if (!(a != b)) mask |= 1 << 1;
+    if (!(a < b)) mask |= 1 << 2;
+    if (!(a <= b)) mask |= 1 << 3;
+    if (!(a > b)) mask |= 1 << 4;
+    if (!(a >= b)) mask |= 1 << 5;
+    return mask;
+}
+
+noinline fn notCmpFloatNan(a: f64, b: f64) u32 {
+    var mask: u32 = 0;
+    if (!(a < b)) mask |= 1 << 0;
+    if (!(a <= b)) mask |= 1 << 1;
+    if (!(a > b)) mask |= 1 << 2;
+    if (!(a >= b)) mask |= 1 << 3;
+    if (!(a == b)) mask |= 1 << 4;
+    if (!(a != b)) mask |= 1 << 5;
+    return mask;
+}
+
+const Record24 = struct { a: u64, b: u64, c: u64 };
+
+noinline fn constIndexPtrElem(ptr: *const [3]Record24, slice: []const Record24) u64 {
+    const p0 = &ptr[0];
+    const p2 = &ptr[2];
+    const s0 = &slice[0];
+    const s1 = &slice[1];
+    return p0.a +% p2.c +% s0.b +% s1.a;
+}
+
+noinline fn shortCircuitJumpThreading(c: u8) u32 {
+    if ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_') {
+        return 1;
+    } else if (c >= '0' and c <= '9') {
+        return 2;
+    } else if (c == ' ' or c == '\t' or c == '\n' or c == '\r') {
+        return 3;
+    }
+    return 0;
+}
+
+test "not(cmp) inversion, NaN safety, const-index ptr_elem_ptr, and jump threading" {
+    // a < b: !(==)=1, !(!=)=0, !(<)=0, !(<=)=0, !(>)=1, !(>=)=1 => 0b110001 = 49
+    try testing.expectEqual(@as(u32, 0b110001), notCmpInt(-5, 3));
+    // a == b: !(==)=0, !(!=)=1, !(<)=1, !(<=)=0, !(>)=1, !(>=)=0 => 0b010110 = 22
+    try testing.expectEqual(@as(u32, 0b010110), notCmpInt(7, 7));
+    // a > b: !(==)=1, !(!=)=0, !(<)=1, !(<=)=1, !(>)=0, !(>=)=0 => 0b001101 = 13
+    try testing.expectEqual(@as(u32, 0b001101), notCmpInt(10, 2));
+
+    // Float NaN: ALL ordered comparisons and == are false, so !(...) is TRUE; != is true, so !(!=) is FALSE => 0b011111 = 31
+    const nan = std.math.nan(f64);
+    try testing.expectEqual(@as(u32, 0b011111), notCmpFloatNan(nan, 1.0));
+    try testing.expectEqual(@as(u32, 0b011111), notCmpFloatNan(1.0, nan));
+    try testing.expectEqual(@as(u32, 0b011111), notCmpFloatNan(nan, nan));
+
+    // Constant-index ptr_elem_ptr / slice_elem_ptr on 24-byte non-pow2 structs
+    const recs = [_]Record24{
+        .{ .a = 10, .b = 20, .c = 30 },
+        .{ .a = 100, .b = 200, .c = 300 },
+        .{ .a = 1000, .b = 2000, .c = 3000 },
+    };
+    try testing.expectEqual(@as(u64, 10 + 3000 + 20 + 100), constIndexPtrElem(&recs, &recs));
+
+    // Short-circuit jump threading & fallthrough jmp elimination
+    try testing.expectEqual(@as(u32, 1), shortCircuitJumpThreading('m'));
+    try testing.expectEqual(@as(u32, 1), shortCircuitJumpThreading('Z'));
+    try testing.expectEqual(@as(u32, 1), shortCircuitJumpThreading('_'));
+    try testing.expectEqual(@as(u32, 2), shortCircuitJumpThreading('5'));
+    try testing.expectEqual(@as(u32, 3), shortCircuitJumpThreading('\n'));
+    try testing.expectEqual(@as(u32, 0), shortCircuitJumpThreading('+'));
+}
