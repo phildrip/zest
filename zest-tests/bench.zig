@@ -323,6 +323,127 @@ noinline fn benchSortMerge(iters: usize) u64 {
     return total;
 }
 
+// ============================================================================
+// 9. InternPool-style MultiArrayList + AutoArrayHashMap (Zig compiler #1/#2 hotspot)
+// ============================================================================
+
+const PoolTag = enum(u8) { int_type, ptr_type, int_val, struct_type };
+
+const PoolItem = struct {
+    tag: PoolTag,
+    data: u32,
+};
+
+const PoolKey = union(PoolTag) {
+    int_type: struct { bits: u16, signed: bool },
+    ptr_type: struct { child: u32, is_const: bool },
+    int_val: u32,
+    struct_type: u32,
+};
+
+const PoolIndex = enum(u32) {
+    _,
+
+    fn unwrap(idx: PoolIndex) usize {
+        return @intFromEnum(idx);
+    }
+
+    fn getItem(idx: PoolIndex, pool: *const MiniInternPool) PoolItem {
+        const s = pool.items.slice();
+        const i = idx.unwrap();
+        return .{
+            .tag = s.items(.tag)[i],
+            .data = s.items(.data)[i],
+        };
+    }
+};
+
+const MiniInternPool = struct {
+    items: std.MultiArrayList(PoolItem) = .empty,
+    extra: std.ArrayListUnmanaged(u32) = .empty,
+    map: std.AutoArrayHashMapUnmanaged(PoolKey, PoolIndex) = .empty,
+
+    fn intern(self: *MiniInternPool, gpa: std.mem.Allocator, key: PoolKey) !PoolIndex {
+        const gop = try self.map.getOrPut(gpa, key);
+        if (gop.found_existing) return gop.value_ptr.*;
+        const idx: PoolIndex = @enumFromInt(self.items.len);
+        const data: u32 = switch (key) {
+            .int_type => |it| (@as(u32, it.bits) << 1) | @intFromBool(it.signed),
+            .ptr_type => |pt| blk: {
+                const extra_idx: u32 = @intCast(self.extra.items.len);
+                try self.extra.append(gpa, pt.child);
+                try self.extra.append(gpa, @intFromBool(pt.is_const));
+                break :blk extra_idx;
+            },
+            .int_val => |v| v,
+            .struct_type => |id| id,
+        };
+        try self.items.append(gpa, .{ .tag = std.meta.activeTag(key), .data = data });
+        gop.value_ptr.* = idx;
+        return idx;
+    }
+
+    fn indexToKey(self: *const MiniInternPool, idx: PoolIndex) PoolKey {
+        const item = idx.getItem(self);
+        return switch (item.tag) {
+            .int_type => .{ .int_type = .{
+                .bits = @truncate(item.data >> 1),
+                .signed = (item.data & 1) != 0,
+            } },
+            .ptr_type => .{ .ptr_type = .{
+                .child = self.extra.items[item.data],
+                .is_const = self.extra.items[item.data + 1] != 0,
+            } },
+            .int_val => .{ .int_val = item.data },
+            .struct_type => .{ .struct_type = item.data },
+        };
+    }
+
+    fn typeOfTag(self: *const MiniInternPool, idx: PoolIndex) PoolTag {
+        return self.items.items(.tag)[idx.unwrap()];
+    }
+};
+
+noinline fn benchInternPool(iters: usize, scratch: []u8) !u64 {
+    var total: u64 = 0;
+    for (0..iters) |r| {
+        var fba = std.heap.FixedBufferAllocator.init(scratch);
+        const alloc = fba.allocator();
+        var pool: MiniInternPool = .{};
+        try pool.items.ensureTotalCapacity(alloc, 256);
+        try pool.extra.ensureTotalCapacity(alloc, 256);
+        try pool.map.ensureTotalCapacity(alloc, 256);
+
+        var indices: [192]PoolIndex = undefined;
+        for (0..192) |i| {
+            const k: u32 = @intCast((i *% 37 +% r) & 63);
+            const key: PoolKey = switch (i & 3) {
+                0 => .{ .int_type = .{ .bits = @truncate(8 + (k & 63)), .signed = (k & 1) != 0 } },
+                1 => .{ .ptr_type = .{ .child = k, .is_const = (k & 2) != 0 } },
+                2 => .{ .int_val = k *% 17 +% 3 },
+                else => .{ .struct_type = k +% 100 },
+            };
+            indices[i] = try pool.intern(alloc, key);
+        }
+
+        // Heavy lookup phase (mirrors Sema reading InternPool)
+        for (0..4) |_| {
+            for (indices) |idx| {
+                const tag = pool.typeOfTag(idx);
+                const key = pool.indexToKey(idx);
+                total +%= @intFromEnum(tag);
+                total +%= switch (key) {
+                    .int_type => |it| @as(u64, it.bits) + @intFromBool(it.signed),
+                    .ptr_type => |pt| @as(u64, pt.child) *% 3 +% @intFromBool(pt.is_const),
+                    .int_val => |v| v,
+                    .struct_type => |id| id *% 7,
+                };
+            }
+        }
+    }
+    return total;
+}
+
 fn elapsedMs(io: std.Io, t0: std.Io.Timestamp) i64 {
     const t1 = std.Io.Clock.awake.now(io);
     return @intCast(@divTrunc(t0.durationTo(t1).nanoseconds, std.time.ns_per_ms));
@@ -372,6 +493,10 @@ pub fn main(init: std.process.Init) !void {
     const r7 = benchSortMerge(2_000);
     const ms7 = elapsedMs(io, t7);
 
+    const t8 = std.Io.Clock.awake.now(io);
+    const r8 = try benchInternPool(4_000, &scratch);
+    const ms8 = elapsedMs(io, t8);
+
     const ms_all = elapsedMs(io, t_all);
 
     std.debug.print(
@@ -383,9 +508,10 @@ pub fn main(init: std.process.Init) !void {
         \\benchHashMap     : {d:>4} ms  (0x{x:0>16})
         \\benchAstEval     : {d:>4} ms  (0x{x:0>16})
         \\benchSortMerge   : {d:>4} ms  (0x{x:0>16})
+        \\benchInternPool  : {d:>4} ms  (0x{x:0>16})
         \\TOTAL            : {d:>4} ms
         \\
-    , .{ ms0, r0, ms1, r1, ms2, r2, ms3, r3, ms4, r4, ms5, r5, ms6, r6, ms7, r7, ms_all });
+    , .{ ms0, r0, ms1, r1, ms2, r2, ms3, r3, ms4, r4, ms5, r5, ms6, r6, ms7, r7, ms8, r8, ms_all });
 
     if (r0 != 0xc1d3be794e54c034 or
         r1 != 0x866cae1bd9879960 or
@@ -394,7 +520,8 @@ pub fn main(init: std.process.Init) !void {
         r4 != 0x003192821cd3b780 or
         r5 != 0x0000000436a01c00 or
         r6 != 0x38aeec743c3d624a or
-        r7 != 0x30a70e2cc9cf8cdd)
+        r7 != 0x30a70e2cc9cf8cdd or
+        r8 != 0x00000000493e0000)
     {
         return error.GoldenMismatch;
     }
