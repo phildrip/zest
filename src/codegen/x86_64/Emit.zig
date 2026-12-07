@@ -102,6 +102,43 @@ fn isFallthrough(mir: Mir, from_next: Mir.Inst.Index, target: Mir.Inst.Index) bo
     return true;
 }
 
+fn invertJcc(mnemonic: @import("Encoding.zig").Mnemonic) ?@import("Encoding.zig").Mnemonic {
+    return switch (mnemonic) {
+        .je, .jz => .jne,
+        .jne, .jnz => .je,
+        .jl, .jnge => .jge,
+        .jge, .jnl => .jl,
+        .jle, .jng => .jg,
+        .jg, .jnle => .jle,
+        .jb, .jc, .jnae => .jae,
+        .jae, .jnc, .jnb => .jb,
+        .jbe, .jna => .ja,
+        .ja, .jnbe => .jbe,
+        .js => .jns,
+        .jns => .js,
+        .jo => .jno,
+        .jno => .jo,
+        .jp, .jpe => .jnp,
+        .jnp, .jpo => .jp,
+        else => null,
+    };
+}
+
+fn findNextNonPseudo(mir: Mir, start: Mir.Inst.Index) ?Mir.Inst.Index {
+    var cur = start;
+    while (cur < mir.instructions.len) : (cur += 1) {
+        if (!isZeroBytePseudo(mir.instructions.get(cur))) return cur;
+    }
+    return null;
+}
+
+fn tableHasTargetInRange(table: []const Mir.Inst.Index, lo_exclusive: Mir.Inst.Index, hi_inclusive: Mir.Inst.Index) bool {
+    for (table) |entry| {
+        if (entry > lo_exclusive and entry <= hi_inclusive) return true;
+    }
+    return false;
+}
+
 pub fn emitMir(emit: *Emit) Error!void {
     const comp = emit.bin_file.comp;
     const gpa = comp.gpa;
@@ -109,6 +146,7 @@ pub fn emitMir(emit: *Emit) Error!void {
     emit.relocs.clearRetainingCapacity();
     emit.table_relocs.clearRetainingCapacity();
     var local_index: usize = 0;
+    var skip_jmp_index: ?Mir.Inst.Index = null;
     for (0..emit.lower.mir.instructions.len) |mir_i| {
         const mir_index: Mir.Inst.Index = @intCast(mir_i);
         emit.code_offset_mapping.items[mir_index] = @intCast(emit.w.end);
@@ -533,14 +571,47 @@ pub fn emitMir(emit: *Emit) Error!void {
                     continue :lowered_inst;
                 },
             };
+            if (skip_jmp_index == mir_index) {
+                skip_jmp_index = null;
+                continue :lowered_inst;
+            }
             if (lowered.insts.len == 1 and
-                lowered_inst.encoding.mnemonic == .jmp and
                 reloc_info.len == 1 and
                 reloc_info[0].off == 0 and
-                reloc_info[0].target == .inst and
-                isFallthrough(emit.lower.mir, mir_index + 1, reloc_info[0].target.inst))
+                reloc_info[0].target == .inst)
             {
-                continue :lowered_inst;
+                if (lowered_inst.encoding.mnemonic == .jmp and
+                    isFallthrough(emit.lower.mir, mir_index + 1, reloc_info[0].target.inst))
+                {
+                    continue :lowered_inst;
+                }
+                if (invertJcc(lowered_inst.encoding.mnemonic)) |inv_mnem| {
+                    const jcc_target = reloc_info[0].target.inst;
+                    if (findNextNonPseudo(emit.lower.mir, mir_index + 1)) |jmp_idx| {
+                        const next_inst = emit.lower.mir.instructions.get(jmp_idx);
+                        if (next_inst.tag == .j and
+                            next_inst.ops == .inst and
+                            next_inst.data.inst.fixes == ._mp and
+                            isFallthrough(emit.lower.mir, jmp_idx + 1, jcc_target) and
+                            !tableHasTargetInRange(emit.lower.mir.table, mir_index, jmp_idx))
+                        {
+                            const jmp_target = resolveJumpTarget(emit.lower.mir, next_inst.data.inst.inst);
+                            if (jmp_target <= mir_index or jmp_target > jmp_idx) {
+                                skip_jmp_index = jmp_idx;
+                                if (!isFallthrough(emit.lower.mir, jmp_idx + 1, jmp_target)) {
+                                    reloc_info[0].target = .{ .inst = jmp_target };
+                                    try emit.encodeInst(try .new(
+                                        lowered_inst.prefix,
+                                        inv_mnem,
+                                        &.{lowered_inst.ops[0]},
+                                        emit.lower.target,
+                                    ), reloc_info);
+                                }
+                                continue :lowered_inst;
+                            }
+                        }
+                    }
+                }
             }
             try emit.encodeInst(lowered_inst, reloc_info);
         }

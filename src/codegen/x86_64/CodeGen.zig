@@ -2398,6 +2398,152 @@ fn genBodyBlock(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
     if (!cg.mod.strip) try cg.asmPseudo(.pseudo_dbg_leave_block_none);
 }
 
+fn constPtrOffset(cg: *CodeGen, inst: Air.Inst.Index) ?struct { base: Air.Inst.Ref, off: i32 } {
+    const zcu = cg.pt.zcu;
+    const air_tags = cg.air.instructions.items(.tag);
+    const air_datas = cg.air.instructions.items(.data);
+    return switch (air_tags[@backingInt(inst)]) {
+        .struct_field_ptr => {
+            const ty_pl = air_datas[@backingInt(inst)].ty_pl;
+            const sf = cg.air.extraData(Air.StructField, ty_pl.payload).data;
+            const off = std.math.cast(i32, codegen.fieldOffset(
+                cg.typeOf(sf.struct_operand),
+                ty_pl.ty,
+                sf.field_index,
+                zcu,
+            )) orelse return null;
+            return .{ .base = sf.struct_operand, .off = off };
+        },
+        .struct_field_ptr_index_0,
+        .struct_field_ptr_index_1,
+        .struct_field_ptr_index_2,
+        .struct_field_ptr_index_3,
+        => |air_tag| {
+            const ty_op = air_datas[@backingInt(inst)].ty_op;
+            const off = std.math.cast(i32, codegen.fieldOffset(
+                cg.typeOf(ty_op.operand),
+                ty_op.ty,
+                switch (air_tag) {
+                    .struct_field_ptr_index_0 => 0,
+                    .struct_field_ptr_index_1 => 1,
+                    .struct_field_ptr_index_2 => 2,
+                    .struct_field_ptr_index_3 => 3,
+                    else => unreachable,
+                },
+                zcu,
+            )) orelse return null;
+            return .{ .base = ty_op.operand, .off = off };
+        },
+        .ptr_slice_len_ptr => .{
+            .base = air_datas[@backingInt(inst)].ty_op.operand,
+            .off = 8,
+        },
+        .ptr_slice_ptr_ptr => .{
+            .base = air_datas[@backingInt(inst)].ty_op.operand,
+            .off = 0,
+        },
+        else => null,
+    };
+}
+
+fn tryFusePtrOffsetLoadStore(cg: *CodeGen, body: []const Air.Inst.Index, body_i: *usize) InnerError!bool {
+    const zcu = cg.pt.zcu;
+    const air_tags = cg.air.instructions.items(.tag);
+    const air_datas = cg.air.instructions.items(.data);
+    const inst = body[body_i.*];
+    const first_off = cg.constPtrOffset(inst) orelse return false;
+
+    var cur_inst = inst;
+    var total_disp: i32 = first_off.off;
+    var end_k: usize = body_i.*;
+    while (end_k + 1 < body.len) {
+        const next_inst = body[end_k + 1];
+        if (cg.constPtrOffset(next_inst)) |next_off| {
+            if (!cg.liveness.isUnused(next_inst) and
+                next_off.base == cur_inst.toRef() and
+                cg.liveness.operandDies(next_inst, 0))
+            {
+                total_disp = std.math.add(i32, total_disp, next_off.off) catch return false;
+                cur_inst = next_inst;
+                end_k += 1;
+                continue;
+            }
+        }
+        break;
+    }
+    if (end_k + 1 >= body.len) return false;
+
+    const consumer = body[end_k + 1];
+    const consumer_tag = air_tags[@backingInt(consumer)];
+    if (consumer_tag == .load and !cg.liveness.isUnused(consumer)) {
+        const ty_op = air_datas[@backingInt(consumer)].ty_op;
+        if (ty_op.operand == cur_inst.toRef() and
+            cg.liveness.operandDies(consumer, 0) and
+            cg.typeOf(ty_op.operand).ptrInfo(zcu).flags.vector_index == .none)
+        {
+            const base_dies = cg.liveness.operandDies(inst, 0);
+            var base_temp = try cg.tempFromOperand(first_off.base, base_dies);
+            var res = try base_temp.load(ty_op.ty, .{ .disp = total_disp }, cg);
+            if (base_temp.tracking(cg).short != .dead) try base_temp.die(cg);
+            if (base_dies) {
+                if (first_off.base.toIndexAllowNone()) |base_inst| {
+                    try cg.processDeath(base_inst, .{});
+                }
+            }
+            try res.finish(consumer, &.{}, &.{}, cg);
+            body_i.* = end_k + 1;
+            return true;
+        }
+    } else if (consumer_tag == .store or consumer_tag == .store_safe) {
+        const bin_op = air_datas[@backingInt(consumer)].bin_op;
+        if (bin_op.lhs == cur_inst.toRef() and
+            bin_op.rhs != cur_inst.toRef() and
+            bin_op.rhs != first_off.base and
+            cg.liveness.operandDies(consumer, 0) and
+            cg.typeOf(bin_op.lhs).ptrInfo(zcu).flags.vector_index == .none)
+        {
+            const base_dies = cg.liveness.operandDies(inst, 0);
+            const val_dies = cg.liveness.operandDies(consumer, 1);
+            var base_temp = try cg.tempFromOperand(first_off.base, base_dies);
+            var val_temp = try cg.tempFromOperand(bin_op.rhs, val_dies);
+            switch (val_temp.tracking(cg).short) {
+                else => {},
+                .register_mask => |src_reg_mask| {
+                    const ty = val_temp.typeOf(cg);
+                    const new_op1 = try cg.tempAllocReg(ty, abi.RegisterClass.gp);
+                    try cg.genSetReg(
+                        new_op1.tracking(cg).short.register,
+                        ty,
+                        .{ .register_mask = src_reg_mask },
+                        .{ .safety = consumer_tag == .store_safe },
+                    );
+                    try val_temp.die(cg);
+                    val_temp = new_op1;
+                },
+            }
+            try base_temp.store(&val_temp, .{
+                .disp = total_disp,
+                .safe = consumer_tag == .store_safe,
+            }, cg);
+            if (base_temp.tracking(cg).short != .dead) try base_temp.die(cg);
+            if (val_temp.tracking(cg).short != .dead) try val_temp.die(cg);
+            if (base_dies) {
+                if (first_off.base.toIndexAllowNone()) |base_inst| {
+                    try cg.processDeath(base_inst, .{});
+                }
+            }
+            if (val_dies) {
+                if (bin_op.rhs.toIndexAllowNone()) |val_inst| {
+                    try cg.processDeath(val_inst, .{});
+                }
+            }
+            body_i.* = end_k + 1;
+            return true;
+        }
+    }
+    return false;
+}
+
 fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
     @setEvalBranchQuota(31_000);
     const pt = cg.pt;
@@ -2406,14 +2552,16 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
     const air_tags = cg.air.instructions.items(.tag);
     const air_datas = cg.air.instructions.items(.data);
 
-    for (body) |inst| {
+    var body_i: usize = 0;
+    while (body_i < body.len) : (body_i += 1) {
+        const inst = body[body_i];
         if (cg.liveness.isUnused(inst) and !cg.air.mustLower(inst, ip)) continue;
         wip_mir_log.debug("{f}", .{cg.fmtAir(inst)});
         verbose_tracking_log.debug("{f}", .{cg.fmtTracking()});
 
         cg.reused_operands = .empty;
         try cg.inst_tracking.ensureUnusedCapacity(cg.gpa, 1);
-        switch (air_tags[@backingInt(inst)]) {
+        if (try cg.tryFusePtrOffsetLoadStore(body, &body_i)) {} else switch (air_tags[@backingInt(inst)]) {
             .select => try cg.airSelect(inst),
             .shuffle_one, .shuffle_two => @panic("x86_64 TODO: shuffle_one/shuffle_two"),
 
@@ -183683,33 +183831,65 @@ const Temp = struct {
         safe: bool = false,
     };
 
+    fn canFoldDisp(ptr: Temp, disp: i32, cg: *CodeGen) bool {
+        if (disp == 0) return true;
+        return switch (ptr.tracking(cg).short) {
+            .immediate, .register => true,
+            .register_offset => |ro| std.math.add(i32, ro.off, disp) != error.Overflow,
+            .lea_frame => |fa| std.math.add(i32, fa.off, disp) != error.Overflow,
+            else => false,
+        };
+    }
+
     fn load(ptr: *Temp, val_ty: Type, opts: AccessOptions, cg: *CodeGen) InnerError!Temp {
         const val = try cg.tempAlloc(val_ty);
-        try ptr.toOffset(opts.disp, cg);
         while (try ptr.toLea(cg)) {}
+        var disp = opts.disp;
+        if (!ptr.canFoldDisp(disp, cg)) {
+            try ptr.toOffset(disp, cg);
+            while (try ptr.toLea(cg)) {}
+            disp = 0;
+        }
         const val_mcv = val.tracking(cg).short;
         switch (val_mcv) {
             else => |mcv| std.debug.panic("{s}: {f}\n", .{ @src().fn_name, mcv }),
             .register => |val_reg| try ptr.loadReg(val_ty, registerAlias(
                 val_reg,
                 @intCast(val_ty.abiSize(cg.pt.zcu)),
-            ), cg),
+            ), disp, cg),
             inline .register_pair,
             .register_triple,
             .register_quadruple,
-            => |val_regs| for (val_regs) |val_reg| {
-                try ptr.loadReg(val_ty, val_reg, cg);
-                try ptr.toOffset(@intCast(@divExact(val_reg.size().bitSize(cg.target), 8)), cg);
-                while (try ptr.toLea(cg)) {}
+            => |val_regs| {
+                var part_disp = disp;
+                for (val_regs) |val_reg| {
+                    if (!ptr.canFoldDisp(part_disp, cg)) {
+                        try ptr.toOffset(part_disp, cg);
+                        while (try ptr.toLea(cg)) {}
+                        part_disp = 0;
+                    }
+                    try ptr.loadReg(val_ty, val_reg, part_disp, cg);
+                    const step: i32 = @intCast(@divExact(val_reg.size().bitSize(cg.target), 8));
+                    part_disp = std.math.add(i32, part_disp, step) catch {
+                        try ptr.toOffset(part_disp, cg);
+                        while (try ptr.toLea(cg)) {}
+                        part_disp = step;
+                        continue;
+                    };
+                }
             },
             .register_offset => |val_reg_off| switch (val_reg_off.off) {
                 0 => try ptr.loadReg(val_ty, registerAlias(
                     val_reg_off.reg,
                     @intCast(val_ty.abiSize(cg.pt.zcu)),
-                ), cg),
+                ), disp, cg),
                 else => unreachable,
             },
             .memory, .indirect, .load_frame, .load_nav, .load_uav, .load_lazy_sym => {
+                if (disp != 0) {
+                    try ptr.toOffset(disp, cg);
+                    while (try ptr.toLea(cg)) {}
+                }
                 var val_ptr = try cg.tempInit(.usize, val_mcv.address());
                 try val_ptr.memcpy(ptr, val_ty.abiSize(cg.pt.zcu), cg);
                 try val_ptr.die(cg);
@@ -183721,15 +183901,30 @@ const Temp = struct {
     fn store(ptr: *Temp, val: *Temp, opts: AccessOptions, cg: *CodeGen) InnerError!void {
         const zcu = cg.pt.zcu;
         const val_ty = val.typeOf(cg);
-        try ptr.toOffset(opts.disp, cg);
         while (try ptr.toLea(cg)) {}
+        var disp = opts.disp;
+        if (!ptr.canFoldDisp(disp, cg)) {
+            try ptr.toOffset(disp, cg);
+            while (try ptr.toLea(cg)) {}
+            disp = 0;
+        }
         val_to_gpr: while (true) : (while (try ptr.toLea(cg) or
             try val.toRegClass(false, .general_purpose, cg))
         {}) {
+            if (!ptr.canFoldDisp(disp, cg)) {
+                try ptr.toOffset(disp, cg);
+                while (try ptr.toLea(cg)) {}
+                disp = 0;
+            }
             const val_mcv = val.tracking(cg).short;
             switch (val_mcv) {
                 else => |mcv| std.debug.panic("{s}: {f}\n", .{ @src().fn_name, mcv }),
                 .undef => if (opts.safe) {
+                    if (disp != 0) {
+                        try ptr.toOffset(disp, cg);
+                        while (try ptr.toLea(cg)) {}
+                        disp = 0;
+                    }
                     var pat = try cg.tempInit(.u8, .{ .immediate = 0xaa });
                     var len = try cg.tempInit(.usize, .{ .immediate = val_ty.abiSize(zcu) });
                     try ptr.memset(&pat, &len, cg);
@@ -183754,6 +183949,7 @@ const Temp = struct {
                     }
                     const dst_mem = try ptr.tracking(cg).short.deref().mem(cg, .{
                         .size = cg.memSize(val_ty, .general_purpose),
+                        .disp = disp,
                     });
                     switch (dst_mem.mod) {
                         .rm => try cg.asmMemoryImmediate(.{ ._, .mov }, dst_mem, val_op),
@@ -183779,21 +183975,21 @@ const Temp = struct {
                     }
                     try cg.asmSetccMemory(
                         cc,
-                        try ptr.tracking(cg).short.deref().mem(cg, .{ .size = .byte }),
+                        try ptr.tracking(cg).short.deref().mem(cg, .{ .size = .byte, .disp = disp }),
                     );
                 },
                 .register => |val_reg| try ptr.storeRegs(val_ty, &.{
                     registerAlias(val_reg, @intCast(cg.unalignedSize(val_ty))),
-                }, cg),
+                }, disp, cg),
                 inline .register_pair,
                 .register_triple,
                 .register_quadruple,
-                => |val_regs| try ptr.storeRegs(val_ty, &val_regs, cg),
+                => |val_regs| try ptr.storeRegs(val_ty, &val_regs, disp, cg),
                 .register_offset => |val_reg_off| switch (val_reg_off.off) {
                     0 => try ptr.storeRegs(val_ty, &.{registerAlias(
                         val_reg_off.reg,
                         @intCast(val_ty.abiSize(zcu)),
-                    )}, cg),
+                    )}, disp, cg),
                     else => continue :val_to_gpr,
                 },
                 .register_overflow => |val_reg_ov| {
@@ -183811,15 +184007,29 @@ const Temp = struct {
                         else => std.debug.panic("{s}: {f}\n", .{ @src().fn_name, val_ty.fmt(zcu) }),
                     });
                     const first_size: u31 = @intCast(first_ty.abiSize(zcu));
-                    try ptr.storeRegs(first_ty, &.{registerAlias(val_reg_ov.reg, first_size)}, cg);
-                    try ptr.toOffset(first_size, cg);
+                    try ptr.storeRegs(first_ty, &.{registerAlias(val_reg_ov.reg, first_size)}, disp, cg);
+                    var flag_disp = std.math.add(i32, disp, first_size) catch blk: {
+                        try ptr.toOffset(disp, cg);
+                        while (try ptr.toLea(cg)) {}
+                        break :blk @as(i32, first_size);
+                    };
+                    if (!ptr.canFoldDisp(flag_disp, cg)) {
+                        try ptr.toOffset(flag_disp, cg);
+                        while (try ptr.toLea(cg)) {}
+                        flag_disp = 0;
+                    }
                     try cg.asmSetccMemory(
                         val_reg_ov.eflags,
-                        try ptr.tracking(cg).short.deref().mem(cg, .{ .size = .byte }),
+                        try ptr.tracking(cg).short.deref().mem(cg, .{ .size = .byte, .disp = flag_disp }),
                     );
                 },
                 .lea_frame, .lea_nav, .lea_uav, .lea_lazy_sym => continue :val_to_gpr,
                 .memory, .indirect, .load_frame, .load_nav, .load_uav, .load_lazy_sym => {
+                    if (disp != 0) {
+                        try ptr.toOffset(disp, cg);
+                        while (try ptr.toLea(cg)) {}
+                        disp = 0;
+                    }
                     var val_ptr = try cg.tempInit(.usize, val_mcv.address());
                     try ptr.memcpy(&val_ptr, val_ty.abiSize(zcu), cg);
                     try val_ptr.die(cg);
@@ -183960,7 +184170,7 @@ const Temp = struct {
         }
     }
 
-    fn loadReg(ptr: *Temp, dst_ty: Type, dst_reg: Register, cg: *CodeGen) InnerError!void {
+    fn loadReg(ptr: *Temp, dst_ty: Type, dst_reg: Register, disp: i32, cg: *CodeGen) InnerError!void {
         const dst_rc = dst_reg.class();
         const strat = try cg.moveStrategy(dst_ty, dst_rc, false);
         // hack around linker relocation bugs
@@ -183971,6 +184181,7 @@ const Temp = struct {
         }
         const src_mem = try ptr.tracking(cg).short.deref().mem(cg, .{
             .size = cg.memSize(dst_ty, dst_rc),
+            .disp = disp,
         });
         if (src_mem.mod == .off and dst_reg.id() != comptime Register.rax.id()) {
             const tmp_reg = Register.rax.toSize(dst_reg.size(), cg.target);
@@ -183980,11 +184191,11 @@ const Temp = struct {
         } else try strat.read(cg, dst_reg, src_mem);
     }
 
-    fn storeRegs(ptr: *Temp, src_ty: Type, src_regs: []const Register, cg: *CodeGen) InnerError!void {
+    fn storeRegs(ptr: *Temp, src_ty: Type, src_regs: []const Register, base_disp: i32, cg: *CodeGen) InnerError!void {
         const zcu = cg.pt.zcu;
         const ip = &zcu.intern_pool;
-        var part_disp: u31 = 0;
-        var deferred_disp: u31 = 0;
+        var part_disp: i32 = base_disp;
+        var deferred_disp: i32 = base_disp;
         const is_full = src_regs.len == 1 and
             (src_regs[0].class() == .sse or !(src_ty.isRuntimeFloat() or src_ty.isVector(zcu)));
         var src_size: u32 = @intCast(if (is_full) src_ty.abiSize(zcu) else cg.unalignedSize(src_ty));
@@ -184045,6 +184256,12 @@ const Temp = struct {
                     else => {},
                     .lea_nav, .lea_uav, .lea_lazy_sym => while (try ptr.toRegClass(false, .general_purpose, cg)) {},
                 }
+                if (!ptr.canFoldDisp(part_disp, cg)) {
+                    try ptr.toOffset(part_disp, cg);
+                    while (try ptr.toLea(cg)) {}
+                    part_disp = 0;
+                    deferred_disp = 0;
+                }
                 const strat = try cg.moveStrategy(part_ty, src_rc, false);
                 const dst_mem = try ptr.tracking(cg).short.deref().mem(cg, .{
                     .size = switch (src_rc) {
@@ -184076,14 +184293,18 @@ const Temp = struct {
                     .base = .{ .frame = frame_index },
                     .mod = .{ .rm = .{ .size = .fromSize(frame_size) } },
                 }, registerAlias(src_reg, frame_size));
-                try ptr.toOffset(deferred_disp, cg);
-                deferred_disp = 0;
+                if (deferred_disp != 0) {
+                    try ptr.toOffset(deferred_disp, cg);
+                    while (try ptr.toLea(cg)) {}
+                    deferred_disp = 0;
+                    part_disp = 0;
+                }
                 var src_ptr = try cg.tempInit(.usize, .{ .lea_frame = .{ .index = frame_index } });
                 try ptr.memcpy(&src_ptr, src_size, cg);
                 try src_ptr.die(cg);
             }
-            part_disp += part_size;
-            deferred_disp += part_size;
+            part_disp += @as(i32, @intCast(part_size));
+            deferred_disp += @as(i32, @intCast(part_size));
             src_size -= part_size;
         }
     }

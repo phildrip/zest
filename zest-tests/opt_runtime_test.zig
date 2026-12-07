@@ -2351,3 +2351,268 @@ test "short-circuit branch lowering: constant-folded bool operands preserve Live
     try testing.expectEqual(@as(u64, 20 ^ 0x5678), shortCircuitConstFoldedNested(true, true, 10, 20));
     try testing.expectEqual(@as(u64, 20 ^ 0x5678), shortCircuitConstFoldedNested(false, true, 10, 20));
 }
+
+// ============================================================================
+// Tier 1 Regression Tests: Branch-over-jmp Inversion & Struct Field Ptr Fusion
+// ============================================================================
+
+noinline fn branchCmpSigned(a: i64, b: i64) u32 {
+    var mask: u32 = 0;
+    if (a == b) {
+        mask |= 1 << 0;
+    } else {
+        mask |= 1 << 6;
+    }
+    if (a != b) {
+        mask |= 1 << 1;
+    } else {
+        mask |= 1 << 7;
+    }
+    if (a < b) {
+        mask |= 1 << 2;
+    } else {
+        mask |= 1 << 8;
+    }
+    if (a <= b) {
+        mask |= 1 << 3;
+    } else {
+        mask |= 1 << 9;
+    }
+    if (a > b) {
+        mask |= 1 << 4;
+    } else {
+        mask |= 1 << 10;
+    }
+    if (a >= b) {
+        mask |= 1 << 5;
+    } else {
+        mask |= 1 << 11;
+    }
+    return mask;
+}
+
+noinline fn branchCmpUnsigned(a: u64, b: u64) u32 {
+    var mask: u32 = 0;
+    if (a == b) {
+        mask |= 1 << 0;
+    } else {
+        mask |= 1 << 6;
+    }
+    if (a != b) {
+        mask |= 1 << 1;
+    } else {
+        mask |= 1 << 7;
+    }
+    if (a < b) {
+        mask |= 1 << 2;
+    } else {
+        mask |= 1 << 8;
+    }
+    if (a <= b) {
+        mask |= 1 << 3;
+    } else {
+        mask |= 1 << 9;
+    }
+    if (a > b) {
+        mask |= 1 << 4;
+    } else {
+        mask |= 1 << 10;
+    }
+    if (a >= b) {
+        mask |= 1 << 5;
+    } else {
+        mask |= 1 << 11;
+    }
+    return mask;
+}
+
+noinline fn branchCmpFloat64(a: f64, b: f64) u32 {
+    var mask: u32 = 0;
+    if (a == b) {
+        mask |= 1 << 0;
+    } else {
+        mask |= 1 << 6;
+    }
+    if (a != b) {
+        mask |= 1 << 1;
+    } else {
+        mask |= 1 << 7;
+    }
+    if (a < b) {
+        mask |= 1 << 2;
+    } else {
+        mask |= 1 << 8;
+    }
+    if (a <= b) {
+        mask |= 1 << 3;
+    } else {
+        mask |= 1 << 9;
+    }
+    if (a > b) {
+        mask |= 1 << 4;
+    } else {
+        mask |= 1 << 10;
+    }
+    if (a >= b) {
+        mask |= 1 << 5;
+    } else {
+        mask |= 1 << 11;
+    }
+    return mask;
+}
+
+noinline fn branchCmpFloat32(a: f32, b: f32) u32 {
+    var mask: u32 = 0;
+    if (a == b) {
+        mask |= 1 << 0;
+    } else {
+        mask |= 1 << 6;
+    }
+    if (a != b) {
+        mask |= 1 << 1;
+    } else {
+        mask |= 1 << 7;
+    }
+    if (a < b) {
+        mask |= 1 << 2;
+    } else {
+        mask |= 1 << 8;
+    }
+    if (a <= b) {
+        mask |= 1 << 3;
+    } else {
+        mask |= 1 << 9;
+    }
+    if (a > b) {
+        mask |= 1 << 4;
+    } else {
+        mask |= 1 << 10;
+    }
+    if (a >= b) {
+        mask |= 1 << 5;
+    } else {
+        mask |= 1 << 11;
+    }
+    return mask;
+}
+
+test "branch-over-jmp inversion: signed, unsigned, and float (incl. NaN/inf/-0.0)" {
+    // Signed: eq, lt, gt, extremes
+    try testing.expectEqual(@as(u32, (1 << 0) | (1 << 3) | (1 << 5) | (1 << 7) | (1 << 8) | (1 << 10)), branchCmpSigned(42, 42));
+    try testing.expectEqual(@as(u32, (1 << 1) | (1 << 2) | (1 << 3) | (1 << 6) | (1 << 10) | (1 << 11)), branchCmpSigned(-10, 5));
+    try testing.expectEqual(@as(u32, (1 << 1) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 8) | (1 << 9)), branchCmpSigned(5, -10));
+    try testing.expectEqual(@as(u32, (1 << 1) | (1 << 2) | (1 << 3) | (1 << 6) | (1 << 10) | (1 << 11)), branchCmpSigned(std.math.minInt(i64), std.math.maxInt(i64)));
+
+    // Unsigned: eq, lt, gt, extremes
+    try testing.expectEqual(@as(u32, (1 << 0) | (1 << 3) | (1 << 5) | (1 << 7) | (1 << 8) | (1 << 10)), branchCmpUnsigned(0, 0));
+    try testing.expectEqual(@as(u32, (1 << 1) | (1 << 2) | (1 << 3) | (1 << 6) | (1 << 10) | (1 << 11)), branchCmpUnsigned(0, std.math.maxInt(u64)));
+    try testing.expectEqual(@as(u32, (1 << 1) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 8) | (1 << 9)), branchCmpUnsigned(std.math.maxInt(u64), 1));
+
+    // Float64: +0.0 == -0.0, finite, inf, -inf, NaN
+    const nan64 = std.math.nan(f64);
+    const inf64 = std.math.inf(f64);
+    // +0.0 == -0.0
+    try testing.expectEqual(@as(u32, (1 << 0) | (1 << 3) | (1 << 5) | (1 << 7) | (1 << 8) | (1 << 10)), branchCmpFloat64(0.0, -0.0));
+    // -inf < +inf
+    try testing.expectEqual(@as(u32, (1 << 1) | (1 << 2) | (1 << 3) | (1 << 6) | (1 << 10) | (1 << 11)), branchCmpFloat64(-inf64, inf64));
+    // +inf > 1.5
+    try testing.expectEqual(@as(u32, (1 << 1) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 8) | (1 << 9)), branchCmpFloat64(inf64, 1.5));
+    // NaN: ONLY != is true; ==, <, <=, >, >= are ALL false!
+    const nan_expected: u32 = (1 << 1) | (1 << 6) | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11);
+    try testing.expectEqual(nan_expected, branchCmpFloat64(nan64, 1.0));
+    try testing.expectEqual(nan_expected, branchCmpFloat64(1.0, nan64));
+    try testing.expectEqual(nan_expected, branchCmpFloat64(nan64, nan64));
+
+    // Float32: same checks
+    const nan32 = std.math.nan(f32);
+    const inf32 = std.math.inf(f32);
+    try testing.expectEqual(@as(u32, (1 << 0) | (1 << 3) | (1 << 5) | (1 << 7) | (1 << 8) | (1 << 10)), branchCmpFloat32(0.0, -0.0));
+    try testing.expectEqual(@as(u32, (1 << 1) | (1 << 2) | (1 << 3) | (1 << 6) | (1 << 10) | (1 << 11)), branchCmpFloat32(-inf32, inf32));
+    try testing.expectEqual(nan_expected, branchCmpFloat32(nan32, 0.0));
+    try testing.expectEqual(nan_expected, branchCmpFloat32(nan32, nan32));
+}
+
+const InnerStruct = struct {
+    a: u64,
+    b: u32,
+    c: u8,
+};
+
+const LargeFieldStruct = struct {
+    head: u64, // offset 0
+    pos: usize, // offset 8
+    inner: InnerStruct, // offset 16
+    pad: [200]u8, // offset 32..232
+    far_u64: u64, // offset 232 (> 127)
+    far_tag: u64, // offset 240 (> 127)
+};
+
+const ViewFieldStruct = struct {
+    src: []const u8, // offset 0 (ptr: 0, len: 8)
+    pad: [200]u8,
+    far_slice: []const u8, // offset > 127
+};
+
+noinline fn mutateFieldPtr(p: *u64, delta: u64) void {
+    p.* +%= delta;
+}
+
+noinline fn readFieldPtr(p: *const usize) usize {
+    return p.* *% 3 +% 1;
+}
+
+noinline fn exerciseViewFields(v: *const ViewFieldStruct) u64 {
+    // Chained struct_field_ptr + ptr_slice_{len,ptr}_ptr + load at offset 0 and > 127
+    const n = v.src.len;
+    const first_byte: u64 = if (n > 0) v.src[0] else 0;
+    const far_len = v.far_slice.len;
+    const far_byte: u64 = if (far_len > 0) v.far_slice[0] else 0;
+    return first_byte +% n +% far_len +% far_byte;
+}
+
+noinline fn exerciseStructFields(s: *LargeFieldStruct) u64 {
+    // Direct field load + store at offset 0, small, nested, and large (> 127) offsets
+    s.head +%= 7;
+    s.pos += 2;
+    s.inner.a +%= 10;
+    s.inner.b +%= 20;
+    s.inner.c +%= 3;
+    s.far_u64 +%= 1000;
+    // Immediate store at large offset (> 127)
+    s.far_tag = 0x12345;
+    // Address-of field passed to noinline functions (must materialize lea)
+    mutateFieldPtr(&s.far_u64, 77);
+    mutateFieldPtr(&s.inner.a, 5);
+    const pos_calc = readFieldPtr(&s.pos);
+    return s.head +% pos_calc +% s.inner.a +% s.inner.b +% s.inner.c +% s.far_u64;
+}
+
+test "struct_field_ptr + load/store fusion: offsets 0, small, >127, nested, slices, and &s.field" {
+    const msg = "hello_zest";
+    const far_msg = "far_slice_data";
+    const v: ViewFieldStruct = .{
+        .src = msg,
+        .pad = @splat(0),
+        .far_slice = far_msg,
+    };
+    try testing.expectEqual(@as(u64, 'h') + msg.len + far_msg.len + @as(u64, 'f'), exerciseViewFields(&v));
+
+    var s: LargeFieldStruct = .{
+        .head = 10,
+        .pos = 4,
+        .inner = .{ .a = 100, .b = 200, .c = 5 },
+        .pad = @splat(0),
+        .far_u64 = 5000,
+        .far_tag = 0,
+    };
+    const res = exerciseStructFields(&s);
+    try testing.expectEqual(@as(u64, 17), s.head);
+    try testing.expectEqual(@as(usize, 6), s.pos);
+    try testing.expectEqual(@as(u64, 115), s.inner.a);
+    try testing.expectEqual(@as(u32, 220), s.inner.b);
+    try testing.expectEqual(@as(u8, 8), s.inner.c);
+    try testing.expectEqual(@as(u64, 6077), s.far_u64);
+    try testing.expectEqual(@as(u64, 0x12345), s.far_tag);
+    const expected: u64 = 17 + (6 * 3 + 1) + 115 + 220 + 8 + 6077;
+    try testing.expectEqual(expected, res);
+}
