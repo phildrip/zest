@@ -44,11 +44,11 @@ pub fn optimize(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air) Allo
         try unroll.unrollCountedLoops(pt, air);
     }
 
-    // Run up to 3 dataflow passes: if pass 1 eliminates a promotable pointer `.alloc`
-    // or folds constant array indices (e.g. after full loop unrolling of `MultiArrayList.slice`),
-    // subsequent passes can promote the now-non-escaped local struct `.alloc`'s fields!
+    // Run up to 4 dataflow passes: if pass 1 eliminates a promotable pointer `.alloc`
+    // or folds constant branches/array indices, subsequent passes can promote
+    // newly non-escaped local struct `.alloc` fields and eliminate write-only allocs!
     var pass: u32 = 0;
-    while (pass < 3) : (pass += 1) {
+    while (pass < 4) : (pass += 1) {
         const eliminated_alloc = try dataflow.runDataflowPass(pt, air, opt_mode, is_zest, pass > 0);
         if (!eliminated_alloc) break;
     }

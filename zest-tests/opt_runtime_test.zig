@@ -1537,3 +1537,173 @@ test "u128/i128 shifts, widening multiplies, and Wyhash.hash" {
         try testing.expectEqual(expected, wyhashRuntime(seed, payload[0..len]));
     }
 }
+
+// ============================================================================
+// 12. Pure-AIR Wave: Read-Only Loop Load LICM, Const-Len Slice Specialization,
+//     and Lexer-Style Struct Slice-Field Promotion
+// ============================================================================
+
+const RoLoopCfg = struct {
+    scale: u64,
+    bias: u64,
+    data: []const u64,
+};
+
+noinline fn licmReadOnlyLoopPositive(cfg: *const RoLoopCfg) u64 {
+    var acc: u64 = 0;
+    var i: usize = 0;
+    while (i < cfg.data.len) : (i += 1) {
+        acc +%= cfg.data[i] *% cfg.scale +% cfg.bias;
+    }
+    return acc;
+}
+
+/// NEGATIVE TEST: Conditional null-pointer dereference inside a loop.
+/// The `.load` of `maybe_ptr.?` is guarded by `take_deref` and MUST NOT be hoisted
+/// unconditionally before the loop (doing so would segfault when `maybe_ptr == null`).
+noinline fn licmConditionalNullDeref(n: usize, take_deref: bool, maybe_ptr: ?*const u64) u64 {
+    var acc: u64 = 0;
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        if (take_deref) {
+            acc +%= maybe_ptr.?.*;
+        } else {
+            acc +%= i;
+        }
+    }
+    return acc;
+}
+
+/// NEGATIVE TEST: Loop with an aliasing store through `slice[dst_idx]` that aliases `slice[src_idx]`.
+/// The load of `slice[src_idx]` MUST NOT be hoisted out of the loop!
+noinline fn licmAliasingStoreNegative(n: usize, slice: []u64, src_idx: usize, dst_idx: usize) u64 {
+    var acc: u64 = 0;
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        acc +%= slice[src_idx];
+        slice[dst_idx] +%= 3;
+    }
+    return acc;
+}
+
+fn sliceLenBranch(input: []const u8) u64 {
+    if (input.len <= 16) {
+        var h: u64 = 0x100000001b3;
+        if (input.len >= 4) {
+            const first: u32 = std.mem.readInt(u32, input[0..4], .little);
+            const last: u32 = std.mem.readInt(u32, input[input.len - 4 ..][0..4], .little);
+            h ^= (@as(u64, first) << 32) | @as(u64, last);
+        } else {
+            for (input) |b| h = (h ^ b) *% 31;
+        }
+        return h +% input.len;
+    } else {
+        var h: u64 = 0xcbf29ce484222325;
+        for (input) |b| {
+            h = (h ^ b) *% 0x100000001b3;
+        }
+        return h ^ input.len;
+    }
+}
+
+noinline fn sliceLenSpecShort(arr: *const [8]u8) u64 {
+    return sliceLenBranch(arr);
+}
+
+noinline fn sliceLenSpecLong(arr: *const [64]u8) u64 {
+    return sliceLenBranch(arr);
+}
+
+noinline fn sliceLenSpecWyhashU64(key: u64) u64 {
+    return std.hash.Wyhash.hash(0, std.mem.asBytes(&key));
+}
+
+const MiniLexerState = struct {
+    pos: usize = 0,
+
+    fn skipSpaces(self: *MiniLexerState, src: []const u8) void {
+        while (self.pos < src.len) {
+            const c = src[self.pos];
+            if (c == ' ' or c == '\t' or c == '\n') {
+                self.pos += 1;
+            } else break;
+        }
+    }
+
+    fn nextWordSum(self: *MiniLexerState, src: []const u8) ?u64 {
+        self.skipSpaces(src);
+        if (self.pos >= src.len) return null;
+        var s: u64 = 0;
+        while (self.pos < src.len) {
+            const c = src[self.pos];
+            if (c == ' ' or c == '\t' or c == '\n') break;
+            s = s *% 31 +% c;
+            self.pos += 1;
+        }
+        return s;
+    }
+};
+
+noinline fn runMiniLexer(iters: usize) u64 {
+    const LexBox = struct {
+        src: []const u8,
+        state: MiniLexerState = .{},
+    };
+    var total: u64 = 0;
+    var r: usize = 0;
+    while (r < iters) : (r += 1) {
+        var lex: LexBox = .{ .src = "alpha  beta\tgamma\ndelta" };
+        while (lex.state.nextWordSum(lex.src)) |w| {
+            total +%= w;
+        }
+        // Also exercise direct struct slice-field length/ptr promotion on local `lex.src`.
+        total +%= lex.src.len;
+    }
+    return total;
+}
+
+test "pure-AIR wave: read-only loop load LICM, const-len slice spec, and lexer slice-field promotion" {
+    // 1. Read-only loop pointer-load LICM (positive)
+    const arr = [_]u64{ 3, 5, 7, 11, 13 };
+    const cfg: RoLoopCfg = .{ .scale = 4, .bias = 2, .data = &arr };
+    try testing.expectEqual(@as(u64, (3 + 5 + 7 + 11 + 13) * 4 + 5 * 2), licmReadOnlyLoopPositive(&cfg));
+
+    // 2. Conditional null-pointer dereference MUST NOT be hoisted unconditionally
+    try testing.expectEqual(@as(u64, 0 + 1 + 2 + 3 + 4), licmConditionalNullDeref(5, false, null));
+    var live_val: u64 = 42;
+    try testing.expectEqual(@as(u64, 42 * 5), licmConditionalNullDeref(5, true, &live_val));
+    try testing.expectEqual(@as(u64, 0), licmConditionalNullDeref(0, true, null));
+
+    // 3. Aliasing store inside loop MUST NOT allow hoisting `slice[src_idx]`
+    var shared = [_]u64{ 10, 99 };
+    // Iterations: reads 10, 13, 16, 19 -> sum = 58, final shared[0] = 22
+    try testing.expectEqual(@as(u64, 10 + 13 + 16 + 19), licmAliasingStoreNegative(4, &shared, 0, 0));
+    try testing.expectEqual(@as(u64, 22), shared[0]);
+
+    // 4. Constant-length slice specialization + dead-branch folding
+    const s8 = [8]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    var s64: [64]u8 = undefined;
+    for (&s64, 0..) |*b, i| b.* = @truncate(i *% 7 +% 1);
+    const rt8: []const u8 = &s8;
+    const rt64: []const u8 = &s64;
+    try testing.expectEqual(sliceLenBranch(rt8), sliceLenSpecShort(&s8));
+    try testing.expectEqual(sliceLenBranch(rt64), sliceLenSpecLong(&s64));
+
+    // Wyhash.hash(0, asBytes(&key)) specialized path must match runtime Wyhash.hash bit-for-bit
+    const test_keys = [_]u64{ 0, 1, 42, 0x0123456789abcdef, 0xffffffffffffffff };
+    for (test_keys) |k| {
+        const bytes = std.mem.toBytes(k);
+        try testing.expectEqual(wyhashRuntime(0, &bytes), sliceLenSpecWyhashU64(k));
+    }
+
+    // 5. Lexer-style struct method inlining + slice-field promotion
+    const expected_lex = comptime blk: {
+        const text = "alpha  beta\tgamma\ndelta";
+        var st: MiniLexerState = .{};
+        var sum: u64 = 0;
+        while (st.nextWordSum(text)) |w| sum +%= w;
+        sum +%= text.len;
+        break :blk sum *% 7;
+    };
+    try testing.expectEqual(expected_lex, runMiniLexer(7));
+}

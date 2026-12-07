@@ -14,11 +14,14 @@ const Zcu = @import("../Zcu.zig");
 // AIR-Level Small Function Inlining
 // ============================================================================
 
+const MAX_TINY_INLINE_INSTS: usize = 32;
 const MAX_INLINE_INSTS: usize = 96;
-const MAX_CONST_ARG_INLINE_INSTS: usize = 256;
-const MAX_INLINE_DEPTH: usize = 3;
-const MAX_INLINE_GROWTH: usize = 1024;
-const MAX_PREPARE_DEPTH: u32 = 4;
+const MAX_LOOP_INLINE_INSTS: usize = 192;
+const MAX_CONST_ARG_INLINE_INSTS: usize = 768;
+const MAX_INLINE_DEPTH: usize = 10;
+const MAX_INLINE_GROWTH: usize = 4096;
+const MAX_TINY_GROWTH: usize = 1024;
+const MAX_PREPARE_DEPTH: u32 = 12;
 
 threadlocal var prepare_depth: u32 = 0;
 
@@ -431,6 +434,7 @@ pub fn inlineSmallCalls(pt: Zcu.PerThread, func_index: InternPool.Index, air: *A
         .air = air,
         .air_instructions = air.instructions.toMultiArrayList(),
         .remaining_budget = MAX_INLINE_GROWTH,
+        .remaining_tiny_budget = MAX_TINY_GROWTH,
         .stack = undefined,
     };
     ctx.stack[0] = func_index;
@@ -438,7 +442,7 @@ pub fn inlineSmallCalls(pt: Zcu.PerThread, func_index: InternPool.Index, air: *A
         air.instructions = ctx.air_instructions.slice();
     }
 
-    try ctx.inlineBody(air.getMainBody(), 0);
+    try ctx.inlineBody(air.getMainBody(), 0, false);
 }
 
 const InlineCtx = struct {
@@ -447,6 +451,7 @@ const InlineCtx = struct {
     air: *Air,
     air_instructions: std.MultiArrayList(Air.Inst),
     remaining_budget: usize,
+    remaining_tiny_budget: usize,
     stack: [MAX_INLINE_DEPTH + 1]InternPool.Index,
 
     fn inStack(ctx: *const InlineCtx, depth: usize, func_index: InternPool.Index) bool {
@@ -456,7 +461,52 @@ const InlineCtx = struct {
         return false;
     }
 
-    fn inlineBody(ctx: *InlineCtx, body: []const Air.Inst.Index, depth: usize) Allocator.Error!void {
+    /// Returns true if `ref` is a compile-time constant scalar (int/enum/bool) or a slice
+    /// with a compile-time-known length (interned slice, `array_to_slice`, or `.slice` with
+    /// constant length, optionally wrapped in `ptr_cast`/`bit_cast`).
+    fn isConstScalarOrSliceLenArg(ctx: *const InlineCtx, ref: Air.Inst.Ref) bool {
+        const zcu = ctx.zcu;
+        const ip = &zcu.intern_pool;
+        var cur = ref;
+        var steps: u32 = 0;
+        while (steps < 4) : (steps += 1) {
+            if (cur.toInterned()) |ip_idx| {
+                if (ip_idx == .undef or ip_idx == .unreachable_value or ip.isUndef(ip_idx)) return false;
+                if (ip_idx == .bool_true or ip_idx == .bool_false) return true;
+                return switch (ip.indexToKey(ip_idx)) {
+                    .int, .enum_tag, .slice => true,
+                    else => false,
+                };
+            }
+            const idx = cur.toIndexAllowNone() orelse return false;
+            const tag = ctx.air.instructions.items(.tag)[@backingInt(idx)];
+            switch (tag) {
+                .array_to_slice => return true,
+                .slice => {
+                    const extra = ctx.air.extraData(Air.Bin, ctx.air.instructions.items(.data)[@backingInt(idx)].ty_pl.payload).data;
+                    const len_ip = extra.rhs.toInterned() orelse return false;
+                    return len_ip != .undef and len_ip != .unreachable_value and !ip.isUndef(len_ip);
+                },
+                .ptr_cast, .bit_cast => {
+                    const ty_op = ctx.air.instructions.items(.data)[@backingInt(idx)].ty_op;
+                    const dst_ty = ty_op.ty;
+                    const src_ty = ctx.air.typeOf(ty_op.operand, ip);
+                    if (dst_ty.zigTypeTag(zcu) == .pointer and dst_ty.ptrSize(zcu) == .slice and
+                        src_ty.zigTypeTag(zcu) == .pointer and src_ty.ptrSize(zcu) == .slice and
+                        dst_ty.childType(zcu).toIntern() == src_ty.childType(zcu).toIntern())
+                    {
+                        cur = ty_op.operand;
+                        continue;
+                    }
+                    return false;
+                },
+                else => return false,
+            }
+        }
+        return false;
+    }
+
+    fn inlineBody(ctx: *InlineCtx, body: []const Air.Inst.Index, depth: usize, in_loop: bool) Allocator.Error!void {
         // Copy body indices because inlining appends to `air.extra` and may reallocate it.
         const body_copy = try ctx.gpa.dupe(Air.Inst.Index, body);
         defer ctx.gpa.free(body_copy);
@@ -475,29 +525,38 @@ const InlineCtx = struct {
                     if (ctx.inStack(depth, callee_func_index)) continue;
 
                     const cached = ctx.zcu.zest_inline_cache.get(io, callee_func_index) orelse continue;
-                    if (cached.non_dbg_len > ctx.remaining_budget) continue;
+                    const is_tiny = cached.non_dbg_len <= MAX_TINY_INLINE_INSTS;
                     if (call.args.len != cached.call_arg_count) continue;
                     if (ctx.air.typeOfIndex(inst, ip).toIntern() != cached.ret_ty) continue;
 
-                    // Callees larger than `MAX_INLINE_INSTS` are only inlined when a call site
-                    // passes a compile-time constant or fixed-length `array_to_slice` argument
-                    // (which unlocks constant-condition dead-branch folding).
-                    if (cached.non_dbg_len > MAX_INLINE_INSTS) {
-                        var has_const_arg = false;
+                    // Tiered inlining budget:
+                    // - `<= MAX_INLINE_INSTS` (96): always inline.
+                    // - `<= MAX_LOOP_INLINE_INSTS` (192): inline inside loops or with any const/const-len-slice arg.
+                    // - `<= MAX_CONST_ARG_INLINE_INSTS` (768): inline when a const scalar or const-length slice arg
+                    //   is passed (unlocks constant-condition dead-branch folding, e.g. `Wyhash.hash` short path).
+                    const base_limit: usize = if (in_loop) MAX_LOOP_INLINE_INSTS else MAX_INLINE_INSTS;
+                    const is_const_spec = cached.non_dbg_len > base_limit;
+                    if (is_const_spec) {
+                        var allow_const_spec = false;
                         for (cached.arg_param_indices) |param_idx| {
                             const arg_ref = call.args[param_idx];
-                            if (arg_ref.toInterned() != null) {
-                                has_const_arg = true;
+                            if (cached.non_dbg_len <= MAX_LOOP_INLINE_INSTS and arg_ref.toInterned() != null) {
+                                allow_const_spec = true;
                                 break;
                             }
-                            if (arg_ref.toIndexAllowNone()) |arg_idx| {
-                                if (ctx.air.instructions.items(.tag)[@backingInt(arg_idx)] == .array_to_slice) {
-                                    has_const_arg = true;
-                                    break;
-                                }
+                            if (ctx.isConstScalarOrSliceLenArg(arg_ref)) {
+                                allow_const_spec = true;
+                                break;
                             }
                         }
-                        if (!has_const_arg) continue;
+                        if (!allow_const_spec) continue;
+                    }
+
+                    const budget_cost: usize = if (is_const_spec) @min(cached.non_dbg_len, 256) else cached.non_dbg_len;
+                    if (is_tiny) {
+                        if (budget_cost > ctx.remaining_budget and cached.non_dbg_len > ctx.remaining_tiny_budget) continue;
+                    } else {
+                        if (budget_cost > ctx.remaining_budget) continue;
                     }
 
                     var types_ok = true;
@@ -513,23 +572,29 @@ const InlineCtx = struct {
                     defer ctx.gpa.free(args_copy);
 
                     try ctx.spliceCallee(inst, args_copy, cached);
-                    ctx.remaining_budget -= cached.non_dbg_len;
+                    if (budget_cost <= ctx.remaining_budget) {
+                        ctx.remaining_budget -= budget_cost;
+                    } else {
+                        ctx.remaining_tiny_budget -= cached.non_dbg_len;
+                    }
 
                     // Recurse into the newly inlined `.block` body for nested inlining (A -> B -> C).
                     ctx.air.instructions = ctx.air_instructions.slice();
                     ctx.stack[depth + 1] = callee_func_index;
-                    try ctx.inlineBody(ctx.air.unwrapBlock(inst).body, depth + 1);
+                    try ctx.inlineBody(ctx.air.unwrapBlock(inst).body, depth + 1, in_loop);
                 },
-                .block, .loop => try ctx.inlineBody(ctx.air.unwrapBlock(inst).body, depth),
-                .dbg_inline_block => try ctx.inlineBody(ctx.air.unwrapDbgBlock(inst).body, depth),
+                .block => try ctx.inlineBody(ctx.air.unwrapBlock(inst).body, depth, in_loop),
+                .loop => try ctx.inlineBody(ctx.air.unwrapBlock(inst).body, depth, true),
+                .dbg_inline_block => try ctx.inlineBody(ctx.air.unwrapDbgBlock(inst).body, depth, in_loop),
                 .cond_br => {
                     const cb = ctx.air.unwrapCondBr(inst);
                     const else_copy = try ctx.gpa.dupe(Air.Inst.Index, cb.else_body);
                     defer ctx.gpa.free(else_copy);
-                    try ctx.inlineBody(cb.then_body, depth);
-                    try ctx.inlineBody(else_copy, depth);
+                    try ctx.inlineBody(cb.then_body, depth, in_loop);
+                    try ctx.inlineBody(else_copy, depth, in_loop);
                 },
                 .switch_br, .loop_switch_br => {
+                    const next_in_loop = in_loop or (tag == .loop_switch_br);
                     const sw = ctx.air.unwrapSwitch(inst);
                     var bodies: std.ArrayListUnmanaged([]Air.Inst.Index) = .empty;
                     defer {
@@ -545,11 +610,11 @@ const InlineCtx = struct {
                         try bodies.append(ctx.gpa, try ctx.gpa.dupe(Air.Inst.Index, eb));
                     }
                     for (bodies.items) |b| {
-                        try ctx.inlineBody(b, depth);
+                        try ctx.inlineBody(b, depth, next_in_loop);
                     }
                 },
-                .@"try", .try_cold => try ctx.inlineBody(ctx.air.unwrapTry(inst).else_body, depth),
-                .try_ptr, .try_ptr_cold => try ctx.inlineBody(ctx.air.unwrapTryPtr(inst).else_body, depth),
+                .@"try", .try_cold => try ctx.inlineBody(ctx.air.unwrapTry(inst).else_body, depth, in_loop),
+                .try_ptr, .try_ptr_cold => try ctx.inlineBody(ctx.air.unwrapTryPtr(inst).else_body, depth, in_loop),
                 else => {},
             }
         }

@@ -71,6 +71,14 @@ pub fn tryMatchConstSwitch(opt: *const DataflowCtx, sw: Air.UnwrappedSwitch) All
     return null;
 }
 
+pub fn getConstU128(zcu: *const Zcu, ref: Air.Inst.Ref) ?u128 {
+    const ip = &zcu.intern_pool;
+    const ip_idx = ref.toInterned() orelse return null;
+    if (!isConcreteIntKey(ip, ip_idx)) return null;
+    var space: Value.BigIntSpace = undefined;
+    return Value.fromInterned(ip_idx).toBigInt(&space, zcu).toInt(u128) catch null;
+}
+
 pub fn getConstU64(zcu: *const Zcu, ref: Air.Inst.Ref) ?u64 {
     const ip = &zcu.intern_pool;
     const ip_idx = ref.toInterned() orelse return null;
@@ -297,6 +305,15 @@ pub fn tryFoldAlgebraic(opt: *const DataflowCtx, inst: Air.Inst.Index) Allocator
                 if (isZeroInt(opt, bin.rhs)) return bin.rhs;
                 if (isZeroInt(opt, bin.lhs)) return bin.lhs;
 
+                const info = lhs_ty.intInfo(zcu);
+                if (tag == .mul_wrap and info.signedness == .unsigned and info.bits == 128) {
+                    if (getConstU128(zcu, bin.lhs)) |a| {
+                        if (getConstU128(zcu, bin.rhs)) |b| {
+                            return try opt.pt.intRef(lhs_ty, a *% b);
+                        }
+                    }
+                }
+
                 // Strength-reduce `mul` / `mul_wrap` by a power of 2 to `shl` in-place.
                 if (tag == .mul or tag == .mul_wrap) {
                     const bits = lhs_ty.intInfo(zcu).bits;
@@ -490,13 +507,40 @@ pub fn tryFoldAlgebraic(opt: *const DataflowCtx, inst: Air.Inst.Index) Allocator
                             }
                         }
                     }
+                } else if (info.signedness == .unsigned and info.bits == 128) {
+                    if (getConstU128(zcu, bin.lhs)) |a| {
+                        if (getConstU64(zcu, bin.rhs)) |b| {
+                            if (b < 128) {
+                                const shift: u7 = @intCast(b);
+                                switch (tag) {
+                                    .shl, .shl_exact => return try opt.pt.intRef(lhs_ty, a << shift),
+                                    .shr, .shr_exact => return try opt.pt.intRef(lhs_ty, a >> shift),
+                                    else => {},
+                                }
+                            }
+                        }
+                    }
                 }
             }
         },
         .bit_cast => {
             const ty_op = data.ty_op;
-            if (opt.air.typeOf(ty_op.operand, ip).toIntern() == ty_op.ty.toIntern()) {
+            const src_ty = opt.air.typeOf(ty_op.operand, ip);
+            if (src_ty.toIntern() == ty_op.ty.toIntern()) {
                 return ty_op.operand;
+            }
+            if (ty_op.ty.zigTypeTag(zcu) == .int and src_ty.zigTypeTag(zcu) == .int) {
+                const dst_info = ty_op.ty.intInfo(zcu);
+                const src_info = src_ty.intInfo(zcu);
+                if (dst_info.bits == src_info.bits and
+                    dst_info.signedness == .unsigned and
+                    src_info.signedness == .unsigned and
+                    dst_info.bits <= 64)
+                {
+                    if (getConstU64(zcu, ty_op.operand)) |val| {
+                        return try opt.pt.intRef(ty_op.ty, val);
+                    }
+                }
             }
         },
         .int_cast => {
@@ -517,36 +561,32 @@ pub fn tryFoldAlgebraic(opt: *const DataflowCtx, inst: Air.Inst.Index) Allocator
                 }
             }
         },
-        .slice_ptr => {
+        .trunc => {
             const ty_op = data.ty_op;
-            if (ty_op.operand.toIndexAllowNone()) |op_idx| {
-                if (opt.air.instructions.items(.tag)[@backingInt(op_idx)] == .slice) {
-                    const extra = opt.air.extraData(Air.Bin, opt.air.instructions.items(.data)[@backingInt(op_idx)].ty_pl.payload).data;
-                    if (opt.air.typeOf(extra.lhs, ip).toIntern() == ty_op.ty.toIntern()) {
-                        return extra.lhs;
+            const src_ty = opt.air.typeOf(ty_op.operand, ip);
+            if (ty_op.ty.zigTypeTag(zcu) == .int and src_ty.zigTypeTag(zcu) == .int) {
+                const dst_info = ty_op.ty.intInfo(zcu);
+                const src_info = src_ty.intInfo(zcu);
+                if (dst_info.signedness == .unsigned and src_info.signedness == .unsigned and
+                    dst_info.bits <= 64 and src_info.bits <= 128)
+                {
+                    if (getConstU128(zcu, ty_op.operand)) |val| {
+                        const mask: u64 = if (dst_info.bits == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(dst_info.bits)) - 1;
+                        return try opt.pt.intRef(ty_op.ty, @as(u64, @truncate(val)) & mask);
                     }
                 }
             }
         },
+        .slice_ptr => {
+            const ty_op = data.ty_op;
+            if (tryGetSlicePtr(opt, ty_op.operand, ty_op.ty)) |ptr_ref| {
+                return ptr_ref;
+            }
+        },
         .slice_len => {
             const ty_op = data.ty_op;
-            if (ty_op.operand.toIndexAllowNone()) |op_idx| {
-                const op_tag = opt.air.instructions.items(.tag)[@backingInt(op_idx)];
-                if (op_tag == .slice) {
-                    const extra = opt.air.extraData(Air.Bin, opt.air.instructions.items(.data)[@backingInt(op_idx)].ty_pl.payload).data;
-                    if (opt.air.typeOf(extra.rhs, ip).toIntern() == .usize_type) {
-                        return extra.rhs;
-                    }
-                } else if (op_tag == .array_to_slice) {
-                    const arr_ptr_ref = opt.air.instructions.items(.data)[@backingInt(op_idx)].ty_op.operand;
-                    const arr_ptr_ty = opt.air.typeOf(arr_ptr_ref, ip);
-                    if (arr_ptr_ty.zigTypeTag(zcu) == .pointer and arr_ptr_ty.ptrSize(zcu) == .one) {
-                        const arr_ty = arr_ptr_ty.childType(zcu);
-                        if (arr_ty.zigTypeTag(zcu) == .array) {
-                            return try opt.pt.intRef(Type.usize, arr_ty.arrayLen(zcu));
-                        }
-                    }
-                }
+            if (try tryGetSliceLen(opt, ty_op.operand)) |len_ref| {
+                return len_ref;
             }
         },
         .agg_field_val => {
@@ -775,4 +815,106 @@ pub fn resolveConstPtrIp(ip: *const InternPool, ptr_ip: InternPool.Index, depth:
         },
         else => return null,
     }
+}
+
+pub fn tryGetSlicePtr(opt: *const DataflowCtx, slice_ref: Air.Inst.Ref, expected_ty: Type) ?Air.Inst.Ref {
+    const zcu = opt.pt.zcu;
+    const ip = &zcu.intern_pool;
+    var cur = slice_ref;
+    var steps: u32 = 0;
+    while (steps < 4) : (steps += 1) {
+        cur = opt.resolve(cur);
+        if (cur.toInterned()) |op_ip| {
+            if (op_ip != .undef and op_ip != .unreachable_value and !ip.isUndef(op_ip)) {
+                if (ip.indexToKey(op_ip) == .slice) {
+                    const ptr_ref = Air.internedToRef(ip.indexToKey(op_ip).slice.ptr);
+                    if (opt.air.typeOf(ptr_ref, ip).toIntern() == expected_ty.toIntern()) {
+                        return ptr_ref;
+                    }
+                }
+            }
+            return null;
+        }
+        const op_idx = cur.toIndexAllowNone() orelse return null;
+        const op_tag = opt.air.instructions.items(.tag)[@backingInt(op_idx)];
+        if (op_tag == .slice) {
+            const extra = opt.air.extraData(Air.Bin, opt.air.instructions.items(.data)[@backingInt(op_idx)].ty_pl.payload).data;
+            const ptr_ref = opt.resolve(extra.lhs);
+            if (opt.air.typeOf(ptr_ref, ip).toIntern() == expected_ty.toIntern()) {
+                return ptr_ref;
+            }
+            return null;
+        } else if (op_tag == .ptr_cast or op_tag == .bit_cast) {
+            const cast_op = opt.air.instructions.items(.data)[@backingInt(op_idx)].ty_op;
+            const dst_ty = cast_op.ty;
+            const src_ty = opt.air.typeOf(cast_op.operand, ip);
+            if (dst_ty.zigTypeTag(zcu) == .pointer and dst_ty.ptrSize(zcu) == .slice and
+                src_ty.zigTypeTag(zcu) == .pointer and src_ty.ptrSize(zcu) == .slice and
+                dst_ty.childType(zcu).toIntern() == src_ty.childType(zcu).toIntern())
+            {
+                cur = cast_op.operand;
+                continue;
+            }
+            return null;
+        } else {
+            return null;
+        }
+    }
+    return null;
+}
+
+pub fn tryGetSliceLen(opt: *const DataflowCtx, slice_ref: Air.Inst.Ref) Allocator.Error!?Air.Inst.Ref {
+    const zcu = opt.pt.zcu;
+    const ip = &zcu.intern_pool;
+    var cur = slice_ref;
+    var steps: u32 = 0;
+    while (steps < 4) : (steps += 1) {
+        cur = opt.resolve(cur);
+        if (cur.toInterned()) |op_ip| {
+            if (op_ip != .undef and op_ip != .unreachable_value and !ip.isUndef(op_ip)) {
+                if (ip.indexToKey(op_ip) == .slice) {
+                    const len_ref = Air.internedToRef(ip.indexToKey(op_ip).slice.len);
+                    if (opt.air.typeOf(len_ref, ip).toIntern() == .usize_type) {
+                        return len_ref;
+                    }
+                }
+            }
+            return null;
+        }
+        const op_idx = cur.toIndexAllowNone() orelse return null;
+        const op_tag = opt.air.instructions.items(.tag)[@backingInt(op_idx)];
+        if (op_tag == .slice) {
+            const extra = opt.air.extraData(Air.Bin, opt.air.instructions.items(.data)[@backingInt(op_idx)].ty_pl.payload).data;
+            const len_ref = opt.resolve(extra.rhs);
+            if (opt.air.typeOf(len_ref, ip).toIntern() == .usize_type) {
+                return len_ref;
+            }
+            return null;
+        } else if (op_tag == .array_to_slice) {
+            const arr_ptr_ref = opt.resolve(opt.air.instructions.items(.data)[@backingInt(op_idx)].ty_op.operand);
+            const arr_ptr_ty = opt.air.typeOf(arr_ptr_ref, ip);
+            if (arr_ptr_ty.zigTypeTag(zcu) == .pointer and arr_ptr_ty.ptrSize(zcu) == .one) {
+                const arr_ty = arr_ptr_ty.childType(zcu);
+                if (arr_ty.zigTypeTag(zcu) == .array) {
+                    return try opt.pt.intRef(Type.usize, arr_ty.arrayLen(zcu));
+                }
+            }
+            return null;
+        } else if (op_tag == .ptr_cast or op_tag == .bit_cast) {
+            const cast_op = opt.air.instructions.items(.data)[@backingInt(op_idx)].ty_op;
+            const dst_ty = cast_op.ty;
+            const src_ty = opt.air.typeOf(cast_op.operand, ip);
+            if (dst_ty.zigTypeTag(zcu) == .pointer and dst_ty.ptrSize(zcu) == .slice and
+                src_ty.zigTypeTag(zcu) == .pointer and src_ty.ptrSize(zcu) == .slice and
+                dst_ty.childType(zcu).toIntern() == src_ty.childType(zcu).toIntern())
+            {
+                cur = cast_op.operand;
+                continue;
+            }
+            return null;
+        } else {
+            return null;
+        }
+    }
+    return null;
 }
