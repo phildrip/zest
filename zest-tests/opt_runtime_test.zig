@@ -6747,3 +6747,112 @@ noinline fn zssaM8CmpCaptureCaller() u64 {
     alias.* = 20;
     return x;
 }
+
+// ============================================================================
+// ZestSSA M9 tests: SIB addressing, 3-addr LEA/imul_imm, fused zext(load),
+// dense jump tables, emitCopyTyped (.error_union & small struct), hole coalescing
+// ============================================================================
+
+const ZssaM9Err = error{ BadInput, Overflow };
+
+const ZssaM9Triple = struct {
+    a: u32,
+    b: u32,
+    c: u32,
+};
+
+noinline fn zssaM9SibAndLea(xs: []u64, bs: []const u8, k: u64) u64 {
+    var sum: u64 = 0;
+    var i: usize = 0;
+    while (i + 3 < xs.len and i + 3 < bs.len) : (i += 2) {
+        // Exercises scale=8 SIB + disp, scale=1 SIB + disp, fused zext(load.i8),
+        // lea_scale (*3, *5, *9), imul_imm (*31), and lea_add_imm!
+        const v0 = xs[i] *% 3 +% xs[i + 1] *% 5 +% xs[i + 2] *% 9;
+        const bsum: u64 = @as(u64, bs[i]) +% @as(u64, bs[i + 1]) *% 31 +% @as(u64, bs[i + 2]);
+        xs[i] = v0 +% bsum +% k;
+        sum +%= xs[i];
+    }
+    return sum +% @as(u64, i);
+}
+
+noinline fn zssaM9JumpTableNonZeroMin(x: u32) u64 {
+    return switch (x) {
+        10 => 101,
+        11 => 202,
+        12 => 303,
+        13 => 404,
+        14 => 505,
+        16...18 => 707,
+        else => 999,
+    };
+}
+
+noinline fn zssaM9TypedCopyEu(t: ZssaM9Triple, fail_mode: u8) ZssaM9Err!i64 {
+    const copy: ZssaM9Triple = t;
+    if (fail_mode == 1) return error.BadInput;
+    if (fail_mode == 2) return error.Overflow;
+    return @as(i64, copy.a) * 3 + @as(i64, copy.b) * 5 + @as(i64, copy.c) * 9;
+}
+
+test "ZestSSA M9 regressions: SIB+LEA+imul_imm+zext(load), non-zero min jump table, typed error_union/struct copy" {
+    var xs = [_]u64{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const bs = [_]u8{ 10, 20, 30, 40, 50, 60, 70, 80 };
+    var exp_xs = xs;
+    var exp_sum: u64 = 0;
+    var i: usize = 0;
+    while (i + 3 < exp_xs.len) : (i += 2) {
+        const v0 = exp_xs[i] *% 3 +% exp_xs[i + 1] *% 5 +% exp_xs[i + 2] *% 9;
+        const bsum: u64 = @as(u64, bs[i]) +% @as(u64, bs[i + 1]) *% 31 +% @as(u64, bs[i + 2]);
+        exp_xs[i] = v0 +% bsum +% 17;
+        exp_sum +%= exp_xs[i];
+    }
+    try testing.expectEqual(exp_sum +% @as(u64, i), zssaM9SibAndLea(&xs, &bs, 17));
+    try testing.expectEqualSlices(u64, &exp_xs, &xs);
+
+    // Jump table with min_lo = 10, gap at 15, range 16..18, underflow <10, overflow >18!
+    try testing.expectEqual(@as(u64, 999), zssaM9JumpTableNonZeroMin(0));
+    try testing.expectEqual(@as(u64, 999), zssaM9JumpTableNonZeroMin(9));
+    try testing.expectEqual(@as(u64, 101), zssaM9JumpTableNonZeroMin(10));
+    try testing.expectEqual(@as(u64, 202), zssaM9JumpTableNonZeroMin(11));
+    try testing.expectEqual(@as(u64, 303), zssaM9JumpTableNonZeroMin(12));
+    try testing.expectEqual(@as(u64, 404), zssaM9JumpTableNonZeroMin(13));
+    try testing.expectEqual(@as(u64, 505), zssaM9JumpTableNonZeroMin(14));
+    try testing.expectEqual(@as(u64, 999), zssaM9JumpTableNonZeroMin(15));
+    try testing.expectEqual(@as(u64, 707), zssaM9JumpTableNonZeroMin(16));
+    try testing.expectEqual(@as(u64, 707), zssaM9JumpTableNonZeroMin(17));
+    try testing.expectEqual(@as(u64, 707), zssaM9JumpTableNonZeroMin(18));
+    try testing.expectEqual(@as(u64, 999), zssaM9JumpTableNonZeroMin(19));
+    try testing.expectEqual(@as(u64, 999), zssaM9JumpTableNonZeroMin(0xffff_ffff));
+
+    // Typed copy on `.error_union` + `.@"struct"` (ok + both error paths!)
+    try testing.expectEqual(@as(i64, 10 * 3 + 20 * 5 + 30 * 9), try zssaM9TypedCopyEu(.{ .a = 10, .b = 20, .c = 30 }, 0));
+    try testing.expectError(error.BadInput, zssaM9TypedCopyEu(.{ .a = 1, .b = 2, .c = 3 }, 1));
+    try testing.expectError(error.Overflow, zssaM9TypedCopyEu(.{ .a = 1, .b = 2, .c = 3 }, 2));
+
+    // Neon M9 #1: comptime fields inside `.auto` structs and tuples must NOT be copied at runtime!
+    var arr: [8]ZssaM9TupleWithComptime = .{ .{1}, .{2}, .{3}, .{4}, .{5}, .{6}, .{7}, .{8} };
+    const src_t: ZssaM9TupleWithComptime = .{42};
+    zssaM9CopyTuple(&arr[0], &src_t);
+    try testing.expectEqual(@as(u8, 42), arr[0][0]);
+    try testing.expectEqual(@as(u8, 2), arr[1][0]);
+    try testing.expectEqual(@as(u8, 3), arr[2][0]);
+    try testing.expectEqual(@as(u8, 7), arr[6][0]);
+    try testing.expectEqual(@as(u8, 8), arr[7][0]);
+
+    var ds: ZssaM9StructWithComptime = .{ .a = 0, .b = 0 };
+    const ss: ZssaM9StructWithComptime = .{ .a = 9, .b = 1234 };
+    zssaM9CopyComptimeStruct(&ds, &ss);
+    try testing.expectEqual(@as(u8, 9), ds.a);
+    try testing.expectEqual(@as(u16, 1234), ds.b);
+}
+
+const ZssaM9TupleWithComptime = struct { u8, comptime u64 = 0xdead_beef };
+const ZssaM9StructWithComptime = struct { a: u8, comptime tag: u64 = 0xcafe_babe, b: u16 };
+
+noinline fn zssaM9CopyTuple(dst: *ZssaM9TupleWithComptime, src: *const ZssaM9TupleWithComptime) void {
+    dst.* = src.*;
+}
+
+noinline fn zssaM9CopyComptimeStruct(dst: *ZssaM9StructWithComptime, src: *const ZssaM9StructWithComptime) void {
+    dst.* = src.*;
+}

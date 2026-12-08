@@ -503,6 +503,90 @@ const LowerCtx = struct {
         return self.allocTempSlot(size, align_bytes);
     }
 
+    /// Copies a typed aggregate from `src_ptr` to `dst_ptr`, preferring field-exact
+    /// scalar loads/stores for `.error_union` and small non-packed `.auto` structs so:
+    /// 1) M5 byte-slice SROA + mem2reg promotes temp aggregate slots to pure SSA regs, and
+    /// 2) x86_64 never suffers store-to-load forwarding stalls across mixed widths (e.g. i16 -> i64).
+    fn emitCopyTyped(
+        self: *LowerCtx,
+        dst_ptr: InstId,
+        src_ptr: InstId,
+        ty: Type,
+        dst_flags: MemFlags,
+        src_flags: MemFlags,
+    ) LowerError!void {
+        const zcu = self.zcu;
+        switch (ty.zigTypeTag(zcu)) {
+            .error_union => {
+                const payload_ty = ty.errorUnionPayload(zcu);
+                if (self.errIntTy()) |err_sty| {
+                    const err_off = codegen.errUnionErrorOffset(payload_ty, zcu);
+                    const pay_off = codegen.errUnionPayloadOffset(payload_ty, zcu);
+                    if (err_off <= std.math.maxInt(i32) and pay_off <= std.math.maxInt(i32)) {
+                        if (!payload_ty.hasRuntimeBits(zcu)) {
+                            const err_v = try self.func.appendInst(self.gpa, self.cur_bb, .load, err_sty, .{
+                                .load = .{ .ptr = src_ptr, .off = @intCast(err_off), .flags = subFlags(src_flags, err_off) },
+                            });
+                            _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                                .store = .{ .ptr = dst_ptr, .val = err_v, .off = @intCast(err_off), .flags = subFlags(dst_flags, err_off) },
+                            });
+                            return;
+                        } else if (self.mapScalarType(payload_ty)) |pay_sty| {
+                            const pay_v = try self.func.appendInst(self.gpa, self.cur_bb, .load, pay_sty, .{
+                                .load = .{ .ptr = src_ptr, .off = @intCast(pay_off), .flags = subFlags(src_flags, pay_off) },
+                            });
+                            _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                                .store = .{ .ptr = dst_ptr, .val = pay_v, .off = @intCast(pay_off), .flags = subFlags(dst_flags, pay_off) },
+                            });
+                            const err_v = try self.func.appendInst(self.gpa, self.cur_bb, .load, err_sty, .{
+                                .load = .{ .ptr = src_ptr, .off = @intCast(err_off), .flags = subFlags(src_flags, err_off) },
+                            });
+                            _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                                .store = .{ .ptr = dst_ptr, .val = err_v, .off = @intCast(err_off), .flags = subFlags(dst_flags, err_off) },
+                            });
+                            return;
+                        }
+                    }
+                }
+            },
+            .@"struct" => {
+                if (ty.containerLayout(zcu) == .auto) {
+                    const fcount = ty.structFieldCount(zcu);
+                    if (fcount > 0 and fcount <= 4) {
+                        var all_scalar = true;
+                        for (0..fcount) |fi| {
+                            if (ty.structFieldIsComptime(fi, zcu)) continue;
+                            const fty = ty.fieldType(fi, zcu);
+                            if (!fty.hasRuntimeBits(zcu)) continue;
+                            if (self.mapScalarType(fty) == null or ty.structFieldOffset(fi, zcu) > std.math.maxInt(i32)) {
+                                all_scalar = false;
+                                break;
+                            }
+                        }
+                        if (all_scalar) {
+                            for (0..fcount) |fi| {
+                                if (ty.structFieldIsComptime(fi, zcu)) continue;
+                                const fty = ty.fieldType(fi, zcu);
+                                if (!fty.hasRuntimeBits(zcu)) continue;
+                                const fsty = self.mapScalarType(fty).?;
+                                const foff = ty.structFieldOffset(fi, zcu);
+                                const fv = try self.func.appendInst(self.gpa, self.cur_bb, .load, fsty, .{
+                                    .load = .{ .ptr = src_ptr, .off = @intCast(foff), .flags = subFlags(src_flags, foff) },
+                                });
+                                _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                                    .store = .{ .ptr = dst_ptr, .val = fv, .off = @intCast(foff), .flags = subFlags(dst_flags, foff) },
+                                });
+                            }
+                            return;
+                        }
+                    }
+                }
+            },
+            else => {},
+        }
+        try self.emitCopyBytes(dst_ptr, src_ptr, ty.abiSize(zcu), dst_flags, src_flags);
+    }
+
     /// Copies `size` bytes from `src_ptr` to `dst_ptr`.
     /// For `size <= 64`, emits unrolled 8/4/2/1-byte scalar loads/stores so M5 SROA + mem2reg
     /// can completely eliminate non-escaping aggregate slots into pure SSA registers!
@@ -625,7 +709,7 @@ const LowerCtx = struct {
             else
                 return self.fail("load_neg_off");
             const align_b = ty.abiAlignment(zcu).toByteUnits() orelse 1;
-            try self.emitCopyBytes(slot_ptr, src_ptr, ty.abiSize(zcu), memFlagsForAlign(align_b, false), flags);
+            try self.emitCopyTyped(slot_ptr, src_ptr, ty, memFlagsForAlign(align_b, false), flags);
             return .{ .mem = .{ .ptr = slot_ptr, .ty = ty } };
         }
         return self.fail("load_ty");
@@ -681,7 +765,7 @@ const LowerCtx = struct {
                 else
                     return self.fail("store_neg_off");
                 const src_align = ty.abiAlignment(zcu).toByteUnits() orelse 1;
-                try self.emitCopyBytes(dst_ptr, m.ptr, ty.abiSize(zcu), flags, memFlagsForAlign(src_align, false));
+                try self.emitCopyTyped(dst_ptr, m.ptr, ty, flags, memFlagsForAlign(src_align, false));
             },
             .none => return self.fail("store_none"),
         }

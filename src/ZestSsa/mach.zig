@@ -206,7 +206,9 @@ pub const VInstFlags = packed struct(u8) {
     is_move: bool = false,
     is_ret: bool = false,
     is_hoistable: bool = false,
-    _pad: u3 = 0,
+    /// Pure, zero-use, zero-clobber, scratch-free single-def op that RA may rematerialize instead of spilling.
+    is_remat: bool = false,
+    _pad: u2 = 0,
 };
 
 /// Generic virtual machine instruction.

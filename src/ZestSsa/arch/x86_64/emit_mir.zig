@@ -32,6 +32,11 @@ const JmpPatch = struct {
     target: MBlockId,
 };
 
+const TablePatch = struct {
+    table_idx: usize,
+    target: MBlockId,
+};
+
 pub const EmitError = error{
     Unsupported,
 } || Allocator.Error;
@@ -44,6 +49,7 @@ pub fn emitMir(
     has_avx: bool,
     strip: bool,
     needs_stack_probe: bool,
+    allow_jump_table: bool,
 ) EmitError!Mir {
     const vfunc = &isel_res.vfunc;
     const num_blocks = vfunc.blocks.items.len;
@@ -98,12 +104,16 @@ pub fn emitMir(
     const raw_local_bytes: u32 = frame_cursor - @as(u32, @intCast(saved_bytes));
     const has_call_stack = ssa_func.call_stack_bytes > 0;
     const has_frame = (saved_gp.len > 0) or (raw_local_bytes > 0) or isel_res.has_calls or isel_res.has_arg_addr or has_call_stack;
+    // Zig `.auto` ABI requires 32-byte aligned `rsp` before calls on AVX targets (callees may
+    // allocate 32-byte aligned `@Vector` locals relative to `rbp`).
     const base_stack_align: u32 = if (has_avx) 32 else 16;
     if (ssa_func.call_stack_align == 0 or ssa_func.call_stack_align > 64 or !std.math.isPowerOfTwo(ssa_func.call_stack_align)) {
         return error.Unsupported;
     }
     const stack_align: u32 = @max(base_stack_align, @as(u32, ssa_func.call_stack_align));
-    const sub_rsp_bytes: u32 = if (raw_local_bytes > 0)
+    // Keep `(saved_bytes + sub_rsp_bytes)` 16-byte aligned whenever we have locals OR calls!
+    const need_16b_pad = (raw_local_bytes > 0) or ((isel_res.has_calls or has_call_stack) and (saved_gp.len % 2 != 0));
+    const sub_rsp_bytes: u32 = if (need_16b_pad)
         std.mem.alignForward(u32, frame_cursor, 16) - @as(u32, @intCast(saved_bytes))
     else
         0;
@@ -111,6 +121,7 @@ pub fn emitMir(
         std.mem.alignForward(u32, ssa_func.call_stack_bytes, stack_align)
     else
         0;
+    const needs_dynamic_align = (isel_res.has_calls or has_call_stack) and stack_align > 16;
     const max_stack_frame: u64 = if (needs_stack_probe) 4096 else 262144;
     if (@as(u64, sub_rsp_bytes) + @as(u64, call_stack_aligned) > max_stack_frame) return error.Unsupported;
 
@@ -141,8 +152,11 @@ pub fn emitMir(
         .saved_gp = saved_gp,
         .saved_bytes = saved_bytes,
         .sub_rsp_bytes = sub_rsp_bytes,
+        .call_stack_aligned = call_stack_aligned,
         .has_frame = has_frame,
         .has_calls = isel_res.has_calls or has_call_stack,
+        .needs_dynamic_align = needs_dynamic_align,
+        .allow_jump_table = allow_jump_table,
         .stack_align = stack_align,
     };
     errdefer e.deinit();
@@ -161,14 +175,18 @@ pub fn emitMir(
         for (saved_gp) |reg| {
             try e.asmR(.{ ._, .push }, reg);
         }
-        if (sub_rsp_bytes > 0) {
-            try e.asmRI_s(.{ ._, .sub }, .rsp, @intCast(sub_rsp_bytes));
-        }
-        if (isel_res.has_calls or has_call_stack) {
-            // Ensure rsp is aligned to `stack_align` (16B SSE / 32B AVX / call arg align) before any call.
+        if (needs_dynamic_align) {
+            if (sub_rsp_bytes > 0) {
+                try e.asmRI_s(.{ ._, .sub }, .rsp, @intCast(sub_rsp_bytes));
+            }
             try e.asmRI_s(.{ ._, .@"and" }, .rsp, -@as(i32, @intCast(stack_align)));
             if (call_stack_aligned > 0) {
                 try e.asmRI_s(.{ ._, .sub }, .rsp, @intCast(call_stack_aligned));
+            }
+        } else {
+            const total_sub: u32 = sub_rsp_bytes + call_stack_aligned;
+            if (total_sub > 0) {
+                try e.asmRI_s(.{ ._, .sub }, .rsp, @intCast(total_sub));
             }
         }
     }
@@ -180,6 +198,9 @@ pub fn emitMir(
 
     var patches: std.ArrayListUnmanaged(JmpPatch) = .empty;
     defer patches.deinit(gpa);
+
+    var table_patches: std.ArrayListUnmanaged(TablePatch) = .empty;
+    defer table_patches.deinit(gpa);
 
     for (alloc.rpo_blocks, 0..) |bid, rpo_idx| {
         const next_bid: ?MBlockId = if (rpo_idx + 1 < alloc.rpo_blocks.len)
@@ -195,12 +216,13 @@ pub fn emitMir(
 
         const blk = vfunc.blockConst(bid);
         for (blk.insts.items) |iid| {
+            if (alloc.isInstRematSkipped(vfunc, iid)) continue;
             const inst = vfunc.insts.items[iid.index()];
             if (inst.flags.is_terminator and blk.succs.items.len == 1) {
                 try e.emitEdits(alloc.edgeEdits(bid, 0));
             }
             try e.emitEdits(alloc.beforeInstEdits(iid));
-            try e.emitVInst(bid, iid, next_bid, &patches);
+            try e.emitVInst(bid, iid, next_bid, &patches, &table_patches);
             try e.emitEdits(alloc.afterInstEdits(iid));
         }
 
@@ -223,14 +245,25 @@ pub fn emitMir(
             break;
         }
     }
+    if (!needs_tail_ud2) {
+        for (table_patches.items) |tp| {
+            if (block_mir_start[tp.target.index()] >= e.insts.len) {
+                needs_tail_ud2 = true;
+                break;
+            }
+        }
+    }
     if (needs_tail_ud2) {
         try e.asmNone(.{ ._2, .ud });
     }
 
-    // 6. Patch jump targets.
+    // 6. Patch jump targets & jump tables.
     const inst_datas = e.insts.items(.data);
     for (patches.items) |p| {
         inst_datas[p.mir_idx].inst.inst = block_mir_start[p.target.index()];
+    }
+    for (table_patches.items) |tp| {
+        e.table.items[tp.table_idx] = block_mir_start[tp.target.index()];
     }
 
     // Terminate `.debug_line` sequence when debug info is enabled (`!strip`).
@@ -242,14 +275,16 @@ pub fn emitMir(
         });
     }
 
-    // Allocate/shrink `extra` BEFORE detaching `e.insts` so OOM never leaks `instructions`.
+    // Allocate/shrink `extra` and `table` BEFORE detaching `e.insts` so OOM never leaks.
     const extra_owned = try e.extra.toOwnedSlice(gpa);
+    errdefer gpa.free(extra_owned);
+    const table_owned = try e.table.toOwnedSlice(gpa);
     return .{
         .instructions = e.insts.toOwnedSlice(),
         .extra = extra_owned,
         .string_bytes = &.{},
         .locals = &.{},
-        .table = &.{},
+        .table = table_owned,
         .frame_locs = .empty,
         .trace_origins = &.{},
     };
@@ -265,16 +300,21 @@ const Emitter = struct {
     saved_gp: []const Register,
     saved_bytes: i32,
     sub_rsp_bytes: u32,
+    call_stack_aligned: u32,
     has_frame: bool,
     has_calls: bool,
+    needs_dynamic_align: bool,
+    allow_jump_table: bool,
     stack_align: u32,
 
     insts: std.MultiArrayList(Mir.Inst) = .empty,
     extra: std.ArrayListUnmanaged(u32) = .empty,
+    table: std.ArrayListUnmanaged(Mir.Inst.Index) = .empty,
 
     fn deinit(self: *Emitter) void {
         self.insts.deinit(self.gpa);
         self.extra.deinit(self.gpa);
+        self.table.deinit(self.gpa);
     }
 
     fn addInst(self: *Emitter, inst: Mir.Inst) Allocator.Error!Mir.Inst.Index {
@@ -340,6 +380,14 @@ const Emitter = struct {
         });
     }
 
+    fn asmRRI_s(self: *Emitter, tag: Mir.Inst.FixedTag, r1: Register, r2: Register, imm: i32) Allocator.Error!void {
+        _ = try self.addInst(.{
+            .tag = tag[1],
+            .ops = .rri_s,
+            .data = .{ .rri = .{ .fixes = tag[0], .r1 = r1, .r2 = r2, .i = @bitCast(imm) } },
+        });
+    }
+
     fn asmRI_s(self: *Emitter, tag: Mir.Inst.FixedTag, r1: Register, imm: i32) Allocator.Error!void {
         _ = try self.addInst(.{
             .tag = tag[1],
@@ -380,6 +428,15 @@ const Emitter = struct {
             .tag = tag[1],
             .ops = .mr,
             .data = .{ .rx = .{ .fixes = tag[0], .r1 = r1, .payload = payload } },
+        });
+    }
+
+    fn asmM(self: *Emitter, tag: Mir.Inst.FixedTag, mem: bits.Memory) Allocator.Error!void {
+        const payload = try self.addExtra(Mir.Memory.encode(mem));
+        _ = try self.addInst(.{
+            .tag = tag[1],
+            .ops = .m,
+            .data = .{ .x = .{ .fixes = tag[0], .payload = payload } },
         });
     }
 
@@ -524,7 +581,67 @@ const Emitter = struct {
                         },
                     }
                 },
+                .remat => |r| {
+                    try self.emitRematInst(r.dst, r.inst, r.byte_size);
+                },
             }
+        }
+    }
+
+    fn emitRematInst(self: *Emitter, dst_pr: PhysReg, iid: mach.VInstId, byte_size: u8) Allocator.Error!void {
+        const inst = self.isel_res.vfunc.insts.items[iid.index()];
+        const xop: X86Op = @fromBackingInt(@intCast(inst.arch_op));
+        switch (xop) {
+            .mov_imm => {
+                const val = self.isel_res.imms64.items[inst.payload];
+                try self.emitMovImmGp(dst_pr, val, byte_size);
+            },
+            .fconst_bits => {
+                const val = self.isel_res.imms64.items[inst.payload];
+                assert(val == 0);
+                const dst = xtarget.fpReg(dst_pr);
+                const ztag: Mir.Inst.FixedTag = if (byte_size == 4) .{ ._ps, .xor } else .{ ._pd, .xor };
+                try self.asmRR(ztag, dst, dst);
+            },
+            .vzero => {
+                const dst_x = xtarget.fpReg(dst_pr);
+                if (byte_size == 32) {
+                    try self.asmRRR(.{ .vp_, .xor }, dst_x, dst_x, dst_x);
+                } else {
+                    try self.asmRR(.{ .p_, .xor }, dst_x, dst_x);
+                }
+            },
+            .stack_addr => {
+                const m = self.isel_res.mem_ops.items[inst.payload];
+                assert(self.slot_disps[m.slot.index()] < 0);
+                const disp = self.slot_disps[m.slot.index()] + m.disp;
+                try self.asmRM(.{ ._, .lea }, xtarget.gpReg64(dst_pr), rbpMem(disp, .qword));
+            },
+            .sym_addr => {
+                const nav_id = self.isel_res.sym_navs.items[inst.payload];
+                const nav: InternPool.Nav.Index = @fromBackingInt(nav_id);
+                const mem: bits.Memory = .{
+                    .base = .{ .nav = nav },
+                    .mod = .{ .rm = .{ .size = .qword } },
+                };
+                try self.asmRM(.{ ._, .lea }, xtarget.gpReg64(dst_pr), mem);
+            },
+            .sym_uav => {
+                const uav_entry = self.ssa_func.uavs.items[inst.payload];
+                const mem: bits.Memory = .{
+                    .base = .{ .uav = .{
+                        .val = @fromBackingInt(uav_entry.val),
+                        .orig_ty = @fromBackingInt(uav_entry.orig_ty),
+                    } },
+                    .mod = .{ .rm = .{ .size = .qword } },
+                };
+                try self.asmRM(.{ ._, .lea }, xtarget.gpReg64(dst_pr), mem);
+            },
+            .arg_addr => {
+                const disp: i32 = 16 + @as(i32, @intCast(inst.payload));
+                try self.asmRM(.{ ._, .lea }, xtarget.gpReg64(dst_pr), rbpMem(disp, .qword));
+            },
+            else => unreachable,
         }
     }
 
@@ -534,6 +651,7 @@ const Emitter = struct {
         iid: mach.VInstId,
         next_bid: ?MBlockId,
         patches: *std.ArrayListUnmanaged(JmpPatch),
+        table_patches: *std.ArrayListUnmanaged(TablePatch),
     ) Allocator.Error!void {
         const vfunc = &self.isel_res.vfunc;
         const inst = vfunc.insts.items[iid.index()];
@@ -598,12 +716,22 @@ const Emitter = struct {
                 const disp: i32 = @intCast(inst.payload);
                 try self.asmRM(.{ ._, .lea }, xtarget.gpReg64(regs[0]), regMem(.rsp, disp, .qword));
             },
-            .load, .load_slot => {
+            .load, .load_slot, .load_sib => {
                 const m = self.isel_res.mem_ops.items[inst.payload];
-                const mem: bits.Memory = if (xop == .load_slot) blk: {
-                    assert(self.slot_disps[m.slot.index()] < 0);
-                    break :blk rbpMem(self.slot_disps[m.slot.index()] + m.disp, xtarget.memSize(m.byte_size));
-                } else regMem(xtarget.gpReg64(regs[1]), m.disp, xtarget.memSize(m.byte_size));
+                const mem: bits.Memory = switch (xop) {
+                    .load_slot => blk: {
+                        assert(self.slot_disps[m.slot.index()] < 0);
+                        break :blk rbpMem(self.slot_disps[m.slot.index()] + m.disp, xtarget.memSize(m.byte_size));
+                    },
+                    .load_sib => sibMem(
+                        xtarget.gpReg64(regs[1]),
+                        xtarget.gpReg64(regs[2]),
+                        bits.Memory.Scale.fromFactor(@intCast(m.scale)),
+                        m.disp,
+                        xtarget.memSize(m.byte_size),
+                    ),
+                    else => regMem(xtarget.gpReg64(regs[1]), m.disp, xtarget.memSize(m.byte_size)),
+                };
                 if (m.is_fp) {
                     const tag: Mir.Inst.FixedTag = switch (m.byte_size) {
                         4 => .{ ._ss, .mov },
@@ -619,13 +747,27 @@ const Emitter = struct {
                     try self.asmRM(.{ ._, .mov }, xtarget.gpReg(regs[0], m.byte_size), mem);
                 }
             },
-            .store, .store_slot => {
+            .store, .store_slot, .store_sib => {
                 const m = self.isel_res.mem_ops.items[inst.payload];
-                const mem: bits.Memory = if (xop == .store_slot) blk: {
-                    assert(self.slot_disps[m.slot.index()] < 0);
-                    break :blk rbpMem(self.slot_disps[m.slot.index()] + m.disp, xtarget.memSize(m.byte_size));
-                } else regMem(xtarget.gpReg64(regs[0]), m.disp, xtarget.memSize(m.byte_size));
-                const val_pr = if (xop == .store_slot) regs[0] else regs[1];
+                const mem: bits.Memory = switch (xop) {
+                    .store_slot => blk: {
+                        assert(self.slot_disps[m.slot.index()] < 0);
+                        break :blk rbpMem(self.slot_disps[m.slot.index()] + m.disp, xtarget.memSize(m.byte_size));
+                    },
+                    .store_sib => sibMem(
+                        xtarget.gpReg64(regs[0]),
+                        xtarget.gpReg64(regs[1]),
+                        bits.Memory.Scale.fromFactor(@intCast(m.scale)),
+                        m.disp,
+                        xtarget.memSize(m.byte_size),
+                    ),
+                    else => regMem(xtarget.gpReg64(regs[0]), m.disp, xtarget.memSize(m.byte_size)),
+                };
+                const val_pr = switch (xop) {
+                    .store_slot => regs[0],
+                    .store_sib => regs[2],
+                    else => regs[1],
+                };
                 if (m.is_fp) {
                     const tag: Mir.Inst.FixedTag = switch (m.byte_size) {
                         4 => .{ ._ss, .mov },
@@ -644,6 +786,44 @@ const Emitter = struct {
             },
             .rep_stosb => {
                 try self.asmNone(.{ .@"rep _sb", .sto });
+            },
+            .lea_add => {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                const dst_r = xtarget.gpReg(regs[0], bs);
+                if (regs[0] == regs[1]) {
+                    try self.asmRR(.{ ._, .add }, dst_r, xtarget.gpReg(regs[2], bs));
+                } else if (regs[0] == regs[2]) {
+                    try self.asmRR(.{ ._, .add }, dst_r, xtarget.gpReg(regs[1], bs));
+                } else {
+                    const mem = sibMem(xtarget.gpReg64(regs[1]), xtarget.gpReg64(regs[2]), .@"1", 0, .qword);
+                    try self.asmRM(.{ ._, .lea }, dst_r, mem);
+                }
+            },
+            .lea_add_imm => {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                const dst_r = xtarget.gpReg(regs[0], bs);
+                const imm_s: i32 = @truncate(@as(i64, @bitCast(self.isel_res.imms64.items[inst.payload])));
+                if (imm_s == 0) {
+                    if (regs[0] != regs[1] or bs == 4) {
+                        try self.asmRR(.{ ._, .mov }, dst_r, xtarget.gpReg(regs[1], bs));
+                    }
+                } else if (regs[0] == regs[1]) {
+                    try self.asmRI_s(.{ ._, .add }, dst_r, imm_s);
+                } else {
+                    try self.asmRM(.{ ._, .lea }, dst_r, regMem(xtarget.gpReg64(regs[1]), imm_s, .qword));
+                }
+            },
+            .lea_scale => {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                const dst_r = xtarget.gpReg(regs[0], bs);
+                const src64 = xtarget.gpReg64(regs[1]);
+                const mem = sibMem(src64, src64, bits.Memory.Scale.fromFactor(@intCast(inst.payload)), 0, .qword);
+                try self.asmRM(.{ ._, .lea }, dst_r, mem);
+            },
+            .imul_imm => {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                const imm_s: i32 = @truncate(@as(i64, @bitCast(self.isel_res.imms64.items[inst.payload])));
+                try self.asmRRI_s(.{ .i_, .mul }, xtarget.gpReg(regs[0], bs), xtarget.gpReg(regs[1], bs), imm_s);
             },
             .add, .sub, .bit_and, .bit_or, .bit_xor => {
                 const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
@@ -1013,7 +1193,12 @@ const Emitter = struct {
             },
             .icmp_imm => {
                 const c = self.isel_res.cmp_ops.items[inst.payload];
-                try self.asmRI_s(.{ ._, .cmp }, xtarget.gpReg(regs[1], c.byte_size), c.imm32);
+                const r = xtarget.gpReg(regs[1], c.byte_size);
+                if (c.imm32 == 0 and isTestZeroSafe(c.icond)) {
+                    try self.asmRR(.{ ._, .@"test" }, r, r);
+                } else {
+                    try self.asmRI_s(.{ ._, .cmp }, r, c.imm32);
+                }
                 try self.asmSetcc(icmpToCond(c.icond), xtarget.gpReg(regs[0], 1));
             },
             .fcmp => {
@@ -1079,7 +1264,12 @@ const Emitter = struct {
             },
             .br_if_icmp_imm => {
                 const c = self.isel_res.cmp_ops.items[inst.payload];
-                try self.asmRI_s(.{ ._, .cmp }, xtarget.gpReg(regs[0], c.byte_size), c.imm32);
+                const r = xtarget.gpReg(regs[0], c.byte_size);
+                if (c.imm32 == 0 and isTestZeroSafe(c.icond)) {
+                    try self.asmRR(.{ ._, .@"test" }, r, r);
+                } else {
+                    try self.asmRI_s(.{ ._, .cmp }, r, c.imm32);
+                }
                 try self.emitCondBranch(bid, icmpToCond(c.icond), next_bid, patches);
             },
             .br_if_fcmp => {
@@ -1092,6 +1282,77 @@ const Emitter = struct {
                 const cases = self.isel_res.br_table_cases.items[tbl.cases_start .. tbl.cases_start + tbl.cases_len];
                 const succs = vfunc.blockConst(bid).succs.items;
                 const val_pr = regs[0];
+                const default_bb = succs[0].target;
+
+                // Dense unsigned jump table for non-PIC ELF (`jmp *table(,%r10,8)`):
+                // eliminates sequential mispredicted branch chains on switches like AST/bytecode dispatch!
+                if (self.allow_jump_table and cases.len >= 4) jt: {
+                    var min_lo: u64 = std.math.maxInt(u64);
+                    var max_hi: u64 = 0;
+                    var total_items: u64 = 0;
+                    for (cases) |c| {
+                        if (c.lo > c.hi) break :jt;
+                        if (c.lo < min_lo) min_lo = c.lo;
+                        if (c.hi > max_hi) max_hi = c.hi;
+                        total_items +|= (c.hi - c.lo) + 1;
+                    }
+                    if (min_lo > std.math.maxInt(i32)) break :jt;
+                    const span: u64 = max_hi - min_lo;
+                    if (span >= 256) break :jt;
+                    const table_len: usize = @intCast(span + 1);
+                    if (total_items * 4 < table_len) break :jt;
+
+                    const table_start = self.table.items.len;
+                    const disp_bytes: u64 = @as(u64, table_start) * 8;
+                    if (disp_bytes > std.math.maxInt(i32)) break :jt;
+
+                    // Zero-extend `val_pr` into reserved scratch `r10`.
+                    switch (tbl.byte_size) {
+                        1 => try self.asmRR(.{ ._, .movzx }, .r10d, xtarget.gpReg(val_pr, 1)),
+                        2 => try self.asmRR(.{ ._, .movzx }, .r10d, xtarget.gpReg(val_pr, 2)),
+                        4 => try self.asmRR(.{ ._, .mov }, .r10d, xtarget.gpReg(val_pr, 4)),
+                        8 => if (val_pr != xtarget.gp.r10) {
+                            try self.asmRR(.{ ._, .mov }, .r10, xtarget.gpReg64(val_pr));
+                        },
+                        else => break :jt,
+                    }
+                    if (min_lo != 0) {
+                        try self.asmRI_s(.{ ._, .sub }, .r10, @intCast(min_lo));
+                    }
+                    try self.asmRI_s(.{ ._, .cmp }, .r10, @intCast(table_len - 1));
+                    const j_def = try self.asmJccPlaceholder(.a);
+                    try patches.append(self.gpa, .{ .mir_idx = j_def, .target = default_bb });
+
+                    try self.table.appendNTimes(self.gpa, 0, table_len);
+                    const patch_base = table_patches.items.len;
+                    try table_patches.ensureUnusedCapacity(self.gpa, table_len);
+                    for (0..table_len) |ti| {
+                        table_patches.appendAssumeCapacity(.{
+                            .table_idx = table_start + ti,
+                            .target = default_bb,
+                        });
+                    }
+                    for (cases) |c| {
+                        const tgt = succs[c.succ_idx].target;
+                        const s_i: usize = @intCast(c.lo - min_lo);
+                        const e_i: usize = @intCast(c.hi - min_lo);
+                        for (s_i..e_i + 1) |ti| {
+                            table_patches.items[patch_base + ti].target = tgt;
+                        }
+                    }
+
+                    try self.asmM(.{ ._mp, .j }, .{
+                        .base = .table,
+                        .mod = .{ .rm = .{
+                            .size = .qword,
+                            .index = .r10,
+                            .scale = .@"8",
+                            .disp = @intCast(disp_bytes),
+                        } },
+                    });
+                    return;
+                }
+
                 // If regalloc assigned scratch `r10` to `val_pr`, stash `rax` on the stack
                 // and move `r10` -> `rax` so `r10` stays free for range / 64-bit comparisons!
                 const stashed_rax = val_pr == xtarget.gp.r10;
@@ -1284,11 +1545,16 @@ const Emitter = struct {
 
     fn emitEpilogueAndRet(self: *Emitter) Allocator.Error!void {
         if (self.has_frame) {
-            if (self.sub_rsp_bytes > 0 or self.has_calls) {
+            if (self.needs_dynamic_align) {
                 if (self.saved_bytes == 0) {
                     try self.asmRR(.{ ._, .mov }, .rsp, .rbp);
                 } else {
                     try self.asmRM(.{ ._, .lea }, .rsp, rbpMem(-self.saved_bytes, .qword));
+                }
+            } else {
+                const total_sub: u32 = self.sub_rsp_bytes + self.call_stack_aligned;
+                if (total_sub > 0) {
+                    try self.asmRI_s(.{ ._, .add }, .rsp, @intCast(total_sub));
                 }
             }
             var i: usize = self.saved_gp.len;
@@ -1313,6 +1579,20 @@ fn regMem(base: Register, disp: i32, size: bits.Memory.Size) bits.Memory {
     return .{
         .base = .{ .reg = base },
         .mod = .{ .rm = .{ .size = size, .disp = disp } },
+    };
+}
+
+fn sibMem(base: Register, index: Register, scale: bits.Memory.Scale, disp: i32, size: bits.Memory.Size) bits.Memory {
+    return .{
+        .base = .{ .reg = base },
+        .mod = .{ .rm = .{ .size = size, .index = index, .scale = scale, .disp = disp } },
+    };
+}
+
+fn isTestZeroSafe(c: ICmpCond) bool {
+    return switch (c) {
+        .eq, .ne, .slt, .sge, .sle, .sgt => true,
+        .ult, .ule, .ugt, .uge => false,
     };
 }
 

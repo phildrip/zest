@@ -189,7 +189,8 @@ pub fn tryGenerateX86_64(
     };
     defer alloc.deinit(gpa);
 
-    const mir = x86_64.emit_mir.emitMir(gpa, &ssa_func, &isel_res, &alloc, isel_opts.has_avx, mod.strip, isel_opts.needs_stack_probe) catch |err| switch (err) {
+    const allow_jump_table = !mod.pic and target_res.ofmt == .elf;
+    const mir = x86_64.emit_mir.emitMir(gpa, &ssa_func, &isel_res, &alloc, isel_opts.has_avx, mod.strip, isel_opts.needs_stack_probe, allow_jump_table) catch |err| switch (err) {
         error.Unsupported => {
             if (trace_matched or print_stats) {
                 logLine(zcu, "ZEST_SSA fallback (emit_mir): {s}\n", .{fqn});

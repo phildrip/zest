@@ -659,7 +659,7 @@ const mock_arm64_target: mach.TargetDesc = .{
     .scratch_fp = mach.PhysReg.fromIndex(4),
 };
 
-fn execEdits(edits: []const regalloc.Edit, gp: *[64]u64, fp: *[64]u64, spills: []u64) void {
+fn execEdits(vfunc: ?*const mach.VFunc, edits: []const regalloc.Edit, gp: *[64]u64, fp: *[64]u64, spills: []u64) void {
     for (edits) |ed| {
         switch (ed) {
             .move_reg => |m| switch (m.class) {
@@ -673,6 +673,15 @@ fn execEdits(edits: []const regalloc.Edit, gp: *[64]u64, fp: *[64]u64, spills: [
             .store_spill => |s| switch (s.class) {
                 .gp => spills[s.slot.index()] = gp[s.src.index()],
                 .fp => spills[s.slot.index()] = fp[s.src.index()],
+            },
+            .remat => |r| {
+                const inst = vfunc.?.insts.items[r.inst.index()];
+                const op: MockOp = @fromBackingInt(@intCast(inst.arch_op));
+                switch (op) {
+                    .mov_imm => gp[r.dst.index()] = inst.payload,
+                    .fmov_imm => fp[r.dst.index()] = inst.payload,
+                    else => unreachable,
+                }
             },
         }
     }
@@ -695,6 +704,7 @@ fn verifyAndRunAllocated(
     for (alloc.rpo_blocks) |bid| {
         const blk = vfunc.blockConst(bid);
         for (blk.insts.items) |iid| {
+            if (alloc.isInstRematSkipped(vfunc, iid)) continue;
             const inst = vfunc.insts.items[iid.index()];
             const r = inst.operands;
             const ops = vfunc.operands.items[r.start .. r.start + r.len];
@@ -750,7 +760,7 @@ fn verifyAndRunAllocated(
 
     while (steps < 10_000) : (steps += 1) {
         if (pending_entry_edits.len > 0) {
-            execEdits(pending_entry_edits, &gp, &fp, spills);
+            execEdits(vfunc, pending_entry_edits, &gp, &fp, spills);
             pending_entry_edits = &.{};
         }
 
@@ -759,6 +769,7 @@ fn verifyAndRunAllocated(
         var ran_before_term_edge_edits = false;
 
         for (blk.insts.items) |iid| {
+            if (alloc.isInstRematSkipped(vfunc, iid)) continue;
             const inst = vfunc.insts.items[iid.index()];
             const r = inst.operands;
             const regs = alloc.operand_regs[r.start .. r.start + r.len];
@@ -768,11 +779,11 @@ fn verifyAndRunAllocated(
             if (inst.flags.is_terminator and blk.succs.items.len == 1 and
                 regalloc.AllocResult.edgePlacement(vfunc, cur_bb) == .before_terminator)
             {
-                execEdits(alloc.edgeEdits(cur_bb, 0), &gp, &fp, spills);
+                execEdits(vfunc, alloc.edgeEdits(cur_bb, 0), &gp, &fp, spills);
                 ran_before_term_edge_edits = true;
             }
 
-            execEdits(alloc.beforeInstEdits(iid), &gp, &fp, spills);
+            execEdits(vfunc, alloc.beforeInstEdits(iid), &gp, &fp, spills);
 
             // Execute instruction semantics (poison clobbers AFTER reading inputs, BEFORE writing defs).
             const op: MockOp = @fromBackingInt(@intCast(inst.arch_op));
@@ -858,7 +869,7 @@ fn verifyAndRunAllocated(
                 },
             }
 
-            execEdits(alloc.afterInstEdits(iid), &gp, &fp, spills);
+            execEdits(vfunc, alloc.afterInstEdits(iid), &gp, &fp, spills);
         }
 
         // Trampoline or single-succ fallthrough block.
@@ -868,7 +879,7 @@ fn verifyAndRunAllocated(
         };
         const edge_eds = alloc.edgeEdits(cur_bb, si);
         switch (regalloc.AllocResult.edgePlacement(vfunc, cur_bb)) {
-            .before_terminator => if (!ran_before_term_edge_edits) execEdits(edge_eds, &gp, &fp, spills),
+            .before_terminator => if (!ran_before_term_edge_edits) execEdits(vfunc, edge_eds, &gp, &fp, spills),
             .at_target_entry => pending_entry_edits = edge_eds,
         }
         cur_bb = blk.succs.items[si].target;
@@ -1286,7 +1297,7 @@ test "M3: TargetDesc validation, parallel-copy spill-only cycle, and negative ch
         mem[0] = 111;
         mem[1] = 222;
         mem[2] = 333;
-        execEdits(edits.items, &gp, &fp, mem);
+        execEdits(null, edits.items, &gp, &fp, mem);
         try testing.expectEqual(@as(u64, 222), mem[0]);
         try testing.expectEqual(@as(u64, 333), mem[1]);
         try testing.expectEqual(@as(u64, 111), mem[2]);
@@ -1333,7 +1344,7 @@ test "M3: Neon adversarial review regressions (all 7 findings)" {
         defer gpa.free(mem);
         gp[0] = 100;
         mem[0] = 200;
-        execEdits(edits.items, &gp, &fp, mem);
+        execEdits(null, edits.items, &gp, &fp, mem);
         try testing.expectEqual(@as(u64, 200), gp[0]);
         try testing.expectEqual(@as(u64, 100), gp[r4_scratch.index()]);
     }
@@ -1357,7 +1368,7 @@ test "M3: Neon adversarial review regressions (all 7 findings)" {
         defer gpa.free(mem);
         gp[0] = 11;
         gp[1] = 22;
-        execEdits(edits.items, &gp, &fp, mem);
+        execEdits(null, edits.items, &gp, &fp, mem);
         try testing.expectEqual(@as(u64, 22), gp[0]);
         try testing.expectEqual(@as(u64, 11), gp[1]);
         try testing.expectEqual(@as(u64, 11), gp[r4_scratch.index()]);
@@ -2592,5 +2603,313 @@ test "M8 Neon regressions: atomic/volatile load barrier, 32-bit negative ptr_add
         try testing.expect(aa.slot_captured[s_arg.index()]);
         try testing.expect(aa.mayAlias(p_esc, 0, 8, unk, 0, 8));
         try testing.expect(aa.mayAlias(p_arg, 0, 8, p_area, 0, 8));
+    }
+}
+
+test "M9: RegAlloc hot-loop RPO layout, block-param coalescing, and zero-spill rematerialization" {
+    const gpa = testing.allocator;
+    const r0 = mach.PhysReg.fromIndex(0);
+
+    // 1. Hot-loop RPO layout: loop body (`loop_depth=1`) MUST be placed immediately after header before exit (`loop_depth=0`)!
+    //    AND 6 rematerializable constants in 4-GPR mock x86 target MUST allocate with ZERO spill slots!
+    {
+        var vf = mach.VFunc.init("m9_remat_and_rpo", mock_x86_target);
+        defer vf.deinit(gpa);
+
+        const bb0 = try vf.addBlock(gpa);
+        const bb_hdr = try vf.addBlock(gpa);
+        const bb_body = try vf.addBlock(gpa);
+        const bb_exit = try vf.addBlock(gpa);
+        vf.block(bb_hdr).loop_depth = 1;
+        vf.block(bb_body).loop_depth = 1;
+
+        const n = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.entry_args), &.{
+            .{ .vreg = n, .kind = .def, .constraint = .{ .fixed = r0 } },
+        }, .{});
+
+        // 6 `is_remat` constants (> 4 GPRs!) live all the way into `bb_exit`!
+        var ks: [6]mach.VReg = undefined;
+        for (0..6) |i| {
+            ks[i] = try vf.addVReg(gpa, .gp, 8);
+            _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.mov_imm), &.{
+                .{ .vreg = ks[i], .kind = .def },
+            }, .{ .flags = .{ .is_remat = true }, .payload = @intCast(10 + i) });
+        }
+        const zero = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.mov_imm), &.{
+            .{ .vreg = zero, .kind = .def },
+        }, .{ .flags = .{ .is_remat = true }, .payload = 0 });
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.jmp), &.{}, .{ .flags = .{ .is_terminator = true } });
+        try vf.addEdge(gpa, bb0, bb_hdr, &.{ zero, zero });
+
+        const i_p = try vf.addBlockParam(gpa, bb_hdr, .gp, 8);
+        const acc_p = try vf.addBlockParam(gpa, bb_hdr, .gp, 8);
+        const cond = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb_hdr, @backingInt(MockOp.cmp_lt), &.{
+            .{ .vreg = cond, .kind = .def },
+            .{ .vreg = i_p, .kind = .use },
+            .{ .vreg = n, .kind = .use },
+        }, .{});
+        _ = try vf.appendInst(gpa, bb_hdr, @backingInt(MockOp.br_if), &.{
+            .{ .vreg = cond, .kind = .use },
+        }, .{ .flags = .{ .is_terminator = true } });
+        try vf.addEdge(gpa, bb_hdr, bb_body, &.{});
+        try vf.addEdge(gpa, bb_hdr, bb_exit, &.{acc_p});
+
+        const one = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb_body, @backingInt(MockOp.mov_imm), &.{
+            .{ .vreg = one, .kind = .def },
+        }, .{ .flags = .{ .is_remat = true }, .payload = 1 });
+        const acc_next = try vf.addVReg(gpa, .gp, 8);
+        const i_next = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb_body, @backingInt(MockOp.add2), &.{
+            .{ .vreg = acc_next, .kind = .def, .constraint = .{ .tied = 1 } },
+            .{ .vreg = acc_p, .kind = .use },
+            .{ .vreg = one, .kind = .use },
+        }, .{});
+        _ = try vf.appendInst(gpa, bb_body, @backingInt(MockOp.add2), &.{
+            .{ .vreg = i_next, .kind = .def, .constraint = .{ .tied = 1 } },
+            .{ .vreg = i_p, .kind = .use },
+            .{ .vreg = one, .kind = .use },
+        }, .{});
+        _ = try vf.appendInst(gpa, bb_body, @backingInt(MockOp.jmp), &.{}, .{ .flags = .{ .is_terminator = true } });
+        try vf.addEdge(gpa, bb_body, bb_hdr, &.{ i_next, acc_next });
+
+        // Exit: sum all 6 rematerializable constants into `out_acc`!
+        const out_acc = try vf.addBlockParam(gpa, bb_exit, .gp, 8);
+        var cur_v = out_acc;
+        for (0..6) |i| {
+            const nxt = try vf.addVReg(gpa, .gp, 8);
+            _ = try vf.appendInst(gpa, bb_exit, @backingInt(MockOp.add2), &.{
+                .{ .vreg = nxt, .kind = .def, .constraint = .{ .tied = 1 } },
+                .{ .vreg = cur_v, .kind = .use },
+                .{ .vreg = ks[i], .kind = .use },
+            }, .{});
+            cur_v = nxt;
+        }
+        _ = try vf.appendInst(gpa, bb_exit, @backingInt(MockOp.ret_gp), &.{
+            .{ .vreg = cur_v, .kind = .use, .constraint = .{ .fixed = r0 } },
+        }, .{ .flags = .{ .is_terminator = true, .is_ret = true } });
+
+        var alloc = try regalloc.allocate(gpa, &vf);
+        defer alloc.deinit(gpa);
+
+        // Hot-loop RPO layout: bb0, bb_hdr, bb_body, bb_exit (body immediately after hdr!).
+        try testing.expectEqual(bb_hdr, alloc.rpo_blocks[1]);
+        try testing.expectEqual(bb_body, alloc.rpo_blocks[2]);
+        try testing.expectEqual(bb_exit, alloc.rpo_blocks[3]);
+
+        // Zero spill slots allocated: all excess `is_remat` constants rematerialized!
+        try testing.expectEqual(@as(usize, 0), alloc.spill_slots.len);
+        var remat_count: usize = 0;
+        for (alloc.vreg_homes) |h| {
+            if (h == .remat) remat_count += 1;
+        }
+        try testing.expect(remat_count >= 5);
+
+        // Verify concrete execution: 5 * 1 + (10+11+12+13+14+15) = 5 + 75 = 80!
+        const got = try verifyAndRunAllocated(gpa, &vf, &alloc, &.{5}, &.{});
+        try testing.expectEqual(@as(u64, 80), got);
+    }
+
+    // 2. ARM64 3-addr mock target: block-param coalescing eliminates backedge moves!
+    {
+        var vf = mach.VFunc.init("m9_arm64_coalesce", mock_arm64_target);
+        defer vf.deinit(gpa);
+
+        const bb0 = try vf.addBlock(gpa);
+        const bb_hdr = try vf.addBlock(gpa);
+        const bb_exit = try vf.addBlock(gpa);
+        vf.block(bb_hdr).loop_depth = 1;
+
+        const n = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.entry_args), &.{
+            .{ .vreg = n, .kind = .def, .constraint = .{ .fixed = r0 } },
+        }, .{});
+        const zero = try vf.addVReg(gpa, .gp, 8);
+        const one = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.mov_imm), &.{.{ .vreg = zero, .kind = .def }}, .{ .flags = .{ .is_remat = true }, .payload = 0 });
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.mov_imm), &.{.{ .vreg = one, .kind = .def }}, .{ .flags = .{ .is_remat = true }, .payload = 1 });
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.jmp), &.{}, .{ .flags = .{ .is_terminator = true } });
+        try vf.addEdge(gpa, bb0, bb_hdr, &.{ zero, zero });
+
+        const i_p = try vf.addBlockParam(gpa, bb_hdr, .gp, 8);
+        const acc_p = try vf.addBlockParam(gpa, bb_hdr, .gp, 8);
+        const acc_next = try vf.addVReg(gpa, .gp, 8);
+        const i_next = try vf.addVReg(gpa, .gp, 8);
+        const cond = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb_hdr, @backingInt(MockOp.add3), &.{
+            .{ .vreg = acc_next, .kind = .def },
+            .{ .vreg = acc_p, .kind = .use },
+            .{ .vreg = i_p, .kind = .use },
+        }, .{});
+        _ = try vf.appendInst(gpa, bb_hdr, @backingInt(MockOp.add3), &.{
+            .{ .vreg = i_next, .kind = .def },
+            .{ .vreg = i_p, .kind = .use },
+            .{ .vreg = one, .kind = .use },
+        }, .{});
+        _ = try vf.appendInst(gpa, bb_hdr, @backingInt(MockOp.cmp_lt), &.{
+            .{ .vreg = cond, .kind = .def },
+            .{ .vreg = i_next, .kind = .use },
+            .{ .vreg = n, .kind = .use },
+        }, .{});
+        _ = try vf.appendInst(gpa, bb_hdr, @backingInt(MockOp.br_if), &.{
+            .{ .vreg = cond, .kind = .use },
+        }, .{ .flags = .{ .is_terminator = true } });
+        try vf.addEdge(gpa, bb_hdr, bb_hdr, &.{ i_next, acc_next });
+        try vf.addEdge(gpa, bb_hdr, bb_exit, &.{acc_next});
+
+        const out_p = try vf.addBlockParam(gpa, bb_exit, .gp, 8);
+        _ = try vf.appendInst(gpa, bb_exit, @backingInt(MockOp.ret_gp), &.{
+            .{ .vreg = out_p, .kind = .use, .constraint = .{ .fixed = r0 } },
+        }, .{ .flags = .{ .is_terminator = true, .is_ret = true } });
+
+        var alloc = try regalloc.allocate(gpa, &vf);
+        defer alloc.deinit(gpa);
+
+        // 0+1+2+3+4+5 = 15!
+        const got = try verifyAndRunAllocated(gpa, &vf, &alloc, &.{6}, &.{});
+        try testing.expectEqual(@as(u64, 15), got);
+    }
+
+    // 3. Lifetime-hole coalescing: `i_p` is live in `bb_exit` (post-loop), so its flat interval
+    //    spans past `bb_body`, yet `i_next` MUST coalesce into `i_p`'s reg (0 backedge moves!)
+    //    while `v_keep` (used AFTER `v_new` in `bb_body`) MUST NOT be clobbered!
+    {
+        var vf = mach.VFunc.init("m9_lifetime_hole_coalesce", mock_arm64_target);
+        defer vf.deinit(gpa);
+
+        const bb0 = try vf.addBlock(gpa);
+        const bb_hdr = try vf.addBlock(gpa);
+        const bb_body = try vf.addBlock(gpa);
+        const bb_exit = try vf.addBlock(gpa);
+        vf.block(bb_hdr).loop_depth = 1;
+        vf.block(bb_body).loop_depth = 1;
+
+        const n = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.entry_args), &.{
+            .{ .vreg = n, .kind = .def, .constraint = .{ .fixed = r0 } },
+        }, .{});
+        const zero = try vf.addVReg(gpa, .gp, 8);
+        const one = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.mov_imm), &.{.{ .vreg = zero, .kind = .def }}, .{ .flags = .{ .is_remat = true }, .payload = 0 });
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.mov_imm), &.{.{ .vreg = one, .kind = .def }}, .{ .flags = .{ .is_remat = true }, .payload = 1 });
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.jmp), &.{}, .{ .flags = .{ .is_terminator = true } });
+        try vf.addEdge(gpa, bb0, bb_hdr, &.{ zero, zero });
+
+        const i_p = try vf.addBlockParam(gpa, bb_hdr, .gp, 8);
+        const acc_p = try vf.addBlockParam(gpa, bb_hdr, .gp, 8);
+        const cond = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb_hdr, @backingInt(MockOp.cmp_lt), &.{
+            .{ .vreg = cond, .kind = .def },
+            .{ .vreg = i_p, .kind = .use },
+            .{ .vreg = n, .kind = .use },
+        }, .{});
+        _ = try vf.appendInst(gpa, bb_hdr, @backingInt(MockOp.br_if), &.{
+            .{ .vreg = cond, .kind = .use },
+        }, .{ .flags = .{ .is_terminator = true } });
+        try vf.addEdge(gpa, bb_hdr, bb_body, &.{});
+        // Pass BOTH `i_p` and `acc_p` to `bb_exit` so their flat intervals extend past `bb_body`!
+        try vf.addEdge(gpa, bb_hdr, bb_exit, &.{ i_p, acc_p });
+
+        const acc_next = try vf.addVReg(gpa, .gp, 8);
+        const i_next = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb_body, @backingInt(MockOp.add3), &.{
+            .{ .vreg = acc_next, .kind = .def },
+            .{ .vreg = acc_p, .kind = .use },
+            .{ .vreg = i_p, .kind = .use },
+        }, .{});
+        _ = try vf.appendInst(gpa, bb_body, @backingInt(MockOp.add3), &.{
+            .{ .vreg = i_next, .kind = .def },
+            .{ .vreg = i_p, .kind = .use },
+            .{ .vreg = one, .kind = .use },
+        }, .{});
+        _ = try vf.appendInst(gpa, bb_body, @backingInt(MockOp.jmp), &.{}, .{ .flags = .{ .is_terminator = true } });
+        try vf.addEdge(gpa, bb_body, bb_hdr, &.{ i_next, acc_next });
+
+        const exit_i = try vf.addBlockParam(gpa, bb_exit, .gp, 8);
+        const exit_acc = try vf.addBlockParam(gpa, bb_exit, .gp, 8);
+        const final_sum = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb_exit, @backingInt(MockOp.add3), &.{
+            .{ .vreg = final_sum, .kind = .def },
+            .{ .vreg = exit_i, .kind = .use },
+            .{ .vreg = exit_acc, .kind = .use },
+        }, .{});
+        _ = try vf.appendInst(gpa, bb_exit, @backingInt(MockOp.ret_gp), &.{
+            .{ .vreg = final_sum, .kind = .use, .constraint = .{ .fixed = r0 } },
+        }, .{ .flags = .{ .is_terminator = true, .is_ret = true } });
+
+        var alloc = try regalloc.allocate(gpa, &vf);
+        defer alloc.deinit(gpa);
+
+        // Both `i_next` and `acc_next` MUST coalesce into `i_p` and `acc_p` -> 0 backedge edits!
+        try testing.expect(alloc.vreg_homes[i_next.index()].eql(alloc.vreg_homes[i_p.index()]));
+        try testing.expect(alloc.vreg_homes[acc_next.index()].eql(alloc.vreg_homes[acc_p.index()]));
+        try testing.expectEqual(@as(usize, 0), alloc.edgeEdits(bb_body, 0).len);
+
+        // n=6: exit_i=6, exit_acc=0+1+2+3+4+5=15 -> 21!
+        const got = try verifyAndRunAllocated(gpa, &vf, &alloc, &.{6}, &.{});
+        try testing.expectEqual(@as(u64, 21), got);
+        // n=0: exit_i=0, exit_acc=0 -> 0!
+        const got0 = try verifyAndRunAllocated(gpa, &vf, &alloc, &.{0}, &.{});
+        try testing.expectEqual(@as(u64, 0), got0);
+    }
+
+    // 4. Neon M9 #2: `resolveParallelCopies` with `scratch <- spill_0` blocking `spill_0 <- remat`
+    //    and `spill_0 <- spill_1` must terminate and preserve `scratch` without clobbering it!
+    {
+        var vf = mach.VFunc.init("m9_neon_pcopy_scratch_remat", mock_x86_target);
+        defer vf.deinit(gpa);
+        const bb0 = try vf.addBlock(gpa);
+        const k42 = try vf.addVReg(gpa, .gp, 8);
+        const remat_iid = try vf.appendInst(gpa, bb0, @backingInt(MockOp.mov_imm), &.{
+            .{ .vreg = k42, .kind = .def },
+        }, .{ .flags = .{ .is_remat = true }, .payload = 42 });
+
+        var slots: std.ArrayListUnmanaged(regalloc.SpillSlotInfo) = .empty;
+        defer slots.deinit(gpa);
+        try slots.append(gpa, .{ .size = 8, .alignment = 8 });
+        try slots.append(gpa, .{ .size = 8, .alignment = 8 });
+        var tmp_slot: mach.SpillSlot = .none;
+        var edits: std.ArrayListUnmanaged(regalloc.Edit) = .empty;
+        defer edits.deinit(gpa);
+
+        const scratch = mock_x86_target.scratch_gp;
+        const s0 = mach.SpillSlot.fromIndex(0);
+        const s1 = mach.SpillSlot.fromIndex(1);
+
+        // Case A: `{ scratch <- s0, s0 <- remat(42) }`
+        try regalloc.resolveParallelCopies(gpa, mock_x86_target, &.{
+            .{ .class = .gp, .dst = .{ .reg = scratch }, .src = .{ .spill = s0 }, .byte_size = 8 },
+            .{ .class = .gp, .dst = .{ .spill = s0 }, .src = .{ .remat = remat_iid }, .byte_size = 8 },
+        }, &slots, &tmp_slot, &edits);
+
+        var gp: [64]u64 = @splat(0);
+        var fp: [64]u64 = @splat(0);
+        const mem = try gpa.alloc(u64, slots.items.len);
+        defer gpa.free(mem);
+        @memset(mem, 0);
+        mem[0] = 777;
+        mem[1] = 888;
+        execEdits(&vf, edits.items, &gp, &fp, mem);
+        try testing.expectEqual(@as(u64, 777), gp[scratch.index()]);
+        try testing.expectEqual(@as(u64, 42), mem[0]);
+
+        // Case B: `{ scratch <- s0, s0 <- s1 }`
+        edits.clearRetainingCapacity();
+        try regalloc.resolveParallelCopies(gpa, mock_x86_target, &.{
+            .{ .class = .gp, .dst = .{ .reg = scratch }, .src = .{ .spill = s0 }, .byte_size = 8 },
+            .{ .class = .gp, .dst = .{ .spill = s0 }, .src = .{ .spill = s1 }, .byte_size = 8 },
+        }, &slots, &tmp_slot, &edits);
+
+        const mem2 = try gpa.alloc(u64, slots.items.len);
+        defer gpa.free(mem2);
+        @memset(mem2, 0);
+        mem2[0] = 555;
+        mem2[1] = 999;
+        execEdits(&vf, edits.items, &gp, &fp, mem2);
+        try testing.expectEqual(@as(u64, 555), gp[scratch.index()]);
+        try testing.expectEqual(@as(u64, 999), mem2[0]);
     }
 }

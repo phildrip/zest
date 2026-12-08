@@ -32,12 +32,14 @@ pub const Location = union(enum) {
     none,
     reg: PhysReg,
     spill: SpillSlot,
+    remat: VInstId,
 
     pub fn eql(a: Location, b: Location) bool {
         return switch (a) {
             .none => b == .none,
             .reg => |ra| b == .reg and b.reg == ra,
             .spill => |sa| b == .spill and b.spill == sa,
+            .remat => |ia| b == .remat and b.remat == ia,
         };
     }
 };
@@ -51,6 +53,7 @@ pub const Edit = union(enum) {
     move_reg: struct { class: RegClass, dst: PhysReg, src: PhysReg, byte_size: u8 },
     load_spill: struct { class: RegClass, dst: PhysReg, slot: SpillSlot, byte_size: u8 },
     store_spill: struct { class: RegClass, slot: SpillSlot, src: PhysReg, byte_size: u8 },
+    remat: struct { class: RegClass, dst: PhysReg, inst: VInstId, byte_size: u8 },
 };
 
 pub const EdgePlacement = enum {
@@ -119,6 +122,17 @@ pub const AllocResult = struct {
         else
             .at_target_entry;
     }
+
+    /// Returns `true` if `iid` is a rematerializable single-def instruction whose
+    /// output vreg was assigned `.remat(iid)`, so the original def site should be skipped.
+    pub fn isInstRematSkipped(self: *const AllocResult, vfunc: *const VFunc, iid: VInstId) bool {
+        const inst = vfunc.insts.items[iid.index()];
+        if (!inst.flags.is_remat) return false;
+        const ops = vfunc.instOperands(iid);
+        if (ops.len != 1 or ops[0].kind != .def) return false;
+        const home = self.vreg_homes[ops[0].vreg.index()];
+        return home == .remat and home.remat == iid;
+    }
 };
 
 pub const ParallelCopy = struct {
@@ -141,6 +155,8 @@ const Interval = struct {
     weight: u64,
     hint: PhysReg,
     tied_use: VReg,
+    coalesce_partner: VReg,
+    remat_inst: VInstId,
     forbidden: u64,
 };
 
@@ -384,6 +400,10 @@ pub fn allocate(gpa: Allocator, vfunc: *VFunc) AllocError!AllocResult {
                 .gp => used_gp |= s.src.mask(),
                 .fp => used_fp |= s.src.mask(),
             },
+            .remat => |r| switch (r.class) {
+                .gp => used_gp |= r.dst.mask(),
+                .fp => used_fp |= r.dst.mask(),
+            },
         }
     }
 
@@ -514,36 +534,103 @@ fn computeRpo(
     rpo_out: *std.ArrayListUnmanaged(MBlockId),
     reachable: []bool,
 ) Allocator.Error!void {
-    const Frame = struct { bid: MBlockId, next_succ: usize, phase: u1 };
-    // Two-pass successor push: push non-cold first, cold second, so cold finishes
-    // earlier in postorder and lands at the end after reversing to RPO.
+    // Hot-loop-aware RPO: in DFS postorder, children pushed FIRST finish EARLIER and
+    // land LATER after reversing into RPO. So push cold / trampoline / lower-loop-depth /
+    // else-arm successors FIRST, and push hot inner-loop bodies LAST so they land
+    // immediately after their loop header (fall-through hot path!).
+    const Frame = struct {
+        bid: MBlockId,
+        ordered_start: u32,
+        ordered_len: u32,
+        next_idx: u32,
+    };
+
     var postorder: std.ArrayListUnmanaged(MBlockId) = .empty;
     defer postorder.deinit(gpa);
+
+    var ordered_succs: std.ArrayListUnmanaged(MBlockId) = .empty;
+    defer ordered_succs.deinit(gpa);
 
     var stack: std.ArrayListUnmanaged(Frame) = .empty;
     defer stack.deinit(gpa);
 
+    const pushOrderedSuccs = struct {
+        fn push(
+            alloc: Allocator,
+            vf: *const VFunc,
+            bid: MBlockId,
+            buf: *std.ArrayListUnmanaged(MBlockId),
+        ) Allocator.Error!struct { start: u32, len: u32 } {
+            const succs = vf.blockConst(bid).succs.items;
+            const start: u32 = @intCast(buf.items.len);
+            if (succs.len == 0) return .{ .start = start, .len = 0 };
+
+            const Ranked = struct {
+                target: MBlockId,
+                priority: u32,
+                orig_idx: u32,
+            };
+            var ranked: std.ArrayListUnmanaged(Ranked) = .empty;
+            defer ranked.deinit(alloc);
+            try ranked.ensureTotalCapacity(alloc, succs.len);
+
+            for (succs, 0..) |edge, si| {
+                const tb = vf.blockConst(edge.target);
+                // Higher priority => pushed LATER => lands EARLIER in RPO (hotter fall-through)!
+                var prio: u32 = 0;
+                if (!tb.is_cold) prio += 100_000;
+                if (!tb.is_trampoline) prio += 10_000;
+                prio += @as(u32, @min(tb.loop_depth, 255)) * 64;
+                if (si == 0) prio += 1; // prefer `then` arm when tied
+                ranked.appendAssumeCapacity(.{
+                    .target = edge.target,
+                    .priority = prio,
+                    .orig_idx = @intCast(si),
+                });
+            }
+
+            // Sort ascending by priority: lowest priority pushed first, highest pushed last!
+            std.mem.sort(Ranked, ranked.items, {}, struct {
+                fn lessThan(_: void, a: Ranked, b: Ranked) bool {
+                    if (a.priority != b.priority) return a.priority < b.priority;
+                    return a.orig_idx > b.orig_idx;
+                }
+            }.lessThan);
+
+            try buf.ensureUnusedCapacity(alloc, ranked.items.len);
+            for (ranked.items) |r| buf.appendAssumeCapacity(r.target);
+            return .{ .start = start, .len = @intCast(ranked.items.len) };
+        }
+    }.push;
+
     reachable[0] = true;
-    try stack.append(gpa, .{ .bid = MBlockId.fromIndex(0), .next_succ = 0, .phase = 0 });
+    const root_span = try pushOrderedSuccs(gpa, vfunc, MBlockId.fromIndex(0), &ordered_succs);
+    try stack.append(gpa, .{
+        .bid = MBlockId.fromIndex(0),
+        .ordered_start = root_span.start,
+        .ordered_len = root_span.len,
+        .next_idx = 0,
+    });
 
     while (stack.items.len > 0) {
         const top = &stack.items[stack.items.len - 1];
-        const blk = vfunc.blockConst(top.bid);
-        if (top.next_succ < blk.succs.items.len) {
-            const si = top.next_succ;
-            top.next_succ += 1;
-            const target = blk.succs.items[si].target;
-            const want_cold = (top.phase == 0);
-            if (vfunc.blockConst(target).is_cold == want_cold and !reachable[target.index()]) {
+        if (top.next_idx < top.ordered_len) {
+            const target = ordered_succs.items[top.ordered_start + top.next_idx];
+            top.next_idx += 1;
+            if (!reachable[target.index()]) {
                 reachable[target.index()] = true;
-                try stack.append(gpa, .{ .bid = target, .next_succ = 0, .phase = 0 });
+                const span = try pushOrderedSuccs(gpa, vfunc, target, &ordered_succs);
+                try stack.append(gpa, .{
+                    .bid = target,
+                    .ordered_start = span.start,
+                    .ordered_len = span.len,
+                    .next_idx = 0,
+                });
             }
-        } else if (top.phase == 0) {
-            top.phase = 1;
-            top.next_succ = 0;
         } else {
-            const finished = stack.pop().?.bid;
-            try postorder.append(gpa, finished);
+            const finished = stack.pop().?;
+            ordered_succs.shrinkRetainingCapacity(finished.ordered_start);
+            try postorder.append(gpa, finished.bid);
         }
     }
 
@@ -673,6 +760,22 @@ fn runLinearScan(
     defer gpa.free(tied_uses);
     @memset(tied_uses, .none);
 
+    const coalesce_partners = try gpa.alloc(VReg, num_vregs);
+    defer gpa.free(coalesce_partners);
+    @memset(coalesce_partners, .none);
+
+    const coalesce_prios = try gpa.alloc(u64, num_vregs);
+    defer gpa.free(coalesce_prios);
+    @memset(coalesce_prios, 0);
+
+    const def_counts = try gpa.alloc(u32, num_vregs);
+    defer gpa.free(def_counts);
+    @memset(def_counts, 0);
+
+    const remat_insts = try gpa.alloc(VInstId, num_vregs);
+    defer gpa.free(remat_insts);
+    @memset(remat_insts, .none);
+
     // Build intervals across RPO blocks.
     for (rpo_blocks) |bid| {
         const bi = bid.index();
@@ -705,23 +808,55 @@ fn runLinearScan(
 
         for (blk.params.items) |p| {
             const vi = p.index();
+            def_counts[vi] +|= 1;
             extendInterval(starts, ends, vi, b_start);
             weights[vi] +|= w;
         }
 
         for (blk.insts.items) |iid| {
             const pos = inst_pos[iid.index()];
+            const inst = vfunc.insts.items[iid.index()];
             const ops = vfunc.instOperands(iid);
+            if (inst.flags.is_remat and
+                !inst.flags.is_call and
+                !inst.flags.is_terminator and
+                !inst.flags.is_ret and
+                inst.clobbers_gp == 0 and
+                inst.clobbers_fp == 0 and
+                ops.len == 1 and
+                ops[0].kind == .def and
+                ops[0].constraint == .any)
+            {
+                remat_insts[ops[0].vreg.index()] = iid;
+            }
+            if (inst.flags.is_move and ops.len == 2 and ops[0].kind == .def and ops[1].kind == .use) {
+                const dv = ops[0].vreg;
+                const sv = ops[1].vreg;
+                if (dv != sv and vfunc.vregInfo(dv).class == vfunc.vregInfo(sv).class) {
+                    if (w >= coalesce_prios[dv.index()]) {
+                        coalesce_partners[dv.index()] = sv;
+                        coalesce_prios[dv.index()] = w;
+                    }
+                    if (w >= coalesce_prios[sv.index()]) {
+                        coalesce_partners[sv.index()] = dv;
+                        coalesce_prios[sv.index()] = w;
+                    }
+                }
+            }
             for (ops) |op| {
                 const vi = op.vreg.index();
                 weights[vi] +|= w;
                 switch (op.kind) {
                     .use => extendInterval(starts, ends, vi, pos),
                     .early_def => {
+                        def_counts[vi] +|= 1;
                         extendInterval(starts, ends, vi, pos);
                         extendInterval(starts, ends, vi, pos + 2);
                     },
-                    .def => extendInterval(starts, ends, vi, pos + 2),
+                    .def => {
+                        def_counts[vi] +|= 1;
+                        extendInterval(starts, ends, vi, pos + 2);
+                    },
                 }
                 switch (op.constraint) {
                     .fixed => |r| {
@@ -736,10 +871,36 @@ fn runLinearScan(
         }
 
         for (blk.succs.items) |edge| {
-            for (vfunc.edgeArgs(edge)) |a| {
+            const target_blk = vfunc.blockConst(edge.target);
+            const edge_w = loopWeight(@max(blk.loop_depth, target_blk.loop_depth));
+            const args = vfunc.edgeArgs(edge);
+            for (args, target_blk.params.items) |a, p| {
                 const vi = a.index();
                 extendInterval(starts, ends, vi, b_end - 2);
                 weights[vi] +|= w;
+                // Record block-param coalescing preference (higher loop depth edges win!).
+                if (a != p and vfunc.vregInfo(a).class == vfunc.vregInfo(p).class) {
+                    if (edge_w >= coalesce_prios[p.index()]) {
+                        coalesce_partners[p.index()] = a;
+                        coalesce_prios[p.index()] = edge_w;
+                    }
+                    if (edge_w >= coalesce_prios[a.index()]) {
+                        coalesce_partners[a.index()] = p;
+                        coalesce_prios[a.index()] = edge_w;
+                    }
+                }
+            }
+        }
+    }
+
+    // Only allow rematerialization for true single-def vregs; lower their spill weight
+    // so linear scan evicts cheap remat ops before spilling real values.
+    for (0..num_vregs) |vi| {
+        if (remat_insts[vi] != .none) {
+            if (def_counts[vi] != 1) {
+                remat_insts[vi] = .none;
+            } else {
+                weights[vi] = @max(1, weights[vi] / 8);
             }
         }
     }
@@ -750,11 +911,20 @@ fn runLinearScan(
             gpa,
             vfunc,
             rc,
+            rpo_blocks,
+            block_start,
+            block_end,
+            inst_pos,
+            words,
+            live_in,
+            live_out,
             starts,
             ends,
             weights,
             hints,
             tied_uses,
+            coalesce_partners,
+            remat_insts,
             clobbers,
             vreg_homes,
             spill_slots,
@@ -766,11 +936,20 @@ fn linearScanClass(
     gpa: Allocator,
     vfunc: *const VFunc,
     rc: RegClass,
+    rpo_blocks: []const MBlockId,
+    block_start: []const u32,
+    block_end: []const u32,
+    inst_pos: []const u32,
+    words: usize,
+    live_in: []const u64,
+    live_out: []const u64,
     starts: []const u32,
     ends: []const u32,
     weights: []const u64,
     hints: []const PhysReg,
     tied_uses: []const VReg,
+    coalesce_partners: []const VReg,
+    remat_insts: []const VInstId,
     clobbers: []const ClobberPoint,
     vreg_homes: []Location,
     spill_slots: *std.ArrayListUnmanaged(SpillSlotInfo),
@@ -809,6 +988,8 @@ fn linearScanClass(
             .weight = weights[vi],
             .hint = hints[vi],
             .tied_use = tied_uses[vi],
+            .coalesce_partner = coalesce_partners[vi],
+            .remat_inst = remat_insts[vi],
             .forbidden = forb,
         });
     }
@@ -828,6 +1009,7 @@ fn linearScanClass(
     const caller_saved = vfunc.target.callerSavedMask(rc);
     const callee_saved = vfunc.target.calleeSavedMask(rc);
     var free_mask: u64 = allocatable;
+    var reg_refcount: [64]u16 = @splat(0);
 
     for (intervals.items) |cur| {
         // Expire active intervals strictly before `cur.start`.
@@ -836,29 +1018,62 @@ fn linearScanClass(
             const act = active.items[ai];
             if (act.end < cur.start) {
                 const reg = vreg_homes[act.vreg.index()].reg;
-                free_mask |= reg.mask();
+                assert(reg_refcount[reg.index()] > 0);
+                reg_refcount[reg.index()] -= 1;
+                if (reg_refcount[reg.index()] == 0) {
+                    free_mask |= reg.mask();
+                }
                 _ = active.swapRemove(ai);
             } else {
                 ai += 1;
             }
         }
 
+        // Lifetime-hole coalescing: if `cur` is strictly local to one block and its
+        // tied-use or block-param/copy partner holds a register `R` that is dead for
+        // the remainder of that block (only kept active by a later exit block in RPO),
+        // safely coalesce `cur` into `R` with zero copies!
+        if (tryCoalesceInHole(
+            vfunc,
+            cur,
+            active.items,
+            rpo_blocks,
+            block_start,
+            block_end,
+            inst_pos,
+            words,
+            live_in,
+            live_out,
+            allocatable & ~cur.forbidden,
+            free_mask,
+            vreg_homes,
+        )) |hole_reg| {
+            vreg_homes[cur.vreg.index()] = .{ .reg = hole_reg };
+            reg_refcount[hole_reg.index()] += 1;
+            free_mask &= ~hole_reg.mask();
+            try active.append(gpa, cur);
+            continue;
+        }
+
         const avail = free_mask & ~cur.forbidden;
         if (avail != 0) {
             const chosen = chooseFreeReg(cur, avail, caller_saved, callee_saved, vreg_homes);
             vreg_homes[cur.vreg.index()] = .{ .reg = chosen };
+            reg_refcount[chosen.index()] += 1;
             free_mask &= ~chosen.mask();
             try active.append(gpa, cur);
             continue;
         }
 
         // No free non-forbidden register: check if evicting a lower-priority active
-        // interval beats spilling `cur`.
+        // interval beats spilling/rematerializing `cur`.
         var best_idx: ?usize = null;
         for (active.items, 0..) |act, idx| {
-            // Never evict an interval defined at the exact same program point.
+            // Never evict an interval defined at the exact same program point,
+            // nor any register currently shared across a lifetime hole.
             if (act.start == cur.start) continue;
             const act_reg = vreg_homes[act.vreg.index()].reg;
+            if (reg_refcount[act_reg.index()] != 1) continue;
             if ((cur.forbidden & act_reg.mask()) != 0) continue;
             if (best_idx) |bi| {
                 const best = active.items[bi];
@@ -876,17 +1091,151 @@ fn linearScanClass(
                 (victim.weight == cur.weight and victim.end > cur.end);
             if (should_evict) {
                 const stolen_reg = vreg_homes[victim.vreg.index()].reg;
-                const victim_slot = try allocSpillSlot(gpa, spill_slots, vfunc.vregInfo(victim.vreg).byte_size);
-                vreg_homes[victim.vreg.index()] = .{ .spill = victim_slot };
+                if (victim.remat_inst != .none) {
+                    vreg_homes[victim.vreg.index()] = .{ .remat = victim.remat_inst };
+                } else {
+                    const victim_slot = try allocSpillSlot(gpa, spill_slots, vfunc.vregInfo(victim.vreg).byte_size);
+                    vreg_homes[victim.vreg.index()] = .{ .spill = victim_slot };
+                }
                 vreg_homes[cur.vreg.index()] = .{ .reg = stolen_reg };
                 active.items[bi] = cur;
                 continue;
             }
         }
 
-        const cur_slot = try allocSpillSlot(gpa, spill_slots, vfunc.vregInfo(cur.vreg).byte_size);
-        vreg_homes[cur.vreg.index()] = .{ .spill = cur_slot };
+        if (cur.remat_inst != .none) {
+            vreg_homes[cur.vreg.index()] = .{ .remat = cur.remat_inst };
+        } else {
+            const cur_slot = try allocSpillSlot(gpa, spill_slots, vfunc.vregInfo(cur.vreg).byte_size);
+            vreg_homes[cur.vreg.index()] = .{ .spill = cur_slot };
+        }
     }
+}
+
+fn findBlockContainingPos(
+    rpo_blocks: []const MBlockId,
+    block_start: []const u32,
+    block_end: []const u32,
+    pos: u32,
+) ?MBlockId {
+    var lo: usize = 0;
+    var hi: usize = rpo_blocks.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        const bid = rpo_blocks[mid];
+        const bi = bid.index();
+        if (pos < block_start[bi]) {
+            hi = mid;
+        } else if (pos >= block_end[bi]) {
+            lo = mid + 1;
+        } else {
+            return bid;
+        }
+    }
+    return null;
+}
+
+fn vregUsedAtOrAfterInBlock(
+    vfunc: *const VFunc,
+    bid: MBlockId,
+    block_start: []const u32,
+    block_end: []const u32,
+    inst_pos: []const u32,
+    v: VReg,
+    pos_limit: u32,
+) bool {
+    const bi = bid.index();
+    const blk = vfunc.blockConst(bid);
+    if (block_start[bi] >= pos_limit) {
+        for (blk.params.items) |p| {
+            if (p == v) return true;
+        }
+    }
+    for (blk.insts.items) |iid| {
+        const ip = inst_pos[iid.index()];
+        if (ip + 2 < pos_limit) continue;
+        for (vfunc.instOperands(iid)) |op| {
+            if (op.vreg != v) continue;
+            switch (op.kind) {
+                .use => if (ip >= pos_limit) return true,
+                .early_def, .def => if (ip + 2 >= pos_limit) return true,
+            }
+        }
+    }
+    if (block_end[bi] >= 2 and block_end[bi] - 2 >= pos_limit) {
+        for (blk.succs.items) |edge| {
+            for (vfunc.edgeArgs(edge)) |a| {
+                if (a == v) return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn tryCoalesceInHole(
+    vfunc: *const VFunc,
+    cur: Interval,
+    active: []const Interval,
+    rpo_blocks: []const MBlockId,
+    block_start: []const u32,
+    block_end: []const u32,
+    inst_pos: []const u32,
+    words: usize,
+    live_in: []const u64,
+    live_out: []const u64,
+    allowed_mask: u64,
+    free_mask: u64,
+    vreg_homes: []const Location,
+) ?PhysReg {
+    if (cur.tied_use == .none and cur.coalesce_partner == .none) return null;
+    if (words == 0) return null;
+
+    const cur_bb = findBlockContainingPos(rpo_blocks, block_start, block_end, cur.start) orelse return null;
+    const cbi = cur_bb.index();
+    // Require `cur` to be strictly confined to `cur_bb` (may be passed as an edge arg on
+    // `cur_bb`'s outgoing edges, but never live-through into any successor block).
+    if (cur.end >= block_end[cbi]) return null;
+    for (vfunc.blockConst(cur_bb).succs.items) |edge| {
+        const ti = edge.target.index();
+        const succ_in = live_in[ti * words .. (ti + 1) * words];
+        if (testBit(succ_in, cur.vreg.index())) {
+            var is_param = false;
+            for (vfunc.blockConst(edge.target).params.items) |p| {
+                if (p == cur.vreg) {
+                    is_param = true;
+                    break;
+                }
+            }
+            if (!is_param) return null;
+        }
+    }
+    const out_slice = live_out[cbi * words .. (cbi + 1) * words];
+
+    const candidates = [_]VReg{ cur.tied_use, cur.coalesce_partner };
+    for (candidates) |partner| {
+        if (partner == .none) continue;
+        const ph = vreg_homes[partner.index()];
+        if (ph != .reg) continue;
+        const r = ph.reg;
+        if ((allowed_mask & r.mask()) == 0) continue;
+        // If `r` is already free, let `chooseFreeReg` pick it normally (no hole sharing needed).
+        if ((free_mask & r.mask()) != 0) continue;
+
+        // Verify EVERY active interval currently occupying `r` is completely dead
+        // at and after `cur.start` within `cur_bb` AND not live-out of `cur_bb`.
+        var safe = true;
+        for (active) |act| {
+            if (vreg_homes[act.vreg.index()] != .reg or vreg_homes[act.vreg.index()].reg != r) continue;
+            if (testBit(out_slice, act.vreg.index()) or
+                vregUsedAtOrAfterInBlock(vfunc, cur_bb, block_start, block_end, inst_pos, act.vreg, cur.start))
+            {
+                safe = false;
+                break;
+            }
+        }
+        if (safe) return r;
+    }
+    return null;
 }
 
 fn chooseFreeReg(
@@ -903,11 +1252,18 @@ fn chooseFreeReg(
             if ((avail & r.mask()) != 0) return r;
         }
     }
-    // 2. Respect fixed-reg hint if available.
+    // 2. Coalesce with block-param / copy partner if its register is available!
+    if (cur.coalesce_partner != .none) {
+        if (vreg_homes[cur.coalesce_partner.index()] == .reg) {
+            const r = vreg_homes[cur.coalesce_partner.index()].reg;
+            if ((avail & r.mask()) != 0) return r;
+        }
+    }
+    // 3. Respect fixed-reg hint if available.
     if (cur.hint != .none and (avail & cur.hint.mask()) != 0) {
         return cur.hint;
     }
-    // 3. Prefer caller-saved regs to minimize prologue/epilogue saves.
+    // 4. Prefer caller-saved regs to minimize prologue/epilogue saves.
     const cs = avail & caller_saved;
     if (cs != 0) return PhysReg.fromIndex(@intCast(@ctz(cs)));
     const sv = avail & callee_saved;
@@ -936,6 +1292,16 @@ const LegalizeCtx = struct {
         const ops = self.vfunc.operands.items[op_range.start .. op_range.start + op_range.len];
         const op_regs = self.operand_regs[op_range.start .. op_range.start + op_range.len];
         const target = self.vfunc.target;
+
+        // If this instruction is rematerialized at its uses, skip its original definition completely.
+        if (inst.flags.is_remat and ops.len == 1 and ops[0].kind == .def) {
+            const h = self.vreg_homes[ops[0].vreg.index()];
+            if (h == .remat and h.remat == iid) {
+                before_range.* = .{};
+                after_range.* = .{};
+                return;
+            }
+        }
 
         // Compute live-through register bitmasks (vregs live after inst EXCEPT defs of inst).
         var live_through_gp: u64 = 0;
@@ -1328,11 +1694,13 @@ pub fn resolveParallelCopies(
     // Keep all copies (including dst == scratch) in `work` so source-dependency
     // ordering never overwrites a register before a scratch-destined copy reads it.
     var scratch_occupied: [2]bool = .{ false, false };
+    var scratch_size: [2]u8 = .{ 8, 8 };
 
     while (work.items.len > 0) {
         // 1. Look for a ready copy whose `dst` is NOT read as `src` by any remaining copy.
         //    Prefer non-scratch destinations first so `scratch` stays free for cycles/spill-moves.
         var ready_non_scratch: ?usize = null;
+        var ready_spill_with_occ_scratch: ?usize = null;
         var ready_scratch_needs_read: ?usize = null;
         var ready_scratch_any: ?usize = null;
 
@@ -1348,8 +1716,9 @@ pub fn resolveParallelCopies(
 
             const is_scratch_dst = cand.dst == .reg and cand.dst.reg == target.scratchReg(cand.class);
             if (!is_scratch_dst) {
-                // Skip `spill <- spill` if its class's scratch reg is already occupied.
-                if (cand.dst == .spill and cand.src == .spill and scratch_occupied[@backingInt(cand.class)]) {
+                // Defer `spill <- spill` or `spill <- remat` if its class's scratch reg is already occupied.
+                if (cand.dst == .spill and (cand.src == .spill or cand.src == .remat) and scratch_occupied[@backingInt(cand.class)]) {
+                    ready_spill_with_occ_scratch = ci;
                     continue;
                 }
                 ready_non_scratch = ci;
@@ -1378,6 +1747,38 @@ pub fn resolveParallelCopies(
             const pc = work.swapRemove(ri);
             try emitSingleMove(gpa, target, pc, out_edits);
             scratch_occupied[@backingInt(pc.class)] = true;
+            scratch_size[@backingInt(pc.class)] = pc.byte_size;
+            continue;
+        }
+
+        // If a ready `spill <- spill` or `spill <- remat` copy is deferred solely because
+        // `scratch` is occupied, preserve `scratch` in `cycle_tmp_slot`, emit the copy, and restore `scratch`.
+        if (ready_spill_with_occ_scratch) |ri| {
+            const pc = work.swapRemove(ri);
+            const save_sz = scratch_size[@backingInt(pc.class)];
+            if (cycle_tmp_slot.* == .none) {
+                cycle_tmp_slot.* = try allocSpillSlot(gpa, spill_slots, save_sz);
+            } else {
+                const slot_info = &spill_slots.items[cycle_tmp_slot.*.index()];
+                if (save_sz > slot_info.size) {
+                    slot_info.size = save_sz;
+                    slot_info.alignment = spillAlign(save_sz);
+                }
+            }
+            const scratch = target.scratchReg(pc.class);
+            try out_edits.append(gpa, .{ .store_spill = .{
+                .class = pc.class,
+                .slot = cycle_tmp_slot.*,
+                .src = scratch,
+                .byte_size = save_sz,
+            } });
+            try emitSingleMove(gpa, target, pc, out_edits);
+            try out_edits.append(gpa, .{ .load_spill = .{
+                .class = pc.class,
+                .dst = scratch,
+                .slot = cycle_tmp_slot.*,
+                .byte_size = save_sz,
+            } });
             continue;
         }
 
@@ -1397,6 +1798,7 @@ pub fn resolveParallelCopies(
             const pc = work.swapRemove(ready_scratch_any.?);
             try emitSingleMove(gpa, target, pc, out_edits);
             scratch_occupied[@backingInt(pc.class)] = true;
+            scratch_size[@backingInt(pc.class)] = pc.byte_size;
             continue;
         }
 
@@ -1468,7 +1870,7 @@ pub fn resolveParallelCopies(
 
 fn locationsOverlap(c_a: RegClass, a: Location, c_b: RegClass, b: Location) bool {
     return switch (a) {
-        .none => false,
+        .none, .remat => false,
         .reg => |ra| b == .reg and c_a == c_b and b.reg == ra,
         .spill => |sa| b == .spill and b.spill == sa,
     };
@@ -1534,6 +1936,14 @@ fn emitSingleMove(
                     .byte_size = pc.byte_size,
                 } });
             },
+            .remat => |inst_id| {
+                try out_edits.append(gpa, .{ .remat = .{
+                    .class = pc.class,
+                    .dst = dst_r,
+                    .inst = inst_id,
+                    .byte_size = pc.byte_size,
+                } });
+            },
             .none => unreachable,
         },
         .spill => |dst_s| switch (pc.src) {
@@ -1562,9 +1972,24 @@ fn emitSingleMove(
                     } });
                 }
             },
+            .remat => |inst_id| {
+                const scratch = target.scratchReg(pc.class);
+                try out_edits.append(gpa, .{ .remat = .{
+                    .class = pc.class,
+                    .dst = scratch,
+                    .inst = inst_id,
+                    .byte_size = pc.byte_size,
+                } });
+                try out_edits.append(gpa, .{ .store_spill = .{
+                    .class = pc.class,
+                    .slot = dst_s,
+                    .src = scratch,
+                    .byte_size = pc.byte_size,
+                } });
+            },
             .none => unreachable,
         },
-        .none => unreachable,
+        .none, .remat => unreachable,
     }
 }
 

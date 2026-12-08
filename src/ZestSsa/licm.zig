@@ -514,6 +514,7 @@ fn fitsSignedI32(val: u64) bool {
 fn isHoistablePureOp(inst: *const Inst) bool {
     return switch (inst.op) {
         .fconst => inst.data.imm64 != 0,
+        .iconst => !fitsSignedI32(inst.data.imm64),
         .add,
         .sub,
         .mul,
