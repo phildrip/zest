@@ -36,6 +36,7 @@ pub const VerifyError = error{
     BlockArgTypeMismatch,
     UseDoesNotDominate,
     TypeMismatch,
+    InvalidImmediate,
     InvalidSwitchCaseRange,
     RetArityMismatch,
     RetTypeMismatch,
@@ -241,6 +242,11 @@ fn verifyInstTypes(gpa: Allocator, func: *const Func, inst: *const Inst) VerifyE
         .block_param => unreachable,
         .iconst => {
             if (!inst.ty.isInt()) return error.TypeMismatch;
+            const bits = inst.ty.bitSize(target);
+            if (bits < 64) {
+                const mask = (@as(u64, 1) << @intCast(bits)) - 1;
+                if (inst.data.imm64 > mask) return error.InvalidImmediate;
+            }
         },
         .fconst => {
             if (!inst.ty.isFloat()) return error.TypeMismatch;

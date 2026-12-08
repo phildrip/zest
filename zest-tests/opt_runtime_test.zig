@@ -6264,3 +6264,101 @@ test "spike #7C: load-cmp fusion (mem-imm & reg-mem), pinned (x+1)&mask RMW, and
     try testing.expectEqual(@as(u64, 0), selfMaskGuard(7, 2));
     try testing.expectEqual(@as(u64, 6), selfMaskGuard(6, 1));
 }
+
+// ============================================================================
+// ZestSSA M2 AIR-lowering edge-case regressions (Neon adversarial findings)
+// ============================================================================
+
+const SignedTag = enum(i8) {
+    neg = -1,
+    zero = 0,
+    pos = 1,
+};
+
+noinline fn zssaSignedEnumSwitch(t: SignedTag) i64 {
+    return switch (t) {
+        .neg => -10,
+        .zero => 0,
+        .pos => 10,
+    };
+}
+
+noinline fn zssaSignedEnumConst(flag: bool) SignedTag {
+    return if (flag) .neg else .pos;
+}
+
+noinline fn zssaFloatDivTrunc(a: f64, b: f64) f64 {
+    return @divTrunc(a, b);
+}
+
+noinline fn zssaVecElemPtr(v: @Vector(4, u32)) u32 {
+    var local = v;
+    const p = &local[2];
+    p.* += 5;
+    return local[2];
+}
+
+noinline fn zssaOverAlignedAlloc(x: u32) usize {
+    var aligned_val: u32 align(64) = x;
+    const p: *align(64) u32 = &aligned_val;
+    return @intFromPtr(p) & 63;
+}
+
+noinline fn zssaZstAllocNonNull() bool {
+    var empty: void = {};
+    const opt: ?*void = &empty;
+    return opt != null and @intFromPtr(&empty) != 0;
+}
+
+noinline fn zssaNegNarrowConst(x: i8, y: i32) i32 {
+    const a: i8 = x +% -1;
+    const b: i32 = y +% -7;
+    return @as(i32, a) + b;
+}
+
+noinline fn zssaSignedI1(x: i1) i8 {
+    return @as(i8, x);
+}
+
+noinline fn zssaOverAlignedSliceElem(s: []align(16) const u32, idx: usize) u32 {
+    return s[idx];
+}
+
+noinline fn zssaOverAlignedSlicePtr(p: *align(16) const []const u8) usize {
+    return p.*.len;
+}
+
+noinline fn zssaDirectCallee(a: i64, b: i64) i64 {
+    return a *% 3 +% b;
+}
+
+noinline fn zssaDirectCaller(x: i64, y: i64) i64 {
+    return zssaDirectCallee(x, y) +% 1;
+}
+
+noinline fn zssaStoreSafeUndef(cond: bool, val: u64) u64 {
+    var x: u64 = undefined;
+    if (cond) x = val;
+    return if (cond) x else 42;
+}
+
+test "ZestSSA M2 lowering edge cases: signed enum, float divTrunc, vec elem ptr, align(64), ZST ptr, i1, slice align, direct call" {
+    try testing.expectEqual(@as(i64, -10), zssaSignedEnumSwitch(.neg));
+    try testing.expectEqual(@as(i64, 0), zssaSignedEnumSwitch(.zero));
+    try testing.expectEqual(@as(i64, 10), zssaSignedEnumSwitch(.pos));
+    try testing.expectEqual(SignedTag.neg, zssaSignedEnumConst(true));
+    try testing.expectEqual(SignedTag.pos, zssaSignedEnumConst(false));
+    try testing.expectEqual(@as(f64, 2.0), zssaFloatDivTrunc(5.0, 2.0));
+    try testing.expectEqual(@as(u32, 35), zssaVecElemPtr(.{ 10, 20, 30, 40 }));
+    try testing.expectEqual(@as(usize, 0), zssaOverAlignedAlloc(7));
+    try testing.expect(zssaZstAllocNonNull());
+    try testing.expectEqual(@as(i32, 12), zssaNegNarrowConst(10, 10));
+    try testing.expectEqual(@as(i8, -1), zssaSignedI1(-1));
+    var arr align(16) = [_]u32{ 11, 22, 33, 44 };
+    try testing.expectEqual(@as(u32, 22), zssaOverAlignedSliceElem(&arr, 1));
+    var sl align(16) = @as([]const u8, "hello");
+    try testing.expectEqual(@as(usize, 5), zssaOverAlignedSlicePtr(&sl));
+    try testing.expectEqual(@as(i64, 22), zssaDirectCaller(5, 6));
+    try testing.expectEqual(@as(u64, 99), zssaStoreSafeUndef(true, 99));
+    try testing.expectEqual(@as(u64, 42), zssaStoreSafeUndef(false, 99));
+}

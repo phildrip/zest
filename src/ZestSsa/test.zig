@@ -580,4 +580,22 @@ test "M1: adversarial review regressions (unreachable verify, br_table bounds/ov
         try testing.expectEqual(@as(usize, 1), cfg.loopLatches(cfg_mod.LoopId.fromIndex(0)).len);
         try testing.expectEqual(@as(usize, 2), cfg.preds(bb1).len); // bb0 (deduped) and bb1
     }
+
+    // M2 Neon Finding 5: iconst imm64 must fit in inst.ty bit width.
+    {
+        var f = Func.init("unmasked_i8_iconst", .{});
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        _ = try f.addIconst(gpa, bb0, .i8, @as(u64, @bitCast(@as(i64, -1))));
+        _ = try f.addRet(gpa, bb0, &.{});
+        try testing.expectError(error.InvalidImmediate, verify_mod.verify(gpa, &f));
+    }
+    {
+        var f = Func.init("unmasked_i1_iconst", .{});
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        _ = try f.addIconst(gpa, bb0, .i1, 2);
+        _ = try f.addRet(gpa, bb0, &.{});
+        try testing.expectError(error.InvalidImmediate, verify_mod.verify(gpa, &f));
+    }
 }
