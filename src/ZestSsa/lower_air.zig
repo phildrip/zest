@@ -316,9 +316,14 @@ const LowerCtx = struct {
         }
         const base_id: InstId = switch (p.base_addr) {
             .int => unreachable,
-            .nav => |nav| try self.func.appendInst(self.gpa, self.cur_bb, .sym_addr, .ptr, .{
-                .sym = .{ .kind = .nav, .id = @backingInt(nav) },
-            }),
+            .nav => |nav| blk: {
+                if (ip.getNav(nav).resolved) |res| {
+                    if (res.@"threadlocal") return error.Unsupported;
+                }
+                break :blk try self.func.appendInst(self.gpa, self.cur_bb, .sym_addr, .ptr, .{
+                    .sym = .{ .kind = .nav, .id = @backingInt(nav) },
+                });
+            },
             // UAVs carry `orig_ty` needed for alignment/codegen; deferred to M4/M7 symbol table.
             else => return error.Unsupported,
         };

@@ -1,0 +1,1138 @@
+//! x86_64 Instruction Selection (v1) for ZestSSA.
+//!
+//! Lowers target-independent `ir.Func` into `mach.VFunc` with x86_64 `X86Op`
+//! tags and explicit `RegConstraint`s (`tied`, `fixed`, `any`), ready for
+//! target-independent `regalloc.allocate` and `emit_mir.emitMir`.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+
+const ir = @import("../../ir.zig");
+const cfg_mod = @import("../../cfg.zig");
+const mach = @import("../../mach.zig");
+const xtarget = @import("target.zig");
+
+const Func = ir.Func;
+const InstId = ir.InstId;
+const BlockId = ir.BlockId;
+const ScalarType = ir.ScalarType;
+const ICmpCond = ir.ICmpCond;
+const FCmpCond = ir.FCmpCond;
+const VReg = mach.VReg;
+const MBlockId = mach.MBlockId;
+const RegClass = mach.RegClass;
+const Operand = mach.Operand;
+
+pub const IselError = error{
+    Unsupported,
+} || Allocator.Error;
+
+pub const X86Op = enum(u16) {
+    entry_args,
+    mov_imm, // def0 = imms64[payload], GP
+    fconst_bits, // def0 = imms64[payload], FP (32 or 64 bit)
+    stack_addr, // def0 = &slot + disp (mem_ops[payload])
+    sym_addr, // def0 = lea [rip + nav] (syms[payload])
+    load, // def0 = [use0 + disp] (mem_ops[payload], reg base)
+    load_slot, // def0 = [rbp - slot + disp] (mem_ops[payload], slot base)
+    store, // [use0 + disp] = use1 (mem_ops[payload], reg base)
+    store_slot, // [rbp - slot + disp] = use0 (mem_ops[payload], slot base)
+
+    // 2-address GP ALU (def0 tied to use0)
+    add,
+    add_imm,
+    sub,
+    sub_imm,
+    imul,
+    bit_and,
+    bit_and_imm,
+    bit_or,
+    bit_or_imm,
+    bit_xor,
+    bit_xor_imm,
+    shl_cl, // def0 tied to use0, use1 fixed rcx
+    shr_cl,
+    sar_cl,
+    shl_imm,
+    shr_imm,
+    sar_imm,
+    neg,
+    bit_not,
+    bool_not, // xor r8, 1
+    bswap,
+    clz,
+    ctz,
+    popcnt,
+
+    // Fixed-reg division/remainder: use0=rax, use1=divisor(any non-rax/rdx? handled via fixed/clobber!)
+    // def0=rax (quot) or rdx (rem), clobbers rax|rdx
+    div_u,
+    div_s,
+    rem_u,
+    rem_s,
+
+    // Casts
+    zext,
+    sext,
+    trunc,
+    trunc_i1, // mov + and 1
+    bitcast_gp_to_fp,
+    bitcast_fp_to_gp,
+    int_to_float_s,
+    int_to_float_u,
+    float_to_int_s,
+    float_to_int_u,
+    float_cast,
+
+    // 2-address FP ALU (def0 tied to use0)
+    fadd,
+    fsub,
+    fmul,
+    fdiv,
+    fneg,
+    fabs,
+    fsqrt,
+
+    // Comparisons & select
+    icmp, // def0(i1) = cmp(use0, use1)
+    icmp_imm, // def0(i1) = cmp(use0, imm32)
+    fcmp, // def0(i1) = ucomi(use0, use1)
+    select_gp, // def0(tied to use2=f) = use0(cond) ? use1(t) : use2(f)
+    select_fp, // def0(tied to use1=t) = use0(cond) ? use1(t) : use2(f)
+
+    // Calls & control flow
+    call_nav,
+    jmp,
+    br_if, // use0(i1) != 0 -> succ[0] else succ[1]
+    br_if_icmp, // cmp(use0, use1) -> succ[0] else succ[1]
+    br_if_icmp_imm, // cmp(use0, imm32) -> succ[0] else succ[1]
+    br_if_fcmp, // ucomi(use0, use1) -> succ[0] else succ[1]
+    br_table, // use0(int) -> br_tables[payload]
+    ret,
+    trap,
+    unreach,
+};
+
+pub const MemOp = struct {
+    slot: ir.SlotId = .none,
+    disp: i32 = 0,
+    byte_size: u8 = 8,
+    is_fp: bool = false,
+};
+
+pub const CmpOp = struct {
+    is_fp: bool = false,
+    icond: ICmpCond = .eq,
+    fcond: FCmpCond = .oeq,
+    byte_size: u8 = 8,
+    imm32: i32 = 0,
+};
+
+pub const CastOp = struct {
+    src_bytes: u8,
+    dst_bytes: u8,
+    signed: bool = false,
+};
+
+pub const BrTableCase = struct {
+    lo: u64,
+    hi: u64,
+    succ_idx: u32,
+};
+
+pub const BrTableData = struct {
+    byte_size: u8,
+    cases_start: u32,
+    cases_len: u32,
+};
+
+pub const IselOptions = struct {
+    any_error_tracing: bool = false,
+    has_lzcnt: bool = false,
+    has_bmi: bool = false,
+    has_popcnt: bool = false,
+    has_avx: bool = false,
+};
+
+pub const IselResult = struct {
+    vfunc: mach.VFunc,
+    imms64: std.ArrayListUnmanaged(u64) = .empty,
+    mem_ops: std.ArrayListUnmanaged(MemOp) = .empty,
+    cmp_ops: std.ArrayListUnmanaged(CmpOp) = .empty,
+    cast_ops: std.ArrayListUnmanaged(CastOp) = .empty,
+    br_tables: std.ArrayListUnmanaged(BrTableData) = .empty,
+    br_table_cases: std.ArrayListUnmanaged(BrTableCase) = .empty,
+    call_navs: std.ArrayListUnmanaged(u32) = .empty,
+    sym_navs: std.ArrayListUnmanaged(u32) = .empty,
+    has_calls: bool = false,
+
+    pub fn deinit(self: *IselResult, gpa: Allocator) void {
+        self.vfunc.deinit(gpa);
+        self.imms64.deinit(gpa);
+        self.mem_ops.deinit(gpa);
+        self.cmp_ops.deinit(gpa);
+        self.cast_ops.deinit(gpa);
+        self.br_tables.deinit(gpa);
+        self.br_table_cases.deinit(gpa);
+        self.call_navs.deinit(gpa);
+        self.sym_navs.deinit(gpa);
+    }
+};
+
+fn scalarRegClass(ty: ScalarType) ?RegClass {
+    return switch (ty) {
+        .i1, .i8, .i16, .i32, .i64, .ptr => .gp,
+        .f32, .f64 => .fp,
+        .void, .i128, .v128, .v256 => null,
+    };
+}
+
+fn scalarByteSize(ty: ScalarType) ?u8 {
+    return switch (ty) {
+        .i1, .i8 => 1,
+        .i16 => 2,
+        .i32, .f32 => 4,
+        .i64, .ptr, .f64 => 8,
+        .void, .i128, .v128, .v256 => null,
+    };
+}
+
+fn fitsI32(val: u64, byte_size: u8) ?i32 {
+    switch (byte_size) {
+        1 => return @as(i8, @bitCast(@as(u8, @truncate(val)))),
+        2 => return @as(i16, @bitCast(@as(u16, @truncate(val)))),
+        4 => return @as(i32, @bitCast(@as(u32, @truncate(val)))),
+        8 => {
+            const s: i64 = @bitCast(val);
+            if (s >= std.math.minInt(i32) and s <= std.math.maxInt(i32)) {
+                return @intCast(s);
+            }
+            return null;
+        },
+        else => return null,
+    }
+}
+
+pub fn select(
+    gpa: Allocator,
+    func: *const Func,
+    cfg: *const cfg_mod.Cfg,
+    opts: IselOptions,
+) IselError!IselResult {
+    if (func.target.ptr_bits != 64 or func.target.endian != .little) return error.Unsupported;
+    if (func.blocks.items.len == 0) return error.Unsupported;
+
+    // Validate stack slots fit M4's rbp-relative 16B-aligned frame model (< 1 guard page).
+    var total_slot_bytes: u64 = 0;
+    for (func.slots.items) |slot| {
+        if (slot.alignment > 16 or slot.size > 3840) return error.Unsupported;
+        const al: u64 = @max(slot.alignment, 1);
+        total_slot_bytes = std.mem.alignForward(u64, total_slot_bytes + @max(slot.size, 1), al);
+        if (total_slot_bytes > 3840) return error.Unsupported;
+    }
+
+    // Validate return types for `.auto` ABI.
+    if (func.ret_types.items.len > 2) return error.Unsupported;
+    if (func.ret_types.items.len == 2) {
+        if (func.ret_types.items[0] != .ptr or func.ret_types.items[1] != .i64) return error.Unsupported;
+    } else if (func.ret_types.items.len == 1) {
+        if (scalarRegClass(func.ret_types.items[0]) == null) return error.Unsupported;
+    }
+
+    const target_desc = if (opts.any_error_tracing)
+        xtarget.auto_target_desc_err_trace
+    else
+        xtarget.auto_target_desc;
+
+    var out: IselResult = .{
+        .vfunc = mach.VFunc.init(func.name, target_desc),
+    };
+    errdefer out.deinit(gpa);
+
+    const num_insts = func.insts.items.len;
+    const num_blocks = func.blocks.items.len;
+
+    // Count uses of each SSA value for single-use cmp-br fusion.
+    const use_counts = try gpa.alloc(u32, num_insts);
+    defer gpa.free(use_counts);
+    @memset(use_counts, 0);
+
+    for (func.blocks.items) |*blk| {
+        for (blk.insts.items) |iid| {
+            const inst = func.instConst(iid);
+            const UseCounter = struct {
+                counts: []u32,
+                fn visit(c: *@This(), ref: InstId) error{}!void {
+                    c.counts[ref.index()] +|= 1;
+                }
+            };
+            var c: UseCounter = .{ .counts = use_counts };
+            func.forEachOperand(inst, &c, error{}, UseCounter.visit) catch unreachable;
+        }
+    }
+
+    // Create 1:1 MBlocks matching ir.Func BlockIds.
+    for (0..num_blocks) |bi| {
+        const mb = try out.vfunc.addBlock(gpa);
+        assert(mb.index() == bi);
+        out.vfunc.block(mb).loop_depth = @intCast(@min(cfg.loop_depth[bi], std.math.maxInt(u16)));
+    }
+
+    // Map each SSA InstId -> VReg.
+    const inst_vreg = try gpa.alloc(VReg, num_insts);
+    defer gpa.free(inst_vreg);
+    @memset(inst_vreg, .none);
+
+    // Pre-allocate VRegs for all block parameters:
+    // - bb0 params are mapped to fixed `.auto` entry ABI regs via `entry_args` inst.
+    // - bb1..bbN params become MBlock params.
+    const max_gp_params: usize = if (opts.any_error_tracing) 7 else xtarget.auto_int_param_regs.len;
+    {
+        const entry_blk = func.blockConst(BlockId.fromIndex(0));
+        var entry_ops: std.ArrayListUnmanaged(Operand) = .empty;
+        defer entry_ops.deinit(gpa);
+
+        var gp_i: usize = 0;
+        var fp_i: usize = 0;
+        for (entry_blk.params.items) |pid| {
+            const pty = func.instConst(pid).ty;
+            const rc = scalarRegClass(pty) orelse return error.Unsupported;
+            const bs = scalarByteSize(pty) orelse return error.Unsupported;
+            const preg = switch (rc) {
+                .gp => blk: {
+                    if (gp_i >= max_gp_params) return error.Unsupported;
+                    const r = xtarget.auto_int_param_regs[gp_i];
+                    gp_i += 1;
+                    break :blk r;
+                },
+                .fp => blk: {
+                    if (fp_i >= xtarget.auto_sse_param_regs.len) return error.Unsupported;
+                    const r = xtarget.auto_sse_param_regs[fp_i];
+                    fp_i += 1;
+                    break :blk r;
+                },
+            };
+            const vr = try out.vfunc.addVReg(gpa, rc, bs);
+            inst_vreg[pid.index()] = vr;
+            try entry_ops.append(gpa, .{
+                .vreg = vr,
+                .kind = .def,
+                .constraint = .{ .fixed = preg },
+            });
+        }
+        if (entry_ops.items.len > 0) {
+            _ = try out.vfunc.appendInst(gpa, MBlockId.fromIndex(0), @backingInt(X86Op.entry_args), entry_ops.items, .{});
+        }
+    }
+
+    for (1..num_blocks) |bi| {
+        const blk = func.blockConst(BlockId.fromIndex(@intCast(bi)));
+        const mb = MBlockId.fromIndex(@intCast(bi));
+        for (blk.params.items) |pid| {
+            const pty = func.instConst(pid).ty;
+            const rc = scalarRegClass(pty) orelse return error.Unsupported;
+            const bs = scalarByteSize(pty) orelse return error.Unsupported;
+            const vr = try out.vfunc.addBlockParam(gpa, mb, rc, bs);
+            inst_vreg[pid.index()] = vr;
+        }
+    }
+
+    // Track fused compare instructions so they aren't emitted twice.
+    const fused_cmp = try gpa.alloc(bool, num_insts);
+    defer gpa.free(fused_cmp);
+    @memset(fused_cmp, false);
+
+    // Pre-allocate VRegs for all value-producing instructions in reachable blocks,
+    // and identify single-use cmp->br_if fusions.
+    for (cfg.rpo) |bid| {
+        const blk = func.blockConst(bid);
+        if (blk.insts.items.len > 0) {
+            const term_id = blk.insts.items[blk.insts.items.len - 1];
+            const term = func.instConst(term_id);
+            if (term.op == .br_if) {
+                const cond_id = term.data.br_if.cond;
+                const cond_inst = func.instConst(cond_id);
+                if (cond_inst.block == bid and use_counts[cond_id.index()] == 1 and
+                    (cond_inst.op == .icmp or cond_inst.op == .fcmp))
+                {
+                    fused_cmp[cond_id.index()] = true;
+                }
+            }
+        }
+        for (blk.insts.items) |iid| {
+            if (fused_cmp[iid.index()]) continue;
+            const inst = func.instConst(iid);
+            if (inst.ty == .void) continue;
+            const rc = scalarRegClass(inst.ty) orelse return error.Unsupported;
+            const bs = scalarByteSize(inst.ty) orelse return error.Unsupported;
+            inst_vreg[iid.index()] = try out.vfunc.addVReg(gpa, rc, bs);
+        }
+    }
+
+    // Lower each reachable block in RPO order.
+    var ctx: Ctx = .{
+        .gpa = gpa,
+        .func = func,
+        .out = &out,
+        .inst_vreg = inst_vreg,
+        .fused_cmp = fused_cmp,
+        .opts = opts,
+    };
+
+    for (cfg.rpo) |bid| {
+        const blk = func.blockConst(bid);
+        const mb = MBlockId.fromIndex(bid.index());
+        for (blk.insts.items) |iid| {
+            if (fused_cmp[iid.index()]) continue;
+            try ctx.lowerInst(mb, iid);
+        }
+    }
+
+    return out;
+}
+
+const Ctx = struct {
+    gpa: Allocator,
+    func: *const Func,
+    out: *IselResult,
+    inst_vreg: []const VReg,
+    fused_cmp: []const bool,
+    opts: IselOptions,
+
+    fn vregOf(self: *const Ctx, id: InstId) VReg {
+        const v = self.inst_vreg[id.index()];
+        assert(v != .none);
+        return v;
+    }
+
+    fn constI32(self: *const Ctx, id: InstId, byte_size: u8) ?i32 {
+        const inst = self.func.instConst(id);
+        if (inst.op != .iconst) return null;
+        return fitsI32(inst.data.imm64, byte_size);
+    }
+
+    fn stackAddrOf(self: *const Ctx, id: InstId) ?struct { slot: ir.SlotId, off: i32 } {
+        const inst = self.func.instConst(id);
+        if (inst.op != .stack_addr) return null;
+        if (inst.data.slot_off.off > std.math.maxInt(i32)) return null;
+        return .{ .slot = inst.data.slot_off.slot, .off = @intCast(inst.data.slot_off.off) };
+    }
+
+    fn addImm64(self: *Ctx, val: u64) Allocator.Error!u32 {
+        const idx: u32 = @intCast(self.out.imms64.items.len);
+        try self.out.imms64.append(self.gpa, val);
+        return idx;
+    }
+
+    fn addMemOp(self: *Ctx, m: MemOp) Allocator.Error!u32 {
+        const idx: u32 = @intCast(self.out.mem_ops.items.len);
+        try self.out.mem_ops.append(self.gpa, m);
+        return idx;
+    }
+
+    fn addCmpOp(self: *Ctx, c: CmpOp) Allocator.Error!u32 {
+        const idx: u32 = @intCast(self.out.cmp_ops.items.len);
+        try self.out.cmp_ops.append(self.gpa, c);
+        return idx;
+    }
+
+    fn addCastOp(self: *Ctx, c: CastOp) Allocator.Error!u32 {
+        const idx: u32 = @intCast(self.out.cast_ops.items.len);
+        try self.out.cast_ops.append(self.gpa, c);
+        return idx;
+    }
+
+    fn addEdgeFromRange(self: *Ctx, mb: MBlockId, target: BlockId, args_range: ir.ExtraRange) Allocator.Error!void {
+        const ir_args = self.func.extraInsts(args_range);
+        var vargs: std.ArrayListUnmanaged(VReg) = .empty;
+        defer vargs.deinit(self.gpa);
+        try vargs.ensureTotalCapacity(self.gpa, ir_args.len);
+        for (ir_args) |a| vargs.appendAssumeCapacity(self.vregOf(a));
+        try self.out.vfunc.addEdge(self.gpa, mb, MBlockId.fromIndex(target.index()), vargs.items);
+    }
+
+    fn lowerInst(self: *Ctx, mb: MBlockId, iid: InstId) IselError!void {
+        const inst = self.func.instConst(iid);
+        const vf = &self.out.vfunc;
+
+        switch (inst.op) {
+            .block_param => unreachable,
+            .iconst => {
+                const dst = self.vregOf(iid);
+                const payload = try self.addImm64(inst.data.imm64);
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.mov_imm), &.{
+                    .{ .vreg = dst, .kind = .def },
+                }, .{ .payload = payload });
+            },
+            .fconst => {
+                const dst = self.vregOf(iid);
+                const payload = try self.addImm64(inst.data.imm64);
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.fconst_bits), &.{
+                    .{ .vreg = dst, .kind = .def },
+                }, .{ .payload = payload });
+            },
+            .undef => {
+                const dst = self.vregOf(iid);
+                const payload = try self.addImm64(0);
+                const op: X86Op = if (inst.ty.isFloat()) .fconst_bits else .mov_imm;
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(op), &.{
+                    .{ .vreg = dst, .kind = .def },
+                }, .{ .payload = payload });
+            },
+            .stack_addr => {
+                if (inst.data.slot_off.off > std.math.maxInt(i32)) return error.Unsupported;
+                const dst = self.vregOf(iid);
+                const payload = try self.addMemOp(.{
+                    .slot = inst.data.slot_off.slot,
+                    .disp = @intCast(inst.data.slot_off.off),
+                    .byte_size = 8,
+                    .is_fp = false,
+                });
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.stack_addr), &.{
+                    .{ .vreg = dst, .kind = .def },
+                }, .{ .payload = payload });
+            },
+            .sym_addr => {
+                if (inst.data.sym.kind != .nav) return error.Unsupported;
+                const dst = self.vregOf(iid);
+                const idx: u32 = @intCast(self.out.sym_navs.items.len);
+                try self.out.sym_navs.append(self.gpa, inst.data.sym.id);
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.sym_addr), &.{
+                    .{ .vreg = dst, .kind = .def },
+                }, .{ .payload = idx });
+            },
+            .load => {
+                if (inst.data.load.flags.is_atomic) return error.Unsupported;
+                const dst = self.vregOf(iid);
+                const bs = scalarByteSize(inst.ty) orelse return error.Unsupported;
+                const is_fp = inst.ty.isFloat();
+                if (self.stackAddrOf(inst.data.load.ptr)) |sa| {
+                    if (std.math.add(i32, sa.off, inst.data.load.off)) |total_disp| {
+                        if (total_disp >= 0 and total_disp <= (1 << 24)) {
+                            const payload = try self.addMemOp(.{
+                                .slot = sa.slot,
+                                .disp = total_disp,
+                                .byte_size = bs,
+                                .is_fp = is_fp,
+                            });
+                            _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.load_slot), &.{
+                                .{ .vreg = dst, .kind = .def },
+                            }, .{ .payload = payload });
+                            return;
+                        }
+                    } else |_| {}
+                }
+                const ptr_v = self.vregOf(inst.data.load.ptr);
+                const payload = try self.addMemOp(.{
+                    .disp = inst.data.load.off,
+                    .byte_size = bs,
+                    .is_fp = is_fp,
+                });
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.load), &.{
+                    .{ .vreg = dst, .kind = .def },
+                    .{ .vreg = ptr_v, .kind = .use },
+                }, .{ .payload = payload });
+            },
+            .store => {
+                if (inst.data.store.flags.is_atomic) return error.Unsupported;
+                const val_ty = self.func.instConst(inst.data.store.val).ty;
+                const bs = scalarByteSize(val_ty) orelse return error.Unsupported;
+                const is_fp = val_ty.isFloat();
+                const val_v = self.vregOf(inst.data.store.val);
+                if (self.stackAddrOf(inst.data.store.ptr)) |sa| {
+                    if (std.math.add(i32, sa.off, inst.data.store.off)) |total_disp| {
+                        if (total_disp >= 0 and total_disp <= (1 << 24)) {
+                            const payload = try self.addMemOp(.{
+                                .slot = sa.slot,
+                                .disp = total_disp,
+                                .byte_size = bs,
+                                .is_fp = is_fp,
+                            });
+                            _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.store_slot), &.{
+                                .{ .vreg = val_v, .kind = .use },
+                            }, .{ .payload = payload });
+                            return;
+                        }
+                    } else |_| {}
+                }
+                const ptr_v = self.vregOf(inst.data.store.ptr);
+                const payload = try self.addMemOp(.{
+                    .disp = inst.data.store.off,
+                    .byte_size = bs,
+                    .is_fp = is_fp,
+                });
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.store), &.{
+                    .{ .vreg = ptr_v, .kind = .use },
+                    .{ .vreg = val_v, .kind = .use },
+                }, .{ .payload = payload });
+            },
+            .add, .ptr_add, .sub, .bit_and, .bit_or, .bit_xor => {
+                const dst = self.vregOf(iid);
+                const bs = scalarByteSize(inst.ty) orelse return error.Unsupported;
+                const a_v = self.vregOf(inst.data.bin.a);
+                // For 1-bit unsigned `u1` (`.i1`), wrapping add/sub mod 2 is exact XOR!
+                const eff_op = if (inst.ty == .i1 and (inst.op == .add or inst.op == .sub))
+                    ir.Opcode.bit_xor
+                else
+                    inst.op;
+                if (self.constI32(inst.data.bin.b, bs)) |imm| {
+                    const op: X86Op = switch (eff_op) {
+                        .add, .ptr_add => .add_imm,
+                        .sub => .sub_imm,
+                        .bit_and => .bit_and_imm,
+                        .bit_or => .bit_or_imm,
+                        .bit_xor => .bit_xor_imm,
+                        else => unreachable,
+                    };
+                    const payload = try self.addImm64(@bitCast(@as(i64, imm)));
+                    _ = try vf.appendInst(self.gpa, mb, @backingInt(op), &.{
+                        .{ .vreg = dst, .kind = .def, .constraint = .{ .tied = 1 } },
+                        .{ .vreg = a_v, .kind = .use },
+                    }, .{ .payload = payload });
+                } else {
+                    const b_v = self.vregOf(inst.data.bin.b);
+                    const op: X86Op = switch (eff_op) {
+                        .add, .ptr_add => .add,
+                        .sub => .sub,
+                        .bit_and => .bit_and,
+                        .bit_or => .bit_or,
+                        .bit_xor => .bit_xor,
+                        else => unreachable,
+                    };
+                    _ = try vf.appendInst(self.gpa, mb, @backingInt(op), &.{
+                        .{ .vreg = dst, .kind = .def, .constraint = .{ .tied = 1 } },
+                        .{ .vreg = a_v, .kind = .use },
+                        .{ .vreg = b_v, .kind = .use },
+                    }, .{});
+                }
+            },
+            .mul => {
+                const dst = self.vregOf(iid);
+                const a_v = self.vregOf(inst.data.bin.a);
+                const b_v = self.vregOf(inst.data.bin.b);
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.imul), &.{
+                    .{ .vreg = dst, .kind = .def, .constraint = .{ .tied = 1 } },
+                    .{ .vreg = a_v, .kind = .use },
+                    .{ .vreg = b_v, .kind = .use },
+                }, .{});
+            },
+            .div_u, .div_s, .rem_u, .rem_s => {
+                const dst = self.vregOf(iid);
+                const a_v = self.vregOf(inst.data.bin.a);
+                const b_v = self.vregOf(inst.data.bin.b);
+                // Divisor must NOT be in rax or rdx (emit_mir copies divisor to r10 scratch
+                // before `xor edx, edx` / `cdq` / `cqo` so even if b_v is rdx it is safe!).
+                const is_rem = inst.op == .rem_u or inst.op == .rem_s;
+                const op: X86Op = switch (inst.op) {
+                    .div_u => .div_u,
+                    .div_s => .div_s,
+                    .rem_u => .rem_u,
+                    .rem_s => .rem_s,
+                    else => unreachable,
+                };
+                const def_reg = if (is_rem) xtarget.gp.rdx else xtarget.gp.rax;
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(op), &.{
+                    .{ .vreg = dst, .kind = .def, .constraint = .{ .fixed = def_reg } },
+                    .{ .vreg = a_v, .kind = .use, .constraint = .{ .fixed = xtarget.gp.rax } },
+                    .{ .vreg = b_v, .kind = .use },
+                }, .{
+                    .clobbers_gp = xtarget.gp.rax.mask() | xtarget.gp.rdx.mask(),
+                });
+            },
+            .shl, .shr_u, .shr_s => {
+                const dst = self.vregOf(iid);
+                const a_v = self.vregOf(inst.data.bin.a);
+                const b_inst = self.func.instConst(inst.data.bin.b);
+                if (b_inst.op == .iconst) {
+                    const op: X86Op = switch (inst.op) {
+                        .shl => .shl_imm,
+                        .shr_u => .shr_imm,
+                        .shr_s => .sar_imm,
+                        else => unreachable,
+                    };
+                    const shift_amt: u8 = @truncate(b_inst.data.imm64 & 63);
+                    _ = try vf.appendInst(self.gpa, mb, @backingInt(op), &.{
+                        .{ .vreg = dst, .kind = .def, .constraint = .{ .tied = 1 } },
+                        .{ .vreg = a_v, .kind = .use },
+                    }, .{ .payload = shift_amt });
+                } else {
+                    const b_v = self.vregOf(inst.data.bin.b);
+                    const op: X86Op = switch (inst.op) {
+                        .shl => .shl_cl,
+                        .shr_u => .shr_cl,
+                        .shr_s => .sar_cl,
+                        else => unreachable,
+                    };
+                    _ = try vf.appendInst(self.gpa, mb, @backingInt(op), &.{
+                        .{ .vreg = dst, .kind = .def, .constraint = .{ .tied = 1 } },
+                        .{ .vreg = a_v, .kind = .use },
+                        .{ .vreg = b_v, .kind = .use, .constraint = .{ .fixed = xtarget.gp.rcx } },
+                    }, .{});
+                }
+            },
+            .neg => {
+                const dst = self.vregOf(iid);
+                const a_v = self.vregOf(inst.data.un.a);
+                if (inst.ty == .i1) {
+                    // For u1 (`.i1`), -% x == x (mod 2); mask to ensure clean 0/1.
+                    const payload = try self.addCastOp(.{ .src_bytes = 1, .dst_bytes = 1 });
+                    _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.trunc_i1), &.{
+                        .{ .vreg = dst, .kind = .def },
+                        .{ .vreg = a_v, .kind = .use },
+                    }, .{ .payload = payload });
+                } else {
+                    _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.neg), &.{
+                        .{ .vreg = dst, .kind = .def, .constraint = .{ .tied = 1 } },
+                        .{ .vreg = a_v, .kind = .use },
+                    }, .{});
+                }
+            },
+            .bit_not => {
+                const dst = self.vregOf(iid);
+                const a_v = self.vregOf(inst.data.un.a);
+                const op: X86Op = if (inst.ty == .i1) .bool_not else .bit_not;
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(op), &.{
+                    .{ .vreg = dst, .kind = .def, .constraint = .{ .tied = 1 } },
+                    .{ .vreg = a_v, .kind = .use },
+                }, .{});
+            },
+            .bswap => {
+                const dst = self.vregOf(iid);
+                const a_v = self.vregOf(inst.data.un.a);
+                if (inst.ty != .i16 and inst.ty != .i32 and inst.ty != .i64) return error.Unsupported;
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.bswap), &.{
+                    .{ .vreg = dst, .kind = .def, .constraint = .{ .tied = 1 } },
+                    .{ .vreg = a_v, .kind = .use },
+                }, .{});
+            },
+            .clz => {
+                if (!self.opts.has_lzcnt) return error.Unsupported;
+                if (inst.ty != .i32 and inst.ty != .i64) return error.Unsupported;
+                const dst = self.vregOf(iid);
+                const a_v = self.vregOf(inst.data.un.a);
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.clz), &.{
+                    .{ .vreg = dst, .kind = .def },
+                    .{ .vreg = a_v, .kind = .use },
+                }, .{});
+            },
+            .ctz => {
+                if (!self.opts.has_bmi) return error.Unsupported;
+                if (inst.ty != .i32 and inst.ty != .i64) return error.Unsupported;
+                const dst = self.vregOf(iid);
+                const a_v = self.vregOf(inst.data.un.a);
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.ctz), &.{
+                    .{ .vreg = dst, .kind = .def },
+                    .{ .vreg = a_v, .kind = .use },
+                }, .{});
+            },
+            .popcnt => {
+                if (!self.opts.has_popcnt) return error.Unsupported;
+                if (inst.ty != .i32 and inst.ty != .i64) return error.Unsupported;
+                const dst = self.vregOf(iid);
+                const a_v = self.vregOf(inst.data.un.a);
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.popcnt), &.{
+                    .{ .vreg = dst, .kind = .def },
+                    .{ .vreg = a_v, .kind = .use },
+                }, .{});
+            },
+            .zext, .sext, .trunc => {
+                const dst = self.vregOf(iid);
+                const src_ty = self.func.instConst(inst.data.un.a).ty;
+                const src_bs = scalarByteSize(src_ty) orelse return error.Unsupported;
+                const dst_bs = scalarByteSize(inst.ty) orelse return error.Unsupported;
+                const a_v = self.vregOf(inst.data.un.a);
+                if (inst.op == .sext and src_ty == .i1) return error.Unsupported;
+                const payload = try self.addCastOp(.{
+                    .src_bytes = src_bs,
+                    .dst_bytes = dst_bs,
+                    .signed = inst.op == .sext,
+                });
+                const op: X86Op = switch (inst.op) {
+                    .zext => .zext,
+                    .sext => .sext,
+                    .trunc => if (inst.ty == .i1) .trunc_i1 else .trunc,
+                    else => unreachable,
+                };
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(op), &.{
+                    .{ .vreg = dst, .kind = .def },
+                    .{ .vreg = a_v, .kind = .use },
+                }, .{ .payload = payload });
+            },
+            .ptr_to_int, .int_to_ptr => {
+                const dst = self.vregOf(iid);
+                const a_v = self.vregOf(inst.data.un.a);
+                // 64-bit identity move (tied or plain copy).
+                const payload = try self.addCastOp(.{ .src_bytes = 8, .dst_bytes = 8 });
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.trunc), &.{
+                    .{ .vreg = dst, .kind = .def },
+                    .{ .vreg = a_v, .kind = .use },
+                }, .{ .payload = payload });
+            },
+            .bitcast => {
+                const dst = self.vregOf(iid);
+                const src_ty = self.func.instConst(inst.data.un.a).ty;
+                const src_rc = scalarRegClass(src_ty) orelse return error.Unsupported;
+                const dst_rc = scalarRegClass(inst.ty) orelse return error.Unsupported;
+                const bs = scalarByteSize(inst.ty) orelse return error.Unsupported;
+                const a_v = self.vregOf(inst.data.un.a);
+                const payload = try self.addCastOp(.{ .src_bytes = bs, .dst_bytes = bs });
+                const op: X86Op = if (src_rc == .gp and dst_rc == .fp)
+                    .bitcast_gp_to_fp
+                else if (src_rc == .fp and dst_rc == .gp)
+                    .bitcast_fp_to_gp
+                else if (src_rc == .gp and dst_rc == .gp)
+                    .trunc
+                else
+                    return error.Unsupported;
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(op), &.{
+                    .{ .vreg = dst, .kind = .def },
+                    .{ .vreg = a_v, .kind = .use },
+                }, .{ .payload = payload });
+            },
+            .int_to_float_s, .int_to_float_u => {
+                const dst = self.vregOf(iid);
+                const src_ty = self.func.instConst(inst.data.un.a).ty;
+                const src_bs = scalarByteSize(src_ty) orelse return error.Unsupported;
+                const dst_bs = scalarByteSize(inst.ty) orelse return error.Unsupported;
+                const a_v = self.vregOf(inst.data.un.a);
+                const payload = try self.addCastOp(.{
+                    .src_bytes = src_bs,
+                    .dst_bytes = dst_bs,
+                    .signed = inst.op == .int_to_float_s,
+                });
+                const op: X86Op = if (inst.op == .int_to_float_s) .int_to_float_s else .int_to_float_u;
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(op), &.{
+                    .{ .vreg = dst, .kind = .def },
+                    .{ .vreg = a_v, .kind = .use },
+                }, .{ .payload = payload });
+            },
+            .float_to_int_s, .float_to_int_u => {
+                const dst = self.vregOf(iid);
+                const src_ty = self.func.instConst(inst.data.un.a).ty;
+                const src_bs = scalarByteSize(src_ty) orelse return error.Unsupported;
+                const dst_bs = scalarByteSize(inst.ty) orelse return error.Unsupported;
+                if (inst.op == .float_to_int_u and dst_bs == 8) return error.Unsupported; // u64 saturating/offset deferred to M7
+                const a_v = self.vregOf(inst.data.un.a);
+                const payload = try self.addCastOp(.{
+                    .src_bytes = src_bs,
+                    .dst_bytes = dst_bs,
+                    .signed = inst.op == .float_to_int_s,
+                });
+                const op: X86Op = if (inst.op == .float_to_int_s) .float_to_int_s else .float_to_int_u;
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(op), &.{
+                    .{ .vreg = dst, .kind = .def },
+                    .{ .vreg = a_v, .kind = .use },
+                }, .{ .payload = payload });
+            },
+            .float_cast => {
+                const dst = self.vregOf(iid);
+                const src_ty = self.func.instConst(inst.data.un.a).ty;
+                const src_bs = scalarByteSize(src_ty) orelse return error.Unsupported;
+                const dst_bs = scalarByteSize(inst.ty) orelse return error.Unsupported;
+                const a_v = self.vregOf(inst.data.un.a);
+                const payload = try self.addCastOp(.{ .src_bytes = src_bs, .dst_bytes = dst_bs });
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.float_cast), &.{
+                    .{ .vreg = dst, .kind = .def },
+                    .{ .vreg = a_v, .kind = .use },
+                }, .{ .payload = payload });
+            },
+            .fadd, .fsub, .fmul, .fdiv => {
+                const dst = self.vregOf(iid);
+                const a_v = self.vregOf(inst.data.bin.a);
+                const b_v = self.vregOf(inst.data.bin.b);
+                const op: X86Op = switch (inst.op) {
+                    .fadd => .fadd,
+                    .fsub => .fsub,
+                    .fmul => .fmul,
+                    .fdiv => .fdiv,
+                    else => unreachable,
+                };
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(op), &.{
+                    .{ .vreg = dst, .kind = .def, .constraint = .{ .tied = 1 } },
+                    .{ .vreg = a_v, .kind = .use },
+                    .{ .vreg = b_v, .kind = .use },
+                }, .{});
+            },
+            .fneg, .fabs, .fsqrt => {
+                const dst = self.vregOf(iid);
+                const a_v = self.vregOf(inst.data.un.a);
+                if (inst.op == .fsqrt) {
+                    _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.fsqrt), &.{
+                        .{ .vreg = dst, .kind = .def },
+                        .{ .vreg = a_v, .kind = .use },
+                    }, .{});
+                } else {
+                    const op: X86Op = if (inst.op == .fneg) .fneg else .fabs;
+                    _ = try vf.appendInst(self.gpa, mb, @backingInt(op), &.{
+                        .{ .vreg = dst, .kind = .def, .constraint = .{ .tied = 1 } },
+                        .{ .vreg = a_v, .kind = .use },
+                    }, .{});
+                }
+            },
+            .icmp => {
+                const dst = self.vregOf(iid);
+                const lhs_ty = self.func.instConst(inst.data.icmp.a).ty;
+                const bs = scalarByteSize(lhs_ty) orelse return error.Unsupported;
+                const a_v = self.vregOf(inst.data.icmp.a);
+                if (self.constI32(inst.data.icmp.b, bs)) |imm| {
+                    const payload = try self.addCmpOp(.{
+                        .is_fp = false,
+                        .icond = inst.data.icmp.cond,
+                        .byte_size = bs,
+                        .imm32 = imm,
+                    });
+                    _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.icmp_imm), &.{
+                        .{ .vreg = dst, .kind = .def },
+                        .{ .vreg = a_v, .kind = .use },
+                    }, .{ .payload = payload });
+                } else {
+                    const b_v = self.vregOf(inst.data.icmp.b);
+                    const payload = try self.addCmpOp(.{
+                        .is_fp = false,
+                        .icond = inst.data.icmp.cond,
+                        .byte_size = bs,
+                    });
+                    _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.icmp), &.{
+                        .{ .vreg = dst, .kind = .def },
+                        .{ .vreg = a_v, .kind = .use },
+                        .{ .vreg = b_v, .kind = .use },
+                    }, .{ .payload = payload });
+                }
+            },
+            .fcmp => {
+                const dst = self.vregOf(iid);
+                const lhs_ty = self.func.instConst(inst.data.fcmp.a).ty;
+                const bs = scalarByteSize(lhs_ty) orelse return error.Unsupported;
+                const a_v = self.vregOf(inst.data.fcmp.a);
+                const b_v = self.vregOf(inst.data.fcmp.b);
+                const payload = try self.addCmpOp(.{
+                    .is_fp = true,
+                    .fcond = inst.data.fcmp.cond,
+                    .byte_size = bs,
+                });
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.fcmp), &.{
+                    .{ .vreg = dst, .kind = .def },
+                    .{ .vreg = a_v, .kind = .use },
+                    .{ .vreg = b_v, .kind = .use },
+                }, .{ .payload = payload });
+            },
+            .select => {
+                const dst = self.vregOf(iid);
+                const c_v = self.vregOf(inst.data.select.cond);
+                const t_v = self.vregOf(inst.data.select.t);
+                const f_v = self.vregOf(inst.data.select.f);
+                const rc = scalarRegClass(inst.ty) orelse return error.Unsupported;
+                if (rc == .gp) {
+                    // def0 tied to f_v (op[3]); cmovne dst, t_v!
+                    _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.select_gp), &.{
+                        .{ .vreg = dst, .kind = .def, .constraint = .{ .tied = 3 } },
+                        .{ .vreg = c_v, .kind = .use },
+                        .{ .vreg = t_v, .kind = .use },
+                        .{ .vreg = f_v, .kind = .use },
+                    }, .{});
+                } else {
+                    // def0 tied to t_v (op[2]); test c; jnz done; movsd dst, f_v
+                    _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.select_fp), &.{
+                        .{ .vreg = dst, .kind = .def, .constraint = .{ .tied = 2 } },
+                        .{ .vreg = c_v, .kind = .use },
+                        .{ .vreg = t_v, .kind = .use },
+                        .{ .vreg = f_v, .kind = .use },
+                    }, .{});
+                }
+            },
+            .call => {
+                if (self.opts.any_error_tracing) return error.Unsupported;
+                if (inst.data.call.sym_kind != .nav) return error.Unsupported;
+                const args = self.func.extraInsts(inst.data.call.args);
+
+                var ops: std.ArrayListUnmanaged(Operand) = .empty;
+                defer ops.deinit(self.gpa);
+
+                if (inst.ty != .void) {
+                    const ret_rc = scalarRegClass(inst.ty) orelse return error.Unsupported;
+                    const ret_reg = if (ret_rc == .gp) xtarget.auto_int_return_regs[0] else xtarget.auto_sse_return_reg;
+                    try ops.append(self.gpa, .{
+                        .vreg = self.vregOf(iid),
+                        .kind = .def,
+                        .constraint = .{ .fixed = ret_reg },
+                    });
+                }
+
+                var gp_i: usize = 0;
+                var fp_i: usize = 0;
+                for (args) |arg_id| {
+                    const arg_ty = self.func.instConst(arg_id).ty;
+                    const arg_rc = scalarRegClass(arg_ty) orelse return error.Unsupported;
+                    const preg = switch (arg_rc) {
+                        .gp => blk: {
+                            if (gp_i >= xtarget.auto_int_param_regs.len) return error.Unsupported;
+                            const r = xtarget.auto_int_param_regs[gp_i];
+                            gp_i += 1;
+                            break :blk r;
+                        },
+                        .fp => blk: {
+                            if (fp_i >= xtarget.auto_sse_param_regs.len) return error.Unsupported;
+                            const r = xtarget.auto_sse_param_regs[fp_i];
+                            fp_i += 1;
+                            break :blk r;
+                        },
+                    };
+                    try ops.append(self.gpa, .{
+                        .vreg = self.vregOf(arg_id),
+                        .kind = .use,
+                        .constraint = .{ .fixed = preg },
+                    });
+                }
+
+                const nav_idx: u32 = @intCast(self.out.call_navs.items.len);
+                try self.out.call_navs.append(self.gpa, inst.data.call.sym_id);
+                self.out.has_calls = true;
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.call_nav), ops.items, .{
+                    .flags = .{ .is_call = true },
+                    .payload = nav_idx,
+                    .clobbers_gp = xtarget.auto_call_clobbers_gp,
+                    .clobbers_fp = xtarget.auto_call_clobbers_fp,
+                });
+            },
+            .jmp => {
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.jmp), &.{}, .{
+                    .flags = .{ .is_terminator = true },
+                });
+                try self.addEdgeFromRange(mb, inst.data.jmp.target, inst.data.jmp.args);
+            },
+            .br_if => {
+                const cond_id = inst.data.br_if.cond;
+                if (self.fused_cmp[cond_id.index()]) {
+                    const ci = self.func.instConst(cond_id);
+                    if (ci.op == .icmp) {
+                        const lhs_ty = self.func.instConst(ci.data.icmp.a).ty;
+                        const bs = scalarByteSize(lhs_ty) orelse return error.Unsupported;
+                        const a_v = self.vregOf(ci.data.icmp.a);
+                        if (self.constI32(ci.data.icmp.b, bs)) |imm| {
+                            const payload = try self.addCmpOp(.{
+                                .is_fp = false,
+                                .icond = ci.data.icmp.cond,
+                                .byte_size = bs,
+                                .imm32 = imm,
+                            });
+                            _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.br_if_icmp_imm), &.{
+                                .{ .vreg = a_v, .kind = .use },
+                            }, .{
+                                .flags = .{ .is_terminator = true },
+                                .payload = payload,
+                            });
+                        } else {
+                            const b_v = self.vregOf(ci.data.icmp.b);
+                            const payload = try self.addCmpOp(.{
+                                .is_fp = false,
+                                .icond = ci.data.icmp.cond,
+                                .byte_size = bs,
+                            });
+                            _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.br_if_icmp), &.{
+                                .{ .vreg = a_v, .kind = .use },
+                                .{ .vreg = b_v, .kind = .use },
+                            }, .{
+                                .flags = .{ .is_terminator = true },
+                                .payload = payload,
+                            });
+                        }
+                    } else {
+                        assert(ci.op == .fcmp);
+                        const lhs_ty = self.func.instConst(ci.data.fcmp.a).ty;
+                        const bs = scalarByteSize(lhs_ty) orelse return error.Unsupported;
+                        const a_v = self.vregOf(ci.data.fcmp.a);
+                        const b_v = self.vregOf(ci.data.fcmp.b);
+                        const payload = try self.addCmpOp(.{
+                            .is_fp = true,
+                            .fcond = ci.data.fcmp.cond,
+                            .byte_size = bs,
+                        });
+                        _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.br_if_fcmp), &.{
+                            .{ .vreg = a_v, .kind = .use },
+                            .{ .vreg = b_v, .kind = .use },
+                        }, .{
+                            .flags = .{ .is_terminator = true },
+                            .payload = payload,
+                        });
+                    }
+                } else {
+                    const cond_v = self.vregOf(cond_id);
+                    _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.br_if), &.{
+                        .{ .vreg = cond_v, .kind = .use },
+                    }, .{ .flags = .{ .is_terminator = true } });
+                }
+                const br = self.func.getBrIf(inst.data.br_if.payload);
+                try self.addEdgeFromRange(mb, br.then_bb, br.then_args);
+                try self.addEdgeFromRange(mb, br.else_bb, br.else_args);
+            },
+            .br_table => {
+                const view = self.func.getBrTable(inst.data.br_table.payload);
+                if (view.case_count > 64) return error.Unsupported;
+                const val_ty = self.func.instConst(inst.data.br_table.val).ty;
+                const bs = scalarByteSize(val_ty) orelse return error.Unsupported;
+                const val_v = self.vregOf(inst.data.br_table.val);
+
+                // succ[0] = default_bb, succ[1 + ci] = case ci target.
+                try self.addEdgeFromRange(mb, view.default_bb, view.default_args);
+                const cases_start: u32 = @intCast(self.out.br_table_cases.items.len);
+                for (0..view.case_count) |ci| {
+                    const c = view.caseAt(self.func, @intCast(ci));
+                    try self.addEdgeFromRange(mb, c.target, c.args);
+                    try self.out.br_table_cases.append(self.gpa, .{
+                        .lo = c.lo,
+                        .hi = c.hi,
+                        .succ_idx = @intCast(ci + 1),
+                    });
+                }
+                const tbl_idx: u32 = @intCast(self.out.br_tables.items.len);
+                try self.out.br_tables.append(self.gpa, .{
+                    .byte_size = bs,
+                    .cases_start = cases_start,
+                    .cases_len = view.case_count,
+                });
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.br_table), &.{
+                    .{ .vreg = val_v, .kind = .use },
+                }, .{
+                    .flags = .{ .is_terminator = true },
+                    .payload = tbl_idx,
+                });
+            },
+            .ret => {
+                const vals = self.func.extraInsts(inst.data.ret.vals);
+                var ops: [2]Operand = undefined;
+                if (vals.len == 0) {
+                    _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.ret), &.{}, .{
+                        .flags = .{ .is_terminator = true, .is_ret = true },
+                    });
+                } else if (vals.len == 1) {
+                    const rty = self.func.instConst(vals[0]).ty;
+                    const rc = scalarRegClass(rty) orelse return error.Unsupported;
+                    const preg = if (rc == .gp) xtarget.auto_int_return_regs[0] else xtarget.auto_sse_return_reg;
+                    ops[0] = .{ .vreg = self.vregOf(vals[0]), .kind = .use, .constraint = .{ .fixed = preg } };
+                    _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.ret), ops[0..1], .{
+                        .flags = .{ .is_terminator = true, .is_ret = true },
+                    });
+                } else {
+                    assert(vals.len == 2);
+                    ops[0] = .{ .vreg = self.vregOf(vals[0]), .kind = .use, .constraint = .{ .fixed = xtarget.auto_int_return_regs[0] } };
+                    ops[1] = .{ .vreg = self.vregOf(vals[1]), .kind = .use, .constraint = .{ .fixed = xtarget.auto_int_return_regs[1] } };
+                    _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.ret), ops[0..2], .{
+                        .flags = .{ .is_terminator = true, .is_ret = true },
+                    });
+                }
+            },
+            .trap => {
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.trap), &.{}, .{
+                    .flags = .{ .is_terminator = true },
+                });
+            },
+            .unreach => {
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.unreach), &.{}, .{
+                    .flags = .{ .is_terminator = true },
+                });
+            },
+            else => return error.Unsupported,
+        }
+    }
+};

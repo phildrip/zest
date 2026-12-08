@@ -1503,4 +1503,26 @@ test "M3: Neon adversarial review regressions (all 7 findings)" {
         }, .{});
         try testing.expectError(error.InvalidOperand, regalloc.allocate(gpa, &vf));
     }
+
+    // M4 Neon Finding 6: mixed-size parallel-copy cycle (f32 byte_size=4 <-> f64 byte_size=8)
+    // must save the overwritten location using the MAX byte_size of readers of that location!
+    {
+        var slots: std.ArrayListUnmanaged(regalloc.SpillSlotInfo) = .empty;
+        defer slots.deinit(gpa);
+        var tmp_slot: mach.SpillSlot = .none;
+        var edits: std.ArrayListUnmanaged(regalloc.Edit) = .empty;
+        defer edits.deinit(gpa);
+
+        const f0 = mach.PhysReg.fromIndex(0);
+        const f1 = mach.PhysReg.fromIndex(1);
+        // f0 <- f1 (f32, 4B), f1 <- f0 (f64, 8B): saving f0 into scratch MUST copy 8 bytes, not 4!
+        try regalloc.resolveParallelCopies(gpa, mock_x86_target, &.{
+            .{ .class = .fp, .dst = .{ .reg = f0 }, .src = .{ .reg = f1 }, .byte_size = 4 },
+            .{ .class = .fp, .dst = .{ .reg = f1 }, .src = .{ .reg = f0 }, .byte_size = 8 },
+        }, &slots, &tmp_slot, &edits);
+
+        // First edit saves f0 -> scratch; its byte_size MUST be 8 (the reader's size), NOT 4!
+        try testing.expect(edits.items.len >= 3);
+        try testing.expectEqual(@as(u8, 8), edits.items[0].move_reg.byte_size);
+    }
 }

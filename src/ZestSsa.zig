@@ -18,6 +18,11 @@ pub const print = @import("ZestSsa/print.zig");
 pub const lower_air = @import("ZestSsa/lower_air.zig");
 pub const mach = @import("ZestSsa/mach.zig");
 pub const regalloc = @import("ZestSsa/regalloc.zig");
+pub const x86_64 = struct {
+    pub const target = @import("ZestSsa/arch/x86_64/target.zig");
+    pub const isel = @import("ZestSsa/arch/x86_64/isel.zig");
+    pub const emit_mir = @import("ZestSsa/arch/x86_64/emit_mir.zig");
+};
 
 const X86Mir = @import("codegen/x86_64/Mir.zig");
 
@@ -41,6 +46,13 @@ pub fn tryGenerateX86_64(
     if (mod.optimize_mode == .debug) return null;
 
     const target_res = &mod.resolved_target.result;
+    if (target_res.cpu.arch != .x86_64) return null;
+    if (target_res.cpu.has(.x86, .soft_float) or
+        !target_res.cpu.has(.x86, .sse2) or
+        !target_res.cpu.has(.x86, .cmov))
+    {
+        return null;
+    }
     const ssa_target: ir.TargetConfig = .{
         .ptr_bits = @intCast(target_res.ptrBitWidth()),
         .endian = target_res.cpu.arch.endian(),
@@ -49,6 +61,10 @@ pub fn tryGenerateX86_64(
     const gpa = zcu.gpa;
     const ip = &zcu.intern_pool;
     const fqn = ip.getNav(func_info.owner_nav).fqn.toSlice(ip);
+
+    if (comp.environ_map.get("ZEST_SSA_ONLY_FN")) |only_pat| {
+        if (only_pat.len > 0 and std.mem.indexOf(u8, fqn, only_pat) == null) return null;
+    }
 
     const trace_matched = if (comp.environ_map.get("ZEST_SSA_TRACE_FN")) |pat|
         pat.len > 0 and std.mem.indexOf(u8, fqn, pat) != null
@@ -62,7 +78,7 @@ pub fn tryGenerateX86_64(
     var ssa_func = lower_air.lowerAirToSsa(gpa, zcu, func_index, air, ssa_target) catch |err| switch (err) {
         error.Unsupported => {
             if (trace_matched or print_stats) {
-                logLine(zcu, "ZEST_SSA fallback (unsupported): {s}\n", .{fqn});
+                logLine(zcu, "ZEST_SSA fallback (lower_air): {s}\n", .{fqn});
             }
             return null;
         },
@@ -83,17 +99,64 @@ pub fn tryGenerateX86_64(
 
     if (trace_matched) {
         dumpTraceSsa(zcu, fqn, &ssa_func, &ssa_cfg);
-    } else if (print_stats) {
-        logLine(zcu, "ZEST_SSA lowered+verified: {s} (blocks={d}, insts={d}, loops={d})\n", .{
+    }
+
+    const isel_opts: x86_64.isel.IselOptions = .{
+        .any_error_tracing = comp.config.any_error_tracing,
+        .has_lzcnt = target_res.cpu.has(.x86, .lzcnt),
+        .has_bmi = target_res.cpu.has(.x86, .bmi),
+        .has_popcnt = target_res.cpu.has(.x86, .popcnt),
+        .has_avx = target_res.cpu.has(.x86, .avx),
+    };
+
+    var isel_res = x86_64.isel.select(gpa, &ssa_func, &ssa_cfg, isel_opts) catch |err| switch (err) {
+        error.Unsupported => {
+            if (trace_matched or print_stats) {
+                logLine(zcu, "ZEST_SSA fallback (isel): {s}\n", .{fqn});
+            }
+            return null;
+        },
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    defer isel_res.deinit(gpa);
+
+    var alloc = regalloc.allocate(gpa, &isel_res.vfunc) catch |err| switch (err) {
+        error.InsufficientRegisters => {
+            if (trace_matched or print_stats) {
+                logLine(zcu, "ZEST_SSA fallback (regalloc): {s}\n", .{fqn});
+            }
+            return null;
+        },
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            logLine(zcu, "!!! ZEST_SSA REGALLOC FAILED ({s}) on {s} !!!\n", .{ @errorName(err), fqn });
+            @panic("ZestSSA regalloc failed on selected x86_64 VFunc");
+        },
+    };
+    defer alloc.deinit(gpa);
+
+    const mir = x86_64.emit_mir.emitMir(gpa, &ssa_func, &isel_res, &alloc, isel_opts.has_avx, mod.strip) catch |err| switch (err) {
+        error.Unsupported => {
+            if (trace_matched or print_stats) {
+                logLine(zcu, "ZEST_SSA fallback (emit_mir): {s}\n", .{fqn});
+            }
+            return null;
+        },
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+
+    if (print_stats or trace_matched) {
+        logLine(zcu, "ZEST_SSA compiled: {s} (blocks={d}, insts={d}, loops={d}, mir={d}, spills={d})\n", .{
             fqn,
             ssa_func.blocks.items.len,
             ssa_func.insts.items.len,
             ssa_cfg.loops.len,
+            mir.instructions.len,
+            alloc.spill_slots.len,
         });
     }
 
-    // M2 lowers & verifies IR only; M4 wires arch/x86_64 ISel + RA + Mir emission.
-    return null;
+    return mir;
 }
 
 fn logLine(zcu: *Zcu, comptime fmt: []const u8, args: anytype) void {

@@ -1409,11 +1409,17 @@ pub fn resolveParallelCopies(
             const break_copy = findRegDstInCycle(work.items, c0) orelse c0;
             const scratch = target.scratchReg(break_copy.class);
             const tmp_loc: Location = .{ .reg = scratch };
+            var save_sz: u8 = break_copy.byte_size;
+            for (work.items) |item| {
+                if (locationsOverlap(break_copy.class, break_copy.dst, item.class, item.src)) {
+                    save_sz = @max(save_sz, item.byte_size);
+                }
+            }
             try emitSingleMove(gpa, target, .{
                 .class = break_copy.class,
                 .dst = tmp_loc,
                 .src = break_copy.dst,
-                .byte_size = break_copy.byte_size,
+                .byte_size = save_sz,
             }, out_edits);
             for (work.items) |*item| {
                 if (locationsOverlap(break_copy.class, break_copy.dst, item.class, item.src)) {
@@ -1427,7 +1433,13 @@ pub fn resolveParallelCopies(
                 (findRegDstInCycle(work.items, c0) orelse c0)
             else
                 c0;
-            var max_sz: u8 = break_copy.byte_size;
+            var save_sz: u8 = break_copy.byte_size;
+            for (work.items) |item| {
+                if (locationsOverlap(break_copy.class, break_copy.dst, item.class, item.src)) {
+                    save_sz = @max(save_sz, item.byte_size);
+                }
+            }
+            var max_sz: u8 = save_sz;
             for (work.items) |item| max_sz = @max(max_sz, item.byte_size);
             if (cycle_tmp_slot.* == .none) {
                 cycle_tmp_slot.* = try allocSpillSlot(gpa, spill_slots, max_sz);
@@ -1443,7 +1455,7 @@ pub fn resolveParallelCopies(
                 .class = break_copy.class,
                 .dst = tmp_loc,
                 .src = break_copy.dst,
-                .byte_size = break_copy.byte_size,
+                .byte_size = save_sz,
             }, out_edits);
             for (work.items) |*item| {
                 if (locationsOverlap(break_copy.class, break_copy.dst, item.class, item.src)) {

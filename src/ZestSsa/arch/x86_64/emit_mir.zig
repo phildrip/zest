@@ -1,0 +1,1145 @@
+//! Post-RA x86_64 VFunc -> `src/codegen/x86_64/Mir.zig` emitter.
+//!
+//! Translates register-allocated `mach.VFunc` + `regalloc.AllocResult` directly
+//! into Zig's native `x86_64/Mir.zig`, reusing 100% of `Lower.zig`, `Emit.zig`
+//! (including rel8 jump shortening & encoding), and the linker.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+
+const Mir = @import("../../../codegen/x86_64/Mir.zig");
+const bits = @import("../../../codegen/x86_64/bits.zig");
+const Register = bits.Register;
+const Condition = bits.Condition;
+const InternPool = @import("../../../InternPool.zig");
+
+const ir = @import("../../ir.zig");
+const mach = @import("../../mach.zig");
+const regalloc = @import("../../regalloc.zig");
+const xtarget = @import("target.zig");
+const isel = @import("isel.zig");
+
+const X86Op = isel.X86Op;
+const PhysReg = mach.PhysReg;
+const MBlockId = mach.MBlockId;
+const Edit = regalloc.Edit;
+const ICmpCond = ir.ICmpCond;
+const FCmpCond = ir.FCmpCond;
+
+const JmpPatch = struct {
+    mir_idx: Mir.Inst.Index,
+    target: MBlockId,
+};
+
+pub const EmitError = error{
+    Unsupported,
+} || Allocator.Error;
+
+pub fn emitMir(
+    gpa: Allocator,
+    ssa_func: *const ir.Func,
+    isel_res: *const isel.IselResult,
+    alloc: *const regalloc.AllocResult,
+    has_avx: bool,
+    strip: bool,
+) EmitError!Mir {
+    const vfunc = &isel_res.vfunc;
+    const num_blocks = vfunc.blocks.items.len;
+
+    // 1. Collect used callee-saved GP registers in deterministic ascending index order.
+    var saved_gp_buf: [14]Register = undefined;
+    var saved_gp_len: usize = 0;
+    {
+        var m = alloc.used_callee_saved_gp;
+        while (m != 0) {
+            const idx: u6 = @intCast(@ctz(m));
+            m &= m - 1;
+            saved_gp_buf[saved_gp_len] = xtarget.gpReg64(PhysReg.fromIndex(idx));
+            saved_gp_len += 1;
+        }
+    }
+    const saved_gp = saved_gp_buf[0..saved_gp_len];
+    const saved_bytes: i32 = @intCast(saved_gp.len * 8);
+
+    // 2. Lay out local IR StackSlots and RA SpillSlots at negative rbp-relative offsets
+    //    below the pushed callee-saved registers.
+    const slot_disps = try gpa.alloc(i32, ssa_func.slots.items.len);
+    defer gpa.free(slot_disps);
+    const spill_disps = try gpa.alloc(i32, alloc.spill_slots.len);
+    defer gpa.free(spill_disps);
+
+    var frame_cursor: u32 = @intCast(saved_bytes);
+    for (ssa_func.slots.items, 0..) |slot, i| {
+        const al: u32 = @max(slot.alignment, 1);
+        const sz: u32 = @max(slot.size, 1);
+        frame_cursor = std.mem.alignForward(u32, frame_cursor + sz, al);
+        slot_disps[i] = -@as(i32, @intCast(frame_cursor));
+    }
+    for (alloc.spill_slots, 0..) |sp, i| {
+        const al: u32 = @max(sp.alignment, 1);
+        const sz: u32 = @max(sp.size, 1);
+        frame_cursor = std.mem.alignForward(u32, frame_cursor + sz, al);
+        spill_disps[i] = -@as(i32, @intCast(frame_cursor));
+    }
+
+    const raw_local_bytes: u32 = frame_cursor - @as(u32, @intCast(saved_bytes));
+    const has_frame = (saved_gp.len > 0) or (raw_local_bytes > 0) or isel_res.has_calls;
+    const stack_align: u32 = if (has_avx) 32 else 16;
+    const sub_rsp_bytes: u32 = if (raw_local_bytes > 0)
+        std.mem.alignForward(u32, frame_cursor, 16) - @as(u32, @intCast(saved_bytes))
+    else
+        0;
+    // Defer stack probing for >4 KiB frames (Windows / stack-clash guard page) to M7.
+    if (sub_rsp_bytes > 4096) return error.Unsupported;
+
+    // 3. Precompute `.at_target_entry` edge edits for targets of multi-succ blocks.
+    const target_entry_edits = try gpa.alloc([]const Edit, num_blocks);
+    defer gpa.free(target_entry_edits);
+    @memset(target_entry_edits, &.{});
+    for (alloc.rpo_blocks) |bid| {
+        const blk = vfunc.blockConst(bid);
+        if (blk.succs.items.len > 1) {
+            for (blk.succs.items, 0..) |edge, si| {
+                const eds = alloc.edgeEdits(bid, si);
+                if (eds.len > 0) {
+                    assert(target_entry_edits[edge.target.index()].len == 0);
+                    target_entry_edits[edge.target.index()] = eds;
+                }
+            }
+        }
+    }
+
+    var e: Emitter = .{
+        .gpa = gpa,
+        .isel_res = isel_res,
+        .alloc = alloc,
+        .slot_disps = slot_disps,
+        .spill_disps = spill_disps,
+        .saved_gp = saved_gp,
+        .saved_bytes = saved_bytes,
+        .sub_rsp_bytes = sub_rsp_bytes,
+        .has_frame = has_frame,
+        .has_calls = isel_res.has_calls,
+        .stack_align = stack_align,
+    };
+    errdefer e.deinit();
+
+    // 4. Emit prologue (plus basic CFI directives when `!strip`).
+    if (has_frame) {
+        try e.asmR(.{ ._, .push }, .rbp);
+        if (!strip) {
+            _ = try e.addInst(.{ .tag = .pseudo, .ops = .pseudo_cfi_adjust_cfa_offset_i_s, .data = .{ .i = .{ .i = 8 } } });
+            _ = try e.addInst(.{ .tag = .pseudo, .ops = .pseudo_cfi_rel_offset_ri_s, .data = .{ .ri = .{ .r1 = .rbp, .i = 0 } } });
+        }
+        try e.asmRR(.{ ._, .mov }, .rbp, .rsp);
+        if (!strip) {
+            _ = try e.addInst(.{ .tag = .pseudo, .ops = .pseudo_cfi_def_cfa_register_r, .data = .{ .r = .{ .r1 = .rbp } } });
+        }
+        for (saved_gp) |reg| {
+            try e.asmR(.{ ._, .push }, reg);
+        }
+        if (sub_rsp_bytes > 0) {
+            try e.asmRI_s(.{ ._, .sub }, .rsp, @intCast(sub_rsp_bytes));
+        }
+        if (isel_res.has_calls) {
+            // Ensure rsp is aligned to `stack_align` (16B SSE / 32B AVX) before any call.
+            try e.asmRI_s(.{ ._, .@"and" }, .rsp, -@as(i32, @intCast(stack_align)));
+        }
+    }
+
+    // 5. Emit blocks in RPO layout order.
+    const block_mir_start = try gpa.alloc(Mir.Inst.Index, num_blocks);
+    defer gpa.free(block_mir_start);
+    @memset(block_mir_start, 0);
+
+    var patches: std.ArrayListUnmanaged(JmpPatch) = .empty;
+    defer patches.deinit(gpa);
+
+    for (alloc.rpo_blocks, 0..) |bid, rpo_idx| {
+        const next_bid: ?MBlockId = if (rpo_idx + 1 < alloc.rpo_blocks.len)
+            alloc.rpo_blocks[rpo_idx + 1]
+        else
+            null;
+        block_mir_start[bid.index()] = @intCast(e.insts.len);
+
+        // Emit incoming edge edits placed at target entry.
+        if (target_entry_edits[bid.index()].len > 0) {
+            try e.emitEdits(target_entry_edits[bid.index()]);
+        }
+
+        const blk = vfunc.blockConst(bid);
+        for (blk.insts.items) |iid| {
+            const inst = vfunc.insts.items[iid.index()];
+            if (inst.flags.is_terminator and blk.succs.items.len == 1) {
+                try e.emitEdits(alloc.edgeEdits(bid, 0));
+            }
+            try e.emitEdits(alloc.beforeInstEdits(iid));
+            try e.emitVInst(bid, iid, next_bid, &patches);
+            try e.emitEdits(alloc.afterInstEdits(iid));
+        }
+
+        if (blk.is_trampoline) {
+            assert(blk.succs.items.len == 1);
+            try e.emitEdits(alloc.edgeEdits(bid, 0));
+            const tgt = blk.succs.items[0].target;
+            if (next_bid == null or next_bid.? != tgt) {
+                const j_idx = try e.asmJmpPlaceholder();
+                try patches.append(gpa, .{ .mir_idx = j_idx, .target = tgt });
+            }
+        }
+    }
+
+    // Ensure any jump targeting a trailing empty/unreach block resolves to a valid MIR index.
+    var needs_tail_ud2 = false;
+    for (patches.items) |p| {
+        if (block_mir_start[p.target.index()] >= e.insts.len) {
+            needs_tail_ud2 = true;
+            break;
+        }
+    }
+    if (needs_tail_ud2) {
+        try e.asmNone(.{ ._2, .ud });
+    }
+
+    // 6. Patch jump targets.
+    const inst_datas = e.insts.items(.data);
+    for (patches.items) |p| {
+        inst_datas[p.mir_idx].inst.inst = block_mir_start[p.target.index()];
+    }
+
+    // Terminate `.debug_line` sequence when debug info is enabled (`!strip`).
+    if (!strip) {
+        _ = try e.addInst(.{
+            .tag = .pseudo,
+            .ops = .pseudo_dbg_end_none,
+            .data = .{ .none = .{} },
+        });
+    }
+
+    // Allocate/shrink `extra` BEFORE detaching `e.insts` so OOM never leaks `instructions`.
+    const extra_owned = try e.extra.toOwnedSlice(gpa);
+    return .{
+        .instructions = e.insts.toOwnedSlice(),
+        .extra = extra_owned,
+        .string_bytes = &.{},
+        .locals = &.{},
+        .table = &.{},
+        .frame_locs = .empty,
+        .trace_origins = &.{},
+    };
+}
+
+const Emitter = struct {
+    gpa: Allocator,
+    isel_res: *const isel.IselResult,
+    alloc: *const regalloc.AllocResult,
+    slot_disps: []const i32,
+    spill_disps: []const i32,
+    saved_gp: []const Register,
+    saved_bytes: i32,
+    sub_rsp_bytes: u32,
+    has_frame: bool,
+    has_calls: bool,
+    stack_align: u32,
+
+    insts: std.MultiArrayList(Mir.Inst) = .empty,
+    extra: std.ArrayListUnmanaged(u32) = .empty,
+
+    fn deinit(self: *Emitter) void {
+        self.insts.deinit(self.gpa);
+        self.extra.deinit(self.gpa);
+    }
+
+    fn addInst(self: *Emitter, inst: Mir.Inst) Allocator.Error!Mir.Inst.Index {
+        const idx: Mir.Inst.Index = @intCast(self.insts.len);
+        try self.insts.append(self.gpa, inst);
+        return idx;
+    }
+
+    fn addExtra(self: *Emitter, data: anytype) Allocator.Error!u32 {
+        const idx: u32 = @intCast(self.extra.items.len);
+        const info = @typeInfo(@TypeOf(data)).@"struct";
+        try self.extra.ensureUnusedCapacity(self.gpa, info.field_names.len);
+        inline for (info.field_names, info.field_types) |field_name, field_type| {
+            const val = @field(data, field_name);
+            const raw: u32 = switch (@typeInfo(field_type)) {
+                .@"enum" => @backingInt(val),
+                .@"struct" => @bitCast(val),
+                .int => @bitCast(val),
+                else => @compileError("unsupported extra field type: " ++ @typeName(field_type)),
+            };
+            self.extra.appendAssumeCapacity(raw);
+        }
+        return idx;
+    }
+
+    fn asmNone(self: *Emitter, tag: Mir.Inst.FixedTag) Allocator.Error!void {
+        _ = try self.addInst(.{
+            .tag = tag[1],
+            .ops = .none,
+            .data = .{ .none = .{ .fixes = tag[0] } },
+        });
+    }
+
+    fn asmR(self: *Emitter, tag: Mir.Inst.FixedTag, r1: Register) Allocator.Error!void {
+        _ = try self.addInst(.{
+            .tag = tag[1],
+            .ops = .r,
+            .data = .{ .r = .{ .fixes = tag[0], .r1 = r1 } },
+        });
+    }
+
+    fn asmRR(self: *Emitter, tag: Mir.Inst.FixedTag, r1: Register, r2: Register) Allocator.Error!void {
+        _ = try self.addInst(.{
+            .tag = tag[1],
+            .ops = .rr,
+            .data = .{ .rr = .{ .fixes = tag[0], .r1 = r1, .r2 = r2 } },
+        });
+    }
+
+    fn asmRI_s(self: *Emitter, tag: Mir.Inst.FixedTag, r1: Register, imm: i32) Allocator.Error!void {
+        _ = try self.addInst(.{
+            .tag = tag[1],
+            .ops = .ri_s,
+            .data = .{ .ri = .{ .fixes = tag[0], .r1 = r1, .i = @bitCast(imm) } },
+        });
+    }
+
+    fn asmRI_u(self: *Emitter, tag: Mir.Inst.FixedTag, r1: Register, imm: u32) Allocator.Error!void {
+        _ = try self.addInst(.{
+            .tag = tag[1],
+            .ops = .ri_u,
+            .data = .{ .ri = .{ .fixes = tag[0], .r1 = r1, .i = imm } },
+        });
+    }
+
+    fn asmRI_64(self: *Emitter, tag: Mir.Inst.FixedTag, r1: Register, imm: u64) Allocator.Error!void {
+        const payload = try self.addExtra(Mir.Imm64.encode(imm));
+        _ = try self.addInst(.{
+            .tag = tag[1],
+            .ops = .ri_64,
+            .data = .{ .ri = .{ .fixes = tag[0], .r1 = r1, .i = payload } },
+        });
+    }
+
+    fn asmRM(self: *Emitter, tag: Mir.Inst.FixedTag, r1: Register, mem: bits.Memory) Allocator.Error!void {
+        const payload = try self.addExtra(Mir.Memory.encode(mem));
+        _ = try self.addInst(.{
+            .tag = tag[1],
+            .ops = .rm,
+            .data = .{ .rx = .{ .fixes = tag[0], .r1 = r1, .payload = payload } },
+        });
+    }
+
+    fn asmMR(self: *Emitter, tag: Mir.Inst.FixedTag, mem: bits.Memory, r1: Register) Allocator.Error!void {
+        const payload = try self.addExtra(Mir.Memory.encode(mem));
+        _ = try self.addInst(.{
+            .tag = tag[1],
+            .ops = .mr,
+            .data = .{ .rx = .{ .fixes = tag[0], .r1 = r1, .payload = payload } },
+        });
+    }
+
+    fn asmJmpPlaceholder(self: *Emitter) Allocator.Error!Mir.Inst.Index {
+        return self.addInst(.{
+            .tag = .j,
+            .ops = .inst,
+            .data = .{ .inst = .{ .fixes = ._mp, .inst = 0 } },
+        });
+    }
+
+    fn asmJccPlaceholder(self: *Emitter, cc: Condition) Allocator.Error!Mir.Inst.Index {
+        return self.addInst(.{
+            .tag = switch (cc) {
+                else => .j,
+                .z_and_np, .nz_or_p => .pseudo,
+            },
+            .ops = switch (cc) {
+                else => .inst,
+                .z_and_np => .pseudo_j_z_and_np_inst,
+                .nz_or_p => .pseudo_j_nz_or_p_inst,
+            },
+            .data = .{ .inst = .{
+                .fixes = switch (cc) {
+                    else => .fromCond(cc),
+                    .z_and_np, .nz_or_p => ._,
+                },
+                .inst = 0,
+            } },
+        });
+    }
+
+    fn asmSetcc(self: *Emitter, cc: Condition, dst8: Register) Allocator.Error!void {
+        _ = try self.addInst(.{
+            .tag = switch (cc) {
+                else => .set,
+                .z_and_np, .nz_or_p => .pseudo,
+            },
+            .ops = switch (cc) {
+                else => .r,
+                .z_and_np => .pseudo_set_z_and_np_r,
+                .nz_or_p => .pseudo_set_nz_or_p_r,
+            },
+            .data = switch (cc) {
+                else => .{ .r = .{ .fixes = .fromCond(cc), .r1 = dst8 } },
+                // Reserved GP scratch `r10b` is always free inside `emitVInst`!
+                .z_and_np, .nz_or_p => .{ .rr = .{ .r1 = dst8, .r2 = .r10b } },
+            },
+        });
+    }
+
+    fn asmCmovcc(self: *Emitter, cc: Condition, dst: Register, src: Register) Allocator.Error!void {
+        _ = try self.addInst(.{
+            .tag = .cmov,
+            .ops = .rr,
+            .data = .{ .rr = .{ .fixes = .fromCond(cc), .r1 = dst, .r2 = src } },
+        });
+    }
+
+    fn emitMovImmGp(self: *Emitter, pr: PhysReg, val: u64, byte_size: u8) Allocator.Error!void {
+        const r64 = xtarget.gpReg64(pr);
+        const r32 = r64.to32();
+        if (val == 0) {
+            try self.asmRR(.{ ._, .xor }, r32, r32);
+            return;
+        }
+        if (byte_size <= 4 or val <= std.math.maxInt(u32)) {
+            try self.asmRI_u(.{ ._, .mov }, r32, @truncate(val));
+            return;
+        }
+        const sval: i64 = @bitCast(val);
+        if (sval >= std.math.minInt(i32) and sval <= std.math.maxInt(i32)) {
+            try self.asmRI_s(.{ ._, .mov }, r64, @intCast(sval));
+        } else {
+            try self.asmRI_64(.{ ._, .mov }, r64, val);
+        }
+    }
+
+    fn emitEdits(self: *Emitter, edits: []const Edit) Allocator.Error!void {
+        for (edits) |ed| {
+            switch (ed) {
+                .move_reg => |m| switch (m.class) {
+                    .gp => {
+                        if (m.dst != m.src) {
+                            try self.asmRR(.{ ._, .mov }, xtarget.gpReg64(m.dst), xtarget.gpReg64(m.src));
+                        }
+                    },
+                    .fp => {
+                        if (m.dst != m.src) {
+                            // Always copy full 64 bits (movsd) to preserve both f32 and f64 safely.
+                            try self.asmRR(.{ ._sd, .mov }, xtarget.fpReg(m.dst), xtarget.fpReg(m.src));
+                        }
+                    },
+                },
+                .load_spill => |l| {
+                    const disp = self.spill_disps[l.slot.index()];
+                    switch (l.class) {
+                        .gp => {
+                            const mem = rbpMem(disp, xtarget.memSize(l.byte_size));
+                            if (l.byte_size < 4) {
+                                try self.asmRM(.{ ._, .movzx }, xtarget.gpReg(l.dst, 4), mem);
+                            } else {
+                                try self.asmRM(.{ ._, .mov }, xtarget.gpReg(l.dst, l.byte_size), mem);
+                            }
+                        },
+                        .fp => {
+                            const mem = rbpMem(disp, xtarget.memSize(l.byte_size));
+                            const tag: Mir.Inst.FixedTag = if (l.byte_size == 4) .{ ._ss, .mov } else .{ ._sd, .mov };
+                            try self.asmRM(tag, xtarget.fpReg(l.dst), mem);
+                        },
+                    }
+                },
+                .store_spill => |s| {
+                    const disp = self.spill_disps[s.slot.index()];
+                    switch (s.class) {
+                        .gp => {
+                            const mem = rbpMem(disp, xtarget.memSize(s.byte_size));
+                            try self.asmMR(.{ ._, .mov }, mem, xtarget.gpReg(s.src, s.byte_size));
+                        },
+                        .fp => {
+                            const mem = rbpMem(disp, xtarget.memSize(s.byte_size));
+                            const tag: Mir.Inst.FixedTag = if (s.byte_size == 4) .{ ._ss, .mov } else .{ ._sd, .mov };
+                            try self.asmMR(tag, mem, xtarget.fpReg(s.src));
+                        },
+                    }
+                },
+            }
+        }
+    }
+
+    fn emitVInst(
+        self: *Emitter,
+        bid: MBlockId,
+        iid: mach.VInstId,
+        next_bid: ?MBlockId,
+        patches: *std.ArrayListUnmanaged(JmpPatch),
+    ) Allocator.Error!void {
+        const vfunc = &self.isel_res.vfunc;
+        const inst = vfunc.insts.items[iid.index()];
+        const op_range = inst.operands;
+        const ops = vfunc.operands.items[op_range.start .. op_range.start + op_range.len];
+        const regs = self.alloc.operand_regs[op_range.start .. op_range.start + op_range.len];
+        const xop: X86Op = @fromBackingInt(@intCast(inst.arch_op));
+
+        switch (xop) {
+            .entry_args => {},
+            .mov_imm => {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                const val = self.isel_res.imms64.items[inst.payload];
+                try self.emitMovImmGp(regs[0], val, bs);
+            },
+            .fconst_bits => {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                const val = self.isel_res.imms64.items[inst.payload];
+                const dst = xtarget.fpReg(regs[0]);
+                if (val == 0) {
+                    const ztag: Mir.Inst.FixedTag = if (bs == 4) .{ ._ps, .xor } else .{ ._pd, .xor };
+                    try self.asmRR(ztag, dst, dst);
+                } else if (bs == 4) {
+                    try self.asmRI_u(.{ ._, .mov }, .r10d, @truncate(val));
+                    try self.asmRR(.{ ._d, .mov }, dst, .r10d);
+                } else {
+                    try self.emitMovImmGp(xtarget.gp.r10, val, 8);
+                    try self.asmRR(.{ ._q, .mov }, dst, .r10);
+                }
+            },
+            .stack_addr => {
+                const m = self.isel_res.mem_ops.items[inst.payload];
+                const disp = self.slot_disps[m.slot.index()] + m.disp;
+                try self.asmRM(.{ ._, .lea }, xtarget.gpReg64(regs[0]), rbpMem(disp, .qword));
+            },
+            .sym_addr => {
+                const nav_id = self.isel_res.sym_navs.items[inst.payload];
+                const nav: InternPool.Nav.Index = @fromBackingInt(nav_id);
+                const mem: bits.Memory = .{
+                    .base = .{ .nav = nav },
+                    .mod = .{ .rm = .{ .size = .qword } },
+                };
+                try self.asmRM(.{ ._, .lea }, xtarget.gpReg64(regs[0]), mem);
+            },
+            .load, .load_slot => {
+                const m = self.isel_res.mem_ops.items[inst.payload];
+                const mem: bits.Memory = if (xop == .load_slot)
+                    rbpMem(self.slot_disps[m.slot.index()] + m.disp, xtarget.memSize(m.byte_size))
+                else
+                    regMem(xtarget.gpReg64(regs[1]), m.disp, xtarget.memSize(m.byte_size));
+                if (m.is_fp) {
+                    const tag: Mir.Inst.FixedTag = if (m.byte_size == 4) .{ ._ss, .mov } else .{ ._sd, .mov };
+                    try self.asmRM(tag, xtarget.fpReg(regs[0]), mem);
+                } else if (m.byte_size < 4) {
+                    try self.asmRM(.{ ._, .movzx }, xtarget.gpReg(regs[0], 4), mem);
+                } else {
+                    try self.asmRM(.{ ._, .mov }, xtarget.gpReg(regs[0], m.byte_size), mem);
+                }
+            },
+            .store, .store_slot => {
+                const m = self.isel_res.mem_ops.items[inst.payload];
+                const mem: bits.Memory = if (xop == .store_slot)
+                    rbpMem(self.slot_disps[m.slot.index()] + m.disp, xtarget.memSize(m.byte_size))
+                else
+                    regMem(xtarget.gpReg64(regs[0]), m.disp, xtarget.memSize(m.byte_size));
+                const val_pr = if (xop == .store_slot) regs[0] else regs[1];
+                if (m.is_fp) {
+                    const tag: Mir.Inst.FixedTag = if (m.byte_size == 4) .{ ._ss, .mov } else .{ ._sd, .mov };
+                    try self.asmMR(tag, mem, xtarget.fpReg(val_pr));
+                } else {
+                    try self.asmMR(.{ ._, .mov }, mem, xtarget.gpReg(val_pr, m.byte_size));
+                }
+            },
+            .add, .sub, .bit_and, .bit_or, .bit_xor => {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                const tag: Mir.Inst.FixedTag = switch (xop) {
+                    .add => .{ ._, .add },
+                    .sub => .{ ._, .sub },
+                    .bit_and => .{ ._, .@"and" },
+                    .bit_or => .{ ._, .@"or" },
+                    .bit_xor => .{ ._, .xor },
+                    else => unreachable,
+                };
+                try self.asmRR(tag, xtarget.gpReg(regs[0], bs), xtarget.gpReg(regs[2], bs));
+            },
+            .add_imm, .sub_imm, .bit_and_imm, .bit_or_imm, .bit_xor_imm => {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                const imm_s: i32 = @truncate(@as(i64, @bitCast(self.isel_res.imms64.items[inst.payload])));
+                const tag: Mir.Inst.FixedTag = switch (xop) {
+                    .add_imm => .{ ._, .add },
+                    .sub_imm => .{ ._, .sub },
+                    .bit_and_imm => .{ ._, .@"and" },
+                    .bit_or_imm => .{ ._, .@"or" },
+                    .bit_xor_imm => .{ ._, .xor },
+                    else => unreachable,
+                };
+                try self.asmRI_s(tag, xtarget.gpReg(regs[0], bs), imm_s);
+            },
+            .imul => {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                // x86 has no 2-op 8-bit imul; 32-bit imul computes identical low 8 bits!
+                const op_bs: u8 = if (bs == 1) 4 else bs;
+                try self.asmRR(.{ .i_, .mul }, xtarget.gpReg(regs[0], op_bs), xtarget.gpReg(regs[2], op_bs));
+            },
+            .div_u, .div_s, .rem_u, .rem_s => {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                const is_signed = xop == .div_s or xop == .rem_s;
+                const div_pr = regs[2];
+                // Copy divisor into scratch r10 first so edx/rdx zeroing or sign-ext never clobbers it!
+                if (bs == 1) {
+                    const ext: Mir.Inst.FixedTag = if (is_signed) .{ ._, .movsx } else .{ ._, .movzx };
+                    try self.asmRR(ext, .r10d, xtarget.gpReg(div_pr, 1));
+                    try self.asmRR(ext, .eax, .al);
+                    if (is_signed) try self.asmNone(.{ ._, .cdq }) else try self.asmRR(.{ ._, .xor }, .edx, .edx);
+                    try self.asmR(if (is_signed) .{ .i_, .div } else .{ ._, .div }, .r10d);
+                } else if (bs == 2) {
+                    const ext: Mir.Inst.FixedTag = if (is_signed) .{ ._, .movsx } else .{ ._, .movzx };
+                    try self.asmRR(ext, .r10d, xtarget.gpReg(div_pr, 2));
+                    try self.asmRR(ext, .eax, .ax);
+                    if (is_signed) try self.asmNone(.{ ._, .cdq }) else try self.asmRR(.{ ._, .xor }, .edx, .edx);
+                    try self.asmR(if (is_signed) .{ .i_, .div } else .{ ._, .div }, .r10d);
+                } else if (bs == 4) {
+                    try self.asmRR(.{ ._, .mov }, .r10d, xtarget.gpReg(div_pr, 4));
+                    if (is_signed) try self.asmNone(.{ ._, .cdq }) else try self.asmRR(.{ ._, .xor }, .edx, .edx);
+                    try self.asmR(if (is_signed) .{ .i_, .div } else .{ ._, .div }, .r10d);
+                } else {
+                    try self.asmRR(.{ ._, .mov }, .r10, xtarget.gpReg64(div_pr));
+                    if (is_signed) try self.asmNone(.{ ._, .cqo }) else try self.asmRR(.{ ._, .xor }, .edx, .edx);
+                    try self.asmR(if (is_signed) .{ .i_, .div } else .{ ._, .div }, .r10);
+                }
+            },
+            .shl_cl, .shr_cl, .sar_cl => {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                const tag: Mir.Inst.FixedTag = switch (xop) {
+                    .shl_cl => .{ ._l, .sh },
+                    .shr_cl => .{ ._r, .sh },
+                    .sar_cl => .{ ._r, .sa },
+                    else => unreachable,
+                };
+                try self.asmRR(tag, xtarget.gpReg(regs[0], bs), .cl);
+            },
+            .shl_imm, .shr_imm, .sar_imm => {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                const tag: Mir.Inst.FixedTag = switch (xop) {
+                    .shl_imm => .{ ._l, .sh },
+                    .shr_imm => .{ ._r, .sh },
+                    .sar_imm => .{ ._r, .sa },
+                    else => unreachable,
+                };
+                try self.asmRI_u(tag, xtarget.gpReg(regs[0], bs), inst.payload);
+            },
+            .neg => {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                try self.asmR(.{ ._, .neg }, xtarget.gpReg(regs[0], bs));
+            },
+            .bit_not => {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                try self.asmR(.{ ._, .not }, xtarget.gpReg(regs[0], bs));
+            },
+            .bool_not => {
+                try self.asmRI_u(.{ ._, .xor }, xtarget.gpReg(regs[0], 1), 1);
+            },
+            .bswap => {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                if (bs == 2) {
+                    try self.asmRI_u(.{ ._l, .ro }, xtarget.gpReg(regs[0], 2), 8);
+                } else {
+                    try self.asmR(.{ .b_, .swap }, xtarget.gpReg(regs[0], bs));
+                }
+            },
+            .clz => {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                try self.asmRR(.{ ._, .lzcnt }, xtarget.gpReg(regs[0], bs), xtarget.gpReg(regs[1], bs));
+            },
+            .ctz => {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                try self.asmRR(.{ ._, .tzcnt }, xtarget.gpReg(regs[0], bs), xtarget.gpReg(regs[1], bs));
+            },
+            .popcnt => {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                try self.asmRR(.{ ._, .popcnt }, xtarget.gpReg(regs[0], bs), xtarget.gpReg(regs[1], bs));
+            },
+            .zext => {
+                const c = self.isel_res.cast_ops.items[inst.payload];
+                if (c.src_bytes < 4) {
+                    // movzx r32, r8/r16 automatically zero-extends to 64 bits too!
+                    try self.asmRR(.{ ._, .movzx }, xtarget.gpReg(regs[0], 4), xtarget.gpReg(regs[1], c.src_bytes));
+                } else if (c.src_bytes == 4) {
+                    // mov r32, r32 zero-extends 32 -> 64!
+                    try self.asmRR(.{ ._, .mov }, xtarget.gpReg(regs[0], 4), xtarget.gpReg(regs[1], 4));
+                } else {
+                    if (regs[0] != regs[1]) {
+                        try self.asmRR(.{ ._, .mov }, xtarget.gpReg64(regs[0]), xtarget.gpReg64(regs[1]));
+                    }
+                }
+            },
+            .sext => {
+                const c = self.isel_res.cast_ops.items[inst.payload];
+                if (c.src_bytes == 4 and c.dst_bytes == 8) {
+                    try self.asmRR(.{ ._d, .movsx }, xtarget.gpReg64(regs[0]), xtarget.gpReg(regs[1], 4));
+                } else {
+                    const dst_w: u8 = if (c.dst_bytes == 8) 8 else 4;
+                    try self.asmRR(.{ ._, .movsx }, xtarget.gpReg(regs[0], dst_w), xtarget.gpReg(regs[1], c.src_bytes));
+                }
+            },
+            .trunc => {
+                const c = self.isel_res.cast_ops.items[inst.payload];
+                if (c.dst_bytes == 4) {
+                    try self.asmRR(.{ ._, .mov }, xtarget.gpReg(regs[0], 4), xtarget.gpReg(regs[1], 4));
+                } else if (regs[0] != regs[1]) {
+                    try self.asmRR(.{ ._, .mov }, xtarget.gpReg64(regs[0]), xtarget.gpReg64(regs[1]));
+                }
+            },
+            .trunc_i1 => {
+                if (regs[0] != regs[1]) {
+                    try self.asmRR(.{ ._, .mov }, xtarget.gpReg(regs[0], 4), xtarget.gpReg(regs[1], 4));
+                }
+                try self.asmRI_u(.{ ._, .@"and" }, xtarget.gpReg(regs[0], 4), 1);
+            },
+            .bitcast_gp_to_fp => {
+                const c = self.isel_res.cast_ops.items[inst.payload];
+                if (c.dst_bytes == 4) {
+                    try self.asmRR(.{ ._d, .mov }, xtarget.fpReg(regs[0]), xtarget.gpReg(regs[1], 4));
+                } else {
+                    try self.asmRR(.{ ._q, .mov }, xtarget.fpReg(regs[0]), xtarget.gpReg64(regs[1]));
+                }
+            },
+            .bitcast_fp_to_gp => {
+                const c = self.isel_res.cast_ops.items[inst.payload];
+                if (c.dst_bytes == 4) {
+                    try self.asmRR(.{ ._d, .mov }, xtarget.gpReg(regs[0], 4), xtarget.fpReg(regs[1]));
+                } else {
+                    try self.asmRR(.{ ._q, .mov }, xtarget.gpReg64(regs[0]), xtarget.fpReg(regs[1]));
+                }
+            },
+            .int_to_float_s => {
+                const c = self.isel_res.cast_ops.items[inst.payload];
+                const dst = xtarget.fpReg(regs[0]);
+                const tag: Mir.Inst.FixedTag = if (c.dst_bytes == 4) .{ ._ss, .cvtsi2 } else .{ ._sd, .cvtsi2 };
+                if (c.src_bytes < 4) {
+                    try self.asmRR(.{ ._, .movsx }, .r10d, xtarget.gpReg(regs[1], c.src_bytes));
+                    try self.asmRR(tag, dst, .r10d);
+                } else {
+                    try self.asmRR(tag, dst, xtarget.gpReg(regs[1], c.src_bytes));
+                }
+            },
+            .int_to_float_u => {
+                const c = self.isel_res.cast_ops.items[inst.payload];
+                const dst = xtarget.fpReg(regs[0]);
+                const tag: Mir.Inst.FixedTag = if (c.dst_bytes == 4) .{ ._ss, .cvtsi2 } else .{ ._sd, .cvtsi2 };
+                if (c.src_bytes < 4) {
+                    try self.asmRR(.{ ._, .movzx }, .r10d, xtarget.gpReg(regs[1], c.src_bytes));
+                    try self.asmRR(tag, dst, .r10);
+                } else if (c.src_bytes == 4) {
+                    // mov r10d, r32 zero-extends u32 -> i64 so signed cvtsi2s{s,d} is 100% exact!
+                    try self.asmRR(.{ ._, .mov }, .r10d, xtarget.gpReg(regs[1], 4));
+                    try self.asmRR(tag, dst, .r10);
+                } else {
+                    // Unsigned u64 -> f32/f64 exact IEEE-754 conversion using r10 scratch:
+                    const src64 = xtarget.gpReg64(regs[1]);
+                    try self.asmRR(.{ ._, .@"test" }, src64, src64);
+                    const js_idx = try self.asmJccPlaceholder(.s);
+                    try self.asmRR(tag, dst, src64);
+                    const done_jmp = try self.asmJmpPlaceholder();
+                    // High bit set (>= 2^63):
+                    const high_start: Mir.Inst.Index = @intCast(self.insts.len);
+                    try self.asmRR(.{ ._, .mov }, .r10, src64);
+                    try self.asmRI_u(.{ ._r, .sh }, .r10, 1);
+                    // Round-to-odd preserving sticky LSB: if (src & 1) r10 |= 1
+                    try self.asmRI_u(.{ ._, .@"test" }, src64.to8(), 1);
+                    const no_lsb_jmp = try self.asmJccPlaceholder(.z);
+                    try self.asmRI_s(.{ ._, .@"or" }, .r10, 1);
+                    const cvt_start: Mir.Inst.Index = @intCast(self.insts.len);
+                    try self.asmRR(tag, dst, .r10);
+                    const add_tag: Mir.Inst.FixedTag = if (c.dst_bytes == 4) .{ ._ss, .add } else .{ ._sd, .add };
+                    try self.asmRR(add_tag, dst, dst);
+                    const done_start: Mir.Inst.Index = @intCast(self.insts.len);
+                    // Patch internal short jumps!
+                    const datas = self.insts.items(.data);
+                    datas[js_idx].inst.inst = high_start;
+                    datas[no_lsb_jmp].inst.inst = cvt_start;
+                    datas[done_jmp].inst.inst = done_start;
+                }
+            },
+            .float_to_int_s, .float_to_int_u => {
+                const c = self.isel_res.cast_ops.items[inst.payload];
+                const src = xtarget.fpReg(regs[1]);
+                const tag: Mir.Inst.FixedTag = if (c.src_bytes == 4) .{ ._, .cvttss2si } else .{ ._, .cvttsd2si };
+                const dst_w: u8 = if (c.dst_bytes == 8 or xop == .float_to_int_u) 8 else 4;
+                try self.asmRR(tag, xtarget.gpReg(regs[0], dst_w), src);
+            },
+            .float_cast => {
+                const c = self.isel_res.cast_ops.items[inst.payload];
+                const dst = xtarget.fpReg(regs[0]);
+                const src = xtarget.fpReg(regs[1]);
+                if (c.src_bytes == 4 and c.dst_bytes == 8) {
+                    try self.asmRR(.{ ._sd, .cvtss2 }, dst, src);
+                } else {
+                    try self.asmRR(.{ ._ss, .cvtsd2 }, dst, src);
+                }
+            },
+            .fadd, .fsub, .fmul, .fdiv => {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                const fix: Mir.Inst.Fixes = if (bs == 4) ._ss else ._sd;
+                const t: Mir.Inst.Tag = switch (xop) {
+                    .fadd => .add,
+                    .fsub => .sub,
+                    .fmul => .mul,
+                    .fdiv => .div,
+                    else => unreachable,
+                };
+                try self.asmRR(.{ fix, t }, xtarget.fpReg(regs[0]), xtarget.fpReg(regs[2]));
+            },
+            .fneg => {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                const dst = xtarget.fpReg(regs[0]);
+                if (bs == 4) {
+                    try self.asmRI_u(.{ ._, .mov }, .r10d, 0x8000_0000);
+                    try self.asmRR(.{ ._d, .mov }, .xmm15, .r10d);
+                    try self.asmRR(.{ ._ps, .xor }, dst, .xmm15);
+                } else {
+                    try self.emitMovImmGp(xtarget.gp.r10, 0x8000_0000_0000_0000, 8);
+                    try self.asmRR(.{ ._q, .mov }, .xmm15, .r10);
+                    try self.asmRR(.{ ._pd, .xor }, dst, .xmm15);
+                }
+            },
+            .fabs => {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                const dst = xtarget.fpReg(regs[0]);
+                if (bs == 4) {
+                    try self.asmRI_u(.{ ._, .mov }, .r10d, 0x7fff_ffff);
+                    try self.asmRR(.{ ._d, .mov }, .xmm15, .r10d);
+                    try self.asmRR(.{ ._ps, .@"and" }, dst, .xmm15);
+                } else {
+                    try self.emitMovImmGp(xtarget.gp.r10, 0x7fff_ffff_ffff_ffff, 8);
+                    try self.asmRR(.{ ._q, .mov }, .xmm15, .r10);
+                    try self.asmRR(.{ ._pd, .@"and" }, dst, .xmm15);
+                }
+            },
+            .fsqrt => {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                const tag: Mir.Inst.FixedTag = if (bs == 4) .{ ._ss, .sqrt } else .{ ._sd, .sqrt };
+                try self.asmRR(tag, xtarget.fpReg(regs[0]), xtarget.fpReg(regs[1]));
+            },
+            .icmp => {
+                const c = self.isel_res.cmp_ops.items[inst.payload];
+                try self.asmRR(.{ ._, .cmp }, xtarget.gpReg(regs[1], c.byte_size), xtarget.gpReg(regs[2], c.byte_size));
+                try self.asmSetcc(icmpToCond(c.icond), xtarget.gpReg(regs[0], 1));
+            },
+            .icmp_imm => {
+                const c = self.isel_res.cmp_ops.items[inst.payload];
+                try self.asmRI_s(.{ ._, .cmp }, xtarget.gpReg(regs[1], c.byte_size), c.imm32);
+                try self.asmSetcc(icmpToCond(c.icond), xtarget.gpReg(regs[0], 1));
+            },
+            .fcmp => {
+                const c = self.isel_res.cmp_ops.items[inst.payload];
+                const cc = try self.emitUcomi(c.byte_size, c.fcond, regs[1], regs[2]);
+                try self.asmSetcc(cc, xtarget.gpReg(regs[0], 1));
+            },
+            .select_gp => {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                const op_bs: u8 = if (bs == 1) 4 else bs;
+                const c8 = xtarget.gpReg(regs[1], 1);
+                try self.asmRR(.{ ._, .@"test" }, c8, c8);
+                try self.asmCmovcc(.nz, xtarget.gpReg(regs[0], op_bs), xtarget.gpReg(regs[2], op_bs));
+            },
+            .select_fp => {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                const c8 = xtarget.gpReg(regs[1], 1);
+                try self.asmRR(.{ ._, .@"test" }, c8, c8);
+                const skip_idx = try self.asmJccPlaceholder(.nz);
+                const tag: Mir.Inst.FixedTag = if (bs == 4) .{ ._ss, .mov } else .{ ._sd, .mov };
+                try self.asmRR(tag, xtarget.fpReg(regs[0]), xtarget.fpReg(regs[3]));
+                const end_idx: Mir.Inst.Index = @intCast(self.insts.len);
+                self.insts.items(.data)[skip_idx].inst.inst = end_idx;
+            },
+            .call_nav => {
+                const nav_id = self.isel_res.call_navs.items[inst.payload];
+                const nav: InternPool.Nav.Index = @fromBackingInt(nav_id);
+                _ = try self.addInst(.{
+                    .tag = .call,
+                    .ops = .nav,
+                    .data = .{ .nav = .{ .index = nav, .off = 0 } },
+                });
+            },
+            .jmp => {
+                const tgt = vfunc.blockConst(bid).succs.items[0].target;
+                if (next_bid == null or next_bid.? != tgt) {
+                    const j_idx = try self.asmJmpPlaceholder();
+                    try patches.append(self.gpa, .{ .mir_idx = j_idx, .target = tgt });
+                }
+            },
+            .br_if => {
+                const c8 = xtarget.gpReg(regs[0], 1);
+                try self.asmRR(.{ ._, .@"test" }, c8, c8);
+                try self.emitCondBranch(bid, .nz, next_bid, patches);
+            },
+            .br_if_icmp => {
+                const c = self.isel_res.cmp_ops.items[inst.payload];
+                try self.asmRR(.{ ._, .cmp }, xtarget.gpReg(regs[0], c.byte_size), xtarget.gpReg(regs[1], c.byte_size));
+                try self.emitCondBranch(bid, icmpToCond(c.icond), next_bid, patches);
+            },
+            .br_if_icmp_imm => {
+                const c = self.isel_res.cmp_ops.items[inst.payload];
+                try self.asmRI_s(.{ ._, .cmp }, xtarget.gpReg(regs[0], c.byte_size), c.imm32);
+                try self.emitCondBranch(bid, icmpToCond(c.icond), next_bid, patches);
+            },
+            .br_if_fcmp => {
+                const c = self.isel_res.cmp_ops.items[inst.payload];
+                const cc = try self.emitUcomi(c.byte_size, c.fcond, regs[0], regs[1]);
+                try self.emitCondBranch(bid, cc, next_bid, patches);
+            },
+            .br_table => {
+                const tbl = self.isel_res.br_tables.items[inst.payload];
+                const cases = self.isel_res.br_table_cases.items[tbl.cases_start .. tbl.cases_start + tbl.cases_len];
+                const succs = vfunc.blockConst(bid).succs.items;
+                const val_pr = regs[0];
+                // If regalloc assigned scratch `r10` to `val_pr`, stash `rax` on the stack
+                // and move `r10` -> `rax` so `r10` stays free for range / 64-bit comparisons!
+                const stashed_rax = val_pr == xtarget.gp.r10;
+                const eff_pr = if (stashed_rax) xtarget.gp.rax else val_pr;
+                const val_reg = xtarget.gpReg(eff_pr, tbl.byte_size);
+                if (stashed_rax) {
+                    try self.asmR(.{ ._, .push }, .rax);
+                    try self.asmRR(.{ ._, .mov }, .rax, .r10);
+                }
+
+                for (cases) |c| {
+                    const tgt = succs[c.succ_idx].target;
+                    if (c.lo == c.hi) {
+                        if (fitsImm32ForCmp(c.lo, tbl.byte_size)) |imm| {
+                            try self.asmRI_s(.{ ._, .cmp }, val_reg, imm);
+                        } else {
+                            try self.emitMovImmGp(xtarget.gp.r10, c.lo, tbl.byte_size);
+                            try self.asmRR(.{ ._, .cmp }, val_reg, xtarget.gpReg(xtarget.gp.r10, tbl.byte_size));
+                        }
+                        if (stashed_rax) {
+                            const skip = try self.asmJccPlaceholder(.ne);
+                            try self.asmR(.{ ._, .pop }, .rax);
+                            const j_idx = try self.asmJmpPlaceholder();
+                            try patches.append(self.gpa, .{ .mir_idx = j_idx, .target = tgt });
+                            self.insts.items(.data)[skip].inst.inst = @intCast(self.insts.len);
+                        } else {
+                            const j_idx = try self.asmJccPlaceholder(.e);
+                            try patches.append(self.gpa, .{ .mir_idx = j_idx, .target = tgt });
+                        }
+                    } else {
+                        // Unsigned range check: (val -% lo) <= (hi - lo) using r10 scratch!
+                        const span = c.hi - c.lo;
+                        var use_two_cmp = false;
+                        if (tbl.byte_size < 4) {
+                            try self.asmRR(.{ ._, .movzx }, .r10d, val_reg);
+                            if (c.lo != 0) try self.asmRI_s(.{ ._, .sub }, .r10d, @intCast(c.lo));
+                            try self.asmRI_s(.{ ._, .cmp }, .r10d, @intCast(span));
+                        } else if (tbl.byte_size == 4) {
+                            try self.asmRR(.{ ._, .mov }, .r10d, val_reg);
+                            if (c.lo != 0) try self.asmRI_u(.{ ._, .sub }, .r10d, @truncate(c.lo));
+                            try self.asmRI_u(.{ ._, .cmp }, .r10d, @truncate(span));
+                        } else {
+                            const lo_imm = fitsImm32ForCmp(c.lo, 8);
+                            const span_imm = fitsImm32ForCmp(span, 8);
+                            if ((c.lo == 0 or lo_imm != null) and span_imm != null) {
+                                try self.asmRR(.{ ._, .mov }, .r10, val_reg);
+                                if (c.lo != 0) try self.asmRI_s(.{ ._, .sub }, .r10, lo_imm.?);
+                                try self.asmRI_s(.{ ._, .cmp }, .r10, span_imm.?);
+                            } else {
+                                use_two_cmp = true;
+                            }
+                        }
+                        if (use_two_cmp) {
+                            try self.emitMovImmGp(xtarget.gp.r10, c.lo, 8);
+                            try self.asmRR(.{ ._, .cmp }, val_reg, .r10);
+                            const skip_lo = try self.asmJccPlaceholder(.b);
+                            try self.emitMovImmGp(xtarget.gp.r10, c.hi, 8);
+                            try self.asmRR(.{ ._, .cmp }, val_reg, .r10);
+                            if (stashed_rax) {
+                                const skip_hi = try self.asmJccPlaceholder(.a);
+                                try self.asmR(.{ ._, .pop }, .rax);
+                                const hit_idx = try self.asmJmpPlaceholder();
+                                try patches.append(self.gpa, .{ .mir_idx = hit_idx, .target = tgt });
+                                self.insts.items(.data)[skip_hi].inst.inst = @intCast(self.insts.len);
+                            } else {
+                                const hit_idx = try self.asmJccPlaceholder(.be);
+                                try patches.append(self.gpa, .{ .mir_idx = hit_idx, .target = tgt });
+                            }
+                            self.insts.items(.data)[skip_lo].inst.inst = @intCast(self.insts.len);
+                        } else if (stashed_rax) {
+                            const skip = try self.asmJccPlaceholder(.a);
+                            try self.asmR(.{ ._, .pop }, .rax);
+                            const j_idx = try self.asmJmpPlaceholder();
+                            try patches.append(self.gpa, .{ .mir_idx = j_idx, .target = tgt });
+                            self.insts.items(.data)[skip].inst.inst = @intCast(self.insts.len);
+                        } else {
+                            const j_idx = try self.asmJccPlaceholder(.be);
+                            try patches.append(self.gpa, .{ .mir_idx = j_idx, .target = tgt });
+                        }
+                    }
+                }
+                if (stashed_rax) {
+                    try self.asmR(.{ ._, .pop }, .rax);
+                }
+                const def_tgt = succs[0].target;
+                if (next_bid == null or next_bid.? != def_tgt) {
+                    const j_idx = try self.asmJmpPlaceholder();
+                    try patches.append(self.gpa, .{ .mir_idx = j_idx, .target = def_tgt });
+                }
+            },
+            .ret => {
+                try self.emitEpilogueAndRet();
+            },
+            .trap => {
+                try self.asmNone(.{ ._2, .ud });
+            },
+            .unreach => {
+                try self.asmNone(.{ ._2, .ud });
+            },
+        }
+    }
+
+    fn emitUcomi(self: *Emitter, byte_size: u8, fcond: FCmpCond, a_pr: PhysReg, b_pr: PhysReg) Allocator.Error!Condition {
+        const tag: Mir.Inst.FixedTag = if (byte_size == 4) .{ ._ss, .ucomi } else .{ ._sd, .ucomi };
+        const a = xtarget.fpReg(a_pr);
+        const b = xtarget.fpReg(b_pr);
+        return switch (fcond) {
+            .oeq => blk: {
+                try self.asmRR(tag, a, b);
+                break :blk .z_and_np;
+            },
+            .une => blk: {
+                try self.asmRR(tag, a, b);
+                break :blk .nz_or_p;
+            },
+            .ogt => blk: {
+                try self.asmRR(tag, a, b);
+                break :blk .a;
+            },
+            .oge => blk: {
+                try self.asmRR(tag, a, b);
+                break :blk .ae;
+            },
+            .olt => blk: {
+                try self.asmRR(tag, b, a);
+                break :blk .a;
+            },
+            .ole => blk: {
+                try self.asmRR(tag, b, a);
+                break :blk .ae;
+            },
+            .ult => blk: {
+                try self.asmRR(tag, a, b);
+                break :blk .b;
+            },
+            .ule => blk: {
+                try self.asmRR(tag, a, b);
+                break :blk .be;
+            },
+            .ugt => blk: {
+                try self.asmRR(tag, b, a);
+                break :blk .b;
+            },
+            .uge => blk: {
+                try self.asmRR(tag, b, a);
+                break :blk .be;
+            },
+            .ord => blk: {
+                try self.asmRR(tag, a, b);
+                break :blk .np;
+            },
+            .uno => blk: {
+                try self.asmRR(tag, a, b);
+                break :blk .p;
+            },
+            .ueq => blk: {
+                try self.asmRR(tag, a, b);
+                break :blk .e;
+            },
+            .one => blk: {
+                try self.asmRR(tag, a, b);
+                break :blk .ne;
+            },
+        };
+    }
+
+    fn emitCondBranch(
+        self: *Emitter,
+        bid: MBlockId,
+        cc: Condition,
+        next_bid: ?MBlockId,
+        patches: *std.ArrayListUnmanaged(JmpPatch),
+    ) Allocator.Error!void {
+        const succs = self.isel_res.vfunc.blockConst(bid).succs.items;
+        const then_bb = succs[0].target;
+        const else_bb = succs[1].target;
+        if (next_bid != null and next_bid.? == else_bb) {
+            const j_idx = try self.asmJccPlaceholder(cc);
+            try patches.append(self.gpa, .{ .mir_idx = j_idx, .target = then_bb });
+        } else if (next_bid != null and next_bid.? == then_bb) {
+            const j_idx = try self.asmJccPlaceholder(cc.negate());
+            try patches.append(self.gpa, .{ .mir_idx = j_idx, .target = else_bb });
+        } else {
+            const j1 = try self.asmJccPlaceholder(cc);
+            try patches.append(self.gpa, .{ .mir_idx = j1, .target = then_bb });
+            const j2 = try self.asmJmpPlaceholder();
+            try patches.append(self.gpa, .{ .mir_idx = j2, .target = else_bb });
+        }
+    }
+
+    fn emitEpilogueAndRet(self: *Emitter) Allocator.Error!void {
+        if (self.has_frame) {
+            if (self.sub_rsp_bytes > 0 or self.has_calls) {
+                if (self.saved_bytes == 0) {
+                    try self.asmRR(.{ ._, .mov }, .rsp, .rbp);
+                } else {
+                    try self.asmRM(.{ ._, .lea }, .rsp, rbpMem(-self.saved_bytes, .qword));
+                }
+            }
+            var i: usize = self.saved_gp.len;
+            while (i > 0) {
+                i -= 1;
+                try self.asmR(.{ ._, .pop }, self.saved_gp[i]);
+            }
+            try self.asmR(.{ ._, .pop }, .rbp);
+        }
+        try self.asmNone(.{ ._, .ret });
+    }
+};
+
+fn rbpMem(disp: i32, size: bits.Memory.Size) bits.Memory {
+    return .{
+        .base = .{ .reg = .rbp },
+        .mod = .{ .rm = .{ .size = size, .disp = disp } },
+    };
+}
+
+fn regMem(base: Register, disp: i32, size: bits.Memory.Size) bits.Memory {
+    return .{
+        .base = .{ .reg = base },
+        .mod = .{ .rm = .{ .size = size, .disp = disp } },
+    };
+}
+
+fn icmpToCond(c: ICmpCond) Condition {
+    return switch (c) {
+        .eq => .e,
+        .ne => .ne,
+        .slt => .l,
+        .sle => .le,
+        .sgt => .g,
+        .sge => .ge,
+        .ult => .b,
+        .ule => .be,
+        .ugt => .a,
+        .uge => .ae,
+    };
+}
+
+fn fitsImm32ForCmp(val: u64, byte_size: u8) ?i32 {
+    return switch (byte_size) {
+        1 => @as(i8, @bitCast(@as(u8, @truncate(val)))),
+        2 => @as(i16, @bitCast(@as(u16, @truncate(val)))),
+        4 => @as(i32, @bitCast(@as(u32, @truncate(val)))),
+        8 => blk: {
+            const s: i64 = @bitCast(val);
+            if (s >= std.math.minInt(i32) and s <= std.math.maxInt(i32)) break :blk @intCast(s);
+            break :blk null;
+        },
+        else => null,
+    };
+}

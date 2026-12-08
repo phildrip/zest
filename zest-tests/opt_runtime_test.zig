@@ -6362,3 +6362,105 @@ test "ZestSSA M2 lowering edge cases: signed enum, float divTrunc, vec elem ptr,
     try testing.expectEqual(@as(u64, 99), zssaStoreSafeUndef(true, 99));
     try testing.expectEqual(@as(u64, 42), zssaStoreSafeUndef(false, 99));
 }
+
+// ============================================================================
+// ZestSSA M4 x86_64 codegen regressions (Neon adversarial findings)
+// ============================================================================
+
+noinline fn zssaU1WrapArith(a: u1, b: u1) u8 {
+    const s: u1 = a +% b;
+    const d: u1 = a -% b;
+    const n: u1 = -%a;
+    const eq: bool = (s == 0);
+    return @as(u8, s) | (@as(u8, d) << 2) | (@as(u8, n) << 4) | (@as(u8, @intFromBool(eq)) << 6);
+}
+
+noinline fn zssaHighPressureLeaf(a: u64, b: u64, c: u64, d: u64) u64 {
+    // Uses >= 10 live GP values so ReleaseSafe MUST NOT clobber err_ret_trace_reg (r9)!
+    const v1 = a +% 1;
+    const v2 = b +% 2;
+    const v3 = c +% 3;
+    const v4 = d +% 4;
+    const v5 = v1 *% 3 +% v2;
+    const v6 = v2 *% 5 +% v3;
+    const v7 = v3 *% 7 +% v4;
+    const v8 = v4 *% 11 +% v1;
+    const v9 = v5 ^ v6;
+    const v10 = v7 ^ v8;
+    const v11 = v9 +% v10 +% v1 +% v2 +% v3 +% v4;
+    return v11 +% v5 +% v6 +% v7 +% v8;
+}
+
+noinline fn zssaErrTraceCaller(fail: bool, a: u64) !u64 {
+    const x = zssaHighPressureLeaf(a, a +% 1, a +% 2, a +% 3);
+    if (fail) return error.Boom;
+    return x;
+}
+
+noinline fn zssaHighPressureBrTable(sel: u64, a: u64, b: u64) u64 {
+    // >13 live GP values across a switch with ranges + large 64-bit case!
+    const v0 = a +% 1;
+    const v1 = a +% 2;
+    const v2 = a +% 3;
+    const v3 = a +% 4;
+    const v4 = a +% 5;
+    const v5 = b +% 6;
+    const v6 = b +% 7;
+    const v7 = b +% 8;
+    const v8 = b +% 9;
+    const v9 = b +% 10;
+    const v10 = v0 ^ v5;
+    const v11 = v1 ^ v6;
+    const v12 = v2 ^ v7;
+    const v13 = v3 ^ v8;
+    const v14 = v4 ^ v9;
+    const extra: u64 = switch (sel) {
+        0...3 => 100,
+        4...9 => 200,
+        0x1_0000_0000 => 300,
+        else => 400,
+    };
+    return extra +% v0 +% v1 +% v2 +% v3 +% v4 +% v5 +% v6 +% v7 +% v8 +% v9 +% v10 +% v11 +% v12 +% v13 +% v14;
+}
+
+noinline fn zssaHighPressureBrIf(x: u64, y: u64) u64 {
+    // >15 live GP values across a compare-and-branch!
+    const v0 = x +% 1;
+    const v1 = x +% 2;
+    const v2 = x +% 3;
+    const v3 = x +% 4;
+    const v4 = x +% 5;
+    const v5 = x +% 6;
+    const v6 = x +% 7;
+    const v7 = y +% 8;
+    const v8 = y +% 9;
+    const v9 = y +% 10;
+    const v10 = y +% 11;
+    const v11 = y +% 12;
+    const v12 = y +% 13;
+    const v13 = y +% 14;
+    const v14 = v0 +% v7;
+    const v15 = v1 +% v8;
+    const bonus: u64 = if (v14 < v15) 77 else 33;
+    return bonus +% v0 +% v1 +% v2 +% v3 +% v4 +% v5 +% v6 +% v7 +% v8 +% v9 +% v10 +% v11 +% v12 +% v13 +% v14 +% v15;
+}
+
+test "ZestSSA M4 x86_64 regressions: u1 wrap arith, err_ret_trace r9, high-pressure br_table & br_if" {
+    // 1 +% 1 = 0, 1 -% 1 = 0, -% 1 = 1, eq = true -> 0 | 0 | (1<<4) | (1<<6) = 0x50
+    try testing.expectEqual(@as(u8, 0x50), zssaU1WrapArith(1, 1));
+    // 0 +% 1 = 1, 0 -% 1 = 1, -% 0 = 0, eq = false -> 1 | (1<<2) | 0 | 0 = 0x05
+    try testing.expectEqual(@as(u8, 0x05), zssaU1WrapArith(0, 1));
+    // 1 +% 0 = 1, 1 -% 0 = 1, -% 1 = 1, eq = false -> 1 | (1<<2) | (1<<4) = 0x15
+    try testing.expectEqual(@as(u8, 0x15), zssaU1WrapArith(1, 0));
+
+    try testing.expectError(error.Boom, zssaErrTraceCaller(true, 10));
+    try testing.expectEqual(zssaHighPressureLeaf(10, 11, 12, 13), try zssaErrTraceCaller(false, 10));
+
+    const base_br = zssaHighPressureBrTable(99, 5, 9) -% 400;
+    try testing.expectEqual(base_br +% 100, zssaHighPressureBrTable(2, 5, 9));
+    try testing.expectEqual(base_br +% 200, zssaHighPressureBrTable(7, 5, 9));
+    try testing.expectEqual(base_br +% 300, zssaHighPressureBrTable(0x1_0000_0000, 5, 9));
+    try testing.expectEqual(base_br +% 400, zssaHighPressureBrTable(50, 5, 9));
+
+    try testing.expect(zssaHighPressureBrIf(3, 4) > 0);
+}
