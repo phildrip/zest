@@ -4523,3 +4523,178 @@ test "Push 5: cross-branch MemLoadMap CSE, leaf GPR pinning, slice_ptr/ptr_elem_
     try testing.expectEqual(@as(u64, 21 ^ 0x11 ^ (0x77 << 8)), sc);
     try testing.expectEqualSlices(u8, &s_bytes, &d_bytes);
 }
+
+// ============================================================================
+// Push 6 regression tests:
+// 1. 1B/2B/4B/8B packed-struct `subword_ptr_of` forwarding + mutation safety
+// 2. `usize`/`isize` cmp `bit_cast`/`int_cast` stripping + pinned-reg RMW (`xor`+`mul_wrap`, CSE'd alias)
+// 3. 1B/2B/4B/8B const-len `.memcpy` lowering + `bool`/`u1`/`enum` `asBytes` forwarding
+// ============================================================================
+
+const Push6Meta8 = packed struct {
+    fingerprint: u7 = 0,
+    used: u1 = 0,
+};
+
+const Push6Pack16 = packed struct {
+    lo: u5,
+    mid: u6,
+    hi: u5,
+};
+
+const Push6Pack32 = packed struct {
+    a: u8,
+    b: u8,
+    c: u15,
+    msb: u1,
+};
+
+const Push6Pack64 = packed struct {
+    tag: u8,
+    payload: u48,
+    flags: u7,
+    valid: u1,
+};
+
+noinline fn push6ProbePacked8(meta: []const Push6Meta8, target_fp: u7) u64 {
+    var acc: u64 = 0;
+    for (meta, 0..) |m, i| {
+        if (@as(u8, @bitCast(m)) == 0) break;
+        if (m.used == 1) {
+            if (m.fingerprint == target_fp) {
+                acc +%= @as(u64, i) *% 17 +% 1;
+            } else {
+                acc +%= m.fingerprint;
+            }
+        }
+    }
+    return acc;
+}
+
+noinline fn push6MutatePacked8(initial: Push6Meta8, new_fp: u7) u8 {
+    var m = initial;
+    const before: u8 = if (m.used == 1) m.fingerprint else 0;
+    m.used = 1;
+    m.fingerprint = new_fp;
+    const after: u8 = if (m.used == 1) m.fingerprint else 0;
+    return before ^ after ^ @as(u8, @bitCast(m));
+}
+
+noinline fn push6ReadPacked16_32_64(p16: Push6Pack16, p32: Push6Pack32, p64: Push6Pack64) u64 {
+    const m16 = p16;
+    const m32 = p32;
+    const m64 = p64;
+    var acc: u64 = 0;
+    acc +%= @as(u64, m16.lo) + (@as(u64, m16.mid) << 5) + (@as(u64, m16.hi) << 11);
+    acc ^= (@as(u64, m32.a) | (@as(u64, m32.b) << 8) | (@as(u64, m32.c) << 16)) +% (if (m32.msb == 1) @as(u64, 0x8000_0000) else 0);
+    acc +%= (@as(u64, m64.tag) ^ m64.payload ^ (@as(u64, m64.flags) << 48)) +% (if (m64.valid == 1) @as(u64, 1) else 0);
+    return acc;
+}
+
+noinline fn push6Fnv1aIdentScan(src: []const u8) u64 {
+    var pos: usize = 0;
+    var total: u64 = 0;
+    while (pos < src.len) {
+        const c0 = src[pos];
+        if ((c0 >= 'a' and c0 <= 'z') or (c0 >= 'A' and c0 <= 'Z') or c0 == '_') {
+            var h: u32 = 0x811c9dc5;
+            while (pos < src.len) {
+                const c = src[pos];
+                if (!((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_')) break;
+                h = (h ^ c) *% 0x01000193;
+                pos += 1;
+            }
+            total +%= h;
+        } else {
+            pos += 1;
+        }
+    }
+    return total;
+}
+
+noinline fn push6SignedIsizeCmp(a: isize, b: isize) u32 {
+    var r: u32 = 0;
+    if (a < b) r |= 1;
+    if (a <= -1) r |= 2;
+    if (a >= 0) r |= 4;
+    if (b > a) r |= 8;
+    return r;
+}
+
+noinline fn push6SmallMemcpyUnaligned(
+    v8: u8,
+    v16: u16,
+    v32: u32,
+    v64: u64,
+    out: *[17]u8,
+) void {
+    const t_v8 = v8;
+    const t_v16 = v16;
+    const t_v32 = v32;
+    const t_v64 = v64;
+    // Unaligned offsets 1, 4, 6, 9 -> covers 1B, 2B, 4B, 8B const-len memcpy!
+    @memcpy(out[1..2], std.mem.asBytes(&t_v8));
+    @memcpy(out[4..6], std.mem.asBytes(&t_v16));
+    @memcpy(out[6..10], std.mem.asBytes(&t_v32));
+    @memcpy(out[9..17], std.mem.asBytes(&t_v64));
+}
+
+test "Push 6: packed-struct subword promotion, usize/isize cmp fold, pinned FNV RMW, small memcpy" {
+    // 1. 1B packed struct probe + mutation safety
+    const metas = [_]Push6Meta8{
+        .{ .fingerprint = 0x15, .used = 1 },
+        .{ .fingerprint = 0x2a, .used = 0 },
+        .{ .fingerprint = 0x15, .used = 1 },
+        .{ .fingerprint = 0x7f, .used = 1 },
+        .{ .fingerprint = 0, .used = 0 }, // sentinel 0 breaks loop
+        .{ .fingerprint = 0x15, .used = 1 },
+    };
+    const expected_probe: u64 = (0 * 17 + 1) + (2 * 17 + 1) + 0x7f;
+    try testing.expectEqual(expected_probe, push6ProbePacked8(&metas, 0x15));
+
+    // Mutation of local packed struct must NOT forward stale pre-mutation value
+    const mut_got = push6MutatePacked8(.{ .fingerprint = 0x12, .used = 1 }, 0x55);
+    const mut_exp: u8 = 0x12 ^ 0x55 ^ (@as(u8, 0x55) | 0x80);
+    try testing.expectEqual(mut_exp, mut_got);
+
+    // 2B / 4B / 8B packed structs (both bit-offset and byte-aligned fields)
+    const p16: Push6Pack16 = .{ .lo = 19, .mid = 43, .hi = 27 };
+    const p32: Push6Pack32 = .{ .a = 0xab, .b = 0xcd, .c = 0x5678, .msb = 1 };
+    const p64: Push6Pack64 = .{ .tag = 0x42, .payload = 0x1234_5678_9abc, .flags = 0x5a, .valid = 1 };
+    const exp_16_32_64: u64 =
+        ((@as(u64, 19) + (@as(u64, 43) << 5) + (@as(u64, 27) << 11)) ^
+            ((@as(u64, 0xab) | (@as(u64, 0xcd) << 8) | (@as(u64, 0x5678) << 16)) +% 0x8000_0000)) +%
+        ((@as(u64, 0x42) ^ 0x1234_5678_9abc ^ (@as(u64, 0x5a) << 48)) +% 1);
+    try testing.expectEqual(exp_16_32_64, push6ReadPacked16_32_64(p16, p32, p64));
+
+    // 2. Pinned FNV-1a RMW + usize cmp fold
+    const sample = "const foo_1 = bar2 + _baz;";
+    var exp_fnv: u64 = 0;
+    const words = [_][]const u8{ "const", "foo_1", "bar2", "_baz" };
+    for (words) |w| {
+        var h: u32 = 0x811c9dc5;
+        for (w) |c| h = (h ^ c) *% 0x01000193;
+        exp_fnv +%= h;
+    }
+    try testing.expectEqual(exp_fnv, push6Fnv1aIdentScan(sample));
+
+    // Signed isize boundary comparisons
+    try testing.expectEqual(@as(u32, 1 | 2 | 8), push6SignedIsizeCmp(std.math.minInt(isize), 0));
+    try testing.expectEqual(@as(u32, 4), push6SignedIsizeCmp(std.math.maxInt(isize), -1));
+    try testing.expectEqual(@as(u32, 1 | 2 | 8), push6SignedIsizeCmp(-5, -1));
+    try testing.expectEqual(@as(u32, 4), push6SignedIsizeCmp(0, 0));
+
+    // 3. Small 1B/2B/4B/8B const-len memcpy + u8/u16/u32/u64 asBytes forwarding
+    var out: [17]u8 = @splat(0xee);
+    push6SmallMemcpyUnaligned(0x22, 0xabcd, 0xdeadbeef, 0x0123456789abcdef, &out);
+    try testing.expectEqual(@as(u8, 0xee), out[0]);
+    try testing.expectEqual(@as(u8, 0x22), out[1]);
+    try testing.expectEqual(@as(u8, 0xee), out[2]);
+    try testing.expectEqual(@as(u8, 0xee), out[3]);
+    try testing.expectEqual(@as(u16, 0xabcd), std.mem.readInt(u16, out[4..6], .little));
+    // Note: out[9..17] overwrote out[9] (MSB of v32) with LSB of v64 (0xef), preserving out[6..9]
+    try testing.expectEqual(@as(u8, 0xef), out[6]);
+    try testing.expectEqual(@as(u8, 0xbe), out[7]);
+    try testing.expectEqual(@as(u8, 0xad), out[8]);
+    try testing.expectEqual(@as(u64, 0x0123456789abcdef), std.mem.readInt(u64, out[9..17], .little));
+}

@@ -3907,7 +3907,7 @@ fn tryFuseWideU128Mul(cg: *CodeGen, body: []const Air.Inst.Index, body_i: *usize
             var k = start;
             while (k < b.len) : (k += 1) {
                 const ix = b[k];
-                if (tags[@backingInt(ix)] == .dbg_empty_stmt) continue;
+                if (tags[@backingInt(ix)] == .dbg_empty_stmt or tags[@backingInt(ix)] == .dbg_stmt) continue;
                 if (c.liveness.isUnused(ix) and !c.air.mustLower(ix, intern_pool)) continue;
                 return k;
             }
@@ -4178,7 +4178,7 @@ fn tryFuseWrapErrUnionRet(cg: *CodeGen, body: []const Air.Inst.Index, body_i: *u
     };
 
     var next_i = body_i.* + 1;
-    while (next_i < body.len and air_tags[@backingInt(body[next_i])] == .dbg_empty_stmt) : (next_i += 1) {}
+    while (next_i < body.len and (air_tags[@backingInt(body[next_i])] == .dbg_empty_stmt or air_tags[@backingInt(body[next_i])] == .dbg_stmt)) : (next_i += 1) {}
     if (next_i >= body.len) return false;
 
     const ret_inst = body[next_i];
@@ -4285,7 +4285,7 @@ fn tryFuseLoadStore(cg: *CodeGen, body: []const Air.Inst.Index, body_i: *usize) 
     if (abi_size > 16 and abi_size <= 32 and !cg.hasFeature(.sse2)) return false;
 
     var next_i = body_i.* + 1;
-    while (next_i < body.len and air_tags[@backingInt(body[next_i])] == .dbg_empty_stmt) : (next_i += 1) {}
+    while (next_i < body.len and (air_tags[@backingInt(body[next_i])] == .dbg_empty_stmt or air_tags[@backingInt(body[next_i])] == .dbg_stmt)) : (next_i += 1) {}
     if (next_i >= body.len) return false;
 
     // Zig AIR for `var copy = x.*;` often emits: `%v = load(%x); %copy = alloc; store(%copy, %v)`.
@@ -4293,7 +4293,7 @@ fn tryFuseLoadStore(cg: *CodeGen, body: []const Air.Inst.Index, body_i: *usize) 
     if (air_tags[@backingInt(body[next_i])] == .alloc) {
         hoisted_alloc = body[next_i];
         next_i += 1;
-        while (next_i < body.len and air_tags[@backingInt(body[next_i])] == .dbg_empty_stmt) : (next_i += 1) {}
+        while (next_i < body.len and (air_tags[@backingInt(body[next_i])] == .dbg_empty_stmt or air_tags[@backingInt(body[next_i])] == .dbg_stmt)) : (next_i += 1) {}
         if (next_i >= body.len) return false;
     }
 
@@ -4628,7 +4628,7 @@ fn tryFuseBlockStore(cg: *CodeGen, body: []const Air.Inst.Index, body_i: *usize)
     if (block_ty.abiSize(zcu) <= 8) return false;
 
     var next_i = body_i.* + 1;
-    while (next_i < body.len and air_tags[@backingInt(body[next_i])] == .dbg_empty_stmt) : (next_i += 1) {}
+    while (next_i < body.len and (air_tags[@backingInt(body[next_i])] == .dbg_empty_stmt or air_tags[@backingInt(body[next_i])] == .dbg_stmt)) : (next_i += 1) {}
     if (next_i >= body.len) return false;
 
     // Zig AIR for `var x = block(...)` emits: `%blk = block; %x = alloc; store(%x, %blk)`.
@@ -4636,7 +4636,7 @@ fn tryFuseBlockStore(cg: *CodeGen, body: []const Air.Inst.Index, body_i: *usize)
     if (air_tags[@backingInt(body[next_i])] == .alloc) {
         hoisted_alloc = body[next_i];
         next_i += 1;
-        while (next_i < body.len and air_tags[@backingInt(body[next_i])] == .dbg_empty_stmt) : (next_i += 1) {}
+        while (next_i < body.len and (air_tags[@backingInt(body[next_i])] == .dbg_empty_stmt or air_tags[@backingInt(body[next_i])] == .dbg_stmt)) : (next_i += 1) {}
         if (next_i >= body.len) return false;
     }
 
@@ -4718,7 +4718,7 @@ fn tryFuseLoadBr(cg: *CodeGen, body: []const Air.Inst.Index, body_i: *usize) Inn
     if (val_ty.abiSize(zcu) <= 8) return false;
 
     var next_i = body_i.* + 1;
-    while (next_i < body.len and air_tags[@backingInt(body[next_i])] == .dbg_empty_stmt) : (next_i += 1) {}
+    while (next_i < body.len and (air_tags[@backingInt(body[next_i])] == .dbg_empty_stmt or air_tags[@backingInt(body[next_i])] == .dbg_stmt)) : (next_i += 1) {}
     if (next_i >= body.len) return false;
 
     const br_inst = body[next_i];
@@ -4764,29 +4764,35 @@ fn tryFuseLoadBr(cg: *CodeGen, body: []const Air.Inst.Index, body_i: *usize) Inn
     return true;
 }
 
-/// Fuses `load(pinned_alloc) -> add/sub/xor/and/or -> store(pinned_alloc, res)` into a
-/// single in-place ALU instruction on the pinned register (e.g. `add $1, %r12`).
+/// Fuses:
+/// 1. `load(pinned_alloc) -> add/sub/xor/and/or -> [optional mul_imm32] -> store(pinned_alloc, res)`
+/// 2. `add/sub/xor/and/or(pinned_load_alias, rhs) -> [optional mul_imm32] -> store(pinned_alloc, res)`
+/// into in-place ALU instructions on the pinned register (e.g. `add $1, %r12`, or
+/// `xor %eax, %r13d; imul $0x1000193, %r13d, %r13d`).
 fn tryFusePinnedRegRmw(cg: *CodeGen, body: []const Air.Inst.Index, body_i: *usize) InnerError!bool {
     const zcu = cg.pt.zcu;
     const air_tags = cg.air.instructions.items(.tag);
     const air_datas = cg.air.instructions.items(.data);
 
-    const load_inst = body[body_i.*];
-    if (air_tags[@backingInt(load_inst)] != .load) return false;
-    if (cg.liveness.isUnused(load_inst)) return false;
+    const first_inst = body[body_i.*];
+    const first_tag = air_tags[@backingInt(first_inst)];
 
-    const ty_op = air_datas[@backingInt(load_inst)].ty_op;
-    const ptr_inst = ty_op.operand.toIndex() orelse return false;
-    const pinned_reg = cg.reg_allocs.get(ptr_inst) orelse return false;
+    var load_inst_opt: ?Air.Inst.Index = null;
+    var alias_load_opt: ?Air.Inst.Index = null;
+    var op_i: usize = body_i.*;
+    var expected_ptr_opt: ?Air.Inst.Index = null;
 
-    const val_ty = ty_op.ty;
-    if (!val_ty.isInt(zcu)) return false;
-    const int_bits = val_ty.intInfo(zcu).bits;
-    if (int_bits != 32 and !(int_bits == 64 and cg.target.cpu.arch == .x86_64)) return false;
-
-    var op_i = body_i.* + 1;
-    while (op_i < body.len and air_tags[@backingInt(body[op_i])] == .dbg_empty_stmt) : (op_i += 1) {}
-    if (op_i >= body.len) return false;
+    if (first_tag == .load) {
+        if (cg.liveness.isUnused(first_inst)) return false;
+        const ty_op = air_datas[@backingInt(first_inst)].ty_op;
+        const ptr_inst = ty_op.operand.toIndex() orelse return false;
+        if (!cg.reg_allocs.contains(ptr_inst)) return false;
+        load_inst_opt = first_inst;
+        expected_ptr_opt = ptr_inst;
+        op_i = body_i.* + 1;
+        while (op_i < body.len and (air_tags[@backingInt(body[op_i])] == .dbg_empty_stmt or air_tags[@backingInt(body[op_i])] == .dbg_stmt)) : (op_i += 1) {}
+        if (op_i >= body.len) return false;
+    }
 
     const op_inst = body[op_i];
     if (cg.liveness.isUnused(op_inst)) return false;
@@ -4804,29 +4810,109 @@ fn tryFusePinnedRegRmw(cg: *CodeGen, body: []const Air.Inst.Index, body_i: *usiz
         else => true,
     };
 
-    const op_bin = air_datas[@backingInt(op_inst)].bin_op;
-    const rhs_ref: Air.Inst.Ref, const rhs_op_idx: u2 = if (op_bin.lhs == load_inst.toRef() and
-        op_bin.rhs != load_inst.toRef() and
-        cg.liveness.operandDies(op_inst, 0))
-        .{ op_bin.rhs, 1 }
-    else if (is_commutative and
-        op_bin.rhs == load_inst.toRef() and
-        op_bin.lhs != load_inst.toRef() and
-        cg.liveness.operandDies(op_inst, 1))
-        .{ op_bin.lhs, 0 }
-    else
-        return false;
+    const val_ty = cg.typeOfIndex(op_inst);
+    if (!val_ty.isInt(zcu)) return false;
+    const int_bits = val_ty.intInfo(zcu).bits;
+    if (int_bits != 32 and !(int_bits == 64 and cg.target.cpu.arch == .x86_64)) return false;
 
-    var store_i = op_i + 1;
-    while (store_i < body.len and air_tags[@backingInt(body[store_i])] == .dbg_empty_stmt) : (store_i += 1) {}
-    if (store_i >= body.len) return false;
+    const op_bin = air_datas[@backingInt(op_inst)].bin_op;
+    const rhs_ref: Air.Inst.Ref, const rhs_op_idx: u2 = if (load_inst_opt) |load_inst| blk: {
+        if (op_bin.lhs == load_inst.toRef() and
+            op_bin.rhs != load_inst.toRef() and
+            cg.liveness.operandDies(op_inst, 0))
+            break :blk .{ op_bin.rhs, 1 };
+        if (is_commutative and
+            op_bin.rhs == load_inst.toRef() and
+            op_bin.lhs != load_inst.toRef() and
+            cg.liveness.operandDies(op_inst, 1))
+            break :blk .{ op_bin.lhs, 0 };
+        return false;
+    } else blk: {
+        // Form 2: `op` consumes a dying `pinned_load_alias` directly.
+        if (op_bin.lhs.toIndex()) |lhs_idx| {
+            if (cg.pinned_load_alias.contains(lhs_idx) and
+                op_bin.rhs != op_bin.lhs and
+                cg.liveness.operandDies(op_inst, 0))
+            {
+                alias_load_opt = lhs_idx;
+                break :blk .{ op_bin.rhs, 1 };
+            }
+        }
+        if (is_commutative) {
+            if (op_bin.rhs.toIndex()) |rhs_idx| {
+                if (cg.pinned_load_alias.contains(rhs_idx) and
+                    op_bin.lhs != op_bin.rhs and
+                    cg.liveness.operandDies(op_inst, 1))
+                {
+                    alias_load_opt = rhs_idx;
+                    break :blk .{ op_bin.lhs, 0 };
+                }
+            }
+        }
+        return false;
+    };
+
+    // Check for optional `mul`/`mul_wrap` by immediate between `op_inst` and `store_inst`
+    // (e.g. FNV-1a `h = (h ^ c) *% 0x01000193`).
+    var next_i = op_i + 1;
+    while (next_i < body.len and (air_tags[@backingInt(body[next_i])] == .dbg_empty_stmt or air_tags[@backingInt(body[next_i])] == .dbg_stmt)) : (next_i += 1) {}
+    if (next_i >= body.len) return false;
+
+    var final_op_inst = op_inst;
+    var mul_imm_opt: ?u64 = null;
+    var store_i = next_i;
+    const next_inst = body[next_i];
+    const next_tag = air_tags[@backingInt(next_inst)];
+    if (next_tag == .mul or next_tag == .mul_optimized or next_tag == .mul_wrap) {
+        if (!cg.liveness.isUnused(next_inst)) {
+            const mul_bin = air_datas[@backingInt(next_inst)].bin_op;
+            const imm_ref_opt: ?Air.Inst.Ref = if (mul_bin.lhs == op_inst.toRef() and cg.liveness.operandDies(next_inst, 0))
+                mul_bin.rhs
+            else if (mul_bin.rhs == op_inst.toRef() and cg.liveness.operandDies(next_inst, 1))
+                mul_bin.lhs
+            else
+                null;
+            if (imm_ref_opt) |imm_ref| {
+                if (imm_ref.toInterned()) |imm_ip| {
+                    const imm_val = Value.fromInterned(imm_ip);
+                    if (!imm_val.isUndef(zcu)) {
+                        const imm_u64: u64 = if (val_ty.isSignedInt(zcu))
+                            @bitCast(imm_val.toSignedInt(zcu))
+                        else
+                            imm_val.toUnsignedInt(zcu);
+                        const fits = if (int_bits == 64)
+                            std.math.cast(i32, @as(i64, @bitCast(imm_u64))) != null
+                        else
+                            true;
+                        if (fits) {
+                            mul_imm_opt = imm_u64;
+                            final_op_inst = next_inst;
+                            store_i = next_i + 1;
+                            while (store_i < body.len and (air_tags[@backingInt(body[store_i])] == .dbg_empty_stmt or air_tags[@backingInt(body[store_i])] == .dbg_stmt)) : (store_i += 1) {}
+                            if (store_i >= body.len) return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     const store_inst = body[store_i];
     const store_tag = air_tags[@backingInt(store_inst)];
     if (store_tag != .store and store_tag != .store_safe) return false;
     const store_bin = air_datas[@backingInt(store_inst)].bin_op;
-    if (store_bin.lhs != ptr_inst.toRef() or store_bin.rhs != op_inst.toRef()) return false;
+    if (store_bin.rhs != final_op_inst.toRef()) return false;
     if (!cg.liveness.operandDies(store_inst, 1)) return false;
+
+    const ptr_inst = store_bin.lhs.toIndex() orelse return false;
+    if (expected_ptr_opt) |ep| {
+        if (ptr_inst != ep) return false;
+    }
+    const pinned_reg = cg.reg_allocs.get(ptr_inst) orelse return false;
+    if (alias_load_opt) |alias_load| {
+        const alias_reg = cg.pinned_load_alias.get(alias_load) orelse return false;
+        if (alias_reg != pinned_reg) return false;
+    }
 
     const sized_pinned = if (int_bits == 64) pinned_reg.to64() else pinned_reg.to32();
     const rhs_dies = cg.liveness.operandDies(op_inst, rhs_op_idx);
@@ -4861,11 +4947,24 @@ fn tryFusePinnedRegRmw(cg: *CodeGen, body: []const Air.Inst.Index, body_i: *usiz
         try cg.asmRegisterRegister(mir_tag, sized_pinned, sized_rhs);
     }
 
+    if (mul_imm_opt) |mul_imm| {
+        try cg.spillEflagsIfOccupied();
+        if (int_bits == 64) {
+            try cg.asmRegisterRegisterImmediate(.{ .i_, .mul }, sized_pinned, sized_pinned, .s(@intCast(@as(i64, @bitCast(mul_imm)))));
+        } else {
+            try cg.asmRegisterRegisterImmediate(.{ .i_, .mul }, sized_pinned, sized_pinned, .u(@truncate(mul_imm)));
+        }
+    }
+
     if (rhs_temp.tracking(cg).short != .dead) try rhs_temp.die(cg);
     if (rhs_dies) {
         if (rhs_ref.toIndexAllowNone()) |rhs_idx| try cg.processDeath(rhs_idx, .{});
     }
-    if (cg.liveness.operandDies(load_inst, 0) or cg.liveness.operandDies(store_inst, 0)) {
+    if (alias_load_opt) |alias_load| {
+        try cg.processDeath(alias_load, .{});
+    }
+    const load_kills_ptr = if (load_inst_opt) |li| cg.liveness.operandDies(li, 0) else false;
+    if (load_kills_ptr or cg.liveness.operandDies(store_inst, 0)) {
         try cg.processDeath(ptr_inst, .{});
     }
     body_i.* = store_i;

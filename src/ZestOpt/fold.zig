@@ -552,6 +552,72 @@ pub fn tryFoldAlgebraic(opt: *const DataflowCtx, inst: Air.Inst.Index) Allocator
                     }
                 }
             }
+            // Fold same-width same-signedness `int_cast` (e.g. `Sema.cmpNumeric` coercing
+            // `usize` -> `u64` or `isize` -> `i64`) out of integer comparisons so x86_64
+            // doesn't emit a bogus `mov %r12, %rax; cmp $N, %rax` in every `usize` loop header.
+            if (zig_tag == .int) {
+                const dst_info = op_ty.intInfo(zcu);
+                if (dst_info.bits <= 64) {
+                    const lhs_cast: ?struct { ref: Air.Inst.Ref, ty: Type } = blk: {
+                        const lidx = bin.lhs.toIndexAllowNone() orelse break :blk null;
+                        const ltag = opt.air.instructions.items(.tag)[@backingInt(lidx)];
+                        if (ltag != .int_cast and ltag != .int_cast_safe and ltag != .bit_cast) break :blk null;
+                        const inner = opt.resolve(opt.air.instructions.items(.data)[@backingInt(lidx)].ty_op.operand);
+                        const inner_ty = opt.air.typeOf(inner, ip);
+                        if (inner_ty.zigTypeTag(zcu) != .int or inner_ty.toIntern() == op_ty.toIntern()) break :blk null;
+                        const inner_info = inner_ty.intInfo(zcu);
+                        if (inner_info.bits == dst_info.bits and inner_info.signedness == dst_info.signedness) {
+                            break :blk .{ .ref = inner, .ty = inner_ty };
+                        }
+                        break :blk null;
+                    };
+                    const rhs_cast: ?struct { ref: Air.Inst.Ref, ty: Type } = blk: {
+                        const ridx = bin.rhs.toIndexAllowNone() orelse break :blk null;
+                        const rtag = opt.air.instructions.items(.tag)[@backingInt(ridx)];
+                        if (rtag != .int_cast and rtag != .int_cast_safe and rtag != .bit_cast) break :blk null;
+                        const inner = opt.resolve(opt.air.instructions.items(.data)[@backingInt(ridx)].ty_op.operand);
+                        const inner_ty = opt.air.typeOf(inner, ip);
+                        if (inner_ty.zigTypeTag(zcu) != .int or inner_ty.toIntern() == op_ty.toIntern()) break :blk null;
+                        const inner_info = inner_ty.intInfo(zcu);
+                        if (inner_info.bits == dst_info.bits and inner_info.signedness == dst_info.signedness) {
+                            break :blk .{ .ref = inner, .ty = inner_ty };
+                        }
+                        break :blk null;
+                    };
+                    if (lhs_cast != null and rhs_cast != null and lhs_cast.?.ty.toIntern() == rhs_cast.?.ty.toIntern()) {
+                        opt.air.instructions.items(.data)[@backingInt(inst)] = .{
+                            .bin_op = .{ .lhs = lhs_cast.?.ref, .rhs = rhs_cast.?.ref },
+                        };
+                        return null;
+                    } else if (lhs_cast) |lc| {
+                        if (bin.rhs.toInterned()) |rhs_ip| {
+                            if (isConcreteComparableIntOrEnum(ip, rhs_ip)) {
+                                const new_rhs: Air.Inst.Ref = if (dst_info.signedness == .unsigned)
+                                    try opt.pt.intRef(lc.ty, Value.fromInterned(rhs_ip).toUnsignedInt(zcu))
+                                else
+                                    .fromValue(try opt.pt.intValue(lc.ty, Value.fromInterned(rhs_ip).toSignedInt(zcu)));
+                                opt.air.instructions.items(.data)[@backingInt(inst)] = .{
+                                    .bin_op = .{ .lhs = lc.ref, .rhs = new_rhs },
+                                };
+                                return null;
+                            }
+                        }
+                    } else if (rhs_cast) |rc| {
+                        if (bin.lhs.toInterned()) |lhs_ip| {
+                            if (isConcreteComparableIntOrEnum(ip, lhs_ip)) {
+                                const new_lhs: Air.Inst.Ref = if (dst_info.signedness == .unsigned)
+                                    try opt.pt.intRef(rc.ty, Value.fromInterned(lhs_ip).toUnsignedInt(zcu))
+                                else
+                                    .fromValue(try opt.pt.intValue(rc.ty, Value.fromInterned(lhs_ip).toSignedInt(zcu)));
+                                opt.air.instructions.items(.data)[@backingInt(inst)] = .{
+                                    .bin_op = .{ .lhs = new_lhs, .rhs = rc.ref },
+                                };
+                                return null;
+                            }
+                        }
+                    }
+                }
+            }
             // Fold unsigned high-bit / shift-zero tests (e.g. packed-struct `u1` MSB field):
             //   `shr(x: uN, k) == 0`                 -> `x < (1 << k)`
             //   `shr(x: uN, k) != 0`                 -> `x >= (1 << k)`

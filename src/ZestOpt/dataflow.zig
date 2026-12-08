@@ -84,6 +84,10 @@ pending_agg_field_vals: std.ArrayListUnmanaged(PendingAggFieldVal),
 /// Deferred rewrites of sub-word `load`s from read-only byte-reinterpreted pointers of a
 /// promotable scalar integer `.alloc` -> `trunc(shr(val, off * 8))` (little-endian).
 pending_subword_loads: std.ArrayListUnmanaged(PendingSubwordLoad),
+/// Deferred lowering of small constant-length (1/2/4/8-byte) `[]u8` `.memcpy` into
+/// unaligned scalar `load` + `store`, exposing `std.mem.asBytes(&local)` sources to
+/// `subword_ptr_of` forwarding (e.g. `Wyhash.update` in `std.hash.autoHash`).
+pending_small_memcpys: std.ArrayListUnmanaged(PendingSmallMemcpy),
 /// Tracks whether any instruction was marked dead or hoisted (to skip compaction if nothing changed).
 any_structural_change: bool,
 
@@ -154,6 +158,7 @@ pub fn runDataflowPass(
         .prepend_before = .empty,
         .pending_agg_field_vals = .empty,
         .pending_subword_loads = .empty,
+        .pending_small_memcpys = .empty,
         .any_structural_change = false,
     };
     defer {
@@ -186,6 +191,7 @@ pub fn runDataflowPass(
         opt.prepend_before.deinit(gpa);
         opt.pending_agg_field_vals.deinit(gpa);
         opt.pending_subword_loads.deinit(gpa);
+        opt.pending_small_memcpys.deinit(gpa);
     }
 
     // Step 1: Identify candidate non-escaped `.alloc`s, local struct `.alloc`s,
@@ -253,12 +259,40 @@ pub fn runDataflowPass(
             opt.air.instructions = opt.air_instructions.slice();
             const src_val = opt.resolve(p.src_val);
             const src_ty = opt.air.typeOf(src_val, ip);
-            const src_info = src_ty.intInfo(zcu);
-            const src_bits: u16 = src_info.bits;
+            var is_bool_src = false;
+            var is_u1_src = false;
+            const src_bits: u16, const need_src_bitcast: bool = switch (src_ty.zigTypeTag(zcu)) {
+                .int => blk: {
+                    const info = src_ty.intInfo(zcu);
+                    if (info.bits == 1 and info.signedness == .unsigned) {
+                        is_u1_src = true;
+                        break :blk .{ 8, false };
+                    }
+                    break :blk .{ info.bits, info.signedness == .signed };
+                },
+                .bool => blk: {
+                    is_bool_src = true;
+                    break :blk .{ 8, false };
+                },
+                .@"enum" => blk: {
+                    const bits = src_ty.bitSize(zcu);
+                    if (bits != 8 and bits != 16 and bits != 32 and bits != 64) continue;
+                    if (src_ty.abiSize(zcu) != bits / 8) continue;
+                    break :blk .{ @intCast(bits), true };
+                },
+                .@"struct" => blk: {
+                    if (src_ty.containerLayout(zcu) != .@"packed") continue;
+                    const bits = src_ty.bitSize(zcu);
+                    if (bits != 8 and bits != 16 and bits != 32 and bits != 64) continue;
+                    break :blk .{ @intCast(bits), true };
+                },
+                else => continue,
+            };
             const dst_bytes = subwordLoadByteSize(zcu, p.dst_ty) orelse continue;
             const dst_bits: u16 = @intCast(dst_bytes * 8);
 
             const u_src_ty: Type = switch (src_bits) {
+                8 => Type.u8,
                 16 => Type.u16,
                 32 => Type.u32,
                 64 => Type.u64,
@@ -273,7 +307,23 @@ pub fn runDataflowPass(
             };
 
             var cur_ref = src_val;
-            if (src_info.signedness == .signed) {
+            if (is_bool_src) {
+                const u1_idx = try opt.emitInstBefore(p.load_inst, .{
+                    .tag = .bit_cast,
+                    .data = .{ .ty_op = .{ .ty = Type.u1, .operand = cur_ref } },
+                });
+                const u8_idx = try opt.emitInstBefore(p.load_inst, .{
+                    .tag = .int_cast,
+                    .data = .{ .ty_op = .{ .ty = Type.u8, .operand = u1_idx.toRef() } },
+                });
+                cur_ref = u8_idx.toRef();
+            } else if (is_u1_src) {
+                const u8_idx = try opt.emitInstBefore(p.load_inst, .{
+                    .tag = .int_cast,
+                    .data = .{ .ty_op = .{ .ty = Type.u8, .operand = cur_ref } },
+                });
+                cur_ref = u8_idx.toRef();
+            } else if (need_src_bitcast and (p.byte_off > 0 or dst_bits < src_bits)) {
                 const cast_idx = try opt.emitInstBefore(p.load_inst, .{
                     .tag = .bit_cast,
                     .data = .{ .ty_op = .{ .ty = u_src_ty, .operand = cur_ref } },
@@ -323,6 +373,87 @@ pub fn runDataflowPass(
     // (and `dbg_var_ptr`s and the `.alloc` itself) eliminated!
     var eliminated_any_alloc = false;
     opt.eliminateWriteOnlyAllocs(air.getMainBody(), &eliminated_any_alloc);
+
+    // Step 4a: Apply deferred small constant-length (1/2/4/8-byte) `.memcpy` lowering ->
+    // `load(uN)` + `store(uN)` (after Step 4 so newly appended indices never touch `inst_count`-sized tables).
+    if (opt.pending_small_memcpys.items.len > 0) {
+        const ip = &zcu.intern_pool;
+        for (opt.pending_small_memcpys.items) |p| {
+            if (opt.dead.isSet(@backingInt(p.inst))) continue;
+            opt.air.instructions = opt.air_instructions.slice();
+            const dst_slice = opt.resolve(p.dst_slice);
+            const src_slice = opt.resolve(p.src_slice);
+            const dst_ty = opt.air.typeOf(dst_slice, ip);
+            const src_ty = opt.air.typeOf(src_slice, ip);
+            const u_ty: Type = switch (p.byte_len) {
+                1 => Type.u8,
+                2 => Type.u16,
+                4 => Type.u32,
+                8 => Type.u64,
+                else => continue,
+            };
+            var src_ptr_ref = if (p.src_ptr != .none) opt.resolve(p.src_ptr) else Air.Inst.Ref.none;
+            if (src_ptr_ref == .none) {
+                var many_info = src_ty.ptrInfo(zcu);
+                many_info.flags.size = .many;
+                const many_ty = try opt.pt.ptrType(many_info);
+                const sp_idx = try opt.emitInstBefore(p.inst, .{
+                    .tag = .slice_ptr,
+                    .data = .{ .ty_op = .{ .ty = many_ty, .operand = src_slice } },
+                });
+                src_ptr_ref = sp_idx.toRef();
+            }
+            var dst_ptr_ref = if (p.dst_ptr != .none) opt.resolve(p.dst_ptr) else Air.Inst.Ref.none;
+            if (dst_ptr_ref == .none) {
+                var many_info = dst_ty.ptrInfo(zcu);
+                many_info.flags.size = .many;
+                const many_ty = try opt.pt.ptrType(many_info);
+                const dp_idx = try opt.emitInstBefore(p.inst, .{
+                    .tag = .slice_ptr,
+                    .data = .{ .ty_op = .{ .ty = many_ty, .operand = dst_slice } },
+                });
+                dst_ptr_ref = dp_idx.toRef();
+            }
+
+            var src_u_ptr_info = src_ty.ptrInfo(zcu);
+            src_u_ptr_info.flags.size = .one;
+            src_u_ptr_info.flags.alignment = .@"1";
+            src_u_ptr_info.flags.is_const = true;
+            src_u_ptr_info.sentinel = .none;
+            src_u_ptr_info.packed_offset = .{ .host_size = 0, .bit_offset = 0 };
+            src_u_ptr_info.child = u_ty.toIntern();
+            const src_u_ptr_ty = try opt.pt.ptrType(src_u_ptr_info);
+
+            var dst_u_ptr_info = dst_ty.ptrInfo(zcu);
+            dst_u_ptr_info.flags.size = .one;
+            dst_u_ptr_info.flags.alignment = .@"1";
+            dst_u_ptr_info.flags.is_const = false;
+            dst_u_ptr_info.sentinel = .none;
+            dst_u_ptr_info.packed_offset = .{ .host_size = 0, .bit_offset = 0 };
+            dst_u_ptr_info.child = u_ty.toIntern();
+            const dst_u_ptr_ty = try opt.pt.ptrType(dst_u_ptr_info);
+
+            const src_cast_idx = try opt.emitInstBefore(p.inst, .{
+                .tag = .ptr_cast,
+                .data = .{ .ty_op = .{ .ty = src_u_ptr_ty, .operand = src_ptr_ref } },
+            });
+            const load_idx = try opt.emitInstBefore(p.inst, .{
+                .tag = .load,
+                .data = .{ .ty_op = .{ .ty = u_ty, .operand = src_cast_idx.toRef() } },
+            });
+            const dst_cast_idx = try opt.emitInstBefore(p.inst, .{
+                .tag = .ptr_cast,
+                .data = .{ .ty_op = .{ .ty = dst_u_ptr_ty, .operand = dst_ptr_ref } },
+            });
+            const raw = @backingInt(p.inst);
+            opt.air_instructions.items(.tag)[raw] = .store;
+            opt.air_instructions.items(.data)[raw] = .{
+                .bin_op = .{ .lhs = dst_cast_idx.toRef(), .rhs = load_idx.toRef() },
+            };
+            opt.air.instructions = opt.air_instructions.slice();
+            opt.any_structural_change = true;
+        }
+    }
 
     // Step 4b: Lower slice `.load`s that are only used for element indexing (`slice_elem_val` /
     // `slice_elem_ptr`) into `ptr_slice_ptr_ptr` + `load([*]T)` + `ptr_elem_val`/`ptr_elem_ptr`,
@@ -387,19 +518,59 @@ const PendingSubwordLoad = struct {
     byte_off: u32,
     dst_ty: Type,
 };
+const PendingSmallMemcpy = struct {
+    inst: Air.Inst.Index,
+    dst_slice: Air.Inst.Ref,
+    src_slice: Air.Inst.Ref,
+    dst_ptr: Air.Inst.Ref,
+    src_ptr: Air.Inst.Ref,
+    byte_len: u8,
+};
 
 fn isSubwordScalarAlloc(zcu: *const Zcu, alloc_ptr_ty: Type) ?u32 {
     if (zcu.getTarget().cpu.arch.endian() != .little) return null;
     if (alloc_ptr_ty.zigTypeTag(zcu) != .pointer or alloc_ptr_ty.ptrSize(zcu) != .one) return null;
     const child = alloc_ptr_ty.childType(zcu);
-    if (child.zigTypeTag(zcu) != .int) return null;
-    const bits = child.intInfo(zcu).bits;
-    return switch (bits) {
-        16 => 2,
-        32 => 4,
-        64 => 8,
-        else => null,
-    };
+    switch (child.zigTypeTag(zcu)) {
+        .int => {
+            const info = child.intInfo(zcu);
+            if (info.bits == 1 and info.signedness == .unsigned) return 1;
+            return switch (info.bits) {
+                8 => 1,
+                16 => 2,
+                32 => 4,
+                64 => 8,
+                else => null,
+            };
+        },
+        .bool => return 1,
+        .@"enum" => {
+            const bits = child.bitSize(zcu);
+            const bytes: u32 = switch (bits) {
+                8 => 1,
+                16 => 2,
+                32 => 4,
+                64 => 8,
+                else => return null,
+            };
+            if (child.abiSize(zcu) != bytes) return null;
+            return bytes;
+        },
+        .@"struct" => {
+            if (child.containerLayout(zcu) != .@"packed") return null;
+            const bits = child.bitSize(zcu);
+            const bytes: u32 = switch (bits) {
+                8 => 1,
+                16 => 2,
+                32 => 4,
+                64 => 8,
+                else => return null,
+            };
+            if (child.abiSize(zcu) != bytes) return null;
+            return bytes;
+        },
+        else => return null,
+    }
 }
 
 fn subwordLoadByteSize(zcu: *const Zcu, dst_ty: Type) ?u32 {
@@ -610,6 +781,63 @@ fn scanEscapesBody(opt: *DataflowCtx, body: []const Air.Inst.Index) Allocator.Er
                     else => unreachable,
                 };
                 if (base_ref.toIndexAllowNone()) |op_idx| {
+                    // Packed-struct field pointer on a promotable 1/2/4/8-byte packed struct `.alloc`
+                    // (or nested inside a `subword_ptr_of` derived from one): keep `promotable` intact
+                    // and track as `subword_ptr_of` with exact byte offset so read-only packed field
+                    // loads (e.g. `HashMap.Metadata.used`) stay in GPRs with zero stack spill!
+                    if (res_ty.zigTypeTag(zcu) == .pointer and
+                        res_ty.ptrSize(zcu) == .one and
+                        !res_ty.isVolatilePtr(zcu) and
+                        res_ty.childType(zcu).hasRuntimeBits(zcu))
+                    {
+                        const base_ptr_ty = opt.air.typeOf(base_ref, &zcu.intern_pool);
+                        if (base_ptr_ty.zigTypeTag(zcu) == .pointer and
+                            base_ptr_ty.ptrSize(zcu) == .one)
+                        {
+                            const base_agg_ty = base_ptr_ty.childType(zcu);
+                            if (base_agg_ty.zigTypeTag(zcu) == .@"struct" and
+                                base_agg_ty.containerLayout(zcu) == .@"packed")
+                            {
+                                const packed_sp: ?SubwordPtr = blk: {
+                                    if (opt.subword_ptr_of.get(op_idx)) |sp| break :blk sp;
+                                    const alloc_idx: ?Air.Inst.Index = if (opt.promotable.isSet(@backingInt(op_idx)))
+                                        op_idx
+                                    else
+                                        opt.const_alias_of.get(op_idx);
+                                    if (alloc_idx) |ai| {
+                                        if (opt.promotable.isSet(@backingInt(ai)) and
+                                            isSubwordScalarAlloc(zcu, datas[@backingInt(ai)].ty) != null)
+                                        {
+                                            break :blk .{ .alloc = ai, .byte_off = 0 };
+                                        }
+                                    }
+                                    break :blk null;
+                                };
+                                if (packed_sp) |sp| {
+                                    const base_bit_off: u64 = base_ptr_ty.ptrInfo(zcu).packed_offset.bit_offset;
+                                    const field_bit_off: u64 = if (zcu.typeToPackedStruct(base_agg_ty)) |loaded_struct|
+                                        zcu.structPackedFieldBitOffset(loaded_struct, field_idx)
+                                    else
+                                        0;
+                                    const res_bit_off: u64 = res_ty.ptrInfo(zcu).packed_offset.bit_offset;
+                                    const total_bits = base_bit_off + field_bit_off;
+                                    if (total_bits >= res_bit_off and (total_bits - res_bit_off) % 8 == 0) {
+                                        const byte_delta = (total_bits - res_bit_off) / 8;
+                                        if (std.math.add(u64, sp.byte_off, byte_delta)) |new_off| {
+                                            if (new_off <= 8) {
+                                                try opt.subword_ptr_of.put(opt.gpa, inst, .{
+                                                    .alloc = sp.alloc,
+                                                    .byte_off = @intCast(new_off),
+                                                });
+                                                continue;
+                                            }
+                                        } else |_| {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     // Taking a field pointer disables whole-alloc `promotable`,
                     // while keeping `field_promotable` (for local structs) or Zest `.arg` tracking!
                     opt.promotable.unset(@backingInt(op_idx));
@@ -1581,24 +1809,43 @@ fn forwardBody(
                     }
 
                     // Case B3: sub-word load from read-only byte-reinterpreted pointer of a promotable scalar `.alloc`
-                    // (e.g. `Wyhash.hash(0, std.mem.asBytes(&key))` reading `u32`/`[4]u8` at byte offsets 0 and 4).
+                    // (e.g. `Wyhash.hash(0, std.mem.asBytes(&key))` or `HashMap.Metadata` packed-struct field read).
                     if (opt.subword_ptr_of.get(op_idx)) |sp| {
                         if (opt.promotable.isSet(@backingInt(sp.alloc))) {
                             if (known.get(sp.alloc)) |val| {
                                 const src_ty = opt.air.typeOf(val, ip);
-                                if (src_ty.zigTypeTag(zcu) == .int) {
-                                    const src_bits = src_ty.intInfo(zcu).bits;
-                                    if (src_bits == 16 or src_bits == 32 or src_bits == 64) {
-                                        if (subwordLoadByteSize(zcu, ty_op.ty)) |dst_bytes| {
-                                            if (sp.byte_off + dst_bytes <= src_bits / 8) {
-                                                try opt.pending_subword_loads.append(opt.gpa, .{
-                                                    .load_inst = inst,
-                                                    .src_val = val,
-                                                    .byte_off = sp.byte_off,
-                                                    .dst_ty = ty_op.ty,
-                                                });
-                                                continue;
-                                            }
+                                const src_bits_opt: ?u16 = switch (src_ty.zigTypeTag(zcu)) {
+                                    .int => blk: {
+                                        const info = src_ty.intInfo(zcu);
+                                        if (info.bits == 1 and info.signedness == .unsigned) break :blk 8;
+                                        break :blk if (info.bits == 8 or info.bits == 16 or info.bits == 32 or info.bits == 64) info.bits else null;
+                                    },
+                                    .bool => 8,
+                                    .@"enum" => blk: {
+                                        const bits = src_ty.bitSize(zcu);
+                                        if ((bits == 8 or bits == 16 or bits == 32 or bits == 64) and src_ty.abiSize(zcu) == bits / 8)
+                                            break :blk @intCast(bits);
+                                        break :blk null;
+                                    },
+                                    .@"struct" => blk: {
+                                        if (src_ty.containerLayout(zcu) != .@"packed") break :blk null;
+                                        const bits = src_ty.bitSize(zcu);
+                                        if ((bits == 8 or bits == 16 or bits == 32 or bits == 64) and src_ty.abiSize(zcu) == bits / 8)
+                                            break :blk @intCast(bits);
+                                        break :blk null;
+                                    },
+                                    else => null,
+                                };
+                                if (src_bits_opt) |src_bits| {
+                                    if (subwordLoadByteSize(zcu, ty_op.ty)) |dst_bytes| {
+                                        if (sp.byte_off + dst_bytes <= src_bits / 8) {
+                                            try opt.pending_subword_loads.append(opt.gpa, .{
+                                                .load_inst = inst,
+                                                .src_val = val,
+                                                .byte_off = sp.byte_off,
+                                                .dst_ty = ty_op.ty,
+                                            });
+                                            continue;
                                         }
                                     }
                                 }
@@ -1795,11 +2042,82 @@ fn forwardBody(
                     try mem_loads.put(opt.gpa, mk, inst.toRef());
                 }
             },
+            .memcpy => {
+                const bin = datas[@backingInt(inst)].bin_op;
+                const dst_ty = opt.air.typeOf(bin.lhs, ip);
+                const src_ty = opt.air.typeOf(bin.rhs, ip);
+                if (dst_ty.zigTypeTag(zcu) == .pointer and src_ty.zigTypeTag(zcu) == .pointer and
+                    !dst_ty.isVolatilePtr(zcu) and !src_ty.isVolatilePtr(zcu))
+                {
+                    const dst_ps = dst_ty.ptrSize(zcu);
+                    const src_ps = src_ty.ptrSize(zcu);
+                    const dst_is_u8 = switch (dst_ps) {
+                        .slice, .many => dst_ty.childType(zcu).toIntern() == .u8_type,
+                        .one => dst_ty.childType(zcu).zigTypeTag(zcu) == .array and dst_ty.childType(zcu).childType(zcu).toIntern() == .u8_type,
+                        .c => false,
+                    };
+                    const src_is_u8 = switch (src_ps) {
+                        .slice, .many => src_ty.childType(zcu).toIntern() == .u8_type,
+                        .one => src_ty.childType(zcu).zigTypeTag(zcu) == .array and src_ty.childType(zcu).childType(zcu).toIntern() == .u8_type,
+                        .c => false,
+                    };
+                    if (dst_is_u8 and src_is_u8) {
+                        const byte_len_opt: ?u64 = blk: {
+                            if (dst_ps == .one) break :blk dst_ty.childType(zcu).arrayLen(zcu);
+                            if (src_ps == .one) break :blk src_ty.childType(zcu).arrayLen(zcu);
+                            if (dst_ps == .slice) {
+                                if (try fold.tryGetSliceLen(opt, bin.lhs)) |lr| {
+                                    if (fold.getConstU64(zcu, lr)) |n| break :blk n;
+                                }
+                            }
+                            if (src_ps == .slice) {
+                                if (try fold.tryGetSliceLen(opt, bin.rhs)) |lr| {
+                                    if (fold.getConstU64(zcu, lr)) |n| break :blk n;
+                                }
+                            }
+                            break :blk null;
+                        };
+                        if (byte_len_opt) |byte_len| {
+                            if (byte_len == 1 or byte_len == 2 or byte_len == 4 or byte_len == 8) {
+                                const dst_ptr: Air.Inst.Ref = if (dst_ps != .slice)
+                                    bin.lhs
+                                else blk: {
+                                    const di = bin.lhs.toIndexAllowNone() orelse break :blk .none;
+                                    break :blk switch (tags[@backingInt(di)]) {
+                                        .slice => opt.resolve(opt.air.extraData(Air.Bin, datas[@backingInt(di)].ty_pl.payload).data.lhs),
+                                        .array_to_slice => opt.resolve(datas[@backingInt(di)].ty_op.operand),
+                                        else => .none,
+                                    };
+                                };
+                                const src_ptr: Air.Inst.Ref = if (src_ps != .slice)
+                                    bin.rhs
+                                else blk: {
+                                    const si = bin.rhs.toIndexAllowNone() orelse break :blk .none;
+                                    break :blk switch (tags[@backingInt(si)]) {
+                                        .slice => opt.resolve(opt.air.extraData(Air.Bin, datas[@backingInt(si)].ty_pl.payload).data.lhs),
+                                        .array_to_slice => opt.resolve(datas[@backingInt(si)].ty_op.operand),
+                                        else => .none,
+                                    };
+                                };
+                                try opt.pending_small_memcpys.append(opt.gpa, .{
+                                    .inst = inst,
+                                    .dst_slice = bin.lhs,
+                                    .src_slice = bin.rhs,
+                                    .dst_ptr = dst_ptr,
+                                    .src_ptr = src_ptr,
+                                    .byte_len = @intCast(byte_len),
+                                });
+                            }
+                        }
+                    }
+                }
+                try opt.invalidateNonConstZestParams(field_known);
+                mem_loads.clearRetainingCapacity();
+            },
             .call,
             .call_always_tail,
             .call_never_tail,
             .call_never_inline,
-            .memcpy,
             .memmove,
             .memset,
             .memset_safe,
@@ -2566,6 +2884,7 @@ fn eliminateDeadLocalLoads(opt: *DataflowCtx) Allocator.Error!void {
 
 fn isWriteOnlyAlloc(opt: *const DataflowCtx, alloc_idx: Air.Inst.Index) bool {
     const raw = @backingInt(alloc_idx);
+    if (raw >= opt.remaining_loads.len) return false;
     return (opt.promotable.isSet(raw) or opt.field_promotable.isSet(raw)) and
         opt.remaining_loads[raw] == 0;
 }
