@@ -37,6 +37,7 @@ pub const TraceOrigin = struct {
             7 => "+fuseLoadBr",
             8 => "+fuseBlockStore",
             9 => "+fuseWrapErrRet",
+            10 => "+fuseLoadCmp",
             else => "+fuse?",
         };
     }

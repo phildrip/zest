@@ -5521,6 +5521,60 @@ fn tryFusePinnedRegRmw(cg: *CodeGen, body: []const Air.Inst.Index, body_i: *usiz
     const op_inst = body[op_i];
     if (cg.liveness.isUnused(op_inst)) return false;
     const op_tag = air_tags[@backingInt(op_inst)];
+    if (op_tag == .ptr_add or op_tag == .ptr_sub) {
+        if (cg.target.cpu.arch != .x86_64) return false;
+        const ty_pl = air_datas[@backingInt(op_inst)].ty_pl;
+        const ptr_ty = ty_pl.ty;
+        if (ptr_ty.zigTypeTag(zcu) != .pointer or ptr_ty.ptrSize(zcu) == .slice) return false;
+        const elem_size = ptr_ty.childType(zcu).abiSize(zcu);
+        if (elem_size == 0) return false;
+        const extra = cg.air.extraData(Air.Bin, ty_pl.payload).data;
+        if (load_inst_opt) |load_inst| {
+            if (extra.lhs != load_inst.toRef() or !cg.liveness.operandDies(op_inst, 0)) return false;
+        } else {
+            const lhs_idx = extra.lhs.toIndex() orelse return false;
+            if (!cg.pinned_load_alias.contains(lhs_idx) or !cg.liveness.operandDies(op_inst, 0)) return false;
+            alias_load_opt = lhs_idx;
+        }
+        const rhs_ip = extra.rhs.toInterned() orelse return false;
+        const rhs_val = Value.fromInterned(rhs_ip);
+        if (rhs_val.isUndef(zcu)) return false;
+        const n_elems = rhs_val.toUnsignedInt(zcu);
+        const byte_off_u64 = std.math.mul(u64, n_elems, elem_size) catch return false;
+        const byte_off_i32 = std.math.cast(i32, byte_off_u64) orelse return false;
+
+        var store_i = op_i + 1;
+        while (store_i < body.len and (air_tags[@backingInt(body[store_i])] == .dbg_empty_stmt or air_tags[@backingInt(body[store_i])] == .dbg_stmt)) : (store_i += 1) {}
+        if (store_i >= body.len) return false;
+        const store_inst = body[store_i];
+        const store_tag = air_tags[@backingInt(store_inst)];
+        if (store_tag != .store and store_tag != .store_safe) return false;
+        const store_bin = air_datas[@backingInt(store_inst)].bin_op;
+        if (store_bin.rhs != op_inst.toRef() or !cg.liveness.operandDies(store_inst, 1)) return false;
+        const ptr_inst = store_bin.lhs.toIndex() orelse return false;
+        if (expected_ptr_opt) |ep| {
+            if (ptr_inst != ep) return false;
+        }
+        const pinned_reg = cg.reg_allocs.get(ptr_inst) orelse return false;
+        if (alias_load_opt) |alias_load| {
+            const alias_reg = cg.pinned_load_alias.get(alias_load) orelse return false;
+            if (alias_reg != pinned_reg) return false;
+        }
+        if (byte_off_i32 != 0) {
+            try cg.spillEflagsIfOccupied();
+            const ptr_mir_tag: Mir.Inst.FixedTag = if (op_tag == .ptr_add) .{ ._, .add } else .{ ._, .sub };
+            try cg.asmRegisterImmediate(ptr_mir_tag, pinned_reg.to64(), .s(byte_off_i32));
+        }
+        if (alias_load_opt) |alias_load| {
+            try cg.processDeath(alias_load, .{});
+        }
+        const load_kills_ptr = if (load_inst_opt) |li| cg.liveness.operandDies(li, 0) else false;
+        if (load_kills_ptr or cg.liveness.operandDies(store_inst, 0)) {
+            try cg.processDeath(ptr_inst, .{});
+        }
+        body_i.* = store_i;
+        return true;
+    }
     const mir_tag: Mir.Inst.FixedTag = switch (op_tag) {
         .add, .add_optimized, .add_wrap => .{ ._, .add },
         .sub, .sub_optimized, .sub_wrap => .{ ._, .sub },
@@ -5695,6 +5749,203 @@ fn tryFusePinnedRegRmw(cg: *CodeGen, body: []const Air.Inst.Index, body_i: *usiz
     return true;
 }
 
+/// Fuses non-volatile scalar `.load(ptr)` + optional single-use `.bit_cast` + integer `.cmp_*`
+/// into a single x86_64 `cmp mem, imm` or `cmp reg, mem` instruction (macro-fusing with `jcc`).
+fn tryFuseLoadCmp(cg: *CodeGen, body: []const Air.Inst.Index, body_i: *usize) InnerError!bool {
+    if (cg.target.cpu.arch != .x86_64) return false;
+    const zcu = cg.pt.zcu;
+    const ip = &zcu.intern_pool;
+    const air_tags = cg.air.instructions.items(.tag);
+    const air_datas = cg.air.instructions.items(.data);
+
+    const load_inst = body[body_i.*];
+    if (air_tags[@backingInt(load_inst)] != .load or cg.liveness.isUnused(load_inst)) return false;
+    const load_ty_op = air_datas[@backingInt(load_inst)].ty_op;
+    const ptr_ref = load_ty_op.operand;
+    const ptr_idx = ptr_ref.toIndex() orelse return false;
+    if (cg.reg_allocs.contains(ptr_idx)) return false;
+    if (air_tags[@backingInt(ptr_idx)] == .alloc) return false;
+
+    const ptr_ty = cg.typeOf(ptr_ref);
+    if (ptr_ty.zigTypeTag(zcu) != .pointer or ptr_ty.ptrSize(zcu) == .slice) return false;
+    if (ptr_ty.isVolatilePtr(zcu)) return false;
+    if (ptr_ty.ptrInfo(zcu).packed_offset.host_size != 0 or ptr_ty.ptrInfo(zcu).flags.vector_index != .none) return false;
+
+    const load_ty = load_ty_op.ty;
+    if (!load_ty.hasRuntimeBits(zcu)) return false;
+    const abi_size = load_ty.abiSize(zcu);
+    const mem_size: Memory.Size = switch (abi_size) {
+        1 => .byte,
+        2 => .word,
+        4 => .dword,
+        8 => .qword,
+        else => return false,
+    };
+
+    const nextActive = struct {
+        fn find(c: *const CodeGen, b: []const Air.Inst.Index, start: usize, tags: []const Air.Inst.Tag, intern_pool: *const InternPool) ?usize {
+            var k = start;
+            while (k < b.len) : (k += 1) {
+                const ix = b[k];
+                if (tags[@backingInt(ix)] == .dbg_empty_stmt or tags[@backingInt(ix)] == .dbg_stmt) continue;
+                if (c.liveness.isUnused(ix) and !c.air.mustLower(ix, intern_pool)) continue;
+                return k;
+            }
+            return null;
+        }
+    }.find;
+
+    var cur_inst = load_inst;
+    var cur_k = body_i.*;
+    const k1 = nextActive(cg, body, cur_k + 1, air_tags, ip) orelse return false;
+    if (air_tags[@backingInt(body[k1])] == .bit_cast) {
+        const bc_inst = body[k1];
+        const bc_op = air_datas[@backingInt(bc_inst)].ty_op;
+        if (bc_op.operand == cur_inst.toRef() and
+            cg.liveness.operandDies(bc_inst, 0) and
+            bc_op.ty.isInt(zcu) and
+            bc_op.ty.abiSize(zcu) == abi_size and
+            bc_op.ty.bitSize(zcu) == abi_size * 8)
+        {
+            cur_inst = bc_inst;
+            cur_k = k1;
+        }
+    }
+
+    const cmp_k = nextActive(cg, body, cur_k + 1, air_tags, ip) orelse return false;
+    const cmp_inst = body[cmp_k];
+    if (cg.liveness.isUnused(cmp_inst)) return false;
+    const cmp_tag = air_tags[@backingInt(cmp_inst)];
+    const cmp_op: std.math.CompareOperator = switch (cmp_tag) {
+        .cmp_eq, .cmp_eq_optimized => .eq,
+        .cmp_neq, .cmp_neq_optimized => .neq,
+        .cmp_lt, .cmp_lt_optimized => .lt,
+        .cmp_lte, .cmp_lte_optimized => .lte,
+        .cmp_gt, .cmp_gt_optimized => .gt,
+        .cmp_gte, .cmp_gte_optimized => .gte,
+        else => return false,
+    };
+
+    const cmp_ty = cg.typeOfIndex(cur_inst);
+    if (!cmp_ty.isInt(zcu)) return false;
+    const int_info = cmp_ty.intInfo(zcu);
+    if (int_info.bits != abi_size * 8) return false;
+
+    const cmp_bin = air_datas[@backingInt(cmp_inst)].bin_op;
+    const swapped: bool, const other_ref: Air.Inst.Ref, const other_op_idx: u2 = if (cmp_bin.lhs == cur_inst.toRef() and cmp_bin.rhs != cur_inst.toRef() and cg.liveness.operandDies(cmp_inst, 0))
+        .{ false, cmp_bin.rhs, 1 }
+    else if (cmp_bin.rhs == cur_inst.toRef() and cmp_bin.lhs != cur_inst.toRef() and cg.liveness.operandDies(cmp_inst, 1))
+        .{ true, cmp_bin.lhs, 0 }
+    else
+        return false;
+
+    if (other_ref == ptr_ref) return false;
+
+    const rev_op: std.math.CompareOperator = switch (cmp_op) {
+        .lt => .gt,
+        .lte => .gte,
+        .gt => .lt,
+        .gte => .lte,
+        .eq => .eq,
+        .neq => .neq,
+    };
+
+    // Case 1: `cmp mem, imm`
+    if (other_ref.toInterned()) |other_ip| {
+        const val = Value.fromInterned(other_ip);
+        if (val.isUndef(zcu)) return false;
+        const imm_opt: ?Immediate = if (int_info.signedness == .signed) blk: {
+            const sv = val.toSignedInt(zcu);
+            break :blk switch (abi_size) {
+                1 => .s(@as(i8, @intCast(sv))),
+                2 => .s(@as(i16, @intCast(sv))),
+                4 => .s(@as(i32, @intCast(sv))),
+                8 => if (std.math.cast(i32, sv)) |s32| .s(s32) else null,
+                else => null,
+            };
+        } else blk: {
+            const uv = val.toUnsignedInt(zcu);
+            break :blk switch (abi_size) {
+                1 => .u(@as(u8, @intCast(uv))),
+                2 => .u(@as(u16, @intCast(uv))),
+                4 => .u(@as(u32, @intCast(uv))),
+                8 => if (std.math.cast(i32, @as(i64, @bitCast(uv)))) |s32| .s(s32) else null,
+                else => null,
+            };
+        };
+        if (imm_opt) |imm| {
+            const ptr_dies = cg.liveness.operandDies(load_inst, 0);
+            var ptr_temp = try cg.tempFromOperand(ptr_ref, ptr_dies);
+            while (try ptr_temp.toRegClass(false, .general_purpose, cg)) {}
+            {
+                const ptr_reg = ptr_temp.tracking(cg).short.register.to64();
+                const ptr_lock = cg.register_manager.lockReg(ptr_reg);
+                defer if (ptr_lock) |l| cg.register_manager.unlockReg(l);
+
+                try cg.spillEflagsIfOccupied();
+                try cg.asmMemoryImmediate(.{ ._, .cmp }, .{
+                    .base = .{ .reg = ptr_reg },
+                    .mod = .{ .rm = .{ .size = mem_size } },
+                }, imm);
+            }
+            if (ptr_temp.tracking(cg).short != .dead) try ptr_temp.die(cg);
+            if (ptr_dies) try cg.processDeath(ptr_idx, .{});
+
+            const eff_op = if (swapped) rev_op else cmp_op;
+            const cc = Condition.fromCompareOperator(int_info.signedness, eff_op);
+            var res = try cg.tempInit(.bool, .{ .eflags = cc });
+            try res.finish(cmp_inst, &.{}, &.{}, cg);
+            body_i.* = cmp_k;
+            return true;
+        }
+        return false;
+    }
+
+    // Case 2: `cmp reg, mem`
+    const ptr_dies = cg.liveness.operandDies(load_inst, 0);
+    const other_dies = cg.liveness.operandDies(cmp_inst, other_op_idx);
+    var ops: [2]Temp = .{
+        try cg.tempFromOperand(ptr_ref, ptr_dies),
+        try cg.tempFromOperand(other_ref, other_dies),
+    };
+    while (true) for (&ops) |*op| {
+        if (try op.toRegClass(false, .general_purpose, cg)) break;
+    } else break;
+
+    {
+        const ptr_reg = ops[0].tracking(cg).short.register.to64();
+        const other_reg = ops[1].tracking(cg).short.register;
+        const l0 = cg.register_manager.lockReg(ptr_reg);
+        defer if (l0) |l| cg.register_manager.unlockReg(l);
+        const l1 = if (other_reg.to64() != ptr_reg) cg.register_manager.lockReg(other_reg) else null;
+        defer if (l1) |l| cg.register_manager.unlockReg(l);
+
+        try cg.spillEflagsIfOccupied();
+        try cg.asmRegisterMemory(
+            .{ ._, .cmp },
+            registerAlias(other_reg, @intCast(abi_size)),
+            .{
+                .base = .{ .reg = ptr_reg },
+                .mod = .{ .rm = .{ .size = mem_size } },
+            },
+        );
+    }
+    for (ops) |op| {
+        if (op.tracking(cg).short != .dead) try op.die(cg);
+    }
+    if (ptr_dies) try cg.processDeath(ptr_idx, .{});
+    if (other_dies) {
+        if (other_ref.toIndexAllowNone()) |oi| try cg.processDeath(oi, .{});
+    }
+
+    const eff_op = if (swapped) cmp_op else rev_op;
+    const cc = Condition.fromCompareOperator(int_info.signedness, eff_op);
+    var res = try cg.tempInit(.bool, .{ .eflags = cc });
+    try res.finish(cmp_inst, &.{}, &.{}, cg);
+    body_i.* = cmp_k;
+    return true;
+}
+
 fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
     @setEvalBranchQuota(31_000);
     const pt = cg.pt;
@@ -5743,6 +5994,9 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
             break :blk true;
         } else if (try cg.tryFuseLoadStore(body, &body_i)) blk: {
             trace_fuse_kind = 6;
+            break :blk true;
+        } else if (try cg.tryFuseLoadCmp(body, &body_i)) blk: {
+            trace_fuse_kind = 10;
             break :blk true;
         } else if (try cg.tryFuseLoadBr(body, &body_i)) blk: {
             trace_fuse_kind = 7;

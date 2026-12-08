@@ -6179,3 +6179,88 @@ test "spike #7B: direct per-field store(dst, aggregate_init) lowering" {
     try testing.expectEqual(@as(u32, 3), arr[3].lo);
     try testing.expectEqual(@as(u32, 5), arr[3].hi);
 }
+
+// ============================================================================
+// 55. Spike #7C: Load-Cmp Fusion, Pinned ptr_add / (x+1)&mask RMW, int_cast CSE
+// ============================================================================
+
+noinline fn countHighBitBytes(bytes: []const u8) usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < bytes.len) : (i += 1) {
+        const p: *const u8 = &bytes[i];
+        if (p.* >= 0x80) count += 1;
+    }
+    return count;
+}
+
+noinline fn cmpLoadSignedAndUnsigned(
+    pu8: *const u8,
+    pi8: *const i8,
+    pu64: *const u64,
+    pi64: *const i64,
+    key: u64,
+) u32 {
+    var mask: u32 = 0;
+    if (pu8.* >= 0x80) mask |= 1 << 0;
+    if (0x80 <= pu8.*) mask |= 1 << 1;
+    if (pi8.* < 0) mask |= 1 << 2;
+    if (0 > pi8.*) mask |= 1 << 3;
+    if (pu64.* == 0x8000_0000) mask |= 1 << 4; // Must NOT sign-extend to 0xffffffff80000000!
+    if (pi64.* < -5) mask |= 1 << 5;
+    if (key == pu64.*) mask |= 1 << 6;
+    if (pu64.* < key) mask |= 1 << 7;
+    if (key < pu64.*) mask |= 1 << 8;
+    return mask;
+}
+
+noinline fn linearProbeWrap(slots: []const u64, start: usize, target: u64) usize {
+    const mask = slots.len - 1;
+    var idx = start & mask;
+    var steps: usize = 0;
+    while (steps < slots.len) : (steps += 1) {
+        if (slots[idx] == target) return idx;
+        idx = (idx + 1) & mask;
+    }
+    return slots.len;
+}
+
+noinline fn selfMaskGuard(start: u64, n: usize) u64 {
+    // Negative test for chained `& mask` guard: `x = (x + 1) & x` reads `x` AFTER `x + 1`!
+    var x = start;
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        x = (x +% 1) & x;
+    }
+    return x;
+}
+
+test "spike #7C: load-cmp fusion (mem-imm & reg-mem), pinned (x+1)&mask RMW, and self-mask guard" {
+    const bytes = [_]u8{ 0x00, 0x7f, 0x80, 0x81, 0xff, 0x01 };
+    try testing.expectEqual(@as(usize, 3), countHighBitBytes(&bytes));
+
+    const u8_hi: u8 = 0x80;
+    const i8_neg: i8 = -1;
+    const u64_big: u64 = 0x8000_0000;
+    const i64_neg: i64 = -10;
+    try testing.expectEqual(
+        @as(u32, (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6)),
+        cmpLoadSignedAndUnsigned(&u8_hi, &i8_neg, &u64_big, &i64_neg, 0x8000_0000),
+    );
+    const u8_lo: u8 = 0x7f;
+    const i8_pos: i8 = 5;
+    const u64_neg_sext: u64 = 0xffff_ffff_8000_0000;
+    const i64_pos: i64 = 3;
+    try testing.expectEqual(
+        @as(u32, (1 << 8)),
+        cmpLoadSignedAndUnsigned(&u8_lo, &i8_pos, &u64_neg_sext, &i64_pos, 100),
+    );
+
+    const slots = [_]u64{ 10, 20, 30, 40, 50, 60, 70, 80 };
+    try testing.expectEqual(@as(usize, 1), linearProbeWrap(&slots, 6, 20));
+    try testing.expectEqual(@as(usize, 8), linearProbeWrap(&slots, 3, 999));
+
+    // selfMaskGuard(7, 2): 7 -> (8 & 7)=0 -> (1 & 0)=0; selfMaskGuard(6, 1): (7 & 6)=6!
+    try testing.expectEqual(@as(u64, 0), selfMaskGuard(7, 2));
+    try testing.expectEqual(@as(u64, 6), selfMaskGuard(6, 1));
+}

@@ -541,6 +541,7 @@ const AggFieldKey = union(enum) {
     slice_len: Air.Inst.Index,
     ptr_elem_ptr: struct { base: Air.Inst.Ref, idx: Air.Inst.Ref, ty: InternPool.Index },
     bit_cast: struct { operand: Air.Inst.Index, ty: InternPool.Index },
+    int_cast: struct { operand: Air.Inst.Index, ty: InternPool.Index },
 };
 const AggFieldKnownMap = std.AutoHashMapUnmanaged(AggFieldKey, Air.Inst.Ref);
 const PendingAggFieldVal = struct {
@@ -4180,7 +4181,7 @@ fn forwardBody(
                     try agg_field_known.put(opt.gpa, agg_key, inst.toRef());
                 }
             },
-            .bit_cast => {
+            .bit_cast, .int_cast => {
                 if (try fold.tryFoldAlgebraic(opt, inst)) |folded| {
                     opt.repl[@backingInt(inst)] = folded;
                     opt.markDead(inst);
@@ -4188,10 +4189,10 @@ fn forwardBody(
                 }
                 const ty_op = datas[@backingInt(inst)].ty_op;
                 if (ty_op.operand.toIndexAllowNone()) |op_idx| {
-                    const key: AggFieldKey = .{ .bit_cast = .{
-                        .operand = op_idx,
-                        .ty = ty_op.ty.toIntern(),
-                    } };
+                    const key: AggFieldKey = if (tag == .bit_cast)
+                        .{ .bit_cast = .{ .operand = op_idx, .ty = ty_op.ty.toIntern() } }
+                    else
+                        .{ .int_cast = .{ .operand = op_idx, .ty = ty_op.ty.toIntern() } };
                     if (agg_field_known.get(key)) |prev_ref| {
                         opt.repl[@backingInt(inst)] = prev_ref;
                         opt.markDead(inst);
