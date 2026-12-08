@@ -261,6 +261,50 @@ pub const SymKind = enum(u8) {
     lazy_sym,
 };
 
+pub const VecElem = enum(u8) {
+    i8,
+    i16,
+    i32,
+    i64,
+    f32,
+    f64,
+
+    pub fn scalarType(self: VecElem) ScalarType {
+        return switch (self) {
+            .i8 => .i8,
+            .i16 => .i16,
+            .i32 => .i32,
+            .i64 => .i64,
+            .f32 => .f32,
+            .f64 => .f64,
+        };
+    }
+
+    pub fn byteSize(self: VecElem) u32 {
+        return switch (self) {
+            .i8 => 1,
+            .i16 => 2,
+            .i32, .f32 => 4,
+            .i64, .f64 => 8,
+        };
+    }
+};
+
+pub const VecBinOp = enum(u8) {
+    add,
+    sub,
+    bit_and,
+    bit_or,
+    bit_xor,
+};
+
+pub const VecRedOp = enum(u8) {
+    add,
+    bit_and,
+    bit_or,
+    bit_xor,
+};
+
 pub const Opcode = enum(u8) {
     // Pseudo / SSA block parameter (only valid in `Block.params`)
     block_param,
@@ -271,6 +315,8 @@ pub const Opcode = enum(u8) {
     undef,
     stack_addr,
     sym_addr,
+    arg_addr,
+    call_arg_addr,
 
     // Memory
     load,
@@ -318,6 +364,11 @@ pub const Opcode = enum(u8) {
     fmin,
     fmax,
 
+    // SIMD vectors (v128 / v256)
+    vzero,
+    vbin,
+    vreduce,
+
     // Comparisons & select
     icmp,
     fcmp,
@@ -339,6 +390,7 @@ pub const Opcode = enum(u8) {
     // Calls
     call,
     call_indirect,
+    call_ret2,
 
     // Terminators (must be last instruction of a block)
     jmp,
@@ -368,6 +420,7 @@ pub const Opcode = enum(u8) {
             .rem_s,
             .call,
             .call_indirect,
+            .call_ret2,
             .jmp,
             .br_if,
             .br_table,
@@ -415,6 +468,8 @@ pub const InstData = union {
     bin: struct { a: InstId, b: InstId },
     icmp: struct { cond: ICmpCond, a: InstId, b: InstId },
     fcmp: struct { cond: FCmpCond, a: InstId, b: InstId },
+    vbin: struct { op: VecBinOp, elem: VecElem, a: InstId, b: InstId },
+    vred: struct { op: VecRedOp, elem: VecElem, a: InstId },
     select: struct { cond: InstId, t: InstId, f: InstId },
     load: struct { ptr: InstId, off: i32, flags: MemFlags },
     store: struct { ptr: InstId, val: InstId, off: i32, flags: MemFlags },
@@ -452,11 +507,19 @@ pub const Block = struct {
     }
 };
 
+pub const UavEntry = struct {
+    val: u32,
+    orig_ty: u32,
+};
+
 pub const Func = struct {
     name: []const u8,
     target: TargetConfig,
     ret_types: std.ArrayListUnmanaged(ScalarType) = .empty,
     slots: std.ArrayListUnmanaged(StackSlot) = .empty,
+    uavs: std.ArrayListUnmanaged(UavEntry) = .empty,
+    call_stack_bytes: u32 = 0,
+    call_stack_align: u16 = 16,
     blocks: std.ArrayListUnmanaged(Block) = .empty,
     insts: std.ArrayListUnmanaged(Inst) = .empty,
     /// Flat u32 pool holding jump/call/ret `InstId` slices, `BrIfPayload`, and `br_table` tables.
@@ -473,6 +536,7 @@ pub const Func = struct {
     pub fn deinit(self: *Func, gpa: Allocator) void {
         self.ret_types.deinit(gpa);
         self.slots.deinit(gpa);
+        self.uavs.deinit(gpa);
         for (self.blocks.items) |*blk| blk.deinit(gpa);
         self.blocks.deinit(gpa);
         self.insts.deinit(gpa);
@@ -505,6 +569,12 @@ pub const Func = struct {
         assert(std.math.isPowerOfTwo(slot.alignment));
         const id = SlotId.fromIndex(@intCast(self.slots.items.len));
         try self.slots.append(gpa, slot);
+        return id;
+    }
+
+    pub fn addUav(self: *Func, gpa: Allocator, val: u32, orig_ty: u32) Allocator.Error!u32 {
+        const id: u32 = @intCast(self.uavs.items.len);
+        try self.uavs.append(gpa, .{ .val = val, .orig_ty = orig_ty });
         return id;
     }
 
@@ -729,7 +799,7 @@ pub const Func = struct {
         comptime cb: fn (@TypeOf(ctx), InstId) E!void,
     ) E!void {
         switch (inst.op) {
-            .block_param, .iconst, .fconst, .undef, .stack_addr, .sym_addr, .trap, .unreach => {},
+            .block_param, .iconst, .fconst, .vzero, .undef, .stack_addr, .sym_addr, .arg_addr, .call_arg_addr, .trap, .unreach => {},
             .neg,
             .bit_not,
             .clz,
@@ -750,6 +820,7 @@ pub const Func = struct {
             .float_cast,
             .ptr_to_int,
             .int_to_ptr,
+            .call_ret2,
             => try cb(ctx, inst.data.un.a),
             .add,
             .sub,
@@ -787,6 +858,11 @@ pub const Func = struct {
                 try cb(ctx, inst.data.fcmp.a);
                 try cb(ctx, inst.data.fcmp.b);
             },
+            .vbin => {
+                try cb(ctx, inst.data.vbin.a);
+                try cb(ctx, inst.data.vbin.b);
+            },
+            .vreduce => try cb(ctx, inst.data.vred.a),
             .select => {
                 try cb(ctx, inst.data.select.cond);
                 try cb(ctx, inst.data.select.t);

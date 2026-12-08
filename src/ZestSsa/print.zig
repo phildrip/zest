@@ -158,7 +158,17 @@ pub fn writeInst(w: *std.Io.Writer, func: *const Func, iid: InstId) std.Io.Write
         .block_param => try w.print(" #{d}", .{inst.data.param_index}),
         .iconst => try w.print(" {d}", .{inst.data.imm64}),
         .fconst => try w.print(" 0x{x}", .{inst.data.imm64}),
-        .undef, .trap, .unreach => {},
+        .vzero, .undef, .trap, .unreach => {},
+        .vbin => {
+            try w.print(" {s}.{s} ", .{ @tagName(inst.data.vbin.op), @tagName(inst.data.vbin.elem) });
+            try writeInstId(w, inst.data.vbin.a);
+            try w.writeAll(", ");
+            try writeInstId(w, inst.data.vbin.b);
+        },
+        .vreduce => {
+            try w.print(" {s}.{s} ", .{ @tagName(inst.data.vred.op), @tagName(inst.data.vred.elem) });
+            try writeInstId(w, inst.data.vred.a);
+        },
         .stack_addr => {
             try w.writeAll(" ");
             try writeSlotId(w, inst.data.slot_off.slot);
@@ -167,6 +177,8 @@ pub fn writeInst(w: *std.Io.Writer, func: *const Func, iid: InstId) std.Io.Write
             }
         },
         .sym_addr => try w.print(" {s}#{d}", .{ @tagName(inst.data.sym.kind), inst.data.sym.id }),
+        .arg_addr => try w.print(" +{d}", .{inst.data.param_index}),
+        .call_arg_addr => try w.print(" +{d}", .{inst.data.param_index}),
         .load => {
             try w.writeAll(" [");
             try writeInstId(w, inst.data.load.ptr);
@@ -216,6 +228,7 @@ pub fn writeInst(w: *std.Io.Writer, func: *const Func, iid: InstId) std.Io.Write
         .float_cast,
         .ptr_to_int,
         .int_to_ptr,
+        .call_ret2,
         => {
             try w.writeAll(" ");
             try writeInstId(w, inst.data.un.a);

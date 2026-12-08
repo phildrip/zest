@@ -54,8 +54,13 @@ fn isPureForGvn(op: Opcode) bool {
     return switch (op) {
         .iconst,
         .fconst,
+        .vzero,
+        .vbin,
+        .vreduce,
         .stack_addr,
         .sym_addr,
+        .arg_addr,
+        .call_arg_addr,
         .add,
         .sub,
         .mul,
@@ -125,6 +130,29 @@ fn makeGvnKey(inst: *const Inst) ?GvnKey {
     if (!isPureForGvn(inst.op)) return null;
     return switch (inst.op) {
         .iconst, .fconst => .{ .op = inst.op, .ty = inst.ty, .a = inst.data.imm64 },
+        .vzero => .{ .op = .vzero, .ty = inst.ty },
+        .vbin => blk: {
+            var a = inst.data.vbin.a.index();
+            var b = inst.data.vbin.b.index();
+            const is_comm = switch (inst.data.vbin.op) {
+                .add, .bit_and, .bit_or, .bit_xor => true,
+                .sub => false,
+            };
+            if (is_comm and a > b) std.mem.swap(u32, &a, &b);
+            break :blk .{
+                .op = .vbin,
+                .ty = inst.ty,
+                .extra = (@as(u16, @backingInt(inst.data.vbin.op)) << 8) | @backingInt(inst.data.vbin.elem),
+                .a = a,
+                .b = b,
+            };
+        },
+        .vreduce => .{
+            .op = .vreduce,
+            .ty = inst.ty,
+            .extra = (@as(u16, @backingInt(inst.data.vred.op)) << 8) | @backingInt(inst.data.vred.elem),
+            .a = inst.data.vred.a.index(),
+        },
         .stack_addr => .{
             .op = .stack_addr,
             .ty = inst.ty,
@@ -136,6 +164,11 @@ fn makeGvnKey(inst: *const Inst) ?GvnKey {
             .ty = inst.ty,
             .extra = @backingInt(inst.data.sym.kind),
             .a = inst.data.sym.id,
+        },
+        .arg_addr, .call_arg_addr => .{
+            .op = inst.op,
+            .ty = inst.ty,
+            .a = inst.data.param_index,
         },
         .neg,
         .bit_not,

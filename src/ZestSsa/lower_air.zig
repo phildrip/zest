@@ -1,16 +1,23 @@
 //! Target-independent lowering from Zig AIR (post-legalize) to ZestSSA IR.
 //!
-//! M2 scope:
-//! - Scalar integer (1/8/16/32/64/128-bit), float (f32/f64), pointer, and optional-pointer values
-//! - Slices lowered directly to scalar `(ptr, len)` SSA pairs (zero 16B slice STLF copies)
-//! - Structured AIR control flow (`block`, `loop`, `br`, `repeat`, `cond_br`, `switch_br`,
-//!   `dbg_inline_block`, `ret`, `ret_safe`, `ret_load`, `trap`, `unreach`) -> flat CFG + block params
-//! - Local `.alloc` -> typed `StackSlot`, `.load`/`.store`/`.store_safe`, `struct_field_ptr*`,
-//!   `ptr_add`/`ptr_sub`/`ptr_elem_ptr`/`ptr_elem_val`/`slice_*`/`ptr_slice_*`/`array_to_slice`
-//! - Direct calls with scalar/slice arguments and void/scalar returns
+//! M7 full coverage:
+//! - Scalars (bool/u1, unsigned u2..u64, signed i8/i16/i32/i64, f32/f64, enums, error sets,
+//!   pointers, ptr-like optionals, optional error sets, packed structs/unions <= 64b)
+//! - Slices (`[]T` and `?[]T`) lowered directly to scalar `(ptr, len)` SSA pairs
+//! - 128-bit integers (`u128`/`i128`) lowered to `(lo: i64, hi: i64)` SSA pairs (with 1-inst `mul_hi_u`)
+//! - Aggregates (structs, tuples, non-packed tagged/bare/extern unions, arrays, non-ptr optionals,
+//!   non-void error unions) lowered to memory slots (`.mem`), automatically scalarized by M5 SROA+mem2reg
+//! - Full `.auto` (`zigcc`) ABI: `sret`, register-pair slices, `<= 8B` GP reg aggregates,
+//!   incoming/outgoing stack args (`arg_addr`/`call_arg_addr`), `call_indirect`, `call_ret2`,
+//!   `ret_ptr`, `ret_load`, and `any_error_tracing` (`r9` preservation)
+//! - Structured control flow (`block`, `loop`, `br`, `repeat`, `cond_br`, `switch_br` incl. signed ranges,
+//!   `loop_switch_br`/`switch_dispatch`, `try`/`try_cold`/`try_ptr`/`try_ptr_cold`, `dbg_inline_block`,
+//!   `ret`, `ret_safe`, `ret_load`, `trap`, `unreach`)
+//! - UAV & recursive constant pointers, `aggregate_init`, `union_init`, `set_union_tag`, `get_union_tag`,
+//!   `agg_field_val`, `memcpy`, `memset`/`memset_safe`, `select`, overflow/saturating arithmetic
 //!
-//! Any unsupported AIR tag or type returns `error.Unsupported` cleanly so the caller can
-//! fall back per-function to the existing backend with zero side effects.
+//! Any remaining unsupported AIR tag or type returns `error.Unsupported` cleanly so the caller
+//! falls back per-function to the existing backend with zero side effects.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -21,6 +28,7 @@ const InternPool = @import("../InternPool.zig");
 const Type = @import("../Type.zig");
 const Value = @import("../Value.zig");
 const Zcu = @import("../Zcu.zig");
+const codegen = @import("../codegen.zig");
 
 const ir = @import("ir.zig");
 const Func = ir.Func;
@@ -37,17 +45,25 @@ pub const LowerError = error{
     Unsupported,
 } || Allocator.Error;
 
+pub const LowerOptions = struct {
+    any_error_tracing: bool = false,
+    why_out: ?*?[]const u8 = null,
+};
+
 const LoweredVal = union(enum) {
     none,
     void,
     scalar: InstId,
     slice: struct { ptr: InstId, len: InstId },
+    pair128: struct { lo: InstId, hi: InstId },
+    mem: struct { ptr: InstId, ty: Type },
 };
 
 const BlockTarget = struct {
     cont_bb: BlockId,
     result_kind: ResultKind,
     result_val: LoweredVal,
+    result_ty: Type,
     has_incoming: bool = false,
 };
 
@@ -55,22 +71,49 @@ const ResultKind = enum {
     void,
     scalar,
     slice,
+    pair128,
+    mem,
+};
+
+const RetAbi = enum {
+    none,
+    scalar,
+    slice,
+    /// Non-scalar aggregate with `abiSize <= 8` passed in 1 GP reg (`rax`).
+    gp_agg,
+    /// Non-slice GP-class type with `abiSize > 8` returned via hidden `sret_ptr` in `param_gpr[0]`.
+    sret,
 };
 
 const LowerCtx = struct {
     gpa: Allocator,
+    pt: Zcu.PerThread,
     zcu: *Zcu,
     ip: *const InternPool,
     air: *const Air,
     func: *Func,
     target: TargetConfig,
+    any_error_tracing: bool,
+    why_out: ?*?[]const u8,
 
     /// Lowered value for each `Air.Inst.Index`.
     vals: []LoweredVal,
-    /// Active AIR `.block`/`.dbg_inline_block` -> continuation `BlockId` + block-param result.
+    /// Active AIR `.block`/`.dbg_inline_block` -> continuation `BlockId` + result.
     blocks: std.AutoHashMapUnmanaged(Air.Inst.Index, BlockTarget) = .empty,
     /// Active AIR `.loop` -> loop header `BlockId`.
     loops: std.AutoHashMapUnmanaged(Air.Inst.Index, BlockId) = .empty,
+    /// Active AIR `.loop_switch_br` -> header `BlockId` (with 1 discriminant block param).
+    loop_switches: std.AutoHashMapUnmanaged(Air.Inst.Index, BlockId) = .empty,
+
+    /// Return ABI metadata for the current function.
+    fn_ret_ty: Type,
+    fn_ret_abi: RetAbi,
+    sret_ptr: InstId = .none,
+
+    /// Running `.auto` ABI counters for incoming `.arg` instructions.
+    arg_gp_left: usize,
+    arg_fp_left: usize,
+    arg_stack_off: u32 = 0,
 
     cur_bb: BlockId,
     terminated: bool = false,
@@ -79,10 +122,49 @@ const LowerCtx = struct {
         self.gpa.free(self.vals);
         self.blocks.deinit(self.gpa);
         self.loops.deinit(self.gpa);
+        self.loop_switches.deinit(self.gpa);
+    }
+
+    fn fail(self: *const LowerCtx, reason: []const u8) LowerError {
+        if (self.why_out) |out| {
+            if (out.* == null) out.* = reason;
+        }
+        return error.Unsupported;
     }
 
     fn ptrIntTy(self: *const LowerCtx) ScalarType {
         return self.target.ptrIntType();
+    }
+
+    fn errIntTy(self: *const LowerCtx) ?ScalarType {
+        const bits = Type.anyerror.intInfo(self.zcu).bits;
+        return switch (bits) {
+            8 => .i8,
+            16 => .i16,
+            32 => .i32,
+            64 => .i64,
+            else => null,
+        };
+    }
+
+    fn intTyForBytes(n: u64) ?ScalarType {
+        return switch (n) {
+            1 => .i8,
+            2 => .i16,
+            3, 4 => .i32,
+            5, 6, 7, 8 => .i64,
+            else => null,
+        };
+    }
+
+    fn exactIntTyForBytes(n: u64) ?ScalarType {
+        return switch (n) {
+            1 => .i8,
+            2 => .i16,
+            4 => .i32,
+            8 => .i64,
+            else => null,
+        };
     }
 
     fn isSupportedScalarPtr(self: *const LowerCtx, ty: Type) bool {
@@ -95,6 +177,53 @@ const LowerCtx = struct {
             info.flags.address_space == .generic;
     }
 
+    fn isSupportedPackedPtr(self: *const LowerCtx, ty: Type) bool {
+        const zcu = self.zcu;
+        if (ty.zigTypeTag(zcu) != .pointer) return false;
+        const info = ty.ptrInfo(zcu);
+        if (info.flags.size == .slice or info.flags.vector_index != .none or info.flags.address_space != .generic) {
+            return false;
+        }
+        return switch (info.packed_offset.host_size) {
+            1, 2, 4, 8 => true,
+            else => false,
+        };
+    }
+
+    fn isZeroBitOffsetPackedPtr(self: *const LowerCtx, ty: Type) bool {
+        if (!self.isSupportedPackedPtr(ty)) return false;
+        return ty.ptrInfo(self.zcu).packed_offset.bit_offset == 0;
+    }
+
+    fn isScalarPtrLike(self: *const LowerCtx, ty: Type) bool {
+        return self.isSupportedScalarPtr(ty) or self.isSupportedPtrLikeOptional(ty) or self.isZeroBitOffsetPackedPtr(ty);
+    }
+
+    fn mapVectorType(self: *const LowerCtx, ty: Type) ?struct { sty: ScalarType, elem: ir.VecElem } {
+        const zcu = self.zcu;
+        if (ty.zigTypeTag(zcu) != .vector) return null;
+        const len = ty.vectorLen(zcu);
+        if (len == 0) return null;
+        const elem_ty = ty.childType(zcu);
+        const elem: ir.VecElem = switch (elem_ty.zigTypeTag(zcu)) {
+            .int => switch (elem_ty.intInfo(zcu).bits) {
+                8 => .i8,
+                16 => .i16,
+                32 => .i32,
+                64 => .i64,
+                else => return null,
+            },
+            else => return null,
+        };
+        const total_bytes = len * elem.byteSize();
+        const sty: ScalarType = switch (total_bytes) {
+            16 => .v128,
+            32 => .v256,
+            else => return null,
+        };
+        return .{ .sty = sty, .elem = elem };
+    }
+
     fn isSliceType(self: *const LowerCtx, ty: Type) bool {
         const zcu = self.zcu;
         if (ty.zigTypeTag(zcu) != .pointer) return false;
@@ -105,12 +234,64 @@ const LowerCtx = struct {
             info.flags.address_space == .generic;
     }
 
+    fn isSliceLikeOptional(self: *const LowerCtx, ty: Type) bool {
+        const zcu = self.zcu;
+        if (ty.zigTypeTag(zcu) != .optional) return false;
+        if (!ty.optionalReprIsPayload(zcu)) return false;
+        return self.isSliceType(ty.optionalChild(zcu));
+    }
+
+    fn isSliceRep(self: *const LowerCtx, ty: Type) bool {
+        return self.isSliceType(ty) or self.isSliceLikeOptional(ty);
+    }
+
     fn isSupportedPtrLikeOptional(self: *const LowerCtx, ty: Type) bool {
         const zcu = self.zcu;
         if (!ty.isPtrLikeOptional(zcu)) return false;
+        if (ty.zigTypeTag(zcu) == .pointer) return self.isSupportedScalarPtr(ty);
         return self.isSupportedScalarPtr(ty.optionalChild(zcu));
     }
 
+    fn isErrSetOptional(self: *const LowerCtx, ty: Type) bool {
+        const zcu = self.zcu;
+        if (ty.zigTypeTag(zcu) != .optional) return false;
+        if (!ty.optionalReprIsPayload(zcu)) return false;
+        return ty.optionalChild(zcu).zigTypeTag(zcu) == .error_set;
+    }
+
+    fn is128Int(self: *const LowerCtx, ty: Type) bool {
+        const zcu = self.zcu;
+        return switch (ty.zigTypeTag(zcu)) {
+            .int => ty.intInfo(zcu).bits == 128,
+            .@"enum" => Type.fromInterned(zcu.intern_pool.loadEnumType(ty.toIntern()).int_tag_type).intInfo(zcu).bits == 128,
+            else => false,
+        };
+    }
+
+    /// Returns the bit width of an integer/enum/packed-struct type if it is an odd-width unsigned
+    /// integer (`2..63` bits not equal to 8/16/32/64) that requires masking on wrapping ops.
+    fn oddUnsignedBits(self: *const LowerCtx, ty: Type) ?u16 {
+        const zcu = self.zcu;
+        const int_ty: Type = switch (ty.zigTypeTag(zcu)) {
+            .int => ty,
+            .@"enum" => Type.fromInterned(zcu.intern_pool.loadEnumType(ty.toIntern()).int_tag_type),
+            .@"struct", .@"union" => if (ty.containerLayout(zcu) == .@"packed")
+                ty.backingIntType(zcu)
+            else
+                return null,
+            else => return null,
+        };
+        const info = int_ty.intInfo(zcu);
+        if (info.signedness != .unsigned) return null;
+        return switch (info.bits) {
+            2...7, 9...15, 17...31, 33...63 => info.bits,
+            else => null,
+        };
+    }
+
+    /// Maps Zig scalar types (including odd-width unsigned ints `u2..u63`, enums, error sets,
+    /// `E!void`, ptr-like optionals, optional error sets, and `<= 64`-bit packed structs/unions)
+    /// to a ZestSSA `ScalarType`. Returns `null` for slices, 128-bit ints, vectors, and `.mem` aggregates.
     fn mapScalarType(self: *const LowerCtx, ty: Type) ?ScalarType {
         const zcu = self.zcu;
         if (!ty.hasRuntimeBits(zcu)) return .void;
@@ -125,20 +306,71 @@ const LowerCtx = struct {
                     16 => .i16,
                     32 => .i32,
                     64 => .i64,
-                    128 => .i128,
-                    else => null,
+                    else => if (info.signedness == .unsigned and info.bits >= 2 and info.bits <= 63)
+                        if (info.bits <= 8)
+                            .i8
+                        else if (info.bits <= 16)
+                            .i16
+                        else if (info.bits <= 32)
+                            .i32
+                        else
+                            .i64
+                    else
+                        null,
                 };
             },
             .@"enum" => self.mapScalarType(Type.fromInterned(zcu.intern_pool.loadEnumType(ty.toIntern()).int_tag_type)),
+            .error_set => self.errIntTy(),
+            .error_union => if (!ty.errorUnionPayload(zcu).hasRuntimeBits(zcu)) self.errIntTy() else null,
             .float => switch (ty.floatBits(zcu.getTarget())) {
                 32 => .f32,
                 64 => .f64,
                 else => null,
             },
-            .pointer => if (self.isSupportedScalarPtr(ty)) .ptr else null,
-            .optional => if (self.isSupportedPtrLikeOptional(ty)) .ptr else null,
+            .pointer => if (self.isSupportedScalarPtr(ty) or self.isSupportedPackedPtr(ty)) .ptr else null,
+            .vector => if (self.mapVectorType(ty)) |v| v.sty else null,
+            .optional => if (self.isSupportedPtrLikeOptional(ty))
+                .ptr
+            else if (self.isErrSetOptional(ty))
+                self.errIntTy()
+            else
+                null,
+            .@"struct", .@"union" => if (ty.containerLayout(zcu) == .@"packed")
+                self.mapScalarType(ty.backingIntType(zcu))
+            else
+                null,
             else => null,
         };
+    }
+
+    fn isSupportedMemType(self: *const LowerCtx, ty: Type) bool {
+        const zcu = self.zcu;
+        if (!ty.hasRuntimeBits(zcu)) return false;
+        if (ty.isVector(zcu)) return false;
+        if (ty.abiSize(zcu) == 0 or ty.abiSize(zcu) > 262144) return false;
+        return switch (ty.zigTypeTag(zcu)) {
+            .@"struct", .@"union" => ty.containerLayout(zcu) != .@"packed",
+            .array => true,
+            .optional => !ty.optionalReprIsPayload(zcu),
+            .error_union => ty.errorUnionPayload(zcu).hasRuntimeBits(zcu),
+            else => false,
+        };
+    }
+
+    fn classifyRetAbi(self: *const LowerCtx, ret_ty: Type) ?RetAbi {
+        const zcu = self.zcu;
+        if (!ret_ty.hasRuntimeBits(zcu)) return .none;
+        if (ret_ty.isVector(zcu)) return null;
+        if (ret_ty.zigTypeTag(zcu) == .float) {
+            return if (self.mapScalarType(ret_ty) != null) .scalar else null;
+        }
+        if (self.isSliceRep(ret_ty)) return .slice;
+        if (self.mapScalarType(ret_ty) != null) return .scalar;
+        const abi_size = ret_ty.abiSize(zcu);
+        if (self.is128Int(ret_ty)) return .sret;
+        if (!self.isSupportedMemType(ret_ty)) return null;
+        if (abi_size <= self.target.ptrBytes()) return .gp_agg;
+        return .sret;
     }
 
     fn isSignedIntType(self: *const LowerCtx, ty: Type) bool {
@@ -150,35 +382,72 @@ const LowerCtx = struct {
         };
     }
 
+    fn maskOddIfNeeded(self: *LowerCtx, id: InstId, ty: Type, sty: ScalarType) LowerError!InstId {
+        const odd_bits = self.oddUnsignedBits(ty) orelse return id;
+        const mask: u64 = (@as(u64, 1) << @intCast(odd_bits)) - 1;
+        const m_c = try self.func.addIconst(self.gpa, self.cur_bb, sty, mask);
+        return self.func.appendInst(self.gpa, self.cur_bb, .bit_and, sty, .{ .bin = .{ .a = id, .b = m_c } });
+    }
+
     fn intConstBits(self: *const LowerCtx, val: Value, ty: Type, sty: ScalarType) LowerError!u64 {
         const zcu = self.zcu;
         const bits_width = sty.bitSize(self.target);
-        if (bits_width > 64) return error.Unsupported;
-        const int_val = if (self.ip.indexToKey(val.toIntern()) == .enum_tag)
-            val.backingInt(zcu)
-        else
-            val;
+        if (bits_width > 64) return self.fail("int_const_gt64");
+        if (ty.zigTypeTag(zcu) == .error_set) {
+            const err_name = val.getErrorName(zcu).unwrap() orelse return self.fail("err_const_noname");
+            return try self.pt.getErrorValue(err_name);
+        }
+        if (ty.zigTypeTag(zcu) == .error_union) {
+            // `E!void`
+            const eu = self.ip.indexToKey(val.toIntern()).error_union;
+            return switch (eu.val) {
+                .payload => 0,
+                .err_name => |err_name| try self.pt.getErrorValue(err_name),
+            };
+        }
+        const raw_val = switch (self.ip.indexToKey(val.toIntern())) {
+            .enum_tag => val.backingInt(zcu),
+            .bitpack => |bp| Value.fromInterned(bp.backing_int_val),
+            else => val,
+        };
         const raw: u64 = if (self.isSignedIntType(ty))
-            @bitCast(int_val.toSignedInt(zcu))
+            @bitCast(raw_val.toSignedInt(zcu))
         else
-            int_val.toUnsignedInt(zcu);
-        const mask: u64 = if (bits_width == 64)
+            raw_val.toUnsignedInt(zcu);
+        const eff_bits: u16 = self.oddUnsignedBits(ty) orelse bits_width;
+        const mask: u64 = if (eff_bits == 64)
             std.math.maxInt(u64)
         else
-            (@as(u64, 1) << @intCast(bits_width)) - 1;
+            (@as(u64, 1) << @intCast(eff_bits)) - 1;
         return raw & mask;
     }
 
     fn memFlagsForPtr(self: *const LowerCtx, ptr_ty: Type) LowerError!MemFlags {
         const zcu = self.zcu;
-        if (!self.isSupportedScalarPtr(ptr_ty) and !self.isSliceType(ptr_ty)) return error.Unsupported;
+        if (!self.isSupportedScalarPtr(ptr_ty) and !self.isSliceType(ptr_ty)) return self.fail("mem_flags_ptr");
         const align_bytes: u64 = ptr_ty.ptrAlignment(zcu).toByteUnits() orelse 1;
         if (align_bytes == 0 or align_bytes > 32768 or !std.math.isPowerOfTwo(align_bytes)) {
-            return error.Unsupported;
+            return self.fail("mem_flags_align");
         }
         var flags = MemFlags.fromAlign(@intCast(align_bytes));
         flags.is_volatile = ptr_ty.isVolatilePtr(zcu);
         return flags;
+    }
+
+    fn memFlagsForAlign(align_bytes_in: u64, is_volatile: bool) MemFlags {
+        const clamped: u64 = @min(@max(align_bytes_in, 1), 32768);
+        const pow2: u32 = if (std.math.isPowerOfTwo(clamped)) @intCast(clamped) else 1;
+        var flags = MemFlags.fromAlign(pow2);
+        flags.is_volatile = is_volatile;
+        return flags;
+    }
+
+    fn subFlags(base: MemFlags, off: u64) MemFlags {
+        const eff_align: u64 = if (off == 0)
+            base.alignment()
+        else
+            @min(@as(u64, base.alignment()), @as(u64, 1) << @intCast(@ctz(off)));
+        return memFlagsForAlign(eff_align, base.is_volatile);
     }
 
     fn sliceLenMemFlags(self: *const LowerCtx, base_flags: MemFlags) MemFlags {
@@ -190,6 +459,7 @@ const LowerCtx = struct {
 
     fn emitSafetyPoison(self: *LowerCtx, sty: ScalarType) LowerError!InstId {
         return switch (sty) {
+            .i1 => self.func.addIconst(self.gpa, self.cur_bb, .i1, 0),
             .i8 => self.func.addIconst(self.gpa, self.cur_bb, .i8, 0xaa),
             .i16 => self.func.addIconst(self.gpa, self.cur_bb, .i16, 0xaaaa),
             .i32 => self.func.addIconst(self.gpa, self.cur_bb, .i32, 0xaaaa_aaaa),
@@ -201,7 +471,7 @@ const LowerCtx = struct {
                 const c = try self.func.addIconst(self.gpa, self.cur_bb, self.ptrIntTy(), bits);
                 break :blk self.func.appendInst(self.gpa, self.cur_bb, .int_to_ptr, .ptr, .{ .un = .{ .a = c } });
             },
-            else => error.Unsupported,
+            else => self.fail("safety_poison_ty"),
         };
     }
 
@@ -212,21 +482,423 @@ const LowerCtx = struct {
         return id;
     }
 
+    fn allocTempSlot(self: *LowerCtx, size: u64, align_bytes_in: u64) LowerError!InstId {
+        if (size == 0 or size > 262144) return self.fail("temp_slot_size");
+        const align_bytes: u64 = @min(@max(align_bytes_in, 1), 16);
+        if (!std.math.isPowerOfTwo(align_bytes)) return self.fail("temp_slot_align");
+        const slot = try self.func.addSlot(self.gpa, .{
+            .size = @intCast(size),
+            .alignment = @intCast(align_bytes),
+        });
+        return self.func.appendInst(self.gpa, self.cur_bb, .stack_addr, .ptr, .{
+            .slot_off = .{ .slot = slot, .off = 0 },
+        });
+    }
+
+    fn allocSlotForType(self: *LowerCtx, ty: Type) LowerError!InstId {
+        const zcu = self.zcu;
+        const size = ty.abiSize(zcu);
+        const align_bytes = ty.abiAlignment(zcu).toByteUnits() orelse 1;
+        if (align_bytes > 16) return self.fail("slot_align_gt16");
+        return self.allocTempSlot(size, align_bytes);
+    }
+
+    /// Copies `size` bytes from `src_ptr` to `dst_ptr`.
+    /// For `size <= 64`, emits unrolled 8/4/2/1-byte scalar loads/stores so M5 SROA + mem2reg
+    /// can completely eliminate non-escaping aggregate slots into pure SSA registers!
+    fn emitCopyBytes(
+        self: *LowerCtx,
+        dst_ptr: InstId,
+        src_ptr: InstId,
+        size: u64,
+        dst_flags: MemFlags,
+        src_flags: MemFlags,
+    ) LowerError!void {
+        if (size == 0) return;
+        if (size <= 64) {
+            var off: u64 = 0;
+            while (off < size) {
+                const rem = size - off;
+                const chunk: u64, const sty: ScalarType = if (rem >= 8)
+                    .{ 8, .i64 }
+                else if (rem >= 4)
+                    .{ 4, .i32 }
+                else if (rem >= 2)
+                    .{ 2, .i16 }
+                else
+                    .{ 1, .i8 };
+                const off_i32: i32 = @intCast(off);
+                const v = try self.func.appendInst(self.gpa, self.cur_bb, .load, sty, .{
+                    .load = .{ .ptr = src_ptr, .off = off_i32, .flags = subFlags(src_flags, off) },
+                });
+                _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                    .store = .{ .ptr = dst_ptr, .val = v, .off = off_i32, .flags = subFlags(dst_flags, off) },
+                });
+                off += chunk;
+            }
+            return;
+        }
+        const len_c = try self.func.addIconst(self.gpa, self.cur_bb, self.ptrIntTy(), size);
+        _ = try self.func.appendInst(self.gpa, self.cur_bb, .memcpy, .void, .{
+            .mem_op = .{
+                .dst = dst_ptr,
+                .src_or_byte = src_ptr,
+                .len = len_c,
+                .flags = memFlagsForAlign(@min(dst_flags.alignment(), src_flags.alignment()), dst_flags.is_volatile or src_flags.is_volatile),
+            },
+        });
+    }
+
+    /// Fills `size` bytes at `dst_ptr` with constant `byte_val`.
+    fn emitFillConstBytes(self: *LowerCtx, dst_ptr: InstId, byte_val: u8, size: u64, dst_flags: MemFlags) LowerError!void {
+        if (size == 0) return;
+        if (size <= 64) {
+            const b64: u64 = @as(u64, byte_val) * 0x0101_0101_0101_0101;
+            var off: u64 = 0;
+            while (off < size) {
+                const rem = size - off;
+                const chunk: u64, const sty: ScalarType, const imm: u64 = if (rem >= 8)
+                    .{ 8, .i64, b64 }
+                else if (rem >= 4)
+                    .{ 4, .i32, b64 & 0xffff_ffff }
+                else if (rem >= 2)
+                    .{ 2, .i16, b64 & 0xffff }
+                else
+                    .{ 1, .i8, byte_val };
+                const val_id = try self.func.addIconst(self.gpa, self.cur_bb, sty, imm);
+                _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                    .store = .{ .ptr = dst_ptr, .val = val_id, .off = @intCast(off), .flags = subFlags(dst_flags, off) },
+                });
+                off += chunk;
+            }
+            return;
+        }
+        const bv = try self.func.addIconst(self.gpa, self.cur_bb, .i8, byte_val);
+        const len_c = try self.func.addIconst(self.gpa, self.cur_bb, self.ptrIntTy(), size);
+        _ = try self.func.appendInst(self.gpa, self.cur_bb, .memset, .void, .{
+            .mem_op = .{ .dst = dst_ptr, .src_or_byte = bv, .len = len_c, .flags = dst_flags },
+        });
+    }
+
+    /// Loads a value of type `ty` from `ptr_id + base_off`.
+    fn emitLoadVal(self: *LowerCtx, ptr_id: InstId, base_off: i32, ty: Type, flags: MemFlags) LowerError!LoweredVal {
+        const zcu = self.zcu;
+        if (!ty.hasRuntimeBits(zcu)) return .void;
+        if (self.isSliceRep(ty)) {
+            const p = try self.func.appendInst(self.gpa, self.cur_bb, .load, .ptr, .{
+                .load = .{ .ptr = ptr_id, .off = base_off, .flags = flags },
+            });
+            const l = try self.func.appendInst(self.gpa, self.cur_bb, .load, self.ptrIntTy(), .{
+                .load = .{
+                    .ptr = ptr_id,
+                    .off = std.math.add(i32, base_off, @intCast(self.target.ptrBytes())) catch return self.fail("load_off_ovf"),
+                    .flags = self.sliceLenMemFlags(flags),
+                },
+            });
+            return .{ .slice = .{ .ptr = p, .len = l } };
+        }
+        if (self.is128Int(ty)) {
+            const lo = try self.func.appendInst(self.gpa, self.cur_bb, .load, .i64, .{
+                .load = .{ .ptr = ptr_id, .off = base_off, .flags = flags },
+            });
+            const hi = try self.func.appendInst(self.gpa, self.cur_bb, .load, .i64, .{
+                .load = .{
+                    .ptr = ptr_id,
+                    .off = std.math.add(i32, base_off, 8) catch return self.fail("load_off_ovf"),
+                    .flags = subFlags(flags, 8),
+                },
+            });
+            return .{ .pair128 = .{ .lo = lo, .hi = hi } };
+        }
+        if (self.mapScalarType(ty)) |sty| {
+            const ld = try self.func.appendInst(self.gpa, self.cur_bb, .load, sty, .{
+                .load = .{ .ptr = ptr_id, .off = base_off, .flags = flags },
+            });
+            return .{ .scalar = ld };
+        }
+        if (self.isSupportedMemType(ty)) {
+            const slot_ptr = try self.allocSlotForType(ty);
+            const src_ptr = if (base_off == 0)
+                ptr_id
+            else if (base_off > 0)
+                try self.emitPtrAddConst(ptr_id, @intCast(base_off))
+            else
+                return self.fail("load_neg_off");
+            const align_b = ty.abiAlignment(zcu).toByteUnits() orelse 1;
+            try self.emitCopyBytes(slot_ptr, src_ptr, ty.abiSize(zcu), memFlagsForAlign(align_b, false), flags);
+            return .{ .mem = .{ .ptr = slot_ptr, .ty = ty } };
+        }
+        return self.fail("load_ty");
+    }
+
+    /// Stores a `LoweredVal` of type `ty` into `ptr_id + base_off`.
+    fn emitStoreVal(self: *LowerCtx, ptr_id: InstId, base_off: i32, ty: Type, val: LoweredVal, flags: MemFlags, is_safe: bool) LowerError!void {
+        const zcu = self.zcu;
+        if (!ty.hasRuntimeBits(zcu)) return;
+        switch (val) {
+            .void => {},
+            .scalar => |raw_val| {
+                const val_id = try self.resolveSafeVal(is_safe, raw_val);
+                _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                    .store = .{ .ptr = ptr_id, .val = val_id, .off = base_off, .flags = flags },
+                });
+            },
+            .slice => |sl| {
+                const p_val = try self.resolveSafeVal(is_safe, sl.ptr);
+                const l_val = try self.resolveSafeVal(is_safe, sl.len);
+                _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                    .store = .{ .ptr = ptr_id, .val = p_val, .off = base_off, .flags = flags },
+                });
+                _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                    .store = .{
+                        .ptr = ptr_id,
+                        .val = l_val,
+                        .off = std.math.add(i32, base_off, @intCast(self.target.ptrBytes())) catch return self.fail("store_off_ovf"),
+                        .flags = self.sliceLenMemFlags(flags),
+                    },
+                });
+            },
+            .pair128 => |p128| {
+                const lo = try self.resolveSafeVal(is_safe, p128.lo);
+                const hi = try self.resolveSafeVal(is_safe, p128.hi);
+                _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                    .store = .{ .ptr = ptr_id, .val = lo, .off = base_off, .flags = flags },
+                });
+                _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                    .store = .{
+                        .ptr = ptr_id,
+                        .val = hi,
+                        .off = std.math.add(i32, base_off, 8) catch return self.fail("store_off_ovf"),
+                        .flags = subFlags(flags, 8),
+                    },
+                });
+            },
+            .mem => |m| {
+                const dst_ptr = if (base_off == 0)
+                    ptr_id
+                else if (base_off > 0)
+                    try self.emitPtrAddConst(ptr_id, @intCast(base_off))
+                else
+                    return self.fail("store_neg_off");
+                const src_align = ty.abiAlignment(zcu).toByteUnits() orelse 1;
+                try self.emitCopyBytes(dst_ptr, m.ptr, ty.abiSize(zcu), flags, memFlagsForAlign(src_align, false));
+            },
+            .none => return self.fail("store_none"),
+        }
+    }
+
+    /// Packs a `<= 8`-byte `.mem` aggregate into a single GP scalar (`i8`/`i16`/`i32`/`i64`)
+    /// matching `.auto` ABI `registerAlias(rax, abiSize)`.
+    fn packMemToGpReg(self: *LowerCtx, ptr_id: InstId, ty: Type) LowerError!InstId {
+        const size = ty.abiSize(self.zcu);
+        const reg_sty = intTyForBytes(size) orelse return self.fail("pack_gp_size");
+        const align_b = ty.abiAlignment(self.zcu).toByteUnits() orelse 1;
+        if (exactIntTyForBytes(size)) |exact_sty| {
+            return self.func.appendInst(self.gpa, self.cur_bb, .load, exact_sty, .{
+                .load = .{ .ptr = ptr_id, .off = 0, .flags = memFlagsForAlign(align_b, false) },
+            });
+        }
+        // Odd size (3, 5, 6, 7 bytes): copy into a zeroed 4B/8B slot then load the full reg.
+        const reg_bytes = reg_sty.byteSize(self.target);
+        const tmp = try self.allocTempSlot(reg_bytes, reg_bytes);
+        try self.emitFillConstBytes(tmp, 0, reg_bytes, memFlagsForAlign(reg_bytes, false));
+        try self.emitCopyBytes(tmp, ptr_id, size, memFlagsForAlign(reg_bytes, false), memFlagsForAlign(align_b, false));
+        return self.func.appendInst(self.gpa, self.cur_bb, .load, reg_sty, .{
+            .load = .{ .ptr = tmp, .off = 0, .flags = memFlagsForAlign(reg_bytes, false) },
+        });
+    }
+
+    /// Unpacks a GP scalar (`i8`/`i16`/`i32`/`i64`) into a fresh `.mem` slot for a `<= 8`-byte aggregate.
+    fn unpackGpRegToMem(self: *LowerCtx, reg_val: InstId, ty: Type) LowerError!LoweredVal {
+        const size = ty.abiSize(self.zcu);
+        const reg_sty = intTyForBytes(size) orelse return self.fail("unpack_gp_size");
+        const reg_bytes = reg_sty.byteSize(self.target);
+        const align_b = @max(ty.abiAlignment(self.zcu).toByteUnits() orelse 1, reg_bytes);
+        const slot_ptr = try self.allocTempSlot(@max(size, reg_bytes), @min(align_b, 16));
+        _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+            .store = .{ .ptr = slot_ptr, .val = reg_val, .off = 0, .flags = memFlagsForAlign(@min(align_b, 16), false) },
+        });
+        return .{ .mem = .{ .ptr = slot_ptr, .ty = ty } };
+    }
+
+    /// Materializes any `LoweredVal` into a memory pointer (zero-copy if already `.mem`).
+    fn ensureMemPtr(self: *LowerCtx, val: LoweredVal, ty: Type) LowerError!InstId {
+        if (val == .mem) return val.mem.ptr;
+        const slot_ptr = try self.allocSlotForType(ty);
+        const align_b = ty.abiAlignment(self.zcu).toByteUnits() orelse 1;
+        try self.emitStoreVal(slot_ptr, 0, ty, val, memFlagsForAlign(align_b, false), false);
+        return slot_ptr;
+    }
+
     fn lowerRef(self: *LowerCtx, ref: Air.Inst.Ref) LowerError!LoweredVal {
         if (ref.toIndexAllowNone()) |idx| {
             const v = self.vals[@backingInt(idx)];
-            if (v == .none) return error.Unsupported;
+            if (v == .none) return self.fail("ref_none");
             return v;
         }
-        const ip_idx = ref.toInterned() orelse return error.Unsupported;
+        const ip_idx = ref.toInterned() orelse return self.fail("ref_uninterned");
         return self.lowerInternedConst(ip_idx);
     }
 
     fn lowerScalarRef(self: *LowerCtx, ref: Air.Inst.Ref) LowerError!InstId {
         return switch (try self.lowerRef(ref)) {
             .scalar => |id| id,
-            else => error.Unsupported,
+            else => self.fail("expected_scalar"),
         };
+    }
+
+    fn lowerPair128Ref(self: *LowerCtx, ref: Air.Inst.Ref) LowerError!struct { lo: InstId, hi: InstId } {
+        return switch (try self.lowerRef(ref)) {
+            .pair128 => |p| .{ .lo = p.lo, .hi = p.hi },
+            else => self.fail("expected_pair128"),
+        };
+    }
+
+    /// Stores an interned compile-time constant directly into `dst_ptr + base_off`.
+    fn storeInternedConstInto(
+        self: *LowerCtx,
+        dst_ptr: InstId,
+        base_off: u64,
+        val_ip: InternPool.Index,
+        dst_flags: MemFlags,
+        is_safe: bool,
+    ) LowerError!void {
+        const zcu = self.zcu;
+        const ip = self.ip;
+        const val = Value.fromInterned(val_ip);
+        const ty = val.typeOf(zcu);
+        if (!ty.hasRuntimeBits(zcu)) return;
+
+        if (val.isUndef(zcu)) {
+            if (is_safe) {
+                const dst = try self.emitPtrAddConst(dst_ptr, base_off);
+                try self.emitFillConstBytes(dst, 0xaa, ty.abiSize(zcu), subFlags(dst_flags, base_off));
+            }
+            return;
+        }
+
+        // Scalar / slice / 128-bit fast path:
+        if (self.isSliceRep(ty) or self.is128Int(ty) or self.mapScalarType(ty) != null) {
+            const lv = try self.lowerInternedConst(val_ip);
+            if (base_off > std.math.maxInt(i32)) return self.fail("const_store_off");
+            try self.emitStoreVal(dst_ptr, @intCast(base_off), ty, lv, subFlags(dst_flags, base_off), is_safe);
+            return;
+        }
+
+        switch (ip.indexToKey(val_ip)) {
+            .opt => |opt| {
+                const payload_ty = ty.optionalChild(zcu);
+                const payload_size = payload_ty.abiSize(zcu);
+                const is_non_null: u8 = if (opt.val != .none) 1 else 0;
+                if (opt.val != .none and payload_ty.hasRuntimeBits(zcu)) {
+                    try self.storeInternedConstInto(dst_ptr, base_off, opt.val, dst_flags, is_safe);
+                } else if (is_safe and payload_ty.hasRuntimeBits(zcu)) {
+                    const p = try self.emitPtrAddConst(dst_ptr, base_off);
+                    try self.emitFillConstBytes(p, 0xaa, payload_size, subFlags(dst_flags, base_off));
+                }
+                const flag_off = base_off + payload_size;
+                if (flag_off > std.math.maxInt(i32)) return self.fail("opt_flag_off");
+                const flag_c = try self.func.addIconst(self.gpa, self.cur_bb, .i8, is_non_null);
+                _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                    .store = .{ .ptr = dst_ptr, .val = flag_c, .off = @intCast(flag_off), .flags = subFlags(dst_flags, flag_off) },
+                });
+            },
+            .error_union => |eu| {
+                const payload_ty = ty.errorUnionPayload(zcu);
+                const err_sty = self.errIntTy() orelse return self.fail("err_sty");
+                const err_off = base_off + codegen.errUnionErrorOffset(payload_ty, zcu);
+                const pay_off = base_off + codegen.errUnionPayloadOffset(payload_ty, zcu);
+                const err_code: u64 = switch (eu.val) {
+                    .err_name => |name| try self.pt.getErrorValue(name),
+                    .payload => 0,
+                };
+                if (err_off > std.math.maxInt(i32)) return self.fail("eu_err_off");
+                const ec = try self.func.addIconst(self.gpa, self.cur_bb, err_sty, err_code);
+                _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                    .store = .{ .ptr = dst_ptr, .val = ec, .off = @intCast(err_off), .flags = subFlags(dst_flags, err_off) },
+                });
+                switch (eu.val) {
+                    .payload => |pay_ip| {
+                        try self.storeInternedConstInto(dst_ptr, pay_off, pay_ip, dst_flags, is_safe);
+                    },
+                    .err_name => {
+                        if (is_safe and payload_ty.hasRuntimeBits(zcu)) {
+                            const p = try self.emitPtrAddConst(dst_ptr, pay_off);
+                            try self.emitFillConstBytes(p, 0xaa, payload_ty.abiSize(zcu), subFlags(dst_flags, pay_off));
+                        }
+                    },
+                }
+            },
+            .un => |un| {
+                const layout = ty.unionGetLayout(zcu);
+                if (layout.tag_size > 0) {
+                    if (un.tag == .none) return self.fail("un_const_notag");
+                    try self.storeInternedConstInto(dst_ptr, base_off + layout.tagOffset(), un.tag, dst_flags, is_safe);
+                }
+                if (layout.payload_size > 0) {
+                    try self.storeInternedConstInto(dst_ptr, base_off + layout.payloadOffset(), un.val, dst_flags, is_safe);
+                }
+            },
+            .aggregate => |agg| switch (ip.indexToKey(ty.toIntern())) {
+                .struct_type, .tuple_type => {
+                    const field_count = ty.structFieldCount(zcu);
+                    for (0..field_count) |fi| {
+                        const field_ty = ty.fieldType(fi, zcu);
+                        if (!field_ty.hasRuntimeBits(zcu)) continue;
+                        const foff = ty.structFieldOffset(fi, zcu);
+                        const elem_ip: InternPool.Index = switch (agg.storage) {
+                            .elems => |elems| elems[fi],
+                            .repeated_elem => |elem| elem,
+                            .bytes => return self.fail("agg_struct_bytes"),
+                        };
+                        try self.storeInternedConstInto(dst_ptr, base_off + foff, elem_ip, dst_flags, is_safe);
+                    }
+                },
+                .array_type => |arr| {
+                    const total_len = arr.lenIncludingSentinel();
+                    const elem_ty: Type = .fromInterned(arr.child);
+                    const elem_size = elem_ty.abiSize(zcu);
+                    if (total_len > 64) {
+                        // Large constant array: materialize as a UAV and memcpy from it!
+                        const orig_ptr_ty = try self.pt.singleConstPtrType(ty);
+                        const uav_idx = try self.func.addUav(self.gpa, @backingInt(val_ip), @backingInt(orig_ptr_ty.toIntern()));
+                        const uav_ptr = try self.func.appendInst(self.gpa, self.cur_bb, .sym_addr, .ptr, .{
+                            .sym = .{ .kind = .uav, .id = uav_idx },
+                        });
+                        const dst = try self.emitPtrAddConst(dst_ptr, base_off);
+                        const al = ty.abiAlignment(zcu).toByteUnits() orelse 1;
+                        try self.emitCopyBytes(dst, uav_ptr, ty.abiSize(zcu), subFlags(dst_flags, base_off), memFlagsForAlign(al, false));
+                        return;
+                    }
+                    switch (agg.storage) {
+                        .bytes => |bytes| {
+                            const slice = bytes.toSlice(total_len, ip);
+                            for (slice, 0..) |b, idx| {
+                                const b_off = base_off + idx;
+                                if (b_off > std.math.maxInt(i32)) return self.fail("arr_byte_off");
+                                const bc = try self.func.addIconst(self.gpa, self.cur_bb, .i8, b);
+                                _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                                    .store = .{ .ptr = dst_ptr, .val = bc, .off = @intCast(b_off), .flags = subFlags(dst_flags, b_off) },
+                                });
+                            }
+                        },
+                        .elems => |elems| {
+                            for (0..@intCast(total_len)) |idx| {
+                                try self.storeInternedConstInto(dst_ptr, base_off + idx * elem_size, elems[idx], dst_flags, is_safe);
+                            }
+                        },
+                        .repeated_elem => |elem| {
+                            for (0..@intCast(total_len)) |idx| {
+                                const e_ip = if (idx < arr.len) elem else arr.sentinel;
+                                try self.storeInternedConstInto(dst_ptr, base_off + idx * elem_size, e_ip, dst_flags, is_safe);
+                            }
+                        },
+                    }
+                },
+                else => return self.fail("agg_const_ty"),
+            },
+            else => return self.fail("mem_const_key"),
+        }
     }
 
     fn lowerInternedConst(self: *LowerCtx, val_ip: InternPool.Index) LowerError!LoweredVal {
@@ -237,11 +909,23 @@ const LowerCtx = struct {
 
         if (!ty.hasRuntimeBits(zcu)) return .void;
 
-        if (self.isSliceType(ty)) {
+        if (self.isSliceRep(ty)) {
             if (val.isUndef(zcu)) {
                 const p = try self.func.appendInst(self.gpa, self.cur_bb, .undef, .ptr, .{ .none = {} });
                 const l = try self.func.appendInst(self.gpa, self.cur_bb, .undef, self.ptrIntTy(), .{ .none = {} });
                 return .{ .slice = .{ .ptr = p, .len = l } };
+            }
+            if (self.isSliceLikeOptional(ty)) {
+                if (val.isNull(zcu)) {
+                    const zero = try self.func.addIconst(self.gpa, self.cur_bb, self.ptrIntTy(), 0);
+                    const p = try self.func.appendInst(self.gpa, self.cur_bb, .int_to_ptr, .ptr, .{ .un = .{ .a = zero } });
+                    const l = try self.func.appendInst(self.gpa, self.cur_bb, .undef, self.ptrIntTy(), .{ .none = {} });
+                    return .{ .slice = .{ .ptr = p, .len = l } };
+                }
+                if (ip.indexToKey(val_ip) == .opt) {
+                    return self.lowerInternedConst(ip.indexToKey(val_ip).opt.val);
+                }
+                return self.fail("opt_slice_const");
             }
             if (ip.indexToKey(val_ip) == .slice) {
                 const s = ip.indexToKey(val_ip).slice;
@@ -251,88 +935,203 @@ const LowerCtx = struct {
                     return .{ .slice = .{ .ptr = pv.scalar, .len = lv.scalar } };
                 }
             }
-            return error.Unsupported;
+            return self.fail("slice_const");
         }
 
-        const sty = self.mapScalarType(ty) orelse return error.Unsupported;
-        if (sty == .void) return .void;
-
-        if (val.isUndef(zcu)) {
-            const id = try self.func.appendInst(self.gpa, self.cur_bb, .undef, sty, .{ .none = {} });
-            return .{ .scalar = id };
+        if (self.is128Int(ty)) {
+            if (val.isUndef(zcu)) {
+                const lo = try self.func.appendInst(self.gpa, self.cur_bb, .undef, .i64, .{ .none = {} });
+                const hi = try self.func.appendInst(self.gpa, self.cur_bb, .undef, .i64, .{ .none = {} });
+                return .{ .pair128 = .{ .lo = lo, .hi = hi } };
+            }
+            var space: Value.BigIntSpace = undefined;
+            const bi_val = val.toBigInt(&space, zcu);
+            var bytes: [16]u8 = @splat(0);
+            bi_val.writeTwosComplement(&bytes, .little);
+            const lo_bits = std.mem.readInt(u64, bytes[0..8], .little);
+            const hi_bits = std.mem.readInt(u64, bytes[8..16], .little);
+            const lo = try self.func.addIconst(self.gpa, self.cur_bb, .i64, lo_bits);
+            const hi = try self.func.addIconst(self.gpa, self.cur_bb, .i64, hi_bits);
+            return .{ .pair128 = .{ .lo = lo, .hi = hi } };
         }
 
-        switch (ty.zigTypeTag(zcu)) {
-            .bool => {
-                const b: u64 = if (val.toBool()) 1 else 0;
-                const id = try self.func.addIconst(self.gpa, self.cur_bb, .i1, b);
+        if (self.mapScalarType(ty)) |sty| {
+            if (sty == .void) return .void;
+
+            if (val.isUndef(zcu)) {
+                const id = try self.func.appendInst(self.gpa, self.cur_bb, .undef, sty, .{ .none = {} });
                 return .{ .scalar = id };
-            },
-            .int, .@"enum" => {
-                const bits = try self.intConstBits(val, ty, sty);
-                const id = try self.func.addIconst(self.gpa, self.cur_bb, sty, bits);
-                return .{ .scalar = id };
-            },
-            .float => {
-                const fbits: u64 = switch (sty) {
-                    .f32 => @as(u32, @bitCast(val.toFloat(f32, zcu))),
-                    .f64 => @bitCast(val.toFloat(f64, zcu)),
-                    else => return error.Unsupported,
-                };
-                const id = try self.func.addFconst(self.gpa, self.cur_bb, sty, fbits);
-                return .{ .scalar = id };
-            },
-            .optional => {
-                // Pointer-like optional: null is 0, payload is the pointer value.
-                if (val.isNull(zcu)) {
-                    const zero = try self.func.addIconst(self.gpa, self.cur_bb, self.ptrIntTy(), 0);
-                    const p = try self.func.appendInst(self.gpa, self.cur_bb, .int_to_ptr, .ptr, .{ .un = .{ .a = zero } });
-                    return .{ .scalar = p };
-                }
-                if (ip.indexToKey(val_ip) == .opt) {
-                    const payload = ip.indexToKey(val_ip).opt.val;
-                    return self.lowerInternedConst(payload);
-                }
-                return error.Unsupported;
-            },
-            .pointer => {
-                return self.lowerConstPtr(val_ip);
-            },
-            else => return error.Unsupported,
+            }
+
+            switch (ty.zigTypeTag(zcu)) {
+                .bool => {
+                    const b: u64 = if (val.toBool()) 1 else 0;
+                    const id = try self.func.addIconst(self.gpa, self.cur_bb, .i1, b);
+                    return .{ .scalar = id };
+                },
+                .int, .@"enum", .error_set, .error_union, .@"struct", .@"union" => {
+                    const bits = try self.intConstBits(val, ty, sty);
+                    const id = try self.func.addIconst(self.gpa, self.cur_bb, sty, bits);
+                    return .{ .scalar = id };
+                },
+                .float => {
+                    const fbits: u64 = switch (sty) {
+                        .f32 => @as(u32, @bitCast(val.toFloat(f32, zcu))),
+                        .f64 => @bitCast(val.toFloat(f64, zcu)),
+                        else => return self.fail("float_const"),
+                    };
+                    const id = try self.func.addFconst(self.gpa, self.cur_bb, sty, fbits);
+                    return .{ .scalar = id };
+                },
+                .optional => {
+                    if (self.isErrSetOptional(ty)) {
+                        if (val.isNull(zcu)) {
+                            const zero = try self.func.addIconst(self.gpa, self.cur_bb, sty, 0);
+                            return .{ .scalar = zero };
+                        }
+                        if (ip.indexToKey(val_ip) == .opt) {
+                            return self.lowerInternedConst(ip.indexToKey(val_ip).opt.val);
+                        }
+                        return self.fail("opt_err_const");
+                    }
+                    // Pointer-like optional: null is 0, payload is the pointer value.
+                    if (val.isNull(zcu)) {
+                        const zero = try self.func.addIconst(self.gpa, self.cur_bb, self.ptrIntTy(), 0);
+                        const p = try self.func.appendInst(self.gpa, self.cur_bb, .int_to_ptr, .ptr, .{ .un = .{ .a = zero } });
+                        return .{ .scalar = p };
+                    }
+                    if (ip.indexToKey(val_ip) == .opt) {
+                        return self.lowerInternedConst(ip.indexToKey(val_ip).opt.val);
+                    }
+                    return self.fail("opt_ptr_const");
+                },
+                .pointer => {
+                    return self.lowerConstPtr(val_ip, 0);
+                },
+                .vector => {
+                    // Support zero-initialized SIMD vectors (e.g. `@splat(0)` / `.{ 0, 0, 0, 0 }`).
+                    const elem_ty = ty.childType(zcu);
+                    const signed_elem = self.isSignedIntType(elem_ty);
+                    const key = ip.indexToKey(val_ip);
+                    if (key == .aggregate) {
+                        const is_all_zero = switch (key.aggregate.storage) {
+                            .repeated_elem => |e| blk: {
+                                const ev = Value.fromInterned(e);
+                                if (ev.isUndef(zcu)) break :blk false;
+                                break :blk if (signed_elem) ev.toSignedInt(zcu) == 0 else ev.toUnsignedInt(zcu) == 0;
+                            },
+                            .elems => |elems| blk: {
+                                for (elems) |e| {
+                                    const ev = Value.fromInterned(e);
+                                    if (ev.isUndef(zcu)) break :blk false;
+                                    const z = if (signed_elem) ev.toSignedInt(zcu) == 0 else ev.toUnsignedInt(zcu) == 0;
+                                    if (!z) break :blk false;
+                                }
+                                break :blk true;
+                            },
+                            .bytes => |b| blk: {
+                                for (b.toSlice(ty.vectorLen(zcu), ip)) |byte| {
+                                    if (byte != 0) break :blk false;
+                                }
+                                break :blk true;
+                            },
+                        };
+                        if (is_all_zero) {
+                            const id = try self.func.appendInst(self.gpa, self.cur_bb, .vzero, sty, .{ .none = {} });
+                            return .{ .scalar = id };
+                        }
+                    }
+                    return self.fail("vec_const");
+                },
+                else => return self.fail("scalar_const_tag"),
+            }
         }
+
+        if (self.isSupportedMemType(ty)) {
+            const slot_ptr = try self.allocSlotForType(ty);
+            const al = ty.abiAlignment(zcu).toByteUnits() orelse 1;
+            try self.storeInternedConstInto(slot_ptr, 0, val_ip, memFlagsForAlign(al, false), false);
+            return .{ .mem = .{ .ptr = slot_ptr, .ty = ty } };
+        }
+
+        return self.fail("interned_const_ty");
     }
 
-    fn lowerConstPtr(self: *LowerCtx, ptr_ip: InternPool.Index) LowerError!LoweredVal {
+    fn lowerConstPtr(self: *LowerCtx, ptr_ip: InternPool.Index, extra_offset: u64) LowerError!LoweredVal {
+        const zcu = self.zcu;
         const ip = self.ip;
         const key = ip.indexToKey(ptr_ip);
-        if (key != .ptr) return error.Unsupported;
+        if (key != .ptr) return self.fail("const_ptr_key");
         const p = key.ptr;
-        if (!self.isSupportedScalarPtr(.fromInterned(p.ty))) return error.Unsupported;
-        if (p.base_addr == .int) {
-            if (self.target.ptr_bits == 32 and p.byte_offset > std.math.maxInt(u32)) return error.Unsupported;
-            const c = try self.func.addIconst(self.gpa, self.cur_bb, self.ptrIntTy(), p.byte_offset);
-            const ptr_id = try self.func.appendInst(self.gpa, self.cur_bb, .int_to_ptr, .ptr, .{ .un = .{ .a = c } });
-            return .{ .scalar = ptr_id };
-        }
-        const base_id: InstId = switch (p.base_addr) {
-            .int => unreachable,
-            .nav => |nav| blk: {
+        if (!self.isSupportedScalarPtr(.fromInterned(p.ty))) return self.fail("const_ptr_unsup");
+        const total_off = std.math.add(u64, p.byte_offset, extra_offset) catch return self.fail("const_ptr_off_ovf");
+        switch (p.base_addr) {
+            .int => {
+                if (self.target.ptr_bits == 32 and total_off > std.math.maxInt(u32)) return self.fail("const_ptr_int32");
+                const c = try self.func.addIconst(self.gpa, self.cur_bb, self.ptrIntTy(), total_off);
+                const ptr_id = try self.func.appendInst(self.gpa, self.cur_bb, .int_to_ptr, .ptr, .{ .un = .{ .a = c } });
+                return .{ .scalar = ptr_id };
+            },
+            .nav => |nav| {
                 if (ip.getNav(nav).resolved) |res| {
-                    if (res.@"threadlocal") return error.Unsupported;
+                    if (res.@"threadlocal") return self.fail("const_ptr_tls");
                 }
-                break :blk try self.func.appendInst(self.gpa, self.cur_bb, .sym_addr, .ptr, .{
+                const base_id = try self.func.appendInst(self.gpa, self.cur_bb, .sym_addr, .ptr, .{
                     .sym = .{ .kind = .nav, .id = @backingInt(nav) },
                 });
+                return .{ .scalar = try self.emitPtrAddConst(base_id, total_off) };
             },
-            // UAVs carry `orig_ty` needed for alignment/codegen; deferred to M4/M7 symbol table.
-            else => return error.Unsupported,
-        };
-        return .{ .scalar = try self.emitPtrAddConst(base_id, p.byte_offset) };
+            .uav => |uav| {
+                const uav_idx = try self.func.addUav(self.gpa, @backingInt(uav.val), @backingInt(uav.orig_ty));
+                const base_id = try self.func.appendInst(self.gpa, self.cur_bb, .sym_addr, .ptr, .{
+                    .sym = .{ .kind = .uav, .id = uav_idx },
+                });
+                return .{ .scalar = try self.emitPtrAddConst(base_id, total_off) };
+            },
+            .opt_payload => |opt_ptr| {
+                return self.lowerConstPtr(opt_ptr, total_off);
+            },
+            .eu_payload => |eu_ptr| {
+                const eu_ty = Value.fromInterned(eu_ptr).typeOf(zcu).childType(zcu);
+                const pay_off = codegen.errUnionPayloadOffset(eu_ty.errorUnionPayload(zcu), zcu);
+                return self.lowerConstPtr(eu_ptr, std.math.add(u64, total_off, pay_off) catch return self.fail("const_ptr_eu_ovf"));
+            },
+            .field => |field| {
+                const base_ty = Value.fromInterned(field.base).typeOf(zcu).childType(zcu);
+                const field_off: u64 = switch (base_ty.zigTypeTag(zcu)) {
+                    .pointer => blk: {
+                        if (!self.isSliceType(base_ty)) return self.fail("const_ptr_field_ptr");
+                        break :blk switch (field.index) {
+                            Value.slice_ptr_index => 0,
+                            Value.slice_len_index => self.target.ptrBytes(),
+                            else => return self.fail("const_ptr_field_slice_idx"),
+                        };
+                    },
+                    .@"struct" => if (base_ty.containerLayout(zcu) != .@"packed")
+                        base_ty.structFieldOffset(@intCast(field.index), zcu)
+                    else
+                        return self.fail("const_ptr_packed_field"),
+                    .@"union" => if (base_ty.containerLayout(zcu) != .@"packed")
+                        base_ty.unionGetLayout(zcu).payloadOffset()
+                    else
+                        return self.fail("const_ptr_packed_union"),
+                    else => return self.fail("const_ptr_field_base"),
+                };
+                return self.lowerConstPtr(field.base, std.math.add(u64, total_off, field_off) catch return self.fail("const_ptr_field_ovf"));
+            },
+            .arr_elem => |arr_elem| {
+                const base_ty = Value.fromInterned(arr_elem.base).typeOf(zcu).childType(zcu);
+                const elem_size = base_ty.childType(zcu).abiSize(zcu);
+                const elem_off = std.math.mul(u64, arr_elem.index, elem_size) catch return self.fail("const_ptr_arr_ovf");
+                return self.lowerConstPtr(arr_elem.base, std.math.add(u64, total_off, elem_off) catch return self.fail("const_ptr_arr_ovf"));
+            },
+            else => return self.fail("const_ptr_base"),
+        }
     }
 
     fn emitPtrAddConst(self: *LowerCtx, base: InstId, byte_off: u64) LowerError!InstId {
         if (byte_off == 0) return base;
-        if (self.target.ptr_bits == 32 and byte_off > std.math.maxInt(u32)) return error.Unsupported;
+        if (self.target.ptr_bits == 32 and byte_off > std.math.maxInt(u32)) return self.fail("ptr_add_32");
         const off_c = try self.func.addIconst(self.gpa, self.cur_bb, self.ptrIntTy(), byte_off);
         return self.func.appendInst(self.gpa, self.cur_bb, .ptr_add, .ptr, .{
             .bin = .{ .a = base, .b = off_c },
@@ -343,7 +1142,7 @@ const LowerCtx = struct {
         if (byte_off == 0) return base;
         const neg_off: u64 = 0 -% byte_off;
         if (self.target.ptr_bits == 32) {
-            if (byte_off > std.math.maxInt(u32)) return error.Unsupported;
+            if (byte_off > std.math.maxInt(u32)) return self.fail("ptr_sub_32");
             const off_c = try self.func.addIconst(self.gpa, self.cur_bb, .i32, @as(u32, @truncate(neg_off)));
             return self.func.appendInst(self.gpa, self.cur_bb, .ptr_add, .ptr, .{
                 .bin = .{ .a = base, .b = off_c },
@@ -363,13 +1162,121 @@ const LowerCtx = struct {
         else if (idx_ty.isInt() and idx_ty.bitSize(self.target) < pit.bitSize(self.target))
             try self.func.appendInst(self.gpa, self.cur_bb, .zext, pit, .{ .un = .{ .a = idx_id } })
         else
-            return error.Unsupported;
+            return self.fail("scaled_idx_ty");
 
         if (elem_size == 1) return widened;
-        if (self.target.ptr_bits == 32 and elem_size > std.math.maxInt(u32)) return error.Unsupported;
+        if (self.target.ptr_bits == 32 and elem_size > std.math.maxInt(u32)) return self.fail("scaled_idx_32");
         const scale_c = try self.func.addIconst(self.gpa, self.cur_bb, pit, elem_size);
         return self.func.appendInst(self.gpa, self.cur_bb, .mul, pit, .{
             .bin = .{ .a = widened, .b = scale_c },
+        });
+    }
+
+    fn emitIsNull(self: *LowerCtx, opt_val: LoweredVal, opt_ty: Type, invert: bool) LowerError!InstId {
+        const zcu = self.zcu;
+        const cond: ICmpCond = if (invert) .ne else .eq;
+        if (self.isSupportedPtrLikeOptional(opt_ty)) {
+            if (opt_val != .scalar) return self.fail("isnull_ptr_val");
+            const zero_int = try self.func.addIconst(self.gpa, self.cur_bb, self.ptrIntTy(), 0);
+            const zero_ptr = try self.func.appendInst(self.gpa, self.cur_bb, .int_to_ptr, .ptr, .{ .un = .{ .a = zero_int } });
+            return self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
+                .icmp = .{ .cond = cond, .a = opt_val.scalar, .b = zero_ptr },
+            });
+        }
+        if (self.isErrSetOptional(opt_ty)) {
+            if (opt_val != .scalar) return self.fail("isnull_err_val");
+            const sty = self.func.instConst(opt_val.scalar).ty;
+            const zero = try self.func.addIconst(self.gpa, self.cur_bb, sty, 0);
+            return self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
+                .icmp = .{ .cond = cond, .a = opt_val.scalar, .b = zero },
+            });
+        }
+        if (self.isSliceLikeOptional(opt_ty)) {
+            if (opt_val != .slice) return self.fail("isnull_slice_val");
+            const zero_int = try self.func.addIconst(self.gpa, self.cur_bb, self.ptrIntTy(), 0);
+            const zero_ptr = try self.func.appendInst(self.gpa, self.cur_bb, .int_to_ptr, .ptr, .{ .un = .{ .a = zero_int } });
+            return self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
+                .icmp = .{ .cond = cond, .a = opt_val.slice.ptr, .b = zero_ptr },
+            });
+        }
+        // Non-ptr optional: `is_non_null` flag byte at offset `child.abiSize`.
+        if (opt_val != .mem) return self.fail("isnull_mem_val");
+        const child_size = opt_ty.optionalChild(zcu).abiSize(zcu);
+        if (child_size > std.math.maxInt(i32)) return self.fail("isnull_off");
+        const flag = try self.func.appendInst(self.gpa, self.cur_bb, .load, .i8, .{
+            .load = .{ .ptr = opt_val.mem.ptr, .off = @intCast(child_size), .flags = MemFlags.fromAlign(1) },
+        });
+        const zero = try self.func.addIconst(self.gpa, self.cur_bb, .i8, 0);
+        return self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
+            .icmp = .{ .cond = cond, .a = flag, .b = zero },
+        });
+    }
+
+    fn emitIsNullPtr(self: *LowerCtx, ptr_id: InstId, opt_ptr_ty: Type, invert: bool) LowerError!InstId {
+        const zcu = self.zcu;
+        if (!self.isSupportedScalarPtr(opt_ptr_ty)) return self.fail("isnull_ptr_ty");
+        const opt_ty = opt_ptr_ty.childType(zcu);
+        const flags = try self.memFlagsForPtr(opt_ptr_ty);
+        const cond: ICmpCond = if (invert) .ne else .eq;
+        if (self.isSupportedPtrLikeOptional(opt_ty) or self.isSliceLikeOptional(opt_ty)) {
+            const p = try self.func.appendInst(self.gpa, self.cur_bb, .load, .ptr, .{
+                .load = .{ .ptr = ptr_id, .off = 0, .flags = flags },
+            });
+            const zero_int = try self.func.addIconst(self.gpa, self.cur_bb, self.ptrIntTy(), 0);
+            const zero_ptr = try self.func.appendInst(self.gpa, self.cur_bb, .int_to_ptr, .ptr, .{ .un = .{ .a = zero_int } });
+            return self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
+                .icmp = .{ .cond = cond, .a = p, .b = zero_ptr },
+            });
+        }
+        if (self.isErrSetOptional(opt_ty)) {
+            const err_sty = self.errIntTy() orelse return self.fail("isnull_ptr_err");
+            const e = try self.func.appendInst(self.gpa, self.cur_bb, .load, err_sty, .{
+                .load = .{ .ptr = ptr_id, .off = 0, .flags = flags },
+            });
+            const zero = try self.func.addIconst(self.gpa, self.cur_bb, err_sty, 0);
+            return self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
+                .icmp = .{ .cond = cond, .a = e, .b = zero },
+            });
+        }
+        const child_size = opt_ty.optionalChild(zcu).abiSize(zcu);
+        if (child_size > std.math.maxInt(i32)) return self.fail("isnull_ptr_off");
+        const flag = try self.func.appendInst(self.gpa, self.cur_bb, .load, .i8, .{
+            .load = .{ .ptr = ptr_id, .off = @intCast(child_size), .flags = subFlags(flags, child_size) },
+        });
+        const zero = try self.func.addIconst(self.gpa, self.cur_bb, .i8, 0);
+        return self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
+            .icmp = .{ .cond = cond, .a = flag, .b = zero },
+        });
+    }
+
+    fn emitErrCodeOfEu(self: *LowerCtx, eu_val: LoweredVal, eu_ty: Type) LowerError!InstId {
+        const zcu = self.zcu;
+        const payload_ty = eu_ty.errorUnionPayload(zcu);
+        if (!payload_ty.hasRuntimeBits(zcu)) {
+            if (eu_val != .scalar) return self.fail("eu_void_scalar");
+            return eu_val.scalar;
+        }
+        if (eu_val != .mem) return self.fail("eu_mem");
+        const err_sty = self.errIntTy() orelse return self.fail("eu_err_sty");
+        const err_off = codegen.errUnionErrorOffset(payload_ty, zcu);
+        if (err_off > std.math.maxInt(i32)) return self.fail("eu_err_off");
+        const al = eu_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+        return self.func.appendInst(self.gpa, self.cur_bb, .load, err_sty, .{
+            .load = .{ .ptr = eu_val.mem.ptr, .off = @intCast(err_off), .flags = subFlags(memFlagsForAlign(al, false), err_off) },
+        });
+    }
+
+    fn emitErrCodeOfEuPtr(self: *LowerCtx, ptr_id: InstId, eu_ptr_ty: Type) LowerError!InstId {
+        const zcu = self.zcu;
+        if (!self.isSupportedScalarPtr(eu_ptr_ty)) return self.fail("eu_ptr_ty");
+        const eu_ty = eu_ptr_ty.childType(zcu);
+        const payload_ty = eu_ty.errorUnionPayload(zcu);
+        const err_sty = self.errIntTy() orelse return self.fail("eu_ptr_err_sty");
+        const flags = try self.memFlagsForPtr(eu_ptr_ty);
+        const err_off = codegen.errUnionErrorOffset(payload_ty, zcu);
+        if (err_off > std.math.maxInt(i32)) return self.fail("eu_ptr_err_off");
+        return self.func.appendInst(self.gpa, self.cur_bb, .load, err_sty, .{
+            .load = .{ .ptr = ptr_id, .off = @intCast(err_off), .flags = subFlags(flags, err_off) },
         });
     }
 
@@ -385,33 +1292,46 @@ const LowerCtx = struct {
             const tag = tags[bi];
 
             switch (tag) {
-                .dbg_stmt, .dbg_empty_stmt, .dbg_var_val, .dbg_var_ptr, .dbg_arg_inline => {
+                .dbg_stmt, .dbg_empty_stmt, .dbg_var_val, .dbg_var_ptr, .dbg_arg_inline, .prefetch => {
+                    self.vals[bi] = .void;
+                },
+                .err_return_trace, .set_err_return_trace, .save_err_return_trace_index => {
+                    if (self.any_error_tracing) return self.fail("err_ret_trace_active");
                     self.vals[bi] = .void;
                 },
                 .arg => {
                     const arg_ty = datas[bi].arg.ty;
-                    if (!arg_ty.hasRuntimeBits(zcu)) {
-                        self.vals[bi] = .void;
-                    } else if (self.isSliceType(arg_ty)) {
-                        const p = try self.func.addBlockParam(self.gpa, self.cur_bb, .ptr);
-                        const l = try self.func.addBlockParam(self.gpa, self.cur_bb, self.ptrIntTy());
-                        self.vals[bi] = .{ .slice = .{ .ptr = p, .len = l } };
-                    } else {
-                        const sty = self.mapScalarType(arg_ty) orelse return error.Unsupported;
-                        const p = try self.func.addBlockParam(self.gpa, self.cur_bb, sty);
+                    self.vals[bi] = try self.lowerArg(arg_ty);
+                },
+                .ret_ptr => {
+                    const ptr_ty = datas[bi].ty;
+                    if (!self.isSupportedScalarPtr(ptr_ty)) return self.fail("ret_ptr_ty");
+                    const ret_ty = ptr_ty.childType(zcu);
+                    if (!ret_ty.hasRuntimeBits(zcu)) {
+                        const align_bytes = ptr_ty.ptrAlignment(zcu).toByteUnits() orelse 1;
+                        if (align_bytes == 0 or align_bytes > 32768 or !std.math.isPowerOfTwo(align_bytes)) {
+                            return self.fail("ret_ptr_zst_align");
+                        }
+                        const c = try self.func.addIconst(self.gpa, self.cur_bb, self.ptrIntTy(), 0xaaaa_0000);
+                        const p = try self.func.appendInst(self.gpa, self.cur_bb, .int_to_ptr, .ptr, .{ .un = .{ .a = c } });
                         self.vals[bi] = .{ .scalar = p };
+                    } else if (self.fn_ret_abi == .sret) {
+                        assert(self.sret_ptr != .none);
+                        self.vals[bi] = .{ .scalar = self.sret_ptr };
+                    } else {
+                        const slot_ptr = try self.allocSlotForType(ret_ty);
+                        self.vals[bi] = .{ .scalar = slot_ptr };
                     }
                 },
                 .alloc => {
                     const ptr_ty = datas[bi].ty;
-                    if (!self.isSupportedScalarPtr(ptr_ty)) return error.Unsupported;
+                    if (!self.isSupportedScalarPtr(ptr_ty)) return self.fail("alloc_ptr_ty");
                     const child_ty = ptr_ty.childType(zcu);
                     const align_bytes = ptr_ty.ptrAlignment(zcu).toByteUnits() orelse 1;
                     if (align_bytes == 0 or align_bytes > 32768 or !std.math.isPowerOfTwo(align_bytes)) {
-                        return error.Unsupported;
+                        return self.fail("alloc_align");
                     }
                     if (!child_ty.hasRuntimeBits(zcu)) {
-                        // Non-null pointer aligned to any power-of-two <= 32768 (0xaaaa_0000 % 65536 == 0).
                         const aligned_sentinel: u64 = 0xaaaa_0000;
                         assert(aligned_sentinel % align_bytes == 0);
                         const c = try self.func.addIconst(self.gpa, self.cur_bb, self.ptrIntTy(), aligned_sentinel);
@@ -419,7 +1339,9 @@ const LowerCtx = struct {
                         self.vals[bi] = .{ .scalar = p };
                     } else {
                         const size = child_ty.abiSize(zcu);
-                        if (size > std.math.maxInt(u32)) return error.Unsupported;
+                        if (size > 262144) return self.fail("alloc_size_huge");
+                        const max_align: u64 = if (self.mapVectorType(child_ty) != null) 32 else 16;
+                        if (align_bytes > max_align) return self.fail("alloc_align_gt16");
                         const slot = try self.func.addSlot(self.gpa, .{
                             .size = @intCast(size),
                             .alignment = @intCast(align_bytes),
@@ -434,67 +1356,120 @@ const LowerCtx = struct {
                     const ty_op = datas[bi].ty_op;
                     const val_ty = ty_op.ty;
                     const ptr_ty = self.air.typeOf(ty_op.operand, ip);
-                    if (!self.isSupportedScalarPtr(ptr_ty)) return error.Unsupported;
                     if (!val_ty.hasRuntimeBits(zcu)) {
                         self.vals[bi] = .void;
                         continue;
                     }
+                    if (self.isSupportedPackedPtr(ptr_ty)) {
+                        self.vals[bi] = try self.lowerPackedLoad(ty_op.operand, ptr_ty, val_ty);
+                        continue;
+                    }
+                    if (!self.isSupportedScalarPtr(ptr_ty)) return self.fail("load_ptr_ty");
                     const flags = try self.memFlagsForPtr(ptr_ty);
                     const ptr_id = try self.lowerScalarRef(ty_op.operand);
-                    if (self.isSliceType(val_ty)) {
-                        const p = try self.func.appendInst(self.gpa, self.cur_bb, .load, .ptr, .{
-                            .load = .{ .ptr = ptr_id, .off = 0, .flags = flags },
-                        });
-                        const l = try self.func.appendInst(self.gpa, self.cur_bb, .load, self.ptrIntTy(), .{
-                            .load = .{ .ptr = ptr_id, .off = @intCast(self.target.ptrBytes()), .flags = self.sliceLenMemFlags(flags) },
-                        });
-                        self.vals[bi] = .{ .slice = .{ .ptr = p, .len = l } };
-                    } else {
-                        const sty = self.mapScalarType(val_ty) orelse return error.Unsupported;
-                        const ld = try self.func.appendInst(self.gpa, self.cur_bb, .load, sty, .{
-                            .load = .{ .ptr = ptr_id, .off = 0, .flags = flags },
-                        });
-                        self.vals[bi] = .{ .scalar = ld };
+                    self.vals[bi] = try self.emitLoadVal(ptr_id, 0, val_ty, flags);
+                },
+                .atomic_load => {
+                    const al = datas[bi].atomic_load;
+                    const ptr_ty = self.air.typeOf(al.ptr, ip);
+                    const val_ty = self.air.typeOfIndex(inst, ip);
+                    if (!self.isSupportedScalarPtr(ptr_ty)) return self.fail("atomic_load_ptr");
+                    if (!val_ty.hasRuntimeBits(zcu)) {
+                        self.vals[bi] = .void;
+                        continue;
                     }
+                    const sty = self.mapScalarType(val_ty) orelse return self.fail("atomic_load_ty");
+                    if (sty == .i1 or sty.isFloat() or sty.isVector()) return self.fail("atomic_load_sty");
+                    var flags = try self.memFlagsForPtr(ptr_ty);
+                    if (flags.alignment() < sty.byteSize(self.target)) return self.fail("atomic_load_align");
+                    flags.is_atomic = true;
+                    const ptr_id = try self.lowerScalarRef(al.ptr);
+                    const ld = try self.func.appendInst(self.gpa, self.cur_bb, .load, sty, .{
+                        .load = .{ .ptr = ptr_id, .off = 0, .flags = flags },
+                    });
+                    self.vals[bi] = .{ .scalar = ld };
                 },
                 .store, .store_safe => {
                     const bin = datas[bi].bin_op;
                     const ptr_ty = self.air.typeOf(bin.lhs, ip);
                     const val_ty = self.air.typeOf(bin.rhs, ip);
-                    if (!self.isSupportedScalarPtr(ptr_ty)) return error.Unsupported;
                     if (!val_ty.hasRuntimeBits(zcu)) {
                         self.vals[bi] = .void;
                         continue;
                     }
+                    if (self.isSupportedPackedPtr(ptr_ty)) {
+                        try self.lowerPackedStore(bin.lhs, ptr_ty, bin.rhs, val_ty, tag == .store_safe);
+                        self.vals[bi] = .void;
+                        continue;
+                    }
+                    if (!self.isSupportedScalarPtr(ptr_ty)) return self.fail("store_ptr_ty");
                     const is_safe = tag == .store_safe;
                     const flags = try self.memFlagsForPtr(ptr_ty);
                     const ptr_id = try self.lowerScalarRef(bin.lhs);
-                    const rhs = try self.lowerRef(bin.rhs);
-                    switch (rhs) {
-                        .scalar => |raw_val| {
-                            const val_id = try self.resolveSafeVal(is_safe, raw_val);
-                            _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
-                                .store = .{ .ptr = ptr_id, .val = val_id, .off = 0, .flags = flags },
-                            });
-                        },
-                        .slice => |sl| {
-                            const p_val = try self.resolveSafeVal(is_safe, sl.ptr);
-                            const l_val = try self.resolveSafeVal(is_safe, sl.len);
-                            _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
-                                .store = .{ .ptr = ptr_id, .val = p_val, .off = 0, .flags = flags },
-                            });
-                            _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
-                                .store = .{ .ptr = ptr_id, .val = l_val, .off = @intCast(self.target.ptrBytes()), .flags = self.sliceLenMemFlags(flags) },
-                            });
-                        },
-                        else => return error.Unsupported,
+                    if (bin.rhs.toInterned()) |rhs_ip| {
+                        if (self.isSupportedMemType(val_ty)) {
+                            try self.storeInternedConstInto(ptr_id, 0, rhs_ip, flags, is_safe);
+                            self.vals[bi] = .void;
+                            continue;
+                        }
                     }
+                    const rhs = try self.lowerRef(bin.rhs);
+                    try self.emitStoreVal(ptr_id, 0, val_ty, rhs, flags, is_safe);
+                    self.vals[bi] = .void;
+                },
+                .atomic_store_unordered, .atomic_store_monotonic, .atomic_store_release => {
+                    const bin = datas[bi].bin_op;
+                    const ptr_ty = self.air.typeOf(bin.lhs, ip);
+                    const val_ty = self.air.typeOf(bin.rhs, ip);
+                    if (!self.isSupportedScalarPtr(ptr_ty)) return self.fail("atomic_store_ptr");
+                    if (!val_ty.hasRuntimeBits(zcu)) {
+                        self.vals[bi] = .void;
+                        continue;
+                    }
+                    const sty = self.mapScalarType(val_ty) orelse return self.fail("atomic_store_ty");
+                    if (sty == .i1 or sty.isFloat() or sty.isVector()) return self.fail("atomic_store_sty");
+                    var flags = try self.memFlagsForPtr(ptr_ty);
+                    if (flags.alignment() < sty.byteSize(self.target)) return self.fail("atomic_store_align");
+                    flags.is_atomic = true;
+                    const ptr_id = try self.lowerScalarRef(bin.lhs);
+                    const val_id = try self.lowerScalarRef(bin.rhs);
+                    _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                        .store = .{ .ptr = ptr_id, .val = val_id, .off = 0, .flags = flags },
+                    });
+                    self.vals[bi] = .void;
+                },
+                .memcpy => {
+                    const bin = datas[bi].bin_op;
+                    try self.lowerMemcpy(bin.lhs, bin.rhs);
+                    self.vals[bi] = .void;
+                },
+                .memset, .memset_safe => {
+                    const bin = datas[bi].bin_op;
+                    try self.lowerMemset(bin.lhs, bin.rhs, tag == .memset_safe);
                     self.vals[bi] = .void;
                 },
                 .add, .add_wrap, .add_optimized, .sub, .sub_wrap, .sub_optimized, .mul, .mul_wrap, .mul_optimized => {
                     const bin = datas[bi].bin_op;
                     const ty = self.air.typeOf(bin.lhs, ip);
-                    const sty = self.mapScalarType(ty) orelse return error.Unsupported;
+                    if (self.is128Int(ty)) {
+                        self.vals[bi] = try self.lowerArith128(tag, bin.lhs, bin.rhs);
+                        continue;
+                    }
+                    if (self.mapVectorType(ty)) |vt| {
+                        const vop: ir.VecBinOp = switch (tag) {
+                            .add, .add_wrap, .add_optimized => .add,
+                            .sub, .sub_wrap, .sub_optimized => .sub,
+                            else => return self.fail("vec_mul"),
+                        };
+                        const a = try self.lowerScalarRef(bin.lhs);
+                        const b = try self.lowerScalarRef(bin.rhs);
+                        const id = try self.func.appendInst(self.gpa, self.cur_bb, .vbin, vt.sty, .{
+                            .vbin = .{ .op = vop, .elem = vt.elem, .a = a, .b = b },
+                        });
+                        self.vals[bi] = .{ .scalar = id };
+                        continue;
+                    }
+                    const sty = self.mapScalarType(ty) orelse return self.fail("arith_ty");
                     const a = try self.lowerScalarRef(bin.lhs);
                     const b = try self.lowerScalarRef(bin.rhs);
                     const op: ir.Opcode = if (sty.isFloat()) switch (tag) {
@@ -507,15 +1482,27 @@ const LowerCtx = struct {
                         .sub, .sub_wrap, .sub_optimized => .sub,
                         .mul, .mul_wrap, .mul_optimized => .mul,
                         else => unreachable,
-                    } else return error.Unsupported;
-                    const id = try self.func.appendInst(self.gpa, self.cur_bb, op, sty, .{ .bin = .{ .a = a, .b = b } });
+                    } else return self.fail("arith_op");
+                    var id = try self.func.appendInst(self.gpa, self.cur_bb, op, sty, .{ .bin = .{ .a = a, .b = b } });
+                    if (sty.isInt()) {
+                        id = try self.maskOddIfNeeded(id, ty, sty);
+                    }
                     self.vals[bi] = .{ .scalar = id };
+                },
+                .add_with_overflow, .sub_with_overflow, .mul_with_overflow, .shl_with_overflow => {
+                    const ty_pl = datas[bi].ty_pl;
+                    const extra = self.air.extraData(Air.Bin, ty_pl.payload).data;
+                    self.vals[bi] = try self.lowerWithOverflow(tag, ty_pl.ty, extra.lhs, extra.rhs);
+                },
+                .add_sat, .sub_sat, .mul_sat, .shl_sat => {
+                    const bin = datas[bi].bin_op;
+                    self.vals[bi] = try self.lowerSatArith(tag, bin.lhs, bin.rhs);
                 },
                 .div_float, .div_float_optimized => {
                     const bin = datas[bi].bin_op;
                     const ty = self.air.typeOf(bin.lhs, ip);
-                    const sty = self.mapScalarType(ty) orelse return error.Unsupported;
-                    if (!sty.isFloat()) return error.Unsupported;
+                    const sty = self.mapScalarType(ty) orelse return self.fail("div_float_ty");
+                    if (!sty.isFloat()) return self.fail("div_float_nonfloat");
                     const a = try self.lowerScalarRef(bin.lhs);
                     const b = try self.lowerScalarRef(bin.rhs);
                     const id = try self.func.appendInst(self.gpa, self.cur_bb, .fdiv, sty, .{ .bin = .{ .a = a, .b = b } });
@@ -524,83 +1511,137 @@ const LowerCtx = struct {
                 .div_trunc, .div_trunc_optimized, .div_exact, .div_exact_optimized, .rem, .rem_optimized => {
                     const bin = datas[bi].bin_op;
                     const ty = self.air.typeOf(bin.lhs, ip);
-                    const sty = self.mapScalarType(ty) orelse return error.Unsupported;
+                    const sty = self.mapScalarType(ty) orelse return self.fail("div_ty");
                     const a = try self.lowerScalarRef(bin.lhs);
                     const b = try self.lowerScalarRef(bin.rhs);
                     const op: ir.Opcode = if (sty.isFloat()) switch (tag) {
-                        // Float `@divTrunc` truncates toward zero (requires `ftrunc`); only exact float div is plain `fdiv`.
                         .div_exact, .div_exact_optimized => .fdiv,
-                        else => return error.Unsupported,
+                        else => return self.fail("div_float_trunc"),
                     } else if (sty.isInt()) switch (tag) {
                         .div_trunc, .div_trunc_optimized, .div_exact, .div_exact_optimized => if (self.isSignedIntType(ty)) .div_s else .div_u,
                         .rem, .rem_optimized => if (self.isSignedIntType(ty)) .rem_s else .rem_u,
                         else => unreachable,
-                    } else return error.Unsupported;
+                    } else return self.fail("div_op");
                     const id = try self.func.appendInst(self.gpa, self.cur_bb, op, sty, .{ .bin = .{ .a = a, .b = b } });
                     self.vals[bi] = .{ .scalar = id };
                 },
                 .bit_and, .bit_or, .xor => {
                     const bin = datas[bi].bin_op;
                     const ty = self.air.typeOf(bin.lhs, ip);
-                    const sty = self.mapScalarType(ty) orelse return error.Unsupported;
-                    if (!sty.isInt()) return error.Unsupported;
-                    const a = try self.lowerScalarRef(bin.lhs);
-                    const b = try self.lowerScalarRef(bin.rhs);
                     const op: ir.Opcode = switch (tag) {
                         .bit_and => .bit_and,
                         .bit_or => .bit_or,
                         .xor => .bit_xor,
                         else => unreachable,
                     };
+                    if (self.is128Int(ty)) {
+                        const a = try self.lowerPair128Ref(bin.lhs);
+                        const b = try self.lowerPair128Ref(bin.rhs);
+                        const lo = try self.func.appendInst(self.gpa, self.cur_bb, op, .i64, .{ .bin = .{ .a = a.lo, .b = b.lo } });
+                        const hi = try self.func.appendInst(self.gpa, self.cur_bb, op, .i64, .{ .bin = .{ .a = a.hi, .b = b.hi } });
+                        self.vals[bi] = .{ .pair128 = .{ .lo = lo, .hi = hi } };
+                        continue;
+                    }
+                    if (self.mapVectorType(ty)) |vt| {
+                        const vop: ir.VecBinOp = switch (tag) {
+                            .bit_and => .bit_and,
+                            .bit_or => .bit_or,
+                            .xor => .bit_xor,
+                            else => unreachable,
+                        };
+                        const a = try self.lowerScalarRef(bin.lhs);
+                        const b = try self.lowerScalarRef(bin.rhs);
+                        const id = try self.func.appendInst(self.gpa, self.cur_bb, .vbin, vt.sty, .{
+                            .vbin = .{ .op = vop, .elem = vt.elem, .a = a, .b = b },
+                        });
+                        self.vals[bi] = .{ .scalar = id };
+                        continue;
+                    }
+                    const sty = self.mapScalarType(ty) orelse return self.fail("bitop_ty");
+                    if (!sty.isInt()) return self.fail("bitop_nonint");
+                    const a = try self.lowerScalarRef(bin.lhs);
+                    const b = try self.lowerScalarRef(bin.rhs);
                     const id = try self.func.appendInst(self.gpa, self.cur_bb, op, sty, .{ .bin = .{ .a = a, .b = b } });
                     self.vals[bi] = .{ .scalar = id };
                 },
                 .shl, .shl_exact, .shr, .shr_exact => {
                     const bin = datas[bi].bin_op;
                     const lhs_ty = self.air.typeOf(bin.lhs, ip);
-                    const sty = self.mapScalarType(lhs_ty) orelse return error.Unsupported;
-                    if (!sty.isInt()) return error.Unsupported;
+                    if (self.is128Int(lhs_ty)) {
+                        self.vals[bi] = try self.lowerShift128(tag, lhs_ty, bin.lhs, bin.rhs);
+                        continue;
+                    }
+                    const sty = self.mapScalarType(lhs_ty) orelse return self.fail("shift_ty");
+                    if (!sty.isInt()) return self.fail("shift_nonint");
                     const a = try self.lowerScalarRef(bin.lhs);
-                    // AIR shift amount has log2-bit integer type (e.g. u6 for u64); widen/convert to `sty`.
                     const raw_b = try self.lowerShiftAmount(bin.rhs, sty);
                     const op: ir.Opcode = switch (tag) {
                         .shl, .shl_exact => .shl,
                         .shr, .shr_exact => if (self.isSignedIntType(lhs_ty)) .shr_s else .shr_u,
                         else => unreachable,
                     };
-                    const id = try self.func.appendInst(self.gpa, self.cur_bb, op, sty, .{ .bin = .{ .a = a, .b = raw_b } });
+                    var id = try self.func.appendInst(self.gpa, self.cur_bb, op, sty, .{ .bin = .{ .a = a, .b = raw_b } });
+                    if (op == .shl) {
+                        id = try self.maskOddIfNeeded(id, lhs_ty, sty);
+                    }
                     self.vals[bi] = .{ .scalar = id };
                 },
                 .not => {
                     const ty_op = datas[bi].ty_op;
-                    const sty = self.mapScalarType(ty_op.ty) orelse return error.Unsupported;
-                    if (!sty.isInt()) return error.Unsupported;
+                    if (self.is128Int(ty_op.ty)) {
+                        const a = try self.lowerPair128Ref(ty_op.operand);
+                        const lo = try self.func.appendInst(self.gpa, self.cur_bb, .bit_not, .i64, .{ .un = .{ .a = a.lo } });
+                        const hi = try self.func.appendInst(self.gpa, self.cur_bb, .bit_not, .i64, .{ .un = .{ .a = a.hi } });
+                        self.vals[bi] = .{ .pair128 = .{ .lo = lo, .hi = hi } };
+                        continue;
+                    }
+                    const sty = self.mapScalarType(ty_op.ty) orelse return self.fail("not_ty");
+                    if (!sty.isInt()) return self.fail("not_nonint");
                     const a = try self.lowerScalarRef(ty_op.operand);
-                    const id = try self.func.appendInst(self.gpa, self.cur_bb, .bit_not, sty, .{ .un = .{ .a = a } });
+                    var id = try self.func.appendInst(self.gpa, self.cur_bb, .bit_not, sty, .{ .un = .{ .a = a } });
+                    id = try self.maskOddIfNeeded(id, ty_op.ty, sty);
                     self.vals[bi] = .{ .scalar = id };
                 },
                 .neg, .neg_optimized => {
                     const un_op = datas[bi].un_op;
                     const ty = self.air.typeOf(un_op, ip);
-                    const sty = self.mapScalarType(ty) orelse return error.Unsupported;
+                    const sty = self.mapScalarType(ty) orelse return self.fail("neg_ty");
                     const a = try self.lowerScalarRef(un_op);
-                    const op: ir.Opcode = if (sty.isFloat()) .fneg else if (sty.isInt()) .neg else return error.Unsupported;
-                    const id = try self.func.appendInst(self.gpa, self.cur_bb, op, sty, .{ .un = .{ .a = a } });
+                    const op: ir.Opcode = if (sty.isFloat()) .fneg else if (sty.isInt()) .neg else return self.fail("neg_op");
+                    var id = try self.func.appendInst(self.gpa, self.cur_bb, op, sty, .{ .un = .{ .a = a } });
+                    if (sty.isInt()) {
+                        id = try self.maskOddIfNeeded(id, ty, sty);
+                    }
                     self.vals[bi] = .{ .scalar = id };
                 },
                 .abs => {
                     const ty_op = datas[bi].ty_op;
-                    const sty = self.mapScalarType(ty_op.ty) orelse return error.Unsupported;
-                    if (!sty.isFloat()) return error.Unsupported;
-                    const a = try self.lowerScalarRef(ty_op.operand);
-                    const id = try self.func.appendInst(self.gpa, self.cur_bb, .fabs, sty, .{ .un = .{ .a = a } });
-                    self.vals[bi] = .{ .scalar = id };
+                    const sty = self.mapScalarType(ty_op.ty) orelse return self.fail("abs_ty");
+                    if (sty.isFloat()) {
+                        const a = try self.lowerScalarRef(ty_op.operand);
+                        const id = try self.func.appendInst(self.gpa, self.cur_bb, .fabs, sty, .{ .un = .{ .a = a } });
+                        self.vals[bi] = .{ .scalar = id };
+                    } else if (sty.isInt()) {
+                        const src_ty = self.air.typeOf(ty_op.operand, ip);
+                        const src_sty = self.mapScalarType(src_ty) orelse return self.fail("abs_src_ty");
+                        if (src_sty != sty or !self.isSignedIntType(src_ty)) return self.fail("abs_int_mismatch");
+                        const a = try self.lowerScalarRef(ty_op.operand);
+                        const zero = try self.func.addIconst(self.gpa, self.cur_bb, sty, 0);
+                        const neg_a = try self.func.appendInst(self.gpa, self.cur_bb, .neg, sty, .{ .un = .{ .a = a } });
+                        const is_neg = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
+                            .icmp = .{ .cond = .slt, .a = a, .b = zero },
+                        });
+                        const res = try self.func.appendInst(self.gpa, self.cur_bb, .select, sty, .{
+                            .select = .{ .cond = is_neg, .t = neg_a, .f = a },
+                        });
+                        self.vals[bi] = .{ .scalar = res };
+                    } else return self.fail("abs_unsup");
                 },
                 .sqrt => {
                     const un_op = datas[bi].un_op;
                     const ty = self.air.typeOf(un_op, ip);
-                    const sty = self.mapScalarType(ty) orelse return error.Unsupported;
-                    if (!sty.isFloat()) return error.Unsupported;
+                    const sty = self.mapScalarType(ty) orelse return self.fail("sqrt_ty");
+                    if (!sty.isFloat()) return self.fail("sqrt_nonfloat");
                     const a = try self.lowerScalarRef(un_op);
                     const id = try self.func.appendInst(self.gpa, self.cur_bb, .fsqrt, sty, .{ .un = .{ .a = a } });
                     self.vals[bi] = .{ .scalar = id };
@@ -608,7 +1649,7 @@ const LowerCtx = struct {
                 .min, .max => {
                     const bin = datas[bi].bin_op;
                     const ty = self.air.typeOf(bin.lhs, ip);
-                    const sty = self.mapScalarType(ty) orelse return error.Unsupported;
+                    const sty = self.mapScalarType(ty) orelse return self.fail("minmax_ty");
                     const a = try self.lowerScalarRef(bin.lhs);
                     const b = try self.lowerScalarRef(bin.rhs);
                     if (sty.isFloat()) {
@@ -628,14 +1669,15 @@ const LowerCtx = struct {
                             .select = .{ .cond = cmp_id, .t = a, .f = b },
                         });
                         self.vals[bi] = .{ .scalar = sel_id };
-                    } else return error.Unsupported;
+                    } else return self.fail("minmax_op");
                 },
                 .clz, .ctz, .popcount => {
                     const ty_op = datas[bi].ty_op;
                     const src_ty = self.air.typeOf(ty_op.operand, ip);
-                    const src_sty = self.mapScalarType(src_ty) orelse return error.Unsupported;
-                    const dst_sty = self.mapScalarType(ty_op.ty) orelse return error.Unsupported;
-                    if (!src_sty.isInt() or !dst_sty.isInt()) return error.Unsupported;
+                    if (self.oddUnsignedBits(src_ty) != null) return self.fail("bitcnt_odd");
+                    const src_sty = self.mapScalarType(src_ty) orelse return self.fail("bitcnt_src");
+                    const dst_sty = self.mapScalarType(ty_op.ty) orelse return self.fail("bitcnt_dst");
+                    if (!src_sty.isInt() or !dst_sty.isInt()) return self.fail("bitcnt_nonint");
                     const a = try self.lowerScalarRef(ty_op.operand);
                     const op: ir.Opcode = switch (tag) {
                         .clz => .clz,
@@ -655,8 +1697,9 @@ const LowerCtx = struct {
                 .byte_swap => {
                     const un_op = datas[bi].un_op;
                     const ty = self.air.typeOf(un_op, ip);
-                    const sty = self.mapScalarType(ty) orelse return error.Unsupported;
-                    if (!sty.isInt()) return error.Unsupported;
+                    if (self.oddUnsignedBits(ty) != null) return self.fail("bswap_odd");
+                    const sty = self.mapScalarType(ty) orelse return self.fail("bswap_ty");
+                    if (!sty.isInt()) return self.fail("bswap_nonint");
                     const a = try self.lowerScalarRef(un_op);
                     const id = try self.func.appendInst(self.gpa, self.cur_bb, .bswap, sty, .{ .un = .{ .a = a } });
                     self.vals[bi] = .{ .scalar = id };
@@ -676,7 +1719,11 @@ const LowerCtx = struct {
                 => {
                     const bin = datas[bi].bin_op;
                     const lhs_ty = self.air.typeOf(bin.lhs, ip);
-                    const sty = self.mapScalarType(lhs_ty) orelse return error.Unsupported;
+                    if (self.is128Int(lhs_ty)) {
+                        self.vals[bi] = .{ .scalar = try self.lowerCmp128(tag, lhs_ty, bin.lhs, bin.rhs) };
+                        continue;
+                    }
+                    const sty = self.mapScalarType(lhs_ty) orelse return self.fail("cmp_ty");
                     const a = try self.lowerScalarRef(bin.lhs);
                     const b = try self.lowerScalarRef(bin.rhs);
                     if (sty.isFloat()) {
@@ -709,102 +1756,326 @@ const LowerCtx = struct {
                         });
                         self.vals[bi] = .{ .scalar = id };
                     } else {
-                        return error.Unsupported;
+                        return self.fail("cmp_op");
                     }
                 },
                 .is_null, .is_non_null => {
                     const un_op = datas[bi].un_op;
                     const op_ty = self.air.typeOf(un_op, ip);
-                    if (!self.isSupportedPtrLikeOptional(op_ty)) return error.Unsupported;
-                    const a = try self.lowerScalarRef(un_op);
-                    const zero_int = try self.func.addIconst(self.gpa, self.cur_bb, self.ptrIntTy(), 0);
-                    const zero_ptr = try self.func.appendInst(self.gpa, self.cur_bb, .int_to_ptr, .ptr, .{ .un = .{ .a = zero_int } });
-                    const cond: ICmpCond = if (tag == .is_null) .eq else .ne;
-                    const id = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
-                        .icmp = .{ .cond = cond, .a = a, .b = zero_ptr },
-                    });
-                    self.vals[bi] = .{ .scalar = id };
+                    const v = try self.lowerRef(un_op);
+                    self.vals[bi] = .{ .scalar = try self.emitIsNull(v, op_ty, tag == .is_non_null) };
                 },
-                .optional_payload, .wrap_optional => {
+                .is_null_ptr, .is_non_null_ptr => {
+                    const un_op = datas[bi].un_op;
+                    const ptr_ty = self.air.typeOf(un_op, ip);
+                    const ptr_id = try self.lowerScalarRef(un_op);
+                    self.vals[bi] = .{ .scalar = try self.emitIsNullPtr(ptr_id, ptr_ty, tag == .is_non_null_ptr) };
+                },
+                .optional_payload => {
                     const ty_op = datas[bi].ty_op;
-                    const op_ty = self.air.typeOf(ty_op.operand, ip);
-                    const check_ty = if (tag == .optional_payload) op_ty else ty_op.ty;
-                    if (!self.isSupportedPtrLikeOptional(check_ty)) return error.Unsupported;
-                    self.vals[bi] = try self.lowerRef(ty_op.operand);
+                    const opt_ty = self.air.typeOf(ty_op.operand, ip);
+                    const child_ty = ty_op.ty;
+                    if (!child_ty.hasRuntimeBits(zcu)) {
+                        self.vals[bi] = .void;
+                        continue;
+                    }
+                    if (opt_ty.optionalReprIsPayload(zcu)) {
+                        self.vals[bi] = try self.lowerRef(ty_op.operand);
+                    } else {
+                        const v = try self.lowerRef(ty_op.operand);
+                        if (v != .mem) return self.fail("opt_pay_mem");
+                        const al = opt_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+                        self.vals[bi] = try self.emitLoadVal(v.mem.ptr, 0, child_ty, memFlagsForAlign(al, false));
+                    }
                 },
-                .int_cast, .trunc => {
+                .optional_payload_ptr => {
+                    const ty_op = datas[bi].ty_op;
+                    const ptr_ty = self.air.typeOf(ty_op.operand, ip);
+                    if (!self.isSupportedScalarPtr(ptr_ty) or !self.isSupportedScalarPtr(ty_op.ty)) return self.fail("opt_pay_ptr_ty");
+                    // Payload is always at offset 0 for both ptr-like and non-ptr optionals!
+                    self.vals[bi] = .{ .scalar = try self.lowerScalarRef(ty_op.operand) };
+                },
+                .optional_payload_ptr_set => {
+                    const ty_op = datas[bi].ty_op;
+                    const ptr_ty = self.air.typeOf(ty_op.operand, ip);
+                    if (!self.isSupportedScalarPtr(ptr_ty) or !self.isSupportedScalarPtr(ty_op.ty)) return self.fail("opt_pay_ptr_set_ty");
+                    const opt_ty = ptr_ty.childType(zcu);
+                    const ptr_id = try self.lowerScalarRef(ty_op.operand);
+                    if (!opt_ty.optionalReprIsPayload(zcu)) {
+                        const child_size = opt_ty.optionalChild(zcu).abiSize(zcu);
+                        if (child_size > std.math.maxInt(i32)) return self.fail("opt_set_off");
+                        const flags = try self.memFlagsForPtr(ptr_ty);
+                        const one = try self.func.addIconst(self.gpa, self.cur_bb, .i8, 1);
+                        _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                            .store = .{ .ptr = ptr_id, .val = one, .off = @intCast(child_size), .flags = subFlags(flags, child_size) },
+                        });
+                    }
+                    self.vals[bi] = .{ .scalar = ptr_id };
+                },
+                .wrap_optional => {
+                    const ty_op = datas[bi].ty_op;
+                    const opt_ty = ty_op.ty;
+                    const child_ty = opt_ty.optionalChild(zcu);
+                    if (opt_ty.optionalReprIsPayload(zcu)) {
+                        self.vals[bi] = try self.lowerRef(ty_op.operand);
+                    } else {
+                        const slot_ptr = try self.allocSlotForType(opt_ty);
+                        const al = opt_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+                        const flags = memFlagsForAlign(al, false);
+                        if (child_ty.hasRuntimeBits(zcu)) {
+                            const pay_val = try self.lowerRef(ty_op.operand);
+                            try self.emitStoreVal(slot_ptr, 0, child_ty, pay_val, flags, false);
+                        }
+                        const child_size = child_ty.abiSize(zcu);
+                        if (child_size > std.math.maxInt(i32)) return self.fail("wrap_opt_off");
+                        const one = try self.func.addIconst(self.gpa, self.cur_bb, .i8, 1);
+                        _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                            .store = .{ .ptr = slot_ptr, .val = one, .off = @intCast(child_size), .flags = subFlags(flags, child_size) },
+                        });
+                        self.vals[bi] = .{ .mem = .{ .ptr = slot_ptr, .ty = opt_ty } };
+                    }
+                },
+                .is_err, .is_non_err => {
+                    const un_op = datas[bi].un_op;
+                    const eu_ty = self.air.typeOf(un_op, ip);
+                    const eu_val = try self.lowerRef(un_op);
+                    const err_code = try self.emitErrCodeOfEu(eu_val, eu_ty);
+                    const err_sty = self.func.instConst(err_code).ty;
+                    const zero = try self.func.addIconst(self.gpa, self.cur_bb, err_sty, 0);
+                    const cond: ICmpCond = if (tag == .is_err) .ne else .eq;
+                    self.vals[bi] = .{ .scalar = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
+                        .icmp = .{ .cond = cond, .a = err_code, .b = zero },
+                    }) };
+                },
+                .is_err_ptr, .is_non_err_ptr => {
+                    const un_op = datas[bi].un_op;
+                    const eu_ptr_ty = self.air.typeOf(un_op, ip);
+                    const ptr_id = try self.lowerScalarRef(un_op);
+                    const err_code = try self.emitErrCodeOfEuPtr(ptr_id, eu_ptr_ty);
+                    const err_sty = self.func.instConst(err_code).ty;
+                    const zero = try self.func.addIconst(self.gpa, self.cur_bb, err_sty, 0);
+                    const cond: ICmpCond = if (tag == .is_err_ptr) .ne else .eq;
+                    self.vals[bi] = .{ .scalar = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
+                        .icmp = .{ .cond = cond, .a = err_code, .b = zero },
+                    }) };
+                },
+                .unwrap_errunion_err => {
+                    const ty_op = datas[bi].ty_op;
+                    const eu_ty = self.air.typeOf(ty_op.operand, ip);
+                    const eu_val = try self.lowerRef(ty_op.operand);
+                    self.vals[bi] = .{ .scalar = try self.emitErrCodeOfEu(eu_val, eu_ty) };
+                },
+                .unwrap_errunion_err_ptr => {
+                    const ty_op = datas[bi].ty_op;
+                    const eu_ptr_ty = self.air.typeOf(ty_op.operand, ip);
+                    const ptr_id = try self.lowerScalarRef(ty_op.operand);
+                    self.vals[bi] = .{ .scalar = try self.emitErrCodeOfEuPtr(ptr_id, eu_ptr_ty) };
+                },
+                .unwrap_errunion_payload => {
+                    const ty_op = datas[bi].ty_op;
+                    const eu_ty = self.air.typeOf(ty_op.operand, ip);
+                    const payload_ty = ty_op.ty;
+                    if (!payload_ty.hasRuntimeBits(zcu)) {
+                        self.vals[bi] = .void;
+                        continue;
+                    }
+                    const eu_val = try self.lowerRef(ty_op.operand);
+                    if (eu_val != .mem) return self.fail("unwrap_eu_pay_mem");
+                    const pay_off = codegen.errUnionPayloadOffset(payload_ty, zcu);
+                    if (pay_off > std.math.maxInt(i32)) return self.fail("unwrap_eu_pay_off");
+                    const al = eu_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+                    self.vals[bi] = try self.emitLoadVal(eu_val.mem.ptr, @intCast(pay_off), payload_ty, subFlags(memFlagsForAlign(al, false), pay_off));
+                },
+                .unwrap_errunion_payload_ptr => {
+                    const ty_op = datas[bi].ty_op;
+                    const eu_ptr_ty = self.air.typeOf(ty_op.operand, ip);
+                    if (!self.isSupportedScalarPtr(eu_ptr_ty) or !self.isSupportedScalarPtr(ty_op.ty)) return self.fail("unwrap_eu_pay_ptr_ty");
+                    const payload_ty = eu_ptr_ty.childType(zcu).errorUnionPayload(zcu);
+                    const ptr_id = try self.lowerScalarRef(ty_op.operand);
+                    const pay_off = codegen.errUnionPayloadOffset(payload_ty, zcu);
+                    self.vals[bi] = .{ .scalar = try self.emitPtrAddConst(ptr_id, pay_off) };
+                },
+                .errunion_payload_ptr_set => {
+                    const ty_op = datas[bi].ty_op;
+                    const eu_ptr_ty = self.air.typeOf(ty_op.operand, ip);
+                    if (!self.isSupportedScalarPtr(eu_ptr_ty) or !self.isSupportedScalarPtr(ty_op.ty)) return self.fail("eu_pay_ptr_set_ty");
+                    const payload_ty = eu_ptr_ty.childType(zcu).errorUnionPayload(zcu);
+                    const err_sty = self.errIntTy() orelse return self.fail("eu_set_err_sty");
+                    const ptr_id = try self.lowerScalarRef(ty_op.operand);
+                    const flags = try self.memFlagsForPtr(eu_ptr_ty);
+                    const err_off = codegen.errUnionErrorOffset(payload_ty, zcu);
+                    const pay_off = codegen.errUnionPayloadOffset(payload_ty, zcu);
+                    if (err_off > std.math.maxInt(i32)) return self.fail("eu_set_err_off");
+                    const zero = try self.func.addIconst(self.gpa, self.cur_bb, err_sty, 0);
+                    _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                        .store = .{ .ptr = ptr_id, .val = zero, .off = @intCast(err_off), .flags = subFlags(flags, err_off) },
+                    });
+                    self.vals[bi] = .{ .scalar = try self.emitPtrAddConst(ptr_id, pay_off) };
+                },
+                .wrap_errunion_err => {
+                    const ty_op = datas[bi].ty_op;
+                    const eu_ty = ty_op.ty;
+                    const payload_ty = eu_ty.errorUnionPayload(zcu);
+                    const err_id = try self.lowerScalarRef(ty_op.operand);
+                    if (!payload_ty.hasRuntimeBits(zcu)) {
+                        self.vals[bi] = .{ .scalar = err_id };
+                        continue;
+                    }
+                    const slot_ptr = try self.allocSlotForType(eu_ty);
+                    const al = eu_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+                    const flags = memFlagsForAlign(al, false);
+                    const err_off = codegen.errUnionErrorOffset(payload_ty, zcu);
+                    if (err_off > std.math.maxInt(i32)) return self.fail("wrap_eu_err_off");
+                    _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                        .store = .{ .ptr = slot_ptr, .val = err_id, .off = @intCast(err_off), .flags = subFlags(flags, err_off) },
+                    });
+                    self.vals[bi] = .{ .mem = .{ .ptr = slot_ptr, .ty = eu_ty } };
+                },
+                .wrap_errunion_payload => {
+                    const ty_op = datas[bi].ty_op;
+                    const eu_ty = ty_op.ty;
+                    const payload_ty = eu_ty.errorUnionPayload(zcu);
+                    const err_sty = self.errIntTy() orelse return self.fail("wrap_eu_pay_err_sty");
+                    const zero = try self.func.addIconst(self.gpa, self.cur_bb, err_sty, 0);
+                    if (!payload_ty.hasRuntimeBits(zcu)) {
+                        self.vals[bi] = .{ .scalar = zero };
+                        continue;
+                    }
+                    const slot_ptr = try self.allocSlotForType(eu_ty);
+                    const al = eu_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+                    const flags = memFlagsForAlign(al, false);
+                    const err_off = codegen.errUnionErrorOffset(payload_ty, zcu);
+                    const pay_off = codegen.errUnionPayloadOffset(payload_ty, zcu);
+                    if (err_off > std.math.maxInt(i32) or pay_off > std.math.maxInt(i32)) return self.fail("wrap_eu_pay_off");
+                    _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+                        .store = .{ .ptr = slot_ptr, .val = zero, .off = @intCast(err_off), .flags = subFlags(flags, err_off) },
+                    });
+                    const pay_val = try self.lowerRef(ty_op.operand);
+                    try self.emitStoreVal(slot_ptr, @intCast(pay_off), payload_ty, pay_val, subFlags(flags, pay_off), false);
+                    self.vals[bi] = .{ .mem = .{ .ptr = slot_ptr, .ty = eu_ty } };
+                },
+                .error_cast => {
+                    const ty_op = datas[bi].ty_op;
+                    const v = try self.lowerRef(ty_op.operand);
+                    // All Zig error sets share the global u16 error table; re-tag `.mem` with `ty_op.ty`.
+                    self.vals[bi] = switch (v) {
+                        .mem => |m| .{ .mem = .{ .ptr = m.ptr, .ty = ty_op.ty } },
+                        else => v,
+                    };
+                },
+                .@"try", .try_cold => {
+                    const unwrapped = self.air.unwrapTry(inst);
+                    const eu_ty = self.air.typeOf(unwrapped.error_union, ip);
+                    const payload_ty = eu_ty.errorUnionPayload(zcu);
+                    const eu_val = try self.lowerRef(unwrapped.error_union);
+                    const err_code = try self.emitErrCodeOfEu(eu_val, eu_ty);
+                    const err_sty = self.func.instConst(err_code).ty;
+                    const zero = try self.func.addIconst(self.gpa, self.cur_bb, err_sty, 0);
+                    const is_err = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
+                        .icmp = .{ .cond = .ne, .a = err_code, .b = zero },
+                    });
+                    const err_bb = try self.func.addBlock(self.gpa);
+                    const ok_bb = try self.func.addBlock(self.gpa);
+                    _ = try self.func.addBrIf(self.gpa, self.cur_bb, is_err, err_bb, &.{}, ok_bb, &.{});
+
+                    self.cur_bb = err_bb;
+                    self.terminated = false;
+                    try self.lowerBody(unwrapped.else_body);
+                    if (!self.terminated) return self.fail("try_else_unterm");
+
+                    self.cur_bb = ok_bb;
+                    self.terminated = false;
+                    if (!payload_ty.hasRuntimeBits(zcu)) {
+                        self.vals[bi] = .void;
+                    } else {
+                        if (eu_val != .mem) return self.fail("try_pay_mem");
+                        const pay_off = codegen.errUnionPayloadOffset(payload_ty, zcu);
+                        if (pay_off > std.math.maxInt(i32)) return self.fail("try_pay_off");
+                        const al = eu_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+                        self.vals[bi] = try self.emitLoadVal(eu_val.mem.ptr, @intCast(pay_off), payload_ty, subFlags(memFlagsForAlign(al, false), pay_off));
+                    }
+                },
+                .try_ptr, .try_ptr_cold => {
+                    const unwrapped = self.air.unwrapTryPtr(inst);
+                    const eu_ptr_ty = self.air.typeOf(unwrapped.error_union_ptr, ip);
+                    const eu_ty = eu_ptr_ty.childType(zcu);
+                    const payload_ty = eu_ty.errorUnionPayload(zcu);
+                    const ptr_id = try self.lowerScalarRef(unwrapped.error_union_ptr);
+                    const err_code = try self.emitErrCodeOfEuPtr(ptr_id, eu_ptr_ty);
+                    const err_sty = self.func.instConst(err_code).ty;
+                    const zero = try self.func.addIconst(self.gpa, self.cur_bb, err_sty, 0);
+                    const is_err = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
+                        .icmp = .{ .cond = .ne, .a = err_code, .b = zero },
+                    });
+                    const err_bb = try self.func.addBlock(self.gpa);
+                    const ok_bb = try self.func.addBlock(self.gpa);
+                    _ = try self.func.addBrIf(self.gpa, self.cur_bb, is_err, err_bb, &.{}, ok_bb, &.{});
+
+                    self.cur_bb = err_bb;
+                    self.terminated = false;
+                    try self.lowerBody(unwrapped.else_body);
+                    if (!self.terminated) return self.fail("try_ptr_else_unterm");
+
+                    self.cur_bb = ok_bb;
+                    self.terminated = false;
+                    const pay_off = codegen.errUnionPayloadOffset(payload_ty, zcu);
+                    self.vals[bi] = .{ .scalar = try self.emitPtrAddConst(ptr_id, pay_off) };
+                },
+                .int_cast, .int_cast_safe, .trunc => {
                     const ty_op = datas[bi].ty_op;
                     const src_ty = self.air.typeOf(ty_op.operand, ip);
                     const dst_ty = ty_op.ty;
-                    const src_sty = self.mapScalarType(src_ty) orelse return error.Unsupported;
-                    const dst_sty = self.mapScalarType(dst_ty) orelse return error.Unsupported;
-                    if (!src_sty.isInt() or !dst_sty.isInt()) return error.Unsupported;
-                    const a = try self.lowerScalarRef(ty_op.operand);
-                    const src_bits = src_sty.bitSize(self.target);
-                    const dst_bits = dst_sty.bitSize(self.target);
-                    if (src_bits == dst_bits) {
-                        self.vals[bi] = .{ .scalar = a };
-                    } else if (src_bits < dst_bits) {
-                        const op: ir.Opcode = if (self.isSignedIntType(src_ty)) .sext else .zext;
-                        const id = try self.func.appendInst(self.gpa, self.cur_bb, op, dst_sty, .{ .un = .{ .a = a } });
-                        self.vals[bi] = .{ .scalar = id };
-                    } else {
-                        const id = try self.func.appendInst(self.gpa, self.cur_bb, .trunc, dst_sty, .{ .un = .{ .a = a } });
-                        self.vals[bi] = .{ .scalar = id };
-                    }
+                    self.vals[bi] = try self.lowerIntCastOrTrunc(src_ty, dst_ty, ty_op.operand);
                 },
                 .bit_cast => {
                     const ty_op = datas[bi].ty_op;
                     const src_ty = self.air.typeOf(ty_op.operand, ip);
                     const dst_ty = ty_op.ty;
-                    if (!dst_ty.hasRuntimeBits(zcu)) {
-                        self.vals[bi] = .void;
-                        continue;
-                    }
-                    const src_sty = self.mapScalarType(src_ty) orelse return error.Unsupported;
-                    const dst_sty = self.mapScalarType(dst_ty) orelse return error.Unsupported;
-                    const a = try self.lowerScalarRef(ty_op.operand);
-                    if (src_sty == dst_sty) {
-                        self.vals[bi] = .{ .scalar = a };
-                    } else if (src_sty == .ptr and dst_sty.isInt()) {
-                        const id = try self.func.appendInst(self.gpa, self.cur_bb, .ptr_to_int, dst_sty, .{ .un = .{ .a = a } });
-                        self.vals[bi] = .{ .scalar = id };
-                    } else if (src_sty.isInt() and dst_sty == .ptr) {
-                        const id = try self.func.appendInst(self.gpa, self.cur_bb, .int_to_ptr, .ptr, .{ .un = .{ .a = a } });
-                        self.vals[bi] = .{ .scalar = id };
-                    } else if (src_sty != .ptr and dst_sty != .ptr and
-                        src_sty.bitSize(self.target) == dst_sty.bitSize(self.target))
-                    {
-                        const id = try self.func.appendInst(self.gpa, self.cur_bb, .bitcast, dst_sty, .{ .un = .{ .a = a } });
-                        self.vals[bi] = .{ .scalar = id };
-                    } else {
-                        return error.Unsupported;
-                    }
+                    self.vals[bi] = try self.lowerBitCast(src_ty, dst_ty, ty_op.operand);
+                },
+                .reduce, .reduce_optimized => {
+                    const red = datas[bi].reduce;
+                    const vec_ty = self.air.typeOf(red.operand, ip);
+                    const vt = self.mapVectorType(vec_ty) orelse return self.fail("reduce_ty");
+                    const rop: ir.VecRedOp = switch (red.operation) {
+                        .Add => .add,
+                        .And => .bit_and,
+                        .Or => .bit_or,
+                        .Xor => .bit_xor,
+                        else => return self.fail("reduce_op"),
+                    };
+                    const a = try self.lowerScalarRef(red.operand);
+                    const id = try self.func.appendInst(self.gpa, self.cur_bb, .vreduce, vt.elem.scalarType(), .{
+                        .vred = .{ .op = rop, .elem = vt.elem, .a = a },
+                    });
+                    self.vals[bi] = .{ .scalar = id };
                 },
                 .ptr_cast => {
                     const ty_op = datas[bi].ty_op;
                     const src_ty = self.air.typeOf(ty_op.operand, ip);
                     const dst_ty = ty_op.ty;
-                    if (self.isSliceType(src_ty) and self.isSliceType(dst_ty)) {
+                    if (self.isSliceRep(src_ty) and self.isSliceRep(dst_ty)) {
                         self.vals[bi] = try self.lowerRef(ty_op.operand);
-                    } else if (self.isSupportedScalarPtr(src_ty) and self.isSupportedScalarPtr(dst_ty)) {
+                    } else if ((self.isScalarPtrLike(src_ty) or self.isSupportedPackedPtr(src_ty)) and
+                        (self.isScalarPtrLike(dst_ty) or self.isSupportedPackedPtr(dst_ty)))
+                    {
                         const a = try self.lowerScalarRef(ty_op.operand);
                         self.vals[bi] = .{ .scalar = a };
                     } else {
-                        return error.Unsupported;
+                        return self.fail("ptr_cast_ty");
                     }
                 },
                 .int_from_ptr => {
                     const un_op = datas[bi].un_op;
                     const src_ty = self.air.typeOf(un_op, ip);
-                    if (!self.isSupportedScalarPtr(src_ty)) return error.Unsupported;
+                    if (!self.isScalarPtrLike(src_ty)) return self.fail("int_from_ptr_ty");
                     const a = try self.lowerScalarRef(un_op);
                     const id = try self.func.appendInst(self.gpa, self.cur_bb, .ptr_to_int, self.ptrIntTy(), .{ .un = .{ .a = a } });
                     self.vals[bi] = .{ .scalar = id };
                 },
                 .ptr_from_int => {
                     const ty_op = datas[bi].ty_op;
-                    if (!self.isSupportedScalarPtr(ty_op.ty)) return error.Unsupported;
+                    if (!self.isScalarPtrLike(ty_op.ty)) return self.fail("ptr_from_int_ty");
                     const a = try self.lowerScalarRef(ty_op.operand);
                     const id = try self.func.appendInst(self.gpa, self.cur_bb, .int_to_ptr, .ptr, .{ .un = .{ .a = a } });
                     self.vals[bi] = .{ .scalar = id };
@@ -812,8 +2083,8 @@ const LowerCtx = struct {
                 .float_from_int => {
                     const ty_op = datas[bi].ty_op;
                     const src_ty = self.air.typeOf(ty_op.operand, ip);
-                    const dst_sty = self.mapScalarType(ty_op.ty) orelse return error.Unsupported;
-                    if (!dst_sty.isFloat()) return error.Unsupported;
+                    const dst_sty = self.mapScalarType(ty_op.ty) orelse return self.fail("f2i_dst");
+                    if (!dst_sty.isFloat()) return self.fail("f2i_nonfloat");
                     const a = try self.lowerScalarRef(ty_op.operand);
                     const op: ir.Opcode = if (self.isSignedIntType(src_ty)) .int_to_float_s else .int_to_float_u;
                     const id = try self.func.appendInst(self.gpa, self.cur_bb, op, dst_sty, .{ .un = .{ .a = a } });
@@ -821,8 +2092,9 @@ const LowerCtx = struct {
                 },
                 .int_from_float, .int_from_float_optimized => {
                     const ty_op = datas[bi].ty_op;
-                    const dst_sty = self.mapScalarType(ty_op.ty) orelse return error.Unsupported;
-                    if (!dst_sty.isInt()) return error.Unsupported;
+                    if (self.oddUnsignedBits(ty_op.ty) != null) return self.fail("i2f_odd");
+                    const dst_sty = self.mapScalarType(ty_op.ty) orelse return self.fail("i2f_dst");
+                    if (!dst_sty.isInt()) return self.fail("i2f_nonint");
                     const a = try self.lowerScalarRef(ty_op.operand);
                     const op: ir.Opcode = if (self.isSignedIntType(ty_op.ty)) .float_to_int_s else .float_to_int_u;
                     const id = try self.func.appendInst(self.gpa, self.cur_bb, op, dst_sty, .{ .un = .{ .a = a } });
@@ -830,8 +2102,8 @@ const LowerCtx = struct {
                 },
                 .fpext, .fptrunc => {
                     const ty_op = datas[bi].ty_op;
-                    const dst_sty = self.mapScalarType(ty_op.ty) orelse return error.Unsupported;
-                    if (!dst_sty.isFloat()) return error.Unsupported;
+                    const dst_sty = self.mapScalarType(ty_op.ty) orelse return self.fail("fpcast_dst");
+                    if (!dst_sty.isFloat()) return self.fail("fpcast_nonfloat");
                     const a = try self.lowerScalarRef(ty_op.operand);
                     if (self.func.instConst(a).ty == dst_sty) {
                         self.vals[bi] = .{ .scalar = a };
@@ -859,23 +2131,128 @@ const LowerCtx = struct {
                     };
                     const base_ptr_ty = self.air.typeOf(base_ref, ip);
                     const res_ptr_ty = self.air.typeOfIndex(inst, ip);
-                    if (!self.isSupportedScalarPtr(base_ptr_ty) or !self.isSupportedScalarPtr(res_ptr_ty)) {
-                        return error.Unsupported;
+                    const base_ok = self.isSupportedScalarPtr(base_ptr_ty) or self.isSupportedPackedPtr(base_ptr_ty);
+                    const res_ok = self.isSupportedScalarPtr(res_ptr_ty) or self.isSupportedPackedPtr(res_ptr_ty);
+                    if (!base_ok or !res_ok) {
+                        return self.fail("sfp_ptr_ty");
                     }
                     const agg_ty = base_ptr_ty.childType(zcu);
-                    if (agg_ty.zigTypeTag(zcu) != .@"struct" or agg_ty.containerLayout(zcu) == .@"packed") {
-                        return error.Unsupported;
-                    }
-                    const off = agg_ty.structFieldOffset(field_idx, zcu);
+                    const off: u64 = switch (agg_ty.zigTypeTag(zcu)) {
+                        .@"struct" => if (agg_ty.containerLayout(zcu) != .@"packed")
+                            agg_ty.structFieldOffset(field_idx, zcu)
+                        else
+                            codegen.fieldOffset(base_ptr_ty, res_ptr_ty, field_idx, zcu),
+                        .@"union" => if (agg_ty.containerLayout(zcu) != .@"packed")
+                            agg_ty.unionGetLayout(zcu).payloadOffset()
+                        else
+                            codegen.fieldOffset(base_ptr_ty, res_ptr_ty, field_idx, zcu),
+                        else => return self.fail("sfp_agg_ty"),
+                    };
                     const base_id = try self.lowerScalarRef(base_ref);
                     const res_id = try self.emitPtrAddConst(base_id, off);
                     self.vals[bi] = .{ .scalar = res_id };
                 },
+                .field_parent_ptr => {
+                    const ty_pl = datas[bi].ty_pl;
+                    const extra = self.air.extraData(Air.FieldParentPtr, ty_pl.payload).data;
+                    const field_ptr_ty = self.air.typeOf(extra.field_ptr, ip);
+                    if (!self.isSupportedScalarPtr(field_ptr_ty) or !self.isSupportedScalarPtr(ty_pl.ty)) {
+                        return self.fail("fpp_ptr_ty");
+                    }
+                    const parent_ty = ty_pl.ty.childType(zcu);
+                    const off: u64 = switch (parent_ty.zigTypeTag(zcu)) {
+                        .@"struct" => if (parent_ty.containerLayout(zcu) != .@"packed")
+                            parent_ty.structFieldOffset(extra.field_index, zcu)
+                        else
+                            return self.fail("fpp_packed"),
+                        .@"union" => if (parent_ty.containerLayout(zcu) != .@"packed")
+                            parent_ty.unionGetLayout(zcu).payloadOffset()
+                        else
+                            return self.fail("fpp_packed_u"),
+                        else => return self.fail("fpp_parent"),
+                    };
+                    const base_id = try self.lowerScalarRef(extra.field_ptr);
+                    self.vals[bi] = .{ .scalar = try self.emitPtrSubConst(base_id, off) };
+                },
+                .agg_field_val => {
+                    const ty_pl = datas[bi].ty_pl;
+                    const sf = self.air.extraData(Air.StructField, ty_pl.payload).data;
+                    const field_ty = ty_pl.ty;
+                    if (!field_ty.hasRuntimeBits(zcu)) {
+                        self.vals[bi] = .void;
+                        continue;
+                    }
+                    const agg_ty = self.air.typeOf(sf.struct_operand, ip);
+                    const agg_val = try self.lowerRef(sf.struct_operand);
+                    self.vals[bi] = try self.lowerAggFieldVal(agg_ty, agg_val, sf.field_index, field_ty);
+                },
+                .aggregate_init => {
+                    const ty_pl = datas[bi].ty_pl;
+                    self.vals[bi] = try self.lowerAggregateInit(ty_pl.ty, ty_pl.payload);
+                },
+                .union_init => {
+                    const ty_pl = datas[bi].ty_pl;
+                    const extra = self.air.extraData(Air.UnionInit, ty_pl.payload).data;
+                    self.vals[bi] = try self.lowerUnionInit(ty_pl.ty, extra.field_index, extra.init);
+                },
+                .set_union_tag => {
+                    const bin = datas[bi].bin_op;
+                    const ptr_ty = self.air.typeOf(bin.lhs, ip);
+                    if (!self.isSupportedScalarPtr(ptr_ty)) return self.fail("set_utag_ptr");
+                    const u_ty = ptr_ty.childType(zcu);
+                    const layout = u_ty.unionGetLayout(zcu);
+                    if (layout.tag_size > 0) {
+                        const tag_ty = u_ty.unionTagType(zcu) orelse return self.fail("set_utag_notag");
+                        const tag_val = try self.lowerRef(bin.rhs);
+                        const ptr_id = try self.lowerScalarRef(bin.lhs);
+                        const flags = try self.memFlagsForPtr(ptr_ty);
+                        const tag_off = layout.tagOffset();
+                        if (tag_off > std.math.maxInt(i32)) return self.fail("set_utag_off");
+                        try self.emitStoreVal(ptr_id, @intCast(tag_off), tag_ty, tag_val, subFlags(flags, tag_off), false);
+                    }
+                    self.vals[bi] = .void;
+                },
+                .get_union_tag => {
+                    const ty_op = datas[bi].ty_op;
+                    const tag_ty = ty_op.ty;
+                    if (!tag_ty.hasRuntimeBits(zcu)) {
+                        self.vals[bi] = .void;
+                        continue;
+                    }
+                    const u_ty = self.air.typeOf(ty_op.operand, ip);
+                    const layout = u_ty.unionGetLayout(zcu);
+                    const u_val = try self.lowerRef(ty_op.operand);
+                    if (u_val != .mem) return self.fail("get_utag_mem");
+                    const tag_off = layout.tagOffset();
+                    if (tag_off > std.math.maxInt(i32)) return self.fail("get_utag_off");
+                    const al = u_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+                    self.vals[bi] = try self.emitLoadVal(u_val.mem.ptr, @intCast(tag_off), tag_ty, subFlags(memFlagsForAlign(al, false), tag_off));
+                },
+                .array_elem_val => {
+                    const bin = datas[bi].bin_op;
+                    const arr_ty = self.air.typeOf(bin.lhs, ip);
+                    if (arr_ty.zigTypeTag(zcu) != .array) return self.fail("arr_elem_nonarr");
+                    const elem_ty = arr_ty.childType(zcu);
+                    if (!elem_ty.hasRuntimeBits(zcu)) {
+                        self.vals[bi] = .void;
+                        continue;
+                    }
+                    const arr_val = try self.lowerRef(bin.lhs);
+                    if (arr_val != .mem) return self.fail("arr_elem_mem");
+                    const elem_size = elem_ty.abiSize(zcu);
+                    const idx_id = try self.lowerScalarRef(bin.rhs);
+                    const scaled = try self.emitScaledIndex(idx_id, elem_size);
+                    const elem_ptr = try self.func.appendInst(self.gpa, self.cur_bb, .ptr_add, .ptr, .{
+                        .bin = .{ .a = arr_val.mem.ptr, .b = scaled },
+                    });
+                    const al = elem_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+                    self.vals[bi] = try self.emitLoadVal(elem_ptr, 0, elem_ty, memFlagsForAlign(al, false));
+                },
                 .ptr_add, .ptr_sub => {
                     const ty_pl = datas[bi].ty_pl;
-                    if (!self.isSupportedScalarPtr(ty_pl.ty)) return error.Unsupported;
+                    if (!self.isSupportedScalarPtr(ty_pl.ty)) return self.fail("ptr_add_ty");
                     const extra = self.air.extraData(Air.Bin, ty_pl.payload).data;
-                    if (!self.isSupportedScalarPtr(self.air.typeOf(extra.lhs, ip))) return error.Unsupported;
+                    if (!self.isSupportedScalarPtr(self.air.typeOf(extra.lhs, ip))) return self.fail("ptr_add_lhs");
                     const elem_size = ty_pl.ty.childType(zcu).abiSize(zcu);
                     const base_id = try self.lowerScalarRef(extra.lhs);
                     if (elem_size == 0) {
@@ -886,7 +2263,7 @@ const LowerCtx = struct {
                         const rhs_val = Value.fromInterned(rhs_ip);
                         if (!rhs_val.isUndef(zcu)) {
                             const n_elems = rhs_val.toUnsignedInt(zcu);
-                            const byte_off = std.math.mul(u64, n_elems, elem_size) catch return error.Unsupported;
+                            const byte_off = std.math.mul(u64, n_elems, elem_size) catch return self.fail("ptr_add_ovf");
                             const res = if (tag == .ptr_add)
                                 try self.emitPtrAddConst(base_id, byte_off)
                             else
@@ -908,17 +2285,17 @@ const LowerCtx = struct {
                 },
                 .ptr_elem_ptr, .slice_elem_ptr => {
                     const ty_pl = datas[bi].ty_pl;
-                    if (!self.isSupportedScalarPtr(ty_pl.ty)) return error.Unsupported;
+                    if (!self.isSupportedScalarPtr(ty_pl.ty)) return self.fail("elem_ptr_ty");
                     const extra = self.air.extraData(Air.Bin, ty_pl.payload).data;
                     const base_ty = self.air.typeOf(extra.lhs, ip);
-                    if (tag == .ptr_elem_ptr and !self.isSupportedScalarPtr(base_ty)) return error.Unsupported;
-                    if (tag == .slice_elem_ptr and !self.isSliceType(base_ty)) return error.Unsupported;
+                    if (tag == .ptr_elem_ptr and !self.isSupportedScalarPtr(base_ty)) return self.fail("ptr_elem_base");
+                    if (tag == .slice_elem_ptr and !self.isSliceType(base_ty)) return self.fail("slice_elem_base");
                     const elem_size = ty_pl.ty.childType(zcu).abiSize(zcu);
                     const base_id: InstId = if (tag == .ptr_elem_ptr)
                         try self.lowerScalarRef(extra.lhs)
                     else switch (try self.lowerRef(extra.lhs)) {
                         .slice => |sl| sl.ptr,
-                        else => return error.Unsupported,
+                        else => return self.fail("slice_elem_val"),
                     };
                     if (elem_size == 0) {
                         self.vals[bi] = .{ .scalar = base_id };
@@ -934,14 +2311,13 @@ const LowerCtx = struct {
                 .ptr_elem_val, .slice_elem_val => {
                     const bin = datas[bi].bin_op;
                     const base_ty = self.air.typeOf(bin.lhs, ip);
-                    if (tag == .ptr_elem_val and !self.isSupportedScalarPtr(base_ty)) return error.Unsupported;
-                    if (tag == .slice_elem_val and !self.isSliceType(base_ty)) return error.Unsupported;
+                    if (tag == .ptr_elem_val and !self.isSupportedScalarPtr(base_ty)) return self.fail("ptr_eval_base");
+                    if (tag == .slice_elem_val and !self.isSliceType(base_ty)) return self.fail("slice_eval_base");
                     const elem_ty = base_ty.childType(zcu);
                     if (!elem_ty.hasRuntimeBits(zcu)) {
                         self.vals[bi] = .void;
                         continue;
                     }
-                    const elem_sty = self.mapScalarType(elem_ty) orelse return error.Unsupported;
                     const base_flags = try self.memFlagsForPtr(base_ty);
                     const elem_size = elem_ty.abiSize(zcu);
                     const stride_align: u64 = if (elem_size > 0) @as(u64, 1) << @intCast(@ctz(elem_size)) else 1;
@@ -951,20 +2327,17 @@ const LowerCtx = struct {
                         try self.lowerScalarRef(bin.lhs)
                     else switch (try self.lowerRef(bin.lhs)) {
                         .slice => |sl| sl.ptr,
-                        else => return error.Unsupported,
+                        else => return self.fail("slice_eval_sl"),
                     };
                     const idx_id = try self.lowerScalarRef(bin.rhs);
                     const scaled = try self.emitScaledIndex(idx_id, elem_size);
                     const elem_ptr = try self.func.appendInst(self.gpa, self.cur_bb, .ptr_add, .ptr, .{
                         .bin = .{ .a = base_id, .b = scaled },
                     });
-                    const ld = try self.func.appendInst(self.gpa, self.cur_bb, .load, elem_sty, .{
-                        .load = .{ .ptr = elem_ptr, .off = 0, .flags = flags },
-                    });
-                    self.vals[bi] = .{ .scalar = ld };
+                    self.vals[bi] = try self.emitLoadVal(elem_ptr, 0, elem_ty, flags);
                 },
                 .slice => {
-                    if (!self.isSliceType(datas[bi].ty_pl.ty)) return error.Unsupported;
+                    if (!self.isSliceType(datas[bi].ty_pl.ty)) return self.fail("slice_ty");
                     const extra = self.air.extraData(Air.Bin, datas[bi].ty_pl.payload).data;
                     const ptr_id = try self.lowerScalarRef(extra.lhs);
                     const len_id = try self.lowerScalarRef(extra.rhs);
@@ -972,23 +2345,23 @@ const LowerCtx = struct {
                 },
                 .slice_ptr => {
                     const sl = try self.lowerRef(datas[bi].ty_op.operand);
-                    if (sl != .slice) return error.Unsupported;
+                    if (sl != .slice) return self.fail("slice_ptr_op");
                     self.vals[bi] = .{ .scalar = sl.slice.ptr };
                 },
                 .slice_len => {
                     const sl = try self.lowerRef(datas[bi].ty_op.operand);
-                    if (sl != .slice) return error.Unsupported;
+                    if (sl != .slice) return self.fail("slice_len_op");
                     self.vals[bi] = .{ .scalar = sl.slice.len };
                 },
                 .ptr_slice_ptr_ptr => {
                     const ptr_ty = self.air.typeOf(datas[bi].ty_op.operand, ip);
-                    if (!self.isSupportedScalarPtr(ptr_ty)) return error.Unsupported;
+                    if (!self.isSupportedScalarPtr(ptr_ty)) return self.fail("pspp_ty");
                     const ptr_id = try self.lowerScalarRef(datas[bi].ty_op.operand);
                     self.vals[bi] = .{ .scalar = ptr_id };
                 },
                 .ptr_slice_len_ptr => {
                     const ptr_ty = self.air.typeOf(datas[bi].ty_op.operand, ip);
-                    if (!self.isSupportedScalarPtr(ptr_ty)) return error.Unsupported;
+                    if (!self.isSupportedScalarPtr(ptr_ty)) return self.fail("pslp_ty");
                     const ptr_id = try self.lowerScalarRef(datas[bi].ty_op.operand);
                     const res = try self.emitPtrAddConst(ptr_id, self.target.ptrBytes());
                     self.vals[bi] = .{ .scalar = res };
@@ -996,11 +2369,11 @@ const LowerCtx = struct {
                 .array_to_slice => {
                     const ty_op = datas[bi].ty_op;
                     const arr_ptr_ty = self.air.typeOf(ty_op.operand, ip);
-                    if (!self.isSupportedScalarPtr(arr_ptr_ty) or !self.isSliceType(ty_op.ty)) return error.Unsupported;
+                    if (!self.isSupportedScalarPtr(arr_ptr_ty) or !self.isSliceType(ty_op.ty)) return self.fail("a2s_ty");
                     const arr_ty = arr_ptr_ty.childType(zcu);
-                    if (arr_ty.zigTypeTag(zcu) != .array) return error.Unsupported;
+                    if (arr_ty.zigTypeTag(zcu) != .array) return self.fail("a2s_nonarr");
                     const arr_len = arr_ty.arrayLen(zcu);
-                    if (self.target.ptr_bits == 32 and arr_len > std.math.maxInt(u32)) return error.Unsupported;
+                    if (self.target.ptr_bits == 32 and arr_len > std.math.maxInt(u32)) return self.fail("a2s_len32");
                     const ptr_id = try self.lowerScalarRef(ty_op.operand);
                     const len_id = try self.func.addIconst(self.gpa, self.cur_bb, self.ptrIntTy(), arr_len);
                     self.vals[bi] = .{ .slice = .{ .ptr = ptr_id, .len = len_id } };
@@ -1015,20 +2388,28 @@ const LowerCtx = struct {
                     const cont_bb = try self.func.addBlock(self.gpa);
                     const res_kind: ResultKind, const res_val: LoweredVal = if (!blk_ty.hasRuntimeBits(zcu))
                         .{ .void, .void }
-                    else if (self.isSliceType(blk_ty)) blk: {
+                    else if (self.isSliceRep(blk_ty)) blk: {
                         const p = try self.func.addBlockParam(self.gpa, cont_bb, .ptr);
                         const l = try self.func.addBlockParam(self.gpa, cont_bb, self.ptrIntTy());
                         break :blk .{ .slice, .{ .slice = .{ .ptr = p, .len = l } } };
-                    } else blk: {
-                        const sty = self.mapScalarType(blk_ty) orelse return error.Unsupported;
+                    } else if (self.is128Int(blk_ty)) blk: {
+                        const lo = try self.func.addBlockParam(self.gpa, cont_bb, .i64);
+                        const hi = try self.func.addBlockParam(self.gpa, cont_bb, .i64);
+                        break :blk .{ .pair128, .{ .pair128 = .{ .lo = lo, .hi = hi } } };
+                    } else if (self.mapScalarType(blk_ty)) |sty| blk: {
                         const p = try self.func.addBlockParam(self.gpa, cont_bb, sty);
                         break :blk .{ .scalar, .{ .scalar = p } };
-                    };
+                    } else if (self.isSupportedMemType(blk_ty)) blk: {
+                        // Allocate dominating result slot; M5 SROA + mem2reg promotes it into pure SSA!
+                        const slot_ptr = try self.allocSlotForType(blk_ty);
+                        break :blk .{ .mem, .{ .mem = .{ .ptr = slot_ptr, .ty = blk_ty } } };
+                    } else return self.fail("block_res_ty");
 
                     try self.blocks.put(self.gpa, inst, .{
                         .cont_bb = cont_bb,
                         .result_kind = res_kind,
                         .result_val = res_val,
+                        .result_ty = blk_ty,
                     });
                     try self.lowerBody(child_body);
                     const bt = self.blocks.get(inst).?;
@@ -1037,7 +2418,6 @@ const LowerCtx = struct {
                     self.vals[bi] = bt.result_val;
                     self.cur_bb = cont_bb;
                     if (!bt.has_incoming) {
-                        // Dead continuation (all paths exited via return/outer br/trap/unreach).
                         _ = try self.func.appendInst(self.gpa, cont_bb, .unreach, .void, .{ .none = {} });
                         self.terminated = true;
                     } else {
@@ -1046,7 +2426,7 @@ const LowerCtx = struct {
                 },
                 .br => {
                     const br = datas[bi].br;
-                    const bt = self.blocks.getPtr(br.block_inst) orelse return error.Unsupported;
+                    const bt = self.blocks.getPtr(br.block_inst) orelse return self.fail("br_target");
                     bt.has_incoming = true;
                     switch (bt.result_kind) {
                         .void => {
@@ -1058,8 +2438,24 @@ const LowerCtx = struct {
                         },
                         .slice => {
                             const v = try self.lowerRef(br.operand);
-                            if (v != .slice) return error.Unsupported;
+                            if (v != .slice) return self.fail("br_slice");
                             _ = try self.func.addJmp(self.gpa, self.cur_bb, bt.cont_bb, &.{ v.slice.ptr, v.slice.len });
+                        },
+                        .pair128 => {
+                            const v = try self.lowerPair128Ref(br.operand);
+                            _ = try self.func.addJmp(self.gpa, self.cur_bb, bt.cont_bb, &.{ v.lo, v.hi });
+                        },
+                        .mem => {
+                            const res_ptr = bt.result_val.mem.ptr;
+                            const al = bt.result_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+                            const flags = memFlagsForAlign(al, false);
+                            if (br.operand.toInterned()) |op_ip| {
+                                try self.storeInternedConstInto(res_ptr, 0, op_ip, flags, false);
+                            } else {
+                                const v = try self.lowerRef(br.operand);
+                                try self.emitStoreVal(res_ptr, 0, bt.result_ty, v, flags, false);
+                            }
+                            _ = try self.func.addJmp(self.gpa, self.cur_bb, bt.cont_bb, &.{});
                         },
                     }
                     self.terminated = true;
@@ -1073,11 +2469,11 @@ const LowerCtx = struct {
                     self.terminated = false;
                     try self.lowerBody(child_body);
                     _ = self.loops.remove(inst);
-                    if (!self.terminated) return error.Unsupported;
+                    if (!self.terminated) return self.fail("loop_unterm");
                     self.terminated = true;
                 },
                 .repeat => {
-                    const hdr_bb = self.loops.get(datas[bi].repeat.loop_inst) orelse return error.Unsupported;
+                    const hdr_bb = self.loops.get(datas[bi].repeat.loop_inst) orelse return self.fail("repeat_target");
                     _ = try self.func.addJmp(self.gpa, self.cur_bb, hdr_bb, &.{});
                     self.terminated = true;
                 },
@@ -1091,66 +2487,39 @@ const LowerCtx = struct {
                     self.cur_bb = then_bb;
                     self.terminated = false;
                     try self.lowerBody(cb.then_body);
-                    if (!self.terminated) return error.Unsupported;
+                    if (!self.terminated) return self.fail("cond_br_then_unterm");
 
                     self.cur_bb = else_bb;
                     self.terminated = false;
                     try self.lowerBody(cb.else_body);
-                    if (!self.terminated) return error.Unsupported;
+                    if (!self.terminated) return self.fail("cond_br_else_unterm");
 
                     self.terminated = true;
                 },
                 .switch_br => {
-                    try self.lowerSwitchBr(inst);
+                    try self.lowerSwitchBr(inst, false);
+                },
+                .loop_switch_br => {
+                    try self.lowerSwitchBr(inst, true);
+                },
+                .switch_dispatch => {
+                    const br = datas[bi].br;
+                    const hdr_bb = self.loop_switches.get(br.block_inst) orelse return self.fail("sw_dispatch_target");
+                    const new_disc = try self.lowerScalarRef(br.operand);
+                    _ = try self.func.addJmp(self.gpa, self.cur_bb, hdr_bb, &.{new_disc});
+                    self.terminated = true;
                 },
                 .call, .call_never_tail, .call_never_inline => {
                     try self.lowerCall(inst);
                 },
                 .ret, .ret_safe => {
                     const op = datas[bi].un_op;
-                    const ret_ty = self.air.typeOf(op, ip);
-                    const is_safe = tag == .ret_safe;
-                    if (!ret_ty.hasRuntimeBits(zcu)) {
-                        _ = try self.func.addRet(self.gpa, self.cur_bb, &.{});
-                    } else if (self.isSliceType(ret_ty)) {
-                        const v = try self.lowerRef(op);
-                        if (v != .slice) return error.Unsupported;
-                        const p_val = try self.resolveSafeVal(is_safe, v.slice.ptr);
-                        const l_val = try self.resolveSafeVal(is_safe, v.slice.len);
-                        _ = try self.func.addRet(self.gpa, self.cur_bb, &.{ p_val, l_val });
-                    } else {
-                        const raw = try self.lowerScalarRef(op);
-                        const v = try self.resolveSafeVal(is_safe, raw);
-                        _ = try self.func.addRet(self.gpa, self.cur_bb, &.{v});
-                    }
+                    try self.lowerRet(op, tag == .ret_safe);
                     self.terminated = true;
                 },
                 .ret_load => {
                     const ptr_ref = datas[bi].un_op;
-                    const ptr_ty = self.air.typeOf(ptr_ref, ip);
-                    if (!self.isSupportedScalarPtr(ptr_ty)) return error.Unsupported;
-                    const ret_ty = ptr_ty.childType(zcu);
-                    if (!ret_ty.hasRuntimeBits(zcu)) {
-                        _ = try self.func.addRet(self.gpa, self.cur_bb, &.{});
-                    } else {
-                        const flags = try self.memFlagsForPtr(ptr_ty);
-                        const ptr_id = try self.lowerScalarRef(ptr_ref);
-                        if (self.isSliceType(ret_ty)) {
-                            const p = try self.func.appendInst(self.gpa, self.cur_bb, .load, .ptr, .{
-                                .load = .{ .ptr = ptr_id, .off = 0, .flags = flags },
-                            });
-                            const l = try self.func.appendInst(self.gpa, self.cur_bb, .load, self.ptrIntTy(), .{
-                                .load = .{ .ptr = ptr_id, .off = @intCast(self.target.ptrBytes()), .flags = self.sliceLenMemFlags(flags) },
-                            });
-                            _ = try self.func.addRet(self.gpa, self.cur_bb, &.{ p, l });
-                        } else {
-                            const sty = self.mapScalarType(ret_ty) orelse return error.Unsupported;
-                            const v = try self.func.appendInst(self.gpa, self.cur_bb, .load, sty, .{
-                                .load = .{ .ptr = ptr_id, .off = 0, .flags = flags },
-                            });
-                            _ = try self.func.addRet(self.gpa, self.cur_bb, &.{v});
-                        }
-                    }
+                    try self.lowerRetLoad(ptr_ref);
                     self.terminated = true;
                 },
                 .trap => {
@@ -1161,8 +2530,961 @@ const LowerCtx = struct {
                     _ = try self.func.appendInst(self.gpa, self.cur_bb, .unreach, .void, .{ .none = {} });
                     self.terminated = true;
                 },
-                else => return error.Unsupported,
+                else => return self.fail(@tagName(tag)),
             }
+        }
+    }
+
+    fn lowerPackedLoad(self: *LowerCtx, ptr_ref: Air.Inst.Ref, ptr_ty: Type, val_ty: Type) LowerError!LoweredVal {
+        const zcu = self.zcu;
+        const info = ptr_ty.ptrInfo(zcu);
+        const host_bytes = info.packed_offset.host_size;
+        const bit_off = info.packed_offset.bit_offset;
+        const host_sty = exactIntTyForBytes(host_bytes) orelse return self.fail("packed_load_host");
+        const dst_sty = self.mapScalarType(val_ty) orelse return self.fail("packed_load_dst");
+        if (!dst_sty.isInt()) return self.fail("packed_load_nonint");
+        const align_b = ptr_ty.ptrAlignment(zcu).toByteUnits() orelse 1;
+        const flags = memFlagsForAlign(align_b, ptr_ty.isVolatilePtr(zcu));
+        const ptr_id = try self.lowerScalarRef(ptr_ref);
+        const host_val = try self.func.appendInst(self.gpa, self.cur_bb, .load, host_sty, .{
+            .load = .{ .ptr = ptr_id, .off = 0, .flags = flags },
+        });
+        const shifted = if (bit_off == 0) host_val else blk: {
+            const sh_c = try self.func.addIconst(self.gpa, self.cur_bb, host_sty, bit_off);
+            break :blk try self.func.appendInst(self.gpa, self.cur_bb, .shr_u, host_sty, .{ .bin = .{ .a = host_val, .b = sh_c } });
+        };
+        const host_bits = host_sty.bitSize(self.target);
+        const dst_bits = dst_sty.bitSize(self.target);
+        var res = if (dst_bits == host_bits)
+            shifted
+        else if (dst_bits < host_bits)
+            try self.func.appendInst(self.gpa, self.cur_bb, .trunc, dst_sty, .{ .un = .{ .a = shifted } })
+        else
+            try self.func.appendInst(self.gpa, self.cur_bb, .zext, dst_sty, .{ .un = .{ .a = shifted } });
+        if (self.isSignedIntType(val_ty)) {
+            const fbits = val_ty.bitSize(zcu);
+            if (fbits < dst_bits) {
+                const lsh = try self.func.addIconst(self.gpa, self.cur_bb, dst_sty, dst_bits - fbits);
+                const up = try self.func.appendInst(self.gpa, self.cur_bb, .shl, dst_sty, .{ .bin = .{ .a = res, .b = lsh } });
+                res = try self.func.appendInst(self.gpa, self.cur_bb, .shr_s, dst_sty, .{ .bin = .{ .a = up, .b = lsh } });
+            }
+        } else {
+            res = try self.maskOddIfNeeded(res, val_ty, dst_sty);
+        }
+        return .{ .scalar = res };
+    }
+
+    fn lowerPackedStore(self: *LowerCtx, ptr_ref: Air.Inst.Ref, ptr_ty: Type, val_ref: Air.Inst.Ref, val_ty: Type, is_safe: bool) LowerError!void {
+        const zcu = self.zcu;
+        const info = ptr_ty.ptrInfo(zcu);
+        const host_bytes = info.packed_offset.host_size;
+        const bit_off = info.packed_offset.bit_offset;
+        const host_sty = exactIntTyForBytes(host_bytes) orelse return self.fail("packed_store_host");
+        const host_bits = host_sty.bitSize(self.target);
+        const fbits = val_ty.bitSize(zcu);
+        if (fbits == 0 or fbits + bit_off > host_bits) return self.fail("packed_store_bits");
+        const raw_val = try self.lowerScalarRef(val_ref);
+        var fv = try self.resolveSafeVal(is_safe, raw_val);
+        if (self.func.instConst(fv).ty == .ptr) {
+            fv = try self.func.appendInst(self.gpa, self.cur_bb, .ptr_to_int, self.ptrIntTy(), .{ .un = .{ .a = fv } });
+        }
+        const fsty = self.func.instConst(fv).ty;
+        if (!fsty.isInt()) return self.fail("packed_store_nonint");
+        const widened = if (fsty == host_sty)
+            fv
+        else if (fsty.bitSize(self.target) < host_bits)
+            try self.func.appendInst(self.gpa, self.cur_bb, .zext, host_sty, .{ .un = .{ .a = fv } })
+        else
+            try self.func.appendInst(self.gpa, self.cur_bb, .trunc, host_sty, .{ .un = .{ .a = fv } });
+        const fmask: u64 = if (fbits == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(fbits)) - 1;
+        const masked = if (fbits < host_bits) blk: {
+            const mc = try self.func.addIconst(self.gpa, self.cur_bb, host_sty, fmask);
+            break :blk try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, host_sty, .{ .bin = .{ .a = widened, .b = mc } });
+        } else widened;
+        const placed = if (bit_off == 0) masked else blk: {
+            const sh = try self.func.addIconst(self.gpa, self.cur_bb, host_sty, bit_off);
+            break :blk try self.func.appendInst(self.gpa, self.cur_bb, .shl, host_sty, .{ .bin = .{ .a = masked, .b = sh } });
+        };
+
+        const align_b = ptr_ty.ptrAlignment(zcu).toByteUnits() orelse 1;
+        const flags = memFlagsForAlign(align_b, ptr_ty.isVolatilePtr(zcu));
+        const ptr_id = try self.lowerScalarRef(ptr_ref);
+        const host_mask: u64 = if (host_bits == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(host_bits)) - 1;
+        const clear_mask: u64 = (~(fmask << @intCast(bit_off))) & host_mask;
+        const new_host = if (clear_mask == 0) placed else blk: {
+            const old = try self.func.appendInst(self.gpa, self.cur_bb, .load, host_sty, .{
+                .load = .{ .ptr = ptr_id, .off = 0, .flags = flags },
+            });
+            const cm = try self.func.addIconst(self.gpa, self.cur_bb, host_sty, clear_mask);
+            const cleared = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, host_sty, .{ .bin = .{ .a = old, .b = cm } });
+            break :blk try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, host_sty, .{ .bin = .{ .a = cleared, .b = placed } });
+        };
+        _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+            .store = .{ .ptr = ptr_id, .val = new_host, .off = 0, .flags = flags },
+        });
+    }
+
+    fn lowerArg(self: *LowerCtx, arg_ty: Type) LowerError!LoweredVal {
+        const zcu = self.zcu;
+        if (!arg_ty.hasRuntimeBits(zcu)) return .void;
+        if (arg_ty.isVector(zcu)) return self.fail("arg_vec");
+
+        // Float parameter: SSE reg if available, else stack.
+        if (arg_ty.zigTypeTag(zcu) == .float) {
+            const sty = self.mapScalarType(arg_ty) orelse return self.fail("arg_float_ty");
+            if (self.arg_fp_left >= 1) {
+                self.arg_fp_left -= 1;
+                return .{ .scalar = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), sty) };
+            }
+            const off = try self.allocIncomingStackArg(arg_ty);
+            const ptr_id = try self.func.appendInst(self.gpa, self.cur_bb, .arg_addr, .ptr, .{ .param_index = off });
+            const al = arg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+            return self.emitLoadVal(ptr_id, 0, arg_ty, memFlagsForAlign(al, false));
+        }
+
+        // Slice (or `?[]T`) parameter: 2 GP regs if >= 2 left, else stack (16B).
+        if (self.isSliceRep(arg_ty)) {
+            if (self.arg_gp_left >= 2) {
+                self.arg_gp_left -= 2;
+                const p = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), .ptr);
+                const l = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), self.ptrIntTy());
+                return .{ .slice = .{ .ptr = p, .len = l } };
+            }
+            const off = try self.allocIncomingStackArg(arg_ty);
+            const ptr_id = try self.func.appendInst(self.gpa, self.cur_bb, .arg_addr, .ptr, .{ .param_index = off });
+            return self.emitLoadVal(ptr_id, 0, arg_ty, memFlagsForAlign(self.target.ptrBytes(), false));
+        }
+
+        // Scalar GP parameter (<= 8 bytes).
+        if (self.mapScalarType(arg_ty)) |sty| {
+            if (self.arg_gp_left >= 1) {
+                self.arg_gp_left -= 1;
+                return .{ .scalar = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), sty) };
+            }
+            const off = try self.allocIncomingStackArg(arg_ty);
+            const ptr_id = try self.func.appendInst(self.gpa, self.cur_bb, .arg_addr, .ptr, .{ .param_index = off });
+            const al = arg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+            return self.emitLoadVal(ptr_id, 0, arg_ty, memFlagsForAlign(al, false));
+        }
+
+        // 128-bit integer parameter: always on stack in `.auto` (abiSize == 16 > 8).
+        if (self.is128Int(arg_ty)) {
+            const off = try self.allocIncomingStackArg(arg_ty);
+            const ptr_id = try self.func.appendInst(self.gpa, self.cur_bb, .arg_addr, .ptr, .{ .param_index = off });
+            const al = arg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+            return self.emitLoadVal(ptr_id, 0, arg_ty, memFlagsForAlign(al, false));
+        }
+
+        // Non-scalar `.mem` aggregate: <= 8B in GP reg if available, else stack!
+        if (self.isSupportedMemType(arg_ty)) {
+            const abi_size = arg_ty.abiSize(zcu);
+            if (abi_size <= self.target.ptrBytes() and self.arg_gp_left >= 1) {
+                self.arg_gp_left -= 1;
+                const reg_sty = intTyForBytes(abi_size) orelse return self.fail("arg_gp_agg_sz");
+                const p = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), reg_sty);
+                return self.unpackGpRegToMem(p, arg_ty);
+            }
+            const off = try self.allocIncomingStackArg(arg_ty);
+            const ptr_id = try self.func.appendInst(self.gpa, self.cur_bb, .arg_addr, .ptr, .{ .param_index = off });
+            return .{ .mem = .{ .ptr = ptr_id, .ty = arg_ty } };
+        }
+
+        return self.fail("arg_ty");
+    }
+
+    fn allocIncomingStackArg(self: *LowerCtx, param_ty: Type) LowerError!u32 {
+        const zcu = self.zcu;
+        const param_align: u64 = param_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+        if (param_align == 0 or !std.math.isPowerOfTwo(param_align)) return self.fail("arg_stack_align");
+        const aligned = std.mem.alignForward(u64, self.arg_stack_off, param_align);
+        const end = std.math.add(u64, aligned, param_ty.abiSize(zcu)) catch return self.fail("arg_stack_ovf");
+        if (end > std.math.maxInt(i32) - 64) return self.fail("arg_stack_huge");
+        self.arg_stack_off = @intCast(end);
+        return @intCast(aligned);
+    }
+
+    fn lowerRet(self: *LowerCtx, op: Air.Inst.Ref, is_safe: bool) LowerError!void {
+        const zcu = self.zcu;
+        const ret_ty = self.fn_ret_ty;
+        switch (self.fn_ret_abi) {
+            .none => {
+                _ = try self.func.addRet(self.gpa, self.cur_bb, &.{});
+            },
+            .scalar => {
+                const raw = try self.lowerScalarRef(op);
+                const v = try self.resolveSafeVal(is_safe, raw);
+                _ = try self.func.addRet(self.gpa, self.cur_bb, &.{v});
+            },
+            .slice => {
+                const v = try self.lowerRef(op);
+                if (v != .slice) return self.fail("ret_slice");
+                const p_val = try self.resolveSafeVal(is_safe, v.slice.ptr);
+                const l_val = try self.resolveSafeVal(is_safe, v.slice.len);
+                _ = try self.func.addRet(self.gpa, self.cur_bb, &.{ p_val, l_val });
+            },
+            .gp_agg => {
+                const ptr_id = if (is_safe and op.toInterned() != null) blk: {
+                    const op_ip = op.toInterned().?;
+                    const tmp_ptr = try self.allocSlotForType(ret_ty);
+                    const al = ret_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+                    try self.storeInternedConstInto(tmp_ptr, 0, op_ip, memFlagsForAlign(al, false), true);
+                    break :blk tmp_ptr;
+                } else blk: {
+                    const v = try self.lowerRef(op);
+                    if (v != .mem) return self.fail("ret_gp_agg");
+                    break :blk v.mem.ptr;
+                };
+                const packed_reg = try self.packMemToGpReg(ptr_id, ret_ty);
+                _ = try self.func.addRet(self.gpa, self.cur_bb, &.{packed_reg});
+            },
+            .sret => {
+                assert(self.sret_ptr != .none);
+                const al = ret_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+                const flags = memFlagsForAlign(al, false);
+                if (op.toInterned()) |op_ip| {
+                    if (self.isSupportedMemType(ret_ty)) {
+                        try self.storeInternedConstInto(self.sret_ptr, 0, op_ip, flags, is_safe);
+                        _ = try self.func.addRet(self.gpa, self.cur_bb, &.{self.sret_ptr});
+                        return;
+                    }
+                }
+                const v = try self.lowerRef(op);
+                try self.emitStoreVal(self.sret_ptr, 0, ret_ty, v, flags, is_safe);
+                _ = try self.func.addRet(self.gpa, self.cur_bb, &.{self.sret_ptr});
+            },
+        }
+    }
+
+    fn lowerRetLoad(self: *LowerCtx, ptr_ref: Air.Inst.Ref) LowerError!void {
+        const zcu = self.zcu;
+        const ptr_ty = self.air.typeOf(ptr_ref, self.ip);
+        if (!self.isSupportedScalarPtr(ptr_ty)) return self.fail("ret_load_ptr");
+        const ret_ty = ptr_ty.childType(zcu);
+        switch (self.fn_ret_abi) {
+            .none => {
+                _ = try self.func.addRet(self.gpa, self.cur_bb, &.{});
+            },
+            .sret => {
+                const ptr_id = try self.lowerScalarRef(ptr_ref);
+                _ = try self.func.addRet(self.gpa, self.cur_bb, &.{ptr_id});
+            },
+            .gp_agg => {
+                const ptr_id = try self.lowerScalarRef(ptr_ref);
+                const packed_reg = try self.packMemToGpReg(ptr_id, ret_ty);
+                _ = try self.func.addRet(self.gpa, self.cur_bb, &.{packed_reg});
+            },
+            .slice => {
+                const flags = try self.memFlagsForPtr(ptr_ty);
+                const ptr_id = try self.lowerScalarRef(ptr_ref);
+                const p = try self.func.appendInst(self.gpa, self.cur_bb, .load, .ptr, .{
+                    .load = .{ .ptr = ptr_id, .off = 0, .flags = flags },
+                });
+                const l = try self.func.appendInst(self.gpa, self.cur_bb, .load, self.ptrIntTy(), .{
+                    .load = .{ .ptr = ptr_id, .off = @intCast(self.target.ptrBytes()), .flags = self.sliceLenMemFlags(flags) },
+                });
+                _ = try self.func.addRet(self.gpa, self.cur_bb, &.{ p, l });
+            },
+            .scalar => {
+                const flags = try self.memFlagsForPtr(ptr_ty);
+                const ptr_id = try self.lowerScalarRef(ptr_ref);
+                const sty = self.mapScalarType(ret_ty) orelse return self.fail("ret_load_scalar");
+                const v = try self.func.appendInst(self.gpa, self.cur_bb, .load, sty, .{
+                    .load = .{ .ptr = ptr_id, .off = 0, .flags = flags },
+                });
+                _ = try self.func.addRet(self.gpa, self.cur_bb, &.{v});
+            },
+        }
+    }
+
+    fn lowerAggFieldVal(self: *LowerCtx, agg_ty: Type, agg_val: LoweredVal, field_idx: u32, field_ty: Type) LowerError!LoweredVal {
+        const zcu = self.zcu;
+        if (agg_ty.zigTypeTag(zcu) == .@"struct" and agg_ty.containerLayout(zcu) == .@"packed") {
+            // Packed struct: extract bitfield from scalar backing integer!
+            if (agg_val != .scalar) return self.fail("afv_packed_nonscalar");
+            const loaded = zcu.typeToPackedStruct(agg_ty) orelse return self.fail("afv_packed_load");
+            const bit_off = zcu.structPackedFieldBitOffset(loaded, field_idx);
+            const back_id = agg_val.scalar;
+            const back_sty = self.func.instConst(back_id).ty;
+            const dst_sty = self.mapScalarType(field_ty) orelse return self.fail("afv_packed_dst");
+            if (!dst_sty.isInt()) return self.fail("afv_packed_nonint");
+            const shifted = if (bit_off == 0) back_id else blk: {
+                const sh_c = try self.func.addIconst(self.gpa, self.cur_bb, back_sty, bit_off);
+                break :blk try self.func.appendInst(self.gpa, self.cur_bb, .shr_u, back_sty, .{ .bin = .{ .a = back_id, .b = sh_c } });
+            };
+            const src_bits = back_sty.bitSize(self.target);
+            const dst_bits = dst_sty.bitSize(self.target);
+            var res = if (dst_bits == src_bits)
+                shifted
+            else if (dst_bits < src_bits)
+                try self.func.appendInst(self.gpa, self.cur_bb, .trunc, dst_sty, .{ .un = .{ .a = shifted } })
+            else
+                try self.func.appendInst(self.gpa, self.cur_bb, .zext, dst_sty, .{ .un = .{ .a = shifted } });
+            if (self.isSignedIntType(field_ty)) {
+                const fbits = field_ty.intInfo(zcu).bits;
+                if (fbits < dst_bits) {
+                    const lsh = try self.func.addIconst(self.gpa, self.cur_bb, dst_sty, dst_bits - fbits);
+                    const up = try self.func.appendInst(self.gpa, self.cur_bb, .shl, dst_sty, .{ .bin = .{ .a = res, .b = lsh } });
+                    res = try self.func.appendInst(self.gpa, self.cur_bb, .shr_s, dst_sty, .{ .bin = .{ .a = up, .b = lsh } });
+                }
+            } else {
+                res = try self.maskOddIfNeeded(res, field_ty, dst_sty);
+            }
+            return .{ .scalar = res };
+        }
+
+        if (agg_val != .mem) return self.fail("afv_nonmem");
+        const off: u64 = switch (agg_ty.zigTypeTag(zcu)) {
+            .@"struct" => agg_ty.structFieldOffset(field_idx, zcu),
+            .@"union" => agg_ty.unionGetLayout(zcu).payloadOffset(),
+            else => return self.fail("afv_agg_ty"),
+        };
+        if (off > std.math.maxInt(i32)) return self.fail("afv_off");
+        const al = agg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+        return self.emitLoadVal(agg_val.mem.ptr, @intCast(off), field_ty, subFlags(memFlagsForAlign(al, false), off));
+    }
+
+    fn lowerAggregateInit(self: *LowerCtx, agg_ty: Type, payload: u32) LowerError!LoweredVal {
+        const zcu = self.zcu;
+        if (!agg_ty.hasRuntimeBits(zcu)) return .void;
+        if (agg_ty.isVector(zcu)) return self.fail("agg_init_vec");
+
+        switch (agg_ty.zigTypeTag(zcu)) {
+            .@"struct" => {
+                const field_count = agg_ty.structFieldCount(zcu);
+                const elems: []const Air.Inst.Ref = @ptrCast(self.air.extra.items[payload..][0..field_count]);
+                if (agg_ty.containerLayout(zcu) == .@"packed") {
+                    const back_ty = agg_ty.backingIntType(zcu);
+                    const back_sty = self.mapScalarType(back_ty) orelse return self.fail("agg_init_packed_ty");
+                    const loaded = zcu.typeToPackedStruct(agg_ty) orelse return self.fail("agg_init_packed_load");
+                    var acc = try self.func.addIconst(self.gpa, self.cur_bb, back_sty, 0);
+                    for (elems, 0..) |elem_ref, fi| {
+                        const fty = agg_ty.fieldType(fi, zcu);
+                        if (!fty.hasRuntimeBits(zcu)) continue;
+                        const bit_off = zcu.structPackedFieldBitOffset(loaded, @intCast(fi));
+                        var fv = try self.lowerScalarRef(elem_ref);
+                        const fsty = self.func.instConst(fv).ty;
+                        if (fsty == .ptr) {
+                            fv = try self.func.appendInst(self.gpa, self.cur_bb, .ptr_to_int, self.ptrIntTy(), .{ .un = .{ .a = fv } });
+                        }
+                        const cur_sty = self.func.instConst(fv).ty;
+                        if (!cur_sty.isInt()) return self.fail("agg_init_packed_field");
+                        const widened = if (cur_sty == back_sty)
+                            fv
+                        else if (cur_sty.bitSize(self.target) < back_sty.bitSize(self.target))
+                            try self.func.appendInst(self.gpa, self.cur_bb, .zext, back_sty, .{ .un = .{ .a = fv } })
+                        else
+                            try self.func.appendInst(self.gpa, self.cur_bb, .trunc, back_sty, .{ .un = .{ .a = fv } });
+                        const fbits = fty.bitSize(zcu);
+                        const masked = if (fbits < back_sty.bitSize(self.target)) blk: {
+                            const m = try self.func.addIconst(self.gpa, self.cur_bb, back_sty, (@as(u64, 1) << @intCast(fbits)) - 1);
+                            break :blk try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, back_sty, .{ .bin = .{ .a = widened, .b = m } });
+                        } else widened;
+                        const placed = if (bit_off == 0) masked else blk: {
+                            const sh = try self.func.addIconst(self.gpa, self.cur_bb, back_sty, bit_off);
+                            break :blk try self.func.appendInst(self.gpa, self.cur_bb, .shl, back_sty, .{ .bin = .{ .a = masked, .b = sh } });
+                        };
+                        acc = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, back_sty, .{ .bin = .{ .a = acc, .b = placed } });
+                    }
+                    return .{ .scalar = acc };
+                }
+
+                const slot_ptr = try self.allocSlotForType(agg_ty);
+                const al = agg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+                const flags = memFlagsForAlign(al, false);
+                for (elems, 0..) |elem_ref, fi| {
+                    const fty = agg_ty.fieldType(fi, zcu);
+                    if (!fty.hasRuntimeBits(zcu)) continue;
+                    const off = agg_ty.structFieldOffset(fi, zcu);
+                    if (off > std.math.maxInt(i32)) return self.fail("agg_init_off");
+                    const ev = try self.lowerRef(elem_ref);
+                    try self.emitStoreVal(slot_ptr, @intCast(off), fty, ev, subFlags(flags, off), false);
+                }
+                return .{ .mem = .{ .ptr = slot_ptr, .ty = agg_ty } };
+            },
+            .array => {
+                const arr_len: usize = @intCast(agg_ty.arrayLen(zcu));
+                const elem_ty = agg_ty.childType(zcu);
+                const elem_size = elem_ty.abiSize(zcu);
+                const elems: []const Air.Inst.Ref = @ptrCast(self.air.extra.items[payload..][0..arr_len]);
+                const slot_ptr = try self.allocSlotForType(agg_ty);
+                const al = agg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+                const flags = memFlagsForAlign(al, false);
+                for (elems, 0..) |elem_ref, idx| {
+                    const off = idx * elem_size;
+                    if (off > std.math.maxInt(i32)) return self.fail("arr_init_off");
+                    const ev = try self.lowerRef(elem_ref);
+                    try self.emitStoreVal(slot_ptr, @intCast(off), elem_ty, ev, subFlags(flags, off), false);
+                }
+                if (agg_ty.sentinel(zcu)) |sent| {
+                    const sent_off = arr_len * elem_size;
+                    try self.storeInternedConstInto(slot_ptr, sent_off, sent.toIntern(), flags, false);
+                }
+                return .{ .mem = .{ .ptr = slot_ptr, .ty = agg_ty } };
+            },
+            else => return self.fail("agg_init_ty"),
+        }
+    }
+
+    fn lowerUnionInit(self: *LowerCtx, u_ty: Type, field_idx: u32, init_ref: Air.Inst.Ref) LowerError!LoweredVal {
+        const zcu = self.zcu;
+        if (u_ty.containerLayout(zcu) == .@"packed") return self.fail("union_init_packed");
+        const layout = u_ty.unionGetLayout(zcu);
+        const slot_ptr = try self.allocSlotForType(u_ty);
+        const al = u_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+        const flags = memFlagsForAlign(al, false);
+
+        const init_ty = self.air.typeOf(init_ref, self.ip);
+        if (init_ty.hasRuntimeBits(zcu)) {
+            const pay_off = layout.payloadOffset();
+            if (pay_off > std.math.maxInt(i32)) return self.fail("uinit_pay_off");
+            const iv = try self.lowerRef(init_ref);
+            try self.emitStoreVal(slot_ptr, @intCast(pay_off), init_ty, iv, subFlags(flags, pay_off), false);
+        }
+
+        if (layout.tag_size > 0) {
+            const tag_ty = u_ty.unionTagType(zcu) orelse return self.fail("uinit_notag");
+            const tag_val = try self.pt.enumValueFieldIndex(tag_ty, field_idx);
+            const tag_off = layout.tagOffset();
+            try self.storeInternedConstInto(slot_ptr, tag_off, tag_val.toIntern(), flags, false);
+        }
+
+        return .{ .mem = .{ .ptr = slot_ptr, .ty = u_ty } };
+    }
+
+    fn lowerMemcpy(self: *LowerCtx, lhs_ref: Air.Inst.Ref, rhs_ref: Air.Inst.Ref) LowerError!void {
+        const zcu = self.zcu;
+        const ip = self.ip;
+        const dst_ty = self.air.typeOf(lhs_ref, ip);
+        const src_ty = self.air.typeOf(rhs_ref, ip);
+        const elem_ty: Type = switch (dst_ty.ptrSize(zcu)) {
+            .slice => dst_ty.childType(zcu),
+            .one => dst_ty.childType(zcu).childType(zcu),
+            else => return self.fail("memcpy_dst_ptr"),
+        };
+        const elem_size = elem_ty.abiSize(zcu);
+        if (elem_size == 0) return;
+
+        const dst_ptr: InstId, const count_opt: ?InstId, const const_count: ?u64 = switch (dst_ty.ptrSize(zcu)) {
+            .slice => blk: {
+                const sl = try self.lowerRef(lhs_ref);
+                if (sl != .slice) return self.fail("memcpy_dst_sl");
+                break :blk .{ sl.slice.ptr, sl.slice.len, null };
+            },
+            .one => .{ try self.lowerScalarRef(lhs_ref), null, dst_ty.childType(zcu).arrayLen(zcu) },
+            else => unreachable,
+        };
+        const src_ptr: InstId = switch (src_ty.ptrSize(zcu)) {
+            .slice => blk: {
+                const sl = try self.lowerRef(rhs_ref);
+                if (sl != .slice) return self.fail("memcpy_src_sl");
+                break :blk sl.slice.ptr;
+            },
+            else => try self.lowerScalarRef(rhs_ref),
+        };
+
+        const dst_flags = try self.memFlagsForPtr(dst_ty);
+        const src_flags = try self.memFlagsForPtr(src_ty);
+        if (const_count) |n| {
+            const total = std.math.mul(u64, n, elem_size) catch return self.fail("memcpy_const_ovf");
+            try self.emitCopyBytes(dst_ptr, src_ptr, total, dst_flags, src_flags);
+            return;
+        }
+        const byte_len = try self.emitScaledIndex(count_opt.?, elem_size);
+        _ = try self.func.appendInst(self.gpa, self.cur_bb, .memcpy, .void, .{
+            .mem_op = .{
+                .dst = dst_ptr,
+                .src_or_byte = src_ptr,
+                .len = byte_len,
+                .flags = memFlagsForAlign(@min(dst_flags.alignment(), src_flags.alignment()), dst_flags.is_volatile or src_flags.is_volatile),
+            },
+        });
+    }
+
+    fn lowerMemset(self: *LowerCtx, lhs_ref: Air.Inst.Ref, rhs_ref: Air.Inst.Ref, is_safe: bool) LowerError!void {
+        const zcu = self.zcu;
+        const ip = self.ip;
+        const dst_ty = self.air.typeOf(lhs_ref, ip);
+        const elem_ty = self.air.typeOf(rhs_ref, ip);
+        const elem_size = elem_ty.abiSize(zcu);
+        if (elem_size == 0) return;
+
+        const is_undef = if (rhs_ref.toInterned()) |rip| Value.fromInterned(rip).isUndef(zcu) else false;
+        if (is_undef and !is_safe) return;
+
+        const dst_ptr: InstId, const count_opt: ?InstId, const const_count: ?u64 = switch (dst_ty.ptrSize(zcu)) {
+            .slice => blk: {
+                const sl = try self.lowerRef(lhs_ref);
+                if (sl != .slice) return self.fail("memset_dst_sl");
+                break :blk .{ sl.slice.ptr, sl.slice.len, null };
+            },
+            .one => .{ try self.lowerScalarRef(lhs_ref), null, dst_ty.childType(zcu).arrayLen(zcu) },
+            else => return self.fail("memset_dst_ptr"),
+        };
+        const dst_flags = try self.memFlagsForPtr(dst_ty);
+
+        if (is_undef and is_safe) {
+            if (const_count) |n| {
+                const total = std.math.mul(u64, n, elem_size) catch return self.fail("memset_ovf");
+                try self.emitFillConstBytes(dst_ptr, 0xaa, total, dst_flags);
+                return;
+            }
+            const byte_len = try self.emitScaledIndex(count_opt.?, elem_size);
+            const poison = try self.func.addIconst(self.gpa, self.cur_bb, .i8, 0xaa);
+            _ = try self.func.appendInst(self.gpa, self.cur_bb, .memset, .void, .{
+                .mem_op = .{ .dst = dst_ptr, .src_or_byte = poison, .len = byte_len, .flags = dst_flags },
+            });
+            return;
+        }
+
+        if (elem_size == 1) {
+            const raw_byte = try self.lowerScalarRef(rhs_ref);
+            const byte_val = if (self.func.instConst(raw_byte).ty == .i8)
+                raw_byte
+            else if (self.func.instConst(raw_byte).ty == .i1)
+                try self.func.appendInst(self.gpa, self.cur_bb, .zext, .i8, .{ .un = .{ .a = raw_byte } })
+            else
+                return self.fail("memset_byte_ty");
+            const len_id = if (const_count) |n|
+                try self.func.addIconst(self.gpa, self.cur_bb, self.ptrIntTy(), n)
+            else
+                count_opt.?;
+            _ = try self.func.appendInst(self.gpa, self.cur_bb, .memset, .void, .{
+                .mem_op = .{ .dst = dst_ptr, .src_or_byte = byte_val, .len = len_id, .flags = dst_flags },
+            });
+            return;
+        }
+
+        // Multi-byte element memset: emit a small counted loop storing `elem_val`!
+        const elem_val = try self.lowerRef(rhs_ref);
+        const total_count = if (const_count) |n|
+            try self.func.addIconst(self.gpa, self.cur_bb, self.ptrIntTy(), n)
+        else
+            count_opt.?;
+        const zero = try self.func.addIconst(self.gpa, self.cur_bb, self.ptrIntTy(), 0);
+        const one = try self.func.addIconst(self.gpa, self.cur_bb, self.ptrIntTy(), 1);
+        const hdr_bb = try self.func.addBlock(self.gpa);
+        const body_bb = try self.func.addBlock(self.gpa);
+        const exit_bb = try self.func.addBlock(self.gpa);
+        const idx_p = try self.func.addBlockParam(self.gpa, hdr_bb, self.ptrIntTy());
+
+        _ = try self.func.addJmp(self.gpa, self.cur_bb, hdr_bb, &.{zero});
+
+        self.cur_bb = hdr_bb;
+        const cond = try self.func.appendInst(self.gpa, hdr_bb, .icmp, .i1, .{
+            .icmp = .{ .cond = .ult, .a = idx_p, .b = total_count },
+        });
+        _ = try self.func.addBrIf(self.gpa, hdr_bb, cond, body_bb, &.{}, exit_bb, &.{});
+
+        self.cur_bb = body_bb;
+        const scaled = try self.emitScaledIndex(idx_p, elem_size);
+        const ep = try self.func.appendInst(self.gpa, body_bb, .ptr_add, .ptr, .{
+            .bin = .{ .a = dst_ptr, .b = scaled },
+        });
+        const stride_align: u64 = @as(u64, 1) << @intCast(@ctz(elem_size));
+        try self.emitStoreVal(ep, 0, elem_ty, elem_val, memFlagsForAlign(@min(dst_flags.alignment(), stride_align), dst_flags.is_volatile), is_safe);
+        const next_idx = try self.func.appendInst(self.gpa, body_bb, .add, self.ptrIntTy(), .{
+            .bin = .{ .a = idx_p, .b = one },
+        });
+        _ = try self.func.addJmp(self.gpa, body_bb, hdr_bb, &.{next_idx});
+
+        self.cur_bb = exit_bb;
+    }
+
+    fn lowerIntCastOrTrunc(self: *LowerCtx, src_ty: Type, dst_ty: Type, op_ref: Air.Inst.Ref) LowerError!LoweredVal {
+        // 128-bit conversions
+        const src_128 = self.is128Int(src_ty);
+        const dst_128 = self.is128Int(dst_ty);
+        if (src_128 and dst_128) {
+            return self.lowerRef(op_ref);
+        }
+        if (src_128) {
+            const p = try self.lowerPair128Ref(op_ref);
+            const dst_sty = self.mapScalarType(dst_ty) orelse return self.fail("trunc128_dst");
+            if (!dst_sty.isInt()) return self.fail("trunc128_nonint");
+            var res = if (dst_sty == .i64)
+                p.lo
+            else
+                try self.func.appendInst(self.gpa, self.cur_bb, .trunc, dst_sty, .{ .un = .{ .a = p.lo } });
+            res = try self.maskOddIfNeeded(res, dst_ty, dst_sty);
+            return .{ .scalar = res };
+        }
+        if (dst_128) {
+            const src_sty = self.mapScalarType(src_ty) orelse return self.fail("widen128_src");
+            if (!src_sty.isInt()) return self.fail("widen128_nonint");
+            const a = try self.lowerScalarRef(op_ref);
+            const signed = self.isSignedIntType(src_ty);
+            const lo = if (src_sty == .i64)
+                a
+            else
+                try self.func.appendInst(self.gpa, self.cur_bb, if (signed) .sext else .zext, .i64, .{ .un = .{ .a = a } });
+            const hi = if (signed) blk: {
+                const c63 = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 63);
+                break :blk try self.func.appendInst(self.gpa, self.cur_bb, .shr_s, .i64, .{ .bin = .{ .a = lo, .b = c63 } });
+            } else try self.func.addIconst(self.gpa, self.cur_bb, .i64, 0);
+            return .{ .pair128 = .{ .lo = lo, .hi = hi } };
+        }
+
+        const src_sty = self.mapScalarType(src_ty) orelse return self.fail("icast_src");
+        const dst_sty = self.mapScalarType(dst_ty) orelse return self.fail("icast_dst");
+        if (!src_sty.isInt() or !dst_sty.isInt()) return self.fail("icast_nonint");
+        const a = try self.lowerScalarRef(op_ref);
+        const src_bits = src_sty.bitSize(self.target);
+        const dst_bits = dst_sty.bitSize(self.target);
+        var res = if (src_bits == dst_bits)
+            a
+        else if (src_bits < dst_bits) blk: {
+            const op: ir.Opcode = if (self.isSignedIntType(src_ty)) .sext else .zext;
+            break :blk try self.func.appendInst(self.gpa, self.cur_bb, op, dst_sty, .{ .un = .{ .a = a } });
+        } else try self.func.appendInst(self.gpa, self.cur_bb, .trunc, dst_sty, .{ .un = .{ .a = a } });
+        res = try self.maskOddIfNeeded(res, dst_ty, dst_sty);
+        return .{ .scalar = res };
+    }
+
+    fn lowerBitCast(self: *LowerCtx, src_ty: Type, dst_ty: Type, op_ref: Air.Inst.Ref) LowerError!LoweredVal {
+        const zcu = self.zcu;
+        if (!dst_ty.hasRuntimeBits(zcu)) return .void;
+
+        const src_sty_opt = self.mapScalarType(src_ty);
+        const dst_sty_opt = self.mapScalarType(dst_ty);
+        if (src_sty_opt != null and dst_sty_opt != null) {
+            const src_sty = src_sty_opt.?;
+            const dst_sty = dst_sty_opt.?;
+            const a = try self.lowerScalarRef(op_ref);
+            if (src_sty == dst_sty) {
+                const res = if (dst_sty.isInt()) try self.maskOddIfNeeded(a, dst_ty, dst_sty) else a;
+                return .{ .scalar = res };
+            } else if (src_sty == .ptr and dst_sty.isInt() and dst_sty.bitSize(self.target) == self.target.ptr_bits) {
+                const id = try self.func.appendInst(self.gpa, self.cur_bb, .ptr_to_int, dst_sty, .{ .un = .{ .a = a } });
+                return .{ .scalar = id };
+            } else if (src_sty.isInt() and dst_sty == .ptr and src_sty.bitSize(self.target) == self.target.ptr_bits) {
+                const id = try self.func.appendInst(self.gpa, self.cur_bb, .int_to_ptr, .ptr, .{ .un = .{ .a = a } });
+                return .{ .scalar = id };
+            } else if (src_sty != .ptr and dst_sty != .ptr and
+                src_sty.bitSize(self.target) == dst_sty.bitSize(self.target))
+            {
+                const id = try self.func.appendInst(self.gpa, self.cur_bb, .bitcast, dst_sty, .{ .un = .{ .a = a } });
+                return .{ .scalar = id };
+            }
+        }
+
+        // General same-ABI-size bitcast via stack slot (M5 SROA eliminates the slot when non-escaping!).
+        const src_size = src_ty.abiSize(zcu);
+        const dst_size = dst_ty.abiSize(zcu);
+        if (src_size == dst_size and src_size > 0 and src_size <= 262144 and !src_ty.isVector(zcu) and !dst_ty.isVector(zcu)) {
+            const src_val = try self.lowerRef(op_ref);
+            const ptr = try self.ensureMemPtr(src_val, src_ty);
+            const al = @min(src_ty.abiAlignment(zcu).toByteUnits() orelse 1, dst_ty.abiAlignment(zcu).toByteUnits() orelse 1);
+            return self.emitLoadVal(ptr, 0, dst_ty, memFlagsForAlign(al, false));
+        }
+
+        return self.fail("bitcast_ty");
+    }
+
+    fn lowerArith128(self: *LowerCtx, tag: Air.Inst.Tag, lhs_ref: Air.Inst.Ref, rhs_ref: Air.Inst.Ref) LowerError!LoweredVal {
+        const a = try self.lowerPair128Ref(lhs_ref);
+        const b = try self.lowerPair128Ref(rhs_ref);
+        switch (tag) {
+            .add, .add_wrap, .add_optimized => {
+                const lo = try self.func.appendInst(self.gpa, self.cur_bb, .add, .i64, .{ .bin = .{ .a = a.lo, .b = b.lo } });
+                const carry1 = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
+                    .icmp = .{ .cond = .ult, .a = lo, .b = a.lo },
+                });
+                const carry = try self.func.appendInst(self.gpa, self.cur_bb, .zext, .i64, .{ .un = .{ .a = carry1 } });
+                const hi0 = try self.func.appendInst(self.gpa, self.cur_bb, .add, .i64, .{ .bin = .{ .a = a.hi, .b = b.hi } });
+                const hi = try self.func.appendInst(self.gpa, self.cur_bb, .add, .i64, .{ .bin = .{ .a = hi0, .b = carry } });
+                return .{ .pair128 = .{ .lo = lo, .hi = hi } };
+            },
+            .sub, .sub_wrap, .sub_optimized => {
+                const borrow1 = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
+                    .icmp = .{ .cond = .ult, .a = a.lo, .b = b.lo },
+                });
+                const borrow = try self.func.appendInst(self.gpa, self.cur_bb, .zext, .i64, .{ .un = .{ .a = borrow1 } });
+                const lo = try self.func.appendInst(self.gpa, self.cur_bb, .sub, .i64, .{ .bin = .{ .a = a.lo, .b = b.lo } });
+                const hi0 = try self.func.appendInst(self.gpa, self.cur_bb, .sub, .i64, .{ .bin = .{ .a = a.hi, .b = b.hi } });
+                const hi = try self.func.appendInst(self.gpa, self.cur_bb, .sub, .i64, .{ .bin = .{ .a = hi0, .b = borrow } });
+                return .{ .pair128 = .{ .lo = lo, .hi = hi } };
+            },
+            .mul, .mul_wrap, .mul_optimized => {
+                // lo = a.lo * b.lo
+                // hi = mul_hi_u(a.lo, b.lo) + a.lo * b.hi + a.hi * b.lo
+                // (When a.hi == 0 and b.hi == 0, GVN folds cross-terms away leaving just mul + mul_hi_u!)
+                const lo = try self.func.appendInst(self.gpa, self.cur_bb, .mul, .i64, .{ .bin = .{ .a = a.lo, .b = b.lo } });
+                var hi = try self.func.appendInst(self.gpa, self.cur_bb, .mul_hi_u, .i64, .{ .bin = .{ .a = a.lo, .b = b.lo } });
+                const a_hi_zero = self.func.instConst(a.hi).op == .iconst and self.func.instConst(a.hi).data.imm64 == 0;
+                const b_hi_zero = self.func.instConst(b.hi).op == .iconst and self.func.instConst(b.hi).data.imm64 == 0;
+                if (!b_hi_zero) {
+                    const t1 = try self.func.appendInst(self.gpa, self.cur_bb, .mul, .i64, .{ .bin = .{ .a = a.lo, .b = b.hi } });
+                    hi = try self.func.appendInst(self.gpa, self.cur_bb, .add, .i64, .{ .bin = .{ .a = hi, .b = t1 } });
+                }
+                if (!a_hi_zero) {
+                    const t2 = try self.func.appendInst(self.gpa, self.cur_bb, .mul, .i64, .{ .bin = .{ .a = a.hi, .b = b.lo } });
+                    hi = try self.func.appendInst(self.gpa, self.cur_bb, .add, .i64, .{ .bin = .{ .a = hi, .b = t2 } });
+                }
+                return .{ .pair128 = .{ .lo = lo, .hi = hi } };
+            },
+            else => unreachable,
+        }
+    }
+
+    fn lowerShift128(self: *LowerCtx, tag: Air.Inst.Tag, lhs_ty: Type, lhs_ref: Air.Inst.Ref, rhs_ref: Air.Inst.Ref) LowerError!LoweredVal {
+        const a = try self.lowerPair128Ref(lhs_ref);
+        const signed = self.isSignedIntType(lhs_ty);
+        // Fast path for constant shift amounts (e.g. `m >> 64` in Wyhash.mum!).
+        if (rhs_ref.toInterned()) |rip| {
+            const v = Value.fromInterned(rip);
+            if (!v.isUndef(self.zcu)) {
+                const k = v.toUnsignedInt(self.zcu);
+                if (k == 0) return .{ .pair128 = .{ .lo = a.lo, .hi = a.hi } };
+                if (k >= 128) return self.fail("shift128_oob");
+                const zero = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 0);
+                if (tag == .shl or tag == .shl_exact) {
+                    if (k == 64) {
+                        return .{ .pair128 = .{ .lo = zero, .hi = a.lo } };
+                    } else if (k > 64) {
+                        const sk = try self.func.addIconst(self.gpa, self.cur_bb, .i64, k - 64);
+                        const hi = try self.func.appendInst(self.gpa, self.cur_bb, .shl, .i64, .{ .bin = .{ .a = a.lo, .b = sk } });
+                        return .{ .pair128 = .{ .lo = zero, .hi = hi } };
+                    } else {
+                        const sk = try self.func.addIconst(self.gpa, self.cur_bb, .i64, k);
+                        const rk = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 64 - k);
+                        const lo = try self.func.appendInst(self.gpa, self.cur_bb, .shl, .i64, .{ .bin = .{ .a = a.lo, .b = sk } });
+                        const hi1 = try self.func.appendInst(self.gpa, self.cur_bb, .shl, .i64, .{ .bin = .{ .a = a.hi, .b = sk } });
+                        const hi2 = try self.func.appendInst(self.gpa, self.cur_bb, .shr_u, .i64, .{ .bin = .{ .a = a.lo, .b = rk } });
+                        const hi = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i64, .{ .bin = .{ .a = hi1, .b = hi2 } });
+                        return .{ .pair128 = .{ .lo = lo, .hi = hi } };
+                    }
+                } else {
+                    const shr_op: ir.Opcode = if (signed) .shr_s else .shr_u;
+                    const sign_fill = if (signed) blk: {
+                        const c63 = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 63);
+                        break :blk try self.func.appendInst(self.gpa, self.cur_bb, .shr_s, .i64, .{ .bin = .{ .a = a.hi, .b = c63 } });
+                    } else zero;
+                    if (k == 64) {
+                        return .{ .pair128 = .{ .lo = a.hi, .hi = sign_fill } };
+                    } else if (k > 64) {
+                        const sk = try self.func.addIconst(self.gpa, self.cur_bb, .i64, k - 64);
+                        const lo = try self.func.appendInst(self.gpa, self.cur_bb, shr_op, .i64, .{ .bin = .{ .a = a.hi, .b = sk } });
+                        return .{ .pair128 = .{ .lo = lo, .hi = sign_fill } };
+                    } else {
+                        const sk = try self.func.addIconst(self.gpa, self.cur_bb, .i64, k);
+                        const lk = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 64 - k);
+                        const hi = try self.func.appendInst(self.gpa, self.cur_bb, shr_op, .i64, .{ .bin = .{ .a = a.hi, .b = sk } });
+                        const lo1 = try self.func.appendInst(self.gpa, self.cur_bb, .shr_u, .i64, .{ .bin = .{ .a = a.lo, .b = sk } });
+                        const lo2 = try self.func.appendInst(self.gpa, self.cur_bb, .shl, .i64, .{ .bin = .{ .a = a.hi, .b = lk } });
+                        const lo = try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i64, .{ .bin = .{ .a = lo1, .b = lo2 } });
+                        return .{ .pair128 = .{ .lo = lo, .hi = hi } };
+                    }
+                }
+            }
+        }
+        return self.fail("shift128_dyn");
+    }
+
+    fn lowerCmp128(self: *LowerCtx, tag: Air.Inst.Tag, lhs_ty: Type, lhs_ref: Air.Inst.Ref, rhs_ref: Air.Inst.Ref) LowerError!InstId {
+        const a = try self.lowerPair128Ref(lhs_ref);
+        const b = try self.lowerPair128Ref(rhs_ref);
+        const signed = self.isSignedIntType(lhs_ty);
+        switch (tag) {
+            .cmp_eq, .cmp_eq_optimized => {
+                const eq_lo = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = a.lo, .b = b.lo } });
+                const eq_hi = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = a.hi, .b = b.hi } });
+                return self.func.appendInst(self.gpa, self.cur_bb, .bit_and, .i1, .{ .bin = .{ .a = eq_lo, .b = eq_hi } });
+            },
+            .cmp_neq, .cmp_neq_optimized => {
+                const ne_lo = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = a.lo, .b = b.lo } });
+                const ne_hi = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = a.hi, .b = b.hi } });
+                return self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i1, .{ .bin = .{ .a = ne_lo, .b = ne_hi } });
+            },
+            .cmp_lt, .cmp_lt_optimized, .cmp_lte, .cmp_lte_optimized, .cmp_gt, .cmp_gt_optimized, .cmp_gte, .cmp_gte_optimized => {
+                const hi_cond: ICmpCond = switch (tag) {
+                    .cmp_lt, .cmp_lt_optimized, .cmp_lte, .cmp_lte_optimized => if (signed) .slt else .ult,
+                    .cmp_gt, .cmp_gt_optimized, .cmp_gte, .cmp_gte_optimized => if (signed) .sgt else .ugt,
+                    else => unreachable,
+                };
+                const lo_cond: ICmpCond = switch (tag) {
+                    .cmp_lt, .cmp_lt_optimized => .ult,
+                    .cmp_lte, .cmp_lte_optimized => .ule,
+                    .cmp_gt, .cmp_gt_optimized => .ugt,
+                    .cmp_gte, .cmp_gte_optimized => .uge,
+                    else => unreachable,
+                };
+                const eq_hi = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = a.hi, .b = b.hi } });
+                const cmp_hi = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = hi_cond, .a = a.hi, .b = b.hi } });
+                const cmp_lo = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = lo_cond, .a = a.lo, .b = b.lo } });
+                return self.func.appendInst(self.gpa, self.cur_bb, .select, .i1, .{ .select = .{ .cond = eq_hi, .t = cmp_lo, .f = cmp_hi } });
+            },
+            else => unreachable,
+        }
+    }
+
+    fn lowerWithOverflow(self: *LowerCtx, tag: Air.Inst.Tag, res_ty: Type, lhs_ref: Air.Inst.Ref, rhs_ref: Air.Inst.Ref) LowerError!LoweredVal {
+        const zcu = self.zcu;
+        const lhs_ty = self.air.typeOf(lhs_ref, self.ip);
+        if (self.oddUnsignedBits(lhs_ty) != null) return self.fail("ovf_odd");
+        const sty = self.mapScalarType(lhs_ty) orelse return self.fail("ovf_ty");
+        if (!sty.isInt() or sty == .i1) return self.fail("ovf_nonint");
+        const signed = self.isSignedIntType(lhs_ty);
+        const a = try self.lowerScalarRef(lhs_ref);
+
+        const res: InstId, const ovf: InstId = switch (tag) {
+            .add_with_overflow => blk: {
+                const b = try self.lowerScalarRef(rhs_ref);
+                const s = try self.func.appendInst(self.gpa, self.cur_bb, .add, sty, .{ .bin = .{ .a = a, .b = b } });
+                const o = if (!signed)
+                    try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = s, .b = a } })
+                else ov: {
+                    // Signed add overflow iff ((s ^ a) & (s ^ b)) < 0
+                    const xa = try self.func.appendInst(self.gpa, self.cur_bb, .bit_xor, sty, .{ .bin = .{ .a = s, .b = a } });
+                    const xb = try self.func.appendInst(self.gpa, self.cur_bb, .bit_xor, sty, .{ .bin = .{ .a = s, .b = b } });
+                    const both = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, sty, .{ .bin = .{ .a = xa, .b = xb } });
+                    const zero = try self.func.addIconst(self.gpa, self.cur_bb, sty, 0);
+                    break :ov try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .slt, .a = both, .b = zero } });
+                };
+                break :blk .{ s, o };
+            },
+            .sub_with_overflow => blk: {
+                const b = try self.lowerScalarRef(rhs_ref);
+                const d = try self.func.appendInst(self.gpa, self.cur_bb, .sub, sty, .{ .bin = .{ .a = a, .b = b } });
+                const o = if (!signed)
+                    try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = a, .b = b } })
+                else ov: {
+                    // Signed sub overflow iff ((a ^ b) & (a ^ d)) < 0
+                    const xab = try self.func.appendInst(self.gpa, self.cur_bb, .bit_xor, sty, .{ .bin = .{ .a = a, .b = b } });
+                    const xad = try self.func.appendInst(self.gpa, self.cur_bb, .bit_xor, sty, .{ .bin = .{ .a = a, .b = d } });
+                    const both = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, sty, .{ .bin = .{ .a = xab, .b = xad } });
+                    const zero = try self.func.addIconst(self.gpa, self.cur_bb, sty, 0);
+                    break :ov try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .slt, .a = both, .b = zero } });
+                };
+                break :blk .{ d, o };
+            },
+            .mul_with_overflow => blk: {
+                const b = try self.lowerScalarRef(rhs_ref);
+                const p = try self.func.appendInst(self.gpa, self.cur_bb, .mul, sty, .{ .bin = .{ .a = a, .b = b } });
+                const bits = sty.bitSize(self.target);
+                const o: InstId = if (bits < 64) ov: {
+                    const ext_op: ir.Opcode = if (signed) .sext else .zext;
+                    const a64 = try self.func.appendInst(self.gpa, self.cur_bb, ext_op, .i64, .{ .un = .{ .a = a } });
+                    const b64 = try self.func.appendInst(self.gpa, self.cur_bb, ext_op, .i64, .{ .un = .{ .a = b } });
+                    const p64 = try self.func.appendInst(self.gpa, self.cur_bb, .mul, .i64, .{ .bin = .{ .a = a64, .b = b64 } });
+                    const p_ext = try self.func.appendInst(self.gpa, self.cur_bb, ext_op, .i64, .{ .un = .{ .a = p } });
+                    break :ov try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = p64, .b = p_ext } });
+                } else ov: {
+                    const hi = try self.func.appendInst(self.gpa, self.cur_bb, if (signed) .mul_hi_s else .mul_hi_u, .i64, .{ .bin = .{ .a = a, .b = b } });
+                    const expected_hi = if (signed) exp: {
+                        const c63 = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 63);
+                        break :exp try self.func.appendInst(self.gpa, self.cur_bb, .shr_s, .i64, .{ .bin = .{ .a = p, .b = c63 } });
+                    } else try self.func.addIconst(self.gpa, self.cur_bb, .i64, 0);
+                    break :ov try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = hi, .b = expected_hi } });
+                };
+                break :blk .{ p, o };
+            },
+            .shl_with_overflow => blk: {
+                const sh = try self.lowerShiftAmount(rhs_ref, sty);
+                const r = try self.func.appendInst(self.gpa, self.cur_bb, .shl, sty, .{ .bin = .{ .a = a, .b = sh } });
+                const back = try self.func.appendInst(self.gpa, self.cur_bb, if (signed) .shr_s else .shr_u, sty, .{ .bin = .{ .a = r, .b = sh } });
+                const o = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = back, .b = a } });
+                break :blk .{ r, o };
+            },
+            else => unreachable,
+        };
+
+        const slot_ptr = try self.allocSlotForType(res_ty);
+        const al = res_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+        const flags = memFlagsForAlign(al, false);
+        const off0 = res_ty.structFieldOffset(0, zcu);
+        const off1 = res_ty.structFieldOffset(1, zcu);
+        _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+            .store = .{ .ptr = slot_ptr, .val = res, .off = @intCast(off0), .flags = subFlags(flags, off0) },
+        });
+        _ = try self.func.appendInst(self.gpa, self.cur_bb, .store, .void, .{
+            .store = .{ .ptr = slot_ptr, .val = ovf, .off = @intCast(off1), .flags = subFlags(flags, off1) },
+        });
+        return .{ .mem = .{ .ptr = slot_ptr, .ty = res_ty } };
+    }
+
+    fn lowerSatArith(self: *LowerCtx, tag: Air.Inst.Tag, lhs_ref: Air.Inst.Ref, rhs_ref: Air.Inst.Ref) LowerError!LoweredVal {
+        const lhs_ty = self.air.typeOf(lhs_ref, self.ip);
+        if (self.oddUnsignedBits(lhs_ty) != null) return self.fail("sat_odd");
+        const sty = self.mapScalarType(lhs_ty) orelse return self.fail("sat_ty");
+        if (!sty.isInt() or sty == .i1) return self.fail("sat_nonint");
+        const signed = self.isSignedIntType(lhs_ty);
+        const bits = sty.bitSize(self.target);
+        const all_ones: u64 = if (bits == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(bits)) - 1;
+        const sign_bit: u64 = @as(u64, 1) << @intCast(bits - 1);
+        const smax: u64 = sign_bit - 1;
+        const smin: u64 = sign_bit;
+        const a = try self.lowerScalarRef(lhs_ref);
+
+        switch (tag) {
+            .add_sat => {
+                const b = try self.lowerScalarRef(rhs_ref);
+                const s = try self.func.appendInst(self.gpa, self.cur_bb, .add, sty, .{ .bin = .{ .a = a, .b = b } });
+                if (!signed) {
+                    const ovf = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = s, .b = a } });
+                    const max_c = try self.func.addIconst(self.gpa, self.cur_bb, sty, all_ones);
+                    return .{ .scalar = try self.func.appendInst(self.gpa, self.cur_bb, .select, sty, .{ .select = .{ .cond = ovf, .t = max_c, .f = s } }) };
+                }
+                const xa = try self.func.appendInst(self.gpa, self.cur_bb, .bit_xor, sty, .{ .bin = .{ .a = s, .b = a } });
+                const xb = try self.func.appendInst(self.gpa, self.cur_bb, .bit_xor, sty, .{ .bin = .{ .a = s, .b = b } });
+                const both = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, sty, .{ .bin = .{ .a = xa, .b = xb } });
+                const zero = try self.func.addIconst(self.gpa, self.cur_bb, sty, 0);
+                const ovf = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .slt, .a = both, .b = zero } });
+                const a_neg = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .slt, .a = a, .b = zero } });
+                const c_min = try self.func.addIconst(self.gpa, self.cur_bb, sty, smin);
+                const c_max = try self.func.addIconst(self.gpa, self.cur_bb, sty, smax);
+                const sat = try self.func.appendInst(self.gpa, self.cur_bb, .select, sty, .{ .select = .{ .cond = a_neg, .t = c_min, .f = c_max } });
+                return .{ .scalar = try self.func.appendInst(self.gpa, self.cur_bb, .select, sty, .{ .select = .{ .cond = ovf, .t = sat, .f = s } }) };
+            },
+            .sub_sat => {
+                const b = try self.lowerScalarRef(rhs_ref);
+                const d = try self.func.appendInst(self.gpa, self.cur_bb, .sub, sty, .{ .bin = .{ .a = a, .b = b } });
+                if (!signed) {
+                    const ovf = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = a, .b = b } });
+                    const zero = try self.func.addIconst(self.gpa, self.cur_bb, sty, 0);
+                    return .{ .scalar = try self.func.appendInst(self.gpa, self.cur_bb, .select, sty, .{ .select = .{ .cond = ovf, .t = zero, .f = d } }) };
+                }
+                const xab = try self.func.appendInst(self.gpa, self.cur_bb, .bit_xor, sty, .{ .bin = .{ .a = a, .b = b } });
+                const xad = try self.func.appendInst(self.gpa, self.cur_bb, .bit_xor, sty, .{ .bin = .{ .a = a, .b = d } });
+                const both = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, sty, .{ .bin = .{ .a = xab, .b = xad } });
+                const zero = try self.func.addIconst(self.gpa, self.cur_bb, sty, 0);
+                const ovf = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .slt, .a = both, .b = zero } });
+                const a_neg = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .slt, .a = a, .b = zero } });
+                const c_min = try self.func.addIconst(self.gpa, self.cur_bb, sty, smin);
+                const c_max = try self.func.addIconst(self.gpa, self.cur_bb, sty, smax);
+                const sat = try self.func.appendInst(self.gpa, self.cur_bb, .select, sty, .{ .select = .{ .cond = a_neg, .t = c_min, .f = c_max } });
+                return .{ .scalar = try self.func.appendInst(self.gpa, self.cur_bb, .select, sty, .{ .select = .{ .cond = ovf, .t = sat, .f = d } }) };
+            },
+            .mul_sat => {
+                const b = try self.lowerScalarRef(rhs_ref);
+                const p = try self.func.appendInst(self.gpa, self.cur_bb, .mul, sty, .{ .bin = .{ .a = a, .b = b } });
+                const ovf: InstId = if (bits < 64) ov: {
+                    const ext_op: ir.Opcode = if (signed) .sext else .zext;
+                    const a64 = try self.func.appendInst(self.gpa, self.cur_bb, ext_op, .i64, .{ .un = .{ .a = a } });
+                    const b64 = try self.func.appendInst(self.gpa, self.cur_bb, ext_op, .i64, .{ .un = .{ .a = b } });
+                    const p64 = try self.func.appendInst(self.gpa, self.cur_bb, .mul, .i64, .{ .bin = .{ .a = a64, .b = b64 } });
+                    const p_ext = try self.func.appendInst(self.gpa, self.cur_bb, ext_op, .i64, .{ .un = .{ .a = p } });
+                    break :ov try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = p64, .b = p_ext } });
+                } else ov: {
+                    const hi = try self.func.appendInst(self.gpa, self.cur_bb, if (signed) .mul_hi_s else .mul_hi_u, .i64, .{ .bin = .{ .a = a, .b = b } });
+                    const expected_hi = if (signed) exp: {
+                        const c63 = try self.func.addIconst(self.gpa, self.cur_bb, .i64, 63);
+                        break :exp try self.func.appendInst(self.gpa, self.cur_bb, .shr_s, .i64, .{ .bin = .{ .a = p, .b = c63 } });
+                    } else try self.func.addIconst(self.gpa, self.cur_bb, .i64, 0);
+                    break :ov try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = hi, .b = expected_hi } });
+                };
+                if (!signed) {
+                    const max_c = try self.func.addIconst(self.gpa, self.cur_bb, sty, all_ones);
+                    return .{ .scalar = try self.func.appendInst(self.gpa, self.cur_bb, .select, sty, .{ .select = .{ .cond = ovf, .t = max_c, .f = p } }) };
+                }
+                const xab = try self.func.appendInst(self.gpa, self.cur_bb, .bit_xor, sty, .{ .bin = .{ .a = a, .b = b } });
+                const zero = try self.func.addIconst(self.gpa, self.cur_bb, sty, 0);
+                const neg_res = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .slt, .a = xab, .b = zero } });
+                const c_min = try self.func.addIconst(self.gpa, self.cur_bb, sty, smin);
+                const c_max = try self.func.addIconst(self.gpa, self.cur_bb, sty, smax);
+                const sat = try self.func.appendInst(self.gpa, self.cur_bb, .select, sty, .{ .select = .{ .cond = neg_res, .t = c_min, .f = c_max } });
+                return .{ .scalar = try self.func.appendInst(self.gpa, self.cur_bb, .select, sty, .{ .select = .{ .cond = ovf, .t = sat, .f = p } }) };
+            },
+            else => return self.fail("shl_sat"),
         }
     }
 
@@ -1180,7 +3502,7 @@ const LowerCtx = struct {
             const mask: u64 = if (bits >= 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(bits)) - 1;
             return self.func.addIconst(self.gpa, self.cur_bb, target_sty, shift_u64 & mask);
         }
-        const rhs_sty = self.mapScalarType(rhs_ty) orelse return error.Unsupported;
+        const rhs_sty = self.mapScalarType(rhs_ty) orelse return self.fail("shift_amt_ty");
         const raw = try self.lowerScalarRef(rhs_ref);
         if (rhs_sty == target_sty) return raw;
         if (rhs_sty.bitSize(self.target) < target_sty.bitSize(self.target)) {
@@ -1189,13 +3511,45 @@ const LowerCtx = struct {
         return self.func.appendInst(self.gpa, self.cur_bb, .trunc, target_sty, .{ .un = .{ .a = raw } });
     }
 
-    fn lowerSwitchBr(self: *LowerCtx, inst: Air.Inst.Index) LowerError!void {
+    fn lowerSwitchBr(self: *LowerCtx, inst: Air.Inst.Index, is_loop_switch: bool) LowerError!void {
         const ip = self.ip;
         const sw = self.air.unwrapSwitch(inst);
         const op_ty = self.air.typeOf(sw.operand, ip);
-        const sty = self.mapScalarType(op_ty) orelse return error.Unsupported;
-        if (!sty.isInt() or sty.bitSize(self.target) > 64) return error.Unsupported;
-        const disc_id = try self.lowerScalarRef(sw.operand);
+        const sty = self.mapScalarType(op_ty) orelse return self.fail("switch_ty");
+        if (!sty.isInt() or sty.bitSize(self.target) > 64) return self.fail("switch_nonint");
+        const init_disc_id = try self.lowerScalarRef(sw.operand);
+
+        const signed = self.isSignedIntType(op_ty);
+        const bits = sty.bitSize(self.target);
+        var has_signed_range = false;
+        if (signed) {
+            var chk = sw.iterateCases();
+            while (chk.next()) |case| {
+                if (case.ranges.len > 0) {
+                    has_signed_range = true;
+                    break;
+                }
+            }
+        }
+        const bias: u64 = if (has_signed_range) (@as(u64, 1) << @intCast(bits - 1)) else 0;
+
+        var disc_id = init_disc_id;
+        if (is_loop_switch) {
+            const hdr_bb = try self.func.addBlock(self.gpa);
+            const disc_param = try self.func.addBlockParam(self.gpa, hdr_bb, sty);
+            _ = try self.func.addJmp(self.gpa, self.cur_bb, hdr_bb, &.{init_disc_id});
+            try self.loop_switches.put(self.gpa, inst, hdr_bb);
+            self.cur_bb = hdr_bb;
+            disc_id = disc_param;
+        }
+        defer if (is_loop_switch) {
+            _ = self.loop_switches.remove(inst);
+        };
+
+        const cmp_disc = if (has_signed_range) blk: {
+            const bias_c = try self.func.addIconst(self.gpa, self.cur_bb, sty, bias);
+            break :blk try self.func.appendInst(self.gpa, self.cur_bb, .bit_xor, sty, .{ .bin = .{ .a = disc_id, .b = bias_c } });
+        } else disc_id;
 
         const default_bb = try self.func.addBlock(self.gpa);
         var case_inputs: std.ArrayListUnmanaged(Func.SwitchCaseInput) = .empty;
@@ -1205,45 +3559,41 @@ const LowerCtx = struct {
         var case_bodies: std.ArrayListUnmanaged(CaseBody) = .empty;
         defer case_bodies.deinit(self.gpa);
 
-        const signed = self.isSignedIntType(op_ty);
-
         var it = sw.iterateCases();
         while (it.next()) |case| {
             const case_bb = try self.func.addBlock(self.gpa);
             try case_bodies.append(self.gpa, .{ .bb = case_bb, .body = case.body });
             for (case.items) |item_ref| {
-                const item_ip = item_ref.toInterned() orelse return error.Unsupported;
+                const item_ip = item_ref.toInterned() orelse return self.fail("switch_item_nonconst");
                 const v = Value.fromInterned(item_ip);
-                const u = try self.intConstBits(v, op_ty, sty);
+                const u = (try self.intConstBits(v, op_ty, sty)) ^ bias;
                 try case_inputs.append(self.gpa, .{ .lo = u, .hi = u, .target = case_bb });
             }
             for (case.ranges) |r| {
-                // Signed ranges can wrap across 0 when bit-masked; fall back on signed ranges in M2.
-                if (signed) return error.Unsupported;
-                const lo_ip = r[0].toInterned() orelse return error.Unsupported;
-                const hi_ip = r[1].toInterned() orelse return error.Unsupported;
-                const lo = try self.intConstBits(Value.fromInterned(lo_ip), op_ty, sty);
-                const hi = try self.intConstBits(Value.fromInterned(hi_ip), op_ty, sty);
-                if (lo > hi) return error.Unsupported;
+                const lo_ip = r[0].toInterned() orelse return self.fail("switch_range_lo");
+                const hi_ip = r[1].toInterned() orelse return self.fail("switch_range_hi");
+                const lo = (try self.intConstBits(Value.fromInterned(lo_ip), op_ty, sty)) ^ bias;
+                const hi = (try self.intConstBits(Value.fromInterned(hi_ip), op_ty, sty)) ^ bias;
+                if (lo > hi) return self.fail("switch_range_inv");
                 try case_inputs.append(self.gpa, .{ .lo = lo, .hi = hi, .target = case_bb });
             }
         }
         const else_body = it.elseBody();
 
-        _ = try self.func.addBrTable(self.gpa, self.cur_bb, disc_id, default_bb, &.{}, case_inputs.items);
+        _ = try self.func.addBrTable(self.gpa, self.cur_bb, cmp_disc, default_bb, &.{}, case_inputs.items);
 
         for (case_bodies.items) |cb| {
             self.cur_bb = cb.bb;
             self.terminated = false;
             try self.lowerBody(cb.body);
-            if (!self.terminated) return error.Unsupported;
+            if (!self.terminated) return self.fail("switch_case_unterm");
         }
 
         self.cur_bb = default_bb;
         self.terminated = false;
         if (else_body.len > 0) {
             try self.lowerBody(else_body);
-            if (!self.terminated) return error.Unsupported;
+            if (!self.terminated) return self.fail("switch_else_unterm");
         } else {
             _ = try self.func.appendInst(self.gpa, default_bb, .unreach, .void, .{ .none = {} });
         }
@@ -1256,19 +3606,17 @@ const LowerCtx = struct {
         const unwrapped = self.air.unwrapCall(inst);
         const callee_ty = self.air.typeOf(unwrapped.callee, ip);
         const fn_ty = if (callee_ty.zigTypeTag(zcu) == .pointer) blk: {
-            if (!self.isSupportedScalarPtr(callee_ty)) return error.Unsupported;
+            if (!self.isSupportedScalarPtr(callee_ty)) return self.fail("call_callee_ptr");
             break :blk callee_ty.childType(zcu);
         } else callee_ty;
-        const fn_info = zcu.typeToFunc(fn_ty) orelse return error.Unsupported;
-        if (fn_info.is_var_args or fn_info.cc != .auto) return error.Unsupported;
-        const ret_ty: Type = .fromInterned(fn_info.return_type);
-        const ret_sty: ScalarType = if (!ret_ty.hasRuntimeBits(zcu))
-            .void
-        else
-            self.mapScalarType(ret_ty) orelse return error.Unsupported;
+        const fn_info = zcu.typeToFunc(fn_ty) orelse return self.fail("call_fn_info");
+        if (fn_info.is_var_args or fn_info.cc != .auto) return self.fail("call_cc");
 
-        var lowered_args: std.ArrayListUnmanaged(InstId) = .empty;
-        defer lowered_args.deinit(self.gpa);
+        const ret_ty: Type = .fromInterned(fn_info.return_type);
+        const ret_abi = self.classifyRetAbi(ret_ty) orelse return self.fail("call_ret_abi");
+
+        var reg_args: std.ArrayListUnmanaged(InstId) = .empty;
+        defer reg_args.deinit(self.gpa);
 
         const direct_nav: ?InternPool.Nav.Index = if (unwrapped.callee.toInterned()) |c_ip| switch (ip.indexToKey(c_ip)) {
             .func => |f| f.owner_nav,
@@ -1279,32 +3627,133 @@ const LowerCtx = struct {
 
         if (direct_nav == null) {
             const callee_ptr = try self.lowerScalarRef(unwrapped.callee);
-            try lowered_args.append(self.gpa, callee_ptr);
+            try reg_args.append(self.gpa, callee_ptr);
         }
 
+        var gp_left: usize = if (self.any_error_tracing) 7 else 8;
+        var fp_left: usize = 8;
+        var stack_off: u64 = 0;
+        var max_stack_align: u64 = 16;
+
+        // Allocate sret slot and pass as first GP param if needed.
+        var sret_slot_ptr: InstId = .none;
+        if (ret_abi == .sret) {
+            sret_slot_ptr = try self.allocSlotForType(ret_ty);
+            try reg_args.append(self.gpa, sret_slot_ptr);
+            gp_left -= 1;
+        }
+
+        // First lower all arguments before storing into call_frame (so nested/complex evals stay clean).
+        const LoweredArg = struct {
+            ty: Type,
+            val: LoweredVal,
+            ref: Air.Inst.Ref,
+        };
+        var eval_args: std.ArrayListUnmanaged(LoweredArg) = .empty;
+        defer eval_args.deinit(self.gpa);
         for (unwrapped.args) |arg_ref| {
             const arg_ty = self.air.typeOf(arg_ref, ip);
             if (!arg_ty.hasRuntimeBits(zcu)) continue;
-            // Defer slice/aggregate call args until ABI struct passing is modeled (M4/M7).
-            if (self.isSliceType(arg_ty)) return error.Unsupported;
-            switch (try self.lowerRef(arg_ref)) {
-                .void => {},
-                .scalar => |id| try lowered_args.append(self.gpa, id),
-                .slice, .none => return error.Unsupported,
-            }
+            if (arg_ty.isVector(zcu)) return self.fail("call_arg_vec");
+            const v = try self.lowerRef(arg_ref);
+            try eval_args.append(self.gpa, .{ .ty = arg_ty, .val = v, .ref = arg_ref });
         }
 
+        for (eval_args.items) |ea| {
+            const arg_ty = ea.ty;
+            if (arg_ty.zigTypeTag(zcu) == .float) {
+                if (fp_left >= 1) {
+                    fp_left -= 1;
+                    if (ea.val != .scalar) return self.fail("call_fp_val");
+                    try reg_args.append(self.gpa, ea.val.scalar);
+                    continue;
+                }
+            } else if (self.isSliceRep(arg_ty)) {
+                if (gp_left >= 2) {
+                    gp_left -= 2;
+                    if (ea.val != .slice) return self.fail("call_slice_val");
+                    try reg_args.append(self.gpa, ea.val.slice.ptr);
+                    try reg_args.append(self.gpa, ea.val.slice.len);
+                    continue;
+                }
+            } else if (self.mapScalarType(arg_ty) != null) {
+                if (gp_left >= 1) {
+                    gp_left -= 1;
+                    if (ea.val != .scalar) return self.fail("call_scalar_val");
+                    try reg_args.append(self.gpa, ea.val.scalar);
+                    continue;
+                }
+            } else if (self.isSupportedMemType(arg_ty) and arg_ty.abiSize(zcu) <= self.target.ptrBytes()) {
+                if (gp_left >= 1) {
+                    gp_left -= 1;
+                    if (ea.val != .mem) return self.fail("call_gp_agg_val");
+                    const packed_reg = try self.packMemToGpReg(ea.val.mem.ptr, arg_ty);
+                    try reg_args.append(self.gpa, packed_reg);
+                    continue;
+                }
+            }
+
+            // Stack-passed argument (large aggregate, u128, or reg overflow)!
+            const param_align: u64 = arg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+            if (param_align == 0 or param_align > 64 or !std.math.isPowerOfTwo(param_align)) {
+                return self.fail("call_stack_align");
+            }
+            stack_off = std.mem.alignForward(u64, stack_off, param_align);
+            max_stack_align = @max(max_stack_align, param_align);
+            if (stack_off > std.math.maxInt(i32) - 64) return self.fail("call_stack_ovf");
+            const dst_ptr = try self.func.appendInst(self.gpa, self.cur_bb, .call_arg_addr, .ptr, .{
+                .param_index = @intCast(stack_off),
+            });
+            try self.emitStoreVal(dst_ptr, 0, arg_ty, ea.val, memFlagsForAlign(param_align, false), false);
+            stack_off = std.math.add(u64, stack_off, arg_ty.abiSize(zcu)) catch return self.fail("call_stack_end_ovf");
+        }
+
+        if (stack_off > 0) {
+            if (stack_off > 65536) return self.fail("call_stack_huge");
+            self.func.call_stack_bytes = @max(self.func.call_stack_bytes, @as(u32, @intCast(stack_off)));
+            self.func.call_stack_align = @max(self.func.call_stack_align, @as(u16, @intCast(max_stack_align)));
+        }
+
+        const call_ret_sty: ScalarType = switch (ret_abi) {
+            .none => .void,
+            .scalar => self.mapScalarType(ret_ty) orelse return self.fail("call_ret_scalar"),
+            .slice => .ptr,
+            .gp_agg => intTyForBytes(ret_ty.abiSize(zcu)) orelse return self.fail("call_ret_gp_agg"),
+            .sret => .ptr,
+        };
+
         const cc_u8: u8 = @intCast(@backingInt(fn_info.cc));
-        const id = if (direct_nav) |nav|
-            try self.func.addCall(self.gpa, self.cur_bb, ret_sty, .nav, @backingInt(nav), cc_u8, lowered_args.items)
+        const call_id = if (direct_nav) |nav|
+            try self.func.addCall(self.gpa, self.cur_bb, call_ret_sty, .nav, @backingInt(nav), cc_u8, reg_args.items)
         else blk: {
-            const range = try self.func.addInstList(self.gpa, lowered_args.items);
-            break :blk try self.func.appendInst(self.gpa, self.cur_bb, .call_indirect, ret_sty, .{
+            const range = try self.func.addInstList(self.gpa, reg_args.items);
+            break :blk try self.func.appendInst(self.gpa, self.cur_bb, .call_indirect, call_ret_sty, .{
                 .call = .{ .sym_kind = .nav, .sym_id = 0, .args = range, .cc = cc_u8 },
             });
         };
 
-        self.vals[@backingInt(inst)] = if (ret_sty == .void) .void else .{ .scalar = id };
+        const bi = @backingInt(inst);
+        switch (ret_abi) {
+            .none => self.vals[bi] = .void,
+            .scalar => self.vals[bi] = .{ .scalar = call_id },
+            .slice => {
+                const len_id = try self.func.appendInst(self.gpa, self.cur_bb, .call_ret2, self.ptrIntTy(), .{
+                    .un = .{ .a = call_id },
+                });
+                self.vals[bi] = .{ .slice = .{ .ptr = call_id, .len = len_id } };
+            },
+            .gp_agg => {
+                self.vals[bi] = try self.unpackGpRegToMem(call_id, ret_ty);
+            },
+            .sret => {
+                if (self.is128Int(ret_ty)) {
+                    self.vals[bi] = try self.emitLoadVal(sret_slot_ptr, 0, ret_ty, memFlagsForAlign(16, false));
+                } else {
+                    self.vals[bi] = .{ .mem = .{ .ptr = sret_slot_ptr, .ty = ret_ty } };
+                }
+            },
+        }
+
         if (ret_ty.isNoReturn(zcu)) {
             _ = try self.func.appendInst(self.gpa, self.cur_bb, .unreach, .void, .{ .none = {} });
             self.terminated = true;
@@ -1314,60 +3763,77 @@ const LowerCtx = struct {
 
 pub fn lowerAirToSsa(
     gpa: Allocator,
-    zcu: *Zcu,
+    pt: Zcu.PerThread,
     func_index: InternPool.Index,
     air: *const Air,
     target: TargetConfig,
+    opts: LowerOptions,
 ) LowerError!Func {
+    const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
     const func_info = zcu.funcInfo(func_index);
     const fn_ty: Type = .fromInterned(func_info.ty);
     const fn_info = zcu.typeToFunc(fn_ty) orelse return error.Unsupported;
-    if (fn_info.is_var_args or fn_info.cc != .auto) return error.Unsupported;
+    if (fn_info.is_var_args or fn_info.cc != .auto) {
+        if (opts.why_out) |w| w.* = "fn_cc";
+        return error.Unsupported;
+    }
 
     const fqn = ip.getNav(func_info.owner_nav).fqn.toSlice(ip);
     var out = Func.init(fqn, target);
     errdefer out.deinit(gpa);
 
-    const ret_ty: Type = .fromInterned(fn_info.return_type);
-    if (ret_ty.hasRuntimeBits(zcu)) {
-        const dummy_ctx: LowerCtx = .{
-            .gpa = gpa,
-            .zcu = zcu,
-            .ip = ip,
-            .air = air,
-            .func = &out,
-            .target = target,
-            .vals = &.{},
-            .cur_bb = .none,
-        };
-        if (dummy_ctx.isSliceType(ret_ty)) {
-            try out.addRetType(gpa, .ptr);
-            try out.addRetType(gpa, target.ptrIntType());
-        } else {
-            const ret_sty = dummy_ctx.mapScalarType(ret_ty) orelse return error.Unsupported;
-            if (ret_sty != .void) try out.addRetType(gpa, ret_sty);
-        }
-    }
-
     const entry_bb = try out.addBlock(gpa);
     const vals = try gpa.alloc(LoweredVal, air.instructions.len);
     @memset(vals, .none);
 
+    const ret_ty: Type = .fromInterned(fn_info.return_type);
     var ctx: LowerCtx = .{
         .gpa = gpa,
+        .pt = pt,
         .zcu = zcu,
         .ip = ip,
         .air = air,
         .func = &out,
         .target = target,
+        .any_error_tracing = opts.any_error_tracing,
+        .why_out = opts.why_out,
         .vals = vals,
+        .fn_ret_ty = ret_ty,
+        .fn_ret_abi = .none,
+        .arg_gp_left = if (opts.any_error_tracing) 7 else 8,
+        .arg_fp_left = 8,
         .cur_bb = entry_bb,
     };
     defer ctx.deinit();
 
+    const ret_abi = ctx.classifyRetAbi(ret_ty) orelse return ctx.fail("fn_ret_abi");
+    ctx.fn_ret_abi = ret_abi;
+
+    switch (ret_abi) {
+        .none => {},
+        .scalar => {
+            const ret_sty = ctx.mapScalarType(ret_ty) orelse return ctx.fail("fn_ret_scalar");
+            if (ret_sty != .void) try out.addRetType(gpa, ret_sty);
+        },
+        .slice => {
+            try out.addRetType(gpa, .ptr);
+            try out.addRetType(gpa, target.ptrIntType());
+        },
+        .gp_agg => {
+            const reg_sty = LowerCtx.intTyForBytes(ret_ty.abiSize(zcu)) orelse return ctx.fail("fn_ret_gp_agg");
+            try out.addRetType(gpa, reg_sty);
+        },
+        .sret => {
+            // Hidden sret pointer is passed in param_gpr[0] (`rax`) and returned in `rax`.
+            ctx.sret_ptr = try out.addBlockParam(gpa, entry_bb, .ptr);
+            ctx.arg_gp_left -= 1;
+            try out.addRetType(gpa, .ptr);
+        },
+    }
+
     try ctx.lowerBody(air.getMainBody());
-    if (!ctx.terminated) return error.Unsupported;
+    if (!ctx.terminated) return ctx.fail("fn_unterm");
 
     return out;
 }

@@ -78,10 +78,14 @@ pub fn tryGenerateX86_64(
     else
         false;
 
-    var ssa_func = lower_air.lowerAirToSsa(gpa, zcu, func_index, air, ssa_target) catch |err| switch (err) {
+    var lower_why: ?[]const u8 = null;
+    var ssa_func = lower_air.lowerAirToSsa(gpa, pt, func_index, air, ssa_target, .{
+        .any_error_tracing = comp.config.any_error_tracing,
+        .why_out = if (trace_matched or print_stats) &lower_why else null,
+    }) catch |err| switch (err) {
         error.Unsupported => {
             if (trace_matched or print_stats) {
-                logLine(zcu, "ZEST_SSA fallback (lower_air): {s}\n", .{fqn});
+                logLine(zcu, "ZEST_SSA fallback (lower_air: {s}): {s}\n", .{ lower_why orelse "unknown", fqn });
             }
             return null;
         },
@@ -132,6 +136,8 @@ pub fn tryGenerateX86_64(
         .has_bmi = target_res.cpu.has(.x86, .bmi),
         .has_popcnt = target_res.cpu.has(.x86, .popcnt),
         .has_avx = target_res.cpu.has(.x86, .avx),
+        .has_avx2 = target_res.cpu.has(.x86, .avx2),
+        .needs_stack_probe = target_res.os.tag == .windows,
     };
 
     var isel_res = x86_64.isel.select(gpa, &ssa_func, &ssa_cfg, isel_opts) catch |err| switch (err) {
@@ -160,7 +166,7 @@ pub fn tryGenerateX86_64(
     };
     defer alloc.deinit(gpa);
 
-    const mir = x86_64.emit_mir.emitMir(gpa, &ssa_func, &isel_res, &alloc, isel_opts.has_avx, mod.strip) catch |err| switch (err) {
+    const mir = x86_64.emit_mir.emitMir(gpa, &ssa_func, &isel_res, &alloc, isel_opts.has_avx, mod.strip, isel_opts.needs_stack_probe) catch |err| switch (err) {
         error.Unsupported => {
             if (trace_matched or print_stats) {
                 logLine(zcu, "ZEST_SSA fallback (emit_mir): {s}\n", .{fqn});

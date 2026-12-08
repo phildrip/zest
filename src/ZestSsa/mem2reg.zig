@@ -1004,7 +1004,7 @@ fn replaceId(map: []const InstId, id: InstId) InstId {
 fn rewriteInstOperands(func: *Func, iid: InstId, map: []const InstId) void {
     const inst = func.instPtr(iid);
     switch (inst.op) {
-        .block_param, .iconst, .fconst, .undef, .stack_addr, .sym_addr, .trap, .unreach => {},
+        .block_param, .iconst, .fconst, .vzero, .undef, .stack_addr, .sym_addr, .arg_addr, .call_arg_addr, .trap, .unreach => {},
         .neg,
         .bit_not,
         .clz,
@@ -1025,6 +1025,7 @@ fn rewriteInstOperands(func: *Func, iid: InstId, map: []const InstId) void {
         .float_cast,
         .ptr_to_int,
         .int_to_ptr,
+        .call_ret2,
         => {
             inst.data.un.a = replaceId(map, inst.data.un.a);
         },
@@ -1063,6 +1064,13 @@ fn rewriteInstOperands(func: *Func, iid: InstId, map: []const InstId) void {
         .fcmp => {
             inst.data.fcmp.a = replaceId(map, inst.data.fcmp.a);
             inst.data.fcmp.b = replaceId(map, inst.data.fcmp.b);
+        },
+        .vbin => {
+            inst.data.vbin.a = replaceId(map, inst.data.vbin.a);
+            inst.data.vbin.b = replaceId(map, inst.data.vbin.b);
+        },
+        .vreduce => {
+            inst.data.vred.a = replaceId(map, inst.data.vred.a);
         },
         .select => {
             inst.data.select.cond = replaceId(map, inst.data.select.cond);

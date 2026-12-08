@@ -6496,3 +6496,141 @@ test "ZestSSA M6 regressions: rotate recognition (u64/u8) & u1 shift" {
     try testing.expectEqual(@as(u8, 0x00), zssaU1Shift(0));
     try testing.expectEqual(@as(u8, 0x05), zssaU1Shift(1));
 }
+
+// ============================================================================
+// ZestSSA M7 regressions (Neon Findings #1-#4 + ABI/packed/u128/ovf/sat/switch/vec)
+// ============================================================================
+
+const ZssaSmallAgg = struct { a: u32, b: u32 };
+const ZssaBigAgg = struct { a: u64, b: u64, c: u64 };
+const ZssaPackedMeta = packed struct(u8) { fp: u7 = 0, used: u1 = 0 };
+
+noinline fn zssaVecUndefAndCond(x: u64, flag: bool, ptr: [*]const u64) u64 {
+    // Exercises M7 Finding #1: `.undef` on `.v256` must NOT emit GP `xor eax, eax` clobbering `x`!
+    var acc: @Vector(4, u64) = undefined;
+    if (flag) {
+        const v: *align(1) const @Vector(4, u64) = @ptrCast(ptr);
+        acc = v.*;
+    } else {
+        acc = acc + @as(@Vector(4, u64), @splat(0));
+    }
+    return if (flag) x +% @reduce(.Add, acc) else x;
+}
+
+noinline fn zssaDirtyStack() u64 {
+    var buf: [16]u64 = @splat(0x1122_3344_5566_7788);
+    std.mem.doNotOptimizeAway(&buf);
+    return buf[0];
+}
+
+noinline fn zssaEscapingVecAlign(out_addr: *usize, pad: u64) u64 {
+    // Exercises M7 Finding #2: escaping `*align(32) @Vector(4, u64)` MUST be 32-byte aligned!
+    var v: @Vector(4, u64) = .{ 0, 0, 0, 0 };
+    std.mem.doNotOptimizeAway(&v);
+    out_addr.* = @intFromPtr(&v);
+    return pad ^ @reduce(.Add, v);
+}
+
+noinline fn zssaRetSafeSmallAgg() ZssaSmallAgg {
+    // Exercises M7 Finding #4: `ret_safe` on <=8B `.gp_agg` returns 0xaa poison in ReleaseSafe!
+    return .{ .a = 0x1234_5678, .b = undefined };
+}
+
+noinline fn zssaBigStackArgs(
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+    a7: u64,
+    a8: u64,
+    big: ZssaBigAgg,
+) ZssaBigAgg {
+    // Exercises >8 GP args (stack overflow args) + 24B struct arg + sret return!
+    return .{
+        .a = a0 +% a1 +% a2 +% a3 +% big.a,
+        .b = a4 +% a5 +% a6 +% a7 +% big.b,
+        .c = a8 +% big.c,
+    };
+}
+
+noinline fn zssaCallIndirectAndOvf(fn_ptr: *const fn (u64, u64) u64, x: u64, y: u64) u64 {
+    const base = fn_ptr(x, y);
+    const ao = @addWithOverflow(x, y);
+    const mo = @mulWithOverflow(@as(i64, @bitCast(x)), @as(i64, @bitCast(y)));
+    const sat = @as(u32, @truncate(x)) +| @as(u32, @truncate(y));
+    return base +% ao[0] +% @as(u64, ao[1]) +% @as(u64, @bitCast(mo[0])) +% @as(u64, mo[1]) +% sat;
+}
+
+noinline fn zssaIndirectCallee(a: u64, b: u64) u64 {
+    return (a *% 31) ^ b;
+}
+
+noinline fn zssaSignedRangeAndLoopSwitch(x: i32) i64 {
+    const base: i64 = switch (x) {
+        -100...-10 => 10,
+        -9...9 => 20,
+        10...100 => 30,
+        else => 40,
+    };
+    var acc: i64 = base;
+    sw: switch (@as(i8, @truncate(x & 3))) {
+        0 => {
+            acc += 1;
+            continue :sw 1;
+        },
+        1 => {
+            acc += 2;
+            continue :sw 2;
+        },
+        2 => acc += 3,
+        else => acc += 7,
+    }
+    return acc;
+}
+
+noinline fn zssaPackedFieldPtrs(m: *ZssaPackedMeta, fp: u7, used: u1) u8 {
+    m.fp = fp;
+    m.used = used;
+    return @as(u8, m.fp) | (@as(u8, m.used) << 7);
+}
+
+test "ZestSSA M7 regressions: vector undef/align, ret_safe gp_agg poison, sret/stack-args, call_indirect, ovf/sat, signed switch, packed ptrs" {
+    const data = [4]u64{ 10, 20, 30, 40 };
+    try testing.expectEqual(@as(u64, 107), zssaVecUndefAndCond(7, true, &data));
+    try testing.expectEqual(@as(u64, 7), zssaVecUndefAndCond(7, false, &data));
+
+    var addr: usize = 0;
+    _ = zssaEscapingVecAlign(&addr, 7);
+    try testing.expectEqual(@as(usize, 0), addr % 32);
+
+    _ = zssaDirtyStack();
+    const sa = zssaRetSafeSmallAgg();
+    try testing.expectEqual(@as(u32, 0x1234_5678), sa.a);
+    if (std.debug.runtime_safety) {
+        try testing.expectEqual(@as(u32, 0xaaaa_aaaa), sa.b);
+    }
+
+    const big_res = zssaBigStackArgs(1, 2, 3, 4, 5, 6, 7, 8, 9, .{ .a = 100, .b = 200, .c = 300 });
+    try testing.expectEqual(@as(u64, 110), big_res.a);
+    try testing.expectEqual(@as(u64, 226), big_res.b);
+    try testing.expectEqual(@as(u64, 309), big_res.c);
+
+    const max64: u64 = std.math.maxInt(u64);
+    try testing.expectEqual(
+        zssaIndirectCallee(max64, 5) +% (max64 +% 5) +% 1 +% @as(u64, @bitCast(@as(i64, -1) *% 5)) +% 0 +% (@as(u32, std.math.maxInt(u32)) +| 5),
+        zssaCallIndirectAndOvf(&zssaIndirectCallee, max64, 5),
+    );
+
+    try testing.expectEqual(@as(i64, 16), zssaSignedRangeAndLoopSwitch(-12)); // -12 in -100..-10 => 10; (-12 & 3)==0 => +1+2+3=6
+    try testing.expectEqual(@as(i64, 25), zssaSignedRangeAndLoopSwitch(1)); // 1 in -9..9 => 20; 1 => +2+3=5
+    try testing.expectEqual(@as(i64, 33), zssaSignedRangeAndLoopSwitch(14)); // 14 in 10..100 => 30; 2 => +3
+    try testing.expectEqual(@as(i64, 47), zssaSignedRangeAndLoopSwitch(103)); // 103 else => 40; 3 => +7
+
+    var meta: ZssaPackedMeta = .{};
+    try testing.expectEqual(@as(u8, 0xab), zssaPackedFieldPtrs(&meta, 0x2b, 1));
+    try testing.expectEqual(@as(u7, 0x2b), meta.fp);
+    try testing.expectEqual(@as(u1, 1), meta.used);
+}

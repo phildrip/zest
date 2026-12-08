@@ -106,6 +106,15 @@ pub fn verify(gpa: Allocator, func: *const Func) VerifyError!void {
             if (inst.op.isTerminator() and !is_last) return error.MidBlockTerminator;
             if (!inst.op.isTerminator() and is_last) return error.MissingTerminator;
 
+            if (inst.op == .call_ret2) {
+                if (ii == 0) return error.TypeMismatch;
+                const prev_id = blk.insts.items[ii - 1];
+                const prev = func.instConst(prev_id);
+                if (inst.data.un.a != prev_id) return error.TypeMismatch;
+                if (prev.op != .call and prev.op != .call_indirect) return error.TypeMismatch;
+                if (inst.ty == .void or prev.ty == .void) return error.TypeMismatch;
+            }
+
             try verifyExtraBounds(func, inst, num_blocks);
         }
     }
@@ -251,6 +260,19 @@ fn verifyInstTypes(gpa: Allocator, func: *const Func, inst: *const Inst) VerifyE
         .fconst => {
             if (!inst.ty.isFloat()) return error.TypeMismatch;
         },
+        .vzero => {
+            if (!inst.ty.isVector()) return error.TypeMismatch;
+        },
+        .vbin => {
+            if (!inst.ty.isVector()) return error.TypeMismatch;
+            if (func.instConst(inst.data.vbin.a).ty != inst.ty) return error.TypeMismatch;
+            if (func.instConst(inst.data.vbin.b).ty != inst.ty) return error.TypeMismatch;
+        },
+        .vreduce => {
+            const src_ty = func.instConst(inst.data.vred.a).ty;
+            if (!src_ty.isVector()) return error.TypeMismatch;
+            if (inst.ty != inst.data.vred.elem.scalarType()) return error.TypeMismatch;
+        },
         .undef => {
             if (inst.ty == .void) return error.TypeMismatch;
         },
@@ -260,6 +282,12 @@ fn verifyInstTypes(gpa: Allocator, func: *const Func, inst: *const Inst) VerifyE
             if (slot == .none or slot.index() >= func.slots.items.len) return error.InvalidSlotRef;
         },
         .sym_addr => {
+            if (inst.ty != .ptr) return error.TypeMismatch;
+            if (inst.data.sym.kind == .uav and inst.data.sym.id >= func.uavs.items.len) {
+                return error.InvalidInstRef;
+            }
+        },
+        .arg_addr, .call_arg_addr => {
             if (inst.ty != .ptr) return error.TypeMismatch;
         },
         .load => {
@@ -396,6 +424,9 @@ fn verifyInstTypes(gpa: Allocator, func: *const Func, inst: *const Inst) VerifyE
             const args = func.extraInsts(inst.data.call.args);
             if (args.len == 0) return error.TypeMismatch;
             if (func.instConst(args[0]).ty != .ptr) return error.TypeMismatch;
+        },
+        .call_ret2 => {
+            if (inst.ty == .void) return error.TypeMismatch;
         },
         .jmp => {
             if (inst.ty != .void) return error.TypeMismatch;

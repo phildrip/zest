@@ -2052,3 +2052,58 @@ test "M6 Neon regression: tryFoldRotate u64 overflow & x86_64 isel rejects i1 sh
         try testing.expectEqual(@as(usize, 1), f.blocks.items.len);
     }
 }
+
+test "M7: IR/verify/print/gvn/mem2reg for uav, arg_addr, call_arg_addr, call_ret2, vzero/vbin/vreduce" {
+    const gpa = testing.allocator;
+
+    var f = Func.init("m7_new_ops", .{});
+    defer f.deinit(gpa);
+    try f.addRetType(gpa, .i64);
+    f.call_stack_bytes = 24;
+    f.call_stack_align = 16;
+
+    const uav_id = try f.addUav(gpa, 123, 456);
+    const bb0 = try f.addBlock(gpa);
+
+    const uav_ptr = try f.appendInst(gpa, bb0, .sym_addr, .ptr, .{ .sym = .{ .kind = .uav, .id = uav_id } });
+    const arg_p = try f.appendInst(gpa, bb0, .arg_addr, .ptr, .{ .param_index = 0 });
+    const carg_p = try f.appendInst(gpa, bb0, .call_arg_addr, .ptr, .{ .param_index = 0 });
+
+    const c_in = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = arg_p, .off = 0, .flags = MemFlags.fromAlign(8) } });
+    _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = carg_p, .val = c_in, .off = 0, .flags = MemFlags.fromAlign(8) } });
+
+    // 2-reg slice-returning call with fused `.call_ret2`.
+    const call_id = try f.addCall(gpa, bb0, .ptr, .nav, 77, 0, &.{uav_ptr});
+    const call_len = try f.appendInst(gpa, bb0, .call_ret2, .i64, .{ .un = .{ .a = call_id } });
+
+    // Vector slot promoted by mem2reg + vzero + vbin + vreduce.
+    const vslot = try f.addSlot(gpa, .{ .size = 32, .alignment = 32 });
+    const vptr = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = vslot, .off = 0 } });
+    const vz = try f.appendInst(gpa, bb0, .vzero, .v256, .{ .none = {} });
+    _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = vptr, .val = vz, .off = 0, .flags = MemFlags.fromAlign(32) } });
+    const vld = try f.appendInst(gpa, bb0, .load, .v256, .{ .load = .{ .ptr = vptr, .off = 0, .flags = MemFlags.fromAlign(32) } });
+    const vsum = try f.appendInst(gpa, bb0, .vbin, .v256, .{ .vbin = .{ .op = .add, .elem = .i64, .a = vld, .b = vz } });
+    const vred = try f.appendInst(gpa, bb0, .vreduce, .i64, .{ .vred = .{ .op = .add, .elem = .i64, .a = vsum } });
+
+    const out = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = call_len, .b = vred } });
+    _ = try f.addRet(gpa, bb0, &.{out});
+
+    try verify_mod.verify(gpa, &f);
+    var cfg = try Cfg.compute(gpa, &f);
+    defer cfg.deinit(gpa);
+
+    const m2r = try mem2reg.run(gpa, &f, &cfg);
+    try testing.expectEqual(@as(u32, 1), m2r.slots_promoted);
+    _ = try gvn.run(gpa, &f, &cfg);
+    _ = try simplify_cfg.run(gpa, &f);
+    try verify_mod.verify(gpa, &f);
+
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    try print_mod.writeFunc(&aw.writer, &f, null);
+    const printed = aw.written();
+    try testing.expect(std.mem.indexOf(u8, printed, "uav#0") != null);
+    try testing.expect(std.mem.indexOf(u8, printed, "arg_addr +0") != null);
+    try testing.expect(std.mem.indexOf(u8, printed, "call_ret2") != null);
+    try testing.expect(std.mem.indexOf(u8, printed, "vreduce add.i64") != null);
+}

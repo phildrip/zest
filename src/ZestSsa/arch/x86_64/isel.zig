@@ -34,10 +34,15 @@ pub const X86Op = enum(u16) {
     fconst_bits, // def0 = imms64[payload], FP (32 or 64 bit)
     stack_addr, // def0 = &slot + disp (mem_ops[payload])
     sym_addr, // def0 = lea [rip + nav] (syms[payload])
+    sym_uav, // def0 = lea [rip + uav] (func.uavs[payload])
+    arg_addr, // def0 = lea [rbp + 16 + payload]
+    call_arg_addr, // def0 = lea [rsp + payload]
     load, // def0 = [use0 + disp] (mem_ops[payload], reg base)
     load_slot, // def0 = [rbp - slot + disp] (mem_ops[payload], slot base)
     store, // [use0 + disp] = use1 (mem_ops[payload], reg base)
     store_slot, // [rbp - slot + disp] = use0 (mem_ops[payload], slot base)
+    rep_movsb, // rdi=dst, rsi=src, rcx=len; clobbers rdi|rsi|rcx
+    rep_stosb, // rdi=dst, rax=byte, rcx=len; clobbers rdi|rax|rcx
 
     // 2-address GP ALU (def0 tied to use0)
     add,
@@ -69,12 +74,13 @@ pub const X86Op = enum(u16) {
     ctz,
     popcnt,
 
-    // Fixed-reg division/remainder: use0=rax, use1=divisor(any non-rax/rdx? handled via fixed/clobber!)
-    // def0=rax (quot) or rdx (rem), clobbers rax|rdx
+    // Fixed-reg division/remainder/wide-mul
     div_u,
     div_s,
     rem_u,
     rem_s,
+    mul_hi_u, // def0=rdx, use0=rax, use1=any; clobbers rax|rdx
+    mul_hi_s, // def0=rdx, use0=rax, use1=any; clobbers rax|rdx
 
     // Casts
     zext,
@@ -98,6 +104,11 @@ pub const X86Op = enum(u16) {
     fabs,
     fsqrt,
 
+    // SIMD vectors (v128 SSE2 / v256 AVX2)
+    vzero,
+    vbin,
+    vreduce,
+
     // Comparisons & select
     icmp, // def0(i1) = cmp(use0, use1)
     icmp_imm, // def0(i1) = cmp(use0, imm32)
@@ -107,6 +118,7 @@ pub const X86Op = enum(u16) {
 
     // Calls & control flow
     call_nav,
+    call_indirect,
     jmp,
     br_if, // use0(i1) != 0 -> succ[0] else succ[1]
     br_if_icmp, // cmp(use0, use1) -> succ[0] else succ[1]
@@ -157,6 +169,8 @@ pub const IselOptions = struct {
     has_bmi: bool = false,
     has_popcnt: bool = false,
     has_avx: bool = false,
+    has_avx2: bool = false,
+    needs_stack_probe: bool = false,
 };
 
 pub const IselResult = struct {
@@ -170,6 +184,7 @@ pub const IselResult = struct {
     call_navs: std.ArrayListUnmanaged(u32) = .empty,
     sym_navs: std.ArrayListUnmanaged(u32) = .empty,
     has_calls: bool = false,
+    has_arg_addr: bool = false,
 
     pub fn deinit(self: *IselResult, gpa: Allocator) void {
         self.vfunc.deinit(gpa);
@@ -187,8 +202,8 @@ pub const IselResult = struct {
 fn scalarRegClass(ty: ScalarType) ?RegClass {
     return switch (ty) {
         .i1, .i8, .i16, .i32, .i64, .ptr => .gp,
-        .f32, .f64 => .fp,
-        .void, .i128, .v128, .v256 => null,
+        .f32, .f64, .v128, .v256 => .fp,
+        .void, .i128 => null,
     };
 }
 
@@ -198,7 +213,9 @@ fn scalarByteSize(ty: ScalarType) ?u8 {
         .i16 => 2,
         .i32, .f32 => 4,
         .i64, .ptr, .f64 => 8,
-        .void, .i128, .v128, .v256 => null,
+        .v128 => 16,
+        .v256 => 32,
+        .void, .i128 => null,
     };
 }
 
@@ -227,15 +244,19 @@ pub fn select(
     if (func.target.ptr_bits != 64 or func.target.endian != .little) return error.Unsupported;
     if (func.blocks.items.len == 0) return error.Unsupported;
 
-    // Validate live stack slots fit M4's rbp-relative 16B-aligned frame model (< 1 guard page).
-    // Reclaimed `mem2reg` slots (`size == 0`) do not consume frame bytes unless referenced.
+    // Validate live stack slots fit the rbp-relative 16B-aligned frame model.
+    // On targets requiring stack probing (e.g. Windows), stay under 1 guard page (3840B);
+    // on Linux/POSIX, allow up to 256 KiB stack frames.
+    // Note: non-escaping 32B vector slots promoted by `mem2reg` have `size == 0` and are skipped;
+    // any surviving >16B-aligned slot falls back to `CodeGen` so `*align(32)` addresses stay exact.
+    const max_slot_frame: u64 = if (opts.needs_stack_probe) 3840 else 262144;
     var total_slot_bytes: u64 = 0;
     for (func.slots.items) |slot| {
-        if (slot.alignment > 16 or slot.size > 3840) return error.Unsupported;
         if (slot.size == 0) continue;
+        if (slot.alignment > 16 or slot.size > max_slot_frame) return error.Unsupported;
         const al: u64 = @max(slot.alignment, 1);
         total_slot_bytes = std.mem.alignForward(u64, total_slot_bytes + slot.size, al);
-        if (total_slot_bytes > 3840) return error.Unsupported;
+        if (total_slot_bytes > max_slot_frame) return error.Unsupported;
     }
 
     // Validate return types for `.auto` ABI.
@@ -303,6 +324,7 @@ pub fn select(
         var fp_i: usize = 0;
         for (entry_blk.params.items) |pid| {
             const pty = func.instConst(pid).ty;
+            if (pty == .v256 and !opts.has_avx2) return error.Unsupported;
             const rc = scalarRegClass(pty) orelse return error.Unsupported;
             const bs = scalarByteSize(pty) orelse return error.Unsupported;
             const preg = switch (rc) {
@@ -337,6 +359,7 @@ pub fn select(
         const mb = MBlockId.fromIndex(@intCast(bi));
         for (blk.params.items) |pid| {
             const pty = func.instConst(pid).ty;
+            if (pty == .v256 and !opts.has_avx2) return error.Unsupported;
             const rc = scalarRegClass(pty) orelse return error.Unsupported;
             const bs = scalarByteSize(pty) orelse return error.Unsupported;
             const vr = try out.vfunc.addBlockParam(gpa, mb, rc, bs);
@@ -370,6 +393,7 @@ pub fn select(
             if (fused_cmp[iid.index()]) continue;
             const inst = func.instConst(iid);
             if (inst.ty == .void) continue;
+            if (inst.ty == .v256 and !opts.has_avx2) return error.Unsupported;
             const rc = scalarRegClass(inst.ty) orelse return error.Unsupported;
             const bs = scalarByteSize(inst.ty) orelse return error.Unsupported;
             inst_vreg[iid.index()] = try out.vfunc.addVReg(gpa, rc, bs);
@@ -389,9 +413,17 @@ pub fn select(
     for (cfg.rpo) |bid| {
         const blk = func.blockConst(bid);
         const mb = MBlockId.fromIndex(bid.index());
-        for (blk.insts.items) |iid| {
+        var ii: usize = 0;
+        while (ii < blk.insts.items.len) : (ii += 1) {
+            const iid = blk.insts.items[ii];
             if (fused_cmp[iid.index()]) continue;
-            try ctx.lowerInst(mb, iid);
+            const ret2_id: ?InstId = if (ii + 1 < blk.insts.items.len and
+                func.instConst(blk.insts.items[ii + 1]).op == .call_ret2)
+            blk: {
+                ii += 1;
+                break :blk blk.insts.items[ii];
+            } else null;
+            try ctx.lowerInst(mb, iid, ret2_id);
         }
     }
 
@@ -458,7 +490,7 @@ const Ctx = struct {
         try self.out.vfunc.addEdge(self.gpa, mb, MBlockId.fromIndex(target.index()), vargs.items);
     }
 
-    fn lowerInst(self: *Ctx, mb: MBlockId, iid: InstId) IselError!void {
+    fn lowerInst(self: *Ctx, mb: MBlockId, iid: InstId, ret2_id: ?InstId) IselError!void {
         const inst = self.func.instConst(iid);
         const vf = &self.out.vfunc;
 
@@ -478,16 +510,55 @@ const Ctx = struct {
                     .{ .vreg = dst, .kind = .def },
                 }, .{ .payload = payload });
             },
+            .vzero => {
+                if (inst.ty == .v256 and !self.opts.has_avx2) return error.Unsupported;
+                const dst = self.vregOf(iid);
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.vzero), &.{
+                    .{ .vreg = dst, .kind = .def },
+                }, .{});
+            },
+            .vbin => {
+                if (inst.ty == .v256 and !self.opts.has_avx2) return error.Unsupported;
+                if (inst.data.vbin.elem == .f32 or inst.data.vbin.elem == .f64) return error.Unsupported;
+                const dst = self.vregOf(iid);
+                const a_v = self.vregOf(inst.data.vbin.a);
+                const b_v = self.vregOf(inst.data.vbin.b);
+                const payload: u32 = (@as(u32, @backingInt(inst.data.vbin.op)) << 8) | @backingInt(inst.data.vbin.elem);
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.vbin), &.{
+                    .{ .vreg = dst, .kind = .def, .constraint = .{ .tied = 1 } },
+                    .{ .vreg = a_v, .kind = .use },
+                    .{ .vreg = b_v, .kind = .use },
+                }, .{ .payload = payload });
+            },
+            .vreduce => {
+                const src_ty = self.func.instConst(inst.data.vred.a).ty;
+                if (src_ty == .v256 and !self.opts.has_avx2) return error.Unsupported;
+                if (inst.data.vred.elem != .i64 or inst.data.vred.op != .add) return error.Unsupported;
+                const dst = self.vregOf(iid);
+                const a_v = self.vregOf(inst.data.vred.a);
+                const payload: u32 = (@as(u32, @backingInt(inst.data.vred.op)) << 8) | @backingInt(inst.data.vred.elem);
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.vreduce), &.{
+                    .{ .vreg = dst, .kind = .def },
+                    .{ .vreg = a_v, .kind = .use },
+                }, .{ .payload = payload });
+            },
             .undef => {
                 const dst = self.vregOf(iid);
-                const payload = try self.addImm64(0);
-                const op: X86Op = if (inst.ty.isFloat()) .fconst_bits else .mov_imm;
-                _ = try vf.appendInst(self.gpa, mb, @backingInt(op), &.{
-                    .{ .vreg = dst, .kind = .def },
-                }, .{ .payload = payload });
+                if (inst.ty.isVector()) {
+                    _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.vzero), &.{
+                        .{ .vreg = dst, .kind = .def },
+                    }, .{});
+                } else {
+                    const payload = try self.addImm64(0);
+                    const op: X86Op = if (inst.ty.isFloat()) .fconst_bits else .mov_imm;
+                    _ = try vf.appendInst(self.gpa, mb, @backingInt(op), &.{
+                        .{ .vreg = dst, .kind = .def },
+                    }, .{ .payload = payload });
+                }
             },
             .stack_addr => {
                 if (inst.data.slot_off.off > std.math.maxInt(i32)) return error.Unsupported;
+                if (self.func.slots.items[inst.data.slot_off.slot.index()].alignment > 16) return error.Unsupported;
                 const dst = self.vregOf(iid);
                 const payload = try self.addMemOp(.{
                     .slot = inst.data.slot_off.slot,
@@ -500,19 +571,46 @@ const Ctx = struct {
                 }, .{ .payload = payload });
             },
             .sym_addr => {
-                if (inst.data.sym.kind != .nav) return error.Unsupported;
                 const dst = self.vregOf(iid);
-                const idx: u32 = @intCast(self.out.sym_navs.items.len);
-                try self.out.sym_navs.append(self.gpa, inst.data.sym.id);
-                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.sym_addr), &.{
+                switch (inst.data.sym.kind) {
+                    .nav => {
+                        const idx: u32 = @intCast(self.out.sym_navs.items.len);
+                        try self.out.sym_navs.append(self.gpa, inst.data.sym.id);
+                        _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.sym_addr), &.{
+                            .{ .vreg = dst, .kind = .def },
+                        }, .{ .payload = idx });
+                    },
+                    .uav => {
+                        _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.sym_uav), &.{
+                            .{ .vreg = dst, .kind = .def },
+                        }, .{ .payload = inst.data.sym.id });
+                    },
+                    else => return error.Unsupported,
+                }
+            },
+            .arg_addr => {
+                if (inst.data.param_index > std.math.maxInt(i32) - 16) return error.Unsupported;
+                self.out.has_arg_addr = true;
+                const dst = self.vregOf(iid);
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.arg_addr), &.{
                     .{ .vreg = dst, .kind = .def },
-                }, .{ .payload = idx });
+                }, .{ .payload = inst.data.param_index });
+            },
+            .call_arg_addr => {
+                if (inst.data.param_index > std.math.maxInt(i32)) return error.Unsupported;
+                const dst = self.vregOf(iid);
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.call_arg_addr), &.{
+                    .{ .vreg = dst, .kind = .def },
+                }, .{ .payload = inst.data.param_index });
             },
             .load => {
-                if (inst.data.load.flags.is_atomic) return error.Unsupported;
+                // x86_64 TSO: aligned 1/2/4/8-byte scalar GP loads are naturally atomic!
+                if (inst.data.load.flags.is_atomic and (inst.ty.isFloat() or inst.ty.isVector() or inst.ty == .i1)) {
+                    return error.Unsupported;
+                }
                 const dst = self.vregOf(iid);
                 const bs = scalarByteSize(inst.ty) orelse return error.Unsupported;
-                const is_fp = inst.ty.isFloat();
+                const is_fp = inst.ty.isFloat() or inst.ty.isVector();
                 if (self.stackAddrOf(inst.data.load.ptr)) |sa| {
                     if (std.math.add(i32, sa.off, inst.data.load.off)) |total_disp| {
                         if (total_disp >= 0 and total_disp <= (1 << 24)) {
@@ -541,10 +639,12 @@ const Ctx = struct {
                 }, .{ .payload = payload });
             },
             .store => {
-                if (inst.data.store.flags.is_atomic) return error.Unsupported;
                 const val_ty = self.func.instConst(inst.data.store.val).ty;
+                if (inst.data.store.flags.is_atomic and (val_ty.isFloat() or val_ty.isVector() or val_ty == .i1)) {
+                    return error.Unsupported;
+                }
                 const bs = scalarByteSize(val_ty) orelse return error.Unsupported;
-                const is_fp = val_ty.isFloat();
+                const is_fp = val_ty.isFloat() or val_ty.isVector();
                 const val_v = self.vregOf(inst.data.store.val);
                 if (self.stackAddrOf(inst.data.store.ptr)) |sa| {
                     if (std.math.add(i32, sa.off, inst.data.store.off)) |total_disp| {
@@ -572,6 +672,44 @@ const Ctx = struct {
                     .{ .vreg = ptr_v, .kind = .use },
                     .{ .vreg = val_v, .kind = .use },
                 }, .{ .payload = payload });
+            },
+            .memcpy => {
+                const dst_v = self.vregOf(inst.data.mem_op.dst);
+                const src_v = self.vregOf(inst.data.mem_op.src_or_byte);
+                const len_v = self.vregOf(inst.data.mem_op.len);
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.rep_movsb), &.{
+                    .{ .vreg = dst_v, .kind = .use, .constraint = .{ .fixed = xtarget.gp.rdi } },
+                    .{ .vreg = src_v, .kind = .use, .constraint = .{ .fixed = xtarget.gp.rsi } },
+                    .{ .vreg = len_v, .kind = .use, .constraint = .{ .fixed = xtarget.gp.rcx } },
+                }, .{
+                    .clobbers_gp = xtarget.gp.rdi.mask() | xtarget.gp.rsi.mask() | xtarget.gp.rcx.mask(),
+                });
+            },
+            .memset => {
+                const dst_v = self.vregOf(inst.data.mem_op.dst);
+                const byte_v = self.vregOf(inst.data.mem_op.src_or_byte);
+                const len_v = self.vregOf(inst.data.mem_op.len);
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.rep_stosb), &.{
+                    .{ .vreg = dst_v, .kind = .use, .constraint = .{ .fixed = xtarget.gp.rdi } },
+                    .{ .vreg = byte_v, .kind = .use, .constraint = .{ .fixed = xtarget.gp.rax } },
+                    .{ .vreg = len_v, .kind = .use, .constraint = .{ .fixed = xtarget.gp.rcx } },
+                }, .{
+                    .clobbers_gp = xtarget.gp.rdi.mask() | xtarget.gp.rax.mask() | xtarget.gp.rcx.mask(),
+                });
+            },
+            .mul_hi_u, .mul_hi_s => {
+                if (inst.ty != .i64) return error.Unsupported;
+                const dst = self.vregOf(iid);
+                const a_v = self.vregOf(inst.data.bin.a);
+                const b_v = self.vregOf(inst.data.bin.b);
+                const op: X86Op = if (inst.op == .mul_hi_u) .mul_hi_u else .mul_hi_s;
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(op), &.{
+                    .{ .vreg = dst, .kind = .def, .constraint = .{ .fixed = xtarget.gp.rdx } },
+                    .{ .vreg = a_v, .kind = .use, .constraint = .{ .fixed = xtarget.gp.rax } },
+                    .{ .vreg = b_v, .kind = .use },
+                }, .{
+                    .clobbers_gp = xtarget.gp.rax.mask() | xtarget.gp.rdx.mask(),
+                });
             },
             .add, .ptr_add, .sub, .bit_and, .bit_or, .bit_xor => {
                 const dst = self.vregOf(iid);
@@ -952,10 +1090,11 @@ const Ctx = struct {
                     }, .{});
                 }
             },
-            .call => {
-                if (self.opts.any_error_tracing) return error.Unsupported;
-                if (inst.data.call.sym_kind != .nav) return error.Unsupported;
-                const args = self.func.extraInsts(inst.data.call.args);
+            .call, .call_indirect => {
+                const is_indirect = inst.op == .call_indirect;
+                if (!is_indirect and inst.data.call.sym_kind != .nav) return error.Unsupported;
+                const raw_args = self.func.extraInsts(inst.data.call.args);
+                if (is_indirect and raw_args.len == 0) return error.Unsupported;
 
                 var ops: std.ArrayListUnmanaged(Operand) = .empty;
                 defer ops.deinit(self.gpa);
@@ -969,15 +1108,32 @@ const Ctx = struct {
                         .constraint = .{ .fixed = ret_reg },
                     });
                 }
+                if (ret2_id) |r2| {
+                    const r2_ty = self.func.instConst(r2).ty;
+                    if (scalarRegClass(r2_ty) != .gp) return error.Unsupported;
+                    try ops.append(self.gpa, .{
+                        .vreg = self.vregOf(r2),
+                        .kind = .def,
+                        .constraint = .{ .fixed = xtarget.auto_int_return_regs[1] },
+                    });
+                }
 
+                if (is_indirect) {
+                    try ops.append(self.gpa, .{
+                        .vreg = self.vregOf(raw_args[0]),
+                        .kind = .use,
+                    });
+                }
+                const call_args = if (is_indirect) raw_args[1..] else raw_args;
+                const max_gp: usize = if (self.opts.any_error_tracing) 7 else xtarget.auto_int_param_regs.len;
                 var gp_i: usize = 0;
                 var fp_i: usize = 0;
-                for (args) |arg_id| {
+                for (call_args) |arg_id| {
                     const arg_ty = self.func.instConst(arg_id).ty;
                     const arg_rc = scalarRegClass(arg_ty) orelse return error.Unsupported;
                     const preg = switch (arg_rc) {
                         .gp => blk: {
-                            if (gp_i >= xtarget.auto_int_param_regs.len) return error.Unsupported;
+                            if (gp_i >= max_gp) return error.Unsupported;
                             const r = xtarget.auto_int_param_regs[gp_i];
                             gp_i += 1;
                             break :blk r;
@@ -996,16 +1152,29 @@ const Ctx = struct {
                     });
                 }
 
-                const nav_idx: u32 = @intCast(self.out.call_navs.items.len);
-                try self.out.call_navs.append(self.gpa, inst.data.call.sym_id);
+                const clobbers_gp = if (self.opts.any_error_tracing)
+                    xtarget.auto_call_clobbers_gp_err_trace
+                else
+                    xtarget.auto_call_clobbers_gp;
                 self.out.has_calls = true;
-                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.call_nav), ops.items, .{
-                    .flags = .{ .is_call = true },
-                    .payload = nav_idx,
-                    .clobbers_gp = xtarget.auto_call_clobbers_gp,
-                    .clobbers_fp = xtarget.auto_call_clobbers_fp,
-                });
+                if (is_indirect) {
+                    _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.call_indirect), ops.items, .{
+                        .flags = .{ .is_call = true },
+                        .clobbers_gp = clobbers_gp,
+                        .clobbers_fp = xtarget.auto_call_clobbers_fp,
+                    });
+                } else {
+                    const nav_idx: u32 = @intCast(self.out.call_navs.items.len);
+                    try self.out.call_navs.append(self.gpa, inst.data.call.sym_id);
+                    _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.call_nav), ops.items, .{
+                        .flags = .{ .is_call = true },
+                        .payload = nav_idx,
+                        .clobbers_gp = clobbers_gp,
+                        .clobbers_fp = xtarget.auto_call_clobbers_fp,
+                    });
+                }
             },
+            .call_ret2 => unreachable,
             .jmp => {
                 _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.jmp), &.{}, .{
                     .flags = .{ .is_terminator = true },
