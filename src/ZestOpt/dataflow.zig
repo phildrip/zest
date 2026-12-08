@@ -68,6 +68,9 @@ modified_in_scope: std.AutoHashMapUnmanaged(Air.Inst.Index, std.ArrayListUnmanag
 /// For each `.loop`, `.block`, `.dbg_inline_block`, `.loop_switch_br`,
 /// the tracked pointer/field writes and unknown-write flag inside it.
 field_mods_in_scope: std.AutoHashMapUnmanaged(Air.Inst.Index, ScopeFieldMods),
+/// For each `.loop`, true iff an unknown or tracked memory write occurs on a path
+/// that can reach `repeat(loop)` (excluding loop-exiting `return`/outer-`br` arms).
+loop_backedge_mem_write: std.AutoHashMapUnmanaged(Air.Inst.Index, bool),
 /// For each `.loop`, instructions hoisted out of it to be placed immediately before `.loop`.
 hoisted_for_loop: std.AutoHashMapUnmanaged(Air.Inst.Index, std.ArrayListUnmanaged(Air.Inst.Index)),
 /// Instructions that have been hoisted out of a loop (skipped at their original site).
@@ -155,6 +158,7 @@ pub fn runDataflowPass(
         .remaining_loads = remaining_loads,
         .modified_in_scope = .empty,
         .field_mods_in_scope = .empty,
+        .loop_backedge_mem_write = .empty,
         .hoisted_for_loop = .empty,
         .hoisted_set = hoisted_set,
         .flattened_blocks = flattened_blocks,
@@ -176,6 +180,7 @@ pub fn runDataflowPass(
         var it_fm = opt.field_mods_in_scope.valueIterator();
         while (it_fm.next()) |fm| fm.deinit(gpa);
         opt.field_mods_in_scope.deinit(gpa);
+        opt.loop_backedge_mem_write.deinit(gpa);
 
         var it2 = opt.hoisted_for_loop.valueIterator();
         while (it2.next()) |list| list.deinit(gpa);
@@ -252,15 +257,38 @@ pub fn runDataflowPass(
         for (opt.pending_agg_field_vals.items) |p| {
             if (opt.dead.isSet(@backingInt(p.load_inst))) continue;
             const resolved_op = opt.resolve(p.struct_operand);
-            const extra_idx: u32 = @intCast(opt.air.extra.items.len);
-            try opt.air.extra.appendSlice(opt.gpa, &.{ @backingInt(resolved_op), p.field_index });
-            opt.air_instructions.items(.tag)[@backingInt(p.load_inst)] = .agg_field_val;
-            opt.air_instructions.items(.data)[@backingInt(p.load_inst)] = .{
-                .ty_pl = .{
-                    .ty = p.field_ty,
-                    .payload = extra_idx,
+            switch (p.kind) {
+                .agg_field => {
+                    const extra_idx: u32 = @intCast(opt.air.extra.items.len);
+                    try opt.air.extra.appendSlice(opt.gpa, &.{ @backingInt(resolved_op), p.field_index });
+                    opt.air_instructions.items(.tag)[@backingInt(p.load_inst)] = .agg_field_val;
+                    opt.air_instructions.items(.data)[@backingInt(p.load_inst)] = .{
+                        .ty_pl = .{
+                            .ty = p.field_ty,
+                            .payload = extra_idx,
+                        },
+                    };
                 },
-            };
+                .slice_ptr => {
+                    opt.air_instructions.items(.tag)[@backingInt(p.load_inst)] = .slice_ptr;
+                    opt.air_instructions.items(.data)[@backingInt(p.load_inst)] = .{
+                        .ty_op = .{
+                            .ty = p.field_ty,
+                            .operand = resolved_op,
+                        },
+                    };
+                },
+                .slice_len => {
+                    opt.air_instructions.items(.tag)[@backingInt(p.load_inst)] = .slice_len;
+                    opt.air_instructions.items(.data)[@backingInt(p.load_inst)] = .{
+                        .ty_op = .{
+                            .ty = .usize,
+                            .operand = resolved_op,
+                        },
+                    };
+                },
+            }
+            opt.any_structural_change = true;
         }
         opt.air.instructions = opt.air_instructions.slice();
     }
@@ -516,9 +544,10 @@ const AggFieldKey = union(enum) {
 };
 const AggFieldKnownMap = std.AutoHashMapUnmanaged(AggFieldKey, Air.Inst.Ref);
 const PendingAggFieldVal = struct {
+    kind: enum { agg_field, slice_ptr, slice_len } = .agg_field,
     load_inst: Air.Inst.Index,
     struct_operand: Air.Inst.Ref,
-    field_index: u32,
+    field_index: u32 = 0,
     field_ty: Type,
 };
 
@@ -1734,6 +1763,164 @@ fn addUniqueFieldKey(gpa: Allocator, list: *std.ArrayListUnmanaged(FieldKey), it
     try list.append(gpa, item);
 }
 
+fn armCanStayInLoop(
+    opt: *const DataflowCtx,
+    body: []const Air.Inst.Index,
+    loop_inst: Air.Inst.Index,
+    inner_blocks: []const Air.Inst.Index,
+) bool {
+    const tags = opt.air.instructions.items(.tag);
+    const datas = opt.air.instructions.items(.data);
+    for (body) |inst| {
+        switch (tags[@backingInt(inst)]) {
+            .repeat => {
+                if (datas[@backingInt(inst)].repeat.loop_inst == loop_inst) return true;
+            },
+            .br => {
+                if (containsInst(inner_blocks, datas[@backingInt(inst)].br.block_inst)) return true;
+            },
+            .block, .loop => {
+                if (opt.armCanStayInLoop(opt.air.unwrapBlock(inst).body, loop_inst, inner_blocks)) return true;
+            },
+            .dbg_inline_block => {
+                if (opt.armCanStayInLoop(opt.air.unwrapDbgBlock(inst).body, loop_inst, inner_blocks)) return true;
+            },
+            .cond_br => {
+                const cb = opt.air.unwrapCondBr(inst);
+                if (opt.armCanStayInLoop(cb.then_body, loop_inst, inner_blocks)) return true;
+                if (opt.armCanStayInLoop(cb.else_body, loop_inst, inner_blocks)) return true;
+            },
+            .switch_br, .loop_switch_br => {
+                const sw = opt.air.unwrapSwitch(inst);
+                var it = sw.iterateCases();
+                while (it.next()) |case| {
+                    if (opt.armCanStayInLoop(case.body, loop_inst, inner_blocks)) return true;
+                }
+                const eb = it.elseBody();
+                if (eb.len > 0 and opt.armCanStayInLoop(eb, loop_inst, inner_blocks)) return true;
+            },
+            .@"try", .try_cold => {
+                if (opt.armCanStayInLoop(opt.air.unwrapTry(inst).else_body, loop_inst, inner_blocks)) return true;
+            },
+            .try_ptr, .try_ptr_cold => {
+                if (opt.armCanStayInLoop(opt.air.unwrapTryPtr(inst).else_body, loop_inst, inner_blocks)) return true;
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
+/// Returns true iff `body` contains any non-promotable memory write on a path
+/// that can still reach `repeat(loop_inst)` (ignoring loop-exiting arms such as
+/// `if (slot.isEmpty()) { ... write ... return; }` in hash-table probe loops).
+fn bodyHasBackedgeMemWrite(
+    opt: *const DataflowCtx,
+    body: []const Air.Inst.Index,
+    loop_inst: Air.Inst.Index,
+    inner_blocks: *std.ArrayListUnmanaged(Air.Inst.Index),
+) Allocator.Error!bool {
+    const tags = opt.air.instructions.items(.tag);
+    const datas = opt.air.instructions.items(.data);
+    for (body) |inst| {
+        switch (tags[@backingInt(inst)]) {
+            .store, .store_safe => {
+                const lhs = datas[@backingInt(inst)].bin_op.lhs;
+                if (lhs.toIndexAllowNone()) |alloc_idx| {
+                    if (opt.promotable.isSet(@backingInt(alloc_idx))) continue;
+                }
+                return true;
+            },
+            .call,
+            .call_always_tail,
+            .call_never_tail,
+            .call_never_inline,
+            .memcpy,
+            .memmove,
+            .memset,
+            .memset_safe,
+            .set_union_tag,
+            .optional_payload_ptr_set,
+            .errunion_payload_ptr_set,
+            .legalize_vec_store_elem,
+            .atomic_load,
+            .atomic_store_unordered,
+            .atomic_store_monotonic,
+            .atomic_store_release,
+            .atomic_store_seq_cst,
+            .atomic_rmw,
+            .cmpxchg_strong,
+            .cmpxchg_weak,
+            .assembly,
+            .legalize_compiler_rt_call,
+            .c_va_start,
+            .c_va_arg,
+            .c_va_copy,
+            .c_va_end,
+            .set_err_return_trace,
+            .save_err_return_trace_index,
+            => return true,
+            .block => {
+                try inner_blocks.append(opt.gpa, inst);
+                defer _ = inner_blocks.pop();
+                if (try opt.bodyHasBackedgeMemWrite(opt.air.unwrapBlock(inst).body, loop_inst, inner_blocks)) return true;
+            },
+            .dbg_inline_block => {
+                try inner_blocks.append(opt.gpa, inst);
+                defer _ = inner_blocks.pop();
+                if (try opt.bodyHasBackedgeMemWrite(opt.air.unwrapDbgBlock(inst).body, loop_inst, inner_blocks)) return true;
+            },
+            .loop => {
+                // Nested loop: if the nested loop itself can stay in the outer loop, check its body conservatively.
+                if (opt.field_mods_in_scope.get(inst)) |fm| {
+                    if (fm.has_unknown_write or fm.keys.items.len > 0) return true;
+                } else return true;
+            },
+            .cond_br => {
+                const cb = opt.air.unwrapCondBr(inst);
+                if (opt.armCanStayInLoop(cb.then_body, loop_inst, inner_blocks.items)) {
+                    if (try opt.bodyHasBackedgeMemWrite(cb.then_body, loop_inst, inner_blocks)) return true;
+                }
+                if (opt.armCanStayInLoop(cb.else_body, loop_inst, inner_blocks.items)) {
+                    if (try opt.bodyHasBackedgeMemWrite(cb.else_body, loop_inst, inner_blocks)) return true;
+                }
+            },
+            .switch_br => {
+                const sw = opt.air.unwrapSwitch(inst);
+                var it = sw.iterateCases();
+                while (it.next()) |case| {
+                    if (opt.armCanStayInLoop(case.body, loop_inst, inner_blocks.items)) {
+                        if (try opt.bodyHasBackedgeMemWrite(case.body, loop_inst, inner_blocks)) return true;
+                    }
+                }
+                const eb = it.elseBody();
+                if (eb.len > 0 and opt.armCanStayInLoop(eb, loop_inst, inner_blocks.items)) {
+                    if (try opt.bodyHasBackedgeMemWrite(eb, loop_inst, inner_blocks)) return true;
+                }
+            },
+            .loop_switch_br => {
+                if (opt.field_mods_in_scope.get(inst)) |fm| {
+                    if (fm.has_unknown_write or fm.keys.items.len > 0) return true;
+                } else return true;
+            },
+            .@"try", .try_cold => {
+                const eb = opt.air.unwrapTry(inst).else_body;
+                if (opt.armCanStayInLoop(eb, loop_inst, inner_blocks.items)) {
+                    if (try opt.bodyHasBackedgeMemWrite(eb, loop_inst, inner_blocks)) return true;
+                }
+            },
+            .try_ptr, .try_ptr_cold => {
+                const eb = opt.air.unwrapTryPtr(inst).else_body;
+                if (opt.armCanStayInLoop(eb, loop_inst, inner_blocks.items)) {
+                    if (try opt.bodyHasBackedgeMemWrite(eb, loop_inst, inner_blocks)) return true;
+                }
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
 fn collectScopeMods(
     opt: *DataflowCtx,
     body: []const Air.Inst.Index,
@@ -1835,6 +2022,14 @@ fn collectScopeMods(
                 if (child_fmods.has_unknown_write) out_field_mods.has_unknown_write = true;
                 try opt.modified_in_scope.put(opt.gpa, inst, child_mods);
                 try opt.field_mods_in_scope.put(opt.gpa, inst, child_fmods);
+                if (child_fmods.has_unknown_write or child_fmods.keys.items.len > 0) {
+                    var inner_blocks: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+                    defer inner_blocks.deinit(opt.gpa);
+                    const be_write = try opt.bodyHasBackedgeMemWrite(opt.air.unwrapBlock(inst).body, inst, &inner_blocks);
+                    try opt.loop_backedge_mem_write.put(opt.gpa, inst, be_write);
+                } else {
+                    try opt.loop_backedge_mem_write.put(opt.gpa, inst, false);
+                }
             },
             .dbg_inline_block => {
                 var child_mods: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
@@ -3043,6 +3238,29 @@ fn forwardBody(
                                         continue;
                                     }
                                 }
+                                if (val.toIndexAllowNone()) |val_idx| {
+                                    const val_ty = opt.air.typeOf(val, ip);
+                                    if (val_ty.zigTypeTag(zcu) == .pointer and val_ty.ptrSize(zcu) == .slice and
+                                        ty_op.ty.toIntern() == .usize_type)
+                                    {
+                                        const agg_key: AggFieldKey = .{ .slice_len = val_idx };
+                                        if (agg_field_known.get(agg_key)) |prev_ref| {
+                                            if (opt.air.typeOf(prev_ref, ip).toIntern() == .usize_type) {
+                                                opt.repl[@backingInt(inst)] = prev_ref;
+                                                opt.markDead(inst);
+                                                continue;
+                                            }
+                                        }
+                                        try opt.pending_agg_field_vals.append(opt.gpa, .{
+                                            .kind = .slice_len,
+                                            .load_inst = inst,
+                                            .struct_operand = val,
+                                            .field_ty = .usize,
+                                        });
+                                        try agg_field_known.put(opt.gpa, agg_key, inst.toRef());
+                                        continue;
+                                    }
+                                }
                             }
                             opt.remaining_loads[@backingInt(alloc_idx)] += 1;
                             // This load reads the slice length from `alloc_idx`, so the preceding
@@ -3058,6 +3276,29 @@ fn forwardBody(
                                     opt.repl[@backingInt(inst)] = ptr_ref;
                                     opt.markDead(inst);
                                     continue;
+                                }
+                                if (val.toIndexAllowNone()) |val_idx| {
+                                    const val_ty = opt.air.typeOf(val, ip);
+                                    if (val_ty.zigTypeTag(zcu) == .pointer and val_ty.ptrSize(zcu) == .slice and
+                                        val_ty.slicePtrFieldType(zcu).toIntern() == ty_op.ty.toIntern())
+                                    {
+                                        const agg_key: AggFieldKey = .{ .slice_ptr = val_idx };
+                                        if (agg_field_known.get(agg_key)) |prev_ref| {
+                                            if (opt.air.typeOf(prev_ref, ip).toIntern() == ty_op.ty.toIntern()) {
+                                                opt.repl[@backingInt(inst)] = prev_ref;
+                                                opt.markDead(inst);
+                                                continue;
+                                            }
+                                        }
+                                        try opt.pending_agg_field_vals.append(opt.gpa, .{
+                                            .kind = .slice_ptr,
+                                            .load_inst = inst,
+                                            .struct_operand = val,
+                                            .field_ty = ty_op.ty,
+                                        });
+                                        try agg_field_known.put(opt.gpa, agg_key, inst.toRef());
+                                        continue;
+                                    }
                                 }
                             }
                             opt.remaining_loads[@backingInt(alloc_idx)] += 1;
@@ -3621,10 +3862,7 @@ fn forwardBody(
                 last_store.clearRetainingCapacity();
                 field_last_store.clearRetainingCapacity();
                 mem_loads.last_mem_store = null;
-                const loop_has_mem_write: bool = if (opt.field_mods_in_scope.get(inst)) |fmods|
-                    fmods.has_unknown_write or fmods.keys.items.len > 0
-                else
-                    true;
+                const loop_has_mem_write: bool = opt.loop_backedge_mem_write.get(inst) orelse true;
                 if (loop_has_mem_write) {
                     mem_loads.clearRetainingCapacity();
                 }
@@ -5149,6 +5387,7 @@ const InvariantCheckCtx = struct {
 
 const LoopReadOnlyInfo = struct {
     is_readonly: bool,
+    full_readonly: bool,
     has_zest_param_write: bool,
     mods: ?[]const Air.Inst.Index,
     fmods: ?[]const FieldKey,
@@ -5358,15 +5597,18 @@ fn licmBody(opt: *DataflowCtx, body: []const Air.Inst.Index) Allocator.Error!voi
                         }
                     }
                 }
+                const full_readonly = if (loop_fmods) |fm| !fm.has_unknown_write else true;
+                const backedge_readonly = !(opt.loop_backedge_mem_write.get(inst) orelse true);
                 const ro_info: LoopReadOnlyInfo = .{
-                    .is_readonly = if (loop_fmods) |fm| !fm.has_unknown_write else true,
+                    .is_readonly = full_readonly or backedge_readonly,
+                    .full_readonly = full_readonly,
                     .has_zest_param_write = has_zest_param_write,
                     .mods = if (loop_mods) |m| m.items else null,
                     .fmods = if (loop_fmods) |fm| fm.keys.items else null,
                 };
                 var always_executes = true;
 
-                try opt.hoistFromLoopBody(loop_body, null, &defined, &hoisted_list, &hoisted_slice_ptrs, ro_info, &always_executes);
+                try opt.hoistFromLoopBody(loop_body, null, &defined, &hoisted_list, &hoisted_slice_ptrs, ro_info, &always_executes, false);
                 if (hoisted_list.items.len > 0) {
                     try opt.hoisted_for_loop.put(opt.gpa, inst, hoisted_list);
                     opt.any_structural_change = true;
@@ -5463,7 +5705,7 @@ fn isDereferenceableStackAllocLoad(
     defined: *const std.DynamicBitSetUnmanaged,
     ro: LoopReadOnlyInfo,
 ) bool {
-    if (!ro.is_readonly) return false;
+    if (!ro.full_readonly) return false;
     const zcu = opt.pt.zcu;
     const ip = &zcu.intern_pool;
     const tags = opt.air.instructions.items(.tag);
@@ -5535,9 +5777,13 @@ fn checkPureBlockBody(
     defined: *const std.DynamicBitSetUnmanaged,
     local_blocks: *std.ArrayListUnmanaged(Air.Inst.Index),
     inner_defs: *std.ArrayListUnmanaged(Air.Inst.Index),
+    ro_info: LoopReadOnlyInfo,
+    allow_ro_loads: bool,
     depth: u32,
 ) Allocator.Error!bool {
     if (depth > 8) return false;
+    const zcu = opt.pt.zcu;
+    const ip = &zcu.intern_pool;
     const tags = opt.air.instructions.items(.tag);
     const datas = opt.air.instructions.items(.data);
     for (body) |inst| {
@@ -5552,7 +5798,7 @@ fn checkPureBlockBody(
             .inner_defs = inner_defs.items,
             .ok = true,
         };
-        air_walk.forEachOperandAir(opt.pt.zcu, opt.air, inst, &octx, checkPureBlockOperand);
+        air_walk.forEachOperandAir(zcu, opt.air, inst, &octx, checkPureBlockOperand);
         if (!octx.ok) return false;
 
         try inner_defs.append(opt.gpa, inst);
@@ -5561,39 +5807,77 @@ fn checkPureBlockBody(
             .block => {
                 try local_blocks.append(opt.gpa, inst);
                 defer _ = local_blocks.pop();
-                if (!try opt.checkPureBlockBody(opt.air.unwrapBlock(inst).body, defined, local_blocks, inner_defs, depth + 1)) return false;
+                if (!try opt.checkPureBlockBody(opt.air.unwrapBlock(inst).body, defined, local_blocks, inner_defs, ro_info, allow_ro_loads, depth + 1)) return false;
             },
             .dbg_inline_block => {
                 try local_blocks.append(opt.gpa, inst);
                 defer _ = local_blocks.pop();
-                if (!try opt.checkPureBlockBody(opt.air.unwrapDbgBlock(inst).body, defined, local_blocks, inner_defs, depth + 1)) return false;
+                if (!try opt.checkPureBlockBody(opt.air.unwrapDbgBlock(inst).body, defined, local_blocks, inner_defs, ro_info, allow_ro_loads, depth + 1)) return false;
             },
             .cond_br => {
                 if (opt.folded_branches.get(inst)) |fb| {
-                    if (!try opt.checkPureBlockBody(opt.getFoldedBranchBody(inst, fb), defined, local_blocks, inner_defs, depth + 1)) return false;
+                    if (!try opt.checkPureBlockBody(opt.getFoldedBranchBody(inst, fb), defined, local_blocks, inner_defs, ro_info, allow_ro_loads, depth + 1)) return false;
                 } else {
                     const cb = opt.air.unwrapCondBr(inst);
-                    if (!try opt.checkPureBlockBody(cb.then_body, defined, local_blocks, inner_defs, depth + 1)) return false;
-                    if (!try opt.checkPureBlockBody(cb.else_body, defined, local_blocks, inner_defs, depth + 1)) return false;
+                    if (!try opt.checkPureBlockBody(cb.then_body, defined, local_blocks, inner_defs, ro_info, allow_ro_loads, depth + 1)) return false;
+                    if (!try opt.checkPureBlockBody(cb.else_body, defined, local_blocks, inner_defs, ro_info, allow_ro_loads, depth + 1)) return false;
                 }
             },
             .switch_br => {
                 if (opt.folded_branches.get(inst)) |fb| {
-                    if (!try opt.checkPureBlockBody(opt.getFoldedBranchBody(inst, fb), defined, local_blocks, inner_defs, depth + 1)) return false;
+                    if (!try opt.checkPureBlockBody(opt.getFoldedBranchBody(inst, fb), defined, local_blocks, inner_defs, ro_info, allow_ro_loads, depth + 1)) return false;
                 } else {
                     const sw = opt.air.unwrapSwitch(inst);
                     var it = sw.iterateCases();
                     while (it.next()) |case| {
-                        if (!try opt.checkPureBlockBody(case.body, defined, local_blocks, inner_defs, depth + 1)) return false;
+                        if (!try opt.checkPureBlockBody(case.body, defined, local_blocks, inner_defs, ro_info, allow_ro_loads, depth + 1)) return false;
                     }
                     const eb = it.elseBody();
                     if (eb.len > 0) {
-                        if (!try opt.checkPureBlockBody(eb, defined, local_blocks, inner_defs, depth + 1)) return false;
+                        if (!try opt.checkPureBlockBody(eb, defined, local_blocks, inner_defs, ro_info, allow_ro_loads, depth + 1)) return false;
                     }
                 }
             },
             .br => {
                 if (!containsInst(local_blocks.items, datas[@backingInt(inst)].br.block_inst)) return false;
+            },
+            .load => {
+                if (!allow_ro_loads or !ro_info.is_readonly) return false;
+                const ty_op = datas[@backingInt(inst)].ty_op;
+                const ptr_ty = opt.air.typeOf(ty_op.operand, ip);
+                if (ptr_ty.zigTypeTag(zcu) != .pointer or ptr_ty.isVolatilePtr(zcu)) return false;
+                // Walk back to the root pointer and verify it cannot be modified in the loop.
+                var cur = ty_op.operand;
+                var hops: u32 = 0;
+                while (hops < 8) : (hops += 1) {
+                    const c_idx = cur.toIndexAllowNone() orelse break;
+                    const c_bi = @backingInt(c_idx);
+                    switch (tags[c_bi]) {
+                        .ptr_cast,
+                        .optional_payload,
+                        .struct_field_ptr_index_0,
+                        .struct_field_ptr_index_1,
+                        .struct_field_ptr_index_2,
+                        .struct_field_ptr_index_3,
+                        .ptr_slice_ptr_ptr,
+                        .ptr_slice_len_ptr,
+                        => cur = datas[c_bi].ty_op.operand,
+                        .struct_field_ptr => cur = opt.air.extraData(Air.StructField, datas[c_bi].ty_pl.payload).data.struct_operand,
+                        .ptr_add, .ptr_sub, .ptr_elem_ptr => cur = opt.air.extraData(Air.Bin, datas[c_bi].ty_pl.payload).data.lhs,
+                        else => break,
+                    }
+                }
+                if (cur.toIndexAllowNone()) |root_idx| {
+                    if (ro_info.mods) |mods| {
+                        for (mods) |m| if (m == root_idx) return false;
+                    }
+                    if (ro_info.fmods) |fmods| {
+                        for (fmods) |fk| if (fk.base == root_idx) return false;
+                    }
+                }
+            },
+            .optional_payload => {
+                if (!allow_ro_loads) return false;
             },
             .slice,
             .aggregate_init,
@@ -5630,6 +5914,8 @@ fn canHoistPureBlock(
     opt: *const DataflowCtx,
     blk_inst: Air.Inst.Index,
     defined: *const std.DynamicBitSetUnmanaged,
+    ro_info: LoopReadOnlyInfo,
+    allow_ro_loads: bool,
 ) Allocator.Error!bool {
     if (@backingInt(blk_inst) >= opt.hoisted_set.bit_length) return false;
     if (opt.prepend_before.contains(blk_inst)) return false;
@@ -5649,7 +5935,7 @@ fn canHoistPureBlock(
     var inner_defs: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
     defer inner_defs.deinit(opt.gpa);
 
-    return opt.checkPureBlockBody(blk_body, defined, &local_blocks, &inner_defs, 0);
+    return opt.checkPureBlockBody(blk_body, defined, &local_blocks, &inner_defs, ro_info, allow_ro_loads, 0);
 }
 
 fn hoistFromLoopBody(
@@ -5661,6 +5947,7 @@ fn hoistFromLoopBody(
     hoisted_slice_ptrs: *std.AutoHashMapUnmanaged(Air.Inst.Ref, Air.Inst.Ref),
     ro_info: LoopReadOnlyInfo,
     always_executes: *bool,
+    in_switch: bool,
 ) Allocator.Error!void {
     // Copy `body` because `cloneAddrChainToPreheader` may append to `air.extra` and reallocate it.
     const body_copy = try opt.gpa.dupe(Air.Inst.Index, body);
@@ -5674,7 +5961,7 @@ fn hoistFromLoopBody(
         // Read-only loop pointer-load LICM: hoist non-volatile `.load`s that unconditionally
         // execute on loop entry — OR read from a dereferenceable loop-invariant local stack `.alloc`
         // (LLVM `LICM.cpp:isSafeToExecuteUnconditionally`) — when no store inside the loop can alias.
-        if (tag == .load and (always_executes.* or opt.isDereferenceableStackAllocLoad(inst, defined, ro_info))) {
+        if (tag == .load and !in_switch and (always_executes.* or opt.isDereferenceableStackAllocLoad(inst, defined, ro_info))) {
             if (opt.canHoistReadOnlyLoad(inst, defined, ro_info)) |addr_depth| {
                 const orig_op = opt.air.instructions.items(.data)[@backingInt(inst)].ty_op.operand;
                 const hoisted_ptr = try opt.cloneAddrChainToPreheader(orig_op, addr_depth, hoisted_list);
@@ -5728,7 +6015,7 @@ fn hoistFromLoopBody(
             }
         }
 
-        if (isLicmSafePure(tag) and !opt.prepend_before.contains(inst) and @backingInt(inst) < opt.hoisted_set.bit_length) {
+        if (!in_switch and isLicmSafePure(tag) and !opt.prepend_before.contains(inst) and @backingInt(inst) < opt.hoisted_set.bit_length) {
             if (opt.allOperandsOutsideLoop(inst, defined)) {
                 opt.hoisted_set.set(@backingInt(inst));
                 defined.unset(@backingInt(inst));
@@ -5738,42 +6025,42 @@ fn hoistFromLoopBody(
         }
         switch (tag) {
             .block => {
-                if (try opt.canHoistPureBlock(inst, defined)) {
+                if (!in_switch and try opt.canHoistPureBlock(inst, defined, ro_info, always_executes.*)) {
                     opt.hoisted_set.set(@backingInt(inst));
                     defined.unset(@backingInt(inst));
                     try hoisted_list.append(opt.gpa, inst);
                     continue;
                 }
-                try opt.hoistFromLoopBody(opt.air.unwrapBlock(inst).body, inst, defined, hoisted_list, hoisted_slice_ptrs, ro_info, always_executes);
+                try opt.hoistFromLoopBody(opt.air.unwrapBlock(inst).body, inst, defined, hoisted_list, hoisted_slice_ptrs, ro_info, always_executes, in_switch);
             },
             .dbg_inline_block => {
-                if (try opt.canHoistPureBlock(inst, defined)) {
+                if (!in_switch and try opt.canHoistPureBlock(inst, defined, ro_info, always_executes.*)) {
                     opt.hoisted_set.set(@backingInt(inst));
                     defined.unset(@backingInt(inst));
                     try hoisted_list.append(opt.gpa, inst);
                     continue;
                 }
-                try opt.hoistFromLoopBody(opt.air.unwrapDbgBlock(inst).body, inst, defined, hoisted_list, hoisted_slice_ptrs, ro_info, always_executes);
+                try opt.hoistFromLoopBody(opt.air.unwrapDbgBlock(inst).body, inst, defined, hoisted_list, hoisted_slice_ptrs, ro_info, always_executes, in_switch);
             },
             .loop => {
                 always_executes.* = false;
                 var nested_exec = false;
-                try opt.hoistFromLoopBody(opt.air.unwrapBlock(inst).body, null, defined, hoisted_list, hoisted_slice_ptrs, ro_info, &nested_exec);
+                try opt.hoistFromLoopBody(opt.air.unwrapBlock(inst).body, null, defined, hoisted_list, hoisted_slice_ptrs, ro_info, &nested_exec, in_switch);
             },
             .cond_br => {
                 if (opt.folded_branches.get(inst)) |fb| {
-                    try opt.hoistFromLoopBody(opt.getFoldedBranchBody(inst, fb), enclosing_block, defined, hoisted_list, hoisted_slice_ptrs, ro_info, always_executes);
+                    try opt.hoistFromLoopBody(opt.getFoldedBranchBody(inst, fb), enclosing_block, defined, hoisted_list, hoisted_slice_ptrs, ro_info, always_executes, in_switch);
                     continue;
                 }
                 always_executes.* = false;
                 var then_exec = false;
                 var else_exec = false;
-                try opt.hoistFromLoopBody(opt.air.unwrapCondBr(inst).then_body, enclosing_block, defined, hoisted_list, hoisted_slice_ptrs, ro_info, &then_exec);
-                try opt.hoistFromLoopBody(opt.air.unwrapCondBr(inst).else_body, enclosing_block, defined, hoisted_list, hoisted_slice_ptrs, ro_info, &else_exec);
+                try opt.hoistFromLoopBody(opt.air.unwrapCondBr(inst).then_body, enclosing_block, defined, hoisted_list, hoisted_slice_ptrs, ro_info, &then_exec, in_switch);
+                try opt.hoistFromLoopBody(opt.air.unwrapCondBr(inst).else_body, enclosing_block, defined, hoisted_list, hoisted_slice_ptrs, ro_info, &else_exec, in_switch);
             },
             .switch_br, .loop_switch_br => {
                 if (opt.folded_branches.get(inst)) |fb| {
-                    try opt.hoistFromLoopBody(opt.getFoldedBranchBody(inst, fb), enclosing_block, defined, hoisted_list, hoisted_slice_ptrs, ro_info, always_executes);
+                    try opt.hoistFromLoopBody(opt.getFoldedBranchBody(inst, fb), enclosing_block, defined, hoisted_list, hoisted_slice_ptrs, ro_info, always_executes, in_switch);
                     continue;
                 }
                 always_executes.* = false;
@@ -5789,7 +6076,7 @@ fn hoistFromLoopBody(
                 if (eb.len > 0) try bodies.append(opt.gpa, try opt.gpa.dupe(Air.Inst.Index, eb));
                 for (bodies.items) |b| {
                     var case_exec = false;
-                    try opt.hoistFromLoopBody(b, enclosing_block, defined, hoisted_list, hoisted_slice_ptrs, ro_info, &case_exec);
+                    try opt.hoistFromLoopBody(b, enclosing_block, defined, hoisted_list, hoisted_slice_ptrs, ro_info, &case_exec, true);
                 }
             },
             // Intentionally do NOT hoist out of cold error paths (`try` / `try_ptr` else_body):

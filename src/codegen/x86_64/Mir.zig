@@ -15,6 +15,32 @@ table: []const Inst.Index,
 /// Optional data which, when present, can be used to accelerate encoding speed.
 memoized_encodings: []const u0 = &.{},
 frame_locs: std.MultiArrayList(FrameLoc).Slice,
+/// Optional AIR->MIR origin spans populated only when `ZEST_TRACE_FN` matches.
+trace_origins: []const TraceOrigin = &.{},
+
+pub const TraceOrigin = struct {
+    mir_start: u32,
+    mir_end: u32,
+    air_inst: u32,
+    air_tag: Air.Inst.Tag,
+    fuse_kind: u8,
+
+    pub fn fuseName(kind: u8) []const u8 {
+        return switch (kind) {
+            0 => "",
+            1 => "+fusePtrOffLS",
+            2 => "+fuseIdxPtrLS",
+            3 => "+fuseWideU128Mul",
+            4 => "+fuseRotate",
+            5 => "+fusePinnedRmw",
+            6 => "+fuseLoadStore",
+            7 => "+fuseLoadBr",
+            8 => "+fuseBlockStore",
+            9 => "+fuseWrapErrRet",
+            else => "+fuse?",
+        };
+    }
+};
 
 pub const Inst = struct {
     tag: Tag,
@@ -1964,6 +1990,7 @@ pub fn deinit(mir: *Mir, gpa: std.mem.Allocator) void {
     gpa.free(mir.table);
     gpa.free(mir.memoized_encodings);
     mir.frame_locs.deinit(gpa);
+    gpa.free(mir.trace_origins);
     mir.* = undefined;
 }
 
@@ -2020,6 +2047,73 @@ pub fn emit(
         else => return zcu.codegenFail(nav, "emit MIR failed: {s}", .{@errorName(err)}),
         error.AlreadyReported, error.Canceled, error.WriteFailed => |e| return e,
     };
+    if (mir.trace_origins.len > 0) {
+        dumpTraceMap(zcu, nav, mir, em.code_offset_mapping.items, @intCast(em.w.end));
+    }
+}
+
+fn dumpTraceMap(
+    zcu: *Zcu,
+    nav: InternPool.Nav.Index,
+    mir: Mir,
+    offsets: []const u32,
+    total_bytes: u32,
+) void {
+    const io = zcu.comp.io;
+    const stderr = io.lockStderr(&.{}, null) catch return;
+    defer io.unlockStderr();
+    const w = &stderr.file_writer.interface;
+    const fqn = zcu.intern_pool.getNav(nav).fqn.toSlice(&zcu.intern_pool);
+    w.print("=== ZEST_TRACE MAP {s} ===\n", .{fqn}) catch return;
+    const mir_len = mir.instructions.len;
+    for (0..mir_len) |i| {
+        const off_start = offsets[i];
+        if (i + 1 < mir_len and offsets[i + 1] == off_start) continue;
+        var off_end: u32 = total_bytes;
+        var j: usize = i + 1;
+        while (j < mir_len) : (j += 1) {
+            if (offsets[j] > off_start) {
+                off_end = offsets[j];
+                break;
+            }
+        }
+        if (off_end <= off_start) continue;
+        // Pick narrowest TraceOrigin covering mir index `i` (innermost AIR inst).
+        var best: ?TraceOrigin = null;
+        var best_span: u32 = std.math.maxInt(u32);
+        for (mir.trace_origins) |o| {
+            if (i >= o.mir_start and i < o.mir_end) {
+                const span = o.mir_end - o.mir_start;
+                if (span <= best_span) {
+                    best_span = span;
+                    best = o;
+                }
+            }
+        }
+        const mi = mir.instructions.get(i);
+        if (best) |o| {
+            w.print("+0x{x}..+0x{x} mir={d}:{s}.{s} air=%{d} ({s}{s})\n", .{
+                off_start,
+                off_end,
+                i,
+                @tagName(mi.tag),
+                @tagName(mi.ops),
+                o.air_inst,
+                @tagName(o.air_tag),
+                TraceOrigin.fuseName(o.fuse_kind),
+            }) catch return;
+        } else {
+            w.print("+0x{x}..+0x{x} mir={d}:{s}.{s} [prologue/epilogue]\n", .{
+                off_start,
+                off_end,
+                i,
+                @tagName(mi.tag),
+                @tagName(mi.ops),
+            }) catch return;
+        }
+    }
+    w.print("=== ZEST_TRACE_END MAP {s} ===\n", .{fqn}) catch return;
+    w.flush() catch {};
 }
 
 pub fn emitLazy(
@@ -2120,6 +2214,7 @@ const builtin = @import("builtin");
 const encoder = @import("encoder.zig");
 const std = @import("std");
 
+const Air = @import("../../Air.zig");
 const InternPool = @import("../../InternPool.zig");
 const Mir = @This();
 const Register = bits.Register;

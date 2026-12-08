@@ -2380,6 +2380,7 @@ const max_block_sroa_fields: usize = 4;
 const StructBlockCand = struct {
     struct_ty: Type,
     field_count: u32,
+    is_slice: bool = false,
     br_count: u32 = 0,
     used_mask: u4 = 0,
     field_tys: [max_block_sroa_fields]Type = undefined,
@@ -2578,26 +2579,46 @@ fn tryRegisterStructBlock(ctx: *StructBlockCtx, blk_idx: Air.Inst.Index) Allocat
     const pt = ctx.pt;
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
-    const struct_ty = ctx.air.typeOfIndex(blk_idx, ip);
-    if (struct_ty.zigTypeTag(zcu) != .@"struct") return;
-    if (struct_ty.containerLayout(zcu) == .@"packed") return;
-    if (!struct_ty.hasRuntimeBits(zcu)) return;
-    if (struct_ty.abiSize(zcu) <= 8) return;
+    const blk_ty = ctx.air.typeOfIndex(blk_idx, ip);
+    if (!blk_ty.hasRuntimeBits(zcu)) return;
+    if (blk_ty.abiSize(zcu) <= 8) return;
 
-    const fc = struct_ty.structFieldCount(zcu);
+    const zig_tag = blk_ty.zigTypeTag(zcu);
+    if (zig_tag == .pointer and blk_ty.ptrSize(zcu) == .slice) {
+        const ptr_ty = blk_ty.slicePtrFieldType(zcu);
+        if (!ptr_ty.hasRuntimeBits(zcu) or ptr_ty.abiSize(zcu) > 8) return;
+        if (Type.usize.abiSize(zcu) > 8) return;
+        var cand: StructBlockCand = .{
+            .struct_ty = blk_ty,
+            .field_count = 2,
+            .is_slice = true,
+        };
+        cand.field_tys[0] = ptr_ty;
+        cand.field_has_bits[0] = true;
+        cand.field_tys[1] = .usize;
+        cand.field_has_bits[1] = true;
+        ctx.eligible.set(@backingInt(blk_idx));
+        try ctx.cands.put(ctx.gpa, blk_idx, cand);
+        return;
+    }
+
+    if (zig_tag != .@"struct") return;
+    if (blk_ty.containerLayout(zcu) == .@"packed") return;
+
+    const fc = blk_ty.structFieldCount(zcu);
     if (fc == 0 or fc > max_block_sroa_fields) return;
 
     var cand: StructBlockCand = .{
-        .struct_ty = struct_ty,
+        .struct_ty = blk_ty,
         .field_count = fc,
     };
     var has_runtime = false;
     for (0..fc) |fi| {
-        const field_ty = struct_ty.fieldType(fi, zcu);
+        const field_ty = blk_ty.fieldType(fi, zcu);
         cand.field_tys[fi] = field_ty;
-        const is_comptime = struct_ty.structFieldIsComptime(fi, zcu);
+        const is_comptime = blk_ty.structFieldIsComptime(fi, zcu);
         if (is_comptime or !field_ty.hasRuntimeBits(zcu)) {
-            const opv = (try struct_ty.structFieldValueComptime(pt, fi)) orelse return;
+            const opv = (try blk_ty.structFieldValueComptime(pt, fi)) orelse return;
             cand.field_has_bits[fi] = false;
             cand.field_opv_ref[fi] = Air.internedToRef(opv.toIntern());
         } else {
@@ -2643,7 +2664,7 @@ fn scanStructBlocksBody(ctx: *StructBlockCtx, body: []const Air.Inst.Index) Allo
                     if (op_bi < ctx.orig_inst_count and ctx.eligible.isSet(op_bi)) {
                         const cand = ctx.cands.getPtr(op_idx).?;
                         const fi = extra.field_index;
-                        if (fi < cand.field_count and !cand.struct_ty.structFieldIsComptime(fi, zcu)) {
+                        if (!cand.is_slice and fi < cand.field_count and !cand.struct_ty.structFieldIsComptime(fi, zcu)) {
                             cand.used_mask |= (@as(u4, 1) << @intCast(fi));
                             try ctx.extracts.put(ctx.gpa, inst, .{
                                 .blk = op_idx,
@@ -2654,6 +2675,65 @@ fn scanStructBlocksBody(ctx: *StructBlockCtx, body: []const Air.Inst.Index) Allo
                     }
                 }
                 ctx.disqualify(extra.struct_operand);
+            },
+            .slice_ptr, .slice_len => {
+                const ty_op = datas[bi].ty_op;
+                if (ty_op.operand.toIndexAllowNone()) |op_idx| {
+                    const op_bi = @backingInt(op_idx);
+                    if (op_bi < ctx.orig_inst_count and ctx.eligible.isSet(op_bi)) {
+                        const cand = ctx.cands.getPtr(op_idx).?;
+                        const fi: u2 = if (tag == .slice_ptr) 0 else 1;
+                        if (cand.is_slice and
+                            (tag == .slice_len or ty_op.ty.toIntern() == cand.field_tys[0].toIntern()))
+                        {
+                            cand.used_mask |= (@as(u4, 1) << fi);
+                            try ctx.extracts.put(ctx.gpa, inst, .{
+                                .blk = op_idx,
+                                .field_idx = fi,
+                            });
+                            continue;
+                        }
+                    }
+                }
+                ctx.disqualify(ty_op.operand);
+            },
+            .slice_elem_ptr => {
+                const extra = ctx.air.extraData(Air.Bin, datas[bi].ty_pl.payload).data;
+                ctx.disqualify(extra.rhs);
+                if (extra.lhs.toIndexAllowNone()) |op_idx| {
+                    const op_bi = @backingInt(op_idx);
+                    if (op_bi < ctx.orig_inst_count and ctx.eligible.isSet(op_bi)) {
+                        const cand = ctx.cands.getPtr(op_idx).?;
+                        if (cand.is_slice) {
+                            cand.used_mask |= 1;
+                            try ctx.extracts.put(ctx.gpa, inst, .{
+                                .blk = op_idx,
+                                .field_idx = 0,
+                            });
+                            continue;
+                        }
+                    }
+                }
+                ctx.disqualify(extra.lhs);
+            },
+            .slice_elem_val => {
+                const bin = datas[bi].bin_op;
+                ctx.disqualify(bin.rhs);
+                if (bin.lhs.toIndexAllowNone()) |op_idx| {
+                    const op_bi = @backingInt(op_idx);
+                    if (op_bi < ctx.orig_inst_count and ctx.eligible.isSet(op_bi)) {
+                        const cand = ctx.cands.getPtr(op_idx).?;
+                        if (cand.is_slice) {
+                            cand.used_mask |= 1;
+                            try ctx.extracts.put(ctx.gpa, inst, .{
+                                .blk = op_idx,
+                                .field_idx = 0,
+                            });
+                            continue;
+                        }
+                    }
+                }
+                ctx.disqualify(bin.lhs);
             },
             .wrap_errunion_payload, .wrap_optional => {
                 if (bi < ctx.orig_inst_count and ctx.use_counts[bi] == 0) {
@@ -2714,6 +2794,105 @@ fn emitStructBlockBrStores(
     const pt = ctx.pt;
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
+
+    if (cand.is_slice) {
+        // Case A: `rhs` is a `.slice` or `.array_to_slice` instruction.
+        if (rhs.toIndexAllowNone()) |rhs_idx| {
+            ctx.air.instructions = ctx.air_instructions.slice();
+            const rhs_bi = @backingInt(rhs_idx);
+            const rhs_tag = ctx.air.instructions.items(.tag)[rhs_bi];
+            if (rhs_tag == .slice) {
+                const extra = ctx.air.extraData(Air.Bin, ctx.air.instructions.items(.data)[rhs_bi].ty_pl.payload).data;
+                const ptr_ref = ctx.resolveRepl(extra.lhs);
+                const len_ref = ctx.resolveRepl(extra.rhs);
+                if (ctx.air.typeOf(ptr_ref, ip).toIntern() == cand.field_tys[0].toIntern() and
+                    ctx.air.typeOf(len_ref, ip).toIntern() == .usize_type)
+                {
+                    if (cand.field_allocs[0]) |fa0| {
+                        const st = try ctx.appendInst(.store, .{ .bin_op = .{ .lhs = fa0.toRef(), .rhs = ptr_ref } });
+                        try out.append(ctx.gpa, st);
+                    }
+                    if (cand.field_allocs[1]) |fa1| {
+                        const st = try ctx.appendInst(.store, .{ .bin_op = .{ .lhs = fa1.toRef(), .rhs = len_ref } });
+                        try out.append(ctx.gpa, st);
+                    }
+                    return;
+                }
+            } else if (rhs_tag == .array_to_slice) {
+                const arr_ptr_ref = ctx.resolveRepl(ctx.air.instructions.items(.data)[rhs_bi].ty_op.operand);
+                const arr_ptr_ty = ctx.air.typeOf(arr_ptr_ref, ip);
+                if (arr_ptr_ty.zigTypeTag(zcu) == .pointer and arr_ptr_ty.ptrSize(zcu) == .one and
+                    !arr_ptr_ty.isVolatilePtr(zcu) and !cand.field_tys[0].isVolatilePtr(zcu) and
+                    arr_ptr_ty.ptrInfo(zcu).packed_offset.host_size == 0)
+                {
+                    const arr_ty = arr_ptr_ty.childType(zcu);
+                    if (arr_ty.zigTypeTag(zcu) == .array) {
+                        if (cand.field_allocs[0]) |fa0| {
+                            const pc = try ctx.appendInst(.ptr_cast, .{ .ty_op = .{
+                                .ty = cand.field_tys[0],
+                                .operand = arr_ptr_ref,
+                            } });
+                            try out.append(ctx.gpa, pc);
+                            const st = try ctx.appendInst(.store, .{ .bin_op = .{ .lhs = fa0.toRef(), .rhs = pc.toRef() } });
+                            try out.append(ctx.gpa, st);
+                        }
+                        if (cand.field_allocs[1]) |fa1| {
+                            const len_ref = try pt.intRef(.usize, arr_ty.arrayLen(zcu));
+                            const st = try ctx.appendInst(.store, .{ .bin_op = .{ .lhs = fa1.toRef(), .rhs = len_ref } });
+                            try out.append(ctx.gpa, st);
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+
+        // Case B: `rhs` is an interned constant (`.undef` or `.slice`).
+        if (rhs.toInterned()) |val_ip| {
+            if (ip.isUndef(val_ip)) {
+                for (0..2) |fi| {
+                    const fa = cand.field_allocs[fi] orelse continue;
+                    const undef_ref = try pt.undefRef(cand.field_tys[fi]);
+                    const st = try ctx.appendInst(.store, .{ .bin_op = .{ .lhs = fa.toRef(), .rhs = undef_ref } });
+                    try out.append(ctx.gpa, st);
+                }
+                return;
+            }
+            if (ip.indexToKey(val_ip) == .slice) {
+                const s = ip.indexToKey(val_ip).slice;
+                const ptr_ref = Air.internedToRef(s.ptr);
+                const len_ref = Air.internedToRef(s.len);
+                if (ctx.air.typeOf(ptr_ref, ip).toIntern() == cand.field_tys[0].toIntern() and
+                    ctx.air.typeOf(len_ref, ip).toIntern() == .usize_type)
+                {
+                    if (cand.field_allocs[0]) |fa0| {
+                        const st = try ctx.appendInst(.store, .{ .bin_op = .{ .lhs = fa0.toRef(), .rhs = ptr_ref } });
+                        try out.append(ctx.gpa, st);
+                    }
+                    if (cand.field_allocs[1]) |fa1| {
+                        const st = try ctx.appendInst(.store, .{ .bin_op = .{ .lhs = fa1.toRef(), .rhs = len_ref } });
+                        try out.append(ctx.gpa, st);
+                    }
+                    return;
+                }
+            }
+        }
+
+        // Case C: General SSA slice `rhs` — extract used ptr/len and store.
+        if (cand.field_allocs[0]) |fa0| {
+            const pv = try ctx.appendInst(.slice_ptr, .{ .ty_op = .{ .ty = cand.field_tys[0], .operand = rhs } });
+            try out.append(ctx.gpa, pv);
+            const st = try ctx.appendInst(.store, .{ .bin_op = .{ .lhs = fa0.toRef(), .rhs = pv.toRef() } });
+            try out.append(ctx.gpa, st);
+        }
+        if (cand.field_allocs[1]) |fa1| {
+            const lv = try ctx.appendInst(.slice_len, .{ .ty_op = .{ .ty = .usize, .operand = rhs } });
+            try out.append(ctx.gpa, lv);
+            const st = try ctx.appendInst(.store, .{ .bin_op = .{ .lhs = fa1.toRef(), .rhs = lv.toRef() } });
+            try out.append(ctx.gpa, st);
+        }
+        return;
+    }
 
     // Case A: `rhs` is an `.aggregate_init` instruction.
     if (rhs.toIndexAllowNone()) |rhs_idx| {
@@ -2839,7 +3018,7 @@ fn rewriteStructBlocksBody(
             }
         }
 
-        if (tag == .agg_field_val) {
+        if (tag == .agg_field_val or tag == .slice_ptr or tag == .slice_len) {
             if (ctx.extracts.get(inst)) |ex| {
                 if (ctx.eligible.isSet(@backingInt(ex.blk))) {
                     const cand = ctx.cands.get(ex.blk).?;
@@ -2854,6 +3033,55 @@ fn rewriteStructBlocksBody(
                         try out.append(ctx.gpa, lv);
                         ctx.repl[bi] = lv.toRef();
                     }
+                    continue;
+                }
+            }
+        }
+
+        if (tag == .slice_elem_ptr) {
+            if (ctx.extracts.get(inst)) |ex| {
+                if (ctx.eligible.isSet(@backingInt(ex.blk))) {
+                    const cand = ctx.cands.get(ex.blk).?;
+                    const fa = cand.field_allocs[0].?;
+                    const lv = try ctx.appendInst(.load, .{ .ty_op = .{
+                        .ty = cand.field_tys[0],
+                        .operand = fa.toRef(),
+                    } });
+                    try out.append(ctx.gpa, lv);
+                    const old_pl = ctx.air_instructions.items(.data)[bi].ty_pl.payload;
+                    const old_bin = ctx.air.extraData(Air.Bin, old_pl).data;
+                    const new_pl: u32 = @intCast(ctx.air.extra.items.len);
+                    try ctx.air.extra.appendSlice(ctx.gpa, &.{
+                        @backingInt(lv.toRef()),
+                        @backingInt(ctx.resolveRepl(old_bin.rhs)),
+                    });
+                    ctx.air_instructions.items(.tag)[bi] = .ptr_elem_ptr;
+                    ctx.air_instructions.items(.data)[bi].ty_pl.payload = new_pl;
+                    ctx.air.instructions = ctx.air_instructions.slice();
+                    try out.append(ctx.gpa, inst);
+                    continue;
+                }
+            }
+        }
+
+        if (tag == .slice_elem_val) {
+            if (ctx.extracts.get(inst)) |ex| {
+                if (ctx.eligible.isSet(@backingInt(ex.blk))) {
+                    const cand = ctx.cands.get(ex.blk).?;
+                    const fa = cand.field_allocs[0].?;
+                    const lv = try ctx.appendInst(.load, .{ .ty_op = .{
+                        .ty = cand.field_tys[0],
+                        .operand = fa.toRef(),
+                    } });
+                    try out.append(ctx.gpa, lv);
+                    const old_rhs = ctx.air_instructions.items(.data)[bi].bin_op.rhs;
+                    ctx.air_instructions.items(.tag)[bi] = .ptr_elem_val;
+                    ctx.air_instructions.items(.data)[bi].bin_op = .{
+                        .lhs = lv.toRef(),
+                        .rhs = ctx.resolveRepl(old_rhs),
+                    };
+                    ctx.air.instructions = ctx.air_instructions.slice();
+                    try out.append(ctx.gpa, inst);
                     continue;
                 }
             }

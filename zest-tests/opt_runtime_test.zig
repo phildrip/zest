@@ -4946,9 +4946,36 @@ test "Push 7: cold-growth inlining/OOM, early-return branch_select, block_exit_c
 // ============================================================================
 
 const DenseEnum30 = enum(u5) {
-    e0,  e1,  e2,  e3,  e4,  e5,  e6,  e7,  e8,  e9,
-    e10, e11, e12, e13, e14, e15, e16, e17, e18, e19,
-    e20, e21, e22, e23, e24, e25, e26, e27, e28, e29,
+    e0,
+    e1,
+    e2,
+    e3,
+    e4,
+    e5,
+    e6,
+    e7,
+    e8,
+    e9,
+    e10,
+    e11,
+    e12,
+    e13,
+    e14,
+    e15,
+    e16,
+    e17,
+    e18,
+    e19,
+    e20,
+    e21,
+    e22,
+    e23,
+    e24,
+    e25,
+    e26,
+    e27,
+    e28,
+    e29,
 
     fn hasA(id: DenseEnum30) bool {
         return switch (id) {
@@ -5335,12 +5362,12 @@ noinline fn earlyCsePackedFieldMutation(m: *EarlyCseMeta) u64 {
 test "LLVM EarlyCSE: read-only loop mem_loads, pure cond-load CSE, packed-struct field forwarding" {
     var hdr: EarlyCseHeader = .{ .values = 0, .keys = 0, .capacity = 8 };
     var metas = [_]EarlyCseMeta{
-        .{ .fingerprint = 0, .used = 0 },    // free -> +1
+        .{ .fingerprint = 0, .used = 0 }, // free -> +1
         .{ .fingerprint = 0x2a, .used = 1 }, // used + match -> +42+10 = +52
         .{ .fingerprint = 0x7f, .used = 1 }, // used + no match -> +0
         .{ .fingerprint = 0x2a, .used = 0 }, // tombstone (not used, not free) -> +0
         .{ .fingerprint = 0x2a, .used = 1 }, // used + match -> +52
-        .{ .fingerprint = 0, .used = 0 },    // free -> +1
+        .{ .fingerprint = 0, .used = 0 }, // free -> +1
         .{ .fingerprint = 0x55, .used = 1 }, // used + no match -> +0
         .{ .fingerprint = 0x2a, .used = 1 }, // used + match -> +52
     };
@@ -5908,4 +5935,174 @@ test "x86_64 spike #3: zero-ext shr trunc, read-only SIB idx, pinned alias, and 
     try testing.expectEqual(@as(u64, 202), spike3ProbeAndCmp(&metas, &keys, &entries, keys[1], 0));
     try testing.expectEqual(@as(u64, 303), spike3ProbeAndCmp(&metas, &keys, &entries, keys[2], 1));
     try testing.expectEqual(@as(u64, 0), spike3ProbeAndCmp(&metas, &keys, &entries, 0xaa00_0000_0000_9999, 0));
+}
+
+// ============================================================================
+// 50. Spike #5A: Guarded Read-Only Block LICM, ptr_elem_ptr(p, 0) Pinned Alias,
+//     and Packed High-Bit + Low-Field `and` Fold (`m.used == 1 and m.fp == fp`)
+// ============================================================================
+
+const GuardedCapHdr = struct {
+    cap: u32,
+    scale: u32,
+};
+
+noinline fn guardedCapReadOnlyLoop(maybe_hdr: ?*const GuardedCapHdr, vals: []const u64) u64 {
+    var acc: u64 = 0;
+    var i: usize = 0;
+    while (i < vals.len) : (i += 1) {
+        const cap: u32 = if (maybe_hdr) |h| h.cap else 0;
+        if (i < cap) {
+            acc +%= vals[i];
+        }
+    }
+    return acc;
+}
+
+noinline fn guardedCapMutatedLoop(hdr: *GuardedCapHdr, vals: []const u64) u64 {
+    var acc: u64 = 0;
+    var i: usize = 0;
+    while (i < vals.len) : (i += 1) {
+        const cap: u32 = if (hdr.scale != 0) hdr.cap else 0;
+        if (i < cap) {
+            acc +%= vals[i];
+        }
+        // Mutates `hdr.cap` inside the loop — MUST NOT hoist `cap`!
+        hdr.cap += 1;
+    }
+    return acc;
+}
+
+noinline fn packedUsedAndFingerprintMatch(raw: u8, fp: u7) bool {
+    const m: Spike3Meta = @bitCast(raw);
+    return m.used == 1 and m.fingerprint == fp;
+}
+
+test "spike #5A: guarded RO block LICM, packed high-bit+low-field fold, and zero-idx alias" {
+    // 1. Guarded RO block LICM (null and non-null, plus mutated negative test)
+    const vals = [_]u64{ 10, 20, 30, 40, 50 };
+    const hdr: GuardedCapHdr = .{ .cap = 3, .scale = 1 };
+    try testing.expectEqual(@as(u64, 0), guardedCapReadOnlyLoop(null, &vals));
+    try testing.expectEqual(@as(u64, 60), guardedCapReadOnlyLoop(&hdr, &vals));
+
+    var mut_hdr: GuardedCapHdr = .{ .cap = 1, .scale = 1 };
+    // i=0: cap=1 (0<1 -> +10), cap->2; i=1: cap=2 (1<2 -> +20), cap->3; ... all 5 added!
+    try testing.expectEqual(@as(u64, 150), guardedCapMutatedLoop(&mut_hdr, &vals));
+    try testing.expectEqual(@as(u32, 6), mut_hdr.cap);
+
+    // 2. Exhaustive 256 x 5 verification of `m.used == 1 and m.fingerprint == fp`
+    const fps = [_]u7{ 0, 1, 42, 126, 127 };
+    for (fps) |fp| {
+        for (0..256) |b| {
+            const raw: u8 = @intCast(b);
+            const expected = (raw >= 0x80) and ((raw & 0x7f) == @as(u8, fp));
+            try testing.expectEqual(expected, packedUsedAndFingerprintMatch(raw, fp));
+        }
+    }
+}
+
+// ============================================================================
+// 51. Spike #5B: Loop-Backedge Read-Only CSE/LICM (Exit-Only Writes)
+// ============================================================================
+
+const ProbeHeader = struct {
+    bit_index: u6,
+    count: u32,
+};
+
+noinline fn probeWithExitOnlyWrites(hdr: *ProbeHeader, slots: []u32, target: u32) u32 {
+    const cap = @as(usize, 1) << hdr.bit_index;
+    var i: usize = 0;
+    while (i < cap) : (i += 1) {
+        // Re-reads `hdr.bit_index` inside loop (like ArrayHashMap `header.constrainIndex`).
+        // The ONLY writes in this loop are on `return` paths (never reach `repeat`).
+        const mask = (@as(usize, 1) << hdr.bit_index) - 1;
+        const slot = (i +% target) & mask;
+        if (slots[slot] == 0) {
+            slots[slot] = target;
+            hdr.count += 1;
+            return @intCast(slot);
+        }
+        if (slots[slot] == target) {
+            return @intCast(slot);
+        }
+    }
+    return 0xffff;
+}
+
+noinline fn probeWithBackedgeWrite(hdr: *ProbeHeader, slots: []u32) u32 {
+    // Negative test: mutates `hdr.bit_index` on a CONTINUING path that reaches `repeat`!
+    // MUST NOT treat `hdr.bit_index` as loop-invariant!
+    var acc: u32 = 0;
+    var i: usize = 0;
+    while (i < 4) : (i += 1) {
+        const mask = (@as(usize, 1) << hdr.bit_index) - 1;
+        acc +%= slots[i & mask];
+        if (i == 1) {
+            hdr.bit_index = 2; // Changes mask from 1 (mod 2) to 3 (mod 4)!
+        }
+    }
+    return acc;
+}
+
+test "spike #5B: loop-backedge read-only CSE/LICM with exit-only writes vs backedge writes" {
+    var hdr: ProbeHeader = .{ .bit_index = 3, .count = 0 };
+    var slots: [8]u32 = @splat(0);
+    const s1 = probeWithExitOnlyWrites(&hdr, &slots, 10);
+    const s2 = probeWithExitOnlyWrites(&hdr, &slots, 18); // collides with 10 mod 8!
+    const s3 = probeWithExitOnlyWrites(&hdr, &slots, 10); // finds existing!
+    try testing.expectEqual(@as(u32, 2), s1);
+    try testing.expectEqual(@as(u32, 3), s2);
+    try testing.expectEqual(@as(u32, 2), s3);
+    try testing.expectEqual(@as(u32, 2), hdr.count);
+
+    // Negative test: bit_index changes from 1 -> 2 after i=1.
+    // i=0: idx 0 -> 10; i=1: idx 1 -> 20 (then bit_index=2); i=2: idx 2 -> 30; i=3: idx 3 -> 40
+    var hdr2: ProbeHeader = .{ .bit_index = 1, .count = 0 };
+    var slots2 = [_]u32{ 10, 20, 30, 40 };
+    try testing.expectEqual(@as(u32, 100), probeWithBackedgeWrite(&hdr2, &slots2));
+}
+
+// ============================================================================
+// 52. Spike #6A: Slice Block (`block([]T)`) Scalarization
+// ============================================================================
+
+noinline fn sliceBlockPtrOnly(buf: []const u32, len: usize, capacity: usize, idx: usize) u32 {
+    // `.len` is completely dead in ReleaseFast; only `[idx]` (`.slice_elem_val`) is used.
+    const arr: []const u32 = if (capacity == 0) &[_]u32{} else buf[0..len];
+    if (capacity == 0) return 0;
+    return arr[idx] +% arr[idx ^ 1];
+}
+
+noinline fn sliceBlockElemPtr(flag: bool, a: []const u32, b: []const u32, idx: usize) u32 {
+    // Exercises `.slice_elem_ptr` + `.slice_elem_val` with dead `.len`.
+    const arr: []const u32 = if (flag) a else b;
+    const p: *const u32 = &arr[idx];
+    return p.* +% arr[idx ^ 1];
+}
+
+noinline fn sliceBlockPtrAndLen(flag: bool, a: *const [4]u32, b: []const u32, idx: usize) u64 {
+    // Exercises `.array_to_slice` on one branch and a general SSA slice on the other,
+    // using BOTH `.len` and `[idx]`.
+    const chosen: []const u32 = if (flag) a[0..] else b;
+    var acc: u64 = chosen.len;
+    if (idx < chosen.len) {
+        acc +%= chosen[idx];
+    }
+    return acc;
+}
+
+test "spike #6A: slice block scalarization (dead len, array_to_slice, ptr/elem_ptr/elem_val)" {
+    const buf = [_]u32{ 10, 20, 30, 40 };
+    const alt = [_]u32{ 5, 15, 25, 35 };
+
+    try testing.expectEqual(@as(u32, 0), sliceBlockPtrOnly(&buf, 0, 0, 0));
+    try testing.expectEqual(@as(u32, 30), sliceBlockPtrOnly(&buf, buf.len, buf.len, 0));
+    try testing.expectEqual(@as(u32, 30), sliceBlockElemPtr(true, &buf, &alt, 1));
+    try testing.expectEqual(@as(u32, 60), sliceBlockElemPtr(false, &buf, &alt, 2));
+
+    const other = [_]u32{ 100, 200 };
+    try testing.expectEqual(@as(u64, 4 + 30), sliceBlockPtrAndLen(true, &buf, &other, 2));
+    try testing.expectEqual(@as(u64, 2 + 200), sliceBlockPtrAndLen(false, &buf, &other, 1));
+    try testing.expectEqual(@as(u64, 2), sliceBlockPtrAndLen(false, &buf, &other, 5));
 }

@@ -129,6 +129,8 @@ mir_strings: std.HashMapUnmanaged(
 ) = .empty,
 mir_locals: std.ArrayList(Mir.Local) = .empty,
 mir_table: std.ArrayList(Mir.Inst.Index) = .empty,
+trace_enabled: bool = false,
+mir_trace_origins: std.ArrayListUnmanaged(Mir.TraceOrigin) = .empty,
 
 /// The value is an offset into the `Function` `code` from the beginning.
 /// To perform the reloc, write 32-bit signed little-endian integer
@@ -1055,8 +1057,13 @@ fn generateWithPinBudget(
         .err_ret_trace_reg = undefined, // populated after `resolveCallingConventionValues`
         .fn_type = fn_type,
         .max_pinned_regs = max_pinned_regs,
+        .trace_enabled = if (zcu.comp.environ_map.get("ZEST_TRACE_FN")) |pat|
+            pat.len > 0 and std.mem.indexOf(u8, ip.getNav(func.owner_nav).fqn.toSlice(ip), pat) != null
+        else
+            false,
     };
     defer {
+        function.mir_trace_origins.deinit(gpa);
         function.frame_allocs.deinit(gpa);
         function.free_frame_indices.deinit(gpa);
         function.frame_locs.deinit(gpa);
@@ -1166,6 +1173,7 @@ fn generateWithPinBudget(
         .locals = function.mir_locals.toOwnedSliceAssert(),
         .table = function.mir_table.toOwnedSliceAssert(),
         .frame_locs = function.frame_locs.toOwnedSlice(),
+        .trace_origins = try function.mir_trace_origins.toOwnedSlice(gpa),
     };
 }
 
@@ -2992,18 +3000,7 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
                             }
                         }
                     },
-                    .arg,
-                    .alloc,
-                    .ret_ptr,
-                    .breakpoint,
-                    .dbg_stmt,
-                    .dbg_empty_stmt,
-                    .ret_addr,
-                    .frame_addr,
-                    .wasm_memory_size,
-                    .err_return_trace,
-                    .save_err_return_trace_index,
-                    .runtime_nav_ptr => {
+                    .arg, .alloc, .ret_ptr, .breakpoint, .dbg_stmt, .dbg_empty_stmt, .ret_addr, .frame_addr, .wasm_memory_size, .err_return_trace, .save_err_return_trace_index, .runtime_nav_ptr => {
                         // TLS `__tls_get_addr` clobbers SysV caller-saved registers.
                         try self.recordCallPos(cur_pos);
                     },
@@ -3166,6 +3163,16 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
                         const extra = self.cg.air.extraData(Air.Bin, air_datas[idx].ty_pl.payload).data;
                         self.recordUse(extra.lhs, loop_depth, weight, cur_pos);
                         self.recordUse(extra.rhs, loop_depth, weight, cur_pos);
+                        if (tag == .ptr_elem_ptr) {
+                            if (extra.rhs.toInterned()) |rhs_ip| {
+                                const rhs_val = Value.fromInterned(rhs_ip);
+                                if (!rhs_val.isUndef(self.zcu) and rhs_val.toUnsignedInt(self.zcu) == 0) {
+                                    if (extra.lhs.toIndex()) |src_inst| {
+                                        try self.cast_events.append(self.gpa, .{ .inst = inst, .src_inst = src_inst });
+                                    }
+                                }
+                            }
+                        }
                     },
                     .dbg_var_ptr => {},
                     .dbg_var_val, .dbg_arg_inline => {
@@ -5144,41 +5151,123 @@ fn bodyMayReferenceInst(cg: *const CodeGen, body: []const Air.Inst.Index, target
         const idx = @backingInt(inst);
         switch (air_tags[idx]) {
             .arg, .alloc, .ret_ptr, .breakpoint, .dbg_stmt, .dbg_empty_stmt, .unreach, .trap, .repeat, .ret_addr, .frame_addr, .wasm_memory_size => {},
-            .add, .add_optimized, .add_wrap, .add_sat,
-            .sub, .sub_optimized, .sub_wrap, .sub_sat,
-            .mul, .mul_optimized, .mul_wrap, .mul_sat,
-            .div_float, .div_float_optimized, .div_trunc, .div_trunc_optimized,
-            .div_floor, .div_floor_optimized, .div_exact, .div_exact_optimized,
-            .rem, .rem_optimized, .mod, .mod_optimized,
-            .bit_and, .bit_or, .xor,
-            .shl, .shl_exact, .shl_sat, .shr, .shr_exact,
-            .min, .max,
-            .cmp_lt, .cmp_lt_optimized, .cmp_lte, .cmp_lte_optimized,
-            .cmp_eq, .cmp_eq_optimized, .cmp_gte, .cmp_gte_optimized,
-            .cmp_gt, .cmp_gt_optimized, .cmp_neq, .cmp_neq_optimized,
-            .store, .store_safe, .set_union_tag, .memcpy, .memmove, .memset, .memset_safe,
-            .array_elem_val, .slice_elem_val, .ptr_elem_val,
+            .add,
+            .add_optimized,
+            .add_wrap,
+            .add_sat,
+            .sub,
+            .sub_optimized,
+            .sub_wrap,
+            .sub_sat,
+            .mul,
+            .mul_optimized,
+            .mul_wrap,
+            .mul_sat,
+            .div_float,
+            .div_float_optimized,
+            .div_trunc,
+            .div_trunc_optimized,
+            .div_floor,
+            .div_floor_optimized,
+            .div_exact,
+            .div_exact_optimized,
+            .rem,
+            .rem_optimized,
+            .mod,
+            .mod_optimized,
+            .bit_and,
+            .bit_or,
+            .xor,
+            .shl,
+            .shl_exact,
+            .shl_sat,
+            .shr,
+            .shr_exact,
+            .min,
+            .max,
+            .cmp_lt,
+            .cmp_lt_optimized,
+            .cmp_lte,
+            .cmp_lte_optimized,
+            .cmp_eq,
+            .cmp_eq_optimized,
+            .cmp_gte,
+            .cmp_gte_optimized,
+            .cmp_gt,
+            .cmp_gt_optimized,
+            .cmp_neq,
+            .cmp_neq_optimized,
+            .store,
+            .store_safe,
+            .set_union_tag,
+            .memcpy,
+            .memmove,
+            .memset,
+            .memset_safe,
+            .array_elem_val,
+            .slice_elem_val,
+            .ptr_elem_val,
             => {
                 const o = air_datas[idx].bin_op;
                 if (o.lhs == target_ref or o.rhs == target_ref) return true;
             },
-            .load, .bit_cast, .int_cast, .int_cast_safe, .trunc, .not, .neg, .neg_optimized,
-            .abs, .clz, .ctz, .popcount, .byte_swap, .bit_reverse,
-            .fpext, .fptrunc, .int_from_float, .int_from_float_optimized,
-            .float_from_int, .optional_payload, .optional_payload_ptr, .optional_payload_ptr_set,
-            .wrap_optional, .unwrap_errunion_payload, .unwrap_errunion_err,
-            .unwrap_errunion_payload_ptr, .unwrap_errunion_err_ptr,
-            .wrap_errunion_payload, .wrap_errunion_err,
-            .errunion_payload_ptr_set, .get_union_tag, .slice_len, .slice_ptr,
-            .array_to_slice, .struct_field_ptr_index_0, .struct_field_ptr_index_1,
-            .struct_field_ptr_index_2, .struct_field_ptr_index_3,
-            .addrspace_cast, .err_return_trace, .set_err_return_trace,
+            .load,
+            .bit_cast,
+            .int_cast,
+            .int_cast_safe,
+            .trunc,
+            .not,
+            .neg,
+            .neg_optimized,
+            .abs,
+            .clz,
+            .ctz,
+            .popcount,
+            .byte_swap,
+            .bit_reverse,
+            .fpext,
+            .fptrunc,
+            .int_from_float,
+            .int_from_float_optimized,
+            .float_from_int,
+            .optional_payload,
+            .optional_payload_ptr,
+            .optional_payload_ptr_set,
+            .wrap_optional,
+            .unwrap_errunion_payload,
+            .unwrap_errunion_err,
+            .unwrap_errunion_payload_ptr,
+            .unwrap_errunion_err_ptr,
+            .wrap_errunion_payload,
+            .wrap_errunion_err,
+            .errunion_payload_ptr_set,
+            .get_union_tag,
+            .slice_len,
+            .slice_ptr,
+            .array_to_slice,
+            .struct_field_ptr_index_0,
+            .struct_field_ptr_index_1,
+            .struct_field_ptr_index_2,
+            .struct_field_ptr_index_3,
+            .addrspace_cast,
+            .err_return_trace,
+            .set_err_return_trace,
             => {
                 if (air_datas[idx].ty_op.operand == target_ref) return true;
             },
-            .is_null, .is_non_null, .is_null_ptr, .is_non_null_ptr,
-            .is_err, .is_non_err, .is_err_ptr, .is_non_err_ptr,
-            .ret, .ret_safe, .ret_load, .error_name, .c_va_start,
+            .is_null,
+            .is_non_null,
+            .is_null_ptr,
+            .is_non_null_ptr,
+            .is_err,
+            .is_non_err,
+            .is_err_ptr,
+            .is_non_err_ptr,
+            .ret,
+            .ret_safe,
+            .ret_load,
+            .error_name,
+            .c_va_start,
             => {
                 if (air_datas[idx].un_op == target_ref) return true;
             },
@@ -5623,16 +5712,49 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
 
         cg.reused_operands = .empty;
         try cg.inst_tracking.ensureUnusedCapacity(cg.gpa, 1);
-        if (try cg.tryFusePtrOffsetLoadStore(body, &body_i) or
-            try cg.tryFuseIndexedPtrLoadStore(body, &body_i) or
-            try cg.tryFuseWideU128Mul(body, &body_i) or
-            try cg.tryFuseRotate(body, &body_i) or
-            try cg.tryFusePinnedRegRmw(body, &body_i) or
-            try cg.tryFuseLoadStore(body, &body_i) or
-            try cg.tryFuseLoadBr(body, &body_i) or
-            try cg.tryFuseBlockStore(body, &body_i) or
-            try cg.tryFuseWrapErrUnionRet(body, &body_i))
-        {} else switch (air_tags[@backingInt(inst)]) {
+        const trace_mir_start: u32 = if (cg.trace_enabled) @intCast(cg.mir_instructions.len) else 0;
+        var trace_fuse_kind: u8 = 0;
+        defer if (cg.trace_enabled) {
+            const trace_mir_end: u32 = @intCast(cg.mir_instructions.len);
+            if (trace_mir_end > trace_mir_start) {
+                cg.mir_trace_origins.append(cg.gpa, .{
+                    .mir_start = trace_mir_start,
+                    .mir_end = trace_mir_end,
+                    .air_inst = @backingInt(inst),
+                    .air_tag = air_tags[@backingInt(inst)],
+                    .fuse_kind = trace_fuse_kind,
+                }) catch {};
+            }
+        };
+        const fused = if (try cg.tryFusePtrOffsetLoadStore(body, &body_i)) blk: {
+            trace_fuse_kind = 1;
+            break :blk true;
+        } else if (try cg.tryFuseIndexedPtrLoadStore(body, &body_i)) blk: {
+            trace_fuse_kind = 2;
+            break :blk true;
+        } else if (try cg.tryFuseWideU128Mul(body, &body_i)) blk: {
+            trace_fuse_kind = 3;
+            break :blk true;
+        } else if (try cg.tryFuseRotate(body, &body_i)) blk: {
+            trace_fuse_kind = 4;
+            break :blk true;
+        } else if (try cg.tryFusePinnedRegRmw(body, &body_i)) blk: {
+            trace_fuse_kind = 5;
+            break :blk true;
+        } else if (try cg.tryFuseLoadStore(body, &body_i)) blk: {
+            trace_fuse_kind = 6;
+            break :blk true;
+        } else if (try cg.tryFuseLoadBr(body, &body_i)) blk: {
+            trace_fuse_kind = 7;
+            break :blk true;
+        } else if (try cg.tryFuseBlockStore(body, &body_i)) blk: {
+            trace_fuse_kind = 8;
+            break :blk true;
+        } else if (try cg.tryFuseWrapErrUnionRet(body, &body_i)) blk: {
+            trace_fuse_kind = 9;
+            break :blk true;
+        } else false;
+        if (fused) {} else switch (air_tags[@backingInt(inst)]) {
             .select => try cg.airSelect(inst),
             .shuffle_one, .shuffle_two => @panic("x86_64 TODO: shuffle_one/shuffle_two"),
 
@@ -107555,6 +107677,19 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
             },
             .ptr_slice_ptr_ptr => {
                 const ty_op = air_datas[@backingInt(inst)].ty_op;
+                if (cg.pinned_load_alias.get(inst)) |alias_reg| {
+                    if (cg.liveness.isUnused(inst)) {
+                        try cg.finishAir(inst, .none, .{ ty_op.operand, .none, .none });
+                    } else {
+                        const alias_mcv: MCValue = .{ .register = alias_reg };
+                        tracking_log.debug("{f} => {f} (birth pinned alias)", .{ inst, alias_mcv });
+                        cg.inst_tracking.putAssumeCapacityNoClobber(inst, .{ .long = alias_mcv, .short = alias_mcv });
+                        if (cg.liveness.operandDies(inst, 0)) {
+                            if (ty_op.operand.toIndex()) |op_inst| try cg.processDeath(op_inst, .{});
+                        }
+                    }
+                    continue;
+                }
                 var ops = try cg.tempsFromOperands(inst, .{ty_op.operand});
                 try ops[0].toOffset(0, cg);
                 try ops[0].finish(inst, &.{ty_op.operand}, &ops, cg);
@@ -107895,9 +108030,27 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } else res[0] = try cg.tempInit(res_ty, .none);
                 try res[0].finish(inst, &.{ bin_op.lhs, bin_op.rhs }, &ops, cg);
             },
-            .slice_elem_ptr, .ptr_elem_ptr => {
+            .slice_elem_ptr, .ptr_elem_ptr => |air_tag| {
                 const ty_pl = air_datas[@backingInt(inst)].ty_pl;
                 const bin_op = cg.air.extraData(Air.Bin, ty_pl.payload).data;
+                if (air_tag == .ptr_elem_ptr) {
+                    if (cg.pinned_load_alias.get(inst)) |alias_reg| {
+                        if (cg.liveness.isUnused(inst)) {
+                            try cg.finishAir(inst, .none, .{ bin_op.lhs, bin_op.rhs, .none });
+                        } else {
+                            const alias_mcv: MCValue = .{ .register = alias_reg };
+                            tracking_log.debug("{f} => {f} (birth pinned alias)", .{ inst, alias_mcv });
+                            cg.inst_tracking.putAssumeCapacityNoClobber(inst, .{ .long = alias_mcv, .short = alias_mcv });
+                            if (cg.liveness.operandDies(inst, 0)) {
+                                if (bin_op.lhs.toIndex()) |op_inst| try cg.processDeath(op_inst, .{});
+                            }
+                            if (cg.liveness.operandDies(inst, 1)) {
+                                if (bin_op.rhs.toIndex()) |op_inst| try cg.processDeath(op_inst, .{});
+                            }
+                        }
+                        continue;
+                    }
+                }
                 var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
                 try ops[0].toSlicePtr(cg);
                 const dst_ty = ty_pl.ty;
@@ -181386,106 +181539,215 @@ fn lowerSwitchBr(
     var last_cases_it = switch_br.iterateCases();
 
     for (0..pass_count) |pass| {
-    var cases_it = switch_br.iterateCases();
-    while (cases_it.next()) |case| {
-        const bm_plan: ?BitmaskPlan = blk_bm: {
-            if (cg.target.cpu.arch != .x86_64 or case.ranges.len != 0 or case.items.len < 3 or
-                condition != .register or condition.register.class() != .general_purpose)
-            {
-                break :blk_bm null;
-            }
-            const bit_size: u64 = switch (condition_ty.zigTypeTag(zcu)) {
-                .int, .@"enum" => tag_blk: {
-                    const info = condition_ty.intInfo(zcu);
-                    if (info.signedness != .unsigned) break :blk_bm null;
-                    break :tag_blk info.bits;
-                },
-                else => break :blk_bm null,
+        var cases_it = switch_br.iterateCases();
+        while (cases_it.next()) |case| {
+            const bm_plan: ?BitmaskPlan = blk_bm: {
+                if (cg.target.cpu.arch != .x86_64 or case.ranges.len != 0 or case.items.len < 3 or
+                    condition != .register or condition.register.class() != .general_purpose)
+                {
+                    break :blk_bm null;
+                }
+                const bit_size: u64 = switch (condition_ty.zigTypeTag(zcu)) {
+                    .int, .@"enum" => tag_blk: {
+                        const info = condition_ty.intInfo(zcu);
+                        if (info.signedness != .unsigned) break :blk_bm null;
+                        break :tag_blk info.bits;
+                    },
+                    else => break :blk_bm null,
+                };
+                switch (bit_size) {
+                    8, 16, 32, 64 => {},
+                    else => break :blk_bm null,
+                }
+                var min_v: u64 = std.math.maxInt(u64);
+                var max_v: u64 = 0;
+                for (case.items) |item| {
+                    const item_mcv = try cg.resolveInst(item);
+                    if (item_mcv != .immediate) break :blk_bm null;
+                    const v = item_mcv.immediate;
+                    if (v < min_v) min_v = v;
+                    if (v > max_v) max_v = v;
+                }
+                if (max_v - min_v > 63) break :blk_bm null;
+
+                const base_v: u64 = if (max_v <= 63) 0 else min_v;
+                const span_v: u64 = max_v - base_v;
+                var mask: u64 = 0;
+                for (case.items) |item| {
+                    const v = (try cg.resolveInst(item)).immediate;
+                    mask |= @as(u64, 1) << @intCast(v - base_v);
+                }
+                break :blk_bm .{ .bit_size = bit_size, .base_v = base_v, .span_v = span_v, .mask = mask };
             };
-            switch (bit_size) {
-                8, 16, 32, 64 => {},
-                else => break :blk_bm null,
-            }
-            var min_v: u64 = std.math.maxInt(u64);
-            var max_v: u64 = 0;
-            for (case.items) |item| {
-                const item_mcv = try cg.resolveInst(item);
-                if (item_mcv != .immediate) break :blk_bm null;
-                const v = item_mcv.immediate;
-                if (v < min_v) min_v = v;
-                if (v > max_v) max_v = v;
-            }
-            if (max_v - min_v > 63) break :blk_bm null;
 
-            const base_v: u64 = if (max_v <= 63) 0 else min_v;
-            const span_v: u64 = max_v - base_v;
-            var mask: u64 = 0;
-            for (case.items) |item| {
-                const v = (try cg.resolveInst(item)).immediate;
-                mask |= @as(u64, 1) << @intCast(v - base_v);
+            if (use_bitmask_first) {
+                if (pass == 0 and bm_plan == null) continue;
+                if (pass == 1 and bm_plan != null) continue;
             }
-            break :blk_bm .{ .bit_size = bit_size, .base_v = base_v, .span_v = span_v, .mask = mask };
-        };
 
-        if (use_bitmask_first) {
-            if (pass == 0 and bm_plan == null) continue;
-            if (pass == 1 and bm_plan != null) continue;
-        }
+            if (bm_plan) |bm| {
+                const bit_size = bm.bit_size;
+                const base_v = bm.base_v;
+                const span_v = bm.span_v;
+                const mask = bm.mask;
 
-        if (bm_plan) |bm| {
-            const bit_size = bm.bit_size;
-            const base_v = bm.base_v;
-            const span_v = bm.span_v;
-            const mask = bm.mask;
+                try cg.spillEflagsIfOccupied();
+                const cond_reg = condition.register;
+                const ja_skip_reloc, const jnc_skip_reloc = emit_bm: {
+                    const cond_lock = cg.register_manager.lockReg(cond_reg);
+                    defer if (cond_lock) |l| cg.register_manager.unlockReg(l);
+
+                    const val_tmp = try cg.tempAllocReg(.u64, abi.RegisterClass.gp);
+                    const val_reg = val_tmp.tracking(cg).short.register.to64();
+                    const val_lock = cg.register_manager.lockReg(val_reg);
+                    defer if (val_lock) |l| cg.register_manager.unlockReg(l);
+
+                    const mask_tmp = try cg.tempAllocReg(.u64, abi.RegisterClass.gp);
+                    const mask_reg = mask_tmp.tracking(cg).short.register.to64();
+
+                    switch (bit_size) {
+                        8 => try cg.asmRegisterRegister(.{ ._, .movzx }, val_reg.to32(), cond_reg.to8()),
+                        16 => try cg.asmRegisterRegister(.{ ._, .movzx }, val_reg.to32(), cond_reg.to16()),
+                        32 => try cg.asmRegisterRegister(.{ ._, .mov }, val_reg.to32(), cond_reg.to32()),
+                        64 => try cg.asmRegisterRegister(.{ ._, .mov }, val_reg.to64(), cond_reg.to64()),
+                        else => unreachable,
+                    }
+                    if (base_v != 0) {
+                        if (std.math.cast(i32, base_v)) |b32| {
+                            try cg.asmRegisterImmediate(.{ ._, .sub }, val_reg.to64(), .s(b32));
+                        } else {
+                            try cg.asmRegisterImmediate(.{ ._, .mov }, mask_reg.to64(), .u(base_v));
+                            try cg.asmRegisterRegister(.{ ._, .sub }, val_reg.to64(), mask_reg.to64());
+                        }
+                    }
+                    try cg.asmRegisterImmediate(.{ ._, .cmp }, val_reg.to64(), .u(span_v));
+                    const r_ja = try cg.asmJccReloc(.a, undefined);
+                    if (mask <= std.math.maxInt(u32)) {
+                        try cg.asmRegisterImmediate(.{ ._, .mov }, mask_reg.to32(), .u(mask));
+                    } else {
+                        try cg.asmRegisterImmediate(.{ ._, .mov }, mask_reg.to64(), .u(mask));
+                    }
+                    try cg.asmRegisterRegister(.{ ._, .bt }, mask_reg.to64(), val_reg.to64());
+                    const r_jnc = try cg.asmJccReloc(.nc, undefined);
+
+                    try mask_tmp.die(cg);
+                    try val_tmp.die(cg);
+                    try cg.resetTemps(@fromBackingInt(@intCast(0)));
+                    break :emit_bm .{ r_ja, r_jnc };
+                };
+
+                cg.checkInvariantsAfterAirInst();
+                const state = try cg.saveState();
+                for (liveness.deaths[case.idx]) |operand| try cg.processDeath(operand, .{});
+                try cg.genBodyBlock(case.body);
+                try cg.restoreState(state, &.{}, .{
+                    .emit_instructions = false,
+                    .update_tracking = true,
+                    .resurrect = true,
+                    .close_scope = true,
+                });
+                cg.performReloc(ja_skip_reloc);
+                cg.performReloc(jnc_skip_reloc);
+                continue;
+            }
+
+            const relocs = try allocator.alloc(Mir.Inst.Index, case.items.len + case.ranges.len);
+            defer allocator.free(relocs);
 
             try cg.spillEflagsIfOccupied();
-            const cond_reg = condition.register;
-            const ja_skip_reloc, const jnc_skip_reloc = emit_bm: {
-                const cond_lock = cg.register_manager.lockReg(cond_reg);
-                defer if (cond_lock) |l| cg.register_manager.unlockReg(l);
+            for (case.items, relocs[0..case.items.len]) |item, *reloc| {
+                const item_mcv = try cg.resolveInst(item);
+                const cc: Condition = switch (condition) {
+                    .eflags => |cc| switch (item_mcv.immediate) {
+                        0 => cc.negate(),
+                        1 => cc,
+                        else => unreachable,
+                    },
+                    else => cc: {
+                        var cond_temp = try cg.tempInit(condition_ty, condition);
+                        var item_temp = try cg.tempInit(condition_ty, item_mcv);
+                        const cc_temp = cond_temp.cmpInts(.eq, &item_temp, cg) catch |err| switch (err) {
+                            error.SelectFailed => unreachable,
+                            else => |e| return e,
+                        };
+                        try item_temp.die(cg);
+                        const cc = cc_temp.tracking(cg).short.eflags;
+                        try cc_temp.die(cg);
+                        try cond_temp.die(cg);
+                        try cg.resetTemps(@fromBackingInt(@intCast(0)));
+                        break :cc cc;
+                    },
+                };
+                reloc.* = try cg.asmJccReloc(cc, undefined);
+            }
 
-                const val_tmp = try cg.tempAllocReg(.u64, abi.RegisterClass.gp);
-                const val_reg = val_tmp.tracking(cg).short.register.to64();
-                const val_lock = cg.register_manager.lockReg(val_reg);
-                defer if (val_lock) |l| cg.register_manager.unlockReg(l);
-
-                const mask_tmp = try cg.tempAllocReg(.u64, abi.RegisterClass.gp);
-                const mask_reg = mask_tmp.tracking(cg).short.register.to64();
-
-                switch (bit_size) {
-                    8 => try cg.asmRegisterRegister(.{ ._, .movzx }, val_reg.to32(), cond_reg.to8()),
-                    16 => try cg.asmRegisterRegister(.{ ._, .movzx }, val_reg.to32(), cond_reg.to16()),
-                    32 => try cg.asmRegisterRegister(.{ ._, .mov }, val_reg.to32(), cond_reg.to32()),
-                    64 => try cg.asmRegisterRegister(.{ ._, .mov }, val_reg.to64(), cond_reg.to64()),
-                    else => unreachable,
-                }
-                if (base_v != 0) {
-                    if (std.math.cast(i32, base_v)) |b32| {
-                        try cg.asmRegisterImmediate(.{ ._, .sub }, val_reg.to64(), .s(b32));
-                    } else {
-                        try cg.asmRegisterImmediate(.{ ._, .mov }, mask_reg.to64(), .u(base_v));
-                        try cg.asmRegisterRegister(.{ ._, .sub }, val_reg.to64(), mask_reg.to64());
-                    }
-                }
-                try cg.asmRegisterImmediate(.{ ._, .cmp }, val_reg.to64(), .u(span_v));
-                const r_ja = try cg.asmJccReloc(.a, undefined);
-                if (mask <= std.math.maxInt(u32)) {
-                    try cg.asmRegisterImmediate(.{ ._, .mov }, mask_reg.to32(), .u(mask));
-                } else {
-                    try cg.asmRegisterImmediate(.{ ._, .mov }, mask_reg.to64(), .u(mask));
-                }
-                try cg.asmRegisterRegister(.{ ._, .bt }, mask_reg.to64(), val_reg.to64());
-                const r_jnc = try cg.asmJccReloc(.nc, undefined);
-
-                try mask_tmp.die(cg);
-                try val_tmp.die(cg);
+            for (case.ranges, relocs[case.items.len..]) |range, *reloc| {
+                var cond_temp = try cg.tempInit(condition_ty, condition);
+                const min_mcv = try cg.resolveInst(range[0]);
+                const max_mcv = try cg.resolveInst(range[1]);
+                // `null` means always false.
+                const lt_min = cc: switch (condition) {
+                    .eflags => |cc| switch (min_mcv.immediate) {
+                        0 => null, // condition never <0
+                        1 => cc.negate(),
+                        else => unreachable,
+                    },
+                    else => {
+                        var min_temp = try cg.tempInit(condition_ty, min_mcv);
+                        const cc_temp = cond_temp.cmpInts(.lt, &min_temp, cg) catch |err| switch (err) {
+                            error.SelectFailed => unreachable,
+                            else => |e| return e,
+                        };
+                        try min_temp.die(cg);
+                        const cc = cc_temp.tracking(cg).short.eflags;
+                        try cc_temp.die(cg);
+                        break :cc cc;
+                    },
+                };
+                const lt_min_reloc = if (lt_min) |cc| r: {
+                    break :r try cg.asmJccReloc(cc, undefined);
+                } else null;
+                // `null` means always true.
+                const lte_max = switch (condition) {
+                    .eflags => |cc| switch (max_mcv.immediate) {
+                        0 => cc.negate(),
+                        1 => null, // condition always >=1
+                        else => unreachable,
+                    },
+                    else => cc: {
+                        var max_temp = try cg.tempInit(condition_ty, max_mcv);
+                        const cc_temp = cond_temp.cmpInts(.lte, &max_temp, cg) catch |err| switch (err) {
+                            error.SelectFailed => unreachable,
+                            else => |e| return e,
+                        };
+                        try max_temp.die(cg);
+                        const cc = cc_temp.tracking(cg).short.eflags;
+                        try cc_temp.die(cg);
+                        break :cc cc;
+                    },
+                };
+                try cond_temp.die(cg);
                 try cg.resetTemps(@fromBackingInt(@intCast(0)));
-                break :emit_bm .{ r_ja, r_jnc };
-            };
+                // "Success" case is in `reloc`....
+                if (lte_max) |cc| {
+                    reloc.* = try cg.asmJccReloc(cc, undefined);
+                } else {
+                    reloc.* = try cg.asmJmpReloc(undefined);
+                }
+                // ...and "fail" case falls through to next checks.
+                if (lt_min_reloc) |r| cg.performReloc(r);
+            }
 
             cg.checkInvariantsAfterAirInst();
+
+            // The jump to skip this case if the conditions all failed.
+            const skip_case_reloc = try cg.asmJmpReloc(undefined);
             const state = try cg.saveState();
+
             for (liveness.deaths[case.idx]) |operand| try cg.processDeath(operand, .{});
+
+            // Relocate all success cases to the body we're about to generate.
+            for (relocs) |reloc| cg.performReloc(reloc);
             try cg.genBodyBlock(case.body);
             try cg.restoreState(state, &.{}, .{
                 .emit_instructions = false,
@@ -181493,120 +181755,11 @@ fn lowerSwitchBr(
                 .resurrect = true,
                 .close_scope = true,
             });
-            cg.performReloc(ja_skip_reloc);
-            cg.performReloc(jnc_skip_reloc);
-            continue;
+
+            // Relocate the "skip" branch to fall through to the next case.
+            cg.performReloc(skip_case_reloc);
         }
-
-        const relocs = try allocator.alloc(Mir.Inst.Index, case.items.len + case.ranges.len);
-        defer allocator.free(relocs);
-
-        try cg.spillEflagsIfOccupied();
-        for (case.items, relocs[0..case.items.len]) |item, *reloc| {
-            const item_mcv = try cg.resolveInst(item);
-            const cc: Condition = switch (condition) {
-                .eflags => |cc| switch (item_mcv.immediate) {
-                    0 => cc.negate(),
-                    1 => cc,
-                    else => unreachable,
-                },
-                else => cc: {
-                    var cond_temp = try cg.tempInit(condition_ty, condition);
-                    var item_temp = try cg.tempInit(condition_ty, item_mcv);
-                    const cc_temp = cond_temp.cmpInts(.eq, &item_temp, cg) catch |err| switch (err) {
-                        error.SelectFailed => unreachable,
-                        else => |e| return e,
-                    };
-                    try item_temp.die(cg);
-                    const cc = cc_temp.tracking(cg).short.eflags;
-                    try cc_temp.die(cg);
-                    try cond_temp.die(cg);
-                    try cg.resetTemps(@fromBackingInt(@intCast(0)));
-                    break :cc cc;
-                },
-            };
-            reloc.* = try cg.asmJccReloc(cc, undefined);
-        }
-
-        for (case.ranges, relocs[case.items.len..]) |range, *reloc| {
-            var cond_temp = try cg.tempInit(condition_ty, condition);
-            const min_mcv = try cg.resolveInst(range[0]);
-            const max_mcv = try cg.resolveInst(range[1]);
-            // `null` means always false.
-            const lt_min = cc: switch (condition) {
-                .eflags => |cc| switch (min_mcv.immediate) {
-                    0 => null, // condition never <0
-                    1 => cc.negate(),
-                    else => unreachable,
-                },
-                else => {
-                    var min_temp = try cg.tempInit(condition_ty, min_mcv);
-                    const cc_temp = cond_temp.cmpInts(.lt, &min_temp, cg) catch |err| switch (err) {
-                        error.SelectFailed => unreachable,
-                        else => |e| return e,
-                    };
-                    try min_temp.die(cg);
-                    const cc = cc_temp.tracking(cg).short.eflags;
-                    try cc_temp.die(cg);
-                    break :cc cc;
-                },
-            };
-            const lt_min_reloc = if (lt_min) |cc| r: {
-                break :r try cg.asmJccReloc(cc, undefined);
-            } else null;
-            // `null` means always true.
-            const lte_max = switch (condition) {
-                .eflags => |cc| switch (max_mcv.immediate) {
-                    0 => cc.negate(),
-                    1 => null, // condition always >=1
-                    else => unreachable,
-                },
-                else => cc: {
-                    var max_temp = try cg.tempInit(condition_ty, max_mcv);
-                    const cc_temp = cond_temp.cmpInts(.lte, &max_temp, cg) catch |err| switch (err) {
-                        error.SelectFailed => unreachable,
-                        else => |e| return e,
-                    };
-                    try max_temp.die(cg);
-                    const cc = cc_temp.tracking(cg).short.eflags;
-                    try cc_temp.die(cg);
-                    break :cc cc;
-                },
-            };
-            try cond_temp.die(cg);
-            try cg.resetTemps(@fromBackingInt(@intCast(0)));
-            // "Success" case is in `reloc`....
-            if (lte_max) |cc| {
-                reloc.* = try cg.asmJccReloc(cc, undefined);
-            } else {
-                reloc.* = try cg.asmJmpReloc(undefined);
-            }
-            // ...and "fail" case falls through to next checks.
-            if (lt_min_reloc) |r| cg.performReloc(r);
-        }
-
-        cg.checkInvariantsAfterAirInst();
-
-        // The jump to skip this case if the conditions all failed.
-        const skip_case_reloc = try cg.asmJmpReloc(undefined);
-        const state = try cg.saveState();
-
-        for (liveness.deaths[case.idx]) |operand| try cg.processDeath(operand, .{});
-
-        // Relocate all success cases to the body we're about to generate.
-        for (relocs) |reloc| cg.performReloc(reloc);
-        try cg.genBodyBlock(case.body);
-        try cg.restoreState(state, &.{}, .{
-            .emit_instructions = false,
-            .update_tracking = true,
-            .resurrect = true,
-            .close_scope = true,
-        });
-
-        // Relocate the "skip" branch to fall through to the next case.
-        cg.performReloc(skip_case_reloc);
-    }
-    last_cases_it = cases_it;
+        last_cases_it = cases_it;
     }
     if (switch_br.else_body_len > 0) {
         const else_body = last_cases_it.elseBody();

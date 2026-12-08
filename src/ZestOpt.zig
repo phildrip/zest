@@ -34,6 +34,19 @@ pub const cacheFuncAir = inline_pass.cacheFuncAir;
 pub const prepareInlineCache = inline_pass.prepareInlineCache;
 pub const inlineSmallCalls = inline_pass.inlineSmallCalls;
 
+const AirPrint = @import("Air/print.zig");
+
+fn dumpTraceAir(zcu: *Zcu, fqn: []const u8, stage: []const u8, air: Air) void {
+    const io = zcu.comp.io;
+    const stderr = io.lockStderr(&.{}, null) catch return;
+    defer io.unlockStderr();
+    const w = &stderr.file_writer.interface;
+    w.print("=== ZEST_TRACE {s} {s} ===\n", .{ stage, fqn }) catch return;
+    AirPrint.write(air, w, zcu, null) catch return;
+    w.print("=== ZEST_TRACE_END {s} {s} ===\n", .{ stage, fqn }) catch return;
+    w.flush() catch {};
+}
+
 pub fn optimize(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air) Allocator.Error!void {
     const zcu = pt.zcu;
     const nav = zcu.funcInfo(func_index).owner_nav;
@@ -42,6 +55,15 @@ pub fn optimize(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air) Allo
     const opt_mode = mod.optimize_mode;
     if (opt_mode == .debug) return;
     const is_zest = owner_file.isZest();
+
+    const fqn = zcu.intern_pool.getNav(nav).fqn.toSlice(&zcu.intern_pool);
+    const trace_matched = if (zcu.comp.environ_map.get("ZEST_TRACE_FN")) |pat|
+        pat.len > 0 and std.mem.indexOf(u8, fqn, pat) != null
+    else
+        false;
+    if (trace_matched and zcu.comp.environ_map.get("ZEST_TRACE_PRE") != null) {
+        dumpTraceAir(zcu, fqn, "AIR_PRE", air.*);
+    }
 
     // Pass 0 (before dataflow/forwarding/DSE/LICM): 4x counted-loop unrolling in `.fast` mode.
     if (opt_mode == .fast and air.instructions.len > 0) {
@@ -71,4 +93,8 @@ pub fn optimize(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air) Allo
     // Rewrite single-use short-circuit `cond_br(block(bool))` chains into direct
     // `block(void)` jump targets (eliminating `setcc`/`xor`/`test` materialization).
     try short_circuit.lowerShortCircuitBranches(pt, air);
+
+    if (trace_matched) {
+        dumpTraceAir(zcu, fqn, "AIR_POST", air.*);
+    }
 }
