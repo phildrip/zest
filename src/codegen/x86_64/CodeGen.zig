@@ -2566,6 +2566,40 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
     var block_exit_calls: std.AutoHashMapUnmanaged(Air.Inst.Index, BlockExitCalls) = .empty;
     defer block_exit_calls.deinit(gpa);
 
+    var call_positions: std.ArrayList(u32) = .empty;
+    defer call_positions.deinit(gpa);
+
+    const typeNeedsHelperCall = struct {
+        fn check(ty: Type, z: *Zcu, target: *const std.Target) bool {
+            return switch (ty.zigTypeTag(z)) {
+                .int => ty.intInfo(z).bits > 64,
+                .float => blk: {
+                    const fbits = ty.floatBits(target);
+                    break :blk fbits != 32 and fbits != 64;
+                },
+                .vector => true,
+                else => false,
+            };
+        }
+    }.check;
+
+    const intervalHasCall = struct {
+        fn check(s: u32, e: u32, calls: []const u32) bool {
+            // `calls` is sorted strictly ascending by walk position.
+            var lo: usize = 0;
+            var hi: usize = calls.len;
+            while (lo < hi) {
+                const mid = lo + (hi - lo) / 2;
+                if (calls[mid] < s) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            return lo < calls.len and calls[lo] <= e;
+        }
+    }.check;
+
     const Ctx = struct {
         cg: *CodeGen,
         gpa: Allocator,
@@ -2589,12 +2623,22 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
         store_events: *std.ArrayList(StoreEvent),
         load_events: *std.ArrayList(LoadEvent),
         block_exit_calls: *std.AutoHashMapUnmanaged(Air.Inst.Index, BlockExitCalls),
+        call_positions: *std.ArrayList(u32),
         pos: u32 = 0,
         path_calls: u32 = 0,
         has_any_call: bool = false,
         has_assembly: bool = false,
         has_non_auto_call: bool = false,
         has_non_c_call_or_atomic: bool = false,
+        has_large_call_ret: bool = false,
+
+        fn recordCallPos(self: *@This(), cur_pos: u32) Allocator.Error!void {
+            if (self.call_positions.items.len == 0 or
+                self.call_positions.items[self.call_positions.items.len - 1] != cur_pos)
+            {
+                try self.call_positions.append(self.gpa, cur_pos);
+            }
+        }
 
         fn touchLive(self: *@This(), idx: usize, cur_pos: u32) void {
             if (cur_pos < self.live_start[idx]) self.live_start[idx] = cur_pos;
@@ -2650,10 +2694,19 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
                         if (self.zcu.typeToFunc(fn_ty)) |callee_info| {
                             if (callee_info.cc != .auto) self.has_non_auto_call = true;
                             if (callee_info.cc == .auto) self.has_non_c_call_or_atomic = true;
+                            const callee_ret_ty = fn_ty.fnReturnType(self.zcu);
+                            if (callee_ret_ty.hasRuntimeBits(self.zcu) and
+                                (callee_ret_ty.abiSize(self.zcu) > 32 or
+                                    callee_ret_ty.zigTypeTag(self.zcu) == .vector))
+                            {
+                                self.has_large_call_ret = true;
+                            }
                         } else {
                             self.has_non_auto_call = true;
                             self.has_non_c_call_or_atomic = true;
+                            self.has_large_call_ret = true;
                         }
+                        try self.recordCallPos(cur_pos);
                     },
                     .memcpy,
                     .memset,
@@ -2847,6 +2900,7 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
                             .memcpy, .memset, .memset_safe, .memmove => {
                                 self.path_calls +|= 1;
                                 self.has_any_call = true;
+                                try self.recordCallPos(cur_pos);
                             },
                             .div_float,
                             .div_float_optimized,
@@ -2856,18 +2910,47 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
                             .div_floor_optimized,
                             .div_exact,
                             .div_exact_optimized,
+                            .div_ceil,
+                            .div_ceil_optimized,
                             .rem,
                             .rem_optimized,
                             .mod,
                             .mod_optimized,
                             => {
                                 const op_ty = self.cg.typeOf(o.lhs);
-                                if (op_ty.bitSize(self.zcu) > 64 or
-                                    (op_ty.isRuntimeFloat() and op_ty.floatBits(self.cg.target) != 32 and op_ty.floatBits(self.cg.target) != 64))
-                                {
+                                if (typeNeedsHelperCall(op_ty, self.zcu, self.cg.target)) {
                                     self.path_calls +|= 1;
                                     self.has_any_call = true;
                                     self.has_non_auto_call = true;
+                                    try self.recordCallPos(cur_pos);
+                                }
+                            },
+                            .add,
+                            .add_optimized,
+                            .add_wrap,
+                            .sub,
+                            .sub_optimized,
+                            .sub_wrap,
+                            .mul,
+                            .mul_optimized,
+                            .min,
+                            .max,
+                            .cmp_lt,
+                            .cmp_lt_optimized,
+                            .cmp_lte,
+                            .cmp_lte_optimized,
+                            .cmp_eq,
+                            .cmp_eq_optimized,
+                            .cmp_gte,
+                            .cmp_gte_optimized,
+                            .cmp_gt,
+                            .cmp_gt_optimized,
+                            .cmp_neq,
+                            .cmp_neq_optimized,
+                            => {
+                                const op_ty = self.cg.typeOf(o.lhs);
+                                if (typeNeedsHelperCall(op_ty, self.zcu, self.cg.target)) {
+                                    try self.recordCallPos(cur_pos);
                                 }
                             },
                             else => {},
@@ -2915,7 +2998,10 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
                     .wasm_memory_size,
                     .err_return_trace,
                     .save_err_return_trace_index,
-                    .runtime_nav_ptr,
+                    .runtime_nav_ptr => {
+                        // TLS `__tls_get_addr` clobbers SysV caller-saved registers.
+                        try self.recordCallPos(cur_pos);
+                    },
                     .c_va_start,
                     .work_item_id,
                     .work_group_size,
@@ -2978,7 +3064,28 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
                     .c_va_arg,
                     .c_va_copy,
                     .abs,
-                    => self.recordUse(air_datas[idx].ty_op.operand, loop_depth, weight, cur_pos),
+                    => {
+                        const o = air_datas[idx].ty_op;
+                        self.recordUse(o.operand, loop_depth, weight, cur_pos);
+                        switch (tag) {
+                            .error_set_has_value => try self.recordCallPos(cur_pos),
+                            .fpext,
+                            .fptrunc,
+                            .int_from_float,
+                            .int_from_float_optimized,
+                            .int_from_float_safe,
+                            .int_from_float_optimized_safe,
+                            .float_from_int,
+                            => {
+                                if (typeNeedsHelperCall(self.cg.typeOf(o.operand), self.zcu, self.cg.target) or
+                                    typeNeedsHelperCall(o.ty, self.zcu, self.cg.target))
+                                {
+                                    try self.recordCallPos(cur_pos);
+                                }
+                            },
+                            else => {},
+                        }
+                    },
                     .is_null,
                     .is_non_null,
                     .is_null_ptr,
@@ -2987,6 +3094,7 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
                     .is_non_err,
                     .is_err_ptr,
                     .is_non_err_ptr,
+                    => self.recordUse(air_datas[idx].un_op, loop_depth, weight, cur_pos),
                     .is_named_enum_value,
                     .tag_name,
                     .error_name,
@@ -3005,6 +3113,7 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
                     .trunc_float,
                     => {
                         self.recordUse(air_datas[idx].un_op, loop_depth, weight, cur_pos);
+                        try self.recordCallPos(cur_pos);
                         if (tag != .sqrt) {
                             self.path_calls +|= 1;
                             self.has_any_call = true;
@@ -3064,11 +3173,15 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
                         self.recordUse(unwrapped.operand_a, loop_depth, weight, cur_pos);
                         self.recordUse(unwrapped.operand_b, loop_depth, weight, cur_pos);
                     },
-                    .reduce, .reduce_optimized => self.recordUse(air_datas[idx].reduce.operand, loop_depth, weight, cur_pos),
+                    .reduce, .reduce_optimized => {
+                        self.recordUse(air_datas[idx].reduce.operand, loop_depth, weight, cur_pos);
+                        try self.recordCallPos(cur_pos);
+                    },
                     .cmp_vector, .cmp_vector_optimized => {
                         const extra = self.cg.air.extraData(Air.VectorCmp, air_datas[idx].ty_pl.payload).data;
                         self.recordUse(extra.lhs, loop_depth, weight, cur_pos);
                         self.recordUse(extra.rhs, loop_depth, weight, cur_pos);
+                        try self.recordCallPos(cur_pos);
                     },
                     .aggregate_init => {
                         const ty_pl = air_datas[idx].ty_pl;
@@ -3100,6 +3213,7 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
                         self.recordUse(pl_op.operand, loop_depth, weight, cur_pos);
                         self.recordUse(extra.lhs, loop_depth, weight, cur_pos);
                         self.recordUse(extra.rhs, loop_depth, weight, cur_pos);
+                        try self.recordCallPos(cur_pos);
                     },
                     .atomic_load => self.recordUse(air_datas[idx].atomic_load.ptr, loop_depth, weight, cur_pos),
                     .atomic_rmw => {
@@ -3194,6 +3308,7 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
                         for (rt_call.args) |arg| self.recordUse(arg, loop_depth, weight, cur_pos);
                         self.path_calls +|= 1;
                         self.has_any_call = true;
+                        try self.recordCallPos(cur_pos);
                     },
                 }
                 if (self.has_assembly) return;
@@ -3224,21 +3339,25 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
         .store_events = &store_events,
         .load_events = &load_events,
         .block_exit_calls = &block_exit_calls,
+        .call_positions = &call_positions,
     };
     try ctx.walk(cg.air.getMainBody(), 0);
     if (ctx.has_assembly) return;
 
     // Build available GPR pool:
-    // - In pure leaf functions (no calls/memcpy/atomics/asm/varargs), prepend up to 3
-    //   caller-saved GPRs (`r10`, `r9`, `r8`) not used by incoming args or return regs
-    //   (zero prologue push/pop overhead!).
-    // - Plus callee-saved GPRs (`r12..r15`, and `r11` in `.auto` or `rbx` in C ABI).
+    // - Callee-saved GPRs (`r12..r15`, and `r11` in `.auto` or `rbx` in C ABI) — can hold
+    //   values live across calls.
+    // - Up to 3 caller-saved GPRs (`r10`, `r9`, `r8`) not used by incoming args or return regs
+    //   — zero prologue push/pop overhead! Can hold any candidate whose live interval `[start, end]`
+    //   contains ZERO calls/helper-clobbers, even inside non-leaf functions!
     var avail_regs: [8]Register = undefined;
+    var avail_is_caller_saved: [8]bool = @splat(false);
     var avail_len: usize = 0;
     const base_regs = [_]Register{ .r12, .r13, .r14, .r15 };
     for (base_regs) |reg| {
         if (reg != cg.err_ret_trace_reg) {
             avail_regs[avail_len] = reg;
+            avail_is_caller_saved[avail_len] = false;
             avail_len += 1;
         }
     }
@@ -3250,17 +3369,19 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
     if (extra_reg) |reg| {
         if (reg != cg.err_ret_trace_reg) {
             avail_regs[avail_len] = reg;
+            avail_is_caller_saved[avail_len] = false;
             avail_len += 1;
         }
     }
-    const is_pure_leaf = !ctx.has_any_call and !ctx.has_non_auto_call and
-        !ctx.has_non_c_call_or_atomic and !ctx.has_assembly and !fn_info.is_var_args;
-    if (is_pure_leaf and (cc == .auto or cc == .x86_64_sysv or cc == .x86_64_win)) {
+    if (!ctx.has_assembly and !fn_info.is_var_args and !ctx.has_large_call_ret and
+        (cc == .auto or cc == .x86_64_sysv or cc == .x86_64_win))
+    {
         const ret_ty = cg.fn_type.fnReturnType(zcu);
-        const ret_avoids_r8_r10 = cc != .auto or !ret_ty.hasRuntimeBits(zcu) or ret_ty.abiSize(zcu) <= 48;
+        const ret_avoids_r8_r10 = cc != .auto or !ret_ty.hasRuntimeBits(zcu) or
+            (ret_ty.abiSize(zcu) <= 32 and ret_ty.zigTypeTag(zcu) != .vector);
         if (ret_avoids_r8_r10) {
-            const leaf_regs = [_]Register{ .r10, .r9, .r8 };
-            for (leaf_regs) |reg| {
+            const caller_regs = [_]Register{ .r10, .r9, .r8 };
+            for (caller_regs) |reg| {
                 if (reg == cg.err_ret_trace_reg) continue;
                 var in_use = mcvUsesReg(cg.ret_mcv.long, reg) or mcvUsesReg(cg.ret_mcv.short, reg);
                 if (!in_use) {
@@ -3273,6 +3394,7 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
                 }
                 if (!in_use) {
                     avail_regs[avail_len] = reg;
+                    avail_is_caller_saved[avail_len] = true;
                     avail_len += 1;
                 }
             }
@@ -3285,6 +3407,7 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
         inst: Air.Inst.Index,
         is_alloc: bool,
         is_pair: bool,
+        crosses_call: bool,
         score: u32,
         start: u32,
         end: u32,
@@ -3311,10 +3434,12 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
                 if (lr.end > e) e = lr.end;
             }
         }
+        const crosses_call = ssa_cross_call[i] > 0 or intervalHasCall(s, e, call_positions.items);
         try cands.append(gpa, .{
             .inst = inst,
             .is_alloc = is_alloc,
             .is_pair = is_pair,
+            .crosses_call = crosses_call,
             .score = score[i] +| (ssa_cross_call[i] *| 4),
             .start = s,
             .end = e,
@@ -3332,29 +3457,37 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
     }.gt);
 
     // Greedy interval coloring across avail_regs so disjoint sequential loops/branches share pinned regs!
+    // Call-free candidates prefer caller-saved `r10/r9/r8` first (zero prologue push/pop and preserves
+    // callee-saved `r12..r15` for call-crossing variables!). Call-crossing candidates ONLY use callee-saved.
     const Interval = struct { start: u32, end: u32 };
     var reg_intervals: [8]std.ArrayList(Interval) = @splat(.empty);
     defer for (&reg_intervals) |*list| list.deinit(gpa);
     var reg_used: [8]bool = @splat(false);
 
     for (cands.items) |cand| {
+        const pref_passes: [2]bool = if (cand.crosses_call) .{ false, false } else .{ true, false };
+        const pass_count: usize = if (cand.crosses_call) 1 else 2;
         if (cand.is_pair) {
             var first_k: ?usize = null;
             var second_k: ?usize = null;
-            for (0..avail_len) |k| {
-                var overlaps = false;
-                for (reg_intervals[k].items) |iv| {
-                    if (cand.start <= iv.end and iv.start <= cand.end) {
-                        overlaps = true;
-                        break;
+            pair_search: for (pref_passes[0..pass_count]) |want_caller_saved| {
+                for (0..avail_len) |k| {
+                    if (avail_is_caller_saved[k] != want_caller_saved) continue;
+                    if (first_k != null and first_k.? == k) continue;
+                    var overlaps = false;
+                    for (reg_intervals[k].items) |iv| {
+                        if (cand.start <= iv.end and iv.start <= cand.end) {
+                            overlaps = true;
+                            break;
+                        }
                     }
-                }
-                if (!overlaps) {
-                    if (first_k == null) {
-                        first_k = k;
-                    } else {
-                        second_k = k;
-                        break;
+                    if (!overlaps) {
+                        if (first_k == null) {
+                            first_k = k;
+                        } else {
+                            second_k = k;
+                            break :pair_search;
+                        }
                     }
                 }
             }
@@ -3377,27 +3510,30 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
             }
             continue;
         }
-        for (0..avail_len) |k| {
-            var overlaps = false;
-            for (reg_intervals[k].items) |iv| {
-                if (cand.start <= iv.end and iv.start <= cand.end) {
-                    overlaps = true;
-                    break;
+        single_search: for (pref_passes[0..pass_count]) |want_caller_saved| {
+            for (0..avail_len) |k| {
+                if (avail_is_caller_saved[k] != want_caller_saved) continue;
+                var overlaps = false;
+                for (reg_intervals[k].items) |iv| {
+                    if (cand.start <= iv.end and iv.start <= cand.end) {
+                        overlaps = true;
+                        break;
+                    }
                 }
-            }
-            if (!overlaps) {
-                try reg_intervals[k].append(gpa, .{ .start = cand.start, .end = cand.end });
-                const reg = avail_regs[k];
-                if (!reg_used[k]) {
-                    reg_used[k] = true;
-                    cg.register_manager.pinReg(reg);
+                if (!overlaps) {
+                    try reg_intervals[k].append(gpa, .{ .start = cand.start, .end = cand.end });
+                    const reg = avail_regs[k];
+                    if (!reg_used[k]) {
+                        reg_used[k] = true;
+                        cg.register_manager.pinReg(reg);
+                    }
+                    if (cand.is_alloc) {
+                        try cg.reg_allocs.putNoClobber(gpa, cand.inst, reg);
+                    } else {
+                        try cg.pinned_ssa.putNoClobber(gpa, cand.inst, reg);
+                    }
+                    break :single_search;
                 }
-                if (cand.is_alloc) {
-                    try cg.reg_allocs.putNoClobber(gpa, cand.inst, reg);
-                } else {
-                    try cg.pinned_ssa.putNoClobber(gpa, cand.inst, reg);
-                }
-                break;
             }
         }
     }
@@ -3461,6 +3597,8 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
             }
         }
         if (e > alloc_e) continue;
+        if ((pinned_reg == .r8 or pinned_reg == .r9 or pinned_reg == .r10) and
+            intervalHasCall(s, e, call_positions.items)) continue;
         var clobbered = false;
         for (store_events.items) |se| {
             if (se.alloc_inst == le.alloc_inst and se.pos > def_pos[li] and se.pos <= e) {
@@ -3473,10 +3611,10 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
         }
     }
 
-    // Pin indirect `ret_ptr` in an unused callee-saved GPR when available.
+    // Pin indirect `ret_ptr` in an unused callee-saved GPR when available (or caller-saved in pure leaf).
     if (cg.ret_mcv.long == .indirect and !ctx.has_assembly) {
         for (0..avail_len) |k| {
-            if (!reg_used[k]) {
+            if (!reg_used[k] and (!avail_is_caller_saved[k] or (!ctx.has_any_call and call_positions.items.len == 0))) {
                 const reg = avail_regs[k];
                 reg_used[k] = true;
                 cg.register_manager.pinReg(reg);
@@ -4109,6 +4247,114 @@ fn tryFuseWideU128Mul(cg: *CodeGen, body: []const Air.Inst.Index, body_i: *usize
         try cg.tempFromOperand(a_ref, if (same_op) false else a_dies),
         try cg.tempFromOperand(b_ref, if (same_op) false else b_dies),
     };
+
+    // BMI2 `mulx hi, lo, src` (implicit multiplier in `rdx`): avoids clobbering `rax`
+    // and `eflags`, cutting spills and register shuffles in Wyhash / wide-multiply hot loops.
+    if (cg.hasFeature(.bmi2)) {
+        const op0_init_rdx = ops[0].tracking(cg).short == .register and ops[0].tracking(cg).short.register.to64() == .rdx;
+        const op1_init_rdx = ops[1].tracking(cg).short == .register and ops[1].tracking(cg).short.register.to64() == .rdx;
+        if (op1_init_rdx and !op0_init_rdx) {
+            std.mem.swap(Temp, &ops[0], &ops[1]);
+            std.mem.swap(Air.Inst.Ref, &a_ref, &b_ref);
+            std.mem.swap(bool, &a_dies, &b_dies);
+        }
+
+        const rhs_reg: Register = if (ops[1].tracking(cg).short == .register)
+            ops[1].tracking(cg).short.register.to64()
+        else blk: {
+            var op0_locks: [4]?RegisterLock = .{ null, null, null, null };
+            for (ops[0].tracking(cg).short.getRegs(), 0..) |r, i| op0_locks[i] = cg.register_manager.lockReg(r);
+            defer for (op0_locks) |maybe_lock| if (maybe_lock) |l| cg.register_manager.unlockReg(l);
+
+            const gp_no_rdx = comptime s: {
+                var set = abi.RegisterClass.gp;
+                set.unset(RegisterManager.indexOfRegIntoTracked(.rdx).?);
+                break :s set;
+            };
+            const rhs_temp = try cg.tempAllocReg(.u64, gp_no_rdx);
+            const reg = rhs_temp.tracking(cg).short.register.to64();
+            try cg.genSetReg(reg, .u64, ops[1].tracking(cg).short, .{});
+            if (ops[1].index != ops[0].index and ops[1].tracking(cg).short != .dead) try ops[1].die(cg);
+            ops[1] = rhs_temp;
+            break :blk reg;
+        };
+
+        var res_hi: Temp = undefined;
+        {
+            const rhs_lock = if (rhs_reg != .rdx) cg.register_manager.lockReg(rhs_reg) else null;
+            defer if (rhs_lock) |l| cg.register_manager.unlockReg(l);
+
+            const op0_short = ops[0].tracking(cg).short;
+            const op0_in_rdx = op0_short == .register and op0_short.register.to64() == .rdx;
+            if (op0_in_rdx and ops[0].unwrap(cg) == .temp) {
+                res_hi = ops[0];
+            } else {
+                var op0_locks: [4]?RegisterLock = .{ null, null, null, null };
+                if (!op0_in_rdx) {
+                    for (op0_short.getRegs(), 0..) |r, i| {
+                        if (r.to64() != rhs_reg) op0_locks[i] = cg.register_manager.lockReg(r);
+                    }
+                }
+                defer for (op0_locks) |maybe_lock| if (maybe_lock) |l| cg.register_manager.unlockReg(l);
+
+                const temp_index = cg.next_temp_index;
+                try cg.register_manager.getReg(.rdx, temp_index.toIndex());
+                temp_index.tracking(cg).* = .init(.{ .register = .rdx });
+                cg.temp_type[@backingInt(temp_index)] = .u64;
+                cg.next_temp_index = @fromBackingInt(@intCast(@backingInt(temp_index) + 1));
+                res_hi = .{ .index = temp_index.toIndex() };
+
+                if (!op0_in_rdx) {
+                    try cg.genSetReg(.rdx, .u64, ops[0].tracking(cg).short, .{});
+                }
+                if (ops[0].index != ops[1].index and ops[0].tracking(cg).short != .dead) {
+                    try ops[0].die(cg);
+                }
+            }
+        }
+
+        var maybe_res_lo: ?Temp = null;
+        if (lo_trunc != null) {
+            if (ops[1].unwrap(cg) == .temp and ops[1].index != res_hi.index and rhs_reg != .rdx) {
+                maybe_res_lo = ops[1];
+            } else {
+                const rdx_lock = cg.register_manager.lockReg(.rdx);
+                defer if (rdx_lock) |l| cg.register_manager.unlockReg(l);
+                const rhs_lock = if (rhs_reg != .rdx) cg.register_manager.lockReg(rhs_reg) else null;
+                defer if (rhs_lock) |l| cg.register_manager.unlockReg(l);
+
+                maybe_res_lo = try cg.tempAllocReg(.u64, abi.RegisterClass.gp);
+            }
+        }
+
+        const lo_reg: Register = if (maybe_res_lo) |res_lo|
+            res_lo.tracking(cg).short.register.to64()
+        else
+            .rdx;
+        // Intel RVM operand order: `mulx hi, lo, src` (implicit multiplier in `rdx`; when hi==lo, writes hi).
+        try cg.asmRegisterRegisterRegister(.{ ._x, .mul }, .rdx, lo_reg, rhs_reg);
+
+        for (ops) |op_temp| {
+            if (op_temp.index == res_hi.index) continue;
+            if (maybe_res_lo) |res_lo| if (op_temp.index == res_lo.index) continue;
+            if (op_temp.tracking(cg).short != .dead) try op_temp.die(cg);
+        }
+        if (a_dies) {
+            if (a_ref.toIndexAllowNone()) |a_inst| try cg.processDeath(a_inst, .{});
+        }
+        if (b_dies) {
+            if (b_ref.toIndexAllowNone()) |b_inst| try cg.processDeath(b_inst, .{});
+        }
+
+        try cg.inst_tracking.ensureUnusedCapacity(cg.gpa, 2);
+        if (lo_trunc) |lo_inst| {
+            try maybe_res_lo.?.finish(lo_inst, &.{}, &.{}, cg);
+        }
+        try res_hi.finish(hi_trunc, &.{}, &.{}, cg);
+        body_i.* = end_idx;
+        return true;
+    }
+
     // Commute if ops[1] is already in rax and ops[0] is not, avoiding a mov.
     const op0_init_rax = ops[0].tracking(cg).short == .register and ops[0].tracking(cg).short.register.to64() == .rax;
     const op1_init_rax = ops[1].tracking(cg).short == .register and ops[1].tracking(cg).short.register.to64() == .rax;
@@ -4219,6 +4465,122 @@ fn tryFuseWideU128Mul(cg: *CodeGen, body: []const Air.Inst.Index, body_i: *usize
     }
     try res_hi.finish(hi_trunc, &.{}, &.{}, cg);
     body_i.* = end_idx;
+    return true;
+}
+
+/// Fuses `(x << S) | (x >> (W - S))` (or `(x >> R) | (x << (W - R))`) on `u32`/`u64`
+/// into a single `rorx` (BMI2) or `ror` instruction (LLVM `matchFunnelShift`).
+fn tryFuseRotate(cg: *CodeGen, body: []const Air.Inst.Index, body_i: *usize) InnerError!bool {
+    const zcu = cg.pt.zcu;
+    const ip = &zcu.intern_pool;
+    const air_tags = cg.air.instructions.items(.tag);
+    const air_datas = cg.air.instructions.items(.data);
+
+    const nextActive = struct {
+        fn find(c: *const CodeGen, b: []const Air.Inst.Index, start: usize, tags: []const Air.Inst.Tag, intern_pool: *const InternPool) ?usize {
+            var k = start;
+            while (k < b.len) : (k += 1) {
+                const ix = b[k];
+                if (tags[@backingInt(ix)] == .dbg_empty_stmt or tags[@backingInt(ix)] == .dbg_stmt) continue;
+                if (c.liveness.isUnused(ix) and !c.air.mustLower(ix, intern_pool)) continue;
+                return k;
+            }
+            return null;
+        }
+    }.find;
+
+    const getShiftConst = struct {
+        fn get(ref: Air.Inst.Ref, z: *const Zcu) ?u16 {
+            const ip_idx = ref.toInterned() orelse return null;
+            const val = Value.fromInterned(ip_idx);
+            if (val.isUndef(z)) return null;
+            var space: Value.BigIntSpace = undefined;
+            const big = val.toBigInt(&space, z);
+            if (!big.positive) return null;
+            return big.toInt(u16) catch null;
+        }
+    }.get;
+
+    const s1_inst = body[body_i.*];
+    if (cg.liveness.isUnused(s1_inst)) return false;
+    const s1_tag = air_tags[@backingInt(s1_inst)];
+    const s1_is_shl = s1_tag == .shl or s1_tag == .shl_exact;
+    const s1_is_shr = s1_tag == .shr or s1_tag == .shr_exact;
+    if (!s1_is_shl and !s1_is_shr) return false;
+
+    const s1_bin = air_datas[@backingInt(s1_inst)].bin_op;
+    const x_ref = s1_bin.lhs;
+    const x_ty = cg.typeOf(x_ref);
+    if (x_ty.zigTypeTag(zcu) != .int) return false;
+    const info = x_ty.intInfo(zcu);
+    if (info.signedness != .unsigned) return false;
+    if (info.bits != 32 and !(info.bits == 64 and cg.target.cpu.arch == .x86_64)) return false;
+
+    const c1 = getShiftConst(s1_bin.rhs, zcu) orelse return false;
+    if (c1 == 0 or c1 >= info.bits) return false;
+
+    const s2_pos = nextActive(cg, body, body_i.* + 1, air_tags, ip) orelse return false;
+    const s2_inst = body[s2_pos];
+    if (cg.liveness.isUnused(s2_inst)) return false;
+    const s2_tag = air_tags[@backingInt(s2_inst)];
+    const s2_is_shl = s2_tag == .shl or s2_tag == .shl_exact;
+    const s2_is_shr = s2_tag == .shr or s2_tag == .shr_exact;
+    if (s1_is_shl and !s2_is_shr) return false;
+    if (s1_is_shr and !s2_is_shl) return false;
+
+    const s2_bin = air_datas[@backingInt(s2_inst)].bin_op;
+    if (s2_bin.lhs != x_ref) return false;
+    const c2 = getShiftConst(s2_bin.rhs, zcu) orelse return false;
+    if (c2 == 0 or c1 + c2 != info.bits) return false;
+
+    const or_pos = nextActive(cg, body, s2_pos + 1, air_tags, ip) orelse return false;
+    const or_inst = body[or_pos];
+    if (air_tags[@backingInt(or_inst)] != .bit_or or cg.liveness.isUnused(or_inst)) return false;
+    const or_bin = air_datas[@backingInt(or_inst)].bin_op;
+    if (!((or_bin.lhs == s1_inst.toRef() and or_bin.rhs == s2_inst.toRef()) or
+        (or_bin.lhs == s2_inst.toRef() and or_bin.rhs == s1_inst.toRef()))) return false;
+    if (!cg.liveness.operandDies(or_inst, 0) or !cg.liveness.operandDies(or_inst, 1)) return false;
+
+    const ror_amt: u8 = @intCast(if (s1_is_shr) c1 else c2);
+    const x_dies = cg.liveness.operandDies(s1_inst, 0) or cg.liveness.operandDies(s2_inst, 0);
+
+    var src_temp = try cg.tempFromOperand(x_ref, x_dies);
+    if (cg.hasFeature(.bmi2)) {
+        while (try src_temp.toRegClass(false, .general_purpose, cg)) {}
+        const src_reg = src_temp.tracking(cg).short.register;
+        const sized_src = if (info.bits == 64) src_reg.to64() else src_reg.to32();
+        var dst_temp = if (x_dies and src_temp.unwrap(cg) == .temp)
+            src_temp
+        else blk: {
+            const src_lock = cg.register_manager.lockReg(src_reg);
+            defer if (src_lock) |l| cg.register_manager.unlockReg(l);
+            break :blk try cg.tempAllocReg(x_ty, abi.RegisterClass.gp);
+        };
+        const dst_reg = dst_temp.tracking(cg).short.register;
+        const sized_dst = if (info.bits == 64) dst_reg.to64() else dst_reg.to32();
+        try cg.asmRegisterRegisterImmediate(.{ ._rx, .ro }, sized_dst, sized_src, .u(ror_amt));
+        if (src_temp.index != dst_temp.index and src_temp.tracking(cg).short != .dead) {
+            try src_temp.die(cg);
+        }
+        if (x_dies) {
+            if (x_ref.toIndexAllowNone()) |x_inst| try cg.processDeath(x_inst, .{});
+        }
+        try cg.inst_tracking.ensureUnusedCapacity(cg.gpa, 1);
+        try dst_temp.finish(or_inst, &.{}, &.{}, cg);
+    } else {
+        while (try src_temp.toRegClass(true, .general_purpose, cg)) {}
+        const dst_reg = src_temp.tracking(cg).short.register;
+        const sized_dst = if (info.bits == 64) dst_reg.to64() else dst_reg.to32();
+        try cg.spillEflagsIfOccupied();
+        try cg.asmRegisterImmediate(.{ ._r, .ro }, sized_dst, .u(ror_amt));
+        if (x_dies) {
+            if (x_ref.toIndexAllowNone()) |x_inst| try cg.processDeath(x_inst, .{});
+        }
+        try cg.inst_tracking.ensureUnusedCapacity(cg.gpa, 1);
+        try src_temp.finish(or_inst, &.{}, &.{}, cg);
+    }
+
+    body_i.* = or_pos;
     return true;
 }
 
@@ -5053,6 +5415,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
         if (try cg.tryFusePtrOffsetLoadStore(body, &body_i) or
             try cg.tryFuseIndexedPtrLoadStore(body, &body_i) or
             try cg.tryFuseWideU128Mul(body, &body_i) or
+            try cg.tryFuseRotate(body, &body_i) or
             try cg.tryFusePinnedRegRmw(body, &body_i) or
             try cg.tryFuseLoadStore(body, &body_i) or
             try cg.tryFuseLoadBr(body, &body_i) or

@@ -245,7 +245,7 @@ pub fn tryFoldAlgebraic(opt: *const DataflowCtx, inst: Air.Inst.Index) Allocator
                 }
             }
         },
-        .add, .add_wrap, .add_sat, .bit_or, .xor => {
+        .add, .add_optimized, .add_wrap, .add_sat, .bit_or, .xor => {
             const bin = data.bin_op;
             const lhs_ty = opt.air.typeOf(bin.lhs, ip);
             const zig_tag = lhs_ty.zigTypeTag(zcu);
@@ -257,9 +257,9 @@ pub fn tryFoldAlgebraic(opt: *const DataflowCtx, inst: Air.Inst.Index) Allocator
                 }
                 const info = lhs_ty.intInfo(zcu);
                 if (info.signedness == .unsigned and info.bits <= 64) {
+                    const mask: u64 = if (info.bits == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(info.bits)) - 1;
                     if (getConstU64(zcu, bin.lhs)) |a| {
                         if (getConstU64(zcu, bin.rhs)) |b| {
-                            const mask: u64 = if (info.bits == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(info.bits)) - 1;
                             switch (tag) {
                                 .bit_or => return try opt.pt.intRef(lhs_ty, (a | b) & mask),
                                 .xor => return try opt.pt.intRef(lhs_ty, (a ^ b) & mask),
@@ -270,6 +270,52 @@ pub fn tryFoldAlgebraic(opt: *const DataflowCtx, inst: Air.Inst.Index) Allocator
                                 },
                                 else => {},
                             }
+                        }
+                    }
+                    // Associative constant folding (LLVM InstCombine):
+                    //   (x op C1) op C2 -> x op (C1 op C2) for `xor`, `bit_or`, `add_wrap`.
+                    if (tag == .xor or tag == .bit_or or tag == .add_wrap) {
+                        const rhs_c = getConstU64(zcu, bin.rhs);
+                        const lhs_c = if (rhs_c == null) getConstU64(zcu, bin.lhs) else null;
+                        if (rhs_c orelse lhs_c) |c2| {
+                            const other = if (rhs_c != null) bin.lhs else bin.rhs;
+                            if (other.toIndexAllowNone()) |oidx| {
+                                if (opt.air.instructions.items(.tag)[@backingInt(oidx)] == tag) {
+                                    const obin = opt.air.instructions.items(.data)[@backingInt(oidx)].bin_op;
+                                    const olhs = opt.resolve(obin.lhs);
+                                    const orhs = opt.resolve(obin.rhs);
+                                    const ic_rhs = getConstU64(zcu, orhs);
+                                    const ic_lhs = if (ic_rhs == null) getConstU64(zcu, olhs) else null;
+                                    if (ic_rhs orelse ic_lhs) |c1| {
+                                        const base_x = if (ic_rhs != null) olhs else orhs;
+                                        if (opt.air.typeOf(base_x, ip).toIntern() == lhs_ty.toIntern()) {
+                                            const combined: u64 = switch (tag) {
+                                                .xor => (c1 ^ c2) & mask,
+                                                .bit_or => (c1 | c2) & mask,
+                                                .add_wrap => (c1 +% c2) & mask,
+                                                else => unreachable,
+                                            };
+                                            if (combined == 0) return base_x;
+                                            if (tag == .bit_or and combined == mask) return try opt.pt.intRef(lhs_ty, mask);
+                                            const new_c = try opt.pt.intRef(lhs_ty, combined);
+                                            opt.air.instructions.items(.data)[@backingInt(inst)] = .{
+                                                .bin_op = .{ .lhs = base_x, .rhs = new_c },
+                                            };
+                                            return null;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Bit-repack identity (LLVM InstCombine):
+                    //   shl(shr(x, K), K) | lo(x, K) -> x
+                    // where `lo(x, K)` is `int_cast(uW, trunc(uK, x))` or `bit_and(x, (1<<K)-1)`.
+                    if (tag == .bit_or and info.bits >= 8) {
+                        if (matchBitRepackIdentity(opt, zcu, ip, lhs_ty, info.bits, bin.lhs, bin.rhs) orelse
+                            matchBitRepackIdentity(opt, zcu, ip, lhs_ty, info.bits, bin.rhs, bin.lhs)) |orig_x|
+                        {
+                            return orig_x;
                         }
                     }
                 }
@@ -286,7 +332,7 @@ pub fn tryFoldAlgebraic(opt: *const DataflowCtx, inst: Air.Inst.Index) Allocator
                 }
             }
         },
-        .sub, .sub_wrap, .sub_sat => {
+        .sub, .sub_optimized, .sub_wrap, .sub_sat => {
             const bin = data.bin_op;
             const lhs_ty = opt.air.typeOf(bin.lhs, ip);
             if (lhs_ty.zigTypeTag(zcu) == .int) {
@@ -298,7 +344,7 @@ pub fn tryFoldAlgebraic(opt: *const DataflowCtx, inst: Air.Inst.Index) Allocator
                             const mask: u64 = if (info.bits == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(info.bits)) - 1;
                             if (tag == .sub_wrap) {
                                 return try opt.pt.intRef(lhs_ty, (a -% b) & mask);
-                            } else if (tag == .sub and a >= b) {
+                            } else if ((tag == .sub or tag == .sub_optimized) and a >= b) {
                                 return try opt.pt.intRef(lhs_ty, a - b);
                             }
                         }
@@ -306,7 +352,7 @@ pub fn tryFoldAlgebraic(opt: *const DataflowCtx, inst: Air.Inst.Index) Allocator
                 }
             }
         },
-        .mul, .mul_wrap, .mul_sat => {
+        .mul, .mul_optimized, .mul_wrap, .mul_sat => {
             const bin = data.bin_op;
             const lhs_ty = opt.air.typeOf(bin.lhs, ip);
             if (lhs_ty.zigTypeTag(zcu) == .int) {
@@ -325,7 +371,7 @@ pub fn tryFoldAlgebraic(opt: *const DataflowCtx, inst: Air.Inst.Index) Allocator
                 }
 
                 // Strength-reduce `mul` / `mul_wrap` by a power of 2 to `shl` in-place.
-                if (tag == .mul or tag == .mul_wrap) {
+                if (tag == .mul or tag == .mul_optimized or tag == .mul_wrap) {
                     const bits = lhs_ty.intInfo(zcu).bits;
                     if (bits == 8 or bits == 16 or bits == 32 or bits == 64) {
                         const rhs_c = getConstU64(zcu, bin.rhs);
@@ -388,6 +434,39 @@ pub fn tryFoldAlgebraic(opt: *const DataflowCtx, inst: Air.Inst.Index) Allocator
                                         else
                                             (@as(u64, 1) << @intCast(rem_bits)) - 1;
                                         if ((mask & max_possible) == max_possible) return other_op;
+                                    }
+                                }
+                            } else if (op_tag == .bit_and) {
+                                // Associative constant fold: `(x & C1) & C2 -> x & (C1 & C2)`.
+                                const obin = opt.air.instructions.items(.data)[@backingInt(op_idx)].bin_op;
+                                const olhs = opt.resolve(obin.lhs);
+                                const orhs = opt.resolve(obin.rhs);
+                                const ic_rhs = getConstU64(zcu, orhs);
+                                const ic_lhs = if (ic_rhs == null) getConstU64(zcu, olhs) else null;
+                                if (ic_rhs orelse ic_lhs) |c1| {
+                                    const base_x = if (ic_rhs != null) olhs else orhs;
+                                    if (opt.air.typeOf(base_x, ip).toIntern() == lhs_ty.toIntern()) {
+                                        const combined = (c1 & mask) & all_ones;
+                                        if (combined == 0) return try opt.pt.intRef(lhs_ty, 0);
+                                        const new_c = try opt.pt.intRef(lhs_ty, combined);
+                                        opt.air.instructions.items(.data)[@backingInt(inst)] = .{
+                                            .bin_op = .{ .lhs = base_x, .rhs = new_c },
+                                        };
+                                        return null;
+                                    }
+                                }
+                            } else if (op_tag == .bit_or) {
+                                // Demanded-bits identity (LLVM InstCombine):
+                                // `(a | C1) & C2 -> C2` when `(C1 & C2) == C2` (all masked bits forced to 1).
+                                const obin = opt.air.instructions.items(.data)[@backingInt(op_idx)].bin_op;
+                                const olhs = opt.resolve(obin.lhs);
+                                const orhs = opt.resolve(obin.rhs);
+                                const ic_rhs = getConstU64(zcu, orhs);
+                                const ic_lhs = if (ic_rhs == null) getConstU64(zcu, olhs) else null;
+                                if (ic_rhs orelse ic_lhs) |c1| {
+                                    const masked = mask & all_ones;
+                                    if ((c1 & masked) == masked) {
+                                        return try opt.pt.intRef(lhs_ty, masked);
                                     }
                                 }
                             }
@@ -793,6 +872,38 @@ pub fn tryFoldAlgebraic(opt: *const DataflowCtx, inst: Air.Inst.Index) Allocator
                             }
                         }
                     }
+                    // Strip redundant `int_cast(uW, trunc(uM, x))` inside `shl(..., S)` when `S + M >= W`
+                    // (e.g. `(@as(u64, @as(u32, @truncate(x))) << 32) -> (x << 32)`).
+                    if (tag == .shl) {
+                        if (getConstU64(zcu, bin.rhs)) |s| {
+                            if (s > 0 and s < info.bits) {
+                                if (bin.lhs.toIndexAllowNone()) |lidx| {
+                                    if (opt.air.instructions.items(.tag)[@backingInt(lidx)] == .int_cast) {
+                                        const ic_op = opt.resolve(opt.air.instructions.items(.data)[@backingInt(lidx)].ty_op.operand);
+                                        const ic_src_ty = opt.air.typeOf(ic_op, ip);
+                                        if (ic_src_ty.zigTypeTag(zcu) == .int) {
+                                            const ic_src_info = ic_src_ty.intInfo(zcu);
+                                            if (ic_src_info.signedness == .unsigned and ic_src_info.bits < info.bits and
+                                                s + ic_src_info.bits >= info.bits)
+                                            {
+                                                if (ic_op.toIndexAllowNone()) |tidx| {
+                                                    if (opt.air.instructions.items(.tag)[@backingInt(tidx)] == .trunc) {
+                                                        const orig_x = opt.resolve(opt.air.instructions.items(.data)[@backingInt(tidx)].ty_op.operand);
+                                                        if (opt.air.typeOf(orig_x, ip).toIntern() == lhs_ty.toIntern()) {
+                                                            opt.air.instructions.items(.data)[@backingInt(inst)] = .{
+                                                                .bin_op = .{ .lhs = orig_x, .rhs = bin.rhs },
+                                                            };
+                                                            return null;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 } else if (info.signedness == .unsigned and info.bits == 128) {
                     if (getConstU128(zcu, bin.lhs)) |a| {
                         if (getConstU64(zcu, bin.rhs)) |b| {
@@ -814,6 +925,17 @@ pub fn tryFoldAlgebraic(opt: *const DataflowCtx, inst: Air.Inst.Index) Allocator
             const src_ty = opt.air.typeOf(ty_op.operand, ip);
             if (src_ty.toIntern() == ty_op.ty.toIntern()) {
                 return ty_op.operand;
+            }
+            // Collapse round-trip `bit_cast(T, bit_cast(U, x)) -> x` (LLVM `InstCombineCasts:visitBitCast`).
+            // e.g. `std.mem.readInt(u32, ...)` after sub-word forwarding:
+            //   `bit_cast(u32, bit_cast([4]u8, trunc(u32, k))) -> trunc(u32, k)`.
+            if (ty_op.operand.toIndexAllowNone()) |inner_idx| {
+                if (opt.air.instructions.items(.tag)[@backingInt(inner_idx)] == .bit_cast) {
+                    const inner_op = opt.resolve(opt.air.instructions.items(.data)[@backingInt(inner_idx)].ty_op.operand);
+                    if (opt.air.typeOf(inner_op, ip).toIntern() == ty_op.ty.toIntern()) {
+                        return inner_op;
+                    }
+                }
             }
             if (ty_op.ty.zigTypeTag(zcu) == .int and src_ty.zigTypeTag(zcu) == .int) {
                 const dst_info = ty_op.ty.intInfo(zcu);
@@ -843,6 +965,28 @@ pub fn tryFoldAlgebraic(opt: *const DataflowCtx, inst: Air.Inst.Index) Allocator
                 {
                     if (getConstU64(zcu, ty_op.operand)) |val| {
                         return try opt.pt.intRef(ty_op.ty, val);
+                    }
+                    // Strip redundant `int_cast(uW, trunc(uM, shr(x, K)))` -> `shr(x, K)`
+                    // whenever `x` is unsigned `uW` and `K + M >= W` (top K bits of `shr(x, K)` are already 0).
+                    if (dst_info.bits <= 64 and src_info.bits < dst_info.bits) {
+                        if (ty_op.operand.toIndexAllowNone()) |tidx| {
+                            if (opt.air.instructions.items(.tag)[@backingInt(tidx)] == .trunc) {
+                                const shr_ref = opt.resolve(opt.air.instructions.items(.data)[@backingInt(tidx)].ty_op.operand);
+                                if (opt.air.typeOf(shr_ref, ip).toIntern() == ty_op.ty.toIntern()) {
+                                    if (shr_ref.toIndexAllowNone()) |sidx| {
+                                        const stag = opt.air.instructions.items(.tag)[@backingInt(sidx)];
+                                        if (stag == .shr or stag == .shr_exact) {
+                                            const sbin = opt.air.instructions.items(.data)[@backingInt(sidx)].bin_op;
+                                            if (getConstU64(zcu, opt.resolve(sbin.rhs))) |k| {
+                                                if (k < dst_info.bits and k + src_info.bits >= dst_info.bits) {
+                                                    return shr_ref;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1200,6 +1344,82 @@ pub fn tryGetSliceLen(opt: *const DataflowCtx, slice_ref: Air.Inst.Ref) Allocato
             return null;
         } else {
             return null;
+        }
+    }
+    return null;
+}
+
+/// Matches the LLVM `InstCombine` bit-repack identity:
+///   `hi_side = shl(shr(x, K), K)` (or `shl(int_cast(trunc(shr(x, K))), K)`)
+///   `lo_side = int_cast(uW, trunc(uK, x))` or `bit_and(x, (1 << K) - 1)`
+/// returning `x` when `0 < K < W` and `typeOf(x) == ty`.
+fn matchBitRepackIdentity(
+    opt: *const DataflowCtx,
+    zcu: *const Zcu,
+    ip: *const InternPool,
+    ty: Type,
+    bits: u16,
+    hi_side: Air.Inst.Ref,
+    lo_side: Air.Inst.Ref,
+) ?Air.Inst.Ref {
+    const hi_idx = hi_side.toIndexAllowNone() orelse return null;
+    const hi_tag = opt.air.instructions.items(.tag)[@backingInt(hi_idx)];
+    if (hi_tag != .shl and hi_tag != .shl_exact) return null;
+    const shl_bin = opt.air.instructions.items(.data)[@backingInt(hi_idx)].bin_op;
+    const k = getConstU64(zcu, opt.resolve(shl_bin.rhs)) orelse return null;
+    if (k == 0 or k >= bits) return null;
+
+    // Unwrap optional `int_cast(uW, trunc(uM, shr(x, K)))` with `K + M >= W` on `shl_bin.lhs`.
+    var shr_ref = opt.resolve(shl_bin.lhs);
+    if (shr_ref.toIndexAllowNone()) |ic_idx| {
+        if (opt.air.instructions.items(.tag)[@backingInt(ic_idx)] == .int_cast) {
+            const ic_op = opt.resolve(opt.air.instructions.items(.data)[@backingInt(ic_idx)].ty_op.operand);
+            const ic_src_ty = opt.air.typeOf(ic_op, ip);
+            if (ic_src_ty.zigTypeTag(zcu) == .int) {
+                const ic_info = ic_src_ty.intInfo(zcu);
+                if (ic_info.signedness == .unsigned and k + ic_info.bits >= bits) {
+                    if (ic_op.toIndexAllowNone()) |tidx| {
+                        if (opt.air.instructions.items(.tag)[@backingInt(tidx)] == .trunc) {
+                            shr_ref = opt.resolve(opt.air.instructions.items(.data)[@backingInt(tidx)].ty_op.operand);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    const shr_idx = shr_ref.toIndexAllowNone() orelse return null;
+    const shr_tag = opt.air.instructions.items(.tag)[@backingInt(shr_idx)];
+    if (shr_tag != .shr and shr_tag != .shr_exact) return null;
+    const shr_bin = opt.air.instructions.items(.data)[@backingInt(shr_idx)].bin_op;
+    const k2 = getConstU64(zcu, opt.resolve(shr_bin.rhs)) orelse return null;
+    if (k2 != k) return null;
+
+    const orig_x = opt.resolve(shr_bin.lhs);
+    if (opt.air.typeOf(orig_x, ip).toIntern() != ty.toIntern()) return null;
+
+    // Verify `lo_side` extracts the exact bottom `k` bits of `orig_x` (with upper bits zero).
+    const lo_idx = lo_side.toIndexAllowNone() orelse return null;
+    const lo_tag = opt.air.instructions.items(.tag)[@backingInt(lo_idx)];
+    if (lo_tag == .int_cast) {
+        const ic_op = opt.resolve(opt.air.instructions.items(.data)[@backingInt(lo_idx)].ty_op.operand);
+        const ic_src_ty = opt.air.typeOf(ic_op, ip);
+        if (ic_src_ty.zigTypeTag(zcu) != .int) return null;
+        const ic_info = ic_src_ty.intInfo(zcu);
+        if (ic_info.signedness != .unsigned or ic_info.bits != k) return null;
+        const tidx = ic_op.toIndexAllowNone() orelse return null;
+        if (opt.air.instructions.items(.tag)[@backingInt(tidx)] != .trunc) return null;
+        const trunc_op = opt.resolve(opt.air.instructions.items(.data)[@backingInt(tidx)].ty_op.operand);
+        if (trunc_op == orig_x) return orig_x;
+    } else if (lo_tag == .bit_and) {
+        const and_bin = opt.air.instructions.items(.data)[@backingInt(lo_idx)].bin_op;
+        const al = opt.resolve(and_bin.lhs);
+        const ar = opt.resolve(and_bin.rhs);
+        const expected_mask: u64 = (@as(u64, 1) << @intCast(k)) - 1;
+        if (al == orig_x) {
+            if (getConstU64(zcu, ar)) |m| if (m == expected_mask) return orig_x;
+        } else if (ar == orig_x) {
+            if (getConstU64(zcu, al)) |m| if (m == expected_mask) return orig_x;
         }
     }
     return null;

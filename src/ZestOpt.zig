@@ -59,7 +59,7 @@ pub fn optimize(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air) Allo
         const unwrap_changed = try unwrap_block.unwrapBlocks(pt, air);
         const sroa_changed = try sroa.runSroaPass(pt, air, opt_mode);
         if (!keep_going and !unwrap_changed and !sroa_changed) break;
-        keep_going = try dataflow.runDataflowPass(pt, air, opt_mode, is_zest, true);
+        keep_going = try dataflow.runDataflowPass(pt, air, opt_mode, is_zest, pass >= 3);
     }
 
     // Widen small constant-trip-count byte-by-byte swap loops (e.g. `std.mem.swap`)

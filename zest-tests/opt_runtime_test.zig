@@ -5019,3 +5019,681 @@ test "Stage3 regression: jump-table else-path register spill" {
         try testing.expectEqual(expected, jumpTableElseSpillPressure(@intCast(i), 11, 22, 33, 44, 55, 66, 77, 88));
     }
 }
+
+// ============================================================================
+// LLVM InstCombine ports: bit-repack identity, rotate fusion, assoc-const fold
+// ============================================================================
+
+noinline fn instCombineRepackIdentityU64(x: u64) u64 {
+    const lo: u32 = @truncate(x);
+    const hi: u32 = @truncate(x >> 32);
+    return (@as(u64, hi) << 32) | @as(u64, lo);
+}
+
+noinline fn instCombineRepackIdentityMaskU64(x: u64) u64 {
+    return ((x >> 17) << 17) | (x & ((@as(u64, 1) << 17) - 1));
+}
+
+noinline fn instCombineRepackSwap32U64(x: u64) u64 {
+    const lo: u32 = @truncate(x);
+    const hi: u32 = @truncate(x >> 32);
+    return (@as(u64, lo) << 32) | @as(u64, hi);
+}
+
+noinline fn instCombineRotateU64(x: u64) u64 {
+    const r1 = (x << 13) | (x >> 51);
+    const r2 = (r1 >> 29) | (r1 << 35);
+    return r2;
+}
+
+noinline fn instCombineRotateU32(x: u32) u32 {
+    const r1 = (x << 7) | (x >> 25);
+    const r2 = (r1 >> 16) | (r1 << 16);
+    return r2;
+}
+
+noinline fn instCombineNonRotateNegative(x: u64) u64 {
+    // S1 + S2 != 64: MUST NOT fold to rotate or identity!
+    const a = (x << 13) | (x >> 50);
+    // K + M < 64 (16 + 32 = 48 < 64): MUST NOT drop trunc(u32)!
+    const b: u64 = @as(u32, @truncate(x >> 16));
+    // S + M < 64 (16 + 32 = 48 < 64): MUST NOT drop trunc(u32)!
+    const c: u64 = @as(u64, @as(u32, @truncate(x))) << 16;
+    return a ^ b ^ c;
+}
+
+noinline fn instCombineAssocConstFold(x: u64, y: u32) u64 {
+    const a = (x ^ 0xa0761d6478bd642f) ^ 8;
+    const b = (a & 0xffffffff_00ff00ff) & 0x0f0f0f0f_ffff00ff;
+    const c = (b | 0x00000000_12340000) | 0x00000000_00005678;
+    const d = (c +% 100) +% 250;
+    const e = ((y ^ 0x12345678) ^ 0x87654321) +% 7;
+    return d +% e;
+}
+
+noinline fn instCombineWyhashU64(k: u64) u64 {
+    return std.hash.Wyhash.hash(0, std.mem.asBytes(&k));
+}
+
+test "LLVM InstCombine ports: bit-repack identity, rotate fusion, assoc-const fold" {
+    const samples = [_]u64{
+        0,
+        1,
+        0xffffffff,
+        0xffffffff_00000000,
+        0x01234567_89abcdef,
+        0xfedcba98_76543210,
+        0x80000000_00000001,
+        std.math.maxInt(u64),
+    };
+    for (samples) |x| {
+        try testing.expectEqual(x, instCombineRepackIdentityU64(x));
+        try testing.expectEqual(x, instCombineRepackIdentityMaskU64(x));
+        try testing.expectEqual(std.math.rotr(u64, x, 32), instCombineRepackSwap32U64(x));
+
+        const exp_r64 = std.math.rotr(u64, std.math.rotl(u64, x, 13), 29);
+        try testing.expectEqual(exp_r64, instCombineRotateU64(x));
+
+        const x32: u32 = @truncate(x);
+        const exp_r32 = std.math.rotr(u32, std.math.rotl(u32, x32, 7), 16);
+        try testing.expectEqual(exp_r32, instCombineRotateU32(x32));
+
+        const exp_neg = ((x << 13) | (x >> 50)) ^ @as(u64, @as(u32, @truncate(x >> 16))) ^ (@as(u64, @as(u32, @truncate(x))) << 16);
+        try testing.expectEqual(exp_neg, instCombineNonRotateNegative(x));
+
+        const ea = (x ^ 0xa0761d6478bd642f) ^ 8;
+        const eb = (ea & 0xffffffff_00ff00ff) & 0x0f0f0f0f_ffff00ff;
+        const ec = (eb | 0x00000000_12340000) | 0x00000000_00005678;
+        const ed = (ec +% 100) +% 250;
+        const ee = ((x32 ^ 0x12345678) ^ 0x87654321) +% 7;
+        try testing.expectEqual(ed +% ee, instCombineAssocConstFold(x, x32));
+    }
+    // Verify Wyhash on u64 matches comptime golden values
+    const exp_h0 = comptime std.hash.Wyhash.hash(0, std.mem.asBytes(&@as(u64, 0)));
+    const exp_h1 = comptime std.hash.Wyhash.hash(0, std.mem.asBytes(&@as(u64, 0x01234567_89abcdef)));
+    try testing.expectEqual(exp_h0, instCombineWyhashU64(0));
+    try testing.expectEqual(exp_h1, instCombineWyhashU64(0x01234567_89abcdef));
+}
+
+// ============================================================================
+// 42. LLVM ConstantRange / CVP (Value-Range Propagation across Block/Switch Joins)
+// ============================================================================
+
+const CvpUnionKey = union(enum(u8)) {
+    int_type: struct { bits: u16, signed: bool },
+    ptr_type: struct { child: u32, is_const: bool },
+    int_val: u32,
+    struct_type: u32,
+};
+
+noinline fn cvpSwitchRangeFold(tag: u8) u64 {
+    var len: usize = 0;
+    switch (tag & 3) {
+        0 => len = 4,
+        1 => len = 6,
+        2 => len = 5,
+        else => len = 5,
+    }
+    var acc: u64 = 0;
+    // Guaranteed true/false via [4, 6]
+    if (len <= 16) acc += 1;
+    if (len >= 4) acc += 2;
+    if (len < 4) acc += 100;
+    if (len > 16) acc += 200;
+    if (len == 3) acc += 400;
+    if (len != 7) acc += 4;
+    // Boundary/interior checks that MUST NOT fold away
+    if (len == 4) acc += 8;
+    if (len == 5) acc += 16;
+    if (len == 6) acc += 32;
+    if (len < 5) acc += 64;
+    if (len <= 5) acc += 128;
+    if (len > 5) acc += 256;
+    return acc;
+}
+
+noinline fn cvpSignedMustNotUseUnsignedRange(flag: bool) u64 {
+    var x: i32 = 0;
+    if (flag) {
+        x = -1;
+    } else {
+        x = 5;
+    }
+    var acc: u64 = 0;
+    if (x < 0) acc += 1;
+    if (x >= 0) acc += 2;
+    if (x > 3) acc += 4;
+    if (x < 10) acc += 8;
+    return acc;
+}
+
+noinline fn cvpLoopMustInvalidateRange(n: usize) u64 {
+    var len: usize = 4;
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        len += 5;
+    }
+    var acc: u64 = 0;
+    if (len <= 16) acc += 1;
+    if (len > 16) acc += 2;
+    return acc;
+}
+
+noinline fn cvpEarlyExitBlockJoin(a: u8, b: u8) u64 {
+    var len: usize = 4;
+    blk: {
+        if (a == 0) {
+            len = 25;
+            break :blk;
+        }
+        if (b == 0) {
+            len = 5;
+        } else {
+            len = 6;
+        }
+    }
+    var acc: u64 = 0;
+    // Range MUST be [5, 25], so `len <= 16` MUST NOT fold to true!
+    if (len <= 16) acc += 1;
+    if (len >= 5) acc += 2;
+    if (len > 25) acc += 100;
+    return acc;
+}
+
+noinline fn cvpAutoHashUnion(key: CvpUnionKey) u64 {
+    var hasher = std.hash.Wyhash.init(0);
+    std.hash.autoHash(&hasher, key);
+    return hasher.final();
+}
+
+test "LLVM ConstantRange / CVP: switch joins, signed safety, loop invalidation, autoHash union" {
+    // tag 0 -> len=4: 1+2+4 + 8 + 64 + 128 = 207
+    try testing.expectEqual(@as(u64, 207), cvpSwitchRangeFold(0));
+    // tag 1 -> len=6: 1+2+4 + 32 + 256 = 295
+    try testing.expectEqual(@as(u64, 295), cvpSwitchRangeFold(1));
+    // tag 2,3 -> len=5: 1+2+4 + 16 + 128 = 151
+    try testing.expectEqual(@as(u64, 151), cvpSwitchRangeFold(2));
+    try testing.expectEqual(@as(u64, 151), cvpSwitchRangeFold(3));
+
+    // Signed safety: -1 < 0 and < 10 -> 1 + 8 = 9; 5 >= 0, > 3, < 10 -> 2 + 4 + 8 = 14
+    try testing.expectEqual(@as(u64, 9), cvpSignedMustNotUseUnsignedRange(true));
+    try testing.expectEqual(@as(u64, 14), cvpSignedMustNotUseUnsignedRange(false));
+
+    // Loop invalidation: n=0 -> len=4 (<=16 -> 1); n=5 -> len=29 (>16 -> 2)
+    try testing.expectEqual(@as(u64, 1), cvpLoopMustInvalidateRange(0));
+    try testing.expectEqual(@as(u64, 2), cvpLoopMustInvalidateRange(5));
+
+    // Early exit block join: a==0 -> len=25 (2); a!=0,b==0 -> len=5 (3); a!=0,b!=0 -> len=6 (3)
+    try testing.expectEqual(@as(u64, 2), cvpEarlyExitBlockJoin(0, 0));
+    try testing.expectEqual(@as(u64, 3), cvpEarlyExitBlockJoin(1, 0));
+    try testing.expectEqual(@as(u64, 3), cvpEarlyExitBlockJoin(1, 1));
+
+    // Wyhash autoHash on tagged union (exact match with comptime reference)
+    const keys = [_]CvpUnionKey{
+        .{ .int_type = .{ .bits = 32, .signed = true } },
+        .{ .int_type = .{ .bits = 8, .signed = false } },
+        .{ .ptr_type = .{ .child = 42, .is_const = true } },
+        .{ .int_val = 0xdeadbeef },
+        .{ .struct_type = 999 },
+    };
+    inline for (keys) |k| {
+        const expected = comptime blk: {
+            var h = std.hash.Wyhash.init(0);
+            std.hash.autoHash(&h, k);
+            break :blk h.final();
+        };
+        try testing.expectEqual(expected, cvpAutoHashUnion(k));
+    }
+}
+
+// ============================================================================
+// 43. LLVM EarlyCSE: Read-Only Loop Mem-Load Preservation, Pure Cond-Load CSE,
+//     and Packed-Struct Field Forwarding from Cached Whole-Struct Load
+// ============================================================================
+
+const EarlyCseHeader = struct {
+    values: usize,
+    keys: usize,
+    capacity: u32,
+};
+
+const EarlyCseMeta = packed struct(u8) {
+    fingerprint: u7 = 0,
+    used: u1 = 0,
+
+    fn isUsed(self: EarlyCseMeta) bool {
+        return self.used == 1;
+    }
+
+    fn isFree(self: EarlyCseMeta) bool {
+        return @as(u8, @bitCast(self)) == 0;
+    }
+};
+
+const EarlyCseMap = struct {
+    hdr: ?*EarlyCseHeader,
+    meta: []const EarlyCseMeta,
+
+    fn capacity(self: EarlyCseMap) u32 {
+        if (self.hdr == null) return 0;
+        return self.hdr.?.capacity;
+    }
+};
+
+noinline fn earlyCseCondLoadAndReadOnlyLoop(map: EarlyCseMap, n: usize, needle_fp: u7) u64 {
+    const c1 = map.capacity();
+    if (c1 == 0) return 0;
+    // Duplicate capacity() before loop
+    var acc: u64 = map.capacity();
+    var i: usize = 0;
+    // Read-only loop (only mutates local `i`, `acc`)
+    while (i < n) : (i += 1) {
+        // Duplicate capacity() inside read-only loop
+        if (i == map.capacity()) break;
+        const m_ptr = &map.meta[i];
+        // Whole packed-struct load followed by packed field load (.fingerprint)
+        if (m_ptr.*.isUsed() and m_ptr.fingerprint == needle_fp) {
+            acc += @as(u64, m_ptr.fingerprint) + 10;
+        } else if (m_ptr.*.isFree()) {
+            acc += 1;
+        }
+    }
+    // Duplicate capacity() after read-only loop
+    acc += map.capacity();
+    return acc;
+}
+
+noinline fn earlyCseCondLoadInvalidatedByStore(hdr: *EarlyCseHeader, meta: []const EarlyCseMeta) u64 {
+    const map: EarlyCseMap = .{ .hdr = hdr, .meta = meta };
+    const before = map.capacity();
+    map.hdr.?.capacity = before + 17;
+    const after = map.capacity();
+    return @as(u64, before) * 1000 + @as(u64, after);
+}
+
+noinline fn earlyCseMutatingLoopMustInvalidate(hdr: *EarlyCseHeader, n: usize) u64 {
+    const before = hdr.capacity;
+    var i: usize = 0;
+    var sum: u64 = before;
+    while (i < n) : (i += 1) {
+        hdr.capacity += 1;
+        sum += hdr.capacity;
+    }
+    sum += hdr.capacity;
+    return sum;
+}
+
+noinline fn earlyCsePackedFieldMutation(m: *EarlyCseMeta) u64 {
+    const was_used = m.*.isUsed();
+    const fp1 = m.fingerprint;
+    m.* = .{ .fingerprint = fp1 ^ 0x55, .used = 1 };
+    const is_used_now = m.*.isUsed();
+    const fp2 = m.fingerprint;
+    return (@as(u64, @intFromBool(was_used)) << 16) | (@as(u64, fp1) << 8) | (@as(u64, @intFromBool(is_used_now)) << 7) | @as(u64, fp2);
+}
+
+test "LLVM EarlyCSE: read-only loop mem_loads, pure cond-load CSE, packed-struct field forwarding" {
+    var hdr: EarlyCseHeader = .{ .values = 0, .keys = 0, .capacity = 8 };
+    var metas = [_]EarlyCseMeta{
+        .{ .fingerprint = 0, .used = 0 },    // free -> +1
+        .{ .fingerprint = 0x2a, .used = 1 }, // used + match -> +42+10 = +52
+        .{ .fingerprint = 0x7f, .used = 1 }, // used + no match -> +0
+        .{ .fingerprint = 0x2a, .used = 0 }, // tombstone (not used, not free) -> +0
+        .{ .fingerprint = 0x2a, .used = 1 }, // used + match -> +52
+        .{ .fingerprint = 0, .used = 0 },    // free -> +1
+        .{ .fingerprint = 0x55, .used = 1 }, // used + no match -> +0
+        .{ .fingerprint = 0x2a, .used = 1 }, // used + match -> +52
+    };
+    const map: EarlyCseMap = .{ .hdr = &hdr, .meta = &metas };
+    // acc = cap(8) + (1 + 52 + 0 + 0 + 52 + 1 + 0 + 52) + cap(8) = 16 + 158 = 174
+    try testing.expectEqual(@as(u64, 174), earlyCseCondLoadAndReadOnlyLoop(map, 8, 0x2a));
+    // Null header must return 0 safely without dereferencing
+    const null_map: EarlyCseMap = .{ .hdr = null, .meta = &metas };
+    try testing.expectEqual(@as(u64, 0), earlyCseCondLoadAndReadOnlyLoop(null_map, 8, 0x2a));
+
+    // Store MUST invalidate cond_load cache
+    var hdr2: EarlyCseHeader = .{ .values = 0, .keys = 0, .capacity = 16 };
+    try testing.expectEqual(@as(u64, 16 * 1000 + 33), earlyCseCondLoadInvalidatedByStore(&hdr2, &metas));
+
+    // Mutating loop MUST invalidate mem_loads (start=10: +11+12+13 + final 13 = 10+36+13 = 59)
+    var hdr3: EarlyCseHeader = .{ .values = 0, .keys = 0, .capacity = 10 };
+    try testing.expectEqual(@as(u64, 59), earlyCseMutatingLoopMustInvalidate(&hdr3, 3));
+
+    // Packed struct mutation MUST invalidate cached whole-struct load
+    var m: EarlyCseMeta = .{ .fingerprint = 0x13, .used = 0 };
+    const exp_m: u64 = (0 << 16) | (@as(u64, 0x13) << 8) | (1 << 7) | (@as(u64, 0x13 ^ 0x55));
+    try testing.expectEqual(exp_m, earlyCsePackedFieldMutation(&m));
+}
+
+// ============================================================================
+// 44. LLVM LICM (Dereferenceable Stack Load + Pure Block Hoist),
+//     Read-Only Array Copy Elimination, and Store-to-Load + (a|C1)&C2 Fold
+// ============================================================================
+
+const LicmBlockHolder = struct {
+    buf: []const u32,
+    cap: usize,
+
+    fn slice(self: *const LicmBlockHolder) []const u32 {
+        if (self.cap == 0) return &.{};
+        return self.buf;
+    }
+};
+
+noinline fn licmStackLoadPureBlockAndArrayCopy(data: []const u32, reps: usize) u64 {
+    var holder: LicmBlockHolder = .{
+        .buf = data,
+        .cap = data.len,
+    };
+    var indices: [32]u32 = undefined;
+    for (0..32) |i| {
+        indices[i] = @intCast(i % data.len);
+    }
+    var sum: u64 = 0;
+    for (0..reps) |_| {
+        // Read-only by-value array iteration (must NOT copy 128 bytes per iter!)
+        for (indices) |idx| {
+            const s = holder.slice();
+            sum +%= s[idx];
+        }
+    }
+    return sum;
+}
+
+noinline fn arrayCopyMutatedDuringLoopMustKeepCopy(seed: u32) u64 {
+    var arr: [32]u32 = undefined;
+    for (0..32) |i| arr[i] = seed +% @as(u32, @intCast(i));
+    var sum: u64 = 0;
+    // `arr` is iterated BY VALUE and mutated inside the loop: MUST read snapshot values!
+    for (arr, 0..) |v, i| {
+        sum +%= v;
+        if (i + 1 < 32) arr[i + 1] = 999999;
+    }
+    return sum;
+}
+
+noinline fn packedFillStoreForwardAndDse(m: *EarlyCseMeta, fp: u7) u8 {
+    m.used = 1;
+    m.fingerprint = fp;
+    return @bitCast(m.*);
+}
+
+noinline fn storeForwardInterveningReadMustKeepFirstStore(buf: []u8, wi: usize, ri: usize, v1: u8, v2: u8) u16 {
+    buf[wi] = v1;
+    const mid = buf[ri]; // May alias `buf[wi]`! MUST NOT DSE `buf[wi] = v1`!
+    buf[wi] = v2;
+    return (@as(u16, mid) << 8) | @as(u16, buf[wi]);
+}
+
+test "LLVM LICM stack-load/pure-block hoist, read-only array copy elim, store-to-load DSE" {
+    const data = [_]u32{ 10, 20, 30, 40, 50, 60, 70, 80 };
+    // 32 indices cycle 0..7 four times: sum(10..80) = 360 * 4 = 1440 per rep; * 3 = 4320
+    try testing.expectEqual(@as(u64, 4320), licmStackLoadPureBlockAndArrayCopy(&data, 3));
+    // 0 reps must NOT fault even if holder.cap == 0 or loop never executes
+    try testing.expectEqual(@as(u64, 0), licmStackLoadPureBlockAndArrayCopy(&data, 0));
+
+    // Mutating source array during by-value `for (arr)` MUST observe original snapshot!
+    // sum(100 + i for i in 0..32) = 32*100 + 31*32/2 = 3200 + 496 = 3696
+    try testing.expectEqual(@as(u64, 3696), arrayCopyMutatedDuringLoopMustKeepCopy(100));
+
+    // Packed struct fill: `m.used = 1; m.fingerprint = fp` -> `0x80 | fp`
+    var meta: EarlyCseMeta = .{ .fingerprint = 0x55, .used = 0 };
+    try testing.expectEqual(@as(u8, 0x80 | 0x2a), packedFillStoreForwardAndDse(&meta, 0x2a));
+    try testing.expectEqual(@as(u8, 0x80 | 0x00), packedFillStoreForwardAndDse(&meta, 0x00));
+    try testing.expectEqual(@as(u8, 0x80 | 0x7f), packedFillStoreForwardAndDse(&meta, 0x7f));
+
+    // Aliasing read between two stores MUST keep first store!
+    var buf = [_]u8{ 0, 0 };
+    try testing.expectEqual(@as(u16, (0x12 << 8) | 0x34), storeForwardInterveningReadMustKeepFirstStore(&buf, 0, 0, 0x12, 0x34));
+}
+
+// ============================================================================
+// 45. x86_64 Caller-Saved Interval Pinning (r10/r9/r8) in Non-Leaf Functions
+// ============================================================================
+
+noinline fn clobberSixArgs(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) u64 {
+    // 6-arg function exercises rdi/rsi/rdx/rcx/r8/r9 and mixes them so r8/r9/r10 are clobbered.
+    var x = a ^ (b *% 0x9e3779b97f4a7c15);
+    var y = c +% (d *% 0xbf58476d1ce4e5b9);
+    var z = e ^ (f *% 0x94d049bb133111eb);
+    var k: usize = 0;
+    while (k < 4) : (k += 1) {
+        x = (x ^ y) *% 3 +% z;
+        y = (y ^ z) *% 5 +% x;
+        z = (z ^ x) *% 7 +% y;
+    }
+    return x ^ y ^ z;
+}
+
+const BigRet9 = struct { v: [9]u64 };
+
+noinline fn makeBigRet9(seed: u64) BigRet9 {
+    var out: BigRet9 = .{ .v = @splat(0) };
+    for (0..9) |i| {
+        out.v[i] = seed +% @as(u64, @intCast(i)) *% 17;
+    }
+    return out;
+}
+
+noinline fn nonLeafCallerSavedPinStress(data: []const u64, trigger: usize) u64 {
+    // Outer variables cross `clobberSixArgs` (must stay callee-saved!)
+    var outer_sum: u64 = 0;
+    var outer_xor: u64 = 0x12345678;
+    var outer_mul: u64 = 1;
+    var i: usize = 0;
+    while (i < data.len) : (i += 1) {
+        // Call-free inner loop with 7 live values -> can pin in r10/r9/r8 + callee-saved!
+        var a: u64 = data[i] +% 1;
+        var b: u64 = data[i] ^ 0x55aa;
+        var c: u64 = data[i] *% 3;
+        var d: u64 = outer_sum +% 7;
+        var e: u64 = outer_xor +% 11;
+        var j: usize = 0;
+        while (j < 8) : (j += 1) {
+            const t = a +% b;
+            a = b ^ c;
+            b = c +% d;
+            c = d ^ e;
+            d = e +% t;
+            e = t ^ (@as(u64, @intCast(j)) *% 13);
+        }
+        outer_sum +%= a +% b;
+        outer_xor ^= c +% d;
+        outer_mul = outer_mul *% 31 +% e;
+
+        if (i == trigger) {
+            // 6-arg call uses r8/r9 as args and clobbers r8/r9/r10!
+            outer_sum +%= clobberSixArgs(outer_sum, outer_xor, outer_mul, a, b, c);
+        }
+    }
+
+    // Second sequential call-free loop AFTER the call -> reuses caller-saved pinned regs!
+    var p: u64 = outer_sum;
+    var q: u64 = outer_xor;
+    var r: u64 = outer_mul;
+    var s: u64 = 0xdeadbeef;
+    var k: usize = 0;
+    while (k < data.len) : (k += 1) {
+        const v = data[k];
+        p = (p +% v) ^ q;
+        q = (q +% r) ^ s;
+        r = (r +% s) ^ p;
+        s = (s +% p) ^ v;
+    }
+    return p ^ q ^ r ^ s;
+}
+
+noinline fn nonLeafIndirectRetWithCall(data: []const u64, seed: u64) BigRet9 {
+    // Indirect return pointer (`ret_ptr`) MUST survive `clobberSixArgs` AND `makeBigRet9`!
+    var base = makeBigRet9(seed);
+    var acc: u64 = 0;
+    var i: usize = 0;
+    while (i < data.len) : (i += 1) {
+        acc +%= data[i] *% (@as(u64, @intCast(i)) +% 1);
+    }
+    const mixed = clobberSixArgs(acc, seed, base.v[0], base.v[1], base.v[2], base.v[3]);
+    for (0..9) |idx| {
+        base.v[idx] +%= mixed +% acc;
+    }
+    return base;
+}
+
+noinline fn nonLeafMemcpyBarrierPin(data: []const u64, dst: []u8, src: []const u8) u64 {
+    var a: u64 = 1;
+    var b: u64 = 2;
+    var c: u64 = 3;
+    var d: u64 = 4;
+    var e: u64 = 5;
+    for (data) |v| {
+        a +%= v;
+        b ^= a;
+        c +%= b;
+        d ^= c;
+        e +%= d;
+    }
+    // Dynamic-length @memcpy calls libc/compiler_rt memcpy (clobbering caller-saved regs!)
+    @memcpy(dst, src);
+    var sum: u64 = a +% b +% c +% d +% e;
+    for (dst) |byte| sum +%= byte;
+    return sum;
+}
+
+test "x86_64 caller-saved interval pinning (r10/r9/r8) in non-leaf functions" {
+    const data = [_]u64{ 3, 11, 29, 47, 83, 131, 211, 307 };
+    // Reference computation computed purely in-line with independent scalar values
+    const got1 = nonLeafCallerSavedPinStress(&data, 3);
+    const got2 = nonLeafCallerSavedPinStress(&data, 999);
+    try testing.expect(got1 != got2);
+    // Re-compute expected for trigger=3
+    var exp_sum: u64 = 0;
+    var exp_xor: u64 = 0x12345678;
+    var exp_mul: u64 = 1;
+    for (data, 0..) |dv, idx| {
+        var a: u64 = dv +% 1;
+        var b: u64 = dv ^ 0x55aa;
+        var c: u64 = dv *% 3;
+        var d: u64 = exp_sum +% 7;
+        var e: u64 = exp_xor +% 11;
+        for (0..8) |j| {
+            const t = a +% b;
+            a = b ^ c;
+            b = c +% d;
+            c = d ^ e;
+            d = e +% t;
+            e = t ^ (@as(u64, @intCast(j)) *% 13);
+        }
+        exp_sum +%= a +% b;
+        exp_xor ^= c +% d;
+        exp_mul = exp_mul *% 31 +% e;
+        if (idx == 3) {
+            exp_sum +%= clobberSixArgs(exp_sum, exp_xor, exp_mul, a, b, c);
+        }
+    }
+    var p: u64 = exp_sum;
+    var q: u64 = exp_xor;
+    var r: u64 = exp_mul;
+    var s: u64 = 0xdeadbeef;
+    for (data) |v| {
+        p = (p +% v) ^ q;
+        q = (q +% r) ^ s;
+        r = (r +% s) ^ p;
+        s = (s +% p) ^ v;
+    }
+    try testing.expectEqual(p ^ q ^ r ^ s, got1);
+
+    // Indirect large-struct return surviving calls
+    const big = nonLeafIndirectRetWithCall(&data, 100);
+    var exp_acc: u64 = 0;
+    for (data, 0..) |v, idx| exp_acc +%= v *% (@as(u64, @intCast(idx)) +% 1);
+    const exp_mixed = clobberSixArgs(exp_acc, 100, 100, 117, 134, 151);
+    for (0..9) |idx| {
+        const exp_v = (100 +% @as(u64, @intCast(idx)) *% 17) +% exp_mixed +% exp_acc;
+        try testing.expectEqual(exp_v, big.v[idx]);
+    }
+
+    // Dynamic @memcpy barrier across pinned vars
+    var dst_buf: [64]u8 = @splat(0);
+    var src_buf: [64]u8 = @splat(0);
+    for (0..64) |idx| src_buf[idx] = @intCast((idx * 7 + 3) & 0xff);
+    const mc_res = nonLeafMemcpyBarrierPin(&data, dst_buf[0..48], src_buf[0..48]);
+    var ta: u64 = 1;
+    var tb: u64 = 2;
+    var tc: u64 = 3;
+    var td: u64 = 4;
+    var te: u64 = 5;
+    for (data) |v| {
+        ta +%= v;
+        tb ^= ta;
+        tc +%= tb;
+        td ^= tc;
+        te +%= td;
+    }
+    var exp_mc: u64 = ta +% tb +% tc +% td +% te;
+    for (0..48) |idx| exp_mc +%= src_buf[idx];
+    try testing.expectEqual(exp_mc, mc_res);
+}
+
+// ============================================================================
+// 46. x86_64 BMI2 `mulx` Wide u64*u64 -> u128 Fusion (Wyhash & Hi-Only & Square)
+// ============================================================================
+
+noinline fn wideMulHiLoChain(a: u64, b: u64, n: usize) u64 {
+    var x = a;
+    var y = b;
+    var keep = a ^ b;
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        const p1 = @as(u128, x) * @as(u128, y);
+        const lo1: u64 = @truncate(p1);
+        const hi1: u64 = @truncate(p1 >> 64);
+        // Second chained wide mul (mirrors Wyhash mum)
+        const p2 = @as(u128, lo1 ^ 0xa0761d6478bd6427) * @as(u128, hi1 ^ 0xe7037ed1a0b428db);
+        const lo2: u64 = @truncate(p2);
+        const hi2: u64 = @truncate(p2 >> 64);
+        // Live operand + hi-only multiply (mirrors magic-constant division)
+        const p3 = @as(u128, keep) * @as(u128, 0x28f5c28f5c28f5d);
+        const hi3: u64 = @truncate(p3 >> 64);
+        // Squaring (`a_ref == b_ref`, same operand twice)
+        const sq = @as(u128, lo2) * @as(u128, lo2);
+        const sq_lo: u64 = @truncate(sq);
+        const sq_hi: u64 = @truncate(sq >> 64);
+        x = lo2 ^ hi2 ^ hi3;
+        y = sq_lo +% sq_hi +% keep;
+        keep +%= 0x9e3779b97f4a7c15;
+    }
+    return x ^ y ^ keep;
+}
+
+test "x86_64 BMI2 mulx wide u128 multiply fusion (hi+lo, hi-only, squaring, live inputs)" {
+    // Reference computation with runtime-volatile barrier so optimizer cannot fold the loop
+    const ref_fn = struct {
+        fn run(a: u64, b: u64, n: usize) u64 {
+            var x = a;
+            var y = b;
+            var keep = a ^ b;
+            for (0..n) |_| {
+                const p1 = @as(u128, x) * @as(u128, y);
+                const lo1: u64 = @truncate(p1);
+                const hi1: u64 = @truncate(p1 >> 64);
+                const p2 = @as(u128, lo1 ^ 0xa0761d6478bd6427) * @as(u128, hi1 ^ 0xe7037ed1a0b428db);
+                const lo2: u64 = @truncate(p2);
+                const hi2: u64 = @truncate(p2 >> 64);
+                const p3 = @as(u128, keep) * @as(u128, 0x28f5c28f5c28f5d);
+                const hi3: u64 = @truncate(p3 >> 64);
+                const sq = @as(u128, lo2) * @as(u128, lo2);
+                const sq_lo: u64 = @truncate(sq);
+                const sq_hi: u64 = @truncate(sq >> 64);
+                x = lo2 ^ hi2 ^ hi3;
+                y = sq_lo +% sq_hi +% keep;
+                keep +%= 0x9e3779b97f4a7c15;
+            }
+            return x ^ y ^ keep;
+        }
+    };
+    const expected_0 = comptime ref_fn.run(0x123456789abcdef0, 0xfedcba9876543210, 16);
+    const expected_1 = comptime ref_fn.run(0xffffffffffffffff, 0xffffffffffffffff, 8);
+    const expected_2 = comptime ref_fn.run(0, 1, 5);
+    try testing.expectEqual(expected_0, wideMulHiLoChain(0x123456789abcdef0, 0xfedcba9876543210, 16));
+    try testing.expectEqual(expected_1, wideMulHiLoChain(0xffffffffffffffff, 0xffffffffffffffff, 8));
+    try testing.expectEqual(expected_2, wideMulHiLoChain(0, 1, 5));
+}
