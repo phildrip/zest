@@ -1,0 +1,859 @@
+//! Target-independent flat SSA-CFG Intermediate Representation with block parameters.
+//!
+//! Design notes:
+//! - Every SSA value (both block parameters and instruction results) lives in a
+//!   single dense `InstId` namespace so analyses (GVN, liveness, regalloc) index
+//!   flat arrays in O(1) with zero pointer chasing.
+//! - Aggregates are lowered to typed `StackSlot`s; SSA values are strictly scalar
+//!   machine types (`i1`..`i128`, `f32`/`f64`, `ptr`, `v128`/`v256`).
+//! - Zero dependency on Zig's `Zcu`, `InternPool`, or any target architecture.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+
+pub const InstId = enum(u32) {
+    none = std.math.maxInt(u32),
+    _,
+
+    pub inline fn index(self: InstId) u32 {
+        assert(self != .none);
+        return @backingInt(self);
+    }
+
+    pub inline fn fromIndex(i: u32) InstId {
+        assert(i != std.math.maxInt(u32));
+        return @fromBackingInt(i);
+    }
+};
+
+pub const BlockId = enum(u32) {
+    none = std.math.maxInt(u32),
+    _,
+
+    pub inline fn index(self: BlockId) u32 {
+        assert(self != .none);
+        return @backingInt(self);
+    }
+
+    pub inline fn fromIndex(i: u32) BlockId {
+        assert(i != std.math.maxInt(u32));
+        return @fromBackingInt(i);
+    }
+};
+
+pub const SlotId = enum(u32) {
+    none = std.math.maxInt(u32),
+    _,
+
+    pub inline fn index(self: SlotId) u32 {
+        assert(self != .none);
+        return @backingInt(self);
+    }
+
+    pub inline fn fromIndex(i: u32) SlotId {
+        assert(i != std.math.maxInt(u32));
+        return @fromBackingInt(i);
+    }
+};
+
+pub const ExtraRange = struct {
+    start: u32 = 0,
+    len: u32 = 0,
+
+    pub const empty: ExtraRange = .{ .start = 0, .len = 0 };
+};
+
+pub const TargetConfig = struct {
+    ptr_bits: u8 = 64,
+    endian: std.builtin.Endian = .little,
+
+    pub fn ptrBytes(self: TargetConfig) u32 {
+        assert(self.ptr_bits == 32 or self.ptr_bits == 64);
+        return @as(u32, self.ptr_bits) / 8;
+    }
+
+    pub fn ptrIntType(self: TargetConfig) ScalarType {
+        assert(self.ptr_bits == 32 or self.ptr_bits == 64);
+        return if (self.ptr_bits == 64) .i64 else .i32;
+    }
+};
+
+pub const ScalarType = enum(u8) {
+    void,
+    i1,
+    i8,
+    i16,
+    i32,
+    i64,
+    i128,
+    f32,
+    f64,
+    ptr,
+    v128,
+    v256,
+
+    pub fn isInt(self: ScalarType) bool {
+        return switch (self) {
+            .i1, .i8, .i16, .i32, .i64, .i128 => true,
+            else => false,
+        };
+    }
+
+    pub fn isFloat(self: ScalarType) bool {
+        return self == .f32 or self == .f64;
+    }
+
+    pub fn isVector(self: ScalarType) bool {
+        return self == .v128 or self == .v256;
+    }
+
+    pub fn bitSize(self: ScalarType, target: TargetConfig) u16 {
+        return switch (self) {
+            .void => 0,
+            .i1 => 1,
+            .i8 => 8,
+            .i16 => 16,
+            .i32, .f32 => 32,
+            .i64, .f64 => 64,
+            .i128, .v128 => 128,
+            .v256 => 256,
+            .ptr => target.ptr_bits,
+        };
+    }
+
+    pub fn byteSize(self: ScalarType, target: TargetConfig) u32 {
+        return switch (self) {
+            .void => 0,
+            .i1, .i8 => 1,
+            .i16 => 2,
+            .i32, .f32 => 4,
+            .i64, .f64 => 8,
+            .i128, .v128 => 16,
+            .v256 => 32,
+            .ptr => target.ptrBytes(),
+        };
+    }
+};
+
+pub const ICmpCond = enum(u8) {
+    eq,
+    ne,
+    slt,
+    sle,
+    sgt,
+    sge,
+    ult,
+    ule,
+    ugt,
+    uge,
+
+    pub fn invert(self: ICmpCond) ICmpCond {
+        return switch (self) {
+            .eq => .ne,
+            .ne => .eq,
+            .slt => .sge,
+            .sle => .sgt,
+            .sgt => .sle,
+            .sge => .slt,
+            .ult => .uge,
+            .ule => .ugt,
+            .ugt => .ule,
+            .uge => .ult,
+        };
+    }
+
+    pub fn swap(self: ICmpCond) ICmpCond {
+        return switch (self) {
+            .eq => .eq,
+            .ne => .ne,
+            .slt => .sgt,
+            .sle => .sge,
+            .sgt => .slt,
+            .sge => .sle,
+            .ult => .ugt,
+            .ule => .uge,
+            .ugt => .ult,
+            .uge => .ule,
+        };
+    }
+};
+
+pub const FCmpCond = enum(u8) {
+    oeq,
+    one,
+    olt,
+    ole,
+    ogt,
+    oge,
+    ord,
+    ueq,
+    une,
+    ult,
+    ule,
+    ugt,
+    uge,
+    uno,
+
+    pub fn invert(self: FCmpCond) FCmpCond {
+        return switch (self) {
+            .oeq => .une,
+            .one => .ueq,
+            .olt => .uge,
+            .ole => .ugt,
+            .ogt => .ule,
+            .oge => .ult,
+            .ord => .uno,
+            .ueq => .one,
+            .une => .oeq,
+            .ult => .oge,
+            .ule => .ogt,
+            .ugt => .ole,
+            .uge => .olt,
+            .uno => .ord,
+        };
+    }
+
+    pub fn swap(self: FCmpCond) FCmpCond {
+        return switch (self) {
+            .oeq => .oeq,
+            .one => .one,
+            .olt => .ogt,
+            .ole => .oge,
+            .ogt => .olt,
+            .oge => .ole,
+            .ord => .ord,
+            .ueq => .ueq,
+            .une => .une,
+            .ult => .ugt,
+            .ule => .uge,
+            .ugt => .ult,
+            .uge => .ule,
+            .uno => .uno,
+        };
+    }
+};
+
+pub const MemFlags = packed struct(u8) {
+    is_volatile: bool = false,
+    is_atomic: bool = false,
+    /// Alignment is `1 << align_log2` bytes (0..15 -> 1..32768 bytes).
+    align_log2: u4 = 0,
+    _pad: u2 = 0,
+
+    pub fn alignment(self: MemFlags) u32 {
+        return @as(u32, 1) << self.align_log2;
+    }
+
+    pub fn fromAlign(align_bytes: u32) MemFlags {
+        assert(align_bytes > 0);
+        assert(std.math.isPowerOfTwo(align_bytes));
+        const shift: u5 = @intCast(@ctz(align_bytes));
+        assert(shift <= 15);
+        return .{ .align_log2 = @intCast(shift) };
+    }
+};
+
+pub const SymKind = enum(u8) {
+    nav,
+    uav,
+    extern_sym,
+    lazy_sym,
+};
+
+pub const Opcode = enum(u8) {
+    // Pseudo / SSA block parameter (only valid in `Block.params`)
+    block_param,
+
+    // Constants & addresses
+    iconst,
+    fconst,
+    undef,
+    stack_addr,
+    sym_addr,
+
+    // Memory
+    load,
+    store,
+    memcpy,
+    memmove,
+    memset,
+
+    // Integer arithmetic & bitwise
+    add,
+    sub,
+    mul,
+    mul_hi_u,
+    mul_hi_s,
+    div_u,
+    div_s,
+    rem_u,
+    rem_s,
+    bit_and,
+    bit_or,
+    bit_xor,
+    shl,
+    shr_u,
+    shr_s,
+    rotl,
+    rotr,
+    clz,
+    ctz,
+    popcnt,
+    bswap,
+    neg,
+    bit_not,
+
+    // Pointer arithmetic
+    ptr_add,
+
+    // Floating point
+    fadd,
+    fsub,
+    fmul,
+    fdiv,
+    fneg,
+    fabs,
+    fsqrt,
+    fmin,
+    fmax,
+
+    // Comparisons & select
+    icmp,
+    fcmp,
+    select,
+
+    // Casts
+    zext,
+    sext,
+    trunc,
+    bitcast,
+    int_to_float_s,
+    int_to_float_u,
+    float_to_int_s,
+    float_to_int_u,
+    float_cast,
+    ptr_to_int,
+    int_to_ptr,
+
+    // Calls
+    call,
+    call_indirect,
+
+    // Terminators (must be last instruction of a block)
+    jmp,
+    br_if,
+    br_table,
+    ret,
+    trap,
+    unreach,
+
+    pub fn isTerminator(self: Opcode) bool {
+        return switch (self) {
+            .jmp, .br_if, .br_table, .ret, .trap, .unreach => true,
+            else => false,
+        };
+    }
+
+    pub fn hasSideEffects(self: Opcode) bool {
+        return switch (self) {
+            .load,
+            .store,
+            .memcpy,
+            .memmove,
+            .memset,
+            .div_u,
+            .div_s,
+            .rem_u,
+            .rem_s,
+            .call,
+            .call_indirect,
+            .jmp,
+            .br_if,
+            .br_table,
+            .ret,
+            .trap,
+            .unreach,
+            => true,
+            else => false,
+        };
+    }
+
+    pub fn isPure(self: Opcode) bool {
+        return !self.hasSideEffects() and self != .block_param;
+    }
+};
+
+pub const StackSlot = struct {
+    size: u32,
+    alignment: u16,
+    is_arg_area: bool = false,
+    escaped: bool = false,
+};
+
+pub const BrIfPayload = struct {
+    then_bb: BlockId,
+    then_args: ExtraRange,
+    else_bb: BlockId,
+    else_args: ExtraRange,
+};
+
+pub const SwitchCase = struct {
+    lo: u64,
+    hi: u64,
+    target: BlockId,
+    args: ExtraRange,
+};
+
+pub const InstData = union {
+    none: void,
+    imm64: u64,
+    param_index: u32,
+    slot_off: struct { slot: SlotId, off: u32 },
+    sym: struct { kind: SymKind, id: u32 },
+    un: struct { a: InstId },
+    bin: struct { a: InstId, b: InstId },
+    icmp: struct { cond: ICmpCond, a: InstId, b: InstId },
+    fcmp: struct { cond: FCmpCond, a: InstId, b: InstId },
+    select: struct { cond: InstId, t: InstId, f: InstId },
+    load: struct { ptr: InstId, off: i32, flags: MemFlags },
+    store: struct { ptr: InstId, val: InstId, off: i32, flags: MemFlags },
+    mem_op: struct { dst: InstId, src_or_byte: InstId, len: InstId, flags: MemFlags },
+    call: struct { sym_kind: SymKind, sym_id: u32, args: ExtraRange, cc: u8 },
+    jmp: struct { target: BlockId, args: ExtraRange },
+    br_if: struct { cond: InstId, payload: u32 },
+    br_table: struct { val: InstId, payload: u32 },
+    ret: struct { vals: ExtraRange },
+};
+
+pub const Inst = struct {
+    op: Opcode,
+    ty: ScalarType,
+    block: BlockId,
+    data: InstData,
+};
+
+comptime {
+    assert(@sizeOf(Inst) <= 32);
+}
+
+pub const Block = struct {
+    params: std.ArrayListUnmanaged(InstId) = .empty,
+    insts: std.ArrayListUnmanaged(InstId) = .empty,
+
+    pub fn deinit(self: *Block, gpa: Allocator) void {
+        self.params.deinit(gpa);
+        self.insts.deinit(gpa);
+    }
+
+    pub fn terminator(self: *const Block) ?InstId {
+        if (self.insts.items.len == 0) return null;
+        return self.insts.items[self.insts.items.len - 1];
+    }
+};
+
+pub const Func = struct {
+    name: []const u8,
+    target: TargetConfig,
+    ret_types: std.ArrayListUnmanaged(ScalarType) = .empty,
+    slots: std.ArrayListUnmanaged(StackSlot) = .empty,
+    blocks: std.ArrayListUnmanaged(Block) = .empty,
+    insts: std.ArrayListUnmanaged(Inst) = .empty,
+    /// Flat u32 pool holding jump/call/ret `InstId` slices, `BrIfPayload`, and `br_table` tables.
+    extra: std.ArrayListUnmanaged(u32) = .empty,
+
+    pub fn init(name: []const u8, target: TargetConfig) Func {
+        assert(target.ptr_bits == 32 or target.ptr_bits == 64);
+        return .{
+            .name = name,
+            .target = target,
+        };
+    }
+
+    pub fn deinit(self: *Func, gpa: Allocator) void {
+        self.ret_types.deinit(gpa);
+        self.slots.deinit(gpa);
+        for (self.blocks.items) |*blk| blk.deinit(gpa);
+        self.blocks.deinit(gpa);
+        self.insts.deinit(gpa);
+        self.extra.deinit(gpa);
+    }
+
+    pub fn instPtr(self: *Func, id: InstId) *Inst {
+        return &self.insts.items[id.index()];
+    }
+
+    pub fn instConst(self: *const Func, id: InstId) *const Inst {
+        return &self.insts.items[id.index()];
+    }
+
+    pub fn blockPtr(self: *Func, id: BlockId) *Block {
+        return &self.blocks.items[id.index()];
+    }
+
+    pub fn blockConst(self: *const Func, id: BlockId) *const Block {
+        return &self.blocks.items[id.index()];
+    }
+
+    pub fn addRetType(self: *Func, gpa: Allocator, ty: ScalarType) Allocator.Error!void {
+        assert(ty != .void);
+        try self.ret_types.append(gpa, ty);
+    }
+
+    pub fn addSlot(self: *Func, gpa: Allocator, slot: StackSlot) Allocator.Error!SlotId {
+        assert(slot.alignment > 0);
+        assert(std.math.isPowerOfTwo(slot.alignment));
+        const id = SlotId.fromIndex(@intCast(self.slots.items.len));
+        try self.slots.append(gpa, slot);
+        return id;
+    }
+
+    pub fn addBlock(self: *Func, gpa: Allocator) Allocator.Error!BlockId {
+        const id = BlockId.fromIndex(@intCast(self.blocks.items.len));
+        try self.blocks.append(gpa, .{});
+        return id;
+    }
+
+    pub fn addBlockParam(self: *Func, gpa: Allocator, bb: BlockId, ty: ScalarType) Allocator.Error!InstId {
+        assert(ty != .void);
+        const param_idx: u32 = @intCast(self.blocks.items[bb.index()].params.items.len);
+        const id = InstId.fromIndex(@intCast(self.insts.items.len));
+        try self.insts.append(gpa, .{
+            .op = .block_param,
+            .ty = ty,
+            .block = bb,
+            .data = .{ .param_index = param_idx },
+        });
+        try self.blocks.items[bb.index()].params.append(gpa, id);
+        return id;
+    }
+
+    pub fn appendInst(
+        self: *Func,
+        gpa: Allocator,
+        bb: BlockId,
+        op: Opcode,
+        ty: ScalarType,
+        data: InstData,
+    ) Allocator.Error!InstId {
+        assert(op != .block_param);
+        const id = InstId.fromIndex(@intCast(self.insts.items.len));
+        try self.insts.append(gpa, .{
+            .op = op,
+            .ty = ty,
+            .block = bb,
+            .data = data,
+        });
+        try self.blocks.items[bb.index()].insts.append(gpa, id);
+        return id;
+    }
+
+    pub fn addInstList(self: *Func, gpa: Allocator, ids: []const InstId) Allocator.Error!ExtraRange {
+        if (ids.len == 0) return .empty;
+        const start: u32 = @intCast(self.extra.items.len);
+        try self.extra.ensureUnusedCapacity(gpa, ids.len);
+        for (ids) |id| {
+            self.extra.appendAssumeCapacity(@backingInt(id));
+        }
+        return .{ .start = start, .len = @intCast(ids.len) };
+    }
+
+    pub fn extraInsts(self: *const Func, range: ExtraRange) []const InstId {
+        if (range.len == 0) return &.{};
+        return @ptrCast(self.extra.items[range.start..][0..range.len]);
+    }
+
+    pub fn extraInstsMut(self: *Func, range: ExtraRange) []InstId {
+        if (range.len == 0) return &.{};
+        return @ptrCast(self.extra.items[range.start..][0..range.len]);
+    }
+
+    pub fn addBrIf(
+        self: *Func,
+        gpa: Allocator,
+        bb: BlockId,
+        cond: InstId,
+        then_bb: BlockId,
+        then_args: []const InstId,
+        else_bb: BlockId,
+        else_args: []const InstId,
+    ) Allocator.Error!InstId {
+        const then_range = try self.addInstList(gpa, then_args);
+        const else_range = try self.addInstList(gpa, else_args);
+        const payload: u32 = @intCast(self.extra.items.len);
+        try self.extra.appendSlice(gpa, &.{
+            @backingInt(then_bb),
+            then_range.start,
+            then_range.len,
+            @backingInt(else_bb),
+            else_range.start,
+            else_range.len,
+        });
+        return self.appendInst(gpa, bb, .br_if, .void, .{ .br_if = .{
+            .cond = cond,
+            .payload = payload,
+        } });
+    }
+
+    pub fn getBrIf(self: *const Func, payload: u32) BrIfPayload {
+        const s = self.extra.items[payload..][0..6];
+        return .{
+            .then_bb = @fromBackingInt(s[0]),
+            .then_args = .{ .start = s[1], .len = s[2] },
+            .else_bb = @fromBackingInt(s[3]),
+            .else_args = .{ .start = s[4], .len = s[5] },
+        };
+    }
+
+    pub const SwitchCaseInput = struct {
+        lo: u64,
+        hi: u64,
+        target: BlockId,
+        args: []const InstId = &.{},
+    };
+
+    pub const BrTableView = struct {
+        default_bb: BlockId,
+        default_args: ExtraRange,
+        case_count: u32,
+        cases_base: u32,
+
+        pub fn caseAt(self: BrTableView, func: *const Func, idx: u32) SwitchCase {
+            assert(idx < self.case_count);
+            const off = self.cases_base + idx * 7;
+            const s = func.extra.items[off..][0..7];
+            return .{
+                .lo = @as(u64, s[0]) | (@as(u64, s[1]) << 32),
+                .hi = @as(u64, s[2]) | (@as(u64, s[3]) << 32),
+                .target = @fromBackingInt(s[4]),
+                .args = .{ .start = s[5], .len = s[6] },
+            };
+        }
+    };
+
+    pub fn addBrTable(
+        self: *Func,
+        gpa: Allocator,
+        bb: BlockId,
+        val: InstId,
+        default_bb: BlockId,
+        default_args: []const InstId,
+        cases: []const SwitchCaseInput,
+    ) Allocator.Error!InstId {
+        const def_range = try self.addInstList(gpa, default_args);
+        const case_ranges = try gpa.alloc(ExtraRange, cases.len);
+        defer gpa.free(case_ranges);
+        for (cases, 0..) |c, i| {
+            case_ranges[i] = try self.addInstList(gpa, c.args);
+        }
+        const payload: u32 = @intCast(self.extra.items.len);
+        try self.extra.ensureUnusedCapacity(gpa, 4 + cases.len * 7);
+        self.extra.appendSliceAssumeCapacity(&.{
+            @backingInt(default_bb),
+            def_range.start,
+            def_range.len,
+            @intCast(cases.len),
+        });
+        for (cases, case_ranges) |c, cr| {
+            self.extra.appendSliceAssumeCapacity(&.{
+                @truncate(c.lo),
+                @truncate(c.lo >> 32),
+                @truncate(c.hi),
+                @truncate(c.hi >> 32),
+                @backingInt(c.target),
+                cr.start,
+                cr.len,
+            });
+        }
+        return self.appendInst(gpa, bb, .br_table, .void, .{ .br_table = .{
+            .val = val,
+            .payload = payload,
+        } });
+    }
+
+    pub fn getBrTable(self: *const Func, payload: u32) BrTableView {
+        const s = self.extra.items[payload..][0..4];
+        return .{
+            .default_bb = @fromBackingInt(s[0]),
+            .default_args = .{ .start = s[1], .len = s[2] },
+            .case_count = s[3],
+            .cases_base = payload + 4,
+        };
+    }
+
+    pub fn addJmp(self: *Func, gpa: Allocator, bb: BlockId, target: BlockId, args: []const InstId) Allocator.Error!InstId {
+        const range = try self.addInstList(gpa, args);
+        return self.appendInst(gpa, bb, .jmp, .void, .{ .jmp = .{ .target = target, .args = range } });
+    }
+
+    pub fn addRet(self: *Func, gpa: Allocator, bb: BlockId, vals: []const InstId) Allocator.Error!InstId {
+        const range = try self.addInstList(gpa, vals);
+        return self.appendInst(gpa, bb, .ret, .void, .{ .ret = .{ .vals = range } });
+    }
+
+    pub fn addCall(
+        self: *Func,
+        gpa: Allocator,
+        bb: BlockId,
+        ty: ScalarType,
+        sym_kind: SymKind,
+        sym_id: u32,
+        cc: u8,
+        args: []const InstId,
+    ) Allocator.Error!InstId {
+        const range = try self.addInstList(gpa, args);
+        return self.appendInst(gpa, bb, .call, ty, .{ .call = .{
+            .sym_kind = sym_kind,
+            .sym_id = sym_id,
+            .args = range,
+            .cc = cc,
+        } });
+    }
+
+    pub fn addIconst(self: *Func, gpa: Allocator, bb: BlockId, ty: ScalarType, val: u64) Allocator.Error!InstId {
+        assert(ty.isInt());
+        return self.appendInst(gpa, bb, .iconst, ty, .{ .imm64 = val });
+    }
+
+    pub fn addFconst(self: *Func, gpa: Allocator, bb: BlockId, ty: ScalarType, bits: u64) Allocator.Error!InstId {
+        assert(ty.isFloat());
+        return self.appendInst(gpa, bb, .fconst, ty, .{ .imm64 = bits });
+    }
+
+    /// Calls `cb(ctx, operand_id)` for every SSA `InstId` operand read by `inst`.
+    pub fn forEachOperand(
+        self: *const Func,
+        inst: *const Inst,
+        ctx: anytype,
+        comptime E: type,
+        comptime cb: fn (@TypeOf(ctx), InstId) E!void,
+    ) E!void {
+        switch (inst.op) {
+            .block_param, .iconst, .fconst, .undef, .stack_addr, .sym_addr, .trap, .unreach => {},
+            .neg,
+            .bit_not,
+            .clz,
+            .ctz,
+            .popcnt,
+            .bswap,
+            .fneg,
+            .fabs,
+            .fsqrt,
+            .zext,
+            .sext,
+            .trunc,
+            .bitcast,
+            .int_to_float_s,
+            .int_to_float_u,
+            .float_to_int_s,
+            .float_to_int_u,
+            .float_cast,
+            .ptr_to_int,
+            .int_to_ptr,
+            => try cb(ctx, inst.data.un.a),
+            .add,
+            .sub,
+            .mul,
+            .mul_hi_u,
+            .mul_hi_s,
+            .div_u,
+            .div_s,
+            .rem_u,
+            .rem_s,
+            .bit_and,
+            .bit_or,
+            .bit_xor,
+            .shl,
+            .shr_u,
+            .shr_s,
+            .rotl,
+            .rotr,
+            .ptr_add,
+            .fadd,
+            .fsub,
+            .fmul,
+            .fdiv,
+            .fmin,
+            .fmax,
+            => {
+                try cb(ctx, inst.data.bin.a);
+                try cb(ctx, inst.data.bin.b);
+            },
+            .icmp => {
+                try cb(ctx, inst.data.icmp.a);
+                try cb(ctx, inst.data.icmp.b);
+            },
+            .fcmp => {
+                try cb(ctx, inst.data.fcmp.a);
+                try cb(ctx, inst.data.fcmp.b);
+            },
+            .select => {
+                try cb(ctx, inst.data.select.cond);
+                try cb(ctx, inst.data.select.t);
+                try cb(ctx, inst.data.select.f);
+            },
+            .load => try cb(ctx, inst.data.load.ptr),
+            .store => {
+                try cb(ctx, inst.data.store.ptr);
+                try cb(ctx, inst.data.store.val);
+            },
+            .memcpy, .memmove, .memset => {
+                try cb(ctx, inst.data.mem_op.dst);
+                try cb(ctx, inst.data.mem_op.src_or_byte);
+                try cb(ctx, inst.data.mem_op.len);
+            },
+            .call, .call_indirect => {
+                for (self.extraInsts(inst.data.call.args)) |arg| try cb(ctx, arg);
+            },
+            .jmp => {
+                for (self.extraInsts(inst.data.jmp.args)) |arg| try cb(ctx, arg);
+            },
+            .br_if => {
+                try cb(ctx, inst.data.br_if.cond);
+                const br = self.getBrIf(inst.data.br_if.payload);
+                for (self.extraInsts(br.then_args)) |arg| try cb(ctx, arg);
+                for (self.extraInsts(br.else_args)) |arg| try cb(ctx, arg);
+            },
+            .br_table => {
+                try cb(ctx, inst.data.br_table.val);
+                const view = self.getBrTable(inst.data.br_table.payload);
+                for (self.extraInsts(view.default_args)) |arg| try cb(ctx, arg);
+                for (0..view.case_count) |ci| {
+                    const c = view.caseAt(self, @intCast(ci));
+                    for (self.extraInsts(c.args)) |arg| try cb(ctx, arg);
+                }
+            },
+            .ret => {
+                for (self.extraInsts(inst.data.ret.vals)) |v| try cb(ctx, v);
+            },
+        }
+    }
+
+    /// Calls `cb(ctx, target_bb, edge_args)` for every CFG successor edge of a block's terminator.
+    pub fn forEachSuccEdge(
+        self: *const Func,
+        term: *const Inst,
+        ctx: anytype,
+        comptime E: type,
+        comptime cb: fn (@TypeOf(ctx), BlockId, ExtraRange) E!void,
+    ) E!void {
+        switch (term.op) {
+            .jmp => try cb(ctx, term.data.jmp.target, term.data.jmp.args),
+            .br_if => {
+                const br = self.getBrIf(term.data.br_if.payload);
+                try cb(ctx, br.then_bb, br.then_args);
+                try cb(ctx, br.else_bb, br.else_args);
+            },
+            .br_table => {
+                const view = self.getBrTable(term.data.br_table.payload);
+                for (0..view.case_count) |ci| {
+                    const c = view.caseAt(self, @intCast(ci));
+                    try cb(ctx, c.target, c.args);
+                }
+                try cb(ctx, view.default_bb, view.default_args);
+            },
+            .ret, .trap, .unreach => {},
+            else => unreachable,
+        }
+    }
+};
