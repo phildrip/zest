@@ -5770,3 +5770,142 @@ test "x86_64 CodeGen spike: airBr zero-bounce, pinned alias, ptr-offset & SIB lo
     try testing.expectEqual(@as(u64, (10 + 1) * 3 + 10 + 25), airBrSameRegBothLive(true, 10, 25));
     try testing.expectEqual(@as(u64, 25 * 3 + 10 + 25), airBrSameRegBothLive(false, 10, 25));
 }
+
+// ============================================================================
+// 48. Pure-AIR Spike #2: Struct-Field Pointer Store-to-Load Forwarding
+// ============================================================================
+
+const HeapEntry = struct {
+    value: u64,
+    version: u32,
+    flags: u32,
+};
+
+noinline fn fieldStoreToLoadForward(entries: []HeapEntry, idxs: []const usize) u64 {
+    var total: u64 = 0;
+    for (idxs) |idx| {
+        const e = &entries[idx];
+        e.value +%= 1;
+        total +%= e.value;
+        e.version +%= 2;
+        total +%= @as(u64, e.version);
+    }
+    return total;
+}
+
+noinline fn fieldStoreAliasedInvalidate(entries: []HeapEntry, i: usize, j: usize) u64 {
+    entries[i].value = 10;
+    entries[j].value = 25; // May alias `entries[i]` when `i == j`! Must invalidate cache.
+    return entries[i].value +% entries[j].value;
+}
+
+test "pure-AIR spike #2: struct-field pointer store-to-load forwarding & alias safety" {
+    var entries = [_]HeapEntry{
+        .{ .value = 10, .version = 1, .flags = 0 },
+        .{ .value = 20, .version = 5, .flags = 0 },
+    };
+    const idxs = [_]usize{ 0, 1, 0 };
+    // iter 0 (idx 0): value=11, version=3 -> total += 14
+    // iter 1 (idx 1): value=21, version=7 -> total += 28
+    // iter 2 (idx 0): value=12, version=5 -> total += 17
+    try testing.expectEqual(@as(u64, 14 + 28 + 17), fieldStoreToLoadForward(&entries, &idxs));
+    try testing.expectEqual(@as(u64, 12), entries[0].value);
+    try testing.expectEqual(@as(u32, 5), entries[0].version);
+
+    // Aliasing elements (`i == j`): must NOT forward stale `10` across `entries[j].value = 25`!
+    try testing.expectEqual(@as(u64, 50), fieldStoreAliasedInvalidate(&entries, 0, 0));
+    try testing.expectEqual(@as(u64, 35), fieldStoreAliasedInvalidate(&entries, 0, 1));
+}
+
+// ============================================================================
+// 49. x86_64 Spike #3: Zero-Ext Shr Trunc, Read-Only SIB Index, Pinned-Reg
+//     Last-Load / Zero-Offset Field Alias, and SIB Load+Cmp Fusion
+// ============================================================================
+
+const Spike3Meta = packed struct(u8) {
+    fingerprint: u7 = 0,
+    used: u1 = 0,
+};
+
+noinline fn spike3ShrTruncCheck(x: u64, y: u32) u64 {
+    // Positive: 64 - 57 == 7 <= 7 -> no `and $0x7f` needed!
+    const fp7: u7 = @truncate(x >> 57);
+    // Positive: 32 - 28 == 4 <= 4 -> no `and $0x0f` needed!
+    const hi4: u4 = @truncate(y >> 28);
+    // Negative: 64 - 56 == 8 > 7 -> MUST still mask bit 7!
+    const masked7: u7 = @truncate(x >> 56);
+    // Negative: signed shift -> MUST still sign-extend / mask!
+    const sx: i64 = @bitCast(x);
+    const s7: i7 = @truncate(sx >> 57);
+    return @as(u64, fp7) +% (@as(u64, hi4) << 8) +% (@as(u64, masked7) << 16) +% @as(u64, @as(u8, @bitCast(@as(i8, s7))));
+}
+
+noinline fn spike3ProbeAndCmp(
+    metas: []const Spike3Meta,
+    keys: []const u64,
+    entries: []const HeapEntry,
+    target: u64,
+    start_idx: usize,
+) u64 {
+    const mask = keys.len - 1;
+    const fp: u7 = @truncate(target >> 57);
+    var idx = start_idx & mask;
+    var limit = keys.len;
+    while (limit > 0) : (limit -= 1) {
+        const m = metas[idx];
+        if (m.used == 1 and m.fingerprint == fp) {
+            // Exercises SIB `cmp (%base, %idx, 8), %target` + non-dying `idx`!
+            if (keys[idx] == target) {
+                return entries[idx].value +% @as(u64, entries[idx].version);
+            }
+        }
+        idx = (idx + 1) & mask;
+    }
+    return 0;
+}
+
+test "x86_64 spike #3: zero-ext shr trunc, read-only SIB idx, pinned alias, and SIB cmp" {
+    // 1. Shr+trunc positive & negative cases (including high bits set!)
+    const samples = [_]u64{
+        0x0000_0000_0000_0000,
+        0xffff_ffff_ffff_ffff,
+        0xfe00_0000_0000_0000,
+        0x8100_0000_0000_0000,
+        0x7f80_0000_0000_0000,
+        0xa5a5_5a5a_1234_5678,
+    };
+    for (samples) |x| {
+        const y: u32 = @truncate(x ^ (x >> 32));
+        const fp7: u7 = @truncate(x >> 57);
+        const hi4: u4 = @truncate(y >> 28);
+        const masked7: u7 = @truncate(x >> 56);
+        const sx: i64 = @bitCast(x);
+        const s7: i7 = @truncate(sx >> 57);
+        const expected = @as(u64, fp7) +% (@as(u64, hi4) << 8) +% (@as(u64, masked7) << 16) +% @as(u64, @as(u8, @bitCast(@as(i8, s7))));
+        try testing.expectEqual(expected, spike3ShrTruncCheck(x, y));
+    }
+
+    // 2. HashMap-style probe loop with packed metadata + SIB key cmp + struct field read
+    const keys = [_]u64{
+        0xaa00_0000_0000_0001,
+        0xaa00_0000_0000_0002,
+        0x5500_0000_0000_0003,
+        0x0000_0000_0000_0000,
+    };
+    const metas = [_]Spike3Meta{
+        .{ .fingerprint = @truncate(keys[0] >> 57), .used = 1 },
+        .{ .fingerprint = @truncate(keys[1] >> 57), .used = 1 },
+        .{ .fingerprint = @truncate(keys[2] >> 57), .used = 1 },
+        .{ .fingerprint = 0, .used = 0 },
+    };
+    const entries = [_]HeapEntry{
+        .{ .value = 100, .version = 1, .flags = 0 },
+        .{ .value = 200, .version = 2, .flags = 0 },
+        .{ .value = 300, .version = 3, .flags = 0 },
+        .{ .value = 0, .version = 0, .flags = 0 },
+    };
+    // Fingerprint collision on slot 0 -> must continue probing and find slot 1!
+    try testing.expectEqual(@as(u64, 202), spike3ProbeAndCmp(&metas, &keys, &entries, keys[1], 0));
+    try testing.expectEqual(@as(u64, 303), spike3ProbeAndCmp(&metas, &keys, &entries, keys[2], 1));
+    try testing.expectEqual(@as(u64, 0), spike3ProbeAndCmp(&metas, &keys, &entries, 0xaa00_0000_0000_9999, 0));
+}

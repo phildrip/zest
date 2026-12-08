@@ -2967,6 +2967,16 @@ fn forwardBody(
                     if (ptr_ty.zigTypeTag(zcu) == .pointer and !ptr_ty.isVolatilePtr(zcu) and
                         rhs_ty.hasRuntimeBits(zcu) and !rhs_is_undef)
                     {
+                        if (ptr_ty.ptrInfo(zcu).packed_offset.host_size == 0) {
+                            const mk = opt.getMemLoadKey(bin.lhs, rhs_ty);
+                            const mk_promotable = if (mk.base.toIndexAllowNone()) |b_idx|
+                                opt.promotable.isSet(@backingInt(b_idx))
+                            else
+                                false;
+                            if (!mk_promotable) {
+                                try mem_loads.loads.put(opt.gpa, mk, bin.rhs);
+                            }
+                        }
                         if (opt.getAddrLoadKey(bin.lhs, rhs_ty)) |ak| {
                             const ak_promotable = if (ak.base.toIndexAllowNone()) |b_idx|
                                 opt.promotable.isSet(@backingInt(b_idx))

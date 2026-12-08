@@ -3073,9 +3073,16 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
                         const o = air_datas[idx].ty_op;
                         self.recordUse(o.operand, loop_depth, weight, cur_pos);
                         switch (tag) {
-                            .ptr_cast, .bit_cast, .int_from_ptr, .ptr_from_int => {
+                            .ptr_cast, .bit_cast, .int_from_ptr, .ptr_from_int, .ptr_slice_ptr_ptr => {
                                 if (o.operand.toIndex()) |src_inst| {
                                     try self.cast_events.append(self.gpa, .{ .inst = inst, .src_inst = src_inst });
+                                }
+                            },
+                            .struct_field_ptr_index_0 => {
+                                if (codegen.fieldOffset(self.cg.typeOf(o.operand), o.ty, 0, self.zcu) == 0) {
+                                    if (o.operand.toIndex()) |src_inst| {
+                                        try self.cast_events.append(self.gpa, .{ .inst = inst, .src_inst = src_inst });
+                                    }
                                 }
                             },
                             .optional_payload => {
@@ -3616,13 +3623,44 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
                 if (lr.end > e) e = lr.end;
             }
         }
+        var alloc_s = live_start[ai];
         var alloc_e = live_end[ai];
         for (loop_ranges.items) |lr| {
-            if (def_pos[ai] < lr.start and alloc_e >= lr.start and live_start[ai] <= lr.end) {
+            if (def_pos[ai] < lr.start and alloc_e >= lr.start and alloc_s <= lr.end) {
+                if (lr.start < alloc_s) alloc_s = lr.start;
                 if (lr.end > alloc_e) alloc_e = lr.end;
             }
         }
-        if (e > alloc_e) continue;
+        if (e > alloc_e) {
+            // Allow extending past the alloc's last direct load/store (e.g. final load of a
+            // pinned pointer before dereference) whenever no other variable sharing `pinned_reg`
+            // can overwrite it during `[def_pos[li], e]`.
+            var reg_conflict = false;
+            if (pinned_reg.class() == .general_purpose) {
+                for (0..avail_len) |rk| {
+                    if (avail_regs[rk] == pinned_reg) {
+                        for (reg_intervals[rk].items) |iv| {
+                            if (iv.start == alloc_s and iv.end == alloc_e) continue;
+                            if (iv.start <= e and iv.end >= def_pos[li]) {
+                                reg_conflict = true;
+                                break;
+                            }
+                            for (loop_ranges.items) |lr| {
+                                if (def_pos[li] >= lr.start and def_pos[li] <= lr.end and e > lr.end and
+                                    iv.start <= lr.end and iv.end >= lr.start)
+                                {
+                                    reg_conflict = true;
+                                    break;
+                                }
+                            }
+                            if (reg_conflict) break;
+                        }
+                        break;
+                    }
+                }
+            }
+            if (reg_conflict) continue;
+        }
         if ((pinned_reg == .r8 or pinned_reg == .r9 or pinned_reg == .r10) and
             intervalHasCall(s, e, call_positions.items)) continue;
         var clobbered = false;
@@ -3635,14 +3673,14 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
         if (!clobbered) {
             try cg.pinned_load_alias.putNoClobber(gpa, le.load_inst, pinned_reg);
             try alias_root_alloc.putNoClobber(gpa, le.load_inst, le.alloc_inst);
-            try alias_interval.putNoClobber(gpa, le.load_inst, .{ .start = def_pos[li], .end = alloc_e });
+            try alias_interval.putNoClobber(gpa, le.load_inst, .{ .start = def_pos[li], .end = @max(alloc_e, e) });
         }
     }
 
     // Zero-cost pinned-register aliasing for `.ptr_cast`/`.bit_cast`/`.optional_payload`
-    // of a pinned GP SSA value or pinned load alias, eliminating redundant `mov %r14, %rax`
-    // copies and preventing scratch-register spills in hot loops!
-    for (0..2) |_| {
+    // / zero-offset `.struct_field_ptr_index_0` of a pinned GP SSA value or pinned load alias,
+    // eliminating redundant `mov %r10, %rdx` copies and preventing scratch-register spills!
+    for (0..3) |_| {
         for (cast_events.items) |ce| {
             const ci = @backingInt(ce.inst);
             if (live_start[ci] > live_end[ci]) continue;
@@ -3668,7 +3706,32 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
                     if (lr.end > e) e = lr.end;
                 }
             }
-            if (s < src_iv.start or e > src_iv.end) continue;
+            if (s < src_iv.start) continue;
+            if (e > src_iv.end) {
+                var reg_conflict = false;
+                for (0..avail_len) |rk| {
+                    if (avail_regs[rk] == src_reg) {
+                        for (reg_intervals[rk].items) |iv| {
+                            if (iv.start > src_iv.end and iv.start <= e) {
+                                reg_conflict = true;
+                                break;
+                            }
+                            for (loop_ranges.items) |lr| {
+                                if (def_pos[ci] >= lr.start and def_pos[ci] <= lr.end and e > lr.end and
+                                    iv.start <= lr.end and iv.end >= lr.start and
+                                    !(iv.start <= src_iv.start and iv.end >= src_iv.end))
+                                {
+                                    reg_conflict = true;
+                                    break;
+                                }
+                            }
+                            if (reg_conflict) break;
+                        }
+                        break;
+                    }
+                }
+                if (reg_conflict) continue;
+            }
             if ((src_reg == .r8 or src_reg == .r9 or src_reg == .r10) and
                 intervalHasCall(s, e, call_positions.items)) continue;
             if (alias_root_alloc.get(ce.src_inst)) |root_alloc| {
@@ -3683,7 +3746,7 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
                 try alias_root_alloc.putNoClobber(gpa, ce.inst, root_alloc);
             }
             try cg.pinned_load_alias.putNoClobber(gpa, ce.inst, src_reg);
-            try alias_interval.putNoClobber(gpa, ce.inst, src_iv);
+            try alias_interval.putNoClobber(gpa, ce.inst, .{ .start = src_iv.start, .end = @max(src_iv.end, e) });
         }
     }
 
@@ -101528,8 +101591,39 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 try res[0].finish(inst, &.{ty_op.operand}, &ops, cg);
             },
             .int_cast_safe => unreachable,
-            .trunc => |air_tag| {
+            .trunc => |air_tag| trunc_blk: {
                 const ty_op = air_datas[@backingInt(inst)].ty_op;
+                // Zero-cost truncation of unsigned right-shift whose upper bits are already 0
+                // (e.g. `@as(u7, @truncate(hash >> 57))` — eliminates redundant `and $0x7f, %cl`!).
+                if (ty_op.ty.zigTypeTag(zcu) == .int) {
+                    const dst_info = ty_op.ty.intInfo(zcu);
+                    if (dst_info.signedness == .unsigned and dst_info.bits >= 1 and dst_info.bits <= 64) {
+                        if (ty_op.operand.toIndex()) |src_idx| {
+                            const src_tag = air_tags[@backingInt(src_idx)];
+                            if (src_tag == .shr or src_tag == .shr_exact) {
+                                const src_ty = cg.typeOfIndex(src_idx);
+                                if (src_ty.zigTypeTag(zcu) == .int) {
+                                    const src_info = src_ty.intInfo(zcu);
+                                    const src_exact_w = src_info.bits == 8 or src_info.bits == 16 or src_info.bits == 32 or src_info.bits == 64;
+                                    if (src_info.signedness == .unsigned and src_exact_w and src_info.bits > dst_info.bits) {
+                                        if (air_datas[@backingInt(src_idx)].bin_op.rhs.toInterned()) |sh_ip| {
+                                            const sh_val = Value.fromInterned(sh_ip);
+                                            if (!sh_val.isUndef(zcu)) {
+                                                const sh = sh_val.toUnsignedInt(zcu);
+                                                if (sh < src_info.bits and src_info.bits - sh <= dst_info.bits) {
+                                                    var zops = try cg.tempsFromOperands(inst, .{ty_op.operand});
+                                                    while (try zops[0].toRegClass(true, .general_purpose, cg)) {}
+                                                    try zops[0].finish(inst, &.{ty_op.operand}, &zops, cg);
+                                                    break :trunc_blk;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 var ops = try cg.tempsFromOperands(inst, .{ty_op.operand});
                 var res: [1]Temp = undefined;
                 cg.select(&res, &.{ty_op.ty}, &ops, comptime &.{ .{
@@ -107366,6 +107460,21 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
             .struct_field_ptr_index_3,
             => |air_tag| {
                 const ty_op = air_datas[@backingInt(inst)].ty_op;
+                if (air_tag == .struct_field_ptr_index_0) {
+                    if (cg.pinned_load_alias.get(inst)) |alias_reg| {
+                        if (cg.liveness.isUnused(inst)) {
+                            try cg.finishAir(inst, .none, .{ ty_op.operand, .none, .none });
+                        } else {
+                            const alias_mcv: MCValue = .{ .register = alias_reg };
+                            tracking_log.debug("{f} => {f} (birth pinned alias)", .{ inst, alias_mcv });
+                            cg.inst_tracking.putAssumeCapacityNoClobber(inst, .{ .long = alias_mcv, .short = alias_mcv });
+                            if (cg.liveness.operandDies(inst, 0)) {
+                                if (ty_op.operand.toIndex()) |op_inst| try cg.processDeath(op_inst, .{});
+                            }
+                        }
+                        continue;
+                    }
+                }
                 var ops = try cg.tempsFromOperands(inst, .{ty_op.operand});
                 try ops[0].toOffset(@intCast(codegen.fieldOffset(
                     cg.typeOf(ty_op.operand),
@@ -107805,9 +107914,12 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             }
                         } else |_| {}
                     }
-                    while (true) for (&ops) |*op| {
-                        if (try op.toRegClass(true, .general_purpose, cg)) break;
-                    } else break;
+                    const rhs_mut = !(std.math.isPowerOfTwo(elem_size) and elem_size <= 8);
+                    while (true) {
+                        if (try ops[0].toRegClass(true, .general_purpose, cg)) continue;
+                        if (try ops[1].toRegClass(rhs_mut, .general_purpose, cg)) continue;
+                        break;
+                    }
                     const lhs_reg = ops[0].tracking(cg).short.register.to64();
                     const rhs_reg = ops[1].tracking(cg).short.register.to64();
                     if (!std.math.isPowerOfTwo(elem_size)) {
