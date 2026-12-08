@@ -3894,8 +3894,17 @@ fn forwardBody(
             },
             .cond_br => {
                 const cb = opt.air.unwrapCondBr(inst);
-                if (cb.condition == .bool_true or cb.condition == .bool_false) {
-                    const take_then = (cb.condition == .bool_true);
+                const folded_take_then: ?bool = if (cb.condition == .bool_true)
+                    true
+                else if (cb.condition == .bool_false)
+                    false
+                else if (opt.isPureUnreachBody(cb.then_body))
+                    false
+                else if (opt.isPureUnreachBody(cb.else_body))
+                    true
+                else
+                    null;
+                if (folded_take_then) |take_then| {
                     const taken_body = if (take_then) cb.then_body else cb.else_body;
                     const dead_body = if (take_then) cb.else_body else cb.then_body;
                     if (taken_body.len > 0 and try opt.canSafelyDropDeadBranches(taken_body, &.{dead_body})) {
@@ -4456,6 +4465,18 @@ fn tryFlattenEarlyExitBlock(
     opt.flattened_blocks.set(@backingInt(blk_inst));
     opt.any_structural_change = true;
     return true;
+}
+
+fn isPureUnreachBody(opt: *const DataflowCtx, body: []const Air.Inst.Index) bool {
+    if (body.len == 0) return false;
+    const tags = opt.air.instructions.items(.tag);
+    for (body[0 .. body.len - 1]) |inst| {
+        switch (tags[@backingInt(inst)]) {
+            .dbg_stmt, .dbg_empty_stmt, .dbg_var_val, .dbg_var_ptr, .dbg_arg_inline => {},
+            else => return false,
+        }
+    }
+    return tags[@backingInt(body[body.len - 1])] == .unreach;
 }
 
 fn canSafelyDropDeadBranches(

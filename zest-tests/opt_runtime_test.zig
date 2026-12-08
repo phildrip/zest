@@ -6106,3 +6106,25 @@ test "spike #6A: slice block scalarization (dead len, array_to_slice, ptr/elem_p
     try testing.expectEqual(@as(u64, 2 + 200), sliceBlockPtrAndLen(false, &buf, &other, 1));
     try testing.expectEqual(@as(u64, 2), sliceBlockPtrAndLen(false, &buf, &other, 5));
 }
+
+// ============================================================================
+// 53. Spike #7A: SimplifyCFG Unreachable-Branch Folding (`assert` DCE)
+// ============================================================================
+
+noinline fn sumWithAsserts(xs: []const u64, limit: usize) u64 {
+    std.debug.assert(limit <= xs.len);
+    var acc: u64 = 0;
+    var i: usize = 0;
+    while (i < limit) : (i += 1) {
+        std.debug.assert(i < xs.len);
+        acc +%= xs[i];
+    }
+    return acc;
+}
+
+test "spike #7A: unreachable-branch folding preserves results in all modes" {
+    const vals = [_]u64{ 3, 5, 7, 11, 13 };
+    try testing.expectEqual(@as(u64, 0), sumWithAsserts(&vals, 0));
+    try testing.expectEqual(@as(u64, 15), sumWithAsserts(&vals, 3));
+    try testing.expectEqual(@as(u64, 39), sumWithAsserts(&vals, 5));
+}
