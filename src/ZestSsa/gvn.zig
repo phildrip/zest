@@ -1,0 +1,871 @@
+//! Target-independent Dominator-Tree GVN, Constant Folding, Algebraic
+//! InstCombine, Strength Reduction, Rotate Recognition, and Pure DCE.
+//!
+//! Zero target-arch coupling: operates purely on `ir.Func` and `cfg.Cfg`.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+
+const ir = @import("ir.zig");
+const cfg_mod = @import("cfg.zig");
+const simplify_cfg = @import("simplify_cfg.zig");
+
+const Func = ir.Func;
+const Inst = ir.Inst;
+const InstId = ir.InstId;
+const BlockId = ir.BlockId;
+const ScalarType = ir.ScalarType;
+const Opcode = ir.Opcode;
+const ICmpCond = ir.ICmpCond;
+const Cfg = cfg_mod.Cfg;
+
+pub const Stats = struct {
+    consts_folded: u32 = 0,
+    insts_simplified: u32 = 0,
+    gvn_hits: u32 = 0,
+    dce_removed: u32 = 0,
+
+    pub fn changedAny(self: Stats) bool {
+        return self.consts_folded > 0 or
+            self.insts_simplified > 0 or
+            self.gvn_hits > 0 or
+            self.dce_removed > 0;
+    }
+};
+
+const GvnKey = struct {
+    op: Opcode,
+    ty: ScalarType,
+    extra: u16 = 0,
+    a: u64 = 0,
+    b: u64 = 0,
+    c: u32 = 0,
+};
+
+fn isCommutative(op: Opcode) bool {
+    return switch (op) {
+        .add, .mul, .mul_hi_u, .mul_hi_s, .bit_and, .bit_or, .bit_xor, .fadd, .fmul, .fmin, .fmax => true,
+        else => false,
+    };
+}
+
+fn isPureForGvn(op: Opcode) bool {
+    return switch (op) {
+        .iconst,
+        .fconst,
+        .stack_addr,
+        .sym_addr,
+        .add,
+        .sub,
+        .mul,
+        .mul_hi_u,
+        .mul_hi_s,
+        .bit_and,
+        .bit_or,
+        .bit_xor,
+        .shl,
+        .shr_u,
+        .shr_s,
+        .rotl,
+        .rotr,
+        .neg,
+        .bit_not,
+        .clz,
+        .ctz,
+        .popcnt,
+        .bswap,
+        .fadd,
+        .fsub,
+        .fmul,
+        .fdiv,
+        .fneg,
+        .fabs,
+        .fsqrt,
+        .fmin,
+        .fmax,
+        .icmp,
+        .fcmp,
+        .select,
+        .zext,
+        .sext,
+        .trunc,
+        .bitcast,
+        .int_to_float_s,
+        .int_to_float_u,
+        .float_to_int_s,
+        .float_to_int_u,
+        .float_cast,
+        .ptr_add,
+        .ptr_to_int,
+        .int_to_ptr,
+        => true,
+        else => false,
+    };
+}
+
+fn isPureForDce(op: Opcode) bool {
+    return isPureForGvn(op) or op == .undef;
+}
+
+fn typeMask(ty: ScalarType, target: ir.TargetConfig) ?u64 {
+    const bits = ty.bitSize(target);
+    if (bits == 0 or bits > 64) return null;
+    return if (bits == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(bits)) - 1;
+}
+
+fn signExtend(u: u64, bits: u16) i64 {
+    if (bits >= 64) return @bitCast(u);
+    const shift: u6 = @intCast(64 - bits);
+    const s: i64 = @bitCast(u << shift);
+    return s >> shift;
+}
+
+fn makeGvnKey(inst: *const Inst) ?GvnKey {
+    if (!isPureForGvn(inst.op)) return null;
+    return switch (inst.op) {
+        .iconst, .fconst => .{ .op = inst.op, .ty = inst.ty, .a = inst.data.imm64 },
+        .stack_addr => .{
+            .op = .stack_addr,
+            .ty = inst.ty,
+            .a = inst.data.slot_off.slot.index(),
+            .b = inst.data.slot_off.off,
+        },
+        .sym_addr => .{
+            .op = .sym_addr,
+            .ty = inst.ty,
+            .extra = @backingInt(inst.data.sym.kind),
+            .a = inst.data.sym.id,
+        },
+        .neg,
+        .bit_not,
+        .clz,
+        .ctz,
+        .popcnt,
+        .bswap,
+        .fneg,
+        .fabs,
+        .fsqrt,
+        .zext,
+        .sext,
+        .trunc,
+        .bitcast,
+        .int_to_float_s,
+        .int_to_float_u,
+        .float_to_int_s,
+        .float_to_int_u,
+        .float_cast,
+        .ptr_to_int,
+        .int_to_ptr,
+        => .{ .op = inst.op, .ty = inst.ty, .a = inst.data.un.a.index() },
+        .add,
+        .sub,
+        .mul,
+        .mul_hi_u,
+        .mul_hi_s,
+        .bit_and,
+        .bit_or,
+        .bit_xor,
+        .shl,
+        .shr_u,
+        .shr_s,
+        .rotl,
+        .rotr,
+        .fadd,
+        .fsub,
+        .fmul,
+        .fdiv,
+        .fmin,
+        .fmax,
+        .ptr_add,
+        => blk: {
+            var a = inst.data.bin.a.index();
+            var b = inst.data.bin.b.index();
+            if (isCommutative(inst.op) and a > b) std.mem.swap(u32, &a, &b);
+            break :blk .{ .op = inst.op, .ty = inst.ty, .a = a, .b = b };
+        },
+        .icmp => blk: {
+            var cond = inst.data.icmp.cond;
+            var a = inst.data.icmp.a.index();
+            var b = inst.data.icmp.b.index();
+            if ((cond == .eq or cond == .ne) and a > b) {
+                std.mem.swap(u32, &a, &b);
+            } else if (a > b) {
+                std.mem.swap(u32, &a, &b);
+                cond = cond.swap();
+            }
+            break :blk .{ .op = .icmp, .ty = inst.ty, .extra = @backingInt(cond), .a = a, .b = b };
+        },
+        .fcmp => .{
+            .op = .fcmp,
+            .ty = inst.ty,
+            .extra = @backingInt(inst.data.fcmp.cond),
+            .a = inst.data.fcmp.a.index(),
+            .b = inst.data.fcmp.b.index(),
+        },
+        .select => .{
+            .op = .select,
+            .ty = inst.ty,
+            .a = inst.data.select.cond.index(),
+            .b = inst.data.select.t.index(),
+            .c = inst.data.select.f.index(),
+        },
+        else => null,
+    };
+}
+
+/// Runs DomTree-scoped GVN, constant folding, algebraic InstCombine, strength
+/// reduction, and pure DCE on `func`. Leaves `func` verifier-clean.
+pub fn run(gpa: Allocator, func: *Func, cfg: *const Cfg) Allocator.Error!Stats {
+    var stats: Stats = .{};
+    const orig_num_insts = func.insts.items.len;
+    if (func.blocks.items.len == 0 or orig_num_insts == 0) return stats;
+
+    var replace: std.ArrayListUnmanaged(InstId) = .empty;
+    defer replace.deinit(gpa);
+    try replace.appendNTimes(gpa, .none, orig_num_insts);
+
+    var removed: std.ArrayListUnmanaged(bool) = .empty;
+    defer removed.deinit(gpa);
+    try removed.appendNTimes(gpa, false, orig_num_insts);
+
+    var gvn_map: std.AutoHashMapUnmanaged(GvnKey, InstId) = .empty;
+    defer gvn_map.deinit(gpa);
+
+    var undo_log: std.ArrayListUnmanaged(GvnKey) = .empty;
+    defer undo_log.deinit(gpa);
+
+    // Fresh constants synthesized by strength reductions (`mul -> shl`, `rem -> and`)
+    // are collected here and prepended to `bb0.insts` so they dominate the whole function.
+    var hoisted_consts: std.ArrayListUnmanaged(InstId) = .empty;
+    defer hoisted_consts.deinit(gpa);
+    var hoisted_const_map: std.AutoHashMapUnmanaged(GvnKey, InstId) = .empty;
+    defer hoisted_const_map.deinit(gpa);
+
+    var ctx: GvnCtx = .{
+        .gpa = gpa,
+        .func = func,
+        .replace = &replace,
+        .removed = &removed,
+        .gvn_map = &gvn_map,
+        .undo_log = &undo_log,
+        .hoisted_consts = &hoisted_consts,
+        .hoisted_const_map = &hoisted_const_map,
+        .stats = &stats,
+    };
+
+    // Iterative Dominator-Tree preorder walk (push/pop scopes via `undo_log`).
+    const Frame = struct {
+        bb: BlockId,
+        next_child: usize,
+        undo_mark: usize,
+    };
+    var stack: std.ArrayListUnmanaged(Frame) = .empty;
+    defer stack.deinit(gpa);
+
+    const root = BlockId.fromIndex(0);
+    const root_mark = undo_log.items.len;
+    try ctx.processBlock(root);
+    try stack.append(gpa, .{ .bb = root, .next_child = 0, .undo_mark = root_mark });
+
+    while (stack.items.len > 0) {
+        const top = &stack.items[stack.items.len - 1];
+        const children = cfg.domChildren(top.bb);
+        if (top.next_child < children.len) {
+            const child = children[top.next_child];
+            top.next_child += 1;
+            const mark = undo_log.items.len;
+            try ctx.processBlock(child);
+            try stack.append(gpa, .{ .bb = child, .next_child = 0, .undo_mark = mark });
+        } else {
+            const popped = stack.pop().?;
+            while (undo_log.items.len > popped.undo_mark) {
+                const key = undo_log.pop().?;
+                _ = gvn_map.remove(key);
+            }
+        }
+    }
+
+    // Prepend any synthesized dominating constants to `bb0.insts`.
+    if (hoisted_consts.items.len > 0) {
+        try func.blockPtr(root).insts.insertSlice(gpa, 0, hoisted_consts.items);
+    }
+
+    // Compress any replacement chains and rewrite ALL blocks (including loop backedges
+    // and unreachable blocks so `verify.verify` sees zero stale InstIds!).
+    for (replace.items, 0..) |r, idx| {
+        if (r == .none) continue;
+        var cur = r;
+        while (cur.index() < replace.items.len and replace.items[cur.index()] != .none) {
+            cur = replace.items[cur.index()];
+        }
+        replace.items[idx] = cur;
+    }
+
+    for (func.blocks.items) |*blk| {
+        for (blk.insts.items) |iid| {
+            if (iid.index() < removed.items.len and removed.items[iid.index()]) continue;
+            simplify_cfg.rewriteOperands(func, iid, replace.items);
+        }
+    }
+
+    // Remove replaced instructions from reachable blocks.
+    for (cfg.rpo) |bid| {
+        const blk = func.blockPtr(bid);
+        var write_i: usize = 0;
+        for (blk.insts.items) |iid| {
+            if (iid.index() < removed.items.len and removed.items[iid.index()]) {
+                func.instPtr(iid).block = .none;
+            } else {
+                blk.insts.items[write_i] = iid;
+                write_i += 1;
+            }
+        }
+        blk.insts.items.len = write_i;
+    }
+
+    // Invert `br_if(bit_not(c), T, F)` -> `br_if(c, F, T)` so `bit_not` can be DCE'd!
+    for (cfg.rpo) |bid| {
+        const blk = func.blockConst(bid);
+        if (blk.insts.items.len == 0) continue;
+        const term_id = blk.insts.items[blk.insts.items.len - 1];
+        const term = func.instConst(term_id);
+        if (term.op == .br_if) {
+            const cond_inst = func.instConst(term.data.br_if.cond);
+            if (cond_inst.op == .bit_not and cond_inst.ty == .i1) {
+                const payload = term.data.br_if.payload;
+                // Swap (then_bb, then_start, then_len) <-> (else_bb, else_start, else_len)
+                for (0..3) |k| {
+                    std.mem.swap(u32, &func.extra.items[payload + k], &func.extra.items[payload + 3 + k]);
+                }
+                func.instPtr(term_id).data.br_if.cond = cond_inst.data.un.a;
+                stats.insts_simplified += 1;
+            }
+        }
+    }
+
+    // Pure DCE across reachable blocks (counting uses across ALL blocks so unreachable
+    // blocks stay verifier-valid!).
+    try runPureDce(gpa, func, cfg, &stats);
+
+    return stats;
+}
+
+const GvnCtx = struct {
+    gpa: Allocator,
+    func: *Func,
+    replace: *std.ArrayListUnmanaged(InstId),
+    removed: *std.ArrayListUnmanaged(bool),
+    gvn_map: *std.AutoHashMapUnmanaged(GvnKey, InstId),
+    undo_log: *std.ArrayListUnmanaged(GvnKey),
+    hoisted_consts: *std.ArrayListUnmanaged(InstId),
+    hoisted_const_map: *std.AutoHashMapUnmanaged(GvnKey, InstId),
+    stats: *Stats,
+
+    fn getOrCreateHoistedIconst(self: *GvnCtx, ty: ScalarType, imm64: u64) Allocator.Error!InstId {
+        const key: GvnKey = .{ .op = .iconst, .ty = ty, .a = imm64 };
+        if (self.gvn_map.get(key)) |existing| return existing;
+        if (self.hoisted_const_map.get(key)) |existing| return existing;
+        const id = InstId.fromIndex(@intCast(self.func.insts.items.len));
+        try self.func.insts.append(self.gpa, .{
+            .op = .iconst,
+            .ty = ty,
+            .block = BlockId.fromIndex(0),
+            .data = .{ .imm64 = imm64 },
+        });
+        try self.replace.append(self.gpa, .none);
+        try self.removed.append(self.gpa, false);
+        try self.hoisted_consts.append(self.gpa, id);
+        try self.hoisted_const_map.put(self.gpa, key, id);
+        return id;
+    }
+
+    fn processBlock(self: *GvnCtx, bb: BlockId) Allocator.Error!void {
+        const insts = self.func.blockConst(bb).insts.items;
+        for (insts) |iid| {
+            // 1. Rewrite operands using already-found dominating replacements.
+            simplify_cfg.rewriteOperands(self.func, iid, self.replace.items);
+
+            // 2. Constant fold & algebraic InstCombine.
+            if (try self.trySimplify(iid)) |rep_id| {
+                self.replace.items[iid.index()] = rep_id;
+                self.removed.items[iid.index()] = true;
+                self.stats.insts_simplified += 1;
+                continue;
+            }
+
+            // 3. DomTree GVN lookup/insert for pure instructions.
+            const inst = self.func.instConst(iid);
+            if (makeGvnKey(inst)) |key| {
+                if (self.gvn_map.get(key)) |existing| {
+                    self.replace.items[iid.index()] = existing;
+                    self.removed.items[iid.index()] = true;
+                    self.stats.gvn_hits += 1;
+                } else {
+                    try self.gvn_map.put(self.gpa, key, iid);
+                    try self.undo_log.append(self.gpa, key);
+                }
+            }
+        }
+    }
+
+    fn foldToIconst(self: *GvnCtx, iid: InstId, val: u64) void {
+        const inst = self.func.instPtr(iid);
+        const mask = typeMask(inst.ty, self.func.target) orelse return;
+        inst.op = .iconst;
+        inst.data = .{ .imm64 = val & mask };
+        self.stats.consts_folded += 1;
+    }
+
+    /// Returns `InstId` if `iid` simplifies directly to an existing SSA value,
+    /// or `null` if `iid` remains (possibly rewritten in-place to a simpler op or `iconst`).
+    fn trySimplify(self: *GvnCtx, iid: InstId) Allocator.Error!?InstId {
+        const target = self.func.target;
+        const inst = self.func.instPtr(iid);
+
+        switch (inst.op) {
+            .add, .mul, .bit_and, .bit_or, .bit_xor => {
+                // Canonicalize: put `iconst` on RHS for commutative ops.
+                const a_id = inst.data.bin.a;
+                const b_id = inst.data.bin.b;
+                const a_inst = self.func.instConst(a_id);
+                const b_inst = self.func.instConst(b_id);
+                if (a_inst.op == .iconst and b_inst.op != .iconst) {
+                    inst.data.bin.a = b_id;
+                    inst.data.bin.b = a_id;
+                }
+            },
+            else => {},
+        }
+
+        switch (inst.op) {
+            .add => {
+                const mask = typeMask(inst.ty, target) orelse return null;
+                const a_id = inst.data.bin.a;
+                const b_id = inst.data.bin.b;
+                const a_i = self.func.instConst(a_id);
+                const b_i = self.func.instConst(b_id);
+                if (a_i.op == .iconst and b_i.op == .iconst) {
+                    self.foldToIconst(iid, (a_i.data.imm64 +% b_i.data.imm64) & mask);
+                    return null;
+                }
+                if (b_i.op == .iconst and b_i.data.imm64 == 0) return a_id;
+                // Rotate recognition: `add(shl(x, k), shr_u(x, W-k))` -> `rotl(x, k)`
+                if (try self.tryFoldRotate(iid, a_id, b_id)) return null;
+            },
+            .sub => {
+                const mask = typeMask(inst.ty, target) orelse return null;
+                const a_id = inst.data.bin.a;
+                const b_id = inst.data.bin.b;
+                if (a_id == b_id) {
+                    self.foldToIconst(iid, 0);
+                    return null;
+                }
+                const a_i = self.func.instConst(a_id);
+                const b_i = self.func.instConst(b_id);
+                if (a_i.op == .iconst and b_i.op == .iconst) {
+                    self.foldToIconst(iid, (a_i.data.imm64 -% b_i.data.imm64) & mask);
+                    return null;
+                }
+                if (b_i.op == .iconst and b_i.data.imm64 == 0) return a_id;
+            },
+            .mul => {
+                const mask = typeMask(inst.ty, target) orelse return null;
+                const bits = inst.ty.bitSize(target);
+                const a_id = inst.data.bin.a;
+                const b_id = inst.data.bin.b;
+                const a_i = self.func.instConst(a_id);
+                const b_i = self.func.instConst(b_id);
+                if (a_i.op == .iconst and b_i.op == .iconst) {
+                    self.foldToIconst(iid, (a_i.data.imm64 *% b_i.data.imm64) & mask);
+                    return null;
+                }
+                if (b_i.op == .iconst) {
+                    const c = b_i.data.imm64 & mask;
+                    if (c == 0) {
+                        self.foldToIconst(iid, 0);
+                        return null;
+                    }
+                    if (c == 1) return a_id;
+                    if (std.math.isPowerOfTwo(c)) {
+                        const shift_amt: u64 = @ctz(c);
+                        if (shift_amt < bits) {
+                            const ty = inst.ty;
+                            const shift_c = try self.getOrCreateHoistedIconst(ty, shift_amt);
+                            const m = self.func.instPtr(iid);
+                            m.op = .shl;
+                            m.data = .{ .bin = .{ .a = a_id, .b = shift_c } };
+                            self.stats.insts_simplified += 1;
+                            return null;
+                        }
+                    }
+                }
+            },
+            .div_u => {
+                const mask = typeMask(inst.ty, target) orelse return null;
+                const bits = inst.ty.bitSize(target);
+                const a_id = inst.data.bin.a;
+                const b_id = inst.data.bin.b;
+                const a_i = self.func.instConst(a_id);
+                const b_i = self.func.instConst(b_id);
+                if (b_i.op == .iconst) {
+                    const c = b_i.data.imm64 & mask;
+                    if (c == 0) return null;
+                    if (a_i.op == .iconst) {
+                        self.foldToIconst(iid, (a_i.data.imm64 & mask) / c);
+                        return null;
+                    }
+                    if (c == 1) return a_id;
+                    if (std.math.isPowerOfTwo(c)) {
+                        const shift_amt: u64 = @ctz(c);
+                        if (shift_amt < bits) {
+                            const ty = inst.ty;
+                            const shift_c = try self.getOrCreateHoistedIconst(ty, shift_amt);
+                            const m = self.func.instPtr(iid);
+                            m.op = .shr_u;
+                            m.data = .{ .bin = .{ .a = a_id, .b = shift_c } };
+                            self.stats.insts_simplified += 1;
+                            return null;
+                        }
+                    }
+                }
+            },
+            .div_s => {
+                const bits = inst.ty.bitSize(target);
+                if (bits == 0 or bits > 64) return null;
+                const a_id = inst.data.bin.a;
+                const b_id = inst.data.bin.b;
+                const a_i = self.func.instConst(a_id);
+                const b_i = self.func.instConst(b_id);
+                if (b_i.op == .iconst) {
+                    const sb = signExtend(b_i.data.imm64, bits);
+                    if (sb == 0) return null;
+                    if (sb == 1) return a_id;
+                    if (a_i.op == .iconst) {
+                        const sa = signExtend(a_i.data.imm64, bits);
+                        const min_signed: i64 = if (bits == 64) std.math.minInt(i64) else -(@as(i64, 1) << @intCast(bits - 1));
+                        if (sa == min_signed and sb == -1) return null;
+                        self.foldToIconst(iid, @bitCast(@divTrunc(sa, sb)));
+                        return null;
+                    }
+                }
+            },
+            .rem_u => {
+                const mask = typeMask(inst.ty, target) orelse return null;
+                const a_id = inst.data.bin.a;
+                const b_id = inst.data.bin.b;
+                const a_i = self.func.instConst(a_id);
+                const b_i = self.func.instConst(b_id);
+                if (b_i.op == .iconst) {
+                    const c = b_i.data.imm64 & mask;
+                    if (c == 0) return null;
+                    if (a_i.op == .iconst) {
+                        self.foldToIconst(iid, (a_i.data.imm64 & mask) % c);
+                        return null;
+                    }
+                    if (c == 1) {
+                        self.foldToIconst(iid, 0);
+                        return null;
+                    }
+                    if (std.math.isPowerOfTwo(c)) {
+                        const ty = inst.ty;
+                        const mask_c = try self.getOrCreateHoistedIconst(ty, c - 1);
+                        const m = self.func.instPtr(iid);
+                        m.op = .bit_and;
+                        m.data = .{ .bin = .{ .a = a_id, .b = mask_c } };
+                        self.stats.insts_simplified += 1;
+                        return null;
+                    }
+                }
+            },
+            .bit_and => {
+                const mask = typeMask(inst.ty, target) orelse return null;
+                const a_id = inst.data.bin.a;
+                const b_id = inst.data.bin.b;
+                if (a_id == b_id) return a_id;
+                const a_i = self.func.instConst(a_id);
+                const b_i = self.func.instConst(b_id);
+                if (a_i.op == .iconst and b_i.op == .iconst) {
+                    self.foldToIconst(iid, a_i.data.imm64 & b_i.data.imm64);
+                    return null;
+                }
+                if (b_i.op == .iconst) {
+                    const c = b_i.data.imm64 & mask;
+                    if (c == 0) {
+                        self.foldToIconst(iid, 0);
+                        return null;
+                    }
+                    if (c == mask) return a_id;
+                }
+            },
+            .bit_or => {
+                const mask = typeMask(inst.ty, target) orelse return null;
+                const a_id = inst.data.bin.a;
+                const b_id = inst.data.bin.b;
+                if (a_id == b_id) return a_id;
+                const a_i = self.func.instConst(a_id);
+                const b_i = self.func.instConst(b_id);
+                if (a_i.op == .iconst and b_i.op == .iconst) {
+                    self.foldToIconst(iid, (a_i.data.imm64 | b_i.data.imm64) & mask);
+                    return null;
+                }
+                if (b_i.op == .iconst) {
+                    const c = b_i.data.imm64 & mask;
+                    if (c == 0) return a_id;
+                    if (c == mask) {
+                        self.foldToIconst(iid, mask);
+                        return null;
+                    }
+                }
+                if (try self.tryFoldRotate(iid, a_id, b_id)) return null;
+            },
+            .bit_xor => {
+                const mask = typeMask(inst.ty, target) orelse return null;
+                const a_id = inst.data.bin.a;
+                const b_id = inst.data.bin.b;
+                if (a_id == b_id) {
+                    self.foldToIconst(iid, 0);
+                    return null;
+                }
+                const a_i = self.func.instConst(a_id);
+                const b_i = self.func.instConst(b_id);
+                if (a_i.op == .iconst and b_i.op == .iconst) {
+                    self.foldToIconst(iid, (a_i.data.imm64 ^ b_i.data.imm64) & mask);
+                    return null;
+                }
+                if (b_i.op == .iconst and (b_i.data.imm64 & mask) == 0) return a_id;
+                if (try self.tryFoldRotate(iid, a_id, b_id)) return null;
+            },
+            .shl, .shr_u, .shr_s => {
+                const bits = inst.ty.bitSize(target);
+                const mask = typeMask(inst.ty, target) orelse return null;
+                const a_id = inst.data.bin.a;
+                const b_id = inst.data.bin.b;
+                const a_i = self.func.instConst(a_id);
+                const b_i = self.func.instConst(b_id);
+                if (b_i.op == .iconst) {
+                    const sh = b_i.data.imm64;
+                    if (sh == 0) return a_id;
+                    if (a_i.op == .iconst and sh < bits) {
+                        const sh6: u6 = @intCast(sh);
+                        const res: u64 = switch (inst.op) {
+                            .shl => ((a_i.data.imm64 & mask) << sh6) & mask,
+                            .shr_u => (a_i.data.imm64 & mask) >> sh6,
+                            .shr_s => @as(u64, @bitCast(signExtend(a_i.data.imm64, bits) >> sh6)) & mask,
+                            else => unreachable,
+                        };
+                        self.foldToIconst(iid, res);
+                        return null;
+                    }
+                }
+            },
+            .neg => {
+                const mask = typeMask(inst.ty, target) orelse return null;
+                const a_id = inst.data.un.a;
+                const a_i = self.func.instConst(a_id);
+                if (a_i.op == .iconst) {
+                    self.foldToIconst(iid, (0 -% a_i.data.imm64) & mask);
+                    return null;
+                }
+                if (a_i.op == .neg) return a_i.data.un.a;
+            },
+            .bit_not => {
+                const mask = typeMask(inst.ty, target) orelse return null;
+                const a_id = inst.data.un.a;
+                const a_i = self.func.instConst(a_id);
+                if (a_i.op == .iconst) {
+                    self.foldToIconst(iid, (~a_i.data.imm64) & mask);
+                    return null;
+                }
+                if (a_i.op == .bit_not) return a_i.data.un.a;
+                if (inst.ty == .i1 and a_i.op == .icmp) {
+                    inst.op = .icmp;
+                    inst.data = .{ .icmp = .{
+                        .cond = a_i.data.icmp.cond.invert(),
+                        .a = a_i.data.icmp.a,
+                        .b = a_i.data.icmp.b,
+                    } };
+                    self.stats.insts_simplified += 1;
+                    return null;
+                }
+            },
+            .zext, .sext, .trunc => {
+                const a_id = inst.data.un.a;
+                const a_i = self.func.instConst(a_id);
+                const src_bits = a_i.ty.bitSize(target);
+                const dst_mask = typeMask(inst.ty, target) orelse return null;
+                if (a_i.op == .iconst and src_bits > 0 and src_bits <= 64) {
+                    const res: u64 = switch (inst.op) {
+                        .zext => a_i.data.imm64 & dst_mask,
+                        .sext => @as(u64, @bitCast(signExtend(a_i.data.imm64, src_bits))) & dst_mask,
+                        .trunc => a_i.data.imm64 & dst_mask,
+                        else => unreachable,
+                    };
+                    self.foldToIconst(iid, res);
+                    return null;
+                }
+                if (inst.op == .trunc and (a_i.op == .zext or a_i.op == .sext)) {
+                    const orig = a_i.data.un.a;
+                    if (self.func.instConst(orig).ty == inst.ty) return orig;
+                }
+            },
+            .ptr_add => {
+                const a_id = inst.data.bin.a;
+                const b_id = inst.data.bin.b;
+                const b_i = self.func.instConst(b_id);
+                if (b_i.op == .iconst and b_i.data.imm64 == 0) return a_id;
+                // Reassociate `ptr_add(ptr_add(base, c1), c2)` -> `ptr_add(base, c1 +% c2)`!
+                const a_i = self.func.instConst(a_id);
+                if (a_i.op == .ptr_add and b_i.op == .iconst) {
+                    const a_off = self.func.instConst(a_i.data.bin.b);
+                    if (a_off.op == .iconst) {
+                        const base = a_i.data.bin.a;
+                        const pit = target.ptrIntType();
+                        const pmask = typeMask(pit, target).?;
+                        const sum_off = (a_off.data.imm64 +% b_i.data.imm64) & pmask;
+                        if (sum_off == 0) return base;
+                        const off_c = try self.getOrCreateHoistedIconst(pit, sum_off);
+                        const m = self.func.instPtr(iid);
+                        m.data = .{ .bin = .{ .a = base, .b = off_c } };
+                        self.stats.insts_simplified += 1;
+                        return null;
+                    }
+                }
+            },
+            .icmp => {
+                const cond = inst.data.icmp.cond;
+                const a_id = inst.data.icmp.a;
+                const b_id = inst.data.icmp.b;
+                const a_i = self.func.instConst(a_id);
+                const b_i = self.func.instConst(b_id);
+                if (a_id == b_id) {
+                    const res: u64 = switch (cond) {
+                        .eq, .sle, .sge, .ule, .uge => 1,
+                        .ne, .slt, .sgt, .ult, .ugt => 0,
+                    };
+                    self.foldToIconst(iid, res);
+                    return null;
+                }
+                if (a_i.op == .iconst and b_i.op == .iconst) {
+                    if (simplify_cfg.evalICmpConst(cond, a_i.data.imm64, b_i.data.imm64, a_i.ty, target)) |res| {
+                        self.foldToIconst(iid, if (res) 1 else 0);
+                        return null;
+                    }
+                }
+                // Canonicalize `icmp(cond, iconst, x)` -> `icmp(cond.swap(), x, iconst)`.
+                if (a_i.op == .iconst and b_i.op != .iconst) {
+                    inst.data.icmp = .{ .cond = cond.swap(), .a = b_id, .b = a_id };
+                }
+                const cur_a = inst.data.icmp.a;
+                const cur_b = inst.data.icmp.b;
+                const cur_cond = inst.data.icmp.cond;
+                const ca_i = self.func.instConst(cur_a);
+                const cb_i = self.func.instConst(cur_b);
+                if (ca_i.ty == .i1 and cb_i.op == .iconst) {
+                    if ((cur_cond == .eq and cb_i.data.imm64 == 1) or (cur_cond == .ne and cb_i.data.imm64 == 0)) {
+                        return cur_a;
+                    }
+                    if ((cur_cond == .eq and cb_i.data.imm64 == 0) or (cur_cond == .ne and cb_i.data.imm64 == 1)) {
+                        inst.op = .bit_not;
+                        inst.data = .{ .un = .{ .a = cur_a } };
+                        self.stats.insts_simplified += 1;
+                        return null;
+                    }
+                }
+            },
+            .select => {
+                const c_id = inst.data.select.cond;
+                const t_id = inst.data.select.t;
+                const f_id = inst.data.select.f;
+                if (t_id == f_id) return t_id;
+                const c_i = self.func.instConst(c_id);
+                if (c_i.op == .iconst) {
+                    return if (c_i.data.imm64 != 0) t_id else f_id;
+                }
+                if (c_i.op == .bit_not and c_i.ty == .i1) {
+                    inst.data.select.cond = c_i.data.un.a;
+                    inst.data.select.t = f_id;
+                    inst.data.select.f = t_id;
+                    self.stats.insts_simplified += 1;
+                }
+            },
+            else => {},
+        }
+        return null;
+    }
+
+    /// Recognizes `(x << k) | (x >> (W - k))` (or `+` / `^`, in either order) for
+    /// 8/16/32/64-bit integers and folds to `.rotl(x, k)`.
+    fn tryFoldRotate(self: *GvnCtx, iid: InstId, a_id: InstId, b_id: InstId) Allocator.Error!bool {
+        const inst = self.func.instConst(iid);
+        const bits = inst.ty.bitSize(self.func.target);
+        if (bits != 8 and bits != 16 and bits != 32 and bits != 64) return false;
+        const a_i = self.func.instConst(a_id);
+        const b_i = self.func.instConst(b_id);
+
+        const shl_inst, const shr_inst = if (a_i.op == .shl and b_i.op == .shr_u)
+            .{ a_i, b_i }
+        else if (a_i.op == .shr_u and b_i.op == .shl)
+            .{ b_i, a_i }
+        else
+            return false;
+
+        if (shl_inst.data.bin.a != shr_inst.data.bin.a) return false;
+        const k_left = self.func.instConst(shl_inst.data.bin.b);
+        const k_right = self.func.instConst(shr_inst.data.bin.b);
+        if (k_left.op != .iconst or k_right.op != .iconst) return false;
+        if (k_left.data.imm64 == 0 or k_left.data.imm64 >= bits) return false;
+        if (k_right.data.imm64 == 0 or k_right.data.imm64 >= bits) return false;
+        if (k_left.data.imm64 + k_right.data.imm64 != bits) return false;
+
+        const x = shl_inst.data.bin.a;
+        const rot_amt = shl_inst.data.bin.b;
+        const m = self.func.instPtr(iid);
+        m.op = .rotl;
+        m.data = .{ .bin = .{ .a = x, .b = rot_amt } };
+        self.stats.insts_simplified += 1;
+        return true;
+    }
+};
+
+fn runPureDce(gpa: Allocator, func: *Func, cfg: *const Cfg, stats: *Stats) Allocator.Error!void {
+    const use_counts = try gpa.alloc(u32, func.insts.items.len);
+    defer gpa.free(use_counts);
+
+    var round: usize = 0;
+    while (round < 8) : (round += 1) {
+        @memset(use_counts, 0);
+        for (func.blocks.items) |*blk| {
+            for (blk.insts.items) |iid| {
+                const inst = func.instConst(iid);
+                const Counter = struct {
+                    c: []u32,
+                    fn visit(s: *@This(), ref: InstId) error{}!void {
+                        s.c[ref.index()] +|= 1;
+                    }
+                };
+                var c: Counter = .{ .c = use_counts };
+                func.forEachOperand(inst, &c, error{}, Counter.visit) catch unreachable;
+            }
+        }
+
+        var removed_any = false;
+        for (cfg.rpo) |bid| {
+            const blk = func.blockPtr(bid);
+            var write_i: usize = 0;
+            for (blk.insts.items) |iid| {
+                const inst = func.instConst(iid);
+                if (use_counts[iid.index()] == 0 and isPureForDce(inst.op)) {
+                    func.instPtr(iid).block = .none;
+                    stats.dce_removed += 1;
+                    removed_any = true;
+                } else {
+                    blk.insts.items[write_i] = iid;
+                    write_i += 1;
+                }
+            }
+            blk.insts.items.len = write_i;
+        }
+        if (!removed_any) break;
+    }
+}

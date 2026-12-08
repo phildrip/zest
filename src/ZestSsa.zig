@@ -17,6 +17,8 @@ pub const verify = @import("ZestSsa/verify.zig");
 pub const print = @import("ZestSsa/print.zig");
 pub const lower_air = @import("ZestSsa/lower_air.zig");
 pub const mem2reg = @import("ZestSsa/mem2reg.zig");
+pub const simplify_cfg = @import("ZestSsa/simplify_cfg.zig");
+pub const gvn = @import("ZestSsa/gvn.zig");
 pub const mach = @import("ZestSsa/mach.zig");
 pub const regalloc = @import("ZestSsa/regalloc.zig");
 pub const x86_64 = struct {
@@ -99,12 +101,23 @@ pub fn tryGenerateX86_64(
     defer ssa_cfg.deinit(gpa);
 
     const m2r_stats = try mem2reg.run(gpa, &ssa_func, &ssa_cfg);
-    if (m2r_stats.slots_promoted > 0) {
+    const scfg1 = try simplify_cfg.run(gpa, &ssa_func);
+    if (scfg1.changedAny()) {
+        ssa_cfg.deinit(gpa);
+        ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
+    }
+    const gvn_stats = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+    const scfg2 = try simplify_cfg.run(gpa, &ssa_func);
+    if (scfg2.changedAny()) {
+        ssa_cfg.deinit(gpa);
+        ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
+    }
+    if (m2r_stats.slots_promoted > 0 or scfg1.changedAny() or gvn_stats.changedAny() or scfg2.changedAny()) {
         verify.verify(gpa, &ssa_func) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 logVerifyFailure(zcu, fqn, &ssa_func, err);
-                @panic("ZestSSA verify failed after mem2reg");
+                @panic("ZestSSA verify failed after middle-end passes");
             },
         };
     }

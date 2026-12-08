@@ -8,6 +8,8 @@ const cfg_mod = @import("cfg.zig");
 const verify_mod = @import("verify.zig");
 const print_mod = @import("print.zig");
 const mem2reg = @import("mem2reg.zig");
+const simplify_cfg = @import("simplify_cfg.zig");
+const gvn = @import("gvn.zig");
 const mach = @import("mach.zig");
 const regalloc = @import("regalloc.zig");
 
@@ -1832,5 +1834,221 @@ test "M5: mem2reg escape & alias safety (volatile, atomic, addr-stored, partial 
         try testing.expectEqual(@as(u32, 1), st.slots_promoted);
         try testing.expectEqual(@as(u32, 0), st.block_params_added);
         try testing.expectEqual(@as(u32, 0), f.slots.items[0].size);
+    }
+}
+
+// ============================================================================
+// M6: Target-Independent SimplifyCFG + Jump Threading + DomTree GVN/InstCombine
+// ============================================================================
+
+test "M6: simplify_cfg (unreach fold vs trap preserve, bounce forwarding, block merge, jump threading)" {
+    const gpa = testing.allocator;
+
+    // 1. Pure `.unreach` arm MUST fold to unconditional jmp, while `.trap` MUST be preserved!
+    {
+        var f = Func.init("m6_unreach_vs_trap", .{});
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const bb_unreach = try f.addBlock(gpa);
+        const bb_mid = try f.addBlock(gpa);
+        const bb_trap = try f.addBlock(gpa);
+        const bb_ok = try f.addBlock(gpa);
+
+        const c1 = try f.addBlockParam(gpa, bb0, .i1);
+        const c2 = try f.addBlockParam(gpa, bb0, .i1);
+        const x = try f.addBlockParam(gpa, bb0, .i64);
+        _ = try f.addBrIf(gpa, bb0, c1, bb_unreach, &.{}, bb_mid, &.{});
+        _ = try f.appendInst(gpa, bb_unreach, .unreach, .void, .{ .none = {} });
+        _ = try f.addBrIf(gpa, bb_mid, c2, bb_trap, &.{}, bb_ok, &.{});
+        _ = try f.appendInst(gpa, bb_trap, .trap, .void, .{ .none = {} });
+        _ = try f.addRet(gpa, bb_ok, &.{x});
+
+        const st = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(u32, 1), st.unreach_folded);
+        // bb0 merged with bb_mid, bb_unreach compacted away; bb_trap & bb_ok remain!
+        try testing.expectEqual(@as(usize, 3), f.blocks.items.len);
+        // Ensure `.trap` survived!
+        var saw_trap = false;
+        for (f.blocks.items) |*blk| {
+            for (blk.insts.items) |iid| {
+                if (f.instConst(iid).op == .trap) saw_trap = true;
+            }
+        }
+        try testing.expect(saw_trap);
+    }
+
+    // 2. Jump threading (`found_existing: i1` block param specialized along constant edges!)
+    {
+        var f = Func.init("m6_jump_threading", .{});
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const bb_a = try f.addBlock(gpa);
+        const bb_b = try f.addBlock(gpa);
+        const bb_dispatch = try f.addBlock(gpa);
+        const bb_found = try f.addBlock(gpa);
+        const bb_missing = try f.addBlock(gpa);
+
+        const cond = try f.addBlockParam(gpa, bb0, .i1);
+        const v_in = try f.addBlockParam(gpa, bb0, .i64);
+        _ = try f.addBrIf(gpa, bb0, cond, bb_a, &.{}, bb_b, &.{});
+
+        const t1 = try f.addIconst(gpa, bb_a, .i1, 1);
+        const k10 = try f.addIconst(gpa, bb_a, .i64, 10);
+        const va = try f.appendInst(gpa, bb_a, .add, .i64, .{ .bin = .{ .a = v_in, .b = k10 } });
+        _ = try f.addJmp(gpa, bb_a, bb_dispatch, &.{ t1, va });
+
+        const f0 = try f.addIconst(gpa, bb_b, .i1, 0);
+        const k20 = try f.addIconst(gpa, bb_b, .i64, 20);
+        const vb = try f.appendInst(gpa, bb_b, .add, .i64, .{ .bin = .{ .a = v_in, .b = k20 } });
+        _ = try f.addJmp(gpa, bb_b, bb_dispatch, &.{ f0, vb });
+
+        const p_found = try f.addBlockParam(gpa, bb_dispatch, .i1);
+        const p_val = try f.addBlockParam(gpa, bb_dispatch, .i64);
+        _ = try f.addBrIf(gpa, bb_dispatch, p_found, bb_found, &.{p_val}, bb_missing, &.{p_val});
+
+        const fp = try f.addBlockParam(gpa, bb_found, .i64);
+        const k1 = try f.addIconst(gpa, bb_found, .i64, 1);
+        const rf = try f.appendInst(gpa, bb_found, .add, .i64, .{ .bin = .{ .a = fp, .b = k1 } });
+        _ = try f.addRet(gpa, bb_found, &.{rf});
+
+        const mp = try f.addBlockParam(gpa, bb_missing, .i64);
+        const k2 = try f.addIconst(gpa, bb_missing, .i64, 2);
+        const rm = try f.appendInst(gpa, bb_missing, .sub, .i64, .{ .bin = .{ .a = mp, .b = k2 } });
+        _ = try f.addRet(gpa, bb_missing, &.{rm});
+
+        const st = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+        // Both bb_a and bb_b threaded straight through bb_dispatch, then merged with bb_found/bb_missing!
+        try testing.expect(st.jumps_threaded >= 2);
+        try testing.expectEqual(@as(usize, 3), f.blocks.items.len); // bb0, bb_a+bb_found, bb_b+bb_missing!
+    }
+}
+
+test "M6: gvn (domtree CSE, constant fold, mul->shl, rem_u->and, rotate recognition, pure DCE)" {
+    const gpa = testing.allocator;
+
+    var f = Func.init("m6_gvn_instcombine", .{});
+    defer f.deinit(gpa);
+    try f.addRetType(gpa, .i64);
+
+    const bb0 = try f.addBlock(gpa);
+    const bb1 = try f.addBlock(gpa);
+    const x = try f.addBlockParam(gpa, bb0, .i64);
+
+    // 1. Constant folding: (3 + 5) * 2 = 16
+    const c3 = try f.addIconst(gpa, bb0, .i64, 3);
+    const c5 = try f.addIconst(gpa, bb0, .i64, 5);
+    const c2 = try f.addIconst(gpa, bb0, .i64, 2);
+    const sum35 = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = c3, .b = c5 } });
+    const prod16 = try f.appendInst(gpa, bb0, .mul, .i64, .{ .bin = .{ .a = sum35, .b = c2 } });
+
+    // 2. Strength reduction: `mul x, 8` -> `shl x, 3`; `rem_u x, 16` -> `bit_and x, 15`
+    const c8 = try f.addIconst(gpa, bb0, .i64, 8);
+    const m8 = try f.appendInst(gpa, bb0, .mul, .i64, .{ .bin = .{ .a = x, .b = c8 } });
+    const r16 = try f.appendInst(gpa, bb0, .rem_u, .i64, .{ .bin = .{ .a = m8, .b = prod16 } });
+
+    // 3. Rotate recognition: `(x << 13) | (x >> 51)` -> `rotl(x, 13)`
+    const k13 = try f.addIconst(gpa, bb0, .i64, 13);
+    const k51 = try f.addIconst(gpa, bb0, .i64, 51);
+    const sl = try f.appendInst(gpa, bb0, .shl, .i64, .{ .bin = .{ .a = x, .b = k13 } });
+    const sr = try f.appendInst(gpa, bb0, .shr_u, .i64, .{ .bin = .{ .a = x, .b = k51 } });
+    const rot = try f.appendInst(gpa, bb0, .bit_or, .i64, .{ .bin = .{ .a = sl, .b = sr } });
+
+    // 4. Dead pure computation (must be DCE'd!)
+    const dead_sub = try f.appendInst(gpa, bb0, .sub, .i64, .{ .bin = .{ .a = x, .b = c5 } });
+    _ = dead_sub;
+
+    _ = try f.addJmp(gpa, bb0, bb1, &.{});
+
+    // 5. Dominating GVN CSE across blocks: duplicate `mul x, 8` (commutative `8 * x`) in bb1!
+    const c8_dup = try f.addIconst(gpa, bb1, .i64, 8);
+    const m8_dup = try f.appendInst(gpa, bb1, .mul, .i64, .{ .bin = .{ .a = c8_dup, .b = x } });
+    const s1 = try f.appendInst(gpa, bb1, .add, .i64, .{ .bin = .{ .a = r16, .b = rot } });
+    const s2 = try f.appendInst(gpa, bb1, .add, .i64, .{ .bin = .{ .a = s1, .b = m8_dup } });
+    _ = try f.addRet(gpa, bb1, &.{s2});
+
+    try verify_mod.verify(gpa, &f);
+    var cfg = try Cfg.compute(gpa, &f);
+    defer cfg.deinit(gpa);
+
+    const st = try gvn.run(gpa, &f, &cfg);
+    try verify_mod.verify(gpa, &f);
+
+    try testing.expect(st.consts_folded >= 2);
+    try testing.expect(st.insts_simplified >= 3);
+    try testing.expect(st.gvn_hits >= 1);
+    try testing.expect(st.dce_removed >= 3);
+
+    // Verify zero `.mul` and zero `.rem_u` remain, and `.rotl` was synthesized!
+    var saw_mul = false;
+    var saw_rem = false;
+    var saw_rotl = false;
+    for (f.blocks.items) |*blk| {
+        for (blk.insts.items) |iid| {
+            const op = f.instConst(iid).op;
+            if (op == .mul) saw_mul = true;
+            if (op == .rem_u) saw_rem = true;
+            if (op == .rotl) saw_rotl = true;
+        }
+    }
+    try testing.expect(!saw_mul);
+    try testing.expect(!saw_rem);
+    try testing.expect(saw_rotl);
+}
+
+test "M6 Neon regression: tryFoldRotate u64 overflow & x86_64 isel rejects i1 shifts/rotates & mergeLinearBlocks cycle guard" {
+    const gpa = testing.allocator;
+
+    // 1. Finding #1: `(x << 13) | (x >> (maxInt(u64) - 12))` must NOT overflow u64 addition in `tryFoldRotate`.
+    {
+        var f = Func.init("m6_neon_rot_overflow", .{});
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i64);
+        const k13 = try f.addIconst(gpa, bb0, .i64, 13);
+        // 13 + (maxInt(u64) - 12) wraps u64!
+        const khuge = try f.addIconst(gpa, bb0, .i64, std.math.maxInt(u64) - 12);
+        const sl = try f.appendInst(gpa, bb0, .shl, .i64, .{ .bin = .{ .a = x, .b = k13 } });
+        const sr = try f.appendInst(gpa, bb0, .shr_u, .i64, .{ .bin = .{ .a = x, .b = khuge } });
+        const res = try f.appendInst(gpa, bb0, .bit_or, .i64, .{ .bin = .{ .a = sl, .b = sr } });
+        _ = try f.addRet(gpa, bb0, &.{res});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+
+        _ = try gvn.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+        for (f.blocks.items[0].insts.items) |iid| {
+            try testing.expect(f.instConst(iid).op != .rotl);
+        }
+    }
+
+    // 2. Finding #3: unreachable cyclic block-param chain must not hang `simplify_cfg`.
+    {
+        var f = Func.init("m6_neon_unreach_cycle", .{});
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb_a = try f.addBlock(gpa);
+        const bb_b = try f.addBlock(gpa);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        _ = try f.addRet(gpa, bb0, &.{c0});
+
+        const pa = try f.addBlockParam(gpa, bb_a, .i64);
+        const pb = try f.addBlockParam(gpa, bb_b, .i64);
+        _ = try f.addJmp(gpa, bb_a, bb_b, &.{pa});
+        _ = try f.addJmp(gpa, bb_b, bb_a, &.{pb});
+
+        try verify_mod.verify(gpa, &f);
+        _ = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(usize, 1), f.blocks.items.len);
     }
 }

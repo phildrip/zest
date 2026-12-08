@@ -57,6 +57,10 @@ pub const X86Op = enum(u16) {
     shl_imm,
     shr_imm,
     sar_imm,
+    rol_cl,
+    ror_cl,
+    rol_imm,
+    ror_imm,
     neg,
     bit_not,
     bool_not, // xor r8, 1
@@ -642,7 +646,8 @@ const Ctx = struct {
                     .clobbers_gp = xtarget.gp.rax.mask() | xtarget.gp.rdx.mask(),
                 });
             },
-            .shl, .shr_u, .shr_s => {
+            .shl, .shr_u, .shr_s, .rotl, .rotr => {
+                if (inst.ty == .i1) return error.Unsupported;
                 const dst = self.vregOf(iid);
                 const a_v = self.vregOf(inst.data.bin.a);
                 const b_inst = self.func.instConst(inst.data.bin.b);
@@ -651,6 +656,8 @@ const Ctx = struct {
                         .shl => .shl_imm,
                         .shr_u => .shr_imm,
                         .shr_s => .sar_imm,
+                        .rotl => .rol_imm,
+                        .rotr => .ror_imm,
                         else => unreachable,
                     };
                     const shift_amt: u8 = @truncate(b_inst.data.imm64 & 63);
@@ -664,6 +671,8 @@ const Ctx = struct {
                         .shl => .shl_cl,
                         .shr_u => .shr_cl,
                         .shr_s => .sar_cl,
+                        .rotl => .rol_cl,
+                        .rotr => .ror_cl,
                         else => unreachable,
                     };
                     _ = try vf.appendInst(self.gpa, mb, @backingInt(op), &.{
@@ -1138,3 +1147,27 @@ const Ctx = struct {
         }
     }
 };
+
+test "M6 Neon regression: x86_64 isel rejects i1 shifts and rotates" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const verify_mod = @import("../../verify.zig");
+
+    for ([_]ir.Op{ .shl, .shr_u, .shr_s, .rotl, .rotr }) |op| {
+        var f = Func.init("m6_neon_i1_shift", .{});
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i1);
+
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i1);
+        const c1 = try f.addIconst(gpa, bb0, .i1, 1);
+        const r = try f.appendInst(gpa, bb0, op, .i1, .{ .bin = .{ .a = x, .b = c1 } });
+        _ = try f.addRet(gpa, bb0, &.{r});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+
+        try testing.expectError(error.Unsupported, select(gpa, &f, &cfg, .{}));
+    }
+}

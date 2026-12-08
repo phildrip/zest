@@ -6464,3 +6464,35 @@ test "ZestSSA M4 x86_64 regressions: u1 wrap arith, err_ret_trace r9, high-press
 
     try testing.expect(zssaHighPressureBrIf(3, 4) > 0);
 }
+
+noinline fn zssaRotPattern64(x: u64) u64 {
+    // Triggers M6 GVN rotate recognition -> `.rotl` -> x86_64 `rol r64, imm8`.
+    const r1 = (x << 13) | (x >> 51);
+    const r2 = (r1 << 1) | (r1 >> 63);
+    return r2;
+}
+
+noinline fn zssaRotPattern8(x: u8) u8 {
+    // Exercises 8-bit `rol r8, imm8` (and `.unity` shift-by-1).
+    const r1 = (x << 3) | (x >> 5);
+    return (r1 << 1) | (r1 >> 7);
+}
+
+noinline fn zssaU1Shift(x: u1) u8 {
+    const sh: u1 = x << 0;
+    const sr: u1 = x >> 0;
+    return (@as(u8, sh) << 0) | (@as(u8, sr) << 2);
+}
+
+test "ZestSSA M6 regressions: rotate recognition (u64/u8) & u1 shift" {
+    const x64: u64 = 0x0123_4567_89ab_cdef;
+    const expected64 = std.math.rotl(u64, std.math.rotl(u64, x64, 13), 1);
+    try testing.expectEqual(expected64, zssaRotPattern64(x64));
+
+    const x8: u8 = 0b1011_0100;
+    const expected8 = std.math.rotl(u8, std.math.rotl(u8, x8, 3), 1);
+    try testing.expectEqual(expected8, zssaRotPattern8(x8));
+
+    try testing.expectEqual(@as(u8, 0x00), zssaU1Shift(0));
+    try testing.expectEqual(@as(u8, 0x05), zssaU1Shift(1));
+}

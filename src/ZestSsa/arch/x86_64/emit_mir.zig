@@ -617,22 +617,26 @@ const Emitter = struct {
                     try self.asmR(if (is_signed) .{ .i_, .div } else .{ ._, .div }, .r10);
                 }
             },
-            .shl_cl, .shr_cl, .sar_cl => {
+            .shl_cl, .shr_cl, .sar_cl, .rol_cl, .ror_cl => {
                 const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
                 const tag: Mir.Inst.FixedTag = switch (xop) {
                     .shl_cl => .{ ._l, .sh },
                     .shr_cl => .{ ._r, .sh },
                     .sar_cl => .{ ._r, .sa },
+                    .rol_cl => .{ ._l, .ro },
+                    .ror_cl => .{ ._r, .ro },
                     else => unreachable,
                 };
                 try self.asmRR(tag, xtarget.gpReg(regs[0], bs), .cl);
             },
-            .shl_imm, .shr_imm, .sar_imm => {
+            .shl_imm, .shr_imm, .sar_imm, .rol_imm, .ror_imm => {
                 const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
                 const tag: Mir.Inst.FixedTag = switch (xop) {
                     .shl_imm => .{ ._l, .sh },
                     .shr_imm => .{ ._r, .sh },
                     .sar_imm => .{ ._r, .sa },
+                    .rol_imm => .{ ._l, .ro },
+                    .ror_imm => .{ ._r, .ro },
                     else => unreachable,
                 };
                 try self.asmRI_u(tag, xtarget.gpReg(regs[0], bs), inst.payload);
