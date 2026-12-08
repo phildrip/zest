@@ -534,6 +534,31 @@ const InlineCtx = struct {
         return false;
     }
 
+    fn isLocalAllocPtrArg(ctx: *const InlineCtx, ref: Air.Inst.Ref) bool {
+        var cur = ref;
+        var hops: usize = 0;
+        while (hops < 4) : (hops += 1) {
+            const idx = cur.toIndexAllowNone() orelse return false;
+            const bi = @backingInt(idx);
+            const tag = ctx.air.instructions.items(.tag)[bi];
+            switch (tag) {
+                .alloc => return true,
+                .ptr_cast,
+                .struct_field_ptr_index_0,
+                .struct_field_ptr_index_1,
+                .struct_field_ptr_index_2,
+                .struct_field_ptr_index_3,
+                => cur = ctx.air.instructions.items(.data)[bi].ty_op.operand,
+                .struct_field_ptr => {
+                    const extra = ctx.air.extraData(Air.StructField, ctx.air.instructions.items(.data)[bi].ty_pl.payload).data;
+                    cur = extra.struct_operand;
+                },
+                else => return false,
+            }
+        }
+        return false;
+    }
+
     fn inlineBody(
         ctx: *InlineCtx,
         body: []const Air.Inst.Index,
@@ -605,6 +630,12 @@ const InlineCtx = struct {
                                 break;
                             }
                             if (ctx.isConstScalarOrSliceLenArg(arg_ref)) {
+                                allow_const_spec = true;
+                                break;
+                            }
+                            if (!cached.is_error_union_ret and !cached.has_indirect_call and
+                                cached.non_dbg_len <= MAX_CONST_ARG_INLINE_INSTS and ctx.isLocalAllocPtrArg(arg_ref))
+                            {
                                 allow_const_spec = true;
                                 break;
                             }

@@ -4212,3 +4212,150 @@ test "Push 3: wide u128 mul, asBytes sub-word forwarding, SIMD reduction, SIB in
     }
     try testing.expectEqual(exp_sib, sibIndexedOps(&s8, &s16, &s32, &s64, 64));
 }
+
+// ============================================================================
+// 24. Push 4 Regressions:
+//     - Leaf scalar f32/f64 XMM pinning (nested loops, mixed f32/f64 + int, exact bits)
+//     - Global-symbol SIB indexed loads/stores (u8/u16/u32/u64)
+//     - switch_br 64-bit bitmask test (zero-based, shifted, enum, boundary values)
+//     - Large-field (<=64B) SROA + dead aggregate_init DCE + early-exit block flattening
+//     - Dominance-scoped general load-to-load CSE + store invalidation
+// ============================================================================
+
+noinline fn leafScalarFpPinning(n: usize) struct { d_bits: u64, f_bits: u32 } {
+    var x: f64 = 0.0;
+    var p: f64 = 1.0;
+    var acc_d: f64 = 0.0;
+    var acc_f: f32 = 0.5;
+    var scale_f: f32 = 0.99;
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        const z: f64 = @as(f64, @floatFromInt(i & 15)) * 0.25 + 1.0;
+        const p_pred = p + 0.01;
+        const k = p_pred / (p_pred + 0.1);
+        x = x + k * (z - x);
+        p = (1.0 - k) * p_pred;
+        acc_d += x;
+        var j: usize = 0;
+        while (j < 3) : (j += 1) {
+            acc_f = acc_f * scale_f + @as(f32, @floatFromInt((i + j) & 7)) * 0.125;
+        }
+        scale_f = 0.995 - @as(f32, @floatFromInt(i & 3)) * 0.001;
+    }
+    return .{ .d_bits = @bitCast(acc_d), .f_bits = @bitCast(acc_f) };
+}
+
+const sym_sib_u8: [16]u8 = .{ 3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 3 };
+const sym_sib_u16: [16]u16 = .{ 100, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1100, 1200, 1300, 1400, 1500, 1600 };
+const sym_sib_u32: [16]u32 = .{ 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160 };
+const sym_sib_u64: [16]u64 = .{ 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768 };
+
+noinline fn symSibIndexedSum(n: usize, out: []u32) u64 {
+    var acc: u64 = 0;
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        const idx = i & 15;
+        const a: u64 = sym_sib_u8[idx];
+        const b: u64 = sym_sib_u16[idx];
+        const c: u64 = sym_sib_u32[idx];
+        const d: u64 = sym_sib_u64[idx];
+        out[idx] = @truncate(a +% b +% c);
+        acc +%= a +% b +% c +% d +% out[idx];
+    }
+    return acc;
+}
+
+noinline fn switchBitmaskClassify(c: u8) u32 {
+    return switch (c) {
+        ' ', '\t', '\n', '\r' => 1,
+        100, 115, 130, 163 => 2,
+        else => 0,
+    };
+}
+
+const Push4UnionKey = union(enum) {
+    a: struct { bits: u16, flag: bool },
+    b: struct { id: u32, flag: bool },
+    c: u32,
+};
+
+noinline fn hashUnionKeyPush4(k: Push4UnionKey) u64 {
+    var h = std.hash.Wyhash.init(0);
+    std.hash.autoHash(&h, k);
+    return h.final();
+}
+
+const LoadCseBox = struct {
+    a: u64,
+    b: u64,
+};
+
+noinline fn loadCseReadAndMutate(box: *LoadCseBox, delta: u64) u64 {
+    const x1 = box.a;
+    const x2 = box.a; // CSE hit
+    box.a = x1 +% delta; // invalidates cached load of box.a!
+    const x3 = box.a; // MUST observe updated value
+    return x1 +% x2 +% x3 +% box.b;
+}
+
+test "Push 4: leaf scalar FP XMM pinning, global-symbol SIB, switch bitmask, Wyhash SROA, load CSE" {
+    // 1. Leaf scalar f32/f64 XMM pinning (exact bit parity)
+    const fp_res = leafScalarFpPinning(256);
+    var ref_x: f64 = 0.0;
+    var ref_p: f64 = 1.0;
+    var ref_acc_d: f64 = 0.0;
+    var ref_acc_f: f32 = 0.5;
+    var ref_scale_f: f32 = 0.99;
+    for (0..256) |i| {
+        const z: f64 = @as(f64, @floatFromInt(i & 15)) * 0.25 + 1.0;
+        const p_pred = ref_p + 0.01;
+        const k = p_pred / (p_pred + 0.1);
+        ref_x = ref_x + k * (z - ref_x);
+        ref_p = (1.0 - k) * p_pred;
+        ref_acc_d += ref_x;
+        for (0..3) |j| {
+            ref_acc_f = ref_acc_f * ref_scale_f + @as(f32, @floatFromInt((i + j) & 7)) * 0.125;
+        }
+        ref_scale_f = 0.995 - @as(f32, @floatFromInt(i & 3)) * 0.001;
+    }
+    try testing.expectEqual(@as(u64, @bitCast(ref_acc_d)), fp_res.d_bits);
+    try testing.expectEqual(@as(u32, @bitCast(ref_acc_f)), fp_res.f_bits);
+
+    // 2. Global-symbol SIB indexed loads & stores
+    var exp_sym: u64 = 0;
+    for (0..64) |i| {
+        const idx = i & 15;
+        const a: u64 = sym_sib_u8[idx];
+        const b: u64 = sym_sib_u16[idx];
+        const c: u64 = sym_sib_u32[idx];
+        const d: u64 = sym_sib_u64[idx];
+        const m: u32 = @truncate(a +% b +% c);
+        exp_sym +%= a +% b +% c +% d +% m;
+    }
+    var sym_out: [16]u32 = @splat(0);
+    try testing.expectEqual(exp_sym, symSibIndexedSum(64, &sym_out));
+
+    // 3. switch_br 64-bit bitmask test across all 256 u8 values
+    for (0..256) |v| {
+        const c: u8 = @intCast(v);
+        const exp: u32 = if (c == ' ' or c == '\t' or c == '\n' or c == '\r')
+            1
+        else if (c == 100 or c == 115 or c == 130 or c == 163)
+            2
+        else
+            0;
+        try testing.expectEqual(exp, switchBitmaskClassify(c));
+    }
+
+    // 4. Wyhash SROA + autoHash on tagged union (all 3 arms produce distinct stable hashes)
+    const h0 = hashUnionKeyPush4(.{ .a = .{ .bits = 32, .flag = true } });
+    const h1 = hashUnionKeyPush4(.{ .b = .{ .id = 42, .flag = false } });
+    const h2 = hashUnionKeyPush4(.{ .c = 99 });
+    try testing.expect(h0 != h1 and h1 != h2 and h0 != h2);
+    try testing.expectEqual(h0, hashUnionKeyPush4(.{ .a = .{ .bits = 32, .flag = true } }));
+
+    // 5. General load-to-load CSE + store invalidation
+    var box: LoadCseBox = .{ .a = 10, .b = 7 };
+    try testing.expectEqual(@as(u64, 10 + 10 + 15 + 7), loadCseReadAndMutate(&box, 5));
+    try testing.expectEqual(@as(u64, 15), box.a);
+}

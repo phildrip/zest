@@ -55,7 +55,7 @@ pub fn optimize(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air) Allo
     // each field so x86_64 Tier 2 can pin hot scalar fields in callee-saved registers.
     var keep_going = try dataflow.runDataflowPass(pt, air, opt_mode, is_zest, false);
     var pass: u32 = 1;
-    while (pass < 4) : (pass += 1) {
+    while (pass < 8) : (pass += 1) {
         const unwrap_changed = try unwrap_block.unwrapBlocks(pt, air);
         const sroa_changed = try sroa.runSroaPass(pt, air, opt_mode);
         if (!keep_going and !unwrap_changed and !sroa_changed) break;

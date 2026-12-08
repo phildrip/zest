@@ -2699,6 +2699,11 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
                             {
                                 self.is_vec_alloc_cand[idx] = true;
                             }
+                        } else if (child_ty.isRuntimeFloat()) {
+                            const fp_bits = child_ty.bitSize(self.zcu);
+                            if ((fp_bits == 32 or fp_bits == 64) and self.cg.target.cpu.has(.x86, .sse2)) {
+                                self.is_vec_alloc_cand[idx] = true;
+                            }
                         }
                     }
                 } else switch (tag) {
@@ -3306,24 +3311,37 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
         }
     }
 
-    // In pure leaf SysV/auto functions, also pin up to 4 hot non-escaped 128/256-bit
-    // vector `.alloc`s in caller-saved `xmm15..xmm12` / `ymm15..ymm12` (zero spill, zero save/restore!).
+    // In pure leaf SysV/auto functions, also pin up to 6 hot non-escaped scalar `f32`/`f64`
+    // and 128/256-bit vector `.alloc`s in caller-saved `xmm15..xmm10` / `ymm15..ymm10`
+    // (zero spill, zero save/restore!).
     if (ctx.path_calls == 0 and !ctx.has_non_auto_call and !ctx.has_non_c_call_or_atomic and
-        (cc == .auto or cc == .x86_64_sysv))
+        !ctx.has_assembly and (cc == .auto or cc == .x86_64_sysv))
     {
-        const vec_pool = [_]Register{ .xmm15, .xmm14, .xmm13, .xmm12 };
-        var vec_used: usize = 0;
+        const vec_pool = [_]Register{ .xmm15, .xmm14, .xmm13, .xmm12, .xmm11, .xmm10 };
+        var fp_cands: std.ArrayList(struct { idx: usize, score: u64 }) = .empty;
+        defer fp_cands.deinit(gpa);
         for (0..num_insts) |i| {
-            if (vec_used >= vec_pool.len) break;
             if (!is_vec_alloc_cand[i] or alloc_escaped[i] or score[i] < 16) continue;
             if (live_start[i] > live_end[i]) continue;
+            try fp_cands.append(gpa, .{ .idx = i, .score = score[i] });
+        }
+        std.mem.sort(@TypeOf(fp_cands.items[0]), fp_cands.items, {}, struct {
+            fn gt(_: void, a: @TypeOf(fp_cands.items[0]), b: @TypeOf(fp_cands.items[0])) bool {
+                return a.score > b.score;
+            }
+        }.gt);
+        const pin_count = @min(fp_cands.items.len, vec_pool.len);
+        for (0..pin_count) |k| {
+            const i = fp_cands.items[k].idx;
             const inst: Air.Inst.Index = @fromBackingInt(@intCast(i));
             const child_ty = cg.air.instructions.items(.data)[i].ty.childType(zcu);
-            const base_reg = vec_pool[vec_used];
-            const pinned_reg = if (child_ty.bitSize(zcu) == 256) base_reg.to256() else base_reg;
+            const base_reg = vec_pool[k];
+            const pinned_reg = if (child_ty.zigTypeTag(zcu) == .vector and child_ty.bitSize(zcu) == 256)
+                base_reg.to256()
+            else
+                base_reg;
             cg.register_manager.pinReg(base_reg);
             try cg.reg_allocs.putNoClobber(gpa, inst, pinned_reg);
-            vec_used += 1;
         }
     }
 
@@ -3650,19 +3668,37 @@ fn tryFuseIndexedPtrLoadStore(cg: *CodeGen, body: []const Air.Inst.Index, body_i
             try cg.tempFromOperand(idx_ref, idx_dies),
         };
         if (tag == .slice_elem_ptr) try addr_ops[0].toSlicePtr(cg);
-        while (true) for (&addr_ops) |*op| {
-            if (try op.toRegClass(false, .general_purpose, cg)) break;
-        } else break;
+        const sym_base: ?Memory.Base = if (cg.target.ofmt == .elf and !cg.mod.pic) switch (addr_ops[0].tracking(cg).short) {
+            .lea_uav => |uav| .{ .uav = uav },
+            .lea_nav => |nav| blk: {
+                const ip = &zcu.intern_pool;
+                const nav_info = ip.getNav(nav);
+                if (nav_info.getExtern(ip) == null and nav_info.resolved != null and !nav_info.resolved.?.@"threadlocal")
+                    break :blk .{ .nav = nav };
+                break :blk null;
+            },
+            else => null,
+        } else null;
 
-        const base_reg = addr_ops[0].tracking(cg).short.register.to64();
+        if (sym_base != null) {
+            _ = try addr_ops[1].toRegClass(false, .general_purpose, cg);
+        } else {
+            while (true) for (&addr_ops) |*op| {
+                if (try op.toRegClass(false, .general_purpose, cg)) break;
+            } else break;
+        }
+
         const idx_reg = addr_ops[1].tracking(cg).short.register.to64();
         assert(idx_reg != .rsp);
 
         var res: Temp = undefined;
         {
-            const l0 = cg.register_manager.lockReg(base_reg);
+            const l0 = if (sym_base == null) cg.register_manager.lockReg(addr_ops[0].tracking(cg).short.register.to64()) else null;
             defer if (l0) |l| cg.register_manager.unlockReg(l);
-            const l1 = if (idx_reg != base_reg) cg.register_manager.lockReg(idx_reg) else null;
+            const l1 = if (sym_base != null or idx_reg != addr_ops[0].tracking(cg).short.register.to64())
+                cg.register_manager.lockReg(idx_reg)
+            else
+                null;
             defer if (l1) |l| cg.register_manager.unlockReg(l);
 
             res = try cg.tempAllocReg(val_ty, cg.regSetForType(val_ty));
@@ -3675,7 +3711,7 @@ fn tryFuseIndexedPtrLoadStore(cg: *CodeGen, body: []const Air.Inst.Index, body_i
                 raw_dst_reg.to128();
             const dst_rc = dst_reg.class();
             const sib_mem: Memory = .{
-                .base = .{ .reg = base_reg },
+                .base = sym_base orelse .{ .reg = addr_ops[0].tracking(cg).short.register.to64() },
                 .mod = .{ .rm = .{
                     .size = cg.memSize(val_ty, dst_rc),
                     .index = idx_reg,
@@ -3750,18 +3786,35 @@ fn tryFuseIndexedPtrLoadStore(cg: *CodeGen, body: []const Air.Inst.Index, body_i
                 all_ops[2] = new_op2;
             },
         }
-        while (true) for (&all_ops) |*op| {
-            if (try op.toRegClass(false, .general_purpose, cg)) break;
-        } else break;
+        const sym_base: ?Memory.Base = if (cg.target.ofmt == .elf and !cg.mod.pic) switch (all_ops[0].tracking(cg).short) {
+            .lea_uav => |uav| .{ .uav = uav },
+            .lea_nav => |nav| blk: {
+                const ip = &zcu.intern_pool;
+                const nav_info = ip.getNav(nav);
+                if (nav_info.getExtern(ip) == null and nav_info.resolved != null and !nav_info.resolved.?.@"threadlocal")
+                    break :blk .{ .nav = nav };
+                break :blk null;
+            },
+            else => null,
+        } else null;
 
-        const base_reg = all_ops[0].tracking(cg).short.register.to64();
+        if (sym_base != null) {
+            while (true) for (all_ops[1..]) |*op| {
+                if (try op.toRegClass(false, .general_purpose, cg)) break;
+            } else break;
+        } else {
+            while (true) for (&all_ops) |*op| {
+                if (try op.toRegClass(false, .general_purpose, cg)) break;
+            } else break;
+        }
+
         const idx_reg = all_ops[1].tracking(cg).short.register.to64();
         const src_reg = registerAlias(all_ops[2].tracking(cg).short.register, @intCast(val_ty.abiSize(zcu)));
         assert(idx_reg != .rsp);
 
         const strat = try cg.moveStrategy(val_ty, .general_purpose, false);
         const sib_mem: Memory = .{
-            .base = .{ .reg = base_reg },
+            .base = sym_base orelse .{ .reg = all_ops[0].tracking(cg).short.register.to64() },
             .mod = .{ .rm = .{
                 .size = cg.memSize(val_ty, .general_purpose),
                 .index = idx_reg,
@@ -180477,6 +180530,103 @@ fn lowerSwitchBr(
 
     var cases_it = switch_br.iterateCases();
     while (cases_it.next()) |case| {
+        // Fast path: 64-bit bitmask test (`cmp` + `ja` + `bt` + `jnc`) for multi-item
+        // unsigned scalar/enum switch cases whose values fit in a 64-value window
+        // (e.g. `' ', '\t', '\n', '\r'` in lexers/parsers).
+        if (cg.target.cpu.arch == .x86_64 and case.ranges.len == 0 and case.items.len >= 3 and
+            condition == .register and condition.register.class() == .general_purpose)
+        blk_bm: {
+            const bit_size: u64 = switch (condition_ty.zigTypeTag(zcu)) {
+                .int, .@"enum" => tag_blk: {
+                    const info = condition_ty.intInfo(zcu);
+                    if (info.signedness != .unsigned) break :blk_bm;
+                    break :tag_blk info.bits;
+                },
+                else => break :blk_bm,
+            };
+            switch (bit_size) {
+                8, 16, 32, 64 => {},
+                else => break :blk_bm,
+            }
+            var min_v: u64 = std.math.maxInt(u64);
+            var max_v: u64 = 0;
+            for (case.items) |item| {
+                const item_mcv = try cg.resolveInst(item);
+                if (item_mcv != .immediate) break :blk_bm;
+                const v = item_mcv.immediate;
+                if (v < min_v) min_v = v;
+                if (v > max_v) max_v = v;
+            }
+            if (max_v - min_v > 63) break :blk_bm;
+
+            const base_v: u64 = if (max_v <= 63) 0 else min_v;
+            const span_v: u64 = max_v - base_v;
+            var mask: u64 = 0;
+            for (case.items) |item| {
+                const v = (try cg.resolveInst(item)).immediate;
+                mask |= @as(u64, 1) << @intCast(v - base_v);
+            }
+
+            try cg.spillEflagsIfOccupied();
+            const cond_reg = condition.register;
+            const ja_skip_reloc, const jnc_skip_reloc = emit_bm: {
+                const cond_lock = cg.register_manager.lockReg(cond_reg);
+                defer if (cond_lock) |l| cg.register_manager.unlockReg(l);
+
+                const val_tmp = try cg.tempAllocReg(.u64, abi.RegisterClass.gp);
+                const val_reg = val_tmp.tracking(cg).short.register.to64();
+                const val_lock = cg.register_manager.lockReg(val_reg);
+                defer if (val_lock) |l| cg.register_manager.unlockReg(l);
+
+                const mask_tmp = try cg.tempAllocReg(.u64, abi.RegisterClass.gp);
+                const mask_reg = mask_tmp.tracking(cg).short.register.to64();
+
+                switch (bit_size) {
+                    8 => try cg.asmRegisterRegister(.{ ._, .movzx }, val_reg.to32(), cond_reg.to8()),
+                    16 => try cg.asmRegisterRegister(.{ ._, .movzx }, val_reg.to32(), cond_reg.to16()),
+                    32 => try cg.asmRegisterRegister(.{ ._, .mov }, val_reg.to32(), cond_reg.to32()),
+                    64 => try cg.asmRegisterRegister(.{ ._, .mov }, val_reg.to64(), cond_reg.to64()),
+                    else => unreachable,
+                }
+                if (base_v != 0) {
+                    if (std.math.cast(i32, base_v)) |b32| {
+                        try cg.asmRegisterImmediate(.{ ._, .sub }, val_reg.to64(), .s(b32));
+                    } else {
+                        try cg.asmRegisterImmediate(.{ ._, .mov }, mask_reg.to64(), .u(base_v));
+                        try cg.asmRegisterRegister(.{ ._, .sub }, val_reg.to64(), mask_reg.to64());
+                    }
+                }
+                try cg.asmRegisterImmediate(.{ ._, .cmp }, val_reg.to64(), .u(span_v));
+                const r_ja = try cg.asmJccReloc(.a, undefined);
+                if (mask <= std.math.maxInt(u32)) {
+                    try cg.asmRegisterImmediate(.{ ._, .mov }, mask_reg.to32(), .u(mask));
+                } else {
+                    try cg.asmRegisterImmediate(.{ ._, .mov }, mask_reg.to64(), .u(mask));
+                }
+                try cg.asmRegisterRegister(.{ ._, .bt }, mask_reg.to64(), val_reg.to64());
+                const r_jnc = try cg.asmJccReloc(.nc, undefined);
+
+                try mask_tmp.die(cg);
+                try val_tmp.die(cg);
+                try cg.resetTemps(@fromBackingInt(@intCast(0)));
+                break :emit_bm .{ r_ja, r_jnc };
+            };
+
+            cg.checkInvariantsAfterAirInst();
+            const state = try cg.saveState();
+            for (liveness.deaths[case.idx]) |operand| try cg.processDeath(operand, .{});
+            try cg.genBodyBlock(case.body);
+            try cg.restoreState(state, &.{}, .{
+                .emit_instructions = false,
+                .update_tracking = true,
+                .resurrect = true,
+                .close_scope = true,
+            });
+            cg.performReloc(ja_skip_reloc);
+            cg.performReloc(jnc_skip_reloc);
+            continue;
+        }
+
         const relocs = try allocator.alloc(Mir.Inst.Index, case.items.len + case.ranges.len);
         defer allocator.free(relocs);
 

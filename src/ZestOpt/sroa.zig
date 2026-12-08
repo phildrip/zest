@@ -33,6 +33,9 @@ const CandidateInfo = struct {
     field_count: u32,
     is_array: bool = false,
     has_field_ptr_use: bool = false,
+    has_large_field: bool = false,
+    has_whole_load: bool = false,
+    has_non_agg_whole_store: bool = false,
     field_tys: [max_sroa_fields]Type = undefined,
     field_has_bits: [max_sroa_fields]bool = @splat(false),
     field_needs_alloc: [max_sroa_fields]bool = @splat(false),
@@ -198,9 +201,15 @@ fn runSroaRound(
         while (it.next()) |entry| {
             const bi = @backingInt(entry.key_ptr.*);
             if (!ctx.eligible.isSet(bi)) continue;
-            if (!entry.value_ptr.has_field_ptr_use) {
+            const info = entry.value_ptr;
+            if (!info.has_field_ptr_use) {
                 ctx.eligible.unset(bi);
                 continue;
+            }
+            if (info.is_array or info.has_whole_load) {
+                for (0..info.field_count) |fi| {
+                    if (info.field_has_bits[fi]) info.field_needs_alloc[fi] = true;
+                }
             }
             surviving += 1;
         }
@@ -319,14 +328,19 @@ fn tryRegisterCandidate(ctx: *SroaCtx, alloc_idx: Air.Inst.Index) Allocator.Erro
         } else {
             // Allow small scalar/pointer arrays (`1 <= N <= 4`, elem <= 8B, e.g. `MultiArrayList.Slice.ptrs`)
             // so the next SROA round splits them into independent scalar element allocs.
-            // Skip other large aggregate/array fields (>16 bytes, e.g. `Wyhash.buf: [48]u8`).
+            // Allow larger aggregate/array fields (<= 64B, e.g. `Wyhash.buf: [48]u8`) only when the
+            // struct is never whole-struct loaded and only whole-struct stored from aggregate_init/const
+            // (so unused large fields like `buf = undefined` are eliminated completely!).
             if (!isSmallSroaArray(zcu, field_ty)) {
-                if (field_ty.abiSize(zcu) > 16) return;
-                if (field_ty.zigTypeTag(zcu) == .array and field_ty.abiSize(zcu) > 8) return;
+                const fsize = field_ty.abiSize(zcu);
+                if (fsize > 64) return;
+                if (fsize > 16 or (field_ty.zigTypeTag(zcu) == .array and fsize > 8)) {
+                    info.has_large_field = true;
+                }
             }
             has_runtime_field = true;
             info.field_has_bits[fi] = true;
-            info.field_needs_alloc[fi] = true;
+            info.field_needs_alloc[fi] = false;
             info.field_max_align[fi] = struct_ty.explicitFieldAlignment(fi, zcu);
         }
     }
@@ -353,14 +367,32 @@ fn scanBody(ctx: *SroaCtx, body: []const Air.Inst.Index) Allocator.Error!void {
                 // Stored value always escapes.
                 ctx.markIneligible(bin.rhs);
                 // Destination pointer is non-escaping if it is a candidate alloc, alias, or derived ptr.
-                if (ctx.resolveCandidateBase(bin.lhs) != null or ctx.resolveDerivedBase(bin.lhs) != null) {
+                if (ctx.resolveCandidateBase(bin.lhs)) |alloc_idx| {
+                    const info = ctx.candidates.getPtr(alloc_idx).?;
+                    const is_agg_or_const = if (bin.rhs.toIndexAllowNone()) |rhs_idx|
+                        tags[@backingInt(rhs_idx)] == .aggregate_init
+                    else if (bin.rhs.toInterned()) |val_ip|
+                        ip.isUndef(val_ip) or switch (ip.indexToKey(val_ip)) {
+                            .aggregate => |agg| agg.storage != .bytes,
+                            else => false,
+                        }
+                    else
+                        false;
+                    if (!is_agg_or_const) info.has_non_agg_whole_store = true;
+                    continue;
+                }
+                if (ctx.resolveDerivedBase(bin.lhs) != null) {
                     continue;
                 }
                 ctx.markIneligible(bin.lhs);
             },
             .load => {
                 const ty_op = datas[@backingInt(inst)].ty_op;
-                if (ctx.resolveCandidateBase(ty_op.operand) != null or ctx.resolveDerivedBase(ty_op.operand) != null) {
+                if (ctx.resolveCandidateBase(ty_op.operand)) |alloc_idx| {
+                    ctx.candidates.getPtr(alloc_idx).?.has_whole_load = true;
+                    continue;
+                }
+                if (ctx.resolveDerivedBase(ty_op.operand) != null) {
                     continue;
                 }
                 ctx.markIneligible(ty_op.operand);
@@ -413,25 +445,21 @@ fn scanBody(ctx: *SroaCtx, body: []const Air.Inst.Index) Allocator.Error!void {
             .ptr_cast => {
                 const ty_op = datas[@backingInt(inst)].ty_op;
                 if (ty_op.ty.zigTypeTag(zcu) == .pointer and
-                    ty_op.ty.ptrSize(zcu) == .one and
                     !ty_op.ty.isVolatilePtr(zcu) and
                     ty_op.ty.ptrAddressSpace(zcu) == .generic)
                 {
-                    if (ctx.resolveCandidateBase(ty_op.operand)) |alloc_idx| {
-                        const info = ctx.candidates.get(alloc_idx).?;
-                        if (ty_op.ty.childType(zcu).toIntern() == info.struct_ty.toIntern()) {
-                            try ctx.alias_of.put(ctx.gpa, inst, alloc_idx);
-                            continue;
+                    if (ty_op.ty.ptrSize(zcu) == .one) {
+                        if (ctx.resolveCandidateBase(ty_op.operand)) |alloc_idx| {
+                            const info = ctx.candidates.get(alloc_idx).?;
+                            if (ty_op.ty.childType(zcu).toIntern() == info.struct_ty.toIntern()) {
+                                try ctx.alias_of.put(ctx.gpa, inst, alloc_idx);
+                                continue;
+                            }
                         }
-                    } else if (ctx.resolveDerivedBase(ty_op.operand)) |alloc_idx| {
-                        const op_idx = ty_op.operand.toIndexAllowNone().?;
-                        const src_ty = ctx.air.typeOfIndex(op_idx, ip);
-                        if (src_ty.zigTypeTag(zcu) == .pointer and
-                            ty_op.ty.childType(zcu).toIntern() == src_ty.childType(zcu).toIntern())
-                        {
-                            try ctx.derived_of.put(ctx.gpa, inst, alloc_idx);
-                            continue;
-                        }
+                    }
+                    if (ctx.resolveDerivedBase(ty_op.operand)) |alloc_idx| {
+                        try ctx.derived_of.put(ctx.gpa, inst, alloc_idx);
+                        continue;
                     }
                 }
                 ctx.markIneligible(ty_op.operand);
@@ -462,38 +490,77 @@ fn scanBody(ctx: *SroaCtx, body: []const Air.Inst.Index) Allocator.Error!void {
                 const extra = ctx.air.extraData(Air.Bin, ty_pl.payload).data;
                 ctx.markIneligible(extra.rhs);
                 if (ty_pl.ty.zigTypeTag(zcu) == .pointer and
-                    ty_pl.ty.ptrSize(zcu) == .one and
                     !ty_pl.ty.isVolatilePtr(zcu) and
                     ty_pl.ty.ptrAddressSpace(zcu) == .generic)
                 {
-                    if (ctx.resolveCandidateBase(extra.lhs)) |alloc_idx| {
-                        const info = ctx.candidates.getPtr(alloc_idx).?;
-                        if (info.is_array) {
-                            if (getConstArrayIndex(zcu, extra.rhs, info.field_count)) |elem_idx| {
-                                info.has_field_ptr_use = true;
-                                info.field_needs_alloc[elem_idx] = true;
-                                info.field_max_align[elem_idx] = info.field_max_align[elem_idx].max(ty_pl.ty.ptrAlignment(zcu));
-                                try ctx.field_ptr_info.put(ctx.gpa, inst, .{
-                                    .alloc = alloc_idx,
-                                    .field_idx = elem_idx,
-                                    .res_ty = ty_pl.ty,
-                                });
-                                try ctx.derived_of.put(ctx.gpa, inst, alloc_idx);
-                                continue;
+                    if (ty_pl.ty.ptrSize(zcu) == .one) {
+                        if (ctx.resolveCandidateBase(extra.lhs)) |alloc_idx| {
+                            const info = ctx.candidates.getPtr(alloc_idx).?;
+                            if (info.is_array) {
+                                if (getConstArrayIndex(zcu, extra.rhs, info.field_count)) |elem_idx| {
+                                    info.has_field_ptr_use = true;
+                                    info.field_needs_alloc[elem_idx] = true;
+                                    info.field_max_align[elem_idx] = info.field_max_align[elem_idx].max(ty_pl.ty.ptrAlignment(zcu));
+                                    try ctx.field_ptr_info.put(ctx.gpa, inst, .{
+                                        .alloc = alloc_idx,
+                                        .field_idx = elem_idx,
+                                        .res_ty = ty_pl.ty,
+                                    });
+                                    try ctx.derived_of.put(ctx.gpa, inst, alloc_idx);
+                                    continue;
+                                }
                             }
                         }
-                    } else if (ctx.resolveDerivedBase(extra.lhs)) |alloc_idx| {
+                    }
+                    if (ctx.resolveDerivedBase(extra.lhs)) |alloc_idx| {
                         try ctx.derived_of.put(ctx.gpa, inst, alloc_idx);
                         continue;
                     }
                 }
                 ctx.markIneligible(extra.lhs);
             },
-            .ptr_elem_val, .set_union_tag, .memset, .memset_safe => {
+            .ptr_elem_val, .slice_elem_val, .set_union_tag, .memset, .memset_safe => {
                 const bin = datas[@backingInt(inst)].bin_op;
                 ctx.markIneligible(bin.rhs);
                 if (ctx.resolveDerivedBase(bin.lhs) != null) continue;
                 ctx.markIneligible(bin.lhs);
+            },
+            .memcpy, .memmove => {
+                const bin = datas[@backingInt(inst)].bin_op;
+                if (ctx.resolveDerivedBase(bin.lhs) == null) ctx.markIneligible(bin.lhs);
+                if (ctx.resolveDerivedBase(bin.rhs) == null) ctx.markIneligible(bin.rhs);
+            },
+            .array_to_slice, .slice_ptr => {
+                const op = datas[@backingInt(inst)].ty_op.operand;
+                if (ctx.resolveDerivedBase(op)) |alloc_idx| {
+                    const info = ctx.candidates.get(alloc_idx).?;
+                    if (!info.is_array and info.struct_ty.containerLayout(zcu) == .auto) {
+                        // A slice derived from a field of a `.auto` struct can only access that
+                        // field's own split `.alloc`; it cannot escape the parent struct.
+                        continue;
+                    }
+                    try ctx.derived_of.put(ctx.gpa, inst, alloc_idx);
+                    continue;
+                }
+                ctx.markIneligible(op);
+            },
+            .slice_len => {
+                const op = datas[@backingInt(inst)].ty_op.operand;
+                if (ctx.resolveDerivedBase(op) != null) continue;
+                ctx.markIneligible(op);
+            },
+            .slice, .ptr_add, .slice_elem_ptr => {
+                const extra = ctx.air.extraData(Air.Bin, datas[@backingInt(inst)].ty_pl.payload).data;
+                ctx.markIneligible(extra.rhs);
+                if (ctx.resolveDerivedBase(extra.lhs)) |alloc_idx| {
+                    const info = ctx.candidates.get(alloc_idx).?;
+                    if (tag == .slice and !info.is_array and info.struct_ty.containerLayout(zcu) == .auto) {
+                        continue;
+                    }
+                    try ctx.derived_of.put(ctx.gpa, inst, alloc_idx);
+                    continue;
+                }
+                ctx.markIneligible(extra.lhs);
             },
             .is_null_ptr, .is_non_null_ptr, .is_err_ptr, .is_non_err_ptr => {
                 const op = datas[@backingInt(inst)].un_op;
@@ -703,7 +770,7 @@ fn emitSplitStructStore(
             }
             for (0..info.field_count) |fi| {
                 if (!info.field_has_bits[fi]) continue;
-                const fa = info.field_allocs[fi].?;
+                const fa = info.field_allocs[fi] orelse continue;
                 const st = try ctx.appendInst(store_tag, .{ .bin_op = .{
                     .lhs = fa.toRef(),
                     .rhs = elems[fi],
@@ -719,7 +786,7 @@ fn emitSplitStructStore(
         if (ip.isUndef(val_ip)) {
             for (0..info.field_count) |fi| {
                 if (!info.field_has_bits[fi]) continue;
-                const fa = info.field_allocs[fi].?;
+                const fa = info.field_allocs[fi] orelse continue;
                 const undef_ref = try pt.undefRef(info.field_tys[fi]);
                 const st = try ctx.appendInst(store_tag, .{ .bin_op = .{
                     .lhs = fa.toRef(),
@@ -734,7 +801,7 @@ fn emitSplitStructStore(
                 .elems => |elems| {
                     for (0..info.field_count) |fi| {
                         if (!info.field_has_bits[fi]) continue;
-                        const fa = info.field_allocs[fi].?;
+                        const fa = info.field_allocs[fi] orelse continue;
                         const st = try ctx.appendInst(store_tag, .{ .bin_op = .{
                             .lhs = fa.toRef(),
                             .rhs = Air.internedToRef(elems[fi]),
@@ -746,7 +813,7 @@ fn emitSplitStructStore(
                 .repeated_elem => |elem_ip| {
                     for (0..info.field_count) |fi| {
                         if (!info.field_has_bits[fi]) continue;
-                        const fa = info.field_allocs[fi].?;
+                        const fa = info.field_allocs[fi] orelse continue;
                         const st = try ctx.appendInst(store_tag, .{ .bin_op = .{
                             .lhs = fa.toRef(),
                             .rhs = Air.internedToRef(elem_ip),
@@ -764,7 +831,7 @@ fn emitSplitStructStore(
     // Case C: General SSA aggregate `rhs` — extract each runtime element/field and store.
     for (0..info.field_count) |fi| {
         if (!info.field_has_bits[fi]) continue;
-        const fa = info.field_allocs[fi].?;
+        const fa = info.field_allocs[fi] orelse continue;
         const fv = if (info.is_array) blk: {
             const idx_val = try pt.intValue(.usize, fi);
             break :blk try ctx.appendInst(.array_elem_val, .{ .bin_op = .{
