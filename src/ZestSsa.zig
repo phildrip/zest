@@ -16,6 +16,8 @@ pub const cfg = @import("ZestSsa/cfg.zig");
 pub const verify = @import("ZestSsa/verify.zig");
 pub const print = @import("ZestSsa/print.zig");
 pub const lower_air = @import("ZestSsa/lower_air.zig");
+pub const mach = @import("ZestSsa/mach.zig");
+pub const regalloc = @import("ZestSsa/regalloc.zig");
 
 const X86Mir = @import("codegen/x86_64/Mir.zig");
 

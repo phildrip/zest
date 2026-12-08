@@ -1,4 +1,4 @@
-//! Fast standalone unit tests for ZestSSA (M1: IR, CFG/DomTree/LoopInfo, Verifier, Printer).
+//! Fast standalone unit tests for ZestSSA (M1: IR/CFG/Verify/Print, M3: Mach/RegAlloc).
 
 const std = @import("std");
 const testing = std.testing;
@@ -7,6 +7,8 @@ const ir = @import("ir.zig");
 const cfg_mod = @import("cfg.zig");
 const verify_mod = @import("verify.zig");
 const print_mod = @import("print.zig");
+const mach = @import("mach.zig");
+const regalloc = @import("regalloc.zig");
 
 const Func = ir.Func;
 const Cfg = cfg_mod.Cfg;
@@ -597,5 +599,908 @@ test "M1: adversarial review regressions (unreachable verify, br_table bounds/ov
         _ = try f.addIconst(gpa, bb0, .i1, 2);
         _ = try f.addRet(gpa, bb0, &.{});
         try testing.expectError(error.InvalidImmediate, verify_mod.verify(gpa, &f));
+    }
+}
+
+// ============================================================================
+// M3: Target-Independent Machine Layer (`mach.zig`) & Linear-Scan RA (`regalloc.zig`)
+// ============================================================================
+
+const MockOp = enum(u16) {
+    entry_args, // defs: incoming ABI args
+    mov_imm, // def0 = payload (u64)
+    add2, // 2-address: def0 (tied(0)) = use0 + use1
+    sub2, // 2-address: def0 (tied(0)) = use0 - use1
+    mul2, // 2-address: def0 (tied(0)) = use0 * use1
+    add3, // 3-address: def0 = use0 + use1
+    madd3, // 3-address 3-input: def0 = use0 * use1 + use2
+    early_mix, // early_def0 = use0 ^ (use1 * 7)
+    divmod, // fixed x86-style: use0(r0), use1(r2) -> def0(r0)=quot, def1(r1)=rem
+    call_fn, // fixed args(r0, r1) -> def0(r0) = use0 * 10 + use1, clobbers caller-saved!
+    fmov_imm, // FP def0 = payload
+    fadd3, // FP def0 = use0 + use1
+    cmp_lt, // def0 = (use0 < use1) ? 1 : 0
+    br_if, // terminator: use0 != 0 -> succ[0] else succ[1]
+    jmp, // terminator: -> succ[0]
+    ret_gp, // terminator: fixed use0(r0) -> return value
+    ret_fp, // terminator: fixed use0(fp0) -> return value
+};
+
+/// Tiny 2-address x86-style mock target:
+/// - 4 allocatable GPRs: r0, r1 (caller-saved), r2, r3 (callee-saved); r4 = scratch GP
+/// - 4 allocatable FPRs: f0, f1 (caller-saved), f2, f3 (callee-saved); f4 = scratch FP
+const mock_x86_target: mach.TargetDesc = .{
+    .gp_allocatable = 0b0000_1111,
+    .fp_allocatable = 0b0000_1111,
+    .gp_caller_saved = 0b0000_0011,
+    .gp_callee_saved = 0b0000_1100,
+    .fp_caller_saved = 0b0000_0011,
+    .fp_callee_saved = 0b0000_1100,
+    .scratch_gp = mach.PhysReg.fromIndex(4),
+    .scratch_fp = mach.PhysReg.fromIndex(4),
+};
+
+/// 3-address ARM64-style mock target:
+/// - 6 allocatable GPRs: r0..r2 (caller-saved), r3..r5 (callee-saved); r6 = scratch GP
+/// - 4 allocatable FPRs: f0..f1 (caller-saved), f2..f3 (callee-saved); f4 = scratch FP
+const mock_arm64_target: mach.TargetDesc = .{
+    .gp_allocatable = 0b0011_1111,
+    .fp_allocatable = 0b0000_1111,
+    .gp_caller_saved = 0b0000_0111,
+    .gp_callee_saved = 0b0011_1000,
+    .fp_caller_saved = 0b0000_0011,
+    .fp_callee_saved = 0b0000_1100,
+    .scratch_gp = mach.PhysReg.fromIndex(6),
+    .scratch_fp = mach.PhysReg.fromIndex(4),
+};
+
+fn execEdits(edits: []const regalloc.Edit, gp: *[64]u64, fp: *[64]u64, spills: []u64) void {
+    for (edits) |ed| {
+        switch (ed) {
+            .move_reg => |m| switch (m.class) {
+                .gp => gp[m.dst.index()] = gp[m.src.index()],
+                .fp => fp[m.dst.index()] = fp[m.src.index()],
+            },
+            .load_spill => |l| switch (l.class) {
+                .gp => gp[l.dst.index()] = spills[l.slot.index()],
+                .fp => fp[l.dst.index()] = spills[l.slot.index()],
+            },
+            .store_spill => |s| switch (s.class) {
+                .gp => spills[s.slot.index()] = gp[s.src.index()],
+                .fp => spills[s.slot.index()] = fp[s.src.index()],
+            },
+        }
+    }
+}
+
+/// Verifies EVERY operand constraint on every reachable instruction AND executes
+/// the allocated `VFunc + AllocResult` on a concrete register+spill machine with
+/// clobber poisoning (`0xDEAD_BEEF_CAFE_BABE`)!
+fn verifyAndRunAllocated(
+    gpa: std.mem.Allocator,
+    vfunc: *const mach.VFunc,
+    alloc: *const regalloc.AllocResult,
+    init_gp: []const u64,
+    init_fp: []const u64,
+) !u64 {
+    const POISON: u64 = 0xDEAD_BEEF_CAFE_BABE;
+    const target = vfunc.target;
+
+    // 1. Static constraint verification on every reachable instruction.
+    for (alloc.rpo_blocks) |bid| {
+        const blk = vfunc.blockConst(bid);
+        for (blk.insts.items) |iid| {
+            const inst = vfunc.insts.items[iid.index()];
+            const r = inst.operands;
+            const ops = vfunc.operands.items[r.start .. r.start + r.len];
+            const regs = alloc.operand_regs[r.start .. r.start + r.len];
+
+            var def_gp: u64 = 0;
+            var def_fp: u64 = 0;
+            var use_gp: u64 = 0;
+            var use_fp: u64 = 0;
+
+            for (ops, regs) |op, pr| {
+                try testing.expect(pr != .none and pr.isValid());
+                const rc = vfunc.vregInfo(op.vreg).class;
+                const ok_mask = target.allocatableMask(rc) | target.scratchReg(rc).mask();
+                try testing.expect((ok_mask & pr.mask()) != 0);
+
+                switch (op.constraint) {
+                    .any => {},
+                    .fixed => |want| try testing.expectEqual(want, pr),
+                    .tied => |use_idx| try testing.expectEqual(regs[use_idx], pr),
+                }
+
+                if (op.kind == .use) {
+                    if (rc == .gp) use_gp |= pr.mask() else use_fp |= pr.mask();
+                } else {
+                    const dm = if (rc == .gp) &def_gp else &def_fp;
+                    try testing.expect((dm.* & pr.mask()) == 0); // distinct defs!
+                    dm.* |= pr.mask();
+                }
+            }
+            for (ops, regs) |op, pr| {
+                if (op.kind == .early_def) {
+                    const um = if (vfunc.vregInfo(op.vreg).class == .gp) use_gp else use_fp;
+                    try testing.expect((um & pr.mask()) == 0); // early_def must not alias any use!
+                }
+            }
+        }
+    }
+
+    // 2. Concrete execution on physical register files + spill memory.
+    var gp: [64]u64 = @splat(POISON);
+    var fp: [64]u64 = @splat(POISON);
+    for (init_gp, 0..) |v, i| gp[i] = v;
+    for (init_fp, 0..) |v, i| fp[i] = v;
+
+    const spills = try gpa.alloc(u64, alloc.spill_slots.len);
+    defer gpa.free(spills);
+    @memset(spills, POISON);
+
+    var cur_bb = mach.MBlockId.fromIndex(0);
+    var pending_entry_edits: []const regalloc.Edit = &.{};
+    var steps: usize = 0;
+
+    while (steps < 10_000) : (steps += 1) {
+        if (pending_entry_edits.len > 0) {
+            execEdits(pending_entry_edits, &gp, &fp, spills);
+            pending_entry_edits = &.{};
+        }
+
+        const blk = vfunc.blockConst(cur_bb);
+        var chosen_succ: ?usize = null;
+        var ran_before_term_edge_edits = false;
+
+        for (blk.insts.items) |iid| {
+            const inst = vfunc.insts.items[iid.index()];
+            const r = inst.operands;
+            const regs = alloc.operand_regs[r.start .. r.start + r.len];
+
+            // Match real codegen: for 1-succ blocks, emit `.before_terminator` edge edits
+            // immediately BEFORE the terminator instruction.
+            if (inst.flags.is_terminator and blk.succs.items.len == 1 and
+                regalloc.AllocResult.edgePlacement(vfunc, cur_bb) == .before_terminator)
+            {
+                execEdits(alloc.edgeEdits(cur_bb, 0), &gp, &fp, spills);
+                ran_before_term_edge_edits = true;
+            }
+
+            execEdits(alloc.beforeInstEdits(iid), &gp, &fp, spills);
+
+            // Execute instruction semantics (poison clobbers AFTER reading inputs, BEFORE writing defs).
+            const op: MockOp = @fromBackingInt(@intCast(inst.arch_op));
+            switch (op) {
+                .entry_args => {
+                    // Inputs are already in fixed ABI regs `gp[0..]`, `fp[0..]`.
+                },
+                .mov_imm => {
+                    gp[regs[0].index()] = inst.payload;
+                },
+                .fmov_imm => {
+                    fp[regs[0].index()] = inst.payload;
+                },
+                .add2 => {
+                    const a = gp[regs[1].index()];
+                    const b = gp[regs[2].index()];
+                    gp[regs[0].index()] = a +% b;
+                },
+                .sub2 => {
+                    const a = gp[regs[1].index()];
+                    const b = gp[regs[2].index()];
+                    gp[regs[0].index()] = a -% b;
+                },
+                .mul2 => {
+                    const a = gp[regs[1].index()];
+                    const b = gp[regs[2].index()];
+                    gp[regs[0].index()] = a *% b;
+                },
+                .add3 => {
+                    const a = gp[regs[1].index()];
+                    const b = gp[regs[2].index()];
+                    gp[regs[0].index()] = a +% b;
+                },
+                .madd3 => {
+                    const a = gp[regs[1].index()];
+                    const b = gp[regs[2].index()];
+                    const c = gp[regs[3].index()];
+                    gp[regs[0].index()] = a *% b +% c;
+                },
+                .early_mix => {
+                    // Intentionally writes early_def BEFORE reading use1 to catch aliasing bugs!
+                    const a = gp[regs[1].index()];
+                    gp[regs[0].index()] = a ^ 0x55;
+                    const b = gp[regs[2].index()];
+                    gp[regs[0].index()] = gp[regs[0].index()] +% (b *% 7);
+                },
+                .divmod => {
+                    const num = gp[regs[2].index()];
+                    const den = gp[regs[3].index()];
+                    poisonMask(&gp, inst.clobbers_gp, POISON);
+                    gp[regs[0].index()] = num / den;
+                    gp[regs[1].index()] = num % den;
+                },
+                .call_fn => {
+                    const a = gp[regs[1].index()];
+                    const b = gp[regs[2].index()];
+                    poisonMask(&gp, inst.clobbers_gp, POISON);
+                    poisonMask(&fp, inst.clobbers_fp, POISON);
+                    gp[regs[0].index()] = a *% 10 +% b;
+                },
+                .fadd3 => {
+                    const a = fp[regs[1].index()];
+                    const b = fp[regs[2].index()];
+                    fp[regs[0].index()] = a +% b;
+                },
+                .cmp_lt => {
+                    const a = gp[regs[1].index()];
+                    const b = gp[regs[2].index()];
+                    gp[regs[0].index()] = if (a < b) 1 else 0;
+                },
+                .br_if => {
+                    const c = gp[regs[0].index()];
+                    chosen_succ = if (c != 0) 0 else 1;
+                },
+                .jmp => {
+                    chosen_succ = 0;
+                },
+                .ret_gp => {
+                    return gp[regs[0].index()];
+                },
+                .ret_fp => {
+                    return fp[regs[0].index()];
+                },
+            }
+
+            execEdits(alloc.afterInstEdits(iid), &gp, &fp, spills);
+        }
+
+        // Trampoline or single-succ fallthrough block.
+        const si = chosen_succ orelse blk: {
+            try testing.expectEqual(@as(usize, 1), blk.succs.items.len);
+            break :blk 0;
+        };
+        const edge_eds = alloc.edgeEdits(cur_bb, si);
+        switch (regalloc.AllocResult.edgePlacement(vfunc, cur_bb)) {
+            .before_terminator => if (!ran_before_term_edge_edits) execEdits(edge_eds, &gp, &fp, spills),
+            .at_target_entry => pending_entry_edits = edge_eds,
+        }
+        cur_bb = blk.succs.items[si].target;
+    }
+    return error.InfiniteLoop;
+}
+
+fn poisonMask(regs: *[64]u64, mask: u64, poison: u64) void {
+    var m = mask;
+    while (m != 0) {
+        const idx: usize = @ctz(m);
+        m &= m - 1;
+        regs[idx] = poison;
+    }
+}
+
+test "M3: 2-address x86-style RA (heavy spill, tied reuse/preserve, fixed divmod, call clobbers, swap cycles)" {
+    const gpa = testing.allocator;
+    const r0 = mach.PhysReg.fromIndex(0);
+    const r1 = mach.PhysReg.fromIndex(1);
+    const r2 = mach.PhysReg.fromIndex(2);
+
+    // 1. Heavy pressure (6 live values in 4 GPRs) + 2-address tied ops + same-vreg add + divmod + call + early_def
+    {
+        var vf = mach.VFunc.init("x86_stress", mock_x86_target);
+        defer vf.deinit(gpa);
+
+        const bb0 = try vf.addBlock(gpa);
+        const a = try vf.addVReg(gpa, .gp, 8);
+        const b = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.entry_args), &.{
+            .{ .vreg = a, .kind = .def, .constraint = .{ .fixed = r0 } },
+            .{ .vreg = b, .kind = .def, .constraint = .{ .fixed = r1 } },
+        }, .{});
+
+        // Create 6 simultaneously live values (> 4 allocatable GPRs -> guarantees spills + evictions!).
+        const c1 = try vf.addVReg(gpa, .gp, 8);
+        const c2 = try vf.addVReg(gpa, .gp, 8);
+        const c3 = try vf.addVReg(gpa, .gp, 8);
+        const c4 = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.mov_imm), &.{.{ .vreg = c1, .kind = .def }}, .{ .payload = 11 });
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.mov_imm), &.{.{ .vreg = c2, .kind = .def }}, .{ .payload = 22 });
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.mov_imm), &.{.{ .vreg = c3, .kind = .def }}, .{ .payload = 33 });
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.mov_imm), &.{.{ .vreg = c4, .kind = .def }}, .{ .payload = 44 });
+
+        // 2-address tied add where `a` stays live after! (def0 tied to use0=op[1])
+        const ab = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.add2), &.{
+            .{ .vreg = ab, .kind = .def, .constraint = .{ .tied = 1 } },
+            .{ .vreg = a, .kind = .use },
+            .{ .vreg = b, .kind = .use },
+        }, .{});
+
+        // 2-address same-vreg add: `dbl = ab + ab` while `ab` also stays live.
+        const dbl = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.add2), &.{
+            .{ .vreg = dbl, .kind = .def, .constraint = .{ .tied = 1 } },
+            .{ .vreg = ab, .kind = .use },
+            .{ .vreg = ab, .kind = .use },
+        }, .{});
+
+        // Call with SWAPPED fixed ABI args: pass (b in r0, a in r1)! Clobbers caller-saved (r0, r1).
+        const call_res = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.call_fn), &.{
+            .{ .vreg = call_res, .kind = .def, .constraint = .{ .fixed = r0 } },
+            .{ .vreg = b, .kind = .use, .constraint = .{ .fixed = r0 } },
+            .{ .vreg = a, .kind = .use, .constraint = .{ .fixed = r1 } },
+        }, .{
+            .flags = .{ .is_call = true },
+            .clobbers_gp = mock_x86_target.gp_caller_saved,
+            .clobbers_fp = mock_x86_target.fp_caller_saved,
+        });
+
+        // Fixed-reg divmod: call_res (r0) / c1 (r2) -> quot(r0), rem(r1).
+        const quot = try vf.addVReg(gpa, .gp, 8);
+        const rem = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.divmod), &.{
+            .{ .vreg = quot, .kind = .def, .constraint = .{ .fixed = r0 } },
+            .{ .vreg = rem, .kind = .def, .constraint = .{ .fixed = r1 } },
+            .{ .vreg = call_res, .kind = .use, .constraint = .{ .fixed = r0 } },
+            .{ .vreg = c1, .kind = .use, .constraint = .{ .fixed = r2 } },
+        }, .{ .clobbers_gp = r0.mask() | r1.mask() });
+
+        // early_def test: must NOT alias c2 or c3!
+        const mixed = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.early_mix), &.{
+            .{ .vreg = mixed, .kind = .early_def },
+            .{ .vreg = c2, .kind = .use },
+            .{ .vreg = c3, .kind = .use },
+        }, .{});
+
+        // Sum EVERYTHING (forces all 6+ live values including pre-call a, b, c2, c3, c4, ab, dbl to survive!).
+        const s1 = try vf.addVReg(gpa, .gp, 8);
+        const s2 = try vf.addVReg(gpa, .gp, 8);
+        const s3 = try vf.addVReg(gpa, .gp, 8);
+        const s4 = try vf.addVReg(gpa, .gp, 8);
+        const s5 = try vf.addVReg(gpa, .gp, 8);
+        const s6 = try vf.addVReg(gpa, .gp, 8);
+        const s7 = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.add2), &.{ .{ .vreg = s1, .kind = .def, .constraint = .{ .tied = 1 } }, .{ .vreg = quot, .kind = .use }, .{ .vreg = rem, .kind = .use } }, .{});
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.add2), &.{ .{ .vreg = s2, .kind = .def, .constraint = .{ .tied = 1 } }, .{ .vreg = s1, .kind = .use }, .{ .vreg = mixed, .kind = .use } }, .{});
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.add2), &.{ .{ .vreg = s3, .kind = .def, .constraint = .{ .tied = 1 } }, .{ .vreg = s2, .kind = .use }, .{ .vreg = c4, .kind = .use } }, .{});
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.add2), &.{ .{ .vreg = s4, .kind = .def, .constraint = .{ .tied = 1 } }, .{ .vreg = s3, .kind = .use }, .{ .vreg = dbl, .kind = .use } }, .{});
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.add2), &.{ .{ .vreg = s5, .kind = .def, .constraint = .{ .tied = 1 } }, .{ .vreg = s4, .kind = .use }, .{ .vreg = ab, .kind = .use } }, .{});
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.add2), &.{ .{ .vreg = s6, .kind = .def, .constraint = .{ .tied = 1 } }, .{ .vreg = s5, .kind = .use }, .{ .vreg = a, .kind = .use } }, .{});
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.add2), &.{ .{ .vreg = s7, .kind = .def, .constraint = .{ .tied = 1 } }, .{ .vreg = s6, .kind = .use }, .{ .vreg = b, .kind = .use } }, .{});
+
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.ret_gp), &.{
+            .{ .vreg = s7, .kind = .use, .constraint = .{ .fixed = r0 } },
+        }, .{ .flags = .{ .is_terminator = true, .is_ret = true } });
+
+        var alloc = try regalloc.allocate(gpa, &vf);
+        defer alloc.deinit(gpa);
+
+        // Must have used callee-saved regs AND allocated spill slots under 4-GPR pressure!
+        try testing.expect(alloc.used_callee_saved_gp != 0);
+        try testing.expect(alloc.spill_slots.len > 0);
+
+        const got = try verifyAndRunAllocated(gpa, &vf, &alloc, &.{ 5, 17 }, &.{});
+        // Expected: a=5, b=17 -> ab=22, dbl=44, call=17*10+5=175, quot=175/11=15, rem=175%11=10,
+        // mixed=(22^0x55)+33*7 = 67+231 = 298, c4=44 -> sum = 15+10+298+44+44+22+5+17 = 455.
+        try testing.expectEqual(@as(u64, 455), got);
+    }
+
+    // 2. Loop with block-param swap cycle (including spill-to-spill swap!) + duplicate critical edge!
+    {
+        var vf = mach.VFunc.init("x86_loop_swap_and_dup_edge", mock_x86_target);
+        defer vf.deinit(gpa);
+
+        const bb0 = try vf.addBlock(gpa);
+        const bb_hdr = try vf.addBlock(gpa);
+        const bb_body = try vf.addBlock(gpa);
+        const bb_exit = try vf.addBlock(gpa);
+        vf.block(bb_hdr).loop_depth = 1;
+        vf.block(bb_body).loop_depth = 1;
+
+        const n = try vf.addVReg(gpa, .gp, 8);
+        const x0 = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.entry_args), &.{
+            .{ .vreg = n, .kind = .def, .constraint = .{ .fixed = r0 } },
+            .{ .vreg = x0, .kind = .def, .constraint = .{ .fixed = r1 } },
+        }, .{});
+        const zero = try vf.addVReg(gpa, .gp, 8);
+        const one = try vf.addVReg(gpa, .gp, 8);
+        const p2_init = try vf.addVReg(gpa, .gp, 8);
+        const p3_init = try vf.addVReg(gpa, .gp, 8);
+        const p4_init = try vf.addVReg(gpa, .gp, 8);
+        const p5_init = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.mov_imm), &.{.{ .vreg = zero, .kind = .def }}, .{ .payload = 0 });
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.mov_imm), &.{.{ .vreg = one, .kind = .def }}, .{ .payload = 1 });
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.mov_imm), &.{.{ .vreg = p2_init, .kind = .def }}, .{ .payload = 100 });
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.mov_imm), &.{.{ .vreg = p3_init, .kind = .def }}, .{ .payload = 200 });
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.mov_imm), &.{.{ .vreg = p4_init, .kind = .def }}, .{ .payload = 300 });
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.mov_imm), &.{.{ .vreg = p5_init, .kind = .def }}, .{ .payload = 400 });
+
+        // 6 loop-carried params (> 4 GPRs -> guarantees spilled loop params swapped on backedge!).
+        const i_p = try vf.addBlockParam(gpa, bb_hdr, .gp, 8);
+        const a_p = try vf.addBlockParam(gpa, bb_hdr, .gp, 8);
+        const b_p = try vf.addBlockParam(gpa, bb_hdr, .gp, 8);
+        const c_p = try vf.addBlockParam(gpa, bb_hdr, .gp, 8);
+        const d_p = try vf.addBlockParam(gpa, bb_hdr, .gp, 8);
+        const e_p = try vf.addBlockParam(gpa, bb_hdr, .gp, 8);
+
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.jmp), &.{}, .{ .flags = .{ .is_terminator = true } });
+        try vf.addEdge(gpa, bb0, bb_hdr, &.{ zero, x0, p2_init, p3_init, p4_init, p5_init });
+
+        const cond = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb_hdr, @backingInt(MockOp.cmp_lt), &.{
+            .{ .vreg = cond, .kind = .def },
+            .{ .vreg = i_p, .kind = .use },
+            .{ .vreg = n, .kind = .use },
+        }, .{});
+        _ = try vf.appendInst(gpa, bb_hdr, @backingInt(MockOp.br_if), &.{
+            .{ .vreg = cond, .kind = .use },
+        }, .{ .flags = .{ .is_terminator = true } });
+        try vf.addEdge(gpa, bb_hdr, bb_body, &.{});
+        try vf.addEdge(gpa, bb_hdr, bb_exit, &.{ a_p, b_p });
+
+        // Body: increment i, rotate (a,b,c,d,e) -> (b,c,d,e,a+1) on backedge!
+        const i_next = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb_body, @backingInt(MockOp.add2), &.{
+            .{ .vreg = i_next, .kind = .def, .constraint = .{ .tied = 1 } },
+            .{ .vreg = i_p, .kind = .use },
+            .{ .vreg = one, .kind = .use },
+        }, .{});
+        const a_plus = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb_body, @backingInt(MockOp.add2), &.{
+            .{ .vreg = a_plus, .kind = .def, .constraint = .{ .tied = 1 } },
+            .{ .vreg = a_p, .kind = .use },
+            .{ .vreg = one, .kind = .use },
+        }, .{});
+        // Rotate 5-cycle across reg + spill locations!
+        _ = try vf.appendInst(gpa, bb_body, @backingInt(MockOp.jmp), &.{}, .{ .flags = .{ .is_terminator = true } });
+        try vf.addEdge(gpa, bb_body, bb_hdr, &.{ i_next, b_p, c_p, d_p, e_p, a_plus });
+
+        // Exit: return (out_a * 1000 + out_b).
+        const out_a = try vf.addBlockParam(gpa, bb_exit, .gp, 8);
+        const out_b = try vf.addBlockParam(gpa, bb_exit, .gp, 8);
+        const k1000 = try vf.addVReg(gpa, .gp, 8);
+        const scaled = try vf.addVReg(gpa, .gp, 8);
+        const total = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb_exit, @backingInt(MockOp.mov_imm), &.{.{ .vreg = k1000, .kind = .def }}, .{ .payload = 1000 });
+        _ = try vf.appendInst(gpa, bb_exit, @backingInt(MockOp.mul2), &.{ .{ .vreg = scaled, .kind = .def, .constraint = .{ .tied = 1 } }, .{ .vreg = out_a, .kind = .use }, .{ .vreg = k1000, .kind = .use } }, .{});
+        _ = try vf.appendInst(gpa, bb_exit, @backingInt(MockOp.add2), &.{ .{ .vreg = total, .kind = .def, .constraint = .{ .tied = 1 } }, .{ .vreg = scaled, .kind = .use }, .{ .vreg = out_b, .kind = .use } }, .{});
+        _ = try vf.appendInst(gpa, bb_exit, @backingInt(MockOp.ret_gp), &.{
+            .{ .vreg = total, .kind = .use, .constraint = .{ .fixed = r0 } },
+        }, .{ .flags = .{ .is_terminator = true, .is_ret = true } });
+
+        var alloc = try regalloc.allocate(gpa, &vf);
+        defer alloc.deinit(gpa);
+
+        // Start: (50, 100, 200, 300, 400). After 7 iterations of (b, c, d, e, a+1):
+        // iter 1: (100, 200, 300, 400, 51)
+        // iter 2: (200, 300, 400, 51, 101)
+        // iter 3: (300, 400, 51, 101, 201)
+        // iter 4: (400, 51, 101, 201, 301)
+        // iter 5: (51, 101, 201, 301, 401)
+        // iter 6: (101, 201, 301, 401, 52)
+        // iter 7: (201, 301, 401, 52, 102) -> out_a=201, out_b=301 -> 201301!
+        const got = try verifyAndRunAllocated(gpa, &vf, &alloc, &.{ 7, 50 }, &.{});
+        try testing.expectEqual(@as(u64, 201301), got);
+    }
+
+    // 3. Duplicate critical edge `br_if cond, join(x, y), join(y, x)`!
+    {
+        var vf = mach.VFunc.init("dup_critical_edge", mock_x86_target);
+        defer vf.deinit(gpa);
+
+        const bb0 = try vf.addBlock(gpa);
+        const bb_join = try vf.addBlock(gpa);
+        const cond = try vf.addVReg(gpa, .gp, 8);
+        const x = try vf.addVReg(gpa, .gp, 8);
+        const y = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.entry_args), &.{
+            .{ .vreg = cond, .kind = .def, .constraint = .{ .fixed = r0 } },
+            .{ .vreg = x, .kind = .def, .constraint = .{ .fixed = r1 } },
+            .{ .vreg = y, .kind = .def, .constraint = .{ .fixed = r2 } },
+        }, .{});
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.br_if), &.{
+            .{ .vreg = cond, .kind = .use },
+        }, .{ .flags = .{ .is_terminator = true } });
+
+        const ja = try vf.addBlockParam(gpa, bb_join, .gp, 8);
+        const jb = try vf.addBlockParam(gpa, bb_join, .gp, 8);
+        try vf.addEdge(gpa, bb0, bb_join, &.{ x, y });
+        try vf.addEdge(gpa, bb0, bb_join, &.{ y, x });
+
+        const res = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb_join, @backingInt(MockOp.sub2), &.{
+            .{ .vreg = res, .kind = .def, .constraint = .{ .tied = 1 } },
+            .{ .vreg = ja, .kind = .use },
+            .{ .vreg = jb, .kind = .use },
+        }, .{});
+        _ = try vf.appendInst(gpa, bb_join, @backingInt(MockOp.ret_gp), &.{
+            .{ .vreg = res, .kind = .use, .constraint = .{ .fixed = r0 } },
+        }, .{ .flags = .{ .is_terminator = true, .is_ret = true } });
+
+        var alloc = try regalloc.allocate(gpa, &vf);
+        defer alloc.deinit(gpa);
+
+        // Both duplicate edges must have been split into trampoline blocks!
+        try testing.expectEqual(@as(usize, 4), vf.blocks.items.len);
+        try testing.expectEqual(@as(u64, 30), try verifyAndRunAllocated(gpa, &vf, &alloc, &.{ 1, 50, 20 }, &.{}));
+        try testing.expectEqual(@as(u64, 0 -% @as(u64, 30)), try verifyAndRunAllocated(gpa, &vf, &alloc, &.{ 0, 50, 20 }, &.{}));
+    }
+}
+
+test "M3: 3-address ARM64-style RA (3-input madd3 all spilled, mixed GP+FP loop, call)" {
+    const gpa = testing.allocator;
+    const r0 = mach.PhysReg.fromIndex(0);
+    const r1 = mach.PhysReg.fromIndex(1);
+    const f0 = mach.PhysReg.fromIndex(0);
+
+    var vf = mach.VFunc.init("arm64_3addr_mixed_gp_fp", mock_arm64_target);
+    defer vf.deinit(gpa);
+
+    const bb0 = try vf.addBlock(gpa);
+    const bb_hdr = try vf.addBlock(gpa);
+    const bb_exit = try vf.addBlock(gpa);
+    vf.block(bb_hdr).loop_depth = 1;
+
+    const n = try vf.addVReg(gpa, .gp, 8);
+    const base = try vf.addVReg(gpa, .gp, 8);
+    const fp_init = try vf.addVReg(gpa, .fp, 8);
+    _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.entry_args), &.{
+        .{ .vreg = n, .kind = .def, .constraint = .{ .fixed = r0 } },
+        .{ .vreg = base, .kind = .def, .constraint = .{ .fixed = r1 } },
+        .{ .vreg = fp_init, .kind = .def, .constraint = .{ .fixed = f0 } },
+    }, .{});
+
+    // Create 7 GP constants (> 6 ARM64 mock GPRs) so some MUST spill, then feed 3 of them into `madd3`.
+    var cs: [7]mach.VReg = undefined;
+    for (0..7) |i| {
+        cs[i] = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.mov_imm), &.{
+            .{ .vreg = cs[i], .kind = .def },
+        }, .{ .payload = @intCast(i + 2) });
+    }
+    const fstep = try vf.addVReg(gpa, .fp, 8);
+    _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.fmov_imm), &.{.{ .vreg = fstep, .kind = .def }}, .{ .payload = 3 });
+
+    const zero = try vf.addVReg(gpa, .gp, 8);
+    const one = try vf.addVReg(gpa, .gp, 8);
+    _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.mov_imm), &.{.{ .vreg = zero, .kind = .def }}, .{ .payload = 0 });
+    _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.mov_imm), &.{.{ .vreg = one, .kind = .def }}, .{ .payload = 1 });
+
+    // Call clobbers r0..r2 and f0..f1; fp_init, fstep, n, base, cs[0..7] all live across it!
+    const c_res = try vf.addVReg(gpa, .gp, 8);
+    _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.call_fn), &.{
+        .{ .vreg = c_res, .kind = .def, .constraint = .{ .fixed = r0 } },
+        .{ .vreg = base, .kind = .use, .constraint = .{ .fixed = r0 } },
+        .{ .vreg = cs[0], .kind = .use, .constraint = .{ .fixed = r1 } },
+    }, .{
+        .flags = .{ .is_call = true },
+        .clobbers_gp = mock_arm64_target.gp_caller_saved,
+        .clobbers_fp = mock_arm64_target.fp_caller_saved,
+    });
+
+    // 3-input 3-address madd3 using values that were forced to spill!
+    const m1 = try vf.addVReg(gpa, .gp, 8);
+    const m2 = try vf.addVReg(gpa, .gp, 8);
+    _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.madd3), &.{
+        .{ .vreg = m1, .kind = .def },
+        .{ .vreg = cs[4], .kind = .use },
+        .{ .vreg = cs[5], .kind = .use },
+        .{ .vreg = cs[6], .kind = .use },
+    }, .{});
+    _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.madd3), &.{
+        .{ .vreg = m2, .kind = .def },
+        .{ .vreg = cs[1], .kind = .use },
+        .{ .vreg = cs[2], .kind = .use },
+        .{ .vreg = cs[3], .kind = .use },
+    }, .{});
+    const init_sum = try vf.addVReg(gpa, .gp, 8);
+    const init_sum2 = try vf.addVReg(gpa, .gp, 8);
+    _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.add3), &.{ .{ .vreg = init_sum, .kind = .def }, .{ .vreg = m1, .kind = .use }, .{ .vreg = m2, .kind = .use } }, .{});
+    _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.add3), &.{ .{ .vreg = init_sum2, .kind = .def }, .{ .vreg = init_sum, .kind = .use }, .{ .vreg = c_res, .kind = .use } }, .{});
+
+    const i_p = try vf.addBlockParam(gpa, bb_hdr, .gp, 8);
+    const g_acc = try vf.addBlockParam(gpa, bb_hdr, .gp, 8);
+    const f_acc = try vf.addBlockParam(gpa, bb_hdr, .fp, 8);
+
+    _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.jmp), &.{}, .{ .flags = .{ .is_terminator = true } });
+    try vf.addEdge(gpa, bb0, bb_hdr, &.{ zero, init_sum2, fp_init });
+
+    // Self-loop with mixed GP + FP accumulators!
+    const g_next = try vf.addVReg(gpa, .gp, 8);
+    const f_next = try vf.addVReg(gpa, .fp, 8);
+    const i_next = try vf.addVReg(gpa, .gp, 8);
+    const cond = try vf.addVReg(gpa, .gp, 8);
+    _ = try vf.appendInst(gpa, bb_hdr, @backingInt(MockOp.add3), &.{ .{ .vreg = g_next, .kind = .def }, .{ .vreg = g_acc, .kind = .use }, .{ .vreg = i_p, .kind = .use } }, .{});
+    _ = try vf.appendInst(gpa, bb_hdr, @backingInt(MockOp.fadd3), &.{ .{ .vreg = f_next, .kind = .def }, .{ .vreg = f_acc, .kind = .use }, .{ .vreg = fstep, .kind = .use } }, .{});
+    _ = try vf.appendInst(gpa, bb_hdr, @backingInt(MockOp.add3), &.{ .{ .vreg = i_next, .kind = .def }, .{ .vreg = i_p, .kind = .use }, .{ .vreg = one, .kind = .use } }, .{});
+    _ = try vf.appendInst(gpa, bb_hdr, @backingInt(MockOp.cmp_lt), &.{ .{ .vreg = cond, .kind = .def }, .{ .vreg = i_next, .kind = .use }, .{ .vreg = n, .kind = .use } }, .{});
+    _ = try vf.appendInst(gpa, bb_hdr, @backingInt(MockOp.br_if), &.{.{ .vreg = cond, .kind = .use }}, .{ .flags = .{ .is_terminator = true } });
+    try vf.addEdge(gpa, bb_hdr, bb_hdr, &.{ i_next, g_next, f_next });
+    try vf.addEdge(gpa, bb_hdr, bb_exit, &.{f_next});
+
+    const f_out = try vf.addBlockParam(gpa, bb_exit, .fp, 8);
+    _ = try vf.appendInst(gpa, bb_exit, @backingInt(MockOp.ret_fp), &.{
+        .{ .vreg = f_out, .kind = .use, .constraint = .{ .fixed = f0 } },
+    }, .{ .flags = .{ .is_terminator = true, .is_ret = true } });
+
+    var alloc = try regalloc.allocate(gpa, &vf);
+    defer alloc.deinit(gpa);
+
+    try testing.expect(alloc.used_callee_saved_fp != 0);
+    // fp_init=100, n=5 iterations adding fstep=3 -> 115!
+    const got = try verifyAndRunAllocated(gpa, &vf, &alloc, &.{ 5, 7 }, &.{100});
+    try testing.expectEqual(@as(u64, 115), got);
+}
+
+test "M3: TargetDesc validation, parallel-copy spill-only cycle, and negative checks" {
+    const gpa = testing.allocator;
+
+    // Invalid TargetDesc: scratch overlaps allocatable
+    {
+        var bad = mock_x86_target;
+        bad.scratch_gp = mach.PhysReg.fromIndex(0);
+        try testing.expectError(error.InvalidTargetDesc, bad.validate());
+    }
+    // Invalid TargetDesc: caller/callee overlap
+    {
+        var bad = mock_x86_target;
+        bad.gp_callee_saved |= 1;
+        try testing.expectError(error.InvalidTargetDesc, bad.validate());
+    }
+    // Direct unit test of pure spill-to-spill 3-cycle in resolveParallelCopies!
+    {
+        var slots: std.ArrayListUnmanaged(regalloc.SpillSlotInfo) = .empty;
+        defer slots.deinit(gpa);
+        try slots.appendSlice(gpa, &.{
+            .{ .size = 8, .alignment = 8 },
+            .{ .size = 8, .alignment = 8 },
+            .{ .size = 8, .alignment = 8 },
+        });
+        var tmp_slot: mach.SpillSlot = .none;
+        var edits: std.ArrayListUnmanaged(regalloc.Edit) = .empty;
+        defer edits.deinit(gpa);
+
+        const s0 = mach.SpillSlot.fromIndex(0);
+        const s1 = mach.SpillSlot.fromIndex(1);
+        const s2 = mach.SpillSlot.fromIndex(2);
+        try regalloc.resolveParallelCopies(gpa, mock_x86_target, &.{
+            .{ .class = .gp, .dst = .{ .spill = s0 }, .src = .{ .spill = s1 }, .byte_size = 8 },
+            .{ .class = .gp, .dst = .{ .spill = s1 }, .src = .{ .spill = s2 }, .byte_size = 8 },
+            .{ .class = .gp, .dst = .{ .spill = s2 }, .src = .{ .spill = s0 }, .byte_size = 8 },
+        }, &slots, &tmp_slot, &edits);
+
+        // Execute edits on concrete spill memory and verify exact 3-cycle rotation!
+        var gp: [64]u64 = @splat(0);
+        var fp: [64]u64 = @splat(0);
+        const mem = try gpa.alloc(u64, slots.items.len);
+        defer gpa.free(mem);
+        mem[0] = 111;
+        mem[1] = 222;
+        mem[2] = 333;
+        execEdits(edits.items, &gp, &fp, mem);
+        try testing.expectEqual(@as(u64, 222), mem[0]);
+        try testing.expectEqual(@as(u64, 333), mem[1]);
+        try testing.expectEqual(@as(u64, 111), mem[2]);
+    }
+    // Negative: tied constraint pointing to non-use operand
+    {
+        var vf = mach.VFunc.init("bad_tied", mock_x86_target);
+        defer vf.deinit(gpa);
+        const bb0 = try vf.addBlock(gpa);
+        const v0 = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.add2), &.{
+            .{ .vreg = v0, .kind = .def, .constraint = .{ .tied = 0 } },
+        }, .{});
+        try testing.expectError(error.InvalidOperand, regalloc.allocate(gpa, &vf));
+    }
+}
+
+test "M3: Neon adversarial review regressions (all 7 findings)" {
+    const gpa = testing.allocator;
+    const r0 = mach.PhysReg.fromIndex(0);
+    const r1 = mach.PhysReg.fromIndex(1);
+    const r2 = mach.PhysReg.fromIndex(2);
+    const r3 = mach.PhysReg.fromIndex(3);
+    const r4_scratch = mock_x86_target.scratch_gp;
+
+    // Finding 1: resolveParallelCopies must NOT overwrite src before writing dst == scratch!
+    {
+        var slots: std.ArrayListUnmanaged(regalloc.SpillSlotInfo) = .empty;
+        defer slots.deinit(gpa);
+        try slots.append(gpa, .{ .size = 8, .alignment = 8 });
+        var tmp_slot: mach.SpillSlot = .none;
+        var edits: std.ArrayListUnmanaged(regalloc.Edit) = .empty;
+        defer edits.deinit(gpa);
+
+        // r0 <- spill0, scratch <- r0: scratch MUST get old r0 (100), r0 MUST get spill0 (200)!
+        try regalloc.resolveParallelCopies(gpa, mock_x86_target, &.{
+            .{ .class = .gp, .dst = .{ .reg = r0 }, .src = .{ .spill = mach.SpillSlot.fromIndex(0) }, .byte_size = 8 },
+            .{ .class = .gp, .dst = .{ .reg = r4_scratch }, .src = .{ .reg = r0 }, .byte_size = 8 },
+        }, &slots, &tmp_slot, &edits);
+
+        var gp: [64]u64 = @splat(0);
+        var fp: [64]u64 = @splat(0);
+        const mem = try gpa.alloc(u64, slots.items.len);
+        defer gpa.free(mem);
+        gp[0] = 100;
+        mem[0] = 200;
+        execEdits(edits.items, &gp, &fp, mem);
+        try testing.expectEqual(@as(u64, 200), gp[0]);
+        try testing.expectEqual(@as(u64, 100), gp[r4_scratch.index()]);
+    }
+    {
+        // Cycle r0 <-> r1 PLUS scratch <- r0!
+        var slots: std.ArrayListUnmanaged(regalloc.SpillSlotInfo) = .empty;
+        defer slots.deinit(gpa);
+        var tmp_slot: mach.SpillSlot = .none;
+        var edits: std.ArrayListUnmanaged(regalloc.Edit) = .empty;
+        defer edits.deinit(gpa);
+
+        try regalloc.resolveParallelCopies(gpa, mock_x86_target, &.{
+            .{ .class = .gp, .dst = .{ .reg = r0 }, .src = .{ .reg = r1 }, .byte_size = 8 },
+            .{ .class = .gp, .dst = .{ .reg = r1 }, .src = .{ .reg = r0 }, .byte_size = 8 },
+            .{ .class = .gp, .dst = .{ .reg = r4_scratch }, .src = .{ .reg = r0 }, .byte_size = 8 },
+        }, &slots, &tmp_slot, &edits);
+
+        var gp: [64]u64 = @splat(0);
+        var fp: [64]u64 = @splat(0);
+        const mem = try gpa.alloc(u64, @max(slots.items.len, 1));
+        defer gpa.free(mem);
+        gp[0] = 11;
+        gp[1] = 22;
+        execEdits(edits.items, &gp, &fp, mem);
+        try testing.expectEqual(@as(u64, 22), gp[0]);
+        try testing.expectEqual(@as(u64, 11), gp[1]);
+        try testing.expectEqual(@as(u64, 11), gp[r4_scratch.index()]);
+    }
+
+    // Finding 2: early_def must NOT be assigned a register clobbered by its own instruction!
+    {
+        var vf = mach.VFunc.init("early_def_clobber", mock_x86_target);
+        defer vf.deinit(gpa);
+        const bb0 = try vf.addBlock(gpa);
+        const a = try vf.addVReg(gpa, .gp, 8);
+        const b = try vf.addVReg(gpa, .gp, 8);
+        const out = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.entry_args), &.{
+            .{ .vreg = a, .kind = .def, .constraint = .{ .fixed = r0 } },
+            .{ .vreg = b, .kind = .def, .constraint = .{ .fixed = r1 } },
+        }, .{});
+        // Clobbers r0, r1, r2 — only r3 is safe for early_def `out`!
+        const mix_id = try vf.appendInst(gpa, bb0, @backingInt(MockOp.early_mix), &.{
+            .{ .vreg = out, .kind = .early_def },
+            .{ .vreg = a, .kind = .use },
+            .{ .vreg = b, .kind = .use },
+        }, .{ .clobbers_gp = r0.mask() | r1.mask() | r2.mask() });
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.ret_gp), &.{
+            .{ .vreg = out, .kind = .use, .constraint = .{ .fixed = r0 } },
+        }, .{ .flags = .{ .is_terminator = true, .is_ret = true } });
+
+        var alloc = try regalloc.allocate(gpa, &vf);
+        defer alloc.deinit(gpa);
+        const mix_op_start = vf.insts.items[mix_id.index()].operands.start;
+        try testing.expectEqual(r3, alloc.operand_regs[mix_op_start]);
+        try testing.expectEqual(@as(u64, (10 ^ 0x55) + 3 * 7), try verifyAndRunAllocated(gpa, &vf, &alloc, &.{ 10, 3 }, &.{}));
+    }
+
+    // Finding 3: used_callee_saved_gp must include callee-saved regs clobbered via inst.clobbers_gp!
+    {
+        var vf = mach.VFunc.init("clobber_callee_saved", mock_x86_target);
+        defer vf.deinit(gpa);
+        const bb0 = try vf.addBlock(gpa);
+        const a = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.mov_imm), &.{
+            .{ .vreg = a, .kind = .def, .constraint = .{ .fixed = r0 } },
+        }, .{ .payload = 7, .clobbers_gp = r3.mask() }); // r3 is callee-saved!
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.ret_gp), &.{
+            .{ .vreg = a, .kind = .use, .constraint = .{ .fixed = r0 } },
+        }, .{ .flags = .{ .is_terminator = true, .is_ret = true } });
+
+        var alloc = try regalloc.allocate(gpa, &vf);
+        defer alloc.deinit(gpa);
+        try testing.expect((alloc.used_callee_saved_gp & r3.mask()) != 0);
+    }
+
+    // Finding 4: splitCriticalEdges must count implicit function-entry edge into bb0!
+    {
+        var vf = mach.VFunc.init("backedge_to_bb0", mock_x86_target);
+        defer vf.deinit(gpa);
+        const bb0 = try vf.addBlock(gpa);
+        const bb_exit = try vf.addBlock(gpa);
+        const c = try vf.addBlockParam(gpa, bb0, .gp, 8);
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.br_if), &.{
+            .{ .vreg = c, .kind = .use },
+        }, .{ .flags = .{ .is_terminator = true } });
+        try vf.addEdge(gpa, bb0, bb0, &.{c});
+        try vf.addEdge(gpa, bb0, bb_exit, &.{});
+        const zero = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb_exit, @backingInt(MockOp.mov_imm), &.{.{ .vreg = zero, .kind = .def }}, .{ .payload = 0 });
+        _ = try vf.appendInst(gpa, bb_exit, @backingInt(MockOp.ret_gp), &.{
+            .{ .vreg = zero, .kind = .use, .constraint = .{ .fixed = r0 } },
+        }, .{ .flags = .{ .is_terminator = true, .is_ret = true } });
+
+        const splits = try mach.splitCriticalEdges(gpa, &vf);
+        try testing.expectEqual(@as(u32, 1), splits);
+        try testing.expect(vf.blockConst(bb0).succs.items[0].target != bb0);
+    }
+
+    // Finding 5: u32 addition overflow in validateVFunc must return error, not panic/wrap!
+    {
+        var vf = mach.VFunc.init("u32_overflow_ops", mock_x86_target);
+        defer vf.deinit(gpa);
+        const bb0 = try vf.addBlock(gpa);
+        try vf.insts.append(gpa, .{
+            .arch_op = @backingInt(MockOp.jmp),
+            .operands = .{ .start = std.math.maxInt(u32), .len = 2 },
+        });
+        try vf.block(bb0).insts.append(gpa, mach.VInstId.fromIndex(0));
+        try testing.expectError(error.InvalidOperand, regalloc.allocate(gpa, &vf));
+    }
+    {
+        var vf = mach.VFunc.init("u32_overflow_edge", mock_x86_target);
+        defer vf.deinit(gpa);
+        const bb0 = try vf.addBlock(gpa);
+        try vf.block(bb0).succs.append(gpa, .{
+            .target = bb0,
+            .args = .{ .start = std.math.maxInt(u32), .len = 2 },
+        });
+        try testing.expectError(error.InvalidEdge, regalloc.allocate(gpa, &vf));
+    }
+
+    // Finding 6: 1-succ block whose terminator has `.use` operands + non-empty edge_args must split!
+    {
+        var vf = mach.VFunc.init("single_succ_term_use", mock_x86_target);
+        defer vf.deinit(gpa);
+        const bb0 = try vf.addBlock(gpa);
+        const bb1 = try vf.addBlock(gpa);
+        const x = try vf.addVReg(gpa, .gp, 8);
+        const p = try vf.addBlockParam(gpa, bb1, .gp, 8);
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.mov_imm), &.{.{ .vreg = x, .kind = .def }}, .{ .payload = 1 });
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.br_if), &.{.{ .vreg = x, .kind = .use }}, .{ .flags = .{ .is_terminator = true } });
+        try vf.addEdge(gpa, bb0, bb1, &.{x});
+        _ = try vf.appendInst(gpa, bb1, @backingInt(MockOp.ret_gp), &.{
+            .{ .vreg = p, .kind = .use, .constraint = .{ .fixed = r0 } },
+        }, .{ .flags = .{ .is_terminator = true, .is_ret = true } });
+
+        const splits = try mach.splitCriticalEdges(gpa, &vf);
+        try testing.expectEqual(@as(u32, 1), splits);
+        try testing.expect(vf.blockConst(bb0).succs.items[0].target != bb1);
+    }
+
+    // Finding 7: validateVFunc must reject tied-to-fixed vs fixed-def collision AND duplicate def of same VReg (before mutating vfunc)!
+    {
+        var vf = mach.VFunc.init("tied_fixed_def_collision", mock_x86_target);
+        defer vf.deinit(gpa);
+        const bb0 = try vf.addBlock(gpa);
+        const bb1 = try vf.addBlock(gpa);
+        const in0 = try vf.addVReg(gpa, .gp, 8);
+        const d1 = try vf.addVReg(gpa, .gp, 8);
+        const d2 = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.mov_imm), &.{.{ .vreg = in0, .kind = .def }}, .{ .payload = 1 });
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.divmod), &.{
+            .{ .vreg = d1, .kind = .def, .constraint = .{ .fixed = r0 } },
+            .{ .vreg = in0, .kind = .use, .constraint = .{ .fixed = r0 } },
+            .{ .vreg = d2, .kind = .def, .constraint = .{ .tied = 1 } },
+        }, .{});
+        try vf.addEdge(gpa, bb0, bb1, &.{});
+        try vf.addEdge(gpa, bb0, bb1, &.{});
+        const blocks_before = vf.blocks.items.len;
+        try testing.expectError(error.InvalidOperand, regalloc.allocate(gpa, &vf));
+        try testing.expectEqual(blocks_before, vf.blocks.items.len); // must not mutate vfunc!
+    }
+    {
+        var vf = mach.VFunc.init("dup_def_same_vreg", mock_x86_target);
+        defer vf.deinit(gpa);
+        const bb0 = try vf.addBlock(gpa);
+        const v0 = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.entry_args), &.{
+            .{ .vreg = v0, .kind = .def, .constraint = .{ .fixed = r0 } },
+            .{ .vreg = v0, .kind = .def, .constraint = .{ .fixed = r1 } },
+        }, .{});
+        try testing.expectError(error.InvalidOperand, regalloc.allocate(gpa, &vf));
     }
 }
