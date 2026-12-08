@@ -154,7 +154,7 @@ pinned_ssa_pair: std.AutoHashMapUnmanaged(Air.Inst.Index, [2]Register) = .empty,
 /// Callee-saved GPR pinned to hold the indirect return pointer (`ret_mcv.long`).
 pinned_ret_ptr: ?Register = null,
 /// Maximum number of callee-saved GPRs to pin in this function (reduced on OutOfRegisters retry).
-max_pinned_regs: usize = 5,
+max_pinned_regs: usize = 8,
 
 /// Generation of the current scope, increments by 1 for every entered scope.
 scope_generation: u32 = 0,
@@ -1012,7 +1012,7 @@ pub fn generate(
     air: *const Air,
     liveness: *const ?Air.Liveness,
 ) codegen.Error!Mir {
-    const budgets = [_]usize{ 5, 2, 0 };
+    const budgets = [_]usize{ 8, 5, 2, 0 };
     for (budgets) |budget| {
         return generateWithPinBudget(bin_file, pt, func_index, air, liveness, budget) catch |err| switch (err) {
             error.OutOfRegisters => continue,
@@ -3166,8 +3166,12 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
     try ctx.walk(cg.air.getMainBody(), 0);
     if (ctx.has_assembly) return;
 
-    // Build available callee-saved GPR pool (universal r12..r15 + 5th reg in leaf functions).
-    var avail_regs: [5]Register = undefined;
+    // Build available GPR pool:
+    // - In pure leaf functions (no calls/memcpy/atomics/asm/varargs), prepend up to 3
+    //   caller-saved GPRs (`r10`, `r9`, `r8`) not used by incoming args or return regs
+    //   (zero prologue push/pop overhead!).
+    // - Plus callee-saved GPRs (`r12..r15`, and `r11` in `.auto` or `rbx` in C ABI).
+    var avail_regs: [8]Register = undefined;
     var avail_len: usize = 0;
     const base_regs = [_]Register{ .r12, .r13, .r14, .r15 };
     for (base_regs) |reg| {
@@ -3185,6 +3189,31 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
         if (reg != cg.err_ret_trace_reg) {
             avail_regs[avail_len] = reg;
             avail_len += 1;
+        }
+    }
+    const is_pure_leaf = ctx.path_calls == 0 and !ctx.has_non_auto_call and
+        !ctx.has_non_c_call_or_atomic and !ctx.has_assembly and !fn_info.is_var_args;
+    if (is_pure_leaf and (cc == .auto or cc == .x86_64_sysv or cc == .x86_64_win)) {
+        const ret_ty = cg.fn_type.fnReturnType(zcu);
+        const ret_avoids_r8_r10 = cc != .auto or !ret_ty.hasRuntimeBits(zcu) or ret_ty.abiSize(zcu) <= 48;
+        if (ret_avoids_r8_r10) {
+            const leaf_regs = [_]Register{ .r10, .r9, .r8 };
+            for (leaf_regs) |reg| {
+                if (reg == cg.err_ret_trace_reg) continue;
+                var in_use = mcvUsesReg(cg.ret_mcv.long, reg) or mcvUsesReg(cg.ret_mcv.short, reg);
+                if (!in_use) {
+                    for (cg.args) |arg_mcv| {
+                        if (mcvUsesReg(arg_mcv, reg)) {
+                            in_use = true;
+                            break;
+                        }
+                    }
+                }
+                if (!in_use) {
+                    avail_regs[avail_len] = reg;
+                    avail_len += 1;
+                }
+            }
         }
     }
     if (avail_len > cg.max_pinned_regs) avail_len = cg.max_pinned_regs;
@@ -3242,9 +3271,9 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
 
     // Greedy interval coloring across avail_regs so disjoint sequential loops/branches share pinned regs!
     const Interval = struct { start: u32, end: u32 };
-    var reg_intervals: [5]std.ArrayList(Interval) = .{ .empty, .empty, .empty, .empty, .empty };
+    var reg_intervals: [8]std.ArrayList(Interval) = @splat(.empty);
     defer for (&reg_intervals) |*list| list.deinit(gpa);
-    var reg_used: [5]bool = .{ false, false, false, false, false };
+    var reg_used: [8]bool = @splat(false);
 
     for (cands.items) |cand| {
         if (cand.is_pair) {
@@ -3394,6 +3423,21 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
             }
         }
     }
+}
+
+fn mcvUsesReg(mcv: MCValue, reg: Register) bool {
+    const target_id = reg.id();
+    return switch (mcv) {
+        .register => |r| r.id() == target_id,
+        .register_pair => |rs| rs[0].id() == target_id or rs[1].id() == target_id,
+        .register_triple => |rs| rs[0].id() == target_id or rs[1].id() == target_id or rs[2].id() == target_id,
+        .register_quadruple, .register_tee => |rs| rs[0].id() == target_id or rs[1].id() == target_id or rs[2].id() == target_id or rs[3].id() == target_id,
+        .register_offset, .indirect => |ro| ro.reg.id() == target_id,
+        .register_overflow => |ro| ro.reg.id() == target_id,
+        .register_pair_overflow => |rpo| rpo.pair[0].id() == target_id or rpo.pair[1].id() == target_id,
+        .elementwise_gpr => true,
+        else => false,
+    };
 }
 
 fn checkInvariantsAfterAirInst(cg: *CodeGen) void {
@@ -187212,6 +187256,28 @@ const Temp = struct {
             while (try dst.toLea(cg) or try src.toLea(cg)) {} // `genConstMemcpy` wants these values to be address operands
             if (try cg.genConstMemcpy(dst.tracking(cg).short, src.tracking(cg).short, len)) {
                 return;
+            }
+            if (len <= 32) {
+                var locks: [8]?RegisterLock = @splat(null);
+                var lock_len: usize = 0;
+                for (dst.tracking(cg).getRegs()) |r| {
+                    if (lock_len < locks.len) {
+                        locks[lock_len] = cg.register_manager.lockReg(r);
+                        lock_len += 1;
+                    }
+                }
+                for (src.tracking(cg).getRegs()) |r| {
+                    if (lock_len < locks.len) {
+                        locks[lock_len] = cg.register_manager.lockReg(r);
+                        lock_len += 1;
+                    }
+                }
+                defer for (locks[0..lock_len]) |ml| if (ml) |l| cg.register_manager.unlockReg(l);
+                if (cg.register_manager.allocReg(null, abi.RegisterClass.gp)) |_| {
+                    if (try cg.genConstMemcpy(dst.tracking(cg).short, src.tracking(cg).short, len)) {
+                        return;
+                    }
+                } else |_| {}
             }
         }
         var temp = try cg.tempAllocReg(.usize, abi.RegisterClass.gp);

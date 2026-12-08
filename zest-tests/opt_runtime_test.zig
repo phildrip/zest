@@ -4359,3 +4359,167 @@ test "Push 4: leaf scalar FP XMM pinning, global-symbol SIB, switch bitmask, Wyh
     try testing.expectEqual(@as(u64, 10 + 10 + 15 + 7), loadCseReadAndMutate(&box, 5));
     try testing.expectEqual(@as(u64, 15), box.a);
 }
+
+// ============================================================================
+// Push 5: Cross-branch MemLoadMap (`ptr_elem_val`/`ptr_elem_ptr`) CSE,
+//         Leaf-function caller-saved GPR pinning (`r10`/`r9`/`r8`),
+//         `slice_ptr`/`ptr_elem_ptr` CSE, and small-copy `Temp.memcpy`
+// ============================================================================
+
+noinline fn crossBranchMemLoadCse(ptr: []u8, idx: usize, flag: bool, mutate: bool) u64 {
+    // Load before `if` via `ptr[0]` (`ptr_elem_val`) and `ptr[idx]`.
+    const a0: u64 = ptr[0];
+    const ai: u64 = ptr[idx];
+    var res: u64 = a0 +% ai;
+    if (flag) {
+        // Positive CSE: both `ptr[0]` and `ptr[idx]` must see the pre-branch values.
+        res +%= @as(u64, ptr[0]) *% 3 +% @as(u64, ptr[idx]) *% 5;
+    } else {
+        res +%= @as(u64, ptr[0]) *% 7 +% @as(u64, ptr[idx]) *% 11;
+    }
+    // Negative CSE: store inside `if` must invalidate subsequent loads!
+    if (mutate) {
+        ptr[0] = @truncate(a0 +% 13);
+        ptr[idx] = @truncate(ai +% 17);
+    }
+    res +%= @as(u64, ptr[0]) *% 19 +% @as(u64, ptr[idx]) *% 23;
+    return res;
+}
+
+noinline fn leafExtraGprPinningStress(n: usize, seed: u64) u64 {
+    var v0: u64 = seed ^ 0x1111;
+    var v1: u64 = seed +% 0x2222;
+    var v2: u64 = seed ^ 0x3333;
+    var v3: u64 = seed +% 0x4444;
+    var v4: u64 = seed ^ 0x5555;
+    var v5: u64 = seed +% 0x6666;
+    var v6: u64 = seed ^ 0x7777;
+    var v7: u64 = seed +% 0x8888;
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        const sh: u6 = @truncate((v0 ^ i) & 31);
+        const denom: u64 = (v1 & 0xFF) + 1;
+        const q = (v2 +% v3) / denom;
+        const prod: u128 = @as(u128, v4 | 1) * @as(u128, v5 | 1);
+        const hi: u64 = @truncate(prod >> 64);
+        const lo: u64 = @truncate(prod);
+        v0 = (v0 +% q) ^ (v6 << sh);
+        v1 = (v1 +% lo) ^ (v7 >> sh);
+        v2 +%= hi ^ v0;
+        v3 = (v3 *% 3) +% (v1 & 0xFFFF);
+        v4 ^= v2 +% 7;
+        v5 +%= v3 ^ 11;
+        v6 = (v6 +% v4) ^ (q << 1);
+        v7 = (v7 +% v5) ^ hi;
+    }
+    return v0 ^ v1 ^ v2 ^ v3 ^ v4 ^ v5 ^ v6 ^ v7;
+}
+
+const Push5Rec = struct {
+    key: u64,
+    val: u64,
+    tag: u32,
+    flags: u32,
+};
+
+noinline fn slicePtrAndPtrElemCseMerge(from: []const Push5Rec, into: []Push5Rec, mid: usize) u64 {
+    var ai: usize = 0;
+    var bi: usize = mid;
+    var di: usize = 0;
+    while (ai < mid and bi < from.len) {
+        if (from[ai].key <= from[bi].key) {
+            into[di] = from[ai];
+            ai += 1;
+        } else {
+            into[di] = from[bi];
+            bi += 1;
+        }
+        di += 1;
+    }
+    if (ai < mid) {
+        @memcpy(into[di..][0 .. mid - ai], from[ai..mid]);
+        di += mid - ai;
+    }
+    if (bi < from.len) {
+        @memcpy(into[di..][0 .. from.len - bi], from[bi..]);
+        di += from.len - bi;
+    }
+    var sum: u64 = 0;
+    for (into[0..di]) |r| sum +%= r.key ^ r.val ^ r.tag;
+    return sum;
+}
+
+noinline fn smallCopyUnderRegPressure(src: []const u8, dst: []u8, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) u64 {
+    // 1-byte and 6-byte copies with 6 live GPRs to exercise Temp.memcpy's fast path.
+    @memcpy(dst[0..1], src[0..1]);
+    @memcpy(dst[1..7], src[1..7]);
+    return (a +% b +% c +% d +% e +% f) ^ @as(u64, dst[0]) ^ (@as(u64, dst[6]) << 8);
+}
+
+test "Push 5: cross-branch MemLoadMap CSE, leaf GPR pinning, slice_ptr/ptr_elem_ptr CSE, small memcpy" {
+    // 1. Cross-branch MemLoadMap CSE (positive & negative invalidation)
+    var buf = [_]u8{ 10, 20, 30, 40 };
+    const r1 = crossBranchMemLoadCse(&buf, 2, true, false);
+    try testing.expectEqual(@as(u64, (10 + 30) + (10 * 3 + 30 * 5) + (10 * 19 + 30 * 23)), r1);
+    const r2 = crossBranchMemLoadCse(&buf, 2, false, true);
+    try testing.expectEqual(@as(u64, (10 + 30) + (10 * 7 + 30 * 11) + (23 * 19 + 47 * 23)), r2);
+    try testing.expectEqual(@as(u8, 23), buf[0]);
+    try testing.expectEqual(@as(u8, 47), buf[2]);
+
+    // 2. Leaf extra GPR pinning stress (8 hot vars + div + variable shift + u128 mul)
+    const got_leaf = leafExtraGprPinningStress(64, 0x123456789abcdef0);
+    // Compute reference via volatile-shielded loop
+    var rv0: u64 = 0x123456789abcdef0 ^ 0x1111;
+    var rv1: u64 = 0x123456789abcdef0 +% 0x2222;
+    var rv2: u64 = 0x123456789abcdef0 ^ 0x3333;
+    var rv3: u64 = 0x123456789abcdef0 +% 0x4444;
+    var rv4: u64 = 0x123456789abcdef0 ^ 0x5555;
+    var rv5: u64 = 0x123456789abcdef0 +% 0x6666;
+    var rv6: u64 = 0x123456789abcdef0 ^ 0x7777;
+    var rv7: u64 = 0x123456789abcdef0 +% 0x8888;
+    for (0..64) |i| {
+        const sh: u6 = @truncate((rv0 ^ i) & 31);
+        const denom: u64 = (rv1 & 0xFF) + 1;
+        const q = (rv2 +% rv3) / denom;
+        const prod: u128 = @as(u128, rv4 | 1) * @as(u128, rv5 | 1);
+        const hi: u64 = @truncate(prod >> 64);
+        const lo: u64 = @truncate(prod);
+        rv0 = (rv0 +% q) ^ (rv6 << sh);
+        rv1 = (rv1 +% lo) ^ (rv7 >> sh);
+        rv2 +%= hi ^ rv0;
+        rv3 = (rv3 *% 3) +% (rv1 & 0xFFFF);
+        rv4 ^= rv2 +% 7;
+        rv5 +%= rv3 ^ 11;
+        rv6 = (rv6 +% rv4) ^ (q << 1);
+        rv7 = (rv7 +% rv5) ^ hi;
+    }
+    try testing.expectEqual(rv0 ^ rv1 ^ rv2 ^ rv3 ^ rv4 ^ rv5 ^ rv6 ^ rv7, got_leaf);
+
+    // 3. slice_ptr / ptr_elem_ptr CSE merge
+    const src_recs = [_]Push5Rec{
+        .{ .key = 2, .val = 20, .tag = 1, .flags = 0 },
+        .{ .key = 5, .val = 50, .tag = 2, .flags = 0 },
+        .{ .key = 9, .val = 90, .tag = 3, .flags = 0 },
+        .{ .key = 1, .val = 10, .tag = 4, .flags = 0 },
+        .{ .key = 6, .val = 60, .tag = 5, .flags = 0 },
+        .{ .key = 8, .val = 80, .tag = 6, .flags = 0 },
+    };
+    var dst_recs: [6]Push5Rec = @splat(.{ .key = 0, .val = 0, .tag = 0, .flags = 0 });
+    const msum = slicePtrAndPtrElemCseMerge(&src_recs, &dst_recs, 3);
+    try testing.expectEqual(@as(u64, 1), dst_recs[0].key);
+    try testing.expectEqual(@as(u64, 2), dst_recs[1].key);
+    try testing.expectEqual(@as(u64, 5), dst_recs[2].key);
+    try testing.expectEqual(@as(u64, 6), dst_recs[3].key);
+    try testing.expectEqual(@as(u64, 8), dst_recs[4].key);
+    try testing.expectEqual(@as(u64, 9), dst_recs[5].key);
+    var exp_msum: u64 = 0;
+    for (src_recs) |r| exp_msum +%= r.key ^ r.val ^ r.tag;
+    try testing.expectEqual(exp_msum, msum);
+
+    // 4. Small copy under register pressure
+    const s_bytes = [_]u8{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77 };
+    var d_bytes: [7]u8 = @splat(0);
+    const sc = smallCopyUnderRegPressure(&s_bytes, &d_bytes, 1, 2, 3, 4, 5, 6);
+    try testing.expectEqual(@as(u64, 21 ^ 0x11 ^ (0x77 << 8)), sc);
+    try testing.expectEqualSlices(u8, &s_bytes, &d_bytes);
+}

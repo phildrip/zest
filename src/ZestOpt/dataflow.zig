@@ -362,9 +362,11 @@ const FieldKey = struct {
 const FieldKnownMap = std.AutoHashMapUnmanaged(FieldKey, Air.Inst.Ref);
 const FieldLastStoreMap = std.AutoHashMapUnmanaged(FieldKey, Air.Inst.Index);
 
-const AggFieldKey = struct {
-    val: Air.Inst.Index,
-    field: u32,
+const AggFieldKey = union(enum) {
+    agg_field: struct { val: Air.Inst.Index, field: u32 },
+    slice_ptr: Air.Inst.Index,
+    slice_len: Air.Inst.Index,
+    ptr_elem_ptr: struct { base: Air.Inst.Ref, idx: Air.Inst.Ref, ty: InternPool.Index },
 };
 const AggFieldKnownMap = std.AutoHashMapUnmanaged(AggFieldKey, Air.Inst.Ref);
 const PendingAggFieldVal = struct {
@@ -1359,29 +1361,67 @@ fn populateStructFieldsFromStore(
 
 const MemLoadKey = struct {
     base: Air.Inst.Ref,
+    elem: ?Air.Inst.Ref,
     field: ?u32,
     ty: InternPool.Index,
 };
 const MemLoadMap = std.AutoHashMapUnmanaged(MemLoadKey, Air.Inst.Ref);
 
+fn normalizeMemElem(opt: *const DataflowCtx, idx_ref: Air.Inst.Ref) ?Air.Inst.Ref {
+    const resolved = opt.resolve(idx_ref);
+    if (fold.getConstU64(opt.pt.zcu, resolved)) |c| {
+        if (c == 0) return null;
+    }
+    return resolved;
+}
+
 fn getMemLoadKey(opt: *const DataflowCtx, op_ref: Air.Inst.Ref, val_ty: Type) MemLoadKey {
-    if (op_ref.toIndexAllowNone()) |op_idx| {
+    var cur = opt.resolve(op_ref);
+    var field: ?u32 = null;
+    var elem: ?Air.Inst.Ref = null;
+
+    if (cur.toIndexAllowNone()) |op_idx| {
         const bi = @backingInt(op_idx);
         const tag = opt.air.instructions.items(.tag)[bi];
         const data = opt.air.instructions.items(.data)[bi];
         switch (tag) {
-            .struct_field_ptr_index_0 => return .{ .base = opt.resolve(data.ty_op.operand), .field = 0, .ty = val_ty.toIntern() },
-            .struct_field_ptr_index_1 => return .{ .base = opt.resolve(data.ty_op.operand), .field = 1, .ty = val_ty.toIntern() },
-            .struct_field_ptr_index_2 => return .{ .base = opt.resolve(data.ty_op.operand), .field = 2, .ty = val_ty.toIntern() },
-            .struct_field_ptr_index_3 => return .{ .base = opt.resolve(data.ty_op.operand), .field = 3, .ty = val_ty.toIntern() },
+            .struct_field_ptr_index_0 => {
+                field = 0;
+                cur = opt.resolve(data.ty_op.operand);
+            },
+            .struct_field_ptr_index_1 => {
+                field = 1;
+                cur = opt.resolve(data.ty_op.operand);
+            },
+            .struct_field_ptr_index_2 => {
+                field = 2;
+                cur = opt.resolve(data.ty_op.operand);
+            },
+            .struct_field_ptr_index_3 => {
+                field = 3;
+                cur = opt.resolve(data.ty_op.operand);
+            },
             .struct_field_ptr => {
                 const extra = opt.air.extraData(Air.StructField, data.ty_pl.payload).data;
-                return .{ .base = opt.resolve(extra.struct_operand), .field = extra.field_index, .ty = val_ty.toIntern() };
+                field = extra.field_index;
+                cur = opt.resolve(extra.struct_operand);
             },
             else => {},
         }
     }
-    return .{ .base = op_ref, .field = null, .ty = val_ty.toIntern() };
+
+    if (cur.toIndexAllowNone()) |op_idx| {
+        const bi = @backingInt(op_idx);
+        const tag = opt.air.instructions.items(.tag)[bi];
+        const data = opt.air.instructions.items(.data)[bi];
+        if (tag == .ptr_elem_ptr) {
+            const extra = opt.air.extraData(Air.Bin, data.ty_pl.payload).data;
+            cur = opt.resolve(extra.lhs);
+            elem = opt.normalizeMemElem(extra.rhs);
+        }
+    }
+
+    return .{ .base = cur, .elem = elem, .field = field, .ty = val_ty.toIntern() };
 }
 
 fn forwardBody(
@@ -1638,7 +1678,7 @@ fn forwardBody(
                                         fi < agg_ty.structFieldCount(zcu) and
                                         agg_ty.fieldType(fi, zcu).toIntern() == ty_op.ty.toIntern())
                                     {
-                                        const agg_key: AggFieldKey = .{ .val = whole_idx, .field = fi };
+                                        const agg_key: AggFieldKey = .{ .agg_field = .{ .val = whole_idx, .field = fi } };
                                         if (agg_field_known.get(agg_key)) |prev_ref| {
                                             if (opt.air.typeOf(prev_ref, ip).toIntern() == ty_op.ty.toIntern()) {
                                                 opt.repl[@backingInt(inst)] = prev_ref;
@@ -1736,6 +1776,23 @@ fn forwardBody(
                 if (try fold.tryFoldAlgebraic(opt, inst)) |folded| {
                     opt.repl[@backingInt(inst)] = folded;
                     opt.markDead(inst);
+                    continue;
+                }
+                const ptr_ty = opt.air.typeOf(bin.lhs, ip);
+                const val_ty = opt.air.typeOfIndex(inst, ip);
+                if (ptr_ty.zigTypeTag(zcu) == .pointer and !ptr_ty.isVolatilePtr(zcu) and val_ty.hasRuntimeBits(zcu)) {
+                    const mk: MemLoadKey = .{
+                        .base = opt.resolve(bin.lhs),
+                        .elem = opt.normalizeMemElem(bin.rhs),
+                        .field = null,
+                        .ty = val_ty.toIntern(),
+                    };
+                    if (mem_loads.get(mk)) |cached_val| {
+                        opt.repl[@backingInt(inst)] = cached_val;
+                        opt.markDead(inst);
+                        continue;
+                    }
+                    try mem_loads.put(opt.gpa, mk, inst.toRef());
                 }
             },
             .call,
@@ -2110,7 +2167,7 @@ fn forwardBody(
                 const ty_pl = datas[@backingInt(inst)].ty_pl;
                 const extra = opt.air.extraData(Air.StructField, ty_pl.payload).data;
                 if (extra.struct_operand.toIndexAllowNone()) |whole_idx| {
-                    const agg_key: AggFieldKey = .{ .val = whole_idx, .field = extra.field_index };
+                    const agg_key: AggFieldKey = .{ .agg_field = .{ .val = whole_idx, .field = extra.field_index } };
                     if (agg_field_known.get(agg_key)) |prev_ref| {
                         if (opt.air.typeOf(prev_ref, ip).toIntern() == ty_pl.ty.toIntern()) {
                             opt.repl[@backingInt(inst)] = prev_ref;
@@ -2119,6 +2176,50 @@ fn forwardBody(
                         }
                     }
                     try agg_field_known.put(opt.gpa, agg_key, inst.toRef());
+                }
+            },
+            .slice_ptr, .slice_len => {
+                if (try fold.tryFoldAlgebraic(opt, inst)) |folded| {
+                    opt.repl[@backingInt(inst)] = folded;
+                    opt.markDead(inst);
+                    continue;
+                }
+                const ty_op = datas[@backingInt(inst)].ty_op;
+                if (ty_op.operand.toIndexAllowNone()) |slice_idx| {
+                    const agg_key: AggFieldKey = if (tag == .slice_ptr)
+                        .{ .slice_ptr = slice_idx }
+                    else
+                        .{ .slice_len = slice_idx };
+                    if (agg_field_known.get(agg_key)) |prev_ref| {
+                        if (opt.air.typeOf(prev_ref, ip).toIntern() == ty_op.ty.toIntern()) {
+                            opt.repl[@backingInt(inst)] = prev_ref;
+                            opt.markDead(inst);
+                            continue;
+                        }
+                    }
+                    try agg_field_known.put(opt.gpa, agg_key, inst.toRef());
+                }
+            },
+            .ptr_elem_ptr => {
+                if (try fold.tryFoldAlgebraic(opt, inst)) |folded| {
+                    opt.repl[@backingInt(inst)] = folded;
+                    opt.markDead(inst);
+                    continue;
+                }
+                if (!opt.field_ptr_of.contains(inst) and !opt.subword_ptr_of.contains(inst)) {
+                    const ty_pl = datas[@backingInt(inst)].ty_pl;
+                    const extra = opt.air.extraData(Air.Bin, ty_pl.payload).data;
+                    const key: AggFieldKey = .{ .ptr_elem_ptr = .{
+                        .base = opt.resolve(extra.lhs),
+                        .idx = opt.resolve(extra.rhs),
+                        .ty = ty_pl.ty.toIntern(),
+                    } };
+                    if (agg_field_known.get(key)) |prev_ref| {
+                        opt.repl[@backingInt(inst)] = prev_ref;
+                        opt.markDead(inst);
+                        continue;
+                    }
+                    try agg_field_known.put(opt.gpa, key, inst.toRef());
                 }
             },
             else => {
