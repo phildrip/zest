@@ -2848,6 +2848,28 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
                                 self.path_calls +|= 1;
                                 self.has_any_call = true;
                             },
+                            .div_float,
+                            .div_float_optimized,
+                            .div_trunc,
+                            .div_trunc_optimized,
+                            .div_floor,
+                            .div_floor_optimized,
+                            .div_exact,
+                            .div_exact_optimized,
+                            .rem,
+                            .rem_optimized,
+                            .mod,
+                            .mod_optimized,
+                            => {
+                                const op_ty = self.cg.typeOf(o.lhs);
+                                if (op_ty.bitSize(self.zcu) > 64 or
+                                    (op_ty.isRuntimeFloat() and op_ty.floatBits(self.cg.target) != 32 and op_ty.floatBits(self.cg.target) != 64))
+                                {
+                                    self.path_calls +|= 1;
+                                    self.has_any_call = true;
+                                    self.has_non_auto_call = true;
+                                }
+                            },
                             else => {},
                         }
                     },
@@ -2981,6 +3003,14 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
                     .ceil,
                     .round,
                     .trunc_float,
+                    => {
+                        self.recordUse(air_datas[idx].un_op, loop_depth, weight, cur_pos);
+                        if (tag != .sqrt) {
+                            self.path_calls +|= 1;
+                            self.has_any_call = true;
+                            self.has_non_auto_call = true;
+                        }
+                    },
                     .neg,
                     .neg_optimized,
                     .cmp_lte_errors_len,
@@ -180586,21 +180616,12 @@ fn lowerSwitchBr(
             condition_index,
             .{ .air_ref = Air.internedToRef(min.?.toIntern()) },
         );
-        const else_reloc = if (switch_br.else_body_len > 0) else_reloc: {
-            var cond_temp = try cg.tempInit(unsigned_condition_ty, condition_index);
-            var table_max_temp = try cg.tempFromValue(try cg.pt.intValue(unsigned_condition_ty, table_len - 1));
-            const cc_temp = cond_temp.cmpInts(.gt, &table_max_temp, cg) catch |err| switch (err) {
-                error.SelectFailed => unreachable,
-                else => |e| return e,
-            };
-            try cond_temp.die(cg);
-            try table_max_temp.die(cg);
-            const else_reloc = try cg.asmJccReloc(cc_temp.tracking(cg).short.eflags, undefined);
-            try cc_temp.die(cg);
-            break :else_reloc else_reloc;
-        } else undefined;
         const table_start: u31 = @intCast(cg.mir_table.items.len);
-        {
+        const else_reloc = dispatch: {
+            // Materialize and truncate `condition_index_reg` BEFORE emitting the `ja else_body`
+            // range check so any register spills triggered by `copyToTmpRegister` or
+            // `truncateRegister` dominate BOTH the jump-table cases and `else_body`
+            // (which share the `saveState()` tracking snapshot below).
             const condition_index_reg = condition_index_reg: {
                 if (condition_index.isRegister()) {
                     const condition_index_reg = condition_index.getReg().?;
@@ -180611,6 +180632,21 @@ fn lowerSwitchBr(
             const condition_index_lock = cg.register_manager.lockReg(condition_index_reg);
             defer if (condition_index_lock) |lock| cg.register_manager.unlockReg(lock);
             try cg.truncateRegister(unsigned_condition_ty, condition_index_reg);
+
+            const else_reloc = if (switch_br.else_body_len > 0) else_reloc: {
+                var cond_temp = try cg.tempInit(unsigned_condition_ty, condition_index);
+                var table_max_temp = try cg.tempFromValue(try cg.pt.intValue(unsigned_condition_ty, table_len - 1));
+                const cc_temp = cond_temp.cmpInts(.gt, &table_max_temp, cg) catch |err| switch (err) {
+                    error.SelectFailed => unreachable,
+                    else => |e| return e,
+                };
+                try cond_temp.die(cg);
+                try table_max_temp.die(cg);
+                const else_reloc = try cg.asmJccReloc(cc_temp.tracking(cg).short.eflags, undefined);
+                try cc_temp.die(cg);
+                break :else_reloc else_reloc;
+            } else undefined;
+
             const ptr_size = @divExact(cg.target.ptrBitWidth(), 8);
             try cg.asmMemory(.{ ._mp, .j }, .{
                 .base = .table,
@@ -180621,7 +180657,8 @@ fn lowerSwitchBr(
                     .disp = table_start * ptr_size,
                 } },
             });
-        }
+            break :dispatch else_reloc;
+        };
         const else_reloc_marker: u32 = 0;
         assert(cg.mir_instructions.len > else_reloc_marker);
         try cg.mir_table.appendNTimes(cg.gpa, else_reloc_marker, table_len);

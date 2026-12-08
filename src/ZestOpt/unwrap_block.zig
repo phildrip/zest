@@ -46,6 +46,7 @@ const Value = @import("../Value.zig");
 const Zcu = @import("../Zcu.zig");
 
 const air_walk = @import("air_walk.zig");
+const fold = @import("fold.zig");
 
 const max_union_cases: usize = 16;
 
@@ -541,6 +542,9 @@ fn classifyBrOperand(
                         if (o.val == .none) {
                             return .{ .b = .void_value };
                         }
+                        if (fold.isWeakExternPtr(ip, o.val)) {
+                            return .{ .passthrough = val };
+                        }
                         const p_ref = Air.internedToRef(o.val);
                         if (ctx.air.typeOf(p_ref, ip).toIntern() == ty_a) {
                             return .{ .a = if (ty_a == .void_type) .void_value else p_ref };
@@ -585,6 +589,9 @@ fn classifyBrOperand(
                 }
             } else if (tag == .ptr_cast) {
                 const op = resolveSubst(ctx, datas[@backingInt(val_idx)].ty_op.operand);
+                if (op.toInterned()) |op_ip| {
+                    if (fold.isWeakExternPtr(ip, op_ip)) return .{ .passthrough = val };
+                }
                 if (ctx.air.typeOf(op, ip).toIntern() == ty_a) {
                     const child_ty = Type.fromInterned(ty_a);
                     if (child_ty.zigTypeTag(zcu) == .pointer and !child_ty.isAllowzeroPtr(zcu)) {

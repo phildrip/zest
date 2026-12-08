@@ -4940,3 +4940,82 @@ test "Push 7: cold-growth inlining/OOM, early-return branch_select, block_exit_c
     try testing.expectEqual(@as(usize, 3), std.sort.upperBound(f32, &f32_sorted, @as(f32, 0.0), F32Cmp.cmp));
     try testing.expectEqual(@as(usize, 6), std.sort.upperBound(f32, &f32_sorted, @as(f32, 500.0), F32Cmp.cmp));
 }
+
+// ============================================================================
+// Stage3 regression test: jump-table switch else-path register spill
+// ============================================================================
+
+const DenseEnum30 = enum(u5) {
+    e0,  e1,  e2,  e3,  e4,  e5,  e6,  e7,  e8,  e9,
+    e10, e11, e12, e13, e14, e15, e16, e17, e18, e19,
+    e20, e21, e22, e23, e24, e25, e26, e27, e28, e29,
+
+    fn hasA(id: DenseEnum30) bool {
+        return switch (id) {
+            .e0, .e1, .e2, .e3, .e4, .e7, .e10, .e12, .e16, .e19 => false,
+            else => true,
+        };
+    }
+
+    fn hasB(id: DenseEnum30) bool {
+        return switch (id) {
+            .e0, .e1, .e2, .e3, .e4, .e5, .e7, .e8, .e10, .e12, .e16, .e19 => false,
+            else => true,
+        };
+    }
+
+    fn hasC(id: DenseEnum30) bool {
+        return switch (id) {
+            .e10, .e11, .e12, .e13, .e22, .e23, .e24, .e25 => false,
+            else => true,
+        };
+    }
+
+    fn bucket(id: DenseEnum30) u8 {
+        return switch (id) {
+            .e10, .e11, .e12, .e13, .e22, .e23, .e24, .e25 => 1,
+            .e14, .e15, .e26, .e27, .e28, .e29 => 2,
+            else => 0,
+        };
+    }
+};
+
+noinline fn jumpTableElseSpillPressure(
+    raw: u8,
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    e: u64,
+    f: u64,
+    g: u64,
+    h: u64,
+) u64 {
+    const id: DenseEnum30 = @fromBackingInt(@as(u5, @truncate(raw)));
+    const p1 = a +% b +% c;
+    const p2 = d +% e +% f;
+    const p3 = g ^ h ^ p1;
+    const fa: u64 = if (id.hasA()) 1 else 0;
+    const fb: u64 = if (id.hasB()) 2 else 0;
+    const fc: u64 = if (id.hasC()) 4 else 0;
+    const bkt: u64 = id.bucket();
+    const raw_back: u64 = @backingInt(id);
+    return (fa | fb | fc) *% 1000 +% bkt *% 100 +% raw_back +% (p1 ^ p2 ^ p3);
+}
+
+test "Stage3 regression: jump-table else-path register spill" {
+    // Back-to-back jump-table switches with live `enum(u5)` condition across `else`
+    // under high register pressure (exact `AstGen.setDeclaration` `Flags.Id` pattern).
+    const p1: u64 = 11 +% 22 +% 33;
+    const p2: u64 = 44 +% 55 +% 66;
+    const p3: u64 = 77 ^ 88 ^ p1;
+    for (0..30) |i| {
+        const id: DenseEnum30 = @fromBackingInt(@as(u5, @intCast(i)));
+        const fa: u64 = if (id.hasA()) 1 else 0;
+        const fb: u64 = if (id.hasB()) 2 else 0;
+        const fc: u64 = if (id.hasC()) 4 else 0;
+        const bkt: u64 = id.bucket();
+        const expected = (fa | fb | fc) *% 1000 +% bkt *% 100 +% @as(u64, i) +% (p1 ^ p2 ^ p3);
+        try testing.expectEqual(expected, jumpTableElseSpillPressure(@intCast(i), 11, 22, 33, 44, 55, 66, 77, 88));
+    }
+}

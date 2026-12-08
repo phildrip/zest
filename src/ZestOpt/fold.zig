@@ -19,6 +19,16 @@ pub const FoldedBranch = union(enum) {
     switch_else,
 };
 
+pub fn isWeakExternPtr(ip: *const InternPool, idx: InternPool.Index) bool {
+    return switch (ip.indexToKey(idx)) {
+        .ptr => |p| switch (p.base_addr) {
+            .nav => |nav_idx| if (ip.getNav(nav_idx).getExtern(ip)) |ext| ext.linkage == .weak else false,
+            else => false,
+        },
+        else => false,
+    };
+}
+
 pub fn isConcreteIntKey(ip: *const InternPool, idx: InternPool.Index) bool {
     return ip.indexToKey(idx) == .int;
 }
@@ -691,7 +701,12 @@ pub fn tryFoldAlgebraic(opt: *const DataflowCtx, inst: Air.Inst.Index) Allocator
                     const is_null_val: ?bool = if (op_ip == .null_value)
                         true
                     else switch (ip.indexToKey(op_ip)) {
-                        .opt => |o| o.val == .none,
+                        .opt => |o| if (o.val == .none)
+                            true
+                        else if (isWeakExternPtr(ip, o.val))
+                            null
+                        else
+                            false,
                         else => null,
                     };
                     if (is_null_val) |n| {
