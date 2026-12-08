@@ -6128,3 +6128,54 @@ test "spike #7A: unreachable-branch folding preserves results in all modes" {
     try testing.expectEqual(@as(u64, 15), sumWithAsserts(&vals, 3));
     try testing.expectEqual(@as(u64, 39), sumWithAsserts(&vals, 5));
 }
+
+// ============================================================================
+// 54. Spike #7B: Direct Per-Field `store(dst, aggregate_init)` Lowering
+// ============================================================================
+
+const AggStoreRec = struct {
+    val: u64,
+    lo: u32,
+    hi: u32,
+};
+
+inline fn writeAggStoreRec(dst: *AggStoreRec, v: AggStoreRec) void {
+    dst.* = v;
+}
+
+noinline fn updateAggStoreSelfRef(dst: *AggStoreRec) void {
+    // Passing by value avoids Zig RLS and emits `aggregate_init` + `store(dst, %agg)`.
+    // Per-field store MUST preserve SSA evaluation order (reads happen before stores).
+    writeAggStoreRec(dst, .{
+        .val = dst.val +% @as(u64, dst.lo) +% @as(u64, dst.hi),
+        .lo = dst.hi,
+        .hi = dst.lo,
+    });
+}
+
+noinline fn fillAggStoreSlice(entries: []AggStoreRec, seed: u64) void {
+    for (entries, 0..) |*e, i| {
+        writeAggStoreRec(e, .{
+            .val = @as(u64, i) *% 7 +% seed,
+            .lo = @truncate(i),
+            .hi = @truncate(seed),
+        });
+    }
+}
+
+test "spike #7B: direct per-field store(dst, aggregate_init) lowering" {
+    var rec: AggStoreRec = .{ .val = 100, .lo = 11, .hi = 29 };
+    updateAggStoreSelfRef(&rec);
+    try testing.expectEqual(@as(u64, 140), rec.val);
+    try testing.expectEqual(@as(u32, 29), rec.lo);
+    try testing.expectEqual(@as(u32, 11), rec.hi);
+
+    var arr: [4]AggStoreRec = @splat(.{ .val = 0, .lo = 0, .hi = 0 });
+    fillAggStoreSlice(&arr, 5);
+    try testing.expectEqual(@as(u64, 5), arr[0].val);
+    try testing.expectEqual(@as(u32, 0), arr[0].lo);
+    try testing.expectEqual(@as(u32, 5), arr[0].hi);
+    try testing.expectEqual(@as(u64, 26), arr[3].val);
+    try testing.expectEqual(@as(u32, 3), arr[3].lo);
+    try testing.expectEqual(@as(u32, 5), arr[3].hi);
+}

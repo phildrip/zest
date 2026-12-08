@@ -2406,6 +2406,8 @@ const StructBlockCtx = struct {
     eligible: std.DynamicBitSetUnmanaged,
     cands: std.AutoHashMapUnmanaged(Air.Inst.Index, StructBlockCand),
     extracts: std.AutoHashMapUnmanaged(Air.Inst.Index, StructBlockExtract),
+    agg_stores: std.AutoHashMapUnmanaged(Air.Inst.Index, Air.Inst.Index),
+    dead_aggs: std.DynamicBitSetUnmanaged,
     repl: []Air.Inst.Ref,
 
     fn disqualify(ctx: *StructBlockCtx, ref: Air.Inst.Ref) void {
@@ -2499,6 +2501,9 @@ fn scalarizeStructBlocks(
     var eligible = try std.DynamicBitSetUnmanaged.initEmpty(gpa, inst_count);
     defer eligible.deinit(gpa);
 
+    var dead_aggs = try std.DynamicBitSetUnmanaged.initEmpty(gpa, inst_count);
+    defer dead_aggs.deinit(gpa);
+
     const repl = try gpa.alloc(Air.Inst.Ref, inst_count);
     defer gpa.free(repl);
     @memset(repl, .none);
@@ -2514,12 +2519,15 @@ fn scalarizeStructBlocks(
         .eligible = eligible,
         .cands = .empty,
         .extracts = .empty,
+        .agg_stores = .empty,
+        .dead_aggs = dead_aggs,
         .repl = repl,
     };
     defer {
         air.instructions = ctx.air_instructions.slice();
         ctx.cands.deinit(gpa);
         ctx.extracts.deinit(gpa);
+        ctx.agg_stores.deinit(gpa);
     }
 
     try scanStructBlocksBody(&ctx, air.getMainBody());
@@ -2537,7 +2545,7 @@ fn scalarizeStructBlocks(
             surviving += 1;
         }
     }
-    if (surviving == 0) return false;
+    if (surviving == 0 and ctx.agg_stores.count() == 0) return false;
 
     // Pre-create per-field `.alloc(*FieldTy)` only for used runtime fields.
     {
@@ -2735,6 +2743,12 @@ fn scanStructBlocksBody(ctx: *StructBlockCtx, body: []const Air.Inst.Index) Allo
                 }
                 ctx.disqualify(bin.lhs);
             },
+            .store, .store_safe => {
+                const bin = datas[bi].bin_op;
+                ctx.disqualify(bin.lhs);
+                ctx.disqualify(bin.rhs);
+                try tryRegisterAggInitStore(ctx, inst, bin.lhs, bin.rhs);
+            },
             .wrap_errunion_payload, .wrap_optional => {
                 if (bi < ctx.orig_inst_count and ctx.use_counts[bi] == 0) {
                     continue;
@@ -2775,6 +2789,42 @@ fn scanStructBlocksBody(ctx: *StructBlockCtx, body: []const Air.Inst.Index) Allo
             },
         }
     }
+}
+
+fn tryRegisterAggInitStore(ctx: *StructBlockCtx, store_inst: Air.Inst.Index, lhs: Air.Inst.Ref, rhs: Air.Inst.Ref) Allocator.Error!void {
+    const zcu = ctx.pt.zcu;
+    const ip = &zcu.intern_pool;
+    const agg_idx = rhs.toIndexAllowNone() orelse return;
+    const agg_bi = @backingInt(agg_idx);
+    if (agg_bi >= ctx.orig_inst_count) return;
+    if (ctx.air.instructions.items(.tag)[agg_bi] != .aggregate_init) return;
+    if (ctx.use_counts[agg_bi] != 1) return;
+
+    const dst_ptr_ty = ctx.air.typeOf(lhs, ip);
+    if (dst_ptr_ty.zigTypeTag(zcu) != .pointer or dst_ptr_ty.ptrSize(zcu) != .one) return;
+    if (dst_ptr_ty.isVolatilePtr(zcu) or dst_ptr_ty.isConstPtr(zcu)) return;
+    if (dst_ptr_ty.ptrInfo(zcu).packed_offset.host_size != 0) return;
+
+    const struct_ty = dst_ptr_ty.childType(zcu);
+    if (struct_ty.toIntern() != ctx.air.typeOfIndex(agg_idx, ip).toIntern()) return;
+    if (struct_ty.zigTypeTag(zcu) != .@"struct") return;
+    if (struct_ty.containerLayout(zcu) == .@"packed") return;
+    if (!struct_ty.hasRuntimeBits(zcu) or struct_ty.abiSize(zcu) <= 8) return;
+
+    const fc = struct_ty.structFieldCount(zcu);
+    if (fc == 0 or fc > max_block_sroa_fields) return;
+    var has_runtime = false;
+    for (0..fc) |fi| {
+        if (struct_ty.structFieldIsComptime(fi, zcu)) continue;
+        const fty = struct_ty.fieldType(fi, zcu);
+        if (!fty.hasRuntimeBits(zcu)) continue;
+        if (fty.abiSize(zcu) > 8) return;
+        has_runtime = true;
+    }
+    if (!has_runtime) return;
+
+    try ctx.agg_stores.put(ctx.gpa, store_inst, agg_idx);
+    ctx.dead_aggs.set(agg_bi);
 }
 
 fn disqualifyStructBlockCallback(ctx: *StructBlockCtx, ref_ptr: *Air.Inst.Ref) void {
@@ -2989,6 +3039,52 @@ fn rewriteStructBlocksBody(
         ctx.air.instructions = ctx.air_instructions.slice();
         const bi = @backingInt(inst);
         const tag = ctx.air.instructions.items(.tag)[bi];
+
+        if (bi < ctx.orig_inst_count and ctx.dead_aggs.isSet(bi)) {
+            continue;
+        }
+
+        if (tag == .store or tag == .store_safe) {
+            if (ctx.agg_stores.get(inst)) |agg_idx| {
+                const pt = ctx.pt;
+                const ip = &zcu.intern_pool;
+                const bin = ctx.air.instructions.items(.data)[bi].bin_op;
+                const dst_ref = ctx.resolveRepl(bin.lhs);
+                const dst_ptr_ty = ctx.air.typeOf(dst_ref, ip);
+                const struct_ty = dst_ptr_ty.childType(zcu);
+                const fc = struct_ty.structFieldCount(zcu);
+                const agg_pl = ctx.air.instructions.items(.data)[@backingInt(agg_idx)].ty_pl.payload;
+                var elems: [max_block_sroa_fields]Air.Inst.Ref = undefined;
+                const src_elems: []const Air.Inst.Ref = @ptrCast(ctx.air.extra.items[agg_pl..][0..fc]);
+                for (0..fc) |fi| {
+                    elems[fi] = ctx.resolveRepl(src_elems[fi]);
+                }
+                for (0..fc) |fi| {
+                    if (struct_ty.structFieldIsComptime(fi, zcu)) continue;
+                    const fty = struct_ty.fieldType(fi, zcu);
+                    if (!fty.hasRuntimeBits(zcu)) continue;
+                    const fp_ty = try dst_ptr_ty.fieldPtrType(@intCast(fi), pt);
+                    const fp_tag: Air.Inst.Tag = switch (fi) {
+                        0 => .struct_field_ptr_index_0,
+                        1 => .struct_field_ptr_index_1,
+                        2 => .struct_field_ptr_index_2,
+                        3 => .struct_field_ptr_index_3,
+                        else => unreachable,
+                    };
+                    const fp = try ctx.appendInst(fp_tag, .{ .ty_op = .{
+                        .ty = fp_ty,
+                        .operand = dst_ref,
+                    } });
+                    try out.append(ctx.gpa, fp);
+                    const st = try ctx.appendInst(tag, .{ .bin_op = .{
+                        .lhs = fp.toRef(),
+                        .rhs = elems[fi],
+                    } });
+                    try out.append(ctx.gpa, st);
+                }
+                continue;
+            }
+        }
 
         if (tag == .block and bi < ctx.orig_inst_count and ctx.eligible.isSet(bi)) {
             const cand = ctx.cands.get(inst).?;
