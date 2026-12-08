@@ -2562,6 +2562,10 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
     var load_events: std.ArrayList(LoadEvent) = .empty;
     defer load_events.deinit(gpa);
 
+    const CastEvent = struct { inst: Air.Inst.Index, src_inst: Air.Inst.Index };
+    var cast_events: std.ArrayList(CastEvent) = .empty;
+    defer cast_events.deinit(gpa);
+
     const BlockExitCalls = struct { has_br: bool, max_calls: u32 };
     var block_exit_calls: std.AutoHashMapUnmanaged(Air.Inst.Index, BlockExitCalls) = .empty;
     defer block_exit_calls.deinit(gpa);
@@ -2622,6 +2626,7 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
         loop_ranges: *std.ArrayList(LoopRange),
         store_events: *std.ArrayList(StoreEvent),
         load_events: *std.ArrayList(LoadEvent),
+        cast_events: *std.ArrayList(CastEvent),
         block_exit_calls: *std.AutoHashMapUnmanaged(Air.Inst.Index, BlockExitCalls),
         call_positions: *std.ArrayList(u32),
         pos: u32 = 0,
@@ -3068,6 +3073,18 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
                         const o = air_datas[idx].ty_op;
                         self.recordUse(o.operand, loop_depth, weight, cur_pos);
                         switch (tag) {
+                            .ptr_cast, .bit_cast, .int_from_ptr, .ptr_from_int => {
+                                if (o.operand.toIndex()) |src_inst| {
+                                    try self.cast_events.append(self.gpa, .{ .inst = inst, .src_inst = src_inst });
+                                }
+                            },
+                            .optional_payload => {
+                                if (self.cg.typeOf(o.operand).optionalReprIsPayload(self.zcu)) {
+                                    if (o.operand.toIndex()) |src_inst| {
+                                        try self.cast_events.append(self.gpa, .{ .inst = inst, .src_inst = src_inst });
+                                    }
+                                }
+                            },
                             .error_set_has_value => try self.recordCallPos(cur_pos),
                             .fpext,
                             .fptrunc,
@@ -3338,6 +3355,7 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
         .loop_ranges = &loop_ranges,
         .store_events = &store_events,
         .load_events = &load_events,
+        .cast_events = &cast_events,
         .block_exit_calls = &block_exit_calls,
         .call_positions = &call_positions,
     };
@@ -3463,6 +3481,8 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
     var reg_intervals: [8]std.ArrayList(Interval) = @splat(.empty);
     defer for (&reg_intervals) |*list| list.deinit(gpa);
     var reg_used: [8]bool = @splat(false);
+    var pinned_ssa_interval: std.AutoHashMapUnmanaged(Air.Inst.Index, Interval) = .empty;
+    defer pinned_ssa_interval.deinit(gpa);
 
     for (cands.items) |cand| {
         const pref_passes: [2]bool = if (cand.crosses_call) .{ false, false } else .{ true, false };
@@ -3531,6 +3551,7 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
                         try cg.reg_allocs.putNoClobber(gpa, cand.inst, reg);
                     } else {
                         try cg.pinned_ssa.putNoClobber(gpa, cand.inst, reg);
+                        try pinned_ssa_interval.putNoClobber(gpa, cand.inst, .{ .start = cand.start, .end = cand.end });
                     }
                     break :single_search;
                 }
@@ -3576,6 +3597,11 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
     // no `.store` to that alloc occurs during the loaded value's live range AND the
     // loaded value dies within the alloc's own colored interval (so no other variable
     // sharing the same callee-saved register can clobber it).
+    var alias_root_alloc: std.AutoHashMapUnmanaged(Air.Inst.Index, Air.Inst.Index) = .empty;
+    defer alias_root_alloc.deinit(gpa);
+    var alias_interval: std.AutoHashMapUnmanaged(Air.Inst.Index, Interval) = .empty;
+    defer alias_interval.deinit(gpa);
+
     for (load_events.items) |le| {
         const pinned_reg = cg.reg_allocs.get(le.alloc_inst) orelse continue;
         const ai = @backingInt(le.alloc_inst);
@@ -3608,6 +3634,56 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
         }
         if (!clobbered) {
             try cg.pinned_load_alias.putNoClobber(gpa, le.load_inst, pinned_reg);
+            try alias_root_alloc.putNoClobber(gpa, le.load_inst, le.alloc_inst);
+            try alias_interval.putNoClobber(gpa, le.load_inst, .{ .start = def_pos[li], .end = alloc_e });
+        }
+    }
+
+    // Zero-cost pinned-register aliasing for `.ptr_cast`/`.bit_cast`/`.optional_payload`
+    // of a pinned GP SSA value or pinned load alias, eliminating redundant `mov %r14, %rax`
+    // copies and preventing scratch-register spills in hot loops!
+    for (0..2) |_| {
+        for (cast_events.items) |ce| {
+            const ci = @backingInt(ce.inst);
+            if (live_start[ci] > live_end[ci]) continue;
+            if (cg.pinned_ssa.contains(ce.inst) or cg.pinned_load_alias.contains(ce.inst)) continue;
+            if (cg.liveness.isUnused(ce.inst)) continue;
+            const src_reg = cg.pinned_ssa.get(ce.src_inst) orelse
+                cg.pinned_load_alias.get(ce.src_inst) orelse continue;
+            if (src_reg.class() != .general_purpose) continue;
+
+            const dst_ty = cg.typeOfIndex(ce.inst);
+            const src_ty = cg.typeOfIndex(ce.src_inst);
+            if (!cg.isEligibleScalarType(dst_ty) or !cg.isEligibleScalarType(src_ty)) continue;
+            if (dst_ty.abiSize(zcu) != src_ty.abiSize(zcu)) continue;
+
+            const src_iv = pinned_ssa_interval.get(ce.src_inst) orelse
+                alias_interval.get(ce.src_inst) orelse continue;
+
+            var s = live_start[ci];
+            var e = live_end[ci];
+            for (loop_ranges.items) |lr| {
+                if (def_pos[ci] < lr.start and e >= lr.start and s <= lr.end) {
+                    if (lr.start < s) s = lr.start;
+                    if (lr.end > e) e = lr.end;
+                }
+            }
+            if (s < src_iv.start or e > src_iv.end) continue;
+            if ((src_reg == .r8 or src_reg == .r9 or src_reg == .r10) and
+                intervalHasCall(s, e, call_positions.items)) continue;
+            if (alias_root_alloc.get(ce.src_inst)) |root_alloc| {
+                var clobbered = false;
+                for (store_events.items) |se| {
+                    if (se.alloc_inst == root_alloc and se.pos > src_iv.start and se.pos <= e) {
+                        clobbered = true;
+                        break;
+                    }
+                }
+                if (clobbered) continue;
+                try alias_root_alloc.putNoClobber(gpa, ce.inst, root_alloc);
+            }
+            try cg.pinned_load_alias.putNoClobber(gpa, ce.inst, src_reg);
+            try alias_interval.putNoClobber(gpa, ce.inst, src_iv);
         }
     }
 
@@ -3706,22 +3782,76 @@ fn constPtrOffset(cg: *CodeGen, inst: Air.Inst.Index) ?struct { base: Air.Inst.R
             .base = air_datas[@backingInt(inst)].ty_op.operand,
             .off = 0,
         },
+        .ptr_cast => {
+            const ty_op = air_datas[@backingInt(inst)].ty_op;
+            const dst_ty = ty_op.ty;
+            const src_ty = cg.typeOf(ty_op.operand);
+            if (dst_ty.zigTypeTag(zcu) != .pointer or src_ty.zigTypeTag(zcu) != .pointer) return null;
+            if (dst_ty.ptrSize(zcu) == .slice or src_ty.ptrSize(zcu) == .slice) return null;
+            if (dst_ty.isVolatilePtr(zcu) or src_ty.isVolatilePtr(zcu)) return null;
+            if (dst_ty.ptrInfo(zcu).packed_offset.host_size != 0 or src_ty.ptrInfo(zcu).packed_offset.host_size != 0) return null;
+            return .{ .base = ty_op.operand, .off = 0 };
+        },
+        .ptr_add, .ptr_sub => |air_tag| {
+            const ty_pl = air_datas[@backingInt(inst)].ty_pl;
+            const bin = cg.air.extraData(Air.Bin, ty_pl.payload).data;
+            const rhs_ip = bin.rhs.toInterned() orelse return null;
+            const rhs_val = Value.fromInterned(rhs_ip);
+            if (rhs_val.isUndef(zcu)) return null;
+            const dst_ty = ty_pl.ty;
+            const src_ty = cg.typeOf(bin.lhs);
+            if (dst_ty.zigTypeTag(zcu) != .pointer or src_ty.zigTypeTag(zcu) != .pointer) return null;
+            if (dst_ty.ptrSize(zcu) == .slice or src_ty.ptrSize(zcu) == .slice) return null;
+            if (dst_ty.isVolatilePtr(zcu) or src_ty.isVolatilePtr(zcu)) return null;
+            if (dst_ty.ptrInfo(zcu).packed_offset.host_size != 0 or src_ty.ptrInfo(zcu).packed_offset.host_size != 0) return null;
+            const elem_ty = dst_ty.childType(zcu);
+            if (!elem_ty.hasRuntimeBits(zcu)) return null;
+            const elem_sz = elem_ty.abiSize(zcu);
+            var space: Value.BigIntSpace = undefined;
+            const big = rhs_val.toBigInt(&space, zcu);
+            const idx_i64 = big.toInt(i64) catch return null;
+            const byte_off_i64 = std.math.mul(i64, idx_i64, std.math.cast(i64, elem_sz) orelse return null) catch return null;
+            const signed_off = if (air_tag == .ptr_sub) (std.math.negate(byte_off_i64) catch return null) else byte_off_i64;
+            const off = std.math.cast(i32, signed_off) orelse return null;
+            return .{ .base = bin.lhs, .off = off };
+        },
         else => null,
     };
 }
 
 fn tryFusePtrOffsetLoadStore(cg: *CodeGen, body: []const Air.Inst.Index, body_i: *usize) InnerError!bool {
     const zcu = cg.pt.zcu;
+    const ip = &zcu.intern_pool;
     const air_tags = cg.air.instructions.items(.tag);
     const air_datas = cg.air.instructions.items(.data);
     const inst = body[body_i.*];
     const first_off = cg.constPtrOffset(inst) orelse return false;
+    if (first_off.base.toIndex()) |base_idx| {
+        if (cg.reg_allocs.contains(base_idx)) return false;
+    }
+    const base_ty = cg.typeOf(first_off.base);
+    if (base_ty.zigTypeTag(zcu) != .pointer or base_ty.ptrSize(zcu) == .slice or
+        base_ty.isVolatilePtr(zcu) or base_ty.ptrInfo(zcu).flags.vector_index != .none or
+        base_ty.ptrInfo(zcu).packed_offset.host_size != 0) return false;
+
+    const nextActive = struct {
+        fn find(c: *const CodeGen, b: []const Air.Inst.Index, start: usize, tags: []const Air.Inst.Tag, intern_pool: *const InternPool) ?usize {
+            var k = start;
+            while (k < b.len) : (k += 1) {
+                const ix = b[k];
+                if (tags[@backingInt(ix)] == .dbg_empty_stmt or tags[@backingInt(ix)] == .dbg_stmt) continue;
+                if (c.liveness.isUnused(ix) and !c.air.mustLower(ix, intern_pool)) continue;
+                return k;
+            }
+            return null;
+        }
+    }.find;
 
     var cur_inst = inst;
     var total_disp: i32 = first_off.off;
     var end_k: usize = body_i.*;
-    while (end_k + 1 < body.len) {
-        const next_inst = body[end_k + 1];
+    while (nextActive(cg, body, end_k + 1, air_tags, ip)) |next_k| {
+        const next_inst = body[next_k];
         if (cg.constPtrOffset(next_inst)) |next_off| {
             if (!cg.liveness.isUnused(next_inst) and
                 next_off.base == cur_inst.toRef() and
@@ -3729,21 +3859,23 @@ fn tryFusePtrOffsetLoadStore(cg: *CodeGen, body: []const Air.Inst.Index, body_i:
             {
                 total_disp = std.math.add(i32, total_disp, next_off.off) catch return false;
                 cur_inst = next_inst;
-                end_k += 1;
+                end_k = next_k;
                 continue;
             }
         }
         break;
     }
-    if (end_k + 1 >= body.len) return false;
-
-    const consumer = body[end_k + 1];
+    const consumer_k = nextActive(cg, body, end_k + 1, air_tags, ip) orelse return false;
+    const consumer = body[consumer_k];
     const consumer_tag = air_tags[@backingInt(consumer)];
     if (consumer_tag == .load and !cg.liveness.isUnused(consumer)) {
         const ty_op = air_datas[@backingInt(consumer)].ty_op;
+        const load_ptr_ty = cg.typeOf(ty_op.operand);
         if (ty_op.operand == cur_inst.toRef() and
             cg.liveness.operandDies(consumer, 0) and
-            cg.typeOf(ty_op.operand).ptrInfo(zcu).flags.vector_index == .none)
+            !load_ptr_ty.isVolatilePtr(zcu) and
+            load_ptr_ty.ptrInfo(zcu).flags.vector_index == .none and
+            load_ptr_ty.ptrInfo(zcu).packed_offset.host_size == 0)
         {
             const base_dies = cg.liveness.operandDies(inst, 0);
             var base_temp = try cg.tempFromOperand(first_off.base, base_dies);
@@ -3755,16 +3887,19 @@ fn tryFusePtrOffsetLoadStore(cg: *CodeGen, body: []const Air.Inst.Index, body_i:
                 }
             }
             try res.finish(consumer, &.{}, &.{}, cg);
-            body_i.* = end_k + 1;
+            body_i.* = consumer_k;
             return true;
         }
     } else if (consumer_tag == .store or consumer_tag == .store_safe) {
         const bin_op = air_datas[@backingInt(consumer)].bin_op;
+        const st_ptr_ty = cg.typeOf(bin_op.lhs);
         if (bin_op.lhs == cur_inst.toRef() and
             bin_op.rhs != cur_inst.toRef() and
             bin_op.rhs != first_off.base and
             cg.liveness.operandDies(consumer, 0) and
-            cg.typeOf(bin_op.lhs).ptrInfo(zcu).flags.vector_index == .none)
+            !st_ptr_ty.isVolatilePtr(zcu) and
+            st_ptr_ty.ptrInfo(zcu).flags.vector_index == .none and
+            st_ptr_ty.ptrInfo(zcu).packed_offset.host_size == 0)
         {
             const base_dies = cg.liveness.operandDies(inst, 0);
             const val_dies = cg.liveness.operandDies(consumer, 1);
@@ -3801,7 +3936,7 @@ fn tryFusePtrOffsetLoadStore(cg: *CodeGen, body: []const Air.Inst.Index, body_i:
                     try cg.processDeath(val_inst, .{});
                 }
             }
-            body_i.* = end_k + 1;
+            body_i.* = consumer_k;
             return true;
         }
     }
@@ -3845,11 +3980,25 @@ fn tryFuseIndexedPtrLoadStore(cg: *CodeGen, body: []const Air.Inst.Index, body_i
         else => return false,
     };
 
+    const intern_p = &zcu.intern_pool;
+    const nextActive = struct {
+        fn find(c: *const CodeGen, b: []const Air.Inst.Index, start: usize, tags: []const Air.Inst.Tag, intern_pool: *const InternPool) ?usize {
+            var k = start;
+            while (k < b.len) : (k += 1) {
+                const ix = b[k];
+                if (tags[@backingInt(ix)] == .dbg_empty_stmt or tags[@backingInt(ix)] == .dbg_stmt) continue;
+                if (c.liveness.isUnused(ix) and !c.air.mustLower(ix, intern_pool)) continue;
+                return k;
+            }
+            return null;
+        }
+    }.find;
+
     var cur_inst = inst;
     var total_disp: i32 = 0;
     var end_k: usize = body_i.*;
-    while (end_k + 1 < body.len) {
-        const next_inst = body[end_k + 1];
+    while (nextActive(cg, body, end_k + 1, air_tags, intern_p)) |next_k| {
+        const next_inst = body[next_k];
         const next_tag = air_tags[@backingInt(next_inst)];
         if (next_tag == .ptr_cast and !cg.liveness.isUnused(next_inst)) {
             const cast_op = air_datas[@backingInt(next_inst)].ty_op;
@@ -3859,7 +4008,7 @@ fn tryFuseIndexedPtrLoadStore(cg: *CodeGen, body: []const Air.Inst.Index, body_i
                 cast_op.ty.ptrSize(zcu) != .slice)
             {
                 cur_inst = next_inst;
-                end_k += 1;
+                end_k = next_k;
                 continue;
             }
         }
@@ -3870,15 +4019,14 @@ fn tryFuseIndexedPtrLoadStore(cg: *CodeGen, body: []const Air.Inst.Index, body_i
             {
                 total_disp = std.math.add(i32, total_disp, next_off.off) catch return false;
                 cur_inst = next_inst;
-                end_k += 1;
+                end_k = next_k;
                 continue;
             }
         }
         break;
     }
-    if (end_k + 1 >= body.len) return false;
-
-    const consumer = body[end_k + 1];
+    const consumer_k = nextActive(cg, body, end_k + 1, air_tags, intern_p) orelse return false;
+    const consumer = body[consumer_k];
     const consumer_tag = air_tags[@backingInt(consumer)];
     if (consumer_tag == .load and !cg.liveness.isUnused(consumer)) {
         const ty_op = air_datas[@backingInt(consumer)].ty_op;
@@ -3981,7 +4129,7 @@ fn tryFuseIndexedPtrLoadStore(cg: *CodeGen, body: []const Air.Inst.Index, body_i
             if (idx_ref.toIndexAllowNone()) |ii| try cg.processDeath(ii, .{});
         }
         try res.finish(consumer, &.{}, &.{}, cg);
-        body_i.* = end_k + 1;
+        body_i.* = consumer_k;
         return true;
     } else if (consumer_tag == .store or consumer_tag == .store_safe) {
         const bin_op = air_datas[@backingInt(consumer)].bin_op;
@@ -4080,7 +4228,7 @@ fn tryFuseIndexedPtrLoadStore(cg: *CodeGen, body: []const Air.Inst.Index, body_i
         if (val_dies) {
             if (bin_op.rhs.toIndexAllowNone()) |vi| try cg.processDeath(vi, .{});
         }
-        body_i.* = end_k + 1;
+        body_i.* = consumer_k;
         return true;
     }
     return false;
@@ -107058,6 +107206,19 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
             },
             .optional_payload => {
                 const ty_op = air_datas[@backingInt(inst)].ty_op;
+                if (cg.pinned_load_alias.get(inst)) |alias_reg| {
+                    if (cg.liveness.isUnused(inst)) {
+                        try cg.finishAir(inst, .none, .{ ty_op.operand, .none, .none });
+                    } else {
+                        const alias_mcv: MCValue = .{ .register = alias_reg };
+                        tracking_log.debug("{f} => {f} (birth pinned alias)", .{ inst, alias_mcv });
+                        cg.inst_tracking.putAssumeCapacityNoClobber(inst, .{ .long = alias_mcv, .short = alias_mcv });
+                        if (cg.liveness.operandDies(inst, 0)) {
+                            if (ty_op.operand.toIndex()) |op_inst| try cg.processDeath(op_inst, .{});
+                        }
+                    }
+                    continue;
+                }
                 var ops = try cg.tempsFromOperands(inst, .{ty_op.operand});
                 if ((!hack_around_sema_opv_bugs or ty_op.ty.hasRuntimeBits(zcu)) and
                     cg.typeOf(ty_op.operand).optionalReprIsPayload(zcu))
@@ -181552,12 +181713,31 @@ fn airBr(self: *CodeGen, inst: Air.Inst.Index) !void {
     const block_tracking = self.inst_tracking.getPtr(br.block_inst).?;
     const block_data = self.blocks.getPtr(br.block_inst).?;
     const first_br = block_data.relocs.items.len == 0;
+    var consumed_operand_death = false;
     const block_result = result: {
         if (block_unused) break :result .none;
 
         if (block_data.store_dest) |store_dest| {
             try self.genCopy(block_ty, store_dest, try self.resolveInst(br.operand), .{});
             break :result .none;
+        }
+
+        // Fast path: when `!first_br` and a dying `br.operand` ALREADY lives in the exact
+        // register of `block_tracking.short`, transfer ownership directly without spilling
+        // `br.operand` to stack and immediately reloading it back into the same register!
+        if (!first_br and self.liveness.operandDies(inst, 0) and block_tracking.short == .register) {
+            const dst_reg = block_tracking.short.register;
+            if (!self.register_manager.isRegPinned(dst_reg)) {
+                const pre_mcv = try self.resolveInst(br.operand);
+                if (pre_mcv == .register and pre_mcv.register.id() == dst_reg.id() and
+                    pre_mcv.register.size() == dst_reg.size())
+                {
+                    if (br.operand.toIndex()) |op_inst| try self.processDeath(op_inst, .{});
+                    consumed_operand_death = true;
+                    try self.getValue(block_tracking.short, br.block_inst);
+                    break :result block_tracking.short;
+                }
+            }
         }
 
         if (!first_br) try self.getValue(block_tracking.short, null);
@@ -181587,7 +181767,7 @@ fn airBr(self: *CodeGen, inst: Air.Inst.Index) !void {
     };
 
     // Process operand death so that it is properly accounted for in the State below.
-    if (self.liveness.operandDies(inst, 0)) {
+    if (!consumed_operand_death and self.liveness.operandDies(inst, 0)) {
         if (br.operand.toIndex()) |op_inst| try self.processDeath(op_inst, .{});
     }
 
@@ -184106,6 +184286,19 @@ fn airBitCast(self: *CodeGen, inst: Air.Inst.Index) !void {
     const pt = self.pt;
     const zcu = pt.zcu;
     const ty_op = self.air.instructions.items(.data)[@backingInt(inst)].ty_op;
+    if (self.pinned_load_alias.get(inst)) |alias_reg| {
+        if (self.liveness.isUnused(inst)) {
+            try self.finishAir(inst, .none, .{ ty_op.operand, .none, .none });
+        } else {
+            const alias_mcv: MCValue = .{ .register = alias_reg };
+            tracking_log.debug("{f} => {f} (birth pinned alias)", .{ inst, alias_mcv });
+            self.inst_tracking.putAssumeCapacityNoClobber(inst, .{ .long = alias_mcv, .short = alias_mcv });
+            if (self.liveness.operandDies(inst, 0)) {
+                if (ty_op.operand.toIndex()) |op_inst| try self.processDeath(op_inst, .{});
+            }
+        }
+        return;
+    }
     const dst_ty = self.typeOfIndex(inst);
     const src_ty = self.typeOf(ty_op.operand);
 

@@ -5697,3 +5697,76 @@ test "x86_64 BMI2 mulx wide u128 multiply fusion (hi+lo, hi-only, squaring, live
     try testing.expectEqual(expected_1, wideMulHiLoChain(0xffffffffffffffff, 0xffffffffffffffff, 8));
     try testing.expectEqual(expected_2, wideMulHiLoChain(0, 1, 5));
 }
+
+// ============================================================================
+// 47. x86_64 CodeGen Spike: Zero-Bounce airBr, Pinned-Reg BitCast Alias,
+//     Const Ptr-Offset Load Fusion, and SIB Indexed Load Fusion
+// ============================================================================
+
+const HeaderBeforeData = struct {
+    values: []const u64,
+    keys: []const u64,
+    cap: u32,
+    pad: u32 = 0,
+};
+
+noinline fn codegenPtrOffsetAndBranchMerge(
+    maybe_hdr: ?*const HeaderBeforeData,
+    meta_bytes: []const u8,
+    keys_buf: []const u64,
+    reps: usize,
+) u64 {
+    var acc: u64 = 0;
+    var i: usize = 0;
+    while (i < reps) : (i += 1) {
+        // Exercises `airBr` where the non-first branch value is loaded into the same reg,
+        // PLUS `struct_field_ptr` + `load`!
+        const cap: u32 = if (maybe_hdr) |h| h.cap else 0;
+        if (cap == 0) {
+            acc +%= 7;
+            continue;
+        }
+        const mask = @as(usize, cap - 1);
+        const idx = i & mask;
+        // Exercises pinned-reg alias + SIB indexed load `ptr_elem_ptr` + `load`!
+        const h = maybe_hdr.?;
+        const tag_byte = meta_bytes[idx];
+        const k_ptr = &h.keys[idx];
+        const v_ptr = &h.values[idx];
+        const k = k_ptr.*;
+        const v = v_ptr.*;
+        // Multiple uses of `k` and `keys_buf[idx]` with `bit_cast` / `ptr_elem_ptr`
+        const k_i64: i64 = @bitCast(k);
+        const k_u64: u64 = @bitCast(k_i64);
+        acc +%= @as(u64, tag_byte) +% k_u64 +% v +% keys_buf[idx];
+    }
+    return acc;
+}
+
+noinline fn airBrSameRegBothLive(cond: bool, a: u64, b: u64) u64 {
+    // Both `a` and `b` are still live AFTER the `if` expression (tests `!operandDies` safety!).
+    const chosen: u64 = if (cond) a +% 1 else b;
+    return chosen *% 3 +% a +% b;
+}
+
+test "x86_64 CodeGen spike: airBr zero-bounce, pinned alias, ptr-offset & SIB load fusion" {
+    const keys = [_]u64{ 10, 20, 30, 40, 50, 60, 70, 80 };
+    const vals = [_]u64{ 100, 200, 300, 400, 500, 600, 700, 800 };
+    const meta = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const hdr: HeaderBeforeData = .{ .values = &vals, .keys = &keys, .cap = 8 };
+
+    // 1. Null header -> else arm returns 0 -> adds 7 each rep
+    try testing.expectEqual(@as(u64, 7 * 5), codegenPtrOffsetAndBranchMerge(null, &meta, &keys, 5));
+
+    // 2. Non-null header -> exercises airBr zero-bounce + pinned alias + SIB load fusion
+    var exp: u64 = 0;
+    for (0..16) |i| {
+        const idx = i & 7;
+        exp +%= @as(u64, meta[idx]) +% keys[idx] +% vals[idx] +% keys[idx];
+    }
+    try testing.expectEqual(exp, codegenPtrOffsetAndBranchMerge(&hdr, &meta, &keys, 16));
+
+    // 3. `airBr` where both branch operands remain live after the merge
+    try testing.expectEqual(@as(u64, (10 + 1) * 3 + 10 + 25), airBrSameRegBothLive(true, 10, 25));
+    try testing.expectEqual(@as(u64, 25 * 3 + 10 + 25), airBrSameRegBothLive(false, 10, 25));
+}
