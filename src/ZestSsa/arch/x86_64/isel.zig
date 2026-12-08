@@ -501,14 +501,19 @@ const Ctx = struct {
                 const payload = try self.addImm64(inst.data.imm64);
                 _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.mov_imm), &.{
                     .{ .vreg = dst, .kind = .def },
-                }, .{ .payload = payload });
+                }, .{
+                    .payload = payload,
+                });
             },
             .fconst => {
                 const dst = self.vregOf(iid);
                 const payload = try self.addImm64(inst.data.imm64);
                 _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.fconst_bits), &.{
                     .{ .vreg = dst, .kind = .def },
-                }, .{ .payload = payload });
+                }, .{
+                    .flags = .{ .is_hoistable = inst.data.imm64 != 0 },
+                    .payload = payload,
+                });
             },
             .vzero => {
                 if (inst.ty == .v256 and !self.opts.has_avx2) return error.Unsupported;
@@ -568,7 +573,9 @@ const Ctx = struct {
                 });
                 _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.stack_addr), &.{
                     .{ .vreg = dst, .kind = .def },
-                }, .{ .payload = payload });
+                }, .{
+                    .payload = payload,
+                });
             },
             .sym_addr => {
                 const dst = self.vregOf(iid);
@@ -578,12 +585,16 @@ const Ctx = struct {
                         try self.out.sym_navs.append(self.gpa, inst.data.sym.id);
                         _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.sym_addr), &.{
                             .{ .vreg = dst, .kind = .def },
-                        }, .{ .payload = idx });
+                        }, .{
+                            .payload = idx,
+                        });
                     },
                     .uav => {
                         _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.sym_uav), &.{
                             .{ .vreg = dst, .kind = .def },
-                        }, .{ .payload = inst.data.sym.id });
+                        }, .{
+                            .payload = inst.data.sym.id,
+                        });
                     },
                     else => return error.Unsupported,
                 }
@@ -594,7 +605,9 @@ const Ctx = struct {
                 const dst = self.vregOf(iid);
                 _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.arg_addr), &.{
                     .{ .vreg = dst, .kind = .def },
-                }, .{ .payload = inst.data.param_index });
+                }, .{
+                    .payload = inst.data.param_index,
+                });
             },
             .call_arg_addr => {
                 if (inst.data.param_index > std.math.maxInt(i32)) return error.Unsupported;

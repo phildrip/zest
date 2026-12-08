@@ -19,7 +19,9 @@ pub const lower_air = @import("ZestSsa/lower_air.zig");
 pub const mem2reg = @import("ZestSsa/mem2reg.zig");
 pub const simplify_cfg = @import("ZestSsa/simplify_cfg.zig");
 pub const gvn = @import("ZestSsa/gvn.zig");
+pub const licm = @import("ZestSsa/licm.zig");
 pub const mach = @import("ZestSsa/mach.zig");
+pub const mach_licm = @import("ZestSsa/mach_licm.zig");
 pub const regalloc = @import("ZestSsa/regalloc.zig");
 pub const x86_64 = struct {
     pub const target = @import("ZestSsa/arch/x86_64/target.zig");
@@ -116,7 +118,26 @@ pub fn tryGenerateX86_64(
         ssa_cfg.deinit(gpa);
         ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
     }
-    if (m2r_stats.slots_promoted > 0 or scfg1.changedAny() or gvn_stats.changedAny() or scfg2.changedAny()) {
+    const licm_stats = try licm.run(gpa, &ssa_func, &ssa_cfg);
+    var post_licm_changed = false;
+    if (licm_stats.changedAny()) {
+        const scfg3 = try simplify_cfg.run(gpa, &ssa_func);
+        if (scfg3.changedAny()) {
+            ssa_cfg.deinit(gpa);
+            ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
+            post_licm_changed = true;
+        }
+        const gvn2 = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+        if (gvn2.changedAny()) {
+            post_licm_changed = true;
+            const scfg4 = try simplify_cfg.run(gpa, &ssa_func);
+            if (scfg4.changedAny()) {
+                ssa_cfg.deinit(gpa);
+                ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
+            }
+        }
+    }
+    if (m2r_stats.slots_promoted > 0 or scfg1.changedAny() or gvn_stats.changedAny() or scfg2.changedAny() or licm_stats.changedAny() or post_licm_changed) {
         verify.verify(gpa, &ssa_func) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
@@ -150,6 +171,8 @@ pub fn tryGenerateX86_64(
         error.OutOfMemory => return error.OutOfMemory,
     };
     defer isel_res.deinit(gpa);
+
+    _ = try mach_licm.run(gpa, &isel_res.vfunc);
 
     var alloc = regalloc.allocate(gpa, &isel_res.vfunc) catch |err| switch (err) {
         error.InsufficientRegisters => {

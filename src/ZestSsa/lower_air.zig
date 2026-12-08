@@ -3659,7 +3659,14 @@ const LowerCtx = struct {
             try eval_args.append(self.gpa, .{ .ty = arg_ty, .val = v, .ref = arg_ref });
         }
 
-        for (eval_args.items) |ea| {
+        const callee_nc: u32 = if (direct_nav) |nav|
+            zcu.zest_inline_cache.getParamNoCapture(zcu.comp.io, nav)
+        else
+            0;
+        var ssa_nc_mask: u32 = 0;
+
+        for (eval_args.items, 0..) |ea, arg_idx| {
+            const is_nc = arg_idx < 32 and ((callee_nc & (@as(u32, 1) << @intCast(arg_idx))) != 0);
             const arg_ty = ea.ty;
             if (arg_ty.zigTypeTag(zcu) == .float) {
                 if (fp_left >= 1) {
@@ -3672,6 +3679,9 @@ const LowerCtx = struct {
                 if (gp_left >= 2) {
                     gp_left -= 2;
                     if (ea.val != .slice) return self.fail("call_slice_val");
+                    if (is_nc and reg_args.items.len < 32) {
+                        ssa_nc_mask |= @as(u32, 1) << @intCast(reg_args.items.len);
+                    }
                     try reg_args.append(self.gpa, ea.val.slice.ptr);
                     try reg_args.append(self.gpa, ea.val.slice.len);
                     continue;
@@ -3680,6 +3690,9 @@ const LowerCtx = struct {
                 if (gp_left >= 1) {
                     gp_left -= 1;
                     if (ea.val != .scalar) return self.fail("call_scalar_val");
+                    if (is_nc and reg_args.items.len < 32) {
+                        ssa_nc_mask |= @as(u32, 1) << @intCast(reg_args.items.len);
+                    }
                     try reg_args.append(self.gpa, ea.val.scalar);
                     continue;
                 }
@@ -3723,9 +3736,11 @@ const LowerCtx = struct {
         };
 
         const cc_u8: u8 = @intCast(@backingInt(fn_info.cc));
-        const call_id = if (direct_nav) |nav|
-            try self.func.addCall(self.gpa, self.cur_bb, call_ret_sty, .nav, @backingInt(nav), cc_u8, reg_args.items)
-        else blk: {
+        const call_id = if (direct_nav) |nav| blk: {
+            const cid = try self.func.addCall(self.gpa, self.cur_bb, call_ret_sty, .nav, @backingInt(nav), cc_u8, reg_args.items);
+            self.func.instPtr(cid).data.call.nocapture_mask = ssa_nc_mask;
+            break :blk cid;
+        } else blk: {
             const range = try self.func.addInstList(self.gpa, reg_args.items);
             break :blk try self.func.appendInst(self.gpa, self.cur_bb, .call_indirect, call_ret_sty, .{
                 .call = .{ .sym_kind = .nav, .sym_id = 0, .args = range, .cc = cc_u8 },

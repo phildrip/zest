@@ -10,7 +10,9 @@ const print_mod = @import("print.zig");
 const mem2reg = @import("mem2reg.zig");
 const simplify_cfg = @import("simplify_cfg.zig");
 const gvn = @import("gvn.zig");
+const licm = @import("licm.zig");
 const mach = @import("mach.zig");
+const mach_licm = @import("mach_licm.zig");
 const regalloc = @import("regalloc.zig");
 
 const Func = ir.Func;
@@ -2106,4 +2108,489 @@ test "M7: IR/verify/print/gvn/mem2reg for uav, arg_addr, call_arg_addr, call_ret
     try testing.expect(std.mem.indexOf(u8, printed, "arg_addr +0") != null);
     try testing.expect(std.mem.indexOf(u8, printed, "call_ret2") != null);
     try testing.expect(std.mem.indexOf(u8, printed, "vreduce add.i64") != null);
+}
+
+test "M8: BasicAA + nocapture local load forwarding, dead store elimination, and alias safety" {
+    const gpa = testing.allocator;
+
+    var f = Func.init("m8_local_mem_opt", .{});
+    defer f.deinit(gpa);
+    try f.addRetType(gpa, .i64);
+
+    const s_local = try f.addSlot(gpa, .{ .size = 16, .alignment = 8 });
+    const s_cap = try f.addSlot(gpa, .{ .size = 8, .alignment = 8 });
+    const bb0 = try f.addBlock(gpa);
+    const ext_ptr = try f.addBlockParam(gpa, bb0, .ptr);
+    const v_a = try f.addBlockParam(gpa, bb0, .i64);
+    const v_b = try f.addBlockParam(gpa, bb0, .i64);
+
+    const p_local0 = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = s_local, .off = 0 } });
+    const p_local8 = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = s_local, .off = 8 } });
+    const p_cap = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = s_cap, .off = 0 } });
+
+    // Pass `p_local0` to a `nocapture` call (does NOT capture `s_local`), and `p_cap` to a capturing call!
+    const c_nc = try f.addCall(gpa, bb0, .void, .nav, 10, 0, &.{p_local0});
+    f.instPtr(c_nc).data.call.nocapture_mask = 1;
+    _ = try f.addCall(gpa, bb0, .void, .nav, 11, 0, &.{p_cap});
+
+    // Dead store to `s_local[0]` immediately overwritten by another store to `s_local[0]`!
+    _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p_local0, .val = v_a, .off = 0, .flags = MemFlags.fromAlign(8) } });
+    _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p_local0, .val = v_b, .off = 0, .flags = MemFlags.fromAlign(8) } });
+
+    // Store to `ext_ptr` (cannot alias non-captured `s_local`, MAY alias captured `s_cap`!)
+    // and store to `s_local[8]` (disjoint offset from `s_local[0]`).
+    _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p_cap, .val = v_a, .off = 0, .flags = MemFlags.fromAlign(8) } });
+    _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = ext_ptr, .val = v_a, .off = 0, .flags = MemFlags.fromAlign(8) } });
+    _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p_local8, .val = v_a, .off = 0, .flags = MemFlags.fromAlign(8) } });
+
+    // Unrelated call (does NOT receive `s_local`): `s_local[0]` MUST survive and forward `v_b`!
+    _ = try f.addCall(gpa, bb0, .void, .nav, 12, 0, &.{ext_ptr});
+
+    // Load `s_local[0]` -> MUST forward `v_b`!
+    const ld_local = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = p_local0, .off = 0, .flags = MemFlags.fromAlign(8) } });
+    // Load `s_cap[0]` -> MUST NOT forward (captured + `ext_ptr` store + call)!
+    const ld_cap = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = p_cap, .off = 0, .flags = MemFlags.fromAlign(8) } });
+
+    const sum = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = ld_local, .b = ld_cap } });
+    _ = try f.addRet(gpa, bb0, &.{sum});
+
+    try verify_mod.verify(gpa, &f);
+    var cfg = try Cfg.compute(gpa, &f);
+    defer cfg.deinit(gpa);
+
+    const stats = try licm.run(gpa, &f, &cfg);
+    try verify_mod.verify(gpa, &f);
+
+    try testing.expectEqual(@as(u32, 1), stats.dead_stores_removed);
+    try testing.expectEqual(@as(u32, 1), stats.loads_forwarded);
+    // `sum.a` must now be `v_b`, while `sum.b` must remain `ld_cap`!
+    try testing.expectEqual(v_b, f.instConst(sum).data.bin.a);
+    try testing.expectEqual(ld_cap, f.instConst(sum).data.bin.b);
+}
+
+test "M8: LICM hoists non-zero fconst, pure ops, and alias-free slot loads; blocks trapping header load" {
+    const gpa = testing.allocator;
+
+    // 1. Positive LICM test: `br_if` preheader creation + fconst + pure op + non-captured slot load across heap store.
+    {
+        var f = Func.init("m8_licm_hoist", .{});
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .f64);
+
+        const s_map = try f.addSlot(gpa, .{ .size = 16, .alignment = 8 });
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const n = try f.addBlockParam(gpa, bb0, .i64);
+        const heap_ptr = try f.addBlockParam(gpa, bb0, .ptr);
+        const init_v = try f.addBlockParam(gpa, bb0, .f64);
+
+        const map_ptr = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = s_map, .off = 0 } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = map_ptr, .val = init_v, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        // Pass `map_ptr` to a `nocapture` setup call before the loop!
+        const setup_call = try f.addCall(gpa, bb0, .void, .nav, 20, 0, &.{map_ptr});
+        f.instPtr(setup_call).data.call.nocapture_mask = 1;
+
+        const c0 = try f.appendInst(gpa, bb0, .iconst, .i64, .{ .imm64 = 0 });
+        const gt0 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .sgt, .a = n, .b = c0 } });
+        _ = try f.addBrIf(gpa, bb0, gt0, bb_hdr, &.{ c0, init_v }, bb_exit, &.{init_v});
+
+        const i_p = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const acc_p = try f.addBlockParam(gpa, bb_hdr, .f64);
+
+        // Inside loop: heap store (does NOT alias non-captured `s_map`), non-zero fconst, invariant slot load, fadd!
+        _ = try f.appendInst(gpa, bb_hdr, .store, .void, .{ .store = .{ .ptr = heap_ptr, .val = i_p, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        const k_half = try f.appendInst(gpa, bb_hdr, .fconst, .f64, .{ .imm64 = @bitCast(@as(f64, 0.5)) });
+        const ld_map = try f.appendInst(gpa, bb_hdr, .load, .f64, .{ .load = .{ .ptr = map_ptr, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        const inv_sum = try f.appendInst(gpa, bb_hdr, .fadd, .f64, .{ .bin = .{ .a = ld_map, .b = k_half } });
+        const acc_next = try f.appendInst(gpa, bb_hdr, .fadd, .f64, .{ .bin = .{ .a = acc_p, .b = inv_sum } });
+        const c1 = try f.appendInst(gpa, bb_hdr, .iconst, .i64, .{ .imm64 = 1 });
+        const i_next = try f.appendInst(gpa, bb_hdr, .add, .i64, .{ .bin = .{ .a = i_p, .b = c1 } });
+        const cond = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .slt, .a = i_next, .b = n } });
+        _ = try f.addBrIf(gpa, bb_hdr, cond, bb_hdr, &.{ i_next, acc_next }, bb_exit, &.{acc_next});
+
+        const out_p = try f.addBlockParam(gpa, bb_exit, .f64);
+        _ = try f.addRet(gpa, bb_exit, &.{out_p});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+
+        const stats = try licm.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+
+        try testing.expectEqual(@as(u32, 1), stats.preheaders_created);
+        try testing.expectEqual(@as(u32, 1), stats.loads_hoisted);
+        try testing.expect(stats.insts_hoisted >= 3); // k_half, ld_map, inv_sum!
+        try testing.expect(f.instConst(k_half).block != bb_hdr);
+        try testing.expect(f.instConst(ld_map).block != bb_hdr);
+        try testing.expect(f.instConst(inv_sum).block != bb_hdr);
+    }
+
+    // 2. Negative LICM test: non-StackSlot load AFTER a potentially-trapping `div_u` in header MUST NOT hoist!
+    {
+        var f = Func.init("m8_licm_trap_guard", .{});
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const denom = try f.addBlockParam(gpa, bb0, .i64);
+        const n = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.appendInst(gpa, bb0, .iconst, .i64, .{ .imm64 = 0 });
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{ c0, c0 });
+
+        const i_p = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const acc_p = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const q = try f.appendInst(gpa, bb_hdr, .div_u, .i64, .{ .bin = .{ .a = i_p, .b = denom } });
+        const ld_p = try f.appendInst(gpa, bb_hdr, .load, .i64, .{ .load = .{ .ptr = p, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        const s1 = try f.appendInst(gpa, bb_hdr, .add, .i64, .{ .bin = .{ .a = acc_p, .b = q } });
+        const acc_next = try f.appendInst(gpa, bb_hdr, .add, .i64, .{ .bin = .{ .a = s1, .b = ld_p } });
+        const c1 = try f.appendInst(gpa, bb_hdr, .iconst, .i64, .{ .imm64 = 1 });
+        const i_next = try f.appendInst(gpa, bb_hdr, .add, .i64, .{ .bin = .{ .a = i_p, .b = c1 } });
+        const cond = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .slt, .a = i_next, .b = n } });
+        _ = try f.addBrIf(gpa, bb_hdr, cond, bb_hdr, &.{ i_next, acc_next }, bb_exit, &.{acc_next});
+
+        const out_p = try f.addBlockParam(gpa, bb_exit, .i64);
+        _ = try f.addRet(gpa, bb_exit, &.{out_p});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+
+        const stats = try licm.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(u32, 0), stats.loads_hoisted);
+        try testing.expectEqual(bb_hdr, f.instConst(ld_p).block);
+    }
+}
+
+test "M8: SSA-sound Loop Unswitching clones loop, specializes br_if, and simplifies cleanly" {
+    const gpa = testing.allocator;
+
+    var f = Func.init("m8_loop_unswitch", .{});
+    defer f.deinit(gpa);
+    try f.addRetType(gpa, .i64);
+
+    const bb0 = try f.addBlock(gpa);
+    const bb_hdr = try f.addBlock(gpa);
+    const bb_then = try f.addBlock(gpa);
+    const bb_else = try f.addBlock(gpa);
+    const bb_latch = try f.addBlock(gpa);
+    const bb_exit = try f.addBlock(gpa);
+
+    const n = try f.addBlockParam(gpa, bb0, .i64);
+    const flag = try f.addBlockParam(gpa, bb0, .i1);
+    const c0 = try f.appendInst(gpa, bb0, .iconst, .i64, .{ .imm64 = 0 });
+    _ = try f.addJmp(gpa, bb0, bb_hdr, &.{ c0, c0 });
+
+    const i_p = try f.addBlockParam(gpa, bb_hdr, .i64);
+    const acc_p = try f.addBlockParam(gpa, bb_hdr, .i64);
+    _ = try f.addBrIf(gpa, bb_hdr, flag, bb_then, &.{}, bb_else, &.{});
+
+    const k3 = try f.appendInst(gpa, bb_then, .iconst, .i64, .{ .imm64 = 3 });
+    const a_t = try f.appendInst(gpa, bb_then, .add, .i64, .{ .bin = .{ .a = acc_p, .b = k3 } });
+    _ = try f.addJmp(gpa, bb_then, bb_latch, &.{a_t});
+
+    const k7 = try f.appendInst(gpa, bb_else, .iconst, .i64, .{ .imm64 = 7 });
+    const a_e = try f.appendInst(gpa, bb_else, .add, .i64, .{ .bin = .{ .a = acc_p, .b = k7 } });
+    _ = try f.addJmp(gpa, bb_else, bb_latch, &.{a_e});
+
+    const acc_next = try f.addBlockParam(gpa, bb_latch, .i64);
+    const k1 = try f.appendInst(gpa, bb_latch, .iconst, .i64, .{ .imm64 = 1 });
+    const i_next = try f.appendInst(gpa, bb_latch, .add, .i64, .{ .bin = .{ .a = i_p, .b = k1 } });
+    const cond = try f.appendInst(gpa, bb_latch, .icmp, .i1, .{ .icmp = .{ .cond = .slt, .a = i_next, .b = n } });
+    _ = try f.addBrIf(gpa, bb_latch, cond, bb_hdr, &.{ i_next, acc_next }, bb_exit, &.{acc_next});
+
+    const out_p = try f.addBlockParam(gpa, bb_exit, .i64);
+    _ = try f.addRet(gpa, bb_exit, &.{out_p});
+
+    try verify_mod.verify(gpa, &f);
+    var cfg = try Cfg.compute(gpa, &f);
+    defer cfg.deinit(gpa);
+
+    const stats = try licm.run(gpa, &f, &cfg);
+    try verify_mod.verify(gpa, &f);
+    try testing.expectEqual(@as(u32, 1), stats.loops_unswitched);
+
+    // Post-unswitch simplify_cfg + gvn should collapse the invariant branches inside BOTH loops!
+    const scfg = try simplify_cfg.run(gpa, &f);
+    try testing.expect(scfg.branches_folded >= 2);
+    cfg.deinit(gpa);
+    cfg = try Cfg.compute(gpa, &f);
+    _ = try gvn.run(gpa, &f, &cfg);
+    _ = try simplify_cfg.run(gpa, &f);
+    try verify_mod.verify(gpa, &f);
+
+    // Entry block `bb0` should now branch on `flag`, and there should be 2 specialized loops!
+    cfg.deinit(gpa);
+    cfg = try Cfg.compute(gpa, &f);
+    try testing.expectEqual(@as(usize, 2), cfg.loops.len);
+}
+
+test "M8: Virtual-register mach_licm hoists hoistable ops on x86 and ARM64 mock targets" {
+    const gpa = testing.allocator;
+    const r0 = mach.PhysReg.fromIndex(0);
+    const f0 = mach.PhysReg.fromIndex(0);
+
+    // 1. ARM64 3-addr mock target: hoist an `is_hoistable` `fmov_imm` out of a call-free loop!
+    {
+        var vf = mach.VFunc.init("m8_mach_licm_arm64", mock_arm64_target);
+        defer vf.deinit(gpa);
+
+        const bb0 = try vf.addBlock(gpa);
+        const bb_hdr = try vf.addBlock(gpa);
+        const bb_exit = try vf.addBlock(gpa);
+        vf.block(bb_hdr).loop_depth = 1;
+
+        const n = try vf.addVReg(gpa, .gp, 8);
+        const f_init = try vf.addVReg(gpa, .fp, 8);
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.entry_args), &.{
+            .{ .vreg = n, .kind = .def, .constraint = .{ .fixed = r0 } },
+            .{ .vreg = f_init, .kind = .def, .constraint = .{ .fixed = f0 } },
+        }, .{});
+        const zero = try vf.addVReg(gpa, .gp, 8);
+        const one = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.mov_imm), &.{.{ .vreg = zero, .kind = .def }}, .{ .payload = 0 });
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.mov_imm), &.{.{ .vreg = one, .kind = .def }}, .{ .payload = 1 });
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.jmp), &.{}, .{ .flags = .{ .is_terminator = true } });
+        try vf.addEdge(gpa, bb0, bb_hdr, &.{ zero, f_init });
+
+        const i_p = try vf.addBlockParam(gpa, bb_hdr, .gp, 8);
+        const acc_p = try vf.addBlockParam(gpa, bb_hdr, .fp, 8);
+        const k_fp = try vf.addVReg(gpa, .fp, 8);
+        const acc_next = try vf.addVReg(gpa, .fp, 8);
+        const i_next = try vf.addVReg(gpa, .gp, 8);
+        const cond = try vf.addVReg(gpa, .gp, 8);
+        const k_inst = try vf.appendInst(gpa, bb_hdr, @backingInt(MockOp.fmov_imm), &.{
+            .{ .vreg = k_fp, .kind = .def },
+        }, .{ .flags = .{ .is_hoistable = true }, .payload = 7 });
+        _ = try vf.appendInst(gpa, bb_hdr, @backingInt(MockOp.fadd3), &.{
+            .{ .vreg = acc_next, .kind = .def },
+            .{ .vreg = acc_p, .kind = .use },
+            .{ .vreg = k_fp, .kind = .use },
+        }, .{});
+        _ = try vf.appendInst(gpa, bb_hdr, @backingInt(MockOp.add3), &.{
+            .{ .vreg = i_next, .kind = .def },
+            .{ .vreg = i_p, .kind = .use },
+            .{ .vreg = one, .kind = .use },
+        }, .{});
+        _ = try vf.appendInst(gpa, bb_hdr, @backingInt(MockOp.cmp_lt), &.{
+            .{ .vreg = cond, .kind = .def },
+            .{ .vreg = i_next, .kind = .use },
+            .{ .vreg = n, .kind = .use },
+        }, .{});
+        _ = try vf.appendInst(gpa, bb_hdr, @backingInt(MockOp.br_if), &.{
+            .{ .vreg = cond, .kind = .use },
+        }, .{ .flags = .{ .is_terminator = true } });
+        try vf.addEdge(gpa, bb_hdr, bb_hdr, &.{ i_next, acc_next });
+        try vf.addEdge(gpa, bb_hdr, bb_exit, &.{acc_next});
+
+        const out_fp = try vf.addBlockParam(gpa, bb_exit, .fp, 8);
+        _ = try vf.appendInst(gpa, bb_exit, @backingInt(MockOp.ret_fp), &.{
+            .{ .vreg = out_fp, .kind = .use, .constraint = .{ .fixed = f0 } },
+        }, .{ .flags = .{ .is_terminator = true, .is_ret = true } });
+
+        const st = try mach_licm.run(gpa, &vf);
+        try testing.expectEqual(@as(u32, 1), st.insts_hoisted);
+        // Verify `k_inst` is now in `bb0` before `jmp`!
+        const bb0_insts = vf.blockConst(bb0).insts.items;
+        try testing.expectEqual(k_inst, bb0_insts[bb0_insts.len - 2]);
+
+        var alloc = try regalloc.allocate(gpa, &vf);
+        defer alloc.deinit(gpa);
+        // f_init=10 + 5 * 7 = 45!
+        const got = try verifyAndRunAllocated(gpa, &vf, &alloc, &.{5}, &.{10});
+        try testing.expectEqual(@as(u64, 45), got);
+    }
+
+    // 2. Call-containing loop: `mach_licm` must NOT hoist across a call!
+    {
+        var vf = mach.VFunc.init("m8_mach_licm_call_skip", mock_x86_target);
+        defer vf.deinit(gpa);
+
+        const bb0 = try vf.addBlock(gpa);
+        const bb_hdr = try vf.addBlock(gpa);
+        const bb_exit = try vf.addBlock(gpa);
+        vf.block(bb_hdr).loop_depth = 1;
+
+        const n = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.entry_args), &.{
+            .{ .vreg = n, .kind = .def, .constraint = .{ .fixed = r0 } },
+        }, .{});
+        const zero = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.mov_imm), &.{.{ .vreg = zero, .kind = .def }}, .{ .payload = 0 });
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.jmp), &.{}, .{ .flags = .{ .is_terminator = true } });
+        try vf.addEdge(gpa, bb0, bb_hdr, &.{zero});
+
+        const i_p = try vf.addBlockParam(gpa, bb_hdr, .gp, 8);
+        const k = try vf.addVReg(gpa, .gp, 8);
+        const c_res = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb_hdr, @backingInt(MockOp.mov_imm), &.{
+            .{ .vreg = k, .kind = .def },
+        }, .{ .flags = .{ .is_hoistable = true }, .payload = 42 });
+        _ = try vf.appendInst(gpa, bb_hdr, @backingInt(MockOp.call_fn), &.{
+            .{ .vreg = c_res, .kind = .def, .constraint = .{ .fixed = r0 } },
+            .{ .vreg = i_p, .kind = .use, .constraint = .{ .fixed = r0 } },
+            .{ .vreg = k, .kind = .use, .constraint = .{ .fixed = mach.PhysReg.fromIndex(1) } },
+        }, .{
+            .flags = .{ .is_call = true },
+            .clobbers_gp = mock_x86_target.gp_caller_saved,
+        });
+        const cond = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb_hdr, @backingInt(MockOp.cmp_lt), &.{
+            .{ .vreg = cond, .kind = .def },
+            .{ .vreg = c_res, .kind = .use },
+            .{ .vreg = n, .kind = .use },
+        }, .{});
+        _ = try vf.appendInst(gpa, bb_hdr, @backingInt(MockOp.br_if), &.{
+            .{ .vreg = cond, .kind = .use },
+        }, .{ .flags = .{ .is_terminator = true } });
+        try vf.addEdge(gpa, bb_hdr, bb_hdr, &.{c_res});
+        try vf.addEdge(gpa, bb_hdr, bb_exit, &.{c_res});
+
+        const out_p = try vf.addBlockParam(gpa, bb_exit, .gp, 8);
+        _ = try vf.appendInst(gpa, bb_exit, @backingInt(MockOp.ret_gp), &.{
+            .{ .vreg = out_p, .kind = .use, .constraint = .{ .fixed = r0 } },
+        }, .{ .flags = .{ .is_terminator = true, .is_ret = true } });
+
+        const st = try mach_licm.run(gpa, &vf);
+        try testing.expectEqual(@as(u32, 0), st.insts_hoisted);
+    }
+}
+
+test "M8 Neon regressions: atomic/volatile load barrier, 32-bit negative ptr_add, icmp capture, escaped/arg_area slots" {
+    const gpa = testing.allocator;
+
+    // 1. [Critical] Atomic/volatile load must invalidate load-forwarding entries in runLocalMemOpt!
+    {
+        var f = Func.init("m8_neon_atomic_load_barrier", .{});
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const data_p = try f.addBlockParam(gpa, bb0, .ptr);
+        const flag_p = try f.addBlockParam(gpa, bb0, .ptr);
+
+        const pre = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = data_p, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        _ = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = flag_p, .off = 0, .flags = .{ .align_log2 = 2, .is_atomic = true } } });
+        const post = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = data_p, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        const sum = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = pre, .b = post } });
+        _ = try f.addRet(gpa, bb0, &.{sum});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const stats = try licm.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+
+        try testing.expectEqual(@as(u32, 0), stats.loads_forwarded);
+        try testing.expectEqual(post, f.instConst(sum).data.bin.b);
+    }
+
+    // 2. [High] 32-bit target negative `ptr_add` offset (`0xffff_fffc` == -4) must alias `slot + 4`!
+    {
+        var f = Func.init("m8_neon_ptr32_neg_offset", .{ .ptr_bits = 32, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+
+        const s0 = try f.addSlot(gpa, .{ .size = 16, .alignment = 4 });
+        const bb0 = try f.addBlock(gpa);
+        const v1 = try f.addBlockParam(gpa, bb0, .i32);
+        const v2 = try f.addBlockParam(gpa, bb0, .i32);
+
+        const p8 = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = s0, .off = 8 } });
+        const neg4 = try f.appendInst(gpa, bb0, .iconst, .i32, .{ .imm64 = 0xffff_fffc });
+        const p4_via_sub = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = p8, .b = neg4 } });
+        const p4_direct = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = s0, .off = 4 } });
+
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p4_direct, .val = v1, .off = 0, .flags = MemFlags.fromAlign(4) } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p4_via_sub, .val = v2, .off = 0, .flags = MemFlags.fromAlign(4) } });
+        const ld = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = p4_direct, .off = 0, .flags = MemFlags.fromAlign(4) } });
+        _ = try f.addRet(gpa, bb0, &.{ld});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+
+        var aa = try licm.AliasCtx.compute(gpa, &f, &cfg);
+        defer aa.deinit(gpa);
+        try testing.expect(aa.mayAlias(p4_via_sub, 0, 4, p4_direct, 0, 4));
+        try testing.expect(aa.sameExactLoc(p4_via_sub, 0, p4_direct, 0));
+
+        _ = try licm.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+        const ret_id = f.blockConst(bb0).terminator().?;
+        // Must return `v2` (from `p4_via_sub`), NEVER stale `v1`!
+        try testing.expectEqual(v2, f.extraInsts(f.instConst(ret_id).data.ret.vals)[0]);
+    }
+
+    // 3. [High] Non-null pointer `icmp` must mark stack slot captured (null check does not)!
+    {
+        var f = Func.init("m8_neon_icmp_capture", .{});
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const s_cmp = try f.addSlot(gpa, .{ .size = 8, .alignment = 8 });
+        const s_null = try f.addSlot(gpa, .{ .size = 8, .alignment = 8 });
+        const bb0 = try f.addBlock(gpa);
+        const guess = try f.addBlockParam(gpa, bb0, .ptr);
+        const v1 = try f.addBlockParam(gpa, bb0, .i64);
+        const v2 = try f.addBlockParam(gpa, bb0, .i64);
+
+        const p_cmp = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = s_cmp, .off = 0 } });
+        const p_null = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = s_null, .off = 0 } });
+        const zero_p = try f.appendInst(gpa, bb0, .iconst, .ptr, .{ .imm64 = 0 });
+
+        _ = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = p_cmp, .b = guess } });
+        _ = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = p_null, .b = zero_p } });
+
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p_cmp, .val = v1, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = guess, .val = v2, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        const ld = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = p_cmp, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        _ = try f.addRet(gpa, bb0, &.{ld});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var aa = try licm.AliasCtx.compute(gpa, &f, &cfg);
+        defer aa.deinit(gpa);
+        try testing.expect(aa.slot_captured[s_cmp.index()]);
+        try testing.expect(!aa.slot_captured[s_null.index()]);
+        try testing.expect(aa.mayAlias(p_cmp, 0, 8, guess, 0, 8));
+
+        const stats = try licm.run(gpa, &f, &cfg);
+        try testing.expectEqual(@as(u32, 0), stats.loads_forwarded);
+    }
+
+    // 4. [Medium] `StackSlot.escaped` and `StackSlot.is_arg_area` must be treated as captured!
+    {
+        var f = Func.init("m8_neon_slot_flags", .{});
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const s_esc = try f.addSlot(gpa, .{ .size = 8, .alignment = 8, .escaped = true });
+        const s_arg = try f.addSlot(gpa, .{ .size = 8, .alignment = 8, .is_arg_area = true });
+        const bb0 = try f.addBlock(gpa);
+        const unk = try f.addBlockParam(gpa, bb0, .ptr);
+
+        const p_esc = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = s_esc, .off = 0 } });
+        const p_arg = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = s_arg, .off = 0 } });
+        const p_area = try f.appendInst(gpa, bb0, .arg_addr, .ptr, .{ .param_index = 0 });
+        const v_esc = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = p_esc, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        const v_arg = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = p_arg, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        const sum = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = v_esc, .b = v_arg } });
+        _ = try f.addRet(gpa, bb0, &.{sum});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var aa = try licm.AliasCtx.compute(gpa, &f, &cfg);
+        defer aa.deinit(gpa);
+
+        try testing.expect(aa.slot_captured[s_esc.index()]);
+        try testing.expect(aa.slot_captured[s_arg.index()]);
+        try testing.expect(aa.mayAlias(p_esc, 0, 8, unk, 0, 8));
+        try testing.expect(aa.mayAlias(p_arg, 0, 8, p_area, 0, 8));
+    }
 }

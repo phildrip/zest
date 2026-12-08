@@ -205,7 +205,8 @@ pub const VInstFlags = packed struct(u8) {
     is_terminator: bool = false,
     is_move: bool = false,
     is_ret: bool = false,
-    _pad: u4 = 0,
+    is_hoistable: bool = false,
+    _pad: u3 = 0,
 };
 
 /// Generic virtual machine instruction.

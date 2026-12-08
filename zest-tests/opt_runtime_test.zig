@@ -6634,3 +6634,116 @@ test "ZestSSA M7 regressions: vector undef/align, ret_safe gp_agg poison, sret/s
     try testing.expectEqual(@as(u7, 0x2b), meta.fp);
     try testing.expectEqual(@as(u1, 1), meta.used);
 }
+
+// ============================================================================
+// ZestSSA M8 tests: BasicAA + nocapture, LICM, Loop Unswitching, mach_licm
+// ============================================================================
+
+const ZssaM8State = struct {
+    factor: u64,
+    bias: u64,
+};
+
+var zssa_m8_captured_ptr: ?*ZssaM8State = null;
+
+noinline fn zssaM8InitNoCapture(st: *ZssaM8State, f: u64, b: u64) void {
+    st.factor = f;
+    st.bias = b;
+}
+
+noinline fn zssaM8CaptureAndSave(st: *ZssaM8State, f: u64, b: u64) void {
+    st.factor = f;
+    st.bias = b;
+    zssa_m8_captured_ptr = st;
+}
+
+noinline fn zssaM8MutateCaptured(delta: u64) void {
+    if (zssa_m8_captured_ptr) |p| {
+        p.factor +%= delta;
+    }
+}
+
+noinline fn zssaM8NoCaptureLoop(out: []u64, f: u64, b: u64) u64 {
+    var st: ZssaM8State = undefined;
+    zssaM8InitNoCapture(&st, f, b);
+    var acc: u64 = 0;
+    for (out, 0..) |*slot, i| {
+        // Heap store to `slot.*` does NOT alias non-captured `st` -> `st.factor` & `st.bias` hoist!
+        const v = @as(u64, i) *% st.factor +% st.bias;
+        slot.* = v;
+        acc +%= v;
+    }
+    return acc;
+}
+
+noinline fn zssaM8CapturedLoop(n: usize, f: u64, b: u64) u64 {
+    var st: ZssaM8State = undefined;
+    zssaM8CaptureAndSave(&st, f, b);
+    var acc: u64 = 0;
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        // `st` WAS captured into global `zssa_m8_captured_ptr`, so `zssaM8MutateCaptured`
+        // mutates `st.factor` on every iteration; LICM MUST NOT hoist `st.factor`!
+        acc +%= st.factor +% st.bias;
+        zssaM8MutateCaptured(2);
+    }
+    zssa_m8_captured_ptr = null;
+    return acc;
+}
+
+noinline fn zssaM8FloatConstAndUnswitch(xs: []const f64, mode_mul: bool) f64 {
+    var acc: f64 = 1.25;
+    for (xs) |x| {
+        if (mode_mul) {
+            acc = acc * 0.5 + x * 3.25 - 1.5;
+        } else {
+            acc = acc + x * 0.25 + 2.75;
+        }
+    }
+    return acc;
+}
+
+test "ZestSSA M8 regressions: BasicAA+nocapture, capture-safety negative, float LICM, and loop unswitching" {
+    var buf: [6]u64 = undefined;
+    const sum_nc = zssaM8NoCaptureLoop(&buf, 7, 3);
+    var exp_nc: u64 = 0;
+    for (0..buf.len) |i| {
+        const v = @as(u64, i) * 7 + 3;
+        try testing.expectEqual(v, buf[i]);
+        exp_nc += v;
+    }
+    try testing.expectEqual(exp_nc, sum_nc);
+
+    // Captured slot mutation inside loop: factor is 10, 12, 14, 16; bias = 5 -> (15+17+19+21) = 72.
+    try testing.expectEqual(@as(u64, 72), zssaM8CapturedLoop(4, 10, 5));
+
+    // Float constants + loop unswitching for both true and false arms!
+    const xs = [_]f64{ 1.0, 2.0, 3.0, 4.0 };
+    var exp_t: f64 = 1.25;
+    var exp_f: f64 = 1.25;
+    for (xs) |x| {
+        exp_t = exp_t * 0.5 + x * 3.25 - 1.5;
+        exp_f = exp_f + x * 0.25 + 2.75;
+    }
+    try testing.expectEqual(exp_t, zssaM8FloatConstAndUnswitch(&xs, true));
+    try testing.expectEqual(exp_f, zssaM8FloatConstAndUnswitch(&xs, false));
+
+    // Neon M8 #3: pointer comparison in callee (`p == guess`) must mark arg 0 captured!
+    try testing.expectEqual(@as(u64, 20), zssaM8CmpCaptureCaller());
+}
+
+var zssa_m8_dummy: u64 = 999;
+
+noinline fn zssaM8MatchOrLeak(p: *u64, guess: *u64) *u64 {
+    if (p == guess) return guess;
+    return &zssa_m8_dummy;
+}
+
+noinline fn zssaM8CmpCaptureCaller() u64 {
+    var x: u64 = 10;
+    const hint: usize = @intFromPtr(&x);
+    const alias = zssaM8MatchOrLeak(&x, @ptrFromInt(hint));
+    x = 10;
+    alias.* = 20;
+    return x;
+}

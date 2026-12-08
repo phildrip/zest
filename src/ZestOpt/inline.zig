@@ -77,6 +77,9 @@ pub const DeferredCodegen = struct {
 pub const InlineCache = struct {
     mutex: std.Io.Mutex,
     entries: std.AutoHashMapUnmanaged(InternPool.Index, CacheEntry),
+    /// Per-function bitmask (bits 0..31) of AIR `.arg` indices proven `nocapture`
+    /// (address never stored to memory, returned, cast to int, or passed to a capturing call).
+    param_nocapture: std.AutoHashMapUnmanaged(InternPool.Nav.Index, u32),
     all_allocs: std.ArrayListUnmanaged(*CachedAir),
     /// Functions analyzed while `zcu.analysis_in_progress` was non-empty (e.g. inferred error set
     /// functions triggered mid-Sema). Their inline-cache preparation & codegen dispatch is deferred
@@ -86,6 +89,7 @@ pub const InlineCache = struct {
     pub const empty: InlineCache = .{
         .mutex = .init,
         .entries = .empty,
+        .param_nocapture = .empty,
         .all_allocs = .empty,
         .deferred_codegen = .empty,
     };
@@ -96,10 +100,27 @@ pub const InlineCache = struct {
         }
         self.all_allocs.deinit(gpa);
         self.entries.deinit(gpa);
+        self.param_nocapture.deinit(gpa);
         for (self.deferred_codegen.items) |*entry| {
             entry.air.deinit(gpa);
         }
         self.deferred_codegen.deinit(gpa);
+    }
+
+    pub fn getParamNoCapture(self: *InlineCache, io: std.Io, nav: InternPool.Nav.Index) u32 {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.param_nocapture.get(nav) orelse 0;
+    }
+
+    pub fn putParamNoCapture(self: *InlineCache, io: std.Io, gpa: Allocator, nav: InternPool.Nav.Index, mask: u32) Allocator.Error!void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (mask == 0) {
+            _ = self.param_nocapture.remove(nav);
+        } else {
+            try self.param_nocapture.put(gpa, nav, mask);
+        }
     }
 
     pub fn contains(self: *InlineCache, io: std.Io, func_index: InternPool.Index) bool {
@@ -152,6 +173,271 @@ pub fn cacheFuncAir(pt: Zcu.PerThread, func_index: InternPool.Index, air: *const
     }
 }
 
+/// Conservatively computes a 32-bit `nocapture` mask over AIR `.arg` indices (0..31).
+/// Bit `k` is 1 ONLY if argument `k` (and every pointer derived from it) is never stored
+/// into memory, returned, converted to an integer/bitcast, or passed to a call whose
+/// corresponding parameter is not already proven `nocapture`.
+fn computeParamNoCapture(zcu: *Zcu, air: *const Air) Allocator.Error!u32 {
+    const gpa = zcu.gpa;
+    const ip = &zcu.intern_pool;
+    const io = zcu.comp.io;
+    const n = air.instructions.len;
+    if (n == 0 or n > 4096) return 0;
+
+    const tags = air.instructions.items(.tag);
+    const datas = air.instructions.items(.data);
+
+    const origin = try gpa.alloc(u32, n);
+    defer gpa.free(origin);
+    @memset(origin, 0);
+
+    var arg_count: u32 = 0;
+    var all_args_mask: u32 = 0;
+    for (0..n) |i| {
+        if (tags[i] == .arg) {
+            const arg_ty = datas[i].arg.ty;
+            if (!arg_ty.hasRuntimeBits(zcu)) continue;
+            if (arg_count < 32) {
+                const is_ptr_like = switch (arg_ty.zigTypeTag(zcu)) {
+                    .pointer => true,
+                    .optional => arg_ty.optionalChild(zcu).zigTypeTag(zcu) == .pointer,
+                    else => false,
+                };
+                if (is_ptr_like) {
+                    const bit: u32 = @as(u32, 1) << @intCast(arg_count);
+                    origin[i] = bit;
+                    all_args_mask |= bit;
+                }
+            }
+            arg_count += 1;
+        }
+    }
+    if (all_args_mask == 0) return 0;
+
+    const refMask = struct {
+        inline fn get(orig: []const u32, ref: Air.Inst.Ref) u32 {
+            if (ref.toIndexAllowNone()) |idx| return orig[@backingInt(idx)];
+            return 0;
+        }
+    }.get;
+
+    // Fixpoint propagation of pointer derivation masks (converges in 1-3 iterations).
+    var round: usize = 0;
+    var converged = false;
+    while (round < 8) : (round += 1) {
+        var changed = false;
+        for (0..n) |i| {
+            const m: u32 = switch (tags[i]) {
+                .arg => origin[i],
+                .struct_field_ptr_index_0,
+                .struct_field_ptr_index_1,
+                .struct_field_ptr_index_2,
+                .struct_field_ptr_index_3,
+                .ptr_cast,
+                .optional_payload_ptr,
+                .optional_payload_ptr_set,
+                .unwrap_errunion_payload_ptr,
+                .errunion_payload_ptr_set,
+                .ptr_slice_ptr_ptr,
+                .ptr_slice_len_ptr,
+                .slice_ptr,
+                .array_to_slice,
+                .optional_payload,
+                .wrap_optional,
+                => refMask(origin, datas[i].ty_op.operand),
+                .struct_field_ptr => refMask(origin, air.extraData(Air.StructField, datas[i].ty_pl.payload).data.struct_operand),
+                .field_parent_ptr => refMask(origin, air.extraData(Air.FieldParentPtr, datas[i].ty_pl.payload).data.field_ptr),
+                .ptr_add,
+                .ptr_sub,
+                .ptr_elem_ptr,
+                .slice_elem_ptr,
+                .slice,
+                => refMask(origin, air.extraData(Air.Bin, datas[i].ty_pl.payload).data.lhs),
+                .try_ptr, .try_ptr_cold => refMask(origin, air.unwrapTryPtr(@fromBackingInt(@as(u32, @intCast(i)))).error_union_ptr),
+                else => 0,
+            };
+            if ((origin[i] | m) != origin[i]) {
+                origin[i] |= m;
+                changed = true;
+            }
+        }
+        if (!changed) {
+            converged = true;
+            break;
+        }
+    }
+    if (!converged) return 0;
+
+    var captured: u32 = 0;
+    for (0..n) |i| {
+        const inst: Air.Inst.Index = @fromBackingInt(@as(u32, @intCast(i)));
+        switch (tags[i]) {
+            .arg,
+            .alloc,
+            .ret_ptr,
+            .dbg_stmt,
+            .dbg_empty_stmt,
+            .dbg_var_val,
+            .dbg_var_ptr,
+            .dbg_arg_inline,
+            .prefetch,
+            .trap,
+            .unreach,
+            .breakpoint,
+            .block,
+            .dbg_inline_block,
+            .loop,
+            .repeat,
+            .cond_br,
+            .switch_br,
+            .loop_switch_br,
+            .err_return_trace,
+            .set_err_return_trace,
+            .save_err_return_trace_index,
+            .struct_field_ptr_index_0,
+            .struct_field_ptr_index_1,
+            .struct_field_ptr_index_2,
+            .struct_field_ptr_index_3,
+            .struct_field_ptr,
+            .field_parent_ptr,
+            .ptr_add,
+            .ptr_sub,
+            .ptr_elem_ptr,
+            .slice_elem_ptr,
+            .ptr_cast,
+            .optional_payload_ptr,
+            .optional_payload_ptr_set,
+            .unwrap_errunion_payload_ptr,
+            .errunion_payload_ptr_set,
+            .ptr_slice_ptr_ptr,
+            .ptr_slice_len_ptr,
+            .slice_ptr,
+            .slice_len,
+            .array_to_slice,
+            .optional_payload,
+            .wrap_optional,
+            .load,
+            .atomic_load,
+            .is_null,
+            .is_non_null,
+            .is_null_ptr,
+            .is_non_null_ptr,
+            .is_err,
+            .is_non_err,
+            .is_err_ptr,
+            .is_non_err_ptr,
+            .unwrap_errunion_err,
+            .unwrap_errunion_err_ptr,
+            .try_ptr,
+            .try_ptr_cold,
+            .ptr_elem_val,
+            .slice_elem_val,
+            .memcpy,
+            .memmove,
+            => {},
+            .cmp_eq,
+            .cmp_eq_optimized,
+            .cmp_neq,
+            .cmp_neq_optimized,
+            .cmp_lt,
+            .cmp_lt_optimized,
+            .cmp_lte,
+            .cmp_lte_optimized,
+            .cmp_gt,
+            .cmp_gt_optimized,
+            .cmp_gte,
+            .cmp_gte_optimized,
+            => {
+                // Comparing pointers leaks their runtime address/identity (can synthesize an alias).
+                captured |= refMask(origin, datas[i].bin_op.lhs) | refMask(origin, datas[i].bin_op.rhs);
+            },
+            .store,
+            .store_safe,
+            .atomic_store_unordered,
+            .atomic_store_monotonic,
+            .atomic_store_release,
+            .atomic_store_seq_cst,
+            .memset,
+            .memset_safe,
+            .set_union_tag,
+            => {
+                // Destination pointer (lhs) does not capture; stored value (rhs) DOES capture!
+                captured |= refMask(origin, datas[i].bin_op.rhs);
+            },
+            .slice => {
+                // `len` is not a pointer; `ptr` was propagated into `origin[i]`, so only downstream uses decide capture.
+                captured |= refMask(origin, air.extraData(Air.Bin, datas[i].ty_pl.payload).data.rhs);
+            },
+            .call, .call_never_tail, .call_never_inline => {
+                const unwrapped = air.unwrapCall(inst);
+                const direct_nav: ?InternPool.Nav.Index = if (unwrapped.callee.toInterned()) |c_ip| switch (ip.indexToKey(c_ip)) {
+                    .func => |f| f.owner_nav,
+                    .@"extern" => |e| e.owner_nav,
+                    .ptr => |p| if (p.byte_offset == 0 and p.base_addr == .nav) p.base_addr.nav else null,
+                    else => null,
+                } else null;
+                const callee_nc: u32 = if (direct_nav) |nav|
+                    zcu.zest_inline_cache.getParamNoCapture(io, nav)
+                else
+                    0;
+                // Only count runtime-sized args matching callee `.arg` indices.
+                var rt_arg_idx: u32 = 0;
+                for (unwrapped.args) |arg_ref| {
+                    const arg_ty = air.typeOf(arg_ref, ip);
+                    if (!arg_ty.hasRuntimeBits(zcu)) continue;
+                    const am = refMask(origin, arg_ref);
+                    if (am != 0) {
+                        const is_nc = rt_arg_idx < 32 and ((callee_nc & (@as(u32, 1) << @intCast(rt_arg_idx))) != 0);
+                        if (!is_nc) captured |= am;
+                    }
+                    rt_arg_idx += 1;
+                }
+            },
+            .ret, .ret_safe, .ret_load, .int_from_ptr => {
+                captured |= refMask(origin, datas[i].un_op);
+            },
+            .br, .switch_dispatch => {
+                captured |= refMask(origin, datas[i].br.operand);
+            },
+            .bit_cast, .wrap_errunion_payload => {
+                captured |= refMask(origin, datas[i].ty_op.operand);
+            },
+            .aggregate_init => {
+                const ty_pl = datas[i].ty_pl;
+                const agg_ty = ty_pl.ty;
+                const count: usize = switch (agg_ty.zigTypeTag(zcu)) {
+                    .@"struct" => agg_ty.structFieldCount(zcu),
+                    .array => @intCast(agg_ty.arrayLen(zcu)),
+                    .vector => @intCast(agg_ty.vectorLen(zcu)),
+                    else => 0,
+                };
+                if (count > 0) {
+                    const elems: []const Air.Inst.Ref = @ptrCast(air.extra.items[ty_pl.payload..][0..count]);
+                    for (elems) |e| captured |= refMask(origin, e);
+                } else {
+                    return 0;
+                }
+            },
+            .union_init => {
+                const extra = air.extraData(Air.UnionInit, datas[i].ty_pl.payload).data;
+                captured |= refMask(origin, extra.init);
+            },
+            else => {
+                // Any unhandled instruction conservatively captures all args if it could take a pointer.
+                switch (tags[i]) {
+                    .add, .add_wrap, .add_optimized, .sub, .sub_wrap, .sub_optimized, .mul, .mul_wrap, .mul_optimized, .div_float, .div_float_optimized, .div_trunc, .div_trunc_optimized, .div_exact, .div_exact_optimized, .rem, .rem_optimized, .bit_and, .bit_or, .xor, .shl, .shl_exact, .shr, .shr_exact, .min, .max, .add_sat, .sub_sat, .mul_sat, .shl_sat => {},
+                    .not, .abs, .clz, .ctz, .popcount, .int_cast, .int_cast_safe, .trunc, .ptr_from_int, .float_from_int, .int_from_float, .int_from_float_optimized, .fpext, .fptrunc, .get_union_tag, .error_cast, .wrap_errunion_err => {},
+                    .neg, .neg_optimized, .sqrt, .byte_swap, .is_named_enum_value => {},
+                    .add_with_overflow, .sub_with_overflow, .mul_with_overflow, .shl_with_overflow, .reduce, .reduce_optimized => {},
+                    else => return 0,
+                }
+            },
+        }
+    }
+
+    return all_args_mask & ~captured;
+}
+
 /// Called on the Sema thread in `Zcu.PerThread.analyzeFuncBody` (or `flushDeferredZestCodegen`)
 /// before dispatching codegen.
 /// 1. Caches `func_index`'s AIR if it is a small inlineable candidate.
@@ -171,26 +457,30 @@ pub fn prepareInlineCache(pt: Zcu.PerThread, func_index: InternPool.Index, air: 
 
     // Step 2: Eagerly analyze direct callees if we are not nested inside an in-progress Sema
     // dependency chain and within the recursion cap.
-    if (zcu.analysis_in_progress.count() != 0) return;
-    if (prepare_depth >= MAX_PREPARE_DEPTH) return;
+    if (zcu.analysis_in_progress.count() == 0 and prepare_depth < MAX_PREPARE_DEPTH) {
+        prepare_depth += 1;
+        defer prepare_depth -= 1;
 
-    prepare_depth += 1;
-    defer prepare_depth -= 1;
+        var callees: std.ArrayListUnmanaged(InternPool.Index) = .empty;
+        defer callees.deinit(gpa);
+        try collectDirectCallTargets(zcu, func_index, air, air.getMainBody(), &callees);
 
-    var callees: std.ArrayListUnmanaged(InternPool.Index) = .empty;
-    defer callees.deinit(gpa);
-    try collectDirectCallTargets(zcu, func_index, air, air.getMainBody(), &callees);
+        for (callees.items) |callee_func_index| {
+            if (zcu.zest_inline_cache.contains(io, callee_func_index)) continue;
+            if (zcu.analysis_in_progress.contains(.wrap(.{ .func = callee_func_index }))) continue;
 
-    for (callees.items) |callee_func_index| {
-        if (zcu.zest_inline_cache.contains(io, callee_func_index)) continue;
-        if (zcu.analysis_in_progress.contains(.wrap(.{ .func = callee_func_index }))) continue;
-
-        pt.ensureFuncBodyUpToDate(callee_func_index, null) catch |err| switch (err) {
-            error.AnalysisFail => continue,
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Canceled => return error.Canceled,
-        };
+            pt.ensureFuncBodyUpToDate(callee_func_index, null) catch |err| switch (err) {
+                error.AnalysisFail => continue,
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Canceled => return error.Canceled,
+            };
+        }
     }
+
+    // Step 3: Always recompute and update conservative bottom-up `nocapture` param mask
+    // so incremental re-analysis never leaves a stale non-zero mask behind.
+    const nc_mask = try computeParamNoCapture(zcu, air);
+    try zcu.zest_inline_cache.putParamNoCapture(io, gpa, func.owner_nav, nc_mask);
 }
 
 fn isCandidateCalleeFunc(zcu: *Zcu, callee_func_index: InternPool.Index) bool {
