@@ -16,6 +16,7 @@ pub const cfg = @import("ZestSsa/cfg.zig");
 pub const verify = @import("ZestSsa/verify.zig");
 pub const print = @import("ZestSsa/print.zig");
 pub const lower_air = @import("ZestSsa/lower_air.zig");
+pub const mem2reg = @import("ZestSsa/mem2reg.zig");
 pub const mach = @import("ZestSsa/mach.zig");
 pub const regalloc = @import("ZestSsa/regalloc.zig");
 pub const x86_64 = struct {
@@ -96,6 +97,17 @@ pub fn tryGenerateX86_64(
 
     var ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
     defer ssa_cfg.deinit(gpa);
+
+    const m2r_stats = try mem2reg.run(gpa, &ssa_func, &ssa_cfg);
+    if (m2r_stats.slots_promoted > 0) {
+        verify.verify(gpa, &ssa_func) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                logVerifyFailure(zcu, fqn, &ssa_func, err);
+                @panic("ZestSSA verify failed after mem2reg");
+            },
+        };
+    }
 
     if (trace_matched) {
         dumpTraceSsa(zcu, fqn, &ssa_func, &ssa_cfg);

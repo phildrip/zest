@@ -223,12 +223,14 @@ pub fn select(
     if (func.target.ptr_bits != 64 or func.target.endian != .little) return error.Unsupported;
     if (func.blocks.items.len == 0) return error.Unsupported;
 
-    // Validate stack slots fit M4's rbp-relative 16B-aligned frame model (< 1 guard page).
+    // Validate live stack slots fit M4's rbp-relative 16B-aligned frame model (< 1 guard page).
+    // Reclaimed `mem2reg` slots (`size == 0`) do not consume frame bytes unless referenced.
     var total_slot_bytes: u64 = 0;
     for (func.slots.items) |slot| {
         if (slot.alignment > 16 or slot.size > 3840) return error.Unsupported;
+        if (slot.size == 0) continue;
         const al: u64 = @max(slot.alignment, 1);
-        total_slot_bytes = std.mem.alignForward(u64, total_slot_bytes + @max(slot.size, 1), al);
+        total_slot_bytes = std.mem.alignForward(u64, total_slot_bytes + slot.size, al);
         if (total_slot_bytes > 3840) return error.Unsupported;
     }
 

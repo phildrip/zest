@@ -7,6 +7,7 @@ const ir = @import("ir.zig");
 const cfg_mod = @import("cfg.zig");
 const verify_mod = @import("verify.zig");
 const print_mod = @import("print.zig");
+const mem2reg = @import("mem2reg.zig");
 const mach = @import("mach.zig");
 const regalloc = @import("regalloc.zig");
 
@@ -1524,5 +1525,312 @@ test "M3: Neon adversarial review regressions (all 7 findings)" {
         // First edit saves f0 -> scratch; its byte_size MUST be 8 (the reader's size), NOT 4!
         try testing.expect(edits.items.len >= 3);
         try testing.expectEqual(@as(u8, 8), edits.items[0].move_reg.byte_size);
+    }
+}
+
+// ============================================================================
+// M5: Target-Independent Byte-Slice SROA + Braun SSA Construction (`mem2reg.zig`)
+// ============================================================================
+
+test "M5: mem2reg loop promotion, byte-slice SROA, cross-var swap, trivial-phi elim, and uninit undef" {
+    const gpa = testing.allocator;
+
+    // 1. Classic scalar loop (`i`, `acc`, and loop-invariant `step` in StackSlots!)
+    //    `i` and `acc` become 2 loop-header block params; `step` gets trivial-phi eliminated!
+    {
+        var f = Func.init("m5_loop_promote", .{});
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const s_i = try f.addSlot(gpa, .{ .size = 8, .alignment = 8 });
+        const s_acc = try f.addSlot(gpa, .{ .size = 8, .alignment = 8 });
+        const s_step = try f.addSlot(gpa, .{ .size = 8, .alignment = 8 });
+
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_body = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const n = try f.addBlockParam(gpa, bb0, .i64);
+        const p_i = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = s_i, .off = 0 } });
+        const p_acc = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = s_acc, .off = 0 } });
+        const p_step = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = s_step, .off = 0 } });
+        const zero = try f.addIconst(gpa, bb0, .i64, 0);
+        const one = try f.addIconst(gpa, bb0, .i64, 1);
+        const step_c = try f.addIconst(gpa, bb0, .i64, 3);
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p_i, .val = zero, .off = 0, .flags = .{} } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p_acc, .val = zero, .off = 0, .flags = .{} } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p_step, .val = step_c, .off = 0, .flags = .{} } });
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{});
+
+        const cur_i = try f.appendInst(gpa, bb_hdr, .load, .i64, .{ .load = .{ .ptr = p_i, .off = 0, .flags = .{} } });
+        const cmp = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = cur_i, .b = n } });
+        _ = try f.addBrIf(gpa, bb_hdr, cmp, bb_body, &.{}, bb_exit, &.{});
+
+        const cur_acc = try f.appendInst(gpa, bb_body, .load, .i64, .{ .load = .{ .ptr = p_acc, .off = 0, .flags = .{} } });
+        const cur_step = try f.appendInst(gpa, bb_body, .load, .i64, .{ .load = .{ .ptr = p_step, .off = 0, .flags = .{} } });
+        const next_acc = try f.appendInst(gpa, bb_body, .add, .i64, .{ .bin = .{ .a = cur_acc, .b = cur_step } });
+        const next_i = try f.appendInst(gpa, bb_body, .add, .i64, .{ .bin = .{ .a = cur_i, .b = one } });
+        _ = try f.appendInst(gpa, bb_body, .store, .void, .{ .store = .{ .ptr = p_acc, .val = next_acc, .off = 0, .flags = .{} } });
+        _ = try f.appendInst(gpa, bb_body, .store, .void, .{ .store = .{ .ptr = p_i, .val = next_i, .off = 0, .flags = .{} } });
+        _ = try f.addJmp(gpa, bb_body, bb_hdr, &.{});
+
+        const final_acc = try f.appendInst(gpa, bb_exit, .load, .i64, .{ .load = .{ .ptr = p_acc, .off = 0, .flags = .{} } });
+        _ = try f.addRet(gpa, bb_exit, &.{final_acc});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+
+        const st = try mem2reg.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+
+        try testing.expectEqual(@as(u32, 3), st.slots_promoted);
+        try testing.expectEqual(@as(u32, 3), st.vars_created);
+        try testing.expectEqual(@as(u32, 4), st.loads_eliminated);
+        try testing.expectEqual(@as(u32, 5), st.stores_eliminated);
+        // Only `i` and `acc` need block params on `bb_hdr`; loop-invariant `step` must NOT get one!
+        try testing.expectEqual(@as(u32, 2), st.block_params_added);
+        try testing.expectEqual(@as(usize, 2), f.blockConst(bb_hdr).params.items.len);
+        // All 3 stack slots reclaimed to size 0!
+        for (f.slots.items) |slot| try testing.expectEqual(@as(u32, 0), slot.size);
+    }
+
+    // 2. Multi-field byte-slice SROA (16B slice/struct slot: field0 at +0: ptr, field1 at +8: i64 via ptr_add + load.off)
+    {
+        var f = Func.init("m5_byte_slice_sroa", .{});
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const s_pair = try f.addSlot(gpa, .{ .size = 16, .alignment = 8 });
+        const bb0 = try f.addBlock(gpa);
+        const bb_t = try f.addBlock(gpa);
+        const bb_f = try f.addBlock(gpa);
+        const bb_j = try f.addBlock(gpa);
+
+        const cond = try f.addBlockParam(gpa, bb0, .i1);
+        const p_in = try f.addBlockParam(gpa, bb0, .ptr);
+        const a_in = try f.addBlockParam(gpa, bb0, .i64);
+        const b_in = try f.addBlockParam(gpa, bb0, .i64);
+
+        const base = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = s_pair, .off = 0 } });
+        const off8 = try f.addIconst(gpa, bb0, .i64, 8);
+        const f1_ptr = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = base, .b = off8 } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = base, .val = p_in, .off = 0, .flags = .{} } });
+        _ = try f.addBrIf(gpa, bb0, cond, bb_t, &.{}, bb_f, &.{});
+
+        _ = try f.appendInst(gpa, bb_t, .store, .void, .{ .store = .{ .ptr = f1_ptr, .val = a_in, .off = 0, .flags = .{} } });
+        _ = try f.addJmp(gpa, bb_t, bb_j, &.{});
+
+        _ = try f.appendInst(gpa, bb_f, .store, .void, .{ .store = .{ .ptr = base, .val = b_in, .off = 8, .flags = .{} } });
+        _ = try f.addJmp(gpa, bb_f, bb_j, &.{});
+
+        const ld_ptr = try f.appendInst(gpa, bb_j, .load, .ptr, .{ .load = .{ .ptr = base, .off = 0, .flags = .{} } });
+        const ld_len = try f.appendInst(gpa, bb_j, .load, .i64, .{ .load = .{ .ptr = f1_ptr, .off = 0, .flags = .{} } });
+        const p_int = try f.appendInst(gpa, bb_j, .ptr_to_int, .i64, .{ .un = .{ .a = ld_ptr } });
+        const sum = try f.appendInst(gpa, bb_j, .add, .i64, .{ .bin = .{ .a = p_int, .b = ld_len } });
+        _ = try f.addRet(gpa, bb_j, &.{sum});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+
+        const st = try mem2reg.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+
+        try testing.expectEqual(@as(u32, 1), st.slots_promoted);
+        try testing.expectEqual(@as(u32, 2), st.vars_created);
+        // Only field1 (+8) differs between bb_t and bb_f -> exactly 1 block param on bb_j!
+        try testing.expectEqual(@as(u32, 1), st.block_params_added);
+        try testing.expectEqual(@as(u32, 0), f.slots.items[0].size);
+    }
+
+    // 3. Mutually-recursive cross-variable swap in a self-loop (`a, b = b, a`) + unreachable pred!
+    {
+        var f = Func.init("m5_cross_var_swap_and_unreach", .{});
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const sa = try f.addSlot(gpa, .{ .size = 8, .alignment = 8 });
+        const sb = try f.addSlot(gpa, .{ .size = 8, .alignment = 8 });
+        const bb0 = try f.addBlock(gpa);
+        const bb_loop = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+        const bb_dead = try f.addBlock(gpa); // unreachable pred targeting bb_loop!
+
+        const cond = try f.addBlockParam(gpa, bb0, .i1);
+        const x = try f.addBlockParam(gpa, bb0, .i64);
+        const y = try f.addBlockParam(gpa, bb0, .i64);
+        const pa = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = sa, .off = 0 } });
+        const pb = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = sb, .off = 0 } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = pa, .val = x, .off = 0, .flags = .{} } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = pb, .val = y, .off = 0, .flags = .{} } });
+        _ = try f.addJmp(gpa, bb0, bb_loop, &.{});
+
+        const la = try f.appendInst(gpa, bb_loop, .load, .i64, .{ .load = .{ .ptr = pa, .off = 0, .flags = .{} } });
+        const lb = try f.appendInst(gpa, bb_loop, .load, .i64, .{ .load = .{ .ptr = pb, .off = 0, .flags = .{} } });
+        _ = try f.appendInst(gpa, bb_loop, .store, .void, .{ .store = .{ .ptr = pa, .val = lb, .off = 0, .flags = .{} } });
+        _ = try f.appendInst(gpa, bb_loop, .store, .void, .{ .store = .{ .ptr = pb, .val = la, .off = 0, .flags = .{} } });
+        _ = try f.addBrIf(gpa, bb_loop, cond, bb_loop, &.{}, bb_exit, &.{});
+
+        const out_a = try f.appendInst(gpa, bb_exit, .load, .i64, .{ .load = .{ .ptr = pa, .off = 0, .flags = .{} } });
+        _ = try f.addRet(gpa, bb_exit, &.{out_a});
+
+        // Unreachable block jumping into `bb_loop` must also receive updated edge args!
+        _ = try f.addJmp(gpa, bb_dead, bb_loop, &.{});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+
+        const st = try mem2reg.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+
+        try testing.expectEqual(@as(u32, 2), st.slots_promoted);
+        try testing.expectEqual(@as(u32, 2), st.block_params_added);
+        try testing.expectEqual(@as(usize, 2), f.blockConst(bb_loop).params.items.len);
+    }
+
+    // 4. Uninitialized read before store emits entry `undef` and verifies cleanly.
+    {
+        var f = Func.init("m5_uninit_read", .{});
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const s = try f.addSlot(gpa, .{ .size = 8, .alignment = 8 });
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = s, .off = 0 } });
+        const v = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = p, .off = 0, .flags = .{} } });
+        _ = try f.addRet(gpa, bb0, &.{v});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try mem2reg.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(u32, 1), st.slots_promoted);
+        try testing.expectEqual(@as(u32, 1), st.loads_eliminated);
+    }
+}
+
+test "M5: mem2reg escape & alias safety (volatile, atomic, addr-stored, partial overlap, type pun)" {
+    const gpa = testing.allocator;
+
+    // 1. Volatile access must NOT be promoted.
+    {
+        var f = Func.init("m5_volatile_no_promote", .{});
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const s = try f.addSlot(gpa, .{ .size = 8, .alignment = 8 });
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = s, .off = 0 } });
+        const c = try f.addIconst(gpa, bb0, .i64, 42);
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p, .val = c, .off = 0, .flags = .{ .is_volatile = true } } });
+        const v = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = p, .off = 0, .flags = .{} } });
+        _ = try f.addRet(gpa, bb0, &.{v});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try mem2reg.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(u32, 0), st.slots_promoted);
+        try testing.expectEqual(@as(u32, 8), f.slots.items[0].size);
+    }
+
+    // 2. Storing slot address as VALUE escapes that slot!
+    {
+        var f = Func.init("m5_store_addr_escapes", .{});
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const s_inner = try f.addSlot(gpa, .{ .size = 8, .alignment = 8 });
+        const s_holder = try f.addSlot(gpa, .{ .size = 8, .alignment = 8 });
+        const bb0 = try f.addBlock(gpa);
+        const p_inner = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = s_inner, .off = 0 } });
+        const p_holder = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = s_holder, .off = 0 } });
+        const c = try f.addIconst(gpa, bb0, .i64, 7);
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p_inner, .val = c, .off = 0, .flags = .{} } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p_holder, .val = p_inner, .off = 0, .flags = .{} } });
+        const loaded_ptr = try f.appendInst(gpa, bb0, .load, .ptr, .{ .load = .{ .ptr = p_holder, .off = 0, .flags = .{} } });
+        const v = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = loaded_ptr, .off = 0, .flags = .{} } });
+        _ = try f.addRet(gpa, bb0, &.{v});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try mem2reg.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+        // `s_holder` CAN be promoted (its value is `p_inner`), while `s_inner` MUST NOT be promoted!
+        try testing.expectEqual(@as(u32, 1), st.slots_promoted);
+        try testing.expectEqual(@as(u32, 8), f.slots.items[0].size); // s_inner preserved!
+        try testing.expectEqual(@as(u32, 0), f.slots.items[1].size); // s_holder promoted!
+    }
+
+    // 3. Partial byte-slice overlap (u32 at +0, u8 at +1) must NOT promote!
+    {
+        var f = Func.init("m5_partial_overlap", .{});
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i8);
+        const s = try f.addSlot(gpa, .{ .size = 4, .alignment = 4 });
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = s, .off = 0 } });
+        const c = try f.addIconst(gpa, bb0, .i32, 0x1234);
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p, .val = c, .off = 0, .flags = .{} } });
+        const b1 = try f.appendInst(gpa, bb0, .load, .i8, .{ .load = .{ .ptr = p, .off = 1, .flags = .{} } });
+        _ = try f.addRet(gpa, bb0, &.{b1});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try mem2reg.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(u32, 0), st.slots_promoted);
+        try testing.expectEqual(@as(u32, 4), f.slots.items[0].size);
+    }
+
+    // 4. Mismatched ScalarType at same offset (store i64, load f64) must NOT promote!
+    {
+        var f = Func.init("m5_type_pun", .{});
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .f64);
+        const s = try f.addSlot(gpa, .{ .size = 8, .alignment = 8 });
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = s, .off = 0 } });
+        const c = try f.addIconst(gpa, bb0, .i64, 0x3ff0_0000_0000_0000);
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p, .val = c, .off = 0, .flags = .{} } });
+        const v = try f.appendInst(gpa, bb0, .load, .f64, .{ .load = .{ .ptr = p, .off = 0, .flags = .{} } });
+        _ = try f.addRet(gpa, bb0, &.{v});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try mem2reg.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(u32, 0), st.slots_promoted);
+        try testing.expectEqual(@as(u32, 8), f.slots.items[0].size);
+    }
+
+    // 5. M5 Neon Finding 2: deep 3000-block single-predecessor chain must not overflow stack!
+    {
+        var f = Func.init("m5_deep_chain", .{});
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const s = try f.addSlot(gpa, .{ .size = 8, .alignment = 8 });
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i64);
+        const p = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = s, .off = 0 } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p, .val = x, .off = 0, .flags = .{} } });
+
+        var prev = bb0;
+        for (0..3000) |_| {
+            const next = try f.addBlock(gpa);
+            _ = try f.addJmp(gpa, prev, next, &.{});
+            prev = next;
+        }
+        const loaded = try f.appendInst(gpa, prev, .load, .i64, .{ .load = .{ .ptr = p, .off = 0, .flags = .{} } });
+        _ = try f.addRet(gpa, prev, &.{loaded});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try mem2reg.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(u32, 1), st.slots_promoted);
+        try testing.expectEqual(@as(u32, 0), st.block_params_added);
+        try testing.expectEqual(@as(u32, 0), f.slots.items[0].size);
     }
 }

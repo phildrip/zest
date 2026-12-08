@@ -64,6 +64,13 @@ pub fn emitMir(
 
     // 2. Lay out local IR StackSlots and RA SpillSlots at negative rbp-relative offsets
     //    below the pushed callee-saved registers.
+    const slot_used = try gpa.alloc(bool, ssa_func.slots.items.len);
+    defer gpa.free(slot_used);
+    @memset(slot_used, false);
+    for (isel_res.mem_ops.items) |m| {
+        if (m.slot != .none) slot_used[m.slot.index()] = true;
+    }
+
     const slot_disps = try gpa.alloc(i32, ssa_func.slots.items.len);
     defer gpa.free(slot_disps);
     const spill_disps = try gpa.alloc(i32, alloc.spill_slots.len);
@@ -71,6 +78,10 @@ pub fn emitMir(
 
     var frame_cursor: u32 = @intCast(saved_bytes);
     for (ssa_func.slots.items, 0..) |slot, i| {
+        if (slot.size == 0 and !slot_used[i]) {
+            slot_disps[i] = 0;
+            continue;
+        }
         const al: u32 = @max(slot.alignment, 1);
         const sz: u32 = @max(slot.size, 1);
         frame_cursor = std.mem.alignForward(u32, frame_cursor + sz, al);
@@ -506,6 +517,7 @@ const Emitter = struct {
             },
             .stack_addr => {
                 const m = self.isel_res.mem_ops.items[inst.payload];
+                assert(self.slot_disps[m.slot.index()] < 0);
                 const disp = self.slot_disps[m.slot.index()] + m.disp;
                 try self.asmRM(.{ ._, .lea }, xtarget.gpReg64(regs[0]), rbpMem(disp, .qword));
             },
@@ -520,10 +532,10 @@ const Emitter = struct {
             },
             .load, .load_slot => {
                 const m = self.isel_res.mem_ops.items[inst.payload];
-                const mem: bits.Memory = if (xop == .load_slot)
-                    rbpMem(self.slot_disps[m.slot.index()] + m.disp, xtarget.memSize(m.byte_size))
-                else
-                    regMem(xtarget.gpReg64(regs[1]), m.disp, xtarget.memSize(m.byte_size));
+                const mem: bits.Memory = if (xop == .load_slot) blk: {
+                    assert(self.slot_disps[m.slot.index()] < 0);
+                    break :blk rbpMem(self.slot_disps[m.slot.index()] + m.disp, xtarget.memSize(m.byte_size));
+                } else regMem(xtarget.gpReg64(regs[1]), m.disp, xtarget.memSize(m.byte_size));
                 if (m.is_fp) {
                     const tag: Mir.Inst.FixedTag = if (m.byte_size == 4) .{ ._ss, .mov } else .{ ._sd, .mov };
                     try self.asmRM(tag, xtarget.fpReg(regs[0]), mem);
@@ -535,10 +547,10 @@ const Emitter = struct {
             },
             .store, .store_slot => {
                 const m = self.isel_res.mem_ops.items[inst.payload];
-                const mem: bits.Memory = if (xop == .store_slot)
-                    rbpMem(self.slot_disps[m.slot.index()] + m.disp, xtarget.memSize(m.byte_size))
-                else
-                    regMem(xtarget.gpReg64(regs[0]), m.disp, xtarget.memSize(m.byte_size));
+                const mem: bits.Memory = if (xop == .store_slot) blk: {
+                    assert(self.slot_disps[m.slot.index()] < 0);
+                    break :blk rbpMem(self.slot_disps[m.slot.index()] + m.disp, xtarget.memSize(m.byte_size));
+                } else regMem(xtarget.gpReg64(regs[0]), m.disp, xtarget.memSize(m.byte_size));
                 const val_pr = if (xop == .store_slot) regs[0] else regs[1];
                 if (m.is_fp) {
                     const tag: Mir.Inst.FixedTag = if (m.byte_size == 4) .{ ._ss, .mov } else .{ ._sd, .mov };
