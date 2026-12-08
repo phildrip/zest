@@ -2562,6 +2562,10 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
     var load_events: std.ArrayList(LoadEvent) = .empty;
     defer load_events.deinit(gpa);
 
+    const BlockExitCalls = struct { has_br: bool, max_calls: u32 };
+    var block_exit_calls: std.AutoHashMapUnmanaged(Air.Inst.Index, BlockExitCalls) = .empty;
+    defer block_exit_calls.deinit(gpa);
+
     const Ctx = struct {
         cg: *CodeGen,
         gpa: Allocator,
@@ -2584,8 +2588,10 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
         loop_ranges: *std.ArrayList(LoopRange),
         store_events: *std.ArrayList(StoreEvent),
         load_events: *std.ArrayList(LoadEvent),
+        block_exit_calls: *std.AutoHashMapUnmanaged(Air.Inst.Index, BlockExitCalls),
         pos: u32 = 0,
         path_calls: u32 = 0,
+        has_any_call: bool = false,
         has_assembly: bool = false,
         has_non_auto_call: bool = false,
         has_non_c_call_or_atomic: bool = false,
@@ -2838,7 +2844,10 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
                         self.recordUse(o.lhs, loop_depth, weight, cur_pos);
                         self.recordUse(o.rhs, loop_depth, weight, cur_pos);
                         switch (tag) {
-                            .memcpy, .memset, .memset_safe, .memmove => self.path_calls +|= 1,
+                            .memcpy, .memset, .memset_safe, .memmove => {
+                                self.path_calls +|= 1;
+                                self.has_any_call = true;
+                            },
                             else => {},
                         }
                     },
@@ -3007,6 +3016,7 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
                         self.recordUse(call.callee, loop_depth, weight, cur_pos);
                         for (call.args) |arg| self.recordUse(arg, loop_depth, weight, cur_pos);
                         self.path_calls +|= 1;
+                        self.has_any_call = true;
                     },
                     .select => {
                         const pl_op = air_datas[idx].pl_op;
@@ -3068,10 +3078,30 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
                         self.recordUse(pl_op.operand, loop_depth, weight, cur_pos);
                         self.recordUse(extra.operand, loop_depth, weight, cur_pos);
                     },
-                    .br, .switch_dispatch => self.recordUse(air_datas[idx].br.operand, loop_depth, weight, cur_pos),
+                    .br => {
+                        const br = air_datas[idx].br;
+                        self.recordUse(br.operand, loop_depth, weight, cur_pos);
+                        if (self.block_exit_calls.getPtr(br.block_inst)) |entry| {
+                            if (!entry.has_br or self.path_calls > entry.max_calls) {
+                                entry.max_calls = self.path_calls;
+                                entry.has_br = true;
+                            }
+                        }
+                    },
+                    .switch_dispatch => self.recordUse(air_datas[idx].br.operand, loop_depth, weight, cur_pos),
                     .assembly => unreachable,
-                    .block => try self.walk(self.cg.air.unwrapBlock(inst).body, loop_depth),
-                    .dbg_inline_block => try self.walk(self.cg.air.unwrapDbgBlock(inst).body, loop_depth),
+                    .block, .dbg_inline_block => {
+                        const saved_calls = self.path_calls;
+                        try self.block_exit_calls.put(self.gpa, inst, .{ .has_br = false, .max_calls = 0 });
+                        const blk_body = if (tag == .block)
+                            self.cg.air.unwrapBlock(inst).body
+                        else
+                            self.cg.air.unwrapDbgBlock(inst).body;
+                        try self.walk(blk_body, loop_depth);
+                        if (self.block_exit_calls.fetchRemove(inst)) |kv| {
+                            self.path_calls = if (kv.value.has_br) kv.value.max_calls else saved_calls;
+                        }
+                    },
                     .loop => {
                         const loop_start = cur_pos;
                         try self.walk(self.cg.air.unwrapBlock(inst).body, loop_depth +| 1);
@@ -3133,6 +3163,7 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
                         const rt_call = self.cg.air.unwrapCompilerRtCall(inst);
                         for (rt_call.args) |arg| self.recordUse(arg, loop_depth, weight, cur_pos);
                         self.path_calls +|= 1;
+                        self.has_any_call = true;
                     },
                 }
                 if (self.has_assembly) return;
@@ -3162,6 +3193,7 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
         .loop_ranges = &loop_ranges,
         .store_events = &store_events,
         .load_events = &load_events,
+        .block_exit_calls = &block_exit_calls,
     };
     try ctx.walk(cg.air.getMainBody(), 0);
     if (ctx.has_assembly) return;
@@ -3191,7 +3223,7 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
             avail_len += 1;
         }
     }
-    const is_pure_leaf = ctx.path_calls == 0 and !ctx.has_non_auto_call and
+    const is_pure_leaf = !ctx.has_any_call and !ctx.has_non_auto_call and
         !ctx.has_non_c_call_or_atomic and !ctx.has_assembly and !fn_info.is_var_args;
     if (is_pure_leaf and (cc == .auto or cc == .x86_64_sysv or cc == .x86_64_win)) {
         const ret_ty = cg.fn_type.fnReturnType(zcu);
@@ -3343,7 +3375,7 @@ fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
     // In pure leaf SysV/auto functions, also pin up to 6 hot non-escaped scalar `f32`/`f64`
     // and 128/256-bit vector `.alloc`s in caller-saved `xmm15..xmm10` / `ymm15..ymm10`
     // (zero spill, zero save/restore!).
-    if (ctx.path_calls == 0 and !ctx.has_non_auto_call and !ctx.has_non_c_call_or_atomic and
+    if (!ctx.has_any_call and !ctx.has_non_auto_call and !ctx.has_non_c_call_or_atomic and
         !ctx.has_assembly and (cc == .auto or cc == .x86_64_sysv))
     {
         const vec_pool = [_]Register{ .xmm15, .xmm14, .xmm13, .xmm12, .xmm11, .xmm10 };
@@ -180671,36 +180703,46 @@ fn lowerSwitchBr(
         return;
     }
 
+    // On x86_64 non-loop switches, emit 64-bit bitmask multi-item cases (`items.len >= 3`
+    // in a 64-value window, e.g. `' ', '\t', '\n', '\r'`) BEFORE single-item cases so hot
+    // multi-value prongs (like whitespace skipping in lexers) are tested first.
+    const BitmaskPlan = struct { bit_size: u64, base_v: u64, span_v: u64, mask: u64 };
+    const use_bitmask_first = !is_loop and cg.target.cpu.arch == .x86_64 and
+        condition == .register and condition.register.class() == .general_purpose;
+    const pass_count: usize = if (use_bitmask_first) 2 else 1;
+    var last_cases_it = switch_br.iterateCases();
+
+    for (0..pass_count) |pass| {
     var cases_it = switch_br.iterateCases();
     while (cases_it.next()) |case| {
-        // Fast path: 64-bit bitmask test (`cmp` + `ja` + `bt` + `jnc`) for multi-item
-        // unsigned scalar/enum switch cases whose values fit in a 64-value window
-        // (e.g. `' ', '\t', '\n', '\r'` in lexers/parsers).
-        if (cg.target.cpu.arch == .x86_64 and case.ranges.len == 0 and case.items.len >= 3 and
-            condition == .register and condition.register.class() == .general_purpose)
-        blk_bm: {
+        const bm_plan: ?BitmaskPlan = blk_bm: {
+            if (cg.target.cpu.arch != .x86_64 or case.ranges.len != 0 or case.items.len < 3 or
+                condition != .register or condition.register.class() != .general_purpose)
+            {
+                break :blk_bm null;
+            }
             const bit_size: u64 = switch (condition_ty.zigTypeTag(zcu)) {
                 .int, .@"enum" => tag_blk: {
                     const info = condition_ty.intInfo(zcu);
-                    if (info.signedness != .unsigned) break :blk_bm;
+                    if (info.signedness != .unsigned) break :blk_bm null;
                     break :tag_blk info.bits;
                 },
-                else => break :blk_bm,
+                else => break :blk_bm null,
             };
             switch (bit_size) {
                 8, 16, 32, 64 => {},
-                else => break :blk_bm,
+                else => break :blk_bm null,
             }
             var min_v: u64 = std.math.maxInt(u64);
             var max_v: u64 = 0;
             for (case.items) |item| {
                 const item_mcv = try cg.resolveInst(item);
-                if (item_mcv != .immediate) break :blk_bm;
+                if (item_mcv != .immediate) break :blk_bm null;
                 const v = item_mcv.immediate;
                 if (v < min_v) min_v = v;
                 if (v > max_v) max_v = v;
             }
-            if (max_v - min_v > 63) break :blk_bm;
+            if (max_v - min_v > 63) break :blk_bm null;
 
             const base_v: u64 = if (max_v <= 63) 0 else min_v;
             const span_v: u64 = max_v - base_v;
@@ -180709,6 +180751,19 @@ fn lowerSwitchBr(
                 const v = (try cg.resolveInst(item)).immediate;
                 mask |= @as(u64, 1) << @intCast(v - base_v);
             }
+            break :blk_bm .{ .bit_size = bit_size, .base_v = base_v, .span_v = span_v, .mask = mask };
+        };
+
+        if (use_bitmask_first) {
+            if (pass == 0 and bm_plan == null) continue;
+            if (pass == 1 and bm_plan != null) continue;
+        }
+
+        if (bm_plan) |bm| {
+            const bit_size = bm.bit_size;
+            const base_v = bm.base_v;
+            const span_v = bm.span_v;
+            const mask = bm.mask;
 
             try cg.spillEflagsIfOccupied();
             const cond_reg = condition.register;
@@ -180878,8 +180933,10 @@ fn lowerSwitchBr(
         // Relocate the "skip" branch to fall through to the next case.
         cg.performReloc(skip_case_reloc);
     }
+    last_cases_it = cases_it;
+    }
     if (switch_br.else_body_len > 0) {
-        const else_body = cases_it.elseBody();
+        const else_body = last_cases_it.elseBody();
         const state = try cg.saveState();
 
         const else_deaths = liveness.deaths.len - 1;

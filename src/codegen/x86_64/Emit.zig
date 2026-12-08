@@ -165,10 +165,38 @@ pub fn emitMir(emit: *Emit) Error!void {
     }
     for (0..mir_len) |i| {
         const mi = emit.lower.mir.instructions.get(@intCast(i));
-        if (mi.ops == .inst) {
-            const r = resolveJumpTarget(emit.lower.mir, mi.data.inst.inst);
-            if (r < mir_len) jump_targets.set(r);
-            if (mi.tag == .pseudo and i + 1 < mir_len) jump_targets.set(i + 1);
+        switch (mi.ops) {
+            .inst => {
+                const r = resolveJumpTarget(emit.lower.mir, mi.data.inst.inst);
+                if (r < mir_len) jump_targets.set(r);
+            },
+            .pseudo_j_z_and_np_inst, .pseudo_j_nz_or_p_inst => {
+                const r = resolveJumpTarget(emit.lower.mir, mi.data.inst.inst);
+                if (r < mir_len) jump_targets.set(r);
+                if (i + 1 < mir_len) {
+                    const rn = resolveJumpTarget(emit.lower.mir, @intCast(i + 1));
+                    if (rn < mir_len) jump_targets.set(rn);
+                }
+            },
+            .pseudo_probe_align_ri_s => {
+                jump_targets.set(i);
+                if (i + 1 < mir_len) {
+                    const rn = resolveJumpTarget(emit.lower.mir, @intCast(i + 1));
+                    if (rn < mir_len) jump_targets.set(rn);
+                }
+            },
+            .pseudo_probe_adjust_loop_rr => {
+                jump_targets.set(i);
+            },
+            .rm => if (mi.tag == .lea) {
+                const mem = emit.lower.mir.extraData(Mir.Memory, mi.data.rx.payload).data;
+                if (mem.info.base == .rip_inst and mem.base < mir_len) {
+                    jump_targets.set(mem.base);
+                    const r = resolveJumpTarget(emit.lower.mir, mem.base);
+                    if (r < mir_len) jump_targets.set(r);
+                }
+            },
+            else => {},
         }
     }
     var after_uncond_jmp = false;
@@ -182,6 +210,7 @@ pub fn emitMir(emit: *Emit) Error!void {
         }
         if (skip_jmp_index == mir_index) {
             skip_jmp_index = null;
+            after_uncond_jmp = true;
             continue;
         }
         const lowered = try emit.lower.lowerMir(mir_index);
@@ -240,6 +269,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                 }
                 continue;
             }
+            after_uncond_jmp = false;
             var reloc_info_buf: [2]RelocInfo = undefined;
             var reloc_info_index: usize = 0;
             const ip = &emit.pt.zcu.intern_pool;
@@ -637,6 +667,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                             const jmp_target = resolveJumpTarget(emit.lower.mir, next_inst.data.inst.inst);
                             if (jmp_target <= mir_index or jmp_target > jmp_idx) {
                                 skip_jmp_index = jmp_idx;
+                                after_uncond_jmp = false;
                                 if (!isFallthrough(emit.lower.mir, jmp_idx + 1, jmp_target, &jump_targets, true)) {
                                     reloc_info[0].target = .{ .inst = jmp_target };
                                     try emit.encodeInst(try .new(
@@ -653,9 +684,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                 }
             }
             try emit.encodeInst(lowered_inst, reloc_info);
-            if (lowered_inst.encoding.mnemonic == .jmp and lowered.insts.len == 1 and reloc_info.len == 1 and reloc_info[0].target == .inst) {
-                after_uncond_jmp = true;
-            }
+            after_uncond_jmp = lowered_inst.encoding.mnemonic == .jmp and lowered.insts.len == 1 and reloc_info.len == 1 and reloc_info[0].target == .inst;
         }
         assert(lowered_relocs.len == 0);
 

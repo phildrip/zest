@@ -4698,3 +4698,245 @@ test "Push 6: packed-struct subword promotion, usize/isize cmp fold, pinned FNV 
     try testing.expectEqual(@as(u8, 0xad), out[8]);
     try testing.expectEqual(@as(u64, 0x0123456789abcdef), std.mem.readInt(u64, out[9..17], .little));
 }
+
+// ============================================================================
+// Push 7: Cold-growth inlining filter, early-return branch_select + not(%blk),
+//         block_exit_calls pinning safety, and bitmask-first switch ordering
+// ============================================================================
+
+fn push7ColdAllocHelper(gpa: std.mem.Allocator, list: *std.ArrayList(u64), new_cap: usize) !void {
+    if (list.capacity >= new_cap) return;
+    try list.ensureTotalCapacity(gpa, new_cap);
+}
+
+fn push7FastInsertWithOomFallback(gpa: std.mem.Allocator, list: *std.ArrayList(u64), val: u64) !u64 {
+    push7ColdAllocHelper(gpa, list, list.items.len + 1) catch |err| {
+        // Cold `catch |err|` (`is_err` branch) fallback: if `val` already exists, succeed!
+        for (list.items) |existing| {
+            if (existing == val) return existing;
+        }
+        return err;
+    };
+    list.appendAssumeCapacity(val);
+    return val;
+}
+
+noinline fn push7ColdGrowthAndOomRecovery(scratch: []u8, count: usize) !u64 {
+    var fba = std.heap.FixedBufferAllocator.init(scratch);
+    const alloc = fba.allocator();
+    var list: std.ArrayList(u64) = .empty;
+
+    var sum: u64 = 0;
+    for (0..count) |i| {
+        const v: u64 = @intCast(i *% 3 +% 1);
+        sum +%= try push7FastInsertWithOomFallback(alloc, &list, v);
+    }
+
+    // Fill until `fba` is naturally exhausted so the next brand-new element hits `error.OutOfMemory`
+    // while an existing element succeeds via the `catch |err|` (`is_err`) fallback!
+    var extra: u64 = 10_000;
+    var hit_oom = false;
+    while (extra < 100_000) : (extra += 1) {
+        if (push7FastInsertWithOomFallback(alloc, &list, extra)) |_| {} else |err| {
+            if (err != error.OutOfMemory) return err;
+            hit_oom = true;
+            break;
+        }
+    }
+    if (!hit_oom) return error.ExpectedOom;
+
+    const found = try push7FastInsertWithOomFallback(alloc, &list, 4); // i=1 -> 1*3+1=4
+    if (found != 4) return error.UnexpectedMissingKey;
+    sum +%= found;
+
+    return sum;
+}
+
+const Push7Rec = struct {
+    primary: u64,
+    secondary: u32,
+    payload: u32,
+
+    /// Case A: `then` early-returns, `else` falls through.
+    fn lessThanCaseA(_: void, a: Push7Rec, b: Push7Rec) bool {
+        if (a.primary != b.primary) return a.primary < b.primary;
+        return a.secondary < b.secondary;
+    }
+
+    /// Case B: `else` early-returns, `then` falls through.
+    fn lessThanCaseB(a: Push7Rec, b: Push7Rec) bool {
+        if (a.primary == b.primary) {} else return a.primary < b.primary;
+        return a.secondary < b.secondary;
+    }
+};
+
+noinline fn push7TestBranchSelectDirectAndNegated(recs: []const Push7Rec) u64 {
+    var score: u64 = 0;
+    for (0..recs.len - 1) |i| {
+        const a = recs[i];
+        const b = recs[i + 1];
+        if (Push7Rec.lessThanCaseA({}, a, b)) score +%= 1;
+        if (!Push7Rec.lessThanCaseA({}, a, b)) score +%= 10;
+        if (Push7Rec.lessThanCaseB(a, b)) score +%= 100;
+        if (!Push7Rec.lessThanCaseB(a, b)) score +%= 1000;
+    }
+    return score;
+}
+
+noinline fn push7ExternalClobber(x: u64, y: u64) u64 {
+    return (x *% 0x9e3779b97f4a7c15) ^ (y +% 0x517cc1b727220a95);
+}
+
+/// Verifies `block_exit_calls` in x86_64 CodeGen:
+/// 1. A call inside a block that actually `br`s out MUST still be tracked as crossing a call
+///    so live values (`keep_a`, `keep_b`, `keep_c`, `keep_d`) are NOT clobbered!
+/// 2. A call inside an early-return/exit path MUST NOT poison subsequent loop paths.
+noinline fn push7BlockExitCallsPreservation(n: usize, seed: u64) u64 {
+    var keep_a: u64 = seed +% 1;
+    var keep_b: u64 = seed +% 2;
+    var keep_c: u64 = seed +% 3;
+    var keep_d: u64 = seed +% 4;
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        const tmp_live = keep_a ^ keep_b +% @as(u64, i);
+        // Block where ONE arm calls and breaks out to after the block (call DOES cross into post-block!),
+        // and ONE arm returns immediately (call does NOT reach post-block).
+        const delta: u64 = blk: {
+            if (i == n - 1 and (seed & 0xff) == 0xfe) {
+                return push7ExternalClobber(keep_c, keep_d);
+            }
+            if ((i & 3) == 0) {
+                break :blk push7ExternalClobber(keep_a, @as(u64, i));
+            }
+            break :blk keep_c +% @as(u64, i);
+        };
+        // `tmp_live` MUST survive `push7ExternalClobber` when `(i & 3) == 0`!
+        keep_a +%= tmp_live ^ delta;
+        keep_b +%= keep_c +% 7;
+        keep_c ^= keep_d +% delta;
+        keep_d +%= @as(u64, i) *% 3 +% 1;
+    }
+    return keep_a +% keep_b +% keep_c +% keep_d;
+}
+
+noinline fn push7BitmaskFirstSwitch(c: u8) u8 {
+    return switch (c) {
+        '/' => 1,
+        ' ', '\t', '\n', '\r' => 2,
+        '0'...'9' => 3,
+        'a', 'e', 'i', 'o', 'u' => 4,
+        '_' => 5,
+        else => 6,
+    };
+}
+
+noinline fn push7FloatOrderChain(item: f32) u8 {
+    const a: f32 = -33.4;
+    if (a == item) {
+        return 2;
+    } else if (a < item) {
+        return 1;
+    } else if (a > item) {
+        return 0;
+    } else {
+        return 3;
+    }
+}
+
+noinline fn push7FloatNotEqChain(item: f64) u8 {
+    const a: f64 = 12.5;
+    if (a != item) {
+        if (a < item) return 10;
+        if (a > item) return 20;
+        return 30;
+    }
+    return 40;
+}
+
+test "Push 7: cold-growth inlining/OOM, early-return branch_select, block_exit_calls, bitmask-first switch, Emit float jcc" {
+    // 1. Cold-growth inlining filter + `catch |err|` (`is_err`) OOM recovery path
+    var scratch: [4096]u8 = @splat(0);
+    const growth_sum = try push7ColdGrowthAndOomRecovery(&scratch, 200);
+    // Sum of (i*3 + 1) for i in 0..200 = 3*(200*199/2) + 200 = 59900, plus found=4 -> 59904
+    try testing.expectEqual(@as(u64, 59904), growth_sum);
+
+    // 2. Early-return `branch_select` + `not(%blk)` (Case A, Case B, direct, negated, and std.mem.sort)
+    var recs = [_]Push7Rec{
+        .{ .primary = 10, .secondary = 5, .payload = 1 },
+        .{ .primary = 10, .secondary = 2, .payload = 2 },
+        .{ .primary = 5, .secondary = 9, .payload = 3 },
+        .{ .primary = 20, .secondary = 1, .payload = 4 },
+        .{ .primary = 10, .secondary = 2, .payload = 5 },
+    };
+    // Pairs: (10,5)vs(10,2)=false, (10,2)vs(5,9)=false, (5,9)vs(20,1)=true, (20,1)vs(10,2)=false -> 1 true, 3 false
+    try testing.expectEqual(@as(u64, 1 * (1 + 100) + 3 * (10 + 1000)), push7TestBranchSelectDirectAndNegated(&recs));
+
+    std.mem.sort(Push7Rec, &recs, {}, Push7Rec.lessThanCaseA);
+    try testing.expectEqual(@as(u64, 5), recs[0].primary);
+    try testing.expectEqual(@as(u64, 10), recs[1].primary);
+    try testing.expectEqual(@as(u32, 2), recs[1].secondary);
+    try testing.expectEqual(@as(u64, 10), recs[2].primary);
+    try testing.expectEqual(@as(u32, 2), recs[2].secondary);
+    try testing.expectEqual(@as(u64, 10), recs[3].primary);
+    try testing.expectEqual(@as(u32, 5), recs[3].secondary);
+    try testing.expectEqual(@as(u64, 20), recs[4].primary);
+
+    // 3. `block_exit_calls` register preservation across actual block-exit calls
+    const got_calls = push7BlockExitCallsPreservation(20, 42);
+    // Compute exact reference in comptime/simple loop
+    var ra: u64 = 43;
+    var rb: u64 = 44;
+    var rc: u64 = 45;
+    var rd: u64 = 46;
+    for (0..20) |i| {
+        const tl = ra ^ rb +% @as(u64, i);
+        const d: u64 = if ((i & 3) == 0)
+            ((ra *% 0x9e3779b97f4a7c15) ^ (@as(u64, i) +% 0x517cc1b727220a95))
+        else
+            rc +% @as(u64, i);
+        ra +%= tl ^ d;
+        rb +%= rc +% 7;
+        rc ^= rd +% d;
+        rd +%= @as(u64, i) *% 3 +% 1;
+    }
+    try testing.expectEqual(ra +% rb +% rc +% rd, got_calls);
+
+    // 4. Exhaustive bitmask-first switch over all 256 byte values
+    for (0..256) |v| {
+        const c: u8 = @intCast(v);
+        const expected: u8 = if (c == '/')
+            1
+        else if (c == ' ' or c == '\t' or c == '\n' or c == '\r')
+            2
+        else if (c >= '0' and c <= '9')
+            3
+        else if (c == 'a' or c == 'e' or c == 'i' or c == 'o' or c == 'u')
+            4
+        else if (c == '_')
+            5
+        else
+            6;
+        try testing.expectEqual(expected, push7BitmaskFirstSwitch(c));
+    }
+
+    // 5. Emit.zig float pseudo_j_nz_or_p_inst / pseudo_j_z_and_np_inst + after_uncond_jmp regression
+    try testing.expectEqual(@as(u8, 0), push7FloatOrderChain(-54.2));
+    try testing.expectEqual(@as(u8, 2), push7FloatOrderChain(-33.4));
+    try testing.expectEqual(@as(u8, 1), push7FloatOrderChain(-26.7));
+    try testing.expectEqual(@as(u8, 3), push7FloatOrderChain(std.math.nan(f32)));
+
+    try testing.expectEqual(@as(u8, 20), push7FloatNotEqChain(5.0));
+    try testing.expectEqual(@as(u8, 40), push7FloatNotEqChain(12.5));
+    try testing.expectEqual(@as(u8, 10), push7FloatNotEqChain(25.0));
+    try testing.expectEqual(@as(u8, 30), push7FloatNotEqChain(std.math.nan(f64)));
+
+    const F32Cmp = struct {
+        fn cmp(ctx: f32, item: f32) std.math.Order {
+            return std.math.order(ctx, item);
+        }
+    };
+    const f32_sorted = [_]f32{ -54.2, -26.7, 0.0, 56.55, 100.1, 322.0 };
+    try testing.expectEqual(@as(usize, 1), std.sort.upperBound(f32, &f32_sorted, @as(f32, -33.4), F32Cmp.cmp));
+    try testing.expectEqual(@as(usize, 3), std.sort.upperBound(f32, &f32_sorted, @as(f32, 0.0), F32Cmp.cmp));
+    try testing.expectEqual(@as(usize, 6), std.sort.upperBound(f32, &f32_sorted, @as(f32, 500.0), F32Cmp.cmp));
+}

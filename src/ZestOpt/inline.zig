@@ -16,12 +16,13 @@ const Zcu = @import("../Zcu.zig");
 
 const MAX_TINY_INLINE_INSTS: usize = 32;
 const MAX_INLINE_INSTS: usize = 96;
+const MAX_LOOP_ERR_INLINE_INSTS: usize = 128;
 const MAX_LOOP_INLINE_INSTS: usize = 240;
 const MAX_CONST_ARG_INLINE_INSTS: usize = 768;
-const MAX_INLINE_DEPTH: usize = 10;
-const MAX_INLINE_GROWTH: usize = 4096;
+const MAX_INLINE_DEPTH: usize = 12;
+const MAX_INLINE_GROWTH: usize = 5120;
 const MAX_TINY_GROWTH: usize = 1024;
-const MAX_PREPARE_DEPTH: u32 = 12;
+const MAX_PREPARE_DEPTH: u32 = 14;
 
 threadlocal var prepare_depth: u32 = 0;
 
@@ -44,13 +45,24 @@ pub const CachedAir = struct {
     has_loop: bool,
     /// True if `ret_ty` is an error union (e.g. `Allocator.Error!void`).
     is_error_union_ret: bool,
+    /// Deduplicated direct callees invoked in non-cold paths of this function.
+    direct_callees: []InternPool.Index,
 
     fn deinit(self: *CachedAir, gpa: Allocator) void {
         self.air.deinit(gpa);
         gpa.free(self.arg_param_indices);
         gpa.free(self.arg_types);
+        gpa.free(self.direct_callees);
         gpa.destroy(self);
     }
+};
+
+pub const CacheEntry = union(enum) {
+    inlineable: *const CachedAir,
+    /// Non-inlineable callee that contains an indirect call or `@returnAddress()`
+    /// (e.g. `std.mem.Allocator.alignedAlloc`, `free`, `remap`).
+    opaque_alloc,
+    not_inlineable,
 };
 
 pub const DeferredCodegen = struct {
@@ -60,7 +72,7 @@ pub const DeferredCodegen = struct {
 
 pub const InlineCache = struct {
     mutex: std.Io.Mutex,
-    entries: std.AutoHashMapUnmanaged(InternPool.Index, ?*const CachedAir),
+    entries: std.AutoHashMapUnmanaged(InternPool.Index, CacheEntry),
     all_allocs: std.ArrayListUnmanaged(*CachedAir),
     /// Functions analyzed while `zcu.analysis_in_progress` was non-empty (e.g. inferred error set
     /// functions triggered mid-Sema). Their inline-cache preparation & codegen dispatch is deferred
@@ -92,19 +104,30 @@ pub const InlineCache = struct {
         return self.entries.contains(func_index);
     }
 
+    pub fn getEntry(self: *InlineCache, io: std.Io, func_index: InternPool.Index) ?CacheEntry {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.entries.get(func_index);
+    }
+
     pub fn get(self: *InlineCache, io: std.Io, func_index: InternPool.Index) ?*const CachedAir {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        return self.entries.get(func_index) orelse null;
+        const entry = self.entries.get(func_index) orelse return null;
+        return switch (entry) {
+            .inlineable => |c| c,
+            .opaque_alloc, .not_inlineable => null,
+        };
     }
 
-    pub fn put(self: *InlineCache, io: std.Io, gpa: Allocator, func_index: InternPool.Index, cached: ?*CachedAir) Allocator.Error!void {
+    pub fn put(self: *InlineCache, io: std.Io, gpa: Allocator, func_index: InternPool.Index, entry: CacheEntry) Allocator.Error!void {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        if (cached) |c| {
-            try self.all_allocs.append(gpa, c);
+        switch (entry) {
+            .inlineable => |c| try self.all_allocs.append(gpa, @constCast(c)),
+            .opaque_alloc, .not_inlineable => {},
         }
-        try self.entries.put(gpa, func_index, cached);
+        try self.entries.put(gpa, func_index, entry);
     }
 };
 
@@ -120,8 +143,8 @@ pub fn cacheFuncAir(pt: Zcu.PerThread, func_index: InternPool.Index, air: *const
     if (mod.optimize_mode == .debug) return;
 
     if (!zcu.zest_inline_cache.contains(io, func_index)) {
-        const cached = try maybeCloneCalleeAir(pt, func_index, air);
-        try zcu.zest_inline_cache.put(io, gpa, func_index, cached);
+        const entry = try classifyAndCloneCalleeAir(pt, func_index, air);
+        try zcu.zest_inline_cache.put(io, gpa, func_index, entry);
     }
 }
 
@@ -265,15 +288,19 @@ pub fn isTagCloneableForInline(tag: Air.Inst.Tag) bool {
 }
 
 fn checkBodyInlineable(
+    gpa: Allocator,
     air: *const Air,
     body: []const Air.Inst.Index,
     self_func: InternPool.Index,
+    in_cold: bool,
     arg_count: *usize,
     ret_count: *usize,
     has_indirect_call: *bool,
     has_loop: *bool,
-) bool {
+    direct_callees: *std.ArrayListUnmanaged(InternPool.Index),
+) Allocator.Error!bool {
     const tags = air.instructions.items(.tag);
+    const datas = air.instructions.items(.data);
     for (body) |inst| {
         const tag = tags[@backingInt(inst)];
         if (!isTagCloneableForInline(tag)) return false;
@@ -284,40 +311,60 @@ fn checkBodyInlineable(
                 const call = air.unwrapCall(inst);
                 if (call.callee.toInterned()) |ip_idx| {
                     if (ip_idx == self_func) return false; // direct recursion
+                    if (!in_cold) {
+                        var dup = false;
+                        for (direct_callees.items) |existing| {
+                            if (existing == ip_idx) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup) try direct_callees.append(gpa, ip_idx);
+                    }
                 } else {
                     has_indirect_call.* = true;
                 }
             },
             .block => {
-                if (!checkBodyInlineable(air, air.unwrapBlock(inst).body, self_func, arg_count, ret_count, has_indirect_call, has_loop)) return false;
+                if (!try checkBodyInlineable(gpa, air, air.unwrapBlock(inst).body, self_func, in_cold, arg_count, ret_count, has_indirect_call, has_loop, direct_callees)) return false;
             },
             .loop => {
                 has_loop.* = true;
-                if (!checkBodyInlineable(air, air.unwrapBlock(inst).body, self_func, arg_count, ret_count, has_indirect_call, has_loop)) return false;
+                if (!try checkBodyInlineable(gpa, air, air.unwrapBlock(inst).body, self_func, in_cold, arg_count, ret_count, has_indirect_call, has_loop, direct_callees)) return false;
             },
             .dbg_inline_block => {
-                if (!checkBodyInlineable(air, air.unwrapDbgBlock(inst).body, self_func, arg_count, ret_count, has_indirect_call, has_loop)) return false;
+                if (!try checkBodyInlineable(gpa, air, air.unwrapDbgBlock(inst).body, self_func, in_cold, arg_count, ret_count, has_indirect_call, has_loop, direct_callees)) return false;
             },
             .cond_br => {
+                const header = air.extraData(Air.CondBr, datas[@backingInt(inst)].pl_op.payload).data;
+                var then_cold = in_cold or header.branch_hints.true == .unlikely or header.branch_hints.true == .cold;
+                var else_cold = in_cold or header.branch_hints.false == .unlikely or header.branch_hints.false == .cold;
                 const cb = air.unwrapCondBr(inst);
-                if (!checkBodyInlineable(air, cb.then_body, self_func, arg_count, ret_count, has_indirect_call, has_loop)) return false;
-                if (!checkBodyInlineable(air, cb.else_body, self_func, arg_count, ret_count, has_indirect_call, has_loop)) return false;
+                if (cb.condition.toIndexAllowNone()) |cond_idx| {
+                    switch (tags[@backingInt(cond_idx)]) {
+                        .is_err, .is_err_ptr => then_cold = true,
+                        .is_non_err, .is_non_err_ptr => else_cold = true,
+                        else => {},
+                    }
+                }
+                if (!try checkBodyInlineable(gpa, air, cb.then_body, self_func, then_cold, arg_count, ret_count, has_indirect_call, has_loop, direct_callees)) return false;
+                if (!try checkBodyInlineable(gpa, air, cb.else_body, self_func, else_cold, arg_count, ret_count, has_indirect_call, has_loop, direct_callees)) return false;
             },
             .switch_br, .loop_switch_br => {
                 if (tag == .loop_switch_br) has_loop.* = true;
                 const sw = air.unwrapSwitch(inst);
                 var it = sw.iterateCases();
                 while (it.next()) |case| {
-                    if (!checkBodyInlineable(air, case.body, self_func, arg_count, ret_count, has_indirect_call, has_loop)) return false;
+                    if (!try checkBodyInlineable(gpa, air, case.body, self_func, in_cold, arg_count, ret_count, has_indirect_call, has_loop, direct_callees)) return false;
                 }
                 const eb = it.elseBody();
-                if (eb.len > 0 and !checkBodyInlineable(air, eb, self_func, arg_count, ret_count, has_indirect_call, has_loop)) return false;
+                if (eb.len > 0 and !try checkBodyInlineable(gpa, air, eb, self_func, in_cold, arg_count, ret_count, has_indirect_call, has_loop, direct_callees)) return false;
             },
             .@"try", .try_cold => {
-                if (!checkBodyInlineable(air, air.unwrapTry(inst).else_body, self_func, arg_count, ret_count, has_indirect_call, has_loop)) return false;
+                if (!try checkBodyInlineable(gpa, air, air.unwrapTry(inst).else_body, self_func, true, arg_count, ret_count, has_indirect_call, has_loop, direct_callees)) return false;
             },
             .try_ptr, .try_ptr_cold => {
-                if (!checkBodyInlineable(air, air.unwrapTryPtr(inst).else_body, self_func, arg_count, ret_count, has_indirect_call, has_loop)) return false;
+                if (!try checkBodyInlineable(gpa, air, air.unwrapTryPtr(inst).else_body, self_func, true, arg_count, ret_count, has_indirect_call, has_loop, direct_callees)) return false;
             },
             else => {},
         }
@@ -325,29 +372,45 @@ fn checkBodyInlineable(
     return true;
 }
 
-fn maybeCloneCalleeAir(pt: Zcu.PerThread, func_index: InternPool.Index, air: *const Air) Zcu.SemaError!?*CachedAir {
+fn classifyAndCloneCalleeAir(pt: Zcu.PerThread, func_index: InternPool.Index, air: *const Air) Zcu.SemaError!CacheEntry {
     const zcu = pt.zcu;
-    if (!isCandidateCalleeFunc(zcu, func_index)) return null;
-    if (air.instructions.len == 0) return null;
+    if (air.instructions.len == 0) return .not_inlineable;
 
     var non_dbg_len: usize = 0;
-    for (air.instructions.items(.tag)) |t| {
+    var has_alloc_marker = false;
+    const scan_tags = air.instructions.items(.tag);
+    for (scan_tags, 0..) |t, idx| {
         switch (t) {
             .dbg_stmt, .dbg_empty_stmt, .dbg_var_val, .dbg_var_ptr, .dbg_arg_inline => {},
+            .ret_addr => {
+                non_dbg_len += 1;
+                has_alloc_marker = true;
+            },
+            .call, .call_never_tail, .call_never_inline => {
+                non_dbg_len += 1;
+                const call = air.unwrapCall(@fromBackingInt(@as(u32, @intCast(idx))));
+                if (call.callee.toInterned() == null) has_alloc_marker = true;
+            },
             else => non_dbg_len += 1,
         }
     }
-    if (non_dbg_len == 0 or non_dbg_len > MAX_CONST_ARG_INLINE_INSTS) return null;
+    const reject_entry: CacheEntry = if (has_alloc_marker) .opaque_alloc else .not_inlineable;
 
+    if (!isCandidateCalleeFunc(zcu, func_index)) return reject_entry;
+    if (non_dbg_len == 0 or non_dbg_len > MAX_CONST_ARG_INLINE_INSTS) return reject_entry;
+
+    const gpa = zcu.gpa;
     var arg_count: usize = 0;
     var ret_count: usize = 0;
     var has_indirect_call = false;
     var has_loop = false;
-    if (!checkBodyInlineable(air, air.getMainBody(), func_index, &arg_count, &ret_count, &has_indirect_call, &has_loop)) return null;
+    var direct_callees_list: std.ArrayListUnmanaged(InternPool.Index) = .empty;
+    defer direct_callees_list.deinit(gpa);
+    if (!try checkBodyInlineable(gpa, air, air.getMainBody(), func_index, false, &arg_count, &ret_count, &has_indirect_call, &has_loop, &direct_callees_list)) return reject_entry;
     // A non-noreturn `.block` MUST be targeted by at least one `.br` (from a callee `.ret`/`.ret_safe`/`.ret_load`),
     // otherwise `Air.Liveness` rejects it as an unterminated block. Skip callees whose body never returns
     // (e.g. `std.process.cleanExit` in Release mode, which has return type `void` but ends in `exit(0)`).
-    if (ret_count == 0) return null;
+    if (ret_count == 0) return reject_entry;
 
     const ip = &zcu.intern_pool;
     const fn_info = ip.indexToKey(ip.indexToKey(func_index).func.ty).func_type;
@@ -358,21 +421,20 @@ fn maybeCloneCalleeAir(pt: Zcu.PerThread, func_index: InternPool.Index, air: *co
     var non_opv_count: usize = 0;
     for (param_types) |pt_ip| {
         const pty: Type = .fromInterned(pt_ip);
-        if (pty.isGenericPoison()) return null;
+        if (pty.isGenericPoison()) return reject_entry;
         if (pty.classify(zcu) != .one_possible_value) {
             non_opv_count += 1;
         }
     }
-    if (arg_count != non_opv_count) return null;
+    if (arg_count != non_opv_count) return reject_entry;
 
     const ret_type: Type = .fromInterned(fn_info.return_type);
-    if (ret_type.isGenericPoison()) return null;
+    if (ret_type.isGenericPoison()) return reject_entry;
     const ret_opv: ?InternPool.Index = if (ret_type.classify(zcu) == .one_possible_value)
-        (if (try ret_type.onePossibleValue(pt)) |v| v.toIntern() else return null)
+        (if (try ret_type.onePossibleValue(pt)) |v| v.toIntern() else return reject_entry)
     else
         null;
 
-    const gpa = zcu.gpa;
     const arg_param_indices = try gpa.alloc(u32, arg_count);
     errdefer gpa.free(arg_param_indices);
     const arg_types = try gpa.alloc(InternPool.Index, arg_count);
@@ -397,7 +459,7 @@ fn maybeCloneCalleeAir(pt: Zcu.PerThread, func_index: InternPool.Index, air: *co
             if (next_arg >= arg_count or datas[@backingInt(inst)].arg.ty.toIntern() != arg_types[next_arg]) {
                 gpa.free(arg_param_indices);
                 gpa.free(arg_types);
-                return null;
+                return reject_entry;
             }
             next_arg += 1;
         }
@@ -405,8 +467,11 @@ fn maybeCloneCalleeAir(pt: Zcu.PerThread, func_index: InternPool.Index, air: *co
     if (next_arg != arg_count) {
         gpa.free(arg_param_indices);
         gpa.free(arg_types);
-        return null;
+        return reject_entry;
     }
+
+    const direct_callees = try direct_callees_list.toOwnedSlice(gpa);
+    errdefer gpa.free(direct_callees);
 
     // Clone `air.instructions` and `air.extra`.
     var cloned_insts: std.MultiArrayList(Air.Inst) = .empty;
@@ -438,8 +503,9 @@ fn maybeCloneCalleeAir(pt: Zcu.PerThread, func_index: InternPool.Index, air: *co
         .has_indirect_call = has_indirect_call,
         .has_loop = has_loop,
         .is_error_union_ret = ret_type.zigTypeTag(zcu) == .error_union,
+        .direct_callees = direct_callees,
     };
-    return entry;
+    return .{ .inlineable = entry };
 }
 
 /// Runs on the codegen thread before `air.legalize` and `ZestOpt.optimize`.
@@ -559,6 +625,25 @@ const InlineCtx = struct {
         return false;
     }
 
+    /// Returns true if `cached` directly or transitively (within `max_hops`) calls an indirect
+    /// call or opaque allocator/free function (e.g. `Allocator.alignedAlloc`, `free`, `remap`).
+    fn callsAllocOrIndirect(ctx: *const InlineCtx, cached: *const CachedAir, max_hops: u8) bool {
+        if (cached.has_indirect_call) return true;
+        if (max_hops == 0) return false;
+        const io = ctx.zcu.comp.io;
+        for (cached.direct_callees) |callee_ip| {
+            const entry = ctx.zcu.zest_inline_cache.getEntry(io, callee_ip) orelse continue;
+            switch (entry) {
+                .opaque_alloc => return true,
+                .not_inlineable => {},
+                .inlineable => |sub| {
+                    if (ctx.callsAllocOrIndirect(sub, max_hops - 1)) return true;
+                },
+            }
+        }
+        return false;
+    }
+
     fn inlineBody(
         ctx: *InlineCtx,
         body: []const Air.Inst.Index,
@@ -593,57 +678,73 @@ const InlineCtx = struct {
                     // Phase 2 (`hot_phase == false`): inline remaining non-loop calls.
                     if (hot_phase and !in_loop and !is_tiny) continue;
 
-                    // Cold-path & indirect-call filter:
+                    // Cold-path & indirect-call / cold-growth filter:
                     // - Inside cold/error/unlikely paths, only inline tiny callees.
-                    // - Never inline non-tiny callees containing indirect calls (e.g. Allocator.vtable.*).
+                    // - Never inline non-tiny callees containing indirect calls (e.g. Allocator.vtable.*)
+                    //   or direct allocator/free wrappers (e.g. `IndexHeader.alloc`, `IndexHeader.free`).
                     if (in_cold and !is_tiny) continue;
-                    if (cached.has_indirect_call and !is_tiny) continue;
+                    if (!is_tiny and ctx.callsAllocOrIndirect(cached, 1)) continue;
 
-                    // Error-union-returning callees with loops or larger than `MAX_INLINE_INSTS` (96)
-                    // are typically slow-path allocation/growth/IO helpers (e.g. `ensureTotalCapacity`,
-                    // `growIfNeeded`, `growContext`, `allocate`): keep them out-of-line so hot loops
-                    // stay small while straight-line fast-path wrappers (`put`, `getOrPut`,
-                    // `getOrPutContextAdapted`) still inline.
-                    if (cached.is_error_union_ret and (cached.has_loop or cached.non_dbg_len > MAX_INLINE_INSTS) and !is_tiny) continue;
+                    // Error-union-returning callees with loops, transitive cold allocation/growth
+                    // (e.g. `ArrayHashMap.ensureTotalCapacityContext` -> `IndexHeader.alloc` ->
+                    // `gpa.alignedAlloc`), or larger than the error-union limit are slow-path
+                    // allocation/growth/IO helpers: keep them out-of-line so hot loops stay small
+                    // while straight-line fast-path wrappers (`put`, `getOrPut`,
+                    // `getOrPutContextAdapted`, and in-loop `intern`-style helpers) still inline.
+                    if (cached.is_error_union_ret and !is_tiny) {
+                        const err_limit: usize = if (in_loop) MAX_LOOP_ERR_INLINE_INSTS else MAX_INLINE_INSTS;
+                        if (cached.has_loop or cached.non_dbg_len > err_limit or ctx.callsAllocOrIndirect(cached, 2)) continue;
+                    }
 
                     // Tiered inlining budget:
                     // - `<= MAX_INLINE_INSTS` (96): always inline (in non-cold paths).
                     // - `<= 160` for non-error-returning leaf-like helpers (e.g. `Lexer.skipWs`),
                     //   so callers become leaf functions and keep `self` in registers!
-                    // - `<= MAX_LOOP_INLINE_INSTS` (192): inline inside loops or with any const/const-len-slice arg.
+                    // - `<= MAX_LOOP_INLINE_INSTS` (240): inline inside loops or with any const/const-len-slice arg.
                     // - `<= MAX_CONST_ARG_INLINE_INSTS` (768): inline non-error-returning callees when a const
                     //   scalar or const-length slice arg is passed (unlocks constant-condition dead-branch folding,
                     //   e.g. `Wyhash.hash` short path).
                     const base_limit: usize = if (in_loop)
-                        MAX_LOOP_INLINE_INSTS
+                        (if (cached.is_error_union_ret) MAX_LOOP_ERR_INLINE_INSTS else MAX_LOOP_INLINE_INSTS)
                     else if (!cached.is_error_union_ret and !cached.has_indirect_call)
                         160
                     else
                         MAX_INLINE_INSTS;
+                    var has_const_scalar_or_slice_len = false;
+                    for (cached.arg_param_indices) |param_idx| {
+                        if (ctx.isConstScalarOrSliceLenArg(call.args[param_idx])) {
+                            has_const_scalar_or_slice_len = true;
+                            break;
+                        }
+                    }
+
                     const is_const_spec = cached.non_dbg_len > base_limit;
                     if (is_const_spec) {
-                        var allow_const_spec = false;
-                        for (cached.arg_param_indices) |param_idx| {
-                            const arg_ref = call.args[param_idx];
-                            if (cached.non_dbg_len <= MAX_LOOP_INLINE_INSTS and arg_ref.toInterned() != null) {
-                                allow_const_spec = true;
-                                break;
-                            }
-                            if (ctx.isConstScalarOrSliceLenArg(arg_ref)) {
-                                allow_const_spec = true;
-                                break;
-                            }
-                            if (!cached.is_error_union_ret and !cached.has_indirect_call and
-                                cached.non_dbg_len <= MAX_CONST_ARG_INLINE_INSTS and ctx.isLocalAllocPtrArg(arg_ref))
-                            {
-                                allow_const_spec = true;
-                                break;
+                        var allow_const_spec = has_const_scalar_or_slice_len;
+                        if (!allow_const_spec) {
+                            for (cached.arg_param_indices) |param_idx| {
+                                const arg_ref = call.args[param_idx];
+                                if (cached.non_dbg_len <= MAX_LOOP_INLINE_INSTS and arg_ref.toInterned() != null) {
+                                    allow_const_spec = true;
+                                    break;
+                                }
+                                if (!cached.is_error_union_ret and !cached.has_indirect_call and
+                                    cached.non_dbg_len <= MAX_CONST_ARG_INLINE_INSTS and ctx.isLocalAllocPtrArg(arg_ref))
+                                {
+                                    allow_const_spec = true;
+                                    break;
+                                }
                             }
                         }
                         if (!allow_const_spec) continue;
                     }
 
-                    const budget_cost: usize = if (is_const_spec) @min(cached.non_dbg_len, 256) else cached.non_dbg_len;
+                    const budget_cost: usize = if (has_const_scalar_or_slice_len)
+                        @min(cached.non_dbg_len, 48)
+                    else if (is_const_spec)
+                        @min(cached.non_dbg_len, 192)
+                    else
+                        cached.non_dbg_len;
                     if (is_tiny) {
                         if (budget_cost > ctx.remaining_budget and cached.non_dbg_len > ctx.remaining_tiny_budget) continue;
                     } else {
@@ -679,9 +780,16 @@ const InlineCtx = struct {
                 .dbg_inline_block => try ctx.inlineBody(ctx.air.unwrapDbgBlock(inst).body, depth, in_loop, in_cold, hot_phase),
                 .cond_br => {
                     const header = ctx.air.extraData(Air.CondBr, ctx.air.instructions.items(.data)[@backingInt(inst)].pl_op.payload).data;
-                    const then_cold = in_cold or header.branch_hints.true == .unlikely or header.branch_hints.true == .cold;
-                    const else_cold = in_cold or header.branch_hints.false == .unlikely or header.branch_hints.false == .cold;
+                    var then_cold = in_cold or header.branch_hints.true == .unlikely or header.branch_hints.true == .cold;
+                    var else_cold = in_cold or header.branch_hints.false == .unlikely or header.branch_hints.false == .cold;
                     const cb = ctx.air.unwrapCondBr(inst);
+                    if (cb.condition.toIndexAllowNone()) |cond_idx| {
+                        switch (ctx.air.instructions.items(.tag)[@backingInt(cond_idx)]) {
+                            .is_err, .is_err_ptr => then_cold = true,
+                            .is_non_err, .is_non_err_ptr => else_cold = true,
+                            else => {},
+                        }
+                    }
                     const else_copy = try ctx.gpa.dupe(Air.Inst.Index, cb.else_body);
                     defer ctx.gpa.free(else_copy);
                     try ctx.inlineBody(cb.then_body, depth, in_loop, then_cold, hot_phase);

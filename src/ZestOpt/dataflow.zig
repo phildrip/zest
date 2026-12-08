@@ -1310,6 +1310,10 @@ fn collectScopeMods(
             .memset,
             .memset_safe,
             .set_union_tag,
+            .optional_payload_ptr_set,
+            .errunion_payload_ptr_set,
+            .legalize_vec_store_elem,
+            .atomic_load,
             .atomic_store_unordered,
             .atomic_store_monotonic,
             .atomic_store_release,
@@ -1736,7 +1740,7 @@ fn forwardBody(
                         }
                         try field_known.put(opt.gpa, tf.key, bin.rhs);
                     }
-                    if (!tf.is_local_alloc) mem_loads.clearRetainingCapacity();
+                    mem_loads.clearRetainingCapacity();
                 } else {
                     // Store to an unknown pointer: conservatively invalidate mutable Zest `.arg` caches.
                     // (`*const T` Zest params and non-escaped local struct `.alloc`s remain valid!)
@@ -1837,15 +1841,18 @@ fn forwardBody(
                                     else => null,
                                 };
                                 if (src_bits_opt) |src_bits| {
-                                    if (subwordLoadByteSize(zcu, ty_op.ty)) |dst_bytes| {
-                                        if (sp.byte_off + dst_bytes <= src_bits / 8) {
-                                            try opt.pending_subword_loads.append(opt.gpa, .{
-                                                .load_inst = inst,
-                                                .src_val = val,
-                                                .byte_off = sp.byte_off,
-                                                .dst_ty = ty_op.ty,
-                                            });
-                                            continue;
+                                    const sp_ptr_ty = opt.air.typeOf(ty_op.operand, ip);
+                                    if (sp_ptr_ty.zigTypeTag(zcu) == .pointer and sp_ptr_ty.ptrInfo(zcu).packed_offset.bit_offset == 0) {
+                                        if (subwordLoadByteSize(zcu, ty_op.ty)) |dst_bytes| {
+                                            if (sp.byte_off + dst_bytes <= src_bits / 8) {
+                                                try opt.pending_subword_loads.append(opt.gpa, .{
+                                                    .load_inst = inst,
+                                                    .src_val = val,
+                                                    .byte_off = sp.byte_off,
+                                                    .dst_ty = ty_op.ty,
+                                                });
+                                                continue;
+                                            }
                                         }
                                     }
                                 }
@@ -2122,6 +2129,10 @@ fn forwardBody(
             .memset,
             .memset_safe,
             .set_union_tag,
+            .optional_payload_ptr_set,
+            .errunion_payload_ptr_set,
+            .legalize_vec_store_elem,
+            .atomic_load,
             .atomic_store_unordered,
             .atomic_store_monotonic,
             .atomic_store_release,

@@ -32,14 +32,23 @@ const ShortCircuitCtx = struct {
 const LogicKind = enum {
     logical_and,
     logical_or,
+    /// General 2-way `cond_br(c) { ...then_prefix..., br(blk, then_val) } else { ...else_prefix..., br(blk, else_val) }`.
+    branch_select,
 };
 
 const ShortCircuitMatch = struct {
     kind: LogicKind,
     prefix: []const Air.Inst.Index,
+    /// Optional second prefix (instructions inside an unwrapped early-return `block(void)`
+    /// before its `cond_br`).
+    prefix2: []const Air.Inst.Index = &.{},
     lhs_cond: Air.Inst.Ref,
     rhs_prefix: []const Air.Inst.Index,
     rhs_val: Air.Inst.Ref,
+    /// Only used when `kind == .branch_select`: the `then` branch prefix & value
+    /// (`rhs_prefix` / `rhs_val` hold the `else` branch).
+    then_prefix: []const Air.Inst.Index = &.{},
+    then_val: Air.Inst.Ref = .none,
 };
 
 pub fn lowerShortCircuitBranches(pt: Zcu.PerThread, air: *Air) Allocator.Error!void {
@@ -51,13 +60,18 @@ pub fn lowerShortCircuitBranches(pt: Zcu.PerThread, air: *Air) Allocator.Error!v
     if (orig_inst_count < 2) return;
 
     // Fast pre-check: only allocate and walk if there is at least one `cond_br`
-    // whose condition is a `.block` of type `bool`.
+    // whose condition is a `.block` of type `bool` (optionally wrapped in `.not`).
     const tags = air.instructions.items(.tag);
     const datas = air.instructions.items(.data);
     var has_candidate = false;
     for (tags, 0..) |tag, i| {
         if (tag == .cond_br) {
-            const cond_ref = datas[i].pl_op.operand;
+            var cond_ref = datas[i].pl_op.operand;
+            if (cond_ref.toIndexAllowNone()) |ci| {
+                if (tags[@backingInt(ci)] == .not) {
+                    cond_ref = datas[@backingInt(ci)].ty_op.operand;
+                }
+            }
             if (cond_ref.toIndexAllowNone()) |cond_idx| {
                 if (tags[@backingInt(cond_idx)] == .block and
                     air.typeOfIndex(cond_idx, ip).toIntern() == .bool_type)
@@ -218,6 +232,102 @@ fn matchShortCircuitBlock(ctx: *ShortCircuitCtx, blk_idx: Air.Inst.Index) ?Short
     if (blk_body.len == 0) return null;
 
     const term = blk_body[blk_body.len - 1];
+    if (tags[@backingInt(term)] == .br) {
+        // Early-return `block(void)` pattern (emitted by Sema/inliner for
+        // `if (cond) return val1; return val2;`, e.g. multi-key sort comparators):
+        //   %blk = block(bool) {
+        //     ...prefix1...
+        //     %inner = block(void) {
+        //       ...prefix2...
+        //       cond_br(%c) { ...early_prefix..., br(%blk, %v1) } else { [dbg...] br(%inner, void) }
+        //     }
+        //     ...fallthrough_prefix...
+        //     br(%blk, %v2)
+        //   }
+        const final_br = datas[@backingInt(term)].br;
+        if (final_br.block_inst != blk_idx) return null;
+        if (final_br.operand.toIndexAllowNone() == null) return null;
+        if (countBrsTargeting(ctx.air, blk_body, blk_idx) != 2) return null;
+
+        // Scan backward in `blk_body[0 .. blk_body.len - 1]` for the single `block(void)`
+        // that contains the early-return `br(blk_idx, ...)`.
+        var inner_pos_opt: ?usize = null;
+        var scan_i: usize = blk_body.len - 1;
+        while (scan_i > 0) {
+            scan_i -= 1;
+            const cand = blk_body[scan_i];
+            if (tags[@backingInt(cand)] == .block and
+                ctx.air.typeOfIndex(cand, ip).toIntern() == .void_type)
+            {
+                if (countBrsTargeting(ctx.air, ctx.air.unwrapBlock(cand).body, blk_idx) == 1) {
+                    inner_pos_opt = scan_i;
+                    break;
+                }
+            }
+        }
+        const inner_pos = inner_pos_opt orelse return null;
+        const inner_idx = blk_body[inner_pos];
+        const inner_body = ctx.air.unwrapBlock(inner_idx).body;
+        if (inner_body.len == 0) return null;
+        const inner_term = inner_body[inner_body.len - 1];
+        if (tags[@backingInt(inner_term)] != .cond_br) return null;
+        if (countBrsTargeting(ctx.air, inner_body, inner_idx) != 1) return null;
+
+        const icb = ctx.air.unwrapCondBr(inner_term);
+        if (icb.condition.toIndexAllowNone() == null) return null;
+        if (icb.then_body.len == 0 or icb.else_body.len == 0) return null;
+        const fallthrough_prefix = blk_body[inner_pos + 1 .. blk_body.len - 1];
+
+        // Case A: `then` early-returns `br(blk_idx, v1)`, `else` falls through `br(inner_idx, void)`.
+        if (onlyTrailingInst(tags, icb.else_body)) |else_only| {
+            if (tags[@backingInt(else_only)] == .br and
+                datas[@backingInt(else_only)].br.block_inst == inner_idx)
+            {
+                const then_last = icb.then_body[icb.then_body.len - 1];
+                if (tags[@backingInt(then_last)] == .br) {
+                    const then_br = datas[@backingInt(then_last)].br;
+                    if (then_br.block_inst == blk_idx and then_br.operand.toIndexAllowNone() != null) {
+                        return .{
+                            .kind = .branch_select,
+                            .prefix = blk_body[0..inner_pos],
+                            .prefix2 = inner_body[0 .. inner_body.len - 1],
+                            .lhs_cond = icb.condition,
+                            .then_prefix = icb.then_body[0 .. icb.then_body.len - 1],
+                            .then_val = then_br.operand,
+                            .rhs_prefix = fallthrough_prefix,
+                            .rhs_val = final_br.operand,
+                        };
+                    }
+                }
+            }
+        }
+
+        // Case B: `then` falls through `br(inner_idx, void)`, `else` early-returns `br(blk_idx, v1)`.
+        if (onlyTrailingInst(tags, icb.then_body)) |then_only| {
+            if (tags[@backingInt(then_only)] == .br and
+                datas[@backingInt(then_only)].br.block_inst == inner_idx)
+            {
+                const else_last = icb.else_body[icb.else_body.len - 1];
+                if (tags[@backingInt(else_last)] == .br) {
+                    const else_br = datas[@backingInt(else_last)].br;
+                    if (else_br.block_inst == blk_idx and else_br.operand.toIndexAllowNone() != null) {
+                        return .{
+                            .kind = .branch_select,
+                            .prefix = blk_body[0..inner_pos],
+                            .prefix2 = inner_body[0 .. inner_body.len - 1],
+                            .lhs_cond = icb.condition,
+                            .then_prefix = fallthrough_prefix,
+                            .then_val = final_br.operand,
+                            .rhs_prefix = icb.else_body[0 .. icb.else_body.len - 1],
+                            .rhs_val = else_br.operand,
+                        };
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
     if (tags[@backingInt(term)] != .cond_br) return null;
 
     const cb = ctx.air.unwrapCondBr(term);
@@ -277,6 +387,33 @@ fn matchShortCircuitBlock(ctx: *ShortCircuitCtx, blk_idx: Air.Inst.Index) ?Short
                         .rhs_val = else_br.operand,
                     };
                 }
+            }
+        }
+    }
+
+    // Pattern BRANCH_SELECT (e.g. inlined multi-return comparator `if (a.k != b.k) return a.k < b.k; return a.t < b.t;`):
+    //   cond_br(c) { ...then_prefix..., br(blk, then_val) } else { ...else_prefix..., br(blk, else_val) }
+    // where both `then_val` and `else_val` are runtime SSA bools.
+    {
+        const then_last = then_body[then_body.len - 1];
+        const else_last = else_body[else_body.len - 1];
+        if (tags[@backingInt(then_last)] == .br and tags[@backingInt(else_last)] == .br) {
+            const then_br = datas[@backingInt(then_last)].br;
+            const else_br = datas[@backingInt(else_last)].br;
+            if (then_br.block_inst == blk_idx and else_br.block_inst == blk_idx and
+                then_br.operand.toIndexAllowNone() != null and
+                else_br.operand.toIndexAllowNone() != null and
+                countBrsTargeting(ctx.air, blk_body, blk_idx) == 2)
+            {
+                return .{
+                    .kind = .branch_select,
+                    .prefix = blk_body[0 .. blk_body.len - 1],
+                    .lhs_cond = cb.condition,
+                    .then_prefix = then_body[0 .. then_body.len - 1],
+                    .then_val = then_br.operand,
+                    .rhs_prefix = else_body[0 .. else_body.len - 1],
+                    .rhs_val = else_br.operand,
+                };
             }
         }
     }
@@ -602,7 +739,14 @@ fn emitRangeCheck(
     try out_body.append(ctx.gpa, cb);
 }
 
-fn matchEqConstUnsigned(ctx: *ShortCircuitCtx, cmp_idx: Air.Inst.Index) ?struct { x: Air.Inst.Ref, ty: Type, bits: u16, c: u64 } {
+const EqConstUnsigned = struct {
+    x: Air.Inst.Ref,
+    ty: Type,
+    bits: u16,
+    c: u64,
+};
+
+fn matchEqConstUnsignedAny(ctx: *ShortCircuitCtx, cmp_idx: Air.Inst.Index) ?EqConstUnsigned {
     ctx.air.instructions = ctx.air_instructions.slice();
     const zcu = ctx.pt.zcu;
     const ip = &zcu.intern_pool;
@@ -615,17 +759,29 @@ fn matchEqConstUnsigned(ctx: *ShortCircuitCtx, cmp_idx: Air.Inst.Index) ?struct 
     const info = ty.intInfo(zcu);
     if (info.signedness != .unsigned) return null;
     if (info.bits != 8 and info.bits != 16 and info.bits != 32 and info.bits != 64) return null;
+    const mask = bitMask(info.bits);
 
     if (bin.lhs.toIndexAllowNone() != null) {
         if (getConstU64(zcu, bin.rhs)) |c| {
-            if (c <= 63) return .{ .x = bin.lhs, .ty = ty, .bits = info.bits, .c = c };
+            if (c <= mask) return .{ .x = bin.lhs, .ty = ty, .bits = info.bits, .c = c };
         }
     } else if (bin.rhs.toIndexAllowNone() != null) {
         if (getConstU64(zcu, bin.lhs)) |c| {
-            if (c <= 63) return .{ .x = bin.rhs, .ty = ty, .bits = info.bits, .c = c };
+            if (c <= mask) return .{ .x = bin.rhs, .ty = ty, .bits = info.bits, .c = c };
         }
     }
     return null;
+}
+
+fn matchEqConstUnsigned(ctx: *ShortCircuitCtx, cmp_idx: Air.Inst.Index) ?EqConstUnsigned {
+    const res = matchEqConstUnsignedAny(ctx, cmp_idx) orelse return null;
+    if (res.c > 63) return null;
+    return res;
+}
+
+fn isSingleUseOrig(ctx: *const ShortCircuitCtx, idx: Air.Inst.Index) bool {
+    const raw = @backingInt(idx);
+    return raw < ctx.orig_inst_count and ctx.use_counts[raw] == 1;
 }
 
 /// Matches a left-associated short-circuit `or` chain of 3..8 `x == c_i` comparisons
@@ -781,6 +937,28 @@ fn buildShortCircuitBody(
     const rhs_prefix_copy = try ctx.gpa.dupe(Air.Inst.Index, m.rhs_prefix);
     defer ctx.gpa.free(rhs_prefix_copy);
 
+    if (m.kind == .branch_select) {
+        const prefix2_copy = try ctx.gpa.dupe(Air.Inst.Index, m.prefix2);
+        defer ctx.gpa.free(prefix2_copy);
+        const then_prefix_copy = try ctx.gpa.dupe(Air.Inst.Index, m.then_prefix);
+        defer ctx.gpa.free(then_prefix_copy);
+
+        try rewritePrefixInsts(ctx, prefix_copy, out_body);
+        try rewritePrefixInsts(ctx, prefix2_copy, out_body);
+
+        var then_branch: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+        defer then_branch.deinit(ctx.gpa);
+        try emitRhsBranch(ctx, then_prefix_copy, m.then_val, true_blk, false_blk, &then_branch);
+
+        var else_branch: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+        defer else_branch.deinit(ctx.gpa);
+        try emitRhsBranch(ctx, rhs_prefix_copy, m.rhs_val, true_blk, false_blk, &else_branch);
+
+        const cb = try appendCondBrInst(ctx, m.lhs_cond, then_branch.items, else_branch.items);
+        try out_body.append(ctx.gpa, cb);
+        return;
+    }
+
     // Fold 1: Single range check `x >= lo and x <= hi` -> `(x -% lo) <= (hi - lo)`.
     if (tryMatchRangeFromMatch(ctx, m)) |rc| {
         try rewritePrefixInsts(ctx, prefix_copy, out_body);
@@ -897,6 +1075,7 @@ fn buildShortCircuitBody(
         switch (m.kind) {
             .logical_and => try buildShortCircuitBody(ctx, lhs_idx, next_blk, false_blk, &inner_outer, &lhs_body),
             .logical_or => try buildShortCircuitBody(ctx, lhs_idx, true_blk, next_blk, &inner_outer, &lhs_body),
+            .branch_select => unreachable,
         }
         if (lhs_from_outer) {
             outer_prefix.* = inner_outer;
@@ -929,6 +1108,7 @@ fn buildShortCircuitBody(
             const cb = try appendCondBrInst(ctx, m.lhs_cond, &.{br_t}, rhs_body.items);
             try out_body.append(ctx.gpa, cb);
         },
+        .branch_select => unreachable,
     }
 }
 
@@ -955,8 +1135,26 @@ fn rewriteBody(
         const last = body_copy[body_copy.len - 1];
         if (tags[@backingInt(last)] == .cond_br) {
             const cb = ctx.air.unwrapCondBr(last);
-            if (cb.condition.toIndexAllowNone()) |blk_idx| {
-                if (findLastNonDbg(tags, body_copy[0 .. body_copy.len - 1])) |blk_pos| {
+            const datas = ctx.air.instructions.items(.data);
+            var cond_idx_opt = cb.condition.toIndexAllowNone();
+            var prefix_end = body_copy.len - 1;
+            var negated = false;
+
+            // Unwrap single-use `not(%blk)` feeding `cond_br` (e.g. `if (!lessThan(a, b))`).
+            if (cond_idx_opt) |ci| {
+                if (tags[@backingInt(ci)] == .not and isSingleUseOrig(ctx, ci)) {
+                    if (findLastNonDbg(tags, body_copy[0..prefix_end])) |not_pos| {
+                        if (body_copy[not_pos] == ci) {
+                            cond_idx_opt = datas[@backingInt(ci)].ty_op.operand.toIndexAllowNone();
+                            prefix_end = not_pos;
+                            negated = true;
+                        }
+                    }
+                }
+            }
+
+            if (cond_idx_opt) |blk_idx| {
+                if (findLastNonDbg(tags, body_copy[0..prefix_end])) |blk_pos| {
                     if (body_copy[blk_pos] == blk_idx and
                         matchShortCircuitBlock(ctx, blk_idx) != null)
                     {
@@ -979,7 +1177,11 @@ fn rewriteBody(
 
                         var cond_body: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
                         defer cond_body.deinit(ctx.gpa);
-                        try buildShortCircuitBody(ctx, blk_idx, then_blk, else_blk, &outer_prefix, &cond_body);
+                        if (negated) {
+                            try buildShortCircuitBody(ctx, blk_idx, else_blk, then_blk, &outer_prefix, &cond_body);
+                        } else {
+                            try buildShortCircuitBody(ctx, blk_idx, then_blk, else_blk, &outer_prefix, &cond_body);
+                        }
 
                         // Emit all remaining instructions before the consumed short-circuit chain.
                         try rewritePrefixInsts(ctx, outer_prefix, out_body);
