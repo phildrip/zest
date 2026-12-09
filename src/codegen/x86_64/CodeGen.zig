@@ -174733,6 +174733,91 @@ fn genUnwrapErrUnionPayloadMir(
 
         const payload_off: u31 = @intCast(codegen.errUnionPayloadOffset(payload_ty, zcu));
         switch (err_union) {
+            // Never return `.undef` to downstream ok-path lowering (`genCondBrMir`,
+            // `Temp.getLimb`, `Temp.toLea`, `Temp.getOffset` cannot accept `.undef`).
+            // Allocate a zero-instruction scratch frame slot instead, which every
+            // x86_64 lowering path accepts uniformly.
+            .undef => break :result .{ .load_frame = .{
+                .index = try self.allocFrameIndex(.initSpill(payload_ty, zcu)),
+            } },
+            .immediate => |imm| {
+                // Constant error-unions with runtime payloads normally lower to `.load_uav`,
+                // but handle `.immediate` defensively. First check whether the embedded
+                // error tag is non-zero (ok-path statically unreachable): return a zero-inst
+                // scratch frame slot so any payload type (including non-packed structs or
+                // non-pointer optionals) lowers cleanly without calling `Type.bitSize`.
+                const err_bit_off: u64 = codegen.errUnionErrorOffset(payload_ty, zcu) * 8;
+                const err_bits = Type.anyerror.bitSize(zcu);
+                const err_mask: u64 = if (err_bits >= 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(err_bits)) - 1;
+                if (!err_union_ty.errorUnionSet(zcu).errorSetIsEmpty(zcu) and
+                    err_bit_off + err_bits <= 64 and
+                    ((imm >> @as(u6, @intCast(err_bit_off))) & err_mask) != 0)
+                {
+                    break :result .{ .load_frame = .{
+                        .index = try self.allocFrameIndex(.initSpill(payload_ty, zcu)),
+                    } };
+                }
+                // Guard `Type.bitSize` to GP-representable scalar types (`Type.bitSize`
+                // asserts `isPtrAtRuntime` on pointer/optional and `unreachable` on
+                // non-packed aggregates / error unions), and check the full bit range
+                // `payload_bit_off + payload_bits <= 64` in `u64` to avoid overflow/truncation.
+                const is_scalar_gp_bits = switch (payload_ty.zigTypeTag(zcu)) {
+                    .bool, .int, .@"enum", .error_set => true,
+                    .pointer, .optional => payload_ty.isPtrAtRuntime(zcu),
+                    .@"struct", .@"union" => payload_ty.containerLayout(zcu) == .@"packed",
+                    else => false,
+                };
+                if (!is_scalar_gp_bits or !self.regSetForType(payload_ty).supersetOf(abi.RegisterClass.gp)) {
+                    return self.fail("TODO implement genUnwrapErrUnionPayloadMir for {f}", .{err_union});
+                }
+                const payload_bits = payload_ty.bitSize(zcu);
+                const payload_bit_off: u64 = @as(u64, payload_off) * 8;
+                if (payload_bit_off + payload_bits > 64) {
+                    return self.fail("TODO implement genUnwrapErrUnionPayloadMir for {f}", .{err_union});
+                }
+                const shifted = imm >> @as(u6, @intCast(payload_bit_off));
+                const mask: u64 = if (payload_bits == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(payload_bits)) - 1;
+                var val = shifted & mask;
+                const is_signed_int_repr = switch (payload_ty.zigTypeTag(zcu)) {
+                    .int, .@"enum" => payload_ty.intInfo(zcu).signedness == .signed,
+                    .@"struct", .@"union" => payload_ty.containerLayout(zcu) == .@"packed" and
+                        payload_ty.intInfo(zcu).signedness == .signed,
+                    else => false,
+                };
+                if (is_signed_int_repr and payload_bits > 0 and payload_bits < 64) {
+                    const sign_bit = @as(u64, 1) << @as(u6, @intCast(payload_bits - 1));
+                    if ((val & sign_bit) != 0) val |= ~mask;
+                }
+                break :result .{ .immediate = val };
+            },
+            .load_uav => |uav| {
+                // Constant error-union stored in rodata (UAV): unwrap directly from its
+                // InternPool value so `genTry` works even when outer-block liveness prevents
+                // AIR folding from removing `try` on a constant error-union.
+                const ip = &zcu.intern_pool;
+                if (uav.val == .undef or ip.isUndef(uav.val)) {
+                    break :result .{ .load_frame = .{
+                        .index = try self.allocFrameIndex(.initSpill(payload_ty, zcu)),
+                    } };
+                }
+                switch (ip.indexToKey(uav.val)) {
+                    .error_union => |eu| switch (eu.val) {
+                        .payload => |payload_ip| {
+                            const mcv = try self.lowerValue(.fromInterned(payload_ip));
+                            break :result if (mcv == .undef)
+                                .{ .load_frame = .{
+                                    .index = try self.allocFrameIndex(.initSpill(payload_ty, zcu)),
+                                } }
+                            else
+                                mcv;
+                        },
+                        .err_name => break :result .{ .load_frame = .{
+                            .index = try self.allocFrameIndex(.initSpill(payload_ty, zcu)),
+                        } },
+                    },
+                    else => return self.fail("TODO implement genUnwrapErrUnionPayloadMir for {f}", .{err_union}),
+                }
+            },
             .load_frame => |frame_addr| break :result .{ .load_frame = .{
                 .index = frame_addr.index,
                 .off = frame_addr.off + payload_off,
@@ -177164,6 +177249,12 @@ fn genTry(
 ) !MCValue {
     const liveness_cond_br = self.liveness.getCondBr(inst);
 
+    // Spill any live EFLAGS instruction *before* `genCondBrMir` can emit an
+    // unconditional `jmp` (e.g. when `isErr`/`isErrPtr` returns `.{ .immediate = 0 }`
+    // for an empty error set or constant-ok error union); otherwise `saveState()`
+    // would emit `setcc` after the `jmp` inside the skipped region.
+    try self.spillEflagsIfOccupied();
+
     const operand_mcv = try self.resolveInst(operand);
     const is_err_mcv = if (operand_is_ptr)
         try self.isErrPtr(null, operand_ty, operand_mcv)
@@ -177275,6 +177366,31 @@ fn isErr(self: *CodeGen, maybe_inst: ?Air.Inst.Index, eu_ty: Type, eu_mcv: MCVal
     try self.spillEflagsIfOccupied();
 
     const err_off: u31 = @intCast(codegen.errUnionErrorOffset(eu_ty.errorUnionPayload(zcu), zcu));
+    // Constant error-union MCValues (produced when AIR optimization propagates an
+    // interned `.error_union` into a `try` whose dead branch cannot be dropped due to
+    // outer-block liveness invariants) resolve directly to a boolean immediate.
+    switch (eu_mcv) {
+        .undef => return .{ .immediate = 0 },
+        .immediate => |imm| {
+            const err_bit_off: u64 = @as(u64, err_off) * 8;
+            const err_bits = Type.anyerror.bitSize(zcu);
+            if (err_bit_off + err_bits <= 64) {
+                const err_mask: u64 = if (err_bits >= 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(err_bits)) - 1;
+                const err_code = (imm >> @as(u6, @intCast(err_bit_off))) & err_mask;
+                return .{ .immediate = @intFromBool(err_code != 0) };
+            }
+        },
+        .load_uav => |uav| {
+            const ip = &zcu.intern_pool;
+            if (uav.val == .undef or ip.isUndef(uav.val)) return .{ .immediate = 0 };
+            switch (ip.indexToKey(uav.val)) {
+                .error_union => |eu| return .{ .immediate = @intFromBool(eu.val == .err_name) },
+                else => {},
+            }
+        },
+        else => {},
+    }
+
     switch (eu_mcv) {
         .register => |reg| {
             const eu_lock = self.register_manager.lockReg(reg);
@@ -177303,6 +177419,20 @@ fn isErr(self: *CodeGen, maybe_inst: ?Air.Inst.Index, eu_ty: Type, eu_mcv: MCVal
             } },
             .{ .immediate = 0 },
         ),
+        .load_uav => |uav| {
+            // Load into a tmp GP register via `mov` before comparing because `Emit.zig`
+            // only permits `.lea`/`.mov` for PIC symbol relocations (not `cmp [uav], imm`).
+            const tmp_reg = try self.register_manager.allocReg(null, abi.RegisterClass.gp);
+            const err_size = self.memSize(.anyerror, .general_purpose);
+            try self.asmRegisterMemory(.{ ._, .mov }, tmp_reg.toSize(err_size, self.target), .{
+                .base = .{ .uav = uav },
+                .mod = .{ .rm = .{
+                    .size = err_size,
+                    .disp = err_off,
+                } },
+            });
+            try self.genBinOpMir(.{ ._, .cmp }, .anyerror, .{ .register = tmp_reg }, .{ .immediate = 0 });
+        },
         else => return self.fail("TODO implement isErr for {f}", .{eu_mcv}),
     }
 

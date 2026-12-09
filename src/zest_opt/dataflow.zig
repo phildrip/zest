@@ -4393,6 +4393,37 @@ fn forwardBody(
                         continue;
                     }
                 }
+                // Fold `try` / `try_cold` when operand is a known error (interned `.error_union`
+                // with `.err_name`, or `wrap_errunion_err`): splice `try_else` directly and drop
+                // the unreachable fallthrough tail when `canSafelyDropTails` preserves all
+                // outer-block Air.Liveness branch-target invariants.
+                const is_known_err: bool = blk: {
+                    if (operand.toInterned()) |op_ip| {
+                        if (op_ip != .undef and op_ip != .unreachable_value and !ip.isUndef(op_ip)) {
+                            switch (ip.indexToKey(op_ip)) {
+                                .error_union => |eu| break :blk (eu.val == .err_name),
+                                else => {},
+                            }
+                        }
+                    } else if (operand.toIndexAllowNone()) |op_idx| {
+                        if (tags[@backingInt(op_idx)] == .wrap_errunion_err) {
+                            break :blk true;
+                        }
+                    }
+                    break :blk false;
+                };
+                if (is_known_err and try_else.len > 0 and
+                    opt.isTerminatorOrNoReturn(try_else[try_else.len - 1]) and
+                    try opt.canSafelyDropTails(try_else, body[bi + 1 ..]))
+                {
+                    try opt.folded_branches.put(opt.gpa, inst, .try_else);
+                    opt.any_structural_change = true;
+                    const saved_base = opt.active_tails_base;
+                    opt.active_tails_base = opt.active_tails.items.len;
+                    defer opt.active_tails_base = saved_base;
+                    _ = try opt.forwardBody(try_else, known, last_store, field_known, field_last_store, agg_field_known, mem_loads, ranges);
+                    return true;
+                }
                 last_store.clearRetainingCapacity();
                 field_last_store.clearRetainingCapacity();
                 mem_loads.last_mem_store = null;
@@ -4623,6 +4654,7 @@ fn getFoldedBranchBody(opt: *const DataflowCtx, inst: Air.Inst.Index, fb: Folded
             while (it.next()) |_| {}
             break :blk it.elseBody();
         },
+        .try_else => opt.air.unwrapTry(inst).else_body,
     };
 }
 

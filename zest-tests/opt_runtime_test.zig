@@ -8253,3 +8253,193 @@ test "zest-f35.1: vector-index ptr_cast aliasing, inlined 1-elem/N-elem @splat, 
     // 3. Cross-error-set constant `cmp_eq`, `cmp_neq`, and `switch_br`.
     try testing.expect(testCrossErrorSetConstFold());
 }
+
+// ============================================================================
+// Cluster B (Constant Error-Union `try` / `unwrap_errunion_err` / `defer`) (zest-f35.2)
+// ============================================================================
+
+fn cbGetVoidErr() !void {
+    return error.ClusterBFail;
+}
+
+noinline fn cbTryIfElseVoidErr() !void {
+    var a: u8 = 'c';
+    _ = &a;
+    try if (a == 'a') cbGetVoidErr() else if (a == 'b') cbGetVoidErr() else cbGetVoidErr();
+}
+
+const CbFoo = struct { a: i32 };
+
+fn cbGetOptFooErr() anyerror!?CbFoo {
+    return error.ClusterBOptFail;
+}
+
+noinline fn cbTryOptFooOrelse() !i32 {
+    const x: CbFoo = (try cbGetOptFooErr()) orelse return error.ClusterBOther;
+    return x.a;
+}
+
+fn cbGetOkU32() anyerror!u32 {
+    return 12345;
+}
+
+noinline fn cbTryConstOkNested() !u32 {
+    var flag: bool = true;
+    _ = &flag;
+    return if (flag) try cbGetOkU32() else 0;
+}
+
+fn cbRunDefers(x: bool, log: *[3]u8, idx: *usize) !bool {
+    idx.* = 0;
+    defer {
+        log[idx.*] = 'a';
+        idx.* += 1;
+    }
+    errdefer {
+        log[idx.*] = 'b';
+        idx.* += 1;
+    }
+    defer {
+        log[idx.*] = 'c';
+        idx.* += 1;
+    }
+    return if (x) x else error.ClusterBFalse;
+}
+
+test "zest-f35.2: constant error-union try (void/payload/defer) and unwrap_errunion_err" {
+    try testing.expectError(error.ClusterBFail, cbTryIfElseVoidErr());
+    try testing.expectError(error.ClusterBOptFail, cbTryOptFooOrelse());
+    try testing.expectEqual(@as(u32, 12345), try cbTryConstOkNested());
+
+    var log: [3]u8 = undefined;
+    var idx: usize = 0;
+    try testing.expect(cbRunDefers(true, &log, &idx) catch unreachable);
+    try testing.expectEqual(@as(usize, 2), idx);
+    try testing.expectEqualSlices(u8, "ca", log[0..2]);
+
+    const ok = cbRunDefers(false, &log, &idx) catch |err| blk: {
+        try testing.expectEqual(error.ClusterBFalse, err);
+        break :blk true;
+    };
+    try testing.expect(ok);
+    try testing.expectEqual(@as(usize, 3), idx);
+    try testing.expectEqualSlices(u8, "cba", log[0..3]);
+}
+
+// Adversarial regressions for zest-f35.2:
+// 1. Un-folded constant-error `try` feeding `cond_br` (bool), `slice_len` ([]const u8), and `load` (*const u32).
+// 2. Live EFLAGS across an un-folded constant-ok `try` (spillEflagsIfOccupied must precede jmp).
+// 3. `inline fn` with adhoc inferred error set (`!void`) receiving a constant error union.
+
+fn cbGetBoolErr() anyerror!bool {
+    return error.ClusterBBoolFail;
+}
+
+fn cbGetSliceErr() anyerror![]const u8 {
+    return error.ClusterBSliceFail;
+}
+
+fn cbGetPtrErr() anyerror!*const u32 {
+    return error.ClusterBPtrFail;
+}
+
+noinline fn cbUnfoldedConstErrCondBr(cond: bool) !u32 {
+    const x: u32 = blk: {
+        if (cond) {
+            if (try cbGetBoolErr()) break :blk 1 else break :blk 2;
+        } else break :blk 3;
+    };
+    return x;
+}
+
+noinline fn cbUnfoldedConstErrSlice(cond: bool) !usize {
+    const x: usize = blk: {
+        if (cond) {
+            break :blk (try cbGetSliceErr()).len;
+        } else break :blk 7;
+    };
+    return x;
+}
+
+noinline fn cbUnfoldedConstErrPtr(cond: bool) !u32 {
+    const x: u32 = blk: {
+        if (cond) {
+            break :blk (try cbGetPtrErr()).*;
+        } else break :blk 9;
+    };
+    return x;
+}
+
+noinline fn cbLiveEflagsAcrossConstOkTry(a: u32, b: u32, cond: bool) !u32 {
+    const lt = a < b;
+    const x: u32 = blk: {
+        if (cond) {
+            break :blk try cbGetOkU32();
+        } else break :blk 0;
+    };
+    return if (lt) x +% 1 else x +% 2;
+}
+
+inline fn cbInlineIesHelper(eu: anyerror!void) !void {
+    try eu;
+}
+
+noinline fn cbCallInlineIesConstErr() !void {
+    var cond: bool = true;
+    _ = &cond;
+    const eu: anyerror!void = if (cond) error.ClusterBInlineIes else {};
+    try cbInlineIesHelper(eu);
+}
+
+const CbSmallPair = struct { a: u8, b: u8 };
+
+fn cbGetSmallOptU8Err() error{Fail}!?u8 {
+    return error.Fail;
+}
+
+fn cbGetSmallStructErr() error{Fail}!CbSmallPair {
+    return error.Fail;
+}
+
+noinline fn cbUnfoldedConstErrSmallOptU8(cond: bool) error{Fail}!u8 {
+    const x: u8 = blk: {
+        if (cond) {
+            break :blk (try cbGetSmallOptU8Err()) orelse 99;
+        } else break :blk 11;
+    };
+    return x;
+}
+
+noinline fn cbUnfoldedConstErrSmallStruct(cond: bool) error{Fail}!u8 {
+    const x: u8 = blk: {
+        if (cond) {
+            const p = try cbGetSmallStructErr();
+            break :blk p.a +% p.b;
+        } else break :blk 22;
+    };
+    return x;
+}
+
+test "zest-f35.2 adversarial: unfolded const-err try uses, live eflags across const-ok try, inline IES error_cast" {
+    try testing.expectError(error.ClusterBBoolFail, cbUnfoldedConstErrCondBr(true));
+    try testing.expectEqual(@as(u32, 3), try cbUnfoldedConstErrCondBr(false));
+
+    try testing.expectError(error.ClusterBSliceFail, cbUnfoldedConstErrSlice(true));
+    try testing.expectEqual(@as(usize, 7), try cbUnfoldedConstErrSlice(false));
+
+    try testing.expectError(error.ClusterBPtrFail, cbUnfoldedConstErrPtr(true));
+    try testing.expectEqual(@as(u32, 9), try cbUnfoldedConstErrPtr(false));
+
+    try testing.expectError(error.Fail, cbUnfoldedConstErrSmallOptU8(true));
+    try testing.expectEqual(@as(u8, 11), try cbUnfoldedConstErrSmallOptU8(false));
+
+    try testing.expectError(error.Fail, cbUnfoldedConstErrSmallStruct(true));
+    try testing.expectEqual(@as(u8, 22), try cbUnfoldedConstErrSmallStruct(false));
+
+    try testing.expectEqual(@as(u32, 12346), try cbLiveEflagsAcrossConstOkTry(1, 2, true));
+    try testing.expectEqual(@as(u32, 12347), try cbLiveEflagsAcrossConstOkTry(5, 2, true));
+    try testing.expectEqual(@as(u32, 1), try cbLiveEflagsAcrossConstOkTry(1, 2, false));
+    try testing.expectEqual(@as(u32, 2), try cbLiveEflagsAcrossConstOkTry(5, 2, false));
+
+    try testing.expectError(error.ClusterBInlineIes, cbCallInlineIesConstErr());
+}

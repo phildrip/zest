@@ -17,6 +17,8 @@ pub const FoldedBranch = union(enum) {
     cond_else,
     switch_case: u32,
     switch_else,
+    /// Constant-error `try` / `try_cold`: always enters `else_body` and truncates the fallthrough tail.
+    try_else,
 };
 
 pub fn isWeakExternPtr(ip: *const InternPool, idx: InternPool.Index) bool {
@@ -873,10 +875,63 @@ pub fn tryFoldAlgebraic(opt: *const DataflowCtx, inst: Air.Inst.Index) Allocator
         },
         .unwrap_errunion_err => {
             const ty_op = data.ty_op;
-            if (ty_op.operand.toIndexAllowNone()) |op_idx| {
+            if (ty_op.operand.toInterned()) |op_ip| {
+                if (op_ip != .undef and op_ip != .unreachable_value and !ip.isUndef(op_ip)) {
+                    switch (ip.indexToKey(op_ip)) {
+                        .error_union => |eu| switch (eu.val) {
+                            .err_name => |err_name| {
+                                // Only fold when the destination type is a concrete/resolved error set
+                                // matching the operand's error set (never `.adhoc_inferred_error_set_type`),
+                                // guaranteeing `err_name` is a valid member of `ty_op.ty`.
+                                if (ty_op.ty.toIntern() != .adhoc_inferred_error_set_type and
+                                    ty_op.ty.zigTypeTag(zcu) == .error_set and
+                                    ty_op.ty.toIntern() == opt.air.typeOf(ty_op.operand, ip).errorUnionSet(zcu).toIntern())
+                                {
+                                    const err_ip = try opt.pt.intern(.{ .err = .{
+                                        .ty = ty_op.ty.toIntern(),
+                                        .name = err_name,
+                                    } });
+                                    return Air.internedToRef(err_ip);
+                                }
+                            },
+                            .payload => {},
+                        },
+                        else => {},
+                    }
+                }
+            } else if (ty_op.operand.toIndexAllowNone()) |op_idx| {
                 if (opt.air.instructions.items(.tag)[@backingInt(op_idx)] == .wrap_errunion_err) {
                     const res = opt.air.instructions.items(.data)[@backingInt(op_idx)].ty_op.operand;
                     if (opt.air.typeOf(res, ip).toIntern() == ty_op.ty.toIntern()) return res;
+                }
+            }
+        },
+        .error_cast => {
+            const ty_op = data.ty_op;
+            // Same-type error_cast is a no-op for both error sets and error unions.
+            if (opt.air.typeOf(ty_op.operand, ip).toIntern() == ty_op.ty.toIntern()) {
+                return ty_op.operand;
+            }
+            // Fold constant error-set casts only when `errorSetHasField` confirms
+            // membership, preserving ReleaseSafe panics on invalid `@errorCast`.
+            // Guard against `.adhoc_inferred_error_set_type` (emitted inside `inline fn`
+            // bodies with `!T` return type), which `Type.errorSetHasField` does not handle.
+            if (ty_op.ty.toIntern() != .adhoc_inferred_error_set_type and
+                ty_op.ty.zigTypeTag(zcu) == .error_set)
+            {
+                if (ty_op.operand.toInterned()) |op_ip| {
+                    if (op_ip != .undef and op_ip != .unreachable_value and !ip.isUndef(op_ip)) {
+                        switch (ip.indexToKey(op_ip)) {
+                            .err => |e| if (ty_op.ty.errorSetHasField(e.name, zcu)) {
+                                const err_ip = try opt.pt.intern(.{ .err = .{
+                                    .ty = ty_op.ty.toIntern(),
+                                    .name = e.name,
+                                } });
+                                return Air.internedToRef(err_ip);
+                            },
+                            else => {},
+                        }
+                    }
                 }
             }
         },
