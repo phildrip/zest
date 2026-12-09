@@ -351,6 +351,70 @@ fn tryRegisterCandidate(ctx: *SroaCtx, alloc_idx: Air.Inst.Index) Allocator.Erro
     try ctx.candidates.put(ctx.gpa, alloc_idx, info);
 }
 
+/// Returns true if `ptr_cast(dst_ty, src_ref)` on a pointer derived from a single split
+/// field/element of `info` is guaranteed to remain strictly within that standalone split
+/// field/element `.alloc` (never widening into sibling fields/elements, never forging a
+/// many/C pointer across a contiguous array or `extern` struct, and never assuming stricter
+/// alignment than `src_ref` already carries).
+fn isDerivedPtrCastSafe(
+    zcu: *Zcu,
+    air: *const Air,
+    src_ref: Air.Inst.Ref,
+    dst_ty: Type,
+    info: CandidateInfo,
+) bool {
+    const ip = &zcu.intern_pool;
+    const src_ty = air.typeOf(src_ref, ip);
+    if (src_ty.zigTypeTag(zcu) != .pointer) return false;
+
+    const src_info = src_ty.ptrInfo(zcu);
+    const dst_info = dst_ty.ptrInfo(zcu);
+    const src_child = src_ty.childType(zcu);
+    const dst_child = dst_ty.childType(zcu);
+    // Guard opaque, zero-sized, and SPIR-V pointees before calling `ptrAlignment`/`abiSize`:
+    // `abiSize` hits `unreachable` on `.anyopaque`/`.opaque_type`/`.spirv_type`, and
+    // size-erased pointees (like `*anyopaque` or `*void`) cannot bound downstream casts safely.
+    if (src_info.packed_offset.host_size == 0) {
+        if (!src_child.hasRuntimeBits(zcu) or ip.indexToKey(src_child.toIntern()) == .spirv_type) return false;
+    }
+    if (dst_info.packed_offset.host_size == 0) {
+        if (!dst_child.hasRuntimeBits(zcu) or ip.indexToKey(dst_child.toIntern()) == .spirv_type) return false;
+    }
+    if (dst_ty.ptrAlignment(zcu).compare(.gt, src_ty.ptrAlignment(zcu))) return false;
+
+    const is_auto_struct = !info.is_array and info.struct_ty.containerLayout(zcu) == .auto;
+    const src_size = src_ty.ptrSize(zcu);
+    const dst_size = dst_ty.ptrSize(zcu);
+    const src_bytes: u64 = if (src_info.packed_offset.host_size != 0)
+        src_info.packed_offset.host_size
+    else
+        src_child.abiSize(zcu);
+    const dst_bytes: u64 = if (dst_info.packed_offset.host_size != 0)
+        dst_info.packed_offset.host_size
+    else
+        dst_child.abiSize(zcu);
+
+    return switch (dst_size) {
+        .one => switch (src_size) {
+            .one => dst_bytes <= src_bytes,
+            .many, .c => is_auto_struct and dst_bytes <= src_bytes,
+            .slice => false,
+        },
+        .many, .c => blk: {
+            // Arrays and `extern` structs have guaranteed contiguous sibling layout, so
+            // casting an element/field pointer to a many/C pointer allows legal pointer
+            // arithmetic into sibling elements/fields (which SROA would break).
+            if (!is_auto_struct) break :blk false;
+            break :blk switch (src_size) {
+                .one => src_ty.childType(zcu).zigTypeTag(zcu) == .array and dst_bytes <= src_bytes,
+                .many, .c => dst_bytes <= src_bytes,
+                .slice => false,
+            };
+        },
+        .slice => false,
+    };
+}
+
 fn scanBody(ctx: *SroaCtx, body: []const Air.Inst.Index) Allocator.Error!void {
     const zcu = ctx.pt.zcu;
     const ip = &zcu.intern_pool;
@@ -452,15 +516,21 @@ fn scanBody(ctx: *SroaCtx, body: []const Air.Inst.Index) Allocator.Error!void {
                     if (fold.isPlainPtr(zcu, ty_op.ty) and ty_op.ty.ptrSize(zcu) == .one) {
                         if (ctx.resolveCandidateBase(ty_op.operand)) |alloc_idx| {
                             const info = ctx.candidates.get(alloc_idx).?;
-                            if (ty_op.ty.childType(zcu).toIntern() == info.struct_ty.toIntern()) {
+                            const src_ty = ctx.air.typeOf(ty_op.operand, ip);
+                            if (ty_op.ty.childType(zcu).toIntern() == info.struct_ty.toIntern() and
+                                !ty_op.ty.ptrAlignment(zcu).compare(.gt, src_ty.ptrAlignment(zcu)))
+                            {
                                 try ctx.alias_of.put(ctx.gpa, inst, alloc_idx);
                                 continue;
                             }
                         }
                     }
                     if (ctx.resolveDerivedBase(ty_op.operand)) |alloc_idx| {
-                        try ctx.derived_of.put(ctx.gpa, inst, alloc_idx);
-                        continue;
+                        const info = ctx.candidates.get(alloc_idx).?;
+                        if (isDerivedPtrCastSafe(zcu, ctx.air, ty_op.operand, ty_op.ty, info)) {
+                            try ctx.derived_of.put(ctx.gpa, inst, alloc_idx);
+                            continue;
+                        }
                     }
                 }
                 ctx.markIneligible(ty_op.operand);
@@ -540,8 +610,13 @@ fn scanBody(ctx: *SroaCtx, body: []const Air.Inst.Index) Allocator.Error!void {
                         // field's own split `.alloc`; it cannot escape the parent struct.
                         continue;
                     }
-                    try ctx.derived_of.put(ctx.gpa, inst, alloc_idx);
-                    continue;
+                    // For arrays and `extern` structs, `slice_ptr` yields an unbounded `[*]T`
+                    // that could legally step across contiguous siblings; only keep bounded
+                    // `array_to_slice` inside `derived_of`.
+                    if (tag == .array_to_slice) {
+                        try ctx.derived_of.put(ctx.gpa, inst, alloc_idx);
+                        continue;
+                    }
                 }
                 ctx.markIneligible(op);
             },
@@ -555,11 +630,16 @@ fn scanBody(ctx: *SroaCtx, body: []const Air.Inst.Index) Allocator.Error!void {
                 ctx.markIneligible(extra.rhs);
                 if (ctx.resolveDerivedBase(extra.lhs)) |alloc_idx| {
                     const info = ctx.candidates.get(alloc_idx).?;
-                    if (tag == .slice and !info.is_array and info.struct_ty.containerLayout(zcu) == .auto) {
+                    const is_auto_struct = !info.is_array and info.struct_ty.containerLayout(zcu) == .auto;
+                    if (tag == .slice and is_auto_struct) {
                         continue;
                     }
-                    try ctx.derived_of.put(ctx.gpa, inst, alloc_idx);
-                    continue;
+                    // Unbounded `ptr_add` on a contiguous array/`extern` struct element could step
+                    // into sibling elements/fields that SROA would separate.
+                    if (tag != .ptr_add or is_auto_struct) {
+                        try ctx.derived_of.put(ctx.gpa, inst, alloc_idx);
+                        continue;
+                    }
                 }
                 ctx.markIneligible(extra.lhs);
             },

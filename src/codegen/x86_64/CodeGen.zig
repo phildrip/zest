@@ -180654,6 +180654,7 @@ fn atomicOp(
 
     const val_lock = switch (val_mcv) {
         .register => |reg| self.register_manager.lockReg(reg),
+        .indirect, .register_offset => |reg_off| self.register_manager.lockReg(reg_off.reg),
         else => null,
     };
     defer if (val_lock) |lock| self.register_manager.unlockReg(lock);
@@ -180890,15 +180891,24 @@ fn atomicOp(
                     .disp = ptr_mem.mod.rm.disp + 8,
                 } },
             });
-            const loop: Mir.Inst.Index = @intCast(self.mir_instructions.len);
+            // Materialize and lock the 128-bit operand base register once before the CAS loop:
+            // `.Min`/`.Max` allocates a scratch GPR via `copyToTmpRegister`, which would otherwise
+            // clobber an unlocked base register (e.g. a `.load_uav` constant address materialized
+            // into `%rsi` after constant propagation) right before dereferencing `val_lo_mem`.
             const val_mem_mcv: MCValue = switch (val_mcv) {
                 .memory, .indirect, .load_frame => val_mcv,
                 else => .{ .indirect = .{
                     .reg = try self.copyToTmpRegister(.usize, val_mcv.address()),
                 } },
             };
+            const val_mem_lock = switch (val_mem_mcv) {
+                .indirect => |indirect| self.register_manager.lockReg(indirect.reg),
+                else => null,
+            };
+            defer if (val_mem_lock) |lock| self.register_manager.unlockReg(lock);
             const val_lo_mem = try val_mem_mcv.mem(self, .{ .size = .qword });
             const val_hi_mem = try val_mem_mcv.address().offset(8).deref().mem(self, .{ .size = .qword });
+            const loop: Mir.Inst.Index = @intCast(self.mir_instructions.len);
             if (rmw_op != std.lang.AtomicRmwOp.Xchg) {
                 try self.asmRegisterRegister(.{ ._, .mov }, .rbx, .rax);
                 try self.asmRegisterRegister(.{ ._, .mov }, .rcx, .rdx);

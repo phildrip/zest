@@ -373,11 +373,19 @@ const LowerCtx = struct {
         return .sret;
     }
 
+    /// Returns true if `ty` has signed integer semantics: signed integers, signed-backed
+    /// enums, or packed structs/unions with an explicit signed backing integer (e.g.
+    /// `packed union(i32)`). Keeping this aligned with `mapScalarType` ensures `intConstBits`
+    /// extracts negative `.bitpack` constants via `toSignedInt` rather than `toUnsignedInt`.
     fn isSignedIntType(self: *const LowerCtx, ty: Type) bool {
         const zcu = self.zcu;
         return switch (ty.zigTypeTag(zcu)) {
             .int => ty.intInfo(zcu).signedness == .signed,
             .@"enum" => Type.fromInterned(zcu.intern_pool.loadEnumType(ty.toIntern()).int_tag_type).intInfo(zcu).signedness == .signed,
+            .@"struct", .@"union" => if (ty.containerLayout(zcu) == .@"packed")
+                ty.backingIntType(zcu).intInfo(zcu).signedness == .signed
+            else
+                false,
             else => false,
         };
     }
@@ -410,6 +418,7 @@ const LowerCtx = struct {
             .bitpack => |bp| Value.fromInterned(bp.backing_int_val),
             else => val,
         };
+        if (raw_val.isUndef(zcu)) return self.fail("int_const_undef");
         const raw: u64 = if (self.isSignedIntType(ty))
             @bitCast(raw_val.toSignedInt(zcu))
         else

@@ -792,9 +792,123 @@ fn bodyEndsInUnreach(tags: []const Air.Inst.Tag, body: []const Air.Inst.Index) b
     return body.len > 0 and tags[@backingInt(body[body.len - 1])] == .unreach;
 }
 
+/// Returns true if an interned constant is `undefined` or contains an `undefined`
+/// active payload/field. Inactive optional `null` and error-union error payloads are
+/// excluded so normal error/null-returning helpers stay inlineable.
+fn internedContainsUndefValue(ip: *const InternPool, idx: InternPool.Index, depth: u8) bool {
+    if (ip.isUndef(idx)) return true;
+    if (depth == 0) return true;
+    return switch (ip.indexToKey(idx)) {
+        .undef => true,
+        .bitpack => |bp| internedContainsUndefValue(ip, bp.backing_int_val, depth - 1),
+        .opt => |o| if (o.val == .none) false else internedContainsUndefValue(ip, o.val, depth - 1),
+        .error_union => |eu| switch (eu.val) {
+            .err_name => false,
+            .payload => |p| internedContainsUndefValue(ip, p, depth - 1),
+        },
+        .slice => |s| ip.isUndef(s.ptr) or ip.isUndef(s.len),
+        .un => |u| (u.tag != .none and ip.isUndef(u.tag)) or internedContainsUndefValue(ip, u.val, depth - 1),
+        .aggregate => |agg| switch (agg.storage) {
+            .bytes => false,
+            .elems => |elems| blk: {
+                for (elems) |e| {
+                    if (internedContainsUndefValue(ip, e, depth - 1)) break :blk true;
+                }
+                break :blk false;
+            },
+            .repeated_elem => |e| internedContainsUndefValue(ip, e, depth - 1),
+        },
+        else => false,
+    };
+}
+
+/// Returns true if any `.br` in `body` targeting `target_blk` yields an operand that
+/// may contain `undefined`.
+fn bodyHasUndefBrTo(
+    zcu: *const Zcu,
+    air: *const Air,
+    body: []const Air.Inst.Index,
+    target_blk: Air.Inst.Index,
+    depth: u8,
+) bool {
+    const tags = air.instructions.items(.tag);
+    const datas = air.instructions.items(.data);
+    for (body) |inst| {
+        const bi = @backingInt(inst);
+        switch (tags[bi]) {
+            .br => {
+                const br = datas[bi].br;
+                if (br.block_inst == target_blk and retSafeOperandMayContainUndef(zcu, air, br.operand, depth)) {
+                    return true;
+                }
+            },
+            .block, .loop => if (bodyHasUndefBrTo(zcu, air, air.unwrapBlock(inst).body, target_blk, depth)) return true,
+            .dbg_inline_block => if (bodyHasUndefBrTo(zcu, air, air.unwrapDbgBlock(inst).body, target_blk, depth)) return true,
+            .cond_br => {
+                const cb = air.unwrapCondBr(inst);
+                if (bodyHasUndefBrTo(zcu, air, cb.then_body, target_blk, depth)) return true;
+                if (bodyHasUndefBrTo(zcu, air, cb.else_body, target_blk, depth)) return true;
+            },
+            .switch_br, .loop_switch_br => {
+                const sw = air.unwrapSwitch(inst);
+                var it = sw.iterateCases();
+                while (it.next()) |case| {
+                    if (bodyHasUndefBrTo(zcu, air, case.body, target_blk, depth)) return true;
+                }
+                const eb = it.elseBody();
+                if (eb.len > 0 and bodyHasUndefBrTo(zcu, air, eb, target_blk, depth)) return true;
+            },
+            .@"try", .try_cold => if (bodyHasUndefBrTo(zcu, air, air.unwrapTry(inst).else_body, target_blk, depth)) return true,
+            .try_ptr, .try_ptr_cold => if (bodyHasUndefBrTo(zcu, air, air.unwrapTryPtr(inst).else_body, target_blk, depth)) return true,
+            else => {},
+        }
+    }
+    return false;
+}
+
+/// Returns true if `ref` (the operand of a callee `.ret_safe`) is or may directly produce
+/// an `undefined` value. Because inlining lowers `.ret_safe` to `.br` (which has no `0xaa`
+/// safety-poisoning semantics), such callees must not be inlined so their `ret_safe`
+/// materializes `0xaa` bytes even when the caller has runtime safety disabled.
+fn retSafeOperandMayContainUndef(zcu: *const Zcu, air: *const Air, ref: Air.Inst.Ref, depth: u8) bool {
+    const ip = &zcu.intern_pool;
+    if (ref.toInterned()) |rip| return internedContainsUndefValue(ip, rip, 4);
+    if (depth == 0) return true;
+    const idx = ref.toIndexAllowNone() orelse return false;
+    const bi = @backingInt(idx);
+    const tag = air.instructions.items(.tag)[bi];
+    const data = air.instructions.items(.data)[bi];
+    return switch (tag) {
+        .aggregate_init => blk: {
+            const ty_pl = data.ty_pl;
+            const elem_count: usize = switch (ty_pl.ty.zigTypeTag(zcu)) {
+                .@"struct" => ty_pl.ty.structFieldCount(zcu),
+                .array => @intCast(ty_pl.ty.arrayLen(zcu)),
+                .vector => @intCast(ty_pl.ty.vectorLen(zcu)),
+                else => break :blk true,
+            };
+            const elems: []const Air.Inst.Ref = @ptrCast(air.extra.items[ty_pl.payload..][0..elem_count]);
+            for (elems) |e| {
+                if (retSafeOperandMayContainUndef(zcu, air, e, depth - 1)) break :blk true;
+            }
+            break :blk false;
+        },
+        .slice => blk: {
+            const extra = air.extraData(Air.Bin, data.ty_pl.payload).data;
+            break :blk retSafeOperandMayContainUndef(zcu, air, extra.lhs, depth - 1) or
+                retSafeOperandMayContainUndef(zcu, air, extra.rhs, depth - 1);
+        },
+        .union_init => retSafeOperandMayContainUndef(zcu, air, air.extraData(Air.UnionInit, data.ty_pl.payload).data.init, depth - 1),
+        .splat, .wrap_optional, .wrap_errunion_payload, .bit_cast, .bit_cast_safe => retSafeOperandMayContainUndef(zcu, air, data.ty_op.operand, depth - 1),
+        .block => bodyHasUndefBrTo(zcu, air, air.unwrapBlock(idx).body, idx, depth - 1),
+        .dbg_inline_block => bodyHasUndefBrTo(zcu, air, air.unwrapDbgBlock(idx).body, idx, depth - 1),
+        else => false,
+    };
+}
+
 fn checkBodyInlineable(
     gpa: Allocator,
-    ip: *const InternPool,
+    zcu: *const Zcu,
     air: *const Air,
     body: []const Air.Inst.Index,
     self_func: InternPool.Index,
@@ -808,6 +922,7 @@ fn checkBodyInlineable(
     has_loop: *bool,
     direct_callees: *std.ArrayListUnmanaged(InternPool.Index),
 ) Allocator.Error!bool {
+    const ip = &zcu.intern_pool;
     const tags = air.instructions.items(.tag);
     const datas = air.instructions.items(.data);
     for (body) |inst| {
@@ -821,7 +936,11 @@ fn checkBodyInlineable(
         }
         switch (tag) {
             .arg => arg_count.* += 1,
-            .ret, .ret_safe, .ret_load => ret_count.* += 1,
+            .ret, .ret_load => ret_count.* += 1,
+            .ret_safe => {
+                if (retSafeOperandMayContainUndef(zcu, air, datas[@backingInt(inst)].un_op, 4)) return false;
+                ret_count.* += 1;
+            },
             .memcpy, .memmove, .memset, .memset_safe => {
                 has_any_call.* = true;
                 if (!in_cold) has_hot_call.* = true;
@@ -855,14 +974,14 @@ fn checkBodyInlineable(
                 }
             },
             .block => {
-                if (!try checkBodyInlineable(gpa, ip, air, air.unwrapBlock(inst).body, self_func, in_cold, hot_non_dbg_len, arg_count, ret_count, has_indirect_call, has_any_call, has_hot_call, has_loop, direct_callees)) return false;
+                if (!try checkBodyInlineable(gpa, zcu, air, air.unwrapBlock(inst).body, self_func, in_cold, hot_non_dbg_len, arg_count, ret_count, has_indirect_call, has_any_call, has_hot_call, has_loop, direct_callees)) return false;
             },
             .loop => {
                 has_loop.* = true;
-                if (!try checkBodyInlineable(gpa, ip, air, air.unwrapBlock(inst).body, self_func, in_cold, hot_non_dbg_len, arg_count, ret_count, has_indirect_call, has_any_call, has_hot_call, has_loop, direct_callees)) return false;
+                if (!try checkBodyInlineable(gpa, zcu, air, air.unwrapBlock(inst).body, self_func, in_cold, hot_non_dbg_len, arg_count, ret_count, has_indirect_call, has_any_call, has_hot_call, has_loop, direct_callees)) return false;
             },
             .dbg_inline_block => {
-                if (!try checkBodyInlineable(gpa, ip, air, air.unwrapDbgBlock(inst).body, self_func, in_cold, hot_non_dbg_len, arg_count, ret_count, has_indirect_call, has_any_call, has_hot_call, has_loop, direct_callees)) return false;
+                if (!try checkBodyInlineable(gpa, zcu, air, air.unwrapDbgBlock(inst).body, self_func, in_cold, hot_non_dbg_len, arg_count, ret_count, has_indirect_call, has_any_call, has_hot_call, has_loop, direct_callees)) return false;
             },
             .cond_br => {
                 const header = air.extraData(Air.CondBr, datas[@backingInt(inst)].pl_op.payload).data;
@@ -878,24 +997,24 @@ fn checkBodyInlineable(
                         else => {},
                     }
                 }
-                if (!try checkBodyInlineable(gpa, ip, air, cb.then_body, self_func, then_cold, hot_non_dbg_len, arg_count, ret_count, has_indirect_call, has_any_call, has_hot_call, has_loop, direct_callees)) return false;
-                if (!try checkBodyInlineable(gpa, ip, air, cb.else_body, self_func, else_cold, hot_non_dbg_len, arg_count, ret_count, has_indirect_call, has_any_call, has_hot_call, has_loop, direct_callees)) return false;
+                if (!try checkBodyInlineable(gpa, zcu, air, cb.then_body, self_func, then_cold, hot_non_dbg_len, arg_count, ret_count, has_indirect_call, has_any_call, has_hot_call, has_loop, direct_callees)) return false;
+                if (!try checkBodyInlineable(gpa, zcu, air, cb.else_body, self_func, else_cold, hot_non_dbg_len, arg_count, ret_count, has_indirect_call, has_any_call, has_hot_call, has_loop, direct_callees)) return false;
             },
             .switch_br, .loop_switch_br => {
                 if (tag == .loop_switch_br) has_loop.* = true;
                 const sw = air.unwrapSwitch(inst);
                 var it = sw.iterateCases();
                 while (it.next()) |case| {
-                    if (!try checkBodyInlineable(gpa, ip, air, case.body, self_func, in_cold, hot_non_dbg_len, arg_count, ret_count, has_indirect_call, has_any_call, has_hot_call, has_loop, direct_callees)) return false;
+                    if (!try checkBodyInlineable(gpa, zcu, air, case.body, self_func, in_cold, hot_non_dbg_len, arg_count, ret_count, has_indirect_call, has_any_call, has_hot_call, has_loop, direct_callees)) return false;
                 }
                 const eb = it.elseBody();
-                if (eb.len > 0 and !try checkBodyInlineable(gpa, ip, air, eb, self_func, in_cold, hot_non_dbg_len, arg_count, ret_count, has_indirect_call, has_any_call, has_hot_call, has_loop, direct_callees)) return false;
+                if (eb.len > 0 and !try checkBodyInlineable(gpa, zcu, air, eb, self_func, in_cold, hot_non_dbg_len, arg_count, ret_count, has_indirect_call, has_any_call, has_hot_call, has_loop, direct_callees)) return false;
             },
             .@"try", .try_cold => {
-                if (!try checkBodyInlineable(gpa, ip, air, air.unwrapTry(inst).else_body, self_func, true, hot_non_dbg_len, arg_count, ret_count, has_indirect_call, has_any_call, has_hot_call, has_loop, direct_callees)) return false;
+                if (!try checkBodyInlineable(gpa, zcu, air, air.unwrapTry(inst).else_body, self_func, true, hot_non_dbg_len, arg_count, ret_count, has_indirect_call, has_any_call, has_hot_call, has_loop, direct_callees)) return false;
             },
             .try_ptr, .try_ptr_cold => {
-                if (!try checkBodyInlineable(gpa, ip, air, air.unwrapTryPtr(inst).else_body, self_func, true, hot_non_dbg_len, arg_count, ret_count, has_indirect_call, has_any_call, has_hot_call, has_loop, direct_callees)) return false;
+                if (!try checkBodyInlineable(gpa, zcu, air, air.unwrapTryPtr(inst).else_body, self_func, true, hot_non_dbg_len, arg_count, ret_count, has_indirect_call, has_any_call, has_hot_call, has_loop, direct_callees)) return false;
             },
             else => {},
         }
@@ -941,7 +1060,7 @@ fn classifyAndCloneCalleeAir(pt: Zcu.PerThread, func_index: InternPool.Index, ai
     var has_loop = false;
     var direct_callees_list: std.ArrayListUnmanaged(InternPool.Index) = .empty;
     defer direct_callees_list.deinit(gpa);
-    if (!try checkBodyInlineable(gpa, ip, air, air.getMainBody(), func_index, false, &hot_non_dbg_len, &arg_count, &ret_count, &has_indirect_call, &has_any_call, &has_hot_call, &has_loop, &direct_callees_list)) return reject_entry;
+    if (!try checkBodyInlineable(gpa, zcu, air, air.getMainBody(), func_index, false, &hot_non_dbg_len, &arg_count, &ret_count, &has_indirect_call, &has_any_call, &has_hot_call, &has_loop, &direct_callees_list)) return reject_entry;
     if (non_dbg_len > MAX_CONST_ARG_INLINE_INSTS and hot_non_dbg_len > MAX_SAFE_CONST_ARG_HOT_INSTS) return reject_entry;
     // A non-noreturn `.block` MUST be targeted by at least one `.br` (from a callee `.ret`/`.ret_safe`/`.ret_load`),
     // otherwise `Air.Liveness` rejects it as an unterminated block. Skip callees whose body never returns

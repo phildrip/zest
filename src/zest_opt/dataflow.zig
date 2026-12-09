@@ -149,7 +149,9 @@ pub fn runDataflowPass(
         .air_instructions = air.instructions.toMultiArrayList(),
         .strip_dbg_locals = (opt_mode != .debug),
         .flatten_dbg_inline = (opt_mode == .fast or opt_mode == .small),
-        .preserve_safe_undef = (opt_mode == .safe),
+        // Always preserve `store_safe(..., undefined)` `0xaa` poisoning: in `.fast`/`.small`
+        // modes Sema only emits `.store_safe` inside explicit `@setRuntimeSafety(true)` scopes.
+        .preserve_safe_undef = true,
         .is_zest = is_zest,
         .repl = repl,
         .dead = dead,

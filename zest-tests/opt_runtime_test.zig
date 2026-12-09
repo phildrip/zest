@@ -8443,3 +8443,151 @@ test "zest-f35.2 adversarial: unfolded const-err try uses, live eflags across co
 
     try testing.expectError(error.ClusterBInlineIes, cbCallInlineIesConstErr());
 }
+
+// ============================================================================
+// Cluster C (`zest-f35.3`): SROA derived ptr_cast, 128-bit atomicRmw Min/Max,
+// packed union/struct signed backing int, and ret_safe(undefined) 0xaa poison
+// ============================================================================
+
+noinline fn ccReadWidenedBytes(b: u8) u32 {
+    var bytes align(4) = [_]u8{ b, b, b, b };
+    const ptr = @as(*u32, @ptrCast(&bytes[0]));
+    return ptr.*;
+}
+
+noinline fn ccElementManyPtrStep() i32 {
+    var cases: [2][2]i32 = .{ .{ 10, 20 }, .{ 30, 40 } };
+    const many = @as([*][2]i32, @ptrCast(&cases[0]));
+    const items: []i32 = &many[1];
+    return items[0] + items[1];
+}
+
+noinline fn ccExternStructSiblingPtr(a: u32, b: u32) u32 {
+    var pair: extern struct { a: u32, b: u32 } = .{ .a = a, .b = b };
+    const many = @as([*]u32, @ptrCast(&pair.a));
+    return many[0] + many[1];
+}
+
+test "zest-f35.3: SROA must not split arrays or extern structs on widening or many-ptr derived ptr_cast" {
+    try testing.expectEqual(@as(u32, 0x33333333), ccReadWidenedBytes(0x33));
+    try testing.expectEqual(@as(i32, 70), ccElementManyPtrStep());
+    try testing.expectEqual(@as(u32, 42), ccExternStructSiblingPtr(17, 25));
+}
+
+noinline fn ccAtomicRmw128ConstMinMax() !void {
+    var xs: i128 align(16) = -100;
+    const prev_max = @atomicRmw(i128, &xs, .Max, @as(i128, 4951760157141521100133367808), .seq_cst);
+    try testing.expectEqual(@as(i128, -100), prev_max);
+    try testing.expectEqual(@as(i128, 4951760157141521100133367808), xs);
+    const prev_min = @atomicRmw(i128, &xs, .Min, @as(i128, -4951760157141521100133367808), .seq_cst);
+    try testing.expectEqual(@as(i128, 4951760157141521100133367808), prev_min);
+    try testing.expectEqual(@as(i128, -4951760157141521100133367808), xs);
+
+    var xu: u128 align(16) = 5;
+    const prev_umax = @atomicRmw(u128, &xu, .Max, @as(u128, 1) << 96, .seq_cst);
+    try testing.expectEqual(@as(u128, 5), prev_umax);
+    try testing.expectEqual(@as(u128, 1) << 96, xu);
+}
+
+test "zest-f35.3: 128-bit atomicRmw Min/Max with propagated constant operand" {
+    try ccAtomicRmw128ConstMinMax();
+}
+
+test "zest-f35.3: packed union and packed struct with negative signed backing integer" {
+    const U = packed union(i32) {
+        raw: i32,
+        halves: packed struct { low: u16, high: u16 },
+        fn check(val: @This()) !void {
+            try testing.expectEqual(@as(i32, -2), @as(i32, @bitCast(val)));
+            try testing.expectEqual(@as(u32, 0xFFFFFFFE), @as(u32, @bitCast(val)));
+            try testing.expectEqual(@as(u16, 0xFFFE), val.halves.low);
+            try testing.expectEqual(@as(u16, 0xFFFF), val.halves.high);
+        }
+    };
+    try U.check(.{ .raw = -2 });
+}
+
+test "zest-f35.3: ret_safe(undefined) preserves 0xaa poison bytes across inlining and ReleaseFast" {
+    const SafeUndef = struct {
+        x: f32,
+        fn getStruct() @This() {
+            @setRuntimeSafety(true);
+            return undefined;
+        }
+        fn getInt() u32 {
+            @setRuntimeSafety(true);
+            return undefined;
+        }
+        fn getLocalInt() u32 {
+            @setRuntimeSafety(true);
+            var v: u32 = undefined;
+            _ = &v;
+            return v;
+        }
+    };
+    try testing.expectEqual(@as(u32, 0xAAAAAAAA), @as(u32, @bitCast(SafeUndef.getStruct().x)));
+    try testing.expectEqual(@as(u32, 0xAAAAAAAA), SafeUndef.getInt());
+    try testing.expectEqual(@as(u32, 0xAAAAAAAA), SafeUndef.getLocalInt());
+}
+
+const CcOpaque = opaque {};
+
+noinline fn ccReadThroughOpaque(p: *const CcOpaque) u32 {
+    const q: *const u32 = @ptrCast(@alignCast(p));
+    return q.*;
+}
+
+noinline fn ccReadThroughAnyopaque(p: *const anyopaque) u32 {
+    const q: *const u32 = @ptrCast(@alignCast(p));
+    return q.*;
+}
+
+noinline fn ccSroaOpaqueCastFieldAndElem(a: u32, b: u32) u32 {
+    var s: struct { a: u32, b: u32 } = .{ .a = a, .b = b };
+    const pa: *const anyopaque = @ptrCast(&s.a);
+    var arr: [2]u32 = .{ a +% 1, b +% 1 };
+    const pb: *const CcOpaque = @ptrCast(&arr[0]);
+    // Chained size-erasing cast (`*align(8) u32` -> `*const anyopaque` -> `*const u64`) across
+    // contiguous array elements must also disqualify SROA.
+    var pair align(8) = [_]u32{ a, b };
+    const p_any: *const anyopaque = @ptrCast(&pair[0]);
+    const p_u64: *const u64 = @ptrCast(@alignCast(p_any));
+    const wide = p_u64.*;
+    const lo: u32 = @truncate(wide);
+    const hi: u32 = @truncate(wide >> 32);
+    return ccReadThroughAnyopaque(pa) +% ccReadThroughOpaque(pb) +% s.b +% arr[1] +% lo +% hi;
+}
+
+test "zest-f35.3 adversarial: SROA derived ptr_cast to *anyopaque and *opaque {} must not panic" {
+    try testing.expectEqual(@as(u32, 10 + 11 + 20 + 21 + 10 + 20), ccSroaOpaqueCastFieldAndElem(10, 20));
+}
+
+fn ccSafeUndefWholeSlice() []u8 {
+    @setRuntimeSafety(true);
+    return undefined;
+}
+
+fn ccSafeUndefZeroLenSlice() []u8 {
+    @setRuntimeSafety(true);
+    return @as([*]u8, undefined)[0..0];
+}
+
+fn ccSafeUndefSplat() [2]u32 {
+    @setRuntimeSafety(true);
+    return @splat(undefined);
+}
+
+test "zest-f35.3 adversarial: ret_safe of .slice and .splat with undefined preserves 0xaa poison" {
+    const expected_ptr: usize = if (@sizeOf(usize) == 8) 0xAAAAAAAAAAAAAAAA else 0xAAAAAAAA;
+    const w = ccSafeUndefWholeSlice();
+    try testing.expectEqual(expected_ptr, @intFromPtr(w.ptr));
+    try testing.expectEqual(expected_ptr, w.len);
+
+    const z = ccSafeUndefZeroLenSlice();
+    try testing.expectEqual(@as(usize, 0), z.len);
+    try testing.expectEqual(expected_ptr, @intFromPtr(z.ptr));
+
+    const arr = ccSafeUndefSplat();
+    try testing.expectEqual(@as(u32, 0xAAAAAAAA), arr[0]);
+    try testing.expectEqual(@as(u32, 0xAAAAAAAA), arr[1]);
+}
