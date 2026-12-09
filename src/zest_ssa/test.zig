@@ -13,6 +13,7 @@ const gvn = @import("gvn.zig");
 const range = @import("range.zig");
 const licm = @import("licm.zig");
 const vec_loop = @import("vec_loop.zig");
+const schedule = @import("schedule.zig");
 const mach = @import("mach.zig");
 const mach_licm = @import("mach_licm.zig");
 const regalloc = @import("regalloc.zig");
@@ -6059,4 +6060,362 @@ test "zest-2m3.4 Neon regressions: F1 (1-succ terminator with use), F2 (scratch 
         }
     };
     try testing.checkAllAllocationFailures(gpa, oomRunner.run, .{});
+}
+
+test "zest-2m3.5: range narrows non-negative int_to_float_u to int_to_float_s (positive and negative)" {
+    const gpa = testing.allocator;
+
+    // Positive: `x & 15` has proven range [0, 15] <= maxInt(i64) -> int_to_float_u becomes int_to_float_s!
+    {
+        var f = Func.init("u2f_narrow_pos", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.ret_types.append(gpa, .f64);
+
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i64);
+        const c15 = try f.addIconst(gpa, bb0, .i64, 15);
+        const m = try f.appendInst(gpa, bb0, .bit_and, .i64, .{ .bin = .{ .a = x, .b = c15 } });
+        const flt = try f.appendInst(gpa, bb0, .int_to_float_u, .f64, .{ .un = .{ .a = m } });
+        _ = try f.addRet(gpa, bb0, &.{flt});
+
+        var c = try Cfg.compute(gpa, &f);
+        defer c.deinit(gpa);
+        _ = try range.run(gpa, &f, &c);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(ir.Opcode.int_to_float_s, f.instConst(flt).op);
+    }
+
+    // Negative: unconstrained `x: i64` may have bit 63 set -> MUST remain int_to_float_u!
+    {
+        var f = Func.init("u2f_narrow_neg", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.ret_types.append(gpa, .f64);
+
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i64);
+        const flt = try f.appendInst(gpa, bb0, .int_to_float_u, .f64, .{ .un = .{ .a = x } });
+        _ = try f.addRet(gpa, bb0, &.{flt});
+
+        var c = try Cfg.compute(gpa, &f);
+        defer c.deinit(gpa);
+        _ = try range.run(gpa, &f, &c);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(ir.Opcode.int_to_float_u, f.instConst(flt).op);
+    }
+}
+
+test "zest-2m3.5: schedule hoists high-latency fdiv chain ahead of independent work while preserving memory order" {
+    const gpa = testing.allocator;
+
+    var f = Func.init("sched_fdiv_kalman", .{ .ptr_bits = 64, .endian = .little });
+    defer f.deinit(gpa);
+    try f.ret_types.append(gpa, .f64);
+
+    const bb0 = try f.addBlock(gpa);
+    const i = try f.addBlockParam(gpa, bb0, .i64);
+    const err_cov = try f.addBlockParam(gpa, bb0, .f64);
+    const q = try f.addBlockParam(gpa, bb0, .f64);
+    const r = try f.addBlockParam(gpa, bb0, .f64);
+    const half = try f.addBlockParam(gpa, bb0, .f64);
+    const base = try f.addBlockParam(gpa, bb0, .f64);
+
+    // Independent low-latency chain placed BEFORE the critical fdiv chain!
+    const c15 = try f.addIconst(gpa, bb0, .i64, 15);
+    const masked = try f.appendInst(gpa, bb0, .bit_and, .i64, .{ .bin = .{ .a = i, .b = c15 } });
+    const z_i = try f.appendInst(gpa, bb0, .int_to_float_s, .f64, .{ .un = .{ .a = masked } });
+    const z_s = try f.appendInst(gpa, bb0, .fmul, .f64, .{ .bin = .{ .a = z_i, .b = half } });
+    const z = try f.appendInst(gpa, bb0, .fadd, .f64, .{ .bin = .{ .a = base, .b = z_s } });
+
+    // Critical high-latency fdiv chain!
+    const pred = try f.appendInst(gpa, bb0, .fadd, .f64, .{ .bin = .{ .a = err_cov, .b = q } });
+    const denom = try f.appendInst(gpa, bb0, .fadd, .f64, .{ .bin = .{ .a = pred, .b = r } });
+    const k = try f.appendInst(gpa, bb0, .fdiv, .f64, .{ .bin = .{ .a = pred, .b = denom } });
+    const res = try f.appendInst(gpa, bb0, .fmul, .f64, .{ .bin = .{ .a = k, .b = z } });
+    _ = try f.addRet(gpa, bb0, &.{res});
+
+    const st = try schedule.run(gpa, &f);
+    try verify_mod.verify(gpa, &f);
+    try testing.expect(st.blocks_scheduled >= 1);
+
+    // Verify `k` (fdiv) is now scheduled BEFORE `z` (the end of the independent chain)!
+    const insts = f.blockConst(bb0).insts.items;
+    var k_pos: usize = 0;
+    var z_pos: usize = 0;
+    for (insts, 0..) |iid, idx| {
+        if (iid == k) k_pos = idx;
+        if (iid == z) z_pos = idx;
+    }
+    try testing.expect(k_pos < z_pos);
+}
+
+test "zest-2m3.5: simplify_cfg if-converts pure diamond and binary-search triangle to select (and rejects trapping arm)" {
+    const gpa = testing.allocator;
+
+    // 1. Pure diamond: `if (c) (x - 12) else 0` -> single block with `select`!
+    {
+        var f = Func.init("ifconv_diamond", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.ret_types.append(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb_t = try f.addBlock(gpa);
+        const bb_f = try f.addBlock(gpa);
+        const bb_j = try f.addBlock(gpa);
+
+        const x = try f.addBlockParam(gpa, bb0, .i64);
+        const c12 = try f.addIconst(gpa, bb0, .i64, 12);
+        const cond = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ugt, .a = x, .b = c12 } });
+        _ = try f.addBrIf(gpa, bb0, cond, bb_t, &.{}, bb_f, &.{});
+
+        const sub_v = try f.appendInst(gpa, bb_t, .sub, .i64, .{ .bin = .{ .a = x, .b = c12 } });
+        _ = try f.addJmp(gpa, bb_t, bb_j, &.{sub_v});
+
+        const z0 = try f.addIconst(gpa, bb_f, .i64, 0);
+        _ = try f.addJmp(gpa, bb_f, bb_j, &.{z0});
+
+        const res = try f.addBlockParam(gpa, bb_j, .i64);
+        _ = try f.addRet(gpa, bb_j, &.{res});
+
+        const st = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+        try testing.expect(st.changedAny());
+        var has_select = false;
+        for (f.blockConst(bb0).insts.items) |iid| {
+            if (f.instConst(iid).op == .select) has_select = true;
+        }
+        try testing.expect(has_select);
+    }
+
+    // 2. Binary-search pure triangle (like sort.block.findFirstForward):
+    //    `bb0: br_if cond, bb_arm(), bb_join(base)`
+    //    `bb_arm: adj = base + step; jmp bb_join(adj)`
+    {
+        var f = Func.init("ifconv_triangle", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.ret_types.append(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb_arm = try f.addBlock(gpa);
+        const bb_join = try f.addBlock(gpa);
+
+        const cond = try f.addBlockParam(gpa, bb0, .i1);
+        const base = try f.addBlockParam(gpa, bb0, .i64);
+        const step = try f.addBlockParam(gpa, bb0, .i64);
+        _ = try f.addBrIf(gpa, bb0, cond, bb_arm, &.{}, bb_join, &.{base});
+
+        const adj = try f.appendInst(gpa, bb_arm, .add, .i64, .{ .bin = .{ .a = base, .b = step } });
+        _ = try f.addJmp(gpa, bb_arm, bb_join, &.{adj});
+
+        const out = try f.addBlockParam(gpa, bb_join, .i64);
+        _ = try f.addRet(gpa, bb_join, &.{out});
+
+        const st = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+        try testing.expect(st.changedAny());
+        var has_select = false;
+        for (f.blockConst(bb0).insts.items) |iid| {
+            if (f.instConst(iid).op == .select) has_select = true;
+        }
+        try testing.expect(has_select);
+    }
+
+    // 3. Negative: arm contains trapping `udiv` -> MUST NOT if-convert!
+    {
+        var f = Func.init("ifconv_neg_udiv", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.ret_types.append(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb_arm = try f.addBlock(gpa);
+        const bb_join = try f.addBlock(gpa);
+
+        const a = try f.addBlockParam(gpa, bb0, .i64);
+        const b = try f.addBlockParam(gpa, bb0, .i64);
+        const z0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const cond = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = b, .b = z0 } });
+        _ = try f.addBrIf(gpa, bb0, cond, bb_arm, &.{}, bb_join, &.{z0});
+
+        const q = try f.appendInst(gpa, bb_arm, .div_u, .i64, .{ .bin = .{ .a = a, .b = b } });
+        _ = try f.addJmp(gpa, bb_arm, bb_join, &.{q});
+
+        const out = try f.addBlockParam(gpa, bb_join, .i64);
+        _ = try f.addRet(gpa, bb_join, &.{out});
+
+        _ = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+        for (f.blockConst(bb0).insts.items) |iid| {
+            try testing.expect(f.instConst(iid).op != .select);
+        }
+    }
+}
+
+test "Neon zest-2m3.5 regressions: schedule call_ret2/volatile/atomic/zext-load & range u2f_narrowed stats" {
+    const gpa = testing.allocator;
+
+    // F1: `schedule.run` MUST preserve strict `call` -> `call_ret2` adjacency even when a pure chain
+    //     depending on `call` has higher critical-path height than `call_ret2`!
+    {
+        var f = Func.init("neon_sched_call_ret2", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb1 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .f64);
+        const y = try f.addBlockParam(gpa, bb0, .f64);
+        const k1 = try f.addIconst(gpa, bb0, .i64, 1);
+        const call_args = try f.addInstList(gpa, &.{});
+        const c = try f.appendInst(gpa, bb0, .call, .ptr, .{ .call = .{
+            .sym_kind = .nav,
+            .sym_id = 1,
+            .args = call_args,
+            .cc = 0,
+        } });
+        const c2 = try f.appendInst(gpa, bb0, .call_ret2, .i64, .{ .un = .{ .a = c } });
+        // Long pure chain depending on `c` (height > height[c2] = 1).
+        const p = try f.appendInst(gpa, bb0, .ptr_to_int, .i64, .{ .un = .{ .a = c } });
+        const q = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = p, .b = k1 } });
+        const r = try f.appendInst(gpa, bb0, .mul, .i64, .{ .bin = .{ .a = q, .b = k1 } });
+        // Trigger scheduler with a high-latency fdiv.
+        const d = try f.appendInst(gpa, bb0, .fdiv, .f64, .{ .bin = .{ .a = x, .b = y } });
+        const di = try f.appendInst(gpa, bb0, .float_to_int_s, .i64, .{ .un = .{ .a = d } });
+        const sum = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = r, .b = di } });
+        _ = try f.addJmp(gpa, bb0, bb1, &.{ c2, sum });
+
+        const p_len = try f.addBlockParam(gpa, bb1, .i64);
+        const p_sum = try f.addBlockParam(gpa, bb1, .i64);
+        const out = try f.appendInst(gpa, bb1, .add, .i64, .{ .bin = .{ .a = p_len, .b = p_sum } });
+        _ = try f.addRet(gpa, bb1, &.{out});
+
+        try verify_mod.verify(gpa, &f);
+        _ = try schedule.run(gpa, &f);
+        // Verifier checks strict `call` -> `call_ret2` adjacency!
+        try verify_mod.verify(gpa, &f);
+
+        const insts = f.blockConst(bb0).insts.items;
+        var call_pos: usize = std.math.maxInt(usize);
+        var ret2_pos: usize = std.math.maxInt(usize);
+        for (insts, 0..) |iid, idx| {
+            if (iid == c) call_pos = idx;
+            if (iid == c2) ret2_pos = idx;
+        }
+        try testing.expectEqual(call_pos + 1, ret2_pos);
+    }
+
+    // F2a: `schedule.run` MUST NOT reorder volatile loads relative to each other.
+    {
+        var f = Func.init("neon_sched_volatile_load", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .f64);
+
+        const bb0 = try f.addBlock(gpa);
+        const ptr = try f.addBlockParam(gpa, bb0, .ptr);
+        const scale = try f.addBlockParam(gpa, bb0, .f64);
+        var vflags = MemFlags.fromAlign(8);
+        vflags.is_volatile = true;
+        const ld0 = try f.appendInst(gpa, bb0, .load, .f64, .{ .load = .{ .ptr = ptr, .off = 0, .flags = vflags } });
+        const ld1 = try f.appendInst(gpa, bb0, .load, .f64, .{ .load = .{ .ptr = ptr, .off = 8, .flags = vflags } });
+        const div1 = try f.appendInst(gpa, bb0, .fdiv, .f64, .{ .bin = .{ .a = ld1, .b = scale } });
+        const res = try f.appendInst(gpa, bb0, .fadd, .f64, .{ .bin = .{ .a = ld0, .b = div1 } });
+        _ = try f.addRet(gpa, bb0, &.{res});
+
+        try verify_mod.verify(gpa, &f);
+        _ = try schedule.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+
+        const insts = f.blockConst(bb0).insts.items;
+        var p0: usize = 0;
+        var p1: usize = 0;
+        for (insts, 0..) |iid, idx| {
+            if (iid == ld0) p0 = idx;
+            if (iid == ld1) p1 = idx;
+        }
+        try testing.expect(p0 < p1);
+    }
+
+    // F2b: `schedule.run` MUST NOT hoist a normal load above an atomic load.
+    {
+        var f = Func.init("neon_sched_atomic_load", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .f64);
+
+        const bb0 = try f.addBlock(gpa);
+        const flag_ptr = try f.addBlockParam(gpa, bb0, .ptr);
+        const data_ptr = try f.addBlockParam(gpa, bb0, .ptr);
+        const denom = try f.addBlockParam(gpa, bb0, .f64);
+        var aflags = MemFlags.fromAlign(8);
+        aflags.is_atomic = true;
+        const flag = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = flag_ptr, .off = 0, .flags = aflags } });
+        const val = try f.appendInst(gpa, bb0, .load, .f64, .{ .load = .{ .ptr = data_ptr, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        const q = try f.appendInst(gpa, bb0, .fdiv, .f64, .{ .bin = .{ .a = val, .b = denom } });
+        const ff = try f.appendInst(gpa, bb0, .int_to_float_s, .f64, .{ .un = .{ .a = flag } });
+        const sum = try f.appendInst(gpa, bb0, .fadd, .f64, .{ .bin = .{ .a = q, .b = ff } });
+        _ = try f.addRet(gpa, bb0, &.{sum});
+
+        try verify_mod.verify(gpa, &f);
+        _ = try schedule.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+
+        const insts = f.blockConst(bb0).insts.items;
+        var pf: usize = 0;
+        var pv: usize = 0;
+        for (insts, 0..) |iid, idx| {
+            if (iid == flag) pf = idx;
+            if (iid == val) pv = idx;
+        }
+        try testing.expect(pf < pv);
+    }
+
+    // F3: `range.run` narrowing `int_to_float_u -> int_to_float_s` MUST report `changedAny() == true`.
+    {
+        var f = Func.init("neon_range_u2f_stats", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .f64);
+
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i64);
+        const m15 = try f.addIconst(gpa, bb0, .i64, 15);
+        const masked = try f.appendInst(gpa, bb0, .bit_and, .i64, .{ .bin = .{ .a = x, .b = m15 } });
+        const flt = try f.appendInst(gpa, bb0, .int_to_float_u, .f64, .{ .un = .{ .a = masked } });
+        _ = try f.addRet(gpa, bb0, &.{flt});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try range.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+        try testing.expect(st.changedAny());
+        try testing.expectEqual(@as(u32, 1), st.u2f_narrowed);
+        try testing.expectEqual(ir.Opcode.int_to_float_s, f.instConst(flt).op);
+    }
+
+    // F4: `schedule.run` preserves `load(i8/i16/i32)` -> `zext` adjacency for `isel` `fused_zext_load`.
+    {
+        var f = Func.init("neon_sched_zext_load", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .f64);
+
+        const bb0 = try f.addBlock(gpa);
+        const ptr = try f.addBlockParam(gpa, bb0, .ptr);
+        const x = try f.addBlockParam(gpa, bb0, .f64);
+        const y = try f.addBlockParam(gpa, bb0, .f64);
+        const ld = try f.appendInst(gpa, bb0, .load, .i8, .{ .load = .{ .ptr = ptr, .off = 0, .flags = MemFlags.fromAlign(1) } });
+        const zx = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = ld } });
+        const d = try f.appendInst(gpa, bb0, .fdiv, .f64, .{ .bin = .{ .a = x, .b = y } });
+        const zf = try f.appendInst(gpa, bb0, .int_to_float_s, .f64, .{ .un = .{ .a = zx } });
+        const out = try f.appendInst(gpa, bb0, .fadd, .f64, .{ .bin = .{ .a = d, .b = zf } });
+        _ = try f.addRet(gpa, bb0, &.{out});
+
+        try verify_mod.verify(gpa, &f);
+        _ = try schedule.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+
+        const insts = f.blockConst(bb0).insts.items;
+        var p_ld: usize = 0;
+        var p_zx: usize = 0;
+        for (insts, 0..) |iid, idx| {
+            if (iid == ld) p_ld = idx;
+            if (iid == zx) p_zx = idx;
+        }
+        try testing.expectEqual(p_ld + 1, p_zx);
+    }
 }

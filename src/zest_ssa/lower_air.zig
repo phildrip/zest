@@ -1730,6 +1730,20 @@ const LowerCtx = struct {
                     const id = try self.func.appendInst(self.gpa, self.cur_bb, .fsqrt, sty, .{ .un = .{ .a = a } });
                     self.vals[bi] = .{ .scalar = id };
                 },
+                .mul_add => {
+                    const pl_op = datas[bi].pl_op;
+                    const bin_op = self.air.extraData(Air.Bin, pl_op.payload).data;
+                    const ty = self.air.typeOf(pl_op.operand, ip);
+                    const sty = self.mapScalarType(ty) orelse return self.fail("mul_add_ty");
+                    if (!sty.isFloat()) return self.fail("mul_add_nonfloat");
+                    const a = try self.lowerScalarRef(bin_op.lhs);
+                    const b = try self.lowerScalarRef(bin_op.rhs);
+                    const c = try self.lowerScalarRef(pl_op.operand);
+                    const id = try self.func.appendInst(self.gpa, self.cur_bb, .fma, sty, .{
+                        .fma = .{ .a = a, .b = b, .c = c },
+                    });
+                    self.vals[bi] = .{ .scalar = id };
+                },
                 .min, .max => {
                     const bin = datas[bi].bin_op;
                     const ty = self.air.typeOf(bin.lhs, ip);

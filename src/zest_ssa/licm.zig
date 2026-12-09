@@ -812,6 +812,7 @@ fn isHoistablePureOp(inst: *const Inst) bool {
         .fsub,
         .fmul,
         .fdiv,
+        .fma,
         .fneg,
         .fabs,
         .fsqrt,
@@ -1657,6 +1658,12 @@ fn remapClonedInst(
             p.data.select.t = mapInst(inst_map, p.data.select.t);
             p.data.select.f = mapInst(inst_map, p.data.select.f);
         },
+        .fma => {
+            const p = func.instPtr(new_iid);
+            p.data.fma.a = mapInst(inst_map, p.data.fma.a);
+            p.data.fma.b = mapInst(inst_map, p.data.fma.b);
+            p.data.fma.c = mapInst(inst_map, p.data.fma.c);
+        },
         .load => {
             const p = func.instPtr(new_iid);
             p.data.load.ptr = mapInst(inst_map, p.data.load.ptr);
@@ -1803,6 +1810,7 @@ fn isSinkablePureOp(op: Opcode) bool {
         .fsub,
         .fmul,
         .fdiv,
+        .fma,
         .fneg,
         .fabs,
         .fsqrt,

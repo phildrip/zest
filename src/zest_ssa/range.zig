@@ -25,11 +25,13 @@ pub const Stats = struct {
     branches_folded: u32 = 0,
     icmps_folded: u32 = 0,
     overflows_eliminated: u32 = 0,
+    u2f_narrowed: u32 = 0,
 
     pub fn changedAny(self: Stats) bool {
         return self.branches_folded > 0 or
             self.icmps_folded > 0 or
-            self.overflows_eliminated > 0;
+            self.overflows_eliminated > 0 or
+            self.u2f_narrowed > 0;
     }
 };
 
@@ -1144,6 +1146,17 @@ const Ctx = struct {
                         else
                             .{ .target = br.else_bb, .args = br.else_args } };
                         self.stats.branches_folded += 1;
+                    }
+                },
+                .int_to_float_u => {
+                    const src_id = inst.data.un.a;
+                    const src_r = self.getRange(src_id);
+                    const src_bits = intOrPtrBits(self.func.instConst(src_id).ty, self.func.target);
+                    if (src_r.isValid() and src_bits >= 8 and src_bits <= 64 and
+                        src_r.u_hi <= @as(u64, @intCast(fullSignedMax(src_bits))))
+                    {
+                        self.func.instPtr(iid).op = .int_to_float_s;
+                        self.stats.u2f_narrowed += 1;
                     }
                 },
                 else => {

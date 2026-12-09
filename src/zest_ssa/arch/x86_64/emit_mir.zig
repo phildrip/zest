@@ -143,6 +143,16 @@ pub fn emitMir(
         }
     }
 
+    var uses_ymm = false;
+    if (has_avx) {
+        for (vfunc.vregs.items) |vr| {
+            if (vr.byte_size == 32) {
+                uses_ymm = true;
+                break;
+            }
+        }
+    }
+
     var e: Emitter = .{
         .gpa = gpa,
         .ssa_func = ssa_func,
@@ -154,6 +164,8 @@ pub fn emitMir(
         .saved_bytes = saved_bytes,
         .sub_rsp_bytes = sub_rsp_bytes,
         .call_stack_aligned = call_stack_aligned,
+        .has_avx = has_avx,
+        .uses_ymm = uses_ymm,
         .has_frame = has_frame,
         .has_calls = isel_res.has_calls or has_call_stack,
         .needs_dynamic_align = needs_dynamic_align,
@@ -300,6 +312,8 @@ const Emitter = struct {
     saved_bytes: i32,
     sub_rsp_bytes: u32,
     call_stack_aligned: u32,
+    has_avx: bool,
+    uses_ymm: bool,
     has_frame: bool,
     has_calls: bool,
     needs_dynamic_align: bool,
@@ -536,6 +550,9 @@ const Emitter = struct {
                         if (m.dst != m.src) {
                             if (m.byte_size == 32) {
                                 try self.asmRR(.{ .v_dqa, .mov }, xtarget.fpReg256(m.dst), xtarget.fpReg256(m.src));
+                            } else if (self.has_avx) {
+                                // 0-cycle VEX register rename with zero false dependency on dst and zero AVX<->SSE stall.
+                                try self.asmRR(.{ .v_dqa, .mov }, xtarget.fpReg(m.dst), xtarget.fpReg(m.src));
                             } else if (m.byte_size == 16) {
                                 try self.asmRR(.{ ._dqa, .mov }, xtarget.fpReg(m.dst), xtarget.fpReg(m.src));
                             } else {
@@ -559,9 +576,9 @@ const Emitter = struct {
                         .fp => {
                             const mem = rbpMem(disp, xtarget.memSize(l.byte_size));
                             const tag: Mir.Inst.FixedTag = switch (l.byte_size) {
-                                4 => .{ ._ss, .mov },
-                                8 => .{ ._sd, .mov },
-                                16 => .{ ._dqu, .mov },
+                                4 => if (self.has_avx) .{ .v_ss, .mov } else .{ ._ss, .mov },
+                                8 => if (self.has_avx) .{ .v_sd, .mov } else .{ ._sd, .mov },
+                                16 => if (self.has_avx) .{ .v_dqu, .mov } else .{ ._dqu, .mov },
                                 32 => .{ .v_dqu, .mov },
                                 else => unreachable,
                             };
@@ -579,9 +596,9 @@ const Emitter = struct {
                         .fp => {
                             const mem = rbpMem(disp, xtarget.memSize(s.byte_size));
                             const tag: Mir.Inst.FixedTag = switch (s.byte_size) {
-                                4 => .{ ._ss, .mov },
-                                8 => .{ ._sd, .mov },
-                                16 => .{ ._dqu, .mov },
+                                4 => if (self.has_avx) .{ .v_ss, .mov } else .{ ._ss, .mov },
+                                8 => if (self.has_avx) .{ .v_sd, .mov } else .{ ._sd, .mov },
+                                16 => if (self.has_avx) .{ .v_dqu, .mov } else .{ ._dqu, .mov },
                                 32 => .{ .v_dqu, .mov },
                                 else => unreachable,
                             };
@@ -608,12 +625,17 @@ const Emitter = struct {
                 const val = self.isel_res.imms64.items[inst.payload];
                 assert(val == 0);
                 const dst = xtarget.fpReg(dst_pr);
-                const ztag: Mir.Inst.FixedTag = if (byte_size == 4) .{ ._ps, .xor } else .{ ._pd, .xor };
-                try self.asmRR(ztag, dst, dst);
+                if (self.has_avx) {
+                    const ztag: Mir.Inst.FixedTag = if (byte_size == 4) .{ .v_ps, .xor } else .{ .v_pd, .xor };
+                    try self.asmRRR(ztag, dst, dst, dst);
+                } else {
+                    const ztag: Mir.Inst.FixedTag = if (byte_size == 4) .{ ._ps, .xor } else .{ ._pd, .xor };
+                    try self.asmRR(ztag, dst, dst);
+                }
             },
             .vzero => {
                 const dst_x = xtarget.fpReg(dst_pr);
-                if (byte_size == 32) {
+                if (byte_size == 32 or self.has_avx) {
                     try self.asmRRR(.{ .vp_, .xor }, dst_x, dst_x, dst_x);
                 } else {
                     try self.asmRR(.{ .p_, .xor }, dst_x, dst_x);
@@ -680,14 +702,19 @@ const Emitter = struct {
                 const val = self.isel_res.imms64.items[inst.payload];
                 const dst = xtarget.fpReg(regs[0]);
                 if (val == 0) {
-                    const ztag: Mir.Inst.FixedTag = if (bs == 4) .{ ._ps, .xor } else .{ ._pd, .xor };
-                    try self.asmRR(ztag, dst, dst);
+                    if (self.has_avx) {
+                        const ztag: Mir.Inst.FixedTag = if (bs == 4) .{ .v_ps, .xor } else .{ .v_pd, .xor };
+                        try self.asmRRR(ztag, dst, dst, dst);
+                    } else {
+                        const ztag: Mir.Inst.FixedTag = if (bs == 4) .{ ._ps, .xor } else .{ ._pd, .xor };
+                        try self.asmRR(ztag, dst, dst);
+                    }
                 } else if (bs == 4) {
                     try self.asmRI_u(.{ ._, .mov }, .r10d, @truncate(val));
-                    try self.asmRR(.{ ._d, .mov }, dst, .r10d);
+                    try self.asmRR(if (self.has_avx) .{ .v_d, .mov } else .{ ._d, .mov }, dst, .r10d);
                 } else {
                     try self.emitMovImmGp(xtarget.gp.r10, val, 8);
-                    try self.asmRR(.{ ._q, .mov }, dst, .r10);
+                    try self.asmRR(if (self.has_avx) .{ .v_q, .mov } else .{ ._q, .mov }, dst, .r10);
                 }
             },
             .stack_addr => {
@@ -742,9 +769,9 @@ const Emitter = struct {
                 };
                 if (m.is_fp) {
                     const tag: Mir.Inst.FixedTag = switch (m.byte_size) {
-                        4 => .{ ._ss, .mov },
-                        8 => .{ ._sd, .mov },
-                        16 => .{ ._dqu, .mov },
+                        4 => if (self.has_avx) .{ .v_ss, .mov } else .{ ._ss, .mov },
+                        8 => if (self.has_avx) .{ .v_sd, .mov } else .{ ._sd, .mov },
+                        16 => if (self.has_avx) .{ .v_dqu, .mov } else .{ ._dqu, .mov },
                         32 => .{ .v_dqu, .mov },
                         else => unreachable,
                     };
@@ -778,9 +805,9 @@ const Emitter = struct {
                 };
                 if (m.is_fp) {
                     const tag: Mir.Inst.FixedTag = switch (m.byte_size) {
-                        4 => .{ ._ss, .mov },
-                        8 => .{ ._sd, .mov },
-                        16 => .{ ._dqu, .mov },
+                        4 => if (self.has_avx) .{ .v_ss, .mov } else .{ ._ss, .mov },
+                        8 => if (self.has_avx) .{ .v_sd, .mov } else .{ ._sd, .mov },
+                        16 => if (self.has_avx) .{ .v_dqu, .mov } else .{ ._dqu, .mov },
                         32 => .{ .v_dqu, .mov },
                         else => unreachable,
                     };
@@ -1005,47 +1032,45 @@ const Emitter = struct {
             .bitcast_gp_to_fp => {
                 const c = self.isel_res.cast_ops.items[inst.payload];
                 if (c.dst_bytes == 4) {
-                    try self.asmRR(.{ ._d, .mov }, xtarget.fpReg(regs[0]), xtarget.gpReg(regs[1], 4));
+                    try self.asmRR(if (self.has_avx) .{ .v_d, .mov } else .{ ._d, .mov }, xtarget.fpReg(regs[0]), xtarget.gpReg(regs[1], 4));
                 } else {
-                    try self.asmRR(.{ ._q, .mov }, xtarget.fpReg(regs[0]), xtarget.gpReg64(regs[1]));
+                    try self.asmRR(if (self.has_avx) .{ .v_q, .mov } else .{ ._q, .mov }, xtarget.fpReg(regs[0]), xtarget.gpReg64(regs[1]));
                 }
             },
             .bitcast_fp_to_gp => {
                 const c = self.isel_res.cast_ops.items[inst.payload];
                 if (c.dst_bytes == 4) {
-                    try self.asmRR(.{ ._d, .mov }, xtarget.gpReg(regs[0], 4), xtarget.fpReg(regs[1]));
+                    try self.asmRR(if (self.has_avx) .{ .v_d, .mov } else .{ ._d, .mov }, xtarget.gpReg(regs[0], 4), xtarget.fpReg(regs[1]));
                 } else {
-                    try self.asmRR(.{ ._q, .mov }, xtarget.gpReg64(regs[0]), xtarget.fpReg(regs[1]));
+                    try self.asmRR(if (self.has_avx) .{ .v_q, .mov } else .{ ._q, .mov }, xtarget.gpReg64(regs[0]), xtarget.fpReg(regs[1]));
                 }
             },
             .int_to_float_s => {
                 const c = self.isel_res.cast_ops.items[inst.payload];
                 const dst = xtarget.fpReg(regs[0]);
-                const tag: Mir.Inst.FixedTag = if (c.dst_bytes == 4) .{ ._ss, .cvtsi2 } else .{ ._sd, .cvtsi2 };
                 if (c.src_bytes < 4) {
                     try self.asmRR(.{ ._, .movsx }, .r10d, xtarget.gpReg(regs[1], c.src_bytes));
-                    try self.asmRR(tag, dst, .r10d);
+                    try self.emitCvtsi2Fp(c.dst_bytes, dst, .r10d);
                 } else {
-                    try self.asmRR(tag, dst, xtarget.gpReg(regs[1], c.src_bytes));
+                    try self.emitCvtsi2Fp(c.dst_bytes, dst, xtarget.gpReg(regs[1], c.src_bytes));
                 }
             },
             .int_to_float_u => {
                 const c = self.isel_res.cast_ops.items[inst.payload];
                 const dst = xtarget.fpReg(regs[0]);
-                const tag: Mir.Inst.FixedTag = if (c.dst_bytes == 4) .{ ._ss, .cvtsi2 } else .{ ._sd, .cvtsi2 };
                 if (c.src_bytes < 4) {
                     try self.asmRR(.{ ._, .movzx }, .r10d, xtarget.gpReg(regs[1], c.src_bytes));
-                    try self.asmRR(tag, dst, .r10);
+                    try self.emitCvtsi2Fp(c.dst_bytes, dst, .r10);
                 } else if (c.src_bytes == 4) {
                     // mov r10d, r32 zero-extends u32 -> i64 so signed cvtsi2s{s,d} is 100% exact!
                     try self.asmRR(.{ ._, .mov }, .r10d, xtarget.gpReg(regs[1], 4));
-                    try self.asmRR(tag, dst, .r10);
+                    try self.emitCvtsi2Fp(c.dst_bytes, dst, .r10);
                 } else {
                     // Unsigned u64 -> f32/f64 exact IEEE-754 conversion using r10 scratch:
                     const src64 = xtarget.gpReg64(regs[1]);
                     try self.asmRR(.{ ._, .@"test" }, src64, src64);
                     const js_idx = try self.asmJccPlaceholder(.s);
-                    try self.asmRR(tag, dst, src64);
+                    try self.emitCvtsi2Fp(c.dst_bytes, dst, src64);
                     const done_jmp = try self.asmJmpPlaceholder();
                     // High bit set (>= 2^63):
                     const high_start: Mir.Inst.Index = @intCast(self.insts.len);
@@ -1056,9 +1081,14 @@ const Emitter = struct {
                     const no_lsb_jmp = try self.asmJccPlaceholder(.z);
                     try self.asmRI_s(.{ ._, .@"or" }, .r10, 1);
                     const cvt_start: Mir.Inst.Index = @intCast(self.insts.len);
-                    try self.asmRR(tag, dst, .r10);
-                    const add_tag: Mir.Inst.FixedTag = if (c.dst_bytes == 4) .{ ._ss, .add } else .{ ._sd, .add };
-                    try self.asmRR(add_tag, dst, dst);
+                    try self.emitCvtsi2Fp(c.dst_bytes, dst, .r10);
+                    if (self.has_avx) {
+                        const add_tag: Mir.Inst.FixedTag = if (c.dst_bytes == 4) .{ .v_ss, .add } else .{ .v_sd, .add };
+                        try self.asmRRR(add_tag, dst, dst, dst);
+                    } else {
+                        const add_tag: Mir.Inst.FixedTag = if (c.dst_bytes == 4) .{ ._ss, .add } else .{ ._sd, .add };
+                        try self.asmRR(add_tag, dst, dst);
+                    }
                     const done_start: Mir.Inst.Index = @intCast(self.insts.len);
                     // Patch internal short jumps!
                     const datas = self.insts.items(.data);
@@ -1070,7 +1100,10 @@ const Emitter = struct {
             .float_to_int_s, .float_to_int_u => {
                 const c = self.isel_res.cast_ops.items[inst.payload];
                 const src = xtarget.fpReg(regs[1]);
-                const tag: Mir.Inst.FixedTag = if (c.src_bytes == 4) .{ ._, .cvttss2si } else .{ ._, .cvttsd2si };
+                const tag: Mir.Inst.FixedTag = if (self.has_avx)
+                    (if (c.src_bytes == 4) .{ .v_, .cvttss2si } else .{ .v_, .cvttsd2si })
+                else
+                    (if (c.src_bytes == 4) .{ ._, .cvttss2si } else .{ ._, .cvttsd2si });
                 const dst_w: u8 = if (c.dst_bytes == 8 or xop == .float_to_int_u) 8 else 4;
                 try self.asmRR(tag, xtarget.gpReg(regs[0], dst_w), src);
             },
@@ -1078,15 +1111,22 @@ const Emitter = struct {
                 const c = self.isel_res.cast_ops.items[inst.payload];
                 const dst = xtarget.fpReg(regs[0]);
                 const src = xtarget.fpReg(regs[1]);
-                if (c.src_bytes == 4 and c.dst_bytes == 8) {
-                    try self.asmRR(.{ ._sd, .cvtss2 }, dst, src);
+                if (self.has_avx) {
+                    if (c.src_bytes == 4 and c.dst_bytes == 8) {
+                        try self.asmRRR(.{ .v_sd, .cvtss2 }, dst, src, src);
+                    } else {
+                        try self.asmRRR(.{ .v_ss, .cvtsd2 }, dst, src, src);
+                    }
                 } else {
-                    try self.asmRR(.{ ._ss, .cvtsd2 }, dst, src);
+                    if (c.src_bytes == 4 and c.dst_bytes == 8) {
+                        try self.asmRR(.{ ._sd, .cvtss2 }, dst, src);
+                    } else {
+                        try self.asmRR(.{ ._ss, .cvtsd2 }, dst, src);
+                    }
                 }
             },
             .fadd, .fsub, .fmul, .fdiv => {
                 const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
-                const fix: Mir.Inst.Fixes = if (bs == 4) ._ss else ._sd;
                 const t: Mir.Inst.Tag = switch (xop) {
                     .fadd => .add,
                     .fsub => .sub,
@@ -1094,43 +1134,84 @@ const Emitter = struct {
                     .fdiv => .div,
                     else => unreachable,
                 };
-                try self.asmRR(.{ fix, t }, xtarget.fpReg(regs[0]), xtarget.fpReg(regs[2]));
+                if (self.has_avx) {
+                    const fix: Mir.Inst.Fixes = if (bs == 4) .v_ss else .v_sd;
+                    try self.asmRRR(.{ fix, t }, xtarget.fpReg(regs[0]), xtarget.fpReg(regs[1]), xtarget.fpReg(regs[2]));
+                } else {
+                    const fix: Mir.Inst.Fixes = if (bs == 4) ._ss else ._sd;
+                    try self.asmRR(.{ fix, t }, xtarget.fpReg(regs[0]), xtarget.fpReg(regs[2]));
+                }
+            },
+            .fma => {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                const tag: Mir.Inst.FixedTag = if (bs == 4) .{ .v_ss, .fmadd132 } else .{ .v_sd, .fmadd132 };
+                // `vfmadd132ss/sd dst(=a), c, b` -> `a * b + c`
+                try self.asmRRR(tag, xtarget.fpReg(regs[0]), xtarget.fpReg(regs[3]), xtarget.fpReg(regs[2]));
             },
             .fneg => {
                 const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
                 const dst = xtarget.fpReg(regs[0]);
+                const src = xtarget.fpReg(regs[1]);
                 if (bs == 4) {
                     try self.asmRI_u(.{ ._, .mov }, .r10d, 0x8000_0000);
-                    try self.asmRR(.{ ._d, .mov }, .xmm15, .r10d);
-                    try self.asmRR(.{ ._ps, .xor }, dst, .xmm15);
+                    if (self.has_avx) {
+                        try self.asmRR(.{ .v_d, .mov }, .xmm15, .r10d);
+                        try self.asmRRR(.{ .v_ps, .xor }, dst, src, .xmm15);
+                    } else {
+                        try self.asmRR(.{ ._d, .mov }, .xmm15, .r10d);
+                        try self.asmRR(.{ ._ps, .xor }, dst, .xmm15);
+                    }
                 } else {
                     try self.emitMovImmGp(xtarget.gp.r10, 0x8000_0000_0000_0000, 8);
-                    try self.asmRR(.{ ._q, .mov }, .xmm15, .r10);
-                    try self.asmRR(.{ ._pd, .xor }, dst, .xmm15);
+                    if (self.has_avx) {
+                        try self.asmRR(.{ .v_q, .mov }, .xmm15, .r10);
+                        try self.asmRRR(.{ .v_pd, .xor }, dst, src, .xmm15);
+                    } else {
+                        try self.asmRR(.{ ._q, .mov }, .xmm15, .r10);
+                        try self.asmRR(.{ ._pd, .xor }, dst, .xmm15);
+                    }
                 }
             },
             .fabs => {
                 const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
                 const dst = xtarget.fpReg(regs[0]);
+                const src = xtarget.fpReg(regs[1]);
                 if (bs == 4) {
                     try self.asmRI_u(.{ ._, .mov }, .r10d, 0x7fff_ffff);
-                    try self.asmRR(.{ ._d, .mov }, .xmm15, .r10d);
-                    try self.asmRR(.{ ._ps, .@"and" }, dst, .xmm15);
+                    if (self.has_avx) {
+                        try self.asmRR(.{ .v_d, .mov }, .xmm15, .r10d);
+                        try self.asmRRR(.{ .v_ps, .@"and" }, dst, src, .xmm15);
+                    } else {
+                        try self.asmRR(.{ ._d, .mov }, .xmm15, .r10d);
+                        try self.asmRR(.{ ._ps, .@"and" }, dst, .xmm15);
+                    }
                 } else {
                     try self.emitMovImmGp(xtarget.gp.r10, 0x7fff_ffff_ffff_ffff, 8);
-                    try self.asmRR(.{ ._q, .mov }, .xmm15, .r10);
-                    try self.asmRR(.{ ._pd, .@"and" }, dst, .xmm15);
+                    if (self.has_avx) {
+                        try self.asmRR(.{ .v_q, .mov }, .xmm15, .r10);
+                        try self.asmRRR(.{ .v_pd, .@"and" }, dst, src, .xmm15);
+                    } else {
+                        try self.asmRR(.{ ._q, .mov }, .xmm15, .r10);
+                        try self.asmRR(.{ ._pd, .@"and" }, dst, .xmm15);
+                    }
                 }
             },
             .fsqrt => {
                 const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
-                const tag: Mir.Inst.FixedTag = if (bs == 4) .{ ._ss, .sqrt } else .{ ._sd, .sqrt };
-                try self.asmRR(tag, xtarget.fpReg(regs[0]), xtarget.fpReg(regs[1]));
+                const dst = xtarget.fpReg(regs[0]);
+                const src = xtarget.fpReg(regs[1]);
+                if (self.has_avx) {
+                    const tag: Mir.Inst.FixedTag = if (bs == 4) .{ .v_ss, .sqrt } else .{ .v_sd, .sqrt };
+                    try self.asmRRR(tag, dst, src, src);
+                } else {
+                    const tag: Mir.Inst.FixedTag = if (bs == 4) .{ ._ss, .sqrt } else .{ ._sd, .sqrt };
+                    try self.asmRR(tag, dst, src);
+                }
             },
             .vzero => {
                 const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
                 const dst_x = xtarget.fpReg(regs[0]);
-                if (bs == 32) {
+                if (bs == 32 or self.has_avx) {
                     // `vpxor xmm, xmm, xmm` zeroes the entire 256-bit `ymm` register!
                     try self.asmRRR(.{ .vp_, .xor }, dst_x, dst_x, dst_x);
                 } else {
@@ -1165,6 +1246,35 @@ const Emitter = struct {
                         },
                         .f64 => {
                             try self.asmRR(.{ .v_sd, .broadcast }, dst_y, xtarget.fpReg(regs[1]));
+                        },
+                    }
+                } else if (self.has_avx) {
+                    switch (elem) {
+                        .i8 => {
+                            try self.asmRR(.{ .v_d, .mov }, dst_x, xtarget.gpReg(regs[1], 4));
+                            try self.asmRRR(.{ .vp_, .unpcklbw }, dst_x, dst_x, dst_x);
+                            try self.asmRRR(.{ .vp_, .unpcklwd }, dst_x, dst_x, dst_x);
+                            try self.asmRRI_u(.{ .vp_d, .shuf }, dst_x, dst_x, 0);
+                        },
+                        .i16 => {
+                            try self.asmRR(.{ .v_d, .mov }, dst_x, xtarget.gpReg(regs[1], 4));
+                            try self.asmRRR(.{ .vp_, .unpcklwd }, dst_x, dst_x, dst_x);
+                            try self.asmRRI_u(.{ .vp_d, .shuf }, dst_x, dst_x, 0);
+                        },
+                        .i32 => {
+                            try self.asmRR(.{ .v_d, .mov }, dst_x, xtarget.gpReg(regs[1], 4));
+                            try self.asmRRI_u(.{ .vp_d, .shuf }, dst_x, dst_x, 0);
+                        },
+                        .i64 => {
+                            try self.asmRR(.{ .v_q, .mov }, dst_x, xtarget.gpReg64(regs[1]));
+                            try self.asmRRR(.{ .vp_, .unpcklqdq }, dst_x, dst_x, dst_x);
+                        },
+                        .f32 => {
+                            try self.asmRRI_u(.{ .vp_d, .shuf }, dst_x, xtarget.fpReg(regs[1]), 0);
+                        },
+                        .f64 => {
+                            const src_x = xtarget.fpReg(regs[1]);
+                            try self.asmRRR(.{ .vp_, .unpcklqdq }, dst_x, src_x, src_x);
                         },
                     }
                 } else {
@@ -1210,6 +1320,11 @@ const Emitter = struct {
                     const a = xtarget.fpReg256(regs[1]);
                     const b = xtarget.fpReg256(regs[2]);
                     try self.asmRRR(vbinTag256(vop, elem), d, a, b);
+                } else if (self.has_avx) {
+                    const d = xtarget.fpReg(regs[0]);
+                    const a = xtarget.fpReg(regs[1]);
+                    const b = xtarget.fpReg(regs[2]);
+                    try self.asmRRR(vbinTag256(vop, elem), d, a, b);
                 } else {
                     const d = xtarget.fpReg(regs[0]);
                     const b = xtarget.fpReg(regs[2]);
@@ -1239,6 +1354,7 @@ const Emitter = struct {
                 const dst32 = xtarget.gpReg(regs[0], 4);
                 const dst16 = xtarget.gpReg(regs[0], 2);
                 const dst8 = xtarget.gpReg(regs[0], 1);
+                const use_vex = src_bs == 32 or self.has_avx;
                 if (src_bs == 32) {
                     const src_y = xtarget.fpReg256(regs[1]);
                     const src_x = xtarget.fpReg(regs[1]);
@@ -1250,10 +1366,12 @@ const Emitter = struct {
                         .bit_xor => .bit_xor,
                     }, elem);
                     try self.asmRRR(comb_tag, .xmm15, .xmm15, src_x);
+                } else if (self.has_avx) {
+                    try self.asmRR(.{ .v_dqa, .mov }, .xmm15, xtarget.fpReg(regs[1]));
                 } else {
                     try self.asmRR(.{ ._dqa, .mov }, .xmm15, xtarget.fpReg(regs[1]));
                 }
-                const movq_tag: Mir.Inst.FixedTag = if (src_bs == 32) .{ .v_q, .mov } else .{ ._q, .mov };
+                const movq_tag: Mir.Inst.FixedTag = if (use_vex) .{ .v_q, .mov } else .{ ._q, .mov };
                 if (vop != .add) {
                     const gp_tag: Mir.Inst.FixedTag = switch (vop) {
                         .bit_and => .{ ._, .@"and" },
@@ -1262,7 +1380,7 @@ const Emitter = struct {
                         .add => unreachable,
                     };
                     try self.asmRR(movq_tag, dst64, .xmm15);
-                    if (src_bs == 32) {
+                    if (use_vex) {
                         try self.asmRRI_u(.{ .vp_dq, .srl }, .xmm15, .xmm15, 8);
                     } else {
                         try self.asmRI_u(.{ .p_dq, .srl }, .xmm15, 8);
@@ -1293,7 +1411,7 @@ const Emitter = struct {
                     switch (elem) {
                         .i64 => {
                             try self.asmRR(movq_tag, dst64, .xmm15);
-                            if (src_bs == 32) {
+                            if (use_vex) {
                                 try self.asmRRI_u(.{ .vp_dq, .srl }, .xmm15, .xmm15, 8);
                             } else {
                                 try self.asmRI_u(.{ .p_dq, .srl }, .xmm15, 8);
@@ -1306,7 +1424,7 @@ const Emitter = struct {
                             try self.asmRR(.{ ._, .mov }, dst32, .r10d);
                             try self.asmRI_u(.{ ._r, .sh }, .r10, 32);
                             try self.asmRR(.{ ._, .add }, dst32, .r10d);
-                            if (src_bs == 32) {
+                            if (use_vex) {
                                 try self.asmRRI_u(.{ .vp_dq, .srl }, .xmm15, .xmm15, 8);
                             } else {
                                 try self.asmRI_u(.{ .p_dq, .srl }, .xmm15, 8);
@@ -1323,7 +1441,7 @@ const Emitter = struct {
                                 try self.asmRI_u(.{ ._r, .sh }, .r10, 16);
                                 try self.asmRR(.{ ._, .add }, dst32, .r10d);
                             }
-                            if (src_bs == 32) {
+                            if (use_vex) {
                                 try self.asmRRI_u(.{ .vp_dq, .srl }, .xmm15, .xmm15, 8);
                             } else {
                                 try self.asmRI_u(.{ .p_dq, .srl }, .xmm15, 8);
@@ -1343,7 +1461,7 @@ const Emitter = struct {
                                 try self.asmRI_u(.{ ._r, .sh }, .r10, 8);
                                 try self.asmRR(.{ ._, .add }, dst8, .r10b);
                             }
-                            if (src_bs == 32) {
+                            if (use_vex) {
                                 try self.asmRRI_u(.{ .vp_dq, .srl }, .xmm15, .xmm15, 8);
                             } else {
                                 try self.asmRI_u(.{ .p_dq, .srl }, .xmm15, 8);
@@ -1382,6 +1500,20 @@ const Emitter = struct {
                 try self.asmRR(.{ ._, .@"test" }, c8, c8);
                 try self.asmCmovcc(.nz, xtarget.gpReg(regs[0], op_bs), xtarget.gpReg(regs[2], op_bs));
             },
+            .cmp_select_gp => {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                const op_bs: u8 = if (bs == 1) 4 else bs;
+                const c = self.isel_res.cmp_ops.items[inst.payload];
+                try self.asmRR(.{ ._, .cmp }, xtarget.gpReg(regs[3], c.byte_size), xtarget.gpReg(regs[4], c.byte_size));
+                try self.asmCmovcc(icmpToCond(c.icond), xtarget.gpReg(regs[0], op_bs), xtarget.gpReg(regs[1], op_bs));
+            },
+            .cmp_imm_select_gp => {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                const op_bs: u8 = if (bs == 1) 4 else bs;
+                const c = self.isel_res.cmp_ops.items[inst.payload];
+                const cc = try self.emitICmpImmCond(c, regs[3]);
+                try self.asmCmovcc(cc, xtarget.gpReg(regs[0], op_bs), xtarget.gpReg(regs[1], op_bs));
+            },
             .select_fp => {
                 const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
                 const c8 = xtarget.gpReg(regs[1], 1);
@@ -1389,6 +1521,8 @@ const Emitter = struct {
                 const skip_idx = try self.asmJccPlaceholder(.nz);
                 if (bs == 32) {
                     try self.asmRR(.{ .v_dqa, .mov }, xtarget.fpReg256(regs[0]), xtarget.fpReg256(regs[3]));
+                } else if (self.has_avx) {
+                    try self.asmRR(.{ .v_dqa, .mov }, xtarget.fpReg(regs[0]), xtarget.fpReg(regs[3]));
                 } else if (bs == 16) {
                     try self.asmRR(.{ ._dqa, .mov }, xtarget.fpReg(regs[0]), xtarget.fpReg(regs[3]));
                 } else {
@@ -1399,6 +1533,7 @@ const Emitter = struct {
                 self.insts.items(.data)[skip_idx].inst.inst = end_idx;
             },
             .call_nav => {
+                try self.emitVzeroupperBeforeCall(vfunc, ops);
                 const nav_id = self.isel_res.call_navs.items[inst.payload];
                 const nav: InternPool.Nav.Index = @fromBackingInt(nav_id);
                 _ = try self.addInst(.{
@@ -1408,6 +1543,7 @@ const Emitter = struct {
                 });
             },
             .call_indirect => {
+                try self.emitVzeroupperBeforeCall(vfunc, ops);
                 var def_count: usize = 0;
                 for (ops) |op| {
                     if (op.kind == .def or op.kind == .early_def) def_count += 1;
@@ -1657,8 +1793,31 @@ const Emitter = struct {
         return icmpToCond(c.icond);
     }
 
+    fn emitCvtsi2Fp(self: *Emitter, dst_bytes: u8, dst: Register, src_gp: Register) Allocator.Error!void {
+        if (self.has_avx) {
+            // Break partial-register false dependency on `dst` via 0-cycle zeroing idiom.
+            try self.asmRRR(.{ .v_ps, .xor }, dst, dst, dst);
+            const tag: Mir.Inst.FixedTag = if (dst_bytes == 4) .{ .v_ss, .cvtsi2 } else .{ .v_sd, .cvtsi2 };
+            try self.asmRRR(tag, dst, dst, src_gp);
+        } else {
+            const tag: Mir.Inst.FixedTag = if (dst_bytes == 4) .{ ._ss, .cvtsi2 } else .{ ._sd, .cvtsi2 };
+            try self.asmRR(tag, dst, src_gp);
+        }
+    }
+
+    fn emitVzeroupperBeforeCall(self: *Emitter, vfunc: *const mach.VFunc, ops: []const mach.Operand) Allocator.Error!void {
+        if (!self.uses_ymm) return;
+        for (ops) |op| {
+            if (op.kind == .use and vfunc.vregInfo(op.vreg).byte_size == 32) return;
+        }
+        try self.asmNone(.{ .v_, .zeroupper });
+    }
+
     fn emitUcomi(self: *Emitter, byte_size: u8, fcond: FCmpCond, a_pr: PhysReg, b_pr: PhysReg) Allocator.Error!Condition {
-        const tag: Mir.Inst.FixedTag = if (byte_size == 4) .{ ._ss, .ucomi } else .{ ._sd, .ucomi };
+        const tag: Mir.Inst.FixedTag = if (self.has_avx)
+            (if (byte_size == 4) .{ .v_ss, .ucomi } else .{ .v_sd, .ucomi })
+        else
+            (if (byte_size == 4) .{ ._ss, .ucomi } else .{ ._sd, .ucomi });
         const a = xtarget.fpReg(a_pr);
         const b = xtarget.fpReg(b_pr);
         return switch (fcond) {
@@ -1765,6 +1924,18 @@ const Emitter = struct {
                 try self.asmR(.{ ._, .pop }, self.saved_gp[i]);
             }
             try self.asmR(.{ ._, .pop }, .rbp);
+        }
+        if (self.uses_ymm) {
+            var returns_ymm = false;
+            for (self.ssa_func.ret_types.items) |rt| {
+                if (rt == .v256) {
+                    returns_ymm = true;
+                    break;
+                }
+            }
+            if (!returns_ymm) {
+                try self.asmNone(.{ .v_, .zeroupper });
+            }
         }
         try self.asmNone(.{ ._, .ret });
     }

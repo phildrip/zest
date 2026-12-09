@@ -23,6 +23,7 @@ pub const gvn = @import("zest_ssa/gvn.zig");
 pub const range = @import("zest_ssa/range.zig");
 pub const licm = @import("zest_ssa/licm.zig");
 pub const vec_loop = @import("zest_ssa/vec_loop.zig");
+pub const schedule = @import("zest_ssa/schedule.zig");
 pub const mach = @import("zest_ssa/mach.zig");
 pub const mach_licm = @import("zest_ssa/mach_licm.zig");
 pub const regalloc = @import("zest_ssa/regalloc.zig");
@@ -225,6 +226,8 @@ pub fn tryGenerateX86_64(
 
     const sunk_insts = try licm.sinkPureInsts(gpa, &ssa_func, &ssa_cfg);
     if (sunk_insts > 0) post_licm_changed = true;
+    const sched_stats = try schedule.run(gpa, &ssa_func);
+    if (sched_stats.blocks_scheduled > 0) post_licm_changed = true;
     if (run_verify and (m2r_stats.slots_promoted > 0 or scfg1.changedAny() or gvn_stats.changedAny() or scfg2.changedAny() or licm_changed_any or post_licm_changed)) {
         verify.verify(gpa, &ssa_func) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -248,6 +251,7 @@ pub fn tryGenerateX86_64(
         .has_sse4_1 = has_sse4_1,
         .has_avx = target_res.cpu.has(.x86, .avx),
         .has_avx2 = has_avx2,
+        .has_fma = target_res.cpu.has(.x86, .fma),
         .needs_stack_probe = target_res.os.tag == .windows,
     };
 
@@ -348,4 +352,9 @@ fn logVerifyFailure(zcu: *Zcu, fqn: []const u8, ssa_func: *const ir.Func, err: a
     w.print("!!! ZEST_SSA VERIFY FAILED ({s}) on {s} !!!\n", .{ @errorName(err), fqn }) catch return;
     print.writeFunc(w, ssa_func, null) catch return;
     w.flush() catch {};
+}
+
+test {
+    _ = x86_64.isel;
+    _ = @import("codegen/x86_64/encoder.zig");
 }

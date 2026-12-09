@@ -35,6 +35,7 @@ pub const Stats = struct {
     blocks_merged: u32 = 0,
     blocks_removed: u32 = 0,
     params_removed: u32 = 0,
+    if_converted: u32 = 0,
 
     pub fn changedAny(self: Stats) bool {
         return self.branches_folded > 0 or
@@ -43,7 +44,8 @@ pub const Stats = struct {
             self.empty_forwarded > 0 or
             self.blocks_merged > 0 or
             self.blocks_removed > 0 or
-            self.params_removed > 0;
+            self.params_removed > 0 or
+            self.if_converted > 0;
     }
 };
 
@@ -92,6 +94,7 @@ pub fn run(gpa: Allocator, func: *Func) Allocator.Error!Stats {
         if (try threadConstantBlockParams(gpa, func, &stats)) round_changed = true;
         if (try threadDiamondConstantParamBlocks(gpa, func, &stats)) round_changed = true;
         if (try forwardEmptyJumpBlocks(gpa, func, &stats)) round_changed = true;
+        if (try ifConvertPureBranches(gpa, func, &stats)) round_changed = true;
         if (try compactUnreachableBlocks(gpa, func, &stats)) round_changed = true;
         if (try eliminateSinglePredBlockParams(gpa, func, &stats)) round_changed = true;
         if (try mergeLinearBlocks(gpa, func, &stats)) round_changed = true;
@@ -1649,6 +1652,11 @@ pub fn rewriteOperands(func: *Func, iid: InstId, map: []const InstId) void {
             inst.data.select.t = replaceId(map, inst.data.select.t);
             inst.data.select.f = replaceId(map, inst.data.select.f);
         },
+        .fma => {
+            inst.data.fma.a = replaceId(map, inst.data.fma.a);
+            inst.data.fma.b = replaceId(map, inst.data.fma.b);
+            inst.data.fma.c = replaceId(map, inst.data.fma.c);
+        },
         .load => {
             inst.data.load.ptr = replaceId(map, inst.data.load.ptr);
         },
@@ -1686,4 +1694,393 @@ pub fn rewriteOperands(func: *Func, iid: InstId, map: []const InstId) void {
             for (func.extraInstsMut(inst.data.ret.vals)) |*v| v.* = replaceId(map, v.*);
         },
     }
+}
+
+fn isCheapSpeculatableOp(op: ir.Opcode) bool {
+    return switch (op) {
+        .iconst,
+        .add,
+        .sub,
+        .bit_and,
+        .bit_or,
+        .bit_xor,
+        .shl,
+        .shr_u,
+        .shr_s,
+        .ptr_add,
+        .zext,
+        .sext,
+        .trunc,
+        => true,
+        else => false,
+    };
+}
+
+fn isCmovSelectableType(ty: ScalarType) bool {
+    return switch (ty) {
+        .i1, .i8, .i16, .i32, .i64, .ptr => true,
+        else => false,
+    };
+}
+
+/// Checks whether `arm_bb` is a small pure straight-line block (`0..3` cheap
+/// side-effect-free ops) with 0 block params ending in `jmp join_bb(...)`,
+/// where every non-local operand of `arm_bb`'s instructions and `jmp` args is
+/// defined in a block present in `dom_chain` (guaranteed to dominate `pred_bb`).
+fn isPureIfConvArm(
+    func: *const Func,
+    arm_bb: BlockId,
+    inst_block: []const BlockId,
+    dom_chain: []const BlockId,
+) ?struct { target: BlockId, args: ExtraRange, body_len: usize } {
+    const blk = func.blockConst(arm_bb);
+    if (blk.params.items.len != 0) return null;
+    if (blk.insts.items.len == 0 or blk.insts.items.len > 4) return null;
+    const term_id = blk.insts.items[blk.insts.items.len - 1];
+    const term = func.instConst(term_id);
+    if (term.op != .jmp) return null;
+    const body = blk.insts.items[0 .. blk.insts.items.len - 1];
+
+    const inDomOrArm = struct {
+        fn ok(id: InstId, arm: BlockId, ib: []const BlockId, chain: []const BlockId) bool {
+            if (id == .none or id.index() >= ib.len) return false;
+            const b = ib[id.index()];
+            if (b == arm) return true;
+            for (chain) |d| {
+                if (b == d) return true;
+            }
+            return false;
+        }
+    }.ok;
+
+    for (body) |iid| {
+        const inst = func.instConst(iid);
+        if (!isCheapSpeculatableOp(inst.op)) return null;
+        if (!isCmovSelectableType(inst.ty)) return null;
+        const CheckCb = struct {
+            arm: BlockId,
+            ib: []const BlockId,
+            chain: []const BlockId,
+            valid: bool = true,
+            fn visit(self: *@This(), used: InstId) error{}!void {
+                if (!inDomOrArm(used, self.arm, self.ib, self.chain)) self.valid = false;
+            }
+        };
+        var cb: CheckCb = .{ .arm = arm_bb, .ib = inst_block, .chain = dom_chain };
+        func.forEachOperand(inst, &cb, error{}, CheckCb.visit) catch unreachable;
+        if (!cb.valid) return null;
+    }
+
+    for (func.extraInsts(term.data.jmp.args)) |arg_id| {
+        if (!inDomOrArm(arg_id, arm_bb, inst_block, dom_chain)) return null;
+    }
+
+    return .{
+        .target = term.data.jmp.target,
+        .args = term.data.jmp.args,
+        .body_len = body.len,
+    };
+}
+
+/// Clones `arm_bb`'s `0..3` pure body instructions into `pred_bb` immediately before
+/// `pred_bb`'s terminator and returns the remapped `jmp` args in `out_args`.
+fn clonePureArmBeforeTerm(
+    gpa: Allocator,
+    func: *Func,
+    pred_bb: BlockId,
+    arm_bb: BlockId,
+    arm_args: ExtraRange,
+    out_args: *std.ArrayListUnmanaged(InstId),
+) Allocator.Error!void {
+    const body_len = func.blockConst(arm_bb).insts.items.len - 1;
+    var orig_ids: [3]InstId = undefined;
+    var cloned_ids: [3]InstId = undefined;
+
+    for (0..body_len) |i| {
+        const old_id = func.blockConst(arm_bb).insts.items[i];
+        orig_ids[i] = old_id;
+        const old_inst = func.instConst(old_id).*;
+        const new_id = InstId.fromIndex(@intCast(func.insts.items.len));
+        var new_inst = old_inst;
+        new_inst.block = pred_bb;
+
+        const mapLocal = struct {
+            fn f(id: InstId, o: []const InstId, c: []const InstId) InstId {
+                for (o, c) |oi, ci| {
+                    if (id == oi) return ci;
+                }
+                return id;
+            }
+        }.f;
+
+        switch (new_inst.op) {
+            .iconst => {},
+            .zext, .sext, .trunc => {
+                new_inst.data.un.a = mapLocal(new_inst.data.un.a, orig_ids[0..i], cloned_ids[0..i]);
+            },
+            .add, .sub, .bit_and, .bit_or, .bit_xor, .shl, .shr_u, .shr_s, .ptr_add => {
+                new_inst.data.bin.a = mapLocal(new_inst.data.bin.a, orig_ids[0..i], cloned_ids[0..i]);
+                new_inst.data.bin.b = mapLocal(new_inst.data.bin.b, orig_ids[0..i], cloned_ids[0..i]);
+            },
+            else => unreachable,
+        }
+
+        try func.insts.append(gpa, new_inst);
+        cloned_ids[i] = new_id;
+        // Insert before `pred_bb`'s terminator.
+        const p_insts = &func.blockPtr(pred_bb).insts;
+        try p_insts.insert(gpa, p_insts.items.len - 1, new_id);
+    }
+
+    out_args.clearRetainingCapacity();
+    const raw_args = func.extraInsts(arm_args);
+    try out_args.ensureTotalCapacity(gpa, raw_args.len);
+    for (raw_args) |arg_id| {
+        var mapped = arg_id;
+        for (orig_ids[0..body_len], cloned_ids[0..body_len]) |oi, ci| {
+            if (arg_id == oi) {
+                mapped = ci;
+                break;
+            }
+        }
+        out_args.appendAssumeCapacity(mapped);
+    }
+}
+
+/// If-converts small pure diamonds (`br_if c, T, F -> join`) and pure triangles
+/// (`br_if c, A, join` / `br_if c, join, A`) with 1..2 differing GP/ptr args into
+/// straight-line `select` instructions (which lower to branchless `cmovCC` on x86_64).
+fn ifConvertPureBranches(gpa: Allocator, func: *Func, stats: *Stats) Allocator.Error!bool {
+    const num_blocks = func.blocks.items.len;
+    if (num_blocks < 3) return false;
+
+    // Build predecessor count + unique predecessor per block (for dominance chain).
+    const pred_count = try gpa.alloc(u32, num_blocks);
+    defer gpa.free(pred_count);
+    @memset(pred_count, 0);
+    const unique_pred = try gpa.alloc(BlockId, num_blocks);
+    defer gpa.free(unique_pred);
+    @memset(unique_pred, .none);
+    // Implicit function-entry predecessor into bb0.
+    pred_count[0] = 1;
+
+    for (func.blocks.items, 0..) |*blk, bi| {
+        if (blk.insts.items.len == 0) continue;
+        const bid = BlockId.fromIndex(@intCast(bi));
+        const term = func.instConst(blk.insts.items[blk.insts.items.len - 1]);
+        switch (term.op) {
+            .jmp => {
+                const ti = term.data.jmp.target.index();
+                pred_count[ti] += 1;
+                unique_pred[ti] = bid;
+            },
+            .br_if => {
+                const br = func.getBrIf(term.data.br_if.payload);
+                pred_count[br.then_bb.index()] += 1;
+                unique_pred[br.then_bb.index()] = bid;
+                pred_count[br.else_bb.index()] += 1;
+                unique_pred[br.else_bb.index()] = bid;
+            },
+            .br_table => {
+                const view = func.getBrTable(term.data.br_table.payload);
+                pred_count[view.default_bb.index()] += 1;
+                unique_pred[view.default_bb.index()] = bid;
+                for (0..view.case_count) |ci| {
+                    const c = view.caseAt(func, @intCast(ci));
+                    pred_count[c.target.index()] += 1;
+                    unique_pred[c.target.index()] = bid;
+                }
+            },
+            else => {},
+        }
+    }
+
+    // Build `inst -> defining block` table for dominance verification.
+    const inst_block = try gpa.alloc(BlockId, func.insts.items.len);
+    defer gpa.free(inst_block);
+    @memset(inst_block, .none);
+    for (func.blocks.items, 0..) |*blk, bi| {
+        const bid = BlockId.fromIndex(@intCast(bi));
+        for (blk.params.items) |pid| inst_block[pid.index()] = bid;
+        for (blk.insts.items) |iid| inst_block[iid.index()] = bid;
+    }
+
+    var t_args_buf: std.ArrayListUnmanaged(InstId) = .empty;
+    defer t_args_buf.deinit(gpa);
+    var f_args_buf: std.ArrayListUnmanaged(InstId) = .empty;
+    defer f_args_buf.deinit(gpa);
+    var merged_args: std.ArrayListUnmanaged(InstId) = .empty;
+    defer merged_args.deinit(gpa);
+
+    var changed = false;
+
+    for (0..num_blocks) |bi| {
+        const bid = BlockId.fromIndex(@intCast(bi));
+        const blk_insts = func.blockConst(bid).insts.items;
+        if (blk_insts.len == 0) continue;
+        const term_id = blk_insts[blk_insts.len - 1];
+        const term = func.instConst(term_id);
+        if (term.op != .br_if) continue;
+
+        const cond_id = term.data.br_if.cond;
+        const br = func.getBrIf(term.data.br_if.payload);
+        const then_bb = br.then_bb;
+        const else_bb = br.else_bb;
+        if (then_bb == else_bb or then_bb == bid or else_bb == bid) continue;
+
+        // Collect guaranteed-dominating block chain for `bid`:
+        // `{bid, single-pred ancestors..., bb0}`.
+        var dom_chain: [8]BlockId = undefined;
+        var dom_len: usize = 0;
+        var cur = bid;
+        while (dom_len < 7) {
+            dom_chain[dom_len] = cur;
+            dom_len += 1;
+            if (cur.index() == 0) break;
+            if (pred_count[cur.index()] != 1) break;
+            const p = unique_pred[cur.index()];
+            if (p == .none) break;
+            var seen = false;
+            for (dom_chain[0..dom_len]) |d| {
+                if (d == p) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (seen) break;
+            cur = p;
+        }
+        // Entry block bb0 dominates every reachable block.
+        var has_bb0 = false;
+        for (dom_chain[0..dom_len]) |d| {
+            if (d.index() == 0) has_bb0 = true;
+        }
+        if (!has_bb0 and dom_len < 8) {
+            dom_chain[dom_len] = BlockId.fromIndex(0);
+            dom_len += 1;
+        }
+        const dom_slice = dom_chain[0..dom_len];
+
+        // Case 1: Pure Diamond (`then_bb` and `else_bb` both pure 0..3 insts -> same `join_bb`).
+        if (br.then_args.len == 0 and br.else_args.len == 0 and
+            pred_count[then_bb.index()] == 1 and pred_count[else_bb.index()] == 1)
+        {
+            if (isPureIfConvArm(func, then_bb, inst_block, dom_slice)) |ta| {
+                if (isPureIfConvArm(func, else_bb, inst_block, dom_slice)) |fa| {
+                    if (ta.target == fa.target and ta.target != then_bb and ta.target != else_bb and
+                        ta.args.len == fa.args.len and ta.args.len > 0 and ta.body_len + fa.body_len <= 4)
+                    {
+                        const join_params = func.blockConst(ta.target).params.items;
+                        var diff_count: usize = 0;
+                        var ok_types = true;
+                        const t_raw = func.extraInsts(ta.args);
+                        const f_raw = func.extraInsts(fa.args);
+                        for (t_raw, f_raw, join_params) |tv, fv, jp| {
+                            if (tv != fv) {
+                                diff_count += 1;
+                                if (!isCmovSelectableType(func.instConst(jp).ty)) {
+                                    ok_types = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (ok_types and diff_count >= 1 and diff_count <= 2) {
+                            try clonePureArmBeforeTerm(gpa, func, bid, then_bb, ta.args, &t_args_buf);
+                            try clonePureArmBeforeTerm(gpa, func, bid, else_bb, fa.args, &f_args_buf);
+                            merged_args.clearRetainingCapacity();
+                            for (t_args_buf.items, f_args_buf.items, join_params) |tv, fv, jp| {
+                                if (tv == fv) {
+                                    try merged_args.append(gpa, tv);
+                                } else {
+                                    const sel_ty = func.instConst(jp).ty;
+                                    const sel_id = InstId.fromIndex(@intCast(func.insts.items.len));
+                                    try func.insts.append(gpa, .{
+                                        .op = .select,
+                                        .ty = sel_ty,
+                                        .block = bid,
+                                        .data = .{ .select = .{ .cond = cond_id, .t = tv, .f = fv } },
+                                    });
+                                    const p_insts = &func.blockPtr(bid).insts;
+                                    try p_insts.insert(gpa, p_insts.items.len - 1, sel_id);
+                                    try merged_args.append(gpa, sel_id);
+                                }
+                            }
+                            const new_args = try func.addInstList(gpa, merged_args.items);
+                            const mut_t = func.instPtr(term_id);
+                            mut_t.op = .jmp;
+                            mut_t.data = .{ .jmp = .{ .target = ta.target, .args = new_args } };
+                            stats.if_converted += 1;
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Case 2: Pure Triangle (`br_if c, arm_bb(), join_bb(other_args)` or swapped).
+        inline for (.{ true, false }) |arm_is_then| {
+            const arm_bb = if (arm_is_then) then_bb else else_bb;
+            const join_bb = if (arm_is_then) else_bb else then_bb;
+            const arm_edge_args = if (arm_is_then) br.then_args else br.else_args;
+            const join_edge_args = if (arm_is_then) br.else_args else br.then_args;
+            if (arm_edge_args.len == 0 and join_edge_args.len > 0) {
+                if (isPureIfConvArm(func, arm_bb, inst_block, dom_slice)) |arm_info| {
+                    if (arm_info.target == join_bb and arm_info.args.len == join_edge_args.len) {
+                        const join_params = func.blockConst(join_bb).params.items;
+                        const a_raw = func.extraInsts(arm_info.args);
+                        const j_raw = func.extraInsts(join_edge_args);
+                        var diff_count: usize = 0;
+                        var ok_types = true;
+                        for (a_raw, j_raw, join_params) |av, jv, jp| {
+                            if (av != jv) {
+                                diff_count += 1;
+                                if (!isCmovSelectableType(func.instConst(jp).ty)) {
+                                    ok_types = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (ok_types and diff_count >= 1 and diff_count <= 2) {
+                            // Copy `j_raw` before `func.insts`/`func.extra` mutates.
+                            f_args_buf.clearRetainingCapacity();
+                            try f_args_buf.appendSlice(gpa, j_raw);
+                            try clonePureArmBeforeTerm(gpa, func, bid, arm_bb, arm_info.args, &t_args_buf);
+                            merged_args.clearRetainingCapacity();
+                            for (t_args_buf.items, f_args_buf.items, join_params) |av, jv, jp| {
+                                if (av == jv) {
+                                    try merged_args.append(gpa, av);
+                                } else {
+                                    const sel_ty = func.instConst(jp).ty;
+                                    const sel_id = InstId.fromIndex(@intCast(func.insts.items.len));
+                                    try func.insts.append(gpa, .{
+                                        .op = .select,
+                                        .ty = sel_ty,
+                                        .block = bid,
+                                        .data = .{ .select = .{
+                                            .cond = cond_id,
+                                            .t = if (arm_is_then) av else jv,
+                                            .f = if (arm_is_then) jv else av,
+                                        } },
+                                    });
+                                    const p_insts = &func.blockPtr(bid).insts;
+                                    try p_insts.insert(gpa, p_insts.items.len - 1, sel_id);
+                                    try merged_args.append(gpa, sel_id);
+                                }
+                            }
+                            const new_args = try func.addInstList(gpa, merged_args.items);
+                            const mut_t = func.instPtr(term_id);
+                            mut_t.op = .jmp;
+                            mut_t.data = .{ .jmp = .{ .target = join_bb, .args = new_args } };
+                            stats.if_converted += 1;
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    return changed;
 }

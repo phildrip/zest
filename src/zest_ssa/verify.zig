@@ -392,6 +392,12 @@ fn verifyInstTypes(gpa: Allocator, func: *const Func, inst: *const Inst) VerifyE
             if (func.instConst(inst.data.select.t).ty != inst.ty) return error.TypeMismatch;
             if (func.instConst(inst.data.select.f).ty != inst.ty) return error.TypeMismatch;
         },
+        .fma => {
+            if (!inst.ty.isFloat()) return error.TypeMismatch;
+            if (func.instConst(inst.data.fma.a).ty != inst.ty) return error.TypeMismatch;
+            if (func.instConst(inst.data.fma.b).ty != inst.ty) return error.TypeMismatch;
+            if (func.instConst(inst.data.fma.c).ty != inst.ty) return error.TypeMismatch;
+        },
         .zext, .sext => {
             const src_ty = func.instConst(inst.data.un.a).ty;
             if (!src_ty.isInt() or !inst.ty.isInt()) return error.TypeMismatch;

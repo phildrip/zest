@@ -359,6 +359,7 @@ pub const Opcode = enum(u8) {
     fsub,
     fmul,
     fdiv,
+    fma, // (a * b) + c with single IEEE-754 rounding (@mulAdd)
     fneg,
     fabs,
     fsqrt,
@@ -474,6 +475,7 @@ pub const InstData = union {
     vbin: struct { op: VecBinOp, elem: VecElem, a: InstId, b: InstId },
     vred: struct { op: VecRedOp, elem: VecElem, a: InstId },
     select: struct { cond: InstId, t: InstId, f: InstId },
+    fma: struct { a: InstId, b: InstId, c: InstId },
     load: struct { ptr: InstId, off: i32, flags: MemFlags },
     store: struct { ptr: InstId, val: InstId, off: i32, flags: MemFlags },
     mem_op: struct { dst: InstId, src_or_byte: InstId, len: InstId, flags: MemFlags },
@@ -874,6 +876,11 @@ pub const Func = struct {
                 try cb(ctx, inst.data.select.cond);
                 try cb(ctx, inst.data.select.t);
                 try cb(ctx, inst.data.select.f);
+            },
+            .fma => {
+                try cb(ctx, inst.data.fma.a);
+                try cb(ctx, inst.data.fma.b);
+                try cb(ctx, inst.data.fma.c);
             },
             .load => try cb(ctx, inst.data.load.ptr),
             .store => {

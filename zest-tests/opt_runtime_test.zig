@@ -7559,3 +7559,123 @@ test "Neon zest-2m3.3 regression: nested loop inside 1..8 const-trip outer loop 
     // outer in 0..4, j in 0..10: 4*(45) + 10*(0+1+2+3) = 180 + 60 = 240
     try testing.expectEqual(@as(usize, 240), neonUnrollNestedLoopInConstTrip(10));
 }
+
+noinline fn fmaScalarF64(a: f64, b: f64, c: f64) f64 {
+    return @mulAdd(f64, a, b, c);
+}
+
+noinline fn fmaScalarF32(a: f32, b: f32, c: f32) f32 {
+    return @mulAdd(f32, a, b, c);
+}
+
+noinline fn fmaReuseOperandsF64(a: f64, b: f64, c: f64) f64 {
+    // Tests tied-operand safety when inputs are also live after `@mulAdd` or aliased (a*a + a).
+    const x = @mulAdd(f64, a, b, c);
+    const y = @mulAdd(f64, a, a, a);
+    return x + y + a + b + c;
+}
+
+noinline fn vexMixedMatMulStep(a: []const f32, b: []const f32, c: []f32, n: usize) f32 {
+    var acc_total: f32 = 0.0;
+    for (0..n) |i| {
+        const ai = a[i];
+        const row = c[0..n];
+        for (0..n) |j| {
+            row[j] += ai * b[j];
+        }
+        acc_total += row[i] * 0.5 - @as(f32, @floatFromInt(i & 15));
+    }
+    return acc_total;
+}
+
+noinline fn u64ToFloatMixed(x: u64) f64 {
+    const small: f64 = @floatFromInt(x & 15);
+    const full: f64 = @floatFromInt(x);
+    return full + small;
+}
+
+noinline fn branchlessLowerBound(haystack: []const u64, key: u64) usize {
+    var lo: usize = 0;
+    var len: usize = haystack.len;
+    while (len > 0) {
+        const half = len >> 1;
+        const mid = lo + half;
+        if (haystack[mid] < key) {
+            lo = mid + 1;
+            len -= half + 1;
+        } else {
+            len = half;
+        }
+    }
+    return lo;
+}
+
+noinline fn branchlessDiamondClamp(x: u64, limit: u64) u64 {
+    const a: u64 = if (x > limit) x - limit else 0;
+    const b: u64 = if (a > 7) a + 3 else 7;
+    return b;
+}
+
+test "zest-2m3.5: exact single-rounding FMA, VEX scalar+AVX2 mix, u64->f64 narrowing, and cmov binary search" {
+    // 1. Exact IEEE-754 single-rounding FMA (differs from 2-rounding a*b + c!).
+    //    (1 + 2^-27) * (1 - 2^-27) = 1 - 2^-54; 2-rounding rounds product to 1.0 so (a*b)-1 == 0.0,
+    //    whereas single-rounding FMA returns exact -2^-54!
+    {
+        const a64: f64 = 1.0 + 0x1p-27;
+        const b64: f64 = 1.0 - 0x1p-27;
+        const got64 = fmaScalarF64(a64, b64, -1.0);
+        try testing.expectEqual(@as(u64, @bitCast(@as(f64, -0x1p-54))), @as(u64, @bitCast(got64)));
+
+        const a32: f32 = 1.0 + 0x1p-12;
+        const b32: f32 = 1.0 - 0x1p-12;
+        const got32 = fmaScalarF32(a32, b32, -1.0);
+        try testing.expectEqual(@as(u32, @bitCast(@as(f32, -0x1p-24))), @as(u32, @bitCast(got32)));
+
+        try testing.expectEqual(@as(f64, (2.5 * 3.0 + 4.0) + (2.5 * 2.5 + 2.5) + 2.5 + 3.0 + 4.0), fmaReuseOperandsF64(2.5, 3.0, 4.0));
+    }
+
+    // 2. Mixed AVX2 inner loop + VEX scalar FP outer loop.
+    {
+        var a: [35]f32 = undefined;
+        var b: [35]f32 = undefined;
+        var c: [35]f32 = @splat(0.0);
+        var c_ref: [35]f32 = @splat(0.0);
+        for (0..35) |i| {
+            a[i] = @as(f32, @floatFromInt(i + 1)) * 0.25;
+            b[i] = @as(f32, @floatFromInt(35 - i)) * 0.125;
+        }
+        const got = vexMixedMatMulStep(&a, &b, &c, 35);
+        var exp: f32 = 0.0;
+        for (0..35) |i| {
+            for (0..35) |j| c_ref[j] += a[i] * b[j];
+            exp += c_ref[i] * 0.5 - @as(f32, @floatFromInt(i & 15));
+        }
+        try testing.expectEqual(@as(u32, @bitCast(exp)), @as(u32, @bitCast(got)));
+        try testing.expectEqualSlices(f32, &c_ref, &c);
+    }
+
+    // 3. Range-narrowed `u64 & 15 -> f64` alongside full high-bit `u64 -> f64` (exact round-to-odd!).
+    {
+        const hi: u64 = (@as(u64, 1) << 63) + 0x1234_5678_9abc;
+        const exp_hi: f64 = @as(f64, @floatFromInt(hi)) + @as(f64, @floatFromInt(hi & 15));
+        try testing.expectEqual(@as(u64, @bitCast(exp_hi)), @as(u64, @bitCast(u64ToFloatMixed(hi))));
+        // Exact tie-to-even with sticky bit at bit 0 when bit 63 is set!
+        const sticky: u64 = (@as(u64, 1) << 63) | (1 << 10) | 1;
+        const exp_sticky: f64 = @as(f64, @floatFromInt(sticky)) + 1.0;
+        try testing.expectEqual(@as(u64, @bitCast(exp_sticky)), @as(u64, @bitCast(u64ToFloatMixed(sticky))));
+    }
+
+    // 4. Branchless cmov binary search & diamond clamp.
+    {
+        const sorted = [_]u64{ 2, 5, 8, 12, 19, 25, 31, 44, 58, 72, 99, 120, 255 };
+        try testing.expectEqual(@as(usize, 0), branchlessLowerBound(&sorted, 0));
+        try testing.expectEqual(@as(usize, 0), branchlessLowerBound(&sorted, 2));
+        try testing.expectEqual(@as(usize, 4), branchlessLowerBound(&sorted, 19));
+        try testing.expectEqual(@as(usize, 5), branchlessLowerBound(&sorted, 20));
+        try testing.expectEqual(@as(usize, sorted.len), branchlessLowerBound(&sorted, 999));
+
+        try testing.expectEqual(@as(u64, 7), branchlessDiamondClamp(10, 15));
+        try testing.expectEqual(@as(u64, 7), branchlessDiamondClamp(20, 15));
+        try testing.expectEqual(@as(u64, 18), branchlessDiamondClamp(30, 15));
+    }
+}

@@ -1104,6 +1104,11 @@ fn rewriteInstOperands(func: *Func, iid: InstId, map: []const InstId) void {
             inst.data.select.t = replaceId(map, inst.data.select.t);
             inst.data.select.f = replaceId(map, inst.data.select.f);
         },
+        .fma => {
+            inst.data.fma.a = replaceId(map, inst.data.fma.a);
+            inst.data.fma.b = replaceId(map, inst.data.fma.b);
+            inst.data.fma.c = replaceId(map, inst.data.fma.c);
+        },
         .load => {
             inst.data.load.ptr = replaceId(map, inst.data.load.ptr);
         },

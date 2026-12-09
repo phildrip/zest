@@ -85,6 +85,7 @@ fn isPureForGvn(op: Opcode) bool {
         .fsub,
         .fmul,
         .fdiv,
+        .fma,
         .fneg,
         .fabs,
         .fsqrt,
@@ -249,6 +250,13 @@ fn makeGvnKey(inst: *const Inst) ?GvnKey {
             .a = inst.data.select.cond.index(),
             .b = inst.data.select.t.index(),
             .c = inst.data.select.f.index(),
+        },
+        .fma => .{
+            .op = .fma,
+            .ty = inst.ty,
+            .a = inst.data.fma.a.index(),
+            .b = inst.data.fma.b.index(),
+            .c = inst.data.fma.c.index(),
         },
         else => null,
     };

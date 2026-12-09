@@ -287,6 +287,14 @@ pub fn writeInst(w: *std.Io.Writer, func: *const Func, iid: InstId) std.Io.Write
             try w.writeAll(", ");
             try writeInstId(w, inst.data.select.f);
         },
+        .fma => {
+            try w.writeAll(" ");
+            try writeInstId(w, inst.data.fma.a);
+            try w.writeAll(", ");
+            try writeInstId(w, inst.data.fma.b);
+            try w.writeAll(", ");
+            try writeInstId(w, inst.data.fma.c);
+        },
         .call => {
             try w.print(" {s}#{d}", .{ @tagName(inst.data.call.sym_kind), inst.data.call.sym_id });
             try writeArgList(w, func.extraInsts(inst.data.call.args));

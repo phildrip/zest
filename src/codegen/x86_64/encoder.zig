@@ -545,7 +545,8 @@ pub const Instruction = struct {
         vex.w = inst.encoding.data.mode.isLong();
 
         switch (op_en) {
-            .z, .i, .zi, .ii, .ia, .fd, .td, .d, .o, .oz, .oi, .zo => unreachable,
+            .z => {},
+            .i, .zi, .ii, .ia, .fd, .td, .d, .o, .oz, .oi, .zo => unreachable,
             .m, .mi, .m1, .mc, .mr, .rm, .rmi, .mri, .mrc, .rm0, .vm, .vmi, .rvm, .rvmr, .rvmi, .mvr, .rmv => {
                 const r_op = switch (op_en) {
                     .rm, .rmi, .rm0, .rvm, .rvmr, .rvmi, .rmv => inst.ops[0],
@@ -2777,4 +2778,23 @@ test "assemble - CMOVcc" {
         try as.assemble(output.writer());
         try expectEqualHexStrings(&expected, output.items, input);
     }
+}
+
+test "assemble - vzeroupper" {
+    const avx_target: std.Target = .{
+        .cpu = .{
+            .arch = .x86_64,
+            .model = &std.Target.x86.cpu.x86_64_v3,
+            .features = std.Target.x86.featureSet(&.{.avx}),
+        },
+        .os = @import("builtin").target.os,
+        .abi = .none,
+        .ofmt = .elf,
+        .dynamic_linker = .none,
+    };
+    const inst = try Instruction.new(.none, .vzeroupper, &.{}, &avx_target);
+    var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+    try inst.encode(&aw.writer, .{});
+    try testing.expectEqualSlices(u8, &.{ 0xc5, 0xf8, 0x77 }, aw.written());
 }

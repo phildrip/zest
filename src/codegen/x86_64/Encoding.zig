@@ -517,6 +517,7 @@ pub const Mnemonic = enum {
     vtestpd, vtestps,
     vucomisd, vucomiss, vunpckhpd, vunpckhps, vunpcklpd, vunpcklps,
     vxorpd, vxorps,
+    vzeroupper,
     // BMI
     andn, bextr, blsi, blsmsk, blsr, tzcnt,
     // BMI2

@@ -1298,6 +1298,9 @@ pub const Inst = struct {
         /// Convert single-precision floating-point values to 16-bit floating-point values
         cvtps2ph,
 
+        /// Zero upper bits of YMM registers
+        zeroupper,
+
         // FMA
         /// Fused multiply-add of packed single-precision floating-point values
         /// Fused multiply-add of scalar single-precision floating-point values
@@ -1756,9 +1759,9 @@ pub const Inst = struct {
             assert(@sizeOf(Data) == 8);
         }
         const Mnemonic = @import("Encoding.zig").Mnemonic;
-        if (@typeInfo(Mnemonic).@"enum".field_names.len != 978 or
+        if (@typeInfo(Mnemonic).@"enum".field_names.len != 979 or
             @typeInfo(Fixes).@"enum".field_names.len != 231 or
-            @typeInfo(Tag).@"enum".field_names.len != 251)
+            @typeInfo(Tag).@"enum".field_names.len != 252)
         {
             const cond_src = (struct {
                 fn src() std.lang.SourceLocation {
