@@ -157,8 +157,7 @@ fn isSendSafeSpawnArgTypeRec(ty: Type, zcu: *Zcu, stack: *[32]InternPool.Index, 
     stack[depth] = key_ip;
 
     switch (u.zigTypeTag(zcu)) {
-        .void, .noreturn, .bool, .int, .float, .comptime_int, .comptime_float,
-        .@"enum", .error_set, .type, .undefined, .null, .enum_literal => return true,
+        .void, .noreturn, .bool, .int, .float, .comptime_int, .comptime_float, .@"enum", .error_set, .type, .undefined, .null, .enum_literal => return true,
         .array, .vector => return isSendSafeSpawnArgTypeRec(u.childType(zcu), zcu, stack, depth + 1),
         .pointer => {
             const info = u.ptrInfo(zcu);
@@ -377,19 +376,50 @@ const HashMapKV = struct {
     val: ?Type = null,
 };
 
-fn extractHashMapKV(u: Type, zcu: *Zcu) HashMapKV {
+/// Extracts the `K` and `V` types of a `std` HashMap / ArrayHashMap struct.
+/// When `pt` is available and no methods referencing `K`/`V` have been lazily
+/// analyzed yet (e.g., a map only initialized to `.empty` and `deinit`ed),
+/// resolves the container's `KV` struct declaration on demand so classification
+/// does not spuriously fail with `zest.core.type_wall`.
+fn extractHashMapKV(u: Type, zcu: *Zcu, pt: ?Zcu.PerThread) HashMapKV {
     const ip = &zcu.intern_pool;
     const key_ip = u.toIntern();
-    const st = ip.loadStructType(key_ip);
+    var st = ip.loadStructType(key_ip);
+    if (!ZestCommon.structFieldsAreResolved(st, ip)) {
+        if (pt) |p| {
+            const au: InternPool.AnalUnit = .wrap(.{ .type_layout = key_ip });
+            if (!zcu.analysis_in_progress.contains(au)) {
+                p.ensureTypeLayoutUpToDate(u, null) catch {};
+                st = ip.loadStructType(key_ip);
+            }
+        }
+    }
     if (!ZestCommon.structFieldsAreResolved(st, ip)) return .{};
     var key_ty: ?Type = null;
     var val_ty: ?Type = null;
     const ns = zcu.namespacePtr(st.namespace);
     for (ns.pub_decls.keys()) |nav| {
         if (std.mem.eql(u8, ip.getNav(nav).name.toSlice(ip), "KV")) {
+            if (ip.getNav(nav).resolved == null) {
+                if (pt) |p| {
+                    const nav_au: InternPool.AnalUnit = .wrap(.{ .nav_val = nav });
+                    if (!zcu.analysis_in_progress.contains(nav_au)) {
+                        p.ensureNavValUpToDate(nav, null) catch {};
+                    }
+                }
+            }
             if (ip.getNav(nav).resolved) |res| {
                 if (res.value != .none and ip.indexToKey(res.value) == .struct_type) {
-                    const kv_st = ip.loadStructType(res.value);
+                    var kv_st = ip.loadStructType(res.value);
+                    if (!ZestCommon.structFieldsAreResolved(kv_st, ip)) {
+                        if (pt) |p| {
+                            const kv_au: InternPool.AnalUnit = .wrap(.{ .type_layout = res.value });
+                            if (!zcu.analysis_in_progress.contains(kv_au)) {
+                                p.ensureTypeLayoutUpToDate(.fromInterned(res.value), null) catch {};
+                                kv_st = ip.loadStructType(res.value);
+                            }
+                        }
+                    }
                     if (ZestCommon.structFieldsAreResolved(kv_st, ip)) {
                         const fnames = kv_st.field_names.get(ip);
                         const ftypes = kv_st.field_types.get(ip);
@@ -579,8 +609,7 @@ fn classifyTypeRec(ty: Type, zcu: *Zcu, pt: ?Zcu.PerThread, stack: *[32]InternPo
     stack[depth] = key_ip;
 
     switch (u.zigTypeTag(zcu)) {
-        .void, .noreturn, .bool, .int, .float, .comptime_int, .comptime_float,
-        .@"enum", .error_set, .type, .undefined, .null, .enum_literal => return .value,
+        .void, .noreturn, .bool, .int, .float, .comptime_int, .comptime_float, .@"enum", .error_set, .type, .undefined, .null, .enum_literal => return .value,
         .vector, .array => return classifyTypeRec(u.childType(zcu), zcu, pt, stack, depth + 1),
         .pointer => {
             const info = u.ptrInfo(zcu);
@@ -617,8 +646,7 @@ fn classifyTypeRec(ty: Type, zcu: *Zcu, pt: ?Zcu.PerThread, stack: *[32]InternPo
                 }
                 return .value;
             }
-            if (ZestCommon.isStdZestStructType(u, zcu, "zest.Mutex(", .{}))
-            {
+            if (ZestCommon.isStdZestStructType(u, zcu, "zest.Mutex(", .{})) {
                 const st = ip.loadStructType(key_ip);
                 if (!ZestCommon.structFieldsAreResolved(st, ip)) return .forbidden;
                 for (st.field_types.get(ip)) |fty_ip| {
@@ -766,7 +794,7 @@ fn classifyTypeRec(ty: Type, zcu: *Zcu, pt: ?Zcu.PerThread, stack: *[32]InternPo
                 return .view;
             }
             if (ZestCommon.isHashMapStruct(u, zcu)) {
-                const kv = extractHashMapKV(u, zcu);
+                const kv = extractHashMapKV(u, zcu, pt);
                 const k_ty = kv.key orelse return .forbidden;
                 const v_ty = kv.val orelse return .forbidden;
                 const ku = classifyTypeRec(k_ty, zcu, pt, stack, depth + 1);
@@ -1113,7 +1141,7 @@ fn explainForbiddenTypeRec(
                 return formatForbiddenReason(buf, p, "container 'MultiArrayList.Slice' requires Value elements", .{});
             }
             if (ZestCommon.isHashMapStruct(u, zcu)) {
-                const kv = extractHashMapKV(u, zcu);
+                const kv = extractHashMapKV(u, zcu, null);
                 if (kv.key) |k_ty| {
                     var cstack = stack.*;
                     const ku = classifyTypeRec(k_ty, zcu, null, &cstack, depth + 1);
@@ -1372,6 +1400,10 @@ const Place = struct {
 const ActiveBorrow = struct {
     place: Place,
     holder: Air.Inst.Index,
+    /// Optional secondary instruction whose uses also govern this borrow's
+    /// lifetime (e.g. when a borrow is held by a spill slot or reused holder
+    /// via `recordBorrowExp` while direct SSA uses remain live).
+    exp_inst: ?Air.Inst.Index = null,
     expires_at: u32,
     is_reservation: bool = false,
     named_borrow: ?[]const u8 = null,
@@ -1818,13 +1850,9 @@ const CoreChecker = struct {
     fn storeLhsChainParent(self: *const CoreChecker, inst: Air.Inst.Index) ?Air.Inst.Ref {
         const tags = self.air.instructions.items(.tag);
         const datas = self.air.instructions.items(.data);
-        const idx = @intFromEnum(inst);
+        const idx = @backingInt(inst);
         return switch (tags[idx]) {
-            .struct_field_ptr_index_0, .struct_field_ptr_index_1,
-            .struct_field_ptr_index_2, .struct_field_ptr_index_3,
-            .optional_payload_ptr, .optional_payload_ptr_set,
-            .unwrap_errunion_payload_ptr, .errunion_payload_ptr_set,
-            .ptr_cast => datas[idx].ty_op.operand,
+            .struct_field_ptr_index_0, .struct_field_ptr_index_1, .struct_field_ptr_index_2, .struct_field_ptr_index_3, .optional_payload_ptr, .optional_payload_ptr_set, .unwrap_errunion_payload_ptr, .errunion_payload_ptr_set, .ptr_cast => datas[idx].ty_op.operand,
             .struct_field_ptr => self.air.extraData(Air.StructField, datas[idx].ty_pl.payload).data.struct_operand,
             .slice_elem_ptr, .ptr_elem_ptr, .ptr_add, .ptr_sub => self.air.extraData(Air.Bin, datas[idx].ty_pl.payload).data.lhs,
             else => null,
@@ -1857,12 +1885,9 @@ const CoreChecker = struct {
         var cur_opt: ?Air.Inst.Index = inst;
         for (0..16) |_| {
             const cur = cur_opt orelse break;
-            const idx = @intFromEnum(cur);
+            const idx = @backingInt(cur);
             switch (tags[idx]) {
-                .optional_payload_ptr, .optional_payload_ptr_set,
-                .unwrap_errunion_payload_ptr, .errunion_payload_ptr_set,
-                .struct_field_ptr_index_0, .struct_field_ptr_index_1,
-                .struct_field_ptr_index_2, .struct_field_ptr_index_3 => {
+                .optional_payload_ptr, .optional_payload_ptr_set, .unwrap_errunion_payload_ptr, .errunion_payload_ptr_set, .struct_field_ptr_index_0, .struct_field_ptr_index_1, .struct_field_ptr_index_2, .struct_field_ptr_index_3 => {
                     const next = datas[idx].ty_op.operand.toIndex() orelse break;
                     try self.recordUseAt(next, pos);
                     cur_opt = next;
@@ -1879,15 +1904,14 @@ const CoreChecker = struct {
                     try self.recordUseAt(next, pos);
                     cur_opt = next;
                 },
-                .load, .ptr_cast, .array_to_slice, .slice_ptr, .slice_len,
-                .optional_payload, .unwrap_errunion_payload => {
+                .load, .ptr_cast, .array_to_slice, .slice_ptr, .slice_len, .optional_payload, .unwrap_errunion_payload => {
                     if (datas[idx].ty_op.operand.toIndex()) |op_inst| {
                         var target = op_inst;
-                        var target_tag = tags[@intFromEnum(target)];
+                        var target_tag = tags[@backingInt(target)];
                         if (tags[idx] == .load and target_tag == .ptr_cast) {
-                            if (datas[@intFromEnum(target)].ty_op.operand.toIndex()) |inner| {
+                            if (datas[@backingInt(target)].ty_op.operand.toIndex()) |inner| {
                                 target = inner;
-                                target_tag = tags[@intFromEnum(target)];
+                                target_tag = tags[@backingInt(target)];
                             }
                         }
                         const is_const_widening_call_cast = blk_cw: {
@@ -1934,7 +1958,7 @@ const CoreChecker = struct {
             self.cur_pos += 1;
             try self.def_pos.put(self.zcu.gpa, inst, pos);
 
-            const idx = @intFromEnum(inst);
+            const idx = @backingInt(inst);
             const tag = tags[idx];
             const data = datas[idx];
             switch (tag) {
@@ -1945,45 +1969,23 @@ const CoreChecker = struct {
                         .dbg = .{ .line = data.dbg_stmt.line, .column = data.dbg_stmt.column },
                     });
                 },
-                .dbg_empty_stmt, .arg, .alloc, .unreach, .trap, .breakpoint,
-                .inferred_alloc, .inferred_alloc_comptime, .ret_addr, .frame_addr, .err_return_trace, .ret_ptr => {},
+                .dbg_empty_stmt, .arg, .alloc, .unreach, .trap, .breakpoint, .inferred_alloc, .inferred_alloc_comptime, .ret_addr, .frame_addr, .err_return_trace, .ret_ptr => {},
 
                 .store, .store_safe => {
                     try self.markStoreLhsChain(data.bin_op.lhs, pos);
                     try self.touchRef(data.bin_op.lhs, pos);
                     try self.touchRef(data.bin_op.rhs, pos);
                 },
-                .set_union_tag, .memcpy, .memmove, .memset, .memset_safe,
-                .array_elem_val, .slice_elem_val, .ptr_elem_val,
-                .add, .add_safe, .add_optimized, .add_wrap, .add_sat,
-                .sub, .sub_safe, .sub_optimized, .sub_wrap, .sub_sat,
-                .mul, .mul_safe, .mul_optimized, .mul_wrap, .mul_sat,
-                .div_float, .div_float_optimized, .div_trunc, .div_floor, .div_exact,
-                .rem, .mod, .shl, .shl_exact, .shl_sat, .shr, .shr_exact,
-                .bit_and, .bit_or, .xor,
-                .cmp_lt, .cmp_lt_optimized, .cmp_lte, .cmp_lte_optimized,
-                .cmp_eq, .cmp_eq_optimized, .cmp_gte, .cmp_gte_optimized,
-                .cmp_gt, .cmp_gt_optimized, .cmp_neq, .cmp_neq_optimized => {
+                .set_union_tag, .memcpy, .memmove, .memset, .memset_safe, .array_elem_val, .slice_elem_val, .ptr_elem_val, .add, .add_safe, .add_optimized, .add_wrap, .add_sat, .sub, .sub_safe, .sub_optimized, .sub_wrap, .sub_sat, .mul, .mul_safe, .mul_optimized, .mul_wrap, .mul_sat, .div_float, .div_float_optimized, .div_trunc, .div_floor, .div_exact, .rem, .mod, .shl, .shl_exact, .shl_sat, .shr, .shr_exact, .bit_and, .bit_or, .xor, .cmp_lt, .cmp_lt_optimized, .cmp_lte, .cmp_lte_optimized, .cmp_eq, .cmp_eq_optimized, .cmp_gte, .cmp_gte_optimized, .cmp_gt, .cmp_gt_optimized, .cmp_neq, .cmp_neq_optimized => {
                     try self.touchRef(data.bin_op.lhs, pos);
                     try self.touchRef(data.bin_op.rhs, pos);
                 },
 
-                .ret, .ret_safe, .ret_load, .is_null, .is_non_null, .is_null_ptr, .is_non_null_ptr,
-                .is_err, .is_non_err, .is_err_ptr, .is_non_err_ptr, .is_named_enum_value,
-                .neg, .neg_optimized, .sqrt, .sin, .cos, .tan, .exp, .exp2,
-                .log, .log2, .log10, .floor, .ceil, .round, .trunc_float => {
+                .ret, .ret_safe, .ret_load, .is_null, .is_non_null, .is_null_ptr, .is_non_null_ptr, .is_err, .is_non_err, .is_err_ptr, .is_non_err_ptr, .is_named_enum_value, .tag_name, .error_name, .neg, .neg_optimized, .sqrt, .sin, .cos, .tan, .exp, .exp2, .log, .log2, .log10, .floor, .ceil, .round, .trunc_float => {
                     try self.touchRef(data.un_op, pos);
                 },
 
-                .load, .bit_cast, .bit_cast_safe, .ptr_cast, .slice_len, .slice_ptr,
-                .ptr_slice_len_ptr, .ptr_slice_ptr_ptr, .array_to_slice, .splat, .get_union_tag,
-                .struct_field_ptr_index_0, .struct_field_ptr_index_1, .struct_field_ptr_index_2, .struct_field_ptr_index_3,
-                .optional_payload, .optional_payload_ptr, .optional_payload_ptr_set,
-                .unwrap_errunion_payload, .unwrap_errunion_payload_ptr,
-                .errunion_payload_ptr_set, .unwrap_errunion_err, .unwrap_errunion_err_ptr,
-                .wrap_optional, .wrap_errunion_payload, .wrap_errunion_err,
-                .int_cast, .int_cast_safe, .error_cast, .int_from_float, .int_from_float_safe, .float_from_int, .fpext, .fptrunc, .trunc,
-                .clz, .ctz, .popcount, .byte_swap, .bit_reverse, .not, .abs => {
+                .load, .bit_cast, .bit_cast_safe, .ptr_cast, .slice_len, .slice_ptr, .ptr_slice_len_ptr, .ptr_slice_ptr_ptr, .array_to_slice, .splat, .get_union_tag, .struct_field_ptr_index_0, .struct_field_ptr_index_1, .struct_field_ptr_index_2, .struct_field_ptr_index_3, .optional_payload, .optional_payload_ptr, .optional_payload_ptr_set, .unwrap_errunion_payload, .unwrap_errunion_payload_ptr, .errunion_payload_ptr_set, .unwrap_errunion_err, .unwrap_errunion_err_ptr, .wrap_optional, .wrap_errunion_payload, .wrap_errunion_err, .int_cast, .int_cast_safe, .error_cast, .int_from_float, .int_from_float_safe, .float_from_int, .fpext, .fptrunc, .trunc, .clz, .ctz, .popcount, .byte_swap, .bit_reverse, .not, .abs => {
                     try self.touchRef(data.ty_op.operand, pos);
                 },
 
@@ -1991,8 +1993,7 @@ const CoreChecker = struct {
                     const sf = self.air.extraData(Air.StructField, data.ty_pl.payload).data;
                     try self.touchRef(sf.struct_operand, pos);
                 },
-                .slice, .slice_elem_ptr, .ptr_elem_ptr, .ptr_add, .ptr_sub,
-                .add_with_overflow, .sub_with_overflow, .mul_with_overflow, .shl_with_overflow => {
+                .slice, .slice_elem_ptr, .ptr_elem_ptr, .ptr_add, .ptr_sub, .add_with_overflow, .sub_with_overflow, .mul_with_overflow, .shl_with_overflow => {
                     const b = self.air.extraData(Air.Bin, data.ty_pl.payload).data;
                     try self.touchRef(b.lhs, pos);
                     try self.touchRef(b.rhs, pos);
@@ -2015,7 +2016,7 @@ const CoreChecker = struct {
                     try self.touchRef(data.pl_op.operand, pos);
                     if (data.pl_op.operand.toIndex()) |vi| {
                         try self.named_allocs.put(self.zcu.gpa, vi, {});
-                        const nts: Air.NullTerminatedString = @enumFromInt(data.pl_op.payload);
+                        const nts: Air.NullTerminatedString = @fromBackingInt(@intCast(data.pl_op.payload));
                         try self.alloc_names.put(self.zcu.gpa, vi, nts.toSlice(self.air.*));
                     }
                 },
@@ -2085,15 +2086,9 @@ const CoreChecker = struct {
         const inst = cur.toIndex() orelse return null;
         const tags = self.air.instructions.items(.tag);
         const datas = self.air.instructions.items(.data);
-        const idx = @intFromEnum(inst);
+        const idx = @backingInt(inst);
         return switch (tags[idx]) {
-            .struct_field_ptr_index_0, .struct_field_ptr_index_1,
-            .struct_field_ptr_index_2, .struct_field_ptr_index_3,
-            .ptr_cast, .ptr_slice_len_ptr, .ptr_slice_ptr_ptr,
-            .optional_payload_ptr, .optional_payload_ptr_set,
-            .unwrap_errunion_payload_ptr, .unwrap_errunion_err_ptr,
-            .optional_payload, .unwrap_errunion_payload,
-            .array_to_slice, .slice_ptr, .wrap_optional, .wrap_errunion_payload => datas[idx].ty_op.operand,
+            .struct_field_ptr_index_0, .struct_field_ptr_index_1, .struct_field_ptr_index_2, .struct_field_ptr_index_3, .ptr_cast, .ptr_slice_len_ptr, .ptr_slice_ptr_ptr, .optional_payload_ptr, .optional_payload_ptr_set, .unwrap_errunion_payload_ptr, .unwrap_errunion_err_ptr, .optional_payload, .unwrap_errunion_payload, .array_to_slice, .slice_ptr, .wrap_optional, .wrap_errunion_payload => datas[idx].ty_op.operand,
             .struct_field_ptr => self.air.extraData(Air.StructField, datas[idx].ty_pl.payload).data.struct_operand,
             .slice, .slice_elem_ptr, .ptr_elem_ptr => self.air.extraData(Air.Bin, datas[idx].ty_pl.payload).data.lhs,
             else => null,
@@ -2240,9 +2235,9 @@ const CoreChecker = struct {
         const tags = self.air.instructions.items(.tag);
         const datas = self.air.instructions.items(.data);
         var cur = ref.toIndex() orelse return false;
-        if (tags[@intFromEnum(cur)] != .ptr_cast) return false;
+        if (tags[@backingInt(cur)] != .ptr_cast) return false;
         for (0..8) |_| {
-            const idx = @intFromEnum(cur);
+            const idx = @backingInt(cur);
             switch (tags[idx]) {
                 .ptr_cast => cur = datas[idx].ty_op.operand.toIndex() orelse return false,
                 .alloc => {
@@ -2262,7 +2257,7 @@ const CoreChecker = struct {
             rev_steps[rev_len.*] = step;
             rev_len.* += 1;
         } else {
-            for (0 .. rev_steps.len - 1) |i| {
+            for (0..rev_steps.len - 1) |i| {
                 rev_steps[i] = rev_steps[i + 1];
             }
             rev_steps[rev_steps.len - 1] = step;
@@ -2287,7 +2282,15 @@ const CoreChecker = struct {
         var readonly_view: bool = false;
 
         for (0..256) |_| {
+            // If this SSA value was spilled to an unnamed stack slot, resolve directly
+            // to that spill slot's Place so we preserve its borrow holder instead of
+            // walking past it into an ancestor borrow's `ssa_places` entry.
             if (self.spilled_ssas.get(cur)) |spill_slot| {
+                if (self.slot_places.get(spill_slot)) |sp| {
+                    found = sp;
+                    holder = sp.holder orelse spill_slot;
+                    break;
+                }
                 holder = spill_slot;
             }
             if (self.ssa_places.get(cur)) |sp| {
@@ -2295,7 +2298,7 @@ const CoreChecker = struct {
                 holder = sp.holder orelse cur;
                 break;
             }
-            const idx = @intFromEnum(cur);
+            const idx = @backingInt(cur);
             const tag = tags[idx];
             switch (tag) {
                 .alloc => {
@@ -2321,7 +2324,7 @@ const CoreChecker = struct {
                     const load_steps_start = rev_len;
                     const load_dropped_start = dropped_leaf;
                     for (0..64) |_| {
-                        const sidx = @intFromEnum(slot);
+                        const sidx = @backingInt(slot);
                         switch (tags[sidx]) {
                             .ptr_cast => {
                                 if (self.isConstPtrToViewOrOwner(self.air.typeOfIndex(slot, ip)) and
@@ -2331,8 +2334,7 @@ const CoreChecker = struct {
                                 }
                                 slot = datas[sidx].ty_op.operand.toIndex() orelse return null;
                             },
-                            .struct_field_ptr_index_0, .struct_field_ptr_index_1,
-                            .struct_field_ptr_index_2, .struct_field_ptr_index_3 => |ft| {
+                            .struct_field_ptr_index_0, .struct_field_ptr_index_1, .struct_field_ptr_index_2, .struct_field_ptr_index_3 => |ft| {
                                 const fi: u32 = switch (ft) {
                                     .struct_field_ptr_index_0 => 0,
                                     .struct_field_ptr_index_1 => 1,
@@ -2386,8 +2388,7 @@ const CoreChecker = struct {
                     if (holder == null) holder = cur;
                     cur = sf.struct_operand.toIndex() orelse return null;
                 },
-                .struct_field_ptr_index_0, .struct_field_ptr_index_1,
-                .struct_field_ptr_index_2, .struct_field_ptr_index_3 => |ft| {
+                .struct_field_ptr_index_0, .struct_field_ptr_index_1, .struct_field_ptr_index_2, .struct_field_ptr_index_3 => |ft| {
                     const fi: u32 = switch (ft) {
                         .struct_field_ptr_index_0 => 0,
                         .struct_field_ptr_index_1 => 1,
@@ -2456,13 +2457,13 @@ const CoreChecker = struct {
                         null;
                     var base_ref = op_ref;
                     while (base_ref.toIndex()) |bi| {
-                        if (tags[@intFromEnum(bi)] == .ptr_cast) {
-                            base_ref = datas[@intFromEnum(bi)].ty_op.operand;
+                        if (tags[@backingInt(bi)] == .ptr_cast) {
+                            base_ref = datas[@backingInt(bi)].ty_op.operand;
                         } else break;
                     }
                     if (base_ref.toIndex()) |bi| {
-                        if (tags[@intFromEnum(bi)] == .ptr_add) {
-                            const pb = self.air.extraData(Air.Bin, datas[@intFromEnum(bi)].ty_pl.payload).data;
+                        if (tags[@backingInt(bi)] == .ptr_add) {
+                            const pb = self.air.extraData(Air.Bin, datas[@backingInt(bi)].ty_pl.payload).data;
                             const step: PlaceStep = if (constU64(pb.rhs, ip)) |start|
                                 .{ .slice_range = .{
                                     .start = start,
@@ -2504,13 +2505,13 @@ const CoreChecker = struct {
                     if (holder == null) holder = cur;
                     var next_ref = b.lhs;
                     while (next_ref.toIndex()) |ni| {
-                        if (tags[@intFromEnum(ni)] == .ptr_cast) {
-                            next_ref = datas[@intFromEnum(ni)].ty_op.operand;
+                        if (tags[@backingInt(ni)] == .ptr_cast) {
+                            next_ref = datas[@backingInt(ni)].ty_op.operand;
                         } else break;
                     }
                     if (next_ref.toIndex()) |ni| {
-                        if (tags[@intFromEnum(ni)] == .ptr_add) {
-                            const pb = self.air.extraData(Air.Bin, datas[@intFromEnum(ni)].ty_pl.payload).data;
+                        if (tags[@backingInt(ni)] == .ptr_add) {
+                            const pb = self.air.extraData(Air.Bin, datas[@backingInt(ni)].ty_pl.payload).data;
                             const step: PlaceStep = if (constU64(pb.rhs, ip)) |start|
                                 .{ .slice_range = .{
                                     .start = start,
@@ -2614,7 +2615,7 @@ const CoreChecker = struct {
         var rev_len: u8 = 0;
         var cur = ref.toIndex() orelse return null;
         for (0..16) |_| {
-            const idx = @intFromEnum(cur);
+            const idx = @backingInt(cur);
             switch (tags[idx]) {
                 .ret_ptr => {
                     var out: FieldWriteKey = .{ .alloc = cur, .len = rev_len };
@@ -2624,8 +2625,7 @@ const CoreChecker = struct {
                     }
                     return out;
                 },
-                .struct_field_ptr_index_0, .struct_field_ptr_index_1,
-                .struct_field_ptr_index_2, .struct_field_ptr_index_3 => |ft| {
+                .struct_field_ptr_index_0, .struct_field_ptr_index_1, .struct_field_ptr_index_2, .struct_field_ptr_index_3 => |ft| {
                     if (rev_len >= max_field_write_depth) return null;
                     const fi: u32 = switch (ft) {
                         .struct_field_ptr_index_0 => 0,
@@ -2654,8 +2654,7 @@ const CoreChecker = struct {
                     rev_len += 1;
                     cur = b.lhs.toIndex() orelse return null;
                 },
-                .ptr_cast, .optional_payload_ptr, .optional_payload_ptr_set,
-                .unwrap_errunion_payload_ptr, .errunion_payload_ptr_set => {
+                .ptr_cast, .optional_payload_ptr, .optional_payload_ptr_set, .unwrap_errunion_payload_ptr, .errunion_payload_ptr_set => {
                     cur = datas[idx].ty_op.operand.toIndex() orelse return null;
                 },
                 else => return null,
@@ -2669,13 +2668,10 @@ const CoreChecker = struct {
         const datas = self.air.instructions.items(.data);
         var cur = ref.toIndex() orelse return false;
         for (0..16) |_| {
-            const idx = @intFromEnum(cur);
+            const idx = @backingInt(cur);
             switch (tags[idx]) {
                 .ret_ptr => return true,
-                .struct_field_ptr_index_0, .struct_field_ptr_index_1,
-                .struct_field_ptr_index_2, .struct_field_ptr_index_3,
-                .ptr_cast, .optional_payload_ptr, .optional_payload_ptr_set,
-                .unwrap_errunion_payload_ptr, .errunion_payload_ptr_set => {
+                .struct_field_ptr_index_0, .struct_field_ptr_index_1, .struct_field_ptr_index_2, .struct_field_ptr_index_3, .ptr_cast, .optional_payload_ptr, .optional_payload_ptr_set, .unwrap_errunion_payload_ptr, .errunion_payload_ptr_set => {
                     cur = datas[idx].ty_op.operand.toIndex() orelse return false;
                 },
                 .struct_field_ptr => {
@@ -2736,19 +2732,23 @@ const CoreChecker = struct {
         try self.recordBorrowExp(holder, holder, place);
     }
 
-    fn appendAllocOriginBorrow(self: *CoreChecker, holder: Air.Inst.Index, exp: u32, ao: Place) !void {
+    fn appendAllocOriginBorrow(self: *CoreChecker, holder: Air.Inst.Index, exp_inst: Air.Inst.Index, exp: u32, ao: Place) !void {
         var ap = ao;
         ap.holder = holder;
         ap.is_mut = false;
         for (self.active_borrows.items) |*b| {
             if (b.holder == holder and b.named_borrow == null and !b.is_reservation and !b.place.is_mut and Place.overlaps(b.place, ap) and PlaceRoot.eql(b.place.root, ap.root)) {
-                if (exp > b.expires_at) b.expires_at = exp;
+                if (exp > b.expires_at) {
+                    b.expires_at = exp;
+                    b.exp_inst = if (exp_inst != holder) exp_inst else null;
+                }
                 return;
             }
         }
         try self.active_borrows.append(self.zcu.gpa, .{
             .place = ap,
             .holder = holder,
+            .exp_inst = if (exp_inst != holder) exp_inst else null,
             .expires_at = exp,
             .origin_loc = self.curDbgLoc(),
         });
@@ -2774,7 +2774,7 @@ const CoreChecker = struct {
         }
         const exp = self.last_use.get(exp_inst) orelse return;
         if (exp >= self.cur_pos) {
-            try self.appendAllocOriginBorrow(holder, exp, ao);
+            try self.appendAllocOriginBorrow(holder, exp_inst, exp, ao);
         }
     }
 
@@ -2784,6 +2784,7 @@ const CoreChecker = struct {
         try self.active_borrows.append(self.zcu.gpa, .{
             .place = place,
             .holder = holder,
+            .exp_inst = if (exp_inst != holder) exp_inst else null,
             .expires_at = exp,
             .origin_loc = self.curDbgLoc(),
         });
@@ -2827,7 +2828,12 @@ const CoreChecker = struct {
         for (self.active_borrows.items) |*b| {
             if (b.holder == rhs_inst and b.named_borrow == null and !b.is_reservation) {
                 b.holder = slot_inst;
-                if (slot_exp > b.expires_at) b.expires_at = slot_exp;
+                if (slot_exp > b.expires_at) {
+                    b.expires_at = slot_exp;
+                    b.exp_inst = null;
+                } else if (rhs_inst != slot_inst and b.exp_inst == null) {
+                    b.exp_inst = rhs_inst;
+                }
                 transferred = true;
             }
         }
@@ -2844,6 +2850,7 @@ const CoreChecker = struct {
             if (b.holder == src_holder and b.named_borrow == null and !b.is_reservation) {
                 var nb = b;
                 nb.holder = dst_holder;
+                nb.exp_inst = null;
                 nb.expires_at = dst_exp;
                 try self.active_borrows.append(self.zcu.gpa, nb);
                 copied = true;
@@ -2874,14 +2881,63 @@ const CoreChecker = struct {
             std.mem.eql(u8, name, "close");
     }
 
-    fn isNonConsumingOwnerMethod(name: []const u8) bool {
+    /// Returns true if `name` is a known non-consuming by-value method declared on a
+    /// direct `std` heap-owner container (`ArrayList`, `MultiArrayList`, `HashMap`,
+    /// `ArrayHashMap`, `ArenaAllocator`, `std.zest.OwnedSlice`).
+    ///
+    /// Restricting to genuine `std` container methods prevents user-defined structs
+    /// from spoofing a method name like `count` or `clone` to bypass move checking.
+    /// Methods that return mutable pointers/slices from a by-value `self` (`keys`,
+    /// `values`, `getPtr`, `getKeyPtr`, `getEntry`, `lastPtr`, `allocatedSlice`,
+    /// `unusedCapacitySlice`) are excluded so `*const` receivers cannot smuggle
+    /// interior mutability.
+    fn isNonConsumingStdOwnerMethod(is_std: bool, fqn: []const u8, arg_ty: Type, zcu: *Zcu, name: []const u8) bool {
+        if (!is_std or !isDirectHeapOwnerType(arg_ty, zcu)) return false;
+        const is_std_owner_ns = ZestCommon.fqnMatchesPrefix(fqn, "array_list.Aligned(") or
+            ZestCommon.fqnMatchesPrefix(fqn, "array_list.AlignedManaged(") or
+            ZestCommon.fqnMatchesPrefix(fqn, "multi_array_list.MultiArrayList(") or
+            ZestCommon.fqnMatchesPrefix(fqn, "hash_map.HashMap(") or
+            ZestCommon.fqnMatchesPrefix(fqn, "hash_map.HashMapUnmanaged(") or
+            ZestCommon.fqnMatchesPrefix(fqn, "hash_map.Custom(") or
+            ZestCommon.fqnMatchesPrefix(fqn, "array_hash_map.Custom(") or
+            ZestCommon.fqnMatchesPrefix(fqn, "heap.ArenaAllocator.") or
+            ZestCommon.fqnMatchesPrefix(fqn, "zest.OwnedSlice(");
+        if (!is_std_owner_ns) return false;
         return std.mem.eql(u8, name, "clone") or
+            std.mem.eql(u8, name, "cloneWithAllocator") or
+            std.mem.eql(u8, name, "cloneContext") or
+            std.mem.eql(u8, name, "cloneWithContext") or
+            std.mem.eql(u8, name, "cloneWithAllocatorAndContext") or
             std.mem.eql(u8, name, "slice") or
+            std.mem.eql(u8, name, "constSlice") or
             std.mem.eql(u8, name, "items") or
-            std.mem.eql(u8, name, "get") or
+            std.mem.eql(u8, name, "count") or
             std.mem.eql(u8, name, "len") or
             std.mem.eql(u8, name, "capacity") or
-            std.mem.eql(u8, name, "constSlice");
+            std.mem.eql(u8, name, "queryCapacity") or
+            std.mem.eql(u8, name, "contains") or
+            std.mem.eql(u8, name, "containsAdapted") or
+            std.mem.eql(u8, name, "containsContext") or
+            std.mem.eql(u8, name, "get") or
+            std.mem.eql(u8, name, "getAdapted") or
+            std.mem.eql(u8, name, "getContext") or
+            std.mem.eql(u8, name, "getKey") or
+            std.mem.eql(u8, name, "getKeyAdapted") or
+            std.mem.eql(u8, name, "getKeyContext") or
+            std.mem.eql(u8, name, "getIndex") or
+            std.mem.eql(u8, name, "getIndexAdapted") or
+            std.mem.eql(u8, name, "getIndexContext") or
+            std.mem.eql(u8, name, "getLast") or
+            std.mem.eql(u8, name, "getLastOrNull") or
+            std.mem.eql(u8, name, "last");
+    }
+
+    /// Returns true if a non-consuming `std` owner method is strictly read-only
+    /// (does not return a mutable view into the container, unlike `slice`/`items`).
+    fn isReadOnlyStdOwnerMethod(is_std: bool, fqn: []const u8, arg_ty: Type, zcu: *Zcu, name: []const u8) bool {
+        return isNonConsumingStdOwnerMethod(is_std, fqn, arg_ty, zcu, name) and
+            !std.mem.eql(u8, name, "slice") and
+            !std.mem.eql(u8, name, "items");
     }
 
     fn isUndefRef(self: *const CoreChecker, ref: Air.Inst.Ref) bool {
@@ -3165,7 +3221,7 @@ const CoreChecker = struct {
         var cur = ref;
         for (0..6) |_| {
             const inst = cur.toIndex() orelse return null;
-            const idx = @intFromEnum(inst);
+            const idx = @backingInt(inst);
             switch (tags[idx]) {
                 .load => return datas[idx].ty_op.operand,
                 .wrap_optional, .wrap_errunion_payload, .optional_payload, .unwrap_errunion_payload => {
@@ -3611,15 +3667,20 @@ const CoreChecker = struct {
         }
     }
 
+    /// Branch-scoped write and static-provenance state snapshotted across
+    /// `cond_br`, `switch_br`, and `try` so mutations or static-ref assignments
+    /// in one branch cannot leak into sibling branches.
     const WriteState = struct {
         alloc_writes: std.AutoHashMapUnmanaged(Air.Inst.Index, u32),
         field_writes: std.AutoHashMapUnmanaged(FieldWriteKey, u32),
         field_places: std.ArrayListUnmanaged(FieldPlaceEntry),
+        slot_all_static: std.AutoHashMapUnmanaged(Air.Inst.Index, bool),
 
         fn deinit(self: *WriteState, gpa: std.mem.Allocator) void {
             self.alloc_writes.deinit(gpa);
             self.field_writes.deinit(gpa);
             self.field_places.deinit(gpa);
+            self.slot_all_static.deinit(gpa);
         }
     };
 
@@ -3629,8 +3690,10 @@ const CoreChecker = struct {
         errdefer aw.deinit(gpa);
         var fw = try self.field_writes.clone(gpa);
         errdefer fw.deinit(gpa);
-        const fp = try self.field_places.clone(gpa);
-        return .{ .alloc_writes = aw, .field_writes = fw, .field_places = fp };
+        var fp = try self.field_places.clone(gpa);
+        errdefer fp.deinit(gpa);
+        const sas = try self.slot_all_static.clone(gpa);
+        return .{ .alloc_writes = aw, .field_writes = fw, .field_places = fp, .slot_all_static = sas };
     }
 
     fn restoreWriteState(self: *CoreChecker, src: *const WriteState) !void {
@@ -3639,13 +3702,17 @@ const CoreChecker = struct {
         errdefer next_aw.deinit(gpa);
         var next_fw = try src.field_writes.clone(gpa);
         errdefer next_fw.deinit(gpa);
-        const next_fp = try src.field_places.clone(gpa);
+        var next_fp = try src.field_places.clone(gpa);
+        errdefer next_fp.deinit(gpa);
+        const next_sas = try src.slot_all_static.clone(gpa);
         self.alloc_writes.deinit(gpa);
         self.field_writes.deinit(gpa);
         self.field_places.deinit(gpa);
+        self.slot_all_static.deinit(gpa);
         self.alloc_writes = next_aw;
         self.field_writes = next_fw;
         self.field_places = next_fp;
+        self.slot_all_static = next_sas;
     }
 
     fn adoptWriteState(self: *CoreChecker, src: WriteState) void {
@@ -3653,9 +3720,11 @@ const CoreChecker = struct {
         self.alloc_writes.deinit(gpa);
         self.field_writes.deinit(gpa);
         self.field_places.deinit(gpa);
+        self.slot_all_static.deinit(gpa);
         self.alloc_writes = src.alloc_writes;
         self.field_writes = src.field_writes;
         self.field_places = src.field_places;
+        self.slot_all_static = src.slot_all_static;
     }
 
     fn currentWriteStateView(self: *const CoreChecker) WriteState {
@@ -3663,6 +3732,7 @@ const CoreChecker = struct {
             .alloc_writes = self.alloc_writes,
             .field_writes = self.field_writes,
             .field_places = self.field_places,
+            .slot_all_static = self.slot_all_static,
         };
     }
 
@@ -3672,11 +3742,13 @@ const CoreChecker = struct {
             self.alloc_writes = cur.alloc_writes;
             self.field_writes = cur.field_writes;
             self.field_places = cur.field_places;
+            self.slot_all_static = cur.slot_all_static;
             return err;
         };
         self.alloc_writes = cur.alloc_writes;
         self.field_writes = cur.field_writes;
         self.field_places = cur.field_places;
+        self.slot_all_static = cur.slot_all_static;
     }
 
     fn joinWriteStateInto(gpa: std.mem.Allocator, dst: *WriteState, other: *const WriteState) !void {
@@ -3703,6 +3775,21 @@ const CoreChecker = struct {
                 }
             }
             if (!dup) try dst.field_places.append(gpa, ep);
+        }
+        // Conservative intersection for `slot_all_static`: a slot remains guaranteed
+        // static only if it is `true` in both incoming branches; missing or `false`
+        // in either branch joins to `false`.
+        var sit = dst.slot_all_static.iterator();
+        while (sit.next()) |kv| {
+            if (!(other.slot_all_static.get(kv.key_ptr.*) orelse false)) {
+                kv.value_ptr.* = false;
+            }
+        }
+        var oit = other.slot_all_static.iterator();
+        while (oit.next()) |kv| {
+            if (!dst.slot_all_static.contains(kv.key_ptr.*)) {
+                try dst.slot_all_static.put(gpa, kv.key_ptr.*, false);
+            }
         }
     }
 
@@ -3812,11 +3899,11 @@ const CoreChecker = struct {
         const ci = cond_ref.toIndex() orelse return;
         const tags = self.air.instructions.items(.tag);
         const datas = self.air.instructions.items(.data);
-        const tag = tags[@intFromEnum(ci)];
+        const tag = tags[@backingInt(ci)];
         if (tag == .is_err or tag == .is_non_err or tag == .is_err_ptr or tag == .is_non_err_ptr) {
             const is_err_branch = (tag == .is_err or tag == .is_err_ptr) == on_then;
             if (is_err_branch) {
-                const op_ref = datas[@intFromEnum(ci)].un_op;
+                const op_ref = datas[@backingInt(ci)].un_op;
                 self.consumeSsaOwner(op_ref);
                 if (op_ref.toIndex()) |oi| {
                     if (self.err_uninit_owners.get(oi)) |pl| {
@@ -3827,7 +3914,7 @@ const CoreChecker = struct {
             return;
         }
         const op_ref: Air.Inst.Ref = switch (tag) {
-            .is_non_null, .is_null, .is_non_null_ptr, .is_null_ptr => datas[@intFromEnum(ci)].un_op,
+            .is_non_null, .is_null, .is_non_null_ptr, .is_null_ptr => datas[@backingInt(ci)].un_op,
             else => return,
         };
         const ip = &self.zcu.intern_pool;
@@ -3844,8 +3931,8 @@ const CoreChecker = struct {
         const op_place: Place = blk: {
             if (self.resolvePlace(op_ref)) |p| break :blk p;
             if (op_ref.toIndex()) |li| {
-                if (tags[@intFromEnum(li)] == .load) {
-                    if (self.resolvePlace(datas[@intFromEnum(li)].ty_op.operand)) |p| break :blk p;
+                if (tags[@backingInt(li)] == .load) {
+                    if (self.resolvePlace(datas[@backingInt(li)].ty_op.operand)) |p| break :blk p;
                 }
             }
             return;
@@ -3877,10 +3964,11 @@ const CoreChecker = struct {
         const ip = &self.zcu.intern_pool;
         const tags = self.air.instructions.items(.tag);
         const datas = self.air.instructions.items(.data);
-        const idx = @intFromEnum(inst);
+        const idx = @backingInt(inst);
         return switch (tags[idx]) {
-            .wrap_errunion_err => true,
+            .wrap_errunion_err, .tag_name, .error_name => true,
             .wrap_optional, .wrap_errunion_payload, .ptr_cast, .array_to_slice, .slice_ptr => self.isStaticRefValue(datas[idx].ty_op.operand, depth + 1),
+            .slice, .ptr_add => self.isStaticRefValue(self.air.extraData(Air.Bin, datas[idx].ty_pl.payload).data.lhs, depth + 1),
             .select => blk_s: {
                 const b = self.air.extraData(Air.Bin, datas[idx].pl_op.payload).data;
                 break :blk_s self.isStaticRefValue(b.lhs, depth + 1) and self.isStaticRefValue(b.rhs, depth + 1);
@@ -3984,7 +4072,7 @@ const CoreChecker = struct {
                 try self.collectAltPlacesFromInst(spill_slot, out);
                 if (self.unknown_origin_insts.contains(spill_slot)) has_unknown.* = true;
             }
-            const idx = @intFromEnum(cur);
+            const idx = @backingInt(cur);
             switch (tags[idx]) {
                 .load => {
                     const op = datas[idx].ty_op.operand;
@@ -4011,8 +4099,7 @@ const CoreChecker = struct {
                     }
                     cur_opt = op.toIndex();
                 },
-                .ptr_cast, .slice_ptr, .array_to_slice, .wrap_optional, .wrap_errunion_payload,
-                .optional_payload, .unwrap_errunion_payload => {
+                .ptr_cast, .slice_ptr, .array_to_slice, .wrap_optional, .wrap_errunion_payload, .optional_payload, .unwrap_errunion_payload => {
                     cur_opt = datas[idx].ty_op.operand.toIndex();
                 },
                 .@"try", .try_cold => {
@@ -4047,10 +4134,9 @@ const CoreChecker = struct {
         const ip = &self.zcu.intern_pool;
         const tags = self.air.instructions.items(.tag);
         const datas = self.air.instructions.items(.data);
-        const idx = @intFromEnum(inst);
+        const idx = @backingInt(inst);
         switch (tags[idx]) {
-            .load, .ptr_cast, .wrap_optional, .wrap_errunion_payload,
-            .optional_payload, .unwrap_errunion_payload, .splat => {
+            .load, .ptr_cast, .wrap_optional, .wrap_errunion_payload, .optional_payload, .unwrap_errunion_payload, .splat => {
                 try self.collectAllocatorOriginsRec(datas[idx].ty_op.operand, out, depth + 1);
                 if (tags[idx] == .load) {
                     if (self.resolveAllocRoot(datas[idx].ty_op.operand)) |slot| {
@@ -4061,8 +4147,7 @@ const CoreChecker = struct {
                     }
                 }
             },
-            .struct_field_ptr_index_0, .struct_field_ptr_index_1,
-            .struct_field_ptr_index_2, .struct_field_ptr_index_3 => {
+            .struct_field_ptr_index_0, .struct_field_ptr_index_1, .struct_field_ptr_index_2, .struct_field_ptr_index_3 => {
                 try self.collectAllocatorOriginsRec(datas[idx].ty_op.operand, out, depth + 1);
             },
             .struct_field_ptr, .agg_field_val => {
@@ -4393,7 +4478,7 @@ const CoreChecker = struct {
         if (body.len == 0) return false;
         const tags = self.air.instructions.items(.tag);
         const last = body[body.len - 1];
-        const tag = tags[@intFromEnum(last)];
+        const tag = tags[@backingInt(last)];
         return switch (tag) {
             .ret, .ret_safe, .ret_load, .unreach, .trap => true,
             .cond_br => blk: {
@@ -4440,18 +4525,27 @@ const CoreChecker = struct {
                 const bse = branch_set_end.?;
                 var used_after = false;
                 for (self.use_events.items) |ev| {
-                    if (ev.inst == b.holder and ev.pos >= bse and ev.pos <= b.expires_at) {
+                    if ((ev.inst == b.holder or (b.exp_inst != null and ev.inst == b.exp_inst.?)) and
+                        ev.pos >= bse and ev.pos <= b.expires_at)
+                    {
                         used_after = true;
                         break;
                     }
                 }
                 if (used_after) continue;
-                const def_p = self.def_pos.get(b.holder) orelse 0;
+                var def_p = self.def_pos.get(b.holder) orelse 0;
+                if (b.exp_inst) |ei| {
+                    if (self.def_pos.get(ei)) |ep| {
+                        if (ep < def_p) def_p = ep;
+                    }
+                }
                 var live_across_loop = false;
                 for (self.loop_ranges.items) |lr| {
                     if (def_p < lr.start and lr.start <= range.start and range.end <= lr.end) {
                         for (self.use_events.items) |ev| {
-                            if (ev.inst == b.holder and ev.pos >= lr.start and ev.pos < lr.end) {
+                            if ((ev.inst == b.holder or (b.exp_inst != null and ev.inst == b.exp_inst.?)) and
+                                ev.pos >= lr.start and ev.pos < lr.end)
+                            {
                                 live_across_loop = true;
                                 break;
                             }
@@ -4463,7 +4557,9 @@ const CoreChecker = struct {
             }
             var max_use_in_branch: u32 = 0;
             for (self.use_events.items) |ev| {
-                if (ev.inst == b.holder and ev.pos >= range.start and ev.pos < range.end) {
+                if ((ev.inst == b.holder or (b.exp_inst != null and ev.inst == b.exp_inst.?)) and
+                    ev.pos >= range.start and ev.pos < range.end)
+                {
                     if (ev.pos > max_use_in_branch) max_use_in_branch = ev.pos;
                 }
             }
@@ -4618,9 +4714,27 @@ const CoreChecker = struct {
             try self.collectAllocatorOriginsRec(arg, &call_alloc_origins, 0);
 
             const arg_ty = self.air.typeOf(arg, ip);
-            const param_is_mut_ptr = if (ai < callee_param_types.len) blk_pm: {
+            const pty_opt: ?Type = if (ai < callee_param_types.len) blk_pt: {
                 const pty: Type = .fromInterned(callee_param_types[ai]);
-                break :blk_pm !ZestCommon.isPoisonOrNone(pty) and pty.zigTypeTag(self.zcu) == .pointer and !pty.ptrInfo(self.zcu).flags.is_const;
+                break :blk_pt if (!ZestCommon.isPoisonOrNone(pty)) pty else null;
+            } else null;
+            // Read-only-preserving `std` by-value receivers propagate `readonly_view`
+            // onto any returned view (`slice`, `items`, `subslice`), whereas passing a
+            // by-value non-owner view containing mutable pointers/slices (e.g.
+            // `MultiArrayList.Slice` or `struct { buf: []u8 }`) to any other callee
+            // would drop `readonly_view` inside the callee.
+            const is_ro_safe_std_recv = ai == 0 and arg_ty.zigTypeTag(self.zcu) != .pointer and
+                (isNonConsumingStdOwnerMethod(is_std, fqn, arg_ty, self.zcu, callee_name) or
+                    (is_std and ZestCommon.isMultiArrayListSliceStruct(arg_ty, self.zcu) and
+                        (std.mem.eql(u8, callee_name, "get") or
+                            std.mem.eql(u8, callee_name, "items") or
+                            std.mem.eql(u8, callee_name, "subslice"))));
+            const param_requires_mut = if (pty_opt) |pty| blk_pm: {
+                if (pty.zigTypeTag(self.zcu) == .pointer) {
+                    break :blk_pm !pty.ptrInfo(self.zcu).flags.is_const;
+                }
+                if (is_ro_safe_std_recv or isHeapOwnerType(pty, self.zcu)) break :blk_pm false;
+                break :blk_pm ZestCommon.typeCanContainMutablePtrOrSlice(pty, self.zcu);
             } else false;
 
             var arg_origins: std.ArrayListUnmanaged(Place) = .empty;
@@ -4642,7 +4756,7 @@ const CoreChecker = struct {
             }
 
             for (arg_origins.items) |ap_raw| {
-                if (ap_raw.readonly_view and ((ai == 0 and is_ro_violating_std) or param_is_mut_ptr)) {
+                if (ap_raw.readonly_view and ((ai == 0 and is_ro_violating_std) or param_requires_mut)) {
                     return self.fail("zest.core.const_interior_mut: cannot pass *const view/owner to mutating call '{s}'", .{callee_name});
                 }
                 var ap = ap_raw;
@@ -4658,13 +4772,16 @@ const CoreChecker = struct {
                     if (ret_ty.zigTypeTag(self.zcu) == .pointer and !ret_ty.ptrInfo(self.zcu).flags.is_const and !param_readonly) {
                         ap.is_mut = true;
                     }
-                } else if (ai == 0 and arg_ty.zigTypeTag(self.zcu) != .pointer and std.mem.eql(u8, callee_name, "get")) {
+                } else if (ai == 0 and arg_ty.zigTypeTag(self.zcu) != .pointer and
+                    (isReadOnlyStdOwnerMethod(is_std, fqn, arg_ty, self.zcu, callee_name) or
+                        (is_std and ZestCommon.isMultiArrayListSliceStruct(arg_ty, self.zcu) and std.mem.eql(u8, callee_name, "get"))))
+                {
                     ap.is_mut = false;
                 }
                 if (ai == 0 and is_alloc_getter) {
                     ap.is_mut = false;
                 } else if ((ai == 0 and (isDestroyMethod(callee_name) or is_arena_or_fba_reset_deinit)) or
-                    (arg_ty.zigTypeTag(self.zcu) != .pointer and isHeapOwnerType(arg_ty, self.zcu) and !(ai == 0 and isNonConsumingOwnerMethod(callee_name))))
+                    (arg_ty.zigTypeTag(self.zcu) != .pointer and isHeapOwnerType(arg_ty, self.zcu) and !(ai == 0 and isNonConsumingStdOwnerMethod(is_std, fqn, arg_ty, self.zcu, callee_name))))
                 {
                     ap.is_mut = true;
                 }
@@ -4683,8 +4800,16 @@ const CoreChecker = struct {
             }
             if (arg_ty.zigTypeTag(self.zcu) == .pointer) {
                 if (self.resolveAllocRoot(arg)) |arg_slot| {
+                    // Passing a mutable pointer to a local slot lets the callee
+                    // overwrite it with a non-static reference, so invalidate any
+                    // prior `slot_all_static` proof for that slot.
+                    if (arg_ty.ptrIsMutable(self.zcu) or param_requires_mut) {
+                        if (self.slot_all_static.getPtr(arg_slot)) |sas| {
+                            sas.* = false;
+                        }
+                    }
                     if (self.slot_places.get(arg_slot)) |sp| {
-                        if (sp.readonly_view and ((ai == 0 and is_ro_violating_std) or param_is_mut_ptr)) {
+                        if (sp.readonly_view and ((ai == 0 and is_ro_violating_std) or param_requires_mut)) {
                             return self.fail("zest.core.const_interior_mut: cannot pass *const view/owner to mutating call '{s}'", .{callee_name});
                         }
                         var backing = sp;
@@ -4727,7 +4852,7 @@ const CoreChecker = struct {
             } else if (isHeapOwnerType(arg_ty, self.zcu)) {
                 if (self.unwrapOwnerLoadOperand(arg)) |src_ptr| {
                     if (self.resolvePlace(src_ptr)) |src_p| {
-                        if (!(ai == 0 and isNonConsumingOwnerMethod(callee_name))) {
+                        if (!(ai == 0 and isNonConsumingStdOwnerMethod(is_std, fqn, arg_ty, self.zcu, callee_name))) {
                             try self.markOwnerMovedByPlace(src_p, arg_ty, "zest.core.use_after_move: passing already moved owner '{f}' by value");
                         } else {
                             try self.checkOwnerNotMovedByPlace(src_p, arg_ty, callee_name);
@@ -4850,7 +4975,10 @@ const CoreChecker = struct {
                 var has_b = false;
                 for (self.active_borrows.items) |*b| {
                     if (b.holder == eff_holder and b.named_borrow == null and !b.is_reservation and Place.eql(b.place, ap)) {
-                        if (inst_exp > b.expires_at) b.expires_at = inst_exp;
+                        if (inst_exp > b.expires_at) {
+                            b.expires_at = inst_exp;
+                            b.exp_inst = if (inst != eff_holder) inst else null;
+                        }
                         has_b = true;
                         break;
                     }
@@ -4958,7 +5086,7 @@ const CoreChecker = struct {
             const pos = self.cur_pos;
             self.cur_pos += 1;
 
-            const idx = @intFromEnum(inst);
+            const idx = @backingInt(inst);
             const tag = tags[idx];
             const data = datas[idx];
 
@@ -4970,7 +5098,7 @@ const CoreChecker = struct {
                 .dbg_var_val => {
                     if (self.cur_is_core) {
                         if (data.pl_op.operand.toIndex()) |op_inst| {
-                            const op_tag = tags[@intFromEnum(op_inst)];
+                            const op_tag = tags[@backingInt(op_inst)];
                             const op_ty = self.air.typeOfIndex(op_inst, ip);
                             const ou = classifyType(op_ty, self.zcu);
                             if (op_tag == .alloc and (ou == .ref or ou == .view)) {
@@ -4978,7 +5106,7 @@ const CoreChecker = struct {
                                     var bp = rp;
                                     bp.holder = null;
                                     try self.checkAccessAgainstBorrows(bp, pos);
-                                    const nts: Air.NullTerminatedString = @enumFromInt(data.pl_op.payload);
+                                    const nts: Air.NullTerminatedString = @fromBackingInt(@intCast(data.pl_op.payload));
                                     const var_name = nts.toSlice(self.air.*);
                                     try self.recordNamedBorrow(op_inst, bp, var_name);
                                 }
@@ -5085,6 +5213,16 @@ const CoreChecker = struct {
                                 }
                                 if (!self.isUndefRef(data.bin_op.rhs)) {
                                     try self.alloc_writes.put(self.zcu.gpa, alloc_inst, prev + 1);
+                                    if (!ZestCommon.typeCanContainMutablePtrOrSlice(alloc_elem, self.zcu)) {
+                                        const rhs_static = self.isStaticRefValue(data.bin_op.rhs, 0);
+                                        if (self.slot_all_static.getPtr(alloc_inst)) |sas| {
+                                            if (!rhs_static) sas.* = false;
+                                        } else {
+                                            try self.slot_all_static.put(self.zcu.gpa, alloc_inst, rhs_static);
+                                        }
+                                    } else {
+                                        try self.slot_all_static.put(self.zcu.gpa, alloc_inst, false);
+                                    }
                                 }
                                 if (data.bin_op.rhs.toIndex()) |ri| {
                                     try self.copyAltPlacesToInst(ri, alloc_inst);
@@ -5104,19 +5242,23 @@ const CoreChecker = struct {
                                     // Parameter spill slots hold the incoming arg itself, not a distinct borrow.
                                     const is_arg_spill = !self.named_allocs.contains(alloc_inst) and
                                         rhs_inst != null and
-                                        tags[@intFromEnum(rhs_inst.?)] == .arg;
+                                        tags[@backingInt(rhs_inst.?)] == .arg;
                                     const is_unnamed_spill = !self.named_allocs.contains(alloc_inst) and
                                         rhs_inst != null and
-                                        tags[@intFromEnum(rhs_inst.?)] != .alloc and
-                                        tags[@intFromEnum(rhs_inst.?)] != .load;
+                                        tags[@backingInt(rhs_inst.?)] != .alloc and
+                                        tags[@backingInt(rhs_inst.?)] != .load;
+                                    const existing_spill_place = if (is_unnamed_spill)
+                                        self.ssa_places.get(rhs_inst.?) orelse
+                                            (if (self.spilled_ssas.get(rhs_inst.?)) |ps| self.slot_places.get(ps) else null)
+                                    else
+                                        null;
                                     if (is_arg_spill) {
                                         bp.holder = alloc_inst;
                                         try self.slot_places.put(self.zcu.gpa, alloc_inst, bp);
                                         if (!self.spilled_ssas.contains(rhs_inst.?)) {
                                             try self.spilled_ssas.put(self.zcu.gpa, rhs_inst.?, alloc_inst);
                                         }
-                                    } else if (is_unnamed_spill and self.ssa_places.get(rhs_inst.?) != null) {
-                                        const sp = self.ssa_places.get(rhs_inst.?).?;
+                                    } else if (existing_spill_place) |sp| {
                                         const reuse_holder = sp.holder orelse rhs_inst.?;
                                         bp.holder = reuse_holder;
                                         try self.slot_places.put(self.zcu.gpa, alloc_inst, bp);
@@ -5125,7 +5267,12 @@ const CoreChecker = struct {
                                             for (self.active_borrows.items) |*b| {
                                                 if (b.holder == rhs_inst.? and b.named_borrow == null and !b.is_reservation) {
                                                     b.holder = reuse_holder;
-                                                    if (slot_exp > b.expires_at) b.expires_at = slot_exp;
+                                                    if (slot_exp > b.expires_at) {
+                                                        b.expires_at = slot_exp;
+                                                        b.exp_inst = if (alloc_inst != reuse_holder) alloc_inst else null;
+                                                    } else if (rhs_inst.? != reuse_holder and b.exp_inst == null) {
+                                                        b.exp_inst = rhs_inst.?;
+                                                    }
                                                 }
                                             }
                                         } else {
@@ -5144,7 +5291,19 @@ const CoreChecker = struct {
                                         bp.holder = alloc_inst;
                                         try self.slot_places.put(self.zcu.gpa, alloc_inst, bp);
                                         if (!transferred) {
-                                            try self.recordBorrow(alloc_inst, bp);
+                                            const slot_exp = self.last_use.get(alloc_inst) orelse 0;
+                                            const rhs_exp = if (is_unnamed_spill) (self.last_use.get(rhs_inst.?) orelse 0) else 0;
+                                            if (rhs_exp > slot_exp) {
+                                                try self.recordBorrowExp(alloc_inst, rhs_inst.?, bp);
+                                            } else {
+                                                try self.recordBorrow(alloc_inst, bp);
+                                                if (is_unnamed_spill and rhs_inst.? != alloc_inst and self.active_borrows.items.len > 0) {
+                                                    const last_b = &self.active_borrows.items[self.active_borrows.items.len - 1];
+                                                    if (last_b.holder == alloc_inst and last_b.exp_inst == null) {
+                                                        last_b.exp_inst = rhs_inst.?;
+                                                    }
+                                                }
+                                            }
                                         }
                                         if (is_unnamed_spill and !self.spilled_ssas.contains(rhs_inst.?)) {
                                             try self.spilled_ssas.put(self.zcu.gpa, rhs_inst.?, alloc_inst);
@@ -5232,8 +5391,8 @@ const CoreChecker = struct {
                                     }
                                     if (data.bin_op.rhs.toIndex()) |ri| {
                                         _ = self.transferBorrowsToSlot(ri, alloc_inst);
-                                        if (tags[@intFromEnum(ri)] == .load) {
-                                            if (self.resolveAllocRoot(datas[@intFromEnum(ri)].ty_op.operand)) |src_slot| {
+                                        if (tags[@backingInt(ri)] == .load) {
+                                            if (self.resolveAllocRoot(datas[@backingInt(ri)].ty_op.operand)) |src_slot| {
                                                 try self.copyBorrowsToHolder(src_slot, alloc_inst);
                                             }
                                         }
@@ -5380,12 +5539,12 @@ const CoreChecker = struct {
                                 const load_slot_opt: ?Air.Inst.Index = blk_ls: {
                                     var s = data.ty_op.operand.toIndex() orelse break :blk_ls null;
                                     for (0..8) |_| {
-                                        const sidx = @intFromEnum(s);
+                                        const sidx = @backingInt(s);
                                         if (tags[sidx] == .ptr_cast) {
                                             s = datas[sidx].ty_op.operand.toIndex() orelse break :blk_ls null;
                                         } else break;
                                     }
-                                    if (tags[@intFromEnum(s)] == .alloc) break :blk_ls s;
+                                    if (tags[@backingInt(s)] == .alloc) break :blk_ls s;
                                     break :blk_ls null;
                                 };
                                 if (load_slot_opt) |lslot| {
@@ -5474,13 +5633,18 @@ const CoreChecker = struct {
                 },
                 .memcpy, .memmove, .memset, .memset_safe => {
                     if (self.cur_is_core) {
+                        try self.checkGlobalAccess(data.bin_op.lhs);
+                        try self.checkGlobalAccess(data.bin_op.rhs);
                         const dst_ty = self.air.typeOf(data.bin_op.lhs, ip);
                         const elem_ty = dst_ty.childType(self.zcu);
                         if (classifyType(elem_ty, self.zcu) != .value) {
                             return self.fail("zest.core.unsafe_mem: @memcpy/@memset/@memmove only allowed on Value elements, got '{f}'", .{elem_ty.fmt(self.zcu)});
                         }
-                        const dst_p = self.resolvePlace(data.bin_op.lhs);
-                        if (dst_p) |dp| {
+                        var dst_origins: std.ArrayListUnmanaged(Place) = .empty;
+                        defer dst_origins.deinit(self.zcu.gpa);
+                        var dst_unk = false;
+                        try self.collectRefOriginPlaces(data.bin_op.lhs, false, &dst_origins, &dst_unk);
+                        for (dst_origins.items) |dp| {
                             if (dp.readonly_view) {
                                 return self.fail("zest.core.const_interior_mut: cannot mutate through *const view/owner pointer", .{});
                             }
@@ -5489,15 +5653,22 @@ const CoreChecker = struct {
                             try self.checkAccessAgainstAllBorrows(wp, pos, false);
                         }
                         if (tag == .memcpy or tag == .memmove) {
-                            const src_p = self.resolvePlace(data.bin_op.rhs);
-                            if (src_p) |sp| {
+                            var src_origins: std.ArrayListUnmanaged(Place) = .empty;
+                            defer src_origins.deinit(self.zcu.gpa);
+                            var src_unk = false;
+                            try self.collectRefOriginPlaces(data.bin_op.rhs, false, &src_origins, &src_unk);
+                            for (src_origins.items) |sp| {
                                 var rp = sp;
                                 rp.is_mut = false;
-                                try self.checkAccessAgainstBorrows(rp, pos);
+                                try self.checkAccessAgainstAllBorrows(rp, pos, false);
                             }
-                            if (tag == .memcpy and dst_p != null and src_p != null) {
-                                if (Place.overlaps(dst_p.?, src_p.?)) {
-                                    return self.fail("zest.core.alias_conflict: @memcpy on overlapping slices", .{});
+                            if (tag == .memcpy) {
+                                for (dst_origins.items) |dp| {
+                                    for (src_origins.items) |sp| {
+                                        if (Place.overlaps(dp, sp)) {
+                                            return self.fail("zest.core.alias_conflict: @memcpy on overlapping slices", .{});
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -5803,7 +5974,7 @@ const CoreChecker = struct {
                         var inline_args_buf: [16]Air.Inst.Ref = undefined;
                         var n_inline_args: usize = 0;
                         for (dbg_blk.body) |binst| {
-                            const bidx = @intFromEnum(binst);
+                            const bidx = @backingInt(binst);
                             if (tags[bidx] != .dbg_arg_inline) continue;
                             if (n_inline_args < inline_args_buf.len) {
                                 inline_args_buf[n_inline_args] = datas[bidx].pl_op.operand;
@@ -6367,8 +6538,7 @@ const CoreChecker = struct {
                         }
                     }
                 },
-                .struct_field_ptr, .struct_field_ptr_index_0, .struct_field_ptr_index_1,
-                .struct_field_ptr_index_2, .struct_field_ptr_index_3 => {
+                .struct_field_ptr, .struct_field_ptr_index_0, .struct_field_ptr_index_1, .struct_field_ptr_index_2, .struct_field_ptr_index_3 => {
                     if (self.cur_is_core) {
                         const struct_ptr: Air.Inst.Ref = if (tag == .struct_field_ptr)
                             self.air.extraData(Air.StructField, data.ty_pl.payload).data.struct_operand
@@ -6393,9 +6563,7 @@ const CoreChecker = struct {
                         }
                     }
                 },
-                .ptr_elem_ptr, .slice_elem_ptr,
-                .optional_payload_ptr, .optional_payload_ptr_set,
-                .unwrap_errunion_payload_ptr, .errunion_payload_ptr_set => {
+                .ptr_elem_ptr, .slice_elem_ptr, .optional_payload_ptr, .optional_payload_ptr_set, .unwrap_errunion_payload_ptr, .errunion_payload_ptr_set => {
                     if (self.cur_is_core and self.store_lhs_insts.contains(inst)) {
                         try self.reserveStoreLhsPlace(inst, pos);
                     }
@@ -6556,6 +6724,13 @@ const CoreChecker = struct {
                         }
                     }
                 },
+                .tag_name, .error_name => {
+                    // `@tagName` and `@errorName` return static comptime-stored `[:0]const u8` slices.
+                    if (self.cur_is_core) {
+                        try self.checkGlobalAccess(data.un_op);
+                        try self.ssa_static_refs.put(self.zcu.gpa, inst, {});
+                    }
+                },
                 .ptr_from_int => {
                     if (self.cur_is_core and data.ty_op.operand.toInterned() == null) {
                         return self.fail("zest.core.unsupported_op: AIR op '{s}' is outside the Core Zest safe subset", .{@tagName(tag)});
@@ -6656,32 +6831,7 @@ const CoreChecker = struct {
                     return true;
                 },
                 // Explicit closed safe AIR allowlist:
-                .ret_ptr,
-                .slice_len, .ptr_slice_len_ptr, .ptr_slice_ptr_ptr,
-                .ptr_add, .ptr_sub, .shuffle_one, .shuffle_two,
-                .get_union_tag, .is_named_enum_value,
-                .is_non_null, .is_non_null_ptr, .is_null, .is_null_ptr,
-                .is_err, .is_err_ptr, .is_non_err, .is_non_err_ptr,
-                .unwrap_errunion_err, .unwrap_errunion_err_ptr, .wrap_errunion_err,
-                .err_return_trace, .set_err_return_trace, .save_err_return_trace_index,
-                .breakpoint,
-                .ret_addr, .frame_addr, .clz, .ctz, .popcount, .byte_swap, .bit_reverse,
-                .add, .add_safe, .add_optimized, .add_wrap, .add_sat, .add_with_overflow,
-                .sub, .sub_safe, .sub_optimized, .sub_wrap, .sub_sat, .sub_with_overflow,
-                .mul, .mul_safe, .mul_optimized, .mul_wrap, .mul_sat, .mul_with_overflow,
-                .div_float, .div_float_optimized, .div_trunc, .div_floor, .div_exact,
-                .rem, .mod, .shl, .shl_exact, .shl_sat, .shl_with_overflow, .shr, .shr_exact,
-                .bit_and, .bit_or, .xor, .not,
-                .cmp_lt, .cmp_lt_optimized, .cmp_lte, .cmp_lte_optimized,
-                .cmp_eq, .cmp_eq_optimized, .cmp_gte, .cmp_gte_optimized,
-                .cmp_gt, .cmp_gt_optimized, .cmp_neq, .cmp_neq_optimized,
-                .cmp_vector, .cmp_vector_optimized,
-                .int_cast, .int_cast_safe, .error_cast, .int_from_float, .int_from_float_safe,
-                .float_from_int, .fpext, .fptrunc, .trunc,
-                .neg, .neg_optimized, .abs, .sqrt, .sin, .cos, .tan, .exp, .exp2,
-                .log, .log2, .log10, .floor, .ceil, .round, .trunc_float, .min, .max,
-                .mul_add, .reduce, .reduce_optimized,
-                .inferred_alloc, .inferred_alloc_comptime => {},
+                .ret_ptr, .slice_len, .ptr_slice_len_ptr, .ptr_slice_ptr_ptr, .ptr_add, .ptr_sub, .shuffle_one, .shuffle_two, .get_union_tag, .is_named_enum_value, .is_non_null, .is_non_null_ptr, .is_null, .is_null_ptr, .is_err, .is_err_ptr, .is_non_err, .is_non_err_ptr, .unwrap_errunion_err, .unwrap_errunion_err_ptr, .wrap_errunion_err, .err_return_trace, .set_err_return_trace, .save_err_return_trace_index, .breakpoint, .ret_addr, .frame_addr, .clz, .ctz, .popcount, .byte_swap, .bit_reverse, .add, .add_safe, .add_optimized, .add_wrap, .add_sat, .add_with_overflow, .sub, .sub_safe, .sub_optimized, .sub_wrap, .sub_sat, .sub_with_overflow, .mul, .mul_safe, .mul_optimized, .mul_wrap, .mul_sat, .mul_with_overflow, .div_float, .div_float_optimized, .div_trunc, .div_floor, .div_exact, .rem, .mod, .shl, .shl_exact, .shl_sat, .shl_with_overflow, .shr, .shr_exact, .bit_and, .bit_or, .xor, .not, .cmp_lt, .cmp_lt_optimized, .cmp_lte, .cmp_lte_optimized, .cmp_eq, .cmp_eq_optimized, .cmp_gte, .cmp_gte_optimized, .cmp_gt, .cmp_gt_optimized, .cmp_neq, .cmp_neq_optimized, .cmp_vector, .cmp_vector_optimized, .int_cast, .int_cast_safe, .error_cast, .int_from_float, .int_from_float_safe, .float_from_int, .fpext, .fptrunc, .trunc, .neg, .neg_optimized, .abs, .sqrt, .sin, .cos, .tan, .exp, .exp2, .log, .log2, .log10, .floor, .ceil, .round, .trunc_float, .min, .max, .mul_add, .reduce, .reduce_optimized, .inferred_alloc, .inferred_alloc_comptime => {},
 
                 // Default fail-closed wall!
                 else => {

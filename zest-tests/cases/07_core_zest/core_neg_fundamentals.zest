@@ -1,7 +1,7 @@
 // EXPECT-MULTI
 // CORE-ONLY
 // PASS: 0
-// DESC: Compacted 07_core_zest/core_neg_fundamentals (24 cases)
+// DESC: Compacted 07_core_zest/core_neg_fundamentals (32 cases)
 
 const std = @import("std");
 const case_core_hashmap_ref_value_unresolved_kv = struct {
@@ -355,6 +355,159 @@ const case_core_neg_value_method_return_param1_alias = struct {
     }
 };
 
+const case_core_neg_memset_live_overlapping_borrow = struct {
+    fn bad(scratch: []u64, n: usize) u64 {
+        const srt = scratch[0..n];
+        const sub: []const u64 = srt[0..n];
+        @memset(srt, 0); //~ ERROR: zest.core.alias_conflict
+        return if (sub.len > 0) sub[0] else 0;
+    }
+
+    pub fn zest_entry() void {
+        var buf: [8]u64 = @splat(1);
+        std.mem.doNotOptimizeAway(bad(&buf, 4));
+    }
+};
+
+const case_core_neg_memcpy_overlapping_slices = struct {
+    fn bad(buf: []u8, n: usize) void {
+        @memcpy(buf[0..n], buf[0..n]); //~ ERROR: zest.core.alias_conflict
+    }
+
+    pub fn zest_entry() void {
+        var b: [8]u8 = @splat(1);
+        bad(&b, 4);
+    }
+};
+
+const case_core_neg_move_owner_out_of_const_param = struct {
+    const RespTable = struct {
+        entries: std.AutoArrayHashMapUnmanaged(u64, u32) = .empty,
+    };
+
+    fn consume(m: std.AutoArrayHashMapUnmanaged(u64, u32)) usize {
+        var owned = m;
+        defer owned.deinit(std.heap.page_allocator);
+        return owned.count();
+    }
+
+    fn bad(self: *const RespTable) usize {
+        return consume(self.entries); //~ ERROR: zest.core.use_after_move
+    }
+
+    pub fn zest_entry() void {
+        const gpa = std.heap.page_allocator;
+        var tbl: RespTable = .{};
+        defer tbl.entries.deinit(gpa);
+        std.mem.doNotOptimizeAway(bad(&tbl));
+    }
+};
+
+const case_core_neg_spoofed_count_method = struct {
+    const FakeMap = struct {
+        entries: std.AutoArrayHashMapUnmanaged(u64, u32) = .empty,
+
+        fn count(self: FakeMap) usize {
+            var owned = self.entries;
+            defer owned.deinit(std.heap.page_allocator);
+            return owned.count();
+        }
+    };
+
+    const Holder = struct {
+        fake: FakeMap = .{},
+    };
+
+    fn bad(self: *const Holder) usize {
+        return self.fake.count(); //~ ERROR: zest.core.use_after_move
+    }
+
+    pub fn zest_entry() void {
+        const gpa = std.heap.page_allocator;
+        var h: Holder = .{};
+        defer h.fake.entries.deinit(gpa);
+        std.mem.doNotOptimizeAway(bad(&h));
+    }
+};
+
+const case_core_neg_slot_all_static_branch_leak = struct {
+    fn bad(cond: bool) []const u8 {
+        var local = [_]u8{ 1, 2, 3 };
+        var s: []const u8 = undefined;
+        if (cond) {
+            s = "hello";
+        } else {
+            s = &local;
+        }
+        return s; //~ ERROR: zest.core.return_borrow
+    }
+
+    pub fn zest_entry() void {
+        const out = bad(false);
+        std.mem.doNotOptimizeAway(out.len);
+    }
+};
+
+const case_core_neg_spilled_borrow_branch_clamp = struct {
+    fn bad(scratch: []u64, n: usize, cond: bool) usize {
+        const srt = scratch[0..n];
+        const l = srt.len;
+        if (cond) {
+            scratch[0] = 99; //~ ERROR: zest.core.alias_conflict
+        }
+        @memset(srt, 0);
+        return l;
+    }
+
+    pub fn zest_entry() void {
+        var buf: [8]u64 = @splat(1);
+        std.mem.doNotOptimizeAway(bad(&buf, 4, true));
+    }
+};
+
+const case_core_neg_const_mal_slice_byval_param = struct {
+    const Elem = struct { x: u32, y: u32 };
+    const Holder = struct {
+        mal: std.MultiArrayList(Elem) = .empty,
+    };
+
+    fn mutateBySlice(s: std.MultiArrayList(Elem).Slice) void {
+        if (s.len > 0) s.items(.x)[0] = 42;
+    }
+
+    fn bad(self: *const Holder) void {
+        mutateBySlice(self.mal.slice()); //~ ERROR: zest.core.const_interior_mut
+    }
+
+    pub fn zest_entry() void {
+        const gpa = std.heap.page_allocator;
+        var h: Holder = .{};
+        defer h.mal.deinit(gpa);
+        h.mal.append(gpa, .{ .x = 1, .y = 2 }) catch return;
+        bad(&h);
+    }
+};
+
+const case_core_neg_const_mal_slice_items_mut = struct {
+    const Elem = struct { x: u32, y: u32 };
+    const Holder = struct {
+        mal: std.MultiArrayList(Elem) = .empty,
+    };
+
+    fn bad(self: *const Holder) void {
+        const s = self.mal.slice();
+        s.items(.x)[0] = 42; //~ ERROR: zest.core.const_interior_mut
+    }
+
+    pub fn zest_entry() void {
+        const gpa = std.heap.page_allocator;
+        var h: Holder = .{};
+        defer h.mal.deinit(gpa);
+        h.mal.append(gpa, .{ .x = 1, .y = 2 }) catch return;
+        bad(&h);
+    }
+};
+
 pub fn main() void {
     case_core_hashmap_ref_value_unresolved_kv.zest_entry();
     case_core_hashmap_unmanaged_ref_value.zest_entry() catch {};
@@ -380,4 +533,12 @@ pub fn main() void {
     case_core_std_concat_raw_alloc.zest_entry();
     case_core_switch_mixed_static_and_local_return.zest_entry();
     case_core_neg_value_method_return_param1_alias.zest_entry();
+    case_core_neg_memset_live_overlapping_borrow.zest_entry();
+    case_core_neg_memcpy_overlapping_slices.zest_entry();
+    case_core_neg_move_owner_out_of_const_param.zest_entry();
+    case_core_neg_spoofed_count_method.zest_entry();
+    case_core_neg_slot_all_static_branch_leak.zest_entry();
+    case_core_neg_spilled_borrow_branch_clamp.zest_entry();
+    case_core_neg_const_mal_slice_byval_param.zest_entry();
+    case_core_neg_const_mal_slice_items_mut.zest_entry();
 }
