@@ -27,11 +27,14 @@ pub fn make(
 
     var argv: std.ArrayList([]const u8) = .empty;
 
-    try argv.ensureUnusedCapacity(arena, 10);
+    try argv.ensureUnusedCapacity(arena, 11);
     argv.appendAssumeCapacity(graph.zig_exe);
     argv.appendAssumeCapacity("translate-c");
     if (conf_tc.flags.link_libc) {
         argv.appendAssumeCapacity("-lc");
+    }
+    if (conf_tc.flags.idiomatic) {
+        argv.appendAssumeCapacity("-fidiomatic");
     }
 
     argv.appendAssumeCapacity("--cache-dir");

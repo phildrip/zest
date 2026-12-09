@@ -144,6 +144,8 @@ pub const Node = extern union {
         ptr_cast,
         /// @divExact(lhs, rhs)
         div_exact,
+        /// @rem(lhs, rhs)
+        rem,
         /// @shuffle(type, a, b, mask)
         shuffle,
         /// @extern(ty, .{ .name = n })
@@ -370,6 +372,7 @@ pub const Node = extern union {
                 .std_mem_zeroinit,
                 .vector,
                 .div_exact,
+                .rem,
                 .static_assert,
                 .field_builtin,
                 => Payload.BinOp,
@@ -827,6 +830,422 @@ pub const Payload = struct {
         data: []const u8,
     };
 };
+
+/// Records which translate-c preamble declarations (`__root`, `__builtin`,
+/// `__helpers`) are actually referenced by a translated AST so idiomatic mode
+/// can omit unused boilerplate imports.
+pub const PreambleUsage = struct {
+    root: bool = false,
+    builtin: bool = false,
+    helpers: bool = false,
+
+    /// Returns true once all three preamble symbols have been observed, allowing
+    /// the AST walk to terminate early.
+    pub inline fn allUsed(self: PreambleUsage) bool {
+        return self.root and self.builtin and self.helpers;
+    }
+};
+
+/// Exhaustively walks `nodes` and records every reference to `__root`,
+/// `__builtin`, or `__helpers`. Comments (`.warning`) and skipped discards
+/// (`.discard` with `should_skip == true`) are ignored because they do not emit
+/// identifier references into the rendered Zig source.
+pub fn scanPreambleUsage(nodes: []const Node) PreambleUsage {
+    var usage: PreambleUsage = .{};
+    for (nodes) |node| {
+        scanPreambleNode(&usage, node);
+        if (usage.allUsed()) break;
+    }
+    return usage;
+}
+
+fn scanPreambleName(usage: *PreambleUsage, name: []const u8) void {
+    if (std.mem.eql(u8, name, "__root")) {
+        usage.root = true;
+    } else if (std.mem.eql(u8, name, "__builtin")) {
+        usage.builtin = true;
+    } else if (std.mem.eql(u8, name, "__helpers")) {
+        usage.helpers = true;
+    }
+}
+
+fn scanPreambleNode(usage: *PreambleUsage, node: Node) void {
+    if (usage.allUsed()) return;
+    switch (node.tag()) {
+        // No-payload leaves and non-code nodes.
+        .declaration,
+        .null_literal,
+        .undefined_literal,
+        .opaque_literal,
+        .true_literal,
+        .false_literal,
+        .empty_block,
+        .return_void,
+        .zero_literal,
+        .one_literal,
+        .@"unreachable",
+        .void_type,
+        .noreturn_type,
+        .@"anytype",
+        .@"continue",
+        .@"break",
+        .integer_literal,
+        .float_literal,
+        .string_literal,
+        .char_literal,
+        .enum_literal,
+        .warning,
+        .break_label,
+        .arg_redecl,
+        .fail_decl,
+        => {},
+
+        .root_ref => {
+            usage.root = true;
+        },
+        .helper_ref => {
+            usage.helpers = true;
+        },
+        .helper_call => {
+            usage.helpers = true;
+            const payload = node.castTag(.helper_call).?.data;
+            for (payload.args) |arg| scanPreambleNode(usage, arg);
+        },
+        .identifier => {
+            scanPreambleName(usage, node.castTag(.identifier).?.data);
+        },
+        .type => {
+            scanPreambleName(usage, node.castTag(.type).?.data);
+        },
+        .alias => {
+            scanPreambleName(usage, node.castTag(.alias).?.data.mangled);
+        },
+
+        // Unary / single-child payload nodes.
+        .std_mem_zeroes,
+        .@"return",
+        .@"comptime",
+        .@"defer",
+        .asm_simple,
+        .negate,
+        .negate_wrap,
+        .bit_not,
+        .not,
+        .optional_type,
+        .address_of,
+        .unwrap,
+        .deref,
+        .int_from_ptr,
+        .empty_array,
+        .while_true,
+        .if_not_break,
+        .switch_else,
+        .block_single,
+        .int_from_bool,
+        .sizeof,
+        .alignof,
+        .typeof,
+        .typeinfo,
+        .align_cast,
+        .truncate,
+        .bit_cast,
+        .float_cast,
+        .int_from_float,
+        .float_from_int,
+        .ptr_from_int,
+        .ptr_cast,
+        .int_cast,
+        .const_cast,
+        .volatile_cast,
+        .byte_swap,
+        .clz,
+        .ctz,
+        .ceil,
+        .cos,
+        .sin,
+        .exp,
+        .exp2,
+        .exp10,
+        .abs,
+        .log,
+        .log2,
+        .log10,
+        .round,
+        .sqrt,
+        .trunc,
+        .floor,
+        => {
+            const payload: *const Payload.UnOp = @alignCast(@fieldParentPtr("base", node.ptr_otherwise));
+            scanPreambleNode(usage, payload.data);
+        },
+
+        // Binary payload nodes.
+        .add,
+        .add_assign,
+        .add_wrap,
+        .add_wrap_assign,
+        .sub,
+        .sub_assign,
+        .sub_wrap,
+        .sub_wrap_assign,
+        .mul,
+        .mul_assign,
+        .mul_wrap,
+        .mul_wrap_assign,
+        .div,
+        .div_assign,
+        .shl,
+        .shl_assign,
+        .shr,
+        .shr_assign,
+        .mod,
+        .mod_assign,
+        .@"and",
+        .@"or",
+        .less_than,
+        .less_than_equal,
+        .greater_than,
+        .greater_than_equal,
+        .equal,
+        .not_equal,
+        .bit_and,
+        .bit_and_assign,
+        .bit_or,
+        .bit_or_assign,
+        .bit_xor,
+        .bit_xor_assign,
+        .div_trunc,
+        .as,
+        .array_cat,
+        .ellipsis3,
+        .assign,
+        .array_access,
+        .std_mem_zeroinit,
+        .vector,
+        .div_exact,
+        .rem,
+        .static_assert,
+        .field_builtin,
+        => {
+            const payload: *const Payload.BinOp = @alignCast(@fieldParentPtr("base", node.ptr_otherwise));
+            scanPreambleNode(usage, payload.data.lhs);
+            scanPreambleNode(usage, payload.data.rhs);
+        },
+
+        .discard => {
+            const payload = node.castTag(.discard).?.data;
+            if (!payload.should_skip) scanPreambleNode(usage, payload.value);
+        },
+        .@"if" => {
+            const payload = node.castTag(.@"if").?.data;
+            scanPreambleNode(usage, payload.cond);
+            scanPreambleNode(usage, payload.then);
+            if (payload.@"else") |else_node| scanPreambleNode(usage, else_node);
+        },
+        .@"while" => {
+            const payload = node.castTag(.@"while").?.data;
+            scanPreambleNode(usage, payload.cond);
+            scanPreambleNode(usage, payload.body);
+            if (payload.cont_expr) |cont| scanPreambleNode(usage, cont);
+        },
+        .@"switch", .array_init, .switch_prong => {
+            const payload: *const Payload.Switch = @alignCast(@fieldParentPtr("base", node.ptr_otherwise));
+            scanPreambleNode(usage, payload.data.cond);
+            for (payload.data.cases) |case_node| scanPreambleNode(usage, case_node);
+        },
+        .break_val => {
+            scanPreambleNode(usage, node.castTag(.break_val).?.data.val);
+        },
+        .call => {
+            const payload = node.castTag(.call).?.data;
+            scanPreambleNode(usage, payload.lhs);
+            for (payload.args) |arg| scanPreambleNode(usage, arg);
+        },
+        .var_decl => {
+            const payload = node.castTag(.var_decl).?.data;
+            scanPreambleNode(usage, payload.type);
+            if (payload.init) |init_node| scanPreambleNode(usage, init_node);
+        },
+        .func => {
+            const payload = node.castTag(.func).?.data;
+            for (payload.params) |param| scanPreambleNode(usage, param.type);
+            scanPreambleNode(usage, payload.return_type);
+            if (payload.body) |body| scanPreambleNode(usage, body);
+        },
+        .@"struct", .@"union", .@"opaque" => {
+            const payload: *const Payload.Container = @alignCast(@fieldParentPtr("base", node.ptr_otherwise));
+            for (payload.data.fields) |field| {
+                scanPreambleNode(usage, field.type);
+                if (field.default_value) |dv| scanPreambleNode(usage, dv);
+            }
+            for (payload.data.decls) |decl| scanPreambleNode(usage, decl);
+        },
+        .tuple => {
+            for (node.castTag(.tuple).?.data) |elem| scanPreambleNode(usage, elem);
+        },
+        .container_init => {
+            const payload = node.castTag(.container_init).?.data;
+            scanPreambleNode(usage, payload.lhs);
+            for (payload.inits) |init_field| scanPreambleNode(usage, init_field.value);
+        },
+        .container_init_dot => {
+            for (node.castTag(.container_init_dot).?.data) |init_field| scanPreambleNode(usage, init_field.value);
+        },
+        .block => {
+            for (node.castTag(.block).?.data.stmts) |stmt| scanPreambleNode(usage, stmt);
+        },
+        .c_pointer, .single_pointer => {
+            const payload: *const Payload.Pointer = @alignCast(@fieldParentPtr("base", node.ptr_otherwise));
+            scanPreambleNode(usage, payload.data.elem_type);
+        },
+        .array_type, .null_sentinel_array_type => {
+            const payload: *const Payload.Array = @alignCast(@fieldParentPtr("base", node.ptr_otherwise));
+            scanPreambleNode(usage, payload.data.elem_type);
+        },
+        .var_simple, .pub_var_simple, .wrapped_local => {
+            const payload: *const Payload.SimpleVarDecl = @alignCast(@fieldParentPtr("base", node.ptr_otherwise));
+            scanPreambleNode(usage, payload.data.init);
+        },
+        .enum_constant => {
+            const payload = node.castTag(.enum_constant).?.data;
+            if (payload.type) |ty| scanPreambleNode(usage, ty);
+            scanPreambleNode(usage, payload.value);
+        },
+        .array_filler => {
+            const payload = node.castTag(.array_filler).?.data;
+            scanPreambleNode(usage, payload.type);
+            scanPreambleNode(usage, payload.filler);
+        },
+        .pub_inline_fn => {
+            const payload = node.castTag(.pub_inline_fn).?.data;
+            for (payload.params) |param| scanPreambleNode(usage, param.type);
+            scanPreambleNode(usage, payload.return_type);
+            scanPreambleNode(usage, payload.body);
+        },
+        .field_access => {
+            scanPreambleNode(usage, node.castTag(.field_access).?.data.lhs);
+        },
+        .string_slice => {
+            scanPreambleNode(usage, node.castTag(.string_slice).?.data.string);
+        },
+        .shuffle => {
+            const payload = node.castTag(.shuffle).?.data;
+            scanPreambleNode(usage, payload.element_type);
+            scanPreambleNode(usage, payload.a);
+            scanPreambleNode(usage, payload.b);
+            scanPreambleNode(usage, payload.mask_vector);
+        },
+        .builtin_extern => {
+            const payload = node.castTag(.builtin_extern).?.data;
+            scanPreambleNode(usage, payload.type);
+            scanPreambleNode(usage, payload.name);
+        },
+    }
+}
+
+/// Structural equality for translated type AST nodes, used to collapse
+/// redundant nested `@as(T, @as(T, expr))` casts. Returns `false` conservatively
+/// for unrecognized or complex node shapes.
+pub fn typeNodesEqual(a: Node, b: Node) bool {
+    const a_tag = a.tag();
+    if (a_tag != b.tag()) return false;
+    return switch (a_tag) {
+        .void_type, .noreturn_type, .@"anytype" => true,
+        .type => std.mem.eql(u8, a.castTag(.type).?.data, b.castTag(.type).?.data),
+        .identifier => std.mem.eql(u8, a.castTag(.identifier).?.data, b.castTag(.identifier).?.data),
+        .root_ref => std.mem.eql(u8, a.castTag(.root_ref).?.data, b.castTag(.root_ref).?.data),
+        .optional_type => typeNodesEqual(a.castTag(.optional_type).?.data, b.castTag(.optional_type).?.data),
+        .c_pointer, .single_pointer => {
+            const ap: *const Payload.Pointer = @alignCast(@fieldParentPtr("base", a.ptr_otherwise));
+            const bp: *const Payload.Pointer = @alignCast(@fieldParentPtr("base", b.ptr_otherwise));
+            return ap.data.is_const == bp.data.is_const and
+                ap.data.is_volatile == bp.data.is_volatile and
+                ap.data.is_allowzero == bp.data.is_allowzero and
+                typeNodesEqual(ap.data.elem_type, bp.data.elem_type);
+        },
+        .array_type, .null_sentinel_array_type => {
+            const ap: *const Payload.Array = @alignCast(@fieldParentPtr("base", a.ptr_otherwise));
+            const bp: *const Payload.Array = @alignCast(@fieldParentPtr("base", b.ptr_otherwise));
+            return ap.data.len == bp.data.len and typeNodesEqual(ap.data.elem_type, bp.data.elem_type);
+        },
+        .field_access => {
+            const ap = a.castTag(.field_access).?.data;
+            const bp = b.castTag(.field_access).?.data;
+            return std.mem.eql(u8, ap.field_name, bp.field_name) and typeNodesEqual(ap.lhs, bp.lhs);
+        },
+        .vector => {
+            const ap = a.castTag(.vector).?.data;
+            const bp = b.castTag(.vector).?.data;
+            return typeNodesEqual(ap.lhs, bp.lhs) and typeNodesEqual(ap.rhs, bp.rhs);
+        },
+        .integer_literal => std.mem.eql(u8, a.castTag(.integer_literal).?.data, b.castTag(.integer_literal).?.data),
+        .zero_literal, .one_literal => true,
+        else => false,
+    };
+}
+
+/// Returns true if `node` may evaluate to a narrower Zig integer type (`u1` from
+/// `@intFromBool`, `bool`), `comptime_int` (literals, `@sizeOf`, `@alignOf`), or
+/// an expression whose result type depends on Result Location Semantics (`@truncate`,
+/// `@bitCast`, `@intCast`, `@intFromFloat`, blocks, `if`/`switch`).
+///
+/// Used as a soundness guard before omitting `@as(T, ...)` on a literal peer in
+/// binary operations (preventing `u1` type errors, silent `u1` overflow, or
+/// degradation to `comptime_int`), and before emitting `@rem(lhs, rhs)` so narrow
+/// `u1` numerators are widened to their C integer type `T`.
+pub fn mayBeNarrowOrComptimeInt(node: Node) bool {
+    if (node.isBoolRes()) return true;
+    return switch (node.tag()) {
+        .int_from_bool,
+        .integer_literal,
+        .zero_literal,
+        .one_literal,
+        .char_literal,
+        .sizeof,
+        .alignof,
+        .block,
+        .block_single,
+        .@"switch",
+        .truncate,
+        .bit_cast,
+        .int_cast,
+        .int_from_float,
+        => true,
+        .as => false,
+        .@"if" => {
+            const payload = node.castTag(.@"if").?.data;
+            return mayBeNarrowOrComptimeInt(payload.then) or
+                (if (payload.@"else") |else_node| mayBeNarrowOrComptimeInt(else_node) else true);
+        },
+        .negate, .negate_wrap, .bit_not => {
+            const payload: *const Payload.UnOp = @alignCast(@fieldParentPtr("base", node.ptr_otherwise));
+            return mayBeNarrowOrComptimeInt(payload.data);
+        },
+        .shl, .shr => {
+            const payload: *const Payload.BinOp = @alignCast(@fieldParentPtr("base", node.ptr_otherwise));
+            return mayBeNarrowOrComptimeInt(payload.data.lhs);
+        },
+        .add,
+        .add_wrap,
+        .sub,
+        .sub_wrap,
+        .mul,
+        .mul_wrap,
+        .div,
+        .mod,
+        .bit_and,
+        .bit_or,
+        .bit_xor,
+        .div_trunc,
+        .div_exact,
+        .rem,
+        => {
+            const payload: *const Payload.BinOp = @alignCast(@fieldParentPtr("base", node.ptr_otherwise));
+            return mayBeNarrowOrComptimeInt(payload.data.lhs) and mayBeNarrowOrComptimeInt(payload.data.rhs);
+        },
+        else => false,
+    };
+}
 
 /// Converts the nodes into a Zig Ast.
 /// Caller must free the source slice.
@@ -1456,6 +1875,10 @@ fn renderNode(c: *Context, node: Node) Allocator.Error!NodeIndex {
         .div_exact => {
             const payload = node.castTag(.div_exact).?.data;
             return renderBuiltinCall(c, "@divExact", &.{ payload.lhs, payload.rhs });
+        },
+        .rem => {
+            const payload = node.castTag(.rem).?.data;
+            return renderBuiltinCall(c, "@rem", &.{ payload.lhs, payload.rhs });
         },
         .sizeof => {
             const payload = node.castTag(.sizeof).?.data;
@@ -2464,6 +2887,7 @@ fn renderNodeGrouped(c: *Context, node: Node) !NodeIndex {
         .noreturn_type,
         .@"anytype",
         .div_trunc,
+        .rem,
         .int_cast,
         .const_cast,
         .volatile_cast,

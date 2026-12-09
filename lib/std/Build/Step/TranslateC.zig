@@ -16,6 +16,7 @@ target: std.Build.ResolvedTarget,
 optimize: std.builtin.Optimize,
 output_file: Configuration.GeneratedFileIndex,
 link_libc: bool,
+idiomatic: bool,
 
 pub const base_tag: Step.Tag = .translate_c;
 
@@ -24,6 +25,9 @@ pub const Options = struct {
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.Optimize,
     link_libc: bool = true,
+    /// When true, passes `-fidiomatic` to `zig translate-c` to emit cleaner,
+    /// more idiomatic Zig code.
+    idiomatic: bool = false,
 };
 
 pub fn create(owner: *std.Build, options: Options) *TranslateC {
@@ -41,6 +45,7 @@ pub fn create(owner: *std.Build, options: Options) *TranslateC {
         .optimize = options.optimize,
         .output_file = graph.addGeneratedFile(&translate_c.step),
         .link_libc = options.link_libc,
+        .idiomatic = options.idiomatic,
     };
     source.addStepDependencies(&translate_c.step);
     return translate_c;

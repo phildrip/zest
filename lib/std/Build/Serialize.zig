@@ -359,6 +359,7 @@ pub fn write(b: *std.Build, wc: *Configuration.Wip, writer: *std.Io.Writer) !voi
                             .system_libs = system_libs.len != 0,
                             .cc_argv = tc.cc_argv.items.len != 0,
                             .link_libc = tc.link_libc,
+                            .idiomatic = tc.idiomatic,
                             .optimize = .init(tc.optimize),
                         },
                         .src_path = try s.addLazyPath(tc.source),

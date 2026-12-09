@@ -106,6 +106,9 @@ pub const usage =
     \\  -fno-keep-macro-literals    Do not preserve macro names for literals
     \\  -fdefault-init              Default initialize struct fields
     \\  -fno-default-init           (default) Do not default initialize struct fields
+    \\  -fidiomatic                 Emit cleaner, more idiomatic Zig code
+    \\  -fno-idiomatic              (default) Emit standard C-compatible Zig code
+    \\  --idiomatic                 Alias for -fidiomatic
     \\  -fstrict-flex-arrays=<n>    Control when to treat a trailing array as a flexible array member (default: 2)
     \\                                0: any trailing array
     \\                                1: size [0]/[1]/[]
@@ -132,6 +135,7 @@ fn translate(
     var func_bodies = true;
     var keep_macro_literals = true;
     var default_init = true;
+    var idiomatic = false;
     var strict_flex_arrays: Translator.StrictFlexArraysLevel = .@"2";
     var target_query: std.Target.Query = .{};
     var link_libc = false;
@@ -184,6 +188,10 @@ fn translate(
             default_init = true;
         } else if (mem.eql(u8, arg, "-fno-default-init")) {
             default_init = false;
+        } else if (mem.eql(u8, arg, "-fidiomatic") or mem.eql(u8, arg, "--idiomatic")) {
+            idiomatic = true;
+        } else if (mem.eql(u8, arg, "-fno-idiomatic")) {
+            idiomatic = false;
         } else if (mem.cutPrefix(u8, arg, "-fstrict-flex-arrays=")) |rest| {
             if (rest.len != 1 or rest[0] < '0' or rest[0] > '3') {
                 return d.fatal("-fstrict-flex-arrays= requires a value of '0', '1', '2', or '3'", .{});
@@ -515,6 +523,7 @@ fn translate(
         .keep_macro_literals = keep_macro_literals,
         .default_init = default_init,
         .strict_flex_arrays = strict_flex_arrays,
+        .idiomatic = idiomatic,
     });
     defer gpa.free(rendered_zig);
 
@@ -589,6 +598,7 @@ comptime {
         _ = Translator;
         _ = @import("helpers.zig");
         _ = @import("PatternList.zig");
+        _ = @import("idiomatic_test.zig");
     }
 }
 

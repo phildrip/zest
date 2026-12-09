@@ -1410,8 +1410,9 @@ pub const Step = extern struct {
             system_libs: bool,
             cc_argv: bool,
             link_libc: bool,
+            idiomatic: bool,
             optimize: Module.Optimize,
-            _: u20 = 0,
+            _: u19 = 0,
         };
     };
 
