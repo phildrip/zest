@@ -28,6 +28,8 @@ gpa: Allocator,
 air: *Air,
 air_instructions: std.MultiArrayList(Air.Inst),
 strip_dbg_locals: bool,
+flatten_dbg_inline: bool,
+preserve_safe_undef: bool,
 is_zest: bool,
 
 /// For each `Air.Inst.Index`, if not `.none`, all uses of this instruction
@@ -145,7 +147,9 @@ pub fn runDataflowPass(
         .gpa = gpa,
         .air = air,
         .air_instructions = air.instructions.toMultiArrayList(),
-        .strip_dbg_locals = (opt_mode == .fast or opt_mode == .small),
+        .strip_dbg_locals = (opt_mode != .debug),
+        .flatten_dbg_inline = (opt_mode == .fast or opt_mode == .small),
+        .preserve_safe_undef = (opt_mode == .safe),
         .is_zest = is_zest,
         .repl = repl,
         .dead = dead,
@@ -1211,6 +1215,56 @@ fn markEscaped(opt: *DataflowCtx, ref: Air.Inst.Ref) void {
     }
 }
 
+fn internedMayContainUndef(ip: *const InternPool, idx: InternPool.Index, depth: u8) bool {
+    if (ip.isUndef(idx)) return true;
+    if (depth == 0) return true;
+    return switch (ip.indexToKey(idx)) {
+        .undef => true,
+        .opt => |o| if (o.val == .none) true else internedMayContainUndef(ip, o.val, depth - 1),
+        .error_union => |eu| switch (eu.val) {
+            .err_name => true,
+            .payload => |p| internedMayContainUndef(ip, p, depth - 1),
+        },
+        .un => |u| internedMayContainUndef(ip, u.val, depth - 1),
+        .aggregate => |agg| switch (agg.storage) {
+            .bytes => false,
+            .elems => |elems| blk: {
+                for (elems) |e| {
+                    if (internedMayContainUndef(ip, e, depth - 1)) break :blk true;
+                }
+                break :blk false;
+            },
+            .repeated_elem => |e| internedMayContainUndef(ip, e, depth - 1),
+        },
+        else => false,
+    };
+}
+
+fn refMayContainUndef(zcu: *const Zcu, air: *const Air, ref: Air.Inst.Ref) bool {
+    const ip = &zcu.intern_pool;
+    if (ref.toInterned()) |rip| return internedMayContainUndef(ip, rip, 4);
+    if (ref.toIndexAllowNone()) |idx| {
+        const bi = @backingInt(idx);
+        const tag = air.instructions.items(.tag)[bi];
+        if (tag == .aggregate_init) {
+            const ty_pl = air.instructions.items(.data)[bi].ty_pl;
+            const elem_count: usize = switch (ty_pl.ty.zigTypeTag(zcu)) {
+                .@"struct" => ty_pl.ty.structFieldCount(zcu),
+                .array => @intCast(ty_pl.ty.arrayLen(zcu)),
+                .vector => @intCast(ty_pl.ty.vectorLen(zcu)),
+                else => return true,
+            };
+            const elems: []const Air.Inst.Ref = @ptrCast(air.extra.items[ty_pl.payload..][0..elem_count]);
+            for (elems) |e| {
+                if (e.toInterned()) |eip| {
+                    if (internedMayContainUndef(ip, eip, 4)) return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 fn scanEscapesBody(opt: *DataflowCtx, body: []const Air.Inst.Index) Allocator.Error!void {
     const zcu = opt.pt.zcu;
     const tags = opt.air.instructions.items(.tag);
@@ -1250,10 +1304,14 @@ fn scanEscapesBody(opt: *DataflowCtx, body: []const Air.Inst.Index) Allocator.Er
                         opt.field_promotable.unset(@backingInt(sp.alloc));
                     }
                 }
-                // Note: in `.safe` mode, don't promote allocs touched by `store_safe`
-                // so safety undefined-byte writes are preserved.
-                if (tag == .store_safe and !opt.strip_dbg_locals) {
-                    opt.markEscaped(bin.lhs);
+                // Note: in `.safe` mode, preserve `store_safe(..., undefined)` (including
+                // partial-undef aggregates/optionals/error-unions/unions) so safety `0xaa`
+                // poison-byte writes are never dropped. Non-undef `store_safe` has identical
+                // semantics to `store` (see `Air.zig`).
+                if (tag == .store_safe and (opt.preserve_safe_undef or !opt.strip_dbg_locals)) {
+                    if (!opt.strip_dbg_locals or refMayContainUndef(zcu, opt.air, bin.rhs)) {
+                        opt.markEscaped(bin.lhs);
+                    }
                 }
             },
             .load => {
@@ -3084,8 +3142,20 @@ fn forwardBody(
             },
             .store, .store_safe => {
                 const bin = datas[@backingInt(inst)].bin_op;
+                const safe_undef_poison = tag == .store_safe and opt.preserve_safe_undef and
+                    refMayContainUndef(zcu, opt.air, bin.rhs);
                 if (bin.lhs.toIndexAllowNone()) |alloc_idx| {
                     if (opt.promotable.isSet(@backingInt(alloc_idx))) {
+                        if (safe_undef_poison) {
+                            // A non-interned RHS folded to `undefined` mid-pass: keep this
+                            // `store_safe` alive so `0xaa` poison bytes are written, and never
+                            // forward unpoisoned `.undef` or eliminate this alloc as write-only!
+                            _ = known.remove(alloc_idx);
+                            _ = last_store.remove(alloc_idx);
+                            _ = ranges.allocs.remove(alloc_idx);
+                            opt.remaining_loads[@backingInt(alloc_idx)] +|= 1;
+                            continue;
+                        }
                         // Intra-block Dead-Store Elimination: if we previously stored
                         // to this same non-escaped alloc in this straight-line segment
                         // with no intervening control flow, the previous store is dead!
@@ -3111,8 +3181,12 @@ fn forwardBody(
                         if (tf.is_local_alloc) {
                             try removeBaseFromFieldMap(opt.gpa, field_last_store, tf.key.base);
                         }
-                        try field_known.put(opt.gpa, tf.key, bin.rhs);
-                        try opt.populateStructFieldsFromStore(tf.key.base, bin.rhs, field_known);
+                        if (!safe_undef_poison) {
+                            try field_known.put(opt.gpa, tf.key, bin.rhs);
+                            try opt.populateStructFieldsFromStore(tf.key.base, bin.rhs, field_known);
+                        } else if (tf.is_local_alloc) {
+                            opt.remaining_loads[@backingInt(tf.key.base)] +|= 1;
+                        }
                     } else if (tf.key.elem == null) {
                         // Whole-field store: invalidate whole-object cache and any element sub-keys of this field.
                         _ = field_known.remove(.{ .base = tf.key.base, .field = null });
@@ -3121,15 +3195,23 @@ fn forwardBody(
                         try removeFieldFromFieldMap(opt.gpa, &ranges.fields, tf.key.base, tf.key.field.?);
                         if (tf.is_local_alloc) {
                             _ = field_last_store.remove(.{ .base = tf.key.base, .field = null });
-                            if (field_last_store.get(tf.key)) |prev_store| {
-                                opt.markDead(prev_store);
+                            if (!safe_undef_poison) {
+                                if (field_last_store.get(tf.key)) |prev_store| {
+                                    opt.markDead(prev_store);
+                                }
                             }
                             try removeFieldFromFieldMap(opt.gpa, field_last_store, tf.key.base, tf.key.field.?);
-                            try field_last_store.put(opt.gpa, tf.key, inst);
+                            if (!safe_undef_poison) {
+                                try field_last_store.put(opt.gpa, tf.key, inst);
+                            } else {
+                                opt.remaining_loads[@backingInt(tf.key.base)] +|= 1;
+                            }
                         }
-                        try field_known.put(opt.gpa, tf.key, bin.rhs);
-                        if (opt.getUnsignedIntRange(bin.rhs)) |r| {
-                            try ranges.fields.put(opt.gpa, tf.key, r);
+                        if (!safe_undef_poison) {
+                            try field_known.put(opt.gpa, tf.key, bin.rhs);
+                            if (opt.getUnsignedIntRange(bin.rhs)) |r| {
+                                try ranges.fields.put(opt.gpa, tf.key, r);
+                            }
                         }
                     } else {
                         // Specific array-element store inside a field: invalidate whole-object and whole-field caches.
@@ -3140,15 +3222,25 @@ fn forwardBody(
                         if (tf.is_local_alloc) {
                             _ = field_last_store.remove(.{ .base = tf.key.base, .field = null });
                             _ = field_last_store.remove(.{ .base = tf.key.base, .field = tf.key.field, .elem = null });
-                            if (field_last_store.get(tf.key)) |prev_store| {
-                                opt.markDead(prev_store);
+                            if (!safe_undef_poison) {
+                                if (field_last_store.get(tf.key)) |prev_store| {
+                                    opt.markDead(prev_store);
+                                }
+                                try field_last_store.put(opt.gpa, tf.key, inst);
+                            } else {
+                                _ = field_last_store.remove(tf.key);
+                                opt.remaining_loads[@backingInt(tf.key.base)] +|= 1;
                             }
-                            try field_last_store.put(opt.gpa, tf.key, inst);
                         }
-                        try field_known.put(opt.gpa, tf.key, bin.rhs);
-                        if (opt.getUnsignedIntRange(bin.rhs)) |r| {
-                            try ranges.fields.put(opt.gpa, tf.key, r);
+                        if (!safe_undef_poison) {
+                            try field_known.put(opt.gpa, tf.key, bin.rhs);
+                            if (opt.getUnsignedIntRange(bin.rhs)) |r| {
+                                try ranges.fields.put(opt.gpa, tf.key, r);
+                            } else {
+                                _ = ranges.fields.remove(tf.key);
+                            }
                         } else {
+                            _ = field_known.remove(tf.key);
                             _ = ranges.fields.remove(tf.key);
                         }
                     }
@@ -3810,7 +3902,7 @@ fn forwardBody(
             },
             .dbg_inline_block => {
                 const blk_body = opt.air.unwrapDbgBlock(inst).body;
-                if (opt.strip_dbg_locals and opt.canFlattenSingleExitBlock(inst, blk_body)) {
+                if (opt.flatten_dbg_inline and opt.canFlattenSingleExitBlock(inst, blk_body)) {
                     const last = blk_body[blk_body.len - 1];
                     opt.flattened_blocks.set(@backingInt(inst));
                     opt.markDead(last);
@@ -3827,7 +3919,7 @@ fn forwardBody(
                     if (terminated) return true;
                     continue;
                 }
-                if (opt.strip_dbg_locals and opt.canFlattenNoSelfExitBlock(inst, blk_body) and
+                if (opt.flatten_dbg_inline and opt.canFlattenNoSelfExitBlock(inst, blk_body) and
                     try opt.canSafelyDropTails(blk_body, body[bi + 1 ..]))
                 {
                     opt.flattened_blocks.set(@backingInt(inst));
@@ -3867,7 +3959,7 @@ fn forwardBody(
                     defer opt.active_tails_base = saved_base;
                     _ = try opt.forwardBody(blk_body, &child_known, &child_last, &child_fknown, &child_flast, &child_afknown, &child_ml, &child_ranges);
                 }
-                if (opt.strip_dbg_locals and try opt.tryFlattenEarlyExitBlock(inst, blk_body, body[bi + 1 ..])) {
+                if (opt.flatten_dbg_inline and try opt.tryFlattenEarlyExitBlock(inst, blk_body, body[bi + 1 ..])) {
                     return true;
                 }
                 if (opt.modified_in_scope.get(inst)) |mods| {

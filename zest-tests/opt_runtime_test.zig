@@ -7282,3 +7282,51 @@ noinline fn zssaHmNeonPunnedPtrCaptureTest(initial: u64) u64 {
     zssa_hm_escaped_ptr = null;
     return acc;
 }
+
+const NeonF1Union = union(enum) { a: u32, b: u64 };
+
+noinline fn neonF1EarlyExitUnionHoist(cond: bool, flag: bool) u32 {
+    var x: u32 = 1;
+    var acc: u32 = 0;
+    outer: {
+        const u: NeonF1Union = u_blk: {
+            if (cond) break :outer;
+            if (flag) break :u_blk .{ .a = 42 };
+            break :u_blk .{ .b = 100 };
+        };
+        x = 999; // MUST NOT be hoisted before `u_blk` (would corrupt `x` when `cond == true`)!
+        switch (u) {
+            .a => |v| acc +%= v,
+            .b => |v| acc +%= @truncate(v),
+        }
+    }
+    return x +% acc;
+}
+
+noinline fn neonF2SwapPostIncSideEffect(a: [*]align(8) u8, b: [*]align(8) u8, side_flag: *u32) void {
+    var i: usize = 0;
+    while (i < 16) : ({
+        side_flag.* = 77;
+        i +%= 1;
+    }) {
+        const tmp = a[i];
+        a[i] = b[i];
+        b[i] = tmp;
+    }
+}
+
+test "Neon ReleaseSafe beat-LLVM regressions: early-exit union hoist (F1) & swap post_inc side effect (F2)" {
+    // F1: When `cond == true`, `break :outer` skips `x = 999`, so must return 1!
+    try testing.expectEqual(@as(u32, 1), neonF1EarlyExitUnionHoist(true, true));
+    try testing.expectEqual(@as(u32, 999 + 42), neonF1EarlyExitUnionHoist(false, true));
+    try testing.expectEqual(@as(u32, 999 + 100), neonF1EarlyExitUnionHoist(false, false));
+
+    // F2: Single-store side effect in `post_inc` MUST NOT be silently dropped by `swap_widen`!
+    var a: [16]u8 align(8) = @splat(1);
+    var b: [16]u8 align(8) = @splat(2);
+    var flag: u32 = 0;
+    neonF2SwapPostIncSideEffect(&a, &b, &flag);
+    try testing.expectEqual(@as(u32, 77), flag);
+    try testing.expectEqual(@as(u8, 2), a[0]);
+    try testing.expectEqual(@as(u8, 1), b[15]);
+}

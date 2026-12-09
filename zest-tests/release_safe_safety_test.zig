@@ -110,6 +110,18 @@ noinline fn caseEnumInvalidSigned(raw: i8) SignedEnum {
     return @fromBackingInt(@intCast(raw));
 }
 
+noinline fn caseAlignBadPtrCast(base: [*]const u8, off: usize) u64 {
+    // Unaligned pointer cast (`off = 4`) MUST panic on `@alignCast` in `-OReleaseSafe`!
+    const p: *align(8) const u64 = @ptrCast(@alignCast(base + off));
+    return p.*;
+}
+
+noinline fn caseTransRelLeLeTrap(s: []const u64, a: usize, b: usize, c: usize) u64 {
+    // `a <= b and b <= c` with `c == s.len` does NOT prove `a < s.len`!
+    if (a <= b and b <= c and c <= s.len) return s[a];
+    return 0;
+}
+
 // ============================================================================
 // 8 MUST-SUCCEED CASES (valid boundary inputs exercising eliminated checks)
 // ============================================================================
@@ -156,6 +168,46 @@ noinline fn caseOkEnumValid(d: u8, sp: u32, sg: i8) u64 {
     const e2: SparseEnum = @fromBackingInt(@intCast(sp));
     const e3: SignedEnum = @fromBackingInt(@intCast(sg));
     return @as(u64, @backingInt(e1)) + @as(u64, @backingInt(e2)) + @as(u64, @intCast(@as(i64, @backingInt(e3)) + 10));
+}
+
+noinline fn caseOkUndefPoisonStoreSafe() u8 {
+    // Verify `store_safe(..., undefined)` still fills `0xaa` poison bytes in `-OReleaseSafe`!
+    var x: u64 = undefined;
+    std.mem.doNotOptimizeAway(&x);
+    const bytes: *const [8]u8 = @ptrCast(&x);
+    return bytes[0];
+}
+
+noinline fn caseOkUndefPoisonBlk() u8 {
+    // Neon F5a: non-interned block expression folding to `undefined` must still write `0xaa`!
+    var x: u64 = blk: {
+        if (true) break :blk undefined;
+        break :blk 1;
+    };
+    std.mem.doNotOptimizeAway(&x);
+    const bytes: *const [8]u8 = @ptrCast(&x);
+    return bytes[0];
+}
+
+const PartialUndefStruct = struct { a: u64, b: u64 };
+
+noinline fn caseOkUndefPoisonPartialStruct(v: u64) u8 {
+    // Neon F5b: partial-undefined aggregate `store_safe` must still write `0xaa` into `.b`!
+    var s: PartialUndefStruct = .{ .a = v, .b = undefined };
+    std.mem.doNotOptimizeAway(&s);
+    const bytes: *const [8]u8 = @ptrCast(&s.b);
+    return bytes[0];
+}
+
+const SwapRec = struct { a: u64, b: u64, c: u32, d: u32 };
+
+noinline fn caseOkSwapWidenSafe(k: u64) u64 {
+    var x: SwapRec = .{ .a = k, .b = k + 1, .c = 11, .d = 22 };
+    var y: SwapRec = .{ .a = k + 100, .b = k + 200, .c = 33, .d = 44 };
+    std.mem.swap(SwapRec, &x, &y);
+    // Also exercise self-swap (overlapping equal pointers)!
+    std.mem.swap(SwapRec, &x, &x);
+    return x.a + x.b + x.c + x.d + y.a + y.b + y.c + y.d;
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -232,6 +284,16 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("UNEXPECTED:{d}\n", .{@backingInt(caseEnumInvalidSigned(rt(i8, -2)))});
         return;
     }
+    if (std.mem.eql(u8, name, "align_bad_ptr_cast")) {
+        var buf: [32]u8 align(8) = @splat(0x55);
+        std.mem.doNotOptimizeAway(&buf);
+        std.debug.print("UNEXPECTED:{d}\n", .{caseAlignBadPtrCast(&buf, rt(usize, 4))});
+        return;
+    }
+    if (std.mem.eql(u8, name, "trans_rel_le_le_trap")) {
+        std.debug.print("UNEXPECTED:{d}\n", .{caseTransRelLeLeTrap(slice, rt(usize, 4), rt(usize, 4), rt(usize, 4))});
+        return;
+    }
 
     // --- 8 MUST-SUCCEED cases ---
     if (std.mem.eql(u8, name, "ok_uadd_lt_guard")) {
@@ -277,6 +339,26 @@ pub fn main(init: std.process.Init) !void {
     }
     if (std.mem.eql(u8, name, "ok_enum_valid")) {
         const v = caseOkEnumValid(rt(u8, 2), rt(u32, 0xffff), rt(i8, -1));
+        std.debug.print("OK:{d}\n", .{v});
+        return;
+    }
+    if (std.mem.eql(u8, name, "ok_undef_poison_store_safe")) {
+        const v = caseOkUndefPoisonStoreSafe();
+        std.debug.print("OK:0x{x:0>2}\n", .{v});
+        return;
+    }
+    if (std.mem.eql(u8, name, "ok_undef_poison_blk")) {
+        const v = caseOkUndefPoisonBlk();
+        std.debug.print("OK:0x{x:0>2}\n", .{v});
+        return;
+    }
+    if (std.mem.eql(u8, name, "ok_undef_poison_partial_struct")) {
+        const v = caseOkUndefPoisonPartialStruct(rt(u64, 123));
+        std.debug.print("OK:0x{x:0>2}\n", .{v});
+        return;
+    }
+    if (std.mem.eql(u8, name, "ok_swap_widen_safe")) {
+        const v = caseOkSwapWidenSafe(rt(u64, 7));
         std.debug.print("OK:{d}\n", .{v});
         return;
     }

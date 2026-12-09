@@ -173,12 +173,71 @@ fn impliedMask(c: ICmpCond) u16 {
 const RangeUndo = struct { id: u32, prev: IntRange };
 const BoolUndo = struct { id: u32, prev: i8 };
 const RelUndo = struct { key: RelKey, prev: u16 };
+const ZeroBitUndo = struct { id: u32, prev: u64 };
 
 const ScopeMark = struct {
     range_len: usize,
     bool_len: usize,
     rel_len: usize,
+    zbit_len: usize,
 };
+
+fn swapMask(m: u16) u16 {
+    var out: u16 = 0;
+    if ((m & condBit(.eq)) != 0) out |= condBit(.eq);
+    if ((m & condBit(.ne)) != 0) out |= condBit(.ne);
+    if ((m & condBit(.ult)) != 0) out |= condBit(.ugt);
+    if ((m & condBit(.ugt)) != 0) out |= condBit(.ult);
+    if ((m & condBit(.ule)) != 0) out |= condBit(.uge);
+    if ((m & condBit(.uge)) != 0) out |= condBit(.ule);
+    if ((m & condBit(.slt)) != 0) out |= condBit(.sgt);
+    if ((m & condBit(.sgt)) != 0) out |= condBit(.slt);
+    if ((m & condBit(.sle)) != 0) out |= condBit(.sge);
+    if ((m & condBit(.sge)) != 0) out |= condBit(.sle);
+    return out;
+}
+
+fn composeRelMasks(m_am: u16, m_mb: u16) u16 {
+    var out: u16 = 0;
+    if ((m_am & condBit(.eq)) != 0) out |= m_mb;
+    if ((m_mb & condBit(.eq)) != 0) out |= m_am;
+    if (((m_am & condBit(.ult)) != 0 and (m_mb & condBit(.ule)) != 0) or
+        ((m_am & condBit(.ule)) != 0 and (m_mb & condBit(.ult)) != 0))
+    {
+        out |= impliedMask(.ult);
+    } else if ((m_am & condBit(.ule)) != 0 and (m_mb & condBit(.ule)) != 0) {
+        out |= impliedMask(.ule);
+    }
+    if (((m_am & condBit(.ugt)) != 0 and (m_mb & condBit(.uge)) != 0) or
+        ((m_am & condBit(.uge)) != 0 and (m_mb & condBit(.ugt)) != 0))
+    {
+        out |= impliedMask(.ugt);
+    } else if ((m_am & condBit(.uge)) != 0 and (m_mb & condBit(.uge)) != 0) {
+        out |= impliedMask(.uge);
+    }
+    if (((m_am & condBit(.slt)) != 0 and (m_mb & condBit(.sle)) != 0) or
+        ((m_am & condBit(.sle)) != 0 and (m_mb & condBit(.slt)) != 0))
+    {
+        out |= impliedMask(.slt);
+    } else if ((m_am & condBit(.sle)) != 0 and (m_mb & condBit(.sle)) != 0) {
+        out |= impliedMask(.sle);
+    }
+    if (((m_am & condBit(.sgt)) != 0 and (m_mb & condBit(.sge)) != 0) or
+        ((m_am & condBit(.sge)) != 0 and (m_mb & condBit(.sgt)) != 0))
+    {
+        out |= impliedMask(.sgt);
+    } else if ((m_am & condBit(.sge)) != 0 and (m_mb & condBit(.sge)) != 0) {
+        out |= impliedMask(.sge);
+    }
+    return out;
+}
+
+/// Returns a bitmask of contiguous trailing bit positions `0..k-1` that are all proven 0.
+fn lowZeroMask(zbits: u64) u64 {
+    const k = @ctz(~zbits);
+    if (k >= 64) return std.math.maxInt(u64);
+    return (@as(u64, 1) << @intCast(k)) - 1;
+}
 
 const Ctx = struct {
     gpa: Allocator,
@@ -186,10 +245,12 @@ const Ctx = struct {
     cfg: *const Cfg,
     ranges: []IntRange,
     known_bool: []i8, // 0 = unknown, 1 = true, -1 = false
+    zero_bits: []u64, // bit k == 1 means bit k of value is proven 0
     rel_map: std.AutoHashMapUnmanaged(RelKey, u16) = .empty,
     range_undo: std.ArrayListUnmanaged(RangeUndo) = .empty,
     bool_undo: std.ArrayListUnmanaged(BoolUndo) = .empty,
     rel_undo: std.ArrayListUnmanaged(RelUndo) = .empty,
+    zbit_undo: std.ArrayListUnmanaged(ZeroBitUndo) = .empty,
     stats: *Stats,
 
     fn deinit(self: *Ctx) void {
@@ -197,6 +258,7 @@ const Ctx = struct {
         self.range_undo.deinit(self.gpa);
         self.bool_undo.deinit(self.gpa);
         self.rel_undo.deinit(self.gpa);
+        self.zbit_undo.deinit(self.gpa);
     }
 
     fn mark(self: *const Ctx) ScopeMark {
@@ -204,6 +266,7 @@ const Ctx = struct {
             .range_len = self.range_undo.items.len,
             .bool_len = self.bool_undo.items.len,
             .rel_len = self.rel_undo.items.len,
+            .zbit_len = self.zbit_undo.items.len,
         };
     }
 
@@ -224,6 +287,33 @@ const Ctx = struct {
                 self.rel_map.putAssumeCapacity(u.key, u.prev);
             }
         }
+        while (self.zbit_undo.items.len > m.zbit_len) {
+            const u = self.zbit_undo.pop().?;
+            self.zero_bits[u.id] = u.prev;
+        }
+    }
+
+    fn addZeroBits(self: *Ctx, id: InstId, mask: u64) Allocator.Error!void {
+        const idx = id.index();
+        if (idx >= self.zero_bits.len or mask == 0) return;
+        const bits = intOrPtrBits(self.func.instConst(id).ty, self.func.target);
+        if (bits == 0 or bits > 64) return;
+        const clipped = mask & fullUnsignedMax(bits);
+        const prev = self.zero_bits[idx];
+        const next = prev | clipped;
+        if (next == prev) return;
+        try self.zbit_undo.append(self.gpa, .{ .id = idx, .prev = prev });
+        self.zero_bits[idx] = next;
+    }
+
+    fn getZeroBits(self: *const Ctx, id: InstId) u64 {
+        const inst = self.func.instConst(id);
+        const bits = intOrPtrBits(inst.ty, self.func.target);
+        if (bits == 0 or bits > 64) return 0;
+        const full_mask = fullUnsignedMax(bits);
+        if (inst.op == .iconst) return (~inst.data.imm64) & full_mask;
+        const idx = id.index();
+        return if (idx < self.zero_bits.len) (self.zero_bits[idx] & full_mask) else 0;
     }
 
     fn setRange(self: *Ctx, id: InstId, new_r: IntRange) Allocator.Error!void {
@@ -265,6 +355,15 @@ const Ctx = struct {
         }
     }
 
+    fn directRelMask(self: *const Ctx, a: u32, b: u32) u16 {
+        if (a == b) return impliedMask(.eq);
+        if (a < b) {
+            return self.rel_map.get(.{ .a = a, .b = b }) orelse 0;
+        }
+        const m = self.rel_map.get(.{ .a = b, .b = a }) orelse return 0;
+        return swapMask(m);
+    }
+
     fn queryRel(self: *const Ctx, a_in: InstId, b_in: InstId, cond_in: ICmpCond) ?bool {
         if (a_in == b_in) {
             return switch (cond_in) {
@@ -272,16 +371,37 @@ const Ctx = struct {
                 .ne, .ult, .ugt, .slt, .sgt => false,
             };
         }
-        var a = a_in.index();
-        var b = b_in.index();
-        var cond = cond_in;
-        if (a > b) {
-            std.mem.swap(u32, &a, &b);
-            cond = cond.swap();
+        const a = a_in.index();
+        const b = b_in.index();
+        const direct = self.directRelMask(a, b);
+        if ((direct & condBit(cond_in)) != 0) return true;
+        if ((direct & condBit(cond_in.invert())) != 0) return false;
+
+        // 1-hop transitive relational closure over active DomTree path relations
+        // (e.g. `a <u m` and `m <=u b` => `a <u b`). Only compose same-type operands.
+        const a_ty = self.func.instConst(a_in).ty;
+        const b_ty = self.func.instConst(b_in).ty;
+        if (a_ty != b_ty) return null;
+
+        const undo_items = self.rel_undo.items;
+        const scan_start = if (undo_items.len > 64) undo_items.len - 64 else 0;
+        for (undo_items[scan_start..]) |u| {
+            const m: u32 = if (u.key.a == a)
+                u.key.b
+            else if (u.key.b == a)
+                u.key.a
+            else
+                continue;
+            if (m == b) continue;
+            if (self.func.instConst(InstId.fromIndex(m)).ty != a_ty) continue;
+            const m_am = self.directRelMask(a, m);
+            if (m_am == 0) continue;
+            const m_mb = self.directRelMask(m, b);
+            if (m_mb == 0) continue;
+            const comp = composeRelMasks(m_am, m_mb);
+            if ((comp & condBit(cond_in)) != 0) return true;
+            if ((comp & condBit(cond_in.invert())) != 0) return false;
         }
-        const mask = self.rel_map.get(.{ .a = a, .b = b }) orelse return null;
-        if ((mask & condBit(cond)) != 0) return true;
-        if ((mask & condBit(cond.invert())) != 0) return false;
         return null;
     }
 
@@ -407,6 +527,41 @@ const Ctx = struct {
                 }
             }
         }
+
+        // Alignment / zero-bit assumption: `icmp eq (bit_and(x, M_const)), 0` proves
+        // all bits in `M_const` are 0 on `x` (and on `p` when `x = ptr_to_int(p)`).
+        if (eff_cond == .eq) {
+            const bitand_id: ?InstId = if (rb.u_lo == 0 and rb.u_hi == 0 and self.func.instConst(a_id).op == .bit_and)
+                a_id
+            else if (ra.u_lo == 0 and ra.u_hi == 0 and self.func.instConst(b_id).op == .bit_and)
+                b_id
+            else
+                null;
+            if (bitand_id) |ba_id| {
+                const ba = self.func.instConst(ba_id);
+                const ra_ba = self.getRange(ba.data.bin.a);
+                const rb_ba = self.getRange(ba.data.bin.b);
+                var target_x: InstId = .none;
+                var mask_val: u64 = 0;
+                if (rb_ba.isValid() and rb_ba.u_lo == rb_ba.u_hi) {
+                    target_x = ba.data.bin.a;
+                    mask_val = rb_ba.u_lo;
+                } else if (ra_ba.isValid() and ra_ba.u_lo == ra_ba.u_hi) {
+                    target_x = ba.data.bin.b;
+                    mask_val = ra_ba.u_lo;
+                }
+                if (target_x != .none and mask_val != 0) {
+                    try self.addZeroBits(target_x, mask_val);
+                    const tx_inst = self.func.instConst(target_x);
+                    if (tx_inst.op == .ptr_to_int) {
+                        const p_id = tx_inst.data.un.a;
+                        if (intOrPtrBits(self.func.instConst(p_id).ty, self.func.target) == bits) {
+                            try self.addZeroBits(p_id, mask_val);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn evalICmpFromRanges(cond: ICmpCond, ra: IntRange, rb: IntRange) ?bool {
@@ -449,6 +604,29 @@ const Ctx = struct {
         const ra = self.getRange(a_id);
         const rb = self.getRange(b_id);
         if (evalICmpFromRanges(cond, ra, rb)) |v| return v;
+
+        // 2b. Zero-bits alignment check: `icmp eq/ne (bit_and(x, M_const)), 0`
+        //     where all bits in `M_const` are already proven 0 on `x`.
+        if (cond == .eq or cond == .ne) {
+            const ba_id: ?InstId = if (rb.isValid() and rb.u_lo == 0 and rb.u_hi == 0 and self.func.instConst(a_id).op == .bit_and)
+                a_id
+            else if (ra.isValid() and ra.u_lo == 0 and ra.u_hi == 0 and self.func.instConst(b_id).op == .bit_and)
+                b_id
+            else
+                null;
+            if (ba_id) |bid| {
+                const ba = self.func.instConst(bid);
+                const r_ba_a = self.getRange(ba.data.bin.a);
+                const r_ba_b = self.getRange(ba.data.bin.b);
+                if (r_ba_b.isValid() and r_ba_b.u_lo == r_ba_b.u_hi) {
+                    const m = r_ba_b.u_lo;
+                    if ((self.getZeroBits(ba.data.bin.a) & m) == m) return cond == .eq;
+                } else if (r_ba_a.isValid() and r_ba_a.u_lo == r_ba_a.u_hi) {
+                    const m = r_ba_a.u_lo;
+                    if ((self.getZeroBits(ba.data.bin.b) & m) == m) return cond == .eq;
+                }
+            }
+        }
 
         const a_ty = self.func.instConst(a_id).ty;
         const bits = intOrPtrBits(a_ty, self.func.target);
@@ -648,6 +826,50 @@ const Ctx = struct {
         return false;
     }
 
+    fn computeInstZeroBits(self: *const Ctx, inst: *const Inst) u64 {
+        const bits = intOrPtrBits(inst.ty, self.func.target);
+        if (bits == 0 or bits > 64) return 0;
+        const full_mask = fullUnsignedMax(bits);
+        return switch (inst.op) {
+            .iconst => (~inst.data.imm64) & full_mask,
+            .stack_addr => blk: {
+                const slot = self.func.slots.items[inst.data.slot_off.slot.index()];
+                if (slot.alignment <= 1 or !std.math.isPowerOfTwo(slot.alignment)) break :blk 0;
+                const align_low: u64 = @as(u64, slot.alignment) - 1;
+                const off_low = lowZeroMask(~@as(u64, inst.data.slot_off.off));
+                break :blk (align_low & off_low) & full_mask;
+            },
+            .ptr_to_int, .int_to_ptr => blk: {
+                const src = inst.data.un.a;
+                if (intOrPtrBits(self.func.instConst(src).ty, self.func.target) != bits) break :blk 0;
+                break :blk self.getZeroBits(src) & full_mask;
+            },
+            .zext => blk: {
+                const src = inst.data.un.a;
+                const sbits = intOrPtrBits(self.func.instConst(src).ty, self.func.target);
+                if (sbits == 0 or sbits > 64) break :blk 0;
+                const upper = full_mask ^ fullUnsignedMax(sbits);
+                break :blk (self.getZeroBits(src) | upper) & full_mask;
+            },
+            .trunc => self.getZeroBits(inst.data.un.a) & full_mask,
+            .bit_and => (self.getZeroBits(inst.data.bin.a) | self.getZeroBits(inst.data.bin.b)) & full_mask,
+            .bit_or => (self.getZeroBits(inst.data.bin.a) & self.getZeroBits(inst.data.bin.b)) & full_mask,
+            .shl => blk: {
+                const rb = self.func.instConst(inst.data.bin.b);
+                if (rb.op != .iconst or rb.data.imm64 >= bits) break :blk 0;
+                const sh: u6 = @intCast(rb.data.imm64);
+                const low_z: u64 = if (sh == 0) 0 else (@as(u64, 1) << sh) - 1;
+                break :blk ((self.getZeroBits(inst.data.bin.a) << sh) | low_z) & full_mask;
+            },
+            .add, .sub, .ptr_add => blk: {
+                const za = lowZeroMask(self.getZeroBits(inst.data.bin.a));
+                const zb = lowZeroMask(self.getZeroBits(inst.data.bin.b));
+                break :blk (za & zb) & full_mask;
+            },
+            else => 0,
+        };
+    }
+
     fn computeInstRange(self: *const Ctx, inst: *const Inst) IntRange {
         const bits = intOrPtrBits(inst.ty, self.func.target);
         if (bits == 0 or bits > 64) return .{};
@@ -829,6 +1051,10 @@ const Ctx = struct {
                     if (r.isValid()) {
                         try self.setRange(iid, r);
                     }
+                    const zb = self.computeInstZeroBits(inst);
+                    if (zb != 0) {
+                        try self.addZeroBits(iid, zb);
+                    }
                 },
             }
         }
@@ -854,12 +1080,17 @@ pub fn run(gpa: Allocator, func: *Func, cfg: *const Cfg) Allocator.Error!Stats {
     defer gpa.free(known_bool);
     @memset(known_bool, 0);
 
+    const zero_bits = try gpa.alloc(u64, num_insts);
+    defer gpa.free(zero_bits);
+    @memset(zero_bits, 0);
+
     var ctx: Ctx = .{
         .gpa = gpa,
         .func = func,
         .cfg = cfg,
         .ranges = ranges,
         .known_bool = known_bool,
+        .zero_bits = zero_bits,
         .stats = &stats,
     };
     defer ctx.deinit();

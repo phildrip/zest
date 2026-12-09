@@ -86,7 +86,9 @@ pub fn optimize(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air) Allo
 
     // Widen small constant-trip-count byte-by-byte swap loops (e.g. `std.mem.swap`)
     // into straight-line aligned word swaps (`u64`/`u32`/`u16`/`u8`).
-    if (opt_mode == .fast) {
+    // Sound in `.safe` mode too: uses proven `min(align(a), align(b))` and preserves
+    // exact byte-for-byte semantics even for equal or aligned-overlapping pointers.
+    if (opt_mode == .fast or opt_mode == .safe) {
         try swap_widen.widenByteSwapLoops(pt, air);
     }
 

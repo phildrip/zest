@@ -2373,6 +2373,122 @@ fn isAllocNonEscapedInBody(zcu: *const Zcu, air: *Air, body: []const Air.Inst.In
     return true;
 }
 
+/// Returns true iff `body` (inside `u_blk`) has NO external control-flow exits
+/// (no `.br` targeting an outer block, no `.repeat` targeting an outer loop, no
+/// `.ret`/`.ret_safe`/`.ret_load`, no `.try*`, and no `.switch_dispatch` to an outer switch).
+/// Required before speculatively hoisting a `.store`/`.store_safe` from after `u_blk` to before `u_blk`.
+fn blockHasNoExternalExits(air: *const Air, u_blk: Air.Inst.Index, body: []const Air.Inst.Index) bool {
+    const tags = air.instructions.items(.tag);
+    const datas = air.instructions.items(.data);
+    var internal_blocks: [32]Air.Inst.Index = undefined;
+    var n_blocks: usize = 1;
+    internal_blocks[0] = u_blk;
+    var internal_loops: [16]Air.Inst.Index = undefined;
+    var n_loops: usize = 0;
+
+    const Checker = struct {
+        air: *const Air,
+        tags: []const Air.Inst.Tag,
+        datas: []const Air.Inst.Data,
+        blocks: *[32]Air.Inst.Index,
+        n_blocks: *usize,
+        loops: *[16]Air.Inst.Index,
+        n_loops: *usize,
+
+        fn hasBlock(self: *const @This(), target: Air.Inst.Index) bool {
+            for (self.blocks[0..self.n_blocks.*]) |b| {
+                if (b == target) return true;
+            }
+            return false;
+        }
+        fn hasLoop(self: *const @This(), target: Air.Inst.Index) bool {
+            for (self.loops[0..self.n_loops.*]) |l| {
+                if (l == target) return true;
+            }
+            return false;
+        }
+
+        fn check(self: *@This(), sub: []const Air.Inst.Index) bool {
+            for (sub) |inst| {
+                const bi = @backingInt(inst);
+                switch (self.tags[bi]) {
+                    .ret, .ret_safe, .ret_load, .@"try", .try_cold, .try_ptr, .try_ptr_cold => return false,
+                    .br => {
+                        if (!self.hasBlock(self.datas[bi].br.block_inst)) return false;
+                    },
+                    .repeat => {
+                        if (!self.hasLoop(self.datas[bi].repeat.loop_inst)) return false;
+                    },
+                    .switch_dispatch => {
+                        if (!self.hasLoop(self.datas[bi].br.block_inst)) return false;
+                    },
+                    .block => {
+                        const saved = self.n_blocks.*;
+                        if (saved >= self.blocks.len) return false;
+                        self.blocks[saved] = inst;
+                        self.n_blocks.* = saved + 1;
+                        defer self.n_blocks.* = saved;
+                        if (!self.check(self.air.unwrapBlock(inst).body)) return false;
+                    },
+                    .dbg_inline_block => {
+                        const saved = self.n_blocks.*;
+                        if (saved >= self.blocks.len) return false;
+                        self.blocks[saved] = inst;
+                        self.n_blocks.* = saved + 1;
+                        defer self.n_blocks.* = saved;
+                        if (!self.check(self.air.unwrapDbgBlock(inst).body)) return false;
+                    },
+                    .loop => {
+                        const saved = self.n_loops.*;
+                        if (saved >= self.loops.len) return false;
+                        self.loops[saved] = inst;
+                        self.n_loops.* = saved + 1;
+                        defer self.n_loops.* = saved;
+                        if (!self.check(self.air.unwrapBlock(inst).body)) return false;
+                    },
+                    .cond_br => {
+                        const cb = self.air.unwrapCondBr(inst);
+                        if (!self.check(cb.then_body)) return false;
+                        if (!self.check(cb.else_body)) return false;
+                    },
+                    .switch_br, .loop_switch_br => {
+                        const is_lsw = self.tags[bi] == .loop_switch_br;
+                        const saved = self.n_loops.*;
+                        if (is_lsw) {
+                            if (saved >= self.loops.len) return false;
+                            self.loops[saved] = inst;
+                            self.n_loops.* = saved + 1;
+                        }
+                        defer if (is_lsw) {
+                            self.n_loops.* = saved;
+                        };
+                        const sw = self.air.unwrapSwitch(inst);
+                        var it = sw.iterateCases();
+                        while (it.next()) |case| {
+                            if (!self.check(case.body)) return false;
+                        }
+                        const eb = it.elseBody();
+                        if (eb.len > 0 and !self.check(eb)) return false;
+                    },
+                    else => {},
+                }
+            }
+            return true;
+        }
+    };
+
+    var chk: Checker = .{
+        .air = air,
+        .tags = tags,
+        .datas = datas,
+        .blocks = &internal_blocks,
+        .n_blocks = &n_blocks,
+        .loops = &internal_loops,
+        .n_loops = &n_loops,
+    };
+    return chk.check(body);
+}
+
 fn canHoistMidBeforeBlock(
     ctx: *Ctx,
     mid: []const Air.Inst.Index,
@@ -2385,6 +2501,7 @@ fn canHoistMidBeforeBlock(
     const datas = ctx.air.instructions.items(.data);
     const u_blk_body = ctx.air.unwrapBlock(u_blk).body;
 
+    var checked_no_external_exits = false;
     for (mid) |inst| {
         const bi = @backingInt(inst);
         const tag = tags[bi];
@@ -2419,7 +2536,13 @@ fn canHoistMidBeforeBlock(
                 if (countInstRefsInBody(zcu, ctx.air, u_blk_body, ptr_idx) > 0) return false;
                 if (!isAllocNonEscapedInBody(zcu, ctx.air, ctx.air.getMainBody(), ptr_idx)) return false;
             },
-            .store => {
+            .store, .store_safe => {
+                // Speculatively hoisting a store before `u_blk` is only sound if `u_blk`
+                // cannot exit early to an outer scope where the stored local is still live!
+                if (!checked_no_external_exits) {
+                    if (!blockHasNoExternalExits(ctx.air, u_blk, u_blk_body)) return false;
+                    checked_no_external_exits = true;
+                }
                 const ptr_idx = resolveSubst(ctx, datas[bi].bin_op.lhs).toIndexAllowNone() orelse return false;
                 if (tags[@backingInt(ptr_idx)] != .alloc) return false;
                 if (union_alloc != null and ptr_idx == union_alloc.?) return false;

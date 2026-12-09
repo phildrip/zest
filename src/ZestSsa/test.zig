@@ -4296,3 +4296,293 @@ test "Neon F4: licm subword_le forwarding skips i128 stores" {
     // Must NOT forward `.i128` via `.shr_u .i128` + `.trunc .i128`!
     try testing.expectEqual(@as(u32, 0), st.loads_forwarded);
 }
+
+test "range: zero_bits pointer alignment propagation, aligned ptr_add, and DomTree isolation" {
+    const gpa = testing.allocator;
+
+    // 1. Positive: stack_addr align=8 + aligned ptr_add(p, 16) proves (ptr & 7) == 0,
+    //    while unaligned ptr_add(p, 4) MUST NOT fold (ptr & 7) == 0!
+    {
+        var f = Func.init("range_align_stack", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.ret_types.append(gpa, .i1);
+
+        const ss = try f.addSlot(gpa, .{ .size = 32, .alignment = 8 });
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = ss, .off = 0 } });
+        const c16 = try f.addIconst(gpa, bb0, .i64, 16);
+        const c4 = try f.addIconst(gpa, bb0, .i64, 4);
+        const m7 = try f.addIconst(gpa, bb0, .i64, 7);
+        const z0 = try f.addIconst(gpa, bb0, .i64, 0);
+
+        const p16 = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = p, .b = c16 } });
+        const i16_v = try f.appendInst(gpa, bb0, .ptr_to_int, .i64, .{ .un = .{ .a = p16 } });
+        const a16 = try f.appendInst(gpa, bb0, .bit_and, .i64, .{ .bin = .{ .a = i16_v, .b = m7 } });
+        const ok16 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = a16, .b = z0 } });
+
+        const p4 = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = p, .b = c4 } });
+        const i4_v = try f.appendInst(gpa, bb0, .ptr_to_int, .i64, .{ .un = .{ .a = p4 } });
+        const a4 = try f.appendInst(gpa, bb0, .bit_and, .i64, .{ .bin = .{ .a = i4_v, .b = m7 } });
+        const ok4 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = a4, .b = z0 } });
+
+        const out = try f.appendInst(gpa, bb0, .bit_and, .i1, .{ .bin = .{ .a = ok16, .b = ok4 } });
+        _ = try f.addRet(gpa, bb0, &.{out});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try range.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+        try testing.expect(st.icmps_folded >= 1);
+        try testing.expectEqual(ir.Opcode.iconst, f.instConst(ok16).op);
+        try testing.expectEqual(@as(u64, 1), f.instConst(ok16).data.imm64);
+        // `p + 4` is NOT 8-byte aligned (actually proven false or unfolded, MUST NOT fold to 1!)
+        if (f.instConst(ok4).op == .iconst) {
+            try testing.expectEqual(@as(u64, 0), f.instConst(ok4).data.imm64);
+        }
+    }
+
+    // 2. Dominating `(ptr_to_int(p) & 7) == 0` proves `(ptr_to_int(ptr_add(p, -8)) & 7) == 0`
+    //    in `then_bb`, and MUST NOT leak into `else_bb`!
+    {
+        var f = Func.init("range_align_dom", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.ret_types.append(gpa, .i1);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb_then = try f.addBlock(gpa);
+        const bb_else = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const m7 = try f.addIconst(gpa, bb0, .i64, 7);
+        const z0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const pi = try f.appendInst(gpa, bb0, .ptr_to_int, .i64, .{ .un = .{ .a = p } });
+        const masked = try f.appendInst(gpa, bb0, .bit_and, .i64, .{ .bin = .{ .a = pi, .b = m7 } });
+        const aligned = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = masked, .b = z0 } });
+        _ = try f.addBrIf(gpa, bb0, aligned, bb_then, &.{}, bb_else, &.{});
+
+        const neg8 = try f.addIconst(gpa, bb_then, .i64, @bitCast(@as(i64, -8)));
+        const p_prev = try f.appendInst(gpa, bb_then, .ptr_add, .ptr, .{ .bin = .{ .a = p, .b = neg8 } });
+        const pi2 = try f.appendInst(gpa, bb_then, .ptr_to_int, .i64, .{ .un = .{ .a = p_prev } });
+        const m2 = try f.appendInst(gpa, bb_then, .bit_and, .i64, .{ .bin = .{ .a = pi2, .b = m7 } });
+        const aligned2 = try f.appendInst(gpa, bb_then, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = m2, .b = z0 } });
+        _ = try f.addRet(gpa, bb_then, &.{aligned2});
+
+        const m3 = try f.appendInst(gpa, bb_else, .bit_and, .i64, .{ .bin = .{ .a = pi, .b = m7 } });
+        const aligned3 = try f.appendInst(gpa, bb_else, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = m3, .b = z0 } });
+        _ = try f.addRet(gpa, bb_else, &.{aligned3});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try range.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(ir.Opcode.iconst, f.instConst(aligned2).op);
+        try testing.expectEqual(@as(u64, 1), f.instConst(aligned2).data.imm64);
+        // In `else_bb`, `aligned` was FALSE, so `aligned3` MUST NOT fold to 1!
+        if (f.instConst(aligned3).op == .iconst) {
+            try testing.expectEqual(@as(u64, 0), f.instConst(aligned3).data.imm64);
+        }
+    }
+}
+
+test "range: 1-hop transitive RelMap (a <u b && b <=u c => a <u c, negative a <=u b && b <=u c)" {
+    const gpa = testing.allocator;
+
+    // Positive: `a <u b` and `b <=u c` => `a <u c` folds to 1!
+    // Negative: `a <=u b` and `b <=u c` => `a <u c` MUST NOT fold!
+    inline for (.{
+        .{ .c1 = ir.ICmpCond.ult, .c2 = ir.ICmpCond.ule, .expect_fold = true },
+        .{ .c1 = ir.ICmpCond.ule, .c2 = ir.ICmpCond.ult, .expect_fold = true },
+        .{ .c1 = ir.ICmpCond.ule, .c2 = ir.ICmpCond.ule, .expect_fold = false },
+        .{ .c1 = ir.ICmpCond.slt, .c2 = ir.ICmpCond.sle, .expect_fold = true },
+        .{ .c1 = ir.ICmpCond.sle, .c2 = ir.ICmpCond.sle, .expect_fold = false },
+    }) |tc| {
+        var f = Func.init("range_trans_rel", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.ret_types.append(gpa, .i1);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb1 = try f.addBlock(gpa);
+        const bb2 = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+        const a = try f.addBlockParam(gpa, bb0, .i64);
+        const b = try f.addBlockParam(gpa, bb0, .i64);
+        const c = try f.addBlockParam(gpa, bb0, .i64);
+        const f0 = try f.addIconst(gpa, bb0, .i1, 0);
+        const g1 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = tc.c1, .a = a, .b = b } });
+        _ = try f.addBrIf(gpa, bb0, g1, bb1, &.{}, bb_exit, &.{f0});
+
+        const g2 = try f.appendInst(gpa, bb1, .icmp, .i1, .{ .icmp = .{ .cond = tc.c2, .a = b, .b = c } });
+        _ = try f.addBrIf(gpa, bb1, g2, bb2, &.{}, bb_exit, &.{f0});
+
+        const chk_cond: ir.ICmpCond = if (tc.c1 == .slt or tc.c1 == .sle) .slt else .ult;
+        const chk = try f.appendInst(gpa, bb2, .icmp, .i1, .{ .icmp = .{ .cond = chk_cond, .a = a, .b = c } });
+        _ = try f.addJmp(gpa, bb2, bb_exit, &.{chk});
+
+        const r = try f.addBlockParam(gpa, bb_exit, .i1);
+        _ = try f.addRet(gpa, bb_exit, &.{r});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try range.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+        if (tc.expect_fold) {
+            try testing.expectEqual(ir.Opcode.iconst, f.instConst(chk).op);
+            try testing.expectEqual(@as(u64, 1), f.instConst(chk).data.imm64);
+        } else {
+            try testing.expectEqual(ir.Opcode.icmp, f.instConst(chk).op);
+        }
+    }
+}
+
+test "licm: DomTree load forwarding across read-only diamond (and negative on aliasing store in branch)" {
+    const gpa = testing.allocator;
+
+    // 1. Positive: load [p] in bb0, read-only diamond {bb1, bb2} -> bb3, reload [p] in bb3 MUST forward!
+    // 2. Negative: store [q] in bb1 (may alias p) -> reload [p] in bb3 MUST NOT forward!
+    inline for (.{ false, true }) |has_store_in_branch| {
+        var f = Func.init("dom_diamond_load_fwd", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.ret_types.append(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb1 = try f.addBlock(gpa);
+        const bb2 = try f.addBlock(gpa);
+        const bb3 = try f.addBlock(gpa);
+
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const q = try f.addBlockParam(gpa, bb0, .ptr);
+        const cond = try f.addBlockParam(gpa, bb0, .i1);
+
+        const v1 = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = p, .off = 0, .flags = .{} } });
+        _ = try f.addBrIf(gpa, bb0, cond, bb1, &.{}, bb2, &.{});
+
+        if (has_store_in_branch) {
+            const c99 = try f.addIconst(gpa, bb1, .i64, 99);
+            _ = try f.appendInst(gpa, bb1, .store, .void, .{ .store = .{ .ptr = q, .val = c99, .off = 0, .flags = .{} } });
+        }
+        _ = try f.addJmp(gpa, bb1, bb3, &.{});
+        _ = try f.addJmp(gpa, bb2, bb3, &.{});
+
+        const v2 = try f.appendInst(gpa, bb3, .load, .i64, .{ .load = .{ .ptr = p, .off = 0, .flags = .{} } });
+        const sum = try f.appendInst(gpa, bb3, .add, .i64, .{ .bin = .{ .a = v1, .b = v2 } });
+        _ = try f.addRet(gpa, bb3, &.{sum});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try licm.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+        if (has_store_in_branch) {
+            try testing.expectEqual(@as(u32, 0), st.loads_forwarded);
+        } else {
+            try testing.expectEqual(@as(u32, 1), st.loads_forwarded);
+        }
+    }
+
+    // 3. Negative: `call` in diamond branch or loop header MUST NOT forward!
+    {
+        var f = Func.init("dom_diamond_call_barrier", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.ret_types.append(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb1 = try f.addBlock(gpa);
+        const bb2 = try f.addBlock(gpa);
+        const bb3 = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const cond = try f.addBlockParam(gpa, bb0, .i1);
+        const v1 = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = p, .off = 0, .flags = .{} } });
+        _ = try f.addBrIf(gpa, bb0, cond, bb1, &.{}, bb2, &.{});
+        _ = try f.addCall(gpa, bb1, .void, .nav, 99, 0, &.{p});
+        _ = try f.addJmp(gpa, bb1, bb3, &.{});
+        _ = try f.addJmp(gpa, bb2, bb3, &.{});
+        const v2 = try f.appendInst(gpa, bb3, .load, .i64, .{ .load = .{ .ptr = p, .off = 0, .flags = .{} } });
+        const sum = try f.appendInst(gpa, bb3, .add, .i64, .{ .bin = .{ .a = v1, .b = v2 } });
+        _ = try f.addRet(gpa, bb3, &.{sum});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try licm.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(u32, 0), st.loads_forwarded);
+    }
+}
+
+test "range exhaustive 8-bit: zero_bits alignment & 1-hop transitive RelMap soundness" {
+    const gpa = testing.allocator;
+
+    // 1. Exhaustive 256 values: `((a & 248) + 16) & 7 == 0` MUST fold to true,
+    //    `((a & 248) + 4) & 7 == 0` MUST NOT fold to true (always false -> traps)!
+    inline for (.{
+        .{ .delta = @as(u64, 16), .min_f = @as(u32, 1), .max_f = @as(u32, 4) },
+        .{ .delta = @as(u64, 4), .min_f = @as(u32, 0), .max_f = @as(u32, 0) },
+    }) |tc| {
+        const buildFn = struct {
+            fn build(alloc: std.mem.Allocator) !Func {
+                var f = Func.init("exh_zero_bits", .{ .ptr_bits = 64, .endian = .little });
+                try f.ret_types.append(alloc, .i8);
+                const bb0 = try f.addBlock(alloc);
+                const bb_ok = try f.addBlock(alloc);
+                const bb_trap = try f.addBlock(alloc);
+                const a = try f.addBlockParam(alloc, bb0, .i8);
+                const m248 = try f.addIconst(alloc, bb0, .i8, 248);
+                const d = try f.addIconst(alloc, bb0, .i8, tc.delta);
+                const m7 = try f.addIconst(alloc, bb0, .i8, 7);
+                const z0 = try f.addIconst(alloc, bb0, .i8, 0);
+                const aligned = try f.appendInst(alloc, bb0, .bit_and, .i8, .{ .bin = .{ .a = a, .b = m248 } });
+                const shifted = try f.appendInst(alloc, bb0, .add, .i8, .{ .bin = .{ .a = aligned, .b = d } });
+                const rem = try f.appendInst(alloc, bb0, .bit_and, .i8, .{ .bin = .{ .a = shifted, .b = m7 } });
+                const chk = try f.appendInst(alloc, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = rem, .b = z0 } });
+                _ = try f.addBrIf(alloc, bb0, chk, bb_ok, &.{}, bb_trap, &.{});
+                _ = try f.addRet(alloc, bb_ok, &.{shifted});
+                _ = try f.appendInst(alloc, bb_trap, .trap, .void, .{ .none = {} });
+                return f;
+            }
+        };
+        var orig = try buildFn.build(gpa);
+        defer orig.deinit(gpa);
+        var opt = try buildFn.build(gpa);
+        defer opt.deinit(gpa);
+        try expectExhaustiveU8SingleEquiv(gpa, &orig, &opt, tc.min_f, tc.max_f);
+    }
+
+    // 2. Exhaustive 65,536 pairs: `a <u b && b <=u 200 => a <u 200` (MUST fold)
+    //    vs `a <=u b && b <=u 200 => a <u 200` (MUST NOT fold; a=200, b=200 traps!).
+    inline for (.{
+        .{ .c1 = ir.ICmpCond.ult, .min_f = @as(u32, 1), .max_f = @as(u32, 4) },
+        .{ .c1 = ir.ICmpCond.ule, .min_f = @as(u32, 0), .max_f = @as(u32, 0) },
+    }) |tc| {
+        const buildFn = struct {
+            fn build(alloc: std.mem.Allocator) !Func {
+                var f = Func.init("exh_trans_rel", .{ .ptr_bits = 64, .endian = .little });
+                try f.ret_types.append(alloc, .i8);
+                const bb0 = try f.addBlock(alloc);
+                const bb1 = try f.addBlock(alloc);
+                const bb2 = try f.addBlock(alloc);
+                const bb_trap = try f.addBlock(alloc);
+                const bb_done = try f.addBlock(alloc);
+                const a = try f.addBlockParam(alloc, bb0, .i8);
+                const b = try f.addBlockParam(alloc, bb0, .i8);
+                const c200 = try f.addIconst(alloc, bb0, .i8, 200);
+                const g1 = try f.appendInst(alloc, bb0, .icmp, .i1, .{ .icmp = .{ .cond = tc.c1, .a = a, .b = b } });
+                _ = try f.addBrIf(alloc, bb0, g1, bb1, &.{}, bb_done, &.{a});
+                const g2 = try f.appendInst(alloc, bb1, .icmp, .i1, .{ .icmp = .{ .cond = .ule, .a = b, .b = c200 } });
+                _ = try f.addBrIf(alloc, bb1, g2, bb2, &.{}, bb_done, &.{b});
+                const chk = try f.appendInst(alloc, bb2, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = a, .b = c200 } });
+                _ = try f.addBrIf(alloc, bb2, chk, bb_done, &.{a}, bb_trap, &.{});
+                _ = try f.appendInst(alloc, bb_trap, .trap, .void, .{ .none = {} });
+                const r = try f.addBlockParam(alloc, bb_done, .i8);
+                _ = try f.addRet(alloc, bb_done, &.{r});
+                return f;
+            }
+        };
+        var orig = try buildFn.build(gpa);
+        defer orig.deinit(gpa);
+        var opt = try buildFn.build(gpa);
+        defer opt.deinit(gpa);
+        try expectExhaustiveU8PairEquiv(gpa, &orig, &opt, tc.min_f, tc.max_f);
+    }
+}

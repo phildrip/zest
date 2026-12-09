@@ -245,6 +245,7 @@ fn unwrapPtrCastAndBitCast(air: *const Air, ref: Air.Inst.Ref) Air.Inst.Ref {
 fn isBytePtr(zcu: *const Zcu, ty: Type) bool {
     if (ty.zigTypeTag(zcu) != .pointer) return false;
     if (ty.isVolatilePtr(zcu)) return false;
+    if (ty.ptrAddressSpace(zcu) != .generic) return false;
     const size = ty.ptrSize(zcu);
     if (size != .many and size != .c) return false;
     const child = ty.childType(zcu);
@@ -465,6 +466,19 @@ fn tryWidenSwapBlock(
         const load_src = unwrapPtrCastAndBitCast(ctx.air, datas[@backingInt(inc_lhs_idx)].ty_op.operand).toIndexAllowNone() orelse return false;
         if (load_src != i_alloc) return false;
     }
+    // Validate EVERY instruction in `inc_insts` so no arbitrary side effect, call,
+    // or safety check in `post_inc` can be silently dropped!
+    for (inc_insts.items) |ii| {
+        if (ii == inc_store or ii == inc_add) continue;
+        switch (tags[@backingInt(ii)]) {
+            .load => {
+                const lsrc = unwrapPtrCastAndBitCast(ctx.air, datas[@backingInt(ii)].ty_op.operand).toIndexAllowNone() orelse return false;
+                if (lsrc != i_alloc) return false;
+            },
+            .ptr_cast, .bit_cast => {},
+            else => return false,
+        }
+    }
 
     // Match the exact byte-swap body in `swap_insts`:
     //   pa = ptr_elem_ptr(base_a, i_val)
@@ -488,10 +502,17 @@ fn tryWidenSwapBlock(
                 if (idx_ref != i_val_ref) return false;
                 const base_ty = ctx.air.typeOf(pep.lhs, ip);
                 if (!isBytePtr(zcu, base_ty)) return false;
-                // Base pointer must be defined outside `swap_insts`.
+                // Base pointer must be defined outside `swap_insts`, `header_buf`, and `inc_insts`
+                // (all of which are dropped when `outer_blk` is replaced with `new_body`).
                 if (pep.lhs.toIndexAllowNone()) |b_idx| {
                     for (swap_insts.items) |si| {
                         if (si == b_idx) return false;
+                    }
+                    for (header_buf.items) |hi| {
+                        if (hi == b_idx) return false;
+                    }
+                    for (inc_insts.items) |ii| {
+                        if (ii == b_idx) return false;
                     }
                 }
             },

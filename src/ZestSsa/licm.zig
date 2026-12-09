@@ -330,12 +330,23 @@ pub fn run(gpa: Allocator, func: *Func, cfg_ptr: *Cfg) Allocator.Error!Stats {
         }
     }
 
-    // 4. Loop Unswitching on loop-invariant `br_if` conditions (bounded).
-    if (cfg_ptr.loops.len > 0 and !cfg_ptr.is_irreducible and func.blocks.items.len <= 180) {
-        const unswitched = try runLoopUnswitch(gpa, func, cfg_ptr, &stats);
-        if (unswitched) {
-            cfg_ptr.deinit(gpa);
-            cfg_ptr.* = try Cfg.compute(gpa, func);
+    // 4. Loop Unswitching on loop-invariant `br_if` conditions (bounded by non-cold block
+    //    count so ReleaseSafe cold panic blocks don't block unswitching hot loops).
+    if (cfg_ptr.loops.len > 0 and !cfg_ptr.is_irreducible and func.blocks.items.len <= 512) {
+        var hot_blocks: usize = 0;
+        for (func.blocks.items) |*blk| {
+            const is_cold = if (blk.terminator()) |tid| blk_c: {
+                const top = func.instConst(tid).op;
+                break :blk_c (top == .trap or top == .unreach);
+            } else false;
+            if (!is_cold) hot_blocks += 1;
+        }
+        if (hot_blocks <= 180) {
+            const unswitched = try runLoopUnswitch(gpa, func, cfg_ptr, &stats);
+            if (unswitched) {
+                cfg_ptr.deinit(gpa);
+                cfg_ptr.* = try Cfg.compute(gpa, func);
+            }
         }
     }
 
@@ -352,6 +363,85 @@ const MemEntry = struct {
     dead_store_candidate: InstId = .none,
 };
 
+fn blockWritesOrBarriers(func: *const Func, bid: BlockId) bool {
+    const blk = func.blockConst(bid);
+    for (blk.insts.items) |iid| {
+        const inst = func.instConst(iid);
+        switch (inst.op) {
+            .store, .call, .call_indirect, .memcpy, .memmove, .memset => return true,
+            .load => if (inst.data.load.flags.is_volatile or inst.data.load.flags.is_atomic) return true,
+            else => {},
+        }
+    }
+    return false;
+}
+
+/// Returns true iff every CFG path from `idom` (strictly dominating `bid`) to `bid`
+/// executes zero memory-writing or barrier instructions (e.g. single-pred edge or
+/// read-only null/alignment/capacity diamond). Never crosses loop headers.
+fn canInheritEntriesFromIdom(
+    cfg: *const Cfg,
+    block_writes_mem: []const bool,
+    is_loop_header: []const bool,
+    bid: BlockId,
+    idom: BlockId,
+) bool {
+    if (bid.index() == 0 or idom == .none or idom == bid) return false;
+    if (is_loop_header[bid.index()]) return false;
+    const preds = cfg.preds(bid);
+    if (preds.len == 0) return false;
+    if (preds.len == 1 and preds[0] == idom) return true;
+
+    // Bounded backward BFS from `preds(bid)` stopping at `idom`.
+    var visited: [16]BlockId = undefined;
+    var vis_len: usize = 0;
+    var queue: [16]BlockId = undefined;
+    var q_head: usize = 0;
+    var q_tail: usize = 0;
+
+    for (preds) |p| {
+        if (p == idom) continue;
+        if (p == bid or p.index() == 0) return false;
+        if (block_writes_mem[p.index()]) return false;
+        var dup = false;
+        for (visited[0..vis_len]) |v| {
+            if (v == p) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+        if (vis_len >= visited.len) return false;
+        visited[vis_len] = p;
+        vis_len += 1;
+        queue[q_tail] = p;
+        q_tail += 1;
+    }
+
+    while (q_head < q_tail) : (q_head += 1) {
+        const cur = queue[q_head];
+        for (cfg.preds(cur)) |p| {
+            if (p == idom) continue;
+            if (p == bid or p.index() == 0) return false;
+            if (block_writes_mem[p.index()]) return false;
+            var dup = false;
+            for (visited[0..vis_len]) |v| {
+                if (v == p) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            if (vis_len >= visited.len) return false;
+            visited[vis_len] = p;
+            vis_len += 1;
+            queue[q_tail] = p;
+            q_tail += 1;
+        }
+    }
+    return true;
+}
+
 fn runLocalMemOpt(
     gpa: Allocator,
     func: *Func,
@@ -360,9 +450,32 @@ fn runLocalMemOpt(
     stats: *Stats,
 ) Allocator.Error!void {
     const num_insts = func.insts.items.len;
+    const num_blocks = func.blocks.items.len;
     const replace = try gpa.alloc(InstId, num_insts);
     defer gpa.free(replace);
     @memset(replace, .none);
+
+    const block_writes_mem = try gpa.alloc(bool, num_blocks);
+    defer gpa.free(block_writes_mem);
+    for (0..num_blocks) |bi| {
+        block_writes_mem[bi] = blockWritesOrBarriers(func, BlockId.fromIndex(@intCast(bi)));
+    }
+    const is_loop_header = try gpa.alloc(bool, num_blocks);
+    defer gpa.free(is_loop_header);
+    @memset(is_loop_header, false);
+    for (cfg.loops) |lp| {
+        is_loop_header[lp.header.index()] = true;
+    }
+
+    // Flat pool of per-block exit entries so dominated read-only children inherit loads!
+    var exit_pool: std.ArrayListUnmanaged(MemEntry) = .empty;
+    defer exit_pool.deinit(gpa);
+    const exit_start = try gpa.alloc(u32, num_blocks);
+    defer gpa.free(exit_start);
+    const exit_len = try gpa.alloc(u16, num_blocks);
+    defer gpa.free(exit_len);
+    @memset(exit_start, 0);
+    @memset(exit_len, 0);
 
     var any_replaced = false;
     var entries: [32]MemEntry = undefined;
@@ -372,6 +485,21 @@ fn runLocalMemOpt(
 
     for (cfg.rpo) |bid| {
         entry_len = 0;
+        if (bid.index() != 0) {
+            const idom = cfg.idom[bid.index()];
+            if (idom != .none and exit_len[idom.index()] > 0 and
+                canInheritEntriesFromIdom(cfg, block_writes_mem, is_loop_header, bid, idom))
+            {
+                const st = exit_start[idom.index()];
+                const ln = exit_len[idom.index()];
+                for (exit_pool.items[st .. st + ln]) |e| {
+                    var inh = e;
+                    inh.dead_store_candidate = .none; // never cross-block DSE!
+                    entries[entry_len] = inh;
+                    entry_len += 1;
+                }
+            }
+        }
         out_insts.clearRetainingCapacity();
         const orig_insts = try gpa.dupe(InstId, func.blockConst(bid).insts.items);
         defer gpa.free(orig_insts);
@@ -593,6 +721,11 @@ fn runLocalMemOpt(
         const blk = func.blockPtr(bid);
         blk.insts.clearRetainingCapacity();
         try blk.insts.appendSlice(gpa, out_insts.items);
+        if (entry_len > 0) {
+            exit_start[bid.index()] = @intCast(exit_pool.items.len);
+            exit_len[bid.index()] = @intCast(entry_len);
+            try exit_pool.appendSlice(gpa, entries[0..entry_len]);
+        }
     }
 
     // Propagate replacements into any remaining blocks / backedges!
