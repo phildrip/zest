@@ -3336,3 +3336,53 @@ test "Neon #1 regression: mach_licm nested call-free loops must not OOB when loc
     const st = try mach_licm.run(gpa, &vf);
     try testing.expect(st.insts_hoisted >= 1);
 }
+
+test "Stage3 regression: threadDiamondConstantParamBlocks with empty-jump successor must not crash forwardEmptyJumpBlocks" {
+    const gpa = testing.allocator;
+    var f = Func.init("diamond_empty_jmp_succ", .{});
+    defer f.deinit(gpa);
+    try f.addRetType(gpa, .i64);
+
+    // bb0(cond, x1, x2):
+    //   br_if cond, bb_a(), bb_b()
+    // bb_a: jmp bb_disp(1, x1)
+    // bb_b: jmp bb_disp(0, x2)
+    // bb_disp(flag, val): br_if flag, bb_empty_then(), bb_else()
+    // bb_empty_then: jmp bb_out(val)   <-- empty jump block using `val`!
+    // bb_else:       v2 = add val, 1; jmp bb_out(v2)
+    // bb_out(res):   ret res
+    const bb0 = try f.addBlock(gpa);
+    const bb_a = try f.addBlock(gpa);
+    const bb_b = try f.addBlock(gpa);
+    const bb_disp = try f.addBlock(gpa);
+    const bb_empty_then = try f.addBlock(gpa);
+    const bb_else = try f.addBlock(gpa);
+    const bb_out = try f.addBlock(gpa);
+
+    const cond = try f.addBlockParam(gpa, bb0, .i1);
+    const x1 = try f.addBlockParam(gpa, bb0, .i64);
+    const x2 = try f.addBlockParam(gpa, bb0, .i64);
+    const c1_i1 = try f.addIconst(gpa, bb0, .i1, 1);
+    const c0_i1 = try f.addIconst(gpa, bb0, .i1, 0);
+    const c1_64 = try f.addIconst(gpa, bb0, .i64, 1);
+    _ = try f.addBrIf(gpa, bb0, cond, bb_a, &.{}, bb_b, &.{});
+
+    _ = try f.addJmp(gpa, bb_a, bb_disp, &.{ c1_i1, x1 });
+    _ = try f.addJmp(gpa, bb_b, bb_disp, &.{ c0_i1, x2 });
+
+    const flag = try f.addBlockParam(gpa, bb_disp, .i1);
+    const val = try f.addBlockParam(gpa, bb_disp, .i64);
+    _ = try f.addBrIf(gpa, bb_disp, flag, bb_empty_then, &.{}, bb_else, &.{});
+
+    _ = try f.addJmp(gpa, bb_empty_then, bb_out, &.{val});
+
+    const v2 = try f.appendInst(gpa, bb_else, .add, .i64, .{ .bin = .{ .a = val, .b = c1_64 } });
+    _ = try f.addJmp(gpa, bb_else, bb_out, &.{v2});
+
+    const res = try f.addBlockParam(gpa, bb_out, .i64);
+    _ = try f.addRet(gpa, bb_out, &.{res});
+
+    try verify_mod.verify(gpa, &f);
+    _ = try simplify_cfg.run(gpa, &f);
+    try verify_mod.verify(gpa, &f);
+}

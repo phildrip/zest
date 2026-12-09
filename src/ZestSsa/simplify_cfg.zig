@@ -424,7 +424,7 @@ fn threadConstantBlockParams(gpa: Allocator, func: *Func, stats: *Stats) Allocat
 }
 
 /// Removes completely unused block parameters (`total_uses == 0`) from non-entry
-/// blocks and strips their corresponding arguments from every incoming edge.
+/// blocks and strips their corresponding arguments from every incoming edge in O(B + E).
 fn removeUnusedBlockParams(gpa: Allocator, func: *Func, stats: *Stats) Allocator.Error!bool {
     const num_blocks = func.blocks.items.len;
     if (num_blocks <= 1) return false;
@@ -432,10 +432,15 @@ fn removeUnusedBlockParams(gpa: Allocator, func: *Func, stats: *Stats) Allocator
     const total_uses = try computeUseCounts(gpa, func);
     defer gpa.free(total_uses);
 
-    var any_removed = false;
-    var tmp_args: std.ArrayListUnmanaged(InstId) = .empty;
-    defer tmp_args.deinit(gpa);
+    const KeepSpan = struct { start: u32 = 0, len: u32 = 0 };
+    const keep_spans = try gpa.alloc(KeepSpan, num_blocks);
+    defer gpa.free(keep_spans);
+    @memset(keep_spans, .{});
 
+    var keep_buf: std.ArrayListUnmanaged(bool) = .empty;
+    defer keep_buf.deinit(gpa);
+
+    var any_removed = false;
     for (1..num_blocks) |bi| {
         const bb = BlockId.fromIndex(@intCast(bi));
         const blk = func.blockConst(bb);
@@ -451,135 +456,183 @@ fn removeUnusedBlockParams(gpa: Allocator, func: *Func, stats: *Stats) Allocator
         if (!has_unused) continue;
 
         const old_len = blk.params.items.len;
-        const keep = try gpa.alloc(bool, old_len);
-        defer gpa.free(keep);
+        const start: u32 = @intCast(keep_buf.items.len);
+        try keep_buf.ensureUnusedCapacity(gpa, old_len);
 
         var new_idx: u32 = 0;
-        for (blk.params.items, 0..) |pid, pi| {
+        for (blk.params.items) |pid| {
             if (total_uses[pid.index()] == 0) {
-                keep[pi] = false;
+                keep_buf.appendAssumeCapacity(false);
                 func.instPtr(pid).block = .none;
                 stats.params_removed += 1;
             } else {
-                keep[pi] = true;
+                keep_buf.appendAssumeCapacity(true);
                 func.blockPtr(bb).params.items[new_idx] = pid;
                 func.instPtr(pid).data.param_index = new_idx;
                 new_idx += 1;
             }
         }
         func.blockPtr(bb).params.items.len = new_idx;
+        keep_spans[bi] = .{ .start = start, .len = @intCast(old_len) };
         any_removed = true;
+    }
 
-        const filterArgs = struct {
-            fn f(g: Allocator, fn_ptr: *Func, range: ExtraRange, k_mask: []const bool, buf: *std.ArrayListUnmanaged(InstId)) Allocator.Error!ExtraRange {
-                buf.clearRetainingCapacity();
-                const args = fn_ptr.extraInsts(range);
-                assert(args.len == k_mask.len);
-                for (args, 0..) |a, ai| {
-                    if (k_mask[ai]) try buf.append(g, a);
+    if (!any_removed) return false;
+
+    const filterArgs = struct {
+        fn f(g: Allocator, fn_ptr: *Func, range: ExtraRange, k_mask: []const bool, buf: *std.ArrayListUnmanaged(InstId)) Allocator.Error!ExtraRange {
+            buf.clearRetainingCapacity();
+            const args = fn_ptr.extraInsts(range);
+            assert(args.len == k_mask.len);
+            for (args, 0..) |a, ai| {
+                if (k_mask[ai]) try buf.append(g, a);
+            }
+            return fn_ptr.addInstList(g, buf.items);
+        }
+    }.f;
+
+    var tmp_args: std.ArrayListUnmanaged(InstId) = .empty;
+    defer tmp_args.deinit(gpa);
+
+    for (0..num_blocks) |pbi| {
+        const pblk = func.blockConst(BlockId.fromIndex(@intCast(pbi)));
+        if (pblk.insts.items.len == 0) continue;
+        const tid = pblk.insts.items[pblk.insts.items.len - 1];
+        const term = func.instConst(tid);
+        switch (term.op) {
+            .jmp => {
+                const sp = keep_spans[term.data.jmp.target.index()];
+                if (sp.len > 0) {
+                    const nr = try filterArgs(gpa, func, term.data.jmp.args, keep_buf.items[sp.start .. sp.start + sp.len], &tmp_args);
+                    func.instPtr(tid).data.jmp.args = nr;
                 }
-                return fn_ptr.addInstList(g, buf.items);
-            }
-        }.f;
-
-        for (0..num_blocks) |pbi| {
-            const pblk = func.blockConst(BlockId.fromIndex(@intCast(pbi)));
-            if (pblk.insts.items.len == 0) continue;
-            const tid = pblk.insts.items[pblk.insts.items.len - 1];
-            const term = func.instConst(tid);
-            switch (term.op) {
-                .jmp => {
-                    if (term.data.jmp.target == bb) {
-                        const nr = try filterArgs(gpa, func, term.data.jmp.args, keep, &tmp_args);
-                        func.instPtr(tid).data.jmp.args = nr;
+            },
+            .br_if => {
+                const payload = term.data.br_if.payload;
+                const br = func.getBrIf(payload);
+                const sp_t = keep_spans[br.then_bb.index()];
+                if (sp_t.len > 0) {
+                    const nr = try filterArgs(gpa, func, br.then_args, keep_buf.items[sp_t.start .. sp_t.start + sp_t.len], &tmp_args);
+                    func.extra.items[payload + 1] = nr.start;
+                    func.extra.items[payload + 2] = nr.len;
+                }
+                const br2 = func.getBrIf(payload);
+                const sp_e = keep_spans[br2.else_bb.index()];
+                if (sp_e.len > 0) {
+                    const nr = try filterArgs(gpa, func, br2.else_args, keep_buf.items[sp_e.start .. sp_e.start + sp_e.len], &tmp_args);
+                    func.extra.items[payload + 4] = nr.start;
+                    func.extra.items[payload + 5] = nr.len;
+                }
+            },
+            .br_table => {
+                const payload = term.data.br_table.payload;
+                const view0 = func.getBrTable(payload);
+                const sp_d = keep_spans[view0.default_bb.index()];
+                if (sp_d.len > 0) {
+                    const nr = try filterArgs(gpa, func, view0.default_args, keep_buf.items[sp_d.start .. sp_d.start + sp_d.len], &tmp_args);
+                    func.extra.items[payload + 1] = nr.start;
+                    func.extra.items[payload + 2] = nr.len;
+                }
+                const case_count = view0.case_count;
+                const cases_base = view0.cases_base;
+                for (0..case_count) |ci| {
+                    const c = func.getBrTable(payload).caseAt(func, @intCast(ci));
+                    const sp_c = keep_spans[c.target.index()];
+                    if (sp_c.len > 0) {
+                        const nr = try filterArgs(gpa, func, c.args, keep_buf.items[sp_c.start .. sp_c.start + sp_c.len], &tmp_args);
+                        const off = cases_base + @as(u32, @intCast(ci)) * 7;
+                        func.extra.items[off + 5] = nr.start;
+                        func.extra.items[off + 6] = nr.len;
                     }
-                },
-                .br_if => {
-                    const payload = term.data.br_if.payload;
-                    const br = func.getBrIf(payload);
-                    if (br.then_bb == bb) {
-                        const nr = try filterArgs(gpa, func, br.then_args, keep, &tmp_args);
-                        func.extra.items[payload + 1] = nr.start;
-                        func.extra.items[payload + 2] = nr.len;
-                    }
-                    if (br.else_bb == bb) {
-                        const br2 = func.getBrIf(payload);
-                        const nr = try filterArgs(gpa, func, br2.else_args, keep, &tmp_args);
-                        func.extra.items[payload + 4] = nr.start;
-                        func.extra.items[payload + 5] = nr.len;
-                    }
-                },
-                .br_table => {
-                    const payload = term.data.br_table.payload;
-                    const view0 = func.getBrTable(payload);
-                    if (view0.default_bb == bb) {
-                        const nr = try filterArgs(gpa, func, view0.default_args, keep, &tmp_args);
-                        func.extra.items[payload + 1] = nr.start;
-                        func.extra.items[payload + 2] = nr.len;
-                    }
-                    const case_count = view0.case_count;
-                    const cases_base = view0.cases_base;
-                    for (0..case_count) |ci| {
-                        const c = func.getBrTable(payload).caseAt(func, @intCast(ci));
-                        if (c.target == bb) {
-                            const nr = try filterArgs(gpa, func, c.args, keep, &tmp_args);
-                            const off = cases_base + @as(u32, @intCast(ci)) * 7;
-                            func.extra.items[off + 5] = nr.start;
-                            func.extra.items[off + 6] = nr.len;
-                        }
-                    }
-                },
-                else => {},
-            }
+                }
+            },
+            else => {},
         }
     }
 
-    return any_removed;
+    return true;
 }
 
 /// Threads pure 1-instruction `br_if(param, then_bb(), else_bb())` dispatch blocks
 /// that ALSO carry payload block parameters used only in `then_bb` / `else_bb`
 /// when EVERY incoming edge passes a compile-time constant for `param`.
+/// Runs in O(B + N) via CSR predecessor lists and O(1) per-inst use-block summaries.
 fn threadDiamondConstantParamBlocks(gpa: Allocator, func: *Func, stats: *Stats) Allocator.Error!bool {
     const num_blocks = func.blocks.items.len;
     if (num_blocks <= 2) return false;
 
-    const total_uses = try computeUseCounts(gpa, func);
-    defer gpa.free(total_uses);
-
-    var changed = false;
-    var tmp_args: std.ArrayListUnmanaged(InstId) = .empty;
-    defer tmp_args.deinit(gpa);
-
+    // 0. Quick O(B) pre-scan for structural candidates so functions without diamond
+    //    dispatch blocks allocate nothing.
+    var candidates: std.ArrayListUnmanaged(BlockId) = .empty;
+    defer candidates.deinit(gpa);
     for (1..num_blocks) |bi| {
         const bb = BlockId.fromIndex(@intCast(bi));
         const blk = func.blockConst(bb);
         if (blk.insts.items.len != 1 or blk.params.items.len < 2 or blk.params.items.len > 16) continue;
-
         const term = func.instConst(blk.insts.items[0]);
         if (term.op != .br_if) continue;
         const cond_inst = func.instConst(term.data.br_if.cond);
         if (cond_inst.op != .block_param or cond_inst.block != bb) continue;
-        const cond_idx: usize = cond_inst.data.param_index;
-        if (total_uses[blk.params.items[cond_idx].index()] != 1) continue;
-
         const br = func.getBrIf(term.data.br_if.payload);
-        const then_bb = br.then_bb;
-        const else_bb = br.else_bb;
-        if (then_bb == else_bb or then_bb == bb or else_bb == bb) continue;
-        if (then_bb.index() == 0 or else_bb.index() == 0) continue;
+        if (br.then_bb == br.else_bb or br.then_bb == bb or br.else_bb == bb) continue;
+        if (br.then_bb.index() == 0 or br.else_bb.index() == 0) continue;
         if (br.then_args.len != 0 or br.else_args.len != 0) continue;
-        if (func.blockConst(then_bb).params.items.len != 0 or func.blockConst(else_bb).params.items.len != 0) continue;
+        if (func.blockConst(br.then_bb).params.items.len != 0 or func.blockConst(br.else_bb).params.items.len != 0) continue;
+        try candidates.append(gpa, bb);
+    }
+    if (candidates.items.len == 0) return false;
 
-        var bb_pred_edges: u32 = 0;
-        var ok = true;
-        var then_only_bb = true;
-        var else_only_bb = true;
-        var then_only_bb_or_else = true;
-        var else_only_bb_or_then = true;
-        var else_jumps_to_then = false;
-        var then_jumps_to_else = false;
+    // 1. Build O(B + E) CSR predecessor table & br_table target mask.
+    const pred_counts = try gpa.alloc(u32, num_blocks);
+    defer gpa.free(pred_counts);
+    @memset(pred_counts, 0);
+    const has_br_table_pred = try gpa.alloc(bool, num_blocks);
+    defer gpa.free(has_br_table_pred);
+    @memset(has_br_table_pred, false);
 
+    var total_edges: usize = 0;
+    for (0..num_blocks) |pbi| {
+        const pblk = func.blockConst(BlockId.fromIndex(@intCast(pbi)));
+        if (pblk.insts.items.len == 0) continue;
+        const pt = func.instConst(pblk.insts.items[pblk.insts.items.len - 1]);
+        switch (pt.op) {
+            .jmp => {
+                pred_counts[pt.data.jmp.target.index()] += 1;
+                total_edges += 1;
+            },
+            .br_if => {
+                const pbr = func.getBrIf(pt.data.br_if.payload);
+                pred_counts[pbr.then_bb.index()] += 1;
+                pred_counts[pbr.else_bb.index()] += 1;
+                total_edges += 2;
+            },
+            .br_table => {
+                const view = func.getBrTable(pt.data.br_table.payload);
+                has_br_table_pred[view.default_bb.index()] = true;
+                for (0..view.case_count) |ci| {
+                    const c = view.caseAt(func, @intCast(ci));
+                    has_br_table_pred[c.target.index()] = true;
+                }
+            },
+            else => {},
+        }
+    }
+
+    const pred_starts = try gpa.alloc(u32, num_blocks + 1);
+    defer gpa.free(pred_starts);
+    {
+        var acc: u32 = 0;
+        for (0..num_blocks) |bi| {
+            pred_starts[bi] = acc;
+            acc += pred_counts[bi];
+        }
+        pred_starts[num_blocks] = acc;
+    }
+    const pred_data = try gpa.alloc(BlockId, total_edges);
+    defer gpa.free(pred_data);
+    {
+        const cursors = try gpa.dupe(u32, pred_starts[0..num_blocks]);
+        defer gpa.free(cursors);
         for (0..num_blocks) |pbi| {
             const pbb = BlockId.fromIndex(@intCast(pbi));
             const pblk = func.blockConst(pbb);
@@ -587,129 +640,171 @@ fn threadDiamondConstantParamBlocks(gpa: Allocator, func: *Func, stats: *Stats) 
             const pt = func.instConst(pblk.insts.items[pblk.insts.items.len - 1]);
             switch (pt.op) {
                 .jmp => {
-                    const t = pt.data.jmp.target;
-                    if (t == bb) {
-                        if (pbb == then_bb or pbb == else_bb) {
-                            ok = false;
-                            break;
-                        }
-                        const args = func.extraInsts(pt.data.jmp.args);
-                        if (args.len != blk.params.items.len or func.instConst(args[cond_idx]).op != .iconst) {
-                            ok = false;
-                            break;
-                        }
-                        bb_pred_edges += 1;
-                    }
-                    if (t == then_bb) {
-                        if (pbb != bb) then_only_bb = false;
-                        if (pbb != bb and pbb != else_bb) then_only_bb_or_else = false;
-                        if (pbb == else_bb) else_jumps_to_then = true;
-                    }
-                    if (t == else_bb) {
-                        if (pbb != bb) else_only_bb = false;
-                        if (pbb != bb and pbb != then_bb) else_only_bb_or_then = false;
-                        if (pbb == then_bb) then_jumps_to_else = true;
-                    }
+                    const ti = pt.data.jmp.target.index();
+                    pred_data[cursors[ti]] = pbb;
+                    cursors[ti] += 1;
                 },
                 .br_if => {
                     const pbr = func.getBrIf(pt.data.br_if.payload);
-                    const targets = [2]BlockId{ pbr.then_bb, pbr.else_bb };
-                    const arg_lists = [2]ExtraRange{ pbr.then_args, pbr.else_args };
-                    for (targets, arg_lists) |t, al| {
-                        if (t == bb) {
-                            if (pbb == then_bb or pbb == else_bb) {
-                                ok = false;
-                                break;
-                            }
-                            const args = func.extraInsts(al);
-                            if (args.len != blk.params.items.len or func.instConst(args[cond_idx]).op != .iconst) {
-                                ok = false;
-                                break;
-                            }
-                            bb_pred_edges += 1;
-                        }
-                        if (t == then_bb) {
-                            if (pbb != bb) then_only_bb = false;
-                            if (pbb != bb and pbb != else_bb) then_only_bb_or_else = false;
-                            if (pbb == else_bb) else_jumps_to_then = true;
-                        }
-                        if (t == else_bb) {
-                            if (pbb != bb) else_only_bb = false;
-                            if (pbb != bb and pbb != then_bb) else_only_bb_or_then = false;
-                            if (pbb == then_bb) then_jumps_to_else = true;
-                        }
-                    }
-                    if (!ok) break;
-                },
-                .br_table => {
-                    const view = func.getBrTable(pt.data.br_table.payload);
-                    if (view.default_bb == bb or view.default_bb == then_bb or view.default_bb == else_bb) {
-                        ok = false;
-                        break;
-                    }
-                    for (0..view.case_count) |ci| {
-                        const c = view.caseAt(func, @intCast(ci));
-                        if (c.target == bb or c.target == then_bb or c.target == else_bb) {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    if (!ok) break;
+                    const ti = pbr.then_bb.index();
+                    pred_data[cursors[ti]] = pbb;
+                    cursors[ti] += 1;
+                    const ei = pbr.else_bb.index();
+                    pred_data[cursors[ei]] = pbb;
+                    cursors[ei] += 1;
                 },
                 else => {},
             }
         }
-        if (!ok or bb_pred_edges == 0) continue;
+    }
 
+    // 2. Build O(N) per-inst use count + up to 2 distinct use blocks summary.
+    const UseSummary = struct {
+        count: u32 = 0,
+        bb1: BlockId = .none,
+        bb2: BlockId = .none,
+        too_many: bool = false,
+    };
+    const uses = try gpa.alloc(UseSummary, func.insts.items.len);
+    defer gpa.free(uses);
+    @memset(uses, .{});
+    {
+        const Rec = struct {
+            u: []UseSummary,
+            cur_bb: BlockId = .none,
+            fn visit(r: *@This(), ref: InstId) error{}!void {
+                const s = &r.u[ref.index()];
+                s.count +|= 1;
+                if (s.bb1 == .none or s.bb1 == r.cur_bb) {
+                    s.bb1 = r.cur_bb;
+                } else if (s.bb2 == .none or s.bb2 == r.cur_bb) {
+                    s.bb2 = r.cur_bb;
+                } else {
+                    s.too_many = true;
+                }
+            }
+        };
+        var rec: Rec = .{ .u = uses };
+        for (0..num_blocks) |ubi| {
+            const ubb = BlockId.fromIndex(@intCast(ubi));
+            rec.cur_bb = ubb;
+            for (func.blockConst(ubb).insts.items) |iid| {
+                func.forEachOperand(func.instConst(iid), &rec, error{}, Rec.visit) catch unreachable;
+            }
+        }
+    }
+
+    var changed = false;
+    var tmp_args: std.ArrayListUnmanaged(InstId) = .empty;
+    defer tmp_args.deinit(gpa);
+
+    for (candidates.items) |bb| {
+        const blk = func.blockConst(bb);
+        const term = func.instConst(blk.insts.items[0]);
+        const cond_inst = func.instConst(term.data.br_if.cond);
+        const cond_idx: usize = cond_inst.data.param_index;
+        if (uses[blk.params.items[cond_idx].index()].count != 1) continue;
+
+        const br = func.getBrIf(term.data.br_if.payload);
+        const then_bb = br.then_bb;
+        const else_bb = br.else_bb;
+        if (has_br_table_pred[bb.index()] or has_br_table_pred[then_bb.index()] or has_br_table_pred[else_bb.index()]) continue;
+
+        const bb_preds = pred_data[pred_starts[bb.index()]..pred_starts[bb.index() + 1]];
+        if (bb_preds.len == 0) continue;
+
+        // Check every incoming edge to `bb` passes an `.iconst` for `cond_idx` and isn't from `then_bb`/`else_bb`.
+        var ok = true;
+        for (bb_preds, 0..) |pbb, idx| {
+            if (pbb == then_bb or pbb == else_bb) {
+                ok = false;
+                break;
+            }
+            var dup = false;
+            for (bb_preds[0..idx]) |prev| {
+                if (prev == pbb) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            const pblk = func.blockConst(pbb);
+            const pt = func.instConst(pblk.insts.items[pblk.insts.items.len - 1]);
+            switch (pt.op) {
+                .jmp => {
+                    const args = func.extraInsts(pt.data.jmp.args);
+                    if (args.len != blk.params.items.len or func.instConst(args[cond_idx]).op != .iconst) {
+                        ok = false;
+                        break;
+                    }
+                },
+                .br_if => {
+                    const pbr = func.getBrIf(pt.data.br_if.payload);
+                    if (pbr.then_bb == bb) {
+                        const args = func.extraInsts(pbr.then_args);
+                        if (args.len != blk.params.items.len or func.instConst(args[cond_idx]).op != .iconst) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (pbr.else_bb == bb) {
+                        const args = func.extraInsts(pbr.else_args);
+                        if (args.len != blk.params.items.len or func.instConst(args[cond_idx]).op != .iconst) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                },
+                else => unreachable,
+            }
+        }
+        if (!ok) continue;
+
+        // Check predecessor topology of `then_bb` and `else_bb` in O(deg)!
+        var then_only_bb = true;
+        var then_only_bb_or_else = true;
+        var else_jumps_to_then = false;
+        for (pred_data[pred_starts[then_bb.index()]..pred_starts[then_bb.index() + 1]]) |pbb| {
+            if (pbb != bb) then_only_bb = false;
+            if (pbb != bb and pbb != else_bb) then_only_bb_or_else = false;
+            if (pbb == else_bb) else_jumps_to_then = true;
+        }
+        var else_only_bb = true;
+        var else_only_bb_or_then = true;
+        var then_jumps_to_else = false;
+        for (pred_data[pred_starts[else_bb.index()]..pred_starts[else_bb.index() + 1]]) |pbb| {
+            if (pbb != bb) else_only_bb = false;
+            if (pbb != bb and pbb != then_bb) else_only_bb_or_then = false;
+            if (pbb == then_bb) then_jumps_to_else = true;
+        }
+        if (else_jumps_to_then and then_jumps_to_else) continue;
+
+        // Check every non-cond param of `bb` is ONLY used in `{then_bb, else_bb}` in O(1) per param!
         const pcount = blk.params.items.len;
         var used_in_then: [16]bool = @splat(false);
         var used_in_else: [16]bool = @splat(false);
-        {
-            const UseChecker = struct {
-                params: []const InstId,
-                cond_idx: usize,
-                cur_bb: BlockId = .none,
-                then_bb: BlockId,
-                else_bb: BlockId,
-                used_then: *[16]bool,
-                used_else: *[16]bool,
-                ok: bool = true,
-                fn visit(v: *@This(), ref: InstId) error{}!void {
-                    if (!v.ok) return;
-                    for (v.params, 0..) |pid, pi| {
-                        if (pi == v.cond_idx) continue;
-                        if (ref == pid) {
-                            if (v.cur_bb == v.then_bb) {
-                                v.used_then[pi] = true;
-                            } else if (v.cur_bb == v.else_bb) {
-                                v.used_else[pi] = true;
-                            } else {
-                                v.ok = false;
-                            }
-                            return;
-                        }
-                    }
-                }
-            };
-            var uc: UseChecker = .{
-                .params = blk.params.items,
-                .cond_idx = cond_idx,
-                .then_bb = then_bb,
-                .else_bb = else_bb,
-                .used_then = &used_in_then,
-                .used_else = &used_in_else,
-            };
-            for (0..num_blocks) |ubi| {
-                const ubb = BlockId.fromIndex(@intCast(ubi));
-                uc.cur_bb = ubb;
-                for (func.blockConst(ubb).insts.items) |iid| {
-                    func.forEachOperand(func.instConst(iid), &uc, error{}, UseChecker.visit) catch unreachable;
-                    if (!uc.ok) break;
-                }
-                if (!uc.ok) break;
+        for (0..pcount) |pi| {
+            if (pi == cond_idx) continue;
+            const us = uses[blk.params.items[pi].index()];
+            if (us.too_many) {
+                ok = false;
+                break;
             }
-            if (!uc.ok) continue;
+            const ubs = [2]BlockId{ us.bb1, us.bb2 };
+            for (ubs) |ubb| {
+                if (ubb == .none) continue;
+                if (ubb == then_bb) {
+                    used_in_then[pi] = true;
+                } else if (ubb == else_bb) {
+                    used_in_else[pi] = true;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok) break;
         }
+        if (!ok) continue;
 
         const then_diamond = then_only_bb_or_else and else_only_bb;
         const else_diamond = else_only_bb_or_then and then_only_bb;
@@ -733,7 +828,6 @@ fn threadDiamondConstantParamBlocks(gpa: Allocator, func: *Func, stats: *Stats) 
             }
         }
         if (!ok) continue;
-        if (else_jumps_to_then and then_jumps_to_else) continue;
 
         var need_then: [16]bool = @splat(false);
         var need_else: [16]bool = @splat(false);
@@ -824,10 +918,17 @@ fn threadDiamondConstantParamBlocks(gpa: Allocator, func: *Func, stats: *Stats) 
             try appendBridgeArgs(gpa, func, then_bb, else_bb, &need_else, &p_then, pcount, &tmp_args);
         }
 
-        for (0..num_blocks) |pbi| {
-            const pbb = BlockId.fromIndex(@intCast(pbi));
+        // Redirect every incoming edge to `bb` directly to `then_bb` or `else_bb`.
+        for (bb_preds, 0..) |pbb, idx| {
+            var dup = false;
+            for (bb_preds[0..idx]) |prev| {
+                if (prev == pbb) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
             const pblk = func.blockConst(pbb);
-            if (pblk.insts.items.len == 0) continue;
             const tid = pblk.insts.items[pblk.insts.items.len - 1];
             const pt = func.instConst(tid);
             switch (pt.op) {
@@ -887,6 +988,13 @@ fn threadDiamondConstantParamBlocks(gpa: Allocator, func: *Func, stats: *Stats) 
                 else => {},
             }
         }
+
+        // Immediately clear now-unreachable `bb` so downstream passes (e.g. `forwardEmptyJumpBlocks`)
+        // never see `bb`'s stale 0-arg `br_if` targeting `then_bb`/`else_bb` after we added params!
+        for (func.blockConst(bb).params.items) |pid| func.instPtr(pid).block = .none;
+        for (func.blockConst(bb).insts.items) |iid| func.instPtr(iid).block = .none;
+        func.blockPtr(bb).params.clearRetainingCapacity();
+        func.blockPtr(bb).insts.clearRetainingCapacity();
         break;
     }
 

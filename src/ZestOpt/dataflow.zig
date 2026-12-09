@@ -5071,7 +5071,22 @@ fn lowerSliceLoads(opt: *DataflowCtx) Allocator.Error!void {
         if (tag != .load) continue;
         const ty_op = datas[i].ty_op;
         if (!ty_op.ty.isSlice(zcu)) continue;
-        if (!ty_op.ty.childType(zcu).hasRuntimeBits(zcu)) continue;
+        const elem_ty = ty_op.ty.childType(zcu);
+        switch (ip.indexToKey(elem_ty.toIntern())) {
+            .struct_type => {
+                const st = ip.loadStructType(elem_ty.toIntern());
+                if (st.layout != .@"packed" and !st.want_layout) continue;
+            },
+            .union_type => {
+                const un = ip.loadUnionType(elem_ty.toIntern());
+                if (un.layout != .@"packed" and !un.want_layout) continue;
+            },
+            .enum_type => {
+                if (!ip.loadEnumType(elem_ty.toIntern()).want_layout) continue;
+            },
+            else => {},
+        }
+        if (!elem_ty.hasRuntimeBits(zcu)) continue;
         const src_ptr_ty = opt.air.typeOf(ty_op.operand, ip);
         if (src_ptr_ty.zigTypeTag(zcu) != .pointer or
             src_ptr_ty.ptrSize(zcu) != .one or
