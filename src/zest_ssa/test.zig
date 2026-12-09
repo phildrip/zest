@@ -6619,3 +6619,549 @@ test "zest-2m3.7: LICM dominating-deref load hoisting & loop-carried header load
         try testing.expectEqual(bb_body, f.instConst(v).block);
     }
 }
+
+test "zest-ico: LICM fault-safe pure multi-block diamond hoisting (positives & negatives)" {
+    const gpa = testing.allocator;
+
+    // 1a. Positive (triangle): loop-header null-guarded load diamond (`if (p == null) 0 else load [p - 8]`)
+    //     in a read-only loop -> MUST hoist diamond out of loop to preheader and pass `verify`!
+    {
+        var f = Func.init("licm_diamond_triangle_pos", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_nonnull = try f.addBlock(gpa);
+        const bb_join = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const n = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        const c_null = try f.appendInst(gpa, bb0, .int_to_ptr, .ptr, .{ .un = .{ .a = c0 } });
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{ c0, c0 });
+
+        const i = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const acc = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const c0_in = try f.addIconst(gpa, bb_hdr, .i32, 0);
+        const is_null = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = p, .b = c_null } });
+        _ = try f.addBrIf(gpa, bb_hdr, is_null, bb_join, &.{c0_in}, bb_nonnull, &.{});
+
+        const c_neg8 = try f.addIconst(gpa, bb_nonnull, .i64, @bitCast(@as(i64, -8)));
+        const hdr_p = try f.appendInst(gpa, bb_nonnull, .ptr_add, .ptr, .{ .bin = .{ .a = p, .b = c_neg8 } });
+        const cap_ld = try f.appendInst(gpa, bb_nonnull, .load, .i32, .{ .load = .{ .ptr = hdr_p, .off = 0, .flags = MemFlags.fromAlign(4) } });
+        _ = try f.addJmp(gpa, bb_nonnull, bb_join, &.{cap_ld});
+
+        const cap_val = try f.addBlockParam(gpa, bb_join, .i32);
+        const cap_64 = try f.appendInst(gpa, bb_join, .zext, .i64, .{ .un = .{ .a = cap_val } });
+        const next_acc = try f.appendInst(gpa, bb_join, .add, .i64, .{ .bin = .{ .a = acc, .b = cap_64 } });
+        const next_i = try f.appendInst(gpa, bb_join, .add, .i64, .{ .bin = .{ .a = i, .b = c1 } });
+        const cont = try f.appendInst(gpa, bb_join, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = next_i, .b = n } });
+        _ = try f.addBrIf(gpa, bb_join, cont, bb_hdr, &.{ next_i, next_acc }, bb_exit, &.{next_acc});
+
+        const out = try f.addBlockParam(gpa, bb_exit, .i64);
+        _ = try f.addRet(gpa, bb_exit, &.{out});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try licm.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+
+        try testing.expect(st.diamonds_hoisted >= 1);
+        // `bb_nonnull` and `cap_val` must now be OUTSIDE the loop!
+        try testing.expect(cfg.block_loop[bb_nonnull.index()] == .none);
+        try testing.expect(cfg.block_loop[f.instConst(cap_val).block.index()] == .none);
+        // `cap_64 = zext cap_val` should also have been hoisted out of the loop!
+        try testing.expect(cfg.block_loop[f.instConst(cap_64).block.index()] == .none);
+    }
+
+    // 1b. Positive (full diamond): both `arm_a` and `arm_b` non-empty in `loop.header`.
+    {
+        var f = Func.init("licm_diamond_full_pos", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_t = try f.addBlock(gpa);
+        const bb_e = try f.addBlock(gpa);
+        const bb_join = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const flag = try f.addBlockParam(gpa, bb0, .i1);
+        const n = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{ c0, c0 });
+
+        const i = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const acc = try f.addBlockParam(gpa, bb_hdr, .i64);
+        _ = try f.addBrIf(gpa, bb_hdr, flag, bb_t, &.{}, bb_e, &.{});
+
+        const v_t = try f.appendInst(gpa, bb_t, .load, .i64, .{ .load = .{ .ptr = p, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        _ = try f.addJmp(gpa, bb_t, bb_join, &.{v_t});
+
+        const c42 = try f.addIconst(gpa, bb_e, .i64, 42);
+        const v_e = try f.appendInst(gpa, bb_e, .add, .i64, .{ .bin = .{ .a = n, .b = c42 } });
+        _ = try f.addJmp(gpa, bb_e, bb_join, &.{v_e});
+
+        const dval = try f.addBlockParam(gpa, bb_join, .i64);
+        const next_acc = try f.appendInst(gpa, bb_join, .add, .i64, .{ .bin = .{ .a = acc, .b = dval } });
+        const next_i = try f.appendInst(gpa, bb_join, .add, .i64, .{ .bin = .{ .a = i, .b = c1 } });
+        const cont = try f.appendInst(gpa, bb_join, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = next_i, .b = n } });
+        _ = try f.addBrIf(gpa, bb_join, cont, bb_hdr, &.{ next_i, next_acc }, bb_exit, &.{next_acc});
+
+        const out = try f.addBlockParam(gpa, bb_exit, .i64);
+        _ = try f.addRet(gpa, bb_exit, &.{out});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try licm.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+
+        try testing.expect(st.diamonds_hoisted >= 1);
+        try testing.expect(cfg.block_loop[bb_t.index()] == .none);
+        try testing.expect(cfg.block_loop[bb_e.index()] == .none);
+        try testing.expect(cfg.block_loop[f.instConst(dval).block.index()] == .none);
+    }
+
+    // 2. Negative (aliasing): same null-guarded load diamond when loop body stores to aliasing pointer -> MUST NOT hoist!
+    {
+        var f = Func.init("licm_diamond_neg_alias", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_nonnull = try f.addBlock(gpa);
+        const bb_join = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const q = try f.addBlockParam(gpa, bb0, .ptr);
+        const n = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        const c0_32 = try f.addIconst(gpa, bb0, .i32, 0);
+        const c_null = try f.appendInst(gpa, bb0, .int_to_ptr, .ptr, .{ .un = .{ .a = c0 } });
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{ c0, c0 });
+
+        const i = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const acc = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const is_null = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = p, .b = c_null } });
+        _ = try f.addBrIf(gpa, bb_hdr, is_null, bb_join, &.{c0_32}, bb_nonnull, &.{});
+
+        const cap_ld = try f.appendInst(gpa, bb_nonnull, .load, .i32, .{ .load = .{ .ptr = p, .off = 0, .flags = MemFlags.fromAlign(4) } });
+        _ = try f.addJmp(gpa, bb_nonnull, bb_join, &.{cap_ld});
+
+        const cap_val = try f.addBlockParam(gpa, bb_join, .i32);
+        // Aliasing store to `q` inside loop!
+        const next_cap = try f.appendInst(gpa, bb_join, .trunc, .i32, .{ .un = .{ .a = i } });
+        _ = try f.appendInst(gpa, bb_join, .store, .void, .{ .store = .{ .ptr = q, .off = 0, .val = next_cap, .flags = MemFlags.fromAlign(4) } });
+        const cap_64 = try f.appendInst(gpa, bb_join, .zext, .i64, .{ .un = .{ .a = cap_val } });
+        const next_acc = try f.appendInst(gpa, bb_join, .add, .i64, .{ .bin = .{ .a = acc, .b = cap_64 } });
+        const next_i = try f.appendInst(gpa, bb_join, .add, .i64, .{ .bin = .{ .a = i, .b = c1 } });
+        const cont = try f.appendInst(gpa, bb_join, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = next_i, .b = n } });
+        _ = try f.addBrIf(gpa, bb_join, cont, bb_hdr, &.{ next_i, next_acc }, bb_exit, &.{next_acc});
+
+        const out = try f.addBlockParam(gpa, bb_exit, .i64);
+        _ = try f.addRet(gpa, bb_exit, &.{out});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try licm.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+
+        try testing.expectEqual(@as(u32, 0), st.diamonds_hoisted);
+        try testing.expect(cfg.block_loop[bb_nonnull.index()] != .none);
+    }
+
+    // 3. Negative (0-trip fault safety): null-guarded load diamond AFTER a conditional loop exit
+    //    (`i < n`) when `p` is NOT proven dereferenceable before preheader -> MUST NOT hoist!
+    //    (On `n == 0` with an unmapped non-null `p`, hoisting would segfault!)
+    {
+        var f = Func.init("licm_diamond_neg_zero_trip_fault", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_body = try f.addBlock(gpa);
+        const bb_nonnull = try f.addBlock(gpa);
+        const bb_join = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const n = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        const c0_32 = try f.addIconst(gpa, bb0, .i32, 0);
+        const c_null = try f.appendInst(gpa, bb0, .int_to_ptr, .ptr, .{ .un = .{ .a = c0 } });
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{ c0, c0 });
+
+        const i = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const acc = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const cond_i = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = i, .b = n } });
+        _ = try f.addBrIf(gpa, bb_hdr, cond_i, bb_body, &.{}, bb_exit, &.{acc});
+
+        const is_null = try f.appendInst(gpa, bb_body, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = p, .b = c_null } });
+        _ = try f.addBrIf(gpa, bb_body, is_null, bb_join, &.{c0_32}, bb_nonnull, &.{});
+
+        const cap_ld = try f.appendInst(gpa, bb_nonnull, .load, .i32, .{ .load = .{ .ptr = p, .off = 0, .flags = MemFlags.fromAlign(4) } });
+        _ = try f.addJmp(gpa, bb_nonnull, bb_join, &.{cap_ld});
+
+        const cap_val = try f.addBlockParam(gpa, bb_join, .i32);
+        const cap_64 = try f.appendInst(gpa, bb_join, .zext, .i64, .{ .un = .{ .a = cap_val } });
+        const next_acc = try f.appendInst(gpa, bb_join, .add, .i64, .{ .bin = .{ .a = acc, .b = cap_64 } });
+        const next_i = try f.appendInst(gpa, bb_join, .add, .i64, .{ .bin = .{ .a = i, .b = c1 } });
+        _ = try f.addJmp(gpa, bb_join, bb_hdr, &.{ next_i, next_acc });
+
+        const out = try f.addBlockParam(gpa, bb_exit, .i64);
+        _ = try f.addRet(gpa, bb_exit, &.{out});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try licm.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+
+        try testing.expectEqual(@as(u32, 0), st.diamonds_hoisted);
+        // `cap_ld` must stay inside a loop block (not hoisted to preheader!).
+        try testing.expect(cfg.block_loop[f.instConst(cap_ld).block.index()] != .none);
+    }
+
+    // 4a. Negative (volatile load): diamond with volatile load in loop header -> MUST NOT hoist!
+    {
+        var f = Func.init("licm_diamond_neg_volatile", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_nonnull = try f.addBlock(gpa);
+        const bb_join = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const n = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        const c0_32 = try f.addIconst(gpa, bb0, .i32, 0);
+        const c_null = try f.appendInst(gpa, bb0, .int_to_ptr, .ptr, .{ .un = .{ .a = c0 } });
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{ c0, c0 });
+
+        const i = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const acc = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const is_null = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = p, .b = c_null } });
+        _ = try f.addBrIf(gpa, bb_hdr, is_null, bb_join, &.{c0_32}, bb_nonnull, &.{});
+
+        var vflags = MemFlags.fromAlign(4);
+        vflags.is_volatile = true;
+        const cap_ld = try f.appendInst(gpa, bb_nonnull, .load, .i32, .{ .load = .{ .ptr = p, .off = 0, .flags = vflags } });
+        _ = try f.addJmp(gpa, bb_nonnull, bb_join, &.{cap_ld});
+
+        const cap_val = try f.addBlockParam(gpa, bb_join, .i32);
+        const cap_64 = try f.appendInst(gpa, bb_join, .zext, .i64, .{ .un = .{ .a = cap_val } });
+        const next_acc = try f.appendInst(gpa, bb_join, .add, .i64, .{ .bin = .{ .a = acc, .b = cap_64 } });
+        const next_i = try f.appendInst(gpa, bb_join, .add, .i64, .{ .bin = .{ .a = i, .b = c1 } });
+        const cont = try f.appendInst(gpa, bb_join, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = next_i, .b = n } });
+        _ = try f.addBrIf(gpa, bb_join, cont, bb_hdr, &.{ next_i, next_acc }, bb_exit, &.{next_acc});
+
+        const out = try f.addBlockParam(gpa, bb_exit, .i64);
+        _ = try f.addRet(gpa, bb_exit, &.{out});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try licm.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+
+        try testing.expectEqual(@as(u32, 0), st.diamonds_hoisted);
+        try testing.expect(cfg.block_loop[bb_nonnull.index()] != .none);
+    }
+
+    // 4b. Negative (atomic load): diamond with atomic load in loop header -> MUST NOT hoist!
+    {
+        var f = Func.init("licm_diamond_neg_atomic", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_nonnull = try f.addBlock(gpa);
+        const bb_join = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const n = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        const c0_32 = try f.addIconst(gpa, bb0, .i32, 0);
+        const c_null = try f.appendInst(gpa, bb0, .int_to_ptr, .ptr, .{ .un = .{ .a = c0 } });
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{ c0, c0 });
+
+        const i = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const acc = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const is_null = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = p, .b = c_null } });
+        _ = try f.addBrIf(gpa, bb_hdr, is_null, bb_join, &.{c0_32}, bb_nonnull, &.{});
+
+        var aflags = MemFlags.fromAlign(4);
+        aflags.is_atomic = true;
+        const cap_ld = try f.appendInst(gpa, bb_nonnull, .load, .i32, .{ .load = .{ .ptr = p, .off = 0, .flags = aflags } });
+        _ = try f.addJmp(gpa, bb_nonnull, bb_join, &.{cap_ld});
+
+        const cap_val = try f.addBlockParam(gpa, bb_join, .i32);
+        const cap_64 = try f.appendInst(gpa, bb_join, .zext, .i64, .{ .un = .{ .a = cap_val } });
+        const next_acc = try f.appendInst(gpa, bb_join, .add, .i64, .{ .bin = .{ .a = acc, .b = cap_64 } });
+        const next_i = try f.appendInst(gpa, bb_join, .add, .i64, .{ .bin = .{ .a = i, .b = c1 } });
+        const cont = try f.appendInst(gpa, bb_join, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = next_i, .b = n } });
+        _ = try f.addBrIf(gpa, bb_join, cont, bb_hdr, &.{ next_i, next_acc }, bb_exit, &.{next_acc});
+
+        const out = try f.addBlockParam(gpa, bb_exit, .i64);
+        _ = try f.addRet(gpa, bb_exit, &.{out});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try licm.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+
+        try testing.expectEqual(@as(u32, 0), st.diamonds_hoisted);
+        try testing.expect(cfg.block_loop[bb_nonnull.index()] != .none);
+    }
+
+    // 4c. Negative (trapping division): diamond with `div_u` -> MUST NOT hoist!
+    {
+        var f = Func.init("licm_diamond_neg_div", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_nz = try f.addBlock(gpa);
+        const bb_join = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const num = try f.addBlockParam(gpa, bb0, .i64);
+        const den = try f.addBlockParam(gpa, bb0, .i64);
+        const n = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{ c0, c0 });
+
+        const i = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const acc = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const is_zero = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = den, .b = c0 } });
+        _ = try f.addBrIf(gpa, bb_hdr, is_zero, bb_join, &.{c0}, bb_nz, &.{});
+
+        const qv = try f.appendInst(gpa, bb_nz, .div_u, .i64, .{ .bin = .{ .a = num, .b = den } });
+        _ = try f.addJmp(gpa, bb_nz, bb_join, &.{qv});
+
+        const dval = try f.addBlockParam(gpa, bb_join, .i64);
+        const next_acc = try f.appendInst(gpa, bb_join, .add, .i64, .{ .bin = .{ .a = acc, .b = dval } });
+        const next_i = try f.appendInst(gpa, bb_join, .add, .i64, .{ .bin = .{ .a = i, .b = c1 } });
+        const cont = try f.appendInst(gpa, bb_join, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = next_i, .b = n } });
+        _ = try f.addBrIf(gpa, bb_join, cont, bb_hdr, &.{ next_i, next_acc }, bb_exit, &.{next_acc});
+
+        const out = try f.addBlockParam(gpa, bb_exit, .i64);
+        _ = try f.addRet(gpa, bb_exit, &.{out});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try licm.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+
+        try testing.expectEqual(@as(u32, 0), st.diamonds_hoisted);
+        try testing.expect(cfg.block_loop[bb_nz.index()] != .none);
+    }
+
+    // 5. Neon Round 1 Finding 1 regression: unreachable block jumping to `join_bb(arg)` MUST
+    //    prevent `hoistPureDiamonds` from clearing `join_bb.params` and breaking `verify.verify`!
+    {
+        var f = Func.init("neon_diamond_unreachable_pred", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_nonnull = try f.addBlock(gpa);
+        const bb_join = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+        const bb_dead = try f.addBlock(gpa);
+
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const n = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        const c0_32 = try f.addIconst(gpa, bb0, .i32, 0);
+        const c_null = try f.appendInst(gpa, bb0, .int_to_ptr, .ptr, .{ .un = .{ .a = c0 } });
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{ c0, c0 });
+
+        const i = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const acc = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const is_null = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = p, .b = c_null } });
+        _ = try f.addBrIf(gpa, bb_hdr, is_null, bb_join, &.{c0_32}, bb_nonnull, &.{});
+
+        const cap_ld = try f.appendInst(gpa, bb_nonnull, .load, .i32, .{ .load = .{ .ptr = p, .off = 0, .flags = MemFlags.fromAlign(4) } });
+        _ = try f.addJmp(gpa, bb_nonnull, bb_join, &.{cap_ld});
+
+        const cap_val = try f.addBlockParam(gpa, bb_join, .i32);
+        const cap_64 = try f.appendInst(gpa, bb_join, .zext, .i64, .{ .un = .{ .a = cap_val } });
+        const next_acc = try f.appendInst(gpa, bb_join, .add, .i64, .{ .bin = .{ .a = acc, .b = cap_64 } });
+        const next_i = try f.appendInst(gpa, bb_join, .add, .i64, .{ .bin = .{ .a = i, .b = c1 } });
+        const cont = try f.appendInst(gpa, bb_join, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = next_i, .b = n } });
+        _ = try f.addBrIf(gpa, bb_join, cont, bb_hdr, &.{ next_i, next_acc }, bb_exit, &.{next_acc});
+
+        const out = try f.addBlockParam(gpa, bb_exit, .i64);
+        _ = try f.addRet(gpa, bb_exit, &.{out});
+
+        // Unreachable block targeting `bb_join` with 1 arg: `verify.verify` validates all blocks!
+        _ = try f.addJmp(gpa, bb_dead, bb_join, &.{c0_32});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try licm.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(u32, 0), st.diamonds_hoisted);
+    }
+
+    // 6. Neon Round 1 Finding 2 regression: `float_to_int_s` (and non-slot `.load`) in `loop_hdr`
+    //    MUST stop `isLocationDereferencedBeforePreheader` (and `runLicm`) from treating a later
+    //    `load [p]` in `loop_hdr` as a safe dominating dereference!
+    {
+        var f = Func.init("neon_diamond_hdr_f2i_barrier", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_body = try f.addBlock(gpa);
+        const bb_nonnull = try f.addBlock(gpa);
+        const bb_join = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const fv = try f.addBlockParam(gpa, bb0, .f64);
+        const n = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        const c0_32 = try f.addIconst(gpa, bb0, .i32, 0);
+        const c_null = try f.appendInst(gpa, bb0, .int_to_ptr, .ptr, .{ .un = .{ .a = c0 } });
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{ c0, c0 });
+
+        const i = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const acc = try f.addBlockParam(gpa, bb_hdr, .i64);
+        // Potentially-trapping `float_to_int_s` before `load [p]` in `bb_hdr`:
+        const fi = try f.appendInst(gpa, bb_hdr, .float_to_int_s, .i64, .{ .un = .{ .a = fv } });
+        const hdr_ld = try f.appendInst(gpa, bb_hdr, .load, .i32, .{ .load = .{ .ptr = p, .off = 0, .flags = MemFlags.fromAlign(4) } });
+        const hdr_sum = try f.appendInst(gpa, bb_hdr, .zext, .i64, .{ .un = .{ .a = hdr_ld } });
+        const acc_hdr = try f.appendInst(gpa, bb_hdr, .add, .i64, .{ .bin = .{ .a = acc, .b = fi } });
+        const acc_hdr2 = try f.appendInst(gpa, bb_hdr, .add, .i64, .{ .bin = .{ .a = acc_hdr, .b = hdr_sum } });
+        const cond_i = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = i, .b = n } });
+        _ = try f.addBrIf(gpa, bb_hdr, cond_i, bb_body, &.{}, bb_exit, &.{acc_hdr2});
+
+        const is_null = try f.appendInst(gpa, bb_body, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = p, .b = c_null } });
+        _ = try f.addBrIf(gpa, bb_body, is_null, bb_join, &.{c0_32}, bb_nonnull, &.{});
+
+        const cap_ld = try f.appendInst(gpa, bb_nonnull, .load, .i32, .{ .load = .{ .ptr = p, .off = 0, .flags = MemFlags.fromAlign(4) } });
+        _ = try f.addJmp(gpa, bb_nonnull, bb_join, &.{cap_ld});
+
+        const cap_val = try f.addBlockParam(gpa, bb_join, .i32);
+        const cap_64 = try f.appendInst(gpa, bb_join, .zext, .i64, .{ .un = .{ .a = cap_val } });
+        const next_acc = try f.appendInst(gpa, bb_join, .add, .i64, .{ .bin = .{ .a = acc_hdr2, .b = cap_64 } });
+        const next_i = try f.appendInst(gpa, bb_join, .add, .i64, .{ .bin = .{ .a = i, .b = c1 } });
+        _ = try f.addJmp(gpa, bb_join, bb_hdr, &.{ next_i, next_acc });
+
+        const out = try f.addBlockParam(gpa, bb_exit, .i64);
+        _ = try f.addRet(gpa, bb_exit, &.{out});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try licm.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+
+        try testing.expectEqual(@as(u32, 0), st.diamonds_hoisted);
+        // `hdr_ld` must also NOT be hoisted ahead of `float_to_int_s`!
+        try testing.expectEqual(bb_hdr, f.instConst(hdr_ld).block);
+    }
+
+    // 6b. Neon Round 1 Finding 2 regression: non-slot `load [q]` in `loop_hdr` MUST also stop
+    //     `isLocationDereferencedBeforePreheader` from trusting a later `load [p]` in `loop_hdr`!
+    {
+        var f = Func.init("neon_diamond_hdr_load_barrier", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_body = try f.addBlock(gpa);
+        const bb_nonnull = try f.addBlock(gpa);
+        const bb_join = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const q = try f.addBlockParam(gpa, bb0, .ptr);
+        const n = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        const c0_32 = try f.addIconst(gpa, bb0, .i32, 0);
+        const c_null = try f.appendInst(gpa, bb0, .int_to_ptr, .ptr, .{ .un = .{ .a = c0 } });
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{ c0, c0 });
+
+        const i = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const acc = try f.addBlockParam(gpa, bb_hdr, .i64);
+        // Loop-variant pointer `q + i`: non-slot load that may fault before `load [p]`!
+        const qi = try f.appendInst(gpa, bb_hdr, .ptr_add, .ptr, .{ .bin = .{ .a = q, .b = i } });
+        const q_ld = try f.appendInst(gpa, bb_hdr, .load, .i8, .{ .load = .{ .ptr = qi, .off = 0, .flags = MemFlags.fromAlign(1) } });
+        const q_64 = try f.appendInst(gpa, bb_hdr, .zext, .i64, .{ .un = .{ .a = q_ld } });
+        // Saturate `runLicm`'s 12-inst budget so `p_ld` remains in `bb_hdr` after `q_ld`
+        // when `hoistPureDiamonds` inspects `isLocationDereferencedBeforePreheader` step 1!
+        var mix = q_64;
+        for (0..12) |k| {
+            const ck = try f.addIconst(gpa, bb_hdr, .i64, @intCast(k + 3));
+            const inv_op = try f.appendInst(gpa, bb_hdr, .mul, .i64, .{ .bin = .{ .a = n, .b = ck } });
+            mix = try f.appendInst(gpa, bb_hdr, .add, .i64, .{ .bin = .{ .a = mix, .b = inv_op } });
+        }
+        const p_ld = try f.appendInst(gpa, bb_hdr, .load, .i32, .{ .load = .{ .ptr = p, .off = 0, .flags = MemFlags.fromAlign(4) } });
+        const p_64 = try f.appendInst(gpa, bb_hdr, .zext, .i64, .{ .un = .{ .a = p_ld } });
+        const acc_hdr = try f.appendInst(gpa, bb_hdr, .add, .i64, .{ .bin = .{ .a = acc, .b = mix } });
+        const acc_hdr2 = try f.appendInst(gpa, bb_hdr, .add, .i64, .{ .bin = .{ .a = acc_hdr, .b = p_64 } });
+        const cond_i = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = i, .b = n } });
+        _ = try f.addBrIf(gpa, bb_hdr, cond_i, bb_body, &.{}, bb_exit, &.{acc_hdr2});
+
+        const is_null = try f.appendInst(gpa, bb_body, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = p, .b = c_null } });
+        _ = try f.addBrIf(gpa, bb_body, is_null, bb_join, &.{c0_32}, bb_nonnull, &.{});
+
+        const cap_ld = try f.appendInst(gpa, bb_nonnull, .load, .i32, .{ .load = .{ .ptr = p, .off = 0, .flags = MemFlags.fromAlign(4) } });
+        _ = try f.addJmp(gpa, bb_nonnull, bb_join, &.{cap_ld});
+
+        const cap_val = try f.addBlockParam(gpa, bb_join, .i32);
+        const cap_64 = try f.appendInst(gpa, bb_join, .zext, .i64, .{ .un = .{ .a = cap_val } });
+        const next_acc = try f.appendInst(gpa, bb_join, .add, .i64, .{ .bin = .{ .a = acc_hdr2, .b = cap_64 } });
+        const next_i = try f.appendInst(gpa, bb_join, .add, .i64, .{ .bin = .{ .a = i, .b = c1 } });
+        _ = try f.addJmp(gpa, bb_join, bb_hdr, &.{ next_i, next_acc });
+
+        const out = try f.addBlockParam(gpa, bb_exit, .i64);
+        _ = try f.addRet(gpa, bb_exit, &.{out});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try licm.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+
+        // `p_ld` remained in `bb_hdr` after non-slot `q_ld`, so `isLocationDereferencedBeforePreheader`
+        // MUST break at `q_ld` and refuse to hoist `bb_body`'s diamond!
+        try testing.expectEqual(bb_hdr, f.instConst(p_ld).block);
+        try testing.expectEqual(@as(u32, 0), st.diamonds_hoisted);
+    }
+}

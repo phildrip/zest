@@ -248,8 +248,49 @@ fn isBytePtr(zcu: *const Zcu, ty: Type) bool {
     if (ty.ptrAddressSpace(zcu) != .generic) return false;
     const size = ty.ptrSize(zcu);
     if (size != .many and size != .c) return false;
+    if (size != .c and ty.isAllowzeroPtr(zcu)) return false;
     const child = ty.childType(zcu);
     return child.toIntern() == .u8_type;
+}
+
+/// Returns true iff `ty` is a plain, non-volatile, non-allowzero generic-address-space
+/// byte slice (`[]align(A) u8` / `[:s]align(A) u8`), as produced by `std.mem.swap`.
+fn isByteSlice(zcu: *const Zcu, ty: Type) bool {
+    if (!fold.isPlainPtr(zcu, ty)) return false;
+    if (ty.isVolatilePtr(zcu)) return false;
+    if (ty.isAllowzeroPtr(zcu)) return false;
+    if (ty.ptrAddressSpace(zcu) != .generic) return false;
+    if (ty.ptrSize(zcu) != .slice) return false;
+    const child = ty.childType(zcu);
+    return child.toIntern() == .u8_type;
+}
+
+/// Extracts a single-word byte pointer (`[*]align(A) u8` or `[*c]u8`) from `base_ref`.
+/// For `.slice` bases (from `.slice_elem_ptr`), unwraps `.slice(ptr, len)` directly when
+/// the underlying pointer already has the exact slice pointer type, or emits a single
+/// `.slice_ptr` instruction into `new_body` once before the widened word-swap chunks.
+fn extractByteBasePtr(
+    ctx: *SwapCtx,
+    base_ref: Air.Inst.Ref,
+    base_ty: Type,
+    new_body: *std.ArrayListUnmanaged(Air.Inst.Index),
+) Allocator.Error!Air.Inst.Ref {
+    const zcu = ctx.pt.zcu;
+    if (base_ty.ptrSize(zcu) != .slice) return base_ref;
+    const ip = &zcu.intern_pool;
+    const ptr_ty = base_ty.slicePtrFieldType(zcu);
+    if (base_ref.toIndexAllowNone()) |slice_idx| {
+        const raw = @backingInt(slice_idx);
+        if (ctx.air.instructions.items(.tag)[raw] == .slice) {
+            const extra = ctx.air.extraData(Air.Bin, ctx.air.instructions.items(.data)[raw].ty_pl.payload).data;
+            if (ctx.air.typeOf(extra.lhs, ip).toIntern() == ptr_ty.toIntern()) {
+                return extra.lhs;
+            }
+        }
+    }
+    const sp = try appendInst(ctx, .slice_ptr, .{ .ty_op = .{ .ty = ptr_ty, .operand = base_ref } });
+    try new_body.append(ctx.gpa, sp);
+    return sp.toRef();
 }
 
 fn countAllocUsesInBody(air: *const Air, body: []const Air.Inst.Index, target: Air.Inst.Index, zcu: *const Zcu) u32 {
@@ -481,13 +522,16 @@ fn tryWidenSwapBlock(
     }
 
     // Match the exact byte-swap body in `swap_insts`:
-    //   pa = ptr_elem_ptr(base_a, i_val)
-    //   pb = ptr_elem_ptr(base_b, i_val)
+    //   pa = ptr_elem_ptr(base_a, i_val)   or   slice_elem_ptr(base_a, i_val)
+    //   pb = ptr_elem_ptr(base_b, i_val)   or   slice_elem_ptr(base_b, i_val)
     //   va = load(u8, pa)
     //   vb = load(u8, pb)
     //   store(pa, vb)
     //   store(pb, va)
-    // (Allowing optional `ptr_cast`/`bit_cast` on `i_val` or pointers, and either order of loads/stores.)
+    // (Allowing optional `ptr_cast`/`bit_cast` on `i_val` or pointers, and either order of loads/stores,
+    // while strictly requiring both loads to execute before both stores.)
+    var elem_ptrs: [4]Air.Inst.Index = undefined;
+    var elem_ptr_count: usize = 0;
     var loads: [2]struct { inst: Air.Inst.Index, ptr: Air.Inst.Index } = undefined;
     var load_count: usize = 0;
     var stores: [2]struct { ptr: Air.Inst.Index, val: Air.Inst.Index } = undefined;
@@ -496,13 +540,15 @@ fn tryWidenSwapBlock(
     for (swap_insts.items) |inst| {
         const t = tags[@backingInt(inst)];
         switch (t) {
-            .ptr_elem_ptr => {
+            .ptr_elem_ptr, .slice_elem_ptr => {
+                if (elem_ptr_count >= elem_ptrs.len) return false;
                 const pep = ctx.air.extraData(Air.Bin, datas[@backingInt(inst)].ty_pl.payload).data;
                 const idx_ref = unwrapPtrCastAndBitCast(ctx.air, pep.rhs);
                 if (idx_ref != i_val_ref) return false;
                 const base_ty = ctx.air.typeOf(pep.lhs, ip);
-                if (!isBytePtr(zcu, base_ty)) return false;
-                // Base pointer must be defined outside `swap_insts`, `header_buf`, and `inc_insts`
+                const valid_base = if (t == .ptr_elem_ptr) isBytePtr(zcu, base_ty) else isByteSlice(zcu, base_ty);
+                if (!valid_base) return false;
+                // Base pointer/slice must be defined outside `swap_insts`, `header_buf`, and `inc_insts`
                 // (all of which are dropped when `outer_blk` is replaced with `new_body`).
                 if (pep.lhs.toIndexAllowNone()) |b_idx| {
                     for (swap_insts.items) |si| {
@@ -515,19 +561,37 @@ fn tryWidenSwapBlock(
                         if (ii == b_idx) return false;
                     }
                 }
+                elem_ptrs[elem_ptr_count] = inst;
+                elem_ptr_count += 1;
             },
             .load => {
-                if (load_count >= 2) return false;
+                // Both loads must happen before any store so aliasing/interleaved overwrite cannot occur.
+                if (load_count >= 2 or store_count != 0) return false;
                 const ty_op = datas[@backingInt(inst)].ty_op;
                 if (ty_op.ty.toIntern() != .u8_type) return false;
+                // Check the actual load pointer operand BEFORE unwrapping `ptr_cast`/`bit_cast`
+                // so `@volatileCast(&a[i]).*` or non-plain/non-generic pointers are never silently widened.
+                const op_ptr_ty = ctx.air.typeOf(ty_op.operand, ip);
+                if (!fold.isPlainPtr(zcu, op_ptr_ty) or op_ptr_ty.isVolatilePtr(zcu) or op_ptr_ty.ptrAddressSpace(zcu) != .generic) return false;
                 const ptr_idx = unwrapPtrCastAndBitCast(ctx.air, ty_op.operand).toIndexAllowNone() orelse return false;
-                if (tags[@backingInt(ptr_idx)] != .ptr_elem_ptr) return false;
+                var in_validated = false;
+                for (elem_ptrs[0..elem_ptr_count]) |ep| {
+                    if (ep == ptr_idx) {
+                        in_validated = true;
+                        break;
+                    }
+                }
+                if (!in_validated) return false;
                 loads[load_count] = .{ .inst = inst, .ptr = ptr_idx };
                 load_count += 1;
             },
             .store, .store_safe => {
                 if (store_count >= 2) return false;
                 const bin = datas[@backingInt(inst)].bin_op;
+                // Check the actual store pointer operand BEFORE unwrapping `ptr_cast`/`bit_cast`
+                // so `@volatileCast(&a[i]).* = ...` is never silently converted to non-volatile writes.
+                const op_ptr_ty = ctx.air.typeOf(bin.lhs, ip);
+                if (!fold.isPlainPtr(zcu, op_ptr_ty) or op_ptr_ty.isVolatilePtr(zcu) or op_ptr_ty.ptrAddressSpace(zcu) != .generic) return false;
                 const ptr_idx = unwrapPtrCastAndBitCast(ctx.air, bin.lhs).toIndexAllowNone() orelse return false;
                 const val_idx = bin.rhs.toIndexAllowNone() orelse return false;
                 stores[store_count] = .{ .ptr = ptr_idx, .val = val_idx };
@@ -581,6 +645,9 @@ fn tryWidenSwapBlock(
     var new_body: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
     defer new_body.deinit(ctx.gpa);
 
+    const ptr_a = try extractByteBasePtr(ctx, base_a, ty_a, &new_body);
+    const ptr_b = try extractByteBasePtr(ctx, base_b, ty_b, &new_body);
+
     for (chunks[0..chunk_count]) |ch| {
         const word_ty: Type = switch (ch.width) {
             8 => Type.u64,
@@ -601,13 +668,13 @@ fn tryWidenSwapBlock(
 
         const elem_idx_ref = try ctx.pt.intRef(Type.usize, ch.offset / ch.width);
 
-        const wa_ref: Air.Inst.Ref = if (ch.width == 1) base_a else blk: {
-            const c = try appendInst(ctx, .ptr_cast, .{ .ty_op = .{ .ty = many_word_ptr_ty, .operand = base_a } });
+        const wa_ref: Air.Inst.Ref = if (ch.width == 1) ptr_a else blk: {
+            const c = try appendInst(ctx, .ptr_cast, .{ .ty_op = .{ .ty = many_word_ptr_ty, .operand = ptr_a } });
             try new_body.append(ctx.gpa, c);
             break :blk c.toRef();
         };
-        const wb_ref: Air.Inst.Ref = if (ch.width == 1) base_b else blk: {
-            const c = try appendInst(ctx, .ptr_cast, .{ .ty_op = .{ .ty = many_word_ptr_ty, .operand = base_b } });
+        const wb_ref: Air.Inst.Ref = if (ch.width == 1) ptr_b else blk: {
+            const c = try appendInst(ctx, .ptr_cast, .{ .ty_op = .{ .ty = many_word_ptr_ty, .operand = ptr_b } });
             try new_body.append(ctx.gpa, c);
             break :blk c.toRef();
         };

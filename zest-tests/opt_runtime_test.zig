@@ -8634,3 +8634,119 @@ test "zest-f35.4 adversarial: dbg_var_val and dbg_arg_inline preserve Pass-0 pro
     try testing.expectEqual(@as(u64, 59), cdDbgArgInlineLocalPtr(10));
     try testing.expectEqual(@as(u64, (10 + 11 + 12 + 13 + 14) * 2), cdDbgReadOnlyArrayCopy(10));
 }
+
+const IcoRecord = struct {
+    key: u64,
+    val: u64,
+    tag: u32,
+    flags: u32,
+};
+
+noinline fn icoSwapRecords(a: *IcoRecord, b: *IcoRecord) void {
+    std.mem.swap(IcoRecord, a, b);
+}
+
+noinline fn icoManualSliceByteSwap(a: []align(8) u8, b: []align(8) u8) void {
+    // 24-byte aligned slice swap loop (exercises `.slice_elem_ptr` matching in `swap_widen`).
+    var i: usize = 0;
+    while (i < 24) : (i += 1) {
+        const tmp = a[i];
+        a[i] = b[i];
+        b[i] = tmp;
+    }
+}
+
+noinline fn icoVolatileCastSliceByteSwap(a: *[16]u8, b: *[16]u8) void {
+    // Neon Round 1 Finding 3 regression: `@volatileCast(ab)` inside a canonical `std.mem.swap`-shaped
+    // `for (a_bytes, b_bytes)` loop emits `ptr_cast(*volatile u8, slice_elem_ptr)`.
+    // `swap_widen` MUST NOT strip the volatile `ptr_cast` and widen this into non-volatile `u64` accesses!
+    const a_bytes: []align(8) u8 = @alignCast(a);
+    const b_bytes: []align(8) u8 = @alignCast(b);
+    for (a_bytes, b_bytes) |*ab, *bb| {
+        const pa: *volatile u8 = @volatileCast(ab);
+        const pb: *volatile u8 = @volatileCast(bb);
+        const tmp = pa.*;
+        pa.* = pb.*;
+        pb.* = tmp;
+    }
+}
+
+noinline fn icoZeroTripGuardedBadPtr(n: usize, bad_ptr: ?*const u32) u64 {
+    // When `n == 0`, `bad_ptr` is non-null AND unmapped (`0x1000`): diamond LICM MUST NOT
+    // hoist `if (bad_ptr) |p| p.* else 0` above the `i < n` exit check!
+    var acc: u64 = 0;
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        const cap: u32 = if (bad_ptr) |p| p.* else 0;
+        acc +%= @as(u64, cap) +% @as(u64, i);
+    }
+    return acc;
+}
+
+const IcoHeader = struct {
+    magic: u32,
+    capacity: u32,
+};
+
+noinline fn icoNullGuardedCapacityLoop(hdr_opt: ?*const IcoHeader, count: usize) u64 {
+    // Null-guarded capacity diamond in a do-while-style header (unconditionally executed on
+    // entry when `count > 0` via entry guard, or at loop header directly).
+    if (count == 0) return 0;
+    var i: usize = 0;
+    var acc: u64 = 0;
+    while (true) {
+        const cap: u32 = if (hdr_opt) |h| h.capacity else 0;
+        acc +%= @as(u64, cap) +% @as(u64, i);
+        i += 1;
+        if (i >= count) break;
+    }
+    return acc;
+}
+
+test "zest-ico: swap_widen slice_elem_ptr, 0-trip diamond fault safety, and null-guarded capacity diamond" {
+    var r1: IcoRecord = .{ .key = 0x1122334455667788, .val = 0x99aabbccddeeff00, .tag = 123, .flags = 456 };
+    var r2: IcoRecord = .{ .key = 0xdeadbeefcafebabe, .val = 0x0123456789abcdef, .tag = 789, .flags = 1011 };
+    icoSwapRecords(&r1, &r2);
+    try testing.expectEqual(@as(u64, 0xdeadbeefcafebabe), r1.key);
+    try testing.expectEqual(@as(u64, 0x0123456789abcdef), r1.val);
+    try testing.expectEqual(@as(u32, 789), r1.tag);
+    try testing.expectEqual(@as(u32, 1011), r1.flags);
+    try testing.expectEqual(@as(u64, 0x1122334455667788), r2.key);
+    try testing.expectEqual(@as(u64, 0x99aabbccddeeff00), r2.val);
+    try testing.expectEqual(@as(u32, 123), r2.tag);
+    try testing.expectEqual(@as(u32, 456), r2.flags);
+
+    // Self-swap aliasing soundness check
+    icoSwapRecords(&r1, &r1);
+    try testing.expectEqual(@as(u64, 0xdeadbeefcafebabe), r1.key);
+    try testing.expectEqual(@as(u32, 789), r1.tag);
+
+    var buf_a align(8) = [_]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23 };
+    var buf_b align(8) = [_]u8{ 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123 };
+    icoManualSliceByteSwap(&buf_a, &buf_b);
+    for (0..24) |idx| {
+        try testing.expectEqual(@as(u8, @intCast(100 + idx)), buf_a[idx]);
+        try testing.expectEqual(@as(u8, @intCast(idx)), buf_b[idx]);
+    }
+
+    // 0-trip loop with an unmapped non-null pointer MUST NOT fault!
+    const bad_p: *const u32 = @ptrFromInt(0x1000);
+    try testing.expectEqual(@as(u64, 0), icoZeroTripGuardedBadPtr(0, bad_p));
+    const good_val: u32 = 17;
+    try testing.expectEqual(@as(u64, 17 * 4 + 6), icoZeroTripGuardedBadPtr(4, &good_val));
+    try testing.expectEqual(@as(u64, 6), icoZeroTripGuardedBadPtr(4, null));
+
+    // Null-guarded capacity diamond in a read-only loop (both null & non-null)
+    const hdr: IcoHeader = .{ .magic = 0x55aa, .capacity = 64 };
+    try testing.expectEqual(@as(u64, 64 * 5 + 10), icoNullGuardedCapacityLoop(&hdr, 5));
+    try testing.expectEqual(@as(u64, 10), icoNullGuardedCapacityLoop(null, 5));
+
+    // Volatile-cast byte swap on aligned slices must preserve volatile byte semantics & correctness.
+    var va align(8) = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    var vb align(8) = [_]u8{ 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36 };
+    icoVolatileCastSliceByteSwap(&va, &vb);
+    for (0..16) |idx| {
+        try testing.expectEqual(@as(u8, @intCast(21 + idx)), va[idx]);
+        try testing.expectEqual(@as(u8, @intCast(1 + idx)), vb[idx]);
+    }
+}

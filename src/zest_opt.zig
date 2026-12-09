@@ -6,11 +6,11 @@
 //! Passes:
 //! 1. Non-escaped `.alloc` store-to-load forwarding, load-to-load CSE,
 //!    intra-block dead-store elimination, and write-only `.alloc` elimination.
-//! 2. Algebraic identities & trivial constant folding.
-//! 3. Pure, non-trapping Loop-Invariant Code Motion (LICM) across `.loop`.
-//! 4. Debug-info spill stripping (`dbg_var_val`, `dbg_var_ptr`, `dbg_arg_inline`,
+//! 2. Algebraic identities, unsigned range tracking, and dead-branch folding.
+//! 3. Debug-info spill stripping (`dbg_var_val`, `dbg_var_ptr`, `dbg_arg_inline`,
 //!    `dbg_empty_stmt`) in `.fast`/`.small` modes (prevents x86_64 from spilling
 //!    every `const` local to the stack for DWARF).
+//! (Loop-Invariant Code Motion runs in the target-independent `zest_ssa/licm.zig` pass.)
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -77,13 +77,13 @@ pub fn optimize(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air) Allo
     // struct temporaries; then SROA splits newly non-escaped local struct `.alloc`s into
     // independent per-field `.alloc`s, always followed by a dataflow pass to forward/CSE/DSE
     // each field so x86_64 Tier 2 can pin hot scalar fields in callee-saved registers.
-    var keep_going = try dataflow.runDataflowPass(pt, air, opt_mode, is_zest, false);
+    var keep_going = try dataflow.runDataflowPass(pt, air, opt_mode, is_zest);
     var pass: u32 = 1;
     while (pass < 8) : (pass += 1) {
         const unwrap_changed = try unwrap_block.unwrapBlocks(pt, air);
         const sroa_changed = try sroa.runSroaPass(pt, air, opt_mode);
         if (!keep_going and !unwrap_changed and !sroa_changed) break;
-        keep_going = try dataflow.runDataflowPass(pt, air, opt_mode, is_zest, pass >= 3);
+        keep_going = try dataflow.runDataflowPass(pt, air, opt_mode, is_zest);
     }
 
     // Widen small constant-trip-count byte-by-byte swap loops (e.g. `std.mem.swap`)

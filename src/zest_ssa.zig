@@ -204,7 +204,7 @@ pub fn tryGenerateX86_64(
                 }
             }
         }
-        if (licm_stats.loops_unswitched == 0 and !range2.changedAny()) break;
+        if (licm_stats.loops_unswitched == 0 and licm_stats.diamonds_hoisted == 0 and !range2.changedAny()) break;
     }
     const has_avx2 = target_res.cpu.has(.x86, .avx2);
     const has_sse4_1 = target_res.cpu.has(.x86, .sse4_1);

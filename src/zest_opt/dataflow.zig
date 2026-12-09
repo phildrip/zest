@@ -8,13 +8,12 @@
 //!   single-exit `.block` flattening (feeds `sroa.zig`, `unwrap_block.zig`, and
 //!   `short_circuit.zig`)
 //! - Write-only `.alloc` elimination
-//! - Loop-Invariant Code Motion (LICM), retained primarily for `canHoistPureBlock`
-//!   (hoisting pure multi-block diamonds such as `HashMap.capacity()` out of loops
-//!   to unlock `zest_ssa/licm.zig` unswitching) and `slice_elem_ptr` hoisting for
-//!   `swap_widen.zig`
 //! - AIR body compaction
 //!
-//! Retired to `src/zest_ssa/` (benchmark-verified zero regression):
+//! Retired to `src/zest_ssa/` & `swap_widen.zig` (benchmark-verified zero regression):
+//! - Step 5 AIR Loop-Invariant Code Motion (pure ops, read-only loads, `slice_elem_ptr`
+//!   hoisting, and `canHoistPureBlock` multi-block diamonds -> covered by `zest_ssa/licm.zig`
+//!   including fault-safe pure diamond hoisting + `swap_widen.zig` `.slice_elem_ptr` support)
 //! - Read-only local array copy elimination (covered by `zest_ssa/mem2reg.zig` + `licm.zig`)
 //! - Slice-load element lowering (slices lower natively to `(ptr, len)` scalar pairs in `lower_air.zig`)
 //! - 128-bit shift lowering (`u128`/`i128` lower natively to `(lo, hi)` `i64` pairs in `lower_air.zig`)
@@ -84,10 +83,6 @@ field_mods_in_scope: std.AutoHashMapUnmanaged(Air.Inst.Index, ScopeFieldMods),
 /// For each `.loop`, true iff an unknown or tracked memory write occurs on a path
 /// that can reach `repeat(loop)` (excluding loop-exiting `return`/outer-`br` arms).
 loop_backedge_mem_write: std.AutoHashMapUnmanaged(Air.Inst.Index, bool),
-/// For each `.loop`, instructions hoisted out of it to be placed immediately before `.loop`.
-hoisted_for_loop: std.AutoHashMapUnmanaged(Air.Inst.Index, std.ArrayListUnmanaged(Air.Inst.Index)),
-/// Instructions that have been hoisted out of a loop (skipped at their original site).
-hoisted_set: std.DynamicBitSetUnmanaged,
 /// Single-exit `.block` instructions flattened inline into their parent body.
 flattened_blocks: std.DynamicBitSetUnmanaged,
 /// `cond_br` / `switch_br` instructions with constant conditions folded to their taken branch.
@@ -114,7 +109,7 @@ block_exits: std.AutoHashMapUnmanaged(Air.Inst.Index, *BlockExitState),
 /// checked for uncovered outer branch/repeat/switch_dispatch targets.
 active_tails: std.ArrayListUnmanaged([]const Air.Inst.Index),
 active_tails_base: usize,
-/// Tracks whether any instruction was marked dead or hoisted (to skip compaction if nothing changed).
+/// Tracks whether any instruction was marked dead or rewritten structurally (to skip compaction if nothing changed).
 any_structural_change: bool,
 /// Tracks whether any non-debug semantic transformation occurred (controls whether
 /// `zest_opt.optimize` should run another dataflow/SROA/unwrap fixpoint round).
@@ -125,15 +120,12 @@ br_target_count: []u32,
 /// Set whenever a `.br` is marked dead or a branch is folded away, indicating that
 /// `br_target_count` is now a conservative upper bound rather than an exact count.
 any_br_killed: bool,
-/// True iff the live AIR contains at least one `.loop` instruction (used to skip LICM on loop-free functions).
-has_any_loop: bool,
 
 pub fn runDataflowPass(
     pt: Zcu.PerThread,
     air: *Air,
     opt_mode: std.builtin.OptimizeMode,
     is_zest: bool,
-    is_second_pass: bool,
 ) Allocator.Error!bool {
     const zcu = pt.zcu;
     const gpa = zcu.gpa;
@@ -157,9 +149,6 @@ pub fn runDataflowPass(
     const remaining_loads = try gpa.alloc(u32, inst_count);
     defer gpa.free(remaining_loads);
     @memset(remaining_loads, 0);
-
-    var hoisted_set = try std.DynamicBitSetUnmanaged.initEmpty(gpa, inst_count);
-    defer hoisted_set.deinit(gpa);
 
     var flattened_blocks = try std.DynamicBitSetUnmanaged.initEmpty(gpa, inst_count);
     defer flattened_blocks.deinit(gpa);
@@ -197,8 +186,6 @@ pub fn runDataflowPass(
         .modified_in_scope = .empty,
         .field_mods_in_scope = .empty,
         .loop_backedge_mem_write = .empty,
-        .hoisted_for_loop = .empty,
-        .hoisted_set = hoisted_set,
         .flattened_blocks = flattened_blocks,
         .folded_branches = .empty,
         .prepend_before = .empty,
@@ -213,7 +200,6 @@ pub fn runDataflowPass(
         .any_semantic_change = false,
         .br_target_count = br_target_count,
         .any_br_killed = false,
-        .has_any_loop = false,
     };
     defer {
         air.instructions = opt.air_instructions.slice();
@@ -225,10 +211,6 @@ pub fn runDataflowPass(
         while (it_fm.next()) |fm| fm.deinit(gpa);
         opt.field_mods_in_scope.deinit(gpa);
         opt.loop_backedge_mem_write.deinit(gpa);
-
-        var it2 = opt.hoisted_for_loop.valueIterator();
-        while (it2.next()) |list| list.deinit(gpa);
-        opt.hoisted_for_loop.deinit(gpa);
 
         opt.const_alias_of.deinit(gpa);
         opt.slice_len_ptr_of.deinit(gpa);
@@ -256,9 +238,9 @@ pub fn runDataflowPass(
     // and (when `is_zest`) `noalias` pointer parameters.
     try opt.findPromotableAllocs();
 
-    // Step 1.5: Precompute exact per-block `.br` target counts and loop presence in one O(N)
-    // walk so `collectScopeMods` and `forwardBody` block-flattening avoid repeated O(N*D)
-    // `hasBrTargeting` subtree walks and loop-free functions skip LICM completely.
+    // Step 1.5: Precompute exact per-block `.br` target counts in one O(N) walk so
+    // `collectScopeMods` and `forwardBody` block-flattening avoid repeated O(N*D)
+    // `hasBrTargeting` subtree walks.
     opt.countBrTargetsBody(air.getMainBody());
 
     // Step 2: Compute which promotable `.alloc`s and tracked pointer fields are
@@ -549,14 +531,8 @@ pub fn runDataflowPass(
         }
     }
 
-    // Step 5: Top-down Loop-Invariant Code Motion (LICM) for pure ops, read-only loads,
-    // and pure multi-block diamonds (e.g. `HashMap.capacity()`).
-    if (!is_second_pass and opt.has_any_loop) {
-        _ = try opt.licmBody(air.getMainBody());
-    }
-
-    // Step 6: Compact all bodies in `air.extra` (removing dead & hoisted instructions,
-    // and inserting hoisted instructions right before their `.loop`).
+    // Step 5: Compact all bodies in `air.extra` (removing dead instructions,
+    // splicing flattened blocks / folded branches, and inserting prepended ops).
     if (opt.any_structural_change) {
         try opt.compactMainBody();
     }
@@ -1872,7 +1848,7 @@ fn forwardTrivialBody(opt: *DataflowCtx, sub_body: []const Air.Inst.Index) Alloc
 }
 
 /// Single O(N) pre-scan over all non-dead AIR bodies to populate `br_target_count`
-/// and `has_any_loop` before Steps 2-5.
+/// before Steps 2-4.
 fn countBrTargetsBody(opt: *DataflowCtx, body: []const Air.Inst.Index) void {
     const tags = opt.air.instructions.items(.tag);
     const datas = opt.air.instructions.items(.data);
@@ -1886,11 +1862,7 @@ fn countBrTargetsBody(opt: *DataflowCtx, body: []const Air.Inst.Index) void {
                     opt.br_target_count[target_raw] += 1;
                 }
             },
-            .block => opt.countBrTargetsBody(opt.air.unwrapBlock(inst).body),
-            .loop => {
-                opt.has_any_loop = true;
-                opt.countBrTargetsBody(opt.air.unwrapBlock(inst).body);
-            },
+            .block, .loop => opt.countBrTargetsBody(opt.air.unwrapBlock(inst).body),
             .dbg_inline_block => opt.countBrTargetsBody(opt.air.unwrapDbgBlock(inst).body),
             .cond_br => {
                 const cb = opt.air.unwrapCondBr(inst);
@@ -4352,7 +4324,7 @@ fn collectBranchTargets(
     var term_state: BodyTermState = .empty;
     for (body) |inst| {
         const raw = @backingInt(inst);
-        if (raw < opt.dead.bit_length and (opt.dead.isSet(raw) or opt.hoisted_set.isSet(raw))) {
+        if (raw < opt.dead.bit_length and opt.dead.isSet(raw)) {
             continue;
         }
         if (raw < opt.flattened_blocks.bit_length and opt.flattened_blocks.isSet(raw)) {
@@ -4423,7 +4395,7 @@ fn deadBranchHasUncoveredOuterTarget(
     const datas = opt.air.instructions.items(.data);
     for (body) |inst| {
         const raw = @backingInt(inst);
-        if (raw < opt.dead.bit_length and (opt.dead.isSet(raw) or opt.hoisted_set.isSet(raw))) {
+        if (raw < opt.dead.bit_length and opt.dead.isSet(raw)) {
             continue;
         }
         if (raw < opt.flattened_blocks.bit_length and opt.flattened_blocks.isSet(raw)) {
@@ -5014,1047 +4986,7 @@ fn emitInstBefore(opt: *DataflowCtx, anchor: Air.Inst.Index, inst_val: Air.Inst)
 }
 
 // ============================================================================
-// Step 5: Top-down Loop-Invariant Code Motion (LICM) for pure, always-safe ops
-// ============================================================================
-
-fn isLicmSafePure(tag: Air.Inst.Tag) bool {
-    // Note: intentionally exclude `struct_field_ptr*`, `ptr_slice_ptr_ptr`, and
-    // `ptr_slice_len_ptr` from LICM. On x86_64 these fold into `[reg + disp]`
-    // addressing modes (zero extra instructions) and hoisting many of them out of
-    // a loop bloats register pressure / stack spills and triggers an upstream
-    // x86_64 `register_offset` spill bug when the base pointer register is evicted.
-    return switch (tag) {
-        .slice_ptr,
-        .slice_len,
-        .agg_field_val,
-        .array_to_slice,
-        .bit_cast,
-        .ptr_cast,
-        .trunc,
-        .int_cast,
-        .not,
-        .add,
-        .add_optimized,
-        .sub,
-        .sub_optimized,
-        .mul,
-        .mul_optimized,
-        .add_wrap,
-        .sub_wrap,
-        .mul_wrap,
-        .shl,
-        .shr,
-        .ptr_add,
-        .ptr_sub,
-        .bit_and,
-        .bit_or,
-        .xor,
-        .slice,
-        => true,
-        else => false,
-    };
-}
-
-/// Marks every live instruction defined inside a loop's reachable body (excluding
-/// dead/hoisted instructions, dead branch arms, and unreachable dead tails after
-/// terminating flattened blocks / folded branches). Returns `BodyTermState` to
-/// match `buildCompactedBody`'s exact empty/fallthrough/terminated semantics.
-fn markDefinedInLoop(opt: *const DataflowCtx, body: []const Air.Inst.Index, defined: *std.DynamicBitSetUnmanaged) BodyTermState {
-    const tags = opt.air.instructions.items(.tag);
-    var term_state: BodyTermState = .empty;
-    for (body) |inst| {
-        const raw = @backingInt(inst);
-        if (raw < opt.dead.bit_length and
-            (opt.dead.isSet(raw) or opt.hoisted_set.isSet(raw))) continue;
-        if (raw < opt.flattened_blocks.bit_length and opt.flattened_blocks.isSet(raw)) {
-            const blk_body = if (tags[raw] == .dbg_inline_block)
-                opt.air.unwrapDbgBlock(inst).body
-            else
-                opt.air.unwrapBlock(inst).body;
-            switch (opt.markDefinedInLoop(blk_body, defined)) {
-                .terminated => return .terminated,
-                .fallthrough => term_state = .fallthrough,
-                .empty => {},
-            }
-            continue;
-        }
-        if (opt.getFoldedBranch(inst, tags[raw])) |fb| {
-            switch (opt.markDefinedInLoop(opt.getFoldedBranchBody(inst, fb), defined)) {
-                .terminated => return .terminated,
-                .fallthrough => term_state = .fallthrough,
-                .empty => {},
-            }
-            continue;
-        }
-        defined.set(raw);
-        if (opt.prepend_before.get(inst)) |prep_list| {
-            for (prep_list.items) |prep| {
-                defined.set(@backingInt(prep));
-            }
-        }
-        switch (tags[raw]) {
-            .block, .loop => _ = opt.markDefinedInLoop(opt.air.unwrapBlock(inst).body, defined),
-            .dbg_inline_block => _ = opt.markDefinedInLoop(opt.air.unwrapDbgBlock(inst).body, defined),
-            .cond_br => {
-                const cb = opt.air.unwrapCondBr(inst);
-                _ = opt.markDefinedInLoop(cb.then_body, defined);
-                _ = opt.markDefinedInLoop(cb.else_body, defined);
-            },
-            .switch_br, .loop_switch_br => {
-                const sw = opt.air.unwrapSwitch(inst);
-                var it = sw.iterateCases();
-                while (it.next()) |case| _ = opt.markDefinedInLoop(case.body, defined);
-                const eb = it.elseBody();
-                if (eb.len > 0) _ = opt.markDefinedInLoop(eb, defined);
-            },
-            .@"try", .try_cold => _ = opt.markDefinedInLoop(opt.air.unwrapTry(inst).else_body, defined),
-            .try_ptr, .try_ptr_cold => _ = opt.markDefinedInLoop(opt.air.unwrapTryPtr(inst).else_body, defined),
-            else => {},
-        }
-        switch (opt.classifyTerminator(inst)) {
-            .hard => return .terminated,
-            .soft_noreturn => term_state = .terminated,
-            .none => term_state = .fallthrough,
-        }
-    }
-    return term_state;
-}
-
-const InvariantCheckCtx = struct {
-    defined: *const std.DynamicBitSetUnmanaged,
-    all_outside: bool,
-};
-
-const LoopReadOnlyInfo = struct {
-    is_readonly: bool,
-    full_readonly: bool,
-    has_zest_param_write: bool,
-    mods: ?[]const Air.Inst.Index,
-    fmods: ?[]const FieldKey,
-};
-
-fn isPureAddrOp(tag: Air.Inst.Tag) bool {
-    return switch (tag) {
-        .struct_field_ptr_index_0,
-        .struct_field_ptr_index_1,
-        .struct_field_ptr_index_2,
-        .struct_field_ptr_index_3,
-        .struct_field_ptr,
-        .ptr_slice_ptr_ptr,
-        .ptr_slice_len_ptr,
-        .ptr_cast,
-        => true,
-        else => false,
-    };
-}
-
-fn getPureAddrOperand(air: *const Air, inst: Air.Inst.Index) Air.Inst.Ref {
-    const tag = air.instructions.items(.tag)[@backingInt(inst)];
-    const data = air.instructions.items(.data)[@backingInt(inst)];
-    return switch (tag) {
-        .struct_field_ptr => air.extraData(Air.StructField, data.ty_pl.payload).data.struct_operand,
-        else => data.ty_op.operand,
-    };
-}
-
-fn fieldKeyConflicts(a: FieldKey, b: FieldKey) bool {
-    if (a.base != b.base) return false;
-    if (a.field == null or b.field == null) return true;
-    if (a.field.? != b.field.?) return false;
-    if (a.elem == null or b.elem == null) return true;
-    return a.elem.? == b.elem.?;
-}
-
-fn isModifiedInLoopMods(alloc_idx: Air.Inst.Index, mods: ?[]const Air.Inst.Index) bool {
-    const list = mods orelse return false;
-    for (list) |m| {
-        if (m == alloc_idx) return true;
-    }
-    return false;
-}
-
-fn isFieldModifiedInLoop(fk: FieldKey, fmods: ?[]const FieldKey) bool {
-    const list = fmods orelse return false;
-    for (list) |mk| {
-        if (fieldKeyConflicts(fk, mk)) return true;
-    }
-    return false;
-}
-
-fn canHoistReadOnlyLoad(
-    opt: *const DataflowCtx,
-    load_inst: Air.Inst.Index,
-    defined: *const std.DynamicBitSetUnmanaged,
-    ro: LoopReadOnlyInfo,
-) ?usize {
-    if (!ro.is_readonly) return null;
-    if (@backingInt(load_inst) >= opt.hoisted_set.bit_length) return null;
-    if (opt.prepend_before.contains(load_inst)) return null;
-
-    const zcu = opt.pt.zcu;
-    const ip = &zcu.intern_pool;
-    const ty_op = opt.air.instructions.items(.data)[@backingInt(load_inst)].ty_op;
-    if (!ty_op.ty.hasRuntimeBits(zcu)) return null;
-    if (ty_op.ty.abiSize(zcu) > 16) return null;
-
-    const ptr_ty = opt.air.typeOf(ty_op.operand, ip);
-    if (ptr_ty.zigTypeTag(zcu) != .pointer or ptr_ty.isVolatilePtr(zcu)) return null;
-
-    // Walk up to 4 pure address-computation instructions inside the loop to reach a loop-invariant root.
-    var cur = ty_op.operand;
-    var depth: usize = 0;
-    while (!opt.isRefOutsideLoop(cur, defined)) {
-        if (depth >= 4) return null;
-        const idx = cur.toIndexAllowNone() orelse return null;
-        const raw = @backingInt(idx);
-        if (raw < opt.dead.bit_length and opt.dead.isSet(raw)) return null;
-        if (raw < opt.flattened_blocks.bit_length and opt.flattened_blocks.isSet(raw)) return null;
-        if (opt.prepend_before.contains(idx)) return null;
-        const tag = opt.air.instructions.items(.tag)[raw];
-        if (!isPureAddrOp(tag)) return null;
-        cur = getPureAddrOperand(opt.air, idx);
-        depth += 1;
-    }
-
-    // Verify the loaded memory location is not modified by any store inside this loop.
-    const op_ref = ty_op.operand;
-    var tracked = false;
-    if (op_ref.toIndexAllowNone()) |op_idx| {
-        const direct_alloc: ?Air.Inst.Index = if (@backingInt(op_idx) < opt.promotable.bit_length and opt.promotable.isSet(@backingInt(op_idx)))
-            op_idx
-        else if (opt.const_alias_of.get(op_idx)) |a|
-            (if (opt.promotable.isSet(@backingInt(a))) a else null)
-        else if (opt.slice_len_ptr_of.get(op_idx)) |a|
-            (if (opt.promotable.isSet(@backingInt(a))) a else null)
-        else if (opt.slice_ptr_ptr_of.get(op_idx)) |a|
-            (if (opt.promotable.isSet(@backingInt(a))) a else null)
-        else
-            null;
-        if (direct_alloc) |a| {
-            tracked = true;
-            if (isModifiedInLoopMods(a, ro.mods)) return null;
-        } else if (opt.field_slice_len_ptr_of.get(op_idx)) |fk| {
-            tracked = true;
-            if (isFieldModifiedInLoop(fk, ro.fmods)) return null;
-        } else if (opt.field_slice_ptr_ptr_of.get(op_idx)) |fk| {
-            tracked = true;
-            if (isFieldModifiedInLoop(fk, ro.fmods)) return null;
-        }
-    }
-    if (!tracked) {
-        if (opt.resolveTrackedField(op_ref)) |tf| {
-            tracked = true;
-            if (isFieldModifiedInLoop(tf.key, ro.fmods)) return null;
-        }
-    }
-    if (!tracked) {
-        // External / untracked pointer: check that the root is not a modified local alloc,
-        // and that no Zest param is written inside the loop.
-        if (cur.toIndexAllowNone()) |root_idx| {
-            if (isModifiedInLoopMods(root_idx, ro.mods)) return null;
-            if (ro.fmods) |fmods| {
-                for (fmods) |mk| {
-                    if (mk.base == root_idx) return null;
-                }
-            }
-        }
-        if (ro.has_zest_param_write) return null;
-    }
-
-    return depth;
-}
-
-fn cloneAddrChainToPreheader(
-    opt: *DataflowCtx,
-    leaf_ref: Air.Inst.Ref,
-    depth: usize,
-    hoisted_list: *std.ArrayListUnmanaged(Air.Inst.Index),
-) Allocator.Error!Air.Inst.Ref {
-    if (depth == 0) return leaf_ref;
-    var chain: [4]Air.Inst.Index = undefined;
-    var cur = leaf_ref;
-    for (0..depth) |k| {
-        const idx = cur.toIndexAllowNone().?;
-        chain[k] = idx;
-        cur = getPureAddrOperand(opt.air, idx);
-    }
-    // `cur` is now the loop-invariant root outside the loop.
-    // Clone from outermost (chain[depth - 1]) down to innermost (chain[0]).
-    var prev_ref = cur;
-    var k: usize = depth;
-    while (k > 0) {
-        k -= 1;
-        opt.air.instructions = opt.air_instructions.slice();
-        const orig_idx = chain[k];
-        const orig_tag = opt.air.instructions.items(.tag)[@backingInt(orig_idx)];
-        const orig_data = opt.air.instructions.items(.data)[@backingInt(orig_idx)];
-        const new_data: Air.Inst.Data = switch (orig_tag) {
-            .struct_field_ptr => blk: {
-                const extra = opt.air.extraData(Air.StructField, orig_data.ty_pl.payload).data;
-                const new_payload: u32 = @intCast(opt.air.extra.items.len);
-                try opt.air.extra.appendSlice(opt.gpa, &.{ @backingInt(prev_ref), extra.field_index });
-                break :blk .{ .ty_pl = .{ .ty = orig_data.ty_pl.ty, .payload = new_payload } };
-            },
-            else => .{ .ty_op = .{ .ty = orig_data.ty_op.ty, .operand = prev_ref } },
-        };
-        const new_idx: Air.Inst.Index = @fromBackingInt(@as(u32, @intCast(opt.air_instructions.len)));
-        try opt.air_instructions.append(opt.gpa, .{ .tag = orig_tag, .data = new_data });
-        opt.air.instructions = opt.air_instructions.slice();
-        try hoisted_list.append(opt.gpa, new_idx);
-        prev_ref = new_idx.toRef();
-    }
-    return prev_ref;
-}
-
-/// Walks reachable AIR bodies top-down to run LICM on every live `.loop`.
-/// Mirrors `buildCompactedBody`'s flattening, constant-branch folding, and
-/// terminator truncation rules via `BodyTermState` so dead tails after
-/// terminating flattened blocks or folded branches are never visited.
-fn licmBody(opt: *DataflowCtx, body: []const Air.Inst.Index) Allocator.Error!BodyTermState {
-    const body_copy = try opt.gpa.dupe(Air.Inst.Index, body);
-    defer opt.gpa.free(body_copy);
-    var term_state: BodyTermState = .empty;
-    for (body_copy) |inst| {
-        const raw = @backingInt(inst);
-        if (raw < opt.dead.bit_length and
-            (opt.dead.isSet(raw) or opt.hoisted_set.isSet(raw))) continue;
-        opt.air.instructions = opt.air_instructions.slice();
-        if (raw < opt.flattened_blocks.bit_length and opt.flattened_blocks.isSet(raw)) {
-            const blk_body = if (opt.air.instructions.items(.tag)[raw] == .dbg_inline_block)
-                opt.air.unwrapDbgBlock(inst).body
-            else
-                opt.air.unwrapBlock(inst).body;
-            switch (try opt.licmBody(blk_body)) {
-                .terminated => return .terminated,
-                .fallthrough => term_state = .fallthrough,
-                .empty => {},
-            }
-            continue;
-        }
-        const inst_tag = opt.air.instructions.items(.tag)[raw];
-        if (opt.getFoldedBranch(inst, inst_tag)) |fb| {
-            switch (try opt.licmBody(opt.getFoldedBranchBody(inst, fb))) {
-                .terminated => return .terminated,
-                .fallthrough => term_state = .fallthrough,
-                .empty => {},
-            }
-            continue;
-        }
-        switch (inst_tag) {
-            .loop => {
-                const loop_body = opt.air.unwrapBlock(inst).body;
-                // Compute all instructions defined inside this loop.
-                var defined = try std.DynamicBitSetUnmanaged.initEmpty(opt.gpa, opt.air.instructions.len);
-                defer defined.deinit(opt.gpa);
-                _ = opt.markDefinedInLoop(loop_body, &defined);
-
-                var hoisted_list: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
-                errdefer hoisted_list.deinit(opt.gpa);
-
-                var hoisted_slice_ptrs: std.AutoHashMapUnmanaged(Air.Inst.Ref, Air.Inst.Ref) = .empty;
-                defer hoisted_slice_ptrs.deinit(opt.gpa);
-
-                const loop_fmods = opt.field_mods_in_scope.get(inst);
-                const loop_mods = opt.modified_in_scope.get(inst);
-                var has_zest_param_write = false;
-                if (opt.is_zest) {
-                    if (loop_fmods) |fm| {
-                        for (fm.keys.items) |fk| {
-                            if (opt.zest_param_ptrs.contains(fk.base)) {
-                                has_zest_param_write = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                const full_readonly = if (loop_fmods) |fm| !fm.has_unknown_write else true;
-                const backedge_readonly = !(opt.loop_backedge_mem_write.get(inst) orelse true);
-                const ro_info: LoopReadOnlyInfo = .{
-                    .is_readonly = full_readonly or backedge_readonly,
-                    .full_readonly = full_readonly,
-                    .has_zest_param_write = has_zest_param_write,
-                    .mods = if (loop_mods) |m| m.items else null,
-                    .fmods = if (loop_fmods) |fm| fm.keys.items else null,
-                };
-                var always_executes = true;
-
-                _ = try opt.hoistFromLoopBody(loop_body, null, &defined, &hoisted_list, &hoisted_slice_ptrs, ro_info, &always_executes, false);
-                if (hoisted_list.items.len > 0) {
-                    try opt.hoisted_for_loop.put(opt.gpa, inst, hoisted_list);
-                    opt.markStructuralChange();
-                } else {
-                    hoisted_list.deinit(opt.gpa);
-                }
-
-                // Recurse into nested loops inside this loop (re-fetch body in case `air.extra` reallocated).
-                _ = try opt.licmBody(opt.air.unwrapBlock(inst).body);
-            },
-            .block => _ = try opt.licmBody(opt.air.unwrapBlock(inst).body),
-            .dbg_inline_block => _ = try opt.licmBody(opt.air.unwrapDbgBlock(inst).body),
-            .cond_br => {
-                _ = try opt.licmBody(opt.air.unwrapCondBr(inst).then_body);
-                _ = try opt.licmBody(opt.air.unwrapCondBr(inst).else_body);
-            },
-            .switch_br, .loop_switch_br => {
-                const sw = opt.air.unwrapSwitch(inst);
-                var bodies: std.ArrayListUnmanaged([]Air.Inst.Index) = .empty;
-                defer {
-                    for (bodies.items) |b| opt.gpa.free(b);
-                    bodies.deinit(opt.gpa);
-                }
-                var it = sw.iterateCases();
-                while (it.next()) |case| try bodies.append(opt.gpa, try opt.gpa.dupe(Air.Inst.Index, case.body));
-                const eb = it.elseBody();
-                if (eb.len > 0) try bodies.append(opt.gpa, try opt.gpa.dupe(Air.Inst.Index, eb));
-                for (bodies.items) |b| _ = try opt.licmBody(b);
-            },
-            .@"try", .try_cold => _ = try opt.licmBody(opt.air.unwrapTry(inst).else_body),
-            .try_ptr, .try_ptr_cold => _ = try opt.licmBody(opt.air.unwrapTryPtr(inst).else_body),
-            else => {},
-        }
-        opt.air.instructions = opt.air_instructions.slice();
-        switch (opt.classifyTerminator(inst)) {
-            .hard => return .terminated,
-            .soft_noreturn => term_state = .terminated,
-            .none => term_state = .fallthrough,
-        }
-    }
-    return term_state;
-}
-
-/// Returns `true` iff `ref` is an interned constant/param or a live instruction
-/// defined outside the current loop. Explicitly rejects dead instructions and
-/// flattened blocks (whose defining instruction is omitted by `buildCompactedBody`):
-/// `markDefinedInLoop` skips dead instructions, so without this guard a stale
-/// unrewritten reference to a deleted instruction would appear loop-invariant.
-fn isRefOutsideLoop(opt: *const DataflowCtx, ref: Air.Inst.Ref, defined: *const std.DynamicBitSetUnmanaged) bool {
-    const idx = ref.toIndexAllowNone() orelse return true;
-    const raw = @backingInt(idx);
-    if (raw < opt.dead.bit_length and opt.dead.isSet(raw)) return false;
-    if (raw < opt.flattened_blocks.bit_length and opt.flattened_blocks.isSet(raw)) return false;
-    if (raw >= defined.bit_length) return true;
-    return !defined.isSet(raw);
-}
-
-fn getOrHoistSlicePtr(
-    opt: *DataflowCtx,
-    slice_ref: Air.Inst.Ref,
-    defined: *const std.DynamicBitSetUnmanaged,
-    hoisted_list: *std.ArrayListUnmanaged(Air.Inst.Index),
-    hoisted_slice_ptrs: *std.AutoHashMapUnmanaged(Air.Inst.Ref, Air.Inst.Ref),
-) Allocator.Error!Air.Inst.Ref {
-    if (hoisted_slice_ptrs.get(slice_ref)) |existing| return existing;
-    const zcu = opt.pt.zcu;
-    const ip = &zcu.intern_pool;
-    opt.air.instructions = opt.air_instructions.slice();
-    const slice_ty = opt.air.typeOf(slice_ref, ip);
-    const ptr_ty = slice_ty.slicePtrFieldType(zcu);
-
-    // If `slice_ref` is directly `.slice(ptr, len)` with `ptr` outside the loop
-    // and matching `ptr_ty`, use `ptr` directly without emitting `.slice_ptr`!
-    if (slice_ref.toIndexAllowNone()) |slice_idx| {
-        if (opt.air.instructions.items(.tag)[@backingInt(slice_idx)] == .slice) {
-            const extra = opt.air.extraData(Air.Bin, opt.air.instructions.items(.data)[@backingInt(slice_idx)].ty_pl.payload).data;
-            if (opt.isRefOutsideLoop(extra.lhs, defined) and
-                opt.air.typeOf(extra.lhs, ip).toIntern() == ptr_ty.toIntern())
-            {
-                try hoisted_slice_ptrs.put(opt.gpa, slice_ref, extra.lhs);
-                return extra.lhs;
-            }
-        }
-    }
-
-    const new_idx: Air.Inst.Index = @fromBackingInt(@as(u32, @intCast(opt.air_instructions.len)));
-    try opt.air_instructions.append(opt.gpa, .{
-        .tag = .slice_ptr,
-        .data = .{ .ty_op = .{ .ty = ptr_ty, .operand = slice_ref } },
-    });
-    opt.air.instructions = opt.air_instructions.slice();
-    try hoisted_list.append(opt.gpa, new_idx);
-    const ref = new_idx.toRef();
-    try hoisted_slice_ptrs.put(opt.gpa, slice_ref, ref);
-    return ref;
-}
-
-fn isDereferenceableStackAllocLoad(
-    opt: *const DataflowCtx,
-    load_inst: Air.Inst.Index,
-    defined: *const std.DynamicBitSetUnmanaged,
-    ro: LoopReadOnlyInfo,
-) bool {
-    if (!ro.full_readonly) return false;
-    const zcu = opt.pt.zcu;
-    const ip = &zcu.intern_pool;
-    const tags = opt.air.instructions.items(.tag);
-    const datas = opt.air.instructions.items(.data);
-    const ty_op = datas[@backingInt(load_inst)].ty_op;
-    const load_sz = ty_op.ty.abiSize(zcu);
-
-    var cur = ty_op.operand;
-    var hops: u32 = 0;
-    while (hops < 6) : (hops += 1) {
-        const idx = cur.toIndexAllowNone() orelse return false;
-        const bi = @backingInt(idx);
-        if (bi < opt.dead.bit_length and opt.dead.isSet(bi)) return false;
-        if (bi < opt.flattened_blocks.bit_length and opt.flattened_blocks.isSet(bi)) return false;
-        const tag = tags[bi];
-        if (tag == .alloc) {
-            if (!opt.isRefOutsideLoop(cur, defined)) return false;
-            const alloc_ptr_ty = datas[bi].ty;
-            if (alloc_ptr_ty.zigTypeTag(zcu) != .pointer or alloc_ptr_ty.isVolatilePtr(zcu)) return false;
-            if (alloc_ptr_ty.childType(zcu).abiSize(zcu) < load_sz) return false;
-            if (isModifiedInLoopMods(idx, ro.mods)) return false;
-            if (ro.fmods) |fmods| {
-                for (fmods) |mk| {
-                    if (mk.base == idx) return false;
-                }
-            }
-            return true;
-        }
-        switch (tag) {
-            .struct_field_ptr_index_0,
-            .struct_field_ptr_index_1,
-            .struct_field_ptr_index_2,
-            .struct_field_ptr_index_3,
-            .ptr_slice_ptr_ptr,
-            .ptr_slice_len_ptr,
-            => cur = datas[bi].ty_op.operand,
-            .struct_field_ptr => cur = opt.air.extraData(Air.StructField, datas[bi].ty_pl.payload).data.struct_operand,
-            .ptr_cast => {
-                const dst_ty = datas[bi].ty_op.ty;
-                const src_ty = opt.air.typeOf(datas[bi].ty_op.operand, ip);
-                if (!fold.isPlainPtr(zcu, dst_ty) or !fold.isPlainPtr(zcu, src_ty)) return false;
-                if (src_ty.ptrSize(zcu) != .one) return false;
-                if (dst_ty.childType(zcu).abiSize(zcu) > src_ty.childType(zcu).abiSize(zcu)) return false;
-                cur = datas[bi].ty_op.operand;
-            },
-            else => return false,
-        }
-    }
-    return false;
-}
-
-const PureBlockCheckCtx = struct {
-    opt: *const DataflowCtx,
-    defined: *const std.DynamicBitSetUnmanaged,
-    inner_defs: []const Air.Inst.Index,
-    ok: bool,
-};
-
-const PureBlockCheckResult = struct {
-    ok: bool,
-    term_state: BodyTermState,
-};
-
-fn checkPureBlockOperand(ctx: *PureBlockCheckCtx, ref_ptr: *Air.Inst.Ref) void {
-    if (!ctx.ok) return;
-    const ref = ref_ptr.*;
-    if (ctx.opt.isRefOutsideLoop(ref, ctx.defined)) return;
-    const idx = ref.toIndexAllowNone() orelse return;
-    if (!containsInst(ctx.inner_defs, idx)) {
-        ctx.ok = false;
-    }
-}
-
-/// Verifies that every live instruction inside a candidate pure block only
-/// references loop-invariant values or earlier definitions inside the same block,
-/// only branches to local blocks inside the candidate, and contains no unsafe ops.
-/// Mirrors `buildCompactedBody`'s exact flattening, constant-branch folding, and
-/// terminator truncation rules via `BodyTermState` so dead tails are ignored and
-/// flattened inner blocks cannot be mistaken for local branch targets.
-fn checkPureBlockBody(
-    opt: *const DataflowCtx,
-    body: []const Air.Inst.Index,
-    defined: *const std.DynamicBitSetUnmanaged,
-    local_blocks: *std.ArrayListUnmanaged(Air.Inst.Index),
-    inner_defs: *std.ArrayListUnmanaged(Air.Inst.Index),
-    ro_info: LoopReadOnlyInfo,
-    allow_ro_loads: bool,
-    depth: u32,
-) Allocator.Error!PureBlockCheckResult {
-    if (depth > 8) return .{ .ok = false, .term_state = .empty };
-    const zcu = opt.pt.zcu;
-    const ip = &zcu.intern_pool;
-    const tags = opt.air.instructions.items(.tag);
-    const datas = opt.air.instructions.items(.data);
-    var term_state: BodyTermState = .empty;
-    for (body) |inst| {
-        const raw = @backingInt(inst);
-        if (raw < opt.dead.bit_length and (opt.dead.isSet(raw) or opt.hoisted_set.isSet(raw))) continue;
-        if (raw < opt.flattened_blocks.bit_length and opt.flattened_blocks.isSet(raw)) {
-            const blk_body = if (tags[raw] == .dbg_inline_block)
-                opt.air.unwrapDbgBlock(inst).body
-            else
-                opt.air.unwrapBlock(inst).body;
-            const res = try opt.checkPureBlockBody(blk_body, defined, local_blocks, inner_defs, ro_info, allow_ro_loads, depth + 1);
-            if (!res.ok) return .{ .ok = false, .term_state = .empty };
-            switch (res.term_state) {
-                .terminated => return .{ .ok = true, .term_state = .terminated },
-                .fallthrough => term_state = .fallthrough,
-                .empty => {},
-            }
-            continue;
-        }
-        const tag = tags[raw];
-        if (opt.getFoldedBranch(inst, tag)) |fb| {
-            const res = try opt.checkPureBlockBody(opt.getFoldedBranchBody(inst, fb), defined, local_blocks, inner_defs, ro_info, allow_ro_loads, depth + 1);
-            if (!res.ok) return .{ .ok = false, .term_state = .empty };
-            switch (res.term_state) {
-                .terminated => return .{ .ok = true, .term_state = .terminated },
-                .fallthrough => term_state = .fallthrough,
-                .empty => {},
-            }
-            continue;
-        }
-        if (opt.prepend_before.contains(inst)) return .{ .ok = false, .term_state = .empty };
-        if (inner_defs.items.len >= 48) return .{ .ok = false, .term_state = .empty };
-
-        // Check operands against outer-of-loop or already-seen inner_defs.
-        var octx: PureBlockCheckCtx = .{
-            .opt = opt,
-            .defined = defined,
-            .inner_defs = inner_defs.items,
-            .ok = true,
-        };
-        air_walk.forEachOperandAir(zcu, opt.air, inst, &octx, checkPureBlockOperand);
-        if (!octx.ok) return .{ .ok = false, .term_state = .empty };
-
-        try inner_defs.append(opt.gpa, inst);
-
-        switch (tag) {
-            .block => {
-                try local_blocks.append(opt.gpa, inst);
-                defer _ = local_blocks.pop();
-                const saved_defs = inner_defs.items.len;
-                defer inner_defs.shrinkRetainingCapacity(saved_defs);
-                const res = try opt.checkPureBlockBody(opt.air.unwrapBlock(inst).body, defined, local_blocks, inner_defs, ro_info, allow_ro_loads, depth + 1);
-                if (!res.ok) return .{ .ok = false, .term_state = .empty };
-            },
-            .dbg_inline_block => {
-                try local_blocks.append(opt.gpa, inst);
-                defer _ = local_blocks.pop();
-                const saved_defs = inner_defs.items.len;
-                defer inner_defs.shrinkRetainingCapacity(saved_defs);
-                const res = try opt.checkPureBlockBody(opt.air.unwrapDbgBlock(inst).body, defined, local_blocks, inner_defs, ro_info, allow_ro_loads, depth + 1);
-                if (!res.ok) return .{ .ok = false, .term_state = .empty };
-            },
-            .cond_br => {
-                const cb = opt.air.unwrapCondBr(inst);
-                const saved_defs = inner_defs.items.len;
-                const then_res = try opt.checkPureBlockBody(cb.then_body, defined, local_blocks, inner_defs, ro_info, allow_ro_loads, depth + 1);
-                inner_defs.shrinkRetainingCapacity(saved_defs);
-                if (!then_res.ok) return .{ .ok = false, .term_state = .empty };
-                const else_res = try opt.checkPureBlockBody(cb.else_body, defined, local_blocks, inner_defs, ro_info, allow_ro_loads, depth + 1);
-                inner_defs.shrinkRetainingCapacity(saved_defs);
-                if (!else_res.ok) return .{ .ok = false, .term_state = .empty };
-            },
-            .switch_br => {
-                const sw = opt.air.unwrapSwitch(inst);
-                const saved_defs = inner_defs.items.len;
-                var it = sw.iterateCases();
-                while (it.next()) |case| {
-                    const case_res = try opt.checkPureBlockBody(case.body, defined, local_blocks, inner_defs, ro_info, allow_ro_loads, depth + 1);
-                    inner_defs.shrinkRetainingCapacity(saved_defs);
-                    if (!case_res.ok) return .{ .ok = false, .term_state = .empty };
-                }
-                const eb = it.elseBody();
-                if (eb.len > 0) {
-                    const else_res = try opt.checkPureBlockBody(eb, defined, local_blocks, inner_defs, ro_info, allow_ro_loads, depth + 1);
-                    inner_defs.shrinkRetainingCapacity(saved_defs);
-                    if (!else_res.ok) return .{ .ok = false, .term_state = .empty };
-                }
-            },
-            .br => {
-                if (!containsInst(local_blocks.items, datas[raw].br.block_inst)) return .{ .ok = false, .term_state = .empty };
-            },
-            .load => {
-                if (!allow_ro_loads or !ro_info.is_readonly) return .{ .ok = false, .term_state = .empty };
-                const ty_op = datas[raw].ty_op;
-                const ptr_ty = opt.air.typeOf(ty_op.operand, ip);
-                if (ptr_ty.zigTypeTag(zcu) != .pointer or ptr_ty.isVolatilePtr(zcu)) return .{ .ok = false, .term_state = .empty };
-                // Walk back to the root pointer and verify it cannot be modified in the loop.
-                var cur = ty_op.operand;
-                var hops: u32 = 0;
-                while (hops < 8) : (hops += 1) {
-                    const c_idx = cur.toIndexAllowNone() orelse break;
-                    const c_bi = @backingInt(c_idx);
-                    if (c_bi < opt.dead.bit_length and opt.dead.isSet(c_bi)) return .{ .ok = false, .term_state = .empty };
-                    if (c_bi < opt.flattened_blocks.bit_length and opt.flattened_blocks.isSet(c_bi)) return .{ .ok = false, .term_state = .empty };
-                    switch (tags[c_bi]) {
-                        .ptr_cast,
-                        .optional_payload,
-                        .struct_field_ptr_index_0,
-                        .struct_field_ptr_index_1,
-                        .struct_field_ptr_index_2,
-                        .struct_field_ptr_index_3,
-                        .ptr_slice_ptr_ptr,
-                        .ptr_slice_len_ptr,
-                        => cur = datas[c_bi].ty_op.operand,
-                        .struct_field_ptr => cur = opt.air.extraData(Air.StructField, datas[c_bi].ty_pl.payload).data.struct_operand,
-                        .ptr_add, .ptr_sub, .ptr_elem_ptr => cur = opt.air.extraData(Air.Bin, datas[c_bi].ty_pl.payload).data.lhs,
-                        else => break,
-                    }
-                }
-                if (cur.toIndexAllowNone()) |root_idx| {
-                    if (ro_info.mods) |mods| {
-                        for (mods) |m| if (m == root_idx) return .{ .ok = false, .term_state = .empty };
-                    }
-                    if (ro_info.fmods) |fmods| {
-                        for (fmods) |fk| if (fk.base == root_idx) return .{ .ok = false, .term_state = .empty };
-                    }
-                }
-            },
-            .optional_payload => {
-                if (!allow_ro_loads) return .{ .ok = false, .term_state = .empty };
-            },
-            .slice,
-            .aggregate_init,
-            .cmp_eq,
-            .cmp_neq,
-            .cmp_lt,
-            .cmp_lte,
-            .cmp_gt,
-            .cmp_gte,
-            .is_null,
-            .is_non_null,
-            .struct_field_ptr,
-            .struct_field_ptr_index_0,
-            .struct_field_ptr_index_1,
-            .struct_field_ptr_index_2,
-            .struct_field_ptr_index_3,
-            .ptr_slice_ptr_ptr,
-            .ptr_slice_len_ptr,
-            .dbg_stmt,
-            .dbg_empty_stmt,
-            .dbg_var_val,
-            .dbg_var_ptr,
-            .dbg_arg_inline,
-            => {},
-            else => {
-                if (!isLicmSafePure(tag)) return .{ .ok = false, .term_state = .empty };
-            },
-        }
-        switch (opt.classifyTerminator(inst)) {
-            .hard => return .{ .ok = true, .term_state = .terminated },
-            .soft_noreturn => term_state = .terminated,
-            .none => term_state = .fallthrough,
-        }
-    }
-    return .{ .ok = true, .term_state = term_state };
-}
-
-fn canHoistPureBlock(
-    opt: *const DataflowCtx,
-    blk_inst: Air.Inst.Index,
-    defined: *const std.DynamicBitSetUnmanaged,
-    ro_info: LoopReadOnlyInfo,
-    allow_ro_loads: bool,
-) Allocator.Error!bool {
-    const raw = @backingInt(blk_inst);
-    if (raw >= opt.hoisted_set.bit_length) return false;
-    if (opt.dead.isSet(raw)) return false;
-    if (opt.prepend_before.contains(blk_inst)) return false;
-    if (opt.flattened_blocks.isSet(raw)) return false;
-    const zcu = opt.pt.zcu;
-    const ip = &zcu.intern_pool;
-    if (!opt.air.typeOfIndex(blk_inst, ip).hasRuntimeBits(zcu)) return false;
-
-    const tag = opt.air.instructions.items(.tag)[raw];
-    const blk_body = if (tag == .block) opt.air.unwrapBlock(blk_inst).body else opt.air.unwrapDbgBlock(blk_inst).body;
-    if (blk_body.len == 0) return false;
-
-    var local_blocks: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
-    defer local_blocks.deinit(opt.gpa);
-    try local_blocks.append(opt.gpa, blk_inst);
-
-    var inner_defs: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
-    defer inner_defs.deinit(opt.gpa);
-
-    return (try opt.checkPureBlockBody(blk_body, defined, &local_blocks, &inner_defs, ro_info, allow_ro_loads, 0)).ok;
-}
-
-/// Hoists loop-invariant pure ops, pure blocks, and read-only loads from `body`
-/// into the enclosing loop's preheader (`hoisted_list`).
-/// Mirrors `buildCompactedBody`'s exact flattening, constant-branch folding, and
-/// terminator truncation rules via `BodyTermState`: flattened blocks are recursed
-/// into inline (never hoisted whole via `canHoistPureBlock`), empty spliced bodies
-/// preserve prior termination state, and any terminating flattened block, folded
-/// branch, or hard terminator stops traversal immediately so unreachable,
-/// unrewritten dead tails skipped by `forwardBody` can never have zombie
-/// instructions hoisted into live code.
-fn hoistFromLoopBody(
-    opt: *DataflowCtx,
-    body: []const Air.Inst.Index,
-    enclosing_block: ?Air.Inst.Index,
-    defined: *std.DynamicBitSetUnmanaged,
-    hoisted_list: *std.ArrayListUnmanaged(Air.Inst.Index),
-    hoisted_slice_ptrs: *std.AutoHashMapUnmanaged(Air.Inst.Ref, Air.Inst.Ref),
-    ro_info: LoopReadOnlyInfo,
-    always_executes: *bool,
-    in_switch: bool,
-) Allocator.Error!BodyTermState {
-    // Copy `body` because `cloneAddrChainToPreheader` may append to `air.extra` and reallocate it.
-    const body_copy = try opt.gpa.dupe(Air.Inst.Index, body);
-    defer opt.gpa.free(body_copy);
-    var term_state: BodyTermState = .empty;
-    for (body_copy) |inst| {
-        const raw = @backingInt(inst);
-        if (raw < opt.dead.bit_length and
-            (opt.dead.isSet(raw) or opt.hoisted_set.isSet(raw))) continue;
-        opt.air.instructions = opt.air_instructions.slice();
-        if (raw < opt.flattened_blocks.bit_length and opt.flattened_blocks.isSet(raw)) {
-            const blk_body = if (opt.air.instructions.items(.tag)[raw] == .dbg_inline_block)
-                opt.air.unwrapDbgBlock(inst).body
-            else
-                opt.air.unwrapBlock(inst).body;
-            switch (try opt.hoistFromLoopBody(blk_body, enclosing_block, defined, hoisted_list, hoisted_slice_ptrs, ro_info, always_executes, in_switch)) {
-                .terminated => return .terminated,
-                .fallthrough => term_state = .fallthrough,
-                .empty => {},
-            }
-            continue;
-        }
-        const tag = opt.air.instructions.items(.tag)[raw];
-        if (opt.getFoldedBranch(inst, tag)) |fb| {
-            switch (try opt.hoistFromLoopBody(opt.getFoldedBranchBody(inst, fb), enclosing_block, defined, hoisted_list, hoisted_slice_ptrs, ro_info, always_executes, in_switch)) {
-                .terminated => return .terminated,
-                .fallthrough => term_state = .fallthrough,
-                .empty => {},
-            }
-            continue;
-        }
-
-        // Read-only loop pointer-load LICM: hoist non-volatile `.load`s that unconditionally
-        // execute on loop entry — OR read from a dereferenceable loop-invariant local stack `.alloc`
-        // (LLVM `LICM.cpp:isSafeToExecuteUnconditionally`) — when no store inside the loop can alias.
-        if (tag == .load and !in_switch and (always_executes.* or opt.isDereferenceableStackAllocLoad(inst, defined, ro_info))) {
-            if (opt.canHoistReadOnlyLoad(inst, defined, ro_info)) |addr_depth| {
-                const orig_op = opt.air.instructions.items(.data)[raw].ty_op.operand;
-                const hoisted_ptr = try opt.cloneAddrChainToPreheader(orig_op, addr_depth, hoisted_list);
-                opt.air.instructions = opt.air_instructions.slice();
-                opt.air.instructions.items(.data)[raw].ty_op.operand = hoisted_ptr;
-                opt.hoisted_set.set(raw);
-                defined.unset(raw);
-                try hoisted_list.append(opt.gpa, inst);
-                continue;
-            }
-        }
-
-        // Lower slice indexing ops (`slice_elem_val`, `slice_elem_ptr`, `ptr_elem_val`,
-        // `ptr_elem_ptr`, `ptr_add`, `ptr_sub`) on a loop-invariant slice to use a hoisted
-        // `slice_ptr(s)` (or the underlying pointer of `.slice(p, l)`), eliminating 16-byte
-        // `vmovdqu` slice copies on every iteration!
-        if (tag == .slice_elem_val or tag == .ptr_elem_val) {
-            always_executes.* = false;
-            const bin = opt.air.instructions.items(.data)[raw].bin_op;
-            if (opt.isRefOutsideLoop(bin.lhs, defined)) {
-                const zcu = opt.pt.zcu;
-                const ip = &zcu.intern_pool;
-                opt.air.instructions = opt.air_instructions.slice();
-                const lhs_ty = opt.air.typeOf(bin.lhs, ip);
-                if (lhs_ty.zigTypeTag(zcu) == .pointer and lhs_ty.ptrSize(zcu) == .slice) {
-                    const ptr_ref = try opt.getOrHoistSlicePtr(bin.lhs, defined, hoisted_list, hoisted_slice_ptrs);
-                    opt.air.instructions.items(.tag)[raw] = .ptr_elem_val;
-                    opt.air.instructions.items(.data)[raw].bin_op.lhs = ptr_ref;
-                    term_state = .fallthrough;
-                    continue;
-                }
-            }
-        } else if (tag == .slice_elem_ptr or tag == .ptr_elem_ptr or tag == .ptr_add or tag == .ptr_sub) {
-            if (tag == .slice_elem_ptr or tag == .ptr_elem_ptr) {
-                always_executes.* = false;
-            }
-            const payload = opt.air.instructions.items(.data)[raw].ty_pl.payload;
-            const lhs: Air.Inst.Ref = @fromBackingInt(@intCast(opt.air.extra.items[payload]));
-            if (opt.isRefOutsideLoop(lhs, defined)) {
-                const zcu = opt.pt.zcu;
-                const ip = &zcu.intern_pool;
-                opt.air.instructions = opt.air_instructions.slice();
-                const lhs_ty = opt.air.typeOf(lhs, ip);
-                if (lhs_ty.zigTypeTag(zcu) == .pointer and lhs_ty.ptrSize(zcu) == .slice) {
-                    const ptr_ref = try opt.getOrHoistSlicePtr(lhs, defined, hoisted_list, hoisted_slice_ptrs);
-                    if (tag == .slice_elem_ptr) {
-                        opt.air.instructions.items(.tag)[raw] = .ptr_elem_ptr;
-                    }
-                    opt.air.extra.items[payload] = @backingInt(ptr_ref);
-                    term_state = .fallthrough;
-                    continue;
-                }
-            }
-        }
-
-        if (!in_switch and isLicmSafePure(tag) and !opt.prepend_before.contains(inst) and raw < opt.hoisted_set.bit_length) {
-            if (opt.allOperandsOutsideLoop(inst, defined)) {
-                opt.hoisted_set.set(raw);
-                defined.unset(raw);
-                try hoisted_list.append(opt.gpa, inst);
-                continue;
-            }
-        }
-        switch (tag) {
-            .block => {
-                if (!in_switch and try opt.canHoistPureBlock(inst, defined, ro_info, always_executes.*)) {
-                    opt.hoisted_set.set(raw);
-                    defined.unset(raw);
-                    try hoisted_list.append(opt.gpa, inst);
-                    continue;
-                }
-                _ = try opt.hoistFromLoopBody(opt.air.unwrapBlock(inst).body, inst, defined, hoisted_list, hoisted_slice_ptrs, ro_info, always_executes, in_switch);
-            },
-            .dbg_inline_block => {
-                if (!in_switch and try opt.canHoistPureBlock(inst, defined, ro_info, always_executes.*)) {
-                    opt.hoisted_set.set(raw);
-                    defined.unset(raw);
-                    try hoisted_list.append(opt.gpa, inst);
-                    continue;
-                }
-                _ = try opt.hoistFromLoopBody(opt.air.unwrapDbgBlock(inst).body, inst, defined, hoisted_list, hoisted_slice_ptrs, ro_info, always_executes, in_switch);
-            },
-            .loop => {
-                always_executes.* = false;
-                var nested_exec = false;
-                _ = try opt.hoistFromLoopBody(opt.air.unwrapBlock(inst).body, null, defined, hoisted_list, hoisted_slice_ptrs, ro_info, &nested_exec, in_switch);
-            },
-            .cond_br => {
-                always_executes.* = false;
-                var then_exec = false;
-                var else_exec = false;
-                _ = try opt.hoistFromLoopBody(opt.air.unwrapCondBr(inst).then_body, enclosing_block, defined, hoisted_list, hoisted_slice_ptrs, ro_info, &then_exec, in_switch);
-                _ = try opt.hoistFromLoopBody(opt.air.unwrapCondBr(inst).else_body, enclosing_block, defined, hoisted_list, hoisted_slice_ptrs, ro_info, &else_exec, in_switch);
-            },
-            .switch_br, .loop_switch_br => {
-                always_executes.* = false;
-                const sw = opt.air.unwrapSwitch(inst);
-                var bodies: std.ArrayListUnmanaged([]Air.Inst.Index) = .empty;
-                defer {
-                    for (bodies.items) |b| opt.gpa.free(b);
-                    bodies.deinit(opt.gpa);
-                }
-                var it = sw.iterateCases();
-                while (it.next()) |case| try bodies.append(opt.gpa, try opt.gpa.dupe(Air.Inst.Index, case.body));
-                const eb = it.elseBody();
-                if (eb.len > 0) try bodies.append(opt.gpa, try opt.gpa.dupe(Air.Inst.Index, eb));
-                for (bodies.items) |b| {
-                    var case_exec = false;
-                    _ = try opt.hoistFromLoopBody(b, enclosing_block, defined, hoisted_list, hoisted_slice_ptrs, ro_info, &case_exec, true);
-                }
-            },
-            // Intentionally do NOT hoist out of cold error paths (`try` / `try_ptr` else_body):
-            // hoisting cold-path computations into a hot loop preheader adds dead work and
-            // register pressure on the common non-error path.
-            .@"try", .try_cold, .try_ptr, .try_ptr_cold => {
-                always_executes.* = false;
-            },
-            .br => {
-                if (opt.air.instructions.items(.data)[raw].br.block_inst != enclosing_block) {
-                    always_executes.* = false;
-                }
-            },
-            .repeat,
-            .switch_dispatch,
-            .ret,
-            .ret_safe,
-            .ret_load,
-            .trap,
-            .unreach,
-            .call,
-            .call_always_tail,
-            .call_never_tail,
-            .call_never_inline,
-            .assembly,
-            .legalize_compiler_rt_call,
-            .add_safe,
-            .sub_safe,
-            .mul_safe,
-            .shl_exact,
-            .shr_exact,
-            .div_trunc,
-            .div_trunc_optimized,
-            .div_floor,
-            .div_floor_optimized,
-            .div_exact,
-            .div_exact_optimized,
-            .rem,
-            .rem_optimized,
-            .mod,
-            .mod_optimized,
-            .int_cast_safe,
-            .bit_cast_safe,
-            .int_from_float_safe,
-            .int_from_float_optimized_safe,
-            => {
-                always_executes.* = false;
-            },
-            else => {},
-        }
-        opt.air.instructions = opt.air_instructions.slice();
-        switch (opt.classifyTerminator(inst)) {
-            .hard => return .terminated,
-            .soft_noreturn => term_state = .terminated,
-            .none => term_state = .fallthrough,
-        }
-    }
-    return term_state;
-}
-
-fn allOperandsOutsideLoop(
-    opt: *const DataflowCtx,
-    inst: Air.Inst.Index,
-    defined: *const std.DynamicBitSetUnmanaged,
-) bool {
-    const tags = opt.air.instructions.items(.tag);
-    const datas = opt.air.instructions.items(.data);
-    switch (tags[@backingInt(inst)]) {
-        .slice_ptr,
-        .slice_len,
-        .ptr_slice_ptr_ptr,
-        .ptr_slice_len_ptr,
-        .struct_field_ptr_index_0,
-        .struct_field_ptr_index_1,
-        .struct_field_ptr_index_2,
-        .struct_field_ptr_index_3,
-        .array_to_slice,
-        .bit_cast,
-        .ptr_cast,
-        .trunc,
-        .int_cast,
-        .not,
-        => {
-            const ref = datas[@backingInt(inst)].ty_op.operand;
-            return opt.isRefOutsideLoop(ref, defined);
-        },
-        .struct_field_ptr, .agg_field_val => {
-            const extra = opt.air.extraData(Air.StructField, datas[@backingInt(inst)].ty_pl.payload).data;
-            return opt.isRefOutsideLoop(extra.struct_operand, defined);
-        },
-        .add,
-        .add_optimized,
-        .sub,
-        .sub_optimized,
-        .mul,
-        .mul_optimized,
-        .add_wrap,
-        .sub_wrap,
-        .mul_wrap,
-        .shl,
-        .shr,
-        .bit_and,
-        .bit_or,
-        .xor,
-        => {
-            const bin = datas[@backingInt(inst)].bin_op;
-            return opt.isRefOutsideLoop(bin.lhs, defined) and opt.isRefOutsideLoop(bin.rhs, defined);
-        },
-        .slice, .ptr_add, .ptr_sub => {
-            const extra = opt.air.extraData(Air.Bin, datas[@backingInt(inst)].ty_pl.payload).data;
-            return opt.isRefOutsideLoop(extra.lhs, defined) and opt.isRefOutsideLoop(extra.rhs, defined);
-        },
-        else => return false,
-    }
-}
-
-// ============================================================================
-// Step 6: Compact Bodies in `air.extra`
+// Step 5: Compact Bodies in `air.extra`
 // ============================================================================
 
 const InstTermKind = enum {
@@ -6176,8 +5108,7 @@ fn buildCompactedBody(
 
     for (tmp, 0..) |inst, ti| {
         const raw = @backingInt(inst);
-        if (raw < opt.dead.bit_length and
-            (opt.dead.isSet(raw) or opt.hoisted_set.isSet(raw))) continue;
+        if (raw < opt.dead.bit_length and opt.dead.isSet(raw)) continue;
 
         // If this is a flattened single-exit `.block` / `.dbg_inline_block`, splice its compacted body directly inline!
         if (raw < opt.flattened_blocks.bit_length and
@@ -6205,14 +5136,6 @@ fn buildCompactedBody(
                 break;
             }
             continue;
-        }
-
-        // If this is a `.loop` with hoisted instructions, emit them right before `.loop`!
-        if (opt.hoisted_for_loop.get(inst)) |hoisted| {
-            for (hoisted.items) |h| {
-                try opt.compactChildBodies(h);
-                try out.append(opt.gpa, h);
-            }
         }
 
         // If newly synthesized instructions must precede `inst`, emit them now!

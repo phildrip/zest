@@ -29,6 +29,7 @@ pub const Stats = struct {
     dead_stores_removed: u32 = 0,
     insts_hoisted: u32 = 0,
     loads_hoisted: u32 = 0,
+    diamonds_hoisted: u32 = 0,
     loops_unswitched: u32 = 0,
     preheaders_created: u32 = 0,
 
@@ -38,12 +39,13 @@ pub const Stats = struct {
             self.dead_stores_removed > 0 or
             self.insts_hoisted > 0 or
             self.loads_hoisted > 0 or
+            self.diamonds_hoisted > 0 or
             self.loops_unswitched > 0 or
             self.preheaders_created > 0;
     }
 
     pub fn cfgChanged(self: Stats) bool {
-        return self.loops_unswitched > 0 or self.preheaders_created > 0;
+        return self.diamonds_hoisted > 0 or self.loops_unswitched > 0 or self.preheaders_created > 0;
     }
 };
 
@@ -320,11 +322,18 @@ pub fn run(gpa: Allocator, func: *Func, cfg_ptr: *Cfg) Allocator.Error!Stats {
         }
     }
 
-    // 3. LICM over natural loops (innermost-first) + loop-carried header load promotion.
+    // 3. LICM over natural loops (innermost-first), fault-safe pure multi-block diamond
+    //    hoisting (e.g. `HashMap.capacity()`), and loop-carried header load promotion.
     if (cfg_ptr.loops.len > 0 and !cfg_ptr.is_irreducible) {
         const prev_hoisted = stats.loads_hoisted;
         const prev_promoted = stats.loads_promoted;
         try runLicm(gpa, func, cfg_ptr, &stats);
+        if (try hoistPureDiamonds(gpa, func, cfg_ptr, &stats)) {
+            // Re-run scalar LICM immediately so instructions consuming the hoisted diamond
+            // result (e.g. `zext(cap)` / `end = metadata + cap`) move to the new preheader
+            // and expose loop-invariant conditions to loop unswitching in the same pass.
+            try runLicm(gpa, func, cfg_ptr, &stats);
+        }
         try promoteLoopHeaderLoads(gpa, func, cfg_ptr, &stats);
         // Forward newly hoisted/preheader loads against dominating stores in the same preheader block!
         if (stats.loads_hoisted > prev_hoisted or stats.loads_promoted > prev_promoted) {
@@ -1062,7 +1071,7 @@ fn runLicm(
 
                     // Track whether any earlier instruction in `loop.header` may trap/exit/side-effect.
                     const inst_may_trap_or_effect = switch (inst.op) {
-                        .call, .call_indirect, .div_u, .div_s, .rem_u, .rem_s, .trap, .unreach, .store, .memcpy, .memmove, .memset => true,
+                        .call, .call_indirect, .call_ret2, .div_u, .div_s, .rem_u, .rem_s, .float_to_int_s, .float_to_int_u, .trap, .unreach, .store, .memcpy, .memmove, .memset => true,
                         .load => inst.data.load.flags.is_volatile or inst.data.load.flags.is_atomic,
                         else => false,
                     };
@@ -1208,6 +1217,8 @@ fn isLocationDereferencedBeforePreheader(
 ) bool {
     if (size == 0) return false;
     // 1. Check safe prefix of `loop_hdr` (always executes unconditionally on loop entry).
+    //    Stop at any trapping/effectful op or any non-matching load that is not a proven
+    //    in-bounds local stack-slot load (which could itself fault before reaching a later load).
     for (func.blockConst(loop_hdr).insts.items) |iid| {
         const inst = func.instConst(iid);
         switch (inst.op) {
@@ -1219,8 +1230,9 @@ fn isLocationDereferencedBeforePreheader(
                 {
                     return true;
                 }
+                if (!isProvenInBoundsSlotLoad(func, aa, inst)) break;
             },
-            .call, .call_indirect, .div_u, .div_s, .rem_u, .rem_s, .trap, .unreach, .store, .memcpy, .memmove, .memset => break,
+            .call, .call_indirect, .call_ret2, .div_u, .div_s, .rem_u, .rem_s, .float_to_int_s, .float_to_int_u, .trap, .unreach, .store, .memcpy, .memmove, .memset => break,
             else => {},
         }
     }
@@ -1266,6 +1278,590 @@ fn isLocationDereferencedBeforePreheader(
         cur = next;
     }
     return false;
+}
+
+fn isDiamondPureConst(op: Opcode) bool {
+    return switch (op) {
+        .iconst, .fconst, .vzero, .undef => true,
+        else => false,
+    };
+}
+
+fn isDiamondPureOp(inst: *const Inst) bool {
+    return switch (inst.op) {
+        .iconst, .fconst, .vzero, .undef, .stack_addr, .sym_addr, .arg_addr => true,
+        else => isHoistablePureOp(inst),
+    };
+}
+
+fn isProvenInBoundsSlotLoad(func: *const Func, aa: *const AliasCtx, inst: *const Inst) bool {
+    assert(inst.op == .load);
+    if (inst.data.load.flags.is_volatile or inst.data.load.flags.is_atomic) return false;
+    const ptr = inst.data.load.ptr;
+    if (ptr.index() >= aa.origins.len) return false;
+    const orig = aa.origins[ptr.index()];
+    if (orig.base != .slot or orig.off == null) return false;
+    const size = inst.ty.byteSize(func.target);
+    const slot_sz = func.slots.items[orig.base.slot.index()].size;
+    const lo: i128 = @as(i128, orig.off.?) + @as(i128, inst.data.load.off);
+    return lo >= 0 and lo + @as(i128, size) <= @as(i128, slot_sz);
+}
+
+fn instMayTrapOrEffectForDiamond(func: *const Func, aa: *const AliasCtx, inst: *const Inst) bool {
+    return switch (inst.op) {
+        .call,
+        .call_indirect,
+        .call_ret2,
+        .div_u,
+        .div_s,
+        .rem_u,
+        .rem_s,
+        .float_to_int_s,
+        .float_to_int_u,
+        .trap,
+        .unreach,
+        .store,
+        .memcpy,
+        .memmove,
+        .memset,
+        => true,
+        .load => !isProvenInBoundsSlotLoad(func, aa, inst),
+        else => false,
+    };
+}
+
+/// Returns true iff every execution entering `loop_hdr` is guaranteed to reach `cond_bb`
+/// (and reach `cond_bb`'s terminator) along a finite loop-internal DAG without executing
+/// any trap, call, store, volatile/atomic access, potentially-faulting load, or loop exit.
+///
+/// Why: hoisting a diamond containing a pointer load (e.g. `if (p == null) 0 else p.capacity`)
+/// to a loop's dedicated preheader is only fault-safe when entering the loop unconditionally
+/// executes the diamond on the first iteration (protecting 0-trip loops where `p` may be
+/// non-null but unmapped when `n == 0`).
+fn isGuaranteedExecutedBeforeTrapsOrExits(
+    func: *const Func,
+    cfg: *const Cfg,
+    aa: *const AliasCtx,
+    loop_hdr: BlockId,
+    cond_bb: BlockId,
+    in_loop_blk: []const bool,
+) bool {
+    if (!cfg.dominates(loop_hdr, cond_bb)) return false;
+
+    var queue: [16]BlockId = undefined;
+    var visited: [16]BlockId = undefined;
+    var q_head: usize = 0;
+    var q_tail: usize = 1;
+    var vis_len: usize = 1;
+    queue[0] = loop_hdr;
+    visited[0] = loop_hdr;
+
+    while (q_head < q_tail) : (q_head += 1) {
+        const b = queue[q_head];
+        const insts = func.blockConst(b).insts.items;
+        if (insts.len == 0) return false;
+
+        // Every non-terminator instruction along the entry prefix (including in `cond_bb`
+        // itself before its `br_if`) must be non-trapping and effect-free.
+        for (insts[0 .. insts.len - 1]) |iid| {
+            if (instMayTrapOrEffectForDiamond(func, aa, func.instConst(iid))) return false;
+        }
+        if (b == cond_bb) continue;
+
+        const term = func.instConst(insts[insts.len - 1]);
+        var succs: [2]BlockId = .{ .none, .none };
+        var succ_len: usize = 0;
+        switch (term.op) {
+            .jmp => {
+                succs[0] = term.data.jmp.target;
+                succ_len = 1;
+            },
+            .br_if => {
+                const br = func.getBrIf(term.data.br_if.payload);
+                succs[0] = br.then_bb;
+                succs[1] = br.else_bb;
+                succ_len = 2;
+            },
+            else => return false,
+        }
+
+        const b_rpo = cfg.rpo_index[b.index()];
+        for (succs[0..succ_len]) |s| {
+            if (!in_loop_blk[s.index()]) return false;
+            if (s == loop_hdr) return false;
+            if (cfg.rpo_index[s.index()] <= b_rpo) return false;
+            var seen = false;
+            for (visited[0..vis_len]) |v| {
+                if (v == s) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) {
+                if (vis_len >= visited.len) return false;
+                visited[vis_len] = s;
+                vis_len += 1;
+                queue[q_tail] = s;
+                q_tail += 1;
+            }
+        }
+    }
+    return true;
+}
+
+fn isSinglePredDiamondArm(
+    func: *const Func,
+    cfg: *const Cfg,
+    arm_bb: BlockId,
+    cond_bb: BlockId,
+    loop_hdr: BlockId,
+    in_loop_blk: []const bool,
+) ?BlockId {
+    if (arm_bb == loop_hdr or arm_bb == cond_bb) return null;
+    if (!in_loop_blk[arm_bb.index()]) return null;
+    const preds = cfg.preds(arm_bb);
+    if (preds.len != 1 or preds[0] != cond_bb) return null;
+    const blk = func.blockConst(arm_bb);
+    if (blk.params.items.len != 0) return null;
+    const term_id = blk.terminator() orelse return null;
+    const term = func.instConst(term_id);
+    if (term.op != .jmp) return null;
+    const dst = term.data.jmp.target;
+    if (dst == arm_bb or dst == cond_bb or dst == loop_hdr) return null;
+    if (!in_loop_blk[dst.index()]) return null;
+    return dst;
+}
+
+fn hasExactTwoPreds(cfg: *const Cfg, bb: BlockId, p0: BlockId, p1: BlockId) bool {
+    const preds = cfg.preds(bb);
+    if (preds.len != 2) return false;
+    return (preds[0] == p0 and preds[1] == p1) or (preds[0] == p1 and preds[1] == p0);
+}
+
+/// Hoists small, fault-safe, loop-invariant pure multi-block diamonds and triangles
+/// (e.g. `HashMap.capacity()`: `if (metadata == null) 0 else header.capacity`) out of
+/// natural loops into their dedicated preheader by splicing the diamond arms directly
+/// between `pre_bb` and a newly created join preheader `h_join_bb`.
+///
+/// Soundness invariants enforced:
+/// - `cond_bb` ends with `br_if cond` where `cond` is loop-invariant (`!in_loop_def`).
+/// - Shape is a single-entry, single-join diamond (`cond -> arm_t/arm_e -> join`) or
+///   triangle (`cond -> join` + `cond -> arm -> join`) whose `join` has ONLY those two
+///   predecessors and `1..8` block parameters.
+/// - Every instruction in the arms is pure and non-trapping (no divisions, stores, calls,
+///   volatile/atomic ops, or traps); non-volatile non-atomic `.load`s are allowed ONLY if
+///   they do not alias any write/call in the entire loop AND either are proven dereferenceable
+///   before `pre_bb` or `cond_bb` executes unconditionally on loop entry before any trap/exit.
+/// - Because `h_join_bb` becomes the new dedicated preheader dominating `loop.header`, moving
+///   `join_bb`'s block parameters directly to `h_join_bb` preserves strict SSA dominance across
+///   the entire function with zero whole-function operand rewrites and zero dead blocks.
+fn hoistPureDiamonds(
+    gpa: Allocator,
+    func: *Func,
+    cfg_ptr: *Cfg,
+    stats: *Stats,
+) Allocator.Error!bool {
+    const MAX_ARM_INSTS: usize = 16;
+    const MAX_JOIN_PARAMS: usize = 8;
+    const MAX_CONST_CLONES: usize = 16;
+
+    const StoreInfo = struct { ptr: InstId, off: i32, size: u32 };
+    var loop_stores: std.ArrayListUnmanaged(StoreInfo) = .empty;
+    defer loop_stores.deinit(gpa);
+    var rpo_lblocks: std.ArrayListUnmanaged(BlockId) = .empty;
+    defer rpo_lblocks.deinit(gpa);
+
+    var any_hoisted = false;
+    var hoist_round: u32 = 0;
+    while (hoist_round < 4) : (hoist_round += 1) {
+        const cfg = cfg_ptr;
+        if (cfg.loops.len == 0 or cfg.is_irreducible) break;
+
+        var aa = try AliasCtx.compute(gpa, func, cfg);
+        defer aa.deinit(gpa);
+
+        const num_blocks = func.blocks.items.len;
+        const num_insts = func.insts.items.len;
+        const num_slots = func.slots.items.len;
+
+        const in_loop_blk = try gpa.alloc(bool, num_blocks);
+        defer gpa.free(in_loop_blk);
+        const in_loop_def = try gpa.alloc(bool, num_insts);
+        defer gpa.free(in_loop_def);
+        const slot_call_touched = try gpa.alloc(bool, num_slots);
+        defer gpa.free(slot_call_touched);
+
+        // Count raw incoming successor edges across ALL blocks (including unreachable blocks)
+        // because `verify.verify` validates edge-arg counts on unreachable blocks too: clearing
+        // `join_bb.params` is only legal when no block outside the two diamond preds targets it.
+        const raw_pred_edges = try gpa.alloc(u32, num_blocks);
+        defer gpa.free(raw_pred_edges);
+        @memset(raw_pred_edges, 0);
+        {
+            const EdgeCounter = struct {
+                counts: []u32,
+                fn visit(c: *@This(), target: BlockId, _: ExtraRange) error{}!void {
+                    if (target != .none and target.index() < c.counts.len) {
+                        c.counts[target.index()] += 1;
+                    }
+                }
+            };
+            var ec: EdgeCounter = .{ .counts = raw_pred_edges };
+            for (func.blocks.items) |*blk| {
+                const tid = blk.terminator() orelse continue;
+                func.forEachSuccEdge(func.instConst(tid), &ec, error{}, EdgeCounter.visit) catch unreachable;
+            }
+        }
+
+        var hoisted_this_round = false;
+
+        // Process loops innermost-first so nested loops hoist out before enclosing loops.
+        var li: usize = cfg.loops.len;
+        while (li > 0 and !hoisted_this_round) {
+            li -= 1;
+            const loop = &cfg.loops[li];
+            const lblocks = cfg.loopBlocks(LoopId.fromIndex(@intCast(li)));
+
+            @memset(in_loop_blk, false);
+            @memset(in_loop_def, false);
+            @memset(slot_call_touched, false);
+            loop_stores.clearRetainingCapacity();
+
+            var has_any_call = false;
+            var has_opaque_mem_write = false;
+
+            for (lblocks) |bid| {
+                in_loop_blk[bid.index()] = true;
+                const blk = func.blockConst(bid);
+                for (blk.params.items) |pid| in_loop_def[pid.index()] = true;
+                for (blk.insts.items) |iid| {
+                    in_loop_def[iid.index()] = true;
+                    const inst = func.instConst(iid);
+                    switch (inst.op) {
+                        .load => {
+                            if (inst.data.load.flags.is_volatile or inst.data.load.flags.is_atomic) {
+                                has_opaque_mem_write = true;
+                            }
+                        },
+                        .store => {
+                            if (inst.data.store.flags.is_volatile or inst.data.store.flags.is_atomic) {
+                                has_opaque_mem_write = true;
+                            }
+                            const vty = func.instConst(inst.data.store.val).ty;
+                            try loop_stores.append(gpa, .{
+                                .ptr = inst.data.store.ptr,
+                                .off = inst.data.store.off,
+                                .size = vty.byteSize(func.target),
+                            });
+                        },
+                        .call => {
+                            has_any_call = true;
+                            for (func.extraInsts(inst.data.call.args)) |arg_id| {
+                                const ab = aa.origins[arg_id.index()].base;
+                                if (ab == .slot) slot_call_touched[ab.slot.index()] = true;
+                            }
+                        },
+                        .call_indirect, .memcpy, .memmove, .memset => {
+                            has_opaque_mem_write = true;
+                        },
+                        else => {},
+                    }
+                }
+            }
+
+            const pre_bb = findDedicatedPreheader(func, cfg, loop, lblocks, in_loop_blk) orelse continue;
+
+            rpo_lblocks.clearRetainingCapacity();
+            for (cfg.rpo) |bid| {
+                if (in_loop_blk[bid.index()]) try rpo_lblocks.append(gpa, bid);
+            }
+
+            for (rpo_lblocks.items) |cond_bb| {
+                const cond_term_id = func.blockConst(cond_bb).terminator() orelse continue;
+                const cond_term = func.instConst(cond_term_id);
+                if (cond_term.op != .br_if) continue;
+
+                const cond = cond_term.data.br_if.cond;
+                if (cond.index() >= in_loop_def.len or in_loop_def[cond.index()]) continue;
+                if (func.instConst(cond).op == .iconst) continue;
+
+                const br = func.getBrIf(cond_term.data.br_if.payload);
+                const t_bb = br.then_bb;
+                const e_bb = br.else_bb;
+                if (t_bb == e_bb) continue;
+                if (!in_loop_blk[t_bb.index()] or !in_loop_blk[e_bb.index()]) continue;
+
+                var arm_t: ?BlockId = null;
+                var arm_e: ?BlockId = null;
+                var join_bb: BlockId = .none;
+
+                const t_dst = isSinglePredDiamondArm(func, cfg, t_bb, cond_bb, loop.header, in_loop_blk);
+                const e_dst = isSinglePredDiamondArm(func, cfg, e_bb, cond_bb, loop.header, in_loop_blk);
+
+                if (t_dst != null and e_dst != null and t_dst.? == e_dst.?) {
+                    const jb = t_dst.?;
+                    if (!hasExactTwoPreds(cfg, jb, t_bb, e_bb)) continue;
+                    arm_t = t_bb;
+                    arm_e = e_bb;
+                    join_bb = jb;
+                } else if (t_dst != null and t_dst.? == e_bb and e_bb != loop.header and e_bb != cond_bb) {
+                    if (!hasExactTwoPreds(cfg, e_bb, cond_bb, t_bb)) continue;
+                    arm_t = t_bb;
+                    arm_e = null;
+                    join_bb = e_bb;
+                } else if (e_dst != null and e_dst.? == t_bb and t_bb != loop.header and t_bb != cond_bb) {
+                    if (!hasExactTwoPreds(cfg, t_bb, cond_bb, e_bb)) continue;
+                    arm_t = null;
+                    arm_e = e_bb;
+                    join_bb = t_bb;
+                } else {
+                    continue;
+                }
+
+                if (!cfg.strictlyDominates(cond_bb, join_bb)) continue;
+                if (raw_pred_edges[join_bb.index()] != 2) continue;
+
+                const join_params_len = func.blockConst(join_bb).params.items.len;
+                if (join_params_len == 0 or join_params_len > MAX_JOIN_PARAMS) continue;
+
+                var total_arm_insts: usize = 0;
+                if (arm_t) |at| total_arm_insts += func.blockConst(at).insts.items.len - 1;
+                if (arm_e) |ae| total_arm_insts += func.blockConst(ae).insts.items.len - 1;
+                if (total_arm_insts > MAX_ARM_INSTS) continue;
+
+                // Validate purity, loop-invariance, alias-safety, and collect any in-loop
+                // constant operands (defined outside the arm) that need cloning into `pre_bb`.
+                var const_clones: [MAX_CONST_CLONES]InstId = undefined;
+                var const_clone_len: usize = 0;
+                var needs_uncond_entry = false;
+                var diamond_ok = true;
+
+                const ArmOpChecker = struct {
+                    func: *const Func,
+                    in_loop_def: []const bool,
+                    arm_prefix: []const InstId,
+                    const_clones: *[MAX_CONST_CLONES]InstId,
+                    const_clone_len: *usize,
+                    ok: bool = true,
+
+                    fn visit(c: *@This(), op_id: InstId) error{}!void {
+                        if (op_id == .none or !c.ok) return;
+                        if (op_id.index() >= c.in_loop_def.len or !c.in_loop_def[op_id.index()]) return;
+                        for (c.arm_prefix) |prev| {
+                            if (prev == op_id) return;
+                        }
+                        if (isDiamondPureConst(c.func.instConst(op_id).op)) {
+                            for (c.const_clones[0..c.const_clone_len.*]) |cc| {
+                                if (cc == op_id) return;
+                            }
+                            if (c.const_clone_len.* >= c.const_clones.len) {
+                                c.ok = false;
+                                return;
+                            }
+                            c.const_clones[c.const_clone_len.*] = op_id;
+                            c.const_clone_len.* += 1;
+                            return;
+                        }
+                        c.ok = false;
+                    }
+                };
+
+                const arms = [_]?BlockId{ arm_t, arm_e };
+                for (arms) |arm_opt| {
+                    const arm_bb = arm_opt orelse continue;
+                    const arm_insts = func.blockConst(arm_bb).insts.items;
+                    for (arm_insts, 0..) |iid, pos| {
+                        const inst = func.instConst(iid);
+                        const is_term = (pos + 1 == arm_insts.len);
+                        if (!is_term) {
+                            if (isDiamondPureOp(inst)) {
+                                // Always pure and non-trapping.
+                            } else if (inst.op == .load and !inst.data.load.flags.is_volatile and !inst.data.load.flags.is_atomic) {
+                                const ptr = inst.data.load.ptr;
+                                const off = inst.data.load.off;
+                                const size = inst.ty.byteSize(func.target);
+                                const orig = aa.origins[ptr.index()];
+
+                                // Alias-safety against every write/call/barrier in the loop.
+                                if (has_opaque_mem_write) {
+                                    diamond_ok = false;
+                                    break;
+                                }
+                                if (has_any_call) {
+                                    if (orig.base != .slot) {
+                                        diamond_ok = false;
+                                        break;
+                                    }
+                                    const si = orig.base.slot.index();
+                                    if (aa.slot_captured[si] or slot_call_touched[si]) {
+                                        diamond_ok = false;
+                                        break;
+                                    }
+                                }
+                                for (loop_stores.items) |st| {
+                                    if (aa.mayAlias(ptr, off, size, st.ptr, st.off, st.size)) {
+                                        diamond_ok = false;
+                                        break;
+                                    }
+                                }
+                                if (!diamond_ok) break;
+
+                                // Fault-safety: if not proven dereferenceable before `pre_bb`,
+                                // require `cond_bb` to execute unconditionally on loop entry.
+                                const safe_pre = isProvenInBoundsSlotLoad(func, &aa, inst) or
+                                    isLocationDereferencedBeforePreheader(
+                                        func,
+                                        cfg,
+                                        &aa,
+                                        pre_bb,
+                                        loop.header,
+                                        ptr,
+                                        off,
+                                        size,
+                                        inst.data.load.flags.alignment(),
+                                    );
+                                if (!safe_pre) {
+                                    needs_uncond_entry = true;
+                                }
+                            } else {
+                                diamond_ok = false;
+                                break;
+                            }
+                        }
+
+                        var chk: ArmOpChecker = .{
+                            .func = func,
+                            .in_loop_def = in_loop_def,
+                            .arm_prefix = arm_insts[0..pos],
+                            .const_clones = &const_clones,
+                            .const_clone_len = &const_clone_len,
+                        };
+                        func.forEachOperand(inst, &chk, error{}, ArmOpChecker.visit) catch unreachable;
+                        if (!chk.ok) {
+                            diamond_ok = false;
+                            break;
+                        }
+                    }
+                    if (!diamond_ok) break;
+                }
+                if (!diamond_ok) continue;
+
+                // Check direct triangle edge args from `cond_bb` to `join_bb`.
+                const direct_args = if (arm_t == null)
+                    func.extraInsts(br.then_args)
+                else if (arm_e == null)
+                    func.extraInsts(br.else_args)
+                else
+                    &[_]InstId{};
+                for (direct_args) |arg_id| {
+                    var chk: ArmOpChecker = .{
+                        .func = func,
+                        .in_loop_def = in_loop_def,
+                        .arm_prefix = &.{},
+                        .const_clones = &const_clones,
+                        .const_clone_len = &const_clone_len,
+                    };
+                    chk.visit(arg_id) catch unreachable;
+                    if (!chk.ok) {
+                        diamond_ok = false;
+                        break;
+                    }
+                }
+                if (!diamond_ok) continue;
+
+                // Enforce 0-trip fault safety whenever any arm load is not already proven
+                // dereferenceable before `pre_bb`.
+                if (needs_uncond_entry and !isGuaranteedExecutedBeforeTrapsOrExits(func, cfg, &aa, loop.header, cond_bb, in_loop_blk)) {
+                    continue;
+                }
+
+                // === Commit diamond hoist into `pre_bb`! ===
+
+                // 1. Clone any referenced in-loop constants into `pre_bb` before its terminator.
+                var const_repl: []InstId = &.{};
+                defer if (const_repl.len > 0) gpa.free(const_repl);
+                if (const_clone_len > 0) {
+                    const_repl = try gpa.alloc(InstId, num_insts);
+                    @memset(const_repl, .none);
+                    for (const_clones[0..const_clone_len]) |cid| {
+                        const orig_c = func.instConst(cid).*;
+                        const new_cid = InstId.fromIndex(@intCast(func.insts.items.len));
+                        try func.insts.append(gpa, .{
+                            .op = orig_c.op,
+                            .ty = orig_c.ty,
+                            .block = pre_bb,
+                            .data = orig_c.data,
+                        });
+                        try insertBeforeTerminator(gpa, func, pre_bb, new_cid);
+                        const_repl[cid.index()] = new_cid;
+                    }
+                }
+
+                // 2. Snapshot `pre_bb`'s edge args to `loop.header` and direct triangle args
+                //    before mutating `func.extra`.
+                const pre_term_id = func.blockConst(pre_bb).terminator().?;
+                const orig_pre_args = try gpa.dupe(InstId, func.extraInsts(func.instConst(pre_term_id).data.jmp.args));
+                defer gpa.free(orig_pre_args);
+
+                var mapped_direct_args: [MAX_JOIN_PARAMS]InstId = undefined;
+                const mapped_direct_len = direct_args.len;
+                for (direct_args, 0..) |arg_id, ai| {
+                    mapped_direct_args[ai] = if (const_repl.len > 0 and arg_id.index() < const_repl.len and const_repl[arg_id.index()] != .none)
+                        const_repl[arg_id.index()]
+                    else
+                        arg_id;
+                }
+
+                // 3. Create `h_join_bb`, move `join_bb.params` to `h_join_bb.params`, and
+                //    terminate `h_join_bb` with `jmp loop.header(orig_pre_args)`.
+                const h_join_bb = try func.addBlock(gpa);
+                for (func.blockConst(join_bb).params.items) |pid| {
+                    try func.blockPtr(h_join_bb).params.append(gpa, pid);
+                    func.instPtr(pid).block = h_join_bb;
+                }
+                func.blockPtr(join_bb).params.clearRetainingCapacity();
+                _ = try func.addJmp(gpa, h_join_bb, loop.header, orig_pre_args);
+
+                // 4. Splice arms to target `h_join_bb` and rewrite any cloned constant operands.
+                for (arms) |arm_opt| {
+                    const arm_bb = arm_opt orelse continue;
+                    if (const_repl.len > 0) {
+                        for (func.blockConst(arm_bb).insts.items) |iid| {
+                            simplify_cfg.rewriteOperands(func, iid, const_repl);
+                        }
+                    }
+                    const arm_term_id = func.blockConst(arm_bb).terminator().?;
+                    func.instPtr(arm_term_id).data.jmp.target = h_join_bb;
+                }
+
+                // 5. Replace `pre_bb`'s `jmp loop.header` with `br_if cond, new_t, new_e`.
+                const new_t_bb = arm_t orelse h_join_bb;
+                const new_t_args: []const InstId = if (arm_t == null) mapped_direct_args[0..mapped_direct_len] else &.{};
+                const new_e_bb = arm_e orelse h_join_bb;
+                const new_e_args: []const InstId = if (arm_e == null) mapped_direct_args[0..mapped_direct_len] else &.{};
+
+                _ = func.blockPtr(pre_bb).insts.pop();
+                func.instPtr(pre_term_id).block = .none;
+                _ = try func.addBrIf(gpa, pre_bb, cond, new_t_bb, new_t_args, new_e_bb, new_e_args);
+
+                // 6. Collapse the original diamond inside the loop: `cond_bb` jumps straight to `join_bb()`.
+                _ = func.blockPtr(cond_bb).insts.pop();
+                func.instPtr(cond_term_id).block = .none;
+                _ = try func.addJmp(gpa, cond_bb, join_bb, &.{});
+
+                stats.diamonds_hoisted += 1;
+                any_hoisted = true;
+                hoisted_this_round = true;
+                break;
+            }
+        }
+
+        if (!hoisted_this_round) break;
+        cfg_ptr.deinit(gpa);
+        cfg_ptr.* = try Cfg.compute(gpa, func);
+    }
+
+    return any_hoisted;
 }
 
 /// Promotes loop-carried memory loads (e.g. `self.pos` in `while (self.pos < self.src.len) { ... self.pos += 1; }`)
@@ -1394,7 +1990,7 @@ fn promoteLoopHeaderLoads(
         for (hdr_insts) |cand_id| {
             const cand = func.instConst(cand_id);
             const stops_prefix = switch (cand.op) {
-                .call, .call_indirect, .div_u, .div_s, .rem_u, .rem_s, .trap, .unreach, .store, .memcpy, .memmove, .memset => true,
+                .call, .call_indirect, .call_ret2, .div_u, .div_s, .rem_u, .rem_s, .float_to_int_s, .float_to_int_u, .trap, .unreach, .store, .memcpy, .memmove, .memset => true,
                 .load => cand.data.load.flags.is_volatile or cand.data.load.flags.is_atomic,
                 else => false,
             };
