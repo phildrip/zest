@@ -1024,6 +1024,19 @@ pub fn tryFoldAlgebraic(opt: *const DataflowCtx, inst: Air.Inst.Index) Allocator
             const extra = opt.air.extraData(Air.StructField, ty_pl.payload).data;
             const field_idx = extra.field_index;
             const op = extra.struct_operand;
+            const op_ty = opt.air.typeOf(op, ip);
+            if (op_ty.zigTypeTag(zcu) == .@"struct" and
+                field_idx < op_ty.structFieldCount(zcu) and
+                op_ty.structFieldIsComptime(field_idx, zcu))
+            {
+                // Comptime fields have zero runtime storage and `structFieldOffset == 0`
+                // even when their type has runtime bits; fold directly to their comptime value.
+                if (try op_ty.structFieldValueComptime(opt.pt, field_idx)) |cval| {
+                    if (cval.typeOf(zcu).toIntern() == ty_pl.ty.toIntern()) {
+                        return Air.internedToRef(cval.toIntern());
+                    }
+                }
+            }
             if (op.toIndexAllowNone()) |op_idx| {
                 if (opt.air.instructions.items(.tag)[@backingInt(op_idx)] == .aggregate_init) {
                     const init_ty_pl = opt.air.instructions.items(.data)[@backingInt(op_idx)].ty_pl;

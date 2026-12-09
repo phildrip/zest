@@ -925,8 +925,13 @@ const LowerCtx = struct {
             },
             .aggregate => |agg| switch (ip.indexToKey(ty.toIntern())) {
                 .struct_type, .tuple_type => {
+                    if (ty.containerLayout(zcu) == .@"packed") return self.fail("agg_const_packed");
                     const field_count = ty.structFieldCount(zcu);
                     for (0..field_count) |fi| {
+                        // Comptime fields occupy zero runtime bytes and report `structFieldOffset == 0`
+                        // even when their field type has `hasRuntimeBits(zcu) == true` (e.g. `u64` or
+                        // `*const [N:0]u8`); storing them would clobber offset 0 or overflow small slots.
+                        if (ty.structFieldIsComptime(fi, zcu)) continue;
                         const field_ty = ty.fieldType(fi, zcu);
                         if (!field_ty.hasRuntimeBits(zcu)) continue;
                         const foff = ty.structFieldOffset(fi, zcu);
@@ -1191,10 +1196,11 @@ const LowerCtx = struct {
                             else => return self.fail("const_ptr_field_slice_idx"),
                         };
                     },
-                    .@"struct" => if (base_ty.containerLayout(zcu) != .@"packed")
-                        base_ty.structFieldOffset(@intCast(field.index), zcu)
-                    else
-                        return self.fail("const_ptr_packed_field"),
+                    .@"struct" => if (base_ty.containerLayout(zcu) != .@"packed") blk: {
+                        // Comptime fields have no runtime storage and report `structFieldOffset == 0`.
+                        if (base_ty.structFieldIsComptime(@intCast(field.index), zcu)) return self.fail("const_ptr_comptime_field");
+                        break :blk base_ty.structFieldOffset(@intCast(field.index), zcu);
+                    } else return self.fail("const_ptr_packed_field"),
                     .@"union" => if (base_ty.containerLayout(zcu) != .@"packed")
                         base_ty.unionGetLayout(zcu).payloadOffset()
                     else
@@ -2306,10 +2312,11 @@ const LowerCtx = struct {
                     }
                     const agg_ty = base_ptr_ty.childType(zcu);
                     const off: u64 = switch (agg_ty.zigTypeTag(zcu)) {
-                        .@"struct" => if (agg_ty.containerLayout(zcu) != .@"packed")
-                            agg_ty.structFieldOffset(field_idx, zcu)
-                        else
-                            codegen.fieldOffset(base_ptr_ty, res_ptr_ty, field_idx, zcu),
+                        .@"struct" => if (agg_ty.containerLayout(zcu) != .@"packed") blk: {
+                            // Comptime fields have no runtime storage and report `structFieldOffset == 0`.
+                            if (agg_ty.structFieldIsComptime(field_idx, zcu)) return self.fail("sfp_comptime_field");
+                            break :blk agg_ty.structFieldOffset(field_idx, zcu);
+                        } else codegen.fieldOffset(base_ptr_ty, res_ptr_ty, field_idx, zcu),
                         .@"union" => if (agg_ty.containerLayout(zcu) != .@"packed")
                             agg_ty.unionGetLayout(zcu).payloadOffset()
                         else
@@ -2329,10 +2336,10 @@ const LowerCtx = struct {
                     }
                     const parent_ty = ty_pl.ty.childType(zcu);
                     const off: u64 = switch (parent_ty.zigTypeTag(zcu)) {
-                        .@"struct" => if (parent_ty.containerLayout(zcu) != .@"packed")
-                            parent_ty.structFieldOffset(extra.field_index, zcu)
-                        else
-                            return self.fail("fpp_packed"),
+                        .@"struct" => if (parent_ty.containerLayout(zcu) != .@"packed") blk: {
+                            if (parent_ty.structFieldIsComptime(extra.field_index, zcu)) return self.fail("fpp_comptime_field");
+                            break :blk parent_ty.structFieldOffset(extra.field_index, zcu);
+                        } else return self.fail("fpp_packed"),
                         .@"union" => if (parent_ty.containerLayout(zcu) != .@"packed")
                             parent_ty.unionGetLayout(zcu).payloadOffset()
                         else
@@ -2351,6 +2358,15 @@ const LowerCtx = struct {
                         continue;
                     }
                     const agg_ty = self.air.typeOf(sf.struct_operand, ip);
+                    if (agg_ty.zigTypeTag(zcu) == .@"struct" and agg_ty.structFieldIsComptime(sf.field_index, zcu)) {
+                        // Comptime fields carry zero runtime storage and report `structFieldOffset == 0`
+                        // even when their type has runtime bits; materialize their compile-time value
+                        // directly instead of reading offset 0 of the aggregate slot.
+                        const cval = (try agg_ty.structFieldValueComptime(self.pt, sf.field_index)) orelse
+                            return self.fail("afv_comptime_noval");
+                        self.vals[bi] = try self.lowerInternedConst(cval.toIntern());
+                        continue;
+                    }
                     const agg_val = try self.lowerRef(sf.struct_operand);
                     self.vals[bi] = try self.lowerAggFieldVal(agg_ty, agg_val, sf.field_index, field_ty);
                 },
@@ -3026,6 +3042,7 @@ const LowerCtx = struct {
                     const loaded = zcu.typeToPackedStruct(agg_ty) orelse return self.fail("agg_init_packed_load");
                     var acc = try self.func.addIconst(self.gpa, self.cur_bb, back_sty, 0);
                     for (elems, 0..) |elem_ref, fi| {
+                        if (agg_ty.structFieldIsComptime(fi, zcu)) continue;
                         const fty = agg_ty.fieldType(fi, zcu);
                         if (!fty.hasRuntimeBits(zcu)) continue;
                         const bit_off = zcu.structPackedFieldBitOffset(loaded, @intCast(fi));
@@ -3060,6 +3077,10 @@ const LowerCtx = struct {
                 const al = agg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
                 const flags = memFlagsForAlign(al, false);
                 for (elems, 0..) |elem_ref, fi| {
+                    // Comptime fields occupy zero runtime bytes and report `structFieldOffset == 0`
+                    // even when their field type has `hasRuntimeBits(zcu) == true` (e.g. `u64` or
+                    // `*const [N:0]u8`); storing them would clobber offset 0 or overflow small slots.
+                    if (agg_ty.structFieldIsComptime(fi, zcu)) continue;
                     const fty = agg_ty.fieldType(fi, zcu);
                     if (!fty.hasRuntimeBits(zcu)) continue;
                     const off = agg_ty.structFieldOffset(fi, zcu);

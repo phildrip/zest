@@ -7794,3 +7794,393 @@ test "zest-2m3.7: bitmask bt switches, sparse jump tables, and leaf error-helper
     try testing.expectError(error.Bad, p_err.run());
     try testing.expectEqual(@as(usize, 11), p_err.pos);
 }
+
+// ============================================================================
+// Stage3 Self-Host Regression: Read-Only Array Copy Dead Store Forwarding
+// ============================================================================
+
+const LimbBox = struct {
+    limbs: [5]u64,
+};
+
+noinline fn buildLimbBox(seed: u64) LimbBox {
+    var tmp: [5]u64 = undefined;
+    tmp[0] = seed +% 1;
+    tmp[1] = seed *% 3 +% 2;
+    tmp[2] = seed ^ 0x55aa;
+    tmp[3] = (seed >> 1) +% 7;
+    tmp[4] = seed +% 19;
+    // Copy local array into a single-field struct (SROA splits the struct alloc
+    // into a field `[5]u64` alloc, then Step 0.5 `eliminateReadOnlyArrayCopies`
+    // marks the copy alloc + store + load dead; Step 3 `forwardBody` must skip
+    // dead stores so it never forwards a deleted load ref into `aggregate_init`).
+    const boxed: LimbBox = .{ .limbs = tmp };
+    return boxed;
+}
+
+test "dataflow: read-only array copy elimination does not forward dead loads into aggregate_init" {
+    const Fe = std.crypto.ecc.Curve25519.Fe;
+    var x = Fe.one;
+    std.mem.doNotOptimizeAway(&x);
+    const y = x.sq();
+    try testing.expectEqual(Fe.one.limbs, y.limbs);
+
+    var two: Fe = .{ .limbs = .{ 2, 0, 0, 0, 0 } };
+    std.mem.doNotOptimizeAway(&two);
+    const four = two.sq();
+    const expected_four: Fe = .{ .limbs = .{ 4, 0, 0, 0, 0 } };
+    try testing.expectEqual(expected_four.limbs, four.limbs);
+
+    const eight = four.mul(two);
+    const expected_eight: Fe = .{ .limbs = .{ 8, 0, 0, 0, 0 } };
+    try testing.expectEqual(expected_eight.limbs, eight.limbs);
+
+    const box = buildLimbBox(42);
+    try testing.expectEqual(@as(u64, 43), box.limbs[0]);
+    try testing.expectEqual(@as(u64, 128), box.limbs[1]);
+    try testing.expectEqual(@as(u64, 42 ^ 0x55aa), box.limbs[2]);
+    try testing.expectEqual(@as(u64, 28), box.limbs[3]);
+    try testing.expectEqual(@as(u64, 61), box.limbs[4]);
+}
+
+noinline fn chainedArrayCopyForward(seed: u64) [5]u64 {
+    var a: [5]u64 = undefined;
+    a[0] = seed +% 1;
+    a[1] = seed +% 2;
+    a[2] = seed +% 3;
+    a[3] = seed +% 4;
+    a[4] = seed +% 5;
+    const b = a;
+    const c = b;
+    return c;
+}
+
+noinline fn chainedArrayCopyReverseAndPartialMut(seed: u64) [5]u64 {
+    // Declare `c` before `b` before `a` so `dst_alloc` indices are visited in reverse order (`c < b < a`).
+    var c: [5]u64 = undefined;
+    var b: [5]u64 = undefined;
+    var a: [5]u64 = .{ seed +% 1, seed +% 2, seed +% 3, seed +% 4, seed +% 5 };
+    b = a;
+    c = b;
+    // Mutate `a` after `c`'s copy: `b` cannot alias `a`, while `c` can still alias `b`.
+    a[0] +%= 10;
+    return .{ c[0] +% a[0], c[1], c[2], c[3], c[4] };
+}
+
+noinline fn subwordLoadAfterJoinAndDse(seed: u64, flag: bool) u64 {
+    var seed_box: u64 = seed;
+    if (flag) {
+        seed_box +%= 0x11223344;
+    } else {
+        seed_box +%= 0x55667788;
+    }
+    // `val` is a live `.load` after the `cond_br` join; `store(key, val)` is DSEd by the
+    // subsequent overwrite of `key`, leaving `val` referenced only in `prepend_before[hi_byte]`.
+    const val = seed_box;
+    var key: u64 = val;
+    const hi_byte = std.mem.asBytes(&key)[3];
+    key = seed ^ 0x1234;
+    return @as(u64, hi_byte) +% key;
+}
+
+noinline fn subwordSliceLenOnly(seed: u64, n: usize) usize {
+    var key: u64 = seed;
+    const s: []const u8 = std.mem.asBytes(&key)[0..n];
+    const sub = s[2..];
+    return sub.len;
+}
+
+test "dataflow: chained array copies, prepend_before live uses, and subword slice_len" {
+    const fwd = chainedArrayCopyForward(10);
+    try testing.expectEqual([5]u64{ 11, 12, 13, 14, 15 }, fwd);
+
+    const rev = chainedArrayCopyReverseAndPartialMut(10);
+    try testing.expectEqual([5]u64{ 32, 12, 13, 14, 15 }, rev);
+
+    const exp_t: u64 = ((@as(u64, 0x11223344 + 0x12345678) >> 24) & 0xff) +% (0x12345678 ^ 0x1234);
+    const exp_f: u64 = ((@as(u64, 0x55667788 + 0x12345678) >> 24) & 0xff) +% (0x12345678 ^ 0x1234);
+    try testing.expectEqual(exp_t, subwordLoadAfterJoinAndDse(0x12345678, true));
+    try testing.expectEqual(exp_f, subwordLoadAfterJoinAndDse(0x12345678, false));
+
+    try testing.expectEqual(@as(usize, 4), subwordSliceLenOnly(99, 6));
+}
+
+// ============================================================================
+// Stage3 Self-Host Regression: Comptime Fields in Structs & Tuples (Offset 0)
+// ============================================================================
+
+const ComptimeLast = struct {
+    a: u64,
+    b: u64,
+    comptime tag: u64 = 0xDEADBEEF_CAFEBABE,
+};
+
+const ComptimeMid = struct {
+    a: u64,
+    comptime tag: u64 = 0x11223344_55667788,
+    b: u64,
+};
+
+const ComptimeFirst = struct {
+    comptime label: *const [5:0]u8 = "hello",
+    a: u64,
+    b: u64,
+};
+
+noinline fn formatModuleArg(arena: std.mem.Allocator, name: []const u8, root_path: []const u8) ![]u8 {
+    return try arena.print("-M{s}={s}/{s}", .{ name, root_path, std.zig.build_zig_basename });
+}
+
+noinline fn buildComptimeLast(x: u64, y: u64) ComptimeLast {
+    return .{ .a = x, .b = y };
+}
+
+noinline fn buildComptimeMid(x: u64, y: u64) ComptimeMid {
+    return .{ .a = x, .b = y };
+}
+
+noinline fn buildComptimeFirst(x: u64, y: u64) ComptimeFirst {
+    return .{ .a = x, .b = y };
+}
+
+noinline fn constComptimeLast(flag: bool) ComptimeLast {
+    const c1: ComptimeLast = .{ .a = 0x1001, .b = 0x2002 };
+    const c2: ComptimeLast = .{ .a = 0x3003, .b = 0x4004 };
+    return if (flag) c1 else c2;
+}
+
+noinline fn passComptimeTuple(x: u64, y: u64) u64 {
+    return consumeComptimeTuple(.{ x, y, @as(u64, 0xBAD0_BAD0_BAD0_BAD0) });
+}
+
+noinline fn consumeComptimeTuple(t: anytype) u64 {
+    return t[0] *% 3 +% t[1] *% 5 +% t[2];
+}
+
+const SmallWithBigComptime = struct {
+    x: u32,
+    comptime big: [32]u8 = @splat(0xEE),
+};
+
+noinline fn buildSmallWithBigComptime(v: u32) SmallWithBigComptime {
+    return .{ .x = v };
+}
+
+noinline fn constSmallWithBigComptime(flag: bool) SmallWithBigComptime {
+    const a: SmallWithBigComptime = .{ .x = 0x12345678 };
+    const b: SmallWithBigComptime = .{ .x = 0x87654321 };
+    return if (flag) a else b;
+}
+
+const NestedComptimeOuter = struct {
+    inner: ComptimeLast,
+    comptime prefix: *const [6:0]u8 = "nested",
+    tail: u64,
+};
+
+noinline fn buildNestedComptime(a: u64, b: u64, tail: u64) NestedComptimeOuter {
+    return .{ .inner = .{ .a = a, .b = b }, .tail = tail };
+}
+
+noinline fn constNestedComptime(flag: bool) NestedComptimeOuter {
+    const x: NestedComptimeOuter = .{ .inner = .{ .a = 10, .b = 20 }, .tail = 30 };
+    const y: NestedComptimeOuter = .{ .inner = .{ .a = 40, .b = 50 }, .tail = 60 };
+    return if (flag) x else y;
+}
+
+const ConstTupleWithComptime = struct { u64, comptime []const u8 = "comptime_elem", u64 };
+
+noinline fn constTupleComptime(flag: bool) ConstTupleWithComptime {
+    const t1: ConstTupleWithComptime = .{ 0xAAA1, "comptime_elem", 0xBBB1 };
+    const t2: ConstTupleWithComptime = .{ 0xAAA2, "comptime_elem", 0xBBB2 };
+    return if (flag) t1 else t2;
+}
+
+test "lower_air: comptime fields in structs and tuples must not clobber offset 0" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const formatted = try formatModuleArg(
+        arena_state.allocator(),
+        "test/standalone/simple",
+        "test/standalone/simple",
+    );
+    try testing.expectEqualStrings("-Mtest/standalone/simple=test/standalone/simple/build.zig", formatted);
+
+    const last = buildComptimeLast(0x1111, 0x2222);
+    try testing.expectEqual(@as(u64, 0x1111), last.a);
+    try testing.expectEqual(@as(u64, 0x2222), last.b);
+    try testing.expectEqual(@as(u64, 0xDEADBEEF_CAFEBABE), last.tag);
+
+    const mid = buildComptimeMid(0x3333, 0x4444);
+    try testing.expectEqual(@as(u64, 0x3333), mid.a);
+    try testing.expectEqual(@as(u64, 0x4444), mid.b);
+    try testing.expectEqual(@as(u64, 0x11223344_55667788), mid.tag);
+
+    const first = buildComptimeFirst(0x5555, 0x6666);
+    try testing.expectEqual(@as(u64, 0x5555), first.a);
+    try testing.expectEqual(@as(u64, 0x6666), first.b);
+    try testing.expectEqualStrings("hello", first.label);
+
+    const c_true = constComptimeLast(true);
+    try testing.expectEqual(@as(u64, 0x1001), c_true.a);
+    try testing.expectEqual(@as(u64, 0x2002), c_true.b);
+    const c_false = constComptimeLast(false);
+    try testing.expectEqual(@as(u64, 0x3003), c_false.a);
+    try testing.expectEqual(@as(u64, 0x4004), c_false.b);
+
+    try testing.expectEqual(@as(u64, 7 * 3 + 11 * 5 + 0xBAD0_BAD0_BAD0_BAD0), passComptimeTuple(7, 11));
+
+    const sb = buildSmallWithBigComptime(0xCAFE_BABE);
+    try testing.expectEqual(@as(u32, 0xCAFE_BABE), sb.x);
+    try testing.expectEqual(@as(u8, 0xEE), sb.big[31]);
+    try testing.expectEqual(@as(u32, 0x12345678), constSmallWithBigComptime(true).x);
+    try testing.expectEqual(@as(u32, 0x87654321), constSmallWithBigComptime(false).x);
+
+    const nested_rt = buildNestedComptime(111, 222, 333);
+    try testing.expectEqual(@as(u64, 111), nested_rt.inner.a);
+    try testing.expectEqual(@as(u64, 222), nested_rt.inner.b);
+    try testing.expectEqual(@as(u64, 333), nested_rt.tail);
+    try testing.expectEqualStrings("nested", nested_rt.prefix);
+
+    const nested_ct = constNestedComptime(true);
+    try testing.expectEqual(@as(u64, 10), nested_ct.inner.a);
+    try testing.expectEqual(@as(u64, 20), nested_ct.inner.b);
+    try testing.expectEqual(@as(u64, 30), nested_ct.tail);
+    const nested_cf = constNestedComptime(false);
+    try testing.expectEqual(@as(u64, 40), nested_cf.inner.a);
+    try testing.expectEqual(@as(u64, 50), nested_cf.inner.b);
+    try testing.expectEqual(@as(u64, 60), nested_cf.tail);
+
+    const ct1 = constTupleComptime(true);
+    try testing.expectEqual(@as(u64, 0xAAA1), ct1[0]);
+    try testing.expectEqualStrings("comptime_elem", ct1[1]);
+    try testing.expectEqual(@as(u64, 0xBBB1), ct1[2]);
+    const ct2 = constTupleComptime(false);
+    try testing.expectEqual(@as(u64, 0xAAA2), ct2[0]);
+    try testing.expectEqual(@as(u64, 0xBBB2), ct2[2]);
+}
+
+// ============================================================================
+// Stage3 Self-Host Regression: LICM Hoisting From Dead Tail After Folded Branch
+// ============================================================================
+
+const MiniLldErr = struct {
+    msg: []const u8,
+    context_lines: []const []const u8 = &.{},
+};
+
+const MiniDiags = struct {
+    gpa: std.mem.Allocator,
+    lld: std.ArrayList(MiniLldErr) = .empty,
+
+    // Mirrors `link.Diags.parseLldStderr`: inlining `mem.splitSequence(..., "\n")`
+    // inside a loop folds `if (delimiter.len == 1) return ...;` to a terminating
+    // folded `cond_br`, leaving dead unrewritten tail instructions referencing
+    // deleted loads. LICM (`hoistFromLoopBody`) must stop at terminating folded
+    // branches / flattened blocks and never hoist zombie instructions from dead tails.
+    noinline fn parseLldLike(
+        diags: *MiniDiags,
+        prefix: []const u8,
+        stderr: []const u8,
+    ) std.mem.Allocator.Error!void {
+        const gpa = diags.gpa;
+        var context_lines: std.ArrayList([]const u8) = .empty;
+        defer context_lines.deinit(gpa);
+
+        var current_err: ?*MiniLldErr = null;
+        var lines = std.mem.splitSequence(u8, stderr, "\n");
+        while (lines.next()) |line| {
+            if (line.len > prefix.len + ":".len and
+                std.mem.eql(u8, line[0..prefix.len], prefix) and line[prefix.len] == ':')
+            {
+                if (current_err) |err| {
+                    err.context_lines = try context_lines.toOwnedSlice(gpa);
+                }
+                var split = std.mem.splitSequence(u8, line, "error: ");
+                _ = split.first();
+                try diags.lld.ensureUnusedCapacity(gpa, 1);
+                const duped_msg = try std.fmt.allocPrint(gpa, "{s}: {s}", .{ prefix, split.rest() });
+                current_err = diags.lld.addOneAssumeCapacity();
+                current_err.?.* = .{ .msg = duped_msg };
+            } else if (current_err != null) {
+                const context_prefix = ">>> ";
+                var trimmed = std.mem.trimEnd(u8, line, &std.ascii.whitespace);
+                if (std.mem.startsWith(u8, trimmed, context_prefix)) {
+                    trimmed = trimmed[context_prefix.len..];
+                }
+                if (trimmed.len > 0) {
+                    try context_lines.ensureUnusedCapacity(gpa, 1);
+                    context_lines.appendAssumeCapacity(try gpa.dupe(u8, trimmed));
+                }
+            }
+        }
+        if (current_err) |err| {
+            err.context_lines = try context_lines.toOwnedSlice(gpa);
+        }
+    }
+};
+
+test "dataflow LICM: never hoist zombie instructions from dead tail after folded branch" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var diags: MiniDiags = .{ .gpa = arena_state.allocator() };
+    try diags.parseLldLike(
+        "ld.lld",
+        "ld.lld: error: undefined symbol: foo\n>>> referenced by main.zig\nld.lld: error: dup\n>>> bar\n",
+    );
+    try testing.expectEqual(@as(usize, 2), diags.lld.items.len);
+    try testing.expectEqualStrings("ld.lld: undefined symbol: foo", diags.lld.items[0].msg);
+    try testing.expectEqual(@as(usize, 1), diags.lld.items[0].context_lines.len);
+    try testing.expectEqualStrings("referenced by main.zig", diags.lld.items[0].context_lines[0]);
+    try testing.expectEqualStrings("ld.lld: dup", diags.lld.items[1].msg);
+    try testing.expectEqual(@as(usize, 1), diags.lld.items[1].context_lines.len);
+    try testing.expectEqualStrings("bar", diags.lld.items[1].context_lines[0]);
+}
+
+noinline fn dataflowNoReturnHelper() noreturn {
+    @panic("unexpected noreturn helper call");
+}
+
+inline fn dataflowEmptyInlineBlock() void {
+    const empty_blk: void = blk: {
+        break :blk;
+    };
+    _ = empty_blk;
+}
+
+// Exercises `BodyTermState` (`.empty` / `.fallthrough` / `.terminated`) and
+// `isHardTerminator` vs `isTerminatorOrNoReturn` across all post-Step-3 walkers:
+// a loop containing a runtime-stored flag folded by dataflow into a constant branch
+// with a `noreturn` `.call` (which in ReleaseSafe has a trailing safety check and
+// in ReleaseFast terminates directly), an empty flattened block, and a dead tail
+// referencing loop-invariant slice ops that must not be hoisted.
+noinline fn dataflowNoReturnInFoldedLoop(items: []const u8, trigger_abort: bool) usize {
+    var delim: []const u8 = "\n";
+    _ = &delim;
+    var acc: usize = 0;
+    for (items) |b| {
+        if (trigger_abort) {
+            const flag = delim.len == 1;
+            const res: usize = blk: {
+                if (flag) {
+                    dataflowEmptyInlineBlock();
+                    dataflowNoReturnHelper();
+                }
+                break :blk b;
+            };
+            // Dead tail when `flag` folds to `true` after flattening `blk`.
+            acc += res + delim.len + items.len;
+        } else {
+            dataflowEmptyInlineBlock();
+            acc += b + items.len;
+        }
+    }
+    return acc;
+}
+
+test "dataflow: BodyTermState noreturn call and empty flattened block inside loop" {
+    const data = "abcd";
+    const got = dataflowNoReturnInFoldedLoop(data, false);
+    const expected: usize = ('a' + 4) + ('b' + 4) + ('c' + 4) + ('d' + 4);
+    try testing.expectEqual(expected, got);
+}

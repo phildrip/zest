@@ -1469,7 +1469,9 @@ fn emitFieldLoad(
     const pt = ctx.pt;
     const zcu = pt.zcu;
     const field_ty = cand.struct_ty.fieldType(fi, zcu);
-    if (!field_ty.hasRuntimeBits(zcu)) {
+    // Comptime fields carry zero runtime storage and report `structFieldOffset == 0`
+    // even when their field type has `hasRuntimeBits(zcu) == true`.
+    if (cand.struct_ty.structFieldIsComptime(fi, zcu) or !field_ty.hasRuntimeBits(zcu)) {
         const opv = (try cand.struct_ty.structFieldValueComptime(pt, fi)).?;
         return Air.internedToRef(opv.toIntern());
     }
