@@ -243,7 +243,7 @@ fn unwrapPtrCastAndBitCast(air: *const Air, ref: Air.Inst.Ref) Air.Inst.Ref {
 }
 
 fn isBytePtr(zcu: *const Zcu, ty: Type) bool {
-    if (ty.zigTypeTag(zcu) != .pointer) return false;
+    if (!fold.isPlainPtr(zcu, ty)) return false;
     if (ty.isVolatilePtr(zcu)) return false;
     if (ty.ptrAddressSpace(zcu) != .generic) return false;
     const size = ty.ptrSize(zcu);

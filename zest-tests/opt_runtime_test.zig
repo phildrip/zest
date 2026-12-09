@@ -8184,3 +8184,72 @@ test "dataflow: BodyTermState noreturn call and empty flattened block inside loo
     const expected: usize = ('a' + 4) + ('b' + 4) + ('c' + 4) + ('d' + 4);
     try testing.expectEqual(expected, got);
 }
+
+// ============================================================================
+// Cluster A (@Vector / SIMD & Cross-Error-Set Folding) Regressions (zest-f35.1)
+// ============================================================================
+
+fn splatInlineHelper(comptime N: comptime_int, v: anytype) @TypeOf(v) {
+    const T = @TypeOf(v);
+    var vec: @Vector(N, T) = @splat(v);
+    _ = &vec;
+    const arr: [N]T = vec;
+    return arr[N - 1];
+}
+
+noinline fn testVectorPtrCastDistinctLanes(init: @Vector(4, i32)) @Vector(4, i32) {
+    var v = init;
+    // Distinct comptime lane stores & reads emit `ptr_cast(*align(4:0:4:<lane>) i32, &v)`.
+    // Dataflow's `addr_loads` / `const_alias_of` must never alias distinct `vector_index`es!
+    v[2] = 42;
+    const lane1 = v[1];
+    v[3] = -364;
+    const lane2 = v[2];
+    const lane0 = v[0];
+    return .{ lane0, lane1, lane2, v[3] };
+}
+
+noinline fn testCrossErrorSetConstFold() bool {
+    const BigErr = error{ Alpha, Beta, Gamma };
+    var err: BigErr = BigErr.Beta;
+    _ = &err;
+    const narrowed = switch (err) {
+        error.Alpha => unreachable,
+        error.Beta => error.Beta,
+        error.Gamma => error.Gamma,
+    };
+    // `narrowed` has type `error{Beta, Gamma}` while `error.Beta` has type `error{Beta}`;
+    // constant `cmp_eq` / `cmp_neq` / `switch_br` must compare error names, not InternPool indices.
+    const eq_ok = narrowed == error.Beta;
+    const neq_ok = narrowed != error.Gamma;
+    const any_e: anyerror = narrowed;
+    const sw_ok = switch (any_e) {
+        error.Beta => true,
+        else => false,
+    };
+    return eq_ok and neq_ok and sw_ok;
+}
+
+test "zest-f35.1: vector-index ptr_cast aliasing, inlined 1-elem/N-elem @splat, and cross-error-set folding" {
+    // 1. Vector element ptr_cast with distinct vector_index values (load CSE & store-to-load DSE).
+    var v2: @Vector(2, u8) = .{ 0x12, 0x34 };
+    _ = &v2;
+    const p0: *const u8 = @ptrCast(&v2[0]);
+    _ = p0;
+    try testing.expectEqual(@as(u8, 0x12), v2[0]);
+    try testing.expectEqual(@as(u8, 0x34), v2[1]);
+    try testing.expectEqual(@Vector(4, i32){ 1, 5, 42, -364 }, testVectorPtrCastDistinctLanes(.{ 1, 5, 3, 9 }));
+
+    // 2. Inlined constant `@splat` (N=1 lowers to `bit_cast(@Vector(1, T), imm)`, N=16 lowers to `.splat`).
+    try testing.expectEqual(@as(u8, 0xEE), splatInlineHelper(1, @as(u8, 0xEE)));
+    try testing.expectEqual(@as(u16, 0xBEEF), splatInlineHelper(1, @as(u16, 0xBEEF)));
+    try testing.expectEqual(@as(u32, 0xDEADBEEF), splatInlineHelper(1, @as(u32, 0xDEADBEEF)));
+    try testing.expectEqual(@as(u64, 0xCAFEF00DDEADBEEF), splatInlineHelper(1, @as(u64, 0xCAFEF00DDEADBEEF)));
+    try testing.expectEqual(@as(f32, 3.1415), splatInlineHelper(1, @as(f32, 3.1415)));
+    try testing.expectEqual(@as(f64, 3.1415), splatInlineHelper(1, @as(f64, 3.1415)));
+    try testing.expectEqual(@as(u8, 0xEE), splatInlineHelper(16, @as(u8, 0xEE)));
+    try testing.expectEqual(@as(f64, 3.1415), splatInlineHelper(2, @as(f64, 3.1415)));
+
+    // 3. Cross-error-set constant `cmp_eq`, `cmp_neq`, and `switch_br`.
+    try testing.expect(testCrossErrorSetConstFold());
+}

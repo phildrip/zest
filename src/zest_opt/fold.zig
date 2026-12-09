@@ -29,6 +29,19 @@ pub fn isWeakExternPtr(ip: *const InternPool, idx: InternPool.Index) bool {
     };
 }
 
+/// Returns true iff `ptr_ty` is a non-packed, non-vector-indexed pointer.
+/// Pointers with `packed_offset.host_size != 0`, `packed_offset.bit_offset != 0`, or
+/// `flags.vector_index != .none` encode an address or lane adjustment in the pointer
+/// type itself rather than in a separate address-computation instruction, so they must
+/// never be aliased to byte offset 0 of their base pointer.
+pub fn isPlainPtr(zcu: *const Zcu, ptr_ty: Type) bool {
+    if (ptr_ty.zigTypeTag(zcu) != .pointer) return false;
+    const info = ptr_ty.ptrInfo(zcu);
+    return info.packed_offset.host_size == 0 and
+        info.packed_offset.bit_offset == 0 and
+        info.flags.vector_index == .none;
+}
+
 pub fn isConcreteIntKey(ip: *const InternPool, idx: InternPool.Index) bool {
     return ip.indexToKey(idx) == .int;
 }
@@ -48,7 +61,10 @@ pub fn tryMatchConstSwitch(opt: *const DataflowCtx, sw: Air.UnwrappedSwitch) All
     const op_ip = sw.operand.toInterned() orelse return null;
     if (op_ip == .undef or op_ip == .unreachable_value or ip.isUndef(op_ip)) return null;
 
-    const is_exact_only = (op_ip == .bool_true or op_ip == .bool_false or ip.indexToKey(op_ip) == .err);
+    const op_key = ip.indexToKey(op_ip);
+    const is_bool = op_ip == .bool_true or op_ip == .bool_false;
+    const is_err = op_key == .err;
+    const is_exact_only = is_bool or is_err;
     if (!is_exact_only and !isConcreteComparableIntOrEnum(ip, op_ip)) return null;
 
     const op_val = Value.fromInterned(op_ip);
@@ -56,8 +72,14 @@ pub fn tryMatchConstSwitch(opt: *const DataflowCtx, sw: Air.UnwrappedSwitch) All
     while (it.next()) |case| {
         for (case.items) |item_ref| {
             const item_ip = item_ref.toInterned() orelse return null;
-            if (is_exact_only) {
+            if (is_bool) {
                 if (item_ip == op_ip) return .{ .switch_case = case.idx };
+            } else if (is_err) {
+                // Compare interned error names rather than InternPool indices so error values
+                // from distinct error-set types (e.g. `anyerror` vs `error{A,B}`) match properly.
+                const item_key = ip.indexToKey(item_ip);
+                if (item_key != .err) return null;
+                if (item_key.err.name == op_key.err.name) return .{ .switch_case = case.idx };
             } else {
                 if (!isConcreteComparableIntOrEnum(ip, item_ip)) return null;
                 if (op_val.order(Value.fromInterned(item_ip), zcu) == .eq) {
@@ -625,10 +647,16 @@ pub fn tryFoldAlgebraic(opt: *const DataflowCtx, inst: Air.Inst.Index) Allocator
                             return if (res) .bool_true else .bool_false;
                         }
                     } else if (zig_tag == .error_set) {
-                        if (ip.indexToKey(lhs_ip) == .err and ip.indexToKey(rhs_ip) == .err) {
+                        const lhs_key = ip.indexToKey(lhs_ip);
+                        const rhs_key = ip.indexToKey(rhs_ip);
+                        if (lhs_key == .err and rhs_key == .err) {
+                            // Compare error names rather than InternPool indices: two error values
+                            // with different error-set types (e.g. `error{A,B}` vs `error{A}`) have
+                            // distinct InternPool indices even when they denote the same error.
+                            const same_err = lhs_key.err.name == rhs_key.err.name;
                             const res = switch (cmp_op) {
-                                .eq => lhs_ip == rhs_ip,
-                                .neq => lhs_ip != rhs_ip,
+                                .eq => same_err,
+                                .neq => !same_err,
                                 else => return null,
                             };
                             return if (res) .bool_true else .bool_false;
@@ -937,6 +965,26 @@ pub fn tryFoldAlgebraic(opt: *const DataflowCtx, inst: Air.Inst.Index) Allocator
                     }
                 }
             }
+            // Sema lowers 1-element `@splat` to `bit_cast(@Vector(1, T), scalar)` and always
+            // folds constant operands during analysis, so x86_64 codegen does not expect a
+            // constant scalar immediate on `bit_cast(@Vector(1, T), imm)`. Fold both directions
+            // between `T` and `@Vector(1, T)` when inlining exposes a constant operand.
+            if (ty_op.operand.toInterned()) |op_ip| {
+                const op_val = Value.fromInterned(op_ip);
+                if (ty_op.ty.zigTypeTag(zcu) == .vector and
+                    ty_op.ty.vectorLen(zcu) == 1 and
+                    ty_op.ty.childType(zcu).toIntern() == src_ty.toIntern())
+                {
+                    return Air.Inst.Ref.fromValue(try opt.pt.aggregateSplatValue(ty_op.ty, op_val));
+                }
+                if (src_ty.zigTypeTag(zcu) == .vector and
+                    src_ty.vectorLen(zcu) == 1 and
+                    src_ty.childType(zcu).toIntern() == ty_op.ty.toIntern())
+                {
+                    if (op_val.isUndef(zcu)) return try opt.pt.undefRef(ty_op.ty);
+                    return Air.Inst.Ref.fromValue(try op_val.elemValue(opt.pt, 0));
+                }
+            }
             if (ty_op.ty.zigTypeTag(zcu) == .int and src_ty.zigTypeTag(zcu) == .int) {
                 const dst_info = ty_op.ty.intInfo(zcu);
                 const src_info = src_ty.intInfo(zcu);
@@ -1211,7 +1259,10 @@ pub fn resolveConstPtrAggregate(zcu: *const Zcu, air: *const Air, ptr_ref: Air.I
             const tag = air.instructions.items(.tag)[@backingInt(idx)];
             if (tag == .ptr_cast) {
                 const ty_op = air.instructions.items(.data)[@backingInt(idx)].ty_op;
-                if (ty_op.ty.zigTypeTag(zcu) == .pointer and
+                // Only strip plain (non-packed, non-vector-indexed) const pointer casts;
+                // packed/vector-indexed casts encode a bit offset or SIMD lane index in the type.
+                if (isPlainPtr(zcu, ty_op.ty) and
+                    isPlainPtr(zcu, air.typeOf(ty_op.operand, ip)) and
                     ty_op.ty.isConstPtr(zcu) and
                     !ty_op.ty.isVolatilePtr(zcu))
                 {
@@ -1223,7 +1274,7 @@ pub fn resolveConstPtrAggregate(zcu: *const Zcu, air: *const Air, ptr_ref: Air.I
         }
         const ptr_ip = cur.toInterned() orelse return null;
         const ptr_ty = air.typeOf(cur, ip);
-        if (ptr_ty.zigTypeTag(zcu) != .pointer or !ptr_ty.isConstPtr(zcu) or ptr_ty.isVolatilePtr(zcu)) {
+        if (!isPlainPtr(zcu, ptr_ty) or !ptr_ty.isConstPtr(zcu) or ptr_ty.isVolatilePtr(zcu)) {
             return null;
         }
         return resolveConstPtrIp(ip, ptr_ip, 0);

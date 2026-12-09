@@ -18,6 +18,7 @@ const Type = @import("../Type.zig");
 const Zcu = @import("../Zcu.zig");
 
 const air_walk = @import("air_walk.zig");
+const fold = @import("fold.zig");
 
 pub const max_sroa_fields: usize = 8;
 const max_sroa_rounds: u32 = 4;
@@ -448,7 +449,7 @@ fn scanBody(ctx: *SroaCtx, body: []const Air.Inst.Index) Allocator.Error!void {
                     !ty_op.ty.isVolatilePtr(zcu) and
                     ty_op.ty.ptrAddressSpace(zcu) == .generic)
                 {
-                    if (ty_op.ty.ptrSize(zcu) == .one) {
+                    if (fold.isPlainPtr(zcu, ty_op.ty) and ty_op.ty.ptrSize(zcu) == .one) {
                         if (ctx.resolveCandidateBase(ty_op.operand)) |alloc_idx| {
                             const info = ctx.candidates.get(alloc_idx).?;
                             if (ty_op.ty.childType(zcu).toIntern() == info.struct_ty.toIntern()) {
@@ -2805,7 +2806,7 @@ fn tryRegisterAggInitStore(ctx: *StructBlockCtx, store_inst: Air.Inst.Index, lhs
     const dst_ptr_ty = ctx.air.typeOf(lhs, ip);
     if (dst_ptr_ty.zigTypeTag(zcu) != .pointer or dst_ptr_ty.ptrSize(zcu) != .one) return;
     if (dst_ptr_ty.isVolatilePtr(zcu) or dst_ptr_ty.isConstPtr(zcu)) return;
-    if (dst_ptr_ty.ptrInfo(zcu).packed_offset.host_size != 0) return;
+    if (!fold.isPlainPtr(zcu, dst_ptr_ty)) return;
 
     const struct_ty = dst_ptr_ty.childType(zcu);
     if (struct_ty.toIntern() != ctx.air.typeOfIndex(agg_idx, ip).toIntern()) return;
@@ -2873,9 +2874,8 @@ fn emitStructBlockBrStores(
             } else if (rhs_tag == .array_to_slice) {
                 const arr_ptr_ref = ctx.resolveRepl(ctx.air.instructions.items(.data)[rhs_bi].ty_op.operand);
                 const arr_ptr_ty = ctx.air.typeOf(arr_ptr_ref, ip);
-                if (arr_ptr_ty.zigTypeTag(zcu) == .pointer and arr_ptr_ty.ptrSize(zcu) == .one and
-                    !arr_ptr_ty.isVolatilePtr(zcu) and !cand.field_tys[0].isVolatilePtr(zcu) and
-                    arr_ptr_ty.ptrInfo(zcu).packed_offset.host_size == 0)
+                if (fold.isPlainPtr(zcu, arr_ptr_ty) and arr_ptr_ty.ptrSize(zcu) == .one and
+                    !arr_ptr_ty.isVolatilePtr(zcu) and !cand.field_tys[0].isVolatilePtr(zcu))
                 {
                     const arr_ty = arr_ptr_ty.childType(zcu);
                     if (arr_ty.zigTypeTag(zcu) == .array) {

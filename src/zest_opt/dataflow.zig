@@ -476,6 +476,7 @@ pub fn runDataflowPass(
             src_u_ptr_info.flags.is_const = true;
             src_u_ptr_info.sentinel = .none;
             src_u_ptr_info.packed_offset = .{ .host_size = 0, .bit_offset = 0 };
+            src_u_ptr_info.flags.vector_index = .none;
             src_u_ptr_info.child = u_ty.toIntern();
             const src_u_ptr_ty = try opt.pt.ptrType(src_u_ptr_info);
 
@@ -485,6 +486,7 @@ pub fn runDataflowPass(
             dst_u_ptr_info.flags.is_const = false;
             dst_u_ptr_info.sentinel = .none;
             dst_u_ptr_info.packed_offset = .{ .host_size = 0, .bit_offset = 0 };
+            dst_u_ptr_info.flags.vector_index = .none;
             dst_u_ptr_info.child = u_ty.toIntern();
             const dst_u_ptr_ty = try opt.pt.ptrType(dst_u_ptr_info);
 
@@ -1414,11 +1416,13 @@ fn scanEscapesBody(opt: *DataflowCtx, body: []const Air.Inst.Index) Allocator.Er
                     if (res_ty.zigTypeTag(zcu) == .pointer and
                         res_ty.ptrSize(zcu) == .one and
                         !res_ty.isVolatilePtr(zcu) and
+                        res_ty.ptrInfo(zcu).flags.vector_index == .none and
                         res_ty.childType(zcu).hasRuntimeBits(zcu))
                     {
                         const base_ptr_ty = opt.air.typeOf(base_ref, &zcu.intern_pool);
                         if (base_ptr_ty.zigTypeTag(zcu) == .pointer and
-                            base_ptr_ty.ptrSize(zcu) == .one)
+                            base_ptr_ty.ptrSize(zcu) == .one and
+                            base_ptr_ty.ptrInfo(zcu).flags.vector_index == .none)
                         {
                             const base_agg_ty = base_ptr_ty.childType(zcu);
                             if (base_agg_ty.zigTypeTag(zcu) == .@"struct" and
@@ -1469,7 +1473,7 @@ fn scanEscapesBody(opt: *DataflowCtx, body: []const Air.Inst.Index) Allocator.Er
                     opt.promotable.unset(@backingInt(op_idx));
                     if (opt.const_alias_of.get(op_idx)) |a| opt.promotable.unset(@backingInt(a));
 
-                    if (res_ty.zigTypeTag(zcu) == .pointer and
+                    if (fold.isPlainPtr(zcu, res_ty) and
                         res_ty.ptrSize(zcu) == .one and
                         !res_ty.isVolatilePtr(zcu) and
                         res_ty.childType(zcu).hasRuntimeBits(zcu))
@@ -1509,7 +1513,7 @@ fn scanEscapesBody(opt: *DataflowCtx, body: []const Air.Inst.Index) Allocator.Er
                         if (fk.field != null and fk.elem == null) {
                             if (fold.getConstU64(zcu, extra.rhs)) |elem_idx| {
                                 if (elem_idx <= std.math.maxInt(u32) and
-                                    ty_pl.ty.zigTypeTag(zcu) == .pointer and
+                                    fold.isPlainPtr(zcu, ty_pl.ty) and
                                     ty_pl.ty.ptrSize(zcu) == .one and
                                     !ty_pl.ty.isVolatilePtr(zcu) and
                                     ty_pl.ty.childType(zcu).hasRuntimeBits(zcu))
@@ -1682,68 +1686,71 @@ fn scanEscapesBody(opt: *DataflowCtx, body: []const Air.Inst.Index) Allocator.Er
             },
             .ptr_cast => {
                 const ty_op = datas[@backingInt(inst)].ty_op;
-                if (ty_op.operand.toIndexAllowNone()) |op_idx| {
-                    const base_alloc: ?Air.Inst.Index = if (opt.promotable.isSet(@backingInt(op_idx)) or opt.field_promotable.isSet(@backingInt(op_idx)))
-                        op_idx
-                    else
-                        opt.const_alias_of.get(op_idx);
-                    if (base_alloc) |alloc_idx| {
-                        const alloc_ptr_ty = datas[@backingInt(alloc_idx)].ty;
-                        if (ty_op.ty.zigTypeTag(zcu) == .pointer and
-                            ty_op.ty.ptrSize(zcu) == .one and
-                            ty_op.ty.isConstPtr(zcu) and
-                            !ty_op.ty.isVolatilePtr(zcu) and
-                            ty_op.ty.childType(zcu).toIntern() == alloc_ptr_ty.childType(zcu).toIntern())
-                        {
-                            try opt.const_alias_of.put(opt.gpa, inst, alloc_idx);
-                            continue;
-                        }
-                    }
-                    const base_param: ?Air.Inst.Index = if (opt.zest_param_ptrs.contains(op_idx))
-                        op_idx
-                    else
-                        opt.zest_param_alias_of.get(op_idx);
-                    if (base_param) |param_idx| {
-                        const param_ptr_ty = datas[@backingInt(param_idx)].arg.ty;
-                        if (ty_op.ty.zigTypeTag(zcu) == .pointer and
-                            ty_op.ty.ptrSize(zcu) == .one and
-                            ty_op.ty.isConstPtr(zcu) and
-                            !ty_op.ty.isVolatilePtr(zcu) and
-                            ty_op.ty.childType(zcu).toIntern() == param_ptr_ty.childType(zcu).toIntern())
-                        {
-                            try opt.zest_param_alias_of.put(opt.gpa, inst, param_idx);
-                            continue;
-                        }
-                    }
-                    if (opt.field_ptr_of.get(op_idx)) |fk| {
-                        const src_ptr_ty = opt.air.typeOfIndex(op_idx, &zcu.intern_pool);
-                        if (ty_op.ty.zigTypeTag(zcu) == .pointer and
-                            ty_op.ty.ptrSize(zcu) == .one and
-                            ty_op.ty.isConstPtr(zcu) and
-                            !ty_op.ty.isVolatilePtr(zcu) and
-                            ty_op.ty.childType(zcu).toIntern() == src_ptr_ty.childType(zcu).toIntern())
-                        {
-                            try opt.field_ptr_of.put(opt.gpa, inst, fk);
-                            continue;
-                        }
-                    }
-                    // Byte-reinterpretation of a promotable scalar integer `.alloc`
-                    // (e.g. `std.mem.asBytes(&key)` -> `*[8]u8` / `*const [8]u8` / `[*]const u8` / `*align(1) const [4]u8`).
-                    // Any write or escaping use through the derived pointer unsets `promotable[alloc]`.
-                    if (ty_op.ty.zigTypeTag(zcu) == .pointer and
-                        ty_op.ty.ptrSize(zcu) != .slice and
-                        !ty_op.ty.isVolatilePtr(zcu))
-                    {
-                        if (opt.subword_ptr_of.get(op_idx)) |sp| {
-                            try opt.subword_ptr_of.put(opt.gpa, inst, sp);
-                            continue;
-                        }
+                // Only plain (non-packed, non-vector-indexed) pointers may alias an `.alloc`,
+                // Zest param, struct field, or sub-word view at byte offset 0. Packed/vector-indexed
+                // `ptr_cast`s encode a bit offset or lane index in the pointer type itself.
+                if (fold.isPlainPtr(zcu, ty_op.ty)) {
+                    if (ty_op.operand.toIndexAllowNone()) |op_idx| {
+                        const base_alloc: ?Air.Inst.Index = if (opt.promotable.isSet(@backingInt(op_idx)) or opt.field_promotable.isSet(@backingInt(op_idx)))
+                            op_idx
+                        else
+                            opt.const_alias_of.get(op_idx);
                         if (base_alloc) |alloc_idx| {
-                            if (opt.promotable.isSet(@backingInt(alloc_idx)) and
-                                isSubwordScalarAlloc(zcu, datas[@backingInt(alloc_idx)].ty) != null)
+                            const alloc_ptr_ty = datas[@backingInt(alloc_idx)].ty;
+                            if (ty_op.ty.ptrSize(zcu) == .one and
+                                ty_op.ty.isConstPtr(zcu) and
+                                !ty_op.ty.isVolatilePtr(zcu) and
+                                ty_op.ty.childType(zcu).toIntern() == alloc_ptr_ty.childType(zcu).toIntern())
                             {
-                                try opt.subword_ptr_of.put(opt.gpa, inst, .{ .alloc = alloc_idx, .byte_off = 0 });
+                                try opt.const_alias_of.put(opt.gpa, inst, alloc_idx);
                                 continue;
+                            }
+                        }
+                        const base_param: ?Air.Inst.Index = if (opt.zest_param_ptrs.contains(op_idx))
+                            op_idx
+                        else
+                            opt.zest_param_alias_of.get(op_idx);
+                        if (base_param) |param_idx| {
+                            const param_ptr_ty = datas[@backingInt(param_idx)].arg.ty;
+                            if (fold.isPlainPtr(zcu, param_ptr_ty) and
+                                ty_op.ty.ptrSize(zcu) == .one and
+                                ty_op.ty.isConstPtr(zcu) and
+                                !ty_op.ty.isVolatilePtr(zcu) and
+                                ty_op.ty.childType(zcu).toIntern() == param_ptr_ty.childType(zcu).toIntern())
+                            {
+                                try opt.zest_param_alias_of.put(opt.gpa, inst, param_idx);
+                                continue;
+                            }
+                        }
+                        if (opt.field_ptr_of.get(op_idx)) |fk| {
+                            const src_ptr_ty = opt.air.typeOfIndex(op_idx, &zcu.intern_pool);
+                            if (fold.isPlainPtr(zcu, src_ptr_ty) and
+                                ty_op.ty.ptrSize(zcu) == .one and
+                                ty_op.ty.isConstPtr(zcu) and
+                                !ty_op.ty.isVolatilePtr(zcu) and
+                                ty_op.ty.childType(zcu).toIntern() == src_ptr_ty.childType(zcu).toIntern())
+                            {
+                                try opt.field_ptr_of.put(opt.gpa, inst, fk);
+                                continue;
+                            }
+                        }
+                        // Byte-reinterpretation of a promotable scalar integer `.alloc`
+                        // (e.g. `std.mem.asBytes(&key)` -> `*[8]u8` / `*const [8]u8` / `[*]const u8` / `*align(1) const [4]u8`).
+                        // Any write or escaping use through the derived pointer unsets `promotable[alloc]`.
+                        if (ty_op.ty.ptrSize(zcu) != .slice and
+                            !ty_op.ty.isVolatilePtr(zcu))
+                        {
+                            if (opt.subword_ptr_of.get(op_idx)) |sp| {
+                                try opt.subword_ptr_of.put(opt.gpa, inst, sp);
+                                continue;
+                            }
+                            if (base_alloc) |alloc_idx| {
+                                if (opt.promotable.isSet(@backingInt(alloc_idx)) and
+                                    isSubwordScalarAlloc(zcu, datas[@backingInt(alloc_idx)].ty) != null)
+                                {
+                                    try opt.subword_ptr_of.put(opt.gpa, inst, .{ .alloc = alloc_idx, .byte_off = 0 });
+                                    continue;
+                                }
                             }
                         }
                     }
@@ -1753,7 +1760,7 @@ fn scanEscapesBody(opt: *DataflowCtx, body: []const Air.Inst.Index) Allocator.Er
             .bit_cast => {
                 const ty_op = datas[@backingInt(inst)].ty_op;
                 if (ty_op.operand.toIndexAllowNone()) |op_idx| {
-                    if (ty_op.ty.zigTypeTag(zcu) == .pointer and
+                    if (fold.isPlainPtr(zcu, ty_op.ty) and
                         ty_op.ty.ptrSize(zcu) != .slice and
                         !ty_op.ty.isVolatilePtr(zcu))
                     {
@@ -1780,7 +1787,7 @@ fn scanEscapesBody(opt: *DataflowCtx, body: []const Air.Inst.Index) Allocator.Er
             .ptr_slice_len_ptr, .ptr_slice_ptr_ptr => {
                 const ty_op = datas[@backingInt(inst)].ty_op;
                 if (ty_op.operand.toIndexAllowNone()) |op_idx| {
-                    if (ty_op.ty.zigTypeTag(zcu) == .pointer and
+                    if (fold.isPlainPtr(zcu, ty_op.ty) and
                         ty_op.ty.ptrSize(zcu) == .one and
                         !ty_op.ty.isVolatilePtr(zcu))
                     {
@@ -2473,10 +2480,13 @@ fn bitcastableScalarByteSize(zcu: *const Zcu, ty: Type) ?u8 {
 
 /// Computes an exact `(base, elem, size)` key for same-address type-punned load CSE
 /// (e.g. `Legalize`'s `load(u8, ptr_cast(*u8, struct_field_ptr_index_0(p)))` after `load(Metadata, p)`).
+/// Rejects packed/vector-indexed pointers (except the exact `Legalize` `ptr_cast(*uN, struct_field_ptr(p))`
+/// pattern over a same-sized packed struct) so distinct vector lanes or bit-offset subfields never collide.
 fn getAddrLoadKey(opt: *const DataflowCtx, op_ref: Air.Inst.Ref, val_ty: Type) ?AddrLoadKey {
     const zcu = opt.pt.zcu;
     const ip = &zcu.intern_pool;
     const sz = bitcastableScalarByteSize(zcu, val_ty) orelse return null;
+    if (!fold.isPlainPtr(zcu, opt.air.typeOf(op_ref, ip))) return null;
 
     var cur = opt.resolve(op_ref);
     var elem: ?Air.Inst.Ref = null;
@@ -2488,7 +2498,26 @@ fn getAddrLoadKey(opt: *const DataflowCtx, op_ref: Air.Inst.Ref, val_ty: Type) ?
         const data = opt.air.instructions.items(.data)[bi];
         switch (tag) {
             .ptr_cast => {
-                cur = opt.resolve(data.ty_op.operand);
+                if (!fold.isPlainPtr(zcu, data.ty_op.ty)) return null;
+                const next = opt.resolve(data.ty_op.operand);
+                const src_ty = opt.air.typeOf(next, ip);
+                if (src_ty.zigTypeTag(zcu) != .pointer) return null;
+                if (!fold.isPlainPtr(zcu, src_ty)) {
+                    // Only allow stripping `Legalize`'s `ptr_cast(*uN, struct_field_ptr*(packed_struct_ptr))`
+                    // when the operand is a non-vector-indexed packed struct field pointer validated below.
+                    if (src_ty.ptrInfo(zcu).flags.vector_index != .none) return null;
+                    const next_idx = next.toIndexAllowNone() orelse return null;
+                    switch (opt.air.instructions.items(.tag)[@backingInt(next_idx)]) {
+                        .struct_field_ptr_index_0,
+                        .struct_field_ptr_index_1,
+                        .struct_field_ptr_index_2,
+                        .struct_field_ptr_index_3,
+                        .struct_field_ptr,
+                        => {},
+                        else => return null,
+                    }
+                }
+                cur = next;
             },
             .struct_field_ptr_index_0,
             .struct_field_ptr_index_1,
@@ -2500,13 +2529,15 @@ fn getAddrLoadKey(opt: *const DataflowCtx, op_ref: Air.Inst.Ref, val_ty: Type) ?
                 // (Legalize `packedLoadBlockPayload` casts these back to `*u(8*host_size)` at the same address).
                 const field_ptr_ty = opt.air.typeOfIndex(op_idx, ip);
                 if (field_ptr_ty.zigTypeTag(zcu) != .pointer) return null;
-                if (field_ptr_ty.ptrInfo(zcu).packed_offset.host_size != sz) return null;
+                const field_ptr_info = field_ptr_ty.ptrInfo(zcu);
+                if (field_ptr_info.flags.vector_index != .none) return null;
+                if (field_ptr_info.packed_offset.host_size != sz) return null;
                 const struct_ptr_ref: Air.Inst.Ref = if (tag == .struct_field_ptr)
                     opt.air.extraData(Air.StructField, data.ty_pl.payload).data.struct_operand
                 else
                     data.ty_op.operand;
                 const sptr_ty = opt.air.typeOf(struct_ptr_ref, ip);
-                if (sptr_ty.zigTypeTag(zcu) != .pointer) return null;
+                if (!fold.isPlainPtr(zcu, sptr_ty)) return null;
                 const st = sptr_ty.childType(zcu);
                 if (st.zigTypeTag(zcu) != .@"struct" or st.containerLayout(zcu) != .@"packed") return null;
                 if (st.abiSize(zcu) != sz) return null;
@@ -2651,7 +2682,7 @@ fn matchPureLoadBranch(
     const ty_op = datas[@backingInt(load_inst)].ty_op;
     if (ty_op.ty.toIntern() != expected_ty) return null;
     const ptr_ty = opt.air.typeOf(ty_op.operand, ip);
-    if (ptr_ty.zigTypeTag(zcu) != .pointer or ptr_ty.isVolatilePtr(zcu)) return null;
+    if (!fold.isPlainPtr(zcu, ptr_ty) or ptr_ty.isVolatilePtr(zcu)) return null;
 
     for (branch_body[0 .. branch_body.len - 1]) |bi_inst| {
         if (!opt.isPureLoadBranchInst(bi_inst, load_inst)) return null;
@@ -2669,8 +2700,15 @@ fn matchPureLoadBranch(
         const ctag = tags[cbi];
         const cdata = datas[cbi];
         switch (ctag) {
-            .optional_payload, .ptr_cast, .bit_cast => {
+            .optional_payload => {
                 cur = opt.resolve(cdata.ty_op.operand);
+            },
+            .ptr_cast, .bit_cast => {
+                const next = opt.resolve(cdata.ty_op.operand);
+                if (!fold.isPlainPtr(zcu, cdata.ty_op.ty) or !fold.isPlainPtr(zcu, opt.air.typeOf(next, ip))) {
+                    return null;
+                }
+                cur = next;
             },
             .ptr_add, .ptr_sub, .ptr_elem_ptr => {
                 const extra = opt.air.extraData(Air.Bin, cdata.ty_pl.payload).data;
@@ -3354,7 +3392,7 @@ fn forwardBody(
                     if (ptr_ty.zigTypeTag(zcu) == .pointer and !ptr_ty.isVolatilePtr(zcu) and
                         rhs_ty.hasRuntimeBits(zcu) and !rhs_is_undef)
                     {
-                        if (ptr_ty.ptrInfo(zcu).packed_offset.host_size == 0) {
+                        if (fold.isPlainPtr(zcu, ptr_ty)) {
                             const mk = opt.getMemLoadKey(bin.lhs, rhs_ty);
                             const mk_promotable = if (mk.base.toIndexAllowNone()) |b_idx|
                                 opt.promotable.isSet(@backingInt(b_idx))
@@ -3529,7 +3567,10 @@ fn forwardBody(
                                 };
                                 if (src_bits_opt) |src_bits| {
                                     const sp_ptr_ty = opt.air.typeOf(ty_op.operand, ip);
-                                    if (sp_ptr_ty.zigTypeTag(zcu) == .pointer and sp_ptr_ty.ptrInfo(zcu).packed_offset.bit_offset == 0) {
+                                    if (sp_ptr_ty.zigTypeTag(zcu) == .pointer and
+                                        sp_ptr_ty.ptrInfo(zcu).packed_offset.bit_offset == 0 and
+                                        sp_ptr_ty.ptrInfo(zcu).flags.vector_index == .none)
+                                    {
                                         if (subwordLoadByteSize(zcu, ty_op.ty)) |dst_bytes| {
                                             if (sp.byte_off + dst_bytes <= src_bits / 8) {
                                                 try opt.pending_subword_loads.append(opt.gpa, .{
@@ -3673,7 +3714,11 @@ fn forwardBody(
                 // Case E: dominance-scoped load-to-load CSE for non-volatile general pointers
                 // between memory-mutating operations (e.g. repeated `map.metadata` / `metadata[idx]` loads).
                 const ptr_ty = opt.air.typeOf(ty_op.operand, ip);
-                if (ptr_ty.zigTypeTag(zcu) == .pointer and !ptr_ty.isVolatilePtr(zcu) and ty_op.ty.hasRuntimeBits(zcu)) {
+                if (ptr_ty.zigTypeTag(zcu) == .pointer and
+                    !ptr_ty.isVolatilePtr(zcu) and
+                    ptr_ty.ptrInfo(zcu).flags.vector_index == .none and
+                    ty_op.ty.hasRuntimeBits(zcu))
+                {
                     const mk = opt.getMemLoadKey(ty_op.operand, ty_op.ty);
                     const base_is_promotable = if (mk.base.toIndexAllowNone()) |b_idx|
                         opt.promotable.isSet(@backingInt(b_idx))
@@ -6350,7 +6395,7 @@ fn isDereferenceableStackAllocLoad(
             .ptr_cast => {
                 const dst_ty = datas[bi].ty_op.ty;
                 const src_ty = opt.air.typeOf(datas[bi].ty_op.operand, ip);
-                if (dst_ty.zigTypeTag(zcu) != .pointer or src_ty.zigTypeTag(zcu) != .pointer) return false;
+                if (!fold.isPlainPtr(zcu, dst_ty) or !fold.isPlainPtr(zcu, src_ty)) return false;
                 if (src_ty.ptrSize(zcu) != .one) return false;
                 if (dst_ty.childType(zcu).abiSize(zcu) > src_ty.childType(zcu).abiSize(zcu)) return false;
                 cur = datas[bi].ty_op.operand;

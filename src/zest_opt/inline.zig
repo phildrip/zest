@@ -10,6 +10,7 @@ const Type = @import("../Type.zig");
 const Value = @import("../Value.zig");
 const Zcu = @import("../Zcu.zig");
 const air_walk = @import("air_walk.zig");
+const fold = @import("fold.zig");
 
 // ============================================================================
 // AIR-Level Small Function Inlining
@@ -259,7 +260,7 @@ fn computeParamNoCapture(zcu: *Zcu, air: *const Air) Allocator.Error!u32 {
             .alloc => alloc_root[i] = i,
             .ptr_cast => {
                 const dst_ty = datas[i].ty_op.ty;
-                const valid_ptr_alias = dst_ty.zigTypeTag(zcu) == .pointer and
+                const valid_ptr_alias = fold.isPlainPtr(zcu, dst_ty) and
                     dst_ty.ptrSize(zcu) == .one and
                     isPtrLikeType(zcu, dst_ty.childType(zcu));
                 if (valid_ptr_alias) {

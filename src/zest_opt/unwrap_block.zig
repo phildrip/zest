@@ -594,7 +594,7 @@ fn classifyBrOperand(
                 }
                 if (ctx.air.typeOf(op, ip).toIntern() == ty_a) {
                     const child_ty = Type.fromInterned(ty_a);
-                    if (child_ty.zigTypeTag(zcu) == .pointer and !child_ty.isAllowzeroPtr(zcu)) {
+                    if (fold.isPlainPtr(zcu, child_ty) and !child_ty.isAllowzeroPtr(zcu)) {
                         return .{ .a = op };
                     }
                 }

@@ -171,7 +171,7 @@ const UnrollCtx = struct {
                             uctx.const_alias_of.get(op_idx);
                         if (base) |alloc_idx| {
                             const alloc_ptr_ty = datas[@backingInt(alloc_idx)].ty;
-                            if (ty_op.ty.zigTypeTag(zcu) == .pointer and
+                            if (fold.isPlainPtr(zcu, ty_op.ty) and
                                 ty_op.ty.ptrSize(zcu) == .one and
                                 ty_op.ty.isConstPtr(zcu) and
                                 !ty_op.ty.isVolatilePtr(zcu) and
