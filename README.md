@@ -8,7 +8,7 @@ Zest is an experimental fork of **Zig 0.17.1** (`zig-bootstrap` / self-hosted co
 
 ## What Zest Checks
 
-1. **Statically enforced at compile time (`src/ZestCore.zig` + `src/ZestCheck.zig`):**
+1. **Statically enforced at compile time (`src/zest_core.zig` + `src/zest_check.zig`):**
    - **Use-after-free, double-free, and leaks:** Affine `Owner` state tracking (`OwnedSlice`, `ArrayList`, `MultiArrayList`, `HashMap`, `ArenaAllocator`, `Scope`, etc.) across branches, loops, `try`/error returns, and moves.
    - **Dangling stack pointers & escaping references:** Returned `Ref`/`View` values must provably originate from parameter 0 (or static literals/`null`/error); refs/views cannot escape into heap, globals, or owner structs.
    - **Mutable aliasing & iterator invalidation:** Local exclusivity (`alias_conflict`) banning overlapping mutable + mutable/shared borrows (allowing disjoint struct fields, constant indices/slice ranges, `splitAt`, and `copyForwards`).
@@ -108,9 +108,9 @@ See [zest-tests/README.md](zest-tests/README.md) for test directives and categor
 
 ## Codebase Layout
 
-- [src/ZestCore.zig](src/ZestCore.zig) — Fail-closed Zest static safety checker (3-universe type wall, affine ownership, borrow/aliasing exclusivity, structured concurrency, closed AIR allowlist)
-- [src/ZestCheck.zig](src/ZestCheck.zig) — Sema raw-unsafe checks, `UninitChecker` (`AbsVal` definite-initialization pass), JSON diagnostics, and pass orchestration
-- [src/ZestCommon.zig](src/ZestCommon.zig) — Shared diagnostics, type/nav inspection, call classifiers, and range math
+- [src/zest_core.zig](src/zest_core.zig) — Fail-closed Zest static safety checker (3-universe type wall, affine ownership, borrow/aliasing exclusivity, structured concurrency, closed AIR allowlist)
+- [src/zest_check.zig](src/zest_check.zig) — Sema raw-unsafe checks, `UninitChecker` (`AbsVal` definite-initialization pass), JSON diagnostics, and pass orchestration
+- [src/zest_common.zig](src/zest_common.zig) — Shared diagnostics, type/nav inspection, call classifiers, and range math
 - [lib/std/zest.zig](lib/std/zest.zig) — Safe `std.zest` primitives
 - [zest-tests/](zest-tests/) — Compile-pass/compile-fail safety corpus (32 thematic files, 472 checks) and CLI/infrastructure test suite (13 tests)
 

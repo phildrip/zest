@@ -12,8 +12,8 @@ const Zcu = @import("Zcu.zig");
 const Zir = std.zig.Zir;
 
 const log = std.log.scoped(.zest_check);
-const ZestCommon = @import("ZestCommon.zig");
-const ZestCore = @import("ZestCore.zig");
+const ZestCommon = @import("zest_common.zig");
+const ZestCore = @import("zest_core.zig");
 
 const Note = ZestCommon.Note;
 const reportError = ZestCommon.reportError;

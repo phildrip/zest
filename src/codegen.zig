@@ -24,7 +24,7 @@ const dev = @import("dev.zig");
 
 pub const aarch64 = @import("codegen/aarch64.zig");
 pub const loongarch = @import("codegen/loongarch.zig");
-const ZestSsa = @import("ZestSsa.zig");
+const ZestSsa = @import("zest_ssa.zig");
 
 pub const Error = link.Error;
 

@@ -36,7 +36,7 @@ const Cache = std.Build.Cache;
 const LowerZon = @import("Sema/LowerZon.zig");
 const arith = @import("Sema/arith.zig");
 const Module = @import("Module.zig");
-const ZestCheck = @import("ZestCheck.zig");
+const ZestCheck = @import("zest_check.zig");
 
 pt: Zcu.PerThread,
 /// Alias to `zcu.gpa`.

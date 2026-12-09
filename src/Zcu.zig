@@ -43,7 +43,7 @@ const LlvmObject = @import("codegen/llvm.zig").Object;
 const dev = @import("dev.zig");
 const Zoir = std.zig.Zoir;
 const ZonGen = std.zig.ZonGen;
-const ZestOpt = @import("ZestOpt.zig");
+const ZestOpt = @import("zest_opt.zig");
 
 comptime {
     @setEvalBranchQuota(4000);

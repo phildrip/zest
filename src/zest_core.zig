@@ -13,7 +13,7 @@ const InternPool = @import("InternPool.zig");
 const Type = @import("Type.zig");
 const Value = @import("Value.zig");
 const Zcu = @import("Zcu.zig");
-const ZestCommon = @import("ZestCommon.zig");
+const ZestCommon = @import("zest_common.zig");
 
 const DbgPos = ZestCommon.DbgPos;
 

@@ -19,13 +19,13 @@ const Air = @import("Air.zig");
 const InternPool = @import("InternPool.zig");
 const Zcu = @import("Zcu.zig");
 
-const dataflow = @import("ZestOpt/dataflow.zig");
-const inline_pass = @import("ZestOpt/inline.zig");
-const short_circuit = @import("ZestOpt/short_circuit.zig");
-const sroa = @import("ZestOpt/sroa.zig");
-const swap_widen = @import("ZestOpt/swap_widen.zig");
-const unroll = @import("ZestOpt/unroll.zig");
-const unwrap_block = @import("ZestOpt/unwrap_block.zig");
+const dataflow = @import("zest_opt/dataflow.zig");
+const inline_pass = @import("zest_opt/inline.zig");
+const short_circuit = @import("zest_opt/short_circuit.zig");
+const sroa = @import("zest_opt/sroa.zig");
+const swap_widen = @import("zest_opt/swap_widen.zig");
+const unroll = @import("zest_opt/unroll.zig");
+const unwrap_block = @import("zest_opt/unwrap_block.zig");
 
 pub const CachedAir = inline_pass.CachedAir;
 pub const DeferredCodegen = inline_pass.DeferredCodegen;
