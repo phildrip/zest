@@ -7542,3 +7542,20 @@ test "ZestSSA vec_loop: reductions (u8..u64, add/xor/or/and, i32 dot), f32/f64 A
     fstrict[31] = -1e16;
     try testing.expectEqual(@as(f64, 0.0), vecStrictFloatSum(&fstrict));
 }
+
+noinline fn neonUnrollNestedLoopInConstTrip(n: usize) usize {
+    var acc: usize = 0;
+    for (0..4) |outer| {
+        for (0..n) |j| {
+            acc +%= j +% outer;
+        }
+    }
+    return acc;
+}
+
+test "Neon zest-2m3.3 regression: nested loop inside 1..8 const-trip outer loop in ReleaseSafe/ReleaseFast" {
+    try testing.expectEqual(@as(usize, 0), neonUnrollNestedLoopInConstTrip(0));
+    try testing.expectEqual(@as(usize, 0 + 1 + 2 + 3), neonUnrollNestedLoopInConstTrip(1));
+    // outer in 0..4, j in 0..10: 4*(45) + 10*(0+1+2+3) = 180 + 60 = 240
+    try testing.expectEqual(@as(usize, 240), neonUnrollNestedLoopInConstTrip(10));
+}

@@ -363,12 +363,40 @@ const MemEntry = struct {
     dead_store_candidate: InstId = .none,
 };
 
-fn blockWritesOrBarriers(func: *const Func, bid: BlockId) bool {
+fn blockHasHardBarrier(func: *const Func, bid: BlockId) bool {
     const blk = func.blockConst(bid);
     for (blk.insts.items) |iid| {
         const inst = func.instConst(iid);
         switch (inst.op) {
-            .store, .call, .call_indirect, .memcpy, .memmove, .memset => return true,
+            .memcpy, .memmove, .memset, .call, .call_indirect, .call_ret2 => return true,
+            .load => if (inst.data.load.flags.is_volatile or inst.data.load.flags.is_atomic) return true,
+            .store => if (inst.data.store.flags.is_volatile or inst.data.store.flags.is_atomic) return true,
+            else => {},
+        }
+    }
+    return false;
+}
+
+fn blockMayClobberLoc(
+    func: *const Func,
+    aa: *const AliasCtx,
+    bid: BlockId,
+    ptr: InstId,
+    off: i32,
+    size: u32,
+) bool {
+    const blk = func.blockConst(bid);
+    for (blk.insts.items) |iid| {
+        const inst = func.instConst(iid);
+        switch (inst.op) {
+            .store => {
+                if (inst.data.store.flags.is_volatile or inst.data.store.flags.is_atomic) return true;
+                const val_size = func.instConst(inst.data.store.val).ty.byteSize(func.target);
+                if (aa.mayAlias(ptr, off, size, inst.data.store.ptr, inst.data.store.off, val_size)) {
+                    return true;
+                }
+            },
+            .memcpy, .memmove, .memset, .call, .call_indirect, .call_ret2 => return true,
             .load => if (inst.data.load.flags.is_volatile or inst.data.load.flags.is_atomic) return true,
             else => {},
         }
@@ -376,43 +404,41 @@ fn blockWritesOrBarriers(func: *const Func, bid: BlockId) bool {
     return false;
 }
 
-/// Returns true iff every CFG path from `idom` (strictly dominating `bid`) to `bid`
-/// executes zero memory-writing or barrier instructions (e.g. single-pred edge or
-/// read-only null/alignment/capacity diamond). Never crosses loop headers.
-fn canInheritEntriesFromIdom(
+/// Collects all blocks strictly on paths from `idom` (strictly dominating `bid`) to `bid`
+/// (including `bid` itself if `bid` is reachable backward from `preds(bid)` via a loop backedge).
+/// Returns `null` if any intervening block has a hard memory barrier (call/memcpy/volatile/atomic)
+/// or if the search exceeds the bounded budget.
+fn collectInterveningBlocks(
     cfg: *const Cfg,
-    block_writes_mem: []const bool,
-    is_loop_header: []const bool,
+    block_has_barrier: []const bool,
     bid: BlockId,
     idom: BlockId,
-) bool {
-    if (bid.index() == 0 or idom == .none or idom == bid) return false;
-    if (is_loop_header[bid.index()]) return false;
+    out_buf: *[32]BlockId,
+) ?usize {
+    if (bid.index() == 0 or idom == .none or idom == bid) return null;
     const preds = cfg.preds(bid);
-    if (preds.len == 0) return false;
-    if (preds.len == 1 and preds[0] == idom) return true;
+    if (preds.len == 0) return null;
+    if (preds.len == 1 and preds[0] == idom) return 0;
 
-    // Bounded backward BFS from `preds(bid)` stopping at `idom`.
-    var visited: [16]BlockId = undefined;
     var vis_len: usize = 0;
-    var queue: [16]BlockId = undefined;
+    var queue: [32]BlockId = undefined;
     var q_head: usize = 0;
     var q_tail: usize = 0;
 
     for (preds) |p| {
         if (p == idom) continue;
-        if (p == bid or p.index() == 0) return false;
-        if (block_writes_mem[p.index()]) return false;
+        if (p.index() == 0) return null;
+        if (block_has_barrier[p.index()]) return null;
         var dup = false;
-        for (visited[0..vis_len]) |v| {
+        for (out_buf[0..vis_len]) |v| {
             if (v == p) {
                 dup = true;
                 break;
             }
         }
         if (dup) continue;
-        if (vis_len >= visited.len) return false;
-        visited[vis_len] = p;
+        if (vis_len >= out_buf.len) return null;
+        out_buf[vis_len] = p;
         vis_len += 1;
         queue[q_tail] = p;
         q_tail += 1;
@@ -422,24 +448,24 @@ fn canInheritEntriesFromIdom(
         const cur = queue[q_head];
         for (cfg.preds(cur)) |p| {
             if (p == idom) continue;
-            if (p == bid or p.index() == 0) return false;
-            if (block_writes_mem[p.index()]) return false;
+            if (p.index() == 0) return null;
+            if (block_has_barrier[p.index()]) return null;
             var dup = false;
-            for (visited[0..vis_len]) |v| {
+            for (out_buf[0..vis_len]) |v| {
                 if (v == p) {
                     dup = true;
                     break;
                 }
             }
             if (dup) continue;
-            if (vis_len >= visited.len) return false;
-            visited[vis_len] = p;
+            if (vis_len >= out_buf.len) return null;
+            out_buf[vis_len] = p;
             vis_len += 1;
             queue[q_tail] = p;
             q_tail += 1;
         }
     }
-    return true;
+    return vis_len;
 }
 
 fn runLocalMemOpt(
@@ -455,19 +481,13 @@ fn runLocalMemOpt(
     defer gpa.free(replace);
     @memset(replace, .none);
 
-    const block_writes_mem = try gpa.alloc(bool, num_blocks);
-    defer gpa.free(block_writes_mem);
+    const block_has_barrier = try gpa.alloc(bool, num_blocks);
+    defer gpa.free(block_has_barrier);
     for (0..num_blocks) |bi| {
-        block_writes_mem[bi] = blockWritesOrBarriers(func, BlockId.fromIndex(@intCast(bi)));
-    }
-    const is_loop_header = try gpa.alloc(bool, num_blocks);
-    defer gpa.free(is_loop_header);
-    @memset(is_loop_header, false);
-    for (cfg.loops) |lp| {
-        is_loop_header[lp.header.index()] = true;
+        block_has_barrier[bi] = blockHasHardBarrier(func, BlockId.fromIndex(@intCast(bi)));
     }
 
-    // Flat pool of per-block exit entries so dominated read-only children inherit loads!
+    // Flat pool of per-block exit entries so dominated children inherit non-clobbered loads!
     var exit_pool: std.ArrayListUnmanaged(MemEntry) = .empty;
     defer exit_pool.deinit(gpa);
     const exit_start = try gpa.alloc(u32, num_blocks);
@@ -487,16 +507,26 @@ fn runLocalMemOpt(
         entry_len = 0;
         if (bid.index() != 0) {
             const idom = cfg.idom[bid.index()];
-            if (idom != .none and exit_len[idom.index()] > 0 and
-                canInheritEntriesFromIdom(cfg, block_writes_mem, is_loop_header, bid, idom))
-            {
-                const st = exit_start[idom.index()];
-                const ln = exit_len[idom.index()];
-                for (exit_pool.items[st .. st + ln]) |e| {
-                    var inh = e;
-                    inh.dead_store_candidate = .none; // never cross-block DSE!
-                    entries[entry_len] = inh;
-                    entry_len += 1;
+            if (idom != .none and exit_len[idom.index()] > 0) {
+                var inter_buf: [32]BlockId = undefined;
+                if (collectInterveningBlocks(cfg, block_has_barrier, bid, idom, &inter_buf)) |inter_len| {
+                    const st = exit_start[idom.index()];
+                    const ln = exit_len[idom.index()];
+                    for (exit_pool.items[st .. st + ln]) |e| {
+                        var clobbered = false;
+                        for (inter_buf[0..inter_len]) |ib| {
+                            if (blockMayClobberLoc(func, aa, ib, e.ptr, e.off, e.size)) {
+                                clobbered = true;
+                                break;
+                            }
+                        }
+                        if (!clobbered and entry_len < entries.len) {
+                            var inh = e;
+                            inh.dead_store_candidate = .none; // never cross-block DSE!
+                            entries[entry_len] = inh;
+                            entry_len += 1;
+                        }
+                    }
                 }
             }
         }

@@ -24,7 +24,7 @@ const MAX_FULL_UNROLL_TOTAL_INSTS: usize = 256;
 const MAX_UNROLL_BODY_INSTS: usize = 64;
 const MAX_SPLIT_REDUCTIONS: usize = 2;
 
-pub fn unrollCountedLoops(pt: Zcu.PerThread, air: *Air) Allocator.Error!void {
+pub fn unrollCountedLoops(pt: Zcu.PerThread, air: *Air, full_unroll_only: bool) Allocator.Error!void {
     const zcu = pt.zcu;
     const gpa = zcu.gpa;
     const orig_len = air.instructions.len;
@@ -50,6 +50,7 @@ pub fn unrollCountedLoops(pt: Zcu.PerThread, air: *Air) Allocator.Error!void {
         .slice_allocs = slice_allocs,
         .const_alias_of = .empty,
         .slice_len_ptr_of = .empty,
+        .full_unroll_only = full_unroll_only,
     };
     defer {
         air.instructions = uctx.air_instructions.slice();
@@ -78,6 +79,7 @@ const UnrollCtx = struct {
     slice_allocs: std.DynamicBitSetUnmanaged,
     const_alias_of: std.AutoHashMapUnmanaged(Air.Inst.Index, Air.Inst.Index),
     slice_len_ptr_of: std.AutoHashMapUnmanaged(Air.Inst.Index, Air.Inst.Index),
+    full_unroll_only: bool = false,
 
     fn findCounterAllocs(uctx: *UnrollCtx) Allocator.Error!void {
         const zcu = uctx.zcu;
@@ -795,6 +797,7 @@ const UnrollCtx = struct {
         inc_store: Air.Inst.Index,
         header_forbidden: []const Air.Inst.Index,
         internal_blocks: *std.ArrayListUnmanaged(Air.Inst.Index),
+        allow_noreturn_calls: bool = false,
         inst_count: usize = 0,
         ok: bool = true,
     };
@@ -827,10 +830,24 @@ const UnrollCtx = struct {
                 }
             }
             switch (tag) {
+                .call => {
+                    if (vctx.allow_noreturn_calls) {
+                        const callee_ref = datas[@backingInt(inst)].pl_op.operand;
+                        const callee_ty = uctx.air.typeOf(callee_ref, &uctx.zcu.intern_pool);
+                        if (callee_ty.zigTypeTag(uctx.zcu) == .@"fn" and
+                            callee_ty.fnReturnType(uctx.zcu).toIntern() == .noreturn_type)
+                        {
+                            air_walk.forEachOperandAir(uctx.zcu, uctx.air, inst, vctx, validateOperandCb);
+                            if (!vctx.ok) return;
+                            continue;
+                        }
+                    }
+                    vctx.ok = false;
+                    return;
+                },
                 .loop,
                 .loop_switch_br,
                 .repeat,
-                .call,
                 .call_always_tail,
                 .call_never_tail,
                 .call_never_inline,
@@ -1195,6 +1212,8 @@ const UnrollCtx = struct {
         const i_cur_alloc = uctx.resolveCounterAlloc(datas[@backingInt(i_cur_idx)].ty_op.operand) orelse return false;
         if (i_cur_alloc != i_alloc) return false;
 
+        if (uctx.full_unroll_only and const_full_unroll == null) return false;
+
         // Validate the full `iter_body` recursively.
         var internal_blocks: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
         defer internal_blocks.deinit(uctx.gpa);
@@ -1205,6 +1224,7 @@ const UnrollCtx = struct {
             .inc_store = inc_store,
             .header_forbidden = header_forbidden.items,
             .internal_blocks = &internal_blocks,
+            .allow_noreturn_calls = const_full_unroll != null,
         };
         try validateIterBody(&vctx, iter_body);
         if (!vctx.ok) return false;
@@ -1517,6 +1537,7 @@ const UnrollCtx = struct {
     fn appendInst(uctx: *UnrollCtx, tag: Air.Inst.Tag, data: Air.Inst.Data) Allocator.Error!Air.Inst.Index {
         const idx: Air.Inst.Index = @fromBackingInt(@as(u32, @intCast(uctx.air_instructions.len)));
         try uctx.air_instructions.append(uctx.gpa, .{ .tag = tag, .data = data });
+        uctx.air.instructions = uctx.air_instructions.slice();
         return idx;
     }
 
@@ -1593,13 +1614,18 @@ const UnrollCtx = struct {
                 }
             }
             switch (ctag) {
-                .dbg_stmt, .dbg_empty_stmt, .dbg_var_val, .dbg_var_ptr, .dbg_arg_inline => {
+                .dbg_stmt => if (!uctx.full_unroll_only) {
+                    inst_map[ci] = .none;
+                    continue;
+                },
+                .dbg_empty_stmt, .dbg_var_val, .dbg_var_ptr, .dbg_arg_inline => {
                     inst_map[ci] = .none;
                     continue;
                 },
                 else => {},
             }
-            const new_idx = try uctx.appendInst(if (ctag == .dbg_inline_block) .block else ctag, undefined);
+            const new_tag: Air.Inst.Tag = if (ctag == .dbg_inline_block and !uctx.full_unroll_only) .block else ctag;
+            const new_idx = try uctx.appendInst(new_tag, undefined);
             inst_map[ci] = new_idx.toRef();
             uctx.air.instructions = uctx.air_instructions.slice();
             switch (ctag) {
@@ -1657,7 +1683,8 @@ const UnrollCtx = struct {
                 }
             }
             switch (ctag) {
-                .dbg_stmt, .dbg_empty_stmt, .dbg_var_val, .dbg_var_ptr, .dbg_arg_inline => continue,
+                .dbg_stmt => if (!uctx.full_unroll_only) continue,
+                .dbg_empty_stmt, .dbg_var_val, .dbg_var_ptr, .dbg_arg_inline => continue,
                 else => {},
             }
             const new_idx = inst_map[ci].toIndex().?;
@@ -1694,10 +1721,36 @@ const UnrollCtx = struct {
                 return .{ .ty_pl = .{ .ty = cdata.ty_pl.ty, .payload = try uctx.appendBlockExtra(nb.items) } };
             },
             .dbg_inline_block => {
+                const orig_func = uctx.air.extraData(Air.DbgInlineBlock, cdata.ty_pl.payload).data.func;
                 var nb: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
                 defer nb.deinit(uctx.gpa);
                 try uctx.cloneBodySkipping(uctx.air.unwrapDbgBlock(cinst).body, inst_map, &nb, skip_reds, sub_i_alloc, sub_i_ty, skip_inc_store);
+                if (uctx.full_unroll_only) {
+                    const start: u32 = @intCast(uctx.air.extra.items.len);
+                    try uctx.air.extra.ensureUnusedCapacity(uctx.gpa, 2 + nb.items.len);
+                    uctx.air.extra.appendAssumeCapacity(@backingInt(orig_func));
+                    uctx.air.extra.appendAssumeCapacity(@intCast(nb.items.len));
+                    uctx.air.extra.appendSliceAssumeCapacity(@ptrCast(nb.items));
+                    return .{ .ty_pl = .{ .ty = cdata.ty_pl.ty, .payload = start } };
+                }
                 return .{ .ty_pl = .{ .ty = cdata.ty_pl.ty, .payload = try uctx.appendBlockExtra(nb.items) } };
+            },
+            .call => {
+                const pl_op = cdata.pl_op;
+                const extra = uctx.air.extraData(Air.Call, pl_op.payload);
+                const args_len = extra.data.args_len;
+                const args_copy = try uctx.gpa.dupe(Air.Inst.Ref, @ptrCast(uctx.air.extra.items[extra.end..][0..args_len]));
+                defer uctx.gpa.free(args_copy);
+                const start: u32 = @intCast(uctx.air.extra.items.len);
+                try uctx.air.extra.ensureUnusedCapacity(uctx.gpa, 1 + args_len);
+                uctx.air.extra.appendAssumeCapacity(args_len);
+                for (args_copy) |arg| {
+                    uctx.air.extra.appendAssumeCapacity(@backingInt(remapRefKeepOuter(inst_map, arg)));
+                }
+                return .{ .pl_op = .{
+                    .operand = remapRefKeepOuter(inst_map, pl_op.operand),
+                    .payload = start,
+                } };
             },
             .cond_br => {
                 const header = uctx.air.extraData(Air.CondBr, cdata.pl_op.payload);
@@ -1967,6 +2020,7 @@ const UnrollCtx = struct {
             .alloc,
             .ret_ptr,
             .breakpoint,
+            .dbg_stmt,
             .wasm_memory_size,
             .runtime_nav_ptr,
             .work_item_id,

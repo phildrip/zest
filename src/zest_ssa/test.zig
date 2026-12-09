@@ -5147,3 +5147,258 @@ test "vec_loop negative: float reduction and volatile load must NOT vectorize" {
         try testing.expectEqual(@as(u32, 0), st.loops_vectorized);
     }
 }
+
+test "zest-2m3.3: simplify_cfg threads const param to 0-succ panic sink even when param escapes to hot continuation" {
+    const gpa = testing.allocator;
+
+    // Positive: `bb0 -> br_if(is_null, bb_cap(0), bb_nonnull)`,
+    // `bb_nonnull -> jmp bb_cap(loaded_cap)`,
+    // `bb_cap(c) -> br_if(c < 1, bb_panic(), bb_use())`,
+    // `bb_use -> ret (c - 1)` (so `c` escapes `bb_cap`, but `bb_panic` is 0-succ and doesn't use `c`!).
+    {
+        var f = Func.init("thread_panic_sink_pos", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb_nonnull = try f.addBlock(gpa);
+        const bb_cap = try f.addBlock(gpa);
+        const bb_panic = try f.addBlock(gpa);
+        const bb_use = try f.addBlock(gpa);
+
+        const is_null = try f.addBlockParam(gpa, bb0, .i1);
+        const loaded_cap = try f.addBlockParam(gpa, bb0, .i32);
+        const c0 = try f.addIconst(gpa, bb0, .i32, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i32, 1);
+        _ = try f.addBrIf(gpa, bb0, is_null, bb_cap, &.{c0}, bb_nonnull, &.{});
+
+        _ = try f.addJmp(gpa, bb_nonnull, bb_cap, &.{loaded_cap});
+
+        const c_param = try f.addBlockParam(gpa, bb_cap, .i32);
+        const mask = try f.appendInst(gpa, bb_cap, .sub, .i32, .{ .bin = .{ .a = c_param, .b = c1 } });
+        const lt1 = try f.appendInst(gpa, bb_cap, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = c_param, .b = c1 } });
+        _ = try f.addBrIf(gpa, bb_cap, lt1, bb_panic, &.{}, bb_use, &.{});
+
+        _ = try f.appendInst(gpa, bb_panic, .trap, .void, .{ .none = {} });
+
+        _ = try f.addRet(gpa, bb_use, &.{mask});
+
+        try verify_mod.verify(gpa, &f);
+        const st = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+        try testing.expect(st.jumps_threaded >= 1);
+    }
+
+    // Negative: if 0-succ target `bb_ret` DOES use `c_param` directly (not passed as a block param),
+    // threading `bb0 -> bb_ret` would violate SSA dominance and MUST NOT happen!
+    {
+        var f = Func.init("thread_panic_sink_neg", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb_nonnull = try f.addBlock(gpa);
+        const bb_cap = try f.addBlock(gpa);
+        const bb_ret = try f.addBlock(gpa);
+        const bb_use = try f.addBlock(gpa);
+
+        const is_null = try f.addBlockParam(gpa, bb0, .i1);
+        const loaded_cap = try f.addBlockParam(gpa, bb0, .i32);
+        const c0 = try f.addIconst(gpa, bb0, .i32, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i32, 1);
+        _ = try f.addBrIf(gpa, bb0, is_null, bb_cap, &.{c0}, bb_nonnull, &.{});
+
+        _ = try f.addJmp(gpa, bb_nonnull, bb_cap, &.{loaded_cap});
+
+        const c_param = try f.addBlockParam(gpa, bb_cap, .i32);
+        const lt1 = try f.appendInst(gpa, bb_cap, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = c_param, .b = c1 } });
+        _ = try f.addBrIf(gpa, bb_cap, lt1, bb_ret, &.{}, bb_use, &.{});
+
+        // `bb_ret` directly references `c_param` (not via block param) -> threading would break dominance!
+        _ = try f.addRet(gpa, bb_ret, &.{c_param});
+
+        const mask = try f.appendInst(gpa, bb_use, .sub, .i32, .{ .bin = .{ .a = c_param, .b = c1 } });
+        _ = try f.addRet(gpa, bb_use, &.{mask});
+
+        try verify_mod.verify(gpa, &f);
+        const st = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(u32, 0), st.jumps_threaded);
+    }
+}
+
+test "zest-2m3.3: licm alias-aware DomTree load forwarding across disjoint field stores & read-only loops" {
+    const gpa = testing.allocator;
+
+    // 1. Positive: disjoint struct-field store `[p+8]` must NOT block forwarding `[p+0]`!
+    {
+        var f = Func.init("dom_fwd_disjoint_field", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb1 = try f.addBlock(gpa);
+        const bb2 = try f.addBlock(gpa);
+        const bb3 = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const cond = try f.addBlockParam(gpa, bb0, .i1);
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+
+        const v1 = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = p, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        _ = try f.addBrIf(gpa, bb0, cond, bb1, &.{}, bb2, &.{});
+
+        _ = try f.appendInst(gpa, bb1, .store, .void, .{ .store = .{ .ptr = p, .val = c1, .off = 8, .flags = MemFlags.fromAlign(8) } });
+        _ = try f.addJmp(gpa, bb1, bb3, &.{});
+        _ = try f.addJmp(gpa, bb2, bb3, &.{});
+
+        const v2 = try f.appendInst(gpa, bb3, .load, .i64, .{ .load = .{ .ptr = p, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        const sum = try f.appendInst(gpa, bb3, .add, .i64, .{ .bin = .{ .a = v1, .b = v2 } });
+        _ = try f.addRet(gpa, bb3, &.{sum});
+
+        var c = try Cfg.compute(gpa, &f);
+        defer c.deinit(gpa);
+        const st = try licm.run(gpa, &f, &c);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(u32, 1), st.loads_forwarded);
+    }
+
+    // 2. Positive: read-only inner loop between dom load and exit load MUST forward!
+    {
+        var f = Func.init("dom_fwd_ro_loop", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb_lp = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const lim = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+
+        const v1 = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = p, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        _ = try f.addJmp(gpa, bb0, bb_lp, &.{c0});
+
+        const iv = try f.addBlockParam(gpa, bb_lp, .i64);
+        const iv_n = try f.appendInst(gpa, bb_lp, .add, .i64, .{ .bin = .{ .a = iv, .b = c1 } });
+        const cont = try f.appendInst(gpa, bb_lp, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = iv_n, .b = lim } });
+        _ = try f.addBrIf(gpa, bb_lp, cont, bb_lp, &.{iv_n}, bb_exit, &.{});
+
+        const v2 = try f.appendInst(gpa, bb_exit, .load, .i64, .{ .load = .{ .ptr = p, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        const sum = try f.appendInst(gpa, bb_exit, .add, .i64, .{ .bin = .{ .a = v1, .b = v2 } });
+        _ = try f.addRet(gpa, bb_exit, &.{sum});
+
+        var c = try Cfg.compute(gpa, &f);
+        defer c.deinit(gpa);
+        const st = try licm.run(gpa, &f, &c);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(u32, 1), st.loads_forwarded);
+    }
+
+    // 3. Negative: load inside loop followed by aliasing store in the SAME loop block MUST NOT forward!
+    {
+        var f = Func.init("dom_fwd_loop_self_clobber", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb_lp = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const lim = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        const c99 = try f.addIconst(gpa, bb0, .i64, 99);
+
+        const v1 = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = p, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        _ = try f.addJmp(gpa, bb0, bb_lp, &.{ c0, v1 });
+
+        const iv = try f.addBlockParam(gpa, bb_lp, .i64);
+        const acc = try f.addBlockParam(gpa, bb_lp, .i64);
+        const v2 = try f.appendInst(gpa, bb_lp, .load, .i64, .{ .load = .{ .ptr = p, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        _ = try f.appendInst(gpa, bb_lp, .store, .void, .{ .store = .{ .ptr = p, .val = c99, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        const acc_n = try f.appendInst(gpa, bb_lp, .add, .i64, .{ .bin = .{ .a = acc, .b = v2 } });
+        const iv_n = try f.appendInst(gpa, bb_lp, .add, .i64, .{ .bin = .{ .a = iv, .b = c1 } });
+        const cont = try f.appendInst(gpa, bb_lp, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = iv_n, .b = lim } });
+        _ = try f.addBrIf(gpa, bb_lp, cont, bb_lp, &.{ iv_n, acc_n }, bb_exit, &.{acc_n});
+
+        const res = try f.addBlockParam(gpa, bb_exit, .i64);
+        _ = try f.addRet(gpa, bb_exit, &.{res});
+
+        var c = try Cfg.compute(gpa, &f);
+        defer c.deinit(gpa);
+        const st = try licm.run(gpa, &f, &c);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(u32, 0), st.loads_forwarded);
+    }
+
+    // 4. Negative: overlapping field store `[p+4] i32` vs `[p+0] i64` MUST NOT forward!
+    {
+        var f = Func.init("dom_fwd_overlap_field", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb1 = try f.addBlock(gpa);
+        const bb2 = try f.addBlock(gpa);
+        const bb3 = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const cond = try f.addBlockParam(gpa, bb0, .i1);
+        const c1 = try f.addIconst(gpa, bb0, .i32, 1);
+
+        const v1 = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = p, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        _ = try f.addBrIf(gpa, bb0, cond, bb1, &.{}, bb2, &.{});
+
+        _ = try f.appendInst(gpa, bb1, .store, .void, .{ .store = .{ .ptr = p, .val = c1, .off = 4, .flags = MemFlags.fromAlign(4) } });
+        _ = try f.addJmp(gpa, bb1, bb3, &.{});
+        _ = try f.addJmp(gpa, bb2, bb3, &.{});
+
+        const v2 = try f.appendInst(gpa, bb3, .load, .i64, .{ .load = .{ .ptr = p, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        const sum = try f.appendInst(gpa, bb3, .add, .i64, .{ .bin = .{ .a = v1, .b = v2 } });
+        _ = try f.addRet(gpa, bb3, &.{sum});
+
+        var c = try Cfg.compute(gpa, &f);
+        defer c.deinit(gpa);
+        const st = try licm.run(gpa, &f, &c);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(u32, 0), st.loads_forwarded);
+    }
+}
+
+test "zest-2m3.3: range exhaustive 8-bit: unsigned add no-overflow (a +% C >=u a) implies sum >=u C" {
+    const gpa = testing.allocator;
+
+    // Positive: `s = a +% 48; if (s <u a) trap; if (s <u 48) trap;` -> second check MUST fold to false!
+    // Negative: `s = a +% 48; if (s <u a) trap; if (s <u 49) trap;` -> second check MUST NOT fold (a=0 => s=48 < 49 traps)!
+    inline for (.{
+        .{ .lim = @as(u64, 48), .min_f = @as(u32, 1), .max_f = @as(u32, 4) },
+        .{ .lim = @as(u64, 49), .min_f = @as(u32, 0), .max_f = @as(u32, 0) },
+    }) |tc| {
+        const buildFn = struct {
+            fn build(alloc: std.mem.Allocator) !Func {
+                var f = Func.init("exh_uadd_noovf", .{ .ptr_bits = 64, .endian = .little });
+                try f.ret_types.append(alloc, .i8);
+                const bb0 = try f.addBlock(alloc);
+                const bb_ok = try f.addBlock(alloc);
+                const bb_trap = try f.addBlock(alloc);
+                const bb_done = try f.addBlock(alloc);
+                const a = try f.addBlockParam(alloc, bb0, .i8);
+                const c48 = try f.addIconst(alloc, bb0, .i8, 48);
+                const clim = try f.addIconst(alloc, bb0, .i8, tc.lim);
+                const s = try f.appendInst(alloc, bb0, .add, .i8, .{ .bin = .{ .a = a, .b = c48 } });
+                const ovf = try f.appendInst(alloc, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = s, .b = a } });
+                _ = try f.addBrIf(alloc, bb0, ovf, bb_trap, &.{}, bb_ok, &.{});
+                const dead_chk = try f.appendInst(alloc, bb_ok, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = s, .b = clim } });
+                _ = try f.addBrIf(alloc, bb_ok, dead_chk, bb_trap, &.{}, bb_done, &.{});
+                _ = try f.addRet(alloc, bb_done, &.{s});
+                _ = try f.appendInst(alloc, bb_trap, .trap, .void, .{ .none = {} });
+                return f;
+            }
+        };
+        var orig = try buildFn.build(gpa);
+        defer orig.deinit(gpa);
+        var opt = try buildFn.build(gpa);
+        defer opt.deinit(gpa);
+        try expectExhaustiveU8SingleEquiv(gpa, &orig, &opt, tc.min_f, tc.max_f);
+    }
+}

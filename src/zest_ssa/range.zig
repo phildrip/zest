@@ -528,6 +528,33 @@ const Ctx = struct {
             }
         }
 
+        // Unsigned add no-overflow implication:
+        // For `s = x +% y`, `s >=u x` (or `s >=u y`) holds iff `x + y <= max_u` (no unsigned carry).
+        // Therefore `s >=u x.u_lo + y.u_lo`, `x <=u max_u - y.u_lo`, and `y <=u max_u - x.u_lo`.
+        const add_noovf: ?struct { sum_id: InstId, part_id: InstId } = switch (eff_cond) {
+            .uge => .{ .sum_id = a_id, .part_id = b_id },
+            .ule => .{ .sum_id = b_id, .part_id = a_id },
+            else => null,
+        };
+        if (add_noovf) |an| {
+            const si = self.func.instConst(an.sum_id);
+            if (si.op == .add and (si.data.bin.a == an.part_id or si.data.bin.b == an.part_id)) {
+                const other_id = if (si.data.bin.a == an.part_id) si.data.bin.b else si.data.bin.a;
+                const r_part = self.getRange(an.part_id);
+                const r_other = self.getRange(other_id);
+                const r_sum = self.getRange(an.sum_id);
+                if (r_part.isValid() and r_other.isValid() and r_sum.isValid()) {
+                    const lo128: u128 = @as(u128, r_part.u_lo) + @as(u128, r_other.u_lo);
+                    if (lo128 <= @as(u128, max_u)) {
+                        const hi128: u128 = @min(@as(u128, max_u), @as(u128, r_part.u_hi) + @as(u128, r_other.u_hi));
+                        try self.setRange(an.sum_id, r_sum.tightenUnsigned(@intCast(lo128), @intCast(hi128)));
+                        try self.setRange(an.part_id, r_part.tightenUnsigned(r_part.u_lo, max_u - r_other.u_lo));
+                        try self.setRange(other_id, r_other.tightenUnsigned(r_other.u_lo, max_u - r_part.u_lo));
+                    }
+                }
+            }
+        }
+
         // Alignment / zero-bit assumption: `icmp eq (bit_and(x, M_const)), 0` proves
         // all bits in `M_const` are 0 on `x` (and on `p` when `x = ptr_to_int(p)`).
         if (eff_cond == .eq) {

@@ -65,9 +65,11 @@ pub fn optimize(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air) Allo
         dumpTraceAir(zcu, fqn, "AIR_PRE", air.*);
     }
 
-    // Pass 0 (before dataflow/forwarding/DSE/LICM): 4x counted-loop unrolling in `.fast` mode.
-    if (opt_mode == .fast and air.instructions.len > 0) {
-        try unroll.unrollCountedLoops(pt, air);
+    // Pass 0 (before dataflow/forwarding/DSE/LICM): counted-loop unrolling.
+    // In `.fast` mode: full unroll for small constant trips (1..8) + 4x dynamic unroll.
+    // In `.safe` mode: strictly small constant-trip full unrolling (1..8) preserving all safety checks.
+    if ((opt_mode == .fast or opt_mode == .safe) and air.instructions.len > 0) {
+        try unroll.unrollCountedLoops(pt, air, opt_mode == .safe);
     }
 
     // Run dataflow + SROA passes:

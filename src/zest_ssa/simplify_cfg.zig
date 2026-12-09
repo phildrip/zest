@@ -300,15 +300,20 @@ fn threadConstantBlockParams(gpa: Allocator, func: *Func, stats: *Stats) Allocat
     defer gpa.free(specs);
     @memset(specs, .none);
 
+    const params_local = try gpa.alloc(bool, num_blocks);
+    defer gpa.free(params_local);
+    @memset(params_local, false);
+
     var any_spec = false;
     for (1..num_blocks) |bi| {
         const bb = BlockId.fromIndex(@intCast(bi));
         const blk = func.blockConst(bb);
         if (blk.params.items.len == 0 or blk.insts.items.len == 0) continue;
-        if (!blockParamsStayLocal(func, bb, total_uses)) continue;
+        const term_id = blk.insts.items[blk.insts.items.len - 1];
+        const term = func.instConst(term_id);
 
         if (blk.insts.items.len == 1) {
-            const term = func.instConst(blk.insts.items[0]);
+            params_local[bi] = blockParamsStayLocal(func, bb, total_uses);
             if (term.op == .br_if) {
                 const ci = func.instConst(term.data.br_if.cond);
                 if (ci.op == .block_param and ci.block == bb) {
@@ -322,19 +327,31 @@ fn threadConstantBlockParams(gpa: Allocator, func: *Func, stats: *Stats) Allocat
                     any_spec = true;
                 }
             }
-        } else if (blk.insts.items.len == 2) {
-            const cmp_id = blk.insts.items[0];
-            const cmp_inst = func.instConst(cmp_id);
-            const term = func.instConst(blk.insts.items[1]);
-            if (cmp_inst.op == .icmp and total_uses[cmp_id.index()] == 1 and
-                term.op == .br_if and term.data.br_if.cond == cmp_id)
-            {
-                const lhs = func.instConst(cmp_inst.data.icmp.a);
-                const rhs = func.instConst(cmp_inst.data.icmp.b);
+        } else if (term.op == .br_if) {
+            var all_pure = true;
+            for (blk.insts.items[0 .. blk.insts.items.len - 1]) |iid| {
+                if (!func.instConst(iid).op.isPure()) {
+                    all_pure = false;
+                    break;
+                }
+            }
+            if (!all_pure) continue;
+            const cond_id = term.data.br_if.cond;
+            const cond_inst = func.instConst(cond_id);
+            if (cond_inst.op == .block_param and cond_inst.block == bb) {
+                // Extra pure insts in `bb` -> only safe to thread to 0-succ sinks (`params_local = false`).
+                params_local[bi] = false;
+                specs[bi] = .{ .br_if_param = .{ .param_idx = cond_inst.data.param_index } };
+                any_spec = true;
+            } else if (cond_inst.op == .icmp and cond_inst.block == bb) {
+                const is_strict_two = (blk.insts.items.len == 2 and total_uses[cond_id.index()] == 1);
+                params_local[bi] = is_strict_two and blockParamsStayLocal(func, bb, total_uses);
+                const lhs = func.instConst(cond_inst.data.icmp.a);
+                const rhs = func.instConst(cond_inst.data.icmp.b);
                 if (lhs.op == .block_param and lhs.block == bb and rhs.op == .iconst) {
                     specs[bi] = .{ .br_if_icmp_param = .{
                         .param_idx = lhs.data.param_index,
-                        .cond = cmp_inst.data.icmp.cond,
+                        .cond = cond_inst.data.icmp.cond,
                         .rhs_const = rhs.data.imm64,
                         .cmp_ty = lhs.ty,
                     } };
@@ -342,7 +359,7 @@ fn threadConstantBlockParams(gpa: Allocator, func: *Func, stats: *Stats) Allocat
                 } else if (rhs.op == .block_param and rhs.block == bb and lhs.op == .iconst) {
                     specs[bi] = .{ .br_if_icmp_param = .{
                         .param_idx = rhs.data.param_index,
-                        .cond = cmp_inst.data.icmp.cond.swap(),
+                        .cond = cond_inst.data.icmp.cond.swap(),
                         .rhs_const = lhs.data.imm64,
                         .cmp_ty = rhs.ty,
                     } };
@@ -366,7 +383,7 @@ fn threadConstantBlockParams(gpa: Allocator, func: *Func, stats: *Stats) Allocat
 
         switch (term.op) {
             .jmp => {
-                if (try tryThreadEdge(gpa, func, specs, term.data.jmp.target, term.data.jmp.args, &sub_args)) |res| {
+                if (try tryThreadEdge(gpa, func, specs, params_local, term.data.jmp.target, term.data.jmp.args, &sub_args)) |res| {
                     const new_range = try func.addInstList(gpa, sub_args.items);
                     func.instPtr(term_id).data.jmp = .{ .target = res, .args = new_range };
                     stats.jumps_threaded += 1;
@@ -376,7 +393,7 @@ fn threadConstantBlockParams(gpa: Allocator, func: *Func, stats: *Stats) Allocat
             .br_if => {
                 const payload = term.data.br_if.payload;
                 const br = func.getBrIf(payload);
-                if (try tryThreadEdge(gpa, func, specs, br.then_bb, br.then_args, &sub_args)) |res| {
+                if (try tryThreadEdge(gpa, func, specs, params_local, br.then_bb, br.then_args, &sub_args)) |res| {
                     const new_range = try func.addInstList(gpa, sub_args.items);
                     func.extra.items[payload + 0] = @backingInt(res);
                     func.extra.items[payload + 1] = new_range.start;
@@ -384,7 +401,7 @@ fn threadConstantBlockParams(gpa: Allocator, func: *Func, stats: *Stats) Allocat
                     stats.jumps_threaded += 1;
                     changed = true;
                 }
-                if (try tryThreadEdge(gpa, func, specs, br.else_bb, br.else_args, &sub_args)) |res| {
+                if (try tryThreadEdge(gpa, func, specs, params_local, br.else_bb, br.else_args, &sub_args)) |res| {
                     const new_range = try func.addInstList(gpa, sub_args.items);
                     func.extra.items[payload + 3] = @backingInt(res);
                     func.extra.items[payload + 4] = new_range.start;
@@ -396,7 +413,7 @@ fn threadConstantBlockParams(gpa: Allocator, func: *Func, stats: *Stats) Allocat
             .br_table => {
                 const payload = term.data.br_table.payload;
                 const view = func.getBrTable(payload);
-                if (try tryThreadEdge(gpa, func, specs, view.default_bb, view.default_args, &sub_args)) |res| {
+                if (try tryThreadEdge(gpa, func, specs, params_local, view.default_bb, view.default_args, &sub_args)) |res| {
                     const new_range = try func.addInstList(gpa, sub_args.items);
                     func.extra.items[payload + 0] = @backingInt(res);
                     func.extra.items[payload + 1] = new_range.start;
@@ -406,7 +423,7 @@ fn threadConstantBlockParams(gpa: Allocator, func: *Func, stats: *Stats) Allocat
                 }
                 for (0..view.case_count) |ci| {
                     const c = view.caseAt(func, @intCast(ci));
-                    if (try tryThreadEdge(gpa, func, specs, c.target, c.args, &sub_args)) |res| {
+                    if (try tryThreadEdge(gpa, func, specs, params_local, c.target, c.args, &sub_args)) |res| {
                         const new_range = try func.addInstList(gpa, sub_args.items);
                         const off = view.cases_base + @as(u32, @intCast(ci)) * 7;
                         func.extra.items[off + 4] = @backingInt(res);
@@ -1002,10 +1019,37 @@ fn threadDiamondConstantParamBlocks(gpa: Allocator, func: *Func, stats: *Stats) 
     return changed;
 }
 
+fn isSafeZeroSuccSinkForTarget(func: *const Func, target: BlockId, sink: BlockId) bool {
+    if (sink == target) return false;
+    const sblk = func.blockConst(sink);
+    const tid = sblk.terminator() orelse return false;
+    switch (func.instConst(tid).op) {
+        .trap, .unreach, .ret => {},
+        else => return false,
+    }
+    const SinkCheck = struct {
+        func: *const Func,
+        target: BlockId,
+        uses_target_def: bool = false,
+        fn visit(self: *@This(), used: InstId) error{}!void {
+            if (used != .none and self.func.instConst(used).block == self.target) {
+                self.uses_target_def = true;
+            }
+        }
+    };
+    var chk: SinkCheck = .{ .func = func, .target = target };
+    for (sblk.insts.items) |iid| {
+        func.forEachOperand(func.instConst(iid), &chk, error{}, SinkCheck.visit) catch unreachable;
+        if (chk.uses_target_def) return false;
+    }
+    return true;
+}
+
 fn tryThreadEdge(
     gpa: Allocator,
     func: *const Func,
     specs: []const ThreadSpec,
+    params_local: []const bool,
     target: BlockId,
     in_args: ExtraRange,
     out_args: *std.ArrayListUnmanaged(InstId),
@@ -1014,37 +1058,36 @@ fn tryThreadEdge(
     if (spec == .none) return null;
     const args = func.extraInsts(in_args);
     const tblk = func.blockConst(target);
+    const local_ok = params_local[target.index()];
 
+    const term_id = tblk.terminator() orelse return null;
+    const term_inst = func.instConst(term_id);
+    var next_bb: BlockId = .none;
+    var next_args: ExtraRange = .empty;
     switch (spec) {
         .none => return null,
         .br_if_param => |s| {
             const arg_inst = func.instConst(args[s.param_idx]);
             if (arg_inst.op != .iconst) return null;
-            const br = func.getBrIf(func.instConst(tblk.insts.items[0]).data.br_if.payload);
-            const next_bb = if (arg_inst.data.imm64 != 0) br.then_bb else br.else_bb;
-            const next_args = if (arg_inst.data.imm64 != 0) br.then_args else br.else_args;
-            if (next_bb == target) return null;
-            try substituteEdgeArgs(gpa, func, target, in_args, next_args, out_args);
-            return next_bb;
+            const br = func.getBrIf(term_inst.data.br_if.payload);
+            next_bb = if (arg_inst.data.imm64 != 0) br.then_bb else br.else_bb;
+            next_args = if (arg_inst.data.imm64 != 0) br.then_args else br.else_args;
         },
         .br_if_icmp_param => |s| {
             const arg_inst = func.instConst(args[s.param_idx]);
             if (arg_inst.op != .iconst) return null;
             const taken = evalICmpConst(s.cond, arg_inst.data.imm64, s.rhs_const, s.cmp_ty, func.target) orelse return null;
-            const br = func.getBrIf(func.instConst(tblk.insts.items[1]).data.br_if.payload);
-            const next_bb = if (taken) br.then_bb else br.else_bb;
-            const next_args = if (taken) br.then_args else br.else_args;
-            if (next_bb == target) return null;
-            try substituteEdgeArgs(gpa, func, target, in_args, next_args, out_args);
-            return next_bb;
+            const br = func.getBrIf(term_inst.data.br_if.payload);
+            next_bb = if (taken) br.then_bb else br.else_bb;
+            next_args = if (taken) br.then_args else br.else_args;
         },
         .br_table_param => |s| {
             const arg_inst = func.instConst(args[s.param_idx]);
             if (arg_inst.op != .iconst) return null;
             const v = arg_inst.data.imm64;
-            const view = func.getBrTable(func.instConst(tblk.insts.items[0]).data.br_table.payload);
-            var next_bb = view.default_bb;
-            var next_args = view.default_args;
+            const view = func.getBrTable(term_inst.data.br_table.payload);
+            next_bb = view.default_bb;
+            next_args = view.default_args;
             for (0..view.case_count) |ci| {
                 const c = view.caseAt(func, @intCast(ci));
                 if (v >= c.lo and v <= c.hi) {
@@ -1053,11 +1096,14 @@ fn tryThreadEdge(
                     break;
                 }
             }
-            if (next_bb == target) return null;
-            try substituteEdgeArgs(gpa, func, target, in_args, next_args, out_args);
-            return next_bb;
         },
     }
+    if (next_bb == target) return null;
+    if (!local_ok) {
+        if (next_args.len != 0 or !isSafeZeroSuccSinkForTarget(func, target, next_bb)) return null;
+    }
+    try substituteEdgeArgs(gpa, func, target, in_args, next_args, out_args);
+    return next_bb;
 }
 
 /// Forwards edges targeting trivial empty jump blocks (`B: jmp T(args)`) straight
