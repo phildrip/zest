@@ -210,7 +210,8 @@ pub fn allocate(gpa: Allocator, vfunc: *VFunc) AllocError!AllocResult {
         block_start[bi] = cursor;
         cursor += 2; // block-param def slot at block_start[bi]
         const blk = vfunc.blockConst(bid);
-        for (blk.insts.items) |iid| {
+        const is_noreturn_blk = blk.succs.items.len == 0;
+        for (blk.insts.items, 0..) |iid, inst_i| {
             inst_pos[iid.index()] = cursor;
             const inst = vfunc.insts.items[iid.index()];
             var avoid_gp: u64 = 0;
@@ -224,12 +225,31 @@ pub fn allocate(gpa: Allocator, vfunc: *VFunc) AllocError!AllocResult {
                     }
                 }
             }
-            if (inst.clobbers_gp != 0 or inst.clobbers_fp != 0 or avoid_gp != 0 or avoid_fp != 0) {
+            // A call in a 0-successor block with no subsequent uses in that block
+            // (e.g. `call std.debug.panic*(...); unreach;`) never returns and has
+            // zero live-out vregs, so it cannot clobber any live-through register!
+            var skip_call_clobber = false;
+            if (is_noreturn_blk and inst.flags.is_call) {
+                var has_later_use = false;
+                for (blk.insts.items[inst_i + 1 ..]) |later_iid| {
+                    for (vfunc.instOperands(later_iid)) |lop| {
+                        if (lop.kind == .use) {
+                            has_later_use = true;
+                            break;
+                        }
+                    }
+                    if (has_later_use) break;
+                }
+                skip_call_clobber = !has_later_use;
+            }
+            const eff_clobbers_gp = if (skip_call_clobber) 0 else inst.clobbers_gp;
+            const eff_clobbers_fp = if (skip_call_clobber) 0 else inst.clobbers_fp;
+            if (eff_clobbers_gp != 0 or eff_clobbers_fp != 0 or avoid_gp != 0 or avoid_fp != 0) {
                 // 3-point layout: pos = use/early_def start, pos + 1 = clobber, pos + 2 = def.
                 try clobbers.append(gpa, .{
                     .pos = cursor + 1,
-                    .mask_gp = inst.clobbers_gp,
-                    .mask_fp = inst.clobbers_fp,
+                    .mask_gp = eff_clobbers_gp,
+                    .mask_fp = eff_clobbers_fp,
                     .avoid_gp = avoid_gp,
                     .avoid_fp = avoid_fp,
                 });
@@ -544,6 +564,18 @@ fn validateVFunc(vfunc: *const VFunc) AllocError!void {
     }
 }
 
+fn isColdNoReturnBlock(vfunc: *const VFunc, bid: MBlockId) bool {
+    if (bid.index() == 0) return false;
+    const mb = vfunc.blockConst(bid);
+    if (mb.succs.items.len != 0) return false;
+    if (mb.is_cold) return true;
+    // Any 0-successor non-entry block that does not end in a normal `ret` (e.g.
+    // panic call + trap/unreach) is a cold noreturn tail block on every target.
+    if (mb.insts.items.len == 0) return false;
+    const last = &vfunc.insts.items[mb.insts.items[mb.insts.items.len - 1].index()];
+    return !last.flags.is_ret;
+}
+
 fn computeRpo(
     gpa: Allocator,
     vfunc: *const VFunc,
@@ -594,7 +626,7 @@ fn computeRpo(
                 const tb = vf.blockConst(edge.target);
                 // Higher priority => pushed LATER => lands EARLIER in RPO (hotter fall-through)!
                 var prio: u32 = 0;
-                if (!tb.is_cold) prio += 100_000;
+                if (!tb.is_cold and !isColdNoReturnBlock(vf, edge.target)) prio += 100_000;
                 if (!tb.is_trampoline) prio += 10_000;
                 prio += @as(u32, @min(tb.loop_depth, 255)) * 64;
                 if (si == 0) prio += 1; // prefer `then` arm when tied
@@ -650,6 +682,11 @@ fn computeRpo(
         }
     }
 
+    // Emit RPO (reverse postorder). Note: we deliberately do NOT sink cold 0-succ
+    // blocks to the very end of RPO before linear-scan RA, because panic blocks use
+    // values from earlier loops and tail-sinking stretches their live intervals across
+    // unrelated loops, increasing register pressure. DFS priority (`!isColdNoReturnBlock`)
+    // already keeps hot continuations before cold panic arms locally!
     try rpo_out.ensureTotalCapacity(gpa, postorder.items.len);
     var i: usize = postorder.items.len;
     while (i > 0) {

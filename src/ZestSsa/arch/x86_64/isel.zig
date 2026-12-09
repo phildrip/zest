@@ -319,7 +319,14 @@ pub fn select(
     for (0..num_blocks) |bi| {
         const mb = try out.vfunc.addBlock(gpa);
         assert(mb.index() == bi);
-        out.vfunc.block(mb).loop_depth = @intCast(@min(cfg.loop_depth[bi], std.math.maxInt(u16)));
+        const mb_ptr = out.vfunc.block(mb);
+        mb_ptr.loop_depth = @intCast(@min(cfg.loop_depth[bi], std.math.maxInt(u16)));
+        if (func.blockConst(BlockId.fromIndex(@intCast(bi))).terminator()) |tid| {
+            const top = func.instConst(tid).op;
+            if (top == .trap or top == .unreach) {
+                mb_ptr.is_cold = true;
+            }
+        }
     }
 
     // Map each SSA InstId -> VReg.

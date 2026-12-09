@@ -1943,6 +1943,74 @@ const LowerCtx = struct {
                         .icmp = .{ .cond = cond, .a = err_code, .b = zero },
                     }) };
                 },
+                .is_named_enum_value => {
+                    const un_op = datas[bi].un_op;
+                    const enum_ty = self.air.typeOf(un_op, ip);
+                    if (ip.indexToKey(enum_ty.toIntern()) != .enum_type) return self.fail("is_named_enum_non_enum");
+                    const loaded_enum = ip.loadEnumType(enum_ty.toIntern());
+                    const tag_ty = Type.fromInterned(loaded_enum.int_tag_type);
+                    const int_info = tag_ty.intInfo(zcu);
+                    if (int_info.bits == 0) {
+                        const c = try self.func.addIconst(self.gpa, self.cur_bb, .i1, if (loaded_enum.field_names.len > 0) 1 else 0);
+                        self.vals[bi] = .{ .scalar = c };
+                    } else {
+                        if (int_info.bits > 64) return self.fail("is_named_enum_wide");
+                        const sty = self.mapScalarType(tag_ty) orelse return self.fail("is_named_enum_ty");
+                        const sty_bits = sty.bitSize(self.target);
+                        var val = try self.lowerScalarRef(un_op);
+                        if (int_info.bits < sty_bits) {
+                            if (int_info.signedness == .unsigned) {
+                                const mask: u64 = (@as(u64, 1) << @intCast(int_info.bits)) - 1;
+                                const cm = try self.func.addIconst(self.gpa, self.cur_bb, sty, mask);
+                                val = try self.func.appendInst(self.gpa, self.cur_bb, .bit_and, sty, .{ .bin = .{ .a = val, .b = cm } });
+                            } else {
+                                const sh = try self.func.addIconst(self.gpa, self.cur_bb, sty, sty_bits - int_info.bits);
+                                const shl_v = try self.func.appendInst(self.gpa, self.cur_bb, .shl, sty, .{ .bin = .{ .a = val, .b = sh } });
+                                val = try self.func.appendInst(self.gpa, self.cur_bb, .shr_s, sty, .{ .bin = .{ .a = shl_v, .b = sh } });
+                            }
+                        }
+
+                        if (loaded_enum.field_values.len == 0) {
+                            const n_fields: u64 = loaded_enum.field_names.len;
+                            if (n_fields == 0) {
+                                self.vals[bi] = .{ .scalar = try self.func.addIconst(self.gpa, self.cur_bb, .i1, 0) };
+                            } else if (int_info.bits < 64 and n_fields == (@as(u64, 1) << @intCast(int_info.bits))) {
+                                self.vals[bi] = .{ .scalar = try self.func.addIconst(self.gpa, self.cur_bb, .i1, 1) };
+                            } else {
+                                const cn = try self.func.addIconst(self.gpa, self.cur_bb, sty, n_fields);
+                                self.vals[bi] = .{ .scalar = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
+                                    .icmp = .{ .cond = .ult, .a = val, .b = cn },
+                                }) };
+                            }
+                        } else {
+                            const fvals = loaded_enum.field_values.get(ip);
+                            if (fvals.len == 0) {
+                                self.vals[bi] = .{ .scalar = try self.func.addIconst(self.gpa, self.cur_bb, .i1, 0) };
+                            } else if (fvals.len <= 16) {
+                                const sty_mask: u64 = if (sty_bits == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(sty_bits)) - 1;
+                                var acc: InstId = .none;
+                                for (fvals) |fv_ip| {
+                                    const fv = Value.fromInterned(fv_ip);
+                                    const raw_bits: u64 = if (int_info.signedness == .signed)
+                                        @bitCast(fv.toSignedInt(zcu))
+                                    else
+                                        fv.toUnsignedInt(zcu);
+                                    const cf = try self.func.addIconst(self.gpa, self.cur_bb, sty, raw_bits & sty_mask);
+                                    const eq_i = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
+                                        .icmp = .{ .cond = .eq, .a = val, .b = cf },
+                                    });
+                                    acc = if (acc == .none)
+                                        eq_i
+                                    else
+                                        try self.func.appendInst(self.gpa, self.cur_bb, .bit_or, .i1, .{ .bin = .{ .a = acc, .b = eq_i } });
+                                }
+                                self.vals[bi] = .{ .scalar = acc };
+                            } else {
+                                return self.fail("is_named_enum_large");
+                            }
+                        }
+                    }
+                },
                 .unwrap_errunion_err => {
                     const ty_op = datas[bi].ty_op;
                     const eu_ty = self.air.typeOf(ty_op.operand, ip);

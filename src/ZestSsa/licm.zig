@@ -228,6 +228,7 @@ pub const AliasCtx = struct {
         size_b: u32,
     ) bool {
         if (size_a == 0 or size_b == 0) return false;
+        if (ptr_a.index() >= self.origins.len or ptr_b.index() >= self.origins.len) return true;
         const oa = self.origins[ptr_a.index()];
         const ob = self.origins[ptr_b.index()];
 
@@ -262,6 +263,7 @@ pub const AliasCtx = struct {
         off_b: i32,
     ) bool {
         if (ptr_a == ptr_b and off_a == off_b) return true;
+        if (ptr_a.index() >= self.origins.len or ptr_b.index() >= self.origins.len) return false;
         const oa = self.origins[ptr_a.index()];
         const ob = self.origins[ptr_b.index()];
         if (!oa.base.eql(ob.base)) return false;
@@ -269,6 +271,26 @@ pub const AliasCtx = struct {
         const a0: i128 = @as(i128, oa.off.?) + @as(i128, off_a);
         const b0: i128 = @as(i128, ob.off.?) + @as(i128, off_b);
         return a0 == b0;
+    }
+
+    pub fn exactByteDelta(
+        self: *const AliasCtx,
+        base_ptr: InstId,
+        base_off: i32,
+        sub_ptr: InstId,
+        sub_off: i32,
+    ) ?i128 {
+        if (base_ptr == sub_ptr) {
+            return @as(i128, sub_off) - @as(i128, base_off);
+        }
+        if (base_ptr.index() >= self.origins.len or sub_ptr.index() >= self.origins.len) return null;
+        const oa = self.origins[base_ptr.index()];
+        const ob = self.origins[sub_ptr.index()];
+        if (!oa.base.eql(ob.base)) return null;
+        if (oa.off == null or ob.off == null) return null;
+        const a0: i128 = @as(i128, oa.off.?) + @as(i128, base_off);
+        const b0: i128 = @as(i128, ob.off.?) + @as(i128, sub_off);
+        return b0 - a0;
     }
 };
 
@@ -298,7 +320,14 @@ pub fn run(gpa: Allocator, func: *Func, cfg_ptr: *Cfg) Allocator.Error!Stats {
 
     // 3. LICM over natural loops (innermost-first).
     if (cfg_ptr.loops.len > 0 and !cfg_ptr.is_irreducible) {
+        const prev_hoisted = stats.loads_hoisted;
         try runLicm(gpa, func, cfg_ptr, &stats);
+        // Forward newly hoisted loads against dominating stores in the same preheader block!
+        if (stats.loads_hoisted > prev_hoisted) {
+            var aa = try AliasCtx.compute(gpa, func, cfg_ptr);
+            defer aa.deinit(gpa);
+            try runLocalMemOpt(gpa, func, cfg_ptr, &aa, &stats);
+        }
     }
 
     // 4. Loop Unswitching on loop-invariant `br_if` conditions (bounded).
@@ -338,13 +367,16 @@ fn runLocalMemOpt(
     var any_replaced = false;
     var entries: [32]MemEntry = undefined;
     var entry_len: usize = 0;
+    var out_insts: std.ArrayListUnmanaged(InstId) = .empty;
+    defer out_insts.deinit(gpa);
 
     for (cfg.rpo) |bid| {
         entry_len = 0;
-        const blk = func.blockPtr(bid);
-        var write_i: usize = 0;
+        out_insts.clearRetainingCapacity();
+        const orig_insts = try gpa.dupe(InstId, func.blockConst(bid).insts.items);
+        defer gpa.free(orig_insts);
 
-        for (blk.insts.items) |iid| {
+        for (orig_insts) |iid| {
             if (any_replaced) {
                 simplify_cfg.rewriteOperands(func, iid, replace);
             }
@@ -355,32 +387,114 @@ fn runLocalMemOpt(
                     if (inst.data.load.flags.is_volatile or inst.data.load.flags.is_atomic) {
                         // Volatile/atomic load is an observation barrier: do not forward or DSE past it.
                         entry_len = 0;
-                        blk.insts.items[write_i] = iid;
-                        write_i += 1;
+                        try out_insts.append(gpa, iid);
                         continue;
                     }
                     const ptr = inst.data.load.ptr;
                     const off = inst.data.load.off;
                     const size = inst.ty.byteSize(func.target);
+                    const load_ty = inst.ty;
 
-                    var forwarded: InstId = .none;
+                    const FwdKind = union(enum) {
+                        none,
+                        exact: InstId,
+                        cast_op: struct { op: ir.Opcode, src: InstId },
+                        subword_le: struct { src: InstId, src_ty: ScalarType, shift_bits: u64 },
+                    };
+                    var fwd: FwdKind = .none;
                     for (entries[0..entry_len]) |*e| {
-                        if (forwarded == .none and e.ty == inst.ty and aa.sameExactLoc(e.ptr, e.off, ptr, off)) {
-                            forwarded = e.val;
-                            e.dead_store_candidate = .none;
-                            continue;
+                        if (fwd == .none and aa.sameExactLoc(e.ptr, e.off, ptr, off)) {
+                            if (e.ty == load_ty) {
+                                fwd = .{ .exact = e.val };
+                                e.dead_store_candidate = .none;
+                                continue;
+                            }
+                            if (e.size == size and size > 0) {
+                                const ptr_int_ty: ScalarType = if (func.target.ptr_bits == 32) .i32 else .i64;
+                                if (e.ty == ptr_int_ty and load_ty == .ptr) {
+                                    fwd = .{ .cast_op = .{ .op = .int_to_ptr, .src = e.val } };
+                                    e.dead_store_candidate = .none;
+                                    continue;
+                                } else if (e.ty == .ptr and load_ty == ptr_int_ty) {
+                                    fwd = .{ .cast_op = .{ .op = .ptr_to_int, .src = e.val } };
+                                    e.dead_store_candidate = .none;
+                                    continue;
+                                } else if ((e.ty == .i64 and load_ty == .f64) or (e.ty == .f64 and load_ty == .i64) or
+                                    (e.ty == .i32 and load_ty == .f32) or (e.ty == .f32 and load_ty == .i32))
+                                {
+                                    fwd = .{ .cast_op = .{ .op = .bitcast, .src = e.val } };
+                                    e.dead_store_candidate = .none;
+                                    continue;
+                                }
+                            }
+                        }
+                        if (fwd == .none and func.target.endian == .little and
+                            e.ty.isInt() and e.ty != .i1 and e.ty != .i128 and
+                            load_ty.isInt() and load_ty != .i1 and load_ty != .i128 and
+                            size > 0 and size < e.size)
+                        {
+                            if (aa.exactByteDelta(e.ptr, e.off, ptr, off)) |delta| {
+                                if (delta >= 0 and delta + @as(i128, size) <= @as(i128, e.size)) {
+                                    fwd = .{ .subword_le = .{
+                                        .src = e.val,
+                                        .src_ty = e.ty,
+                                        .shift_bits = @intCast(delta * 8),
+                                    } };
+                                    e.dead_store_candidate = .none;
+                                    continue;
+                                }
+                            }
                         }
                         if (aa.mayAlias(e.ptr, e.off, e.size, ptr, off, size)) {
                             e.dead_store_candidate = .none;
                         }
                     }
 
-                    if (forwarded != .none) {
-                        replace[iid.index()] = forwarded;
-                        func.instPtr(iid).block = .none;
-                        any_replaced = true;
-                        stats.loads_forwarded += 1;
-                        continue;
+                    switch (fwd) {
+                        .exact => |val_id| {
+                            replace[iid.index()] = val_id;
+                            func.instPtr(iid).block = .none;
+                            any_replaced = true;
+                            stats.loads_forwarded += 1;
+                            continue;
+                        },
+                        .cast_op => |co| {
+                            const p = func.instPtr(iid);
+                            p.op = co.op;
+                            p.data = .{ .un = .{ .a = co.src } };
+                            stats.loads_forwarded += 1;
+                            try out_insts.append(gpa, iid);
+                            continue;
+                        },
+                        .subword_le => |sw| {
+                            var src_id = sw.src;
+                            if (sw.shift_bits > 0) {
+                                const sh_c = InstId.fromIndex(@intCast(func.insts.items.len));
+                                try func.insts.append(gpa, .{
+                                    .op = .iconst,
+                                    .ty = sw.src_ty,
+                                    .block = bid,
+                                    .data = .{ .imm64 = sw.shift_bits },
+                                });
+                                try out_insts.append(gpa, sh_c);
+                                const shifted = InstId.fromIndex(@intCast(func.insts.items.len));
+                                try func.insts.append(gpa, .{
+                                    .op = .shr_u,
+                                    .ty = sw.src_ty,
+                                    .block = bid,
+                                    .data = .{ .bin = .{ .a = src_id, .b = sh_c } },
+                                });
+                                try out_insts.append(gpa, shifted);
+                                src_id = shifted;
+                            }
+                            const p = func.instPtr(iid);
+                            p.op = .trunc;
+                            p.data = .{ .un = .{ .a = src_id } };
+                            stats.loads_forwarded += 1;
+                            try out_insts.append(gpa, iid);
+                            continue;
+                        },
+                        .none => {},
                     }
 
                     if (entry_len < entries.len) {
@@ -388,20 +502,18 @@ fn runLocalMemOpt(
                             .ptr = ptr,
                             .off = off,
                             .size = size,
-                            .ty = inst.ty,
+                            .ty = load_ty,
                             .val = iid,
                             .dead_store_candidate = .none,
                         };
                         entry_len += 1;
                     }
-                    blk.insts.items[write_i] = iid;
-                    write_i += 1;
+                    try out_insts.append(gpa, iid);
                 },
                 .store => {
                     if (inst.data.store.flags.is_volatile or inst.data.store.flags.is_atomic) {
                         entry_len = 0;
-                        blk.insts.items[write_i] = iid;
-                        write_i += 1;
+                        try out_insts.append(gpa, iid);
                         continue;
                     }
                     const ptr = inst.data.store.ptr;
@@ -414,12 +526,10 @@ fn runLocalMemOpt(
                     var keep_e: usize = 0;
                     for (entries[0..entry_len]) |e| {
                         if (e.dead_store_candidate != .none and e.size == size and aa.sameExactLoc(e.ptr, e.off, ptr, off)) {
-                            // Remove the earlier dead store from `blk.insts[0..write_i]`.
                             const dead_id = e.dead_store_candidate;
-                            for (0..write_i) |k| {
-                                if (blk.insts.items[k] == dead_id) {
-                                    std.mem.copyForwards(InstId, blk.insts.items[k .. write_i - 1], blk.insts.items[k + 1 .. write_i]);
-                                    write_i -= 1;
+                            for (out_insts.items, 0..) |oi, k| {
+                                if (oi == dead_id) {
+                                    _ = out_insts.orderedRemove(k);
                                     func.instPtr(dead_id).block = .none;
                                     stats.dead_stores_removed += 1;
                                     break;
@@ -446,17 +556,18 @@ fn runLocalMemOpt(
                         };
                         entry_len += 1;
                     }
-                    blk.insts.items[write_i] = iid;
-                    write_i += 1;
+                    try out_insts.append(gpa, iid);
                 },
                 .call => {
                     // Keep entries backed by non-captured local StackSlots not passed to this call!
                     const args = func.extraInsts(inst.data.call.args);
                     var keep_e: usize = 0;
                     for (entries[0..entry_len]) |e| {
+                        if (e.ptr.index() >= aa.origins.len) continue;
                         const base = aa.origins[e.ptr.index()].base;
                         const preserved = if (base == .slot and !aa.slot_captured[base.slot.index()]) blk_p: {
                             for (args) |arg_id| {
+                                if (arg_id.index() >= aa.origins.len) continue;
                                 const ab = aa.origins[arg_id.index()].base;
                                 if (ab == .slot and ab.slot == base.slot) break :blk_p false;
                             }
@@ -468,21 +579,20 @@ fn runLocalMemOpt(
                         }
                     }
                     entry_len = keep_e;
-                    blk.insts.items[write_i] = iid;
-                    write_i += 1;
+                    try out_insts.append(gpa, iid);
                 },
                 .call_indirect, .memcpy, .memmove, .memset => {
                     entry_len = 0;
-                    blk.insts.items[write_i] = iid;
-                    write_i += 1;
+                    try out_insts.append(gpa, iid);
                 },
                 else => {
-                    blk.insts.items[write_i] = iid;
-                    write_i += 1;
+                    try out_insts.append(gpa, iid);
                 },
             }
         }
-        blk.insts.shrinkRetainingCapacity(write_i);
+        const blk = func.blockPtr(bid);
+        blk.insts.clearRetainingCapacity();
+        try blk.insts.appendSlice(gpa, out_insts.items);
     }
 
     // Propagate replacements into any remaining blocks / backedges!

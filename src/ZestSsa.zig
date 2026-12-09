@@ -20,6 +20,7 @@ pub const lower_air = @import("ZestSsa/lower_air.zig");
 pub const mem2reg = @import("ZestSsa/mem2reg.zig");
 pub const simplify_cfg = @import("ZestSsa/simplify_cfg.zig");
 pub const gvn = @import("ZestSsa/gvn.zig");
+pub const range = @import("ZestSsa/range.zig");
 pub const licm = @import("ZestSsa/licm.zig");
 pub const mach = @import("ZestSsa/mach.zig");
 pub const mach_licm = @import("ZestSsa/mach_licm.zig");
@@ -126,8 +127,34 @@ pub fn tryGenerateX86_64(
         ssa_cfg.deinit(gpa);
         ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
     }
+    const range1 = try range.run(gpa, &ssa_func, &ssa_cfg);
+    if (range1.changedAny()) {
+        const scfg_r1 = try simplify_cfg.run(gpa, &ssa_func);
+        if (scfg_r1.changedAny()) {
+            ssa_cfg.deinit(gpa);
+            ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
+        }
+        if (scfg_r1.blocks_removed > 0) {
+            const m2r_post = try mem2reg.run(gpa, &ssa_func, &ssa_cfg);
+            if (m2r_post.slots_promoted > 0) {
+                const scfg_m = try simplify_cfg.run(gpa, &ssa_func);
+                if (scfg_m.changedAny()) {
+                    ssa_cfg.deinit(gpa);
+                    ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
+                }
+            }
+        }
+        const gvn_r1 = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+        if (gvn_r1.changedAny()) {
+            const scfg_g1 = try simplify_cfg.run(gpa, &ssa_func);
+            if (scfg_g1.changedAny()) {
+                ssa_cfg.deinit(gpa);
+                ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
+            }
+        }
+    }
     var licm_changed_any = false;
-    var post_licm_changed = false;
+    var post_licm_changed = range1.changedAny();
     var licm_round: usize = 0;
     while (licm_round < 3) : (licm_round += 1) {
         const licm_stats = try licm.run(gpa, &ssa_func, &ssa_cfg);
@@ -148,7 +175,34 @@ pub fn tryGenerateX86_64(
                 ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
             }
         }
-        if (licm_stats.loops_unswitched == 0) break;
+        const range2 = try range.run(gpa, &ssa_func, &ssa_cfg);
+        if (range2.changedAny()) {
+            post_licm_changed = true;
+            const scfg_r2 = try simplify_cfg.run(gpa, &ssa_func);
+            if (scfg_r2.changedAny()) {
+                ssa_cfg.deinit(gpa);
+                ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
+            }
+            if (scfg_r2.blocks_removed > 0) {
+                const m2r_post2 = try mem2reg.run(gpa, &ssa_func, &ssa_cfg);
+                if (m2r_post2.slots_promoted > 0) {
+                    const scfg_m2 = try simplify_cfg.run(gpa, &ssa_func);
+                    if (scfg_m2.changedAny()) {
+                        ssa_cfg.deinit(gpa);
+                        ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
+                    }
+                }
+            }
+            const gvn_r2 = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+            if (gvn_r2.changedAny()) {
+                const scfg_g2 = try simplify_cfg.run(gpa, &ssa_func);
+                if (scfg_g2.changedAny()) {
+                    ssa_cfg.deinit(gpa);
+                    ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
+                }
+            }
+        }
+        if (licm_stats.loops_unswitched == 0 and !range2.changedAny()) break;
     }
     const sunk_insts = try licm.sinkPureInsts(gpa, &ssa_func, &ssa_cfg);
     if (sunk_insts > 0) post_licm_changed = true;

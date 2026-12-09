@@ -93,6 +93,7 @@ pub fn run(gpa: Allocator, func: *Func) Allocator.Error!Stats {
         if (try threadDiamondConstantParamBlocks(gpa, func, &stats)) round_changed = true;
         if (try forwardEmptyJumpBlocks(gpa, func, &stats)) round_changed = true;
         if (try compactUnreachableBlocks(gpa, func, &stats)) round_changed = true;
+        if (try eliminateSinglePredBlockParams(gpa, func, &stats)) round_changed = true;
         if (try mergeLinearBlocks(gpa, func, &stats)) round_changed = true;
 
         if (!round_changed) break;
@@ -1165,6 +1166,151 @@ fn forwardEmptyJumpBlocks(gpa: Allocator, func: *Func, stats: *Stats) Allocator.
     }
 
     return changed;
+}
+
+/// Eliminates block parameters on any reachable non-entry block `B` that has
+/// strictly ONE incoming CFG edge across the entire function (e.g. `br_if`
+/// checked-arithmetic `ok(res)` target, or a single `br_table` arm).
+/// Must run after `compactUnreachableBlocks` so every block is reachable from `bb0`,
+/// guaranteeing that the sole predecessor `P != B` strictly dominates `B`.
+fn eliminateSinglePredBlockParams(gpa: Allocator, func: *Func, stats: *Stats) Allocator.Error!bool {
+    const num_blocks = func.blocks.items.len;
+    if (num_blocks <= 1) return false;
+
+    const in_edges = try gpa.alloc(u32, num_blocks);
+    defer gpa.free(in_edges);
+    @memset(in_edges, 0);
+    in_edges[0] = 1; // implicit entry edge
+
+    const sole_pred = try gpa.alloc(BlockId, num_blocks);
+    defer gpa.free(sole_pred);
+    @memset(sole_pred, .none);
+
+    const sole_args = try gpa.alloc(ExtraRange, num_blocks);
+    defer gpa.free(sole_args);
+    @memset(sole_args, ExtraRange.empty);
+
+    for (func.blocks.items, 0..) |*blk, bi| {
+        if (blk.insts.items.len == 0) continue;
+        const src_bb = BlockId.fromIndex(@intCast(bi));
+        const term = func.instConst(blk.insts.items[blk.insts.items.len - 1]);
+        const EdgeRec = struct {
+            src: BlockId,
+            counts: []u32,
+            preds: []BlockId,
+            args: []ExtraRange,
+            fn visit(c: *@This(), target: BlockId, edge_args: ExtraRange) error{}!void {
+                const ti = target.index();
+                c.counts[ti] +|= 1;
+                if (c.counts[ti] == 1) {
+                    c.preds[ti] = c.src;
+                    c.args[ti] = edge_args;
+                }
+            }
+        };
+        var er: EdgeRec = .{ .src = src_bb, .counts = in_edges, .preds = sole_pred, .args = sole_args };
+        func.forEachSuccEdge(term, &er, error{}, EdgeRec.visit) catch unreachable;
+    }
+
+    var any_candidate = false;
+    for (1..num_blocks) |bi| {
+        const bb = BlockId.fromIndex(@intCast(bi));
+        if (in_edges[bi] == 1 and sole_pred[bi] != .none and sole_pred[bi] != bb and func.blockConst(bb).params.items.len > 0) {
+            any_candidate = true;
+            break;
+        }
+    }
+    if (!any_candidate) return false;
+
+    const replace = try gpa.alloc(InstId, func.insts.items.len);
+    defer gpa.free(replace);
+    @memset(replace, .none);
+
+    const cleared = try gpa.alloc(bool, num_blocks);
+    defer gpa.free(cleared);
+    @memset(cleared, false);
+
+    for (1..num_blocks) |bi| {
+        const bb = BlockId.fromIndex(@intCast(bi));
+        const blk = func.blockPtr(bb);
+        if (in_edges[bi] != 1 or sole_pred[bi] == .none or sole_pred[bi] == bb) continue;
+        if (blk.params.items.len == 0) continue;
+
+        const args = func.extraInsts(sole_args[bi]);
+        assert(args.len == blk.params.items.len);
+        for (blk.params.items, args) |pid, arg_id| {
+            if (arg_id != pid) {
+                replace[pid.index()] = arg_id;
+            }
+            func.instPtr(pid).block = .none;
+            stats.params_removed += 1;
+        }
+        blk.params.clearRetainingCapacity();
+        cleared[bi] = true;
+    }
+
+    // Clear outgoing edge argument ranges for every cleared target block.
+    for (func.blocks.items) |*blk| {
+        if (blk.insts.items.len == 0) continue;
+        const term_id = blk.insts.items[blk.insts.items.len - 1];
+        const term = func.instPtr(term_id);
+        switch (term.op) {
+            .jmp => {
+                if (cleared[term.data.jmp.target.index()]) {
+                    term.data.jmp.args = ExtraRange.empty;
+                }
+            },
+            .br_if => {
+                const payload = term.data.br_if.payload;
+                const br = func.getBrIf(payload);
+                if (cleared[br.then_bb.index()]) {
+                    func.extra.items[payload + 1] = 0;
+                    func.extra.items[payload + 2] = 0;
+                }
+                if (cleared[br.else_bb.index()]) {
+                    func.extra.items[payload + 4] = 0;
+                    func.extra.items[payload + 5] = 0;
+                }
+            },
+            .br_table => {
+                const payload = term.data.br_table.payload;
+                const view = func.getBrTable(payload);
+                if (cleared[view.default_bb.index()]) {
+                    func.extra.items[payload + 1] = 0;
+                    func.extra.items[payload + 2] = 0;
+                }
+                for (0..view.case_count) |ci| {
+                    const c = view.caseAt(func, @intCast(ci));
+                    if (cleared[c.target.index()]) {
+                        const off = view.cases_base + @as(u32, @intCast(ci)) * 7;
+                        func.extra.items[off + 5] = 0;
+                        func.extra.items[off + 6] = 0;
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+
+    // Path-compress replacement chains (e.g. single-pred chain B1 -> B2) and rewrite all operands.
+    for (replace, 0..) |r, idx| {
+        if (r == .none) continue;
+        var cur = r;
+        var steps: usize = 0;
+        while (cur.index() < replace.len and replace[cur.index()] != .none and steps < replace.len) : (steps += 1) {
+            const next = replace[cur.index()];
+            if (next == cur) break;
+            cur = next;
+        }
+        replace[idx] = cur;
+    }
+    for (func.blocks.items) |*blk| {
+        for (blk.insts.items) |iid| {
+            rewriteOperands(func, iid, replace);
+        }
+    }
+
+    return true;
 }
 
 /// Merges `A -> B` whenever `A` ends in unconditional `jmp B(args)` (`B != A`, `B != bb0`)

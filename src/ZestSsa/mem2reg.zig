@@ -117,9 +117,28 @@ const UpwardLoad = struct {
     bb: BlockId,
 };
 
-/// Runs byte-slice SROA + Braun SSA construction on `func`.
+/// Runs byte-slice SROA + Braun SSA construction on `func` to a bounded fixpoint.
+/// Iterating handles nested pointer-to-slot locals (e.g. inlined `self: *T` args)
+/// whose promotion exposes previously-escaped pointee slots for promotion.
 /// Preserves CFG block IDs and leaves `func` verifier-clean.
 pub fn run(gpa: Allocator, func: *Func, cfg: *const Cfg) Allocator.Error!Stats {
+    var total: Stats = .{};
+    var round: usize = 0;
+    while (round < 4) : (round += 1) {
+        const s = try runOnce(gpa, func, cfg);
+        total.slots_promoted += s.slots_promoted;
+        total.vars_created += s.vars_created;
+        total.loads_eliminated += s.loads_eliminated;
+        total.stores_eliminated += s.stores_eliminated;
+        total.block_params_added += s.block_params_added;
+        // Only promoting a slot with actual loads/stores (`vars_created > 0`) can
+        // un-escape a pointee slot for a subsequent fixpoint round.
+        if (s.vars_created == 0) break;
+    }
+    return total;
+}
+
+fn runOnce(gpa: Allocator, func: *Func, cfg: *const Cfg) Allocator.Error!Stats {
     var stats: Stats = .{};
     const num_slots = func.slots.items.len;
     const num_blocks = func.blocks.items.len;
@@ -345,12 +364,16 @@ pub fn run(gpa: Allocator, func: *Func, cfg: *const Cfg) Allocator.Error!Stats {
         }
     }
 
-    // Also count completely unused non-escaped slots (no loads/stores at all) as promoted
-    // so their dead `stack_addr`s and frame bytes can be reclaimed!
+    // Track completely unused non-escaped slots separately so we only count them in
+    // `stats.slots_promoted` if `cleanupDeadSlotAddrs` actually reclaims their frame bytes
+    // (avoids inflating stats when a dead unreachable block still holds a `stack_addr`).
+    const unused_candidate = try gpa.alloc(bool, num_slots);
+    defer gpa.free(unused_candidate);
+    @memset(unused_candidate, false);
     for (0..num_slots) |si| {
         if (!escaped[si] and !slot_promoted[si]) {
             slot_promoted[si] = true;
-            stats.slots_promoted += 1;
+            unused_candidate[si] = true;
         }
     }
 
@@ -725,7 +748,8 @@ pub fn run(gpa: Allocator, func: *Func, cfg: *const Cfg) Allocator.Error!Stats {
 
     // Dead-code-eliminate now-unused `ptr_add` and `stack_addr` instructions belonging
     // to promoted slots (and reclaim slot size = 0 if zero `stack_addr`s remain).
-    try cleanupDeadSlotAddrs(gpa, func, orig_num_insts, origins, slot_promoted);
+    const reclaimed_unused = try cleanupDeadSlotAddrs(gpa, func, orig_num_insts, origins, slot_promoted, unused_candidate);
+    stats.slots_promoted += reclaimed_unused;
 
     return stats;
 }
@@ -1128,7 +1152,8 @@ fn cleanupDeadSlotAddrs(
     orig_num_insts: usize,
     origins: []const PtrOrigin,
     slot_promoted: []const bool,
-) Allocator.Error!void {
+    unused_candidate: []const bool,
+) Allocator.Error!u32 {
     const total_insts = func.insts.items.len;
     const use_counts = try gpa.alloc(u32, total_insts);
     defer gpa.free(use_counts);
@@ -1188,10 +1213,13 @@ fn cleanupDeadSlotAddrs(
             }
         }
     }
+    var reclaimed_unused: u32 = 0;
     for (func.slots.items, 0..) |*slot, si| {
         if (slot_promoted[si] and !slot_still_used[si]) {
             slot.size = 0;
             slot.alignment = 1;
+            if (unused_candidate[si]) reclaimed_unused += 1;
         }
     }
+    return reclaimed_unused;
 }
