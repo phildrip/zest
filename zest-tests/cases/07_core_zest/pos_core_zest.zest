@@ -1,8 +1,8 @@
 // EXPECT-OK
-// CHECKS: 13
+// CHECKS: 15
 // CORE-ONLY
 // PASS: 0
-// DESC: Compacted 07_core_zest/pos_core_zest (13 cases)
+// DESC: Compacted 07_core_zest/pos_core_zest (15 cases)
 
 const std = @import("std");
 const case_core_loop_elem_init_then_read = struct {
@@ -413,6 +413,107 @@ const case_core_pos_const_borrow_readonly_container_methods = struct {
     }
 };
 
+const case_core_pos_mut_borrow_container_getptr = struct {
+    const RespTable = struct {
+        entries: std.AutoArrayHashMapUnmanaged(u64, u32) = .empty,
+        map: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+        list: std.ArrayList(u32) = .empty,
+
+        fn bumpEntry(self: *RespTable, k: u64) u32 {
+            if (self.entries.getPtr(k)) |v| {
+                v.* += 1;
+                return v.*;
+            }
+            if (self.map.getPtr(k)) |v| {
+                v.* += 2;
+                return v.*;
+            }
+            return 0;
+        }
+
+        fn sumValuesAndKeys(self: *RespTable, k: u64) u32 {
+            var sum: u32 = 0;
+            for (self.entries.values()) |*v| {
+                v.* += 1;
+                sum += v.*;
+            }
+            for (self.entries.keys()) |key| {
+                sum += @intCast(key);
+            }
+            if (self.entries.getKeyPtr(k)) |kp| {
+                sum += @intCast(kp.*);
+            }
+            if (self.entries.getEntry(k)) |e| {
+                e.value_ptr.* += 1;
+                sum += e.value_ptr.*;
+            }
+            if (self.list.lastPtr()) |lp| {
+                lp.* += 1;
+                sum += lp.*;
+            }
+            return sum;
+        }
+    };
+
+    pub fn zest_entry() void {
+        const gpa = std.heap.page_allocator;
+        var tbl: RespTable = .{};
+        defer tbl.entries.deinit(gpa);
+        defer tbl.map.deinit(gpa);
+        defer tbl.list.deinit(gpa);
+        tbl.entries.put(gpa, 1, 10) catch return;
+        tbl.map.put(gpa, 2, 20) catch return;
+        tbl.list.append(gpa, 30) catch return;
+        std.mem.doNotOptimizeAway(tbl.bumpEntry(1));
+        std.mem.doNotOptimizeAway(tbl.bumpEntry(2));
+        std.mem.doNotOptimizeAway(tbl.sumValuesAndKeys(1));
+    }
+};
+
+const case_core_pos_mut_slice_to_const_param_shared_view = struct {
+    const Record = struct {
+        payload: []const u8,
+    };
+
+    fn nextRecord(bytes: []const u8, at: *usize) ?Record {
+        if (at.* >= bytes.len) return null;
+        const start = at.*;
+        at.* += 1;
+        return .{ .payload = bytes[start..at.*] };
+    }
+
+    fn takeTwoConst(a: []const u8, b: []const u8) u8 {
+        return (if (a.len > 0) a[0] else 0) +% (if (b.len > 0) b[0] else 0);
+    }
+
+    const Stage = struct {
+        bytes: std.ArrayList(u8) = .empty,
+
+        fn findPair(self: *Stage) usize {
+            var at: usize = 0;
+            const first = nextRecord(self.bytes.items, &at) orelse return 0;
+            var total: usize = first.payload.len;
+            while (nextRecord(self.bytes.items, &at)) |rec| {
+                if (rec.payload[0] == first.payload[0]) {
+                    total += rec.payload.len;
+                }
+            }
+            const c: []const u8 = self.bytes.items;
+            const head = if (self.bytes.items.len > 0) self.bytes.items[0] else 0;
+            total += takeTwoConst(self.bytes.items, self.bytes.items);
+            return total + first.payload.len + (if (c.len > 0) c[0] else 0) + head;
+        }
+    };
+
+    pub fn zest_entry() void {
+        const gpa = std.heap.page_allocator;
+        var st: Stage = .{};
+        defer st.bytes.deinit(gpa);
+        st.bytes.appendSlice(gpa, &.{ 1, 7, 1, 7 }) catch return;
+        std.mem.doNotOptimizeAway(st.findPair());
+    }
+};
+
 pub fn main() void {
     case_core_loop_elem_init_then_read.zest_entry();
     case_core_loop_full_for_init_then_read_array.zest_entry() catch {};
@@ -427,4 +528,6 @@ pub fn main() void {
     case_core_pos_tag_and_error_name.zest_entry();
     case_core_pos_memset_local_slice_borrow.zest_entry();
     case_core_pos_const_borrow_readonly_container_methods.zest_entry();
+    case_core_pos_mut_borrow_container_getptr.zest_entry();
+    case_core_pos_mut_slice_to_const_param_shared_view.zest_entry();
 }

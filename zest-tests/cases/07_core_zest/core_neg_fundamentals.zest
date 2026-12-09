@@ -1,7 +1,7 @@
 // EXPECT-MULTI
 // CORE-ONLY
 // PASS: 0
-// DESC: Compacted 07_core_zest/core_neg_fundamentals (32 cases)
+// DESC: Compacted 07_core_zest/core_neg_fundamentals (47 cases)
 
 const std = @import("std");
 const case_core_hashmap_ref_value_unresolved_kv = struct {
@@ -508,6 +508,319 @@ const case_core_neg_const_mal_slice_items_mut = struct {
     }
 };
 
+const case_core_neg_const_container_getptr_interior_mut = struct {
+    const RespTable = struct {
+        entries: std.AutoArrayHashMapUnmanaged(u64, u32) = .empty,
+
+        fn bad(self: *const RespTable, k: u64) void {
+            if (self.entries.getPtr(k)) |v| { //~ ERROR: zest.core.const_interior_mut
+                v.* = 99;
+            }
+        }
+    };
+
+    pub fn zest_entry() void {
+        const gpa = std.heap.page_allocator;
+        var tbl: RespTable = .{};
+        defer tbl.entries.deinit(gpa);
+        tbl.entries.put(gpa, 1, 10) catch return;
+        tbl.bad(1);
+    }
+};
+
+const case_core_neg_getptr_live_alias_conflict = struct {
+    const RespTable = struct {
+        entries: std.AutoArrayHashMapUnmanaged(u64, u32) = .empty,
+
+        fn bad(self: *RespTable, gpa: std.mem.Allocator) void {
+            const p = self.entries.getPtr(1) orelse return;
+            self.entries.put(gpa, 2, 20) catch return; //~ ERROR: zest.core.alias_conflict
+            p.* += 1;
+        }
+    };
+
+    pub fn zest_entry() void {
+        const gpa = std.heap.page_allocator;
+        var tbl: RespTable = .{};
+        defer tbl.entries.deinit(gpa);
+        tbl.entries.put(gpa, 1, 10) catch return;
+        tbl.bad(gpa);
+    }
+};
+
+const case_core_neg_mut_slice_const_view_then_mutate = struct {
+    const Record = struct {
+        payload: []const u8,
+    };
+
+    fn peek(bytes: []const u8) Record {
+        return .{ .payload = bytes };
+    }
+
+    const Stage = struct {
+        bytes: std.ArrayList(u8) = .empty,
+
+        fn bad(self: *Stage, gpa: std.mem.Allocator) u8 {
+            const rec = peek(self.bytes.items);
+            self.bytes.append(gpa, 9) catch return 0; //~ ERROR: zest.core.alias_conflict
+            return if (rec.payload.len > 0) rec.payload[0] else 0;
+        }
+    };
+
+    pub fn zest_entry() void {
+        const gpa = std.heap.page_allocator;
+        var st: Stage = .{};
+        defer st.bytes.deinit(gpa);
+        st.bytes.append(gpa, 1) catch return;
+        std.mem.doNotOptimizeAway(st.bad(gpa));
+    }
+};
+
+const case_core_neg_spoofed_getptr_method = struct {
+    const FakeMap = struct {
+        inner: std.ArrayList(u8) = .empty,
+
+        fn getPtr(self: FakeMap) ?*u8 {
+            var m = self;
+            m.inner.deinit(std.heap.page_allocator);
+            return null;
+        }
+    };
+
+    const Holder = struct {
+        fm: FakeMap = .{},
+
+        fn bad(self: *Holder) void {
+            _ = self.fm.getPtr(); //~ ERROR: zest.core.use_after_move
+        }
+    };
+
+    pub fn zest_entry() void {
+        var h: Holder = .{};
+        defer h.fm.inner.deinit(std.heap.page_allocator);
+        h.bad();
+    }
+};
+
+const case_core_neg_two_simultaneous_getptr_conflict = struct {
+    const RespTable = struct {
+        entries: std.AutoArrayHashMapUnmanaged(u64, u32) = .empty,
+
+        fn bad(self: *RespTable) void {
+            const p1 = self.entries.getPtr(1) orelse return;
+            const p2 = self.entries.getPtr(2) orelse return; //~ ERROR: zest.core.alias_conflict
+            p1.* += p2.*;
+        }
+    };
+
+    pub fn zest_entry() void {
+        const gpa = std.heap.page_allocator;
+        var tbl: RespTable = .{};
+        defer tbl.entries.deinit(gpa);
+        tbl.entries.put(gpa, 1, 10) catch return;
+        tbl.entries.put(gpa, 2, 20) catch return;
+        tbl.bad();
+    }
+};
+
+const case_core_neg_const_container_values_interior_mut = struct {
+    const RespTable = struct {
+        entries: std.AutoArrayHashMapUnmanaged(u64, u32) = .empty,
+
+        fn bad(self: *const RespTable) void {
+            const vals = self.entries.values(); //~ ERROR: zest.core.const_interior_mut
+            if (vals.len > 0) vals[0] = 99;
+        }
+    };
+
+    pub fn zest_entry() void {
+        const gpa = std.heap.page_allocator;
+        var tbl: RespTable = .{};
+        defer tbl.entries.deinit(gpa);
+        tbl.entries.put(gpa, 1, 10) catch return;
+        tbl.bad();
+    }
+};
+
+const case_core_neg_mut_slice_const_and_mut_call_overlap = struct {
+    fn takeConstAndMut(s: []const u8, list: *std.ArrayList(u8)) u8 {
+        _ = list;
+        return if (s.len > 0) s[0] else 0;
+    }
+
+    const Stage = struct {
+        bytes: std.ArrayList(u8) = .empty,
+
+        fn bad(self: *Stage) u8 {
+            return takeConstAndMut(self.bytes.items, &self.bytes); //~ ERROR: zest.core.alias_conflict
+        }
+    };
+
+    pub fn zest_entry() void {
+        const gpa = std.heap.page_allocator;
+        var st: Stage = .{};
+        defer st.bytes.deinit(gpa);
+        st.bytes.append(gpa, 1) catch return;
+        std.mem.doNotOptimizeAway(st.bad());
+    }
+};
+
+const case_core_neg_local_const_cast_then_mutate = struct {
+    const Stage = struct {
+        bytes: std.ArrayList(u8) = .empty,
+
+        fn bad(self: *Stage) u8 {
+            const c: []const u8 = self.bytes.items;
+            self.bytes.items[0] = 9; //~ ERROR: zest.core.alias_conflict
+            return c[0];
+        }
+    };
+
+    pub fn zest_entry() void {
+        const gpa = std.heap.page_allocator;
+        var st: Stage = .{};
+        defer st.bytes.deinit(gpa);
+        st.bytes.append(gpa, 1) catch return;
+        std.mem.doNotOptimizeAway(st.bad());
+    }
+};
+
+const case_core_neg_arraylist_allocated_slice_uninit = struct {
+    pub fn zest_entry() void {
+        const gpa = std.heap.page_allocator;
+        var list: std.ArrayList(u8) = .empty;
+        defer list.deinit(gpa);
+        list.ensureTotalCapacity(gpa, 16) catch return;
+        const s = list.allocatedSlice(); //~ ERROR: zest.core.unsupported_op
+        std.mem.doNotOptimizeAway(s.len);
+    }
+};
+
+const case_core_neg_arraylist_unused_capacity_slice_uninit = struct {
+    pub fn zest_entry() void {
+        const gpa = std.heap.page_allocator;
+        var list: std.ArrayList(u8) = .empty;
+        defer list.deinit(gpa);
+        list.ensureTotalCapacity(gpa, 16) catch return;
+        const s = list.unusedCapacitySlice(); //~ ERROR: zest.core.unsupported_op
+        std.mem.doNotOptimizeAway(s.len);
+    }
+};
+
+const case_core_neg_ssa_owner_count_still_leaks = struct {
+    fn makeMap(gpa: std.mem.Allocator) std.AutoHashMapUnmanaged(u64, u32) {
+        var m: std.AutoHashMapUnmanaged(u64, u32) = .empty;
+        m.put(gpa, 1, 10) catch {};
+        return m;
+    }
+
+    fn bad(gpa: std.mem.Allocator) u32 {
+        const m = makeMap(gpa);
+        return m.count(); //~ ERROR: zest.core.leak
+    }
+
+    pub fn zest_entry() void {
+        std.mem.doNotOptimizeAway(bad(std.heap.page_allocator));
+    }
+};
+
+const case_core_neg_ssa_owner_const_getptr = struct {
+    fn makeMap(gpa: std.mem.Allocator) std.AutoHashMapUnmanaged(u64, u32) {
+        var m: std.AutoHashMapUnmanaged(u64, u32) = .empty;
+        m.put(gpa, 1, 10) catch {};
+        return m;
+    }
+
+    fn bad(gpa: std.mem.Allocator) u32 {
+        const m = makeMap(gpa);
+        const p = m.getPtr(1) orelse return 0; //~ ERROR: zest.core.const_interior_mut
+        var m2 = m;
+        m2.deinit(gpa);
+        return p.*;
+    }
+
+    pub fn zest_entry() void {
+        std.mem.doNotOptimizeAway(bad(std.heap.page_allocator));
+    }
+};
+
+const case_core_neg_getentry_field_extract_uaf = struct {
+    const RespTable = struct {
+        entries: std.AutoArrayHashMapUnmanaged(u64, u32) = .empty,
+
+        fn bad(self: *RespTable, gpa: std.mem.Allocator) void {
+            if (self.entries.getEntry(1)) |e| {
+                const vp = e.value_ptr;
+                self.entries.put(gpa, 2, 20) catch return; //~ ERROR: zest.core.alias_conflict
+                vp.* += 1;
+            }
+        }
+    };
+
+    pub fn zest_entry() void {
+        const gpa = std.heap.page_allocator;
+        var tbl: RespTable = .{};
+        defer tbl.entries.deinit(gpa);
+        tbl.entries.put(gpa, 1, 10) catch return;
+        tbl.bad(gpa);
+    }
+};
+
+const case_core_neg_opt_record_payload_extract_uaf = struct {
+    const Record = struct {
+        payload: []const u8,
+    };
+
+    fn nextRecord(bytes: []const u8, at: *usize) ?Record {
+        if (at.* >= bytes.len) return null;
+        const start = at.*;
+        at.* += 1;
+        return .{ .payload = bytes[start..at.*] };
+    }
+
+    const Stage = struct {
+        bytes: std.ArrayList(u8) = .empty,
+
+        fn bad(self: *Stage, gpa: std.mem.Allocator) u8 {
+            var at: usize = 0;
+            if (nextRecord(self.bytes.items, &at)) |rec| {
+                const p = rec.payload;
+                self.bytes.append(gpa, 9) catch return 0; //~ ERROR: zest.core.alias_conflict
+                return p[0];
+            }
+            return 0;
+        }
+    };
+
+    pub fn zest_entry() void {
+        const gpa = std.heap.page_allocator;
+        var st: Stage = .{};
+        defer st.bytes.deinit(gpa);
+        st.bytes.append(gpa, 1) catch return;
+        std.mem.doNotOptimizeAway(st.bad(gpa));
+    }
+};
+
+const case_core_neg_const_mal_swap_interior_mut = struct {
+    const Elem = struct { x: u32, y: u32 };
+    const Holder = struct {
+        mal: std.MultiArrayList(Elem) = .empty,
+
+        fn bad(self: *const Holder) void {
+            self.mal.swap(0, 1); //~ ERROR: zest.core.const_interior_mut
+        }
+    };
+
+    pub fn zest_entry() void {
+        const gpa = std.heap.page_allocator;
+        var h: Holder = .{};
+        defer h.mal.deinit(gpa);
+        h.mal.append(gpa, .{ .x = 1, .y = 2 }) catch return;
+        h.mal.append(gpa, .{ .x = 3, .y = 4 }) catch return;
+        h.bad();
+    }
+};
+
 pub fn main() void {
     case_core_hashmap_ref_value_unresolved_kv.zest_entry();
     case_core_hashmap_unmanaged_ref_value.zest_entry() catch {};
@@ -541,4 +854,19 @@ pub fn main() void {
     case_core_neg_spilled_borrow_branch_clamp.zest_entry();
     case_core_neg_const_mal_slice_byval_param.zest_entry();
     case_core_neg_const_mal_slice_items_mut.zest_entry();
+    case_core_neg_const_container_getptr_interior_mut.zest_entry();
+    case_core_neg_getptr_live_alias_conflict.zest_entry();
+    case_core_neg_mut_slice_const_view_then_mutate.zest_entry();
+    case_core_neg_spoofed_getptr_method.zest_entry();
+    case_core_neg_two_simultaneous_getptr_conflict.zest_entry();
+    case_core_neg_const_container_values_interior_mut.zest_entry();
+    case_core_neg_mut_slice_const_and_mut_call_overlap.zest_entry();
+    case_core_neg_local_const_cast_then_mutate.zest_entry();
+    case_core_neg_arraylist_allocated_slice_uninit.zest_entry();
+    case_core_neg_arraylist_unused_capacity_slice_uninit.zest_entry();
+    case_core_neg_ssa_owner_count_still_leaks.zest_entry();
+    case_core_neg_ssa_owner_const_getptr.zest_entry();
+    case_core_neg_getentry_field_extract_uaf.zest_entry();
+    case_core_neg_opt_record_payload_extract_uaf.zest_entry();
+    case_core_neg_const_mal_swap_interior_mut.zest_entry();
 }

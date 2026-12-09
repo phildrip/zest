@@ -1608,6 +1608,12 @@ const CoreChecker = struct {
     dbg_stmts: std.ArrayListUnmanaged(DbgStmtEntry) = .empty,
     loop_ranges: std.ArrayListUnmanaged(LoopRange) = .empty,
     store_lhs_insts: std.AutoHashMapUnmanaged(Air.Inst.Index, StoreLhsInfo) = .empty,
+    /// Tracks `.load` SSA values whose direct runtime uses are exclusively
+    /// const-widening `ptr_cast`s (`[]T -> []const T`, `*T -> *const T`) plus
+    /// read-only metadata (`slice_len`, `dbg_var_val`), so `.load` can downgrade
+    /// its active borrow from mutable to shared (`is_mut = false`).
+    load_has_const_cast: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
+    load_has_other_use: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
 
     // Local exclusivity & second-class ref tracking.
     alloc_writes: std.AutoHashMapUnmanaged(Air.Inst.Index, u32) = .empty,
@@ -1661,6 +1667,8 @@ const CoreChecker = struct {
         self.dbg_stmts.deinit(gpa);
         self.loop_ranges.deinit(gpa);
         self.store_lhs_insts.deinit(gpa);
+        self.load_has_const_cast.deinit(gpa);
+        self.load_has_other_use.deinit(gpa);
         self.alloc_writes.deinit(gpa);
         self.field_writes.deinit(gpa);
         self.field_places.deinit(gpa);
@@ -1876,10 +1884,30 @@ const CoreChecker = struct {
         }
     }
 
+    /// Classifies how an AIR instruction uses an operand during `prescanBody`, so
+    /// `.load` can detect mutable slice/pointer loads consumed exclusively by
+    /// const-widening `ptr_cast`s (`[]T -> []const T`, `*T -> *const T`).
+    const RefUseKind = enum {
+        normal,
+        const_widening_cast,
+        readonly_meta,
+    };
+
     fn touchRef(self: *CoreChecker, ref: Air.Inst.Ref, pos: u32) !void {
+        try self.touchRefWithUseKind(ref, pos, .normal);
+    }
+
+    /// Records use liveness for `ref` (walking projection/unwrap chains back to the
+    /// holding borrow/alloc) and tracks whether `.load` operands have any non-const use.
+    fn touchRefWithUseKind(self: *CoreChecker, ref: Air.Inst.Ref, pos: u32, use_kind: RefUseKind) !void {
         const inst = ref.toIndex() orelse return;
+        switch (use_kind) {
+            .const_widening_cast => try self.load_has_const_cast.put(self.zcu.gpa, inst, {}),
+            .readonly_meta => {},
+            .normal => try self.load_has_other_use.put(self.zcu.gpa, inst, {}),
+        }
         try self.recordUseAt(inst, pos);
-        // Propagate liveness through projections/loads/casts back to holding alloc/source so borrows live until last use.
+        // Propagate liveness through projections/unwraps/loads/casts back to holding alloc/source so borrows live until last use.
         const tags = self.air.instructions.items(.tag);
         const datas = self.air.instructions.items(.data);
         var cur_opt: ?Air.Inst.Index = inst;
@@ -1887,14 +1915,24 @@ const CoreChecker = struct {
             const cur = cur_opt orelse break;
             const idx = @backingInt(cur);
             switch (tags[idx]) {
-                .optional_payload_ptr, .optional_payload_ptr_set, .unwrap_errunion_payload_ptr, .errunion_payload_ptr_set, .struct_field_ptr_index_0, .struct_field_ptr_index_1, .struct_field_ptr_index_2, .struct_field_ptr_index_3 => {
+                .optional_payload_ptr, .optional_payload_ptr_set, .unwrap_errunion_payload_ptr, .errunion_payload_ptr_set, .optional_payload, .unwrap_errunion_payload, .struct_field_ptr_index_0, .struct_field_ptr_index_1, .struct_field_ptr_index_2, .struct_field_ptr_index_3 => {
                     const next = datas[idx].ty_op.operand.toIndex() orelse break;
                     try self.recordUseAt(next, pos);
                     cur_opt = next;
                 },
-                .struct_field_ptr => {
+                .struct_field_ptr, .agg_field_val => {
                     const sf = self.air.extraData(Air.StructField, datas[idx].ty_pl.payload).data;
                     const next = sf.struct_operand.toIndex() orelse break;
+                    try self.recordUseAt(next, pos);
+                    cur_opt = next;
+                },
+                .@"try", .try_cold => {
+                    const next = self.air.unwrapTry(cur).error_union.toIndex() orelse break;
+                    try self.recordUseAt(next, pos);
+                    cur_opt = next;
+                },
+                .try_ptr, .try_ptr_cold => {
+                    const next = self.air.unwrapTryPtr(cur).error_union_ptr.toIndex() orelse break;
                     try self.recordUseAt(next, pos);
                     cur_opt = next;
                 },
@@ -1904,7 +1942,7 @@ const CoreChecker = struct {
                     try self.recordUseAt(next, pos);
                     cur_opt = next;
                 },
-                .load, .ptr_cast, .array_to_slice, .slice_ptr, .slice_len, .optional_payload, .unwrap_errunion_payload => {
+                .load, .ptr_cast, .array_to_slice, .slice_ptr, .slice_len => {
                     if (datas[idx].ty_op.operand.toIndex()) |op_inst| {
                         var target = op_inst;
                         var target_tag = tags[@backingInt(target)];
@@ -1985,7 +2023,17 @@ const CoreChecker = struct {
                     try self.touchRef(data.un_op, pos);
                 },
 
-                .load, .bit_cast, .bit_cast_safe, .ptr_cast, .slice_len, .slice_ptr, .ptr_slice_len_ptr, .ptr_slice_ptr_ptr, .array_to_slice, .splat, .get_union_tag, .struct_field_ptr_index_0, .struct_field_ptr_index_1, .struct_field_ptr_index_2, .struct_field_ptr_index_3, .optional_payload, .optional_payload_ptr, .optional_payload_ptr_set, .unwrap_errunion_payload, .unwrap_errunion_payload_ptr, .errunion_payload_ptr_set, .unwrap_errunion_err, .unwrap_errunion_err_ptr, .wrap_optional, .wrap_errunion_payload, .wrap_errunion_err, .int_cast, .int_cast_safe, .error_cast, .int_from_float, .int_from_float_safe, .float_from_int, .fpext, .fptrunc, .trunc, .clz, .ctz, .popcount, .byte_swap, .bit_reverse, .not, .abs => {
+                .ptr_cast => {
+                    try self.touchRefWithUseKind(
+                        data.ty_op.operand,
+                        pos,
+                        if (self.isConstWideningPtrCast(inst)) .const_widening_cast else .normal,
+                    );
+                },
+                .slice_len => {
+                    try self.touchRefWithUseKind(data.ty_op.operand, pos, .readonly_meta);
+                },
+                .load, .bit_cast, .bit_cast_safe, .slice_ptr, .ptr_slice_len_ptr, .ptr_slice_ptr_ptr, .array_to_slice, .splat, .get_union_tag, .struct_field_ptr_index_0, .struct_field_ptr_index_1, .struct_field_ptr_index_2, .struct_field_ptr_index_3, .optional_payload, .optional_payload_ptr, .optional_payload_ptr_set, .unwrap_errunion_payload, .unwrap_errunion_payload_ptr, .errunion_payload_ptr_set, .unwrap_errunion_err, .unwrap_errunion_err_ptr, .wrap_optional, .wrap_errunion_payload, .wrap_errunion_err, .int_cast, .int_cast_safe, .error_cast, .int_from_float, .int_from_float_safe, .float_from_int, .fpext, .fptrunc, .trunc, .clz, .ctz, .popcount, .byte_swap, .bit_reverse, .not, .abs => {
                     try self.touchRef(data.ty_op.operand, pos);
                 },
 
@@ -2020,7 +2068,7 @@ const CoreChecker = struct {
                         try self.alloc_names.put(self.zcu.gpa, vi, nts.toSlice(self.air.*));
                     }
                 },
-                .dbg_var_val, .dbg_arg_inline => try self.touchRef(data.pl_op.operand, pos),
+                .dbg_var_val, .dbg_arg_inline => try self.touchRefWithUseKind(data.pl_op.operand, pos, .readonly_meta),
                 .select => {
                     const b = self.air.extraData(Air.Bin, data.pl_op.payload).data;
                     try self.touchRef(data.pl_op.operand, pos);
@@ -2221,6 +2269,30 @@ const CoreChecker = struct {
             },
             else => null,
         };
+    }
+
+    /// Returns true if `inst` is a `.ptr_cast` that coerces a mutable single/slice
+    /// pointer (`*T`, `[]T`, `*[N]T`) into a read-only const pointer/slice (`*const T`,
+    /// `[]const T`, `?*const T`) whose target type cannot smuggle interior mutability.
+    ///
+    /// Many-pointers (`[*]T -> [*]const T`) are excluded because they are compiler
+    /// intermediates inside slicing (`buf[a..b]`) whose narrower `slice_range` is not
+    /// yet attached until the enclosing `.slice` instruction.
+    fn isConstWideningPtrCast(self: *const CoreChecker, inst: Air.Inst.Index) bool {
+        const tags = self.air.instructions.items(.tag);
+        const datas = self.air.instructions.items(.data);
+        const idx = @backingInt(inst);
+        if (tags[idx] != .ptr_cast) return false;
+        const ip = &self.zcu.intern_pool;
+        const dst_ty = self.air.typeOfIndex(inst, ip);
+        const src_ty = self.air.typeOf(datas[idx].ty_op.operand, ip);
+        const dst_u = if (dst_ty.zigTypeTag(self.zcu) == .optional) dst_ty.childType(self.zcu) else dst_ty;
+        if (dst_u.zigTypeTag(self.zcu) != .pointer or src_ty.zigTypeTag(self.zcu) != .pointer) return false;
+        const si = src_ty.ptrInfo(self.zcu);
+        const di = dst_u.ptrInfo(self.zcu);
+        if (si.flags.size == .many or di.flags.size == .many) return false;
+        if (!di.flags.is_const or si.flags.is_const) return false;
+        return !ZestCommon.typeCanContainMutablePtrOrSlice(dst_ty, self.zcu);
     }
 
     fn isConstPtrToViewOrOwner(self: *const CoreChecker, ty: Type) bool {
@@ -2881,19 +2953,12 @@ const CoreChecker = struct {
             std.mem.eql(u8, name, "close");
     }
 
-    /// Returns true if `name` is a known non-consuming by-value method declared on a
-    /// direct `std` heap-owner container (`ArrayList`, `MultiArrayList`, `HashMap`,
-    /// `ArrayHashMap`, `ArenaAllocator`, `std.zest.OwnedSlice`).
-    ///
-    /// Restricting to genuine `std` container methods prevents user-defined structs
-    /// from spoofing a method name like `count` or `clone` to bypass move checking.
-    /// Methods that return mutable pointers/slices from a by-value `self` (`keys`,
-    /// `values`, `getPtr`, `getKeyPtr`, `getEntry`, `lastPtr`, `allocatedSlice`,
-    /// `unusedCapacitySlice`) are excluded so `*const` receivers cannot smuggle
-    /// interior mutability.
-    fn isNonConsumingStdOwnerMethod(is_std: bool, fqn: []const u8, arg_ty: Type, zcu: *Zcu, name: []const u8) bool {
-        if (!is_std or !isDirectHeapOwnerType(arg_ty, zcu)) return false;
-        const is_std_owner_ns = ZestCommon.fqnMatchesPrefix(fqn, "array_list.Aligned(") or
+    /// Returns true if `fqn` belongs to one of the known direct `std` heap-owner
+    /// container namespaces. Shared by `isNonConsumingStdOwnerMethod` and
+    /// `isMutBorrowStdOwnerMethod` so user-defined structs cannot spoof method names
+    /// like `count` or `getPtr` to bypass affine move checking.
+    fn isStdOwnerNamespace(fqn: []const u8) bool {
+        return ZestCommon.fqnMatchesPrefix(fqn, "array_list.Aligned(") or
             ZestCommon.fqnMatchesPrefix(fqn, "array_list.AlignedManaged(") or
             ZestCommon.fqnMatchesPrefix(fqn, "multi_array_list.MultiArrayList(") or
             ZestCommon.fqnMatchesPrefix(fqn, "hash_map.HashMap(") or
@@ -2902,7 +2967,19 @@ const CoreChecker = struct {
             ZestCommon.fqnMatchesPrefix(fqn, "array_hash_map.Custom(") or
             ZestCommon.fqnMatchesPrefix(fqn, "heap.ArenaAllocator.") or
             ZestCommon.fqnMatchesPrefix(fqn, "zest.OwnedSlice(");
-        if (!is_std_owner_ns) return false;
+    }
+
+    /// Returns true if `name` is a known non-consuming by-value method declared on a
+    /// direct `std` heap-owner container (`ArrayList`, `MultiArrayList`, `HashMap`,
+    /// `ArrayHashMap`, `ArenaAllocator`, `std.zest.OwnedSlice`) that is safe to call
+    /// even through a `*const` receiver (read-only queries, clones, and `readonly_view`-
+    /// preserving `MultiArrayList.{slice,items}`).
+    ///
+    /// Methods that return mutable pointers/slices or mutate elements in place from a
+    /// by-value `self` live in `isMutBorrowStdOwnerMethod` instead so `*const` receivers
+    /// are rejected with `zest.core.const_interior_mut`.
+    fn isNonConsumingStdOwnerMethod(is_std: bool, fqn: []const u8, arg_ty: Type, zcu: *Zcu, name: []const u8) bool {
+        if (!is_std or !isDirectHeapOwnerType(arg_ty, zcu) or !isStdOwnerNamespace(fqn)) return false;
         return std.mem.eql(u8, name, "clone") or
             std.mem.eql(u8, name, "cloneWithAllocator") or
             std.mem.eql(u8, name, "cloneContext") or
@@ -2930,6 +3007,43 @@ const CoreChecker = struct {
             std.mem.eql(u8, name, "getLast") or
             std.mem.eql(u8, name, "getLastOrNull") or
             std.mem.eql(u8, name, "last");
+    }
+
+    /// Returns true if `name` is an audited by-value `self: Self` method on a direct
+    /// `std` heap-owner container that borrows the container mutably (returning mutable
+    /// element pointers/slices/entries/iterators or mutating elements in place) without
+    /// consuming or freeing ownership.
+    ///
+    /// Callers MUST:
+    /// 1. Reject `readonly_view` receivers with `zest.core.const_interior_mut`.
+    /// 2. Check the receiver as an exclusive mutable access (`is_mut = true`) against
+    ///    all active borrows and check `checkOwnerNotMovedByPlace` (instead of moving).
+    /// 3. Propagate a mutable active borrow onto any returned pointer/slice/entry/view.
+    ///
+    /// Consuming methods (`deinit`, `promote`, `promoteContext`) are deliberately
+    /// excluded so they still consume/move ownership.
+    fn isMutBorrowStdOwnerMethod(is_std: bool, fqn: []const u8, arg_ty: Type, zcu: *Zcu, name: []const u8) bool {
+        if (!is_std or !isDirectHeapOwnerType(arg_ty, zcu) or !isStdOwnerNamespace(fqn)) return false;
+        return std.mem.eql(u8, name, "getPtr") or
+            std.mem.eql(u8, name, "getPtrContext") or
+            std.mem.eql(u8, name, "getPtrAdapted") or
+            std.mem.eql(u8, name, "getKeyPtr") or
+            std.mem.eql(u8, name, "getKeyPtrContext") or
+            std.mem.eql(u8, name, "getKeyPtrAdapted") or
+            std.mem.eql(u8, name, "getEntry") or
+            std.mem.eql(u8, name, "getEntryContext") or
+            std.mem.eql(u8, name, "getEntryAdapted") or
+            std.mem.eql(u8, name, "keys") or
+            std.mem.eql(u8, name, "values") or
+            std.mem.eql(u8, name, "iterator") or
+            std.mem.eql(u8, name, "keyIterator") or
+            std.mem.eql(u8, name, "valueIterator") or
+            std.mem.eql(u8, name, "lastPtr") or
+            std.mem.eql(u8, name, "swap") or
+            std.mem.eql(u8, name, "sort") or
+            std.mem.eql(u8, name, "sortSpan") or
+            std.mem.eql(u8, name, "sortUnstable") or
+            std.mem.eql(u8, name, "sortSpanUnstable");
     }
 
     /// Returns true if a non-consuming `std` owner method is strictly read-only
@@ -4408,6 +4522,10 @@ const CoreChecker = struct {
                             std.mem.eql(u8, callee_name, "toMultiArrayList")))
                     {
                         return self.fail("zest.core.unsupported_op: container ownership conversion '{s}' is forbidden in Core Zest", .{callee_name});
+                    } else if ((ZestCommon.isArrayListStruct(recv_base, self.zcu) or ZestCommon.fqnMatchesPrefix(fqn, "array_list.Aligned")) and
+                        (std.mem.eql(u8, callee_name, "allocatedSlice") or std.mem.eql(u8, callee_name, "unusedCapacitySlice")))
+                    {
+                        return self.fail("zest.core.unsupported_op: ArrayList '{s}' exposes uninitialized capacity memory and is forbidden in Core Zest", .{callee_name});
                     }
                 }
                 if (!is_raw_alloc and ZestCommon.isArrayListStruct(ret_ty, self.zcu) and
@@ -4710,7 +4828,6 @@ const CoreChecker = struct {
 
         for (arg_refs, 0..) |arg, ai| {
             try self.checkGlobalAccess(arg);
-            self.consumeSsaOwner(arg);
             try self.collectAllocatorOriginsRec(arg, &call_alloc_origins, 0);
 
             const arg_ty = self.air.typeOf(arg, ip);
@@ -4723,19 +4840,30 @@ const CoreChecker = struct {
             // by-value non-owner view containing mutable pointers/slices (e.g.
             // `MultiArrayList.Slice` or `struct { buf: []u8 }`) to any other callee
             // would drop `readonly_view` inside the callee.
-            const is_ro_safe_std_recv = ai == 0 and arg_ty.zigTypeTag(self.zcu) != .pointer and
-                (isNonConsumingStdOwnerMethod(is_std, fqn, arg_ty, self.zcu, callee_name) or
-                    (is_std and ZestCommon.isMultiArrayListSliceStruct(arg_ty, self.zcu) and
-                        (std.mem.eql(u8, callee_name, "get") or
-                            std.mem.eql(u8, callee_name, "items") or
-                            std.mem.eql(u8, callee_name, "subslice"))));
+            const is_non_consuming_std_recv = ai == 0 and arg_ty.zigTypeTag(self.zcu) != .pointer and
+                isNonConsumingStdOwnerMethod(is_std, fqn, arg_ty, self.zcu, callee_name);
+            const is_mut_borrow_std_recv = ai == 0 and arg_ty.zigTypeTag(self.zcu) != .pointer and
+                isMutBorrowStdOwnerMethod(is_std, fqn, arg_ty, self.zcu, callee_name);
+            // Non-consuming and mutable-borrowing `std` by-value methods do NOT take
+            // ownership of an unplaced SSA owner, so keep it live in `ssa_owners`
+            // (preserving leak detection if the caller never stores/deinits it).
+            if (!is_non_consuming_std_recv and !is_mut_borrow_std_recv) {
+                self.consumeSsaOwner(arg);
+            }
+            const is_ro_safe_std_recv = is_non_consuming_std_recv or
+                (ai == 0 and arg_ty.zigTypeTag(self.zcu) != .pointer and
+                    is_std and ZestCommon.isMultiArrayListSliceStruct(arg_ty, self.zcu) and
+                    (std.mem.eql(u8, callee_name, "get") or
+                        std.mem.eql(u8, callee_name, "items") or
+                        std.mem.eql(u8, callee_name, "subslice")));
             const param_requires_mut = if (pty_opt) |pty| blk_pm: {
                 if (pty.zigTypeTag(self.zcu) == .pointer) {
                     break :blk_pm !pty.ptrInfo(self.zcu).flags.is_const;
                 }
+                if (is_mut_borrow_std_recv) break :blk_pm true;
                 if (is_ro_safe_std_recv or isHeapOwnerType(pty, self.zcu)) break :blk_pm false;
                 break :blk_pm ZestCommon.typeCanContainMutablePtrOrSlice(pty, self.zcu);
-            } else false;
+            } else is_mut_borrow_std_recv;
 
             var arg_origins: std.ArrayListUnmanaged(Place) = .empty;
             defer arg_origins.deinit(self.zcu.gpa);
@@ -4850,13 +4978,35 @@ const CoreChecker = struct {
                     }
                 }
             } else if (isHeapOwnerType(arg_ty, self.zcu)) {
-                if (self.unwrapOwnerLoadOperand(arg)) |src_ptr| {
-                    if (self.resolvePlace(src_ptr)) |src_p| {
-                        if (!(ai == 0 and isNonConsumingStdOwnerMethod(is_std, fqn, arg_ty, self.zcu, callee_name))) {
-                            try self.markOwnerMovedByPlace(src_p, arg_ty, "zest.core.use_after_move: passing already moved owner '{f}' by value");
-                        } else {
-                            try self.checkOwnerNotMovedByPlace(src_p, arg_ty, callee_name);
+                const owner_load_ptr = self.unwrapOwnerLoadOperand(arg);
+                const src_place_opt: ?Place = if (owner_load_ptr) |src_ptr|
+                    self.resolvePlace(src_ptr)
+                else
+                    self.resolvePlace(arg);
+                if (src_place_opt) |src_p| {
+                    if (is_mut_borrow_std_recv) {
+                        const is_param_ro = src_p.root == .param and !(self.param_is_mut.get(src_p.root.param) orelse true);
+                        const load_ptr_is_const = if (owner_load_ptr) |src_ptr| blk_lc: {
+                            const spt = self.air.typeOf(src_ptr, ip);
+                            break :blk_lc spt.zigTypeTag(self.zcu) == .pointer and spt.ptrInfo(self.zcu).flags.is_const;
+                        } else false;
+                        if (src_p.readonly_view or is_param_ro or load_ptr_is_const) {
+                            return self.fail("zest.core.const_interior_mut: cannot pass *const view/owner to mutating call '{s}'", .{callee_name});
                         }
+                        try self.checkOwnerNotMovedByPlace(src_p, arg_ty, callee_name);
+                    } else if (is_non_consuming_std_recv) {
+                        try self.checkOwnerNotMovedByPlace(src_p, arg_ty, callee_name);
+                    } else {
+                        try self.markOwnerMovedByPlace(src_p, arg_ty, "zest.core.use_after_move: passing already moved owner '{f}' by value");
+                    }
+                } else if (is_mut_borrow_std_recv) {
+                    // An unplaced SSA owner (`const m = makeMap(gpa)` or temporary) has no
+                    // addressable mutable place to anchor an exclusive borrow against.
+                    return self.fail("zest.core.const_interior_mut: cannot mutably borrow temporary or const SSA owner via '{s}'", .{callee_name});
+                } else if (is_non_consuming_std_recv) {
+                    const ret_u = classifyType(ret_ty, self.zcu);
+                    if (ret_u == .ref or ret_u == .view) {
+                        return self.fail("zest.core.dangling_return: cannot borrow view '{f}' from temporary or unplaced SSA owner via '{s}'", .{ ret_ty.fmt(self.zcu), callee_name });
                     }
                 }
             }
@@ -4944,12 +5094,18 @@ const CoreChecker = struct {
                         }
                     }
                     rp.holder = inst;
-                    rp.is_mut = if (ret_ty.zigTypeTag(self.zcu) == .pointer)
-                        (!ret_ty.ptrInfo(self.zcu).flags.is_const and !(mal_col != null and param_readonly) and !p0.readonly_view)
-                    else if (ZestCommon.isMultiArrayListSliceStruct(ret_ty, self.zcu))
-                        (!param_readonly and !p0.readonly_view)
-                    else
-                        p0.is_mut;
+                    // Derive mutability of the returned borrow from the return type itself:
+                    // - Optional/error-union wrappers around mutable pointers/entries (`?*V`,
+                    //   `?Entry`, `[]V`) keep `is_mut = true` (e.g. `getPtr`, `getEntry`, `values`).
+                    // - Purely read-only returned views (`?Record { payload: []const u8 }`,
+                    //   `[]const u8`) downgrade to a shared borrow (`is_mut = false`).
+                    // - `*const` / `readonly_view` receivers never yield a mutable borrow.
+                    const ret_unwrapped = ZestCommon.unwrapOptAndErr(ret_ty, self.zcu);
+                    const ret_is_mut_capable = ZestCommon.typeCanContainMutablePtrOrSlice(ret_ty, self.zcu);
+                    rp.is_mut = ret_is_mut_capable and
+                        !p0.readonly_view and
+                        !(mal_col != null and param_readonly) and
+                        !(ZestCommon.isMultiArrayListSliceStruct(ret_unwrapped, self.zcu) and param_readonly);
                     if (oi == 0 and !self.ssa_places.contains(inst)) {
                         try self.ssa_places.put(self.zcu.gpa, inst, rp);
                     } else {
@@ -5576,6 +5732,13 @@ const CoreChecker = struct {
                                     }
                                     break :blk_fs self.slot_places.get(slot);
                                 } else null;
+                                // When a loaded mutable slice/pointer (`[]u8`, `*T`) is exclusively
+                                // consumed by const-widening `ptr_cast`s (`[]const u8`, `*const T`)
+                                // (and optional read-only metadata like `.len`/`dbg_var_val`), no
+                                // mutation can occur through this load, so record a shared borrow
+                                // (`is_mut = false`) instead of an exclusive mutable borrow.
+                                const is_const_cast_only_load = self.load_has_const_cast.contains(inst) and
+                                    !self.load_has_other_use.contains(inst);
                                 if (from_slot) |sp| {
                                     const slot = maybe_slot.?;
                                     var lp = sp;
@@ -5592,16 +5755,34 @@ const CoreChecker = struct {
                                         lp.holder = sp.holder orelse slot;
                                         lp.readonly_view = lp.readonly_view or rp.readonly_view;
                                         lp.is_mut = if (loaded_ty.zigTypeTag(self.zcu) == .pointer)
-                                            !loaded_ty.ptrInfo(self.zcu).flags.is_const
+                                            (!loaded_ty.ptrInfo(self.zcu).flags.is_const and !is_const_cast_only_load)
                                         else
                                             sp.is_mut;
                                         try self.ssa_places.put(self.zcu.gpa, inst, lp);
+                                        if (!is_mal_header_copy and rp.len > 0) {
+                                            // Keep an active borrow on a spilled ref/view slot live
+                                            // through the last use of a projected field load (e.g.
+                                            // `const vp = e.value_ptr` loaded out of a spilled `?Entry`
+                                            // temporary whose own last use ended here). Parameter spill
+                                            // slots have no entry in `active_borrows` and are skipped.
+                                            const h = lp.holder.?;
+                                            var has_parent_borrow = false;
+                                            for (self.active_borrows.items) |b| {
+                                                if ((b.holder == h or b.holder == slot) and b.named_borrow == null and !b.is_reservation) {
+                                                    has_parent_borrow = true;
+                                                    break;
+                                                }
+                                            }
+                                            if (has_parent_borrow) {
+                                                try self.recordBorrowExp(h, inst, lp);
+                                            }
+                                        }
                                     }
                                 } else {
                                     var lp = rp;
                                     lp.holder = inst;
                                     lp.is_mut = if (loaded_ty.zigTypeTag(self.zcu) == .pointer)
-                                        !loaded_ty.ptrInfo(self.zcu).flags.is_const
+                                        (!loaded_ty.ptrInfo(self.zcu).flags.is_const and !is_const_cast_only_load)
                                     else
                                         rp.is_mut;
                                     try self.ssa_places.put(self.zcu.gpa, inst, lp);
@@ -6685,38 +6866,65 @@ const CoreChecker = struct {
                                     try self.ssa_places.put(self.zcu.gpa, inst, fp_copy);
                                     try self.recordBorrow(inst, fp_copy);
                                 } else {
-                                    if (self.resolvePlace(inst.toRef())) |fp| {
+                                    // Resolve through unwrap ops (`optional_payload`, `unwrap_errunion_payload`)
+                                    // to the effective borrow holder (`src_holder`). When the source is a
+                                    // derived view borrow (e.g. `Entry` from `getEntry`, `Record` from
+                                    // `nextRecord`), keep its borrowed origin place intact rather than
+                                    // pushing `sf.field_index` onto an unrelated owner struct layout.
+                                    const resolved_src = self.resolvePlace(sf.struct_operand);
+                                    const src_holder = if (resolved_src) |sp| (sp.holder orelse src_inst) else src_inst;
+                                    const is_derived_view = resolved_src != null and resolved_src.?.holder != null;
+                                    const field_is_mut_capable = ZestCommon.typeCanContainMutablePtrOrSlice(res_ty, self.zcu);
+                                    var resolved_fp: ?Place = null;
+                                    const fp_opt: ?Place = if (is_derived_view) resolved_src else self.resolvePlace(inst.toRef());
+                                    if (fp_opt) |fp| {
                                         var fp_copy = fp;
                                         fp_copy.holder = inst;
+                                        fp_copy.is_mut = field_is_mut_capable and !fp_copy.readonly_view;
                                         try self.ssa_places.put(self.zcu.gpa, inst, fp_copy);
+                                        resolved_fp = fp_copy;
                                     }
-                                    if (inst != src_inst and !self.borrow_parent.contains(inst)) {
-                                        try self.borrow_parent.put(self.zcu.gpa, inst, src_inst);
+                                    if (inst != src_holder and !self.borrow_parent.contains(inst)) {
+                                        try self.borrow_parent.put(self.zcu.gpa, inst, src_holder);
                                     }
+                                    var cloned_any = false;
                                     if (self.last_use.get(inst)) |dst_exp| {
                                         if (dst_exp >= self.cur_pos) {
                                             const n = self.active_borrows.items.len;
                                             for (0..n) |i| {
                                                 const b = self.active_borrows.items[i];
-                                                if (b.holder == src_inst and b.named_borrow == null and !b.is_reservation) {
+                                                if ((b.holder == src_holder or b.holder == src_inst) and b.named_borrow == null and !b.is_reservation) {
                                                     var nb = b;
                                                     nb.holder = inst;
+                                                    nb.exp_inst = null;
                                                     nb.expires_at = dst_exp;
-                                                    if (!nb.place.push(.{ .field = sf.field_index })) nb.place.truncated = true;
+                                                    nb.place.holder = inst;
+                                                    nb.place.is_mut = field_is_mut_capable and !nb.place.readonly_view;
+                                                    if (!is_derived_view) {
+                                                        if (!nb.place.push(.{ .field = sf.field_index })) nb.place.truncated = true;
+                                                    }
                                                     try self.active_borrows.append(self.zcu.gpa, nb);
+                                                    cloned_any = true;
                                                 }
                                             }
                                         }
                                     }
-                                    if (self.alt_places.get(src_inst)) |list| {
+                                    if (!cloned_any) {
+                                        if (resolved_fp) |fp_copy| {
+                                            try self.recordBorrow(inst, fp_copy);
+                                        }
+                                    }
+                                    if (self.alt_places.get(src_holder) orelse self.alt_places.get(src_inst)) |list| {
                                         for (list.items) |p| {
                                             var np = p;
                                             np.holder = inst;
-                                            if (!np.push(.{ .field = sf.field_index })) np.truncated = true;
+                                            if (!is_derived_view) {
+                                                if (!np.push(.{ .field = sf.field_index })) np.truncated = true;
+                                            }
                                             try self.addAltPlaceForInst(inst, np);
                                         }
                                     }
-                                    if (self.unknown_origin_insts.contains(src_inst)) {
+                                    if (self.unknown_origin_insts.contains(src_holder) or self.unknown_origin_insts.contains(src_inst)) {
                                         try self.unknown_origin_insts.put(self.zcu.gpa, inst, {});
                                     }
                                 }
