@@ -125,13 +125,14 @@ pub fn emitMir(
     const max_stack_frame: u64 = if (needs_stack_probe) 4096 else 262144;
     if (@as(u64, sub_rsp_bytes) + @as(u64, call_stack_aligned) > max_stack_frame) return error.Unsupported;
 
-    // 3. Precompute `.at_target_entry` edge edits for targets of multi-succ blocks.
+    // 3. Precompute `.at_target_entry` edge edits for multi-succ blocks and 1-succ
+    //    blocks whose terminator has `.use` operands (split into a trampoline).
     const target_entry_edits = try gpa.alloc([]const Edit, num_blocks);
     defer gpa.free(target_entry_edits);
     @memset(target_entry_edits, &.{});
     for (alloc.rpo_blocks) |bid| {
         const blk = vfunc.blockConst(bid);
-        if (blk.succs.items.len > 1) {
+        if (regalloc.AllocResult.edgePlacement(vfunc, bid) == .at_target_entry) {
             for (blk.succs.items, 0..) |edge, si| {
                 const eds = alloc.edgeEdits(bid, si);
                 if (eds.len > 0) {
@@ -214,7 +215,9 @@ pub fn emitMir(
         for (blk.insts.items) |iid| {
             if (alloc.isInstRematSkipped(vfunc, iid)) continue;
             const inst = vfunc.insts.items[iid.index()];
-            if (inst.flags.is_terminator and blk.succs.items.len == 1) {
+            if (inst.flags.is_terminator and blk.succs.items.len == 1 and
+                regalloc.AllocResult.edgePlacement(vfunc, bid) == .before_terminator)
+            {
                 try e.emitEdits(alloc.edgeEdits(bid, 0));
             }
             try e.emitEdits(alloc.beforeInstEdits(iid));

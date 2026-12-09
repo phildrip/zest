@@ -390,7 +390,6 @@ pub fn splitCriticalEdges(gpa: Allocator, vfunc: *VFunc) Allocator.Error!u32 {
 
         if (num_succs == 1) {
             const orig_edge = vfunc.blocks.items[ui].succs.items[0];
-            if (orig_edge.args.len == 0) continue;
             const blk_insts = vfunc.blocks.items[ui].insts.items;
             if (blk_insts.len == 0) continue;
             const last_iid = blk_insts[blk_insts.len - 1];

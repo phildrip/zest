@@ -1227,13 +1227,13 @@ const Ctx = struct {
                 if (inst.ty.isVector()) {
                     _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.vzero), &.{
                         .{ .vreg = dst, .kind = .def },
-                    }, .{});
+                    }, .{ .flags = .{ .is_remat = true } });
                 } else {
                     const payload = try self.addImm64(0);
                     const op: X86Op = if (inst.ty.isFloat()) .fconst_bits else .mov_imm;
                     _ = try vf.appendInst(self.gpa, mb, @backingInt(op), &.{
                         .{ .vreg = dst, .kind = .def },
-                    }, .{ .payload = payload });
+                    }, .{ .flags = .{ .is_remat = true }, .payload = payload });
                 }
             },
             .stack_addr => {
