@@ -225,21 +225,44 @@ pub fn run(gpa: Allocator, vfunc: *VFunc) Allocator.Error!Stats {
         }
     }.lessThan);
 
-    // 5. Count global definitions per VReg (must be == 1 to hoist safely).
-    const vreg_def_count = try gpa.alloc(u32, num_vregs);
-    defer gpa.free(vreg_def_count);
-    @memset(vreg_def_count, 0);
+    // 5. Count global definitions per VReg (must be == 1 to hoist safely) and record
+    //    0-use single-def `is_hoistable & is_remat` constants for call-free loop localization.
+    //    `vreg_def_count` and `in_loop_vreg` are dynamic because Step 6 adds localized vregs
+    //    for inner loops before outer loops are visited!
+    var vreg_def_count: std.ArrayListUnmanaged(u32) = .empty;
+    defer vreg_def_count.deinit(gpa);
+    try vreg_def_count.appendNTimes(gpa, 0, num_vregs);
 
+    const vreg_const_inst = try gpa.alloc(VInstId, num_vregs);
+    defer gpa.free(vreg_const_inst);
+    @memset(vreg_const_inst, .none);
+
+    const vreg_const_block = try gpa.alloc(MBlockId, num_vregs);
+    defer gpa.free(vreg_const_block);
+    @memset(vreg_const_block, .none);
+
+    var func_has_calls = false;
     for (rpo) |b| {
         const mb = &vfunc.blocks.items[b.index()];
         for (mb.params.items) |vr| {
-            vreg_def_count[vr.index()] +|= 1;
+            vreg_def_count.items[vr.index()] +|= 1;
         }
         for (mb.insts.items) |iid| {
-            for (vfunc.instOperands(iid)) |op| {
+            const inst = &vfunc.insts.items[iid.index()];
+            if (inst.flags.is_call) func_has_calls = true;
+            const ops = vfunc.instOperands(iid);
+            for (ops) |op| {
                 if (op.kind == .def or op.kind == .early_def) {
-                    vreg_def_count[op.vreg.index()] +|= 1;
+                    vreg_def_count.items[op.vreg.index()] +|= 1;
                 }
+            }
+            if (inst.flags.is_hoistable and inst.flags.is_remat and
+                !inst.flags.is_call and !inst.flags.is_terminator and !inst.flags.is_ret and
+                inst.clobbers_gp == 0 and inst.clobbers_fp == 0 and
+                ops.len == 1 and ops[0].kind == .def and ops[0].constraint == .any)
+            {
+                vreg_const_inst[ops[0].vreg.index()] = iid;
+                vreg_const_block[ops[0].vreg.index()] = b;
             }
         }
     }
@@ -252,8 +275,9 @@ pub fn run(gpa: Allocator, vfunc: *VFunc) Allocator.Error!Stats {
 
     const in_loop_blk = try gpa.alloc(bool, num_blocks);
     defer gpa.free(in_loop_blk);
-    const in_loop_vreg = try gpa.alloc(bool, num_vregs);
-    defer gpa.free(in_loop_vreg);
+    var in_loop_vreg: std.ArrayListUnmanaged(bool) = .empty;
+    defer in_loop_vreg.deinit(gpa);
+    try in_loop_vreg.appendNTimes(gpa, false, num_vregs);
 
     var rpo_lblocks: std.ArrayListUnmanaged(MBlockId) = .empty;
     defer rpo_lblocks.deinit(gpa);
@@ -263,7 +287,7 @@ pub fn run(gpa: Allocator, vfunc: *VFunc) Allocator.Error!Stats {
         if (hdr.index() == 0) continue;
 
         @memset(in_loop_blk, false);
-        @memset(in_loop_vreg, false);
+        @memset(in_loop_vreg.items, false);
         for (loop.blocks.items) |bid| in_loop_blk[bid.index()] = true;
 
         // Require single-entry dedicated preheader (`pre_bb` has sole succ `hdr`).
@@ -296,13 +320,13 @@ pub fn run(gpa: Allocator, vfunc: *VFunc) Allocator.Error!Stats {
                 if (!single_entry) break;
             }
             const mb = &vfunc.blocks.items[bid.index()];
-            for (mb.params.items) |vr| in_loop_vreg[vr.index()] = true;
+            for (mb.params.items) |vr| in_loop_vreg.items[vr.index()] = true;
             for (mb.insts.items) |iid| {
                 const inst = &vfunc.insts.items[iid.index()];
                 if (inst.flags.is_call) has_call = true;
                 for (vfunc.instOperands(iid)) |op| {
                     if (op.kind == .def or op.kind == .early_def) {
-                        in_loop_vreg[op.vreg.index()] = true;
+                        in_loop_vreg.items[op.vreg.index()] = true;
                     }
                 }
             }
@@ -348,13 +372,13 @@ pub fn run(gpa: Allocator, vfunc: *VFunc) Allocator.Error!Stats {
                         }
                         switch (op.kind) {
                             .use => {
-                                if (in_loop_vreg[op.vreg.index()]) {
+                                if (in_loop_vreg.items[op.vreg.index()]) {
                                     ok = false;
                                     break;
                                 }
                             },
                             .def, .early_def => {
-                                if (vreg_def_count[op.vreg.index()] != 1) {
+                                if (vreg_def_count.items[op.vreg.index()] != 1) {
                                     ok = false;
                                     break;
                                 }
@@ -380,7 +404,7 @@ pub fn run(gpa: Allocator, vfunc: *VFunc) Allocator.Error!Stats {
                     try insertBeforeTerminators(gpa, vfunc, pre_bb, iid);
                     for (vfunc.instOperands(iid)) |op| {
                         if (op.kind == .def or op.kind == .early_def) {
-                            in_loop_vreg[op.vreg.index()] = false;
+                            in_loop_vreg.items[op.vreg.index()] = false;
                         }
                     }
                     hoisted_gp += def_gp;
@@ -390,6 +414,83 @@ pub fn run(gpa: Allocator, vfunc: *VFunc) Allocator.Error!Stats {
                 }
             }
             if (!changed_round) break;
+        }
+
+        // 6. Localize outside-loop `is_hoistable & is_remat` constants into `pre_bb` when
+        //    the function contains calls elsewhere (so a call in another loop cannot force
+        //    a call-free inner loop to rematerialize 64-bit constants on every iteration!).
+        if (func_has_calls and (hoisted_gp < max_gp_hoist or hoisted_fp < max_fp_hoist)) {
+            const loc_map = try gpa.alloc(VReg, num_vregs);
+            defer gpa.free(loc_map);
+            @memset(loc_map, .none);
+
+            var any_loc = false;
+            for (rpo_lblocks.items) |bid| {
+                const mb = &vfunc.blocks.items[bid.index()];
+                for (mb.insts.items) |iid| {
+                    const op_range = vfunc.insts.items[iid.index()].operands;
+                    var oi: usize = 0;
+                    while (oi < op_range.len) : (oi += 1) {
+                        const op = vfunc.operands.items[op_range.start + oi];
+                        if (op.kind != .use) continue;
+                        const vi = op.vreg.index();
+                        if (vi >= num_vregs or in_loop_vreg.items[vi] or loc_map[vi] != .none) continue;
+                        if (vreg_def_count.items[vi] != 1) continue;
+                        const def_iid = vreg_const_inst[vi];
+                        if (def_iid == .none or vreg_const_block[vi] == pre_bb) continue;
+
+                        const info = vfunc.vregInfo(op.vreg);
+                        switch (info.class) {
+                            .gp => if (hoisted_gp >= max_gp_hoist) continue,
+                            .fp => if (hoisted_fp >= max_fp_hoist) continue,
+                        }
+                        const v_loc = try vfunc.addVReg(gpa, info.class, info.byte_size);
+                        try vreg_def_count.append(gpa, 1);
+                        try in_loop_vreg.append(gpa, false);
+                        assert(vreg_def_count.items.len == vfunc.vregs.items.len);
+                        assert(in_loop_vreg.items.len == vfunc.vregs.items.len);
+                        const def_inst = vfunc.insts.items[def_iid.index()];
+                        const cloned_iid = try vfunc.appendInst(gpa, pre_bb, def_inst.arch_op, &.{
+                            .{ .vreg = v_loc, .kind = .def },
+                        }, .{
+                            .flags = def_inst.flags,
+                            .payload = def_inst.payload,
+                        });
+                        // Move cloned inst from end of `pre_bb` to before `pre_bb`'s terminators.
+                        _ = vfunc.blocks.items[pre_bb.index()].insts.pop();
+                        try insertBeforeTerminators(gpa, vfunc, pre_bb, cloned_iid);
+
+                        loc_map[vi] = v_loc;
+                        switch (info.class) {
+                            .gp => hoisted_gp += 1,
+                            .fp => hoisted_fp += 1,
+                        }
+                        stats.insts_hoisted += 1;
+                        any_loc = true;
+                    }
+                }
+            }
+
+            if (any_loc) {
+                for (rpo_lblocks.items) |bid| {
+                    const mb = &vfunc.blocks.items[bid.index()];
+                    for (mb.insts.items) |iid| {
+                        const r = vfunc.insts.items[iid.index()].operands;
+                        for (vfunc.operands.items[r.start .. r.start + r.len]) |*op| {
+                            if (op.kind == .use and op.vreg.index() < num_vregs and loc_map[op.vreg.index()] != .none) {
+                                op.vreg = loc_map[op.vreg.index()];
+                            }
+                        }
+                    }
+                    for (mb.succs.items) |edge| {
+                        for (vfunc.edge_args.items[edge.args.start .. edge.args.start + edge.args.len]) |*vr| {
+                            if (vr.index() < num_vregs and loc_map[vr.index()] != .none) {
+                                vr.* = loc_map[vr.index()];
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 

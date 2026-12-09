@@ -25,11 +25,13 @@ pub const gp = struct {
     pub const r9 = PhysReg.fromIndex(7);
     /// Reserved RA scratch register under `.auto` (caller-saved, not in `int_param_regs`).
     pub const r10 = PhysReg.fromIndex(8);
+    /// Callee-saved GP registers ordered so zero-penalty `r11, r14, r15` are allocated
+    /// before `r12` (forces SIB on `[r12]`) and `r13` (forces disp8=0 / slow 3-comp LEA).
     pub const r11 = PhysReg.fromIndex(9);
-    pub const r12 = PhysReg.fromIndex(10);
-    pub const r13 = PhysReg.fromIndex(11);
-    pub const r14 = PhysReg.fromIndex(12);
-    pub const r15 = PhysReg.fromIndex(13);
+    pub const r14 = PhysReg.fromIndex(10);
+    pub const r15 = PhysReg.fromIndex(11);
+    pub const r12 = PhysReg.fromIndex(12);
+    pub const r13 = PhysReg.fromIndex(13);
 };
 
 /// FP/XMM physical register indices (`0..15`), matching `xmm0..xmm15`.
@@ -55,7 +57,7 @@ pub const fp = struct {
 
 pub const gp_to_bits = [14]Register{
     .rax, .rdx, .rbx, .rcx, .rsi, .rdi, .r8,
-    .r9,  .r10, .r11, .r12, .r13, .r14, .r15,
+    .r9,  .r10, .r11, .r14, .r15, .r12, .r13,
 };
 
 pub const fp_to_bits = [16]Register{

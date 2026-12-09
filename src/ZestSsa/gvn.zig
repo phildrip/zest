@@ -251,8 +251,14 @@ fn makeGvnKey(inst: *const Inst) ?GvnKey {
 /// reduction, and pure DCE on `func`. Leaves `func` verifier-clean.
 pub fn run(gpa: Allocator, func: *Func, cfg: *const Cfg) Allocator.Error!Stats {
     var stats: Stats = .{};
+    if (func.blocks.items.len == 0 or func.insts.items.len == 0) return stats;
+
+    // 0. Replace loop-carried/merge `ptr` block params that are always `ptr_add(inv_base, idx_param)`
+    //    on every incoming edge with a single `ptr_add(inv_base, idx_param)` inside the block.
+    //    Frees a loop register and lets ISel fold `load [ptr_add(base, idx)]` into SIB addressing!
+    try eliminateDerivedPtrParams(gpa, func, cfg, &stats);
+
     const orig_num_insts = func.insts.items.len;
-    if (func.blocks.items.len == 0 or orig_num_insts == 0) return stats;
 
     var replace: std.ArrayListUnmanaged(InstId) = .empty;
     defer replace.deinit(gpa);
@@ -629,6 +635,7 @@ const GvnCtx = struct {
                         return null;
                     }
                     if (c == mask) return a_id;
+                    if ((knownPossibleOneBits(self.func, a_id, target, 4) & ~c) == 0) return a_id;
                 }
             },
             .bit_or => {
@@ -861,6 +868,29 @@ const GvnCtx = struct {
     }
 };
 
+/// Returns a conservative bitmask of bits that MAY be 1 in `id` (0 bits are proven zero).
+fn knownPossibleOneBits(func: *const Func, id: InstId, target: ir.TargetConfig, depth: u8) u64 {
+    const inst = func.instConst(id);
+    const full = typeMask(inst.ty, target) orelse return std.math.maxInt(u64);
+    if (depth == 0) return full;
+    return switch (inst.op) {
+        .iconst => inst.data.imm64 & full,
+        .bit_and => knownPossibleOneBits(func, inst.data.bin.a, target, depth - 1) &
+            knownPossibleOneBits(func, inst.data.bin.b, target, depth - 1),
+        .zext => knownPossibleOneBits(func, inst.data.un.a, target, depth - 1) & full,
+        .trunc => knownPossibleOneBits(func, inst.data.un.a, target, depth - 1) & full,
+        .shr_u => blk: {
+            const b_i = func.instConst(inst.data.bin.b);
+            if (b_i.op != .iconst) break :blk full;
+            const bits = inst.ty.bitSize(target);
+            if (bits == 0 or bits > 64 or b_i.data.imm64 >= bits) break :blk full;
+            const sh: u6 = @intCast(b_i.data.imm64);
+            break :blk (knownPossibleOneBits(func, inst.data.bin.a, target, depth - 1) >> sh) & full;
+        },
+        else => full,
+    };
+}
+
 fn runPureDce(gpa: Allocator, func: *Func, cfg: *const Cfg, stats: *Stats) Allocator.Error!void {
     const use_counts = try gpa.alloc(u32, func.insts.items.len);
     defer gpa.free(use_counts);
@@ -900,5 +930,132 @@ fn runPureDce(gpa: Allocator, func: *Func, cfg: *const Cfg, stats: *Stats) Alloc
             blk.insts.items.len = write_i;
         }
         if (!removed_any) break;
+    }
+}
+
+/// Replaces any `.ptr` block parameter `p_i` of block `B` where EVERY incoming edge
+/// passes `ptr_add(inv_base, arg_j)` (or self-passes `(p_i, p_j)`) for the same
+/// strictly-dominating `inv_base` and same integer block parameter `p_j` of `B`.
+fn eliminateDerivedPtrParams(gpa: Allocator, func: *Func, cfg: *const Cfg, stats: *Stats) Allocator.Error!void {
+    if (cfg.rpo.len <= 1 or cfg.is_irreducible) return;
+
+    var edge_ranges: std.ArrayListUnmanaged(ir.ExtraRange) = .empty;
+    defer edge_ranges.deinit(gpa);
+
+    for (cfg.rpo) |bb| {
+        if (bb.index() == 0) continue;
+        const param_count = func.blockConst(bb).params.items.len;
+        if (param_count < 2) continue;
+
+        // Gather all incoming edges to `bb` (skip blocks targeted by `.br_table`).
+        edge_ranges.clearRetainingCapacity();
+        const preds = cfg.preds(bb);
+        if (preds.len == 0) continue;
+        var ok_preds = true;
+        for (preds, 0..) |p, pi| {
+            var dup = false;
+            for (preds[0..pi]) |prev| {
+                if (prev == p) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            const term_id = func.blockConst(p).terminator() orelse {
+                ok_preds = false;
+                break;
+            };
+            const term = func.instConst(term_id);
+            switch (term.op) {
+                .jmp => {
+                    if (term.data.jmp.target == bb) {
+                        try edge_ranges.append(gpa, term.data.jmp.args);
+                    }
+                },
+                .br_if => {
+                    const br = func.getBrIf(term.data.br_if.payload);
+                    if (br.then_bb == bb) try edge_ranges.append(gpa, br.then_args);
+                    if (br.else_bb == bb) try edge_ranges.append(gpa, br.else_args);
+                },
+                else => {
+                    ok_preds = false;
+                    break;
+                },
+            }
+        }
+        if (!ok_preds or edge_ranges.items.len == 0) continue;
+
+        for (0..param_count) |pi| {
+            const pid = func.blockConst(bb).params.items[pi];
+            if (func.instConst(pid).ty != .ptr) continue;
+
+            var matched_base: InstId = .none;
+            var matched_pj: ?usize = null;
+
+            for (0..param_count) |pj| {
+                if (pj == pi) continue;
+                const jid = func.blockConst(bb).params.items[pj];
+                if (!func.instConst(jid).ty.isInt()) continue;
+
+                var common_base: InstId = .none;
+                var saw_non_self = false;
+                var all_match = true;
+                for (edge_ranges.items) |er| {
+                    const args = func.extraInsts(er);
+                    if (args.len != param_count) {
+                        all_match = false;
+                        break;
+                    }
+                    const arg_p = args[pi];
+                    const arg_j = args[pj];
+                    if (arg_p == pid and arg_j == jid) continue;
+
+                    const pa = func.instConst(arg_p);
+                    if (pa.op != .ptr_add or pa.data.bin.b != arg_j) {
+                        all_match = false;
+                        break;
+                    }
+                    const base = pa.data.bin.a;
+                    const base_bb = func.instConst(base).block;
+                    if (base_bb == .none or !cfg.strictlyDominates(base_bb, bb)) {
+                        all_match = false;
+                        break;
+                    }
+                    if (common_base == .none) {
+                        common_base = base;
+                    } else if (common_base != base) {
+                        all_match = false;
+                        break;
+                    }
+                    saw_non_self = true;
+                }
+                if (all_match and saw_non_self and common_base != .none) {
+                    matched_base = common_base;
+                    matched_pj = pj;
+                    break;
+                }
+            }
+
+            if (matched_pj) |pj| {
+                const jid = func.blockConst(bb).params.items[pj];
+                const new_ptr = try func.appendInst(gpa, bb, .ptr_add, .ptr, .{
+                    .bin = .{ .a = matched_base, .b = jid },
+                });
+                // Move `new_ptr` to the start of `bb.insts` so it dominates all insts in `bb`.
+                _ = func.blockPtr(bb).insts.pop();
+                try func.blockPtr(bb).insts.insert(gpa, 0, new_ptr);
+
+                const rep = try gpa.alloc(InstId, func.insts.items.len);
+                defer gpa.free(rep);
+                @memset(rep, .none);
+                rep[pid.index()] = new_ptr;
+                for (func.blocks.items) |*rb| {
+                    for (rb.insts.items) |iid| {
+                        simplify_cfg.rewriteOperands(func, iid, rep);
+                    }
+                }
+                stats.insts_simplified += 1;
+            }
+        }
     }
 }

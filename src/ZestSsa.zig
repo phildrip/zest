@@ -126,9 +126,13 @@ pub fn tryGenerateX86_64(
         ssa_cfg.deinit(gpa);
         ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
     }
-    const licm_stats = try licm.run(gpa, &ssa_func, &ssa_cfg);
+    var licm_changed_any = false;
     var post_licm_changed = false;
-    if (licm_stats.changedAny()) {
+    var licm_round: usize = 0;
+    while (licm_round < 3) : (licm_round += 1) {
+        const licm_stats = try licm.run(gpa, &ssa_func, &ssa_cfg);
+        if (!licm_stats.changedAny()) break;
+        licm_changed_any = true;
         const scfg3 = try simplify_cfg.run(gpa, &ssa_func);
         if (scfg3.changedAny()) {
             ssa_cfg.deinit(gpa);
@@ -144,8 +148,11 @@ pub fn tryGenerateX86_64(
                 ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
             }
         }
+        if (licm_stats.loops_unswitched == 0) break;
     }
-    if (run_verify and (m2r_stats.slots_promoted > 0 or scfg1.changedAny() or gvn_stats.changedAny() or scfg2.changedAny() or licm_stats.changedAny() or post_licm_changed)) {
+    const sunk_insts = try licm.sinkPureInsts(gpa, &ssa_func, &ssa_cfg);
+    if (sunk_insts > 0) post_licm_changed = true;
+    if (run_verify and (m2r_stats.slots_promoted > 0 or scfg1.changedAny() or gvn_stats.changedAny() or scfg2.changedAny() or licm_changed_any or post_licm_changed)) {
         verify.verify(gpa, &ssa_func) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
@@ -163,6 +170,7 @@ pub fn tryGenerateX86_64(
         .any_error_tracing = comp.config.any_error_tracing,
         .has_lzcnt = target_res.cpu.has(.x86, .lzcnt),
         .has_bmi = target_res.cpu.has(.x86, .bmi),
+        .has_bmi2 = target_res.cpu.has(.x86, .bmi2),
         .has_popcnt = target_res.cpu.has(.x86, .popcnt),
         .has_avx = target_res.cpu.has(.x86, .avx),
         .has_avx2 = target_res.cpu.has(.x86, .avx2),
@@ -180,6 +188,7 @@ pub fn tryGenerateX86_64(
     };
     defer isel_res.deinit(gpa);
 
+    _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
     _ = try mach_licm.run(gpa, &isel_res.vfunc);
 
     var alloc = regalloc.allocate(gpa, &isel_res.vfunc) catch |err| switch (err) {

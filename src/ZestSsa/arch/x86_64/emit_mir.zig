@@ -791,7 +791,9 @@ const Emitter = struct {
                 } else if (regs[0] == regs[2]) {
                     try self.asmRR(.{ ._, .add }, dst_r, xtarget.gpReg(regs[1], bs));
                 } else {
-                    const mem = sibMem(xtarget.gpReg64(regs[1]), xtarget.gpReg64(regs[2]), .@"1", 0, .qword);
+                    const b_pr = if (regs[1] == xtarget.gp.r13 and regs[2] != xtarget.gp.r13) regs[2] else regs[1];
+                    const i_pr = if (b_pr == regs[1]) regs[2] else regs[1];
+                    const mem = sibMem(xtarget.gpReg64(b_pr), xtarget.gpReg64(i_pr), .@"1", 0, .qword);
                     try self.asmRM(.{ ._, .lea }, dst_r, mem);
                 }
             },
@@ -884,6 +886,17 @@ const Emitter = struct {
             },
             .mul_hi_s => {
                 try self.asmR(.{ .i_, .mul }, xtarget.gpReg64(regs[2]));
+            },
+            .mul_wide_u => {
+                try self.asmR(.{ ._, .mul }, xtarget.gpReg64(regs[3]));
+            },
+            .mulx_u => {
+                // BMI2 `mulx hi, lo, src` (implicit multiplier in `rdx`).
+                try self.asmRRR(.{ ._x, .mul }, xtarget.gpReg64(regs[0]), xtarget.gpReg64(regs[1]), xtarget.gpReg64(regs[3]));
+            },
+            .rorx_imm => {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                try self.asmRRI_u(.{ ._rx, .ro }, xtarget.gpReg(regs[0], bs), xtarget.gpReg(regs[1], bs), inst.payload);
             },
             .shl_cl, .shr_cl, .sar_cl, .rol_cl, .ror_cl => {
                 const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
@@ -1189,13 +1202,8 @@ const Emitter = struct {
             },
             .icmp_imm => {
                 const c = self.isel_res.cmp_ops.items[inst.payload];
-                const r = xtarget.gpReg(regs[1], c.byte_size);
-                if (c.imm32 == 0 and isTestZeroSafe(c.icond)) {
-                    try self.asmRR(.{ ._, .@"test" }, r, r);
-                } else {
-                    try self.asmRI_s(.{ ._, .cmp }, r, c.imm32);
-                }
-                try self.asmSetcc(icmpToCond(c.icond), xtarget.gpReg(regs[0], 1));
+                const cc = try self.emitICmpImmCond(c, regs[1]);
+                try self.asmSetcc(cc, xtarget.gpReg(regs[0], 1));
             },
             .fcmp => {
                 const c = self.isel_res.cmp_ops.items[inst.payload];
@@ -1260,12 +1268,25 @@ const Emitter = struct {
             },
             .br_if_icmp_imm => {
                 const c = self.isel_res.cmp_ops.items[inst.payload];
-                const r = xtarget.gpReg(regs[0], c.byte_size);
-                if (c.imm32 == 0 and isTestZeroSafe(c.icond)) {
-                    try self.asmRR(.{ ._, .@"test" }, r, r);
-                } else {
-                    try self.asmRI_s(.{ ._, .cmp }, r, c.imm32);
-                }
+                const cc = try self.emitICmpImmCond(c, regs[0]);
+                try self.emitCondBranch(bid, cc, next_bid, patches);
+            },
+            .br_if_icmp_mem => {
+                const c = self.isel_res.cmp_ops.items[inst.payload];
+                const mem = regMem(xtarget.gpReg64(regs[1]), c.imm32, xtarget.memSize(c.byte_size));
+                try self.asmRM(.{ ._, .cmp }, xtarget.gpReg(regs[0], c.byte_size), mem);
+                try self.emitCondBranch(bid, icmpToCond(c.icond), next_bid, patches);
+            },
+            .br_if_icmp_sib => {
+                const c = self.isel_res.cmp_ops.items[inst.payload];
+                const mem = sibMem(
+                    xtarget.gpReg64(regs[1]),
+                    xtarget.gpReg64(regs[2]),
+                    bits.Memory.Scale.fromFactor(@intCast(c.scale)),
+                    c.imm32,
+                    xtarget.memSize(c.byte_size),
+                );
+                try self.asmRM(.{ ._, .cmp }, xtarget.gpReg(regs[0], c.byte_size), mem);
                 try self.emitCondBranch(bid, icmpToCond(c.icond), next_bid, patches);
             },
             .br_if_fcmp => {
@@ -1449,6 +1470,26 @@ const Emitter = struct {
                 try self.asmNone(.{ ._2, .ud });
             },
         }
+    }
+
+    fn emitICmpImmCond(self: *Emitter, c: isel.CmpOp, a_pr: PhysReg) Allocator.Error!Condition {
+        const r = xtarget.gpReg(a_pr, c.byte_size);
+        if (c.imm32 == 0 and isTestZeroSafe(c.icond)) {
+            try self.asmRR(.{ ._, .@"test" }, r, r);
+            return icmpToCond(c.icond);
+        }
+        if (c.byte_size == 1) {
+            if (c.imm32 == -128 and (c.icond == .uge or c.icond == .ult)) {
+                try self.asmRR(.{ ._, .@"test" }, r, r);
+                return if (c.icond == .uge) .s else .ns;
+            }
+            if (c.imm32 == 127 and (c.icond == .ugt or c.icond == .ule)) {
+                try self.asmRR(.{ ._, .@"test" }, r, r);
+                return if (c.icond == .ugt) .s else .ns;
+            }
+        }
+        try self.asmRI_s(.{ ._, .cmp }, r, c.imm32);
+        return icmpToCond(c.icond);
     }
 
     fn emitUcomi(self: *Emitter, byte_size: u8, fcond: FCmpCond, a_pr: PhysReg, b_pr: PhysReg) Allocator.Error!Condition {

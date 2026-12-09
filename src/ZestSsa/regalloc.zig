@@ -146,6 +146,8 @@ const ClobberPoint = struct {
     pos: u32,
     mask_gp: u64,
     mask_fp: u64,
+    avoid_gp: u64 = 0,
+    avoid_fp: u64 = 0,
 };
 
 const Interval = struct {
@@ -158,6 +160,7 @@ const Interval = struct {
     coalesce_partner: VReg,
     remat_inst: VInstId,
     forbidden: u64,
+    avoid: u64,
 };
 
 /// Allocates physical registers and spill slots for `vfunc`.
@@ -210,12 +213,25 @@ pub fn allocate(gpa: Allocator, vfunc: *VFunc) AllocError!AllocResult {
         for (blk.insts.items) |iid| {
             inst_pos[iid.index()] = cursor;
             const inst = vfunc.insts.items[iid.index()];
-            if (inst.clobbers_gp != 0 or inst.clobbers_fp != 0) {
+            var avoid_gp: u64 = 0;
+            var avoid_fp: u64 = 0;
+            for (vfunc.instOperands(iid)) |op| {
+                if (op.constraint == .fixed) {
+                    const m = op.constraint.fixed.mask();
+                    switch (vfunc.vregInfo(op.vreg).class) {
+                        .gp => avoid_gp |= m,
+                        .fp => avoid_fp |= m,
+                    }
+                }
+            }
+            if (inst.clobbers_gp != 0 or inst.clobbers_fp != 0 or avoid_gp != 0 or avoid_fp != 0) {
                 // 3-point layout: pos = use/early_def start, pos + 1 = clobber, pos + 2 = def.
                 try clobbers.append(gpa, .{
                     .pos = cursor + 1,
                     .mask_gp = inst.clobbers_gp,
                     .mask_fp = inst.clobbers_fp,
+                    .avoid_gp = avoid_gp,
+                    .avoid_fp = avoid_fp,
                 });
             }
             cursor += 3;
@@ -756,6 +772,10 @@ fn runLinearScan(
     defer gpa.free(hints);
     @memset(hints, .none);
 
+    const extra_avoid = try gpa.alloc(u64, num_vregs);
+    defer gpa.free(extra_avoid);
+    @memset(extra_avoid, 0);
+
     const tied_uses = try gpa.alloc(VReg, num_vregs);
     defer gpa.free(tied_uses);
     @memset(tied_uses, .none);
@@ -843,6 +863,8 @@ fn runLinearScan(
                     }
                 }
             }
+            var inst_fixed_use_gp: u64 = 0;
+            var inst_fixed_use_fp: u64 = 0;
             for (ops) |op| {
                 const vi = op.vreg.index();
                 weights[vi] +|= w;
@@ -861,11 +883,28 @@ fn runLinearScan(
                 switch (op.constraint) {
                     .fixed => |r| {
                         if (hints[vi] == .none) hints[vi] = r;
+                        if (op.kind == .use) {
+                            switch (vfunc.vregInfo(op.vreg).class) {
+                                .gp => inst_fixed_use_gp |= r.mask(),
+                                .fp => inst_fixed_use_fp |= r.mask(),
+                            }
+                        }
                     },
                     .tied => |use_idx| {
                         if (tied_uses[vi] == .none) tied_uses[vi] = ops[use_idx].vreg;
                     },
                     .any => {},
+                }
+            }
+            if (inst_fixed_use_gp != 0 or inst_fixed_use_fp != 0) {
+                for (ops) |op| {
+                    if (op.kind == .use and op.constraint != .fixed) {
+                        const fm = switch (vfunc.vregInfo(op.vreg).class) {
+                            .gp => inst_fixed_use_gp,
+                            .fp => inst_fixed_use_fp,
+                        };
+                        extra_avoid[op.vreg.index()] |= fm;
+                    }
                 }
             }
         }
@@ -890,6 +929,20 @@ fn runLinearScan(
                     }
                 }
             }
+        }
+    }
+
+    // Propagate fixed-register hints & avoid masks backward through 2-address tied uses
+    // (e.g. `rorx -> xor -> mulx(rdx)` or `shl_cl(rcx)`) so operand producers land directly
+    // in the fixed register and sibling operands stay out of it!
+    for (0..2) |_| {
+        for (0..num_vregs) |vi| {
+            const tu = tied_uses[vi];
+            if (tu == .none) continue;
+            if (hints[vi] != .none and hints[tu.index()] == .none) {
+                hints[tu.index()] = hints[vi];
+            }
+            extra_avoid[tu.index()] |= extra_avoid[vi];
         }
     }
 
@@ -922,6 +975,7 @@ fn runLinearScan(
             ends,
             weights,
             hints,
+            extra_avoid,
             tied_uses,
             coalesce_partners,
             remat_insts,
@@ -947,6 +1001,7 @@ fn linearScanClass(
     ends: []const u32,
     weights: []const u64,
     hints: []const PhysReg,
+    extra_avoid: []const u64,
     tied_uses: []const VReg,
     coalesce_partners: []const VReg,
     remat_insts: []const VInstId,
@@ -964,6 +1019,7 @@ fn linearScanClass(
         const s = starts[vi];
         const e = ends[vi];
         var forb: u64 = 0;
+        var avoid: u64 = extra_avoid[vi];
 
         // Binary search first ClobberPoint with pos > s.
         var lo: usize = 0;
@@ -979,6 +1035,7 @@ fn linearScanClass(
         var ci = lo;
         while (ci < clobbers.len and clobbers[ci].pos < e) : (ci += 1) {
             forb |= if (rc == .gp) clobbers[ci].mask_gp else clobbers[ci].mask_fp;
+            avoid |= if (rc == .gp) clobbers[ci].avoid_gp else clobbers[ci].avoid_fp;
         }
 
         try intervals.append(gpa, .{
@@ -991,6 +1048,7 @@ fn linearScanClass(
             .coalesce_partner = coalesce_partners[vi],
             .remat_inst = remat_insts[vi],
             .forbidden = forb,
+            .avoid = avoid,
         });
     }
 
@@ -1245,18 +1303,22 @@ fn chooseFreeReg(
     callee_saved: u64,
     vreg_homes: []const Location,
 ) PhysReg {
-    // 1. Coalesce with tied use if its register was just freed!
+    // Prefer registers not needed as fixed operands by live-through instructions
+    // (e.g. `rdx` for BMI2 `mulx`, `rcx` for variable shifts) so we never force
+    // a hot-loop save/reload just to save a single reg-reg move!
+    const pref = if ((avail & ~cur.avoid) != 0) avail & ~cur.avoid else avail;
+    // 1. Coalesce with tied use if its register was just freed and avoids fixed conflicts!
     if (cur.tied_use != .none) {
         if (vreg_homes[cur.tied_use.index()] == .reg) {
             const r = vreg_homes[cur.tied_use.index()].reg;
-            if ((avail & r.mask()) != 0) return r;
+            if ((pref & r.mask()) != 0) return r;
         }
     }
-    // 2. Coalesce with block-param / copy partner if its register is available!
+    // 2. Coalesce with block-param / copy partner if its register is available and avoids fixed conflicts!
     if (cur.coalesce_partner != .none) {
         if (vreg_homes[cur.coalesce_partner.index()] == .reg) {
             const r = vreg_homes[cur.coalesce_partner.index()].reg;
-            if ((avail & r.mask()) != 0) return r;
+            if ((pref & r.mask()) != 0) return r;
         }
     }
     // 3. Respect fixed-reg hint if available.
@@ -1264,11 +1326,11 @@ fn chooseFreeReg(
         return cur.hint;
     }
     // 4. Prefer caller-saved regs to minimize prologue/epilogue saves.
-    const cs = avail & caller_saved;
+    const cs = pref & caller_saved;
     if (cs != 0) return PhysReg.fromIndex(@intCast(@ctz(cs)));
-    const sv = avail & callee_saved;
+    const sv = pref & callee_saved;
     if (sv != 0) return PhysReg.fromIndex(@intCast(@ctz(sv)));
-    return PhysReg.fromIndex(@intCast(@ctz(avail)));
+    return PhysReg.fromIndex(@intCast(@ctz(pref)));
 }
 
 const LegalizeCtx = struct {

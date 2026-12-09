@@ -51,6 +51,7 @@ pub const X86Op = enum(u16) {
     lea_add_imm, // def0 = use0 + imm32 (32/64-bit, payload -> imms64)
     lea_scale, // def0 = use0 + use0*scale (payload = 2/4/8 for *3/*5/*9)
     imul_imm, // def0 = use0 * imm32 (32/64-bit, payload -> imms64)
+    rorx_imm, // BMI2 3-addr rotate right: def0 = rotr(use0, payload) (32/64-bit)
 
     // 2-address GP ALU (def0 tied to use0)
     add,
@@ -89,6 +90,8 @@ pub const X86Op = enum(u16) {
     rem_s,
     mul_hi_u, // def0=rdx, use0=rax, use1=any; clobbers rax|rdx
     mul_hi_s, // def0=rdx, use0=rax, use1=any; clobbers rax|rdx
+    mul_wide_u, // def0(lo)=rax, def1(hi)=rdx, use0=rax, use1=any; clobbers rax|rdx
+    mulx_u, // BMI2: def0(hi)=any, def1(lo)=any, use0=rdx, use1=any (zero clobbers!)
 
     // Casts
     zext,
@@ -131,6 +134,8 @@ pub const X86Op = enum(u16) {
     br_if, // use0(i1) != 0 -> succ[0] else succ[1]
     br_if_icmp, // cmp(use0, use1) -> succ[0] else succ[1]
     br_if_icmp_imm, // cmp(use0, imm32) -> succ[0] else succ[1]
+    br_if_icmp_mem, // cmp(use0, [use1 + disp]) -> succ[0] else succ[1]
+    br_if_icmp_sib, // cmp(use0, [use1 + use2*scale + disp]) -> succ[0] else succ[1]
     br_if_fcmp, // ucomi(use0, use1) -> succ[0] else succ[1]
     br_table, // use0(int) -> br_tables[payload]
     ret,
@@ -151,6 +156,7 @@ pub const CmpOp = struct {
     icond: ICmpCond = .eq,
     fcond: FCmpCond = .oeq,
     byte_size: u8 = 8,
+    scale: u8 = 1,
     imm32: i32 = 0,
 };
 
@@ -176,6 +182,7 @@ pub const IselOptions = struct {
     any_error_tracing: bool = false,
     has_lzcnt: bool = false,
     has_bmi: bool = false,
+    has_bmi2: bool = false,
     has_popcnt: bool = false,
     has_avx: bool = false,
     has_avx2: bool = false,
@@ -384,6 +391,9 @@ pub fn select(
     const fused_zext_load = try gpa.alloc(bool, num_insts);
     defer gpa.free(fused_zext_load);
     @memset(fused_zext_load, false);
+    const fused_cmp_load = try gpa.alloc(bool, num_insts);
+    defer gpa.free(fused_cmp_load);
+    @memset(fused_cmp_load, false);
 
     for (cfg.rpo) |bid| {
         const blk = func.blockConst(bid);
@@ -412,6 +422,55 @@ pub fn select(
                     (cond_inst.op == .icmp or cond_inst.op == .fcmp))
                 {
                     fused_cmp[cond_id.index()] = true;
+                    if (cond_inst.op == .icmp) {
+                        const lhs_ty = func.instConst(cond_inst.data.icmp.a).ty;
+                        if (lhs_ty != .i1 and scalarRegClass(lhs_ty) == .gp) {
+                            if (scalarByteSize(lhs_ty)) |bs| {
+                                if (constI32Func(func, cond_inst.data.icmp.b, bs) == null and
+                                    constI32Func(func, cond_inst.data.icmp.a, bs) == null)
+                                {
+                                    const cands = [2]InstId{ cond_inst.data.icmp.b, cond_inst.data.icmp.a };
+                                    for (cands) |cand_id| {
+                                        const ci_ld = func.instConst(cand_id);
+                                        if (ci_ld.op != .load or ci_ld.block != bid or use_counts[cand_id.index()] != 1) continue;
+                                        if (fused_zext_load[cand_id.index()] or ci_ld.ty != lhs_ty) continue;
+                                        if (ci_ld.data.load.flags.is_volatile or ci_ld.data.load.flags.is_atomic) continue;
+                                        if (matchMemAddr(func, ci_ld.data.load.ptr, ci_ld.data.load.off) == .stack) continue;
+                                        var cand_pos: ?usize = null;
+                                        for (blk.insts.items, 0..) |bi_id, bi_idx| {
+                                            if (bi_id == cand_id) {
+                                                cand_pos = bi_idx;
+                                                break;
+                                            }
+                                        }
+                                        if (cand_pos) |pos| {
+                                            var safe = true;
+                                            for (blk.insts.items[pos + 1 .. blk.insts.items.len - 1]) |mid_id| {
+                                                const mid = func.instConst(mid_id);
+                                                switch (mid.op) {
+                                                    .store, .memcpy, .memmove, .memset, .call, .call_indirect, .div_u, .div_s, .rem_u, .rem_s, .float_to_int_s, .float_to_int_u, .trap, .unreach => {
+                                                        safe = false;
+                                                        break;
+                                                    },
+                                                    .load => {
+                                                        if (mid.data.load.flags.is_volatile or mid.data.load.flags.is_atomic) {
+                                                            safe = false;
+                                                            break;
+                                                        }
+                                                    },
+                                                    else => {},
+                                                }
+                                            }
+                                            if (safe) {
+                                                fused_cmp_load[cand_id.index()] = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -480,7 +539,7 @@ pub fn select(
                     .trap,
                     .unreach,
                     => true,
-                    .load => !fused_zext_load[iid.index()],
+                    .load => !fused_zext_load[iid.index()] and !fused_cmp_load[iid.index()],
                     .zext => fused_zext_load[inst.data.un.a.index()],
                     else => false,
                 };
@@ -526,10 +585,21 @@ pub fn select(
                         try dh.mark(inst.data.bin.b);
                     }
                 },
+                .int_to_ptr => {
+                    // Constant `int_to_ptr(iconst)` (e.g. `null`) is lowered directly as a
+                    // rematerializable `mov_imm`, so its inner `iconst` is not needed.
+                    if (func.instConst(inst.data.un.a).op != .iconst) {
+                        try dh.mark(inst.data.un.a);
+                    }
+                },
                 .icmp => {
-                    try dh.mark(inst.data.icmp.a);
                     const bs = scalarByteSize(func.instConst(inst.data.icmp.a).ty) orelse 8;
-                    if (constI32Func(func, inst.data.icmp.b, bs) == null) {
+                    if (constI32Func(func, inst.data.icmp.b, bs) != null) {
+                        try dh.mark(inst.data.icmp.a);
+                    } else if (constI32Func(func, inst.data.icmp.a, bs) != null) {
+                        try dh.mark(inst.data.icmp.b);
+                    } else {
+                        try dh.mark(inst.data.icmp.a);
                         try dh.mark(inst.data.icmp.b);
                     }
                 },
@@ -538,9 +608,21 @@ pub fn select(
                     if (fused_cmp[cond_id.index()]) {
                         const ci = func.instConst(cond_id);
                         if (ci.op == .icmp) {
-                            try dh.mark(ci.data.icmp.a);
                             const bs = scalarByteSize(func.instConst(ci.data.icmp.a).ty) orelse 8;
-                            if (constI32Func(func, ci.data.icmp.b, bs) == null) {
+                            if (constI32Func(func, ci.data.icmp.b, bs) != null) {
+                                try dh.mark(ci.data.icmp.a);
+                            } else if (constI32Func(func, ci.data.icmp.a, bs) != null) {
+                                try dh.mark(ci.data.icmp.b);
+                            } else if (fused_cmp_load[ci.data.icmp.b.index()]) {
+                                try dh.mark(ci.data.icmp.a);
+                                const ld = func.instConst(ci.data.icmp.b);
+                                try dh.markAddr(func, ld.data.load.ptr, ld.data.load.off);
+                            } else if (fused_cmp_load[ci.data.icmp.a.index()]) {
+                                try dh.mark(ci.data.icmp.b);
+                                const ld = func.instConst(ci.data.icmp.a);
+                                try dh.markAddr(func, ld.data.load.ptr, ld.data.load.off);
+                            } else {
+                                try dh.mark(ci.data.icmp.a);
                                 try dh.mark(ci.data.icmp.b);
                             }
                         } else {
@@ -565,13 +647,47 @@ pub fn select(
     for (cfg.rpo) |bid| {
         const blk = func.blockConst(bid);
         for (blk.insts.items) |iid| {
-            if (!needed[iid.index()] or fused_cmp[iid.index()] or fused_zext_load[iid.index()]) continue;
+            if (!needed[iid.index()] or fused_cmp[iid.index()] or fused_zext_load[iid.index()] or fused_cmp_load[iid.index()]) continue;
             const inst = func.instConst(iid);
             if (inst.ty == .void) continue;
             if (inst.ty == .v256 and !opts.has_avx2) return error.Unsupported;
             const rc = scalarRegClass(inst.ty) orelse return error.Unsupported;
             const bs = scalarByteSize(inst.ty) orelse return error.Unsupported;
             inst_vreg[iid.index()] = try out.vfunc.addVReg(gpa, rc, bs);
+        }
+    }
+
+    // Pair same-block 64-bit `mul(a, b)` + `mul_hi_u(a, b)` (in either operand or
+    // instruction order) into a single widening multiply (`mulx` on BMI2 or `mul`).
+    const fused_mul_partner = try gpa.alloc(InstId, num_insts);
+    defer gpa.free(fused_mul_partner);
+    @memset(fused_mul_partner, .none);
+    const fused_mul_skip = try gpa.alloc(bool, num_insts);
+    defer gpa.free(fused_mul_skip);
+    @memset(fused_mul_skip, false);
+
+    for (cfg.rpo) |bid| {
+        const blk = func.blockConst(bid);
+        const insts = blk.insts.items;
+        for (insts, 0..) |iid, i| {
+            if (!needed[iid.index()] or fused_mul_partner[iid.index()] != .none or fused_mul_skip[iid.index()]) continue;
+            const inst = func.instConst(iid);
+            if (inst.ty != .i64 or (inst.op != .mul and inst.op != .mul_hi_u)) continue;
+            const want_op: ir.Opcode = if (inst.op == .mul) .mul_hi_u else .mul;
+            const a = inst.data.bin.a;
+            const b = inst.data.bin.b;
+            for (insts[i + 1 ..]) |pid| {
+                if (!needed[pid.index()] or fused_mul_partner[pid.index()] != .none or fused_mul_skip[pid.index()]) continue;
+                const p = func.instConst(pid);
+                if (p.op != want_op or p.ty != .i64) continue;
+                const same_ops = (p.data.bin.a == a and p.data.bin.b == b) or
+                    (p.data.bin.a == b and p.data.bin.b == a);
+                if (same_ops) {
+                    fused_mul_partner[iid.index()] = pid;
+                    fused_mul_skip[pid.index()] = true;
+                    break;
+                }
+            }
         }
     }
 
@@ -583,6 +699,8 @@ pub fn select(
         .inst_vreg = inst_vreg,
         .fused_cmp = fused_cmp,
         .fused_zext_load = fused_zext_load,
+        .fused_cmp_load = fused_cmp_load,
+        .fused_mul_partner = fused_mul_partner,
         .opts = opts,
     };
 
@@ -592,7 +710,7 @@ pub fn select(
         var ii: usize = 0;
         while (ii < blk.insts.items.len) : (ii += 1) {
             const iid = blk.insts.items[ii];
-            if (!needed[iid.index()] or fused_cmp[iid.index()] or fused_zext_load[iid.index()]) continue;
+            if (!needed[iid.index()] or fused_cmp[iid.index()] or fused_zext_load[iid.index()] or fused_cmp_load[iid.index()] or fused_mul_skip[iid.index()]) continue;
             const ret2_id: ?InstId = if (ii + 1 < blk.insts.items.len and
                 func.instConst(blk.insts.items[ii + 1]).op == .call_ret2)
             blk: {
@@ -614,9 +732,25 @@ const MemAddrMatch = union(enum) {
 };
 
 fn constI32Func(func: *const Func, id: InstId, byte_size: u8) ?i32 {
-    const inst = func.instConst(id);
+    var inst = func.instConst(id);
+    if (inst.op == .int_to_ptr) inst = func.instConst(inst.data.un.a);
     if (inst.op != .iconst) return null;
     return fitsI32(inst.data.imm64, byte_size);
+}
+
+fn swapICmpCond(c: ICmpCond) ICmpCond {
+    return switch (c) {
+        .eq => .eq,
+        .ne => .ne,
+        .ult => .ugt,
+        .ule => .uge,
+        .ugt => .ult,
+        .uge => .ule,
+        .slt => .sgt,
+        .sle => .sge,
+        .sgt => .slt,
+        .sge => .sle,
+    };
 }
 
 fn matchMemAddr(func: *const Func, ptr_id: InstId, base_off: i32) MemAddrMatch {
@@ -719,6 +853,8 @@ const Ctx = struct {
     inst_vreg: []const VReg,
     fused_cmp: []const bool,
     fused_zext_load: []const bool,
+    fused_cmp_load: []const bool,
+    fused_mul_partner: []const InstId,
     opts: IselOptions,
 
     fn vregOf(self: *const Ctx, id: InstId) VReg {
@@ -835,10 +971,12 @@ const Ctx = struct {
             .iconst => {
                 const dst = self.vregOf(iid);
                 const payload = try self.addImm64(inst.data.imm64);
+                const imm_s: i64 = @bitCast(inst.data.imm64);
+                const is_movabs = inst.data.imm64 > std.math.maxInt(u32) and (imm_s < std.math.minInt(i32) or imm_s >= 0);
                 _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.mov_imm), &.{
                     .{ .vreg = dst, .kind = .def },
                 }, .{
-                    .flags = .{ .is_remat = true },
+                    .flags = .{ .is_remat = true, .is_hoistable = is_movabs },
                     .payload = payload,
                 });
             },
@@ -930,7 +1068,7 @@ const Ctx = struct {
                         _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.sym_addr), &.{
                             .{ .vreg = dst, .kind = .def },
                         }, .{
-                            .flags = .{ .is_remat = true },
+                            .flags = .{ .is_remat = true, .is_hoistable = true },
                             .payload = idx,
                         });
                     },
@@ -938,7 +1076,7 @@ const Ctx = struct {
                         _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.sym_uav), &.{
                             .{ .vreg = dst, .kind = .def },
                         }, .{
-                            .flags = .{ .is_remat = true },
+                            .flags = .{ .is_remat = true, .is_hoistable = true },
                             .payload = inst.data.sym.id,
                         });
                     },
@@ -1054,6 +1192,11 @@ const Ctx = struct {
             },
             .mul_hi_u, .mul_hi_s => {
                 if (inst.ty != .i64) return error.Unsupported;
+                if (inst.op == .mul_hi_u and self.fused_mul_partner[iid.index()] != .none) {
+                    const lo_id = self.fused_mul_partner[iid.index()];
+                    try self.emitFusedMulWideU(mb, lo_id, iid, inst.data.bin.a, inst.data.bin.b);
+                    return;
+                }
                 const dst = self.vregOf(iid);
                 const a_v = self.vregOf(inst.data.bin.a);
                 const b_v = self.vregOf(inst.data.bin.b);
@@ -1077,13 +1220,16 @@ const Ctx = struct {
                     inst.op;
                 const use_lea = (eff_op == .add or eff_op == .ptr_add) and (bs == 4 or bs == 8);
                 if (self.constI32(inst.data.bin.b, bs)) |imm| {
-                    const payload = try self.addImm64(@bitCast(@as(i64, imm)));
-                    if (use_lea) {
+                    const use_lea_sub = eff_op == .sub and (bs == 4 or bs == 8) and imm != std.math.minInt(i32);
+                    if (use_lea or use_lea_sub) {
+                        const eff_imm: i32 = if (use_lea_sub) -imm else imm;
+                        const payload = try self.addImm64(@bitCast(@as(i64, eff_imm)));
                         _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.lea_add_imm), &.{
                             .{ .vreg = dst, .kind = .def },
                             .{ .vreg = a_v, .kind = .use },
                         }, .{ .payload = payload });
                     } else {
+                        const payload = try self.addImm64(@bitCast(@as(i64, imm)));
                         const op: X86Op = switch (eff_op) {
                             .add, .ptr_add => .add_imm,
                             .sub => .sub_imm,
@@ -1123,6 +1269,11 @@ const Ctx = struct {
                 }
             },
             .mul => {
+                if (self.fused_mul_partner[iid.index()] != .none) {
+                    const hi_id = self.fused_mul_partner[iid.index()];
+                    try self.emitFusedMulWideU(mb, iid, hi_id, inst.data.bin.a, inst.data.bin.b);
+                    return;
+                }
                 const dst = self.vregOf(iid);
                 const bs = scalarByteSize(inst.ty) orelse return error.Unsupported;
                 const a_v = self.vregOf(inst.data.bin.a);
@@ -1179,6 +1330,16 @@ const Ctx = struct {
                 const a_v = self.vregOf(inst.data.bin.a);
                 const b_inst = self.func.instConst(inst.data.bin.b);
                 if (b_inst.op == .iconst) {
+                    if (self.opts.has_bmi2 and (inst.op == .rotl or inst.op == .rotr) and (inst.ty == .i32 or inst.ty == .i64)) {
+                        const bits: u64 = if (inst.ty == .i64) 64 else 32;
+                        const amt = b_inst.data.imm64 & (bits - 1);
+                        const ror_amt: u8 = @truncate(if (inst.op == .rotr) amt else (bits - amt) & (bits - 1));
+                        _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.rorx_imm), &.{
+                            .{ .vreg = dst, .kind = .def },
+                            .{ .vreg = a_v, .kind = .use },
+                        }, .{ .payload = ror_amt });
+                        return;
+                    }
                     const op: X86Op = switch (inst.op) {
                         .shl => .shl_imm,
                         .shr_u => .shr_imm,
@@ -1304,6 +1465,21 @@ const Ctx = struct {
             },
             .ptr_to_int, .int_to_ptr => {
                 const dst = self.vregOf(iid);
+                if (inst.op == .int_to_ptr) {
+                    const src = self.func.instConst(inst.data.un.a);
+                    if (src.op == .iconst) {
+                        const payload = try self.addImm64(src.data.imm64);
+                        const imm_s: i64 = @bitCast(src.data.imm64);
+                        const is_movabs = src.data.imm64 > std.math.maxInt(u32) and (imm_s < std.math.minInt(i32) or imm_s >= 0);
+                        _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.mov_imm), &.{
+                            .{ .vreg = dst, .kind = .def },
+                        }, .{
+                            .flags = .{ .is_remat = true, .is_hoistable = is_movabs },
+                            .payload = payload,
+                        });
+                        return;
+                    }
+                }
                 const a_v = self.vregOf(inst.data.un.a);
                 // 64-bit identity move (coalesced by regalloc!).
                 const payload = try self.addCastOp(.{ .src_bytes = 8, .dst_bytes = 8 });
@@ -1417,8 +1593,8 @@ const Ctx = struct {
                 const dst = self.vregOf(iid);
                 const lhs_ty = self.func.instConst(inst.data.icmp.a).ty;
                 const bs = scalarByteSize(lhs_ty) orelse return error.Unsupported;
-                const a_v = self.vregOf(inst.data.icmp.a);
                 if (self.constI32(inst.data.icmp.b, bs)) |imm| {
+                    const a_v = self.vregOf(inst.data.icmp.a);
                     const payload = try self.addCmpOp(.{
                         .is_fp = false,
                         .icond = inst.data.icmp.cond,
@@ -1429,7 +1605,20 @@ const Ctx = struct {
                         .{ .vreg = dst, .kind = .def },
                         .{ .vreg = a_v, .kind = .use },
                     }, .{ .payload = payload });
+                } else if (self.constI32(inst.data.icmp.a, bs)) |imm| {
+                    const b_v = self.vregOf(inst.data.icmp.b);
+                    const payload = try self.addCmpOp(.{
+                        .is_fp = false,
+                        .icond = swapICmpCond(inst.data.icmp.cond),
+                        .byte_size = bs,
+                        .imm32 = imm,
+                    });
+                    _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.icmp_imm), &.{
+                        .{ .vreg = dst, .kind = .def },
+                        .{ .vreg = b_v, .kind = .use },
+                    }, .{ .payload = payload });
                 } else {
+                    const a_v = self.vregOf(inst.data.icmp.a);
                     const b_v = self.vregOf(inst.data.icmp.b);
                     const payload = try self.addCmpOp(.{
                         .is_fp = false,
@@ -1582,8 +1771,8 @@ const Ctx = struct {
                     if (ci.op == .icmp) {
                         const lhs_ty = self.func.instConst(ci.data.icmp.a).ty;
                         const bs = scalarByteSize(lhs_ty) orelse return error.Unsupported;
-                        const a_v = self.vregOf(ci.data.icmp.a);
                         if (self.constI32(ci.data.icmp.b, bs)) |imm| {
+                            const a_v = self.vregOf(ci.data.icmp.a);
                             const payload = try self.addCmpOp(.{
                                 .is_fp = false,
                                 .icond = ci.data.icmp.cond,
@@ -1596,7 +1785,79 @@ const Ctx = struct {
                                 .flags = .{ .is_terminator = true },
                                 .payload = payload,
                             });
+                        } else if (self.constI32(ci.data.icmp.a, bs)) |imm| {
+                            const b_v = self.vregOf(ci.data.icmp.b);
+                            const payload = try self.addCmpOp(.{
+                                .is_fp = false,
+                                .icond = swapICmpCond(ci.data.icmp.cond),
+                                .byte_size = bs,
+                                .imm32 = imm,
+                            });
+                            _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.br_if_icmp_imm), &.{
+                                .{ .vreg = b_v, .kind = .use },
+                            }, .{
+                                .flags = .{ .is_terminator = true },
+                                .payload = payload,
+                            });
+                        } else if (self.fused_cmp_load[ci.data.icmp.b.index()] or self.fused_cmp_load[ci.data.icmp.a.index()]) {
+                            const load_on_rhs = self.fused_cmp_load[ci.data.icmp.b.index()];
+                            const ld_id = if (load_on_rhs) ci.data.icmp.b else ci.data.icmp.a;
+                            const reg_id = if (load_on_rhs) ci.data.icmp.a else ci.data.icmp.b;
+                            const cmp_cond = if (load_on_rhs) ci.data.icmp.cond else swapICmpCond(ci.data.icmp.cond);
+                            const ld = self.func.instConst(ld_id);
+                            const reg_v = self.vregOf(reg_id);
+                            switch (matchMemAddr(self.func, ld.data.load.ptr, ld.data.load.off)) {
+                                .sib => |s| {
+                                    const payload = try self.addCmpOp(.{
+                                        .is_fp = false,
+                                        .icond = cmp_cond,
+                                        .byte_size = bs,
+                                        .scale = s.scale,
+                                        .imm32 = s.disp,
+                                    });
+                                    _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.br_if_icmp_sib), &.{
+                                        .{ .vreg = reg_v, .kind = .use },
+                                        .{ .vreg = self.vregOf(s.base), .kind = .use },
+                                        .{ .vreg = self.vregOf(s.index), .kind = .use },
+                                    }, .{
+                                        .flags = .{ .is_terminator = true },
+                                        .payload = payload,
+                                    });
+                                },
+                                .reg_disp => |rd| {
+                                    const payload = try self.addCmpOp(.{
+                                        .is_fp = false,
+                                        .icond = cmp_cond,
+                                        .byte_size = bs,
+                                        .imm32 = rd.disp,
+                                    });
+                                    _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.br_if_icmp_mem), &.{
+                                        .{ .vreg = reg_v, .kind = .use },
+                                        .{ .vreg = self.vregOf(rd.base), .kind = .use },
+                                    }, .{
+                                        .flags = .{ .is_terminator = true },
+                                        .payload = payload,
+                                    });
+                                },
+                                .reg => |r| {
+                                    const payload = try self.addCmpOp(.{
+                                        .is_fp = false,
+                                        .icond = cmp_cond,
+                                        .byte_size = bs,
+                                        .imm32 = ld.data.load.off,
+                                    });
+                                    _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.br_if_icmp_mem), &.{
+                                        .{ .vreg = reg_v, .kind = .use },
+                                        .{ .vreg = self.vregOf(r), .kind = .use },
+                                    }, .{
+                                        .flags = .{ .is_terminator = true },
+                                        .payload = payload,
+                                    });
+                                },
+                                .stack => unreachable,
+                            }
                         } else {
+                            const a_v = self.vregOf(ci.data.icmp.a);
                             const b_v = self.vregOf(ci.data.icmp.b);
                             const payload = try self.addCmpOp(.{
                                 .is_fp = false,
@@ -1709,6 +1970,33 @@ const Ctx = struct {
             else => return error.Unsupported,
         }
     }
+
+    fn emitFusedMulWideU(self: *Ctx, mb: MBlockId, lo_id: InstId, hi_id: InstId, a_id: InstId, b_id: InstId) Allocator.Error!void {
+        const vf = &self.out.vfunc;
+        const lo_v = self.vregOf(lo_id);
+        const hi_v = self.vregOf(hi_id);
+        const a_v = self.vregOf(a_id);
+        const b_v = self.vregOf(b_id);
+        if (self.opts.has_bmi2) {
+            // BMI2 `mulx hi, lo, src` (implicit multiplier in `rdx`): 1 inst, zero clobbers!
+            // `regalloc` guarantees the two `.def` operands receive distinct GP registers.
+            _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.mulx_u), &.{
+                .{ .vreg = hi_v, .kind = .def },
+                .{ .vreg = lo_v, .kind = .def },
+                .{ .vreg = a_v, .kind = .use, .constraint = .{ .fixed = xtarget.gp.rdx } },
+                .{ .vreg = b_v, .kind = .use },
+            }, .{});
+        } else {
+            _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.mul_wide_u), &.{
+                .{ .vreg = lo_v, .kind = .def, .constraint = .{ .fixed = xtarget.gp.rax } },
+                .{ .vreg = hi_v, .kind = .def, .constraint = .{ .fixed = xtarget.gp.rdx } },
+                .{ .vreg = a_v, .kind = .use, .constraint = .{ .fixed = xtarget.gp.rax } },
+                .{ .vreg = b_v, .kind = .use },
+            }, .{
+                .clobbers_gp = xtarget.gp.rax.mask() | xtarget.gp.rdx.mask(),
+            });
+        }
+    }
 };
 
 test "M6 Neon regression: x86_64 isel rejects i1 shifts and rotates" {
@@ -1716,7 +2004,7 @@ test "M6 Neon regression: x86_64 isel rejects i1 shifts and rotates" {
     const gpa = testing.allocator;
     const verify_mod = @import("../../verify.zig");
 
-    for ([_]ir.Op{ .shl, .shr_u, .shr_s, .rotl, .rotr }) |op| {
+    for ([_]ir.Opcode{ .shl, .shr_u, .shr_s, .rotl, .rotr }) |op| {
         var f = Func.init("m6_neon_i1_shift", .{});
         defer f.deinit(gpa);
         try f.addRetType(gpa, .i1);
@@ -1732,5 +2020,99 @@ test "M6 Neon regression: x86_64 isel rejects i1 shifts and rotates" {
         defer cfg.deinit(gpa);
 
         try testing.expectError(error.Unsupported, select(gpa, &f, &cfg, .{}));
+    }
+}
+
+test "HashMap push: x86_64 isel fuses mul+mul_hi_u (BMI2 mulx & baseline mul), rorx, and int_to_ptr(0)" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const verify_mod = @import("../../verify.zig");
+
+    // 1. Wide multiply fusion (both hi-after-lo and reversed operands) + rorx_imm
+    {
+        var f = Func.init("wide_mul_rorx", .{});
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const a = try f.addBlockParam(gpa, bb0, .i64);
+        const b = try f.addBlockParam(gpa, bb0, .i64);
+        const c32 = try f.addIconst(gpa, bb0, .i64, 32);
+        const rot = try f.appendInst(gpa, bb0, .rotl, .i64, .{ .bin = .{ .a = a, .b = c32 } });
+        const lo = try f.appendInst(gpa, bb0, .mul, .i64, .{ .bin = .{ .a = rot, .b = b } });
+        const hi = try f.appendInst(gpa, bb0, .mul_hi_u, .i64, .{ .bin = .{ .a = b, .b = rot } });
+        const x = try f.appendInst(gpa, bb0, .bit_xor, .i64, .{ .bin = .{ .a = lo, .b = hi } });
+        _ = try f.addRet(gpa, bb0, &.{x});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+
+        // BMI2 mode: 1 mulx_u + 1 rorx_imm, 0 imul, 0 mul_hi_u!
+        var bmi2 = try select(gpa, &f, &cfg, .{ .has_bmi2 = true });
+        defer bmi2.deinit(gpa);
+        var n_mulx: usize = 0;
+        var n_rorx: usize = 0;
+        var n_imul: usize = 0;
+        var n_mulhi: usize = 0;
+        for (bmi2.vfunc.insts.items) |vi| {
+            const xop: X86Op = @fromBackingInt(@intCast(vi.op));
+            if (xop == .mulx_u) n_mulx += 1;
+            if (xop == .rorx_imm) n_rorx += 1;
+            if (xop == .imul) n_imul += 1;
+            if (xop == .mul_hi_u) n_mulhi += 1;
+        }
+        try testing.expectEqual(@as(usize, 1), n_mulx);
+        try testing.expectEqual(@as(usize, 1), n_rorx);
+        try testing.expectEqual(@as(usize, 0), n_imul);
+        try testing.expectEqual(@as(usize, 0), n_mulhi);
+
+        // Baseline mode: 1 mul_wide_u + 1 rol_imm, 0 imul, 0 mul_hi_u!
+        var base = try select(gpa, &f, &cfg, .{ .has_bmi2 = false });
+        defer base.deinit(gpa);
+        var n_mw: usize = 0;
+        var n_bi: usize = 0;
+        for (base.vfunc.insts.items) |vi| {
+            const xop: X86Op = @fromBackingInt(@intCast(vi.op));
+            if (xop == .mul_wide_u) n_mw += 1;
+            if (xop == .imul or xop == .mul_hi_u) n_bi += 1;
+        }
+        try testing.expectEqual(@as(usize, 1), n_mw);
+        try testing.expectEqual(@as(usize, 0), n_bi);
+    }
+
+    // 2. int_to_ptr(iconst 0) folded into br_if_icmp_imm (0 mov_imm emitted!)
+    {
+        var f = Func.init("null_ptr_cmp", .{});
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb1 = try f.addBlock(gpa);
+        const bb2 = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const z = try f.addIconst(gpa, bb0, .i64, 0);
+        const null_p = try f.appendInst(gpa, bb0, .int_to_ptr, .ptr, .{ .un = .{ .a = z } });
+        const cmp = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = null_p, .b = p } });
+        _ = try f.addBrIf(gpa, bb0, cmp, bb1, &.{}, bb2, &.{});
+
+        const c1 = try f.addIconst(gpa, bb1, .i64, 1);
+        _ = try f.addRet(gpa, bb1, &.{c1});
+        const c2 = try f.addIconst(gpa, bb2, .i64, 2);
+        _ = try f.addRet(gpa, bb2, &.{c2});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+
+        var res = try select(gpa, &f, &cfg, .{});
+        defer res.deinit(gpa);
+        var has_br_imm = false;
+        for (res.vfunc.blockConst(MBlockId.fromIndex(0)).insts.items) |vid| {
+            const xop: X86Op = @fromBackingInt(@intCast(res.vfunc.insts.items[vid.index()].op));
+            try testing.expect(xop != .mov_imm);
+            if (xop == .br_if_icmp_imm) has_br_imm = true;
+        }
+        try testing.expect(has_br_imm);
     }
 }

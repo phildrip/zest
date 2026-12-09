@@ -994,26 +994,120 @@ fn runLoopUnswitch(
         }
         if (!single_entry) continue;
 
-        // Verify strict LCSSA: no instruction outside the loop directly uses any value defined inside the loop!
-        const LcssaCheck = struct {
-            in_loop_def: []const bool,
-            escaped: bool = false,
-            fn visit(c: *@This(), op_id: InstId) error{}!void {
-                if (op_id != .none and op_id.index() < c.in_loop_def.len and c.in_loop_def[op_id.index()]) {
-                    c.escaped = true;
+        // Check LCSSA: find any in-loop defs used outside the loop.
+        // If any escape, we can still insert LCSSA block params on demand when the loop
+        // has a single dedicated exit block `exit_bb` (all preds inside the loop, no br_table)
+        // that dominates every outside-loop use and whose preds are all dominated by each def.
+        var escaped_vals: std.ArrayListUnmanaged(InstId) = .empty;
+        defer escaped_vals.deinit(gpa);
+        var exit_bb: BlockId = .none;
+        var can_lcssa = true;
+        {
+            const LcssaCollect = struct {
+                gpa: Allocator,
+                in_loop_def: []const bool,
+                escaped: *std.ArrayListUnmanaged(InstId),
+                use_bb: BlockId = .none,
+                exit_bb: BlockId = .none,
+                cfg: *const Cfg,
+                ok: bool = true,
+                fn visit(c: *@This(), op_id: InstId) Allocator.Error!void {
+                    if (!c.ok) return;
+                    if (op_id != .none and op_id.index() < c.in_loop_def.len and c.in_loop_def[op_id.index()]) {
+                        if (c.exit_bb == .none or !c.cfg.dominates(c.exit_bb, c.use_bb)) {
+                            c.ok = false;
+                            return;
+                        }
+                        for (c.escaped.items) |ev| {
+                            if (ev == op_id) return;
+                        }
+                        if (c.escaped.items.len >= 16) {
+                            c.ok = false;
+                            return;
+                        }
+                        try c.escaped.append(c.gpa, op_id);
+                    }
+                }
+            };
+
+            // Identify single exit block (if any).
+            var exit_count: usize = 0;
+            for (cfg.rpo) |s| {
+                if (in_loop_blk[s.index()]) continue;
+                var has_loop_pred = false;
+                for (cfg.preds(s)) |p| {
+                    if (in_loop_blk[p.index()]) {
+                        has_loop_pred = true;
+                        break;
+                    }
+                }
+                if (has_loop_pred) {
+                    if (exit_bb == .none) {
+                        exit_bb = s;
+                        exit_count = 1;
+                    } else if (exit_bb != s) {
+                        exit_count += 1;
+                    }
                 }
             }
-        };
-        var lc: LcssaCheck = .{ .in_loop_def = in_loop_def };
-        for (cfg.rpo) |bid| {
-            if (in_loop_blk[bid.index()]) continue;
-            for (func.blockConst(bid).insts.items) |iid| {
-                func.forEachOperand(func.instConst(iid), &lc, error{}, LcssaCheck.visit) catch unreachable;
-                if (lc.escaped) break;
+            if (exit_count != 1 or exit_bb.index() == 0) {
+                exit_bb = .none;
+            } else {
+                // Verify all predecessors of `exit_bb` are inside the loop and none is `.br_table`.
+                for (cfg.preds(exit_bb)) |p| {
+                    if (!in_loop_blk[p.index()]) {
+                        exit_bb = .none;
+                        break;
+                    }
+                    const pt_id = func.blockConst(p).terminator() orelse {
+                        exit_bb = .none;
+                        break;
+                    };
+                    const pt_op = func.instConst(pt_id).op;
+                    if (pt_op != .jmp and pt_op != .br_if) {
+                        exit_bb = .none;
+                        break;
+                    }
+                }
             }
-            if (lc.escaped) break;
+
+            var lc: LcssaCollect = .{
+                .gpa = gpa,
+                .in_loop_def = in_loop_def,
+                .escaped = &escaped_vals,
+                .exit_bb = exit_bb,
+                .cfg = cfg,
+            };
+            for (cfg.rpo) |bid| {
+                if (in_loop_blk[bid.index()]) continue;
+                lc.use_bb = bid;
+                for (func.blockConst(bid).insts.items) |iid| {
+                    try func.forEachOperand(func.instConst(iid), &lc, Allocator.Error, LcssaCollect.visit);
+                    if (!lc.ok) break;
+                }
+                if (!lc.ok) break;
+            }
+            if (!lc.ok) {
+                can_lcssa = false;
+            } else if (escaped_vals.items.len > 0) {
+                // Verify every escaping def dominates every predecessor of `exit_bb`.
+                for (escaped_vals.items) |ev| {
+                    const def_bb = func.instConst(ev).block;
+                    if (def_bb == .none) {
+                        can_lcssa = false;
+                        break;
+                    }
+                    for (cfg.preds(exit_bb)) |p| {
+                        if (!cfg.dominates(def_bb, p)) {
+                            can_lcssa = false;
+                            break;
+                        }
+                    }
+                    if (!can_lcssa) break;
+                }
+            }
         }
-        if (lc.escaped) continue;
+        if (!can_lcssa) continue;
 
         // Find a loop-invariant `br_if` condition inside `loop`!
         var inv_cond: InstId = .none;
@@ -1030,6 +1124,69 @@ fn runLoopUnswitch(
             }
         }
         if (inv_cond == .none) continue;
+
+        // Insert on-demand LCSSA block params on `exit_bb` for any escaping in-loop defs!
+        if (escaped_vals.items.len > 0) {
+            const lcssa_map = try gpa.alloc(InstId, num_insts);
+            defer gpa.free(lcssa_map);
+            @memset(lcssa_map, .none);
+
+            for (escaped_vals.items) |ev| {
+                const p_exit = try func.addBlockParam(gpa, exit_bb, func.instConst(ev).ty);
+                lcssa_map[ev.index()] = p_exit;
+            }
+            for (cfg.rpo) |bid| {
+                if (in_loop_blk[bid.index()]) continue;
+                for (func.blockConst(bid).insts.items) |iid| {
+                    simplify_cfg.rewriteOperands(func, iid, lcssa_map);
+                }
+            }
+            var edge_buf: std.ArrayListUnmanaged(InstId) = .empty;
+            defer edge_buf.deinit(gpa);
+            const exit_preds = cfg.preds(exit_bb);
+            for (exit_preds, 0..) |p, pi| {
+                var dup_pred = false;
+                for (exit_preds[0..pi]) |prev| {
+                    if (prev == p) {
+                        dup_pred = true;
+                        break;
+                    }
+                }
+                if (dup_pred) continue;
+                const pt_id = func.blockConst(p).terminator().?;
+                const pt = func.instConst(pt_id);
+                switch (pt.op) {
+                    .jmp => {
+                        edge_buf.clearRetainingCapacity();
+                        try edge_buf.appendSlice(gpa, func.extraInsts(pt.data.jmp.args));
+                        try edge_buf.appendSlice(gpa, escaped_vals.items);
+                        const new_range = try func.addInstList(gpa, edge_buf.items);
+                        func.instPtr(pt_id).data.jmp.args = new_range;
+                    },
+                    .br_if => {
+                        const payload = pt.data.br_if.payload;
+                        const br = func.getBrIf(payload);
+                        if (br.then_bb == exit_bb) {
+                            edge_buf.clearRetainingCapacity();
+                            try edge_buf.appendSlice(gpa, func.extraInsts(br.then_args));
+                            try edge_buf.appendSlice(gpa, escaped_vals.items);
+                            const new_range = try func.addInstList(gpa, edge_buf.items);
+                            func.extra.items[payload + 1] = new_range.start;
+                            func.extra.items[payload + 2] = new_range.len;
+                        }
+                        if (br.else_bb == exit_bb) {
+                            edge_buf.clearRetainingCapacity();
+                            try edge_buf.appendSlice(gpa, func.extraInsts(br.else_args));
+                            try edge_buf.appendSlice(gpa, escaped_vals.items);
+                            const new_range = try func.addInstList(gpa, edge_buf.items);
+                            func.extra.items[payload + 4] = new_range.start;
+                            func.extra.items[payload + 5] = new_range.len;
+                        }
+                    },
+                    else => unreachable,
+                }
+            }
+        }
 
         // Clone `loop` into `L_false`; specialize original `loop` for `inv_cond = 1` and clone for `inv_cond = 0`!
         const block_map = try gpa.alloc(BlockId, num_blocks);
@@ -1332,4 +1489,122 @@ fn cloneMappedList(
         tmp.appendAssumeCapacity(mapInst(inst_map, id));
     }
     return func.addInstList(gpa, tmp.items);
+}
+
+fn isSinkablePureOp(op: Opcode) bool {
+    return switch (op) {
+        .add,
+        .sub,
+        .mul,
+        .mul_hi_u,
+        .mul_hi_s,
+        .bit_and,
+        .bit_or,
+        .bit_xor,
+        .shl,
+        .shr_u,
+        .shr_s,
+        .rotl,
+        .rotr,
+        .neg,
+        .bit_not,
+        .clz,
+        .ctz,
+        .popcnt,
+        .bswap,
+        .zext,
+        .sext,
+        .trunc,
+        .bitcast,
+        .ptr_to_int,
+        .int_to_ptr,
+        .ptr_add,
+        .icmp,
+        .fcmp,
+        .fadd,
+        .fsub,
+        .fmul,
+        .fdiv,
+        .fneg,
+        .fabs,
+        .fsqrt,
+        .fmin,
+        .fmax,
+        .int_to_float_s,
+        .int_to_float_u,
+        .float_cast,
+        .select,
+        => true,
+        else => false,
+    };
+}
+
+fn domLca(cfg: *const Cfg, a_in: BlockId, b_in: BlockId) BlockId {
+    if (a_in == .none) return b_in;
+    if (b_in == .none) return a_in;
+    var a = a_in;
+    while (a != .none and !cfg.dominates(a, b_in)) {
+        a = cfg.idom[a.index()];
+    }
+    return a;
+}
+
+/// Target-independent pure-instruction sinking: moves pure, non-trapping
+/// computations down to the dominator-tree LCA of all their uses when that
+/// LCA stays in the exact same innermost loop (`block_loop` unchanged).
+/// Shortens live ranges across calls/diamonds without ever increasing execution count.
+pub fn sinkPureInsts(gpa: Allocator, func: *Func, cfg: *const Cfg) Allocator.Error!u32 {
+    if (cfg.rpo.len <= 1 or cfg.is_irreducible) return 0;
+    const num_insts = func.insts.items.len;
+    const lca = try gpa.alloc(BlockId, num_insts);
+    defer gpa.free(lca);
+
+    var total_sunk: u32 = 0;
+    var round: usize = 0;
+    while (round < 4) : (round += 1) {
+        @memset(lca, .none);
+
+        const LcaVisitor = struct {
+            cfg: *const Cfg,
+            lca: []BlockId,
+            cur_bb: BlockId = .none,
+            fn visit(v: *@This(), op_id: InstId) error{}!void {
+                if (op_id == .none or op_id.index() >= v.lca.len) return;
+                v.lca[op_id.index()] = domLca(v.cfg, v.lca[op_id.index()], v.cur_bb);
+            }
+        };
+        var vis: LcaVisitor = .{ .cfg = cfg, .lca = lca };
+        for (cfg.rpo) |bid| {
+            vis.cur_bb = bid;
+            for (func.blockConst(bid).insts.items) |iid| {
+                func.forEachOperand(func.instConst(iid), &vis, error{}, LcaVisitor.visit) catch unreachable;
+            }
+        }
+
+        var round_sunk: u32 = 0;
+        var ri: usize = cfg.rpo.len;
+        while (ri > 0) {
+            ri -= 1;
+            const def_bb = cfg.rpo[ri];
+            const def_loop = cfg.block_loop[def_bb.index()];
+            var ii: usize = func.blockConst(def_bb).insts.items.len;
+            while (ii > 0) {
+                ii -= 1;
+                const iid = func.blockConst(def_bb).insts.items[ii];
+                if (!isSinkablePureOp(func.instConst(iid).op)) continue;
+                const target_bb = lca[iid.index()];
+                if (target_bb == .none or target_bb == def_bb) continue;
+                if (!cfg.strictlyDominates(def_bb, target_bb)) continue;
+                if (cfg.block_loop[target_bb.index()] != def_loop) continue;
+
+                _ = func.blockPtr(def_bb).insts.orderedRemove(ii);
+                try func.blockPtr(target_bb).insts.insert(gpa, 0, iid);
+                func.instPtr(iid).block = target_bb;
+                round_sunk += 1;
+            }
+        }
+        total_sunk += round_sunk;
+        if (round_sunk == 0) break;
+    }
+    return total_sunk;
 }

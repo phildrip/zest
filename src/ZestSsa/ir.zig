@@ -573,6 +573,9 @@ pub const Func = struct {
     }
 
     pub fn addUav(self: *Func, gpa: Allocator, val: u32, orig_ty: u32) Allocator.Error!u32 {
+        for (self.uavs.items, 0..) |u, idx| {
+            if (u.val == val and u.orig_ty == orig_ty) return @intCast(idx);
+        }
         const id: u32 = @intCast(self.uavs.items.len);
         try self.uavs.append(gpa, .{ .val = val, .orig_ty = orig_ty });
         return id;

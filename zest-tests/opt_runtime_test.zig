@@ -7041,3 +7041,244 @@ noinline fn zssaM10NoReturnDbgInline(c: bool, y: u32) u32 {
     };
     return x +% 1;
 }
+
+// ============================================================================
+// ZestSSA HashMap Push Regression Tests
+// (mulx/mul_wide, rorx, u8 >= 128 sign-bit test, nocapture alloc_root + negative
+// capture escapes, null-ptr LHS/RHS fold, LCSSA unswitch, pure sinking,
+// derived ptr_add phi elim, diamond jump threading, cmp_mem / cmp_sib)
+// ============================================================================
+
+noinline fn zssaHmMum(a: u64, b: u64) u64 {
+    const r: u128 = @as(u128, a) * @as(u128, b);
+    return @as(u64, @truncate(r)) ^ @as(u64, @truncate(r >> 64));
+}
+
+noinline fn zssaHmMumSquare(a: u64) u64 {
+    const r: u128 = @as(u128, a) * @as(u128, a);
+    return @as(u64, @truncate(r)) ^ @as(u64, @truncate(r >> 64));
+}
+
+noinline fn zssaHmRotates32(x: u32) u32 {
+    const a = std.math.rotl(u32, x, 1);
+    const b = std.math.rotr(u32, a, 7);
+    const c = std.math.rotl(u32, b, 16);
+    const d = std.math.rotr(u32, c, 31);
+    return d;
+}
+
+noinline fn zssaHmRotates64(x: u64) u64 {
+    const a = std.math.rotl(u64, x, 32);
+    const b = std.math.rotr(u64, a, 1);
+    const c = std.math.rotl(u64, b, 63);
+    const d = std.math.rotr(u64, c, 19);
+    return d;
+}
+
+noinline fn zssaHmU8SignBitThresholds(b: u8) u32 {
+    var mask: u32 = 0;
+    if (b >= 128) mask |= 1 << 0;
+    if (b < 128) mask |= 1 << 1;
+    if (b > 127) mask |= 1 << 2;
+    if (b <= 127) mask |= 1 << 3;
+    if (128 <= b) mask |= 1 << 4;
+    if (128 > b) mask |= 1 << 5;
+    if (127 < b) mask |= 1 << 6;
+    if (127 >= b) mask |= 1 << 7;
+    return mask;
+}
+
+const ZssaHmBox = struct {
+    val: u64,
+    extra: u32,
+};
+
+var zssa_hm_escaped_ptr: ?*ZssaHmBox = null;
+
+noinline fn zssaHmNoCaptureTryHelper(self: *ZssaHmBox, fail: bool) error{Boom}!void {
+    const local_copy = self;
+    if (fail) return error.Boom;
+    local_copy.val +%= 1;
+}
+
+noinline fn zssaHmEscapingAllocStoreHelper(self: *ZssaHmBox) void {
+    var tmp: *ZssaHmBox = self;
+    const p: *const *ZssaHmBox = &tmp;
+    zssa_hm_escaped_ptr = p.*;
+}
+
+noinline fn zssaHmMutateEscaped() void {
+    if (zssa_hm_escaped_ptr) |p| {
+        p.val = 0xdead_beef;
+    }
+}
+
+noinline fn zssaHmNegativeCaptureTest(initial: u64) u64 {
+    var box: ZssaHmBox = .{ .val = initial, .extra = 7 };
+    zssa_hm_escaped_ptr = null;
+    zssaHmEscapingAllocStoreHelper(&box);
+    var acc: u64 = 0;
+    for (0..4) |i| {
+        if (i == 2) zssaHmMutateEscaped();
+        acc +%= box.val;
+    }
+    zssa_hm_escaped_ptr = null;
+    return acc;
+}
+
+noinline fn zssaHmNullPtrCmp(p: ?*const u64) u32 {
+    var mask: u32 = 0;
+    if (p == null) mask |= 1;
+    if (p != null) mask |= 2;
+    if (null == p) mask |= 4;
+    if (null != p) mask |= 8;
+    return mask;
+}
+
+noinline fn zssaHmLcssaUnswitch(n: usize, cond: bool, step: u64) u64 {
+    var acc: u64 = 10;
+    for (0..n) |i| {
+        if (cond) {
+            acc +%= i +% step;
+        } else {
+            acc +%= (i *% 3) ^ step;
+        }
+    }
+    return acc *% 2 +% 5;
+}
+
+noinline fn zssaHmCmpSibBothSides(
+    arr_u64: []const u64,
+    arr_i32: []const i32,
+    arr_u16: []const u16,
+    arr_u8: []const u8,
+    k64: u64,
+    k32: i32,
+    k16: u16,
+    k8: u8,
+) u64 {
+    var hits: u64 = 0;
+    for (0..arr_u64.len) |i| {
+        // Both reg-vs-mem and mem-vs-reg orientations for all relational operators!
+        if (k64 == arr_u64[i]) hits +%= 1;
+        if (arr_u64[i] < k64) hits +%= 2;
+        if (k64 < arr_u64[i]) hits +%= 4;
+        if (arr_u64[i] >= k64) hits +%= 8;
+        if (arr_i32[i] < k32) hits +%= 16;
+        if (k32 <= arr_i32[i]) hits +%= 32;
+        if (arr_u16[i] > k16) hits +%= 64;
+        if (k16 >= arr_u16[i]) hits +%= 128;
+        if (arr_u8[i] != k8) hits +%= 256;
+        if (k8 < arr_u8[i]) hits +%= 512;
+    }
+    return hits;
+}
+
+test "ZestSSA HashMap push regressions: mulx, rorx, u8 sign-bit, nocapture escape, null-ptr, LCSSA unswitch, cmp_sib" {
+    // 1. Wide multiply (mulx / mul_wide_u) edge cases
+    try testing.expectEqual(@as(u64, 0), zssaHmMum(0, 0));
+    try testing.expectEqual(@as(u64, 0), zssaHmMum(0, std.math.maxInt(u64)));
+    try testing.expectEqual(@as(u64, 1), zssaHmMum(1, 1));
+    const max64: u64 = std.math.maxInt(u64);
+    const max_sq: u128 = @as(u128, max64) * @as(u128, max64);
+    try testing.expectEqual(
+        @as(u64, @truncate(max_sq)) ^ @as(u64, @truncate(max_sq >> 64)),
+        zssaHmMumSquare(max64),
+    );
+    try testing.expectEqual(
+        @as(u64, @truncate(max_sq)) ^ @as(u64, @truncate(max_sq >> 64)),
+        zssaHmMum(max64, max64),
+    );
+    const a_w: u64 = 0xe7037ed1a0b428db;
+    const b_w: u64 = 0x1ff5c2923a788d2c;
+    const ab_w: u128 = @as(u128, a_w) * @as(u128, b_w);
+    try testing.expectEqual(
+        @as(u64, @truncate(ab_w)) ^ @as(u64, @truncate(ab_w >> 64)),
+        zssaHmMum(a_w, b_w),
+    );
+
+    // 2. 32-bit and 64-bit constant rotates (rorx)
+    const r32_in: u32 = 0xdead_beef;
+    const r32_exp = std.math.rotr(u32, std.math.rotl(u32, std.math.rotr(u32, std.math.rotl(u32, r32_in, 1), 7), 16), 31);
+    try testing.expectEqual(r32_exp, zssaHmRotates32(r32_in));
+    const r64_in: u64 = 0x0123_4567_89ab_cdef;
+    const r64_exp = std.math.rotr(u64, std.math.rotl(u64, std.math.rotr(u64, std.math.rotl(u64, r64_in, 32), 1), 63), 19);
+    try testing.expectEqual(r64_exp, zssaHmRotates64(r64_in));
+
+    // 3. Exhaustive u8 >= 128 / < 128 / > 127 / <= 127 across all 256 values
+    for (0..256) |v| {
+        const b: u8 = @intCast(v);
+        const expected: u32 = if (b >= 128)
+            ((1 << 0) | (1 << 2) | (1 << 4) | (1 << 6))
+        else
+            ((1 << 1) | (1 << 3) | (1 << 5) | (1 << 7));
+        try testing.expectEqual(expected, zssaHmU8SignBitThresholds(b));
+    }
+
+    // 4. nocapture positive (`try` + local alias) and negative (escaped local alloc MUST NOT hoist stale load!)
+    var box: ZssaHmBox = .{ .val = 10, .extra = 1 };
+    try zssaHmNoCaptureTryHelper(&box, false);
+    try testing.expectEqual(@as(u64, 11), box.val);
+    try testing.expectError(error.Boom, zssaHmNoCaptureTryHelper(&box, true));
+    // Iterations 0,1 read 42; iteration 2 mutates via escaped ptr to 0xdead_beef; iterations 2,3 read 0xdead_beef!
+    try testing.expectEqual(@as(u64, 42 + 42 + 0xdead_beef + 0xdead_beef), zssaHmNegativeCaptureTest(42));
+
+    // 5. Null-pointer LHS/RHS comparison
+    const dummy: u64 = 123;
+    try testing.expectEqual(@as(u32, 1 | 4), zssaHmNullPtrCmp(null));
+    try testing.expectEqual(@as(u32, 2 | 8), zssaHmNullPtrCmp(&dummy));
+
+    // 6. LCSSA-on-demand unswitching (empty, true, false)
+    try testing.expectEqual(@as(u64, 25), zssaHmLcssaUnswitch(0, true, 7));
+    try testing.expectEqual(@as(u64, 25), zssaHmLcssaUnswitch(0, false, 7));
+    var exp_t: u64 = 10;
+    var exp_f: u64 = 10;
+    for (0..17) |i| {
+        exp_t +%= i +% 7;
+        exp_f +%= (i *% 3) ^ 7;
+    }
+    try testing.expectEqual(exp_t *% 2 +% 5, zssaHmLcssaUnswitch(17, true, 7));
+    try testing.expectEqual(exp_f *% 2 +% 5, zssaHmLcssaUnswitch(17, false, 7));
+
+    // 7. Memory-operand cmp (`br_if_icmp_mem` / `br_if_icmp_sib`) signed & unsigned both orientations
+    const a64 = [_]u64{ 0, 5, 10, std.math.maxInt(u64) };
+    const a32 = [_]i32{ std.math.minInt(i32), -1, 0, 100 };
+    const a16 = [_]u16{ 0, 1000, 32768, 65535 };
+    const a8 = [_]u8{ 0, 127, 128, 255 };
+    var exp_hits: u64 = 0;
+    for (0..4) |i| {
+        if (10 == a64[i]) exp_hits +%= 1;
+        if (a64[i] < 10) exp_hits +%= 2;
+        if (10 < a64[i]) exp_hits +%= 4;
+        if (a64[i] >= 10) exp_hits +%= 8;
+        if (a32[i] < 0) exp_hits +%= 16;
+        if (0 <= a32[i]) exp_hits +%= 32;
+        if (a16[i] > 1000) exp_hits +%= 64;
+        if (1000 >= a16[i]) exp_hits +%= 128;
+        if (a8[i] != 128) exp_hits +%= 256;
+        if (128 < a8[i]) exp_hits +%= 512;
+    }
+    try testing.expectEqual(exp_hits, zssaHmCmpSibBothSides(&a64, &a32, &a16, &a8, 10, 0, 1000, 128));
+
+    // 8. Neon #2 regression: type-punned local alloc ptr_cast + ptrFromInt MUST capture!
+    try testing.expectEqual(@as(u64, 77 + 77 + 0xdead_beef + 0xdead_beef), zssaHmNeonPunnedPtrCaptureTest(77));
+}
+
+noinline fn zssaHmNeonPunnedPtrEscape(self: *ZssaHmBox, xor_mask: usize) void {
+    var local: *ZssaHmBox = self;
+    const punned: usize = @as(*const usize, @ptrCast(&local)).*;
+    zssa_hm_escaped_ptr = @ptrFromInt(punned ^ xor_mask);
+}
+
+noinline fn zssaHmNeonPunnedPtrCaptureTest(initial: u64) u64 {
+    var box: ZssaHmBox = .{ .val = initial, .extra = 9 };
+    zssa_hm_escaped_ptr = null;
+    zssaHmNeonPunnedPtrEscape(&box, 0);
+    var acc: u64 = 0;
+    for (0..4) |i| {
+        if (i == 2) zssaHmMutateEscaped();
+        acc +%= box.val;
+    }
+    zssa_hm_escaped_ptr = null;
+    return acc;
+}

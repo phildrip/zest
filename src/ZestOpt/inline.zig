@@ -9,6 +9,7 @@ const InternPool = @import("../InternPool.zig");
 const Type = @import("../Type.zig");
 const Value = @import("../Value.zig");
 const Zcu = @import("../Zcu.zig");
+const air_walk = @import("air_walk.zig");
 
 // ============================================================================
 // AIR-Level Small Function Inlining
@@ -225,6 +226,94 @@ fn computeParamNoCapture(zcu: *Zcu, air: *const Air) Allocator.Error!u32 {
     try live_insts.ensureTotalCapacity(gpa, n);
     try collectLiveAirInsts(gpa, air, air.getMainBody(), &live_insts);
 
+    const isPtrLikeType = struct {
+        fn check(z: *Zcu, ty: Type) bool {
+            return switch (ty.zigTypeTag(z)) {
+                .pointer => true,
+                .optional => ty.optionalChild(z).zigTypeTag(z) == .pointer,
+                else => false,
+            };
+        }
+    }.check;
+
+    // Identify local `.alloc` slots (plus direct pointer-to-pointer `.ptr_cast` aliases
+    // like `*const *T` created by Sema) whose address never escapes and that are only ever
+    // accessed via pointer-typed `.load`/`.atomic_load` and `.store`/`.store_safe`.
+    // Storing a param pointer into such a local slot propagates `origin` through the slot
+    // to every pointer `.load` from it instead of immediately capturing!
+    const alloc_root = try gpa.alloc(u32, n);
+    defer gpa.free(alloc_root);
+    const no_root: u32 = std.math.maxInt(u32);
+    @memset(alloc_root, no_root);
+    for (live_insts.items) |inst| {
+        const i = @backingInt(inst);
+        switch (tags[i]) {
+            .alloc => alloc_root[i] = i,
+            .ptr_cast => {
+                const dst_ty = datas[i].ty_op.ty;
+                const valid_ptr_alias = dst_ty.zigTypeTag(zcu) == .pointer and
+                    dst_ty.ptrSize(zcu) == .one and
+                    isPtrLikeType(zcu, dst_ty.childType(zcu));
+                if (valid_ptr_alias) {
+                    if (datas[i].ty_op.operand.toIndexAllowNone()) |op_idx| {
+                        alloc_root[i] = alloc_root[@backingInt(op_idx)];
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+
+    const alloc_escaped = try gpa.alloc(bool, n);
+    defer gpa.free(alloc_escaped);
+    @memset(alloc_escaped, false);
+    {
+        var air_copy = air.*;
+        var esc_ctx: struct { root: []const u32, escaped: []bool } = .{
+            .root = alloc_root,
+            .escaped = alloc_escaped,
+        };
+        const markRef = struct {
+            fn cb(c: *@TypeOf(esc_ctx), ref_ptr: *Air.Inst.Ref) void {
+                if (ref_ptr.*.toIndexAllowNone()) |idx| {
+                    const r = c.root[@backingInt(idx)];
+                    if (r != std.math.maxInt(u32)) c.escaped[r] = true;
+                }
+            }
+        }.cb;
+        for (live_insts.items) |inst| {
+            const i = @backingInt(inst);
+            switch (tags[i]) {
+                .dbg_var_ptr, .dbg_stmt, .dbg_empty_stmt, .dbg_var_val, .dbg_arg_inline => {},
+                .ptr_cast => {
+                    // Type-punning casts (e.g. `*const usize` of `&local`) escape the slot!
+                    if (alloc_root[i] == no_root) {
+                        air_walk.forEachOperandAir(zcu, &air_copy, inst, &esc_ctx, markRef);
+                    }
+                },
+                .load => {
+                    const load_ty = datas[i].ty_op.ty;
+                    if (!isPtrLikeType(zcu, load_ty)) {
+                        air_walk.forEachOperandAir(zcu, &air_copy, inst, &esc_ctx, markRef);
+                    }
+                },
+                .atomic_load => {
+                    const load_ty = air.typeOfIndex(inst, ip);
+                    if (!isPtrLikeType(zcu, load_ty)) {
+                        air_walk.forEachOperandAir(zcu, &air_copy, inst, &esc_ctx, markRef);
+                    }
+                },
+                .store, .store_safe => {
+                    if (datas[i].bin_op.rhs.toIndexAllowNone()) |r_idx| {
+                        const r = alloc_root[@backingInt(r_idx)];
+                        if (r != no_root) alloc_escaped[r] = true;
+                    }
+                },
+                else => air_walk.forEachOperandAir(zcu, &air_copy, inst, &esc_ctx, markRef),
+            }
+        }
+    }
+
     const origin = try gpa.alloc(u32, n);
     defer gpa.free(origin);
     @memset(origin, 0);
@@ -259,15 +348,54 @@ fn computeParamNoCapture(zcu: *Zcu, air: *const Air) Allocator.Error!u32 {
         }
     }.get;
 
-    // Fixpoint propagation of pointer derivation masks (converges in 1-3 iterations).
+    // Fixpoint propagation of pointer derivation masks (converges in 1-4 iterations).
     var round: usize = 0;
     var converged = false;
     while (round < 8) : (round += 1) {
         var changed = false;
         for (live_insts.items) |inst| {
             const i = @backingInt(inst);
+            switch (tags[i]) {
+                .store, .store_safe => {
+                    if (datas[i].bin_op.lhs.toIndexAllowNone()) |lhs_idx| {
+                        const root = alloc_root[@backingInt(lhs_idx)];
+                        if (root != no_root and !alloc_escaped[root]) {
+                            const rm = refMask(origin, datas[i].bin_op.rhs);
+                            if ((origin[root] | rm) != origin[root]) {
+                                origin[root] |= rm;
+                                changed = true;
+                            }
+                        }
+                    }
+                    continue;
+                },
+                .br => {
+                    const bi = @backingInt(datas[i].br.block_inst);
+                    const bm = refMask(origin, datas[i].br.operand);
+                    if ((origin[bi] | bm) != origin[bi]) {
+                        origin[bi] |= bm;
+                        changed = true;
+                    }
+                    continue;
+                },
+                else => {},
+            }
             const m: u32 = switch (tags[i]) {
                 .arg => origin[i],
+                .load => blk_ld: {
+                    if (datas[i].ty_op.operand.toIndexAllowNone()) |ptr_idx| {
+                        const root = alloc_root[@backingInt(ptr_idx)];
+                        if (root != no_root and !alloc_escaped[root]) break :blk_ld origin[root];
+                    }
+                    break :blk_ld 0;
+                },
+                .atomic_load => blk_ald: {
+                    if (datas[i].atomic_load.ptr.toIndexAllowNone()) |ptr_idx| {
+                        const root = alloc_root[@backingInt(ptr_idx)];
+                        if (root != no_root and !alloc_escaped[root]) break :blk_ald origin[root];
+                    }
+                    break :blk_ald 0;
+                },
                 .struct_field_ptr_index_0,
                 .struct_field_ptr_index_1,
                 .struct_field_ptr_index_2,
@@ -283,8 +411,10 @@ fn computeParamNoCapture(zcu: *Zcu, air: *const Air) Allocator.Error!u32 {
                 .array_to_slice,
                 .optional_payload,
                 .wrap_optional,
+                .unwrap_errunion_payload,
                 => refMask(origin, datas[i].ty_op.operand),
-                .struct_field_ptr => refMask(origin, air.extraData(Air.StructField, datas[i].ty_pl.payload).data.struct_operand),
+                .@"try", .try_cold => refMask(origin, datas[i].pl_op.operand),
+                .struct_field_ptr, .agg_field_val => refMask(origin, air.extraData(Air.StructField, datas[i].ty_pl.payload).data.struct_operand),
                 .field_parent_ptr => refMask(origin, air.extraData(Air.FieldParentPtr, datas[i].ty_pl.payload).data.field_ptr),
                 .ptr_add,
                 .ptr_sub,
@@ -369,6 +499,10 @@ fn computeParamNoCapture(zcu: *Zcu, air: *const Air) Allocator.Error!u32 {
             .unwrap_errunion_err_ptr,
             .try_ptr,
             .try_ptr_cold,
+            .@"try",
+            .try_cold,
+            .unwrap_errunion_payload,
+            .agg_field_val,
             .ptr_elem_val,
             .slice_elem_val,
             .memcpy,
@@ -392,6 +526,17 @@ fn computeParamNoCapture(zcu: *Zcu, air: *const Air) Allocator.Error!u32 {
             },
             .store,
             .store_safe,
+            => {
+                // Storing into a non-escaped local `.alloc` propagates origin to its loads
+                // (handled in the fixpoint loop above) instead of immediately capturing!
+                const is_local_slot = if (datas[i].bin_op.lhs.toIndexAllowNone()) |lhs_idx| blk_ls: {
+                    const root = alloc_root[@backingInt(lhs_idx)];
+                    break :blk_ls root != no_root and !alloc_escaped[root];
+                } else false;
+                if (!is_local_slot) {
+                    captured |= refMask(origin, datas[i].bin_op.rhs);
+                }
+            },
             .atomic_store_unordered,
             .atomic_store_monotonic,
             .atomic_store_release,
@@ -435,7 +580,8 @@ fn computeParamNoCapture(zcu: *Zcu, air: *const Air) Allocator.Error!u32 {
             .ret, .ret_safe, .ret_load => {
                 captured |= refMask(origin, datas[i].un_op);
             },
-            .br, .switch_dispatch => {
+            .br => {},
+            .switch_dispatch => {
                 captured |= refMask(origin, datas[i].br.operand);
             },
             .int_from_ptr, .bit_cast, .bit_cast_safe, .wrap_errunion_payload => {
@@ -462,12 +608,25 @@ fn computeParamNoCapture(zcu: *Zcu, air: *const Air) Allocator.Error!u32 {
                 captured |= refMask(origin, extra.init);
             },
             else => {
-                // Any unhandled instruction conservatively captures all args if it could take a pointer.
+                // Non-pointer arithmetic/cast ops: capture any operand carrying param provenance
+                // (prevents provenance drop via punned ints / ptr_from_int), and fail-closed on
+                // any unrecognized opcode.
                 switch (tags[i]) {
-                    .add, .add_wrap, .add_optimized, .sub, .sub_wrap, .sub_optimized, .mul, .mul_wrap, .mul_optimized, .div_float, .div_float_optimized, .div_trunc, .div_trunc_optimized, .div_exact, .div_exact_optimized, .rem, .rem_optimized, .bit_and, .bit_or, .xor, .shl, .shl_exact, .shr, .shr_exact, .min, .max, .add_sat, .sub_sat, .mul_sat, .shl_sat => {},
-                    .not, .abs, .clz, .ctz, .popcount, .int_cast, .int_cast_safe, .trunc, .ptr_from_int, .float_from_int, .int_from_float, .int_from_float_optimized, .fpext, .fptrunc, .get_union_tag, .error_cast, .wrap_errunion_err => {},
-                    .neg, .neg_optimized, .sqrt, .byte_swap, .is_named_enum_value => {},
-                    .add_with_overflow, .sub_with_overflow, .mul_with_overflow, .shl_with_overflow, .reduce, .reduce_optimized => {},
+                    .add, .add_wrap, .add_safe, .add_optimized, .sub, .sub_wrap, .sub_safe, .sub_optimized, .mul, .mul_wrap, .mul_safe, .mul_optimized, .div_float, .div_float_optimized, .div_trunc, .div_trunc_optimized, .div_floor, .div_floor_optimized, .div_ceil, .div_ceil_optimized, .div_exact, .div_exact_optimized, .rem, .rem_optimized, .mod, .mod_optimized, .bit_and, .bit_or, .xor, .shl, .shl_exact, .shr, .shr_exact, .min, .max, .add_sat, .sub_sat, .mul_sat, .shl_sat, .not, .abs, .clz, .ctz, .popcount, .bit_reverse, .int_cast, .int_cast_safe, .trunc, .ptr_from_int, .float_from_int, .int_from_float, .int_from_float_optimized, .fpext, .fptrunc, .get_union_tag, .error_cast, .wrap_errunion_err, .neg, .neg_optimized, .sqrt, .byte_swap, .is_named_enum_value, .add_with_overflow, .sub_with_overflow, .mul_with_overflow, .shl_with_overflow, .reduce, .reduce_optimized => {
+                        var air_copy = air.*;
+                        var cap_ctx: struct { orig: []const u32, cap: *u32 } = .{
+                            .orig = origin,
+                            .cap = &captured,
+                        };
+                        const capRef = struct {
+                            fn cb(c: *@TypeOf(cap_ctx), ref_ptr: *Air.Inst.Ref) void {
+                                if (ref_ptr.*.toIndexAllowNone()) |idx| {
+                                    c.cap.* |= c.orig[@backingInt(idx)];
+                                }
+                            }
+                        }.cb;
+                        air_walk.forEachOperandAir(zcu, &air_copy, inst, &cap_ctx, capRef);
+                    },
                     else => return 0,
                 }
             },

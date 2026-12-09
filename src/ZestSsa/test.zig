@@ -2913,3 +2913,426 @@ test "M9: RegAlloc hot-loop RPO layout, block-param coalescing, and zero-spill r
         try testing.expectEqual(@as(u64, 999), mem2[0]);
     }
 }
+
+test "HashMap push: GVN folds redundant bit_and after shr_u and trunc(shr_u) (preserving narrower mask and shr_s)" {
+    const gpa = testing.allocator;
+
+    // Case 1: trunc(i8, shr_u(x: i64, 57)) & 127 -> trunc(i8, shr_u(x, 57)) (top 7 bits already zero-extended!)
+    {
+        var f = Func.init("gvn_shr_u_trunc_mask", .{});
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i8);
+
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i64);
+        const c57 = try f.addIconst(gpa, bb0, .i64, 57);
+        const sh = try f.appendInst(gpa, bb0, .shr_u, .i64, .{ .bin = .{ .a = x, .b = c57 } });
+        const tr = try f.appendInst(gpa, bb0, .trunc, .i8, .{ .un = .{ .a = sh } });
+        const c127 = try f.addIconst(gpa, bb0, .i8, 127);
+        const masked = try f.appendInst(gpa, bb0, .bit_and, .i8, .{ .bin = .{ .a = tr, .b = c127 } });
+        _ = try f.addRet(gpa, bb0, &.{masked});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const stats = try gvn.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+
+        try testing.expect(stats.insts_simplified >= 1);
+        for (f.blockConst(bb0).insts.items) |iid| {
+            try testing.expect(f.instConst(iid).op != .bit_and);
+        }
+    }
+
+    // Case 2: narrower mask (63) must NOT be folded away!
+    {
+        var f = Func.init("gvn_shr_u_narrow_mask", .{});
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i8);
+
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i64);
+        const c57 = try f.addIconst(gpa, bb0, .i64, 57);
+        const sh = try f.appendInst(gpa, bb0, .shr_u, .i64, .{ .bin = .{ .a = x, .b = c57 } });
+        const tr = try f.appendInst(gpa, bb0, .trunc, .i8, .{ .un = .{ .a = sh } });
+        const c63 = try f.addIconst(gpa, bb0, .i8, 63);
+        const masked = try f.appendInst(gpa, bb0, .bit_and, .i8, .{ .bin = .{ .a = tr, .b = c63 } });
+        _ = try f.addRet(gpa, bb0, &.{masked});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try gvn.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+
+        var has_and = false;
+        for (f.blockConst(bb0).insts.items) |iid| {
+            if (f.instConst(iid).op == .bit_and) has_and = true;
+        }
+        try testing.expect(has_and);
+    }
+
+    // Case 3: signed `shr_s` sign-extends top bits -> mask 127 must NOT be folded away!
+    {
+        var f = Func.init("gvn_shr_s_mask_kept", .{});
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i8);
+
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i64);
+        const c57 = try f.addIconst(gpa, bb0, .i64, 57);
+        const sh = try f.appendInst(gpa, bb0, .shr_s, .i64, .{ .bin = .{ .a = x, .b = c57 } });
+        const tr = try f.appendInst(gpa, bb0, .trunc, .i8, .{ .un = .{ .a = sh } });
+        const c127 = try f.addIconst(gpa, bb0, .i8, 127);
+        const masked = try f.appendInst(gpa, bb0, .bit_and, .i8, .{ .bin = .{ .a = tr, .b = c127 } });
+        _ = try f.addRet(gpa, bb0, &.{masked});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try gvn.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+
+        var has_and = false;
+        for (f.blockConst(bb0).insts.items) |iid| {
+            if (f.instConst(iid).op == .bit_and) has_and = true;
+        }
+        try testing.expect(has_and);
+    }
+}
+
+test "HashMap Push: LCSSA-on-demand loop unswitching when loop header param escapes to single exit" {
+    const gpa = testing.allocator;
+    var f = Func.init("lcssa_unswitch", .{});
+    defer f.deinit(gpa);
+    try f.addRetType(gpa, .i64);
+
+    // bb0(n, cond): jmp bb_hdr(0, 0)
+    // bb_hdr(acc, i): if i < n goto bb_body else goto bb_exit
+    // bb_body: if cond goto bb_t else bb_f
+    // bb_t: jmp bb_latch(acc + 1)
+    // bb_f: jmp bb_latch(acc + 2)
+    // bb_latch(next_acc): jmp bb_hdr(next_acc, i + 1)
+    // bb_exit: ret acc   <-- `acc` defined inside loop escapes directly to bb_exit!
+    const bb0 = try f.addBlock(gpa);
+    const bb_hdr = try f.addBlock(gpa);
+    const bb_body = try f.addBlock(gpa);
+    const bb_t = try f.addBlock(gpa);
+    const bb_f = try f.addBlock(gpa);
+    const bb_latch = try f.addBlock(gpa);
+    const bb_exit = try f.addBlock(gpa);
+
+    const n = try f.addBlockParam(gpa, bb0, .i64);
+    const cond = try f.addBlockParam(gpa, bb0, .i1);
+    const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+    const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+    const c2 = try f.addIconst(gpa, bb0, .i64, 2);
+    _ = try f.addJmp(gpa, bb0, bb_hdr, &.{ c0, c0 });
+
+    const acc = try f.addBlockParam(gpa, bb_hdr, .i64);
+    const i = try f.addBlockParam(gpa, bb_hdr, .i64);
+    const cmp = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = i, .b = n } });
+    _ = try f.addBrIf(gpa, bb_hdr, cmp, bb_body, &.{}, bb_exit, &.{});
+
+    _ = try f.addBrIf(gpa, bb_body, cond, bb_t, &.{}, bb_f, &.{});
+
+    const acc_t = try f.appendInst(gpa, bb_t, .add, .i64, .{ .bin = .{ .a = acc, .b = c1 } });
+    _ = try f.addJmp(gpa, bb_t, bb_latch, &.{acc_t});
+
+    const acc_f = try f.appendInst(gpa, bb_f, .add, .i64, .{ .bin = .{ .a = acc, .b = c2 } });
+    _ = try f.addJmp(gpa, bb_f, bb_latch, &.{acc_f});
+
+    const next_acc = try f.addBlockParam(gpa, bb_latch, .i64);
+    const next_i = try f.appendInst(gpa, bb_latch, .add, .i64, .{ .bin = .{ .a = i, .b = c1 } });
+    _ = try f.addJmp(gpa, bb_latch, bb_hdr, &.{ next_acc, next_i });
+
+    // Direct use of loop-defined `acc` in post-exit block!
+    const final_val = try f.appendInst(gpa, bb_exit, .add, .i64, .{ .bin = .{ .a = acc, .b = c1 } });
+    _ = try f.addRet(gpa, bb_exit, &.{final_val});
+
+    try verify_mod.verify(gpa, &f);
+    var cfg = try Cfg.compute(gpa, &f);
+    defer cfg.deinit(gpa);
+
+    const st = try licm.run(gpa, &f, &cfg);
+    try verify_mod.verify(gpa, &f);
+    try testing.expectEqual(@as(u32, 1), st.loops_unswitched);
+    // bb_exit should now have 1 LCSSA block param receiving `acc` from both loops.
+    try testing.expectEqual(@as(usize, 1), f.blockConst(bb_exit).params.items.len);
+}
+
+test "HashMap Push: pure instruction sinking across diamond to LCA use block" {
+    const gpa = testing.allocator;
+    var f = Func.init("sink_pure_diamond", .{});
+    defer f.deinit(gpa);
+    try f.addRetType(gpa, .i64);
+
+    // bb0(x, y, cond):
+    //   c7 = iconst 7
+    //   m = mul x, c7          <-- only used in bb_merge (via a)!
+    //   a = add m, y           <-- only used in bb_merge!
+    //   br_if cond, bb_cold(), bb_merge()
+    // bb_cold: jmp bb_merge()
+    // bb_merge: ret a
+    const bb0 = try f.addBlock(gpa);
+    const bb_cold = try f.addBlock(gpa);
+    const bb_merge = try f.addBlock(gpa);
+
+    const x = try f.addBlockParam(gpa, bb0, .i64);
+    const y = try f.addBlockParam(gpa, bb0, .i64);
+    const cond = try f.addBlockParam(gpa, bb0, .i1);
+    const c7 = try f.addIconst(gpa, bb0, .i64, 7);
+    const m = try f.appendInst(gpa, bb0, .mul, .i64, .{ .bin = .{ .a = x, .b = c7 } });
+    const a = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = m, .b = y } });
+    _ = try f.addBrIf(gpa, bb0, cond, bb_cold, &.{}, bb_merge, &.{});
+    _ = try f.addJmp(gpa, bb_cold, bb_merge, &.{});
+    _ = try f.addRet(gpa, bb_merge, &.{a});
+
+    try verify_mod.verify(gpa, &f);
+    var cfg = try Cfg.compute(gpa, &f);
+    defer cfg.deinit(gpa);
+
+    const sunk = try licm.sinkPureInsts(gpa, &f, &cfg);
+    try verify_mod.verify(gpa, &f);
+    try testing.expect(sunk >= 2);
+    try testing.expectEqual(bb_merge, f.instConst(a).block);
+    try testing.expectEqual(bb_merge, f.instConst(m).block);
+}
+
+test "HashMap Push: redundant ptr_add(inv_base, idx_param) loop param elimination" {
+    const gpa = testing.allocator;
+    var f = Func.init("elim_derived_ptr_param", .{});
+    defer f.deinit(gpa);
+    try f.addRetType(gpa, .i64);
+
+    // bb0(base, idx0, n):
+    //   p0 = ptr_add base, idx0
+    //   jmp bb_hdr(p0, idx0)
+    // bb_hdr(p, idx):
+    //   v = load [p]
+    //   c = icmp ult idx, n
+    //   br_if c, bb_body(), bb_exit()
+    // bb_body:
+    //   next_idx = add idx, 1
+    //   next_p = ptr_add base, next_idx
+    //   jmp bb_hdr(next_p, next_idx)
+    // bb_exit: ret idx
+    const bb0 = try f.addBlock(gpa);
+    const bb_hdr = try f.addBlock(gpa);
+    const bb_body = try f.addBlock(gpa);
+    const bb_exit = try f.addBlock(gpa);
+
+    const base = try f.addBlockParam(gpa, bb0, .ptr);
+    const idx0 = try f.addBlockParam(gpa, bb0, .i64);
+    const n = try f.addBlockParam(gpa, bb0, .i64);
+    const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+    const p0 = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = base, .b = idx0 } });
+    _ = try f.addJmp(gpa, bb0, bb_hdr, &.{ p0, idx0 });
+
+    const p = try f.addBlockParam(gpa, bb_hdr, .ptr);
+    const idx = try f.addBlockParam(gpa, bb_hdr, .i64);
+    const ld = try f.appendInst(gpa, bb_hdr, .load, .i8, .{ .load = .{ .ptr = p, .off = 0, .flags = .{} } });
+    const zld = try f.appendInst(gpa, bb_hdr, .zext, .i64, .{ .un = .{ .a = ld } });
+    const cmp = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = idx, .b = n } });
+    _ = try f.addBrIf(gpa, bb_hdr, cmp, bb_body, &.{}, bb_exit, &.{zld});
+
+    const next_idx = try f.appendInst(gpa, bb_body, .add, .i64, .{ .bin = .{ .a = idx, .b = c1 } });
+    const next_p = try f.appendInst(gpa, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = base, .b = next_idx } });
+    _ = try f.addJmp(gpa, bb_body, bb_hdr, &.{ next_p, next_idx });
+
+    const out = try f.addBlockParam(gpa, bb_exit, .i64);
+    _ = try f.addRet(gpa, bb_exit, &.{out});
+
+    try verify_mod.verify(gpa, &f);
+    var cfg = try Cfg.compute(gpa, &f);
+    defer cfg.deinit(gpa);
+
+    const gvn_st = try gvn.run(gpa, &f, &cfg);
+    _ = try simplify_cfg.run(gpa, &f);
+    try verify_mod.verify(gpa, &f);
+    try testing.expect(gvn_st.insts_simplified >= 1);
+    // The redundant pointer param `p` should be gone, leaving only `idx` on bb_hdr!
+    try testing.expectEqual(@as(usize, 1), f.blockConst(bb_hdr).params.items.len);
+}
+
+test "HashMap Push: multi-param br_if(param) diamond jump threading" {
+    const gpa = testing.allocator;
+    var f = Func.init("diamond_param_thread", .{});
+    defer f.deinit(gpa);
+    try f.addRetType(gpa, .i64);
+
+    // bb0(cond, kp1, vp1, kp2, vp2, key):
+    //   br_if cond, bb_hit(), bb_miss()
+    // bb_hit:  jmp bb_disp(1, kp1, vp1)
+    // bb_miss: jmp bb_disp(0, kp2, vp2)
+    // bb_disp(found, kp, vp): br_if found, bb_done(), bb_write()
+    // bb_write: store [kp], key; jmp bb_done()
+    // bb_done:  v = load [vp]; ret v
+    const bb0 = try f.addBlock(gpa);
+    const bb_hit = try f.addBlock(gpa);
+    const bb_miss = try f.addBlock(gpa);
+    const bb_disp = try f.addBlock(gpa);
+    const bb_write = try f.addBlock(gpa);
+    const bb_done = try f.addBlock(gpa);
+
+    const cond = try f.addBlockParam(gpa, bb0, .i1);
+    const kp1 = try f.addBlockParam(gpa, bb0, .ptr);
+    const vp1 = try f.addBlockParam(gpa, bb0, .ptr);
+    const kp2 = try f.addBlockParam(gpa, bb0, .ptr);
+    const vp2 = try f.addBlockParam(gpa, bb0, .ptr);
+    const key = try f.addBlockParam(gpa, bb0, .i64);
+    const c1 = try f.addIconst(gpa, bb0, .i1, 1);
+    const c0 = try f.addIconst(gpa, bb0, .i1, 0);
+    _ = try f.addBrIf(gpa, bb0, cond, bb_hit, &.{}, bb_miss, &.{});
+
+    _ = try f.addJmp(gpa, bb_hit, bb_disp, &.{ c1, kp1, vp1 });
+    _ = try f.addJmp(gpa, bb_miss, bb_disp, &.{ c0, kp2, vp2 });
+
+    const found = try f.addBlockParam(gpa, bb_disp, .i1);
+    const kp = try f.addBlockParam(gpa, bb_disp, .ptr);
+    const vp = try f.addBlockParam(gpa, bb_disp, .ptr);
+    _ = try f.addBrIf(gpa, bb_disp, found, bb_done, &.{}, bb_write, &.{});
+
+    _ = try f.appendInst(gpa, bb_write, .store, .void, .{ .store = .{ .ptr = kp, .val = key, .off = 0, .flags = .{} } });
+    _ = try f.addJmp(gpa, bb_write, bb_done, &.{});
+
+    const v = try f.appendInst(gpa, bb_done, .load, .i64, .{ .load = .{ .ptr = vp, .off = 0, .flags = .{} } });
+    _ = try f.addRet(gpa, bb_done, &.{v});
+
+    try verify_mod.verify(gpa, &f);
+    const st = try simplify_cfg.run(gpa, &f);
+    try verify_mod.verify(gpa, &f);
+    try testing.expect(st.jumps_threaded >= 2);
+    // bb_disp, bb_hit, and bb_miss should all be bypassed/merged/compacted -> only 3 blocks remain!
+    try testing.expectEqual(@as(usize, 3), f.blocks.items.len);
+}
+
+test "HashMap Push: mach_licm localizes hoistable+remat constants into call-free loop preheaders" {
+    const gpa = testing.allocator;
+    var vf = mach.VFunc.init("mach_licm_localize_const", mock_x86_target);
+    defer vf.deinit(gpa);
+
+    const bb0 = try vf.addBlock(gpa);
+    const bb_pre = try vf.addBlock(gpa);
+    const bb_hdr = try vf.addBlock(gpa);
+    const bb_exit = try vf.addBlock(gpa);
+
+    const c_big = try vf.addVReg(gpa, .gp, 8);
+    const n = try vf.addVReg(gpa, .gp, 8);
+    const acc = try vf.addBlockParam(gpa, bb_hdr, .gp, 8);
+    const next_acc = try vf.addVReg(gpa, .gp, 8);
+
+    // bb0 defines hoistable+remat constant `c_big`, then makes a call (which would force
+    // `c_big` to be evicted/rematerialized inside `bb_hdr` if not localized into `bb_pre`).
+    _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.mov_imm), &.{
+        .{ .vreg = c_big, .kind = .def },
+    }, .{ .flags = .{ .is_remat = true, .is_hoistable = true }, .payload = 42 });
+    _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.call_fn), &.{
+        .{ .vreg = n, .kind = .def, .constraint = .{ .fixed = mach.PhysReg.fromIndex(0) } },
+    }, .{ .flags = .{ .is_call = true }, .clobbers_gp = mock_x86_target.gp_caller_saved });
+    _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.jmp), &.{}, .{ .flags = .{ .is_terminator = true } });
+    try vf.addEdge(gpa, bb0, bb_pre, &.{});
+
+    // Dedicated preheader bb_pre -> bb_hdr(n)
+    _ = try vf.appendInst(gpa, bb_pre, @backingInt(MockOp.jmp), &.{}, .{ .flags = .{ .is_terminator = true } });
+    try vf.addEdge(gpa, bb_pre, bb_hdr, &.{n});
+
+    // Call-free loop bb_hdr uses `c_big`
+    _ = try vf.appendInst(gpa, bb_hdr, @backingInt(MockOp.add2), &.{
+        .{ .vreg = next_acc, .kind = .def, .constraint = .{ .tied = 1 } },
+        .{ .vreg = acc, .kind = .use },
+        .{ .vreg = c_big, .kind = .use },
+    }, .{});
+    _ = try vf.appendInst(gpa, bb_hdr, @backingInt(MockOp.br_if), &.{
+        .{ .vreg = next_acc, .kind = .use },
+    }, .{ .flags = .{ .is_terminator = true } });
+    try vf.addEdge(gpa, bb_hdr, bb_hdr, &.{next_acc});
+    try vf.addEdge(gpa, bb_hdr, bb_exit, &.{});
+
+    _ = try vf.appendInst(gpa, bb_exit, @backingInt(MockOp.ret_gp), &.{
+        .{ .vreg = next_acc, .kind = .use, .constraint = .{ .fixed = mach.PhysReg.fromIndex(0) } },
+    }, .{ .flags = .{ .is_terminator = true, .is_ret = true } });
+
+    const st = try mach_licm.run(gpa, &vf);
+    try testing.expectEqual(@as(u32, 1), st.insts_hoisted);
+    // bb_pre now holds the localized constant before its jmp!
+    try testing.expectEqual(@as(usize, 2), vf.blockConst(bb_pre).insts.items.len);
+    // And bb_hdr's add2 no longer uses the cross-call `c_big`!
+    const add_ops = vf.instOperands(vf.blockConst(bb_hdr).insts.items[0]);
+    try testing.expect(add_ops[2].vreg != c_big);
+}
+
+test "Neon #1 regression: mach_licm nested call-free loops must not OOB when localizing constants" {
+    const gpa = testing.allocator;
+    var vf = mach.VFunc.init("mach_licm_nested_localize", mock_x86_target);
+    defer vf.deinit(gpa);
+
+    const bb0 = try vf.addBlock(gpa);
+    const bb_outer_pre = try vf.addBlock(gpa);
+    const bb_outer_hdr = try vf.addBlock(gpa);
+    const bb_inner_pre = try vf.addBlock(gpa);
+    const bb_inner_hdr = try vf.addBlock(gpa);
+    const bb_outer_latch = try vf.addBlock(gpa);
+    const bb_exit = try vf.addBlock(gpa);
+
+    const c_big = try vf.addVReg(gpa, .gp, 8);
+    const n = try vf.addVReg(gpa, .gp, 8);
+    const outer_acc = try vf.addBlockParam(gpa, bb_outer_hdr, .gp, 8);
+    const inner_acc = try vf.addBlockParam(gpa, bb_inner_hdr, .gp, 8);
+    const next_inner = try vf.addVReg(gpa, .gp, 8);
+    const next_outer = try vf.addVReg(gpa, .gp, 8);
+
+    // bb0 defines hoistable+remat `c_big` and makes a call, then enters nested call-free loops.
+    _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.mov_imm), &.{
+        .{ .vreg = c_big, .kind = .def },
+    }, .{ .flags = .{ .is_remat = true, .is_hoistable = true }, .payload = 99 });
+    _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.call_fn), &.{
+        .{ .vreg = n, .kind = .def, .constraint = .{ .fixed = mach.PhysReg.fromIndex(0) } },
+    }, .{ .flags = .{ .is_call = true }, .clobbers_gp = mock_x86_target.gp_caller_saved });
+    _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.jmp), &.{}, .{ .flags = .{ .is_terminator = true } });
+    try vf.addEdge(gpa, bb0, bb_outer_pre, &.{});
+
+    // Outer preheader -> outer header
+    _ = try vf.appendInst(gpa, bb_outer_pre, @backingInt(MockOp.jmp), &.{}, .{ .flags = .{ .is_terminator = true } });
+    try vf.addEdge(gpa, bb_outer_pre, bb_outer_hdr, &.{n});
+
+    // Outer header -> inner preheader (inside outer loop!)
+    _ = try vf.appendInst(gpa, bb_outer_hdr, @backingInt(MockOp.jmp), &.{}, .{ .flags = .{ .is_terminator = true } });
+    try vf.addEdge(gpa, bb_outer_hdr, bb_inner_pre, &.{});
+
+    // Inner preheader (inside outer loop) -> inner header
+    _ = try vf.appendInst(gpa, bb_inner_pre, @backingInt(MockOp.jmp), &.{}, .{ .flags = .{ .is_terminator = true } });
+    try vf.addEdge(gpa, bb_inner_pre, bb_inner_hdr, &.{outer_acc});
+
+    // Inner loop uses `c_big`
+    _ = try vf.appendInst(gpa, bb_inner_hdr, @backingInt(MockOp.add2), &.{
+        .{ .vreg = next_inner, .kind = .def, .constraint = .{ .tied = 1 } },
+        .{ .vreg = inner_acc, .kind = .use },
+        .{ .vreg = c_big, .kind = .use },
+    }, .{});
+    _ = try vf.appendInst(gpa, bb_inner_hdr, @backingInt(MockOp.br_if), &.{
+        .{ .vreg = next_inner, .kind = .use },
+    }, .{ .flags = .{ .is_terminator = true } });
+    try vf.addEdge(gpa, bb_inner_hdr, bb_inner_hdr, &.{next_inner});
+    try vf.addEdge(gpa, bb_inner_hdr, bb_outer_latch, &.{});
+
+    // Outer latch -> outer header or exit
+    _ = try vf.appendInst(gpa, bb_outer_latch, @backingInt(MockOp.add2), &.{
+        .{ .vreg = next_outer, .kind = .def, .constraint = .{ .tied = 1 } },
+        .{ .vreg = next_inner, .kind = .use },
+        .{ .vreg = n, .kind = .use },
+    }, .{});
+    _ = try vf.appendInst(gpa, bb_outer_latch, @backingInt(MockOp.br_if), &.{
+        .{ .vreg = next_outer, .kind = .use },
+    }, .{ .flags = .{ .is_terminator = true } });
+    try vf.addEdge(gpa, bb_outer_latch, bb_outer_hdr, &.{next_outer});
+    try vf.addEdge(gpa, bb_outer_latch, bb_exit, &.{});
+
+    _ = try vf.appendInst(gpa, bb_exit, @backingInt(MockOp.ret_gp), &.{
+        .{ .vreg = next_outer, .kind = .use, .constraint = .{ .fixed = mach.PhysReg.fromIndex(0) } },
+    }, .{ .flags = .{ .is_terminator = true, .is_ret = true } });
+
+    // Must not panic OOB when outer loop processes localized vreg created by inner loop!
+    const st = try mach_licm.run(gpa, &vf);
+    try testing.expect(st.insts_hoisted >= 1);
+}
