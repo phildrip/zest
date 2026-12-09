@@ -1779,12 +1779,12 @@ const LowerCtx = struct {
                     self.vals[bi] = .{ .scalar = res };
                 },
                 .byte_swap => {
-                    const un_op = datas[bi].un_op;
-                    const ty = self.air.typeOf(un_op, ip);
+                    const ty_op = datas[bi].ty_op;
+                    const ty = ty_op.ty;
                     if (self.oddUnsignedBits(ty) != null) return self.fail("bswap_odd");
                     const sty = self.mapScalarType(ty) orelse return self.fail("bswap_ty");
                     if (!sty.isInt()) return self.fail("bswap_nonint");
-                    const a = try self.lowerScalarRef(un_op);
+                    const a = try self.lowerScalarRef(ty_op.operand);
                     const id = try self.func.appendInst(self.gpa, self.cur_bb, .bswap, sty, .{ .un = .{ .a = a } });
                     self.vals[bi] = .{ .scalar = id };
                 },
@@ -2150,11 +2150,13 @@ const LowerCtx = struct {
                     }
                 },
                 .int_from_ptr => {
-                    const un_op = datas[bi].un_op;
-                    const src_ty = self.air.typeOf(un_op, ip);
+                    const ty_op = datas[bi].ty_op;
+                    const src_ty = self.air.typeOf(ty_op.operand, ip);
                     if (!self.isScalarPtrLike(src_ty)) return self.fail("int_from_ptr_ty");
-                    const a = try self.lowerScalarRef(un_op);
-                    const id = try self.func.appendInst(self.gpa, self.cur_bb, .ptr_to_int, self.ptrIntTy(), .{ .un = .{ .a = a } });
+                    const dst_sty = self.mapScalarType(ty_op.ty) orelse return self.fail("int_from_ptr_dst");
+                    if (dst_sty != self.ptrIntTy()) return self.fail("int_from_ptr_dst");
+                    const a = try self.lowerScalarRef(ty_op.operand);
+                    const id = try self.func.appendInst(self.gpa, self.cur_bb, .ptr_to_int, dst_sty, .{ .un = .{ .a = a } });
                     self.vals[bi] = .{ .scalar = id };
                 },
                 .ptr_from_int => {

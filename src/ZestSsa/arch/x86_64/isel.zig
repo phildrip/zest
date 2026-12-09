@@ -1642,7 +1642,7 @@ const Ctx = struct {
             },
             .br_table => {
                 const view = self.func.getBrTable(inst.data.br_table.payload);
-                if (view.case_count > 64) return error.Unsupported;
+                if (view.case_count > 1024) return error.Unsupported;
                 const val_ty = self.func.instConst(inst.data.br_table.val).ty;
                 const bs = scalarByteSize(val_ty) orelse return error.Unsupported;
                 const val_v = self.vregOf(inst.data.br_table.val);

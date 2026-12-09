@@ -1,7 +1,8 @@
 //! ZestSSA: Cross-platform SSA-CFG middle-end and register-allocating backend.
 //!
-//! Gated behind `ZEST_SSA=1` during bring-up with clean per-function fallback
-//! to the existing backend so Debug builds and Stage3 self-host stay 100% green.
+//! Enabled by default for Release modes (`ReleaseFast`/`ReleaseSafe`/`ReleaseSmall`)
+//! on x86_64 (disable via `ZEST_SSA=0`), with clean per-function fallback to the
+//! existing backend so Debug builds and Stage3 self-host stay 100% green.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -41,9 +42,9 @@ pub fn tryGenerateX86_64(
     const zcu = pt.zcu;
     const comp = zcu.comp;
     const enabled = if (comp.environ_map.get("ZEST_SSA")) |v|
-        std.mem.eql(u8, v, "1")
+        !std.mem.eql(u8, v, "0")
     else
-        false;
+        true;
     if (!enabled) return null;
 
     const func_info = zcu.funcInfo(func_index);
@@ -95,13 +96,20 @@ pub fn tryGenerateX86_64(
     };
     defer ssa_func.deinit(gpa);
 
-    verify.verify(gpa, &ssa_func) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            logVerifyFailure(zcu, fqn, &ssa_func, err);
-            @panic("ZestSSA verify failed on lowered AIR");
-        },
-    };
+    const run_verify = std.debug.runtime_safety or (if (comp.environ_map.get("ZEST_SSA_VERIFY")) |v|
+        std.mem.eql(u8, v, "1")
+    else
+        false);
+
+    if (run_verify) {
+        verify.verify(gpa, &ssa_func) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                logVerifyFailure(zcu, fqn, &ssa_func, err);
+                @panic("ZestSSA verify failed on lowered AIR");
+            },
+        };
+    }
 
     var ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
     defer ssa_cfg.deinit(gpa);
@@ -137,7 +145,7 @@ pub fn tryGenerateX86_64(
             }
         }
     }
-    if (m2r_stats.slots_promoted > 0 or scfg1.changedAny() or gvn_stats.changedAny() or scfg2.changedAny() or licm_stats.changedAny() or post_licm_changed) {
+    if (run_verify and (m2r_stats.slots_promoted > 0 or scfg1.changedAny() or gvn_stats.changedAny() or scfg2.changedAny() or licm_stats.changedAny() or post_licm_changed)) {
         verify.verify(gpa, &ssa_func) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {

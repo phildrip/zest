@@ -183,10 +183,10 @@ fn maxMirInstBytes(mir: Mir, mi: Mir.Inst) ?u32 {
         .rm, .mr => if (isLocalMemBase(mir, mi.data.rx.payload)) 11 else null,
         .m => if (isLocalMemBase(mir, mi.data.x.payload)) 11 else null,
         .mi_s, .mi_u => if (isLocalMemBase(mir, mi.data.x.payload + 1)) 14 else null,
-        .rmr, .mrr => if (isLocalMemBase(mir, mi.data.rrx.payload)) 12 else null,
+        .rmr, .mrr, .rrm => if (isLocalMemBase(mir, mi.data.rrx.payload)) 12 else null,
         .rmi, .mri => if (isLocalMemBase(mir, mi.data.rix.payload)) 13 else null,
         .rmi_s, .rmi_u => if (isLocalMemBase(mir, mi.data.rx.payload + 1)) 14 else null,
-        .rrm, .rrmi => if (isLocalMemBase(mir, mi.data.rrix.payload)) 13 else null,
+        .rrmi => if (isLocalMemBase(mir, mi.data.rrix.payload)) 13 else null,
         .rrmr => if (isLocalMemBase(mir, mi.data.rrrx.payload)) 13 else null,
         else => null,
     };
@@ -507,7 +507,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                                 var new_ops = lowered_inst.ops;
                                 const old_sib = lowered_inst.ops[reloc.op_index].mem.sib;
                                 new_ops[reloc.op_index] = .{ .mem = .initSib(old_sib.ptr_size, .{
-                                    .scale_index = old_sib.scale_index,
+                                    .scale_index = if (old_sib.scale_index.scale != 0) old_sib.scale_index else null,
                                 }) };
                                 try emit.encodeInst(try .new(
                                     lowered_inst.prefix,

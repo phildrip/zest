@@ -40,11 +40,6 @@ pub fn RegisterManager(
         allocated_registers: RegisterBitSet = .empty,
         /// Tracks registers which are locked from being allocated
         locked_registers: RegisterBitSet = .empty,
-        /// Tracks registers permanently pinned for the duration of this function
-        /// (e.g. callee-saved GPRs backing non-escaped scalar allocs or hot SSA values).
-        /// Pinned registers remain set in `free_registers` so they are invisible to
-        /// state save/restore and spill tracking, but are excluded from allocation.
-        pinned_registers: RegisterBitSet = .empty,
 
         const Self = @This();
 
@@ -145,18 +140,6 @@ pub fn RegisterManager(
             return self.isRegIndexLocked(indexOfKnownRegIntoTracked(reg) orelse return false);
         }
 
-        pub fn isRegIndexPinned(self: Self, tracked_index: TrackedIndex) bool {
-            return self.pinned_registers.isSet(tracked_index);
-        }
-        pub fn isRegPinned(self: Self, reg: Register) bool {
-            return self.isRegIndexPinned(indexOfRegIntoTracked(reg) orelse return false);
-        }
-        pub fn pinReg(self: *Self, reg: Register) void {
-            const index = indexOfRegIntoTracked(reg) orelse return;
-            self.pinned_registers.set(index);
-            self.markRegIndexAllocated(index);
-        }
-
         pub const RegisterLock = struct { tracked_index: TrackedIndex };
 
         /// Prevents the register from being allocated until they are
@@ -240,7 +223,6 @@ pub fn RegisterManager(
             comptime assert(count > 0 and count <= tracked_registers.len);
 
             var free_and_unlocked_registers = self.locked_registers;
-            free_and_unlocked_registers.setUnion(self.pinned_registers);
             free_and_unlocked_registers.toggleAll();
             free_and_unlocked_registers.setIntersection(self.free_registers);
             free_and_unlocked_registers.setIntersection(register_class);
@@ -290,7 +272,6 @@ pub fn RegisterManager(
 
             const result = self.tryAllocRegs(count, insts, register_class) orelse blk: {
                 var unlocked_registers = self.locked_registers;
-                unlocked_registers.setUnion(self.pinned_registers);
                 unlocked_registers.toggleAll();
                 unlocked_registers.setIntersection(register_class);
 
@@ -336,7 +317,6 @@ pub fn RegisterManager(
             tracked_index: TrackedIndex,
             inst: ?Air.Inst.Index,
         ) AllocationError!void {
-            if (self.isRegIndexPinned(tracked_index)) return;
             log.debug("getReg {} for inst {?f}", .{ regAtTrackedIndex(tracked_index), inst });
             if (!self.isRegIndexFree(tracked_index)) {
                 // Move the instruction that was previously there to a
@@ -369,7 +349,6 @@ pub fn RegisterManager(
             tracked_index: TrackedIndex,
             inst: ?Air.Inst.Index,
         ) void {
-            if (self.isRegIndexPinned(tracked_index)) return;
             log.debug("getRegAssumeFree {} for inst {?f}", .{ regAtTrackedIndex(tracked_index), inst });
             self.markRegIndexAllocated(tracked_index);
 
@@ -385,7 +364,6 @@ pub fn RegisterManager(
 
         /// Marks the specified register as free
         pub fn freeRegIndex(self: *Self, tracked_index: TrackedIndex) void {
-            if (self.isRegIndexPinned(tracked_index)) return;
             log.debug("freeing register {}", .{regAtTrackedIndex(tracked_index)});
             self.registers[tracked_index] = undefined;
             self.markRegIndexFree(tracked_index);

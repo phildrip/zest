@@ -173,6 +173,37 @@ pub fn cacheFuncAir(pt: Zcu.PerThread, func_index: InternPool.Index, air: *const
     }
 }
 
+fn collectLiveAirInsts(
+    gpa: Allocator,
+    air: *const Air,
+    body: []const Air.Inst.Index,
+    out: *std.ArrayListUnmanaged(Air.Inst.Index),
+) Allocator.Error!void {
+    const tags = air.instructions.items(.tag);
+    for (body) |inst| {
+        try out.append(gpa, inst);
+        switch (tags[@backingInt(inst)]) {
+            .block, .loop => try collectLiveAirInsts(gpa, air, air.unwrapBlock(inst).body, out),
+            .dbg_inline_block => try collectLiveAirInsts(gpa, air, air.unwrapDbgBlock(inst).body, out),
+            .cond_br => {
+                const cb = air.unwrapCondBr(inst);
+                try collectLiveAirInsts(gpa, air, cb.then_body, out);
+                try collectLiveAirInsts(gpa, air, cb.else_body, out);
+            },
+            .switch_br, .loop_switch_br => {
+                const sw = air.unwrapSwitch(inst);
+                var it = sw.iterateCases();
+                while (it.next()) |case| try collectLiveAirInsts(gpa, air, case.body, out);
+                const eb = it.elseBody();
+                if (eb.len > 0) try collectLiveAirInsts(gpa, air, eb, out);
+            },
+            .@"try", .try_cold => try collectLiveAirInsts(gpa, air, air.unwrapTry(inst).else_body, out),
+            .try_ptr, .try_ptr_cold => try collectLiveAirInsts(gpa, air, air.unwrapTryPtr(inst).else_body, out),
+            else => {},
+        }
+    }
+}
+
 /// Conservatively computes a 32-bit `nocapture` mask over AIR `.arg` indices (0..31).
 /// Bit `k` is 1 ONLY if argument `k` (and every pointer derived from it) is never stored
 /// into memory, returned, converted to an integer/bitcast, or passed to a call whose
@@ -187,30 +218,37 @@ fn computeParamNoCapture(zcu: *Zcu, air: *const Air) Allocator.Error!u32 {
     const tags = air.instructions.items(.tag);
     const datas = air.instructions.items(.data);
 
+    // Walk only live instructions reachable from `air.getMainBody()`, skipping any
+    // dead/abandoned Sema slots whose union payload in `datas` may be undefined.
+    var live_insts: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+    defer live_insts.deinit(gpa);
+    try live_insts.ensureTotalCapacity(gpa, n);
+    try collectLiveAirInsts(gpa, air, air.getMainBody(), &live_insts);
+
     const origin = try gpa.alloc(u32, n);
     defer gpa.free(origin);
     @memset(origin, 0);
 
     var arg_count: u32 = 0;
     var all_args_mask: u32 = 0;
-    for (0..n) |i| {
-        if (tags[i] == .arg) {
-            const arg_ty = datas[i].arg.ty;
-            if (!arg_ty.hasRuntimeBits(zcu)) continue;
-            if (arg_count < 32) {
-                const is_ptr_like = switch (arg_ty.zigTypeTag(zcu)) {
-                    .pointer => true,
-                    .optional => arg_ty.optionalChild(zcu).zigTypeTag(zcu) == .pointer,
-                    else => false,
-                };
-                if (is_ptr_like) {
-                    const bit: u32 = @as(u32, 1) << @intCast(arg_count);
-                    origin[i] = bit;
-                    all_args_mask |= bit;
-                }
+    for (air.getMainBody()) |inst| {
+        const i = @backingInt(inst);
+        if (tags[i] != .arg) break;
+        const arg_ty = datas[i].arg.ty;
+        if (!arg_ty.hasRuntimeBits(zcu)) continue;
+        if (arg_count < 32) {
+            const is_ptr_like = switch (arg_ty.zigTypeTag(zcu)) {
+                .pointer => true,
+                .optional => arg_ty.optionalChild(zcu).zigTypeTag(zcu) == .pointer,
+                else => false,
+            };
+            if (is_ptr_like) {
+                const bit: u32 = @as(u32, 1) << @intCast(arg_count);
+                origin[i] = bit;
+                all_args_mask |= bit;
             }
-            arg_count += 1;
         }
+        arg_count += 1;
     }
     if (all_args_mask == 0) return 0;
 
@@ -226,7 +264,8 @@ fn computeParamNoCapture(zcu: *Zcu, air: *const Air) Allocator.Error!u32 {
     var converged = false;
     while (round < 8) : (round += 1) {
         var changed = false;
-        for (0..n) |i| {
+        for (live_insts.items) |inst| {
+            const i = @backingInt(inst);
             const m: u32 = switch (tags[i]) {
                 .arg => origin[i],
                 .struct_field_ptr_index_0,
@@ -269,8 +308,8 @@ fn computeParamNoCapture(zcu: *Zcu, air: *const Air) Allocator.Error!u32 {
     if (!converged) return 0;
 
     var captured: u32 = 0;
-    for (0..n) |i| {
-        const inst: Air.Inst.Index = @fromBackingInt(@as(u32, @intCast(i)));
+    for (live_insts.items) |inst| {
+        const i = @backingInt(inst);
         switch (tags[i]) {
             .arg,
             .alloc,
@@ -393,13 +432,13 @@ fn computeParamNoCapture(zcu: *Zcu, air: *const Air) Allocator.Error!u32 {
                     rt_arg_idx += 1;
                 }
             },
-            .ret, .ret_safe, .ret_load, .int_from_ptr => {
+            .ret, .ret_safe, .ret_load => {
                 captured |= refMask(origin, datas[i].un_op);
             },
             .br, .switch_dispatch => {
                 captured |= refMask(origin, datas[i].br.operand);
             },
-            .bit_cast, .wrap_errunion_payload => {
+            .int_from_ptr, .bit_cast, .bit_cast_safe, .wrap_errunion_payload => {
                 captured |= refMask(origin, datas[i].ty_op.operand);
             },
             .aggregate_init => {

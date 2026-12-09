@@ -129,8 +129,6 @@ mir_strings: std.HashMapUnmanaged(
 ) = .empty,
 mir_locals: std.ArrayList(Mir.Local) = .empty,
 mir_table: std.ArrayList(Mir.Inst.Index) = .empty,
-trace_enabled: bool = false,
-mir_trace_origins: std.ArrayListUnmanaged(Mir.TraceOrigin) = .empty,
 
 /// The value is an offset into the `Function` `code` from the beginning.
 /// To perform the reloc, write 32-bit signed little-endian integer
@@ -144,19 +142,6 @@ inst_tracking: InstTrackingMap = .empty,
 blocks: std.AutoHashMapUnmanaged(Air.Inst.Index, BlockData) = .empty,
 
 register_manager: RegisterManager = .{},
-
-/// Non-escaped scalar `.alloc` instructions promoted to callee-saved GPRs.
-reg_allocs: std.AutoHashMapUnmanaged(Air.Inst.Index, Register) = .empty,
-/// `.load` instructions from `reg_allocs` whose value is never clobbered by a store
-/// during its live range, so it aliases the pinned register directly with zero copy.
-pinned_load_alias: std.AutoHashMapUnmanaged(Air.Inst.Index, Register) = .empty,
-/// Hot scalar SSA instructions pinned to callee-saved GPRs for their lifetime.
-pinned_ssa: std.AutoHashMapUnmanaged(Air.Inst.Index, Register) = .empty,
-pinned_ssa_pair: std.AutoHashMapUnmanaged(Air.Inst.Index, [2]Register) = .empty,
-/// Callee-saved GPR pinned to hold the indirect return pointer (`ret_mcv.long`).
-pinned_ret_ptr: ?Register = null,
-/// Maximum number of callee-saved GPRs to pin in this function (reduced on OutOfRegisters retry).
-max_pinned_regs: usize = 8,
 
 /// Generation of the current scope, increments by 1 for every entered scope.
 scope_generation: u32 = 0,
@@ -758,10 +743,6 @@ const InstTracking = struct {
     }
 
     fn reuseFrame(self: *InstTracking) void {
-        if (self.long == .register) {
-            self.short = self.long;
-            return;
-        }
         self.* = .init(switch (self.long) {
             .none => switch (self.short) {
                 .dead => .none,
@@ -995,9 +976,6 @@ const FrameAlloc = struct {
 const BlockData = struct {
     relocs: std.ArrayList(Mir.Inst.Index) = .empty,
     state: State,
-    /// When a `.block` returning an aggregate is immediately stored into a local
-    /// `.alloc` that is not referenced inside the block, `.br` writes directly here.
-    store_dest: ?MCValue = null,
 
     fn deinit(self: *BlockData, gpa: Allocator) void {
         self.relocs.deinit(gpa);
@@ -1014,24 +992,6 @@ pub fn generate(
     air: *const Air,
     liveness: *const ?Air.Liveness,
 ) codegen.Error!Mir {
-    const budgets = [_]usize{ 8, 5, 2, 0 };
-    for (budgets) |budget| {
-        return generateWithPinBudget(bin_file, pt, func_index, air, liveness, budget) catch |err| switch (err) {
-            error.OutOfRegisters => continue,
-            else => |e| return e,
-        };
-    }
-    unreachable;
-}
-
-fn generateWithPinBudget(
-    bin_file: *link.File,
-    pt: Zcu.PerThread,
-    func_index: InternPool.Index,
-    air: *const Air,
-    liveness: *const ?Air.Liveness,
-    max_pinned_regs: usize,
-) InnerError!Mir {
     _ = bin_file;
     const zcu = pt.zcu;
     const gpa = zcu.gpa;
@@ -1056,14 +1016,8 @@ fn generateWithPinBudget(
         .ret_mcv = undefined, // populated after `resolveCallingConventionValues`
         .err_ret_trace_reg = undefined, // populated after `resolveCallingConventionValues`
         .fn_type = fn_type,
-        .max_pinned_regs = max_pinned_regs,
-        .trace_enabled = if (zcu.comp.environ_map.get("ZEST_TRACE_FN")) |pat|
-            pat.len > 0 and std.mem.indexOf(u8, ip.getNav(func.owner_nav).fqn.toSlice(ip), pat) != null
-        else
-            false,
     };
     defer {
-        function.mir_trace_origins.deinit(gpa);
         function.frame_allocs.deinit(gpa);
         function.free_frame_indices.deinit(gpa);
         function.frame_locs.deinit(gpa);
@@ -1073,10 +1027,6 @@ fn generateWithPinBudget(
         while (block_it.next()) |block| block.deinit(gpa);
         function.blocks.deinit(gpa);
         function.inst_tracking.deinit(gpa);
-        function.reg_allocs.deinit(gpa);
-        function.pinned_load_alias.deinit(gpa);
-        function.pinned_ssa.deinit(gpa);
-        function.pinned_ssa_pair.deinit(gpa);
         function.epilogue_relocs.deinit(gpa);
         function.mir_instructions.deinit(gpa);
         function.mir_string_bytes.deinit(gpa);
@@ -1150,12 +1100,7 @@ fn generateWithPinBudget(
     }
 
     function.gen(&file.zir.?, func_zir.inst, &func, call_info.air_arg_count) catch |err| switch (err) {
-        error.OutOfRegisters => {
-            if (max_pinned_regs > 0 and (function.reg_allocs.count() > 0 or function.pinned_ssa.count() > 0 or function.pinned_ssa_pair.count() > 0 or function.pinned_ret_ptr != null)) {
-                return error.OutOfRegisters;
-            }
-            return function.fail("ran out of registers (Zig compiler bug)", .{});
-        },
+        error.OutOfRegisters => return function.fail("ran out of registers (Zig compiler bug)", .{}),
         else => |e| return e,
     };
 
@@ -1173,7 +1118,6 @@ fn generateWithPinBudget(
         .locals = function.mir_locals.toOwnedSliceAssert(),
         .table = function.mir_table.toOwnedSliceAssert(),
         .frame_locs = function.frame_locs.toOwnedSlice(),
-        .trace_origins = try function.mir_trace_origins.toOwnedSlice(gpa),
     };
 }
 
@@ -1216,10 +1160,6 @@ pub fn generateLazy(
     };
     defer {
         function.inst_tracking.deinit(gpa);
-        function.reg_allocs.deinit(gpa);
-        function.pinned_load_alias.deinit(gpa);
-        function.pinned_ssa.deinit(gpa);
-        function.pinned_ssa_pair.deinit(gpa);
         function.mir_instructions.deinit(gpa);
         function.mir_string_bytes.deinit(gpa);
         function.mir_strings.deinit(gpa);
@@ -2170,34 +2110,22 @@ fn gen(
         const backpatch_stack_alloc = try self.asmPlaceholder();
         const backpatch_stack_alloc_extra = try self.asmPlaceholder();
 
-        try self.analyzePinnedRegs();
-
         switch (self.ret_mcv.long) {
             .none, .unreach => {},
             .indirect => {
-                if (self.pinned_ret_ptr) |pinned_reg| {
-                    try self.genSetReg(
-                        pinned_reg,
-                        .usize,
-                        self.ret_mcv.long.address().offset(-self.ret_mcv.short.indirect.off),
-                        .{},
-                    );
-                    self.ret_mcv.long = .{ .register = pinned_reg };
-                } else {
-                    // The address where to store the return value for the caller is in a
-                    // register which the callee is free to clobber. Therefore, we purposely
-                    // spill it to stack immediately.
-                    const frame_index = try self.allocFrameIndex(.initSpill(.usize, zcu));
-                    try self.genSetMem(
-                        .{ .frame = frame_index },
-                        0,
-                        .usize,
-                        self.ret_mcv.long.address().offset(-self.ret_mcv.short.indirect.off),
-                        .{},
-                    );
-                    self.ret_mcv.long = .{ .load_frame = .{ .index = frame_index } };
-                    tracking_log.debug("spill {f} to {f}", .{ self.ret_mcv.long, frame_index });
-                }
+                // The address where to store the return value for the caller is in a
+                // register which the callee is free to clobber. Therefore, we purposely
+                // spill it to stack immediately.
+                const frame_index = try self.allocFrameIndex(.initSpill(.usize, zcu));
+                try self.genSetMem(
+                    .{ .frame = frame_index },
+                    0,
+                    .usize,
+                    self.ret_mcv.long.address().offset(-self.ret_mcv.short.indirect.off),
+                    .{},
+                );
+                self.ret_mcv.long = .{ .load_frame = .{ .index = frame_index } };
+                tracking_log.debug("spill {f} to {f}", .{ self.ret_mcv.long, frame_index });
             },
             else => unreachable,
         }
@@ -2403,7 +2331,7 @@ fn genMainBody(
     const air_args_body = main_body[0..air_arg_count];
     try cg.genBody(air_args_body);
 
-    if (!cg.mod.strip and cg.mod.optimize_mode != .fast and cg.mod.optimize_mode != .small) {
+    if (!cg.mod.strip) {
         var air_arg_index: usize = 0;
         const fn_info = zcu.typeToFunc(cg.fn_type).?;
         var fn_param_index: usize = 0;
@@ -2448,1344 +2376,6 @@ fn genMainBody(
     try cg.genBody(main_body[air_arg_count..]);
 }
 
-fn isEligibleScalarType(cg: *CodeGen, ty: Type) bool {
-    const zcu = cg.pt.zcu;
-    if (!ty.hasRuntimeBits(zcu)) return false;
-    const abi_size = ty.abiSize(zcu);
-    switch (abi_size) {
-        1, 2, 4, 8 => {},
-        else => return false,
-    }
-    if (cg.regClassForType(ty) != .general_purpose) return false;
-    return switch (ty.zigTypeTag(zcu)) {
-        .bool => true,
-        .int => switch (ty.intInfo(zcu).bits) {
-            8, 16, 32, 64 => true,
-            else => false,
-        },
-        .@"enum" => switch (ty.bitSize(zcu)) {
-            1...64 => true,
-            else => false,
-        },
-        .pointer => !ty.isSlice(zcu) and abi_size == 8 and
-            ty.ptrInfo(zcu).flags.vector_index == .none and
-            !ty.isVolatilePtr(zcu),
-        .optional => abi_size == 8 and ty.optionalReprIsPayload(zcu),
-        .@"struct" => ty.containerLayout(zcu) == .@"packed" and switch (ty.bitSize(zcu)) {
-            8, 16, 32, 64 => true,
-            else => false,
-        },
-        else => false,
-    };
-}
-
-fn isEligiblePairType(cg: *CodeGen, ty: Type) bool {
-    const zcu = cg.pt.zcu;
-    return ty.zigTypeTag(zcu) == .pointer and
-        ty.ptrSize(zcu) == .slice and
-        !ty.isVolatilePtr(zcu) and
-        ty.abiSize(zcu) == 16;
-}
-
-fn analyzePinnedRegs(cg: *CodeGen) InnerError!void {
-    if (cg.mod.optimize_mode == .debug or cg.max_pinned_regs == 0) return;
-    const zcu = cg.pt.zcu;
-    const ip = &zcu.intern_pool;
-    const fn_info = zcu.typeToFunc(cg.fn_type).?;
-    const cc = fn_info.cc;
-    switch (cc) {
-        .auto, .x86_64_sysv, .x86_64_win => {},
-        else => return,
-    }
-
-    const num_insts = cg.air.instructions.len;
-    if (num_insts == 0) return;
-
-    const gpa = cg.gpa;
-    const is_alloc_cand = try gpa.alloc(bool, num_insts);
-    defer gpa.free(is_alloc_cand);
-    @memset(is_alloc_cand, false);
-
-    const is_vec_alloc_cand = try gpa.alloc(bool, num_insts);
-    defer gpa.free(is_vec_alloc_cand);
-    @memset(is_vec_alloc_cand, false);
-
-    const alloc_escaped = try gpa.alloc(bool, num_insts);
-    defer gpa.free(alloc_escaped);
-    @memset(alloc_escaped, false);
-
-    const is_ssa_cand = try gpa.alloc(bool, num_insts);
-    defer gpa.free(is_ssa_cand);
-    @memset(is_ssa_cand, false);
-
-    const is_pair_cand = try gpa.alloc(bool, num_insts);
-    defer gpa.free(is_pair_cand);
-    @memset(is_pair_cand, false);
-
-    const def_depth = try gpa.alloc(u8, num_insts);
-    defer gpa.free(def_depth);
-    @memset(def_depth, 0);
-
-    const def_calls = try gpa.alloc(u32, num_insts);
-    defer gpa.free(def_calls);
-    @memset(def_calls, 0);
-
-    const def_pos = try gpa.alloc(u32, num_insts);
-    defer gpa.free(def_pos);
-    @memset(def_pos, std.math.maxInt(u32));
-
-    const live_start = try gpa.alloc(u32, num_insts);
-    defer gpa.free(live_start);
-    @memset(live_start, std.math.maxInt(u32));
-
-    const live_end = try gpa.alloc(u32, num_insts);
-    defer gpa.free(live_end);
-    @memset(live_end, 0);
-
-    const score = try gpa.alloc(u32, num_insts);
-    defer gpa.free(score);
-    @memset(score, 0);
-
-    const use_count = try gpa.alloc(u32, num_insts);
-    defer gpa.free(use_count);
-    @memset(use_count, 0);
-
-    const ssa_cross_loop = try gpa.alloc(bool, num_insts);
-    defer gpa.free(ssa_cross_loop);
-    @memset(ssa_cross_loop, false);
-
-    const ssa_cross_call = try gpa.alloc(u32, num_insts);
-    defer gpa.free(ssa_cross_call);
-    @memset(ssa_cross_call, 0);
-
-    const LoopRange = struct { start: u32, end: u32 };
-    var loop_ranges: std.ArrayList(LoopRange) = .empty;
-    defer loop_ranges.deinit(gpa);
-
-    const StoreEvent = struct { alloc_inst: Air.Inst.Index, pos: u32 };
-    var store_events: std.ArrayList(StoreEvent) = .empty;
-    defer store_events.deinit(gpa);
-
-    const LoadEvent = struct { load_inst: Air.Inst.Index, alloc_inst: Air.Inst.Index };
-    var load_events: std.ArrayList(LoadEvent) = .empty;
-    defer load_events.deinit(gpa);
-
-    const CastEvent = struct { inst: Air.Inst.Index, src_inst: Air.Inst.Index };
-    var cast_events: std.ArrayList(CastEvent) = .empty;
-    defer cast_events.deinit(gpa);
-
-    const BlockExitCalls = struct { has_br: bool, max_calls: u32 };
-    var block_exit_calls: std.AutoHashMapUnmanaged(Air.Inst.Index, BlockExitCalls) = .empty;
-    defer block_exit_calls.deinit(gpa);
-
-    var call_positions: std.ArrayList(u32) = .empty;
-    defer call_positions.deinit(gpa);
-
-    const typeNeedsHelperCall = struct {
-        fn check(ty: Type, z: *Zcu, target: *const std.Target) bool {
-            return switch (ty.zigTypeTag(z)) {
-                .int => ty.intInfo(z).bits > 64,
-                .float => blk: {
-                    const fbits = ty.floatBits(target);
-                    break :blk fbits != 32 and fbits != 64;
-                },
-                .vector => true,
-                else => false,
-            };
-        }
-    }.check;
-
-    const intervalHasCall = struct {
-        fn check(s: u32, e: u32, calls: []const u32) bool {
-            // `calls` is sorted strictly ascending by walk position.
-            var lo: usize = 0;
-            var hi: usize = calls.len;
-            while (lo < hi) {
-                const mid = lo + (hi - lo) / 2;
-                if (calls[mid] < s) {
-                    lo = mid + 1;
-                } else {
-                    hi = mid;
-                }
-            }
-            return lo < calls.len and calls[lo] <= e;
-        }
-    }.check;
-
-    const Ctx = struct {
-        cg: *CodeGen,
-        gpa: Allocator,
-        zcu: *Zcu,
-        ip: *const InternPool,
-        is_alloc_cand: []bool,
-        is_vec_alloc_cand: []bool,
-        alloc_escaped: []bool,
-        is_ssa_cand: []bool,
-        is_pair_cand: []bool,
-        def_depth: []u8,
-        def_calls: []u32,
-        def_pos: []u32,
-        live_start: []u32,
-        live_end: []u32,
-        score: []u32,
-        use_count: []u32,
-        ssa_cross_loop: []bool,
-        ssa_cross_call: []u32,
-        loop_ranges: *std.ArrayList(LoopRange),
-        store_events: *std.ArrayList(StoreEvent),
-        load_events: *std.ArrayList(LoadEvent),
-        cast_events: *std.ArrayList(CastEvent),
-        block_exit_calls: *std.AutoHashMapUnmanaged(Air.Inst.Index, BlockExitCalls),
-        call_positions: *std.ArrayList(u32),
-        pos: u32 = 0,
-        path_calls: u32 = 0,
-        has_any_call: bool = false,
-        has_assembly: bool = false,
-        has_non_auto_call: bool = false,
-        has_non_c_call_or_atomic: bool = false,
-        has_large_call_ret: bool = false,
-
-        fn recordCallPos(self: *@This(), cur_pos: u32) Allocator.Error!void {
-            if (self.call_positions.items.len == 0 or
-                self.call_positions.items[self.call_positions.items.len - 1] != cur_pos)
-            {
-                try self.call_positions.append(self.gpa, cur_pos);
-            }
-        }
-
-        fn touchLive(self: *@This(), idx: usize, cur_pos: u32) void {
-            if (cur_pos < self.live_start[idx]) self.live_start[idx] = cur_pos;
-            if (cur_pos > self.live_end[idx]) self.live_end[idx] = cur_pos;
-        }
-
-        fn recordUse(self: *@This(), ref: Air.Inst.Ref, loop_depth: u8, weight: u32, cur_pos: u32) void {
-            const idx = @backingInt(ref.toIndex() orelse return);
-            self.alloc_escaped[idx] = true;
-            self.score[idx] +|= weight;
-            self.use_count[idx] +|= 1;
-            self.touchLive(idx, cur_pos);
-            if (loop_depth > self.def_depth[idx]) self.ssa_cross_loop[idx] = true;
-            if (self.path_calls > self.def_calls[idx]) self.ssa_cross_call[idx] +|= weight;
-        }
-
-        fn walk(self: *@This(), body: []const Air.Inst.Index, loop_depth: u8) Allocator.Error!void {
-            const air_tags = self.cg.air.instructions.items(.tag);
-            const air_datas = self.cg.air.instructions.items(.data);
-            const weight: u32 = switch (loop_depth) {
-                0 => 1,
-                1 => 16,
-                2 => 256,
-                else => 4096,
-            };
-
-            for (body) |inst| {
-                self.pos += 1;
-                const cur_pos = self.pos;
-                const idx = @backingInt(inst);
-                const tag = air_tags[idx];
-                self.def_depth[idx] = loop_depth;
-                self.def_calls[idx] = self.path_calls;
-                self.def_pos[idx] = cur_pos;
-
-                if (tag == .assembly) {
-                    self.has_assembly = true;
-                    return;
-                }
-
-                switch (tag) {
-                    .call,
-                    .call_always_tail,
-                    .call_never_tail,
-                    .call_never_inline,
-                    => {
-                        const call = self.cg.air.unwrapCall(inst);
-                        const callee_ty = self.cg.typeOf(call.callee);
-                        const fn_ty = if (callee_ty.zigTypeTag(self.zcu) == .pointer)
-                            callee_ty.childType(self.zcu)
-                        else
-                            callee_ty;
-                        if (self.zcu.typeToFunc(fn_ty)) |callee_info| {
-                            if (callee_info.cc != .auto) self.has_non_auto_call = true;
-                            if (callee_info.cc == .auto) self.has_non_c_call_or_atomic = true;
-                            const callee_ret_ty = fn_ty.fnReturnType(self.zcu);
-                            if (callee_ret_ty.hasRuntimeBits(self.zcu) and
-                                (callee_ret_ty.abiSize(self.zcu) > 32 or
-                                    callee_ret_ty.zigTypeTag(self.zcu) == .vector))
-                            {
-                                self.has_large_call_ret = true;
-                            }
-                        } else {
-                            self.has_non_auto_call = true;
-                            self.has_non_c_call_or_atomic = true;
-                            self.has_large_call_ret = true;
-                        }
-                        try self.recordCallPos(cur_pos);
-                    },
-                    .memcpy,
-                    .memset,
-                    .memset_safe,
-                    .memmove,
-                    .legalize_compiler_rt_call,
-                    => {
-                        self.has_non_auto_call = true;
-                        self.has_non_c_call_or_atomic = true;
-                    },
-                    .cmpxchg_strong,
-                    .cmpxchg_weak,
-                    .atomic_rmw,
-                    => self.has_non_c_call_or_atomic = true,
-                    .div_trunc,
-                    .div_trunc_optimized,
-                    .div_floor,
-                    .div_floor_optimized,
-                    .div_exact,
-                    .div_exact_optimized,
-                    .div_ceil,
-                    .div_ceil_optimized,
-                    .rem,
-                    .rem_optimized,
-                    .mod,
-                    .mod_optimized,
-                    => {
-                        if (self.cg.typeOf(air_datas[idx].bin_op.lhs).abiSize(self.zcu) > 8) {
-                            self.has_non_auto_call = true;
-                            self.has_non_c_call_or_atomic = true;
-                        }
-                    },
-                    else => {},
-                }
-
-                // Classify candidate definitions
-                if (tag == .alloc) {
-                    const ptr_ty = air_datas[idx].ty;
-                    if (!ptr_ty.isVolatilePtr(self.zcu) and
-                        ptr_ty.ptrInfo(self.zcu).flags.vector_index == .none)
-                    {
-                        const child_ty = ptr_ty.childType(self.zcu);
-                        if (self.cg.isEligibleScalarType(child_ty)) {
-                            self.is_alloc_cand[idx] = true;
-                        } else if (child_ty.zigTypeTag(self.zcu) == .vector) {
-                            const vec_bits = child_ty.bitSize(self.zcu);
-                            if ((vec_bits == 128 and self.cg.target.cpu.has(.x86, .sse2)) or
-                                (vec_bits == 256 and self.cg.target.cpu.has(.x86, .avx2)))
-                            {
-                                self.is_vec_alloc_cand[idx] = true;
-                            }
-                        } else if (child_ty.isRuntimeFloat()) {
-                            const fp_bits = child_ty.bitSize(self.zcu);
-                            if ((fp_bits == 32 or fp_bits == 64) and self.cg.target.cpu.has(.x86, .sse2)) {
-                                self.is_vec_alloc_cand[idx] = true;
-                            }
-                        }
-                    }
-                } else switch (tag) {
-                    .ret_ptr,
-                    .inferred_alloc,
-                    .inferred_alloc_comptime,
-                    .block,
-                    .dbg_inline_block,
-                    .loop,
-                    .cond_br,
-                    .switch_br,
-                    .loop_switch_br,
-                    .@"try",
-                    .try_cold,
-                    .try_ptr,
-                    .try_ptr_cold,
-                    .br,
-                    .repeat,
-                    .switch_dispatch,
-                    .ret,
-                    .ret_safe,
-                    .ret_load,
-                    .store,
-                    .store_safe,
-                    .trap,
-                    .unreach,
-                    .breakpoint,
-                    .dbg_stmt,
-                    .dbg_empty_stmt,
-                    .dbg_var_ptr,
-                    .dbg_var_val,
-                    .dbg_arg_inline,
-                    .assembly,
-                    .prefetch,
-                    .memset,
-                    .memset_safe,
-                    .memcpy,
-                    .memmove,
-                    .set_union_tag,
-                    .set_err_return_trace,
-                    .c_va_end,
-                    .atomic_store_unordered,
-                    .atomic_store_monotonic,
-                    .atomic_store_release,
-                    .atomic_store_seq_cst,
-                    .legalize_vec_store_elem,
-                    .save_err_return_trace_index,
-                    .err_return_trace,
-                    => {},
-                    else => {
-                        if (!self.cg.liveness.isUnused(inst)) {
-                            const inst_ty = self.cg.typeOfIndex(inst);
-                            if (self.cg.isEligibleScalarType(inst_ty)) {
-                                self.is_ssa_cand[idx] = true;
-                                self.touchLive(idx, cur_pos);
-                            } else if (self.cg.isEligiblePairType(inst_ty)) {
-                                self.is_pair_cand[idx] = true;
-                                self.touchLive(idx, cur_pos);
-                            }
-                        }
-                    },
-                }
-
-                // Exhaustively visit all operand references and nested bodies
-                switch (tag) {
-                    .add,
-                    .add_safe,
-                    .add_optimized,
-                    .add_wrap,
-                    .add_sat,
-                    .sub,
-                    .sub_safe,
-                    .sub_optimized,
-                    .sub_wrap,
-                    .sub_sat,
-                    .mul,
-                    .mul_safe,
-                    .mul_optimized,
-                    .mul_wrap,
-                    .mul_sat,
-                    .div_float,
-                    .div_float_optimized,
-                    .div_trunc,
-                    .div_trunc_optimized,
-                    .div_floor,
-                    .div_floor_optimized,
-                    .div_exact,
-                    .div_exact_optimized,
-                    .div_ceil,
-                    .div_ceil_optimized,
-                    .rem,
-                    .rem_optimized,
-                    .mod,
-                    .mod_optimized,
-                    .bit_and,
-                    .bit_or,
-                    .xor,
-                    .cmp_lt,
-                    .cmp_lt_optimized,
-                    .cmp_lte,
-                    .cmp_lte_optimized,
-                    .cmp_eq,
-                    .cmp_eq_optimized,
-                    .cmp_gte,
-                    .cmp_gte_optimized,
-                    .cmp_gt,
-                    .cmp_gt_optimized,
-                    .cmp_neq,
-                    .cmp_neq_optimized,
-                    .array_elem_val,
-                    .slice_elem_val,
-                    .ptr_elem_val,
-                    .shl,
-                    .shl_exact,
-                    .shl_sat,
-                    .shr,
-                    .shr_exact,
-                    .atomic_store_unordered,
-                    .atomic_store_monotonic,
-                    .atomic_store_release,
-                    .atomic_store_seq_cst,
-                    .set_union_tag,
-                    .min,
-                    .max,
-                    .memset,
-                    .memset_safe,
-                    .memcpy,
-                    .memmove,
-                    .legalize_vec_elem_val,
-                    => {
-                        const o = air_datas[idx].bin_op;
-                        self.recordUse(o.lhs, loop_depth, weight, cur_pos);
-                        self.recordUse(o.rhs, loop_depth, weight, cur_pos);
-                        switch (tag) {
-                            .memcpy, .memset, .memset_safe, .memmove => {
-                                self.path_calls +|= 1;
-                                self.has_any_call = true;
-                                try self.recordCallPos(cur_pos);
-                            },
-                            .div_float,
-                            .div_float_optimized,
-                            .div_trunc,
-                            .div_trunc_optimized,
-                            .div_floor,
-                            .div_floor_optimized,
-                            .div_exact,
-                            .div_exact_optimized,
-                            .div_ceil,
-                            .div_ceil_optimized,
-                            .rem,
-                            .rem_optimized,
-                            .mod,
-                            .mod_optimized,
-                            => {
-                                const op_ty = self.cg.typeOf(o.lhs);
-                                if (typeNeedsHelperCall(op_ty, self.zcu, self.cg.target)) {
-                                    self.path_calls +|= 1;
-                                    self.has_any_call = true;
-                                    self.has_non_auto_call = true;
-                                    try self.recordCallPos(cur_pos);
-                                }
-                            },
-                            .add,
-                            .add_optimized,
-                            .add_wrap,
-                            .sub,
-                            .sub_optimized,
-                            .sub_wrap,
-                            .mul,
-                            .mul_optimized,
-                            .min,
-                            .max,
-                            .cmp_lt,
-                            .cmp_lt_optimized,
-                            .cmp_lte,
-                            .cmp_lte_optimized,
-                            .cmp_eq,
-                            .cmp_eq_optimized,
-                            .cmp_gte,
-                            .cmp_gte_optimized,
-                            .cmp_gt,
-                            .cmp_gt_optimized,
-                            .cmp_neq,
-                            .cmp_neq_optimized,
-                            => {
-                                const op_ty = self.cg.typeOf(o.lhs);
-                                if (typeNeedsHelperCall(op_ty, self.zcu, self.cg.target)) {
-                                    try self.recordCallPos(cur_pos);
-                                }
-                            },
-                            else => {},
-                        }
-                    },
-                    .store, .store_safe => {
-                        const o = air_datas[idx].bin_op;
-                        if (o.lhs.toIndex()) |lhs_inst| {
-                            const lhs_idx = @backingInt(lhs_inst);
-                            if ((self.is_alloc_cand[lhs_idx] or self.is_vec_alloc_cand[lhs_idx]) and o.rhs != o.lhs) {
-                                self.score[lhs_idx] +|= weight;
-                                self.use_count[lhs_idx] +|= 1;
-                                self.touchLive(lhs_idx, cur_pos);
-                                try self.store_events.append(self.gpa, .{ .alloc_inst = lhs_inst, .pos = cur_pos });
-                            } else {
-                                self.recordUse(o.lhs, loop_depth, weight, cur_pos);
-                            }
-                        }
-                        self.recordUse(o.rhs, loop_depth, weight, cur_pos);
-                    },
-                    .load => {
-                        const o = air_datas[idx].ty_op;
-                        if (o.operand.toIndex()) |op_inst| {
-                            const op_idx = @backingInt(op_inst);
-                            if ((self.is_alloc_cand[op_idx] or self.is_vec_alloc_cand[op_idx]) and
-                                o.ty.toIntern() == air_datas[op_idx].ty.childType(self.zcu).toIntern())
-                            {
-                                self.score[op_idx] +|= weight;
-                                self.use_count[op_idx] +|= 1;
-                                self.touchLive(op_idx, cur_pos);
-                                try self.load_events.append(self.gpa, .{ .load_inst = inst, .alloc_inst = op_inst });
-                            } else {
-                                self.recordUse(o.operand, loop_depth, weight, cur_pos);
-                            }
-                        }
-                    },
-                    .arg, .alloc, .ret_ptr, .breakpoint, .dbg_stmt, .dbg_empty_stmt, .ret_addr, .frame_addr, .wasm_memory_size, .err_return_trace, .save_err_return_trace_index, .runtime_nav_ptr => {
-                        // TLS `__tls_get_addr` clobbers SysV caller-saved registers.
-                        try self.recordCallPos(cur_pos);
-                    },
-                    .c_va_start,
-                    .work_item_id,
-                    .work_group_size,
-                    .work_group_id,
-                    .trap,
-                    .unreach,
-                    .repeat,
-                    => {},
-                    .inferred_alloc, .inferred_alloc_comptime => unreachable,
-                    .not,
-                    .bit_cast,
-                    .bit_cast_safe,
-                    .ptr_cast,
-                    .ptr_from_int,
-                    .int_from_ptr,
-                    .error_cast,
-                    .error_from_int,
-                    .int_from_error,
-                    .union_from_enum,
-                    .fpext,
-                    .fptrunc,
-                    .int_cast,
-                    .int_cast_safe,
-                    .trunc,
-                    .optional_payload,
-                    .optional_payload_ptr,
-                    .optional_payload_ptr_set,
-                    .errunion_payload_ptr_set,
-                    .wrap_optional,
-                    .unwrap_errunion_payload,
-                    .unwrap_errunion_err,
-                    .unwrap_errunion_payload_ptr,
-                    .unwrap_errunion_err_ptr,
-                    .wrap_errunion_payload,
-                    .wrap_errunion_err,
-                    .slice_ptr,
-                    .slice_len,
-                    .ptr_slice_len_ptr,
-                    .ptr_slice_ptr_ptr,
-                    .struct_field_ptr_index_0,
-                    .struct_field_ptr_index_1,
-                    .struct_field_ptr_index_2,
-                    .struct_field_ptr_index_3,
-                    .array_to_slice,
-                    .array_to_vector,
-                    .int_from_float,
-                    .int_from_float_optimized,
-                    .int_from_float_safe,
-                    .int_from_float_optimized_safe,
-                    .float_from_int,
-                    .get_union_tag,
-                    .clz,
-                    .ctz,
-                    .popcount,
-                    .byte_swap,
-                    .bit_reverse,
-                    .splat,
-                    .error_set_has_value,
-                    .addrspace_cast,
-                    .c_va_arg,
-                    .c_va_copy,
-                    .abs,
-                    => {
-                        const o = air_datas[idx].ty_op;
-                        self.recordUse(o.operand, loop_depth, weight, cur_pos);
-                        switch (tag) {
-                            .ptr_cast, .bit_cast, .int_from_ptr, .ptr_from_int, .ptr_slice_ptr_ptr => {
-                                if (o.operand.toIndex()) |src_inst| {
-                                    try self.cast_events.append(self.gpa, .{ .inst = inst, .src_inst = src_inst });
-                                }
-                            },
-                            .struct_field_ptr_index_0 => {
-                                if (codegen.fieldOffset(self.cg.typeOf(o.operand), o.ty, 0, self.zcu) == 0) {
-                                    if (o.operand.toIndex()) |src_inst| {
-                                        try self.cast_events.append(self.gpa, .{ .inst = inst, .src_inst = src_inst });
-                                    }
-                                }
-                            },
-                            .optional_payload => {
-                                if (self.cg.typeOf(o.operand).optionalReprIsPayload(self.zcu)) {
-                                    if (o.operand.toIndex()) |src_inst| {
-                                        try self.cast_events.append(self.gpa, .{ .inst = inst, .src_inst = src_inst });
-                                    }
-                                }
-                            },
-                            .error_set_has_value => try self.recordCallPos(cur_pos),
-                            .fpext,
-                            .fptrunc,
-                            .int_from_float,
-                            .int_from_float_optimized,
-                            .int_from_float_safe,
-                            .int_from_float_optimized_safe,
-                            .float_from_int,
-                            => {
-                                if (typeNeedsHelperCall(self.cg.typeOf(o.operand), self.zcu, self.cg.target) or
-                                    typeNeedsHelperCall(o.ty, self.zcu, self.cg.target))
-                                {
-                                    try self.recordCallPos(cur_pos);
-                                }
-                            },
-                            else => {},
-                        }
-                    },
-                    .is_null,
-                    .is_non_null,
-                    .is_null_ptr,
-                    .is_non_null_ptr,
-                    .is_err,
-                    .is_non_err,
-                    .is_err_ptr,
-                    .is_non_err_ptr,
-                    => self.recordUse(air_datas[idx].un_op, loop_depth, weight, cur_pos),
-                    .is_named_enum_value,
-                    .tag_name,
-                    .error_name,
-                    .sqrt,
-                    .sin,
-                    .cos,
-                    .tan,
-                    .exp,
-                    .exp2,
-                    .log,
-                    .log2,
-                    .log10,
-                    .floor,
-                    .ceil,
-                    .round,
-                    .trunc_float,
-                    => {
-                        self.recordUse(air_datas[idx].un_op, loop_depth, weight, cur_pos);
-                        try self.recordCallPos(cur_pos);
-                        if (tag != .sqrt) {
-                            self.path_calls +|= 1;
-                            self.has_any_call = true;
-                            self.has_non_auto_call = true;
-                        }
-                    },
-                    .neg,
-                    .neg_optimized,
-                    .cmp_lte_errors_len,
-                    .set_err_return_trace,
-                    .c_va_end,
-                    .ret,
-                    .ret_safe,
-                    .ret_load,
-                    => self.recordUse(air_datas[idx].un_op, loop_depth, weight, cur_pos),
-                    .add_with_overflow,
-                    .sub_with_overflow,
-                    .mul_with_overflow,
-                    .shl_with_overflow,
-                    .ptr_add,
-                    .ptr_sub,
-                    .ptr_elem_ptr,
-                    .slice_elem_ptr,
-                    .slice,
-                    => {
-                        const extra = self.cg.air.extraData(Air.Bin, air_datas[idx].ty_pl.payload).data;
-                        self.recordUse(extra.lhs, loop_depth, weight, cur_pos);
-                        self.recordUse(extra.rhs, loop_depth, weight, cur_pos);
-                        if (tag == .ptr_elem_ptr) {
-                            if (extra.rhs.toInterned()) |rhs_ip| {
-                                const rhs_val = Value.fromInterned(rhs_ip);
-                                if (!rhs_val.isUndef(self.zcu) and rhs_val.toUnsignedInt(self.zcu) == 0) {
-                                    if (extra.lhs.toIndex()) |src_inst| {
-                                        try self.cast_events.append(self.gpa, .{ .inst = inst, .src_inst = src_inst });
-                                    }
-                                }
-                            }
-                        }
-                    },
-                    .dbg_var_ptr => {},
-                    .dbg_var_val, .dbg_arg_inline => {
-                        if (air_datas[idx].pl_op.operand.toIndex()) |op_inst| {
-                            self.alloc_escaped[@backingInt(op_inst)] = true;
-                        }
-                    },
-                    .prefetch => self.recordUse(air_datas[idx].prefetch.ptr, loop_depth, weight, cur_pos),
-                    .call, .call_always_tail, .call_never_tail, .call_never_inline => {
-                        const call = self.cg.air.unwrapCall(inst);
-                        self.recordUse(call.callee, loop_depth, weight, cur_pos);
-                        for (call.args) |arg| self.recordUse(arg, loop_depth, weight, cur_pos);
-                        self.path_calls +|= 1;
-                        self.has_any_call = true;
-                    },
-                    .select => {
-                        const pl_op = air_datas[idx].pl_op;
-                        const extra = self.cg.air.extraData(Air.Bin, pl_op.payload).data;
-                        self.recordUse(pl_op.operand, loop_depth, weight, cur_pos);
-                        self.recordUse(extra.lhs, loop_depth, weight, cur_pos);
-                        self.recordUse(extra.rhs, loop_depth, weight, cur_pos);
-                    },
-                    .shuffle_one => {
-                        const unwrapped = self.cg.air.unwrapShuffleOne(self.zcu, inst);
-                        self.recordUse(unwrapped.operand, loop_depth, weight, cur_pos);
-                    },
-                    .shuffle_two => {
-                        const unwrapped = self.cg.air.unwrapShuffleTwo(self.zcu, inst);
-                        self.recordUse(unwrapped.operand_a, loop_depth, weight, cur_pos);
-                        self.recordUse(unwrapped.operand_b, loop_depth, weight, cur_pos);
-                    },
-                    .reduce, .reduce_optimized => {
-                        self.recordUse(air_datas[idx].reduce.operand, loop_depth, weight, cur_pos);
-                        try self.recordCallPos(cur_pos);
-                    },
-                    .cmp_vector, .cmp_vector_optimized => {
-                        const extra = self.cg.air.extraData(Air.VectorCmp, air_datas[idx].ty_pl.payload).data;
-                        self.recordUse(extra.lhs, loop_depth, weight, cur_pos);
-                        self.recordUse(extra.rhs, loop_depth, weight, cur_pos);
-                        try self.recordCallPos(cur_pos);
-                    },
-                    .aggregate_init => {
-                        const ty_pl = air_datas[idx].ty_pl;
-                        const len: usize = @intCast(ty_pl.ty.arrayLenIp(self.ip));
-                        const elements: []const Air.Inst.Ref = @ptrCast(self.cg.air.extra.items[ty_pl.payload..][0..len]);
-                        for (elements) |elem| self.recordUse(elem, loop_depth, weight, cur_pos);
-                    },
-                    .union_init => {
-                        const extra = self.cg.air.extraData(Air.UnionInit, air_datas[idx].ty_pl.payload).data;
-                        self.recordUse(extra.init, loop_depth, weight, cur_pos);
-                    },
-                    .struct_field_ptr, .agg_field_val, .spirv_runtime_array_len => {
-                        const extra = self.cg.air.extraData(Air.StructField, air_datas[idx].ty_pl.payload).data;
-                        self.recordUse(extra.struct_operand, loop_depth, weight, cur_pos);
-                    },
-                    .field_parent_ptr => {
-                        const extra = self.cg.air.extraData(Air.FieldParentPtr, air_datas[idx].ty_pl.payload).data;
-                        self.recordUse(extra.field_ptr, loop_depth, weight, cur_pos);
-                    },
-                    .cmpxchg_strong, .cmpxchg_weak => {
-                        const extra = self.cg.air.extraData(Air.Cmpxchg, air_datas[idx].ty_pl.payload).data;
-                        self.recordUse(extra.ptr, loop_depth, weight, cur_pos);
-                        self.recordUse(extra.expected_value, loop_depth, weight, cur_pos);
-                        self.recordUse(extra.new_value, loop_depth, weight, cur_pos);
-                    },
-                    .mul_add => {
-                        const pl_op = air_datas[idx].pl_op;
-                        const extra = self.cg.air.extraData(Air.Bin, pl_op.payload).data;
-                        self.recordUse(pl_op.operand, loop_depth, weight, cur_pos);
-                        self.recordUse(extra.lhs, loop_depth, weight, cur_pos);
-                        self.recordUse(extra.rhs, loop_depth, weight, cur_pos);
-                        try self.recordCallPos(cur_pos);
-                    },
-                    .atomic_load => self.recordUse(air_datas[idx].atomic_load.ptr, loop_depth, weight, cur_pos),
-                    .atomic_rmw => {
-                        const pl_op = air_datas[idx].pl_op;
-                        const extra = self.cg.air.extraData(Air.AtomicRmw, pl_op.payload).data;
-                        self.recordUse(pl_op.operand, loop_depth, weight, cur_pos);
-                        self.recordUse(extra.operand, loop_depth, weight, cur_pos);
-                    },
-                    .br => {
-                        const br = air_datas[idx].br;
-                        self.recordUse(br.operand, loop_depth, weight, cur_pos);
-                        if (self.block_exit_calls.getPtr(br.block_inst)) |entry| {
-                            if (!entry.has_br or self.path_calls > entry.max_calls) {
-                                entry.max_calls = self.path_calls;
-                                entry.has_br = true;
-                            }
-                        }
-                    },
-                    .switch_dispatch => self.recordUse(air_datas[idx].br.operand, loop_depth, weight, cur_pos),
-                    .assembly => unreachable,
-                    .block, .dbg_inline_block => {
-                        const saved_calls = self.path_calls;
-                        try self.block_exit_calls.put(self.gpa, inst, .{ .has_br = false, .max_calls = 0 });
-                        const blk_body = if (tag == .block)
-                            self.cg.air.unwrapBlock(inst).body
-                        else
-                            self.cg.air.unwrapDbgBlock(inst).body;
-                        try self.walk(blk_body, loop_depth);
-                        if (self.block_exit_calls.fetchRemove(inst)) |kv| {
-                            self.path_calls = if (kv.value.has_br) kv.value.max_calls else saved_calls;
-                        }
-                    },
-                    .loop => {
-                        const loop_start = cur_pos;
-                        try self.walk(self.cg.air.unwrapBlock(inst).body, loop_depth +| 1);
-                        try self.loop_ranges.append(self.gpa, .{ .start = loop_start, .end = self.pos });
-                    },
-                    .cond_br => {
-                        const cb = self.cg.air.unwrapCondBr(inst);
-                        self.recordUse(cb.condition, loop_depth, weight, cur_pos);
-                        const saved_calls = self.path_calls;
-                        try self.walk(cb.then_body, loop_depth);
-                        const then_calls = self.path_calls;
-                        self.path_calls = saved_calls;
-                        try self.walk(cb.else_body, loop_depth);
-                        self.path_calls = @max(then_calls, self.path_calls);
-                    },
-                    .@"try", .try_cold => {
-                        const t = self.cg.air.unwrapTry(inst);
-                        self.recordUse(t.error_union, loop_depth, weight, cur_pos);
-                        const saved_calls = self.path_calls;
-                        try self.walk(t.else_body, loop_depth);
-                        self.path_calls = @max(saved_calls, self.path_calls);
-                    },
-                    .try_ptr, .try_ptr_cold => {
-                        const t = self.cg.air.unwrapTryPtr(inst);
-                        self.recordUse(t.error_union_ptr, loop_depth, weight, cur_pos);
-                        const saved_calls = self.path_calls;
-                        try self.walk(t.else_body, loop_depth);
-                        self.path_calls = @max(saved_calls, self.path_calls);
-                    },
-                    .switch_br, .loop_switch_br => {
-                        const sw = self.cg.air.unwrapSwitch(inst);
-                        self.recordUse(sw.operand, loop_depth, weight, cur_pos);
-                        const body_depth = if (tag == .loop_switch_br) loop_depth +| 1 else loop_depth;
-                        const loop_start = cur_pos;
-                        const saved_calls = self.path_calls;
-                        var max_calls = saved_calls;
-                        var it = sw.iterateCases();
-                        while (it.next()) |case| {
-                            self.path_calls = saved_calls;
-                            try self.walk(case.body, body_depth);
-                            max_calls = @max(max_calls, self.path_calls);
-                        }
-                        self.path_calls = saved_calls;
-                        try self.walk(it.elseBody(), body_depth);
-                        self.path_calls = @max(max_calls, self.path_calls);
-                        if (tag == .loop_switch_br) {
-                            try self.loop_ranges.append(self.gpa, .{ .start = loop_start, .end = self.pos });
-                        }
-                    },
-                    .wasm_memory_grow => self.recordUse(air_datas[idx].pl_op.operand, loop_depth, weight, cur_pos),
-                    .legalize_vec_store_elem => {
-                        const pl_op = air_datas[idx].pl_op;
-                        const bin = self.cg.air.extraData(Air.Bin, pl_op.payload).data;
-                        self.recordUse(pl_op.operand, loop_depth, weight, cur_pos);
-                        self.recordUse(bin.lhs, loop_depth, weight, cur_pos);
-                        self.recordUse(bin.rhs, loop_depth, weight, cur_pos);
-                    },
-                    .legalize_compiler_rt_call => {
-                        const rt_call = self.cg.air.unwrapCompilerRtCall(inst);
-                        for (rt_call.args) |arg| self.recordUse(arg, loop_depth, weight, cur_pos);
-                        self.path_calls +|= 1;
-                        self.has_any_call = true;
-                        try self.recordCallPos(cur_pos);
-                    },
-                }
-                if (self.has_assembly) return;
-            }
-        }
-    };
-
-    var ctx: Ctx = .{
-        .cg = cg,
-        .gpa = gpa,
-        .zcu = zcu,
-        .ip = ip,
-        .is_alloc_cand = is_alloc_cand,
-        .is_vec_alloc_cand = is_vec_alloc_cand,
-        .alloc_escaped = alloc_escaped,
-        .is_ssa_cand = is_ssa_cand,
-        .is_pair_cand = is_pair_cand,
-        .def_depth = def_depth,
-        .def_calls = def_calls,
-        .def_pos = def_pos,
-        .live_start = live_start,
-        .live_end = live_end,
-        .score = score,
-        .use_count = use_count,
-        .ssa_cross_loop = ssa_cross_loop,
-        .ssa_cross_call = ssa_cross_call,
-        .loop_ranges = &loop_ranges,
-        .store_events = &store_events,
-        .load_events = &load_events,
-        .cast_events = &cast_events,
-        .block_exit_calls = &block_exit_calls,
-        .call_positions = &call_positions,
-    };
-    try ctx.walk(cg.air.getMainBody(), 0);
-    if (ctx.has_assembly) return;
-
-    // Build available GPR pool:
-    // - Callee-saved GPRs (`r12..r15`, and `r11` in `.auto` or `rbx` in C ABI) — can hold
-    //   values live across calls.
-    // - Up to 3 caller-saved GPRs (`r10`, `r9`, `r8`) not used by incoming args or return regs
-    //   — zero prologue push/pop overhead! Can hold any candidate whose live interval `[start, end]`
-    //   contains ZERO calls/helper-clobbers, even inside non-leaf functions!
-    var avail_regs: [8]Register = undefined;
-    var avail_is_caller_saved: [8]bool = @splat(false);
-    var avail_len: usize = 0;
-    const base_regs = [_]Register{ .r12, .r13, .r14, .r15 };
-    for (base_regs) |reg| {
-        if (reg != cg.err_ret_trace_reg) {
-            avail_regs[avail_len] = reg;
-            avail_is_caller_saved[avail_len] = false;
-            avail_len += 1;
-        }
-    }
-    const extra_reg: ?Register = switch (cc) {
-        .auto => if (!ctx.has_non_auto_call) .r11 else null,
-        .x86_64_sysv, .x86_64_win => if (!ctx.has_non_c_call_or_atomic) .rbx else null,
-        else => unreachable,
-    };
-    if (extra_reg) |reg| {
-        if (reg != cg.err_ret_trace_reg) {
-            avail_regs[avail_len] = reg;
-            avail_is_caller_saved[avail_len] = false;
-            avail_len += 1;
-        }
-    }
-    if (!ctx.has_assembly and !fn_info.is_var_args and !ctx.has_large_call_ret and
-        (cc == .auto or cc == .x86_64_sysv or cc == .x86_64_win))
-    {
-        const ret_ty = cg.fn_type.fnReturnType(zcu);
-        const ret_avoids_r8_r10 = cc != .auto or !ret_ty.hasRuntimeBits(zcu) or
-            (ret_ty.abiSize(zcu) <= 32 and ret_ty.zigTypeTag(zcu) != .vector);
-        if (ret_avoids_r8_r10) {
-            const caller_regs = [_]Register{ .r10, .r9, .r8 };
-            for (caller_regs) |reg| {
-                if (reg == cg.err_ret_trace_reg) continue;
-                var in_use = mcvUsesReg(cg.ret_mcv.long, reg) or mcvUsesReg(cg.ret_mcv.short, reg);
-                if (!in_use) {
-                    for (cg.args) |arg_mcv| {
-                        if (mcvUsesReg(arg_mcv, reg)) {
-                            in_use = true;
-                            break;
-                        }
-                    }
-                }
-                if (!in_use) {
-                    avail_regs[avail_len] = reg;
-                    avail_is_caller_saved[avail_len] = true;
-                    avail_len += 1;
-                }
-            }
-        }
-    }
-    if (avail_len > cg.max_pinned_regs) avail_len = cg.max_pinned_regs;
-    if (avail_len == 0) return;
-
-    const Candidate = struct {
-        inst: Air.Inst.Index,
-        is_alloc: bool,
-        is_pair: bool,
-        crosses_call: bool,
-        score: u32,
-        start: u32,
-        end: u32,
-    };
-    var cands: std.ArrayList(Candidate) = .empty;
-    defer cands.deinit(gpa);
-
-    for (0..num_insts) |i| {
-        if (live_start[i] > live_end[i]) continue;
-        const inst: Air.Inst.Index = @fromBackingInt(@intCast(i));
-        const is_alloc = is_alloc_cand[i] and !alloc_escaped[i] and score[i] >= 16;
-        const is_ssa = !is_alloc and is_ssa_cand[i] and
-            ((ssa_cross_loop[i] and score[i] >= 16) or ssa_cross_call[i] > 0);
-        const is_pair = !is_alloc and !is_ssa and is_pair_cand[i] and
-            ((ssa_cross_loop[i] and score[i] >= 16) or (ssa_cross_call[i] > 0 and use_count[i] >= 2));
-        if (!is_alloc and !is_ssa and !is_pair) continue;
-
-        // Extend live range across any loop that this value enters from outside.
-        var s = live_start[i];
-        var e = live_end[i];
-        for (loop_ranges.items) |lr| {
-            if (def_pos[i] < lr.start and e >= lr.start and s <= lr.end) {
-                if (lr.start < s) s = lr.start;
-                if (lr.end > e) e = lr.end;
-            }
-        }
-        const crosses_call = ssa_cross_call[i] > 0 or intervalHasCall(s, e, call_positions.items);
-        try cands.append(gpa, .{
-            .inst = inst,
-            .is_alloc = is_alloc,
-            .is_pair = is_pair,
-            .crosses_call = crosses_call,
-            .score = score[i] +| (ssa_cross_call[i] *| 4),
-            .start = s,
-            .end = e,
-        });
-    }
-    if (cands.items.len == 0 and cg.ret_mcv.long != .indirect) return;
-
-    // Sort candidates descending by weighted score.
-    std.mem.sort(Candidate, cands.items, {}, struct {
-        fn gt(_: void, a: Candidate, b: Candidate) bool {
-            if (a.score != b.score) return a.score > b.score;
-            if (a.is_alloc != b.is_alloc) return a.is_alloc;
-            return @backingInt(a.inst) < @backingInt(b.inst);
-        }
-    }.gt);
-
-    // Greedy interval coloring across avail_regs so disjoint sequential loops/branches share pinned regs!
-    // Call-free candidates prefer caller-saved `r10/r9/r8` first (zero prologue push/pop and preserves
-    // callee-saved `r12..r15` for call-crossing variables!). Call-crossing candidates ONLY use callee-saved.
-    const Interval = struct { start: u32, end: u32 };
-    var reg_intervals: [8]std.ArrayList(Interval) = @splat(.empty);
-    defer for (&reg_intervals) |*list| list.deinit(gpa);
-    var reg_used: [8]bool = @splat(false);
-    var pinned_ssa_interval: std.AutoHashMapUnmanaged(Air.Inst.Index, Interval) = .empty;
-    defer pinned_ssa_interval.deinit(gpa);
-
-    for (cands.items) |cand| {
-        const pref_passes: [2]bool = if (cand.crosses_call) .{ false, false } else .{ true, false };
-        const pass_count: usize = if (cand.crosses_call) 1 else 2;
-        if (cand.is_pair) {
-            var first_k: ?usize = null;
-            var second_k: ?usize = null;
-            pair_search: for (pref_passes[0..pass_count]) |want_caller_saved| {
-                for (0..avail_len) |k| {
-                    if (avail_is_caller_saved[k] != want_caller_saved) continue;
-                    if (first_k != null and first_k.? == k) continue;
-                    var overlaps = false;
-                    for (reg_intervals[k].items) |iv| {
-                        if (cand.start <= iv.end and iv.start <= cand.end) {
-                            overlaps = true;
-                            break;
-                        }
-                    }
-                    if (!overlaps) {
-                        if (first_k == null) {
-                            first_k = k;
-                        } else {
-                            second_k = k;
-                            break :pair_search;
-                        }
-                    }
-                }
-            }
-            if (first_k != null and second_k != null) {
-                const k1 = first_k.?;
-                const k2 = second_k.?;
-                try reg_intervals[k1].append(gpa, .{ .start = cand.start, .end = cand.end });
-                try reg_intervals[k2].append(gpa, .{ .start = cand.start, .end = cand.end });
-                const r1 = avail_regs[k1];
-                const r2 = avail_regs[k2];
-                if (!reg_used[k1]) {
-                    reg_used[k1] = true;
-                    cg.register_manager.pinReg(r1);
-                }
-                if (!reg_used[k2]) {
-                    reg_used[k2] = true;
-                    cg.register_manager.pinReg(r2);
-                }
-                try cg.pinned_ssa_pair.putNoClobber(gpa, cand.inst, .{ r1, r2 });
-            }
-            continue;
-        }
-        single_search: for (pref_passes[0..pass_count]) |want_caller_saved| {
-            for (0..avail_len) |k| {
-                if (avail_is_caller_saved[k] != want_caller_saved) continue;
-                var overlaps = false;
-                for (reg_intervals[k].items) |iv| {
-                    if (cand.start <= iv.end and iv.start <= cand.end) {
-                        overlaps = true;
-                        break;
-                    }
-                }
-                if (!overlaps) {
-                    try reg_intervals[k].append(gpa, .{ .start = cand.start, .end = cand.end });
-                    const reg = avail_regs[k];
-                    if (!reg_used[k]) {
-                        reg_used[k] = true;
-                        cg.register_manager.pinReg(reg);
-                    }
-                    if (cand.is_alloc) {
-                        try cg.reg_allocs.putNoClobber(gpa, cand.inst, reg);
-                    } else {
-                        try cg.pinned_ssa.putNoClobber(gpa, cand.inst, reg);
-                        try pinned_ssa_interval.putNoClobber(gpa, cand.inst, .{ .start = cand.start, .end = cand.end });
-                    }
-                    break :single_search;
-                }
-            }
-        }
-    }
-
-    // In pure leaf SysV/auto functions, also pin up to 6 hot non-escaped scalar `f32`/`f64`
-    // and 128/256-bit vector `.alloc`s in caller-saved `xmm15..xmm10` / `ymm15..ymm10`
-    // (zero spill, zero save/restore!).
-    if (!ctx.has_any_call and !ctx.has_non_auto_call and !ctx.has_non_c_call_or_atomic and
-        !ctx.has_assembly and (cc == .auto or cc == .x86_64_sysv))
-    {
-        const vec_pool = [_]Register{ .xmm15, .xmm14, .xmm13, .xmm12, .xmm11, .xmm10 };
-        var fp_cands: std.ArrayList(struct { idx: usize, score: u64 }) = .empty;
-        defer fp_cands.deinit(gpa);
-        for (0..num_insts) |i| {
-            if (!is_vec_alloc_cand[i] or alloc_escaped[i] or score[i] < 16) continue;
-            if (live_start[i] > live_end[i]) continue;
-            try fp_cands.append(gpa, .{ .idx = i, .score = score[i] });
-        }
-        std.mem.sort(@TypeOf(fp_cands.items[0]), fp_cands.items, {}, struct {
-            fn gt(_: void, a: @TypeOf(fp_cands.items[0]), b: @TypeOf(fp_cands.items[0])) bool {
-                return a.score > b.score;
-            }
-        }.gt);
-        const pin_count = @min(fp_cands.items.len, vec_pool.len);
-        for (0..pin_count) |k| {
-            const i = fp_cands.items[k].idx;
-            const inst: Air.Inst.Index = @fromBackingInt(@intCast(i));
-            const child_ty = cg.air.instructions.items(.data)[i].ty.childType(zcu);
-            const base_reg = vec_pool[k];
-            const pinned_reg = if (child_ty.zigTypeTag(zcu) == .vector and child_ty.bitSize(zcu) == 256)
-                base_reg.to256()
-            else
-                base_reg;
-            cg.register_manager.pinReg(base_reg);
-            try cg.reg_allocs.putNoClobber(gpa, inst, pinned_reg);
-        }
-    }
-
-    // Alias `.load`s from pinned `reg_allocs` directly to the pinned register whenever
-    // no `.store` to that alloc occurs during the loaded value's live range AND the
-    // loaded value dies within the alloc's own colored interval (so no other variable
-    // sharing the same callee-saved register can clobber it).
-    var alias_root_alloc: std.AutoHashMapUnmanaged(Air.Inst.Index, Air.Inst.Index) = .empty;
-    defer alias_root_alloc.deinit(gpa);
-    var alias_interval: std.AutoHashMapUnmanaged(Air.Inst.Index, Interval) = .empty;
-    defer alias_interval.deinit(gpa);
-
-    for (load_events.items) |le| {
-        const pinned_reg = cg.reg_allocs.get(le.alloc_inst) orelse continue;
-        const ai = @backingInt(le.alloc_inst);
-        const li = @backingInt(le.load_inst);
-        if (live_start[li] > live_end[li]) continue;
-        if (cg.pinned_ssa.contains(le.load_inst)) continue;
-        var s = live_start[li];
-        var e = live_end[li];
-        for (loop_ranges.items) |lr| {
-            if (def_pos[li] < lr.start and e >= lr.start and s <= lr.end) {
-                if (lr.start < s) s = lr.start;
-                if (lr.end > e) e = lr.end;
-            }
-        }
-        var alloc_s = live_start[ai];
-        var alloc_e = live_end[ai];
-        for (loop_ranges.items) |lr| {
-            if (def_pos[ai] < lr.start and alloc_e >= lr.start and alloc_s <= lr.end) {
-                if (lr.start < alloc_s) alloc_s = lr.start;
-                if (lr.end > alloc_e) alloc_e = lr.end;
-            }
-        }
-        if (e > alloc_e) {
-            // Allow extending past the alloc's last direct load/store (e.g. final load of a
-            // pinned pointer before dereference) whenever no other variable sharing `pinned_reg`
-            // can overwrite it during `[def_pos[li], e]`.
-            var reg_conflict = false;
-            if (pinned_reg.class() == .general_purpose) {
-                for (0..avail_len) |rk| {
-                    if (avail_regs[rk] == pinned_reg) {
-                        for (reg_intervals[rk].items) |iv| {
-                            if (iv.start == alloc_s and iv.end == alloc_e) continue;
-                            if (iv.start <= e and iv.end >= def_pos[li]) {
-                                reg_conflict = true;
-                                break;
-                            }
-                            for (loop_ranges.items) |lr| {
-                                if (def_pos[li] >= lr.start and def_pos[li] <= lr.end and e > lr.end and
-                                    iv.start <= lr.end and iv.end >= lr.start)
-                                {
-                                    reg_conflict = true;
-                                    break;
-                                }
-                            }
-                            if (reg_conflict) break;
-                        }
-                        break;
-                    }
-                }
-            }
-            if (reg_conflict) continue;
-        }
-        if ((pinned_reg == .r8 or pinned_reg == .r9 or pinned_reg == .r10) and
-            intervalHasCall(s, e, call_positions.items)) continue;
-        var clobbered = false;
-        for (store_events.items) |se| {
-            if (se.alloc_inst == le.alloc_inst and se.pos > def_pos[li] and se.pos <= e) {
-                clobbered = true;
-                break;
-            }
-        }
-        if (!clobbered) {
-            try cg.pinned_load_alias.putNoClobber(gpa, le.load_inst, pinned_reg);
-            try alias_root_alloc.putNoClobber(gpa, le.load_inst, le.alloc_inst);
-            try alias_interval.putNoClobber(gpa, le.load_inst, .{ .start = def_pos[li], .end = @max(alloc_e, e) });
-        }
-    }
-
-    // Zero-cost pinned-register aliasing for `.ptr_cast`/`.bit_cast`/`.optional_payload`
-    // / zero-offset `.struct_field_ptr_index_0` of a pinned GP SSA value or pinned load alias,
-    // eliminating redundant `mov %r10, %rdx` copies and preventing scratch-register spills!
-    for (0..3) |_| {
-        for (cast_events.items) |ce| {
-            const ci = @backingInt(ce.inst);
-            if (live_start[ci] > live_end[ci]) continue;
-            if (cg.pinned_ssa.contains(ce.inst) or cg.pinned_load_alias.contains(ce.inst)) continue;
-            if (cg.liveness.isUnused(ce.inst)) continue;
-            const src_reg = cg.pinned_ssa.get(ce.src_inst) orelse
-                cg.pinned_load_alias.get(ce.src_inst) orelse continue;
-            if (src_reg.class() != .general_purpose) continue;
-
-            const dst_ty = cg.typeOfIndex(ce.inst);
-            const src_ty = cg.typeOfIndex(ce.src_inst);
-            if (!cg.isEligibleScalarType(dst_ty) or !cg.isEligibleScalarType(src_ty)) continue;
-            if (dst_ty.abiSize(zcu) != src_ty.abiSize(zcu)) continue;
-
-            const src_iv = pinned_ssa_interval.get(ce.src_inst) orelse
-                alias_interval.get(ce.src_inst) orelse continue;
-
-            var s = live_start[ci];
-            var e = live_end[ci];
-            for (loop_ranges.items) |lr| {
-                if (def_pos[ci] < lr.start and e >= lr.start and s <= lr.end) {
-                    if (lr.start < s) s = lr.start;
-                    if (lr.end > e) e = lr.end;
-                }
-            }
-            if (s < src_iv.start) continue;
-            if (e > src_iv.end) {
-                var reg_conflict = false;
-                for (0..avail_len) |rk| {
-                    if (avail_regs[rk] == src_reg) {
-                        for (reg_intervals[rk].items) |iv| {
-                            if (iv.start > src_iv.end and iv.start <= e) {
-                                reg_conflict = true;
-                                break;
-                            }
-                            for (loop_ranges.items) |lr| {
-                                if (def_pos[ci] >= lr.start and def_pos[ci] <= lr.end and e > lr.end and
-                                    iv.start <= lr.end and iv.end >= lr.start and
-                                    !(iv.start <= src_iv.start and iv.end >= src_iv.end))
-                                {
-                                    reg_conflict = true;
-                                    break;
-                                }
-                            }
-                            if (reg_conflict) break;
-                        }
-                        break;
-                    }
-                }
-                if (reg_conflict) continue;
-            }
-            if ((src_reg == .r8 or src_reg == .r9 or src_reg == .r10) and
-                intervalHasCall(s, e, call_positions.items)) continue;
-            if (alias_root_alloc.get(ce.src_inst)) |root_alloc| {
-                var clobbered = false;
-                for (store_events.items) |se| {
-                    if (se.alloc_inst == root_alloc and se.pos > src_iv.start and se.pos <= e) {
-                        clobbered = true;
-                        break;
-                    }
-                }
-                if (clobbered) continue;
-                try alias_root_alloc.putNoClobber(gpa, ce.inst, root_alloc);
-            }
-            try cg.pinned_load_alias.putNoClobber(gpa, ce.inst, src_reg);
-            try alias_interval.putNoClobber(gpa, ce.inst, .{ .start = src_iv.start, .end = @max(src_iv.end, e) });
-        }
-    }
-
-    // Pin indirect `ret_ptr` in an unused callee-saved GPR when available (or caller-saved in pure leaf).
-    if (cg.ret_mcv.long == .indirect and !ctx.has_assembly) {
-        for (0..avail_len) |k| {
-            if (!reg_used[k] and (!avail_is_caller_saved[k] or (!ctx.has_any_call and call_positions.items.len == 0))) {
-                const reg = avail_regs[k];
-                reg_used[k] = true;
-                cg.register_manager.pinReg(reg);
-                cg.pinned_ret_ptr = reg;
-                break;
-            }
-        }
-    }
-}
-
-fn mcvUsesReg(mcv: MCValue, reg: Register) bool {
-    const target_id = reg.id();
-    return switch (mcv) {
-        .register => |r| r.id() == target_id,
-        .register_pair => |rs| rs[0].id() == target_id or rs[1].id() == target_id,
-        .register_triple => |rs| rs[0].id() == target_id or rs[1].id() == target_id or rs[2].id() == target_id,
-        .register_quadruple, .register_tee => |rs| rs[0].id() == target_id or rs[1].id() == target_id or rs[2].id() == target_id or rs[3].id() == target_id,
-        .register_offset, .indirect => |ro| ro.reg.id() == target_id,
-        .register_overflow => |ro| ro.reg.id() == target_id,
-        .register_pair_overflow => |rpo| rpo.pair[0].id() == target_id or rpo.pair[1].id() == target_id,
-        .elementwise_gpr => true,
-        else => false,
-    };
-}
-
 fn checkInvariantsAfterAirInst(cg: *CodeGen) void {
     assert(!cg.register_manager.lockedRegsExist());
 
@@ -3808,2144 +2398,6 @@ fn genBodyBlock(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
     if (!cg.mod.strip) try cg.asmPseudo(.pseudo_dbg_leave_block_none);
 }
 
-fn constPtrOffset(cg: *CodeGen, inst: Air.Inst.Index) ?struct { base: Air.Inst.Ref, off: i32 } {
-    const zcu = cg.pt.zcu;
-    const air_tags = cg.air.instructions.items(.tag);
-    const air_datas = cg.air.instructions.items(.data);
-    return switch (air_tags[@backingInt(inst)]) {
-        .struct_field_ptr => {
-            const ty_pl = air_datas[@backingInt(inst)].ty_pl;
-            const sf = cg.air.extraData(Air.StructField, ty_pl.payload).data;
-            const off = std.math.cast(i32, codegen.fieldOffset(
-                cg.typeOf(sf.struct_operand),
-                ty_pl.ty,
-                sf.field_index,
-                zcu,
-            )) orelse return null;
-            return .{ .base = sf.struct_operand, .off = off };
-        },
-        .struct_field_ptr_index_0,
-        .struct_field_ptr_index_1,
-        .struct_field_ptr_index_2,
-        .struct_field_ptr_index_3,
-        => |air_tag| {
-            const ty_op = air_datas[@backingInt(inst)].ty_op;
-            const off = std.math.cast(i32, codegen.fieldOffset(
-                cg.typeOf(ty_op.operand),
-                ty_op.ty,
-                switch (air_tag) {
-                    .struct_field_ptr_index_0 => 0,
-                    .struct_field_ptr_index_1 => 1,
-                    .struct_field_ptr_index_2 => 2,
-                    .struct_field_ptr_index_3 => 3,
-                    else => unreachable,
-                },
-                zcu,
-            )) orelse return null;
-            return .{ .base = ty_op.operand, .off = off };
-        },
-        .ptr_slice_len_ptr => .{
-            .base = air_datas[@backingInt(inst)].ty_op.operand,
-            .off = 8,
-        },
-        .ptr_slice_ptr_ptr => .{
-            .base = air_datas[@backingInt(inst)].ty_op.operand,
-            .off = 0,
-        },
-        .ptr_cast => {
-            const ty_op = air_datas[@backingInt(inst)].ty_op;
-            const dst_ty = ty_op.ty;
-            const src_ty = cg.typeOf(ty_op.operand);
-            if (dst_ty.zigTypeTag(zcu) != .pointer or src_ty.zigTypeTag(zcu) != .pointer) return null;
-            if (dst_ty.ptrSize(zcu) == .slice or src_ty.ptrSize(zcu) == .slice) return null;
-            if (dst_ty.isVolatilePtr(zcu) or src_ty.isVolatilePtr(zcu)) return null;
-            if (dst_ty.ptrInfo(zcu).packed_offset.host_size != 0 or src_ty.ptrInfo(zcu).packed_offset.host_size != 0) return null;
-            return .{ .base = ty_op.operand, .off = 0 };
-        },
-        .ptr_add, .ptr_sub => |air_tag| {
-            const ty_pl = air_datas[@backingInt(inst)].ty_pl;
-            const bin = cg.air.extraData(Air.Bin, ty_pl.payload).data;
-            const rhs_ip = bin.rhs.toInterned() orelse return null;
-            const rhs_val = Value.fromInterned(rhs_ip);
-            if (rhs_val.isUndef(zcu)) return null;
-            const dst_ty = ty_pl.ty;
-            const src_ty = cg.typeOf(bin.lhs);
-            if (dst_ty.zigTypeTag(zcu) != .pointer or src_ty.zigTypeTag(zcu) != .pointer) return null;
-            if (dst_ty.ptrSize(zcu) == .slice or src_ty.ptrSize(zcu) == .slice) return null;
-            if (dst_ty.isVolatilePtr(zcu) or src_ty.isVolatilePtr(zcu)) return null;
-            if (dst_ty.ptrInfo(zcu).packed_offset.host_size != 0 or src_ty.ptrInfo(zcu).packed_offset.host_size != 0) return null;
-            const elem_ty = dst_ty.childType(zcu);
-            if (!elem_ty.hasRuntimeBits(zcu)) return null;
-            const elem_sz = elem_ty.abiSize(zcu);
-            var space: Value.BigIntSpace = undefined;
-            const big = rhs_val.toBigInt(&space, zcu);
-            const idx_i64 = big.toInt(i64) catch return null;
-            const byte_off_i64 = std.math.mul(i64, idx_i64, std.math.cast(i64, elem_sz) orelse return null) catch return null;
-            const signed_off = if (air_tag == .ptr_sub) (std.math.negate(byte_off_i64) catch return null) else byte_off_i64;
-            const off = std.math.cast(i32, signed_off) orelse return null;
-            return .{ .base = bin.lhs, .off = off };
-        },
-        else => null,
-    };
-}
-
-fn tryFusePtrOffsetLoadStore(cg: *CodeGen, body: []const Air.Inst.Index, body_i: *usize) InnerError!bool {
-    const zcu = cg.pt.zcu;
-    const ip = &zcu.intern_pool;
-    const air_tags = cg.air.instructions.items(.tag);
-    const air_datas = cg.air.instructions.items(.data);
-    const inst = body[body_i.*];
-    const first_off = cg.constPtrOffset(inst) orelse return false;
-    if (first_off.base.toIndex()) |base_idx| {
-        if (cg.reg_allocs.contains(base_idx)) return false;
-    }
-    const base_ty = cg.typeOf(first_off.base);
-    if (base_ty.zigTypeTag(zcu) != .pointer or base_ty.ptrSize(zcu) == .slice or
-        base_ty.isVolatilePtr(zcu) or base_ty.ptrInfo(zcu).flags.vector_index != .none or
-        base_ty.ptrInfo(zcu).packed_offset.host_size != 0) return false;
-
-    const nextActive = struct {
-        fn find(c: *const CodeGen, b: []const Air.Inst.Index, start: usize, tags: []const Air.Inst.Tag, intern_pool: *const InternPool) ?usize {
-            var k = start;
-            while (k < b.len) : (k += 1) {
-                const ix = b[k];
-                if (tags[@backingInt(ix)] == .dbg_empty_stmt or tags[@backingInt(ix)] == .dbg_stmt) continue;
-                if (c.liveness.isUnused(ix) and !c.air.mustLower(ix, intern_pool)) continue;
-                return k;
-            }
-            return null;
-        }
-    }.find;
-
-    var cur_inst = inst;
-    var total_disp: i32 = first_off.off;
-    var end_k: usize = body_i.*;
-    while (nextActive(cg, body, end_k + 1, air_tags, ip)) |next_k| {
-        const next_inst = body[next_k];
-        if (cg.constPtrOffset(next_inst)) |next_off| {
-            if (!cg.liveness.isUnused(next_inst) and
-                next_off.base == cur_inst.toRef() and
-                cg.liveness.operandDies(next_inst, 0))
-            {
-                total_disp = std.math.add(i32, total_disp, next_off.off) catch return false;
-                cur_inst = next_inst;
-                end_k = next_k;
-                continue;
-            }
-        }
-        break;
-    }
-    const consumer_k = nextActive(cg, body, end_k + 1, air_tags, ip) orelse return false;
-    const consumer = body[consumer_k];
-    const consumer_tag = air_tags[@backingInt(consumer)];
-    if (consumer_tag == .load and !cg.liveness.isUnused(consumer)) {
-        const ty_op = air_datas[@backingInt(consumer)].ty_op;
-        const load_ptr_ty = cg.typeOf(ty_op.operand);
-        if (ty_op.operand == cur_inst.toRef() and
-            cg.liveness.operandDies(consumer, 0) and
-            !load_ptr_ty.isVolatilePtr(zcu) and
-            load_ptr_ty.ptrInfo(zcu).flags.vector_index == .none and
-            load_ptr_ty.ptrInfo(zcu).packed_offset.host_size == 0)
-        {
-            const base_dies = cg.liveness.operandDies(inst, 0);
-            var base_temp = try cg.tempFromOperand(first_off.base, base_dies);
-            var res = try base_temp.load(ty_op.ty, .{ .disp = total_disp }, cg);
-            if (base_temp.tracking(cg).short != .dead) try base_temp.die(cg);
-            if (base_dies) {
-                if (first_off.base.toIndexAllowNone()) |base_inst| {
-                    try cg.processDeath(base_inst, .{});
-                }
-            }
-            try res.finish(consumer, &.{}, &.{}, cg);
-            body_i.* = consumer_k;
-            return true;
-        }
-    } else if (consumer_tag == .store or consumer_tag == .store_safe) {
-        const bin_op = air_datas[@backingInt(consumer)].bin_op;
-        const st_ptr_ty = cg.typeOf(bin_op.lhs);
-        if (bin_op.lhs == cur_inst.toRef() and
-            bin_op.rhs != cur_inst.toRef() and
-            bin_op.rhs != first_off.base and
-            cg.liveness.operandDies(consumer, 0) and
-            !st_ptr_ty.isVolatilePtr(zcu) and
-            st_ptr_ty.ptrInfo(zcu).flags.vector_index == .none and
-            st_ptr_ty.ptrInfo(zcu).packed_offset.host_size == 0)
-        {
-            const base_dies = cg.liveness.operandDies(inst, 0);
-            const val_dies = cg.liveness.operandDies(consumer, 1);
-            var base_temp = try cg.tempFromOperand(first_off.base, base_dies);
-            var val_temp = try cg.tempFromOperand(bin_op.rhs, val_dies);
-            switch (val_temp.tracking(cg).short) {
-                else => {},
-                .register_mask => |src_reg_mask| {
-                    const ty = val_temp.typeOf(cg);
-                    const new_op1 = try cg.tempAllocReg(ty, abi.RegisterClass.gp);
-                    try cg.genSetReg(
-                        new_op1.tracking(cg).short.register,
-                        ty,
-                        .{ .register_mask = src_reg_mask },
-                        .{ .safety = consumer_tag == .store_safe },
-                    );
-                    try val_temp.die(cg);
-                    val_temp = new_op1;
-                },
-            }
-            try base_temp.store(&val_temp, .{
-                .disp = total_disp,
-                .safe = consumer_tag == .store_safe,
-            }, cg);
-            if (base_temp.tracking(cg).short != .dead) try base_temp.die(cg);
-            if (val_temp.tracking(cg).short != .dead) try val_temp.die(cg);
-            if (base_dies) {
-                if (first_off.base.toIndexAllowNone()) |base_inst| {
-                    try cg.processDeath(base_inst, .{});
-                }
-            }
-            if (val_dies) {
-                if (bin_op.rhs.toIndexAllowNone()) |val_inst| {
-                    try cg.processDeath(val_inst, .{});
-                }
-            }
-            body_i.* = consumer_k;
-            return true;
-        }
-    }
-    return false;
-}
-
-/// Fuses single-use indexed pointer arithmetic (`ptr_elem_ptr`, `slice_elem_ptr`, `ptr_add`)
-/// with native x86_64 SIB scale (`elem_size` in `{1, 2, 4, 8}`), optional single-use `ptr_cast`
-/// or constant `constPtrOffset` chain, and a following `.load` or `.store`/`.store_safe` directly
-/// into a single SIB memory operand `disp(%base, %idx, scale)`.
-fn tryFuseIndexedPtrLoadStore(cg: *CodeGen, body: []const Air.Inst.Index, body_i: *usize) InnerError!bool {
-    if (cg.target.cpu.arch != .x86_64) return false;
-    const zcu = cg.pt.zcu;
-    const air_tags = cg.air.instructions.items(.tag);
-    const air_datas = cg.air.instructions.items(.data);
-
-    const inst = body[body_i.*];
-    const tag = air_tags[@backingInt(inst)];
-    switch (tag) {
-        .ptr_elem_ptr, .slice_elem_ptr, .ptr_add => {},
-        else => return false,
-    }
-    if (cg.liveness.isUnused(inst)) return false;
-
-    const ty_pl = air_datas[@backingInt(inst)].ty_pl;
-    const extra = cg.air.extraData(Air.Bin, ty_pl.payload).data;
-    const base_ref = extra.lhs;
-    const idx_ref = extra.rhs;
-    // Constant indices are already handled by `tryFusePtrOffsetLoadStore`.
-    if (idx_ref.toIndex() == null) return false;
-    if (cg.typeOf(idx_ref).abiSize(zcu) != 8) return false;
-
-    const ptr_ty = ty_pl.ty;
-    if (ptr_ty.zigTypeTag(zcu) != .pointer or ptr_ty.ptrSize(zcu) == .slice) return false;
-    const elem_size = ptr_ty.childType(zcu).abiSize(zcu);
-    const scale: bits.Memory.Scale = switch (elem_size) {
-        1 => .@"1",
-        2 => .@"2",
-        4 => .@"4",
-        8 => .@"8",
-        else => return false,
-    };
-
-    const intern_p = &zcu.intern_pool;
-    const nextActive = struct {
-        fn find(c: *const CodeGen, b: []const Air.Inst.Index, start: usize, tags: []const Air.Inst.Tag, intern_pool: *const InternPool) ?usize {
-            var k = start;
-            while (k < b.len) : (k += 1) {
-                const ix = b[k];
-                if (tags[@backingInt(ix)] == .dbg_empty_stmt or tags[@backingInt(ix)] == .dbg_stmt) continue;
-                if (c.liveness.isUnused(ix) and !c.air.mustLower(ix, intern_pool)) continue;
-                return k;
-            }
-            return null;
-        }
-    }.find;
-
-    var cur_inst = inst;
-    var total_disp: i32 = 0;
-    var end_k: usize = body_i.*;
-    while (nextActive(cg, body, end_k + 1, air_tags, intern_p)) |next_k| {
-        const next_inst = body[next_k];
-        const next_tag = air_tags[@backingInt(next_inst)];
-        if (next_tag == .ptr_cast and !cg.liveness.isUnused(next_inst)) {
-            const cast_op = air_datas[@backingInt(next_inst)].ty_op;
-            if (cast_op.operand == cur_inst.toRef() and
-                cg.liveness.operandDies(next_inst, 0) and
-                cast_op.ty.zigTypeTag(zcu) == .pointer and
-                cast_op.ty.ptrSize(zcu) != .slice)
-            {
-                cur_inst = next_inst;
-                end_k = next_k;
-                continue;
-            }
-        }
-        if (cg.constPtrOffset(next_inst)) |next_off| {
-            if (!cg.liveness.isUnused(next_inst) and
-                next_off.base == cur_inst.toRef() and
-                cg.liveness.operandDies(next_inst, 0))
-            {
-                total_disp = std.math.add(i32, total_disp, next_off.off) catch return false;
-                cur_inst = next_inst;
-                end_k = next_k;
-                continue;
-            }
-        }
-        break;
-    }
-    const consumer_k = nextActive(cg, body, end_k + 1, air_tags, intern_p) orelse return false;
-    const consumer = body[consumer_k];
-    const consumer_tag = air_tags[@backingInt(consumer)];
-    if (consumer_tag == .load and !cg.liveness.isUnused(consumer)) {
-        const ty_op = air_datas[@backingInt(consumer)].ty_op;
-        if (ty_op.operand != cur_inst.toRef() or
-            !cg.liveness.operandDies(consumer, 0) or
-            cg.typeOf(ty_op.operand).ptrInfo(zcu).flags.vector_index != .none)
-        {
-            return false;
-        }
-        const val_ty = ty_op.ty;
-        if (!val_ty.hasRuntimeBits(zcu)) return false;
-        const is_scalar_gp = cg.isEligibleScalarType(val_ty) and switch (val_ty.abiSize(zcu)) {
-            1, 2, 4, 8 => true,
-            else => false,
-        };
-        const is_scalar_fp = val_ty.isRuntimeFloat() and switch (val_ty.bitSize(zcu)) {
-            32, 64 => cg.target.cpu.has(.x86, .sse2),
-            else => false,
-        };
-        const is_simd_vec = val_ty.zigTypeTag(zcu) == .vector and switch (val_ty.bitSize(zcu)) {
-            128 => cg.target.cpu.has(.x86, .sse2),
-            256 => cg.target.cpu.has(.x86, .avx2),
-            else => false,
-        };
-        if (!is_scalar_gp and !is_scalar_fp and !is_simd_vec) return false;
-
-        const base_dies = cg.liveness.operandDies(inst, 0);
-        const idx_dies = cg.liveness.operandDies(inst, 1);
-        var addr_ops: [2]Temp = .{
-            try cg.tempFromOperand(base_ref, base_dies),
-            try cg.tempFromOperand(idx_ref, idx_dies),
-        };
-        if (tag == .slice_elem_ptr) try addr_ops[0].toSlicePtr(cg);
-        const sym_base: ?Memory.Base = if (cg.target.ofmt == .elf and !cg.mod.pic) switch (addr_ops[0].tracking(cg).short) {
-            .lea_uav => |uav| .{ .uav = uav },
-            .lea_nav => |nav| blk: {
-                const ip = &zcu.intern_pool;
-                const nav_info = ip.getNav(nav);
-                if (nav_info.getExtern(ip) == null and nav_info.resolved != null and !nav_info.resolved.?.@"threadlocal")
-                    break :blk .{ .nav = nav };
-                break :blk null;
-            },
-            else => null,
-        } else null;
-
-        if (sym_base != null) {
-            _ = try addr_ops[1].toRegClass(false, .general_purpose, cg);
-        } else {
-            while (true) for (&addr_ops) |*op| {
-                if (try op.toRegClass(false, .general_purpose, cg)) break;
-            } else break;
-        }
-
-        const idx_reg = addr_ops[1].tracking(cg).short.register.to64();
-        assert(idx_reg != .rsp);
-
-        var res: Temp = undefined;
-        {
-            const l0 = if (sym_base == null) cg.register_manager.lockReg(addr_ops[0].tracking(cg).short.register.to64()) else null;
-            defer if (l0) |l| cg.register_manager.unlockReg(l);
-            const l1 = if (sym_base != null or idx_reg != addr_ops[0].tracking(cg).short.register.to64())
-                cg.register_manager.lockReg(idx_reg)
-            else
-                null;
-            defer if (l1) |l| cg.register_manager.unlockReg(l);
-
-            res = try cg.tempAllocReg(val_ty, cg.regSetForType(val_ty));
-            const raw_dst_reg = res.tracking(cg).short.register;
-            const dst_reg = if (raw_dst_reg.class() == .general_purpose)
-                registerAlias(raw_dst_reg, @intCast(val_ty.abiSize(zcu)))
-            else if (is_simd_vec and val_ty.bitSize(zcu) == 256)
-                raw_dst_reg.to256()
-            else
-                raw_dst_reg.to128();
-            const dst_rc = dst_reg.class();
-            const sib_mem: Memory = .{
-                .base = sym_base orelse .{ .reg = addr_ops[0].tracking(cg).short.register.to64() },
-                .mod = .{ .rm = .{
-                    .size = cg.memSize(val_ty, dst_rc),
-                    .index = idx_reg,
-                    .scale = scale,
-                    .disp = total_disp,
-                } },
-            };
-            if (dst_rc == .general_purpose and (val_ty.abiSize(zcu) == 1 or val_ty.abiSize(zcu) == 2)) {
-                try cg.asmRegisterMemory(.{ ._, .movzx }, raw_dst_reg.to32(), sib_mem);
-            } else {
-                const strat = try cg.moveStrategy(val_ty, dst_rc, false);
-                try strat.read(cg, dst_reg, sib_mem);
-            }
-        }
-
-        for (addr_ops) |op| {
-            if (op.tracking(cg).short != .dead) try op.die(cg);
-        }
-        if (base_dies) {
-            if (base_ref.toIndexAllowNone()) |bi| try cg.processDeath(bi, .{});
-        }
-        if (idx_dies) {
-            if (idx_ref.toIndexAllowNone()) |ii| try cg.processDeath(ii, .{});
-        }
-        try res.finish(consumer, &.{}, &.{}, cg);
-        body_i.* = consumer_k;
-        return true;
-    } else if (consumer_tag == .store or consumer_tag == .store_safe) {
-        const bin_op = air_datas[@backingInt(consumer)].bin_op;
-        if (bin_op.lhs != cur_inst.toRef() or
-            bin_op.rhs == cur_inst.toRef() or
-            bin_op.rhs == base_ref or
-            bin_op.rhs == idx_ref or
-            !cg.liveness.operandDies(consumer, 0) or
-            cg.typeOf(bin_op.lhs).ptrInfo(zcu).flags.vector_index != .none)
-        {
-            return false;
-        }
-        const val_ty = cg.typeOf(bin_op.rhs);
-        if (!val_ty.hasRuntimeBits(zcu)) return false;
-        if (!cg.isEligibleScalarType(val_ty)) return false;
-        switch (val_ty.abiSize(zcu)) {
-            1, 2, 4, 8 => {},
-            else => return false,
-        }
-        if (consumer_tag == .store_safe) {
-            if (bin_op.rhs.toInterned()) |ip_idx| {
-                if (Value.fromInterned(ip_idx).isUndef(zcu)) return false;
-            }
-        }
-
-        const base_dies = cg.liveness.operandDies(inst, 0);
-        const idx_dies = cg.liveness.operandDies(inst, 1);
-        const val_dies = cg.liveness.operandDies(consumer, 1);
-        var all_ops: [3]Temp = .{
-            try cg.tempFromOperand(base_ref, base_dies),
-            try cg.tempFromOperand(idx_ref, idx_dies),
-            try cg.tempFromOperand(bin_op.rhs, val_dies),
-        };
-        if (tag == .slice_elem_ptr) try all_ops[0].toSlicePtr(cg);
-        switch (all_ops[2].tracking(cg).short) {
-            else => {},
-            .register_mask => |src_reg_mask| {
-                const new_op2 = try cg.tempAllocReg(val_ty, abi.RegisterClass.gp);
-                try cg.genSetReg(
-                    new_op2.tracking(cg).short.register,
-                    val_ty,
-                    .{ .register_mask = src_reg_mask },
-                    .{ .safety = consumer_tag == .store_safe },
-                );
-                try all_ops[2].die(cg);
-                all_ops[2] = new_op2;
-            },
-        }
-        const sym_base: ?Memory.Base = if (cg.target.ofmt == .elf and !cg.mod.pic) switch (all_ops[0].tracking(cg).short) {
-            .lea_uav => |uav| .{ .uav = uav },
-            .lea_nav => |nav| blk: {
-                const ip = &zcu.intern_pool;
-                const nav_info = ip.getNav(nav);
-                if (nav_info.getExtern(ip) == null and nav_info.resolved != null and !nav_info.resolved.?.@"threadlocal")
-                    break :blk .{ .nav = nav };
-                break :blk null;
-            },
-            else => null,
-        } else null;
-
-        if (sym_base != null) {
-            while (true) for (all_ops[1..]) |*op| {
-                if (try op.toRegClass(false, .general_purpose, cg)) break;
-            } else break;
-        } else {
-            while (true) for (&all_ops) |*op| {
-                if (try op.toRegClass(false, .general_purpose, cg)) break;
-            } else break;
-        }
-
-        const idx_reg = all_ops[1].tracking(cg).short.register.to64();
-        const src_reg = registerAlias(all_ops[2].tracking(cg).short.register, @intCast(val_ty.abiSize(zcu)));
-        assert(idx_reg != .rsp);
-
-        const strat = try cg.moveStrategy(val_ty, .general_purpose, false);
-        const sib_mem: Memory = .{
-            .base = sym_base orelse .{ .reg = all_ops[0].tracking(cg).short.register.to64() },
-            .mod = .{ .rm = .{
-                .size = cg.memSize(val_ty, .general_purpose),
-                .index = idx_reg,
-                .scale = scale,
-                .disp = total_disp,
-            } },
-        };
-        try strat.write(cg, sib_mem, src_reg);
-
-        for (all_ops) |op| {
-            if (op.tracking(cg).short != .dead) try op.die(cg);
-        }
-        if (base_dies) {
-            if (base_ref.toIndexAllowNone()) |bi| try cg.processDeath(bi, .{});
-        }
-        if (idx_dies) {
-            if (idx_ref.toIndexAllowNone()) |ii| try cg.processDeath(ii, .{});
-        }
-        if (val_dies) {
-            if (bin_op.rhs.toIndexAllowNone()) |vi| try cg.processDeath(vi, .{});
-        }
-        body_i.* = consumer_k;
-        return true;
-    }
-    return false;
-}
-
-/// Fuses widening `u64 * u64 -> (lo: u64, hi: u64)` sequences:
-///   %a128 = intcast(u128, %a64)
-///   %b128 = intcast(u128, %b64)
-///   %prod = mul/mul_optimized/mul_wrap(%a128, %b128)
-///   %lo   = trunc(u64, %prod)            (optional, or after hi)
-///   %shr  = shr/shr_exact(%prod, 64)
-///   %hi   = trunc(u64, %shr)
-/// directly into a single x86_64 64-bit `mul` producing independent 64-bit
-/// `(rax, rdx)` results with zero 128-bit register-pair materialization or spills.
-fn tryFuseWideU128Mul(cg: *CodeGen, body: []const Air.Inst.Index, body_i: *usize) InnerError!bool {
-    if (!cg.target.cpu.has(.x86, .@"64bit")) return false;
-    const zcu = cg.pt.zcu;
-    const ip = &zcu.intern_pool;
-    const air_tags = cg.air.instructions.items(.tag);
-    const air_datas = cg.air.instructions.items(.data);
-
-    const nextActive = struct {
-        fn find(c: *const CodeGen, b: []const Air.Inst.Index, start: usize, tags: []const Air.Inst.Tag, intern_pool: *const InternPool) ?usize {
-            var k = start;
-            while (k < b.len) : (k += 1) {
-                const ix = b[k];
-                if (tags[@backingInt(ix)] == .dbg_empty_stmt or tags[@backingInt(ix)] == .dbg_stmt) continue;
-                if (c.liveness.isUnused(ix) and !c.air.mustLower(ix, intern_pool)) continue;
-                return k;
-            }
-            return null;
-        }
-    }.find;
-
-    const isU64 = struct {
-        fn check(ty: Type, z: *const Zcu) bool {
-            if (ty.zigTypeTag(z) != .int) return false;
-            const info = ty.intInfo(z);
-            return info.signedness == .unsigned and info.bits == 64;
-        }
-    }.check;
-
-    const isU128 = struct {
-        fn check(ty: Type, z: *const Zcu) bool {
-            if (ty.zigTypeTag(z) != .int) return false;
-            const info = ty.intInfo(z);
-            return info.signedness == .unsigned and info.bits == 128;
-        }
-    }.check;
-
-    const isConst64 = struct {
-        fn check(ref: Air.Inst.Ref, z: *const Zcu) bool {
-            const ip_idx = ref.toInterned() orelse return false;
-            const val = Value.fromInterned(ip_idx);
-            if (val.isUndef(z)) return false;
-            var space: Value.BigIntSpace = undefined;
-            const big = val.toBigInt(&space, z);
-            if (!big.positive) return false;
-            return (big.toInt(u64) catch return false) == 64;
-        }
-    }.check;
-
-    // 1. Match first int_cast(u128, a64)
-    const inst0 = body[body_i.*];
-    if (air_tags[@backingInt(inst0)] != .int_cast or cg.liveness.isUnused(inst0)) return false;
-    const cast0 = air_datas[@backingInt(inst0)].ty_op;
-    if (!isU128(cast0.ty, zcu) or !isU64(cg.typeOf(cast0.operand), zcu)) return false;
-
-    // 2. Match second int_cast(u128, b64)
-    const idx1 = nextActive(cg, body, body_i.* + 1, air_tags, ip) orelse return false;
-    const inst1 = body[idx1];
-    if (air_tags[@backingInt(inst1)] != .int_cast or cg.liveness.isUnused(inst1)) return false;
-    const cast1 = air_datas[@backingInt(inst1)].ty_op;
-    if (!isU128(cast1.ty, zcu) or !isU64(cg.typeOf(cast1.operand), zcu)) return false;
-
-    // 3. Match mul / mul_optimized / mul_wrap on (inst0, inst1) or (inst1, inst0)
-    const mul_idx = nextActive(cg, body, idx1 + 1, air_tags, ip) orelse return false;
-    const mul_inst = body[mul_idx];
-    switch (air_tags[@backingInt(mul_inst)]) {
-        .mul, .mul_optimized, .mul_wrap => {},
-        else => return false,
-    }
-    if (cg.liveness.isUnused(mul_inst)) return false;
-    const mul_op = air_datas[@backingInt(mul_inst)].bin_op;
-    if (!((mul_op.lhs == inst0.toRef() and mul_op.rhs == inst1.toRef()) or
-        (mul_op.lhs == inst1.toRef() and mul_op.rhs == inst0.toRef()))) return false;
-    if (!cg.liveness.operandDies(mul_inst, 0) or !cg.liveness.operandDies(mul_inst, 1)) return false;
-
-    // 4. Match consumers of mul_inst: lo = trunc(u64, mul) and hi = trunc(u64, shr(mul, 64))
-    const c0_idx = nextActive(cg, body, mul_idx + 1, air_tags, ip) orelse return false;
-    const c0 = body[c0_idx];
-    if (cg.liveness.isUnused(c0)) return false;
-
-    var lo_trunc: ?Air.Inst.Index = null;
-    var hi_trunc: Air.Inst.Index = undefined;
-    var end_idx: usize = undefined;
-
-    switch (air_tags[@backingInt(c0)]) {
-        .trunc => {
-            const lo_op = air_datas[@backingInt(c0)].ty_op;
-            if (lo_op.operand != mul_inst.toRef() or !isU64(lo_op.ty, zcu)) return false;
-            if (cg.liveness.operandDies(c0, 0)) return false;
-            lo_trunc = c0;
-
-            const c1_idx = nextActive(cg, body, c0_idx + 1, air_tags, ip) orelse return false;
-            const c1 = body[c1_idx];
-            switch (air_tags[@backingInt(c1)]) {
-                .shr, .shr_exact => {},
-                else => return false,
-            }
-            if (cg.liveness.isUnused(c1)) return false;
-            const shr_op = air_datas[@backingInt(c1)].bin_op;
-            if (shr_op.lhs != mul_inst.toRef() or !isConst64(shr_op.rhs, zcu)) return false;
-            if (!cg.liveness.operandDies(c1, 0)) return false;
-
-            const c2_idx = nextActive(cg, body, c1_idx + 1, air_tags, ip) orelse return false;
-            const c2 = body[c2_idx];
-            if (air_tags[@backingInt(c2)] != .trunc or cg.liveness.isUnused(c2)) return false;
-            const hi_op = air_datas[@backingInt(c2)].ty_op;
-            if (hi_op.operand != c1.toRef() or !isU64(hi_op.ty, zcu)) return false;
-            if (!cg.liveness.operandDies(c2, 0)) return false;
-
-            hi_trunc = c2;
-            end_idx = c2_idx;
-        },
-        .shr, .shr_exact => {
-            const shr_op = air_datas[@backingInt(c0)].bin_op;
-            if (shr_op.lhs != mul_inst.toRef() or !isConst64(shr_op.rhs, zcu)) return false;
-
-            const c1_idx = nextActive(cg, body, c0_idx + 1, air_tags, ip) orelse return false;
-            const c1 = body[c1_idx];
-            if (air_tags[@backingInt(c1)] != .trunc or cg.liveness.isUnused(c1)) return false;
-            const hi_op = air_datas[@backingInt(c1)].ty_op;
-            if (hi_op.operand != c0.toRef() or !isU64(hi_op.ty, zcu)) return false;
-            if (!cg.liveness.operandDies(c1, 0)) return false;
-
-            hi_trunc = c1;
-            if (cg.liveness.operandDies(c0, 0)) {
-                end_idx = c1_idx;
-            } else {
-                const c2_idx = nextActive(cg, body, c1_idx + 1, air_tags, ip) orelse return false;
-                const c2 = body[c2_idx];
-                if (air_tags[@backingInt(c2)] != .trunc or cg.liveness.isUnused(c2)) return false;
-                const lo_op = air_datas[@backingInt(c2)].ty_op;
-                if (lo_op.operand != mul_inst.toRef() or !isU64(lo_op.ty, zcu)) return false;
-                if (!cg.liveness.operandDies(c2, 0)) return false;
-                lo_trunc = c2;
-                end_idx = c2_idx;
-            }
-        },
-        else => return false,
-    }
-
-    var a_ref = cast0.operand;
-    var b_ref = cast1.operand;
-    const same_op = a_ref == b_ref;
-    var a_dies = if (same_op)
-        cg.liveness.operandDies(inst0, 0) or cg.liveness.operandDies(inst1, 0)
-    else
-        cg.liveness.operandDies(inst0, 0);
-    var b_dies = if (same_op) false else cg.liveness.operandDies(inst1, 0);
-
-    var ops: [2]Temp = .{
-        try cg.tempFromOperand(a_ref, if (same_op) false else a_dies),
-        try cg.tempFromOperand(b_ref, if (same_op) false else b_dies),
-    };
-
-    // BMI2 `mulx hi, lo, src` (implicit multiplier in `rdx`): avoids clobbering `rax`
-    // and `eflags`, cutting spills and register shuffles in Wyhash / wide-multiply hot loops.
-    if (cg.hasFeature(.bmi2)) {
-        const op0_init_rdx = ops[0].tracking(cg).short == .register and ops[0].tracking(cg).short.register.to64() == .rdx;
-        const op1_init_rdx = ops[1].tracking(cg).short == .register and ops[1].tracking(cg).short.register.to64() == .rdx;
-        if (op1_init_rdx and !op0_init_rdx) {
-            std.mem.swap(Temp, &ops[0], &ops[1]);
-            std.mem.swap(Air.Inst.Ref, &a_ref, &b_ref);
-            std.mem.swap(bool, &a_dies, &b_dies);
-        }
-
-        const rhs_reg: Register = if (ops[1].tracking(cg).short == .register)
-            ops[1].tracking(cg).short.register.to64()
-        else blk: {
-            var op0_locks: [4]?RegisterLock = .{ null, null, null, null };
-            for (ops[0].tracking(cg).short.getRegs(), 0..) |r, i| op0_locks[i] = cg.register_manager.lockReg(r);
-            defer for (op0_locks) |maybe_lock| if (maybe_lock) |l| cg.register_manager.unlockReg(l);
-
-            const gp_no_rdx = comptime s: {
-                var set = abi.RegisterClass.gp;
-                set.unset(RegisterManager.indexOfRegIntoTracked(.rdx).?);
-                break :s set;
-            };
-            const rhs_temp = try cg.tempAllocReg(.u64, gp_no_rdx);
-            const reg = rhs_temp.tracking(cg).short.register.to64();
-            try cg.genSetReg(reg, .u64, ops[1].tracking(cg).short, .{});
-            if (ops[1].index != ops[0].index and ops[1].tracking(cg).short != .dead) try ops[1].die(cg);
-            ops[1] = rhs_temp;
-            break :blk reg;
-        };
-
-        var res_hi: Temp = undefined;
-        {
-            const rhs_lock = if (rhs_reg != .rdx) cg.register_manager.lockReg(rhs_reg) else null;
-            defer if (rhs_lock) |l| cg.register_manager.unlockReg(l);
-
-            const op0_short = ops[0].tracking(cg).short;
-            const op0_in_rdx = op0_short == .register and op0_short.register.to64() == .rdx;
-            if (op0_in_rdx and ops[0].unwrap(cg) == .temp) {
-                res_hi = ops[0];
-            } else {
-                var op0_locks: [4]?RegisterLock = .{ null, null, null, null };
-                if (!op0_in_rdx) {
-                    for (op0_short.getRegs(), 0..) |r, i| {
-                        if (r.to64() != rhs_reg) op0_locks[i] = cg.register_manager.lockReg(r);
-                    }
-                }
-                defer for (op0_locks) |maybe_lock| if (maybe_lock) |l| cg.register_manager.unlockReg(l);
-
-                const temp_index = cg.next_temp_index;
-                try cg.register_manager.getReg(.rdx, temp_index.toIndex());
-                temp_index.tracking(cg).* = .init(.{ .register = .rdx });
-                cg.temp_type[@backingInt(temp_index)] = .u64;
-                cg.next_temp_index = @fromBackingInt(@intCast(@backingInt(temp_index) + 1));
-                res_hi = .{ .index = temp_index.toIndex() };
-
-                if (!op0_in_rdx) {
-                    try cg.genSetReg(.rdx, .u64, ops[0].tracking(cg).short, .{});
-                }
-                if (ops[0].index != ops[1].index and ops[0].tracking(cg).short != .dead) {
-                    try ops[0].die(cg);
-                }
-            }
-        }
-
-        var maybe_res_lo: ?Temp = null;
-        if (lo_trunc != null) {
-            if (ops[1].unwrap(cg) == .temp and ops[1].index != res_hi.index and rhs_reg != .rdx) {
-                maybe_res_lo = ops[1];
-            } else {
-                const rdx_lock = cg.register_manager.lockReg(.rdx);
-                defer if (rdx_lock) |l| cg.register_manager.unlockReg(l);
-                const rhs_lock = if (rhs_reg != .rdx) cg.register_manager.lockReg(rhs_reg) else null;
-                defer if (rhs_lock) |l| cg.register_manager.unlockReg(l);
-
-                maybe_res_lo = try cg.tempAllocReg(.u64, abi.RegisterClass.gp);
-            }
-        }
-
-        const lo_reg: Register = if (maybe_res_lo) |res_lo|
-            res_lo.tracking(cg).short.register.to64()
-        else
-            .rdx;
-        // Intel RVM operand order: `mulx hi, lo, src` (implicit multiplier in `rdx`; when hi==lo, writes hi).
-        try cg.asmRegisterRegisterRegister(.{ ._x, .mul }, .rdx, lo_reg, rhs_reg);
-
-        for (ops) |op_temp| {
-            if (op_temp.index == res_hi.index) continue;
-            if (maybe_res_lo) |res_lo| if (op_temp.index == res_lo.index) continue;
-            if (op_temp.tracking(cg).short != .dead) try op_temp.die(cg);
-        }
-        if (a_dies) {
-            if (a_ref.toIndexAllowNone()) |a_inst| try cg.processDeath(a_inst, .{});
-        }
-        if (b_dies) {
-            if (b_ref.toIndexAllowNone()) |b_inst| try cg.processDeath(b_inst, .{});
-        }
-
-        try cg.inst_tracking.ensureUnusedCapacity(cg.gpa, 2);
-        if (lo_trunc) |lo_inst| {
-            try maybe_res_lo.?.finish(lo_inst, &.{}, &.{}, cg);
-        }
-        try res_hi.finish(hi_trunc, &.{}, &.{}, cg);
-        body_i.* = end_idx;
-        return true;
-    }
-
-    // Commute if ops[1] is already in rax and ops[0] is not, avoiding a mov.
-    const op0_init_rax = ops[0].tracking(cg).short == .register and ops[0].tracking(cg).short.register.to64() == .rax;
-    const op1_init_rax = ops[1].tracking(cg).short == .register and ops[1].tracking(cg).short.register.to64() == .rax;
-    if (op1_init_rax and !op0_init_rax) {
-        std.mem.swap(Temp, &ops[0], &ops[1]);
-        std.mem.swap(Air.Inst.Ref, &a_ref, &b_ref);
-        std.mem.swap(bool, &a_dies, &b_dies);
-    }
-
-    // Ensure ops[1] is in a 64-bit GPR (any GPR; rdx is legal for `mul rdx`, and rax is legal if same_op).
-    const rhs_reg: Register = if (ops[1].tracking(cg).short == .register)
-        ops[1].tracking(cg).short.register.to64()
-    else blk: {
-        var op0_locks: [4]?RegisterLock = .{ null, null, null, null };
-        for (ops[0].tracking(cg).short.getRegs(), 0..) |r, i| op0_locks[i] = cg.register_manager.lockReg(r);
-        defer for (op0_locks) |maybe_lock| if (maybe_lock) |l| cg.register_manager.unlockReg(l);
-
-        const gp_no_rax = comptime s: {
-            var set = abi.RegisterClass.gp;
-            set.unset(RegisterManager.indexOfRegIntoTracked(.rax).?);
-            break :s set;
-        };
-        const rhs_temp = try cg.tempAllocReg(.u64, gp_no_rax);
-        const reg = rhs_temp.tracking(cg).short.register.to64();
-        try cg.genSetReg(reg, .u64, ops[1].tracking(cg).short, .{});
-        if (ops[1].index != ops[0].index and ops[1].tracking(cg).short != .dead) try ops[1].die(cg);
-        ops[1] = rhs_temp;
-        break :blk reg;
-    };
-
-    // Place ops[0] into rax -> res_lo.
-    var res_lo: Temp = undefined;
-    {
-        const rhs_lock = if (rhs_reg != .rax) cg.register_manager.lockReg(rhs_reg) else null;
-        defer if (rhs_lock) |l| cg.register_manager.unlockReg(l);
-
-        const op0_short = ops[0].tracking(cg).short;
-        const op0_in_rax = op0_short == .register and op0_short.register.to64() == .rax;
-        if (op0_in_rax and ops[0].unwrap(cg) == .temp) {
-            res_lo = ops[0];
-        } else {
-            var op0_locks: [4]?RegisterLock = .{ null, null, null, null };
-            if (!op0_in_rax) {
-                for (op0_short.getRegs(), 0..) |r, i| {
-                    if (r.to64() != rhs_reg) op0_locks[i] = cg.register_manager.lockReg(r);
-                }
-            }
-            defer for (op0_locks) |maybe_lock| if (maybe_lock) |l| cg.register_manager.unlockReg(l);
-
-            const temp_index = cg.next_temp_index;
-            try cg.register_manager.getReg(.rax, temp_index.toIndex());
-            temp_index.tracking(cg).* = .init(.{ .register = .rax });
-            cg.temp_type[@backingInt(temp_index)] = .u64;
-            cg.next_temp_index = @fromBackingInt(@intCast(@backingInt(temp_index) + 1));
-            res_lo = .{ .index = temp_index.toIndex() };
-
-            // If op0 was live in rax, getReg(.rax) spilled it while preserving rax's value.
-            if (!op0_in_rax) {
-                try cg.genSetReg(.rax, .u64, ops[0].tracking(cg).short, .{});
-            }
-            // Free dying ops[0] immediately so its register (e.g. rdx) isn't spilled by getReg(.rdx).
-            if (ops[0].index != ops[1].index and ops[0].tracking(cg).short != .dead) {
-                try ops[0].die(cg);
-            }
-        }
-    }
-
-    // Allocate rdx -> res_hi (reusing ops[1] in-place if it's a dying temp in rdx!).
-    var res_hi: Temp = undefined;
-    {
-        const rax_lock = cg.register_manager.lockReg(.rax);
-        defer if (rax_lock) |l| cg.register_manager.unlockReg(l);
-
-        if (rhs_reg == .rdx and ops[1].unwrap(cg) == .temp) {
-            res_hi = ops[1];
-        } else {
-            const rhs_lock = if (rhs_reg != .rdx and rhs_reg != .rax) cg.register_manager.lockReg(rhs_reg) else null;
-            defer if (rhs_lock) |l| cg.register_manager.unlockReg(l);
-
-            const temp_index = cg.next_temp_index;
-            try cg.register_manager.getReg(.rdx, temp_index.toIndex());
-            temp_index.tracking(cg).* = .init(.{ .register = .rdx });
-            cg.temp_type[@backingInt(temp_index)] = .u64;
-            cg.next_temp_index = @fromBackingInt(@intCast(@backingInt(temp_index) + 1));
-            res_hi = .{ .index = temp_index.toIndex() };
-        }
-    }
-
-    try cg.spillEflagsIfOccupied();
-    try cg.asmRegister(.{ ._, .mul }, rhs_reg);
-
-    for (ops) |op_temp| {
-        if (op_temp.index == res_lo.index or op_temp.index == res_hi.index) continue;
-        if (op_temp.tracking(cg).short != .dead) try op_temp.die(cg);
-    }
-    if (a_dies) {
-        if (a_ref.toIndexAllowNone()) |a_inst| try cg.processDeath(a_inst, .{});
-    }
-    if (b_dies) {
-        if (b_ref.toIndexAllowNone()) |b_inst| try cg.processDeath(b_inst, .{});
-    }
-
-    try cg.inst_tracking.ensureUnusedCapacity(cg.gpa, 2);
-    if (lo_trunc) |lo_inst| {
-        try res_lo.finish(lo_inst, &.{}, &.{}, cg);
-    } else {
-        try res_lo.die(cg);
-    }
-    try res_hi.finish(hi_trunc, &.{}, &.{}, cg);
-    body_i.* = end_idx;
-    return true;
-}
-
-/// Fuses `(x << S) | (x >> (W - S))` (or `(x >> R) | (x << (W - R))`) on `u32`/`u64`
-/// into a single `rorx` (BMI2) or `ror` instruction (LLVM `matchFunnelShift`).
-fn tryFuseRotate(cg: *CodeGen, body: []const Air.Inst.Index, body_i: *usize) InnerError!bool {
-    const zcu = cg.pt.zcu;
-    const ip = &zcu.intern_pool;
-    const air_tags = cg.air.instructions.items(.tag);
-    const air_datas = cg.air.instructions.items(.data);
-
-    const nextActive = struct {
-        fn find(c: *const CodeGen, b: []const Air.Inst.Index, start: usize, tags: []const Air.Inst.Tag, intern_pool: *const InternPool) ?usize {
-            var k = start;
-            while (k < b.len) : (k += 1) {
-                const ix = b[k];
-                if (tags[@backingInt(ix)] == .dbg_empty_stmt or tags[@backingInt(ix)] == .dbg_stmt) continue;
-                if (c.liveness.isUnused(ix) and !c.air.mustLower(ix, intern_pool)) continue;
-                return k;
-            }
-            return null;
-        }
-    }.find;
-
-    const getShiftConst = struct {
-        fn get(ref: Air.Inst.Ref, z: *const Zcu) ?u16 {
-            const ip_idx = ref.toInterned() orelse return null;
-            const val = Value.fromInterned(ip_idx);
-            if (val.isUndef(z)) return null;
-            var space: Value.BigIntSpace = undefined;
-            const big = val.toBigInt(&space, z);
-            if (!big.positive) return null;
-            return big.toInt(u16) catch null;
-        }
-    }.get;
-
-    const s1_inst = body[body_i.*];
-    if (cg.liveness.isUnused(s1_inst)) return false;
-    const s1_tag = air_tags[@backingInt(s1_inst)];
-    const s1_is_shl = s1_tag == .shl or s1_tag == .shl_exact;
-    const s1_is_shr = s1_tag == .shr or s1_tag == .shr_exact;
-    if (!s1_is_shl and !s1_is_shr) return false;
-
-    const s1_bin = air_datas[@backingInt(s1_inst)].bin_op;
-    const x_ref = s1_bin.lhs;
-    const x_ty = cg.typeOf(x_ref);
-    if (x_ty.zigTypeTag(zcu) != .int) return false;
-    const info = x_ty.intInfo(zcu);
-    if (info.signedness != .unsigned) return false;
-    if (info.bits != 32 and !(info.bits == 64 and cg.target.cpu.arch == .x86_64)) return false;
-
-    const c1 = getShiftConst(s1_bin.rhs, zcu) orelse return false;
-    if (c1 == 0 or c1 >= info.bits) return false;
-
-    const s2_pos = nextActive(cg, body, body_i.* + 1, air_tags, ip) orelse return false;
-    const s2_inst = body[s2_pos];
-    if (cg.liveness.isUnused(s2_inst)) return false;
-    const s2_tag = air_tags[@backingInt(s2_inst)];
-    const s2_is_shl = s2_tag == .shl or s2_tag == .shl_exact;
-    const s2_is_shr = s2_tag == .shr or s2_tag == .shr_exact;
-    if (s1_is_shl and !s2_is_shr) return false;
-    if (s1_is_shr and !s2_is_shl) return false;
-
-    const s2_bin = air_datas[@backingInt(s2_inst)].bin_op;
-    if (s2_bin.lhs != x_ref) return false;
-    const c2 = getShiftConst(s2_bin.rhs, zcu) orelse return false;
-    if (c2 == 0 or c1 + c2 != info.bits) return false;
-
-    const or_pos = nextActive(cg, body, s2_pos + 1, air_tags, ip) orelse return false;
-    const or_inst = body[or_pos];
-    if (air_tags[@backingInt(or_inst)] != .bit_or or cg.liveness.isUnused(or_inst)) return false;
-    const or_bin = air_datas[@backingInt(or_inst)].bin_op;
-    if (!((or_bin.lhs == s1_inst.toRef() and or_bin.rhs == s2_inst.toRef()) or
-        (or_bin.lhs == s2_inst.toRef() and or_bin.rhs == s1_inst.toRef()))) return false;
-    if (!cg.liveness.operandDies(or_inst, 0) or !cg.liveness.operandDies(or_inst, 1)) return false;
-
-    const ror_amt: u8 = @intCast(if (s1_is_shr) c1 else c2);
-    const x_dies = cg.liveness.operandDies(s1_inst, 0) or cg.liveness.operandDies(s2_inst, 0);
-
-    var src_temp = try cg.tempFromOperand(x_ref, x_dies);
-    if (cg.hasFeature(.bmi2)) {
-        while (try src_temp.toRegClass(false, .general_purpose, cg)) {}
-        const src_reg = src_temp.tracking(cg).short.register;
-        const sized_src = if (info.bits == 64) src_reg.to64() else src_reg.to32();
-        var dst_temp = if (x_dies and src_temp.unwrap(cg) == .temp)
-            src_temp
-        else blk: {
-            const src_lock = cg.register_manager.lockReg(src_reg);
-            defer if (src_lock) |l| cg.register_manager.unlockReg(l);
-            break :blk try cg.tempAllocReg(x_ty, abi.RegisterClass.gp);
-        };
-        const dst_reg = dst_temp.tracking(cg).short.register;
-        const sized_dst = if (info.bits == 64) dst_reg.to64() else dst_reg.to32();
-        try cg.asmRegisterRegisterImmediate(.{ ._rx, .ro }, sized_dst, sized_src, .u(ror_amt));
-        if (src_temp.index != dst_temp.index and src_temp.tracking(cg).short != .dead) {
-            try src_temp.die(cg);
-        }
-        if (x_dies) {
-            if (x_ref.toIndexAllowNone()) |x_inst| try cg.processDeath(x_inst, .{});
-        }
-        try cg.inst_tracking.ensureUnusedCapacity(cg.gpa, 1);
-        try dst_temp.finish(or_inst, &.{}, &.{}, cg);
-    } else {
-        while (try src_temp.toRegClass(true, .general_purpose, cg)) {}
-        const dst_reg = src_temp.tracking(cg).short.register;
-        const sized_dst = if (info.bits == 64) dst_reg.to64() else dst_reg.to32();
-        try cg.spillEflagsIfOccupied();
-        try cg.asmRegisterImmediate(.{ ._r, .ro }, sized_dst, .u(ror_amt));
-        if (x_dies) {
-            if (x_ref.toIndexAllowNone()) |x_inst| try cg.processDeath(x_inst, .{});
-        }
-        try cg.inst_tracking.ensureUnusedCapacity(cg.gpa, 1);
-        try src_temp.finish(or_inst, &.{}, &.{}, cg);
-    }
-
-    body_i.* = or_pos;
-    return true;
-}
-
-/// Fuses `wrap_errunion_payload` / `wrap_errunion_err` immediately followed by
-/// `ret` / `ret_safe` when returning via hidden pointer (`.indirect`), writing
-/// payload and error tag directly into `ret_ptr` without a stack temporary or STLF copy.
-fn tryFuseWrapErrUnionRet(cg: *CodeGen, body: []const Air.Inst.Index, body_i: *usize) InnerError!bool {
-    const zcu = cg.pt.zcu;
-    const air_tags = cg.air.instructions.items(.tag);
-    const air_datas = cg.air.instructions.items(.data);
-
-    const inst = body[body_i.*];
-    const inst_tag = air_tags[@backingInt(inst)];
-    if (inst_tag != .wrap_errunion_payload and inst_tag != .wrap_errunion_err) return false;
-
-    const reg_off = switch (cg.ret_mcv.short) {
-        .indirect => |ro| ro,
-        else => return false,
-    };
-
-    var next_i = body_i.* + 1;
-    while (next_i < body.len and (air_tags[@backingInt(body[next_i])] == .dbg_empty_stmt or air_tags[@backingInt(body[next_i])] == .dbg_stmt)) : (next_i += 1) {}
-    if (next_i >= body.len) return false;
-
-    const ret_inst = body[next_i];
-    const ret_tag = air_tags[@backingInt(ret_inst)];
-    if (ret_tag != .ret and ret_tag != .ret_safe) return false;
-    if (air_datas[@backingInt(ret_inst)].un_op != inst.toRef()) return false;
-    if (!cg.liveness.operandDies(ret_inst, 0)) return false;
-
-    const ty_op = air_datas[@backingInt(inst)].ty_op;
-    const eu_ty = ty_op.ty;
-    const safety = (ret_tag == .ret_safe);
-
-    try cg.register_manager.getReg(reg_off.reg, null);
-    const lock = cg.register_manager.lockRegAssumeUnused(reg_off.reg);
-    defer cg.register_manager.unlockReg(lock);
-
-    try cg.genSetReg(reg_off.reg, .usize, cg.ret_mcv.long, .{});
-
-    if (inst_tag == .wrap_errunion_payload) {
-        const eu_err_ty = eu_ty.errorUnionSet(zcu);
-        const eu_pl_ty = cg.typeOf(ty_op.operand);
-        const eu_err_off: i32 = reg_off.off + @as(i32, @intCast(codegen.errUnionErrorOffset(eu_pl_ty, zcu)));
-        const eu_pl_off: i32 = reg_off.off + @as(i32, @intCast(codegen.errUnionPayloadOffset(eu_pl_ty, zcu)));
-        if (eu_pl_ty.hasRuntimeBits(zcu)) {
-            try cg.genSetMem(
-                .{ .reg = reg_off.reg },
-                eu_pl_off,
-                eu_pl_ty,
-                .{ .air_ref = ty_op.operand },
-                .{ .safety = safety },
-            );
-        }
-        try cg.genSetMem(
-            .{ .reg = reg_off.reg },
-            eu_err_off,
-            eu_err_ty,
-            .{ .immediate = 0 },
-            .{},
-        );
-    } else {
-        const eu_pl_ty = eu_ty.errorUnionPayload(zcu);
-        const eu_err_ty = cg.typeOf(ty_op.operand);
-        const eu_err_off: i32 = reg_off.off + @as(i32, @intCast(codegen.errUnionErrorOffset(eu_pl_ty, zcu)));
-        try cg.genSetMem(
-            .{ .reg = reg_off.reg },
-            eu_err_off,
-            eu_err_ty,
-            .{ .air_ref = ty_op.operand },
-            .{ .safety = safety },
-        );
-    }
-
-    cg.ret_mcv.liveOut(cg, ret_inst);
-
-    if (cg.err_ret_trace_reg != .none) {
-        if (cg.inst_tracking.getPtr(err_ret_trace_index)) |err_ret_trace| {
-            if (switch (err_ret_trace.short) {
-                .register => |reg| cg.err_ret_trace_reg != reg,
-                else => true,
-            }) try cg.genSetReg(cg.err_ret_trace_reg, .usize, err_ret_trace.short, .{});
-            err_ret_trace.liveOut(cg, err_ret_trace_index);
-        }
-    }
-
-    if (cg.liveness.operandDies(inst, 0)) {
-        if (ty_op.operand.toIndexAllowNone()) |op_inst| {
-            try cg.processDeath(op_inst, .{});
-        }
-    }
-    try cg.finishAir(ret_inst, .unreach, .{ .none, .none, .none });
-
-    const jmp_reloc = try cg.asmJmpReloc(undefined);
-    try cg.epilogue_relocs.append(cg.gpa, jmp_reloc);
-    body_i.* = next_i;
-    return true;
-}
-
-/// Fuses a single-use non-volatile aggregate `.load` (9..=32 bytes) immediately followed
-/// by `.store` / `.store_safe` into an overlap-safe register-buffered copy (load all
-/// chunks into registers first, then store all chunks), eliminating stack temporaries
-/// and STLF stalls.
-fn tryFuseLoadStore(cg: *CodeGen, body: []const Air.Inst.Index, body_i: *usize) InnerError!bool {
-    if (cg.target.cpu.arch != .x86_64) return false;
-    const zcu = cg.pt.zcu;
-    const air_tags = cg.air.instructions.items(.tag);
-    const air_datas = cg.air.instructions.items(.data);
-
-    const load_inst = body[body_i.*];
-    if (air_tags[@backingInt(load_inst)] != .load) return false;
-    if (cg.liveness.isUnused(load_inst)) return false;
-
-    const ty_op = air_datas[@backingInt(load_inst)].ty_op;
-    if (ty_op.operand.toIndex()) |src_idx| {
-        if (cg.reg_allocs.contains(src_idx)) return false;
-    }
-    const src_ptr_ty = cg.typeOf(ty_op.operand);
-    if (src_ptr_ty.isVolatilePtr(zcu)) return false;
-    if (src_ptr_ty.ptrInfo(zcu).flags.vector_index != .none) return false;
-
-    const val_ty = ty_op.ty;
-    if (!val_ty.hasRuntimeBits(zcu)) return false;
-    const abi_size = val_ty.abiSize(zcu);
-    if (abi_size <= 8 or abi_size > 256) return false;
-    if (abi_size > 16 and abi_size <= 32 and !cg.hasFeature(.sse2)) return false;
-
-    var next_i = body_i.* + 1;
-    while (next_i < body.len and (air_tags[@backingInt(body[next_i])] == .dbg_empty_stmt or air_tags[@backingInt(body[next_i])] == .dbg_stmt)) : (next_i += 1) {}
-    if (next_i >= body.len) return false;
-
-    // Zig AIR for `var copy = x.*;` often emits: `%v = load(%x); %copy = alloc; store(%copy, %v)`.
-    var hoisted_alloc: ?Air.Inst.Index = null;
-    if (air_tags[@backingInt(body[next_i])] == .alloc) {
-        hoisted_alloc = body[next_i];
-        next_i += 1;
-        while (next_i < body.len and (air_tags[@backingInt(body[next_i])] == .dbg_empty_stmt or air_tags[@backingInt(body[next_i])] == .dbg_stmt)) : (next_i += 1) {}
-        if (next_i >= body.len) return false;
-    }
-
-    const store_inst = body[next_i];
-    const store_tag = air_tags[@backingInt(store_inst)];
-    if (store_tag != .store and store_tag != .store_safe) return false;
-
-    const bin_op = air_datas[@backingInt(store_inst)].bin_op;
-    if (bin_op.rhs != load_inst.toRef()) return false;
-    if (bin_op.lhs == load_inst.toRef()) return false;
-    if (!cg.liveness.operandDies(store_inst, 1)) return false;
-
-    if (hoisted_alloc) |ha| {
-        if (bin_op.lhs != ha.toRef()) return false;
-    }
-    if (bin_op.lhs.toIndex()) |dst_idx| {
-        if (cg.reg_allocs.contains(dst_idx)) return false;
-    }
-    const dst_ptr_ty = cg.typeOf(bin_op.lhs);
-    if (dst_ptr_ty.isVolatilePtr(zcu)) return false;
-    if (dst_ptr_ty.ptrInfo(zcu).flags.vector_index != .none) return false;
-
-    // For >32B aggregates, we cannot buffer the whole copy in registers, so only fuse
-    // when src and dst are provably non-overlapping stack slots (or a fresh hoisted alloc).
-    if (abi_size > 32) {
-        const src_mcv = try cg.resolveInst(ty_op.operand);
-        switch (src_mcv) {
-            .lea_frame, .register, .lea_uav, .lea_nav, .lea_lazy_sym, .register_offset => {},
-            else => return false,
-        }
-        const src_is_frame = (src_mcv == .lea_frame);
-        const dst_frame_addr: @FieldType(MCValue, "lea_frame") = if (hoisted_alloc) |ha| frame_blk: {
-            try cg.inst_tracking.ensureUnusedCapacity(cg.gpa, 2);
-            const frame_index = try cg.allocFrameIndex(.init(.{
-                .size = abi_size,
-                .alignment = dst_ptr_ty.ptrAlignment(zcu),
-            }));
-            const frame_addr: @FieldType(MCValue, "lea_frame") = .{ .index = frame_index };
-            const alloc_mcv: MCValue = .{ .lea_frame = frame_addr };
-            tracking_log.debug("{f} => {f} (birth hoisted load-store alloc)", .{ ha, alloc_mcv });
-            cg.inst_tracking.putAssumeCapacityNoClobber(ha, .init(alloc_mcv));
-            break :frame_blk frame_addr;
-        } else frame_blk: {
-            if (!src_is_frame) return false;
-            const dst_mcv = try cg.resolveInst(bin_op.lhs);
-            const dst_fa = switch (dst_mcv) {
-                .lea_frame => |fa| fa,
-                else => return false,
-            };
-            if (dst_fa.index == src_mcv.lea_frame.index) return false;
-            break :frame_blk dst_fa;
-        };
-
-        const src_lock = if (src_mcv.getReg()) |r| cg.register_manager.lockReg(r) else null;
-        defer if (src_lock) |l| cg.register_manager.unlockReg(l);
-        try cg.genCopy(val_ty, .{ .load_frame = dst_frame_addr }, src_mcv.deref(), .{});
-        if (cg.liveness.operandDies(load_inst, 0)) {
-            if (ty_op.operand.toIndexAllowNone()) |src_inst| try cg.processDeath(src_inst, .{});
-        }
-        if (cg.liveness.operandDies(store_inst, 0)) {
-            if (bin_op.lhs.toIndexAllowNone()) |dst_inst| try cg.processDeath(dst_inst, .{});
-        }
-        body_i.* = next_i;
-        return true;
-    }
-
-    if (hoisted_alloc) |ha| {
-        try cg.inst_tracking.ensureUnusedCapacity(cg.gpa, 2);
-        const frame_index = try cg.allocFrameIndex(.init(.{
-            .size = abi_size,
-            .alignment = dst_ptr_ty.ptrAlignment(zcu),
-        }));
-        const alloc_mcv: MCValue = .{ .lea_frame = .{ .index = frame_index } };
-        tracking_log.debug("{f} => {f} (birth hoisted load-store alloc)", .{ ha, alloc_mcv });
-        cg.inst_tracking.putAssumeCapacityNoClobber(ha, .init(alloc_mcv));
-    }
-
-    // Self-copy (`p.* = p.*`) of non-volatile memory is a pure no-op.
-    if (ty_op.operand == bin_op.lhs) {
-        if (cg.liveness.operandDies(load_inst, 0) or cg.liveness.operandDies(store_inst, 0)) {
-            if (ty_op.operand.toIndexAllowNone()) |ptr_inst| {
-                try cg.processDeath(ptr_inst, .{});
-            }
-        }
-        body_i.* = next_i;
-        return true;
-    }
-
-    const src_dies = cg.liveness.operandDies(load_inst, 0);
-    const dst_dies = cg.liveness.operandDies(store_inst, 0);
-    var src_temp = try cg.tempFromOperand(ty_op.operand, src_dies);
-    var dst_temp = try cg.tempFromOperand(bin_op.lhs, dst_dies);
-
-    while (true) {
-        if (try src_temp.toRegClass(false, .general_purpose, cg)) continue;
-        if (try dst_temp.toRegClass(false, .general_purpose, cg)) continue;
-        break;
-    }
-    const src_reg = src_temp.tracking(cg).short.register.to64();
-    const dst_reg = dst_temp.tracking(cg).short.register.to64();
-
-    {
-        const src_lock = cg.register_manager.lockReg(src_reg);
-        defer if (src_lock) |lock| cg.register_manager.unlockReg(lock);
-        const dst_lock = if (dst_reg != src_reg) cg.register_manager.lockReg(dst_reg) else null;
-        defer if (dst_lock) |lock| cg.register_manager.unlockReg(lock);
-
-        if (abi_size == 32 and cg.hasFeature(.avx)) {
-            const v0 = try cg.register_manager.allocReg(null, abi.RegisterClass.sse);
-            defer cg.register_manager.freeReg(v0);
-            try cg.asmRegisterMemory(.{ .v_dqu, .mov }, v0.to256(), .{
-                .base = .{ .reg = src_reg },
-                .mod = .{ .rm = .{ .size = .yword } },
-            });
-            try cg.asmMemoryRegister(.{ .v_dqu, .mov }, .{
-                .base = .{ .reg = dst_reg },
-                .mod = .{ .rm = .{ .size = .yword } },
-            }, v0.to256());
-        } else if (abi_size == 16 and cg.hasFeature(.sse2)) {
-            const tag: Mir.Inst.FixedTag = if (cg.hasFeature(.avx)) .{ .v_dqu, .mov } else .{ ._dqu, .mov };
-            const v0 = try cg.register_manager.allocReg(null, abi.RegisterClass.sse);
-            defer cg.register_manager.freeReg(v0);
-            try cg.asmRegisterMemory(tag, v0.to128(), .{
-                .base = .{ .reg = src_reg },
-                .mod = .{ .rm = .{ .size = .xword } },
-            });
-            try cg.asmMemoryRegister(tag, .{
-                .base = .{ .reg = dst_reg },
-                .mod = .{ .rm = .{ .size = .xword } },
-            }, v0.to128());
-        } else if (abi_size >= 17 and abi_size <= 32) {
-            const tag: Mir.Inst.FixedTag = if (cg.hasFeature(.avx)) .{ .v_dqu, .mov } else .{ ._dqu, .mov };
-            const tail_off: i32 = @intCast(abi_size - 16);
-            const v0 = try cg.register_manager.allocReg(null, abi.RegisterClass.sse);
-            defer cg.register_manager.freeReg(v0);
-            const v0_lock = cg.register_manager.lockReg(v0);
-            const v1 = try cg.register_manager.allocReg(null, abi.RegisterClass.sse);
-            if (v0_lock) |lock| cg.register_manager.unlockReg(lock);
-            defer cg.register_manager.freeReg(v1);
-
-            // Load both chunks before storing either so arbitrary src/dst overlap is safe.
-            try cg.asmRegisterMemory(tag, v0.to128(), .{
-                .base = .{ .reg = src_reg },
-                .mod = .{ .rm = .{ .size = .xword } },
-            });
-            try cg.asmRegisterMemory(tag, v1.to128(), .{
-                .base = .{ .reg = src_reg },
-                .mod = .{ .rm = .{ .size = .xword, .disp = tail_off } },
-            });
-            try cg.asmMemoryRegister(tag, .{
-                .base = .{ .reg = dst_reg },
-                .mod = .{ .rm = .{ .size = .xword } },
-            }, v0.to128());
-            try cg.asmMemoryRegister(tag, .{
-                .base = .{ .reg = dst_reg },
-                .mod = .{ .rm = .{ .size = .xword, .disp = tail_off } },
-            }, v1.to128());
-        } else {
-            // 9..=16 bytes via two overlapping qword GPR loads then stores.
-            const tail_off: i32 = @intCast(abi_size - 8);
-            const g0 = try cg.register_manager.allocReg(null, abi.RegisterClass.gp);
-            defer cg.register_manager.freeReg(g0);
-            const g0_lock = cg.register_manager.lockReg(g0);
-            const g1 = try cg.register_manager.allocReg(null, abi.RegisterClass.gp);
-            if (g0_lock) |lock| cg.register_manager.unlockReg(lock);
-            defer cg.register_manager.freeReg(g1);
-
-            try cg.asmRegisterMemory(.{ ._, .mov }, g0.to64(), .{
-                .base = .{ .reg = src_reg },
-                .mod = .{ .rm = .{ .size = .qword } },
-            });
-            try cg.asmRegisterMemory(.{ ._, .mov }, g1.to64(), .{
-                .base = .{ .reg = src_reg },
-                .mod = .{ .rm = .{ .size = .qword, .disp = tail_off } },
-            });
-            try cg.asmMemoryRegister(.{ ._, .mov }, .{
-                .base = .{ .reg = dst_reg },
-                .mod = .{ .rm = .{ .size = .qword } },
-            }, g0.to64());
-            try cg.asmMemoryRegister(.{ ._, .mov }, .{
-                .base = .{ .reg = dst_reg },
-                .mod = .{ .rm = .{ .size = .qword, .disp = tail_off } },
-            }, g1.to64());
-        }
-    }
-
-    if (src_temp.tracking(cg).short != .dead) try src_temp.die(cg);
-    if (dst_temp.tracking(cg).short != .dead) try dst_temp.die(cg);
-    if (src_dies) {
-        if (ty_op.operand.toIndexAllowNone()) |src_inst| {
-            try cg.processDeath(src_inst, .{});
-        }
-    }
-    if (dst_dies) {
-        if (bin_op.lhs.toIndexAllowNone()) |dst_inst| {
-            try cg.processDeath(dst_inst, .{});
-        }
-    }
-    body_i.* = next_i;
-    return true;
-}
-
-/// Returns true if `body` may reference `target_inst` (conservatively returns true
-/// for any unrecognized AIR tag so `tryFuseBlockStore` is 100% sound).
-fn bodyMayReferenceInst(cg: *const CodeGen, body: []const Air.Inst.Index, target_inst: Air.Inst.Index) bool {
-    const zcu = cg.pt.zcu;
-    const ip = &zcu.intern_pool;
-    const air_tags = cg.air.instructions.items(.tag);
-    const air_datas = cg.air.instructions.items(.data);
-    const target_ref = target_inst.toRef();
-
-    for (body) |inst| {
-        const idx = @backingInt(inst);
-        switch (air_tags[idx]) {
-            .arg, .alloc, .ret_ptr, .breakpoint, .dbg_stmt, .dbg_empty_stmt, .unreach, .trap, .repeat, .ret_addr, .frame_addr, .wasm_memory_size => {},
-            .add,
-            .add_optimized,
-            .add_wrap,
-            .add_sat,
-            .sub,
-            .sub_optimized,
-            .sub_wrap,
-            .sub_sat,
-            .mul,
-            .mul_optimized,
-            .mul_wrap,
-            .mul_sat,
-            .div_float,
-            .div_float_optimized,
-            .div_trunc,
-            .div_trunc_optimized,
-            .div_floor,
-            .div_floor_optimized,
-            .div_exact,
-            .div_exact_optimized,
-            .rem,
-            .rem_optimized,
-            .mod,
-            .mod_optimized,
-            .bit_and,
-            .bit_or,
-            .xor,
-            .shl,
-            .shl_exact,
-            .shl_sat,
-            .shr,
-            .shr_exact,
-            .min,
-            .max,
-            .cmp_lt,
-            .cmp_lt_optimized,
-            .cmp_lte,
-            .cmp_lte_optimized,
-            .cmp_eq,
-            .cmp_eq_optimized,
-            .cmp_gte,
-            .cmp_gte_optimized,
-            .cmp_gt,
-            .cmp_gt_optimized,
-            .cmp_neq,
-            .cmp_neq_optimized,
-            .store,
-            .store_safe,
-            .set_union_tag,
-            .memcpy,
-            .memmove,
-            .memset,
-            .memset_safe,
-            .array_elem_val,
-            .slice_elem_val,
-            .ptr_elem_val,
-            => {
-                const o = air_datas[idx].bin_op;
-                if (o.lhs == target_ref or o.rhs == target_ref) return true;
-            },
-            .load,
-            .bit_cast,
-            .int_cast,
-            .int_cast_safe,
-            .trunc,
-            .not,
-            .neg,
-            .neg_optimized,
-            .abs,
-            .clz,
-            .ctz,
-            .popcount,
-            .byte_swap,
-            .bit_reverse,
-            .fpext,
-            .fptrunc,
-            .int_from_float,
-            .int_from_float_optimized,
-            .float_from_int,
-            .optional_payload,
-            .optional_payload_ptr,
-            .optional_payload_ptr_set,
-            .wrap_optional,
-            .unwrap_errunion_payload,
-            .unwrap_errunion_err,
-            .unwrap_errunion_payload_ptr,
-            .unwrap_errunion_err_ptr,
-            .wrap_errunion_payload,
-            .wrap_errunion_err,
-            .errunion_payload_ptr_set,
-            .get_union_tag,
-            .slice_len,
-            .slice_ptr,
-            .array_to_slice,
-            .struct_field_ptr_index_0,
-            .struct_field_ptr_index_1,
-            .struct_field_ptr_index_2,
-            .struct_field_ptr_index_3,
-            .addrspace_cast,
-            .err_return_trace,
-            .set_err_return_trace,
-            => {
-                if (air_datas[idx].ty_op.operand == target_ref) return true;
-            },
-            .is_null,
-            .is_non_null,
-            .is_null_ptr,
-            .is_non_null_ptr,
-            .is_err,
-            .is_non_err,
-            .is_err_ptr,
-            .is_non_err_ptr,
-            .ret,
-            .ret_safe,
-            .ret_load,
-            .error_name,
-            .c_va_start,
-            => {
-                if (air_datas[idx].un_op == target_ref) return true;
-            },
-            .br => {
-                if (air_datas[idx].br.operand == target_ref) return true;
-            },
-            .ptr_add, .ptr_sub, .ptr_elem_ptr, .slice_elem_ptr, .slice => {
-                const o = cg.air.extraData(Air.Bin, air_datas[idx].ty_pl.payload).data;
-                if (o.lhs == target_ref or o.rhs == target_ref) return true;
-            },
-            .struct_field_ptr, .agg_field_val => {
-                const o = cg.air.extraData(Air.StructField, air_datas[idx].ty_pl.payload).data;
-                if (o.struct_operand == target_ref) return true;
-            },
-            .union_init => {
-                const o = cg.air.extraData(Air.UnionInit, air_datas[idx].ty_pl.payload).data;
-                if (o.init == target_ref) return true;
-            },
-            .aggregate_init => {
-                const ty_pl = air_datas[idx].ty_pl;
-                const len: usize = @intCast(ty_pl.ty.arrayLenIp(ip));
-                const elems: []const Air.Inst.Ref = @ptrCast(cg.air.extra.items[ty_pl.payload..][0..len]);
-                for (elems) |elem| if (elem == target_ref) return true;
-            },
-            .call, .call_always_tail, .call_never_tail, .call_never_inline => {
-                const call = cg.air.unwrapCall(inst);
-                if (call.callee == target_ref) return true;
-                for (call.args) |arg| if (arg == target_ref) return true;
-            },
-            .block, .loop => {
-                if (cg.bodyMayReferenceInst(cg.air.unwrapBlock(inst).body, target_inst)) return true;
-            },
-            .dbg_inline_block => {
-                if (cg.bodyMayReferenceInst(cg.air.unwrapDbgBlock(inst).body, target_inst)) return true;
-            },
-            .cond_br => {
-                const cb = cg.air.unwrapCondBr(inst);
-                if (cb.condition == target_ref) return true;
-                if (cg.bodyMayReferenceInst(cb.then_body, target_inst)) return true;
-                if (cg.bodyMayReferenceInst(cb.else_body, target_inst)) return true;
-            },
-            .@"try", .try_cold => {
-                const t = cg.air.unwrapTry(inst);
-                if (t.error_union == target_ref) return true;
-                if (cg.bodyMayReferenceInst(t.else_body, target_inst)) return true;
-            },
-            .try_ptr, .try_ptr_cold => {
-                const t = cg.air.unwrapTryPtr(inst);
-                if (t.error_union_ptr == target_ref) return true;
-                if (cg.bodyMayReferenceInst(t.else_body, target_inst)) return true;
-            },
-            .switch_br, .loop_switch_br => {
-                const sw = cg.air.unwrapSwitch(inst);
-                if (sw.operand == target_ref) return true;
-                var it = sw.iterateCases();
-                while (it.next()) |case| {
-                    if (cg.bodyMayReferenceInst(case.body, target_inst)) return true;
-                }
-                const eb = it.elseBody();
-                if (eb.len > 0 and cg.bodyMayReferenceInst(eb, target_inst)) return true;
-            },
-            else => return true,
-        }
-    }
-    return false;
-}
-
-/// Fuses `.block` returning an aggregate (`abiSize > 8`) immediately followed by
-/// `.store(dst_alloc, block)` so every `.br` writes directly into `dst_alloc`'s stack
-/// frame, eliminating intermediate aggregate copies (e.g. 104B `Wyhash`, 16B slices).
-fn tryFuseBlockStore(cg: *CodeGen, body: []const Air.Inst.Index, body_i: *usize) InnerError!bool {
-    const zcu = cg.pt.zcu;
-    const air_tags = cg.air.instructions.items(.tag);
-    const air_datas = cg.air.instructions.items(.data);
-
-    const block_inst = body[body_i.*];
-    if (air_tags[@backingInt(block_inst)] != .block) return false;
-    if (cg.liveness.isUnused(block_inst)) return false;
-
-    const block_ty = cg.typeOfIndex(block_inst);
-    if (!block_ty.hasRuntimeBits(zcu)) return false;
-    if (block_ty.abiSize(zcu) <= 8) return false;
-
-    var next_i = body_i.* + 1;
-    while (next_i < body.len and (air_tags[@backingInt(body[next_i])] == .dbg_empty_stmt or air_tags[@backingInt(body[next_i])] == .dbg_stmt)) : (next_i += 1) {}
-    if (next_i >= body.len) return false;
-
-    // Zig AIR for `var x = block(...)` emits: `%blk = block; %x = alloc; store(%x, %blk)`.
-    var hoisted_alloc: ?Air.Inst.Index = null;
-    if (air_tags[@backingInt(body[next_i])] == .alloc) {
-        hoisted_alloc = body[next_i];
-        next_i += 1;
-        while (next_i < body.len and (air_tags[@backingInt(body[next_i])] == .dbg_empty_stmt or air_tags[@backingInt(body[next_i])] == .dbg_stmt)) : (next_i += 1) {}
-        if (next_i >= body.len) return false;
-    }
-
-    const store_inst = body[next_i];
-    const store_tag = air_tags[@backingInt(store_inst)];
-    if (store_tag != .store and store_tag != .store_safe) return false;
-
-    const bin_op = air_datas[@backingInt(store_inst)].bin_op;
-    if (bin_op.rhs != block_inst.toRef()) return false;
-    if (!cg.liveness.operandDies(store_inst, 1)) return false;
-
-    const dst_alloc_inst = bin_op.lhs.toIndex() orelse return false;
-    if (hoisted_alloc) |ha| {
-        if (dst_alloc_inst != ha) return false;
-    }
-    if (air_tags[@backingInt(dst_alloc_inst)] != .alloc) return false;
-    if (cg.reg_allocs.contains(dst_alloc_inst)) return false;
-    const dst_ptr_ty = cg.typeOf(bin_op.lhs);
-    if (dst_ptr_ty.isVolatilePtr(zcu)) return false;
-    if (dst_ptr_ty.ptrInfo(zcu).flags.vector_index != .none) return false;
-
-    const block = cg.air.unwrapBlock(block_inst);
-    const dst_frame_addr: @FieldType(MCValue, "lea_frame") = if (hoisted_alloc != null) frame_blk: {
-        // Fresh `.alloc` defined after `block` cannot be referenced inside `block`.
-        try cg.inst_tracking.ensureUnusedCapacity(cg.gpa, 2);
-        const frame_index = try cg.allocFrameIndex(.init(.{
-            .size = block_ty.abiSize(zcu),
-            .alignment = dst_ptr_ty.ptrAlignment(zcu),
-        }));
-        const frame_addr: @FieldType(MCValue, "lea_frame") = .{ .index = frame_index };
-        const alloc_mcv: MCValue = .{ .lea_frame = frame_addr };
-        tracking_log.debug("{f} => {f} (birth hoisted alloc)", .{ dst_alloc_inst, alloc_mcv });
-        cg.inst_tracking.putAssumeCapacityNoClobber(dst_alloc_inst, .init(alloc_mcv));
-        break :frame_blk frame_addr;
-    } else frame_blk: {
-        const dst_tracking = cg.inst_tracking.get(dst_alloc_inst) orelse return false;
-        const fa = switch (dst_tracking.short) {
-            .lea_frame => |fa| fa,
-            else => return false,
-        };
-        if (cg.bodyMayReferenceInst(block.body, dst_alloc_inst)) return false;
-        break :frame_blk fa;
-    };
-
-    if (!cg.mod.strip) try cg.asmPseudo(.pseudo_dbg_enter_block_none);
-    try cg.lowerBlockWithDest(block_inst, block.body, .{ .load_frame = dst_frame_addr });
-    if (!cg.mod.strip) try cg.asmPseudo(.pseudo_dbg_leave_block_none);
-
-    try cg.processDeath(block_inst, .{});
-    if (cg.liveness.operandDies(store_inst, 0)) {
-        try cg.processDeath(dst_alloc_inst, .{});
-    }
-    body_i.* = next_i;
-    return true;
-}
-
-/// Fuses `.load(T, local_alloc)` (`abiSize > 8`) immediately followed by `.br(block, loaded)`
-/// when `block` has a `store_dest`, copying directly from `local_alloc` to `store_dest`
-/// without allocating a stack temporary for the load.
-fn tryFuseLoadBr(cg: *CodeGen, body: []const Air.Inst.Index, body_i: *usize) InnerError!bool {
-    const zcu = cg.pt.zcu;
-    const air_tags = cg.air.instructions.items(.tag);
-    const air_datas = cg.air.instructions.items(.data);
-
-    const load_inst = body[body_i.*];
-    if (air_tags[@backingInt(load_inst)] != .load) return false;
-    if (cg.liveness.isUnused(load_inst)) return false;
-
-    const ty_op = air_datas[@backingInt(load_inst)].ty_op;
-    if (ty_op.operand.toIndex()) |src_idx| {
-        if (cg.reg_allocs.contains(src_idx)) return false;
-    }
-    const src_ptr_ty = cg.typeOf(ty_op.operand);
-    if (src_ptr_ty.isVolatilePtr(zcu)) return false;
-    if (src_ptr_ty.ptrInfo(zcu).flags.vector_index != .none) return false;
-
-    const val_ty = ty_op.ty;
-    if (!val_ty.hasRuntimeBits(zcu)) return false;
-    if (val_ty.abiSize(zcu) <= 8) return false;
-
-    var next_i = body_i.* + 1;
-    while (next_i < body.len and (air_tags[@backingInt(body[next_i])] == .dbg_empty_stmt or air_tags[@backingInt(body[next_i])] == .dbg_stmt)) : (next_i += 1) {}
-    if (next_i >= body.len) return false;
-
-    const br_inst = body[next_i];
-    if (air_tags[@backingInt(br_inst)] != .br) return false;
-    const br = air_datas[@backingInt(br_inst)].br;
-    if (br.operand != load_inst.toRef()) return false;
-    if (!cg.liveness.operandDies(br_inst, 0)) return false;
-
-    const block_data = cg.blocks.getPtr(br.block_inst) orelse return false;
-    const store_dest = block_data.store_dest orelse return false;
-
-    const src_mcv = try cg.resolveInst(ty_op.operand);
-    switch (src_mcv) {
-        .lea_frame, .register => {},
-        else => return false,
-    }
-
-    const src_lock = if (src_mcv.getReg()) |r| cg.register_manager.lockReg(r) else null;
-    defer if (src_lock) |l| cg.register_manager.unlockReg(l);
-    try cg.genCopy(val_ty, store_dest, src_mcv.deref(), .{});
-
-    if (cg.liveness.operandDies(load_inst, 0)) {
-        if (ty_op.operand.toIndex()) |src_idx| try cg.processDeath(src_idx, .{});
-    }
-
-    const block_tracking = cg.inst_tracking.getPtr(br.block_inst).?;
-    const first_br = block_data.relocs.items.len == 0;
-    if (first_br) {
-        block_tracking.* = .init(.none);
-        try cg.saveRetroactiveState(&block_data.state);
-    } else try cg.restoreState(block_data.state, &.{}, .{
-        .emit_instructions = true,
-        .update_tracking = false,
-        .resurrect = false,
-        .close_scope = false,
-    });
-
-    const jmp_reloc = try cg.asmJmpReloc(undefined);
-    try block_data.relocs.append(cg.gpa, jmp_reloc);
-    try cg.freeValue(block_tracking.short, .{ .emit_instructions = false });
-
-    body_i.* = next_i;
-    return true;
-}
-
-/// Fuses:
-/// 1. `load(pinned_alloc) -> add/sub/xor/and/or -> [optional mul_imm32] -> store(pinned_alloc, res)`
-/// 2. `add/sub/xor/and/or(pinned_load_alias, rhs) -> [optional mul_imm32] -> store(pinned_alloc, res)`
-/// into in-place ALU instructions on the pinned register (e.g. `add $1, %r12`, or
-/// `xor %eax, %r13d; imul $0x1000193, %r13d, %r13d`).
-fn tryFusePinnedRegRmw(cg: *CodeGen, body: []const Air.Inst.Index, body_i: *usize) InnerError!bool {
-    const zcu = cg.pt.zcu;
-    const air_tags = cg.air.instructions.items(.tag);
-    const air_datas = cg.air.instructions.items(.data);
-
-    const first_inst = body[body_i.*];
-    const first_tag = air_tags[@backingInt(first_inst)];
-
-    var load_inst_opt: ?Air.Inst.Index = null;
-    var alias_load_opt: ?Air.Inst.Index = null;
-    var op_i: usize = body_i.*;
-    var expected_ptr_opt: ?Air.Inst.Index = null;
-
-    if (first_tag == .load) {
-        if (cg.liveness.isUnused(first_inst)) return false;
-        const ty_op = air_datas[@backingInt(first_inst)].ty_op;
-        const ptr_inst = ty_op.operand.toIndex() orelse return false;
-        if (!cg.reg_allocs.contains(ptr_inst)) return false;
-        load_inst_opt = first_inst;
-        expected_ptr_opt = ptr_inst;
-        op_i = body_i.* + 1;
-        while (op_i < body.len and (air_tags[@backingInt(body[op_i])] == .dbg_empty_stmt or air_tags[@backingInt(body[op_i])] == .dbg_stmt)) : (op_i += 1) {}
-        if (op_i >= body.len) return false;
-    }
-
-    const op_inst = body[op_i];
-    if (cg.liveness.isUnused(op_inst)) return false;
-    const op_tag = air_tags[@backingInt(op_inst)];
-    if (op_tag == .ptr_add or op_tag == .ptr_sub) {
-        if (cg.target.cpu.arch != .x86_64) return false;
-        const ty_pl = air_datas[@backingInt(op_inst)].ty_pl;
-        const ptr_ty = ty_pl.ty;
-        if (ptr_ty.zigTypeTag(zcu) != .pointer or ptr_ty.ptrSize(zcu) == .slice) return false;
-        const elem_size = ptr_ty.childType(zcu).abiSize(zcu);
-        if (elem_size == 0) return false;
-        const extra = cg.air.extraData(Air.Bin, ty_pl.payload).data;
-        if (load_inst_opt) |load_inst| {
-            if (extra.lhs != load_inst.toRef() or !cg.liveness.operandDies(op_inst, 0)) return false;
-        } else {
-            const lhs_idx = extra.lhs.toIndex() orelse return false;
-            if (!cg.pinned_load_alias.contains(lhs_idx) or !cg.liveness.operandDies(op_inst, 0)) return false;
-            alias_load_opt = lhs_idx;
-        }
-        const rhs_ip = extra.rhs.toInterned() orelse return false;
-        const rhs_val = Value.fromInterned(rhs_ip);
-        if (rhs_val.isUndef(zcu)) return false;
-        const n_elems = rhs_val.toUnsignedInt(zcu);
-        const byte_off_u64 = std.math.mul(u64, n_elems, elem_size) catch return false;
-        const byte_off_i32 = std.math.cast(i32, byte_off_u64) orelse return false;
-
-        var store_i = op_i + 1;
-        while (store_i < body.len and (air_tags[@backingInt(body[store_i])] == .dbg_empty_stmt or air_tags[@backingInt(body[store_i])] == .dbg_stmt)) : (store_i += 1) {}
-        if (store_i >= body.len) return false;
-        const store_inst = body[store_i];
-        const store_tag = air_tags[@backingInt(store_inst)];
-        if (store_tag != .store and store_tag != .store_safe) return false;
-        const store_bin = air_datas[@backingInt(store_inst)].bin_op;
-        if (store_bin.rhs != op_inst.toRef() or !cg.liveness.operandDies(store_inst, 1)) return false;
-        const ptr_inst = store_bin.lhs.toIndex() orelse return false;
-        if (expected_ptr_opt) |ep| {
-            if (ptr_inst != ep) return false;
-        }
-        const pinned_reg = cg.reg_allocs.get(ptr_inst) orelse return false;
-        if (alias_load_opt) |alias_load| {
-            const alias_reg = cg.pinned_load_alias.get(alias_load) orelse return false;
-            if (alias_reg != pinned_reg) return false;
-        }
-        if (byte_off_i32 != 0) {
-            try cg.spillEflagsIfOccupied();
-            const ptr_mir_tag: Mir.Inst.FixedTag = if (op_tag == .ptr_add) .{ ._, .add } else .{ ._, .sub };
-            try cg.asmRegisterImmediate(ptr_mir_tag, pinned_reg.to64(), .s(byte_off_i32));
-        }
-        if (alias_load_opt) |alias_load| {
-            try cg.processDeath(alias_load, .{});
-        }
-        const load_kills_ptr = if (load_inst_opt) |li| cg.liveness.operandDies(li, 0) else false;
-        if (load_kills_ptr or cg.liveness.operandDies(store_inst, 0)) {
-            try cg.processDeath(ptr_inst, .{});
-        }
-        body_i.* = store_i;
-        return true;
-    }
-    const mir_tag: Mir.Inst.FixedTag = switch (op_tag) {
-        .add, .add_optimized, .add_wrap => .{ ._, .add },
-        .sub, .sub_optimized, .sub_wrap => .{ ._, .sub },
-        .bit_and => .{ ._, .@"and" },
-        .bit_or => .{ ._, .@"or" },
-        .xor => .{ ._, .xor },
-        else => return false,
-    };
-    const is_commutative = switch (op_tag) {
-        .sub, .sub_optimized, .sub_wrap => false,
-        else => true,
-    };
-
-    const val_ty = cg.typeOfIndex(op_inst);
-    if (!val_ty.isInt(zcu)) return false;
-    const int_bits = val_ty.intInfo(zcu).bits;
-    if (int_bits != 32 and !(int_bits == 64 and cg.target.cpu.arch == .x86_64)) return false;
-
-    const op_bin = air_datas[@backingInt(op_inst)].bin_op;
-    const rhs_ref: Air.Inst.Ref, const rhs_op_idx: u2 = if (load_inst_opt) |load_inst| blk: {
-        if (op_bin.lhs == load_inst.toRef() and
-            op_bin.rhs != load_inst.toRef() and
-            cg.liveness.operandDies(op_inst, 0))
-            break :blk .{ op_bin.rhs, 1 };
-        if (is_commutative and
-            op_bin.rhs == load_inst.toRef() and
-            op_bin.lhs != load_inst.toRef() and
-            cg.liveness.operandDies(op_inst, 1))
-            break :blk .{ op_bin.lhs, 0 };
-        return false;
-    } else blk: {
-        // Form 2: `op` consumes a dying `pinned_load_alias` directly.
-        if (op_bin.lhs.toIndex()) |lhs_idx| {
-            if (cg.pinned_load_alias.contains(lhs_idx) and
-                op_bin.rhs != op_bin.lhs and
-                cg.liveness.operandDies(op_inst, 0))
-            {
-                alias_load_opt = lhs_idx;
-                break :blk .{ op_bin.rhs, 1 };
-            }
-        }
-        if (is_commutative) {
-            if (op_bin.rhs.toIndex()) |rhs_idx| {
-                if (cg.pinned_load_alias.contains(rhs_idx) and
-                    op_bin.lhs != op_bin.rhs and
-                    cg.liveness.operandDies(op_inst, 1))
-                {
-                    alias_load_opt = rhs_idx;
-                    break :blk .{ op_bin.lhs, 0 };
-                }
-            }
-        }
-        return false;
-    };
-
-    // Check for optional `mul`/`mul_wrap` by immediate between `op_inst` and `store_inst`
-    // (e.g. FNV-1a `h = (h ^ c) *% 0x01000193`).
-    var next_i = op_i + 1;
-    while (next_i < body.len and (air_tags[@backingInt(body[next_i])] == .dbg_empty_stmt or air_tags[@backingInt(body[next_i])] == .dbg_stmt)) : (next_i += 1) {}
-    if (next_i >= body.len) return false;
-
-    var final_op_inst = op_inst;
-    var mul_imm_opt: ?u64 = null;
-    var store_i = next_i;
-    const next_inst = body[next_i];
-    const next_tag = air_tags[@backingInt(next_inst)];
-    if (next_tag == .mul or next_tag == .mul_optimized or next_tag == .mul_wrap) {
-        if (!cg.liveness.isUnused(next_inst)) {
-            const mul_bin = air_datas[@backingInt(next_inst)].bin_op;
-            const imm_ref_opt: ?Air.Inst.Ref = if (mul_bin.lhs == op_inst.toRef() and cg.liveness.operandDies(next_inst, 0))
-                mul_bin.rhs
-            else if (mul_bin.rhs == op_inst.toRef() and cg.liveness.operandDies(next_inst, 1))
-                mul_bin.lhs
-            else
-                null;
-            if (imm_ref_opt) |imm_ref| {
-                if (imm_ref.toInterned()) |imm_ip| {
-                    const imm_val = Value.fromInterned(imm_ip);
-                    if (!imm_val.isUndef(zcu)) {
-                        const imm_u64: u64 = if (val_ty.isSignedInt(zcu))
-                            @bitCast(imm_val.toSignedInt(zcu))
-                        else
-                            imm_val.toUnsignedInt(zcu);
-                        const fits = if (int_bits == 64)
-                            std.math.cast(i32, @as(i64, @bitCast(imm_u64))) != null
-                        else
-                            true;
-                        if (fits) {
-                            mul_imm_opt = imm_u64;
-                            final_op_inst = next_inst;
-                            store_i = next_i + 1;
-                            while (store_i < body.len and (air_tags[@backingInt(body[store_i])] == .dbg_empty_stmt or air_tags[@backingInt(body[store_i])] == .dbg_stmt)) : (store_i += 1) {}
-                            if (store_i >= body.len) return false;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    const store_inst = body[store_i];
-    const store_tag = air_tags[@backingInt(store_inst)];
-    if (store_tag != .store and store_tag != .store_safe) return false;
-    const store_bin = air_datas[@backingInt(store_inst)].bin_op;
-    if (store_bin.rhs != final_op_inst.toRef()) return false;
-    if (!cg.liveness.operandDies(store_inst, 1)) return false;
-
-    const ptr_inst = store_bin.lhs.toIndex() orelse return false;
-    if (expected_ptr_opt) |ep| {
-        if (ptr_inst != ep) return false;
-    }
-    const pinned_reg = cg.reg_allocs.get(ptr_inst) orelse return false;
-    if (alias_load_opt) |alias_load| {
-        const alias_reg = cg.pinned_load_alias.get(alias_load) orelse return false;
-        if (alias_reg != pinned_reg) return false;
-    }
-
-    const sized_pinned = if (int_bits == 64) pinned_reg.to64() else pinned_reg.to32();
-    const rhs_dies = cg.liveness.operandDies(op_inst, rhs_op_idx);
-    var rhs_temp = try cg.tempFromOperand(rhs_ref, rhs_dies);
-
-    const emitted_imm = switch (rhs_temp.tracking(cg).short) {
-        .immediate => |imm| imm_blk: {
-            if (int_bits == 64) {
-                if (std.math.cast(i32, @as(i64, @bitCast(imm)))) |simm32| {
-                    try cg.spillEflagsIfOccupied();
-                    try cg.asmRegisterImmediate(mir_tag, sized_pinned, .s(simm32));
-                    break :imm_blk true;
-                }
-            } else {
-                const uimm32: u32 = @truncate(imm);
-                try cg.spillEflagsIfOccupied();
-                try cg.asmRegisterImmediate(mir_tag, sized_pinned, .u(uimm32));
-                break :imm_blk true;
-            }
-            break :imm_blk false;
-        },
-        else => false,
-    };
-
-    if (!emitted_imm) {
-        while (try rhs_temp.toRegClass(false, .general_purpose, cg)) {}
-        const rhs_reg = rhs_temp.tracking(cg).short.register;
-        const rhs_lock = cg.register_manager.lockReg(rhs_reg);
-        defer if (rhs_lock) |l| cg.register_manager.unlockReg(l);
-        try cg.spillEflagsIfOccupied();
-        const sized_rhs = if (int_bits == 64) rhs_reg.to64() else rhs_reg.to32();
-        try cg.asmRegisterRegister(mir_tag, sized_pinned, sized_rhs);
-    }
-
-    if (mul_imm_opt) |mul_imm| {
-        try cg.spillEflagsIfOccupied();
-        if (int_bits == 64) {
-            try cg.asmRegisterRegisterImmediate(.{ .i_, .mul }, sized_pinned, sized_pinned, .s(@intCast(@as(i64, @bitCast(mul_imm)))));
-        } else {
-            try cg.asmRegisterRegisterImmediate(.{ .i_, .mul }, sized_pinned, sized_pinned, .u(@truncate(mul_imm)));
-        }
-    }
-
-    if (rhs_temp.tracking(cg).short != .dead) try rhs_temp.die(cg);
-    if (rhs_dies) {
-        if (rhs_ref.toIndexAllowNone()) |rhs_idx| try cg.processDeath(rhs_idx, .{});
-    }
-    if (alias_load_opt) |alias_load| {
-        try cg.processDeath(alias_load, .{});
-    }
-    const load_kills_ptr = if (load_inst_opt) |li| cg.liveness.operandDies(li, 0) else false;
-    if (load_kills_ptr or cg.liveness.operandDies(store_inst, 0)) {
-        try cg.processDeath(ptr_inst, .{});
-    }
-    body_i.* = store_i;
-    return true;
-}
-
-/// Fuses non-volatile scalar `.load(ptr)` + optional single-use `.bit_cast` + integer `.cmp_*`
-/// into a single x86_64 `cmp mem, imm` or `cmp reg, mem` instruction (macro-fusing with `jcc`).
-fn tryFuseLoadCmp(cg: *CodeGen, body: []const Air.Inst.Index, body_i: *usize) InnerError!bool {
-    if (cg.target.cpu.arch != .x86_64) return false;
-    const zcu = cg.pt.zcu;
-    const ip = &zcu.intern_pool;
-    const air_tags = cg.air.instructions.items(.tag);
-    const air_datas = cg.air.instructions.items(.data);
-
-    const load_inst = body[body_i.*];
-    if (air_tags[@backingInt(load_inst)] != .load or cg.liveness.isUnused(load_inst)) return false;
-    const load_ty_op = air_datas[@backingInt(load_inst)].ty_op;
-    const ptr_ref = load_ty_op.operand;
-    const ptr_idx = ptr_ref.toIndex() orelse return false;
-    if (cg.reg_allocs.contains(ptr_idx)) return false;
-    if (air_tags[@backingInt(ptr_idx)] == .alloc) return false;
-
-    const ptr_ty = cg.typeOf(ptr_ref);
-    if (ptr_ty.zigTypeTag(zcu) != .pointer or ptr_ty.ptrSize(zcu) == .slice) return false;
-    if (ptr_ty.isVolatilePtr(zcu)) return false;
-    if (ptr_ty.ptrInfo(zcu).packed_offset.host_size != 0 or ptr_ty.ptrInfo(zcu).flags.vector_index != .none) return false;
-
-    const load_ty = load_ty_op.ty;
-    if (!load_ty.hasRuntimeBits(zcu)) return false;
-    const abi_size = load_ty.abiSize(zcu);
-    const mem_size: Memory.Size = switch (abi_size) {
-        1 => .byte,
-        2 => .word,
-        4 => .dword,
-        8 => .qword,
-        else => return false,
-    };
-
-    const nextActive = struct {
-        fn find(c: *const CodeGen, b: []const Air.Inst.Index, start: usize, tags: []const Air.Inst.Tag, intern_pool: *const InternPool) ?usize {
-            var k = start;
-            while (k < b.len) : (k += 1) {
-                const ix = b[k];
-                if (tags[@backingInt(ix)] == .dbg_empty_stmt or tags[@backingInt(ix)] == .dbg_stmt) continue;
-                if (c.liveness.isUnused(ix) and !c.air.mustLower(ix, intern_pool)) continue;
-                return k;
-            }
-            return null;
-        }
-    }.find;
-
-    var cur_inst = load_inst;
-    var cur_k = body_i.*;
-    const k1 = nextActive(cg, body, cur_k + 1, air_tags, ip) orelse return false;
-    if (air_tags[@backingInt(body[k1])] == .bit_cast) {
-        const bc_inst = body[k1];
-        const bc_op = air_datas[@backingInt(bc_inst)].ty_op;
-        if (bc_op.operand == cur_inst.toRef() and
-            cg.liveness.operandDies(bc_inst, 0) and
-            bc_op.ty.isInt(zcu) and
-            bc_op.ty.abiSize(zcu) == abi_size and
-            bc_op.ty.bitSize(zcu) == abi_size * 8)
-        {
-            cur_inst = bc_inst;
-            cur_k = k1;
-        }
-    }
-
-    const cmp_k = nextActive(cg, body, cur_k + 1, air_tags, ip) orelse return false;
-    const cmp_inst = body[cmp_k];
-    if (cg.liveness.isUnused(cmp_inst)) return false;
-    const cmp_tag = air_tags[@backingInt(cmp_inst)];
-    const cmp_op: std.math.CompareOperator = switch (cmp_tag) {
-        .cmp_eq, .cmp_eq_optimized => .eq,
-        .cmp_neq, .cmp_neq_optimized => .neq,
-        .cmp_lt, .cmp_lt_optimized => .lt,
-        .cmp_lte, .cmp_lte_optimized => .lte,
-        .cmp_gt, .cmp_gt_optimized => .gt,
-        .cmp_gte, .cmp_gte_optimized => .gte,
-        else => return false,
-    };
-
-    const cmp_ty = cg.typeOfIndex(cur_inst);
-    if (!cmp_ty.isInt(zcu)) return false;
-    const int_info = cmp_ty.intInfo(zcu);
-    if (int_info.bits != abi_size * 8) return false;
-
-    const cmp_bin = air_datas[@backingInt(cmp_inst)].bin_op;
-    const swapped: bool, const other_ref: Air.Inst.Ref, const other_op_idx: u2 = if (cmp_bin.lhs == cur_inst.toRef() and cmp_bin.rhs != cur_inst.toRef() and cg.liveness.operandDies(cmp_inst, 0))
-        .{ false, cmp_bin.rhs, 1 }
-    else if (cmp_bin.rhs == cur_inst.toRef() and cmp_bin.lhs != cur_inst.toRef() and cg.liveness.operandDies(cmp_inst, 1))
-        .{ true, cmp_bin.lhs, 0 }
-    else
-        return false;
-
-    if (other_ref == ptr_ref) return false;
-
-    const rev_op: std.math.CompareOperator = switch (cmp_op) {
-        .lt => .gt,
-        .lte => .gte,
-        .gt => .lt,
-        .gte => .lte,
-        .eq => .eq,
-        .neq => .neq,
-    };
-
-    // Case 1: `cmp mem, imm`
-    if (other_ref.toInterned()) |other_ip| {
-        const val = Value.fromInterned(other_ip);
-        if (val.isUndef(zcu)) return false;
-        const imm_opt: ?Immediate = if (int_info.signedness == .signed) blk: {
-            const sv = val.toSignedInt(zcu);
-            break :blk switch (abi_size) {
-                1 => .s(@as(i8, @intCast(sv))),
-                2 => .s(@as(i16, @intCast(sv))),
-                4 => .s(@as(i32, @intCast(sv))),
-                8 => if (std.math.cast(i32, sv)) |s32| .s(s32) else null,
-                else => null,
-            };
-        } else blk: {
-            const uv = val.toUnsignedInt(zcu);
-            break :blk switch (abi_size) {
-                1 => .u(@as(u8, @intCast(uv))),
-                2 => .u(@as(u16, @intCast(uv))),
-                4 => .u(@as(u32, @intCast(uv))),
-                8 => if (std.math.cast(i32, @as(i64, @bitCast(uv)))) |s32| .s(s32) else null,
-                else => null,
-            };
-        };
-        if (imm_opt) |imm| {
-            const ptr_dies = cg.liveness.operandDies(load_inst, 0);
-            var ptr_temp = try cg.tempFromOperand(ptr_ref, ptr_dies);
-            while (try ptr_temp.toRegClass(false, .general_purpose, cg)) {}
-            {
-                const ptr_reg = ptr_temp.tracking(cg).short.register.to64();
-                const ptr_lock = cg.register_manager.lockReg(ptr_reg);
-                defer if (ptr_lock) |l| cg.register_manager.unlockReg(l);
-
-                try cg.spillEflagsIfOccupied();
-                try cg.asmMemoryImmediate(.{ ._, .cmp }, .{
-                    .base = .{ .reg = ptr_reg },
-                    .mod = .{ .rm = .{ .size = mem_size } },
-                }, imm);
-            }
-            if (ptr_temp.tracking(cg).short != .dead) try ptr_temp.die(cg);
-            if (ptr_dies) try cg.processDeath(ptr_idx, .{});
-
-            const eff_op = if (swapped) rev_op else cmp_op;
-            const cc = Condition.fromCompareOperator(int_info.signedness, eff_op);
-            var res = try cg.tempInit(.bool, .{ .eflags = cc });
-            try res.finish(cmp_inst, &.{}, &.{}, cg);
-            body_i.* = cmp_k;
-            return true;
-        }
-        return false;
-    }
-
-    // Case 2: `cmp reg, mem`
-    const ptr_dies = cg.liveness.operandDies(load_inst, 0);
-    const other_dies = cg.liveness.operandDies(cmp_inst, other_op_idx);
-    var ops: [2]Temp = .{
-        try cg.tempFromOperand(ptr_ref, ptr_dies),
-        try cg.tempFromOperand(other_ref, other_dies),
-    };
-    while (true) for (&ops) |*op| {
-        if (try op.toRegClass(false, .general_purpose, cg)) break;
-    } else break;
-
-    {
-        const ptr_reg = ops[0].tracking(cg).short.register.to64();
-        const other_reg = ops[1].tracking(cg).short.register;
-        const l0 = cg.register_manager.lockReg(ptr_reg);
-        defer if (l0) |l| cg.register_manager.unlockReg(l);
-        const l1 = if (other_reg.to64() != ptr_reg) cg.register_manager.lockReg(other_reg) else null;
-        defer if (l1) |l| cg.register_manager.unlockReg(l);
-
-        try cg.spillEflagsIfOccupied();
-        try cg.asmRegisterMemory(
-            .{ ._, .cmp },
-            registerAlias(other_reg, @intCast(abi_size)),
-            .{
-                .base = .{ .reg = ptr_reg },
-                .mod = .{ .rm = .{ .size = mem_size } },
-            },
-        );
-    }
-    for (ops) |op| {
-        if (op.tracking(cg).short != .dead) try op.die(cg);
-    }
-    if (ptr_dies) try cg.processDeath(ptr_idx, .{});
-    if (other_dies) {
-        if (other_ref.toIndexAllowNone()) |oi| try cg.processDeath(oi, .{});
-    }
-
-    const eff_op = if (swapped) cmp_op else rev_op;
-    const cc = Condition.fromCompareOperator(int_info.signedness, eff_op);
-    var res = try cg.tempInit(.bool, .{ .eflags = cc });
-    try res.finish(cmp_inst, &.{}, &.{}, cg);
-    body_i.* = cmp_k;
-    return true;
-}
-
 fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
     @setEvalBranchQuota(31_000);
     const pt = cg.pt;
@@ -5954,61 +2406,14 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
     const air_tags = cg.air.instructions.items(.tag);
     const air_datas = cg.air.instructions.items(.data);
 
-    var body_i: usize = 0;
-    while (body_i < body.len) : (body_i += 1) {
-        const inst = body[body_i];
+    for (body) |inst| {
         if (cg.liveness.isUnused(inst) and !cg.air.mustLower(inst, ip)) continue;
         wip_mir_log.debug("{f}", .{cg.fmtAir(inst)});
         verbose_tracking_log.debug("{f}", .{cg.fmtTracking()});
 
         cg.reused_operands = .empty;
         try cg.inst_tracking.ensureUnusedCapacity(cg.gpa, 1);
-        const trace_mir_start: u32 = if (cg.trace_enabled) @intCast(cg.mir_instructions.len) else 0;
-        var trace_fuse_kind: u8 = 0;
-        defer if (cg.trace_enabled) {
-            const trace_mir_end: u32 = @intCast(cg.mir_instructions.len);
-            if (trace_mir_end > trace_mir_start) {
-                cg.mir_trace_origins.append(cg.gpa, .{
-                    .mir_start = trace_mir_start,
-                    .mir_end = trace_mir_end,
-                    .air_inst = @backingInt(inst),
-                    .air_tag = air_tags[@backingInt(inst)],
-                    .fuse_kind = trace_fuse_kind,
-                }) catch {};
-            }
-        };
-        const fused = if (try cg.tryFusePtrOffsetLoadStore(body, &body_i)) blk: {
-            trace_fuse_kind = 1;
-            break :blk true;
-        } else if (try cg.tryFuseIndexedPtrLoadStore(body, &body_i)) blk: {
-            trace_fuse_kind = 2;
-            break :blk true;
-        } else if (try cg.tryFuseWideU128Mul(body, &body_i)) blk: {
-            trace_fuse_kind = 3;
-            break :blk true;
-        } else if (try cg.tryFuseRotate(body, &body_i)) blk: {
-            trace_fuse_kind = 4;
-            break :blk true;
-        } else if (try cg.tryFusePinnedRegRmw(body, &body_i)) blk: {
-            trace_fuse_kind = 5;
-            break :blk true;
-        } else if (try cg.tryFuseLoadStore(body, &body_i)) blk: {
-            trace_fuse_kind = 6;
-            break :blk true;
-        } else if (try cg.tryFuseLoadCmp(body, &body_i)) blk: {
-            trace_fuse_kind = 10;
-            break :blk true;
-        } else if (try cg.tryFuseLoadBr(body, &body_i)) blk: {
-            trace_fuse_kind = 7;
-            break :blk true;
-        } else if (try cg.tryFuseBlockStore(body, &body_i)) blk: {
-            trace_fuse_kind = 8;
-            break :blk true;
-        } else if (try cg.tryFuseWrapErrUnionRet(body, &body_i)) blk: {
-            trace_fuse_kind = 9;
-            break :blk true;
-        } else false;
-        if (fused) {} else switch (air_tags[@backingInt(inst)]) {
+        switch (air_tags[@backingInt(inst)]) {
             .select => try cg.airSelect(inst),
             .shuffle_one, .shuffle_two => @panic("x86_64 TODO: shuffle_one/shuffle_two"),
 
@@ -25765,11 +22170,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 const ty = cg.typeOf(bin_op.lhs);
                 var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
                 var res: [1]Temp = undefined;
-                if (cg.isWideningU64ToU128Mul(ty, bin_op.lhs, bin_op.rhs)) {
-                    try cg.selectMulWideU128(&res, ty, &ops);
-                } else if (cg.mulByLeaScale(ty, bin_op.lhs, bin_op.rhs)) |lea_info| {
-                    try cg.selectMulByLea(&res, ty, &ops, lea_info);
-                } else cg.select(&res, &.{ty}, &ops, comptime &.{ .{
+                cg.select(&res, &.{ty}, &ops, comptime &.{ .{
                     .src_constraints = .{ .{ .signed_int = .byte }, .{ .signed_int = .byte }, .any },
                     .patterns = &.{
                         .{ .src = .{ .{ .to_reg = .al }, .mem, .none } },
@@ -28707,11 +25108,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 const ty = cg.typeOf(bin_op.lhs);
                 var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
                 var res: [1]Temp = undefined;
-                if (cg.isWideningU64ToU128Mul(ty, bin_op.lhs, bin_op.rhs)) {
-                    try cg.selectMulWideU128(&res, ty, &ops);
-                } else if (cg.mulByLeaScale(ty, bin_op.lhs, bin_op.rhs)) |lea_info| {
-                    try cg.selectMulByLea(&res, ty, &ops, lea_info);
-                } else cg.select(&res, &.{ty}, &ops, comptime &.{ .{
+                cg.select(&res, &.{ty}, &ops, comptime &.{ .{
                     .src_constraints = .{ .{ .signed_int = .byte }, .{ .signed_int = .byte }, .any },
                     .patterns = &.{
                         .{ .src = .{ .{ .to_reg = .al }, .mem, .none } },
@@ -64525,12 +60922,9 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
             },
             .alloc => {
                 const ty = air_datas[@backingInt(inst)].ty;
-                const slot = if (cg.reg_allocs.contains(inst))
-                    try cg.tempInit(ty, .undef)
-                else
-                    try cg.tempInit(ty, .{ .lea_frame = .{
-                        .index = try cg.allocMemPtr(inst),
-                    } });
+                const slot = try cg.tempInit(ty, .{ .lea_frame = .{
+                    .index = try cg.allocMemPtr(inst),
+                } });
                 try slot.finish(inst, &.{}, &.{}, cg);
             },
             .inferred_alloc, .inferred_alloc_comptime => unreachable,
@@ -64543,12 +60937,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } }),
                     .load_frame => slot: {
                         var slot = try cg.tempInit(ty, cg.ret_mcv.long);
-                        try slot.toOffset(cg.ret_mcv.short.indirect.off, cg);
-                        break :slot slot;
-                    },
-                    .register => |pinned_reg| slot: {
-                        var slot = try cg.tempAllocReg(ty, abi.RegisterClass.gp);
-                        try cg.genSetReg(slot.tracking(cg).short.register, .usize, .{ .register = pinned_reg }, .{});
                         try slot.toOffset(cg.ret_mcv.short.indirect.off, cg);
                         break :slot slot;
                     },
@@ -64931,30 +61319,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
                 var res: [1]Temp = undefined;
                 cg.select(&res, &.{cg.typeOf(bin_op.lhs)}, &ops, comptime &.{ .{
-                    .required_features = .{ .@"64bit", null, null, null },
-                    .src_constraints = .{ .{ .exact_unsigned_int = 128 }, .{ .unsigned_int = .byte }, .any },
-                    .patterns = &.{
-                        .{ .src = .{ .gpr_pair, .{ .imm = 64 }, .none } },
-                    },
-                    .dst_temps = .{ .{ .rc_pair = .general_purpose }, .unused },
-                    .clobbers = .{ .eflags = true },
-                    .each = .{ .once = &.{
-                        .{ ._, ._, .mov, .dst0q0, .src0q1, ._, ._ },
-                        .{ ._, ._, .xor, .dst0d1, .dst0d1, ._, ._ },
-                    } },
-                }, .{
-                    .required_features = .{ .@"64bit", null, null, null },
-                    .src_constraints = .{ .{ .exact_unsigned_int = 128 }, .{ .unsigned_int = .byte }, .any },
-                    .patterns = &.{
-                        .{ .src = .{ .mem, .{ .imm = 64 }, .none } },
-                    },
-                    .dst_temps = .{ .{ .rc_pair = .general_purpose }, .unused },
-                    .clobbers = .{ .eflags = true },
-                    .each = .{ .once = &.{
-                        .{ ._, ._, .mov, .dst0q0, .memd(.src0q, 8), ._, ._ },
-                        .{ ._, ._, .xor, .dst0d1, .dst0d1, ._, ._ },
-                    } },
-                }, .{
                     .src_constraints = .{ .{ .signed_int = .byte }, .{ .unsigned_int = .byte }, .any },
                     .patterns = &.{
                         .{ .src = .{ .mut_mem, .imm8, .none } },
@@ -92855,12 +89219,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .type = local_ty.toIntern(),
                 });
 
-                if (air_tag == .dbg_var_ptr and pl_op.operand.toIndex() != null and cg.reg_allocs.contains(pl_op.operand.toIndex().?)) {
-                    const pinned_reg = cg.reg_allocs.get(pl_op.operand.toIndex().?).?;
-                    try cg.genLocalDebugInfo(.dbg_var_val, local_ty, .{ .register = pinned_reg });
-                } else {
-                    try cg.genLocalDebugInfo(air_tag, local_ty, ops[0].tracking(cg).short);
-                }
+                try cg.genLocalDebugInfo(air_tag, local_ty, ops[0].tracking(cg).short);
                 try ops[0].die(cg);
             },
             .is_null => {
@@ -92871,46 +89230,25 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 const opt_child_abi_size: u31 = @intCast(opt_child_ty.abiSize(zcu));
                 try cg.spillEflagsIfOccupied();
                 var ops = try cg.tempsFromOperands(inst, .{un_op});
-                const reg_tested = if (opt_repr_is_pl) switch (ops[0].tracking(cg).short) {
-                    .register => |reg| reg_blk: {
-                        if (opt_child_abi_size == 1 or opt_child_abi_size == 2 or opt_child_abi_size == 4 or opt_child_abi_size == 8) {
-                            const test_reg = registerAlias(reg, opt_child_abi_size);
-                            try cg.asmRegisterRegister(.{ ._, .@"test" }, test_reg, test_reg);
-                            break :reg_blk true;
-                        }
-                        break :reg_blk false;
+                while (try ops[0].toBase(false, cg)) {}
+                const mem_size: Memory.Size = if (!opt_repr_is_pl)
+                    .byte
+                else if (opt_child_ty.isSlice(zcu))
+                    .ptr
+                else
+                    .fromSize(opt_child_abi_size);
+                const dst_mem = try ops[0].tracking(cg).short.mem(cg, .{
+                    .size = mem_size,
+                    .disp = if (opt_repr_is_pl) 0 else opt_child_abi_size,
+                });
+                switch (dst_mem.mod) {
+                    .rm => try cg.asmMemoryImmediate(.{ ._, .cmp }, dst_mem, .u(0)),
+                    .off => {
+                        try cg.register_manager.getKnownReg(.rax, inst);
+                        const tmp_reg = Register.rax.toSize(mem_size, cg.target);
+                        try cg.asmRegisterMemory(.{ ._, .mov }, tmp_reg, dst_mem);
+                        try cg.asmRegisterRegister(.{ ._, .@"test" }, tmp_reg, tmp_reg);
                     },
-                    .register_pair => |regs| pair_blk: {
-                        if (opt_child_ty.isSlice(zcu)) {
-                            const test_reg = regs[0].toSize(.ptr, cg.target);
-                            try cg.asmRegisterRegister(.{ ._, .@"test" }, test_reg, test_reg);
-                            break :pair_blk true;
-                        }
-                        break :pair_blk false;
-                    },
-                    else => false,
-                } else false;
-                if (!reg_tested) {
-                    while (try ops[0].toBase(false, cg)) {}
-                    const mem_size: Memory.Size = if (!opt_repr_is_pl)
-                        .byte
-                    else if (opt_child_ty.isSlice(zcu))
-                        .ptr
-                    else
-                        .fromSize(opt_child_abi_size);
-                    const dst_mem = try ops[0].tracking(cg).short.mem(cg, .{
-                        .size = mem_size,
-                        .disp = if (opt_repr_is_pl) 0 else opt_child_abi_size,
-                    });
-                    switch (dst_mem.mod) {
-                        .rm => try cg.asmMemoryImmediate(.{ ._, .cmp }, dst_mem, .u(0)),
-                        .off => {
-                            try cg.register_manager.getKnownReg(.rax, inst);
-                            const tmp_reg = Register.rax.toSize(mem_size, cg.target);
-                            try cg.asmRegisterMemory(.{ ._, .mov }, tmp_reg, dst_mem);
-                            try cg.asmRegisterRegister(.{ ._, .@"test" }, tmp_reg, tmp_reg);
-                        },
-                    }
                 }
                 const is_null = try cg.tempInit(.bool, .{ .eflags = .e });
                 try is_null.finish(inst, &.{un_op}, &ops, cg);
@@ -92923,46 +89261,25 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 const opt_child_abi_size: u31 = @intCast(opt_child_ty.abiSize(zcu));
                 try cg.spillEflagsIfOccupied();
                 var ops = try cg.tempsFromOperands(inst, .{un_op});
-                const reg_tested = if (opt_repr_is_pl) switch (ops[0].tracking(cg).short) {
-                    .register => |reg| reg_blk: {
-                        if (opt_child_abi_size == 1 or opt_child_abi_size == 2 or opt_child_abi_size == 4 or opt_child_abi_size == 8) {
-                            const test_reg = registerAlias(reg, opt_child_abi_size);
-                            try cg.asmRegisterRegister(.{ ._, .@"test" }, test_reg, test_reg);
-                            break :reg_blk true;
-                        }
-                        break :reg_blk false;
+                while (try ops[0].toBase(false, cg)) {}
+                const mem_size: Memory.Size = if (!opt_repr_is_pl)
+                    .byte
+                else if (opt_child_ty.isSlice(zcu))
+                    .ptr
+                else
+                    .fromSize(opt_child_abi_size);
+                const dst_mem = try ops[0].tracking(cg).short.mem(cg, .{
+                    .size = mem_size,
+                    .disp = if (opt_repr_is_pl) 0 else opt_child_abi_size,
+                });
+                switch (dst_mem.mod) {
+                    .rm => try cg.asmMemoryImmediate(.{ ._, .cmp }, dst_mem, .u(0)),
+                    .off => {
+                        try cg.register_manager.getKnownReg(.rax, inst);
+                        const tmp_reg = Register.rax.toSize(mem_size, cg.target);
+                        try cg.asmRegisterMemory(.{ ._, .mov }, tmp_reg, dst_mem);
+                        try cg.asmRegisterRegister(.{ ._, .@"test" }, tmp_reg, tmp_reg);
                     },
-                    .register_pair => |regs| pair_blk: {
-                        if (opt_child_ty.isSlice(zcu)) {
-                            const test_reg = regs[0].toSize(.ptr, cg.target);
-                            try cg.asmRegisterRegister(.{ ._, .@"test" }, test_reg, test_reg);
-                            break :pair_blk true;
-                        }
-                        break :pair_blk false;
-                    },
-                    else => false,
-                } else false;
-                if (!reg_tested) {
-                    while (try ops[0].toBase(false, cg)) {}
-                    const mem_size: Memory.Size = if (!opt_repr_is_pl)
-                        .byte
-                    else if (opt_child_ty.isSlice(zcu))
-                        .ptr
-                    else
-                        .fromSize(opt_child_abi_size);
-                    const dst_mem = try ops[0].tracking(cg).short.mem(cg, .{
-                        .size = mem_size,
-                        .disp = if (opt_repr_is_pl) 0 else opt_child_abi_size,
-                    });
-                    switch (dst_mem.mod) {
-                        .rm => try cg.asmMemoryImmediate(.{ ._, .cmp }, dst_mem, .u(0)),
-                        .off => {
-                            try cg.register_manager.getKnownReg(.rax, inst);
-                            const tmp_reg = Register.rax.toSize(mem_size, cg.target);
-                            try cg.asmRegisterMemory(.{ ._, .mov }, tmp_reg, dst_mem);
-                            try cg.asmRegisterRegister(.{ ._, .@"test" }, tmp_reg, tmp_reg);
-                        },
-                    }
                 }
                 const is_non_null = try cg.tempInit(.bool, .{ .eflags = .ne });
                 try is_non_null.finish(inst, &.{un_op}, &ops, cg);
@@ -93125,38 +89442,9 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 const is_non_err = try cg.tempInit(.bool, .{ .eflags = .e });
                 try is_non_err.finish(inst, &.{un_op}, &ops, cg);
             },
-            .load => load_blk: {
+            .load => {
                 const ty_op = air_datas[@backingInt(inst)].ty_op;
                 const val_ty = ty_op.ty;
-                if (ty_op.operand.toIndex()) |ptr_inst| {
-                    if (cg.reg_allocs.get(ptr_inst)) |pinned_reg| {
-                        if (cg.liveness.isUnused(inst)) {
-                            try cg.finishAir(inst, .none, .{ ty_op.operand, .none, .none });
-                        } else if (cg.pinned_load_alias.get(inst)) |alias_reg| {
-                            const alias_mcv: MCValue = .{ .register = alias_reg };
-                            tracking_log.debug("{f} => {f} (birth pinned alias)", .{ inst, alias_mcv });
-                            cg.inst_tracking.putAssumeCapacityNoClobber(inst, .{ .long = alias_mcv, .short = alias_mcv });
-                            if (cg.liveness.operandDies(inst, 0)) {
-                                try cg.processDeath(ptr_inst, .{});
-                            }
-                        } else if (cg.pinned_ssa.get(inst)) |ssa_reg| {
-                            try cg.genSetReg(ssa_reg, val_ty, .{ .register = pinned_reg }, .{});
-                            try cg.finishAir(inst, .{ .register = ssa_reg }, .{ ty_op.operand, .none, .none });
-                        } else {
-                            const raw_reg = try cg.register_manager.allocReg(inst, cg.regSetForType(val_ty));
-                            const res_reg = if (raw_reg.class() == .sse)
-                                (if (val_ty.zigTypeTag(zcu) == .vector and val_ty.bitSize(zcu) == 256)
-                                    raw_reg.to256()
-                                else
-                                    raw_reg.to128())
-                            else
-                                raw_reg;
-                            try cg.genSetReg(res_reg, val_ty, .{ .register = pinned_reg }, .{});
-                            try cg.finishAir(inst, .{ .register = res_reg }, .{ ty_op.operand, .none, .none });
-                        }
-                        break :load_blk;
-                    }
-                }
                 var ops = try cg.tempsFromOperands(inst, .{ty_op.operand});
                 var res: [1]Temp = undefined;
                 cg.select(&res, &.{val_ty}, &ops, comptime &.{ .{
@@ -93217,21 +89505,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
             .ret => try cg.airRet(inst, false),
             .ret_safe => try cg.airRet(inst, true),
             .ret_load => try cg.airRetLoad(inst),
-            .store, .store_safe => |air_tag| store_blk: {
+            .store, .store_safe => |air_tag| {
                 const bin_op = air_datas[@backingInt(inst)].bin_op;
-                if (bin_op.lhs.toIndex()) |ptr_inst| {
-                    if (cg.reg_allocs.get(ptr_inst)) |pinned_reg| {
-                        var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
-                        const rhs_mcv = ops[1].tracking(cg).short;
-                        const rhs_ty = ops[1].typeOf(cg);
-                        var reg_locks: [4]?RegisterLock = .{ null, null, null, null };
-                        for (rhs_mcv.getRegs(), 0..) |r, i| reg_locks[i] = cg.register_manager.lockReg(r);
-                        defer for (reg_locks) |maybe_lock| if (maybe_lock) |lock| cg.register_manager.unlockReg(lock);
-                        try cg.genSetReg(pinned_reg, rhs_ty, rhs_mcv, .{ .safety = air_tag == .store_safe });
-                        for (ops) |op| try op.die(cg);
-                        break :store_blk;
-                    }
-                }
                 var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
                 switch (ops[1].tracking(cg).short) {
                     else => {},
@@ -98341,20 +94616,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_features = .{ .@"64bit", null, null, null },
-                    .src_constraints = .{ .{ .exact_unsigned_int = 64 }, .any, .any },
-                    .dst_constraints = .{ .{ .exact_unsigned_int = 128 }, .any },
-                    .patterns = &.{
-                        .{ .src = .{ .mem, .none, .none } },
-                        .{ .src = .{ .to_gpr, .none, .none } },
-                    },
-                    .dst_temps = .{ .{ .rc_pair = .general_purpose }, .unused },
-                    .clobbers = .{ .eflags = true },
-                    .each = .{ .once = &.{
-                        .{ ._, ._, .mov, .dst0q0, .src0q, ._, ._ },
-                        .{ ._, ._, .xor, .dst0d1, .dst0d1, ._, ._ },
-                    } },
-                }, .{
-                    .required_features = .{ .@"64bit", null, null, null },
                     .src_constraints = .{ .{ .signed_int = .byte }, .any, .any },
                     .dst_constraints = .{ .{ .remainder_signed_int = .{ .of = .qword, .is = .qword } }, .any },
                     .patterns = &.{
@@ -101967,39 +98228,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 try res[0].finish(inst, &.{ty_op.operand}, &ops, cg);
             },
             .int_cast_safe => unreachable,
-            .trunc => |air_tag| trunc_blk: {
+            .trunc => |air_tag| {
                 const ty_op = air_datas[@backingInt(inst)].ty_op;
-                // Zero-cost truncation of unsigned right-shift whose upper bits are already 0
-                // (e.g. `@as(u7, @truncate(hash >> 57))` — eliminates redundant `and $0x7f, %cl`!).
-                if (ty_op.ty.zigTypeTag(zcu) == .int) {
-                    const dst_info = ty_op.ty.intInfo(zcu);
-                    if (dst_info.signedness == .unsigned and dst_info.bits >= 1 and dst_info.bits <= 64) {
-                        if (ty_op.operand.toIndex()) |src_idx| {
-                            const src_tag = air_tags[@backingInt(src_idx)];
-                            if (src_tag == .shr or src_tag == .shr_exact) {
-                                const src_ty = cg.typeOfIndex(src_idx);
-                                if (src_ty.zigTypeTag(zcu) == .int) {
-                                    const src_info = src_ty.intInfo(zcu);
-                                    const src_exact_w = src_info.bits == 8 or src_info.bits == 16 or src_info.bits == 32 or src_info.bits == 64;
-                                    if (src_info.signedness == .unsigned and src_exact_w and src_info.bits > dst_info.bits) {
-                                        if (air_datas[@backingInt(src_idx)].bin_op.rhs.toInterned()) |sh_ip| {
-                                            const sh_val = Value.fromInterned(sh_ip);
-                                            if (!sh_val.isUndef(zcu)) {
-                                                const sh = sh_val.toUnsignedInt(zcu);
-                                                if (sh < src_info.bits and src_info.bits - sh <= dst_info.bits) {
-                                                    var zops = try cg.tempsFromOperands(inst, .{ty_op.operand});
-                                                    while (try zops[0].toRegClass(true, .general_purpose, cg)) {}
-                                                    try zops[0].finish(inst, &.{ty_op.operand}, &zops, cg);
-                                                    break :trunc_blk;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
                 var ops = try cg.tempsFromOperands(inst, .{ty_op.operand});
                 var res: [1]Temp = undefined;
                 cg.select(&res, &.{ty_op.ty}, &ops, comptime &.{ .{
@@ -102211,17 +98441,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .each = .{ .once = &.{
                         .{ ._, ._, .mov, .dst0d, .mem(.src0d), ._, ._ },
                         .{ ._, ._, .@"and", .dst0d, .sa(.dst0, .add_umax), ._, ._ },
-                    } },
-                }, .{
-                    .required_features = .{ .@"64bit", null, null, null },
-                    .src_constraints = .{ .{ .int = .xword }, .any, .any },
-                    .dst_constraints = .{ .{ .exact_int = 64 }, .any },
-                    .patterns = &.{
-                        .{ .src = .{ .gpr_pair, .none, .none } },
-                    },
-                    .dst_temps = .{ .{ .rc = .general_purpose }, .unused },
-                    .each = .{ .once = &.{
-                        .{ ._, ._, .mov, .dst0q, .src0q0, ._, ._ },
                     } },
                 }, .{
                     .required_features = .{ .@"64bit", null, null, null },
@@ -107676,31 +103895,12 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
             },
             .optional_payload => {
                 const ty_op = air_datas[@backingInt(inst)].ty_op;
-                if (cg.pinned_load_alias.get(inst)) |alias_reg| {
-                    if (cg.liveness.isUnused(inst)) {
-                        try cg.finishAir(inst, .none, .{ ty_op.operand, .none, .none });
-                    } else {
-                        const alias_mcv: MCValue = .{ .register = alias_reg };
-                        tracking_log.debug("{f} => {f} (birth pinned alias)", .{ inst, alias_mcv });
-                        cg.inst_tracking.putAssumeCapacityNoClobber(inst, .{ .long = alias_mcv, .short = alias_mcv });
-                        if (cg.liveness.operandDies(inst, 0)) {
-                            if (ty_op.operand.toIndex()) |op_inst| try cg.processDeath(op_inst, .{});
-                        }
-                    }
-                    continue;
-                }
                 var ops = try cg.tempsFromOperands(inst, .{ty_op.operand});
-                if ((!hack_around_sema_opv_bugs or ty_op.ty.hasRuntimeBits(zcu)) and
-                    cg.typeOf(ty_op.operand).optionalReprIsPayload(zcu))
-                {
-                    try ops[0].finish(inst, &.{ty_op.operand}, &ops, cg);
-                } else {
-                    const pl = if (!hack_around_sema_opv_bugs or ty_op.ty.hasRuntimeBits(zcu))
-                        try ops[0].read(ty_op.ty, .{}, cg)
-                    else
-                        try cg.tempInit(ty_op.ty, .none);
-                    try pl.finish(inst, &.{ty_op.operand}, &ops, cg);
-                }
+                const pl = if (!hack_around_sema_opv_bugs or ty_op.ty.hasRuntimeBits(zcu))
+                    try ops[0].read(ty_op.ty, .{}, cg)
+                else
+                    try cg.tempInit(ty_op.ty, .none);
+                try pl.finish(inst, &.{ty_op.operand}, &ops, cg);
             },
             .optional_payload_ptr => {
                 const ty_op = air_datas[@backingInt(inst)].ty_op;
@@ -107836,21 +104036,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
             .struct_field_ptr_index_3,
             => |air_tag| {
                 const ty_op = air_datas[@backingInt(inst)].ty_op;
-                if (air_tag == .struct_field_ptr_index_0) {
-                    if (cg.pinned_load_alias.get(inst)) |alias_reg| {
-                        if (cg.liveness.isUnused(inst)) {
-                            try cg.finishAir(inst, .none, .{ ty_op.operand, .none, .none });
-                        } else {
-                            const alias_mcv: MCValue = .{ .register = alias_reg };
-                            tracking_log.debug("{f} => {f} (birth pinned alias)", .{ inst, alias_mcv });
-                            cg.inst_tracking.putAssumeCapacityNoClobber(inst, .{ .long = alias_mcv, .short = alias_mcv });
-                            if (cg.liveness.operandDies(inst, 0)) {
-                                if (ty_op.operand.toIndex()) |op_inst| try cg.processDeath(op_inst, .{});
-                            }
-                        }
-                        continue;
-                    }
-                }
                 var ops = try cg.tempsFromOperands(inst, .{ty_op.operand});
                 try ops[0].toOffset(@intCast(codegen.fieldOffset(
                     cg.typeOf(ty_op.operand),
@@ -107931,19 +104116,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
             },
             .ptr_slice_ptr_ptr => {
                 const ty_op = air_datas[@backingInt(inst)].ty_op;
-                if (cg.pinned_load_alias.get(inst)) |alias_reg| {
-                    if (cg.liveness.isUnused(inst)) {
-                        try cg.finishAir(inst, .none, .{ ty_op.operand, .none, .none });
-                    } else {
-                        const alias_mcv: MCValue = .{ .register = alias_reg };
-                        tracking_log.debug("{f} => {f} (birth pinned alias)", .{ inst, alias_mcv });
-                        cg.inst_tracking.putAssumeCapacityNoClobber(inst, .{ .long = alias_mcv, .short = alias_mcv });
-                        if (cg.liveness.operandDies(inst, 0)) {
-                            if (ty_op.operand.toIndex()) |op_inst| try cg.processDeath(op_inst, .{});
-                        }
-                    }
-                    continue;
-                }
                 var ops = try cg.tempsFromOperands(inst, .{ty_op.operand});
                 try ops[0].toOffset(0, cg);
                 try ops[0].finish(inst, &.{ty_op.operand}, &ops, cg);
@@ -108284,100 +104456,32 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } else res[0] = try cg.tempInit(res_ty, .none);
                 try res[0].finish(inst, &.{ bin_op.lhs, bin_op.rhs }, &ops, cg);
             },
-            .slice_elem_ptr, .ptr_elem_ptr => |air_tag| {
+            .slice_elem_ptr, .ptr_elem_ptr => {
                 const ty_pl = air_datas[@backingInt(inst)].ty_pl;
                 const bin_op = cg.air.extraData(Air.Bin, ty_pl.payload).data;
-                if (air_tag == .ptr_elem_ptr) {
-                    if (cg.pinned_load_alias.get(inst)) |alias_reg| {
-                        if (cg.liveness.isUnused(inst)) {
-                            try cg.finishAir(inst, .none, .{ bin_op.lhs, bin_op.rhs, .none });
-                        } else {
-                            const alias_mcv: MCValue = .{ .register = alias_reg };
-                            tracking_log.debug("{f} => {f} (birth pinned alias)", .{ inst, alias_mcv });
-                            cg.inst_tracking.putAssumeCapacityNoClobber(inst, .{ .long = alias_mcv, .short = alias_mcv });
-                            if (cg.liveness.operandDies(inst, 0)) {
-                                if (bin_op.lhs.toIndex()) |op_inst| try cg.processDeath(op_inst, .{});
-                            }
-                            if (cg.liveness.operandDies(inst, 1)) {
-                                if (bin_op.rhs.toIndex()) |op_inst| try cg.processDeath(op_inst, .{});
-                            }
-                        }
-                        continue;
-                    }
-                }
                 var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
                 try ops[0].toSlicePtr(cg);
                 const dst_ty = ty_pl.ty;
                 zero_offset: {
                     const elem_size = dst_ty.childType(zcu).abiSize(zcu);
                     if (hack_around_sema_opv_bugs and elem_size == 0) break :zero_offset;
-                    if (ops[1].tracking(cg).short == .immediate) {
-                        const imm = ops[1].tracking(cg).short.immediate;
-                        if (imm == 0) break :zero_offset;
-                        if (std.math.mul(u64, elem_size, imm)) |byte_off| {
-                            if (std.math.cast(i32, byte_off)) |disp| {
-                                try ops[0].toOffset(disp, cg);
-                                break :zero_offset;
-                            }
-                        } else |_| {}
-                    }
-                    const rhs_mut = !(std.math.isPowerOfTwo(elem_size) and elem_size <= 8);
-                    while (true) {
-                        if (try ops[0].toRegClass(true, .general_purpose, cg)) continue;
-                        if (try ops[1].toRegClass(rhs_mut, .general_purpose, cg)) continue;
-                        break;
-                    }
+                    while (true) for (&ops) |*op| {
+                        if (try op.toRegClass(true, .general_purpose, cg)) break;
+                    } else break;
                     const lhs_reg = ops[0].tracking(cg).short.register.to64();
                     const rhs_reg = ops[1].tracking(cg).short.register.to64();
                     if (!std.math.isPowerOfTwo(elem_size)) {
-                        const tz: u6 = @intCast(@ctz(elem_size));
-                        const odd = elem_size >> tz;
-                        const maybe_scale: ?Memory.Scale = switch (odd) {
-                            3 => .@"2",
-                            5 => .@"4",
-                            9 => .@"8",
-                            else => null,
-                        };
-                        if (maybe_scale) |lea_scale| {
-                            try cg.asmRegisterMemory(.{ ._, .lea }, rhs_reg, .{
-                                .base = .{ .reg = rhs_reg },
-                                .mod = .{ .rm = .{
-                                    .index = rhs_reg,
-                                    .scale = lea_scale,
-                                } },
-                            });
-                            if (tz <= 3) {
-                                try cg.asmRegisterMemory(.{ ._, .lea }, lhs_reg, .{
-                                    .base = .{ .reg = lhs_reg },
-                                    .mod = .{ .rm = .{
-                                        .index = rhs_reg,
-                                        .scale = .fromFactor(@as(u4, 1) << @intCast(tz)),
-                                    } },
-                                });
-                            } else {
-                                try cg.spillEflagsIfOccupied();
-                                try cg.asmRegisterImmediate(.{ ._l, .sh }, rhs_reg, .u(tz - 3));
-                                try cg.asmRegisterMemory(.{ ._, .lea }, lhs_reg, .{
-                                    .base = .{ .reg = lhs_reg },
-                                    .mod = .{ .rm = .{
-                                        .index = rhs_reg,
-                                        .scale = .@"8",
-                                    } },
-                                });
-                            }
-                        } else {
-                            try cg.spillEflagsIfOccupied();
-                            try cg.asmRegisterRegisterImmediate(
-                                .{ .i_, .mul },
-                                rhs_reg,
-                                rhs_reg,
-                                .u(elem_size),
-                            );
-                            try cg.asmRegisterMemory(.{ ._, .lea }, lhs_reg, .{
-                                .base = .{ .reg = lhs_reg },
-                                .mod = .{ .rm = .{ .index = rhs_reg } },
-                            });
-                        }
+                        try cg.spillEflagsIfOccupied();
+                        try cg.asmRegisterRegisterImmediate(
+                            .{ .i_, .mul },
+                            rhs_reg,
+                            rhs_reg,
+                            .u(elem_size),
+                        );
+                        try cg.asmRegisterMemory(.{ ._, .lea }, lhs_reg, .{
+                            .base = .{ .reg = lhs_reg },
+                            .mod = .{ .rm = .{ .index = rhs_reg } },
+                        });
                     } else if (elem_size > 8) {
                         try cg.spillEflagsIfOccupied();
                         try cg.asmRegisterImmediate(
@@ -174941,25 +171045,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
 
             .memset => try cg.airMemset(inst, false),
             .memset_safe => try cg.airMemset(inst, true),
-            .memcpy, .memmove => |air_tag| memcpy_blk: {
+            .memcpy, .memmove => |air_tag| {
                 const bin_op = air_datas[@backingInt(inst)].bin_op;
-                if (air_tag == .memcpy and
-                    !cg.typeOf(bin_op.lhs).isVolatilePtr(zcu) and
-                    !cg.typeOf(bin_op.rhs).isVolatilePtr(zcu))
-                {
-                    if (cg.constByteLen(bin_op.lhs) orelse cg.constByteLen(bin_op.rhs)) |len| {
-                        if (len <= 64) {
-                            var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
-                            if (len > 0) {
-                                try ops[0].toSlicePtr(cg);
-                                try ops[1].toSlicePtr(cg);
-                                try ops[0].memcpy(&ops[1], len, cg);
-                            }
-                            for (ops) |op| try op.die(cg);
-                            break :memcpy_blk;
-                        }
-                    }
-                }
                 var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs }) ++ .{undefined};
                 ops[2] = ops[0].getByteLen(cg) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f} {f} {f}", .{
@@ -178200,58 +174287,10 @@ fn processDeath(self: *CodeGen, inst: Air.Inst.Index, comptime opts: FreeOptions
     try self.inst_tracking.getPtr(inst).?.die(self, inst, opts);
 }
 
-fn finishAirResult(self: *CodeGen, inst: Air.Inst.Index, result: MCValue) !void {
+fn finishAirResult(self: *CodeGen, inst: Air.Inst.Index, result: MCValue) void {
     if (self.liveness.isUnused(inst) and self.air.instructions.items(.tag)[@backingInt(inst)] != .arg) switch (result) {
         .none, .dead, .unreach => {},
         else => unreachable, // Why didn't the result die?
-    } else if (self.pinned_ssa.get(inst)) |pinned_reg| {
-        switch (result) {
-            .none, .dead, .unreach => {
-                tracking_log.debug("{f} => {f} (birth)", .{ inst, result });
-                self.inst_tracking.putAssumeCapacityNoClobber(inst, .init(result));
-            },
-            else => {
-                var reg_locks: [4]?RegisterLock = .{ null, null, null, null };
-                for (result.getRegs(), 0..) |r, i| reg_locks[i] = self.register_manager.lockReg(r);
-                defer for (reg_locks) |maybe_lock| if (maybe_lock) |lock| self.register_manager.unlockReg(lock);
-                try self.genSetReg(pinned_reg, self.typeOfIndex(inst), result, .{});
-                for (result.getRegs()) |r| {
-                    if (RegisterManager.indexOfRegIntoTracked(r)) |ti| {
-                        if (!self.register_manager.isRegIndexFree(ti) and self.register_manager.registers[ti] == inst) {
-                            self.register_manager.freeRegIndex(ti);
-                        }
-                    }
-                }
-                if (self.eflags_inst == inst) self.eflags_inst = null;
-                const pinned_mcv: MCValue = .{ .register = pinned_reg };
-                tracking_log.debug("{f} => {f} (birth pinned)", .{ inst, pinned_mcv });
-                self.inst_tracking.putAssumeCapacityNoClobber(inst, .{ .long = pinned_mcv, .short = pinned_mcv });
-            },
-        }
-    } else if (self.pinned_ssa_pair.get(inst)) |pinned_pair| {
-        switch (result) {
-            .none, .dead, .unreach => {
-                tracking_log.debug("{f} => {f} (birth)", .{ inst, result });
-                self.inst_tracking.putAssumeCapacityNoClobber(inst, .init(result));
-            },
-            else => {
-                var reg_locks: [4]?RegisterLock = .{ null, null, null, null };
-                for (result.getRegs(), 0..) |r, i| reg_locks[i] = self.register_manager.lockReg(r);
-                defer for (reg_locks) |maybe_lock| if (maybe_lock) |lock| self.register_manager.unlockReg(lock);
-                const pinned_mcv: MCValue = .{ .register_pair = pinned_pair };
-                try self.genCopy(self.typeOfIndex(inst), pinned_mcv, result, .{});
-                for (result.getRegs()) |r| {
-                    if (RegisterManager.indexOfRegIntoTracked(r)) |ti| {
-                        if (!self.register_manager.isRegIndexFree(ti) and self.register_manager.registers[ti] == inst) {
-                            self.register_manager.freeRegIndex(ti);
-                        }
-                    }
-                }
-                if (self.eflags_inst == inst) self.eflags_inst = null;
-                tracking_log.debug("{f} => {f} (birth pinned pair)", .{ inst, pinned_mcv });
-                self.inst_tracking.putAssumeCapacityNoClobber(inst, .{ .long = pinned_mcv, .short = pinned_mcv });
-            },
-        }
     } else {
         tracking_log.debug("{f} => {f} (birth)", .{ inst, result });
         self.inst_tracking.putAssumeCapacityNoClobber(inst, .init(result));
@@ -178274,7 +174313,7 @@ fn finishAir(
         if (self.reused_operands.isSet(op_index)) continue;
         try self.processDeath(op.toIndexAllowNone() orelse continue, .{});
     }
-    try self.finishAirResult(inst, result);
+    self.finishAirResult(inst, result);
 }
 
 const FrameLayout = struct {
@@ -178773,9 +174812,6 @@ fn reuseOperandAdvanced(
 ) bool {
     if (!self.liveness.operandDies(inst, op_index))
         return false;
-    for (mcv.getRegs()) |reg| {
-        if (self.register_manager.isRegPinned(reg)) return false;
-    }
 
     switch (mcv) {
         .register,
@@ -181187,239 +177223,6 @@ fn genCondBrMir(self: *CodeGen, ty: Type, mcv: MCValue) !?Mir.Inst.Index {
     }
 }
 
-fn isZeroConst(cg: *CodeGen, ref: Air.Inst.Ref) bool {
-    const zcu = cg.pt.zcu;
-    const ip_index = ref.toInterned() orelse return false;
-    const val = Value.fromInterned(ip_index);
-    if (val.isUndef(zcu)) return false;
-    var space: Value.BigIntSpace = undefined;
-    return val.toBigInt(&space, zcu).eqlZero();
-}
-
-fn isZeroExtendedFromU64(cg: *CodeGen, ref: Air.Inst.Ref) bool {
-    const zcu = cg.pt.zcu;
-    if (ref.toIndex()) |idx| {
-        const tag = cg.air.instructions.items(.tag)[@backingInt(idx)];
-        switch (tag) {
-            .int_cast, .int_cast_safe => {
-                const operand = cg.air.instructions.items(.data)[@backingInt(idx)].ty_op.operand;
-                const src_ty = cg.typeOf(operand);
-                if (!src_ty.isInt(zcu)) return false;
-                const info = src_ty.intInfo(zcu);
-                return info.signedness == .unsigned and info.bits <= 64;
-            },
-            .bit_cast => {
-                const operand = cg.air.instructions.items(.data)[@backingInt(idx)].ty_op.operand;
-                const op_idx = operand.toIndex() orelse return cg.isZeroExtendedFromU64(operand);
-                const op_tag = cg.air.instructions.items(.tag)[@backingInt(op_idx)];
-                switch (op_tag) {
-                    .int_cast, .int_cast_safe => return cg.isZeroExtendedFromU64(operand),
-                    .aggregate_init => {
-                        const ty_pl = cg.air.instructions.items(.data)[@backingInt(op_idx)].ty_pl;
-                        const agg_ty = ty_pl.ty;
-                        switch (zcu.intern_pool.indexToKey(agg_ty.toIntern())) {
-                            inline .array_type, .vector_type => |seq| {
-                                if (seq.len != 2) return false;
-                                const elem_ty = Type.fromInterned(seq.child);
-                                if (!elem_ty.isInt(zcu) or elem_ty.intInfo(zcu).bits != 64) return false;
-                                const elems: []const Air.Inst.Ref = @ptrCast(cg.air.extra.items[ty_pl.payload..][0..2]);
-                                return cg.isZeroConst(elems[1]);
-                            },
-                            .struct_type => {
-                                if (agg_ty.structFieldCount(zcu) != 2) return false;
-                                if (agg_ty.structFieldOffset(0, zcu) != 0 or agg_ty.structFieldOffset(1, zcu) != 8) return false;
-                                const f0_ty = agg_ty.fieldType(0, zcu);
-                                const f1_ty = agg_ty.fieldType(1, zcu);
-                                if (!f0_ty.isInt(zcu) or f0_ty.intInfo(zcu).bits != 64) return false;
-                                if (!f1_ty.isInt(zcu) or f1_ty.intInfo(zcu).bits != 64) return false;
-                                const elems: []const Air.Inst.Ref = @ptrCast(cg.air.extra.items[ty_pl.payload..][0..2]);
-                                return cg.isZeroConst(elems[1]);
-                            },
-                            else => return false,
-                        }
-                    },
-                    else => return false,
-                }
-            },
-            else => return false,
-        }
-    }
-    const ip_index = ref.toInterned() orelse return false;
-    const val = Value.fromInterned(ip_index);
-    if (val.isUndef(zcu)) return false;
-    var space: Value.BigIntSpace = undefined;
-    const big = val.toBigInt(&space, zcu);
-    return if (big.toInt(u64)) |_| true else |_| false;
-}
-
-fn isWideningU64ToU128Mul(cg: *CodeGen, ty: Type, lhs: Air.Inst.Ref, rhs: Air.Inst.Ref) bool {
-    const zcu = cg.pt.zcu;
-    if (cg.target.cpu.arch != .x86_64) return false;
-    if (!ty.isInt(zcu)) return false;
-    const info = ty.intInfo(zcu);
-    if (info.signedness != .unsigned or info.bits != 128) return false;
-    return cg.isZeroExtendedFromU64(lhs) and cg.isZeroExtendedFromU64(rhs);
-}
-
-fn selectMulWideU128(cg: *CodeGen, res: *[1]Temp, ty: Type, ops: *[2]Temp) InnerError!void {
-    cg.select(res, &.{ty}, ops, comptime &.{ .{
-        .required_features = .{ .@"64bit", null, null, null },
-        .src_constraints = .{ .{ .unsigned_int = .xword }, .{ .unsigned_int = .xword }, .any },
-        .patterns = &.{
-            .{ .src = .{ .gpr_pair, .gpr_pair, .none } },
-        },
-        .dst_temps = .{ .{ .reg_pair = .{ .rax, .rdx } }, .unused },
-        .clobbers = .{ .eflags = true },
-        .each = .{ .once = &.{
-            .{ ._, ._, .mov, .dst0q0, .src0q0, ._, ._ },
-            .{ ._, ._, .mul, .src1q0, ._, ._, ._ },
-        } },
-    }, .{
-        .required_features = .{ .@"64bit", null, null, null },
-        .src_constraints = .{ .{ .unsigned_int = .xword }, .{ .unsigned_int = .xword }, .any },
-        .patterns = &.{
-            .{ .src = .{ .gpr_pair, .mem, .none } },
-            .{ .src = .{ .mem, .gpr_pair, .none }, .commute = .{ 0, 1 } },
-        },
-        .dst_temps = .{ .{ .reg_pair = .{ .rax, .rdx } }, .unused },
-        .clobbers = .{ .eflags = true },
-        .each = .{ .once = &.{
-            .{ ._, ._, .mov, .dst0q0, .src0q0, ._, ._ },
-            .{ ._, ._, .mul, .src1q, ._, ._, ._ },
-        } },
-    }, .{
-        .required_features = .{ .@"64bit", null, null, null },
-        .src_constraints = .{ .{ .unsigned_int = .xword }, .{ .unsigned_int = .xword }, .any },
-        .patterns = &.{
-            .{ .src = .{ .mem, .mem, .none } },
-            .{ .src = .{ .to_mem, .mem, .none } },
-            .{ .src = .{ .mem, .to_mem, .none } },
-            .{ .src = .{ .to_mem, .to_mem, .none } },
-        },
-        .dst_temps = .{ .{ .reg_pair = .{ .rax, .rdx } }, .unused },
-        .clobbers = .{ .eflags = true },
-        .each = .{ .once = &.{
-            .{ ._, ._, .mov, .dst0q0, .src0q, ._, ._ },
-            .{ ._, ._, .mul, .src1q, ._, ._, ._ },
-        } },
-    } }) catch |err| switch (err) {
-        error.SelectFailed => unreachable,
-        else => |e| return e,
-    };
-}
-
-const MulLeaInfo = struct {
-    scale: enum { @"2", @"4", @"8" },
-    shift: u6,
-    imm_is_lhs: bool,
-};
-
-fn constMulLeaScale(cg: *CodeGen, ref: Air.Inst.Ref, int_bits: u16) ?struct { scale: @FieldType(MulLeaInfo, "scale"), shift: u6 } {
-    const zcu = cg.pt.zcu;
-    const ip_index = ref.toInterned() orelse return null;
-    const val = Value.fromInterned(ip_index);
-    if (val.isUndef(zcu)) return null;
-    var space: Value.BigIntSpace = undefined;
-    const big = val.toBigInt(&space, zcu);
-    const v = big.toInt(u64) catch return null;
-    if (v == 0 or v > std.math.maxInt(i32)) return null;
-    const tz: u6 = @intCast(@ctz(v));
-    if (tz >= int_bits) return null;
-    const odd = v >> tz;
-    const scale: @FieldType(MulLeaInfo, "scale") = switch (odd) {
-        3 => .@"2",
-        5 => .@"4",
-        9 => .@"8",
-        else => return null,
-    };
-    return .{ .scale = scale, .shift = tz };
-}
-
-fn mulByLeaScale(cg: *CodeGen, ty: Type, lhs: Air.Inst.Ref, rhs: Air.Inst.Ref) ?MulLeaInfo {
-    const zcu = cg.pt.zcu;
-    if (!ty.isInt(zcu)) return null;
-    const info = ty.intInfo(zcu);
-    if (info.bits != 32 and !(info.bits == 64 and cg.target.cpu.arch == .x86_64)) return null;
-    if (cg.constMulLeaScale(rhs, info.bits)) |info_r| return .{ .scale = info_r.scale, .shift = info_r.shift, .imm_is_lhs = false };
-    if (cg.constMulLeaScale(lhs, info.bits)) |info_l| return .{ .scale = info_l.scale, .shift = info_l.shift, .imm_is_lhs = true };
-    return null;
-}
-
-fn selectMulByLea(
-    cg: *CodeGen,
-    res: *[1]Temp,
-    ty: Type,
-    ops: *[2]Temp,
-    lea_info: MulLeaInfo,
-) InnerError!void {
-    switch (lea_info.scale) {
-        inline else => |scale| {
-            const mem_scale: Memory.Scale = switch (scale) {
-                .@"2" => .@"2",
-                .@"4" => .@"4",
-                .@"8" => .@"8",
-            };
-            if (!lea_info.imm_is_lhs) {
-                cg.select(res, &.{ty}, ops, comptime &.{ .{
-                    .src_constraints = .{ .{ .int = .dword }, .{ .int = .dword }, .any },
-                    .patterns = &.{
-                        .{ .src = .{ .to_gpr, .imm32, .none } },
-                    },
-                    .dst_temps = .{ .{ .mut_rc = .{ .ref = .src0, .rc = .general_purpose } }, .unused },
-                    .each = .{ .once = &.{
-                        .{ ._, ._, .lea, .dst0d, .leasi(.src0d, mem_scale, .src0), ._, ._ },
-                    } },
-                }, .{
-                    .required_features = .{ .@"64bit", null, null, null },
-                    .src_constraints = .{ .{ .int = .qword }, .{ .int = .qword }, .any },
-                    .patterns = &.{
-                        .{ .src = .{ .to_gpr, .simm32, .none } },
-                    },
-                    .dst_temps = .{ .{ .mut_rc = .{ .ref = .src0, .rc = .general_purpose } }, .unused },
-                    .each = .{ .once = &.{
-                        .{ ._, ._, .lea, .dst0q, .leasi(.src0q, mem_scale, .src0), ._, ._ },
-                    } },
-                } }) catch |err| switch (err) {
-                    error.SelectFailed => unreachable,
-                    else => |e| return e,
-                };
-            } else {
-                cg.select(res, &.{ty}, ops, comptime &.{ .{
-                    .src_constraints = .{ .{ .int = .dword }, .{ .int = .dword }, .any },
-                    .patterns = &.{
-                        .{ .src = .{ .imm32, .to_gpr, .none }, .commute = .{ 0, 1 } },
-                    },
-                    .dst_temps = .{ .{ .mut_rc = .{ .ref = .src0, .rc = .general_purpose } }, .unused },
-                    .each = .{ .once = &.{
-                        .{ ._, ._, .lea, .dst0d, .leasi(.src0d, mem_scale, .src0), ._, ._ },
-                    } },
-                }, .{
-                    .required_features = .{ .@"64bit", null, null, null },
-                    .src_constraints = .{ .{ .int = .qword }, .{ .int = .qword }, .any },
-                    .patterns = &.{
-                        .{ .src = .{ .simm32, .to_gpr, .none }, .commute = .{ 0, 1 } },
-                    },
-                    .dst_temps = .{ .{ .mut_rc = .{ .ref = .src0, .rc = .general_purpose } }, .unused },
-                    .each = .{ .once = &.{
-                        .{ ._, ._, .lea, .dst0q, .leasi(.src0q, mem_scale, .src0), ._, ._ },
-                    } },
-                } }) catch |err| switch (err) {
-                    error.SelectFailed => unreachable,
-                    else => |e| return e,
-                };
-            }
-        },
-    }
-    if (lea_info.shift > 0) {
-        const dst_reg = res[0].tracking(cg).short.register;
-        const dst_lock = cg.register_manager.lockReg(dst_reg);
-        defer if (dst_lock) |lock| cg.register_manager.unlockReg(lock);
-        try cg.spillEflagsIfOccupied();
-        const sized_reg = if (ty.intInfo(cg.pt.zcu).bits == 64) dst_reg.to64() else dst_reg.to32();
-        try cg.asmRegisterImmediate(.{ ._l, .sh }, sized_reg, .u(lea_info.shift));
-    }
-}
-
 fn airCondBr(self: *CodeGen, inst: Air.Inst.Index) !void {
     const cond_br = self.air.unwrapCondBr(inst);
     const then_body = cond_br.then_body;
@@ -181537,18 +177340,11 @@ fn isErrPtr(self: *CodeGen, maybe_inst: ?Air.Inst.Index, ptr_ty: Type, ptr_mcv: 
 }
 
 fn lowerBlock(self: *CodeGen, inst: Air.Inst.Index, body: []const Air.Inst.Index) !void {
-    return self.lowerBlockWithDest(inst, body, null);
-}
-
-fn lowerBlockWithDest(self: *CodeGen, inst: Air.Inst.Index, body: []const Air.Inst.Index, store_dest: ?MCValue) !void {
     // A block is a setup to be able to jump to the end.
     const inst_tracking_i = self.inst_tracking.count();
     self.inst_tracking.putAssumeCapacityNoClobber(inst, .init(.unreach));
 
-    try self.blocks.putNoClobber(self.gpa, inst, .{
-        .state = self.initRetroactiveState(),
-        .store_dest = store_dest,
-    });
+    try self.blocks.putNoClobber(self.gpa, inst, .{ .state = self.initRetroactiveState() });
     const liveness = self.liveness.getBlock(inst);
 
     try self.genBody(body);
@@ -181659,12 +177455,21 @@ fn lowerSwitchBr(
             condition_index,
             .{ .air_ref = Air.internedToRef(min.?.toIntern()) },
         );
+        const else_reloc = if (switch_br.else_body_len > 0) else_reloc: {
+            var cond_temp = try cg.tempInit(unsigned_condition_ty, condition_index);
+            var table_max_temp = try cg.tempFromValue(try cg.pt.intValue(unsigned_condition_ty, table_len - 1));
+            const cc_temp = cond_temp.cmpInts(.gt, &table_max_temp, cg) catch |err| switch (err) {
+                error.SelectFailed => unreachable,
+                else => |e| return e,
+            };
+            try cond_temp.die(cg);
+            try table_max_temp.die(cg);
+            const else_reloc = try cg.asmJccReloc(cc_temp.tracking(cg).short.eflags, undefined);
+            try cc_temp.die(cg);
+            break :else_reloc else_reloc;
+        } else undefined;
         const table_start: u31 = @intCast(cg.mir_table.items.len);
-        const else_reloc = dispatch: {
-            // Materialize and truncate `condition_index_reg` BEFORE emitting the `ja else_body`
-            // range check so any register spills triggered by `copyToTmpRegister` or
-            // `truncateRegister` dominate BOTH the jump-table cases and `else_body`
-            // (which share the `saveState()` tracking snapshot below).
+        {
             const condition_index_reg = condition_index_reg: {
                 if (condition_index.isRegister()) {
                     const condition_index_reg = condition_index.getReg().?;
@@ -181675,21 +177480,6 @@ fn lowerSwitchBr(
             const condition_index_lock = cg.register_manager.lockReg(condition_index_reg);
             defer if (condition_index_lock) |lock| cg.register_manager.unlockReg(lock);
             try cg.truncateRegister(unsigned_condition_ty, condition_index_reg);
-
-            const else_reloc = if (switch_br.else_body_len > 0) else_reloc: {
-                var cond_temp = try cg.tempInit(unsigned_condition_ty, condition_index);
-                var table_max_temp = try cg.tempFromValue(try cg.pt.intValue(unsigned_condition_ty, table_len - 1));
-                const cc_temp = cond_temp.cmpInts(.gt, &table_max_temp, cg) catch |err| switch (err) {
-                    error.SelectFailed => unreachable,
-                    else => |e| return e,
-                };
-                try cond_temp.die(cg);
-                try table_max_temp.die(cg);
-                const else_reloc = try cg.asmJccReloc(cc_temp.tracking(cg).short.eflags, undefined);
-                try cc_temp.die(cg);
-                break :else_reloc else_reloc;
-            } else undefined;
-
             const ptr_size = @divExact(cg.target.ptrBitWidth(), 8);
             try cg.asmMemory(.{ ._mp, .j }, .{
                 .base = .table,
@@ -181700,8 +177490,7 @@ fn lowerSwitchBr(
                     .disp = table_start * ptr_size,
                 } },
             });
-            break :dispatch else_reloc;
-        };
+        }
         const else_reloc_marker: u32 = 0;
         assert(cg.mir_instructions.len > else_reloc_marker);
         try cg.mir_table.appendNTimes(cg.gpa, else_reloc_marker, table_len);
@@ -181783,240 +177572,118 @@ fn lowerSwitchBr(
         return;
     }
 
-    // On x86_64 non-loop switches, emit 64-bit bitmask multi-item cases (`items.len >= 3`
-    // in a 64-value window, e.g. `' ', '\t', '\n', '\r'`) BEFORE single-item cases so hot
-    // multi-value prongs (like whitespace skipping in lexers) are tested first.
-    const BitmaskPlan = struct { bit_size: u64, base_v: u64, span_v: u64, mask: u64 };
-    const use_bitmask_first = !is_loop and cg.target.cpu.arch == .x86_64 and
-        condition == .register and condition.register.class() == .general_purpose;
-    const pass_count: usize = if (use_bitmask_first) 2 else 1;
-    var last_cases_it = switch_br.iterateCases();
+    var cases_it = switch_br.iterateCases();
+    while (cases_it.next()) |case| {
+        const relocs = try allocator.alloc(Mir.Inst.Index, case.items.len + case.ranges.len);
+        defer allocator.free(relocs);
 
-    for (0..pass_count) |pass| {
-        var cases_it = switch_br.iterateCases();
-        while (cases_it.next()) |case| {
-            const bm_plan: ?BitmaskPlan = blk_bm: {
-                if (cg.target.cpu.arch != .x86_64 or case.ranges.len != 0 or case.items.len < 3 or
-                    condition != .register or condition.register.class() != .general_purpose)
-                {
-                    break :blk_bm null;
-                }
-                const bit_size: u64 = switch (condition_ty.zigTypeTag(zcu)) {
-                    .int, .@"enum" => tag_blk: {
-                        const info = condition_ty.intInfo(zcu);
-                        if (info.signedness != .unsigned) break :blk_bm null;
-                        break :tag_blk info.bits;
-                    },
-                    else => break :blk_bm null,
-                };
-                switch (bit_size) {
-                    8, 16, 32, 64 => {},
-                    else => break :blk_bm null,
-                }
-                var min_v: u64 = std.math.maxInt(u64);
-                var max_v: u64 = 0;
-                for (case.items) |item| {
-                    const item_mcv = try cg.resolveInst(item);
-                    if (item_mcv != .immediate) break :blk_bm null;
-                    const v = item_mcv.immediate;
-                    if (v < min_v) min_v = v;
-                    if (v > max_v) max_v = v;
-                }
-                if (max_v - min_v > 63) break :blk_bm null;
-
-                const base_v: u64 = if (max_v <= 63) 0 else min_v;
-                const span_v: u64 = max_v - base_v;
-                var mask: u64 = 0;
-                for (case.items) |item| {
-                    const v = (try cg.resolveInst(item)).immediate;
-                    mask |= @as(u64, 1) << @intCast(v - base_v);
-                }
-                break :blk_bm .{ .bit_size = bit_size, .base_v = base_v, .span_v = span_v, .mask = mask };
-            };
-
-            if (use_bitmask_first) {
-                if (pass == 0 and bm_plan == null) continue;
-                if (pass == 1 and bm_plan != null) continue;
-            }
-
-            if (bm_plan) |bm| {
-                const bit_size = bm.bit_size;
-                const base_v = bm.base_v;
-                const span_v = bm.span_v;
-                const mask = bm.mask;
-
-                try cg.spillEflagsIfOccupied();
-                const cond_reg = condition.register;
-                const ja_skip_reloc, const jnc_skip_reloc = emit_bm: {
-                    const cond_lock = cg.register_manager.lockReg(cond_reg);
-                    defer if (cond_lock) |l| cg.register_manager.unlockReg(l);
-
-                    const val_tmp = try cg.tempAllocReg(.u64, abi.RegisterClass.gp);
-                    const val_reg = val_tmp.tracking(cg).short.register.to64();
-                    const val_lock = cg.register_manager.lockReg(val_reg);
-                    defer if (val_lock) |l| cg.register_manager.unlockReg(l);
-
-                    const mask_tmp = try cg.tempAllocReg(.u64, abi.RegisterClass.gp);
-                    const mask_reg = mask_tmp.tracking(cg).short.register.to64();
-
-                    switch (bit_size) {
-                        8 => try cg.asmRegisterRegister(.{ ._, .movzx }, val_reg.to32(), cond_reg.to8()),
-                        16 => try cg.asmRegisterRegister(.{ ._, .movzx }, val_reg.to32(), cond_reg.to16()),
-                        32 => try cg.asmRegisterRegister(.{ ._, .mov }, val_reg.to32(), cond_reg.to32()),
-                        64 => try cg.asmRegisterRegister(.{ ._, .mov }, val_reg.to64(), cond_reg.to64()),
-                        else => unreachable,
-                    }
-                    if (base_v != 0) {
-                        if (std.math.cast(i32, base_v)) |b32| {
-                            try cg.asmRegisterImmediate(.{ ._, .sub }, val_reg.to64(), .s(b32));
-                        } else {
-                            try cg.asmRegisterImmediate(.{ ._, .mov }, mask_reg.to64(), .u(base_v));
-                            try cg.asmRegisterRegister(.{ ._, .sub }, val_reg.to64(), mask_reg.to64());
-                        }
-                    }
-                    try cg.asmRegisterImmediate(.{ ._, .cmp }, val_reg.to64(), .u(span_v));
-                    const r_ja = try cg.asmJccReloc(.a, undefined);
-                    if (mask <= std.math.maxInt(u32)) {
-                        try cg.asmRegisterImmediate(.{ ._, .mov }, mask_reg.to32(), .u(mask));
-                    } else {
-                        try cg.asmRegisterImmediate(.{ ._, .mov }, mask_reg.to64(), .u(mask));
-                    }
-                    try cg.asmRegisterRegister(.{ ._, .bt }, mask_reg.to64(), val_reg.to64());
-                    const r_jnc = try cg.asmJccReloc(.nc, undefined);
-
-                    try mask_tmp.die(cg);
-                    try val_tmp.die(cg);
+        try cg.spillEflagsIfOccupied();
+        for (case.items, relocs[0..case.items.len]) |item, *reloc| {
+            const item_mcv = try cg.resolveInst(item);
+            const cc: Condition = switch (condition) {
+                .eflags => |cc| switch (item_mcv.immediate) {
+                    0 => cc.negate(),
+                    1 => cc,
+                    else => unreachable,
+                },
+                else => cc: {
+                    var cond_temp = try cg.tempInit(condition_ty, condition);
+                    var item_temp = try cg.tempInit(condition_ty, item_mcv);
+                    const cc_temp = cond_temp.cmpInts(.eq, &item_temp, cg) catch |err| switch (err) {
+                        error.SelectFailed => unreachable,
+                        else => |e| return e,
+                    };
+                    try item_temp.die(cg);
+                    const cc = cc_temp.tracking(cg).short.eflags;
+                    try cc_temp.die(cg);
+                    try cond_temp.die(cg);
                     try cg.resetTemps(@fromBackingInt(@intCast(0)));
-                    break :emit_bm .{ r_ja, r_jnc };
-                };
-
-                cg.checkInvariantsAfterAirInst();
-                const state = try cg.saveState();
-                for (liveness.deaths[case.idx]) |operand| try cg.processDeath(operand, .{});
-                try cg.genBodyBlock(case.body);
-                try cg.restoreState(state, &.{}, .{
-                    .emit_instructions = false,
-                    .update_tracking = true,
-                    .resurrect = true,
-                    .close_scope = true,
-                });
-                cg.performReloc(ja_skip_reloc);
-                cg.performReloc(jnc_skip_reloc);
-                continue;
-            }
-
-            const relocs = try allocator.alloc(Mir.Inst.Index, case.items.len + case.ranges.len);
-            defer allocator.free(relocs);
-
-            try cg.spillEflagsIfOccupied();
-            for (case.items, relocs[0..case.items.len]) |item, *reloc| {
-                const item_mcv = try cg.resolveInst(item);
-                const cc: Condition = switch (condition) {
-                    .eflags => |cc| switch (item_mcv.immediate) {
-                        0 => cc.negate(),
-                        1 => cc,
-                        else => unreachable,
-                    },
-                    else => cc: {
-                        var cond_temp = try cg.tempInit(condition_ty, condition);
-                        var item_temp = try cg.tempInit(condition_ty, item_mcv);
-                        const cc_temp = cond_temp.cmpInts(.eq, &item_temp, cg) catch |err| switch (err) {
-                            error.SelectFailed => unreachable,
-                            else => |e| return e,
-                        };
-                        try item_temp.die(cg);
-                        const cc = cc_temp.tracking(cg).short.eflags;
-                        try cc_temp.die(cg);
-                        try cond_temp.die(cg);
-                        try cg.resetTemps(@fromBackingInt(@intCast(0)));
-                        break :cc cc;
-                    },
-                };
-                reloc.* = try cg.asmJccReloc(cc, undefined);
-            }
-
-            for (case.ranges, relocs[case.items.len..]) |range, *reloc| {
-                var cond_temp = try cg.tempInit(condition_ty, condition);
-                const min_mcv = try cg.resolveInst(range[0]);
-                const max_mcv = try cg.resolveInst(range[1]);
-                // `null` means always false.
-                const lt_min = cc: switch (condition) {
-                    .eflags => |cc| switch (min_mcv.immediate) {
-                        0 => null, // condition never <0
-                        1 => cc.negate(),
-                        else => unreachable,
-                    },
-                    else => {
-                        var min_temp = try cg.tempInit(condition_ty, min_mcv);
-                        const cc_temp = cond_temp.cmpInts(.lt, &min_temp, cg) catch |err| switch (err) {
-                            error.SelectFailed => unreachable,
-                            else => |e| return e,
-                        };
-                        try min_temp.die(cg);
-                        const cc = cc_temp.tracking(cg).short.eflags;
-                        try cc_temp.die(cg);
-                        break :cc cc;
-                    },
-                };
-                const lt_min_reloc = if (lt_min) |cc| r: {
-                    break :r try cg.asmJccReloc(cc, undefined);
-                } else null;
-                // `null` means always true.
-                const lte_max = switch (condition) {
-                    .eflags => |cc| switch (max_mcv.immediate) {
-                        0 => cc.negate(),
-                        1 => null, // condition always >=1
-                        else => unreachable,
-                    },
-                    else => cc: {
-                        var max_temp = try cg.tempInit(condition_ty, max_mcv);
-                        const cc_temp = cond_temp.cmpInts(.lte, &max_temp, cg) catch |err| switch (err) {
-                            error.SelectFailed => unreachable,
-                            else => |e| return e,
-                        };
-                        try max_temp.die(cg);
-                        const cc = cc_temp.tracking(cg).short.eflags;
-                        try cc_temp.die(cg);
-                        break :cc cc;
-                    },
-                };
-                try cond_temp.die(cg);
-                try cg.resetTemps(@fromBackingInt(@intCast(0)));
-                // "Success" case is in `reloc`....
-                if (lte_max) |cc| {
-                    reloc.* = try cg.asmJccReloc(cc, undefined);
-                } else {
-                    reloc.* = try cg.asmJmpReloc(undefined);
-                }
-                // ...and "fail" case falls through to next checks.
-                if (lt_min_reloc) |r| cg.performReloc(r);
-            }
-
-            cg.checkInvariantsAfterAirInst();
-
-            // The jump to skip this case if the conditions all failed.
-            const skip_case_reloc = try cg.asmJmpReloc(undefined);
-            const state = try cg.saveState();
-
-            for (liveness.deaths[case.idx]) |operand| try cg.processDeath(operand, .{});
-
-            // Relocate all success cases to the body we're about to generate.
-            for (relocs) |reloc| cg.performReloc(reloc);
-            try cg.genBodyBlock(case.body);
-            try cg.restoreState(state, &.{}, .{
-                .emit_instructions = false,
-                .update_tracking = true,
-                .resurrect = true,
-                .close_scope = true,
-            });
-
-            // Relocate the "skip" branch to fall through to the next case.
-            cg.performReloc(skip_case_reloc);
+                    break :cc cc;
+                },
+            };
+            reloc.* = try cg.asmJccReloc(cc, undefined);
         }
-        last_cases_it = cases_it;
+
+        for (case.ranges, relocs[case.items.len..]) |range, *reloc| {
+            var cond_temp = try cg.tempInit(condition_ty, condition);
+            const min_mcv = try cg.resolveInst(range[0]);
+            const max_mcv = try cg.resolveInst(range[1]);
+            // `null` means always false.
+            const lt_min = cc: switch (condition) {
+                .eflags => |cc| switch (min_mcv.immediate) {
+                    0 => null, // condition never <0
+                    1 => cc.negate(),
+                    else => unreachable,
+                },
+                else => {
+                    var min_temp = try cg.tempInit(condition_ty, min_mcv);
+                    const cc_temp = cond_temp.cmpInts(.lt, &min_temp, cg) catch |err| switch (err) {
+                        error.SelectFailed => unreachable,
+                        else => |e| return e,
+                    };
+                    try min_temp.die(cg);
+                    const cc = cc_temp.tracking(cg).short.eflags;
+                    try cc_temp.die(cg);
+                    break :cc cc;
+                },
+            };
+            const lt_min_reloc = if (lt_min) |cc| r: {
+                break :r try cg.asmJccReloc(cc, undefined);
+            } else null;
+            // `null` means always true.
+            const lte_max = switch (condition) {
+                .eflags => |cc| switch (max_mcv.immediate) {
+                    0 => cc.negate(),
+                    1 => null, // condition always >=1
+                    else => unreachable,
+                },
+                else => cc: {
+                    var max_temp = try cg.tempInit(condition_ty, max_mcv);
+                    const cc_temp = cond_temp.cmpInts(.lte, &max_temp, cg) catch |err| switch (err) {
+                        error.SelectFailed => unreachable,
+                        else => |e| return e,
+                    };
+                    try max_temp.die(cg);
+                    const cc = cc_temp.tracking(cg).short.eflags;
+                    try cc_temp.die(cg);
+                    break :cc cc;
+                },
+            };
+            try cond_temp.die(cg);
+            try cg.resetTemps(@fromBackingInt(@intCast(0)));
+            // "Success" case is in `reloc`....
+            if (lte_max) |cc| {
+                reloc.* = try cg.asmJccReloc(cc, undefined);
+            } else {
+                reloc.* = try cg.asmJmpReloc(undefined);
+            }
+            // ...and "fail" case falls through to next checks.
+            if (lt_min_reloc) |r| cg.performReloc(r);
+        }
+
+        cg.checkInvariantsAfterAirInst();
+
+        // The jump to skip this case if the conditions all failed.
+        const skip_case_reloc = try cg.asmJmpReloc(undefined);
+        const state = try cg.saveState();
+
+        for (liveness.deaths[case.idx]) |operand| try cg.processDeath(operand, .{});
+
+        // Relocate all success cases to the body we're about to generate.
+        for (relocs) |reloc| cg.performReloc(reloc);
+        try cg.genBodyBlock(case.body);
+        try cg.restoreState(state, &.{}, .{
+            .emit_instructions = false,
+            .update_tracking = true,
+            .resurrect = true,
+            .close_scope = true,
+        });
+
+        // Relocate the "skip" branch to fall through to the next case.
+        cg.performReloc(skip_case_reloc);
     }
     if (switch_br.else_body_len > 0) {
-        const else_body = last_cases_it.elseBody();
+        const else_body = cases_it.elseBody();
         const state = try cg.saveState();
 
         const else_deaths = liveness.deaths.len - 1;
@@ -182162,12 +177829,8 @@ fn airSwitchDispatch(self: *CodeGen, inst: Air.Inst.Index) !void {
         }
         {
             const condition_index_reg = if (condition_mcv.isRegister()) condition_mcv.getReg().? else cond: {
-                var avail_regs = loop_data.state.free_registers;
-                var unpinned = self.register_manager.pinned_registers;
-                unpinned.toggleAll();
-                avail_regs.setIntersection(unpinned);
                 const condition_index_reg =
-                    RegisterManager.regAtTrackedIndex(@intCast(avail_regs.findFirstSet().?));
+                    RegisterManager.regAtTrackedIndex(@intCast(loop_data.state.free_registers.findFirstSet().?));
                 try self.genSetReg(condition_index_reg, condition_ty, condition_mcv, .{});
                 break :cond condition_index_reg;
             };
@@ -182232,32 +177895,8 @@ fn airBr(self: *CodeGen, inst: Air.Inst.Index) !void {
     const block_tracking = self.inst_tracking.getPtr(br.block_inst).?;
     const block_data = self.blocks.getPtr(br.block_inst).?;
     const first_br = block_data.relocs.items.len == 0;
-    var consumed_operand_death = false;
     const block_result = result: {
         if (block_unused) break :result .none;
-
-        if (block_data.store_dest) |store_dest| {
-            try self.genCopy(block_ty, store_dest, try self.resolveInst(br.operand), .{});
-            break :result .none;
-        }
-
-        // Fast path: when `!first_br` and a dying `br.operand` ALREADY lives in the exact
-        // register of `block_tracking.short`, transfer ownership directly without spilling
-        // `br.operand` to stack and immediately reloading it back into the same register!
-        if (!first_br and self.liveness.operandDies(inst, 0) and block_tracking.short == .register) {
-            const dst_reg = block_tracking.short.register;
-            if (!self.register_manager.isRegPinned(dst_reg)) {
-                const pre_mcv = try self.resolveInst(br.operand);
-                if (pre_mcv == .register and pre_mcv.register.id() == dst_reg.id() and
-                    pre_mcv.register.size() == dst_reg.size())
-                {
-                    if (br.operand.toIndex()) |op_inst| try self.processDeath(op_inst, .{});
-                    consumed_operand_death = true;
-                    try self.getValue(block_tracking.short, br.block_inst);
-                    break :result block_tracking.short;
-                }
-            }
-        }
 
         if (!first_br) try self.getValue(block_tracking.short, null);
         const src_mcv = try self.resolveInst(br.operand);
@@ -182286,7 +177925,7 @@ fn airBr(self: *CodeGen, inst: Air.Inst.Index) !void {
     };
 
     // Process operand death so that it is properly accounted for in the State below.
-    if (!consumed_operand_death and self.liveness.operandDies(inst, 0)) {
+    if (self.liveness.operandDies(inst, 0)) {
         if (br.operand.toIndex()) |op_inst| try self.processDeath(op_inst, .{});
     }
 
@@ -182333,10 +177972,8 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
 
     var it = unwrapped_asm.iterateOutputs();
     while (it.next()) |out| {
-        const maybe_inst = switch (out.operand) {
-            .none => inst,
-            else => null,
-        };
+        const is_live_result = out.operand == .none and !self.liveness.isUnused(inst);
+        const maybe_inst: ?Air.Inst.Index = if (is_live_result) inst else null;
         const ty = switch (out.operand) {
             .none => self.typeOfIndex(inst),
             else => self.typeOf(out.operand).childType(zcu),
@@ -182401,14 +178038,14 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
             };
         };
         if (arg_mcv.getReg()) |reg| if (RegisterManager.indexOfRegIntoTracked(reg)) |tracked_index| {
-            try self.register_manager.getRegIndex(tracked_index, if (out.operand == .none) inst else null);
+            try self.register_manager.getRegIndex(tracked_index, maybe_inst);
             _ = self.register_manager.lockRegIndexAssumeUnused(tracked_index);
         };
         if (!std.mem.eql(u8, out.name, "_"))
             arg_map.putAssumeCapacityNoClobber(out.name, @intCast(args_len));
         args[args_len] = arg_mcv;
         args_len += 1;
-        if (out.operand == .none) result = arg_mcv;
+        if (is_live_result) result = arg_mcv;
         if (is_read) try self.load(arg_mcv, self.typeOf(out.operand), .{ .air_ref = out.operand });
     }
 
@@ -184606,43 +180243,6 @@ fn genInlineMemcpy(cg: *CodeGen, dst_ptr: MCValue, src_ptr: MCValue, len: MCValu
 
 /// Returns `true` iff it would be efficient to use `genConstMemcpy` for a copy
 /// of `len` bytes instead of using `rep movsb`.
-fn constByteLen(cg: *CodeGen, ref: Air.Inst.Ref) ?u64 {
-    const zcu = cg.pt.zcu;
-    const ip = &zcu.intern_pool;
-    const ptr_info = ip.indexToKey(cg.typeOf(ref).toIntern()).ptr_type;
-    const elem_size = Type.fromInterned(ptr_info.child).abiSize(zcu);
-    switch (ptr_info.flags.size) {
-        .one => {
-            const array_info = ip.indexToKey(ptr_info.child).array_type;
-            return std.math.mul(u64, Type.fromInterned(array_info.child).abiSize(zcu), array_info.len) catch null;
-        },
-        .slice => {
-            const inst = ref.toIndex() orelse return null;
-            const air_tags = cg.air.instructions.items(.tag);
-            const air_datas = cg.air.instructions.items(.data);
-            switch (air_tags[@backingInt(inst)]) {
-                .slice => {
-                    const ty_pl = air_datas[@backingInt(inst)].ty_pl;
-                    const bin_op = cg.air.extraData(Air.Bin, ty_pl.payload).data;
-                    const ip_idx = bin_op.rhs.toInterned() orelse return null;
-                    const val = Value.fromInterned(ip_idx);
-                    if (val.isUndef(zcu)) return null;
-                    var space: Value.BigIntSpace = undefined;
-                    const len = val.toBigInt(&space, zcu).toInt(u64) catch return null;
-                    return std.math.mul(u64, len, elem_size) catch null;
-                },
-                .array_to_slice => {
-                    const ty_op = air_datas[@backingInt(inst)].ty_op;
-                    const arr_ty = cg.typeOf(ty_op.operand).childType(zcu);
-                    return std.math.mul(u64, arr_ty.arrayLen(zcu), elem_size) catch null;
-                },
-                else => return null,
-            }
-        },
-        .many, .c => return null,
-    }
-}
-
 fn useConstMemcpyForSize(cg: *CodeGen, len: u64) bool {
     // LLVM's threshold here is 8 load/store pairs. However, after that threshold, it typically
     // calls through to `memcpy` instead of emitting `rep movsb`; if we don't have the `fsrm` CPU
@@ -184676,7 +180276,7 @@ fn genConstMemcpy(
     }
     if (!dst_ptr.isAddress()) return false;
 
-    const sse_reg = if ((len >= 16 and cg.hasFeature(.sse)) or (len >= 4 and cg.hasFeature(.sse2)))
+    const sse_reg = if (len >= 16 and cg.hasFeature(.sse))
         cg.register_manager.tryAllocReg(null, abi.RegisterClass.sse)
     else
         null;
@@ -184704,13 +180304,9 @@ fn genConstMemcpy(
     defer if (src_lock) |l| cg.register_manager.unlockReg(l);
 
     const gp_reg = if (len % 16 != 0 or sse_reg == null)
-        cg.register_manager.tryAllocReg(null, abi.RegisterClass.gp)
+        cg.register_manager.tryAllocReg(null, abi.RegisterClass.gp) orelse return false
     else
         null;
-    const sse_can_finish = sse_reg != null and cg.hasFeature(.sse2) and (len % 4 == 0);
-    if (gp_reg == null and (len % 16 != 0 or sse_reg == null) and !sse_can_finish) {
-        return false;
-    }
 
     const src_ptr: MCValue = src_ptr: {
         const reg = src_reg orelse break :src_ptr orig_src_ptr;
@@ -184733,20 +180329,6 @@ fn genConstMemcpy(
             try cg.memcpyPart(dst_ptr, src_ptr, len, &offset, .{ ._dqu, .mov }, temp_reg, .xword);
         } else if (cg.hasFeature(.sse)) {
             try cg.memcpyPart(dst_ptr, src_ptr, len, &offset, .{ ._ps, .movu }, temp_reg, .xword);
-        }
-        if (gp_reg == null and cg.hasFeature(.sse2)) {
-            const qtag: Mir.Inst.FixedTag = if (cg.hasFeature(.avx)) .{ .v_q, .mov } else .{ ._q, .mov };
-            const dtag: Mir.Inst.FixedTag = if (cg.hasFeature(.avx)) .{ .v_d, .mov } else .{ ._d, .mov };
-            while (len - offset >= 8) {
-                try cg.asmRegisterMemory(qtag, temp_reg.to128(), try src_ptr.deref().mem(cg, .{ .size = .qword, .disp = @intCast(offset) }));
-                try cg.asmMemoryRegister(qtag, try dst_ptr.deref().mem(cg, .{ .size = .qword, .disp = @intCast(offset) }), temp_reg.to128());
-                offset += 8;
-            }
-            while (len - offset >= 4) {
-                try cg.asmRegisterMemory(dtag, temp_reg.to128(), try src_ptr.deref().mem(cg, .{ .size = .dword, .disp = @intCast(offset) }));
-                try cg.asmMemoryRegister(dtag, try dst_ptr.deref().mem(cg, .{ .size = .dword, .disp = @intCast(offset) }), temp_reg.to128());
-                offset += 4;
-            }
         }
     }
 
@@ -184805,19 +180387,6 @@ fn airBitCast(self: *CodeGen, inst: Air.Inst.Index) !void {
     const pt = self.pt;
     const zcu = pt.zcu;
     const ty_op = self.air.instructions.items(.data)[@backingInt(inst)].ty_op;
-    if (self.pinned_load_alias.get(inst)) |alias_reg| {
-        if (self.liveness.isUnused(inst)) {
-            try self.finishAir(inst, .none, .{ ty_op.operand, .none, .none });
-        } else {
-            const alias_mcv: MCValue = .{ .register = alias_reg };
-            tracking_log.debug("{f} => {f} (birth pinned alias)", .{ inst, alias_mcv });
-            self.inst_tracking.putAssumeCapacityNoClobber(inst, .{ .long = alias_mcv, .short = alias_mcv });
-            if (self.liveness.operandDies(inst, 0)) {
-                if (ty_op.operand.toIndex()) |op_inst| try self.processDeath(op_inst, .{});
-            }
-        }
-        return;
-    }
     const dst_ty = self.typeOfIndex(inst);
     const src_ty = self.typeOf(ty_op.operand);
 
@@ -187616,7 +183185,7 @@ const Temp = struct {
                     .register, .lea_frame, .lea_nav, .lea_uav, .lea_lazy_sym => assert(limb_index == 0),
                     .register_pair => |regs| {
                         switch (temp_tracking.long) {
-                            .none, .reserved_frame, .register_pair => {},
+                            .none, .reserved_frame => {},
                             else => temp_tracking.long =
                                 temp_tracking.long.address().offset(@as(u31, limb_index) * 8).deref(),
                         }
@@ -187699,34 +183268,6 @@ const Temp = struct {
         for (new_regs) |new_reg| try cg.register_manager.getReg(new_reg, new_temp_index.toIndex());
         cg.temp_type[@backingInt(new_temp_index)] = ty;
         new_temp_index.tracking(cg).* = .init(.{ .register_pair = new_regs });
-        while (try temp.toBase(false, cg)) {}
-        for (new_regs, 0..) |new_reg, reg_index| try temp.readTo(
-            .usize,
-            .{ .register = new_reg },
-            .{ .disp = @intCast(8 * reg_index) },
-            cg,
-        );
-        try temp.die(cg);
-        temp.* = .{ .index = new_temp_index.toIndex() };
-        return true;
-    }
-
-    fn toRegPairClass(temp: *Temp, rc: Register.Class, cg: *CodeGen) InnerError!bool {
-        switch (temp.tracking(cg).short) {
-            .register_pair => |regs| if (regs[0].isClass(rc) and regs[1].isClass(rc)) return false,
-            else => {},
-        }
-        const ty = temp.typeOf(cg);
-        const new_temp_index = cg.next_temp_index;
-        cg.next_temp_index = @fromBackingInt(@intCast(@backingInt(new_temp_index) + 1));
-        const new_regs = try cg.register_manager.allocRegs(2, @splat(new_temp_index.toIndex()), regSetForRegClass(rc));
-        cg.temp_type[@backingInt(new_temp_index)] = ty;
-        new_temp_index.tracking(cg).* = .init(.{ .register_pair = new_regs });
-        const locks = [2]?RegisterLock{
-            cg.register_manager.lockReg(new_regs[0]),
-            cg.register_manager.lockReg(new_regs[1]),
-        };
-        defer for (locks) |lock| if (lock) |l| cg.register_manager.unlockReg(l);
         while (try temp.toBase(false, cg)) {}
         for (new_regs, 0..) |new_reg, reg_index| try temp.readTo(
             .usize,
@@ -187928,65 +183469,33 @@ const Temp = struct {
         safe: bool = false,
     };
 
-    fn canFoldDisp(ptr: Temp, disp: i32, cg: *CodeGen) bool {
-        if (disp == 0) return true;
-        return switch (ptr.tracking(cg).short) {
-            .immediate, .register => true,
-            .register_offset => |ro| std.math.add(i32, ro.off, disp) != error.Overflow,
-            .lea_frame => |fa| std.math.add(i32, fa.off, disp) != error.Overflow,
-            else => false,
-        };
-    }
-
     fn load(ptr: *Temp, val_ty: Type, opts: AccessOptions, cg: *CodeGen) InnerError!Temp {
         const val = try cg.tempAlloc(val_ty);
+        try ptr.toOffset(opts.disp, cg);
         while (try ptr.toLea(cg)) {}
-        var disp = opts.disp;
-        if (!ptr.canFoldDisp(disp, cg)) {
-            try ptr.toOffset(disp, cg);
-            while (try ptr.toLea(cg)) {}
-            disp = 0;
-        }
         const val_mcv = val.tracking(cg).short;
         switch (val_mcv) {
             else => |mcv| std.debug.panic("{s}: {f}\n", .{ @src().fn_name, mcv }),
             .register => |val_reg| try ptr.loadReg(val_ty, registerAlias(
                 val_reg,
                 @intCast(val_ty.abiSize(cg.pt.zcu)),
-            ), disp, cg),
+            ), cg),
             inline .register_pair,
             .register_triple,
             .register_quadruple,
-            => |val_regs| {
-                var part_disp = disp;
-                for (val_regs) |val_reg| {
-                    if (!ptr.canFoldDisp(part_disp, cg)) {
-                        try ptr.toOffset(part_disp, cg);
-                        while (try ptr.toLea(cg)) {}
-                        part_disp = 0;
-                    }
-                    try ptr.loadReg(val_ty, val_reg, part_disp, cg);
-                    const step: i32 = @intCast(@divExact(val_reg.size().bitSize(cg.target), 8));
-                    part_disp = std.math.add(i32, part_disp, step) catch {
-                        try ptr.toOffset(part_disp, cg);
-                        while (try ptr.toLea(cg)) {}
-                        part_disp = step;
-                        continue;
-                    };
-                }
+            => |val_regs| for (val_regs) |val_reg| {
+                try ptr.loadReg(val_ty, val_reg, cg);
+                try ptr.toOffset(@intCast(@divExact(val_reg.size().bitSize(cg.target), 8)), cg);
+                while (try ptr.toLea(cg)) {}
             },
             .register_offset => |val_reg_off| switch (val_reg_off.off) {
                 0 => try ptr.loadReg(val_ty, registerAlias(
                     val_reg_off.reg,
                     @intCast(val_ty.abiSize(cg.pt.zcu)),
-                ), disp, cg),
+                ), cg),
                 else => unreachable,
             },
             .memory, .indirect, .load_frame, .load_nav, .load_uav, .load_lazy_sym => {
-                if (disp != 0) {
-                    try ptr.toOffset(disp, cg);
-                    while (try ptr.toLea(cg)) {}
-                }
                 var val_ptr = try cg.tempInit(.usize, val_mcv.address());
                 try val_ptr.memcpy(ptr, val_ty.abiSize(cg.pt.zcu), cg);
                 try val_ptr.die(cg);
@@ -187998,30 +183507,15 @@ const Temp = struct {
     fn store(ptr: *Temp, val: *Temp, opts: AccessOptions, cg: *CodeGen) InnerError!void {
         const zcu = cg.pt.zcu;
         const val_ty = val.typeOf(cg);
+        try ptr.toOffset(opts.disp, cg);
         while (try ptr.toLea(cg)) {}
-        var disp = opts.disp;
-        if (!ptr.canFoldDisp(disp, cg)) {
-            try ptr.toOffset(disp, cg);
-            while (try ptr.toLea(cg)) {}
-            disp = 0;
-        }
         val_to_gpr: while (true) : (while (try ptr.toLea(cg) or
             try val.toRegClass(false, .general_purpose, cg))
         {}) {
-            if (!ptr.canFoldDisp(disp, cg)) {
-                try ptr.toOffset(disp, cg);
-                while (try ptr.toLea(cg)) {}
-                disp = 0;
-            }
             const val_mcv = val.tracking(cg).short;
             switch (val_mcv) {
                 else => |mcv| std.debug.panic("{s}: {f}\n", .{ @src().fn_name, mcv }),
                 .undef => if (opts.safe) {
-                    if (disp != 0) {
-                        try ptr.toOffset(disp, cg);
-                        while (try ptr.toLea(cg)) {}
-                        disp = 0;
-                    }
                     var pat = try cg.tempInit(.u8, .{ .immediate = 0xaa });
                     var len = try cg.tempInit(.usize, .{ .immediate = val_ty.abiSize(zcu) });
                     try ptr.memset(&pat, &len, cg);
@@ -188046,7 +183540,6 @@ const Temp = struct {
                     }
                     const dst_mem = try ptr.tracking(cg).short.deref().mem(cg, .{
                         .size = cg.memSize(val_ty, .general_purpose),
-                        .disp = disp,
                     });
                     switch (dst_mem.mod) {
                         .rm => try cg.asmMemoryImmediate(.{ ._, .mov }, dst_mem, val_op),
@@ -188072,21 +183565,21 @@ const Temp = struct {
                     }
                     try cg.asmSetccMemory(
                         cc,
-                        try ptr.tracking(cg).short.deref().mem(cg, .{ .size = .byte, .disp = disp }),
+                        try ptr.tracking(cg).short.deref().mem(cg, .{ .size = .byte }),
                     );
                 },
                 .register => |val_reg| try ptr.storeRegs(val_ty, &.{
                     registerAlias(val_reg, @intCast(cg.unalignedSize(val_ty))),
-                }, disp, cg),
+                }, cg),
                 inline .register_pair,
                 .register_triple,
                 .register_quadruple,
-                => |val_regs| try ptr.storeRegs(val_ty, &val_regs, disp, cg),
+                => |val_regs| try ptr.storeRegs(val_ty, &val_regs, cg),
                 .register_offset => |val_reg_off| switch (val_reg_off.off) {
                     0 => try ptr.storeRegs(val_ty, &.{registerAlias(
                         val_reg_off.reg,
                         @intCast(val_ty.abiSize(zcu)),
-                    )}, disp, cg),
+                    )}, cg),
                     else => continue :val_to_gpr,
                 },
                 .register_overflow => |val_reg_ov| {
@@ -188104,29 +183597,15 @@ const Temp = struct {
                         else => std.debug.panic("{s}: {f}\n", .{ @src().fn_name, val_ty.fmt(zcu) }),
                     });
                     const first_size: u31 = @intCast(first_ty.abiSize(zcu));
-                    try ptr.storeRegs(first_ty, &.{registerAlias(val_reg_ov.reg, first_size)}, disp, cg);
-                    var flag_disp = std.math.add(i32, disp, first_size) catch blk: {
-                        try ptr.toOffset(disp, cg);
-                        while (try ptr.toLea(cg)) {}
-                        break :blk @as(i32, first_size);
-                    };
-                    if (!ptr.canFoldDisp(flag_disp, cg)) {
-                        try ptr.toOffset(flag_disp, cg);
-                        while (try ptr.toLea(cg)) {}
-                        flag_disp = 0;
-                    }
+                    try ptr.storeRegs(first_ty, &.{registerAlias(val_reg_ov.reg, first_size)}, cg);
+                    try ptr.toOffset(first_size, cg);
                     try cg.asmSetccMemory(
                         val_reg_ov.eflags,
-                        try ptr.tracking(cg).short.deref().mem(cg, .{ .size = .byte, .disp = flag_disp }),
+                        try ptr.tracking(cg).short.deref().mem(cg, .{ .size = .byte }),
                     );
                 },
                 .lea_frame, .lea_nav, .lea_uav, .lea_lazy_sym => continue :val_to_gpr,
                 .memory, .indirect, .load_frame, .load_nav, .load_uav, .load_lazy_sym => {
-                    if (disp != 0) {
-                        try ptr.toOffset(disp, cg);
-                        while (try ptr.toLea(cg)) {}
-                        disp = 0;
-                    }
                     var val_ptr = try cg.tempInit(.usize, val_mcv.address());
                     try ptr.memcpy(&val_ptr, val_ty.abiSize(zcu), cg);
                     try val_ptr.die(cg);
@@ -188267,7 +183746,7 @@ const Temp = struct {
         }
     }
 
-    fn loadReg(ptr: *Temp, dst_ty: Type, dst_reg: Register, disp: i32, cg: *CodeGen) InnerError!void {
+    fn loadReg(ptr: *Temp, dst_ty: Type, dst_reg: Register, cg: *CodeGen) InnerError!void {
         const dst_rc = dst_reg.class();
         const strat = try cg.moveStrategy(dst_ty, dst_rc, false);
         // hack around linker relocation bugs
@@ -188278,7 +183757,6 @@ const Temp = struct {
         }
         const src_mem = try ptr.tracking(cg).short.deref().mem(cg, .{
             .size = cg.memSize(dst_ty, dst_rc),
-            .disp = disp,
         });
         if (src_mem.mod == .off and dst_reg.id() != comptime Register.rax.id()) {
             const tmp_reg = Register.rax.toSize(dst_reg.size(), cg.target);
@@ -188288,11 +183766,11 @@ const Temp = struct {
         } else try strat.read(cg, dst_reg, src_mem);
     }
 
-    fn storeRegs(ptr: *Temp, src_ty: Type, src_regs: []const Register, base_disp: i32, cg: *CodeGen) InnerError!void {
+    fn storeRegs(ptr: *Temp, src_ty: Type, src_regs: []const Register, cg: *CodeGen) InnerError!void {
         const zcu = cg.pt.zcu;
         const ip = &zcu.intern_pool;
-        var part_disp: i32 = base_disp;
-        var deferred_disp: i32 = base_disp;
+        var part_disp: u31 = 0;
+        var deferred_disp: u31 = 0;
         const is_full = src_regs.len == 1 and
             (src_regs[0].class() == .sse or !(src_ty.isRuntimeFloat() or src_ty.isVector(zcu)));
         var src_size: u32 = @intCast(if (is_full) src_ty.abiSize(zcu) else cg.unalignedSize(src_ty));
@@ -188353,12 +183831,6 @@ const Temp = struct {
                     else => {},
                     .lea_nav, .lea_uav, .lea_lazy_sym => while (try ptr.toRegClass(false, .general_purpose, cg)) {},
                 }
-                if (!ptr.canFoldDisp(part_disp, cg)) {
-                    try ptr.toOffset(part_disp, cg);
-                    while (try ptr.toLea(cg)) {}
-                    part_disp = 0;
-                    deferred_disp = 0;
-                }
                 const strat = try cg.moveStrategy(part_ty, src_rc, false);
                 const dst_mem = try ptr.tracking(cg).short.deref().mem(cg, .{
                     .size = switch (src_rc) {
@@ -188390,18 +183862,14 @@ const Temp = struct {
                     .base = .{ .frame = frame_index },
                     .mod = .{ .rm = .{ .size = .fromSize(frame_size) } },
                 }, registerAlias(src_reg, frame_size));
-                if (deferred_disp != 0) {
-                    try ptr.toOffset(deferred_disp, cg);
-                    while (try ptr.toLea(cg)) {}
-                    deferred_disp = 0;
-                    part_disp = 0;
-                }
+                try ptr.toOffset(deferred_disp, cg);
+                deferred_disp = 0;
                 var src_ptr = try cg.tempInit(.usize, .{ .lea_frame = .{ .index = frame_index } });
                 try ptr.memcpy(&src_ptr, src_size, cg);
                 try src_ptr.die(cg);
             }
-            part_disp += @as(i32, @intCast(part_size));
-            deferred_disp += @as(i32, @intCast(part_size));
+            part_disp += part_size;
+            deferred_disp += part_size;
             src_size -= part_size;
         }
     }
@@ -188524,28 +183992,6 @@ const Temp = struct {
             while (try dst.toLea(cg) or try src.toLea(cg)) {} // `genConstMemcpy` wants these values to be address operands
             if (try cg.genConstMemcpy(dst.tracking(cg).short, src.tracking(cg).short, len)) {
                 return;
-            }
-            if (len <= 32) {
-                var locks: [8]?RegisterLock = @splat(null);
-                var lock_len: usize = 0;
-                for (dst.tracking(cg).getRegs()) |r| {
-                    if (lock_len < locks.len) {
-                        locks[lock_len] = cg.register_manager.lockReg(r);
-                        lock_len += 1;
-                    }
-                }
-                for (src.tracking(cg).getRegs()) |r| {
-                    if (lock_len < locks.len) {
-                        locks[lock_len] = cg.register_manager.lockReg(r);
-                        lock_len += 1;
-                    }
-                }
-                defer for (locks[0..lock_len]) |ml| if (ml) |l| cg.register_manager.unlockReg(l);
-                if (cg.register_manager.allocReg(null, abi.RegisterClass.gp)) |_| {
-                    if (try cg.genConstMemcpy(dst.tracking(cg).short, src.tracking(cg).short, len)) {
-                        return;
-                    }
-                } else |_| {}
             }
         }
         var temp = try cg.tempAllocReg(.usize, abi.RegisterClass.gp);
@@ -194409,37 +189855,7 @@ const Temp = struct {
             if (cg.reused_operands.isSet(op_index)) continue;
             try cg.processDeath(op_ref.toIndexAllowNone() orelse continue, .{});
         }
-        if (cg.liveness.isUnused(inst)) try temp.die(cg) else if (cg.pinned_ssa.get(inst)) |pinned_reg| {
-            const src_mcv = temp.tracking(cg).short;
-            switch (src_mcv) {
-                .none, .unreach, .dead => unreachable,
-                else => {
-                    var reg_locks: [4]?RegisterLock = .{ null, null, null, null };
-                    for (src_mcv.getRegs(), 0..) |r, i| reg_locks[i] = cg.register_manager.lockReg(r);
-                    defer for (reg_locks) |maybe_lock| if (maybe_lock) |lock| cg.register_manager.unlockReg(lock);
-                    try cg.genSetReg(pinned_reg, cg.typeOfIndex(inst), src_mcv, .{});
-                    try temp.die(cg);
-                    const pinned_mcv: MCValue = .{ .register = pinned_reg };
-                    tracking_log.debug("{f} => {f} (birth pinned)", .{ inst, pinned_mcv });
-                    cg.inst_tracking.putAssumeCapacityNoClobber(inst, .{ .long = pinned_mcv, .short = pinned_mcv });
-                },
-            }
-        } else if (cg.pinned_ssa_pair.get(inst)) |pinned_pair| {
-            const src_mcv = temp.tracking(cg).short;
-            switch (src_mcv) {
-                .none, .unreach, .dead => unreachable,
-                else => {
-                    var reg_locks: [4]?RegisterLock = .{ null, null, null, null };
-                    for (src_mcv.getRegs(), 0..) |r, i| reg_locks[i] = cg.register_manager.lockReg(r);
-                    defer for (reg_locks) |maybe_lock| if (maybe_lock) |lock| cg.register_manager.unlockReg(lock);
-                    const pinned_mcv: MCValue = .{ .register_pair = pinned_pair };
-                    try cg.genCopy(cg.typeOfIndex(inst), pinned_mcv, src_mcv, .{});
-                    try temp.die(cg);
-                    tracking_log.debug("{f} => {f} (birth pinned pair)", .{ inst, pinned_mcv });
-                    cg.inst_tracking.putAssumeCapacityNoClobber(inst, .{ .long = pinned_mcv, .short = pinned_mcv });
-                },
-            }
-        } else {
+        if (cg.liveness.isUnused(inst)) try temp.die(cg) else {
             switch (temp.unwrap(cg)) {
                 .ref, .err_ret_trace => {
                     const temp_mcv = temp.tracking(cg).short;
@@ -194580,15 +189996,8 @@ fn reuseTemp(
     old_inst: Air.Inst.Index,
     tracking: *InstTracking,
 ) bool {
-    for (tracking.short.getRegs()) |tracked_reg| {
-        if (cg.register_manager.isRegPinned(tracked_reg)) return false;
-    }
     switch (tracking.short) {
-        .register => |reg| {
-            if (RegisterManager.indexOfRegIntoTracked(reg)) |tracked_index| {
-                cg.register_manager.registers[tracked_index] = new_inst;
-            }
-        },
+        .register,
         .register_pair,
         .register_offset,
         .register_overflow,
@@ -195288,7 +190697,6 @@ const Select = struct {
             simm32,
             to_reg: Register,
             to_reg_pair: [2]Register,
-            gpr_pair,
             to_param_gpr: TempSpec.Kind.CallConvRegSpec,
             to_param_gpr_pair: TempSpec.Kind.CallConvRegSpec,
             to_param_sse: TempSpec.Kind.CallConvRegSpec,
@@ -195403,10 +190811,6 @@ const Select = struct {
                     .to_mem, .to_mut_mem => true,
                     .mut_mem => temp.isMut(cg) and temp.tracking(cg).short.isMemory(),
                     .to_reg, .to_reg_pair, .to_param_gpr, .to_param_gpr_pair, .to_param_sse, .to_ret_gpr, .to_ret_gpr_pair => true,
-                    .gpr_pair => temp.typeOf(cg).abiSize(cg.pt.zcu) == 16 and switch (temp.tracking(cg).short) {
-                        .register_pair => |regs| regs[0].isClass(.general_purpose) and regs[1].isClass(.general_purpose),
-                        else => false,
-                    },
                     .gpr => temp.typeOf(cg).abiSize(cg.pt.zcu) <= 8 and switch (temp.tracking(cg).short) {
                         .register => |reg| reg.isClass(.general_purpose),
                         .register_offset => |reg_off| reg_off.reg.isClass(.general_purpose) and reg_off.off == 0,
@@ -195472,7 +190876,6 @@ const Select = struct {
                     .mut_mem, .to_mut_mem => try temp.toBase(true, cg),
                     .to_reg => |reg| try temp.toReg(reg, cg),
                     .to_reg_pair => |regs| try temp.toRegPair(regs, cg),
-                    .gpr_pair => try temp.toRegPairClass(.general_purpose, cg),
                     .to_param_gpr => |param_spec| try temp.toReg(abi.getCAbiIntParamRegs(param_spec.tag(cg))[param_spec.index(cg)], cg),
                     .to_param_gpr_pair => |param_spec| try temp.toRegPair(abi.getCAbiIntParamRegs(param_spec.tag(cg))[param_spec.index(cg)..][0..2].*, cg),
                     .to_param_sse => |param_spec| try temp.toReg(abi.getCAbiSseParamRegs(param_spec.tag(cg), cg.target)[param_spec.index(cg)], cg),

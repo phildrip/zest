@@ -161,17 +161,13 @@ pub fn emitMir(
     };
     errdefer e.deinit();
 
-    // 4. Emit prologue (plus basic CFI directives when `!strip`).
+    // 4. Emit prologue (always emit CFI directives so `.eh_frame` unwind tables work even under `-fstrip`).
     if (has_frame) {
         try e.asmR(.{ ._, .push }, .rbp);
-        if (!strip) {
-            _ = try e.addInst(.{ .tag = .pseudo, .ops = .pseudo_cfi_adjust_cfa_offset_i_s, .data = .{ .i = .{ .i = 8 } } });
-            _ = try e.addInst(.{ .tag = .pseudo, .ops = .pseudo_cfi_rel_offset_ri_s, .data = .{ .ri = .{ .r1 = .rbp, .i = 0 } } });
-        }
+        _ = try e.addInst(.{ .tag = .pseudo, .ops = .pseudo_cfi_adjust_cfa_offset_i_s, .data = .{ .i = .{ .i = 8 } } });
+        _ = try e.addInst(.{ .tag = .pseudo, .ops = .pseudo_cfi_rel_offset_ri_s, .data = .{ .ri = .{ .r1 = .rbp, .i = 0 } } });
         try e.asmRR(.{ ._, .mov }, .rbp, .rsp);
-        if (!strip) {
-            _ = try e.addInst(.{ .tag = .pseudo, .ops = .pseudo_cfi_def_cfa_register_r, .data = .{ .r = .{ .r1 = .rbp } } });
-        }
+        _ = try e.addInst(.{ .tag = .pseudo, .ops = .pseudo_cfi_def_cfa_register_r, .data = .{ .r = .{ .r1 = .rbp } } });
         for (saved_gp) |reg| {
             try e.asmR(.{ ._, .push }, reg);
         }
@@ -1294,11 +1290,11 @@ const Emitter = struct {
                         if (c.lo > c.hi) break :jt;
                         if (c.lo < min_lo) min_lo = c.lo;
                         if (c.hi > max_hi) max_hi = c.hi;
-                        total_items +|= (c.hi - c.lo) + 1;
+                        total_items +|= (c.hi - c.lo) +| 1;
                     }
                     if (min_lo > std.math.maxInt(i32)) break :jt;
                     const span: u64 = max_hi - min_lo;
-                    if (span >= 256) break :jt;
+                    if (span >= 512) break :jt;
                     const table_len: usize = @intCast(span + 1);
                     if (total_items * 4 < table_len) break :jt;
 

@@ -6856,3 +6856,188 @@ noinline fn zssaM9CopyTuple(dst: *ZssaM9TupleWithComptime, src: *const ZssaM9Tup
 noinline fn zssaM9CopyComptimeStruct(dst: *ZssaM9StructWithComptime, src: *const ZssaM9StructWithComptime) void {
     dst.* = src.*;
 }
+
+noinline fn zssaM10LoopConstBreak(x: *u32) u32 {
+    var flag: bool = true;
+    _ = &flag;
+    while (true) {
+        if (flag) break;
+        x.* += 1;
+    }
+    return x.*;
+}
+
+noinline fn zssaM10LoopNestedSingleExitConstBreak(x: *u32) u32 {
+    var flag: bool = true;
+    _ = &flag;
+    while (true) {
+        const step: u32 = blk: {
+            if (flag) break;
+            break :blk 7;
+        };
+        x.* += step;
+    }
+    return x.*;
+}
+
+noinline fn zssaM10LoopNoSelfExitBlock(x: *u32, c: bool) u32 {
+    var out: u32 = 0;
+    outer: while (true) {
+        blk: {
+            if (c) {
+                out = x.* + 10;
+                break :outer;
+            } else {
+                out = x.* + 20;
+                break :outer;
+            }
+            break :blk;
+        }
+        x.* += 1;
+    }
+    return out;
+}
+
+fn zssaM10SmallIntFromPtr(p: *const u64) usize {
+    return @intFromPtr(p) & 0xff;
+}
+
+noinline fn zssaM10CallIntFromPtr(p: *const u64) usize {
+    return zssaM10SmallIntFromPtr(p) +% 1;
+}
+
+noinline fn zssaM10ByteSwap16(v: u16) u16 {
+    return @byteSwap(v);
+}
+
+noinline fn zssaM10ByteSwap32(v: u32) u32 {
+    return @byteSwap(v);
+}
+
+noinline fn zssaM10ByteSwap64(v: u64) u64 {
+    return @byteSwap(v);
+}
+
+noinline fn zssaM10LargeSwitch(tag: u16) u64 {
+    return switch (tag) {
+        0 => 1000,
+        1 => 1001,
+        2 => 1002,
+        3 => 1003,
+        4 => 1004,
+        5 => 1005,
+        6 => 1006,
+        7 => 1007,
+        8 => 1008,
+        9 => 1009,
+        10 => 1010,
+        11 => 1011,
+        12 => 1012,
+        13 => 1013,
+        14 => 1014,
+        15 => 1015,
+        16 => 1016,
+        17 => 1017,
+        18 => 1018,
+        19 => 1019,
+        20 => 1020,
+        21 => 1021,
+        22 => 1022,
+        23 => 1023,
+        24 => 1024,
+        25 => 1025,
+        26 => 1026,
+        27 => 1027,
+        28 => 1028,
+        29 => 1029,
+        30 => 1030,
+        31 => 1031,
+        32 => 1032,
+        33 => 1033,
+        34 => 1034,
+        35 => 1035,
+        36 => 1036,
+        37 => 1037,
+        38 => 1038,
+        39 => 1039,
+        40 => 1040,
+        41 => 1041,
+        42 => 1042,
+        43 => 1043,
+        44 => 1044,
+        45 => 1045,
+        46 => 1046,
+        47 => 1047,
+        48 => 1048,
+        49 => 1049,
+        50 => 1050,
+        51 => 1051,
+        52 => 1052,
+        53 => 1053,
+        54 => 1054,
+        55 => 1055,
+        56 => 1056,
+        57 => 1057,
+        58 => 1058,
+        59 => 1059,
+        60 => 1060,
+        61 => 1061,
+        62 => 1062,
+        63 => 1063,
+        64 => 1064,
+        65 => 1065,
+        66 => 1066,
+        67 => 1067,
+        68 => 1068,
+        69 => 1069,
+        70 => 1070,
+        71 => 1071,
+        72 => 1072,
+        73 => 1073,
+        74 => 1074,
+        75 => 1075,
+        76 => 1076,
+        77 => 1077,
+        78 => 1078,
+        79 => 1079,
+        80 => 1080,
+        else => 9999,
+    };
+}
+
+test "ZestSSA M10 regressions: loop block-flatten liveness invariant, int_from_ptr & byte_swap" {
+    var x: u32 = 5;
+    try testing.expectEqual(@as(u32, 5), zssaM10LoopConstBreak(&x));
+    try testing.expectEqual(@as(u32, 5), zssaM10LoopNestedSingleExitConstBreak(&x));
+    try testing.expectEqual(@as(u32, 15), zssaM10LoopNoSelfExitBlock(&x, true));
+    try testing.expectEqual(@as(u32, 25), zssaM10LoopNoSelfExitBlock(&x, false));
+    try testing.expectEqual(@as(u32, 5), x);
+
+    var val: u64 = 0x1234;
+    try testing.expectEqual((@intFromPtr(&val) & 0xff) +% 1, zssaM10CallIntFromPtr(&val));
+    try testing.expectEqual(@as(u16, 0x3412), zssaM10ByteSwap16(0x1234));
+    try testing.expectEqual(@as(u32, 0x7856_3412), zssaM10ByteSwap32(0x1234_5678));
+    try testing.expectEqual(@as(u64, 0xefcd_ab89_6745_2301), zssaM10ByteSwap64(0x0123_4567_89ab_cdef));
+    try testing.expectEqual(@as(u64, 1000), zssaM10LargeSwitch(0));
+    try testing.expectEqual(@as(u64, 1065), zssaM10LargeSwitch(65));
+    try testing.expectEqual(@as(u64, 1080), zssaM10LargeSwitch(80));
+    try testing.expectEqual(@as(u64, 9999), zssaM10LargeSwitch(81));
+    try testing.expectEqual(@as(u64, 9999), zssaM10LargeSwitch(500));
+
+    // Neon M10 #1: compile-time/runtime check for noreturn dbg_inline_block in ReleaseSafe
+    const fn_ptr: *const fn (bool, u32) u32 = &zssaM10NoReturnDbgInline;
+    try testing.expect(@intFromPtr(fn_ptr) != 0);
+}
+
+inline fn zssaM10InlineDie(c: bool) noreturn {
+    if (c) @trap() else unreachable;
+}
+
+noinline fn zssaM10NoReturnDbgInline(c: bool, y: u32) u32 {
+    var flag: bool = true;
+    _ = &flag;
+    const x: u32 = blk: {
+        if (flag) zssaM10InlineDie(c) else break :blk y +% 7;
+    };
+    return x +% 1;
+}

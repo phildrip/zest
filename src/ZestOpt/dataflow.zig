@@ -95,6 +95,12 @@ pending_small_memcpys: std.ArrayListUnmanaged(PendingSmallMemcpy),
 inst_ranges: AllocRangeMap,
 /// Active enclosing `.block`/`.dbg_inline_block` exit-state accumulators for range joins.
 block_exits: std.AutoHashMapUnmanaged(Air.Inst.Index, *BlockExitState),
+/// Stack of trailing sibling bodies after currently-being-flattened single-exit blocks.
+/// Any nested no-self-exit / early-exit block flattening truncates all tails from
+/// `active_tails_base..` as well as its immediate sibling tail, so they must all be
+/// checked for uncovered outer branch/repeat/switch_dispatch targets.
+active_tails: std.ArrayListUnmanaged([]const Air.Inst.Index),
+active_tails_base: usize,
 /// Tracks whether any instruction was marked dead or hoisted (to skip compaction if nothing changed).
 any_structural_change: bool,
 
@@ -169,6 +175,8 @@ pub fn runDataflowPass(
         .pending_small_memcpys = .empty,
         .inst_ranges = .empty,
         .block_exits = .empty,
+        .active_tails = .empty,
+        .active_tails_base = 0,
         .any_structural_change = false,
     };
     defer {
@@ -205,6 +213,7 @@ pub fn runDataflowPass(
         opt.pending_small_memcpys.deinit(gpa);
         opt.inst_ranges.deinit(gpa);
         opt.block_exits.deinit(gpa);
+        opt.active_tails.deinit(gpa);
     }
 
     // Step 0.5: Eliminate read-only local array copies (`for (arr) |x|` copying `[N]T` by value
@@ -248,7 +257,7 @@ pub fn runDataflowPass(
         defer mem_loads.deinit(gpa);
         var ranges: RangeState = .{};
         defer ranges.deinit(gpa);
-        try opt.forwardBody(air.getMainBody(), &known, &last_store, &field_known, &field_last_store, &agg_field_known, &mem_loads, &ranges);
+        _ = try opt.forwardBody(air.getMainBody(), &known, &last_store, &field_known, &field_last_store, &agg_field_known, &mem_loads, &ranges);
     }
 
     // Apply deferred `load(struct_field_ptr(copy_alloc, fi))` -> `agg_field_val(whole_val, fi)` rewrites
@@ -3050,7 +3059,7 @@ fn forwardBody(
     agg_field_known: *AggFieldKnownMap,
     mem_loads: *MemCseState,
     ranges: *RangeState,
-) Allocator.Error!void {
+) Allocator.Error!bool {
     const zcu = opt.pt.zcu;
     const ip = &zcu.intern_pool;
     const tags = opt.air.instructions.items(.tag);
@@ -3708,17 +3717,30 @@ fn forwardBody(
                     const last = blk_body[blk_body.len - 1];
                     opt.flattened_blocks.set(@backingInt(inst));
                     opt.markDead(last);
-                    try opt.forwardBody(blk_body[0 .. blk_body.len - 1], known, last_store, field_known, field_last_store, agg_field_known, mem_loads, ranges);
+                    const pushed_tail = bi + 1 < body.len;
+                    if (pushed_tail) try opt.active_tails.append(opt.gpa, body[bi + 1 ..]);
+                    const terminated = blk_t: {
+                        defer if (pushed_tail) {
+                            _ = opt.active_tails.pop();
+                        };
+                        break :blk_t try opt.forwardBody(blk_body[0 .. blk_body.len - 1], known, last_store, field_known, field_last_store, agg_field_known, mem_loads, ranges);
+                    };
                     // Rewrite the trailing `.br` operand through `repl` and bind `inst -> br_val`.
                     const br_val = opt.resolve(datas[@backingInt(last)].br.operand);
                     opt.repl[@backingInt(inst)] = br_val;
+                    if (terminated) return true;
                     continue;
                 }
-                if (opt.canFlattenNoSelfExitBlock(inst, blk_body)) {
+                if (opt.canFlattenNoSelfExitBlock(inst, blk_body) and
+                    try opt.canSafelyDropTails(blk_body, body[bi + 1 ..]))
+                {
                     opt.flattened_blocks.set(@backingInt(inst));
                     opt.any_structural_change = true;
-                    try opt.forwardBody(blk_body, known, last_store, field_known, field_last_store, agg_field_known, mem_loads, ranges);
-                    break;
+                    const saved_base = opt.active_tails_base;
+                    opt.active_tails_base = opt.active_tails.items.len;
+                    defer opt.active_tails_base = saved_base;
+                    _ = try opt.forwardBody(blk_body, known, last_store, field_known, field_last_store, agg_field_known, mem_loads, ranges);
+                    return true;
                 }
                 last_store.clearRetainingCapacity();
                 field_last_store.clearRetainingCapacity();
@@ -3743,9 +3765,14 @@ fn forwardBody(
                 defer child_ml.deinit(opt.gpa);
                 var child_ranges = try ranges.clone(opt.gpa);
                 defer child_ranges.deinit(opt.gpa);
-                try opt.forwardBody(blk_body, &child_known, &child_last, &child_fknown, &child_flast, &child_afknown, &child_ml, &child_ranges);
-                if (try opt.tryFlattenEarlyExitBlock(inst, blk_body)) {
-                    break;
+                {
+                    const saved_base = opt.active_tails_base;
+                    opt.active_tails_base = opt.active_tails.items.len;
+                    defer opt.active_tails_base = saved_base;
+                    _ = try opt.forwardBody(blk_body, &child_known, &child_last, &child_fknown, &child_flast, &child_afknown, &child_ml, &child_ranges);
+                }
+                if (try opt.tryFlattenEarlyExitBlock(inst, blk_body, body[bi + 1 ..])) {
+                    return true;
                 }
                 if (opt.modified_in_scope.get(inst)) |mods| {
                     for (mods.items) |m| {
@@ -3787,16 +3814,29 @@ fn forwardBody(
                     const last = blk_body[blk_body.len - 1];
                     opt.flattened_blocks.set(@backingInt(inst));
                     opt.markDead(last);
-                    try opt.forwardBody(blk_body[0 .. blk_body.len - 1], known, last_store, field_known, field_last_store, agg_field_known, mem_loads, ranges);
+                    const pushed_tail = bi + 1 < body.len;
+                    if (pushed_tail) try opt.active_tails.append(opt.gpa, body[bi + 1 ..]);
+                    const terminated = blk_t: {
+                        defer if (pushed_tail) {
+                            _ = opt.active_tails.pop();
+                        };
+                        break :blk_t try opt.forwardBody(blk_body[0 .. blk_body.len - 1], known, last_store, field_known, field_last_store, agg_field_known, mem_loads, ranges);
+                    };
                     const br_val = opt.resolve(datas[@backingInt(last)].br.operand);
                     opt.repl[@backingInt(inst)] = br_val;
+                    if (terminated) return true;
                     continue;
                 }
-                if (opt.strip_dbg_locals and opt.canFlattenNoSelfExitBlock(inst, blk_body)) {
+                if (opt.strip_dbg_locals and opt.canFlattenNoSelfExitBlock(inst, blk_body) and
+                    try opt.canSafelyDropTails(blk_body, body[bi + 1 ..]))
+                {
                     opt.flattened_blocks.set(@backingInt(inst));
                     opt.any_structural_change = true;
-                    try opt.forwardBody(blk_body, known, last_store, field_known, field_last_store, agg_field_known, mem_loads, ranges);
-                    break;
+                    const saved_base = opt.active_tails_base;
+                    opt.active_tails_base = opt.active_tails.items.len;
+                    defer opt.active_tails_base = saved_base;
+                    _ = try opt.forwardBody(blk_body, known, last_store, field_known, field_last_store, agg_field_known, mem_loads, ranges);
+                    return true;
                 }
                 last_store.clearRetainingCapacity();
                 field_last_store.clearRetainingCapacity();
@@ -3821,9 +3861,14 @@ fn forwardBody(
                 defer child_ml.deinit(opt.gpa);
                 var child_ranges = try ranges.clone(opt.gpa);
                 defer child_ranges.deinit(opt.gpa);
-                try opt.forwardBody(blk_body, &child_known, &child_last, &child_fknown, &child_flast, &child_afknown, &child_ml, &child_ranges);
-                if (opt.strip_dbg_locals and try opt.tryFlattenEarlyExitBlock(inst, blk_body)) {
-                    break;
+                {
+                    const saved_base = opt.active_tails_base;
+                    opt.active_tails_base = opt.active_tails.items.len;
+                    defer opt.active_tails_base = saved_base;
+                    _ = try opt.forwardBody(blk_body, &child_known, &child_last, &child_fknown, &child_flast, &child_afknown, &child_ml, &child_ranges);
+                }
+                if (opt.strip_dbg_locals and try opt.tryFlattenEarlyExitBlock(inst, blk_body, body[bi + 1 ..])) {
+                    return true;
                 }
                 if (opt.modified_in_scope.get(inst)) |mods| {
                     for (mods.items) |m| {
@@ -3891,7 +3936,10 @@ fn forwardBody(
                 defer child_ml.deinit(opt.gpa);
                 var child_ranges = try ranges.clone(opt.gpa);
                 defer child_ranges.deinit(opt.gpa);
-                try opt.forwardBody(opt.air.unwrapBlock(inst).body, &child_known, &child_last, &child_fknown, &child_flast, &child_afknown, &child_ml, &child_ranges);
+                const saved_base = opt.active_tails_base;
+                opt.active_tails_base = opt.active_tails.items.len;
+                defer opt.active_tails_base = saved_base;
+                _ = try opt.forwardBody(opt.air.unwrapBlock(inst).body, &child_known, &child_last, &child_fknown, &child_flast, &child_afknown, &child_ml, &child_ranges);
             },
             .cond_br => {
                 const cb = opt.air.unwrapCondBr(inst);
@@ -3911,13 +3959,19 @@ fn forwardBody(
                     if (taken_body.len > 0 and try opt.canSafelyDropDeadBranches(taken_body, &.{dead_body})) {
                         try opt.folded_branches.put(opt.gpa, inst, if (take_then) .cond_then else .cond_else);
                         opt.any_structural_change = true;
-                        try opt.forwardBody(taken_body, known, last_store, field_known, field_last_store, agg_field_known, mem_loads, ranges);
+                        const saved_base = opt.active_tails_base;
+                        opt.active_tails_base = opt.active_tails.items.len;
+                        defer opt.active_tails_base = saved_base;
+                        _ = try opt.forwardBody(taken_body, known, last_store, field_known, field_last_store, agg_field_known, mem_loads, ranges);
                         continue;
                     }
                 }
                 last_store.clearRetainingCapacity();
                 field_last_store.clearRetainingCapacity();
                 mem_loads.last_mem_store = null;
+                const saved_base = opt.active_tails_base;
+                opt.active_tails_base = opt.active_tails.items.len;
+                defer opt.active_tails_base = saved_base;
                 {
                     var then_known = try known.clone(opt.gpa);
                     defer then_known.deinit(opt.gpa);
@@ -3933,7 +3987,7 @@ fn forwardBody(
                     defer then_ml.deinit(opt.gpa);
                     var then_ranges = try ranges.clone(opt.gpa);
                     defer then_ranges.deinit(opt.gpa);
-                    try opt.forwardBody(cb.then_body, &then_known, &then_last, &then_fknown, &then_flast, &then_afknown, &then_ml, &then_ranges);
+                    _ = try opt.forwardBody(cb.then_body, &then_known, &then_last, &then_fknown, &then_flast, &then_afknown, &then_ml, &then_ranges);
                 }
                 {
                     var else_known = try known.clone(opt.gpa);
@@ -3950,7 +4004,7 @@ fn forwardBody(
                     defer else_ml.deinit(opt.gpa);
                     var else_ranges = try ranges.clone(opt.gpa);
                     defer else_ranges.deinit(opt.gpa);
-                    try opt.forwardBody(cb.else_body, &else_known, &else_last, &else_fknown, &else_flast, &else_afknown, &else_ml, &else_ranges);
+                    _ = try opt.forwardBody(cb.else_body, &else_known, &else_last, &else_fknown, &else_flast, &else_afknown, &else_ml, &else_ranges);
                 }
             },
             .switch_br => {
@@ -3973,7 +4027,10 @@ fn forwardBody(
                         if (try opt.canSafelyDropDeadBranches(taken_body, dead_bodies.items)) {
                             try opt.folded_branches.put(opt.gpa, inst, matched);
                             opt.any_structural_change = true;
-                            try opt.forwardBody(taken_body, known, last_store, field_known, field_last_store, agg_field_known, mem_loads, ranges);
+                            const saved_base = opt.active_tails_base;
+                            opt.active_tails_base = opt.active_tails.items.len;
+                            defer opt.active_tails_base = saved_base;
+                            _ = try opt.forwardBody(taken_body, known, last_store, field_known, field_last_store, agg_field_known, mem_loads, ranges);
                             continue;
                         }
                     }
@@ -3981,6 +4038,9 @@ fn forwardBody(
                 last_store.clearRetainingCapacity();
                 field_last_store.clearRetainingCapacity();
                 mem_loads.last_mem_store = null;
+                const saved_base = opt.active_tails_base;
+                opt.active_tails_base = opt.active_tails.items.len;
+                defer opt.active_tails_base = saved_base;
                 var it = sw.iterateCases();
                 while (it.next()) |case| {
                     var case_known = try known.clone(opt.gpa);
@@ -3997,7 +4057,7 @@ fn forwardBody(
                     defer case_ml.deinit(opt.gpa);
                     var case_ranges = try ranges.clone(opt.gpa);
                     defer case_ranges.deinit(opt.gpa);
-                    try opt.forwardBody(case.body, &case_known, &case_last, &case_fknown, &case_flast, &case_afknown, &case_ml, &case_ranges);
+                    _ = try opt.forwardBody(case.body, &case_known, &case_last, &case_fknown, &case_flast, &case_afknown, &case_ml, &case_ranges);
                 }
                 const eb = it.elseBody();
                 if (eb.len > 0) {
@@ -4015,7 +4075,7 @@ fn forwardBody(
                     defer else_ml.deinit(opt.gpa);
                     var else_ranges = try ranges.clone(opt.gpa);
                     defer else_ranges.deinit(opt.gpa);
-                    try opt.forwardBody(eb, &else_known, &else_last, &else_fknown, &else_flast, &else_afknown, &else_ml, &else_ranges);
+                    _ = try opt.forwardBody(eb, &else_known, &else_last, &else_fknown, &else_flast, &else_afknown, &else_ml, &else_ranges);
                 }
             },
             .loop_switch_br => {
@@ -4030,6 +4090,9 @@ fn forwardBody(
                 }
                 try opt.applyScopeFieldMods(inst, field_known);
                 try opt.applyScopeFieldMods(inst, &ranges.fields);
+                const saved_base = opt.active_tails_base;
+                opt.active_tails_base = opt.active_tails.items.len;
+                defer opt.active_tails_base = saved_base;
                 const sw = opt.air.unwrapSwitch(inst);
                 var it = sw.iterateCases();
                 while (it.next()) |case| {
@@ -4047,7 +4110,7 @@ fn forwardBody(
                     defer case_ml.deinit(opt.gpa);
                     var case_ranges = try ranges.clone(opt.gpa);
                     defer case_ranges.deinit(opt.gpa);
-                    try opt.forwardBody(case.body, &case_known, &case_last, &case_fknown, &case_flast, &case_afknown, &case_ml, &case_ranges);
+                    _ = try opt.forwardBody(case.body, &case_known, &case_last, &case_fknown, &case_flast, &case_afknown, &case_ml, &case_ranges);
                 }
                 const eb = it.elseBody();
                 if (eb.len > 0) {
@@ -4065,7 +4128,7 @@ fn forwardBody(
                     defer else_ml.deinit(opt.gpa);
                     var else_ranges = try ranges.clone(opt.gpa);
                     defer else_ranges.deinit(opt.gpa);
-                    try opt.forwardBody(eb, &else_known, &else_last, &else_fknown, &else_flast, &else_afknown, &else_ml, &else_ranges);
+                    _ = try opt.forwardBody(eb, &else_known, &else_last, &else_fknown, &else_flast, &else_afknown, &else_ml, &else_ranges);
                 }
             },
             .@"try", .try_cold => {
@@ -4119,7 +4182,10 @@ fn forwardBody(
                 defer else_ml.deinit(opt.gpa);
                 var else_ranges = try ranges.clone(opt.gpa);
                 defer else_ranges.deinit(opt.gpa);
-                try opt.forwardBody(try_else, &else_known, &else_last, &else_fknown, &else_flast, &else_afknown, &else_ml, &else_ranges);
+                const saved_base = opt.active_tails_base;
+                opt.active_tails_base = opt.active_tails.items.len;
+                defer opt.active_tails_base = saved_base;
+                _ = try opt.forwardBody(try_else, &else_known, &else_last, &else_fknown, &else_flast, &else_afknown, &else_ml, &else_ranges);
                 // Fallthrough after `try` keeps `known` / `field_known` intact (else_body never breaks out).
             },
             .try_ptr, .try_ptr_cold => {
@@ -4140,7 +4206,10 @@ fn forwardBody(
                 defer else_ml.deinit(opt.gpa);
                 var else_ranges = try ranges.clone(opt.gpa);
                 defer else_ranges.deinit(opt.gpa);
-                try opt.forwardBody(opt.air.unwrapTryPtr(inst).else_body, &else_known, &else_last, &else_fknown, &else_flast, &else_afknown, &else_ml, &else_ranges);
+                const saved_base = opt.active_tails_base;
+                opt.active_tails_base = opt.active_tails.items.len;
+                defer opt.active_tails_base = saved_base;
+                _ = try opt.forwardBody(opt.air.unwrapTryPtr(inst).else_body, &else_known, &else_last, &else_fknown, &else_flast, &else_afknown, &else_ml, &else_ranges);
             },
             .br => {
                 const br = datas[@backingInt(inst)].br;
@@ -4296,6 +4365,7 @@ fn forwardBody(
             },
         }
     }
+    return false;
 }
 
 fn getFoldedBranchBody(opt: *const DataflowCtx, inst: Air.Inst.Index, fb: FoldedBranch) []const Air.Inst.Index {
@@ -4323,32 +4393,54 @@ fn collectBranchTargets(
     opt: *const DataflowCtx,
     body: []const Air.Inst.Index,
     out: *std.ArrayListUnmanaged(Air.Inst.Index),
-) Allocator.Error!void {
+) Allocator.Error!bool {
     const tags = opt.air.instructions.items(.tag);
     const datas = opt.air.instructions.items(.data);
+    var last_was_term = false;
     for (body) |inst| {
-        switch (tags[@backingInt(inst)]) {
-            .br, .switch_dispatch => try addUnique(opt.gpa, out, datas[@backingInt(inst)].br.block_inst),
-            .repeat => try addUnique(opt.gpa, out, datas[@backingInt(inst)].repeat.loop_inst),
-            .block, .loop => try opt.collectBranchTargets(opt.air.unwrapBlock(inst).body, out),
-            .dbg_inline_block => try opt.collectBranchTargets(opt.air.unwrapDbgBlock(inst).body, out),
+        const raw = @backingInt(inst);
+        if (raw < opt.dead.bit_length and (opt.dead.isSet(raw) or opt.hoisted_set.isSet(raw))) {
+            continue;
+        }
+        if (raw < opt.flattened_blocks.bit_length and opt.flattened_blocks.isSet(raw)) {
+            const blk_body = if (tags[raw] == .dbg_inline_block)
+                opt.air.unwrapDbgBlock(inst).body
+            else
+                opt.air.unwrapBlock(inst).body;
+            if (try opt.collectBranchTargets(blk_body, out)) return true;
+            last_was_term = false;
+            continue;
+        }
+        if (opt.folded_branches.get(inst)) |fb| {
+            if (try opt.collectBranchTargets(opt.getFoldedBranchBody(inst, fb), out)) return true;
+            last_was_term = false;
+            continue;
+        }
+        const tag = tags[raw];
+        switch (tag) {
+            .br, .switch_dispatch => try addUnique(opt.gpa, out, datas[raw].br.block_inst),
+            .repeat => try addUnique(opt.gpa, out, datas[raw].repeat.loop_inst),
+            .block, .loop => _ = try opt.collectBranchTargets(opt.air.unwrapBlock(inst).body, out),
+            .dbg_inline_block => _ = try opt.collectBranchTargets(opt.air.unwrapDbgBlock(inst).body, out),
             .cond_br => {
                 const cb = opt.air.unwrapCondBr(inst);
-                try opt.collectBranchTargets(cb.then_body, out);
-                try opt.collectBranchTargets(cb.else_body, out);
+                _ = try opt.collectBranchTargets(cb.then_body, out);
+                _ = try opt.collectBranchTargets(cb.else_body, out);
             },
             .switch_br, .loop_switch_br => {
                 const sw = opt.air.unwrapSwitch(inst);
                 var it = sw.iterateCases();
-                while (it.next()) |case| try opt.collectBranchTargets(case.body, out);
+                while (it.next()) |case| _ = try opt.collectBranchTargets(case.body, out);
                 const eb = it.elseBody();
-                if (eb.len > 0) try opt.collectBranchTargets(eb, out);
+                if (eb.len > 0) _ = try opt.collectBranchTargets(eb, out);
             },
-            .@"try", .try_cold => try opt.collectBranchTargets(opt.air.unwrapTry(inst).else_body, out),
-            .try_ptr, .try_ptr_cold => try opt.collectBranchTargets(opt.air.unwrapTryPtr(inst).else_body, out),
+            .@"try", .try_cold => _ = try opt.collectBranchTargets(opt.air.unwrapTry(inst).else_body, out),
+            .try_ptr, .try_ptr_cold => _ = try opt.collectBranchTargets(opt.air.unwrapTryPtr(inst).else_body, out),
             else => {},
         }
+        last_was_term = opt.isTerminatorOrNoReturn(inst);
     }
+    return last_was_term;
 }
 
 fn containsInst(slice: []const Air.Inst.Index, target: Air.Inst.Index) bool {
@@ -4434,6 +4526,7 @@ fn tryFlattenEarlyExitBlock(
     opt: *DataflowCtx,
     blk_inst: Air.Inst.Index,
     blk_body: []const Air.Inst.Index,
+    tail_body: []const Air.Inst.Index,
 ) Allocator.Error!bool {
     if (blk_body.len == 0) return false;
     const tags = opt.air.instructions.items(.tag);
@@ -4451,7 +4544,7 @@ fn tryFlattenEarlyExitBlock(
 
     var taken_targets: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
     defer taken_targets.deinit(opt.gpa);
-    try opt.collectBranchTargets(taken_body, &taken_targets);
+    _ = try opt.collectBranchTargets(taken_body, &taken_targets);
     // Allowing `blk_inst` itself in `taken_targets` lets us drop `br(blk_inst)` from `dead_body`
     // because we are simultaneously flattening `blk_inst` away!
     try taken_targets.append(opt.gpa, blk_inst);
@@ -4461,10 +4554,43 @@ fn tryFlattenEarlyExitBlock(
     if (try opt.deadBranchHasUncoveredOuterTarget(dead_body, &local_scopes, taken_targets.items)) {
         return false;
     }
+    if (tail_body.len > 0 and try opt.deadBranchHasUncoveredOuterTarget(tail_body, &local_scopes, taken_targets.items)) {
+        return false;
+    }
+    for (opt.active_tails.items[opt.active_tails_base..]) |at| {
+        if (at.len > 0 and try opt.deadBranchHasUncoveredOuterTarget(at, &local_scopes, taken_targets.items)) {
+            return false;
+        }
+    }
 
     try opt.folded_branches.put(opt.gpa, last, if (take_then) .cond_then else .cond_else);
     opt.flattened_blocks.set(@backingInt(blk_inst));
     opt.any_structural_change = true;
+    return true;
+}
+
+fn canSafelyDropTails(
+    opt: *const DataflowCtx,
+    taken_body: []const Air.Inst.Index,
+    tail_body: []const Air.Inst.Index,
+) Allocator.Error!bool {
+    const extra_tails = opt.active_tails.items[opt.active_tails_base..];
+    if (tail_body.len == 0 and extra_tails.len == 0) return true;
+
+    var taken_targets: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+    defer taken_targets.deinit(opt.gpa);
+    _ = try opt.collectBranchTargets(taken_body, &taken_targets);
+
+    var local_scopes: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+    defer local_scopes.deinit(opt.gpa);
+    if (tail_body.len > 0 and try opt.deadBranchHasUncoveredOuterTarget(tail_body, &local_scopes, taken_targets.items)) {
+        return false;
+    }
+    for (extra_tails) |at| {
+        if (at.len > 0 and try opt.deadBranchHasUncoveredOuterTarget(at, &local_scopes, taken_targets.items)) {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -4487,7 +4613,7 @@ fn canSafelyDropDeadBranches(
 ) Allocator.Error!bool {
     var taken_targets: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
     defer taken_targets.deinit(opt.gpa);
-    try opt.collectBranchTargets(taken_body, &taken_targets);
+    _ = try opt.collectBranchTargets(taken_body, &taken_targets);
 
     var local_scopes: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
     defer local_scopes.deinit(opt.gpa);
@@ -6218,6 +6344,12 @@ fn isTerminatorTag(tag: Air.Inst.Tag) bool {
     };
 }
 
+fn isTerminatorOrNoReturn(opt: *const DataflowCtx, inst: Air.Inst.Index) bool {
+    const tag = opt.air.instructions.items(.tag)[@backingInt(inst)];
+    if (isTerminatorTag(tag)) return true;
+    return opt.air.typeOfIndex(inst, &opt.pt.zcu.intern_pool).isNoReturn(opt.pt.zcu);
+}
+
 fn buildCompactedBody(
     opt: *DataflowCtx,
     orig_body: []const Air.Inst.Index,
@@ -6240,8 +6372,9 @@ fn buildCompactedBody(
                 opt.air.unwrapDbgBlock(inst).body
             else
                 opt.air.unwrapBlock(inst).body;
+            const prev_len = out.items.len;
             try opt.buildCompactedBody(blk_body, out);
-            if (out.items.len > 0 and isTerminatorTag(opt.air.instructions.items(.tag)[@backingInt(out.items[out.items.len - 1])])) {
+            if (out.items.len > prev_len and opt.isTerminatorOrNoReturn(out.items[out.items.len - 1])) {
                 if (ti + 1 < tmp.len) opt.any_structural_change = true;
                 break;
             }
@@ -6250,8 +6383,9 @@ fn buildCompactedBody(
 
         // If this is a folded constant `cond_br` or `switch_br`, splice its taken branch inline!
         if (opt.folded_branches.get(inst)) |fb| {
+            const prev_len = out.items.len;
             try opt.buildCompactedBody(opt.getFoldedBranchBody(inst, fb), out);
-            if (out.items.len > 0 and isTerminatorTag(opt.air.instructions.items(.tag)[@backingInt(out.items[out.items.len - 1])])) {
+            if (out.items.len > prev_len and opt.isTerminatorOrNoReturn(out.items[out.items.len - 1])) {
                 if (ti + 1 < tmp.len) opt.any_structural_change = true;
                 break;
             }
