@@ -1,8 +1,8 @@
 // EXPECT-OK
-// CHECKS: 10
+// CHECKS: 13
 // CORE-ONLY
 // PASS: 0
-// DESC: Compacted 07_core_zest/pos_core_zest (10 cases)
+// DESC: Compacted 07_core_zest/pos_core_zest (13 cases)
 
 const std = @import("std");
 const case_core_loop_elem_init_then_read = struct {
@@ -325,6 +325,94 @@ const case_core_pos_value_method_return_param1 = struct {
     }
 };
 
+const case_core_pos_tag_and_error_name = struct {
+    const Mode = enum { fast, safe, small };
+    const MyErr = error{ Boom, Timeout };
+
+    fn modeLabel(m: Mode) []const u8 {
+        return @tagName(m);
+    }
+
+    fn errLabel(e: MyErr) []const u8 {
+        return @errorName(e);
+    }
+
+    pub fn zest_entry() void {
+        var m: Mode = .safe;
+        std.mem.doNotOptimizeAway(&m);
+        var e: MyErr = error.Timeout;
+        std.mem.doNotOptimizeAway(&e);
+        const ml = modeLabel(m);
+        const el = errLabel(e);
+        std.mem.doNotOptimizeAway(ml.len + el.len);
+    }
+};
+
+const case_core_pos_memset_local_slice_borrow = struct {
+    fn clearPrefix(scratch: []u64, n: usize) u64 {
+        const srt = scratch[0..n];
+        @memset(srt, 0);
+        return if (srt.len > 0) srt[0] else 0;
+    }
+
+    fn copyIntoLocalSlice(dst_buf: []u8, src_buf: []const u8, n: usize) u8 {
+        const dst = dst_buf[0..n];
+        const src = src_buf[0..n];
+        @memcpy(dst, src);
+        return if (dst.len > 0) dst[0] else 0;
+    }
+
+    pub fn zest_entry() void {
+        var buf: [8]u64 = @splat(1);
+        std.mem.doNotOptimizeAway(clearPrefix(&buf, 4));
+        var d: [8]u8 = @splat(0);
+        const s: [8]u8 = @splat(7);
+        std.mem.doNotOptimizeAway(copyIntoLocalSlice(&d, &s, 4));
+    }
+};
+
+const case_core_pos_const_borrow_readonly_container_methods = struct {
+    const RespTable = struct {
+        entries: std.AutoArrayHashMapUnmanaged(u64, u32) = .empty,
+        map: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+        list: std.ArrayList(u32) = .empty,
+
+        fn entryCount(self: *const RespTable) usize {
+            return self.entries.count() + self.map.count() + self.entries.capacity() + self.map.capacity();
+        }
+
+        fn hasKey(self: *const RespTable, k: u64) bool {
+            return self.entries.contains(k) or self.map.contains(k);
+        }
+
+        fn lookup(self: *const RespTable, k: u64) ?u32 {
+            return self.entries.get(k) orelse self.map.get(k);
+        }
+
+        fn indexAndKey(self: *const RespTable, k: u64) usize {
+            const idx = self.entries.getIndex(k) orelse 0;
+            const key = self.entries.getKey(k) orelse self.map.getKey(k) orelse 0;
+            const tail = self.list.last() orelse 0;
+            return idx + @as(usize, @intCast(key)) + tail;
+        }
+    };
+
+    pub fn zest_entry() void {
+        const gpa = std.heap.page_allocator;
+        var tbl: RespTable = .{};
+        defer tbl.entries.deinit(gpa);
+        defer tbl.map.deinit(gpa);
+        defer tbl.list.deinit(gpa);
+        tbl.entries.put(gpa, 1, 10) catch return;
+        tbl.map.put(gpa, 2, 20) catch return;
+        tbl.list.append(gpa, 30) catch return;
+        std.mem.doNotOptimizeAway(tbl.entryCount());
+        std.mem.doNotOptimizeAway(tbl.hasKey(1));
+        std.mem.doNotOptimizeAway(tbl.lookup(2) orelse 0);
+        std.mem.doNotOptimizeAway(tbl.indexAndKey(1));
+    }
+};
+
 pub fn main() void {
     case_core_loop_elem_init_then_read.zest_entry();
     case_core_loop_full_for_init_then_read_array.zest_entry() catch {};
@@ -336,4 +424,7 @@ pub fn main() void {
     case_core_pos_crypto_hash_out_buf.zest_entry();
     case_core_pos_union_payload_and_opt_borrow.zest_entry();
     case_core_pos_value_method_return_param1.zest_entry();
+    case_core_pos_tag_and_error_name.zest_entry();
+    case_core_pos_memset_local_slice_borrow.zest_entry();
+    case_core_pos_const_borrow_readonly_container_methods.zest_entry();
 }

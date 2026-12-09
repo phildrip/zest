@@ -439,11 +439,13 @@ pub fn isPoolStruct(ty: Type, zcu: *Zcu) bool {
 }
 
 /// Returns true if `ty` (unwrapping optionals/error unions) is `std.hash_map.HashMap(...)`,
-/// `std.hash_map.HashMapUnmanaged(...)`, or `std.array_hash_map.Custom(...)`.
+/// `std.hash_map.HashMapUnmanaged(...)`, `std.hash_map.Custom(...)`, or
+/// `std.array_hash_map.Custom(...)`.
 pub fn isHashMapStruct(ty: Type, zcu: *Zcu) bool {
     const u = unwrapOptAndErr(ty, zcu);
     if (!isStdZestStructType(u, zcu, "hash_map.HashMap(", .{ .unwrap_opt_err = false }) and
         !isStdZestStructType(u, zcu, "hash_map.HashMapUnmanaged(", .{ .unwrap_opt_err = false }) and
+        !isStdZestStructType(u, zcu, "hash_map.Custom(", .{ .unwrap_opt_err = false }) and
         !isStdZestStructType(u, zcu, "array_hash_map.Custom(", .{ .unwrap_opt_err = false }))
     {
         return false;
