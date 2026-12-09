@@ -1,0 +1,1610 @@
+//! Target-independent Alias Analysis (`BasicAA` + `nocapture`), Local Load-Forwarding/DSE,
+//! Loop-Invariant Code Motion (LICM), and SSA-sound Loop Unswitching for ZestSSA (M8).
+//!
+//! 100% architecture-independent: operates solely on `ir.Func` + `cfg.Cfg`.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+
+const ir = @import("ir.zig");
+const cfg_mod = @import("cfg.zig");
+const simplify_cfg = @import("simplify_cfg.zig");
+
+const Func = ir.Func;
+const Inst = ir.Inst;
+const InstId = ir.InstId;
+const BlockId = ir.BlockId;
+const SlotId = ir.SlotId;
+const Opcode = ir.Opcode;
+const ScalarType = ir.ScalarType;
+const ExtraRange = ir.ExtraRange;
+const Cfg = cfg_mod.Cfg;
+const LoopId = cfg_mod.LoopId;
+const NaturalLoop = cfg_mod.NaturalLoop;
+
+pub const Stats = struct {
+    loads_forwarded: u32 = 0,
+    dead_stores_removed: u32 = 0,
+    insts_hoisted: u32 = 0,
+    loads_hoisted: u32 = 0,
+    loops_unswitched: u32 = 0,
+    preheaders_created: u32 = 0,
+
+    pub fn changedAny(self: Stats) bool {
+        return self.loads_forwarded > 0 or
+            self.dead_stores_removed > 0 or
+            self.insts_hoisted > 0 or
+            self.loads_hoisted > 0 or
+            self.loops_unswitched > 0 or
+            self.preheaders_created > 0;
+    }
+
+    pub fn cfgChanged(self: Stats) bool {
+        return self.loops_unswitched > 0 or self.preheaders_created > 0;
+    }
+};
+
+pub const BaseObj = union(enum) {
+    slot: SlotId,
+    param: InstId,
+    sym: struct { kind: ir.SymKind, id: u32 },
+    arg_area: u32,
+    call_area: u32,
+    unknown: InstId,
+
+    pub fn eql(a: BaseObj, b: BaseObj) bool {
+        return switch (a) {
+            .slot => |s| b == .slot and b.slot == s,
+            .param => |p| b == .param and b.param == p,
+            .sym => |s| b == .sym and b.sym.kind == s.kind and b.sym.id == s.id,
+            .arg_area => |x| b == .arg_area and b.arg_area == x,
+            .call_area => |x| b == .call_area and b.call_area == x,
+            .unknown => |u| b == .unknown and b.unknown == u,
+        };
+    }
+};
+
+pub const PtrOrigin = struct {
+    base: BaseObj,
+    off: ?i64 = null,
+};
+
+pub const AliasCtx = struct {
+    origins: []PtrOrigin,
+    slot_captured: []bool,
+
+    pub fn compute(gpa: Allocator, func: *const Func, cfg: *const Cfg) Allocator.Error!AliasCtx {
+        const num_insts = func.insts.items.len;
+        const num_slots = func.slots.items.len;
+
+        const origins = try gpa.alloc(PtrOrigin, num_insts);
+        errdefer gpa.free(origins);
+        for (origins, 0..) |*o, i| {
+            o.* = .{ .base = .{ .unknown = InstId.fromIndex(@intCast(i)) }, .off = 0 };
+        }
+
+        const slot_captured = try gpa.alloc(bool, num_slots);
+        errdefer gpa.free(slot_captured);
+        for (func.slots.items, 0..) |slot, si| {
+            slot_captured[si] = slot.escaped or slot.is_arg_area;
+        }
+
+        // Compute pointer origins in RPO order (entry params + instructions).
+        for (cfg.rpo) |bid| {
+            const blk = func.blockConst(bid);
+            for (blk.params.items) |pid| {
+                const inst = func.instConst(pid);
+                if (inst.ty == .ptr) {
+                    if (bid.index() == 0) {
+                        origins[pid.index()] = .{ .base = .{ .param = pid }, .off = 0 };
+                    } else {
+                        origins[pid.index()] = .{ .base = .{ .unknown = pid }, .off = 0 };
+                    }
+                }
+            }
+            for (blk.insts.items) |iid| {
+                const inst = func.instConst(iid);
+                if (inst.ty != .ptr) continue;
+                origins[iid.index()] = switch (inst.op) {
+                    .stack_addr => .{
+                        .base = .{ .slot = inst.data.slot_off.slot },
+                        .off = @intCast(inst.data.slot_off.off),
+                    },
+                    .sym_addr => .{
+                        .base = .{ .sym = .{ .kind = inst.data.sym.kind, .id = inst.data.sym.id } },
+                        .off = 0,
+                    },
+                    .arg_addr => .{
+                        .base = .{ .arg_area = inst.data.param_index },
+                        .off = 0,
+                    },
+                    .call_arg_addr => .{
+                        .base = .{ .call_area = inst.data.param_index },
+                        .off = 0,
+                    },
+                    .ptr_add => blk: {
+                        const base_orig = origins[inst.data.bin.a.index()];
+                        const off_inst = func.instConst(inst.data.bin.b);
+                        const new_off: ?i64 = if (base_orig.off != null and off_inst.op == .iconst) off_b: {
+                            const delta: i64 = if (func.target.ptr_bits == 32)
+                                @as(i32, @bitCast(@as(u32, @truncate(off_inst.data.imm64))))
+                            else
+                                @bitCast(off_inst.data.imm64);
+                            const sum = std.math.add(i64, base_orig.off.?, delta) catch break :off_b null;
+                            if (func.target.ptr_bits == 32 and (sum < std.math.minInt(i32) or sum > std.math.maxInt(i32))) {
+                                break :off_b null;
+                            }
+                            break :off_b sum;
+                        } else null;
+                        break :blk .{ .base = base_orig.base, .off = new_off };
+                    },
+                    else => .{ .base = .{ .unknown = iid }, .off = 0 },
+                };
+            }
+        }
+
+        // Compute conservative `slot_captured` across all reachable blocks.
+        const CapCtx = struct {
+            origins: []const PtrOrigin,
+            captured: []bool,
+
+            fn mark(c: *@This(), op_id: InstId) error{}!void {
+                if (op_id == .none) return;
+                if (c.origins[op_id.index()].base == .slot) {
+                    c.captured[c.origins[op_id.index()].base.slot.index()] = true;
+                }
+            }
+        };
+        var cap_ctx: CapCtx = .{ .origins = origins, .captured = slot_captured };
+
+        for (cfg.rpo) |bid| {
+            const blk = func.blockConst(bid);
+            for (blk.insts.items) |iid| {
+                const inst = func.instConst(iid);
+                switch (inst.op) {
+                    .block_param, .iconst, .fconst, .vzero, .undef, .stack_addr, .sym_addr, .arg_addr, .call_arg_addr, .trap, .unreach => {},
+                    .ptr_add => {
+                        // Base pointer derivation does not capture; offset cannot be a slot ptr.
+                        try cap_ctx.mark(inst.data.bin.b);
+                    },
+                    .load => {},
+                    .icmp => {
+                        // Only null checks (`p == 0` / `p != 0`) are non-capturing; comparing a pointer
+                        // against another pointer or non-zero address leaks its identity and captures it.
+                        const a = inst.data.icmp.a;
+                        const b = inst.data.icmp.b;
+                        const a_zero = func.instConst(a).op == .iconst and func.instConst(a).data.imm64 == 0;
+                        const b_zero = func.instConst(b).op == .iconst and func.instConst(b).data.imm64 == 0;
+                        const is_null_check = (inst.data.icmp.cond == .eq or inst.data.icmp.cond == .ne) and (a_zero or b_zero);
+                        if (!is_null_check) {
+                            try cap_ctx.mark(a);
+                            try cap_ctx.mark(b);
+                        }
+                    },
+                    .store => {
+                        // Destination address does not capture; stored VALUE does!
+                        try cap_ctx.mark(inst.data.store.val);
+                    },
+                    .memcpy, .memmove => {
+                        // Copying to/from a slot does not capture its address.
+                    },
+                    .memset => {},
+                    .call => {
+                        const args = func.extraInsts(inst.data.call.args);
+                        const nc = inst.data.call.nocapture_mask;
+                        for (args, 0..) |arg_id, ai| {
+                            const is_nc = ai < 32 and ((nc & (@as(u32, 1) << @intCast(ai))) != 0);
+                            if (!is_nc) try cap_ctx.mark(arg_id);
+                        }
+                    },
+                    else => {
+                        try func.forEachOperand(inst, &cap_ctx, error{}, CapCtx.mark);
+                    },
+                }
+            }
+        }
+
+        return .{
+            .origins = origins,
+            .slot_captured = slot_captured,
+        };
+    }
+
+    pub fn deinit(self: *AliasCtx, gpa: Allocator) void {
+        gpa.free(self.origins);
+        gpa.free(self.slot_captured);
+    }
+
+    /// Returns `true` if memory access `(ptr_a + off_a, size_a)` may alias `(ptr_b + off_b, size_b)`.
+    /// Conservative: returns `false` ONLY when mathematically proven disjoint!
+    pub fn mayAlias(
+        self: *const AliasCtx,
+        ptr_a: InstId,
+        off_a: i32,
+        size_a: u32,
+        ptr_b: InstId,
+        off_b: i32,
+        size_b: u32,
+    ) bool {
+        if (size_a == 0 or size_b == 0) return false;
+        const oa = self.origins[ptr_a.index()];
+        const ob = self.origins[ptr_b.index()];
+
+        if (oa.base.eql(ob.base)) {
+            if (oa.off != null and ob.off != null) {
+                const a0: i128 = @as(i128, oa.off.?) + @as(i128, off_a);
+                const b0: i128 = @as(i128, ob.off.?) + @as(i128, off_b);
+                const a1: i128 = a0 + @as(i128, size_a);
+                const b1: i128 = b0 + @as(i128, size_b);
+                return a0 < b1 and b0 < a1;
+            }
+            return true;
+        }
+
+        // Distinct base objects:
+        if (oa.base == .slot and ob.base == .slot) return false;
+        if (oa.base == .slot and !self.slot_captured[oa.base.slot.index()]) return false;
+        if (ob.base == .slot and !self.slot_captured[ob.base.slot.index()]) return false;
+        if ((oa.base == .sym and (ob.base == .arg_area or ob.base == .call_area)) or
+            (ob.base == .sym and (oa.base == .arg_area or oa.base == .call_area)))
+        {
+            return false;
+        }
+        return true;
+    }
+
+    pub fn sameExactLoc(
+        self: *const AliasCtx,
+        ptr_a: InstId,
+        off_a: i32,
+        ptr_b: InstId,
+        off_b: i32,
+    ) bool {
+        if (ptr_a == ptr_b and off_a == off_b) return true;
+        const oa = self.origins[ptr_a.index()];
+        const ob = self.origins[ptr_b.index()];
+        if (!oa.base.eql(ob.base)) return false;
+        if (oa.off == null or ob.off == null) return false;
+        const a0: i128 = @as(i128, oa.off.?) + @as(i128, off_a);
+        const b0: i128 = @as(i128, ob.off.?) + @as(i128, off_b);
+        return a0 == b0;
+    }
+};
+
+/// Runs M8 passes on `func`:
+/// 1. Local redundant load forwarding & dead store elimination (BasicAA + nocapture)
+/// 2. Innermost-first Loop-Invariant Code Motion (pure ops, expensive consts, alias-free loads)
+/// 3. SSA-sound Loop Unswitching on loop-invariant `br_if` conditions
+pub fn run(gpa: Allocator, func: *Func, cfg_ptr: *Cfg) Allocator.Error!Stats {
+    var stats: Stats = .{};
+    if (func.blocks.items.len == 0) return stats;
+
+    // 1. Local redundant load forwarding & dead store elimination.
+    {
+        var aa = try AliasCtx.compute(gpa, func, cfg_ptr);
+        defer aa.deinit(gpa);
+        try runLocalMemOpt(gpa, func, cfg_ptr, &aa, &stats);
+    }
+
+    // 2. Ensure dedicated preheaders for single-entry loops before LICM & Loop Unswitching
+    //    so `cfg` and `in_loop_blk` are 100% fresh and exact across nested loops.
+    if (cfg_ptr.loops.len > 0 and !cfg_ptr.is_irreducible and cfg_ptr.loops.len <= 32) {
+        if (try ensureLoopPreheaders(gpa, func, cfg_ptr, &stats)) {
+            cfg_ptr.deinit(gpa);
+            cfg_ptr.* = try Cfg.compute(gpa, func);
+        }
+    }
+
+    // 3. LICM over natural loops (innermost-first).
+    if (cfg_ptr.loops.len > 0 and !cfg_ptr.is_irreducible) {
+        try runLicm(gpa, func, cfg_ptr, &stats);
+    }
+
+    // 4. Loop Unswitching on loop-invariant `br_if` conditions (bounded).
+    if (cfg_ptr.loops.len > 0 and !cfg_ptr.is_irreducible and func.blocks.items.len <= 180) {
+        const unswitched = try runLoopUnswitch(gpa, func, cfg_ptr, &stats);
+        if (unswitched) {
+            cfg_ptr.deinit(gpa);
+            cfg_ptr.* = try Cfg.compute(gpa, func);
+        }
+    }
+
+    return stats;
+}
+
+const MemEntry = struct {
+    ptr: InstId,
+    off: i32,
+    size: u32,
+    ty: ScalarType,
+    val: InstId,
+    /// Non-`.none` if this entry was created by a store that has not yet been read.
+    dead_store_candidate: InstId = .none,
+};
+
+fn runLocalMemOpt(
+    gpa: Allocator,
+    func: *Func,
+    cfg: *const Cfg,
+    aa: *const AliasCtx,
+    stats: *Stats,
+) Allocator.Error!void {
+    const num_insts = func.insts.items.len;
+    const replace = try gpa.alloc(InstId, num_insts);
+    defer gpa.free(replace);
+    @memset(replace, .none);
+
+    var any_replaced = false;
+    var entries: [32]MemEntry = undefined;
+    var entry_len: usize = 0;
+
+    for (cfg.rpo) |bid| {
+        entry_len = 0;
+        const blk = func.blockPtr(bid);
+        var write_i: usize = 0;
+
+        for (blk.insts.items) |iid| {
+            if (any_replaced) {
+                simplify_cfg.rewriteOperands(func, iid, replace);
+            }
+            const inst = func.instConst(iid);
+
+            switch (inst.op) {
+                .load => {
+                    if (inst.data.load.flags.is_volatile or inst.data.load.flags.is_atomic) {
+                        // Volatile/atomic load is an observation barrier: do not forward or DSE past it.
+                        entry_len = 0;
+                        blk.insts.items[write_i] = iid;
+                        write_i += 1;
+                        continue;
+                    }
+                    const ptr = inst.data.load.ptr;
+                    const off = inst.data.load.off;
+                    const size = inst.ty.byteSize(func.target);
+
+                    var forwarded: InstId = .none;
+                    for (entries[0..entry_len]) |*e| {
+                        if (forwarded == .none and e.ty == inst.ty and aa.sameExactLoc(e.ptr, e.off, ptr, off)) {
+                            forwarded = e.val;
+                            e.dead_store_candidate = .none;
+                            continue;
+                        }
+                        if (aa.mayAlias(e.ptr, e.off, e.size, ptr, off, size)) {
+                            e.dead_store_candidate = .none;
+                        }
+                    }
+
+                    if (forwarded != .none) {
+                        replace[iid.index()] = forwarded;
+                        func.instPtr(iid).block = .none;
+                        any_replaced = true;
+                        stats.loads_forwarded += 1;
+                        continue;
+                    }
+
+                    if (entry_len < entries.len) {
+                        entries[entry_len] = .{
+                            .ptr = ptr,
+                            .off = off,
+                            .size = size,
+                            .ty = inst.ty,
+                            .val = iid,
+                            .dead_store_candidate = .none,
+                        };
+                        entry_len += 1;
+                    }
+                    blk.insts.items[write_i] = iid;
+                    write_i += 1;
+                },
+                .store => {
+                    if (inst.data.store.flags.is_volatile or inst.data.store.flags.is_atomic) {
+                        entry_len = 0;
+                        blk.insts.items[write_i] = iid;
+                        write_i += 1;
+                        continue;
+                    }
+                    const ptr = inst.data.store.ptr;
+                    const off = inst.data.store.off;
+                    const val_id = inst.data.store.val;
+                    const val_ty = func.instConst(val_id).ty;
+                    const size = val_ty.byteSize(func.target);
+
+                    // Check for overwritten dead store and invalidate aliasing entries.
+                    var keep_e: usize = 0;
+                    for (entries[0..entry_len]) |e| {
+                        if (e.dead_store_candidate != .none and e.size == size and aa.sameExactLoc(e.ptr, e.off, ptr, off)) {
+                            // Remove the earlier dead store from `blk.insts[0..write_i]`.
+                            const dead_id = e.dead_store_candidate;
+                            for (0..write_i) |k| {
+                                if (blk.insts.items[k] == dead_id) {
+                                    std.mem.copyForwards(InstId, blk.insts.items[k .. write_i - 1], blk.insts.items[k + 1 .. write_i]);
+                                    write_i -= 1;
+                                    func.instPtr(dead_id).block = .none;
+                                    stats.dead_stores_removed += 1;
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
+                        if (aa.mayAlias(e.ptr, e.off, e.size, ptr, off, size)) {
+                            continue;
+                        }
+                        entries[keep_e] = e;
+                        keep_e += 1;
+                    }
+                    entry_len = keep_e;
+
+                    if (entry_len < entries.len) {
+                        entries[entry_len] = .{
+                            .ptr = ptr,
+                            .off = off,
+                            .size = size,
+                            .ty = val_ty,
+                            .val = val_id,
+                            .dead_store_candidate = iid,
+                        };
+                        entry_len += 1;
+                    }
+                    blk.insts.items[write_i] = iid;
+                    write_i += 1;
+                },
+                .call => {
+                    // Keep entries backed by non-captured local StackSlots not passed to this call!
+                    const args = func.extraInsts(inst.data.call.args);
+                    var keep_e: usize = 0;
+                    for (entries[0..entry_len]) |e| {
+                        const base = aa.origins[e.ptr.index()].base;
+                        const preserved = if (base == .slot and !aa.slot_captured[base.slot.index()]) blk_p: {
+                            for (args) |arg_id| {
+                                const ab = aa.origins[arg_id.index()].base;
+                                if (ab == .slot and ab.slot == base.slot) break :blk_p false;
+                            }
+                            break :blk_p true;
+                        } else false;
+                        if (preserved) {
+                            entries[keep_e] = e;
+                            keep_e += 1;
+                        }
+                    }
+                    entry_len = keep_e;
+                    blk.insts.items[write_i] = iid;
+                    write_i += 1;
+                },
+                .call_indirect, .memcpy, .memmove, .memset => {
+                    entry_len = 0;
+                    blk.insts.items[write_i] = iid;
+                    write_i += 1;
+                },
+                else => {
+                    blk.insts.items[write_i] = iid;
+                    write_i += 1;
+                },
+            }
+        }
+        blk.insts.shrinkRetainingCapacity(write_i);
+    }
+
+    // Propagate replacements into any remaining blocks / backedges!
+    if (any_replaced) {
+        for (replace, 0..) |r, idx| {
+            if (r == .none) continue;
+            var cur = r;
+            var steps: usize = 0;
+            while (cur.index() < replace.len and replace[cur.index()] != .none and steps < replace.len) : (steps += 1) {
+                const next = replace[cur.index()];
+                if (next == cur) break;
+                cur = next;
+            }
+            replace[idx] = cur;
+        }
+        for (func.blocks.items) |*blk| {
+            for (blk.insts.items) |iid| {
+                simplify_cfg.rewriteOperands(func, iid, replace);
+            }
+        }
+    }
+}
+
+fn fitsSignedI32(val: u64) bool {
+    const s: i64 = @bitCast(val);
+    return s >= std.math.minInt(i32) and s <= std.math.maxInt(i32);
+}
+
+fn isHoistablePureOp(inst: *const Inst) bool {
+    return switch (inst.op) {
+        .fconst => inst.data.imm64 != 0,
+        .iconst => !fitsSignedI32(inst.data.imm64),
+        .add,
+        .sub,
+        .mul,
+        .mul_hi_u,
+        .mul_hi_s,
+        .bit_and,
+        .bit_or,
+        .bit_xor,
+        .shl,
+        .shr_u,
+        .shr_s,
+        .rotl,
+        .rotr,
+        .clz,
+        .ctz,
+        .popcnt,
+        .bswap,
+        .neg,
+        .bit_not,
+        .ptr_add,
+        .fadd,
+        .fsub,
+        .fmul,
+        .fdiv,
+        .fneg,
+        .fabs,
+        .fsqrt,
+        .fmin,
+        .fmax,
+        .icmp,
+        .fcmp,
+        .select,
+        .zext,
+        .sext,
+        .trunc,
+        .bitcast,
+        .int_to_float_s,
+        .int_to_float_u,
+        .float_cast,
+        .ptr_to_int,
+        .int_to_ptr,
+        .vbin,
+        .vreduce,
+        => true,
+        else => false,
+    };
+}
+
+fn ensureLoopPreheaders(
+    gpa: Allocator,
+    func: *Func,
+    cfg: *const Cfg,
+    stats: *Stats,
+) Allocator.Error!bool {
+    const num_blocks = func.blocks.items.len;
+    const in_loop_blk = try gpa.alloc(bool, num_blocks);
+    defer gpa.free(in_loop_blk);
+
+    var any_created = false;
+    for (cfg.loops, 0..) |*loop, li| {
+        const hdr = loop.header;
+        if (hdr.index() == 0) continue;
+        const lblocks = cfg.loopBlocks(LoopId.fromIndex(@intCast(li)));
+
+        @memset(in_loop_blk, false);
+        for (lblocks) |bid| in_loop_blk[bid.index()] = true;
+
+        var ext_pred: BlockId = .none;
+        var ext_count: usize = 0;
+        for (cfg.preds(hdr)) |p| {
+            if (!in_loop_blk[p.index()]) {
+                ext_pred = p;
+                ext_count += 1;
+            }
+        }
+        if (ext_count != 1) continue;
+
+        // Verify single-entry (no non-header loop block has an external predecessor).
+        var single_entry = true;
+        for (lblocks) |bid| {
+            if (bid == hdr) continue;
+            for (cfg.preds(bid)) |p| {
+                if (!in_loop_blk[p.index()]) {
+                    single_entry = false;
+                    break;
+                }
+            }
+            if (!single_entry) break;
+        }
+        if (!single_entry) continue;
+
+        const p_blk = func.blockConst(ext_pred);
+        const term_id = p_blk.terminator() orelse continue;
+        const term = func.instConst(term_id);
+        if (term.op != .br_if) continue;
+
+        const br = func.getBrIf(term.data.br_if.payload);
+        const then_hits = br.then_bb == hdr;
+        const else_hits = br.else_bb == hdr;
+        if (then_hits == else_hits) continue;
+
+        const orig_args_range = if (then_hits) br.then_args else br.else_args;
+        const orig_args = try gpa.dupe(InstId, func.extraInsts(orig_args_range));
+        defer gpa.free(orig_args);
+
+        const pre_bb = try func.addBlock(gpa);
+        _ = try func.addJmp(gpa, pre_bb, hdr, orig_args);
+
+        const payload_idx = func.instConst(term_id).data.br_if.payload;
+        if (then_hits) {
+            func.extra.items[payload_idx + 0] = @backingInt(pre_bb);
+            func.extra.items[payload_idx + 1] = 0;
+            func.extra.items[payload_idx + 2] = 0;
+        } else {
+            func.extra.items[payload_idx + 3] = @backingInt(pre_bb);
+            func.extra.items[payload_idx + 4] = 0;
+            func.extra.items[payload_idx + 5] = 0;
+        }
+        stats.preheaders_created += 1;
+        any_created = true;
+    }
+    return any_created;
+}
+
+fn findDedicatedPreheader(
+    func: *const Func,
+    cfg: *const Cfg,
+    loop: *const NaturalLoop,
+    lblocks: []const BlockId,
+    in_loop_blk: []const bool,
+) ?BlockId {
+    const hdr = loop.header;
+    if (hdr.index() == 0) return null;
+
+    var ext_pred: BlockId = .none;
+    var ext_count: usize = 0;
+    for (cfg.preds(hdr)) |p| {
+        if (!in_loop_blk[p.index()]) {
+            ext_pred = p;
+            ext_count += 1;
+        }
+    }
+    if (ext_count != 1) return null;
+
+    for (lblocks) |bid| {
+        if (bid == hdr) continue;
+        for (cfg.preds(bid)) |p| {
+            if (!in_loop_blk[p.index()]) return null;
+        }
+    }
+
+    const p_blk = func.blockConst(ext_pred);
+    const term_id = p_blk.terminator() orelse return null;
+    const term = func.instConst(term_id);
+    if (term.op == .jmp and term.data.jmp.target == hdr) {
+        return ext_pred;
+    }
+    return null;
+}
+
+fn runLicm(
+    gpa: Allocator,
+    func: *Func,
+    cfg: *const Cfg,
+    stats: *Stats,
+) Allocator.Error!void {
+    var aa = try AliasCtx.compute(gpa, func, cfg);
+    defer aa.deinit(gpa);
+
+    const num_blocks = func.blocks.items.len;
+    const num_insts = func.insts.items.len;
+    const num_slots = func.slots.items.len;
+
+    const in_loop_blk = try gpa.alloc(bool, num_blocks);
+    defer gpa.free(in_loop_blk);
+    const in_loop_def = try gpa.alloc(bool, num_insts);
+    defer gpa.free(in_loop_def);
+    const slot_call_touched = try gpa.alloc(bool, num_slots);
+    defer gpa.free(slot_call_touched);
+
+    const StoreInfo = struct { ptr: InstId, off: i32, size: u32 };
+    var loop_stores: std.ArrayListUnmanaged(StoreInfo) = .empty;
+    defer loop_stores.deinit(gpa);
+
+    // Process loops innermost-first (reverse of `cfg.loops` which is outer-to-inner).
+    var li: usize = cfg.loops.len;
+    while (li > 0) {
+        li -= 1;
+        const loop = &cfg.loops[li];
+        const lblocks = cfg.loopBlocks(LoopId.fromIndex(@intCast(li)));
+
+        @memset(in_loop_blk, false);
+        @memset(in_loop_def, false);
+        @memset(slot_call_touched, false);
+        loop_stores.clearRetainingCapacity();
+
+        var has_any_call = false;
+        var has_opaque_mem_write = false;
+
+        for (lblocks) |bid| {
+            in_loop_blk[bid.index()] = true;
+            const blk = func.blockConst(bid);
+            for (blk.params.items) |pid| in_loop_def[pid.index()] = true;
+            for (blk.insts.items) |iid| {
+                in_loop_def[iid.index()] = true;
+                const inst = func.instConst(iid);
+                switch (inst.op) {
+                    .load => {
+                        if (inst.data.load.flags.is_volatile or inst.data.load.flags.is_atomic) {
+                            has_opaque_mem_write = true;
+                        }
+                    },
+                    .store => {
+                        if (inst.data.store.flags.is_volatile or inst.data.store.flags.is_atomic) {
+                            has_opaque_mem_write = true;
+                        }
+                        const vty = func.instConst(inst.data.store.val).ty;
+                        try loop_stores.append(gpa, .{
+                            .ptr = inst.data.store.ptr,
+                            .off = inst.data.store.off,
+                            .size = vty.byteSize(func.target),
+                        });
+                    },
+                    .call => {
+                        has_any_call = true;
+                        for (func.extraInsts(inst.data.call.args)) |arg_id| {
+                            const ab = aa.origins[arg_id.index()].base;
+                            if (ab == .slot) slot_call_touched[ab.slot.index()] = true;
+                        }
+                    },
+                    .call_indirect, .memcpy, .memmove, .memset => {
+                        has_opaque_mem_write = true;
+                    },
+                    else => {},
+                }
+            }
+        }
+
+        const pre_bb = findDedicatedPreheader(func, cfg, loop, lblocks, in_loop_blk) orelse continue;
+
+        // Sort loop blocks in RPO order so dominating loop defs are checked first.
+        var rpo_lblocks: std.ArrayListUnmanaged(BlockId) = .empty;
+        defer rpo_lblocks.deinit(gpa);
+        for (cfg.rpo) |bid| {
+            if (in_loop_blk[bid.index()]) try rpo_lblocks.append(gpa, bid);
+        }
+
+        var hoisted_budget: u32 = 0;
+        const max_hoist_per_loop: u32 = if (has_any_call) 4 else 12;
+
+        var round: usize = 0;
+        while (round < 6 and hoisted_budget < max_hoist_per_loop) : (round += 1) {
+            var changed_round = false;
+
+            for (rpo_lblocks.items) |bid| {
+                const is_hdr = (bid == loop.header);
+                var hdr_prefix_may_trap = false;
+                var idx: usize = 0;
+                while (idx < func.blockConst(bid).insts.items.len and hoisted_budget < max_hoist_per_loop) {
+                    const iid = func.blockConst(bid).insts.items[idx];
+                    const inst = func.instConst(iid);
+                    if (inst.op.isTerminator()) {
+                        idx += 1;
+                        continue;
+                    }
+
+                    // Track whether any earlier instruction in `loop.header` may trap/exit/side-effect.
+                    const inst_may_trap_or_effect = switch (inst.op) {
+                        .call, .call_indirect, .div_u, .div_s, .rem_u, .rem_s, .trap, .unreach, .store, .memcpy, .memmove, .memset => true,
+                        .load => inst.data.load.flags.is_volatile or inst.data.load.flags.is_atomic,
+                        else => false,
+                    };
+
+                    // Check if every operand is loop-invariant (or an in-loop small `iconst` we can co-hoist).
+                    const OpCheck = struct {
+                        func: *const Func,
+                        in_loop_def: []const bool,
+                        all_inv: bool = true,
+                        small_consts: [4]InstId = .{ .none, .none, .none, .none },
+                        small_len: usize = 0,
+
+                        fn visit(c: *@This(), op_id: InstId) error{}!void {
+                            if (op_id == .none or !c.all_inv) return;
+                            if (!c.in_loop_def[op_id.index()]) return;
+                            const oi = c.func.instConst(op_id);
+                            if (oi.op == .iconst and fitsSignedI32(oi.data.imm64) and c.small_len < c.small_consts.len) {
+                                for (c.small_consts[0..c.small_len]) |prev| {
+                                    if (prev == op_id) return;
+                                }
+                                c.small_consts[c.small_len] = op_id;
+                                c.small_len += 1;
+                                return;
+                            }
+                            c.all_inv = false;
+                        }
+                    };
+                    var oc: OpCheck = .{ .func = func, .in_loop_def = in_loop_def };
+                    func.forEachOperand(inst, &oc, error{}, OpCheck.visit) catch unreachable;
+                    if (!oc.all_inv) {
+                        if (is_hdr and inst_may_trap_or_effect) hdr_prefix_may_trap = true;
+                        idx += 1;
+                        continue;
+                    }
+
+                    var can_hoist = false;
+                    var is_load = false;
+                    if (isHoistablePureOp(inst)) {
+                        // Avoid hoisting cheap 1-inst address/zero ops across calls (prevents spills).
+                        const skip_across_call = has_any_call and switch (inst.op) {
+                            .stack_addr, .arg_addr, .vzero => true,
+                            else => false,
+                        };
+                        if (!skip_across_call) can_hoist = true;
+                    } else if (inst.op == .load and !inst.data.load.flags.is_volatile and !inst.data.load.flags.is_atomic) {
+                        const ptr = inst.data.load.ptr;
+                        const off = inst.data.load.off;
+                        const size = inst.ty.byteSize(func.target);
+                        const orig = aa.origins[ptr.index()];
+
+                        // 1. Fault-safety: either in header before any trapping/effectful instruction,
+                        //    or an in-bounds read from a local StackSlot.
+                        const fault_safe = (is_hdr and !hdr_prefix_may_trap) or blk_fs: {
+                            if (orig.base != .slot or orig.off == null) break :blk_fs false;
+                            const slot_sz = func.slots.items[orig.base.slot.index()].size;
+                            const lo: i128 = @as(i128, orig.off.?) + @as(i128, off);
+                            break :blk_fs lo >= 0 and lo + @as(i128, size) <= @as(i128, slot_sz);
+                        };
+
+                        // 2. Alias-safety against every writer in the loop.
+                        const alias_safe = fault_safe and blk_as: {
+                            if (has_opaque_mem_write) break :blk_as false;
+                            if (has_any_call) {
+                                if (orig.base != .slot) break :blk_as false;
+                                const si = orig.base.slot.index();
+                                if (aa.slot_captured[si] or slot_call_touched[si]) break :blk_as false;
+                            }
+                            for (loop_stores.items) |st| {
+                                if (aa.mayAlias(ptr, off, size, st.ptr, st.off, st.size)) {
+                                    break :blk_as false;
+                                }
+                            }
+                            break :blk_as true;
+                        };
+                        if (alias_safe) {
+                            can_hoist = true;
+                            is_load = true;
+                        }
+                    }
+
+                    if (!can_hoist) {
+                        if (is_hdr and inst_may_trap_or_effect) hdr_prefix_may_trap = true;
+                        idx += 1;
+                        continue;
+                    }
+
+                    // Co-hoist any small `iconst` operands needed by this instruction first!
+                    for (oc.small_consts[0..oc.small_len]) |cid| {
+                        const c_blk = func.instConst(cid).block;
+                        removeInstFromBlock(func, c_blk, cid);
+                        try insertBeforeTerminator(gpa, func, pre_bb, cid);
+                        in_loop_def[cid.index()] = false;
+                        // Re-sync `idx` if `c_blk == bid` and `cid` was earlier in `bid`.
+                        if (c_blk == bid) {
+                            var found: usize = 0;
+                            for (func.blockConst(bid).insts.items, 0..) |x, xi| {
+                                if (x == iid) {
+                                    found = xi;
+                                    break;
+                                }
+                            }
+                            idx = found;
+                        }
+                    }
+
+                    // Move `iid` out of `bid` into `pre_bb` right before `pre_bb`'s terminator.
+                    _ = func.blockPtr(bid).insts.orderedRemove(idx);
+                    try insertBeforeTerminator(gpa, func, pre_bb, iid);
+                    in_loop_def[iid.index()] = false;
+                    hoisted_budget += 1;
+                    stats.insts_hoisted += 1;
+                    if (is_load) stats.loads_hoisted += 1;
+                    changed_round = true;
+                }
+            }
+            if (!changed_round) break;
+        }
+    }
+}
+
+fn removeInstFromBlock(func: *Func, bb: BlockId, iid: InstId) void {
+    const blk = func.blockPtr(bb);
+    for (blk.insts.items, 0..) |x, i| {
+        if (x == iid) {
+            _ = blk.insts.orderedRemove(i);
+            return;
+        }
+    }
+    unreachable;
+}
+
+fn insertBeforeTerminator(gpa: Allocator, func: *Func, bb: BlockId, iid: InstId) Allocator.Error!void {
+    const blk = func.blockPtr(bb);
+    assert(blk.insts.items.len >= 1);
+    try blk.insts.insert(gpa, blk.insts.items.len - 1, iid);
+    func.instPtr(iid).block = bb;
+}
+
+/// Unswitches loops containing a loop-invariant `br_if` condition (e.g. `map.size == 0`,
+/// `map.metadata == null`, `len >= 4`). Strictly verifies that no loop-defined value is used
+/// directly outside the loop (LCSSA check), guaranteeing 100% SSA dominance preservation!
+fn runLoopUnswitch(
+    gpa: Allocator,
+    func: *Func,
+    cfg: *const Cfg,
+    stats: *Stats,
+) Allocator.Error!bool {
+    const num_blocks = func.blocks.items.len;
+    const num_insts = func.insts.items.len;
+
+    const in_loop_blk = try gpa.alloc(bool, num_blocks);
+    defer gpa.free(in_loop_blk);
+    const in_loop_def = try gpa.alloc(bool, num_insts);
+    defer gpa.free(in_loop_def);
+
+    var any_unswitched = false;
+    var unswitch_count: u32 = 0;
+
+    // Scan innermost-first; stop after 1 unswitch per call (caller recomputes CFG if needed)
+    // or up to 2 total on independent loops.
+    var li: usize = cfg.loops.len;
+    while (li > 0 and unswitch_count < 1) {
+        li -= 1;
+        const loop = &cfg.loops[li];
+        const lblocks = cfg.loopBlocks(LoopId.fromIndex(@intCast(li)));
+        if (lblocks.len == 0 or lblocks.len > 20) continue;
+
+        var total_insts: usize = 0;
+        for (lblocks) |bid| total_insts += func.blockConst(bid).insts.items.len;
+        if (total_insts > 200) continue;
+
+        @memset(in_loop_blk, false);
+        @memset(in_loop_def, false);
+        for (lblocks) |bid| {
+            in_loop_blk[bid.index()] = true;
+            const blk = func.blockConst(bid);
+            for (blk.params.items) |pid| in_loop_def[pid.index()] = true;
+            for (blk.insts.items) |iid| in_loop_def[iid.index()] = true;
+        }
+
+        // Require dedicated `.jmp` preheader (1 external pred to `loop.header`, no external edges to other loop blocks).
+        const hdr = loop.header;
+        if (hdr.index() == 0) continue;
+        var pre_bb: BlockId = .none;
+        var ext_preds: usize = 0;
+        for (cfg.preds(hdr)) |p| {
+            if (!in_loop_blk[p.index()]) {
+                pre_bb = p;
+                ext_preds += 1;
+            }
+        }
+        if (ext_preds != 1) continue;
+        const pre_term_id = func.blockConst(pre_bb).terminator() orelse continue;
+        const pre_term = func.instConst(pre_term_id);
+        if (pre_term.op != .jmp or pre_term.data.jmp.target != hdr) continue;
+
+        // Verify single-entry (no non-header loop block has an external predecessor).
+        var single_entry = true;
+        for (lblocks) |bid| {
+            if (bid == hdr) continue;
+            for (cfg.preds(bid)) |p| {
+                if (!in_loop_blk[p.index()]) {
+                    single_entry = false;
+                    break;
+                }
+            }
+            if (!single_entry) break;
+        }
+        if (!single_entry) continue;
+
+        // Check LCSSA: find any in-loop defs used outside the loop.
+        // If any escape, we can still insert LCSSA block params on demand when the loop
+        // has a single dedicated exit block `exit_bb` (all preds inside the loop, no br_table)
+        // that dominates every outside-loop use and whose preds are all dominated by each def.
+        var escaped_vals: std.ArrayListUnmanaged(InstId) = .empty;
+        defer escaped_vals.deinit(gpa);
+        var exit_bb: BlockId = .none;
+        var can_lcssa = true;
+        {
+            const LcssaCollect = struct {
+                gpa: Allocator,
+                in_loop_def: []const bool,
+                escaped: *std.ArrayListUnmanaged(InstId),
+                use_bb: BlockId = .none,
+                exit_bb: BlockId = .none,
+                cfg: *const Cfg,
+                ok: bool = true,
+                fn visit(c: *@This(), op_id: InstId) Allocator.Error!void {
+                    if (!c.ok) return;
+                    if (op_id != .none and op_id.index() < c.in_loop_def.len and c.in_loop_def[op_id.index()]) {
+                        if (c.exit_bb == .none or !c.cfg.dominates(c.exit_bb, c.use_bb)) {
+                            c.ok = false;
+                            return;
+                        }
+                        for (c.escaped.items) |ev| {
+                            if (ev == op_id) return;
+                        }
+                        if (c.escaped.items.len >= 16) {
+                            c.ok = false;
+                            return;
+                        }
+                        try c.escaped.append(c.gpa, op_id);
+                    }
+                }
+            };
+
+            // Identify single exit block (if any).
+            var exit_count: usize = 0;
+            for (cfg.rpo) |s| {
+                if (in_loop_blk[s.index()]) continue;
+                var has_loop_pred = false;
+                for (cfg.preds(s)) |p| {
+                    if (in_loop_blk[p.index()]) {
+                        has_loop_pred = true;
+                        break;
+                    }
+                }
+                if (has_loop_pred) {
+                    if (exit_bb == .none) {
+                        exit_bb = s;
+                        exit_count = 1;
+                    } else if (exit_bb != s) {
+                        exit_count += 1;
+                    }
+                }
+            }
+            if (exit_count != 1 or exit_bb.index() == 0) {
+                exit_bb = .none;
+            } else {
+                // Verify all predecessors of `exit_bb` are inside the loop and none is `.br_table`.
+                for (cfg.preds(exit_bb)) |p| {
+                    if (!in_loop_blk[p.index()]) {
+                        exit_bb = .none;
+                        break;
+                    }
+                    const pt_id = func.blockConst(p).terminator() orelse {
+                        exit_bb = .none;
+                        break;
+                    };
+                    const pt_op = func.instConst(pt_id).op;
+                    if (pt_op != .jmp and pt_op != .br_if) {
+                        exit_bb = .none;
+                        break;
+                    }
+                }
+            }
+
+            var lc: LcssaCollect = .{
+                .gpa = gpa,
+                .in_loop_def = in_loop_def,
+                .escaped = &escaped_vals,
+                .exit_bb = exit_bb,
+                .cfg = cfg,
+            };
+            for (cfg.rpo) |bid| {
+                if (in_loop_blk[bid.index()]) continue;
+                lc.use_bb = bid;
+                for (func.blockConst(bid).insts.items) |iid| {
+                    try func.forEachOperand(func.instConst(iid), &lc, Allocator.Error, LcssaCollect.visit);
+                    if (!lc.ok) break;
+                }
+                if (!lc.ok) break;
+            }
+            if (!lc.ok) {
+                can_lcssa = false;
+            } else if (escaped_vals.items.len > 0) {
+                // Verify every escaping def dominates every predecessor of `exit_bb`.
+                for (escaped_vals.items) |ev| {
+                    const def_bb = func.instConst(ev).block;
+                    if (def_bb == .none) {
+                        can_lcssa = false;
+                        break;
+                    }
+                    for (cfg.preds(exit_bb)) |p| {
+                        if (!cfg.dominates(def_bb, p)) {
+                            can_lcssa = false;
+                            break;
+                        }
+                    }
+                    if (!can_lcssa) break;
+                }
+            }
+        }
+        if (!can_lcssa) continue;
+
+        // Find a loop-invariant `br_if` condition inside `loop`!
+        var inv_cond: InstId = .none;
+        for (lblocks) |bid| {
+            const term_id = func.blockConst(bid).terminator() orelse continue;
+            const term = func.instConst(term_id);
+            if (term.op == .br_if) {
+                const br = func.getBrIf(term.data.br_if.payload);
+                const c = term.data.br_if.cond;
+                if (br.then_bb != br.else_bb and !in_loop_def[c.index()] and func.instConst(c).op != .iconst) {
+                    inv_cond = c;
+                    break;
+                }
+            }
+        }
+        if (inv_cond == .none) continue;
+
+        // Insert on-demand LCSSA block params on `exit_bb` for any escaping in-loop defs!
+        if (escaped_vals.items.len > 0) {
+            const lcssa_map = try gpa.alloc(InstId, num_insts);
+            defer gpa.free(lcssa_map);
+            @memset(lcssa_map, .none);
+
+            for (escaped_vals.items) |ev| {
+                const p_exit = try func.addBlockParam(gpa, exit_bb, func.instConst(ev).ty);
+                lcssa_map[ev.index()] = p_exit;
+            }
+            for (cfg.rpo) |bid| {
+                if (in_loop_blk[bid.index()]) continue;
+                for (func.blockConst(bid).insts.items) |iid| {
+                    simplify_cfg.rewriteOperands(func, iid, lcssa_map);
+                }
+            }
+            var edge_buf: std.ArrayListUnmanaged(InstId) = .empty;
+            defer edge_buf.deinit(gpa);
+            const exit_preds = cfg.preds(exit_bb);
+            for (exit_preds, 0..) |p, pi| {
+                var dup_pred = false;
+                for (exit_preds[0..pi]) |prev| {
+                    if (prev == p) {
+                        dup_pred = true;
+                        break;
+                    }
+                }
+                if (dup_pred) continue;
+                const pt_id = func.blockConst(p).terminator().?;
+                const pt = func.instConst(pt_id);
+                switch (pt.op) {
+                    .jmp => {
+                        edge_buf.clearRetainingCapacity();
+                        try edge_buf.appendSlice(gpa, func.extraInsts(pt.data.jmp.args));
+                        try edge_buf.appendSlice(gpa, escaped_vals.items);
+                        const new_range = try func.addInstList(gpa, edge_buf.items);
+                        func.instPtr(pt_id).data.jmp.args = new_range;
+                    },
+                    .br_if => {
+                        const payload = pt.data.br_if.payload;
+                        const br = func.getBrIf(payload);
+                        if (br.then_bb == exit_bb) {
+                            edge_buf.clearRetainingCapacity();
+                            try edge_buf.appendSlice(gpa, func.extraInsts(br.then_args));
+                            try edge_buf.appendSlice(gpa, escaped_vals.items);
+                            const new_range = try func.addInstList(gpa, edge_buf.items);
+                            func.extra.items[payload + 1] = new_range.start;
+                            func.extra.items[payload + 2] = new_range.len;
+                        }
+                        if (br.else_bb == exit_bb) {
+                            edge_buf.clearRetainingCapacity();
+                            try edge_buf.appendSlice(gpa, func.extraInsts(br.else_args));
+                            try edge_buf.appendSlice(gpa, escaped_vals.items);
+                            const new_range = try func.addInstList(gpa, edge_buf.items);
+                            func.extra.items[payload + 4] = new_range.start;
+                            func.extra.items[payload + 5] = new_range.len;
+                        }
+                    },
+                    else => unreachable,
+                }
+            }
+        }
+
+        // Clone `loop` into `L_false`; specialize original `loop` for `inv_cond = 1` and clone for `inv_cond = 0`!
+        const block_map = try gpa.alloc(BlockId, num_blocks);
+        defer gpa.free(block_map);
+        @memset(block_map, .none);
+
+        const inst_map = try gpa.alloc(InstId, num_insts);
+        defer gpa.free(inst_map);
+        @memset(inst_map, .none);
+
+        // 1. Allocate cloned blocks & cloned block params.
+        for (lblocks) |old_bb| {
+            const new_bb = try func.addBlock(gpa);
+            block_map[old_bb.index()] = new_bb;
+            const param_count = func.blockConst(old_bb).params.items.len;
+            for (0..param_count) |pi| {
+                const old_pid = func.blockConst(old_bb).params.items[pi];
+                const pty = func.instConst(old_pid).ty;
+                const new_pid = try func.addBlockParam(gpa, new_bb, pty);
+                inst_map[old_pid.index()] = new_pid;
+            }
+        }
+
+        // 2. Pre-allocate cloned inst slots for every instruction in `lblocks` so forward/self refs map cleanly.
+        const mapInst = struct {
+            fn f(im: []const InstId, id: InstId) InstId {
+                if (id == .none or id.index() >= im.len) return id;
+                return if (im[id.index()] != .none) im[id.index()] else id;
+            }
+        }.f;
+        const mapBlock = struct {
+            fn f(bm: []const BlockId, b: BlockId) BlockId {
+                if (b == .none or b.index() >= bm.len) return b;
+                return if (bm[b.index()] != .none) bm[b.index()] else b;
+            }
+        }.f;
+
+        for (lblocks) |old_bb| {
+            const new_bb = block_map[old_bb.index()];
+            const inst_count = func.blockConst(old_bb).insts.items.len;
+            for (0..inst_count) |ii| {
+                const old_iid = func.blockConst(old_bb).insts.items[ii];
+                const old_inst = func.instConst(old_iid).*;
+                const new_iid = try func.appendInst(gpa, new_bb, old_inst.op, old_inst.ty, old_inst.data);
+                inst_map[old_iid.index()] = new_iid;
+            }
+        }
+
+        // Create constant 1 (for original loop = true branch) and 0 (for cloned loop = false branch) in `pre_bb`.
+        const c_true = try func.appendInst(gpa, pre_bb, .iconst, .i1, .{ .imm64 = 1 });
+        _ = func.blockPtr(pre_bb).insts.pop();
+        try insertBeforeTerminator(gpa, func, pre_bb, c_true);
+
+        const c_false = try func.appendInst(gpa, pre_bb, .iconst, .i1, .{ .imm64 = 0 });
+        _ = func.blockPtr(pre_bb).insts.pop();
+        try insertBeforeTerminator(gpa, func, pre_bb, c_false);
+
+        // 3. Rewrite all operands, extra lists, and block targets in the cloned loop,
+        //    and replace `inv_cond` -> `c_false` in clone, `inv_cond` -> `c_true` in original!
+        var tmp_args: std.ArrayListUnmanaged(InstId) = .empty;
+        defer tmp_args.deinit(gpa);
+
+        for (lblocks) |old_bb| {
+            const new_bb = block_map[old_bb.index()];
+            const inst_count = func.blockConst(old_bb).insts.items.len;
+            for (0..inst_count) |ii| {
+                const old_iid = func.blockConst(old_bb).insts.items[ii];
+                const new_iid = func.blockConst(new_bb).insts.items[ii];
+
+                // Specialize `br_if inv_cond` and `select inv_cond` in original loop to `c_true`.
+                const old_op = func.instConst(old_iid).op;
+                if (old_op == .br_if and func.instConst(old_iid).data.br_if.cond == inv_cond) {
+                    func.instPtr(old_iid).data.br_if.cond = c_true;
+                } else if (old_op == .select and func.instConst(old_iid).data.select.cond == inv_cond) {
+                    func.instPtr(old_iid).data.select.cond = c_true;
+                }
+
+                try remapClonedInst(gpa, func, new_iid, inst_map, block_map, mapInst, mapBlock, inv_cond, c_false, &tmp_args);
+            }
+        }
+
+        // 4. Replace `pre_bb`'s `jmp hdr(args)` with `br_if inv_cond, hdr(args), new_hdr(args)`!
+        const orig_args_copy = try gpa.dupe(InstId, func.extraInsts(func.instConst(pre_term_id).data.jmp.args));
+        defer gpa.free(orig_args_copy);
+        const new_hdr = block_map[hdr.index()];
+
+        // Pop old `jmp` and append `br_if`.
+        _ = func.blockPtr(pre_bb).insts.pop();
+        func.instPtr(pre_term_id).block = .none;
+        _ = try func.addBrIf(gpa, pre_bb, inv_cond, hdr, orig_args_copy, new_hdr, orig_args_copy);
+
+        stats.loops_unswitched += 1;
+        unswitch_count += 1;
+        any_unswitched = true;
+    }
+
+    return any_unswitched;
+}
+
+fn remapClonedInst(
+    gpa: Allocator,
+    func: *Func,
+    new_iid: InstId,
+    inst_map: []const InstId,
+    block_map: []const BlockId,
+    comptime mapInst: fn ([]const InstId, InstId) InstId,
+    comptime mapBlock: fn ([]const BlockId, BlockId) BlockId,
+    inv_cond: InstId,
+    c_false: InstId,
+    tmp_args: *std.ArrayListUnmanaged(InstId),
+) Allocator.Error!void {
+    const op = func.instConst(new_iid).op;
+    switch (op) {
+        .block_param, .iconst, .fconst, .vzero, .undef, .stack_addr, .sym_addr, .arg_addr, .call_arg_addr, .trap, .unreach => {},
+        .neg,
+        .bit_not,
+        .clz,
+        .ctz,
+        .popcnt,
+        .bswap,
+        .fneg,
+        .fabs,
+        .fsqrt,
+        .zext,
+        .sext,
+        .trunc,
+        .bitcast,
+        .int_to_float_s,
+        .int_to_float_u,
+        .float_to_int_s,
+        .float_to_int_u,
+        .float_cast,
+        .ptr_to_int,
+        .int_to_ptr,
+        .call_ret2,
+        => {
+            func.instPtr(new_iid).data.un.a = mapInst(inst_map, func.instConst(new_iid).data.un.a);
+        },
+        .add,
+        .sub,
+        .mul,
+        .mul_hi_u,
+        .mul_hi_s,
+        .div_u,
+        .div_s,
+        .rem_u,
+        .rem_s,
+        .bit_and,
+        .bit_or,
+        .bit_xor,
+        .shl,
+        .shr_u,
+        .shr_s,
+        .rotl,
+        .rotr,
+        .ptr_add,
+        .fadd,
+        .fsub,
+        .fmul,
+        .fdiv,
+        .fmin,
+        .fmax,
+        => {
+            const p = func.instPtr(new_iid);
+            p.data.bin.a = mapInst(inst_map, p.data.bin.a);
+            p.data.bin.b = mapInst(inst_map, p.data.bin.b);
+        },
+        .icmp => {
+            const p = func.instPtr(new_iid);
+            p.data.icmp.a = mapInst(inst_map, p.data.icmp.a);
+            p.data.icmp.b = mapInst(inst_map, p.data.icmp.b);
+        },
+        .fcmp => {
+            const p = func.instPtr(new_iid);
+            p.data.fcmp.a = mapInst(inst_map, p.data.fcmp.a);
+            p.data.fcmp.b = mapInst(inst_map, p.data.fcmp.b);
+        },
+        .vbin => {
+            const p = func.instPtr(new_iid);
+            p.data.vbin.a = mapInst(inst_map, p.data.vbin.a);
+            p.data.vbin.b = mapInst(inst_map, p.data.vbin.b);
+        },
+        .vreduce => {
+            const p = func.instPtr(new_iid);
+            p.data.vred.a = mapInst(inst_map, p.data.vred.a);
+        },
+        .select => {
+            const p = func.instPtr(new_iid);
+            p.data.select.cond = if (p.data.select.cond == inv_cond) c_false else mapInst(inst_map, p.data.select.cond);
+            p.data.select.t = mapInst(inst_map, p.data.select.t);
+            p.data.select.f = mapInst(inst_map, p.data.select.f);
+        },
+        .load => {
+            const p = func.instPtr(new_iid);
+            p.data.load.ptr = mapInst(inst_map, p.data.load.ptr);
+        },
+        .store => {
+            const p = func.instPtr(new_iid);
+            p.data.store.ptr = mapInst(inst_map, p.data.store.ptr);
+            p.data.store.val = mapInst(inst_map, p.data.store.val);
+        },
+        .memcpy, .memmove, .memset => {
+            const p = func.instPtr(new_iid);
+            p.data.mem_op.dst = mapInst(inst_map, p.data.mem_op.dst);
+            p.data.mem_op.src_or_byte = mapInst(inst_map, p.data.mem_op.src_or_byte);
+            p.data.mem_op.len = mapInst(inst_map, p.data.mem_op.len);
+        },
+        .call, .call_indirect => {
+            const old_range = func.instConst(new_iid).data.call.args;
+            const new_range = try cloneMappedList(gpa, func, old_range, inst_map, mapInst, tmp_args);
+            func.instPtr(new_iid).data.call.args = new_range;
+        },
+        .jmp => {
+            const old_jmp = func.instConst(new_iid).data.jmp;
+            const new_args = try cloneMappedList(gpa, func, old_jmp.args, inst_map, mapInst, tmp_args);
+            func.instPtr(new_iid).data.jmp = .{
+                .target = mapBlock(block_map, old_jmp.target),
+                .args = new_args,
+            };
+        },
+        .br_if => {
+            const old_cond = func.instConst(new_iid).data.br_if.cond;
+            const old_br = func.getBrIf(func.instConst(new_iid).data.br_if.payload);
+            const new_then_args = try cloneMappedList(gpa, func, old_br.then_args, inst_map, mapInst, tmp_args);
+            const new_else_args = try cloneMappedList(gpa, func, old_br.else_args, inst_map, mapInst, tmp_args);
+            const new_payload: u32 = @intCast(func.extra.items.len);
+            try func.extra.appendSlice(gpa, &.{
+                @backingInt(mapBlock(block_map, old_br.then_bb)),
+                new_then_args.start,
+                new_then_args.len,
+                @backingInt(mapBlock(block_map, old_br.else_bb)),
+                new_else_args.start,
+                new_else_args.len,
+            });
+            func.instPtr(new_iid).data.br_if = .{
+                .cond = if (old_cond == inv_cond) c_false else mapInst(inst_map, old_cond),
+                .payload = new_payload,
+            };
+        },
+        .br_table => {
+            const old_val = func.instConst(new_iid).data.br_table.val;
+            const view = func.getBrTable(func.instConst(new_iid).data.br_table.payload);
+            const def_args = try cloneMappedList(gpa, func, view.default_args, inst_map, mapInst, tmp_args);
+            var cases_out: std.ArrayListUnmanaged(ir.SwitchCase) = .empty;
+            defer cases_out.deinit(gpa);
+            for (0..view.case_count) |ci| {
+                const c = view.caseAt(func, @intCast(ci));
+                const c_args = try cloneMappedList(gpa, func, c.args, inst_map, mapInst, tmp_args);
+                try cases_out.append(gpa, .{
+                    .lo = c.lo,
+                    .hi = c.hi,
+                    .target = mapBlock(block_map, c.target),
+                    .args = c_args,
+                });
+            }
+            const new_payload: u32 = @intCast(func.extra.items.len);
+            try func.extra.ensureUnusedCapacity(gpa, 4 + cases_out.items.len * 7);
+            func.extra.appendSliceAssumeCapacity(&.{
+                @backingInt(mapBlock(block_map, view.default_bb)),
+                def_args.start,
+                def_args.len,
+                @intCast(cases_out.items.len),
+            });
+            for (cases_out.items) |c| {
+                func.extra.appendSliceAssumeCapacity(&.{
+                    @truncate(c.lo),
+                    @truncate(c.lo >> 32),
+                    @truncate(c.hi),
+                    @truncate(c.hi >> 32),
+                    @backingInt(c.target),
+                    c.args.start,
+                    c.args.len,
+                });
+            }
+            func.instPtr(new_iid).data.br_table = .{
+                .val = mapInst(inst_map, old_val),
+                .payload = new_payload,
+            };
+        },
+        .ret => {
+            const old_vals = func.instConst(new_iid).data.ret.vals;
+            const new_vals = try cloneMappedList(gpa, func, old_vals, inst_map, mapInst, tmp_args);
+            func.instPtr(new_iid).data.ret.vals = new_vals;
+        },
+    }
+}
+
+fn cloneMappedList(
+    gpa: Allocator,
+    func: *Func,
+    range: ExtraRange,
+    inst_map: []const InstId,
+    comptime mapInst: fn ([]const InstId, InstId) InstId,
+    tmp: *std.ArrayListUnmanaged(InstId),
+) Allocator.Error!ExtraRange {
+    if (range.len == 0) return .empty;
+    tmp.clearRetainingCapacity();
+    try tmp.ensureTotalCapacity(gpa, range.len);
+    for (func.extraInsts(range)) |id| {
+        tmp.appendAssumeCapacity(mapInst(inst_map, id));
+    }
+    return func.addInstList(gpa, tmp.items);
+}
+
+fn isSinkablePureOp(op: Opcode) bool {
+    return switch (op) {
+        .add,
+        .sub,
+        .mul,
+        .mul_hi_u,
+        .mul_hi_s,
+        .bit_and,
+        .bit_or,
+        .bit_xor,
+        .shl,
+        .shr_u,
+        .shr_s,
+        .rotl,
+        .rotr,
+        .neg,
+        .bit_not,
+        .clz,
+        .ctz,
+        .popcnt,
+        .bswap,
+        .zext,
+        .sext,
+        .trunc,
+        .bitcast,
+        .ptr_to_int,
+        .int_to_ptr,
+        .ptr_add,
+        .icmp,
+        .fcmp,
+        .fadd,
+        .fsub,
+        .fmul,
+        .fdiv,
+        .fneg,
+        .fabs,
+        .fsqrt,
+        .fmin,
+        .fmax,
+        .int_to_float_s,
+        .int_to_float_u,
+        .float_cast,
+        .select,
+        => true,
+        else => false,
+    };
+}
+
+fn domLca(cfg: *const Cfg, a_in: BlockId, b_in: BlockId) BlockId {
+    if (a_in == .none) return b_in;
+    if (b_in == .none) return a_in;
+    var a = a_in;
+    while (a != .none and !cfg.dominates(a, b_in)) {
+        a = cfg.idom[a.index()];
+    }
+    return a;
+}
+
+/// Target-independent pure-instruction sinking: moves pure, non-trapping
+/// computations down to the dominator-tree LCA of all their uses when that
+/// LCA stays in the exact same innermost loop (`block_loop` unchanged).
+/// Shortens live ranges across calls/diamonds without ever increasing execution count.
+pub fn sinkPureInsts(gpa: Allocator, func: *Func, cfg: *const Cfg) Allocator.Error!u32 {
+    if (cfg.rpo.len <= 1 or cfg.is_irreducible) return 0;
+    const num_insts = func.insts.items.len;
+    const lca = try gpa.alloc(BlockId, num_insts);
+    defer gpa.free(lca);
+
+    var total_sunk: u32 = 0;
+    var round: usize = 0;
+    while (round < 4) : (round += 1) {
+        @memset(lca, .none);
+
+        const LcaVisitor = struct {
+            cfg: *const Cfg,
+            lca: []BlockId,
+            cur_bb: BlockId = .none,
+            fn visit(v: *@This(), op_id: InstId) error{}!void {
+                if (op_id == .none or op_id.index() >= v.lca.len) return;
+                v.lca[op_id.index()] = domLca(v.cfg, v.lca[op_id.index()], v.cur_bb);
+            }
+        };
+        var vis: LcaVisitor = .{ .cfg = cfg, .lca = lca };
+        for (cfg.rpo) |bid| {
+            vis.cur_bb = bid;
+            for (func.blockConst(bid).insts.items) |iid| {
+                func.forEachOperand(func.instConst(iid), &vis, error{}, LcaVisitor.visit) catch unreachable;
+            }
+        }
+
+        var round_sunk: u32 = 0;
+        var ri: usize = cfg.rpo.len;
+        while (ri > 0) {
+            ri -= 1;
+            const def_bb = cfg.rpo[ri];
+            const def_loop = cfg.block_loop[def_bb.index()];
+            var ii: usize = func.blockConst(def_bb).insts.items.len;
+            while (ii > 0) {
+                ii -= 1;
+                const iid = func.blockConst(def_bb).insts.items[ii];
+                if (!isSinkablePureOp(func.instConst(iid).op)) continue;
+                const target_bb = lca[iid.index()];
+                if (target_bb == .none or target_bb == def_bb) continue;
+                if (!cfg.strictlyDominates(def_bb, target_bb)) continue;
+                if (cfg.block_loop[target_bb.index()] != def_loop) continue;
+
+                _ = func.blockPtr(def_bb).insts.orderedRemove(ii);
+                try func.blockPtr(target_bb).insts.insert(gpa, 0, iid);
+                func.instPtr(iid).block = target_bb;
+                round_sunk += 1;
+            }
+        }
+        total_sunk += round_sunk;
+        if (round_sunk == 0) break;
+    }
+    return total_sunk;
+}

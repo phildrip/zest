@@ -24,6 +24,7 @@ const dev = @import("dev.zig");
 
 pub const aarch64 = @import("codegen/aarch64.zig");
 pub const loongarch = @import("codegen/loongarch.zig");
+const ZestSsa = @import("ZestSsa.zig");
 
 pub const Error = link.Error;
 
@@ -174,6 +175,11 @@ pub fn generateFunction(
         .stage2_spirv,
         => |backend| {
             dev.check(devFeatureForBackend(backend));
+            if (backend == .stage2_x86_64) {
+                if (try ZestSsa.tryGenerateX86_64(lf, pt, func_index, air)) |ssa_mir| {
+                    return .{ .x86_64 = ssa_mir };
+                }
+            }
             const CodeGen = importBackend(backend);
             const mir = try CodeGen.generate(lf, pt, func_index, air, liveness);
             return @unionInit(AnyMir, AnyMir.tag(backend), mir);

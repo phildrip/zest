@@ -1,0 +1,277 @@
+//! ZestSSA: Cross-platform SSA-CFG middle-end and register-allocating backend.
+//!
+//! Enabled by default for Release modes (`ReleaseFast`/`ReleaseSafe`/`ReleaseSmall`)
+//! on x86_64 (disable via `ZEST_SSA=0`), with clean per-function fallback to the
+//! existing backend so Debug builds and Stage3 self-host stay 100% green.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+const Air = @import("Air.zig");
+const InternPool = @import("InternPool.zig");
+const Zcu = @import("Zcu.zig");
+const link = @import("link.zig");
+
+pub const ir = @import("ZestSsa/ir.zig");
+pub const cfg = @import("ZestSsa/cfg.zig");
+pub const verify = @import("ZestSsa/verify.zig");
+pub const print = @import("ZestSsa/print.zig");
+pub const lower_air = @import("ZestSsa/lower_air.zig");
+pub const mem2reg = @import("ZestSsa/mem2reg.zig");
+pub const simplify_cfg = @import("ZestSsa/simplify_cfg.zig");
+pub const gvn = @import("ZestSsa/gvn.zig");
+pub const licm = @import("ZestSsa/licm.zig");
+pub const mach = @import("ZestSsa/mach.zig");
+pub const mach_licm = @import("ZestSsa/mach_licm.zig");
+pub const regalloc = @import("ZestSsa/regalloc.zig");
+pub const x86_64 = struct {
+    pub const target = @import("ZestSsa/arch/x86_64/target.zig");
+    pub const isel = @import("ZestSsa/arch/x86_64/isel.zig");
+    pub const emit_mir = @import("ZestSsa/arch/x86_64/emit_mir.zig");
+};
+
+const X86Mir = @import("codegen/x86_64/Mir.zig");
+
+pub fn tryGenerateX86_64(
+    lf: *link.File,
+    pt: Zcu.PerThread,
+    func_index: InternPool.Index,
+    air: *const Air,
+) Allocator.Error!?X86Mir {
+    _ = lf;
+    const zcu = pt.zcu;
+    const comp = zcu.comp;
+    const enabled = if (comp.environ_map.get("ZEST_SSA")) |v|
+        !std.mem.eql(u8, v, "0")
+    else
+        true;
+    if (!enabled) return null;
+
+    const func_info = zcu.funcInfo(func_index);
+    const mod = zcu.navFileScope(func_info.owner_nav).mod orelse return null;
+    if (mod.optimize_mode == .debug) return null;
+
+    const target_res = &mod.resolved_target.result;
+    if (target_res.cpu.arch != .x86_64) return null;
+    if (target_res.cpu.has(.x86, .soft_float) or
+        !target_res.cpu.has(.x86, .sse2) or
+        !target_res.cpu.has(.x86, .cmov))
+    {
+        return null;
+    }
+    const ssa_target: ir.TargetConfig = .{
+        .ptr_bits = @intCast(target_res.ptrBitWidth()),
+        .endian = target_res.cpu.arch.endian(),
+    };
+
+    const gpa = zcu.gpa;
+    const ip = &zcu.intern_pool;
+    const fqn = ip.getNav(func_info.owner_nav).fqn.toSlice(ip);
+
+    if (comp.environ_map.get("ZEST_SSA_ONLY_FN")) |only_pat| {
+        if (only_pat.len > 0 and std.mem.indexOf(u8, fqn, only_pat) == null) return null;
+    }
+
+    const trace_matched = if (comp.environ_map.get("ZEST_SSA_TRACE_FN")) |pat|
+        pat.len > 0 and std.mem.indexOf(u8, fqn, pat) != null
+    else
+        false;
+    const print_stats = if (comp.environ_map.get("ZEST_SSA_STATS")) |v|
+        std.mem.eql(u8, v, "1")
+    else
+        false;
+
+    var lower_why: ?[]const u8 = null;
+    var ssa_func = lower_air.lowerAirToSsa(gpa, pt, func_index, air, ssa_target, .{
+        .any_error_tracing = comp.config.any_error_tracing,
+        .why_out = if (trace_matched or print_stats) &lower_why else null,
+    }) catch |err| switch (err) {
+        error.Unsupported => {
+            if (trace_matched or print_stats) {
+                logLine(zcu, "ZEST_SSA fallback (lower_air: {s}): {s}\n", .{ lower_why orelse "unknown", fqn });
+            }
+            return null;
+        },
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    defer ssa_func.deinit(gpa);
+
+    const run_verify = std.debug.runtime_safety or (if (comp.environ_map.get("ZEST_SSA_VERIFY")) |v|
+        std.mem.eql(u8, v, "1")
+    else
+        false);
+
+    if (run_verify) {
+        verify.verify(gpa, &ssa_func) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                logVerifyFailure(zcu, fqn, &ssa_func, err);
+                @panic("ZestSSA verify failed on lowered AIR");
+            },
+        };
+    }
+
+    var ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
+    defer ssa_cfg.deinit(gpa);
+
+    const m2r_stats = try mem2reg.run(gpa, &ssa_func, &ssa_cfg);
+    const scfg1 = try simplify_cfg.run(gpa, &ssa_func);
+    if (scfg1.changedAny()) {
+        ssa_cfg.deinit(gpa);
+        ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
+    }
+    const gvn_stats = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+    const scfg2 = try simplify_cfg.run(gpa, &ssa_func);
+    if (scfg2.changedAny()) {
+        ssa_cfg.deinit(gpa);
+        ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
+    }
+    var licm_changed_any = false;
+    var post_licm_changed = false;
+    var licm_round: usize = 0;
+    while (licm_round < 3) : (licm_round += 1) {
+        const licm_stats = try licm.run(gpa, &ssa_func, &ssa_cfg);
+        if (!licm_stats.changedAny()) break;
+        licm_changed_any = true;
+        const scfg3 = try simplify_cfg.run(gpa, &ssa_func);
+        if (scfg3.changedAny()) {
+            ssa_cfg.deinit(gpa);
+            ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
+            post_licm_changed = true;
+        }
+        const gvn2 = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+        if (gvn2.changedAny()) {
+            post_licm_changed = true;
+            const scfg4 = try simplify_cfg.run(gpa, &ssa_func);
+            if (scfg4.changedAny()) {
+                ssa_cfg.deinit(gpa);
+                ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
+            }
+        }
+        if (licm_stats.loops_unswitched == 0) break;
+    }
+    const sunk_insts = try licm.sinkPureInsts(gpa, &ssa_func, &ssa_cfg);
+    if (sunk_insts > 0) post_licm_changed = true;
+    if (run_verify and (m2r_stats.slots_promoted > 0 or scfg1.changedAny() or gvn_stats.changedAny() or scfg2.changedAny() or licm_changed_any or post_licm_changed)) {
+        verify.verify(gpa, &ssa_func) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                logVerifyFailure(zcu, fqn, &ssa_func, err);
+                @panic("ZestSSA verify failed after middle-end passes");
+            },
+        };
+    }
+
+    if (trace_matched) {
+        dumpTraceSsa(zcu, fqn, &ssa_func, &ssa_cfg);
+    }
+
+    const isel_opts: x86_64.isel.IselOptions = .{
+        .any_error_tracing = comp.config.any_error_tracing,
+        .has_lzcnt = target_res.cpu.has(.x86, .lzcnt),
+        .has_bmi = target_res.cpu.has(.x86, .bmi),
+        .has_bmi2 = target_res.cpu.has(.x86, .bmi2),
+        .has_popcnt = target_res.cpu.has(.x86, .popcnt),
+        .has_avx = target_res.cpu.has(.x86, .avx),
+        .has_avx2 = target_res.cpu.has(.x86, .avx2),
+        .needs_stack_probe = target_res.os.tag == .windows,
+    };
+
+    var isel_res = x86_64.isel.select(gpa, &ssa_func, &ssa_cfg, isel_opts) catch |err| switch (err) {
+        error.Unsupported => {
+            if (trace_matched or print_stats) {
+                logLine(zcu, "ZEST_SSA fallback (isel): {s}\n", .{fqn});
+            }
+            return null;
+        },
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    defer isel_res.deinit(gpa);
+
+    _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+    _ = try mach_licm.run(gpa, &isel_res.vfunc);
+
+    var alloc = regalloc.allocate(gpa, &isel_res.vfunc) catch |err| switch (err) {
+        error.InsufficientRegisters => {
+            if (trace_matched or print_stats) {
+                logLine(zcu, "ZEST_SSA fallback (regalloc): {s}\n", .{fqn});
+            }
+            return null;
+        },
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            logLine(zcu, "!!! ZEST_SSA REGALLOC FAILED ({s}) on {s} !!!\n", .{ @errorName(err), fqn });
+            @panic("ZestSSA regalloc failed on selected x86_64 VFunc");
+        },
+    };
+    defer alloc.deinit(gpa);
+
+    const allow_jump_table = !mod.pic and target_res.ofmt == .elf;
+    const mir = x86_64.emit_mir.emitMir(gpa, &ssa_func, &isel_res, &alloc, isel_opts.has_avx, mod.strip, isel_opts.needs_stack_probe, allow_jump_table) catch |err| switch (err) {
+        error.Unsupported => {
+            if (trace_matched or print_stats) {
+                logLine(zcu, "ZEST_SSA fallback (emit_mir): {s}\n", .{fqn});
+            }
+            return null;
+        },
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+
+    if (print_stats or trace_matched) {
+        logLine(zcu, "ZEST_SSA compiled: {s} (blocks={d}, insts={d}, loops={d}, mir={d}, spills={d})\n", .{
+            fqn,
+            ssa_func.blocks.items.len,
+            ssa_func.insts.items.len,
+            ssa_cfg.loops.len,
+            mir.instructions.len,
+            alloc.spill_slots.len,
+        });
+    }
+
+    return mir;
+}
+
+fn logLine(zcu: *Zcu, comptime fmt: []const u8, args: anytype) void {
+    const io = zcu.comp.io;
+    const stderr = io.lockStderr(&.{}, null) catch |err| switch (err) {
+        error.Canceled => {
+            io.recancel();
+            return;
+        },
+    };
+    defer io.unlockStderr();
+    const w = &stderr.file_writer.interface;
+    w.print(fmt, args) catch return;
+    w.flush() catch {};
+}
+
+fn dumpTraceSsa(zcu: *Zcu, fqn: []const u8, ssa_func: *const ir.Func, ssa_cfg: *const cfg.Cfg) void {
+    const io = zcu.comp.io;
+    const stderr = io.lockStderr(&.{}, null) catch |err| switch (err) {
+        error.Canceled => {
+            io.recancel();
+            return;
+        },
+    };
+    defer io.unlockStderr();
+    const w = &stderr.file_writer.interface;
+    w.print("=== ZEST_SSA {s} ===\n", .{fqn}) catch return;
+    print.writeFunc(w, ssa_func, ssa_cfg) catch return;
+    w.print("=== ZEST_SSA_END {s} ===\n", .{fqn}) catch return;
+    w.flush() catch {};
+}
+
+fn logVerifyFailure(zcu: *Zcu, fqn: []const u8, ssa_func: *const ir.Func, err: anyerror) void {
+    const io = zcu.comp.io;
+    const stderr = io.lockStderr(&.{}, null) catch |err_lock| switch (err_lock) {
+        error.Canceled => {
+            io.recancel();
+            return;
+        },
+    };
+    defer io.unlockStderr();
+    const w = &stderr.file_writer.interface;
+    w.print("!!! ZEST_SSA VERIFY FAILED ({s}) on {s} !!!\n", .{ @errorName(err), fqn }) catch return;
+    print.writeFunc(w, ssa_func, null) catch return;
+    w.flush() catch {};
+}

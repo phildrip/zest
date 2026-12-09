@@ -10,7 +10,6 @@ const Air = @import("../Air.zig");
 const InternPool = @import("../InternPool.zig");
 
 pub fn write(air: Air, stream: *std.Io.Writer, zcu: *Zcu, liveness: ?Air.Liveness) !void {
-    comptime assert(build_options.enable_debug_extensions);
     const instruction_bytes = air.instructions.len *
         // Here we don't use @sizeOf(Air.Inst.Data) because it would include
         // the debug safety tag but we want to measure release size.
@@ -60,7 +59,6 @@ pub fn writeInst(
     zcu: *Zcu,
     liveness: ?Air.Liveness,
 ) void {
-    comptime assert(build_options.enable_debug_extensions);
     var writer: Writer = .{
         .zcu = zcu,
         .gpa = zcu.comp.gpa,

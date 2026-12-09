@@ -1,0 +1,100 @@
+//! ZestOpt: Isolated AIR-level optimization pass for self-hosted backends.
+//!
+//! Runs after `Air.legalize` and before `Air.Liveness.analyze` when targeting
+//! a non-LLVM backend with `optimize_mode != .debug`.
+//!
+//! Passes:
+//! 1. Non-escaped `.alloc` store-to-load forwarding, load-to-load CSE,
+//!    intra-block dead-store elimination, and write-only `.alloc` elimination.
+//! 2. Algebraic identities & trivial constant folding.
+//! 3. Pure, non-trapping Loop-Invariant Code Motion (LICM) across `.loop`.
+//! 4. Debug-info spill stripping (`dbg_var_val`, `dbg_var_ptr`, `dbg_arg_inline`,
+//!    `dbg_empty_stmt`) in `.fast`/`.small` modes (prevents x86_64 from spilling
+//!    every `const` local to the stack for DWARF).
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+const Air = @import("Air.zig");
+const InternPool = @import("InternPool.zig");
+const Zcu = @import("Zcu.zig");
+
+const dataflow = @import("ZestOpt/dataflow.zig");
+const inline_pass = @import("ZestOpt/inline.zig");
+const short_circuit = @import("ZestOpt/short_circuit.zig");
+const sroa = @import("ZestOpt/sroa.zig");
+const swap_widen = @import("ZestOpt/swap_widen.zig");
+const unroll = @import("ZestOpt/unroll.zig");
+const unwrap_block = @import("ZestOpt/unwrap_block.zig");
+
+pub const CachedAir = inline_pass.CachedAir;
+pub const DeferredCodegen = inline_pass.DeferredCodegen;
+pub const InlineCache = inline_pass.InlineCache;
+pub const cacheFuncAir = inline_pass.cacheFuncAir;
+pub const prepareInlineCache = inline_pass.prepareInlineCache;
+pub const inlineSmallCalls = inline_pass.inlineSmallCalls;
+
+const AirPrint = @import("Air/print.zig");
+
+fn dumpTraceAir(zcu: *Zcu, fqn: []const u8, stage: []const u8, air: Air) void {
+    const io = zcu.comp.io;
+    const stderr = io.lockStderr(&.{}, null) catch return;
+    defer io.unlockStderr();
+    const w = &stderr.file_writer.interface;
+    w.print("=== ZEST_TRACE {s} {s} ===\n", .{ stage, fqn }) catch return;
+    AirPrint.write(air, w, zcu, null) catch return;
+    w.print("=== ZEST_TRACE_END {s} {s} ===\n", .{ stage, fqn }) catch return;
+    w.flush() catch {};
+}
+
+pub fn optimize(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air) Allocator.Error!void {
+    const zcu = pt.zcu;
+    const nav = zcu.funcInfo(func_index).owner_nav;
+    const owner_file = zcu.fileByIndex(zcu.navFileScopeIndex(nav));
+    const mod = owner_file.mod orelse return;
+    const opt_mode = mod.optimize_mode;
+    if (opt_mode == .debug) return;
+    const is_zest = owner_file.isZest();
+
+    const fqn = zcu.intern_pool.getNav(nav).fqn.toSlice(&zcu.intern_pool);
+    const trace_matched = if (zcu.comp.environ_map.get("ZEST_TRACE_FN")) |pat|
+        pat.len > 0 and std.mem.indexOf(u8, fqn, pat) != null
+    else
+        false;
+    if (trace_matched and zcu.comp.environ_map.get("ZEST_TRACE_PRE") != null) {
+        dumpTraceAir(zcu, fqn, "AIR_PRE", air.*);
+    }
+
+    // Pass 0 (before dataflow/forwarding/DSE/LICM): 4x counted-loop unrolling in `.fast` mode.
+    if (opt_mode == .fast and air.instructions.len > 0) {
+        try unroll.unrollCountedLoops(pt, air);
+    }
+
+    // Run dataflow + SROA passes:
+    // Pass 0 dataflow first forwards/eliminates inlined `self: *T` pointer allocs and dead
+    // struct temporaries; then SROA splits newly non-escaped local struct `.alloc`s into
+    // independent per-field `.alloc`s, always followed by a dataflow pass to forward/CSE/DSE
+    // each field so x86_64 Tier 2 can pin hot scalar fields in callee-saved registers.
+    var keep_going = try dataflow.runDataflowPass(pt, air, opt_mode, is_zest, false);
+    var pass: u32 = 1;
+    while (pass < 8) : (pass += 1) {
+        const unwrap_changed = try unwrap_block.unwrapBlocks(pt, air);
+        const sroa_changed = try sroa.runSroaPass(pt, air, opt_mode);
+        if (!keep_going and !unwrap_changed and !sroa_changed) break;
+        keep_going = try dataflow.runDataflowPass(pt, air, opt_mode, is_zest, pass >= 3);
+    }
+
+    // Widen small constant-trip-count byte-by-byte swap loops (e.g. `std.mem.swap`)
+    // into straight-line aligned word swaps (`u64`/`u32`/`u16`/`u8`).
+    if (opt_mode == .fast) {
+        try swap_widen.widenByteSwapLoops(pt, air);
+    }
+
+    // Rewrite single-use short-circuit `cond_br(block(bool))` chains into direct
+    // `block(void)` jump targets (eliminating `setcc`/`xor`/`test` materialization).
+    try short_circuit.lowerShortCircuitBranches(pt, air);
+
+    if (trace_matched) {
+        dumpTraceAir(zcu, fqn, "AIR_POST", air.*);
+    }
+}

@@ -1,0 +1,157 @@
+//! x86_64 TargetDesc and `.auto` (zigcc) ABI register mapping for ZestSSA.
+//!
+//! Register indices mirror `src/codegen/x86_64/abi.zig`'s `gp_regs` and
+//! `sse_avx_regs` so ABI compatibility with stock `x86_64/CodeGen.zig` is exact.
+
+const std = @import("std");
+const assert = std.debug.assert;
+
+const bits = @import("../../../codegen/x86_64/bits.zig");
+const Register = bits.Register;
+const mach = @import("../../mach.zig");
+const RegClass = mach.RegClass;
+const PhysReg = mach.PhysReg;
+const TargetDesc = mach.TargetDesc;
+
+/// GP physical register indices (`0..13`), matching `abi.zig:gp_regs` order.
+pub const gp = struct {
+    pub const rax = PhysReg.fromIndex(0);
+    pub const rdx = PhysReg.fromIndex(1);
+    pub const rbx = PhysReg.fromIndex(2);
+    pub const rcx = PhysReg.fromIndex(3);
+    pub const rsi = PhysReg.fromIndex(4);
+    pub const rdi = PhysReg.fromIndex(5);
+    pub const r8 = PhysReg.fromIndex(6);
+    pub const r9 = PhysReg.fromIndex(7);
+    /// Reserved RA scratch register under `.auto` (caller-saved, not in `int_param_regs`).
+    pub const r10 = PhysReg.fromIndex(8);
+    /// Callee-saved GP registers ordered so zero-penalty `r11, r14, r15` are allocated
+    /// before `r12` (forces SIB on `[r12]`) and `r13` (forces disp8=0 / slow 3-comp LEA).
+    pub const r11 = PhysReg.fromIndex(9);
+    pub const r14 = PhysReg.fromIndex(10);
+    pub const r15 = PhysReg.fromIndex(11);
+    pub const r12 = PhysReg.fromIndex(12);
+    pub const r13 = PhysReg.fromIndex(13);
+};
+
+/// FP/XMM physical register indices (`0..15`), matching `xmm0..xmm15`.
+pub const fp = struct {
+    pub const xmm0 = PhysReg.fromIndex(0);
+    pub const xmm1 = PhysReg.fromIndex(1);
+    pub const xmm2 = PhysReg.fromIndex(2);
+    pub const xmm3 = PhysReg.fromIndex(3);
+    pub const xmm4 = PhysReg.fromIndex(4);
+    pub const xmm5 = PhysReg.fromIndex(5);
+    pub const xmm6 = PhysReg.fromIndex(6);
+    pub const xmm7 = PhysReg.fromIndex(7);
+    pub const xmm8 = PhysReg.fromIndex(8);
+    pub const xmm9 = PhysReg.fromIndex(9);
+    pub const xmm10 = PhysReg.fromIndex(10);
+    pub const xmm11 = PhysReg.fromIndex(11);
+    pub const xmm12 = PhysReg.fromIndex(12);
+    pub const xmm13 = PhysReg.fromIndex(13);
+    pub const xmm14 = PhysReg.fromIndex(14);
+    /// Reserved RA FP scratch register.
+    pub const xmm15 = PhysReg.fromIndex(15);
+};
+
+pub const gp_to_bits = [14]Register{
+    .rax, .rdx, .rbx, .rcx, .rsi, .rdi, .r8,
+    .r9,  .r10, .r11, .r14, .r15, .r12, .r13,
+};
+
+pub const fp_to_bits = [16]Register{
+    .xmm0, .xmm1, .xmm2,  .xmm3,  .xmm4,  .xmm5,  .xmm6,  .xmm7,
+    .xmm8, .xmm9, .xmm10, .xmm11, .xmm12, .xmm13, .xmm14, .xmm15,
+};
+
+/// Zig `.auto` (`zigcc`) calling convention on x86_64:
+/// - Caller-saved GP: rax, rdx, rbx, rcx, rsi, rdi, r8, r9 (plus scratch r10)
+/// - Callee-saved GP: r11, r12, r13, r14, r15
+/// - Caller-saved FP: xmm0..xmm14 (plus scratch xmm15); 0 callee-saved FP
+pub const auto_target_desc: TargetDesc = .{
+    .gp_allocatable = 0b11_1110_1111_1111, // bits 0..7 and 9..13 (excludes scratch bit 8 = r10)
+    .fp_allocatable = 0b0111_1111_1111_1111, // bits 0..14 (excludes scratch bit 15 = xmm15)
+    .gp_caller_saved = 0b00_0000_1111_1111, // rax, rdx, rbx, rcx, rsi, rdi, r8, r9
+    .gp_callee_saved = 0b11_1110_0000_0000, // r11, r12, r13, r14, r15
+    .fp_caller_saved = 0b0111_1111_1111_1111, // xmm0..xmm14
+    .fp_callee_saved = 0,
+    .scratch_gp = gp.r10,
+    .scratch_fp = fp.xmm15,
+};
+
+/// Same as `auto_target_desc` when `any_error_tracing` is enabled: excludes `r9`
+/// (`err_ret_trace_reg`) from `gp_allocatable` and `gp_caller_saved` so ZestSSA
+/// never clobbers the caller's error return trace pointer.
+pub const auto_target_desc_err_trace: TargetDesc = .{
+    .gp_allocatable = 0b11_1110_0111_1111, // excludes bit 7 (r9) and bit 8 (r10 scratch)
+    .fp_allocatable = 0b0111_1111_1111_1111,
+    .gp_caller_saved = 0b00_0000_0111_1111, // rax, rdx, rbx, rcx, rsi, rdi, r8
+    .gp_callee_saved = 0b11_1110_0000_0000, // r11, r12, r13, r14, r15
+    .fp_caller_saved = 0b0111_1111_1111_1111,
+    .fp_callee_saved = 0,
+    .scratch_gp = gp.r10,
+    .scratch_fp = fp.xmm15,
+};
+
+/// Full clobber mask for a `.auto` call (includes caller-saved allocatable + scratch).
+pub const auto_call_clobbers_gp: u64 = auto_target_desc.gp_caller_saved | gp.r10.mask();
+pub const auto_call_clobbers_gp_err_trace: u64 = auto_target_desc_err_trace.gp_caller_saved | gp.r10.mask();
+pub const auto_call_clobbers_fp: u64 = auto_target_desc.fp_caller_saved | fp.xmm15.mask();
+
+/// `.auto` integer parameter registers (shrinks by 1 when `any_error_tracing` reserves `r9`).
+pub const auto_int_param_regs = [8]PhysReg{
+    gp.rax, gp.rdx, gp.rbx, gp.rcx, gp.rsi, gp.rdi, gp.r8, gp.r9,
+};
+
+/// `.auto` SSE parameter registers.
+pub const auto_sse_param_regs = [8]PhysReg{
+    fp.xmm0, fp.xmm1, fp.xmm2, fp.xmm3, fp.xmm4, fp.xmm5, fp.xmm6, fp.xmm7,
+};
+
+/// `.auto` integer return registers.
+pub const auto_int_return_regs = [2]PhysReg{
+    gp.rax, gp.rdx,
+};
+
+/// `.auto` SSE return register.
+pub const auto_sse_return_reg = fp.xmm0;
+
+pub fn gpReg(pr: PhysReg, byte_size: u8) Register {
+    const r64 = gp_to_bits[pr.index()];
+    return switch (byte_size) {
+        1 => r64.to8(),
+        2 => r64.to16(),
+        4 => r64.to32(),
+        8 => r64,
+        else => unreachable,
+    };
+}
+
+pub fn gpReg64(pr: PhysReg) Register {
+    return gp_to_bits[pr.index()];
+}
+
+pub fn fpReg(pr: PhysReg) Register {
+    return fp_to_bits[pr.index()];
+}
+
+pub fn fpReg256(pr: PhysReg) Register {
+    return fp_to_bits[pr.index()].to256();
+}
+
+pub fn fpRegWidth(pr: PhysReg, byte_size: u8) Register {
+    return if (byte_size == 32) fp_to_bits[pr.index()].to256() else fp_to_bits[pr.index()];
+}
+
+pub fn memSize(byte_size: u8) bits.Memory.Size {
+    return switch (byte_size) {
+        1 => .byte,
+        2 => .word,
+        4 => .dword,
+        8 => .qword,
+        16 => .xword,
+        32 => .yword,
+        else => unreachable,
+    };
+}

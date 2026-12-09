@@ -1,0 +1,345 @@
+//! Human-readable Cranelift-style text printer for ZestSSA IR.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const ir = @import("ir.zig");
+const cfg_mod = @import("cfg.zig");
+
+const Func = ir.Func;
+const InstId = ir.InstId;
+const BlockId = ir.BlockId;
+const SlotId = ir.SlotId;
+const Cfg = cfg_mod.Cfg;
+
+fn writeInstId(w: *std.Io.Writer, id: InstId) std.Io.Writer.Error!void {
+    if (id == .none) {
+        try w.writeAll("v_none");
+    } else {
+        try w.print("v{d}", .{id.index()});
+    }
+}
+
+fn writeBlockId(w: *std.Io.Writer, id: BlockId) std.Io.Writer.Error!void {
+    if (id == .none) {
+        try w.writeAll("bb_none");
+    } else {
+        try w.print("bb{d}", .{id.index()});
+    }
+}
+
+fn writeSlotId(w: *std.Io.Writer, id: SlotId) std.Io.Writer.Error!void {
+    if (id == .none) {
+        try w.writeAll("ss_none");
+    } else {
+        try w.print("ss{d}", .{id.index()});
+    }
+}
+
+fn writeSignedOff(w: *std.Io.Writer, off: i32) std.Io.Writer.Error!void {
+    if (off > 0) {
+        try w.print("+{d}", .{off});
+    } else if (off < 0) {
+        try w.print("{d}", .{off});
+    }
+}
+
+pub fn writeFunc(
+    w: *std.Io.Writer,
+    func: *const Func,
+    cfg_opt: ?*const Cfg,
+) std.Io.Writer.Error!void {
+    if (cfg_opt) |cfg| {
+        assert(cfg.block_count == func.blocks.items.len);
+    }
+
+    try w.print("fn @{s}(", .{func.name});
+    if (func.blocks.items.len > 0) {
+        for (func.blocks.items[0].params.items, 0..) |pid, i| {
+            if (i > 0) try w.writeAll(", ");
+            try writeInstId(w, pid);
+            if (pid != .none and pid.index() < func.insts.items.len) {
+                const p = func.instConst(pid);
+                try w.print(": {s}", .{@tagName(p.ty)});
+            }
+        }
+    }
+    try w.writeAll(")");
+    if (func.ret_types.items.len == 1) {
+        try w.print(" -> {s}", .{@tagName(func.ret_types.items[0])});
+    } else if (func.ret_types.items.len > 1) {
+        try w.writeAll(" -> (");
+        for (func.ret_types.items, 0..) |rt, i| {
+            if (i > 0) try w.writeAll(", ");
+            try w.writeAll(@tagName(rt));
+        }
+        try w.writeAll(")");
+    }
+    try w.print(" ; ptr={d}b {s}\n{{\n", .{ func.target.ptr_bits, @tagName(func.target.endian) });
+
+    if (func.slots.items.len > 0) {
+        try w.writeAll("  stack_slots:\n");
+        for (func.slots.items, 0..) |slot, si| {
+            try w.print("    ss{d}: size={d} align={d}", .{ si, slot.size, slot.alignment });
+            if (slot.is_arg_area) try w.writeAll(" arg_area");
+            if (slot.escaped) try w.writeAll(" escaped");
+            try w.writeAll("\n");
+        }
+    }
+
+    for (func.blocks.items, 0..) |*blk, bi| {
+        const bb = BlockId.fromIndex(@intCast(bi));
+        try w.print("  bb{d}", .{bi});
+        if (blk.params.items.len > 0) {
+            try w.writeAll("(");
+            for (blk.params.items, 0..) |pid, pi| {
+                if (pi > 0) try w.writeAll(", ");
+                try writeInstId(w, pid);
+                if (pid != .none and pid.index() < func.insts.items.len) {
+                    const p = func.instConst(pid);
+                    try w.print(": {s}", .{@tagName(p.ty)});
+                }
+            }
+            try w.writeAll(")");
+        }
+        try w.writeAll(":");
+        if (cfg_opt) |cfg| {
+            if (cfg.isReachable(bb)) {
+                try w.writeAll(" ; preds=[");
+                for (cfg.preds(bb), 0..) |pbb, pi| {
+                    if (pi > 0) try w.writeAll(", ");
+                    try writeBlockId(w, pbb);
+                }
+                try w.writeAll("]");
+                if (cfg.idom[bi] != .none) {
+                    try w.writeAll(" idom=");
+                    try writeBlockId(w, cfg.idom[bi]);
+                }
+                if (cfg.loop_depth[bi] > 0) {
+                    try w.print(" loop_depth={d}", .{cfg.loop_depth[bi]});
+                }
+            } else {
+                try w.writeAll(" ; unreachable");
+            }
+        }
+        try w.writeAll("\n");
+
+        for (blk.insts.items) |iid| {
+            try w.writeAll("    ");
+            try writeInst(w, func, iid);
+            try w.writeAll("\n");
+        }
+    }
+    try w.writeAll("}\n");
+}
+
+fn writeArgList(w: *std.Io.Writer, args: []const InstId) std.Io.Writer.Error!void {
+    try w.writeAll("(");
+    for (args, 0..) |a, i| {
+        if (i > 0) try w.writeAll(", ");
+        try writeInstId(w, a);
+    }
+    try w.writeAll(")");
+}
+
+pub fn writeInst(w: *std.Io.Writer, func: *const Func, iid: InstId) std.Io.Writer.Error!void {
+    if (iid == .none or iid.index() >= func.insts.items.len) {
+        try writeInstId(w, iid);
+        try w.writeAll(" = <invalid>");
+        return;
+    }
+    const inst = func.instConst(iid);
+    if (inst.ty != .void) {
+        try writeInstId(w, iid);
+        try w.print(": {s} = ", .{@tagName(inst.ty)});
+    }
+    try w.writeAll(@tagName(inst.op));
+
+    switch (inst.op) {
+        .block_param => try w.print(" #{d}", .{inst.data.param_index}),
+        .iconst => try w.print(" {d}", .{inst.data.imm64}),
+        .fconst => try w.print(" 0x{x}", .{inst.data.imm64}),
+        .vzero, .undef, .trap, .unreach => {},
+        .vbin => {
+            try w.print(" {s}.{s} ", .{ @tagName(inst.data.vbin.op), @tagName(inst.data.vbin.elem) });
+            try writeInstId(w, inst.data.vbin.a);
+            try w.writeAll(", ");
+            try writeInstId(w, inst.data.vbin.b);
+        },
+        .vreduce => {
+            try w.print(" {s}.{s} ", .{ @tagName(inst.data.vred.op), @tagName(inst.data.vred.elem) });
+            try writeInstId(w, inst.data.vred.a);
+        },
+        .stack_addr => {
+            try w.writeAll(" ");
+            try writeSlotId(w, inst.data.slot_off.slot);
+            if (inst.data.slot_off.off != 0) {
+                try w.print("+{d}", .{inst.data.slot_off.off});
+            }
+        },
+        .sym_addr => try w.print(" {s}#{d}", .{ @tagName(inst.data.sym.kind), inst.data.sym.id }),
+        .arg_addr => try w.print(" +{d}", .{inst.data.param_index}),
+        .call_arg_addr => try w.print(" +{d}", .{inst.data.param_index}),
+        .load => {
+            try w.writeAll(" [");
+            try writeInstId(w, inst.data.load.ptr);
+            try writeSignedOff(w, inst.data.load.off);
+            try w.print("] align={d}", .{inst.data.load.flags.alignment()});
+            if (inst.data.load.flags.is_volatile) try w.writeAll(" volatile");
+            if (inst.data.load.flags.is_atomic) try w.writeAll(" atomic");
+        },
+        .store => {
+            try w.writeAll(" [");
+            try writeInstId(w, inst.data.store.ptr);
+            try writeSignedOff(w, inst.data.store.off);
+            try w.writeAll("], ");
+            try writeInstId(w, inst.data.store.val);
+            try w.print(" align={d}", .{inst.data.store.flags.alignment()});
+            if (inst.data.store.flags.is_volatile) try w.writeAll(" volatile");
+            if (inst.data.store.flags.is_atomic) try w.writeAll(" atomic");
+        },
+        .memcpy, .memmove, .memset => {
+            try w.writeAll(" ");
+            try writeInstId(w, inst.data.mem_op.dst);
+            try w.writeAll(", ");
+            try writeInstId(w, inst.data.mem_op.src_or_byte);
+            try w.writeAll(", ");
+            try writeInstId(w, inst.data.mem_op.len);
+            try w.print(" align={d}", .{inst.data.mem_op.flags.alignment()});
+            if (inst.data.mem_op.flags.is_volatile) try w.writeAll(" volatile");
+            if (inst.data.mem_op.flags.is_atomic) try w.writeAll(" atomic");
+        },
+        .neg,
+        .bit_not,
+        .clz,
+        .ctz,
+        .popcnt,
+        .bswap,
+        .fneg,
+        .fabs,
+        .fsqrt,
+        .zext,
+        .sext,
+        .trunc,
+        .bitcast,
+        .int_to_float_s,
+        .int_to_float_u,
+        .float_to_int_s,
+        .float_to_int_u,
+        .float_cast,
+        .ptr_to_int,
+        .int_to_ptr,
+        .call_ret2,
+        => {
+            try w.writeAll(" ");
+            try writeInstId(w, inst.data.un.a);
+        },
+        .add,
+        .sub,
+        .mul,
+        .mul_hi_u,
+        .mul_hi_s,
+        .div_u,
+        .div_s,
+        .rem_u,
+        .rem_s,
+        .bit_and,
+        .bit_or,
+        .bit_xor,
+        .shl,
+        .shr_u,
+        .shr_s,
+        .rotl,
+        .rotr,
+        .ptr_add,
+        .fadd,
+        .fsub,
+        .fmul,
+        .fdiv,
+        .fmin,
+        .fmax,
+        => {
+            try w.writeAll(" ");
+            try writeInstId(w, inst.data.bin.a);
+            try w.writeAll(", ");
+            try writeInstId(w, inst.data.bin.b);
+        },
+        .icmp => {
+            try w.print(" {s} ", .{@tagName(inst.data.icmp.cond)});
+            try writeInstId(w, inst.data.icmp.a);
+            try w.writeAll(", ");
+            try writeInstId(w, inst.data.icmp.b);
+        },
+        .fcmp => {
+            try w.print(" {s} ", .{@tagName(inst.data.fcmp.cond)});
+            try writeInstId(w, inst.data.fcmp.a);
+            try w.writeAll(", ");
+            try writeInstId(w, inst.data.fcmp.b);
+        },
+        .select => {
+            try w.writeAll(" ");
+            try writeInstId(w, inst.data.select.cond);
+            try w.writeAll(", ");
+            try writeInstId(w, inst.data.select.t);
+            try w.writeAll(", ");
+            try writeInstId(w, inst.data.select.f);
+        },
+        .call => {
+            try w.print(" {s}#{d}", .{ @tagName(inst.data.call.sym_kind), inst.data.call.sym_id });
+            try writeArgList(w, func.extraInsts(inst.data.call.args));
+            if (inst.data.call.cc != 0) try w.print(" cc={d}", .{inst.data.call.cc});
+        },
+        .call_indirect => {
+            try w.writeAll(" ");
+            try writeArgList(w, func.extraInsts(inst.data.call.args));
+            if (inst.data.call.cc != 0) try w.print(" cc={d}", .{inst.data.call.cc});
+        },
+        .jmp => {
+            try w.writeAll(" ");
+            try writeBlockId(w, inst.data.jmp.target);
+            try writeArgList(w, func.extraInsts(inst.data.jmp.args));
+        },
+        .br_if => {
+            const br = func.getBrIf(inst.data.br_if.payload);
+            try w.writeAll(" ");
+            try writeInstId(w, inst.data.br_if.cond);
+            try w.writeAll(", ");
+            try writeBlockId(w, br.then_bb);
+            try writeArgList(w, func.extraInsts(br.then_args));
+            try w.writeAll(", ");
+            try writeBlockId(w, br.else_bb);
+            try writeArgList(w, func.extraInsts(br.else_args));
+        },
+        .br_table => {
+            const view = func.getBrTable(inst.data.br_table.payload);
+            try w.writeAll(" ");
+            try writeInstId(w, inst.data.br_table.val);
+            try w.writeAll(" [");
+            for (0..view.case_count) |ci| {
+                if (ci > 0) try w.writeAll(", ");
+                const c = view.caseAt(func, @intCast(ci));
+                if (c.lo == c.hi) {
+                    try w.print("{d}=>", .{c.lo});
+                } else {
+                    try w.print("{d}..={d}=>", .{ c.lo, c.hi });
+                }
+                try writeBlockId(w, c.target);
+                try writeArgList(w, func.extraInsts(c.args));
+            }
+            if (view.case_count > 0) try w.writeAll(", ");
+            try w.writeAll("_=>");
+            try writeBlockId(w, view.default_bb);
+            try writeArgList(w, func.extraInsts(view.default_args));
+            try w.writeAll("]");
+        },
+        .ret => {
+            const vals = func.extraInsts(inst.data.ret.vals);
+            if (vals.len > 0) {
+                try w.writeAll(" ");
+                for (vals, 0..) |v, i| {
+                    if (i > 0) try w.writeAll(", ");
+                    try writeInstId(w, v);
+                }
+            }
+        },
+    }
+}

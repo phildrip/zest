@@ -1,0 +1,480 @@
+//! Ruthless structural, type, CFG, and SSA dominance verifier for ZestSSA.
+//!
+//! Intended to run after `lower_air` and after every optimization pass during
+//! testing and Debug builds so compiler bugs fail fast at the exact pass that
+//! introduced them.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+const ir = @import("ir.zig");
+const cfg_mod = @import("cfg.zig");
+const Func = ir.Func;
+const Inst = ir.Inst;
+const InstId = ir.InstId;
+const BlockId = ir.BlockId;
+const ExtraRange = ir.ExtraRange;
+const ScalarType = ir.ScalarType;
+const Cfg = cfg_mod.Cfg;
+
+pub const VerifyError = error{
+    EmptyFunction,
+    InvalidTargetConfig,
+    EntryBlockHasPredecessor,
+    MissingTerminator,
+    MidBlockTerminator,
+    InvalidBlockParamPlacement,
+    InvalidBlockParamIndex,
+    DuplicateInstPlacement,
+    InstBlockMismatch,
+    InvalidBlockTarget,
+    InvalidInstRef,
+    InvalidSlotRef,
+    InvalidExtraRange,
+    VoidValueUse,
+    BlockArgCountMismatch,
+    BlockArgTypeMismatch,
+    UseDoesNotDominate,
+    TypeMismatch,
+    InvalidImmediate,
+    InvalidSwitchCaseRange,
+    RetArityMismatch,
+    RetTypeMismatch,
+} || Allocator.Error;
+
+pub fn verify(gpa: Allocator, func: *const Func) VerifyError!void {
+    if (func.target.ptr_bits != 32 and func.target.ptr_bits != 64) return error.InvalidTargetConfig;
+    if (func.blocks.items.len == 0) return error.EmptyFunction;
+    if (func.blocks.items.len >= std.math.maxInt(u32)) return error.InvalidBlockTarget;
+    if (func.insts.items.len >= std.math.maxInt(u32)) return error.InvalidInstRef;
+    if (func.slots.items.len >= std.math.maxInt(u32)) return error.InvalidSlotRef;
+    if (func.extra.items.len > std.math.maxInt(u32)) return error.InvalidExtraRange;
+
+    for (func.slots.items) |slot| {
+        if (slot.alignment == 0 or !std.math.isPowerOfTwo(slot.alignment)) {
+            return error.InvalidSlotRef;
+        }
+    }
+
+    const num_blocks = func.blocks.items.len;
+    const num_insts = func.insts.items.len;
+
+    // 1. Validate all block/instruction placement & uniqueness across ALL blocks first
+    // (before Cfg.compute so malformed terminators or out-of-range block IDs fail cleanly).
+    const seen_inst = try gpa.alloc(bool, num_insts);
+    defer gpa.free(seen_inst);
+    @memset(seen_inst, false);
+
+    // Per-instruction position within its block: params get 0..params.len-1, body insts get params.len..
+    const inst_pos = try gpa.alloc(u32, num_insts);
+    defer gpa.free(inst_pos);
+    @memset(inst_pos, std.math.maxInt(u32));
+
+    for (func.blocks.items, 0..) |*blk, bi| {
+        const bb = BlockId.fromIndex(@intCast(bi));
+        var pos: u32 = 0;
+
+        for (blk.params.items, 0..) |pid, pi| {
+            if (pid == .none or pid.index() >= num_insts) return error.InvalidInstRef;
+            const idx = pid.index();
+            if (seen_inst[idx]) return error.DuplicateInstPlacement;
+            seen_inst[idx] = true;
+            inst_pos[idx] = pos;
+            pos += 1;
+
+            const inst = &func.insts.items[idx];
+            if (inst.op != .block_param) return error.InvalidBlockParamPlacement;
+            if (inst.ty == .void) return error.TypeMismatch;
+            if (inst.block != bb) return error.InstBlockMismatch;
+            if (inst.data.param_index != pi) return error.InvalidBlockParamIndex;
+        }
+
+        if (blk.insts.items.len == 0) return error.MissingTerminator;
+        for (blk.insts.items, 0..) |iid, ii| {
+            if (iid == .none or iid.index() >= num_insts) return error.InvalidInstRef;
+            const idx = iid.index();
+            if (seen_inst[idx]) return error.DuplicateInstPlacement;
+            seen_inst[idx] = true;
+            inst_pos[idx] = pos;
+            pos += 1;
+
+            const inst = &func.insts.items[idx];
+            if (inst.op == .block_param) return error.InvalidBlockParamPlacement;
+            if (inst.block != bb) return error.InstBlockMismatch;
+
+            const is_last = (ii + 1 == blk.insts.items.len);
+            if (inst.op.isTerminator() and !is_last) return error.MidBlockTerminator;
+            if (!inst.op.isTerminator() and is_last) return error.MissingTerminator;
+
+            if (inst.op == .call_ret2) {
+                if (ii == 0) return error.TypeMismatch;
+                const prev_id = blk.insts.items[ii - 1];
+                const prev = func.instConst(prev_id);
+                if (inst.data.un.a != prev_id) return error.TypeMismatch;
+                if (prev.op != .call and prev.op != .call_indirect) return error.TypeMismatch;
+                if (inst.ty == .void or prev.ty == .void) return error.TypeMismatch;
+            }
+
+            try verifyExtraBounds(func, inst, num_blocks);
+        }
+    }
+
+    // 2. Compute CFG & dominators.
+    var cfg = try Cfg.compute(gpa, func);
+    defer cfg.deinit(gpa);
+
+    // 3. Verify EVERY block's operand refs, types, switch tables, and edge args
+    // (including unreachable blocks so downstream printers/passes never crash),
+    // and enforce strict SSA dominance on all reachable blocks.
+    const entry_bb = BlockId.fromIndex(0);
+    for (func.blocks.items, 0..) |*blk, bi| {
+        const bb = BlockId.fromIndex(@intCast(bi));
+        const is_reachable = cfg.isReachable(bb);
+        for (blk.insts.items) |iid| {
+            const inst = func.instConst(iid);
+            const use_pos = inst_pos[iid.index()];
+
+            const OpCtx = struct {
+                func: *const Func,
+                cfg: *const Cfg,
+                inst_pos: []const u32,
+                use_bb: BlockId,
+                use_pos: u32,
+                is_reachable: bool,
+                num_insts: usize,
+            };
+            var octx: OpCtx = .{
+                .func = func,
+                .cfg = &cfg,
+                .inst_pos = inst_pos,
+                .use_bb = bb,
+                .use_pos = use_pos,
+                .is_reachable = is_reachable,
+                .num_insts = num_insts,
+            };
+            try func.forEachOperand(inst, &octx, VerifyError, struct {
+                fn cb(c: *OpCtx, op_id: InstId) VerifyError!void {
+                    if (op_id == .none or op_id.index() >= c.num_insts) return error.InvalidInstRef;
+                    const op_idx = op_id.index();
+                    const def_pos = c.inst_pos[op_idx];
+                    if (def_pos == std.math.maxInt(u32)) return error.InvalidInstRef;
+                    const def = c.func.instConst(op_id);
+                    if (def.ty == .void) return error.VoidValueUse;
+                    if (!c.is_reachable) return;
+                    if (!c.cfg.isReachable(def.block)) return error.UseDoesNotDominate;
+                    if (def.block == c.use_bb) {
+                        if (def_pos >= c.use_pos) return error.UseDoesNotDominate;
+                    } else {
+                        if (!c.cfg.strictlyDominates(def.block, c.use_bb)) return error.UseDoesNotDominate;
+                    }
+                }
+            }.cb);
+
+            try verifyInstTypes(gpa, func, inst);
+
+            if (inst.op.isTerminator()) {
+                const EdgeCtx = struct {
+                    func: *const Func,
+                    entry: BlockId,
+                };
+                var ectx: EdgeCtx = .{ .func = func, .entry = entry_bb };
+                try func.forEachSuccEdge(inst, &ectx, VerifyError, struct {
+                    fn cb(c: *EdgeCtx, target: BlockId, args_range: ExtraRange) VerifyError!void {
+                        if (target == c.entry) return error.EntryBlockHasPredecessor;
+                        const target_blk = c.func.blockConst(target);
+                        const edge_args = c.func.extraInsts(args_range);
+                        if (edge_args.len != target_blk.params.items.len) {
+                            return error.BlockArgCountMismatch;
+                        }
+                        for (edge_args, target_blk.params.items) |arg_id, param_id| {
+                            if (c.func.instConst(arg_id).ty != c.func.instConst(param_id).ty) {
+                                return error.BlockArgTypeMismatch;
+                            }
+                        }
+                    }
+                }.cb);
+            }
+        }
+    }
+}
+
+fn checkExtraRange(func: *const Func, range: ExtraRange) VerifyError!void {
+    const end = @as(u64, range.start) + @as(u64, range.len);
+    if (end > func.extra.items.len) return error.InvalidExtraRange;
+}
+
+fn verifyExtraBounds(func: *const Func, inst: *const Inst, num_blocks: usize) VerifyError!void {
+    switch (inst.op) {
+        .jmp => {
+            if (inst.data.jmp.target == .none or inst.data.jmp.target.index() >= num_blocks) {
+                return error.InvalidBlockTarget;
+            }
+            try checkExtraRange(func, inst.data.jmp.args);
+        },
+        .br_if => {
+            if (@as(u64, inst.data.br_if.payload) + 6 > func.extra.items.len) {
+                return error.InvalidExtraRange;
+            }
+            const br = func.getBrIf(inst.data.br_if.payload);
+            if (br.then_bb == .none or br.then_bb.index() >= num_blocks) return error.InvalidBlockTarget;
+            if (br.else_bb == .none or br.else_bb.index() >= num_blocks) return error.InvalidBlockTarget;
+            try checkExtraRange(func, br.then_args);
+            try checkExtraRange(func, br.else_args);
+        },
+        .br_table => {
+            if (@as(u64, inst.data.br_table.payload) + 4 > func.extra.items.len) {
+                return error.InvalidExtraRange;
+            }
+            const view = func.getBrTable(inst.data.br_table.payload);
+            if (view.default_bb == .none or view.default_bb.index() >= num_blocks) {
+                return error.InvalidBlockTarget;
+            }
+            try checkExtraRange(func, view.default_args);
+            const table_end = @as(u64, view.cases_base) + @as(u64, view.case_count) * 7;
+            if (table_end > func.extra.items.len) return error.InvalidExtraRange;
+            for (0..view.case_count) |ci| {
+                const c = view.caseAt(func, @intCast(ci));
+                if (c.lo > c.hi) return error.InvalidSwitchCaseRange;
+                if (c.target == .none or c.target.index() >= num_blocks) return error.InvalidBlockTarget;
+                try checkExtraRange(func, c.args);
+            }
+        },
+        .call, .call_indirect => try checkExtraRange(func, inst.data.call.args),
+        .ret => try checkExtraRange(func, inst.data.ret.vals),
+        else => {},
+    }
+}
+
+fn verifyInstTypes(gpa: Allocator, func: *const Func, inst: *const Inst) VerifyError!void {
+    const target = func.target;
+    switch (inst.op) {
+        .block_param => unreachable,
+        .iconst => {
+            if (!inst.ty.isInt()) return error.TypeMismatch;
+            const bits = inst.ty.bitSize(target);
+            if (bits < 64) {
+                const mask = (@as(u64, 1) << @intCast(bits)) - 1;
+                if (inst.data.imm64 > mask) return error.InvalidImmediate;
+            }
+        },
+        .fconst => {
+            if (!inst.ty.isFloat()) return error.TypeMismatch;
+        },
+        .vzero => {
+            if (!inst.ty.isVector()) return error.TypeMismatch;
+        },
+        .vbin => {
+            if (!inst.ty.isVector()) return error.TypeMismatch;
+            if (func.instConst(inst.data.vbin.a).ty != inst.ty) return error.TypeMismatch;
+            if (func.instConst(inst.data.vbin.b).ty != inst.ty) return error.TypeMismatch;
+        },
+        .vreduce => {
+            const src_ty = func.instConst(inst.data.vred.a).ty;
+            if (!src_ty.isVector()) return error.TypeMismatch;
+            if (inst.ty != inst.data.vred.elem.scalarType()) return error.TypeMismatch;
+        },
+        .undef => {
+            if (inst.ty == .void) return error.TypeMismatch;
+        },
+        .stack_addr => {
+            if (inst.ty != .ptr) return error.TypeMismatch;
+            const slot = inst.data.slot_off.slot;
+            if (slot == .none or slot.index() >= func.slots.items.len) return error.InvalidSlotRef;
+        },
+        .sym_addr => {
+            if (inst.ty != .ptr) return error.TypeMismatch;
+            if (inst.data.sym.kind == .uav and inst.data.sym.id >= func.uavs.items.len) {
+                return error.InvalidInstRef;
+            }
+        },
+        .arg_addr, .call_arg_addr => {
+            if (inst.ty != .ptr) return error.TypeMismatch;
+        },
+        .load => {
+            if (inst.ty == .void) return error.TypeMismatch;
+            if (func.instConst(inst.data.load.ptr).ty != .ptr) return error.TypeMismatch;
+            if (inst.data.load.flags.is_atomic) {
+                if (inst.ty == .i1 or inst.ty.isVector()) return error.TypeMismatch;
+                if (inst.data.load.flags.alignment() < inst.ty.byteSize(target)) return error.TypeMismatch;
+            }
+        },
+        .store => {
+            if (inst.ty != .void) return error.TypeMismatch;
+            if (func.instConst(inst.data.store.ptr).ty != .ptr) return error.TypeMismatch;
+            const val_ty = func.instConst(inst.data.store.val).ty;
+            if (val_ty == .void) return error.TypeMismatch;
+            if (inst.data.store.flags.is_atomic) {
+                if (val_ty == .i1 or val_ty.isVector()) return error.TypeMismatch;
+                if (inst.data.store.flags.alignment() < val_ty.byteSize(target)) return error.TypeMismatch;
+            }
+        },
+        .memcpy, .memmove => {
+            if (inst.ty != .void) return error.TypeMismatch;
+            if (inst.data.mem_op.flags.is_atomic) return error.TypeMismatch;
+            if (func.instConst(inst.data.mem_op.dst).ty != .ptr) return error.TypeMismatch;
+            if (func.instConst(inst.data.mem_op.src_or_byte).ty != .ptr) return error.TypeMismatch;
+            if (func.instConst(inst.data.mem_op.len).ty != target.ptrIntType()) return error.TypeMismatch;
+        },
+        .memset => {
+            if (inst.ty != .void) return error.TypeMismatch;
+            if (inst.data.mem_op.flags.is_atomic) return error.TypeMismatch;
+            if (func.instConst(inst.data.mem_op.dst).ty != .ptr) return error.TypeMismatch;
+            if (func.instConst(inst.data.mem_op.src_or_byte).ty != .i8) return error.TypeMismatch;
+            if (func.instConst(inst.data.mem_op.len).ty != target.ptrIntType()) return error.TypeMismatch;
+        },
+        .add,
+        .sub,
+        .mul,
+        .mul_hi_u,
+        .mul_hi_s,
+        .div_u,
+        .div_s,
+        .rem_u,
+        .rem_s,
+        .bit_and,
+        .bit_or,
+        .bit_xor,
+        .shl,
+        .shr_u,
+        .shr_s,
+        .rotl,
+        .rotr,
+        => {
+            if (!inst.ty.isInt()) return error.TypeMismatch;
+            if (func.instConst(inst.data.bin.a).ty != inst.ty) return error.TypeMismatch;
+            if (func.instConst(inst.data.bin.b).ty != inst.ty) return error.TypeMismatch;
+        },
+        .neg, .bit_not, .clz, .ctz, .popcnt, .bswap => {
+            if (!inst.ty.isInt()) return error.TypeMismatch;
+            if (func.instConst(inst.data.un.a).ty != inst.ty) return error.TypeMismatch;
+        },
+        .ptr_add => {
+            if (inst.ty != .ptr) return error.TypeMismatch;
+            if (func.instConst(inst.data.bin.a).ty != .ptr) return error.TypeMismatch;
+            if (func.instConst(inst.data.bin.b).ty != target.ptrIntType()) return error.TypeMismatch;
+        },
+        .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax => {
+            if (!inst.ty.isFloat()) return error.TypeMismatch;
+            if (func.instConst(inst.data.bin.a).ty != inst.ty) return error.TypeMismatch;
+            if (func.instConst(inst.data.bin.b).ty != inst.ty) return error.TypeMismatch;
+        },
+        .fneg, .fabs, .fsqrt => {
+            if (!inst.ty.isFloat()) return error.TypeMismatch;
+            if (func.instConst(inst.data.un.a).ty != inst.ty) return error.TypeMismatch;
+        },
+        .icmp => {
+            if (inst.ty != .i1) return error.TypeMismatch;
+            const aty = func.instConst(inst.data.icmp.a).ty;
+            const bty = func.instConst(inst.data.icmp.b).ty;
+            if (aty != bty) return error.TypeMismatch;
+            if (!aty.isInt() and aty != .ptr) return error.TypeMismatch;
+        },
+        .fcmp => {
+            if (inst.ty != .i1) return error.TypeMismatch;
+            const aty = func.instConst(inst.data.fcmp.a).ty;
+            const bty = func.instConst(inst.data.fcmp.b).ty;
+            if (aty != bty or !aty.isFloat()) return error.TypeMismatch;
+        },
+        .select => {
+            if (inst.ty == .void) return error.TypeMismatch;
+            if (func.instConst(inst.data.select.cond).ty != .i1) return error.TypeMismatch;
+            if (func.instConst(inst.data.select.t).ty != inst.ty) return error.TypeMismatch;
+            if (func.instConst(inst.data.select.f).ty != inst.ty) return error.TypeMismatch;
+        },
+        .zext, .sext => {
+            const src_ty = func.instConst(inst.data.un.a).ty;
+            if (!src_ty.isInt() or !inst.ty.isInt()) return error.TypeMismatch;
+            if (src_ty.bitSize(target) >= inst.ty.bitSize(target)) return error.TypeMismatch;
+        },
+        .trunc => {
+            const src_ty = func.instConst(inst.data.un.a).ty;
+            if (!src_ty.isInt() or !inst.ty.isInt()) return error.TypeMismatch;
+            if (src_ty.bitSize(target) <= inst.ty.bitSize(target)) return error.TypeMismatch;
+        },
+        .bitcast => {
+            const src_ty = func.instConst(inst.data.un.a).ty;
+            if (src_ty == .void or inst.ty == .void) return error.TypeMismatch;
+            if (src_ty == .ptr or inst.ty == .ptr) return error.TypeMismatch;
+            if (src_ty == inst.ty) return error.TypeMismatch;
+            if (src_ty.bitSize(target) != inst.ty.bitSize(target)) return error.TypeMismatch;
+        },
+        .int_to_float_s, .int_to_float_u => {
+            const src_ty = func.instConst(inst.data.un.a).ty;
+            if (!src_ty.isInt() or !inst.ty.isFloat()) return error.TypeMismatch;
+        },
+        .float_to_int_s, .float_to_int_u => {
+            const src_ty = func.instConst(inst.data.un.a).ty;
+            if (!src_ty.isFloat() or !inst.ty.isInt()) return error.TypeMismatch;
+        },
+        .float_cast => {
+            const src_ty = func.instConst(inst.data.un.a).ty;
+            if (!src_ty.isFloat() or !inst.ty.isFloat()) return error.TypeMismatch;
+            if (src_ty == inst.ty) return error.TypeMismatch;
+        },
+        .ptr_to_int => {
+            if (func.instConst(inst.data.un.a).ty != .ptr) return error.TypeMismatch;
+            if (!inst.ty.isInt()) return error.TypeMismatch;
+        },
+        .int_to_ptr => {
+            if (!func.instConst(inst.data.un.a).ty.isInt()) return error.TypeMismatch;
+            if (inst.ty != .ptr) return error.TypeMismatch;
+        },
+        .call => {},
+        .call_indirect => {
+            const args = func.extraInsts(inst.data.call.args);
+            if (args.len == 0) return error.TypeMismatch;
+            if (func.instConst(args[0]).ty != .ptr) return error.TypeMismatch;
+        },
+        .call_ret2 => {
+            if (inst.ty == .void) return error.TypeMismatch;
+        },
+        .jmp => {
+            if (inst.ty != .void) return error.TypeMismatch;
+        },
+        .br_if => {
+            if (inst.ty != .void) return error.TypeMismatch;
+            if (func.instConst(inst.data.br_if.cond).ty != .i1) return error.TypeMismatch;
+        },
+        .br_table => {
+            if (inst.ty != .void) return error.TypeMismatch;
+            const disc_ty = func.instConst(inst.data.br_table.val).ty;
+            if (!disc_ty.isInt()) return error.TypeMismatch;
+            const disc_bits = disc_ty.bitSize(target);
+            if (disc_bits > 64) return error.TypeMismatch;
+            const max_val: u64 = if (disc_bits == 64)
+                std.math.maxInt(u64)
+            else
+                (@as(u64, 1) << @intCast(disc_bits)) - 1;
+            const view = func.getBrTable(inst.data.br_table.payload);
+            if (view.case_count > 0) {
+                const Range = struct { lo: u64, hi: u64 };
+                const ranges = try gpa.alloc(Range, view.case_count);
+                defer gpa.free(ranges);
+                for (0..view.case_count) |ci| {
+                    const c = view.caseAt(func, @intCast(ci));
+                    if (c.lo > c.hi or c.hi > max_val) return error.InvalidSwitchCaseRange;
+                    ranges[ci] = .{ .lo = c.lo, .hi = c.hi };
+                }
+                std.mem.sort(Range, ranges, {}, struct {
+                    fn lessThan(_: void, a: Range, b: Range) bool {
+                        return a.lo < b.lo;
+                    }
+                }.lessThan);
+                for (1..ranges.len) |ri| {
+                    if (ranges[ri].lo <= ranges[ri - 1].hi) return error.InvalidSwitchCaseRange;
+                }
+            }
+        },
+        .ret => {
+            if (inst.ty != .void) return error.TypeMismatch;
+            const vals = func.extraInsts(inst.data.ret.vals);
+            if (vals.len != func.ret_types.items.len) return error.RetArityMismatch;
+            for (vals, func.ret_types.items) |v, expected_ty| {
+                if (func.instConst(v).ty != expected_ty) return error.RetTypeMismatch;
+            }
+        },
+        .trap, .unreach => {
+            if (inst.ty != .void) return error.TypeMismatch;
+        },
+    }
+}
