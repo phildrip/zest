@@ -8591,3 +8591,46 @@ test "zest-f35.3 adversarial: ret_safe of .slice and .splat with undefined prese
     try testing.expectEqual(@as(u32, 0xAAAAAAAA), arr[0]);
     try testing.expectEqual(@as(u32, 0xAAAAAAAA), arr[1]);
 }
+
+inline fn cdReadPtrInline(p: *const u64) u64 {
+    return p.* +% 7;
+}
+
+inline fn cdSumArrInline(arr: [5]u64) u64 {
+    var acc: u64 = 0;
+    for (arr) |x| acc +%= x;
+    return acc;
+}
+
+noinline fn cdDbgVarValLocalPtr(x: u64) u64 {
+    var v: u64 = x *% 3;
+    v +%= 1;
+    const p = &v;
+    return p.*;
+}
+
+noinline fn cdDbgArgInlineLocalPtr(x: u64) u64 {
+    var v: u64 = x *% 5;
+    v +%= 2;
+    return cdReadPtrInline(&v);
+}
+
+noinline fn cdDbgReadOnlyArrayCopy(x: u64) u64 {
+    var a: [5]u64 = undefined;
+    a[0] = x;
+    a[1] = x +% 1;
+    a[2] = x +% 2;
+    a[3] = x +% 3;
+    a[4] = x +% 4;
+    const b = a;
+    var sum: u64 = 0;
+    for (b) |elem| sum +%= elem;
+    sum +%= cdSumArrInline(a);
+    return sum;
+}
+
+test "zest-f35.4 adversarial: dbg_var_val and dbg_arg_inline preserve Pass-0 promotion and read-only array copy elim" {
+    try testing.expectEqual(@as(u64, 31), cdDbgVarValLocalPtr(10));
+    try testing.expectEqual(@as(u64, 59), cdDbgArgInlineLocalPtr(10));
+    try testing.expectEqual(@as(u64, (10 + 11 + 12 + 13 + 14) * 2), cdDbgReadOnlyArrayCopy(10));
+}

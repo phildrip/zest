@@ -30,6 +30,17 @@ pub fn unrollCountedLoops(pt: Zcu.PerThread, air: *Air, full_unroll_only: bool) 
     const orig_len = air.instructions.len;
     if (orig_len == 0) return;
 
+    // Fast pre-check: skip bitset allocations, escape analysis, and body walks on
+    // loop-free functions (the vast majority of small helpers and test wrappers).
+    var has_loop = false;
+    for (air.instructions.items(.tag)) |tag| {
+        if (tag == .loop) {
+            has_loop = true;
+            break;
+        }
+    }
+    if (!has_loop) return;
+
     var counter_allocs = try std.DynamicBitSetUnmanaged.initEmpty(gpa, orig_len);
     defer counter_allocs.deinit(gpa);
 
