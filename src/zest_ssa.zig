@@ -22,6 +22,7 @@ pub const simplify_cfg = @import("zest_ssa/simplify_cfg.zig");
 pub const gvn = @import("zest_ssa/gvn.zig");
 pub const range = @import("zest_ssa/range.zig");
 pub const licm = @import("zest_ssa/licm.zig");
+pub const vec_loop = @import("zest_ssa/vec_loop.zig");
 pub const mach = @import("zest_ssa/mach.zig");
 pub const mach_licm = @import("zest_ssa/mach_licm.zig");
 pub const regalloc = @import("zest_ssa/regalloc.zig");
@@ -204,6 +205,24 @@ pub fn tryGenerateX86_64(
         }
         if (licm_stats.loops_unswitched == 0 and !range2.changedAny()) break;
     }
+    const has_avx2 = target_res.cpu.has(.x86, .avx2);
+    const has_sse4_1 = target_res.cpu.has(.x86, .sse4_1);
+    const vec_cfg: vec_loop.VecConfig = .{
+        .vec_bytes = if (has_avx2) 32 else 16,
+        .unroll_factor = if (has_avx2) 4 else 2,
+        .has_int_mul_i16 = true,
+        .has_int_mul_i32 = has_avx2 or has_sse4_1,
+        .has_float_vec = true,
+    };
+    const vec_stats = try vec_loop.run(gpa, &ssa_func, &ssa_cfg, vec_cfg);
+    if (vec_stats.changedAny()) {
+        post_licm_changed = true;
+        const scfg_v = try simplify_cfg.run(gpa, &ssa_func);
+        _ = scfg_v;
+        ssa_cfg.deinit(gpa);
+        ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
+    }
+
     const sunk_insts = try licm.sinkPureInsts(gpa, &ssa_func, &ssa_cfg);
     if (sunk_insts > 0) post_licm_changed = true;
     if (run_verify and (m2r_stats.slots_promoted > 0 or scfg1.changedAny() or gvn_stats.changedAny() or scfg2.changedAny() or licm_changed_any or post_licm_changed)) {
@@ -226,8 +245,9 @@ pub fn tryGenerateX86_64(
         .has_bmi = target_res.cpu.has(.x86, .bmi),
         .has_bmi2 = target_res.cpu.has(.x86, .bmi2),
         .has_popcnt = target_res.cpu.has(.x86, .popcnt),
+        .has_sse4_1 = has_sse4_1,
         .has_avx = target_res.cpu.has(.x86, .avx),
-        .has_avx2 = target_res.cpu.has(.x86, .avx2),
+        .has_avx2 = has_avx2,
         .needs_stack_probe = target_res.os.tag == .windows,
     };
 

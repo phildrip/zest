@@ -263,14 +263,25 @@ fn verifyInstTypes(gpa: Allocator, func: *const Func, inst: *const Inst) VerifyE
         .vzero => {
             if (!inst.ty.isVector()) return error.TypeMismatch;
         },
+        .vsplat => {
+            if (!inst.ty.isVector()) return error.TypeMismatch;
+            if (func.instConst(inst.data.vsplat.a).ty != inst.data.vsplat.elem.scalarType()) return error.TypeMismatch;
+        },
         .vbin => {
             if (!inst.ty.isVector()) return error.TypeMismatch;
             if (func.instConst(inst.data.vbin.a).ty != inst.ty) return error.TypeMismatch;
             if (func.instConst(inst.data.vbin.b).ty != inst.ty) return error.TypeMismatch;
+            if (inst.data.vbin.elem == .f32 or inst.data.vbin.elem == .f64) {
+                switch (inst.data.vbin.op) {
+                    .add, .sub, .mul => {},
+                    else => return error.TypeMismatch,
+                }
+            }
         },
         .vreduce => {
             const src_ty = func.instConst(inst.data.vred.a).ty;
             if (!src_ty.isVector()) return error.TypeMismatch;
+            if (inst.data.vred.elem == .f32 or inst.data.vred.elem == .f64) return error.TypeMismatch;
             if (inst.ty != inst.data.vred.elem.scalarType()) return error.TypeMismatch;
         },
         .undef => {

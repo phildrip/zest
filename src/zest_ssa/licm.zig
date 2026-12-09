@@ -799,6 +799,7 @@ fn isHoistablePureOp(inst: *const Inst) bool {
         .float_cast,
         .ptr_to_int,
         .int_to_ptr,
+        .vsplat,
         .vbin,
         .vreduce,
         => true,
@@ -1606,6 +1607,10 @@ fn remapClonedInst(
             const p = func.instPtr(new_iid);
             p.data.fcmp.a = mapInst(inst_map, p.data.fcmp.a);
             p.data.fcmp.b = mapInst(inst_map, p.data.fcmp.b);
+        },
+        .vsplat => {
+            const p = func.instPtr(new_iid);
+            p.data.vsplat.a = mapInst(inst_map, p.data.vsplat.a);
         },
         .vbin => {
             const p = func.instPtr(new_iid);

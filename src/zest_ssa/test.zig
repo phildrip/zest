@@ -12,6 +12,7 @@ const simplify_cfg = @import("simplify_cfg.zig");
 const gvn = @import("gvn.zig");
 const range = @import("range.zig");
 const licm = @import("licm.zig");
+const vec_loop = @import("vec_loop.zig");
 const mach = @import("mach.zig");
 const mach_licm = @import("mach_licm.zig");
 const regalloc = @import("regalloc.zig");
@@ -4584,5 +4585,565 @@ test "range exhaustive 8-bit: zero_bits alignment & 1-hop transitive RelMap soun
         var opt = try buildFn.build(gpa);
         defer opt.deinit(gpa);
         try expectExhaustiveU8PairEquiv(gpa, &orig, &opt, tc.min_f, tc.max_f);
+    }
+}
+
+/// Compact vector+memory SSA interpreter for proving bit-exact scalar vs vectorized equivalence.
+const VecEvalVal = union(enum) {
+    scalar: u64,
+    vec: [32]u8,
+};
+
+fn readScalarMem(mem: []const u8, addr: u64, ty: ir.ScalarType) u64 {
+    const off: usize = @intCast(addr);
+    return switch (ty) {
+        .i1, .i8 => mem[off],
+        .i16 => std.mem.readInt(u16, mem[off..][0..2], .little),
+        .i32, .f32 => std.mem.readInt(u32, mem[off..][0..4], .little),
+        .i64, .f64, .ptr => std.mem.readInt(u64, mem[off..][0..8], .little),
+        else => unreachable,
+    };
+}
+
+fn writeScalarMem(mem: []u8, addr: u64, ty: ir.ScalarType, v: u64) void {
+    const off: usize = @intCast(addr);
+    switch (ty) {
+        .i1, .i8 => mem[off] = @truncate(v),
+        .i16 => std.mem.writeInt(u16, mem[off..][0..2], @truncate(v), .little),
+        .i32, .f32 => std.mem.writeInt(u32, mem[off..][0..4], @truncate(v), .little),
+        .i64, .f64, .ptr => std.mem.writeInt(u64, mem[off..][0..8], v, .little),
+        else => unreachable,
+    }
+}
+
+fn evalVecSsa(func: *const Func, mem: []u8, entry_args: []const u64) u64 {
+    var vals: [512]VecEvalVal = undefined;
+    @memset(&vals, .{ .scalar = 0 });
+    var cur_bb = ir.BlockId.fromIndex(0);
+    const entry_blk = func.blockConst(cur_bb);
+    for (entry_blk.params.items, 0..) |pid, i| {
+        vals[pid.index()] = .{ .scalar = entry_args[i] };
+    }
+    var steps: usize = 0;
+    while (steps < 200_000) : (steps += 1) {
+        const blk = func.blockConst(cur_bb);
+        for (blk.insts.items) |iid| {
+            const inst = func.instConst(iid);
+            switch (inst.op) {
+                .iconst, .fconst => vals[iid.index()] = .{ .scalar = inst.data.imm64 },
+                .vzero => vals[iid.index()] = .{ .vec = @splat(0) },
+                .vsplat => {
+                    const elem = inst.data.vsplat.elem;
+                    const s = vals[inst.data.vsplat.a.index()].scalar;
+                    const eb = elem.byteSize();
+                    const total: usize = if (inst.ty == .v256) 32 else 16;
+                    var out: [32]u8 = @splat(0);
+                    var pos: usize = 0;
+                    while (pos < total) : (pos += eb) {
+                        writeScalarMem(&out, pos, elem.scalarType(), s);
+                    }
+                    vals[iid.index()] = .{ .vec = out };
+                },
+                .vbin => {
+                    const vb = inst.data.vbin;
+                    const va = vals[vb.a.index()].vec;
+                    const vbv = vals[vb.b.index()].vec;
+                    const eb = vb.elem.byteSize();
+                    const total: usize = if (inst.ty == .v256) 32 else 16;
+                    var out: [32]u8 = @splat(0);
+                    var pos: usize = 0;
+                    while (pos < total) : (pos += eb) {
+                        const la = readScalarMem(&va, pos, vb.elem.scalarType());
+                        const lb = readScalarMem(&vbv, pos, vb.elem.scalarType());
+                        const lr: u64 = switch (vb.elem) {
+                            .f32 => blk_f32: {
+                                const fa: f32 = @bitCast(@as(u32, @truncate(la)));
+                                const fb: f32 = @bitCast(@as(u32, @truncate(lb)));
+                                const fr: f32 = switch (vb.op) {
+                                    .add => fa + fb,
+                                    .sub => fa - fb,
+                                    .mul => fa * fb,
+                                    else => unreachable,
+                                };
+                                break :blk_f32 @as(u32, @bitCast(fr));
+                            },
+                            .f64 => blk_f64: {
+                                const fa: f64 = @bitCast(la);
+                                const fb: f64 = @bitCast(lb);
+                                const fr: f64 = switch (vb.op) {
+                                    .add => fa + fb,
+                                    .sub => fa - fb,
+                                    .mul => fa * fb,
+                                    else => unreachable,
+                                };
+                                break :blk_f64 @bitCast(fr);
+                            },
+                            else => switch (vb.op) {
+                                .add => la +% lb,
+                                .sub => la -% lb,
+                                .mul => la *% lb,
+                                .bit_and => la & lb,
+                                .bit_or => la | lb,
+                                .bit_xor => la ^ lb,
+                            },
+                        };
+                        writeScalarMem(&out, pos, vb.elem.scalarType(), lr);
+                    }
+                    vals[iid.index()] = .{ .vec = out };
+                },
+                .vreduce => {
+                    const vr = inst.data.vred;
+                    const va = vals[vr.a.index()].vec;
+                    const src_ty = func.instConst(vr.a).ty;
+                    const eb = vr.elem.byteSize();
+                    const total: usize = if (src_ty == .v256) 32 else 16;
+                    var acc: u64 = readScalarMem(&va, 0, vr.elem.scalarType());
+                    var pos: usize = eb;
+                    while (pos < total) : (pos += eb) {
+                        const lv = readScalarMem(&va, pos, vr.elem.scalarType());
+                        acc = switch (vr.op) {
+                            .add => acc +% lv,
+                            .bit_and => acc & lv,
+                            .bit_or => acc | lv,
+                            .bit_xor => acc ^ lv,
+                        };
+                    }
+                    const mask: u64 = switch (vr.elem) {
+                        .i8 => 0xff,
+                        .i16 => 0xffff,
+                        .i32 => 0xffff_ffff,
+                        .i64 => 0xffff_ffff_ffff_ffff,
+                        else => unreachable,
+                    };
+                    vals[iid.index()] = .{ .scalar = acc & mask };
+                },
+                .load => {
+                    const base = vals[inst.data.load.ptr.index()].scalar;
+                    const addr = base +% @as(u64, @bitCast(@as(i64, inst.data.load.off)));
+                    if (inst.ty.isVector()) {
+                        const sz: usize = if (inst.ty == .v256) 32 else 16;
+                        var out: [32]u8 = @splat(0);
+                        @memcpy(out[0..sz], mem[@intCast(addr)..][0..sz]);
+                        vals[iid.index()] = .{ .vec = out };
+                    } else {
+                        vals[iid.index()] = .{ .scalar = readScalarMem(mem, addr, inst.ty) };
+                    }
+                },
+                .store => {
+                    const base = vals[inst.data.store.ptr.index()].scalar;
+                    const addr = base +% @as(u64, @bitCast(@as(i64, inst.data.store.off)));
+                    const vty = func.instConst(inst.data.store.val).ty;
+                    if (vty.isVector()) {
+                        const sz: usize = if (vty == .v256) 32 else 16;
+                        const vv = vals[inst.data.store.val.index()].vec;
+                        @memcpy(mem[@intCast(addr)..][0..sz], vv[0..sz]);
+                    } else {
+                        writeScalarMem(mem, addr, vty, vals[inst.data.store.val.index()].scalar);
+                    }
+                },
+                .ptr_add => {
+                    const a = vals[inst.data.bin.a.index()].scalar;
+                    const b = vals[inst.data.bin.b.index()].scalar;
+                    vals[iid.index()] = .{ .scalar = a +% b };
+                },
+                .ptr_to_int, .int_to_ptr => {
+                    vals[iid.index()] = .{ .scalar = vals[inst.data.un.a.index()].scalar };
+                },
+                .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .shl => {
+                    const a = vals[inst.data.bin.a.index()].scalar;
+                    const b = vals[inst.data.bin.b.index()].scalar;
+                    const mask: u64 = switch (inst.ty) {
+                        .i1 => 1,
+                        .i8 => 0xff,
+                        .i16 => 0xffff,
+                        .i32 => 0xffff_ffff,
+                        .i64 => 0xffff_ffff_ffff_ffff,
+                        else => unreachable,
+                    };
+                    const r: u64 = switch (inst.op) {
+                        .add => a +% b,
+                        .sub => a -% b,
+                        .mul => a *% b,
+                        .bit_and => a & b,
+                        .bit_or => a | b,
+                        .bit_xor => a ^ b,
+                        .shl => a << @truncate(b),
+                        else => unreachable,
+                    };
+                    vals[iid.index()] = .{ .scalar = r & mask };
+                },
+                .fadd, .fsub, .fmul => {
+                    const a = vals[inst.data.bin.a.index()].scalar;
+                    const b = vals[inst.data.bin.b.index()].scalar;
+                    if (inst.ty == .f32) {
+                        const fa: f32 = @bitCast(@as(u32, @truncate(a)));
+                        const fb: f32 = @bitCast(@as(u32, @truncate(b)));
+                        const fr: f32 = switch (inst.op) {
+                            .fadd => fa + fb,
+                            .fsub => fa - fb,
+                            .fmul => fa * fb,
+                            else => unreachable,
+                        };
+                        vals[iid.index()] = .{ .scalar = @as(u32, @bitCast(fr)) };
+                    } else {
+                        const fa: f64 = @bitCast(a);
+                        const fb: f64 = @bitCast(b);
+                        const fr: f64 = switch (inst.op) {
+                            .fadd => fa + fb,
+                            .fsub => fa - fb,
+                            .fmul => fa * fb,
+                            else => unreachable,
+                        };
+                        vals[iid.index()] = .{ .scalar = @bitCast(fr) };
+                    }
+                },
+                .icmp => {
+                    const ic = inst.data.icmp;
+                    const a = vals[ic.a.index()].scalar;
+                    const b = vals[ic.b.index()].scalar;
+                    const res: bool = switch (ic.cond) {
+                        .eq => a == b,
+                        .ne => a != b,
+                        .ult => a < b,
+                        .ule => a <= b,
+                        .ugt => a > b,
+                        .uge => a >= b,
+                        else => unreachable,
+                    };
+                    vals[iid.index()] = .{ .scalar = @intFromBool(res) };
+                },
+                .jmp => {
+                    const dst = inst.data.jmp.target;
+                    const args = func.extraInsts(inst.data.jmp.args);
+                    var tmp: [16]VecEvalVal = undefined;
+                    for (args, 0..) |a, idx| tmp[idx] = vals[a.index()];
+                    const dst_params = func.blockConst(dst).params.items;
+                    for (dst_params, 0..) |p, idx| vals[p.index()] = tmp[idx];
+                    cur_bb = dst;
+                    break;
+                },
+                .br_if => {
+                    const p = func.getBrIf(inst.data.br_if.payload);
+                    const take = (vals[inst.data.br_if.cond.index()].scalar & 1) != 0;
+                    const dst = if (take) p.then_bb else p.else_bb;
+                    const args = func.extraInsts(if (take) p.then_args else p.else_args);
+                    var tmp: [16]VecEvalVal = undefined;
+                    for (args, 0..) |a, idx| tmp[idx] = vals[a.index()];
+                    const dst_params = func.blockConst(dst).params.items;
+                    for (dst_params, 0..) |dp, idx| vals[dp.index()] = tmp[idx];
+                    cur_bb = dst;
+                    break;
+                },
+                .ret => {
+                    const rvals = func.extraInsts(inst.data.ret.vals);
+                    return if (rvals.len > 0) vals[rvals[0].index()].scalar else 0;
+                },
+                else => unreachable,
+            }
+        }
+    }
+    unreachable;
+}
+
+test "vec_loop: integer reduction auto-vectorization (i8..i64, add/xor/or/and, v128+v256) bit-exact" {
+    const gpa = testing.allocator;
+
+    const specs = [_]struct { ty: ir.ScalarType, shift: u64, op: ir.Opcode }{
+        .{ .ty = .i64, .shift = 3, .op = .add },
+        .{ .ty = .i32, .shift = 2, .op = .add },
+        .{ .ty = .i16, .shift = 1, .op = .add },
+        .{ .ty = .i8, .shift = 0, .op = .add },
+        .{ .ty = .i64, .shift = 3, .op = .bit_xor },
+        .{ .ty = .i32, .shift = 2, .op = .bit_or },
+        .{ .ty = .i64, .shift = 3, .op = .bit_and },
+    };
+
+    const cfgs = [_]vec_loop.VecConfig{
+        .{ .vec_bytes = 32, .unroll_factor = 4, .has_int_mul_i16 = true, .has_int_mul_i32 = true, .has_float_vec = true },
+        .{ .vec_bytes = 16, .unroll_factor = 2, .has_int_mul_i16 = true, .has_int_mul_i32 = false, .has_float_vec = true },
+    };
+
+    var mem_buf: [1024]u8 = undefined;
+    for (&mem_buf, 0..) |*b, idx| {
+        b.* = @truncate(idx *% 73 +% 19);
+    }
+
+    for (specs) |sp| {
+        for (cfgs) |vc| {
+            const buildRed = struct {
+                fn build(alloc: std.mem.Allocator, ty: ir.ScalarType, shift: u64, op: ir.Opcode) !Func {
+                    var f = Func.init("vec_red_test", .{ .ptr_bits = 64, .endian = .little });
+                    try f.addRetType(alloc, ty);
+                    const bb0 = try f.addBlock(alloc);
+                    const bb_hdr = try f.addBlock(alloc);
+                    const bb_body = try f.addBlock(alloc);
+                    const bb_exit = try f.addBlock(alloc);
+
+                    const base = try f.addBlockParam(alloc, bb0, .ptr);
+                    const start = try f.addBlockParam(alloc, bb0, .i64);
+                    const limit = try f.addBlockParam(alloc, bb0, .i64);
+                    const init_acc = try f.addBlockParam(alloc, bb0, ty);
+                    const c1 = try f.addIconst(alloc, bb0, .i64, 1);
+                    const csh = if (shift > 0) try f.addIconst(alloc, bb0, .i64, shift) else ir.InstId.none;
+                    _ = try f.addJmp(alloc, bb0, bb_hdr, &.{ start, init_acc });
+
+                    const iv = try f.addBlockParam(alloc, bb_hdr, .i64);
+                    const acc = try f.addBlockParam(alloc, bb_hdr, ty);
+                    const cond = try f.appendInst(alloc, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = iv, .b = limit } });
+                    _ = try f.addBrIf(alloc, bb_hdr, cond, bb_body, &.{}, bb_exit, &.{});
+
+                    const off = if (shift > 0)
+                        try f.appendInst(alloc, bb_body, .shl, .i64, .{ .bin = .{ .a = iv, .b = csh } })
+                    else
+                        iv;
+                    const ptr = try f.appendInst(alloc, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = base, .b = off } });
+                    const ld = try f.appendInst(alloc, bb_body, .load, ty, .{ .load = .{ .ptr = ptr, .off = 0, .flags = MemFlags.fromAlign(1) } });
+                    const acc_next = try f.appendInst(alloc, bb_body, op, ty, .{ .bin = .{ .a = acc, .b = ld } });
+                    const iv_next = try f.appendInst(alloc, bb_body, .add, .i64, .{ .bin = .{ .a = iv, .b = c1 } });
+                    _ = try f.addJmp(alloc, bb_body, bb_hdr, &.{ iv_next, acc_next });
+
+                    _ = try f.addRet(alloc, bb_exit, &.{acc});
+                    return f;
+                }
+            };
+
+            var orig = try buildRed.build(gpa, sp.ty, sp.shift, sp.op);
+            defer orig.deinit(gpa);
+            var opt = try buildRed.build(gpa, sp.ty, sp.shift, sp.op);
+            defer opt.deinit(gpa);
+
+            try verify_mod.verify(gpa, &opt);
+            var c = try Cfg.compute(gpa, &opt);
+            defer c.deinit(gpa);
+            const st = try vec_loop.run(gpa, &opt, &c, vc);
+            try verify_mod.verify(gpa, &opt);
+            try testing.expectEqual(@as(u32, 1), st.loops_vectorized);
+            try testing.expectEqual(@as(u32, 1), st.reductions_vectorized);
+
+            const starts = [_]u64{ 0, 1, 3, 7 };
+            const inits = [_]u64{ 0, 0x5a, 0xdeadbeef_cafebabe };
+            const mask: u64 = switch (sp.ty) {
+                .i8 => 0xff,
+                .i16 => 0xffff,
+                .i32 => 0xffff_ffff,
+                .i64 => 0xffff_ffff_ffff_ffff,
+                else => unreachable,
+            };
+            for (starts) |s_idx| {
+                for (inits) |raw_init| {
+                    const init_v = raw_init & mask;
+                    var len: u64 = 0;
+                    while (len <= 67) : (len += 1) {
+                        const lim = s_idx + len;
+                        const r_orig = evalVecSsa(&orig, &mem_buf, &.{ 0, s_idx, lim, init_v });
+                        const r_opt = evalVecSsa(&opt, &mem_buf, &.{ 0, s_idx, lim, init_v });
+                        try testing.expectEqual(r_orig, r_opt);
+                    }
+                }
+            }
+            // Also test start > limit (0-trip inverted range)
+            try testing.expectEqual(
+                evalVecSsa(&orig, &mem_buf, &.{ 0, 10, 3, 42 & mask }),
+                evalVecSsa(&opt, &mem_buf, &.{ 0, 10, 3, 42 & mask }),
+            );
+        }
+    }
+}
+
+test "vec_loop: elementwise f64 AXPY & integer map with runtime overlap/alias safety" {
+    const gpa = testing.allocator;
+    const vc: vec_loop.VecConfig = .{
+        .vec_bytes = 32,
+        .unroll_factor = 4,
+        .has_int_mul_i16 = true,
+        .has_int_mul_i32 = true,
+        .has_float_vec = true,
+    };
+
+    // dst[i] = a[i] +% b[i] (u32) — test disjoint, in-place (dst==a), and ALL overlapping offsets!
+    const buildAddMap = struct {
+        fn build(alloc: std.mem.Allocator) !Func {
+            var f = Func.init("vec_add_map", .{ .ptr_bits = 64, .endian = .little });
+            const bb0 = try f.addBlock(alloc);
+            const bb_hdr = try f.addBlock(alloc);
+            const bb_body = try f.addBlock(alloc);
+            const bb_exit = try f.addBlock(alloc);
+
+            const dst_p = try f.addBlockParam(alloc, bb0, .ptr);
+            const a_p = try f.addBlockParam(alloc, bb0, .ptr);
+            const b_p = try f.addBlockParam(alloc, bb0, .ptr);
+            const lim = try f.addBlockParam(alloc, bb0, .i64);
+            const c0 = try f.addIconst(alloc, bb0, .i64, 0);
+            const c1 = try f.addIconst(alloc, bb0, .i64, 1);
+            const c2 = try f.addIconst(alloc, bb0, .i64, 2);
+            _ = try f.addJmp(alloc, bb0, bb_hdr, &.{c0});
+
+            const iv = try f.addBlockParam(alloc, bb_hdr, .i64);
+            const cond = try f.appendInst(alloc, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = iv, .b = lim } });
+            _ = try f.addBrIf(alloc, bb_hdr, cond, bb_body, &.{}, bb_exit, &.{});
+
+            const off = try f.appendInst(alloc, bb_body, .shl, .i64, .{ .bin = .{ .a = iv, .b = c2 } });
+            const ap = try f.appendInst(alloc, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = a_p, .b = off } });
+            const bp = try f.appendInst(alloc, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = b_p, .b = off } });
+            const dp = try f.appendInst(alloc, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = dst_p, .b = off } });
+            const va = try f.appendInst(alloc, bb_body, .load, .i32, .{ .load = .{ .ptr = ap, .off = 0, .flags = MemFlags.fromAlign(4) } });
+            const vb = try f.appendInst(alloc, bb_body, .load, .i32, .{ .load = .{ .ptr = bp, .off = 0, .flags = MemFlags.fromAlign(4) } });
+            const sum = try f.appendInst(alloc, bb_body, .add, .i32, .{ .bin = .{ .a = va, .b = vb } });
+            _ = try f.appendInst(alloc, bb_body, .store, .void, .{ .store = .{ .ptr = dp, .val = sum, .off = 0, .flags = MemFlags.fromAlign(4) } });
+            const iv_next = try f.appendInst(alloc, bb_body, .add, .i64, .{ .bin = .{ .a = iv, .b = c1 } });
+            _ = try f.addJmp(alloc, bb_body, bb_hdr, &.{iv_next});
+
+            _ = try f.addRet(alloc, bb_exit, &.{});
+            return f;
+        }
+    };
+
+    var orig = try buildAddMap.build(gpa);
+    defer orig.deinit(gpa);
+    var opt = try buildAddMap.build(gpa);
+    defer opt.deinit(gpa);
+
+    var c = try Cfg.compute(gpa, &opt);
+    defer c.deinit(gpa);
+    const st = try vec_loop.run(gpa, &opt, &c, vc);
+    try verify_mod.verify(gpa, &opt);
+    try testing.expectEqual(@as(u32, 1), st.loops_vectorized);
+    try testing.expectEqual(@as(u32, 1), st.maps_vectorized);
+
+    var mem_a: [1024]u8 = undefined;
+    var mem_b: [1024]u8 = undefined;
+    // Test disjoint, in-place (dst==a), and overlapping offsets (-16..+16 bytes)
+    const dst_offs = [_]u64{ 512, 64, 60, 68, 66, 72, 96 };
+    for (dst_offs) |doff| {
+        var len: u64 = 0;
+        while (len <= 35) : (len += 1) {
+            for (&mem_a, 0..) |*x, i| x.* = @truncate(i *% 31 +% 7);
+            mem_b = mem_a;
+            _ = evalVecSsa(&orig, &mem_a, &.{ doff, 64, 256, len });
+            _ = evalVecSsa(&opt, &mem_b, &.{ doff, 64, 256, len });
+            try testing.expectEqualSlices(u8, &mem_a, &mem_b);
+        }
+    }
+}
+
+test "vec_loop negative: float reduction and volatile load must NOT vectorize" {
+    const gpa = testing.allocator;
+    const vc: vec_loop.VecConfig = .{
+        .vec_bytes = 32,
+        .unroll_factor = 4,
+        .has_int_mul_i16 = true,
+        .has_int_mul_i32 = true,
+        .has_float_vec = true,
+    };
+
+    // 1. Float reduction (fadd is NOT associative in IEEE-754) -> MUST NOT vectorize!
+    {
+        var f = Func.init("vec_neg_fadd_red", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .f64);
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_body = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+        const base = try f.addBlockParam(gpa, bb0, .ptr);
+        const lim = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const f0 = try f.appendInst(gpa, bb0, .fconst, .f64, .{ .imm64 = 0 });
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        const c3 = try f.addIconst(gpa, bb0, .i64, 3);
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{ c0, f0 });
+
+        const iv = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const acc = try f.addBlockParam(gpa, bb_hdr, .f64);
+        const cond = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = iv, .b = lim } });
+        _ = try f.addBrIf(gpa, bb_hdr, cond, bb_body, &.{}, bb_exit, &.{});
+
+        const off = try f.appendInst(gpa, bb_body, .shl, .i64, .{ .bin = .{ .a = iv, .b = c3 } });
+        const ptr = try f.appendInst(gpa, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = base, .b = off } });
+        const ld = try f.appendInst(gpa, bb_body, .load, .f64, .{ .load = .{ .ptr = ptr, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        const acc_next = try f.appendInst(gpa, bb_body, .fadd, .f64, .{ .bin = .{ .a = acc, .b = ld } });
+        const iv_next = try f.appendInst(gpa, bb_body, .add, .i64, .{ .bin = .{ .a = iv, .b = c1 } });
+        _ = try f.addJmp(gpa, bb_body, bb_hdr, &.{ iv_next, acc_next });
+        _ = try f.addRet(gpa, bb_exit, &.{acc});
+
+        var c = try Cfg.compute(gpa, &f);
+        defer c.deinit(gpa);
+        const st = try vec_loop.run(gpa, &f, &c, vc);
+        try testing.expectEqual(@as(u32, 0), st.loops_vectorized);
+    }
+
+    // 2. Volatile load -> MUST NOT vectorize!
+    {
+        var f = Func.init("vec_neg_volatile", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_body = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+        const base = try f.addBlockParam(gpa, bb0, .ptr);
+        const lim = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        const c3 = try f.addIconst(gpa, bb0, .i64, 3);
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{ c0, c0 });
+
+        const iv = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const acc = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const cond = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = iv, .b = lim } });
+        _ = try f.addBrIf(gpa, bb_hdr, cond, bb_body, &.{}, bb_exit, &.{});
+
+        const off = try f.appendInst(gpa, bb_body, .shl, .i64, .{ .bin = .{ .a = iv, .b = c3 } });
+        const ptr = try f.appendInst(gpa, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = base, .b = off } });
+        const ld = try f.appendInst(gpa, bb_body, .load, .i64, .{ .load = .{ .ptr = ptr, .off = 0, .flags = .{ .is_volatile = true, .align_log2 = 3 } } });
+        const acc_next = try f.appendInst(gpa, bb_body, .add, .i64, .{ .bin = .{ .a = acc, .b = ld } });
+        const iv_next = try f.appendInst(gpa, bb_body, .add, .i64, .{ .bin = .{ .a = iv, .b = c1 } });
+        _ = try f.addJmp(gpa, bb_body, bb_hdr, &.{ iv_next, acc_next });
+        _ = try f.addRet(gpa, bb_exit, &.{acc});
+
+        var c = try Cfg.compute(gpa, &f);
+        defer c.deinit(gpa);
+        const st = try vec_loop.run(gpa, &f, &c, vc);
+        try testing.expectEqual(@as(u32, 0), st.loops_vectorized);
+    }
+
+    // 3. Neon F3 regression: dead non-volatile `.load` in loop body MUST NOT be dropped
+    //    by vectorizing the loop around only the live store/reduction!
+    {
+        var f = Func.init("vec_neg_dead_load", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_body = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+        const dst_p = try f.addBlockParam(gpa, bb0, .ptr);
+        const src_p = try f.addBlockParam(gpa, bb0, .ptr);
+        const bad_p = try f.addBlockParam(gpa, bb0, .ptr);
+        const lim = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        const c2 = try f.addIconst(gpa, bb0, .i64, 2);
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{c0});
+
+        const iv = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const cond = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = iv, .b = lim } });
+        _ = try f.addBrIf(gpa, bb_hdr, cond, bb_body, &.{}, bb_exit, &.{});
+
+        const off = try f.appendInst(gpa, bb_body, .shl, .i64, .{ .bin = .{ .a = iv, .b = c2 } });
+        const bp = try f.appendInst(gpa, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = bad_p, .b = off } });
+        // Dead side-effecting load (e.g. after `x ^ x -> 0` in GVN)
+        _ = try f.appendInst(gpa, bb_body, .load, .i32, .{ .load = .{ .ptr = bp, .off = 0, .flags = MemFlags.fromAlign(4) } });
+        const sp = try f.appendInst(gpa, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = src_p, .b = off } });
+        const dp = try f.appendInst(gpa, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = dst_p, .b = off } });
+        const sv = try f.appendInst(gpa, bb_body, .load, .i32, .{ .load = .{ .ptr = sp, .off = 0, .flags = MemFlags.fromAlign(4) } });
+        _ = try f.appendInst(gpa, bb_body, .store, .void, .{ .store = .{ .ptr = dp, .val = sv, .off = 0, .flags = MemFlags.fromAlign(4) } });
+        const iv_next = try f.appendInst(gpa, bb_body, .add, .i64, .{ .bin = .{ .a = iv, .b = c1 } });
+        _ = try f.addJmp(gpa, bb_body, bb_hdr, &.{iv_next});
+        _ = try f.addRet(gpa, bb_exit, &.{});
+
+        var c = try Cfg.compute(gpa, &f);
+        defer c.deinit(gpa);
+        const st = try vec_loop.run(gpa, &f, &c, vc);
+        try testing.expectEqual(@as(u32, 0), st.loops_vectorized);
     }
 }

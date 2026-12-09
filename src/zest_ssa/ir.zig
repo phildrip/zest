@@ -293,6 +293,7 @@ pub const VecElem = enum(u8) {
 pub const VecBinOp = enum(u8) {
     add,
     sub,
+    mul,
     bit_and,
     bit_or,
     bit_xor,
@@ -366,6 +367,7 @@ pub const Opcode = enum(u8) {
 
     // SIMD vectors (v128 / v256)
     vzero,
+    vsplat,
     vbin,
     vreduce,
 
@@ -468,6 +470,7 @@ pub const InstData = union {
     bin: struct { a: InstId, b: InstId },
     icmp: struct { cond: ICmpCond, a: InstId, b: InstId },
     fcmp: struct { cond: FCmpCond, a: InstId, b: InstId },
+    vsplat: struct { elem: VecElem, a: InstId },
     vbin: struct { op: VecBinOp, elem: VecElem, a: InstId, b: InstId },
     vred: struct { op: VecRedOp, elem: VecElem, a: InstId },
     select: struct { cond: InstId, t: InstId, f: InstId },
@@ -861,6 +864,7 @@ pub const Func = struct {
                 try cb(ctx, inst.data.fcmp.a);
                 try cb(ctx, inst.data.fcmp.b);
             },
+            .vsplat => try cb(ctx, inst.data.vsplat.a),
             .vbin => {
                 try cb(ctx, inst.data.vbin.a);
                 try cb(ctx, inst.data.vbin.b);

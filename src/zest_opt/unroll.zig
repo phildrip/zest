@@ -495,6 +495,47 @@ const UnrollCtx = struct {
         return false;
     }
 
+    fn isSimpleElementwiseStoreLoop(
+        uctx: *const UnrollCtx,
+        i_alloc: Air.Inst.Index,
+        inc_store: Air.Inst.Index,
+        iter_body: []const Air.Inst.Index,
+    ) bool {
+        _ = i_alloc;
+        const zcu = uctx.zcu;
+        const ip = &zcu.intern_pool;
+        const tags = uctx.air.instructions.items(.tag);
+        const datas = uctx.air.instructions.items(.data);
+        var data_stores: usize = 0;
+        for (iter_body) |inst| {
+            if (inst == inc_store) continue;
+            const tag = tags[@backingInt(inst)];
+            switch (tag) {
+                .cond_br, .switch_br, .loop_switch_br, .block, .dbg_inline_block, .call, .call_always_tail, .call_never_tail, .call_never_inline => return false,
+                .store, .store_safe => {
+                    const bin = datas[@backingInt(inst)].bin_op;
+                    const vty = uctx.air.typeOf(bin.rhs, ip);
+                    const ok_ty = switch (vty.zigTypeTag(zcu)) {
+                        .int => blk: {
+                            const b = vty.intInfo(zcu).bits;
+                            break :blk b == 8 or b == 16 or b == 32 or b == 64;
+                        },
+                        .float => blk: {
+                            const b = vty.floatBits(zcu.getTarget());
+                            break :blk b == 32 or b == 64;
+                        },
+                        else => false,
+                    };
+                    if (!ok_ty) return false;
+                    data_stores += 1;
+                    if (data_stores > 1) return false;
+                },
+                else => {},
+            }
+        }
+        return data_stores == 1;
+    }
+
     fn detectVecReduction(
         uctx: *const UnrollCtx,
         i_alloc: Air.Inst.Index,
@@ -1230,6 +1271,20 @@ const UnrollCtx = struct {
             uctx.detectVecReduction(i_alloc, inc_store, header_insts, iter_body_copy, reds[0])
         else
             null;
+
+        // When ZestSSA is active, leave vectorizable reductions and simple branchless
+        // elementwise store maps un-unrolled at AIR level so `zest_ssa/vec_loop.zig`
+        // can emit full 4x-unrolled AVX2/SSE2 vector loops after `range` & `licm`.
+        const ssa_enabled = if (zcu.comp.environ_map.get("ZEST_SSA")) |v|
+            !std.mem.eql(u8, v, "0")
+        else
+            true;
+        if (ssa_enabled and zcu.getTarget().cpu.arch == .x86_64) {
+            if (vec_red_opt != null) return false;
+            if (num_reds == 0 and uctx.isSimpleElementwiseStoreLoop(i_alloc, inc_store, iter_body_copy)) {
+                return false;
+            }
+        }
 
         const orig_inst_len = uctx.air_instructions.len;
         const base_map = try uctx.gpa.alloc(Air.Inst.Ref, orig_inst_len);

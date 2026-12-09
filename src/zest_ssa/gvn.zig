@@ -55,6 +55,7 @@ fn isPureForGvn(op: Opcode) bool {
         .iconst,
         .fconst,
         .vzero,
+        .vsplat,
         .vbin,
         .vreduce,
         .stack_addr,
@@ -131,11 +132,17 @@ fn makeGvnKey(inst: *const Inst) ?GvnKey {
     return switch (inst.op) {
         .iconst, .fconst => .{ .op = inst.op, .ty = inst.ty, .a = inst.data.imm64 },
         .vzero => .{ .op = .vzero, .ty = inst.ty },
+        .vsplat => .{
+            .op = .vsplat,
+            .ty = inst.ty,
+            .extra = @backingInt(inst.data.vsplat.elem),
+            .a = inst.data.vsplat.a.index(),
+        },
         .vbin => blk: {
             var a = inst.data.vbin.a.index();
             var b = inst.data.vbin.b.index();
             const is_comm = switch (inst.data.vbin.op) {
-                .add, .bit_and, .bit_or, .bit_xor => true,
+                .add, .mul, .bit_and, .bit_or, .bit_xor => true,
                 .sub => false,
             };
             if (is_comm and a > b) std.mem.swap(u32, &a, &b);

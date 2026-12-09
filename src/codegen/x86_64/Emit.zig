@@ -192,6 +192,12 @@ fn maxMirInstBytes(mir: Mir, mi: Mir.Inst) ?u32 {
     };
 }
 
+fn loopAlignMask(emit: *const Emit) u32 {
+    if (emit.lower.target.cpu.arch != .x86_64) return 0;
+    const opt_mode = emit.bin_file.comp.root_mod.optimize_mode;
+    return if (opt_mode == .fast or opt_mode == .safe) 31 else 15;
+}
+
 fn canUseShortJump(
     emit: *const Emit,
     mir_index: Mir.Inst.Index,
@@ -205,15 +211,16 @@ fn canUseShortJump(
         return disp >= -128 and disp <= 127;
     }
     if (target - mir_index > 40) return false;
+    const max_align_pad = loopAlignMask(emit);
     var bound: u32 = 0;
     var k: Mir.Inst.Index = mir_index + 1;
     while (k < target) : (k += 1) {
-        if (loop_headers.isSet(k)) bound += 15;
+        if (loop_headers.isSet(k)) bound += max_align_pad;
         const step = maxMirInstBytes(emit.lower.mir, emit.lower.mir.instructions.get(k)) orelse return false;
         bound += step;
         if (bound > 127) return false;
     }
-    if (loop_headers.isSet(target)) bound += 15;
+    if (loop_headers.isSet(target)) bound += max_align_pad;
     return bound <= 127;
 }
 
@@ -330,9 +337,12 @@ pub fn emitMir(emit: *Emit) Error!void {
     var after_uncond_jmp = false;
     for (0..mir_len) |mir_i| {
         const mir_index: Mir.Inst.Index = @intCast(mir_i);
-        if (loop_headers.isSet(mir_index) and emit.lower.target.cpu.arch == .x86_64) {
-            const pad = (16 - (emit.w.end & 15)) & 15;
-            if (pad > 0) try emitAlignNops(emit, pad);
+        if (loop_headers.isSet(mir_index)) {
+            const align_mask: usize = loopAlignMask(emit);
+            if (align_mask > 0) {
+                const pad = ((align_mask + 1) - (emit.w.end & align_mask)) & align_mask;
+                if (pad > 0) try emitAlignNops(emit, pad);
+            }
         }
         emit.code_offset_mapping.items[mir_index] = @intCast(emit.w.end);
         if (jump_targets.isSet(mir_index)) after_uncond_jmp = false;

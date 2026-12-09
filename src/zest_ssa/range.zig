@@ -870,6 +870,79 @@ const Ctx = struct {
         };
     }
 
+    fn recordMinSelectRels(self: *Ctx, dst_id: InstId, cur_id: InstId, is_signed: bool, depth: u32) Allocator.Error!void {
+        if (depth >= 8) return;
+        const ci = self.func.instConst(cur_id);
+        if (ci.op != .select) return;
+        const cond = self.func.instConst(ci.data.select.cond);
+        if (cond.op != .icmp) return;
+        const t = ci.data.select.t;
+        const f = ci.data.select.f;
+        const ic = cond.data.icmp;
+        const matched = if (is_signed) switch (ic.cond) {
+            .slt, .sle => ic.a == t and ic.b == f,
+            .sgt, .sge => ic.b == t and ic.a == f,
+            else => false,
+        } else switch (ic.cond) {
+            .ult, .ule => ic.a == t and ic.b == f,
+            .ugt, .uge => ic.b == t and ic.a == f,
+            else => false,
+        };
+        if (!matched) return;
+        const rel: ICmpCond = if (is_signed) .sle else .ule;
+        try self.addRel(dst_id, t, rel);
+        try self.addRel(dst_id, f, rel);
+        try self.recordMinSelectRels(dst_id, t, is_signed, depth + 1);
+        try self.recordMinSelectRels(dst_id, f, is_signed, depth + 1);
+    }
+
+    fn recordMinMaxSelectRels(self: *Ctx, dst_id: InstId) Allocator.Error!void {
+        const ci = self.func.instConst(dst_id);
+        if (ci.op != .select) return;
+        const cond = self.func.instConst(ci.data.select.cond);
+        if (cond.op != .icmp) return;
+        const t = ci.data.select.t;
+        const f = ci.data.select.f;
+        const ic = cond.data.icmp;
+        const is_umin = switch (ic.cond) {
+            .ult, .ule => ic.a == t and ic.b == f,
+            .ugt, .uge => ic.b == t and ic.a == f,
+            else => false,
+        };
+        if (is_umin) {
+            try self.recordMinSelectRels(dst_id, dst_id, false, 0);
+            return;
+        }
+        const is_smin = switch (ic.cond) {
+            .slt, .sle => ic.a == t and ic.b == f,
+            .sgt, .sge => ic.b == t and ic.a == f,
+            else => false,
+        };
+        if (is_smin) {
+            try self.recordMinSelectRels(dst_id, dst_id, true, 0);
+            return;
+        }
+        const is_umax = switch (ic.cond) {
+            .ugt, .uge => ic.a == t and ic.b == f,
+            .ult, .ule => ic.b == t and ic.a == f,
+            else => false,
+        };
+        if (is_umax) {
+            try self.addRel(dst_id, t, .uge);
+            try self.addRel(dst_id, f, .uge);
+            return;
+        }
+        const is_smax = switch (ic.cond) {
+            .sgt, .sge => ic.a == t and ic.b == f,
+            .slt, .sle => ic.b == t and ic.a == f,
+            else => false,
+        };
+        if (is_smax) {
+            try self.addRel(dst_id, t, .sge);
+            try self.addRel(dst_id, f, .sge);
+        }
+    }
+
     fn computeInstRange(self: *const Ctx, inst: *const Inst) IntRange {
         const bits = intOrPtrBits(inst.ty, self.func.target);
         if (bits == 0 or bits > 64) return .{};
@@ -1054,6 +1127,9 @@ const Ctx = struct {
                     const zb = self.computeInstZeroBits(inst);
                     if (zb != 0) {
                         try self.addZeroBits(iid, zb);
+                    }
+                    if (inst.op == .select and inst.ty.isInt()) {
+                        try self.recordMinMaxSelectRels(iid);
                     }
                 },
             }

@@ -159,6 +159,10 @@ pub fn writeInst(w: *std.Io.Writer, func: *const Func, iid: InstId) std.Io.Write
         .iconst => try w.print(" {d}", .{inst.data.imm64}),
         .fconst => try w.print(" 0x{x}", .{inst.data.imm64}),
         .vzero, .undef, .trap, .unreach => {},
+        .vsplat => {
+            try w.print(" .{s} ", .{@tagName(inst.data.vsplat.elem)});
+            try writeInstId(w, inst.data.vsplat.a);
+        },
         .vbin => {
             try w.print(" {s}.{s} ", .{ @tagName(inst.data.vbin.op), @tagName(inst.data.vbin.elem) });
             try writeInstId(w, inst.data.vbin.a);

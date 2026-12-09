@@ -1089,6 +1089,9 @@ fn rewriteInstOperands(func: *Func, iid: InstId, map: []const InstId) void {
             inst.data.fcmp.a = replaceId(map, inst.data.fcmp.a);
             inst.data.fcmp.b = replaceId(map, inst.data.fcmp.b);
         },
+        .vsplat => {
+            inst.data.vsplat.a = replaceId(map, inst.data.vsplat.a);
+        },
         .vbin => {
             inst.data.vbin.a = replaceId(map, inst.data.vbin.a);
             inst.data.vbin.b = replaceId(map, inst.data.vbin.b);

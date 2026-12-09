@@ -117,7 +117,10 @@ pub const X86Op = enum(u16) {
 
     // SIMD vectors (v128 SSE2 / v256 AVX2)
     vzero,
+    vsplat,
     vbin,
+    vbin_mem, // def0(v256) = vbin(use0(v256), [use1(base) + disp])
+    vbin_sib, // def0(v256) = vbin(use0(v256), [use1(base) + use2(idx)*scale + disp])
     vreduce,
 
     // Comparisons & select
@@ -178,12 +181,19 @@ pub const BrTableData = struct {
     cases_len: u32,
 };
 
+pub const VecMemOp = struct {
+    vop: ir.VecBinOp,
+    elem: ir.VecElem,
+    mem: MemOp,
+};
+
 pub const IselOptions = struct {
     any_error_tracing: bool = false,
     has_lzcnt: bool = false,
     has_bmi: bool = false,
     has_bmi2: bool = false,
     has_popcnt: bool = false,
+    has_sse4_1: bool = false,
     has_avx: bool = false,
     has_avx2: bool = false,
     needs_stack_probe: bool = false,
@@ -193,6 +203,7 @@ pub const IselResult = struct {
     vfunc: mach.VFunc,
     imms64: std.ArrayListUnmanaged(u64) = .empty,
     mem_ops: std.ArrayListUnmanaged(MemOp) = .empty,
+    vbin_mem_ops: std.ArrayListUnmanaged(VecMemOp) = .empty,
     cmp_ops: std.ArrayListUnmanaged(CmpOp) = .empty,
     cast_ops: std.ArrayListUnmanaged(CastOp) = .empty,
     br_tables: std.ArrayListUnmanaged(BrTableData) = .empty,
@@ -206,6 +217,7 @@ pub const IselResult = struct {
         self.vfunc.deinit(gpa);
         self.imms64.deinit(gpa);
         self.mem_ops.deinit(gpa);
+        self.vbin_mem_ops.deinit(gpa);
         self.cmp_ops.deinit(gpa);
         self.cast_ops.deinit(gpa);
         self.br_tables.deinit(gpa);
@@ -232,6 +244,25 @@ fn scalarByteSize(ty: ScalarType) ?u8 {
         .v128 => 16,
         .v256 => 32,
         .void, .i128 => null,
+    };
+}
+
+fn isVbinSupported(op: ir.VecBinOp, elem: ir.VecElem, ty: ScalarType, opts: IselOptions) bool {
+    if (ty == .v256 and !opts.has_avx2) return false;
+    return switch (elem) {
+        .f32, .f64 => switch (op) {
+            .add, .sub, .mul => true,
+            else => false,
+        },
+        .i8, .i64 => switch (op) {
+            .add, .sub, .bit_and, .bit_or, .bit_xor => true,
+            .mul => false,
+        },
+        .i16 => true,
+        .i32 => switch (op) {
+            .add, .sub, .bit_and, .bit_or, .bit_xor => true,
+            .mul => ty == .v256 or opts.has_sse4_1,
+        },
     };
 }
 
@@ -483,6 +514,69 @@ pub fn select(
         }
     }
 
+    // AVX2 `vbin(reg, load256)` memory-operand fusion (VEX 256-bit loads do NOT require alignment!).
+    const fused_vbin_load = try gpa.alloc(bool, num_insts);
+    defer gpa.free(fused_vbin_load);
+    @memset(fused_vbin_load, false);
+    const vbin_fused_mem = try gpa.alloc(InstId, num_insts);
+    defer gpa.free(vbin_fused_mem);
+    @memset(vbin_fused_mem, .none);
+
+    if (opts.has_avx2) {
+        for (cfg.rpo) |bid| {
+            const blk = func.blockConst(bid);
+            const insts = blk.insts.items;
+            for (insts, 0..) |iid, cur_pos| {
+                const inst = func.instConst(iid);
+                if (inst.op != .vbin or inst.ty != .v256) continue;
+                const vb = inst.data.vbin;
+                if (!isVbinSupported(vb.op, vb.elem, .v256, opts)) continue;
+                const is_comm = vb.op != .sub;
+                const cands: [2]InstId = if (is_comm) .{ vb.b, vb.a } else .{ vb.b, .none };
+                for (cands) |cand_id| {
+                    if (cand_id == .none) continue;
+                    const ci_ld = func.instConst(cand_id);
+                    if (ci_ld.op != .load or ci_ld.ty != .v256 or ci_ld.block != bid) continue;
+                    if (use_counts[cand_id.index()] != 1) continue;
+                    if (ci_ld.data.load.flags.is_volatile or ci_ld.data.load.flags.is_atomic) continue;
+                    if (fused_zext_load[cand_id.index()] or fused_cmp_load[cand_id.index()] or fused_vbin_load[cand_id.index()]) continue;
+                    if (matchMemAddr(func, ci_ld.data.load.ptr, ci_ld.data.load.off) == .stack) continue;
+                    var cand_pos: ?usize = null;
+                    for (insts[0..cur_pos], 0..) |bi_id, bi_idx| {
+                        if (bi_id == cand_id) {
+                            cand_pos = bi_idx;
+                            break;
+                        }
+                    }
+                    if (cand_pos) |pos| {
+                        var safe = true;
+                        for (insts[pos + 1 .. cur_pos]) |mid_id| {
+                            const mid = func.instConst(mid_id);
+                            switch (mid.op) {
+                                .store, .memcpy, .memmove, .memset, .call, .call_indirect, .call_ret2, .div_u, .div_s, .rem_u, .rem_s, .float_to_int_s, .float_to_int_u, .trap, .unreach => {
+                                    safe = false;
+                                    break;
+                                },
+                                .load => {
+                                    if (mid.data.load.flags.is_volatile or mid.data.load.flags.is_atomic) {
+                                        safe = false;
+                                        break;
+                                    }
+                                },
+                                else => {},
+                            }
+                        }
+                        if (safe) {
+                            fused_vbin_load[cand_id.index()] = true;
+                            vbin_fused_mem[iid.index()] = cand_id;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Backward demand worklist: compute the exact set of SSA instructions whose VRegs
     // are actually needed after immediate folding, stack_addr folding, SIB fusion,
     // cmp->br_if fusion, and zext(load) fusion. Dead constants/addresses are elided!
@@ -546,8 +640,9 @@ pub fn select(
                     .trap,
                     .unreach,
                     => true,
-                    .load => !fused_zext_load[iid.index()] and !fused_cmp_load[iid.index()],
+                    .load => !fused_zext_load[iid.index()] and !fused_cmp_load[iid.index()] and !fused_vbin_load[iid.index()],
                     .zext => fused_zext_load[inst.data.un.a.index()],
+                    .vbin => vbin_fused_mem[iid.index()] != .none,
                     else => false,
                 };
                 if (is_root) try dh.mark(iid);
@@ -643,6 +738,18 @@ pub fn select(
                     for (func.extraInsts(br.then_args)) |a| try dh.mark(a);
                     for (func.extraInsts(br.else_args)) |a| try dh.mark(a);
                 },
+                .vbin => {
+                    const fused_ld = vbin_fused_mem[iid.index()];
+                    if (fused_ld != .none) {
+                        const other = if (inst.data.vbin.a == fused_ld) inst.data.vbin.b else inst.data.vbin.a;
+                        try dh.mark(other);
+                        const ld = func.instConst(fused_ld);
+                        try dh.markAddr(func, ld.data.load.ptr, ld.data.load.off);
+                    } else {
+                        try dh.mark(inst.data.vbin.a);
+                        try dh.mark(inst.data.vbin.b);
+                    }
+                },
                 else => {
                     try func.forEachOperand(inst, &dh, Allocator.Error, DemandHelper.mark);
                 },
@@ -654,7 +761,7 @@ pub fn select(
     for (cfg.rpo) |bid| {
         const blk = func.blockConst(bid);
         for (blk.insts.items) |iid| {
-            if (!needed[iid.index()] or fused_cmp[iid.index()] or fused_zext_load[iid.index()] or fused_cmp_load[iid.index()]) continue;
+            if (!needed[iid.index()] or fused_cmp[iid.index()] or fused_zext_load[iid.index()] or fused_cmp_load[iid.index()] or fused_vbin_load[iid.index()]) continue;
             const inst = func.instConst(iid);
             if (inst.ty == .void) continue;
             if (inst.ty == .v256 and !opts.has_avx2) return error.Unsupported;
@@ -707,6 +814,7 @@ pub fn select(
         .fused_cmp = fused_cmp,
         .fused_zext_load = fused_zext_load,
         .fused_cmp_load = fused_cmp_load,
+        .vbin_fused_mem = vbin_fused_mem,
         .fused_mul_partner = fused_mul_partner,
         .opts = opts,
     };
@@ -717,7 +825,7 @@ pub fn select(
         var ii: usize = 0;
         while (ii < blk.insts.items.len) : (ii += 1) {
             const iid = blk.insts.items[ii];
-            if (!needed[iid.index()] or fused_cmp[iid.index()] or fused_zext_load[iid.index()] or fused_cmp_load[iid.index()] or fused_mul_skip[iid.index()]) continue;
+            if (!needed[iid.index()] or fused_cmp[iid.index()] or fused_zext_load[iid.index()] or fused_cmp_load[iid.index()] or fused_vbin_load[iid.index()] or fused_mul_skip[iid.index()]) continue;
             const ret2_id: ?InstId = if (ii + 1 < blk.insts.items.len and
                 func.instConst(blk.insts.items[ii + 1]).op == .call_ret2)
             blk: {
@@ -861,6 +969,7 @@ const Ctx = struct {
     fused_cmp: []const bool,
     fused_zext_load: []const bool,
     fused_cmp_load: []const bool,
+    vbin_fused_mem: []const InstId,
     fused_mul_partner: []const InstId,
     opts: IselOptions,
 
@@ -883,6 +992,12 @@ const Ctx = struct {
     fn addMemOp(self: *Ctx, m: MemOp) Allocator.Error!u32 {
         const idx: u32 = @intCast(self.out.mem_ops.items.len);
         try self.out.mem_ops.append(self.gpa, m);
+        return idx;
+    }
+
+    fn addVecMemOp(self: *Ctx, m: VecMemOp) Allocator.Error!u32 {
+        const idx: u32 = @intCast(self.out.vbin_mem_ops.items.len);
+        try self.out.vbin_mem_ops.append(self.gpa, m);
         return idx;
     }
 
@@ -1007,15 +1122,87 @@ const Ctx = struct {
                     .{ .vreg = dst, .kind = .def },
                 }, .{ .flags = .{ .is_remat = true } });
             },
-            .vbin => {
+            .vsplat => {
                 if (inst.ty == .v256 and !self.opts.has_avx2) return error.Unsupported;
-                if (inst.data.vbin.elem == .f32 or inst.data.vbin.elem == .f64) return error.Unsupported;
                 const dst = self.vregOf(iid);
-                const a_v = self.vregOf(inst.data.vbin.a);
-                const b_v = self.vregOf(inst.data.vbin.b);
-                const payload: u32 = (@as(u32, @backingInt(inst.data.vbin.op)) << 8) | @backingInt(inst.data.vbin.elem);
-                // AVX2 256-bit `vp*` instructions are 3-address (no tied-operand copy needed!);
-                // SSE2 128-bit `p*` instructions are 2-address (def tied to a_v).
+                const src_v = self.vregOf(inst.data.vsplat.a);
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.vsplat), &.{
+                    .{ .vreg = dst, .kind = .def },
+                    .{ .vreg = src_v, .kind = .use },
+                }, .{
+                    .flags = .{ .is_hoistable = true },
+                    .payload = @backingInt(inst.data.vsplat.elem),
+                });
+            },
+            .vbin => {
+                const vb = inst.data.vbin;
+                if (!isVbinSupported(vb.op, vb.elem, inst.ty, self.opts)) return error.Unsupported;
+                const dst = self.vregOf(iid);
+                const fused_ld = self.vbin_fused_mem[iid.index()];
+                if (fused_ld != .none) {
+                    const reg_op_id = if (vb.a == fused_ld) vb.b else vb.a;
+                    const reg_v = self.vregOf(reg_op_id);
+                    const ld = self.func.instConst(fused_ld);
+                    switch (matchMemAddr(self.func, ld.data.load.ptr, ld.data.load.off)) {
+                        .sib => |s| {
+                            const payload = try self.addVecMemOp(.{
+                                .vop = vb.op,
+                                .elem = vb.elem,
+                                .mem = .{
+                                    .disp = s.disp,
+                                    .byte_size = 32,
+                                    .scale = s.scale,
+                                    .is_fp = true,
+                                },
+                            });
+                            _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.vbin_sib), &.{
+                                .{ .vreg = dst, .kind = .def },
+                                .{ .vreg = reg_v, .kind = .use },
+                                .{ .vreg = self.vregOf(s.base), .kind = .use },
+                                .{ .vreg = self.vregOf(s.index), .kind = .use },
+                            }, .{ .payload = payload });
+                        },
+                        .reg_disp => |rd| {
+                            const payload = try self.addVecMemOp(.{
+                                .vop = vb.op,
+                                .elem = vb.elem,
+                                .mem = .{
+                                    .disp = rd.disp,
+                                    .byte_size = 32,
+                                    .is_fp = true,
+                                },
+                            });
+                            _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.vbin_mem), &.{
+                                .{ .vreg = dst, .kind = .def },
+                                .{ .vreg = reg_v, .kind = .use },
+                                .{ .vreg = self.vregOf(rd.base), .kind = .use },
+                            }, .{ .payload = payload });
+                        },
+                        .reg => |r| {
+                            const payload = try self.addVecMemOp(.{
+                                .vop = vb.op,
+                                .elem = vb.elem,
+                                .mem = .{
+                                    .disp = ld.data.load.off,
+                                    .byte_size = 32,
+                                    .is_fp = true,
+                                },
+                            });
+                            _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.vbin_mem), &.{
+                                .{ .vreg = dst, .kind = .def },
+                                .{ .vreg = reg_v, .kind = .use },
+                                .{ .vreg = self.vregOf(r), .kind = .use },
+                            }, .{ .payload = payload });
+                        },
+                        .stack => unreachable,
+                    }
+                    return;
+                }
+                const a_v = self.vregOf(vb.a);
+                const b_v = self.vregOf(vb.b);
+                const payload: u32 = (@as(u32, @backingInt(vb.op)) << 8) | @backingInt(vb.elem);
+                // AVX2 256-bit `vp*`/`v*ps`/`v*pd` instructions are 3-address (no tied-operand copy needed!);
+                // SSE2 128-bit instructions are 2-address (def tied to a_v).
                 const def_constraint: mach.RegConstraint = if (inst.ty == .v256) .any else .{ .tied = 1 };
                 _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.vbin), &.{
                     .{ .vreg = dst, .kind = .def, .constraint = def_constraint },
@@ -1026,7 +1213,7 @@ const Ctx = struct {
             .vreduce => {
                 const src_ty = self.func.instConst(inst.data.vred.a).ty;
                 if (src_ty == .v256 and !self.opts.has_avx2) return error.Unsupported;
-                if (inst.data.vred.elem != .i64 or inst.data.vred.op != .add) return error.Unsupported;
+                if (inst.data.vred.elem == .f32 or inst.data.vred.elem == .f64) return error.Unsupported;
                 const dst = self.vregOf(iid);
                 const a_v = self.vregOf(inst.data.vred.a);
                 const payload: u32 = (@as(u32, @backingInt(inst.data.vred.op)) << 8) | @backingInt(inst.data.vred.elem);

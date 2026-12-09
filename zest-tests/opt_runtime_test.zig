@@ -7330,3 +7330,215 @@ test "Neon ReleaseSafe beat-LLVM regressions: early-exit union hoist (F1) & swap
     try testing.expectEqual(@as(u8, 2), a[0]);
     try testing.expectEqual(@as(u8, 1), b[15]);
 }
+
+// ============================================================================
+// Post-range SSA Auto-Vectorizer (`zest_ssa/vec_loop.zig`) Runtime Suite
+// ============================================================================
+
+noinline fn vecSumU64(data: []const u64, init_acc: u64) u64 {
+    var acc: u64 = init_acc;
+    var i: usize = 0;
+    while (i < data.len) : (i += 1) acc +%= data[i];
+    return acc;
+}
+
+noinline fn vecSumU32(data: []const u32, init_acc: u32) u32 {
+    var acc: u32 = init_acc;
+    var i: usize = 0;
+    while (i < data.len) : (i += 1) acc +%= data[i];
+    return acc;
+}
+
+noinline fn vecSumU16(data: []const u16, init_acc: u16) u16 {
+    var acc: u16 = init_acc;
+    var i: usize = 0;
+    while (i < data.len) : (i += 1) acc +%= data[i];
+    return acc;
+}
+
+noinline fn vecSumU8(data: []const u8, init_acc: u8) u8 {
+    var acc: u8 = init_acc;
+    var i: usize = 0;
+    while (i < data.len) : (i += 1) acc +%= data[i];
+    return acc;
+}
+
+noinline fn vecXorU64(data: []const u64, init_acc: u64) u64 {
+    var acc: u64 = init_acc;
+    var i: usize = 0;
+    while (i < data.len) : (i += 1) acc ^= data[i];
+    return acc;
+}
+
+noinline fn vecOrU32(data: []const u32, init_acc: u32) u32 {
+    var acc: u32 = init_acc;
+    var i: usize = 0;
+    while (i < data.len) : (i += 1) acc |= data[i];
+    return acc;
+}
+
+noinline fn vecAndU16(data: []const u16, init_acc: u16) u16 {
+    var acc: u16 = init_acc;
+    var i: usize = 0;
+    while (i < data.len) : (i += 1) acc &= data[i];
+    return acc;
+}
+
+noinline fn vecAndU8(data: []const u8, init_acc: u8) u8 {
+    var acc: u8 = init_acc;
+    var i: usize = 0;
+    while (i < data.len) : (i += 1) acc &= data[i];
+    return acc;
+}
+
+noinline fn vecDotI32(a: []const i32, b: []const i32) i32 {
+    const n = @min(a.len, b.len);
+    var acc: i32 = 0;
+    var i: usize = 0;
+    while (i < n) : (i += 1) acc +%= a[i] *% b[i];
+    return acc;
+}
+
+noinline fn vecAxpyF64(dst: []f64, a: []const f64, b: []const f64, scale: f64) void {
+    const n = @min(dst.len, @min(a.len, b.len));
+    var i: usize = 0;
+    while (i < n) : (i += 1) dst[i] = a[i] * scale + b[i];
+}
+
+noinline fn vecAxpyF32(dst: []f32, a: []const f32, b: []const f32, scale: f32) void {
+    const n = @min(dst.len, @min(a.len, b.len));
+    var i: usize = 0;
+    while (i < n) : (i += 1) dst[i] = a[i] * scale - b[i];
+}
+
+noinline fn vecAddMapU32(dst: []u32, a: []const u32, b: []const u32) void {
+    const n = @min(dst.len, @min(a.len, b.len));
+    var i: usize = 0;
+    while (i < n) : (i += 1) dst[i] = a[i] +% b[i];
+}
+
+noinline fn vecCopyAddOneU32(dst: []u32, src: []const u32) void {
+    const n = @min(dst.len, src.len);
+    var i: usize = 0;
+    while (i < n) : (i += 1) dst[i] = src[i] +% 1;
+}
+
+noinline fn vecStrictFloatSum(data: []const f64) f64 {
+    var acc: f64 = 0.0;
+    var i: usize = 0;
+    while (i < data.len) : (i += 1) acc += data[i];
+    return acc;
+}
+
+test "ZestSSA vec_loop: reductions (u8..u64, add/xor/or/and, i32 dot), f32/f64 AXPY, overlap safety, strict float sum" {
+    var d64: [70]u64 = undefined;
+    var d32: [70]u32 = undefined;
+    var d16: [70]u16 = undefined;
+    var d8: [70]u8 = undefined;
+    var a32: [70]i32 = undefined;
+    var b32: [70]i32 = undefined;
+    for (0..70) |i| {
+        d64[i] = @as(u64, i) *% 0x9e3779b97f4a7c15 +% 0x123456789abcdef1;
+        d32[i] = @truncate(d64[i]);
+        d16[i] = @truncate((d64[i] >> 7) | 0x5501);
+        d8[i] = @truncate((d64[i] >> 13) | 0x05);
+        a32[i] = @as(i32, @intCast(i)) * 17 - 500;
+        b32[i] = @as(i32, @intCast(i)) * -13 + 211;
+    }
+
+    // Test every length 0..70 (hits 0-trip, scalar-only, 1x vector, 4x vector + cleanup + scalar tail!)
+    for (0..71) |len| {
+        var r64: u64 = 0xdeadbeef_cafebabe;
+        var r32: u32 = 0x12345678;
+        var r16: u16 = 0xabcd;
+        var r8: u8 = 0x5a;
+        var rx64: u64 = 0xf00d_cafe;
+        var ro32: u32 = 0x0000_0003;
+        var ra16: u16 = 0xffff;
+        var ra8: u8 = 0xff;
+        var rdot: i32 = 0;
+        for (0..len) |i| {
+            r64 +%= d64[i];
+            r32 +%= d32[i];
+            r16 +%= d16[i];
+            r8 +%= d8[i];
+            rx64 ^= d64[i];
+            ro32 |= d32[i];
+            ra16 &= d16[i];
+            ra8 &= d8[i];
+            rdot +%= a32[i] *% b32[i];
+        }
+        try testing.expectEqual(r64, vecSumU64(d64[0..len], 0xdeadbeef_cafebabe));
+        try testing.expectEqual(r32, vecSumU32(d32[0..len], 0x12345678));
+        try testing.expectEqual(r16, vecSumU16(d16[0..len], 0xabcd));
+        try testing.expectEqual(r8, vecSumU8(d8[0..len], 0x5a));
+        try testing.expectEqual(rx64, vecXorU64(d64[0..len], 0xf00d_cafe));
+        try testing.expectEqual(ro32, vecOrU32(d32[0..len], 0x0000_0003));
+        try testing.expectEqual(ra16, vecAndU16(d16[0..len], 0xffff));
+        try testing.expectEqual(ra8, vecAndU8(d8[0..len], 0xff));
+        try testing.expectEqual(rdot, vecDotI32(a32[0..len], b32[0..len]));
+    }
+
+    // f64 and f32 elementwise AXPY (bit-exact IEEE-754)
+    var fa64: [45]f64 = undefined;
+    var fb64: [45]f64 = undefined;
+    var fd64: [45]f64 = undefined;
+    var fa32: [45]f32 = undefined;
+    var fb32: [45]f32 = undefined;
+    var fd32: [45]f32 = undefined;
+    for (0..45) |i| {
+        const fi: f64 = @floatFromInt(i);
+        fa64[i] = fi * 1.375 - 12.25;
+        fb64[i] = -fi * 0.625 + 3.5;
+        fa32[i] = @floatCast(fa64[i]);
+        fb32[i] = @floatCast(fb64[i]);
+    }
+    for (0..46) |len| {
+        vecAxpyF64(fd64[0..len], fa64[0..len], fb64[0..len], 2.75);
+        vecAxpyF32(fd32[0..len], fa32[0..len], fb32[0..len], 1.625);
+        for (0..len) |i| {
+            const exp64: f64 = fa64[i] * 2.75 + fb64[i];
+            const exp32: f32 = fa32[i] * 1.625 - fb32[i];
+            try testing.expectEqual(@as(u64, @bitCast(exp64)), @as(u64, @bitCast(fd64[i])));
+            try testing.expectEqual(@as(u32, @bitCast(exp32)), @as(u32, @bitCast(fd32[i])));
+        }
+    }
+
+    // Overlapping & in-place map safety:
+    // 1. Backward RAW dependence `buf[1..41] = buf[0..40] + 1` (recurrence! MUST take scalar path!)
+    var ov: [48]u32 = undefined;
+    var ov_ref: [48]u32 = undefined;
+    for (0..48) |i| {
+        ov[i] = @intCast(i * 3 + 1);
+        ov_ref[i] = @intCast(i * 3 + 1);
+    }
+    vecCopyAddOneU32(ov[1..41], ov[0..40]);
+    for (0..40) |i| ov_ref[1 + i] = ov_ref[i] +% 1;
+    try testing.expectEqualSlices(u32, &ov_ref, &ov);
+
+    // 2. Forward overlap `buf[0..40] = buf[1..41] + 1`
+    for (0..48) |i| {
+        ov[i] = @intCast(i * 5 + 2);
+        ov_ref[i] = @intCast(i * 5 + 2);
+    }
+    vecCopyAddOneU32(ov[0..40], ov[1..41]);
+    for (0..40) |i| ov_ref[i] = ov_ref[1 + i] +% 1;
+    try testing.expectEqualSlices(u32, &ov_ref, &ov);
+
+    // 3. In-place `dst == a`: `buf[0..40] = buf[0..40] +% other[0..40]` (safe to vectorize!)
+    for (0..48) |i| {
+        ov[i] = @intCast(i * 7 + 3);
+        ov_ref[i] = @intCast(i * 7 + 3);
+    }
+    vecAddMapU32(ov[0..40], ov[0..40], d32[0..40]);
+    for (0..40) |i| ov_ref[i] = ov_ref[i] +% d32[i];
+    try testing.expectEqualSlices(u32, &ov_ref, &ov);
+
+    // 4. Strict IEEE-754 float reduction MUST NOT reassociate!
+    // Left-to-right: (((0.0 + 1e16) + 1.0) + ... + 1.0) + (-1e16) == 0.0 (1.0 absorbed by 1e16).
+    // Reassociated vector lanes would sum the 1.0s separately and return non-zero!
+    var fstrict: [32]f64 = @splat(1.0);
+    fstrict[0] = 1e16;
+    fstrict[31] = -1e16;
+    try testing.expectEqual(@as(f64, 0.0), vecStrictFloatSum(&fstrict));
+}
