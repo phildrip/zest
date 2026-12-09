@@ -52,6 +52,8 @@ pub const CachedAir = struct {
     has_indirect_call: bool,
     /// True if the callee contains any call or bulk memory op (direct, indirect, memcpy/memmove/memset).
     has_any_call: bool,
+    /// True if the callee contains any non-noreturn call or bulk memory op in a non-cold path.
+    has_hot_call: bool,
     /// True if the callee contains any loop (`.loop` or `.loop_switch_br`).
     has_loop: bool,
     /// True if `ret_ty` is an error union (e.g. `Allocator.Error!void`).
@@ -791,6 +793,7 @@ fn bodyEndsInUnreach(tags: []const Air.Inst.Tag, body: []const Air.Inst.Index) b
 
 fn checkBodyInlineable(
     gpa: Allocator,
+    ip: *const InternPool,
     air: *const Air,
     body: []const Air.Inst.Index,
     self_func: InternPool.Index,
@@ -800,6 +803,7 @@ fn checkBodyInlineable(
     ret_count: *usize,
     has_indirect_call: *bool,
     has_any_call: *bool,
+    has_hot_call: *bool,
     has_loop: *bool,
     direct_callees: *std.ArrayListUnmanaged(InternPool.Index),
 ) Allocator.Error!bool {
@@ -817,13 +821,24 @@ fn checkBodyInlineable(
         switch (tag) {
             .arg => arg_count.* += 1,
             .ret, .ret_safe, .ret_load => ret_count.* += 1,
-            .memcpy, .memmove, .memset, .memset_safe => has_any_call.* = true,
+            .memcpy, .memmove, .memset, .memset_safe => {
+                has_any_call.* = true;
+                if (!in_cold) has_hot_call.* = true;
+            },
             .call, .call_never_tail, .call_never_inline => {
                 has_any_call.* = true;
                 const call = air.unwrapCall(inst);
                 if (call.callee.toInterned()) |ip_idx| {
                     if (ip_idx == self_func) return false; // direct recursion
                     if (!in_cold) {
+                        var is_noreturn = false;
+                        if (ip.indexToKey(ip_idx) == .func) {
+                            const fty = ip.indexToKey(ip.indexToKey(ip_idx).func.ty);
+                            if (fty == .func_type and fty.func_type.return_type == .noreturn_type) {
+                                is_noreturn = true;
+                            }
+                        }
+                        if (!is_noreturn) has_hot_call.* = true;
                         var dup = false;
                         for (direct_callees.items) |existing| {
                             if (existing == ip_idx) {
@@ -835,17 +850,18 @@ fn checkBodyInlineable(
                     }
                 } else {
                     has_indirect_call.* = true;
+                    if (!in_cold) has_hot_call.* = true;
                 }
             },
             .block => {
-                if (!try checkBodyInlineable(gpa, air, air.unwrapBlock(inst).body, self_func, in_cold, hot_non_dbg_len, arg_count, ret_count, has_indirect_call, has_any_call, has_loop, direct_callees)) return false;
+                if (!try checkBodyInlineable(gpa, ip, air, air.unwrapBlock(inst).body, self_func, in_cold, hot_non_dbg_len, arg_count, ret_count, has_indirect_call, has_any_call, has_hot_call, has_loop, direct_callees)) return false;
             },
             .loop => {
                 has_loop.* = true;
-                if (!try checkBodyInlineable(gpa, air, air.unwrapBlock(inst).body, self_func, in_cold, hot_non_dbg_len, arg_count, ret_count, has_indirect_call, has_any_call, has_loop, direct_callees)) return false;
+                if (!try checkBodyInlineable(gpa, ip, air, air.unwrapBlock(inst).body, self_func, in_cold, hot_non_dbg_len, arg_count, ret_count, has_indirect_call, has_any_call, has_hot_call, has_loop, direct_callees)) return false;
             },
             .dbg_inline_block => {
-                if (!try checkBodyInlineable(gpa, air, air.unwrapDbgBlock(inst).body, self_func, in_cold, hot_non_dbg_len, arg_count, ret_count, has_indirect_call, has_any_call, has_loop, direct_callees)) return false;
+                if (!try checkBodyInlineable(gpa, ip, air, air.unwrapDbgBlock(inst).body, self_func, in_cold, hot_non_dbg_len, arg_count, ret_count, has_indirect_call, has_any_call, has_hot_call, has_loop, direct_callees)) return false;
             },
             .cond_br => {
                 const header = air.extraData(Air.CondBr, datas[@backingInt(inst)].pl_op.payload).data;
@@ -861,24 +877,24 @@ fn checkBodyInlineable(
                         else => {},
                     }
                 }
-                if (!try checkBodyInlineable(gpa, air, cb.then_body, self_func, then_cold, hot_non_dbg_len, arg_count, ret_count, has_indirect_call, has_any_call, has_loop, direct_callees)) return false;
-                if (!try checkBodyInlineable(gpa, air, cb.else_body, self_func, else_cold, hot_non_dbg_len, arg_count, ret_count, has_indirect_call, has_any_call, has_loop, direct_callees)) return false;
+                if (!try checkBodyInlineable(gpa, ip, air, cb.then_body, self_func, then_cold, hot_non_dbg_len, arg_count, ret_count, has_indirect_call, has_any_call, has_hot_call, has_loop, direct_callees)) return false;
+                if (!try checkBodyInlineable(gpa, ip, air, cb.else_body, self_func, else_cold, hot_non_dbg_len, arg_count, ret_count, has_indirect_call, has_any_call, has_hot_call, has_loop, direct_callees)) return false;
             },
             .switch_br, .loop_switch_br => {
                 if (tag == .loop_switch_br) has_loop.* = true;
                 const sw = air.unwrapSwitch(inst);
                 var it = sw.iterateCases();
                 while (it.next()) |case| {
-                    if (!try checkBodyInlineable(gpa, air, case.body, self_func, in_cold, hot_non_dbg_len, arg_count, ret_count, has_indirect_call, has_any_call, has_loop, direct_callees)) return false;
+                    if (!try checkBodyInlineable(gpa, ip, air, case.body, self_func, in_cold, hot_non_dbg_len, arg_count, ret_count, has_indirect_call, has_any_call, has_hot_call, has_loop, direct_callees)) return false;
                 }
                 const eb = it.elseBody();
-                if (eb.len > 0 and !try checkBodyInlineable(gpa, air, eb, self_func, in_cold, hot_non_dbg_len, arg_count, ret_count, has_indirect_call, has_any_call, has_loop, direct_callees)) return false;
+                if (eb.len > 0 and !try checkBodyInlineable(gpa, ip, air, eb, self_func, in_cold, hot_non_dbg_len, arg_count, ret_count, has_indirect_call, has_any_call, has_hot_call, has_loop, direct_callees)) return false;
             },
             .@"try", .try_cold => {
-                if (!try checkBodyInlineable(gpa, air, air.unwrapTry(inst).else_body, self_func, true, hot_non_dbg_len, arg_count, ret_count, has_indirect_call, has_any_call, has_loop, direct_callees)) return false;
+                if (!try checkBodyInlineable(gpa, ip, air, air.unwrapTry(inst).else_body, self_func, true, hot_non_dbg_len, arg_count, ret_count, has_indirect_call, has_any_call, has_hot_call, has_loop, direct_callees)) return false;
             },
             .try_ptr, .try_ptr_cold => {
-                if (!try checkBodyInlineable(gpa, air, air.unwrapTryPtr(inst).else_body, self_func, true, hot_non_dbg_len, arg_count, ret_count, has_indirect_call, has_any_call, has_loop, direct_callees)) return false;
+                if (!try checkBodyInlineable(gpa, ip, air, air.unwrapTryPtr(inst).else_body, self_func, true, hot_non_dbg_len, arg_count, ret_count, has_indirect_call, has_any_call, has_hot_call, has_loop, direct_callees)) return false;
             },
             else => {},
         }
@@ -914,22 +930,23 @@ fn classifyAndCloneCalleeAir(pt: Zcu.PerThread, func_index: InternPool.Index, ai
     if (non_dbg_len == 0 or non_dbg_len > MAX_RAW_CONST_ARG_INSTS) return reject_entry;
 
     const gpa = zcu.gpa;
+    const ip = &zcu.intern_pool;
     var hot_non_dbg_len: usize = 0;
     var arg_count: usize = 0;
     var ret_count: usize = 0;
     var has_indirect_call = false;
     var has_any_call = false;
+    var has_hot_call = false;
     var has_loop = false;
     var direct_callees_list: std.ArrayListUnmanaged(InternPool.Index) = .empty;
     defer direct_callees_list.deinit(gpa);
-    if (!try checkBodyInlineable(gpa, air, air.getMainBody(), func_index, false, &hot_non_dbg_len, &arg_count, &ret_count, &has_indirect_call, &has_any_call, &has_loop, &direct_callees_list)) return reject_entry;
+    if (!try checkBodyInlineable(gpa, ip, air, air.getMainBody(), func_index, false, &hot_non_dbg_len, &arg_count, &ret_count, &has_indirect_call, &has_any_call, &has_hot_call, &has_loop, &direct_callees_list)) return reject_entry;
     if (non_dbg_len > MAX_CONST_ARG_INLINE_INSTS and hot_non_dbg_len > MAX_SAFE_CONST_ARG_HOT_INSTS) return reject_entry;
     // A non-noreturn `.block` MUST be targeted by at least one `.br` (from a callee `.ret`/`.ret_safe`/`.ret_load`),
     // otherwise `Air.Liveness` rejects it as an unterminated block. Skip callees whose body never returns
     // (e.g. `std.process.cleanExit` in Release mode, which has return type `void` but ends in `exit(0)`).
     if (ret_count == 0) return reject_entry;
 
-    const ip = &zcu.intern_pool;
     const fn_info = ip.indexToKey(ip.indexToKey(func_index).func.ty).func_type;
     const param_types = fn_info.param_types.get(ip);
 
@@ -1020,6 +1037,7 @@ fn classifyAndCloneCalleeAir(pt: Zcu.PerThread, func_index: InternPool.Index, ai
         .ret_opv = ret_opv,
         .has_indirect_call = has_indirect_call,
         .has_any_call = has_any_call,
+        .has_hot_call = has_hot_call,
         .has_loop = has_loop,
         .is_error_union_ret = ret_type.zigTypeTag(zcu) == .error_union,
         .direct_callees = direct_callees,
@@ -1219,25 +1237,38 @@ const InlineCtx = struct {
                     // (e.g. `ArrayHashMap.ensureTotalCapacityContext` -> `IndexHeader.alloc` ->
                     // `gpa.alignedAlloc`), or larger than the error-union limit are slow-path
                     // allocation/growth/IO helpers: keep them out-of-line so hot loops stay small
-                    // while straight-line fast-path wrappers (`put`, `getOrPut`,
-                    // `getOrPutContextAdapted`, and in-loop `intern`-style helpers) still inline.
+                    // while straight-line fast-path wrappers (`put`, `getOrPut`) AND pure leaf
+                    // error-returning parsers/decoders (`!has_hot_call and !has_indirect_call`,
+                    // e.g. `parseString`, `parseNumber`, `expectLiteral`) still inline!
+                    const is_pure_leaf = !cached.has_hot_call and !cached.has_indirect_call;
                     if (cached.is_error_union_ret and !is_tiny) {
-                        const err_limit: usize = if (in_loop) MAX_LOOP_ERR_INLINE_INSTS else MAX_INLINE_INSTS;
-                        if (cached.has_loop or cached.non_dbg_len > err_limit or ctx.callsAllocOrIndirect(cached, 2)) continue;
+                        if (is_pure_leaf) {
+                            const leaf_err_limit: usize = if (in_loop) 256 else 448;
+                            if (cached.hot_non_dbg_len > leaf_err_limit or cached.non_dbg_len > 800) continue;
+                        } else {
+                            const err_limit: usize = if (in_loop) MAX_LOOP_ERR_INLINE_INSTS else MAX_INLINE_INSTS;
+                            if (cached.has_loop or cached.non_dbg_len > err_limit or ctx.callsAllocOrIndirect(cached, 2)) continue;
+                        }
                     }
 
                     // Tiered inlining budget:
                     // - `<= MAX_INLINE_INSTS` (96): always inline (in non-cold paths).
                     // - `<= 160` for non-error-returning leaf-like helpers (e.g. `Lexer.skipWs`),
                     //   so callers become leaf functions and keep `self` in registers!
+                    // - `<= 256/448` (hot insts) for pure leaf error-returning helpers (`parseString`/`parseNumber`/`expectLiteral`).
                     // - `<= MAX_LOOP_INLINE_INSTS` (240): inline inside loops or with any const/const-len-slice arg.
                     // - `<= MAX_CONST_ARG_INLINE_INSTS` (768): inline non-error-returning callees when a const
                     //   scalar or const-length slice arg is passed (unlocks constant-condition dead-branch folding,
                     //   e.g. `Wyhash.hash` short path).
                     const base_limit: usize = if (in_loop)
-                        (if (cached.is_error_union_ret) MAX_LOOP_ERR_INLINE_INSTS else MAX_LOOP_INLINE_INSTS)
+                        (if (cached.is_error_union_ret)
+                            (if (is_pure_leaf) 256 else MAX_LOOP_ERR_INLINE_INSTS)
+                        else
+                            MAX_LOOP_INLINE_INSTS)
                     else if (!cached.is_error_union_ret and !cached.has_indirect_call)
                         160
+                    else if (is_pure_leaf)
+                        448
                     else
                         MAX_INLINE_INSTS;
                     var has_const_scalar_or_slice_len = false;
@@ -1248,7 +1279,11 @@ const InlineCtx = struct {
                         }
                     }
 
-                    const is_const_spec = cached.non_dbg_len > base_limit;
+                    const eff_len: usize = if (is_pure_leaf and cached.is_error_union_ret and cached.non_dbg_len <= 800)
+                        cached.hot_non_dbg_len
+                    else
+                        cached.non_dbg_len;
+                    const is_const_spec = eff_len > base_limit;
                     if (is_const_spec) {
                         var allow_const_spec = has_const_scalar_or_slice_len and
                             (cached.non_dbg_len <= MAX_CONST_ARG_INLINE_INSTS or

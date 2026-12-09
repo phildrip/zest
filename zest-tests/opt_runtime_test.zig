@@ -7679,3 +7679,118 @@ test "zest-2m3.5: exact single-rounding FMA, VEX scalar+AVX2 mix, u64->f64 narro
         try testing.expectEqual(@as(u64, 18), branchlessDiamondClamp(30, 15));
     }
 }
+
+noinline fn bitmaskSwitchWsOnly(c: u8) u32 {
+    return switch (c) {
+        ' ', '\t', '\n', '\r' => 1,
+        else => 0,
+    };
+}
+
+noinline fn bitmaskSwitchLexerStyle(c: u8) u32 {
+    return switch (c) {
+        '/' => 2,
+        ' ', '\t', '\n', '\r' => 1,
+        else => 0,
+    };
+}
+
+noinline fn bitmaskSwitchU64(x: u64) u32 {
+    return switch (x) {
+        3, 9, 17, 63 => 1,
+        else => 0,
+    };
+}
+
+noinline fn sparseJsonTokenSwitch(c: u8) u32 {
+    return switch (c) {
+        '"' => 1,
+        '-', '0'...'9' => 2,
+        't' => 3,
+        'f' => 4,
+        'n' => 5,
+        '[' => 6,
+        '{' => 7,
+        else => 0,
+    };
+}
+
+const MiniParser = struct {
+    src: []const u8,
+    pos: usize = 0,
+
+    fn skipWs(self: *MiniParser) void {
+        while (self.pos < self.src.len) : (self.pos += 1) {
+            switch (self.src[self.pos]) {
+                ' ', '\t', '\n', '\r' => {},
+                else => return,
+            }
+        }
+    }
+
+    fn expectWord(self: *MiniParser, lit: []const u8) error{Bad}!void {
+        if (self.src.len - self.pos < lit.len) return error.Bad;
+        for (lit, 0..) |ch, i| {
+            if (self.src[self.pos + i] != ch) return error.Bad;
+        }
+        self.pos += lit.len;
+    }
+
+    fn parseNum(self: *MiniParser) error{Bad}!u64 {
+        var acc: u64 = 0;
+        var n: usize = 0;
+        while (self.pos < self.src.len) {
+            const c = self.src[self.pos];
+            if (c < '0' or c > '9') break;
+            acc = acc *% 10 +% (c - '0');
+            self.pos += 1;
+            n += 1;
+        }
+        if (n == 0) return error.Bad;
+        return acc;
+    }
+
+    noinline fn run(self: *MiniParser) error{Bad}!u64 {
+        self.skipWs();
+        try self.expectWord("val=");
+        self.skipWs();
+        return try self.parseNum();
+    }
+};
+
+test "zest-2m3.7: bitmask bt switches, sparse jump tables, and leaf error-helper inlining + pos tracking" {
+    // 1. Exhaustive 0..255 check on bitmask switches (especially values >= 64 whose `c & 63` aliases a set bit!).
+    for (0..256) |i| {
+        const c: u8 = @intCast(i);
+        const exp_ws: u32 = if (c == ' ' or c == '\t' or c == '\n' or c == '\r') 1 else 0;
+        try testing.expectEqual(exp_ws, bitmaskSwitchWsOnly(c));
+        const exp_lex: u32 = if (c == '/') 2 else exp_ws;
+        try testing.expectEqual(exp_lex, bitmaskSwitchLexerStyle(c));
+        const exp_tok: u32 = switch (c) {
+            '"' => 1,
+            '-', '0'...'9' => 2,
+            't' => 3,
+            'f' => 4,
+            'n' => 5,
+            '[' => 6,
+            '{' => 7,
+            else => 0,
+        };
+        try testing.expectEqual(exp_tok, sparseJsonTokenSwitch(c));
+    }
+    // 2. 64-bit switch values: high bits MUST NOT wrap mod 64 into matching bits!
+    try testing.expectEqual(@as(u32, 1), bitmaskSwitchU64(3));
+    try testing.expectEqual(@as(u32, 1), bitmaskSwitchU64(63));
+    try testing.expectEqual(@as(u32, 0), bitmaskSwitchU64(64 + 3));
+    try testing.expectEqual(@as(u32, 0), bitmaskSwitchU64((@as(u64, 1) << 63) | 9));
+    try testing.expectEqual(@as(u32, 0), bitmaskSwitchU64(std.math.maxInt(u64)));
+
+    // 3. Leaf error-returning helper inlining + exact `self.pos` on both success and early error!
+    var p_ok: MiniParser = .{ .src = "  \t\n val=  4291x" };
+    try testing.expectEqual(@as(u64, 4291), try p_ok.run());
+    try testing.expectEqual(@as(usize, 15), p_ok.pos);
+
+    var p_err: MiniParser = .{ .src = " \r\n val=   abc" };
+    try testing.expectError(error.Bad, p_err.run());
+    try testing.expectEqual(@as(usize, 11), p_err.pos);
+}

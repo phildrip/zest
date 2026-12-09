@@ -2204,16 +2204,41 @@ const Ctx = struct {
                 const bs = scalarByteSize(val_ty) orelse return error.Unsupported;
                 const val_v = self.vregOf(inst.data.br_table.val);
 
-                // succ[0] = default_bb, succ[1 + ci] = case ci target.
+                // succ[0] = default_bb; deduplicate identical (target, args) across cases so
+                // multi-value prongs (e.g. `' ' | '\t' | '\n' | '\r'`) share one successor edge,
+                // avoiding duplicate critical-edge trampolines and enabling 64-bit `bt` bitmask lowering!
                 try self.addEdgeFromRange(mb, view.default_bb, view.default_args);
                 const cases_start: u32 = @intCast(self.out.br_table_cases.items.len);
                 for (0..view.case_count) |ci| {
                     const c = view.caseAt(self.func, @intCast(ci));
-                    try self.addEdgeFromRange(mb, c.target, c.args);
+                    const tgt_mb = MBlockId.fromIndex(c.target.index());
+                    const c_args = self.func.extraInsts(c.args);
+                    const succs = vf.blockConst(mb).succs.items;
+                    var found_si: ?u32 = null;
+                    for (succs[1..], 1..) |edge, si| {
+                        if (edge.target != tgt_mb or edge.args.len != c_args.len) continue;
+                        const edge_vregs = vf.edge_args.items[edge.args.start .. edge.args.start + edge.args.len];
+                        var eq = true;
+                        for (c_args, edge_vregs) |aid, ev| {
+                            if (self.vregOf(aid) != ev) {
+                                eq = false;
+                                break;
+                            }
+                        }
+                        if (eq) {
+                            found_si = @intCast(si);
+                            break;
+                        }
+                    }
+                    const si: u32 = if (found_si) |existing| existing else blk_new: {
+                        const idx: u32 = @intCast(succs.len);
+                        try self.addEdgeFromRange(mb, c.target, c.args);
+                        break :blk_new idx;
+                    };
                     try self.out.br_table_cases.append(self.gpa, .{
                         .lo = c.lo,
                         .hi = c.hi,
-                        .succ_idx = @intCast(ci + 1),
+                        .succ_idx = si,
                     });
                 }
                 const tbl_idx: u32 = @intCast(self.out.br_tables.items.len);

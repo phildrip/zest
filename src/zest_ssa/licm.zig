@@ -25,6 +25,7 @@ const NaturalLoop = cfg_mod.NaturalLoop;
 
 pub const Stats = struct {
     loads_forwarded: u32 = 0,
+    loads_promoted: u32 = 0,
     dead_stores_removed: u32 = 0,
     insts_hoisted: u32 = 0,
     loads_hoisted: u32 = 0,
@@ -33,6 +34,7 @@ pub const Stats = struct {
 
     pub fn changedAny(self: Stats) bool {
         return self.loads_forwarded > 0 or
+            self.loads_promoted > 0 or
             self.dead_stores_removed > 0 or
             self.insts_hoisted > 0 or
             self.loads_hoisted > 0 or
@@ -318,12 +320,14 @@ pub fn run(gpa: Allocator, func: *Func, cfg_ptr: *Cfg) Allocator.Error!Stats {
         }
     }
 
-    // 3. LICM over natural loops (innermost-first).
+    // 3. LICM over natural loops (innermost-first) + loop-carried header load promotion.
     if (cfg_ptr.loops.len > 0 and !cfg_ptr.is_irreducible) {
         const prev_hoisted = stats.loads_hoisted;
+        const prev_promoted = stats.loads_promoted;
         try runLicm(gpa, func, cfg_ptr, &stats);
-        // Forward newly hoisted loads against dominating stores in the same preheader block!
-        if (stats.loads_hoisted > prev_hoisted) {
+        try promoteLoopHeaderLoads(gpa, func, cfg_ptr, &stats);
+        // Forward newly hoisted/preheader loads against dominating stores in the same preheader block!
+        if (stats.loads_hoisted > prev_hoisted or stats.loads_promoted > prev_promoted) {
             var aa = try AliasCtx.compute(gpa, func, cfg_ptr);
             defer aa.deinit(gpa);
             try runLocalMemOpt(gpa, func, cfg_ptr, &aa, &stats);
@@ -1110,12 +1114,19 @@ fn runLicm(
                         const orig = aa.origins[ptr.index()];
 
                         // 1. Fault-safety: either in header before any trapping/effectful instruction,
-                        //    or an in-bounds read from a local StackSlot.
+                        //    an in-bounds read from a local StackSlot, or already dereferenced at the
+                        //    exact same location in the unique straight-line predecessor chain ending
+                        //    at `pre_bb` with no intervening call/free (or in `loop.header` prefix).
                         const fault_safe = (is_hdr and !hdr_prefix_may_trap) or blk_fs: {
-                            if (orig.base != .slot or orig.off == null) break :blk_fs false;
-                            const slot_sz = func.slots.items[orig.base.slot.index()].size;
-                            const lo: i128 = @as(i128, orig.off.?) + @as(i128, off);
-                            break :blk_fs lo >= 0 and lo + @as(i128, size) <= @as(i128, slot_sz);
+                            if (orig.base == .slot and orig.off != null) {
+                                const slot_sz = func.slots.items[orig.base.slot.index()].size;
+                                const lo: i128 = @as(i128, orig.off.?) + @as(i128, off);
+                                if (lo >= 0 and lo + @as(i128, size) <= @as(i128, slot_sz)) break :blk_fs true;
+                            }
+                            if (isLocationDereferencedBeforePreheader(func, cfg, &aa, pre_bb, loop.header, ptr, off, size, inst.data.load.flags.alignment())) {
+                                break :blk_fs true;
+                            }
+                            break :blk_fs false;
                         };
 
                         // 2. Alias-safety against every writer in the loop.
@@ -1175,6 +1186,414 @@ fn runLicm(
                 }
             }
             if (!changed_round) break;
+        }
+    }
+}
+
+/// Returns true iff `[ptr + off .. ptr + off + size)` is proven already dereferenced with
+/// at least `req_align` alignment and without any intervening call, volatile, or atomic memory
+/// operation (which could free/unmap memory or release ownership to another thread) either:
+/// - along the unique single-predecessor straight-line chain ending at `pre_bb`, or
+/// - in the safe prefix of `loop_hdr` (before the first trapping/effectful op).
+fn isLocationDereferencedBeforePreheader(
+    func: *const Func,
+    cfg: *const Cfg,
+    aa: *const AliasCtx,
+    pre_bb: BlockId,
+    loop_hdr: BlockId,
+    ptr: InstId,
+    off: i32,
+    size: u32,
+    req_align: u32,
+) bool {
+    if (size == 0) return false;
+    // 1. Check safe prefix of `loop_hdr` (always executes unconditionally on loop entry).
+    for (func.blockConst(loop_hdr).insts.items) |iid| {
+        const inst = func.instConst(iid);
+        switch (inst.op) {
+            .load => {
+                if (inst.data.load.flags.is_volatile or inst.data.load.flags.is_atomic) break;
+                if (inst.ty.byteSize(func.target) >= size and
+                    inst.data.load.flags.alignment() >= req_align and
+                    aa.sameExactLoc(inst.data.load.ptr, inst.data.load.off, ptr, off))
+                {
+                    return true;
+                }
+            },
+            .call, .call_indirect, .div_u, .div_s, .rem_u, .rem_s, .trap, .unreach, .store, .memcpy, .memmove, .memset => break,
+            else => {},
+        }
+    }
+    // 2. Walk backwards through `pre_bb` and any unique single-predecessor ancestors,
+    //    stopping immediately at any call, volatile/atomic memory op (which might release
+    //    ownership or deallocate `ptr`), or multi-pred join.
+    var cur = pre_bb;
+    var steps: usize = 0;
+    while (steps < 16) : (steps += 1) {
+        const insts = func.blockConst(cur).insts.items;
+        var i: usize = insts.len;
+        while (i > 0) {
+            i -= 1;
+            const inst = func.instConst(insts[i]);
+            switch (inst.op) {
+                .call, .call_indirect => return false,
+                .load => {
+                    if (inst.data.load.flags.is_volatile or inst.data.load.flags.is_atomic) return false;
+                    if (inst.ty.byteSize(func.target) >= size and
+                        inst.data.load.flags.alignment() >= req_align and
+                        aa.sameExactLoc(inst.data.load.ptr, inst.data.load.off, ptr, off))
+                    {
+                        return true;
+                    }
+                },
+                .store => {
+                    if (inst.data.store.flags.is_volatile or inst.data.store.flags.is_atomic) return false;
+                    const st_sz = func.instConst(inst.data.store.val).ty.byteSize(func.target);
+                    if (st_sz >= size and
+                        inst.data.store.flags.alignment() >= req_align and
+                        aa.sameExactLoc(inst.data.store.ptr, inst.data.store.off, ptr, off))
+                    {
+                        return true;
+                    }
+                },
+                else => {},
+            }
+        }
+        const preds = cfg.preds(cur);
+        if (preds.len != 1) break;
+        const next = preds[0];
+        if (next == cur) break;
+        cur = next;
+    }
+    return false;
+}
+
+/// Promotes loop-carried memory loads (e.g. `self.pos` in `while (self.pos < self.src.len) { ... self.pos += 1; }`)
+/// into a loop-header SSA block parameter when:
+/// - the loop has a dedicated preheader (`jmp loop_hdr`) and contains no calls or opaque writes;
+/// - every store in the loop either does not alias `[p + off]` or writes the exact same location and type;
+/// - all in-loop control-flow merges agree on the reaching SSA value of `[p + off]` (no inner backedges).
+/// All stores remain in place so early exits/traps preserve exact memory state while removing every
+/// store-to-load forwarding reload inside the loop!
+fn promoteLoopHeaderLoads(
+    gpa: Allocator,
+    func: *Func,
+    cfg: *const Cfg,
+    stats: *Stats,
+) Allocator.Error!void {
+    if (cfg.loops.len == 0 or cfg.is_irreducible) return;
+
+    const num_blocks = func.blocks.items.len;
+    const in_loop_blk = try gpa.alloc(bool, num_blocks);
+    defer gpa.free(in_loop_blk);
+    const visited = try gpa.alloc(bool, num_blocks);
+    defer gpa.free(visited);
+    const out_val = try gpa.alloc(InstId, num_blocks);
+    defer gpa.free(out_val);
+
+    var rpo_lblocks: std.ArrayListUnmanaged(BlockId) = .empty;
+    defer rpo_lblocks.deinit(gpa);
+    const StoreInfo = struct { ptr: InstId, off: i32, size: u32, val_ty: ScalarType };
+    var loop_stores: std.ArrayListUnmanaged(StoreInfo) = .empty;
+    defer loop_stores.deinit(gpa);
+    const LoadRepl = struct { ld: InstId, val: InstId };
+    var repls: std.ArrayListUnmanaged(LoadRepl) = .empty;
+    defer repls.deinit(gpa);
+    var edge_buf: std.ArrayListUnmanaged(InstId) = .empty;
+    defer edge_buf.deinit(gpa);
+
+    // Sentinel ID representing the soon-to-be-created header block parameter `v_phi`.
+    const SENTINEL_PHI = InstId.fromIndex(std.math.maxInt(u32) - 1);
+
+    // Process loops innermost-first. Recompute `AliasCtx` per loop only if we actually mutated IR.
+    var aa_opt: ?AliasCtx = null;
+    defer if (aa_opt) |*a| a.deinit(gpa);
+
+    var li: usize = cfg.loops.len;
+    while (li > 0) {
+        li -= 1;
+        const loop = &cfg.loops[li];
+        const lblocks = cfg.loopBlocks(LoopId.fromIndex(@intCast(li)));
+
+        @memset(in_loop_blk, false);
+        for (lblocks) |bid| in_loop_blk[bid.index()] = true;
+
+        const pre_bb = findDedicatedPreheader(func, cfg, loop, lblocks, in_loop_blk) orelse continue;
+
+        // Verify all backedges targeting `loop.header` use `.jmp` or `.br_if`.
+        var backedges_ok = true;
+        var has_backedge = false;
+        for (cfg.preds(loop.header)) |p| {
+            if (!in_loop_blk[p.index()]) continue;
+            has_backedge = true;
+            const tid = func.blockConst(p).terminator() orelse {
+                backedges_ok = false;
+                break;
+            };
+            const top = func.instConst(tid).op;
+            if (top != .jmp and top != .br_if) {
+                backedges_ok = false;
+                break;
+            }
+        }
+        if (!backedges_ok or !has_backedge) continue;
+
+        const num_insts = func.insts.items.len;
+        const in_loop_def = try gpa.alloc(bool, num_insts);
+        defer gpa.free(in_loop_def);
+        @memset(in_loop_def, false);
+
+        loop_stores.clearRetainingCapacity();
+        var has_blocker = false;
+        for (lblocks) |bid| {
+            const blk = func.blockConst(bid);
+            for (blk.params.items) |pid| in_loop_def[pid.index()] = true;
+            for (blk.insts.items) |iid| {
+                in_loop_def[iid.index()] = true;
+                const inst = func.instConst(iid);
+                switch (inst.op) {
+                    .load => {
+                        if (inst.data.load.flags.is_volatile or inst.data.load.flags.is_atomic) {
+                            has_blocker = true;
+                        }
+                    },
+                    .store => {
+                        if (inst.data.store.flags.is_volatile or inst.data.store.flags.is_atomic) {
+                            has_blocker = true;
+                        }
+                        const vty = func.instConst(inst.data.store.val).ty;
+                        try loop_stores.append(gpa, .{
+                            .ptr = inst.data.store.ptr,
+                            .off = inst.data.store.off,
+                            .size = vty.byteSize(func.target),
+                            .val_ty = vty,
+                        });
+                    },
+                    .call, .call_indirect, .memcpy, .memmove, .memset => {
+                        has_blocker = true;
+                    },
+                    else => {},
+                }
+            }
+        }
+        if (has_blocker or loop_stores.items.len == 0) continue;
+
+        if (aa_opt == null) {
+            aa_opt = try AliasCtx.compute(gpa, func, cfg);
+        }
+        const aa = &aa_opt.?;
+
+        rpo_lblocks.clearRetainingCapacity();
+        for (cfg.rpo) |bid| {
+            if (in_loop_blk[bid.index()]) try rpo_lblocks.append(gpa, bid);
+        }
+        if (rpo_lblocks.items.len == 0 or rpo_lblocks.items[0] != loop.header) continue;
+
+        // Scan the fault-safe prefix of `loop.header` for a promotable loop-carried load.
+        const hdr_insts = func.blockConst(loop.header).insts.items;
+        for (hdr_insts) |cand_id| {
+            const cand = func.instConst(cand_id);
+            const stops_prefix = switch (cand.op) {
+                .call, .call_indirect, .div_u, .div_s, .rem_u, .rem_s, .trap, .unreach, .store, .memcpy, .memmove, .memset => true,
+                .load => cand.data.load.flags.is_volatile or cand.data.load.flags.is_atomic,
+                else => false,
+            };
+            if (stops_prefix) break;
+            if (cand.op != .load) continue;
+            const ptr = cand.data.load.ptr;
+            const off = cand.data.load.off;
+            const ty = cand.ty;
+            const sz = ty.byteSize(func.target);
+            if (sz == 0 or ptr.index() >= in_loop_def.len or in_loop_def[ptr.index()]) continue;
+
+            // Every store in the loop must either be NoAlias or an exact-location store of type `ty`.
+            var has_exact_store = false;
+            var alias_ok = true;
+            for (loop_stores.items) |st| {
+                if (aa.sameExactLoc(ptr, off, st.ptr, st.off)) {
+                    if (st.val_ty != ty or st.size != sz) {
+                        alias_ok = false;
+                        break;
+                    }
+                    has_exact_store = true;
+                } else if (aa.mayAlias(ptr, off, sz, st.ptr, st.off, st.size)) {
+                    alias_ok = false;
+                    break;
+                }
+            }
+            if (!alias_ok or !has_exact_store) continue;
+
+            // Forward RPO dataflow over the loop to verify every in-loop merge agrees on one reaching value.
+            @memset(visited, false);
+            @memset(out_val, .none);
+            repls.clearRetainingCapacity();
+
+            var flow_ok = true;
+            for (rpo_lblocks.items) |bid| {
+                var cur_val: InstId = .none;
+                if (bid == loop.header) {
+                    cur_val = SENTINEL_PHI;
+                } else {
+                    const preds = cfg.preds(bid);
+                    if (preds.len == 0) {
+                        flow_ok = false;
+                        break;
+                    }
+                    for (preds) |p| {
+                        if (!in_loop_blk[p.index()] or !visited[p.index()]) {
+                            flow_ok = false;
+                            break;
+                        }
+                        const pv = out_val[p.index()];
+                        if (cur_val == .none) {
+                            cur_val = pv;
+                        } else if (cur_val != pv) {
+                            flow_ok = false;
+                            break;
+                        }
+                    }
+                    if (!flow_ok) break;
+                }
+
+                for (func.blockConst(bid).insts.items) |iid| {
+                    const inst = func.instConst(iid);
+                    if (inst.op == .load) {
+                        if (aa.sameExactLoc(ptr, off, inst.data.load.ptr, inst.data.load.off)) {
+                            if (inst.ty == ty) {
+                                try repls.append(gpa, .{ .ld = iid, .val = cur_val });
+                            } else {
+                                // Different-typed load of same address (unlikely): keep it, safe because stores remain.
+                            }
+                        }
+                    } else if (inst.op == .store) {
+                        if (aa.sameExactLoc(ptr, off, inst.data.store.ptr, inst.data.store.off)) {
+                            cur_val = inst.data.store.val;
+                        }
+                    }
+                }
+                visited[bid.index()] = true;
+                out_val[bid.index()] = cur_val;
+            }
+            if (!flow_ok or repls.items.len == 0) continue;
+
+            // Verify every backedge pred was visited and has a valid value.
+            for (cfg.preds(loop.header)) |p| {
+                if (!in_loop_blk[p.index()]) continue;
+                if (!visited[p.index()] or out_val[p.index()] == .none) {
+                    flow_ok = false;
+                    break;
+                }
+            }
+            if (!flow_ok) continue;
+
+            // Commit promotion!
+            // 1. Insert initial load in `pre_bb` before its `.jmp` terminator.
+            const v_init = InstId.fromIndex(@intCast(func.insts.items.len));
+            try func.insts.append(gpa, .{
+                .op = .load,
+                .ty = ty,
+                .block = pre_bb,
+                .data = .{ .load = .{ .ptr = ptr, .off = off, .flags = cand.data.load.flags } },
+            });
+            try insertBeforeTerminator(gpa, func, pre_bb, v_init);
+
+            // 2. Add loop-carried block parameter `v_phi` to `loop.header`.
+            const v_phi = try func.addBlockParam(gpa, loop.header, ty);
+
+            // 3. Append `v_init` to `pre_bb`'s `.jmp` edge args, and `out_val[latch]` to every backedge.
+            const pre_term_id = func.blockConst(pre_bb).terminator().?;
+            edge_buf.clearRetainingCapacity();
+            try edge_buf.appendSlice(gpa, func.extraInsts(func.instConst(pre_term_id).data.jmp.args));
+            try edge_buf.append(gpa, v_init);
+            const pre_new_args = try func.addInstList(gpa, edge_buf.items);
+            func.instPtr(pre_term_id).data.jmp.args = pre_new_args;
+
+            const hdr_preds = cfg.preds(loop.header);
+            for (hdr_preds, 0..) |p, pi| {
+                if (!in_loop_blk[p.index()]) continue;
+                // Deduplicate multi-edge predecessors (e.g. `br_if` with both arms to `loop.header`).
+                var dup = false;
+                for (hdr_preds[0..pi]) |prev_p| {
+                    if (prev_p == p) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (dup) continue;
+                const raw_v = out_val[p.index()];
+                const edge_v = if (raw_v == SENTINEL_PHI) v_phi else raw_v;
+                const pt_id = func.blockConst(p).terminator().?;
+                const pt = func.instConst(pt_id);
+                switch (pt.op) {
+                    .jmp => {
+                        edge_buf.clearRetainingCapacity();
+                        try edge_buf.appendSlice(gpa, func.extraInsts(pt.data.jmp.args));
+                        try edge_buf.append(gpa, edge_v);
+                        const new_range = try func.addInstList(gpa, edge_buf.items);
+                        func.instPtr(pt_id).data.jmp.args = new_range;
+                    },
+                    .br_if => {
+                        const payload = pt.data.br_if.payload;
+                        const br = func.getBrIf(payload);
+                        if (br.then_bb == loop.header) {
+                            edge_buf.clearRetainingCapacity();
+                            try edge_buf.appendSlice(gpa, func.extraInsts(br.then_args));
+                            try edge_buf.append(gpa, edge_v);
+                            const new_range = try func.addInstList(gpa, edge_buf.items);
+                            func.extra.items[payload + 1] = new_range.start;
+                            func.extra.items[payload + 2] = new_range.len;
+                        }
+                        if (br.else_bb == loop.header) {
+                            edge_buf.clearRetainingCapacity();
+                            try edge_buf.appendSlice(gpa, func.extraInsts(br.else_args));
+                            try edge_buf.append(gpa, edge_v);
+                            const new_range = try func.addInstList(gpa, edge_buf.items);
+                            func.extra.items[payload + 4] = new_range.start;
+                            func.extra.items[payload + 5] = new_range.len;
+                        }
+                    },
+                    else => unreachable,
+                }
+            }
+
+            // 4. Rewrite all uses of every promoted load (resolving any chains) and delete them.
+            const repl_map = try gpa.alloc(InstId, func.insts.items.len);
+            defer gpa.free(repl_map);
+            @memset(repl_map, .none);
+            for (repls.items) |r| {
+                repl_map[r.ld.index()] = if (r.val == SENTINEL_PHI) v_phi else r.val;
+            }
+            for (repl_map, 0..) |r, idx| {
+                if (r == .none) continue;
+                var cur = r;
+                var steps: usize = 0;
+                while (cur.index() < repl_map.len and repl_map[cur.index()] != .none and steps < repl_map.len) : (steps += 1) {
+                    const next = repl_map[cur.index()];
+                    if (next == cur) break;
+                    cur = next;
+                }
+                repl_map[idx] = cur;
+            }
+            for (func.blocks.items) |*blk| {
+                for (blk.insts.items) |iid| {
+                    simplify_cfg.rewriteOperands(func, iid, repl_map);
+                }
+            }
+            for (repls.items) |r| {
+                const blk_id = func.instConst(r.ld).block;
+                if (blk_id != .none) {
+                    removeInstFromBlock(func, blk_id, r.ld);
+                    func.instPtr(r.ld).block = .none;
+                    stats.loads_promoted += 1;
+                }
+            }
+
+            // Invalidate `aa_opt` because `func.insts.items` grew with `v_init` & `v_phi`.
+            if (aa_opt) |*a| {
+                a.deinit(gpa);
+                aa_opt = null;
+            }
+            break; // At most 1 promoted load per loop per pass keeps `in_loop_def` exact.
         }
     }
 }

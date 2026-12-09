@@ -1603,22 +1603,29 @@ const Emitter = struct {
                 const default_bb = succs[0].target;
 
                 // Dense unsigned jump table for non-PIC ELF (`jmp *table(,%r10,8)`):
-                // eliminates sequential mispredicted branch chains on switches like AST/bytecode dispatch!
+                // eliminates sequential mispredicted branch chains on switches like AST/bytecode/JSON dispatch!
+                // Require >= 2 distinct case targets so single-target sets (like whitespace `' '|'\t'|'\n'|'\r'`)
+                // use the faster branch-predictor-friendly 64-bit `bt` bitmask path below instead of an indirect jump!
                 if (self.allow_jump_table and cases.len >= 4) jt: {
                     var min_lo: u64 = std.math.maxInt(u64);
                     var max_hi: u64 = 0;
                     var total_items: u64 = 0;
+                    const first_tgt = succs[cases[0].succ_idx].target;
+                    var multi_target = false;
                     for (cases) |c| {
                         if (c.lo > c.hi) break :jt;
+                        if (succs[c.succ_idx].target != first_tgt) multi_target = true;
                         if (c.lo < min_lo) min_lo = c.lo;
                         if (c.hi > max_hi) max_hi = c.hi;
                         total_items +|= (c.hi - c.lo) +| 1;
                     }
+                    if (!multi_target) break :jt;
                     if (min_lo > std.math.maxInt(i32)) break :jt;
                     const span: u64 = max_hi - min_lo;
                     if (span >= 512) break :jt;
                     const table_len: usize = @intCast(span + 1);
-                    if (total_items * 4 < table_len) break :jt;
+                    const max_inv_density: u64 = if (table_len <= 128) 6 else 4;
+                    if (total_items * max_inv_density < table_len) break :jt;
 
                     const table_start = self.table.items.len;
                     const disp_bytes: u64 = @as(u64, table_start) * 8;
@@ -1681,7 +1688,98 @@ const Emitter = struct {
                     try self.asmRR(.{ ._, .mov }, .rax, .r10);
                 }
 
+                // Bitmask `bt` dispatch for multi-value targets in `[0..63]` (e.g. ASCII whitespace
+                // `' ' | '\t' | '\n' | '\r'` in `skipWs` and `benchLexer`): replaces 3..N sequential
+                // `cmp`/`je` branches with a single `cmp + ja + bt + jc`!
+                // Note: x86 `bt r64, r64` uses `bit_idx mod 64`, so the leading unsigned `cmp val, max_hi`
+                // + `ja` guard is mandatory to reject all values `> max_hi` (including `>= 64`).
+                var bt_skip_succ: ?u32 = null;
+                if (!stashed_rax and cases.len >= 3) {
+                    var best_succ: ?u32 = null;
+                    var best_count: usize = 0;
+                    var best_max_hi: u64 = 0;
+                    var best_mask: u64 = 0;
+                    for (cases) |c0| {
+                        if (c0.lo > c0.hi or c0.hi >= 64) continue;
+                        const s = c0.succ_idx;
+                        if (best_succ != null and best_succ.? == s) continue;
+                        var cnt: usize = 0;
+                        var max_hi: u64 = 0;
+                        var mask: u64 = 0;
+                        var ok = true;
+                        for (cases) |c| {
+                            if (c.succ_idx != s) continue;
+                            if (c.lo > c.hi or c.hi >= 64) {
+                                ok = false;
+                                break;
+                            }
+                            cnt += 1;
+                            if (c.hi > max_hi) max_hi = c.hi;
+                            var v = c.lo;
+                            while (v <= c.hi) : (v += 1) {
+                                mask |= (@as(u64, 1) << @intCast(v));
+                            }
+                        }
+                        if (ok and cnt >= 3 and cnt > best_count and mask != 0) {
+                            var overlap = false;
+                            for (cases) |c| {
+                                if (c.succ_idx == s) continue;
+                                if (c.lo <= c.hi and c.lo <= max_hi) {
+                                    const hi_clamped = @min(c.hi, max_hi);
+                                    var v = c.lo;
+                                    while (v <= hi_clamped) : (v += 1) {
+                                        if ((mask & (@as(u64, 1) << @intCast(v))) != 0) {
+                                            overlap = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (overlap) break;
+                            }
+                            if (!overlap) {
+                                best_succ = s;
+                                best_count = cnt;
+                                best_max_hi = max_hi;
+                                best_mask = mask;
+                            }
+                        }
+                    }
+
+                    if (best_succ) |s| {
+                        bt_skip_succ = s;
+                        const bt_tgt = succs[s].target;
+                        if (best_count == cases.len) {
+                            try self.asmRI_s(.{ ._, .cmp }, val_reg, @intCast(best_max_hi));
+                            const ja_def = try self.asmJccPlaceholder(.a);
+                            try patches.append(self.gpa, .{ .mir_idx = ja_def, .target = default_bb });
+                            try self.emitMovImmGp(xtarget.gp.r10, best_mask, 8);
+                            try self.asmRR(.{ ._, .bt }, .r10, xtarget.gpReg64(eff_pr));
+                            if (next_bid != null and next_bid.? == bt_tgt) {
+                                const jnc_def = try self.asmJccPlaceholder(.nc);
+                                try patches.append(self.gpa, .{ .mir_idx = jnc_def, .target = default_bb });
+                            } else {
+                                const jc_hit = try self.asmJccPlaceholder(.c);
+                                try patches.append(self.gpa, .{ .mir_idx = jc_hit, .target = bt_tgt });
+                                if (next_bid == null or next_bid.? != default_bb) {
+                                    const j_def = try self.asmJmpPlaceholder();
+                                    try patches.append(self.gpa, .{ .mir_idx = j_def, .target = default_bb });
+                                }
+                            }
+                            return;
+                        } else {
+                            try self.asmRI_s(.{ ._, .cmp }, val_reg, @intCast(best_max_hi));
+                            const ja_next = try self.asmJccPlaceholder(.a);
+                            try self.emitMovImmGp(xtarget.gp.r10, best_mask, 8);
+                            try self.asmRR(.{ ._, .bt }, .r10, xtarget.gpReg64(eff_pr));
+                            const jc_hit = try self.asmJccPlaceholder(.c);
+                            try patches.append(self.gpa, .{ .mir_idx = jc_hit, .target = bt_tgt });
+                            self.insts.items(.data)[ja_next].inst.inst = @intCast(self.insts.len);
+                        }
+                    }
+                }
+
                 for (cases) |c| {
+                    if (bt_skip_succ != null and c.succ_idx == bt_skip_succ.?) continue;
                     const tgt = succs[c.succ_idx].target;
                     if (c.lo == c.hi) {
                         if (fitsImm32ForCmp(c.lo, tbl.byte_size)) |imm| {

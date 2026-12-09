@@ -5330,7 +5330,14 @@ test "zest-2m3.3: licm alias-aware DomTree load forwarding across disjoint field
         defer c.deinit(gpa);
         const st = try licm.run(gpa, &f, &c);
         try verify_mod.verify(gpa, &f);
-        try testing.expectEqual(@as(u32, 0), st.loads_forwarded);
+        // `v2` MUST NOT be naively forwarded to `v1` across the backedge store `store [p], c99`:
+        // it is promoted to a 3rd loop-header block param receiving `v1` on entry and `c99` on backedge!
+        try testing.expectEqual(@as(u32, 1), st.loads_promoted);
+        try testing.expectEqual(@as(usize, 3), f.blockConst(bb_lp).params.items.len);
+        const lp_phi = f.blockConst(bb_lp).params.items[2];
+        try testing.expectEqual(lp_phi, f.instConst(acc_n).data.bin.b);
+        const br_lp = f.getBrIf(f.instConst(f.blockConst(bb_lp).terminator().?).data.br_if.payload);
+        try testing.expectEqual(c99, f.extraInsts(br_lp.then_args)[2]);
     }
 
     // 4. Negative: overlapping field store `[p+4] i32` vs `[p+0] i64` MUST NOT forward!
@@ -6417,5 +6424,198 @@ test "Neon zest-2m3.5 regressions: schedule call_ret2/volatile/atomic/zext-load 
             if (iid == zx) p_zx = idx;
         }
         try testing.expectEqual(p_ld + 1, p_zx);
+    }
+}
+
+test "zest-2m3.7: LICM dominating-deref load hoisting & loop-carried header load promotion (with safety negatives)" {
+    const gpa = testing.allocator;
+
+    // 1. Positive: `load [v0]` in loop body (non-header) where `pre_bb` already dereferenced `[v0]`
+    //    with no intervening call -> MUST hoist `load [v0]` out of loop!
+    //    Also `load [v0 + 16]` in header with exact-loc `store [v0 + 16], v_next` in latch ->
+    //    MUST promote header load to a loop-carried block param (zero `load [v0 + 16]` inside loop)!
+    {
+        var f = Func.init("licm_skipws_promote", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_body = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const self_p = try f.addBlockParam(gpa, bb0, .ptr);
+        const other_p = try f.addBlockParam(gpa, bb0, .ptr);
+        const c8 = try f.addIconst(gpa, bb0, .i64, 8);
+        const c16 = try f.addIconst(gpa, bb0, .i64, 16);
+        const len_p = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = self_p, .b = c8 } });
+        const pos_p = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = self_p, .b = c16 } });
+        // Preheader dereferences `[self_p]` before a may-alias store `[other_p]` (which blocks
+        // DomTree load-fwd, while `[self_p]` stays proven mapped for LICM hoisting!).
+        const pre_bits = try f.appendInst(gpa, bb0, .load, .ptr, .{ .load = .{ .ptr = self_p, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        _ = pre_bits;
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = other_p, .off = 0, .val = c1, .flags = MemFlags.fromAlign(8) } });
+        const len = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = len_p, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        const c32 = try f.addIconst(gpa, bb0, .i8, 32);
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{});
+
+        const pos = try f.appendInst(gpa, bb_hdr, .load, .i64, .{ .load = .{ .ptr = pos_p, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        const cond = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = pos, .b = len } });
+        _ = try f.addBrIf(gpa, bb_hdr, cond, bb_body, &.{}, bb_exit, &.{pos});
+
+        // Body loads `[self_p]` (non-header!), reads byte, increments & stores `[pos_p]`.
+        const data_ptr = try f.appendInst(gpa, bb_body, .load, .ptr, .{ .load = .{ .ptr = self_p, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        const elem_p = try f.appendInst(gpa, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = data_ptr, .b = pos } });
+        const ch = try f.appendInst(gpa, bb_body, .load, .i8, .{ .load = .{ .ptr = elem_p, .off = 0, .flags = MemFlags.fromAlign(1) } });
+        const next_pos = try f.appendInst(gpa, bb_body, .add, .i64, .{ .bin = .{ .a = pos, .b = c1 } });
+        _ = try f.appendInst(gpa, bb_body, .store, .void, .{ .store = .{ .ptr = pos_p, .off = 0, .val = next_pos, .flags = MemFlags.fromAlign(8) } });
+        const is_sp = try f.appendInst(gpa, bb_body, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = ch, .b = c32 } });
+        _ = try f.addBrIf(gpa, bb_body, is_sp, bb_hdr, &.{}, bb_exit, &.{next_pos});
+
+        const res = try f.addBlockParam(gpa, bb_exit, .i64);
+        _ = try f.addRet(gpa, bb_exit, &.{res});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try licm.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+
+        try testing.expect(st.loads_hoisted >= 1);
+        // `data_ptr` must have been hoisted out of `bb_body` into `bb0`!
+        try testing.expectEqual(bb0, f.instConst(data_ptr).block);
+        // `bb_hdr` must now carry `pos` as a block param, with ZERO `load` instructions left in `bb_hdr`!
+        try testing.expect(f.blockConst(bb_hdr).params.items.len >= 1);
+        for (f.blockConst(bb_hdr).insts.items) |iid| {
+            try testing.expect(f.instConst(iid).op != .load);
+        }
+    }
+
+    // 2. Negative: intervening `call` between preheader deref and loop MUST prevent hoisting
+    //    non-header `load [self_p]` (call could have freed `self_p`)!
+    {
+        var f = Func.init("licm_neg_call_before_loop", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_body = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const self_p = try f.addBlockParam(gpa, bb0, .ptr);
+        const n = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        _ = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = self_p, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        const call_args = try f.addInstList(gpa, &.{self_p});
+        _ = try f.appendInst(gpa, bb0, .call, .void, .{ .call = .{ .sym_kind = .nav, .sym_id = 7, .args = call_args, .cc = 0 } });
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{ c0, c0 });
+
+        const i = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const acc = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const cond = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = i, .b = n } });
+        _ = try f.addBrIf(gpa, bb_hdr, cond, bb_body, &.{}, bb_exit, &.{acc});
+
+        const v = try f.appendInst(gpa, bb_body, .load, .i64, .{ .load = .{ .ptr = self_p, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        const next_acc = try f.appendInst(gpa, bb_body, .add, .i64, .{ .bin = .{ .a = acc, .b = v } });
+        const next_i = try f.appendInst(gpa, bb_body, .add, .i64, .{ .bin = .{ .a = i, .b = c1 } });
+        _ = try f.addJmp(gpa, bb_body, bb_hdr, &.{ next_i, next_acc });
+
+        const out = try f.addBlockParam(gpa, bb_exit, .i64);
+        _ = try f.addRet(gpa, bb_exit, &.{out});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try licm.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+        // `v` MUST stay inside `bb_body`!
+        try testing.expectEqual(bb_body, f.instConst(v).block);
+    }
+
+    // 3. Negative: aliasing store to unknown pointer inside loop MUST prevent loop header load promotion!
+    {
+        var f = Func.init("licm_neg_alias_promote", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_body = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const p1 = try f.addBlockParam(gpa, bb0, .ptr);
+        const p2 = try f.addBlockParam(gpa, bb0, .ptr);
+        const n = try f.addBlockParam(gpa, bb0, .i64);
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{});
+
+        const v = try f.appendInst(gpa, bb_hdr, .load, .i64, .{ .load = .{ .ptr = p1, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        const cond = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = v, .b = n } });
+        _ = try f.addBrIf(gpa, bb_hdr, cond, bb_body, &.{}, bb_exit, &.{v});
+
+        const nv = try f.appendInst(gpa, bb_body, .add, .i64, .{ .bin = .{ .a = v, .b = c1 } });
+        // Store to `p2` (may alias `p1`!)
+        _ = try f.appendInst(gpa, bb_body, .store, .void, .{ .store = .{ .ptr = p2, .off = 0, .val = nv, .flags = MemFlags.fromAlign(8) } });
+        _ = try f.addJmp(gpa, bb_body, bb_hdr, &.{});
+
+        const out = try f.addBlockParam(gpa, bb_exit, .i64);
+        _ = try f.addRet(gpa, bb_exit, &.{out});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try licm.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+        // Header load MUST remain in `bb_hdr` (no promotion)!
+        try testing.expectEqual(@as(usize, 0), f.blockConst(bb_hdr).params.items.len);
+        try testing.expectEqual(bb_hdr, f.instConst(v).block);
+    }
+
+    // 4. Neon zest-2m3.7 Finding 1 regression: atomic release store or volatile load in `pre_bb`
+    //    MUST stop `isLocationDereferencedBeforePreheader` from hoisting a non-header loop load!
+    {
+        var f = Func.init("neon_licm_atomic_release_before_loop", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_body = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const node_p = try f.addBlockParam(gpa, bb0, .ptr);
+        const lock_p = try f.addBlockParam(gpa, bb0, .ptr);
+        const n = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        _ = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = node_p, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        var aflags = MemFlags.fromAlign(8);
+        aflags.is_atomic = true;
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = lock_p, .off = 0, .val = c0, .flags = aflags } });
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{ c0, c0 });
+
+        const i = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const acc = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const cond = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = i, .b = n } });
+        _ = try f.addBrIf(gpa, bb_hdr, cond, bb_body, &.{}, bb_exit, &.{acc});
+
+        const v = try f.appendInst(gpa, bb_body, .load, .i64, .{ .load = .{ .ptr = node_p, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        const next_acc = try f.appendInst(gpa, bb_body, .add, .i64, .{ .bin = .{ .a = acc, .b = v } });
+        const next_i = try f.appendInst(gpa, bb_body, .add, .i64, .{ .bin = .{ .a = i, .b = c1 } });
+        _ = try f.addJmp(gpa, bb_body, bb_hdr, &.{ next_i, next_acc });
+
+        const out = try f.addBlockParam(gpa, bb_exit, .i64);
+        _ = try f.addRet(gpa, bb_exit, &.{out});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try licm.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+        // `v` MUST NOT be hoisted across the atomic release store!
+        try testing.expectEqual(bb_body, f.instConst(v).block);
     }
 }
