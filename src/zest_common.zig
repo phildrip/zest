@@ -26,6 +26,11 @@ pub const DbgLoc = struct {
     line: u32,
     column: u32,
     has_dbg: bool,
+
+    /// Returns true when both locations refer to the exact same source point.
+    pub fn eql(a: DbgLoc, b: DbgLoc) bool {
+        return a.nav == b.nav and a.has_dbg == b.has_dbg and a.line == b.line and a.column == b.column;
+    }
 };
 
 /// Builds a `DbgLoc` from `nav` and an optional `DbgPos`.
@@ -69,7 +74,7 @@ pub fn resolveLoc(zcu: *Zcu, loc: DbgLoc) Zcu.LazySrcLoc {
 fn createErrorMsg(
     zcu: *Zcu,
     src_loc: Zcu.LazySrcLoc,
-    note: ?Note,
+    notes: []const Note,
     comptime format: []const u8,
     args: anytype,
 ) Allocator.Error!*Zcu.ErrorMsg {
@@ -77,10 +82,40 @@ fn createErrorMsg(
     const err_msg = try Zcu.ErrorMsg.create(gpa, src_loc, format, args);
     errdefer err_msg.destroy(gpa);
 
-    if (note) |n| {
+    for (notes) |n| {
         try zcu.errNote(n.src_loc, err_msg, "{s}", .{n.msg});
     }
     return err_msg;
+}
+
+/// Emits a primary diagnostic with zero or more secondary notes for `anal_unit` into
+/// `zcu.failed_analysis` and returns `error.AlreadyReported`.
+///
+/// Why: Diagnostics like 3-span `zest.core.alias_conflict` (conflict + borrow creation +
+/// borrow later-use) and call-argument `zest.uninit.read` (read + undef init + fix hint)
+/// attach multiple structured notes in a single `Zcu.ErrorMsg` so both CLI text and
+/// `--error-format=json` surface every span together.
+pub fn reportErrorWithNotes(
+    zcu: *Zcu,
+    anal_unit: InternPool.AnalUnit,
+    src_loc: Zcu.LazySrcLoc,
+    notes: []const Note,
+    comptime format: []const u8,
+    args: anytype,
+) Zcu.SemaError {
+    std.debug.assert(!zcu.transitive_failed_analysis.contains(anal_unit));
+
+    const gpa = zcu.gpa;
+    if (zcu.failed_analysis.contains(anal_unit)) return error.AlreadyReported;
+
+    const err_msg = try createErrorMsg(zcu, src_loc, notes, format, args);
+    err_msg.reference_trace_root = anal_unit.toOptional();
+
+    zcu.failed_analysis.putNoClobber(gpa, anal_unit, err_msg) catch |err| {
+        err_msg.destroy(gpa);
+        return err;
+    };
+    return error.AlreadyReported;
 }
 
 /// Emits a primary diagnostic (and optional secondary note) for `anal_unit` into
@@ -93,19 +128,10 @@ pub fn reportError(
     comptime format: []const u8,
     args: anytype,
 ) Zcu.SemaError {
-    std.debug.assert(!zcu.transitive_failed_analysis.contains(anal_unit));
-
-    const gpa = zcu.gpa;
-    if (zcu.failed_analysis.contains(anal_unit)) return error.AlreadyReported;
-
-    const err_msg = try createErrorMsg(zcu, src_loc, note, format, args);
-    err_msg.reference_trace_root = anal_unit.toOptional();
-
-    zcu.failed_analysis.putNoClobber(gpa, anal_unit, err_msg) catch |err| {
-        err_msg.destroy(gpa);
-        return err;
-    };
-    return error.AlreadyReported;
+    if (note) |n| {
+        return reportErrorWithNotes(zcu, anal_unit, src_loc, &.{n}, format, args);
+    }
+    return reportErrorWithNotes(zcu, anal_unit, src_loc, &.{}, format, args);
 }
 
 /// Returns true if `ty` is `.none`, `.generic_poison_type`, or `.undef`.

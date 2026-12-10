@@ -17,9 +17,16 @@ const ZestCore = @import("zest_core.zig");
 
 const Note = ZestCommon.Note;
 const reportError = ZestCommon.reportError;
+const reportErrorWithNotes = ZestCommon.reportErrorWithNotes;
+
+/// Returns `"in .zest files"` for `.zest` sources and `"in Core Zest"` when checking
+/// `.zig` sources under `-fzest`, so diagnostics never misreport a `.zig` file as `.zest`.
+fn zestContextPhrase(file: *const Zcu.File) []const u8 {
+    return if (std.mem.endsWith(u8, file.path.sub_path, ".zest")) "in .zest files" else "in Core Zest";
+}
 
 // ---------------------------------------------------------------------------
-// Pass 1: Sema-level raw unsafe checks (active only for `.zest` source files)
+// Pass 1: Sema-level raw unsafe checks (active for `.zest` files and `-fzest`)
 // ---------------------------------------------------------------------------
 
 pub fn checkPtrCastFlags(
@@ -28,21 +35,23 @@ pub fn checkPtrCastFlags(
     src: Zcu.LazySrcLoc,
     flags: Zir.Inst.FullPtrCastFlags,
 ) Zcu.CompileError!void {
-    if (!block.getFileScope(sema.pt.zcu).isZest()) return;
+    const file = block.getFileScope(sema.pt.zcu);
+    if (!file.isZest()) return;
+    const ctx = zestContextPhrase(file);
     if (flags.ptr_cast) {
-        return sema.fail(block, src, "zest.raw.ptr_cast: @ptrCast is forbidden in .zest files", .{});
+        return sema.fail(block, src, "zest.raw.ptr_cast: @ptrCast is forbidden {s}", .{ctx});
     }
     if (flags.align_cast) {
-        return sema.fail(block, src, "zest.raw.align_cast: @alignCast is forbidden in .zest files", .{});
+        return sema.fail(block, src, "zest.raw.align_cast: @alignCast is forbidden {s}", .{ctx});
     }
     if (flags.const_cast) {
-        return sema.fail(block, src, "zest.raw.const_cast: @constCast is forbidden in .zest files", .{});
+        return sema.fail(block, src, "zest.raw.const_cast: @constCast is forbidden {s}", .{ctx});
     }
     if (flags.volatile_cast) {
-        return sema.fail(block, src, "zest.raw.volatile_cast: @volatileCast is forbidden in .zest files", .{});
+        return sema.fail(block, src, "zest.raw.volatile_cast: @volatileCast is forbidden {s}", .{ctx});
     }
     if (flags.addrspace_cast) {
-        return sema.fail(block, src, "zest.raw.addrspace_cast: @addrSpaceCast is forbidden in .zest files", .{});
+        return sema.fail(block, src, "zest.raw.addrspace_cast: @addrSpaceCast is forbidden {s}", .{ctx});
     }
 }
 
@@ -51,12 +60,13 @@ pub fn checkSetRuntimeSafetyFalse(
     block: *Sema.Block,
     src: Zcu.LazySrcLoc,
 ) Zcu.CompileError!void {
-    if (!block.getFileScope(sema.pt.zcu).isZest()) return;
+    const file = block.getFileScope(sema.pt.zcu);
+    if (!file.isZest()) return;
     return sema.fail(
         block,
         src,
-        "zest.raw.runtime_safety_off: @setRuntimeSafety(false) is forbidden in .zest files",
-        .{},
+        "zest.raw.runtime_safety_off: @setRuntimeSafety(false) is forbidden {s}",
+        .{zestContextPhrase(file)},
     );
 }
 
@@ -65,12 +75,13 @@ pub fn checkFieldParentPtr(
     block: *Sema.Block,
     src: Zcu.LazySrcLoc,
 ) Zcu.CompileError!void {
-    if (!block.getFileScope(sema.pt.zcu).isZest()) return;
+    const file = block.getFileScope(sema.pt.zcu);
+    if (!file.isZest()) return;
     return sema.fail(
         block,
         src,
-        "zest.raw.field_parent_ptr: @fieldParentPtr is forbidden in .zest files",
-        .{},
+        "zest.raw.field_parent_ptr: @fieldParentPtr is forbidden {s}",
+        .{zestContextPhrase(file)},
     );
 }
 
@@ -79,8 +90,9 @@ pub fn checkPtrFromInt(
     block: *Sema.Block,
     src: Zcu.LazySrcLoc,
 ) Zcu.CompileError!void {
-    if (!block.getFileScope(sema.pt.zcu).isZest()) return;
-    return sema.fail(block, src, "zest.raw.ptr_from_int: @ptrFromInt is forbidden in .zest files", .{});
+    const file = block.getFileScope(sema.pt.zcu);
+    if (!file.isZest()) return;
+    return sema.fail(block, src, "zest.raw.ptr_from_int: @ptrFromInt is forbidden {s}", .{zestContextPhrase(file)});
 }
 
 pub fn checkIntFromPtr(
@@ -88,8 +100,9 @@ pub fn checkIntFromPtr(
     block: *Sema.Block,
     src: Zcu.LazySrcLoc,
 ) Zcu.CompileError!void {
-    if (!block.getFileScope(sema.pt.zcu).isZest()) return;
-    return sema.fail(block, src, "zest.raw.int_from_ptr: @intFromPtr is forbidden in .zest files", .{});
+    const file = block.getFileScope(sema.pt.zcu);
+    if (!file.isZest()) return;
+    return sema.fail(block, src, "zest.raw.int_from_ptr: @intFromPtr is forbidden {s}", .{zestContextPhrase(file)});
 }
 
 pub fn checkInlineAsm(
@@ -97,8 +110,9 @@ pub fn checkInlineAsm(
     block: *Sema.Block,
     src: Zcu.LazySrcLoc,
 ) Zcu.CompileError!void {
-    if (!block.getFileScope(sema.pt.zcu).isZest()) return;
-    return sema.fail(block, src, "zest.raw.inline_asm: inline assembly is forbidden in .zest files", .{});
+    const file = block.getFileScope(sema.pt.zcu);
+    if (!file.isZest()) return;
+    return sema.fail(block, src, "zest.raw.inline_asm: inline assembly is forbidden {s}", .{zestContextPhrase(file)});
 }
 
 pub fn checkPtrSize(
@@ -107,20 +121,22 @@ pub fn checkPtrSize(
     src: Zcu.LazySrcLoc,
     size: std.lang.Type.Pointer.Size,
 ) Zcu.CompileError!void {
-    if (!block.getFileScope(sema.pt.zcu).isZest()) return;
+    const file = block.getFileScope(sema.pt.zcu);
+    if (!file.isZest()) return;
+    const ctx = zestContextPhrase(file);
     switch (size) {
         .one, .slice => {},
         .many => return sema.fail(
             block,
             src,
-            "zest.raw.many_ptr: unbounded many-item pointer '[*]T' is forbidden in .zest files; use a slice '[]T'",
-            .{},
+            "zest.raw.many_ptr: unbounded many-item pointer '[*]T' is forbidden {s}; use a slice '[]T'",
+            .{ctx},
         ),
         .c => return sema.fail(
             block,
             src,
-            "zest.raw.c_ptr: C pointer '[*c]T' is forbidden in .zest files",
-            .{},
+            "zest.raw.c_ptr: C pointer '[*c]T' is forbidden {s}",
+            .{ctx},
         ),
     }
 }
@@ -130,11 +146,20 @@ pub fn checkExtern(
     block: *Sema.Block,
     src: Zcu.LazySrcLoc,
 ) Zcu.CompileError!void {
-    if (!block.getFileScope(sema.pt.zcu).isZest()) return;
+    const file = block.getFileScope(sema.pt.zcu);
+    if (!file.isZest()) return;
+    if (std.mem.endsWith(u8, file.path.sub_path, ".zest")) {
+        return sema.fail(
+            block,
+            src,
+            "zest.raw.extern_ffi: extern FFI declarations belong in .zig substrate modules, not .zest",
+            .{},
+        );
+    }
     return sema.fail(
         block,
         src,
-        "zest.raw.extern_ffi: extern FFI declarations belong in .zig substrate modules, not .zest",
+        "zest.raw.extern_ffi: extern FFI declarations are forbidden in Core Zest (isolate FFI in a non-Zest .zig substrate module)",
         .{},
     );
 }
@@ -157,12 +182,13 @@ pub fn checkPtrAllowZero(
     is_allowzero: bool,
 ) Zcu.CompileError!void {
     if (!is_allowzero) return;
-    if (!block.getFileScope(sema.pt.zcu).isZest()) return;
+    const file = block.getFileScope(sema.pt.zcu);
+    if (!file.isZest()) return;
     return sema.fail(
         block,
         src,
-        "zest.raw.ptr_cast: allowzero pointers are forbidden in .zest files",
-        .{},
+        "zest.raw.ptr_cast: allowzero pointers are forbidden {s}",
+        .{zestContextPhrase(file)},
     );
 }
 
@@ -330,13 +356,14 @@ pub fn checkTypeAllowZero(
     ty: Type,
 ) Zcu.CompileError!void {
     const zcu = sema.pt.zcu;
-    if (!block.getFileScope(zcu).isZest()) return;
+    const file = block.getFileScope(zcu);
+    if (!file.isZest()) return;
     if (try typeContainsAllowZeroPtr(zcu, ty)) {
         return sema.fail(
             block,
             src,
-            "zest.raw.ptr_cast: allowzero pointers are forbidden in .zest files",
-            .{},
+            "zest.raw.ptr_cast: allowzero pointers are forbidden {s}",
+            .{zestContextPhrase(file)},
         );
     }
 }
@@ -543,8 +570,8 @@ pub fn checkCallRaw(
         return sema.fail(
             block,
             call_src,
-            "zest.raw.ptr_cast: allowzero pointers are forbidden in .zest files",
-            .{},
+            "zest.raw.ptr_cast: allowzero pointers are forbidden {s}",
+            .{zestContextPhrase(block.getFileScope(zcu))},
         );
     }
 
@@ -1384,6 +1411,10 @@ const UninitChecker = struct {
     cur_dbg: ?ZestCommon.DbgPos = null,
     cur_is_zest: bool,
     enclosing_is_zest: bool,
+    /// True while validating pointer/slice call arguments in `.call` so
+    /// `zest.uninit.read` attaches an actionable note explaining why the
+    /// buffer must be zero-initialized or wrapped in `OutSlice`/`Writer.fixed`.
+    in_call_arg_check: bool = false,
     alloc_indices: std.AutoHashMapUnmanaged(Air.Inst.Index, u32) = .empty,
     heap_alloc_slots: std.AutoHashMapUnmanaged(Air.Inst.Index, u32) = .empty,
     elem_ptr_slots: std.AutoHashMapUnmanaged(Air.Inst.Index, u32) = .empty,
@@ -1959,6 +1990,41 @@ const UninitChecker = struct {
 
     fn resolveLoc(self: *const UninitChecker, loc: DbgLoc) Zcu.LazySrcLoc {
         return ZestCommon.resolveLoc(self.zcu, loc);
+    }
+
+    fn curZestContextPhrase(self: *const UninitChecker) []const u8 {
+        const file = self.zcu.fileByIndex(self.zcu.navFileScopeIndex(self.cur_nav));
+        return zestContextPhrase(file);
+    }
+
+    /// Emits a `zest.uninit.read` error with the optional `undefined`-origin note and,
+    /// when triggered by passing an uninitialized buffer to a call not proven write-only,
+    /// an actionable note guiding the user to zero-initialize or use `OutSlice`/`Writer.fixed`.
+    fn reportUninitRead(
+        self: *const UninitChecker,
+        undef_loc: ?DbgLoc,
+        undef_note_msg: []const u8,
+        comptime fmt: []const u8,
+        args: anytype,
+    ) Zcu.SemaError {
+        const read_src = self.resolveLoc(self.currentLoc());
+        var notes_buf: [2]Note = undefined;
+        var n_notes: usize = 0;
+        if (undef_loc) |ul| {
+            notes_buf[n_notes] = .{
+                .src_loc = self.resolveLoc(ul),
+                .msg = undef_note_msg,
+            };
+            n_notes += 1;
+        }
+        if (self.in_call_arg_check) {
+            notes_buf[n_notes] = .{
+                .src_loc = read_src,
+                .msg = "uninitialized buffer passed to call that is not proven write-only; zero-initialize (e.g. '= .{0} ** N' or 'std.mem.zeroes') or use std.zest.OutSlice / std.Io.Writer.fixed",
+            };
+            n_notes += 1;
+        }
+        return reportErrorWithNotes(self.zcu, self.anal_unit, read_src, notes_buf[0..n_notes], fmt, args);
     }
 
     fn cloneState(self: *UninitChecker, src: *const StateVec) Allocator.Error!StateVec {
@@ -4025,26 +4091,17 @@ const UninitChecker = struct {
                             }
                         },
                         .uninit, .partial => {
-                            const read_src = self.resolveLoc(self.currentLoc());
-                            const note: ?Note = if (slot.undef_loc) |ul| .{
-                                .src_loc = self.resolveLoc(ul),
-                                .msg = "initialized to 'undefined' here",
-                            } else null;
                             if (slot.var_name) |name| {
-                                return reportError(
-                                    self.zcu,
-                                    self.anal_unit,
-                                    read_src,
-                                    note,
+                                return self.reportUninitRead(
+                                    slot.undef_loc,
+                                    "initialized to 'undefined' here",
                                     "zest.uninit.read: read of uninitialized variable '{s}'",
                                     .{name},
                                 );
                             }
-                            return reportError(
-                                self.zcu,
-                                self.anal_unit,
-                                read_src,
-                                note,
+                            return self.reportUninitRead(
+                                slot.undef_loc,
+                                "initialized to 'undefined' here",
                                 "zest.uninit.read: read of uninitialized memory",
                                 .{},
                             );
@@ -4091,15 +4148,9 @@ const UninitChecker = struct {
                 else
                     false;
                 if (is_uninit_pending) {
-                    const note: ?Note = .{
-                        .src_loc = self.resolveLoc(p.undef_loc),
-                        .msg = "payload set with uninitialized value here",
-                    };
-                    return reportError(
-                        self.zcu,
-                        self.anal_unit,
-                        self.resolveLoc(self.currentLoc()),
-                        note,
+                    return self.reportUninitRead(
+                        p.undef_loc,
+                        "payload set with uninitialized value here",
                         "zest.uninit.read: read of uninitialized memory",
                         .{},
                     );
@@ -4111,11 +4162,9 @@ const UninitChecker = struct {
     fn checkReadVal(self: *UninitChecker, state: *const StateVec, ptr_val: AbsVal, report_errors: bool) Zcu.SemaError!void {
         if (!report_errors) return;
         if ((self.cur_is_zest or self.enclosing_is_zest) and ptr_val.ptr_taint.always_uninit) {
-            return reportError(
-                self.zcu,
-                self.anal_unit,
-                self.resolveLoc(self.currentLoc()),
+            return self.reportUninitRead(
                 null,
+                "",
                 "zest.uninit.read: read of uninitialized buffer",
                 .{},
             );
@@ -4161,26 +4210,17 @@ const UninitChecker = struct {
                     if (slot.state == .partial and origin.is_partial and !hasUndefAtPath(slot.val, eff_path)) {
                         continue;
                     }
-                    const read_src = self.resolveLoc(self.currentLoc());
-                    const note: ?Note = if (slot.undef_loc) |ul| .{
-                        .src_loc = self.resolveLoc(ul),
-                        .msg = "initialized to 'undefined' here",
-                    } else null;
                     if (slot.var_name) |name| {
-                        return reportError(
-                            self.zcu,
-                            self.anal_unit,
-                            read_src,
-                            note,
+                        return self.reportUninitRead(
+                            slot.undef_loc,
+                            "initialized to 'undefined' here",
                             "zest.uninit.read: read of uninitialized variable '{s}'",
                             .{name},
                         );
                     }
-                    return reportError(
-                        self.zcu,
-                        self.anal_unit,
-                        read_src,
-                        note,
+                    return self.reportUninitRead(
+                        slot.undef_loc,
+                        "initialized to 'undefined' here",
                         "zest.uninit.read: read of uninitialized memory",
                         .{},
                     );
@@ -5294,8 +5334,8 @@ const UninitChecker = struct {
                                 self.anal_unit,
                                 self.resolveLoc(self.currentLoc()),
                                 null,
-                                "zest.raw.ptr_cast: allowzero pointers are forbidden in .zest files",
-                                .{},
+                                "zest.raw.ptr_cast: allowzero pointers are forbidden {s}",
+                                .{self.curZestContextPhrase()},
                             );
                         }
                     }
@@ -5318,8 +5358,8 @@ const UninitChecker = struct {
                                     self.anal_unit,
                                     self.resolveLoc(self.currentLoc()),
                                     null,
-                                    "zest.raw.ptr_cast: allowzero pointers are forbidden in .zest files",
-                                    .{},
+                                    "zest.raw.ptr_cast: allowzero pointers are forbidden {s}",
+                                    .{self.curZestContextPhrase()},
                                 );
                             }
                         }
@@ -5506,8 +5546,8 @@ const UninitChecker = struct {
                                 self.anal_unit,
                                 self.resolveLoc(self.currentLoc()),
                                 null,
-                                "zest.raw.ptr_cast: allowzero pointers are forbidden in .zest files",
-                                .{},
+                                "zest.raw.ptr_cast: allowzero pointers are forbidden {s}",
+                                .{self.curZestContextPhrase()},
                             );
                         }
                     }
@@ -5522,8 +5562,8 @@ const UninitChecker = struct {
                                 self.anal_unit,
                                 self.resolveLoc(self.currentLoc()),
                                 null,
-                                "zest.raw.ptr_cast: allowzero pointers are forbidden in .zest files",
-                                .{},
+                                "zest.raw.ptr_cast: allowzero pointers are forbidden {s}",
+                                .{self.curZestContextPhrase()},
                             );
                         }
                     }
@@ -6061,8 +6101,8 @@ const UninitChecker = struct {
                                 self.anal_unit,
                                 self.resolveLoc(self.currentLoc()),
                                 null,
-                                "zest.raw.ptr_cast: allowzero pointers are forbidden in .zest files",
-                                .{},
+                                "zest.raw.ptr_cast: allowzero pointers are forbidden {s}",
+                                .{self.curZestContextPhrase()},
                             );
                         }
                     }
@@ -6610,8 +6650,8 @@ const UninitChecker = struct {
                                 self.anal_unit,
                                 self.resolveLoc(self.currentLoc()),
                                 null,
-                                "zest.raw.ptr_cast: allowzero pointers are forbidden in .zest files",
-                                .{},
+                                "zest.raw.ptr_cast: allowzero pointers are forbidden {s}",
+                                .{self.curZestContextPhrase()},
                             );
                         }
                     }
@@ -6703,8 +6743,8 @@ const UninitChecker = struct {
                                 self.anal_unit,
                                 self.resolveLoc(self.currentLoc()),
                                 null,
-                                "zest.raw.ptr_cast: allowzero pointers are forbidden in .zest files",
-                                .{},
+                                "zest.raw.ptr_cast: allowzero pointers are forbidden {s}",
+                                .{self.curZestContextPhrase()},
                             );
                         }
                     }
@@ -6776,8 +6816,8 @@ const UninitChecker = struct {
                             self.anal_unit,
                             self.resolveLoc(self.currentLoc()),
                             null,
-                            "zest.raw.ptr_cast: allowzero pointers are forbidden in .zest files",
-                            .{},
+                            "zest.raw.ptr_cast: allowzero pointers are forbidden {s}",
+                            .{self.curZestContextPhrase()},
                         );
                     }
                     const is_out_slice_init = isOutSliceInitCall(self.zcu, call.callee, call.args, ret_ty);
@@ -6825,8 +6865,8 @@ const UninitChecker = struct {
                                 self.anal_unit,
                                 self.resolveLoc(self.currentLoc()),
                                 null,
-                                "zest.raw.ptr_cast: allowzero pointers are forbidden in .zest files",
-                                .{},
+                                "zest.raw.ptr_cast: allowzero pointers are forbidden {s}",
+                                .{self.curZestContextPhrase()},
                             );
                         }
                         const arg_val = try self.getVal(arg);
@@ -6847,13 +6887,20 @@ const UninitChecker = struct {
                             skip_heap_partial_read or
                             is_crypto_out_buf or
                             is_io_reader_out_buf;
-                        if (!is_do_not_opt and !skip_out_buf_read) {
-                            try self.checkValNestedReads(state, arg_val, arg_ty, report_errors);
+                        {
+                            const prev_in_call_arg = self.in_call_arg_check;
+                            self.in_call_arg_check = true;
+                            defer self.in_call_arg_check = prev_in_call_arg;
+                            if (!is_do_not_opt and !skip_out_buf_read) {
+                                try self.checkValNestedReads(state, arg_val, arg_ty, report_errors);
+                            }
+                            if (arg_ty.isPtrAtRuntime(self.zcu) or arg_ty.isSlice(self.zcu)) {
+                                if (!skip_out_buf_read) {
+                                    try self.checkRead(state, arg, report_errors);
+                                }
+                            }
                         }
                         if (arg_ty.isPtrAtRuntime(self.zcu) or arg_ty.isSlice(self.zcu)) {
-                            if (!skip_out_buf_read) {
-                                try self.checkRead(state, arg, report_errors);
-                            }
                             if (is_crypto_out_buf) {
                                 try self.markTargetSlot(state, arg_val, .{ .kind = .defined });
                             } else if (is_io_reader_out_buf) {

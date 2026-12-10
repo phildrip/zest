@@ -953,6 +953,59 @@ fn formatForbiddenReason(
     return buf[0 .. pos + msg.len];
 }
 
+const ViewFieldInfo = struct {
+    name: []const u8,
+    ty: Type,
+};
+
+/// Inspects a `.view` struct to find the first field that classifies it as a View
+/// (`.ref` or `.view`, or specifically a mutable ref/view when `require_mut` is true).
+///
+/// Why: Naming the exact offending field (e.g. `field 'buf' of type '[]const u8'`) in
+/// `zest.core.type_wall` diagnostics immediately shows why a struct is classified as a
+/// View and which field to separate from mutable cursor state.
+fn findViewTriggerField(
+    ty: Type,
+    zcu: *Zcu,
+    stack: *[32]InternPool.Index,
+    depth: usize,
+    require_mut: bool,
+) ?ViewFieldInfo {
+    const u = ZestCommon.unwrapOptAndErr(ty, zcu);
+    if (ZestCommon.isPoisonOrNone(u) or depth >= 32) return null;
+    if (u.zigTypeTag(zcu) != .@"struct" or u.isTuple(zcu)) return null;
+    const ip = &zcu.intern_pool;
+    const key_ip = u.toIntern();
+    for (stack[0..depth]) |prev| {
+        if (prev == key_ip) return null;
+    }
+    const st = ip.loadStructType(key_ip);
+    if (!ZestCommon.structFieldsAreResolved(st, ip)) return null;
+    const ftypes = st.field_types.get(ip);
+    const fnames = st.field_names.get(ip);
+    for (ftypes, 0..) |fty_ip, fi| {
+        if (fi >= fnames.len) continue;
+        const fty: Type = .fromInterned(fty_ip);
+        var cstack = stack.*;
+        cstack[depth] = key_ip;
+        const fu = classifyTypeRec(fty, zcu, null, &cstack, depth + 1);
+        if (fu == .ref or fu == .view) {
+            if (!require_mut or ZestCommon.typeCanContainMutablePtrOrSlice(fty, zcu)) {
+                return .{ .name = fnames[fi].toSlice(ip), .ty = fty };
+            }
+        }
+    }
+    return null;
+}
+
+/// Returns concise remediation guidance when a container's element type is a borrowed Ref/View.
+fn containerElemHint(u: TypeUniverse) []const u8 {
+    return switch (u) {
+        .view, .ref => " (store index ranges or owned values like std.zest.OwnedSlice instead of borrowed views)",
+        else => "",
+    };
+}
+
 fn explainForbiddenType(ty: Type, zcu: *Zcu, buf: []u8) []const u8 {
     var stack: [32]InternPool.Index = undefined;
     var path: [8][]const u8 = undefined;
@@ -971,12 +1024,12 @@ fn explainForbiddenTypeRec(
     const p = path[0..path_len];
     const u = ZestCommon.unwrapOptAndErr(ty, zcu);
     if (ZestCommon.isPoisonOrNone(u)) return formatForbiddenReason(buf, p, "unresolved type", .{});
-    if (depth >= 32) return formatForbiddenReason(buf, p, "recursive type cycle", .{});
+    if (depth >= 32) return formatForbiddenReason(buf, p, "recursive type cycle (use std.zest.Pool or integer index handles instead of raw self-referential pointers)", .{});
 
     const ip = &zcu.intern_pool;
     const key_ip = u.toIntern();
     for (stack[0..depth]) |prev| {
-        if (prev == key_ip) return formatForbiddenReason(buf, p, "recursive type cycle", .{});
+        if (prev == key_ip) return formatForbiddenReason(buf, p, "recursive type cycle (use std.zest.Pool or integer index handles instead of raw self-referential pointers)", .{});
     }
     stack[depth] = key_ip;
 
@@ -996,10 +1049,26 @@ fn explainForbiddenTypeRec(
             const child_u = classifyTypeRec(child, zcu, null, &cstack, depth + 1);
             if (child_u == .view) {
                 if (info.flags.size != .one) {
-                    return formatForbiddenReason(buf, p, "slice of View struct (only '*const View' is allowed)", .{});
+                    return formatForbiddenReason(buf, p, "slice of View struct (only '*const View' is allowed; store index ranges or owned values instead)", .{});
                 }
                 if (!info.flags.is_const) {
-                    return formatForbiddenReason(buf, p, "mutable pointer to View struct (only '*const View' is allowed)", .{});
+                    if (findViewTriggerField(child, zcu, stack, depth + 1, false)) |vf| {
+                        return formatForbiddenReason(
+                            buf,
+                            p,
+                            "mutable pointer to View struct (field '{s}' of type '{f}'; separate borrowed views from mutable cursor state, or pass '*const View')",
+                            .{ vf.name, vf.ty.fmt(zcu) },
+                        );
+                    }
+                    return formatForbiddenReason(buf, p, "mutable pointer to View struct (separate borrowed views from mutable cursor state, or pass '*const View')", .{});
+                }
+                if (findViewTriggerField(child, zcu, stack, depth + 1, true)) |vf| {
+                    return formatForbiddenReason(
+                        buf,
+                        p,
+                        "pointer to View struct with mutable interior (field '{s}' of type '{f}'; only '*const View' without mutable fields is allowed)",
+                        .{ vf.name, vf.ty.fmt(zcu) },
+                    );
                 }
                 return formatForbiddenReason(buf, p, "pointer to View struct with mutable interior (only '*const View' without mutable fields is allowed)", .{});
             }
@@ -1045,7 +1114,7 @@ fn explainForbiddenTypeRec(
                             var cstack = stack.*;
                             const eu = classifyTypeRec(elem, zcu, null, &cstack, depth + 1);
                             if (eu == .forbidden) return explainForbiddenTypeRec(elem, zcu, stack, depth + 1, path, path_len, buf);
-                            if (eu != .value) return formatForbiddenReason(buf, p, "container 'ArrayList' requires Value elements (got {s})", .{universeDisplayName(eu)});
+                            if (eu != .value) return formatForbiddenReason(buf, p, "container 'ArrayList' requires Value elements (got {s}){s}", .{ universeDisplayName(eu), containerElemHint(eu) });
                         }
                         break;
                     }
@@ -1063,7 +1132,7 @@ fn explainForbiddenTypeRec(
                             var cstack = stack.*;
                             const eu = classifyTypeRec(elem, zcu, null, &cstack, depth + 1);
                             if (eu == .forbidden) return explainForbiddenTypeRec(elem, zcu, stack, depth + 1, path, path_len, buf);
-                            if (eu != .value) return formatForbiddenReason(buf, p, "container 'BoundedArray' requires Value elements (got {s})", .{universeDisplayName(eu)});
+                            if (eu != .value) return formatForbiddenReason(buf, p, "container 'BoundedArray' requires Value elements (got {s}){s}", .{ universeDisplayName(eu), containerElemHint(eu) });
                         }
                         break;
                     }
@@ -1081,7 +1150,7 @@ fn explainForbiddenTypeRec(
                             var cstack = stack.*;
                             const eu = classifyTypeRec(elem, zcu, null, &cstack, depth + 1);
                             if (eu == .forbidden) return explainForbiddenTypeRec(elem, zcu, stack, depth + 1, path, path_len, buf);
-                            if (eu != .value) return formatForbiddenReason(buf, p, "container 'OwnedSlice' requires Value elements (got {s})", .{universeDisplayName(eu)});
+                            if (eu != .value) return formatForbiddenReason(buf, p, "container 'OwnedSlice' requires Value elements (got {s}){s}", .{ universeDisplayName(eu), containerElemHint(eu) });
                         }
                         break;
                     }
@@ -1105,7 +1174,7 @@ fn explainForbiddenTypeRec(
                                                 var cstack = stack.*;
                                                 const eu = classifyTypeRec(elem, zcu, null, &cstack, depth + 1);
                                                 if (eu == .forbidden) return explainForbiddenTypeRec(elem, zcu, stack, depth + 1, path, path_len, buf);
-                                                if (eu != .value) return formatForbiddenReason(buf, p, "container 'Pool' requires Value elements (got {s})", .{universeDisplayName(eu)});
+                                                if (eu != .value) return formatForbiddenReason(buf, p, "container 'Pool' requires Value elements (got {s}){s}", .{ universeDisplayName(eu), containerElemHint(eu) });
                                                 break;
                                             }
                                         }
@@ -1129,7 +1198,7 @@ fn explainForbiddenTypeRec(
                                 var cstack = stack.*;
                                 const eu = classifyTypeRec(elem, zcu, null, &cstack, depth + 1);
                                 if (eu == .forbidden) return explainForbiddenTypeRec(elem, zcu, stack, depth + 1, path, path_len, buf);
-                                if (eu != .value) return formatForbiddenReason(buf, p, "container 'OutSlice' requires Value elements (got {s})", .{universeDisplayName(eu)});
+                                if (eu != .value) return formatForbiddenReason(buf, p, "container 'OutSlice' requires Value elements (got {s}){s}", .{ universeDisplayName(eu), containerElemHint(eu) });
                             }
                             break;
                         }
@@ -1142,7 +1211,7 @@ fn explainForbiddenTypeRec(
                     var cstack = stack.*;
                     const eu = classifyTypeRec(elem, zcu, null, &cstack, depth + 1);
                     if (eu == .forbidden) return explainForbiddenTypeRec(elem, zcu, stack, depth + 1, path, path_len, buf);
-                    if (eu != .value) return formatForbiddenReason(buf, p, "container 'MultiArrayList' requires Value elements (got {s})", .{universeDisplayName(eu)});
+                    if (eu != .value) return formatForbiddenReason(buf, p, "container 'MultiArrayList' requires Value elements (got {s}){s}", .{ universeDisplayName(eu), containerElemHint(eu) });
                 }
                 return formatForbiddenReason(buf, p, "container 'MultiArrayList' requires Value elements", .{});
             }
@@ -1162,7 +1231,7 @@ fn explainForbiddenTypeRec(
                     var cstack = stack.*;
                     const eu = classifyTypeRec(elem, zcu, null, &cstack, depth + 1);
                     if (eu == .forbidden) return explainForbiddenTypeRec(elem, zcu, stack, depth + 1, path, path_len, buf);
-                    if (eu != .value) return formatForbiddenReason(buf, p, "container 'MultiArrayList.Slice' requires Value elements (got {s})", .{universeDisplayName(eu)});
+                    if (eu != .value) return formatForbiddenReason(buf, p, "container 'MultiArrayList.Slice' requires Value elements (got {s}){s}", .{ universeDisplayName(eu), containerElemHint(eu) });
                 }
                 return formatForbiddenReason(buf, p, "container 'MultiArrayList.Slice' requires Value elements", .{});
             }
@@ -1172,13 +1241,13 @@ fn explainForbiddenTypeRec(
                     var cstack = stack.*;
                     const ku = classifyTypeRec(k_ty, zcu, null, &cstack, depth + 1);
                     if (ku == .forbidden) return explainForbiddenTypeRec(k_ty, zcu, stack, depth + 1, path, path_len, buf);
-                    if (ku != .value) return formatForbiddenReason(buf, p, "container 'HashMap' requires Value elements (got {s} key)", .{universeDisplayName(ku)});
+                    if (ku != .value) return formatForbiddenReason(buf, p, "container 'HashMap' requires Value elements (got {s} key){s}", .{ universeDisplayName(ku), containerElemHint(ku) });
                 }
                 if (kv.val) |v_ty| {
                     var cstack = stack.*;
                     const vu = classifyTypeRec(v_ty, zcu, null, &cstack, depth + 1);
                     if (vu == .forbidden) return explainForbiddenTypeRec(v_ty, zcu, stack, depth + 1, path, path_len, buf);
-                    if (vu != .value) return formatForbiddenReason(buf, p, "container 'HashMap' requires Value elements (got {s})", .{universeDisplayName(vu)});
+                    if (vu != .value) return formatForbiddenReason(buf, p, "container 'HashMap' requires Value elements (got {s}){s}", .{ universeDisplayName(vu), containerElemHint(vu) });
                 }
                 return formatForbiddenReason(buf, p, "container 'HashMap' requires Value elements", .{});
             }
@@ -1872,7 +1941,7 @@ const CoreChecker = struct {
     fn checkTypeAllowed(self: *const CoreChecker, ty: Type, what: []const u8) Zcu.SemaError!TypeUniverse {
         const u = classifyTypePt(ty, self.pt);
         if (u == .forbidden) {
-            var reason_buf: [512]u8 = undefined;
+            var reason_buf: [768]u8 = undefined;
             const reason = explainForbiddenType(ty, self.zcu, &reason_buf);
             return self.fail("zest.core.type_wall: {s} has forbidden non-Core-Zest type '{f}': {s}", .{ what, ty.fmt(self.zcu), reason });
         }
@@ -2080,7 +2149,7 @@ const CoreChecker = struct {
                 .slice_len => {
                     try self.touchRefWithUseKind(data.ty_op.operand, pos, .readonly_meta);
                 },
-                .load, .bit_cast, .bit_cast_safe, .slice_ptr, .ptr_slice_len_ptr, .ptr_slice_ptr_ptr, .array_to_slice, .splat, .get_union_tag, .struct_field_ptr_index_0, .struct_field_ptr_index_1, .struct_field_ptr_index_2, .struct_field_ptr_index_3, .optional_payload, .optional_payload_ptr, .optional_payload_ptr_set, .unwrap_errunion_payload, .unwrap_errunion_payload_ptr, .errunion_payload_ptr_set, .unwrap_errunion_err, .unwrap_errunion_err_ptr, .wrap_optional, .wrap_errunion_payload, .wrap_errunion_err, .int_cast, .int_cast_safe, .error_cast, .int_from_float, .int_from_float_safe, .float_from_int, .fpext, .fptrunc, .trunc, .clz, .ctz, .popcount, .byte_swap, .bit_reverse, .not, .abs => {
+                .load, .bit_cast, .bit_cast_safe, .slice_ptr, .ptr_slice_len_ptr, .ptr_slice_ptr_ptr, .array_to_slice, .array_to_vector, .splat, .get_union_tag, .struct_field_ptr_index_0, .struct_field_ptr_index_1, .struct_field_ptr_index_2, .struct_field_ptr_index_3, .optional_payload, .optional_payload_ptr, .optional_payload_ptr_set, .unwrap_errunion_payload, .unwrap_errunion_payload_ptr, .errunion_payload_ptr_set, .unwrap_errunion_err, .unwrap_errunion_err_ptr, .wrap_optional, .wrap_errunion_payload, .wrap_errunion_err, .int_cast, .int_cast_safe, .error_cast, .int_from_float, .int_from_float_safe, .float_from_int, .fpext, .fptrunc, .trunc, .clz, .ctz, .popcount, .byte_swap, .bit_reverse, .not, .abs => {
                     try self.touchRef(data.ty_op.operand, pos);
                 },
 
@@ -2928,6 +2997,120 @@ const CoreChecker = struct {
         return self.checkAccessAgainstBorrowsEx(access, pos, null);
     }
 
+    /// Resolves an AIR instruction position `target_pos` to the nearest governing source
+    /// `DbgLoc` from `self.dbg_stmts` (which is sorted ascending by `.pos`).
+    ///
+    /// Why: Prefers a `dbg_stmt` in `self.cur_nav` or `self.owner_nav` so a borrow
+    /// consumed inside an inlined helper points to the user's statement rather than
+    /// internal stdlib code.
+    fn dbgLocAtPos(self: *const CoreChecker, target_pos: u32) ?ZestCommon.DbgLoc {
+        const stmts = self.dbg_stmts.items;
+        if (stmts.len == 0) return null;
+        var lo: usize = 0;
+        var hi: usize = stmts.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (stmts[mid].pos <= target_pos) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if (lo == 0) return null;
+        const exact_idx = lo - 1;
+        const exact = stmts[exact_idx];
+        if (exact.nav == self.cur_nav or exact.nav == self.owner_nav) {
+            return ZestCommon.makeDbgLoc(exact.nav, exact.dbg);
+        }
+        var i = exact_idx;
+        while (i > 0) {
+            i -= 1;
+            const e = stmts[i];
+            if (e.nav == self.cur_nav or e.nav == self.owner_nav) {
+                return ZestCommon.makeDbgLoc(e.nav, e.dbg);
+            }
+        }
+        return ZestCommon.makeDbgLoc(exact.nav, exact.dbg);
+    }
+
+    /// Finds the source location of the last runtime use keeping `b` live, reusing the
+    /// liveness `use_events` and `dbg_stmts` already collected during `prescanBody`.
+    ///
+    /// Why: Using `use_events` capped at `b.expires_at` pinpoints the actual runtime use
+    /// even when `recordLoopSpan` extended `b.expires_at` to a loop end or `cond_br`
+    /// narrowed `b.expires_at` to a branch-local use.
+    fn findBorrowLastUseLoc(self: *const CoreChecker, b: ActiveBorrow) ?ZestCommon.DbgLoc {
+        if (b.named_borrow) |bname| {
+            var i: usize = self.dbg_stmts.items.len;
+            while (i > 0) {
+                i -= 1;
+                const e = self.dbg_stmts.items[i];
+                if (e.pos > b.expires_at) continue;
+                if (e.nav != self.cur_nav and e.nav != self.owner_nav) continue;
+                if (self.locExprMentionsIdent(e.nav, e.dbg, bname)) {
+                    return ZestCommon.makeDbgLoc(e.nav, e.dbg);
+                }
+            }
+            return null;
+        }
+        if (b.is_reservation) {
+            if (b.expires_at < std.math.maxInt(u32)) {
+                return self.dbgLocAtPos(b.expires_at);
+            }
+            return null;
+        }
+        var max_ev_pos: ?u32 = null;
+        for (self.use_events.items) |ev| {
+            if (ev.pos > b.expires_at) continue;
+            if (ev.inst == b.holder or (b.exp_inst != null and ev.inst == b.exp_inst.?)) {
+                if (max_ev_pos == null or ev.pos > max_ev_pos.?) {
+                    max_ev_pos = ev.pos;
+                }
+            }
+        }
+        const target_pos = max_ev_pos orelse (if (b.expires_at < std.math.maxInt(u32)) b.expires_at else return null);
+        return self.dbgLocAtPos(target_pos);
+    }
+
+    /// Emits a 2- or 3-span `zest.core.alias_conflict` diagnostic:
+    /// - Primary error at the conflicting access with actionable fix guidance
+    /// - Note 1: `active mutable/shared borrow created here`
+    /// - Note 2: `active borrow later used here` when borrow liveness has a valid last-use
+    ///   location distinct from the creation location
+    fn reportAliasConflict(self: *const CoreChecker, b: ActiveBorrow, access_is_mut: bool) Zcu.SemaError {
+        var notes_buf: [2]ZestCommon.Note = undefined;
+        var n_notes: usize = 0;
+        if (b.origin_loc) |ol| {
+            notes_buf[n_notes] = .{
+                .src_loc = ZestCommon.resolveLoc(self.zcu, ol),
+                .msg = if (b.place.is_mut) "active mutable borrow created here" else "active shared borrow created here",
+            };
+            n_notes += 1;
+        }
+        if (self.findBorrowLastUseLoc(b)) |ul| {
+            const distinct_from_origin = if (b.origin_loc) |ol| !ZestCommon.DbgLoc.eql(ul, ol) else true;
+            const distinct_from_conflict = !ZestCommon.DbgLoc.eql(ul, self.curDbgLoc());
+            if (ul.has_dbg and distinct_from_origin and distinct_from_conflict) {
+                notes_buf[n_notes] = .{
+                    .src_loc = ZestCommon.resolveLoc(self.zcu, ul),
+                    .msg = "active borrow later used here",
+                };
+                n_notes += 1;
+            }
+        }
+        return ZestCommon.reportErrorWithNotes(
+            self.zcu,
+            self.anal_unit,
+            self.diagLoc(),
+            notes_buf[0..n_notes],
+            "zest.core.alias_conflict: conflicting {s} access while active {s} borrow is still live (finish using the borrow before mutating, or copy needed scalar values first)",
+            .{
+                if (access_is_mut) "mutable" else "shared",
+                if (b.place.is_mut) "mutable" else "shared",
+            },
+        );
+    }
+
     fn checkAccessAgainstBorrowsEx(self: *const CoreChecker, access: Place, pos: u32, memmove_inst: ?Air.Inst.Index) Zcu.SemaError!void {
         for (self.active_borrows.items) |b| {
             if (pos > b.expires_at) continue;
@@ -2958,15 +3141,7 @@ const CoreChecker = struct {
             }
             if (!(access.is_mut or b.place.is_mut)) continue;
             if (Place.overlaps(access, b.place)) {
-                return self.failWithNote(
-                    b.origin_loc,
-                    if (b.place.is_mut) "active mutable borrow created here" else "active shared borrow created here",
-                    "zest.core.alias_conflict: conflicting {s} access while active {s} borrow is still live",
-                    .{
-                        if (access.is_mut) "mutable" else "shared",
-                        if (b.place.is_mut) "mutable" else "shared",
-                    },
-                );
+                return self.reportAliasConflict(b, access.is_mut);
             }
         }
     }
@@ -3812,7 +3987,7 @@ const CoreChecker = struct {
                 return self.failWithNote(
                     self.owner_locs.get(kv.key_ptr.*),
                     "owner previously moved/freed here",
-                    "zest.core.double_free: '{s}' called on already moved/freed owner '{f}'",
+                    "zest.core.double_free: '{s}' called on already moved/freed owner '{f}' (pass '*const T' to borrow without moving ownership)",
                     .{ callee_name, ty.fmt(self.zcu) },
                 );
             }
@@ -3855,7 +4030,7 @@ const CoreChecker = struct {
                 return self.failWithNote(
                     self.owner_locs.get(kv.key_ptr.*),
                     "owner previously moved/freed here",
-                    "zest.core.use_after_move: using moved owner '{f}' in call to '{s}'",
+                    "zest.core.use_after_move: using moved owner '{f}' in call to '{s}' (pass '*const T' to borrow without moving ownership)",
                     .{ ty.fmt(self.zcu), callee_name },
                 );
             }
@@ -3868,7 +4043,7 @@ const CoreChecker = struct {
                 return self.failWithNote(
                     self.owner_locs.get(kv.key_ptr.*),
                     "owner previously moved/freed here",
-                    "zest.core.use_after_move: using moved owner '{f}' in call to '{s}'",
+                    "zest.core.use_after_move: using moved owner '{f}' in call to '{s}' (pass '*const T' to borrow without moving ownership)",
                     .{ ty.fmt(self.zcu), callee_name },
                 );
             }
@@ -3976,7 +4151,7 @@ const CoreChecker = struct {
                 return self.failWithNote(
                     self.owner_locs.get(kv.key_ptr.*),
                     "owner initialized here",
-                    "zest.core.leak: affine owner '{f}' is still live at {s} (missing deinit or move)",
+                    "zest.core.leak: affine owner '{f}' is still live at {s} (add 'defer x.deinit(...)' or pass '*const T' to borrow)",
                     .{ ty.fmt(self.zcu), reason },
                 );
             }
@@ -3987,7 +4162,7 @@ const CoreChecker = struct {
             return self.failWithNote(
                 self.ssa_owner_locs.get(k.*),
                 "owner initialized here",
-                "zest.core.leak: unconsumed heap owner result '{f}' at {s}",
+                "zest.core.leak: unconsumed heap owner result '{f}' at {s} (assign to a variable and add 'defer x.deinit(...)')",
                 .{ ty.fmt(self.zcu), reason },
             );
         }
@@ -4328,6 +4503,33 @@ const CoreChecker = struct {
         }
     }
 
+    /// Records `new_bp` into `self.slot_places` for `alloc_inst` while preserving any
+    /// previously recorded backing place from another control-flow branch (e.g. an RLS
+    /// `if/else` merging a non-fixed `Reader` with `Reader.fixed`):
+    /// - If `prev` shares the same root/path, joins `is_mut` (`prev.is_mut or bp.is_mut`)
+    ///   and `readonly_view` so a mutable branch can never be silently downgraded to shared.
+    /// - Otherwise preserves `prev` in `self.alt_places` before updating `slot_places`.
+    fn putSlotPlacePreservingPrev(self: *CoreChecker, alloc_inst: Air.Inst.Index, new_bp: Place) !void {
+        var bp = new_bp;
+        if (self.slot_places.get(alloc_inst)) |prev| {
+            const same_path = PlaceRoot.eql(prev.root, bp.root) and
+                prev.len == bp.len and
+                prev.truncated == bp.truncated and blk_sp: {
+                for (prev.steps[0..prev.len], bp.steps[0..bp.len]) |sa, sb| {
+                    if (!std.meta.eql(sa, sb)) break :blk_sp false;
+                }
+                break :blk_sp true;
+            };
+            if (same_path) {
+                bp.is_mut = prev.is_mut or bp.is_mut;
+                bp.readonly_view = prev.readonly_view or bp.readonly_view;
+            } else {
+                try self.addAltPlaceForInst(alloc_inst, prev);
+            }
+        }
+        try self.slot_places.put(self.zcu.gpa, alloc_inst, bp);
+    }
+
     fn addAltPlaceForInst(self: *CoreChecker, inst: Air.Inst.Index, p: Place) !void {
         const gpa = self.zcu.gpa;
         const gop = try self.alt_places.getOrPut(gpa, inst);
@@ -4525,9 +4727,9 @@ const CoreChecker = struct {
                 .alloc => return self.fail("zest.core.dangling_return: cannot return value/allocator '{f}' backed by local stack allocator", .{ret_ty.fmt(self.zcu)}),
                 .param => |pid| if (ZestCommon.isMemAllocatorType(ZestCommon.unwrapOptAndErr(ret_ty, self.zcu), self.zcu) and (self.borrow_src_param == null or pid != self.borrow_src_param.?)) {
                     if (self.borrow_src_param) |sp| {
-                        return self.fail("zest.core.return_borrow: returned Allocator must originate from param {d}, not param {d}", .{ sp, pid });
+                        return self.fail("zest.core.return_borrow: returned Allocator must originate from param {d}, not param {d} (make the borrowed source parameter 0, or return an index/range instead)", .{ sp, pid });
                     }
-                    return self.fail("zest.core.return_borrow: returned Allocator requires a Ref/View/Owner parameter", .{});
+                    return self.fail("zest.core.return_borrow: returned Allocator requires a Ref/View/Owner parameter (make the borrowed source parameter 0, or return an index/range instead)", .{});
                 },
             }
         }
@@ -4537,9 +4739,9 @@ const CoreChecker = struct {
                     .alloc => return self.fail("zest.core.dangling_return: cannot return Allocator pointing to local stack variable", .{}),
                     .param => |pid| if (self.borrow_src_param == null or pid != self.borrow_src_param.?) {
                         if (self.borrow_src_param) |sp| {
-                            return self.fail("zest.core.return_borrow: returned Allocator must originate from param {d}, not param {d}", .{ sp, pid });
+                            return self.fail("zest.core.return_borrow: returned Allocator must originate from param {d}, not param {d} (make the borrowed source parameter 0, or return an index/range instead)", .{ sp, pid });
                         }
-                        return self.fail("zest.core.return_borrow: returned Allocator requires a Ref/View/Owner parameter", .{});
+                        return self.fail("zest.core.return_borrow: returned Allocator requires a Ref/View/Owner parameter (make the borrowed source parameter 0, or return an index/range instead)", .{});
                     },
                 }
             }
@@ -4558,12 +4760,12 @@ const CoreChecker = struct {
         if (origins.items.len == 0) {
             if (self.borrow_src_param) |expected_param| {
                 return self.fail(
-                    "zest.core.return_borrow: cannot prove returned ref/view '{f}' originates solely from param {d}",
+                    "zest.core.return_borrow: cannot prove returned ref/view '{f}' originates solely from param {d} (make the borrowed source parameter 0, or return an index/range instead)",
                     .{ ret_ty.fmt(self.zcu), expected_param },
                 );
             }
             return self.fail(
-                "zest.core.return_borrow: returning ref/view '{f}' requires a Ref/View/Owner parameter or a static literal",
+                "zest.core.return_borrow: returning ref/view '{f}' requires a Ref/View/Owner parameter or a static literal (make the borrowed source parameter 0, or return an index/range instead)",
                 .{ret_ty.fmt(self.zcu)},
             );
         }
@@ -4572,10 +4774,10 @@ const CoreChecker = struct {
                 .alloc => return self.fail("zest.core.dangling_return: cannot return ref/view '{f}' pointing to local stack variable", .{ret_ty.fmt(self.zcu)}),
                 .param => |pid| {
                     const expected_param = self.borrow_src_param orelse {
-                        return self.fail("zest.core.return_borrow: returning ref/view '{f}' requires a Ref/View/Owner parameter or a static literal", .{ret_ty.fmt(self.zcu)});
+                        return self.fail("zest.core.return_borrow: returning ref/view '{f}' requires a Ref/View/Owner parameter or a static literal (make the borrowed source parameter 0, or return an index/range instead)", .{ret_ty.fmt(self.zcu)});
                     };
                     if (pid != expected_param) {
-                        return self.fail("zest.core.return_borrow: returned ref/view '{f}' must borrow from param {d}, not param {d}", .{ ret_ty.fmt(self.zcu), expected_param, pid });
+                        return self.fail("zest.core.return_borrow: returned ref/view '{f}' must borrow from param {d}, not param {d} (make the borrowed source parameter 0, or return an index/range instead)", .{ ret_ty.fmt(self.zcu), expected_param, pid });
                     }
                 },
             }
@@ -4586,12 +4788,12 @@ const CoreChecker = struct {
         if (has_unknown) {
             if (self.borrow_src_param) |expected_param| {
                 return self.fail(
-                    "zest.core.return_borrow: cannot prove all fields of returned ref/view '{f}' originate solely from param {d}",
+                    "zest.core.return_borrow: cannot prove all fields of returned ref/view '{f}' originate solely from param {d} (make the borrowed source parameter 0, or return an index/range instead)",
                     .{ ret_ty.fmt(self.zcu), expected_param },
                 );
             }
             return self.fail(
-                "zest.core.return_borrow: returning ref/view '{f}' requires a Ref/View/Owner parameter or a static literal",
+                "zest.core.return_borrow: returning ref/view '{f}' requires a Ref/View/Owner parameter or a static literal (make the borrowed source parameter 0, or return an index/range instead)",
                 .{ret_ty.fmt(self.zcu)},
             );
         }
@@ -4755,6 +4957,10 @@ const CoreChecker = struct {
                         (std.mem.eql(u8, callee_name, "takeStructPointer") or std.mem.eql(u8, callee_name, "peekStructPointer")))
                     {
                         return self.fail("zest.core.unsupported_op: std.Io.Reader '{s}' performs raw struct pointer reinterpretation and is forbidden in Core Zest", .{callee_name});
+                    } else if ((ZestCommon.isIoReaderType(recv_base, self.zcu) or ZestCommon.fqnMatchesPrefix(fqn, "Io.Reader.")) and
+                        std.mem.eql(u8, callee_name, "defaultRebase"))
+                    {
+                        return self.fail("zest.core.unsupported_op: std.Io.Reader 'defaultRebase' directly mutates backing buffer memory and is forbidden in Core Zest", .{});
                     }
                 }
                 if (ZestCommon.isIoWriterAllocatingType(ZestCommon.unwrapOptAndErr(ret_ty, self.zcu), self.zcu) and
@@ -5175,14 +5381,56 @@ const CoreChecker = struct {
                             sas.* = false;
                         }
                     }
+                    // A `std.Io.Reader` constructed via `Reader.fixed(slice)` holds a
+                    // shared (`is_mut == false`) borrow over its backing slice; methods
+                    // taking `*std.Io.Reader` mutate only the cursor state (`seek`/`end`),
+                    // never the backing bytes (whose `.buffer` field is sealed by the Type
+                    // Wall, `defaultRebase` is blocked, and buffer views are
+                    // `readonly_view = true`). Only downgrade to shared when NO backing
+                    // place for `arg_slot` (`slot_places`, `alt_places`, or active borrows)
+                    // is mutable and no unknown origin exists.
+                    const is_shared_io_reader = ZestCommon.isIoReaderType(arg_ty.childType(self.zcu), self.zcu) and
+                        !self.unknown_origin_insts.contains(arg_slot) and blk_sr: {
+                        if (self.slot_places.get(arg_slot)) |sp| {
+                            if (sp.is_mut) break :blk_sr false;
+                        }
+                        if (self.alt_places.get(arg_slot)) |alts| {
+                            for (alts.items) |ap| {
+                                if (ap.is_mut) break :blk_sr false;
+                            }
+                        }
+                        for (self.active_borrows.items) |b| {
+                            if (pos <= b.expires_at and b.holder == arg_slot and b.place.is_mut) {
+                                break :blk_sr false;
+                            }
+                        }
+                        break :blk_sr true;
+                    };
                     if (self.slot_places.get(arg_slot)) |sp| {
                         if (sp.readonly_view and ((ai == 0 and is_ro_violating_std) or param_requires_mut)) {
                             return self.fail("zest.core.const_interior_mut: cannot pass *const view/owner to mutating call '{s}'", .{callee_name});
                         }
                         var backing = sp;
                         backing.holder = sp.holder orelse arg_slot;
-                        backing.is_mut = if (ai == 0 and is_alloc_getter) false else arg_ty.ptrIsMutable(self.zcu);
+                        backing.is_mut = if ((ai == 0 and is_alloc_getter) or is_shared_io_reader)
+                            false
+                        else
+                            arg_ty.ptrIsMutable(self.zcu);
                         try self.checkAccessAgainstAllBorrows(backing, pos, allow_sync_scope);
+                    }
+                    if (self.alt_places.get(arg_slot)) |alts| {
+                        for (alts.items) |ap| {
+                            if (ap.readonly_view and ((ai == 0 and is_ro_violating_std) or param_requires_mut)) {
+                                return self.fail("zest.core.const_interior_mut: cannot pass *const view/owner to mutating call '{s}'", .{callee_name});
+                            }
+                            var backing = ap;
+                            backing.holder = ap.holder orelse arg_slot;
+                            backing.is_mut = if ((ai == 0 and is_alloc_getter) or is_shared_io_reader)
+                                false
+                            else
+                                arg_ty.ptrIsMutable(self.zcu);
+                            try self.checkAccessAgainstAllBorrows(backing, pos, allow_sync_scope);
+                        }
                     }
                 }
             }
@@ -5349,11 +5597,19 @@ const CoreChecker = struct {
                     //   `?Entry`, `[]V`) keep `is_mut = true` (e.g. `getPtr`, `getEntry`, `values`).
                     // - Purely read-only returned views (`?Record { payload: []const u8 }`,
                     //   `[]const u8`) downgrade to a shared borrow (`is_mut = false`).
+                    // - `std.Io.Reader.fixed(buf)` borrows `buf` as a shared read-only view
+                    //   (`is_mut = false`) because its buffer views are `readonly_view = true`
+                    //   and direct `.buffer` field access is forbidden by the Type Wall, while
+                    //   concurrent mutation of `buf` is still rejected as `alias_conflict`.
                     // - `*const` / `readonly_view` receivers never yield a mutable borrow.
                     const ret_unwrapped = ZestCommon.unwrapOptAndErr(ret_ty, self.zcu);
+                    const is_io_reader_fixed = is_std and
+                        std.mem.eql(u8, callee_name, "fixed") and
+                        ZestCommon.isIoReaderType(ret_unwrapped, self.zcu);
                     const ret_is_mut_capable = ZestCommon.typeCanContainMutablePtrOrSlice(ret_ty, self.zcu);
                     rp.is_mut = ret_is_mut_capable and
                         !rp.readonly_view and
+                        !is_io_reader_fixed and
                         !(mal_col != null and param_readonly) and
                         !(ZestCommon.isMultiArrayListSliceStruct(ret_unwrapped, self.zcu) and param_readonly);
                     if (oi == 0 and !self.ssa_places.contains(inst)) {
@@ -5415,7 +5671,7 @@ const CoreChecker = struct {
                     const loop_pos = self.def_pos.get(target_loop) orelse 0;
                     const alloc_pos = self.def_pos.get(owner_key.alloc) orelse 0;
                     if (alloc_pos > loop_pos) {
-                        return self.fail("zest.core.leak: loop-local affine owner '{f}' is still live at loop backedge (missing deinit)", .{
+                        return self.fail("zest.core.leak: loop-local affine owner '{f}' is still live at loop backedge (add 'defer x.deinit(...)' or move before next iteration)", .{
                             self.air.typeOfIndex(owner_key.alloc, ip).childType(self.zcu).fmt(self.zcu),
                         });
                     }
@@ -5615,7 +5871,7 @@ const CoreChecker = struct {
                                     }
                                 }
                                 if (prev >= 1 or has_partial_write) {
-                                    return self.fail("zest.core.reassigned_ref: cannot reassign second-class ref/view variable of type '{f}'", .{alloc_elem.fmt(self.zcu)});
+                                    return self.fail("zest.core.reassigned_ref: cannot reassign ref/view variable of type '{f}' (track a mutable index 'var pos: usize = 0' and slice 'buf[pos..]' instead)", .{alloc_elem.fmt(self.zcu)});
                                 }
                                 if (!self.isUndefRef(data.bin_op.rhs)) {
                                     try self.alloc_writes.put(self.zcu.gpa, alloc_inst, prev + 1);
@@ -5662,14 +5918,14 @@ const CoreChecker = struct {
                                         null;
                                     if (is_arg_spill) {
                                         bp.holder = alloc_inst;
-                                        try self.slot_places.put(self.zcu.gpa, alloc_inst, bp);
+                                        try self.putSlotPlacePreservingPrev(alloc_inst, bp);
                                         if (!self.spilled_ssas.contains(rhs_inst.?)) {
                                             try self.spilled_ssas.put(self.zcu.gpa, rhs_inst.?, alloc_inst);
                                         }
                                     } else if (existing_spill_place) |sp| {
                                         const reuse_holder = sp.holder orelse rhs_inst.?;
                                         bp.holder = reuse_holder;
-                                        try self.slot_places.put(self.zcu.gpa, alloc_inst, bp);
+                                        try self.putSlotPlacePreservingPrev(alloc_inst, bp);
                                         if (self.countBorrowsForHolder(rhs_inst.?) > 1) {
                                             const slot_exp = self.last_use.get(alloc_inst) orelse 0;
                                             for (self.active_borrows.items) |*b| {
@@ -5697,7 +5953,7 @@ const CoreChecker = struct {
                                             }
                                         }
                                         bp.holder = alloc_inst;
-                                        try self.slot_places.put(self.zcu.gpa, alloc_inst, bp);
+                                        try self.putSlotPlacePreservingPrev(alloc_inst, bp);
                                         if (!transferred) {
                                             const slot_exp = self.last_use.get(alloc_inst) orelse 0;
                                             const rhs_exp = if (is_unnamed_spill) (self.last_use.get(rhs_inst.?) orelse 0) else 0;
@@ -5728,7 +5984,7 @@ const CoreChecker = struct {
                                 if (ru == .ref or ru == .view or rhs_ty.zigTypeTag(self.zcu) == .pointer) {
                                     const prev = self.alloc_writes.get(alloc_inst) orelse 0;
                                     if (prev >= 1) {
-                                        return self.fail("zest.core.reassigned_ref: cannot overwrite field/element of second-class ref/view variable of type '{f}'", .{alloc_elem.fmt(self.zcu)});
+                                        return self.fail("zest.core.reassigned_ref: cannot overwrite field/element of ref/view variable of type '{f}' (track a mutable index 'var pos: usize = 0' and slice 'buf[pos..]' instead)", .{alloc_elem.fmt(self.zcu)});
                                     }
                                     const dp_opt = self.resolvePlace(dst_ptr);
                                     var fw_key: FieldWriteKey = .{ .alloc = alloc_inst };
@@ -5778,7 +6034,7 @@ const CoreChecker = struct {
                                             }
                                         }
                                         if (any_fw) {
-                                            return self.fail("zest.core.reassigned_ref: cannot overwrite field/element of second-class ref/view variable of type '{f}'", .{alloc_elem.fmt(self.zcu)});
+                                            return self.fail("zest.core.reassigned_ref: cannot overwrite field/element of ref/view variable of type '{f}' (track a mutable index 'var pos: usize = 0' and slice 'buf[pos..]' instead)", .{alloc_elem.fmt(self.zcu)});
                                         }
                                         if (!self.isUndefRef(data.bin_op.rhs)) {
                                             try self.alloc_writes.put(self.zcu.gpa, alloc_inst, 1);
@@ -5789,7 +6045,7 @@ const CoreChecker = struct {
                                         while (fwi.next()) |kv| {
                                             if (kv.key_ptr.alloc != alloc_inst or kv.value_ptr.* < 1) continue;
                                             if (kv.key_ptr.matchesPrefix(prefix) or kv.key_ptr.isStrictAncestorOf(prefix)) {
-                                                return self.fail("zest.core.reassigned_ref: cannot overwrite field/element of second-class ref/view variable of type '{f}'", .{alloc_elem.fmt(self.zcu)});
+                                                return self.fail("zest.core.reassigned_ref: cannot overwrite field/element of ref/view variable of type '{f}' (track a mutable index 'var pos: usize = 0' and slice 'buf[pos..]' instead)", .{alloc_elem.fmt(self.zcu)});
                                             }
                                         }
                                         if (!self.isUndefRef(data.bin_op.rhs)) {
@@ -5845,7 +6101,7 @@ const CoreChecker = struct {
                                 if (dst_ptr.toIndex() != alloc_inst) {
                                     const rhs_u = classifyType(rhs_ty, self.zcu);
                                     if (rhs_u == .ref or rhs_u == .view) {
-                                        return self.fail("zest.core.stored_ref: cannot store second-class ref/view '{f}' into owner field", .{rhs_ty.fmt(self.zcu)});
+                                        return self.fail("zest.core.stored_ref: cannot store borrowed ref/view '{f}' into owner field", .{rhs_ty.fmt(self.zcu)});
                                     }
                                     if (ZestCommon.isIoWriterAllocatingType(alloc_elem, self.zcu)) {
                                         return self.fail("zest.core.stored_ref: cannot overwrite internal field of std.Io.Writer.Allocating", .{});
@@ -5905,7 +6161,7 @@ const CoreChecker = struct {
                                 }
                             } else {
                                 if (vu == .ref or vu == .view) {
-                                    return self.fail("zest.core.stored_ref: cannot store second-class ref/view '{f}' into non-local memory", .{val_ty.fmt(self.zcu)});
+                                    return self.fail("zest.core.stored_ref: cannot store borrowed ref/view '{f}' into non-local memory", .{val_ty.fmt(self.zcu)});
                                 }
                                 var rhs_ao: std.ArrayListUnmanaged(Place) = .empty;
                                 defer rhs_ao.deinit(self.zcu.gpa);
@@ -6134,7 +6390,7 @@ const CoreChecker = struct {
                                     self.isStaticRefValue(data.un_op, 0);
                                 if (!is_const_static_ret) {
                                     if (self.borrow_src_param == null) {
-                                        return self.fail("zest.core.return_borrow: returning ref/view '{f}' requires a Ref/View/Owner parameter or a static literal", .{ret_ty.fmt(self.zcu)});
+                                        return self.fail("zest.core.return_borrow: returning ref/view '{f}' requires a Ref/View/Owner parameter or a static literal (make the borrowed source parameter 0, or return an index/range instead)", .{ret_ty.fmt(self.zcu)});
                                     }
                                 }
                             }
@@ -6169,7 +6425,7 @@ const CoreChecker = struct {
                                     (self.ret_ptr_has_static_store and !self.ret_ptr_unknown_origin and self.ret_ptr_ref_places.items.len == 0);
                                 if (!is_ret_static) {
                                     if (self.borrow_src_param == null) {
-                                        return self.fail("zest.core.return_borrow: returning ref/view '{f}' requires a Ref/View/Owner parameter", .{ret_ty.fmt(self.zcu)});
+                                        return self.fail("zest.core.return_borrow: returning ref/view '{f}' requires a Ref/View/Owner parameter (make the borrowed source parameter 0, or return an index/range instead)", .{ret_ty.fmt(self.zcu)});
                                     }
                                 }
                             }
@@ -7123,14 +7379,7 @@ const CoreChecker = struct {
                                     }
                                 }
                                 if (Place.overlaps(wp, b.place)) {
-                                    return self.failWithNote(
-                                        b.origin_loc,
-                                        if (b.place.is_mut) "active mutable borrow created here" else "active shared borrow created here",
-                                        "zest.core.alias_conflict: conflicting mutable access while active {s} borrow is still live",
-                                        .{
-                                            if (b.place.is_mut) "mutable" else "shared",
-                                        },
-                                    );
+                                    return self.reportAliasConflict(b, true);
                                 }
                             }
                         }
@@ -7253,9 +7502,27 @@ const CoreChecker = struct {
                         try self.ssa_static_refs.put(self.zcu.gpa, inst, {});
                     }
                 },
+                .array_to_vector => {
+                    // Safe SIMD array-to-vector conversion (`[N]T -> @Vector(N, T)`),
+                    // allowed strictly for pure `.value` elements (no pointers/views/owners).
+                    if (self.cur_is_core) {
+                        try self.checkGlobalAccess(data.ty_op.operand);
+                        const op_ty = self.air.typeOf(data.ty_op.operand, ip);
+                        const res_ty = self.air.typeOfIndex(inst, ip);
+                        if (ZestCommon.isPoisonOrNone(res_ty) or
+                            res_ty.zigTypeTag(self.zcu) != .vector or
+                            classifyType(res_ty.childType(self.zcu), self.zcu) != .value or
+                            ZestCommon.isPoisonOrNone(op_ty) or
+                            op_ty.zigTypeTag(self.zcu) != .array or
+                            classifyType(op_ty.childType(self.zcu), self.zcu) != .value)
+                        {
+                            return self.fail("zest.core.type_wall: array-to-vector conversion requires Value elements, got '{f}'", .{res_ty.fmt(self.zcu)});
+                        }
+                    }
+                },
                 .ptr_from_int => {
                     if (self.cur_is_core and data.ty_op.operand.toInterned() == null) {
-                        return self.fail("zest.core.unsupported_op: AIR op '{s}' is outside the Core Zest safe subset", .{@tagName(tag)});
+                        return self.fail("zest.core.unsupported_op: operation '{s}' is outside the Core Zest safe subset (isolate low-level code in a .zig substrate module)", .{@tagName(tag)});
                     }
                 },
                 .select => {
@@ -7358,7 +7625,7 @@ const CoreChecker = struct {
                 // Default fail-closed wall!
                 else => {
                     if (self.cur_is_core) {
-                        return self.fail("zest.core.unsupported_op: AIR op '{s}' is outside the Core Zest safe subset", .{@tagName(tag)});
+                        return self.fail("zest.core.unsupported_op: operation '{s}' is outside the Core Zest safe subset (isolate low-level code in a .zig substrate module)", .{@tagName(tag)});
                     }
                 },
             }

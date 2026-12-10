@@ -729,6 +729,15 @@ fn runInfraSuite(
         .{ .name = "fzest_neon_r1_reader_rodata_segfault_and_struct_ptr", .func = infraFzestNeonR1ReaderRodataSegfaultAndStructPtr },
         .{ .name = "fzest_neon_r1_allocating_internal_field_access", .func = infraFzestNeonR1AllocatingInternalFieldAccess },
         .{ .name = "fzest_neon_r1_reader_buffer_uninit_taint", .func = infraFzestNeonR1ReaderBufferUninitTaint },
+        .{ .name = "fzest_diag_ux_type_wall_hints", .func = infraFzestDiagUxTypeWallHints },
+        .{ .name = "fzest_diag_ux_reassigned_ref_and_return_borrow", .func = infraFzestDiagUxReassignedRefAndReturnBorrow },
+        .{ .name = "fzest_diag_ux_alias_conflict_three_spans", .func = infraFzestDiagUxAliasConflictThreeSpans },
+        .{ .name = "fzest_diag_ux_double_free_and_leak_hints", .func = infraFzestDiagUxDoubleFreeAndLeakHints },
+        .{ .name = "fzest_diag_ux_uninit_call_arg_hint", .func = infraFzestDiagUxUninitCallArgHint },
+        .{ .name = "fzest_diag_ux_fzest_context_and_no_air_jargon", .func = infraFzestDiagUxFzestContextAndNoAirJargon },
+        .{ .name = "fzest_array_to_vector_simd", .func = infraFzestArrayToVectorSimd },
+        .{ .name = "fzest_reader_fixed_shared_borrow_soundness", .func = infraFzestReaderFixedSharedBorrowSoundness },
+        .{ .name = "fzest_neon_r1_diag_ux_and_reader_fixes", .func = infraFzestNeonR1DiagUxAndReaderFixes },
     };
 
     var passed: usize = 0;
@@ -2355,6 +2364,682 @@ fn infraFzestNeonR1ReaderBufferUninitTaint(_: mem.Allocator, arena: mem.Allocato
         \\pub fn main() void {
         \\    var r: std.Io.Reader = .fixed("hello");
         \\    std.mem.doNotOptimizeAway(readUninitTail(&r));
+        \\}
+        \\
+    , false, "zest.uninit.read");
+}
+
+fn runZestJsonDiag(
+    arena: mem.Allocator,
+    io: Io,
+    compiler: []const u8,
+    lib_dir: []const u8,
+    global_cache: []const u8,
+    dir: []const u8,
+    filename: []const u8,
+    source: []const u8,
+    pass_fzest: bool,
+) !JsonReport {
+    const src = try Dir.path.join(arena, &.{ dir, filename });
+    try Dir.cwd().writeFile(io, .{ .sub_path = src, .data = source });
+    const argv_fzest = [_][]const u8{ compiler, "check", "-fzest", "--error-format=json", "--zig-lib-dir", lib_dir, "--global-cache-dir", global_cache, src };
+    const argv_plain = [_][]const u8{ compiler, "check", "--error-format=json", "--zig-lib-dir", lib_dir, "--global-cache-dir", global_cache, src };
+    const res = try std.process.run(arena, io, .{
+        .argv = if (pass_fzest) &argv_fzest else &argv_plain,
+        .cwd = .{ .path = dir },
+    });
+    if (res.term != .exited or res.term.exited == 0) {
+        std.debug.print("[{s}] expected compile error, got exit 0\nstderr:\n{s}\n", .{ filename, res.stderr });
+        return error.ExpectedError;
+    }
+    const parsed = std.json.parseFromSlice(JsonReport, arena, res.stderr, .{ .ignore_unknown_fields = true }) catch |err| {
+        std.debug.print("[{s}] invalid JSON ({s}):\n{s}\n", .{ filename, @errorName(err), res.stderr });
+        return error.InvalidJson;
+    };
+    if (parsed.value.diagnostics.len == 0) {
+        std.debug.print("[{s}] empty diagnostics\nstderr:\n{s}\n", .{ filename, res.stderr });
+        return error.EmptyDiagnostics;
+    }
+    return parsed.value;
+}
+
+fn findDiagWithPrefix(report: JsonReport, prefix: []const u8) !JsonDiag {
+    for (report.diagnostics) |d| {
+        if (mem.startsWith(u8, d.message, prefix)) return d;
+    }
+    std.debug.print("missing diagnostic with prefix '{s}'; got:\n", .{prefix});
+    for (report.diagnostics) |d| {
+        std.debug.print("  - {s}\n", .{d.message});
+    }
+    return error.MissingExpectedDiagnostic;
+}
+
+fn assertContains(haystack: []const u8, needle: []const u8, label: []const u8) !void {
+    if (mem.indexOf(u8, haystack, needle) == null) {
+        std.debug.print("[{s}] expected substring '{s}' in:\n  {s}\n", .{ label, needle, haystack });
+        return error.MissingExpectedSubstring;
+    }
+}
+
+fn assertNotContains(haystack: []const u8, needle: []const u8, label: []const u8) !void {
+    if (mem.indexOf(u8, haystack, needle) != null) {
+        std.debug.print("[{s}] unexpected forbidden substring '{s}' in:\n  {s}\n", .{ label, needle, haystack });
+        return error.UnexpectedSubstring;
+    }
+}
+
+fn infraFzestDiagUxTypeWallHints(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    // 1. Recursive type cycle -> std.zest.Pool / integer index handles hint.
+    {
+        const rep = try runZestJsonDiag(arena, io, compiler, lib_dir, global_cache, dir, "tw_cycle.zig",
+            \\const Node = struct { val: u32, next: ?*Node };
+            \\fn touch(n: *Node) u32 { return n.val; }
+            \\pub fn main() void {
+            \\    var n: Node = .{ .val = 1, .next = null };
+            \\    _ = touch(&n);
+            \\}
+            \\
+        , true);
+        const d = try findDiagWithPrefix(rep, "zest.core.type_wall:");
+        try assertContains(d.message, "recursive type cycle", "tw_cycle");
+        try assertContains(d.message, "std.zest.Pool", "tw_cycle");
+        try assertContains(d.message, "integer index handles", "tw_cycle");
+    }
+
+    // 2. Mutable pointer to View struct -> names offending View/Ref field & suggests '*const View'.
+    {
+        const rep = try runZestJsonDiag(arena, io, compiler, lib_dir, global_cache, dir, "tw_mut_view.zig",
+            \\const Cursor = struct {
+            \\    pos: usize,
+            \\    buf: []const u8,
+            \\};
+            \\fn advance(c: *Cursor) usize { return c.pos; }
+            \\pub fn main() void {
+            \\    var c: Cursor = .{ .pos = 0, .buf = "abc" };
+            \\    _ = advance(&c);
+            \\}
+            \\
+        , true);
+        const d = try findDiagWithPrefix(rep, "zest.core.type_wall:");
+        try assertContains(d.message, "mutable pointer to View struct", "tw_mut_view");
+        try assertContains(d.message, "field 'buf'", "tw_mut_view");
+        try assertContains(d.message, "[]const u8", "tw_mut_view");
+        try assertContains(d.message, "'*const View'", "tw_mut_view");
+    }
+
+    // 3. Container with View elements -> suggests index ranges or std.zest.OwnedSlice.
+    {
+        const rep = try runZestJsonDiag(arena, io, compiler, lib_dir, global_cache, dir, "tw_container_view.zig",
+            \\const std = @import("std");
+            \\const SliceView = struct { data: []const u8 };
+            \\pub fn main() void {
+            \\    var list: std.ArrayList(SliceView) = .empty;
+            \\    _ = &list;
+            \\}
+            \\
+        , true);
+        const d = try findDiagWithPrefix(rep, "zest.core.type_wall:");
+        try assertContains(d.message, "requires Value elements (got View)", "tw_container_view");
+        try assertContains(d.message, "std.zest.OwnedSlice", "tw_container_view");
+        try assertContains(d.message, "index ranges", "tw_container_view");
+    }
+}
+
+fn infraFzestDiagUxReassignedRefAndReturnBorrow(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    // 1. Reassigned ref/view -> concrete index hint, no "second-class" jargon.
+    {
+        const rep = try runZestJsonDiag(arena, io, compiler, lib_dir, global_cache, dir, "reassigned_ref.zig",
+            \\const std = @import("std");
+            \\fn scan(a: []const u8, b: []const u8) u8 {
+            \\    var s: []const u8 = a;
+            \\    s = b;
+            \\    return s[0];
+            \\}
+            \\pub fn main() void {
+            \\    std.mem.doNotOptimizeAway(scan("aa", "bb"));
+            \\}
+            \\
+        , true);
+        const d = try findDiagWithPrefix(rep, "zest.core.reassigned_ref:");
+        try assertContains(d.message, "var pos: usize = 0", "reassigned_ref");
+        try assertContains(d.message, "buf[pos..]", "reassigned_ref");
+        try assertNotContains(d.message, "second-class", "reassigned_ref");
+    }
+
+    // 2. Return borrow from non-param-0 -> parameter 0 / index/range hint.
+    {
+        const rep = try runZestJsonDiag(arena, io, compiler, lib_dir, global_cache, dir, "return_borrow.zig",
+            \\const std = @import("std");
+            \\fn pick(a: []const u8, b: []const u8) []const u8 {
+            \\    _ = a;
+            \\    return b;
+            \\}
+            \\pub fn main() void {
+            \\    std.mem.doNotOptimizeAway(pick("aa", "bb"));
+            \\}
+            \\
+        , true);
+        const d = try findDiagWithPrefix(rep, "zest.core.return_borrow:");
+        try assertContains(d.message, "parameter 0", "return_borrow");
+        try assertContains(d.message, "index/range", "return_borrow");
+    }
+}
+
+fn infraFzestDiagUxAliasConflictThreeSpans(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    // 1. Shared borrow created on line 4, conflicting write on line 5, later used on line 6.
+    {
+        const rep = try runZestJsonDiag(arena, io, compiler, lib_dir, global_cache, dir, "alias_3span_shared.zig",
+            \\const std = @import("std");
+            \\fn bad() u32 {
+            \\    var x: u32 = 1;
+            \\    const r: *const u32 = &x;
+            \\    x = 2;
+            \\    return r.*;
+            \\}
+            \\pub fn main() void {
+            \\    std.mem.doNotOptimizeAway(bad());
+            \\}
+            \\
+        , true);
+        const d = try findDiagWithPrefix(rep, "zest.core.alias_conflict:");
+        try assertContains(d.message, "finish using the borrow before mutating", "alias_3span_shared");
+        var saw_created = false;
+        var saw_later_used = false;
+        for (d.notes) |n| {
+            if (mem.indexOf(u8, n.message, "active shared borrow created here") != null and n.line == 4) {
+                saw_created = true;
+            }
+            if (mem.indexOf(u8, n.message, "active borrow later used here") != null and n.line == 6) {
+                saw_later_used = true;
+            }
+        }
+        if (!saw_created or !saw_later_used) {
+            std.debug.print("[alias_3span_shared] expected created@4 and later_used@6; notes:\n", .{});
+            for (d.notes) |n| std.debug.print("  line={?d} msg={s}\n", .{ n.line, n.message });
+            return error.MissingAliasNoteSpan;
+        }
+    }
+
+    // 2. Mutable borrow created on line 4, conflicting read on line 7, later used on line 8.
+    {
+        const rep = try runZestJsonDiag(arena, io, compiler, lib_dir, global_cache, dir, "alias_3span_mut.zig",
+            \\const std = @import("std");
+            \\fn bad() u32 {
+            \\    var arr = [_]u32{ 1, 2, 3, 4 };
+            \\    const r: *u32 = &arr[0];
+            \\    var i: usize = 0;
+            \\    _ = &i;
+            \\    const v = arr[i];
+            \\    r.* = v + 1;
+            \\    return arr[0];
+            \\}
+            \\pub fn main() void {
+            \\    std.mem.doNotOptimizeAway(bad());
+            \\}
+            \\
+        , true);
+        const d = try findDiagWithPrefix(rep, "zest.core.alias_conflict:");
+        var saw_created = false;
+        var saw_later_used = false;
+        for (d.notes) |n| {
+            if (mem.indexOf(u8, n.message, "active mutable borrow created here") != null and n.line == 4) {
+                saw_created = true;
+            }
+            if (mem.indexOf(u8, n.message, "active borrow later used here") != null and n.line == 8) {
+                saw_later_used = true;
+            }
+        }
+        if (!saw_created or !saw_later_used) {
+            std.debug.print("[alias_3span_mut] expected created@4 and later_used@8; notes:\n", .{});
+            for (d.notes) |n| std.debug.print("  line={?d} msg={s}\n", .{ n.line, n.message });
+            return error.MissingAliasNoteSpan;
+        }
+    }
+
+    // 2b. Named mutable borrow (`const p1: *u32 = &x`): created@4, conflict@5, later used@6.
+    {
+        const rep = try runZestJsonDiag(arena, io, compiler, lib_dir, global_cache, dir, "alias_3span_named_mut.zig",
+            \\const std = @import("std");
+            \\fn bad() u32 {
+            \\    var x: u32 = 10;
+            \\    const p1: *u32 = &x;
+            \\    const p2: *u32 = &x;
+            \\    p1.* += 1;
+            \\    p2.* += 2;
+            \\    return p1.* + p2.*;
+            \\}
+            \\pub fn main() void {
+            \\    std.mem.doNotOptimizeAway(bad());
+            \\}
+            \\
+        , true);
+        const d = try findDiagWithPrefix(rep, "zest.core.alias_conflict:");
+        var saw_created = false;
+        var saw_later_used = false;
+        for (d.notes) |n| {
+            if (mem.indexOf(u8, n.message, "active mutable borrow created here") != null and n.line == 4) {
+                saw_created = true;
+            }
+            if (mem.indexOf(u8, n.message, "active borrow later used here") != null and n.line == 8) {
+                saw_later_used = true;
+            }
+        }
+        if (!saw_created or !saw_later_used) {
+            std.debug.print("[alias_3span_named_mut] expected created@4 and later_used@8; notes:\n", .{});
+            for (d.notes) |n| std.debug.print("  line={?d} msg={s}\n", .{ n.line, n.message });
+            return error.MissingAliasNoteSpan;
+        }
+    }
+
+    // 3. Loop backedge borrow conflict: created on line 4, used on line 8, mutated on line 9.
+    {
+        const rep = try runZestJsonDiag(arena, io, compiler, lib_dir, global_cache, dir, "alias_3span_loop.zig",
+            \\const std = @import("std");
+            \\fn bad() u32 {
+            \\    var x: u32 = 1;
+            \\    const r: *const u32 = &x;
+            \\    var acc: u32 = 0;
+            \\    var i: usize = 0;
+            \\    while (i < 2) : (i += 1) {
+            \\        acc += r.*;
+            \\        x += 1;
+            \\    }
+            \\    return acc;
+            \\}
+            \\pub fn main() void {
+            \\    std.mem.doNotOptimizeAway(bad());
+            \\}
+            \\
+        , true);
+        const d = try findDiagWithPrefix(rep, "zest.core.alias_conflict:");
+        var saw_created = false;
+        var saw_later_used = false;
+        for (d.notes) |n| {
+            if (mem.indexOf(u8, n.message, "active shared borrow created here") != null and n.line == 4) {
+                saw_created = true;
+            }
+            if (mem.indexOf(u8, n.message, "active borrow later used here") != null and n.line == 8) {
+                saw_later_used = true;
+            }
+        }
+        if (!saw_created or !saw_later_used) {
+            std.debug.print("[alias_3span_loop] expected created@4 and later_used@8; notes:\n", .{});
+            for (d.notes) |n| std.debug.print("  line={?d} msg={s}\n", .{ n.line, n.message });
+            return error.MissingAliasNoteSpan;
+        }
+    }
+}
+
+fn infraFzestDiagUxDoubleFreeAndLeakHints(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    // 1. Double free after by-value owner call -> '*const T' borrow hint.
+    {
+        const rep = try runZestJsonDiag(arena, io, compiler, lib_dir, global_cache, dir, "double_free_hint.zig",
+            \\const std = @import("std");
+            \\fn inspect(list: std.ArrayList(u32), alloc: std.mem.Allocator) usize {
+            \\    var owned = list;
+            \\    defer owned.deinit(alloc);
+            \\    return owned.items.len;
+            \\}
+            \\fn bad(alloc: std.mem.Allocator) !usize {
+            \\    var list: std.ArrayList(u32) = .empty;
+            \\    defer list.deinit(alloc);
+            \\    try list.append(alloc, 1);
+            \\    return inspect(list, alloc);
+            \\}
+            \\pub fn main() void {
+            \\    std.mem.doNotOptimizeAway(bad(std.heap.page_allocator) catch 0);
+            \\}
+            \\
+        , true);
+        const d = try findDiagWithPrefix(rep, "zest.core.double_free:");
+        try assertContains(d.message, "'*const T'", "double_free_hint");
+    }
+
+    // 2. Leak on function return -> defer / '*const T' hint.
+    {
+        const rep = try runZestJsonDiag(arena, io, compiler, lib_dir, global_cache, dir, "leak_hint.zig",
+            \\const std = @import("std");
+            \\fn bad(alloc: std.mem.Allocator) !usize {
+            \\    var list: std.ArrayList(u32) = .empty;
+            \\    try list.append(alloc, 1);
+            \\    return list.items.len;
+            \\}
+            \\pub fn main() void {
+            \\    std.mem.doNotOptimizeAway(bad(std.heap.page_allocator) catch 0);
+            \\}
+            \\
+        , true);
+        const d = try findDiagWithPrefix(rep, "zest.core.leak:");
+        try assertContains(d.message, "defer x.deinit", "leak_hint");
+        try assertContains(d.message, "'*const T'", "leak_hint");
+    }
+}
+
+fn infraFzestDiagUxUninitCallArgHint(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    const rep = try runZestJsonDiag(arena, io, compiler, lib_dir, global_cache, dir, "uninit_call_arg.zig",
+        \\const std = @import("std");
+        \\fn fillBuf(dst: []u8) void {
+        \\    for (dst) |*b| b.* = 7;
+        \\}
+        \\fn bad() u8 {
+        \\    var bytes: [16]u8 = undefined;
+        \\    fillBuf(&bytes);
+        \\    return bytes[0];
+        \\}
+        \\pub fn main() void {
+        \\    std.mem.doNotOptimizeAway(bad());
+        \\}
+        \\
+    , true);
+    const d = try findDiagWithPrefix(rep, "zest.uninit.read:");
+    var saw_hint = false;
+    for (d.notes) |n| {
+        if (mem.indexOf(u8, n.message, "uninitialized buffer passed to call that is not proven write-only") != null and
+            mem.indexOf(u8, n.message, "std.zest.OutSlice") != null and
+            mem.indexOf(u8, n.message, "std.Io.Writer.fixed") != null)
+        {
+            saw_hint = true;
+        }
+    }
+    if (!saw_hint) {
+        std.debug.print("[uninit_call_arg] missing call-arg uninit hint note; notes:\n", .{});
+        for (d.notes) |n| std.debug.print("  - {s}\n", .{n.message});
+        return error.MissingUninitCallHint;
+    }
+}
+
+fn infraFzestDiagUxFzestContextAndNoAirJargon(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    // 1. -fzest on a .zig file must say "in Core Zest", NOT "in .zest files".
+    {
+        const rep = try runZestJsonDiag(arena, io, compiler, lib_dir, global_cache, dir, "fzest_ctx.zig",
+            \\fn bad(p: *const u32) *const u8 {
+            \\    return @ptrCast(p);
+            \\}
+            \\pub fn main() void {
+            \\    var x: u32 = 1;
+            \\    _ = bad(&x);
+            \\}
+            \\
+        , true);
+        const d = try findDiagWithPrefix(rep, "zest.raw.ptr_cast:");
+        try assertNotContains(d.message, "in .zest files", "fzest_ctx_zig");
+        try assertContains(d.message, "in Core Zest", "fzest_ctx_zig");
+    }
+
+    // 2. .zest file preserves "in .zest files".
+    {
+        const rep = try runZestJsonDiag(arena, io, compiler, lib_dir, global_cache, dir, "zest_ctx.zest",
+            \\fn bad(p: *const u32) *const u8 {
+            \\    return @ptrCast(p);
+            \\}
+            \\pub fn main() void {
+            \\    var x: u32 = 1;
+            \\    _ = bad(&x);
+            \\}
+            \\
+        , false);
+        const d = try findDiagWithPrefix(rep, "zest.raw.ptr_cast:");
+        try assertContains(d.message, "in .zest files", "zest_ctx_zest");
+    }
+
+    // 3. unsupported_op must NOT say "AIR op"; says "operation '...' is outside the Core Zest safe subset".
+    {
+        const rep = try runZestJsonDiag(arena, io, compiler, lib_dir, global_cache, dir, "unsupported_op_wording.zig",
+            \\const std = @import("std");
+            \\fn bad(x: *const u32) void {
+            \\    @prefetch(x, .{ .rw = .read, .locality = 3, .cache = .data });
+            \\}
+            \\pub fn main() void {
+            \\    const x: u32 = 1;
+            \\    bad(&x);
+            \\}
+            \\
+        , true);
+        const d = try findDiagWithPrefix(rep, "zest.core.unsupported_op:");
+        try assertNotContains(d.message, "AIR op", "unsupported_op_wording");
+        try assertContains(d.message, "operation '", "unsupported_op_wording");
+        try assertContains(d.message, "substrate module", "unsupported_op_wording");
+    }
+}
+
+fn infraFzestArrayToVectorSimd(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "array_to_vector_ok.zig",
+        \\const std = @import("std");
+        \\fn widenAscii(input: []const u8, output: []u32) usize {
+        \\    var i: usize = 0;
+        \\    const V = @Vector(16, u8);
+        \\    while (i + 16 <= input.len and i + 16 <= output.len) : (i += 16) {
+        \\        const v: V = input[i..][0..16].*;
+        \\        if (@reduce(.Or, v >= @as(V, @splat(0x80)))) break;
+        \\        const w: @Vector(16, u32) = @intCast(v);
+        \\        output[i..][0..16].* = w;
+        \\    }
+        \\    return i;
+        \\}
+        \\fn smallVec(arr: [4]u8) u8 {
+        \\    const v: @Vector(4, u8) = arr;
+        \\    return @reduce(.Add, v);
+        \\}
+        \\pub fn main() void {
+        \\    var out: [32]u32 = @splat(0);
+        \\    const n = widenAscii("0123456789abcdef0123456789abcdef", &out);
+        \\    const s = smallVec(.{ 1, 2, 3, 4 });
+        \\    std.mem.doNotOptimizeAway(n + s + out[0]);
+        \\}
+        \\
+    , false, null);
+}
+
+fn infraFzestReaderFixedSharedBorrowSoundness(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    // Positive 1: Ghostty glyf.zig pattern — Reader.fixed(self.data) + shared read self.entryType() + reader.takeByte().
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "reader_fixed_shared_ok.zig",
+        \\const std = @import("std");
+        \\const Entry = struct {
+        \\    contours: i16,
+        \\    data: []const u8,
+        \\    fn entryType(self: Entry) bool {
+        \\        return self.contours >= 0 and self.data.len > 0;
+        \\    }
+        \\    fn parse(self: Entry) !u8 {
+        \\        var reader: std.Io.Reader = .fixed(self.data);
+        \\        if (!self.entryType()) return 0;
+        \\        if (self.data.len < 2) return 0;
+        \\        const a = try reader.takeByte();
+        \\        const b = try reader.takeByte();
+        \\        return a +% b;
+        \\    }
+        \\};
+        \\fn readAlongWithLocalBuf() !u8 {
+        \\    var buf = [_]u8{ 10, 20, 30, 40 };
+        \\    var reader: std.Io.Reader = .fixed(&buf);
+        \\    const b0 = buf[0];
+        \\    const b1 = try reader.takeByte();
+        \\    return b0 +% b1;
+        \\}
+        \\pub fn main() void {
+        \\    const e: Entry = .{ .contours = 1, .data = "ABCD" };
+        \\    std.mem.doNotOptimizeAway(e.parse() catch 0);
+        \\    std.mem.doNotOptimizeAway(readAlongWithLocalBuf() catch 0);
+        \\}
+        \\
+    , false, null);
+
+    // Negative 1 (Soundness!): mutating buf while Reader.fixed(&buf) is still live MUST fail with alias_conflict + 3 spans.
+    {
+        const rep = try runZestJsonDiag(arena, io, compiler, lib_dir, global_cache, dir, "reader_fixed_mut_conflict.zig",
+            \\const std = @import("std");
+            \\fn bad() !u8 {
+            \\    var buf = [_]u8{ 1, 2, 3, 4 };
+            \\    var reader: std.Io.Reader = .fixed(&buf);
+            \\    buf[0] = 'X';
+            \\    return try reader.takeByte();
+            \\}
+            \\pub fn main() void {
+            \\    std.mem.doNotOptimizeAway(bad() catch 0);
+            \\}
+            \\
+        , true);
+        const d = try findDiagWithPrefix(rep, "zest.core.alias_conflict:");
+        var saw_created = false;
+        var saw_later_used = false;
+        for (d.notes) |n| {
+            if (mem.indexOf(u8, n.message, "active shared borrow created here") != null) saw_created = true;
+            if (mem.indexOf(u8, n.message, "active borrow later used here") != null and n.line == 6) saw_later_used = true;
+        }
+        if (!saw_created or !saw_later_used) {
+            std.debug.print("[reader_fixed_mut_conflict] expected shared borrow created + later used@6; notes:\n", .{});
+            for (d.notes) |n| std.debug.print("  line={?d} msg={s}\n", .{ n.line, n.message });
+            return error.MissingAliasNoteSpan;
+        }
+    }
+
+    // Negative 2 (Soundness!): passing (&reader, &buf) to mutating helper MUST fail with alias_conflict.
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "reader_fixed_call_mut_conflict.zig",
+        \\const std = @import("std");
+        \\fn mutateWhileReading(r: *std.Io.Reader, dst: []u8) !u8 {
+        \\    dst[0] = 'Z';
+        \\    return try r.takeByte();
+        \\}
+        \\fn bad() !u8 {
+        \\    var buf = [_]u8{ 1, 2, 3, 4 };
+        \\    var reader: std.Io.Reader = .fixed(&buf);
+        \\    return try mutateWhileReading(&reader, &buf);
+        \\}
+        \\pub fn main() void {
+        \\    std.mem.doNotOptimizeAway(bad() catch 0);
+        \\}
+        \\
+    , false, "zest.core.alias_conflict");
+}
+
+fn infraFzestNeonR1DiagUxAndReaderFixes(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    // Finding 2: std.Io.Reader.defaultRebase bypasses vtable.rebase and mutates r.buffer directly -> MUST fail!
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "reader_default_rebase_bad.zig",
+        \\const std = @import("std");
+        \\fn bad() !void {
+        \\    var r: std.Io.Reader = .fixed("hello");
+        \\    try r.defaultRebase(4);
+        \\}
+        \\pub fn main() void {
+        \\    bad() catch {};
+        \\}
+        \\
+    , false, "zest.core.unsupported_op");
+
+    // Finding 3a: RLS branch merge of non-fixed Reader (mutable borrow) + Reader.fixed (shared borrow)
+    // on the same buffer MUST keep the backing borrow mutable and reject concurrent shared reads!
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "reader_branch_merge_same_buf_bad.zig",
+        \\const std = @import("std");
+        \\fn makeNonFixed(buf: []u8) std.Io.Reader {
+        \\    return .fixed(buf);
+        \\}
+        \\fn bad(cond: bool) !u8 {
+        \\    var buf = [_]u8{ 1, 2, 3, 4 };
+        \\    var r: std.Io.Reader = undefined;
+        \\    if (cond) {
+        \\        r = makeNonFixed(&buf);
+        \\    } else {
+        \\        r = .fixed(&buf);
+        \\    }
+        \\    const c = buf[0];
+        \\    const b = try r.takeByte();
+        \\    return c +% b;
+        \\}
+        \\pub fn main() void {
+        \\    std.mem.doNotOptimizeAway(bad(true) catch 0);
+        \\}
+        \\
+    , false, "zest.core.alias_conflict");
+
+    // Finding 3b: RLS branch merge on TWO different buffers (non-fixed on buf1, fixed on buf2)
+    // MUST still reject a concurrent shared read on buf1 while calling r.takeByte()!
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "reader_branch_merge_two_bufs_bad.zig",
+        \\const std = @import("std");
+        \\fn makeNonFixed(buf: []u8) std.Io.Reader {
+        \\    return .fixed(buf);
+        \\}
+        \\fn bad(cond: bool) !u8 {
+        \\    var buf1 = [_]u8{ 1, 2, 3, 4 };
+        \\    var buf2 = [_]u8{ 5, 6, 7, 8 };
+        \\    var r: std.Io.Reader = undefined;
+        \\    if (cond) {
+        \\        r = makeNonFixed(&buf1);
+        \\    } else {
+        \\        r = .fixed(&buf2);
+        \\    }
+        \\    const s = &buf1[0];
+        \\    const b = try r.takeByte();
+        \\    return s.* +% b;
+        \\}
+        \\pub fn main() void {
+        \\    std.mem.doNotOptimizeAway(bad(true) catch 0);
+        \\}
+        \\
+    , false, "zest.core.alias_conflict");
+
+    // Finding 4: When borrow's last use is the exact same source location as the conflicting call,
+    // do NOT emit a duplicate same-span "active borrow later used here" note.
+    {
+        const rep = try runZestJsonDiag(arena, io, compiler, lib_dir, global_cache, dir, "alias_same_span_no_dup_note.zig",
+            \\const std = @import("std");
+            \\fn mutateAndRead(x: *u32, r: *const u32) u32 {
+            \\    x.* += 1;
+            \\    return r.*;
+            \\}
+            \\fn bad() u32 {
+            \\    var x: u32 = 1;
+            \\    const r: *const u32 = &x;
+            \\    return mutateAndRead(&x, r);
+            \\}
+            \\pub fn main() void {
+            \\    std.mem.doNotOptimizeAway(bad());
+            \\}
+            \\
+        , true);
+        const d = try findDiagWithPrefix(rep, "zest.core.alias_conflict:");
+        var saw_created = false;
+        for (d.notes) |n| {
+            if (mem.indexOf(u8, n.message, "active shared borrow created here") != null) saw_created = true;
+            if (mem.indexOf(u8, n.message, "active borrow later used here") != null and
+                n.line == d.line and n.column == d.column)
+            {
+                std.debug.print("[alias_same_span_no_dup_note] unexpected duplicate same-span later-used note at {?d}:{?d}\n", .{ n.line, n.column });
+                return error.DuplicateSameSpanNote;
+            }
+        }
+        if (!saw_created) {
+            std.debug.print("[alias_same_span_no_dup_note] missing created note\n", .{});
+            return error.MissingAliasNoteSpan;
+        }
+    }
+
+    // Bonus 5a: array_to_vector with pointer elements MUST be rejected by Type Wall.
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "array_to_vector_ptr_bad.zig",
+        \\const std = @import("std");
+        \\fn bad() *u8 {
+        \\    var x: u8 = 1;
+        \\    var y: u8 = 2;
+        \\    const arr: [2]*u8 = .{ &x, &y };
+        \\    const v: @Vector(2, *u8) = arr;
+        \\    return v[0];
+        \\}
+        \\pub fn main() void {
+        \\    std.mem.doNotOptimizeAway(bad());
+        \\}
+        \\
+    , false, "zest.core.type_wall");
+
+    // Bonus 5b: array_to_vector on an uninitialized/partially-uninitialized array MUST be rejected with zest.uninit.read.
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "array_to_vector_uninit_bad.zig",
+        \\const std = @import("std");
+        \\fn bad() u8 {
+        \\    var arr: [4]u8 = undefined;
+        \\    arr[0] = 1;
+        \\    const v: @Vector(4, u8) = arr;
+        \\    return @reduce(.Add, v);
+        \\}
+        \\pub fn main() void {
+        \\    std.mem.doNotOptimizeAway(bad());
         \\}
         \\
     , false, "zest.uninit.read");
