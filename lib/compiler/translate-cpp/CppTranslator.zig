@@ -482,9 +482,10 @@ const CppTranslator = struct {
     /// relative qualification like `detail.double_it` from inside `geom`).
     decl_ns_paths: std.StringHashMapUnmanaged([]const []const u8) = .empty,
 
-    /// Maps static member constant `VarDecl` ID -> owning record name (e.g.
-    /// `CRYPT_rc4_context::kPermutationLength` -> `"CRYPT_rc4_context"`).
-    decl_owner_record: std.StringHashMapUnmanaged([]const u8) = .empty,
+    /// Maps static member `VarDecl` / `CXXMethodDecl` / `EnumConstantDecl` ID ->
+    /// owning record nesting path (e.g. `&.{ "Outer", "Inner" }` for
+    /// `Outer::Inner::make`) so cross-scope references emit `Outer.Inner.make`.
+    decl_owner_record_path: std.StringHashMapUnmanaged([]const []const u8) = .empty,
 
     /// Shared per-namespace overload counters keyed by joined namespace path
     /// (e.g. `"pdfium::agg"`) so reopened namespace blocks disambiguate cleanly.
@@ -685,6 +686,35 @@ const CppTranslator = struct {
     /// Tracks current `CXXRecordDecl` name while emitting inside a struct.
     current_record: ?[]const u8 = null,
 
+    /// Active enclosing `CXXRecordDecl` nesting path during Pass 1 and Pass 2
+    /// (mirrors `ns_stack`), used for cross-scope static member qualification
+    /// and multi-level nested record metadata (`Outer::Inner::Leaf`).
+    record_stack: std.ArrayList([]const u8) = .empty,
+
+    /// Stack of active `@This()` alias identifiers for enclosing structs during
+    /// shadowing resolution and emission: `"Self"` at depth 0 (preserving 100%
+    /// backwards compatibility on top-level records), and `<RecordName>Self`
+    /// (disambiguated with `_2`, `_3`, ... on collision) at depth >= 1 so nested
+    /// structs never trigger Zig `error: ambiguous reference: Self`.
+    record_self_aliases: std.ArrayList([]const u8) = .empty,
+
+    /// Maps `CXXRecordDecl` Clang ID -> resolved `@This()` alias identifier so
+    /// Pass 1 shadowing resolution and Pass 2 emission agree on the exact alias.
+    record_self_alias_by_id: std.StringHashMapUnmanaged([]const u8) = .empty,
+
+    /// Stack of per-container declaration name sets representing all active
+    /// enclosing Zig containers (file scope, merged namespaces, outer structs,
+    /// current struct). Checked during Pass 1 local/parameter shadowing
+    /// resolution and Pass 2 synthetic parameter emission (`_arg`, forwarding
+    /// methods, VTable adapters).
+    enclosing_container_decls: std.ArrayList(std.StringHashMapUnmanaged(void)) = .empty,
+
+    /// Stack of resolved parameter/local/binding identifier sets for active
+    /// enclosing functions, methods, constructors, destructors, tests, and
+    /// lambdas during Pass 2 emission so a reassigned parameter's synthetic
+    /// `_arg` name inside a nested lambda never shadows an outer function local.
+    enclosing_fn_locals: std.ArrayList(std.StringHashMapUnmanaged(void)) = .empty,
+
     /// Whether we are emitting inside a constructor body (turns `this->` into `self.`).
     in_ctor_body: bool = false,
 
@@ -876,11 +906,11 @@ const CppTranslator = struct {
                 try self.indexErrorReturningFns(decl);
             }
         }
-        // Resolve per-function local/param shadowing cleanly against both
-        // `top_level_global_names`, `external_import_names`, and sibling locals.
-        for (decls) |decl| {
-            try self.resolveShadowingInSubtree(decl);
-        }
+        // Resolve per-function local/param shadowing cleanly against file-scope
+        // globals, external imports, all enclosing namespace/struct declarations
+        // (including out-of-line methods on records), active `@This()` aliases,
+        // and outer lexical variables within the same function.
+        try self.resolveShadowingInDeclList(decls);
         // Two usage passes propagate `indexed_ptr_ids` across call chains
         // (e.g. `TRON::tron(w)` -> `function::fun(w)` and `trcg(g,s,r)` -> `Hv(d,Hd)`).
         for (0..2) |_| {
@@ -959,9 +989,10 @@ const CppTranslator = struct {
         }
 
         if (std.mem.eql(u8, kind, "VarDecl")) {
-            if (owner_record_name) |rn| {
+            if (self.record_stack.items.len > 0) {
                 if (node_id.len > 0) {
-                    try self.decl_owner_record.put(self.arena, node_id, rn);
+                    const rpath = try self.arena.dupe([]const u8, self.record_stack.items);
+                    try self.decl_owner_record_path.put(self.arena, node_id, rpath);
                     try self.recordDeclNs(node_id);
                 }
             } else if (node_id.len > 0) {
@@ -1022,8 +1053,9 @@ const CppTranslator = struct {
                     try self.user_decl_ids.put(self.arena, cid, {});
                     if (cid.len > 0) {
                         try self.recordDeclNs(cid);
-                        if (owner_record_name) |rn| {
-                            try self.decl_owner_record.put(self.arena, cid, rn);
+                        if (self.record_stack.items.len > 0) {
+                            const rpath = try self.arena.dupe([]const u8, self.record_stack.items);
+                            try self.decl_owner_record_path.put(self.arena, cid, rpath);
                         }
                     }
                     // Record Clang's `(unnamed enum at ...)` / `ns::(unnamed enum at ...)`
@@ -1167,14 +1199,25 @@ const CppTranslator = struct {
                     return;
                 };
 
+            try self.record_stack.append(self.arena, rec_name);
+            defer _ = self.record_stack.pop();
+
             if (rec_id.len > 0) {
                 try self.decl_zig_names.put(self.arena, rec_id, rec_name);
                 try self.recordDeclNs(rec_id);
             }
             try self.user_type_names.put(self.arena, rec_name, {});
             if (ClangAst.getBool(node, "completeDefinition")) {
-                if (self.ns_stack.items.len == 0 or !self.record_nodes_by_name.contains(rec_name)) {
+                if ((self.ns_stack.items.len == 0 and self.record_stack.items.len == 1) or !self.record_nodes_by_name.contains(rec_name)) {
                     try self.record_nodes_by_name.put(self.arena, rec_name, node);
+                }
+                if (self.record_stack.items.len > 1) {
+                    const full_rec = try std.mem.join(self.arena, "::", self.record_stack.items);
+                    try self.record_nodes_by_name.put(self.arena, full_rec, node);
+                    if (self.ns_stack.items.len > 0) {
+                        const qfull = try self.qualifyWithCurrentNs(full_rec);
+                        try self.record_nodes_by_name.put(self.arena, qfull, node);
+                    }
                 }
                 if (self.ns_stack.items.len > 0) {
                     const qual_rn = try self.qualifyWithCurrentNs(rec_name);
@@ -1266,8 +1309,16 @@ const CppTranslator = struct {
                 // Global records own the unqualified name; namespaced records
                 // always register under their qualified name and only populate the
                 // bare fallback if no global record already claimed it.
-                if (self.ns_stack.items.len == 0 or !self.record_field_names.contains(rec_name)) {
+                if ((self.ns_stack.items.len == 0 and self.record_stack.items.len == 1) or !self.record_field_names.contains(rec_name)) {
                     try self.record_field_names.put(self.arena, rec_name, fn_slice);
+                }
+                if (self.record_stack.items.len > 1) {
+                    const full_nested = try std.mem.join(self.arena, "::", self.record_stack.items);
+                    try self.record_field_names.put(self.arena, full_nested, fn_slice);
+                    if (self.ns_stack.items.len > 0) {
+                        const qfull = try self.qualifyWithCurrentNs(full_nested);
+                        try self.record_field_names.put(self.arena, qfull, fn_slice);
+                    }
                 }
                 if (owner_record_name) |orn| {
                     const nested = try self.arena.print("{s}::{s}", .{ orn, rec_name });
@@ -1432,6 +1483,14 @@ const CppTranslator = struct {
             } else if (owner_record_name) |rn| {
                 if (hasCompoundStmt(node) or ClangAst.getBool(node, "virtual") == false) {
                     try self.records_with_dtor.put(self.arena, rn, {});
+                    if (self.record_stack.items.len > 1) {
+                        const full_rn = try std.mem.join(self.arena, "::", self.record_stack.items);
+                        try self.records_with_dtor.put(self.arena, full_rn, {});
+                        if (self.ns_stack.items.len > 0) {
+                            const qfull = try self.qualifyWithCurrentNs(full_rn);
+                            try self.records_with_dtor.put(self.arena, qfull, {});
+                        }
+                    }
                     if (self.ns_stack.items.len > 0) {
                         const qn = try self.qualifyWithCurrentNs(rn);
                         try self.records_with_dtor.put(self.arena, qn, {});
@@ -1466,6 +1525,24 @@ const CppTranslator = struct {
                     try self.record_ctor_by_arity.put(self.arena, akey, zig_name);
                     if (ctor_id.len > 0) try self.record_ctor_id_by_arity.put(self.arena, akey, ctor_id);
                 }
+                if (self.record_stack.items.len > 1) {
+                    const full_rn = try std.mem.join(self.arena, "::", self.record_stack.items);
+                    try self.records_with_ctor.put(self.arena, full_rn, {});
+                    const fkey = try self.arena.print("{s}|{d}", .{ full_rn, arity });
+                    if (!self.record_ctor_by_arity.contains(fkey)) {
+                        try self.record_ctor_by_arity.put(self.arena, fkey, zig_name);
+                        if (ctor_id.len > 0) try self.record_ctor_id_by_arity.put(self.arena, fkey, ctor_id);
+                    }
+                    if (self.ns_stack.items.len > 0) {
+                        const qfull = try self.qualifyWithCurrentNs(full_rn);
+                        try self.records_with_ctor.put(self.arena, qfull, {});
+                        const qfkey = try self.arena.print("{s}|{d}", .{ qfull, arity });
+                        if (!self.record_ctor_by_arity.contains(qfkey)) {
+                            try self.record_ctor_by_arity.put(self.arena, qfkey, zig_name);
+                            if (ctor_id.len > 0) try self.record_ctor_id_by_arity.put(self.arena, qfkey, ctor_id);
+                        }
+                    }
+                }
                 if (self.ns_stack.items.len > 0) {
                     const qn = try self.qualifyWithCurrentNs(rn);
                     try self.records_with_ctor.put(self.arena, qn, {});
@@ -1483,6 +1560,7 @@ const CppTranslator = struct {
         if (std.mem.eql(u8, kind, "CXXMethodDecl") or std.mem.eql(u8, kind, "CXXConversionDecl")) {
             const qual_type = ClangAst.getQualType(node);
             const is_const = std.mem.endsWith(u8, std.mem.trimEnd(u8, qual_type, " "), "const");
+            const is_static = std.mem.eql(u8, ClangAst.getStr(node, "storageClass") orelse "", "static");
             const id = ClangAst.getId(node);
             if (is_const) try self.method_is_const.put(self.arena, id, {});
 
@@ -1504,12 +1582,23 @@ const CppTranslator = struct {
                 if (self.decl_zig_names.get(prev_id)) |zn| {
                     try self.decl_zig_names.put(self.arena, id, zn);
                 }
+                if (self.decl_owner_record_path.get(prev_id)) |rpath| {
+                    try self.decl_owner_record_path.put(self.arena, id, rpath);
+                }
+                if (self.decl_ns_paths.get(prev_id)) |ns| {
+                    try self.decl_ns_paths.put(self.arena, id, ns);
+                }
                 return;
             }
             if (raw_name.len == 0) return;
             const mapped_base = (try mapCppOperatorNameEx(self.arena, raw_name, true, param_count)) orelse raw_name;
             const zig_name = try nextDisambiguatedName(self.arena, scope_counts, mapped_base);
             try self.decl_zig_names.put(self.arena, id, zig_name);
+            if (is_static and self.record_stack.items.len > 0 and id.len > 0) {
+                const rpath = try self.arena.dupe([]const u8, self.record_stack.items);
+                try self.decl_owner_record_path.put(self.arena, id, rpath);
+                try self.recordDeclNs(id);
+            }
             try self.indexParams(node);
             return;
         }
@@ -1718,93 +1807,989 @@ const CppTranslator = struct {
         }
     }
 
-    /// Resolves local variable and parameter shadowing per function body so any
-    /// identifier colliding with a file-scope declaration picks the first unused
-    /// `<name>_val`, `<name>_val_2`, ... avoiding sibling locals in the same function.
-    fn resolveShadowingInSubtree(self: *CppTranslator, node: std.json.Value) !void {
-        const kind = ClangAst.getKind(node);
-        if (ClangAst.getBool(node, "isImplicit")) return;
-        if (std.mem.eql(u8, kind, "NamespaceDecl") and
-            std.mem.eql(u8, ClangAst.getStr(node, "name") orelse "", "std")) return;
+    /// Returns the active `@This()` alias identifier for the innermost struct
+    /// currently being analyzed or emitted (`"Self"` for top-level records at
+    /// depth 0; `<RecordName>Self` — or `<RecordName>Self_2`, ... — at depth >= 1).
+    fn currentSelfAlias(self: *const CppTranslator) []const u8 {
+        if (self.record_self_aliases.items.len > 0) {
+            return self.record_self_aliases.items[self.record_self_aliases.items.len - 1];
+        }
+        return "Self";
+    }
 
-        if (std.mem.eql(u8, kind, "FunctionDecl") or
-            std.mem.eql(u8, kind, "CXXMethodDecl") or
-            std.mem.eql(u8, kind, "CXXConstructorDecl") or
-            std.mem.eql(u8, kind, "CXXDestructorDecl"))
-        {
-            const fn_id = ClangAst.getId(node);
-            const fn_zig_name = self.decl_zig_names.get(fn_id) orelse
-                (if (std.mem.eql(u8, kind, "CXXConstructorDecl"))
-                    "init"
-                else if (std.mem.eql(u8, kind, "CXXDestructorDecl"))
-                    "deinit"
-                else
-                    (ClangAst.getStr(node, "name") orelse ""));
-            var local_names: std.StringHashMapUnmanaged(void) = .empty;
-            var decls_in_fn: std.ArrayList(std.json.Value) = .empty;
-            try self.collectFnLocalDecls(node, &local_names, &decls_in_fn);
-            for (decls_in_fn.items) |d| {
-                const did = ClangAst.getId(d);
-                if (self.top_level_var_ids.contains(did)) continue;
-                const raw = ClangAst.getStr(d, "name") orelse continue;
-                if (raw.len == 0 or std.mem.startsWith(u8, raw, "__")) continue;
-                const shadows_enclosing = (fn_zig_name.len > 0 and std.mem.eql(u8, raw, fn_zig_name)) or
-                    std.mem.eql(u8, raw, "Self");
-                if (self.top_level_global_names.contains(raw) or
-                    self.external_import_names.contains(raw) or
-                    shadows_enclosing)
+    /// Returns true if `name` collides with any active enclosing Zig container
+    /// declaration (file-scope globals, external imports, enclosing namespaces,
+    /// enclosing structs, current struct, or any active `@This()` alias).
+    fn shadowsEnclosingDecl(self: *const CppTranslator, name: []const u8) bool {
+        if (self.top_level_global_names.contains(name)) return true;
+        if (self.external_import_names.contains(name)) return true;
+        for (self.enclosing_container_decls.items) |*scope_set| {
+            if (scope_set.contains(name)) return true;
+        }
+        for (self.record_self_aliases.items) |alias| {
+            if (std.mem.eql(u8, alias, name)) return true;
+        }
+        return false;
+    }
+
+    /// Returns true if `name` is declared in any container strictly OUTSIDE the
+    /// innermost container on `enclosing_container_decls` (used when referencing a
+    /// current-struct static member whose bare name would be ambiguous in Zig due
+    /// to an enclosing struct, namespace, or file-scope declaration).
+    fn shadowsOuterContainerDecl(self: *const CppTranslator, name: []const u8) bool {
+        if (self.enclosing_container_decls.items.len > 1) {
+            if (self.top_level_global_names.contains(name)) return true;
+            if (self.external_import_names.contains(name)) return true;
+            for (self.enclosing_container_decls.items[0 .. self.enclosing_container_decls.items.len - 1]) |*scope_set| {
+                if (scope_set.contains(name)) return true;
+            }
+        }
+        return false;
+    }
+
+    /// Returns true if `name` collides with any active enclosing function/method/
+    /// test/lambda local or parameter during Pass 2 emission.
+    fn shadowsEnclosingFnLocal(self: *const CppTranslator, name: []const u8) bool {
+        for (self.enclosing_fn_locals.items) |*scope_set| {
+            if (scope_set.contains(name)) return true;
+        }
+        return false;
+    }
+
+    /// Collects the emitted struct field names (`FieldDecl`, embedded concrete
+    /// base subobject fields, and `__zest_param_`) for `node`. Kept separate from
+    /// `enclosing_container_decls` because Zig fields do not shadow parameters or
+    /// locals, but a struct's own `@This()` alias (`const InnerSelf = @This();`)
+    /// MUST NOT collide with any field on the same struct.
+    fn collectRecordFieldNames(
+        self: *CppTranslator,
+        node: std.json.Value,
+        out: *std.StringHashMapUnmanaged(void),
+    ) !void {
+        const rec_id = ClangAst.getId(node);
+        for (ClangAst.getBases(node)) |base| {
+            const clean_bqt = stripTypeQualifiers(ClangAst.getQualType(base));
+            if (extractTemplateArg1(clean_bqt, &.{
+                "testing::TestWithParam<",
+                "::testing::TestWithParam<",
+                "TestWithParam<",
+            }) != null) {
+                try out.put(self.arena, "__zest_param_", {});
+                break;
+            }
+        }
+        if (self.concrete_bases_by_id.get(rec_id)) |cbases| {
+            for (cbases) |cb| {
+                if (cb.field_name.len > 0) try out.put(self.arena, cb.field_name, {});
+            }
+        }
+        for (ClangAst.getInner(node)) |child| {
+            if (std.mem.eql(u8, ClangAst.getKind(child), "FieldDecl")) {
+                if (ClangAst.getStr(child, "name")) |fname| {
+                    if (fname.len > 0) try out.put(self.arena, fname, {});
+                }
+            }
+        }
+    }
+
+    /// Chooses a collision-free `@This()` alias for a `CXXRecordDecl`:
+    /// - Top-level records (`record_self_aliases.items.len == 0`) always use `"Self"`
+    ///   for 100% backwards compatibility.
+    /// - Nested records (depth >= 1) use `<SanitizedRecordName>Self` (falling back
+    ///   to `<Name>Self_2`, `<Name>Self_3`, ...) so nested structs never collide
+    ///   with an enclosing struct's `Self` or another ancestor's alias (e.g.
+    ///   `Root::Node::Wrap::Node`), nor with any member declaration or struct field.
+    fn chooseRecordSelfAlias(
+        self: *CppTranslator,
+        record_name: []const u8,
+        own_decls: *const std.StringHashMapUnmanaged(void),
+        own_fields: *const std.StringHashMapUnmanaged(void),
+    ) ![]const u8 {
+        if (self.record_self_aliases.items.len == 0) {
+            return "Self";
+        }
+        var prefix_buf: std.ArrayList(u8) = .empty;
+        for (record_name) |ch| {
+            if (std.ascii.isAlphanumeric(ch) or ch == '_') {
+                try prefix_buf.append(self.arena, ch);
+            } else {
+                try prefix_buf.append(self.arena, '_');
+            }
+        }
+        const prefix: []const u8 = if (prefix_buf.items.len > 0) prefix_buf.items else "Nested";
+        const first = try self.arena.print("{s}Self", .{prefix});
+        if (!self.shadowsEnclosingDecl(first) and !own_decls.contains(first) and !own_fields.contains(first)) {
+            return first;
+        }
+        var n: usize = 2;
+        while (true) : (n += 1) {
+            const cand = try self.arena.print("{s}Self_{d}", .{ prefix, n });
+            if (!self.shadowsEnclosingDecl(cand) and !own_decls.contains(cand) and !own_fields.contains(cand)) {
+                return cand;
+            }
+        }
+    }
+
+    /// Collects all Zig container-level declaration names emitted directly by a
+    /// declaration list (file scope or merged namespace body). Mirrors `emitDeclList`
+    /// so reopened namespaces, anonymous namespaces, `extern "C"` blocks, anonymous
+    /// enum constants, and overload-disambiguated functions are all captured.
+    fn collectContainerDeclListNames(
+        self: *CppTranslator,
+        decls: []const std.json.Value,
+        out: *std.StringHashMapUnmanaged(void),
+    ) anyerror!void {
+        for (decls) |decl| {
+            if (ClangAst.getBool(decl, "isImplicit")) continue;
+            const dk = ClangAst.getKind(decl);
+            const id = ClangAst.getId(decl);
+            if (std.mem.eql(u8, dk, "NamespaceDecl")) {
+                const raw_ns = ClangAst.getStr(decl, "name");
+                if (raw_ns == null or raw_ns.?.len == 0) {
+                    try self.collectContainerDeclListNames(ClangAst.getInner(decl), out);
+                } else if (!std.mem.eql(u8, raw_ns.?, "std")) {
+                    try out.put(self.arena, raw_ns.?, {});
+                }
+            } else if (std.mem.eql(u8, dk, "LinkageSpecDecl")) {
+                try self.collectContainerDeclListNames(ClangAst.getInner(decl), out);
+            } else if (std.mem.eql(u8, dk, "CXXRecordDecl")) {
+                if (!ClangAst.getBool(decl, "completeDefinition") and ClangAst.getInner(decl).len == 0) continue;
+                const rname = self.decl_zig_names.get(id) orelse ClangAst.getStr(decl, "name") orelse "";
+                if (rname.len == 0 or
+                    std.mem.startsWith(u8, rname, "__zest_gtest_fixture_") or
+                    std.mem.startsWith(u8, rname, "__zest_gtest_param_")) continue;
+                try out.put(self.arena, rname, {});
+            } else if (std.mem.eql(u8, dk, "ClassTemplateDecl")) {
+                if (ClangAst.getStr(decl, "name")) |tname| {
+                    if (tname.len > 0) try out.put(self.arena, tname, {});
+                }
+                for (ClangAst.getInner(decl)) |child| {
+                    if (std.mem.eql(u8, ClangAst.getKind(child), "ClassTemplateSpecializationDecl") and
+                        ClangAst.getBool(child, "completeDefinition"))
+                    {
+                        const sid = ClangAst.getId(child);
+                        const sname = self.decl_zig_names.get(sid) orelse try self.mangleSpecializationName(child);
+                        if (sname.len > 0) try out.put(self.arena, sname, {});
+                    }
+                }
+            } else if (std.mem.eql(u8, dk, "FunctionDecl")) {
+                if (!hasCompoundStmt(decl) and self.out_of_line_defs.contains(id)) continue;
+                const fname = self.decl_zig_names.get(id) orelse ClangAst.getStr(decl, "name") orelse "";
+                if (fname.len > 0 and !std.mem.startsWith(u8, fname, "__zest_gtest_")) {
+                    try out.put(self.arena, fname, {});
+                }
+            } else if (std.mem.eql(u8, dk, "FunctionTemplateDecl")) {
+                var had_specs = false;
+                var pattern_name: ?[]const u8 = null;
+                for (ClangAst.getInner(decl)) |child| {
+                    if (std.mem.eql(u8, ClangAst.getKind(child), "FunctionDecl")) {
+                        if (hasTemplateArgs(child)) {
+                            had_specs = true;
+                            const cid = ClangAst.getId(child);
+                            const cname = self.decl_zig_names.get(cid) orelse ClangAst.getStr(child, "name") orelse "";
+                            if (cname.len > 0) try out.put(self.arena, cname, {});
+                        } else {
+                            pattern_name = ClangAst.getStr(child, "name");
+                        }
+                    }
+                }
+                if (!had_specs) {
+                    if (pattern_name) |pn| {
+                        if (pn.len > 0) try out.put(self.arena, pn, {});
+                    }
+                }
+            } else if (std.mem.eql(u8, dk, "EnumDecl")) {
+                const ename = self.decl_zig_names.get(id) orelse ClangAst.getStr(decl, "name") orelse "";
+                if (ename.len > 0) {
+                    try out.put(self.arena, ename, {});
+                } else {
+                    for (ClangAst.getInner(decl)) |ec| {
+                        if (std.mem.eql(u8, ClangAst.getKind(ec), "EnumConstantDecl")) {
+                            if (ClangAst.getStr(ec, "name")) |ec_name| {
+                                if (ec_name.len > 0) try out.put(self.arena, ec_name, {});
+                            }
+                        }
+                    }
+                }
+            } else if (std.mem.eql(u8, dk, "TypeAliasDecl") or std.mem.eql(u8, dk, "TypedefDecl")) {
+                if (self.anonymous_typedef_targets.contains(id)) continue;
+                if (ClangAst.getStr(decl, "name")) |tname| {
+                    const clean_qt = stripTypeQualifiers(ClangAst.getQualType(decl));
+                    if (tname.len > 0 and !std.mem.eql(u8, clean_qt, tname)) {
+                        try out.put(self.arena, tname, {});
+                    }
+                }
+            } else if (std.mem.eql(u8, dk, "VarDecl")) {
+                if (ClangAst.getStr(decl, "name")) |vname| {
+                    if (vname.len > 0 and !std.mem.startsWith(u8, vname, "__zest_gtest_")) {
+                        try out.put(self.arena, vname, {});
+                    }
+                }
+            }
+        }
+    }
+
+    /// Collects all Zig container-level declaration names emitted directly inside
+    /// `emitRecordMembers(node)` (excluding struct fields, which are accessed via
+    /// `self.<field>` and do not shadow locals/parameters in Zig, and excluding the
+    /// record's own `@This()` alias so `chooseRecordSelfAlias` can check collisions
+    /// against own members first).
+    fn collectRecordContainerDeclNames(
+        self: *CppTranslator,
+        node: std.json.Value,
+        out: *std.StringHashMapUnmanaged(void),
+    ) anyerror!void {
+        const inner = ClangAst.getInner(node);
+        const rec_id = ClangAst.getId(node);
+
+        var is_gtest_fixture = false;
+        var has_test_param = false;
+        for (ClangAst.getBases(node)) |base| {
+            const clean_bqt = stripTypeQualifiers(ClangAst.getQualType(base));
+            if (std.mem.eql(u8, clean_bqt, "testing::Test") or
+                std.mem.eql(u8, clean_bqt, "::testing::Test") or
+                std.mem.eql(u8, clean_bqt, "Test"))
+            {
+                is_gtest_fixture = true;
+            }
+            if (extractTemplateArg1(clean_bqt, &.{
+                "testing::TestWithParam<",
+                "::testing::TestWithParam<",
+                "TestWithParam<",
+            }) != null) {
+                is_gtest_fixture = true;
+                has_test_param = true;
+                break;
+            }
+        }
+        if (has_test_param) {
+            try out.put(self.arena, "GetParam", {});
+        }
+
+        var has_owned_vec_fields = false;
+        for (inner) |child| {
+            if (ClangAst.getBool(child, "isImplicit")) continue;
+            const ck = ClangAst.getKind(child);
+            const cid = ClangAst.getId(child);
+            if (std.mem.eql(u8, ck, "FieldDecl")) {
+                const qt = ClangAst.getQualType(child);
+                const dqt = ClangAst.getDesugaredQualType(child);
+                if (!isPointerType(qt) and !isReferenceType(qt) and
+                    (isStlVectorType(qt) or isStlVectorType(dqt) or isAnyStlStringType(qt) or isAnyStlStringType(dqt) or isStlMapType(qt) or isStlMapType(dqt)))
                 {
-                    const chosen = try self.pickNonShadowingName(raw, &local_names);
-                    try self.decl_zig_names.put(self.arena, did, chosen);
-                    try local_names.put(self.arena, chosen, {});
+                    has_owned_vec_fields = true;
+                }
+            } else if (std.mem.eql(u8, ck, "VarDecl")) {
+                if (ClangAst.getStr(child, "name")) |vn| {
+                    if (vn.len > 0) try out.put(self.arena, vn, {});
+                }
+            } else if (std.mem.eql(u8, ck, "CXXConstructorDecl")) {
+                if (ClangAst.getBool(child, "explicitlyDeleted")) continue;
+                const def = self.out_of_line_defs.get(cid) orelse child;
+                if (ClangAst.getBool(def, "explicitlyDeleted")) continue;
+                const zn = self.decl_zig_names.get(cid) orelse "init";
+                try out.put(self.arena, zn, {});
+            } else if (std.mem.eql(u8, ck, "CXXDestructorDecl")) {
+                if (ClangAst.getBool(child, "explicitlyDeleted")) continue;
+                try out.put(self.arena, "deinit", {});
+            } else if (std.mem.eql(u8, ck, "CXXMethodDecl") or std.mem.eql(u8, ck, "CXXConversionDecl")) {
+                if (ClangAst.getBool(child, "explicitlyDeleted")) continue;
+                const def = self.out_of_line_defs.get(cid) orelse child;
+                if (ClangAst.getBool(def, "explicitlyDeleted")) continue;
+                const raw_mname = ClangAst.getStr(child, "name") orelse continue;
+                const zn = self.decl_zig_names.get(cid) orelse
+                    (try mapCppOperatorNameEx(self.arena, raw_mname, true, countParmVarDecls(def))) orelse
+                    raw_mname;
+                if (zn.len > 0) try out.put(self.arena, zn, {});
+            } else if (std.mem.eql(u8, ck, "FunctionTemplateDecl")) {
+                if (self.anon_record_has_call_op.contains(rec_id)) {
+                    var had_specs = false;
+                    var pat_name: ?[]const u8 = null;
+                    for (ClangAst.getInner(child)) |mc| {
+                        if (std.mem.eql(u8, ClangAst.getKind(mc), "CXXMethodDecl")) {
+                            if (hasTemplateArgs(mc)) {
+                                had_specs = true;
+                                const mcid = ClangAst.getId(mc);
+                                const raw_m = ClangAst.getStr(mc, "name") orelse "";
+                                const mzn = self.decl_zig_names.get(mcid) orelse
+                                    (try mapCppOperatorNameEx(self.arena, raw_m, true, countParmVarDecls(mc))) orelse
+                                    raw_m;
+                                if (mzn.len > 0) try out.put(self.arena, mzn, {});
+                            } else {
+                                const raw_m = ClangAst.getStr(mc, "name") orelse "";
+                                pat_name = (try mapCppOperatorNameEx(self.arena, raw_m, true, countParmVarDecls(mc))) orelse raw_m;
+                            }
+                        }
+                    }
+                    if (!had_specs) {
+                        if (pat_name) |pn| {
+                            if (pn.len > 0) try out.put(self.arena, pn, {});
+                        }
+                    }
+                }
+            } else if (std.mem.eql(u8, ck, "TypeAliasDecl") or std.mem.eql(u8, ck, "TypedefDecl")) {
+                if (self.anonymous_typedef_targets.contains(cid)) continue;
+                if (ClangAst.getStr(child, "name")) |tn| {
+                    const clean_qt = stripTypeQualifiers(ClangAst.getQualType(child));
+                    if (tn.len > 0 and !std.mem.eql(u8, clean_qt, tn)) {
+                        try out.put(self.arena, tn, {});
+                    }
+                }
+            } else if (std.mem.eql(u8, ck, "EnumDecl")) {
+                const en = self.decl_zig_names.get(cid) orelse ClangAst.getStr(child, "name") orelse "";
+                if (en.len > 0) {
+                    try out.put(self.arena, en, {});
+                } else {
+                    for (ClangAst.getInner(child)) |ec| {
+                        if (std.mem.eql(u8, ClangAst.getKind(ec), "EnumConstantDecl")) {
+                            if (ClangAst.getStr(ec, "name")) |ec_name| {
+                                if (ec_name.len > 0) try out.put(self.arena, ec_name, {});
+                            }
+                        }
+                    }
+                }
+            } else if (std.mem.eql(u8, ck, "CXXRecordDecl")) {
+                if (!ClangAst.getBool(child, "completeDefinition") and ClangAst.getInner(child).len == 0) continue;
+                const rn = self.decl_zig_names.get(cid) orelse ClangAst.getStr(child, "name") orelse "";
+                if (rn.len > 0) try out.put(self.arena, rn, {});
+            }
+        }
+        if (is_gtest_fixture and has_owned_vec_fields) {
+            try out.put(self.arena, "deinit", {});
+        }
+        if (self.concrete_bases_by_id.get(rec_id)) |cbases| {
+            try self.collectInheritedForwardingDeclNames(node, cbases, out);
+        }
+        if (self.derived_from_interfaces.get(rec_id)) |base_names| {
+            for (base_names) |bname| {
+                if (self.vtable_interfaces.get(bname)) |iface| {
+                    const as_name = try makeAsInterfaceMethodName(self.arena, iface.name);
+                    try out.put(self.arena, as_name, {});
+                }
+            }
+        }
+    }
+
+    /// Collects the Zig method names that `emitInheritedForwardingMethods` will
+    /// synthesize on `derived_node` from its transitive concrete base classes so
+    /// derived method parameters/locals never shadow forwarded base methods.
+    fn collectInheritedForwardingDeclNames(
+        self: *CppTranslator,
+        derived_node: std.json.Value,
+        direct_bases: []const ConcreteBaseInfo,
+        out: *std.StringHashMapUnmanaged(void),
+    ) anyerror!void {
+        var defined: std.StringHashMapUnmanaged(void) = .empty;
+        try defined.put(self.arena, self.currentSelfAlias(), {});
+        try defined.put(self.arena, "Self", {});
+        try defined.put(self.arena, "deinit", {});
+        for (direct_bases) |cb| {
+            try defined.put(self.arena, cb.field_name, {});
+        }
+        for (ClangAst.getInner(derived_node)) |ch| {
+            if (ClangAst.getBool(ch, "isImplicit")) continue;
+            const ck = ClangAst.getKind(ch);
+            if (std.mem.eql(u8, ck, "CXXConstructorDecl")) {
+                const zn = self.decl_zig_names.get(ClangAst.getId(ch)) orelse "init";
+                try defined.put(self.arena, zn, {});
+            } else if (std.mem.eql(u8, ck, "CXXMethodDecl") or std.mem.eql(u8, ck, "CXXConversionDecl")) {
+                const zn = self.decl_zig_names.get(ClangAst.getId(ch)) orelse
+                    ClangAst.getStr(ch, "name") orelse continue;
+                try defined.put(self.arena, zn, {});
+            } else if (ClangAst.getStr(ch, "name")) |nm| {
+                if (nm.len > 0) try defined.put(self.arena, nm, {});
+            }
+        }
+        for (direct_bases) |cb| {
+            try self.collectForwardingNamesForBase(cb.base_clean_name, cb.base_bare_name, &defined, out, 0);
+        }
+    }
+
+    fn collectForwardingNamesForBase(
+        self: *CppTranslator,
+        base_clean: []const u8,
+        base_bare: []const u8,
+        defined: *std.StringHashMapUnmanaged(void),
+        out: *std.StringHashMapUnmanaged(void),
+        depth: usize,
+    ) anyerror!void {
+        if (depth >= 8) return;
+        const base_node = self.record_nodes_by_name.get(base_clean) orelse
+            self.record_nodes_by_name.get(base_bare) orelse return;
+        for (ClangAst.getInner(base_node)) |ch| {
+            if (ClangAst.getBool(ch, "isImplicit")) continue;
+            if (ClangAst.getBool(ch, "explicitlyDeleted")) continue;
+            if (!std.mem.eql(u8, ClangAst.getKind(ch), "CXXMethodDecl")) continue;
+            if (!std.mem.eql(u8, ClangAst.getStr(ch, "access") orelse "public", "public")) continue;
+            if (std.mem.eql(u8, ClangAst.getStr(ch, "storageClass") orelse "", "static")) continue;
+            if (ClangAst.getBool(ch, "pure") or ClangAst.getBool(ch, "variadic")) continue;
+            const raw_mname = ClangAst.getStr(ch, "name") orelse continue;
+            if (std.mem.eql(u8, raw_mname, "operator=")) continue;
+            const decl_id = ClangAst.getId(ch);
+            const def = self.out_of_line_defs.get(decl_id) orelse ch;
+            if (ClangAst.getBool(def, "explicitlyDeleted")) continue;
+            const zig_name = self.decl_zig_names.get(decl_id) orelse
+                (try mapCppOperatorNameEx(self.arena, raw_mname, true, countParmVarDecls(def))) orelse
+                raw_mname;
+            if (defined.contains(zig_name)) continue;
+            try defined.put(self.arena, zig_name, {});
+            try out.put(self.arena, zig_name, {});
+        }
+        const base_id = ClangAst.getId(base_node);
+        if (self.concrete_bases_by_id.get(base_id)) |grand_bases| {
+            for (grand_bases) |gb| {
+                try self.collectForwardingNamesForBase(gb.base_clean_name, gb.base_bare_name, defined, out, depth + 1);
+            }
+        }
+    }
+
+    /// Walks a declaration list (file scope or merged namespace), pushing its
+    /// emitted container declarations onto `enclosing_container_decls` before
+    /// resolving every nested namespace, struct (including out-of-line method
+    /// bodies), and function body so no parameter or local ever shadows an
+    /// enclosing Zig container declaration or outer lexical variable.
+    fn resolveShadowingInDeclList(
+        self: *CppTranslator,
+        decls: []const std.json.Value,
+    ) anyerror!void {
+        var scope_decls: std.StringHashMapUnmanaged(void) = .empty;
+        try self.collectContainerDeclListNames(decls, &scope_decls);
+        try self.enclosing_container_decls.append(self.arena, scope_decls);
+        defer _ = self.enclosing_container_decls.pop();
+
+        try self.resolveShadowingInDeclListItems(decls);
+    }
+
+    fn resolveShadowingInDeclListItems(
+        self: *CppTranslator,
+        decls: []const std.json.Value,
+    ) anyerror!void {
+        var visited_ns: std.StringHashMapUnmanaged(void) = .empty;
+        for (decls, 0..) |decl, idx| {
+            if (ClangAst.getBool(decl, "isImplicit")) continue;
+            const dk = ClangAst.getKind(decl);
+            if (std.mem.eql(u8, dk, "NamespaceDecl")) {
+                const raw_ns = ClangAst.getStr(decl, "name");
+                if (raw_ns == null or raw_ns.?.len == 0) {
+                    // Anonymous namespaces emit directly into the enclosing container.
+                    try self.resolveShadowingInDeclListItems(ClangAst.getInner(decl));
+                    continue;
+                }
+                const ns_name = raw_ns.?;
+                if (std.mem.eql(u8, ns_name, "std")) continue;
+                if (visited_ns.contains(ns_name)) continue;
+                try visited_ns.put(self.arena, ns_name, {});
+
+                var merged_children: std.ArrayList(std.json.Value) = .empty;
+                for (decls[idx..]) |other| {
+                    if (ClangAst.getBool(other, "isImplicit")) continue;
+                    if (!std.mem.eql(u8, ClangAst.getKind(other), "NamespaceDecl")) continue;
+                    const oname = ClangAst.getStr(other, "name") orelse continue;
+                    if (!std.mem.eql(u8, oname, ns_name)) continue;
+                    try merged_children.appendSlice(self.arena, ClangAst.getInner(other));
+                }
+                try self.resolveShadowingInDeclList(merged_children.items);
+            } else if (std.mem.eql(u8, dk, "LinkageSpecDecl")) {
+                try self.resolveShadowingInDeclListItems(ClangAst.getInner(decl));
+            } else if (std.mem.eql(u8, dk, "CXXRecordDecl")) {
+                try self.resolveShadowingInRecord(decl, false);
+            } else if (std.mem.eql(u8, dk, "ClassTemplateDecl")) {
+                try self.resolveShadowingInClassTemplate(decl);
+            } else if (std.mem.eql(u8, dk, "FunctionDecl")) {
+                if (!hasCompoundStmt(decl) and self.out_of_line_defs.contains(ClangAst.getId(decl))) continue;
+                try self.resolveShadowingInFn(decl, false, &.{});
+            } else if (std.mem.eql(u8, dk, "FunctionTemplateDecl")) {
+                try self.resolveShadowingInFnTemplate(decl, false);
+            }
+            // Out-of-line `CXXMethodDecl`/`CXXConstructorDecl`/`CXXDestructorDecl`
+            // are skipped here because Pass 2 emits them inside their owning
+            // `CXXRecordDecl`, where `resolveShadowingInRecord` resolves them
+            // with full enclosing struct/namespace container context.
+        }
+    }
+
+    fn resolveShadowingInClassTemplate(self: *CppTranslator, node: std.json.Value) anyerror!void {
+        var tparams: std.ArrayList([]const u8) = .empty;
+        for (ClangAst.getInner(node)) |child| {
+            const ck = ClangAst.getKind(child);
+            if (std.mem.eql(u8, ck, "TemplateTypeParmDecl") or std.mem.eql(u8, ck, "NonTypeTemplateParmDecl")) {
+                if (ClangAst.getStr(child, "name")) |tp| {
+                    if (tp.len > 0) try tparams.append(self.arena, tp);
+                }
+            }
+        }
+        for (ClangAst.getInner(node)) |child| {
+            const ck = ClangAst.getKind(child);
+            if (std.mem.eql(u8, ck, "ClassTemplateSpecializationDecl") and ClangAst.getBool(child, "completeDefinition")) {
+                try self.resolveShadowingInRecord(child, true);
+            } else if (std.mem.eql(u8, ck, "CXXRecordDecl") and ClangAst.getBool(child, "completeDefinition")) {
+                // Inside generic `pub fn Tpl(comptime T: type) type { return struct { ... }; }`,
+                // template parameter names are in scope for every method of the returned struct.
+                var tp_set: std.StringHashMapUnmanaged(void) = .empty;
+                for (tparams.items) |tp| try tp_set.put(self.arena, tp, {});
+                try self.enclosing_container_decls.append(self.arena, tp_set);
+                defer _ = self.enclosing_container_decls.pop();
+                try self.resolveShadowingInRecord(child, false);
+            }
+        }
+    }
+
+    fn resolveShadowingInFnTemplate(self: *CppTranslator, node: std.json.Value, is_member: bool) anyerror!void {
+        var tparams: std.ArrayList([]const u8) = .empty;
+        var had_specs = false;
+        var pattern_fn: ?std.json.Value = null;
+        for (ClangAst.getInner(node)) |child| {
+            const ck = ClangAst.getKind(child);
+            if (std.mem.eql(u8, ck, "TemplateTypeParmDecl") or std.mem.eql(u8, ck, "NonTypeTemplateParmDecl")) {
+                if (ClangAst.getStr(child, "name")) |tp| {
+                    if (tp.len > 0) try tparams.append(self.arena, tp);
+                }
+            } else if (std.mem.eql(u8, ck, "FunctionDecl") or std.mem.eql(u8, ck, "CXXMethodDecl")) {
+                if (hasTemplateArgs(child)) {
+                    had_specs = true;
+                    const is_static = std.mem.eql(u8, ClangAst.getStr(child, "storageClass") orelse "", "static");
+                    try self.resolveShadowingInFn(child, is_member and !is_static, &.{});
+                } else {
+                    pattern_fn = child;
+                }
+            }
+        }
+        if (!had_specs) {
+            if (pattern_fn) |pfn| {
+                const is_static = std.mem.eql(u8, ClangAst.getStr(pfn, "storageClass") orelse "", "static");
+                try self.resolveShadowingInFn(pfn, is_member and !is_static, tparams.items);
+            }
+        }
+    }
+
+    /// Resolves `@This()` alias selection and parameter/local shadowing for a
+    /// `CXXRecordDecl` (and recursively all nested records and out-of-line
+    /// member definitions owned by it).
+    fn resolveShadowingInRecord(
+        self: *CppTranslator,
+        node: std.json.Value,
+        is_specialization: bool,
+    ) anyerror!void {
+        const inner = ClangAst.getInner(node);
+        if (is_specialization and !ClangAst.getBool(node, "completeDefinition")) return;
+        if (!ClangAst.getBool(node, "completeDefinition") and inner.len == 0) return;
+
+        const rec_id = ClangAst.getId(node);
+        const rec_name = self.decl_zig_names.get(rec_id) orelse
+            (if (is_specialization) try self.mangleSpecializationName(node) else ClangAst.getStr(node, "name") orelse "AnonymousStruct");
+
+        // GTest `TEST_F`/`TEST_P` shim subclasses emit `test "..." { const __body = struct { fn run(self: *Fixture) ... }; };`
+        // directly in the enclosing scope (not as a struct of their own).
+        if (!is_specialization and
+            (std.mem.startsWith(u8, rec_name, "__zest_gtest_fixture_") or
+                std.mem.startsWith(u8, rec_name, "__zest_gtest_param_")))
+        {
+            const body_method_name = if (std.mem.startsWith(u8, rec_name, "__zest_gtest_param_"))
+                "__zest_param_body"
+            else
+                "__zest_fixture_body";
+            for (inner) |child| {
+                if (std.mem.eql(u8, ClangAst.getKind(child), "CXXMethodDecl") and
+                    std.mem.eql(u8, ClangAst.getStr(child, "name") orelse "", body_method_name))
+                {
+                    const def = self.out_of_line_defs.get(ClangAst.getId(child)) orelse child;
+                    try self.resolveShadowingInFn(def, true, &.{ "__body", "run" });
+                    break;
                 }
             }
             return;
         }
-        for (ClangAst.getInner(node)) |c| {
-            try self.resolveShadowingInSubtree(c);
+
+        // Pure VTable interfaces emit only synthesized forwarding thunks (no user bodies).
+        if (!is_specialization and self.vtable_interfaces.contains(rec_id)) return;
+
+        var rec_decls: std.StringHashMapUnmanaged(void) = .empty;
+        try self.collectRecordContainerDeclNames(node, &rec_decls);
+        var own_fields: std.StringHashMapUnmanaged(void) = .empty;
+        try self.collectRecordFieldNames(node, &own_fields);
+        const self_alias = try self.chooseRecordSelfAlias(rec_name, &rec_decls, &own_fields);
+        if (rec_id.len > 0) {
+            try self.record_self_alias_by_id.put(self.arena, rec_id, self_alias);
+        }
+        try rec_decls.put(self.arena, self_alias, {});
+
+        try self.enclosing_container_decls.append(self.arena, rec_decls);
+        defer _ = self.enclosing_container_decls.pop();
+        try self.record_self_aliases.append(self.arena, self_alias);
+        defer _ = self.record_self_aliases.pop();
+
+        for (inner) |child| {
+            if (ClangAst.getBool(child, "isImplicit")) continue;
+            const ck = ClangAst.getKind(child);
+            const cid = ClangAst.getId(child);
+            if (std.mem.eql(u8, ck, "CXXConstructorDecl")) {
+                if (ClangAst.getBool(child, "explicitlyDeleted")) continue;
+                const def = self.out_of_line_defs.get(cid) orelse child;
+                if (ClangAst.getBool(def, "explicitlyDeleted")) continue;
+                try self.resolveShadowingInFn(def, true, &.{});
+            } else if (std.mem.eql(u8, ck, "CXXDestructorDecl")) {
+                if (ClangAst.getBool(child, "explicitlyDeleted")) continue;
+                const def = self.out_of_line_defs.get(cid) orelse child;
+                try self.resolveShadowingInFn(def, true, &.{});
+            } else if (std.mem.eql(u8, ck, "CXXMethodDecl") or std.mem.eql(u8, ck, "CXXConversionDecl")) {
+                if (ClangAst.getBool(child, "explicitlyDeleted")) continue;
+                const def = self.out_of_line_defs.get(cid) orelse child;
+                if (ClangAst.getBool(def, "explicitlyDeleted")) continue;
+                const is_static = std.mem.eql(u8, ClangAst.getStr(child, "storageClass") orelse "", "static");
+                try self.resolveShadowingInFn(def, !is_static, &.{});
+            } else if (std.mem.eql(u8, ck, "FunctionTemplateDecl")) {
+                if (self.anon_record_has_call_op.contains(rec_id)) {
+                    try self.resolveShadowingInFnTemplate(child, true);
+                }
+            } else if (std.mem.eql(u8, ck, "CXXRecordDecl")) {
+                try self.resolveShadowingInRecord(child, false);
+            }
         }
     }
 
-    fn collectFnLocalDecls(
+    /// Resolves parameter, local variable, range-for capture, structured-binding,
+    /// and nested-block shadowing inside a single function/method/ctor/dtor body.
+    ///
+    /// Tracks active lexical bindings with block-scoped push/pop so sibling
+    /// blocks (`{ var i = 0; } { var i = 0; }`) stay clean while inner blocks
+    /// shadowing outer locals/params or ANY enclosing container declaration get
+    /// deterministic `<name>_val` / `<name>_val_2` renames stored in `decl_zig_names`.
+    fn resolveShadowingInFn(
+        self: *CppTranslator,
+        fn_node: std.json.Value,
+        has_self_receiver: bool,
+        extra_enclosing: []const []const u8,
+    ) anyerror!void {
+        const kind = ClangAst.getKind(fn_node);
+        const fn_id = ClangAst.getId(fn_node);
+        const fn_zig_name = self.decl_zig_names.get(fn_id) orelse
+            (if (std.mem.eql(u8, kind, "CXXConstructorDecl"))
+                "init"
+            else if (std.mem.eql(u8, kind, "CXXDestructorDecl"))
+                "deinit"
+            else
+                (ClangAst.getStr(fn_node, "name") orelse ""));
+
+        var all_fn_names: std.StringHashMapUnmanaged(void) = .empty;
+        try self.collectFnLocalNames(fn_node, &all_fn_names);
+
+        var active_lexical: std.ArrayList([]const u8) = .empty;
+        if (has_self_receiver) {
+            try active_lexical.append(self.arena, "self");
+        }
+        for (extra_enclosing) |en| {
+            try active_lexical.append(self.arena, en);
+        }
+
+        // First bind function parameters (including unnamed params synthesized as
+        // `arg{idx}`) into the outermost lexical scope so synthetic `arg0`/`arg1`
+        // names never shadow enclosing decls or collide with later named params/locals.
+        var p_idx: usize = 0;
+        for (ClangAst.getInner(fn_node)) |child| {
+            if (!std.mem.eql(u8, ClangAst.getKind(child), "ParmVarDecl")) continue;
+            defer p_idx += 1;
+            const did = ClangAst.getId(child);
+            const raw = ClangAst.getStr(child, "name") orelse "";
+            if (raw.len > 0 and std.mem.startsWith(u8, raw, "__")) continue;
+            const is_unnamed = raw.len == 0;
+            const base_name = if (!is_unnamed) raw else try self.arena.print("arg{d}", .{p_idx});
+            const shadows_self_fn = fn_zig_name.len > 0 and std.mem.eql(u8, base_name, fn_zig_name);
+            const collides = self.shadowsEnclosingDecl(base_name) or
+                shadows_self_fn or
+                sliceContainsStr(active_lexical.items, base_name) or
+                (is_unnamed and all_fn_names.contains(base_name));
+            if (collides) {
+                const chosen = try self.pickNonShadowingName(base_name, &all_fn_names, active_lexical.items, fn_zig_name);
+                if (did.len > 0) try self.decl_zig_names.put(self.arena, did, chosen);
+                try all_fn_names.put(self.arena, chosen, {});
+                try active_lexical.append(self.arena, chosen);
+            } else {
+                if (is_unnamed and did.len > 0) {
+                    try self.decl_zig_names.put(self.arena, did, base_name);
+                }
+                try all_fn_names.put(self.arena, base_name, {});
+                try active_lexical.append(self.arena, base_name);
+            }
+        }
+
+        // Resolve constructor member initializers and the function body.
+        for (ClangAst.getInner(fn_node)) |child| {
+            const ck = ClangAst.getKind(child);
+            if (std.mem.eql(u8, ck, "ParmVarDecl")) continue;
+            try self.resolveShadowingInStmt(child, &all_fn_names, &active_lexical, fn_zig_name);
+        }
+    }
+
+    fn resolveShadowingInStmt(
+        self: *CppTranslator,
+        node: std.json.Value,
+        all_fn_names: *std.StringHashMapUnmanaged(void),
+        active_lexical: *std.ArrayList([]const u8),
+        fn_zig_name: []const u8,
+    ) anyerror!void {
+        const kind = ClangAst.getKind(node);
+        if (kind.len == 0) return;
+
+        // Block-introducing statements save/restore `active_lexical` so sibling
+        // blocks do not falsely collide while nested blocks catch outer shadows.
+        if (std.mem.eql(u8, kind, "CompoundStmt") or
+            std.mem.eql(u8, kind, "ForStmt") or
+            std.mem.eql(u8, kind, "CXXForRangeStmt") or
+            std.mem.eql(u8, kind, "IfStmt") or
+            std.mem.eql(u8, kind, "WhileStmt") or
+            std.mem.eql(u8, kind, "DoStmt") or
+            std.mem.eql(u8, kind, "SwitchStmt"))
+        {
+            const saved_len = active_lexical.items.len;
+            defer active_lexical.shrinkRetainingCapacity(saved_len);
+            for (ClangAst.getInner(node)) |c| {
+                try self.resolveShadowingInStmt(c, all_fn_names, active_lexical, fn_zig_name);
+            }
+            return;
+        }
+
+        // LambdaExpr emits `(struct { pub fn call(__lam: ..., <params>) { <body> } }){ <captures> }`.
+        // Visit capture initializers in the outer scope, then resolve `op_fn` params
+        // and `body_stmt` once (avoiding double-visiting `inner[0]`'s `CompoundStmt`).
+        if (std.mem.eql(u8, kind, "LambdaExpr")) {
+            const inner = ClangAst.getInner(node);
+            if (inner.len < 2) return;
+            for (inner[1 .. inner.len - 1]) |cap_init| {
+                try self.resolveShadowingInStmt(cap_init, all_fn_names, active_lexical, fn_zig_name);
+            }
+            const saved_len = active_lexical.items.len;
+            defer active_lexical.shrinkRetainingCapacity(saved_len);
+            try active_lexical.append(self.arena, "call");
+            try active_lexical.append(self.arena, "__lam");
+            const rec = inner[0];
+            for (ClangAst.getInner(rec)) |m| {
+                if (std.mem.eql(u8, ClangAst.getKind(m), "CXXMethodDecl") and
+                    std.mem.eql(u8, ClangAst.getStr(m, "name") orelse "", "operator()"))
+                {
+                    var lam_p_idx: usize = 0;
+                    for (ClangAst.getInner(m)) |p| {
+                        if (!std.mem.eql(u8, ClangAst.getKind(p), "ParmVarDecl")) continue;
+                        defer lam_p_idx += 1;
+                        const pid = ClangAst.getId(p);
+                        const raw = ClangAst.getStr(p, "name") orelse "";
+                        if (raw.len > 0 and std.mem.startsWith(u8, raw, "__")) continue;
+                        const is_unnamed = raw.len == 0;
+                        const base_name = if (!is_unnamed) raw else try self.arena.print("arg{d}", .{lam_p_idx});
+                        const shadows_self_fn = fn_zig_name.len > 0 and std.mem.eql(u8, base_name, fn_zig_name);
+                        const collides = self.shadowsEnclosingDecl(base_name) or
+                            shadows_self_fn or
+                            sliceContainsStr(active_lexical.items, base_name) or
+                            (is_unnamed and all_fn_names.contains(base_name));
+                        if (collides) {
+                            const chosen = try self.pickNonShadowingName(base_name, all_fn_names, active_lexical.items, fn_zig_name);
+                            if (pid.len > 0) try self.decl_zig_names.put(self.arena, pid, chosen);
+                            try all_fn_names.put(self.arena, chosen, {});
+                            try active_lexical.append(self.arena, chosen);
+                        } else {
+                            if (is_unnamed and pid.len > 0) {
+                                try self.decl_zig_names.put(self.arena, pid, base_name);
+                            }
+                            try all_fn_names.put(self.arena, base_name, {});
+                            try active_lexical.append(self.arena, base_name);
+                        }
+                    }
+                    break;
+                }
+            }
+            try self.resolveShadowingInStmt(inner[inner.len - 1], all_fn_names, active_lexical, fn_zig_name);
+            return;
+        }
+
+        if (std.mem.eql(u8, kind, "CXXRecordDecl")) {
+            try self.resolveShadowingInRecord(node, false);
+            return;
+        }
+
+        if (std.mem.eql(u8, kind, "VarDecl") or std.mem.eql(u8, kind, "BindingDecl")) {
+            // Visit initializer expressions before binding this variable's name.
+            for (ClangAst.getInner(node)) |c| {
+                try self.resolveShadowingInStmt(c, all_fn_names, active_lexical, fn_zig_name);
+            }
+            const did = ClangAst.getId(node);
+            if (self.top_level_var_ids.contains(did)) return;
+            const raw = ClangAst.getStr(node, "name") orelse return;
+            if (raw.len == 0 or std.mem.startsWith(u8, raw, "__")) return;
+            const shadows_self_fn = fn_zig_name.len > 0 and std.mem.eql(u8, raw, fn_zig_name);
+            if (self.shadowsEnclosingDecl(raw) or shadows_self_fn or sliceContainsStr(active_lexical.items, raw)) {
+                const chosen = try self.pickNonShadowingName(raw, all_fn_names, active_lexical.items, fn_zig_name);
+                try self.decl_zig_names.put(self.arena, did, chosen);
+                try all_fn_names.put(self.arena, chosen, {});
+                try active_lexical.append(self.arena, chosen);
+            } else {
+                try active_lexical.append(self.arena, raw);
+            }
+            return;
+        }
+
+        for (ClangAst.getInner(node)) |c| {
+            try self.resolveShadowingInStmt(c, all_fn_names, active_lexical, fn_zig_name);
+        }
+    }
+
+    fn collectFnLocalNames(
         self: *CppTranslator,
         node: std.json.Value,
         names: *std.StringHashMapUnmanaged(void),
-        out_decls: *std.ArrayList(std.json.Value),
-    ) !void {
+    ) anyerror!void {
         const kind = ClangAst.getKind(node);
-        if (std.mem.eql(u8, kind, "ParmVarDecl") or std.mem.eql(u8, kind, "VarDecl")) {
+        if (std.mem.eql(u8, kind, "ParmVarDecl") or
+            std.mem.eql(u8, kind, "VarDecl") or
+            std.mem.eql(u8, kind, "BindingDecl"))
+        {
             if (ClangAst.getStr(node, "name")) |nm| {
-                if (nm.len > 0) try names.put(self.arena, nm, {});
+                if (nm.len > 0 and !std.mem.startsWith(u8, nm, "__")) {
+                    try names.put(self.arena, nm, {});
+                }
             }
-            try out_decls.append(self.arena, node);
         }
         for (ClangAst.getInner(node)) |c| {
-            try self.collectFnLocalDecls(c, names, out_decls);
+            try self.collectFnLocalNames(c, names);
         }
+    }
+
+    fn sliceContainsStr(haystack: []const []const u8, needle: []const u8) bool {
+        for (haystack) |item| {
+            if (std.mem.eql(u8, item, needle)) return true;
+        }
+        return false;
     }
 
     fn pickNonShadowingName(
         self: *CppTranslator,
         base: []const u8,
         local_names: *const std.StringHashMapUnmanaged(void),
+        active_lexical: []const []const u8,
+        fn_zig_name: []const u8,
     ) ![]const u8 {
         const first = try self.arena.print("{s}_val", .{base});
-        if (!self.top_level_global_names.contains(first) and
-            !self.external_import_names.contains(first) and
-            !local_names.contains(first))
+        if (!self.shadowsEnclosingDecl(first) and
+            !(fn_zig_name.len > 0 and std.mem.eql(u8, first, fn_zig_name)) and
+            !local_names.contains(first) and
+            !sliceContainsStr(active_lexical, first))
         {
             return first;
         }
         var n: usize = 2;
         while (true) : (n += 1) {
             const cand = try self.arena.print("{s}_val_{d}", .{ base, n });
-            if (!self.top_level_global_names.contains(cand) and
-                !self.external_import_names.contains(cand) and
-                !local_names.contains(cand))
+            if (!self.shadowsEnclosingDecl(cand) and
+                !(fn_zig_name.len > 0 and std.mem.eql(u8, cand, fn_zig_name)) and
+                !local_names.contains(cand) and
+                !sliceContainsStr(active_lexical, cand))
             {
                 return cand;
             }
+        }
+    }
+
+    /// Picks a collision-free parameter name for synthesized wrappers (forwarding
+    /// methods, VTable interface thunks, and VTable adapter `Gen` thunks) where no
+    /// user body references the parameter ID, avoiding enclosing container decls,
+    /// `extra_forbidden` names, and already-used parameter names.
+    fn pickSafeWrapperParamName(
+        self: *CppTranslator,
+        raw: []const u8,
+        extra_forbidden: *const std.StringHashMapUnmanaged(void),
+        used_params: *const std.StringHashMapUnmanaged(void),
+    ) ![]const u8 {
+        if (!self.shadowsEnclosingDecl(raw) and
+            !extra_forbidden.contains(raw) and
+            !used_params.contains(raw) and
+            !std.mem.eql(u8, raw, "self"))
+        {
+            return raw;
+        }
+        const first = try self.arena.print("{s}_val", .{raw});
+        if (!self.shadowsEnclosingDecl(first) and
+            !extra_forbidden.contains(first) and
+            !used_params.contains(first) and
+            !std.mem.eql(u8, first, "self"))
+        {
+            return first;
+        }
+        var n: usize = 2;
+        while (true) : (n += 1) {
+            const cand = try self.arena.print("{s}_val_{d}", .{ raw, n });
+            if (!self.shadowsEnclosingDecl(cand) and
+                !extra_forbidden.contains(cand) and
+                !used_params.contains(cand) and
+                !std.mem.eql(u8, cand, "self"))
+            {
+                return cand;
+            }
+        }
+    }
+
+    /// Collects resolved Zig parameter/local/binding names within `node` without
+    /// descending into nested `LambdaExpr` or `CXXRecordDecl` bodies, so Pass 2
+    /// `enclosing_fn_locals` accurately reflects bindings in scope for nested lambdas.
+    fn collectResolvedFnLocalNames(
+        self: *CppTranslator,
+        node: std.json.Value,
+        names: *std.StringHashMapUnmanaged(void),
+    ) anyerror!void {
+        const kind = ClangAst.getKind(node);
+        if (std.mem.eql(u8, kind, "LambdaExpr") or std.mem.eql(u8, kind, "CXXRecordDecl")) return;
+        if (std.mem.eql(u8, kind, "ParmVarDecl") or
+            std.mem.eql(u8, kind, "VarDecl") or
+            std.mem.eql(u8, kind, "BindingDecl"))
+        {
+            const did = ClangAst.getId(node);
+            const raw = ClangAst.getStr(node, "name") orelse "";
+            const resolved = self.decl_zig_names.get(did) orelse raw;
+            if (resolved.len > 0 and !std.mem.startsWith(u8, resolved, "__")) {
+                try names.put(self.arena, resolved, {});
+            }
+        }
+        for (ClangAst.getInner(node)) |c| {
+            try self.collectResolvedFnLocalNames(c, names);
+        }
+    }
+
+    /// Pushes the resolved parameter/local/binding identifiers of the current
+    /// function/method/test/lambda onto `enclosing_fn_locals` before emitting its
+    /// body so nested lambdas' reassigned `_arg` params never shadow outer locals.
+    fn pushEnclosingFnLocals(
+        self: *CppTranslator,
+        body_opt: ?std.json.Value,
+        params: []const ParamInfo,
+        extra: []const []const u8,
+    ) !void {
+        var set: std.StringHashMapUnmanaged(void) = .empty;
+        for (params) |p| {
+            if (p.name.len > 0) try set.put(self.arena, p.name, {});
+            if (p.arg_name.len > 0) try set.put(self.arena, p.arg_name, {});
+        }
+        for (extra) |e| {
+            if (e.len > 0) try set.put(self.arena, e, {});
+        }
+        if (body_opt) |bs| {
+            try self.collectResolvedFnLocalNames(bs, &set);
+        }
+        try self.enclosing_fn_locals.append(self.arena, set);
+    }
+
+    /// Picks a reassigned-parameter shadow name (`<p>_arg`, `<p>_arg_1`, ...)
+    /// guaranteed not to collide with any other parameter/local in the function,
+    /// any outer enclosing function/lambda local (`enclosing_fn_locals`), OR any
+    /// enclosing Zig container declaration (methods, constants, types, namespaces,
+    /// file-scope globals, or active `@This()` aliases).
+    fn pickUniqueParamShadowName(
+        self: *CppTranslator,
+        pname: []const u8,
+        used: *const std.StringHashMapUnmanaged(void),
+    ) ![]const u8 {
+        const base = try self.arena.print("{s}_arg", .{pname});
+        if (!used.contains(base) and !self.shadowsEnclosingDecl(base) and !self.shadowsEnclosingFnLocal(base)) return base;
+        var suffix: usize = 1;
+        while (true) : (suffix += 1) {
+            const cand = try self.arena.print("{s}_arg_{d}", .{ pname, suffix });
+            if (!used.contains(cand) and !self.shadowsEnclosingDecl(cand) and !self.shadowsEnclosingFnLocal(cand)) return cand;
         }
     }
 
@@ -2596,6 +3581,10 @@ const CppTranslator = struct {
         if (decl_files.len > 0) {
             if (decl_files[0]) |f| self.current_source_file = f;
         }
+        var root_decls: std.StringHashMapUnmanaged(void) = .empty;
+        try self.collectContainerDeclListNames(decls, &root_decls);
+        try self.enclosing_container_decls.append(self.arena, root_decls);
+        defer _ = self.enclosing_container_decls.pop();
         try self.emitDeclList(decls, 0, null);
     }
 
@@ -4132,6 +5121,11 @@ const CppTranslator = struct {
         try self.ns_stack.append(self.arena, name);
         defer _ = self.ns_stack.pop();
 
+        var ns_decls: std.StringHashMapUnmanaged(void) = .empty;
+        try self.collectContainerDeclListNames(children, &ns_decls);
+        try self.enclosing_container_decls.append(self.arena, ns_decls);
+        defer _ = self.enclosing_container_decls.pop();
+
         const vis = self.declVisibility();
         try self.emitNodeComments(first_node, indent, true);
         try self.writeIndent(indent);
@@ -4507,6 +5501,15 @@ const CppTranslator = struct {
         }
 
         if (body_record) |rec| {
+            try self.record_stack.append(self.arena, raw_name);
+            defer _ = self.record_stack.pop();
+            var tp_set: std.StringHashMapUnmanaged(void) = .empty;
+            for (tparams.items) |tp| {
+                if (tp.name.len > 0) try tp_set.put(self.arena, tp.name, {});
+            }
+            try self.enclosing_container_decls.append(self.arena, tp_set);
+            defer _ = self.enclosing_container_decls.pop();
+
             try self.writeIndent(indent + 1);
             try self.write("return struct {\n");
             try self.emitRecordMembers(rec, indent + 2, raw_name);
@@ -4550,6 +5553,8 @@ const CppTranslator = struct {
         const prev_record = self.current_record;
         self.current_record = name;
         defer self.current_record = prev_record;
+        try self.record_stack.append(self.arena, name);
+        defer _ = self.record_stack.pop();
 
         // Abstract/polymorphic interface classes lower directly to idiomatic
         // Zig fat-pointer VTable interfaces (matching `std.mem.Allocator`).
@@ -4756,6 +5761,9 @@ const CppTranslator = struct {
         const prev_record = self.current_record;
         self.current_record = null;
         defer self.current_record = prev_record;
+        const saved_rec_stack = self.record_stack;
+        self.record_stack = .empty;
+        defer self.record_stack = saved_rec_stack;
 
         const prev_can_try = self.current_fn_can_try;
         self.current_fn_can_try = true;
@@ -4769,6 +5777,8 @@ const CppTranslator = struct {
         try self.print("const __body = struct {{\n", .{});
         try self.writeIndent(indent + 2);
         try self.print("fn run(self: *{s}) anyerror!void {{\n", .{try escapeZigIdent(self.arena, fixture_name)});
+        try self.pushEnclosingFnLocals(bs, &.{}, &.{ "self", "__body", "run" });
+        defer _ = self.enclosing_fn_locals.pop();
         if (!subtreeUsesThis(bs)) {
             try self.writeIndent(indent + 3);
             try self.write("_ = self;\n");
@@ -4851,14 +5861,24 @@ const CppTranslator = struct {
         try self.write("};\n\n");
 
         // Emit type-safe forwarding methods on the interface value.
+        var iface_decls: std.StringHashMapUnmanaged(void) = .empty;
+        try iface_decls.put(self.arena, "VTable", {});
+        for (iface.methods) |im| {
+            try iface_decls.put(self.arena, im.zig_name, {});
+        }
         for (iface.methods) |m| {
             const ret_ty = try self.translateType(m.ret_qt, false);
             try self.emitNodeComments(m.decl_node, indent + 1, true);
             try self.writeIndent(indent + 1);
             try self.print("pub fn {s}(self: {s}", .{ try escapeZigIdent(self.arena, m.zig_name), try escapeZigIdent(self.arena, iface.name) });
+            var used_p: std.StringHashMapUnmanaged(void) = .empty;
+            var safe_pnames: std.ArrayList([]const u8) = .empty;
             for (m.param_ids, m.param_names, m.param_qts) |pid, pname, pqt| {
                 const pty = try self.translateType(pqt, self.indexed_ptr_ids.contains(pid));
-                try self.print(", {s}: {s}", .{ try escapeZigIdent(self.arena, pname), pty });
+                const safe_pn = try self.pickSafeWrapperParamName(pname, &iface_decls, &used_p);
+                try used_p.put(self.arena, safe_pn, {});
+                try safe_pnames.append(self.arena, safe_pn);
+                try self.print(", {s}: {s}", .{ try escapeZigIdent(self.arena, safe_pn), pty });
             }
             try self.print(") {s} {{\n", .{ret_ty});
 
@@ -4867,7 +5887,7 @@ const CppTranslator = struct {
                 try self.write("return ");
             }
             try self.print("self.vtable.{s}(self.ptr", .{try escapeZigIdent(self.arena, m.zig_name)});
-            for (m.param_names) |pname| {
+            for (safe_pnames.items) |pname| {
                 try self.print(", {s}", .{try escapeZigIdent(self.arena, pname)});
             }
             try self.write(");\n");
@@ -4889,7 +5909,8 @@ const CppTranslator = struct {
         const iface = self.vtable_interfaces.get(base_name) orelse return;
         const as_name = try makeAsInterfaceMethodName(self.arena, iface.name);
         const qual_iface = try self.formatQualifiedInterfaceName(iface);
-        const self_ptr = if (iface.all_const) "*const Self" else "*Self";
+        const self_alias = try escapeZigIdent(self.arena, self.currentSelfAlias());
+        const self_ptr = try self.arena.print("{s}{s}", .{ if (iface.all_const) "*const " else "*", self_alias });
         const ctx_ptr = if (iface.all_const) "*const anyopaque" else "*anyopaque";
 
         try self.writeIndent(indent);
@@ -4901,24 +5922,37 @@ const CppTranslator = struct {
         try self.writeIndent(indent + 1);
         try self.write("const Gen = struct {\n");
 
+        var gen_forbidden: std.StringHashMapUnmanaged(void) = .empty;
+        try gen_forbidden.put(self.arena, "Gen", {});
+        try gen_forbidden.put(self.arena, "obj", {});
+        try gen_forbidden.put(self.arena, "__ctx", {});
+        for (iface.methods) |im| {
+            try gen_forbidden.put(self.arena, im.zig_name, {});
+        }
+
         for (iface.methods) |m| {
             const ret_ty = try self.translateType(m.ret_qt, false);
             try self.writeIndent(indent + 2);
             try self.print("fn {s}(__ctx: {s}", .{ try escapeZigIdent(self.arena, m.zig_name), ctx_ptr });
+            var used_p: std.StringHashMapUnmanaged(void) = .empty;
+            var safe_pnames: std.ArrayList([]const u8) = .empty;
             for (m.param_ids, m.param_names, m.param_qts) |pid, pname, pqt| {
                 const pty = try self.translateType(pqt, self.indexed_ptr_ids.contains(pid));
-                try self.print(", {s}: {s}", .{ try escapeZigIdent(self.arena, pname), pty });
+                const safe_pn = try self.pickSafeWrapperParamName(pname, &gen_forbidden, &used_p);
+                try used_p.put(self.arena, safe_pn, {});
+                try safe_pnames.append(self.arena, safe_pn);
+                try self.print(", {s}: {s}", .{ try escapeZigIdent(self.arena, safe_pn), pty });
             }
             try self.print(") {s} {{\n", .{ret_ty});
             try self.writeIndent(indent + 3);
-            const obj_ptr = if (m.is_const) "*const Self" else "*Self";
+            const obj_ptr = try self.arena.print("{s}{s}", .{ if (m.is_const) "*const " else "*", self_alias });
             try self.print("const obj: {s} = @ptrCast(@alignCast(__ctx));\n", .{obj_ptr});
             try self.writeIndent(indent + 3);
             if (!std.mem.eql(u8, ret_ty, "void")) {
                 try self.write("return ");
             }
             try self.print("obj.{s}(", .{try escapeZigIdent(self.arena, m.zig_name)});
-            for (m.param_names, 0..) |pname, idx| {
+            for (safe_pnames.items, 0..) |pname, idx| {
                 if (idx > 0) try self.write(", ");
                 try self.write(try escapeZigIdent(self.arena, pname));
             }
@@ -4955,6 +5989,22 @@ const CppTranslator = struct {
     ) !void {
         const inner = ClangAst.getInner(node);
         const rec_id = ClangAst.getId(node);
+
+        // Push this struct's container declarations and unique `@This()` alias
+        // onto the active stacks so nested structs pick non-colliding aliases
+        // (`<Name>Self`) and synthetic parameters never shadow enclosing decls.
+        var rec_decls: std.StringHashMapUnmanaged(void) = .empty;
+        try self.collectRecordContainerDeclNames(node, &rec_decls);
+        var own_fields: std.StringHashMapUnmanaged(void) = .empty;
+        try self.collectRecordFieldNames(node, &own_fields);
+        const self_alias_raw = self.record_self_alias_by_id.get(rec_id) orelse
+            try self.chooseRecordSelfAlias(record_name, &rec_decls, &own_fields);
+        try rec_decls.put(self.arena, self_alias_raw, {});
+        try self.enclosing_container_decls.append(self.arena, rec_decls);
+        defer _ = self.enclosing_container_decls.pop();
+        try self.record_self_aliases.append(self.arena, self_alias_raw);
+        defer _ = self.record_self_aliases.pop();
+        const self_alias = try escapeZigIdent(self.arena, self_alias_raw);
 
         // Check if this record inherits from `testing::Test` / `testing::TestWithParam<T>`
         // so `TEST_P` fixtures get `__zest_param_: T` and `pub fn GetParam(...) T`,
@@ -5031,11 +6081,11 @@ const CppTranslator = struct {
         if (has_fields) try self.write("\n");
 
         try self.writeIndent(indent);
-        try self.write("const Self = @This();\n\n");
+        try self.print("const {s} = @This();\n\n", .{self_alias});
 
         if (test_param_zig_ty) |pty| {
             try self.writeIndent(indent);
-            try self.print("pub fn GetParam(self: *const Self) {s} {{\n", .{pty});
+            try self.print("pub fn GetParam(self: *const {s}) {s} {{\n", .{ self_alias, pty });
             try self.writeIndent(indent + 1);
             try self.write("return self.__zest_param_;\n");
             try self.writeIndent(indent);
@@ -5059,7 +6109,7 @@ const CppTranslator = struct {
             if (!has_user_dtor) {
                 self.uses_std = true;
                 try self.writeIndent(indent);
-                try self.write("pub fn deinit(self: *Self) void {\n");
+                try self.print("pub fn deinit(self: *{s}) void {{\n", .{self_alias});
                 for (owned_vec_fields.items) |vfname| {
                     var field_is_map = false;
                     for (inner) |ch| {
@@ -5146,6 +6196,7 @@ const CppTranslator = struct {
         indent: usize,
     ) !void {
         var defined: std.StringHashMapUnmanaged(void) = .empty;
+        try defined.put(self.arena, self.currentSelfAlias(), {});
         try defined.put(self.arena, "Self", {});
         try defined.put(self.arena, "deinit", {});
         for (direct_bases) |cb| {
@@ -5240,21 +6291,26 @@ const CppTranslator = struct {
                 std.mem.eql(u8, raw_ret_ty, "void");
             const ret_ty = if (returns_err) "!void" else raw_ret_ty;
 
+            const self_alias = try escapeZigIdent(self.arena, self.currentSelfAlias());
             try self.writeIndent(indent);
-            try self.print("pub fn {s}({s}", .{
+            try self.print("pub fn {s}(self: {s}{s}", .{
                 try escapeZigIdent(self.arena, zig_name),
-                if (is_const) "self: *const Self" else "self: *Self",
+                if (is_const) "*const " else "*",
+                self_alias,
             });
             var pnames: std.ArrayList([]const u8) = .empty;
+            var used_fwd_params: std.StringHashMapUnmanaged(void) = .empty;
             var pcount: usize = 0;
             for (ClangAst.getInner(def)) |p| {
                 if (!std.mem.eql(u8, ClangAst.getKind(p), "ParmVarDecl")) continue;
                 const pid = ClangAst.getId(p);
                 const raw_pn = ClangAst.getStr(p, "name");
-                const pname = if (raw_pn != null and raw_pn.?.len > 0)
+                const base_pn = if (raw_pn != null and raw_pn.?.len > 0)
                     raw_pn.?
                 else
                     try self.arena.print("arg{d}", .{pcount});
+                const pname = try self.pickSafeWrapperParamName(base_pn, defined, &used_fwd_params);
+                try used_fwd_params.put(self.arena, pname, {});
                 const pqt = ClangAst.getQualType(p);
                 const pdqt = ClangAst.getDesugaredQualType(p);
                 const eff_pqt = if (pdqt.len > 0) pdqt else pqt;
@@ -5382,10 +6438,13 @@ const CppTranslator = struct {
             try self.emitNodeComments(def_node, indent, true);
         }
 
+        const self_alias = try escapeZigIdent(self.arena, self.currentSelfAlias());
         try self.writeIndent(indent);
         try self.print("pub fn {s}(", .{try escapeZigIdent(self.arena, zig_name)});
         const params = try self.emitParamList(def_node, false, false);
-        try self.write(") Self {\n");
+        try self.print(") {s} {{\n", .{self_alias});
+        try self.pushEnclosingFnLocals(body_stmt, params, &.{"self"});
+        defer _ = self.enclosing_fn_locals.pop();
 
         if (body_stmts.len == 0 and inits.items.len == 0) {
             try self.emitUnusedParamDiscards(params, indent + 1);
@@ -5405,14 +6464,14 @@ const CppTranslator = struct {
             try self.writeIndent(indent + 1);
             try self.write("};\n");
         } else {
-            // Body-based or partial-initializer constructor -> `var self: Self = undefined; ... return self;`
+            // Body-based or partial-initializer constructor -> `var self: <Self> = undefined; ... return self;`
             const prev_ctor = self.in_ctor_body;
             self.in_ctor_body = true;
             defer self.in_ctor_body = prev_ctor;
 
             try self.emitUnusedParamDiscards(params, indent + 1);
             try self.writeIndent(indent + 1);
-            try self.write("var self: Self = undefined;\n");
+            try self.print("var self: {s} = undefined;\n", .{self_alias});
             for (inits.items) |ci| {
                 try self.writeIndent(indent + 1);
                 try self.print("self.{s} = ", .{try escapeZigIdent(self.arena, ci.field_name)});
@@ -5448,8 +6507,11 @@ const CppTranslator = struct {
         }
 
         const body = findCompoundStmt(def_node);
+        const self_alias = try escapeZigIdent(self.arena, self.currentSelfAlias());
         try self.writeIndent(indent);
-        try self.write("pub fn deinit(self: *Self) void {\n");
+        try self.print("pub fn deinit(self: *{s}) void {{\n", .{self_alias});
+        try self.pushEnclosingFnLocals(body, &.{}, &.{"self"});
+        defer _ = self.enclosing_fn_locals.pop();
         if (body) |bs| {
             const stmts = ClangAst.getInner(bs);
             if (stmts.len == 0 or !subtreeUsesThis(bs)) {
@@ -5518,7 +6580,8 @@ const CppTranslator = struct {
         try self.print("pub fn {s}(", .{try escapeZigIdent(self.arena, zig_name)});
         var has_leading = false;
         if (!is_static) {
-            try self.write(if (is_const) "self: *const Self" else "self: *Self");
+            const self_alias = try escapeZigIdent(self.arena, self.currentSelfAlias());
+            try self.print("self: {s}{s}", .{ if (is_const) "*const " else "*", self_alias });
             has_leading = true;
         }
         const params = try self.emitParamList(def_node, has_leading, false);
@@ -5529,6 +6592,8 @@ const CppTranslator = struct {
         try self.print(") {s} {{\n", .{ret_ty});
 
         if (findCompoundStmt(def_node)) |bs| {
+            try self.pushEnclosingFnLocals(bs, params, if (!is_static) &.{"self"} else &.{});
+            defer _ = self.enclosing_fn_locals.pop();
             try self.emitUnusedParamDiscards(params, indent + 1);
             if (is_variadic) {
                 try self.writeIndent(indent + 1);
@@ -5598,6 +6663,8 @@ const CppTranslator = struct {
                 const params = try self.emitParamList(pfn, tparams.items.len > 0, false);
                 try self.print(") {s} {{\n", .{ret_ty});
                 if (findCompoundStmt(pfn)) |bs| {
+                    try self.pushEnclosingFnLocals(bs, params, tparams.items);
+                    defer _ = self.enclosing_fn_locals.pop();
                     try self.emitUnusedParamDiscards(params, indent + 1);
                     try self.emitCompoundContents(bs, indent + 1);
                 }
@@ -5648,7 +6715,8 @@ const CppTranslator = struct {
                 try self.print("pub fn {s}(", .{try escapeZigIdent(self.arena, mapped_name)});
                 var has_leading = false;
                 if (!is_static) {
-                    try self.write(if (is_const) "self: *const Self" else "self: *Self");
+                    const self_alias = try escapeZigIdent(self.arena, self.currentSelfAlias());
+                    try self.print("self: {s}{s}", .{ if (is_const) "*const " else "*", self_alias });
                     has_leading = true;
                 }
                 for (tparams.items) |tp| {
@@ -5659,6 +6727,8 @@ const CppTranslator = struct {
                 const params = try self.emitParamList(pm, has_leading, false);
                 try self.print(") {s} {{\n", .{ret_ty});
                 if (findCompoundStmt(pm)) |bs| {
+                    try self.pushEnclosingFnLocals(bs, params, tparams.items);
+                    defer _ = self.enclosing_fn_locals.pop();
                     try self.emitUnusedParamDiscards(params, indent + 1);
                     if (!is_static and !subtreeUsesThis(bs)) {
                         try self.writeIndent(indent + 1);
@@ -5705,6 +6775,8 @@ const CppTranslator = struct {
             const test_label = try std.mem.replaceOwned(u8, self.arena, raw_test, "__", ".");
             try self.writeIndent(indent);
             try self.print("test \"{s}\" {{\n", .{test_label});
+            try self.pushEnclosingFnLocals(body.?, &.{}, &.{});
+            defer _ = self.enclosing_fn_locals.pop();
             try self.emitCompoundContents(body.?, indent + 1);
             try self.writeIndent(indent);
             try self.write("}\n\n");
@@ -5776,6 +6848,8 @@ const CppTranslator = struct {
         } else {
             try self.print(") {s} {{\n", .{ret_ty});
         }
+        try self.pushEnclosingFnLocals(body.?, params, if (is_variadic) &.{"args"} else &.{});
+        defer _ = self.enclosing_fn_locals.pop();
         try self.emitUnusedParamDiscards(params, indent + 1);
         if (is_variadic) {
             try self.writeIndent(indent + 1);
@@ -5808,9 +6882,11 @@ const CppTranslator = struct {
         has_leading: bool,
         is_extern_c_proto: bool,
     ) ![]const ParamInfo {
-        // First collect every parameter name in this signature so any synthetic
-        // `_arg` shadow name never collides with an existing parameter (`x`, `x_arg`).
+        // First collect every parameter name in this signature (and any local
+        // variable names in the function body) so a synthetic `_arg` shadow name
+        // never collides with another parameter, body local, or enclosing decl.
         var used_param_names: std.StringHashMapUnmanaged(void) = .empty;
+        if (has_leading) try used_param_names.put(self.arena, "self", {});
         var p_idx: usize = 0;
         for (ClangAst.getInner(fn_node)) |child| {
             if (!std.mem.eql(u8, ClangAst.getKind(child), "ParmVarDecl")) continue;
@@ -5826,6 +6902,9 @@ const CppTranslator = struct {
         }
 
         const body_stmt = findCompoundStmt(fn_node);
+        if (body_stmt) |bs| {
+            try self.collectResolvedFnLocalNames(bs, &used_param_names);
+        }
         var params: std.ArrayList(ParamInfo) = .empty;
         var count: usize = 0;
         for (ClangAst.getInner(fn_node)) |child| {
@@ -5863,7 +6942,7 @@ const CppTranslator = struct {
 
             var chosen_arg_name: []const u8 = "";
             if (is_reassigned) {
-                chosen_arg_name = try pickUniqueParamShadowName(self.arena, pname, &used_param_names);
+                chosen_arg_name = try self.pickUniqueParamShadowName(pname, &used_param_names);
                 try used_param_names.put(self.arena, chosen_arg_name, {});
                 try self.print("{s}: {s}", .{ try escapeZigIdent(self.arena, chosen_arg_name), zig_ty });
             } else {
@@ -7955,6 +9034,8 @@ const CppTranslator = struct {
         }
         const params = try self.emitParamList(op_fn, true, false);
         try self.print(") {s} {{\n", .{ret_ty});
+        try self.pushEnclosingFnLocals(body_stmt, params, &.{ "call", "__lam" });
+        defer _ = self.enclosing_fn_locals.pop();
         try self.emitUnusedParamDiscards(params, 2);
         if (specs.items.len == 0) {
             try self.write("        _ = __lam;\n");
@@ -8393,10 +9474,10 @@ const CppTranslator = struct {
                 // True anonymous enum constant emitted as direct `const NAME: T = ...;`:
                 // qualify with relative namespace / owning struct if referenced cross-scope,
                 // never emitting a bogus `_.` or `*.` prefix.
-                try self.emitRelativeScopePrefix(rid);
+                try self.emitRelativeScopePrefix(rid, ec.raw_name);
                 try self.write(try escapeZigIdent(self.arena, ec.raw_name));
             } else {
-                try self.emitRelativeScopePrefix(rid);
+                try self.emitRelativeScopePrefix(rid, eff_enum_name);
                 try self.print("{s}.{s}", .{ try escapeZigIdent(self.arena, eff_enum_name), try escapeZigIdent(self.arena, ec.variant_name) });
             }
             return;
@@ -8450,14 +9531,19 @@ const CppTranslator = struct {
 
         // Emit relative namespace / owning-struct qualifiers when referencing
         // declarations across scopes.
-        try self.emitRelativeScopePrefix(rid);
+        try self.emitRelativeScopePrefix(rid, name);
 
         try self.write(try escapeZigIdent(self.arena, name));
     }
 
-    /// Emits any relative namespace path and/or owning-record prefix required to
-    /// reference declaration `rid` from the current `ns_stack` / `current_record`.
-    fn emitRelativeScopePrefix(self: *CppTranslator, rid: []const u8) !void {
+    /// Emits any relative namespace path and/or owning-record nesting path required
+    /// to reference declaration `rid` (`decl_name`) from the current `ns_stack` /
+    /// `record_stack`. When referencing an ancestor struct's static member from a
+    /// nested struct, or a current struct's static member that also exists in an
+    /// outer container, qualifies via the unambiguous `@This()` alias so Zig never
+    /// reports `error: ambiguous reference` or silently resolves to the wrong scope.
+    fn emitRelativeScopePrefix(self: *CppTranslator, rid: []const u8, decl_name: []const u8) !void {
+        var emitted_ns = false;
         if (self.decl_ns_paths.get(rid)) |target_ns| {
             var common: usize = 0;
             while (common < self.ns_stack.items.len and
@@ -8470,17 +9556,60 @@ const CppTranslator = struct {
                 for (target_ns[common..]) |seg| {
                     try self.print("{s}.", .{try escapeZigIdent(self.arena, seg)});
                 }
+                emitted_ns = true;
             } else if (common < self.ns_stack.items.len and target_ns.len > 0) {
                 for (target_ns) |seg| {
                     try self.print("{s}.", .{try escapeZigIdent(self.arena, seg)});
                 }
+                emitted_ns = true;
             }
         }
 
-        if (self.decl_owner_record.get(rid)) |owner_rec| {
-            const same_rec = self.current_record != null and std.mem.eql(u8, self.current_record.?, owner_rec);
-            if (!same_rec) {
-                try self.print("{s}.", .{try escapeZigIdent(self.arena, owner_rec)});
+        if (self.decl_owner_record_path.get(rid)) |target_rec| {
+            if (emitted_ns) {
+                for (target_rec) |seg| {
+                    try self.print("{s}.", .{try escapeZigIdent(self.arena, seg)});
+                }
+                return;
+            }
+            var common_rec: usize = 0;
+            while (common_rec < self.record_stack.items.len and
+                common_rec < target_rec.len and
+                std.mem.eql(u8, self.record_stack.items[common_rec], target_rec[common_rec]))
+            {
+                common_rec += 1;
+            }
+            if (common_rec == target_rec.len) {
+                if (target_rec.len == self.record_stack.items.len) {
+                    // Inside the exact target record itself: bare name is valid
+                    // UNLESS an outer enclosing struct/namespace/file also declares
+                    // `decl_name`, in which case Zig requires `<Self>.<name>`.
+                    if (self.shadowsOuterContainerDecl(decl_name)) {
+                        try self.print("{s}.", .{try escapeZigIdent(self.arena, self.currentSelfAlias())});
+                    }
+                    return;
+                }
+                // Inside a nested struct inside `target_rec`: qualify via the
+                // ancestor's unique `@This()` alias (e.g. `Self.kVal`, `Self.make`)
+                // so a nested struct shadowing `kVal` or `make` never silently
+                // resolves to the inner member or recurses infinitely!
+                if (target_rec.len <= self.record_self_aliases.items.len) {
+                    try self.print("{s}.", .{try escapeZigIdent(self.arena, self.record_self_aliases.items[target_rec.len - 1])});
+                } else {
+                    for (target_rec) |seg| {
+                        try self.print("{s}.", .{try escapeZigIdent(self.arena, seg)});
+                    }
+                }
+                return;
+            }
+            if (common_rec == self.record_stack.items.len) {
+                for (target_rec[common_rec..]) |seg| {
+                    try self.print("{s}.", .{try escapeZigIdent(self.arena, seg)});
+                }
+            } else {
+                for (target_rec) |seg| {
+                    try self.print("{s}.", .{try escapeZigIdent(self.arena, seg)});
+                }
             }
         }
     }
@@ -12207,21 +13336,32 @@ const CppTranslator = struct {
         const raw_clean_before_ns = clean;
         clean = self.stripCurrentNamespace(clean);
 
-        // Disambiguate self-references (and nested types like `LZWDecompressor::CodeEntry`)
-        // inside a struct when the struct's name is also declared at file scope
-        // (e.g. `fxcodec::BasicModule` + top-level `using BasicModule = fxcodec::BasicModule;`),
-        // preventing Zig's `error: ambiguous reference`.
-        if (self.current_record) |cur_rec| {
-            if (self.ns_stack.items.len > 0 and self.top_level_global_names.contains(cur_rec)) {
-                if (std.mem.eql(u8, clean, cur_rec)) {
-                    return "Self";
+        // Disambiguate self-references (and nested types like `LZWDecompressor::CodeEntry`
+        // or `ns::Node::Wrap::Node`) inside a struct when the outermost enclosing struct's
+        // name is also declared at file scope (e.g. `fxcodec::BasicModule` + top-level
+        // `using BasicModule = fxcodec::BasicModule;`), preventing Zig's
+        // `error: ambiguous reference` while always resolving each prefix level to its
+        // exact `@This()` alias (never conflating inner and outer same-named structs).
+        if (self.ns_stack.items.len > 0 and
+            self.record_stack.items.len > 0 and
+            self.top_level_global_names.contains(self.record_stack.items[0]))
+        {
+            const max_d = @min(self.record_stack.items.len, self.record_self_aliases.items.len);
+            var d: usize = max_d;
+            while (d >= 1) : (d -= 1) {
+                const prefix = if (d == 1)
+                    self.record_stack.items[0]
+                else
+                    try std.mem.join(self.arena, "::", self.record_stack.items[0..d]);
+                if (std.mem.eql(u8, clean, prefix)) {
+                    return self.record_self_aliases.items[d - 1];
                 }
-                if (clean.len > cur_rec.len + 2 and
-                    std.mem.startsWith(u8, clean, cur_rec) and
-                    std.mem.startsWith(u8, clean[cur_rec.len..], "::"))
+                if (clean.len > prefix.len + 2 and
+                    std.mem.startsWith(u8, clean, prefix) and
+                    std.mem.startsWith(u8, clean[prefix.len..], "::"))
                 {
-                    const tail = try std.mem.replaceOwned(u8, self.arena, clean[cur_rec.len + 2 ..], "::", ".");
-                    return try self.arena.print("Self.{s}", .{tail});
+                    const tail = try std.mem.replaceOwned(u8, self.arena, clean[prefix.len + 2 ..], "::", ".");
+                    return try self.arena.print("{s}.{s}", .{ self.record_self_aliases.items[d - 1], tail });
                 }
             }
         }
@@ -16015,22 +17155,6 @@ fn extractReturnedVarId(expr: std.json.Value) ?[]const u8 {
             return null;
         }
         return null;
-    }
-}
-
-/// Picks a parameter shadow name (`<p>_arg`, `<p>_arg_1`, ...) guaranteed not
-/// to collide with any other parameter name in the same function signature.
-fn pickUniqueParamShadowName(
-    arena: Allocator,
-    pname: []const u8,
-    used: *const std.StringHashMapUnmanaged(void),
-) ![]const u8 {
-    const base = try arena.print("{s}_arg", .{pname});
-    if (!used.contains(base)) return base;
-    var suffix: usize = 1;
-    while (true) : (suffix += 1) {
-        const cand = try arena.print("{s}_arg_{d}", .{ pname, suffix });
-        if (!used.contains(cand)) return cand;
     }
 }
 
