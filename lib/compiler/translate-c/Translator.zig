@@ -162,6 +162,27 @@ retained_builtin_macros: std.StringHashMapUnmanaged(void) = .empty,
 /// currently being translated (saved/restored around nested `transFnDecl` calls).
 fn_analysis: ?*const Analysis = null,
 
+/// Whole-TU pointer, slice, struct-field, and ABI refinement analysis
+/// (populated once in `translate` when `idiomatic == true`).
+tu_info: ?Analysis.TuInfo = null,
+
+/// Maps each parameter's Aro `Node.Index` in the current function to its
+/// mangled Zig identifier name (saved/restored around `transFnDecl`).
+/// Lets omitted slice-length parameters resolve to `<slice>.len` even when an
+/// inner C block shadows the slice parameter's C name.
+fn_param_zig_names: std.AutoHashMapUnmanaged(Node.Index, []const u8) = .empty,
+
+/// Active optional-capture unwraps (`if (p) |val|` / `while (cur) |node|`)
+/// mapping an optional pointer declaration's Aro `Node.Index` to its capture
+/// identifier and unwrapped non-optional pointer kind.
+active_unwraps: std.AutoHashMapUnmanaged(Node.Index, ActiveUnwrap) = .empty,
+
+const ActiveUnwrap = struct {
+    capture_name: []const u8,
+    kind: Analysis.PtrKind,
+    used: *bool,
+};
+
 pub fn getMangle(t: *Translator) u32 {
     t.mangle_count += 1;
     return t.mangle_count;
@@ -302,10 +323,14 @@ pub fn translate(options: Options) mem.Allocator.Error![]u8 {
         translator.global_scope.deinit();
         translator.wip_var_inits.deinit(gpa);
         translator.retained_builtin_macros.deinit(gpa);
+        if (translator.tu_info) |*info| info.deinit(gpa);
+        translator.fn_param_zig_names.deinit(gpa);
+        translator.active_unwraps.deinit(gpa);
     }
 
     if (translator.idiomatic) {
         try translator.collectRetainedBuiltinMacros();
+        translator.tu_info = try Analysis.TuInfo.analyze(gpa, options.tree, options.comp, options.func_bodies);
     }
 
     try translator.prepopulateGlobalNameTable();
@@ -760,7 +785,17 @@ fn transRecordDecl(t: *Translator, scope: *Scope, record_qt: QualType) Error!voi
                     break :field_type backing_array;
                 }
 
-                break :field_type t.transType(scope, field.qt, field_loc) catch |err| switch (err) {
+                const refined_field_kind: Analysis.PtrKind = if (t.idiomatic and container_kind == .@"struct") blk_rf: {
+                    if (t.tu_info) |*tu| {
+                        break :blk_rf tu.getFieldKind(base.qt.unqualified(), @intCast(field_index));
+                    }
+                    break :blk_rf .c_ptr;
+                } else .c_ptr;
+
+                break :field_type (if (refined_field_kind != .c_ptr)
+                    t.transPointerTypeWithKind(scope, field.qt, refined_field_kind, field_loc)
+                else
+                    t.transType(scope, field.qt, field_loc)) catch |err| switch (err) {
                     error.UnsupportedType => {
                         try t.opaque_demotes.put(t.gpa, base.qt, {});
                         try t.warn(scope, field.name_tok, "{s} demoted to opaque type - unable to translate type of field {s}", .{
@@ -872,13 +907,28 @@ fn transFnDecl(t: *Translator, scope: *Scope, function: Node.Function, decl_node
     }
 
     const is_always_inline = has_body and t.tree.attr_map.getAttribute(decl_node, .always_inline) != null;
+    const tu_fn_info: ?Analysis.FnInfo = if (t.idiomatic) blk_fi: {
+        if (t.tu_info) |*tu| break :blk_fi tu.getFnInfo(decl_node);
+        break :blk_fi null;
+    } else null;
+    const use_native_zig_fn = t.idiomatic and has_body and tu_fn_info != null and !tu_fn_info.?.keep_c_abi;
+    const is_export = if (use_native_zig_fn)
+        false
+    else if (t.idiomatic and has_body and tu_fn_info != null and !tu_fn_info.?.keep_export)
+        false
+    else
+        !function.static and has_body and !is_always_inline and !function.@"inline" and linkage == .strong;
+    const param_kinds: []const Analysis.PtrKind = if (use_native_zig_fn) tu_fn_info.?.param_kinds else &.{};
+
     const proto_ctx: FnProtoContext = .{
         .fn_name = fn_name,
         .is_always_inline = is_always_inline,
         .is_extern = !has_body,
-        .is_export = !function.static and has_body and !is_always_inline and !function.@"inline" and linkage == .strong,
+        .is_export = is_export,
         .is_pub = scope.id == .root and (!function.static or t.pub_static),
         .has_body = has_body,
+        .native_callconv = use_native_zig_fn,
+        .param_kinds = param_kinds,
         .cc = if (is_always_inline) .c else t.transCallingConvention(func_ty.cc) catch
             return t.failDecl(scope, fn_decl_loc, fn_name, "TODO {s}", .{@tagName(func_ty.cc)}),
         .linksection_string = if (t.tree.attr_map.getAttribute(decl_node, .section)) |attr| attr.args.section else null,
@@ -921,13 +971,47 @@ fn transFnDecl(t: *Translator, scope: *Scope, function: Node.Function, decl_node
     t.fn_analysis = &analysis;
     defer t.fn_analysis = prev_analysis;
 
+    const prev_param_names = t.fn_param_zig_names;
+    t.fn_param_zig_names = .empty;
+    defer {
+        t.fn_param_zig_names.deinit(t.gpa);
+        t.fn_param_zig_names = prev_param_names;
+    }
+
+    const prev_unwraps = t.active_unwraps;
+    t.active_unwraps = .empty;
+    defer {
+        t.active_unwraps.deinit(t.gpa);
+        t.active_unwraps = prev_unwraps;
+    }
+
     var block_scope = try Scope.Block.init(t, &t.global_scope.base, false);
     block_scope.return_type = func_ty.return_type;
     defer block_scope.deinit();
 
-    var param_id: u32 = 0;
-    for (proto_payload.data.params, func_ty.params) |*param, param_info| {
+    var zig_param_idx: usize = 0;
+    for (func_ty.params, 0..) |param_info, c_param_idx| {
+        if (c_param_idx < param_kinds.len and param_kinds[c_param_idx] == .slice_len_omitted) {
+            // Absorbed into the preceding slice parameter (`slice.len`).
+            continue;
+        }
+        const param = &proto_payload.data.params[zig_param_idx];
+        zig_param_idx += 1;
+
         const param_name = param.name orelse {
+            if (use_native_zig_fn) {
+                var fallback_ctx = proto_ctx;
+                fallback_ctx.is_extern = true;
+                fallback_ctx.is_export = false;
+                fallback_ctx.is_always_inline = false;
+                fallback_ctx.has_body = false;
+                fallback_ctx.native_callconv = false;
+                fallback_ctx.param_kinds = &.{};
+                if (t.transFnType(&t.global_scope.base, func_ty, fn_decl_loc, fallback_ctx)) |fb_proto| {
+                    try t.warn(&t.global_scope.base, fn_decl_loc, "function {s} parameter has no name, demoted to extern", .{fn_name});
+                    return t.addTopLevelDecl(fn_name, fb_proto);
+                } else |_| {}
+            }
             proto_payload.data.is_extern = true;
             proto_payload.data.is_export = false;
             proto_payload.data.is_inline = false;
@@ -948,6 +1032,9 @@ fn transFnDecl(t: *Translator, scope: *Scope, function: Node.Function, decl_node
 
         const mangled_param_name = try block_scope.makeMangledName(param_name);
         param.name = mangled_param_name;
+        if (param_info.node.unpack()) |p_node| {
+            try t.fn_param_zig_names.put(t.gpa, p_node, mangled_param_name);
+        }
 
         if (!is_const) {
             const bare_arg_name = try std.fmt.allocPrint(t.arena, "arg_{s}", .{mangled_param_name});
@@ -965,8 +1052,6 @@ fn transFnDecl(t: *Translator, scope: *Scope, function: Node.Function, decl_node
         } else {
             try block_scope.discardVariable(mangled_param_name);
         }
-
-        param_id += 1;
     }
 
     t.transCompoundStmtInline(body_node, body_stmt, &block_scope) catch |err| switch (err) {
@@ -975,6 +1060,19 @@ fn transFnDecl(t: *Translator, scope: *Scope, function: Node.Function, decl_node
         error.UnsupportedTranslation,
         error.UnsupportedType,
         => {
+            if (use_native_zig_fn) {
+                var fallback_ctx = proto_ctx;
+                fallback_ctx.is_extern = true;
+                fallback_ctx.is_export = false;
+                fallback_ctx.is_always_inline = false;
+                fallback_ctx.has_body = false;
+                fallback_ctx.native_callconv = false;
+                fallback_ctx.param_kinds = &.{};
+                if (t.transFnType(&t.global_scope.base, func_ty, fn_decl_loc, fallback_ctx)) |fb_proto| {
+                    try t.warn(&t.global_scope.base, fn_decl_loc, "unable to translate function, demoted to extern", .{});
+                    return t.addTopLevelDecl(fn_name, fb_proto);
+                } else |_| {}
+            }
             proto_payload.data.is_extern = true;
             proto_payload.data.is_export = false;
             proto_payload.data.is_inline = false;
@@ -1012,7 +1110,14 @@ fn transVarDecl(t: *Translator, scope: *Scope, variable: Node.Variable, decl_nod
         }
     }
 
-    const type_node = (if (variable.initializer) |init|
+    const refined_local_kind: Analysis.PtrKind = if (!toplevel and t.idiomatic) blk_lk: {
+        if (t.tu_info) |*tu| break :blk_lk tu.getLocalKind(decl_node);
+        break :blk_lk .c_ptr;
+    } else .c_ptr;
+
+    const type_node = (if (refined_local_kind != .c_ptr)
+        t.transPointerTypeWithKind(scope, variable.qt, refined_local_kind, variable.name_tok)
+    else if (variable.initializer) |init|
         t.transTypeInit(scope, variable.qt, init, variable.name_tok)
     else
         t.transType(scope, variable.qt, variable.name_tok)) catch |err| switch (err) {
@@ -1187,7 +1292,14 @@ fn transLocalVarDeclMerged(
     const base_name = t.tree.tokSlice(variable.name_tok);
     const bs: *Scope.Block = try scope.findBlockScope(t);
 
-    const type_node = try t.transType(scope, variable.qt, variable.name_tok);
+    const refined_local_kind: Analysis.PtrKind = if (t.idiomatic) blk_lk: {
+        if (t.tu_info) |*tu| break :blk_lk tu.getLocalKind(decl_node);
+        break :blk_lk .c_ptr;
+    } else .c_ptr;
+    const type_node = if (refined_local_kind != .c_ptr)
+        try t.transPointerTypeWithKind(scope, variable.qt, refined_local_kind, variable.name_tok)
+    else
+        try t.transType(scope, variable.qt, variable.name_tok);
     const raw_init = try t.transExprCoercing(scope, rhs_expr, .used);
     const init_node = try t.toNonBool(raw_init, variable.qt);
 
@@ -1661,6 +1773,8 @@ const FnProtoContext = struct {
     is_always_inline: bool = false,
     fn_name: ?[]const u8 = null,
     has_body: bool = false,
+    native_callconv: bool = false,
+    param_kinds: []const Analysis.PtrKind = &.{},
     cc: ast.Payload.Func.CallingConvention = .c,
     alignment: ?u32 = null,
     noreturn: bool = false,
@@ -1674,10 +1788,18 @@ fn transFnType(
     source_loc: TokenIndex,
     ctx: FnProtoContext,
 ) !ZigNode {
-    const param_count: usize = func_ty.params.len;
-    const fn_params = try t.arena.alloc(ast.Payload.Param, param_count);
+    var emitted_count: usize = 0;
+    for (func_ty.params, 0..) |_, i| {
+        if (i < ctx.param_kinds.len and ctx.param_kinds[i] == .slice_len_omitted) continue;
+        emitted_count += 1;
+    }
+    const fn_params = try t.arena.alloc(ast.Payload.Param, emitted_count);
 
-    for (func_ty.params, fn_params) |param_info, *param_node| {
+    var out_idx: usize = 0;
+    for (func_ty.params, 0..) |param_info, i| {
+        const p_kind: Analysis.PtrKind = if (i < ctx.param_kinds.len) ctx.param_kinds[i] else .c_ptr;
+        if (p_kind == .slice_len_omitted) continue;
+
         const param_qt = param_info.qt;
         const is_noalias = param_qt.restrict;
 
@@ -1686,15 +1808,19 @@ fn transFnType(
         else
             param_info.name.lookup(t.comp);
 
-        const type_node = try t.transType(scope, param_qt, param_info.name_tok);
-        param_node.* = .{
+        const type_node = if (p_kind != .c_ptr)
+            try t.transPointerTypeWithKind(scope, param_qt, p_kind, param_info.name_tok)
+        else
+            try t.transType(scope, param_qt, param_info.name_tok);
+        fn_params[out_idx] = .{
             .is_noalias = is_noalias,
             .name = param_name,
             .type = type_node,
         };
+        out_idx += 1;
     }
 
-    const explicit_callconv = if ((ctx.is_always_inline or ctx.is_export or ctx.is_extern) and ctx.cc == .c) null else ctx.cc;
+    const explicit_callconv = if (ctx.native_callconv or ((ctx.is_always_inline or ctx.is_export or ctx.is_extern) and ctx.cc == .c)) null else ctx.cc;
 
     const return_type_node = blk: {
         if (ctx.noreturn) {
@@ -1742,6 +1868,98 @@ fn transFnType(
         },
     };
     return ZigNode.initPayload(&payload.base);
+}
+
+/// Translates a C pointer type `qt` into its refined native Zig pointer or
+/// slice representation (`*T`, `?*T`, `[*]T`, `?[*]T`, `[]T`) in idiomatic mode.
+fn transPointerTypeWithKind(
+    t: *Translator,
+    scope: *Scope,
+    qt: QualType,
+    kind: Analysis.PtrKind,
+    source_loc: TokenIndex,
+) TypeError!ZigNode {
+    if (kind == .c_ptr or kind == .slice_len_omitted) {
+        return t.transType(scope, qt, source_loc);
+    }
+    const ptr_ty = switch (qt.type(t.comp)) {
+        .pointer => |p| p,
+        else => return t.transType(scope, qt, source_loc),
+    };
+    const child_qt = ptr_ty.child;
+    const elem_type = try t.transType(scope, child_qt, source_loc);
+    // Defensively match `transType` if translating `child_qt` demoted the record
+    // to `opaque {}` (where Zig only permits optional single pointers `?*T`).
+    if (t.typeIsOpaque(child_qt) or t.typeWasDemotedToOpaque(child_qt)) {
+        const ptr = try ZigTag.single_pointer.create(t.arena, .{
+            .is_const = child_qt.@"const",
+            .is_volatile = child_qt.@"volatile",
+            .is_allowzero = false,
+            .elem_type = elem_type,
+        });
+        return ZigTag.optional_type.create(t.arena, ptr);
+    }
+    const ptr_info: @FieldType(ast.Payload.Pointer, "data") = .{
+        .is_const = child_qt.@"const",
+        .is_volatile = child_qt.@"volatile",
+        .is_allowzero = false,
+        .elem_type = elem_type,
+    };
+    return switch (kind) {
+        .single_ptr => ZigTag.single_pointer.create(t.arena, ptr_info),
+        .opt_single_ptr => ZigTag.optional_type.create(t.arena, try ZigTag.single_pointer.create(t.arena, ptr_info)),
+        .many_ptr => ZigTag.many_pointer.create(t.arena, ptr_info),
+        .opt_many_ptr => ZigTag.optional_type.create(t.arena, try ZigTag.many_pointer.create(t.arena, ptr_info)),
+        .slice_ptr => ZigTag.slice_type.create(t.arena, ptr_info),
+        .c_ptr, .slice_len_omitted => unreachable,
+    };
+}
+
+/// Returns the refined Zig pointer kind produced by translating `expr` in
+/// idiomatic mode, accounting for active optional-capture unwraps (`if (p) |val|`
+/// / `while (cur) |node|`), refined parameters, local pointers, and struct fields.
+fn getExprPtrKind(t: *const Translator, expr: Node.Index) Analysis.PtrKind {
+    if (!t.idiomatic) return .c_ptr;
+    const tu = if (t.tu_info) |*info| info else return .c_ptr;
+    var cur = expr;
+    while (true) {
+        switch (cur.get(t.tree)) {
+            .paren_expr => |p| cur = p.operand,
+            .cast => |c| switch (c.kind) {
+                .lval_to_rval => cur = c.operand,
+                .no_op => if (c.implicit) {
+                    cur = c.operand;
+                } else return .c_ptr,
+                .array_to_pointer => return if (t.isStringLiteralExpr(c.operand)) .many_ptr else .c_ptr,
+                else => return .c_ptr,
+            },
+            .generic_expr => |g| cur = g.chosen,
+            .generic_association_expr => |g| cur = g.expr,
+            .generic_default_expr => |g| cur = g.expr,
+            .decl_ref_expr => |dr| {
+                if (t.active_unwraps.get(dr.decl)) |unwrap| return unwrap.kind;
+                return switch (dr.decl.get(t.tree)) {
+                    .param => tu.getParamKindByNode(dr.decl),
+                    .variable => tu.getLocalKind(dr.decl),
+                    else => .c_ptr,
+                };
+            },
+            .member_access_expr => |ma| {
+                const rec_qt = ma.base.qt(t.tree).base(t.comp).qt.unqualified();
+                return tu.getFieldKind(rec_qt, ma.member_index);
+            },
+            .member_access_ptr_expr => |ma| {
+                const rec_qt = ma.base.qt(t.tree).childType(t.comp).base(t.comp).qt.unqualified();
+                return tu.getFieldKind(rec_qt, ma.member_index);
+            },
+            .addr_of_expr => |u| {
+                const op_qt = u.operand.qt(t.tree);
+                if (!op_qt.is(t.comp, .array) and !op_qt.is(t.comp, .func)) return .single_ptr;
+                return .c_ptr;
+            },
+            else => return .c_ptr,
+        }
+    }
 }
 
 /// Produces a Zig AST node by translating a Type, respecting the width, but modifying the signed-ness.
@@ -2162,6 +2380,12 @@ fn blockify(t: *Translator, scope: *Scope, stmt: Node.Index) TransError!ZigNode 
 }
 
 fn transIfStmt(t: *Translator, scope: *Scope, if_stmt: Node.IfStmt) TransError!ZigNode {
+    if (t.idiomatic) {
+        if (try t.tryTransIfCapture(scope, if_stmt)) |cap_node| {
+            return cap_node;
+        }
+    }
+
     var cond_scope: Scope.Condition = .{
         .base = .{
             .parent = scope,
@@ -2190,6 +2414,12 @@ fn transIfStmt(t: *Translator, scope: *Scope, if_stmt: Node.IfStmt) TransError!Z
 }
 
 fn transWhileStmt(t: *Translator, scope: *Scope, while_stmt: Node.WhileStmt) TransError!ZigNode {
+    if (t.idiomatic) {
+        if (try t.tryTransWhileCapture(scope, while_stmt)) |cap_node| {
+            return cap_node;
+        }
+    }
+
     var cond_scope: Scope.Condition = .{
         .base = .{
             .parent = scope,
@@ -2205,6 +2435,339 @@ fn transWhileStmt(t: *Translator, scope: *Scope, while_stmt: Node.WhileStmt) Tra
     };
     const body = try t.maybeBlockify(&loop_scope, while_stmt.body);
     return ZigTag.@"while".create(t.arena, .{ .cond = cond, .body = body, .cont_expr = null });
+}
+
+const OptPtrCondMatch = struct {
+    decl_ref: Node.DeclRef,
+    unwrapped_kind: Analysis.PtrKind,
+};
+
+/// Matches `p != NULL`, `NULL != p`, or truthy `p` where `p` is a local or
+/// parameter declaration refined to `?*T` or `?[*]T` (and not already unwrapped
+/// by an enclosing capture).
+fn matchOptionalPtrCond(t: *const Translator, cond_expr: Node.Index) ?OptPtrCondMatch {
+    var cur = cond_expr;
+    while (true) {
+        switch (cur.get(t.tree)) {
+            .paren_expr => |p| cur = p.operand,
+            .cast => |c| if (c.implicit and (c.kind == .pointer_to_bool or c.kind == .no_op)) {
+                cur = c.operand;
+            } else break,
+            else => break,
+        }
+    }
+
+    const ptr_expr: Node.Index = switch (cur.get(t.tree)) {
+        .not_equal_expr => |b| blk: {
+            const lhs_null = Analysis.isNullPointerExpr(t.tree, b.lhs);
+            const rhs_null = Analysis.isNullPointerExpr(t.tree, b.rhs);
+            if (lhs_null == rhs_null) return null;
+            break :blk if (rhs_null) b.lhs else b.rhs;
+        },
+        else => cur,
+    };
+
+    var p_cur = ptr_expr;
+    while (true) {
+        switch (p_cur.get(t.tree)) {
+            .paren_expr => |p| p_cur = p.operand,
+            .cast => |c| switch (c.kind) {
+                .lval_to_rval => p_cur = c.operand,
+                .no_op, .bitcast => if (c.implicit and c.operand.qt(t.tree).isPointer(t.comp)) {
+                    p_cur = c.operand;
+                } else return null,
+                else => return null,
+            },
+            .decl_ref_expr => |dr| {
+                // Only local automatic variables and parameters can be safely
+                // unwrapped (globals/static locals may alias across calls).
+                switch (dr.decl.get(t.tree)) {
+                    .param => {},
+                    .variable => |v| {
+                        if (v.storage_class != .auto and v.storage_class != .register) return null;
+                        if (v.thread_local) return null;
+                    },
+                    else => return null,
+                }
+                if (t.active_unwraps.contains(dr.decl)) return null;
+                const pk = t.getExprPtrKind(p_cur);
+                const unwrapped: Analysis.PtrKind = switch (pk) {
+                    .opt_single_ptr => .single_ptr,
+                    .opt_many_ptr => .many_ptr,
+                    else => return null,
+                };
+                return .{
+                    .decl_ref = dr,
+                    .unwrapped_kind = unwrapped,
+                };
+            },
+            else => return null,
+        }
+    }
+}
+
+/// Picks a clean, collision-free capture name for `if (p) |val|` or
+/// `while (cur) |node|` without shadowing outer variables or polluting C
+/// variable alias lookup (`Scope.Block.makeLabelName`).
+fn chooseOptCaptureName(t: *Translator, capture_scope: *Scope.Block, ptr_qt: QualType, is_while: bool) Error![]const u8 {
+    if (is_while and ptr_qt.isPointer(t.comp)) {
+        const child = ptr_qt.childType(t.comp);
+        const rec_name_opt: ?[]const u8 = switch (child.type(t.comp)) {
+            .typedef => |td| td.name.lookup(t.comp),
+            .@"struct" => |r| if (!r.isAnonymous(t.comp)) r.name.lookup(t.comp) else null,
+            else => null,
+        };
+        if (rec_name_opt) |rn| {
+            if (std.ascii.eqlIgnoreCase(rn, "node") or std.ascii.endsWithIgnoreCase(rn, "_node") or std.ascii.endsWithIgnoreCase(rn, "Node")) {
+                return capture_scope.makeLabelName("node");
+            }
+        }
+        return capture_scope.makeLabelName("item");
+    }
+    return capture_scope.makeLabelName("val");
+}
+
+/// Lowers `if (p != NULL) { ... }` / `if (p) { ... }` on a refined optional
+/// pointer into `if (p) |val| { ... }` when `p` is referenced in `then_body`
+/// and never mutated, address-taken, `typeof`-inspected, or null-checked again
+/// inside `then_body`.
+fn tryTransIfCapture(t: *Translator, scope: *Scope, if_stmt: Node.IfStmt) TransError!?ZigNode {
+    const matched = t.matchOptionalPtrCond(if_stmt.cond) orelse return null;
+    const decl_node = matched.decl_ref.decl;
+
+    const usage = Analysis.scanDeclForCapture(t.tree, t.comp, if_stmt.then_body, decl_node);
+    if (!usage.referenced or usage.mutated or usage.addr_taken or usage.in_typeof or usage.null_checked) {
+        return null;
+    }
+
+    var cond_scope: Scope.Condition = .{
+        .base = .{
+            .parent = scope,
+            .id = .condition,
+        },
+    };
+    defer cond_scope.deinit();
+    const cond = try t.transDeclRefExpr(&cond_scope.base, matched.decl_ref);
+
+    var capture_scope = try Scope.Block.init(t, scope, false);
+    defer capture_scope.deinit();
+    const cap_name = try t.chooseOptCaptureName(&capture_scope, matched.decl_ref.qt, false);
+
+    var cap_used = false;
+    try t.active_unwraps.put(t.gpa, decl_node, .{
+        .capture_name = cap_name,
+        .kind = matched.unwrapped_kind,
+        .used = &cap_used,
+    });
+    const must_blockify = (if_stmt.else_body != null) and switch (if_stmt.then_body.get(t.tree)) {
+        .while_stmt, .do_while_stmt, .for_stmt => true,
+        else => false,
+    };
+    const raw_then_node = blk: {
+        defer _ = t.active_unwraps.remove(decl_node);
+        break :blk if (must_blockify)
+            try t.blockify(&capture_scope.base, if_stmt.then_body)
+        else
+            try t.maybeBlockify(&capture_scope.base, if_stmt.then_body);
+    };
+    // Preserve any helper declarations hoisted into `capture_scope` (e.g. wide
+    // string literal temporaries emitted inside a non-compound `then_body`).
+    const then_node = if (capture_scope.statements.items.len > 0) blk_cap: {
+        try capture_scope.statements.append(t.gpa, raw_then_node);
+        break :blk_cap try capture_scope.complete();
+    } else raw_then_node;
+
+    const else_node = if (if_stmt.else_body) |stmt|
+        try t.maybeBlockify(scope, stmt)
+    else
+        null;
+
+    return try ZigTag.if_capture.create(t.arena, .{
+        .cond = cond,
+        .capture = if (cap_used) cap_name else null,
+        .then = then_node,
+        .@"else" = else_node,
+    });
+}
+
+/// Checks whether `expr` references any local `.variable` declared directly
+/// inside `stmts`. Used to prevent hoisting a tail step `cur = expr;` into
+/// `while (cur) |node| : (cur = ...)` when `expr` depends on a loop-body local.
+fn exprRefsDirectDeclInStmts(t: *const Translator, expr: Node.Index, stmts: []const Node.Index) bool {
+    for (stmts) |s| {
+        var cur = s;
+        while (cur.get(t.tree) == .labeled_stmt) cur = cur.get(t.tree).labeled_stmt.body;
+        switch (cur.get(t.tree)) {
+            .variable => if (Analysis.exprReferencesDecl(t.tree, t.comp, expr, cur)) return true,
+            .decl_stmt => |ds| {
+                for (ds.decls) |d| {
+                    if (d.get(t.tree) == .variable and Analysis.exprReferencesDecl(t.tree, t.comp, expr, d)) {
+                        return true;
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
+/// Lowers `while (cur != NULL)` / `while (cur)` on a refined optional pointer
+/// into `while (cur) |node| : (cur = step) { ... }` (when the compound body's
+/// final statement is a plain `cur = step;` with no unnested `continue`, no
+/// goto spans, and no mutations/null-checks of `cur` in preceding statements) or
+/// `while (cur) |item| { ... }` when `cur` is read-only inside the loop body.
+fn tryTransWhileCapture(t: *Translator, scope: *Scope, while_stmt: Node.WhileStmt) TransError!?ZigNode {
+    const matched = t.matchOptionalPtrCond(while_stmt.cond) orelse return null;
+    const decl_node = matched.decl_ref.decl;
+
+    // Pattern 1: linked-list traversal `while (cur != NULL) { ...; cur = step; }`.
+    pattern1: {
+        if (while_stmt.body.get(t.tree) != .compound_stmt) break :pattern1;
+        const compound = while_stmt.body.get(t.tree).compound_stmt;
+        if (compound.body.len == 0) break :pattern1;
+        if (t.fn_analysis) |analysis| {
+            if (analysis.goto_plan.spansFor(while_stmt.body).len > 0) break :pattern1;
+        }
+
+        const last_stmt = compound.body[compound.body.len - 1];
+        // Never hoist a labeled tail statement (`done: cur = cur->next;`).
+        const assign = switch (last_stmt.get(t.tree)) {
+            .assign_expr => |b| b,
+            else => break :pattern1,
+        };
+        var lhs_cur = assign.lhs;
+        while (lhs_cur.get(t.tree) == .paren_expr) lhs_cur = lhs_cur.get(t.tree).paren_expr.operand;
+        const lhs_dr = switch (lhs_cur.get(t.tree)) {
+            .decl_ref_expr => |dr| dr,
+            else => break :pattern1,
+        };
+        if (lhs_dr.decl != decl_node) break :pattern1;
+
+        const prefix_stmts = compound.body[0 .. compound.body.len - 1];
+        // C `continue;` skips the tail statement whereas Zig `: (cont)` runs it.
+        for (prefix_stmts) |s| {
+            if (Analysis.stmtHasUnnestedContinue(t.tree, s)) break :pattern1;
+        }
+        if (t.exprRefsDirectDeclInStmts(assign.rhs, prefix_stmts)) break :pattern1;
+
+        var referenced = false;
+        for (prefix_stmts) |s| {
+            const u = Analysis.scanDeclForCapture(t.tree, t.comp, s, decl_node);
+            if (u.mutated or u.addr_taken or u.in_typeof or u.null_checked) break :pattern1;
+            if (u.referenced) referenced = true;
+        }
+        const rhs_u = Analysis.scanDeclForCapture(t.tree, t.comp, assign.rhs, decl_node);
+        if (rhs_u.mutated or rhs_u.addr_taken or rhs_u.in_typeof or rhs_u.null_checked) break :pattern1;
+        if (rhs_u.referenced) referenced = true;
+        if (!referenced) break :pattern1;
+
+        var cond_scope: Scope.Condition = .{
+            .base = .{
+                .parent = scope,
+                .id = .condition,
+            },
+        };
+        defer cond_scope.deinit();
+        const cond = try t.transDeclRefExpr(&cond_scope.base, matched.decl_ref);
+
+        // Build `cur` LHS identifier BEFORE activating the unwrap so `cur = ...`
+        // assigns to the loop variable itself rather than the immutable capture.
+        const cur_c_name = t.tree.tokSlice(lhs_dr.name_tok);
+        const cur_mangled = scope.getAlias(cur_c_name) orelse cur_c_name;
+        const cont_lhs = try ZigTag.identifier.create(t.arena, cur_mangled);
+
+        var capture_scope = try Scope.Block.init(t, scope, false);
+        defer capture_scope.deinit();
+        const cap_name = try t.chooseOptCaptureName(&capture_scope, matched.decl_ref.qt, true);
+
+        var cap_used = false;
+        try t.active_unwraps.put(t.gpa, decl_node, .{
+            .capture_name = cap_name,
+            .kind = matched.unwrapped_kind,
+            .used = &cap_used,
+        });
+        defer _ = t.active_unwraps.remove(decl_node);
+
+        // Translate the body BEFORE `cont_expr`: if the body ends in a noreturn
+        // statement, hoisting `: (cur = ...)` would trigger Zig's `unreachable
+        // code` error and falsely mark `cur` as mutated.
+        var loop_scope: Scope = .{
+            .parent = &capture_scope.base,
+            .id = .loop,
+        };
+        var body_block = try Scope.Block.init(t, &loop_scope, false);
+        defer body_block.deinit();
+        var zero_span_idx: usize = 0;
+        try t.transCompoundRange(&body_block, prefix_stmts, &.{}, 0, prefix_stmts.len, &zero_span_idx);
+        const raw_body = try body_block.complete();
+        const body = if (capture_scope.statements.items.len > 0) blk_cap: {
+            try capture_scope.statements.append(t.gpa, raw_body);
+            break :blk_cap try capture_scope.complete();
+        } else raw_body;
+
+        const cont_expr: ?ZigNode = if (body.isNoreturn()) null else blk_cont: {
+            scope.skipVariableDiscard(cur_mangled, true);
+            var incr_scope = try Scope.Block.init(t, &capture_scope.base, false);
+            defer incr_scope.deinit();
+            const rhs_node = try t.toNonBool(try t.transExprCoercing(&incr_scope.base, assign.rhs, .used), assign.lhs.qt(t.tree));
+            const assign_node = try ZigTag.assign.create(t.arena, .{ .lhs = cont_lhs, .rhs = rhs_node });
+            break :blk_cont if (incr_scope.statements.items.len == 0) assign_node else blk_c: {
+                try incr_scope.statements.append(t.gpa, assign_node);
+                break :blk_c try incr_scope.complete();
+            };
+        };
+
+        return try ZigTag.while_capture.create(t.arena, .{
+            .cond = cond,
+            .capture = if (cap_used) cap_name else null,
+            .cont_expr = cont_expr,
+            .body = body,
+        });
+    }
+
+    // Pattern 2: read-only optional `while (cur) |item| { ... }`.
+    const body_u = Analysis.scanDeclForCapture(t.tree, t.comp, while_stmt.body, decl_node);
+    if (!body_u.referenced or body_u.mutated or body_u.addr_taken or body_u.in_typeof or body_u.null_checked) {
+        return null;
+    }
+
+    var cond_scope: Scope.Condition = .{
+        .base = .{
+            .parent = scope,
+            .id = .condition,
+        },
+    };
+    defer cond_scope.deinit();
+    const cond = try t.transDeclRefExpr(&cond_scope.base, matched.decl_ref);
+
+    var capture_scope = try Scope.Block.init(t, scope, false);
+    defer capture_scope.deinit();
+    const cap_name = try t.chooseOptCaptureName(&capture_scope, matched.decl_ref.qt, true);
+
+    var cap_used = false;
+    try t.active_unwraps.put(t.gpa, decl_node, .{
+        .capture_name = cap_name,
+        .kind = matched.unwrapped_kind,
+        .used = &cap_used,
+    });
+    defer _ = t.active_unwraps.remove(decl_node);
+
+    var loop_scope: Scope = .{
+        .parent = &capture_scope.base,
+        .id = .loop,
+    };
+    const raw_body = try t.maybeBlockify(&loop_scope, while_stmt.body);
+    const body = if (capture_scope.statements.items.len > 0) blk_cap: {
+        try capture_scope.statements.append(t.gpa, raw_body);
+        break :blk_cap try capture_scope.complete();
+    } else raw_body;
+    return try ZigTag.while_capture.create(t.arena, .{
+        .cond = cond,
+        .capture = if (cap_used) cap_name else null,
+        .cont_expr = null,
+        .body = body,
+    });
 }
 
 fn transDoWhileStmt(t: *Translator, scope: *Scope, do_stmt: Node.DoWhileStmt) TransError!ZigNode {
@@ -2246,7 +2809,7 @@ fn transDoWhileStmt(t: *Translator, scope: *Scope, do_stmt: Node.DoWhileStmt) Tr
     const cond = try t.transBoolExpr(&cond_scope.base, do_stmt.cond);
     if (cond.tag() == .true_literal) {
         const wrapped_body = switch (body_node.tag()) {
-            .block, .empty_block, .block_single, .@"if", .@"while", .while_true, .for_range, .@"switch" => body_node,
+            .block, .empty_block, .block_single, .@"if", .if_capture, .@"while", .while_capture, .while_true, .for_range, .@"switch" => body_node,
             else => try ZigTag.block_single.create(t.arena, body_node),
         };
         return ZigTag.while_true.create(t.arena, wrapped_body);
@@ -2933,7 +3496,12 @@ fn transExpr(t: *Translator, scope: *Scope, expr: Node.Index, used: ResultUsed) 
             // Dereferencing a function pointer is a no-op.
             if (qt.is(t.comp, .func)) return t.transExpr(scope, deref_expr.operand, used);
 
-            break :res try ZigTag.deref.create(t.arena, try t.transExpr(scope, deref_expr.operand, .used));
+            const raw_operand = try t.transExpr(scope, deref_expr.operand, .used);
+            const deref_target = if (t.idiomatic and t.getExprPtrKind(deref_expr.operand) == .opt_single_ptr)
+                try ZigTag.unwrap.create(t.arena, raw_operand)
+            else
+                raw_operand;
+            break :res try ZigTag.deref.create(t.arena, deref_target);
         },
         .bool_not_expr => |bool_not_expr| try ZigTag.not.create(t.arena, try t.transBoolExpr(scope, bool_not_expr.operand)),
         .bit_not_expr => |bit_not_expr| try ZigTag.bit_not.create(t.arena, op: {
@@ -3479,6 +4047,9 @@ fn transCastExpr(
             break :pointer_to_int try ZigTag.int_cast.create(t.arena, ptr_node);
         },
         .bitcast => bitcast: {
+            if (t.idiomatic and dest_qt.isPointer(t.comp) and Analysis.isNullPointerExpr(t.tree, cast.operand)) {
+                break :bitcast ZigTag.null_literal.init();
+            }
             const sub_expr_node = try t.transPointerCastExpr(scope, cast.operand);
             const operand_qt = cast.operand.qt(t.tree);
             if (dest_qt.isPointer(t.comp) and operand_qt.isPointer(t.comp)) {
@@ -3565,6 +4136,25 @@ fn transPointerCastExpr(t: *Translator, scope: *Scope, expr: Node.Index) TransEr
 
 fn transDeclRefExpr(t: *Translator, scope: *Scope, decl_ref: Node.DeclRef) TransError!ZigNode {
     if (t.wip_var_inits.contains(decl_ref.decl)) return error.SelfReferential;
+
+    if (t.idiomatic) {
+        if (t.active_unwraps.get(decl_ref.decl)) |unwrap| {
+            unwrap.used.* = true;
+            return try ZigTag.identifier.create(t.arena, unwrap.capture_name);
+        }
+        if (t.tu_info) |*tu| {
+            if (tu.getSlicePtrParamForLen(decl_ref.decl)) |ptr_param_node| {
+                if (t.fn_param_zig_names.get(ptr_param_node)) |slice_zig_name| {
+                    scope.skipVariableDiscard(slice_zig_name, false);
+                    const slice_ident = try ZigTag.identifier.create(t.arena, slice_zig_name);
+                    return try ZigTag.field_access.create(t.arena, .{
+                        .lhs = slice_ident,
+                        .field_name = "len",
+                    });
+                }
+            }
+        }
+    }
 
     const name = t.tree.tokSlice(decl_ref.name_tok);
     const maybe_alias = scope.getAlias(name);
@@ -4141,7 +4731,11 @@ fn transMemberAccess(
     const base_node = opt_base orelse try t.transExpr(scope, member_access.base, .used);
     const lhs = switch (kind) {
         .normal => base_node,
-        .ptr => try ZigTag.deref.create(t.arena, base_node),
+        .ptr => if (t.idiomatic and opt_base == null) switch (t.getExprPtrKind(member_access.base)) {
+            .single_ptr => base_node,
+            .opt_single_ptr => try ZigTag.unwrap.create(t.arena, base_node),
+            else => try ZigTag.deref.create(t.arena, base_node),
+        } else try ZigTag.deref.create(t.arena, base_node),
     };
     const field_access = try ZigTag.field_access.create(t.arena, .{
         .lhs = lhs,
@@ -4176,10 +4770,56 @@ fn transArrayAccess(t: *Translator, scope: *Scope, array_access: Node.ArrayAcces
         break :base base.cast.operand;
     };
 
-    const base_node = opt_base orelse try t.transExpr(scope, base, .used);
+    const base_ptr_kind: Analysis.PtrKind = if (t.idiomatic and opt_base == null)
+        t.getExprPtrKind(base)
+    else
+        .c_ptr;
+    const raw_base_node = opt_base orelse try t.transExpr(scope, base, .used);
+    const base_node = if (t.idiomatic and base_ptr_kind == .opt_many_ptr)
+        try ZigTag.unwrap.create(t.arena, raw_base_node)
+    else
+        raw_base_node;
+
+    const is_clean_indexable = t.idiomatic and (base_ptr_kind == .slice_ptr or
+        base_ptr_kind == .many_ptr or
+        base_ptr_kind == .opt_many_ptr or
+        base.qt(t.tree).is(t.comp, .array) or
+        t.isStringLiteralExpr(base));
+
     const index = index: {
-        const index = try t.transExpr(scope, array_access.index, .used);
         const index_qt = array_access.index.qt(t.tree);
+        if (is_clean_indexable) {
+            if (index_qt.base(t.comp).type == .bool) {
+                const idx_expr = try t.transExpr(scope, array_access.index, .used);
+                break :index try ZigTag.int_from_bool.create(t.arena, idx_expr);
+            }
+            const ptr_bits = t.comp.target.ptrBitWidth();
+            const max_usize_u64: u64 = if (ptr_bits >= 64)
+                std.math.maxInt(u64)
+            else
+                (@as(u64, 1) << @intCast(ptr_bits)) - 1;
+            if (try t.constIntValue(array_access.index)) |val| {
+                if (t.nonNegativeConstU64(val)) |u_val| {
+                    if (u_val <= max_usize_u64) {
+                        const c_node = try t.transExprCoercing(scope, array_access.index, .used);
+                        break :index if (c_node.isBoolRes())
+                            try ZigTag.int_from_bool.create(t.arena, c_node)
+                        else
+                            c_node;
+                    }
+                }
+            }
+            const idx_expr = try t.transExpr(scope, array_access.index, .used);
+            if (idx_expr.isBoolRes()) {
+                break :index try ZigTag.int_from_bool.create(t.arena, idx_expr);
+            }
+            if (t.signedness(index_qt) == .unsigned and index_qt.bitSizeof(t.comp) <= ptr_bits) {
+                break :index idx_expr;
+            }
+            break :index try ZigTag.int_cast.create(t.arena, idx_expr);
+        }
+
+        const index = try t.transExpr(scope, array_access.index, .used);
         const maybe_bigger_than_usize = type: switch (index_qt.base(t.comp).type) {
             .bool => {
                 break :index try ZigTag.int_from_bool.create(t.arena, index);
@@ -4361,35 +5001,198 @@ fn transCall(
     const func_qt = if (maybe_ptr_ty) |ptr| ptr.child else callee_qt;
     const func_ty = func_qt.get(t.comp, .func).?;
 
-    const arg_nodes = try t.arena.alloc(ZigNode, call.args.len);
-    for (call.args, arg_nodes, 0..) |c_arg, *zig_arg, i| {
+    // Check if this is a direct call to a TU function with slice-refined params.
+    // Fetch canonical parameter types from `direct_fn` (not `call.callee`'s
+    // prototype, which may be an unprototyped K&R declaration with 0 params).
+    const direct_callee_info: ?struct {
+        param_kinds: []const Analysis.PtrKind,
+        canon_func_ty: aro.Type.Func,
+    } = if (t.idiomatic) blk_pk: {
+        const tu = if (t.tu_info) |*info| info else break :blk_pk null;
+        const direct_fn = t.resolveDirectCallFn(scope, call.callee) orelse break :blk_pk null;
+        const fn_info = tu.getFnInfo(direct_fn) orelse break :blk_pk null;
+        if (fn_info.keep_c_abi) break :blk_pk null;
+        const canon_ty = direct_fn.get(t.tree).function.qt.get(t.comp, .func) orelse break :blk_pk null;
+        break :blk_pk .{
+            .param_kinds = fn_info.param_kinds,
+            .canon_func_ty = canon_ty,
+        };
+    } else null;
+    const callee_param_kinds: []const Analysis.PtrKind = if (direct_callee_info) |info| info.param_kinds else &.{};
+
+    var arg_list: std.ArrayList(ZigNode) = .empty;
+    defer arg_list.deinit(t.gpa);
+    try arg_list.ensureTotalCapacity(t.gpa, call.args.len);
+
+    var i: usize = 0;
+    while (i < call.args.len) {
+        if (direct_callee_info) |dci| {
+            if (i < callee_param_kinds.len and callee_param_kinds[i] == .slice_ptr and
+                i + 1 < call.args.len and i < dci.canon_func_ty.params.len)
+            {
+                const slice_arg = try t.transSliceCallArg(scope, call.args[i], call.args[i + 1], dci.canon_func_ty.params[i].qt);
+                arg_list.appendAssumeCapacity(slice_arg);
+                i += 2;
+                continue;
+            }
+        }
+
+        const c_arg = call.args[i];
+        var zig_arg: ZigNode = undefined;
         if (i < func_ty.params.len) {
-            zig_arg.* = try t.transExprCoercing(scope, c_arg, .used);
+            zig_arg = try t.transExprCoercing(scope, c_arg, .used);
 
             if (zig_arg.isBoolRes() and !func_ty.params[i].qt.is(t.comp, .bool)) {
                 // In C the result type of a boolean expression is int. If this result is passed as
                 // an argument to a function whose parameter is also int, there is no cast. Therefore
                 // in Zig we'll need to cast it from bool to u1 (which will safely coerce to c_int).
-                zig_arg.* = try ZigTag.int_from_bool.create(t.arena, zig_arg.*);
+                zig_arg = try ZigTag.int_from_bool.create(t.arena, zig_arg);
             }
         } else {
-            zig_arg.* = try t.transExpr(scope, c_arg, .used);
+            zig_arg = try t.transExpr(scope, c_arg, .used);
 
             if (zig_arg.isBoolRes()) {
                 // Same as above but now we don't have a result type.
-                const u1_node = try ZigTag.int_from_bool.create(t.arena, zig_arg.*);
+                const u1_node = try ZigTag.int_from_bool.create(t.arena, zig_arg);
                 const c_int_node = try ZigTag.type.create(t.arena, "c_int");
-                zig_arg.* = try ZigTag.as.create(t.arena, .{ .lhs = c_int_node, .rhs = u1_node });
+                zig_arg = try ZigTag.as.create(t.arena, .{ .lhs = c_int_node, .rhs = u1_node });
             }
         }
+        arg_list.appendAssumeCapacity(zig_arg);
+        i += 1;
     }
 
+    const arg_nodes = try t.arena.dupe(ZigNode, arg_list.items);
     const res = try ZigTag.call.create(t.arena, .{
         .lhs = fn_expr,
         .args = arg_nodes,
     });
     if (call.qt.is(t.comp, .void)) return res;
     return t.maybeSuppressResult(used, res);
+}
+
+fn resolveDirectCallFn(t: *const Translator, scope: *Scope, callee: Node.Index) ?Node.Index {
+    var cur = callee;
+    while (true) {
+        switch (cur.get(t.tree)) {
+            .paren_expr => |p| cur = p.operand,
+            .cast => |c| if (c.kind == .function_to_pointer or (c.kind == .no_op and c.implicit)) {
+                cur = c.operand;
+            } else return null,
+            .deref_expr, .addr_of_expr => |u| cur = u.operand,
+            .generic_expr => |g| cur = g.chosen,
+            .generic_association_expr => |g| cur = g.expr,
+            .generic_default_expr => |g| cur = g.expr,
+            .decl_ref_expr => |dr| if (dr.decl.get(t.tree) == .function) {
+                // Block-scope `extern` prototypes are wrapped in a local struct
+                // (`extern_local_<name>`) with C ABI, never a native-Zig TU call.
+                const fn_name = t.tree.tokSlice(dr.name_tok);
+                if (scope.getAlias(fn_name) != null) return null;
+                return Analysis.canonicalFnDecl(t.tree, dr.decl);
+            } else return null,
+            else => return null,
+        }
+    }
+}
+
+/// Peels parens and implicit lval/no-op casts to extract a direct `.decl_ref_expr`.
+fn unwrapDirectDeclRef(t: *const Translator, expr: Node.Index) ?Node.DeclRef {
+    var cur = expr;
+    while (true) {
+        switch (cur.get(t.tree)) {
+            .paren_expr => |p| cur = p.operand,
+            .cast => |c| if (c.kind == .lval_to_rval or (c.kind == .no_op and c.implicit)) {
+                cur = c.operand;
+            } else return null,
+            .decl_ref_expr => |dr| return dr,
+            else => return null,
+        }
+    }
+}
+
+/// Rewrites a `(arg_p, arg_len)` argument pair at a call site targeting a
+/// slice-refined parameter (`[]T` / `[]const T`) into either `buf` (when
+/// forwarding an existing slice pair directly) or `base[0..len]`.
+fn transSliceCallArg(
+    t: *Translator,
+    scope: *Scope,
+    arg_p: Node.Index,
+    arg_len: Node.Index,
+    callee_param_qt: QualType,
+) TransError!ZigNode {
+    // 1. Direct slice-pair forwarding: `sum_bytes(buf, n)` -> `sum_bytes(buf)`.
+    if (t.tu_info) |*tu| {
+        if (t.unwrapDirectDeclRef(arg_p)) |p_dr| {
+            if (tu.getParamKindByNode(p_dr.decl) == .slice_ptr) {
+                if (t.unwrapDirectDeclRef(arg_len)) |len_dr| {
+                    if (tu.getSlicePtrParamForLen(len_dr.decl) == p_dr.decl) {
+                        return try t.transDeclRefExpr(scope, p_dr);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Translate slice base (unwrapping fixed-size array decay `arr` -> `arr[0..len]`).
+    var p_cur = arg_p;
+    while (true) {
+        switch (p_cur.get(t.tree)) {
+            .paren_expr => |p| p_cur = p.operand,
+            .cast => |c| if (c.kind == .no_op and c.implicit) {
+                p_cur = c.operand;
+            } else break,
+            else => break,
+        }
+    }
+    const base_node = if (p_cur.get(t.tree) == .cast and p_cur.get(t.tree).cast.kind == .array_to_pointer and
+        !t.isStringLiteralExpr(p_cur.get(t.tree).cast.operand) and
+        p_cur.get(t.tree).cast.operand.qt(t.tree).arrayLen(t.comp) != null)
+    blk: {
+        const arr_expr = p_cur.get(t.tree).cast.operand;
+        const arr_node = try t.transExpr(scope, arr_expr, .used);
+        // Only mark the local array as mutated when passing a mutable slice (`[]T`);
+        // for `[]const T`, keep `_ = &arr;` if `arr` remained `var` so Zig does not
+        // diagnose "local variable is never mutated".
+        if (!callee_param_qt.childType(t.comp).@"const") {
+            t.markLvalueMutated(scope, arr_expr);
+        }
+        break :blk arr_node;
+    } else try t.transExpr(scope, arg_p, .used);
+
+    // 3. Translate slice length as clean `usize`.
+    const len_node = blk: {
+        const ptr_bits = t.comp.target.ptrBitWidth();
+        const max_usize_u64: u64 = if (ptr_bits >= 64)
+            std.math.maxInt(u64)
+        else
+            (@as(u64, 1) << @intCast(ptr_bits)) - 1;
+        if (try t.constIntValue(arg_len)) |val| {
+            if (t.nonNegativeConstU64(val)) |u_val| {
+                if (u_val <= max_usize_u64) {
+                    const c_node = try t.transExprCoercing(scope, arg_len, .used);
+                    break :blk if (c_node.isBoolRes())
+                        try ZigTag.int_from_bool.create(t.arena, c_node)
+                    else
+                        c_node;
+                }
+            }
+        }
+        const raw_len = try t.transExpr(scope, arg_len, .used);
+        if (raw_len.isBoolRes()) {
+            break :blk try ZigTag.int_from_bool.create(t.arena, raw_len);
+        }
+        const len_qt = arg_len.qt(t.tree);
+        if (t.signedness(len_qt) == .unsigned and len_qt.bitSizeof(t.comp) <= ptr_bits) {
+            break :blk raw_len;
+        }
+        break :blk try ZigTag.int_cast.create(t.arena, raw_len);
+    };
+
+    return try ZigTag.slice_expr.create(t.arena, .{
+        .lhs = base_node,
+        .start = null,
+        .end = len_node,
+    });
 }
 
 const SuppressCast = enum { with_as, no_as };
@@ -5678,6 +6481,13 @@ fn unwrapImplicitPtrCastForNullCmp(t: *const Translator, expr: Node.Index) Node.
 /// function references (`function_to_pointer`), which Zig forbids comparing
 /// directly against `null`.
 fn isNullableZigPtrExpr(t: *const Translator, expr: Node.Index) bool {
+    if (t.idiomatic) {
+        switch (t.getExprPtrKind(expr)) {
+            .single_ptr, .many_ptr, .slice_ptr => return false,
+            .opt_single_ptr, .opt_many_ptr => return true,
+            .c_ptr, .slice_len_omitted => {},
+        }
+    }
     var cur = expr;
     while (true) {
         if (!cur.qt(t.tree).isPointer(t.comp)) return false;

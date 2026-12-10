@@ -35,11 +35,17 @@ pub const Node = extern union {
         enum_literal,
         /// "string"[0..end]
         string_slice,
+        /// lhs[start..end] or lhs[start..]
+        slice_expr,
         identifier,
         @"if",
+        /// if (cond) |capture| then [else else_body]
+        if_capture,
         /// if (!operand) break;
         if_not_break,
         @"while",
+        /// [label: ]while (cond) |capture| [: (cont_expr)] body
+        while_capture,
         /// while (true) operand
         while_true,
         /// [label: ]for (start..end) |capture| body
@@ -218,6 +224,9 @@ pub const Node = extern union {
         optional_type,
         c_pointer,
         single_pointer,
+        many_pointer,
+        slice_type,
+        sentinel_pointer,
         array_type,
         null_sentinel_array_type,
 
@@ -390,7 +399,9 @@ pub const Node = extern union {
                 => Payload.Value,
                 .discard => Payload.Discard,
                 .@"if" => Payload.If,
+                .if_capture => Payload.IfCapture,
                 .@"while" => Payload.While,
+                .while_capture => Payload.WhileCapture,
                 .for_range => Payload.ForRange,
                 .@"switch", .array_init, .switch_prong => Payload.Switch,
                 .break_val => Payload.BreakVal,
@@ -403,7 +414,7 @@ pub const Node = extern union {
                 .container_init => Payload.ContainerInit,
                 .container_init_dot => Payload.ContainerInitDot,
                 .block => Payload.Block,
-                .c_pointer, .single_pointer => Payload.Pointer,
+                .c_pointer, .single_pointer, .many_pointer, .slice_type, .sentinel_pointer => Payload.Pointer,
                 .array_type, .null_sentinel_array_type => Payload.Array,
                 .arg_redecl, .alias => Payload.ArgRedecl,
                 .fail_decl => Payload.FailDecl,
@@ -413,6 +424,7 @@ pub const Node = extern union {
                 .pub_inline_fn => Payload.PubInlineFn,
                 .field_access => Payload.FieldAccess,
                 .string_slice => Payload.StringSlice,
+                .slice_expr => Payload.SliceExpr,
                 .shuffle => Payload.Shuffle,
                 .builtin_extern => Payload.Extern,
                 .helper_call => Payload.HelperCall,
@@ -560,12 +572,37 @@ pub const Payload = struct {
         },
     };
 
+    /// Zig optional-unwrapping `if` (`if (cond) |capture| then [else else_body]`),
+    /// using `|_|` when `capture == null`.
+    pub const IfCapture = struct {
+        base: Payload,
+        data: struct {
+            cond: Node,
+            capture: ?[]const u8,
+            then: Node,
+            @"else": ?Node,
+        },
+    };
+
     pub const While = struct {
         base: Payload,
         data: struct {
             cond: Node,
             body: Node,
             cont_expr: ?Node,
+        },
+    };
+
+    /// Zig optional-unwrapping `while` (`[label: ]while (cond) |capture| [: (cont_expr)] body`),
+    /// using `|_|` when `capture == null`.
+    pub const WhileCapture = struct {
+        base: Payload,
+        data: struct {
+            label: ?[]const u8 = null,
+            cond: Node,
+            capture: ?[]const u8,
+            cont_expr: ?Node = null,
+            body: Node,
         },
     };
 
@@ -812,6 +849,17 @@ pub const Payload = struct {
         data: struct {
             string: Node,
             end: u64,
+        },
+    };
+
+    /// Zig slice expression (`lhs[start..end]` or `lhs[start..]`), defaulting
+    /// `start` to `0` when omitted.
+    pub const SliceExpr = struct {
+        base: Payload,
+        data: struct {
+            lhs: Node,
+            start: ?Node = null,
+            end: ?Node = null,
         },
     };
 
@@ -1063,11 +1111,23 @@ fn scanPreambleNode(usage: *PreambleUsage, node: Node) void {
             scanPreambleNode(usage, payload.then);
             if (payload.@"else") |else_node| scanPreambleNode(usage, else_node);
         },
+        .if_capture => {
+            const payload = node.castTag(.if_capture).?.data;
+            scanPreambleNode(usage, payload.cond);
+            scanPreambleNode(usage, payload.then);
+            if (payload.@"else") |else_node| scanPreambleNode(usage, else_node);
+        },
         .@"while" => {
             const payload = node.castTag(.@"while").?.data;
             scanPreambleNode(usage, payload.cond);
             scanPreambleNode(usage, payload.body);
             if (payload.cont_expr) |cont| scanPreambleNode(usage, cont);
+        },
+        .while_capture => {
+            const payload = node.castTag(.while_capture).?.data;
+            scanPreambleNode(usage, payload.cond);
+            if (payload.cont_expr) |cont| scanPreambleNode(usage, cont);
+            scanPreambleNode(usage, payload.body);
         },
         .for_range => {
             const payload = node.castTag(.for_range).?.data;
@@ -1121,7 +1181,7 @@ fn scanPreambleNode(usage: *PreambleUsage, node: Node) void {
         .block => {
             for (node.castTag(.block).?.data.stmts) |stmt| scanPreambleNode(usage, stmt);
         },
-        .c_pointer, .single_pointer => {
+        .c_pointer, .single_pointer, .many_pointer, .slice_type, .sentinel_pointer => {
             const payload: *const Payload.Pointer = @alignCast(@fieldParentPtr("base", node.ptr_otherwise));
             scanPreambleNode(usage, payload.data.elem_type);
         },
@@ -1155,6 +1215,12 @@ fn scanPreambleNode(usage: *PreambleUsage, node: Node) void {
         .string_slice => {
             scanPreambleNode(usage, node.castTag(.string_slice).?.data.string);
         },
+        .slice_expr => {
+            const payload = node.castTag(.slice_expr).?.data;
+            scanPreambleNode(usage, payload.lhs);
+            if (payload.start) |s| scanPreambleNode(usage, s);
+            if (payload.end) |e| scanPreambleNode(usage, e);
+        },
         .shuffle => {
             const payload = node.castTag(.shuffle).?.data;
             scanPreambleNode(usage, payload.element_type);
@@ -1182,7 +1248,7 @@ pub fn typeNodesEqual(a: Node, b: Node) bool {
         .identifier => std.mem.eql(u8, a.castTag(.identifier).?.data, b.castTag(.identifier).?.data),
         .root_ref => std.mem.eql(u8, a.castTag(.root_ref).?.data, b.castTag(.root_ref).?.data),
         .optional_type => typeNodesEqual(a.castTag(.optional_type).?.data, b.castTag(.optional_type).?.data),
-        .c_pointer, .single_pointer => {
+        .c_pointer, .single_pointer, .many_pointer, .slice_type, .sentinel_pointer => {
             const ap: *const Payload.Pointer = @alignCast(@fieldParentPtr("base", a.ptr_otherwise));
             const bp: *const Payload.Pointer = @alignCast(@fieldParentPtr("base", b.ptr_otherwise));
             return ap.data.is_const == bp.data.is_const and
@@ -1241,6 +1307,11 @@ pub fn mayBeNarrowOrComptimeInt(node: Node) bool {
         .as => false,
         .@"if" => {
             const payload = node.castTag(.@"if").?.data;
+            return mayBeNarrowOrComptimeInt(payload.then) or
+                (if (payload.@"else") |else_node| mayBeNarrowOrComptimeInt(else_node) else true);
+        },
+        .if_capture => {
+            const payload = node.castTag(.if_capture).?.data;
             return mayBeNarrowOrComptimeInt(payload.then) or
                 (if (payload.@"else") |else_node| mayBeNarrowOrComptimeInt(else_node) else true);
         },
@@ -1699,6 +1770,45 @@ fn renderNode(c: *Context, node: Node) Allocator.Error!NodeIndex {
                 } },
             });
         },
+        .slice_expr => {
+            const payload = node.castTag(.slice_expr).?.data;
+
+            const lhs = try renderNodeGrouped(c, payload.lhs);
+            const l_bracket = try c.addToken(.l_bracket, "[");
+            const start = if (payload.start) |s|
+                try renderNode(c, s)
+            else
+                try c.addNode(.{
+                    .tag = .number_literal,
+                    .main_token = try c.addToken(.number_literal, "0"),
+                    .data = undefined,
+                });
+            _ = try c.addToken(.ellipsis2, "..");
+            if (payload.end) |e| {
+                const end = try renderNode(c, e);
+                _ = try c.addToken(.r_bracket, "]");
+                return c.addNode(.{
+                    .tag = .slice,
+                    .main_token = l_bracket,
+                    .data = .{ .node_and_extra = .{
+                        lhs,
+                        try c.addExtra(std.zig.Ast.Node.Slice{
+                            .start = start,
+                            .end = end,
+                        }),
+                    } },
+                });
+            } else {
+                _ = try c.addToken(.r_bracket, "]");
+                return c.addNode(.{
+                    .tag = .slice_open,
+                    .main_token = l_bracket,
+                    .data = .{ .node_and_node = .{
+                        lhs, start,
+                    } },
+                });
+            }
+        },
         .fail_decl => {
             const payload = node.castTag(.fail_decl).?.data;
             // pub const name = (if (true))? @compileError(msg);
@@ -2078,23 +2188,61 @@ fn renderNode(c: *Context, node: Node) Allocator.Error!NodeIndex {
                 } },
             });
         },
-        .c_pointer, .single_pointer => {
+        .c_pointer, .single_pointer, .many_pointer, .slice_type, .sentinel_pointer => {
             const payload = @as(*Payload.Pointer, @alignCast(@fieldParentPtr("base", node.ptr_otherwise))).data;
 
-            const main_token = if (node.tag() == .single_pointer)
-                try c.addToken(.asterisk, "*")
-            else blk: {
-                const res = try c.addToken(.l_bracket, "[");
-                _ = try c.addToken(.asterisk, "*");
-                _ = try c.addIdentifier("c");
-                _ = try c.addToken(.r_bracket, "]");
-                break :blk res;
+            var sentinel_node: ?NodeIndex = null;
+            const main_token = switch (node.tag()) {
+                .single_pointer => try c.addToken(.asterisk, "*"),
+                .c_pointer => blk: {
+                    const res = try c.addToken(.l_bracket, "[");
+                    _ = try c.addToken(.asterisk, "*");
+                    _ = try c.addIdentifier("c");
+                    _ = try c.addToken(.r_bracket, "]");
+                    break :blk res;
+                },
+                .many_pointer => blk: {
+                    const res = try c.addToken(.l_bracket, "[");
+                    _ = try c.addToken(.asterisk, "*");
+                    _ = try c.addToken(.r_bracket, "]");
+                    break :blk res;
+                },
+                .slice_type => blk: {
+                    const res = try c.addToken(.l_bracket, "[");
+                    _ = try c.addToken(.r_bracket, "]");
+                    break :blk res;
+                },
+                .sentinel_pointer => blk: {
+                    const res = try c.addToken(.l_bracket, "[");
+                    _ = try c.addToken(.asterisk, "*");
+                    _ = try c.addToken(.colon, ":");
+                    sentinel_node = try c.addNode(.{
+                        .tag = .number_literal,
+                        .main_token = try c.addToken(.number_literal, "0"),
+                        .data = undefined,
+                    });
+                    _ = try c.addToken(.r_bracket, "]");
+                    break :blk res;
+                },
+                else => unreachable,
             };
             if (payload.is_const) _ = try c.addToken(.keyword_const, "const");
             if (payload.is_volatile) _ = try c.addToken(.keyword_volatile, "volatile");
             if (payload.is_allowzero) _ = try c.addToken(.keyword_allowzero, "allowzero");
             const elem_type = try renderNodeGrouped(c, payload.elem_type);
 
+            if (sentinel_node) |sent| {
+                return c.addNode(.{
+                    .tag = .ptr_type_sentinel,
+                    .main_token = main_token,
+                    .data = .{
+                        .opt_node_and_node = .{
+                            sent.toOptional(),
+                            elem_type,
+                        },
+                    },
+                });
+            }
             return c.addNode(.{
                 .tag = .ptr_type_aligned,
                 .main_token = main_token,
@@ -2244,6 +2392,55 @@ fn renderNode(c: *Context, node: Node) Allocator.Error!NodeIndex {
                 });
             }
         },
+        .while_capture => {
+            const payload = node.castTag(.while_capture).?.data;
+            if (payload.label) |lbl| {
+                _ = try c.addIdentifier(lbl);
+                _ = try c.addToken(.colon, ":");
+            }
+            const while_tok = try c.addToken(.keyword_while, "while");
+            _ = try c.addToken(.l_paren, "(");
+            const cond = try renderNode(c, payload.cond);
+            _ = try c.addToken(.r_paren, ")");
+            _ = try c.addToken(.pipe, "|");
+            if (payload.capture) |cap| {
+                _ = try c.addIdentifier(cap);
+            } else {
+                _ = try c.addToken(.identifier, "_");
+            }
+            _ = try c.addToken(.pipe, "|");
+
+            const cont_expr_opt = if (payload.cont_expr) |some| blk: {
+                _ = try c.addToken(.colon, ":");
+                _ = try c.addToken(.l_paren, "(");
+                const res = try renderNode(c, some);
+                _ = try c.addToken(.r_paren, ")");
+                break :blk res;
+            } else null;
+            const body = try renderNode(c, payload.body);
+
+            if (cont_expr_opt) |cont_expr| {
+                return c.addNode(.{
+                    .tag = .while_cont,
+                    .main_token = while_tok,
+                    .data = .{ .node_and_extra = .{
+                        cond,
+                        try c.addExtra(std.zig.Ast.Node.WhileCont{
+                            .cont_expr = cont_expr,
+                            .then_expr = body,
+                        }),
+                    } },
+                });
+            } else {
+                return c.addNode(.{
+                    .tag = .while_simple,
+                    .main_token = while_tok,
+                    .data = .{ .node_and_node = .{
+                        cond, body,
+                    } },
+                });
+            }
+        },
         .while_true => {
             const payload = node.castTag(.while_true).?.data;
             const while_tok = try c.addToken(.keyword_while, "while");
@@ -2307,6 +2504,43 @@ fn renderNode(c: *Context, node: Node) Allocator.Error!NodeIndex {
             _ = try c.addToken(.l_paren, "(");
             const cond = try renderNode(c, payload.cond);
             _ = try c.addToken(.r_paren, ")");
+
+            const then_expr = try renderNode(c, payload.then);
+            const else_node = payload.@"else" orelse return c.addNode(.{
+                .tag = .if_simple,
+                .main_token = if_tok,
+                .data = .{ .node_and_node = .{
+                    cond, then_expr,
+                } },
+            });
+            _ = try c.addToken(.keyword_else, "else");
+            const else_expr = try renderNode(c, else_node);
+
+            return c.addNode(.{
+                .tag = .@"if",
+                .main_token = if_tok,
+                .data = .{ .node_and_extra = .{
+                    cond,
+                    try c.addExtra(std.zig.Ast.Node.If{
+                        .then_expr = then_expr,
+                        .else_expr = else_expr,
+                    }),
+                } },
+            });
+        },
+        .if_capture => {
+            const payload = node.castTag(.if_capture).?.data;
+            const if_tok = try c.addToken(.keyword_if, "if");
+            _ = try c.addToken(.l_paren, "(");
+            const cond = try renderNode(c, payload.cond);
+            _ = try c.addToken(.r_paren, ")");
+            _ = try c.addToken(.pipe, "|");
+            if (payload.capture) |cap| {
+                _ = try c.addIdentifier(cap);
+            } else {
+                _ = try c.addToken(.identifier, "_");
+            }
+            _ = try c.addToken(.pipe, "|");
 
             const then_expr = try renderNode(c, payload.then);
             const else_node = payload.@"else" orelse return c.addNode(.{
@@ -2920,12 +3154,22 @@ fn addSemicolonIfNeeded(c: *Context, node: Node) !void {
             const payload = node.castTag(.@"while").?.data;
             return addSemicolonIfNotBlock(c, payload.body);
         },
+        .while_capture => {
+            const payload = node.castTag(.while_capture).?.data;
+            return addSemicolonIfNotBlock(c, payload.body);
+        },
         .for_range => {
             const payload = node.castTag(.for_range).?.data;
             return addSemicolonIfNotBlock(c, payload.body);
         },
         .@"if" => {
             const payload = node.castTag(.@"if").?.data;
+            if (payload.@"else") |some|
+                return addSemicolonIfNeeded(c, some);
+            return addSemicolonIfNotBlock(c, payload.then);
+        },
+        .if_capture => {
+            const payload = node.castTag(.if_capture).?.data;
             if (payload.@"else") |some|
                 return addSemicolonIfNeeded(c, some);
             return addSemicolonIfNotBlock(c, payload.then);
@@ -2978,6 +3222,7 @@ fn renderNodeGrouped(c: *Context, node: Node) !NodeIndex {
         .float_literal,
         .string_literal,
         .string_slice,
+        .slice_expr,
         .char_literal,
         .enum_literal,
         .identifier,
@@ -2989,6 +3234,9 @@ fn renderNodeGrouped(c: *Context, node: Node) !NodeIndex {
         .optional_type,
         .c_pointer,
         .single_pointer,
+        .many_pointer,
+        .slice_type,
+        .sentinel_pointer,
         .unwrap,
         .deref,
         .not,
@@ -3060,6 +3308,7 @@ fn renderNodeGrouped(c: *Context, node: Node) !NodeIndex {
         .array_cat,
         .array_filler,
         .@"if",
+        .if_capture,
         .@"struct",
         .@"union",
         .array_init,
@@ -3087,6 +3336,7 @@ fn renderNodeGrouped(c: *Context, node: Node) !NodeIndex {
         .pub_var_simple,
         .enum_constant,
         .@"while",
+        .while_capture,
         .for_range,
         .@"break",
         .break_val,

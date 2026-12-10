@@ -182,6 +182,9 @@ test "idiomatic simplifies do-while(0) without break and preserves do-while(0) w
 test "idiomatic cleans up pointer null comparisons and redundant @as on literals" {
     const out = try translateSnippet(testing.allocator,
         \\struct Node { int value; struct Node *next; };
+        \\int is_nonnull(const struct Node *p) {
+        \\    return p != (void*)0;
+        \\}
         \\int check_ptr(const struct Node *p, unsigned int x) {
         \\    if (p != (void*)0) {
         \\        return p->value + (int)(x & 1u);
@@ -193,6 +196,7 @@ test "idiomatic cleans up pointer null comparisons and redundant @as on literals
 
     try testing.expect(std.mem.indexOf(u8, out, "@ptrCast(@alignCast(@constCast(") == null);
     try testing.expect(std.mem.indexOf(u8, out, "!= null") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "if (p) |") != null);
     try testing.expect(std.mem.indexOf(u8, out, "@as(c_uint, 1)") == null);
 }
 
@@ -708,7 +712,8 @@ test "phase2: canonical counting for loops lower to Zig for (start..end) ranges"
     , .{ .idiomatic = true });
     defer testing.allocator.free(out);
 
-    try testing.expect(std.mem.indexOf(u8, out, "for (0..len) |i|") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "pub fn crc32_loop(data: []const u8) u32") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "for (0..data.len) |i|") != null);
     try testing.expect(std.mem.indexOf(u8, out, "for (0..8) |_|") != null);
     try testing.expect(std.mem.indexOf(u8, out, "const mask: u32") != null);
     try testing.expect(std.mem.indexOf(u8, out, "while (") == null);
@@ -838,7 +843,7 @@ test "phase2: structured forward goto works in default mode and out of nested lo
     defer testing.allocator.free(out_idio);
     try testing.expect(std.mem.indexOf(u8, out_idio, "extern fn goto_nested") == null);
     try testing.expect(std.mem.indexOf(u8, out_idio, "break :cleanup;") != null);
-    try testing.expect(std.mem.indexOf(u8, out_idio, "for (0..n) |i|") != null);
+    try testing.expect(std.mem.indexOf(u8, out_idio, "for (0..arr.len) |i|") != null);
 
     const out_def = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = false });
     defer testing.allocator.free(out_def);
@@ -1170,4 +1175,621 @@ test "phase2 (R2-4 & R2-5): stmt_expr noreturn goto and C23 switch unused label 
 
     try testing.expect(std.mem.indexOf(u8, out_c23, "const x: c_int = 1;") != null);
     try testing.expect(std.mem.indexOf(u8, out_c23, "const y: c_int = 2;") != null);
+}
+
+// ============================================================================
+// Phase 3 TDD tests: Native Zig pointers, slices, optional captures, indexing
+// ============================================================================
+
+test "phase3: refines (const uint8_t *data, size_t len) pair to slice []const u8 and rewrites callers" {
+    const out = try translateSnippet(testing.allocator,
+        \\typedef unsigned char uint8_t;
+        \\typedef unsigned int uint32_t;
+        \\typedef unsigned long size_t;
+        \\uint32_t sum_bytes(const uint8_t *data, size_t len) {
+        \\    uint32_t total = 0;
+        \\    for (size_t i = 0; i < len; i++) {
+        \\        total += data[i];
+        \\    }
+        \\    return total;
+        \\}
+        \\uint32_t call_sum(const uint8_t *buf, size_t n) {
+        \\    return sum_bytes(buf, n);
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    try testing.expect(std.mem.indexOf(u8, out, "pub fn sum_bytes(data: []const u8) u32") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "for (0..data.len) |i|") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "pub fn call_sum(buf: []const u8) u32") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "return sum_bytes(buf);") != null);
+}
+
+test "phase3: refines single-item pointer params to *T and ?*T with clean field access" {
+    const out = try translateSnippet(testing.allocator,
+        \\struct Point { int x; int y; };
+        \\int dot(const struct Point *a, const struct Point *b) {
+        \\    return a->x * b->x + a->y * b->y;
+        \\}
+        \\int maybe_x(const struct Point *p) {
+        \\    if (p != (void*)0) {
+        \\        return p->x;
+        \\    }
+        \\    return -1;
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    try testing.expect(std.mem.indexOf(u8, out, "pub fn dot(a: *const struct_Point, b: *const struct_Point) c_int") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "a.x * b.x") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "pub fn maybe_x(p: ?*const struct_Point) c_int") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "if (p) |") != null);
+}
+
+test "phase3: refines linked-list struct field to ?*Node and lowers while(cur != NULL) to while(cur) |node| : (cur = node.next)" {
+    const out = try translateSnippet(testing.allocator,
+        \\typedef struct Node {
+        \\    int value;
+        \\    struct Node *next;
+        \\} Node;
+        \\int sum_list(const Node *head) {
+        \\    int total = 0;
+        \\    const Node *cur = head;
+        \\    while (cur != (void*)0) {
+        \\        total += cur->value;
+        \\        cur = cur->next;
+        \\    }
+        \\    return total;
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    try testing.expect(std.mem.indexOf(u8, out, "next: ?*") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "pub fn sum_list(head: ?*const Node) c_int") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "while (cur) |") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "cur = ") != null);
+    try testing.expect(std.mem.indexOf(u8, out, ".*.value") == null);
+}
+
+test "phase3: refines indexed non-slice pointer to [*]T and cleans unsigned/const indexing" {
+    const out = try translateSnippet(testing.allocator,
+        \\typedef unsigned int uint32_t;
+        \\uint32_t pick(const uint32_t *arr, uint32_t idx) {
+        \\    return arr[0] + arr[idx];
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    try testing.expect(std.mem.indexOf(u8, out, "arr: [*]const u32") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "@bitCast(@as(isize") == null);
+}
+
+test "phase3: keeps C-ABI signature for address-taken callback functions and nullable callers" {
+    const out = try translateSnippet(testing.allocator,
+        \\struct Box { int v; };
+        \\int cb(const struct Box *b) {
+        \\    return b->v;
+        \\}
+        \\int invoke(int (*f)(const struct Box *), const struct Box *b) {
+        \\    return f(b);
+        \\}
+        \\int run_cb(const struct Box *b) {
+        \\    return invoke(cb, b);
+        \\}
+        \\int deref_if_called_null(const struct Box *b) {
+        \\    return b ? b->v : 0;
+        \\}
+        \\int call_with_null(void) {
+        \\    return deref_if_called_null((void*)0);
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    // Address-taken callback `cb` must keep C ABI (`callconv(.c)` and `[*c]`).
+    const cb_pos = std.mem.indexOf(u8, out, "fn cb(") orelse return error.MissingCb;
+    const inv_pos = std.mem.indexOf(u8, out, "fn invoke(") orelse return error.MissingInvoke;
+    try testing.expect(std.mem.indexOf(u8, out[cb_pos..inv_pos], "callconv(.c)") != null);
+    try testing.expect(std.mem.indexOf(u8, out[cb_pos..inv_pos], "[*c]") != null);
+    // `deref_if_called_null` called with NULL must refine to `?*const struct_Box`.
+    try testing.expect(std.mem.indexOf(u8, out, "pub fn deref_if_called_null(b: ?*const struct_Box) c_int") != null);
+}
+
+test "phase3 safety: while with continue, loop-local step, if-reassign, and if-double-null-check" {
+    const out = try translateSnippet(testing.allocator,
+        \\typedef struct Node { int value; struct Node *next; } Node;
+        \\int sum_list_continue(const Node *head) {
+        \\    int total = 0;
+        \\    const Node *cur = head;
+        \\    while (cur != (void*)0) {
+        \\        if (cur->value < 0) {
+        \\            cur = cur->next;
+        \\            continue;
+        \\        }
+        \\        total += cur->value;
+        \\        cur = cur->next;
+        \\    }
+        \\    return total;
+        \\}
+        \\const Node *step_with_arg(const Node *n, int k) {
+        \\    return k > 0 ? n->next : (void*)0;
+        \\}
+        \\int sum_list_local_step(const Node *head) {
+        \\    int total = 0;
+        \\    const Node *cur = head;
+        \\    while (cur != (void*)0) {
+        \\        int v = cur->value;
+        \\        total += v;
+        \\        cur = step_with_arg(cur, v);
+        \\    }
+        \\    return total;
+        \\}
+        \\int if_reassigned(const Node *p, const Node *other) {
+        \\    if (p != (void*)0) {
+        \\        p = other;
+        \\        return p != (void*)0 ? p->value : 0;
+        \\    }
+        \\    return -1;
+        \\}
+        \\int if_double_null(const Node *p) {
+        \\    if (p != (void*)0) {
+        \\        int a = p->value;
+        \\        if (p != (void*)0) {
+        \\            a += 1;
+        \\        }
+        \\        return a;
+        \\    }
+        \\    return 0;
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    const cont_pos = std.mem.indexOf(u8, out, "fn sum_list_continue") orelse return error.MissingCont;
+    const step_pos = std.mem.indexOf(u8, out, "fn step_with_arg") orelse return error.MissingStep;
+    const loc_pos = std.mem.indexOf(u8, out, "fn sum_list_local_step") orelse return error.MissingLoc;
+    const re_pos = std.mem.indexOf(u8, out, "fn if_reassigned") orelse return error.MissingRe;
+    const dbl_pos = std.mem.indexOf(u8, out, "fn if_double_null") orelse return error.MissingDbl;
+
+    // `while (cur != NULL)` with `continue;` MUST NOT hoist `cur = cur->next;` into `: (cur = ...)`.
+    try testing.expect(std.mem.indexOf(u8, out[cont_pos..step_pos], ": (cur =") == null);
+    // `while (cur != NULL)` whose tail step uses a loop-body local MUST NOT hoist into `: (cur = ...)`.
+    try testing.expect(std.mem.indexOf(u8, out[loc_pos..re_pos], ": (cur =") == null);
+    // `if (p != NULL)` where `p` is reassigned inside `then` MUST NOT emit `if (p) |`.
+    try testing.expect(std.mem.indexOf(u8, out[re_pos..dbl_pos], "if (p) |") == null);
+    // `if (p != NULL)` where `p` is null-checked again inside `then` MUST NOT emit `if (p) |`.
+    try testing.expect(std.mem.indexOf(u8, out[dbl_pos..], "if (p) |") == null);
+}
+
+test "phase3: stack array caller slices, mutable slices, and null-caller downgrade" {
+    const out = try translateSnippet(testing.allocator,
+        \\typedef unsigned char uint8_t;
+        \\typedef unsigned int uint32_t;
+        \\typedef unsigned long size_t;
+        \\uint32_t sum_bytes(const uint8_t *data, size_t len) {
+        \\    uint32_t acc = 0;
+        \\    for (size_t i = 0; i < len; i++) {
+        \\        acc += data[i];
+        \\    }
+        \\    return acc;
+        \\}
+        \\uint32_t call_with_array(void) {
+        \\    uint8_t arr[4] = { 1, 2, 3, 4 };
+        \\    return sum_bytes(arr, 4);
+        \\}
+        \\void fill_bytes(uint8_t *dst, size_t len, uint8_t val) {
+        \\    for (size_t i = 0; i < len; i++) {
+        \\        dst[i] = val;
+        \\    }
+        \\}
+        \\uint32_t sum_nullable(const uint8_t *data, size_t len) {
+        \\    uint32_t acc = 0;
+        \\    for (size_t i = 0; i < len; i++) {
+        \\        acc += data[i];
+        \\    }
+        \\    return acc;
+        \\}
+        \\uint32_t call_nullable(void) {
+        \\    return sum_nullable((void*)0, 0);
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    try testing.expect(std.mem.indexOf(u8, out, "pub fn sum_bytes(data: []const u8) u32") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "sum_bytes(arr[0..4])") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "pub fn fill_bytes(dst: []u8, val: u8) void") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "dst[i] = val;") != null);
+    // `sum_nullable` called with NULL MUST NOT refine to a slice!
+    try testing.expect(std.mem.indexOf(u8, out, "fn sum_nullable(data: []") == null);
+}
+
+test "phase3 safety: mixed deref+index, negative index, indexed struct field, addr-of field, and extern fn" {
+    const out = try translateSnippet(testing.allocator,
+        \\struct Pair { int a; int b; };
+        \\struct Vec { int *items; struct Pair *owner; };
+        \\void ext_take(int *p);
+        \\int mixed_use(const struct Pair *p, unsigned int i) {
+        \\    return p->a + p[i].b;
+        \\}
+        \\int neg_idx(const int *p) {
+        \\    return p[-1];
+        \\}
+        \\int read_vec(const struct Vec *v, unsigned int i) {
+        \\    return v->items[i] + v->owner->a;
+        \\}
+        \\int **addr_of_field(struct Vec *v) {
+        \\    return &v->items;
+        \\}
+        \\void forward_ext(int *p) {
+        \\    ext_take(p);
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    // Mixed `p->a` + `p[i]` MUST keep `[*c]const struct_Pair`.
+    try testing.expect(std.mem.indexOf(u8, out, "fn mixed_use(p: [*c]const struct_Pair") != null);
+    // Negative index `p[-1]` MUST keep `[*c]const c_int`.
+    try testing.expect(std.mem.indexOf(u8, out, "fn neg_idx(p: [*c]const c_int)") != null);
+    // Indexed/addr-taken struct field `items` MUST keep `[*c]c_int`; single-item `owner` refines to `?*struct_Pair`.
+    try testing.expect(std.mem.indexOf(u8, out, "items: [*c]c_int") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "owner: ?*struct_Pair") != null);
+    // `forward_ext` passing to `extern fn` stays compatible (`[*c]c_int`).
+    try testing.expect(std.mem.indexOf(u8, out, "fn forward_ext(p: [*c]c_int) void") != null);
+}
+
+test "phase3: default mode (idiomatic = false) remains 100% backwards-compatible" {
+    const out = try translateSnippet(testing.allocator,
+        \\typedef unsigned char uint8_t;
+        \\typedef unsigned int uint32_t;
+        \\typedef unsigned long size_t;
+        \\struct Point { int x; int y; };
+        \\uint32_t sum_bytes(const uint8_t *data, size_t len) {
+        \\    uint32_t total = 0;
+        \\    for (size_t i = 0; i < len; i++) total += data[i];
+        \\    return total;
+        \\}
+        \\int dot(const struct Point *a, const struct Point *b) {
+        \\    return a->x * b->x + a->y * b->y;
+        \\}
+    , .{ .idiomatic = false });
+    defer testing.allocator.free(out);
+
+    try testing.expect(std.mem.indexOf(u8, out, "pub export fn sum_bytes(arg_data: [*c]const u8, arg_len: usize) u32") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "pub export fn dot(arg_a: [*c]const struct_Point, arg_b: [*c]const struct_Point) c_int") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "[]const u8") == null);
+}
+
+test "phase3: ast.zig renders sentinel_pointer, open slice_expr, and labeled while_capture cleanly" {
+    const ast = @import("ast.zig");
+    var arena_inst = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+
+    const u8_ty = try ast.Node.Tag.type.create(arena, "u8");
+    const sent_ptr = try ast.Node.Tag.sentinel_pointer.create(arena, .{
+        .elem_type = u8_ty,
+        .is_const = true,
+        .is_volatile = false,
+        .is_allowzero = false,
+    });
+    const sent_decl = try ast.Node.Tag.var_simple.create(arena, .{
+        .name = "CStr",
+        .init = sent_ptr,
+    });
+    const open_slice = try ast.Node.Tag.slice_expr.create(arena, .{
+        .lhs = try ast.Node.Tag.identifier.create(arena, "buf"),
+        .start = ast.Node.Tag.one_literal.init(),
+        .end = null,
+    });
+    const while_lbl = try ast.Node.Tag.while_capture.create(arena, .{
+        .label = "loop",
+        .cond = try ast.Node.Tag.identifier.create(arena, "cur"),
+        .capture = "item",
+        .cont_expr = null,
+        .body = ast.Node.Tag.empty_block.init(),
+    });
+    const stmts = try arena.dupe(ast.Node, &.{
+        try ast.Node.Tag.discard.create(arena, .{ .should_skip = false, .take_addr = false, .value = open_slice }),
+        while_lbl,
+    });
+    const body = try ast.Node.Tag.block.create(arena, .{ .label = null, .stmts = stmts });
+    const func = try ast.Node.Tag.func.create(arena, .{
+        .is_pub = true,
+        .is_extern = false,
+        .is_export = false,
+        .is_inline = false,
+        .is_var_args = false,
+        .name = "demo",
+        .linksection_string = null,
+        .explicit_callconv = null,
+        .params = &.{},
+        .return_type = ast.Node.Tag.void_type.init(),
+        .body = body,
+        .alignment = null,
+    });
+
+    const nodes = [_]ast.Node{ sent_decl, func };
+    var zig_ast = try ast.render(testing.allocator, &nodes);
+    defer {
+        testing.allocator.free(zig_ast.source);
+        zig_ast.deinit(testing.allocator);
+    }
+
+    var allocating: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer allocating.deinit();
+    try zig_ast.render(testing.allocator, &allocating.writer, .{});
+    const rendered = try allocating.toOwnedSlice();
+    defer testing.allocator.free(rendered);
+
+    // Must parse with zero syntax errors.
+    const z_src = try testing.allocator.dupeSentinel(u8, rendered, 0);
+    defer testing.allocator.free(z_src);
+    var parsed = try std.zig.Ast.parse(testing.allocator, z_src, .{ .mode = .zig });
+    defer parsed.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), parsed.errors.len);
+
+    try testing.expect(std.mem.indexOf(u8, rendered, "const CStr = [*:0]const u8;") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "buf[1..]") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "loop: while (cur) |item| {}") != null);
+}
+
+test "phase3 (R1-1 & R1-2): ptr-arith deref stays [*c] and void* caller downgrades non-optional param" {
+    const out = try translateSnippet(testing.allocator,
+        \\typedef unsigned long size_t;
+        \\struct Pt { int x; };
+        \\int read_at(const int *p, size_t i) {
+        \\    return *(p + i);
+        \\}
+        \\int sum_inc(const int *p, size_t n) {
+        \\    int s = 0;
+        \\    for (size_t i = 0; i < n; i++) s += *p++;
+        \\    return s;
+        \\}
+        \\int pt_offset(const struct Pt *p, size_t i) {
+        \\    return (p + i)->x;
+        \\}
+        \\int read_val(const int *p) {
+        \\    return *p;
+        \\}
+        \\int from_void(const void *vp) {
+        \\    return read_val(vp);
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    // R1-1: Dereferencing ptr arithmetic (`*(p + i)`, `*p++`, `(p + i)->x`) MUST keep `[*c]`.
+    try testing.expect(std.mem.indexOf(u8, out, "fn read_at(p: [*c]const c_int") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "fn sum_inc(arg_p: [*c]const c_int") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "fn pt_offset(p: [*c]const struct_Pt") != null);
+    // R1-2: `void *` (`?*const anyopaque`) passed to `read_val` MUST downgrade `p` from `*const c_int`.
+    try testing.expect(std.mem.indexOf(u8, out, "fn read_val(p: *const c_int)") == null);
+}
+
+test "phase3 (R1-3 & R1-4): string literals, ptr arith, and value-used assign_expr stay compatible" {
+    const out = try translateSnippet(testing.allocator,
+        \\struct Entry { const char *name; int id; };
+        \\struct Entry table[1] = { { "alpha", 1 } };
+        \\int check_str(void) {
+        \\    const char *s = "hello";
+        \\    if (s != (void*)0) return s[0];
+        \\    return 0;
+        \\}
+        \\int read_one(const int *p) { return *p; }
+        \\int call_read_one(const int *arr, unsigned int i) {
+        \\    return arr[i] + read_one(arr + 1);
+        \\}
+        \\int local_from_arith(const int *arr, unsigned int i) {
+        \\    const int *cur = arr + 1;
+        \\    if (cur != (void*)0) return *cur + arr[i];
+        \\    return 0;
+        \\}
+        \\typedef struct N4 { int v; struct N4 *next; } N4;
+        \\const N4 *ret_assign(const N4 *b, const N4 *c) {
+        \\    const N4 *x = b;
+        \\    if (c != (void*)0) return (x = c);
+        \\    return (void*)0;
+        \\}
+        \\int deref_assign(const N4 *head) {
+        \\    const N4 *cur = head;
+        \\    if (cur != (void*)0) return (cur = cur->next)->v;
+        \\    return 0;
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    // R1-3: String literal / ptr-arith targets MUST stay `[*c]` (not `?*` or `*`).
+    try testing.expect(std.mem.indexOf(u8, out, "name: [*c]const u8") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "const s: [*c]const u8") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "fn read_one(p: [*c]const c_int)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "const cur: [*c]const c_int") != null);
+    // R1-4: Value-used `assign_expr` MUST force `x`, `c`, `cur`, and `N4.next` to `[*c]`.
+    try testing.expect(std.mem.indexOf(u8, out, "fn ret_assign(b: [*c]const N4, c: [*c]const N4)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "next: [*c]struct_N4") != null);
+}
+
+test "phase3 (R1-5 & R1-6): non-sliceable ternary/cast addr-of and bool array index" {
+    const out = try translateSnippet(testing.allocator,
+        \\typedef unsigned char uint8_t;
+        \\typedef unsigned long size_t;
+        \\int sum_b1(const uint8_t *d, size_t n) {
+        \\    int s = 0;
+        \\    for (size_t i = 0; i < n; i++) s += d[i];
+        \\    return s;
+        \\}
+        \\int sum_b2(const uint8_t *d, size_t n) {
+        \\    int s = 0;
+        \\    for (size_t i = 0; i < n; i++) s += d[i];
+        \\    return s;
+        \\}
+        \\int call_ternary_addr(int c, uint8_t x, uint8_t y) {
+        \\    return sum_b1(c ? &x : &y, 1);
+        \\}
+        \\int call_cast_addr(const uint8_t x) {
+        \\    return sum_b2((const uint8_t *)&x, 1);
+        \\}
+        \\int bool_lut(int a, int b) {
+        \\    int lut[2] = { 10, 20 };
+        \\    return lut[a == b];
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    // R1-5: Neither `sum_b1` nor `sum_b2` may refine to a slice.
+    try testing.expect(std.mem.indexOf(u8, out, "fn sum_b1(d: []") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "fn sum_b2(d: []") == null);
+    // R1-6: `lut[a == b]` MUST emit `@intFromBool`, NEVER `@intCast(a == b)`.
+    try testing.expect(std.mem.indexOf(u8, out, "@intFromBool(a == b)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "@intCast(a == b)") == null);
+}
+
+test "phase3 (R1-7): K&R prototypes, asm-demoted callees, and block-scope extern prototypes" {
+    const out = try translateSnippet(testing.allocator,
+        \\typedef unsigned char uint8_t;
+        \\typedef unsigned long size_t;
+        \\int kr_sum();
+        \\int kr_caller(const uint8_t *p, size_t n) {
+        \\    return kr_sum(p, n);
+        \\}
+        \\int kr_sum(const uint8_t *d, size_t len) {
+        \\    int s = 0;
+        \\    for (size_t i = 0; i < len; i++) s += d[i];
+        \\    return s;
+        \\}
+        \\int asm_fn(const uint8_t *d, size_t len) {
+        \\    __asm__("");
+        \\    return len > 0 ? d[0] : 0;
+        \\}
+        \\int asm_caller(const uint8_t *p, size_t n) {
+        \\    return asm_fn(p, n);
+        \\}
+        \\int blk_ext_caller(const uint8_t *p, size_t n) {
+        \\    extern int blk_ext_callee(const uint8_t *d, size_t len);
+        \\    return blk_ext_callee(p, n);
+        \\}
+        \\int blk_ext_callee(const uint8_t *d, size_t len) {
+        \\    int s = 0;
+        \\    for (size_t i = 0; i < len; i++) s += d[i];
+        \\    return s;
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    const asm_call_pos = std.mem.indexOf(u8, out, "fn asm_caller") orelse return error.MissingAsmCaller;
+    const blk_call_pos = std.mem.indexOf(u8, out, "fn blk_ext_caller") orelse return error.MissingBlkCaller;
+    const blk_def_pos = std.mem.indexOf(u8, out, "pub fn blk_ext_callee") orelse return error.MissingBlkDef;
+
+    // `asm_fn` demotes to `extern fn`, so `asm_caller` MUST NOT pass a slice to it.
+    try testing.expect(std.mem.indexOf(u8, out, "extern fn asm_fn") != null);
+    try testing.expect(std.mem.indexOf(u8, out[asm_call_pos..blk_call_pos], "asm_fn(p, n)") != null);
+    // Block-scope `extern` call MUST pass `(p, n)` matching the extern prototype, NOT a single slice.
+    try testing.expect(std.mem.indexOf(u8, out[blk_call_pos..blk_def_pos], "blk_ext_callee(p, n)") != null);
+}
+
+test "phase3 (R1-8): optional capture guards noreturn while, wide-string temps, and comma null-checks" {
+    const out = try translateSnippet(testing.allocator,
+        \\typedef struct N8 { int v; struct N8 *next; } N8;
+        \\int while_noreturn(const N8 *head) {
+        \\    const N8 *cur = head;
+        \\    while (cur != (void*)0) {
+        \\        return cur->v;
+        \\        cur = cur->next;
+        \\    }
+        \\    return 0;
+        \\}
+        \\int if_wide_str(const N8 *p) {
+        \\    if (p != (void*)0)
+        \\        return p->v + (int)L"pos"[0];
+        \\    return 0;
+        \\}
+        \\int if_comma_null(const N8 *p, int *flag) {
+        \\    if (p != (void*)0) {
+        \\        if ((*flag = 1, p)) {
+        \\            return p->v;
+        \\        }
+        \\    }
+        \\    return 0;
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    const wn_pos = std.mem.indexOf(u8, out, "fn while_noreturn") orelse return error.MissingWn;
+    const ws_pos = std.mem.indexOf(u8, out, "fn if_wide_str") orelse return error.MissingWs;
+    const ic_pos = std.mem.indexOf(u8, out, "fn if_comma_null") orelse return error.MissingIc;
+
+    // R1-8a: Noreturn `while` body MUST NOT emit `: (cur = ...)` (unreachable in Zig).
+    try testing.expect(std.mem.indexOf(u8, out[wn_pos..ws_pos], ": (cur =") == null);
+    // R1-8b: Wide string literal temporary declared in `capture_scope` MUST be preserved!
+    try testing.expect(std.mem.indexOf(u8, out[ws_pos..ic_pos], "wide_string_") != null);
+    // R1-8c: Comma expression `(*flag = 1, p)` null-checks `p` -> MUST NOT emit `if (p) |`.
+    try testing.expect(std.mem.indexOf(u8, out[ic_pos..], "if (p) |") == null);
+}
+
+test "phase3 (R1-9 & R1-10): signed-var slice index, &data[len], and complex/atomic demoted structs" {
+    const out = try translateSnippet(testing.allocator,
+        \\typedef unsigned char uint8_t;
+        \\typedef unsigned long size_t;
+        \\int slice_signed_idx(const uint8_t *d, size_t len, int off) {
+        \\    return len > 0 ? d[off] : 0;
+        \\}
+        \\const uint8_t *slice_end_ptr(const uint8_t *d, size_t len) {
+        \\    return &d[len];
+        \\}
+        \\struct HasComplex { _Complex double z; };
+        \\int use_complex(struct HasComplex *p, unsigned int i) {
+        \\    return (p + i) != (void*)0;
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    // R1-9: Signed variable index and `&d[len]` MUST NOT refine to slice.
+    try testing.expect(std.mem.indexOf(u8, out, "fn slice_signed_idx(d: []") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "fn slice_end_ptr(d: []") == null);
+    // R1-10: Struct demoted to `opaque {}` (due to `_Complex`) MUST NOT refine to `[*]`.
+    try testing.expect(std.mem.indexOf(u8, out, "[*]struct_HasComplex") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "?*struct_HasComplex") != null);
+}
+
+test "phase3 (R2-1, R2-2, R2-3): stmt-level value assign, explicit no_op casts, and comptime bool idx/len" {
+    const out = try translateSnippet(testing.allocator,
+        \\typedef unsigned char uint8_t;
+        \\typedef unsigned long size_t;
+        \\typedef struct N2 { int v; struct N2 *next; } N2;
+        \\void sink_n2(const N2 *p);
+        \\void stmt_call_assign(const N2 *b, const N2 *c) {
+        \\    const N2 *x = b;
+        \\    if (c != (void*)0) {
+        \\        sink_n2(x = c);
+        \\    }
+        \\}
+        \\void stmt_arr_assign(const N2 *head) {
+        \\    const N2 *cur = head;
+        \\    if (cur != (void*)0) {
+        \\        (void)(cur = cur->next)[0];
+        \\    }
+        \\}
+        \\struct Entry2 { char *name; int id; };
+        \\struct Entry2 e2 = { (char *)"hello", 1 };
+        \\int read_val2(const int *p) { return *p; }
+        \\int from_void2(const void *vp) { return read_val2((const int *)(const int *)vp); }
+        \\int sum_r2(const uint8_t *d, size_t n) {
+        \\    int s = 0;
+        \\    for (size_t i = 0; i < n; i++) s += d[i];
+        \\    return s;
+        \\}
+        \\int comptime_bool_idx(void) {
+        \\    int lut[2] = { 10, 20 };
+        \\    uint8_t arr[2] = { 3, 4 };
+        \\    return lut[1 == 1] + sum_r2(arr, 1 == 1);
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    // R2-1: `sink_n2(x = c);` and `(cur = cur->next)[0]` use the assignment value -> MUST stay `[*c]`.
+    try testing.expect(std.mem.indexOf(u8, out, "fn stmt_call_assign(b: [*c]const N2, c: [*c]const N2)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "fn stmt_arr_assign(head: [*c]const N2)") != null);
+    // R2-2: Explicit `.no_op` casts on string literal and void* bitcast MUST be peeled.
+    try testing.expect(std.mem.indexOf(u8, out, "name: [*c]u8") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "fn read_val2(p: *const c_int)") == null);
+    // R2-3: Comptime bool comparisons in index and slice-length MUST emit `@intFromBool`.
+    const cb_pos = std.mem.indexOf(u8, out, "fn comptime_bool_idx") orelse return error.MissingCb;
+    try testing.expect(std.mem.indexOf(u8, out[cb_pos..], "lut[@intFromBool(") != null);
+    try testing.expect(std.mem.indexOf(u8, out[cb_pos..], "@intFromBool(") != null);
 }
