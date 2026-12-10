@@ -5,7 +5,7 @@
 Zest is a fork of **Zig 0.17.1** exploring three connected ideas:
 
 - **Static safety checks (`-fzest` / `.zest`)** for memory, initialization, aliasing, ownership, and data races, enforced without lifetime annotations (think rust-like safety).
-- **A native SSA optimizing backend (`ZestSSA`)** that compiles quickly and optimizes both `ReleaseSafe` and `ReleaseFast` code, exploiting the extra guarantees proved by zest.
+- **A native SSA optimising backend (`ZestSSA`)** that compiles quickly and optimises both `ReleaseSafe` and `ReleaseFast` code, exploiting the extra guarantees proved by zest.
 - **Idiomatic C and C++20 translators** (`zig translate-c -fidiomatic` and `zig translate-cpp`) to make migrating existing C and C++ codebases into readable Zig practical.
 
 Plain `.zig` code continues to compile identically to stock Zig 0.17.1.
@@ -293,6 +293,7 @@ Zest stands on the work of many people and projects:
 - **The LLVM and Clang contributors** — Clang's semantic frontend makes `zig translate-cpp` possible without reimplementing a C++20 compiler.
 - **Rust, Cranelift (`regalloc2`), Go, and MoonBit** — whose work on affine ownership, second-class borrows, structured concurrency, and fast SSA register allocation heavily informed the design of `-fzest` and `ZestSSA`.
 - **Ghostty, PDFium, LittleCMS, zlib, libwebp, and libtiff** — real-world codebases used to test and harden Zest's static checker and C/C++ translators.
+- **Gemini Neon** -- awesome model from Google Deepmind.
 
 ---
 
