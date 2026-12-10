@@ -276,10 +276,11 @@ zig test --dep aro -Mroot=lib/compiler/translate-c/idiomatic_test.zig -Maro=lib/
 
 Areas actively being explored or planned next:
 
+- **Laundry mode (`-flaunder`):** An end-to-end C/C++ safety pipeline that translates legacy C and C++ into idiomatic Zig, lifts pointer-walking loops, raw allocations, and uninitialized state into slices, `OwnedSlice`, and `SafeAllocator`, isolates any remaining C ABI boundary into a thin `c_abi.zig` membrane, and verifies the core under `-fzest`.
 - **Structured async:** Cancellation-safe, scope-bound async tasks built on Zig 0.17's `std.Io` and Core Zest's borrow and ownership checks, without function coloring.
 - **Pure-Zig libc:** Moving libc primitives into native, safety-checked Zig to shrink the C trust boundary.
 - **Additional `ZestSSA` targets (`aarch64` / RISC-V):** Extending the target-independent SSA pipeline beyond `x86_64`.
-- **Full-project C++20 migration:** Deeper `translate-cpp` support for concrete inheritance hierarchies, standard containers (`unique_ptr`, `map`, `tuple`), and an optional in-process Clang `ASTConsumer` to bypass JSON serialization when LLVM is linked.
+- **Full-project C++20 migration:** Deeper `translate-cpp` support for concrete inheritance hierarchies, standard containers (`unique_ptr`, `shared_ptr`, `map`), and an optional in-process Clang `ASTConsumer` to bypass JSON serialization when LLVM is linked.
 - **Declarative substrate contracts:** Letting `.zig` substrate libraries declare ownership and write-only buffer contracts directly instead of maintaining a compiler-side `std` allowlist.
 
 ---
