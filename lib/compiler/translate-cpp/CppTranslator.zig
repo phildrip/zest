@@ -206,6 +206,22 @@ pub fn translateDecls(
     };
 }
 
+/// Convenience entry point: translates pre-filtered Clang AST declarations
+/// (from either `ClangAst.streamClangAstDecls` or `ClangAst.extractUserDecls`)
+/// directly to idiomatic Zig.
+pub fn translateParsed(
+    allocator: Allocator,
+    parsed: *const ClangAst.ParsedDecls,
+    source_file: ?[]const u8,
+    options: TranslateOptions,
+) !TranslateResult {
+    var opts = options;
+    opts.decl_files = parsed.decl_files;
+    opts.external_symbols = parsed.external_symbols;
+    if (opts.source_file == null) opts.source_file = source_file;
+    return translateDecls(allocator, parsed.decls, opts);
+}
+
 /// Convenience entry point: extracts user declarations from raw Clang AST JSON
 /// bytes and translates them directly to idiomatic Zig.
 pub fn translateJson(
@@ -216,11 +232,7 @@ pub fn translateJson(
 ) !TranslateResult {
     var parsed = try ClangAst.extractUserDecls(allocator, json_bytes, filter);
     defer parsed.deinit();
-    var opts = options;
-    opts.decl_files = parsed.decl_files;
-    opts.external_symbols = parsed.external_symbols;
-    if (opts.source_file == null) opts.source_file = filter.source_file;
-    return translateDecls(allocator, parsed.decls, opts);
+    return translateParsed(allocator, &parsed, filter.source_file, options);
 }
 
 const EnumConstInfo = struct {

@@ -27,6 +27,14 @@ pub const DumpOptions = struct {
     extra_args: []const []const u8 = &.{},
     /// Path to the `zig` executable. Defaults to `"zig"` resolved via PATH.
     zig_exe: []const u8 = "zig",
+    /// Emit Clang stderr diagnostics via `std.log.err` on failure (default true).
+    /// Tests deliberately triggering `error.ClangFailed` may set this to `false`
+    /// and inspect `stderr_out` instead so Zig's test runner does not fail on
+    /// expected error logs.
+    log_errors: bool = true,
+    /// Optional buffer populated with Clang's (bounded) stderr diagnostic sample
+    /// when `streamClangAstDecls` or `dumpClangAstJson` runs.
+    stderr_out: ?*std.ArrayList(u8) = null,
 };
 
 /// Controls which non-system headers are retained alongside `source_file`
@@ -126,11 +134,42 @@ pub const ParsedDecls = struct {
 
 pub const DumpError = error{
     ClangFailed,
+    ZigBuiltWithoutLlvm,
     OutOfMemory,
 } || std.process.RunError;
 
+/// Builds the `zig c++ -x c++ -std=<ver> -Xclang -ast-dump=json -fsyntax-only`
+/// argv list shared by both buffered (`dumpClangAstJson`) and streaming
+/// (`streamClangAstDecls`) Clang AST drivers.
+fn buildClangAstArgv(
+    allocator: Allocator,
+    options: DumpOptions,
+    std_flag: []const u8,
+) Allocator.Error!std.ArrayList([]const u8) {
+    var argv: std.ArrayList([]const u8) = .empty;
+    errdefer argv.deinit(allocator);
+
+    try argv.ensureTotalCapacity(allocator, 9 + options.extra_args.len);
+    argv.appendSliceAssumeCapacity(&.{
+        options.zig_exe,
+        "c++",
+        "-x",
+        "c++",
+        std_flag,
+        "-Xclang",
+        "-ast-dump=json",
+        "-fsyntax-only",
+    });
+    argv.appendSliceAssumeCapacity(options.extra_args);
+    argv.appendAssumeCapacity(options.source_path);
+    return argv;
+}
+
 /// Runs `zig c++ -x c++ -std=<ver> -Xclang -ast-dump=json -fsyntax-only` on
 /// `options.source_path` and returns the raw stdout JSON bytes.
+///
+/// Prefer `streamClangAstDecls` for live translation so 100–500 MB STL AST dumps
+/// are filtered directly from the pipe without materializing the full JSON in RAM.
 ///
 /// Quirk handled here:
 /// `zig c++` delegates to Clang `-cc1`, where `-Xclang -ast-dump=json` replaces
@@ -143,26 +182,11 @@ pub fn dumpClangAstJson(
     io: Io,
     options: DumpOptions,
 ) DumpError![]u8 {
-    var argv: std.ArrayList([]const u8) = .empty;
-    defer argv.deinit(allocator);
-
     const std_flag = try allocator.print("-std={s}", .{options.std_version});
     defer allocator.free(std_flag);
 
-    try argv.appendSlice(allocator, &.{
-        options.zig_exe,
-        "c++",
-        "-x",
-        "c++",
-        std_flag,
-        "-Xclang",
-        "-ast-dump=json",
-        "-fsyntax-only",
-    });
-    for (options.extra_args) |arg| {
-        try argv.append(allocator, arg);
-    }
-    try argv.append(allocator, options.source_path);
+    var argv = try buildClangAstArgv(allocator, options, std_flag);
+    defer argv.deinit(allocator);
 
     const result = try std.process.run(allocator, io, .{
         .argv = argv.items,
@@ -172,18 +196,50 @@ pub fn dumpClangAstJson(
     defer allocator.free(result.stderr);
     errdefer allocator.free(result.stdout);
 
+    const trimmed = std.mem.trimStart(u8, result.stdout, " \t\r\n");
+    if (options.stderr_out) |out_buf| {
+        try out_buf.appendSlice(allocator, result.stderr);
+    }
+    if (trimmed.len == 0 and isNoLlvmError(result.stderr)) {
+        return error.ZigBuiltWithoutLlvm;
+    }
+
     if (hasRealClangErrors(result.stderr)) {
-        std.log.err("clang failed on {s}:\n{s}", .{ options.source_path, result.stderr });
+        if (options.log_errors) {
+            std.log.err("clang failed on {s}:\n{s}", .{ options.source_path, result.stderr });
+        }
         return error.ClangFailed;
     }
 
-    const trimmed = std.mem.trimStart(u8, result.stdout, " \t\r\n");
     if (trimmed.len == 0 or trimmed[0] != '{') {
-        std.log.err("clang produced no AST JSON for {s}:\n{s}", .{ options.source_path, result.stderr });
+        if (isNoLlvmError(result.stderr)) return error.ZigBuiltWithoutLlvm;
+        if (options.log_errors) {
+            std.log.err("clang produced no AST JSON for {s}:\n{s}", .{ options.source_path, result.stderr });
+        }
         return error.ClangFailed;
     }
 
     return result.stdout;
+}
+
+/// Detects when `zig c++` failed because the invoked `zig` binary was built
+/// without LLVM/Clang extensions (e.g. a `-Dno-llvm` compiler dev build).
+pub fn isNoLlvmError(stderr: []const u8) bool {
+    return std.mem.find(u8, stderr, "ZigCompilerNotBuiltWithLLVMExtensions") != null or
+        std.mem.find(u8, stderr, "aro does not support compiling C") != null or
+        std.mem.find(u8, stderr, "compiler built without LLVM extensions") != null;
+}
+
+/// Returns true if a single stderr line is a genuine Clang diagnostic error,
+/// ignoring Zig's harmless `.o` cache-rename error triggered by `-ast-dump=json`.
+fn lineHasRealClangError(line: []const u8) bool {
+    if (std.mem.find(u8, line, ": error:") != null or
+        std.mem.find(u8, line, ": fatal error:") != null)
+    {
+        if (std.mem.find(u8, line, "failed to rename '") != null) return false;
+        return true;
+    }
+    return false;
 }
 
 /// Returns true if `stderr` contains any genuine Clang diagnostic error,
@@ -191,15 +247,864 @@ pub fn dumpClangAstJson(
 fn hasRealClangErrors(stderr: []const u8) bool {
     var lines = std.mem.splitScalar(u8, stderr, '\n');
     while (lines.next()) |line| {
-        if (std.mem.find(u8, line, ": error:") != null or
-            std.mem.find(u8, line, ": fatal error:") != null)
-        {
-            if (std.mem.find(u8, line, "failed to rename '") != null) continue;
-            return true;
-        }
+        if (lineHasRealClangError(line)) return true;
     }
     return false;
 }
+
+/// Spawns `zig c++ -x c++ -std=<ver> -Xclang -ast-dump=json -fsyntax-only` and
+/// streams its stdout pipe incrementally through `StreamingDeclExtractor` while
+/// concurrently draining stderr via `Io.File.MultiReader` (preventing stderr
+/// pipe deadlocks even on megabytes of Clang warnings).
+///
+/// Why this exists:
+/// Giant C++20 headers (`<vector>`, `<algorithm>`, `<span>`) produce 100–500 MB
+/// of raw Clang AST JSON. Rather than buffering the entire stdout dump in RAM,
+/// we decide at each top-level declaration's `"inner": [` header (~200 bytes)
+/// whether to keep it, index its local-header symbols, or stream-drop its body
+/// in O(1) memory while preserving exact `LastLocFilename` tracking.
+pub fn streamClangAstDecls(
+    allocator: Allocator,
+    io: Io,
+    dump_opts: DumpOptions,
+    filter: FilterOptions,
+) !ParsedDecls {
+    const std_flag = try allocator.print("-std={s}", .{dump_opts.std_version});
+    defer allocator.free(std_flag);
+
+    var argv = try buildClangAstArgv(allocator, dump_opts, std_flag);
+    defer argv.deinit(allocator);
+
+    var child = try std.process.spawn(io, .{
+        .argv = argv.items,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    });
+    defer child.kill(io);
+
+    var multi_reader_buffer: Io.File.MultiReader.Buffer(2) = undefined;
+    var multi_reader: Io.File.MultiReader = undefined;
+    multi_reader.init(allocator, io, multi_reader_buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
+    defer multi_reader.deinit();
+
+    const stdout_reader = multi_reader.reader(0);
+    const stderr_reader = multi_reader.reader(1);
+
+    var extractor: StreamingDeclExtractor = .init(allocator, filter);
+    defer extractor.deinit();
+
+    var stderr_mon: StderrMonitor = .init(allocator);
+    defer stderr_mon.deinit();
+
+    var ast_parse_err: ?anyerror = null;
+    const chunk_reserve: usize = 64 * 1024;
+    while (multi_reader.fill(chunk_reserve, .none)) |_| {
+        const err_bytes = stderr_reader.buffered();
+        if (err_bytes.len > 0) {
+            try stderr_mon.feed(err_bytes);
+            stderr_reader.tossBuffered();
+        }
+        const out_bytes = stdout_reader.buffered();
+        if (out_bytes.len > 0) {
+            if (ast_parse_err == null) {
+                extractor.feed(out_bytes) catch |e| {
+                    // Continue draining stderr + stdout to EOF so we can
+                    // distinguish Clang/no-LLVM failures from truncated JSON.
+                    ast_parse_err = e;
+                };
+            }
+            stdout_reader.tossBuffered();
+        }
+    } else |err| switch (err) {
+        error.EndOfStream => {},
+        else => |e| return e,
+    }
+
+    // Drain any final bytes buffered before EndOfStream.
+    if (stderr_reader.buffered().len > 0) {
+        try stderr_mon.feed(stderr_reader.buffered());
+        stderr_reader.tossBuffered();
+    }
+    if (stdout_reader.buffered().len > 0) {
+        if (ast_parse_err == null) {
+            extractor.feed(stdout_reader.buffered()) catch |e| {
+                ast_parse_err = e;
+            };
+        }
+        stdout_reader.tossBuffered();
+    }
+
+    try multi_reader.checkAnyError();
+    _ = try child.wait(io);
+    try stderr_mon.finish();
+
+    if (dump_opts.stderr_out) |out_buf| {
+        try out_buf.appendSlice(allocator, stderr_mon.sample());
+    }
+
+    if (stderr_mon.has_no_llvm_error and !extractor.saw_inner) {
+        return error.ZigBuiltWithoutLlvm;
+    }
+
+    if (stderr_mon.has_real_error) {
+        if (dump_opts.log_errors) {
+            std.log.err("clang failed on {s}:\n{s}", .{ dump_opts.source_path, stderr_mon.sample() });
+        }
+        return error.ClangFailed;
+    }
+
+    if (ast_parse_err) |e| {
+        if (e == error.OutOfMemory) return error.OutOfMemory;
+        if (!extractor.saw_root_brace) {
+            if (stderr_mon.has_no_llvm_error) return error.ZigBuiltWithoutLlvm;
+            if (dump_opts.log_errors) {
+                std.log.err("clang produced no AST JSON for {s}:\n{s}", .{ dump_opts.source_path, stderr_mon.sample() });
+            }
+            return error.ClangFailed;
+        }
+        if (dump_opts.log_errors) {
+            std.log.err("clang produced malformed AST JSON for {s} ({t}):\n{s}", .{ dump_opts.source_path, e, stderr_mon.sample() });
+        }
+        return error.InvalidAstJson;
+    }
+
+    if (!extractor.saw_root_brace) {
+        if (stderr_mon.has_no_llvm_error) return error.ZigBuiltWithoutLlvm;
+        if (dump_opts.log_errors) {
+            std.log.err("clang produced no AST JSON for {s}:\n{s}", .{ dump_opts.source_path, stderr_mon.sample() });
+        }
+        return error.ClangFailed;
+    }
+
+    return extractor.finish() catch |err| switch (err) {
+        error.InvalidAstJson => {
+            if (dump_opts.log_errors) {
+                std.log.err("clang produced incomplete AST JSON for {s}:\n{s}", .{ dump_opts.source_path, stderr_mon.sample() });
+            }
+            return error.ClangFailed;
+        },
+        else => |e| return e,
+    };
+}
+
+/// Incremental, memory-bounded stderr scanner for Clang subprocesses.
+///
+/// Why this exists:
+/// Noisy C++ headers can emit megabytes of warnings on stderr. Checking each
+/// line as it arrives and capping retained diagnostic text prevents both pipe
+/// deadlocks and unbounded RAM growth while guaranteeing real error lines are
+/// never missed or lost to warning truncation.
+const StderrMonitor = struct {
+    const max_sample_bytes: usize = 64 * 1024;
+    const max_error_tail_bytes: usize = 16 * 1024;
+    const max_line_bytes: usize = 4096;
+
+    allocator: Allocator,
+    line_buf: std.ArrayList(u8) = .empty,
+    sample_buf: std.ArrayList(u8) = .empty,
+    error_tail_buf: std.ArrayList(u8) = .empty,
+    truncated: bool = false,
+    has_real_error: bool = false,
+    has_no_llvm_error: bool = false,
+
+    fn init(allocator: Allocator) StderrMonitor {
+        return .{ .allocator = allocator };
+    }
+
+    fn deinit(self: *StderrMonitor) void {
+        self.line_buf.deinit(self.allocator);
+        self.sample_buf.deinit(self.allocator);
+        self.error_tail_buf.deinit(self.allocator);
+    }
+
+    fn feed(self: *StderrMonitor, bytes: []const u8) Allocator.Error!void {
+        var i: usize = 0;
+        while (i < bytes.len) {
+            if (std.mem.findScalarPos(u8, bytes, i, '\n')) |nl| {
+                try self.appendLineFragment(bytes[i..nl]);
+                try self.flushLine();
+                i = nl + 1;
+            } else {
+                try self.appendLineFragment(bytes[i..]);
+                break;
+            }
+        }
+    }
+
+    fn finish(self: *StderrMonitor) Allocator.Error!void {
+        if (self.line_buf.items.len > 0) {
+            try self.flushLine();
+        }
+        if (self.error_tail_buf.items.len > 0) {
+            try self.sample_buf.appendSlice(self.allocator, self.error_tail_buf.items);
+            self.error_tail_buf.clearRetainingCapacity();
+        }
+    }
+
+    fn sample(self: *const StderrMonitor) []const u8 {
+        return self.sample_buf.items;
+    }
+
+    fn appendLineFragment(self: *StderrMonitor, frag: []const u8) Allocator.Error!void {
+        if (self.line_buf.items.len >= max_line_bytes) return;
+        const room = max_line_bytes - self.line_buf.items.len;
+        const take = @min(frag.len, room);
+        try self.line_buf.appendSlice(self.allocator, frag[0..take]);
+    }
+
+    fn flushLine(self: *StderrMonitor) Allocator.Error!void {
+        const line = self.line_buf.items;
+        const is_no_llvm = isNoLlvmError(line);
+        const is_err = lineHasRealClangError(line);
+        if (is_no_llvm) self.has_no_llvm_error = true;
+        if (is_err) self.has_real_error = true;
+
+        if (!self.truncated and self.sample_buf.items.len + line.len + 1 <= max_sample_bytes) {
+            try self.sample_buf.appendSlice(self.allocator, line);
+            try self.sample_buf.append(self.allocator, '\n');
+        } else {
+            if (!self.truncated) {
+                self.truncated = true;
+                try self.sample_buf.appendSlice(self.allocator, "... (stderr truncated)\n");
+            }
+            if ((is_err or is_no_llvm) and self.error_tail_buf.items.len + line.len + 1 <= max_error_tail_bytes) {
+                try self.error_tail_buf.appendSlice(self.allocator, line);
+                try self.error_tail_buf.append(self.allocator, '\n');
+            }
+        }
+        self.line_buf.clearRetainingCapacity();
+    }
+};
+
+/// Chunk-driven streaming Clang AST JSON filter.
+///
+/// How it avoids buffering 100–500 MB dumps in RAM:
+/// 1. Locates `TranslationUnitDecl.inner` (`[`) in the incoming byte stream.
+/// 2. For each top-level `{ ... }` declaration, buffers only its header fields
+///    up to depth-1 `"inner": [` (~200 bytes) and runs `peekDeclMeta`.
+/// 3. If the declaration is kept (user `.cpp` / paired header) or belongs to a
+///    skipped local project header (for zero-DOM `collectExternalSymbols`), it
+///    buffers that single object, processes it via the shared logic, and
+///    immediately recycles the scratch buffer.
+/// 4. If the declaration is implicit or from a system/STL header (e.g. a 200 MB
+///    `namespace std` block), it discards the scratch buffer immediately and
+///    stream-skips the remainder in O(1) memory while tracking brace depth and
+///    Clang's stateful `LastLocFilename` (ignoring `"includedFrom"`).
+pub const StreamingDeclExtractor = struct {
+    /// Release unusually large `obj_buf` allocations instead of retaining them
+    /// across subsequent tiny declarations.
+    const max_retained_obj_capacity: usize = 4 * 1024 * 1024;
+
+    const Phase = enum {
+        find_root_inner,
+        in_inner_array,
+        buffer_obj,
+        skip_obj,
+        done,
+    };
+
+    const InnerKeyStep = enum { idle, after_inner_key, after_colon };
+    const SkipKeyStep = enum { idle, after_key, after_colon };
+    const SkipKey = enum { none, file, included_from };
+    const SkipStrMode = enum { ignore, key, file_val };
+
+    allocator: Allocator,
+    filter: FilterOptions,
+    arena: std.heap.ArenaAllocator,
+    arena_transferred: bool = false,
+
+    decls: std.ArrayList(std.json.Value) = .empty,
+    decl_files: std.ArrayList(?[]const u8) = .empty,
+    ext_syms: std.ArrayList(ExternalSymbol) = .empty,
+
+    /// Scratch buffer holding at most ONE kept or local-project-header top-level
+    /// declaration object (or the ~200-byte metadata prefix of a skipped decl).
+    obj_buf: std.ArrayList(u8) = .empty,
+    /// Persistent owned copy of Clang's stateful `LastLocFilename` (`cur_file`).
+    cur_file_buf: std.ArrayList(u8) = .empty,
+    has_cur_file: bool = false,
+
+    phase: Phase = .find_root_inner,
+    saw_root_brace: bool = false,
+    saw_inner: bool = false,
+
+    // Shared JSON scanner state across chunk boundaries
+    depth: usize = 0,
+    obj_brace_depth: usize = 0,
+    obj_bracket_depth: usize = 0,
+    in_string: bool = false,
+    escaped: bool = false,
+
+    // Fixed-size key matcher for `"inner"`, `"file"`, and `"includedFrom"`
+    capturing_key: bool = false,
+    key_buf: [16]u8 = undefined,
+    key_len: u8 = 0,
+    key_overflow: bool = false,
+
+    // `find_root_inner` / `buffer_obj` `"inner": [` detector
+    inner_step: InnerKeyStep = .idle,
+    decided_buffer_all: bool = false,
+
+    // `skip_obj` O(1) dropper + `LastLocFilename` tracker
+    included_from_brace_depth: ?usize = null,
+    skip_str_mode: SkipStrMode = .ignore,
+    skip_step: SkipKeyStep = .idle,
+    pending_key: SkipKey = .none,
+
+    pub fn init(allocator: Allocator, filter: FilterOptions) StreamingDeclExtractor {
+        return .{
+            .allocator = allocator,
+            .filter = filter,
+            .arena = std.heap.ArenaAllocator.init(allocator),
+        };
+    }
+
+    pub fn deinit(self: *StreamingDeclExtractor) void {
+        self.obj_buf.deinit(self.allocator);
+        self.cur_file_buf.deinit(self.allocator);
+        if (!self.arena_transferred) {
+            self.arena.deinit();
+        }
+    }
+
+    fn curFile(self: *const StreamingDeclExtractor) ?[]const u8 {
+        if (!self.has_cur_file) return null;
+        return self.cur_file_buf.items;
+    }
+
+    fn setCurFile(self: *StreamingDeclExtractor, path: []const u8) Allocator.Error!void {
+        self.cur_file_buf.clearRetainingCapacity();
+        try self.cur_file_buf.appendSlice(self.allocator, path);
+        self.has_cur_file = true;
+    }
+
+    fn resetObjBuf(self: *StreamingDeclExtractor) void {
+        if (self.obj_buf.capacity > max_retained_obj_capacity) {
+            self.obj_buf.clearAndFree(self.allocator);
+        } else {
+            self.obj_buf.clearRetainingCapacity();
+        }
+    }
+
+    pub fn feed(self: *StreamingDeclExtractor, data: []const u8) !void {
+        var i: usize = 0;
+        while (i < data.len) {
+            switch (self.phase) {
+                .find_root_inner => i = try self.feedFindRootInner(data, i),
+                .in_inner_array => i = try self.feedInInnerArray(data, i),
+                .buffer_obj => i = try self.feedBufferObj(data, i),
+                .skip_obj => i = try self.feedSkipObj(data, i),
+                .done => return,
+            }
+        }
+    }
+
+    pub fn finish(self: *StreamingDeclExtractor) !ParsedDecls {
+        if (self.phase != .done) return error.InvalidAstJson;
+        const arena_alloc = self.arena.allocator();
+        const decls_slice = try self.decls.toOwnedSlice(arena_alloc);
+        const decl_files_slice = try self.decl_files.toOwnedSlice(arena_alloc);
+        const ext_syms_slice = try self.ext_syms.toOwnedSlice(arena_alloc);
+        self.arena_transferred = true;
+        return .{
+            .arena = self.arena,
+            .decls = decls_slice,
+            .decl_files = decl_files_slice,
+            .external_symbols = ext_syms_slice,
+        };
+    }
+
+    fn isWs(c: u8) bool {
+        return c == ' ' or c == '\t' or c == '\r' or c == '\n';
+    }
+
+    fn feedFindRootInner(self: *StreamingDeclExtractor, data: []const u8, start: usize) !usize {
+        var i = start;
+        while (i < data.len) {
+            const c = data[i];
+            if (self.in_string) {
+                i += 1;
+                if (self.escaped) {
+                    self.escaped = false;
+                    self.key_overflow = true;
+                } else if (c == '\\') {
+                    self.escaped = true;
+                    self.key_overflow = true;
+                } else if (c == '"') {
+                    self.in_string = false;
+                    if (self.capturing_key and !self.key_overflow and
+                        std.mem.eql(u8, self.key_buf[0..self.key_len], "inner"))
+                    {
+                        self.inner_step = .after_inner_key;
+                    }
+                    self.capturing_key = false;
+                } else if (self.capturing_key) {
+                    if (self.key_len < self.key_buf.len) {
+                        self.key_buf[self.key_len] = c;
+                        self.key_len += 1;
+                    } else {
+                        self.key_overflow = true;
+                    }
+                }
+                continue;
+            }
+
+            if (self.inner_step == .after_inner_key) {
+                if (isWs(c)) {
+                    i += 1;
+                    continue;
+                }
+                if (c == ':') {
+                    self.inner_step = .after_colon;
+                    i += 1;
+                    continue;
+                }
+                self.inner_step = .idle;
+            } else if (self.inner_step == .after_colon) {
+                if (isWs(c)) {
+                    i += 1;
+                    continue;
+                }
+                if (c == '[') {
+                    self.inner_step = .idle;
+                    self.saw_inner = true;
+                    self.phase = .in_inner_array;
+                    return i + 1;
+                }
+                self.inner_step = .idle;
+            }
+
+            if (!self.saw_root_brace) {
+                if (isWs(c)) {
+                    i += 1;
+                    continue;
+                }
+                if (c != '{') return error.InvalidAstJson;
+                self.saw_root_brace = true;
+                self.depth = 1;
+                i += 1;
+                continue;
+            }
+
+            i += 1;
+            switch (c) {
+                '"' => {
+                    self.in_string = true;
+                    self.escaped = false;
+                    self.capturing_key = (self.depth == 1);
+                    self.key_len = 0;
+                    self.key_overflow = false;
+                },
+                '{', '[' => self.depth += 1,
+                '}', ']' => {
+                    if (self.depth == 0) return error.InvalidAstJson;
+                    self.depth -= 1;
+                },
+                else => {},
+            }
+        }
+        return i;
+    }
+
+    fn feedInInnerArray(self: *StreamingDeclExtractor, data: []const u8, start: usize) !usize {
+        var i = start;
+        while (i < data.len) {
+            const c = data[i];
+            if (isWs(c) or c == ',') {
+                i += 1;
+                continue;
+            }
+            if (c == ']') {
+                self.phase = .done;
+                return i + 1;
+            }
+            if (c != '{') return error.InvalidAstJson;
+
+            self.resetObjBuf();
+            try self.obj_buf.append(self.allocator, '{');
+            self.obj_brace_depth = 1;
+            self.obj_bracket_depth = 0;
+            self.in_string = false;
+            self.escaped = false;
+            self.capturing_key = false;
+            self.key_len = 0;
+            self.key_overflow = false;
+            self.inner_step = .idle;
+            self.decided_buffer_all = false;
+            self.phase = .buffer_obj;
+            return i + 1;
+        }
+        return i;
+    }
+
+    fn feedBufferObj(self: *StreamingDeclExtractor, data: []const u8, start: usize) !usize {
+        var i = start;
+        var copy_start = start;
+
+        while (i < data.len) {
+            if (self.decided_buffer_all) {
+                // Fast SIMD-accelerated path once we know we're buffering this
+                // entire kept or local-project-header declaration object.
+                if (self.in_string) {
+                    if (self.escaped) {
+                        self.escaped = false;
+                        i += 1;
+                    } else if (std.mem.findAnyPos(u8, data, i, "\\\"")) |hit| {
+                        if (data[hit] == '\\') {
+                            self.escaped = true;
+                        } else {
+                            self.in_string = false;
+                        }
+                        i = hit + 1;
+                    } else {
+                        i = data.len;
+                    }
+                    continue;
+                }
+                if (std.mem.findAnyPos(u8, data, i, "\"{}")) |hit| {
+                    const b = data[hit];
+                    i = hit + 1;
+                    switch (b) {
+                        '"' => {
+                            self.in_string = true;
+                            self.escaped = false;
+                        },
+                        '{' => self.obj_brace_depth += 1,
+                        '}' => {
+                            self.obj_brace_depth -= 1;
+                            if (self.obj_brace_depth == 0) {
+                                try self.obj_buf.appendSlice(self.allocator, data[copy_start..i]);
+                                try self.processBufferedDecl(self.obj_buf.items);
+                                self.resetObjBuf();
+                                self.phase = .in_inner_array;
+                                return i;
+                            }
+                        },
+                        else => unreachable,
+                    }
+                } else {
+                    i = data.len;
+                }
+                continue;
+            }
+
+            // Undecided metadata prefix (~first 200 bytes before `"inner": [`).
+            const c = data[i];
+            if (self.in_string) {
+                i += 1;
+                if (self.escaped) {
+                    self.escaped = false;
+                    self.key_overflow = true;
+                } else if (c == '\\') {
+                    self.escaped = true;
+                    self.key_overflow = true;
+                } else if (c == '"') {
+                    self.in_string = false;
+                    if (self.capturing_key and !self.key_overflow and
+                        std.mem.eql(u8, self.key_buf[0..self.key_len], "inner"))
+                    {
+                        self.inner_step = .after_inner_key;
+                    }
+                    self.capturing_key = false;
+                } else if (self.capturing_key) {
+                    if (self.key_len < self.key_buf.len) {
+                        self.key_buf[self.key_len] = c;
+                        self.key_len += 1;
+                    } else {
+                        self.key_overflow = true;
+                    }
+                }
+                continue;
+            }
+
+            if (self.inner_step == .after_inner_key) {
+                if (isWs(c)) {
+                    i += 1;
+                    continue;
+                }
+                if (c == ':') {
+                    self.inner_step = .after_colon;
+                    i += 1;
+                    continue;
+                }
+                self.inner_step = .idle;
+            } else if (self.inner_step == .after_colon) {
+                if (isWs(c)) {
+                    i += 1;
+                    continue;
+                }
+                if (c == '[') {
+                    // Early decision right at depth-1 `"inner": [`!
+                    i += 1;
+                    try self.obj_buf.appendSlice(self.allocator, data[copy_start..i]);
+                    copy_start = i;
+                    self.inner_step = .idle;
+
+                    const meta = peekDeclMeta(self.obj_buf.items);
+                    const effective_file = meta.loc_file orelse self.curFile();
+                    const keep = shouldKeepDecl(meta.is_implicit, effective_file, self.filter);
+                    const index_local = !keep and !meta.is_implicit and
+                        (effective_file != null and isLocalProjectHeader(effective_file.?, self.filter));
+
+                    if (keep or index_local) {
+                        self.decided_buffer_all = true;
+                        self.obj_bracket_depth += 1;
+                        continue;
+                    }
+
+                    // System or implicit decl: update LastLocFilename from the
+                    // header prefix, discard the scratch buffer, and drop the
+                    // rest of the subtree in O(1) memory.
+                    if (findLastNonIncludedFile(self.obj_buf.items)) |last_f| {
+                        try self.setCurFile(last_f);
+                    } else if (meta.loc_file) |lf| {
+                        try self.setCurFile(lf);
+                    }
+                    self.resetObjBuf();
+                    self.included_from_brace_depth = null;
+                    self.skip_str_mode = .ignore;
+                    self.skip_step = .idle;
+                    self.pending_key = .none;
+                    self.phase = .skip_obj;
+                    return i;
+                }
+                self.inner_step = .idle;
+            }
+
+            i += 1;
+            switch (c) {
+                '"' => {
+                    self.in_string = true;
+                    self.escaped = false;
+                    self.capturing_key = (self.obj_brace_depth + self.obj_bracket_depth == 1);
+                    self.key_len = 0;
+                    self.key_overflow = false;
+                },
+                '{' => self.obj_brace_depth += 1,
+                '[' => self.obj_bracket_depth += 1,
+                ']' => {
+                    if (self.obj_bracket_depth > 0) self.obj_bracket_depth -= 1;
+                },
+                '}' => {
+                    self.obj_brace_depth -= 1;
+                    if (self.obj_brace_depth == 0) {
+                        try self.obj_buf.appendSlice(self.allocator, data[copy_start..i]);
+                        try self.processBufferedDecl(self.obj_buf.items);
+                        self.resetObjBuf();
+                        self.phase = .in_inner_array;
+                        return i;
+                    }
+                },
+                else => {},
+            }
+        }
+
+        if (i > copy_start) {
+            try self.obj_buf.appendSlice(self.allocator, data[copy_start..i]);
+        }
+        return i;
+    }
+
+    fn feedSkipObj(self: *StreamingDeclExtractor, data: []const u8, start: usize) !usize {
+        var i = start;
+        while (i < data.len) {
+            if (self.in_string) {
+                switch (self.skip_str_mode) {
+                    .ignore => {
+                        if (self.escaped) {
+                            self.escaped = false;
+                            i += 1;
+                        } else if (std.mem.findAnyPos(u8, data, i, "\\\"")) |hit| {
+                            if (data[hit] == '\\') {
+                                self.escaped = true;
+                            } else {
+                                self.in_string = false;
+                            }
+                            i = hit + 1;
+                        } else {
+                            i = data.len;
+                        }
+                    },
+                    .key => {
+                        const c = data[i];
+                        i += 1;
+                        if (self.escaped) {
+                            self.escaped = false;
+                            self.skip_str_mode = .ignore;
+                        } else if (c == '\\') {
+                            self.escaped = true;
+                            self.skip_str_mode = .ignore;
+                        } else if (c == '"') {
+                            self.in_string = false;
+                            self.skip_str_mode = .ignore;
+                            if (!self.key_overflow) {
+                                const k = self.key_buf[0..self.key_len];
+                                if (std.mem.eql(u8, k, "file")) {
+                                    self.pending_key = .file;
+                                    self.skip_step = .after_key;
+                                } else if (std.mem.eql(u8, k, "includedFrom")) {
+                                    self.pending_key = .included_from;
+                                    self.skip_step = .after_key;
+                                }
+                            }
+                        } else if (self.key_len < self.key_buf.len) {
+                            self.key_buf[self.key_len] = c;
+                            self.key_len += 1;
+                        } else {
+                            // Longer than `"includedFrom"` (12 bytes): flip to
+                            // SIMD `.ignore` for the remainder of the string.
+                            self.key_overflow = true;
+                            self.skip_str_mode = .ignore;
+                        }
+                    },
+                    .file_val => {
+                        if (self.escaped) {
+                            try self.cur_file_buf.append(self.allocator, data[i]);
+                            self.escaped = false;
+                            i += 1;
+                        } else if (std.mem.findAnyPos(u8, data, i, "\\\"")) |hit| {
+                            if (data[hit] == '\\') {
+                                try self.cur_file_buf.appendSlice(self.allocator, data[i .. hit + 1]);
+                                self.escaped = true;
+                            } else {
+                                try self.cur_file_buf.appendSlice(self.allocator, data[i..hit]);
+                                self.in_string = false;
+                                self.skip_str_mode = .ignore;
+                                self.has_cur_file = true;
+                            }
+                            i = hit + 1;
+                        } else {
+                            try self.cur_file_buf.appendSlice(self.allocator, data[i..]);
+                            i = data.len;
+                        }
+                    },
+                }
+                continue;
+            }
+
+            if (self.skip_step == .after_key) {
+                const c = data[i];
+                if (isWs(c)) {
+                    i += 1;
+                    continue;
+                }
+                if (c == ':') {
+                    self.skip_step = .after_colon;
+                    i += 1;
+                    continue;
+                }
+                self.skip_step = .idle;
+                self.pending_key = .none;
+            } else if (self.skip_step == .after_colon) {
+                const c = data[i];
+                if (isWs(c)) {
+                    i += 1;
+                    continue;
+                }
+                if (self.pending_key == .included_from and c == '{') {
+                    self.included_from_brace_depth = self.obj_brace_depth;
+                    self.obj_brace_depth += 1;
+                    self.skip_step = .idle;
+                    self.pending_key = .none;
+                    i += 1;
+                    continue;
+                }
+                if (self.pending_key == .file and c == '"') {
+                    self.in_string = true;
+                    self.escaped = false;
+                    self.skip_str_mode = .file_val;
+                    self.cur_file_buf.clearRetainingCapacity();
+                    self.skip_step = .idle;
+                    self.pending_key = .none;
+                    i += 1;
+                    continue;
+                }
+                self.skip_step = .idle;
+                self.pending_key = .none;
+            }
+
+            if (std.mem.findAnyPos(u8, data, i, "\"{}")) |hit| {
+                const b = data[hit];
+                i = hit + 1;
+                switch (b) {
+                    '"' => {
+                        self.in_string = true;
+                        self.escaped = false;
+                        if (self.included_from_brace_depth == null) {
+                            self.skip_str_mode = .key;
+                            self.key_len = 0;
+                            self.key_overflow = false;
+                        } else {
+                            self.skip_str_mode = .ignore;
+                        }
+                    },
+                    '{' => self.obj_brace_depth += 1,
+                    '}' => {
+                        self.obj_brace_depth -= 1;
+                        if (self.included_from_brace_depth) |ifd| {
+                            if (self.obj_brace_depth == ifd) {
+                                self.included_from_brace_depth = null;
+                            }
+                        }
+                        if (self.obj_brace_depth == 0) {
+                            self.phase = .in_inner_array;
+                            return i;
+                        }
+                    },
+                    else => unreachable,
+                }
+            } else {
+                i = data.len;
+            }
+        }
+        return i;
+    }
+
+    fn processBufferedDecl(self: *StreamingDeclExtractor, obj_slice: []const u8) !void {
+        const arena_alloc = self.arena.allocator();
+        const meta = peekDeclMeta(obj_slice);
+        const effective_file = meta.loc_file orelse self.curFile();
+
+        if (shouldKeepDecl(meta.is_implicit, effective_file, self.filter)) {
+            const parsed = try std.json.parseFromSliceLeaky(
+                std.json.Value,
+                arena_alloc,
+                obj_slice,
+                .{},
+            );
+            try self.decls.append(arena_alloc, parsed);
+            const file_copy: ?[]const u8 = if (effective_file) |ef|
+                try arena_alloc.dupe(u8, ef)
+            else
+                null;
+            try self.decl_files.append(arena_alloc, file_copy);
+        } else if (!meta.is_implicit) {
+            if (effective_file) |ef| {
+                if (isLocalProjectHeader(ef, self.filter)) {
+                    try collectExternalSymbols(
+                        arena_alloc,
+                        &self.ext_syms,
+                        obj_slice,
+                        meta,
+                        ef,
+                        "",
+                        self.filter,
+                        0,
+                    );
+                }
+            }
+        }
+
+        // Update Clang's stateful LastLocFilename AFTER consuming `effective_file`,
+        // because `effective_file` may borrow from `self.cur_file_buf`.
+        if (findLastNonIncludedFile(obj_slice)) |last_f| {
+            try self.setCurFile(last_f);
+        } else if (meta.loc_file) |lf| {
+            try self.setCurFile(lf);
+        }
+    }
+};
 
 /// Streams through Clang's `TranslationUnitDecl.inner` array and parses ONLY
 /// the top-level declarations matching `filter` into `std.json.Value` nodes.
