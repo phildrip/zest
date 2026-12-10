@@ -75,6 +75,10 @@ pub const FilterOptions = struct {
     /// Extra header paths (exact match or path-suffix match, e.g. `"agg_array.h"`)
     /// explicitly included regardless of `header_scope` (`--emit-header`).
     extra_headers: []const []const u8 = &.{},
+    /// When true (`--follow-included-sources`), retain non-system included C/C++
+    /// source files (`.c`/`.cc`/`.cpp`/`.cxx`) alongside `source_file`, supporting
+    /// amalgamated translation units such as `harfbuzz.cc`.
+    follow_included_sources: bool = false,
 };
 
 /// Positional template parameter descriptor recorded during the zero-DOM byte
@@ -1767,6 +1771,8 @@ fn shouldKeepDecl(is_implicit: bool, file_opt: ?[]const u8, filter: FilterOption
     if (std.mem.eql(u8, file, source_file)) return true;
     if (isSystemHeader(file)) return false;
 
+    if (filter.follow_included_sources and isCppSourcePath(file)) return true;
+
     for (filter.extra_headers) |extra| {
         if (matchesExtraHeader(file, extra)) return true;
     }
@@ -1791,14 +1797,35 @@ fn shouldKeepDecl(is_implicit: bool, file_opt: ?[]const u8, filter: FilterOption
     }
 }
 
-/// Returns true if `header_path` is the paired C/C++ header for `source_file`:
-/// same normalized directory, header extension (`.h`/`.hpp`/`.hh`/`.hxx`), and
-/// identical filename stem (e.g. `./foo.h` <-> `foo.cpp`, `core/fxcrt/cfx_bitstream.h`
-/// <-> `core/fxcrt/cfx_bitstream.cpp`).
+/// Returns true when `path` has a C/C++ translation-unit source extension
+/// (`.c`, `.cc`, `.cpp`, `.cxx`, `.C`, `.CC`, `.CPP`, `.CXX`, `.c++`), used by
+/// `--follow-included-sources` to emit amalgamated source includes while still
+/// skipping unrelated headers.
+pub fn isCppSourcePath(path: []const u8) bool {
+    const ext = std.fs.path.extension(std.fs.path.basename(path));
+    return std.mem.eql(u8, ext, ".c") or
+        std.mem.eql(u8, ext, ".cc") or
+        std.mem.eql(u8, ext, ".cpp") or
+        std.mem.eql(u8, ext, ".cxx") or
+        std.mem.eql(u8, ext, ".C") or
+        std.mem.eql(u8, ext, ".CC") or
+        std.mem.eql(u8, ext, ".CPP") or
+        std.mem.eql(u8, ext, ".CXX") or
+        std.mem.eql(u8, ext, ".c++");
+}
+
+/// Returns true if `header_path` is a paired local C/C++ header for `source_file`.
+///
+/// Why directory matching is intentionally relaxed:
+/// Split-directory C++ codebases (e.g. Tesseract `src/ccutil/unichar.cpp` +
+/// `include/tesseract/unichar.h`, HarfBuzz `hb-buffer.cc` + `hb-buffer-private.hh`)
+/// place public/internal headers in separate include trees from their `.cpp`
+/// definitions. Since Clang only parses headers actually `#include`d by the TU,
+/// matching any non-system header whose stem equals `source_file`'s stem (or a
+/// paired suffix like `_inl`/`-inl`/`_private`/`-private`/`_impl`/`-impl`)
+/// retains out-of-line method declarations without dragging in unrelated headers.
 pub fn isPairedHeader(header_path: []const u8, source_file: []const u8) bool {
-    const h_dir = normalizeRelDir(std.fs.path.dirname(header_path) orelse "");
-    const s_dir = normalizeRelDir(std.fs.path.dirname(source_file) orelse "");
-    if (!std.mem.eql(u8, h_dir, s_dir)) return false;
+    if (isSystemHeader(header_path)) return false;
 
     const h_base = std.fs.path.basename(header_path);
     const s_base = std.fs.path.basename(source_file);
@@ -1813,24 +1840,27 @@ pub fn isPairedHeader(header_path: []const u8, source_file: []const u8) bool {
     const h_stem = h_base[0 .. h_base.len - h_ext.len];
     const s_ext = std.fs.path.extension(s_base);
     const s_stem = s_base[0 .. s_base.len - s_ext.len];
-    return h_stem.len > 0 and std.mem.eql(u8, h_stem, s_stem);
-}
+    if (h_stem.len == 0 or s_stem.len == 0) return false;
+    if (std.mem.eql(u8, h_stem, s_stem)) return true;
 
-/// Normalizes a relative directory path by stripping leading `./` prefixes,
-/// collapsing `.` to `""`, and trimming trailing path separators.
-fn normalizeRelDir(raw_dir: []const u8) []const u8 {
-    var d = raw_dir;
-    while (d.len >= 2 and d[0] == '.' and std.fs.path.isSep(d[1])) {
-        d = d[2..];
-        while (d.len > 0 and std.fs.path.isSep(d[0])) {
-            d = d[1..];
+    // Match paired internal/inline header variants (`foo_inl.h`, `foo-private.hh`, etc.).
+    if (h_stem.len > s_stem.len and std.mem.startsWith(u8, h_stem, s_stem)) {
+        const suffix = h_stem[s_stem.len..];
+        const paired_suffixes = [_][]const u8{
+            "_inl",
+            "-inl",
+            "_private",
+            "-private",
+            "_impl",
+            "-impl",
+            "_internal",
+            "-internal",
+        };
+        for (paired_suffixes) |ps| {
+            if (std.mem.eql(u8, suffix, ps)) return true;
         }
     }
-    while (d.len > 1 and std.fs.path.isSep(d[d.len - 1])) {
-        d = d[0 .. d.len - 1];
-    }
-    if (std.mem.eql(u8, d, ".")) return "";
-    return d;
+    return false;
 }
 
 /// Returns true if `file` lies strictly under `dir` at a path-separator boundary
@@ -2256,6 +2286,14 @@ pub fn getAnyInitId(val: std.json.Value) ?[]const u8 {
     const ai = obj.get("anyInit") orelse return null;
     const id = getId(ai);
     return if (id.len > 0) id else null;
+}
+
+/// Extracts `baseInit.qualType` (falling back to `desugaredQualType`) from a
+/// Clang `CXXCtorInitializer` node initializing a base-class subobject.
+pub fn getBaseInitQualType(val: std.json.Value) ?[]const u8 {
+    const obj = getObj(val) orelse return null;
+    const bi = obj.get("baseInit") orelse return null;
+    return getStr(bi, "qualType") orelse getStr(bi, "desugaredQualType");
 }
 
 pub fn getInt(val: std.json.Value, key: []const u8) ?i64 {

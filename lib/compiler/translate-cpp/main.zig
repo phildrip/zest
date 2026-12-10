@@ -30,6 +30,7 @@ pub const usage_text =
     \\  --std=<ver>             C++ standard passed to zig c++ (default: c++20)
     \\  --all-local-headers     Emit all non-system local headers (default: paired header only)
     \\  --main-only             Emit only declarations from the main .cpp file
+    \\  --follow-included-sources Also emit included local .c/.cc/.cpp/.cxx files (amalgamated TUs)
     \\  --emit-header <path>    Also emit declarations from a specific header (repeatable)
     \\  --gtest-shim            Inject lightweight GTest/GMock shims & lift TEST/TEST_F/TEST_P/EXPECT_THAT
     \\  --import <Sym>=<file>   Emit `const Sym = @import("file").Sym;` at top of output
@@ -54,6 +55,9 @@ pub const CliConfig = struct {
     gtest_shim: bool = false,
     auto_imports: bool = false,
     follow_headers: bool = false,
+    /// When true (`--follow-included-sources`), emit non-system included C/C++
+    /// source files (`.c`/`.cc`/`.cpp`/`.cxx`) for amalgamated TUs.
+    follow_included_sources: bool = false,
     zig_exe: []const u8 = "zig",
     /// True when the user explicitly selected `zig_exe` via `--zig-exe`,
     /// `--clang-zig`, or a non-empty `ZEST_CLANG_ZIG` environment variable.
@@ -167,6 +171,8 @@ pub fn parseCliArgs(
             cfg.header_scope = .all_local;
         } else if (std.mem.eql(u8, arg, "--main-only")) {
             cfg.header_scope = .main_only;
+        } else if (std.mem.eql(u8, arg, "--follow-included-sources")) {
+            cfg.follow_included_sources = true;
         } else if (std.mem.eql(u8, arg, "--emit-header")) {
             if (i + 1 >= args.len or args[i + 1].len == 0) {
                 return failArg(arena, err_msg, "--emit-header requires a non-empty header path", .{});
@@ -340,6 +346,7 @@ fn runMain(init: std.process.Init) !void {
                     .include_dirs = cfg.include_dirs,
                     .project_root = cfg.project_root,
                     .extra_headers = cfg.extra_headers,
+                    .follow_included_sources = cfg.follow_included_sources,
                 },
                 .{
                     .io = io,
@@ -387,6 +394,7 @@ fn runMain(init: std.process.Init) !void {
                 .include_dirs = cfg.include_dirs,
                 .project_root = cfg.project_root,
                 .extra_headers = cfg.extra_headers,
+                .follow_included_sources = cfg.follow_included_sources,
             };
             var parsed = try streamDeclsWithLlvmFallback(
                 gpa,
@@ -454,6 +462,7 @@ fn runMain(init: std.process.Init) !void {
         .include_dirs = cfg.include_dirs,
         .project_root = cfg.project_root,
         .extra_headers = cfg.extra_headers,
+        .follow_included_sources = cfg.follow_included_sources,
     };
     const tr_opts: CppTranslator.TranslateOptions = .{
         .io = io,
