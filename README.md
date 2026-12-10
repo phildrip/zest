@@ -1,36 +1,91 @@
 # Zest
 
-**Fail-closed static memory, initialization, aliasing, ownership, and data-race safety checks for Zig.**
+*Fast, safe code, fast.*
 
-Zest is an experimental fork of **Zig 0.17.1** (`zig-bootstrap` / self-hosted compiler) that checks `.zest` files unconditionally and plain `.zig` modules when opted in with **`-fzest`** (or `.zest = true` on a `std.Build.Module` in `build.zig`). The goal is Rust-class memory and concurrency guarantees for application and core logic without lifetime annotations, while keeping plain `.zig` builds 100% compatible with stock Zig.
+Zest is a fork of **Zig 0.17.1** exploring three connected ideas:
+
+- **Static safety checks (`-fzest` / `.zest`)** for memory, initialization, aliasing, ownership, and data races, enforced without lifetime annotations (think rust-like safety).
+- **A native SSA optimizing backend (`ZestSSA`)** that compiles quickly and optimizes both `ReleaseSafe` and `ReleaseFast` code, exploiting the extra guarantees proved by zest.
+- **Idiomatic C and C++20 translators** (`zig translate-c -fidiomatic` and `zig translate-cpp`) to make migrating existing C and C++ codebases into readable Zig practical.
+
+Plain `.zig` code continues to compile identically to stock Zig 0.17.1.
 
 ---
 
-## What Zest Checks
+## Why a fork
 
-1. **Statically enforced at compile time (`src/zest_core.zig` + `src/zest_check.zig`):**
-   - **Use-after-free, double-free, and leaks:** Affine `Owner` state tracking (`OwnedSlice`, `ArrayList`, `MultiArrayList`, `HashMap`, `ArenaAllocator`, `Scope`, etc.) across branches, loops, `try`/error returns, and moves.
-   - **Dangling stack pointers & escaping references:** Returned `Ref`/`View` values must provably originate from parameter 0 (or static literals/`null`/error); refs/views cannot escape into heap, globals, or owner structs.
-   - **Mutable aliasing & iterator invalidation:** Local exclusivity (`alias_conflict`) banning overlapping mutable + mutable/shared borrows (allowing disjoint struct fields, constant indices/slice ranges, `splitAt`, and `copyForwards`).
-   - **Data races:** Bans unsynchronized mutable globals (`var` is only allowed for `std.atomic.Value` or `std.zest.Mutex`) and raw `std.Thread`; `std.zest.Scope.spawn` enforces `Send`/sync-safe arguments; `std.zest.Mutex(T)` fields cannot be accessed outside `withLock`.
-   - **Uninitialized memory reads:** `UninitChecker` rejects reads of `undefined` and uninitialized struct padding across control flow, loops, and out-buffer helpers (`std.zest.OutSlice`, `std.zest.BoundedArray`).
-   - **Raw/unsafe UB & FFI escapes:** Closed AIR instruction allowlist rejects unsafe casts (`@ptrCast` changing pointee, runtime `@ptrFromInt`, `@fieldParentPtr`, non-`Value` `@bitCast`), `[*]T`/`[*c]T`/`*anyopaque`/`allowzero`, untagged bare unions, inline asm, `extern` FFI, `std.posix`/`std.os`/`std.c`, and direct calls to non-Zest user modules.
-2. **Handled by Zig's type system & runtime safety (Debug / ReleaseSafe):**
-   - Non-null `*T` pointers (`allowzero` and runtime `@ptrFromInt(0)` are banned); unwrapping `?*T` (`.?`), slice bounds checks, integer overflow, and active union tag checks remain runtime-checked in Debug/`ReleaseSafe`.
-3. **Outside scope (not prevented):**
-   - Deadlocks, runtime panics/OOM, logic bugs, or unsafe code inside trusted `std` or non-Zest FFI modules.
+Upstream Zig maintains a strict policy against AI-generated or AI-assisted contributions. Zest is developed heavily with AI assistance, and keeping it as a separate fork respects upstream's boundaries while giving us room to experiment freely with static analysis, compiler backends, and migration tooling.
 
-### Concessions vs Unrestricted Zig
+Zest stays close to Zig 0.17.1 at the language and standard-library level (`builtin.zig_version` remains `0.17.1`), so existing Zig packages, `build.zig.zon` manifests, and editor tooling continue to work.
 
-To keep checking small, predictable, and fail-closed without lifetime annotations or whole-program points-to analysis, Zest enforces seven deliberate restrictions:
+---
 
-1. **3-Universe Type Wall (`Value` / `Owner` / `Ref`–`View`):** No `[*]T`, `[*c]T`, `*anyopaque`, `allowzero`, untagged unions, runtime function pointers/`**T`, or structs/unions mixing `Owner` + `Ref`.
-2. **Second-class borrows:** Refs and views (`*T`, `[]T`, view structs) cannot be stored in heap/global/owner structs and cannot be reassigned via `var` bindings.
-3. **Single-source return borrow rule:** Returning a `Ref`/`View` may only borrow from **parameter 0** (or a static literal/`null`/error).
-4. **Structured concurrency & encapsulated locks only:** No raw `std.Thread` or free-floating mutexes — concurrency uses `std.zest.Scope` with `std.zest.Mutex(T).withLock` or `std.atomic.Value`.
-5. **No arbitrary mutable globals:** Module-level `var` is restricted to `std.atomic.Value` or `std.zest.Mutex`.
-6. **Strict module boundary:** Zest modules cannot call `extern`, `std.posix`/`os`/`c`, or non-Zest user modules directly.
-7. **Fail-closed AIR allowlist:** Any AIR op not explicitly allowlisted is rejected by default.
+## Static safety (`-fzest` / `.zest`)
+
+Zest checks `.zest` files unconditionally, and checks plain `.zig` modules when enabled via **`-fzest`** (or `.zest = true` on a `std.Build.Module` in `build.zig`). Unchecked `.zig` modules serve as the explicit boundary for FFI, syscalls, and low-level runtime code.
+
+### What is checked statically?
+
+- **Use-after-free, double-free, and leaks:** Affine ownership tracking for heap owners (`std.zest.OwnedSlice`, `std.ArrayList`, `std.MultiArrayList`, `std.HashMap`, `std.heap.ArenaAllocator`, `std.Io.Writer.Allocating`, `std.zest.Scope`) across branches, loops, error returns, and moves.
+- **Dangling pointers and escaping borrows:** Returned references and views must provably borrow from parameter 0 (or static data/`null`/errors) and cannot be stored in globals, heap containers, or owner structs.
+- **Aliasing and iterator invalidation:** Local exclusivity (`zest.core.alias_conflict`) forbids overlapping mutable borrows while permitting disjoint struct fields, constant indices and slice ranges, `splitAt`, `copyForwards`, `@memmove` on value slices, and read-only `std.Io.Reader.fixed` views. Diagnostics point to the conflict, where the borrow was created, and where it is later used.
+- **Data races:** Mutable module-level `var` is restricted to `std.atomic.Value` and `std.zest.Mutex`. Raw `std.Thread` is disallowed; concurrency goes through `std.zest.Scope` with `Send`/sync checks on spawned arguments, and `std.zest.Mutex(T)` guards its payload behind `withLock`.
+- **Uninitialized memory:** `UninitChecker` tracks definite initialization across control flow, loops, struct padding, and write-only buffers (`std.zest.OutSlice`, `std.zest.BoundedArray`, `std.Io.Writer.fixed`, `std.Io.Reader.readSliceAll`/`readSliceEndian`/`readSliceShort`).
+- **Unsafe escapes:** A fail-closed AIR allowlist rejects raw pointer casts, runtime `@ptrFromInt`, `@fieldParentPtr`, `[*]T`/`[*c]T`/`*anyopaque`/`allowzero`, untagged unions, inline assembly, `extern` declarations, `std.posix`/`std.os`/`std.c`, and unsafe `std.Io` methods that bypass bounds or constness.
+
+### Runtime safety and scope
+
+Non-null `*T` pointers, optional unwraps, slice bounds, integer overflow, and active union tags remain enforced by Zig's Debug and `ReleaseSafe` runtime checks (and are elided by `ZestSSA` where statically proven safe). Deadlocks, out-of-memory or panic aborts, application logic bugs, and code inside trusted `std` or non-Zest FFI modules are outside the static proof.
+
+### Deliberate restrictions
+
+To keep the checker small, predictable, and free of lifetime syntax, Core Zest imposes seven rules:
+
+1. **Three-universe type wall (`Value`, `Owner`, `Ref`/`View`):** No `[*]T`, `[*c]T`, `*anyopaque`, `allowzero`, untagged unions, runtime function pointers, `**T`, recursive pointer cycles, or structs mixing `Owner` and `Ref` fields.
+2. **Second-class borrows:** References and views cannot be stored in heap/owner structs or reassigned through `var` bindings.
+3. **Single-source return borrow:** A returned reference or view may only borrow from parameter 0 (or static literals/`null`/errors).
+4. **Structured concurrency:** Spawned tasks live in `std.zest.Scope`; shared mutable state uses `std.zest.Mutex(T)` or `std.atomic.Value`.
+5. **Restricted mutable globals:** Only `std.atomic.Value` and `std.zest.Mutex`.
+6. **Module boundary:** Core Zest modules cannot call `extern`, OS/C bindings, or non-Zest user modules directly.
+7. **Fail-closed allowlist:** Operations not explicitly allowlisted are rejected by default.
+
+---
+
+## Native Backend (`ZestSSA`)
+
+Zest includes a cross-platform SSA backend (`src/zest_ssa/`, default-on for `x86_64` Release builds) lowered from Zig's AIR:
+
+- Byte-slice SROA and Braun `mem2reg`
+- CFG simplification, jump threading, dominator-tree GVN, and instruction combining
+- Alias analysis, `nocapture` analysis, LICM, and loop unswitching
+- `ReleaseSafe` value-range analysis and bounds-check elimination (`range.zig`)
+- Post-range AVX2 loop auto-vectorization (`vec_loop.zig`)
+- VEX floating-point/FMA lowering, `cmov` if-conversion, and compact jump tables
+- Segmented greedy register allocation with block-boundary splitting, spill-slot reuse, memory-operand folding, and affinity bundles (`regalloc.zig`)
+
+When `-fzest` is active, the static exclusivity and immutability proofs feed directly into `ZestSSA` (enabling `noalias`, cross-call read-only LICM, `nocapture` guarded by `std.zest.Scope`, and overlap-check-free vectorization).
+
+---
+
+## C and C++20 Translation
+
+### `zig translate-c -fidiomatic`
+
+Extends Zig's Aro-based C translator with an opt-in `-fidiomatic` / `--idiomatic` mode (also exposed as `Build.Step.TranslateC.Options.idiomatic`):
+
+- Preserves source comments (`Comments.zig`)
+- Pairs pointer/length arguments into Zig slices (`[]T`, `[]const T`, `?[]T`)
+- Lifts native enums, packed bitfield structs, C89/C99 `for`-ranges, `if`/`while` optional captures, typed `memset`/`memcpy`/`memmove`, and C stdlib calls
+- Lowers forward `goto` to labeled blocks and unstructured backward/cross-case `goto` to Zig 0.17 labeled `switch`
+
+### `zig translate-cpp`
+
+A C++20-to-Zig translator wired into `zig translate-cpp` via `jitCmd`, driven by Clang 22's typed AST (`-fsyntax-only -Xclang -ast-dump=json`) through a streaming pipe filter that discards skipped system and libc++ headers incrementally in constant memory:
+
+- Preserves source comments and merges reopened namespaces
+- Translates classes, constructors/destructors, RAII `defer`, virtual interfaces (VTables), `new[]`/`delete[]` (`Allocator`), lambdas, operator overloads, and common STL / Chromium-style types (`span`, `vector`, `array`, `optional`, `string_view`, `CheckedNumeric`, `CHECK`/`DCHECK`)
+- Maps C++ class templates to Zig `comptime` generic functions and supports multi-file `--auto-imports`, `--out-dir`, and `--follow-headers`
+- Includes `--gtest-shim` to translate GoogleTest and GMock suites (`TEST`, `TEST_F`, `TEST_P`, `EXPECT_*`, `EXPECT_THAT` via a small `comptime` matcher layer) into `zig test` blocks
 
 ---
 
@@ -38,84 +93,208 @@ To keep checking small, predictable, and fail-closed without lifetime annotation
 
 Defined in [lib/std/zest.zig](lib/std/zest.zig):
 
-- `std.zest.OwnedSlice(T)` — affine owned heap slice (`Owner` universe) requiring `deinit` or move
-- `std.zest.Mutex(T)` — lock-bound mutex container; data is only accessible inside `withLock`
-- `std.zest.Scope` / `std.zest.scope` — fixed-capacity structured concurrency scope joining all spawned tasks on exit
-- `std.zest.OutSlice(T)` — safe uninitialized write-then-commit output slice wrapper
-- `std.zest.BoundedArray(T, capacity)` — value-semantics stack-allocated growable array
-- `std.zest.Pool(T, capacity)` / `PoolHandle(T, capacity)` / `Handle(T)` — affine checked object pool
-- `std.zest.pod` — safe byte-reinterpretation helpers (`bytesOf`, `asBytes`, `sliceAsBytes`, `read`, `write`, etc.) without raw `@ptrCast`
-- `std.zest.splitAt` / `splitAtConst` — disjoint mutable/const slice splitting verified by Zest
+- `OwnedSlice(T)` — affine owned heap slice requiring `deinit` or move
+- `Mutex(T)` — data-owning mutex accessed exclusively via `withLock`
+- `Scope` / `scope` — structured concurrency scope joining all spawned tasks on exit
+- `OutSlice(T)` — write-then-commit uninitialized output buffer
+- `BoundedArray(T, capacity)` — stack-allocated growable array with value semantics
+- `Pool(T, capacity)` / `PoolHandle(T, capacity)` / `Handle(T)` — generational handle pool for graph and list structures
+- `pod` — alignment-safe, bounds-checked byte views for plain-old-data types
+- `splitAt` / `splitAtConst` — disjoint slice splitting verified by the borrow checker
+
+### Replacing common unsafe patterns
+
+**Raw heap allocation → `std.zest.OwnedSlice`** (affine ownership enforces `deinit` and prevents double-free or leaks):
+
+```zig
+// Instead of raw alloc.alloc / alloc.free:
+// const buf = try alloc.alloc(u8, 5);
+// defer alloc.free(buf);
+
+var buf = try std.zest.OwnedSlice(u8).init(alloc, 5);
+defer buf.deinit(alloc);
+@memcpy(buf.slice(), "hello");
+```
+
+**Uninitialized scratch buffers → `std.zest.OutSlice` (or `std.Io.Writer.fixed`)** (tracks the initialized prefix without reading `undefined`):
+
+```zig
+// Instead of passing &raw_undef to an unchecked helper and slicing manually:
+var raw: [64]u8 = undefined;
+var out = std.zest.OutSlice(u8).init(&raw);
+try out.appendSlice("ZEST");
+const ready: []const u8 = out.written();
+```
+
+**Byte reinterpretation (`@ptrCast` / `@alignCast`) → `std.zest.pod`** (alignment-safe, bounds-checked, and comptime POD-verified):
+
+```zig
+// Instead of @as(*const Header, @ptrCast(@alignCast(bytes.ptr))).*:
+const Header = extern struct { magic: u32, flags: u32 };
+const hdr = try std.zest.pod.readStruct(Header, bytes, 0);
+```
+
+**Mutating two halves of one slice → `std.zest.splitAt`** (proves the two mutable sub-slices are disjoint):
+
+```zig
+// Instead of taking buf[0..mid] and buf[mid..] as separate mutable borrows:
+const parts = try std.zest.splitAt(u8, buf, buf.len / 2);
+parts.left[0] = parts.right[0];
+```
+
+**Intrusive linked lists and pointer graphs → `std.zest.Pool`** (generational handles avoid recursive pointer cycles and ABA bugs):
+
+```zig
+// Instead of `prev: ?*Node, next: ?*Node`:
+const Node = struct {
+    value: u32,
+    next: std.zest.PoolHandle(Node, 64) = .invalid,
+};
+
+var pool = std.zest.Pool(Node, 64).init();
+const h = try pool.insert(.{ .value = 42 });
+const val = if (pool.get(h)) |n| n.value else 0;
+```
+
+**Raw threads and detached mutexes → `std.zest.Scope` + `std.zest.Mutex`** (tasks always join on scope exit and shared state is only reachable under the lock):
+
+```zig
+// Instead of std.Thread.spawn + an unprotected global/shared var:
+fn addOne(counter: *std.zest.Mutex(u32)) void {
+    const inc = struct {
+        fn run(v: *u32) void { v.* += 1; }
+    }.run;
+    counter.withLock(inc, {});
+}
+
+var counter = std.zest.Mutex(u32).init(0);
+var scope = std.zest.Scope.init();
+defer scope.deinit();
+try scope.spawn(addOne, .{&counter});
+scope.waitAll();
+```
 
 ---
 
-## Quick Usage
+## Versioning
+
+Zest separates its own release version from its upstream Zig compatibility baseline ([src/zest_version.zig](src/zest_version.zig)):
+
+- `zig version`, `builtin.zest_version`, and `builtin.zest_version_string` report Zest's version (`0.1.0+zig.0.17.1` on tagged `zest-*` releases, or `0.1.0-dev.<N>+zig.0.17.1.<sha>` on development commits).
+- `builtin.zig_version` and `zig env`'s `.version` stay at `"0.17.1"` for compatibility with `lib/std`, `build.zig.zon`, and ZLS; `zig env` also prints `.zest_version`.
+
+---
+
+## Usage
 
 ```bash
-# Type-check and safety-check a .zest file (no binary emission)
-zig check path/to/file.zest
+# Version and environment
+./zig-out/bin/zig version
+./zig-out/bin/zig env
 
-# Check plain .zig code with Zest fail-closed safety enabled
-zig test -fno-emit-bin -fzest src/my_core_module.zig
+# Check a .zest file without emitting a binary
+./zig-out/bin/zig check path/to/file.zest
 
-# Machine-readable JSON diagnostics (compatible with IDE / CI tooling)
-zig check --error-format=json path/to/file.zest
+# Check a plain .zig module with -fzest
+./zig-out/bin/zig test -fno-emit-bin -fzest src/core.zig
+
+# Machine-readable JSON diagnostics
+./zig-out/bin/zig check --error-format=json path/to/file.zest
+
+# Idiomatic C -> Zig translation
+./zig-out/bin/zig translate-c -fidiomatic -lc path/to/file.c > out.zig
+
+# Idiomatic C++20 -> Zig translation
+# (If Zest was built without LLVM, pass --zig-exe /path/to/llvm-zig or set ZEST_CLANG_ZIG.)
+./zig-out/bin/zig translate-cpp path/to/file.cpp -I path/to/include -o out.zig
 ```
 
-In `build.zig`, enable Zest on a `std.Build.Module` with `.zest = true`. Modules without `.zest = true` (or passed `-fno-zest`) remain unchecked stock Zig, serving as the audited trust boundary for thin FFI / C-ABI / OS-syscall shells.
+In `build.zig`, set `.zest = true` on any `std.Build.Module` you want checked.
 
 ---
 
 ## Building from Source
 
-Requires Zig `0.17.1` in `PATH`.
+Requires Zig `0.17.1` (or an existing Zest binary) in `PATH`.
 
 ```bash
-# Fast compiler build for running Zest checks cleanly near stock Zig speed
-zig build -Doptimize=ReleaseFast -Dversion-string=0.17.1-zest -Denable-llvm=false -Dno-langref
+# Self-hosted ReleaseFast build (uses the native backend; no -Dversion-string needed)
+zig build -Doptimize=ReleaseFast -Duse-llvm=false -Dno-langref
 
 # Safety-checked compiler build
-zig build -Doptimize=ReleaseSafe -Dversion-string=0.17.1-zest -Denable-llvm=false -Dno-langref
+zig build -Doptimize=ReleaseSafe -Duse-llvm=false -Dno-langref
 
-# Fast development rebuild during compiler work
-zig build -Denable-llvm=false -Dno-langref -Dversion-string=0.17.1-zest
+# Fast development build during compiler work
+zig build -Ddev=x86_64-linux -Duse-llvm=false -Dno-langref
 ```
 
-The resulting compiler binary is `./zig-out/bin/zig`.
+The compiler binary is written to `./zig-out/bin/zig`.
 
 ---
 
-## Running the Test Suite
+## Running the Tests
 
-See [zest-tests/README.md](zest-tests/README.md) for test directives and categories. Run suites sequentially (they share test scratch directories):
+See [zest-tests/README.md](zest-tests/README.md) for test directives and layout. Run suites sequentially:
 
 ```bash
-# Run all 32 compacted compile-pass / compile-fail Zest safety test files (472 checks, ~1.4s)
+# Compile-pass / compile-fail safety corpus (32 files, 509 checks)
 ./zig-out/bin/zig run zest-tests/runner.zig -- --compiler ./zig-out/bin/zig
 
-# Run CLI & module isolation tests (13 tests)
+# CLI, cycle-safety, std.Io soundness, and diagnostic tests (40 tests)
 ./zig-out/bin/zig run zest-tests/runner.zig -- --infra --compiler ./zig-out/bin/zig
 
-# Verify baseline test cases compile cleanly as valid stock Zig 0.17.1
+# Verify baseline cases compile under stock Zig 0.17.1
 ./zig-out/bin/zig run zest-tests/runner.zig -- --verify-baseline
 
-# Fast inner-loop filtering
+# Filtered inner-loop runs
 ./zig-out/bin/zig run zest-tests/runner.zig -- --pass 2
-./zig-out/bin/zig run zest-tests/runner.zig -- --filter mutex
+./zig-out/bin/zig run zest-tests/runner.zig -- --infra --filter reader
+
+# Translator and versioning suites
+zig test lib/compiler/translate-cpp/cpp_test.zig
+zig test --dep aro -Mroot=lib/compiler/translate-c/idiomatic_test.zig -Maro=lib/compiler/aro/aro.zig
+./zig-out/bin/zig test src/zest_version.zig
 ```
 
 ---
 
 ## Codebase Layout
 
-- [src/zest_core.zig](src/zest_core.zig) — Fail-closed Zest static safety checker (3-universe type wall, affine ownership, borrow/aliasing exclusivity, structured concurrency, closed AIR allowlist)
-- [src/zest_check.zig](src/zest_check.zig) — Sema raw-unsafe checks, `UninitChecker` (`AbsVal` definite-initialization pass), JSON diagnostics, and pass orchestration
-- [src/zest_common.zig](src/zest_common.zig) — Shared diagnostics, type/nav inspection, call classifiers, and range math
-- [lib/std/zest.zig](lib/std/zest.zig) — Safe `std.zest` primitives
-- [zest-tests/](zest-tests/) — Compile-pass/compile-fail safety corpus (32 thematic files, 472 checks) and CLI/infrastructure test suite (13 tests)
+- [src/zest_core.zig](src/zest_core.zig) — Static safety checker (type wall, affine ownership, borrow exclusivity, concurrency, AIR allowlist)
+- [src/zest_check.zig](src/zest_check.zig) — Sema raw-unsafe checks, `UninitChecker`, and pass orchestration
+- [src/zest_common.zig](src/zest_common.zig) — Multi-note diagnostics, cycle-safe type walkers, and shared classifiers
+- [src/zest_ssa/](src/zest_ssa/) & [src/zest_opt/](src/zest_opt/) — Native SSA optimizing backend (`ZestSSA`) and AIR pre-passes
+- [src/zest_version.zig](src/zest_version.zig) — Dual-version SemVer resolution
+- [lib/compiler/translate-c/](lib/compiler/translate-c/) — Idiomatic C → Zig translator (`-fidiomatic`)
+- [lib/compiler/translate-cpp/](lib/compiler/translate-cpp/) — Streaming Clang AST C++20 → Zig translator (`zig translate-cpp`)
+- [lib/std/zest.zig](lib/std/zest.zig) — `std.zest` standard library helpers
+- [zest-tests/](zest-tests/) — Safety corpus and infrastructure test runner
 
 ---
 
-## Upstream & License
+## Coming Soon
 
-Forked from **Zig 0.17.1** (`upstream`: `https://codeberg.org/ziglang/zig.git`). Licensed under the **MIT License** — see [LICENSE](LICENSE).
+Areas actively being explored or planned next:
+
+- **Structured async:** Cancellation-safe, scope-bound async tasks built on Zig 0.17's `std.Io` and Core Zest's borrow and ownership checks, without function coloring.
+- **Pure-Zig libc:** Moving libc primitives into native, safety-checked Zig to shrink the C trust boundary.
+- **Additional `ZestSSA` targets (`aarch64` / RISC-V):** Extending the target-independent SSA pipeline beyond `x86_64`.
+- **Full-project C++20 migration:** Deeper `translate-cpp` support for concrete inheritance hierarchies, standard containers (`unique_ptr`, `map`, `tuple`), and an optional in-process Clang `ASTConsumer` to bypass JSON serialization when LLVM is linked.
+- **Declarative substrate contracts:** Letting `.zig` substrate libraries declare ownership and write-only buffer contracts directly instead of maintaining a compiler-side `std` allowlist.
+
+---
+
+## Acknowledgements
+
+Zest stands on the work of many people and projects:
+
+- **Andrew Kelley, the Zig Software Foundation, and the Zig contributors** — for Zig itself, its standard library, its self-hosted compiler architecture, and the Aro C compiler frontend.
+- **The LLVM and Clang contributors** — Clang's semantic frontend makes `zig translate-cpp` possible without reimplementing a C++20 compiler.
+- **Rust, Cranelift (`regalloc2`), Go, and MoonBit** — whose work on affine ownership, second-class borrows, structured concurrency, and fast SSA register allocation heavily informed the design of `-fzest` and `ZestSSA`.
+- **Ghostty, PDFium, LittleCMS, zlib, libwebp, and libtiff** — real-world codebases used to test and harden Zest's static checker and C/C++ translators.
+
+---
+
+## License
+
+Forked from **Zig 0.17.1** (`https://codeberg.org/ziglang/zig.git`). Licensed under the **MIT License** — see [LICENSE](LICENSE).
