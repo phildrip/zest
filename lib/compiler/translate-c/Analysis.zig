@@ -767,6 +767,17 @@ const Walker = struct {
                 for (call.args) |arg| try w.walkNode(arg);
             },
             .builtin_call_expr => |call| {
+                // On targets where C `va_list` is a non-array value (struct on
+                // aarch64/arm/xtensa or `char *`/`void *` on Windows/macOS-arm64/x86),
+                // `transVaArg` takes `&ap`, so mark `ap` as address-taken here so
+                // `-fidiomatic` keeps it mutable `var`.
+                if (call.args.len > 0 and mem.eql(u8, w.tree.tokSlice(call.builtin_tok), "__builtin_va_arg")) {
+                    const ap_lval = switch (call.args[0].get(w.tree)) {
+                        .cast => |c| if (c.kind == .lval_to_rval) c.operand else call.args[0],
+                        else => call.args[0],
+                    };
+                    try w.markLvalue(ap_lval, .addr_taken, node_idx);
+                }
                 for (call.args) |arg| try w.walkNode(arg);
             },
             .builtin_convertvector => |cv| {
@@ -1496,6 +1507,17 @@ fn scanSubtreeNode(
             for (call.args) |arg| scanSubtreeNode(tree, comp, arg, target_decl, usage, in_typeof, skip_nodes);
         },
         .builtin_call_expr => |call| {
+            // Mirror `Walker.walkNode`: `__builtin_va_arg(ap, T)` mutates `ap`
+            // (and takes `&ap` on non-array `va_list` targets).
+            if (call.args.len > 0 and mem.eql(u8, tree.tokSlice(call.builtin_tok), "__builtin_va_arg")) {
+                const ap_lval = switch (call.args[0].get(tree)) {
+                    .cast => |c| if (c.kind == .lval_to_rval) c.operand else call.args[0],
+                    else => call.args[0],
+                };
+                if (findLvalueRootDecl(tree, comp, ap_lval)) |dr| {
+                    if (dr.decl == target_decl) usage.mutated = true;
+                }
+            }
             for (call.args) |arg| scanSubtreeNode(tree, comp, arg, target_decl, usage, in_typeof, skip_nodes);
         },
         .builtin_convertvector => |cv| {
@@ -3961,13 +3983,16 @@ const TuWalker = struct {
         }
     }
 
-    /// Returns true if `body_node` contains constructs that cause `Translator`
-    /// to demote the function to `extern fn` (inline assembly, computed goto /
-    /// label addresses, complex/imaginary ops, va_arg_pack, non-compound
-    /// `switch` body, codegen diagnostics, or an invalid forward-goto plan).
+    /// Returns true when `body_node` must keep C calling convention
+    /// (`keep_c_abi = true`): either because it contains constructs that cause
+    /// `Translator` to demote the function to `extern fn` (inline assembly,
+    /// computed goto / label addresses, complex/imaginary ops, va_arg_pack,
+    /// non-compound `switch` body, codegen diagnostics, or an invalid
+    /// forward-goto plan), or because it lowers `__builtin_va_arg` to Zig's
+    /// `@cVaArg` (which Zig forbids in `callconv(.auto)` functions).
     fn bodyMayDemoteToExtern(w: *TuWalker, body_node: Node.Index) mem.Allocator.Error!bool {
         const flags = scanBodyDemoteFlags(w.tree, body_node);
-        if (flags.always_demotes) return true;
+        if (flags.always_demotes or flags.uses_c_va_arg) return true;
         if (!flags.has_goto) return false;
         var fn_an = try Analysis.analyze(w.gpa, w.tree, w.comp, body_node);
         defer fn_an.deinit(w.gpa);
@@ -7192,6 +7217,11 @@ fn computeEnumVariantNames(
 const BodyDemoteFlags = struct {
     always_demotes: bool = false,
     has_goto: bool = false,
+    /// True when the body calls `__builtin_va_arg` (lowered to `@cVaArg`).
+    /// Zig rejects `@cVaArg` inside `callconv(.auto)` functions (`auto does not
+    /// support var args`), so functions containing `__builtin_va_arg` must
+    /// keep `callconv(.c)` (`keep_c_abi = true`).
+    uses_c_va_arg: bool = false,
 };
 
 fn scanBodyDemoteFlags(tree: *const Tree, node_idx: Node.Index) BodyDemoteFlags {
@@ -7312,8 +7342,21 @@ fn scanBodyDemoteRec(tree: *const Tree, node_idx: Node.Index, flags: *BodyDemote
             for (call.args) |a| scanBodyDemoteRec(tree, a, flags);
         },
         .builtin_call_expr => |call| {
+            if (mem.eql(u8, tree.tokSlice(call.builtin_tok), "__builtin_va_arg")) {
+                flags.uses_c_va_arg = true;
+            }
             for (call.args) |a| scanBodyDemoteRec(tree, a, flags);
         },
+        .struct_init_expr, .array_init_expr => |ci| {
+            for (ci.items) |item| scanBodyDemoteRec(tree, item, flags);
+        },
+        .union_init_expr => |ui| {
+            if (ui.initializer) |init_n| scanBodyDemoteRec(tree, init_n, flags);
+        },
+        .compound_literal_expr => |cl| scanBodyDemoteRec(tree, cl.initializer, flags),
+        .generic_expr => |g| scanBodyDemoteRec(tree, g.chosen, flags),
+        .generic_association_expr => |g| scanBodyDemoteRec(tree, g.expr, flags),
+        .generic_default_expr => |g| scanBodyDemoteRec(tree, g.expr, flags),
         .binary_cond_expr, .cond_expr, .builtin_choose_expr => |c| {
             scanBodyDemoteRec(tree, c.cond, flags);
             scanBodyDemoteRec(tree, c.then_expr, flags);

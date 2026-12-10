@@ -219,6 +219,11 @@ pub const Node = extern union {
         /// std.mem.<fn_name>(args...) or @import("std").mem.<fn_name>(args...)
         std_mem_call,
 
+        /// @cVaArg(ap_ptr, T)
+        c_va_arg,
+        /// `std.lang.VaList` or `@import("std").lang.VaList`
+        std_lang_va_list,
+
         /// __helpers.<name>(argshelper_call)
         helper_call,
         /// __helpers.<name>
@@ -416,6 +421,7 @@ pub const Node = extern union {
                 .memcpy_builtin,
                 .memmove_builtin,
                 .memset_builtin,
+                .c_va_arg,
                 => Payload.BinOp,
 
                 .integer_literal,
@@ -444,6 +450,7 @@ pub const Node = extern union {
                 .@"struct", .@"union", .@"opaque" => Payload.Container,
                 .zig_enum => Payload.ZigEnum,
                 .std_mem_call => Payload.StdMemCall,
+                .std_lang_va_list => Payload.StdLangVaList,
                 .tuple => Payload.TupleInit,
                 .container_init => Payload.ContainerInit,
                 .container_init_dot => Payload.ContainerInitDot,
@@ -836,6 +843,14 @@ pub const Payload = struct {
         },
     };
 
+    /// Reference to Zig's target-specific `std.lang.VaList` type for `@cVaArg`.
+    /// When `use_inline_import` is true (because a C symbol shadows `std`),
+    /// renders `@import("std").lang.VaList` instead of `std.lang.VaList`.
+    pub const StdLangVaList = struct {
+        base: Payload,
+        data: bool,
+    };
+
     pub const TupleInit = struct {
         base: Payload,
         data: []Node,
@@ -1110,6 +1125,10 @@ fn scanPreambleNode(usage: *PreambleUsage, node: Node) void {
             if (!payload.use_inline_import) usage.std = true;
             for (payload.args) |arg| scanPreambleNode(usage, arg);
         },
+        .std_lang_va_list => {
+            const use_inline_import = node.castTag(.std_lang_va_list).?.data;
+            if (!use_inline_import) usage.std = true;
+        },
         .identifier => {
             scanPreambleName(usage, node.castTag(.identifier).?.data);
         },
@@ -1230,6 +1249,7 @@ fn scanPreambleNode(usage: *PreambleUsage, node: Node) void {
         .memcpy_builtin,
         .memmove_builtin,
         .memset_builtin,
+        .c_va_arg,
         => {
             const payload: *const Payload.BinOp = @alignCast(@fieldParentPtr("base", node.ptr_otherwise));
             scanPreambleNode(usage, payload.data.lhs);
@@ -1398,6 +1418,7 @@ pub fn typeNodesEqual(a: Node, b: Node) bool {
     return switch (a_tag) {
         .void_type, .noreturn_type, .@"anytype" => true,
         .type => std.mem.eql(u8, a.castTag(.type).?.data, b.castTag(.type).?.data),
+        .std_lang_va_list => a.castTag(.std_lang_va_list).?.data == b.castTag(.std_lang_va_list).?.data,
         .identifier => std.mem.eql(u8, a.castTag(.identifier).?.data, b.castTag(.identifier).?.data),
         .root_ref => std.mem.eql(u8, a.castTag(.root_ref).?.data, b.castTag(.root_ref).?.data),
         .optional_type => typeNodesEqual(a.castTag(.optional_type).?.data, b.castTag(.optional_type).?.data),
@@ -2221,6 +2242,23 @@ fn renderNode(c: *Context, node: Node) Allocator.Error!NodeIndex {
             };
             return renderCall(c, callee, payload.args);
         },
+        .c_va_arg => {
+            const payload = node.castTag(.c_va_arg).?.data;
+            return renderBuiltinCall(c, "@cVaArg", &.{ payload.lhs, payload.rhs });
+        },
+        .std_lang_va_list => {
+            const use_inline_import = node.castTag(.std_lang_va_list).?.data;
+            if (use_inline_import) {
+                return renderStdImport(c, &.{ "lang", "VaList" });
+            }
+            const std_ident = try c.addNode(.{
+                .tag = .identifier,
+                .main_token = try c.addToken(.identifier, "std"),
+                .data = undefined,
+            });
+            const lang_access = try renderFieldAccess(c, std_ident, "lang");
+            return renderFieldAccess(c, lang_access, "VaList");
+        },
         .const_cast => {
             const payload = node.castTag(.const_cast).?.data;
             return renderBuiltinCall(c, "@constCast", &.{payload});
@@ -2622,6 +2660,22 @@ fn renderNode(c: *Context, node: Node) Allocator.Error!NodeIndex {
                 const res = (try renderNodeOpt(c, stmt)) orelse continue;
                 try addSemicolonIfNeeded(c, stmt);
                 try stmts.append(c.gpa, res);
+            }
+            // `std.zig.Ast.lastToken` requires `.block` / `.block_semicolon` to
+            // have a non-empty `extra_range` (`range.start != range.end`). When
+            // every child in `payload.stmts` rendered to `null` (comments,
+            // warnings, or skipped discards), emit `.block_two` with no
+            // statements so `lastToken` locates the closing `}` instead of
+            // reading past the start of `extra_data`.
+            if (stmts.items.len == 0) {
+                _ = try c.addToken(.r_brace, "}");
+                return c.addNode(.{
+                    .tag = .block_two,
+                    .main_token = l_brace,
+                    .data = .{ .opt_node_and_opt_node = .{
+                        .none, .none,
+                    } },
+                });
             }
             const span = try c.listToSpan(stmts.items);
             _ = try c.addToken(.r_brace, "}");
@@ -3618,6 +3672,8 @@ fn renderNodeGrouped(c: *Context, node: Node) !NodeIndex {
         .memmove_builtin,
         .memset_builtin,
         .std_mem_call,
+        .c_va_arg,
+        .std_lang_va_list,
         .zig_enum,
         .const_cast,
         .volatile_cast,
