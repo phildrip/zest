@@ -7863,3 +7863,498 @@ test "zest-66z Neon R2 (1, 2, 3, 4): std::map operator= (copy/move/self/prvalue)
         return error.ZigTestFailed;
     }
 }
+
+test "zest-7gg: nested struct Self alias disambiguation (2-level, 3-level, same-name, out-of-line methods)" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(work_dir);
+
+    const shim_dir = try std.fmt.allocPrint(allocator, "{s}/shim", .{work_dir});
+    defer allocator.free(shim_dir);
+    try ClangAst.writeGtestShimHeaders(io, shim_dir);
+
+    const cpp_path = try std.fmt.allocPrint(allocator, "{s}/nested_self.cpp", .{work_dir});
+    defer allocator.free(cpp_path);
+    const zig_gen_path = try std.fmt.allocPrint(allocator, "{s}/nested_self.zig", .{work_dir});
+    defer allocator.free(zig_gen_path);
+
+    const cpp_src =
+        \\#include "testing/gtest/include/gtest/gtest.h"
+        \\
+        \\class Outer {
+        \\public:
+        \\    class Inner {
+        \\    public:
+        \\        int val;
+        \\        Inner(int v) : val(v) {}
+        \\        int get() const { return val; }
+        \\        int bump(int d);
+        \\        static Inner make(int v) { return Inner(v); }
+        \\    };
+        \\    int x;
+        \\    Outer(int v) : x(v) {}
+        \\    int getX() const { return x; }
+        \\};
+        \\
+        \\int Outer::Inner::bump(int d) {
+        \\    val += d;
+        \\    return val;
+        \\}
+        \\
+        \\// 3-level nesting + repeated inner class name (`Node::Node`)
+        \\class A {
+        \\public:
+        \\    class B {
+        \\    public:
+        \\        class C {
+        \\        public:
+        \\            int v;
+        \\            C(int init_v) : v(init_v) {}
+        \\            int read() const { return v; }
+        \\            void add(int d) { v += d; }
+        \\        };
+        \\        class B_dup {
+        \\        public:
+        \\            int k;
+        \\            int getK() const { return k; }
+        \\        };
+        \\        int b;
+        \\        int getB() const { return b; }
+        \\    };
+        \\    int a;
+        \\    int getA() const { return a; }
+        \\};
+        \\
+        \\class Root {
+        \\public:
+        \\    class Node {
+        \\    public:
+        \\        class Wrap {
+        \\        public:
+        \\            class Node {
+        \\            public:
+        \\                int z;
+        \\                Node(int v) : z(v) {}
+        \\                int getZ() const { return z; }
+        \\            };
+        \\            int m;
+        \\            int getM() const { return m; }
+        \\        };
+        \\        int w;
+        \\        int getW() const { return w; }
+        \\    };
+        \\    int r;
+        \\    int getR() const { return r; }
+        \\};
+        \\
+        \\TEST(Zest7ggNestedSelf, MultiLevelNestedRecords) {
+        \\    Outer o(10);
+        \\    EXPECT_EQ(10, o.getX());
+        \\    Outer::Inner in = Outer::Inner::make(25);
+        \\    EXPECT_EQ(25, in.get());
+        \\    EXPECT_EQ(30, in.bump(5));
+        \\
+        \\    A::B::C c(7);
+        \\    c.add(35);
+        \\    EXPECT_EQ(42, c.read());
+        \\
+        \\    Root::Node::Wrap::Node rr(99);
+        \\    EXPECT_EQ(99, rr.getZ());
+        \\}
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cpp_path, .data = cpp_src });
+
+    const json_bytes = try ClangAst.dumpClangAstJson(allocator, io, .{
+        .source_path = cpp_path,
+        .extra_args = &.{ "-I", shim_dir },
+    });
+    defer allocator.free(json_bytes);
+
+    const res = try CppTranslator.translateJson(allocator, json_bytes, .{
+        .source_file = cpp_path,
+    }, .{ .io = io });
+    defer res.deinit(allocator);
+
+    try testing.expectEqual(@as(usize, 0), res.parse_error_count);
+    // Top-level records MUST keep `const Self = @This();` for backwards compatibility.
+    try testing.expect(std.mem.find(u8, res.zig_source, "const Self = @This();") != null);
+
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_gen_path, .data = res.zig_source });
+    const run = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "test", "-lc", zig_gen_path },
+    });
+    defer allocator.free(run.stdout);
+    defer allocator.free(run.stderr);
+    if (run.term != .exited or run.term.exited != 0) {
+        std.debug.print("zest-7gg nested Self test failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
+            res.zig_source,
+            run.stderr,
+        });
+        return error.ZigTestFailed;
+    }
+}
+
+test "zest-7gg: enclosing container declaration shadowing (struct methods/types/consts, outer structs, namespaces, out-of-line, range-for, forwarding, _arg)" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(work_dir);
+
+    const shim_dir = try std.fmt.allocPrint(allocator, "{s}/shim", .{work_dir});
+    defer allocator.free(shim_dir);
+    try ClangAst.writeGtestShimHeaders(io, shim_dir);
+
+    const cpp_path = try std.fmt.allocPrint(allocator, "{s}/container_shadow.cpp", .{work_dir});
+    defer allocator.free(cpp_path);
+    const zig_gen_path = try std.fmt.allocPrint(allocator, "{s}/container_shadow.zig", .{work_dir});
+    defer allocator.free(zig_gen_path);
+
+    const cpp_src =
+        \\#include <array>
+        \\#include "testing/gtest/include/gtest/gtest.h"
+        \\
+        \\// 1. LLSQ-style inline + out-of-line method param & local shadowing sibling methods
+        \\class LLSQ {
+        \\public:
+        \\    double m() const { return 1.0; }
+        \\    double c(double m) const;
+        \\    double rms(double m, double c) const;
+        \\    int sum_with_range(const std::array<int, 3>& arr) const {
+        \\        int total = 0;
+        \\        for (int m : arr) {
+        \\            total += m;
+        \\        }
+        \\        return total;
+        \\    }
+        \\};
+        \\
+        \\double LLSQ::c(double m) const {
+        \\    return m + 1.0;
+        \\}
+        \\
+        \\double LLSQ::rms(double m, double c) const {
+        \\    double m_copy = m;
+        \\    double c_val = c;
+        \\    return m_copy + c_val;
+        \\}
+        \\
+        \\// 2. Unichar-style constructor + static method + local + nested class shadowing outer struct decls
+        \\class Unichar {
+        \\public:
+        \\    static constexpr int kMaxLen = 4;
+        \\    enum { kFlag = 7 };
+        \\    int len_stored;
+        \\    Unichar(const char* utf8_str, int len);
+        \\    const char* utf8_str() const { return nullptr; }
+        \\    static int utf8_step(const char* utf8_str) { return utf8_str ? 1 : 0; }
+        \\    int helper() const {
+        \\        int utf8_str = 5;
+        \\        int kMaxLen = 2;
+        \\        int kFlag = 3;
+        \\        return utf8_str + kMaxLen + kFlag;
+        \\    }
+        \\    int x_arg() const { return 11; }
+        \\    int mutate_x(int x) const {
+        \\        x += 1;
+        \\        return x + x_arg();
+        \\    }
+        \\    int nested_block_shadow(int v) const {
+        \\        int acc = v;
+        \\        {
+        \\            int v = 10;
+        \\            acc += v;
+        \\        }
+        \\        return acc;
+        \\    }
+        \\    class Iter {
+        \\    public:
+        \\        int pos;
+        \\        Iter(int p) : pos(p) {}
+        \\        // Shadows BOTH outer `Unichar::utf8_str`, `Unichar::kMaxLen`, AND `Iter::step`!
+        \\        int step(int utf8_str, int kMaxLen) const {
+        \\            int step = pos + utf8_str + kMaxLen;
+        \\            return step;
+        \\        }
+        \\    };
+        \\};
+        \\
+        \\Unichar::Unichar(const char* utf8_str, int len) {
+        \\    if (len < 0) len = 0;
+        \\    len_stored = (utf8_str ? 1 : 0) + len;
+        \\}
+        \\
+        \\// 3. Reopened namespace declaration shadowing
+        \\namespace ns_shadow {
+        \\int ns_helper() { return 100; }
+        \\class Widget {
+        \\public:
+        \\    int compute(int ns_helper, int ns_later) const;
+        \\};
+        \\} // namespace ns_shadow
+        \\
+        \\namespace ns_shadow {
+        \\int ns_later() { return 200; }
+        \\int Widget::compute(int ns_helper, int ns_later) const {
+        \\    return ns_helper + ns_later;
+        \\}
+        \\} // namespace ns_shadow
+        \\
+        \\// 4. Concrete inheritance forwarding method whose Base param shadows Derived method
+        \\class FwdBase {
+        \\public:
+        \\    int base_v;
+        \\    FwdBase(int v) : base_v(v) {}
+        \\    int add_to_base(int bonus) const { return base_v + bonus; }
+        \\};
+        \\
+        \\class FwdDerived : public FwdBase {
+        \\public:
+        \\    FwdDerived(int v) : FwdBase(v) {}
+        \\    int bonus() const { return 50; }
+        \\};
+        \\
+        \\TEST(Zest7ggContainerShadow, AllShadowingCasesCompileAndRun) {
+        \\    LLSQ llsq;
+        \\    EXPECT_EQ(1.0, llsq.m());
+        \\    EXPECT_EQ(4.0, llsq.c(3.0));
+        \\    EXPECT_EQ(7.0, llsq.rms(2.5, 4.5));
+        \\    std::array<int, 3> arr = {10, 20, 30};
+        \\    EXPECT_EQ(60, llsq.sum_with_range(arr));
+        \\
+        \\    Unichar u("a", 3);
+        \\    EXPECT_EQ(4, u.len_stored);
+        \\    EXPECT_EQ(1, Unichar::utf8_step("x"));
+        \\    EXPECT_EQ(0, Unichar::utf8_step(nullptr));
+        \\    EXPECT_EQ(10, u.helper());
+        \\    EXPECT_EQ(17, u.mutate_x(5));
+        \\    EXPECT_EQ(13, u.nested_block_shadow(3));
+        \\    Unichar::Iter it(2);
+        \\    EXPECT_EQ(12, it.step(4, 6));
+        \\
+        \\    ns_shadow::Widget w;
+        \\    EXPECT_EQ(30, w.compute(12, 18));
+        \\
+        \\    FwdDerived d(7);
+        \\    EXPECT_EQ(50, d.bonus());
+        \\    EXPECT_EQ(15, d.add_to_base(8));
+        \\}
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cpp_path, .data = cpp_src });
+
+    const json_bytes = try ClangAst.dumpClangAstJson(allocator, io, .{
+        .source_path = cpp_path,
+        .extra_args = &.{ "-I", shim_dir },
+    });
+    defer allocator.free(json_bytes);
+
+    const res = try CppTranslator.translateJson(allocator, json_bytes, .{
+        .source_file = cpp_path,
+    }, .{ .io = io });
+    defer res.deinit(allocator);
+
+    try testing.expectEqual(@as(usize, 0), res.parse_error_count);
+
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_gen_path, .data = res.zig_source });
+    const run = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "test", "-lc", zig_gen_path },
+    });
+    defer allocator.free(run.stdout);
+    defer allocator.free(run.stderr);
+    if (run.term != .exited or run.term.exited != 0) {
+        std.debug.print("zest-7gg container shadow test failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
+            res.zig_source,
+            run.stderr,
+        });
+        return error.ZigTestFailed;
+    }
+}
+
+test "zest-7gg Neon R1 (1-6): field/Self collision, class template record_stack, shadowed ancestor statics, unnamed arg0, ns nested self-alias, lambda _arg outer local" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(work_dir);
+
+    const shim_dir = try std.fmt.allocPrint(allocator, "{s}/shim", .{work_dir});
+    defer allocator.free(shim_dir);
+    try ClangAst.writeGtestShimHeaders(io, shim_dir);
+
+    const cpp_path = try std.fmt.allocPrint(allocator, "{s}/neon_r1.cpp", .{work_dir});
+    defer allocator.free(cpp_path);
+    const zig_gen_path = try std.fmt.allocPrint(allocator, "{s}/neon_r1.zig", .{work_dir});
+    defer allocator.free(zig_gen_path);
+
+    const cpp_src =
+        \\#include "testing/gtest/include/gtest/gtest.h"
+        \\
+        \\// Finding 1: nested struct field literally named `<Name>Self` must not collide with `const InnerSelf = @This();`
+        \\class FieldCollideOuter {
+        \\public:
+        \\    class Inner {
+        \\    public:
+        \\        int InnerSelf;
+        \\        Inner(int v) : InnerSelf(v) {}
+        \\        int get() const { return InnerSelf; }
+        \\    };
+        \\    int dummy;
+        \\};
+        \\
+        \\// Finding 2: class template referencing own `static constexpr` + reassigned param colliding with `comptime T_arg`
+        \\template <typename T>
+        \\class ShiftBox {
+        \\public:
+        \\    static constexpr int kBias = 10;
+        \\    T val;
+        \\    ShiftBox(T v) : val(v) {}
+        \\    int shifted() const { return static_cast<int>(val) + kBias; }
+        \\};
+        \\
+        \\template <typename T_arg>
+        \\class TParamShadowBox {
+        \\public:
+        \\    T_arg marker;
+        \\    int bump(int T) const {
+        \\        T += 1;
+        \\        return T;
+        \\    }
+        \\};
+        \\
+        \\// Finding 3: nested struct shadowing outer static member const & static method
+        \\class AncestorOuter {
+        \\public:
+        \\    static constexpr int kVal = 10;
+        \\    static int make() { return 7; }
+        \\    class Inner {
+        \\    public:
+        \\        static constexpr int kVal = 20;
+        \\        static int make() { return AncestorOuter::make() + 5; }
+        \\        static int sum_both() { return AncestorOuter::kVal + kVal; }
+        \\    };
+        \\};
+        \\
+        \\// Finding 4: unnamed parameters synthesized as `arg0` colliding with struct method `arg0()` or named param `arg0`
+        \\class UnnamedParamCls {
+        \\public:
+        \\    int arg0() const { return 100; }
+        \\    int bar(int, int x) const { return x + arg0(); }
+        \\    int baz(int, int arg0) const { return arg0 + 1; }
+        \\};
+        \\
+        \\// Finding 5: namespaced nested structs with file-scope `using` alias shadowing outer name
+        \\namespace ns_alias {
+        \\class Outer {
+        \\public:
+        \\    int x;
+        \\    Outer(int v) : x(v) {}
+        \\    class Inner {
+        \\    public:
+        \\        int y;
+        \\        Inner(int v) : y(v) {}
+        \\        int read_outer(const Outer* o) const { return o->x + y; }
+        \\        static Inner make(int v) { return Inner(v); }
+        \\    };
+        \\};
+        \\
+        \\class Node {
+        \\public:
+        \\    int id;
+        \\    Node(int i) : id(i) {}
+        \\    class Wrap {
+        \\    public:
+        \\        class Node {
+        \\        public:
+        \\            int inner_id;
+        \\            Node(int i) : inner_id(i) {}
+        \\            int sum_outer(const ns_alias::Node* outer_n) const { return outer_n->id + inner_id; }
+        \\        };
+        \\    };
+        \\};
+        \\} // namespace ns_alias
+        \\
+        \\using Outer = ns_alias::Outer;
+        \\using Node = ns_alias::Node;
+        \\
+        \\// Finding 6: reassigned lambda parameter `_arg` must not shadow outer function's local `y_arg`
+        \\static int lambda_reassigned_param_outer_local() {
+        \\    int y_arg = 10;
+        \\    auto lam = [](int y) {
+        \\        y += 1;
+        \\        return y;
+        \\    };
+        \\    return y_arg + lam(5);
+        \\}
+        \\
+        \\TEST(Zest7ggNeonR1, AllSixFindings) {
+        \\    // Finding 1
+        \\    FieldCollideOuter::Inner fi(33);
+        \\    EXPECT_EQ(33, fi.get());
+        \\
+        \\    // Finding 2 (verify template compiles cleanly & works when instantiated)
+        \\    ShiftBox<int> sb(5);
+        \\    EXPECT_EQ(15, sb.shifted());
+        \\
+        \\    // Finding 3 (MUST be 30 and 12, NOT 40 or infinite recursion!)
+        \\    EXPECT_EQ(30, AncestorOuter::Inner::sum_both());
+        \\    EXPECT_EQ(12, AncestorOuter::Inner::make());
+        \\
+        \\    // Finding 4
+        \\    UnnamedParamCls up;
+        \\    EXPECT_EQ(107, up.bar(999, 7));
+        \\    EXPECT_EQ(42, up.baz(999, 41));
+        \\
+        \\    // Finding 5
+        \\    ns_alias::Outer o(10);
+        \\    ns_alias::Outer::Inner in = ns_alias::Outer::Inner::make(25);
+        \\    EXPECT_EQ(35, in.read_outer(&o));
+        \\    ns_alias::Node outer_n(100);
+        \\    ns_alias::Node::Wrap::Node inner_n(23);
+        \\    EXPECT_EQ(123, inner_n.sum_outer(&outer_n));
+        \\
+        \\    // Finding 6
+        \\    EXPECT_EQ(16, lambda_reassigned_param_outer_local());
+        \\}
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cpp_path, .data = cpp_src });
+
+    const json_bytes = try ClangAst.dumpClangAstJson(allocator, io, .{
+        .source_path = cpp_path,
+        .extra_args = &.{ "-I", shim_dir },
+    });
+    defer allocator.free(json_bytes);
+
+    const res = try CppTranslator.translateJson(allocator, json_bytes, .{
+        .source_file = cpp_path,
+    }, .{ .io = io });
+    defer res.deinit(allocator);
+
+    try testing.expectEqual(@as(usize, 0), res.parse_error_count);
+    // Finding 2: generic `ShiftBox` template body must NOT emit `ShiftBox.kBias`!
+    try testing.expect(std.mem.find(u8, res.zig_source, "ShiftBox.kBias") == null);
+
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_gen_path, .data = res.zig_source });
+    const run = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "test", "-lc", zig_gen_path },
+    });
+    defer allocator.free(run.stdout);
+    defer allocator.free(run.stderr);
+    if (run.term != .exited or run.term.exited != 0) {
+        std.debug.print("zest-7gg Neon R1 test failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
+            res.zig_source,
+            run.stderr,
+        });
+        return error.ZigTestFailed;
+    }
+}
