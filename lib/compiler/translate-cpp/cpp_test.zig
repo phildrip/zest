@@ -1543,8 +1543,8 @@ test "adversarial R1 (2.3, 3.3, 4.3, 4.4): concrete/non-pure bases, struct memse
     defer allocator.free(res.zig_source);
 
     try testing.expectEqual(@as(usize, 0), res.parse_error_count);
-    // 2.3 checks
-    try testing.expect(std.mem.find(u8, res.zig_source, "TODO(inheritance): concrete base class `ConcreteBase`") != null);
+    // 2.3 checks: concrete base class is embedded as `base: ConcreteBase` (not a pure VTable)
+    try testing.expect(std.mem.find(u8, res.zig_source, "base: ConcreteBase,") != null);
     try testing.expect(std.mem.find(u8, res.zig_source, "pub const VTable") == null);
     // 3.3 struct memset byte fallback check
     try testing.expect(std.mem.find(u8, res.zig_source, "@memset(@as([*]u8, @ptrCast(") != null);
@@ -6637,6 +6637,1228 @@ test "zest-0ih Neon R4 (1, 2, 3): readonly std::equal array decay stays const, b
         std.debug.print("zest-0ih Neon R4 failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
             res.zig_source,
             run.stderr,
+        });
+        return error.ZigTestFailed;
+    }
+}
+
+test "zest-66z (1): concrete base-class inheritance flattening, base ctor init, inherited member/method routing, DerivedToBase casts" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(work_dir);
+
+    const shim_dir = try std.fmt.allocPrint(allocator, "{s}/shim", .{work_dir});
+    defer allocator.free(shim_dir);
+    try ClangAst.writeGtestShimHeaders(io, shim_dir);
+
+    const cpp_path = try std.fmt.allocPrint(allocator, "{s}/wave4_inherit.cpp", .{work_dir});
+    defer allocator.free(cpp_path);
+    const zig_gen_path = try std.fmt.allocPrint(allocator, "{s}/wave4_inherit.zig", .{work_dir});
+    defer allocator.free(zig_gen_path);
+
+    const cpp_src =
+        \\#include "testing/gtest/include/gtest/gtest.h"
+        \\
+        \\class Base {
+        \\public:
+        \\    int x;
+        \\    explicit Base(int v) : x(v) {}
+        \\    int get() const { return x; }
+        \\    void bump(int d) { x += d; }
+        \\};
+        \\
+        \\class Derived : public Base {
+        \\public:
+        \\    int y;
+        \\    Derived(int v, int w) : Base(v), y(w) {}
+        \\    Derived(int v, int w, int extra) : Base(v) {
+        \\        y = w + extra;
+        \\    }
+        \\    int sum() const { return x + get() + y; }
+        \\    void bump_both(int d) {
+        \\        bump(d);
+        \\        y += d;
+        \\    }
+        \\};
+        \\
+        \\class GrandChild : public Derived {
+        \\public:
+        \\    int z;
+        \\    GrandChild(int a, int b, int c) : Derived(a, b), z(c) {}
+        \\    int total() const { return x + y + z + get(); }
+        \\};
+        \\
+        \\struct BaseA {
+        \\    int a;
+        \\    BaseA(int v) : a(v) {}
+        \\    int getA() const { return a; }
+        \\};
+        \\
+        \\struct BaseB {
+        \\    int b;
+        \\    BaseB(int v) : b(v) {}
+        \\    int getB() const { return b; }
+        \\};
+        \\
+        \\struct Combo : public BaseA, public BaseB {
+        \\    int c;
+        \\    Combo(int av, int bv, int cv) : BaseA(av), BaseB(bv), c(cv) {}
+        \\    int all() const { return a + b + c + getA() + getB(); }
+        \\};
+        \\
+        \\static int read_base_ptr(const Base* b) { return b ? b->get() : -1; }
+        \\static int read_base_ref(const Base& b) { return b.get(); }
+        \\static void mut_base_ref(Base& b, int d) { b.bump(d); }
+        \\static int read_a_ptr(const BaseA* pa) { return pa ? pa->getA() : -1; }
+        \\static int read_b_ref(const BaseB& rb) { return rb.getB(); }
+        \\
+        \\TEST(Zest66zInherit, ConcreteSingleMultiAndDeepInheritance) {
+        \\    Derived d(10, 5);
+        \\    EXPECT_EQ(10, d.get());
+        \\    EXPECT_EQ(25, d.sum());
+        \\    d.bump_both(3);
+        \\    EXPECT_EQ(13, d.get());
+        \\    EXPECT_EQ(8, d.y);
+        \\    EXPECT_EQ(34, d.sum());
+        \\    EXPECT_EQ(13, read_base_ptr(&d));
+        \\    EXPECT_EQ(13, read_base_ref(d));
+        \\    mut_base_ref(d, 7);
+        \\    EXPECT_EQ(20, d.get());
+        \\
+        \\    Derived* dp = &d;
+        \\    EXPECT_EQ(20, read_base_ptr(dp));
+        \\    Derived* null_dp = nullptr;
+        \\    EXPECT_EQ(-1, read_base_ptr(null_dp));
+        \\    const Base* bp = static_cast<const Base*>(&d);
+        \\    EXPECT_EQ(20, read_base_ptr(bp));
+        \\    Base sliced = d;
+        \\    EXPECT_EQ(20, sliced.get());
+        \\
+        \\    Derived d2(4, 5, 6);
+        \\    EXPECT_EQ(4, d2.get());
+        \\    EXPECT_EQ(11, d2.y);
+        \\
+        \\    GrandChild gc(2, 3, 4);
+        \\    EXPECT_EQ(2, gc.get());
+        \\    EXPECT_EQ(11, gc.total());
+        \\    EXPECT_EQ(2, read_base_ptr(&gc));
+        \\    EXPECT_EQ(2, read_base_ref(gc));
+        \\
+        \\    Combo combo(10, 20, 30);
+        \\    EXPECT_EQ(10, combo.getA());
+        \\    EXPECT_EQ(20, combo.getB());
+        \\    EXPECT_EQ(90, combo.all());
+        \\    EXPECT_EQ(10, read_a_ptr(&combo));
+        \\    EXPECT_EQ(20, read_b_ref(combo));
+        \\}
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cpp_path, .data = cpp_src });
+
+    const json_bytes = try ClangAst.dumpClangAstJson(allocator, io, .{
+        .source_path = cpp_path,
+        .extra_args = &.{ "-I", shim_dir },
+    });
+    defer allocator.free(json_bytes);
+
+    const res = try CppTranslator.translateJson(allocator, json_bytes, .{
+        .source_file = cpp_path,
+    }, .{ .io = io });
+    defer res.deinit(allocator);
+
+    try testing.expectEqual(@as(usize, 0), res.parse_error_count);
+    try testing.expect(std.mem.find(u8, res.zig_source, "TODO(inheritance)") == null);
+
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_gen_path, .data = res.zig_source });
+    const run = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "test", "-lc", zig_gen_path },
+    });
+    defer allocator.free(run.stdout);
+    defer allocator.free(run.stderr);
+    if (run.term != .exited or run.term.exited != 0) {
+        std.debug.print("zest-66z (1) failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
+            res.zig_source,
+            run.stderr,
+        });
+        return error.ZigTestFailed;
+    }
+}
+
+test "zest-66z (2): user overloaded & conversion operators without raw @\"operator...\" identifiers" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(work_dir);
+
+    const shim_dir = try std.fmt.allocPrint(allocator, "{s}/shim", .{work_dir});
+    defer allocator.free(shim_dir);
+    try ClangAst.writeGtestShimHeaders(io, shim_dir);
+
+    // Skipped external header declaring operator->, operator bool, operator T*, operator+
+    // so we also prove ZERO raw @"operator..." identifiers even when decl_zig_names lacks the ID.
+    const ext_hdr_path = try std.fmt.allocPrint(allocator, "{s}/ext_ops.h", .{work_dir});
+    defer allocator.free(ext_hdr_path);
+    const ext_hdr_src =
+        \\#pragma once
+        \\struct ExtPayload { int val; };
+        \\struct ExtHandle {
+        \\    ExtPayload* p;
+        \\    ExtPayload* operator->() const { return p; }
+        \\    explicit operator bool() const { return p != nullptr; }
+        \\    operator ExtPayload*() const { return p; }
+        \\    ExtHandle operator+(int delta) const { return ExtHandle{ p }; }
+        \\};
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = ext_hdr_path, .data = ext_hdr_src });
+
+    const cpp_path = try std.fmt.allocPrint(allocator, "{s}/wave4_ops.cpp", .{work_dir});
+    defer allocator.free(cpp_path);
+    const zig_gen_path = try std.fmt.allocPrint(allocator, "{s}/wave4_ops.zig", .{work_dir});
+    defer allocator.free(zig_gen_path);
+
+    const cpp_src =
+        \\#include <string>
+        \\#include <vector>
+        \\#include "testing/gtest/include/gtest/gtest.h"
+        \\
+        \\struct Target {
+        \\    int value;
+        \\    int doubled() const { return value * 2; }
+        \\};
+        \\
+        \\struct Handle {
+        \\    Target* ptr;
+        \\    explicit Handle(Target* p) : ptr(p) {}
+        \\    Target* operator->() const { return ptr; }
+        \\    Target& operator*() const { return *ptr; }
+        \\    explicit operator bool() const { return ptr != nullptr; }
+        \\    operator Target*() const { return ptr; }
+        \\};
+        \\
+        \\struct Vec {
+        \\    int x;
+        \\    int y;
+        \\    Vec(int a, int b) : x(a), y(b) {}
+        \\    Vec operator+(const Vec& o) const { return Vec(x + o.x, y + o.y); }
+        \\    Vec operator-(const Vec& o) const { return Vec(x - o.x, y - o.y); }
+        \\    Vec operator*(int s) const { return Vec(x * s, y * s); }
+        \\    bool operator==(const Vec& o) const { return x == o.x && y == o.y; }
+        \\    bool operator!=(const Vec& o) const { return !(*this == o); }
+        \\    bool operator<(const Vec& o) const { return (x + y) < (o.x + o.y); }
+        \\    int operator[](int i) const { return i == 0 ? x : y; }
+        \\    int operator()(int scale) const { return (x + y) * scale; }
+        \\    operator int() const { return x + y; }
+        \\};
+        \\
+        \\static Vec operator/(const Vec& v, int d) {
+        \\    return Vec(v.x / d, v.y / d);
+        \\}
+        \\
+        \\static int take_target_ptr(Target* t) {
+        \\    return t ? t->value : -1;
+        \\}
+        \\
+        \\TEST(Zest66zOps, OverloadedAndConversionOperators) {
+        \\    Target t = {21};
+        \\    Handle h(&t);
+        \\    EXPECT_TRUE(static_cast<bool>(h));
+        \\    EXPECT_EQ(42, h->doubled());
+        \\    EXPECT_EQ(21, (*h).value);
+        \\    EXPECT_EQ(21, take_target_ptr(h));
+        \\
+        \\    Handle empty_h(nullptr);
+        \\    EXPECT_FALSE(static_cast<bool>(empty_h));
+        \\
+        \\    Vec a(3, 4);
+        \\    Vec b(1, 2);
+        \\    Vec c = a + b;
+        \\    EXPECT_TRUE(c == Vec(4, 6));
+        \\    EXPECT_TRUE(c != a);
+        \\    EXPECT_TRUE(b < a);
+        \\    Vec d = c - b;
+        \\    EXPECT_TRUE(d == a);
+        \\    Vec e = a * 2;
+        \\    EXPECT_EQ(6, e[0]);
+        \\    EXPECT_EQ(8, e[1]);
+        \\    Vec f = e / 2;
+        \\    EXPECT_TRUE(f == a);
+        \\    EXPECT_EQ(21, a(3));
+        \\    int total = a;
+        \\    EXPECT_EQ(7, total);
+        \\
+        \\    // Existing STL string lifting (including dereferenced std::string*) stays intact.
+        \\    std::string s = "true";
+        \\    std::string* sp = &s;
+        \\    EXPECT_TRUE(*sp == "true");
+        \\    EXPECT_TRUE(s == "true");
+        \\}
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cpp_path, .data = cpp_src });
+
+    const json_bytes = try ClangAst.dumpClangAstJson(allocator, io, .{
+        .source_path = cpp_path,
+        .extra_args = &.{ "-I", shim_dir },
+    });
+    defer allocator.free(json_bytes);
+
+    const res = try CppTranslator.translateJson(allocator, json_bytes, .{
+        .source_file = cpp_path,
+    }, .{ .io = io });
+    defer res.deinit(allocator);
+
+    try testing.expectEqual(@as(usize, 0), res.parse_error_count);
+    try testing.expect(std.mem.find(u8, res.zig_source, "@\"operator") == null);
+
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_gen_path, .data = res.zig_source });
+    const run = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "test", "-lc", zig_gen_path },
+    });
+    defer allocator.free(run.stdout);
+    defer allocator.free(run.stderr);
+    if (run.term != .exited or run.term.exited != 0) {
+        std.debug.print("zest-66z (2) failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
+            res.zig_source,
+            run.stderr,
+        });
+        return error.ZigTestFailed;
+    }
+
+    // Also verify skipped-header operator calls emit ZERO raw @"operator..." identifiers.
+    const ext_cpp_path = try std.fmt.allocPrint(allocator, "{s}/wave4_ext_ops.cpp", .{work_dir});
+    defer allocator.free(ext_cpp_path);
+    const ext_cpp_src =
+        \\#include "ext_ops.h"
+        \\int use_ext(ExtHandle h) {
+        \\    if (h) {
+        \\        ExtPayload* p = h;
+        \\        ExtHandle h2 = h + 1;
+        \\        return h->val + h2->val + (p ? p->val : 0);
+        \\    }
+        \\    return 0;
+        \\}
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = ext_cpp_path, .data = ext_cpp_src });
+    const ext_json = try ClangAst.dumpClangAstJson(allocator, io, .{
+        .source_path = ext_cpp_path,
+        .extra_args = &.{ "-I", work_dir },
+    });
+    defer allocator.free(ext_json);
+
+    const ext_res = try CppTranslator.translateJson(allocator, ext_json, .{
+        .source_file = ext_cpp_path,
+        .include_dirs = &.{work_dir},
+    }, .{ .io = io });
+    defer ext_res.deinit(allocator);
+
+    try testing.expectEqual(@as(usize, 0), ext_res.parse_error_count);
+    try testing.expect(std.mem.find(u8, ext_res.zig_source, "@\"operator") == null);
+}
+
+test "zest-66z (3): split-directory paired header matching and --follow-included-sources" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const CliMain = @import("main.zig");
+
+    // 3a. Unit checks on split-dir paired headers & system-header rejection.
+    try testing.expect(ClangAst.isPairedHeader("include/tesseract/unichar.h", "src/ccutil/unichar.cpp"));
+    try testing.expect(ClangAst.isPairedHeader("/proj/include/foo/bar_inl.h", "/proj/src/bar.cpp"));
+    try testing.expect(ClangAst.isPairedHeader("/proj/src/hb-buffer-private.hh", "/proj/src/hb-buffer.cc"));
+    try testing.expect(!ClangAst.isPairedHeader("/usr/include/unichar.h", "src/ccutil/unichar.cpp"));
+    try testing.expect(!ClangAst.isPairedHeader("include/tesseract/other.h", "src/ccutil/unichar.cpp"));
+
+    // 3b. CLI flag `--follow-included-sources` parsing.
+    {
+        var arena_state = std.heap.ArenaAllocator.init(allocator);
+        defer arena_state.deinit();
+        var msg: []const u8 = "";
+        const cfg = try CliMain.parseCliArgs(arena_state.allocator(), &.{
+            "translate-cpp",
+            "harfbuzz.cc",
+            "--follow-included-sources",
+        }, null, &msg);
+        try testing.expect(cfg.follow_included_sources);
+    }
+
+    // 3c. End-to-end split-dir paired header (`include/pkg/unichar.h` + `src/util/unichar.cpp`).
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(work_dir);
+
+    const inc_pkg_dir = try std.fmt.allocPrint(allocator, "{s}/include/pkg", .{work_dir});
+    defer allocator.free(inc_pkg_dir);
+    const inc_dir = try std.fmt.allocPrint(allocator, "{s}/include", .{work_dir});
+    defer allocator.free(inc_dir);
+    const src_dir = try std.fmt.allocPrint(allocator, "{s}/src/util", .{work_dir});
+    defer allocator.free(src_dir);
+    const shim_dir = try std.fmt.allocPrint(allocator, "{s}/shim", .{work_dir});
+    defer allocator.free(shim_dir);
+    try Io.Dir.cwd().createDirPath(io, inc_pkg_dir);
+    try Io.Dir.cwd().createDirPath(io, src_dir);
+    try ClangAst.writeGtestShimHeaders(io, shim_dir);
+
+    const hdr_path = try std.fmt.allocPrint(allocator, "{s}/unichar.h", .{inc_pkg_dir});
+    defer allocator.free(hdr_path);
+    const cpp_path = try std.fmt.allocPrint(allocator, "{s}/unichar.cpp", .{src_dir});
+    defer allocator.free(cpp_path);
+    const zig_gen_path = try std.fmt.allocPrint(allocator, "{s}/unichar.zig", .{work_dir});
+    defer allocator.free(zig_gen_path);
+
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = hdr_path,
+        .data =
+        \\#pragma once
+        \\class UniChar {
+        \\public:
+        \\    int code;
+        \\    explicit UniChar(int c);
+        \\    int doubled() const;
+        \\};
+        \\
+        ,
+    });
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = cpp_path,
+        .data =
+        \\#include "pkg/unichar.h"
+        \\#include "testing/gtest/include/gtest/gtest.h"
+        \\
+        \\UniChar::UniChar(int c) : code(c) {}
+        \\int UniChar::doubled() const { return code * 2; }
+        \\
+        \\TEST(Zest66zSplitHeader, OutOfLineMethodsEmitted) {
+        \\    UniChar u(21);
+        \\    EXPECT_EQ(42, u.doubled());
+        \\}
+        \\
+        ,
+    });
+
+    const json_bytes = try ClangAst.dumpClangAstJson(allocator, io, .{
+        .source_path = cpp_path,
+        .extra_args = &.{ "-I", inc_dir, "-I", shim_dir },
+    });
+    defer allocator.free(json_bytes);
+
+    const res = try CppTranslator.translateJson(allocator, json_bytes, .{
+        .source_file = cpp_path,
+        .include_dirs = &.{inc_dir},
+    }, .{ .io = io });
+    defer res.deinit(allocator);
+
+    try testing.expectEqual(@as(usize, 0), res.parse_error_count);
+    try testing.expect(std.mem.find(u8, res.zig_source, "pub const UniChar = struct") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "pub fn doubled(") != null);
+
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_gen_path, .data = res.zig_source });
+    const run = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "test", "-lc", zig_gen_path },
+    });
+    defer allocator.free(run.stdout);
+    defer allocator.free(run.stderr);
+    if (run.term != .exited or run.term.exited != 0) {
+        std.debug.print("zest-66z (3 split header) failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
+            res.zig_source,
+            run.stderr,
+        });
+        return error.ZigTestFailed;
+    }
+
+    // 3d. End-to-end amalgamated TU with `--follow-included-sources`.
+    const amalg_dir = try std.fmt.allocPrint(allocator, "{s}/amalg", .{work_dir});
+    defer allocator.free(amalg_dir);
+    try Io.Dir.cwd().createDirPath(io, amalg_dir);
+    const part_a_path = try std.fmt.allocPrint(allocator, "{s}/part_a.cc", .{amalg_dir});
+    defer allocator.free(part_a_path);
+    const part_b_path = try std.fmt.allocPrint(allocator, "{s}/part_b.cpp", .{amalg_dir});
+    defer allocator.free(part_b_path);
+    const amalg_path = try std.fmt.allocPrint(allocator, "{s}/amalg.cc", .{amalg_dir});
+    defer allocator.free(amalg_path);
+    const amalg_zig_path = try std.fmt.allocPrint(allocator, "{s}/amalg.zig", .{work_dir});
+    defer allocator.free(amalg_zig_path);
+
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = part_a_path,
+        .data = "static int part_a_val() { return 19; }\n",
+    });
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = part_b_path,
+        .data = "static int part_b_val() { return 23; }\n",
+    });
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = amalg_path,
+        .data =
+        \\#include "testing/gtest/include/gtest/gtest.h"
+        \\#include "part_a.cc"
+        \\#include "part_b.cpp"
+        \\
+        \\TEST(Zest66zAmalg, IncludedSourcesEmitted) {
+        \\    EXPECT_EQ(42, part_a_val() + part_b_val());
+        \\}
+        \\
+        ,
+    });
+
+    const amalg_json = try ClangAst.dumpClangAstJson(allocator, io, .{
+        .source_path = amalg_path,
+        .extra_args = &.{ "-I", amalg_dir, "-I", shim_dir },
+    });
+    defer allocator.free(amalg_json);
+
+    // Without follow_included_sources, included .cc/.cpp definitions are omitted.
+    {
+        var parsed_off = try ClangAst.extractUserDecls(allocator, amalg_json, .{
+            .source_file = amalg_path,
+            .follow_included_sources = false,
+        });
+        defer parsed_off.deinit();
+        var saw_part_a = false;
+        for (parsed_off.decls) |d| {
+            if (std.mem.eql(u8, ClangAst.getStr(d, "name") orelse "", "part_a_val")) saw_part_a = true;
+        }
+        try testing.expect(!saw_part_a);
+    }
+
+    // With follow_included_sources = true, included .cc/.cpp definitions ARE emitted and run!
+    const amalg_res = try CppTranslator.translateJson(allocator, amalg_json, .{
+        .source_file = amalg_path,
+        .follow_included_sources = true,
+    }, .{ .io = io });
+    defer amalg_res.deinit(allocator);
+
+    try testing.expectEqual(@as(usize, 0), amalg_res.parse_error_count);
+    try testing.expect(std.mem.find(u8, amalg_res.zig_source, "fn part_a_val(") != null);
+    try testing.expect(std.mem.find(u8, amalg_res.zig_source, "fn part_b_val(") != null);
+
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = amalg_zig_path, .data = amalg_res.zig_source });
+    const run_amalg = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "test", "-lc", amalg_zig_path },
+    });
+    defer allocator.free(run_amalg.stdout);
+    defer allocator.free(run_amalg.stderr);
+    if (run_amalg.term != .exited or run_amalg.term.exited != 0) {
+        std.debug.print("zest-66z (3 amalg) failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
+            amalg_res.zig_source,
+            run_amalg.stderr,
+        });
+        return error.ZigTestFailed;
+    }
+}
+
+test "zest-66z (4): statement & template codegen: no _ = on assignments, comma-op in for continue, dependent template range-for bindings" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(work_dir);
+
+    const shim_dir = try std.fmt.allocPrint(allocator, "{s}/shim", .{work_dir});
+    defer allocator.free(shim_dir);
+    try ClangAst.writeGtestShimHeaders(io, shim_dir);
+
+    const cpp_path = try std.fmt.allocPrint(allocator, "{s}/wave4_stmt_tmpl.cpp", .{work_dir});
+    defer allocator.free(cpp_path);
+    const zig_gen_path = try std.fmt.allocPrint(allocator, "{s}/wave4_stmt_tmpl.zig", .{work_dir});
+    defer allocator.free(zig_gen_path);
+    const zig_harness_path = try std.fmt.allocPrint(allocator, "{s}/wave4_stmt_tmpl_harness.zig", .{work_dir});
+    defer allocator.free(zig_harness_path);
+
+    const cpp_src =
+        \\#include "testing/gtest/include/gtest/gtest.h"
+        \\
+        \\// Uninstantiated FunctionTemplateDecl with dependent +=, auto local, and range-for loop var!
+        \\template <typename T, typename U>
+        \\U sum_slice_with_bias(const T& items, U halfrange) {
+        \\    U acc = 0;
+        \\    acc += halfrange;
+        \\    auto saved = acc;
+        \\    for (auto elem : items) {
+        \\        acc += elem;
+        \\    }
+        \\    return acc + saved;
+        \\}
+        \\
+        \\static int comma_for_continue(int n) {
+        \\    int sum = 0;
+        \\    int a = 0;
+        \\    int b = n * 2;
+        \\    for (; a < n; a = a + 1, b = b - 2) {
+        \\        sum += a + b;
+        \\    }
+        \\    int x = 1;
+        \\    int y = 2;
+        \\    (x = 5, y += 3);
+        \\    (void)(x += 2);
+        \\    return sum + x + y;
+        \\}
+        \\
+        \\TEST(Zest66zStmtTmpl, CommaForContinueAndAssignments) {
+        \\    // a=0,b=8 -> 8; a=1,b=6 -> 7; a=2,b=4 -> 6; a=3,b=2 -> 5 => sum=26; x=7, y=5 => 38
+        \\    EXPECT_EQ(38, comma_for_continue(4));
+        \\}
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cpp_path, .data = cpp_src });
+
+    const json_bytes = try ClangAst.dumpClangAstJson(allocator, io, .{
+        .source_path = cpp_path,
+        .extra_args = &.{ "-I", shim_dir },
+    });
+    defer allocator.free(json_bytes);
+
+    const res = try CppTranslator.translateJson(allocator, json_bytes, .{
+        .source_file = cpp_path,
+    }, .{ .io = io });
+    defer res.deinit(allocator);
+
+    try testing.expectEqual(@as(usize, 0), res.parse_error_count);
+    // Must never emit `_ = ... += ...` or drop template range-for binding to `|_|`.
+    try testing.expect(std.mem.find(u8, res.zig_source, "_ = acc +=") == null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "_ = x +=") == null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "|elem|") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "|_|") == null);
+    // Comma-operator continue clause must emit plain assignments, not `blk_N: { a = ...; break :blk_N a; }`.
+    try testing.expect(std.mem.find(u8, res.zig_source, "break :blk_") == null);
+
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_gen_path, .data = res.zig_source });
+
+    // Also compile & execute the generic `sum_slice_with_bias` function via a harness!
+    const harness_src =
+        \\const std = @import("std");
+        \\const gen = @import("wave4_stmt_tmpl.zig");
+        \\test {
+        \\    _ = gen;
+        \\    const arr = [_]i32{ 1, 2, 3, 4 };
+        \\    const slice: []const i32 = &arr;
+        \\    const got = gen.sum_slice_with_bias([]const i32, i32, &slice, 5);
+        \\    // acc starts 5, saved=5, +1+2+3+4 = 15, return 15 + 5 = 20
+        \\    try std.testing.expectEqual(@as(i32, 20), got);
+        \\    const got_arr = gen.sum_slice_with_bias([4]i32, i32, &arr, 5);
+        \\    try std.testing.expectEqual(@as(i32, 20), got_arr);
+        \\}
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_harness_path, .data = harness_src });
+
+    const run = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "test", "-lc", zig_harness_path },
+    });
+    defer allocator.free(run.stdout);
+    defer allocator.free(run.stderr);
+    if (run.term != .exited or run.term.exited != 0) {
+        std.debug.print("zest-66z (4) failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
+            res.zig_source,
+            run.stderr,
+        });
+        return error.ZigTestFailed;
+    }
+}
+
+test "zest-66z (5): anonymous callable functor globals and std::map / std::unordered_map lifting" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(work_dir);
+
+    const shim_dir = try std.fmt.allocPrint(allocator, "{s}/shim", .{work_dir});
+    defer allocator.free(shim_dir);
+    try ClangAst.writeGtestShimHeaders(io, shim_dir);
+
+    const cpp_path = try std.fmt.allocPrint(allocator, "{s}/wave4_functor_map.cpp", .{work_dir});
+    defer allocator.free(cpp_path);
+    const zig_gen_path = try std.fmt.allocPrint(allocator, "{s}/wave4_functor_map.zig", .{work_dir});
+    defer allocator.free(zig_gen_path);
+
+    const cpp_src =
+        \\#include <map>
+        \\#include <unordered_map>
+        \\#include <string>
+        \\#include "testing/gtest/include/gtest/gtest.h"
+        \\
+        \\static constexpr struct {
+        \\    int operator()(int a, int b) const { return a > b ? a : b; }
+        \\} hb_max{};
+        \\
+        \\static constexpr struct {
+        \\    int bias;
+        \\    int operator()(int x) const { return x + bias; }
+        \\} add_ten{10};
+        \\
+        \\TEST(Zest66zFunctorMap, AnonFunctorsAndStdMaps) {
+        \\    EXPECT_EQ(9, hb_max(3, 9));
+        \\    EXPECT_EQ(12, hb_max(12, 4));
+        \\    EXPECT_EQ(15, add_ten(5));
+        \\
+        \\    std::map<int, int> m;
+        \\    EXPECT_TRUE(m.empty());
+        \\    m[1] = 10;
+        \\    m[2] = 20;
+        \\    m.insert({2, 999}); // existing key must not overwrite
+        \\    m.insert({3, 30});
+        \\    EXPECT_FALSE(m.empty());
+        \\    EXPECT_EQ(3u, m.size());
+        \\    EXPECT_TRUE(m.contains(1));
+        \\    EXPECT_FALSE(m.contains(99));
+        \\    EXPECT_EQ(1u, m.count(2));
+        \\    EXPECT_EQ(0u, m.count(99));
+        \\    EXPECT_EQ(10, m[1]);
+        \\    EXPECT_EQ(20, m[2]);
+        \\    EXPECT_EQ(30, m[3]);
+        \\    m.erase(2);
+        \\    EXPECT_EQ(2u, m.size());
+        \\    EXPECT_FALSE(m.contains(2));
+        \\    m.clear();
+        \\    EXPECT_TRUE(m.empty());
+        \\
+        \\    std::unordered_map<std::string, int> sm;
+        \\    sm["alpha"] = 7;
+        \\    sm["beta"] = 35;
+        \\    EXPECT_EQ(2u, sm.size());
+        \\    EXPECT_TRUE(sm.contains("alpha"));
+        \\    EXPECT_EQ(42, sm["alpha"] + sm["beta"]);
+        \\    sm.erase("alpha");
+        \\    EXPECT_EQ(1u, sm.size());
+        \\}
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cpp_path, .data = cpp_src });
+
+    const json_bytes = try ClangAst.dumpClangAstJson(allocator, io, .{
+        .source_path = cpp_path,
+        .extra_args = &.{ "-I", shim_dir },
+    });
+    defer allocator.free(json_bytes);
+
+    const res = try CppTranslator.translateJson(allocator, json_bytes, .{
+        .source_file = cpp_path,
+    }, .{ .io = io });
+    defer res.deinit(allocator);
+
+    try testing.expectEqual(@as(usize, 0), res.parse_error_count);
+    try testing.expect(std.mem.find(u8, res.zig_source, "unnamed_at_") == null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "extern \"c\" var hb_max") == null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "fromCStr(\"alpha\")") == null);
+
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_gen_path, .data = res.zig_source });
+    const run = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "test", "-lc", zig_gen_path },
+    });
+    defer allocator.free(run.stdout);
+    defer allocator.free(run.stderr);
+    if (run.term != .exited or run.term.exited != 0) {
+        std.debug.print("zest-66z (5) failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
+            res.zig_source,
+            run.stderr,
+        });
+        return error.ZigTestFailed;
+    }
+}
+
+test "zest-66z Neon R1 (1, 2, 3): std::map owned string keys (no UAF), owned values (0 leaks), mutable m[k]/at(k) lvalues, ptr-to-map, map arrays" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(work_dir);
+
+    const shim_dir = try std.fmt.allocPrint(allocator, "{s}/shim", .{work_dir});
+    defer allocator.free(shim_dir);
+    try ClangAst.writeGtestShimHeaders(io, shim_dir);
+
+    const cpp_path = try std.fmt.allocPrint(allocator, "{s}/wave4_neon_r1_map.cpp", .{work_dir});
+    defer allocator.free(cpp_path);
+    const zig_gen_path = try std.fmt.allocPrint(allocator, "{s}/wave4_neon_r1_map.zig", .{work_dir});
+    defer allocator.free(zig_gen_path);
+
+    const cpp_src =
+        \\#include <map>
+        \\#include <unordered_map>
+        \\#include <string>
+        \\#include <vector>
+        \\#include "testing/gtest/include/gtest/gtest.h"
+        \\
+        \\struct MapHolder {
+        \\    std::map<int, int> m;
+        \\    std::map<int, int> arr[2];
+        \\};
+        \\
+        \\static size_t map_ptr_size(const std::map<int, int>* mp) {
+        \\    return mp ? mp->size() : 999;
+        \\}
+        \\
+        \\static int read_and_bump(std::map<int, int> m, int k) {
+        \\    m[k] += 10;
+        \\    return m[k];
+        \\}
+        \\
+        \\TEST(Zest66zNeonR1Map, OwnedKeysValuesLvaluesPtrAndArrays) {
+        \\    // Finding 1a: string key mutated & destroyed after insertion must NOT UAF!
+        \\    std::unordered_map<std::string, int> sm;
+        \\    {
+        \\        std::string key = "ephemeral_key_0123456789";
+        \\        sm[key] = 42;
+        \\        key = "mutated_completely_different_buffer_9876543210";
+        \\    }
+        \\    EXPECT_TRUE(sm.contains("ephemeral_key_0123456789"));
+        \\    EXPECT_EQ(42, sm["ephemeral_key_0123456789"]);
+        \\    // Overwriting existing string key must not leak old key!
+        \\    sm["ephemeral_key_0123456789"] = 99;
+        \\    EXPECT_EQ(99, sm["ephemeral_key_0123456789"]);
+        \\    sm.erase("ephemeral_key_0123456789");
+        \\    EXPECT_FALSE(sm.contains("ephemeral_key_0123456789"));
+        \\
+        \\    // Finding 1b: owned values (std::string, std::vector<int>) must free cleanly on erase/clear/deinit!
+        \\    std::map<std::string, std::string> ms;
+        \\    ms["a"] = "hello";
+        \\    ms["b"] = "world";
+        \\    ms["a"] = "updated";
+        \\    EXPECT_TRUE(ms["a"] == "updated");
+        \\    ms.erase("b");
+        \\    EXPECT_EQ(1u, ms.size());
+        \\    ms.clear();
+        \\    EXPECT_TRUE(ms.empty());
+        \\
+        \\    std::map<int, std::vector<int>> mv;
+        \\    mv[1].push_back(7);
+        \\    mv[1].push_back(8);
+        \\    EXPECT_EQ(2u, mv[1].size());
+        \\    EXPECT_EQ(7, mv[1][0]);
+        \\    EXPECT_EQ(8, mv[1][1]);
+        \\
+        \\    // Finding 2: m[k] must be a mutable lvalue (no outer parens breaking += / ++)
+        \\    std::map<int, int> m;
+        \\    m[1] = 10;
+        \\    m[1] += 5;
+        \\    m[1]++;
+        \\    EXPECT_EQ(16, m[1]);
+        \\
+        \\    // Finding 3a: m.at(k) = v mutable lvalue + ptr-to-map mp->size()
+        \\    m.at(1) = 77;
+        \\    EXPECT_EQ(77, m.at(1));
+        \\    EXPECT_EQ(1u, map_ptr_size(&m));
+        \\    EXPECT_EQ(999u, map_ptr_size(nullptr));
+        \\
+        \\    // Finding 3b: struct-field map mutation (`h.m[1]`), by-val map param, and map fixed array init
+        \\    MapHolder h;
+        \\    h.m[3] = 30;
+        \\    h.arr[0][1] = 100;
+        \\    h.arr[1][2] = 200;
+        \\    EXPECT_EQ(30, h.m[3]);
+        \\    EXPECT_EQ(100, h.arr[0][1]);
+        \\    EXPECT_EQ(200, h.arr[1][2]);
+        \\    h.m.clear();
+        \\    h.arr[0].clear();
+        \\    h.arr[1].clear();
+        \\
+        \\    std::map<int, int> local_arr[2];
+        \\    local_arr[0][5] = 55;
+        \\    EXPECT_EQ(55, local_arr[0][5]);
+        \\    local_arr[0].clear();
+        \\    local_arr[1].clear();
+        \\
+        \\    std::map<int, int> empty_m;
+        \\    EXPECT_EQ(10, read_and_bump(empty_m, 9));
+        \\}
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cpp_path, .data = cpp_src });
+
+    const json_bytes = try ClangAst.dumpClangAstJson(allocator, io, .{
+        .source_path = cpp_path,
+        .extra_args = &.{ "-I", shim_dir },
+    });
+    defer allocator.free(json_bytes);
+
+    const res = try CppTranslator.translateJson(allocator, json_bytes, .{
+        .source_file = cpp_path,
+    }, .{ .io = io });
+    defer res.deinit(allocator);
+
+    try testing.expectEqual(@as(usize, 0), res.parse_error_count);
+
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_gen_path, .data = res.zig_source });
+    const run = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "test", "-lc", zig_gen_path },
+    });
+    defer allocator.free(run.stdout);
+    defer allocator.free(run.stderr);
+    if (run.term != .exited or run.term.exited != 0) {
+        std.debug.print("zest-66z Neon R1 (1, 2, 3) failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
+            res.zig_source,
+            run.stderr,
+        });
+        return error.ZigTestFailed;
+    }
+}
+
+test "zest-66z Neon R1 (4-10): inherited default/owned init, chained/many-ptr DerivedToBase, user operator=, templated functor, anon arrays/typedefs, desugared forwarding, uppercase ext" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    // Finding 10: uppercase C++ source extensions recognized by `isCppSourcePath`.
+    try testing.expect(ClangAst.isCppSourcePath("foo.CC"));
+    try testing.expect(ClangAst.isCppSourcePath("foo.CPP"));
+    try testing.expect(ClangAst.isCppSourcePath("foo.CXX"));
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(work_dir);
+
+    const shim_dir = try std.fmt.allocPrint(allocator, "{s}/shim", .{work_dir});
+    defer allocator.free(shim_dir);
+    try ClangAst.writeGtestShimHeaders(io, shim_dir);
+
+    const cpp_path = try std.fmt.allocPrint(allocator, "{s}/wave4_neon_r1_misc.cpp", .{work_dir});
+    defer allocator.free(cpp_path);
+    const zig_gen_path = try std.fmt.allocPrint(allocator, "{s}/wave4_neon_r1_misc.zig", .{work_dir});
+    defer allocator.free(zig_gen_path);
+
+    const cpp_src =
+        \\#include <vector>
+        \\#include "testing/gtest/include/gtest/gtest.h"
+        \\
+        \\// Finding 4a: Base with owned std::vector + Derived without user ctor -> Derived d; must initialize base!
+        \\struct OwnedBase {
+        \\    std::vector<int> items;
+        \\};
+        \\struct DerivedOwned : public OwnedBase {
+        \\    int tag;
+        \\};
+        \\
+        \\// Finding 4b: Base with user default ctor + Derived without user ctor -> Derived d; must run Base()!
+        \\struct DefaultCtorBase {
+        \\    int magic;
+        \\    DefaultCtorBase() : magic(42) {}
+        \\    using Val = int;
+        \\    // Finding 9: desugared return type (`using Val = int; Val get() const;`) in forwarding method!
+        \\    Val getMagic() const { return magic; }
+        \\};
+        \\struct DerivedDefault : public DefaultCtorBase {
+        \\    int extra;
+        \\};
+        \\
+        \\// Finding 5: chained DerivedToBase (`static_cast<Base*>(static_cast<Mid*>(&leaf))`),
+        \\// `new Leaf(...)` non-optional ptr, and indexed many-pointer `Leaf* arr`!
+        \\struct ChainBase {
+        \\    int v;
+        \\    explicit ChainBase(int x) : v(x) {}
+        \\    int getV() const { return v; }
+        \\};
+        \\struct ChainMid : public ChainBase {
+        \\    int m;
+        \\    ChainMid(int x, int y) : ChainBase(x), m(y) {}
+        \\};
+        \\struct ChainLeaf : public ChainMid {
+        \\    int l;
+        \\    ChainLeaf(int x, int y, int z) : ChainMid(x, y), l(z) {}
+        \\};
+        \\static int read_chain_base(const ChainBase* b) {
+        \\    return b ? b->getV() : -1;
+        \\}
+        \\static int sum_many_leaves(ChainLeaf* arr, int n) {
+        \\    int s = read_chain_base(arr);
+        \\    for (int i = 0; i < n; ++i) {
+        \\        s += arr[i].getV();
+        \\    }
+        \\    return s;
+        \\}
+        \\
+        \\// Finding 6: user-defined `Box& operator=(const Box&)` returning non-void!
+        \\struct AssignBox {
+        \\    int n;
+        \\    AssignBox& operator=(const AssignBox& o) {
+        \\        n = o.n + 1;
+        \\        return *this;
+        \\    }
+        \\};
+        \\
+        \\// Finding 7: templated anonymous functor with 2+ instantiations and `const T&` params!
+        \\static constexpr struct {
+        \\    template <typename T>
+        \\    T operator()(const T& a, const T& b) const {
+        \\        return a > b ? a : b;
+        \\    }
+        \\} poly_max{};
+        \\
+        \\// Finding 8: anonymous struct array global + typedef clearing + namespace-scoped anon functor!
+        \\typedef struct {
+        \\    int k;
+        \\} TypedefAnon;
+        \\static constexpr struct {
+        \\    int x;
+        \\} pair_arr[2] = { { 11 }, { 22 } };
+        \\namespace ns_fun {
+        \\static constexpr struct {
+        \\    int operator()(int x) const { return x * 3; }
+        \\} triple{};
+        \\}
+        \\
+        \\TEST(Zest66zNeonR1Misc, AllRemainingFindings) {
+        \\    // Finding 4a & 4b & 9
+        \\    DerivedOwned dov;
+        \\    dov.items.push_back(9);
+        \\    EXPECT_EQ(1u, dov.items.size());
+        \\    EXPECT_EQ(9, dov.items[0]);
+        \\    dov.items.clear();
+        \\
+        \\    DerivedDefault ddef;
+        \\    EXPECT_EQ(42, ddef.getMagic());
+        \\
+        \\    // Finding 5: chained static_cast, direct `new`, and indexed many-pointer
+        \\    ChainLeaf leaf(7, 8, 9);
+        \\    const ChainBase* cb = static_cast<const ChainBase*>(static_cast<const ChainMid*>(&leaf));
+        \\    EXPECT_EQ(7, read_chain_base(cb));
+        \\    ChainLeaf* heap_leaf = new ChainLeaf(13, 14, 15);
+        \\    EXPECT_EQ(13, read_chain_base(heap_leaf));
+        \\    delete heap_leaf;
+        \\    ChainLeaf leaves[2] = { ChainLeaf(3, 0, 0), ChainLeaf(5, 0, 0) };
+        \\    EXPECT_EQ(11, sum_many_leaves(leaves, 2));
+        \\
+        \\    // Finding 6: non-void user-defined `operator=`
+        \\    AssignBox a = { 1 };
+        \\    AssignBox b = { 10 };
+        \\    a = b;
+        \\    EXPECT_EQ(11, a.n);
+        \\
+        \\    // Finding 7: templated functor with int AND double instantiations
+        \\    EXPECT_EQ(9, poly_max(4, 9));
+        \\    EXPECT_EQ(3.5, poly_max(1.25, 3.5));
+        \\
+        \\    // Finding 8: typedef anon + anon array + namespaced anon functor
+        \\    TypedefAnon ta = { 5 };
+        \\    EXPECT_EQ(5, ta.k);
+        \\    EXPECT_EQ(11, pair_arr[0].x);
+        \\    EXPECT_EQ(22, pair_arr[1].x);
+        \\    EXPECT_EQ(18, ns_fun::triple(6));
+        \\}
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cpp_path, .data = cpp_src });
+
+    const json_bytes = try ClangAst.dumpClangAstJson(allocator, io, .{
+        .source_path = cpp_path,
+        .extra_args = &.{ "-I", shim_dir },
+    });
+    defer allocator.free(json_bytes);
+
+    const res = try CppTranslator.translateJson(allocator, json_bytes, .{
+        .source_file = cpp_path,
+    }, .{ .io = io });
+    defer res.deinit(allocator);
+
+    try testing.expectEqual(@as(usize, 0), res.parse_error_count);
+    try testing.expect(std.mem.find(u8, res.zig_source, "unnamed_at_") == null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "@\"operator") == null);
+
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_gen_path, .data = res.zig_source });
+    const run = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "test", "-lc", zig_gen_path },
+    });
+    defer allocator.free(run.stdout);
+    defer allocator.free(run.stderr);
+    if (run.term != .exited or run.term.exited != 0) {
+        std.debug.print("zest-66z Neon R1 (4-10) failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
+            res.zig_source,
+            run.stderr,
+        });
+        return error.ZigTestFailed;
+    }
+}
+
+test "zest-66z Neon R2 (1, 2, 3, 4): std::map operator= (copy/move/self/prvalue), move-ctor NRVO return, emplace/insert owned values, emitStringArgAsBytes uses_string_helpers" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(work_dir);
+
+    const shim_dir = try std.fmt.allocPrint(allocator, "{s}/shim", .{work_dir});
+    defer allocator.free(shim_dir);
+    try ClangAst.writeGtestShimHeaders(io, shim_dir);
+
+    // Part A: Findings 1, 2, 3 (map operator=, move-ctor return without clone, emplace/insert owned values)
+    const cpp_path = try std.fmt.allocPrint(allocator, "{s}/wave4_neon_r2_map.cpp", .{work_dir});
+    defer allocator.free(cpp_path);
+    const zig_gen_path = try std.fmt.allocPrint(allocator, "{s}/wave4_neon_r2_map.zig", .{work_dir});
+    defer allocator.free(zig_gen_path);
+
+    const cpp_src =
+        \\#include <map>
+        \\#include <unordered_map>
+        \\#include <string>
+        \\#include <utility>
+        \\#include <vector>
+        \\#include "testing/gtest/include/gtest/gtest.h"
+        \\
+        \\struct MapBox {
+        \\    std::map<int, int> m;
+        \\};
+        \\
+        \\// Finding 2: returning local map must use O(1) move transfer, NOT zest_map.clone(&m)!
+        \\static std::map<int, int> make_map(int v) {
+        \\    std::map<int, int> m;
+        \\    m[1] = v;
+        \\    m[2] = v * 2;
+        \\    return m;
+        \\}
+        \\
+        \\TEST(Zest66zNeonR2, MapAssignMoveReturnAndOwnedInsert) {
+        \\    // Finding 1: copy-assign, self-assign, move-assign (incl. struct field), prvalue-assign
+        \\    std::map<std::string, int> a;
+        \\    a["x"] = 10;
+        \\    std::map<std::string, int> b;
+        \\    b["old"] = 999;
+        \\    b = a;
+        \\    a["x"] = 20;
+        \\    EXPECT_EQ(10, b["x"]);
+        \\    EXPECT_FALSE(b.contains("old"));
+        \\
+        \\    // Self copy-assign must preserve contents cleanly
+        \\    std::map<std::string, int>& b_ref = b;
+        \\    b = b_ref;
+        \\    EXPECT_EQ(10, b["x"]);
+        \\
+        \\    // Move-assign & struct-field std::move(h.m)
+        \\    std::map<std::string, int> c;
+        \\    c["stale"] = 1;
+        \\    c = std::move(b);
+        \\    EXPECT_EQ(10, c["x"]);
+        \\    EXPECT_TRUE(b.empty());
+        \\
+        \\    MapBox box;
+        \\    box.m[7] = 70;
+        \\    std::map<int, int> moved_out;
+        \\    moved_out = std::move(box.m);
+        \\    EXPECT_EQ(70, moved_out[7]);
+        \\    EXPECT_TRUE(box.m.empty());
+        \\
+        \\    // Finding 2 + prvalue-assign
+        \\    moved_out = make_map(21);
+        \\    EXPECT_EQ(21, moved_out[1]);
+        \\    EXPECT_EQ(42, moved_out[2]);
+        \\    EXPECT_FALSE(moved_out.contains(7));
+        \\
+        \\    // Finding 3: emplace & insert(make_pair) with lvalue & moved owned vectors (no double-free / aliasing!)
+        \\    std::map<int, std::vector<int>> mv;
+        \\    std::vector<int> v1;
+        \\    v1.push_back(11);
+        \\    mv.emplace(1, v1);
+        \\    v1[0] = 999; // mutating source must NOT affect mv[1]
+        \\    EXPECT_EQ(11, mv[1][0]);
+        \\
+        \\    std::vector<int> v2;
+        \\    v2.push_back(22);
+        \\    mv.insert(std::make_pair(2, v2));
+        \\    v2[0] = 888;
+        \\    EXPECT_EQ(22, mv[2][0]);
+        \\
+        \\    std::vector<int> v3;
+        \\    v3.push_back(33);
+        \\    mv.emplace(3, std::move(v3));
+        \\    EXPECT_TRUE(v3.empty());
+        \\    EXPECT_EQ(33, mv[3][0]);
+        \\}
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cpp_path, .data = cpp_src });
+
+    const json_bytes = try ClangAst.dumpClangAstJson(allocator, io, .{
+        .source_path = cpp_path,
+        .extra_args = &.{ "-I", shim_dir },
+    });
+    defer allocator.free(json_bytes);
+
+    const res = try CppTranslator.translateJson(allocator, json_bytes, .{
+        .source_file = cpp_path,
+    }, .{ .io = io });
+    defer res.deinit(allocator);
+
+    try testing.expectEqual(@as(usize, 0), res.parse_error_count);
+    // Finding 2: make_map's `return m;` must NOT call `zest_map.clone(&m)`!
+    const make_map_start = std.mem.find(u8, res.zig_source, "fn make_map(") orelse return error.TestUnexpectedResult;
+    const make_map_end = std.mem.findPos(u8, res.zig_source, make_map_start, "test ") orelse res.zig_source.len;
+    try testing.expect(std.mem.find(u8, res.zig_source[make_map_start..make_map_end], "zest_map.clone") == null);
+
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_gen_path, .data = res.zig_source });
+    const run = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "test", "-lc", zig_gen_path },
+    });
+    defer allocator.free(run.stdout);
+    defer allocator.free(run.stderr);
+    if (run.term != .exited or run.term.exited != 0) {
+        std.debug.print("zest-66z Neon R2 (1-3) failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
+            res.zig_source,
+            run.stderr,
+        });
+        return error.ZigTestFailed;
+    }
+
+    // Part B: Finding 4 — standalone TU where ONLY `emitStringArgAsBytes` references `zest_str`!
+    const cstr_cpp_path = try std.fmt.allocPrint(allocator, "{s}/wave4_neon_r2_cstr_key.cpp", .{work_dir});
+    defer allocator.free(cstr_cpp_path);
+    const cstr_zig_path = try std.fmt.allocPrint(allocator, "{s}/wave4_neon_r2_cstr_key.zig", .{work_dir});
+    defer allocator.free(cstr_zig_path);
+
+    const cstr_src =
+        \\#include <unordered_map>
+        \\#include <string>
+        \\#include "testing/gtest/include/gtest/gtest.h"
+        \\
+        \\static void set_cstr_key(std::unordered_map<std::string, int>& sm, const char* k, int v) {
+        \\    sm[k] = v;
+        \\}
+        \\
+        \\TEST(Zest66zNeonR2CStrKey, EmitsZestStrHelper) {
+        \\    std::unordered_map<std::string, int> sm;
+        \\    const char* key = "solo_cstr";
+        \\    set_cstr_key(sm, key, 123);
+        \\    EXPECT_EQ(123, sm[key]);
+        \\}
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cstr_cpp_path, .data = cstr_src });
+    const cstr_json = try ClangAst.dumpClangAstJson(allocator, io, .{
+        .source_path = cstr_cpp_path,
+        .extra_args = &.{ "-I", shim_dir },
+    });
+    defer allocator.free(cstr_json);
+
+    const cstr_res = try CppTranslator.translateJson(allocator, cstr_json, .{
+        .source_file = cstr_cpp_path,
+    }, .{ .io = io });
+    defer cstr_res.deinit(allocator);
+
+    try testing.expectEqual(@as(usize, 0), cstr_res.parse_error_count);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cstr_zig_path, .data = cstr_res.zig_source });
+    const cstr_run = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "test", "-lc", cstr_zig_path },
+    });
+    defer allocator.free(cstr_run.stdout);
+    defer allocator.free(cstr_run.stderr);
+    if (cstr_run.term != .exited or cstr_run.term.exited != 0) {
+        std.debug.print("zest-66z Neon R2 (4) failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
+            cstr_res.zig_source,
+            cstr_run.stderr,
         });
         return error.ZigTestFailed;
     }
