@@ -197,6 +197,36 @@ pub fn isFixedBufferAllocatorType(ty: Type, zcu: *const Zcu) bool {
     return isTypeInStdMod(ty, zcu) and isStructNamed(ty, zcu, "heap.FixedBufferAllocator");
 }
 
+/// Returns true if `ty` is `std.heap.SafeAllocator` (Zig 0.17's thread-safe checking allocator
+/// used to back `std.testing.allocator_instance`).
+pub fn isSafeAllocatorType(ty: Type, zcu: *const Zcu) bool {
+    return isTypeInStdMod(ty, zcu) and isStructNamed(ty, zcu, "heap.SafeAllocator");
+}
+
+/// Returns true if `ty` is Zig 0.17's top-level `std.Io` capability interface struct.
+/// Uses exact FQN matching (`"Io"` / `"std.Io"`) within `std_mod` so unrelated nested
+/// structs cannot match.
+pub fn isIoType(ty: Type, zcu: *const Zcu) bool {
+    if (!isTypeInStdMod(ty, zcu)) return false;
+    const fqn = structFqn(ty, zcu) orelse return false;
+    return std.mem.eql(u8, fqn, "Io") or std.mem.eql(u8, fqn, "std.Io");
+}
+
+/// Returns true if `ty` is Zig 0.17's `std.Io.Writer` buffered writer interface struct.
+pub fn isIoWriterType(ty: Type, zcu: *const Zcu) bool {
+    return isTypeInStdMod(ty, zcu) and isStructNamed(ty, zcu, "Io.Writer");
+}
+
+/// Returns true if `ty` is Zig 0.17's `std.Io.Reader` buffered reader interface struct.
+pub fn isIoReaderType(ty: Type, zcu: *const Zcu) bool {
+    return isTypeInStdMod(ty, zcu) and isStructNamed(ty, zcu, "Io.Reader");
+}
+
+/// Returns true if `ty` is Zig 0.17's `std.Io.Writer.Allocating` heap-owning writer struct.
+pub fn isIoWriterAllocatingType(ty: Type, zcu: *const Zcu) bool {
+    return isTypeInStdMod(ty, zcu) and isStructNamed(ty, zcu, "Io.Writer.Allocating");
+}
+
 /// Returns true if `ty` is `std.builtin.StackTrace` or `std.debug.StackTrace`.
 pub fn isStdStackTraceType(ty: Type, zcu: *const Zcu) bool {
     return isTypeInStdMod(ty, zcu) and isStructNamed(ty, zcu, "StackTrace");

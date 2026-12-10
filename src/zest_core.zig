@@ -42,6 +42,7 @@ fn isStdZestScope(ty: Type, zcu: *Zcu) bool {
 
 fn isKnownOwnerStruct(ty: Type, zcu: *Zcu) bool {
     if (ZestCommon.isArenaAllocatorType(ty, zcu)) return true;
+    if (ZestCommon.isIoWriterAllocatingType(ty, zcu)) return true;
     if (isStdZestScope(ty, zcu)) return true;
     return false;
 }
@@ -137,6 +138,23 @@ fn isAllowedGlobalSyncType(ty: Type, zcu: *Zcu) bool {
     return false;
 }
 
+/// Returns true iff `nav` is Zig 0.17's `std.testing.allocator_instance` (`std.heap.SafeAllocator`),
+/// the thread-safe stdlib test-runner backing allocator referenced by `std.testing.allocator`.
+///
+/// Why: Zig 0.17 replaced `GeneralPurposeAllocator` with `std.heap.SafeAllocator` for
+/// `std.testing.allocator_instance`. Allowing this exact stdlib nav (while keeping
+/// `isAllowedGlobalSyncType` strict and still forbidding direct loads/stores to mutable
+/// globals and arbitrary user `SafeAllocator` globals) eliminates test-runner false positives
+/// without weakening Core Zest's global-mutability boundary.
+fn isAllowedStdTestingGlobal(nav: InternPool.Nav.Index, gty: Type, zcu: *Zcu) bool {
+    if (!ZestCommon.isStdModNav(zcu, nav)) return false;
+    if (!ZestCommon.isSafeAllocatorType(ZestCommon.unwrapOptAndErr(gty, zcu), zcu)) return false;
+    const ip = &zcu.intern_pool;
+    const fqn = ip.getNav(nav).fqn.toSlice(ip);
+    return std.mem.eql(u8, fqn, "testing.allocator_instance") or
+        std.mem.endsWith(u8, fqn, ".testing.allocator_instance");
+}
+
 fn isSendSafeSpawnArgType(ty: Type, zcu: *Zcu) bool {
     var stack: [32]InternPool.Index = undefined;
     return isSendSafeSpawnArgTypeRec(ty, zcu, &stack, 0);
@@ -206,6 +224,7 @@ fn isDirectHeapOwnerType(ty: Type, zcu: *Zcu) bool {
     const u = ZestCommon.unwrapOptAndErr(ty, zcu);
     if (ZestCommon.isPoisonOrNone(u) or u.zigTypeTag(zcu) != .@"struct") return false;
     return ZestCommon.isArenaAllocatorType(u, zcu) or
+        ZestCommon.isIoWriterAllocatingType(u, zcu) or
         ZestCommon.isArrayListStruct(u, zcu) or
         ZestCommon.isMultiArrayListStruct(u, zcu) or
         ZestCommon.isStdZestStructType(u, zcu, "zest.OwnedSlice(", .{}) or
@@ -619,7 +638,9 @@ fn classifyTypeRec(ty: Type, zcu: *Zcu, pt: ?Zcu.PerThread, stack: *[32]InternPo
             if (child_u == .view) {
                 if (info.flags.size == .one and
                     (ZestCommon.isOutSliceStructType(child, zcu, .{ .unwrap_opt_err = false }) or
-                        ZestCommon.isMultiArrayListSliceStruct(child, zcu)))
+                        ZestCommon.isMultiArrayListSliceStruct(child, zcu) or
+                        ZestCommon.isIoWriterType(child, zcu) or
+                        ZestCommon.isIoReaderType(child, zcu)))
                 {
                     return .ref;
                 }
@@ -632,7 +653,16 @@ fn classifyTypeRec(ty: Type, zcu: *Zcu, pt: ?Zcu.PerThread, stack: *[32]InternPo
             return .ref;
         },
         .@"struct" => {
-            if (ZestCommon.isMemAllocatorType(u, zcu)) return .owner;
+            // Trusted Zig 0.17 stdlib capability / IO interface structs (exact std_mod FQN allowlist):
+            // - `std.mem.Allocator` and `std.Io`: non-heap-owning capability handles (`.owner`,
+            //   so they compose freely in owner structs without requiring `.deinit()`).
+            // - `std.Io.Writer.Allocating`: heap-owning writer (`.owner` + `isDirectHeapOwnerType`,
+            //   affine-tracked for `.deinit()`).
+            // - `std.Io.Writer` / `std.Io.Reader`: second-class buffered views (`.view`, borrowing
+            //   their backing slice; `*std.Io.Writer` / `*std.Io.Reader` allowed as `.ref`).
+            if (ZestCommon.isMemAllocatorType(u, zcu) or ZestCommon.isIoType(u, zcu)) return .owner;
+            if (ZestCommon.isIoWriterAllocatingType(u, zcu)) return .owner;
+            if (ZestCommon.isIoWriterType(u, zcu) or ZestCommon.isIoReaderType(u, zcu)) return .view;
             if (isStdAtomicValue(u, zcu)) {
                 const st = ip.loadStructType(key_ip);
                 if (!ZestCommon.structFieldsAreResolved(st, ip)) return .forbidden;
@@ -1582,6 +1612,16 @@ const StoreLhsInfo = struct {
     count: u32,
 };
 
+/// Records a `.memmove(lhs, rhs)` instruction discovered during `prescanBody` so
+/// exclusivity checking can exempt the paired `lhs`/`rhs` slices from conflicting with
+/// each other (Zig `@memmove` is explicitly defined on overlapping memory regions) while
+/// still rejecting unrelated live borrows, `Scope` borrows, and overlapping `@memcpy`.
+const MemmovePair = struct {
+    pos: u32,
+    lhs: Air.Inst.Ref,
+    rhs: Air.Inst.Ref,
+};
+
 const CoreChecker = struct {
     pt: Zcu.PerThread,
     zcu: *Zcu,
@@ -1604,6 +1644,7 @@ const CoreChecker = struct {
     dbg_stmts: std.ArrayListUnmanaged(DbgStmtEntry) = .empty,
     loop_ranges: std.ArrayListUnmanaged(LoopRange) = .empty,
     store_lhs_insts: std.AutoHashMapUnmanaged(Air.Inst.Index, StoreLhsInfo) = .empty,
+    memmove_pairs: std.ArrayListUnmanaged(MemmovePair) = .empty,
     /// Tracks `.load` SSA values whose direct runtime uses are exclusively
     /// const-widening `ptr_cast`s (`[]T -> []const T`, `*T -> *const T`) plus
     /// read-only metadata (`slice_len`, `dbg_var_val`), so `.load` can downgrade
@@ -1663,6 +1704,7 @@ const CoreChecker = struct {
         self.dbg_stmts.deinit(gpa);
         self.loop_ranges.deinit(gpa);
         self.store_lhs_insts.deinit(gpa);
+        self.memmove_pairs.deinit(gpa);
         self.load_has_const_cast.deinit(gpa);
         self.load_has_other_use.deinit(gpa);
         self.alloc_writes.deinit(gpa);
@@ -2010,7 +2052,16 @@ const CoreChecker = struct {
                     try self.touchRef(data.bin_op.lhs, pos);
                     try self.touchRef(data.bin_op.rhs, pos);
                 },
-                .set_union_tag, .memcpy, .memmove, .memset, .memset_safe, .array_elem_val, .slice_elem_val, .ptr_elem_val, .add, .add_safe, .add_optimized, .add_wrap, .add_sat, .sub, .sub_safe, .sub_optimized, .sub_wrap, .sub_sat, .mul, .mul_safe, .mul_optimized, .mul_wrap, .mul_sat, .div_float, .div_float_optimized, .div_trunc, .div_floor, .div_exact, .rem, .mod, .shl, .shl_exact, .shl_sat, .shr, .shr_exact, .bit_and, .bit_or, .xor, .cmp_lt, .cmp_lt_optimized, .cmp_lte, .cmp_lte_optimized, .cmp_eq, .cmp_eq_optimized, .cmp_gte, .cmp_gte_optimized, .cmp_gt, .cmp_gt_optimized, .cmp_neq, .cmp_neq_optimized => {
+                .memmove => {
+                    try self.memmove_pairs.append(self.zcu.gpa, .{
+                        .pos = pos,
+                        .lhs = data.bin_op.lhs,
+                        .rhs = data.bin_op.rhs,
+                    });
+                    try self.touchRef(data.bin_op.lhs, pos);
+                    try self.touchRef(data.bin_op.rhs, pos);
+                },
+                .set_union_tag, .memcpy, .memset, .memset_safe, .array_elem_val, .slice_elem_val, .ptr_elem_val, .add, .add_safe, .add_optimized, .add_wrap, .add_sat, .sub, .sub_safe, .sub_optimized, .sub_wrap, .sub_sat, .mul, .mul_safe, .mul_optimized, .mul_wrap, .mul_sat, .div_float, .div_float_optimized, .div_trunc, .div_floor, .div_exact, .rem, .mod, .shl, .shl_exact, .shl_sat, .shr, .shr_exact, .bit_and, .bit_or, .xor, .cmp_lt, .cmp_lt_optimized, .cmp_lte, .cmp_lte_optimized, .cmp_eq, .cmp_eq_optimized, .cmp_gte, .cmp_gte_optimized, .cmp_gt, .cmp_gt_optimized, .cmp_neq, .cmp_neq_optimized => {
                     try self.touchRef(data.bin_op.lhs, pos);
                     try self.touchRef(data.bin_op.rhs, pos);
                 },
@@ -2177,6 +2228,7 @@ const CoreChecker = struct {
         n_visited: *usize,
         steps: *usize,
         depth: usize,
+        via_std_allocator: bool,
     ) Zcu.SemaError!void {
         for (visited_navs[0..n_visited.*]) |seen| {
             if (seen == nav) return;
@@ -2190,15 +2242,48 @@ const CoreChecker = struct {
         const r = nav_obj.resolved orelse return;
         if (!r.@"const") {
             const gty: Type = .fromInterned(r.type);
-            if (isAllowedGlobalSyncType(gty, self.zcu)) return;
+            if (isAllowedGlobalSyncType(gty, self.zcu) or
+                (via_std_allocator and isAllowedStdTestingGlobal(nav, gty, self.zcu)))
+            {
+                return;
+            }
             return self.fail("zest.core.global_mut: mutable global '{s}' of type '{f}' is forbidden in Core Zest (use const, std.atomic.Value, or std.zest.Mutex)", .{
                 nav_obj.name.toSlice(ip),
                 gty.fmt(self.zcu),
             });
         }
         if (r.value != .none) {
-            try self.checkGlobalIpAccess(r.value, visited_navs, n_visited, steps, depth + 1);
+            try self.checkGlobalIpAccess(r.value, visited_navs, n_visited, steps, depth + 1, false);
         }
+    }
+
+    /// Resolves an InternPool pointer `base_addr` chain to a `const` global `Nav.Index`, if any.
+    /// Used to reject `@constCast` mutable pointers to `.rodata` globals (e.g. `std.Io.Reader.ending`).
+    fn resolveIpConstNav(self: *const CoreChecker, base: InternPool.Key.Ptr.BaseAddr) ?InternPool.Nav.Index {
+        const ip = &self.zcu.intern_pool;
+        var cur = base;
+        for (0..8) |_| {
+            switch (cur) {
+                .nav => |nav| {
+                    const r = ip.getNav(nav).resolved orelse return null;
+                    return if (r.@"const") nav else null;
+                },
+                .field => |f| {
+                    if (ip.indexToKey(f.base) != .ptr) return null;
+                    cur = ip.indexToKey(f.base).ptr.base_addr;
+                },
+                .arr_elem => |e| {
+                    if (ip.indexToKey(e.base) != .ptr) return null;
+                    cur = ip.indexToKey(e.base).ptr.base_addr;
+                },
+                .opt_payload, .eu_payload => |b| {
+                    if (ip.indexToKey(b) != .ptr) return null;
+                    cur = ip.indexToKey(b).ptr.base_addr;
+                },
+                else => return null,
+            }
+        }
+        return null;
     }
 
     fn checkGlobalIpAccess(
@@ -2208,34 +2293,73 @@ const CoreChecker = struct {
         n_visited: *usize,
         steps: *usize,
         depth: usize,
+        via_std_allocator: bool,
     ) Zcu.SemaError!void {
         if (depth >= 16 or steps.* >= 1024) return;
         steps.* += 1;
         const ip = &self.zcu.intern_pool;
         switch (ip.indexToKey(ip_idx)) {
-            .ptr => |p| switch (p.base_addr) {
-                .nav => |nav| try self.checkGlobalNav(nav, visited_navs, n_visited, steps, depth),
-                .uav => |uav| try self.checkGlobalIpAccess(uav.val, visited_navs, n_visited, steps, depth + 1),
-                .comptime_field => |cf| try self.checkGlobalIpAccess(cf, visited_navs, n_visited, steps, depth + 1),
-                .field => |f| try self.checkGlobalIpAccess(f.base, visited_navs, n_visited, steps, depth + 1),
-                .arr_elem => |e| try self.checkGlobalIpAccess(e.base, visited_navs, n_visited, steps, depth + 1),
-                .opt_payload, .eu_payload => |base| try self.checkGlobalIpAccess(base, visited_navs, n_visited, steps, depth + 1),
-                else => {},
-            },
-            .slice => |s| try self.checkGlobalIpAccess(s.ptr, visited_navs, n_visited, steps, depth + 1),
-            .aggregate => |agg| switch (agg.storage) {
-                .bytes => {},
-                .repeated_elem => |elem| try self.checkGlobalIpAccess(elem, visited_navs, n_visited, steps, depth + 1),
-                .elems => |elems| {
-                    for (elems) |el| {
-                        try self.checkGlobalIpAccess(el, visited_navs, n_visited, steps, depth + 1);
+            .ptr => |p| {
+                // Reject mutable non-opaque pointers targeting a `const` global (e.g.
+                // `std.Io.Reader.ending = @constCast(&ending_instance)`), which would
+                // segfault on write to `.rodata`.
+                const ptr_ty: Type = .fromInterned(p.ty);
+                if (!ZestCommon.isPoisonOrNone(ptr_ty) and ptr_ty.zigTypeTag(self.zcu) == .pointer) {
+                    const pinfo = ptr_ty.ptrInfo(self.zcu);
+                    const child: Type = .fromInterned(pinfo.child);
+                    if (!pinfo.flags.is_const and !ZestCommon.isPoisonOrNone(child) and
+                        child.zigTypeTag(self.zcu) != .@"opaque" and child.hasRuntimeBits(self.zcu))
+                    {
+                        if (self.resolveIpConstNav(p.base_addr)) |cnav| {
+                            return self.fail("zest.core.global_mut: mutable pointer to const global '{s}' is forbidden in Core Zest", .{
+                                ip.getNav(cnav).name.toSlice(ip),
+                            });
+                        }
                     }
-                },
+                }
+                switch (p.base_addr) {
+                    .nav => |nav| try self.checkGlobalNav(nav, visited_navs, n_visited, steps, depth, via_std_allocator),
+                    .uav => |uav| try self.checkGlobalIpAccess(uav.val, visited_navs, n_visited, steps, depth + 1, false),
+                    .comptime_field => |cf| try self.checkGlobalIpAccess(cf, visited_navs, n_visited, steps, depth + 1, false),
+                    .field => |f| try self.checkGlobalIpAccess(f.base, visited_navs, n_visited, steps, depth + 1, false),
+                    .arr_elem => |e| try self.checkGlobalIpAccess(e.base, visited_navs, n_visited, steps, depth + 1, false),
+                    .opt_payload, .eu_payload => |base| try self.checkGlobalIpAccess(base, visited_navs, n_visited, steps, depth + 1, false),
+                    else => {},
+                }
             },
-            .un => |u| if (u.val != .none) try self.checkGlobalIpAccess(u.val, visited_navs, n_visited, steps, depth + 1),
-            .opt => |o| if (o.val != .none) try self.checkGlobalIpAccess(o.val, visited_navs, n_visited, steps, depth + 1),
+            .slice => |s| {
+                // Zero-length comptime slices (e.g. `&.{}` in `Writer.failing` / `ArrayList.empty`)
+                // cannot dereference memory; skip mutable-ptr-to-const check on empty slices.
+                const is_empty_slice = switch (ip.indexToKey(s.len)) {
+                    .int => |iv| switch (iv.storage) {
+                        .u64 => |u| u == 0,
+                        .i64 => |si| si == 0,
+                        else => false,
+                    },
+                    else => false,
+                };
+                if (!is_empty_slice) {
+                    try self.checkGlobalIpAccess(s.ptr, visited_navs, n_visited, steps, depth + 1, false);
+                }
+            },
+            .aggregate => |agg| {
+                // Only a direct pointer field inside a `std.mem.Allocator` aggregate (such as
+                // `std.testing.allocator`) may reference `std.testing.allocator_instance`.
+                const agg_is_alloc = ZestCommon.isMemAllocatorType(.fromInterned(agg.ty), self.zcu);
+                switch (agg.storage) {
+                    .bytes => {},
+                    .repeated_elem => |elem| try self.checkGlobalIpAccess(elem, visited_navs, n_visited, steps, depth + 1, agg_is_alloc),
+                    .elems => |elems| {
+                        for (elems) |el| {
+                            try self.checkGlobalIpAccess(el, visited_navs, n_visited, steps, depth + 1, agg_is_alloc);
+                        }
+                    },
+                }
+            },
+            .un => |u| if (u.val != .none) try self.checkGlobalIpAccess(u.val, visited_navs, n_visited, steps, depth + 1, false),
+            .opt => |o| if (o.val != .none) try self.checkGlobalIpAccess(o.val, visited_navs, n_visited, steps, depth + 1, false),
             .error_union => |eu| switch (eu.val) {
-                .payload => |p| try self.checkGlobalIpAccess(p, visited_navs, n_visited, steps, depth + 1),
+                .payload => |p| try self.checkGlobalIpAccess(p, visited_navs, n_visited, steps, depth + 1, false),
                 else => {},
             },
             else => {},
@@ -2249,7 +2373,7 @@ const CoreChecker = struct {
                 var visited_navs: [32]InternPool.Nav.Index = undefined;
                 var n_visited: usize = 0;
                 var steps: usize = 0;
-                return self.checkGlobalIpAccess(ip_idx, &visited_navs, &n_visited, &steps, 0);
+                return self.checkGlobalIpAccess(ip_idx, &visited_navs, &n_visited, &steps, 0, false);
             }
             cur = self.unwrapGlobalAirStep(cur) orelse return;
         }
@@ -2754,7 +2878,57 @@ const CoreChecker = struct {
         return false;
     }
 
+    /// Walks slice/view derivation ops (`slice_ptr`, `slice`, `ptr_add`, `ptr_sub`,
+    /// `ptr_cast`, `bit_cast`, `array_to_slice`, `load`) on `ref` to test whether `target`
+    /// is part of the view-derivation chain feeding a `.memmove` operand.
+    /// Deliberately does NOT walk element/field dereference or store/call ops so
+    /// intermediate element reads/writes cannot impersonate a `@memmove` operand.
+    fn memmoveRefMatchesHolder(self: *const CoreChecker, ref: Air.Inst.Ref, target: Air.Inst.Index) bool {
+        const tags = self.air.instructions.items(.tag);
+        const datas = self.air.instructions.items(.data);
+        var cur = ref;
+        for (0..12) |_| {
+            const ci = cur.toIndex() orelse return false;
+            if (ci == target) return true;
+            if (self.spilled_ssas.get(ci)) |slot| {
+                if (slot == target) return true;
+            }
+            const cidx = @backingInt(ci);
+            cur = switch (tags[cidx]) {
+                .ptr_cast, .bit_cast, .bit_cast_safe, .array_to_slice, .slice_ptr, .load => datas[cidx].ty_op.operand,
+                .slice, .ptr_add, .ptr_sub => self.air.extraData(Air.Bin, datas[cidx].ty_pl.payload).data.lhs,
+                else => return false,
+            };
+        }
+        return false;
+    }
+
+    /// Returns true iff `access_inst` and `b` belong to opposite `lhs`/`rhs` operands of a
+    /// Value-element `.memmove` instruction AND neither outlives that `.memmove`.
+    fn isMemmoveSiblingBorrow(self: *const CoreChecker, access_inst: ?Air.Inst.Index, b: ActiveBorrow) bool {
+        const ah = access_inst orelse return false;
+        if (b.named_borrow != null or b.is_reservation) return false;
+        const ah_exp = self.last_use.get(ah) orelse return false;
+        const ip = &self.zcu.intern_pool;
+        for (self.memmove_pairs.items) |pair| {
+            if (b.expires_at > pair.pos or ah_exp > pair.pos) continue;
+            const dst_ty = self.air.typeOf(pair.lhs, ip);
+            if (ZestCommon.isPoisonOrNone(dst_ty) or dst_ty.zigTypeTag(self.zcu) != .pointer) continue;
+            if (classifyType(dst_ty.childType(self.zcu), self.zcu) != .value) continue;
+            const ah_lhs = self.memmoveRefMatchesHolder(pair.lhs, ah);
+            const ah_rhs = self.memmoveRefMatchesHolder(pair.rhs, ah);
+            const bh_lhs = self.memmoveRefMatchesHolder(pair.lhs, b.holder);
+            const bh_rhs = self.memmoveRefMatchesHolder(pair.rhs, b.holder);
+            if ((ah_lhs and bh_rhs) or (ah_rhs and bh_lhs)) return true;
+        }
+        return false;
+    }
+
     fn checkAccessAgainstBorrows(self: *const CoreChecker, access: Place, pos: u32) Zcu.SemaError!void {
+        return self.checkAccessAgainstBorrowsEx(access, pos, null);
+    }
+
+    fn checkAccessAgainstBorrowsEx(self: *const CoreChecker, access: Place, pos: u32, memmove_inst: ?Air.Inst.Index) Zcu.SemaError!void {
         for (self.active_borrows.items) |b| {
             if (pos > b.expires_at) continue;
             if (b.named_borrow) |bname| {
@@ -2772,6 +2946,7 @@ const CoreChecker = struct {
                     if (ah == b.holder or self.isBorrowDescendant(ah, b.holder)) continue;
                 }
             }
+            if (memmove_inst != null and self.isMemmoveSiblingBorrow(memmove_inst, b)) continue;
             if (b.is_reservation and !access.is_mut) continue;
             // Shared read of MultiArrayList.len/capacity (struct field 1/2) does not conflict with SoA column slices.
             if (!access.is_mut and !access.truncated and !b.place.truncated and access.len > 0 and b.place.len > 0 and
@@ -2941,6 +3116,46 @@ const CoreChecker = struct {
         _ = self.ssa_owners.remove(inst);
     }
 
+    /// Returns true if `name` is a `std.Io.Reader` method that returns a slice or pointer
+    /// into `Reader.buffer`. Because `std.Io.Reader.fixed` `@constCast`s read-only / `.rodata`
+    /// slices into `Reader.buffer`, Core Zest treats all slices/pointers returned by these
+    /// methods as `readonly_view = true` so callers can read freely without mutating `.rodata`.
+    fn isIoReaderBufferViewMethod(name: []const u8) bool {
+        return std.mem.eql(u8, name, "buffered") or
+            std.mem.eql(u8, name, "peek") or
+            std.mem.eql(u8, name, "peekGreedy") or
+            std.mem.eql(u8, name, "peekArray") or
+            std.mem.eql(u8, name, "peekSentinel") or
+            std.mem.eql(u8, name, "peekDelimiterExclusive") or
+            std.mem.eql(u8, name, "peekDelimiterInclusive") or
+            std.mem.eql(u8, name, "take") or
+            std.mem.eql(u8, name, "takeArray") or
+            std.mem.eql(u8, name, "takeSentinel") or
+            std.mem.eql(u8, name, "takeDelimiterExclusive") or
+            std.mem.eql(u8, name, "takeDelimiterInclusive") or
+            std.mem.eql(u8, name, "takeDelimiter");
+    }
+
+    fn isIoWriterUnsafeMethod(name: []const u8) bool {
+        return std.mem.eql(u8, name, "unusedCapacitySlice") or
+            std.mem.eql(u8, name, "advance") or
+            std.mem.eql(u8, name, "writableSlice") or
+            std.mem.eql(u8, name, "writableArray") or
+            std.mem.eql(u8, name, "writableSliceGreedy") or
+            std.mem.eql(u8, name, "writableSliceGreedyPreserve") or
+            std.mem.eql(u8, name, "writableSlicePreserve") or
+            std.mem.eql(u8, name, "toArrayList") or
+            std.mem.eql(u8, name, "fromArrayList");
+    }
+
+    fn isIoWriterAllocatingUnsafeMethod(name: []const u8) bool {
+        return std.mem.eql(u8, name, "shrinkRetainingCapacity") or
+            std.mem.eql(u8, name, "toArrayList") or
+            std.mem.eql(u8, name, "toArrayListAligned") or
+            std.mem.eql(u8, name, "fromArrayList") or
+            std.mem.eql(u8, name, "fromArrayListAligned");
+    }
+
     fn isDestroyMethod(name: []const u8) bool {
         return std.mem.eql(u8, name, "deinit") or
             std.mem.eql(u8, name, "deinitAlloc") or
@@ -2962,6 +3177,7 @@ const CoreChecker = struct {
             ZestCommon.fqnMatchesPrefix(fqn, "hash_map.Custom(") or
             ZestCommon.fqnMatchesPrefix(fqn, "array_hash_map.Custom(") or
             ZestCommon.fqnMatchesPrefix(fqn, "heap.ArenaAllocator.") or
+            ZestCommon.fqnMatchesPrefix(fqn, "Io.Writer.Allocating.") or
             ZestCommon.fqnMatchesPrefix(fqn, "zest.OwnedSlice(");
     }
 
@@ -4512,6 +4728,11 @@ const CoreChecker = struct {
                             std.mem.eql(u8, callee_name, "toOwnedSliceSentinel")))
                     {
                         is_raw_alloc = true;
+                    } else if ((ZestCommon.isIoWriterAllocatingType(recv_base, self.zcu) or ZestCommon.fqnMatchesPrefix(fqn, "Io.Writer.Allocating.")) and
+                        (std.mem.eql(u8, callee_name, "toOwnedSlice") or
+                            std.mem.eql(u8, callee_name, "toOwnedSliceSentinel")))
+                    {
+                        is_raw_alloc = true;
                     } else if (((ZestCommon.isArrayListStruct(recv_base, self.zcu) or ZestCommon.fqnMatchesPrefix(fqn, "array_list.Aligned")) and
                         (std.mem.eql(u8, callee_name, "toManaged") or std.mem.eql(u8, callee_name, "moveToUnmanaged"))) or
                         ((ZestCommon.isMultiArrayListSliceStruct(recv_base, self.zcu) or ZestCommon.fqnMatchesPrefix(fqn, "multi_array_list.MultiArrayList(")) and
@@ -4522,10 +4743,32 @@ const CoreChecker = struct {
                         (std.mem.eql(u8, callee_name, "allocatedSlice") or std.mem.eql(u8, callee_name, "unusedCapacitySlice")))
                     {
                         return self.fail("zest.core.unsupported_op: ArrayList '{s}' exposes uninitialized capacity memory and is forbidden in Core Zest", .{callee_name});
+                    } else if ((ZestCommon.isIoWriterAllocatingType(recv_base, self.zcu) or ZestCommon.fqnMatchesPrefix(fqn, "Io.Writer.Allocating.")) and
+                        isIoWriterAllocatingUnsafeMethod(callee_name))
+                    {
+                        return self.fail("zest.core.unsupported_op: std.Io.Writer.Allocating '{s}' breaks initialized-prefix or ownership invariants and is forbidden in Core Zest", .{callee_name});
+                    } else if ((ZestCommon.isIoWriterType(recv_base, self.zcu) or (ZestCommon.fqnMatchesPrefix(fqn, "Io.Writer.") and !ZestCommon.fqnMatchesPrefix(fqn, "Io.Writer.Allocating."))) and
+                        isIoWriterUnsafeMethod(callee_name))
+                    {
+                        return self.fail("zest.core.unsupported_op: std.Io.Writer '{s}' exposes uninitialized capacity memory or escapes ownership and is forbidden in Core Zest", .{callee_name});
+                    } else if ((ZestCommon.isIoReaderType(recv_base, self.zcu) or ZestCommon.fqnMatchesPrefix(fqn, "Io.Reader.")) and
+                        (std.mem.eql(u8, callee_name, "takeStructPointer") or std.mem.eql(u8, callee_name, "peekStructPointer")))
+                    {
+                        return self.fail("zest.core.unsupported_op: std.Io.Reader '{s}' performs raw struct pointer reinterpretation and is forbidden in Core Zest", .{callee_name});
                     }
+                }
+                if (ZestCommon.isIoWriterAllocatingType(ZestCommon.unwrapOptAndErr(ret_ty, self.zcu), self.zcu) and
+                    isIoWriterAllocatingUnsafeMethod(callee_name))
+                {
+                    return self.fail("zest.core.unsupported_op: std.Io.Writer.Allocating '{s}' breaks ownership invariants and is forbidden in Core Zest", .{callee_name});
                 }
                 if (!is_raw_alloc and ZestCommon.isArrayListStruct(ret_ty, self.zcu) and
                     (std.mem.eql(u8, callee_name, "fromOwnedSlice") or std.mem.eql(u8, callee_name, "fromOwnedSliceSentinel")))
+                {
+                    is_raw_alloc = true;
+                }
+                if (!is_raw_alloc and ZestCommon.isIoWriterAllocatingType(ZestCommon.unwrapOptAndErr(ret_ty, self.zcu), self.zcu) and
+                    (std.mem.eql(u8, callee_name, "initOwnedSlice") or std.mem.eql(u8, callee_name, "initOwnedSliceAligned")))
                 {
                     is_raw_alloc = true;
                 }
@@ -5063,6 +5306,14 @@ const CoreChecker = struct {
             };
             if (borrow_src_idx) |bsi| {
                 const borrow_arg = arg_refs[bsi];
+                const is_io_reader_buf_view = is_std and isIoReaderBufferViewMethod(callee_name) and blk_rv: {
+                    const bty = ZestCommon.unwrapOptAndErr(self.air.typeOf(borrow_arg, ip), self.zcu);
+                    const bbase = if (!ZestCommon.isPoisonOrNone(bty) and bty.zigTypeTag(self.zcu) == .pointer)
+                        bty.childType(self.zcu)
+                    else
+                        bty;
+                    break :blk_rv ZestCommon.isIoReaderType(bbase, self.zcu) or ZestCommon.fqnMatchesPrefix(fqn, "Io.Reader.");
+                };
                 if (self.resolveAllocRoot(borrow_arg)) |arg0_slot| {
                     if (!self.slot_places.contains(arg0_slot) or self.countBorrowsForHolder(arg0_slot) > 1) {
                         try self.copyBorrowsToHolder(arg0_slot, inst);
@@ -5082,6 +5333,9 @@ const CoreChecker = struct {
                 for (arg0_origins.items, 0..) |p0, oi| {
                     var rp = p0;
                     if (mal_col) |col| _ = rp.push(.{ .mal_col = col });
+                    if (is_io_reader_buf_view) {
+                        rp.readonly_view = true;
+                    }
                     const param_readonly = p0.root == .param and !(self.param_is_mut.get(p0.root.param) orelse true);
                     const ph_opt = p0.holder orelse (if (p0.root == .alloc) p0.root.alloc else null);
                     if (ph_opt) |ph| {
@@ -5099,7 +5353,7 @@ const CoreChecker = struct {
                     const ret_unwrapped = ZestCommon.unwrapOptAndErr(ret_ty, self.zcu);
                     const ret_is_mut_capable = ZestCommon.typeCanContainMutablePtrOrSlice(ret_ty, self.zcu);
                     rp.is_mut = ret_is_mut_capable and
-                        !p0.readonly_view and
+                        !rp.readonly_view and
                         !(mal_col != null and param_readonly) and
                         !(ZestCommon.isMultiArrayListSliceStruct(ret_unwrapped, self.zcu) and param_readonly);
                     if (oi == 0 and !self.ssa_places.contains(inst)) {
@@ -5282,7 +5536,7 @@ const CoreChecker = struct {
                                             }
                                         }
                                         bp.holder = op_inst;
-                                        try self.checkAccessAgainstBorrows(bp, pos);
+                                        try self.checkAccessAgainstBorrowsEx(bp, pos, op_inst);
                                         if (oi == 0) {
                                             try self.ssa_places.put(self.zcu.gpa, op_inst, bp);
                                         } else {
@@ -5384,7 +5638,9 @@ const CoreChecker = struct {
                                     var bp = src_p;
                                     if (bp.root == .alloc) {
                                         if (self.slot_places.get(bp.root.alloc)) |underlying| {
+                                            const was_ro = bp.readonly_view;
                                             bp = underlying;
+                                            bp.readonly_view = bp.readonly_view or was_ro;
                                         }
                                     }
                                     if (self.isConstPtrToViewOrOwner(alloc_elem)) {
@@ -5586,6 +5842,15 @@ const CoreChecker = struct {
                                 }
                             } else if (self.hasOwnerEntries(alloc_inst)) {
                                 const rhs_ty = self.air.typeOf(data.bin_op.rhs, ip);
+                                if (dst_ptr.toIndex() != alloc_inst) {
+                                    const rhs_u = classifyType(rhs_ty, self.zcu);
+                                    if (rhs_u == .ref or rhs_u == .view) {
+                                        return self.fail("zest.core.stored_ref: cannot store second-class ref/view '{f}' into owner field", .{rhs_ty.fmt(self.zcu)});
+                                    }
+                                    if (ZestCommon.isIoWriterAllocatingType(alloc_elem, self.zcu)) {
+                                        return self.fail("zest.core.stored_ref: cannot overwrite internal field of std.Io.Writer.Allocating", .{});
+                                    }
+                                }
                                 if (isHeapOwnerType(rhs_ty, self.zcu)) {
                                     if (self.unwrapOwnerLoadOperand(data.bin_op.rhs)) |src_ptr| {
                                         if (self.resolvePlace(src_ptr)) |src_p| {
@@ -5681,12 +5946,12 @@ const CoreChecker = struct {
                             try self.checkOwnerNotMovedByPlace(rp, loaded_ty, "load");
                             const is_mal_header_copy = ZestCommon.isMultiArrayListStruct(loaded_ty, self.zcu) or
                                 ZestCommon.isMultiArrayListSliceStruct(loaded_ty, self.zcu);
+                            const lu = classifyType(loaded_ty, self.zcu);
                             if (!is_mal_header_copy) {
                                 var read_p = rp;
                                 read_p.is_mut = false;
-                                try self.checkAccessAgainstBorrows(read_p, pos);
+                                try self.checkAccessAgainstBorrowsEx(read_p, pos, if (lu == .ref or lu == .view) inst else null);
                             }
-                            const lu = classifyType(loaded_ty, self.zcu);
                             if (lu == .ref or lu == .view) {
                                 const load_slot_opt: ?Air.Inst.Index = blk_ls: {
                                     var s = data.ty_op.operand.toIndex() orelse break :blk_ls null;
@@ -5821,23 +6086,30 @@ const CoreChecker = struct {
                         defer dst_origins.deinit(self.zcu.gpa);
                         var dst_unk = false;
                         try self.collectRefOriginPlaces(data.bin_op.lhs, false, &dst_origins, &dst_unk);
+                        const is_memmove = tag == .memmove;
+                        const lhs_mm_inst: ?Air.Inst.Index = if (is_memmove) data.bin_op.lhs.toIndex() else null;
                         for (dst_origins.items) |dp| {
                             if (dp.readonly_view) {
                                 return self.fail("zest.core.const_interior_mut: cannot mutate through *const view/owner pointer", .{});
                             }
                             var wp = dp;
                             wp.is_mut = true;
-                            try self.checkAccessAgainstAllBorrows(wp, pos, false);
+                            try self.checkAccessAgainstBorrowsEx(wp, pos, if (is_memmove) (dp.holder orelse lhs_mm_inst) else null);
+                            try self.checkAccessAgainstScopeBorrows(wp, false);
+                            try self.recordLoopMutPlace(wp, false);
                         }
                         if (tag == .memcpy or tag == .memmove) {
                             var src_origins: std.ArrayListUnmanaged(Place) = .empty;
                             defer src_origins.deinit(self.zcu.gpa);
                             var src_unk = false;
                             try self.collectRefOriginPlaces(data.bin_op.rhs, false, &src_origins, &src_unk);
+                            const rhs_mm_inst: ?Air.Inst.Index = if (is_memmove) data.bin_op.rhs.toIndex() else null;
                             for (src_origins.items) |sp| {
                                 var rp = sp;
                                 rp.is_mut = false;
-                                try self.checkAccessAgainstAllBorrows(rp, pos, false);
+                                try self.checkAccessAgainstBorrowsEx(rp, pos, if (is_memmove) (sp.holder orelse rhs_mm_inst) else null);
+                                try self.checkAccessAgainstScopeBorrows(rp, false);
+                                try self.recordLoopMutPlace(rp, false);
                             }
                             if (tag == .memcpy) {
                                 for (dst_origins.items) |dp| {
@@ -6721,6 +6993,14 @@ const CoreChecker = struct {
                             self.air.extraData(Air.StructField, data.ty_pl.payload).data.struct_operand
                         else
                             data.ty_op.operand;
+                        const field_idx: u32 = switch (tag) {
+                            .struct_field_ptr => self.air.extraData(Air.StructField, data.ty_pl.payload).data.field_index,
+                            .struct_field_ptr_index_0 => 0,
+                            .struct_field_ptr_index_1 => 1,
+                            .struct_field_ptr_index_2 => 2,
+                            .struct_field_ptr_index_3 => 3,
+                            else => unreachable,
+                        };
                         const ptr_ty = self.air.typeOf(struct_ptr, ip);
                         if (ptr_ty.zigTypeTag(self.zcu) == .pointer) {
                             const struct_ty = ptr_ty.childType(self.zcu);
@@ -6729,6 +7009,25 @@ const CoreChecker = struct {
                             }
                             if (ZestCommon.isMemAllocatorType(struct_ty, self.zcu)) {
                                 return self.fail("zest.core.type_wall: direct field access on std.mem.Allocator is forbidden in Core Zest", .{});
+                            }
+                            if (ZestCommon.isIoType(struct_ty, self.zcu)) {
+                                return self.fail("zest.core.type_wall: direct field access on std.Io is forbidden in Core Zest", .{});
+                            }
+                            if (ZestCommon.isIoWriterAllocatingType(struct_ty, self.zcu) and
+                                field_idx < struct_ty.structFieldCount(self.zcu))
+                            {
+                                const fname = if (struct_ty.structFieldName(field_idx, self.zcu).unwrap()) |nts| nts.toSlice(ip) else "";
+                                if (!std.mem.eql(u8, fname, "writer")) {
+                                    return self.fail("zest.core.type_wall: direct access to internal field '{s}' on std.Io.Writer.Allocating is forbidden in Core Zest", .{fname});
+                                }
+                            }
+                            if (ZestCommon.isIoReaderType(struct_ty, self.zcu) and
+                                field_idx < struct_ty.structFieldCount(self.zcu))
+                            {
+                                const fname = if (struct_ty.structFieldName(field_idx, self.zcu).unwrap()) |nts| nts.toSlice(ip) else "";
+                                if (std.mem.eql(u8, fname, "buffer")) {
+                                    return self.fail("zest.core.type_wall: direct access to internal field 'buffer' on std.Io.Reader is forbidden in Core Zest (use buffered())", .{});
+                                }
                             }
                         }
                         const res_ty = self.air.typeOfIndex(inst, ip);
@@ -6847,6 +7146,25 @@ const CoreChecker = struct {
                         }
                         if (ZestCommon.isMemAllocatorType(struct_ty, self.zcu)) {
                             return self.fail("zest.core.type_wall: direct field access on std.mem.Allocator is forbidden in Core Zest", .{});
+                        }
+                        if (ZestCommon.isIoType(struct_ty, self.zcu)) {
+                            return self.fail("zest.core.type_wall: direct field access on std.Io is forbidden in Core Zest", .{});
+                        }
+                        if (ZestCommon.isIoWriterAllocatingType(struct_ty, self.zcu) and
+                            sf.field_index < struct_ty.structFieldCount(self.zcu))
+                        {
+                            const fname = if (struct_ty.structFieldName(sf.field_index, self.zcu).unwrap()) |nts| nts.toSlice(ip) else "";
+                            if (!std.mem.eql(u8, fname, "writer")) {
+                                return self.fail("zest.core.type_wall: direct access to internal field '{s}' on std.Io.Writer.Allocating is forbidden in Core Zest", .{fname});
+                            }
+                        }
+                        if (ZestCommon.isIoReaderType(struct_ty, self.zcu) and
+                            sf.field_index < struct_ty.structFieldCount(self.zcu))
+                        {
+                            const fname = if (struct_ty.structFieldName(sf.field_index, self.zcu).unwrap()) |nts| nts.toSlice(ip) else "";
+                            if (std.mem.eql(u8, fname, "buffer")) {
+                                return self.fail("zest.core.type_wall: direct access to internal field 'buffer' on std.Io.Reader is forbidden in Core Zest (use buffered())", .{});
+                            }
                         }
                         const res_ty = self.air.typeOfIndex(inst, ip);
                         _ = try self.checkTypeAllowed(res_ty, "field access");

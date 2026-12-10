@@ -750,8 +750,24 @@ const AllocSlot = struct {
     var_name: ?[:0]const u8,
     undef_loc: ?DbgLoc,
     const_int: ?u64 = null,
+    /// If non-null, identifies the `std.Io.Reader.readSliceShort` call that most recently
+    /// populated a prefix of this slot without a subsequent non-defined overwrite.
+    /// Forms a height-2 flat lattice (`some(call_inst)` -> `null`) so loop joins always converge.
+    short_read_call: ?Air.Inst.Index = null,
+    /// If non-null, identifies the `std.Io.Reader.readSliceAll` / `readSliceEndian` call
+    /// whose deferred success-branch promotion is still valid for this slot. Cleared on any
+    /// non-defined write (`buf = undefined`) so a stale error union cannot resurrect `undefined`.
+    ok_out_call: ?Air.Inst.Index = null,
     val: AbsVal = .{},
     rls_entries: []const RlsEntry = &.{},
+};
+
+/// Single-origin destination buffer written by a `std.Io.Reader.readSliceShort` call,
+/// paired with the call instruction so `buf[0..n]` using the returned length `n` is
+/// proven initialized iff `buf` has not been overwritten with undefined memory since.
+const ShortReadBuf = struct {
+    call_inst: Air.Inst.Index,
+    origin: PtrOrigin,
 };
 
 const PtrOrigin = struct {
@@ -1383,6 +1399,14 @@ const UninitChecker = struct {
     /// Only stores non-depth-truncated results so repeated calls return canonical
     /// `*const AbsVal` pointers that short-circuit in `valEql` and `joinVal`.
     untrusted_ptr_memo: std.AutoHashMapUnmanaged(UntrustedPtrMemoKey, ?*const AbsVal) = .empty,
+    /// Maps an error-returning `std.Io.Reader.readSliceAll` / `readSliceEndian` call
+    /// instruction to its destination slice `AbsVal`, which is promoted to `.defined`
+    /// only on the non-error branch of `.@"try"` / `.cond_br`.
+    ok_out_bufs: std.AutoHashMapUnmanaged(Air.Inst.Index, AbsVal) = .empty,
+    /// Maps a `std.Io.Reader.readSliceShort` call instruction to its destination buffer,
+    /// propagated onto the unwrapped `usize` length SSA instruction in `short_read_lens`.
+    short_read_calls: std.AutoHashMapUnmanaged(Air.Inst.Index, ShortReadBuf) = .empty,
+    short_read_lens: std.AutoHashMapUnmanaged(Air.Inst.Index, ShortReadBuf) = .empty,
     loop_modified: ?[]bool = null,
     loop_wrote_non_defined: ?[]bool = null,
     cur_inst: ?Air.Inst.Index = null,
@@ -2051,6 +2075,8 @@ const UninitChecker = struct {
             .var_name = a.var_name orelse b.var_name,
             .undef_loc = a.undef_loc orelse b.undef_loc,
             .const_int = if (a.const_int == b.const_int) a.const_int else null,
+            .short_read_call = if (a.short_read_call == b.short_read_call) a.short_read_call else null,
+            .ok_out_call = if (a.ok_out_call == b.ok_out_call) a.ok_out_call else null,
             .val = try joinVal(arena, a.val, b.val),
             .rls_entries = try joinRlsEntries(arena, a.rls_entries, b.rls_entries),
         };
@@ -2112,6 +2138,8 @@ const UninitChecker = struct {
             const joined = try joinSlot(arena, d.*, s);
             if (joined.state != d.state or
                 joined.const_int != d.const_int or
+                joined.short_read_call != d.short_read_call or
+                joined.ok_out_call != d.ok_out_call or
                 !rlsEntriesEql(joined.rls_entries, d.rls_entries) or
                 !valEql(joined.val, d.val))
             {
@@ -2179,6 +2207,22 @@ const UninitChecker = struct {
         return ZestCommon.isOutSliceStructType(ty, zcu, .{ .unwrap_opt_err = false, .require_layout = true });
     }
 
+    /// Returns true if `ty` is Zig 0.17's `std.Io.Writer` with a resolved layout.
+    /// Modeled identically to `std.zest.OutSlice`: `buffer[0..end]` is initialized while
+    /// `buffer[end..]` may remain `undefined`.
+    fn isIoWriterStructType(zcu: *Zcu, ty: Type) bool {
+        if (!ZestCommon.isIoWriterType(ty, zcu)) return false;
+        const ip = &zcu.intern_pool;
+        return ip.loadStructType(ty.toIntern()).want_layout;
+    }
+
+    /// Returns true if `ty` is Zig 0.17's `std.Io.Reader` with a resolved layout.
+    fn isIoReaderStructType(zcu: *Zcu, ty: Type) bool {
+        if (!ZestCommon.isIoReaderType(ty, zcu)) return false;
+        const ip = &zcu.intern_pool;
+        return ip.loadStructType(ty.toIntern()).want_layout;
+    }
+
     fn isBoundedArrayStructType(zcu: *Zcu, ty: Type) bool {
         return ZestCommon.isBoundedArrayStructType(ty, zcu, .{ .unwrap_opt_err = false, .require_layout = true });
     }
@@ -2217,7 +2261,7 @@ const UninitChecker = struct {
                     if (isTraversableType(zcu, child)) walker.push(gpa, child.toIntern()) catch return true;
                 },
                 .@"struct" => {
-                    if (isOutSliceStructType(zcu, cur)) return true;
+                    if (isOutSliceStructType(zcu, cur) or isIoWriterStructType(zcu, cur) or isIoReaderStructType(zcu, cur)) return true;
                     if (cur.isTuple(zcu)) {
                         for (ip.indexToKey(cur_ip).tuple_type.types.get(ip)) |fty_ip| {
                             if (fty_ip == .none) continue;
@@ -2295,7 +2339,7 @@ const UninitChecker = struct {
                     if (isTraversableType(zcu, child)) walker.push(gpa, child.toIntern()) catch return true;
                 },
                 .@"struct" => {
-                    if (isBoundedArrayStructType(zcu, cur) or isOutSliceStructType(zcu, cur)) return true;
+                    if (isBoundedArrayStructType(zcu, cur) or isOutSliceStructType(zcu, cur) or isIoWriterStructType(zcu, cur) or isIoReaderStructType(zcu, cur)) return true;
                     if (cur.isTuple(zcu)) {
                         const tuple = ip.indexToKey(cur_ip).tuple_type;
                         for (tuple.types.get(ip)) |fty_ip| {
@@ -2424,6 +2468,15 @@ const UninitChecker = struct {
                     }
                     return .{};
                 }
+                if (include_out_slice_buf and (isIoWriterStructType(self.zcu, ty) or isIoReaderStructType(self.zcu, ty))) {
+                    if (structFieldIndexByName(self.zcu, ty, "buffer")) |buf_idx| {
+                        return .{ .fields = try self.arena.dupe(FieldVal, &.{.{
+                            .index = @intCast(buf_idx),
+                            .val = .{ .ptr_taint = .{ .always_uninit = true } },
+                        }}) };
+                    }
+                    return .{};
+                }
                 var out_fields: std.ArrayList(FieldVal) = .empty;
                 if (ty.isTuple(self.zcu)) {
                     const tuple = ip.indexToKey(raw).tuple_type;
@@ -2489,6 +2542,59 @@ const UninitChecker = struct {
         if (!isStdModNav(zcu, nav)) return false;
         return navFqnHasStructPrefixAndSuffix(zcu, nav, "zest.OutSlice(", ").init") and
             isOutSliceStructType(zcu, ret_ty);
+    }
+
+    /// Returns true if `callee` is Zig 0.17's `std.Io.Writer.fixed(buffer: []u8) Writer`.
+    /// Passing an uninitialized `&buf` does not read `buf`; `Writer` only writes up to `end`,
+    /// while `buf` itself stays uninitialized for direct reads.
+    fn isIoWriterFixedCall(zcu: *Zcu, callee: Air.Inst.Ref, args: []const Air.Inst.Ref, ret_ty: Type) bool {
+        if (args.len < 1) return false;
+        const nav = resolveOrigCalleeNav(zcu, callee) orelse return false;
+        if (!isStdModNav(zcu, nav)) return false;
+        const ip = &zcu.intern_pool;
+        const fqn = ip.getNav(nav).fqn.toSlice(ip);
+        const is_fixed = std.mem.eql(u8, fqn, "Io.Writer.fixed") or
+            std.mem.endsWith(u8, fqn, ".Io.Writer.fixed");
+        return is_fixed and isIoWriterStructType(zcu, ret_ty);
+    }
+
+    const IoReaderOutBufKind = enum { none, all, short };
+
+    /// Classifies Zig 0.17 `std.Io.Reader` out-buffer sink methods:
+    /// - `.all`: `readSliceAll` / `readSliceEndian` — never reads `args[1]`, and on non-error
+    ///   return guarantees all bytes of `args[1]` are initialized.
+    /// - `.short`: `readSliceShort` — never reads `args[1]`, and on non-error return `n`
+    ///   guarantees only the prefix `args[1][0..n]` is initialized.
+    fn classifyIoReaderOutBufCall(
+        zcu: *Zcu,
+        air: *const Air,
+        nav_opt: ?InternPool.Nav.Index,
+        is_std_callee: bool,
+        args: []const Air.Inst.Ref,
+    ) IoReaderOutBufKind {
+        if (!is_std_callee or args.len < 2) return .none;
+        const nav = nav_opt orelse return .none;
+        const ip = &zcu.intern_pool;
+        const recv_ty = unwrapOptErrType(zcu, air.typeOf(args[0], ip));
+        if (isPoisonOrNone(recv_ty) or recv_ty.zigTypeTag(zcu) != .pointer) return .none;
+        if (!ZestCommon.isIoReaderType(recv_ty.childType(zcu), zcu)) return .none;
+        const buf_ty = unwrapOptErrType(zcu, air.typeOf(args[1], ip));
+        if (isPoisonOrNone(buf_ty) or buf_ty.zigTypeTag(zcu) != .pointer) return .none;
+        if (buf_ty.ptrSize(zcu) != .slice or !buf_ty.ptrIsMutable(zcu)) return .none;
+        const fqn = ip.getNav(nav).fqn.toSlice(ip);
+        if (std.mem.eql(u8, fqn, "Io.Reader.readSliceAll") or
+            std.mem.endsWith(u8, fqn, ".Io.Reader.readSliceAll") or
+            std.mem.eql(u8, fqn, "Io.Reader.readSliceEndian") or
+            std.mem.endsWith(u8, fqn, ".Io.Reader.readSliceEndian"))
+        {
+            return .all;
+        }
+        if (std.mem.eql(u8, fqn, "Io.Reader.readSliceShort") or
+            std.mem.endsWith(u8, fqn, ".Io.Reader.readSliceShort"))
+        {
+            return .short;
+        }
+        return .none;
     }
 
     fn isMutByteBufPtr(zcu: *Zcu, ty: Type) bool {
@@ -2604,6 +2710,12 @@ const UninitChecker = struct {
         const fname = (agg_ty.structFieldName(field_idx, zcu).unwrap() orelse return false).toSlice(ip);
         if (isOutSliceStructType(zcu, agg_ty)) {
             return std.mem.eql(u8, fname, "buf") or std.mem.eql(u8, fname, "pos");
+        }
+        if (isIoWriterStructType(zcu, agg_ty)) {
+            return std.mem.eql(u8, fname, "buffer") or std.mem.eql(u8, fname, "end") or std.mem.eql(u8, fname, "vtable");
+        }
+        if (isIoReaderStructType(zcu, agg_ty)) {
+            return std.mem.eql(u8, fname, "buffer") or std.mem.eql(u8, fname, "seek") or std.mem.eql(u8, fname, "end") or std.mem.eql(u8, fname, "vtable");
         }
         if (isBoundedArrayStructType(zcu, agg_ty)) {
             return std.mem.eql(u8, fname, "len");
@@ -3513,6 +3625,8 @@ const UninitChecker = struct {
         const root_eff = unwrapOptErrType(self.zcu, root_ty);
         if (isPoisonOrNone(root_eff)) return root_val.ptr_taint.always_uninit or root_val.ptr_taint.mal_bytes;
         if (isOutSliceStructType(self.zcu, root_eff) or
+            isIoWriterStructType(self.zcu, root_eff) or
+            isIoReaderStructType(self.zcu, root_eff) or
             isBoundedArrayStructType(self.zcu, root_eff) or
             isMultiArrayListStructType(self.zcu, root_eff))
         {
@@ -3594,6 +3708,8 @@ const UninitChecker = struct {
                 continue;
             }
             if (isOutSliceStructType(self.zcu, eff) or
+                isIoWriterStructType(self.zcu, eff) or
+                isIoReaderStructType(self.zcu, eff) or
                 isBoundedArrayStructType(self.zcu, eff) or
                 isMultiArrayListStructType(self.zcu, eff))
             {
@@ -4121,6 +4237,8 @@ const UninitChecker = struct {
         const root_eff = unwrapOptErrType(self.zcu, root_ty);
         if (isPoisonOrNone(root_eff)) return;
         if (isOutSliceStructType(self.zcu, root_eff) or
+            isIoWriterStructType(self.zcu, root_eff) or
+            isIoReaderStructType(self.zcu, root_eff) or
             isBoundedArrayStructType(self.zcu, root_eff) or
             isMultiArrayListStructType(self.zcu, root_eff))
         {
@@ -4161,6 +4279,8 @@ const UninitChecker = struct {
             const eff = unwrapOptErrType(self.zcu, ty);
             if (isPoisonOrNone(eff)) continue;
             if (isOutSliceStructType(self.zcu, eff) or
+                isIoWriterStructType(self.zcu, eff) or
+                isIoReaderStructType(self.zcu, eff) or
                 isBoundedArrayStructType(self.zcu, eff) or
                 isMultiArrayListStructType(self.zcu, eff))
             {
@@ -4989,6 +5109,12 @@ const UninitChecker = struct {
                                 proj.ptr_taint.always_uninit = true;
                             }
                         }
+                    } else if ((isIoWriterStructType(self.zcu, agg_ty) or isIoReaderStructType(self.zcu, agg_ty)) and field_idx < agg_ty.structFieldCount(self.zcu)) {
+                        if (agg_ty.structFieldName(field_idx, self.zcu).unwrap()) |name_nts| {
+                            if (std.mem.eql(u8, name_nts.toSlice(ip), "buffer") and base_val.origins.isEmpty()) {
+                                proj.ptr_taint.always_uninit = true;
+                            }
+                        }
                     } else if (field_ty_opt) |fty| {
                         if (typeMayContainUntrustedZestContainer(self.zcu, fty)) {
                             proj.is_untrusted_container = true;
@@ -5043,6 +5169,10 @@ const UninitChecker = struct {
             self.markSlotModified(origin.alloc_idx, mark_val.kind != .defined);
             const slot = &state.slots.items[origin.alloc_idx];
             slot.const_int = null;
+            if (mark_val.kind != .defined) {
+                slot.short_read_call = null;
+                slot.ok_out_call = null;
+            }
             const exact = single and !origin.has_untracked_offset and !pathHasWildcard(origin.path);
             if (!origin.is_partial) {
                 try finalizeRlsMatchingPath(self.arena, slot, &.{});
@@ -5083,6 +5213,34 @@ const UninitChecker = struct {
                 }
             }
         }
+    }
+
+    /// Records an error-union out-buffer destination in `ok_out_bufs` and stamps each
+    /// target slot's `ok_out_call` token so a subsequent non-defined write (`buf = undefined`)
+    /// invalidates the deferred promotion before `try` / `if` unpacks the error union.
+    fn recordOkOutBuf(self: *UninitChecker, state: *StateVec, eu_inst: Air.Inst.Index, out_val: AbsVal) Allocator.Error!void {
+        if (out_val.origins.isEmpty()) return;
+        try self.ok_out_bufs.put(self.arena, eu_inst, out_val);
+        for (out_val.origins.slice()) |o| {
+            if (o.alloc_idx < state.slots.items.len) {
+                state.slots.items[o.alloc_idx].ok_out_call = eu_inst;
+            }
+        }
+    }
+
+    /// Promotes the destination buffer of a `readSliceAll` / `readSliceEndian` call on its
+    /// non-error branch, skipping any slot whose `ok_out_call` token was invalidated by an
+    /// intervening non-defined write (`buf = undefined`) or diverging branch join.
+    fn applyOkOutBuf(self: *UninitChecker, state: *StateVec, eu_inst: Air.Inst.Index) Allocator.Error!void {
+        const out_val = self.ok_out_bufs.get(eu_inst) orelse return;
+        if (out_val.origins.isEmpty()) return;
+        const orig = out_val.origins.slice();
+        for (orig) |o| {
+            if (o.alloc_idx >= state.slots.items.len or state.slots.items[o.alloc_idx].ok_out_call != eu_inst) {
+                return;
+            }
+        }
+        try self.markTargetSlot(state, out_val, .{ .kind = .defined });
     }
 
     fn analyzeBody(
@@ -5249,6 +5407,13 @@ const UninitChecker = struct {
                 .wrap_errunion_payload,
                 => {
                     try self.setInstVal(inst, try self.getVal(data.ty_op.operand));
+                    if (tag == .unwrap_errunion_payload) {
+                        if (data.ty_op.operand.toIndex()) |op_inst| {
+                            if (self.short_read_calls.get(op_inst)) |srb| {
+                                try self.short_read_lens.put(self.arena, inst, srb);
+                            }
+                        }
+                    }
                 },
                 .optional_payload_ptr_set,
                 .errunion_payload_ptr_set,
@@ -5598,6 +5763,80 @@ const UninitChecker = struct {
                             (tags[@backingInt(li)] == .ptr_elem_ptr or tags[@backingInt(li)] == .slice_elem_ptr)
                         else
                             false;
+                        // If this is `buf[0..n]` where `n` is the exact unwrapped byte count
+                        // returned by `std.Io.Reader.readSliceShort(&buf)` and `buf` has not
+                        // been invalidated since that call, the slice covers the initialized
+                        // prefix `[0..n]` even though `buf[n..]` remains uninitialized.
+                        // Requires a 1-byte element slice and wildcard-free origin path so
+                        // neither wider-element slices (`[]u32`) nor dynamic array indices
+                        // (`bufs[i]` vs `bufs[j]`) can bypass initialization tracking.
+                        if (tag == .slice) {
+                            const slice_ty = air.typeOfIndex(inst, ip);
+                            const elem_is_byte = !isPoisonOrNone(slice_ty) and
+                                slice_ty.zigTypeTag(self.zcu) == .pointer and
+                                slice_ty.ptrSize(self.zcu) == .slice and blk_eb: {
+                                    const elem_ty = slice_ty.childType(self.zcu);
+                                    break :blk_eb !isPoisonOrNone(elem_ty) and
+                                        elem_ty.zigTypeTag(self.zcu) == .int and
+                                        elem_ty.intInfo(self.zcu).bits == 8;
+                                };
+                            if (elem_is_byte) {
+                                if (bin.rhs.toIndex()) |len_inst| {
+                                    if (self.short_read_lens.get(len_inst)) |srb| {
+                                        // Unwrap zero-offset base pointer conversions (`ptr_add(_, 0)`,
+                                        // `ptr_sub(_, 0)`, `ptr_cast`, `slice_ptr`, `array_to_slice`,
+                                        // `ptr_elem_ptr(_, 0)`) to recover the exact offset-0 origin.
+                                        var base_ref = bin.lhs;
+                                        var walked_zero_elem = false;
+                                        for (0..8) |_| {
+                                            const bi = base_ref.toIndex() orelse break;
+                                            const bidx = @backingInt(bi);
+                                            switch (tags[bidx]) {
+                                                .ptr_add, .ptr_sub => {
+                                                    const pb = air.extraData(Air.Bin, datas[bidx].ty_pl.payload).data;
+                                                    if ((ZestCommon.getConstU64(self.zcu, pb.rhs) orelse 1) != 0) break;
+                                                    base_ref = pb.lhs;
+                                                },
+                                                .ptr_elem_ptr, .slice_elem_ptr => {
+                                                    const pb = air.extraData(Air.Bin, datas[bidx].ty_pl.payload).data;
+                                                    if ((ZestCommon.getConstU64(self.zcu, pb.rhs) orelse 1) != 0) break;
+                                                    walked_zero_elem = true;
+                                                    base_ref = pb.lhs;
+                                                },
+                                                .ptr_cast, .slice_ptr, .array_to_slice, .bit_cast, .bit_cast_safe => {
+                                                    base_ref = datas[bidx].ty_op.operand;
+                                                },
+                                                else => break,
+                                            }
+                                        }
+                                        const base_val = try self.getVal(base_ref);
+                                        if (base_val.origins.count() == 1) {
+                                            const bo = base_val.origins.items[0];
+                                            const gen_ok = bo.alloc_idx == srb.origin.alloc_idx and
+                                                bo.alloc_idx < state.slots.items.len and
+                                                state.slots.items[bo.alloc_idx].short_read_call == srb.call_inst and
+                                                !bo.has_untracked_offset and
+                                                !pathHasWildcard(bo.path);
+                                            const path_at_zero = if (gen_ok) blk_pz: {
+                                                if (pathEql(bo.path, srb.origin.path)) break :blk_pz true;
+                                                if (walked_zero_elem and bo.path.len == srb.origin.path.len + 1 and
+                                                    pathEql(bo.path[0..srb.origin.path.len], srb.origin.path))
+                                                {
+                                                    if (bo.path[srb.origin.path.len]) |ei| {
+                                                        break :blk_pz ei == 0;
+                                                    }
+                                                }
+                                                break :blk_pz false;
+                                            } else false;
+                                            if (path_at_zero) {
+                                                try self.setInstVal(inst, .{ .kind = .defined });
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         if (!lhs_val.origins.isEmpty()) {
                             const bases = lhs_val.origins.slice();
                             const out = try self.arena.alloc(PtrOrigin, bases.len);
@@ -5856,6 +6095,12 @@ const UninitChecker = struct {
                                     proj.ptr_taint.always_uninit = true;
                                 }
                             }
+                        } else if ((isIoWriterStructType(self.zcu, agg_ty) or isIoReaderStructType(self.zcu, agg_ty)) and sf.field_index < agg_ty.structFieldCount(self.zcu)) {
+                            if (agg_ty.structFieldName(sf.field_index, self.zcu).unwrap()) |name_nts| {
+                                if (std.mem.eql(u8, name_nts.toSlice(ip), "buffer")) {
+                                    proj.ptr_taint.always_uninit = true;
+                                }
+                            }
                         } else if (typeMayContainUntrustedZestContainer(self.zcu, air.typeOfIndex(inst, ip))) {
                             proj.is_untrusted_container = true;
                         }
@@ -6065,6 +6310,10 @@ const UninitChecker = struct {
                             if (origin.alloc_idx >= state.slots.items.len) continue;
                             self.markSlotModified(origin.alloc_idx, rhs_non_def);
                             const slot = &state.slots.items[origin.alloc_idx];
+                            if (rhs_val.kind != .defined) {
+                                slot.short_read_call = null;
+                                slot.ok_out_call = null;
+                            }
                             if (self.cur_is_zest and report_errors and slot.is_global_nav and !is_rls_container_init and
                                 (rhs_val.kind != .defined or rhs_has_always_uninit))
                             {
@@ -6181,6 +6430,10 @@ const UninitChecker = struct {
                             if (origin.alloc_idx >= state.slots.items.len) continue;
                             self.markSlotModified(origin.alloc_idx, rhs_non_def);
                             const slot = &state.slots.items[origin.alloc_idx];
+                            if (rhs_val.kind != .defined) {
+                                slot.short_read_call = null;
+                                slot.ok_out_call = null;
+                            }
                             if (self.cur_is_zest and report_errors and slot.is_global_nav and
                                 (rhs_val.kind != .defined or rhs_has_always_uninit))
                             {
@@ -6528,9 +6781,11 @@ const UninitChecker = struct {
                         );
                     }
                     const is_out_slice_init = isOutSliceInitCall(self.zcu, call.callee, call.args, ret_ty);
+                    const is_io_writer_fixed = isIoWriterFixedCall(self.zcu, call.callee, call.args, ret_ty);
                     const is_do_not_opt = isStdMemDoNotOptimizeAway(self.zcu, call.callee);
                     const orig_nav = resolveOrigCalleeNav(self.zcu, call.callee);
                     const is_std_callee = if (orig_nav) |n| isStdModNav(self.zcu, n) else false;
+                    const io_reader_out_kind = classifyIoReaderOutBufCall(self.zcu, air, orig_nav, is_std_callee, call.args);
                     if (self.cur_is_zest and report_errors and orig_nav != null and isStdMemSwapNav(self.zcu, orig_nav.?) and call.args.len >= 2) {
                         const a0_ty = air.typeOf(call.args[0], ip);
                         if (!isPoisonOrNone(a0_ty) and a0_ty.zigTypeTag(self.zcu) == .pointer and
@@ -6585,15 +6840,102 @@ const UninitChecker = struct {
                             break :blk true;
                         };
                         const is_crypto_out_buf = isStdCryptoOutBufferParam(self.zcu, orig_nav, is_std_callee, arg_idx, arg_ty, call.args.len);
-                        if (!is_do_not_opt and !(is_out_slice_init and arg_idx == 0) and !(is_alloc_mem_mgmt and arg_idx >= 1) and !skip_heap_partial_read and !is_crypto_out_buf) {
+                        const is_io_reader_out_buf = io_reader_out_kind != .none and arg_idx == 1;
+                        const skip_out_buf_read = (is_out_slice_init and arg_idx == 0) or
+                            (is_io_writer_fixed and arg_idx == 0) or
+                            (is_alloc_mem_mgmt and arg_idx >= 1) or
+                            skip_heap_partial_read or
+                            is_crypto_out_buf or
+                            is_io_reader_out_buf;
+                        if (!is_do_not_opt and !skip_out_buf_read) {
                             try self.checkValNestedReads(state, arg_val, arg_ty, report_errors);
                         }
                         if (arg_ty.isPtrAtRuntime(self.zcu) or arg_ty.isSlice(self.zcu)) {
-                            if (!(is_out_slice_init and arg_idx == 0) and !(is_alloc_mem_mgmt and arg_idx >= 1) and !skip_heap_partial_read and !is_crypto_out_buf) {
+                            if (!skip_out_buf_read) {
                                 try self.checkRead(state, arg, report_errors);
                             }
                             if (is_crypto_out_buf) {
                                 try self.markTargetSlot(state, arg_val, .{ .kind = .defined });
+                            } else if (is_io_reader_out_buf) {
+                                switch (io_reader_out_kind) {
+                                    .all => {
+                                        // Unwrap full-slice `@ptrCast` (`slice(ptr_cast(slice_ptr(base)), mul(slice_len(base), k))`)
+                                        // emitted by `std.Io.Reader.readSliceEndian` / `std.mem.sliceAsBytes` so the
+                                        // underlying whole buffer is marked `.init` on the non-error path.
+                                        var out_val = arg_val;
+                                        if (arg.toIndex()) |ai| {
+                                            if (tags[@backingInt(ai)] == .slice) {
+                                                const sb = air.extraData(Air.Bin, datas[@backingInt(ai)].ty_pl.payload).data;
+                                                var ptr_cur = sb.lhs;
+                                                for (0..4) |_| {
+                                                    const pi = ptr_cur.toIndex() orelse break;
+                                                    const pidx = @backingInt(pi);
+                                                    switch (tags[pidx]) {
+                                                        .ptr_cast, .bit_cast, .bit_cast_safe => ptr_cur = datas[pidx].ty_op.operand,
+                                                        .slice_ptr => {
+                                                            const base_slice = datas[pidx].ty_op.operand;
+                                                            // Confirm slice byte length equals `base_slice.len * @sizeOf(Elem)`
+                                                            // (never a subslice or smaller factor of `base_slice`).
+                                                            const len_matches = blk_lm: {
+                                                                const base_ty = unwrapOptErrType(self.zcu, air.typeOf(base_slice, ip));
+                                                                if (isPoisonOrNone(base_ty) or base_ty.zigTypeTag(self.zcu) != .pointer) break :blk_lm false;
+                                                                const base_elem = base_ty.childType(self.zcu);
+                                                                if (isPoisonOrNone(base_elem) or base_elem.zigTypeTag(self.zcu) == .@"opaque" or !base_elem.hasRuntimeBits(self.zcu)) break :blk_lm false;
+                                                                const elem_bytes = base_elem.abiSize(self.zcu);
+                                                                const li = sb.rhs.toIndex() orelse break :blk_lm false;
+                                                                const lidx = @backingInt(li);
+                                                                switch (tags[lidx]) {
+                                                                    .slice_len => break :blk_lm elem_bytes == 1 and datas[lidx].ty_op.operand == base_slice,
+                                                                    .mul, .mul_safe, .mul_optimized => {
+                                                                        const ml = datas[lidx].bin_op.lhs;
+                                                                        const mr = datas[lidx].bin_op.rhs;
+                                                                        if (ml.toIndex()) |mli| {
+                                                                            if (tags[@backingInt(mli)] == .slice_len and
+                                                                                datas[@backingInt(mli)].ty_op.operand == base_slice and
+                                                                                (ZestCommon.getConstU64(self.zcu, mr) orelse 0) == elem_bytes)
+                                                                            {
+                                                                                break :blk_lm true;
+                                                                            }
+                                                                        }
+                                                                        if (mr.toIndex()) |mri| {
+                                                                            if (tags[@backingInt(mri)] == .slice_len and
+                                                                                datas[@backingInt(mri)].ty_op.operand == base_slice and
+                                                                                (ZestCommon.getConstU64(self.zcu, ml) orelse 0) == elem_bytes)
+                                                                            {
+                                                                                break :blk_lm true;
+                                                                            }
+                                                                        }
+                                                                        break :blk_lm false;
+                                                                    },
+                                                                    else => break :blk_lm false,
+                                                                }
+                                                            };
+                                                            if (len_matches) {
+                                                                out_val = try self.getVal(base_slice);
+                                                            }
+                                                            break;
+                                                        },
+                                                        else => break,
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        try self.recordOkOutBuf(state, inst, out_val);
+                                    },
+                                    .short => {
+                                        if (arg_val.origins.count() == 1) {
+                                            const so = arg_val.origins.items[0];
+                                            if (!so.has_untracked_offset and !pathHasWildcard(so.path) and so.alloc_idx < state.slots.items.len) {
+                                                state.slots.items[so.alloc_idx].short_read_call = inst;
+                                                try self.short_read_calls.put(self.arena, inst, .{
+                                                    .call_inst = inst,
+                                                    .origin = so,
+                                                });
+                                            }
+                                        }
+                                    },
+                                    .none => unreachable,
+                                }
                             }
                             for (arg_val.origins.slice()) |ao| {
                                 if (ao.alloc_idx < state.slots.items.len) {
@@ -6732,11 +7074,12 @@ const UninitChecker = struct {
                         }
                     }
 
-                    var ret_val = try self.buildUntrustedTypeVal(ret_ty, !is_out_slice_init, 0, 0);
-                    if (is_out_slice_init) {
+                    var ret_val = try self.buildUntrustedTypeVal(ret_ty, !(is_out_slice_init or is_io_writer_fixed), 0, 0);
+                    if (is_out_slice_init or is_io_writer_fixed) {
                         const buf_val = try self.getVal(call.args[0]);
+                        const buf_field_name = if (is_out_slice_init) "buf" else "buffer";
                         if (!buf_val.origins.isEmpty() or buf_val.ptr_taint.mal_bytes or buf_val.ptr_taint.always_uninit) {
-                            if (structFieldIndexByName(self.zcu, ret_ty, "buf")) |buf_idx| {
+                            if (structFieldIndexByName(self.zcu, ret_ty, buf_field_name)) |buf_idx| {
                                 ret_val = try putField(self.arena, ret_val, @intCast(buf_idx), .{
                                     .origins = buf_val.origins,
                                     .ptr_taint = .{
@@ -6817,6 +7160,17 @@ const UninitChecker = struct {
                 => {
                     try self.checkValueDefined(data.bin_op.lhs, report_errors);
                     try self.checkValueDefined(data.bin_op.rhs, report_errors);
+                    // Zig lowers `buf[0..n]` to `sub(n, @.zero_usize)` before `.slice`;
+                    // preserve the `readSliceShort` length provenance across `- 0`.
+                    if ((tag == .sub or tag == .sub_safe or tag == .sub_optimized) and
+                        (ZestCommon.getConstU64(self.zcu, data.bin_op.rhs) orelse 1) == 0)
+                    {
+                        if (data.bin_op.lhs.toIndex()) |lhs_inst| {
+                            if (self.short_read_lens.get(lhs_inst)) |srb| {
+                                try self.short_read_lens.put(self.arena, inst, srb);
+                            }
+                        }
+                    }
                 },
                 .int_cast,
                 .int_cast_safe,
@@ -6977,6 +7331,34 @@ const UninitChecker = struct {
                     if (!try self.applyBlockResult(inst, state) and exit == .terminated) {
                         return .terminated;
                     }
+                    // `std.Io.Reader.readSliceEndian` is `inline fn` returning `Error!void`:
+                    // its internal `try readSliceAll(...)` joins the error and success branches
+                    // at `dbg_inline_block` exit (producing `.maybe_init`), so register the
+                    // full destination slice (`buffer`, 2nd `dbg_arg_inline`) in `ok_out_bufs`
+                    // so the caller's non-error path promotes it to `.init` while the error path
+                    // still rejects uninitialized reads.
+                    if (isStdModNav(self.zcu, orig_inline_nav)) {
+                        const inline_fqn = ip.getNav(orig_inline_nav).fqn.toSlice(ip);
+                        if (std.mem.eql(u8, inline_fqn, "Io.Reader.readSliceEndian") or
+                            std.mem.endsWith(u8, inline_fqn, ".Io.Reader.readSliceEndian"))
+                        {
+                            var arg_count: usize = 0;
+                            for (dbg_blk.body) |binst| {
+                                if (tags[@backingInt(binst)] != .dbg_arg_inline) continue;
+                                if (arg_count == 1) {
+                                    const buf_ref = datas[@backingInt(binst)].pl_op.operand;
+                                    const buf_ty = unwrapOptErrType(self.zcu, air.typeOf(buf_ref, ip));
+                                    if (!isPoisonOrNone(buf_ty) and buf_ty.zigTypeTag(self.zcu) == .pointer and
+                                        buf_ty.ptrSize(self.zcu) == .slice and buf_ty.ptrIsMutable(self.zcu))
+                                    {
+                                        try self.recordOkOutBuf(state, inst, try self.getVal(buf_ref));
+                                    }
+                                    break;
+                                }
+                                arg_count += 1;
+                            }
+                        }
+                    }
                 },
                 .@"try", .try_cold => {
                     const tr = air.unwrapTry(inst);
@@ -6986,6 +7368,12 @@ const UninitChecker = struct {
                     const saved_dbg = self.cur_dbg;
                     _ = try self.analyzeBody(tr.else_body, &err_state, report_errors);
                     self.cur_dbg = saved_dbg;
+                    if (tr.error_union.toIndex()) |eu_inst| {
+                        try self.applyOkOutBuf(state, eu_inst);
+                        if (self.short_read_calls.get(eu_inst)) |srb| {
+                            try self.short_read_lens.put(self.arena, inst, srb);
+                        }
+                    }
                 },
                 .try_ptr, .try_ptr_cold => {
                     const tp = air.unwrapTryPtr(inst);
@@ -7002,6 +7390,18 @@ const UninitChecker = struct {
                     try self.checkValueDefined(cb.condition, report_errors);
                     const saved_dbg = self.cur_dbg;
                     var then_state = try self.cloneState(state);
+                    if (cb.condition.toIndex()) |cond_inst| {
+                        const cond_tag = tags[@backingInt(cond_inst)];
+                        if (cond_tag == .is_err or cond_tag == .is_non_err) {
+                            if (datas[@backingInt(cond_inst)].un_op.toIndex()) |eu_inst| {
+                                if (cond_tag == .is_err) {
+                                    try self.applyOkOutBuf(state, eu_inst);
+                                } else {
+                                    try self.applyOkOutBuf(&then_state, eu_inst);
+                                }
+                            }
+                        }
+                    }
                     _ = try self.analyzeBody(cb.then_body, &then_state, report_errors);
                     self.cur_dbg = saved_dbg;
                     _ = try self.analyzeBody(cb.else_body, state, report_errors);

@@ -132,7 +132,7 @@ pub fn main(init: std.process.Init) !void {
     };
 
     if (run_infra) {
-        const ok = try runInfraSuite(gpa, arena, io, compiler, lib_dir, global_cache, cwd_path);
+        const ok = try runInfraSuite(gpa, arena, io, compiler, lib_dir, global_cache, cwd_path, filter_substr);
         if (!ok) std.process.exit(1);
         return;
     }
@@ -686,6 +686,7 @@ fn runInfraSuite(
     lib_dir: []const u8,
     global_cache: []const u8,
     cwd_path: []const u8,
+    filter_substr: ?[]const u8,
 ) !bool {
     const work_root = try Dir.path.join(arena, &.{ cwd_path, ".zig-cache", "zest-infra-work" });
     try Dir.cwd().deleteTree(io, work_root);
@@ -716,11 +717,28 @@ fn runInfraSuite(
         .{ .name = "fzest_cyclic_mutually_recursive_types_detects_allowzero", .func = infraFzestCyclicMutuallyRecursiveTypesDetectsAllowZero },
         .{ .name = "fzest_cyclic_bounded_array_no_hang", .func = infraFzestCyclicBoundedArrayNoHang },
         .{ .name = "fzest_deep_wrapper_does_not_poison_untrusted_memo", .func = infraFzestDeepWrapperNoMemoPoison },
+        .{ .name = "fzest_std_testing_allocator_allowed", .func = infraFzestStdTestingAllocatorAllowed },
+        .{ .name = "fzest_user_safe_allocator_global_rejected", .func = infraFzestUserSafeAllocatorGlobalRejected },
+        .{ .name = "fzest_memmove_overlap_allowed_memcpy_rejected", .func = infraFzestMemmoveOverlapAllowedMemcpyRejected },
+        .{ .name = "fzest_io_writer_fixed_and_reader_out_bufs", .func = infraFzestIoWriterFixedAndReaderOutBufs },
+        .{ .name = "fzest_std_io_type_wall_and_soundness", .func = infraFzestStdIoTypeWallAndSoundness },
+        .{ .name = "fzest_neon_r1_testing_alloc_field_ptr_bypass", .func = infraFzestNeonR1TestingAllocFieldPtrBypass },
+        .{ .name = "fzest_neon_r1_short_read_wildcard_and_elem_size", .func = infraFzestNeonR1ShortReadWildcardAndElemSize },
+        .{ .name = "fzest_neon_r1_stale_ok_out_buf_resurrects_undef", .func = infraFzestNeonR1StaleOkOutBufResurrectsUndef },
+        .{ .name = "fzest_neon_r1_writer_allocating_uninit_and_escape_methods", .func = infraFzestNeonR1WriterAllocatingUninitAndEscapeMethods },
+        .{ .name = "fzest_neon_r1_reader_rodata_segfault_and_struct_ptr", .func = infraFzestNeonR1ReaderRodataSegfaultAndStructPtr },
+        .{ .name = "fzest_neon_r1_allocating_internal_field_access", .func = infraFzestNeonR1AllocatingInternalFieldAccess },
+        .{ .name = "fzest_neon_r1_reader_buffer_uninit_taint", .func = infraFzestNeonR1ReaderBufferUninitTaint },
     };
 
     var passed: usize = 0;
     var failed: usize = 0;
+    var matched: usize = 0;
     for (tests) |t| {
+        if (filter_substr) |f| {
+            if (mem.indexOf(u8, t.name, f) == null) continue;
+        }
+        matched += 1;
         const sub = try Dir.path.join(arena, &.{ work_root, t.name });
         try Dir.cwd().createDirPath(io, sub);
         if (t.func(gpa, arena, io, compiler, lib_dir, global_cache, sub)) |_| {
@@ -731,8 +749,8 @@ fn runInfraSuite(
             std.debug.print("[FAIL] {s}: {s}\n", .{ t.name, @errorName(err) });
         }
     }
-    std.debug.print("\nInfra tests: {d}/{d} passed, {d} failed\n", .{ passed, tests.len, failed });
-    return failed == 0;
+    std.debug.print("\nInfra tests: {d}/{d} passed, {d} failed\n", .{ passed, matched, failed });
+    return failed == 0 and matched > 0;
 }
 
 fn infraCheckZest(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
@@ -1530,6 +1548,816 @@ fn infraFzestDeepWrapperNoMemoPoison(_: mem.Allocator, arena: mem.Allocator, io:
         std.debug.print("stderr:\n{s}\n", .{res.stderr});
         return error.MissingExpectedUninitReadError;
     }
+}
+
+fn assertFzestExpectCode(
+    arena: mem.Allocator,
+    io: Io,
+    compiler: []const u8,
+    lib_dir: []const u8,
+    global_cache: []const u8,
+    dir: []const u8,
+    filename: []const u8,
+    source: []const u8,
+    use_test_cmd: bool,
+    expected_code: ?[]const u8,
+) !void {
+    const src = try Dir.path.join(arena, &.{ dir, filename });
+    try Dir.cwd().writeFile(io, .{ .sub_path = src, .data = source });
+    const argv_check = [_][]const u8{ compiler, "check", "-fzest", "--error-format=json", "--zig-lib-dir", lib_dir, "--global-cache-dir", global_cache, src };
+    const argv_test = [_][]const u8{ compiler, "test", "-fzest", "--test-no-exec", "--error-format=json", "--zig-lib-dir", lib_dir, "--global-cache-dir", global_cache, src };
+    const res = try std.process.run(arena, io, .{
+        .argv = if (use_test_cmd) &argv_test else &argv_check,
+        .cwd = .{ .path = dir },
+    });
+    if (expected_code) |code| {
+        if (res.term != .exited or res.term.exited == 0) {
+            std.debug.print("[{s}] expected error '{s}', got exit 0\nstderr:\n{s}\n", .{ filename, code, res.stderr });
+            return error.ExpectedError;
+        }
+        const parsed = std.json.parseFromSlice(JsonReport, arena, res.stderr, .{ .ignore_unknown_fields = true }) catch |err| {
+            std.debug.print("[{s}] invalid JSON ({s}):\n{s}\n", .{ filename, @errorName(err), res.stderr });
+            return error.InvalidJson;
+        };
+        var saw_expected = false;
+        for (parsed.value.diagnostics) |d| {
+            if (!mem.startsWith(u8, d.message, "zest.")) {
+                std.debug.print("[{s}] unexpected non-zest error: {s}\n", .{ filename, d.message });
+                return error.UnexpectedNonZestError;
+            }
+            if (mem.startsWith(u8, d.message, code)) {
+                saw_expected = true;
+            }
+        }
+        if (!saw_expected) {
+            std.debug.print("[{s}] expected '{s}', stderr:\n{s}\n", .{ filename, code, res.stderr });
+            return error.MissingExpectedErrorCode;
+        }
+    } else {
+        if (res.term != .exited or res.term.exited != 0) {
+            std.debug.print("[{s}] expected pass, stderr:\n{s}\n", .{ filename, res.stderr });
+            return error.UnexpectedFailure;
+        }
+    }
+}
+
+fn infraFzestStdTestingAllocatorAllowed(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "testing_alloc_ok.zig",
+        \\const std = @import("std");
+        \\test "std.testing.allocator allowed" {
+        \\    const alloc = std.testing.allocator;
+        \\    var list: std.ArrayList(u32) = .empty;
+        \\    defer list.deinit(alloc);
+        \\    try list.append(alloc, 42);
+        \\    try std.testing.expectEqual(@as(u32, 42), list.items[0]);
+        \\}
+        \\
+    , true, null);
+}
+
+fn infraFzestUserSafeAllocatorGlobalRejected(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    // Arbitrary user mutable SafeAllocator global (even wrapped in comptime Allocator like
+    // std.testing.allocator) MUST still be rejected with zest.core.global_mut.
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "user_safe_alloc_global.zig",
+        \\const std = @import("std");
+        \\var user_safe_alloc: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
+        \\const user_alloc = user_safe_alloc.allocator();
+        \\test "user mutable SafeAllocator global rejected" {
+        \\    var list: std.ArrayList(u32) = .empty;
+        \\    defer list.deinit(user_alloc);
+        \\    try list.append(user_alloc, 1);
+        \\}
+        \\
+    , true, "zest.core.global_mut");
+
+    // Direct mutation of std.testing.allocator_instance MUST still be rejected.
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "direct_mut_testing_alloc.zig",
+        \\const std = @import("std");
+        \\test "direct store to testing.allocator_instance rejected" {
+        \\    std.testing.allocator_instance.canary = 0;
+        \\}
+        \\
+    , true, "zest.core.global_mut");
+}
+
+fn infraFzestMemmoveOverlapAllowedMemcpyRejected(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    // Positive: overlapping @memmove (direct, via inline helper, and via named slices).
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "memmove_ok.zig",
+        \\const std = @import("std");
+        \\inline fn moveSlice(comptime T: type, dst: []T, src: []const T) void {
+        \\    @memmove(dst, src);
+        \\}
+        \\fn rotateLeft(items: []u8) void {
+        \\    if (items.len < 2) return;
+        \\    const tmp = items[0];
+        \\    moveSlice(u8, items[0 .. items.len - 1], items[1..items.len]);
+        \\    items[items.len - 1] = tmp;
+        \\}
+        \\fn rotateNamed(items: []u8) void {
+        \\    if (items.len < 2) return;
+        \\    const dst = items[0 .. items.len - 1];
+        \\    const src: []const u8 = items[1..items.len];
+        \\    @memmove(dst, src);
+        \\}
+        \\pub fn main() void {
+        \\    var buf = [_]u8{ 1, 2, 3, 4 };
+        \\    rotateLeft(&buf);
+        \\    rotateNamed(&buf);
+        \\    std.mem.doNotOptimizeAway(buf[0]);
+        \\}
+        \\
+    , false, null);
+
+    // Negative 1: overlapping @memcpy MUST still be rejected.
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "memcpy_overlap_bad.zig",
+        \\const std = @import("std");
+        \\fn badCopy(items: []u8) void {
+        \\    @memcpy(items[0 .. items.len - 1], items[1..items.len]);
+        \\}
+        \\pub fn main() void {
+        \\    var buf = [_]u8{ 1, 2, 3, 4 };
+        \\    badCopy(&buf);
+        \\    std.mem.doNotOptimizeAway(buf[0]);
+        \\}
+        \\
+    , false, "zest.core.alias_conflict");
+
+    // Negative 2: @memmove while an UNRELATED third borrow is still live MUST still be rejected.
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "memmove_third_borrow_bad.zig",
+        \\const std = @import("std");
+        \\fn badThirdBorrow(items: []u8) u8 {
+        \\    const p = &items[2];
+        \\    @memmove(items[0..3], items[1..4]);
+        \\    return p.*;
+        \\}
+        \\pub fn main() void {
+        \\    var buf = [_]u8{ 1, 2, 3, 4 };
+        \\    std.mem.doNotOptimizeAway(badThirdBorrow(&buf));
+        \\}
+        \\
+    , false, "zest.core.alias_conflict");
+}
+
+fn infraFzestIoWriterFixedAndReaderOutBufs(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    // Positive: Writer.fixed(&undef_buf), Reader.readSliceAll, readSliceEndian, readSliceShort prefix.
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "io_uninit_ok.zig",
+        \\const std = @import("std");
+        \\fn writeGreeting(w: *std.Io.Writer) !void {
+        \\    try w.writeAll("hello ");
+        \\    try w.print("{d}", .{42});
+        \\}
+        \\fn roundtrip() !u8 {
+        \\    var buf: [64]u8 = undefined;
+        \\    var w: std.Io.Writer = .fixed(&buf);
+        \\    try writeGreeting(&w);
+        \\    const written = w.buffered();
+        \\
+        \\    var r: std.Io.Reader = .fixed(written);
+        \\    var head: [4]u8 = undefined;
+        \\    try r.readSliceAll(&head);
+        \\
+        \\    var ints: [1]u16 = undefined;
+        \\    try r.readSliceEndian(u16, &ints, .little);
+        \\    var ints_be: [1]u16 = undefined;
+        \\    try r.readSliceEndian(u16, &ints_be, .big);
+        \\
+        \\    var tail: [16]u8 = undefined;
+        \\    const n = try r.readSliceShort(&tail);
+        \\    const tail_slice = tail[0..n];
+        \\    const tail_b: u8 = if (tail_slice.len > 0) tail_slice[0] else 0;
+        \\
+        \\    var r2: std.Io.Reader = .fixed(written);
+        \\    var chunk: [4]u8 = undefined;
+        \\    var acc: u8 = 0;
+        \\    while (r2.readSliceShort(&chunk)) |sz| {
+        \\        if (sz == 0) break;
+        \\        acc +%= chunk[0..sz][0];
+        \\        if (sz < chunk.len) break;
+        \\    } else |err| return err;
+        \\
+        \\    return head[0] +% @as(u8, @truncate(ints[0] +% ints_be[0])) +% tail_b +% acc;
+        \\}
+        \\pub fn main() void {
+        \\    std.mem.doNotOptimizeAway(roundtrip() catch 0);
+        \\}
+        \\
+    , false, null);
+
+    // Negative 1: reading buf[0] directly after Writer.fixed(&buf) MUST still fail.
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "io_writer_fixed_raw_buf_read.zig",
+        \\const std = @import("std");
+        \\fn bad() u8 {
+        \\    var buf: [32]u8 = undefined;
+        \\    var w: std.Io.Writer = .fixed(&buf);
+        \\    _ = &w;
+        \\    return buf[0];
+        \\}
+        \\pub fn main() void {
+        \\    std.mem.doNotOptimizeAway(bad());
+        \\}
+        \\
+    , false, "zest.uninit.read");
+
+    // Negative 2: reading w.buffer[0] directly after Writer.fixed(&buf) MUST still fail.
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "io_writer_fixed_field_buf_read.zig",
+        \\const std = @import("std");
+        \\fn bad() u8 {
+        \\    var buf: [32]u8 = undefined;
+        \\    const w: std.Io.Writer = .fixed(&buf);
+        \\    return w.buffer[0];
+        \\}
+        \\pub fn main() void {
+        \\    std.mem.doNotOptimizeAway(bad());
+        \\}
+        \\
+    , false, "zest.uninit.read");
+
+    // Negative 3: mutating w.end directly MUST fail (breaks initialized-prefix invariant).
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "io_writer_mut_end_bad.zig",
+        \\const std = @import("std");
+        \\fn bad() u8 {
+        \\    var buf: [32]u8 = undefined;
+        \\    var w: std.Io.Writer = .fixed(&buf);
+        \\    w.end = 4;
+        \\    return w.buffered()[0];
+        \\}
+        \\pub fn main() void {
+        \\    std.mem.doNotOptimizeAway(bad());
+        \\}
+        \\
+    , false, "zest.uninit.read");
+
+    // Negative 4: reading out-buffer on error path of readSliceAll MUST fail.
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "io_reader_err_path_bad.zig",
+        \\const std = @import("std");
+        \\fn bad() u8 {
+        \\    var r: std.Io.Reader = .fixed("ab");
+        \\    var out: [8]u8 = undefined;
+        \\    r.readSliceAll(&out) catch {
+        \\        return out[0];
+        \\    };
+        \\    return out[0];
+        \\}
+        \\pub fn main() void {
+        \\    std.mem.doNotOptimizeAway(bad());
+        \\}
+        \\
+    , false, "zest.uninit.read");
+
+    // Negative 5: reading past short-read prefix (buf[0] unchecked) MUST fail.
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "io_reader_short_raw_read_bad.zig",
+        \\const std = @import("std");
+        \\fn bad() !u8 {
+        \\    var r: std.Io.Reader = .fixed("ab");
+        \\    var out: [8]u8 = undefined;
+        \\    _ = try r.readSliceShort(&out);
+        \\    return out[7];
+        \\}
+        \\pub fn main() void {
+        \\    std.mem.doNotOptimizeAway(bad() catch 0);
+        \\}
+        \\
+    , false, "zest.uninit.read");
+}
+
+fn infraFzestStdIoTypeWallAndSoundness(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    // Positive: std.Io, *std.Io.Writer, *std.Io.Reader, std.Io.Writer.Allocating with proper deinit.
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "std_io_ok.zig",
+        \\const std = @import("std");
+        \\const Ctx = struct {
+        \\    alloc: std.mem.Allocator,
+        \\    io: std.Io,
+        \\};
+        \\fn formatTo(w: *std.Io.Writer) !void {
+        \\    try w.writeAll("zest");
+        \\}
+        \\fn readOne(r: *std.Io.Reader) !u8 {
+        \\    var b: [1]u8 = undefined;
+        \\    try r.readSliceAll(&b);
+        \\    return b[0];
+        \\}
+        \\fn useCtx(ctx: Ctx) !u8 {
+        \\    var out: std.Io.Writer.Allocating = .init(ctx.alloc);
+        \\    defer out.deinit();
+        \\    try formatTo(&out.writer);
+        \\    var r: std.Io.Reader = .fixed(out.written());
+        \\    return try readOne(&r);
+        \\}
+        \\fn getNullCtx() ?Ctx {
+        \\    return null;
+        \\}
+        \\pub fn main() void {
+        \\    if (getNullCtx()) |c| {
+        \\        std.mem.doNotOptimizeAway(useCtx(c) catch 0);
+        \\    }
+        \\    var out: std.Io.Writer.Allocating = .init(std.heap.page_allocator);
+        \\    defer out.deinit();
+        \\    formatTo(&out.writer) catch return;
+        \\    var r: std.Io.Reader = .fixed(out.written());
+        \\    std.mem.doNotOptimizeAway(readOne(&r) catch 0);
+        \\}
+        \\
+    , false, null);
+
+    // Negative 1: user struct containing *anyopaque MUST still be rejected.
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "user_anyopaque_bad.zig",
+        \\const std = @import("std");
+        \\const FakeIo = struct { userdata: ?*anyopaque };
+        \\fn take(x: FakeIo) void {
+        \\    std.mem.doNotOptimizeAway(x);
+        \\}
+        \\pub fn main() void {
+        \\    take(.{ .userdata = null });
+        \\}
+        \\
+    , false, "zest.core.type_wall");
+
+    // Negative 2: direct access to writer.vtable MUST be rejected.
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "io_writer_vtable_bad.zig",
+        \\const std = @import("std");
+        \\fn bad(w: *std.Io.Writer) void {
+        \\    std.mem.doNotOptimizeAway(w.vtable);
+        \\}
+        \\pub fn main() void {
+        \\    var buf: [4]u8 = .{ 0, 0, 0, 0 };
+        \\    var w: std.Io.Writer = .fixed(&buf);
+        \\    bad(&w);
+        \\}
+        \\
+    , false, "zest.core.type_wall");
+
+    // Negative 3: direct access to io.userdata MUST be rejected.
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "io_userdata_bad.zig",
+        \\const std = @import("std");
+        \\fn bad(io_handle: std.Io) void {
+        \\    std.mem.doNotOptimizeAway(io_handle.userdata);
+        \\}
+        \\fn getNullIo() ?std.Io {
+        \\    return null;
+        \\}
+        \\pub fn main() void {
+        \\    if (getNullIo()) |h| {
+        \\        bad(h);
+        \\    }
+        \\}
+        \\
+    , false, "zest.core.type_wall");
+
+    // Negative 4: leaking std.Io.Writer.Allocating MUST be rejected.
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "io_allocating_leak_bad.zig",
+        \\const std = @import("std");
+        \\fn leak() !usize {
+        \\    var out: std.Io.Writer.Allocating = .init(std.heap.page_allocator);
+        \\    try out.writer.writeAll("leaked");
+        \\    return out.written().len;
+        \\}
+        \\pub fn main() void {
+        \\    std.mem.doNotOptimizeAway(leak() catch 0);
+        \\}
+        \\
+    , false, "zest.core.leak");
+
+    // Negative 5: double-free on std.Io.Writer.Allocating MUST be rejected.
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "io_allocating_double_free_bad.zig",
+        \\const std = @import("std");
+        \\fn dbl() void {
+        \\    var out: std.Io.Writer.Allocating = .init(std.heap.page_allocator);
+        \\    out.deinit();
+        \\    out.deinit();
+        \\}
+        \\pub fn main() void {
+        \\    dbl();
+        \\}
+        \\
+    , false, "zest.core.double_free");
+
+    // Negative 6: overwriting out.writer with stack Writer MUST be rejected.
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "io_allocating_overwrite_writer_bad.zig",
+        \\const std = @import("std");
+        \\fn bad() void {
+        \\    var out: std.Io.Writer.Allocating = .init(std.heap.page_allocator);
+        \\    defer out.deinit();
+        \\    var buf = [_]u8{ 1, 2, 3, 4 };
+        \\    out.writer = std.Io.Writer.fixed(&buf);
+        \\}
+        \\pub fn main() void {
+        \\    bad();
+        \\}
+        \\
+    , false, "zest.core.stored_ref");
+
+    // Negative 7: returning Writer.fixed(&local_buf) MUST be rejected as dangling_return
+    // (even when the function has a borrow-source parameter).
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "io_writer_dangling_ret_bad.zig",
+        \\const std = @import("std");
+        \\fn bad(_: []const u8) std.Io.Writer {
+        \\    var buf = [_]u8{ 1, 2, 3, 4 };
+        \\    return std.Io.Writer.fixed(&buf);
+        \\}
+        \\pub fn main() void {
+        \\    _ = bad("x");
+        \\}
+        \\
+    , false, "zest.core.dangling_return");
+
+    // Negative 8: Allocating.toOwnedSlice MUST be rejected as raw_alloc.
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "io_allocating_raw_owned_bad.zig",
+        \\const std = @import("std");
+        \\fn bad() !usize {
+        \\    var out: std.Io.Writer.Allocating = .init(std.heap.page_allocator);
+        \\    defer out.deinit();
+        \\    const s = try out.toOwnedSlice();
+        \\    return s.len;
+        \\}
+        \\pub fn main() void {
+        \\    std.mem.doNotOptimizeAway(bad() catch 0);
+        \\}
+        \\
+    , false, "zest.core.raw_alloc");
+}
+
+fn infraFzestNeonR1TestingAllocFieldPtrBypass(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    // Passing a field pointer of `std.testing.allocator_instance` to a helper MUST be rejected
+    // with `zest.core.global_mut` (only `std.testing.allocator` via `std.mem.Allocator` is allowed).
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "testing_alloc_field_ptr_bypass.zig",
+        \\const std = @import("std");
+        \\fn corrupt(p: *u32) void {
+        \\    p.* = 0;
+        \\}
+        \\test "field ptr into testing.allocator_instance rejected" {
+        \\    corrupt(&std.testing.allocator_instance.canary);
+        \\}
+        \\
+    , true, "zest.core.global_mut");
+}
+
+fn infraFzestNeonR1ShortReadWildcardAndElemSize(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    // Exploit 2a: dynamic array index (`&bufs[i]` -> wildcard path) MUST NOT let `bufs[j][0..n]` pass.
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "short_read_wildcard_bypass.zig",
+        \\const std = @import("std");
+        \\fn bad(i: usize, j: usize) !u8 {
+        \\    var r: std.Io.Reader = .fixed("hello");
+        \\    var bufs: [2][16]u8 = undefined;
+        \\    const n = try r.readSliceShort(&bufs[i]);
+        \\    const s = bufs[j][0..n];
+        \\    return if (s.len > 0) s[0] else 0;
+        \\}
+        \\pub fn main() void {
+        \\    std.mem.doNotOptimizeAway(bad(0, 1) catch 0);
+        \\}
+        \\
+    , false, "zest.uninit.read");
+
+    // Exploit 2b: byte count `n` from `readSliceShort` MUST NOT validate a wider-element slice (`[]u32`).
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "short_read_elem_size_bypass.zig",
+        \\const std = @import("std");
+        \\fn bad() !u32 {
+        \\    var r: std.Io.Reader = .fixed("12345678");
+        \\    var words: [8]u32 = undefined;
+        \\    const n = try r.readSliceShort(std.mem.sliceAsBytes(&words));
+        \\    const s = words[0..n];
+        \\    return if (s.len > 0) s[0] else 0;
+        \\}
+        \\pub fn main() void {
+        \\    std.mem.doNotOptimizeAway(bad() catch 0);
+        \\}
+        \\
+    , false, "zest.uninit.read");
+}
+
+fn infraFzestNeonR1StaleOkOutBufResurrectsUndef(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    // Exploit 3a: `readSliceAll` + `buf = undefined` before `try res` MUST still reject reading `buf[0]`.
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "stale_ok_out_try.zig",
+        \\const std = @import("std");
+        \\fn bad() !u8 {
+        \\    var r: std.Io.Reader = .fixed("abcd");
+        \\    var buf: [4]u8 = undefined;
+        \\    const res = r.readSliceAll(&buf);
+        \\    buf = undefined;
+        \\    try res;
+        \\    return buf[0];
+        \\}
+        \\pub fn main() void {
+        \\    std.mem.doNotOptimizeAway(bad() catch 0);
+        \\}
+        \\
+    , false, "zest.uninit.read");
+
+    // Exploit 3b: `readSliceAll` + `buf = undefined` before `if (res)` MUST still reject reading `buf[0]`.
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "stale_ok_out_if.zig",
+        \\const std = @import("std");
+        \\fn bad() u8 {
+        \\    var r: std.Io.Reader = .fixed("abcd");
+        \\    var buf: [4]u8 = undefined;
+        \\    const res = r.readSliceAll(&buf);
+        \\    buf = undefined;
+        \\    if (res) |_| {
+        \\        return buf[0];
+        \\    } else |_| return 0;
+        \\}
+        \\pub fn main() void {
+        \\    std.mem.doNotOptimizeAway(bad());
+        \\}
+        \\
+    , false, "zest.uninit.read");
+
+    // Exploit 3c: `readSliceEndian` + `ints = undefined` before `try res` MUST still reject reading `ints[0]`.
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "stale_ok_out_endian.zig",
+        \\const std = @import("std");
+        \\fn bad() !u16 {
+        \\    var r: std.Io.Reader = .fixed("abcd");
+        \\    var ints: [2]u16 = undefined;
+        \\    const res = r.readSliceEndian(u16, &ints, .little);
+        \\    ints = undefined;
+        \\    try res;
+        \\    return ints[0];
+        \\}
+        \\pub fn main() void {
+        \\    std.mem.doNotOptimizeAway(bad() catch 0);
+        \\}
+        \\
+    , false, "zest.uninit.read");
+}
+
+fn infraFzestNeonR1WriterAllocatingUninitAndEscapeMethods(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    // Exploit 4a: `Writer.advance` exposes uninitialized bytes via `buffered()`.
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "writer_advance_bad.zig",
+        \\const std = @import("std");
+        \\fn bad() u8 {
+        \\    var buf: [32]u8 = undefined;
+        \\    var w: std.Io.Writer = .fixed(&buf);
+        \\    w.advance(8);
+        \\    return w.buffered()[0];
+        \\}
+        \\pub fn main() void {
+        \\    std.mem.doNotOptimizeAway(bad());
+        \\}
+        \\
+    , false, "zest.core.unsupported_op");
+
+    // Exploit 4b: `Writer.unusedCapacitySlice` exposes uninitialized tail bytes.
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "writer_unused_cap_bad.zig",
+        \\const std = @import("std");
+        \\fn bad() u8 {
+        \\    var buf: [32]u8 = undefined;
+        \\    var w: std.Io.Writer = .fixed(&buf);
+        \\    return w.unusedCapacitySlice()[0];
+        \\}
+        \\pub fn main() void {
+        \\    std.mem.doNotOptimizeAway(bad());
+        \\}
+        \\
+    , false, "zest.core.unsupported_op");
+
+    // Exploit 4c: `Writer.writableSlice` exposes uninitialized writable memory and advances `end`.
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "writer_writable_slice_bad.zig",
+        \\const std = @import("std");
+        \\fn bad() !u8 {
+        \\    var buf: [32]u8 = undefined;
+        \\    var w: std.Io.Writer = .fixed(&buf);
+        \\    const s = try w.writableSlice(4);
+        \\    return s[0];
+        \\}
+        \\pub fn main() void {
+        \\    std.mem.doNotOptimizeAway(bad() catch 0);
+        \\}
+        \\
+    , false, "zest.core.unsupported_op");
+
+    // Exploit 4d: `Allocating.shrinkRetainingCapacity(64)` sets `end = 64` unchecked, exposing uninit/OOB.
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "allocating_shrink_bad.zig",
+        \\const std = @import("std");
+        \\fn bad() !u8 {
+        \\    var out: std.Io.Writer.Allocating = .init(std.heap.page_allocator);
+        \\    defer out.deinit();
+        \\    try out.ensureTotalCapacity(64);
+        \\    out.shrinkRetainingCapacity(64);
+        \\    return out.written()[0];
+        \\}
+        \\pub fn main() void {
+        \\    std.mem.doNotOptimizeAway(bad() catch 0);
+        \\}
+        \\
+    , false, "zest.core.unsupported_op");
+
+    // Exploit 4e: `Allocating.toArrayList` ownership escape.
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "allocating_to_arraylist_bad.zig",
+        \\const std = @import("std");
+        \\fn bad() void {
+        \\    const alloc = std.heap.page_allocator;
+        \\    var out: std.Io.Writer.Allocating = .init(alloc);
+        \\    defer out.deinit();
+        \\    var list = out.toArrayList();
+        \\    list.deinit(alloc);
+        \\}
+        \\pub fn main() void {
+        \\    bad();
+        \\}
+        \\
+    , false, "zest.core.unsupported_op");
+
+    // Exploit 4f: `Allocating.fromArrayList` ownership conversion.
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "allocating_from_arraylist_bad.zig",
+        \\const std = @import("std");
+        \\fn bad() void {
+        \\    const alloc = std.heap.page_allocator;
+        \\    var list: std.ArrayList(u8) = .empty;
+        \\    defer list.deinit(alloc);
+        \\    var out: std.Io.Writer.Allocating = .fromArrayList(alloc, &list);
+        \\    out.deinit();
+        \\}
+        \\pub fn main() void {
+        \\    bad();
+        \\}
+        \\
+    , false, "zest.core.unsupported_op");
+}
+
+fn infraFzestNeonR1ReaderRodataSegfaultAndStructPtr(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    // Exploit 5a: `Reader.fixed("hello")` -> `r.buffered()[0] = 'X'` (.rodata SEGFAULT!).
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "reader_fixed_lit_mut_bad.zig",
+        \\const std = @import("std");
+        \\fn bad() void {
+        \\    var r: std.Io.Reader = .fixed("hello");
+        \\    r.buffered()[0] = 'X';
+        \\}
+        \\pub fn main() void {
+        \\    bad();
+        \\}
+        \\
+    , false, "zest.core.const_interior_mut");
+
+    // Exploit 5b: `Reader.fixed(const_slice)` -> `r.buffered()[0] = 'X'` (const mutation!).
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "reader_fixed_param_mut_bad.zig",
+        \\const std = @import("std");
+        \\fn bad(s: []const u8) void {
+        \\    var r: std.Io.Reader = .fixed(s);
+        \\    r.buffered()[0] = 'X';
+        \\}
+        \\pub fn main() void {
+        \\    bad("hello");
+        \\}
+        \\
+    , false, "zest.core.const_interior_mut");
+
+    // Exploit 5c: interprocedural `r: *std.Io.Reader` -> `r.take(2)[0] = 'X'` (const/.rodata mutation!).
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "reader_take_mut_bad.zig",
+        \\const std = @import("std");
+        \\fn bad(r: *std.Io.Reader) !void {
+        \\    const s = try r.take(2);
+        \\    s[0] = 'X';
+        \\}
+        \\pub fn main() void {
+        \\    var r: std.Io.Reader = .fixed("hello");
+        \\    bad(&r) catch {};
+        \\}
+        \\
+    , false, "zest.core.const_interior_mut");
+
+    // Exploit 5d: `std.Io.Reader.ending.tossBuffered()` (.rodata SEGFAULT via @constCast global!).
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "reader_ending_rodata_bad.zig",
+        \\const std = @import("std");
+        \\fn bad() void {
+        \\    std.Io.Reader.ending.tossBuffered();
+        \\}
+        \\pub fn main() void {
+        \\    bad();
+        \\}
+        \\
+    , false, "zest.core.global_mut");
+
+    // Exploit 5e: `Reader.takeStructPointer` (unaligned/aliasable struct reinterpret cast).
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "reader_take_struct_ptr_bad.zig",
+        \\const std = @import("std");
+        \\const S = extern struct { a: u32, b: u32 };
+        \\fn bad() !u32 {
+        \\    var r: std.Io.Reader = .fixed("12345678");
+        \\    const p = try r.takeStructPointer(S);
+        \\    return p.a;
+        \\}
+        \\pub fn main() void {
+        \\    std.mem.doNotOptimizeAway(bad() catch 0);
+        \\}
+        \\
+    , false, "zest.core.unsupported_op");
+
+    // Exploit 5f: `Reader.peekStructPointer`.
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "reader_peek_struct_ptr_bad.zig",
+        \\const std = @import("std");
+        \\const S = extern struct { a: u32, b: u32 };
+        \\fn bad() !u32 {
+        \\    var r: std.Io.Reader = .fixed("12345678");
+        \\    const p = try r.peekStructPointer(S);
+        \\    return p.a;
+        \\}
+        \\pub fn main() void {
+        \\    std.mem.doNotOptimizeAway(bad() catch 0);
+        \\}
+        \\
+    , false, "zest.core.unsupported_op");
+
+    // Exploit 5g (Neon R2): by-value `const r: std.Io.Reader = .fixed("hello"); r.buffer[0] = 'X';`
+    // lowers to `.agg_field_val` and MUST be blocked (prevents `.rodata` SEGFAULT).
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "reader_byval_lit_buffer_mut_bad.zig",
+        \\const std = @import("std");
+        \\fn bad() void {
+        \\    const r: std.Io.Reader = .fixed("hello");
+        \\    r.buffer[0] = 'X';
+        \\}
+        \\pub fn main() void {
+        \\    bad();
+        \\}
+        \\
+    , false, "zest.core.type_wall");
+
+    // Exploit 5h (Neon R2): by-value `const r: std.Io.Reader = .fixed(s); r.buffer[0] = 'X';`
+    // and direct rvalue `std.Io.Reader.fixed(...).buffer[0] = 'X';` (`.agg_field_val`) MUST be blocked.
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "reader_byval_param_buffer_mut_bad.zig",
+        \\const std = @import("std");
+        \\fn mutateConst(s: []const u8) void {
+        \\    const r: std.Io.Reader = .fixed(s);
+        \\    r.buffer[0] = 'X';
+        \\}
+        \\pub fn main() void {
+        \\    mutateConst("hello");
+        \\}
+        \\
+    , false, "zest.core.type_wall");
+
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "reader_rval_lit_buffer_mut_bad.zig",
+        \\const std = @import("std");
+        \\fn bad() void {
+        \\    std.Io.Reader.fixed("hello").buffer[0] = 'X';
+        \\}
+        \\pub fn main() void {
+        \\    bad();
+        \\}
+        \\
+    , false, "zest.core.type_wall");
+
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "reader_rval_param_buffer_mut_bad.zig",
+        \\const std = @import("std");
+        \\fn mutateConst(s: []const u8) void {
+        \\    std.Io.Reader.fixed(s).buffer[0] = 'X';
+        \\}
+        \\pub fn main() void {
+        \\    mutateConst("hello");
+        \\}
+        \\
+    , false, "zest.core.type_wall");
+}
+
+fn infraFzestNeonR1AllocatingInternalFieldAccess(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    // Exploit 6a: passing `&out.allocator` to helper to swap backing allocator before `deinit()`.
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "allocating_field_ptr_alloc_bad.zig",
+        \\const std = @import("std");
+        \\fn swapAlloc(dst: *std.mem.Allocator, src: std.mem.Allocator) void {
+        \\    dst.* = src;
+        \\}
+        \\fn bad() !void {
+        \\    var out: std.Io.Writer.Allocating = .init(std.heap.page_allocator);
+        \\    defer out.deinit();
+        \\    try out.writer.writeAll("hi");
+        \\    var buf: [64]u8 = @splat(0);
+        \\    var fba = std.heap.FixedBufferAllocator.init(&buf);
+        \\    swapAlloc(&out.allocator, fba.allocator());
+        \\}
+        \\pub fn main() void {
+        \\    bad() catch {};
+        \\}
+        \\
+    , false, "zest.core.type_wall");
+
+    // Exploit 6b: mutating `wrap.out.alignment` on nested `Allocating` field.
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "allocating_nested_align_bad.zig",
+        \\const std = @import("std");
+        \\const Wrap = struct { out: std.Io.Writer.Allocating };
+        \\fn bad() !void {
+        \\    var wrap: Wrap = .{ .out = .init(std.heap.page_allocator) };
+        \\    defer wrap.out.deinit();
+        \\    try wrap.out.writer.writeAll("hi");
+        \\    wrap.out.alignment = .@"16";
+        \\}
+        \\pub fn main() void {
+        \\    bad() catch {};
+        \\}
+        \\
+    , false, "zest.core.type_wall");
+}
+
+fn infraFzestNeonR1ReaderBufferUninitTaint(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    // Exploit 7: direct read of `r.buffer[...]` on an untrusted `*std.Io.Reader` MUST fail with `zest.uninit.read`.
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "reader_buffer_tail_uninit_bad.zig",
+        \\const std = @import("std");
+        \\fn readUninitTail(r: *std.Io.Reader) u8 {
+        \\    return r.buffer[r.buffer.len - 1];
+        \\}
+        \\pub fn main() void {
+        \\    var r: std.Io.Reader = .fixed("hello");
+        \\    std.mem.doNotOptimizeAway(readUninitTail(&r));
+        \\}
+        \\
+    , false, "zest.uninit.read");
 }
 
 fn fatal(comptime fmt: []const u8, args: anytype) noreturn {
