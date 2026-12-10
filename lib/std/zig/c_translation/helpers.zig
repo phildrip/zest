@@ -324,6 +324,127 @@ pub fn sizeof(target: anytype) usize {
     }
 }
 
+/// Computes the result type for C macro `+`, `-`, and `*` operations.
+///
+/// - Pointer arithmetic: `ptr - ptr` yields `isize` (`ptrdiff_t`); `ptr +/- int`
+///   and `int + ptr` preserve the pointer type.
+/// - `comptime_float`: yields `comptime_float` when paired with `comptime_int`
+///   or `comptime_float`, and `ArithmeticConversion(f64, Other)` otherwise (so
+///   `1.5 + 2U` evaluates in `f64`, never truncating to `c_uint`).
+/// - `comptime_int`: yields `comptime_int` when both sides are `comptime_int`,
+///   and `ArithmeticConversion(c_int, Other)` otherwise (so narrow unsigned
+///   types like `u8`/`u16` promote to `c_int` per C11 §6.3.1.1).
+/// - All other scalar pairs apply C11 usual arithmetic conversions
+///   (`ArithmeticConversion`).
+fn MacroArithResultType(comptime A: type, comptime B: type, comptime is_sub: bool) type {
+    if (is_sub and @typeInfo(A) == .pointer and @typeInfo(B) == .pointer) return isize;
+    if (@typeInfo(A) == .pointer) return A;
+    if (@typeInfo(B) == .pointer) return B;
+    if (A == comptime_float or B == comptime_float) {
+        if (A == comptime_int or B == comptime_int or (A == comptime_float and B == comptime_float)) {
+            return comptime_float;
+        }
+        return if (A == comptime_float) ArithmeticConversion(f64, B) else ArithmeticConversion(A, f64);
+    }
+    if (A == comptime_int and B == comptime_int) return comptime_int;
+    if (A == comptime_int) return ArithmeticConversion(c_int, B);
+    if (B == comptime_int) return ArithmeticConversion(A, c_int);
+    return ArithmeticConversion(A, B);
+}
+
+/// Converts a C macro scalar operand (including negative or wide `comptime_int`
+/// and `comptime_float`) to `ResType` following C11 value-conversion rules:
+/// negative/out-of-range `comptime_int` wraps modulo `2^N` when targeting an
+/// unsigned `N`-bit integer.
+inline fn castMacroOperand(comptime ResType: type, val: anytype) ResType {
+    if (ResType == comptime_int or ResType == comptime_float) return val;
+    const Src = @TypeOf(val);
+    if (Src == comptime_int) {
+        return switch (@typeInfo(ResType)) {
+            .int => |info| if (info.signedness == .unsigned)
+                @as(ResType, @intCast(@mod(val, @as(comptime_int, 1) << info.bits)))
+            else
+                @as(ResType, @intCast(val)),
+            .float => @as(ResType, val),
+            else => cast(ResType, val),
+        };
+    }
+    if (Src == comptime_float) return @as(ResType, val);
+    return cast(ResType, val);
+}
+
+/// Converts a signed, unsigned, or `comptime_int` pointer offset to `usize`
+/// using two's-complement `isize` bitcast for signed/negative offsets so
+/// pointer wraparound works identically to `Translator.usizeCastForWrappingPtrArithmetic`.
+inline fn ptrOffsetToUsize(offset: anytype) usize {
+    const T = @TypeOf(offset);
+    if (T == comptime_int) {
+        return if (offset < 0)
+            @bitCast(@as(isize, @intCast(offset)))
+        else
+            @intCast(offset);
+    }
+    return switch (@typeInfo(T)) {
+        .int => |info| if (info.signedness == .signed)
+            @bitCast(@as(isize, @intCast(offset)))
+        else
+            @intCast(offset),
+        else => @intCast(offset),
+    };
+}
+
+/// C-compatible macro addition applying usual arithmetic conversions (with
+/// modulo-2^N wrapping on unsigned integers and signed/unsigned pointer offsets).
+pub inline fn add(a: anytype, b: anytype) MacroArithResultType(@TypeOf(a), @TypeOf(b), false) {
+    if (@typeInfo(@TypeOf(a)) == .pointer) return a + ptrOffsetToUsize(b);
+    if (@typeInfo(@TypeOf(b)) == .pointer) return b + ptrOffsetToUsize(a);
+    const ResType = MacroArithResultType(@TypeOf(a), @TypeOf(b), false);
+    const a_casted = castMacroOperand(ResType, a);
+    const b_casted = castMacroOperand(ResType, b);
+    return switch (@typeInfo(ResType)) {
+        .int => |info| if (info.signedness == .unsigned) a_casted +% b_casted else a_casted + b_casted,
+        .float, .comptime_int, .comptime_float => a_casted + b_casted,
+        else => unreachable,
+    };
+}
+
+/// C-compatible macro subtraction applying usual arithmetic conversions (with
+/// modulo-2^N wrapping on unsigned integers, `ptr - ptr` element difference,
+/// and signed/unsigned pointer offsets).
+pub inline fn sub(a: anytype, b: anytype) MacroArithResultType(@TypeOf(a), @TypeOf(b), true) {
+    if (@typeInfo(@TypeOf(a)) == .pointer and @typeInfo(@TypeOf(b)) == .pointer) {
+        const Child = @typeInfo(@TypeOf(a)).pointer.child;
+        const diff: isize = @bitCast(@intFromPtr(a) -% @intFromPtr(b));
+        return if (Child == anyopaque or @typeInfo(Child) == .@"fn")
+            diff
+        else
+            @divExact(diff, @as(isize, @intCast(@sizeOf(Child))));
+    }
+    if (@typeInfo(@TypeOf(a)) == .pointer) return a - ptrOffsetToUsize(b);
+    const ResType = MacroArithResultType(@TypeOf(a), @TypeOf(b), true);
+    const a_casted = castMacroOperand(ResType, a);
+    const b_casted = castMacroOperand(ResType, b);
+    return switch (@typeInfo(ResType)) {
+        .int => |info| if (info.signedness == .unsigned) a_casted -% b_casted else a_casted - b_casted,
+        .float, .comptime_int, .comptime_float => a_casted - b_casted,
+        else => unreachable,
+    };
+}
+
+/// C-compatible macro multiplication applying usual arithmetic conversions
+/// (with modulo-2^N wrapping on unsigned integers). Prevents Zig peer-type
+/// resolution from narrowing `__INT_MAX__ * @as(c_uint, 2)` back to `c_int`.
+pub inline fn mul(a: anytype, b: anytype) MacroArithResultType(@TypeOf(a), @TypeOf(b), false) {
+    const ResType = MacroArithResultType(@TypeOf(a), @TypeOf(b), false);
+    const a_casted = castMacroOperand(ResType, a);
+    const b_casted = castMacroOperand(ResType, b);
+    return switch (@typeInfo(ResType)) {
+        .int => |info| if (info.signedness == .unsigned) a_casted *% b_casted else a_casted * b_casted,
+        .float, .comptime_int, .comptime_float => a_casted * b_casted,
+        else => unreachable,
+    };
+}
+
 pub fn div(a: anytype, b: anytype) ArithmeticConversion(@TypeOf(a), @TypeOf(b)) {
     const ResType = ArithmeticConversion(@TypeOf(a), @TypeOf(b));
     const a_casted = cast(ResType, a);

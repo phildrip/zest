@@ -588,7 +588,7 @@ pub const Node = extern union {
                 const payload = res.castTag(.block).?.data;
                 if (payload.label == null or payload.stmts.len == 0) return false;
                 for (payload.stmts[0 .. payload.stmts.len - 1]) |s| {
-                    if (s.tag() != .var_simple) return false;
+                    if (s.tag() != .var_simple and s.tag() != .var_decl) return false;
                 }
                 if (payload.stmts[payload.stmts.len - 1].castTag(.break_val)) |bv| {
                     return bv.data.val.isBoolRes();

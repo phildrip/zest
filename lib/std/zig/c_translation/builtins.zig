@@ -42,6 +42,21 @@ pub inline fn clz(val: c_uint) c_int {
     return @as(c_int, @bitCast(@as(c_uint, @clz(val))));
 }
 
+/// Returns the number of leading 0-bits in `val` (`unsigned long`), matching
+/// GCC/Clang `__builtin_clzl`. Returns `@bitSizeOf(c_ulong)` for `0` in Zig
+/// (UB in C).
+pub inline fn clzl(val: c_ulong) c_int {
+    @setRuntimeSafety(false);
+    return @as(c_int, @clz(val));
+}
+
+/// Returns the number of leading 0-bits in `val` (`unsigned long long`),
+/// matching GCC/Clang `__builtin_clzll`.
+pub inline fn clzll(val: c_ulonglong) c_int {
+    @setRuntimeSafety(false);
+    return @as(c_int, @clz(val));
+}
+
 pub inline fn constant_p(expr: anytype) c_int {
     _ = expr;
     return @intFromBool(false);
@@ -60,6 +75,20 @@ pub inline fn cos(val: f64) f64 {
 pub inline fn ctz(val: c_uint) c_int {
     @setRuntimeSafety(false);
     return @as(c_int, @bitCast(@as(c_uint, @ctz(val))));
+}
+
+/// Returns the number of trailing 0-bits in `val` (`unsigned long`), matching
+/// GCC/Clang `__builtin_ctzl`.
+pub inline fn ctzl(val: c_ulong) c_int {
+    @setRuntimeSafety(false);
+    return @as(c_int, @ctz(val));
+}
+
+/// Returns the number of trailing 0-bits in `val` (`unsigned long long`),
+/// matching GCC/Clang `__builtin_ctzll`.
+pub inline fn ctzll(val: c_ulonglong) c_int {
+    @setRuntimeSafety(false);
+    return @as(c_int, @ctz(val));
 }
 
 pub inline fn exp2f(val: f32) f32 {
