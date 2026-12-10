@@ -677,7 +677,7 @@ test "phase2: structured forward goto lowers to labeled block instead of extern 
     try testing.expect(std.mem.indexOf(u8, out, "break :") != null);
 }
 
-test "phase2: backward goto still safely demotes to extern fn" {
+test "phase2: backward goto lowers to labeled switch state machine instead of extern demotion" {
     const out = try translateSnippet(testing.allocator,
         \\int backward_loop(int n) {
         \\    int acc = 0;
@@ -690,7 +690,10 @@ test "phase2: backward goto still safely demotes to extern fn" {
     , .{ .idiomatic = true });
     defer testing.allocator.free(out);
 
-    try testing.expect(std.mem.indexOf(u8, out, "extern fn backward_loop") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "extern fn backward_loop") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "fn backward_loop(") != null);
+    try testing.expect(std.mem.indexOf(u8, out, ": switch (") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "continue :") != null);
 }
 
 test "phase2: canonical counting for loops lower to Zig for (start..end) ranges" {
@@ -905,11 +908,13 @@ test "phase2: goto stacked labels, trailing label, label/var name collision, and
     try testing.expect(std.mem.indexOf(u8, out[sn_start..sk_start], "cleanup_1:") != null);
     try testing.expect(std.mem.indexOf(u8, out[sn_start..sk_start], "break :cleanup_1;") != null);
 
-    // Skipped variable used after label MUST demote to extern fn.
-    try testing.expect(std.mem.indexOf(u8, out[sk_start - 12 .. cr_start], "extern fn skipped_var_used") != null);
-
-    // Partially overlapping / crossing spans MUST demote to extern fn.
-    try testing.expect(std.mem.indexOf(u8, out[cr_start - 12 ..], "extern fn crossing_spans") != null);
+    // Skipped variable used after label and crossing spans are rejected by
+    // structured forward-goto (`break :`) and rescued safely by labeled-switch
+    // state-machine lowering (`continue :`) with hoisted locals.
+    try testing.expect(std.mem.indexOf(u8, out[sk_start..cr_start], "extern fn") == null);
+    try testing.expect(std.mem.indexOf(u8, out[sk_start..cr_start], "continue :") != null);
+    try testing.expect(std.mem.indexOf(u8, out[cr_start..], "extern fn") == null);
+    try testing.expect(std.mem.indexOf(u8, out[cr_start..], "continue :") != null);
 }
 
 test "phase2: split decl merge guards self-ref, label boundary, and mutating follow-up" {
@@ -1050,8 +1055,11 @@ test "phase2 (R2-1): typeof(expr) is visible to goto, split-decl, const inferenc
     const ft_start = std.mem.indexOf(u8, out, "fn for_typeof(") orelse return error.MissingFt;
     const fu_start = std.mem.indexOf(u8, out, "fn for_typeof_unused_val") orelse return error.MissingFu;
 
-    // goto_typeof skips over `int x` referenced in `__typeof__(x)` after `done:` -> MUST demote to extern fn.
-    try testing.expect(std.mem.indexOf(u8, out[gt_start -| 12..st_start], "extern fn goto_typeof") != null);
+    // goto_typeof skips over `int x` referenced in `__typeof__(x)` after `done:` ->
+    // rejected by structured forward-goto (no `break :done;`) and rescued safely
+    // by labeled-switch state machine (`continue :`) with hoisted `var x: c_int`.
+    try testing.expect(std.mem.indexOf(u8, out[gt_start..st_start], "break :done;") == null);
+    try testing.expect(std.mem.indexOf(u8, out[gt_start..st_start], "continue :") != null);
     // split_typeof references `x` in `__typeof__(x)` on RHS -> MUST NOT merge.
     try testing.expect(std.mem.indexOf(u8, out[st_start..cm_start], "= undefined;") != null);
     // const_typeof_mut mutates `x` inside `__typeof__(x = 1)` -> `x` MUST stay `var`.
@@ -2096,6 +2104,9 @@ test "phase4 edge: stdlib lifting guards (used return, non-byte ptr, memset -1, 
         \\void int_copy(int *dst, const int *src, size_t n) {
         \\    memcpy(dst, src, n * sizeof(int));
         \\}
+        \\void int_copy_raw_bytes(int *dst, const int *src, size_t byte_n) {
+        \\    memcpy(dst, src, byte_n);
+        \\}
         \\void fill_ff(uint8_t *dst, int c, size_t n) {
         \\    memset(dst, -1, n);
         \\    memset(dst, c, n);
@@ -2126,12 +2137,15 @@ test "phase4 edge: stdlib lifting guards (used return, non-byte ptr, memset -1, 
     , .{ .idiomatic = true });
     defer testing.allocator.free(out);
 
-    // Used return value and non-byte `int *` must NOT lift to `@memcpy`.
+    // Used return value and raw-byte-count non-byte `int *` must NOT lift;
+    // typed `n * sizeof(int)` lifts cleanly to `@memcpy`.
     const used_pos = std.mem.indexOf(u8, out, "fn used_ret_copy") orelse return error.MissingFn;
-    const int_pos = std.mem.indexOf(u8, out, "fn int_copy") orelse return error.MissingFn;
+    const int_pos = std.mem.indexOf(u8, out, "fn int_copy(") orelse return error.MissingFn;
+    const raw_pos = std.mem.indexOf(u8, out, "fn int_copy_raw_bytes") orelse return error.MissingFn;
     const fill_pos = std.mem.indexOf(u8, out, "fn fill_ff") orelse return error.MissingFn;
     try testing.expect(std.mem.indexOf(u8, out[used_pos..int_pos], "return memcpy(") != null);
-    try testing.expect(std.mem.indexOf(u8, out[int_pos..fill_pos], "_ = memcpy(") != null);
+    try testing.expect(std.mem.indexOf(u8, out[int_pos..raw_pos], "@memcpy(") != null);
+    try testing.expect(std.mem.indexOf(u8, out[raw_pos..fill_pos], "_ = memcpy(") != null);
     // `memset(dst, -1, n)` truncates cleanly to `255` and runtime `c` uses `@truncate(@as(c_uint, @bitCast(c)))`.
     try testing.expect(std.mem.indexOf(u8, out[fill_pos..], ", 255);") != null);
     try testing.expect(std.mem.indexOf(u8, out[fill_pos..], "@truncate(@as(c_uint, @bitCast(") != null);
@@ -2678,4 +2692,795 @@ test "phase4.5 (R2-1): split-decl local index alias (`size_t k; k = idx; if (k <
 
     try testing.expect(std.mem.indexOf(u8, out, "fn split_idx_alias(arr: [*]const u32, idx: usize)") != null);
     try testing.expect(std.mem.indexOf(u8, out, "fn split_len_countdown(arr: []const u32)") != null);
+}
+
+// ============================================================================
+// Translate-C v2 TDD tests
+// ============================================================================
+
+test "v2 gap5: Aro K&R C definitions preceded by ANSI prototypes (zlib style) and 24-bit _IO_FILE guard" {
+    const c_src =
+        \\unsigned long adler32_z(unsigned long adler, const unsigned char *buf, unsigned long len);
+        \\unsigned long adler32_z(adler, buf, len)
+        \\    unsigned long adler;
+        \\    const unsigned char *buf;
+        \\    unsigned long len;
+        \\{
+        \\    unsigned long sum = adler;
+        \\    for (unsigned long i = 0; i < len; i++) {
+        \\        sum += buf[i];
+        \\    }
+        \\    return sum;
+        \\}
+        \\
+        \\/* K&R with default argument promotions matching ANSI prototype (C99 6.7.5.3p15) */
+        \\int kr_promoted(int a, double b);
+        \\int kr_promoted(a, b)
+        \\    char a;
+        \\    float b;
+        \\{
+        \\    return (int)a + (int)b;
+        \\}
+        \\
+        \\/* Glibc _IO_FILE pattern: 24-bit bitfield immediately followed by 1-byte array
+        \\   at offset 3 cannot be represented in Zig `extern struct` (since @sizeOf(u24) == 4)
+        \\   and MUST safely remain `opaque {}` rather than emitting a broken layout. */
+        \\struct GlibcLikeFile {
+        \\    int _flags2 : 24;
+        \\    char _short_backupbuf[1];
+        \\};
+    ;
+
+    // Must translate cleanly in BOTH idiomatic and default modes with zero Aro errors.
+    const out_idio = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out_idio);
+    try testing.expect(std.mem.indexOf(u8, out_idio, "fn adler32_z(") != null);
+    try testing.expect(std.mem.indexOf(u8, out_idio, "extern fn adler32_z") == null);
+    try testing.expect(std.mem.indexOf(u8, out_idio, "fn kr_promoted(") != null);
+    try testing.expect(std.mem.indexOf(u8, out_idio, "struct_GlibcLikeFile = opaque {}") != null);
+
+    const out_def = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = false });
+    defer testing.allocator.free(out_def);
+    try testing.expect(std.mem.indexOf(u8, out_def, "export fn adler32_z(") != null);
+    try testing.expect(std.mem.indexOf(u8, out_def, "export fn kr_promoted(") != null);
+}
+
+test "v2 gap1: C89 outer-declared for loop induction vars lower to for-range with dead var cleanup and guards" {
+    const c_src =
+        \\typedef unsigned long size_t;
+        \\extern size_t side_effect(void);
+        \\
+        \\size_t c89_single(const size_t *buf, size_t n) {
+        \\    size_t i;
+        \\    size_t sum = 0;
+        \\    for (i = 0; i < n; i++) {
+        \\        sum += buf[i];
+        \\    }
+        \\    return sum;
+        \\}
+        \\
+        \\size_t c89_reused(const size_t *a, size_t n, const size_t *b, size_t m) {
+        \\    size_t i;
+        \\    size_t sum = 0;
+        \\    for (i = 0; i < n; i++) {
+        \\        sum += a[i];
+        \\    }
+        \\    for (i = 0; i < m; i++) {
+        \\        sum += b[i];
+        \\    }
+        \\    return sum;
+        \\}
+        \\
+        \\size_t c89_nested_multidecl(size_t h, size_t w) {
+        \\    size_t i, j, acc = 0;
+        \\    for (i = 0; i < h; i++) {
+        \\        for (j = 0; j < w; j++) {
+        \\            acc += i + j;
+        \\        }
+        \\    }
+        \\    return acc;
+        \\}
+        \\
+        \\int c89_unused_int(int x) {
+        \\    int i;
+        \\    for (i = 0; i < 8; i++) {
+        \\        x += 1;
+        \\    }
+        \\    return x;
+        \\}
+        \\
+        \\/* Guard 1: post-loop read of `i` -> MUST NOT convert or elide `var i` */
+        \\size_t c89_post_read(const size_t *buf, size_t n, size_t target) {
+        \\    size_t i;
+        \\    for (i = 0; i < n; i++) {
+        \\        if (buf[i] == target) break;
+        \\    }
+        \\    return i;
+        \\}
+        \\
+        \\/* Guard 2: second loop uses step `i += 2` -> `var i` MUST be kept and no shadowing */
+        \\size_t c89_mixed_step(const size_t *buf, size_t n) {
+        \\    size_t i;
+        \\    size_t s = 0;
+        \\    for (i = 0; i < n; i++) {
+        \\        s += buf[i];
+        \\    }
+        \\    for (i = 0; i < n; i += 2) {
+        \\        s += buf[i];
+        \\    }
+        \\    return s;
+        \\}
+        \\
+        \\/* Guard 3: side-effecting initializer on `i` -> MUST NOT elide `var i` */
+        \\size_t c89_side_effect_init(const size_t *buf, size_t n) {
+        \\    size_t i = side_effect();
+        \\    size_t s = 0;
+        \\    for (i = 0; i < n; i++) {
+        \\        s += buf[i];
+        \\    }
+        \\    return s;
+        \\}
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    const p_single = std.mem.indexOf(u8, out, "fn c89_single(") orelse return error.MissingFn;
+    const p_reused = std.mem.indexOf(u8, out, "fn c89_reused(") orelse return error.MissingFn;
+    const p_nested = std.mem.indexOf(u8, out, "fn c89_nested_multidecl(") orelse return error.MissingFn;
+    const p_unused = std.mem.indexOf(u8, out, "fn c89_unused_int(") orelse return error.MissingFn;
+    const p_post = std.mem.indexOf(u8, out, "fn c89_post_read(") orelse return error.MissingFn;
+    const p_mixed = std.mem.indexOf(u8, out, "fn c89_mixed_step(") orelse return error.MissingFn;
+    const p_side = std.mem.indexOf(u8, out, "fn c89_side_effect_init(") orelse return error.MissingFn;
+
+    // Single C89 loop converts to `for (...) |i|` and elides `var i`.
+    try testing.expect(std.mem.indexOf(u8, out[p_single..p_reused], "for (0..buf.len) |i|") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p_single..p_reused], "var i:") == null);
+
+    // Reused `size_t i;` converts BOTH loops and elides `var i`.
+    const reused_slice = out[p_reused..p_nested];
+    try testing.expect(std.mem.indexOf(u8, reused_slice, "for (0..a.len) |i|") != null);
+    try testing.expect(std.mem.indexOf(u8, reused_slice, "for (0..b.len) |i|") != null);
+    try testing.expect(std.mem.indexOf(u8, reused_slice, "var i:") == null);
+
+    // Nested multi-decl elides both `i` and `j`, keeps `acc`.
+    const nested_slice = out[p_nested..p_unused];
+    try testing.expect(std.mem.indexOf(u8, nested_slice, "for (0..h) |i|") != null);
+    try testing.expect(std.mem.indexOf(u8, nested_slice, "for (0..w) |j|") != null);
+    try testing.expect(std.mem.indexOf(u8, nested_slice, "var i:") == null);
+    try testing.expect(std.mem.indexOf(u8, nested_slice, "var j:") == null);
+    try testing.expect(std.mem.indexOf(u8, nested_slice, "var acc: usize = 0;") != null);
+
+    // Unused int induction var converts to `for (0..8) |_|` and elides `var i`.
+    const unused_slice = out[p_unused..p_post];
+    try testing.expect(std.mem.indexOf(u8, unused_slice, "for (0..8) |_|") != null);
+    try testing.expect(std.mem.indexOf(u8, unused_slice, "var i:") == null);
+
+    // Post-loop read MUST keep `var i` and stay `while`.
+    const post_slice = out[p_post..p_mixed];
+    try testing.expect(std.mem.indexOf(u8, post_slice, "var i: usize = undefined;") != null);
+    try testing.expect(std.mem.indexOf(u8, post_slice, "for (") == null);
+
+    // Mixed step MUST keep `var i` (no undeclared var, no shadowing `|i|`).
+    const mixed_slice = out[p_mixed..p_side];
+    try testing.expect(std.mem.indexOf(u8, mixed_slice, "var i: usize = undefined;") != null);
+    try testing.expect(std.mem.indexOf(u8, mixed_slice, "|i|") == null);
+
+    // Side-effecting init MUST keep `side_effect()`.
+    const side_slice = out[p_side..];
+    try testing.expect(std.mem.indexOf(u8, side_slice, "side_effect()") != null);
+
+    // Default mode MUST remain unchanged (no `for (` loops).
+    const out_def = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = false });
+    defer testing.allocator.free(out_def);
+    try testing.expect(std.mem.indexOf(u8, out_def, "for (") == null);
+}
+
+test "v2 gap2: null-checked ?[]const T / ?[]T slice pairing and (NULL, non_zero) soundness guards" {
+    const c_src =
+        \\typedef unsigned char uint8_t;
+        \\typedef unsigned long size_t;
+        \\#define NULL ((void *)0)
+        \\extern void my_abort(void) __attribute__((noreturn));
+        \\
+        \\/* Pattern A: early-exit null check before len use -> ?[]const u8 */
+        \\static int sum_early_exit(const uint8_t *data, size_t len) {
+        \\    if (data == NULL) return 0;
+        \\    int s = 0;
+        \\    for (size_t i = 0; i < len; i++) {
+        \\        s += data[i];
+        \\    }
+        \\    return s;
+        \\}
+        \\
+        \\/* Pattern A2: short-circuit `data == NULL || len == 0` -> ?[]const u8 */
+        \\static int sum_or_guard(const uint8_t *data, size_t len) {
+        \\    if (data == NULL || len == 0) return -1;
+        \\    return (int)data[0] + (int)len;
+        \\}
+        \\
+        \\/* Pattern A3: noreturn assert-style guard -> ?[]u8 */
+        \\static void fill_assert(uint8_t *data, size_t len, uint8_t val) {
+        \\    ((data != NULL) ? (void)0 : my_abort());
+        \\    for (size_t i = 0; i < len; i++) {
+        \\        data[i] = val;
+        \\    }
+        \\}
+        \\
+        \\/* Pattern B: scoped `if (data != NULL)` -> ?[]const u8 with `if (data) |val|` */
+        \\static int sum_scoped(const uint8_t *data, size_t len) {
+        \\    int s = 0;
+        \\    if (data != NULL) {
+        \\        for (size_t i = 0; i < len; i++) {
+        \\            s += data[i];
+        \\        }
+        \\    }
+        \\    return s;
+        \\}
+        \\
+        \\/* Soundness guard 1: reading `len` BEFORE null check MUST NOT pair! */
+        \\static int len_before_null(const uint8_t *data, size_t len) {
+        \\    if (len == 0) return -1;
+        \\    if (data == NULL) return -2;
+        \\    return data[0];
+        \\}
+        \\
+        \\/* Soundness guard 2: call site passing `(NULL, 5)` MUST reject ?[]const u8! */
+        \\static int called_with_null_nonzero(const uint8_t *data, size_t len) {
+        \\    if (data == NULL) return 0;
+        \\    return len > 0 ? data[0] : 0;
+        \\}
+        \\
+        \\int driver(const uint8_t *p, size_t n) {
+        \\    uint8_t buf[4] = { 1, 2, 3, 4 };
+        \\    fill_assert(buf, 4, 7);
+        \\    int a = sum_early_exit(NULL, 0) + sum_early_exit(buf, 4);
+        \\    int b = sum_or_guard(p, n);
+        \\    int c = sum_scoped(NULL, 0) + sum_scoped(buf, 4);
+        \\    int d = len_before_null(NULL, 5);
+        \\    int e = called_with_null_nonzero(NULL, 5);
+        \\    return a + b + c + d + e;
+        \\}
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    try testing.expect(std.mem.indexOf(u8, out, "fn sum_early_exit(data: ?[]const u8)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "fn sum_or_guard(data: ?[]const u8)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "fn fill_assert(data: ?[]u8, val: u8)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "fn sum_scoped(data: ?[]const u8)") != null);
+
+    // Scoped `if (data != NULL)` lowers cleanly to `if (data) |val|` using `val.len` & `val[i]`.
+    const p_scoped = std.mem.indexOf(u8, out, "fn sum_scoped(") orelse return error.MissingFn;
+    const p_lbn = std.mem.indexOf(u8, out, "fn len_before_null(") orelse return error.MissingFn;
+    try testing.expect(std.mem.indexOf(u8, out[p_scoped..p_lbn], "if (data) |val|") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p_scoped..p_lbn], "val.len") != null);
+
+    // Soundness guard 1: `len_before_null` MUST NOT pair!
+    try testing.expect(std.mem.indexOf(u8, out, "fn len_before_null(data: ?[]const u8)") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "fn len_before_null(data: ?[*]const u8, len: usize)") != null);
+
+    // Soundness guard 2: `called_with_null_nonzero` called with `(NULL, 5)` MUST NOT pair!
+    try testing.expect(std.mem.indexOf(u8, out, "fn called_with_null_nonzero(data: ?[]const u8)") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "fn called_with_null_nonzero(data: ?[*]const u8, len: usize)") != null);
+
+    // Call sites: `(NULL, 0)` emits `null`, `(buf, 4)` emits `buf[0..4]`.
+    const p_driver = std.mem.indexOf(u8, out, "fn driver(") orelse return error.MissingFn;
+    try testing.expect(std.mem.indexOf(u8, out[p_driver..], "sum_early_exit(null)") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p_driver..], "sum_scoped(null)") != null);
+}
+
+test "v2 gap3: unstructured backward and cross-case goto lowers to labeled switch while unsafe gotos demote" {
+    const c_src =
+        \\/* Multi-label tre-style state machine with nested loops/switch */
+        \\int tre_like_sm(int n, int mode) {
+        \\    int acc = 0;
+        \\    int step = 0;
+        \\retry:
+        \\    if (n <= 0) goto error_exit;
+        \\    while (step < n) {
+        \\        step += 1;
+        \\        if (step == 2 && mode == 1) goto backtrack;
+        \\        acc += step;
+        \\    }
+        \\    return acc;
+        \\backtrack:
+        \\    mode = 0;
+        \\    acc += 100;
+        \\    goto retry;
+        \\error_exit:
+        \\    return -1;
+        \\}
+        \\
+        \\/* Cross-case goto inside a top-level switch */
+        \\int cross_case_switch(int x) {
+        \\    int res = 0;
+        \\    switch (x) {
+        \\        case 1:
+        \\            res = 10;
+        \\            goto target_two;
+        \\        case 2:
+        \\        target_two:
+        \\            res += 20;
+        \\            break;
+        \\        case 3:
+        \\            res = 30;
+        \\            /* fallthrough to default */
+        \\        default:
+        \\            res += 1;
+        \\            break;
+        \\    }
+        \\    return res;
+        \\}
+        \\
+        \\/* Unsafe 1: goto jumping INTO a nested while loop -> MUST demote to extern fn */
+        \\int jump_into_loop(int a) {
+        \\    if (a > 0) goto inside_loop;
+        \\    while (a < 10) {
+        \\        a += 1;
+        \\    inside_loop:
+        \\        a += 2;
+        \\    }
+        \\    return a;
+        \\}
+        \\
+        \\/* Unsafe 2: computed goto -> MUST demote to extern fn */
+        \\int computed_goto_fn(int a) {
+        \\    void *lbl = &&done;
+        \\    if (a) goto *lbl;
+        \\done:
+        \\    return a;
+        \\}
+        \\
+        \\/* Unsafe 3: VLA in backward goto function -> MUST demote to extern fn */
+        \\int vla_goto_fn(int n) {
+        \\    int arr[n];
+        \\again:
+        \\    arr[0] = n;
+        \\    if (n > 1) { n -= 1; goto again; }
+        \\    return arr[0];
+        \\}
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    const p_tre = std.mem.indexOf(u8, out, "fn tre_like_sm(") orelse return error.MissingFn;
+    const p_cc = std.mem.indexOf(u8, out, "fn cross_case_switch(") orelse return error.MissingFn;
+    const p_jil = std.mem.indexOf(u8, out, "fn jump_into_loop(") orelse return error.MissingFn;
+    const p_cg = std.mem.indexOf(u8, out, "fn computed_goto_fn(") orelse return error.MissingFn;
+    const p_vla = std.mem.indexOf(u8, out, "fn vla_goto_fn(") orelse return error.MissingFn;
+
+    // tre_like_sm and cross_case_switch lower to labeled switches (no extern demotion).
+    try testing.expect(std.mem.indexOf(u8, out[p_tre -| 12 .. p_tre + 20], "extern fn") == null);
+    try testing.expect(std.mem.indexOf(u8, out[p_tre..p_cc], ": switch (") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p_tre..p_cc], "continue :") != null);
+
+    try testing.expect(std.mem.indexOf(u8, out[p_cc -| 12 .. p_cc + 25], "extern fn") == null);
+    try testing.expect(std.mem.indexOf(u8, out[p_cc..p_jil], ": switch (") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p_cc..p_jil], "continue :") != null);
+
+    // Unsafe cases MUST safely demote to extern fn.
+    try testing.expect(std.mem.indexOf(u8, out[p_jil -| 12..p_cg], "extern fn jump_into_loop") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p_cg -| 12..p_vla], "extern fn computed_goto_fn") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p_vla -| 12..], "extern fn vla_goto_fn") != null);
+
+    // Also works in default mode!
+    const out_def = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = false });
+    defer testing.allocator.free(out_def);
+    try testing.expect(std.mem.indexOf(u8, out_def, "export fn tre_like_sm(") != null);
+    try testing.expect(std.mem.indexOf(u8, out_def, "export fn cross_case_switch(") != null);
+}
+
+test "v2 gap4: typed memset(p, 0, sizeof(*p)) and typed memcpy/memmove(dst, src, n * sizeof(T))" {
+    const c_src =
+        \\typedef unsigned long size_t;
+        \\extern void *memset(void *s, int c, size_t n);
+        \\extern void *memcpy(void *dst, const void *src, size_t n);
+        \\extern void *memmove(void *dst, const void *src, size_t n);
+        \\extern size_t get_count(void);
+        \\
+        \\typedef struct {
+        \\    int x;
+        \\    int y;
+        \\} Point;
+        \\
+        \\void reset_point(Point *p) {
+        \\    memset(p, 0, sizeof(*p));
+        \\}
+        \\
+        \\void reset_nonzero(Point *p) {
+        \\    memset(p, 1, sizeof(*p));
+        \\}
+        \\
+        \\int zero_local_array(void) {
+        \\    int arr[8];
+        \\    memset(arr, 0, sizeof(arr));
+        \\    return arr[0];
+        \\}
+        \\
+        \\void copy_point(Point *dst, const Point *src) {
+        \\    memcpy(dst, src, sizeof(Point));
+        \\}
+        \\
+        \\void copy_ints(int *dst, const int *src, size_t n) {
+        \\    memcpy(dst, src, n * sizeof(int));
+        \\}
+        \\
+        \\void move_ints(int *dst, const int *src, size_t n) {
+        \\    memmove(dst, src, sizeof(int) * n);
+        \\}
+        \\
+        \\void copy_fixed_arrays(int *out) {
+        \\    int src[4] = { 1, 2, 3, 4 };
+        \\    int dst[4];
+        \\    memcpy(dst, src, sizeof(dst));
+        \\    out[0] = dst[0];
+        \\}
+        \\
+        \\void copy_mismatched(int *dst, const float *src, size_t n) {
+        \\    memcpy(dst, src, n * sizeof(int));
+        \\}
+        \\
+        \\void copy_side_effect_n(int *dst, const int *src) {
+        \\    memcpy(dst, src, get_count() * sizeof(int));
+        \\}
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    const p_rp = std.mem.indexOf(u8, out, "fn reset_point(") orelse return error.MissingFn;
+    const p_rn = std.mem.indexOf(u8, out, "fn reset_nonzero(") orelse return error.MissingFn;
+    const p_zla = std.mem.indexOf(u8, out, "fn zero_local_array(") orelse return error.MissingFn;
+    const p_cp = std.mem.indexOf(u8, out, "fn copy_point(") orelse return error.MissingFn;
+    const p_ci = std.mem.indexOf(u8, out, "fn copy_ints(") orelse return error.MissingFn;
+    const p_mi = std.mem.indexOf(u8, out, "fn move_ints(") orelse return error.MissingFn;
+    const p_cfa = std.mem.indexOf(u8, out, "fn copy_fixed_arrays(") orelse return error.MissingFn;
+    const p_cm = std.mem.indexOf(u8, out, "fn copy_mismatched(") orelse return error.MissingFn;
+    const p_cse = std.mem.indexOf(u8, out, "fn copy_side_effect_n(") orelse return error.MissingFn;
+
+    // reset_point: `p: *Point` + `p.* = std.mem.zeroes(Point);`
+    try testing.expect(std.mem.indexOf(u8, out[p_rp..p_rn], "p: *Point") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p_rp..p_rn], "p.* = std.mem.zeroes(Point);") != null);
+
+    // reset_nonzero: MUST NOT emit std.mem.zeroes for fill != 0.
+    try testing.expect(std.mem.indexOf(u8, out[p_rn..p_zla], "std.mem.zeroes") == null);
+    try testing.expect(std.mem.indexOf(u8, out[p_rn..p_zla], "memset(") != null);
+
+    // zero_local_array: `arr = std.mem.zeroes([8]c_int);`
+    try testing.expect(std.mem.indexOf(u8, out[p_zla..p_cp], "arr = std.mem.zeroes([8]c_int);") != null);
+
+    // copy_point: `dst: *Point, src: *const Point` + `dst.* = src.*;`
+    try testing.expect(std.mem.indexOf(u8, out[p_cp..p_ci], "dst.* = src.*;") != null);
+
+    // copy_ints: `@memcpy(dst[0..` (and no raw `_ = memcpy(`).
+    try testing.expect(std.mem.indexOf(u8, out[p_ci..p_mi], "@memcpy(") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p_ci..p_mi], "_ = memcpy(") == null);
+
+    // move_ints: `@memmove(dst[0..` (and no raw `_ = memmove(`).
+    try testing.expect(std.mem.indexOf(u8, out[p_mi..p_cfa], "@memmove(") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p_mi..p_cfa], "_ = memmove(") == null);
+
+    // copy_fixed_arrays: `@memcpy(dst[0..4], src[0..4]);`
+    try testing.expect(std.mem.indexOf(u8, out[p_cfa..p_cm], "@memcpy(dst[0..4], src[0..4]);") != null);
+
+    // copy_mismatched: int* vs float* MUST stay raw `memcpy(`.
+    try testing.expect(std.mem.indexOf(u8, out[p_cm..p_cse], "@memcpy") == null);
+    try testing.expect(std.mem.indexOf(u8, out[p_cm..p_cse], "memcpy(") != null);
+
+    // copy_side_effect_n: hoists `get_count()` once before `@memcpy`.
+    const cse_slice = out[p_cse..];
+    try testing.expect(std.mem.indexOf(u8, cse_slice, "@memcpy(") != null);
+    const first_gc = std.mem.indexOf(u8, cse_slice, "get_count()") orelse return error.MissingGc;
+    try testing.expect(std.mem.indexOf(u8, cse_slice[first_gc + 11 ..], "get_count()") == null);
+
+    // Default mode MUST stay raw `memset`/`memcpy`/`memmove`.
+    const out_def = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = false });
+    defer testing.allocator.free(out_def);
+    try testing.expect(std.mem.indexOf(u8, out_def, "@memcpy") == null);
+    try testing.expect(std.mem.indexOf(u8, out_def, "@memmove") == null);
+    try testing.expect(std.mem.indexOf(u8, out_def, "std.mem.zeroes") == null);
+}
+
+test "v2 comments: preserves top-level, field, enum, and body comments with doc-comment conversion and safety guards" {
+    const c_src =
+        \\/**
+        \\ * Represents a 2D point.
+        \\ * Used in geometry routines.
+        \\ */
+        \\struct Vec2 {
+        \\    /** Horizontal coordinate. */
+        \\    int x;
+        \\    /* Vertical coordinate */
+        \\    int y;
+        \\};
+        \\
+        \\/// Color channels.
+        \\typedef enum {
+        \\    /** Red channel */
+        \\    COLOR_RED = 0,
+        \\    /* Green channel */
+        \\    COLOR_GREEN = 1
+        \\} Color;
+        \\
+        \\/* Regular comment above global */
+        \\static const int MAGIC = 42;
+        \\
+        \\/**
+        \\ * Adds two integers with magic offset.
+        \\
+    ++ " * \tTab-indented detail \xA9 line!\n" ++
+        \\ */
+        \\int add_magic(int a, int b) {
+        \\    /* Compute base sum */
+        \\    int sum = a + b;
+        \\    /** Doc-styled comment on statement MUST downgrade to regular // */
+        \\    if (sum < 0) {
+        \\        //! Bang comment & //// slashes MUST sanitize safely
+        \\        return 0;
+        \\    }
+        \\    int x = 1; /* trailing comment on x MUST NOT attach to next stmt */
+        \\    return sum + MAGIC + x;
+        \\}
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    // Doxygen `/** ... */` on struct and fields converts to Zig `///`.
+    try testing.expect(std.mem.indexOf(u8, out, "/// Represents a 2D point.") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "/// Used in geometry routines.") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "/// Horizontal coordinate.") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "// Vertical coordinate") != null);
+
+    // Enum and variant doc/regular comments preserved.
+    try testing.expect(std.mem.indexOf(u8, out, "/// Color channels.") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "/// Red channel") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "// Green channel") != null);
+
+    // Regular comment above global preserved (not turned into ///).
+    try testing.expect(std.mem.indexOf(u8, out, "// Regular comment above global") != null);
+
+    // Function doc comment preserved with tabs & Latin-1 sanitized cleanly.
+    try testing.expect(std.mem.indexOf(u8, out, "/// Adds two integers with magic offset.") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "Tab-indented detail") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "\t") == null);
+
+    // Statement comments inside body preserved as `//`, NEVER `///`!
+    try testing.expect(std.mem.indexOf(u8, out, "// Compute base sum") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "// Doc-styled comment on statement MUST downgrade to regular //") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "/// Doc-styled comment on statement") == null);
+
+    // No duplicate emission of struct doc comment (e.g. from typedef/struct tag).
+    const first_doc = std.mem.indexOf(u8, out, "Represents a 2D point.") orelse return error.MissingComment;
+    try testing.expect(std.mem.indexOf(u8, out[first_doc + 22 ..], "Represents a 2D point.") == null);
+
+    // Trailing comment on `int x = 1;` MUST NOT be stolen as leading comment of `return`.
+    try testing.expect(std.mem.indexOf(u8, out, "trailing comment on x") == null);
+
+    // Default mode MUST remain 100% backwards-compatible (no C comments emitted).
+    const out_def = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = false });
+    defer testing.allocator.free(out_def);
+    try testing.expect(std.mem.indexOf(u8, out_def, "Represents a 2D point.") == null);
+    try testing.expect(std.mem.indexOf(u8, out_def, "Compute base sum") == null);
+}
+
+test "v2 R1-1 & R1-4: state-machine hoisting preserves outer param/global names, self-ref init, and demotes _Thread_local" {
+    const c_src =
+        \\int g = 10;
+        \\int shadow_param_global_sm(int p) {
+        \\    int before_p = p;
+        \\    int before_g = g;
+        \\    if (p > 0) goto L;
+        \\    return before_p + before_g;
+        \\L:
+        \\    {
+        \\        int p = 42;
+        \\        int g = 7;
+        \\    inner:
+        \\        if (p > 40) { p -= 1; goto inner; }
+        \\        return before_p + before_g + p + g;
+        \\    }
+        \\}
+        \\int self_ref_hoisted_sm(int n) {
+        \\    int x = x + 1;
+        \\again:
+        \\    if (n <= 0) return x;
+        \\    n -= 1;
+        \\    goto again;
+        \\}
+        \\int thread_local_sm(int n) {
+        \\    static _Thread_local int tl = 0;
+        \\again:
+        \\    tl += n;
+        \\    if (n > 0) { n -= 1; goto again; }
+        \\    return tl;
+        \\}
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    const p_spg = std.mem.indexOf(u8, out, "fn shadow_param_global_sm(") orelse return error.MissingFn;
+    const p_sr = std.mem.indexOf(u8, out, "fn self_ref_hoisted_sm(") orelse return error.MissingFn;
+    const p_tl = std.mem.indexOf(u8, out, "fn thread_local_sm(") orelse return error.MissingFn;
+
+    // R1-1: `before_p = p;` and `before_g = g;` MUST read the outer param `p` and global `g`
+    // (NOT the mangled inner locals `p_1` / `g_2`!).
+    const spg_slice = out[p_spg..p_sr];
+    try testing.expect(std.mem.indexOf(u8, spg_slice, "before_p = p;") != null);
+    try testing.expect(std.mem.indexOf(u8, spg_slice, "before_g = g;") != null);
+    try testing.expect(std.mem.indexOf(u8, spg_slice, "p_1 = 42;") != null);
+    try testing.expect(std.mem.indexOf(u8, spg_slice, "g_2 = 7;") != null);
+
+    // R1-4a: `int x = x + 1;` in hoisted SM must emit `x = x + 1;` (not `x = undefined;`).
+    const sr_slice = out[p_sr..p_tl];
+    try testing.expect(std.mem.indexOf(u8, sr_slice, "x = x + 1;") != null);
+
+    // R1-4b: `_Thread_local` local in backward goto SM MUST demote cleanly (no local `threadlocal var`).
+    try testing.expect(std.mem.indexOf(u8, out[p_tl -| 12..], "extern fn thread_local_sm") != null);
+}
+
+test "v2 R1-2: Node.isNoreturn recognizes if-else noreturn, block_single, and trailing comments/discards" {
+    const out = try translateSnippet(testing.allocator,
+        \\int noreturn_if_sm(int a, int b) {
+        \\    if (a > 0) goto L2;
+        \\L1:
+        \\    if (b > 0) {
+        \\        return 1;
+        \\    } else {
+        \\        goto L2;
+        \\    }
+        \\L2:
+        \\    if (a < 0) goto L1;
+        \\    return 2;
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    const p_l1 = std.mem.indexOf(u8, out, ".L1 =>") orelse return error.MissingL1;
+    const p_l2 = std.mem.indexOf(u8, out, ".L2 =>") orelse return error.MissingL2;
+    // Arm `.L1` already ends in noreturn `if (...) return 1 else continue :state .L2`;
+    // MUST NOT emit an unreachable fallthrough `continue :state .L2;` after the `if`!
+    const l1_body = out[p_l1..p_l2];
+    const first_cont = std.mem.indexOf(u8, l1_body, "continue :state .L2;") orelse return error.MissingCont;
+    try testing.expect(std.mem.indexOf(u8, l1_body[first_cont + 20 ..], "continue :state .L2;") == null);
+}
+
+test "v2 R1-3 & R1-8: opt-slice non-pure call args single-evaluate and labeled stmt after return rejects early-exit guard" {
+    const out = try translateSnippet(testing.allocator,
+        \\typedef unsigned char uint8_t;
+        \\typedef unsigned long size_t;
+        \\#define NULL ((void *)0)
+        \\extern const uint8_t *next_buf(void);
+        \\extern size_t next_len(void);
+        \\
+        \\static int sum_opt(const uint8_t *data, size_t len) {
+        \\    if (data == NULL) return 0;
+        \\    int s = 0;
+        \\    for (size_t i = 0; i < len; i++) s += data[i];
+        \\    return s;
+        \\}
+        \\
+        \\/* R1-3: non-pure `next_buf()` and `next_len()` MUST each be evaluated ONCE */
+        \\int call_non_pure(void) {
+        \\    return sum_opt(next_buf(), next_len());
+        \\}
+        \\
+        \\/* R1-8: `if (data == NULL) { if (c) goto skip; return 0; skip: ; }` does NOT always exit -> MUST NOT pair */
+        \\static int label_bypass_guard(const uint8_t *data, size_t len, int c) {
+        \\    if (data == NULL) {
+        \\        if (c) goto skip;
+        \\        return 0;
+        \\    skip: ;
+        \\    }
+        \\    if (len == 0) return -1;
+        \\    return data != NULL ? data[0] : -2;
+        \\}
+        \\int use_bypass(const uint8_t *p, size_t n) {
+        \\    return label_bypass_guard(p, n, 1);
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    // R1-3: `next_buf()` and `next_len()` must each appear ONCE inside `call_non_pure`.
+    const p_cnp = std.mem.indexOf(u8, out, "fn call_non_pure(") orelse return error.MissingFn;
+    const p_lbg = std.mem.indexOf(u8, out, "fn label_bypass_guard(") orelse return error.MissingFn;
+    const cnp_slice = out[p_cnp..p_lbg];
+    const nb1 = std.mem.indexOf(u8, cnp_slice, "next_buf()") orelse return error.MissingNb;
+    try testing.expect(std.mem.indexOf(u8, cnp_slice[nb1 + 10 ..], "next_buf()") == null);
+    const nl1 = std.mem.indexOf(u8, cnp_slice, "next_len()") orelse return error.MissingNl;
+    try testing.expect(std.mem.indexOf(u8, cnp_slice[nl1 + 10 ..], "next_len()") == null);
+
+    // R1-8: `label_bypass_guard` MUST NOT pair into `?[]const u8`.
+    try testing.expect(std.mem.indexOf(u8, out, "fn label_bypass_guard(data: ?[]const u8") == null);
+}
+
+test "v2 R1-5: Aro K&R strict C99 6.7.5.3p15 prototype checks, non-proto forward decls, and promoted caller/callee parity" {
+    // 1. Valid: non-prototype forward decl `int f();` followed by K&R `char a;`
+    //    AND ANSI prototype `int g(int, double);` with caller + K&R `short a; float b;`.
+    const valid_src =
+        \\int kr_no_proto();
+        \\int kr_no_proto(a)
+        \\    char a;
+        \\{
+        \\    return (int)a + 1;
+        \\}
+        \\int kr_promo_fn(int a, double b);
+        \\int kr_promo_caller(int x, double y) {
+        \\    return kr_promo_fn(x, y);
+        \\}
+        \\int kr_promo_fn(a, b)
+        \\    short a;
+        \\    float b;
+        \\{
+        \\    return (int)a + (int)b;
+        \\}
+    ;
+    const out = try translateSnippet(testing.allocator, valid_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+    try testing.expect(std.mem.indexOf(u8, out, "fn kr_no_proto(") != null);
+    // `kr_promo_fn` signature MUST use the composite prototype types (`c_int`, `f64`) so
+    // `kr_promo_caller(x: c_int, y: f64)` compiles cleanly under Zig Sema!
+    try testing.expect(std.mem.indexOf(u8, out, "fn kr_promo_fn(arg_a: c_int, arg_b: f64) c_int") != null);
+
+    // 2. Invalid per C99 6.7.5.3p15: narrow prototypes (`float`/`short`), arity
+    //    mismatches (`(int, int)` or `(void)` vs 1 K&R param), and incompatible
+    //    promoted parameter types (`int` vs `long`) MUST produce Aro errors.
+    const invalid_cases = [_][]const u8{
+        "int bad_f(float a);\nint bad_f(a) float a; { return (int)a; }\n",
+        "int bad_s(short a);\nint bad_s(a) short a; { return (int)a; }\n",
+        "int bad_arity(int a, int b);\nint bad_arity(a) int a; { return a; }\n",
+        "int bad_void(void);\nint bad_void(a) int a; { return a; }\n",
+        "int bad_type(int a);\nint bad_type(a) long a; { return (int)a; }\n",
+    };
+    for (invalid_cases) |bad_c| {
+        var arena_inst = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_inst.deinit();
+        var diagnostics: aro.Diagnostics = .{ .output = .ignore };
+        defer diagnostics.deinit();
+        var env_map: std.process.Environ.Map = .init(testing.allocator);
+        defer env_map.deinit();
+        var comp = try aro.Compilation.init(.{
+            .gpa = testing.allocator,
+            .arena = arena_inst.allocator(),
+            .io = testing.io,
+            .diagnostics = &diagnostics,
+            .environ_map = &env_map,
+        });
+        defer comp.deinit();
+        const src = try comp.addSourceFromBuffer("bad.c", bad_c);
+        const bm = try comp.generateBuiltinMacros(.no_system_defines);
+        var pp = try aro.Preprocessor.init(&comp, .{ .base_file = src.id });
+        defer pp.deinit();
+        try pp.preprocessSources(.{ .main = src, .builtin = bm });
+        var c_tree = try pp.parse();
+        defer c_tree.deinit();
+        try testing.expect(diagnostics.errors > 0);
+    }
+}
+
+test "v2 R1-7: Comments.zig handles // line splices (LF and CRLF) and CRLF string literal splices" {
+    const c_src =
+        "const char *s = \"hello \\\r\n/* not a comment */ world\";\r\n" ++
+        "// spliced line 1 \\\r\n" ++
+        "spliced line 2\r\n" ++
+        "int spliced_fn(void) {\r\n" ++
+        "    // body splice 1 \\\n" ++
+        "    body splice 2\n" ++
+        "    return 1;\r\n" ++
+        "}\r\n";
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    // String literal `/* not a comment */` MUST NOT be extracted as a comment.
+    try testing.expect(std.mem.indexOf(u8, out, "// not a comment") == null);
+    // Spliced `//` lines MUST both be preserved cleanly inside valid Zig `//` comments.
+    try testing.expect(std.mem.indexOf(u8, out, "spliced line 1") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "spliced line 2") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "body splice 1") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "body splice 2") != null);
 }

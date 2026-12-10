@@ -1464,7 +1464,14 @@ fn decl(p: *Parser) Error!bool {
         if (p.func.qt != null) try p.err(p.tok_i, .func_not_in_root, .{});
 
         const interned_declarator_name = try p.comp.internString(p.tokSlice(init_d.d.name));
-        const previous_decl = try p.syms.defineSymbol(p, interned_declarator_name, init_d.d.qt, init_d.d.name, decl_node, .{}, false);
+        // For ANSI-prototyped definitions, register the symbol before pushing the parameter
+        // scope. For K&R old-style definitions, wait until the parameter declarations have
+        // been parsed so we compare and record the resolved parameter types (C99 §6.7.5.3p15)
+        // instead of the placeholder `old_style` type with default `int` parameters.
+        var previous_decl: ?Node.Index = if (init_d.d.old_style_func == null)
+            try p.syms.defineSymbol(p, interned_declarator_name, init_d.d.qt, init_d.d.name, decl_node, .{}, false)
+        else
+            null;
         const func = p.func;
         p.func = .{
             .qt = init_d.d.qt,
@@ -1580,12 +1587,67 @@ fn decl(p: *Parser) Error!bool {
                     try p.syms.defineParam(p, param.name, .int, param.name_tok, param.node.unpack().?);
                 }
             }
-            // Update the functio type to contain the declared parameters.
-            p.func.qt = try p.comp.type_store.put(gpa, .{ .func = .{
+            // Inspect any prior file-scope declaration to enforce C99 §6.7.5.3p15:
+            // - Against an ANSI prototype: every K&R parameter after default argument
+            //   promotions must match the prototype parameter, and the composite
+            //   function signature uses the prototype's parameter types (while each
+            //   `param_node` retains its declared K&R type for the function body).
+            // - Against a non-prototype declaration (`int f();`): preserve `.old_style`
+            //   compatibility even when K&R parameters have narrow/promotable types.
+            p.syms.active_len -= 1;
+            const prev_sym = p.syms.get(interned_declarator_name, .vars);
+            p.syms.active_len += 1;
+
+            var matched_proto_qt: ?QualType = null;
+            var matched_no_proto_decl = false;
+            var mismatched_proto_decl = false;
+            if (prev_sym) |prev| {
+                if (prev.kind == .decl) {
+                    if (krMatchesPrototype(p.comp, func_ty.return_type, new_params, prev.qt)) {
+                        matched_proto_qt = prev.qt;
+                        const proto_params = prev.qt.get(p.comp, .func).?.params;
+                        for (new_params, proto_params) |*np, pp| {
+                            np.qt = pp.qt;
+                        }
+                    } else if (prev.qt.get(p.comp, .func)) |prev_fn| {
+                        if (prev_fn.kind == .old_style and prev_fn.params.len == 0 and
+                            func_ty.return_type.eql(prev_fn.return_type, p.comp))
+                        {
+                            matched_no_proto_decl = true;
+                        } else if (prev_fn.kind == .normal and prev_fn.params.len == new_params.len) {
+                            // Same-arity prototype mismatch (e.g. `int f(float);` vs K&R
+                            // `float a;` violating C99 §6.7.5.3p15): force `.old_style`
+                            // comparison so `TypeStore.eql` hits the kind mismatch on equal
+                            // param counts and diagnoses `redefinition_incompatible`.
+                            // Leave arity mismatches on `resolved_fn_qt` (`.normal`) so
+                            // `TypeStore.eql` does not accept `.old_style` against promoted
+                            // prototype parameters of a different count.
+                            mismatched_proto_decl = true;
+                        }
+                    }
+                }
+            }
+
+            // Update the function type to contain the resolved (or composite prototype) parameters.
+            const resolved_fn_qt = try p.comp.type_store.put(gpa, .{ .func = .{
                 .kind = .normal,
                 .params = new_params,
                 .return_type = func_ty.return_type,
             } });
+            p.func.qt = resolved_fn_qt;
+
+            // Register the K&R function in the enclosing scope.
+            {
+                p.syms.active_len -= 1;
+                defer p.syms.active_len += 1;
+                const sym_qt: QualType = if (matched_proto_qt) |pq|
+                    pq
+                else if (matched_no_proto_decl or mismatched_proto_decl)
+                    init_d.d.qt
+                else
+                    resolved_fn_qt;
+                previous_decl = try p.syms.defineSymbol(p, interned_declarator_name, sym_qt, init_d.d.name, decl_node, .{}, false);
+            }
         } else if (init_d.d.qt.get(p.comp, .func)) |func_ty| {
             for (func_ty.params) |param| {
                 if (param.name == .empty) {
@@ -11270,6 +11332,40 @@ fn genericSelection(p: *Parser) Error!?Result {
             },
         }),
     };
+}
+
+/// Checks C99 §6.7.5.3p15 compatibility between a K&R old-style function
+/// definition (`kr_return_qt`, `kr_params`) and a prior ANSI prototype (`proto_qt`).
+///
+/// Both must be non-variadic with equal return types and parameter counts, and
+/// each K&R parameter type AFTER C default argument promotions (narrow
+/// integer/bool/enum -> `int`/`unsigned int`, `float` -> `double`) must equal
+/// the corresponding prototype parameter type. Narrow prototypes such as
+/// `int f(float);` or `int f(short);` are strictly rejected per C99 §6.7.5.3p15.
+fn krMatchesPrototype(
+    comp: *const Compilation,
+    kr_return_qt: QualType,
+    kr_params: []const Type.Func.Param,
+    proto_qt: QualType,
+) bool {
+    const proto_fn = proto_qt.get(comp, .func) orelse return false;
+    if (proto_fn.kind != .normal) return false;
+    if (kr_return_qt.isInvalid() or proto_fn.return_type.isInvalid()) return false;
+    if (!kr_return_qt.eql(proto_fn.return_type, comp)) return false;
+    if (kr_params.len != proto_fn.params.len) return false;
+
+    for (kr_params, proto_fn.params) |kr_p, proto_p| {
+        if (kr_p.qt.isInvalid() or proto_p.qt.isInvalid()) return false;
+        // Per C99 §6.7.5.3p15, always apply default argument promotions to the
+        // K&R parameter type before comparing against the prototype parameter.
+        const promoted: QualType = switch (kr_p.qt.base(comp).type) {
+            .bool, .int, .@"enum" => kr_p.qt.promoteInt(comp),
+            .float => |fl| if (fl == .float) .double else kr_p.qt,
+            else => kr_p.qt,
+        };
+        if (!promoted.eql(proto_p.qt, comp)) return false;
+    }
+    return true;
 }
 
 test "Node locations" {

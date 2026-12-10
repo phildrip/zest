@@ -57,6 +57,8 @@ pub const Node = extern union {
         switch_prong,
         break_val,
         break_label,
+        /// continue :label val (used by labeled-switch goto state machines)
+        continue_val,
         @"return",
         field_access,
         field_builtin,
@@ -67,6 +69,12 @@ pub const Node = extern union {
         wrapped_local,
         func,
         warning,
+        /// Preserved C regular comment lines (`// ...`) emitted into `c.buf`.
+        comment,
+        /// Preserved C Doxygen doc comment lines (`/// ...`); emitted as
+        /// `.doc_comment` tokens only immediately before a top-level decl,
+        /// otherwise downgraded safely to `// ...`.
+        doc_comment,
         @"struct",
         @"union",
         @"opaque",
@@ -412,6 +420,8 @@ pub const Node = extern union {
                 .enum_literal,
                 .identifier,
                 .warning,
+                .comment,
+                .doc_comment,
                 .type,
                 => Payload.Value,
                 .discard => Payload.Discard,
@@ -421,7 +431,7 @@ pub const Node = extern union {
                 .while_capture => Payload.WhileCapture,
                 .for_range => Payload.ForRange,
                 .@"switch", .array_init, .switch_prong => Payload.Switch,
-                .break_val => Payload.BreakVal,
+                .break_val, .continue_val => Payload.BreakVal,
                 .break_label => Payload.BreakLabel,
                 .call => Payload.Call,
                 .var_decl => Payload.VarDecl,
@@ -501,10 +511,29 @@ pub const Node = extern union {
                 // A labeled block can always be exited early via `break :label`,
                 // so control may resume after it regardless of the final statement.
                 if (block_node.data.label != null) return false;
-                if (block_node.data.stmts.len == 0) return false;
-
-                const last = block_node.data.stmts[block_node.data.stmts.len - 1];
-                return last.isNoreturn();
+                var i = block_node.data.stmts.len;
+                while (i > 0) {
+                    i -= 1;
+                    const stmt = block_node.data.stmts[i];
+                    switch (stmt.tag()) {
+                        .comment, .doc_comment, .warning => continue,
+                        .discard => if (stmt.castTag(.discard).?.data.should_skip) continue,
+                        else => {},
+                    }
+                    return stmt.isNoreturn();
+                }
+                return false;
+            },
+            .block_single => node.castTag(.block_single).?.data.isNoreturn(),
+            .@"if" => {
+                const p = node.castTag(.@"if").?.data;
+                const else_node = p.@"else" orelse return false;
+                return p.then.isNoreturn() and else_node.isNoreturn();
+            },
+            .if_capture => {
+                const p = node.castTag(.if_capture).?.data;
+                const else_node = p.@"else" orelse return false;
+                return p.then.isNoreturn() and else_node.isNoreturn();
             },
             .@"switch" => {
                 const switch_node = node.castTag(.@"switch").?;
@@ -523,7 +552,7 @@ pub const Node = extern union {
             },
             .@"return", .return_void => true,
             .@"break", .break_label => true,
-            .@"continue" => true,
+            .@"continue", .continue_val => true,
             .@"unreachable" => true,
             else => false,
         };
@@ -660,6 +689,7 @@ pub const Payload = struct {
         data: struct {
             cond: Node,
             cases: []Node,
+            label: ?[]const u8 = null,
         },
     };
 
@@ -761,24 +791,29 @@ pub const Payload = struct {
             type: Node,
             alignment: ?u32,
             default_value: ?Node,
+            comment: ?[]const u8 = null,
+            doc_comment: ?[]const u8 = null,
         };
     };
 
-    /// Native Zig enum declaration `enum(BackingInt) { a = 0, b = 1, _ }`.
+    /// Native Zig enum declaration `enum(BackingInt) { a = 0, b = 1, _ }` or
+    /// tag-only `enum { entry, retry }` when `backing_type == null`.
     /// Non-exhaustive (`is_exhaustive == false`) emits a trailing `_` prong so
     /// arbitrary C integer bit patterns loaded across an ABI boundary remain
     /// well-defined in Zig.
     pub const ZigEnum = struct {
         base: Payload,
         data: struct {
-            backing_type: Node,
+            backing_type: ?Node,
             fields: []Field,
             is_exhaustive: bool,
         },
 
         pub const Field = struct {
             name: []const u8,
-            value: Node,
+            value: ?Node = null,
+            comment: ?[]const u8 = null,
+            doc_comment: ?[]const u8 = null,
         };
     };
 
@@ -1034,6 +1069,8 @@ fn scanPreambleNode(usage: *PreambleUsage, node: Node) void {
         .char_literal,
         .enum_literal,
         .warning,
+        .comment,
+        .doc_comment,
         .break_label,
         .arg_redecl,
         .fail_decl,
@@ -1222,6 +1259,9 @@ fn scanPreambleNode(usage: *PreambleUsage, node: Node) void {
         .break_val => {
             scanPreambleNode(usage, node.castTag(.break_val).?.data.val);
         },
+        .continue_val => {
+            scanPreambleNode(usage, node.castTag(.continue_val).?.data.val);
+        },
         .call => {
             const payload = node.castTag(.call).?.data;
             scanPreambleNode(usage, payload.lhs);
@@ -1249,8 +1289,10 @@ fn scanPreambleNode(usage: *PreambleUsage, node: Node) void {
         },
         .zig_enum => {
             const payload = node.castTag(.zig_enum).?.data;
-            scanPreambleNode(usage, payload.backing_type);
-            for (payload.fields) |field| scanPreambleNode(usage, field.value);
+            if (payload.backing_type) |bt| scanPreambleNode(usage, bt);
+            for (payload.fields) |field| {
+                if (field.value) |v| scanPreambleNode(usage, v);
+            }
         },
         .tuple => {
             for (node.castTag(.tuple).?.data) |elem| scanPreambleNode(usage, elem);
@@ -1461,7 +1503,17 @@ pub fn render(gpa: Allocator, nodes: []const Node) !std.zig.Ast {
         var result: std.ArrayList(NodeIndex) = .empty;
         defer result.deinit(gpa);
 
-        for (nodes) |node| {
+        for (nodes, 0..) |node, i| {
+            if (node.tag() == .doc_comment) {
+                const text = node.castTag(.doc_comment).?.data;
+                const next_is_decl = i + 1 < nodes.len and isDocCommentableTopLevelDecl(nodes[i + 1]);
+                if (next_is_decl) {
+                    try ctx.addDocCommentLines(text);
+                } else {
+                    try ctx.addDowngradedDocCommentLines(text);
+                }
+                continue;
+            }
             const res = (try renderNodeOpt(&ctx, node)) orelse continue;
             try result.append(gpa, res);
         }
@@ -1516,6 +1568,46 @@ const Context = struct {
         return c.addTokenFmt(tag, "{s}", .{bytes});
     }
 
+    fn addRawCommentLines(c: *Context, text: []const u8) Allocator.Error!void {
+        try c.buf.append(c.gpa, '\n');
+        try c.buf.appendSlice(c.gpa, text);
+        try c.buf.append(c.gpa, '\n');
+    }
+
+    /// Emits each `/// ...` line in `text` as a `.doc_comment` token into
+    /// `c.buf` / `c.tokens`. Caller guarantees the immediately following token
+    /// begins a Zig declaration or container field.
+    fn addDocCommentLines(c: *Context, text: []const u8) Allocator.Error!void {
+        var it = std.mem.splitScalar(u8, text, '\n');
+        while (it.next()) |line| {
+            if (line.len == 0) continue;
+            try c.buf.append(c.gpa, '\n');
+            const start_index = c.buf.items.len;
+            try c.buf.appendSlice(c.gpa, line);
+            try c.buf.append(c.gpa, '\n');
+            try c.tokens.append(c.gpa, .{
+                .tag = .doc_comment,
+                .start = @intCast(start_index),
+            });
+        }
+    }
+
+    /// Downgrades `/// ...` lines to regular `// ...` comments in `c.buf`
+    /// whenever a `.doc_comment` is not immediately followed by a valid Zig
+    /// declaration (preventing `expected declaration after doc comment` errors).
+    fn addDowngradedDocCommentLines(c: *Context, text: []const u8) Allocator.Error!void {
+        var it = std.mem.splitScalar(u8, text, '\n');
+        while (it.next()) |line| {
+            const body = if (std.mem.startsWith(u8, line, "///")) line[3..] else line;
+            try c.buf.appendSlice(c.gpa, "\n//");
+            if (body.len > 0) {
+                if (body[0] != ' ') try c.buf.append(c.gpa, ' ');
+                try c.buf.appendSlice(c.gpa, body);
+            }
+            try c.buf.append(c.gpa, '\n');
+        }
+    }
+
     fn addIdentifier(c: *Context, bytes: []const u8) Allocator.Error!TokenIndex {
         if (std.zig.primitives.isPrimitive(bytes))
             return c.addTokenFmt(.identifier, "@\"{s}\"", .{bytes});
@@ -1558,13 +1650,31 @@ const Context = struct {
     }
 };
 
+fn isDocCommentableTopLevelDecl(node: Node) bool {
+    return switch (node.tag()) {
+        .func,
+        .var_decl,
+        .var_simple,
+        .pub_var_simple,
+        .enum_constant,
+        .pub_inline_fn,
+        .alias,
+        .fail_decl,
+        => true,
+        else => false,
+    };
+}
+
 fn renderNodeOpt(c: *Context, node: Node) Allocator.Error!?NodeIndex {
     switch (node.tag()) {
-        .warning => {
-            const payload = node.castTag(.warning).?.data;
-            try c.buf.append(c.gpa, '\n');
-            try c.buf.appendSlice(c.gpa, payload);
-            try c.buf.append(c.gpa, '\n');
+        .warning, .comment => {
+            const payload = @as(*Payload.Value, @alignCast(@fieldParentPtr("base", node.ptr_otherwise))).data;
+            try c.addRawCommentLines(payload);
+            return null;
+        },
+        .doc_comment => {
+            const payload = node.castTag(.doc_comment).?.data;
+            try c.addDowngradedDocCommentLines(payload);
             return null;
         },
         .discard => {
@@ -1580,7 +1690,7 @@ fn renderNodeOpt(c: *Context, node: Node) Allocator.Error!?NodeIndex {
 fn renderNode(c: *Context, node: Node) Allocator.Error!NodeIndex {
     switch (node.tag()) {
         .declaration => unreachable,
-        .warning => unreachable,
+        .warning, .comment, .doc_comment => unreachable,
         .discard => {
             const payload = node.castTag(.discard).?.data;
             std.debug.assert(!payload.should_skip);
@@ -1724,6 +1834,22 @@ fn renderNode(c: *Context, node: Node) Allocator.Error!NodeIndex {
                 .data = .{ .opt_token_and_opt_node = .{
                     .fromToken(label),
                     .none,
+                } },
+            });
+        },
+        .continue_val => {
+            const payload = node.castTag(.continue_val).?.data;
+            const tok = try c.addToken(.keyword_continue, "continue");
+            const cont_label = if (payload.label) |some| blk: {
+                _ = try c.addToken(.colon, ":");
+                break :blk try c.addIdentifier(some);
+            } else 0;
+            return c.addNode(.{
+                .tag = .@"continue",
+                .main_token = tok,
+                .data = .{ .opt_token_and_opt_node = .{
+                    if (payload.label != null) .fromToken(cont_label) else .none,
+                    (try renderNode(c, payload.val)).toOptional(),
                 } },
             });
         },
@@ -2711,7 +2837,13 @@ fn renderNode(c: *Context, node: Node) Allocator.Error!NodeIndex {
         },
         .@"switch" => {
             const payload = node.castTag(.@"switch").?.data;
+            const label_tok: ?TokenIndex = if (payload.label) |label| blk_l: {
+                const tok = try c.addIdentifier(label);
+                _ = try c.addToken(.colon, ":");
+                break :blk_l tok;
+            } else null;
             const switch_tok = try c.addToken(.keyword_switch, "switch");
+            const main_tok = label_tok orelse switch_tok;
             _ = try c.addToken(.l_paren, "(");
             const cond = try renderNode(c, payload.cond);
             _ = try c.addToken(.r_paren, ")");
@@ -2727,7 +2859,7 @@ fn renderNode(c: *Context, node: Node) Allocator.Error!NodeIndex {
             _ = try c.addToken(.r_brace, "}");
             return c.addNode(.{
                 .tag = .switch_comma,
-                .main_token = switch_tok,
+                .main_token = main_tok,
                 .data = .{ .node_and_extra = .{
                     cond,
                     try c.addExtra(NodeSubRange{
@@ -3086,6 +3218,8 @@ fn renderContainer(c: *Context, node: Node) !NodeIndex {
     defer c.gpa.free(members);
 
     for (payload.fields, 0..) |field, i| {
+        if (field.comment) |cm| try c.addRawCommentLines(cm);
+        if (field.doc_comment) |dc| try c.addDocCommentLines(dc);
         const name_tok = try c.addTokenFmt(.identifier, "{f}", .{std.zig.fmtIdFlags(field.name, .{ .allow_primitive = true })});
         _ = try c.addToken(.colon, ":");
         const type_expr = try renderNode(c, field.type);
@@ -3193,16 +3327,19 @@ fn renderContainer(c: *Context, node: Node) !NodeIndex {
     }
 }
 
-/// Renders a native Zig enum (`enum(BackingInt) { field = val, ..., _ }`)
-/// using Zig's `.container_decl_arg_trailing` and `.container_field_init` AST
-/// encoding (where `type_expr` holds the field identifier token so Zig's
+/// Renders a native Zig enum (`enum(BackingInt) { field = val, ..., _ }` or
+/// tag-only `enum { a, b }` when `backing_type == null`) using Zig's container
+/// AST encoding (where `type_expr` holds the field identifier token so Zig's
 /// `Render.zig` converts it to a non-tuple enum tag).
 fn renderZigEnum(c: *Context, node: Node) !NodeIndex {
     const payload = node.castTag(.zig_enum).?.data;
     const enum_tok = try c.addToken(.keyword_enum, "enum");
-    _ = try c.addToken(.l_paren, "(");
-    const backing = try renderNode(c, payload.backing_type);
-    _ = try c.addToken(.r_paren, ")");
+    const backing_opt: ?NodeIndex = if (payload.backing_type) |bt| blk_bt: {
+        _ = try c.addToken(.l_paren, "(");
+        const b = try renderNode(c, bt);
+        _ = try c.addToken(.r_paren, ")");
+        break :blk_bt b;
+    } else null;
     _ = try c.addToken(.l_brace, "{");
 
     const extra_non_exhaustive: usize = if (payload.is_exhaustive) 0 else 1;
@@ -3211,20 +3348,24 @@ fn renderZigEnum(c: *Context, node: Node) !NodeIndex {
     defer c.gpa.free(members);
 
     for (payload.fields, 0..) |field, i| {
+        if (field.comment) |cm| try c.addRawCommentLines(cm);
+        if (field.doc_comment) |dc| try c.addDocCommentLines(dc);
         const name_tok = try c.addTokenFmt(.identifier, "{f}", .{std.zig.fmtIdFlags(field.name, .{ .allow_primitive = true })});
         const name_ident = try c.addNode(.{
             .tag = .identifier,
             .main_token = name_tok,
             .data = undefined,
         });
-        _ = try c.addToken(.equal, "=");
-        const val_expr = try renderNode(c, field.value);
+        const val_opt: std.zig.Ast.Node.OptionalIndex = if (field.value) |v| blk_v: {
+            _ = try c.addToken(.equal, "=");
+            break :blk_v (try renderNode(c, v)).toOptional();
+        } else .none;
         members[i] = try c.addNode(.{
             .tag = .container_field_init,
             .main_token = name_tok,
             .data = .{ .node_and_opt_node = .{
                 name_ident,
-                val_expr.toOptional(),
+                val_opt,
             } },
         });
         _ = try c.addToken(.comma, ",");
@@ -3248,17 +3389,35 @@ fn renderZigEnum(c: *Context, node: Node) !NodeIndex {
     }
     _ = try c.addToken(.r_brace, "}");
 
+    if (backing_opt) |backing| {
+        const span = try c.listToSpan(members);
+        return c.addNode(.{
+            .tag = .container_decl_arg_trailing,
+            .main_token = enum_tok,
+            .data = .{ .node_and_extra = .{
+                backing,
+                try c.addExtra(NodeSubRange{
+                    .start = span.start,
+                    .end = span.end,
+                }),
+            } },
+        });
+    }
+    if (total_members <= 2) {
+        return c.addNode(.{
+            .tag = if (total_members == 0) .container_decl_two else .container_decl_two_trailing,
+            .main_token = enum_tok,
+            .data = .{ .opt_node_and_opt_node = .{
+                if (members.len >= 1) members[0].toOptional() else .none,
+                if (members.len >= 2) members[1].toOptional() else .none,
+            } },
+        });
+    }
     const span = try c.listToSpan(members);
     return c.addNode(.{
-        .tag = .container_decl_arg_trailing,
+        .tag = .container_decl_trailing,
         .main_token = enum_tok,
-        .data = .{ .node_and_extra = .{
-            backing,
-            try c.addExtra(NodeSubRange{
-                .start = span.start,
-                .end = span.end,
-            }),
-        } },
+        .data = .{ .extra_range = span },
     });
 }
 
@@ -3358,7 +3517,7 @@ fn renderNullSentinelArrayType(c: *Context, len: u64, elem_type: Node) !NodeInde
 
 fn addSemicolonIfNeeded(c: *Context, node: Node) !void {
     switch (node.tag()) {
-        .warning => unreachable,
+        .warning, .comment, .doc_comment => unreachable,
         .static_assert, .var_decl, .var_simple, .arg_redecl, .alias, .block, .empty_block, .block_single, .@"switch", .wrapped_local => {},
         .while_true => {
             const payload = node.castTag(.while_true).?.data;
@@ -3548,6 +3707,8 @@ fn renderNodeGrouped(c: *Context, node: Node) !NodeIndex {
         .ellipsis3,
         .switch_prong,
         .warning,
+        .comment,
+        .doc_comment,
         .var_decl,
         .fail_decl,
         .arg_redecl,
@@ -3564,6 +3725,7 @@ fn renderNodeGrouped(c: *Context, node: Node) !NodeIndex {
         .pub_inline_fn,
         .discard,
         .@"continue",
+        .continue_val,
         .@"return",
         .@"comptime",
         .@"defer",
