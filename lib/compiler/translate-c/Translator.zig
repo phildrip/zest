@@ -3644,7 +3644,21 @@ fn transExpr(t: *Translator, scope: *Scope, expr: Node.Index, used: ResultUsed) 
                     if (try t.maybeTransMemcmpZero(scope, mc)) |node| break :bool_not_res node;
                 }
             }
-            break :bool_not_res try ZigTag.not.create(t.arena, try t.transBoolExpr(scope, bool_not_expr.operand));
+            const bool_operand = try t.transBoolExpr(scope, bool_not_expr.operand);
+            if (t.idiomatic) {
+                // Fold `!(p != null)` -> `p == null` and `!(p == null)` -> `p != null`
+                // directly so C idioms like `if (!p)` emit clean Zig null checks.
+                if (bool_operand.castTag(.not_equal)) |bin| {
+                    if (bin.data.lhs.tag() == .null_literal or bin.data.rhs.tag() == .null_literal) {
+                        break :bool_not_res try ZigTag.equal.create(t.arena, bin.data);
+                    }
+                } else if (bool_operand.castTag(.equal)) |bin| {
+                    if (bin.data.lhs.tag() == .null_literal or bin.data.rhs.tag() == .null_literal) {
+                        break :bool_not_res try ZigTag.not_equal.create(t.arena, bin.data);
+                    }
+                }
+            }
+            break :bool_not_res try ZigTag.not.create(t.arena, bool_operand);
         },
         .bit_not_expr => |bit_not_expr| try ZigTag.bit_not.create(t.arena, op: {
             const operand = try t.transExpr(scope, bit_not_expr.operand, .used);
@@ -3942,6 +3956,9 @@ fn transExprCoercing(t: *Translator, scope: *Scope, expr: Node.Index, used: Resu
 }
 
 fn transBoolExpr(t: *Translator, scope: *Scope, expr: Node.Index) TransError!ZigNode {
+    if (t.idiomatic) {
+        if (t.tryFoldIntToBoolLiteral(expr)) |lit| return lit;
+    }
     switch (expr.get(t.tree)) {
         .int_literal => {
             const int_val = t.tree.value_map.get(expr).?;
@@ -4076,6 +4093,13 @@ fn transCastExpr(
                 }
             }
             if (t.idiomatic) {
+                // Unsigned bitfields (`uint32_t kind : 4`) promote to `c_int` in C
+                // before converting back to `uint32_t` / `c_uint` (or staying `c_int`).
+                // Because `0 <= v < 2^W`, widen the raw `u<W>` packed field directly
+                // to `dest_qt` without a signed `@bitCast` / `@truncate` round-trip.
+                if (t.unwrapSafeUnsignedBitfieldWiden(cast.operand, src_qt, dest_qt)) |raw_bf_member| {
+                    break :int_cast try t.transExpr(scope, raw_bf_member, .used);
+                }
                 // C integer promotions widen narrow unsigned types (e.g. `u8`/`u16`) to
                 // signed `c_int` before usual arithmetic conversions cast them back to a
                 // wider unsigned type (`u32`/`u64`/`usize`). Because every value of a
@@ -4169,6 +4193,11 @@ fn transCastExpr(
             break :int_to_pointer try ZigTag.ptr_from_int.create(t.arena, sub_expr_node);
         },
         .int_to_bool => {
+            if (t.idiomatic) {
+                if (t.tryFoldIntToBoolLiteral(cast.operand)) |lit| {
+                    return t.maybeSuppressResult(used, lit);
+                }
+            }
             const sub_expr_node = try t.transExpr(scope, cast.operand, .used);
             if (sub_expr_node.isBoolRes()) return sub_expr_node;
             if (cast.operand.qt(t.tree).is(t.comp, .bool)) return sub_expr_node;
@@ -6739,6 +6768,98 @@ fn stmtHasUnnestedLoopControl(t: *const Translator, node: Node.Index, in_switch:
     }
 }
 
+/// In idiomatic mode, folds a side-effect-free integer literal (optionally
+/// wrapped in parentheses or implicit `no_op`/`int_cast`) converted to `bool`
+/// into a native Zig `true`/`false` literal. Preserves non-boolean user macros
+/// (e.g. `FEATURE_X != 0`) while cleaning up `<stdbool.h>`'s `#define true 1`
+/// and `#define false 0` (which otherwise expand to `@"true" != 0` /
+/// `@"false" != 0`).
+fn tryFoldIntToBoolLiteral(t: *const Translator, expr: Node.Index) ?ZigNode {
+    if (!t.isSideEffectFreeConstExpr(expr)) return null;
+    var cur = expr;
+    while (true) {
+        switch (cur.get(t.tree)) {
+            .paren_expr => |p| cur = p.operand,
+            .cast => |c| if (c.implicit and (c.kind == .no_op or c.kind == .int_cast)) {
+                cur = c.operand;
+            } else return null,
+            .int_literal => {
+                const val = t.tree.value_map.get(cur) orelse return null;
+                if (t.resolveLiteralMacroName(cur.tok(t.tree))) |macro_name| {
+                    const is_bool_macro = (mem.eql(u8, macro_name, "true") and !val.isZero(t.comp)) or
+                        (mem.eql(u8, macro_name, "false") and val.isZero(t.comp));
+                    if (!is_bool_macro) return null;
+                }
+                return if (val.isZero(t.comp)) ZigTag.false_literal.init() else ZigTag.true_literal.init();
+            },
+            else => return null,
+        }
+    }
+}
+
+/// Checks whether `expr` (either a direct `lval_to_rval` of a layout-verified
+/// unsigned bitfield `u<W>` or an implicit C integer promotion `u<W> -> mid_qt`
+/// of one) can widen directly to `dest_qt` without a signed `@bitCast` or
+/// `@truncate` round-trip.
+///
+/// Signed bitfields (`i<W>`) are strictly rejected so C's sign extension into
+/// `int` before conversion to unsigned `dest_qt` is always preserved.
+fn unwrapSafeUnsignedBitfieldWiden(
+    t: *Translator,
+    expr: Node.Index,
+    src_qt: QualType,
+    dest_qt: QualType,
+) ?Node.Index {
+    if (!dest_qt.isInt(t.comp) or dest_qt.is(t.comp, .bool)) return null;
+    if (t.tu_info) |*tu| {
+        if (tu.getNativeEnum(t.comp, dest_qt) != null) return null;
+    }
+    const dest_bits = dest_qt.bitSizeof(t.comp);
+    const dest_unsigned = t.signedness(dest_qt) == .unsigned;
+
+    var cur = expr;
+    var saw_promotion = false;
+    var mid_qt = src_qt;
+    while (true) {
+        switch (cur.get(t.tree)) {
+            .paren_expr => |p| cur = p.operand,
+            .cast => |c| switch (c.kind) {
+                .no_op => if (c.implicit) {
+                    cur = c.operand;
+                } else return null,
+                .int_cast => {
+                    if (!c.implicit or saw_promotion) return null;
+                    if (!c.qt.isInt(t.comp) or c.qt.is(t.comp, .bool)) return null;
+                    mid_qt = c.qt;
+                    saw_promotion = true;
+                    cur = c.operand;
+                },
+                .lval_to_rval => {
+                    const bf = t.getMemberBitfieldInfo(c.operand) orelse return null;
+                    if (bf.info.is_bool or bf.info.is_signed) return null;
+                    const w = bf.info.bit_width;
+                    if (saw_promotion) {
+                        const mid_bits = mid_qt.bitSizeof(t.comp);
+                        if (t.signedness(mid_qt) == .signed) {
+                            if (w >= mid_bits) return null;
+                        } else {
+                            if (w > mid_bits) return null;
+                        }
+                    }
+                    if (dest_unsigned) {
+                        if (dest_bits < w) return null;
+                    } else {
+                        if (dest_bits <= w) return null;
+                    }
+                    return c.operand;
+                },
+                else => return null,
+            },
+            else => return null,
+        }
+    }
+}
+
 /// Checks whether `expr` is an implicit C integer promotion from a strictly
 /// narrower unsigned integer type (`orig_qt`, e.g. `u8`/`u16`) to a wider
 /// signed integer type (`mid_qt`, e.g. `c_int`), being converted to an unsigned
@@ -7595,7 +7716,7 @@ fn isBitfieldReadExpr(t: *const Translator, expr: Node.Index) bool {
     while (true) {
         switch (cur.get(t.tree)) {
             .paren_expr => |p| cur = p.operand,
-            .cast => |c| if (c.kind == .lval_to_rval or (c.implicit and c.kind == .no_op)) {
+            .cast => |c| if (c.kind == .lval_to_rval or c.kind == .int_cast or (c.implicit and c.kind == .no_op)) {
                 cur = c.operand;
             } else return false,
             else => return t.getMemberBitfieldInfo(cur) != null,
@@ -8146,6 +8267,39 @@ fn transStdlibSliceArg(
     return .{ .slice = slice_node, .is_opt = is_opt };
 }
 
+/// Unwraps an implicit widening `.int_cast` (plus parens / implicit `.no_op`)
+/// from an unsigned 8-bit integer (`u8`, excluding `bool` and native enums) to
+/// `memset`'s `int` parameter, returning the inner `u8` expression so `@memset`
+/// emits plain `byte` without `@truncate(@as(c_uint, @bitCast(@as(c_int, byte))))`.
+fn unwrapImplicitU8Widen(t: *Translator, expr: Node.Index) ?Node.Index {
+    var cur = expr;
+    while (true) {
+        switch (cur.get(t.tree)) {
+            .paren_expr => |p| cur = p.operand,
+            .cast => |c| switch (c.kind) {
+                .no_op => if (c.implicit) {
+                    cur = c.operand;
+                } else return null,
+                .int_cast => {
+                    if (!c.implicit) return null;
+                    if (c.qt.bitSizeof(t.comp) < 8) return null;
+                    const orig_qt = c.operand.qt(t.tree);
+                    if (!orig_qt.isInt(t.comp) or orig_qt.is(t.comp, .bool)) return null;
+                    if (t.tu_info) |*tu| {
+                        if (tu.getNativeEnum(t.comp, orig_qt) != null) return null;
+                    }
+                    if (t.signedness(orig_qt) == .unsigned and orig_qt.bitSizeof(t.comp) == 8) {
+                        return c.operand;
+                    }
+                    return null;
+                },
+                else => return null,
+            },
+            else => return null,
+        }
+    }
+}
+
 /// Converts the `int c` fill byte of `memset(dst, c, n)` to a Zig `u8` value
 /// matching C's `(unsigned char)c` modular truncation (including negative values
 /// such as `-1` -> `0xff` without `@intCast` runtime panics).
@@ -8153,6 +8307,11 @@ fn transMemsetByteValue(t: *Translator, scope: *Scope, c_expr: Node.Index) Trans
     if (try t.constIntLow64(c_expr)) |signed_bits| {
         const byte_val: u8 = @truncate(signed_bits);
         return t.createNumberNode(byte_val);
+    }
+
+    if (t.unwrapImplicitU8Widen(c_expr)) |u8_expr| {
+        const u8_node = try t.transExpr(scope, u8_expr, .used);
+        if (!u8_node.isBoolRes()) return u8_node;
     }
 
     const c_node = try t.transExpr(scope, c_expr, .used);

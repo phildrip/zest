@@ -3004,6 +3004,9 @@ const PtrUsage = struct {
     /// True if assigned a string literal (`*const [N:0]u8`), pointer arithmetic
     /// (`[*]T`), or compound expression that cannot coerce to `*T` / `?*T`.
     assigned_non_single_ptr: bool = false,
+    /// True if assigned a single-item pointer expression (e.g. `&x`, `c ? &x : &y`)
+    /// that cannot coerce to `[*]T` / `?[*]T`.
+    assigned_single_ptr: bool = false,
     non_slice_use: bool = false,
     passed_with_paired_len: bool = false,
     passed_to_tu_callee: bool = false,
@@ -3015,6 +3018,14 @@ const ParamMeta = struct {
     qt: aro.QualType,
     is_refinable_ptr: bool,
     is_usize: bool,
+    /// True if this `usize` parameter directly indexes any array or pointer
+    /// (`p[idx]`, `idx[p]`, `*(p + idx)`, `(p + idx)->f`). An index parameter
+    /// must never be absorbed into a preceding pointer as a slice length.
+    used_as_array_index: bool = false,
+    /// True if this `usize` parameter (or a local variable initialized from it)
+    /// participates in a genuine length/bound role (comparison, boolean test,
+    /// lifted stdlib length argument, non-index bound arithmetic, or return).
+    used_as_length_role: bool = false,
     usage: PtrUsage = .{},
 };
 
@@ -3089,11 +3100,32 @@ const TuWalker = struct {
     /// Pure-packed bitfield structs whose regular field had `&s.field` taken,
     /// requiring downgrade to `mixed_extern` (or `opaque {}` fallback).
     addr_taken_packed_structs: std.AutoHashMapUnmanaged(u32, aro.QualType) = .empty,
+    /// Automatic/register non-thread-local integer local variables declared in
+    /// the function currently being walked. Restricts `usize_param_aliases` and
+    /// `mutated_usize_aliases` strictly to function-local integers so globals and
+    /// `static` locals can never leak length/index info across functions.
+    local_int_vars: std.AutoHashMapUnmanaged(Node.Index, void) = .empty,
+    /// Maps local integer variables initialized/assigned from a `usize` parameter
+    /// (e.g. `size_t hi = len;` in binary search) back to that parameter so
+    /// subsequent length comparisons (`lo < hi`) credit `len.used_as_length_role`.
+    usize_param_aliases: std.AutoHashMapUnmanaged(Node.Index, Node.Index) = .empty,
+    /// Local integer variables that were mutated or had their address taken
+    /// (e.g. a reverse loop counter `size_t i = len; while (i > 0) { i--; arr[i]; }`),
+    /// distinguishing them from unmodified copies `size_t i = idx; arr[i]`.
+    mutated_usize_aliases: std.AutoHashMapUnmanaged(Node.Index, void) = .empty,
+    /// Deferred `(local_var, usize_param)` pairs where `local_var` directly
+    /// indexed a pointer/array. Resolved at the end of each function body: if
+    /// `local_var` was never mutated, credits `usize_param.used_as_array_index = true`.
+    alias_index_uses: std.ArrayList(struct { local: Node.Index, param: Node.Index }) = .empty,
 
     current_fn: ?Node.Index = null,
     in_typeof: bool = false,
     in_sizeof: bool = false,
     in_bad_cast: bool = false,
+    /// True while walking inside an `array_access_expr.index` subtree so index
+    /// arithmetic like `arr[idx + 1]` or `arr[idx & 3]` is not misclassified
+    /// as a length/bound expression.
+    in_array_index: bool = false,
     /// True when the expression currently being walked produces a value used by
     /// its enclosing expression (false for top-level statement expressions,
     /// `(void)expr`, `for` init/incr, and `comma_expr.lhs`).
@@ -3116,6 +3148,10 @@ const TuWalker = struct {
         w.enum_type_name_to_enum.deinit(w.gpa);
         w.allowed_enum_refs.deinit(w.gpa);
         w.addr_taken_packed_structs.deinit(w.gpa);
+        w.local_int_vars.deinit(w.gpa);
+        w.usize_param_aliases.deinit(w.gpa);
+        w.mutated_usize_aliases.deinit(w.gpa);
+        w.alias_index_uses.deinit(w.gpa);
     }
 
     fn hasCAbiAttr(w: *const TuWalker, decl: Node.Index) bool {
@@ -3482,8 +3518,21 @@ const TuWalker = struct {
                     const body = f.body orelse continue;
                     if (!w.func_bodies) continue;
                     w.current_fn = decl;
-                    defer w.current_fn = null;
+                    defer {
+                        w.current_fn = null;
+                        w.local_int_vars.clearRetainingCapacity();
+                        w.usize_param_aliases.clearRetainingCapacity();
+                        w.mutated_usize_aliases.clearRetainingCapacity();
+                        w.alias_index_uses.clearRetainingCapacity();
+                    }
                     try w.walkNode(body);
+                    // Resolve deferred array-index uses of local copies within this
+                    // function body before clearing per-function alias tables.
+                    for (w.alias_index_uses.items) |u| {
+                        if (!w.mutated_usize_aliases.contains(u.local)) {
+                            if (w.params.getPtr(u.param)) |pm| pm.used_as_array_index = true;
+                        }
+                    }
                 },
                 .variable => |v| {
                     if (v.definition != null) continue;
@@ -3898,6 +3947,9 @@ const TuWalker = struct {
                             }
                         }
                     }
+                    if (!e.qt(w.tree).isPointer(w.comp)) {
+                        w.markLengthRoleInExpr(e);
+                    }
                     try w.walkExpr(e);
                 },
                 .implicit, .none => {},
@@ -3942,11 +3994,25 @@ const TuWalker = struct {
                     if (v.initializer) |init_n| {
                         try w.walkAssignmentRhs(.{ .local = node_idx }, init_n);
                     }
-                } else if (v.initializer) |init_n| {
-                    if (w.candidateEnumIdx(v.qt)) |e_idx| {
-                        try w.walkExpectedEnumExpr(init_n, e_idx);
-                    } else {
-                        try w.walkExpr(init_n);
+                } else {
+                    const is_local_int = w.current_fn != null and
+                        (v.storage_class == .auto or v.storage_class == .register) and
+                        !v.thread_local and
+                        v.qt.isInt(w.comp);
+                    if (is_local_int) {
+                        try w.local_int_vars.put(w.gpa, node_idx, {});
+                    }
+                    if (v.initializer) |init_n| {
+                        if (is_local_int) {
+                            if (w.unwrapUsizeParamOrAlias(init_n)) |p_node| {
+                                try w.usize_param_aliases.put(w.gpa, node_idx, p_node);
+                            }
+                        }
+                        if (w.candidateEnumIdx(v.qt)) |e_idx| {
+                            try w.walkExpectedEnumExpr(init_n, e_idx);
+                        } else {
+                            try w.walkExpr(init_n);
+                        }
                     }
                 }
             },
@@ -3974,6 +4040,9 @@ const TuWalker = struct {
                             lm.usage.mutated = true;
                             lm.usage.bad_cast_or_escape = true;
                             lm.usage.non_slice_use = true;
+                        }
+                        if (w.local_int_vars.contains(dr.decl)) {
+                            try w.mutated_usize_aliases.put(w.gpa, dr.decl, {});
                         }
                     }
                     try w.walkExpr(op.expr);
@@ -4006,13 +4075,36 @@ const TuWalker = struct {
                     try w.walkAssignmentRhs(lhs_ref, b.rhs);
                 } else if (w.candidateEnumIdx(b.lhs.qt(w.tree))) |e_idx| {
                     if (findLvalueRootDecl(w.tree, w.comp, b.lhs)) |dr| {
-                        if (w.params.getPtr(dr.decl)) |pm| pm.usage.mutated = true;
+                        if (w.params.getPtr(dr.decl)) |pm| {
+                            pm.usage.mutated = true;
+                        } else if (w.local_int_vars.contains(dr.decl)) {
+                            try w.mutated_usize_aliases.put(w.gpa, dr.decl, {});
+                        }
                     }
                     try w.walkEnumLvalue(b.lhs);
                     try w.walkExpectedEnumExpr(b.rhs, e_idx);
                 } else {
+                    var seeded_alias = false;
+                    var lhs_cur = b.lhs;
+                    while (lhs_cur.get(w.tree) == .paren_expr) lhs_cur = lhs_cur.get(w.tree).paren_expr.operand;
+                    if (w.current_fn != null and lhs_cur.get(w.tree) == .decl_ref_expr) {
+                        const dr = lhs_cur.get(w.tree).decl_ref_expr;
+                        if (w.local_int_vars.contains(dr.decl) and
+                            !w.usize_param_aliases.contains(dr.decl) and
+                            !w.mutated_usize_aliases.contains(dr.decl))
+                        {
+                            if (w.unwrapUsizeParamOrAlias(b.rhs)) |p_node| {
+                                try w.usize_param_aliases.put(w.gpa, dr.decl, p_node);
+                                seeded_alias = true;
+                            }
+                        }
+                    }
                     if (findLvalueRootDecl(w.tree, w.comp, b.lhs)) |dr| {
-                        if (w.params.getPtr(dr.decl)) |pm| pm.usage.mutated = true;
+                        if (w.params.getPtr(dr.decl)) |pm| {
+                            pm.usage.mutated = true;
+                        } else if (!seeded_alias and w.local_int_vars.contains(dr.decl)) {
+                            try w.mutated_usize_aliases.put(w.gpa, dr.decl, {});
+                        }
                     }
                     try w.walkExpr(b.lhs);
                     try w.walkExpr(b.rhs);
@@ -4030,7 +4122,11 @@ const TuWalker = struct {
                     try w.walkExpr(b.rhs);
                 } else {
                     if (findLvalueRootDecl(w.tree, w.comp, b.lhs)) |dr| {
-                        if (w.params.getPtr(dr.decl)) |pm| pm.usage.mutated = true;
+                        if (w.params.getPtr(dr.decl)) |pm| {
+                            pm.usage.mutated = true;
+                        } else if (w.local_int_vars.contains(dr.decl)) {
+                            try w.mutated_usize_aliases.put(w.gpa, dr.decl, {});
+                        }
                     }
                     try w.walkExpr(b.lhs);
                     try w.walkExpr(b.rhs);
@@ -4047,7 +4143,11 @@ const TuWalker = struct {
             .bit_or_assign_expr,
             => |b| {
                 if (findLvalueRootDecl(w.tree, w.comp, b.lhs)) |dr| {
-                    if (w.params.getPtr(dr.decl)) |pm| pm.usage.mutated = true;
+                    if (w.params.getPtr(dr.decl)) |pm| {
+                        pm.usage.mutated = true;
+                    } else if (w.local_int_vars.contains(dr.decl)) {
+                        try w.mutated_usize_aliases.put(w.gpa, dr.decl, {});
+                    }
                 }
                 try w.walkExpr(b.lhs);
                 try w.walkExpr(b.rhs);
@@ -4063,7 +4163,11 @@ const TuWalker = struct {
                     try w.walkPtrRefBase(u.operand, false);
                 } else {
                     if (findLvalueRootDecl(w.tree, w.comp, u.operand)) |dr| {
-                        if (w.params.getPtr(dr.decl)) |pm| pm.usage.mutated = true;
+                        if (w.params.getPtr(dr.decl)) |pm| {
+                            pm.usage.mutated = true;
+                        } else if (w.local_int_vars.contains(dr.decl)) {
+                            try w.mutated_usize_aliases.put(w.gpa, dr.decl, {});
+                        }
                     }
                     try w.walkExpr(u.operand);
                 }
@@ -4111,7 +4215,11 @@ const TuWalker = struct {
                         }
                     }
                     if (findLvalueRootDecl(w.tree, w.comp, u.operand)) |dr| {
-                        if (w.params.getPtr(dr.decl)) |pm| pm.usage.addr_taken = true;
+                        if (w.params.getPtr(dr.decl)) |pm| {
+                            pm.usage.addr_taken = true;
+                        } else if (w.local_int_vars.contains(dr.decl)) {
+                            try w.mutated_usize_aliases.put(w.gpa, dr.decl, {});
+                        }
                     }
                     if (w.candidateEnumIdx(u.operand.qt(w.tree)) != null) {
                         try w.walkEnumLvalue(u.operand);
@@ -4123,11 +4231,13 @@ const TuWalker = struct {
 
             .deref_expr => |u| {
                 if (w.candidateEnumIdx(u.qt)) |e_idx| w.disqualifyEnum(e_idx);
+                try w.recordDerefOffsetIndexUse(u.operand);
                 try w.walkDerefBase(u.operand);
             },
 
             .member_access_ptr_expr => |ma| {
                 if (w.candidateEnumIdx(ma.qt)) |e_idx| w.disqualifyEnum(e_idx);
+                try w.recordDerefOffsetIndexUse(ma.base);
                 const fk = FieldKey.init(ma.base.qt(w.tree).childType(w.comp).base(w.comp).qt, ma.member_index);
                 if (w.fields.contains(fk)) {
                     w.markEscapingRef(.{ .field = fk });
@@ -4146,10 +4256,12 @@ const TuWalker = struct {
 
             .array_access_expr => |aa| {
                 if (w.candidateEnumIdx(aa.qt)) |e_idx| w.disqualifyEnum(e_idx);
+                try w.recordArrayIndexUse(aa.index);
+                try w.recordArrayIndexUse(aa.base);
                 const base_node = aa.base.get(w.tree);
                 if (base_node == .cast and base_node.cast.kind == .array_to_pointer) {
                     try w.walkExpr(base_node.cast.operand);
-                    try w.walkExpr(aa.index);
+                    try w.walkArrayIndexExpr(aa.index);
                 } else if (w.unwrapPtrRef(aa.base, false)) |ref| {
                     if (w.getUsagePtr(ref)) |u| {
                         u.indexed = true;
@@ -4163,10 +4275,10 @@ const TuWalker = struct {
                         }
                     }
                     try w.walkPtrRefBase(aa.base, false);
-                    try w.walkExpr(aa.index);
+                    try w.walkArrayIndexExpr(aa.index);
                 } else {
                     try w.walkExpr(aa.base);
-                    try w.walkExpr(aa.index);
+                    try w.walkArrayIndexExpr(aa.index);
                 }
             },
 
@@ -4175,6 +4287,7 @@ const TuWalker = struct {
                 if (matchMemcmpZeroCmp(w.tree, w.comp, b.lhs, b.rhs, is_eq)) |mc| {
                     try w.walkLiftableStdlibBytePtr(mc.a.expr);
                     try w.walkLiftableStdlibBytePtr(mc.b.expr);
+                    w.markLengthRoleInExpr(mc.len_expr);
                     try w.walkExpr(mc.len_expr);
                     return;
                 }
@@ -4216,6 +4329,10 @@ const TuWalker = struct {
                         try w.walkExpr(b.rhs);
                     }
                 } else {
+                    if (!w.in_array_index) {
+                        w.markLengthRoleInExpr(b.lhs);
+                        w.markLengthRoleInExpr(b.rhs);
+                    }
                     try w.walkExpr(b.lhs);
                     try w.walkExpr(b.rhs);
                 }
@@ -4231,6 +4348,10 @@ const TuWalker = struct {
                     try w.walkExpr(b.lhs);
                     try w.walkExpr(b.rhs);
                 } else {
+                    if (!w.in_array_index) {
+                        w.markLengthRoleInExpr(b.lhs);
+                        w.markLengthRoleInExpr(b.rhs);
+                    }
                     try w.walkExpr(b.lhs);
                     try w.walkExpr(b.rhs);
                 }
@@ -4267,6 +4388,10 @@ const TuWalker = struct {
                         try w.walkExpr(b.rhs);
                     }
                 } else {
+                    if (!w.in_array_index and node_idx.get(w.tree) == .sub_expr) {
+                        if (w.unwrapUsizeParamOrAlias(b.lhs) != null) w.markLengthRoleInExpr(b.lhs);
+                        if (w.unwrapUsizeParamOrAlias(b.rhs) != null) w.markLengthRoleInExpr(b.rhs);
+                    }
                     try w.walkExpr(b.lhs);
                     try w.walkExpr(b.rhs);
                 }
@@ -4276,6 +4401,7 @@ const TuWalker = struct {
                 if (matchNotMemcmp(w.tree, w.comp, u.operand)) |mc| {
                     try w.walkLiftableStdlibBytePtr(mc.a.expr);
                     try w.walkLiftableStdlibBytePtr(mc.b.expr);
+                    w.markLengthRoleInExpr(mc.len_expr);
                     try w.walkExpr(mc.len_expr);
                     return;
                 }
@@ -4351,6 +4477,7 @@ const TuWalker = struct {
                                     if (dst_bp != null and src_bp != null and dst_bp.?.is_signed_char == src_bp.?.is_signed_char) {
                                         try w.walkLiftableStdlibBytePtr(dst_bp.?.expr);
                                         try w.walkLiftableStdlibBytePtr(src_bp.?.expr);
+                                        w.markLengthRoleInExpr(call.args[2]);
                                         try w.walkExpr(call.args[2]);
                                         return;
                                     }
@@ -4362,6 +4489,7 @@ const TuWalker = struct {
                                         if (!dst_bp.is_signed_char) {
                                             try w.walkLiftableStdlibBytePtr(dst_bp.expr);
                                             try w.walkExpr(call.args[1]);
+                                            w.markLengthRoleInExpr(call.args[2]);
                                             try w.walkExpr(call.args[2]);
                                             return;
                                         }
@@ -4558,14 +4686,22 @@ const TuWalker = struct {
                 try w.walkStmt(b.lhs);
                 try w.walkNode(b.rhs);
             },
-            .bit_or_expr,
-            .bit_xor_expr,
             .bit_and_expr,
-            .shl_expr,
             .shr_expr,
-            .mul_expr,
             .div_expr,
             .mod_expr,
+            => |b| {
+                if (!w.in_array_index) {
+                    if (w.unwrapUsizeParamOrAlias(b.lhs) != null) w.markLengthRoleInExpr(b.lhs);
+                    if (w.unwrapUsizeParamOrAlias(b.rhs) != null) w.markLengthRoleInExpr(b.rhs);
+                }
+                try w.walkExpr(b.lhs);
+                try w.walkExpr(b.rhs);
+            },
+            .bit_or_expr,
+            .bit_xor_expr,
+            .shl_expr,
+            .mul_expr,
             => |b| {
                 try w.walkExpr(b.lhs);
                 try w.walkExpr(b.rhs);
@@ -4639,13 +4775,21 @@ const TuWalker = struct {
             .paren_expr => |p| try w.walkEnumLvalue(p.operand),
             .decl_ref_expr => {},
             .member_access_expr => |ma| try w.walkExpr(ma.base),
-            .member_access_ptr_expr => |ma| try w.walkDerefBase(ma.base),
-            .deref_expr => |u| try w.walkDerefBase(u.operand),
+            .member_access_ptr_expr => |ma| {
+                try w.recordDerefOffsetIndexUse(ma.base);
+                try w.walkDerefBase(ma.base);
+            },
+            .deref_expr => |u| {
+                try w.recordDerefOffsetIndexUse(u.operand);
+                try w.walkDerefBase(u.operand);
+            },
             .array_access_expr => |aa| {
+                try w.recordArrayIndexUse(aa.index);
+                try w.recordArrayIndexUse(aa.base);
                 const base_node = aa.base.get(w.tree);
                 if (base_node == .cast and base_node.cast.kind == .array_to_pointer) {
                     try w.walkExpr(base_node.cast.operand);
-                    try w.walkExpr(aa.index);
+                    try w.walkArrayIndexExpr(aa.index);
                 } else if (w.unwrapPtrRef(aa.base, false)) |ref| {
                     if (w.getUsagePtr(ref)) |u| {
                         u.indexed = true;
@@ -4659,10 +4803,10 @@ const TuWalker = struct {
                         }
                     }
                     try w.walkPtrRefBase(aa.base, false);
-                    try w.walkExpr(aa.index);
+                    try w.walkArrayIndexExpr(aa.index);
                 } else {
                     try w.walkExpr(aa.base);
-                    try w.walkExpr(aa.index);
+                    try w.walkArrayIndexExpr(aa.index);
                 }
             },
             else => try w.walkExpr(expr),
@@ -4906,6 +5050,178 @@ const TuWalker = struct {
         }
     }
 
+    /// Recursively records any `usize` parameter (or local alias) used inside a
+    /// non-shrinking array index expression (`arr[idx]`, `arr[idx + 1]`,
+    /// `arr[idx * 2]`, `arr[idx < 16 ? idx : 15]`, etc.). Deliberately does NOT
+    /// descend into shrinking ops (`.sub_expr` like `arr[len - 1]`, `.div_expr`
+    /// like `arr[len / 2]`, `.shr_expr` like `arr[len >> 1]`) so genuine length
+    /// bounds remain eligible for slice refinement.
+    fn recordArrayIndexUse(w: *TuWalker, expr: Node.Index) mem.Allocator.Error!void {
+        switch (expr.get(w.tree)) {
+            .paren_expr => |p| try w.recordArrayIndexUse(p.operand),
+            .plus_expr => |u| try w.recordArrayIndexUse(u.operand),
+            .generic_expr => |g| try w.recordArrayIndexUse(g.chosen),
+            .generic_association_expr => |g| try w.recordArrayIndexUse(g.expr),
+            .generic_default_expr => |g| try w.recordArrayIndexUse(g.expr),
+            .cast => |c| switch (c.kind) {
+                .lval_to_rval => try w.recordArrayIndexUse(c.operand),
+                .no_op, .int_cast => if (c.implicit) {
+                    try w.recordArrayIndexUse(c.operand);
+                },
+                else => {},
+            },
+            .decl_ref_expr => |dr| {
+                if (w.params.getPtr(dr.decl)) |pm| {
+                    if (pm.is_usize) pm.used_as_array_index = true;
+                } else if (w.usize_param_aliases.get(dr.decl)) |p_node| {
+                    try w.alias_index_uses.append(w.gpa, .{ .local = dr.decl, .param = p_node });
+                }
+            },
+            .add_expr,
+            .mul_expr,
+            .shl_expr,
+            .bit_and_expr,
+            .bit_or_expr,
+            .bit_xor_expr,
+            .mod_expr,
+            => |b| {
+                if (!b.lhs.qt(w.tree).isPointer(w.comp) and !b.rhs.qt(w.tree).isPointer(w.comp)) {
+                    try w.recordArrayIndexUse(b.lhs);
+                    try w.recordArrayIndexUse(b.rhs);
+                }
+            },
+            .cond_expr, .builtin_choose_expr => |c| {
+                try w.recordArrayIndexUse(c.then_expr);
+                try w.recordArrayIndexUse(c.else_expr);
+            },
+            .binary_cond_expr => |c| {
+                try w.recordArrayIndexUse(c.cond);
+                try w.recordArrayIndexUse(c.else_expr);
+            },
+            .comma_expr => |b| try w.recordArrayIndexUse(b.rhs),
+            else => {},
+        }
+    }
+
+    fn walkArrayIndexExpr(w: *TuWalker, index_expr: Node.Index) mem.Allocator.Error!void {
+        const prev = w.in_array_index;
+        w.in_array_index = true;
+        defer w.in_array_index = prev;
+        try w.walkExpr(index_expr);
+    }
+
+    /// Resolves a `usize` parameter or unmutated local integer variable
+    /// initialized from one (e.g. `size_t hi = len`). Does not propagate through
+    /// locals already recorded in `mutated_usize_aliases`.
+    fn unwrapUsizeParamOrAlias(w: *const TuWalker, expr: Node.Index) ?Node.Index {
+        var cur = expr;
+        while (true) {
+            switch (cur.get(w.tree)) {
+                .paren_expr => |p| cur = p.operand,
+                .generic_expr => |g| cur = g.chosen,
+                .generic_association_expr => |g| cur = g.expr,
+                .generic_default_expr => |g| cur = g.expr,
+                .cast => |c| switch (c.kind) {
+                    .lval_to_rval => cur = c.operand,
+                    .no_op, .int_cast => if (c.implicit) {
+                        cur = c.operand;
+                    } else return null,
+                    else => return null,
+                },
+                .decl_ref_expr => |dr| {
+                    if (w.params.get(dr.decl)) |pm| {
+                        return if (pm.is_usize) dr.decl else null;
+                    }
+                    if (w.mutated_usize_aliases.contains(dr.decl)) return null;
+                    return w.usize_param_aliases.get(dr.decl);
+                },
+                else => return null,
+            }
+        }
+    }
+
+    /// Detects `*(p + idx)` / `*(idx + p)` / `(p + idx)->field` (including
+    /// compound offset expressions like `*(p + (idx + 1))`) and records array
+    /// index usage on the integer offset operand.
+    fn recordDerefOffsetIndexUse(w: *TuWalker, ptr_expr: Node.Index) mem.Allocator.Error!void {
+        var cur = ptr_expr;
+        while (true) {
+            switch (cur.get(w.tree)) {
+                .paren_expr => |p| cur = p.operand,
+                .cast => |c| if (c.kind == .lval_to_rval or (c.kind == .no_op and c.implicit)) {
+                    cur = c.operand;
+                } else return,
+                .add_expr => |b| {
+                    const lhs_ptr = b.lhs.qt(w.tree).isPointer(w.comp);
+                    const rhs_ptr = b.rhs.qt(w.tree).isPointer(w.comp);
+                    if (lhs_ptr and !rhs_ptr) {
+                        try w.recordArrayIndexUse(b.rhs);
+                    } else if (rhs_ptr and !lhs_ptr) {
+                        try w.recordArrayIndexUse(b.lhs);
+                    }
+                    return;
+                },
+                else => return,
+            }
+        }
+    }
+
+    /// Credits any `usize` parameter (or local alias initialized from one)
+    /// referenced in `expr` with `used_as_length_role = true`, without crossing
+    /// into pointer arithmetic or array subscript indexing.
+    fn markLengthRoleInExpr(w: *TuWalker, expr: Node.Index) void {
+        switch (expr.get(w.tree)) {
+            .paren_expr => |u| w.markLengthRoleInExpr(u.operand),
+            .generic_expr => |g| w.markLengthRoleInExpr(g.chosen),
+            .generic_association_expr => |g| w.markLengthRoleInExpr(g.expr),
+            .generic_default_expr => |g| w.markLengthRoleInExpr(g.expr),
+            .cast => |c| switch (c.kind) {
+                .lval_to_rval, .no_op, .int_cast, .int_to_bool => w.markLengthRoleInExpr(c.operand),
+                else => {},
+            },
+            .decl_ref_expr => |dr| {
+                const target = if (w.params.get(dr.decl)) |pm|
+                    (if (pm.is_usize) dr.decl else null)
+                else
+                    w.usize_param_aliases.get(dr.decl);
+                if (target) |p_node| {
+                    if (w.params.getPtr(p_node)) |pm| pm.used_as_length_role = true;
+                }
+            },
+            .plus_expr,
+            .negate_expr,
+            .bit_not_expr,
+            .bool_not_expr,
+            .pre_inc_expr,
+            .pre_dec_expr,
+            .post_inc_expr,
+            .post_dec_expr,
+            => |u| w.markLengthRoleInExpr(u.operand),
+            .add_expr,
+            .sub_expr,
+            .mul_expr,
+            .div_expr,
+            .mod_expr,
+            .shl_expr,
+            .shr_expr,
+            .bit_and_expr,
+            .bit_or_expr,
+            .bit_xor_expr,
+            => |b| {
+                if (!b.lhs.qt(w.tree).isPointer(w.comp) and !b.rhs.qt(w.tree).isPointer(w.comp)) {
+                    w.markLengthRoleInExpr(b.lhs);
+                    w.markLengthRoleInExpr(b.rhs);
+                }
+            },
+            .cond_expr, .builtin_choose_expr => |c| {
+                w.markLengthRoleInExpr(c.then_expr);
+                w.markLengthRoleInExpr(c.else_expr);
+            },
+            .comma_expr => |b| w.markLengthRoleInExpr(b.rhs),
+            else => {},
+        }
+    }
+
     fn walkBoolCond(w: *TuWalker, cond: Node.Index) mem.Allocator.Error!void {
         if (w.unwrapPtrRef(cond, false)) |ref| {
             if (w.getUsagePtr(ref)) |u| {
@@ -4914,6 +5230,9 @@ const TuWalker = struct {
             }
             try w.walkPtrRefBase(cond, false);
         } else {
+            if (!cond.qt(w.tree).isPointer(w.comp) and !w.in_array_index) {
+                w.markLengthRoleInExpr(cond);
+            }
             try w.walkExpr(cond);
         }
     }
@@ -4935,6 +5254,9 @@ const TuWalker = struct {
         }
         if (w.isNonSinglePtrExpr(rhs)) {
             if (w.getUsagePtr(dst_ref)) |u| u.assigned_non_single_ptr = true;
+        }
+        if (w.mayYieldSinglePtrExpr(rhs) or w.isAddrOfSingleObject(rhs)) {
+            if (w.getUsagePtr(dst_ref)) |u| u.assigned_single_ptr = true;
         }
         if (!w.isAddrOfSingleObject(rhs)) {
             if (w.getUsagePtr(dst_ref)) |u| u.assigned_from_c_ptr = true;
@@ -5001,7 +5323,7 @@ const TuWalker = struct {
     fn classifyNonSliceParam(u: PtrUsage) PtrKind {
         if (u.bad_cast_or_escape or u.in_typeof or u.addr_taken) return .c_ptr;
         if (u.indexed or u.ptr_arith) {
-            if (u.derefed or u.neg_indexed or u.signed_var_indexed) return .c_ptr;
+            if (u.derefed or u.neg_indexed or u.signed_var_indexed or u.assigned_single_ptr) return .c_ptr;
             if (u.null_checked or u.assigned_null) {
                 return if (u.flows_to_c_ptr or u.ptr_arith) .c_ptr else .opt_many_ptr;
             }
@@ -5255,6 +5577,8 @@ const TuWalker = struct {
                     const u_p = pm.usage;
                     const u_len = lm.usage;
                     if (lm.is_usize and
+                        !lm.used_as_array_index and
+                        (lm.used_as_length_role or u_p.passed_with_paired_len) and
                         !u_p.mutated and !u_p.addr_taken and !u_p.in_typeof and !u_p.in_sizeof and
                         !u_p.bad_cast_or_escape and !u_p.non_slice_use and !u_p.derefed and
                         !u_p.ptr_arith and !u_p.null_checked and !u_p.neg_indexed and !u_p.signed_var_indexed and
@@ -5285,6 +5609,104 @@ const TuWalker = struct {
                 }
                 info.param_kinds[k] = pk;
                 k += 1;
+            }
+        }
+
+        // 4b. Seed forwarding parameters (never directly dereferenced or indexed)
+        //     by computing `reaches_many` and `reaches_intrinsic_single` across
+        //     pure forwarders to a fixed point first, then assigning `.many_ptr` /
+        //     `.opt_many_ptr` / `.c_ptr` once. This handles self-recursive and
+        //     forward-declared multi-hop forwarders (`top_fwd -> fwd1/fwd2 -> qr`)
+        //     without poisoning them via speculative `.single_ptr` peers, while
+        //     keeping mutated / `state = &x` forwarding params out of `.many_ptr`.
+        const param_count = w.params.count();
+        if (param_count > 0) {
+            const is_fwd = try w.gpa.alloc(bool, param_count);
+            defer w.gpa.free(is_fwd);
+            const reaches_many = try w.gpa.alloc(bool, param_count);
+            defer w.gpa.free(reaches_many);
+            const reaches_single = try w.gpa.alloc(bool, param_count);
+            defer w.gpa.free(reaches_single);
+
+            for (w.params.values(), 0..) |pm, idx| {
+                is_fwd[idx] = false;
+                reaches_many[idx] = false;
+                reaches_single[idx] = false;
+
+                const info = w.result.fns.get(pm.owner_fn) orelse continue;
+                if (info.keep_c_abi or pm.param_idx >= info.param_kinds.len) continue;
+                const pk = info.param_kinds[pm.param_idx];
+                const u = pm.usage;
+                if (pk == .many_ptr or pk == .opt_many_ptr) {
+                    reaches_many[idx] = true;
+                } else if (pk == .single_ptr or pk == .opt_single_ptr) {
+                    const fwd_eligible = !u.derefed and !u.indexed and !u.ptr_arith and
+                        !u.neg_indexed and !u.signed_var_indexed and u.passed_to_tu_callee;
+                    if (fwd_eligible) {
+                        is_fwd[idx] = true;
+                        // A forwarding param that is mutated or assigned `&x`
+                        // (`u.assigned_single_ptr`) must never become `.many_ptr`;
+                        // marking `reaches_single` forces `.c_ptr` whenever it also
+                        // reaches a `.many_ptr` callee (keeping the callee `[*]T`).
+                        if (u.mutated or u.assigned_single_ptr) {
+                            reaches_single[idx] = true;
+                        }
+                    } else {
+                        reaches_single[idx] = true;
+                    }
+                }
+            }
+
+            // A forwarding parameter flowing into a local/field participates in
+            // single-pointer flow edges.
+            for (w.flows.items) |edge| {
+                if (edge.src == .param) {
+                    if (w.params.getIndex(edge.src.param)) |src_idx| {
+                        if (is_fwd[src_idx]) reaches_single[src_idx] = true;
+                    }
+                }
+            }
+
+            var seed_iter: usize = 0;
+            while (seed_iter < 32) : (seed_iter += 1) {
+                var seed_changed = false;
+                for (w.call_sites.items) |cs| {
+                    const callee_info = w.result.fns.get(cs.callee_fn) orelse continue;
+                    if (callee_info.keep_c_abi) continue;
+                    const callee_fn = cs.callee_fn.get(w.tree).function;
+                    const callee_ty = callee_fn.qt.get(w.comp, .func).?;
+                    for (cs.args, 0..) |arg, ai| {
+                        if (ai >= callee_ty.params.len) break;
+                        const arg_ref = w.unwrapPtrRef(arg, false) orelse continue;
+                        if (arg_ref != .param) continue;
+                        const src_idx = w.params.getIndex(arg_ref.param) orelse continue;
+                        if (!is_fwd[src_idx]) continue;
+                        const dst_node = callee_ty.params[ai].node.unpack() orelse continue;
+                        const dst_idx = w.params.getIndex(dst_node) orelse continue;
+                        if (reaches_many[dst_idx] and !reaches_many[src_idx]) {
+                            reaches_many[src_idx] = true;
+                            seed_changed = true;
+                        }
+                        if (reaches_single[dst_idx] and !reaches_single[src_idx]) {
+                            reaches_single[src_idx] = true;
+                            seed_changed = true;
+                        }
+                    }
+                }
+                if (!seed_changed) break;
+            }
+
+            for (w.params.values(), 0..) |pm, idx| {
+                if (!is_fwd[idx] or !reaches_many[idx]) continue;
+                const info = w.result.fns.getPtr(pm.owner_fn) orelse continue;
+                if (info.keep_c_abi or pm.param_idx >= info.param_kinds.len) continue;
+                const u = pm.usage;
+                info.param_kinds[pm.param_idx] = if (reaches_single[idx] or u.mutated or u.assigned_single_ptr)
+                    .c_ptr
+                else if (u.null_checked or u.assigned_null)
+                    (if (u.flows_to_c_ptr) .c_ptr else .opt_many_ptr)
+                else
+                    .many_ptr;
             }
         }
 
@@ -5438,28 +5860,58 @@ const TuWalker = struct {
                     const pm = w.params.get(p_node).?;
                     const pk = info.param_kinds[k];
 
-                    if (pk == .slice_ptr and !pm.usage.indexed) {
-                        var feeds_active_slice = false;
+                    if (pk == .slice_ptr) {
+                        const len_pm = w.params.get(func_ty.params[k + 1].node.unpack().?).?;
+                        if (!pm.usage.indexed or !len_pm.used_as_length_role) {
+                            var feeds_active_slice = false;
+                            for (w.call_sites.items) |cs| {
+                                if (cs.caller_fn != fn_decl) continue;
+                                const callee_info = w.result.fns.get(cs.callee_fn) orelse continue;
+                                if (callee_info.keep_c_abi) continue;
+                                for (cs.args, 0..) |arg, ai| {
+                                    if (ai >= callee_info.param_kinds.len) break;
+                                    if (callee_info.param_kinds[ai] == .slice_ptr and ai + 1 < cs.args.len) {
+                                        if (w.unwrapPtrRef(arg, false)) |ref| {
+                                            if (ref == .param and ref.param == p_node and
+                                                w.isParamRefAt(cs.args[ai + 1], fn_decl, @intCast(k + 1)))
+                                            {
+                                                feeds_active_slice = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                if (feeds_active_slice) break;
+                            }
+                            if (!feeds_active_slice) {
+                                w.downgradeSliceParam(fn_decl, k);
+                                changed = true;
+                            }
+                        }
+                    } else if (pk == .many_ptr and !pm.usage.indexed and !pm.usage.ptr_arith) {
+                        var feeds_many = false;
+                        var feeds_opt_many = false;
                         for (w.call_sites.items) |cs| {
                             if (cs.caller_fn != fn_decl) continue;
                             const callee_info = w.result.fns.get(cs.callee_fn) orelse continue;
                             if (callee_info.keep_c_abi) continue;
                             for (cs.args, 0..) |arg, ai| {
                                 if (ai >= callee_info.param_kinds.len) break;
-                                if (callee_info.param_kinds[ai] == .slice_ptr) {
-                                    if (w.unwrapPtrRef(arg, false)) |ref| {
-                                        if (ref == .param and ref.param == p_node) {
-                                            feeds_active_slice = true;
-                                            break;
-                                        }
+                                if (w.unwrapPtrRef(arg, false)) |ref| {
+                                    if (ref == .param and ref.param == p_node) {
+                                        const dk = callee_info.param_kinds[ai];
+                                        if (dk == .many_ptr) feeds_many = true;
+                                        if (dk == .opt_many_ptr) feeds_opt_many = true;
                                     }
                                 }
                             }
-                            if (feeds_active_slice) break;
                         }
-                        if (!feeds_active_slice) {
-                            w.downgradeSliceParam(fn_decl, k);
-                            changed = true;
+                        if (!feeds_many) {
+                            const new_k: PtrKind = if (feeds_opt_many and !pm.usage.flows_to_c_ptr) .opt_many_ptr else .c_ptr;
+                            if (new_k != pk) {
+                                info.param_kinds[k] = new_k;
+                                changed = true;
+                            }
                         }
                     } else if (pk == .single_ptr and !pm.usage.derefed) {
                         var feeds_single = false;

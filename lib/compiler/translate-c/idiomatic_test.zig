@@ -2401,3 +2401,281 @@ test "phase4 (R2-1): hoisted decayed fixed-size array under optional guard stays
     // Hoisted/guarded `memcmp(...) == 0` returning `c_int` must wrap the bool block in `@intFromBool`.
     try testing.expect(std.mem.indexOf(u8, out, "return @intFromBool(") != null);
 }
+
+// ============================================================================
+// Phase 4.5 TDD tests: Real-world C library stress-test bugfix & polish
+// ============================================================================
+
+test "phase4.5: never pairs (ptr, idx) into slice when second param indexes ptr (chacha_qr)" {
+    const out = try translateSnippet(testing.allocator,
+        \\typedef unsigned int uint32_t;
+        \\typedef unsigned long size_t;
+        \\static void qr(uint32_t *s, size_t a, size_t b, size_t c, size_t d) {
+        \\    s[a] += s[b];
+        \\    s[d] ^= s[a];
+        \\    s[c] += s[d];
+        \\    s[b] ^= s[c];
+        \\}
+        \\uint32_t get_at(const uint32_t *arr, size_t idx) {
+        \\    return arr[idx];
+        \\}
+        \\void run_qr(uint32_t *state) {
+        \\    qr(state, 0, 4, 8, 12);
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    // Neither `qr` nor `get_at` may swallow an index param into `[]u32`!
+    try testing.expect(std.mem.indexOf(u8, out, "s: []u32") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "s[s.len]") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "arr: []const u32") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "arr[arr.len]") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "fn qr(s: [*]u32, a: usize, b: usize, c: usize, d: usize)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "fn get_at(arr: [*]const u32, idx: usize)") != null);
+}
+
+test "phase4.5: idiomatic bool literals, !(p != null) -> p == null, u8 memset, and clean bitfield widening" {
+    const out = try translateSnippet(testing.allocator,
+        \\#define true 1
+        \\#define false 0
+        \\typedef unsigned char uint8_t;
+        \\typedef unsigned int uint32_t;
+        \\typedef unsigned long size_t;
+        \\void *memset(void *dst, int c, size_t n);
+        \\typedef struct Flags32 {
+        \\    uint32_t kind : 4;
+        \\    uint32_t prio : 4;
+        \\    uint32_t rest : 24;
+        \\} Flags32;
+        \\_Bool check_null(const uint8_t *p) {
+        \\    if (!p) return false;
+        \\    return true;
+        \\}
+        \\void fill_byte(uint8_t *dst, uint8_t b, size_t n) {
+        \\    memset(dst, b, n);
+        \\}
+        \\uint32_t sum_flags(const Flags32 *f) {
+        \\    return f->kind + f->prio * 17u;
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    try testing.expect(std.mem.indexOf(u8, out, "@\"false\" != 0") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "@\"true\" != 0") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "return false;") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "return true;") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "!(p != null)") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "p == null") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "@memset(dst[0..n], b)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "@bitCast(@as(c_int, @bitCast(@as(c_uint, @truncate(") == null);
+}
+
+test "phase4.5 edge: signed bitfield sign-extension, int8_t memset bitcast, bsearch slice, index guards, and !(p == NULL)" {
+    const src =
+        \\#define true 1
+        \\#define false 0
+        \\typedef signed char int8_t;
+        \\typedef unsigned char uint8_t;
+        \\typedef int int32_t;
+        \\typedef unsigned int uint32_t;
+        \\typedef unsigned long size_t;
+        \\void *memset(void *dst, int c, size_t n);
+        \\typedef struct SignedBf {
+        \\    int s : 5;
+        \\    uint32_t rest : 27;
+        \\} SignedBf;
+        \\uint32_t read_signed_bf(const SignedBf *p) {
+        \\    return (uint32_t)p->s;
+        \\}
+        \\uint32_t add_signed_bf(const SignedBf *p) {
+        \\    return p->s + 1u;
+        \\}
+        \\void fill_i8(uint8_t *dst, int8_t sb, size_t n) {
+        \\    memset(dst, sb, n);
+        \\}
+        \\size_t clib_bsearch(const int32_t *arr, size_t len, int32_t target) {
+        \\    size_t lo = 0, hi = len;
+        \\    while (lo < hi) {
+        \\        size_t mid = lo + (hi - lo) / 2;
+        \\        if (arr[mid] == target) return mid;
+        \\        if (arr[mid] < target) lo = mid + 1;
+        \\        else hi = mid;
+        \\    }
+        \\    return len;
+        \\}
+        \\_Bool clib_has_prefix(const uint8_t *buf, size_t buf_len, const uint8_t *pfx, size_t pfx_len) {
+        \\    if (pfx_len > buf_len) return false;
+        \\    for (size_t i = 0; i < pfx_len; i++) {
+        \\        if (buf[i] != pfx[i]) return false;
+        \\    }
+        \\    return true;
+        \\}
+        \\uint32_t get_checked(const uint32_t *arr, size_t idx) {
+        \\    if (idx < 16) return arr[idx];
+        \\    return 0;
+        \\}
+        \\uint32_t get_next(const uint32_t *arr, size_t idx) {
+        \\    return arr[idx + 1];
+        \\}
+        \\uint32_t get_alias_checked(const uint32_t *arr, size_t idx) {
+        \\    size_t k = idx;
+        \\    if (k < 16) return arr[k];
+        \\    return 0;
+        \\}
+        \\_Bool is_non_null(const uint8_t *p) {
+        \\    return !(p == (void *)0);
+        \\}
+    ;
+
+    const out = try translateSnippet(testing.allocator, src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    const rsb_pos = std.mem.indexOf(u8, out, "fn read_signed_bf") orelse return error.MissingRsb;
+    const asb_pos = std.mem.indexOf(u8, out, "fn add_signed_bf") orelse return error.MissingAsb;
+    const fi8_pos = std.mem.indexOf(u8, out, "fn fill_i8") orelse return error.MissingFi8;
+    const bs_pos = std.mem.indexOf(u8, out, "fn clib_bsearch") orelse return error.MissingBs;
+    const inn_pos = std.mem.indexOf(u8, out, "fn is_non_null") orelse return error.MissingInn;
+
+    // Signed bitfield `int s : 5` -> `uint32_t` MUST keep sign extension + `@bitCast` (`-1` -> `0xFFFFFFFF`).
+    try testing.expect(std.mem.indexOf(u8, out[rsb_pos..asb_pos], "@bitCast(") != null);
+    try testing.expect(std.mem.indexOf(u8, out[asb_pos..fi8_pos], "@bitCast(") != null);
+
+    // `memset` with signed `int8_t` MUST keep `@bitCast` (must NOT emit raw `sb` to `@memset`).
+    try testing.expect(std.mem.indexOf(u8, out[fi8_pos..bs_pos], "@memset(dst[0..n], sb)") == null);
+    try testing.expect(std.mem.indexOf(u8, out[fi8_pos..bs_pos], "@bitCast(") != null);
+
+    // Genuine length params (`clib_bsearch` via `hi = len`, `clib_has_prefix`) still refine to slices.
+    try testing.expect(std.mem.indexOf(u8, out, "fn clib_bsearch(arr: []const i32, target: i32)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "fn clib_has_prefix(buf: []const u8, pfx: []const u8) bool") != null);
+
+    // Checked index, `arr[idx + 1]`, and unmutated local index alias MUST NOT pair into slices.
+    try testing.expect(std.mem.indexOf(u8, out, "fn get_checked(arr: [*]const u32, idx: usize)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "fn get_next(arr: [*]const u32, idx: usize)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "fn get_alias_checked(arr: [*]const u32, idx: usize)") != null);
+
+    // `!(p == NULL)` folds to `p != null`.
+    try testing.expect(std.mem.indexOf(u8, out[inn_pos..], "!(p == null)") == null);
+    try testing.expect(std.mem.indexOf(u8, out[inn_pos..], "p != null") != null);
+
+    // Default mode stays 100% unchanged.
+    const def_out = try translateSnippet(testing.allocator, src, .{ .idiomatic = false });
+    defer testing.allocator.free(def_out);
+    try testing.expect(std.mem.indexOf(u8, def_out, "@\"false\" != 0") != null);
+    try testing.expect(std.mem.indexOf(u8, def_out, "p != null") == null);
+    try testing.expect(std.mem.indexOf(u8, def_out, "[]const") == null);
+}
+
+test "phase4.5 (R1-1..R1-4): index exprs, assigned_single_ptr, per-fn local alias scope, and recursive/multi-hop many_ptr forwarding" {
+    const out = try translateSnippet(testing.allocator,
+        \\typedef unsigned int uint32_t;
+        \\typedef unsigned long size_t;
+        \\// R1-1: Index expressions `arr[idx + 1]` under guard and `arr[idx < 16 ? idx : 15]`
+        \\uint32_t checked_next(const uint32_t *arr, size_t idx) {
+        \\    if (idx < 15) return arr[idx + 1];
+        \\    return 0;
+        \\}
+        \\uint32_t ternary_idx(const uint32_t *arr, size_t idx) {
+        \\    return arr[idx < 16 ? idx : 15];
+        \\}
+        \\uint32_t last_elem(const uint32_t *arr, size_t len) {
+        \\    if (len > 0) return arr[len - 1];
+        \\    return 0;
+        \\}
+        \\// R1-2: Assigning `&x` to a pointer param forwarded to a `[*]u32` callee
+        \\static void qr1(uint32_t *s, size_t a) {
+        \\    s[a] += 1;
+        \\}
+        \\void assign_addr_and_qr(uint32_t *state) {
+        \\    uint32_t x = 42;
+        \\    state = &x;
+        \\    qr1(state, 0);
+        \\}
+        \\// R1-3: Global variable must NOT leak length role or index poisoning across functions,
+        \\// and mutated local alias (`a--; size_t b = a; arr[b]`) must NOT poison `len`.
+        \\static size_t g_saved;
+        \\uint32_t fn_a(const uint32_t *arr, size_t idx) {
+        \\    g_saved = idx;
+        \\    return arr[0];
+        \\}
+        \\int fn_b(void) {
+        \\    return g_saved < 10;
+        \\}
+        \\static size_t g_len;
+        \\uint32_t poison_a(const uint32_t *arr, size_t len) {
+        \\    g_len = len;
+        \\    return len > 0 ? arr[0] : 0;
+        \\}
+        \\uint32_t poison_b(const uint32_t *arr) {
+        \\    return arr[g_len];
+        \\}
+        \\uint32_t mutated_alias_ok(const uint32_t *arr, size_t len) {
+        \\    if (len == 0) return 0;
+        \\    size_t a = len;
+        \\    a--;
+        \\    size_t b = a;
+        \\    return arr[b];
+        \\}
+        \\// R1-4: Self-recursive and forward-declared multi-hop pure forwarders to `[*]u32`
+        \\void rec_qr(uint32_t *state, int depth) {
+        \\    if (depth > 0) rec_qr(state, depth - 1);
+        \\    qr1(state, 0);
+        \\}
+        \\void fwd1(uint32_t *p);
+        \\void fwd2(uint32_t *p);
+        \\void top_fwd(uint32_t *p) {
+        \\    fwd1(p);
+        \\    fwd2(p);
+        \\}
+        \\void fwd1(uint32_t *p) { qr1(p, 0); }
+        \\void fwd2(uint32_t *p) { qr1(p, 1); }
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    // R1-1: Neither `checked_next` nor `ternary_idx` may pair into a slice; `last_elem` (`arr[len - 1]`) still does.
+    try testing.expect(std.mem.indexOf(u8, out, "fn checked_next(arr: [*]const u32, idx: usize)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "fn ternary_idx(arr: [*]const u32, idx: usize)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "fn last_elem(arr: []const u32)") != null);
+
+    // R1-2: `assign_addr_and_qr` assigns `state = &x` so `state` MUST stay `[*c]u32` (never `[*]u32`).
+    try testing.expect(std.mem.indexOf(u8, out, "fn assign_addr_and_qr(arg_state: [*]u32)") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "fn assign_addr_and_qr(state: [*]u32)") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "fn assign_addr_and_qr(arg_state: [*c]u32)") != null);
+
+    // R1-3: No cross-function global leak, no cross-function poisoning, and mutated alias doesn't poison `len`.
+    try testing.expect(std.mem.indexOf(u8, out, "fn fn_a(arr: [*]const u32, idx: usize)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "fn poison_a(arr: []const u32)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "fn mutated_alias_ok(arr: []const u32)") != null);
+
+    // R1-4: Self-recursive `rec_qr` and multi-hop `top_fwd` refine cleanly to `[*]u32` (not `[*c]u32`).
+    try testing.expect(std.mem.indexOf(u8, out, "fn qr1(s: [*]u32, a: usize)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "fn rec_qr(state: [*]u32, depth: c_int)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "fn top_fwd(p: [*]u32)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "fn fwd1(p: [*]u32)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "fn fwd2(p: [*]u32)") != null);
+}
+
+test "phase4.5 (R2-1): split-decl local index alias (`size_t k; k = idx; if (k < 16) return arr[k]`) must not pair" {
+    const out = try translateSnippet(testing.allocator,
+        \\typedef unsigned int uint32_t;
+        \\typedef unsigned long size_t;
+        \\uint32_t split_idx_alias(const uint32_t *arr, size_t idx) {
+        \\    size_t k;
+        \\    k = idx;
+        \\    if (k < 16) return arr[k];
+        \\    return 0;
+        \\}
+        \\uint32_t split_len_countdown(const uint32_t *arr, size_t len) {
+        \\    size_t k;
+        \\    k = len;
+        \\    if (k > 0) {
+        \\        k--;
+        \\        return arr[k];
+        \\    }
+        \\    return 0;
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    try testing.expect(std.mem.indexOf(u8, out, "fn split_idx_alias(arr: [*]const u32, idx: usize)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "fn split_len_countdown(arr: []const u32)") != null);
+}
