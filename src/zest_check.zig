@@ -229,49 +229,96 @@ pub fn typeContainsPacked(zcu: *Zcu, ty: Type, depth: u8) bool {
     };
 }
 
-pub fn typeContainsAllowZeroPtr(zcu: *Zcu, ty: Type, depth: u8) bool {
-    if (depth >= 32 or ZestCommon.isPoisonOrNone(ty)) return false;
+/// Returns true if `ty` can reach any `allowzero` pointer through pointers, optionals,
+/// error unions, arrays, vectors, structs, tuples, or unions.
+///
+/// Why: `.zest` / `-fzest` code forbids `allowzero` pointers, including inside nested
+/// fields or pointees. Previously this walked recursively with `depth < 32` and no visited
+/// set, which exploded exponentially (`O(b^d)`) on cyclic mutually-recursive pointer graphs
+/// such as `std.Build` / `std.Build.Step`.
+///
+/// How: Uses iterative `ZestCommon.TypeGraphWalker` DFS so every reachable compound/pointer
+/// `InternPool.Index` is expanded at most once (`O(V + E)`), with a fast scalar pre-check
+/// that avoids touching the walker on primitive types and skips scalar fields before push.
+/// Propagates `Allocator.Error` on spill OOM rather than failing open so security checks
+/// are never silently skipped under memory pressure.
+pub fn typeContainsAllowZeroPtr(zcu: *Zcu, ty: Type) Allocator.Error!bool {
+    if (!isTraversableType(zcu, ty)) return false;
     const ip = &zcu.intern_pool;
-    return switch (ty.zigTypeTag(zcu)) {
-        .pointer => blk: {
-            const pinfo = ty.ptrInfo(zcu);
-            if (pinfo.flags.is_allowzero) break :blk true;
-            const child = ty.childType(zcu);
-            if (ZestCommon.isPoisonOrNone(child)) break :blk false;
-            const ctag = child.zigTypeTag(zcu);
-            if (ctag == .@"fn" or ctag == .@"opaque") break :blk false;
-            break :blk typeContainsAllowZeroPtr(zcu, child, depth + 1);
-        },
-        .optional => typeContainsAllowZeroPtr(zcu, ty.optionalChild(zcu), depth + 1),
-        .error_union => typeContainsAllowZeroPtr(zcu, ty.errorUnionPayload(zcu), depth + 1),
-        .array, .vector => typeContainsAllowZeroPtr(zcu, ty.childType(zcu), depth + 1),
-        .@"struct" => blk: {
-            if (ty.isTuple(zcu)) {
-                const tuple = ip.indexToKey(ty.toIntern()).tuple_type;
-                for (tuple.types.get(ip)) |fty_ip| {
-                    if (typeContainsAllowZeroPtr(zcu, .fromInterned(fty_ip), depth + 1)) break :blk true;
+    const gpa = zcu.gpa;
+    var walker: ZestCommon.TypeGraphWalker = .{};
+    defer walker.deinit(gpa);
+    try walker.push(gpa, ty.toIntern());
+
+    while (walker.pop()) |cur_ip| {
+        const cur: Type = .fromInterned(cur_ip);
+        if (ZestCommon.isPoisonOrNone(cur)) continue;
+        switch (cur.zigTypeTag(zcu)) {
+            .pointer => {
+                const pinfo = cur.ptrInfo(zcu);
+                if (pinfo.flags.is_allowzero) return true;
+                const child = cur.childType(zcu);
+                if (!isTraversableType(zcu, child)) continue;
+                try walker.push(gpa, child.toIntern());
+            },
+            .optional => {
+                const child = cur.optionalChild(zcu);
+                if (isTraversableType(zcu, child)) try walker.push(gpa, child.toIntern());
+            },
+            .error_union => {
+                const payload = cur.errorUnionPayload(zcu);
+                if (isTraversableType(zcu, payload)) try walker.push(gpa, payload.toIntern());
+            },
+            .array, .vector => {
+                const child = cur.childType(zcu);
+                if (isTraversableType(zcu, child)) try walker.push(gpa, child.toIntern());
+            },
+            .@"struct" => {
+                if (cur.isTuple(zcu)) {
+                    const tuple = ip.indexToKey(cur_ip).tuple_type;
+                    for (tuple.types.get(ip)) |fty_ip| {
+                        if (fty_ip == .none) continue;
+                        if (isTraversableType(zcu, .fromInterned(fty_ip))) {
+                            try walker.push(gpa, fty_ip);
+                        }
+                    }
+                    continue;
                 }
-                break :blk false;
-            }
-            if (ip.indexToKey(ty.toIntern()) != .struct_type) break :blk false;
-            const st = ip.loadStructType(ty.toIntern());
-            if (!st.want_layout) break :blk false;
-            for (st.field_types.get(ip)) |fty_ip| {
-                if (fty_ip == .none) continue;
-                if (typeContainsAllowZeroPtr(zcu, .fromInterned(fty_ip), depth + 1)) break :blk true;
-            }
-            break :blk false;
-        },
-        .@"union" => blk: {
-            if (ip.indexToKey(ty.toIntern()) != .union_type) break :blk false;
-            const un = ip.loadUnionType(ty.toIntern());
-            if (!un.want_layout) break :blk false;
-            for (un.field_types.get(ip)) |fty_ip| {
-                if (fty_ip == .none) continue;
-                if (typeContainsAllowZeroPtr(zcu, .fromInterned(fty_ip), depth + 1)) break :blk true;
-            }
-            break :blk false;
-        },
+                if (ip.indexToKey(cur_ip) != .struct_type) continue;
+                const st = ip.loadStructType(cur_ip);
+                if (!st.want_layout) continue;
+                for (st.field_types.get(ip)) |fty_ip| {
+                    if (fty_ip == .none) continue;
+                    if (isTraversableType(zcu, .fromInterned(fty_ip))) {
+                        try walker.push(gpa, fty_ip);
+                    }
+                }
+            },
+            .@"union" => {
+                if (ip.indexToKey(cur_ip) != .union_type) continue;
+                const un = ip.loadUnionType(cur_ip);
+                if (!un.want_layout) continue;
+                for (un.field_types.get(ip)) |fty_ip| {
+                    if (fty_ip == .none) continue;
+                    if (isTraversableType(zcu, .fromInterned(fty_ip))) {
+                        try walker.push(gpa, fty_ip);
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
+/// Returns true iff `ty` is a non-poison compound or pointer type that can contain nested
+/// child types (pointers, optionals, error unions, arrays, vectors, structs, unions).
+/// Used to keep leaf scalars (`u8`, `u32`, `bool`, `void`, `fn`, `opaque`, enums) out of
+/// `TypeGraphWalker`'s inline stack buffer so small structs never spill to the heap.
+fn isTraversableType(zcu: *const Zcu, ty: Type) bool {
+    if (ZestCommon.isPoisonOrNone(ty)) return false;
+    return switch (ty.zigTypeTag(zcu)) {
+        .pointer, .optional, .error_union, .array, .vector, .@"struct", .@"union" => true,
         else => false,
     };
 }
@@ -284,7 +331,7 @@ pub fn checkTypeAllowZero(
 ) Zcu.CompileError!void {
     const zcu = sema.pt.zcu;
     if (!block.getFileScope(zcu).isZest()) return;
-    if (typeContainsAllowZeroPtr(zcu, ty, 0)) {
+    if (try typeContainsAllowZeroPtr(zcu, ty)) {
         return sema.fail(
             block,
             src,
@@ -492,7 +539,7 @@ pub fn checkCallRaw(
     else
         return;
 
-    if (typeContainsAllowZeroPtr(zcu, target.ty, 0)) {
+    if (try typeContainsAllowZeroPtr(zcu, target.ty)) {
         return sema.fail(
             block,
             call_src,
@@ -827,6 +874,9 @@ fn findField(v: AbsVal, idx: ?u32) ?AbsVal {
     return null;
 }
 
+/// Structural equality for `AbsVal`, short-circuiting on pointer identity for both
+/// shared `deref` DAG nodes and immutable `fields` slices so repeated loop-fixpoint
+/// comparisons on memoized untrusted-container DAGs stay `O(1)` instead of `O(b^4)`.
 fn valEql(a: AbsVal, b: AbsVal) bool {
     if (a.kind != b.kind) return false;
     if (a.mal_bytes_undef != b.mal_bytes_undef) return false;
@@ -835,11 +885,14 @@ fn valEql(a: AbsVal, b: AbsVal) bool {
     if (!a.origins.eql(b.origins)) return false;
     if ((a.deref == null) != (b.deref == null)) return false;
     if (a.deref) |ad| {
-        if (!valEql(ad.*, b.deref.?.*)) return false;
+        const bd = b.deref.?;
+        if (ad != bd and !valEql(ad.*, bd.*)) return false;
     }
     if (a.fields.len != b.fields.len) return false;
-    for (a.fields, b.fields) |af, bf| {
-        if (af.index != bf.index or !valEql(af.val, bf.val)) return false;
+    if (a.fields.ptr != b.fields.ptr) {
+        for (a.fields, b.fields) |af, bf| {
+            if (af.index != bf.index or !valEql(af.val, bf.val)) return false;
+        }
     }
     return true;
 }
@@ -861,8 +914,16 @@ fn matchesImplicit(v: AbsVal, parent_kind: ValKind, wild_opt: ?AbsVal) bool {
     return if (parent_kind == .undef) isTrivialUndef(v) else isTrivialDefined(v);
 }
 
+/// Lattice join of two immutable `AbsVal` trees.
+///
+/// Why/How: Short-circuits on pointer identity both at the node level (identical `fields`
+/// slice and `deref` pointer with matching scalar metadata) and at `joined_deref`
+/// (`ad == bd`). Paired with `UninitChecker.untrusted_ptr_memo`, joining shared `deref`
+/// DAGs across multiple calls or loop fixpoint iterations stays `O(1)` rather than
+/// unsharing into an `O(b^4)` tree.
 fn joinVal(arena: Allocator, a: AbsVal, b: AbsVal) Allocator.Error!AbsVal {
-    if (a.fields.len == 0 and b.fields.len == 0 and a.deref == null and b.deref == null and
+    if (a.fields.len == b.fields.len and (a.fields.len == 0 or a.fields.ptr == b.fields.ptr) and
+        a.deref == b.deref and
         a.kind == b.kind and a.mal_bytes_undef == b.mal_bytes_undef and
         a.is_untrusted_container == b.is_untrusted_container and
         a.ptr_taint == b.ptr_taint and a.origins.eql(b.origins))
@@ -921,9 +982,12 @@ fn joinVal(arena: Allocator, a: AbsVal, b: AbsVal) Allocator.Error!AbsVal {
         }
     }
 
-    const joined_deref: ?*const AbsVal = if (a.deref != null and b.deref != null)
-        try allocVal(arena, try joinVal(arena, a.deref.?.*, b.deref.?.*))
-    else if (a.deref) |ad|
+    const joined_deref: ?*const AbsVal = if (a.deref != null and b.deref != null) blk: {
+        const ad = a.deref.?;
+        const bd = b.deref.?;
+        if (ad == bd) break :blk ad;
+        break :blk try allocVal(arena, try joinVal(arena, ad.*, bd.*));
+    } else if (a.deref) |ad|
         ad
     else
         b.deref;
@@ -1314,6 +1378,11 @@ const UninitChecker = struct {
     block_result_vals: std.AutoHashMapUnmanaged(Air.Inst.Index, AbsVal) = .empty,
     loop_repeats: std.AutoHashMapUnmanaged(Air.Inst.Index, ?StateVec) = .empty,
     loop_exit_promotions: std.AutoHashMapUnmanaged(Air.Inst.Index, u32) = .empty,
+    /// Per-function canonical memo table for `buildUntrustedTypeValMemo` pointer derefs
+    /// (allocated on `self.arena`, freed with `arena_impl.deinit()` in `checkFunc`).
+    /// Only stores non-depth-truncated results so repeated calls return canonical
+    /// `*const AbsVal` pointers that short-circuit in `valEql` and `joinVal`.
+    untrusted_ptr_memo: std.AutoHashMapUnmanaged(UntrustedPtrMemoKey, ?*const AbsVal) = .empty,
     loop_modified: ?[]bool = null,
     loop_wrote_non_defined: ?[]bool = null,
     cur_inst: ?Air.Inst.Index = null,
@@ -1474,7 +1543,7 @@ const UninitChecker = struct {
                 },
                 .arg => if (self.cur_is_zest) {
                     const arg_ty = air.typeOfIndex(inst, ip);
-                    if (typeMayContainUntrustedZestContainer(self.zcu, arg_ty, 0)) {
+                    if (typeMayContainUntrustedZestContainer(self.zcu, arg_ty)) {
                         try self.inst_vals.put(self.arena, inst, .{ .is_untrusted_container = true });
                     }
                 },
@@ -2114,43 +2183,75 @@ const UninitChecker = struct {
         return ZestCommon.isBoundedArrayStructType(ty, zcu, .{ .unwrap_opt_err = false, .require_layout = true });
     }
 
-    fn typeMayContainOutSlice(zcu: *Zcu, ty: Type, depth: u32) bool {
-        if (depth >= 32 or isPoisonOrNone(ty)) return false;
+    /// Returns true if `ty` can reach a `std.zest.OutSlice` struct through pointers,
+    /// optionals, error unions, arrays, structs, tuples, or unions.
+    ///
+    /// Why/How: Uses iterative `ZestCommon.TypeGraphWalker` DFS instead of a depth-capped
+    /// recursion so cyclic pointer graphs terminate in `O(V + E)`. Fails closed (`true`) on OOM.
+    fn typeMayContainOutSlice(zcu: *Zcu, ty: Type) bool {
+        if (!isTraversableType(zcu, ty)) return false;
         const ip = &zcu.intern_pool;
-        return switch (ty.zigTypeTag(zcu)) {
-            .pointer => typeMayContainOutSlice(zcu, ty.childType(zcu), depth + 1),
-            .optional => typeMayContainOutSlice(zcu, ty.optionalChild(zcu), depth + 1),
-            .error_union => typeMayContainOutSlice(zcu, ty.errorUnionPayload(zcu), depth + 1),
-            .array => typeMayContainOutSlice(zcu, ty.childType(zcu), depth + 1),
-            .@"struct" => blk: {
-                if (isOutSliceStructType(zcu, ty)) break :blk true;
-                if (ty.isTuple(zcu)) {
-                    for (ip.indexToKey(ty.toIntern()).tuple_type.types.get(ip)) |fty_ip| {
-                        if (typeMayContainOutSlice(zcu, .fromInterned(fty_ip), depth + 1)) break :blk true;
+        const gpa = zcu.gpa;
+        var walker: ZestCommon.TypeGraphWalker = .{};
+        defer walker.deinit(gpa);
+        walker.push(gpa, ty.toIntern()) catch return true;
+
+        while (walker.pop()) |cur_ip| {
+            const cur: Type = .fromInterned(cur_ip);
+            if (isPoisonOrNone(cur)) continue;
+            switch (cur.zigTypeTag(zcu)) {
+                .pointer => {
+                    const child = cur.childType(zcu);
+                    if (isTraversableType(zcu, child)) walker.push(gpa, child.toIntern()) catch return true;
+                },
+                .optional => {
+                    const child = cur.optionalChild(zcu);
+                    if (isTraversableType(zcu, child)) walker.push(gpa, child.toIntern()) catch return true;
+                },
+                .error_union => {
+                    const payload = cur.errorUnionPayload(zcu);
+                    if (isTraversableType(zcu, payload)) walker.push(gpa, payload.toIntern()) catch return true;
+                },
+                .array => {
+                    const child = cur.childType(zcu);
+                    if (isTraversableType(zcu, child)) walker.push(gpa, child.toIntern()) catch return true;
+                },
+                .@"struct" => {
+                    if (isOutSliceStructType(zcu, cur)) return true;
+                    if (cur.isTuple(zcu)) {
+                        for (ip.indexToKey(cur_ip).tuple_type.types.get(ip)) |fty_ip| {
+                            if (fty_ip == .none) continue;
+                            if (isTraversableType(zcu, .fromInterned(fty_ip))) {
+                                walker.push(gpa, fty_ip) catch return true;
+                            }
+                        }
+                        continue;
                     }
-                    break :blk false;
-                }
-                if (ip.indexToKey(ty.toIntern()) != .struct_type) break :blk false;
-                const st = ip.loadStructType(ty.toIntern());
-                if (!st.want_layout) break :blk false;
-                for (st.field_types.get(ip)) |fty_ip| {
-                    if (fty_ip == .none) continue;
-                    if (typeMayContainOutSlice(zcu, .fromInterned(fty_ip), depth + 1)) break :blk true;
-                }
-                break :blk false;
-            },
-            .@"union" => blk: {
-                if (ip.indexToKey(ty.toIntern()) != .union_type) break :blk false;
-                const un = ip.loadUnionType(ty.toIntern());
-                if (!un.want_layout) break :blk false;
-                for (un.field_types.get(ip)) |fty_ip| {
-                    if (fty_ip == .none) continue;
-                    if (typeMayContainOutSlice(zcu, .fromInterned(fty_ip), depth + 1)) break :blk true;
-                }
-                break :blk false;
-            },
-            else => false,
-        };
+                    if (ip.indexToKey(cur_ip) != .struct_type) continue;
+                    const st = ip.loadStructType(cur_ip);
+                    if (!st.want_layout) continue;
+                    for (st.field_types.get(ip)) |fty_ip| {
+                        if (fty_ip == .none) continue;
+                        if (isTraversableType(zcu, .fromInterned(fty_ip))) {
+                            walker.push(gpa, fty_ip) catch return true;
+                        }
+                    }
+                },
+                .@"union" => {
+                    if (ip.indexToKey(cur_ip) != .union_type) continue;
+                    const un = ip.loadUnionType(cur_ip);
+                    if (!un.want_layout) continue;
+                    for (un.field_types.get(ip)) |fty_ip| {
+                        if (fty_ip == .none) continue;
+                        if (isTraversableType(zcu, .fromInterned(fty_ip))) {
+                            walker.push(gpa, fty_ip) catch return true;
+                        }
+                    }
+                },
+                else => {},
+            }
+        }
+        return false;
     }
 
     fn isStdMemSwapNav(zcu: *Zcu, nav: InternPool.Nav.Index) bool {
@@ -2160,49 +2261,94 @@ const UninitChecker = struct {
         return std.mem.eql(u8, fqn, "mem.swap") or std.mem.endsWith(u8, fqn, ".mem.swap");
     }
 
-    fn typeMayContainUntrustedZestContainer(zcu: *Zcu, ty: Type, depth: u32) bool {
-        if (depth >= 32) return false;
-        if (isPoisonOrNone(ty)) return false;
-        const raw = ty.toIntern();
-        return switch (ty.zigTypeTag(zcu)) {
-            .pointer => typeMayContainUntrustedZestContainer(zcu, ty.childType(zcu), depth + 1),
-            .optional => typeMayContainUntrustedZestContainer(zcu, ty.optionalChild(zcu), depth + 1),
-            .error_union => typeMayContainUntrustedZestContainer(zcu, ty.errorUnionPayload(zcu), depth + 1),
-            .array => typeMayContainUntrustedZestContainer(zcu, ty.childType(zcu), depth + 1),
-            .@"struct" => blk: {
-                if (isBoundedArrayStructType(zcu, ty) or isOutSliceStructType(zcu, ty)) break :blk true;
-                const ip = &zcu.intern_pool;
-                if (ty.isTuple(zcu)) {
-                    const tuple = ip.indexToKey(raw).tuple_type;
-                    for (tuple.types.get(ip)) |fty_ip| {
-                        if (typeMayContainUntrustedZestContainer(zcu, .fromInterned(fty_ip), depth + 1)) break :blk true;
+    /// Returns true if `ty` can reach a `std.zest.BoundedArray` or `std.zest.OutSlice`
+    /// struct through pointers, optionals, error unions, arrays, structs, tuples, or unions.
+    ///
+    /// Why/How: Uses iterative `ZestCommon.TypeGraphWalker` DFS instead of a depth-capped
+    /// recursion so cyclic pointer graphs terminate in `O(V + E)`. Fails closed (`true`) on OOM.
+    fn typeMayContainUntrustedZestContainer(zcu: *Zcu, ty: Type) bool {
+        if (!isTraversableType(zcu, ty)) return false;
+        const ip = &zcu.intern_pool;
+        const gpa = zcu.gpa;
+        var walker: ZestCommon.TypeGraphWalker = .{};
+        defer walker.deinit(gpa);
+        walker.push(gpa, ty.toIntern()) catch return true;
+
+        while (walker.pop()) |cur_ip| {
+            const cur: Type = .fromInterned(cur_ip);
+            if (isPoisonOrNone(cur)) continue;
+            switch (cur.zigTypeTag(zcu)) {
+                .pointer => {
+                    const child = cur.childType(zcu);
+                    if (isTraversableType(zcu, child)) walker.push(gpa, child.toIntern()) catch return true;
+                },
+                .optional => {
+                    const child = cur.optionalChild(zcu);
+                    if (isTraversableType(zcu, child)) walker.push(gpa, child.toIntern()) catch return true;
+                },
+                .error_union => {
+                    const payload = cur.errorUnionPayload(zcu);
+                    if (isTraversableType(zcu, payload)) walker.push(gpa, payload.toIntern()) catch return true;
+                },
+                .array => {
+                    const child = cur.childType(zcu);
+                    if (isTraversableType(zcu, child)) walker.push(gpa, child.toIntern()) catch return true;
+                },
+                .@"struct" => {
+                    if (isBoundedArrayStructType(zcu, cur) or isOutSliceStructType(zcu, cur)) return true;
+                    if (cur.isTuple(zcu)) {
+                        const tuple = ip.indexToKey(cur_ip).tuple_type;
+                        for (tuple.types.get(ip)) |fty_ip| {
+                            if (fty_ip == .none) continue;
+                            if (isTraversableType(zcu, .fromInterned(fty_ip))) {
+                                walker.push(gpa, fty_ip) catch return true;
+                            }
+                        }
+                        continue;
                     }
-                    break :blk false;
-                }
-                if (ip.indexToKey(raw) != .struct_type) break :blk false;
-                const st = ip.loadStructType(raw);
-                if (!st.want_layout) break :blk false;
-                for (st.field_types.get(ip)) |fty_ip| {
-                    if (fty_ip == .none) continue;
-                    if (typeMayContainUntrustedZestContainer(zcu, .fromInterned(fty_ip), depth + 1)) break :blk true;
-                }
-                break :blk false;
-            },
-            .@"union" => blk: {
-                const ip = &zcu.intern_pool;
-                if (ip.indexToKey(raw) != .union_type) break :blk false;
-                const un = ip.loadUnionType(raw);
-                if (!un.want_layout) break :blk false;
-                for (un.field_types.get(ip)) |fty_ip| {
-                    if (fty_ip == .none) continue;
-                    if (typeMayContainUntrustedZestContainer(zcu, .fromInterned(fty_ip), depth + 1)) break :blk true;
-                }
-                break :blk false;
-            },
-            else => false,
-        };
+                    if (ip.indexToKey(cur_ip) != .struct_type) continue;
+                    const st = ip.loadStructType(cur_ip);
+                    if (!st.want_layout) continue;
+                    for (st.field_types.get(ip)) |fty_ip| {
+                        if (fty_ip == .none) continue;
+                        if (isTraversableType(zcu, .fromInterned(fty_ip))) {
+                            walker.push(gpa, fty_ip) catch return true;
+                        }
+                    }
+                },
+                .@"union" => {
+                    if (ip.indexToKey(cur_ip) != .union_type) continue;
+                    const un = ip.loadUnionType(cur_ip);
+                    if (!un.want_layout) continue;
+                    for (un.field_types.get(ip)) |fty_ip| {
+                        if (fty_ip == .none) continue;
+                        if (isTraversableType(zcu, .fromInterned(fty_ip))) {
+                            walker.push(gpa, fty_ip) catch return true;
+                        }
+                    }
+                },
+                else => {},
+            }
+        }
+        return false;
     }
 
+    const UntrustedPtrMemoKey = struct {
+        ty: InternPool.Index,
+        ptr_depth: u8,
+        include_out_slice_buf: bool,
+    };
+
+    /// Synthesizes a conservative `AbsVal` modeling uninitialized buffers inside untrusted
+    /// `BoundedArray` / `OutSlice` containers reachable from `ty`.
+    ///
+    /// Why/How: Memoizes pointer deref results in `self.untrusted_ptr_memo` keyed by
+    /// `(child_ty, ptr_depth + 1, include_out_slice_buf)` across the entire function so
+    /// cyclic structs with many self-pointers expand each `(type, ptr_depth)` once instead
+    /// of `O(b^4)` times and return canonical `*const AbsVal` pointers that short-circuit
+    /// in `valEql` / `joinVal`. Tracks `hit_depth_limit` so results truncated by
+    /// `depth >= 64` are NEVER inserted into `untrusted_ptr_memo` (preventing cache
+    /// poisoning for shallower siblings), while cache lookups remain valid at all depths.
     fn buildUntrustedTypeVal(
         self: *UninitChecker,
         ty: Type,
@@ -2210,24 +2356,58 @@ const UninitChecker = struct {
         depth: u32,
         ptr_depth: u8,
     ) Allocator.Error!AbsVal {
-        if (depth >= 64 or isPoisonOrNone(ty)) return .{};
+        var hit_depth_limit = false;
+        return self.buildUntrustedTypeValMemo(ty, include_out_slice_buf, depth, ptr_depth, &hit_depth_limit);
+    }
+
+    fn buildUntrustedTypeValMemo(
+        self: *UninitChecker,
+        ty: Type,
+        include_out_slice_buf: bool,
+        depth: u32,
+        ptr_depth: u8,
+        hit_depth_limit: *bool,
+    ) Allocator.Error!AbsVal {
+        if (depth >= 64) {
+            hit_depth_limit.* = true;
+            return .{};
+        }
+        if (isPoisonOrNone(ty)) return .{};
         const raw = ty.toIntern();
         const ip = &self.zcu.intern_pool;
         return switch (ty.zigTypeTag(self.zcu)) {
             .pointer => blk: {
                 if (ptr_depth >= 4) break :blk .{};
                 const child_ty = ty.childType(self.zcu);
-                if (!typeMayContainUntrustedZestContainer(self.zcu, child_ty, 0)) break :blk .{};
-                const pv = try self.buildUntrustedTypeVal(child_ty, include_out_slice_buf, depth + 1, ptr_depth + 1);
+                if (!typeMayContainUntrustedZestContainer(self.zcu, child_ty)) break :blk .{};
+                const memo_key: UntrustedPtrMemoKey = .{
+                    .ty = child_ty.toIntern(),
+                    .ptr_depth = ptr_depth + 1,
+                    .include_out_slice_buf = include_out_slice_buf,
+                };
+                if (self.untrusted_ptr_memo.get(memo_key)) |cached_deref| {
+                    break :blk .{
+                        .is_untrusted_container = true,
+                        .deref = cached_deref,
+                    };
+                }
+                var sub_hit_limit = false;
+                const pv = try self.buildUntrustedTypeValMemo(child_ty, include_out_slice_buf, depth + 1, ptr_depth + 1, &sub_hit_limit);
+                const deref_ptr: ?*const AbsVal = if (isTrivialDefined(pv)) null else try allocVal(self.arena, pv);
+                if (sub_hit_limit) {
+                    hit_depth_limit.* = true;
+                } else {
+                    try self.untrusted_ptr_memo.put(self.arena, memo_key, deref_ptr);
+                }
                 break :blk .{
                     .is_untrusted_container = true,
-                    .deref = if (isTrivialDefined(pv)) null else try allocVal(self.arena, pv),
+                    .deref = deref_ptr,
                 };
             },
-            .optional => self.buildUntrustedTypeVal(ty.optionalChild(self.zcu), include_out_slice_buf, depth + 1, ptr_depth),
-            .error_union => self.buildUntrustedTypeVal(ty.errorUnionPayload(self.zcu), include_out_slice_buf, depth + 1, ptr_depth),
+            .optional => self.buildUntrustedTypeValMemo(ty.optionalChild(self.zcu), include_out_slice_buf, depth + 1, ptr_depth, hit_depth_limit),
+            .error_union => self.buildUntrustedTypeValMemo(ty.errorUnionPayload(self.zcu), include_out_slice_buf, depth + 1, ptr_depth, hit_depth_limit),
             .array => {
-                const ev = try self.buildUntrustedTypeVal(ty.childType(self.zcu), include_out_slice_buf, depth + 1, ptr_depth);
+                const ev = try self.buildUntrustedTypeValMemo(ty.childType(self.zcu), include_out_slice_buf, depth + 1, ptr_depth, hit_depth_limit);
                 if (isTrivialDefined(ev)) return .{};
                 return .{ .fields = try self.arena.dupe(FieldVal, &.{.{ .index = null, .val = ev }}) };
             },
@@ -2248,7 +2428,7 @@ const UninitChecker = struct {
                 if (ty.isTuple(self.zcu)) {
                     const tuple = ip.indexToKey(raw).tuple_type;
                     for (tuple.types.get(ip), 0..) |fty_ip, i| {
-                        const fv = try self.buildUntrustedTypeVal(.fromInterned(fty_ip), include_out_slice_buf, depth + 1, ptr_depth);
+                        const fv = try self.buildUntrustedTypeValMemo(.fromInterned(fty_ip), include_out_slice_buf, depth + 1, ptr_depth, hit_depth_limit);
                         if (!isTrivialDefined(fv)) try out_fields.append(self.arena, .{ .index = @intCast(i), .val = fv });
                     }
                 } else if (ip.indexToKey(raw) == .struct_type) {
@@ -2256,7 +2436,7 @@ const UninitChecker = struct {
                     if (st.want_layout) {
                         for (st.field_types.get(ip), 0..) |fty_ip, i| {
                             if (fty_ip == .none) continue;
-                            const fv = try self.buildUntrustedTypeVal(.fromInterned(fty_ip), include_out_slice_buf, depth + 1, ptr_depth);
+                            const fv = try self.buildUntrustedTypeValMemo(.fromInterned(fty_ip), include_out_slice_buf, depth + 1, ptr_depth, hit_depth_limit);
                             if (!isTrivialDefined(fv)) try out_fields.append(self.arena, .{ .index = @intCast(i), .val = fv });
                         }
                     }
@@ -2270,7 +2450,7 @@ const UninitChecker = struct {
                 var out_fields: std.ArrayList(FieldVal) = .empty;
                 for (un.field_types.get(ip), 0..) |fty_ip, i| {
                     if (fty_ip == .none) continue;
-                    const fv = try self.buildUntrustedTypeVal(.fromInterned(fty_ip), include_out_slice_buf, depth + 1, ptr_depth);
+                    const fv = try self.buildUntrustedTypeValMemo(.fromInterned(fty_ip), include_out_slice_buf, depth + 1, ptr_depth, hit_depth_limit);
                     if (!isTrivialDefined(fv)) try out_fields.append(self.arena, .{ .index = @intCast(i), .val = fv });
                 }
                 return .{ .fields = out_fields.items };
@@ -3209,83 +3389,294 @@ const UninitChecker = struct {
         );
     }
 
-    fn valHasAlwaysUninit(self: *UninitChecker, state: *const StateVec, val: AbsVal, ty_opt: ?Type, depth: u8) Allocator.Error!bool {
-        const ty = ty_opt orelse return val.ptr_taint.always_uninit or val.ptr_taint.mal_bytes;
-        if (depth >= 16 or isPoisonOrNone(ty)) return val.ptr_taint.always_uninit or val.ptr_taint.mal_bytes;
-        const eff = unwrapOptErrType(self.zcu, ty);
-        if (isPoisonOrNone(eff)) return val.ptr_taint.always_uninit or val.ptr_taint.mal_bytes;
-        if (isOutSliceStructType(self.zcu, eff) or
-            isBoundedArrayStructType(self.zcu, eff) or
-            isMultiArrayListStructType(self.zcu, eff))
+    /// Key identifying a concrete pointer-origin projection inside a fixed `StateVec` for
+    /// cycle-safe traversal in `valHasAlwaysUninit` and `checkValNestedReads`.
+    ///
+    /// Why: Keying only by `alloc_idx` would be unsound for partial paths (visiting field 0
+    /// of a slot must not suppress visiting an uninitialized field 1 of the same slot), and
+    /// omitting `ty` would be unsound across reinterpreted pointers (visiting a slot as `u8`
+    /// must not suppress visiting it as a struct containing pointer fields).
+    const OriginTargetKey = struct {
+        alloc_idx: u32,
+        path: []const ?u32,
+        ty: InternPool.Index,
+    };
+
+    const OriginTargetContext = struct {
+        pub fn hash(_: @This(), k: OriginTargetKey) u64 {
+            var h = std.hash.Wyhash.init(0);
+            h.update(std.mem.asBytes(&k.alloc_idx));
+            h.update(std.mem.asBytes(&k.ty));
+            const len: u64 = k.path.len;
+            h.update(std.mem.asBytes(&len));
+            for (k.path) |step| {
+                const enc: u64 = if (step) |idx| (@as(u64, idx) << 1) | 1 else 0;
+                h.update(std.mem.asBytes(&enc));
+            }
+            return h.final();
+        }
+
+        pub fn eql(_: @This(), a: OriginTargetKey, b: OriginTargetKey) bool {
+            return a.alloc_idx == b.alloc_idx and a.ty == b.ty and pathEql(a.path, b.path);
+        }
+    };
+
+    const DerefTargetKey = struct {
+        deref: usize,
+        ty: InternPool.Index,
+    };
+
+    /// Stack-first visited set for `UninitChecker` pointer traversals over potentially cyclic
+    /// `AbsVal` / `StateVec` graphs.
+    ///
+    /// Why: Cyclic doubly-linked structures (`prev: ?*Node, next: ?*Node`) branch across
+    /// multiple origins and pointer fields; without a visited set, a depth-16 traversal
+    /// explodes exponentially (`O((m*f)^8)`) and hangs compilation.
+    ///
+    /// How: Both `valHasAlwaysUninit` and `checkValNestedReads` are monotone OR-searches
+    /// executed iteratively without depth truncation over a fixed `state: *const StateVec`.
+    /// Every expanded target `(alloc_idx, eff_path, child_ty)` or `(deref_ptr, child_ty)` is
+    /// permanently marked (never unmarked on backtrack): if a target yields no error on its
+    /// first full expansion, revisiting it can never yield an error, and eliminating depth
+    /// cutoffs prevents depth-cutoff staleness. Small traversals stay in stack-resident
+    /// arrays (zero heap allocations) and spill to hash maps on `gpa` only when exceeded.
+    const PtrTargetVisited = struct {
+        const origin_inline_cap = 16;
+        const deref_inline_cap = 8;
+
+        origin_inline: [origin_inline_cap]OriginTargetKey = undefined,
+        origin_inline_len: u8 = 0,
+        origin_spilled: std.HashMapUnmanaged(OriginTargetKey, void, OriginTargetContext, 80) = .empty,
+
+        deref_inline: [deref_inline_cap]DerefTargetKey = undefined,
+        deref_inline_len: u8 = 0,
+        deref_spilled: std.AutoHashMapUnmanaged(DerefTargetKey, void) = .empty,
+
+        fn deinit(self: *PtrTargetVisited, gpa: Allocator) void {
+            self.origin_spilled.deinit(gpa);
+            self.deref_spilled.deinit(gpa);
+        }
+
+        fn insertOrigin(self: *PtrTargetVisited, gpa: Allocator, key: OriginTargetKey) Allocator.Error!bool {
+            if (self.origin_spilled.capacity() == 0) {
+                for (self.origin_inline[0..self.origin_inline_len]) |existing| {
+                    if (OriginTargetContext.eql(.{}, existing, key)) return false;
+                }
+                if (self.origin_inline_len < origin_inline_cap) {
+                    self.origin_inline[self.origin_inline_len] = key;
+                    self.origin_inline_len += 1;
+                    return true;
+                }
+                try self.origin_spilled.ensureTotalCapacity(gpa, origin_inline_cap * 2);
+                for (self.origin_inline[0..self.origin_inline_len]) |existing| {
+                    self.origin_spilled.putAssumeCapacityNoClobber(existing, {});
+                }
+                self.origin_spilled.putAssumeCapacityNoClobber(key, {});
+                return true;
+            }
+            const gop = try self.origin_spilled.getOrPut(gpa, key);
+            return !gop.found_existing;
+        }
+
+        fn insertDeref(self: *PtrTargetVisited, gpa: Allocator, key: DerefTargetKey) Allocator.Error!bool {
+            if (self.deref_spilled.capacity() == 0) {
+                for (self.deref_inline[0..self.deref_inline_len]) |existing| {
+                    if (existing.deref == key.deref and existing.ty == key.ty) return false;
+                }
+                if (self.deref_inline_len < deref_inline_cap) {
+                    self.deref_inline[self.deref_inline_len] = key;
+                    self.deref_inline_len += 1;
+                    return true;
+                }
+                try self.deref_spilled.ensureTotalCapacity(gpa, deref_inline_cap * 2);
+                for (self.deref_inline[0..self.deref_inline_len]) |existing| {
+                    self.deref_spilled.putAssumeCapacityNoClobber(existing, {});
+                }
+                self.deref_spilled.putAssumeCapacityNoClobber(key, {});
+                return true;
+            }
+            const gop = try self.deref_spilled.getOrPut(gpa, key);
+            return !gop.found_existing;
+        }
+    };
+
+    /// Returns true if `root_val` (typed as `root_ty_opt`) contains or can reach any
+    /// always-uninitialized pointer/buffer target within `state`.
+    ///
+    /// Why/How: Fast-paths scalar values without allocating stack worklists. For pointer
+    /// and aggregate values, runs an iterative worklist DFS with `PtrTargetVisited` so
+    /// cyclic slot-origin graphs terminate in `O(V + E)` without depth-cutoff staleness,
+    /// while still evaluating per-origin taint/partial-slot predicates on every edge.
+    fn valHasAlwaysUninit(self: *UninitChecker, state: *const StateVec, root_val: AbsVal, root_ty_opt: ?Type) Allocator.Error!bool {
+        const root_ty = root_ty_opt orelse return root_val.ptr_taint.always_uninit or root_val.ptr_taint.mal_bytes;
+        if (isPoisonOrNone(root_ty)) return root_val.ptr_taint.always_uninit or root_val.ptr_taint.mal_bytes;
+        const root_eff = unwrapOptErrType(self.zcu, root_ty);
+        if (isPoisonOrNone(root_eff)) return root_val.ptr_taint.always_uninit or root_val.ptr_taint.mal_bytes;
+        if (isOutSliceStructType(self.zcu, root_eff) or
+            isBoundedArrayStructType(self.zcu, root_eff) or
+            isMultiArrayListStructType(self.zcu, root_eff))
         {
             return false;
         }
-        if (val.ptr_taint.always_uninit or val.ptr_taint.mal_bytes) return true;
+        if (root_val.ptr_taint.always_uninit or root_val.ptr_taint.mal_bytes) return true;
+        switch (root_eff.zigTypeTag(self.zcu)) {
+            .pointer, .@"struct", .@"union", .array, .vector => {},
+            else => return false,
+        }
+        return self.valHasAlwaysUninitWorklist(state, root_val, root_eff);
+    }
+
+    /// Stack-first LIFO work stack for iterative value traversals (`valHasAlwaysUninit`,
+    /// `checkValNestedReads`), spilling to `std.ArrayList` backed by `gpa` only past `cap`.
+    fn SmallWorkStack(comptime T: type, comptime cap: usize) type {
+        return struct {
+            inline_items: [cap]T = undefined,
+            inline_len: usize = 0,
+            spilled: std.ArrayList(T) = .empty,
+
+            fn deinit(self: *@This(), gpa: Allocator) void {
+                self.spilled.deinit(gpa);
+            }
+
+            fn push(self: *@This(), gpa: Allocator, item: T) Allocator.Error!void {
+                if (self.spilled.capacity == 0) {
+                    if (self.inline_len < cap) {
+                        self.inline_items[self.inline_len] = item;
+                        self.inline_len += 1;
+                        return;
+                    }
+                    try self.spilled.ensureTotalCapacity(gpa, cap * 2);
+                    self.spilled.appendSliceAssumeCapacity(self.inline_items[0..self.inline_len]);
+                    self.inline_len = 0;
+                    self.spilled.appendAssumeCapacity(item);
+                    return;
+                }
+                try self.spilled.append(gpa, item);
+            }
+
+            fn pop(self: *@This()) ?T {
+                if (self.spilled.capacity != 0) return self.spilled.pop();
+                if (self.inline_len == 0) return null;
+                self.inline_len -= 1;
+                return self.inline_items[self.inline_len];
+            }
+        };
+    }
+
+    fn valHasAlwaysUninitWorklist(self: *UninitChecker, state: *const StateVec, root_val: AbsVal, root_eff: Type) Allocator.Error!bool {
+        const WorkItem = struct {
+            val: AbsVal,
+            ty: ?Type,
+        };
+        const gpa = self.zcu.gpa;
         const ip = &self.zcu.intern_pool;
-        switch (eff.zigTypeTag(self.zcu)) {
-            .pointer => {
-                const child_ty = eff.childType(self.zcu);
-                if (!val.origins.isEmpty()) {
-                    for (val.origins.slice()) |origin| {
-                        if (origin.alloc_idx >= state.slots.items.len) continue;
-                        const slot = state.slots.items[origin.alloc_idx];
-                        if (!slot.is_zest or slot.is_heap_alloc) continue;
-                        const eff_path = try origin.effectivePath(self.arena);
-                        if (val.ptr_taint.mal_bytes and origin.mal_depths.len > 0 and
-                            hasMalBytesAtDepths(slot.val, eff_path, origin.mal_depths, 0))
-                        {
-                            return true;
+
+        var visited: PtrTargetVisited = .{};
+        defer visited.deinit(gpa);
+
+        var worklist: SmallWorkStack(WorkItem, 16) = .{};
+        defer worklist.deinit(gpa);
+        try worklist.push(gpa, .{ .val = root_val, .ty = root_eff });
+
+        while (worklist.pop()) |item| {
+            const val = item.val;
+            const ty = item.ty orelse {
+                if (val.ptr_taint.always_uninit or val.ptr_taint.mal_bytes) return true;
+                continue;
+            };
+            if (isPoisonOrNone(ty)) {
+                if (val.ptr_taint.always_uninit or val.ptr_taint.mal_bytes) return true;
+                continue;
+            }
+            const eff = unwrapOptErrType(self.zcu, ty);
+            if (isPoisonOrNone(eff)) {
+                if (val.ptr_taint.always_uninit or val.ptr_taint.mal_bytes) return true;
+                continue;
+            }
+            if (isOutSliceStructType(self.zcu, eff) or
+                isBoundedArrayStructType(self.zcu, eff) or
+                isMultiArrayListStructType(self.zcu, eff))
+            {
+                continue;
+            }
+            if (val.ptr_taint.always_uninit or val.ptr_taint.mal_bytes) return true;
+
+            switch (eff.zigTypeTag(self.zcu)) {
+                .pointer => {
+                    const child_ty = eff.childType(self.zcu);
+                    if (!val.origins.isEmpty()) {
+                        for (val.origins.slice()) |origin| {
+                            if (origin.alloc_idx >= state.slots.items.len) continue;
+                            const slot = state.slots.items[origin.alloc_idx];
+                            if (!slot.is_zest or slot.is_heap_alloc) continue;
+                            const eff_path = try origin.effectivePath(self.arena);
+                            if (val.ptr_taint.mal_bytes and origin.mal_depths.len > 0 and
+                                hasMalBytesAtDepths(slot.val, eff_path, origin.mal_depths, 0))
+                            {
+                                return true;
+                            }
+                            if (slot.state != .init and !(origin.is_partial and !hasUndefAtPath(slot.val, eff_path))) {
+                                return true;
+                            }
+                            if (!isPoisonOrNone(child_ty)) {
+                                if (try visited.insertOrigin(gpa, .{
+                                    .alloc_idx = origin.alloc_idx,
+                                    .path = eff_path,
+                                    .ty = child_ty.toIntern(),
+                                })) {
+                                    const target_v = try projectPath(self.arena, slot.val, eff_path);
+                                    try worklist.push(gpa, .{ .val = target_v, .ty = child_ty });
+                                }
+                            }
                         }
-                        if (slot.state != .init and !(origin.is_partial and !hasUndefAtPath(slot.val, eff_path))) {
-                            return true;
-                        }
+                    } else if (val.deref) |d| {
                         if (!isPoisonOrNone(child_ty)) {
-                            const target_v = try projectPath(self.arena, slot.val, eff_path);
-                            if (try self.valHasAlwaysUninit(state, target_v, child_ty, depth + 1)) return true;
+                            if (try visited.insertDeref(gpa, .{
+                                .deref = @intFromPtr(d),
+                                .ty = child_ty.toIntern(),
+                            })) {
+                                try worklist.push(gpa, .{ .val = d.*, .ty = child_ty });
+                            }
                         }
                     }
-                } else if (val.deref) |d| {
-                    if (!isPoisonOrNone(child_ty) and try self.valHasAlwaysUninit(state, d.*, child_ty, depth + 1)) {
-                        return true;
+                },
+                .@"struct" => {
+                    for (val.fields) |f| {
+                        if (f.index) |fi| {
+                            const fty: ?Type = if (eff.isTuple(self.zcu)) blk: {
+                                const tts = ip.indexToKey(eff.toIntern()).tuple_type.types.get(ip);
+                                break :blk if (fi < tts.len and tts[fi] != .none) .fromInterned(tts[fi]) else null;
+                            } else if (ip.indexToKey(eff.toIntern()) == .struct_type and fi < eff.structFieldCount(self.zcu))
+                                eff.fieldType(fi, self.zcu)
+                            else
+                                null;
+                            try worklist.push(gpa, .{ .val = f.val, .ty = fty });
+                        } else if (f.val.ptr_taint.always_uninit or f.val.ptr_taint.mal_bytes) {
+                            return true;
+                        }
                     }
-                }
-            },
-            .@"struct" => {
-                for (val.fields) |f| {
-                    if (f.index) |fi| {
-                        const fty: ?Type = if (eff.isTuple(self.zcu)) blk: {
-                            const tts = ip.indexToKey(eff.toIntern()).tuple_type.types.get(ip);
-                            break :blk if (fi < tts.len and tts[fi] != .none) .fromInterned(tts[fi]) else null;
-                        } else if (ip.indexToKey(eff.toIntern()) == .struct_type and fi < eff.structFieldCount(self.zcu))
-                            eff.fieldType(fi, self.zcu)
-                        else
-                            null;
-                        if (try self.valHasAlwaysUninit(state, f.val, fty, depth + 1)) return true;
-                    } else if (f.val.ptr_taint.always_uninit or f.val.ptr_taint.mal_bytes) {
-                        return true;
+                },
+                .@"union" => {
+                    for (val.fields) |f| {
+                        if (f.index) |fi| {
+                            const fty: ?Type = if (self.zcu.typeToUnion(eff)) |un_obj|
+                                (if (fi < un_obj.field_types.len) eff.fieldType(fi, self.zcu) else null)
+                            else
+                                null;
+                            try worklist.push(gpa, .{ .val = f.val, .ty = fty });
+                        } else if (f.val.ptr_taint.always_uninit or f.val.ptr_taint.mal_bytes) {
+                            return true;
+                        }
                     }
-                }
-            },
-            .@"union" => {
-                for (val.fields) |f| {
-                    if (f.index) |fi| {
-                        const fty: ?Type = if (self.zcu.typeToUnion(eff)) |un_obj|
-                            (if (fi < un_obj.field_types.len) eff.fieldType(fi, self.zcu) else null)
-                        else
-                            null;
-                        if (try self.valHasAlwaysUninit(state, f.val, fty, depth + 1)) return true;
-                    } else if (f.val.ptr_taint.always_uninit or f.val.ptr_taint.mal_bytes) {
-                        return true;
+                },
+                .array, .vector => {
+                    const elem_ty = eff.childType(self.zcu);
+                    for (val.fields) |f| {
+                        try worklist.push(gpa, .{ .val = f.val, .ty = elem_ty });
                     }
-                }
-            },
-            .array, .vector => {
-                const elem_ty = eff.childType(self.zcu);
-                for (val.fields) |f| {
-                    if (try self.valHasAlwaysUninit(state, f.val, elem_ty, depth + 1)) return true;
-                }
-            },
-            else => {},
+                },
+                else => {},
+            }
         }
         return false;
     }
@@ -3313,7 +3704,7 @@ const UninitChecker = struct {
                 .{},
             );
         }
-        if (try self.valHasAlwaysUninit(state, val, ret_ty, 0)) {
+        if (try self.valHasAlwaysUninit(state, val, ret_ty)) {
             return reportError(
                 self.zcu,
                 self.anal_unit,
@@ -3470,7 +3861,7 @@ const UninitChecker = struct {
                 updated.val = try writeValAtPathTyped(self.arena, self.zcu, p.val, p.ty, rel_path, write_val, exact);
                 const complete = updated.val.kind == .defined and
                     !updated.val.mal_bytes_undef and
-                    !(try self.valHasAlwaysUninit(state, updated.val, updated.ty, 0));
+                    !(try self.valHasAlwaysUninit(state, updated.val, updated.ty));
                 if (complete) {
                     for (updated.saved_origins) |so| {
                         if (so.alloc_idx >= state.slots.items.len) continue;
@@ -3710,101 +4101,180 @@ const UninitChecker = struct {
         }
     }
 
+    /// Checks all nested pointer values reachable from `root_val` (typed as `root_ty`)
+    /// via `checkReadVal`, reporting the first uninitialized read error encountered.
+    ///
+    /// Why/How: Sibling of `valHasAlwaysUninit` that previously recursed up to `depth >= 16`
+    /// without a visited set, causing exponential hangs on cyclic doubly-linked structures
+    /// passed as call arguments. Uses an iterative LIFO worklist + `PtrTargetVisited` (keyed
+    /// by `(alloc_idx, eff_path, child_ty)` and `(deref_ptr, child_ty)`), pushing children in
+    /// reverse order so left-to-right DFS error order is preserved while breaking all cycles
+    /// in `O(V + E)` with no depth-cutoff staleness.
     fn checkValNestedReads(
         self: *UninitChecker,
         state: *const StateVec,
-        val: AbsVal,
-        ty: Type,
+        root_val: AbsVal,
+        root_ty: Type,
         report_errors: bool,
-        depth: u8,
     ) Zcu.SemaError!void {
-        if (!report_errors or !self.cur_is_zest or depth >= 16 or isPoisonOrNone(ty)) return;
-        const eff = unwrapOptErrType(self.zcu, ty);
-        if (isPoisonOrNone(eff)) return;
-        if (isOutSliceStructType(self.zcu, eff) or
-            isBoundedArrayStructType(self.zcu, eff) or
-            isMultiArrayListStructType(self.zcu, eff))
+        if (!report_errors or !self.cur_is_zest or isPoisonOrNone(root_ty)) return;
+        const root_eff = unwrapOptErrType(self.zcu, root_ty);
+        if (isPoisonOrNone(root_eff)) return;
+        if (isOutSliceStructType(self.zcu, root_eff) or
+            isBoundedArrayStructType(self.zcu, root_eff) or
+            isMultiArrayListStructType(self.zcu, root_eff))
         {
             return;
         }
+        switch (root_eff.zigTypeTag(self.zcu)) {
+            .pointer, .@"struct", .@"union", .array, .vector => {},
+            else => return,
+        }
+        try self.checkValNestedReadsWorklist(state, root_val, root_eff, report_errors);
+    }
+
+    fn checkValNestedReadsWorklist(
+        self: *UninitChecker,
+        state: *const StateVec,
+        root_val: AbsVal,
+        root_eff: Type,
+        report_errors: bool,
+    ) Zcu.SemaError!void {
+        const WorkItem = struct {
+            val: AbsVal,
+            ty: Type,
+        };
+        const gpa = self.zcu.gpa;
         const ip = &self.zcu.intern_pool;
-        switch (eff.zigTypeTag(self.zcu)) {
-            .pointer => {
-                try self.checkReadVal(state, val, report_errors);
-                const child_ty = eff.childType(self.zcu);
-                if (!isPoisonOrNone(child_ty) and
-                    ZestCommon.typeCanContainPtrOrSlice(child_ty, self.zcu, 0, .{ .unknown_fallback = true }))
-                {
-                    if (!val.origins.isEmpty()) {
-                        for (val.origins.slice()) |origin| {
-                            if (origin.alloc_idx >= state.slots.items.len) continue;
-                            const eff_path = try origin.effectivePath(self.arena);
-                            const target_v = try projectPath(self.arena, state.slots.items[origin.alloc_idx].val, eff_path);
-                            try self.checkValNestedReads(state, target_v, child_ty, report_errors, depth + 1);
+
+        var visited: PtrTargetVisited = .{};
+        defer visited.deinit(gpa);
+
+        var worklist: SmallWorkStack(WorkItem, 16) = .{};
+        defer worklist.deinit(gpa);
+        try worklist.push(gpa, .{ .val = root_val, .ty = root_eff });
+
+        while (worklist.pop()) |item| {
+            const val = item.val;
+            const ty = item.ty;
+            if (isPoisonOrNone(ty)) continue;
+            const eff = unwrapOptErrType(self.zcu, ty);
+            if (isPoisonOrNone(eff)) continue;
+            if (isOutSliceStructType(self.zcu, eff) or
+                isBoundedArrayStructType(self.zcu, eff) or
+                isMultiArrayListStructType(self.zcu, eff))
+            {
+                continue;
+            }
+            switch (eff.zigTypeTag(self.zcu)) {
+                .pointer => {
+                    try self.checkReadVal(state, val, report_errors);
+                    const child_ty = eff.childType(self.zcu);
+                    if (!isPoisonOrNone(child_ty) and
+                        ZestCommon.typeCanContainPtrOrSlice(child_ty, self.zcu, 0, .{ .unknown_fallback = true }))
+                    {
+                        if (!val.origins.isEmpty()) {
+                            const origins = val.origins.slice();
+                            var oi: usize = origins.len;
+                            while (oi > 0) {
+                                oi -= 1;
+                                const origin = origins[oi];
+                                if (origin.alloc_idx >= state.slots.items.len) continue;
+                                const eff_path = try origin.effectivePath(self.arena);
+                                if (try visited.insertOrigin(gpa, .{
+                                    .alloc_idx = origin.alloc_idx,
+                                    .path = eff_path,
+                                    .ty = child_ty.toIntern(),
+                                })) {
+                                    const target_v = try projectPath(self.arena, state.slots.items[origin.alloc_idx].val, eff_path);
+                                    try worklist.push(gpa, .{ .val = target_v, .ty = child_ty });
+                                }
+                            }
+                        } else if (val.deref) |d| {
+                            if (try visited.insertDeref(gpa, .{
+                                .deref = @intFromPtr(d),
+                                .ty = child_ty.toIntern(),
+                            })) {
+                                try worklist.push(gpa, .{ .val = d.*, .ty = child_ty });
+                            }
                         }
-                    } else if (val.deref) |d| {
-                        try self.checkValNestedReads(state, d.*, child_ty, report_errors, depth + 1);
                     }
-                }
-            },
-            .@"struct" => {
-                if (!ZestCommon.typeCanContainPtrOrSlice(eff, self.zcu, 0, .{ .unknown_fallback = true }) and
-                    val.fields.len == 0)
-                {
-                    return;
-                }
-                if (eff.isTuple(self.zcu)) {
-                    const tts = ip.indexToKey(eff.toIntern()).tuple_type.types.get(ip);
-                    for (tts, 0..) |fty_ip, i| {
-                        if (fty_ip == .none) continue;
-                        const fty: Type = .fromInterned(fty_ip);
-                        if (fty.comptimeOnly(self.zcu) or !fty.hasRuntimeBits(self.zcu)) continue;
-                        const fv = try projectVal(self.arena, val, @intCast(i));
-                        try self.checkValNestedReads(state, fv, fty, report_errors, depth + 1);
+                },
+                .@"struct" => {
+                    if (!ZestCommon.typeCanContainPtrOrSlice(eff, self.zcu, 0, .{ .unknown_fallback = true }) and
+                        val.fields.len == 0)
+                    {
+                        continue;
                     }
-                } else if (ip.indexToKey(eff.toIntern()) == .struct_type) {
-                    const st = ip.loadStructType(eff.toIntern());
-                    if (!st.want_layout) return;
-                    for (st.field_types.get(ip), 0..) |fty_ip, i| {
-                        if (fty_ip == .none) continue;
-                        const fty: Type = .fromInterned(fty_ip);
-                        if (fty.comptimeOnly(self.zcu) or !fty.hasRuntimeBits(self.zcu)) continue;
-                        if (isNonZestOpaqueCtxField(self.zcu, eff, i)) continue;
-                        const fv = try projectVal(self.arena, val, @intCast(i));
-                        try self.checkValNestedReads(state, fv, fty, report_errors, depth + 1);
-                    }
-                }
-            },
-            .@"union" => {
-                if (ip.indexToKey(eff.toIntern()) != .union_type) return;
-                const un = ip.loadUnionType(eff.toIntern());
-                if (!un.want_layout) return;
-                for (val.fields) |f| {
-                    if (f.index) |fi| {
-                        if (fi < un.field_types.len) {
-                            const fty = eff.fieldType(fi, self.zcu);
-                            try self.checkValNestedReads(state, f.val, fty, report_errors, depth + 1);
-                        }
-                    } else {
-                        for (un.field_types.get(ip)) |fty_ip| {
+                    if (eff.isTuple(self.zcu)) {
+                        const tts = ip.indexToKey(eff.toIntern()).tuple_type.types.get(ip);
+                        var i: usize = tts.len;
+                        while (i > 0) {
+                            i -= 1;
+                            const fty_ip = tts[i];
                             if (fty_ip == .none) continue;
-                            try self.checkValNestedReads(state, f.val, .fromInterned(fty_ip), report_errors, depth + 1);
+                            const fty: Type = .fromInterned(fty_ip);
+                            if (fty.comptimeOnly(self.zcu) or !fty.hasRuntimeBits(self.zcu)) continue;
+                            const fv = try projectVal(self.arena, val, @intCast(i));
+                            try worklist.push(gpa, .{ .val = fv, .ty = fty });
+                        }
+                    } else if (ip.indexToKey(eff.toIntern()) == .struct_type) {
+                        const st = ip.loadStructType(eff.toIntern());
+                        if (!st.want_layout) continue;
+                        const ftys = st.field_types.get(ip);
+                        var i: usize = ftys.len;
+                        while (i > 0) {
+                            i -= 1;
+                            const fty_ip = ftys[i];
+                            if (fty_ip == .none) continue;
+                            const fty: Type = .fromInterned(fty_ip);
+                            if (fty.comptimeOnly(self.zcu) or !fty.hasRuntimeBits(self.zcu)) continue;
+                            if (isNonZestOpaqueCtxField(self.zcu, eff, i)) continue;
+                            const fv = try projectVal(self.arena, val, @intCast(i));
+                            try worklist.push(gpa, .{ .val = fv, .ty = fty });
                         }
                     }
-                }
-            },
-            .array, .vector => {
-                const elem_ty = eff.childType(self.zcu);
-                if (!ZestCommon.typeCanContainPtrOrSlice(elem_ty, self.zcu, 0, .{ .unknown_fallback = true }) and
-                    val.fields.len == 0)
-                {
-                    return;
-                }
-                for (val.fields) |f| {
-                    try self.checkValNestedReads(state, f.val, elem_ty, report_errors, depth + 1);
-                }
-            },
-            else => {},
+                },
+                .@"union" => {
+                    if (ip.indexToKey(eff.toIntern()) != .union_type) continue;
+                    const un = ip.loadUnionType(eff.toIntern());
+                    if (!un.want_layout) continue;
+                    var fi_pos: usize = val.fields.len;
+                    while (fi_pos > 0) {
+                        fi_pos -= 1;
+                        const f = val.fields[fi_pos];
+                        if (f.index) |fi| {
+                            if (fi < un.field_types.len) {
+                                const fty = eff.fieldType(fi, self.zcu);
+                                try worklist.push(gpa, .{ .val = f.val, .ty = fty });
+                            }
+                        } else {
+                            const ftys = un.field_types.get(ip);
+                            var ui: usize = ftys.len;
+                            while (ui > 0) {
+                                ui -= 1;
+                                const fty_ip = ftys[ui];
+                                if (fty_ip == .none) continue;
+                                try worklist.push(gpa, .{ .val = f.val, .ty = .fromInterned(fty_ip) });
+                            }
+                        }
+                    }
+                },
+                .array, .vector => {
+                    const elem_ty = eff.childType(self.zcu);
+                    if (!ZestCommon.typeCanContainPtrOrSlice(elem_ty, self.zcu, 0, .{ .unknown_fallback = true }) and
+                        val.fields.len == 0)
+                    {
+                        continue;
+                    }
+                    var fi_pos: usize = val.fields.len;
+                    while (fi_pos > 0) {
+                        fi_pos -= 1;
+                        try worklist.push(gpa, .{ .val = val.fields[fi_pos].val, .ty = elem_ty });
+                    }
+                },
+                else => {},
+            }
         }
     }
 
@@ -3906,7 +4376,7 @@ const UninitChecker = struct {
                 hasAnyMalBytes(h.val) or hasAnyMalBytes(r.val);
             const can_carry_ptr = if (h.ty) |ty|
                 (ZestCommon.typeCanContainPtrOrSlice(ty, zcu, 0, .{ .unknown_fallback = true }) or
-                    typeMayContainUntrustedZestContainer(zcu, ty, 0))
+                    typeMayContainUntrustedZestContainer(zcu, ty))
             else
                 true;
             if (!non_def and !can_carry_ptr) continue;
@@ -4520,7 +4990,7 @@ const UninitChecker = struct {
                             }
                         }
                     } else if (field_ty_opt) |fty| {
-                        if (typeMayContainUntrustedZestContainer(self.zcu, fty, 0)) {
+                        if (typeMayContainUntrustedZestContainer(self.zcu, fty)) {
                             proj.is_untrusted_container = true;
                         }
                     }
@@ -4641,7 +5111,7 @@ const UninitChecker = struct {
                     };
                 },
                 .dbg_var_ptr, .dbg_var_val => {
-                    const nts: Air.NullTerminatedString = @enumFromInt(data.pl_op.payload);
+                    const nts: Air.NullTerminatedString = @fromBackingInt(@intCast(data.pl_op.payload));
                     if (data.pl_op.operand.toIndex()) |op_inst| {
                         if (self.elem_ptr_slots.get(op_inst)) |slot_idx| {
                             if (slot_idx < state.slots.items.len) {
@@ -4660,7 +5130,7 @@ const UninitChecker = struct {
                 .arg => {
                     if (self.cur_is_zest and report_errors) {
                         const arg_ty = air.typeOfIndex(inst, ip);
-                        if (typeContainsAllowZeroPtr(self.zcu, arg_ty, 0)) {
+                        if (try typeContainsAllowZeroPtr(self.zcu, arg_ty)) {
                             return reportError(
                                 self.zcu,
                                 self.anal_unit,
@@ -4684,7 +5154,7 @@ const UninitChecker = struct {
                     const idx = self.alloc_indices.get(inst).?;
                     if (self.cur_is_zest and report_errors) {
                         if (state.slots.items[idx].ty) |cty| {
-                            if (typeContainsAllowZeroPtr(self.zcu, cty, 0)) {
+                            if (try typeContainsAllowZeroPtr(self.zcu, cty)) {
                                 return reportError(
                                     self.zcu,
                                     self.anal_unit,
@@ -4865,7 +5335,7 @@ const UninitChecker = struct {
                         else => unreachable,
                     };
                     if (self.cur_is_zest and report_errors) {
-                        if (typeContainsAllowZeroPtr(self.zcu, air.typeOfIndex(inst, ip), 0)) {
+                        if (try typeContainsAllowZeroPtr(self.zcu, air.typeOfIndex(inst, ip))) {
                             return reportError(
                                 self.zcu,
                                 self.anal_unit,
@@ -4881,7 +5351,7 @@ const UninitChecker = struct {
                 .struct_field_ptr => {
                     const extra = air.extraData(Air.StructField, data.ty_pl.payload).data;
                     if (self.cur_is_zest and report_errors) {
-                        if (typeContainsAllowZeroPtr(self.zcu, air.typeOfIndex(inst, ip), 0)) {
+                        if (try typeContainsAllowZeroPtr(self.zcu, air.typeOfIndex(inst, ip))) {
                             return reportError(
                                 self.zcu,
                                 self.anal_unit,
@@ -4955,7 +5425,7 @@ const UninitChecker = struct {
                         null;
                     if (lhs_val.is_untrusted_container) {
                         if (elem_ty_opt) |ety| {
-                            if (typeMayContainUntrustedZestContainer(self.zcu, ety, 0)) {
+                            if (typeMayContainUntrustedZestContainer(self.zcu, ety)) {
                                 proj.is_untrusted_container = true;
                             }
                         }
@@ -5061,7 +5531,7 @@ const UninitChecker = struct {
                         null;
                     if (lhs_val.is_untrusted_container) {
                         if (elem_ty_opt) |ety| {
-                            if (typeMayContainUntrustedZestContainer(self.zcu, ety, 0)) {
+                            if (typeMayContainUntrustedZestContainer(self.zcu, ety)) {
                                 proj.is_untrusted_container = true;
                             }
                         }
@@ -5346,7 +5816,7 @@ const UninitChecker = struct {
                 .agg_field_val => {
                     const sf = air.extraData(Air.StructField, data.ty_pl.payload).data;
                     if (self.cur_is_zest and report_errors) {
-                        if (typeContainsAllowZeroPtr(self.zcu, air.typeOfIndex(inst, ip), 0)) {
+                        if (try typeContainsAllowZeroPtr(self.zcu, air.typeOfIndex(inst, ip))) {
                             return reportError(
                                 self.zcu,
                                 self.anal_unit,
@@ -5386,7 +5856,7 @@ const UninitChecker = struct {
                                     proj.ptr_taint.always_uninit = true;
                                 }
                             }
-                        } else if (typeMayContainUntrustedZestContainer(self.zcu, air.typeOfIndex(inst, ip), 0)) {
+                        } else if (typeMayContainUntrustedZestContainer(self.zcu, air.typeOfIndex(inst, ip))) {
                             proj.is_untrusted_container = true;
                         }
                     }
@@ -5404,7 +5874,7 @@ const UninitChecker = struct {
                     const lhs_val = try self.getVal(data.bin_op.lhs);
                     var proj = try projectVal(self.arena, lhs_val, idx_const);
                     if (lhs_val.is_untrusted_container and
-                        typeMayContainUntrustedZestContainer(self.zcu, air.typeOfIndex(inst, ip), 0))
+                        typeMayContainUntrustedZestContainer(self.zcu, air.typeOfIndex(inst, ip)))
                     {
                         proj.is_untrusted_container = true;
                     }
@@ -5587,7 +6057,7 @@ const UninitChecker = struct {
                         const lhs_origins = lhs_val.origins.slice();
                         const single_lhs = lhs_origins.len == 1;
                         const rhs_has_always_uninit = if (self.cur_is_zest and report_errors and !is_rls_container_init)
-                            try self.valHasAlwaysUninit(state, rhs_val, rhs_ty, 0)
+                            try self.valHasAlwaysUninit(state, rhs_val, rhs_ty)
                         else
                             false;
                         const rhs_non_def = rhs_val.kind != .defined or rhs_val.mal_bytes_undef or hasAnyMalBytes(rhs_val) or rhs_has_always_uninit;
@@ -5680,7 +6150,7 @@ const UninitChecker = struct {
                                 rhs_val.fields.len == 0 and
                                 !rhs_val.ptr_taint.always_uninit and
                                 self.isDeinitSelfReset(data.bin_op.lhs);
-                            if (!is_deinit_undef and (rhs_val.kind != .defined or try self.valHasAlwaysUninit(state, rhs_val, rhs_ty, 0))) {
+                            if (!is_deinit_undef and (rhs_val.kind != .defined or try self.valHasAlwaysUninit(state, rhs_val, rhs_ty))) {
                                 return reportError(
                                     self.zcu,
                                     self.anal_unit,
@@ -5703,7 +6173,7 @@ const UninitChecker = struct {
                         const origins = lhs_val.origins.slice();
                         const multi_origin = origins.len > 1;
                         const rhs_has_always_uninit = if (self.cur_is_zest and report_errors)
-                            try self.valHasAlwaysUninit(state, rhs_val, rhs_ty, 0)
+                            try self.valHasAlwaysUninit(state, rhs_val, rhs_ty)
                         else
                             false;
                         const rhs_non_def = rhs_val.kind != .defined or rhs_val.mal_bytes_undef or hasAnyMalBytes(rhs_val) or rhs_has_always_uninit;
@@ -5777,7 +6247,7 @@ const UninitChecker = struct {
                         try self.updatePendingRls(state, data.bin_op.lhs, rhs_val);
                     } else {
                         if (self.cur_is_zest and report_errors and
-                            (rhs_val.kind != .defined or try self.valHasAlwaysUninit(state, rhs_val, rhs_ty, 0)))
+                            (rhs_val.kind != .defined or try self.valHasAlwaysUninit(state, rhs_val, rhs_ty)))
                         {
                             return reportError(
                                 self.zcu,
@@ -5881,7 +6351,7 @@ const UninitChecker = struct {
                     try self.checkValueDefined(data.ty_op.operand, report_errors);
                     try self.checkRead(state, data.ty_op.operand, report_errors);
                     if (self.cur_is_zest and report_errors) {
-                        if (typeContainsAllowZeroPtr(self.zcu, air.typeOfIndex(inst, ip), 0)) {
+                        if (try typeContainsAllowZeroPtr(self.zcu, air.typeOfIndex(inst, ip))) {
                             return reportError(
                                 self.zcu,
                                 self.anal_unit,
@@ -5940,7 +6410,7 @@ const UninitChecker = struct {
                         }
                     }
                     if (ptr_val.is_untrusted_container and
-                        typeMayContainUntrustedZestContainer(self.zcu, air.typeOfIndex(inst, ip), 0))
+                        typeMayContainUntrustedZestContainer(self.zcu, air.typeOfIndex(inst, ip)))
                     {
                         res.is_untrusted_container = true;
                     }
@@ -5974,7 +6444,7 @@ const UninitChecker = struct {
                     try self.checkValueDefined(data.atomic_load.ptr, report_errors);
                     try self.checkRead(state, data.atomic_load.ptr, report_errors);
                     if (self.cur_is_zest and report_errors) {
-                        if (typeContainsAllowZeroPtr(self.zcu, air.typeOfIndex(inst, ip), 0)) {
+                        if (try typeContainsAllowZeroPtr(self.zcu, air.typeOfIndex(inst, ip))) {
                             return reportError(
                                 self.zcu,
                                 self.anal_unit,
@@ -6033,7 +6503,7 @@ const UninitChecker = struct {
                     }
                     if (lhs_val.is_untrusted_container) {
                         const elem_ty = air.typeOfIndex(inst, ip);
-                        if (typeMayContainUntrustedZestContainer(self.zcu, elem_ty, 0)) {
+                        if (typeMayContainUntrustedZestContainer(self.zcu, elem_ty)) {
                             res = try joinVal(self.arena, res, try self.buildUntrustedTypeVal(elem_ty, true, 0, 0));
                             res.is_untrusted_container = true;
                         }
@@ -6047,7 +6517,7 @@ const UninitChecker = struct {
                 .call, .call_always_tail, .call_never_tail, .call_never_inline => {
                     const call = air.unwrapCall(inst);
                     const ret_ty = air.typeOfIndex(inst, ip);
-                    if (self.cur_is_zest and report_errors and typeContainsAllowZeroPtr(self.zcu, ret_ty, 0)) {
+                    if (self.cur_is_zest and report_errors and try typeContainsAllowZeroPtr(self.zcu, ret_ty)) {
                         return reportError(
                             self.zcu,
                             self.anal_unit,
@@ -6064,7 +6534,7 @@ const UninitChecker = struct {
                     if (self.cur_is_zest and report_errors and orig_nav != null and isStdMemSwapNav(self.zcu, orig_nav.?) and call.args.len >= 2) {
                         const a0_ty = air.typeOf(call.args[0], ip);
                         if (!isPoisonOrNone(a0_ty) and a0_ty.zigTypeTag(self.zcu) == .pointer and
-                            typeMayContainOutSlice(self.zcu, a0_ty.childType(self.zcu), 0))
+                            typeMayContainOutSlice(self.zcu, a0_ty.childType(self.zcu)))
                         {
                             return reportError(
                                 self.zcu,
@@ -6094,7 +6564,7 @@ const UninitChecker = struct {
                     for (call.args, 0..) |arg, arg_idx| {
                         try self.checkValueDefined(arg, report_errors);
                         const arg_ty = air.typeOf(arg, ip);
-                        if (self.cur_is_zest and report_errors and typeContainsAllowZeroPtr(self.zcu, arg_ty, 0)) {
+                        if (self.cur_is_zest and report_errors and try typeContainsAllowZeroPtr(self.zcu, arg_ty)) {
                             return reportError(
                                 self.zcu,
                                 self.anal_unit,
@@ -6116,7 +6586,7 @@ const UninitChecker = struct {
                         };
                         const is_crypto_out_buf = isStdCryptoOutBufferParam(self.zcu, orig_nav, is_std_callee, arg_idx, arg_ty, call.args.len);
                         if (!is_do_not_opt and !(is_out_slice_init and arg_idx == 0) and !(is_alloc_mem_mgmt and arg_idx >= 1) and !skip_heap_partial_read and !is_crypto_out_buf) {
-                            try self.checkValNestedReads(state, arg_val, arg_ty, report_errors, 0);
+                            try self.checkValNestedReads(state, arg_val, arg_ty, report_errors);
                         }
                         if (arg_ty.isPtrAtRuntime(self.zcu) or arg_ty.isSlice(self.zcu)) {
                             if (!(is_out_slice_init and arg_idx == 0) and !(is_alloc_mem_mgmt and arg_idx >= 1) and !skip_heap_partial_read and !is_crypto_out_buf) {
@@ -6151,7 +6621,7 @@ const UninitChecker = struct {
                             {
                                 if (arg_ty.ptrSize(self.zcu) == .slice) {
                                     const elem_ty = arg_ty.childType(self.zcu);
-                                    if (!is_std_callee and typeMayContainUntrustedZestContainer(self.zcu, elem_ty, 0)) {
+                                    if (!is_std_callee and typeMayContainUntrustedZestContainer(self.zcu, elem_ty)) {
                                         const untrusted_val = try self.buildUntrustedTypeVal(elem_ty, true, 0, 0);
                                         if (!isTrivialDefined(untrusted_val)) {
                                             for (arg_val.origins.slice()) |origin| {
@@ -6236,7 +6706,7 @@ const UninitChecker = struct {
                                         !ZestCommon.isTypeInStdMod(recv_ty, self.zcu))
                                     {
                                         try self.markTargetSlot(state, arg_val, .{ .kind = .undef });
-                                    } else if (!is_std_callee and typeMayContainUntrustedZestContainer(self.zcu, recv_ty, 0)) {
+                                    } else if (!is_std_callee and typeMayContainUntrustedZestContainer(self.zcu, recv_ty)) {
                                         const untrusted_val = try self.buildUntrustedTypeVal(recv_ty, true, 0, 0);
                                         if (!isTrivialDefined(untrusted_val)) {
                                             for (arg_val.origins.slice()) |origin| {
@@ -6276,7 +6746,7 @@ const UninitChecker = struct {
                                 });
                             }
                         }
-                    } else if (typeMayContainUntrustedZestContainer(self.zcu, ret_ty, 0)) {
+                    } else if (typeMayContainUntrustedZestContainer(self.zcu, ret_ty)) {
                         ret_val.is_untrusted_container = true;
                     }
                     if (self.heap_alloc_slots.get(inst)) |slot_idx| {
@@ -6462,7 +6932,7 @@ const UninitChecker = struct {
                             const arg_ref = datas[@backingInt(binst)].pl_op.operand;
                             const a0_ty = air.typeOf(arg_ref, ip);
                             if (!isPoisonOrNone(a0_ty) and a0_ty.zigTypeTag(self.zcu) == .pointer and
-                                typeMayContainOutSlice(self.zcu, a0_ty.childType(self.zcu), 0))
+                                typeMayContainOutSlice(self.zcu, a0_ty.childType(self.zcu)))
                             {
                                 return reportError(
                                     self.zcu,

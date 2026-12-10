@@ -710,6 +710,12 @@ fn runInfraSuite(
         .{ .name = "no_fzest_plain_zig_allows_unsafe", .func = infraNoFzestAllowsUnsafe },
         .{ .name = "zest_file_ignores_fno_zest", .func = infraZestFileIgnoresFnoZest },
         .{ .name = "fzest_multi_module_isolation", .func = infraFzestMultiModuleIsolation },
+        .{ .name = "fzest_cyclic_doubly_linked_list_no_hang", .func = infraFzestCyclicDoublyLinkedListNoHang },
+        .{ .name = "fzest_cyclic_doubly_linked_list_detects_uninit", .func = infraFzestCyclicDoublyLinkedListDetectsUninit },
+        .{ .name = "fzest_cyclic_mutually_recursive_types_no_hang", .func = infraFzestCyclicMutuallyRecursiveTypesNoHang },
+        .{ .name = "fzest_cyclic_mutually_recursive_types_detects_allowzero", .func = infraFzestCyclicMutuallyRecursiveTypesDetectsAllowZero },
+        .{ .name = "fzest_cyclic_bounded_array_no_hang", .func = infraFzestCyclicBoundedArrayNoHang },
+        .{ .name = "fzest_deep_wrapper_does_not_poison_untrusted_memo", .func = infraFzestDeepWrapperNoMemoPoison },
     };
 
     var passed: usize = 0;
@@ -1097,6 +1103,432 @@ fn infraFzestMultiModuleIsolation(_: mem.Allocator, arena: mem.Allocator, io: Io
     if (res.term != .exited or res.term.exited != 0) {
         std.debug.print("stderr:\n{s}\n", .{res.stderr});
         return error.FzestLeakedToDepModule;
+    }
+}
+
+fn assertZestTypeWallClean(arena: mem.Allocator, res: std.process.RunResult, forbid_substring: []const u8) !void {
+    if (res.term != .exited or res.term.exited >= 128 or mem.indexOf(u8, res.stderr, "panic:") != null) {
+        std.debug.print("stderr:\n{s}\n", .{res.stderr});
+        return error.CompilerCrashed;
+    }
+    const parsed = std.json.parseFromSlice(JsonReport, arena, res.stderr, .{ .ignore_unknown_fields = true }) catch |err| {
+        std.debug.print("invalid JSON ({s}):\n{s}\n", .{ @errorName(err), res.stderr });
+        return error.InvalidJson;
+    };
+    const diags = parsed.value.diagnostics;
+    if (diags.len == 0) {
+        std.debug.print("expected zest.core.type_wall diagnostics, got none\n", .{});
+        return error.MissingExpectedTypeWall;
+    }
+    var saw_type_wall = false;
+    for (diags) |d| {
+        if (!mem.startsWith(u8, d.message, "zest.")) {
+            std.debug.print("unexpected non-zest diagnostic: {s}\n", .{d.message});
+            return error.UnexpectedNonZestError;
+        }
+        if (mem.indexOf(u8, d.message, forbid_substring) != null) {
+            std.debug.print("unexpected forbidden diagnostic ({s}): {s}\n", .{ forbid_substring, d.message });
+            return error.UnexpectedForbiddenDiagnostic;
+        }
+        if (mem.startsWith(u8, d.message, "zest.core.type_wall")) {
+            saw_type_wall = true;
+        }
+    }
+    if (!saw_type_wall) {
+        std.debug.print("stderr:\n{s}\n", .{res.stderr});
+        return error.MissingExpectedTypeWall;
+    }
+}
+
+fn infraFzestCyclicDoublyLinkedListNoHang(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    const src = try Dir.path.join(arena, &.{ dir, "cyclic_dll_ok.zig" });
+    try Dir.cwd().writeFile(io, .{
+        .sub_path = src,
+        .data =
+        \\const std = @import("std");
+        \\const Node = struct {
+        \\    prev: ?*Node = null,
+        \\    next: ?*Node = null,
+        \\    data: u32 = 0,
+        \\};
+        \\const List = struct {
+        \\    first: ?*Node = null,
+        \\    last: ?*Node = null,
+        \\    inline fn insertAfter(list: *List, node: *Node, new_node: *Node) void {
+        \\        new_node.prev = node;
+        \\        if (node.next) |next_node| {
+        \\            new_node.next = next_node;
+        \\            next_node.prev = new_node;
+        \\        } else {
+        \\            new_node.next = null;
+        \\            list.last = new_node;
+        \\        }
+        \\        node.next = new_node;
+        \\    }
+        \\    inline fn insertBefore(list: *List, node: *Node, new_node: *Node) void {
+        \\        new_node.next = node;
+        \\        if (node.prev) |prev_node| {
+        \\            new_node.prev = prev_node;
+        \\            prev_node.next = new_node;
+        \\        } else {
+        \\            new_node.prev = null;
+        \\            list.first = new_node;
+        \\        }
+        \\        node.prev = new_node;
+        \\    }
+        \\    inline fn append(list: *List, new_node: *Node) void {
+        \\        if (list.last) |last| {
+        \\            list.insertAfter(last, new_node);
+        \\        } else {
+        \\            list.prepend(new_node);
+        \\        }
+        \\    }
+        \\    inline fn prepend(list: *List, new_node: *Node) void {
+        \\        if (list.first) |first| {
+        \\            list.insertBefore(first, new_node);
+        \\        } else {
+        \\            list.first = new_node;
+        \\            list.last = new_node;
+        \\            new_node.prev = null;
+        \\            new_node.next = null;
+        \\        }
+        \\    }
+        \\    inline fn remove(list: *List, node: *Node) void {
+        \\        if (node.prev) |prev_node| {
+        \\            prev_node.next = node.next;
+        \\        } else {
+        \\            list.first = node.next;
+        \\        }
+        \\        if (node.next) |next_node| {
+        \\            next_node.prev = node.prev;
+        \\        } else {
+        \\            list.last = node.prev;
+        \\        }
+        \\    }
+        \\};
+        \\fn sink(n: ?*Node) u32 {
+        \\    if (n) |p| return p.data;
+        \\    return 0;
+        \\}
+        \\fn buildList() ?*Node {
+        \\    var list: List = .{};
+        \\    var n1: Node = .{ .data = 1 };
+        \\    var n2: Node = .{ .data = 2 };
+        \\    var n3: Node = .{ .data = 3 };
+        \\    var n4: Node = .{ .data = 4 };
+        \\    list.append(&n1);
+        \\    list.append(&n2);
+        \\    list.prepend(&n3);
+        \\    list.insertAfter(&n1, &n4);
+        \\    list.remove(&n2);
+        \\    list.append(&n2);
+        \\    list.remove(&n3);
+        \\    list.prepend(&n3);
+        \\    std.mem.doNotOptimizeAway(sink(list.first));
+        \\    return list.first;
+        \\}
+        \\pub fn main() void {
+        \\    std.mem.doNotOptimizeAway(buildList());
+        \\}
+        \\
+        ,
+    });
+    const res = try std.process.run(arena, io, .{
+        .argv = &.{ compiler, "check", "-fzest", "--error-format=json", "--zig-lib-dir", lib_dir, "--global-cache-dir", global_cache, src },
+        .cwd = .{ .path = dir },
+    });
+    try assertZestTypeWallClean(arena, res, "zest.uninit.");
+}
+
+fn infraFzestCyclicDoublyLinkedListDetectsUninit(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    // Also exercises partial-path precision: `pair.a` (field 0) is initialized and visited
+    // before `pair.b` (field 1, uninitialized) on the same stack slot, ensuring the visited
+    // key distinguishes distinct field paths on the same `alloc_idx`.
+    const src = try Dir.path.join(arena, &.{ dir, "cyclic_dll_uninit.zig" });
+    try Dir.cwd().writeFile(io, .{
+        .sub_path = src,
+        .data =
+        \\const std = @import("std");
+        \\const Pair = struct {
+        \\    a: u32,
+        \\    b: u32,
+        \\};
+        \\const Node = struct {
+        \\    prev: ?*Node = null,
+        \\    next: ?*Node = null,
+        \\    ok_ptr: ?*u32 = null,
+        \\    bad_ptr: ?*u32 = null,
+        \\};
+        \\fn sink(n: *Node) u32 {
+        \\    if (n.next) |nx| {
+        \\        if (nx.bad_ptr) |p| return p.*;
+        \\    }
+        \\    return 0;
+        \\}
+        \\fn buildCyclicWithUninit(out: *?*Node) void {
+        \\    var pair: Pair = .{ .a = 7, .b = undefined };
+        \\    var n1: Node = .{ .ok_ptr = &pair.a };
+        \\    var n2: Node = .{ .bad_ptr = &pair.b };
+        \\    n1.next = &n2;
+        \\    n2.prev = &n1;
+        \\    n2.next = &n1;
+        \\    n1.prev = &n2;
+        \\    std.mem.doNotOptimizeAway(sink(&n1));
+        \\    out.* = &n1;
+        \\}
+        \\pub fn main() void {
+        \\    var slot: ?*Node = null;
+        \\    buildCyclicWithUninit(&slot);
+        \\    std.mem.doNotOptimizeAway(slot);
+        \\}
+        \\
+        ,
+    });
+    const res = try std.process.run(arena, io, .{
+        .argv = &.{ compiler, "check", "-fzest", "--zig-lib-dir", lib_dir, "--global-cache-dir", global_cache, src },
+        .cwd = .{ .path = dir },
+    });
+    if (res.term != .exited or res.term.exited == 0) {
+        std.debug.print("stderr:\n{s}\n", .{res.stderr});
+        return error.ExpectedUninitError;
+    }
+    if (mem.indexOf(u8, res.stderr, "zest.uninit.read") == null) {
+        std.debug.print("stderr:\n{s}\n", .{res.stderr});
+        return error.MissingExpectedUninitReadError;
+    }
+}
+
+fn infraFzestCyclicMutuallyRecursiveTypesNoHang(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    const src = try Dir.path.join(arena, &.{ dir, "cyclic_graph_ok.zig" });
+    try Dir.cwd().writeFile(io, .{
+        .sub_path = src,
+        .data =
+        \\const std = @import("std");
+        \\const A = struct {
+        \\    b0: ?*B = null, b1: ?*B = null, b2: ?*B = null, b3: ?*B = null, b4: ?*B = null,
+        \\    c0: ?*C = null, c1: ?*C = null, c2: ?*C = null, c3: ?*C = null, c4: ?*C = null,
+        \\    ca: ?*const ConstA = null,
+        \\};
+        \\const B = struct {
+        \\    a0: ?*A = null, a1: ?*A = null, a2: ?*A = null, a3: ?*A = null, a4: ?*A = null,
+        \\    c0: ?*C = null, c1: ?*C = null, c2: ?*C = null, c3: ?*C = null, c4: ?*C = null,
+        \\};
+        \\const C = struct {
+        \\    a0: ?*A = null, a1: ?*A = null, a2: ?*A = null, a3: ?*A = null, a4: ?*A = null,
+        \\    b0: ?*B = null, b1: ?*B = null, b2: ?*B = null, b3: ?*B = null, b4: ?*B = null,
+        \\    tag: u32 = 0,
+        \\};
+        \\const ConstA = struct {
+        \\    b0: ?*const ConstB = null, b1: ?*const ConstB = null, b2: ?*const ConstB = null,
+        \\    b3: ?*const ConstB = null, b4: ?*const ConstB = null, b5: ?*const ConstB = null,
+        \\};
+        \\const ConstB = struct {
+        \\    a0: ?*const ConstA = null, a1: ?*const ConstA = null, a2: ?*const ConstA = null,
+        \\    a3: ?*const ConstA = null, a4: ?*const ConstA = null, a5: ?*const ConstA = null,
+        \\    val: u32 = 0,
+        \\};
+        \\comptime {
+        \\    _ = @sizeOf(B);
+        \\    _ = @sizeOf(C);
+        \\    _ = @sizeOf(ConstB);
+        \\}
+        \\fn touch(a: *A, ca: *const ConstA) u32 {
+        \\    var acc: u32 = 0;
+        \\    if (a.c0) |c| acc += c.tag;
+        \\    if (ca.b0) |cb| acc += cb.val;
+        \\    return acc;
+        \\}
+        \\pub fn main() void {
+        \\    var a: A = .{};
+        \\    const ca: ConstA = .{};
+        \\    std.mem.doNotOptimizeAway(touch(&a, &ca));
+        \\}
+        \\
+        ,
+    });
+    const res = try std.process.run(arena, io, .{
+        .argv = &.{ compiler, "check", "-fzest", "--error-format=json", "--zig-lib-dir", lib_dir, "--global-cache-dir", global_cache, src },
+        .cwd = .{ .path = dir },
+    });
+    try assertZestTypeWallClean(arena, res, "allowzero pointers are forbidden");
+}
+
+fn infraFzestCyclicMutuallyRecursiveTypesDetectsAllowZero(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    const src = try Dir.path.join(arena, &.{ dir, "cyclic_graph_allowzero.zig" });
+    try Dir.cwd().writeFile(io, .{
+        .sub_path = src,
+        .data =
+        \\const std = @import("std");
+        \\const A = struct {
+        \\    b0: ?*B = null, b1: ?*B = null, b2: ?*B = null, b3: ?*B = null, b4: ?*B = null,
+        \\    b5: ?*B = null, b6: ?*B = null, b7: ?*B = null, b8: ?*B = null, b9: ?*B = null,
+        \\};
+        \\const B = struct {
+        \\    a0: ?*A = null, a1: ?*A = null, a2: ?*A = null, a3: ?*A = null, a4: ?*A = null,
+        \\    c0: ?*C = null, c1: ?*C = null, c2: ?*C = null, c3: ?*C = null, c4: ?*C = null,
+        \\};
+        \\const C = struct {
+        \\    a0: ?*A = null, a1: ?*A = null, a2: ?*A = null, a3: ?*A = null, a4: ?*A = null,
+        \\    b0: ?*B = null, b1: ?*B = null, b2: ?*B = null, b3: ?*B = null, b4: ?*B = null,
+        \\    bad_ptr: ?*allowzero u8 = null,
+        \\};
+        \\comptime {
+        \\    // Force layout resolution for B and C so typeContainsAllowZeroPtr must walk
+        \\    // the cyclic A <-> B <-> C pointer graph to reach C.bad_ptr.
+        \\    _ = @sizeOf(B);
+        \\    _ = @sizeOf(C);
+        \\}
+        \\fn touch(a: *A) u32 {
+        \\    if (a.b0 != null) return 1;
+        \\    return 0;
+        \\}
+        \\pub fn main() void {
+        \\    var a: A = .{};
+        \\    std.mem.doNotOptimizeAway(touch(&a));
+        \\}
+        \\
+        ,
+    });
+    const res = try std.process.run(arena, io, .{
+        .argv = &.{ compiler, "check", "-fzest", "--zig-lib-dir", lib_dir, "--global-cache-dir", global_cache, src },
+        .cwd = .{ .path = dir },
+    });
+    if (res.term != .exited or res.term.exited == 0) {
+        std.debug.print("stderr:\n{s}\n", .{res.stderr});
+        return error.ExpectedAllowZeroError;
+    }
+    if (mem.indexOf(u8, res.stderr, "zest.raw.ptr_cast: allowzero pointers are forbidden") == null) {
+        std.debug.print("stderr:\n{s}\n", .{res.stderr});
+        return error.MissingAllowZeroError;
+    }
+}
+
+fn infraFzestCyclicBoundedArrayNoHang(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    // 16 self-pointer fields + repeated calls inside a loop stress both
+    // `UninitChecker.untrusted_ptr_memo` and `joinVal`/`valEql` DAG identity short-circuiting.
+    const src = try Dir.path.join(arena, &.{ dir, "cyclic_ba.zig" });
+    try Dir.cwd().writeFile(io, .{
+        .sub_path = src,
+        .data =
+        \\const std = @import("std");
+        \\const CyclicNode = struct {
+        \\    p0: ?*CyclicNode = null,
+        \\    p1: ?*CyclicNode = null,
+        \\    p2: ?*CyclicNode = null,
+        \\    p3: ?*CyclicNode = null,
+        \\    p4: ?*CyclicNode = null,
+        \\    p5: ?*CyclicNode = null,
+        \\    p6: ?*CyclicNode = null,
+        \\    p7: ?*CyclicNode = null,
+        \\    p8: ?*CyclicNode = null,
+        \\    p9: ?*CyclicNode = null,
+        \\    p10: ?*CyclicNode = null,
+        \\    p11: ?*CyclicNode = null,
+        \\    p12: ?*CyclicNode = null,
+        \\    p13: ?*CyclicNode = null,
+        \\    p14: ?*CyclicNode = null,
+        \\    p15: ?*CyclicNode = null,
+        \\    buf: std.zest.BoundedArray(u32, 4) = .{},
+        \\};
+        \\fn touch(n: *CyclicNode) usize {
+        \\    return n.buf.len;
+        \\}
+        \\fn touch2(n: *CyclicNode) usize {
+        \\    return n.buf.len + 1;
+        \\}
+        \\pub fn main() void {
+        \\    var n: CyclicNode = .{};
+        \\    var i: usize = 0;
+        \\    while (i < 4) : (i += 1) {
+        \\        std.mem.doNotOptimizeAway(touch(&n));
+        \\        std.mem.doNotOptimizeAway(touch2(&n));
+        \\    }
+        \\}
+        \\
+        ,
+    });
+    const res = try std.process.run(arena, io, .{
+        .argv = &.{ compiler, "check", "-fzest", "--error-format=json", "--zig-lib-dir", lib_dir, "--global-cache-dir", global_cache, src },
+        .cwd = .{ .path = dir },
+    });
+    try assertZestTypeWallClean(arena, res, "zest.uninit.");
+}
+
+fn infraFzestDeepWrapperNoMemoPoison(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    // Regression test for depth-truncated cache poisoning in `buildUntrustedTypeValMemo`:
+    // `Outer.deep` reaches `*DeepTarget` at depth 30, where traversing `DeepTarget`'s 36
+    // wrapper layers hits `depth >= 64` before reaching `OutSlice`. That truncated result
+    // must NOT poison `untrusted_ptr_memo` for the shallower sibling `Outer.shallow`
+    // (which reaches `OutSlice` at depth ~39), so reading `o.shallow...buf[0]` via an
+    // inlined projection must still catch `zest.uninit.read` with zero non-zest errors.
+    const src = try Dir.path.join(arena, &.{ dir, "deep_memo_poison.zig" });
+    try Dir.cwd().writeFile(io, .{
+        .sub_path = src,
+        .data =
+        \\const std = @import("std");
+        \\fn Wrap(comptime n: usize, comptime Inner: type) type {
+        \\    if (n == 0) return struct { v: Inner };
+        \\    return struct { next: Wrap(n - 1, Inner) };
+        \\}
+        \\inline fn initWrap(comptime n: usize, comptime Inner: type, val: Inner) Wrap(n, Inner) {
+        \\    if (n == 0) return .{ .v = val };
+        \\    return .{ .next = initWrap(n - 1, Inner, val) };
+        \\}
+        \\inline fn unwrapVal(comptime n: usize, comptime Inner: type, w: *const Wrap(n, Inner)) *const Inner {
+        \\    if (n == 0) return &w.v;
+        \\    return unwrapVal(n - 1, Inner, &w.next);
+        \\}
+        \\const DeepTarget = struct {
+        \\    inner: Wrap(36, std.zest.OutSlice(u8)),
+        \\};
+        \\const Outer = struct {
+        \\    deep: Wrap(28, *DeepTarget),
+        \\    shallow: *DeepTarget,
+        \\};
+        \\var g_buf: [4]u8 = .{ 1, 2, 3, 4 };
+        \\var g_target: DeepTarget = .{ .inner = initWrap(36, std.zest.OutSlice(u8), .{ .buf = &g_buf, .pos = 4 }) };
+        \\fn makeOuter() Outer {
+        \\    return .{
+        \\        .deep = initWrap(28, *DeepTarget, &g_target),
+        \\        .shallow = &g_target,
+        \\    };
+        \\}
+        \\fn readShallow() u8 {
+        \\    const o = makeOuter();
+        \\    const os = unwrapVal(36, std.zest.OutSlice(u8), &o.shallow.inner);
+        \\    return os.buf[0];
+        \\}
+        \\pub fn main() void {
+        \\    std.mem.doNotOptimizeAway(readShallow());
+        \\}
+        \\
+        ,
+    });
+    const res = try std.process.run(arena, io, .{
+        .argv = &.{ compiler, "check", "-fzest", "--error-format=json", "--zig-lib-dir", lib_dir, "--global-cache-dir", global_cache, src },
+        .cwd = .{ .path = dir },
+    });
+    if (res.term != .exited or res.term.exited == 0) {
+        std.debug.print("stderr:\n{s}\n", .{res.stderr});
+        return error.ExpectedUninitReadError;
+    }
+    const parsed = std.json.parseFromSlice(JsonReport, arena, res.stderr, .{ .ignore_unknown_fields = true }) catch |err| {
+        std.debug.print("invalid JSON ({s}):\n{s}\n", .{ @errorName(err), res.stderr });
+        return error.InvalidJson;
+    };
+    var saw_uninit = false;
+    for (parsed.value.diagnostics) |d| {
+        if (!mem.startsWith(u8, d.message, "zest.")) {
+            std.debug.print("unexpected non-zest diagnostic: {s}\n", .{d.message});
+            return error.UnexpectedNonZestError;
+        }
+        if (mem.startsWith(u8, d.message, "zest.uninit.read")) {
+            saw_uninit = true;
+        }
+    }
+    if (!saw_uninit) {
+        std.debug.print("stderr:\n{s}\n", .{res.stderr});
+        return error.MissingExpectedUninitReadError;
     }
 }
 

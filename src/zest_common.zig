@@ -284,53 +284,206 @@ pub fn typeCanContainPtrOrSlice(ty: Type, zcu: *const Zcu, depth: u8, opts: PtrC
     }
 }
 
+/// Stack-first visited set for `InternPool.Index` graph traversals over potentially cyclic
+/// pointer-connected Zig type graphs (e.g. `std.Build` / `std.Build.Step`).
+///
+/// Why: Recursive type predicates that follow `.pointer` edges (`typeContainsAllowZeroPtr`,
+/// `typeMayContainOutSlice`, `typeMayContainUntrustedZestContainer`,
+/// `typeCanContainMutablePtrOrSlice`, `typeCanContainScope`) previously relied only on a
+/// fixed recursion depth cap (`16` or `32`). On mutually-recursive structs with branching
+/// pointer fields, that explodes exponentially (`O(b^d)`), hanging compilation or failing
+/// closed on benign cycles.
+///
+/// How: Keeps up to `inline_cap` (`64`) `InternPool.Index` keys in a stack-resident flat
+/// array (zero heap allocations for the common small-type path) and spills to an
+/// `AutoHashMapUnmanaged` backed by `gpa` only when a traversal visits more than
+/// `inline_cap` distinct types. Combined with an iterative worklist (`TypeGraphWalker`),
+/// every reachable type is expanded at most once (`O(V + E)`) with no depth-cutoff
+/// staleness and no call-stack overflow risk.
+pub const TypeVisitedSet = struct {
+    const inline_cap = 64;
+
+    inline_items: [inline_cap]InternPool.Index = undefined,
+    inline_len: u8 = 0,
+    spilled: std.AutoHashMapUnmanaged(InternPool.Index, void) = .empty,
+
+    pub fn deinit(self: *TypeVisitedSet, gpa: Allocator) void {
+        self.spilled.deinit(gpa);
+    }
+
+    /// Inserts `key` if not already present. Returns `true` iff `key` was newly inserted.
+    pub fn insert(self: *TypeVisitedSet, gpa: Allocator, key: InternPool.Index) Allocator.Error!bool {
+        if (self.spilled.capacity() == 0) {
+            for (self.inline_items[0..self.inline_len]) |existing| {
+                if (existing == key) return false;
+            }
+            if (self.inline_len < inline_cap) {
+                self.inline_items[self.inline_len] = key;
+                self.inline_len += 1;
+                return true;
+            }
+            try self.spilled.ensureTotalCapacity(gpa, inline_cap * 2);
+            for (self.inline_items[0..self.inline_len]) |existing| {
+                self.spilled.putAssumeCapacityNoClobber(existing, {});
+            }
+            self.spilled.putAssumeCapacityNoClobber(key, {});
+            return true;
+        }
+        const gop = try self.spilled.getOrPut(gpa, key);
+        return !gop.found_existing;
+    }
+};
+
+/// Compact stack-first LIFO worklist + deduplicating visited set for iterative
+/// `InternPool.Index` graph traversals.
+///
+/// Why: Eliminates both exponential cycle blowup and recursive call-stack overflow on deep
+/// type graphs while avoiding heap allocation for graphs with <= 64 distinct types.
+///
+/// How: `push` inserts `key` into `visited` first and only enqueues newly discovered keys,
+/// bounding total pushes to `|V|` rather than `|E|`.
+pub const TypeGraphWalker = struct {
+    const inline_cap = 64;
+
+    visited: TypeVisitedSet = .{},
+    inline_stack: [inline_cap]InternPool.Index = undefined,
+    inline_len: u8 = 0,
+    spilled_stack: std.ArrayList(InternPool.Index) = .empty,
+
+    pub fn deinit(self: *TypeGraphWalker, gpa: Allocator) void {
+        self.visited.deinit(gpa);
+        self.spilled_stack.deinit(gpa);
+    }
+
+    /// Enqueues `key` if it is non-`.none` and has not been visited yet.
+    pub fn push(self: *TypeGraphWalker, gpa: Allocator, key: InternPool.Index) Allocator.Error!void {
+        if (key == .none) return;
+        if (!try self.visited.insert(gpa, key)) return;
+        if (self.spilled_stack.capacity == 0) {
+            if (self.inline_len < inline_cap) {
+                self.inline_stack[self.inline_len] = key;
+                self.inline_len += 1;
+                return;
+            }
+            try self.spilled_stack.ensureTotalCapacity(gpa, inline_cap * 2);
+            self.spilled_stack.appendSliceAssumeCapacity(self.inline_stack[0..self.inline_len]);
+            self.inline_len = 0;
+            self.spilled_stack.appendAssumeCapacity(key);
+            return;
+        }
+        try self.spilled_stack.append(gpa, key);
+    }
+
+    /// Pops the next unexpanded `InternPool.Index` from the worklist, or `null` when done.
+    pub fn pop(self: *TypeGraphWalker) ?InternPool.Index {
+        if (self.spilled_stack.capacity != 0) {
+            return self.spilled_stack.pop();
+        }
+        if (self.inline_len == 0) return null;
+        self.inline_len -= 1;
+        return self.inline_stack[self.inline_len];
+    }
+};
+
 /// Returns true if `ty` can reach a mutable pointer or slice (including through const pointers).
+///
+/// Why: Core Zest treats `*const T` as deeply readonly only when no mutable pointer/slice is
+/// reachable inside `T`. Following const pointers can form cycles (e.g. `const Node = struct {
+/// next: ?*const Node }`), which must terminate in `O(V + E)` without falsely failing closed
+/// at an arbitrary depth cap.
+///
+/// How: Iterative worklist DFS with `TypeGraphWalker` over unwrapped `InternPool.Index`
+/// nodes. Fails closed (`true`) on unresolved struct/union layouts or allocator OOM.
 pub fn typeCanContainMutablePtrOrSlice(ty: Type, zcu: *const Zcu) bool {
-    return typeCanContainMutablePtrOrSliceDepth(ty, zcu, 0);
+    const root = unwrapOptAndErr(ty, zcu);
+    if (isPoisonOrNone(root)) return false;
+    switch (root.zigTypeTag(zcu)) {
+        .pointer, .array, .vector, .@"struct", .@"union" => {},
+        else => return false,
+    }
+    const ip = &zcu.intern_pool;
+    const gpa = zcu.gpa;
+    var walker: TypeGraphWalker = .{};
+    defer walker.deinit(gpa);
+    walker.push(gpa, root.toIntern()) catch return true;
+
+    while (walker.pop()) |cur_ip| {
+        const u = unwrapOptAndErr(.fromInterned(cur_ip), zcu);
+        if (isPoisonOrNone(u)) continue;
+        switch (u.zigTypeTag(zcu)) {
+            .pointer => {
+                const child = u.childType(zcu);
+                if (isPoisonOrNone(child)) {
+                    if (u.ptrIsMutable(zcu)) return true;
+                    continue;
+                }
+                if (child.zigTypeTag(zcu) == .@"fn") continue;
+                if (u.ptrIsMutable(zcu)) return true;
+                const cu = unwrapOptAndErr(child, zcu);
+                if (!isPoisonOrNone(cu)) {
+                    switch (cu.zigTypeTag(zcu)) {
+                        .pointer, .array, .vector, .@"struct", .@"union" => walker.push(gpa, cu.toIntern()) catch return true,
+                        else => {},
+                    }
+                }
+            },
+            .array, .vector => {
+                const cu = unwrapOptAndErr(u.childType(zcu), zcu);
+                if (!isPoisonOrNone(cu)) {
+                    switch (cu.zigTypeTag(zcu)) {
+                        .pointer, .array, .vector, .@"struct", .@"union" => walker.push(gpa, cu.toIntern()) catch return true,
+                        else => {},
+                    }
+                }
+            },
+            .@"struct" => {
+                if (u.isTuple(zcu)) {
+                    const tuple = ip.indexToKey(u.toIntern()).tuple_type;
+                    for (tuple.types.get(ip)) |fty_ip| {
+                        const fu = unwrapOptAndErr(.fromInterned(fty_ip), zcu);
+                        if (isPoisonOrNone(fu)) continue;
+                        switch (fu.zigTypeTag(zcu)) {
+                            .pointer, .array, .vector, .@"struct", .@"union" => walker.push(gpa, fu.toIntern()) catch return true,
+                            else => {},
+                        }
+                    }
+                    continue;
+                }
+                const st = ip.loadStructType(u.toIntern());
+                if (st.layout == .@"packed") continue;
+                if (!structFieldsAreResolved(st, ip)) return true;
+                for (st.field_types.get(ip)) |fty_ip| {
+                    const fu = unwrapOptAndErr(.fromInterned(fty_ip), zcu);
+                    if (isPoisonOrNone(fu)) continue;
+                    switch (fu.zigTypeTag(zcu)) {
+                        .pointer, .array, .vector, .@"struct", .@"union" => walker.push(gpa, fu.toIntern()) catch return true,
+                        else => {},
+                    }
+                }
+            },
+            .@"union" => {
+                const un = ip.loadUnionType(u.toIntern());
+                if (un.layout == .@"packed") continue;
+                if (!unionFieldsAreResolved(un, ip)) return true;
+                for (un.field_types.get(ip)) |fty_ip| {
+                    const fu = unwrapOptAndErr(.fromInterned(fty_ip), zcu);
+                    if (isPoisonOrNone(fu)) continue;
+                    switch (fu.zigTypeTag(zcu)) {
+                        .pointer, .array, .vector, .@"struct", .@"union" => walker.push(gpa, fu.toIntern()) catch return true,
+                        else => {},
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+    return false;
 }
 
-/// Depth-bounded worker for `typeCanContainMutablePtrOrSlice`.
-pub fn typeCanContainMutablePtrOrSliceDepth(ty: Type, zcu: *const Zcu, depth: u8) bool {
-    const u = unwrapOptAndErr(ty, zcu);
-    if (isPoisonOrNone(u)) return false;
-    if (depth >= 32) return true;
-    const ip = &zcu.intern_pool;
-    return switch (u.zigTypeTag(zcu)) {
-        .pointer => {
-            const child = u.childType(zcu);
-            if (isPoisonOrNone(child)) return u.ptrIsMutable(zcu);
-            if (child.zigTypeTag(zcu) == .@"fn") return false;
-            if (u.ptrIsMutable(zcu)) return true;
-            return typeCanContainMutablePtrOrSliceDepth(child, zcu, depth + 1);
-        },
-        .array, .vector => typeCanContainMutablePtrOrSliceDepth(u.childType(zcu), zcu, depth + 1),
-        .@"struct" => {
-            if (u.isTuple(zcu)) {
-                const tuple = ip.indexToKey(u.toIntern()).tuple_type;
-                for (tuple.types.get(ip)) |fty_ip| {
-                    if (typeCanContainMutablePtrOrSliceDepth(.fromInterned(fty_ip), zcu, depth + 1)) return true;
-                }
-                return false;
-            }
-            const st = ip.loadStructType(u.toIntern());
-            if (st.layout == .@"packed") return false;
-            if (!structFieldsAreResolved(st, ip)) return true;
-            for (st.field_types.get(ip)) |fty_ip| {
-                if (typeCanContainMutablePtrOrSliceDepth(.fromInterned(fty_ip), zcu, depth + 1)) return true;
-            }
-            return false;
-        },
-        .@"union" => {
-            const un = ip.loadUnionType(u.toIntern());
-            if (un.layout == .@"packed") return false;
-            if (!unionFieldsAreResolved(un, ip)) return true;
-            for (un.field_types.get(ip)) |fty_ip| {
-                if (typeCanContainMutablePtrOrSliceDepth(.fromInterned(fty_ip), zcu, depth + 1)) return true;
-            }
-            return false;
-        },
-        else => false,
-    };
+/// Legacy signature wrapper for `typeCanContainMutablePtrOrSlice`; cycle safety is now
+/// handled via `TypeGraphWalker` rather than a fixed recursion depth cap.
+pub fn typeCanContainMutablePtrOrSliceDepth(ty: Type, zcu: *const Zcu, _: u8) bool {
+    return typeCanContainMutablePtrOrSlice(ty, zcu);
 }
 
 /// Returns the aggregate field/element count of `ty` (unwrapping optionals/error unions),
@@ -416,10 +569,10 @@ pub fn isStdZestMutex(ty: Type, zcu: *Zcu, opts: StdZestStructOptions) bool {
     return isStdZestStructType(ty, zcu, "zest.Mutex(", opts);
 }
 
-/// Returns true iff `ty` (recursing through pointers, optionals, error unions,
-/// arrays, vectors, structs, tuples, and unions) is or may contain `std.zest.Scope`.
+/// Returns true iff `ty` (traversing pointers, optionals, error unions, arrays, vectors,
+/// structs, tuples, and unions) is or may contain `std.zest.Scope`.
 ///
-/// Fails closed (`true`) on `opaque` types, unresolved layouts, or depth > 16, while
+/// Fails closed (`true`) on `opaque` types, unresolved layouts, or allocator OOM, while
 /// explicitly excluding `std.mem.Allocator` (whose internal `*anyopaque` context cannot
 /// spawn scoped threads capturing caller borrows).
 ///
@@ -427,10 +580,11 @@ pub fn isStdZestMutex(ty: Type, zcu: *Zcu, opts: StdZestStructOptions) bool {
 /// may spawn a worker thread on the caller's scope that captures another pointer argument
 /// past the callee's return until `scope.waitAll()` / `scope.deinit()`. Such calls MUST NOT
 /// have their pointer arguments marked `nocapture`.
-pub fn typeCanContainScope(ty: Type, zcu: *Zcu, depth: u8) bool {
-    if (depth > 16) return true;
+///
+/// How: Uses iterative `TypeGraphWalker` DFS so cyclic pointer graphs terminate in
+/// `O(V + E)` without exponential blowup or false-positive depth-cutoff failures.
+pub fn typeCanContainScope(ty: Type, zcu: *Zcu, _: u8) bool {
     if (isPoisonOrNone(ty)) return false;
-    const ip = &zcu.intern_pool;
     switch (ty.zigTypeTag(zcu)) {
         .@"opaque" => return true,
         .int,
@@ -447,58 +601,86 @@ pub fn typeCanContainScope(ty: Type, zcu: *Zcu, depth: u8) bool {
         .enum_literal,
         .type,
         => return false,
-        .pointer => {
-            const child = ty.childType(zcu);
-            if (isPoisonOrNone(child)) return true;
-            if (child.zigTypeTag(zcu) == .@"fn") return false;
-            return typeCanContainScope(child, zcu, depth + 1);
-        },
-        .optional => return typeCanContainScope(ty.optionalChild(zcu), zcu, depth + 1),
-        .error_union => return typeCanContainScope(ty.errorUnionPayload(zcu), zcu, depth + 1),
-        .array, .vector => return typeCanContainScope(ty.childType(zcu), zcu, depth + 1),
-        .@"struct" => {
-            if (isStdZestScope(ty, zcu)) return true;
-            if (isMemAllocatorType(ty, zcu)) return false;
-            if (ty.isTuple(zcu)) {
-                const tuple = ip.indexToKey(ty.toIntern()).tuple_type;
-                for (tuple.types.get(ip)) |fty_ip| {
-                    if (typeCanContainScope(.fromInterned(fty_ip), zcu, depth + 1)) return true;
-                }
-                return false;
-            }
-            const st = ip.loadStructType(ty.toIntern());
-            if (st.layout == .@"packed") {
-                if (!st.want_layout) return true;
-                for (st.field_types.get(ip)) |fty_ip| {
-                    if (fty_ip == .none) return true;
-                    if (typeCanContainScope(.fromInterned(fty_ip), zcu, depth + 1)) return true;
-                }
-                return false;
-            }
-            if (!structFieldsAreResolved(st, ip)) return true;
-            for (st.field_types.get(ip)) |fty_ip| {
-                if (typeCanContainScope(.fromInterned(fty_ip), zcu, depth + 1)) return true;
-            }
-            return false;
-        },
-        .@"union" => {
-            const un = ip.loadUnionType(ty.toIntern());
-            if (un.layout == .@"packed") {
-                if (!un.want_layout) return true;
-                for (un.field_types.get(ip)) |fty_ip| {
-                    if (fty_ip == .none) return true;
-                    if (typeCanContainScope(.fromInterned(fty_ip), zcu, depth + 1)) return true;
-                }
-                return false;
-            }
-            if (!unionFieldsAreResolved(un, ip)) return true;
-            for (un.field_types.get(ip)) |fty_ip| {
-                if (typeCanContainScope(.fromInterned(fty_ip), zcu, depth + 1)) return true;
-            }
-            return false;
-        },
+        .pointer, .optional, .error_union, .array, .vector, .@"struct", .@"union" => {},
         else => return true,
     }
+    const ip = &zcu.intern_pool;
+    const gpa = zcu.gpa;
+    var walker: TypeGraphWalker = .{};
+    defer walker.deinit(gpa);
+    walker.push(gpa, ty.toIntern()) catch return true;
+
+    while (walker.pop()) |cur_ip| {
+        const cur: Type = .fromInterned(cur_ip);
+        if (isPoisonOrNone(cur)) continue;
+        switch (cur.zigTypeTag(zcu)) {
+            .@"opaque" => return true,
+            .int,
+            .float,
+            .bool,
+            .@"enum",
+            .error_set,
+            .void,
+            .noreturn,
+            .null,
+            .undefined,
+            .comptime_int,
+            .comptime_float,
+            .enum_literal,
+            .type,
+            => continue,
+            .pointer => {
+                const child = cur.childType(zcu);
+                if (isPoisonOrNone(child)) return true;
+                if (child.zigTypeTag(zcu) == .@"fn") continue;
+                walker.push(gpa, child.toIntern()) catch return true;
+            },
+            .optional => walker.push(gpa, cur.optionalChild(zcu).toIntern()) catch return true,
+            .error_union => walker.push(gpa, cur.errorUnionPayload(zcu).toIntern()) catch return true,
+            .array, .vector => walker.push(gpa, cur.childType(zcu).toIntern()) catch return true,
+            .@"struct" => {
+                if (isStdZestScope(cur, zcu)) return true;
+                if (isMemAllocatorType(cur, zcu)) continue;
+                if (cur.isTuple(zcu)) {
+                    const tuple = ip.indexToKey(cur_ip).tuple_type;
+                    for (tuple.types.get(ip)) |fty_ip| {
+                        walker.push(gpa, fty_ip) catch return true;
+                    }
+                    continue;
+                }
+                const st = ip.loadStructType(cur_ip);
+                if (st.layout == .@"packed") {
+                    if (!st.want_layout) return true;
+                    for (st.field_types.get(ip)) |fty_ip| {
+                        if (fty_ip == .none) return true;
+                        walker.push(gpa, fty_ip) catch return true;
+                    }
+                    continue;
+                }
+                if (!structFieldsAreResolved(st, ip)) return true;
+                for (st.field_types.get(ip)) |fty_ip| {
+                    walker.push(gpa, fty_ip) catch return true;
+                }
+            },
+            .@"union" => {
+                const un = ip.loadUnionType(cur_ip);
+                if (un.layout == .@"packed") {
+                    if (!un.want_layout) return true;
+                    for (un.field_types.get(ip)) |fty_ip| {
+                        if (fty_ip == .none) return true;
+                        walker.push(gpa, fty_ip) catch return true;
+                    }
+                    continue;
+                }
+                if (!unionFieldsAreResolved(un, ip)) return true;
+                for (un.field_types.get(ip)) |fty_ip| {
+                    walker.push(gpa, fty_ip) catch return true;
+                }
+            },
+            else => return true,
+        }
+    }
+    return false;
 }
 
 /// Returns true iff `ty` (and every value-embedded field/element up to depth 16) is free
