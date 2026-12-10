@@ -132,8 +132,10 @@ pub const Node = extern union {
 
         /// @intCast(operand)
         int_cast,
-        /// @enumFromInt(operand)
+        /// @fromBackingInt(operand)
         enum_from_int,
+        /// @backingInt(operand) — extracts the integer tag of a promoted native Zig enum.
+        int_from_enum,
         /// @constCast(operand)
         const_cast,
         /// @volatileCast(operand)
@@ -350,6 +352,7 @@ pub const Node = extern union {
                 .ptr_cast,
                 .int_cast,
                 .enum_from_int,
+                .int_from_enum,
                 .const_cast,
                 .volatile_cast,
                 .splat,
@@ -1174,6 +1177,7 @@ fn scanPreambleNode(usage: *PreambleUsage, node: Node) void {
         .ptr_cast,
         .int_cast,
         .enum_from_int,
+        .int_from_enum,
         .const_cast,
         .volatile_cast,
         .splat,
@@ -2214,6 +2218,10 @@ fn renderNode(c: *Context, node: Node) Allocator.Error!NodeIndex {
         .enum_from_int => {
             const payload = node.castTag(.enum_from_int).?.data;
             return renderBuiltinCall(c, "@fromBackingInt", &.{payload});
+        },
+        .int_from_enum => {
+            const payload = node.castTag(.int_from_enum).?.data;
+            return renderBuiltinCall(c, "@backingInt", &.{payload});
         },
         .memcpy_builtin => {
             const payload = node.castTag(.memcpy_builtin).?.data;
@@ -3668,6 +3676,7 @@ fn renderNodeGrouped(c: *Context, node: Node) !NodeIndex {
         .rem,
         .int_cast,
         .enum_from_int,
+        .int_from_enum,
         .memcpy_builtin,
         .memmove_builtin,
         .memset_builtin,

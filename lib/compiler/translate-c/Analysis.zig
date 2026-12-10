@@ -6135,12 +6135,24 @@ const TuWalker = struct {
         }
     }
 
+    /// Walks a C boolean condition expression (`if`, `while`, `do-while`, `for`,
+    /// `!`, `&&`, `||`, ternary `cond`).
+    ///
+    /// - Pointer expressions record `.null_checked` for optional refinement.
+    /// - Candidate native enum expressions (`if (get_status())`, `if (st)`,
+    ///   `if (!h->st)`) are walked via `walkExpectedEnumExpr` so they stay
+    ///   promoted to native Zig enums; `Translator.finishBoolExpr` lowers them
+    ///   to `@backingInt(expr) != 0` (and `!expr` folds to `== 0`). Because C
+    ///   enumerator constants (`VP8_STATUS_OK`) have type `int` rather than the
+    ///   enum type, bare constants still fall through and disqualify as before.
     fn walkBoolCond(w: *TuWalker, cond: Node.Index) mem.Allocator.Error!void {
         if (w.unwrapPtrRef(cond, false)) |ref| {
             if (w.getUsagePtr(ref)) |u| {
                 u.null_checked = true;
             }
             try w.walkPtrRefBase(cond, false);
+        } else if (w.candidateEnumIdx(cond.qt(w.tree))) |e_idx| {
+            try w.walkExpectedEnumExpr(cond, e_idx);
         } else {
             if (!cond.qt(w.tree).isPointer(w.comp) and !w.in_array_index) {
                 w.markLengthRoleInExpr(cond);
@@ -6456,8 +6468,14 @@ const TuWalker = struct {
                     if (w.isStringLiteralArg(cur)) {
                         break :blk expected_elem.@"const";
                     }
-                    const arr_ty = c.operand.qt(w.tree).get(w.comp, .array) orelse break :blk false;
-                    if (!expected_elem.@"const" and arr_ty.elem.@"const") break :blk false;
+                    const arr_qt = c.operand.qt(w.tree);
+                    const arr_ty = arr_qt.get(w.comp, .array) orelse break :blk false;
+                    // Reject mutable-slice refinement if the source array carries
+                    // `const` or `volatile` on either the outer array (e.g. a field
+                    // of a `const`/`volatile` struct) or any nested element type
+                    // (C99 §6.7.3p8) while the callee parameter omits it.
+                    if (!isArrayOrElemConst(w.comp, expected_elem) and isArrayOrElemConst(w.comp, arr_qt)) break :blk false;
+                    if (!isArrayOrElemVolatile(w.comp, expected_elem) and isArrayOrElemVolatile(w.comp, arr_qt)) break :blk false;
                     break :blk arr_ty.elem.unqualified().eql(expected_elem.unqualified(), w.comp);
                 },
                 .bitcast => blk: {
@@ -7711,4 +7729,32 @@ fn isLenGuardedByNonNull(
         }
     }
     return true;
+}
+
+/// Returns true if `qt` or any nested array element type of `qt` is `const`.
+///
+/// Per C99 §6.7.3p8, qualifiers on an array type attach to its element type,
+/// while member access on a `const`-qualified struct places `const` on the
+/// outer array `QualType`. Walking both levels ensures Zig pointer/slice types
+/// (which carry `const` on the pointer rather than on `[N]T`) stay consistent.
+pub fn isArrayOrElemConst(comp: *const aro.Compilation, qt: aro.QualType) bool {
+    var cur = qt;
+    while (true) {
+        if (cur.@"const") return true;
+        if (cur.get(comp, .array)) |arr| {
+            cur = arr.elem;
+        } else return false;
+    }
+}
+
+/// Returns true if `qt` or any nested array element type of `qt` is `volatile`.
+/// Mirrors `isArrayOrElemConst` for `volatile` propagation onto Zig pointers.
+pub fn isArrayOrElemVolatile(comp: *const aro.Compilation, qt: aro.QualType) bool {
+    var cur = qt;
+    while (true) {
+        if (cur.@"volatile") return true;
+        if (cur.get(comp, .array)) |arr| {
+            cur = arr.elem;
+        } else return false;
+    }
 }

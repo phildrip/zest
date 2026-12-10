@@ -5017,3 +5017,311 @@ test "vwl r1: finding 8 - GNU binary conditional with string literal LHS coerces
     try testing.expect(std.mem.indexOf(u8, out[p2..], "@as([*c]u8, @constCast(\"a\"))") != null);
     try testing.expect(std.mem.indexOf(u8, out[p2..], "@as([*c]u8, @constCast(\"bb\"))") != null);
 }
+
+test "zest-34a: const-struct array-field decay preserves const in variadic, pointer, nested, 2D, and volatile accesses" {
+    const c_src =
+        \\extern int snprintf(char *buf, unsigned long n, const char *fmt, ...);
+        \\extern int puts(const char *s);
+        \\extern void take_mut(char *s);
+        \\struct GenAssoc {
+        \\    char type[16];
+        \\    char memreader[20];
+        \\};
+        \\struct Outer {
+        \\    struct GenAssoc inner;
+        \\    struct {
+        \\        char anon_buf[12];
+        \\    };
+        \\    char matrix[2][16];
+        \\};
+        \\static const struct GenAssoc assoc[] = { { "a", "b" } };
+        \\static const struct Outer g_outer = { { "c", "d" }, { "e" }, { "f", "g" } };
+        \\static volatile struct GenAssoc g_vol = { "v", "w" };
+        \\
+        \\int fmt_variadic(char *buf, unsigned long n, int i) {
+        \\    return snprintf(buf, n, "%s", assoc[i].memreader);
+        \\}
+        \\int call_const_arg(int i) {
+        \\    return puts(assoc[i].memreader);
+        \\}
+        \\int fmt_const_ptr(char *buf, unsigned long n, const struct GenAssoc *p) {
+        \\    return snprintf(buf, n, "%s", p->memreader);
+        \\}
+        \\int fmt_nested_and_anon(char *buf, unsigned long n, int row) {
+        \\    return snprintf(buf, n, "%s %s %s", g_outer.inner.memreader, g_outer.anon_buf, g_outer.matrix[row]);
+        \\}
+        \\void call_mut_discards_const(int i) {
+        \\    take_mut(assoc[i].memreader);
+        \\}
+        \\char *explicit_cast_discards_const(int i) {
+        \\    return (char *)assoc[i].memreader;
+        \\}
+        \\volatile char *volatile_struct_field(void) {
+        \\    return g_vol.memreader;
+        \\}
+        \\int fmt_volatile_variadic(char *buf, unsigned long n) {
+        \\    return snprintf(buf, n, "%p", g_vol.memreader);
+        \\}
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    const p_var = std.mem.indexOf(u8, out, "fn fmt_variadic(") orelse return error.MissingFmtVariadic;
+    const p_const_arg = std.mem.indexOf(u8, out, "fn call_const_arg(") orelse return error.MissingCallConstArg;
+    const p_ptr = std.mem.indexOf(u8, out, "fn fmt_const_ptr(") orelse return error.MissingFmtConstPtr;
+    const p_nested = std.mem.indexOf(u8, out, "fn fmt_nested_and_anon(") orelse return error.MissingFmtNested;
+    const p_mut = std.mem.indexOf(u8, out, "fn call_mut_discards_const(") orelse return error.MissingCallMut;
+    const p_explicit = std.mem.indexOf(u8, out, "fn explicit_cast_discards_const(") orelse return error.MissingExplicit;
+    const p_vol = std.mem.indexOf(u8, out, "fn volatile_struct_field(") orelse return error.MissingVol;
+    const p_vol_var = std.mem.indexOf(u8, out, "fn fmt_volatile_variadic(") orelse return error.MissingVolVar;
+
+    // Variadic arg: must decay to `[*c]const u8`, never non-const `[*c]u8` or `@constCast`.
+    try testing.expect(std.mem.indexOf(u8, out[p_var..p_const_arg], "@as([*c]const u8, @ptrCast(@alignCast(&assoc[") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p_var..p_const_arg], "@as([*c]u8,") == null);
+    try testing.expect(std.mem.indexOf(u8, out[p_var..p_const_arg], "@constCast") == null);
+
+    // Regular `const char *` arg: RLS infers `[*c]const u8` directly with no non-const intermediate or `@constCast`.
+    try testing.expect(std.mem.indexOf(u8, out[p_const_arg..p_ptr], "puts(@ptrCast(@alignCast(&assoc[") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p_const_arg..p_ptr], "@as([*c]u8,") == null);
+    try testing.expect(std.mem.indexOf(u8, out[p_const_arg..p_ptr], "@constCast") == null);
+
+    // Const struct pointer `p->memreader`: decays to `[*c]const u8`.
+    try testing.expect(std.mem.indexOf(u8, out[p_ptr..p_nested], "@as([*c]const u8, @ptrCast(@alignCast(&p") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p_ptr..p_nested], "@as([*c]u8,") == null);
+
+    // Nested struct, anonymous inner struct, and 2D array member all preserve `const`.
+    try testing.expect(std.mem.indexOf(u8, out[p_nested..p_mut], "@as([*c]u8,") == null);
+    try testing.expect(std.mem.indexOf(u8, out[p_nested..p_mut], "@as([*c]const u8, @ptrCast(@alignCast(&g_outer.inner.memreader)))") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p_nested..p_mut], "@as([*c]const u8, @ptrCast(@alignCast(&g_outer.unnamed_0.anon_buf)))") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p_nested..p_mut], "@as([*c]const u8, @ptrCast(@alignCast(&g_outer.matrix[") != null);
+
+    // Implicit and explicit const-discarding uses must emit `@constCast` rather than invalid `@ptrCast`.
+    try testing.expect(std.mem.indexOf(u8, out[p_mut..p_explicit], "@constCast(") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p_explicit..p_vol], "@constCast(") != null);
+
+    // Volatile struct member decay preserves `volatile` both via RLS return and explicit variadic `@as`.
+    try testing.expect(std.mem.indexOf(u8, out[p_vol..p_vol_var], "return @ptrCast(@alignCast(&g_vol.memreader));") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p_vol_var..], "@as([*c]volatile u8, @ptrCast(@alignCast(&g_vol.memreader)))") != null);
+
+    // Non-idiomatic mode must also preserve `const` on const-struct array-field decay.
+    const raw_out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = false });
+    defer testing.allocator.free(raw_out);
+    const p_raw_var = std.mem.indexOf(u8, raw_out, "fn fmt_variadic(") orelse return error.MissingRawFmtVariadic;
+    const p_raw_const_arg = std.mem.indexOf(u8, raw_out, "fn call_const_arg(") orelse return error.MissingRawCallConstArg;
+    try testing.expect(std.mem.indexOf(u8, raw_out[p_raw_var..p_raw_const_arg], "@as([*c]const u8, @ptrCast(@alignCast(&assoc[") != null);
+    try testing.expect(std.mem.indexOf(u8, raw_out[p_raw_var..p_raw_const_arg], "@as([*c]u8,") == null);
+}
+
+test "zest-34a: idiomatic implicit native enum-to-bool conditions use @backingInt" {
+    const c_src =
+        \\typedef enum { VP8_STATUS_OK = 0, VP8_STATUS_ERR = 1 } VP8StatusCode;
+        \\extern VP8StatusCode get_status(void);
+        \\struct Holder { VP8StatusCode st; };
+        \\
+        \\int check_if(void) {
+        \\    if (get_status()) return 1;
+        \\    return 0;
+        \\}
+        \\int check_not(void) {
+        \\    if (!get_status()) return 1;
+        \\    return 0;
+        \\}
+        \\int check_double_not(void) {
+        \\    if (!!get_status()) return 1;
+        \\    return 0;
+        \\}
+        \\int check_while(void) {
+        \\    int n = 0;
+        \\    while (get_status()) {
+        \\        n += 1;
+        \\        if (n > 3) break;
+        \\    }
+        \\    return n;
+        \\}
+        \\int check_do_while(void) {
+        \\    int n = 0;
+        \\    do {
+        \\        n += 1;
+        \\    } while (get_status() && n < 3);
+        \\    return n;
+        \\}
+        \\int check_logical_and_ternary(int x) {
+        \\    int a = (get_status() && x) ? 10 : 20;
+        \\    int b = get_status() ? 1 : 2;
+        \\    return a + b;
+        \\}
+        \\int check_var_and_field(VP8StatusCode st, const struct Holder *h) {
+        \\    if (st) return 1;
+        \\    if (!h->st) return 2;
+        \\    return 0;
+        \\}
+        \\int check_assign_in_if(void) {
+        \\    VP8StatusCode st;
+        \\    if ((st = get_status())) return 1;
+        \\    return 0;
+        \\}
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    // VP8StatusCode must remain a promoted native Zig enum.
+    try testing.expect(std.mem.indexOf(u8, out, "pub const VP8StatusCode = enum(c_uint)") != null);
+    // Must never compare a native Zig enum directly against `0`.
+    try testing.expect(std.mem.indexOf(u8, out, "get_status() != 0") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "get_status() == 0") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "st != 0") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "st == 0") == null);
+
+    const p_if = std.mem.indexOf(u8, out, "fn check_if(") orelse return error.MissingCheckIf;
+    const p_not = std.mem.indexOf(u8, out, "fn check_not(") orelse return error.MissingCheckNot;
+    const p_dnot = std.mem.indexOf(u8, out, "fn check_double_not(") orelse return error.MissingCheckDNot;
+    const p_while = std.mem.indexOf(u8, out, "fn check_while(") orelse return error.MissingCheckWhile;
+    const p_do = std.mem.indexOf(u8, out, "fn check_do_while(") orelse return error.MissingCheckDo;
+    const p_log = std.mem.indexOf(u8, out, "fn check_logical_and_ternary(") orelse return error.MissingCheckLog;
+    const p_var = std.mem.indexOf(u8, out, "fn check_var_and_field(") orelse return error.MissingCheckVar;
+    const p_asgn = std.mem.indexOf(u8, out, "fn check_assign_in_if(") orelse return error.MissingCheckAsgn;
+
+    try testing.expect(std.mem.indexOf(u8, out[p_if..p_not], "if (@backingInt(get_status()) != 0)") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p_not..p_dnot], "if (@backingInt(get_status()) == 0)") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p_dnot..p_while], "if (@backingInt(get_status()) != 0)") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p_while..p_do], "while (@backingInt(get_status()) != 0)") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p_do..p_log], "@backingInt(get_status()) != 0") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p_log..p_var], "@backingInt(get_status()) != 0") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p_var..p_asgn], "if (@backingInt(st) != 0)") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p_var..p_asgn], "if (@backingInt(h.st) == 0)") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p_asgn..], "@backingInt(") != null);
+}
+
+test "zest-34a: explicit enum == 0 and enum != 0 safely fall back to integer enum" {
+    const c_src =
+        \\typedef enum { VP8_STATUS_OK = 0, VP8_STATUS_ERR = 1 } VP8StatusCode;
+        \\extern VP8StatusCode get_status(void);
+        \\int check_eq_zero(void) {
+        \\    if (get_status() == 0) return 0;
+        \\    if (get_status() != 0) return 1;
+        \\    return 2;
+        \\}
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    // Comparing an enum directly against integer `0` disqualifies native enum lifting.
+    try testing.expect(std.mem.indexOf(u8, out, "pub const VP8StatusCode = enum(") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "get_status() == 0") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "get_status() != 0") != null);
+}
+
+test "zest-34a r1: finding 1 - pointer-to-const/volatile-array types, incomplete 2D arrays, slice const guard, and mutable pointee" {
+    const c_src =
+        \\typedef unsigned long size_t;
+        \\struct S {
+        \\    char buf[20];
+        \\    char matrix[2][16];
+        \\};
+        \\struct PtrHolder {
+        \\    int *p;
+        \\};
+        \\static const struct S g_s = { "hello", { "r0", "r1" } };
+        \\static volatile struct S g_vs = { "vol", { "v0", "v1" } };
+        \\extern const char g_ext_rows[][16];
+        \\extern volatile char g_ext_vol_rows[][16];
+        \\
+        \\const char (*get_buf_ptr(void))[20] {
+        \\    return &g_s.buf;
+        \\}
+        \\const char (*get_matrix(void))[16] {
+        \\    return g_s.matrix;
+        \\}
+        \\volatile char (*get_vol_buf_ptr(void))[20] {
+        \\    return &g_vs.buf;
+        \\}
+        \\volatile char (*get_vol_matrix(void))[16] {
+        \\    return g_vs.matrix;
+        \\}
+        \\static char read_row(const char (*row)[16]) {
+        \\    return (*row)[0];
+        \\}
+        \\char call_read_row(void) {
+        \\    return read_row(&g_s.matrix[0]);
+        \\}
+        \\static void fill_mut(char *p, size_t n) {
+        \\    for (size_t i = 0; i < n; ++i) p[i] = 'x';
+        \\}
+        \\void pass_const_struct_buf_to_mut_slice_candidate(void) {
+        \\    fill_mut(g_s.buf, 4);
+        \\}
+        \\static int sum_rows(const char (*rows)[16], size_t n) {
+        \\    int acc = 0;
+        \\    for (size_t i = 0; i < n; ++i) acc += rows[i][0];
+        \\    return acc;
+        \\}
+        \\int call_sum_rows(void) {
+        \\    return sum_rows(g_s.matrix, 2);
+        \\}
+        \\void write_thru_const_holder(const struct PtrHolder h) {
+        \\    *h.p = 42;
+        \\}
+        \\char use_ext_rows(int i) {
+        \\    return g_ext_rows[i][0] + g_ext_vol_rows[i][0];
+        \\}
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    // Pointers to const/volatile arrays must carry `const`/`volatile` on the Zig pointer.
+    try testing.expect(std.mem.indexOf(u8, out, "pub fn get_buf_ptr() [*c]const [20]u8") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "pub fn get_matrix() [*c]const [16]u8") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "pub fn get_vol_buf_ptr() [*c]volatile [20]u8") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "pub fn get_vol_matrix() [*c]volatile [16]u8") != null);
+
+    // Extern incomplete 2D arrays must preserve nested element `const`/`volatile`.
+    try testing.expect(std.mem.indexOf(u8, out, "pub const g_ext_rows: [*c]const [16]u8 = @extern([*c]const [16]u8,") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "pub const g_ext_vol_rows: [*c]volatile [16]u8 = @extern([*c]volatile [16]u8,") != null);
+
+    // Refined single pointer and slice of const arrays must emit `*const [16]u8` and `[]const [16]u8`.
+    try testing.expect(std.mem.indexOf(u8, out, "fn read_row(row: *const [16]u8)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "fn sum_rows(rows: []const [16]u8)") != null);
+
+    // Passing const-struct array field `g_s.buf` to mutable `fill_mut` must go through
+    // `@constCast(...)` and never slice `&g_s.buf` directly as mutable `[]u8`.
+    const p_pass = std.mem.indexOf(u8, out, "fn pass_const_struct_buf_to_mut_slice_candidate(") orelse return error.MissingPass;
+    const p_sum = std.mem.indexOf(u8, out, "fn sum_rows(") orelse return error.MissingSum;
+    try testing.expect(std.mem.indexOf(u8, out[p_pass..p_sum], "@constCast(") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p_pass..p_sum], "g_s.buf[0..4]") == null);
+
+    // `const struct PtrHolder` makes `h.p` a const pointer to MUTABLE `int`, so `*h.p = 42` compiles cleanly.
+    const p_holder = std.mem.indexOf(u8, out, "fn write_thru_const_holder(") orelse return error.MissingHolder;
+    const p_ext = std.mem.indexOf(u8, out, "fn use_ext_rows(") orelse return error.MissingExt;
+    try testing.expect(std.mem.indexOf(u8, out[p_holder..p_ext], "= 42;") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p_holder..p_ext], "@constCast") == null);
+}
+
+test "zest-34a r1: finding 2 - signed native enum assignment and ternary in bool conditions keep concrete enum type" {
+    const c_src =
+        \\typedef enum { ERR_NEG = -1, ERR_OK = 0, ERR_POS = 1 } SignedStatus;
+        \\
+        \\int check_signed_assign(int flag) {
+        \\    SignedStatus st = ERR_OK;
+        \\    if ((st = ERR_OK)) return 1;
+        \\    if (!(st = ERR_POS)) return 2;
+        \\    if (flag ? (st = ERR_OK) : ERR_POS) return 3;
+        \\    if ((st = (flag ? ERR_OK : ERR_POS))) return 4;
+        \\    return 0;
+        \\}
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    try testing.expect(std.mem.indexOf(u8, out, "pub const SignedStatus = enum(c_int)") != null);
+    // Must NEVER emit untyped `const tmp = .ok;` or `const tmp = .pos;` inside `@backingInt(blk: { ... })`.
+    try testing.expect(std.mem.indexOf(u8, out, "const tmp = .ok;") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "const tmp = .pos;") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "const tmp = @as(SignedStatus, .ok);") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "const tmp = @as(SignedStatus, .pos);") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "const tmp = @as(SignedStatus, if (flag != 0) .ok else .pos);") != null);
+}
