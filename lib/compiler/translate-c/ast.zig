@@ -168,6 +168,10 @@ pub const Node = extern union {
         rem,
         /// @shuffle(type, a, b, mask)
         shuffle,
+        /// @select(type, pred, a, b)
+        select,
+        /// @splat(operand)
+        splat,
         /// @extern(ty, .{ .name = n })
         builtin_extern,
 
@@ -343,6 +347,7 @@ pub const Node = extern union {
                 .enum_from_int,
                 .const_cast,
                 .volatile_cast,
+                .splat,
                 .byte_swap,
                 .clz,
                 .ctz,
@@ -455,6 +460,7 @@ pub const Node = extern union {
                 .string_slice => Payload.StringSlice,
                 .slice_expr => Payload.SliceExpr,
                 .shuffle => Payload.Shuffle,
+                .select => Payload.Select,
                 .builtin_extern => Payload.Extern,
                 .helper_call => Payload.HelperCall,
                 .helper_ref => Payload.HelperRef,
@@ -977,6 +983,18 @@ pub const Payload = struct {
         },
     };
 
+    /// Payload for `@select(element_type, pred, a, b)` used to lower C SIMD
+    /// vector comparisons to integer lane masks (all-1s for true, 0 for false).
+    pub const Select = struct {
+        base: Payload,
+        data: struct {
+            element_type: Node,
+            pred: Node,
+            a: Node,
+            b: Node,
+        },
+    };
+
     pub const Extern = struct {
         base: Payload,
         data: struct {
@@ -1139,6 +1157,7 @@ fn scanPreambleNode(usage: *PreambleUsage, node: Node) void {
         .enum_from_int,
         .const_cast,
         .volatile_cast,
+        .splat,
         .byte_swap,
         .clz,
         .ctz,
@@ -1354,6 +1373,13 @@ fn scanPreambleNode(usage: *PreambleUsage, node: Node) void {
             scanPreambleNode(usage, payload.a);
             scanPreambleNode(usage, payload.b);
             scanPreambleNode(usage, payload.mask_vector);
+        },
+        .select => {
+            const payload = node.castTag(.select).?.data;
+            scanPreambleNode(usage, payload.element_type);
+            scanPreambleNode(usage, payload.pred);
+            scanPreambleNode(usage, payload.a);
+            scanPreambleNode(usage, payload.b);
         },
         .builtin_extern => {
             const payload = node.castTag(.builtin_extern).?.data;
@@ -2271,6 +2297,19 @@ fn renderNode(c: *Context, node: Node) Allocator.Error!NodeIndex {
                 payload.b,
                 payload.mask_vector,
             });
+        },
+        .select => {
+            const payload = node.castTag(.select).?.data;
+            return renderBuiltinCall(c, "@select", &.{
+                payload.element_type,
+                payload.pred,
+                payload.a,
+                payload.b,
+            });
+        },
+        .splat => {
+            const payload = node.castTag(.splat).?.data;
+            return renderBuiltinCall(c, "@splat", &.{payload});
         },
         .builtin_extern => {
             const payload = node.castTag(.builtin_extern).?.data;
@@ -3629,6 +3668,8 @@ fn renderNodeGrouped(c: *Context, node: Node) !NodeIndex {
         .int_from_bool,
         .div_exact,
         .shuffle,
+        .select,
+        .splat,
         .builtin_extern,
         .wrapped_local,
         .helper_call,

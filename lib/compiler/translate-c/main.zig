@@ -109,6 +109,8 @@ pub const usage =
     \\  -fidiomatic                 Emit cleaner, more idiomatic Zig code
     \\  -fno-idiomatic              (default) Emit standard C-compatible Zig code
     \\  --idiomatic                 Alias for -fidiomatic
+    \\  -fexport-abi                Export external-linkage C symbols with C ABI (even under -fidiomatic)
+    \\  -fno-export-abi             (default) Do not force C ABI symbol exports
     \\  -fstrict-flex-arrays=<n>    Control when to treat a trailing array as a flexible array member (default: 2)
     \\                                0: any trailing array
     \\                                1: size [0]/[1]/[]
@@ -136,6 +138,7 @@ fn translate(
     var keep_macro_literals = true;
     var default_init = true;
     var idiomatic = false;
+    var export_abi = false;
     var strict_flex_arrays: Translator.StrictFlexArraysLevel = .@"2";
     var target_query: std.Target.Query = .{};
     var link_libc = false;
@@ -192,6 +195,10 @@ fn translate(
             idiomatic = true;
         } else if (mem.eql(u8, arg, "-fno-idiomatic")) {
             idiomatic = false;
+        } else if (mem.eql(u8, arg, "-fexport-abi")) {
+            export_abi = true;
+        } else if (mem.eql(u8, arg, "-fno-export-abi")) {
+            export_abi = false;
         } else if (mem.cutPrefix(u8, arg, "-fstrict-flex-arrays=")) |rest| {
             if (rest.len != 1 or rest[0] < '0' or rest[0] > '3') {
                 return d.fatal("-fstrict-flex-arrays= requires a value of '0', '1', '2', or '3'", .{});
@@ -524,6 +531,7 @@ fn translate(
         .default_init = default_init,
         .strict_flex_arrays = strict_flex_arrays,
         .idiomatic = idiomatic,
+        .export_abi = export_abi,
     });
     defer gpa.free(rendered_zig);
 

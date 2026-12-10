@@ -1609,10 +1609,186 @@ pub fn isLiterallyUsizeQt(comp: *const aro.Compilation, qt: aro.QualType) bool {
     }
 }
 
-/// Returns true if `expr` is a C null pointer constant (`NULL`, `nullptr`,
-/// `(void*)0`, `0` converted via `.null_to_pointer`), peeling parentheses and
-/// no-op / pointer bitcasts.
-pub fn isNullPointerExpr(tree: *const Tree, expr: Node.Index) bool {
+/// Exhaustively verifies that `expr` is a pure compile-time constant expression
+/// with zero side effects (no calls, comma expressions, assignments, inc/dec,
+/// statement expressions, or variable/volatile reads).
+///
+/// Aro may populate `tree.value_map` on expressions whose subexpressions carry
+/// side effects (e.g. `(side_effect(), 0)` or `cond ? a : b`); gating constant
+/// folding and null-pointer recognition with this check guarantees optimizations
+/// never silently delete side effects.
+pub fn isSideEffectFreeConstExpr(tree: *const Tree, expr: Node.Index) bool {
+    return switch (expr.get(tree)) {
+        .int_literal,
+        .char_literal,
+        .bool_literal,
+        .nullptr_literal,
+        .enumeration_ref,
+        .builtin_types_compatible_p,
+        => true,
+
+        // `sizeof`/`alignof` of a non-VLA type or pure expression has no side effects.
+        .sizeof_expr, .alignof_expr => |ti| if (ti.expr) |inner|
+            isSideEffectFreeConstExpr(tree, inner)
+        else
+            true,
+
+        .paren_expr,
+        .plus_expr,
+        .negate_expr,
+        .bit_not_expr,
+        .bool_not_expr,
+        => |u| isSideEffectFreeConstExpr(tree, u.operand),
+
+        .cast => |c| isSideEffectFreeConstExpr(tree, c.operand),
+
+        .add_expr,
+        .sub_expr,
+        .mul_expr,
+        .div_expr,
+        .mod_expr,
+        .shl_expr,
+        .shr_expr,
+        .bit_and_expr,
+        .bit_or_expr,
+        .bit_xor_expr,
+        .equal_expr,
+        .not_equal_expr,
+        .less_than_expr,
+        .less_than_equal_expr,
+        .greater_than_expr,
+        .greater_than_equal_expr,
+        .bool_and_expr,
+        .bool_or_expr,
+        => |b| isSideEffectFreeConstExpr(tree, b.lhs) and isSideEffectFreeConstExpr(tree, b.rhs),
+
+        .cond_expr, .binary_cond_expr, .builtin_choose_expr => |c| isSideEffectFreeConstExpr(tree, c.cond) and
+            isSideEffectFreeConstExpr(tree, c.then_expr) and
+            isSideEffectFreeConstExpr(tree, c.else_expr),
+
+        .generic_expr => |g| isSideEffectFreeConstExpr(tree, g.chosen),
+        .generic_association_expr => |g| isSideEffectFreeConstExpr(tree, g.expr),
+        .generic_default_expr => |g| isSideEffectFreeConstExpr(tree, g.expr),
+
+        // Explicitly reject comma, statement expressions, calls, assignments,
+        // inc/dec, variable/memory accesses, and all non-constant AST forms.
+        .comma_expr,
+        .stmt_expr,
+        .call_expr,
+        .builtin_call_expr,
+        .builtin_ref,
+        .builtin_convertvector,
+        .builtin_shufflevector,
+        .builtin_va_arg_pack,
+        .builtin_va_arg_pack_len,
+        .assign_expr,
+        .mul_assign_expr,
+        .div_assign_expr,
+        .mod_assign_expr,
+        .add_assign_expr,
+        .sub_assign_expr,
+        .shl_assign_expr,
+        .shr_assign_expr,
+        .bit_and_assign_expr,
+        .bit_xor_assign_expr,
+        .bit_or_assign_expr,
+        .compound_assign_dummy_expr,
+        .cond_dummy_expr,
+        .addr_of_expr,
+        .deref_expr,
+        .pre_inc_expr,
+        .pre_dec_expr,
+        .post_inc_expr,
+        .post_dec_expr,
+        .imag_expr,
+        .real_expr,
+        .addr_of_label,
+        .array_access_expr,
+        .member_access_expr,
+        .member_access_ptr_expr,
+        .decl_ref_expr,
+        .float_literal,
+        .string_literal_expr,
+        .imaginary_literal,
+        .compound_literal_expr,
+        .array_init_expr,
+        .struct_init_expr,
+        .union_init_expr,
+        .array_filler_expr,
+        .default_init_expr,
+        .empty_decl,
+        .static_assert,
+        .function,
+        .param,
+        .variable,
+        .typedef,
+        .global_asm,
+        .struct_decl,
+        .union_decl,
+        .enum_decl,
+        .struct_forward_decl,
+        .union_forward_decl,
+        .enum_forward_decl,
+        .enum_field,
+        .record_field,
+        .labeled_stmt,
+        .compound_stmt,
+        .if_stmt,
+        .switch_stmt,
+        .case_stmt,
+        .default_stmt,
+        .while_stmt,
+        .do_while_stmt,
+        .for_stmt,
+        .goto_stmt,
+        .computed_goto_stmt,
+        .continue_stmt,
+        .break_stmt,
+        .null_stmt,
+        .return_stmt,
+        .asm_stmt,
+        .decl_stmt,
+        .codegen_diagnostic,
+        .alignas_type,
+        .identifier_arg,
+        => false,
+    };
+}
+
+/// Returns true if `expr` is a pure C null pointer constant (`NULL`, `nullptr`,
+/// `(void*)0`, `0` converted via `.null_to_pointer`, or a side-effect-free
+/// compile-time zero integer cast to a pointer via `.int_to_pointer`), peeling
+/// parentheses and no-op / pointer bitcasts.
+///
+/// Strictly requires purity so callers can safely replace `expr` with bare
+/// `null` without discarding side effects. For nullability tracking / pointer
+/// refinement (where an impure `(side_effect(), 0)` still evaluates to `null`),
+/// use `mayYieldNullPointerExpr`.
+pub fn isNullPointerExpr(tree: *const Tree, comp: *const aro.Compilation, expr: Node.Index) bool {
+    var cur = expr;
+    while (true) {
+        switch (cur.get(tree)) {
+            .nullptr_literal => return true,
+            .paren_expr => |p| cur = p.operand,
+            .cast => |c| switch (c.kind) {
+                .null_to_pointer => return isSideEffectFreeConstExpr(tree, c.operand),
+                .int_to_pointer => return isSideEffectFreeConstExpr(tree, c.operand) and isZeroIntConst(tree, comp, c.operand),
+                .no_op, .bitcast => cur = c.operand,
+                else => return false,
+            },
+            else => return false,
+        }
+    }
+}
+
+/// Returns true if evaluating `expr` yields a null pointer at runtime,
+/// regardless of whether `expr` carries side effects (for example,
+/// `(side_effect(), 0)` folded by Aro into `.null_to_pointer`).
+///
+/// Used by pointer-refinement analysis (call-site downgrades, null assignments,
+/// null comparisons, and non-null sliceability checks) so Zig never assigns or
+/// passes a `null`-yielding block into a non-optional `*T` / `[*]T` slot.
+pub fn mayYieldNullPointerExpr(tree: *const Tree, comp: *const aro.Compilation, expr: Node.Index) bool {
     var cur = expr;
     while (true) {
         switch (cur.get(tree)) {
@@ -1620,6 +1796,7 @@ pub fn isNullPointerExpr(tree: *const Tree, expr: Node.Index) bool {
             .paren_expr => |p| cur = p.operand,
             .cast => |c| switch (c.kind) {
                 .null_to_pointer => return true,
+                .int_to_pointer => return isSideEffectFreeConstExpr(tree, c.operand) and isZeroIntConst(tree, comp, c.operand),
                 .no_op, .bitcast => cur = c.operand,
                 else => return false,
             },
@@ -2426,7 +2603,7 @@ pub fn unwrapStdlibBytePtr(
             else => break,
         }
     }
-    if (isNullPointerExpr(tree, cur)) return null;
+    if (mayYieldNullPointerExpr(tree, comp, cur)) return null;
 
     // Reject `&single_byte` (Zig single-item `*u8` cannot be sliced `p[0..n]`).
     var chk = cur;
@@ -2499,7 +2676,7 @@ pub fn unwrapStdlibTypedPtr(
             else => break,
         }
     }
-    if (isNullPointerExpr(tree, cur)) return null;
+    if (mayYieldNullPointerExpr(tree, comp, cur)) return null;
 
     const qt = cur.qt(tree);
     if (qt.@"volatile") return null;
@@ -2912,8 +3089,8 @@ fn scanCaptureNode(
             }
         },
         .equal_expr, .not_equal_expr => |b| {
-            if ((isNullPointerExpr(tree, b.lhs) and isDirectDeclRef(tree, b.rhs, target_decl)) or
-                (isNullPointerExpr(tree, b.rhs) and isDirectDeclRef(tree, b.lhs, target_decl)))
+            if ((mayYieldNullPointerExpr(tree, comp, b.lhs) and isDirectDeclRef(tree, b.rhs, target_decl)) or
+                (mayYieldNullPointerExpr(tree, comp, b.rhs) and isDirectDeclRef(tree, b.lhs, target_decl)))
             {
                 usage.null_checked = true;
             }
@@ -3434,6 +3611,7 @@ pub const TuInfo = struct {
         comp: *const aro.Compilation,
         pp: ?*const aro.Preprocessor,
         func_bodies: bool,
+        export_abi: bool,
     ) mem.Allocator.Error!TuInfo {
         var result: TuInfo = .{};
         errdefer result.deinit(gpa);
@@ -3444,6 +3622,7 @@ pub const TuInfo = struct {
             .comp = comp,
             .pp = pp,
             .func_bodies = func_bodies,
+            .export_abi = export_abi,
             .result = &result,
         };
         defer w.deinit();
@@ -3551,6 +3730,10 @@ const TuWalker = struct {
     comp: *const aro.Compilation,
     pp: ?*const aro.Preprocessor,
     func_bodies: bool,
+    /// When true (`-fexport-abi`), pin all external-linkage (non-`static`,
+    /// non-`inline`) function definitions to C ABI + `export` so translated C
+    /// libraries preserve exact C ABI symbol exports even under `-fidiomatic`.
+    export_abi: bool,
     result: *TuInfo,
 
     seen_structs: std.AutoHashMapUnmanaged(u32, void) = .empty,
@@ -3933,6 +4116,10 @@ const TuWalker = struct {
                     const func_ty = f.qt.get(w.comp, .func) orelse continue;
                     const fn_name = w.tree.tokSlice(f.name_tok);
                     const has_body = f.body != null and func_ty.kind == .normal and w.func_bodies;
+                    // Match `Translator.transFnDecl`'s body-translation eligibility
+                    // (includes C89/C17 empty-paren `.old_style` definitions such
+                    // as `const char *zlibVersion() { ... }`, excluding variadics).
+                    const has_translatable_body = f.body != null and func_ty.kind != .variadic and w.func_bodies;
                     const is_main = mem.eql(u8, fn_name, "main");
                     const c_abi_attr = w.hasCAbiAttr(decl);
                     const non_strong = w.tree.linkage(decl) != .strong;
@@ -3952,9 +4139,12 @@ const TuWalker = struct {
                     else
                         false;
 
+                    const is_always_inline = has_translatable_body and w.tree.attr_map.getAttribute(decl, .always_inline) != null;
+                    const export_abi_fn = w.export_abi and !f.static and has_translatable_body and
+                        !is_always_inline and !f.@"inline" and !non_strong;
                     const keep_c_abi = !has_body or is_main or c_abi_attr or non_strong or
-                        non_default_cc or has_align or !all_params_named or may_demote;
-                    const keep_export = is_main or c_abi_attr or non_default_cc or has_align;
+                        non_default_cc or has_align or !all_params_named or may_demote or export_abi_fn;
+                    const keep_export = is_main or c_abi_attr or non_default_cc or has_align or export_abi_fn;
 
                     // Reserve map capacity before allocating `param_kinds` so OOM
                     // cannot leak the owned slice.
@@ -4784,10 +4974,14 @@ const TuWalker = struct {
                     if (lhs_e) |e| w.disqualifyEnum(e);
                     if (rhs_e) |e| w.disqualifyEnum(e);
                 }
-                const lhs_null = isNullPointerExpr(w.tree, b.lhs);
-                const rhs_null = isNullPointerExpr(w.tree, b.rhs);
+                const lhs_null = mayYieldNullPointerExpr(w.tree, w.comp, b.lhs);
+                const rhs_null = mayYieldNullPointerExpr(w.tree, w.comp, b.rhs);
                 if (lhs_null != rhs_null) {
+                    const null_side = if (lhs_null) b.lhs else b.rhs;
                     const other = if (lhs_null) b.rhs else b.lhs;
+                    if (!isNullPointerExpr(w.tree, w.comp, null_side)) {
+                        try w.walkExpr(null_side);
+                    }
                     if (w.unwrapPtrRef(other, true)) |ref| {
                         if (w.getUsagePtr(ref)) |u| {
                             u.null_checked = true;
@@ -5781,8 +5975,11 @@ const TuWalker = struct {
     /// pointer entities, or compatibility flags when `rhs` is a string literal,
     /// pointer arithmetic, or arbitrary `[*c]T` expression.
     fn walkAssignmentRhs(w: *TuWalker, dst_ref: PtrRef, rhs: Node.Index) mem.Allocator.Error!void {
-        if (isNullPointerExpr(w.tree, rhs)) {
+        if (mayYieldNullPointerExpr(w.tree, w.comp, rhs)) {
             if (w.getUsagePtr(dst_ref)) |u| u.assigned_null = true;
+            if (!isNullPointerExpr(w.tree, w.comp, rhs)) {
+                try w.walkExpr(rhs);
+            }
             return;
         }
         if (w.unwrapPtrRef(rhs, false)) |src_ref| {
@@ -6009,7 +6206,7 @@ const TuWalker = struct {
     ///   coerce cleanly from `[]T` to `?[]T`.
     fn isOptSliceableCallArgPair(w: *const TuWalker, arg_p: Node.Index, arg_len: Node.Index, callee_p_qt: aro.QualType) bool {
         if (!w.isUsizeCompatibleArg(arg_len)) return false;
-        if (isNullPointerExpr(w.tree, arg_p)) {
+        if (isNullPointerExpr(w.tree, w.comp, arg_p)) {
             return w.isZeroConstExpr(arg_len);
         }
         if (w.unwrapPtrRef(arg_p, false)) |ref| {
@@ -6030,7 +6227,7 @@ const TuWalker = struct {
     }
 
     fn isProvablySliceablePtrExpr(w: *const TuWalker, arg_p: Node.Index, callee_p_qt: aro.QualType) bool {
-        if (isNullPointerExpr(w.tree, arg_p)) return false;
+        if (mayYieldNullPointerExpr(w.tree, w.comp, arg_p)) return false;
         if (w.isAddrOfSingleObject(arg_p)) return false;
 
         var cur = arg_p;
@@ -6046,7 +6243,7 @@ const TuWalker = struct {
                 else => break,
             }
         }
-        if (isNullPointerExpr(w.tree, cur) or w.isAddrOfSingleObject(cur)) return false;
+        if (mayYieldNullPointerExpr(w.tree, w.comp, cur) or w.isAddrOfSingleObject(cur)) return false;
 
         if (w.unwrapPtrRef(cur, false)) |ref| {
             return switch (w.getRefKind(ref)) {
@@ -6072,7 +6269,7 @@ const TuWalker = struct {
                     break :blk arr_ty.elem.unqualified().eql(expected_elem.unqualified(), w.comp);
                 },
                 .bitcast => blk: {
-                    if (isNullPointerExpr(w.tree, c.operand)) break :blk false;
+                    if (mayYieldNullPointerExpr(w.tree, w.comp, c.operand)) break :blk false;
                     const dest_qt = cur.qt(w.tree);
                     if (!dest_qt.isPointer(w.comp)) break :blk false;
                     const child = dest_qt.childType(w.comp);
@@ -6438,7 +6635,7 @@ const TuWalker = struct {
                     const arg = cs.args[k];
                     const callee_p_ref: PtrRef = .{ .param = callee_ty.params[k].node.unpack().? };
 
-                    if (isNullPointerExpr(w.tree, arg) or w.isOptionalSourceBitcast(arg)) {
+                    if (mayYieldNullPointerExpr(w.tree, w.comp, arg) or w.isOptionalSourceBitcast(arg)) {
                         if (dst_k == .single_ptr or dst_k == .many_ptr) {
                             if (w.downgradeRefToOptOrC(callee_p_ref)) changed = true;
                         }
@@ -6934,8 +7131,8 @@ fn isDirectPtrParamRef(tree: *const Tree, comp: *const aro.Compilation, expr: No
 fn isNonNullCheckOf(tree: *const Tree, comp: *const aro.Compilation, expr: Node.Index, ptr_param: Node.Index) bool {
     const cur = peelBoolCondWrappers(tree, expr);
     return switch (cur.get(tree)) {
-        .not_equal_expr => |b| (isDirectPtrParamRef(tree, comp, b.lhs, ptr_param) and isNullPointerExpr(tree, b.rhs)) or
-            (isDirectPtrParamRef(tree, comp, b.rhs, ptr_param) and isNullPointerExpr(tree, b.lhs)),
+        .not_equal_expr => |b| (isDirectPtrParamRef(tree, comp, b.lhs, ptr_param) and isNullPointerExpr(tree, comp, b.rhs)) or
+            (isDirectPtrParamRef(tree, comp, b.rhs, ptr_param) and isNullPointerExpr(tree, comp, b.lhs)),
         .bool_not_expr => |u| isNullCheckOf(tree, comp, u.operand, ptr_param),
         else => isDirectPtrParamRef(tree, comp, cur, ptr_param),
     };
@@ -6944,8 +7141,8 @@ fn isNonNullCheckOf(tree: *const Tree, comp: *const aro.Compilation, expr: Node.
 fn isNullCheckOf(tree: *const Tree, comp: *const aro.Compilation, expr: Node.Index, ptr_param: Node.Index) bool {
     const cur = peelBoolCondWrappers(tree, expr);
     return switch (cur.get(tree)) {
-        .equal_expr => |b| (isDirectPtrParamRef(tree, comp, b.lhs, ptr_param) and isNullPointerExpr(tree, b.rhs)) or
-            (isDirectPtrParamRef(tree, comp, b.rhs, ptr_param) and isNullPointerExpr(tree, b.lhs)),
+        .equal_expr => |b| (isDirectPtrParamRef(tree, comp, b.lhs, ptr_param) and isNullPointerExpr(tree, comp, b.rhs)) or
+            (isDirectPtrParamRef(tree, comp, b.rhs, ptr_param) and isNullPointerExpr(tree, comp, b.lhs)),
         .bool_not_expr => |u| isNonNullCheckOf(tree, comp, u.operand, ptr_param),
         else => false,
     };

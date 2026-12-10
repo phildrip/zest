@@ -602,6 +602,8 @@ const compile_usage =
     \\  -fidiomatic                      (translate-c) Emit cleaner, more idiomatic Zig code
     \\  -fno-idiomatic                   (translate-c) Emit standard C-compatible Zig code (default)
     \\  --idiomatic                      (translate-c) Alias for -fidiomatic
+    \\  -fexport-abi                     (translate-c) Export external-linkage C symbols with C ABI
+    \\  -fno-export-abi                  (translate-c) Do not force C ABI symbol exports (default)
     \\  -fPIE                            Force-enable Position Independent Executable
     \\  -fno-PIE                         Force-disable Position Independent Executable
     \\  -flto                            Force-enable Link Time Optimization (requires LLVM extensions)
@@ -1001,6 +1003,7 @@ fn buildOutputType(
     var linker_enable_new_dtags: ?bool = null;
     var disable_c_depfile = false;
     var translate_c_idiomatic = false;
+    var translate_c_export_abi = false;
     var linker_sort_section: ?link.File.Lld.Elf.SortSection = null;
     var linker_gc_sections: ?bool = null;
     var linker_compress_debug_sections: ?std.zig.CompressDebugSections = null;
@@ -1653,6 +1656,10 @@ fn buildOutputType(
                         translate_c_idiomatic = true;
                     } else if (mem.eql(u8, arg, "-fno-idiomatic")) {
                         translate_c_idiomatic = false;
+                    } else if (mem.eql(u8, arg, "-fexport-abi")) {
+                        translate_c_export_abi = true;
+                    } else if (mem.eql(u8, arg, "-fno-export-abi")) {
+                        translate_c_export_abi = false;
                     } else if (mem.eql(u8, arg, "-fsanitize-coverage-trace-pc-guard")) {
                         create_module.opts.san_cov_trace_pc_guard = true;
                     } else if (mem.eql(u8, arg, "-fno-sanitize-coverage-trace-pc-guard")) {
@@ -3750,6 +3757,7 @@ fn buildOutputType(
         .linker_enable_new_dtags = linker_enable_new_dtags,
         .disable_c_depfile = disable_c_depfile,
         .translate_c_idiomatic = translate_c_idiomatic,
+        .translate_c_export_abi = translate_c_export_abi,
         .soname = resolved_soname,
         .linker_sort_section = linker_sort_section,
         .linker_gc_sections = linker_gc_sections,
@@ -4984,9 +4992,10 @@ fn cmdTranslateC(
     defer man.deinit();
 
     man.hash.add(@as(u16, 0xb945)); // Random number to distinguish translate-c from compiling C objects
-    // Include idiomatic mode in the cache key so default and `-fidiomatic`
-    // translations never collide in the local cache.
+    // Include idiomatic and export-abi modes in the cache key so different
+    // translation modes never collide in the local cache.
     man.hash.add(comp.translate_c_idiomatic);
+    man.hash.add(comp.translate_c_export_abi);
     Compilation.cache_helpers.hashCSource(&man, c_source_file) catch |err|
         fatal("unable to process {q}: {t}", .{ c_source_file.src_path, err });
 
