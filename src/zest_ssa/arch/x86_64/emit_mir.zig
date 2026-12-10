@@ -232,9 +232,12 @@ pub fn emitMir(
             {
                 try e.emitEdits(alloc.edgeEdits(bid, 0));
             }
-            try e.emitEdits(alloc.beforeInstEdits(iid));
-            try e.emitVInst(bid, iid, next_bid, &patches, &table_patches);
-            try e.emitEdits(alloc.afterInstEdits(iid));
+            const before_edits = alloc.beforeInstEdits(iid);
+            const after_edits = alloc.afterInstEdits(iid);
+            const folded = e.findFoldableSpill(iid, before_edits, after_edits);
+            try e.emitEditsSkipping(before_edits, if (folded) |f| f.edit_idx else null);
+            try e.emitVInst(bid, iid, next_bid, folded, &patches, &table_patches);
+            try e.emitEdits(after_edits);
         }
 
         if (blk.is_trampoline) {
@@ -453,6 +456,28 @@ const Emitter = struct {
         });
     }
 
+    fn asmMI_s(self: *Emitter, tag: Mir.Inst.FixedTag, mem: bits.Memory, imm: i32) Allocator.Error!void {
+        const payload = try self.addExtra(Mir.Imm32{ .imm = @bitCast(imm) });
+        const mem_off = try self.addExtra(Mir.Memory.encode(mem));
+        assert(mem_off == payload + 1);
+        _ = try self.addInst(.{
+            .tag = tag[1],
+            .ops = .mi_s,
+            .data = .{ .x = .{ .fixes = tag[0], .payload = payload } },
+        });
+    }
+
+    fn asmRMI_s(self: *Emitter, tag: Mir.Inst.FixedTag, r1: Register, mem: bits.Memory, imm: i32) Allocator.Error!void {
+        const payload = try self.addExtra(Mir.Imm32{ .imm = @bitCast(imm) });
+        const mem_off = try self.addExtra(Mir.Memory.encode(mem));
+        assert(mem_off == payload + 1);
+        _ = try self.addInst(.{
+            .tag = tag[1],
+            .ops = .rmi_s,
+            .data = .{ .rx = .{ .fixes = tag[0], .r1 = r1, .payload = payload } },
+        });
+    }
+
     fn asmM(self: *Emitter, tag: Mir.Inst.FixedTag, mem: bits.Memory) Allocator.Error!void {
         const payload = try self.addExtra(Mir.Memory.encode(mem));
         _ = try self.addInst(.{
@@ -518,6 +543,15 @@ const Emitter = struct {
         });
     }
 
+    fn asmCmovccRM(self: *Emitter, cc: Condition, dst: Register, mem: bits.Memory) Allocator.Error!void {
+        const payload = try self.addExtra(Mir.Memory.encode(mem));
+        _ = try self.addInst(.{
+            .tag = .cmov,
+            .ops = .rm,
+            .data = .{ .rx = .{ .fixes = .fromCond(cc), .r1 = dst, .payload = payload } },
+        });
+    }
+
     fn emitMovImmGp(self: *Emitter, pr: PhysReg, val: u64, byte_size: u8) Allocator.Error!void {
         const r64 = xtarget.gpReg64(pr);
         const r32 = r64.to32();
@@ -537,8 +571,262 @@ const Emitter = struct {
         }
     }
 
+    /// Describes a single `before_inst` `Edit.load_spill` that has been proven safe to fold
+    /// directly as an `[rbp + disp]` memory operand into the immediately following `VInst`.
+    const FoldedSpill = struct {
+        edit_idx: usize,
+        op_idx: usize,
+        disp: i32,
+        byte_size: u8,
+    };
+
+    /// Checks all soundness guards for folding `before_edits[ei]` (`load_spill`) into operand
+    /// `cand_op_idx` of `iid`:
+    /// 1. `regalloc` marked `l.foldable == true` (single-instruction `.use` reload, NOT a
+    ///    split-boundary / call-boundary restore and NOT reused by `optimizeBlockSpillReloads`).
+    /// 2. `l.class`, `l.dst`, and operand byte width match the target instruction's memory operand.
+    /// 3. No OTHER operand of `iid` reads `l.dst`, is an `early_def` on `l.dst`, or is a tied def on `l.dst`.
+    /// 4. No later edit in `before_edits[ei + 1 ..]` reads/writes `l.dst` OR stores to `l.slot`.
+    /// 5. If `iid` does not define `(l.class, l.dst)`, no edit in `after_edits` reads `l.dst`.
+    fn tryMatchFoldOp(
+        self: *const Emitter,
+        ops: []const mach.Operand,
+        regs: []const PhysReg,
+        before_edits: []const Edit,
+        after_edits: []const Edit,
+        cand_op_idx: usize,
+        expected_class: mach.RegClass,
+        expected_size: u8,
+        allow_wider_slot: bool,
+    ) ?FoldedSpill {
+        const vfunc = &self.isel_res.vfunc;
+        const target_reg = regs[cand_op_idx];
+
+        // Guard 3: verify no other operand of `iid` conflicts with `target_reg`.
+        var inst_defines_target = false;
+        for (ops, 0..) |op, oi| {
+            if (oi == cand_op_idx) continue;
+            if (vfunc.vregInfo(op.vreg).class != expected_class) continue;
+            if (regs[oi] != target_reg) continue;
+            switch (op.kind) {
+                .use, .early_def => return null,
+                .def => {
+                    if (op.constraint == .tied) return null;
+                    inst_defines_target = true;
+                },
+            }
+        }
+
+        // Guard 5: if `iid` does not overwrite `target_reg`, no `after_inst` edit may read it.
+        if (!inst_defines_target) {
+            for (after_edits) |ae| {
+                switch (ae) {
+                    .move_reg => |m| if (m.class == expected_class and m.src == target_reg) return null,
+                    .store_spill => |s| if (s.class == expected_class and s.src == target_reg) return null,
+                    .load_spill, .remat => {},
+                }
+            }
+        }
+
+        // Scan `before_edits` for a `foldable` `load_spill` targeting `(expected_class, target_reg)`.
+        var ei: usize = before_edits.len;
+        while (ei > 0) {
+            ei -= 1;
+            const ed = before_edits[ei];
+            if (ed != .load_spill) continue;
+            const l = ed.load_spill;
+            if (!l.foldable or l.class != expected_class or l.dst != target_reg) continue;
+            const size_ok = if (allow_wider_slot)
+                l.byte_size >= expected_size
+            else
+                l.byte_size == expected_size;
+            if (!size_ok) continue;
+
+            // Guard 4: verify no later `before_inst` edit reads/writes `l.dst` or clobbers `l.slot`.
+            var safe = true;
+            for (before_edits[ei + 1 ..]) |later| {
+                switch (later) {
+                    .move_reg => |m| if (m.class == l.class and (m.src == l.dst or m.dst == l.dst)) {
+                        safe = false;
+                        break;
+                    },
+                    .load_spill => |l2| if (l2.class == l.class and l2.dst == l.dst) {
+                        safe = false;
+                        break;
+                    },
+                    .store_spill => |s| if ((s.class == l.class and s.src == l.dst) or s.slot == l.slot) {
+                        safe = false;
+                        break;
+                    },
+                    .remat => |r| if (r.class == l.class and r.dst == l.dst) {
+                        safe = false;
+                        break;
+                    },
+                }
+            }
+            if (!safe) continue;
+
+            return .{
+                .edit_idx = ei,
+                .op_idx = cand_op_idx,
+                .disp = self.spill_disps[l.slot.index()],
+                .byte_size = expected_size,
+            };
+        }
+        return null;
+    }
+
+    /// Detects at most one `before_inst` `load_spill` edit that can be folded directly as an
+    /// x86_64 `[rbp + disp]` memory operand into `iid`.
+    /// Note: only scalar FP (`f32`/`f64`) and GP instructions are folded here because scalar
+    /// SSE/VEX loads (`addss`/`addsd`/`ucomiss`/`ucomisd`/`vaddss`/`vaddsd`) have no 16-byte
+    /// alignment requirement, unlike packed SSE `movapd`/`addpd`.
+    fn findFoldableSpill(
+        self: *const Emitter,
+        iid: mach.VInstId,
+        before_edits: []const Edit,
+        after_edits: []const Edit,
+    ) ?FoldedSpill {
+        if (before_edits.len == 0) return null;
+        const vfunc = &self.isel_res.vfunc;
+        const inst = vfunc.insts.items[iid.index()];
+        const op_range = inst.operands;
+        const ops = vfunc.operands.items[op_range.start .. op_range.start + op_range.len];
+        const regs = self.alloc.operand_regs[op_range.start .. op_range.start + op_range.len];
+        const xop: X86Op = @fromBackingInt(@intCast(inst.arch_op));
+
+        return switch (xop) {
+            .add, .sub, .bit_and, .bit_or, .bit_xor => blk: {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                if (bs != 1 and bs != 2 and bs != 4 and bs != 8) break :blk null;
+                break :blk self.tryMatchFoldOp(ops, regs, before_edits, after_edits, 2, .gp, bs, false);
+            },
+            .lea_add => blk: {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                if (bs != 4 and bs != 8) break :blk null;
+                if (regs[0] == regs[1]) {
+                    break :blk self.tryMatchFoldOp(ops, regs, before_edits, after_edits, 2, .gp, bs, false);
+                } else if (regs[0] == regs[2]) {
+                    break :blk self.tryMatchFoldOp(ops, regs, before_edits, after_edits, 1, .gp, bs, false);
+                }
+                break :blk null;
+            },
+            .lea_add_imm => blk: {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                const imm_s: i32 = @truncate(@as(i64, @bitCast(self.isel_res.imms64.items[inst.payload])));
+                if (imm_s != 0 or (bs != 4 and bs != 8)) break :blk null;
+                break :blk self.tryMatchFoldOp(ops, regs, before_edits, after_edits, 1, .gp, bs, false);
+            },
+            .imul => blk: {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                // Skip 8-bit imul: `emitVInst` widens 8-bit `imul` to 32-bit, which must not read 4B from a 1B slot.
+                if (bs != 2 and bs != 4 and bs != 8) break :blk null;
+                break :blk self.tryMatchFoldOp(ops, regs, before_edits, after_edits, 2, .gp, bs, false);
+            },
+            .imul_imm => blk: {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                if (bs != 4 and bs != 8) break :blk null;
+                break :blk self.tryMatchFoldOp(ops, regs, before_edits, after_edits, 1, .gp, bs, false);
+            },
+            .icmp => blk: {
+                const c = self.isel_res.cmp_ops.items[inst.payload];
+                if (c.byte_size != 1 and c.byte_size != 2 and c.byte_size != 4 and c.byte_size != 8) break :blk null;
+                break :blk self.tryMatchFoldOp(ops, regs, before_edits, after_edits, 2, .gp, c.byte_size, false) orelse
+                    self.tryMatchFoldOp(ops, regs, before_edits, after_edits, 1, .gp, c.byte_size, false);
+            },
+            .br_if_icmp => blk: {
+                const c = self.isel_res.cmp_ops.items[inst.payload];
+                if (c.byte_size != 1 and c.byte_size != 2 and c.byte_size != 4 and c.byte_size != 8) break :blk null;
+                break :blk self.tryMatchFoldOp(ops, regs, before_edits, after_edits, 1, .gp, c.byte_size, false) orelse
+                    self.tryMatchFoldOp(ops, regs, before_edits, after_edits, 0, .gp, c.byte_size, false);
+            },
+            .icmp_imm, .br_if_icmp_imm => blk: {
+                const c = self.isel_res.cmp_ops.items[inst.payload];
+                if (c.byte_size != 1 and c.byte_size != 2 and c.byte_size != 4 and c.byte_size != 8) break :blk null;
+                const use_idx: usize = if (xop == .icmp_imm) 1 else 0;
+                break :blk self.tryMatchFoldOp(ops, regs, before_edits, after_edits, use_idx, .gp, c.byte_size, false);
+            },
+            .select_gp => blk: {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                if (bs == 2 or bs == 4 or bs == 8) {
+                    if (self.tryMatchFoldOp(ops, regs, before_edits, after_edits, 2, .gp, bs, false)) |f| break :blk f;
+                }
+                break :blk self.tryMatchFoldOp(ops, regs, before_edits, after_edits, 1, .gp, 1, false);
+            },
+            .cmp_select_gp => blk: {
+                const c = self.isel_res.cmp_ops.items[inst.payload];
+                if (c.byte_size == 1 or c.byte_size == 2 or c.byte_size == 4 or c.byte_size == 8) {
+                    if (self.tryMatchFoldOp(ops, regs, before_edits, after_edits, 4, .gp, c.byte_size, false)) |f| break :blk f;
+                    if (self.tryMatchFoldOp(ops, regs, before_edits, after_edits, 3, .gp, c.byte_size, false)) |f| break :blk f;
+                }
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                if (bs == 2 or bs == 4 or bs == 8) {
+                    break :blk self.tryMatchFoldOp(ops, regs, before_edits, after_edits, 1, .gp, bs, false);
+                }
+                break :blk null;
+            },
+            .cmp_imm_select_gp => blk: {
+                const c = self.isel_res.cmp_ops.items[inst.payload];
+                if (c.byte_size == 1 or c.byte_size == 2 or c.byte_size == 4 or c.byte_size == 8) {
+                    if (self.tryMatchFoldOp(ops, regs, before_edits, after_edits, 3, .gp, c.byte_size, false)) |f| break :blk f;
+                }
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                if (bs == 2 or bs == 4 or bs == 8) {
+                    break :blk self.tryMatchFoldOp(ops, regs, before_edits, after_edits, 1, .gp, bs, false);
+                }
+                break :blk null;
+            },
+            .br_if => self.tryMatchFoldOp(ops, regs, before_edits, after_edits, 0, .gp, 1, false),
+            .zext => blk: {
+                const c = self.isel_res.cast_ops.items[inst.payload];
+                if (c.src_bytes != 1 and c.src_bytes != 2 and c.src_bytes != 4 and c.src_bytes != 8) break :blk null;
+                break :blk self.tryMatchFoldOp(ops, regs, before_edits, after_edits, 1, .gp, c.src_bytes, false);
+            },
+            .sext => blk: {
+                const c = self.isel_res.cast_ops.items[inst.payload];
+                if (c.src_bytes != 1 and c.src_bytes != 2 and c.src_bytes != 4) break :blk null;
+                break :blk self.tryMatchFoldOp(ops, regs, before_edits, after_edits, 1, .gp, c.src_bytes, false);
+            },
+            .trunc => blk: {
+                const c = self.isel_res.cast_ops.items[inst.payload];
+                if (c.dst_bytes != 4 and c.dst_bytes != 8) break :blk null;
+                break :blk self.tryMatchFoldOp(ops, regs, before_edits, after_edits, 1, .gp, c.dst_bytes, true);
+            },
+            .fadd, .fsub, .fmul, .fdiv => blk: {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                if (bs != 4 and bs != 8) break :blk null;
+                if (self.tryMatchFoldOp(ops, regs, before_edits, after_edits, 2, .fp, bs, false)) |f| break :blk f;
+                // Under 3-address VEX, commutative `vaddss/sd` & `vmulss/sd` can also fold lhs (op 1).
+                if (self.has_avx and (xop == .fadd or xop == .fmul)) {
+                    break :blk self.tryMatchFoldOp(ops, regs, before_edits, after_edits, 1, .fp, bs, false);
+                }
+                break :blk null;
+            },
+            .fcmp, .br_if_fcmp => blk: {
+                const c = self.isel_res.cmp_ops.items[inst.payload];
+                if (c.byte_size != 4 and c.byte_size != 8) break :blk null;
+                const lhs_idx: usize = if (xop == .fcmp) 1 else 0;
+                const rhs_idx: usize = lhs_idx + 1;
+                // Match the exact operand that lands in the `rm` (2nd) slot of `(v)ucomiss/sd`!
+                switch (c.fcond) {
+                    .ogt, .oge, .ult, .ule => break :blk self.tryMatchFoldOp(ops, regs, before_edits, after_edits, rhs_idx, .fp, c.byte_size, false),
+                    .olt, .ole, .ugt, .uge => break :blk self.tryMatchFoldOp(ops, regs, before_edits, after_edits, lhs_idx, .fp, c.byte_size, false),
+                    // Symmetric flag conditions (ZF/PF identical whether ucomi(a,b) or ucomi(b,a)).
+                    .oeq, .une, .ord, .uno, .ueq, .one => break :blk self.tryMatchFoldOp(ops, regs, before_edits, after_edits, rhs_idx, .fp, c.byte_size, false) orelse
+                        self.tryMatchFoldOp(ops, regs, before_edits, after_edits, lhs_idx, .fp, c.byte_size, false),
+                }
+            },
+            else => null,
+        };
+    }
+
     fn emitEdits(self: *Emitter, edits: []const Edit) Allocator.Error!void {
-        for (edits) |ed| {
+        return self.emitEditsSkipping(edits, null);
+    }
+
+    fn emitEditsSkipping(self: *Emitter, edits: []const Edit, skip_idx: ?usize) Allocator.Error!void {
+        for (edits, 0..) |ed, ei| {
+            if (skip_idx != null and ei == skip_idx.?) continue;
             switch (ed) {
                 .move_reg => |m| switch (m.class) {
                     .gp => {
@@ -680,6 +968,7 @@ const Emitter = struct {
         bid: MBlockId,
         iid: mach.VInstId,
         next_bid: ?MBlockId,
+        folded: ?FoldedSpill,
         patches: *std.ArrayListUnmanaged(JmpPatch),
         table_patches: *std.ArrayListUnmanaged(TablePatch),
     ) Allocator.Error!void {
@@ -825,7 +1114,9 @@ const Emitter = struct {
             .lea_add => {
                 const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
                 const dst_r = xtarget.gpReg(regs[0], bs);
-                if (regs[0] == regs[1]) {
+                if (folded) |f| {
+                    try self.asmRM(.{ ._, .add }, dst_r, rbpMem(f.disp, xtarget.memSize(bs)));
+                } else if (regs[0] == regs[1]) {
                     try self.asmRR(.{ ._, .add }, dst_r, xtarget.gpReg(regs[2], bs));
                 } else if (regs[0] == regs[2]) {
                     try self.asmRR(.{ ._, .add }, dst_r, xtarget.gpReg(regs[1], bs));
@@ -841,7 +1132,9 @@ const Emitter = struct {
                 const dst_r = xtarget.gpReg(regs[0], bs);
                 const imm_s: i32 = @truncate(@as(i64, @bitCast(self.isel_res.imms64.items[inst.payload])));
                 if (imm_s == 0) {
-                    if (regs[0] != regs[1] or bs == 4) {
+                    if (folded) |f| {
+                        try self.asmRM(.{ ._, .mov }, dst_r, rbpMem(f.disp, xtarget.memSize(bs)));
+                    } else if (regs[0] != regs[1] or bs == 4) {
                         try self.asmRR(.{ ._, .mov }, dst_r, xtarget.gpReg(regs[1], bs));
                     }
                 } else if (regs[0] == regs[1]) {
@@ -860,7 +1153,11 @@ const Emitter = struct {
             .imul_imm => {
                 const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
                 const imm_s: i32 = @truncate(@as(i64, @bitCast(self.isel_res.imms64.items[inst.payload])));
-                try self.asmRRI_s(.{ .i_, .mul }, xtarget.gpReg(regs[0], bs), xtarget.gpReg(regs[1], bs), imm_s);
+                if (folded) |f| {
+                    try self.asmRMI_s(.{ .i_, .mul }, xtarget.gpReg(regs[0], bs), rbpMem(f.disp, xtarget.memSize(bs)), imm_s);
+                } else {
+                    try self.asmRRI_s(.{ .i_, .mul }, xtarget.gpReg(regs[0], bs), xtarget.gpReg(regs[1], bs), imm_s);
+                }
             },
             .add, .sub, .bit_and, .bit_or, .bit_xor => {
                 const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
@@ -872,7 +1169,11 @@ const Emitter = struct {
                     .bit_xor => .{ ._, .xor },
                     else => unreachable,
                 };
-                try self.asmRR(tag, xtarget.gpReg(regs[0], bs), xtarget.gpReg(regs[2], bs));
+                if (folded) |f| {
+                    try self.asmRM(tag, xtarget.gpReg(regs[0], bs), rbpMem(f.disp, xtarget.memSize(bs)));
+                } else {
+                    try self.asmRR(tag, xtarget.gpReg(regs[0], bs), xtarget.gpReg(regs[2], bs));
+                }
             },
             .add_imm, .sub_imm, .bit_and_imm, .bit_or_imm, .bit_xor_imm => {
                 const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
@@ -889,9 +1190,13 @@ const Emitter = struct {
             },
             .imul => {
                 const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
-                // x86 has no 2-op 8-bit imul; 32-bit imul computes identical low 8 bits!
-                const op_bs: u8 = if (bs == 1) 4 else bs;
-                try self.asmRR(.{ .i_, .mul }, xtarget.gpReg(regs[0], op_bs), xtarget.gpReg(regs[2], op_bs));
+                if (folded) |f| {
+                    try self.asmRM(.{ .i_, .mul }, xtarget.gpReg(regs[0], bs), rbpMem(f.disp, xtarget.memSize(bs)));
+                } else {
+                    // x86 has no 2-op 8-bit imul; 32-bit imul computes identical low 8 bits!
+                    const op_bs: u8 = if (bs == 1) 4 else bs;
+                    try self.asmRR(.{ .i_, .mul }, xtarget.gpReg(regs[0], op_bs), xtarget.gpReg(regs[2], op_bs));
+                }
             },
             .div_u, .div_s, .rem_u, .rem_s => {
                 const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
@@ -994,7 +1299,16 @@ const Emitter = struct {
             },
             .zext => {
                 const c = self.isel_res.cast_ops.items[inst.payload];
-                if (c.src_bytes < 4) {
+                if (folded) |f| {
+                    const mem = rbpMem(f.disp, xtarget.memSize(c.src_bytes));
+                    if (c.src_bytes < 4) {
+                        try self.asmRM(.{ ._, .movzx }, xtarget.gpReg(regs[0], 4), mem);
+                    } else if (c.src_bytes == 4) {
+                        try self.asmRM(.{ ._, .mov }, xtarget.gpReg(regs[0], 4), mem);
+                    } else {
+                        try self.asmRM(.{ ._, .mov }, xtarget.gpReg64(regs[0]), mem);
+                    }
+                } else if (c.src_bytes < 4) {
                     // movzx r32, r8/r16 automatically zero-extends to 64 bits too!
                     try self.asmRR(.{ ._, .movzx }, xtarget.gpReg(regs[0], 4), xtarget.gpReg(regs[1], c.src_bytes));
                 } else if (c.src_bytes == 4) {
@@ -1008,7 +1322,15 @@ const Emitter = struct {
             },
             .sext => {
                 const c = self.isel_res.cast_ops.items[inst.payload];
-                if (c.src_bytes == 4 and c.dst_bytes == 8) {
+                if (folded) |f| {
+                    const mem = rbpMem(f.disp, xtarget.memSize(c.src_bytes));
+                    if (c.src_bytes == 4 and c.dst_bytes == 8) {
+                        try self.asmRM(.{ ._d, .movsx }, xtarget.gpReg64(regs[0]), mem);
+                    } else {
+                        const dst_w: u8 = if (c.dst_bytes == 8) 8 else 4;
+                        try self.asmRM(.{ ._, .movsx }, xtarget.gpReg(regs[0], dst_w), mem);
+                    }
+                } else if (c.src_bytes == 4 and c.dst_bytes == 8) {
                     try self.asmRR(.{ ._d, .movsx }, xtarget.gpReg64(regs[0]), xtarget.gpReg(regs[1], 4));
                 } else {
                     const dst_w: u8 = if (c.dst_bytes == 8) 8 else 4;
@@ -1017,7 +1339,9 @@ const Emitter = struct {
             },
             .trunc => {
                 const c = self.isel_res.cast_ops.items[inst.payload];
-                if (c.dst_bytes == 4) {
+                if (folded) |f| {
+                    try self.asmRM(.{ ._, .mov }, xtarget.gpReg(regs[0], c.dst_bytes), rbpMem(f.disp, xtarget.memSize(c.dst_bytes)));
+                } else if (c.dst_bytes == 4) {
                     try self.asmRR(.{ ._, .mov }, xtarget.gpReg(regs[0], 4), xtarget.gpReg(regs[1], 4));
                 } else if (regs[0] != regs[1]) {
                     try self.asmRR(.{ ._, .mov }, xtarget.gpReg64(regs[0]), xtarget.gpReg64(regs[1]));
@@ -1134,7 +1458,18 @@ const Emitter = struct {
                     .fdiv => .div,
                     else => unreachable,
                 };
-                if (self.has_avx) {
+                if (folded) |f| {
+                    const mem = rbpMem(f.disp, xtarget.memSize(bs));
+                    if (self.has_avx) {
+                        const fix: Mir.Inst.Fixes = if (bs == 4) .v_ss else .v_sd;
+                        const other_pr = if (f.op_idx == 2) regs[1] else regs[2];
+                        try self.asmRRM(.{ fix, t }, xtarget.fpReg(regs[0]), xtarget.fpReg(other_pr), mem);
+                    } else {
+                        assert(f.op_idx == 2);
+                        const fix: Mir.Inst.Fixes = if (bs == 4) ._ss else ._sd;
+                        try self.asmRM(.{ fix, t }, xtarget.fpReg(regs[0]), mem);
+                    }
+                } else if (self.has_avx) {
                     const fix: Mir.Inst.Fixes = if (bs == 4) .v_ss else .v_sd;
                     try self.asmRRR(.{ fix, t }, xtarget.fpReg(regs[0]), xtarget.fpReg(regs[1]), xtarget.fpReg(regs[2]));
                 } else {
@@ -1480,39 +1815,82 @@ const Emitter = struct {
             },
             .icmp => {
                 const c = self.isel_res.cmp_ops.items[inst.payload];
-                try self.asmRR(.{ ._, .cmp }, xtarget.gpReg(regs[1], c.byte_size), xtarget.gpReg(regs[2], c.byte_size));
+                if (folded) |f| {
+                    const mem = rbpMem(f.disp, xtarget.memSize(c.byte_size));
+                    if (f.op_idx == 2) {
+                        // `cmp lhs_reg, [rbp+disp]` -> computes `lhs - rhs` (exact flags!).
+                        try self.asmRM(.{ ._, .cmp }, xtarget.gpReg(regs[1], c.byte_size), mem);
+                    } else {
+                        assert(f.op_idx == 1);
+                        // `cmp [rbp+disp], rhs_reg` -> computes `lhs - rhs` (exact flags!).
+                        try self.asmMR(.{ ._, .cmp }, mem, xtarget.gpReg(regs[2], c.byte_size));
+                    }
+                } else {
+                    try self.asmRR(.{ ._, .cmp }, xtarget.gpReg(regs[1], c.byte_size), xtarget.gpReg(regs[2], c.byte_size));
+                }
                 try self.asmSetcc(icmpToCond(c.icond), xtarget.gpReg(regs[0], 1));
             },
             .icmp_imm => {
                 const c = self.isel_res.cmp_ops.items[inst.payload];
-                const cc = try self.emitICmpImmCond(c, regs[1]);
+                const cc = if (folded) |f| blk: {
+                    try self.asmMI_s(.{ ._, .cmp }, rbpMem(f.disp, xtarget.memSize(c.byte_size)), c.imm32);
+                    break :blk icmpToCond(c.icond);
+                } else try self.emitICmpImmCond(c, regs[1]);
                 try self.asmSetcc(cc, xtarget.gpReg(regs[0], 1));
             },
             .fcmp => {
                 const c = self.isel_res.cmp_ops.items[inst.payload];
-                const cc = try self.emitUcomi(c.byte_size, c.fcond, regs[1], regs[2]);
+                const cc = if (folded) |f|
+                    try self.emitUcomiFolded(c.byte_size, c.fcond, regs[1], regs[2], f.op_idx == 1, f.disp)
+                else
+                    try self.emitUcomi(c.byte_size, c.fcond, regs[1], regs[2]);
                 try self.asmSetcc(cc, xtarget.gpReg(regs[0], 1));
             },
             .select_gp => {
                 const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
                 const op_bs: u8 = if (bs == 1) 4 else bs;
-                const c8 = xtarget.gpReg(regs[1], 1);
-                try self.asmRR(.{ ._, .@"test" }, c8, c8);
-                try self.asmCmovcc(.nz, xtarget.gpReg(regs[0], op_bs), xtarget.gpReg(regs[2], op_bs));
+                if (folded != null and folded.?.op_idx == 1) {
+                    try self.asmMI_s(.{ ._, .cmp }, rbpMem(folded.?.disp, .byte), 0);
+                } else {
+                    const c8 = xtarget.gpReg(regs[1], 1);
+                    try self.asmRR(.{ ._, .@"test" }, c8, c8);
+                }
+                if (folded != null and folded.?.op_idx == 2) {
+                    try self.asmCmovccRM(.nz, xtarget.gpReg(regs[0], op_bs), rbpMem(folded.?.disp, xtarget.memSize(op_bs)));
+                } else {
+                    try self.asmCmovcc(.nz, xtarget.gpReg(regs[0], op_bs), xtarget.gpReg(regs[2], op_bs));
+                }
             },
             .cmp_select_gp => {
                 const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
                 const op_bs: u8 = if (bs == 1) 4 else bs;
                 const c = self.isel_res.cmp_ops.items[inst.payload];
-                try self.asmRR(.{ ._, .cmp }, xtarget.gpReg(regs[3], c.byte_size), xtarget.gpReg(regs[4], c.byte_size));
-                try self.asmCmovcc(icmpToCond(c.icond), xtarget.gpReg(regs[0], op_bs), xtarget.gpReg(regs[1], op_bs));
+                if (folded != null and folded.?.op_idx == 4) {
+                    try self.asmRM(.{ ._, .cmp }, xtarget.gpReg(regs[3], c.byte_size), rbpMem(folded.?.disp, xtarget.memSize(c.byte_size)));
+                } else if (folded != null and folded.?.op_idx == 3) {
+                    try self.asmMR(.{ ._, .cmp }, rbpMem(folded.?.disp, xtarget.memSize(c.byte_size)), xtarget.gpReg(regs[4], c.byte_size));
+                } else {
+                    try self.asmRR(.{ ._, .cmp }, xtarget.gpReg(regs[3], c.byte_size), xtarget.gpReg(regs[4], c.byte_size));
+                }
+                if (folded != null and folded.?.op_idx == 1) {
+                    try self.asmCmovccRM(icmpToCond(c.icond), xtarget.gpReg(regs[0], op_bs), rbpMem(folded.?.disp, xtarget.memSize(op_bs)));
+                } else {
+                    try self.asmCmovcc(icmpToCond(c.icond), xtarget.gpReg(regs[0], op_bs), xtarget.gpReg(regs[1], op_bs));
+                }
             },
             .cmp_imm_select_gp => {
                 const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
                 const op_bs: u8 = if (bs == 1) 4 else bs;
                 const c = self.isel_res.cmp_ops.items[inst.payload];
-                const cc = try self.emitICmpImmCond(c, regs[3]);
-                try self.asmCmovcc(cc, xtarget.gpReg(regs[0], op_bs), xtarget.gpReg(regs[1], op_bs));
+                const cc = if (folded != null and folded.?.op_idx == 3) blk: {
+                    try self.asmMI_s(.{ ._, .cmp }, rbpMem(folded.?.disp, xtarget.memSize(c.byte_size)), c.imm32);
+                    break :blk icmpToCond(c.icond);
+                } else try self.emitICmpImmCond(c, regs[3]);
+                if (folded != null and folded.?.op_idx == 1) {
+                    try self.asmCmovccRM(cc, xtarget.gpReg(regs[0], op_bs), rbpMem(folded.?.disp, xtarget.memSize(op_bs)));
+                } else {
+                    try self.asmCmovcc(cc, xtarget.gpReg(regs[0], op_bs), xtarget.gpReg(regs[1], op_bs));
+                }
             },
             .select_fp => {
                 const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
@@ -1558,18 +1936,35 @@ const Emitter = struct {
                 }
             },
             .br_if => {
-                const c8 = xtarget.gpReg(regs[0], 1);
-                try self.asmRR(.{ ._, .@"test" }, c8, c8);
+                if (folded) |f| {
+                    try self.asmMI_s(.{ ._, .cmp }, rbpMem(f.disp, .byte), 0);
+                } else {
+                    const c8 = xtarget.gpReg(regs[0], 1);
+                    try self.asmRR(.{ ._, .@"test" }, c8, c8);
+                }
                 try self.emitCondBranch(bid, .nz, next_bid, patches);
             },
             .br_if_icmp => {
                 const c = self.isel_res.cmp_ops.items[inst.payload];
-                try self.asmRR(.{ ._, .cmp }, xtarget.gpReg(regs[0], c.byte_size), xtarget.gpReg(regs[1], c.byte_size));
+                if (folded) |f| {
+                    const mem = rbpMem(f.disp, xtarget.memSize(c.byte_size));
+                    if (f.op_idx == 1) {
+                        try self.asmRM(.{ ._, .cmp }, xtarget.gpReg(regs[0], c.byte_size), mem);
+                    } else {
+                        assert(f.op_idx == 0);
+                        try self.asmMR(.{ ._, .cmp }, mem, xtarget.gpReg(regs[1], c.byte_size));
+                    }
+                } else {
+                    try self.asmRR(.{ ._, .cmp }, xtarget.gpReg(regs[0], c.byte_size), xtarget.gpReg(regs[1], c.byte_size));
+                }
                 try self.emitCondBranch(bid, icmpToCond(c.icond), next_bid, patches);
             },
             .br_if_icmp_imm => {
                 const c = self.isel_res.cmp_ops.items[inst.payload];
-                const cc = try self.emitICmpImmCond(c, regs[0]);
+                const cc = if (folded) |f| blk: {
+                    try self.asmMI_s(.{ ._, .cmp }, rbpMem(f.disp, xtarget.memSize(c.byte_size)), c.imm32);
+                    break :blk icmpToCond(c.icond);
+                } else try self.emitICmpImmCond(c, regs[0]);
                 try self.emitCondBranch(bid, cc, next_bid, patches);
             },
             .br_if_icmp_mem => {
@@ -1592,7 +1987,10 @@ const Emitter = struct {
             },
             .br_if_fcmp => {
                 const c = self.isel_res.cmp_ops.items[inst.payload];
-                const cc = try self.emitUcomi(c.byte_size, c.fcond, regs[0], regs[1]);
+                const cc = if (folded) |f|
+                    try self.emitUcomiFolded(c.byte_size, c.fcond, regs[0], regs[1], f.op_idx == 0, f.disp)
+                else
+                    try self.emitUcomi(c.byte_size, c.fcond, regs[0], regs[1]);
                 try self.emitCondBranch(bid, cc, next_bid, patches);
             },
             .br_table => {
@@ -1975,6 +2373,67 @@ const Emitter = struct {
                 try self.asmRR(tag, a, b);
                 break :blk .ne;
             },
+        };
+    }
+
+    /// Emits `(v)ucomiss/sd reg, [rbp + disp]` when either `a` (`fold_lhs == true`) or `b`
+    /// (`fold_lhs == false`) was folded from a spill slot. Must only be called when
+    /// `findFoldableSpill` verified the folded operand matches the `rm` slot of `fcond`.
+    fn emitUcomiFolded(
+        self: *Emitter,
+        byte_size: u8,
+        fcond: FCmpCond,
+        a_pr: PhysReg,
+        b_pr: PhysReg,
+        fold_lhs: bool,
+        disp: i32,
+    ) Allocator.Error!Condition {
+        const tag: Mir.Inst.FixedTag = if (self.has_avx)
+            (if (byte_size == 4) .{ .v_ss, .ucomi } else .{ .v_sd, .ucomi })
+        else
+            (if (byte_size == 4) .{ ._ss, .ucomi } else .{ ._sd, .ucomi });
+        const mem = rbpMem(disp, xtarget.memSize(byte_size));
+        const reg_pr = if (fold_lhs) b_pr else a_pr;
+        try self.asmRM(tag, xtarget.fpReg(reg_pr), mem);
+        return switch (fcond) {
+            .oeq => .z_and_np,
+            .une => .nz_or_p,
+            .ogt => blk: {
+                assert(!fold_lhs);
+                break :blk .a;
+            },
+            .oge => blk: {
+                assert(!fold_lhs);
+                break :blk .ae;
+            },
+            .olt => blk: {
+                assert(fold_lhs);
+                break :blk .a;
+            },
+            .ole => blk: {
+                assert(fold_lhs);
+                break :blk .ae;
+            },
+            .ult => blk: {
+                assert(!fold_lhs);
+                break :blk .b;
+            },
+            .ule => blk: {
+                assert(!fold_lhs);
+                break :blk .be;
+            },
+            .ugt => blk: {
+                assert(fold_lhs);
+                break :blk .b;
+            },
+            .uge => blk: {
+                assert(fold_lhs);
+                break :blk .be;
+            },
+            .ord => .np,
+            .uno => .p,
+            .ueq => .e,
+            .one => .ne,
         };
     }
 

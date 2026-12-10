@@ -7165,3 +7165,878 @@ test "zest-ico: LICM fault-safe pure multi-block diamond hoisting (positives & n
         try testing.expectEqual(@as(u32, 0), st.diamonds_hoisted);
     }
 }
+
+// ============================================================================
+// Regalloc v2 (`zest-2m3.6`): Intra-Block Call Splitting, Foldable Reload Flag,
+// Affinity Bundle Coalescing, and Bounded Eviction
+// ============================================================================
+
+test "Regalloc v2: intra-block call-boundary live-range splitting (x86 2-addr & ARM64 3-addr)" {
+    const gpa = testing.allocator;
+    const r0 = mach.PhysReg.fromIndex(0);
+    const r1 = mach.PhysReg.fromIndex(1);
+    const r2 = mach.PhysReg.fromIndex(2);
+
+    // 1. x86 2-addr mock target (4 GPRs: r0,r1 caller-saved; r2,r3 callee-saved):
+    //    `k0` and `k1` occupy both callee-saved regs across the in-block call (higher use weight),
+    //    while `v_hot` is used 4x BEFORE the call and 4x AFTER the call in the SAME single block!
+    //    Without intra-block call splitting, `v_hot` spills for the entire block (>= 4+ reloads).
+    //    With intra-block call splitting, `v_hot` gets a caller-saved reg before AND after the call
+    //    (at most 1 store before call + 1 load after call!).
+    {
+        var vf = mach.VFunc.init("ra_v2_intrablock_call_split_x86", mock_x86_target);
+        defer vf.deinit(gpa);
+
+        const bb0 = try vf.addBlock(gpa);
+        const k0 = try vf.addVReg(gpa, .gp, 8);
+        const k1 = try vf.addVReg(gpa, .gp, 8);
+        const v_hot = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.entry_args), &.{
+            .{ .vreg = k0, .kind = .def, .constraint = .{ .fixed = r0 } },
+            .{ .vreg = k1, .kind = .def, .constraint = .{ .fixed = r1 } },
+            .{ .vreg = v_hot, .kind = .def, .constraint = .{ .fixed = r2 } },
+        }, .{});
+
+        // Give `k0` and `k1` heavier total use weight than `v_hot` so `k0` & `k1` win r2 & r3!
+        var acc = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.mov_imm), &.{.{ .vreg = acc, .kind = .def }}, .{ .payload = 1 });
+
+        for (0..6) |_| {
+            const n1 = try vf.addVReg(gpa, .gp, 8);
+            _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.add2), &.{
+                .{ .vreg = n1, .kind = .def, .constraint = .{ .tied = 1 } },
+                .{ .vreg = acc, .kind = .use },
+                .{ .vreg = k0, .kind = .use },
+            }, .{});
+            const n2 = try vf.addVReg(gpa, .gp, 8);
+            _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.add2), &.{
+                .{ .vreg = n2, .kind = .def, .constraint = .{ .tied = 1 } },
+                .{ .vreg = n1, .kind = .use },
+                .{ .vreg = k1, .kind = .use },
+            }, .{});
+            acc = n2;
+        }
+
+        // Pre-call hot uses of `v_hot` (4 uses, interleaved with other ops so reload-cache alone can't hide all!).
+        var pre_insts: [4]mach.VInstId = undefined;
+        for (0..4) |i| {
+            const n1 = try vf.addVReg(gpa, .gp, 8);
+            pre_insts[i] = try vf.appendInst(gpa, bb0, @backingInt(MockOp.add2), &.{
+                .{ .vreg = n1, .kind = .def, .constraint = .{ .tied = 1 } },
+                .{ .vreg = acc, .kind = .use },
+                .{ .vreg = v_hot, .kind = .use },
+            }, .{});
+            acc = n1;
+        }
+
+        // In-block call: uses `v_hot` as a fixed call arg AND `acc` as the other arg, clobbering caller-saved r0|r1!
+        const call_res = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.call_fn), &.{
+            .{ .vreg = call_res, .kind = .def, .constraint = .{ .fixed = r0 } },
+            .{ .vreg = acc, .kind = .use, .constraint = .{ .fixed = r0 } },
+            .{ .vreg = v_hot, .kind = .use, .constraint = .{ .fixed = r1 } },
+        }, .{
+            .flags = .{ .is_call = true },
+            .clobbers_gp = mock_x86_target.gp_caller_saved,
+            .clobbers_fp = mock_x86_target.fp_caller_saved,
+        });
+
+        acc = call_res;
+        // Post-call hot uses of `v_hot` (4 uses) + `k0` and `k1` (keeping k0, k1 live across call!).
+        for (0..4) |_| {
+            const n1 = try vf.addVReg(gpa, .gp, 8);
+            _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.add2), &.{
+                .{ .vreg = n1, .kind = .def, .constraint = .{ .tied = 1 } },
+                .{ .vreg = acc, .kind = .use },
+                .{ .vreg = v_hot, .kind = .use },
+            }, .{});
+            acc = n1;
+        }
+        for (0..4) |_| {
+            const n1 = try vf.addVReg(gpa, .gp, 8);
+            _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.add2), &.{
+                .{ .vreg = n1, .kind = .def, .constraint = .{ .tied = 1 } },
+                .{ .vreg = acc, .kind = .use },
+                .{ .vreg = k0, .kind = .use },
+            }, .{});
+            const n2 = try vf.addVReg(gpa, .gp, 8);
+            _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.add2), &.{
+                .{ .vreg = n2, .kind = .def, .constraint = .{ .tied = 1 } },
+                .{ .vreg = n1, .kind = .use },
+                .{ .vreg = k1, .kind = .use },
+            }, .{});
+            acc = n2;
+        }
+
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.ret_gp), &.{
+            .{ .vreg = acc, .kind = .use, .constraint = .{ .fixed = r0 } },
+        }, .{ .flags = .{ .is_terminator = true, .is_ret = true } });
+
+        var alloc = try regalloc.allocate(gpa, &vf);
+        defer alloc.deinit(gpa);
+
+        // Count `load_spill` edits across the whole function: with intra-block call splitting,
+        // `v_hot` is kept in a caller-saved reg pre-call and post-call -> at most 1 reload after the call!
+        var total_loads: usize = 0;
+        for (alloc.edits) |ed| {
+            if (ed == .load_spill) total_loads += 1;
+        }
+        try testing.expect(total_loads <= 1);
+
+        // Verify exact VM execution with aggressive call-clobber poisoning!
+        // k0=3, k1=5, v_hot=7:
+        // pre: acc = 1 + 6*(3+5) + 4*7 = 1 + 48 + 28 = 77
+        // call(77, 7) = 77*10 + 7 = 777
+        // post: 777 + 4*7 + 4*(3+5) = 777 + 28 + 32 = 837
+        const got = try verifyAndRunAllocated(gpa, &vf, &alloc, &.{ 3, 5, 7 }, &.{});
+        try testing.expectEqual(@as(u64, 837), got);
+    }
+
+    // 2. ARM64 3-addr mock target (6 GPRs: r0..r2 caller-saved, r3..r5 callee-saved):
+    //    3 callee-saved values `k0, k1, k2` + 2 calls in the SAME block + `v_hot` used before,
+    //    between, and after BOTH calls AND live out to a second block!
+    {
+        var vf = mach.VFunc.init("ra_v2_intrablock_multi_call_arm64", mock_arm64_target);
+        defer vf.deinit(gpa);
+
+        const bb0 = try vf.addBlock(gpa);
+        const bb1 = try vf.addBlock(gpa);
+        const k0 = try vf.addVReg(gpa, .gp, 8);
+        const k1 = try vf.addVReg(gpa, .gp, 8);
+        const k2 = try vf.addVReg(gpa, .gp, 8);
+        const v_hot = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.entry_args), &.{
+            .{ .vreg = k0, .kind = .def, .constraint = .{ .fixed = r0 } },
+            .{ .vreg = k1, .kind = .def, .constraint = .{ .fixed = r1 } },
+            .{ .vreg = k2, .kind = .def, .constraint = .{ .fixed = r2 } },
+        }, .{});
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.add3), &.{
+            .{ .vreg = v_hot, .kind = .def },
+            .{ .vreg = k0, .kind = .use },
+            .{ .vreg = k1, .kind = .use },
+        }, .{});
+
+        var acc = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.mov_imm), &.{.{ .vreg = acc, .kind = .def }}, .{ .payload = 0 });
+
+        // Heavy uses of k0, k1, k2 so they take all 3 callee-saved regs (r3, r4, r5).
+        for (0..6) |_| {
+            const t1 = try vf.addVReg(gpa, .gp, 8);
+            const t2 = try vf.addVReg(gpa, .gp, 8);
+            const t3 = try vf.addVReg(gpa, .gp, 8);
+            _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.add3), &.{ .{ .vreg = t1, .kind = .def }, .{ .vreg = acc, .kind = .use }, .{ .vreg = k0, .kind = .use } }, .{});
+            _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.add3), &.{ .{ .vreg = t2, .kind = .def }, .{ .vreg = t1, .kind = .use }, .{ .vreg = k1, .kind = .use } }, .{});
+            _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.add3), &.{ .{ .vreg = t3, .kind = .def }, .{ .vreg = t2, .kind = .use }, .{ .vreg = k2, .kind = .use } }, .{});
+            acc = t3;
+        }
+        // Pre-call1 uses of v_hot (3 uses).
+        for (0..3) |_| {
+            const t = try vf.addVReg(gpa, .gp, 8);
+            _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.add3), &.{ .{ .vreg = t, .kind = .def }, .{ .vreg = acc, .kind = .use }, .{ .vreg = v_hot, .kind = .use } }, .{});
+            acc = t;
+        }
+
+        // Call 1
+        const c1 = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.call_fn), &.{
+            .{ .vreg = c1, .kind = .def, .constraint = .{ .fixed = r0 } },
+            .{ .vreg = acc, .kind = .use, .constraint = .{ .fixed = r0 } },
+            .{ .vreg = k0, .kind = .use, .constraint = .{ .fixed = r1 } },
+        }, .{
+            .flags = .{ .is_call = true },
+            .clobbers_gp = mock_arm64_target.gp_caller_saved,
+            .clobbers_fp = mock_arm64_target.fp_caller_saved,
+        });
+        acc = c1;
+
+        // Mid-block uses of v_hot between Call 1 and Call 2 (3 uses).
+        for (0..3) |_| {
+            const t = try vf.addVReg(gpa, .gp, 8);
+            _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.add3), &.{ .{ .vreg = t, .kind = .def }, .{ .vreg = acc, .kind = .use }, .{ .vreg = v_hot, .kind = .use } }, .{});
+            acc = t;
+        }
+
+        // Call 2
+        const c2 = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.call_fn), &.{
+            .{ .vreg = c2, .kind = .def, .constraint = .{ .fixed = r0 } },
+            .{ .vreg = acc, .kind = .use, .constraint = .{ .fixed = r0 } },
+            .{ .vreg = k1, .kind = .use, .constraint = .{ .fixed = r1 } },
+        }, .{
+            .flags = .{ .is_call = true },
+            .clobbers_gp = mock_arm64_target.gp_caller_saved,
+            .clobbers_fp = mock_arm64_target.fp_caller_saved,
+        });
+        acc = c2;
+
+        // Post-call2 uses of v_hot (3 uses) + k0, k1, k2.
+        for (0..3) |_| {
+            const t = try vf.addVReg(gpa, .gp, 8);
+            _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.add3), &.{ .{ .vreg = t, .kind = .def }, .{ .vreg = acc, .kind = .use }, .{ .vreg = v_hot, .kind = .use } }, .{});
+            acc = t;
+        }
+        const t_k = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.madd3), &.{
+            .{ .vreg = t_k, .kind = .def },
+            .{ .vreg = k0, .kind = .use },
+            .{ .vreg = k1, .kind = .use },
+            .{ .vreg = k2, .kind = .use },
+        }, .{});
+        const t_end = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.add3), &.{ .{ .vreg = t_end, .kind = .def }, .{ .vreg = acc, .kind = .use }, .{ .vreg = t_k, .kind = .use } }, .{});
+
+        // Pass `t_end` to bb1 while `v_hot` is ALSO live-through across edge `bb0 -> bb1`!
+        const p_sum = try vf.addBlockParam(gpa, bb1, .gp, 8);
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.jmp), &.{}, .{ .flags = .{ .is_terminator = true } });
+        try vf.addEdge(gpa, bb0, bb1, &.{t_end});
+
+        const final_res = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb1, @backingInt(MockOp.add3), &.{
+            .{ .vreg = final_res, .kind = .def },
+            .{ .vreg = p_sum, .kind = .use },
+            .{ .vreg = v_hot, .kind = .use },
+        }, .{});
+        _ = try vf.appendInst(gpa, bb1, @backingInt(MockOp.ret_gp), &.{
+            .{ .vreg = final_res, .kind = .use, .constraint = .{ .fixed = r0 } },
+        }, .{ .flags = .{ .is_terminator = true, .is_ret = true } });
+
+        var alloc = try regalloc.allocate(gpa, &vf);
+        defer alloc.deinit(gpa);
+
+        // With intra-block splitting across both calls, `v_hot` reloads at most once per call (<= 2 reloads)!
+        var total_loads: usize = 0;
+        for (alloc.edits) |ed| {
+            if (ed == .load_spill) total_loads += 1;
+        }
+        try testing.expect(total_loads <= 2);
+
+        // k0=2, k1=3, k2=4 -> v_hot = 5.
+        // 6*(2+3+4) = 54; + 3*5 = 69.
+        // c1 = 69*10 + 2 = 692; + 3*5 = 707.
+        // c2 = 707*10 + 3 = 7073; + 3*5 = 7088.
+        // t_k = 2*3 + 4 = 10 -> t_end = 7098 -> final_res = 7098 + 5 = 7103!
+        const got = try verifyAndRunAllocated(gpa, &vf, &alloc, &.{ 2, 3, 4 }, &.{});
+        try testing.expectEqual(@as(u64, 7103), got);
+    }
+}
+
+test "Regalloc v2: bounded eviction rescues hot loop range from outer live-throughs & terminates cleanly" {
+    const gpa = testing.allocator;
+    const r0 = mach.PhysReg.fromIndex(0);
+    const r1 = mach.PhysReg.fromIndex(1);
+
+    // 1. 4 outer values `c0..c3` are heavily used in `bb_loop1` (depth 1, 8 uses each -> weight > 1000)
+    //    and `bb_loop3` (depth 1, 8 uses each -> weight > 1000), and merely LIVE-THROUGH `bb_loop2`
+    //    (0 uses in `bb_loop2`!). Inside `bb_loop2` (depth 1), a single-block hot loop value `r_hot`
+    //    is used 4 times (weight = 512, much higher spill density than `c0..c3`).
+    //    With bounded eviction, `r_hot` evicts one of `c0..c3` in `bb_loop2`, giving ZERO spills
+    //    inside `bb_loop2`!
+    {
+        var vf = mach.VFunc.init("ra_v2_eviction_hot_loop", mock_x86_target);
+        defer vf.deinit(gpa);
+
+        const bb0 = try vf.addBlock(gpa);
+        const bb_loop1 = try vf.addBlock(gpa);
+        const bb_mid = try vf.addBlock(gpa);
+        const bb_loop2 = try vf.addBlock(gpa);
+        const bb_mid2 = try vf.addBlock(gpa);
+        const bb_loop3 = try vf.addBlock(gpa);
+        const bb_exit = try vf.addBlock(gpa);
+        vf.block(bb_loop1).loop_depth = 1;
+        vf.block(bb_loop2).loop_depth = 1;
+        vf.block(bb_loop3).loop_depth = 1;
+
+        const n = try vf.addVReg(gpa, .gp, 8);
+        const seed = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.entry_args), &.{
+            .{ .vreg = n, .kind = .def, .constraint = .{ .fixed = r0 } },
+            .{ .vreg = seed, .kind = .def, .constraint = .{ .fixed = r1 } },
+        }, .{});
+
+        // 4 outer values (matching all 4 allocatable GPRs of mock_x86_target!).
+        var cs: [4]mach.VReg = undefined;
+        for (0..4) |i| {
+            cs[i] = try vf.addVReg(gpa, .gp, 8);
+            const k = try vf.addVReg(gpa, .gp, 8);
+            _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.mov_imm), &.{.{ .vreg = k, .kind = .def }}, .{ .payload = @intCast(i + 1) });
+            _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.add2), &.{
+                .{ .vreg = cs[i], .kind = .def, .constraint = .{ .tied = 1 } },
+                .{ .vreg = k, .kind = .use },
+                .{ .vreg = seed, .kind = .use },
+            }, .{});
+        }
+        const zero = try vf.addVReg(gpa, .gp, 8);
+        const one = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.mov_imm), &.{.{ .vreg = zero, .kind = .def }}, .{ .payload = 0 });
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.mov_imm), &.{.{ .vreg = one, .kind = .def }}, .{ .payload = 1 });
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.jmp), &.{}, .{ .flags = .{ .is_terminator = true } });
+        try vf.addEdge(gpa, bb0, bb_loop1, &.{ zero, zero });
+
+        // Loop 1: heavily uses all 4 outer values `cs[0..4]` (5 uses each!).
+        const idx1 = try vf.addBlockParam(gpa, bb_loop1, .gp, 8);
+        const a1 = try vf.addBlockParam(gpa, bb_loop1, .gp, 8);
+        var cur1 = a1;
+        for (0..5) |_| {
+            for (cs) |cv| {
+                const nxt = try vf.addVReg(gpa, .gp, 8);
+                _ = try vf.appendInst(gpa, bb_loop1, @backingInt(MockOp.add2), &.{
+                    .{ .vreg = nxt, .kind = .def, .constraint = .{ .tied = 1 } },
+                    .{ .vreg = cur1, .kind = .use },
+                    .{ .vreg = cv, .kind = .use },
+                }, .{});
+                cur1 = nxt;
+            }
+        }
+        const i1_next = try vf.addVReg(gpa, .gp, 8);
+        const cnd1 = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb_loop1, @backingInt(MockOp.add2), &.{ .{ .vreg = i1_next, .kind = .def, .constraint = .{ .tied = 1 } }, .{ .vreg = idx1, .kind = .use }, .{ .vreg = one, .kind = .use } }, .{});
+        _ = try vf.appendInst(gpa, bb_loop1, @backingInt(MockOp.cmp_lt), &.{ .{ .vreg = cnd1, .kind = .def }, .{ .vreg = i1_next, .kind = .use }, .{ .vreg = n, .kind = .use } }, .{});
+        _ = try vf.appendInst(gpa, bb_loop1, @backingInt(MockOp.br_if), &.{.{ .vreg = cnd1, .kind = .use }}, .{ .flags = .{ .is_terminator = true } });
+        try vf.addEdge(gpa, bb_loop1, bb_loop1, &.{ i1_next, cur1 });
+        try vf.addEdge(gpa, bb_loop1, bb_mid, &.{cur1});
+
+        // Mid block bridging loop1 -> loop2.
+        const mid_acc = try vf.addBlockParam(gpa, bb_mid, .gp, 8);
+        _ = try vf.appendInst(gpa, bb_mid, @backingInt(MockOp.jmp), &.{}, .{ .flags = .{ .is_terminator = true } });
+        try vf.addEdge(gpa, bb_mid, bb_loop2, &.{ zero, mid_acc });
+
+        // Loop 2: DOES NOT USE `cs[0..4]` AT ALL (all 4 are 0-weight live-throughs here!).
+        // Uses `idx2`, `a2`, `r_hot` (4 uses), `one`, `n`!
+        const idx2 = try vf.addBlockParam(gpa, bb_loop2, .gp, 8);
+        const a2 = try vf.addBlockParam(gpa, bb_loop2, .gp, 8);
+        const r_hot = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb_loop2, @backingInt(MockOp.add2), &.{
+            .{ .vreg = r_hot, .kind = .def, .constraint = .{ .tied = 1 } },
+            .{ .vreg = idx2, .kind = .use },
+            .{ .vreg = one, .kind = .use },
+        }, .{});
+        var cur2 = a2;
+        for (0..4) |_| {
+            const nxt = try vf.addVReg(gpa, .gp, 8);
+            _ = try vf.appendInst(gpa, bb_loop2, @backingInt(MockOp.add2), &.{
+                .{ .vreg = nxt, .kind = .def, .constraint = .{ .tied = 1 } },
+                .{ .vreg = cur2, .kind = .use },
+                .{ .vreg = r_hot, .kind = .use },
+            }, .{});
+            cur2 = nxt;
+        }
+        const cnd2 = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb_loop2, @backingInt(MockOp.cmp_lt), &.{ .{ .vreg = cnd2, .kind = .def }, .{ .vreg = r_hot, .kind = .use }, .{ .vreg = n, .kind = .use } }, .{});
+        _ = try vf.appendInst(gpa, bb_loop2, @backingInt(MockOp.br_if), &.{.{ .vreg = cnd2, .kind = .use }}, .{ .flags = .{ .is_terminator = true } });
+        try vf.addEdge(gpa, bb_loop2, bb_loop2, &.{ r_hot, cur2 });
+        try vf.addEdge(gpa, bb_loop2, bb_mid2, &.{cur2});
+
+        // Mid2 block bridging loop2 -> loop3.
+        const mid2_acc = try vf.addBlockParam(gpa, bb_mid2, .gp, 8);
+        _ = try vf.appendInst(gpa, bb_mid2, @backingInt(MockOp.jmp), &.{}, .{ .flags = .{ .is_terminator = true } });
+        try vf.addEdge(gpa, bb_mid2, bb_loop3, &.{ zero, mid2_acc });
+
+        // Loop 3: heavily uses all 4 outer values `cs[0..4]` again (5 uses each!).
+        const idx3 = try vf.addBlockParam(gpa, bb_loop3, .gp, 8);
+        const a3 = try vf.addBlockParam(gpa, bb_loop3, .gp, 8);
+        var cur3 = a3;
+        for (0..5) |_| {
+            for (cs) |cv| {
+                const nxt = try vf.addVReg(gpa, .gp, 8);
+                _ = try vf.appendInst(gpa, bb_loop3, @backingInt(MockOp.add2), &.{
+                    .{ .vreg = nxt, .kind = .def, .constraint = .{ .tied = 1 } },
+                    .{ .vreg = cur3, .kind = .use },
+                    .{ .vreg = cv, .kind = .use },
+                }, .{});
+                cur3 = nxt;
+            }
+        }
+        const i3_next = try vf.addVReg(gpa, .gp, 8);
+        const cnd3 = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb_loop3, @backingInt(MockOp.add2), &.{ .{ .vreg = i3_next, .kind = .def, .constraint = .{ .tied = 1 } }, .{ .vreg = idx3, .kind = .use }, .{ .vreg = one, .kind = .use } }, .{});
+        _ = try vf.appendInst(gpa, bb_loop3, @backingInt(MockOp.cmp_lt), &.{ .{ .vreg = cnd3, .kind = .def }, .{ .vreg = i3_next, .kind = .use }, .{ .vreg = n, .kind = .use } }, .{});
+        _ = try vf.appendInst(gpa, bb_loop3, @backingInt(MockOp.br_if), &.{.{ .vreg = cnd3, .kind = .use }}, .{ .flags = .{ .is_terminator = true } });
+        try vf.addEdge(gpa, bb_loop3, bb_loop3, &.{ i3_next, cur3 });
+        try vf.addEdge(gpa, bb_loop3, bb_exit, &.{cur3});
+
+        const out = try vf.addBlockParam(gpa, bb_exit, .gp, 8);
+        _ = try vf.appendInst(gpa, bb_exit, @backingInt(MockOp.ret_gp), &.{
+            .{ .vreg = out, .kind = .use, .constraint = .{ .fixed = r0 } },
+        }, .{ .flags = .{ .is_terminator = true, .is_ret = true } });
+
+        var alloc = try regalloc.allocate(gpa, &vf);
+        defer alloc.deinit(gpa);
+
+        // Count `load_spill`/`store_spill` edits inside `bb_loop2`!
+        // With bounded eviction, `r_hot`, `a2`, `cur2`, `i2` evict the 0-weight outer live-throughs
+        // `cs[0..4]` out of `bb_loop2`, so `bb_loop2` has at most 2 spill ops (vs 6+ without eviction!).
+        var loop2_spills: usize = 0;
+        for (vf.blockConst(bb_loop2).insts.items) |iid| {
+            for (alloc.beforeInstEdits(iid)) |ed| {
+                if (ed == .load_spill or ed == .store_spill) loop2_spills += 1;
+            }
+            for (alloc.afterInstEdits(iid)) |ed| {
+                if (ed == .load_spill or ed == .store_spill) loop2_spills += 1;
+            }
+        }
+        try testing.expect(loop2_spills <= 2);
+
+        // n=3, seed=10 -> cs = {11, 12, 13, 14}, sum(cs)=50.
+        // Loop1: 3 * 5 * 50 = 750.
+        // Loop2: i=0->r_hot=1 (+4), i=1->r_hot=2 (+8), i=2->r_hot=3 (+12) -> +24 -> 774.
+        // Loop3: 3 * 5 * 50 = 750 -> total = 1524!
+        const got = try verifyAndRunAllocated(gpa, &vf, &alloc, &.{ 3, 10 }, &.{});
+        try testing.expectEqual(@as(u64, 1524), got);
+    }
+
+    // 2. Adversarial eviction-cycle / tight-pressure test: 10 heavily overlapping ranges across
+    //    nested loops and calls on 4-GPR mock_x86_target -> must terminate cleanly and compute exact result!
+    {
+        var vf = mach.VFunc.init("ra_v2_adversarial_eviction_stress", mock_x86_target);
+        defer vf.deinit(gpa);
+
+        const bb0 = try vf.addBlock(gpa);
+        const bb_outer = try vf.addBlock(gpa);
+        const bb_inner = try vf.addBlock(gpa);
+        const bb_latch = try vf.addBlock(gpa);
+        const bb_exit = try vf.addBlock(gpa);
+        vf.block(bb_outer).loop_depth = 1;
+        vf.block(bb_inner).loop_depth = 2;
+        vf.block(bb_latch).loop_depth = 1;
+
+        const n = try vf.addVReg(gpa, .gp, 8);
+        const base = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.entry_args), &.{
+            .{ .vreg = n, .kind = .def, .constraint = .{ .fixed = r0 } },
+            .{ .vreg = base, .kind = .def, .constraint = .{ .fixed = r1 } },
+        }, .{});
+        const zero = try vf.addVReg(gpa, .gp, 8);
+        const one = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.mov_imm), &.{.{ .vreg = zero, .kind = .def }}, .{ .payload = 0 });
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.mov_imm), &.{.{ .vreg = one, .kind = .def }}, .{ .payload = 1 });
+
+        var vals: [6]mach.VReg = undefined;
+        for (0..6) |i| {
+            vals[i] = try vf.addVReg(gpa, .gp, 8);
+            _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.mov_imm), &.{.{ .vreg = vals[i], .kind = .def }}, .{ .payload = @intCast(i + 1) });
+        }
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.jmp), &.{}, .{ .flags = .{ .is_terminator = true } });
+        try vf.addEdge(gpa, bb0, bb_outer, &.{ zero, base });
+
+        const oi = try vf.addBlockParam(gpa, bb_outer, .gp, 8);
+        const oacc = try vf.addBlockParam(gpa, bb_outer, .gp, 8);
+        // Outer loop uses vals[0..3]
+        var oa = oacc;
+        for (0..3) |i| {
+            const t = try vf.addVReg(gpa, .gp, 8);
+            _ = try vf.appendInst(gpa, bb_outer, @backingInt(MockOp.add2), &.{ .{ .vreg = t, .kind = .def, .constraint = .{ .tied = 1 } }, .{ .vreg = oa, .kind = .use }, .{ .vreg = vals[i], .kind = .use } }, .{});
+            oa = t;
+        }
+        _ = try vf.appendInst(gpa, bb_outer, @backingInt(MockOp.jmp), &.{}, .{ .flags = .{ .is_terminator = true } });
+        try vf.addEdge(gpa, bb_outer, bb_inner, &.{ zero, oa });
+
+        // Inner loop (depth 2): uses vals[3..6] + tied chain!
+        const ii = try vf.addBlockParam(gpa, bb_inner, .gp, 8);
+        const iacc = try vf.addBlockParam(gpa, bb_inner, .gp, 8);
+        var ia = iacc;
+        for (3..6) |i| {
+            const t = try vf.addVReg(gpa, .gp, 8);
+            _ = try vf.appendInst(gpa, bb_inner, @backingInt(MockOp.add2), &.{ .{ .vreg = t, .kind = .def, .constraint = .{ .tied = 1 } }, .{ .vreg = ia, .kind = .use }, .{ .vreg = vals[i], .kind = .use } }, .{});
+            ia = t;
+        }
+        const ii_next = try vf.addVReg(gpa, .gp, 8);
+        const icnd = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb_inner, @backingInt(MockOp.add2), &.{ .{ .vreg = ii_next, .kind = .def, .constraint = .{ .tied = 1 } }, .{ .vreg = ii, .kind = .use }, .{ .vreg = one, .kind = .use } }, .{});
+        _ = try vf.appendInst(gpa, bb_inner, @backingInt(MockOp.cmp_lt), &.{ .{ .vreg = icnd, .kind = .def }, .{ .vreg = ii_next, .kind = .use }, .{ .vreg = n, .kind = .use } }, .{});
+        _ = try vf.appendInst(gpa, bb_inner, @backingInt(MockOp.br_if), &.{.{ .vreg = icnd, .kind = .use }}, .{ .flags = .{ .is_terminator = true } });
+        try vf.addEdge(gpa, bb_inner, bb_inner, &.{ ii_next, ia });
+        try vf.addEdge(gpa, bb_inner, bb_latch, &.{ia});
+
+        const lacc = try vf.addBlockParam(gpa, bb_latch, .gp, 8);
+        const oi_next = try vf.addVReg(gpa, .gp, 8);
+        const ocnd = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb_latch, @backingInt(MockOp.add2), &.{ .{ .vreg = oi_next, .kind = .def, .constraint = .{ .tied = 1 } }, .{ .vreg = oi, .kind = .use }, .{ .vreg = one, .kind = .use } }, .{});
+        _ = try vf.appendInst(gpa, bb_latch, @backingInt(MockOp.cmp_lt), &.{ .{ .vreg = ocnd, .kind = .def }, .{ .vreg = oi_next, .kind = .use }, .{ .vreg = n, .kind = .use } }, .{});
+        _ = try vf.appendInst(gpa, bb_latch, @backingInt(MockOp.br_if), &.{.{ .vreg = ocnd, .kind = .use }}, .{ .flags = .{ .is_terminator = true } });
+        try vf.addEdge(gpa, bb_latch, bb_outer, &.{ oi_next, lacc });
+        try vf.addEdge(gpa, bb_latch, bb_exit, &.{lacc});
+
+        const out = try vf.addBlockParam(gpa, bb_exit, .gp, 8);
+        _ = try vf.appendInst(gpa, bb_exit, @backingInt(MockOp.ret_gp), &.{
+            .{ .vreg = out, .kind = .use, .constraint = .{ .fixed = r0 } },
+        }, .{ .flags = .{ .is_terminator = true, .is_ret = true } });
+
+        var alloc = try regalloc.allocate(gpa, &vf);
+        defer alloc.deinit(gpa);
+
+        // n=4, base=100: each outer iter adds (1+2+3)=6 + 4*(4+5+6)=60 = 66 -> 100 + 4*66 = 364!
+        const got = try verifyAndRunAllocated(gpa, &vf, &alloc, &.{ 4, 100 }, &.{});
+        try testing.expectEqual(@as(u64, 364), got);
+    }
+}
+
+test "Regalloc v2: Edit.load_spill.foldable flag invariants (single-use vs reload-cache vs split/restore)" {
+    const gpa = testing.allocator;
+    const r0 = mach.PhysReg.fromIndex(0);
+    const r1 = mach.PhysReg.fromIndex(1);
+
+    // Build a single call-free block where `sp` spills because 4 other values (`h0, h1, h2, tmp`)
+    // are simultaneously live across `sp`'s definition; then `tmp` DIES, freeing a register so
+    // `u1` reloads `sp` into that free reg and `u2` HITS the reload cache! Then `killer` uses all
+    // registers / overwrites the cache before isolated final use `u3`!
+    // Expected:
+    // - `u1`'s `load_spill` MUST have `foldable == false` (because `u2` hit the reload cache!).
+    // - `u2` has 0 `load_spill`s (cache hit!).
+    // - `u3`'s `load_spill` MUST have `foldable == true` (single-use reload, never cached/reused!).
+    // - Every `after_inst` and `edge_edits` `load_spill` MUST have `foldable == false`!
+    var vf = mach.VFunc.init("ra_v2_foldable_invariants", mock_x86_target);
+    defer vf.deinit(gpa);
+
+    const bb0 = try vf.addBlock(gpa);
+    const a = try vf.addVReg(gpa, .gp, 8);
+    const b = try vf.addVReg(gpa, .gp, 8);
+    _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.entry_args), &.{
+        .{ .vreg = a, .kind = .def, .constraint = .{ .fixed = r0 } },
+        .{ .vreg = b, .kind = .def, .constraint = .{ .fixed = r1 } },
+    }, .{});
+
+    // `h0`, `h1`, `tmp`, and `a` occupy all 4 GPRs while `sp` is defined, forcing `sp` to spill.
+    const h0 = try vf.addVReg(gpa, .gp, 8);
+    const h1 = try vf.addVReg(gpa, .gp, 8);
+    const tmp = try vf.addVReg(gpa, .gp, 8);
+    const sp = try vf.addVReg(gpa, .gp, 8);
+    _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.mov_imm), &.{.{ .vreg = h0, .kind = .def }}, .{ .payload = 10 });
+    _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.mov_imm), &.{.{ .vreg = h1, .kind = .def }}, .{ .payload = 11 });
+    _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.mov_imm), &.{.{ .vreg = tmp, .kind = .def }}, .{ .payload = 12 });
+    _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.mov_imm), &.{.{ .vreg = sp, .kind = .def }}, .{ .payload = 99 });
+
+    // Heavily use `h0`, `h1`, `tmp`, `b` so all 4 win registers over `sp` (which has only 3 uses).
+    var acc = a;
+    for (0..4) |_| {
+        for ([_]mach.VReg{ h0, h1, tmp, b }) |v| {
+            const t = try vf.addVReg(gpa, .gp, 8);
+            _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.add2), &.{ .{ .vreg = t, .kind = .def, .constraint = .{ .tied = 1 } }, .{ .vreg = acc, .kind = .use }, .{ .vreg = v, .kind = .use } }, .{});
+            acc = t;
+        }
+    }
+    // `tmp` and `b` are now DEAD! Only `h0`, `h1`, and `acc` occupy 3 of 4 GPRs -> 1 GPR is FREE!
+
+    // Back-to-back uses `u1` and `u2` of spilled `sp`: `u1` reloads `sp` into the free GPR,
+    // and `u2` hits the reload cache -> MUST pin `u1`'s `load_spill.foldable = false`!
+    const u1_def = try vf.addVReg(gpa, .gp, 8);
+    const u1_iid = try vf.appendInst(gpa, bb0, @backingInt(MockOp.add2), &.{
+        .{ .vreg = u1_def, .kind = .def, .constraint = .{ .tied = 1 } },
+        .{ .vreg = acc, .kind = .use },
+        .{ .vreg = sp, .kind = .use },
+    }, .{});
+    const u2_def = try vf.addVReg(gpa, .gp, 8);
+    const u2_iid = try vf.appendInst(gpa, bb0, @backingInt(MockOp.add2), &.{
+        .{ .vreg = u2_def, .kind = .def, .constraint = .{ .tied = 1 } },
+        .{ .vreg = u1_def, .kind = .use },
+        .{ .vreg = sp, .kind = .use },
+    }, .{});
+
+    // Overwrite all caller-saved regs via a non-call clobbering `divmod` (clears reload cache without call-splitting!).
+    const q = try vf.addVReg(gpa, .gp, 8);
+    const rem = try vf.addVReg(gpa, .gp, 8);
+    _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.divmod), &.{
+        .{ .vreg = q, .kind = .def, .constraint = .{ .fixed = r0 } },
+        .{ .vreg = rem, .kind = .def, .constraint = .{ .fixed = r1 } },
+        .{ .vreg = u2_def, .kind = .use, .constraint = .{ .fixed = r0 } },
+        .{ .vreg = h0, .kind = .use, .constraint = .{ .fixed = mach.PhysReg.fromIndex(2) } },
+    }, .{ .clobbers_gp = r0.mask() | r1.mask() });
+
+    const s1 = try vf.addVReg(gpa, .gp, 8);
+    const s2 = try vf.addVReg(gpa, .gp, 8);
+    const s3 = try vf.addVReg(gpa, .gp, 8);
+    _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.add2), &.{ .{ .vreg = s1, .kind = .def, .constraint = .{ .tied = 1 } }, .{ .vreg = q, .kind = .use }, .{ .vreg = rem, .kind = .use } }, .{});
+    _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.add2), &.{ .{ .vreg = s2, .kind = .def, .constraint = .{ .tied = 1 } }, .{ .vreg = s1, .kind = .use }, .{ .vreg = h0, .kind = .use } }, .{});
+    _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.add2), &.{ .{ .vreg = s3, .kind = .def, .constraint = .{ .tied = 1 } }, .{ .vreg = s2, .kind = .use }, .{ .vreg = h1, .kind = .use } }, .{});
+
+    // Single isolated final use `u3` of spilled `sp`: MUST have `foldable == true`!
+    const u3_def = try vf.addVReg(gpa, .gp, 8);
+    const u3_iid = try vf.appendInst(gpa, bb0, @backingInt(MockOp.add2), &.{
+        .{ .vreg = u3_def, .kind = .def, .constraint = .{ .tied = 1 } },
+        .{ .vreg = s3, .kind = .use },
+        .{ .vreg = sp, .kind = .use },
+    }, .{});
+    _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.ret_gp), &.{
+        .{ .vreg = u3_def, .kind = .use, .constraint = .{ .fixed = r0 } },
+    }, .{ .flags = .{ .is_terminator = true, .is_ret = true } });
+
+    var alloc = try regalloc.allocate(gpa, &vf);
+    defer alloc.deinit(gpa);
+
+    // 1. No `after_inst` or `edge_edits` `load_spill` may ever be `foldable`.
+    for (vf.blocks.items, 0..) |*blk, bi| {
+        for (blk.insts.items) |iid| {
+            for (alloc.afterInstEdits(iid)) |ed| {
+                if (ed == .load_spill) try testing.expect(!ed.load_spill.foldable);
+            }
+        }
+        for (0..blk.succs.items.len) |si| {
+            for (alloc.edgeEdits(mach.MBlockId.fromIndex(@intCast(bi)), si)) |ed| {
+                if (ed == .load_spill) try testing.expect(!ed.load_spill.foldable);
+            }
+        }
+    }
+
+    // 2. Confirm `sp` spilled, `u2` hit the reload cache (0 loads), `u1`'s reload was pinned
+    //    `foldable == false`, and `u3`'s isolated reload is `foldable == true`!
+    try testing.expect(alloc.vreg_homes[sp.index()] == .spill);
+    var u1_loads: usize = 0;
+    for (alloc.beforeInstEdits(u1_iid)) |ed| {
+        if (ed == .load_spill) {
+            try testing.expect(!ed.load_spill.foldable);
+            u1_loads += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), u1_loads);
+
+    var u2_loads: usize = 0;
+    for (alloc.beforeInstEdits(u2_iid)) |ed| {
+        if (ed == .load_spill) u2_loads += 1;
+    }
+    try testing.expectEqual(@as(usize, 0), u2_loads);
+
+    var u3_foldable_loads: usize = 0;
+    for (alloc.beforeInstEdits(u3_iid)) |ed| {
+        if (ed == .load_spill and ed.load_spill.foldable) u3_foldable_loads += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), u3_foldable_loads);
+
+    // Exact VM execution check!
+    // a=2, b=5, h0=10, h1=11, tmp=12 -> 4*(10+11+12+5) = 152; acc = 2+152 = 154.
+    // u1 = 154+99 = 253; u2 = 253+99 = 352; divmod(352, 10) = (35, 2).
+    // s1 = 37; s2 = 47; s3 = 58; u3 = 58 + 99 = 157!
+    const got = try verifyAndRunAllocated(gpa, &vf, &alloc, &.{ 2, 5 }, &.{});
+    try testing.expectEqual(@as(u64, 157), got);
+}
+
+test "Regalloc v2: pre-allocation phi/copy affinity bundle coalescing eliminates loop backedge copies" {
+    const gpa = testing.allocator;
+    const r0 = mach.PhysReg.fromIndex(0);
+    const r1 = mach.PhysReg.fromIndex(1);
+
+    // Build a hot loop with a 3-step tied chain (`p_acc -> s1 -> s2 -> s3 -> backedge p_acc`)
+    // where `s1` has higher weight (via extra reads) than `p_acc` and `s3`, so `s1` allocates
+    // FIRST. With affinity bundle coalescing, `p_acc`, `s1`, `s2`, and `s3` share one affinity
+    // group and coalesce onto the SAME physical register -> ZERO `move_reg` edits on the backedge!
+    var vf = mach.VFunc.init("ra_v2_affinity_coalesce", mock_x86_target);
+    defer vf.deinit(gpa);
+
+    const bb0 = try vf.addBlock(gpa);
+    const bb_hdr = try vf.addBlock(gpa);
+    const bb_exit = try vf.addBlock(gpa);
+    vf.block(bb_hdr).loop_depth = 1;
+
+    const n = try vf.addVReg(gpa, .gp, 8);
+    const init_v = try vf.addVReg(gpa, .gp, 8);
+    _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.entry_args), &.{
+        .{ .vreg = n, .kind = .def, .constraint = .{ .fixed = r0 } },
+        .{ .vreg = init_v, .kind = .def, .constraint = .{ .fixed = r1 } },
+    }, .{});
+    const zero = try vf.addVReg(gpa, .gp, 8);
+    const one = try vf.addVReg(gpa, .gp, 8);
+    _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.mov_imm), &.{.{ .vreg = zero, .kind = .def }}, .{ .payload = 0 });
+    _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.mov_imm), &.{.{ .vreg = one, .kind = .def }}, .{ .payload = 1 });
+    _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.jmp), &.{}, .{ .flags = .{ .is_terminator = true } });
+    try vf.addEdge(gpa, bb0, bb_hdr, &.{ zero, init_v });
+
+    const i_p = try vf.addBlockParam(gpa, bb_hdr, .gp, 8);
+    const acc_p = try vf.addBlockParam(gpa, bb_hdr, .gp, 8);
+    const s1 = try vf.addVReg(gpa, .gp, 8);
+    const s2 = try vf.addVReg(gpa, .gp, 8);
+    const s3 = try vf.addVReg(gpa, .gp, 8);
+    const i_next = try vf.addVReg(gpa, .gp, 8);
+    const cnd = try vf.addVReg(gpa, .gp, 8);
+
+    _ = try vf.appendInst(gpa, bb_hdr, @backingInt(MockOp.add2), &.{ .{ .vreg = s1, .kind = .def, .constraint = .{ .tied = 1 } }, .{ .vreg = acc_p, .kind = .use }, .{ .vreg = i_p, .kind = .use } }, .{});
+    _ = try vf.appendInst(gpa, bb_hdr, @backingInt(MockOp.add2), &.{ .{ .vreg = s2, .kind = .def, .constraint = .{ .tied = 1 } }, .{ .vreg = s1, .kind = .use }, .{ .vreg = one, .kind = .use } }, .{});
+    _ = try vf.appendInst(gpa, bb_hdr, @backingInt(MockOp.add2), &.{ .{ .vreg = s3, .kind = .def, .constraint = .{ .tied = 1 } }, .{ .vreg = s2, .kind = .use }, .{ .vreg = one, .kind = .use } }, .{});
+    _ = try vf.appendInst(gpa, bb_hdr, @backingInt(MockOp.add2), &.{ .{ .vreg = i_next, .kind = .def, .constraint = .{ .tied = 1 } }, .{ .vreg = i_p, .kind = .use }, .{ .vreg = one, .kind = .use } }, .{});
+    _ = try vf.appendInst(gpa, bb_hdr, @backingInt(MockOp.cmp_lt), &.{ .{ .vreg = cnd, .kind = .def }, .{ .vreg = i_next, .kind = .use }, .{ .vreg = n, .kind = .use } }, .{});
+    _ = try vf.appendInst(gpa, bb_hdr, @backingInt(MockOp.br_if), &.{.{ .vreg = cnd, .kind = .use }}, .{ .flags = .{ .is_terminator = true } });
+    try vf.addEdge(gpa, bb_hdr, bb_hdr, &.{ i_next, s3 });
+    try vf.addEdge(gpa, bb_hdr, bb_exit, &.{s3});
+
+    const out = try vf.addBlockParam(gpa, bb_exit, .gp, 8);
+    _ = try vf.appendInst(gpa, bb_exit, @backingInt(MockOp.ret_gp), &.{
+        .{ .vreg = out, .kind = .use, .constraint = .{ .fixed = r0 } },
+    }, .{ .flags = .{ .is_terminator = true, .is_ret = true } });
+
+    var alloc = try regalloc.allocate(gpa, &vf);
+    defer alloc.deinit(gpa);
+
+    // `acc_p` and `s3` (and `i_p` and `i_next`) must coalesce onto the same physical registers!
+    try testing.expect(alloc.vreg_homes[acc_p.index()].eql(alloc.vreg_homes[s3.index()]));
+    try testing.expect(alloc.vreg_homes[i_p.index()].eql(alloc.vreg_homes[i_next.index()]));
+
+    // n=5, init_v=10: sum_{i=0..4} (i + 2) = 2+3+4+5+6 = 20 -> 10 + 20 = 30!
+    const got = try verifyAndRunAllocated(gpa, &vf, &alloc, &.{ 5, 10 }, &.{});
+    try testing.expectEqual(@as(u64, 30), got);
+}
+
+test "Regalloc v2 Neon Round 1 regression: bounded eviction must not evict multi-block remat VReg via split path" {
+    const gpa = testing.allocator;
+    const r0 = mach.PhysReg.fromIndex(0);
+    const r1 = mach.PhysReg.fromIndex(1);
+
+    // 4-GPR mock_x86_target:
+    // - `c0, c1, c2` are heavily used across `bb_loop1`, `bb_loop2`, and `bb_loop3` (occupying 3 GPRs
+    //   with high local overlap weight in `bb_loop2`, so they are not evictable in `bb_loop2`).
+    // - `rm` is a multi-block rematerializable VReg (`is_remat = true`, `prio_weight = weight / 8`)
+    //   heavily used in `bb_loop1` (24 uses) and `bb_loop3` (24 uses) -> `prio_weight = 768`,
+    //   and 0-use live-through `bb_loop2` (`rm.density` is low because it spans all 3 loops!).
+    // - `r_hot` is a short single-block VReg in `bb_loop2` with 3 uses (`prio_weight = 512`,
+    //   higher density than `rm`!).
+    // Because Step 2 never splits remat VRegs, Step 1.5 MUST NOT evict `rm` via the partial-split
+    // cost path (`rec_can_split` must require `remat_insts[rec.vreg] == .none`): `rm` must stay
+    // in a physical register (NOT `.remat` across all 3 loops)!
+    var vf = mach.VFunc.init("ra_v2_neon_remat_no_split_evict", mock_x86_target);
+    defer vf.deinit(gpa);
+
+    const bb0 = try vf.addBlock(gpa);
+    const bb_loop1 = try vf.addBlock(gpa);
+    const bb_mid1 = try vf.addBlock(gpa);
+    const bb_loop2 = try vf.addBlock(gpa);
+    const bb_mid2 = try vf.addBlock(gpa);
+    const bb_loop3 = try vf.addBlock(gpa);
+    const bb_exit = try vf.addBlock(gpa);
+    vf.block(bb_loop1).loop_depth = 1;
+    vf.block(bb_loop2).loop_depth = 1;
+    vf.block(bb_loop3).loop_depth = 1;
+
+    const n = try vf.addVReg(gpa, .gp, 8);
+    const seed = try vf.addVReg(gpa, .gp, 8);
+    _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.entry_args), &.{
+        .{ .vreg = n, .kind = .def, .constraint = .{ .fixed = r0 } },
+        .{ .vreg = seed, .kind = .def, .constraint = .{ .fixed = r1 } },
+    }, .{});
+
+    var cs: [3]mach.VReg = undefined;
+    for (0..3) |i| {
+        cs[i] = try vf.addVReg(gpa, .gp, 8);
+        const k = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.mov_imm), &.{.{ .vreg = k, .kind = .def }}, .{ .payload = @intCast(i + 2) });
+        _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.add2), &.{
+            .{ .vreg = cs[i], .kind = .def, .constraint = .{ .tied = 1 } },
+            .{ .vreg = k, .kind = .use },
+            .{ .vreg = seed, .kind = .use },
+        }, .{});
+    }
+    // Rematerializable VReg `rm` (`is_remat = true`)!
+    const rm = try vf.addVReg(gpa, .gp, 8);
+    _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.mov_imm), &.{.{ .vreg = rm, .kind = .def }}, .{
+        .flags = .{ .is_remat = true },
+        .payload = 7,
+    });
+    const zero = try vf.addVReg(gpa, .gp, 8);
+    const one = try vf.addVReg(gpa, .gp, 8);
+    _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.mov_imm), &.{.{ .vreg = zero, .kind = .def }}, .{ .payload = 0 });
+    _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.mov_imm), &.{.{ .vreg = one, .kind = .def }}, .{ .payload = 1 });
+    _ = try vf.appendInst(gpa, bb0, @backingInt(MockOp.jmp), &.{}, .{ .flags = .{ .is_terminator = true } });
+    try vf.addEdge(gpa, bb0, bb_loop1, &.{ zero, zero });
+
+    // Loop 1: 24 uses of `rm` + 10 uses of each `cs[0..3]`.
+    const idx1 = try vf.addBlockParam(gpa, bb_loop1, .gp, 8);
+    const a1 = try vf.addBlockParam(gpa, bb_loop1, .gp, 8);
+    var cur1 = a1;
+    for (0..10) |_| {
+        for (cs) |cv| {
+            const nxt = try vf.addVReg(gpa, .gp, 8);
+            _ = try vf.appendInst(gpa, bb_loop1, @backingInt(MockOp.add2), &.{ .{ .vreg = nxt, .kind = .def, .constraint = .{ .tied = 1 } }, .{ .vreg = cur1, .kind = .use }, .{ .vreg = cv, .kind = .use } }, .{});
+            cur1 = nxt;
+        }
+    }
+    for (0..24) |_| {
+        const nxt = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb_loop1, @backingInt(MockOp.add2), &.{ .{ .vreg = nxt, .kind = .def, .constraint = .{ .tied = 1 } }, .{ .vreg = cur1, .kind = .use }, .{ .vreg = rm, .kind = .use } }, .{});
+        cur1 = nxt;
+    }
+    const i1_next = try vf.addVReg(gpa, .gp, 8);
+    const cnd1 = try vf.addVReg(gpa, .gp, 8);
+    _ = try vf.appendInst(gpa, bb_loop1, @backingInt(MockOp.add2), &.{ .{ .vreg = i1_next, .kind = .def, .constraint = .{ .tied = 1 } }, .{ .vreg = idx1, .kind = .use }, .{ .vreg = one, .kind = .use } }, .{});
+    _ = try vf.appendInst(gpa, bb_loop1, @backingInt(MockOp.cmp_lt), &.{ .{ .vreg = cnd1, .kind = .def }, .{ .vreg = i1_next, .kind = .use }, .{ .vreg = n, .kind = .use } }, .{});
+    _ = try vf.appendInst(gpa, bb_loop1, @backingInt(MockOp.br_if), &.{.{ .vreg = cnd1, .kind = .use }}, .{ .flags = .{ .is_terminator = true } });
+    try vf.addEdge(gpa, bb_loop1, bb_loop1, &.{ i1_next, cur1 });
+    try vf.addEdge(gpa, bb_loop1, bb_mid1, &.{cur1});
+
+    const m1 = try vf.addBlockParam(gpa, bb_mid1, .gp, 8);
+    _ = try vf.appendInst(gpa, bb_mid1, @backingInt(MockOp.jmp), &.{}, .{ .flags = .{ .is_terminator = true } });
+    try vf.addEdge(gpa, bb_mid1, bb_loop2, &.{ zero, m1 });
+
+    // Loop 2: 0 uses of `rm`! Heavy uses of `cs[0..3]` (6 uses each -> overlap_w >= 768 so cs[0..3]
+    // cannot be evicted!) + short high-density `r_hot` (def + 3 uses -> prio_weight = 512 < rm's 768!).
+    const idx2 = try vf.addBlockParam(gpa, bb_loop2, .gp, 8);
+    const a2 = try vf.addBlockParam(gpa, bb_loop2, .gp, 8);
+    var cur2 = a2;
+    for (0..6) |_| {
+        for (cs) |cv| {
+            const nxt = try vf.addVReg(gpa, .gp, 8);
+            _ = try vf.appendInst(gpa, bb_loop2, @backingInt(MockOp.add2), &.{ .{ .vreg = nxt, .kind = .def, .constraint = .{ .tied = 1 } }, .{ .vreg = cur2, .kind = .use }, .{ .vreg = cv, .kind = .use } }, .{});
+            cur2 = nxt;
+        }
+    }
+    const r_hot = try vf.addVReg(gpa, .gp, 8);
+    _ = try vf.appendInst(gpa, bb_loop2, @backingInt(MockOp.add2), &.{
+        .{ .vreg = r_hot, .kind = .def, .constraint = .{ .tied = 1 } },
+        .{ .vreg = idx2, .kind = .use },
+        .{ .vreg = one, .kind = .use },
+    }, .{});
+    for (0..2) |_| {
+        const nxt = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb_loop2, @backingInt(MockOp.add2), &.{
+            .{ .vreg = nxt, .kind = .def, .constraint = .{ .tied = 1 } },
+            .{ .vreg = cur2, .kind = .use },
+            .{ .vreg = r_hot, .kind = .use },
+        }, .{});
+        cur2 = nxt;
+    }
+    const cnd2 = try vf.addVReg(gpa, .gp, 8);
+    _ = try vf.appendInst(gpa, bb_loop2, @backingInt(MockOp.cmp_lt), &.{ .{ .vreg = cnd2, .kind = .def }, .{ .vreg = r_hot, .kind = .use }, .{ .vreg = n, .kind = .use } }, .{});
+    _ = try vf.appendInst(gpa, bb_loop2, @backingInt(MockOp.br_if), &.{.{ .vreg = cnd2, .kind = .use }}, .{ .flags = .{ .is_terminator = true } });
+    try vf.addEdge(gpa, bb_loop2, bb_loop2, &.{ r_hot, cur2 });
+    try vf.addEdge(gpa, bb_loop2, bb_mid2, &.{cur2});
+
+    const m2 = try vf.addBlockParam(gpa, bb_mid2, .gp, 8);
+    _ = try vf.appendInst(gpa, bb_mid2, @backingInt(MockOp.jmp), &.{}, .{ .flags = .{ .is_terminator = true } });
+    try vf.addEdge(gpa, bb_mid2, bb_loop3, &.{ zero, m2 });
+
+    // Loop 3: 24 uses of `rm` + 10 uses of each `cs[0..3]`.
+    const idx3 = try vf.addBlockParam(gpa, bb_loop3, .gp, 8);
+    const a3 = try vf.addBlockParam(gpa, bb_loop3, .gp, 8);
+    var cur3 = a3;
+    for (0..10) |_| {
+        for (cs) |cv| {
+            const nxt = try vf.addVReg(gpa, .gp, 8);
+            _ = try vf.appendInst(gpa, bb_loop3, @backingInt(MockOp.add2), &.{ .{ .vreg = nxt, .kind = .def, .constraint = .{ .tied = 1 } }, .{ .vreg = cur3, .kind = .use }, .{ .vreg = cv, .kind = .use } }, .{});
+            cur3 = nxt;
+        }
+    }
+    for (0..24) |_| {
+        const nxt = try vf.addVReg(gpa, .gp, 8);
+        _ = try vf.appendInst(gpa, bb_loop3, @backingInt(MockOp.add2), &.{ .{ .vreg = nxt, .kind = .def, .constraint = .{ .tied = 1 } }, .{ .vreg = cur3, .kind = .use }, .{ .vreg = rm, .kind = .use } }, .{});
+        cur3 = nxt;
+    }
+    const i3_next = try vf.addVReg(gpa, .gp, 8);
+    const cnd3 = try vf.addVReg(gpa, .gp, 8);
+    _ = try vf.appendInst(gpa, bb_loop3, @backingInt(MockOp.add2), &.{ .{ .vreg = i3_next, .kind = .def, .constraint = .{ .tied = 1 } }, .{ .vreg = idx3, .kind = .use }, .{ .vreg = one, .kind = .use } }, .{});
+    _ = try vf.appendInst(gpa, bb_loop3, @backingInt(MockOp.cmp_lt), &.{ .{ .vreg = cnd3, .kind = .def }, .{ .vreg = i3_next, .kind = .use }, .{ .vreg = n, .kind = .use } }, .{});
+    _ = try vf.appendInst(gpa, bb_loop3, @backingInt(MockOp.br_if), &.{.{ .vreg = cnd3, .kind = .use }}, .{ .flags = .{ .is_terminator = true } });
+    try vf.addEdge(gpa, bb_loop3, bb_loop3, &.{ i3_next, cur3 });
+    try vf.addEdge(gpa, bb_loop3, bb_exit, &.{cur3});
+
+    const out = try vf.addBlockParam(gpa, bb_exit, .gp, 8);
+    _ = try vf.appendInst(gpa, bb_exit, @backingInt(MockOp.ret_gp), &.{
+        .{ .vreg = out, .kind = .use, .constraint = .{ .fixed = r0 } },
+    }, .{ .flags = .{ .is_terminator = true, .is_ret = true } });
+
+    var alloc = try regalloc.allocate(gpa, &vf);
+    defer alloc.deinit(gpa);
+
+    // `rm` MUST stay in a physical register (NOT evicted via partial-split cost path into `.remat`!).
+    try testing.expect(alloc.vreg_homes[rm.index()] == .reg);
+
+    // n=2, seed=10 -> cs={12,13,14}, sum(cs)=39, rm=7.
+    // Loop1: 2 * (10*39 + 24*7) = 2 * (390 + 168) = 1116.
+    // Loop2: iter0 (6*39 + 2*1)=236, iter1 (6*39 + 2*2)=238 -> 474.
+    // Loop3: 1116 -> total = 2706!
+    const got = try verifyAndRunAllocated(gpa, &vf, &alloc, &.{ 2, 10 }, &.{});
+    try testing.expectEqual(@as(u64, 2706), got);
+}

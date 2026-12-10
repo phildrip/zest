@@ -51,7 +51,12 @@ pub const SpillSlotInfo = struct {
 
 pub const Edit = union(enum) {
     move_reg: struct { class: RegClass, dst: PhysReg, src: PhysReg, byte_size: u8 },
-    load_spill: struct { class: RegClass, dst: PhysReg, slot: SpillSlot, byte_size: u8 },
+    /// Reloads a spilled value from `slot` into `dst`.
+    /// `foldable` is `true` ONLY when `regalloc` proves this reload is a single-instruction
+    /// `.use` legalization load in `before_inst` that is NOT reused by `optimizeBlockSpillReloads`
+    /// and NOT a split-boundary, call-boundary, or live-through home restore. Target emitters
+    /// (e.g. x86_64) may fold a `foldable` load directly into a memory operand of the next VInst.
+    load_spill: struct { class: RegClass, dst: PhysReg, slot: SpillSlot, byte_size: u8, foldable: bool = false },
     store_spill: struct { class: RegClass, slot: SpillSlot, src: PhysReg, byte_size: u8 },
     remat: struct { class: RegClass, dst: PhysReg, inst: VInstId, byte_size: u8 },
 };
@@ -154,6 +159,8 @@ pub const ParallelCopy = struct {
     dst: Location,
     src: Location,
     byte_size: u8,
+    /// True only for single-instruction `.use` spill reloads in `legalizeInst`'s `pre_copies`.
+    foldable: bool = false,
 };
 
 const ClobberPoint = struct {
@@ -169,6 +176,11 @@ const LiveSeg = struct {
     end: u32,
 };
 
+/// Contiguous sub-range of a VReg's lifetime within a single basic block.
+/// Call-free blocks have at most 1 `BlockSpan` per VReg (`is_block_first == is_block_last == true`).
+/// Blocks with call split points partition a call-crossing VReg into alternating call-free
+/// intervals and 1-point call-bridge spans (`is_call_bridge == true`, `start == end == call_pos + 1`)
+/// so pre-call and post-call regions can independently receive caller-saved registers.
 const BlockSpan = struct {
     rpo_idx: u32,
     bid: MBlockId,
@@ -178,6 +190,9 @@ const BlockSpan = struct {
     forb: u64,
     avoid: u64,
     is_def_block: bool,
+    is_block_first: bool = true,
+    is_block_last: bool = true,
+    is_call_bridge: bool = false,
     loc: Location,
 };
 
@@ -187,33 +202,79 @@ const SplitState = struct {
     vreg_span_ranges: []ExtraRange,
     all_spans: []BlockSpan,
     block_rpo_idx: []u32,
+    /// Indexed by `VInstId`; `true` iff this call instruction was used as an intra-block
+    /// split boundary when building `all_spans`.
+    is_split_call_inst: []bool,
     any_split: bool = false,
 
-    fn deinit(self: *SplitState, gpa: Allocator) void {
-        gpa.free(self.is_split);
-        gpa.free(self.vreg_span_ranges);
-        gpa.free(self.all_spans);
-        gpa.free(self.block_rpo_idx);
+    /// Returns the assigned `Location` of `v` at exact linear program point `pos`.
+    /// Because each VReg's `all_spans` slice is strictly sorted and pairwise disjoint by
+    /// `[start, end]`, binary search finds the exact sub-span covering `pos` in O(log k).
+    inline fn homeAtPos(self: *const SplitState, v: VReg, pos: u32) Location {
+        const vi = v.index();
+        if (!self.is_split[vi]) return self.vreg_homes[vi];
+        const r = self.vreg_span_ranges[vi];
+        const spans = self.all_spans[r.start .. r.start + r.len];
+        var lo: usize = 0;
+        var hi: usize = spans.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const sp = spans[mid];
+            if (sp.end < pos) {
+                lo = mid + 1;
+            } else if (sp.start > pos) {
+                hi = mid;
+            } else {
+                return sp.loc;
+            }
+        }
+        return self.vreg_homes[vi];
     }
 
-    inline fn homeOf(self: *const SplitState, v: VReg, bid: MBlockId) Location {
+    /// Returns the `Location` of `v` at entry to `bid` (the first sub-span of `v` in `bid`).
+    inline fn homeAtBlockStart(self: *const SplitState, v: VReg, bid: MBlockId) Location {
         const vi = v.index();
         if (!self.is_split[vi]) return self.vreg_homes[vi];
         const r = self.vreg_span_ranges[vi];
         const spans = self.all_spans[r.start .. r.start + r.len];
         const target_rpo = self.block_rpo_idx[bid.index()];
+        // Lower bound on `rpo_idx`: finds the FIRST sub-span in `bid`.
         var lo: usize = 0;
         var hi: usize = spans.len;
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
-            const mr = spans[mid].rpo_idx;
-            if (mr < target_rpo) {
+            if (spans[mid].rpo_idx < target_rpo) {
                 lo = mid + 1;
-            } else if (mr > target_rpo) {
-                hi = mid;
             } else {
-                return spans[mid].loc;
+                hi = mid;
             }
+        }
+        if (lo < spans.len and spans[lo].rpo_idx == target_rpo) {
+            return spans[lo].loc;
+        }
+        return self.vreg_homes[vi];
+    }
+
+    /// Returns the `Location` of `v` at exit from `bid` (the last sub-span of `v` in `bid`).
+    inline fn homeAtBlockEnd(self: *const SplitState, v: VReg, bid: MBlockId) Location {
+        const vi = v.index();
+        if (!self.is_split[vi]) return self.vreg_homes[vi];
+        const r = self.vreg_span_ranges[vi];
+        const spans = self.all_spans[r.start .. r.start + r.len];
+        const target_rpo = self.block_rpo_idx[bid.index()];
+        // Upper bound on `rpo_idx`: `lo - 1` is the LAST sub-span in `bid`.
+        var lo: usize = 0;
+        var hi: usize = spans.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (spans[mid].rpo_idx <= target_rpo) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if (lo > 0 and spans[lo - 1].rpo_idx == target_rpo) {
+            return spans[lo - 1].loc;
         }
         return self.vreg_homes[vi];
     }
@@ -225,10 +286,15 @@ const Bundle = struct {
     segs: []LiveSeg,
     weight: u64,
     prio_weight: u64,
+    /// Spill weight density (`(prio_weight * 64) / max(total_len, 1)`), used by bounded
+    /// eviction to let short hot loop ranges evict long low-density outer live-throughs
+    /// without ping-pong cycles.
+    density: u64,
     total_len: u32,
     forb: u64,
     avoid: u64,
     splits_done: u8,
+    evictions: u8,
 };
 
 /// Allocates physical registers and spill slots for `vfunc`.
@@ -363,12 +429,17 @@ pub fn allocate(gpa: Allocator, vfunc: *VFunc) AllocError!AllocResult {
         block_rpo_idx[bid.index()] = @intCast(ri);
     }
 
+    const is_split_call_inst = try gpa.alloc(bool, num_insts);
+    defer gpa.free(is_split_call_inst);
+    @memset(is_split_call_inst, false);
+
     var split_state: SplitState = .{
         .vreg_homes = vreg_homes,
         .is_split = is_split,
         .vreg_span_ranges = vreg_span_ranges,
         .all_spans = &.{},
         .block_rpo_idx = block_rpo_idx,
+        .is_split_call_inst = is_split_call_inst,
         .any_split = false,
     };
     defer gpa.free(split_state.all_spans);
@@ -433,6 +504,7 @@ pub fn allocate(gpa: Allocator, vfunc: *VFunc) AllocError!AllocResult {
         .gpa = gpa,
         .vfunc = vfunc,
         .split_state = &split_state,
+        .inst_pos = inst_pos,
         .operand_regs = operand_regs,
         .spill_slots = &spill_slots,
         .edits = &edits,
@@ -477,8 +549,8 @@ pub fn allocate(gpa: Allocator, vfunc: *VFunc) AllocError!AllocResult {
             defer copies.deinit(gpa);
 
             for (args, target_blk.params.items) |arg_v, param_v| {
-                const dst_loc = split_state.homeOf(param_v, edge.target);
-                const src_loc = split_state.homeOf(arg_v, bid);
+                const dst_loc = split_state.homeAtBlockStart(param_v, edge.target);
+                const src_loc = split_state.homeAtBlockEnd(arg_v, bid);
                 if (dst_loc == .none or dst_loc == .remat) continue; // dead or remat block parameter
                 if (src_loc == .none) return error.InvalidEdge;
                 if (dst_loc.eql(src_loc)) continue;
@@ -503,8 +575,8 @@ pub fn allocate(gpa: Allocator, vfunc: *VFunc) AllocError!AllocResult {
                         if (vi >= num_vregs or !split_state.is_split[vi]) continue;
                         const v = VReg.fromIndex(@intCast(vi));
                         if (isBlockParam(target_blk, v)) continue;
-                        const src_loc = split_state.homeOf(v, bid);
-                        const dst_loc = split_state.homeOf(v, edge.target);
+                        const src_loc = split_state.homeAtBlockEnd(v, bid);
+                        const dst_loc = split_state.homeAtBlockStart(v, edge.target);
                         if (dst_loc == .none or dst_loc == .remat) continue;
                         if (src_loc == .none) return error.InvalidEdge;
                         if (dst_loc.eql(src_loc)) continue;
@@ -992,7 +1064,17 @@ fn runSegmentedGreedyAlloc(
         }
     }
 
-    // Build exact per-block live spans for every VReg in a single sparse pass over RPO blocks.
+    // Maximum intra-block call split points per basic block (caps worst-case span count
+    // in huge straight-line blocks with hundreds of calls, guaranteeing linear compile time).
+    const max_call_splits_per_block: usize = 16;
+
+    // Affinity edges collected during the single RPO scan for pre-allocation phi/copy/tied
+    // bundle coalescing (union-find over non-overlapping VRegs).
+    var affinity_edges: std.ArrayListUnmanaged(AffinityEdge) = .empty;
+    defer affinity_edges.deinit(gpa);
+
+    // Build exact per-block (and intra-block call-partitioned) live spans for every VReg
+    // in a single sparse pass over RPO blocks.
     const RawSpan = struct {
         vi: u32,
         span: BlockSpan,
@@ -1016,9 +1098,18 @@ fn runSegmentedGreedyAlloc(
     defer gpa.free(blk_wsum);
     const blk_is_def = try gpa.alloc(bool, num_vregs);
     defer gpa.free(blk_is_def);
+    const touched_slot = try gpa.alloc(u32, num_vregs);
+    defer gpa.free(touched_slot);
 
     var touched_vregs: std.ArrayListUnmanaged(u32) = .empty;
     defer touched_vregs.deinit(gpa);
+
+    // Per-sub-segment weights & def flags for call-bearing blocks (only populated when a
+    // block actually has >= 1 intra-block call split point!).
+    var seg_weights: std.ArrayListUnmanaged([max_call_splits_per_block + 1]u64) = .empty;
+    defer seg_weights.deinit(gpa);
+    var seg_def_idx: std.ArrayListUnmanaged(u8) = .empty;
+    defer seg_def_idx.deinit(gpa);
 
     const touchPos = struct {
         fn touch(
@@ -1027,13 +1118,18 @@ fn runSegmentedGreedyAlloc(
             pos: u32,
             w_add: u64,
             is_def: bool,
+            seg_i: usize,
+            track_segs: bool,
             stamp: u32,
             stamps: []u32,
             smin: []u32,
             smax: []u32,
             wsum: []u64,
             is_defs: []bool,
+            t_slot: []u32,
             touched: *std.ArrayListUnmanaged(u32),
+            s_weights: *std.ArrayListUnmanaged([max_call_splits_per_block + 1]u64),
+            s_def_idx: *std.ArrayListUnmanaged(u8),
         ) Allocator.Error!void {
             if (stamps[vi] != stamp) {
                 stamps[vi] = stamp;
@@ -1041,15 +1137,36 @@ fn runSegmentedGreedyAlloc(
                 smax[vi] = pos;
                 wsum[vi] = w_add;
                 is_defs[vi] = is_def;
+                const slot: u32 = @intCast(touched.items.len);
+                t_slot[vi] = slot;
                 try touched.append(alloc, vi);
+                if (track_segs) {
+                    var sw: [max_call_splits_per_block + 1]u64 = @splat(0);
+                    sw[seg_i] = w_add;
+                    try s_weights.append(alloc, sw);
+                    try s_def_idx.append(alloc, if (is_def) @intCast(seg_i) else 255);
+                }
             } else {
                 if (pos < smin[vi]) smin[vi] = pos;
                 if (pos > smax[vi]) smax[vi] = pos;
                 wsum[vi] +|= w_add;
                 if (is_def) is_defs[vi] = true;
+                if (track_segs) {
+                    const slot = t_slot[vi];
+                    s_weights.items[slot][seg_i] +|= w_add;
+                    if (is_def) s_def_idx.items[slot] = @intCast(seg_i);
+                }
             }
         }
     }.touch;
+
+    const CallSplit = struct {
+        pos: u32,
+        mask_gp: u64,
+        mask_fp: u64,
+        avoid_gp: u64,
+        avoid_fp: u64,
+    };
 
     var clobber_cursor: usize = 0;
 
@@ -1061,6 +1178,66 @@ fn runSegmentedGreedyAlloc(
         const stamp: u32 = @intCast(rpo_idx + 1);
         const blk_w = blockWeight(vfunc, bid);
         touched_vregs.clearRetainingCapacity();
+        seg_weights.clearRetainingCapacity();
+        seg_def_idx.clearRetainingCapacity();
+
+        // Advance `clobber_cursor` to the slice of `clobbers` inside `[b_start, b_end)`.
+        while (clobber_cursor < clobbers.len and clobbers[clobber_cursor].pos < b_start) : (clobber_cursor += 1) {}
+        var clobber_end = clobber_cursor;
+        while (clobber_end < clobbers.len and clobbers[clobber_end].pos < b_end) : (clobber_end += 1) {}
+        const blk_clobbers = clobbers[clobber_cursor..clobber_end];
+        clobber_cursor = clobber_end;
+
+        // Identify up to `max_call_splits_per_block` intra-block call split points in `bid`.
+        // Only split on non-terminator calls with non-zero clobbers and no early_def / use+def
+        // aliasing of the same VReg so fixed call-arg and return constraints stay intact.
+        var call_splits: [max_call_splits_per_block]CallSplit = undefined;
+        var num_call_splits: usize = 0;
+        if (blk_clobbers.len > 0) {
+            var ci: usize = 0;
+            for (blk.insts.items) |iid| {
+                if (num_call_splits >= max_call_splits_per_block) break;
+                const inst = vfunc.insts.items[iid.index()];
+                if (!inst.flags.is_call or inst.flags.is_terminator) continue;
+                const pos = inst_pos[iid.index()];
+                const clob_pos = pos + 1;
+                while (ci < blk_clobbers.len and blk_clobbers[ci].pos < clob_pos) : (ci += 1) {}
+                if (ci >= blk_clobbers.len or blk_clobbers[ci].pos != clob_pos) continue;
+                const cp = blk_clobbers[ci];
+                if ((cp.mask_gp | cp.mask_fp) == 0) continue;
+
+                // Ensure no early_def and no VReg is both used and defined at this call.
+                const ops = vfunc.instOperands(iid);
+                var safe_split = true;
+                for (ops) |op| {
+                    if (op.kind == .early_def) {
+                        safe_split = false;
+                        break;
+                    }
+                    if (op.kind == .def) {
+                        for (ops) |uop| {
+                            if (uop.kind == .use and uop.vreg == op.vreg) {
+                                safe_split = false;
+                                break;
+                            }
+                        }
+                        if (!safe_split) break;
+                    }
+                }
+                if (!safe_split) continue;
+
+                split_state.is_split_call_inst[iid.index()] = true;
+                call_splits[num_call_splits] = .{
+                    .pos = pos,
+                    .mask_gp = cp.mask_gp,
+                    .mask_fp = cp.mask_fp,
+                    .avoid_gp = cp.avoid_gp,
+                    .avoid_fp = cp.avoid_fp,
+                };
+                num_call_splits += 1;
+            }
+        }
+        const track_segs = num_call_splits > 0;
 
         if (words > 0) {
             const in_slice = live_in[bi * words .. (bi + 1) * words];
@@ -1072,7 +1249,7 @@ fn runSegmentedGreedyAlloc(
                     bits &= bits - 1;
                     const vi = wi * 64 + tz;
                     if (vi < num_vregs) {
-                        try touchPos(gpa, @intCast(vi), b_start, 0, false, stamp, seen_stamp, blk_smin, blk_smax, blk_wsum, blk_is_def, &touched_vregs);
+                        try touchPos(gpa, @intCast(vi), b_start, 0, false, 0, track_segs, stamp, seen_stamp, blk_smin, blk_smax, blk_wsum, blk_is_def, touched_slot, &touched_vregs, &seg_weights, &seg_def_idx);
                     }
                 }
                 bits = out_slice[wi];
@@ -1081,7 +1258,7 @@ fn runSegmentedGreedyAlloc(
                     bits &= bits - 1;
                     const vi = wi * 64 + tz;
                     if (vi < num_vregs) {
-                        try touchPos(gpa, @intCast(vi), b_end - 1, 0, false, stamp, seen_stamp, blk_smin, blk_smax, blk_wsum, blk_is_def, &touched_vregs);
+                        try touchPos(gpa, @intCast(vi), b_end - 1, 0, false, num_call_splits, track_segs, stamp, seen_stamp, blk_smin, blk_smax, blk_wsum, blk_is_def, touched_slot, &touched_vregs, &seg_weights, &seg_def_idx);
                     }
                 }
             }
@@ -1090,13 +1267,16 @@ fn runSegmentedGreedyAlloc(
         for (blk.params.items) |p| {
             const vi = p.index();
             def_counts[vi] +|= 1;
-            try touchPos(gpa, vi, b_start, blk_w, true, stamp, seen_stamp, blk_smin, blk_smax, blk_wsum, blk_is_def, &touched_vregs);
+            try touchPos(gpa, vi, b_start, blk_w, true, 0, track_segs, stamp, seen_stamp, blk_smin, blk_smax, blk_wsum, blk_is_def, touched_slot, &touched_vregs, &seg_weights, &seg_def_idx);
         }
 
+        var cur_seg: usize = 0;
         for (blk.insts.items) |iid| {
             const pos = inst_pos[iid.index()];
             const inst = vfunc.insts.items[iid.index()];
             const ops = vfunc.instOperands(iid);
+            const is_split_call = split_state.is_split_call_inst[iid.index()];
+
             if (inst.flags.is_remat and
                 !inst.flags.is_call and
                 !inst.flags.is_terminator and
@@ -1113,6 +1293,7 @@ fn runSegmentedGreedyAlloc(
                 const dv = ops[0].vreg;
                 const sv = ops[1].vreg;
                 if (dv != sv and vfunc.vregInfo(dv).class == vfunc.vregInfo(sv).class) {
+                    try affinity_edges.append(gpa, .{ .u = dv.index(), .v = sv.index(), .weight = blk_w });
                     if (blk_w >= coalesce_prios[dv.index()]) {
                         coalesce_partners[dv.index()] = sv;
                         coalesce_prios[dv.index()] = blk_w;
@@ -1125,18 +1306,19 @@ fn runSegmentedGreedyAlloc(
             }
             var inst_fixed_use_gp: u64 = 0;
             var inst_fixed_use_fp: u64 = 0;
+            const def_seg: usize = if (is_split_call) cur_seg + 1 else cur_seg;
             for (ops) |op| {
                 const vi = op.vreg.index();
                 switch (op.kind) {
-                    .use => try touchPos(gpa, vi, pos, blk_w, false, stamp, seen_stamp, blk_smin, blk_smax, blk_wsum, blk_is_def, &touched_vregs),
+                    .use => try touchPos(gpa, vi, pos, blk_w, false, cur_seg, track_segs, stamp, seen_stamp, blk_smin, blk_smax, blk_wsum, blk_is_def, touched_slot, &touched_vregs, &seg_weights, &seg_def_idx),
                     .early_def => {
                         def_counts[vi] +|= 1;
-                        try touchPos(gpa, vi, pos, blk_w, true, stamp, seen_stamp, blk_smin, blk_smax, blk_wsum, blk_is_def, &touched_vregs);
-                        try touchPos(gpa, vi, pos + 2, 0, true, stamp, seen_stamp, blk_smin, blk_smax, blk_wsum, blk_is_def, &touched_vregs);
+                        try touchPos(gpa, vi, pos, blk_w, true, cur_seg, track_segs, stamp, seen_stamp, blk_smin, blk_smax, blk_wsum, blk_is_def, touched_slot, &touched_vregs, &seg_weights, &seg_def_idx);
+                        try touchPos(gpa, vi, pos + 2, 0, true, def_seg, track_segs, stamp, seen_stamp, blk_smin, blk_smax, blk_wsum, blk_is_def, touched_slot, &touched_vregs, &seg_weights, &seg_def_idx);
                     },
                     .def => {
                         def_counts[vi] +|= 1;
-                        try touchPos(gpa, vi, pos + 2, blk_w, true, stamp, seen_stamp, blk_smin, blk_smax, blk_wsum, blk_is_def, &touched_vregs);
+                        try touchPos(gpa, vi, pos + 2, blk_w, true, def_seg, track_segs, stamp, seen_stamp, blk_smin, blk_smax, blk_wsum, blk_is_def, touched_slot, &touched_vregs, &seg_weights, &seg_def_idx);
                     },
                 }
                 switch (op.constraint) {
@@ -1155,6 +1337,7 @@ fn runSegmentedGreedyAlloc(
                         // Record bidirectional coalescing preference so whichever of {def, use}
                         // allocates first under priority ordering, the other coalesces with it!
                         if (u_vreg != op.vreg and vfunc.vregInfo(u_vreg).class == vfunc.vregInfo(op.vreg).class) {
+                            try affinity_edges.append(gpa, .{ .u = vi, .v = u_vreg.index(), .weight = blk_w });
                             if (blk_w >= coalesce_prios[u_vreg.index()]) {
                                 coalesce_partners[u_vreg.index()] = op.vreg;
                                 coalesce_prios[u_vreg.index()] = blk_w;
@@ -1168,6 +1351,7 @@ fn runSegmentedGreedyAlloc(
                     .any => {},
                 }
             }
+            if (is_split_call) cur_seg += 1;
             if (inst_fixed_use_gp != 0 or inst_fixed_use_fp != 0) {
                 for (ops) |op| {
                     if (op.kind == .use and op.constraint != .fixed) {
@@ -1184,11 +1368,14 @@ fn runSegmentedGreedyAlloc(
         for (blk.succs.items) |edge| {
             const target_blk = vfunc.blockConst(edge.target);
             const edge_w = loopWeight(@max(blk.loop_depth, target_blk.loop_depth));
+            const is_backedge = split_state.block_rpo_idx[edge.target.index()] <= rpo_idx;
+            const aff_w: u64 = if (is_backedge) edge_w *| 2 else edge_w;
             const args = vfunc.edgeArgs(edge);
             for (args, target_blk.params.items) |a, p| {
                 const vi = a.index();
-                try touchPos(gpa, vi, b_end - 2, blk_w, false, stamp, seen_stamp, blk_smin, blk_smax, blk_wsum, blk_is_def, &touched_vregs);
+                try touchPos(gpa, vi, b_end - 2, blk_w, false, num_call_splits, track_segs, stamp, seen_stamp, blk_smin, blk_smax, blk_wsum, blk_is_def, touched_slot, &touched_vregs, &seg_weights, &seg_def_idx);
                 if (a != p and vfunc.vregInfo(a).class == vfunc.vregInfo(p).class) {
+                    try affinity_edges.append(gpa, .{ .u = p.index(), .v = a.index(), .weight = aff_w });
                     if (edge_w >= coalesce_prios[p.index()]) {
                         coalesce_partners[p.index()] = a;
                         coalesce_prios[p.index()] = edge_w;
@@ -1201,40 +1388,120 @@ fn runSegmentedGreedyAlloc(
             }
         }
 
-        // Advance `clobber_cursor` to the slice of `clobbers` inside `[b_start, b_end)`.
-        while (clobber_cursor < clobbers.len and clobbers[clobber_cursor].pos < b_start) : (clobber_cursor += 1) {}
-        var clobber_end = clobber_cursor;
-        while (clobber_end < clobbers.len and clobbers[clobber_end].pos < b_end) : (clobber_end += 1) {}
-        const blk_clobbers = clobbers[clobber_cursor..clobber_end];
-        clobber_cursor = clobber_end;
-
         for (touched_vregs.items) |vi| {
             const s = blk_smin[vi];
             const e = blk_smax[vi];
             const rc = vfunc.vregs.items[vi].class;
-            var forb: u64 = 0;
-            var avoid: u64 = 0;
-            for (blk_clobbers) |cp| {
-                if (cp.pos > s and cp.pos < e) {
-                    forb |= if (rc == .gp) cp.mask_gp else cp.mask_fp;
-                    avoid |= if (rc == .gp) cp.avoid_gp else cp.avoid_fp;
+
+            // Fast path: no intra-block call split points in `bid`, or VReg doesn't cross any
+            // split call that clobbers its RegClass.
+            var did_sub_split = false;
+            if (track_segs and s < e) {
+                var j_first: usize = 0;
+                while (j_first < num_call_splits and s > call_splits[j_first].pos) : (j_first += 1) {}
+                var j_last: usize = num_call_splits;
+                while (j_last > 0 and e < call_splits[j_last - 1].pos + 2) : (j_last -= 1) {}
+
+                if (j_first < j_last) {
+                    var any_rc_clobber = false;
+                    for (j_first..j_last) |cj| {
+                        const cm = if (rc == .gp) call_splits[cj].mask_gp else call_splits[cj].mask_fp;
+                        if (cm != 0) {
+                            any_rc_clobber = true;
+                            break;
+                        }
+                    }
+                    if (any_rc_clobber) {
+                        did_sub_split = true;
+                        const slot = touched_slot[vi];
+                        const sw = seg_weights.items[slot];
+                        const d_idx = seg_def_idx.items[slot];
+
+                        for (j_first..j_last + 1) |j| {
+                            const seg_s: u32 = if (j == j_first) s else call_splits[j - 1].pos + 2;
+                            const seg_e: u32 = if (j == j_last) e else call_splits[j].pos;
+                            assert(seg_s <= seg_e);
+                            var seg_forb: u64 = 0;
+                            var seg_avoid: u64 = 0;
+                            for (blk_clobbers) |cp| {
+                                if (cp.pos > seg_s and cp.pos < seg_e) {
+                                    seg_forb |= if (rc == .gp) cp.mask_gp else cp.mask_fp;
+                                    seg_avoid |= if (rc == .gp) cp.avoid_gp else cp.avoid_fp;
+                                }
+                            }
+                            try raw_spans.append(gpa, .{
+                                .vi = vi,
+                                .span = .{
+                                    .rpo_idx = @intCast(rpo_idx),
+                                    .bid = bid,
+                                    .start = seg_s,
+                                    .end = seg_e,
+                                    .use_weight = sw[j],
+                                    .forb = seg_forb,
+                                    .avoid = seg_avoid,
+                                    .is_def_block = (d_idx == j),
+                                    .is_block_first = (j == j_first),
+                                    .is_block_last = (j == j_last),
+                                    .is_call_bridge = false,
+                                    .loc = .none,
+                                },
+                            });
+                            span_counts[vi] += 1;
+
+                            if (j < j_last) {
+                                const cs = call_splits[j];
+                                try raw_spans.append(gpa, .{
+                                    .vi = vi,
+                                    .span = .{
+                                        .rpo_idx = @intCast(rpo_idx),
+                                        .bid = bid,
+                                        .start = cs.pos + 1,
+                                        .end = cs.pos + 1,
+                                        .use_weight = 0,
+                                        .forb = if (rc == .gp) cs.mask_gp else cs.mask_fp,
+                                        .avoid = if (rc == .gp) cs.avoid_gp else cs.avoid_fp,
+                                        .is_def_block = false,
+                                        .is_block_first = false,
+                                        .is_block_last = false,
+                                        .is_call_bridge = true,
+                                        .loc = .none,
+                                    },
+                                });
+                                span_counts[vi] += 1;
+                            }
+                        }
+                    }
                 }
             }
-            try raw_spans.append(gpa, .{
-                .vi = vi,
-                .span = .{
-                    .rpo_idx = @intCast(rpo_idx),
-                    .bid = bid,
-                    .start = s,
-                    .end = e,
-                    .use_weight = blk_wsum[vi],
-                    .forb = forb,
-                    .avoid = avoid,
-                    .is_def_block = blk_is_def[vi],
-                    .loc = .none,
-                },
-            });
-            span_counts[vi] += 1;
+
+            if (!did_sub_split) {
+                var forb: u64 = 0;
+                var avoid: u64 = 0;
+                for (blk_clobbers) |cp| {
+                    if (cp.pos > s and cp.pos < e) {
+                        forb |= if (rc == .gp) cp.mask_gp else cp.mask_fp;
+                        avoid |= if (rc == .gp) cp.avoid_gp else cp.avoid_fp;
+                    }
+                }
+                try raw_spans.append(gpa, .{
+                    .vi = vi,
+                    .span = .{
+                        .rpo_idx = @intCast(rpo_idx),
+                        .bid = bid,
+                        .start = s,
+                        .end = e,
+                        .use_weight = blk_wsum[vi],
+                        .forb = forb,
+                        .avoid = avoid,
+                        .is_def_block = blk_is_def[vi],
+                        .is_block_first = true,
+                        .is_block_last = true,
+                        .is_call_bridge = false,
+                        .loc = .none,
+                    },
+                });
+                span_counts[vi] += 1;
+            }
         }
     }
 
@@ -1258,8 +1525,8 @@ fn runSegmentedGreedyAlloc(
     }
 
     // Bucket-sort `raw_spans` into `split_state.all_spans` grouped by VReg.
-    // Because `raw_spans` was collected in increasing `rpo_idx` order, each VReg's
-    // slice is automatically sorted by `rpo_idx`!
+    // Because `raw_spans` was collected in increasing `(rpo_idx, start)` order, each VReg's
+    // slice is automatically sorted and pairwise disjoint by `[start, end]`!
     const all_spans = try gpa.alloc(BlockSpan, raw_spans.items.len);
     split_state.all_spans = all_spans;
     var span_off: u32 = 0;
@@ -1273,6 +1540,14 @@ fn runSegmentedGreedyAlloc(
         all_spans[dst_idx] = rs.span;
         span_counts[rs.vi] += 1;
     }
+
+    // Build pre-allocation phi/copy/tied affinity bundles via union-find over non-overlapping
+    // VRegs, so multi-step loop backedge + tied chains share strong register preferences.
+    const aff_root = try gpa.alloc(u32, num_vregs);
+    defer gpa.free(aff_root);
+    const aff_hint = try gpa.alloc(PhysReg, num_vregs);
+    defer gpa.free(aff_hint);
+    try buildAffinityGroups(gpa, vfunc, split_state, hints, affinity_edges.items, aff_root, aff_hint);
 
     // Allocate independently per register class.
     inline for (.{ RegClass.gp, RegClass.fp }) |rc| {
@@ -1290,6 +1565,8 @@ fn runSegmentedGreedyAlloc(
             extra_avoid,
             tied_uses,
             coalesce_partners,
+            aff_root,
+            aff_hint,
             remat_insts,
             split_state,
         );
@@ -1330,6 +1607,118 @@ fn runSegmentedGreedyAlloc(
         if (mixed) any_split = true;
     }
     split_state.any_split = any_split;
+}
+
+const AffinityEdge = struct {
+    u: u32,
+    v: u32,
+    weight: u64,
+};
+
+/// Groups non-interfering VRegs connected by hot block-param backedges, tied 2-address
+/// operands, and explicit moves into small union-find affinity bundles (capped at 16 members).
+/// Every member shares `aff_hint[root]` (fixed ABI preference) and dynamically shares the
+/// first physical register assigned to any member of the bundle during `allocateClass`.
+fn buildAffinityGroups(
+    gpa: Allocator,
+    vfunc: *const VFunc,
+    split_state: *const SplitState,
+    hints: []const PhysReg,
+    edges_in: []AffinityEdge,
+    aff_root_out: []u32,
+    aff_hint_out: []PhysReg,
+) Allocator.Error!void {
+    const num_vregs = vfunc.vregs.items.len;
+    for (0..num_vregs) |vi| {
+        aff_root_out[vi] = @intCast(vi);
+        aff_hint_out[vi] = hints[vi];
+    }
+    if (edges_in.len == 0) return;
+
+    const uf_size = try gpa.alloc(u16, num_vregs);
+    defer gpa.free(uf_size);
+    @memset(uf_size, 1);
+
+    const uf_forb = try gpa.alloc(u64, num_vregs);
+    defer gpa.free(uf_forb);
+    for (0..num_vregs) |vi| {
+        const r = split_state.vreg_span_ranges[vi];
+        var f: u64 = 0;
+        for (split_state.all_spans[r.start .. r.start + r.len]) |sp| f |= sp.forb;
+        uf_forb[vi] = f;
+    }
+
+    // Process hottest affinity edges first (loop backedges -> inner-loop tied chains -> outer copies).
+    std.mem.sort(AffinityEdge, edges_in, {}, struct {
+        fn lessThan(_: void, a: AffinityEdge, b: AffinityEdge) bool {
+            if (a.weight != b.weight) return a.weight > b.weight;
+            if (a.u != b.u) return a.u < b.u;
+            return a.v < b.v;
+        }
+    }.lessThan);
+
+    const max_group_size: u16 = 16;
+    for (edges_in) |e| {
+        if (e.u == e.v) continue;
+        const ru = ufFind(aff_root_out, e.u);
+        const rv = ufFind(aff_root_out, e.v);
+        if (ru == rv) continue;
+        if (uf_size[ru] + uf_size[rv] > max_group_size) continue;
+        const r_u = split_state.vreg_span_ranges[e.u];
+        const r_v = split_state.vreg_span_ranges[e.v];
+        if (r_u.len == 0 or r_v.len == 0) continue;
+
+        const rc = vfunc.vregs.items[e.u].class;
+        const comb_forb = uf_forb[ru] | uf_forb[rv];
+        if ((vfunc.target.allocatableMask(rc) & ~comb_forb) == 0) continue;
+
+        // Do not merge VRegs whose live ranges directly overlap (they can never share a register).
+        if (blockSpansOverlap(
+            split_state.all_spans[r_u.start .. r_u.start + r_u.len],
+            split_state.all_spans[r_v.start .. r_v.start + r_v.len],
+        )) continue;
+
+        // Union by size so `ufFind` stays flat.
+        const keep = if (uf_size[ru] >= uf_size[rv]) ru else rv;
+        const drop = if (keep == ru) rv else ru;
+        aff_root_out[drop] = keep;
+        uf_size[keep] += uf_size[drop];
+        uf_forb[keep] = comb_forb;
+        if (aff_hint_out[keep] == .none and aff_hint_out[drop] != .none) {
+            aff_hint_out[keep] = aff_hint_out[drop];
+        }
+    }
+
+    // Flatten every entry directly to its canonical root for O(1) lookup in `allocateClass`.
+    for (0..num_vregs) |vi| {
+        aff_root_out[vi] = ufFind(aff_root_out, @intCast(vi));
+    }
+}
+
+fn ufFind(parent: []u32, x0: u32) u32 {
+    var x = x0;
+    while (parent[x] != x) {
+        parent[x] = parent[parent[x]];
+        x = parent[x];
+    }
+    return x;
+}
+
+fn blockSpansOverlap(a: []const BlockSpan, b: []const BlockSpan) bool {
+    if (a.len == 0 or b.len == 0) return false;
+    if (a[a.len - 1].end < b[0].start or b[b.len - 1].end < a[0].start) return false;
+    var i: usize = 0;
+    var j: usize = 0;
+    while (i < a.len and j < b.len) {
+        if (a[i].end < b[j].start) {
+            i += 1;
+        } else if (b[j].end < a[i].start) {
+            j += 1;
+        } else {
+            return true;
+        }
+    }
+    return false;
 }
 
 const MaxBundleHeap = struct {
@@ -1391,6 +1780,12 @@ fn bundleHigherPrio(a: Bundle, b: Bundle) bool {
     return a.vreg.index() < b.vreg.index();
 }
 
+inline fn bundleDensity(prio_weight: u64, total_len: u32) u64 {
+    if (prio_weight == 0) return 0;
+    const len: u64 = @max(@as(u64, total_len), 1);
+    return (prio_weight *| 64) / len;
+}
+
 fn makeBundle(
     gpa: Allocator,
     vreg: VReg,
@@ -1399,6 +1794,7 @@ fn makeBundle(
     extra_avoid: u64,
     is_remat: bool,
     splits_done: u8,
+    evictions: u8,
 ) Allocator.Error!Bundle {
     var segs_list: std.ArrayListUnmanaged(LiveSeg) = .empty;
     errdefer segs_list.deinit(gpa);
@@ -1429,10 +1825,12 @@ fn makeBundle(
         .segs = segs,
         .weight = weight,
         .prio_weight = prio_weight,
+        .density = bundleDensity(prio_weight, total_len),
         .total_len = total_len,
         .forb = forb,
         .avoid = avoid,
         .splits_done = splits_done,
+        .evictions = evictions,
     };
 }
 
@@ -1551,6 +1949,91 @@ fn splitEdgeWeight(
     return base;
 }
 
+/// Reusable O(1)-reset stamp tables for `computeSplitEdgeCost` (handles both intra-block
+/// sub-span transitions and inter-block CFG edges accurately).
+const SplitCostScratch = struct {
+    in_cur_span: []u32,
+    in_a_span: []u32,
+    blk_first_stamp: []u32,
+    blk_first_span: []u32,
+    blk_last_stamp: []u32,
+    blk_last_span: []u32,
+    cur_gen: u32 = 0,
+    a_gen: u32 = 0,
+
+    fn init(gpa: Allocator, num_spans: usize, num_blocks: usize) Allocator.Error!SplitCostScratch {
+        const in_cur_span = try gpa.alloc(u32, num_spans);
+        errdefer gpa.free(in_cur_span);
+        @memset(in_cur_span, 0);
+        const in_a_span = try gpa.alloc(u32, num_spans);
+        errdefer gpa.free(in_a_span);
+        @memset(in_a_span, 0);
+        const blk_first_stamp = try gpa.alloc(u32, num_blocks);
+        errdefer gpa.free(blk_first_stamp);
+        @memset(blk_first_stamp, 0);
+        const blk_first_span = try gpa.alloc(u32, num_blocks);
+        errdefer gpa.free(blk_first_span);
+        const blk_last_stamp = try gpa.alloc(u32, num_blocks);
+        errdefer gpa.free(blk_last_stamp);
+        @memset(blk_last_stamp, 0);
+        const blk_last_span = try gpa.alloc(u32, num_blocks);
+        errdefer gpa.free(blk_last_span);
+        return .{
+            .in_cur_span = in_cur_span,
+            .in_a_span = in_a_span,
+            .blk_first_stamp = blk_first_stamp,
+            .blk_first_span = blk_first_span,
+            .blk_last_stamp = blk_last_stamp,
+            .blk_last_span = blk_last_span,
+        };
+    }
+
+    fn deinit(self: *SplitCostScratch, gpa: Allocator) void {
+        gpa.free(self.in_cur_span);
+        gpa.free(self.in_a_span);
+        gpa.free(self.blk_first_stamp);
+        gpa.free(self.blk_first_span);
+        gpa.free(self.blk_last_stamp);
+        gpa.free(self.blk_last_span);
+    }
+
+    fn beginBundle(self: *SplitCostScratch, span_indices: []const u32, all_spans: []const BlockSpan) void {
+        self.cur_gen +%= 1;
+        if (self.cur_gen == 0) {
+            @memset(self.in_cur_span, 0);
+            @memset(self.blk_first_stamp, 0);
+            @memset(self.blk_last_stamp, 0);
+            self.cur_gen = 1;
+        }
+        const g = self.cur_gen;
+        for (span_indices) |si| {
+            self.in_cur_span[si] = g;
+            const sp = all_spans[si];
+            const bi = sp.bid.index();
+            if (sp.is_block_first) {
+                self.blk_first_stamp[bi] = g;
+                self.blk_first_span[bi] = si;
+            }
+            if (sp.is_block_last) {
+                self.blk_last_stamp[bi] = g;
+                self.blk_last_span[bi] = si;
+            }
+        }
+    }
+
+    fn nextSetA(self: *SplitCostScratch) u32 {
+        self.a_gen +%= 1;
+        if (self.a_gen == 0) {
+            @memset(self.in_a_span, 0);
+            self.a_gen = 1;
+        }
+        return self.a_gen;
+    }
+};
+
+/// Computes the weighted transition cost of separating `set_a` from `cur \ set_a`,
+/// summing BOTH intra-block adjacent sub-span cuts (e.g. pre-call <-> call-bridge <-> post-call)
+/// and inter-block CFG live-through edge cuts.
 fn computeSplitEdgeCost(
     vfunc: *const VFunc,
     vreg: VReg,
@@ -1561,40 +2044,67 @@ fn computeSplitEdgeCost(
     pred_ranges: []const ExtraRange,
     all_preds: []const MBlockId,
     block_rpo_idx: []const u32,
-    in_cur_stamp: []u32,
-    cur_stamp: u32,
-    in_a_stamp: []u32,
-    a_stamp: u32,
+    sc: *SplitCostScratch,
 ) u64 {
-    if (words == 0) return 0;
     const vi = vreg.index();
+    const cur_stamp = sc.cur_gen;
+    const a_stamp = sc.nextSetA();
     for (set_a) |si| {
-        in_a_stamp[all_spans[si].bid.index()] = a_stamp;
+        sc.in_a_span[si] = a_stamp;
     }
 
     var cost: u64 = 0;
     for (set_a) |si| {
-        const u = all_spans[si].bid;
+        const sp = all_spans[si];
+        const u = sp.bid;
         const ui = u.index();
-        // Outgoing edges `u -> v` where `v` is in `cur \ set_a` and `vreg` is live-through into `v`.
-        for (vfunc.blockConst(u).succs.items) |edge| {
-            const v = edge.target;
-            const tv = v.index();
-            if (in_cur_stamp[tv] == cur_stamp and in_a_stamp[tv] != a_stamp) {
-                const succ_in = live_in[tv * words .. (tv + 1) * words];
-                if (testBit(succ_in, vi) and !isBlockParam(vfunc.blockConst(v), vreg)) {
-                    cost +|= splitEdgeWeight(vfunc, u, v, pred_ranges, block_rpo_idx);
+
+        // 1. Intra-block adjacent sub-spans `(si -> si + 1)` and `(si - 1 -> si)`.
+        if (!sp.is_block_last) {
+            const next_si = si + 1;
+            if (sc.in_cur_span[next_si] == cur_stamp and sc.in_a_span[next_si] != a_stamp) {
+                cost +|= blockWeight(vfunc, u);
+            }
+        }
+        if (!sp.is_block_first) {
+            const prev_si = si - 1;
+            if (sc.in_cur_span[prev_si] == cur_stamp and sc.in_a_span[prev_si] != a_stamp) {
+                cost +|= blockWeight(vfunc, u);
+            }
+        }
+
+        if (words == 0) continue;
+
+        // 2. Inter-block outgoing edges `u -> v` (only from the LAST sub-span of `u` to the FIRST of `v`).
+        if (sp.is_block_last) {
+            for (vfunc.blockConst(u).succs.items) |edge| {
+                const v = edge.target;
+                const tv = v.index();
+                if (sc.blk_first_stamp[tv] == cur_stamp) {
+                    const t_si = sc.blk_first_span[tv];
+                    if (sc.in_a_span[t_si] != a_stamp) {
+                        const succ_in = live_in[tv * words .. (tv + 1) * words];
+                        if (testBit(succ_in, vi) and !isBlockParam(vfunc.blockConst(v), vreg)) {
+                            cost +|= splitEdgeWeight(vfunc, u, v, pred_ranges, block_rpo_idx);
+                        }
+                    }
                 }
             }
         }
-        // Incoming edges `p -> u` where `p` is in `cur \ set_a` and `vreg` is live-through into `u`.
-        const u_in = live_in[ui * words .. (ui + 1) * words];
-        if (testBit(u_in, vi) and !isBlockParam(vfunc.blockConst(u), vreg)) {
-            const pr = pred_ranges[ui];
-            for (all_preds[pr.start .. pr.start + pr.len]) |p| {
-                const pi = p.index();
-                if (in_cur_stamp[pi] == cur_stamp and in_a_stamp[pi] != a_stamp) {
-                    cost +|= splitEdgeWeight(vfunc, p, u, pred_ranges, block_rpo_idx);
+
+        // 3. Inter-block incoming edges `p -> u` (only into the FIRST sub-span of `u` from the LAST of `p`).
+        if (sp.is_block_first) {
+            const u_in = live_in[ui * words .. (ui + 1) * words];
+            if (testBit(u_in, vi) and !isBlockParam(vfunc.blockConst(u), vreg)) {
+                const pr = pred_ranges[ui];
+                for (all_preds[pr.start .. pr.start + pr.len]) |p| {
+                    const pi = p.index();
+                    if (sc.blk_last_stamp[pi] == cur_stamp) {
+                        const p_si = sc.blk_last_span[pi];
+                        if (sc.in_a_span[p_si] != a_stamp) {
+                            cost +|= splitEdgeWeight(vfunc, p, u, pred_ranges, block_rpo_idx);
+                        }
+                    }
                 }
             }
         }
@@ -1666,6 +2176,44 @@ fn recordSpansOnTermCaps(
     }
 }
 
+fn unrecordSpansOnTermCaps(
+    vfunc: *const VFunc,
+    term_caps: []TermCap,
+    all_spans: []const BlockSpan,
+    span_indices: []const u32,
+    v: VReg,
+) void {
+    for (span_indices) |si| {
+        const sp = all_spans[si];
+        const tc = &term_caps[sp.bid.index()];
+        if (tc.iid == .none) continue;
+        if (sp.end <= tc.pos) continue;
+        if (isUseOfInst(vfunc, tc.iid, v)) continue;
+        assert(tc.lt_count > 0);
+        tc.lt_count -= 1;
+    }
+}
+
+/// Tracks a single live register assignment for bounded eviction/recoloring.
+/// Ownership invariant: while `alive == true`, `span_indices` and `segs` are owned by this
+/// record and `reg_occ[reg]` contains the exact union of all alive records in `reg_recs[reg]`.
+/// Upon eviction, `alive` becomes `false` and ownership transfers back to a re-enqueued `Bundle`.
+const AssignedRecord = struct {
+    vreg: VReg,
+    reg: PhysReg,
+    weight: u64,
+    prio_weight: u64,
+    density: u64,
+    total_len: u32,
+    forb: u64,
+    avoid: u64,
+    span_indices: []u32,
+    segs: []LiveSeg,
+    splits_done: u8,
+    evictions: u8,
+    alive: bool,
+};
+
 fn allocateClass(
     gpa: Allocator,
     vfunc: *const VFunc,
@@ -1680,10 +2228,13 @@ fn allocateClass(
     extra_avoid: []const u64,
     tied_uses: []const VReg,
     coalesce_partners: []const VReg,
+    aff_root: []const u32,
+    aff_hint: []const PhysReg,
     remat_insts: []const VInstId,
     split_state: *SplitState,
 ) Allocator.Error!void {
     const num_blocks = vfunc.blocks.items.len;
+    const num_vregs = vfunc.vregs.items.len;
     const all_spans = split_state.all_spans;
 
     const allocatable = vfunc.target.allocatableMask(rc);
@@ -1729,10 +2280,12 @@ fn allocateClass(
     var heap: MaxBundleHeap = .{};
     defer heap.deinit(gpa);
 
+    var num_vregs_in_class: u32 = 0;
     for (vfunc.vregs.items, 0..) |info, vi| {
         if (info.class != rc) continue;
         const r = split_state.vreg_span_ranges[vi];
         if (r.len == 0) continue;
+        num_vregs_in_class += 1;
 
         try heap.items.ensureUnusedCapacity(gpa, 1);
         const span_indices = try gpa.alloc(u32, r.len);
@@ -1747,15 +2300,33 @@ fn allocateClass(
             extra_avoid[vi],
             remat_insts[vi] != .none,
             0,
+            0,
         );
         heap.pushAssumeCapacity(b);
     }
+
+    // Dynamic preferred register per affinity group (updated as members are allocated).
+    const group_reg = try gpa.alloc(PhysReg, num_vregs);
+    defer gpa.free(group_reg);
+    @memset(group_reg, .none);
 
     const caller_saved = vfunc.target.callerSavedMask(rc);
     const callee_saved = vfunc.target.calleeSavedMask(rc);
 
     var reg_occ: [64]std.ArrayListUnmanaged(LiveSeg) = @splat(.empty);
     defer for (&reg_occ) |*l| l.deinit(gpa);
+
+    var assigned: std.ArrayListUnmanaged(AssignedRecord) = .empty;
+    defer {
+        for (assigned.items) |rec| {
+            if (rec.span_indices.len > 0) gpa.free(rec.span_indices);
+            if (rec.segs.len > 0) gpa.free(rec.segs);
+        }
+        assigned.deinit(gpa);
+    }
+
+    var reg_recs: [64]std.ArrayListUnmanaged(u32) = @splat(.empty);
+    defer for (&reg_recs) |*l| l.deinit(gpa);
 
     var seg_scratch: std.ArrayListUnmanaged(LiveSeg) = .empty;
     defer seg_scratch.deinit(gpa);
@@ -1768,25 +2339,86 @@ fn allocateClass(
     defer best_fit_buf.deinit(gpa);
     var best_rest_buf: std.ArrayListUnmanaged(u32) = .empty;
     defer best_rest_buf.deinit(gpa);
+    var evict_cands: std.ArrayListUnmanaged(u32) = .empty;
+    defer evict_cands.deinit(gpa);
+    var best_evict_cands: std.ArrayListUnmanaged(u32) = .empty;
+    defer best_evict_cands.deinit(gpa);
+    var overlap_spans: std.ArrayListUnmanaged(u32) = .empty;
+    defer overlap_spans.deinit(gpa);
 
-    const in_cur_stamp = try gpa.alloc(u32, num_blocks);
-    defer gpa.free(in_cur_stamp);
-    @memset(in_cur_stamp, 0);
-    const in_a_stamp = try gpa.alloc(u32, num_blocks);
-    defer gpa.free(in_a_stamp);
-    @memset(in_a_stamp, 0);
-    var cur_stamp_gen: u32 = 0;
-    var a_stamp_gen: u32 = 0;
+    var split_scratch = try SplitCostScratch.init(gpa, all_spans.len, num_blocks);
+    defer split_scratch.deinit(gpa);
 
     const max_splits_per_vreg: u8 = 4;
+    const max_per_vreg_evictions: u8 = 2;
+    const max_evictions: u32 = @max(64, num_vregs_in_class *| 2);
+    var total_evictions: u32 = 0;
+
+    // Unified helper so Step 1, Bounded Eviction, and Strategy 2 all maintain the exact
+    // invariant: `reg_occ[r]` == union of `assigned[id].segs` for alive `id` in `reg_recs[r]`.
+    const assignToReg = struct {
+        fn commit(
+            alloc: Allocator,
+            vf: *const VFunc,
+            reg: PhysReg,
+            vreg: VReg,
+            span_indices: []u32,
+            segs: []LiveSeg,
+            weight: u64,
+            prio_weight: u64,
+            density: u64,
+            total_len: u32,
+            forb: u64,
+            avoid: u64,
+            splits_done: u8,
+            evictions: u8,
+            spans: []BlockSpan,
+            t_caps: []TermCap,
+            r_occ: *[64]std.ArrayListUnmanaged(LiveSeg),
+            r_recs: *[64]std.ArrayListUnmanaged(u32),
+            recs: *std.ArrayListUnmanaged(AssignedRecord),
+            scratch: *std.ArrayListUnmanaged(LiveSeg),
+            a_root: []const u32,
+            g_reg: []PhysReg,
+        ) Allocator.Error!void {
+            const ri = reg.index();
+            const rec_id: u32 = @intCast(recs.items.len);
+            try recs.ensureUnusedCapacity(alloc, 1);
+            try r_recs[ri].ensureUnusedCapacity(alloc, 1);
+            try insertSegsSorted(alloc, &r_occ[ri], segs, scratch);
+            for (span_indices) |si| {
+                spans[si].loc = .{ .reg = reg };
+            }
+            recordSpansOnTermCaps(vf, t_caps, spans, span_indices, vreg);
+            recs.appendAssumeCapacity(.{
+                .vreg = vreg,
+                .reg = reg,
+                .weight = weight,
+                .prio_weight = prio_weight,
+                .density = density,
+                .total_len = total_len,
+                .forb = forb,
+                .avoid = avoid,
+                .span_indices = span_indices,
+                .segs = segs,
+                .splits_done = splits_done,
+                .evictions = evictions,
+                .alive = true,
+            });
+            r_recs[ri].appendAssumeCapacity(rec_id);
+            g_reg[a_root[vreg.index()]] = reg;
+        }
+    }.commit;
 
     while (heap.pop()) |cur| {
-        defer {
+        var owns_cur = true;
+        defer if (owns_cur) {
             gpa.free(cur.span_indices);
             gpa.free(cur.segs);
-        }
+        };
 
         const vi = cur.vreg.index();
+        const root = aff_root[vi];
         const allowed = allocatable & ~cur.forb;
         const first_rpo = all_spans[cur.span_indices[0]].rpo_idx;
 
@@ -1799,20 +2431,25 @@ fn allocateClass(
                 break;
             }
         }
+
+        const hint_regs = [_]PhysReg{
+            findPreferredRegForVReg(tied_uses[vi], split_state, first_rpo),
+            findPreferredRegForVReg(coalesce_partners[vi], split_state, first_rpo),
+            group_reg[root],
+            findPreferredRegForVReg(cur.vreg, split_state, first_rpo),
+            hints[vi],
+            aff_hint[root],
+        };
+
         var chosen: PhysReg = .none;
         if (allowed != 0 and !blocked_by_term) {
             const pref_mask = if ((allowed & ~cur.avoid) != 0) allowed & ~cur.avoid else allowed;
 
-            // 1a. Try coalescing hints (tied use, block-param/copy partner, already-assigned sibling split, fixed hint).
-            const hint_regs = [_]PhysReg{
-                findPreferredRegForVReg(tied_uses[vi], split_state, first_rpo),
-                findPreferredRegForVReg(coalesce_partners[vi], split_state, first_rpo),
-                findPreferredRegForVReg(cur.vreg, split_state, first_rpo),
-                hints[vi],
-            };
+            // 1a. Try coalescing & affinity hints. Only direct `hints[vi]` (hi == 4) may bypass
+            //     `cur.avoid`; transitive `aff_hint[root]` (hi == 5) must respect `pref_mask`!
             for (hint_regs, 0..) |hr, hi| {
                 if (hr == .none) continue;
-                const check_mask = if (hi == 3) allowed else pref_mask;
+                const check_mask = if (hi == 4) allowed else pref_mask;
                 if ((check_mask & hr.mask()) == 0) continue;
                 if (!segmentsOverlap(reg_occ[hr.index()].items, cur.segs)) {
                     chosen = hr;
@@ -1846,46 +2483,251 @@ fn allocateClass(
         }
 
         if (chosen != .none) {
-            try insertSegsSorted(gpa, &reg_occ[chosen.index()], cur.segs, &seg_scratch);
-            for (cur.span_indices) |si| {
-                all_spans[si].loc = .{ .reg = chosen };
-            }
-            recordSpansOnTermCaps(vfunc, term_caps, all_spans, cur.span_indices, cur.vreg);
+            try assignToReg(
+                gpa,
+                vfunc,
+                chosen,
+                cur.vreg,
+                cur.span_indices,
+                cur.segs,
+                cur.weight,
+                cur.prio_weight,
+                cur.density,
+                cur.total_len,
+                cur.forb,
+                cur.avoid,
+                cur.splits_done,
+                cur.evictions,
+                all_spans,
+                term_caps,
+                &reg_occ,
+                &reg_recs,
+                &assigned,
+                &seg_scratch,
+                aff_root,
+                group_reg,
+            );
+            owns_cur = false;
             continue;
         }
 
-        // 2. No single register fits all of `cur` -> Lazy on-demand block-boundary splitting!
+        // 1.5. Bounded eviction / recoloring:
+        // If `cur` is a hot (non-remat) bundle blocked by lower-weight or lower-density
+        // splittable ranges occupying a register `r`, evict those conflicting ranges so they
+        // can recolor or split around `cur`, and grant `r` to `cur`.
+        // Termination is strictly guaranteed by `total_evictions < max_evictions`, per-victim
+        // `evictions < max_per_vreg_evictions`, and strict cost/density monotonicity.
+        if (total_evictions < max_evictions and
+            allowed != 0 and
+            !blocked_by_term and
+            cur.prio_weight > 0 and
+            remat_insts[vi] == .none)
+        {
+            var best_evict_r: PhysReg = .none;
+            var best_evict_score: i128 = 0;
+            best_evict_cands.clearRetainingCapacity();
+
+            var rm = allowed;
+            while (rm != 0) {
+                const r_idx: u6 = @intCast(@ctz(rm));
+                rm &= rm - 1;
+                const r = PhysReg.fromIndex(r_idx);
+
+                evict_cands.clearRetainingCapacity();
+                var total_cost: u64 = 0;
+                var eligible = true;
+
+                for (reg_recs[r_idx].items) |rec_id| {
+                    const rec = &assigned.items[rec_id];
+                    if (!rec.alive) continue;
+                    if (!segmentsOverlap(rec.segs, cur.segs)) continue;
+
+                    if (rec.evictions >= max_per_vreg_evictions) {
+                        eligible = false;
+                        break;
+                    }
+
+                    // Step 2 never splits rematerializable VRegs, so only treat non-remat multi-span
+                    // victims as splittable here; otherwise evicting a remat VReg with `prio_weight >= cur`
+                    // under a partial-split cost assumption degrades it to full `.remat` everywhere!
+                    const rec_can_split = rec.span_indices.len >= 2 and
+                        rec.splits_done < max_splits_per_vreg and
+                        remat_insts[rec.vreg.index()] == .none;
+                    var rec_cost: u64 = undefined;
+                    if (rec.prio_weight < cur.prio_weight and rec.density <= cur.density) {
+                        rec_cost = rec.prio_weight;
+                    } else if (rec_can_split and rec.density < cur.density) {
+                        // Compute the exact cost of splitting `rec` off the spans overlapping `cur`.
+                        overlap_spans.clearRetainingCapacity();
+                        var overlap_w: u64 = 0;
+                        for (rec.span_indices) |rsi| {
+                            const rsp = all_spans[rsi];
+                            if (regOverlapsRange(cur.segs, rsp.start, rsp.end)) {
+                                try overlap_spans.append(gpa, rsi);
+                                overlap_w +|= rsp.use_weight;
+                            }
+                        }
+                        if (overlap_spans.items.len == 0 or overlap_spans.items.len == rec.span_indices.len) {
+                            // `cur` overlaps ALL of `rec`, so `rec` cannot split around `cur`!
+                            eligible = false;
+                            break;
+                        }
+                        split_scratch.beginBundle(rec.span_indices, all_spans);
+                        const edge_c = computeSplitEdgeCost(
+                            vfunc,
+                            rec.vreg,
+                            overlap_spans.items,
+                            all_spans,
+                            words,
+                            live_in,
+                            pred_ranges,
+                            all_preds,
+                            split_state.block_rpo_idx,
+                            &split_scratch,
+                        );
+                        rec_cost = overlap_w +| edge_c;
+                        if (rec_cost >= cur.prio_weight) {
+                            eligible = false;
+                            break;
+                        }
+                    } else {
+                        eligible = false;
+                        break;
+                    }
+
+                    total_cost +|= rec_cost;
+                    if (total_cost >= cur.prio_weight) {
+                        eligible = false;
+                        break;
+                    }
+                    try evict_cands.append(gpa, rec_id);
+                }
+
+                if (!eligible or evict_cands.items.len == 0) continue;
+
+                const r_bit = r.mask();
+                var score: i128 = @as(i128, @intCast(cur.prio_weight - total_cost)) * 16;
+                if ((cur.avoid & r_bit) == 0) score += 4;
+                for (hint_regs) |hr| {
+                    if (hr == r) {
+                        score += 2;
+                        break;
+                    }
+                }
+                if ((caller_saved & r_bit) != 0) score += 1;
+
+                if (score > best_evict_score) {
+                    best_evict_score = score;
+                    best_evict_r = r;
+                    best_evict_cands.clearRetainingCapacity();
+                    try best_evict_cands.appendSlice(gpa, evict_cands.items);
+                }
+            }
+
+            if (best_evict_r != .none) {
+                const ri = best_evict_r.index();
+                try heap.items.ensureUnusedCapacity(gpa, best_evict_cands.items.len);
+
+                // Evict all conflicting victims on `best_evict_r` and re-enqueue them onto `heap`.
+                for (best_evict_cands.items) |rec_id| {
+                    const rec = &assigned.items[rec_id];
+                    assert(rec.alive and rec.reg == best_evict_r);
+                    rec.alive = false;
+                    unrecordSpansOnTermCaps(vfunc, term_caps, all_spans, rec.span_indices, rec.vreg);
+                    for (rec.span_indices) |rsi| {
+                        all_spans[rsi].loc = .none;
+                    }
+                    const evicted_bundle: Bundle = .{
+                        .vreg = rec.vreg,
+                        .span_indices = rec.span_indices,
+                        .segs = rec.segs,
+                        .weight = rec.weight,
+                        .prio_weight = rec.prio_weight,
+                        .density = rec.density,
+                        .total_len = rec.total_len,
+                        .forb = rec.forb,
+                        .avoid = rec.avoid,
+                        .splits_done = rec.splits_done,
+                        .evictions = rec.evictions + 1,
+                    };
+                    // Transfer slice ownership cleanly back to `heap` so `assigned` won't double-free.
+                    rec.span_indices = &.{};
+                    rec.segs = &.{};
+                    heap.pushAssumeCapacity(evicted_bundle);
+                }
+
+                // Compact dead records out of `reg_recs[ri]` and rebuild `reg_occ[ri]` from remaining alive records.
+                var write_i: usize = 0;
+                reg_occ[ri].clearRetainingCapacity();
+                for (reg_recs[ri].items) |rec_id| {
+                    const rec = &assigned.items[rec_id];
+                    if (!rec.alive) continue;
+                    reg_recs[ri].items[write_i] = rec_id;
+                    write_i += 1;
+                    try insertSegsSorted(gpa, &reg_occ[ri], rec.segs, &seg_scratch);
+                }
+                reg_recs[ri].shrinkRetainingCapacity(write_i);
+
+                // Commit `cur` to `best_evict_r`.
+                try assignToReg(
+                    gpa,
+                    vfunc,
+                    best_evict_r,
+                    cur.vreg,
+                    cur.span_indices,
+                    cur.segs,
+                    cur.weight,
+                    cur.prio_weight,
+                    cur.density,
+                    cur.total_len,
+                    cur.forb,
+                    cur.avoid,
+                    cur.splits_done,
+                    cur.evictions,
+                    all_spans,
+                    term_caps,
+                    &reg_occ,
+                    &reg_recs,
+                    &assigned,
+                    &seg_scratch,
+                    aff_root,
+                    group_reg,
+                );
+                owns_cur = false;
+                total_evictions += 1;
+                continue;
+            }
+        }
+
+        // 2. No single register fits or can be evicted for all of `cur` -> Lazy on-demand splitting
+        //    (covers both inter-block CFG splits and intra-block call-boundary splits!).
         if (cur.span_indices.len >= 2 and cur.splits_done < max_splits_per_vreg and
             cur.weight > 0 and remat_insts[vi] == .none)
         {
-            cur_stamp_gen +%= 1;
-            if (cur_stamp_gen == 0) {
-                @memset(in_cur_stamp, 0);
-                cur_stamp_gen = 1;
-            }
-            for (cur.span_indices) |si| {
-                in_cur_stamp[all_spans[si].bid.index()] = cur_stamp_gen;
-            }
+            split_scratch.beginBundle(cur.span_indices, all_spans);
 
-            // Strategy 1: Call-boundary split (separate call-free hot blocks from call-crossing blocks).
+            // Strategy 1: Call-boundary split (separate call-free hot blocks / sub-block intervals
+            // from call-crossing blocks / call-bridge points).
             if (cur.forb != 0) {
                 fit_buf.clearRetainingCapacity();
                 rest_buf.clearRetainingCapacity();
                 var free_w: u64 = 0;
                 for (cur.span_indices) |si| {
-                    if (all_spans[si].forb == 0) {
+                    const sp = all_spans[si];
+                    // For intra-block call-split sub-spans, only split a segment into a register
+                    // when its local `use_weight` strictly exceeds `blockWeight` (i.e. >= 2 local
+                    // accesses), so a single-def or 0-use pre-call segment stays spilled alongside
+                    // the call bridge instead of paying a redundant register + store_spill!
+                    const is_intra_sub = !(sp.is_block_first and sp.is_block_last);
+                    const intra_ok = !is_intra_sub or sp.use_weight > blockWeight(vfunc, sp.bid);
+                    if (sp.forb == 0 and intra_ok) {
                         try fit_buf.append(gpa, si);
-                        free_w +|= all_spans[si].use_weight;
+                        free_w +|= sp.use_weight;
                     } else {
                         try rest_buf.append(gpa, si);
                     }
                 }
                 if (fit_buf.items.len > 0 and rest_buf.items.len > 0 and free_w > 0) {
-                    a_stamp_gen +%= 1;
-                    if (a_stamp_gen == 0) {
-                        @memset(in_a_stamp, 0);
-                        a_stamp_gen = 1;
-                    }
                     const edge_cost = computeSplitEdgeCost(
                         vfunc,
                         cur.vreg,
@@ -1896,34 +2738,29 @@ fn allocateClass(
                         pred_ranges,
                         all_preds,
                         split_state.block_rpo_idx,
-                        in_cur_stamp,
-                        cur_stamp_gen,
-                        in_a_stamp,
-                        a_stamp_gen,
+                        &split_scratch,
                     );
                     if (free_w > edge_cost) {
-                        // Verify at least one register can actually hold a profitable part of `fit_buf`.
-                        var any_reg_fits = false;
-                        var rm = allocatable;
-                        while (rm != 0) {
-                            const r_idx: u6 = @intCast(@ctz(rm));
-                            rm &= rm - 1;
-                            var avail_w: u64 = 0;
-                            for (fit_buf.items) |si| {
-                                const sp = all_spans[si];
+                        // Verify enough weight in `fit_buf` can actually fit in at least one
+                        // allocatable register (handles both same-reg and different-reg pre/post splits!).
+                        var coverable_w: u64 = 0;
+                        for (fit_buf.items) |si| {
+                            const sp = all_spans[si];
+                            if (spanBlockedByTermCap(vfunc, term_caps, sp, cur.vreg)) continue;
+                            var rm = allocatable;
+                            while (rm != 0) {
+                                const r_idx: u6 = @intCast(@ctz(rm));
+                                rm &= rm - 1;
                                 if (!regOverlapsRange(reg_occ[r_idx].items, sp.start, sp.end)) {
-                                    avail_w +|= sp.use_weight;
+                                    coverable_w +|= sp.use_weight;
+                                    break;
                                 }
                             }
-                            if (avail_w > edge_cost) {
-                                any_reg_fits = true;
-                                break;
-                            }
                         }
-                        if (any_reg_fits) {
+                        if (coverable_w > edge_cost) {
                             try heap.items.ensureUnusedCapacity(gpa, 2);
                             const a_spans = try gpa.dupe(u32, fit_buf.items);
-                            const ba = makeBundle(gpa, cur.vreg, a_spans, all_spans, extra_avoid[vi], false, cur.splits_done + 1) catch |err| {
+                            const ba = makeBundle(gpa, cur.vreg, a_spans, all_spans, extra_avoid[vi], false, cur.splits_done + 1, cur.evictions) catch |err| {
                                 gpa.free(a_spans);
                                 return err;
                             };
@@ -1932,7 +2769,7 @@ fn allocateClass(
                                 gpa.free(ba.segs);
                             }
                             const b_spans = try gpa.dupe(u32, rest_buf.items);
-                            const bb = makeBundle(gpa, cur.vreg, b_spans, all_spans, extra_avoid[vi], false, cur.splits_done + 1) catch |err| {
+                            const bb = makeBundle(gpa, cur.vreg, b_spans, all_spans, extra_avoid[vi], false, cur.splits_done + 1, cur.evictions) catch |err| {
                                 gpa.free(b_spans);
                                 return err;
                             };
@@ -1945,7 +2782,7 @@ fn allocateClass(
             }
 
             // Strategy 2: Best-register conflict split (keeps `cur` in a register across non-conflicting
-            // loops/regions and splits off conflicting/live-through regions).
+            // loops/regions/sub-block segments and splits off conflicting/live-through regions).
             var best_r: PhysReg = .none;
             var best_score: i128 = 0;
             best_fit_buf.clearRetainingCapacity();
@@ -1953,6 +2790,7 @@ fn allocateClass(
 
             const sibling_reg = findPreferredRegForVReg(cur.vreg, split_state, first_rpo);
             const partner_reg = findPreferredRegForVReg(coalesce_partners[vi], split_state, first_rpo);
+            const grp_reg = group_reg[root];
 
             var rm = allocatable;
             while (rm != 0) {
@@ -1980,11 +2818,6 @@ fn allocateClass(
                 }
                 if (fit_buf.items.len == 0 or rest_buf.items.len == 0 or fit_w == 0) continue;
 
-                a_stamp_gen +%= 1;
-                if (a_stamp_gen == 0) {
-                    @memset(in_a_stamp, 0);
-                    a_stamp_gen = 1;
-                }
                 const edge_cost = computeSplitEdgeCost(
                     vfunc,
                     cur.vreg,
@@ -1995,16 +2828,13 @@ fn allocateClass(
                     pred_ranges,
                     all_preds,
                     split_state.block_rpo_idx,
-                    in_cur_stamp,
-                    cur_stamp_gen,
-                    in_a_stamp,
-                    a_stamp_gen,
+                    &split_scratch,
                 );
                 if (fit_w <= edge_cost) continue;
 
                 var score: i128 = @as(i128, @intCast(fit_w - edge_cost)) * 16;
                 if ((fit_avoid & r_bit) == 0) score += 4;
-                if (r == sibling_reg or r == partner_reg) score += 2;
+                if (r == sibling_reg or r == partner_reg or r == grp_reg) score += 2;
                 if ((caller_saved & r_bit) != 0) score += 1;
 
                 if (score > best_score) {
@@ -2018,23 +2848,52 @@ fn allocateClass(
             }
 
             if (best_r != .none) {
-                var fit_segs: std.ArrayListUnmanaged(LiveSeg) = .empty;
-                defer fit_segs.deinit(gpa);
-                try fit_segs.ensureTotalCapacity(gpa, best_fit_buf.items.len);
-                for (best_fit_buf.items) |si| {
-                    const sp = all_spans[si];
-                    appendCoalescedSegAssumeCapacity(&fit_segs, sp.start, sp.end);
-                    all_spans[si].loc = .{ .reg = best_r };
+                const fit_spans = try gpa.dupe(u32, best_fit_buf.items);
+                const fit_b = makeBundle(gpa, cur.vreg, fit_spans, all_spans, extra_avoid[vi], false, cur.splits_done + 1, cur.evictions) catch |err| {
+                    gpa.free(fit_spans);
+                    return err;
+                };
+                errdefer {
+                    gpa.free(fit_b.span_indices);
+                    gpa.free(fit_b.segs);
                 }
-                try insertSegsSorted(gpa, &reg_occ[best_r.index()], fit_segs.items, &seg_scratch);
-                recordSpansOnTermCaps(vfunc, term_caps, all_spans, best_fit_buf.items, cur.vreg);
 
+                // Allocate `rest_bundle` BEFORE committing `fit_b` so OOM leaves allocator state clean.
                 try heap.items.ensureUnusedCapacity(gpa, 1);
                 const rest_spans = try gpa.dupe(u32, best_rest_buf.items);
-                const rest_bundle = makeBundle(gpa, cur.vreg, rest_spans, all_spans, extra_avoid[vi], false, cur.splits_done + 1) catch |err| {
+                const rest_bundle = makeBundle(gpa, cur.vreg, rest_spans, all_spans, extra_avoid[vi], false, cur.splits_done + 1, cur.evictions) catch |err| {
                     gpa.free(rest_spans);
                     return err;
                 };
+                errdefer {
+                    gpa.free(rest_bundle.span_indices);
+                    gpa.free(rest_bundle.segs);
+                }
+
+                try assignToReg(
+                    gpa,
+                    vfunc,
+                    best_r,
+                    fit_b.vreg,
+                    fit_b.span_indices,
+                    fit_b.segs,
+                    fit_b.weight,
+                    fit_b.prio_weight,
+                    fit_b.density,
+                    fit_b.total_len,
+                    fit_b.forb,
+                    fit_b.avoid,
+                    fit_b.splits_done,
+                    fit_b.evictions,
+                    all_spans,
+                    term_caps,
+                    &reg_occ,
+                    &reg_recs,
+                    &assigned,
+                    &seg_scratch,
+                    aff_root,
+                    group_reg,
+                );
                 heap.pushAssumeCapacity(rest_bundle);
                 continue;
             }
@@ -2092,29 +2951,37 @@ fn assignSpillSlots(
         if (!has_spill) continue;
 
         // Collect all program points where this VReg's spill slot may be live or accessed
-        // (including boundary edge-copy points into/out of spilled blocks).
+        // (including intra-block call-bridge transition points and inter-block edge-copy points).
         v_segs.clearRetainingCapacity();
         for (spans) |sp| {
             if (sp.loc != .spill) continue;
-            try v_segs.append(gpa, .{ .start = sp.start, .end = sp.end });
+            // Extend by 1 point across intra-block split boundaries so `before_inst` store_spill
+            // (`call_pos`) and `after_inst` load_spill (`call_pos + 2`) never alias another VReg's slot.
+            const seg_s: u32 = if (!sp.is_block_first) sp.start -| 1 else sp.start;
+            const seg_e: u32 = if (!sp.is_block_last) sp.end +| 1 else sp.end;
+            try v_segs.append(gpa, .{ .start = seg_s, .end = seg_e });
 
             const bi = sp.bid.index();
-            const pr = pred_ranges[bi];
-            for (all_preds[pr.start .. pr.start + pr.len]) |pred_bid| {
-                const pt: u32 = if (AllocResult.edgePlacement(vfunc, pred_bid) == .before_terminator)
-                    block_end[pred_bid.index()] - 2
-                else
-                    block_start[bi];
-                try v_segs.append(gpa, .{ .start = pt, .end = pt });
+            if (sp.is_block_first) {
+                const pr = pred_ranges[bi];
+                for (all_preds[pr.start .. pr.start + pr.len]) |pred_bid| {
+                    const pt: u32 = if (AllocResult.edgePlacement(vfunc, pred_bid) == .before_terminator)
+                        block_end[pred_bid.index()] - 2
+                    else
+                        block_start[bi];
+                    try v_segs.append(gpa, .{ .start = pt, .end = pt });
+                }
             }
-            const blk = vfunc.blockConst(sp.bid);
-            const sp_placement = AllocResult.edgePlacement(vfunc, sp.bid);
-            for (blk.succs.items) |edge| {
-                const pt: u32 = if (sp_placement == .before_terminator)
-                    block_end[bi] - 2
-                else
-                    block_start[edge.target.index()];
-                try v_segs.append(gpa, .{ .start = pt, .end = pt });
+            if (sp.is_block_last) {
+                const blk = vfunc.blockConst(sp.bid);
+                const sp_placement = AllocResult.edgePlacement(vfunc, sp.bid);
+                for (blk.succs.items) |edge| {
+                    const pt: u32 = if (sp_placement == .before_terminator)
+                        block_end[bi] - 2
+                    else
+                        block_start[edge.target.index()];
+                    try v_segs.append(gpa, .{ .start = pt, .end = pt });
+                }
             }
         }
 
@@ -2196,16 +3063,26 @@ fn optimizeBlockSpillReloads(
     const old_edits = edits.items;
 
     const Cache = struct {
+        const NO_ORIGIN: u32 = std.math.maxInt(u32);
+
         slot: [2][64]SpillSlot = .{ @splat(.none), @splat(.none) },
         size: [2][64]u8 = .{ @splat(0), @splat(0) },
+        /// Index in `out` of the `Edit.load_spill` that populated each cached register
+        /// (`NO_ORIGIN` if populated by `store_spill` or uncached). Whenever a later edit
+        /// hits this cache entry, we clear `out[origin].load_spill.foldable = false` so
+        /// target memory-operand folding never elides a load that a later instruction reuses!
+        origin_edit: [2][64]u32 = .{ @splat(NO_ORIGIN), @splat(NO_ORIGIN) },
 
         fn clear(self: *@This()) void {
             self.slot = .{ @splat(.none), @splat(.none) };
             self.size = .{ @splat(0), @splat(0) };
+            self.origin_edit = .{ @splat(NO_ORIGIN), @splat(NO_ORIGIN) };
         }
 
         fn invalidateReg(self: *@This(), rc: RegClass, r: PhysReg) void {
-            self.slot[@backingInt(rc)][r.index()] = .none;
+            const ci = @backingInt(rc);
+            self.slot[ci][r.index()] = .none;
+            self.origin_edit[ci][r.index()] = NO_ORIGIN;
         }
 
         fn invalidateMask(self: *@This(), rc: RegClass, mask: u64) void {
@@ -2215,13 +3092,17 @@ fn optimizeBlockSpillReloads(
                 const idx: usize = @ctz(m);
                 m &= m - 1;
                 self.slot[ci][idx] = .none;
+                self.origin_edit[ci][idx] = NO_ORIGIN;
             }
         }
 
         fn invalidateSlot(self: *@This(), s: SpillSlot) void {
             for (0..2) |ci| {
                 for (0..64) |ri| {
-                    if (self.slot[ci][ri] == s) self.slot[ci][ri] = .none;
+                    if (self.slot[ci][ri] == s) {
+                        self.slot[ci][ri] = .none;
+                        self.origin_edit[ci][ri] = NO_ORIGIN;
+                    }
                 }
             }
         }
@@ -2234,6 +3115,14 @@ fn optimizeBlockSpillReloads(
                 }
             }
             return null;
+        }
+
+        fn markOriginUnfoldable(self: *const @This(), ci: usize, r: PhysReg, out: *std.ArrayListUnmanaged(Edit)) void {
+            const orig = self.origin_edit[ci][r.index()];
+            if (orig != NO_ORIGIN) {
+                assert(out.items[orig] == .load_spill);
+                out.items[orig].load_spill.foldable = false;
+            }
         }
 
         fn canCache(target: TargetDesc, rc: RegClass, r: PhysReg, byte_size: u8) bool {
@@ -2266,12 +3155,18 @@ fn optimizeBlockSpillReloads(
                         const ci = @backingInt(l.class);
                         const cacheable = canCache(target, l.class, l.dst, l.byte_size);
                         if (cacheable and self.slot[ci][l.dst.index()] == l.slot and self.size[ci][l.dst.index()] == l.byte_size) {
-                            // Exact value is ALREADY in `l.dst` — drop redundant reload!
+                            // Exact value is ALREADY in `l.dst` — drop redundant reload, and pin
+                            // the originating `load_spill` non-foldable so `l.dst` stays materialized!
+                            self.markOriginUnfoldable(ci, l.dst, out);
                             continue;
                         }
+                        var new_origin: u32 = NO_ORIGIN;
                         if ((l.class == .fp or l.byte_size >= 4) and self.findSlotReg(l.class, l.slot, l.byte_size) != null) {
                             const cached_r = self.findSlotReg(l.class, l.slot, l.byte_size).?;
-                            // Another register holds the exact spill value — reg-reg move instead of memory load!
+                            // Another register holds the exact spill value — pin its originating
+                            // load non-foldable and emit a reg-reg move instead of a memory load!
+                            self.markOriginUnfoldable(ci, cached_r, out);
+                            new_origin = self.origin_edit[ci][cached_r.index()];
                             try out.append(alloc, .{ .move_reg = .{
                                 .class = l.class,
                                 .dst = l.dst,
@@ -2279,13 +3174,16 @@ fn optimizeBlockSpillReloads(
                                 .byte_size = l.byte_size,
                             } });
                         } else {
+                            new_origin = @intCast(out.items.len);
                             try out.append(alloc, ed);
                         }
                         if (cacheable) {
                             self.slot[ci][l.dst.index()] = l.slot;
                             self.size[ci][l.dst.index()] = l.byte_size;
+                            self.origin_edit[ci][l.dst.index()] = new_origin;
                         } else {
                             self.slot[ci][l.dst.index()] = .none;
+                            self.origin_edit[ci][l.dst.index()] = NO_ORIGIN;
                         }
                     },
                     .store_spill => |s| {
@@ -2295,6 +3193,7 @@ fn optimizeBlockSpillReloads(
                         if (canCache(target, s.class, s.src, s.byte_size)) {
                             self.slot[ci][s.src.index()] = s.slot;
                             self.size[ci][s.src.index()] = s.byte_size;
+                            self.origin_edit[ci][s.src.index()] = NO_ORIGIN;
                         }
                     },
                     .move_reg => |m| {
@@ -2302,11 +3201,14 @@ fn optimizeBlockSpillReloads(
                         const ci = @backingInt(m.class);
                         const src_slot = self.slot[ci][m.src.index()];
                         const src_sz = self.size[ci][m.src.index()];
+                        const src_orig = self.origin_edit[ci][m.src.index()];
                         if (src_slot != .none and src_sz == m.byte_size and canCache(target, m.class, m.dst, m.byte_size)) {
                             self.slot[ci][m.dst.index()] = src_slot;
                             self.size[ci][m.dst.index()] = src_sz;
+                            self.origin_edit[ci][m.dst.index()] = src_orig;
                         } else {
                             self.slot[ci][m.dst.index()] = .none;
+                            self.origin_edit[ci][m.dst.index()] = NO_ORIGIN;
                         }
                     },
                     .remat => |r| {
@@ -2388,6 +3290,7 @@ const LegalizeCtx = struct {
     gpa: Allocator,
     vfunc: *const VFunc,
     split_state: *const SplitState,
+    inst_pos: []const u32,
     operand_regs: []PhysReg,
     spill_slots: *std.ArrayListUnmanaged(SpillSlotInfo),
     edits: *std.ArrayListUnmanaged(Edit),
@@ -2429,7 +3332,11 @@ const LegalizeCtx = struct {
         before_range: *ExtraRange,
         after_range: *ExtraRange,
     ) AllocError!void {
+        _ = bid;
         const inst = self.vfunc.insts.items[iid.index()];
+        const pos = self.inst_pos[iid.index()];
+        const def_pos = pos + 2;
+        const is_split_call = self.split_state.is_split_call_inst[iid.index()];
         const op_range = inst.operands;
         const ops = self.vfunc.operands.items[op_range.start .. op_range.start + op_range.len];
         const op_regs = self.operand_regs[op_range.start .. op_range.start + op_range.len];
@@ -2437,7 +3344,7 @@ const LegalizeCtx = struct {
 
         // If this instruction is rematerialized at its uses, skip its original definition completely.
         if (inst.flags.is_remat and ops.len == 1 and ops[0].kind == .def) {
-            const h = self.split_state.homeOf(ops[0].vreg, bid);
+            const h = self.split_state.homeAtPos(ops[0].vreg, def_pos);
             if (h == .remat and h.remat == iid) {
                 before_range.* = .{};
                 after_range.* = .{};
@@ -2446,8 +3353,23 @@ const LegalizeCtx = struct {
         }
 
         // Compute live-through register bitmasks (vregs live after inst EXCEPT defs of inst).
+        // For intra-block split calls (`is_split_call == true`), a live-through VReg may have
+        // distinct pre-call (`pos`), call-bridge (`pos + 1`), and post-call (`pos + 2`) homes:
+        // we track split transitions explicitly in `split_lts` and keep `non_split_lt_*` for
+        // steady-state live-through registers handled by the fast save/restore path.
+        const SplitLiveThrough = struct {
+            vreg: VReg,
+            loc_in: Location,
+            loc_mid: Location,
+            loc_out: Location,
+        };
+        var split_lts: std.ArrayListUnmanaged(SplitLiveThrough) = .empty;
+        defer split_lts.deinit(self.gpa);
+
         var live_through_gp: u64 = 0;
         var live_through_fp: u64 = 0;
+        var non_split_lt_gp: u64 = 0;
+        var non_split_lt_fp: u64 = 0;
         // Also track max byte size of any live-through vreg per phys reg (for exact save/restore width).
         var lt_size_gp: [64]u8 = @splat(8);
         var lt_size_fp: [64]u8 = @splat(8);
@@ -2461,15 +3383,39 @@ const LegalizeCtx = struct {
                 if (vi >= self.vfunc.vregs.items.len) continue;
                 const v = VReg.fromIndex(@intCast(vi));
                 if (isDefOfInst(ops, v)) continue;
-                const home = self.split_state.homeOf(v, bid);
-                if (home == .reg) {
+                const loc_in = self.split_state.homeAtPos(v, pos);
+                if (is_split_call and self.split_state.is_split[vi]) {
+                    const loc_mid = self.split_state.homeAtPos(v, pos + 1);
+                    const loc_out = self.split_state.homeAtPos(v, def_pos);
+                    if (!loc_in.eql(loc_mid) or !loc_mid.eql(loc_out)) {
+                        try split_lts.append(self.gpa, .{
+                            .vreg = v,
+                            .loc_in = loc_in,
+                            .loc_mid = loc_mid,
+                            .loc_out = loc_out,
+                        });
+                        if (loc_mid == .reg) {
+                            const info = self.vfunc.vregInfo(v);
+                            const r = loc_mid.reg;
+                            if (info.class == .gp) {
+                                live_through_gp |= r.mask();
+                            } else {
+                                live_through_fp |= r.mask();
+                            }
+                        }
+                        continue;
+                    }
+                }
+                if (loc_in == .reg) {
                     const info = self.vfunc.vregInfo(v);
-                    const r = home.reg;
+                    const r = loc_in.reg;
                     if (info.class == .gp) {
                         live_through_gp |= r.mask();
+                        non_split_lt_gp |= r.mask();
                         lt_size_gp[r.index()] = @max(lt_size_gp[r.index()], info.byte_size);
                     } else {
                         live_through_fp |= r.mask();
+                        non_split_lt_fp |= r.mask();
                         lt_size_fp[r.index()] = @max(lt_size_fp[r.index()], info.byte_size);
                     }
                 }
@@ -2529,8 +3475,8 @@ const LegalizeCtx = struct {
                 const avail = allocatable & ~blocked;
                 if (avail == 0) return error.InsufficientRegisters;
 
-                const u_home = self.split_state.homeOf(u_op.vreg, bid);
-                const d_home = self.split_state.homeOf(op.vreg, bid);
+                const u_home = self.split_state.homeAtPos(u_op.vreg, pos);
+                const d_home = self.split_state.homeAtPos(op.vreg, def_pos);
                 const u_live_through = testBit(live_after, u_op.vreg.index()) and !isDefOfInst(ops, u_op.vreg);
 
                 // Check if picking `d_home` would collide with another `.use` operand's home
@@ -2539,7 +3485,7 @@ const LegalizeCtx = struct {
                 if (d_home == .reg) {
                     for (ops, 0..) |other_op, oj| {
                         if (oj == use_idx or other_op.kind != .use) continue;
-                        if (self.split_state.homeOf(other_op.vreg, bid).eql(d_home)) {
+                        if (self.split_state.homeAtPos(other_op.vreg, pos).eql(d_home)) {
                             d_home_used_by_other = true;
                             break;
                         }
@@ -2590,7 +3536,7 @@ const LegalizeCtx = struct {
             }
 
             const avail = allocatable & ~u_mask.*;
-            const home = self.split_state.homeOf(op.vreg, bid);
+            const home = self.split_state.homeAtPos(op.vreg, pos);
             var chosen: PhysReg = .none;
             if (home == .reg and (avail & home.reg.mask()) != 0) {
                 chosen = home.reg;
@@ -2623,7 +3569,7 @@ const LegalizeCtx = struct {
 
             const avail = allocatable & ~(u_mask.* | d_mask.* | inst.clobbersMask(rc));
             if (avail == 0) return error.InsufficientRegisters;
-            const home = self.split_state.homeOf(op.vreg, bid);
+            const home = self.split_state.homeAtPos(op.vreg, def_pos);
             const chosen: PhysReg = if (home == .reg and (avail & home.reg.mask()) != 0 and (lt_mask & home.reg.mask()) == 0)
                 home.reg
             else if ((avail & ~lt_mask) != 0)
@@ -2646,7 +3592,7 @@ const LegalizeCtx = struct {
 
             const avail = allocatable & ~d_mask.*;
             if (avail == 0) return error.InsufficientRegisters;
-            const home = self.split_state.homeOf(op.vreg, bid);
+            const home = self.split_state.homeAtPos(op.vreg, def_pos);
             const chosen: PhysReg = if (home == .reg and (avail & home.reg.mask()) != 0 and (lt_mask & home.reg.mask()) == 0)
                 home.reg
             else if ((avail & ~lt_mask) != 0)
@@ -2668,7 +3614,7 @@ const LegalizeCtx = struct {
         for (ops, 0..) |op, oi| {
             if (op.kind != .use) continue;
             const dst_reg = op_regs[oi];
-            const src_loc = self.split_state.homeOf(op.vreg, bid);
+            const src_loc = self.split_state.homeAtPos(op.vreg, pos);
             if (src_loc == .none) return error.InvalidOperand;
             const info = self.vfunc.vregInfo(op.vreg);
             const dst_loc: Location = .{ .reg = dst_reg };
@@ -2690,6 +3636,9 @@ const LegalizeCtx = struct {
                 .dst = dst_loc,
                 .src = src_loc,
                 .byte_size = info.byte_size,
+                // Single-instruction `.use` reload from a spill slot is foldable unless a
+                // subsequent cache hit in `optimizeBlockSpillReloads` pins it non-foldable!
+                .foldable = (src_loc == .spill),
             });
             if (info.class == .gp) {
                 pre_dst_gp |= dst_reg.mask();
@@ -2698,13 +3647,105 @@ const LegalizeCtx = struct {
             }
         }
 
-        // Any live-through register written by pre_copies, defs, or inst clobbers
+        // Any steady-state live-through register written by pre_copies, defs, or inst clobbers
         // must be saved before pre_copies and restored in after_inst.
-        const save_gp = live_through_gp & (pre_dst_gp | used_def_gp | inst.clobbers_gp);
-        const save_fp = live_through_fp & (pre_dst_fp | used_def_fp | inst.clobbers_fp);
+        const save_gp = non_split_lt_gp & (pre_dst_gp | used_def_gp | inst.clobbers_gp);
+        const save_fp = non_split_lt_fp & (pre_dst_fp | used_def_fp | inst.clobbers_fp);
 
         if (inst.flags.is_terminator and (save_gp != 0 or save_fp != 0)) {
             return error.InsufficientRegisters;
+        }
+
+        var post_copies: std.ArrayListUnmanaged(ParallelCopy) = .empty;
+        defer post_copies.deinit(self.gpa);
+
+        var save_used_counts: [4]usize = @splat(0);
+
+        // Emit intra-block call-boundary live-through transitions (`loc_in -> loc_mid` in
+        // `pre_copies` and `loc_mid -> loc_out` in `post_copies`, both strictly non-foldable!).
+        for (split_lts.items) |slt| {
+            const info = self.vfunc.vregInfo(slt.vreg);
+            switch (slt.loc_mid) {
+                .reg => |r| {
+                    const rb = r.mask();
+                    const conflict_mask = if (info.class == .gp)
+                        (pre_dst_gp | used_def_gp | inst.clobbers_gp | (if (!slt.loc_in.eql(slt.loc_mid)) used_use_gp else 0))
+                    else
+                        (pre_dst_fp | used_def_fp | inst.clobbers_fp | (if (!slt.loc_in.eql(slt.loc_mid)) used_use_fp else 0));
+                    if ((rb & conflict_mask) != 0) {
+                        // `r` cannot hold `vreg` across this call (collides with call operand/clobber);
+                        // route `loc_in -> save_slot` before the call and `save_slot -> loc_out` after!
+                        const slot = try self.acquireSaveSlot(&save_used_counts, info.byte_size);
+                        try pre_copies.append(self.gpa, .{
+                            .class = info.class,
+                            .dst = .{ .spill = slot },
+                            .src = slt.loc_in,
+                            .byte_size = info.byte_size,
+                            .foldable = false,
+                        });
+                        if (slt.loc_out != .none and slt.loc_out != .remat) {
+                            try post_copies.append(self.gpa, .{
+                                .class = info.class,
+                                .dst = slt.loc_out,
+                                .src = .{ .spill = slot },
+                                .byte_size = info.byte_size,
+                                .foldable = false,
+                            });
+                        }
+                    } else {
+                        if (!slt.loc_in.eql(slt.loc_mid)) {
+                            try pre_copies.append(self.gpa, .{
+                                .class = info.class,
+                                .dst = slt.loc_mid,
+                                .src = slt.loc_in,
+                                .byte_size = info.byte_size,
+                                .foldable = false,
+                            });
+                        }
+                        if (!slt.loc_mid.eql(slt.loc_out) and slt.loc_out != .none and slt.loc_out != .remat) {
+                            try post_copies.append(self.gpa, .{
+                                .class = info.class,
+                                .dst = slt.loc_out,
+                                .src = slt.loc_mid,
+                                .byte_size = info.byte_size,
+                                .foldable = false,
+                            });
+                        }
+                    }
+                },
+                .spill => {
+                    if (!slt.loc_in.eql(slt.loc_mid)) {
+                        try pre_copies.append(self.gpa, .{
+                            .class = info.class,
+                            .dst = slt.loc_mid,
+                            .src = slt.loc_in,
+                            .byte_size = info.byte_size,
+                            .foldable = false,
+                        });
+                    }
+                    if (!slt.loc_mid.eql(slt.loc_out) and slt.loc_out != .none and slt.loc_out != .remat) {
+                        try post_copies.append(self.gpa, .{
+                            .class = info.class,
+                            .dst = slt.loc_out,
+                            .src = slt.loc_mid,
+                            .byte_size = info.byte_size,
+                            .foldable = false,
+                        });
+                    }
+                },
+                .remat => {
+                    if (!slt.loc_mid.eql(slt.loc_out) and slt.loc_out != .none and slt.loc_out != .remat) {
+                        try post_copies.append(self.gpa, .{
+                            .class = info.class,
+                            .dst = slt.loc_out,
+                            .src = slt.loc_mid,
+                            .byte_size = info.byte_size,
+                            .foldable = false,
+                        });
+                    }
+                },
+                .none => return error.InvalidOperand,
+            }
         }
 
         // Emit before_inst edits: (1) save evicted live-through regs, (2) pre_copies.
@@ -2712,7 +3753,6 @@ const LegalizeCtx = struct {
 
         var saved_slots_gp: [64]SpillSlot = @splat(.none);
         var saved_slots_fp: [64]SpillSlot = @splat(.none);
-        var save_used_counts: [4]usize = @splat(0);
         {
             var m = save_gp;
             while (m != 0) {
@@ -2759,14 +3799,11 @@ const LegalizeCtx = struct {
             .len = @intCast(self.edits.items.len - before_start),
         };
 
-        // 4. Emit after_inst parallel copy: def writebacks + live-through restores together!
-        var post_copies: std.ArrayListUnmanaged(ParallelCopy) = .empty;
-        defer post_copies.deinit(self.gpa);
-
+        // 4. Emit after_inst parallel copy: def writebacks + live-through restores + split restores!
         for (ops, 0..) |op, oi| {
             if (op.kind == .use) continue;
             const src_reg = op_regs[oi];
-            const dst_loc = self.split_state.homeOf(op.vreg, bid);
+            const dst_loc = self.split_state.homeAtPos(op.vreg, def_pos);
             if (dst_loc == .none) continue;
             const src_loc: Location = .{ .reg = src_reg };
             if (dst_loc.eql(src_loc)) continue;
@@ -2983,6 +4020,7 @@ pub fn resolveParallelCopies(
             for (work.items) |*item| {
                 if (locationsOverlap(break_copy.class, break_copy.dst, item.class, item.src)) {
                     item.src = tmp_loc;
+                    item.foldable = false;
                 }
             }
         } else {
@@ -3019,6 +4057,7 @@ pub fn resolveParallelCopies(
             for (work.items) |*item| {
                 if (locationsOverlap(break_copy.class, break_copy.dst, item.class, item.src)) {
                     item.src = tmp_loc;
+                    item.foldable = false;
                 }
             }
         }
@@ -3091,6 +4130,7 @@ fn emitSingleMove(
                     .dst = dst_r,
                     .slot = src_s,
                     .byte_size = pc.byte_size,
+                    .foldable = pc.foldable,
                 } });
             },
             .remat => |inst_id| {

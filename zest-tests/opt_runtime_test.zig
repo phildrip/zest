@@ -8750,3 +8750,270 @@ test "zest-ico: swap_widen slice_elem_ptr, 0-trip diamond fault safety, and null
         try testing.expectEqual(@as(u8, @intCast(1 + idx)), vb[idx]);
     }
 }
+
+// ============================================================================
+// Regalloc v2 (`zest-2m3.6`): x86_64 Spill Memory-Operand Folding & Intra-Block
+// Call-Boundary Splitting End-to-End Runtime Tests
+// ============================================================================
+
+noinline fn raV2ClobberCall(a: u64, b: u64) u64 {
+    return a *% 13 +% b ^ 0x5A5A;
+}
+
+noinline fn raV2HeavySpillGpFold(in: *const [18]i64, u_in: *const [18]u64) u64 {
+    // Load 18 distinct GP values (> 13 allocatable x86_64 GPRs) and keep ALL live across
+    // a call + non-commutative `sub`, `cmp` (`<`, `>`, `<=`, `>=`, `==`, `!=` signed & unsigned),
+    // `add`, `and`, `or`, `xor`, `imul`, `imul_imm`, and `zext`/`sext`/`trunc`!
+    const s0 = in[0];
+    const s1 = in[1];
+    const s2 = in[2];
+    const s3 = in[3];
+    const s4 = in[4];
+    const s5 = in[5];
+    const s6 = in[6];
+    const s7 = in[7];
+    const s8 = in[8];
+    const s9 = in[9];
+    const s10 = in[10];
+    const s11 = in[11];
+    const s12 = in[12];
+    const s13 = in[13];
+    const s14 = in[14];
+    const s15 = in[15];
+    const s16 = in[16];
+    const s17 = in[17];
+
+    // Pre-call hot uses of `s16` and `s17` (exercise intra-block call-boundary splitting!).
+    var pre: u64 = @bitCast(s16 +% s17);
+    pre +%= @as(u64, @bitCast(s16 *% 3));
+    pre ^= @as(u64, @bitCast(s16 +% 11));
+    pre -%= @as(u64, @bitCast(s17));
+    pre +%= @as(u64, @bitCast(s17 *% 5));
+
+    const call_v = raV2ClobberCall(pre, u_in[0]);
+
+    // Post-call hot uses of `s16` and `s17` plus spilled ALU & signed/unsigned cmp directions!
+    var acc: u64 = call_v;
+    acc +%= @as(u64, @bitCast(s16));
+    acc -%= @as(u64, @bitCast(s17));
+    acc ^= @as(u64, @bitCast(s16 *% 7));
+    acc +%= @as(u64, @bitCast(s17 +% 19));
+
+    // Non-commutative `sub`, `imul`, `imul_imm`, bitwise ops against spilled values.
+    var x: i64 = s0;
+    x = x -% s1;
+    x = x +% s2;
+    x = x ^ s3;
+    x = x | s4;
+    x = x & (s5 | 0xFF);
+    x = x *% s6;
+    x = x -% (s7 *% 9);
+    x = x +% (s8 -% s9);
+    x = x ^ (s10 *% s11);
+    x = x -% s12;
+    x = x +% s13;
+    x = x -% s14;
+    x = x +% s15;
+
+    // Signed comparisons in BOTH directions (`<`, `>`, `<=`, `>=`, `==`, `!=`) against spilled values!
+    var flags: u64 = 0;
+    if (s10 < s11) flags |= 1 << 0;
+    if (s11 < s10) flags |= 1 << 1;
+    if (s10 > s11) flags |= 1 << 2;
+    if (s11 > s10) flags |= 1 << 3;
+    if (s12 <= s13) flags |= 1 << 4;
+    if (s13 <= s12) flags |= 1 << 5;
+    if (s12 >= s13) flags |= 1 << 6;
+    if (s13 >= s12) flags |= 1 << 7;
+    if (s14 == s15) flags |= 1 << 8;
+    if (s14 != s15) flags |= 1 << 9;
+    if (s0 < 0) flags |= 1 << 10;
+    if (s1 > 0) flags |= 1 << 11;
+
+    // Unsigned comparisons with high-bit values (catches signed vs unsigned flag swaps!)
+    const uv0 = u_in[0];
+    const uv1 = u_in[1];
+    const uv2 = u_in[2];
+    const uv3 = u_in[3];
+    const uv4 = u_in[4];
+    const uv5 = u_in[5];
+    const uv6 = u_in[6];
+    const uv7 = u_in[7];
+    const uv8 = u_in[8];
+    const uv9 = u_in[9];
+    const uv10 = u_in[10];
+    const uv11 = u_in[11];
+    const uv12 = u_in[12];
+    const uv13 = u_in[13];
+    const uv14 = u_in[14];
+    const uv15 = u_in[15];
+    if (uv14 < uv15) flags |= 1 << 12;
+    if (uv15 < uv14) flags |= 1 << 13;
+    if (uv12 > uv13) flags |= 1 << 14;
+    if (uv13 > uv12) flags |= 1 << 15;
+    if (uv10 <= uv11) flags |= 1 << 16;
+    if (uv11 >= uv10) flags |= 1 << 17;
+
+    // Keep all uv0..uv15 + s0..s17 live until the end so spills genuinely occur!
+    var usum: u64 = uv0 -% uv1 +% uv2 -% uv3 +% uv4 -% uv5 +% uv6 -% uv7 +% uv8 -% uv9 +% uv10 -% uv11 +% uv12 -% uv13 +% uv14 -% uv15;
+    usum +%= @as(u64, @bitCast(s0 +% s1 +% s2 +% s3 +% s4 +% s5 +% s6 +% s7 +% s8 +% s9 +% s10 +% s11 +% s12 +% s13 +% s14 +% s15 +% s16 +% s17));
+
+    // Exercise trunc + zext + sext on spilled values.
+    const t32: u32 = @truncate(@as(u64, @bitCast(s14)));
+    const z64: u64 = @as(u64, t32);
+    const sx64: i64 = @as(i64, @as(i32, @truncate(s15)));
+
+    return acc +% @as(u64, @bitCast(x)) +% (flags *% 1009) +% usum +% z64 +% @as(u64, @bitCast(sx64));
+}
+
+noinline fn raV2HeavySpillFpFold(in: *const [18]f64) f64 {
+    // 18 live f64 values (> 15 allocatable XMM regs) -> guarantees FP spills folded into
+    // `addsd`/`subsd`/`mulsd`/`divsd`/`ucomisd` (and AVX `vaddsd`/`vsubsd`/`vmulsd`/`vdivsd`/`vucomisd`)!
+    const fv0 = in[0];
+    const fv1 = in[1];
+    const fv2 = in[2];
+    const fv3 = in[3];
+    const fv4 = in[4];
+    const fv5 = in[5];
+    const fv6 = in[6];
+    const fv7 = in[7];
+    const fv8 = in[8];
+    const fv9 = in[9];
+    const fv10 = in[10];
+    const fv11 = in[11];
+    const fv12 = in[12];
+    const fv13 = in[13];
+    const fv14 = in[14];
+    const fv15 = in[15];
+    const fv16 = in[16];
+    const fv17 = in[17];
+
+    // Non-commutative `fsub` and `fdiv` plus `fadd` and `fmul` on spilled operands!
+    var acc: f64 = fv0 - fv1;
+    acc = (acc + fv2) * fv3;
+    acc = (acc - fv4) / fv5;
+    acc = (acc + fv6) - fv7;
+    acc = (acc * fv8) + fv9;
+    acc = (acc - fv10) / fv11;
+    acc = (acc + fv12) - fv13;
+    acc = (acc + fv14) - fv15;
+    acc = (acc + fv16) - fv17;
+
+    // FP comparisons in EVERY direction (`<`, `>`, `<=`, `>=`, `==`, `!=`), including NaN!
+    var cmp_bonus: f64 = 0.0;
+    if (fv14 < fv15) cmp_bonus += 1.0;
+    if (fv15 < fv14) cmp_bonus += 2.0;
+    if (fv14 > fv15) cmp_bonus += 4.0;
+    if (fv15 > fv14) cmp_bonus += 8.0;
+    if (fv16 <= fv17) cmp_bonus += 16.0;
+    if (fv17 >= fv16) cmp_bonus += 32.0;
+    if (fv16 == fv17) cmp_bonus += 64.0;
+    if (fv16 != fv17) cmp_bonus += 128.0;
+    // NaN checks (fv17 may be NaN!)
+    if (fv17 < fv16) cmp_bonus += 256.0;
+    if (fv17 > fv16) cmp_bonus += 512.0;
+    if (fv17 == fv17) cmp_bonus += 1024.0;
+    if (fv17 != fv17) cmp_bonus += 2048.0;
+
+    // Keep all 18 values live until after comparisons!
+    const tail = fv0 + fv1 + fv2 + fv3 + fv4 + fv5 + fv6 + fv7 + fv8 + fv9 + fv10 + fv11 + fv12 + fv13 + fv14 + fv15 + fv16;
+    return acc + cmp_bonus + tail;
+}
+
+test "zest-2m3.6: x86_64 spill memory-operand folding (GP/FP/cmp/sub/div/NaN) and intra-block call splitting" {
+    const s_in: [18]i64 = .{
+        -50, 17,  -9,  1024, 33, -77, 3,    5,    -12,
+        88,  -40, 100, 77,   77, -1,  -200, 1234, -567,
+    };
+    const u_in: [18]u64 = .{
+        0xFFFF_FFFF_FFFF_FFF0, 5,   100, 200, 300, 400, 500,                   600, 700,
+        800,                   900, 900, 10,  20,  1,   0x8000_0000_0000_0001, 42,  99,
+    };
+
+    // Compute exact reference in comptime/simple loop to verify zero flag/operand-order bugs!
+    const got_gp = raV2HeavySpillGpFold(&s_in, &u_in);
+    const exp_gp: u64 = blk: {
+        var pre: u64 = @bitCast(s_in[16] +% s_in[17]);
+        pre +%= @as(u64, @bitCast(s_in[16] *% 3));
+        pre ^= @as(u64, @bitCast(s_in[16] +% 11));
+        pre -%= @as(u64, @bitCast(s_in[17]));
+        pre +%= @as(u64, @bitCast(s_in[17] *% 5));
+        const call_v = pre *% 13 +% u_in[0] ^ 0x5A5A;
+        var acc: u64 = call_v;
+        acc +%= @as(u64, @bitCast(s_in[16]));
+        acc -%= @as(u64, @bitCast(s_in[17]));
+        acc ^= @as(u64, @bitCast(s_in[16] *% 7));
+        acc +%= @as(u64, @bitCast(s_in[17] +% 19));
+        var x: i64 = s_in[0];
+        x = x -% s_in[1];
+        x = x +% s_in[2];
+        x = x ^ s_in[3];
+        x = x | s_in[4];
+        x = x & (s_in[5] | 0xFF);
+        x = x *% s_in[6];
+        x = x -% (s_in[7] *% 9);
+        x = x +% (s_in[8] -% s_in[9]);
+        x = x ^ (s_in[10] *% s_in[11]);
+        x = x -% s_in[12];
+        x = x +% s_in[13];
+        x = x -% s_in[14];
+        x = x +% s_in[15];
+        var flags: u64 = 0;
+        if (s_in[10] < s_in[11]) flags |= 1 << 0;
+        if (s_in[11] < s_in[10]) flags |= 1 << 1;
+        if (s_in[10] > s_in[11]) flags |= 1 << 2;
+        if (s_in[11] > s_in[10]) flags |= 1 << 3;
+        if (s_in[12] <= s_in[13]) flags |= 1 << 4;
+        if (s_in[13] <= s_in[12]) flags |= 1 << 5;
+        if (s_in[12] >= s_in[13]) flags |= 1 << 6;
+        if (s_in[13] >= s_in[12]) flags |= 1 << 7;
+        if (s_in[14] == s_in[15]) flags |= 1 << 8;
+        if (s_in[14] != s_in[15]) flags |= 1 << 9;
+        if (s_in[0] < 0) flags |= 1 << 10;
+        if (s_in[1] > 0) flags |= 1 << 11;
+        if (u_in[14] < u_in[15]) flags |= 1 << 12;
+        if (u_in[15] < u_in[14]) flags |= 1 << 13;
+        if (u_in[12] > u_in[13]) flags |= 1 << 14;
+        if (u_in[13] > u_in[12]) flags |= 1 << 15;
+        if (u_in[10] <= u_in[11]) flags |= 1 << 16;
+        if (u_in[11] >= u_in[10]) flags |= 1 << 17;
+        var usum: u64 = u_in[0] -% u_in[1] +% u_in[2] -% u_in[3] +% u_in[4] -% u_in[5] +% u_in[6] -% u_in[7] +% u_in[8] -% u_in[9] +% u_in[10] -% u_in[11] +% u_in[12] -% u_in[13] +% u_in[14] -% u_in[15];
+        var ssum: i64 = 0;
+        for (s_in) |sv| ssum +%= sv;
+        usum +%= @as(u64, @bitCast(ssum));
+        const t32: u32 = @truncate(@as(u64, @bitCast(s_in[14])));
+        const z64: u64 = @as(u64, t32);
+        const sx64: i64 = @as(i64, @as(i32, @truncate(s_in[15])));
+        break :blk acc +% @as(u64, @bitCast(x)) +% (flags *% 1009) +% usum +% z64 +% @as(u64, @bitCast(sx64));
+    };
+    try testing.expectEqual(exp_gp, got_gp);
+
+    // FP folding test (both finite values and NaN!).
+    const fp_finite: [18]f64 = .{
+        10.0, 3.0, 5.0, 2.0, 4.0, 2.0, 7.0, 1.0, 1.5,
+        2.5,  6.0, 4.0, 8.0, 3.0, 2.0, 9.0, 5.0, 5.0,
+    };
+    const got_fp = raV2HeavySpillFpFold(&fp_finite);
+    const exp_fp: f64 = blk: {
+        var acc: f64 = fp_finite[0] - fp_finite[1];
+        acc = (acc + fp_finite[2]) * fp_finite[3];
+        acc = (acc - fp_finite[4]) / fp_finite[5];
+        acc = (acc + fp_finite[6]) - fp_finite[7];
+        acc = (acc * fp_finite[8]) + fp_finite[9];
+        acc = (acc - fp_finite[10]) / fp_finite[11];
+        acc = (acc + fp_finite[12]) - fp_finite[13];
+        acc = (acc + fp_finite[14]) - fp_finite[15];
+        acc = (acc + fp_finite[16]) - fp_finite[17];
+        // f14=2 < f15=9 (+1), f15>f14 (+8), f16==f17==5 (+16+32+64+1024)
+        const cmp_bonus: f64 = 1.0 + 8.0 + 16.0 + 32.0 + 64.0 + 1024.0;
+        var tail: f64 = 0.0;
+        for (fp_finite[0..17]) |fv| tail += fv;
+        break :blk acc + cmp_bonus + tail;
+    };
+    try testing.expectEqual(exp_fp, got_fp);
+
+    // FP with NaN in f17: result must be NaN (acc - NaN is NaN) and must not trap or misbranch!
+    var fp_nan = fp_finite;
+    fp_nan[17] = std.math.nan(f64);
+    try testing.expect(std.math.isNan(raV2HeavySpillFpFold(&fp_nan)));
+}
