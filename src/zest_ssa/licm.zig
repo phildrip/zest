@@ -49,9 +49,14 @@ pub const Stats = struct {
     }
 };
 
+/// Abstract memory base object for SSA pointer origin tracking.
+///
+/// `param` stores the entry block parameter index (`0..bb0.params.len-1`) directly so Core
+/// Zest `param_const_ro_mask` / `param_mut_noalias_mask` lookups take a single O(1) bit test
+/// with zero auxiliary lookup tables.
 pub const BaseObj = union(enum) {
     slot: SlotId,
-    param: InstId,
+    param: u32,
     sym: struct { kind: ir.SymKind, id: u32 },
     arg_area: u32,
     call_area: u32,
@@ -74,9 +79,18 @@ pub const PtrOrigin = struct {
     off: ?i64 = null,
 };
 
+/// Function-wide pointer-origin, capture, and Core Zest alias/immutability analysis context.
+///
+/// Computes flat dense arrays (`origins`, `slot_captured`, `slot_is_arg_area`) in one RPO
+/// pass and snapshots `Func`'s Core Zest borrow bitmasks so hot-path alias/clobber queries
+/// execute in O(1) with zero pointer chasing.
 pub const AliasCtx = struct {
     origins: []PtrOrigin,
     slot_captured: []bool,
+    slot_is_arg_area: []bool,
+    zest_verified: bool,
+    param_const_ro_mask: u64,
+    param_mut_noalias_mask: u64,
 
     pub fn compute(gpa: Allocator, func: *const Func, cfg: *const Cfg) Allocator.Error!AliasCtx {
         const num_insts = func.insts.items.len;
@@ -90,8 +104,11 @@ pub const AliasCtx = struct {
 
         const slot_captured = try gpa.alloc(bool, num_slots);
         errdefer gpa.free(slot_captured);
+        const slot_is_arg_area = try gpa.alloc(bool, num_slots);
+        errdefer gpa.free(slot_is_arg_area);
         for (func.slots.items, 0..) |slot, si| {
             slot_captured[si] = slot.escaped or slot.is_arg_area;
+            slot_is_arg_area[si] = slot.is_arg_area;
         }
 
         // Compute pointer origins in RPO order (entry params + instructions).
@@ -101,7 +118,7 @@ pub const AliasCtx = struct {
                 const inst = func.instConst(pid);
                 if (inst.ty == .ptr) {
                     if (bid.index() == 0) {
-                        origins[pid.index()] = .{ .base = .{ .param = pid }, .off = 0 };
+                        origins[pid.index()] = .{ .base = .{ .param = inst.data.param_index }, .off = 0 };
                     } else {
                         origins[pid.index()] = .{ .base = .{ .unknown = pid }, .off = 0 };
                     }
@@ -212,12 +229,40 @@ pub const AliasCtx = struct {
         return .{
             .origins = origins,
             .slot_captured = slot_captured,
+            .slot_is_arg_area = slot_is_arg_area,
+            .zest_verified = func.zest_verified,
+            .param_const_ro_mask = if (func.zest_verified) func.param_const_ro_mask else 0,
+            .param_mut_noalias_mask = if (func.zest_verified) func.param_mut_noalias_mask else 0,
         };
     }
 
     pub fn deinit(self: *AliasCtx, gpa: Allocator) void {
         gpa.free(self.origins);
         gpa.free(self.slot_captured);
+        gpa.free(self.slot_is_arg_area);
+    }
+
+    /// Returns true iff entry parameter `param_idx` is a deeply interior-immutable
+    /// `*const T` / `[]const T` in a Core Zest verified function.
+    pub inline fn isConstRoParam(self: *const AliasCtx, param_idx: u32) bool {
+        return self.zest_verified and param_idx < 64 and
+            ((self.param_const_ro_mask & (@as(u64, 1) << @intCast(param_idx))) != 0);
+    }
+
+    /// Returns true iff entry parameter `param_idx` is an exclusive mutable `*T` / `[]T`
+    /// or `sret` pointer in a Core Zest verified function.
+    pub inline fn isMutNoaliasParam(self: *const AliasCtx, param_idx: u32) bool {
+        return self.zest_verified and param_idx < 64 and
+            ((self.param_mut_noalias_mask & (@as(u64, 1) << @intCast(param_idx))) != 0);
+    }
+
+    /// Returns true iff `ptr` derives from a deeply interior-immutable `*const T` / `[]const T`
+    /// entry parameter of a Core Zest verified function.
+    pub fn isConstRoPtr(self: *const AliasCtx, ptr: InstId) bool {
+        if (!self.zest_verified) return false;
+        if (ptr.index() >= self.origins.len) return false;
+        const orig = self.origins[ptr.index()];
+        return orig.base == .param and self.isConstRoParam(orig.base.param);
     }
 
     /// Returns `true` if memory access `(ptr_a + off_a, size_a)` may alias `(ptr_b + off_b, size_b)`.
@@ -254,6 +299,96 @@ pub const AliasCtx = struct {
         if ((oa.base == .sym and (ob.base == .arg_area or ob.base == .call_area)) or
             (ob.base == .sym and (oa.base == .arg_area or oa.base == .call_area)))
         {
+            return false;
+        }
+
+        if (self.zest_verified) {
+            // 1. Exclusive mutable borrow (`*T`, `[]T`, `sret`) cannot alias any other entry param.
+            if (oa.base == .param and ob.base == .param) {
+                if (self.isMutNoaliasParam(oa.base.param) or self.isMutNoaliasParam(ob.base.param)) {
+                    return false;
+                }
+            }
+            // 2. Entry pointer parameter (`mut_noalias` or `const_ro`) cannot alias a local
+            //    callee stack frame slot (`!is_arg_area`), which did not exist in the caller.
+            if (oa.base == .param and ob.base == .slot and
+                (self.isMutNoaliasParam(oa.base.param) or self.isConstRoParam(oa.base.param)) and
+                !self.slot_is_arg_area[ob.base.slot.index()])
+            {
+                return false;
+            }
+            if (ob.base == .param and oa.base == .slot and
+                (self.isMutNoaliasParam(ob.base.param) or self.isConstRoParam(ob.base.param)) and
+                !self.slot_is_arg_area[oa.base.slot.index()])
+            {
+                return false;
+            }
+            // 3. Exclusive mutable borrow (`mut_noalias`, which excludes `std.atomic.Value` and
+            //    `std.zest.Mutex`) cannot alias any global symbol (`.sym`): Core Zest forbids
+            //    mutable globals of all other types and forbids mutating `const` globals.
+            if (oa.base == .param and ob.base == .sym and self.isMutNoaliasParam(oa.base.param)) {
+                return false;
+            }
+            if (ob.base == .param and oa.base == .sym and self.isMutNoaliasParam(ob.base.param)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// Returns `true` if a non-volatile, non-atomic store to `(store_ptr + store_off, store_size)`
+    /// may modify the bytes read by `(load_ptr + load_off, load_size)` with `load_flags`.
+    ///
+    /// Why separate from symmetric `mayAlias`: two `const_ro` params (or a `const_ro` param and
+    /// an unknown read pointer) can legitimately overlap, so `mayAlias` stays `true`, whereas a
+    /// non-atomic store in a `zest_verified` function can never mutate a deeply interior-immutable
+    /// `*const T` / `[]const T` parameter.
+    pub fn mayStoreClobber(
+        self: *const AliasCtx,
+        store_ptr: InstId,
+        store_off: i32,
+        store_size: u32,
+        load_ptr: InstId,
+        load_off: i32,
+        load_size: u32,
+        load_flags: ir.MemFlags,
+    ) bool {
+        if (load_flags.is_volatile or load_flags.is_atomic) return true;
+        if (self.isConstRoPtr(load_ptr)) return false;
+        return self.mayAlias(store_ptr, store_off, store_size, load_ptr, load_off, load_size);
+    }
+
+    /// Returns `true` if `call_inst` (`.call` or `.call_indirect`) may modify the bytes read by
+    /// `(load_ptr + load_off, load_size)` with `load_flags`.
+    ///
+    /// Returns `false` when:
+    /// - `load_ptr` is a deeply interior-immutable `*const T` / `[]const T` param in a
+    ///   `zest_verified` function (and the load is neither volatile nor atomic), OR
+    /// - `load_ptr` is an uncaptured local `StackSlot` that is NOT passed as an argument to
+    ///   `call_inst`. Inspecting `call_inst`'s own arguments prevents miscompilation when a
+    ///   `nocapture` call mutates `&x` directly while still preserving `x` across later unrelated calls.
+    pub fn mayCallClobber(
+        self: *const AliasCtx,
+        func: *const Func,
+        call_inst: *const Inst,
+        load_ptr: InstId,
+        load_off: i32,
+        load_size: u32,
+        load_flags: ir.MemFlags,
+    ) bool {
+        _ = load_off;
+        _ = load_size;
+        if (load_flags.is_volatile or load_flags.is_atomic) return true;
+        if (self.isConstRoPtr(load_ptr)) return false;
+        if (load_ptr.index() >= self.origins.len) return true;
+        const base = self.origins[load_ptr.index()].base;
+        if (base == .slot and !self.slot_captured[base.slot.index()]) {
+            const args = func.extraInsts(call_inst.data.call.args);
+            for (args) |arg_id| {
+                if (arg_id.index() >= self.origins.len) return true;
+                const ab = self.origins[arg_id.index()].base;
+                if (ab == .slot and ab.slot == base.slot) return true;
+            }
             return false;
         }
         return true;
@@ -376,20 +511,26 @@ const MemEntry = struct {
     dead_store_candidate: InstId = .none,
 };
 
+/// Returns true iff `bid` contains an ordering barrier (volatile or atomic load/store)
+/// that blocks all cross-block load forwarding through `bid`. Non-atomic calls, stores,
+/// and bulk memory ops are checked per-location in `blockMayClobberLoc` so `const_ro`
+/// parameters and uncaptured local slots can forward across intervening calls.
 fn blockHasHardBarrier(func: *const Func, bid: BlockId) bool {
     const blk = func.blockConst(bid);
     for (blk.insts.items) |iid| {
         const inst = func.instConst(iid);
         switch (inst.op) {
-            .memcpy, .memmove, .memset, .call, .call_indirect, .call_ret2 => return true,
             .load => if (inst.data.load.flags.is_volatile or inst.data.load.flags.is_atomic) return true,
             .store => if (inst.data.store.flags.is_volatile or inst.data.store.flags.is_atomic) return true,
+            .memcpy, .memmove, .memset => if (inst.data.mem_op.flags.is_volatile or inst.data.mem_op.flags.is_atomic) return true,
             else => {},
         }
     }
     return false;
 }
 
+/// Returns true iff any instruction in `bid` may clobber a non-volatile, non-atomic load
+/// at `(ptr + off, size)` according to `aa`.
 fn blockMayClobberLoc(
     func: *const Func,
     aa: *const AliasCtx,
@@ -405,11 +546,17 @@ fn blockMayClobberLoc(
             .store => {
                 if (inst.data.store.flags.is_volatile or inst.data.store.flags.is_atomic) return true;
                 const val_size = func.instConst(inst.data.store.val).ty.byteSize(func.target);
-                if (aa.mayAlias(ptr, off, size, inst.data.store.ptr, inst.data.store.off, val_size)) {
+                if (aa.mayStoreClobber(inst.data.store.ptr, inst.data.store.off, val_size, ptr, off, size, .{})) {
                     return true;
                 }
             },
-            .memcpy, .memmove, .memset, .call, .call_indirect, .call_ret2 => return true,
+            .call, .call_indirect => {
+                if (aa.mayCallClobber(func, inst, ptr, off, size, .{})) return true;
+            },
+            .memcpy, .memmove, .memset => {
+                if (inst.data.mem_op.flags.is_volatile or inst.data.mem_op.flags.is_atomic) return true;
+                if (!aa.isConstRoPtr(ptr)) return true;
+            },
             .load => if (inst.data.load.flags.is_volatile or inst.data.load.flags.is_atomic) return true,
             else => {},
         }
@@ -708,7 +855,7 @@ fn runLocalMemOpt(
                             }
                             continue;
                         }
-                        if (aa.mayAlias(e.ptr, e.off, e.size, ptr, off, size)) {
+                        if (aa.mayStoreClobber(ptr, off, size, e.ptr, e.off, e.size, .{})) {
                             continue;
                         }
                         entries[keep_e] = e;
@@ -723,28 +870,17 @@ fn runLocalMemOpt(
                             .size = size,
                             .ty = val_ty,
                             .val = val_id,
-                            .dead_store_candidate = iid,
+                            .dead_store_candidate = if (aa.isConstRoPtr(ptr)) .none else iid,
                         };
                         entry_len += 1;
                     }
                     try out_insts.append(gpa, iid);
                 },
-                .call => {
-                    // Keep entries backed by non-captured local StackSlots not passed to this call!
-                    const args = func.extraInsts(inst.data.call.args);
+                .call, .call_indirect => {
+                    // Preserve `const_ro` entries and non-captured local StackSlots not passed to this call!
                     var keep_e: usize = 0;
                     for (entries[0..entry_len]) |e| {
-                        if (e.ptr.index() >= aa.origins.len) continue;
-                        const base = aa.origins[e.ptr.index()].base;
-                        const preserved = if (base == .slot and !aa.slot_captured[base.slot.index()]) blk_p: {
-                            for (args) |arg_id| {
-                                if (arg_id.index() >= aa.origins.len) continue;
-                                const ab = aa.origins[arg_id.index()].base;
-                                if (ab == .slot and ab.slot == base.slot) break :blk_p false;
-                            }
-                            break :blk_p true;
-                        } else false;
-                        if (preserved) {
+                        if (!aa.mayCallClobber(func, inst, e.ptr, e.off, e.size, .{})) {
                             entries[keep_e] = e;
                             keep_e += 1;
                         }
@@ -752,7 +888,44 @@ fn runLocalMemOpt(
                     entry_len = keep_e;
                     try out_insts.append(gpa, iid);
                 },
-                .call_indirect, .memcpy, .memmove, .memset => {
+                .memcpy, .memmove, .memset => {
+                    if (inst.data.mem_op.flags.is_volatile or inst.data.mem_op.flags.is_atomic) {
+                        entry_len = 0;
+                    } else {
+                        var keep_e: usize = 0;
+                        for (entries[0..entry_len]) |e| {
+                            if (aa.isConstRoPtr(e.ptr)) {
+                                entries[keep_e] = e;
+                                keep_e += 1;
+                            }
+                        }
+                        entry_len = keep_e;
+                    }
+                    try out_insts.append(gpa, iid);
+                },
+                .ret => {
+                    // In `zest_verified` functions, eliminate dead trailing stores to non-captured,
+                    // non-arg-area local stack slots: no subsequent load or call in this block reads
+                    // them, and the slot dies immediately upon function return.
+                    if (aa.zest_verified) {
+                        for (entries[0..entry_len]) |e| {
+                            if (e.dead_store_candidate == .none) continue;
+                            if (e.ptr.index() >= aa.origins.len) continue;
+                            const base = aa.origins[e.ptr.index()].base;
+                            if (base != .slot) continue;
+                            const si = base.slot.index();
+                            if (aa.slot_captured[si] or aa.slot_is_arg_area[si]) continue;
+                            const dead_id = e.dead_store_candidate;
+                            for (out_insts.items, 0..) |oi, k| {
+                                if (oi == dead_id) {
+                                    _ = out_insts.orderedRemove(k);
+                                    func.instPtr(dead_id).block = .none;
+                                    stats.dead_stores_removed += 1;
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     entry_len = 0;
                     try out_insts.append(gpa, iid);
                 },
@@ -974,18 +1147,17 @@ fn runLicm(
 
     const num_blocks = func.blocks.items.len;
     const num_insts = func.insts.items.len;
-    const num_slots = func.slots.items.len;
 
     const in_loop_blk = try gpa.alloc(bool, num_blocks);
     defer gpa.free(in_loop_blk);
     const in_loop_def = try gpa.alloc(bool, num_insts);
     defer gpa.free(in_loop_def);
-    const slot_call_touched = try gpa.alloc(bool, num_slots);
-    defer gpa.free(slot_call_touched);
 
     const StoreInfo = struct { ptr: InstId, off: i32, size: u32 };
     var loop_stores: std.ArrayListUnmanaged(StoreInfo) = .empty;
     defer loop_stores.deinit(gpa);
+    var loop_calls: std.ArrayListUnmanaged(InstId) = .empty;
+    defer loop_calls.deinit(gpa);
 
     // Process loops innermost-first (reverse of `cfg.loops` which is outer-to-inner).
     var li: usize = cfg.loops.len;
@@ -996,11 +1168,12 @@ fn runLicm(
 
         @memset(in_loop_blk, false);
         @memset(in_loop_def, false);
-        @memset(slot_call_touched, false);
         loop_stores.clearRetainingCapacity();
+        loop_calls.clearRetainingCapacity();
 
         var has_any_call = false;
-        var has_opaque_mem_write = false;
+        var has_atomic_or_volatile = false;
+        var has_opaque_non_atomic_write = false;
 
         for (lblocks) |bid| {
             in_loop_blk[bid.index()] = true;
@@ -1012,12 +1185,12 @@ fn runLicm(
                 switch (inst.op) {
                     .load => {
                         if (inst.data.load.flags.is_volatile or inst.data.load.flags.is_atomic) {
-                            has_opaque_mem_write = true;
+                            has_atomic_or_volatile = true;
                         }
                     },
                     .store => {
                         if (inst.data.store.flags.is_volatile or inst.data.store.flags.is_atomic) {
-                            has_opaque_mem_write = true;
+                            has_atomic_or_volatile = true;
                         }
                         const vty = func.instConst(inst.data.store.val).ty;
                         try loop_stores.append(gpa, .{
@@ -1026,15 +1199,16 @@ fn runLicm(
                             .size = vty.byteSize(func.target),
                         });
                     },
-                    .call => {
+                    .call, .call_indirect => {
                         has_any_call = true;
-                        for (func.extraInsts(inst.data.call.args)) |arg_id| {
-                            const ab = aa.origins[arg_id.index()].base;
-                            if (ab == .slot) slot_call_touched[ab.slot.index()] = true;
-                        }
+                        try loop_calls.append(gpa, iid);
                     },
-                    .call_indirect, .memcpy, .memmove, .memset => {
-                        has_opaque_mem_write = true;
+                    .memcpy, .memmove, .memset => {
+                        if (inst.data.mem_op.flags.is_volatile or inst.data.mem_op.flags.is_atomic) {
+                            has_atomic_or_volatile = true;
+                        } else {
+                            has_opaque_non_atomic_write = true;
+                        }
                     },
                     else => {},
                 }
@@ -1123,31 +1297,33 @@ fn runLicm(
                         const orig = aa.origins[ptr.index()];
 
                         // 1. Fault-safety: either in header before any trapping/effectful instruction,
-                        //    an in-bounds read from a local StackSlot, or already dereferenced at the
-                        //    exact same location in the unique straight-line predecessor chain ending
-                        //    at `pre_bb` with no intervening call/free (or in `loop.header` prefix).
+                        //    an in-bounds read from a local StackSlot, an in-bounds alignment-safe read
+                        //    from a non-optional Core Zest single-item pointer param, or already
+                        //    dereferenced at the exact same location before `pre_bb`.
                         const fault_safe = (is_hdr and !hdr_prefix_may_trap) or blk_fs: {
                             if (orig.base == .slot and orig.off != null) {
                                 const slot_sz = func.slots.items[orig.base.slot.index()].size;
                                 const lo: i128 = @as(i128, orig.off.?) + @as(i128, off);
                                 if (lo >= 0 and lo + @as(i128, size) <= @as(i128, slot_sz)) break :blk_fs true;
                             }
+                            if (isProvenDereferenceableParamLoad(func, &aa, inst)) break :blk_fs true;
                             if (isLocationDereferencedBeforePreheader(func, cfg, &aa, pre_bb, loop.header, ptr, off, size, inst.data.load.flags.alignment())) {
                                 break :blk_fs true;
                             }
                             break :blk_fs false;
                         };
 
-                        // 2. Alias-safety against every writer in the loop.
+                        // 2. Alias-safety against every writer/call/barrier in the loop.
                         const alias_safe = fault_safe and blk_as: {
-                            if (has_opaque_mem_write) break :blk_as false;
-                            if (has_any_call) {
-                                if (orig.base != .slot) break :blk_as false;
-                                const si = orig.base.slot.index();
-                                if (aa.slot_captured[si] or slot_call_touched[si]) break :blk_as false;
+                            if (has_atomic_or_volatile) break :blk_as false;
+                            if (has_opaque_non_atomic_write and !aa.isConstRoPtr(ptr)) break :blk_as false;
+                            for (loop_calls.items) |call_iid| {
+                                if (aa.mayCallClobber(func, func.instConst(call_iid), ptr, off, size, inst.data.load.flags)) {
+                                    break :blk_as false;
+                                }
                             }
                             for (loop_stores.items) |st| {
-                                if (aa.mayAlias(ptr, off, size, st.ptr, st.off, st.size)) {
+                                if (aa.mayStoreClobber(st.ptr, st.off, st.size, ptr, off, size, inst.data.load.flags)) {
                                     break :blk_as false;
                                 }
                             }
@@ -1248,7 +1424,7 @@ fn isLocationDereferencedBeforePreheader(
             i -= 1;
             const inst = func.instConst(insts[i]);
             switch (inst.op) {
-                .call, .call_indirect => return false,
+                .call, .call_indirect => if (!aa.isConstRoPtr(ptr)) return false,
                 .load => {
                     if (inst.data.load.flags.is_volatile or inst.data.load.flags.is_atomic) return false;
                     if (inst.ty.byteSize(func.target) >= size and
@@ -1292,6 +1468,31 @@ fn isDiamondPureOp(inst: *const Inst) bool {
         .iconst, .fconst, .vzero, .undef, .stack_addr, .sym_addr, .arg_addr => true,
         else => isHoistablePureOp(inst),
     };
+}
+
+/// Returns true iff `inst` (a non-volatile, non-atomic `.load`) reads strictly in-bounds
+/// and alignment-safely from a Core Zest verified non-optional single-item pointer parameter
+/// (`*T` / `*const T` / `sret`). Always returns `false` for slices, optional pointers, and
+/// plain Zig functions.
+fn isProvenDereferenceableParamLoad(func: *const Func, aa: *const AliasCtx, inst: *const Inst) bool {
+    assert(inst.op == .load);
+    if (!aa.zest_verified) return false;
+    if (inst.data.load.flags.is_volatile or inst.data.load.flags.is_atomic) return false;
+    const ptr = inst.data.load.ptr;
+    if (ptr.index() >= aa.origins.len) return false;
+    const orig = aa.origins[ptr.index()];
+    if (orig.base != .param or orig.off == null) return false;
+    const pidx = orig.base.param;
+    if (pidx >= func.param_deref.len) return false;
+    const dinfo = func.param_deref[pidx];
+    if (dinfo.bytes == 0) return false;
+    const size = inst.ty.byteSize(func.target);
+    if (size == 0) return false;
+    const lo: i128 = @as(i128, orig.off.?) + @as(i128, inst.data.load.off);
+    if (lo < 0 or lo + @as(i128, size) > @as(i128, dinfo.bytes)) return false;
+    if (inst.data.load.flags.align_log2 > dinfo.align_log2) return false;
+    const req_align: i128 = @as(i128, 1) << inst.data.load.flags.align_log2;
+    return @mod(lo, req_align) == 0;
 }
 
 fn isProvenInBoundsSlotLoad(func: *const Func, aa: *const AliasCtx, inst: *const Inst) bool {
@@ -1468,6 +1669,8 @@ fn hoistPureDiamonds(
     const StoreInfo = struct { ptr: InstId, off: i32, size: u32 };
     var loop_stores: std.ArrayListUnmanaged(StoreInfo) = .empty;
     defer loop_stores.deinit(gpa);
+    var loop_calls: std.ArrayListUnmanaged(InstId) = .empty;
+    defer loop_calls.deinit(gpa);
     var rpo_lblocks: std.ArrayListUnmanaged(BlockId) = .empty;
     defer rpo_lblocks.deinit(gpa);
 
@@ -1482,14 +1685,11 @@ fn hoistPureDiamonds(
 
         const num_blocks = func.blocks.items.len;
         const num_insts = func.insts.items.len;
-        const num_slots = func.slots.items.len;
 
         const in_loop_blk = try gpa.alloc(bool, num_blocks);
         defer gpa.free(in_loop_blk);
         const in_loop_def = try gpa.alloc(bool, num_insts);
         defer gpa.free(in_loop_def);
-        const slot_call_touched = try gpa.alloc(bool, num_slots);
-        defer gpa.free(slot_call_touched);
 
         // Count raw incoming successor edges across ALL blocks (including unreachable blocks)
         // because `verify.verify` validates edge-arg counts on unreachable blocks too: clearing
@@ -1524,11 +1724,11 @@ fn hoistPureDiamonds(
 
             @memset(in_loop_blk, false);
             @memset(in_loop_def, false);
-            @memset(slot_call_touched, false);
             loop_stores.clearRetainingCapacity();
+            loop_calls.clearRetainingCapacity();
 
-            var has_any_call = false;
-            var has_opaque_mem_write = false;
+            var has_atomic_or_volatile = false;
+            var has_opaque_non_atomic_write = false;
 
             for (lblocks) |bid| {
                 in_loop_blk[bid.index()] = true;
@@ -1540,12 +1740,12 @@ fn hoistPureDiamonds(
                     switch (inst.op) {
                         .load => {
                             if (inst.data.load.flags.is_volatile or inst.data.load.flags.is_atomic) {
-                                has_opaque_mem_write = true;
+                                has_atomic_or_volatile = true;
                             }
                         },
                         .store => {
                             if (inst.data.store.flags.is_volatile or inst.data.store.flags.is_atomic) {
-                                has_opaque_mem_write = true;
+                                has_atomic_or_volatile = true;
                             }
                             const vty = func.instConst(inst.data.store.val).ty;
                             try loop_stores.append(gpa, .{
@@ -1554,15 +1754,15 @@ fn hoistPureDiamonds(
                                 .size = vty.byteSize(func.target),
                             });
                         },
-                        .call => {
-                            has_any_call = true;
-                            for (func.extraInsts(inst.data.call.args)) |arg_id| {
-                                const ab = aa.origins[arg_id.index()].base;
-                                if (ab == .slot) slot_call_touched[ab.slot.index()] = true;
-                            }
+                        .call, .call_indirect => {
+                            try loop_calls.append(gpa, iid);
                         },
-                        .call_indirect, .memcpy, .memmove, .memset => {
-                            has_opaque_mem_write = true;
+                        .memcpy, .memmove, .memset => {
+                            if (inst.data.mem_op.flags.is_volatile or inst.data.mem_op.flags.is_atomic) {
+                                has_atomic_or_volatile = true;
+                            } else {
+                                has_opaque_non_atomic_write = true;
+                            }
                         },
                         else => {},
                     }
@@ -1680,26 +1880,25 @@ fn hoistPureDiamonds(
                                 const ptr = inst.data.load.ptr;
                                 const off = inst.data.load.off;
                                 const size = inst.ty.byteSize(func.target);
-                                const orig = aa.origins[ptr.index()];
 
                                 // Alias-safety against every write/call/barrier in the loop.
-                                if (has_opaque_mem_write) {
+                                if (has_atomic_or_volatile) {
                                     diamond_ok = false;
                                     break;
                                 }
-                                if (has_any_call) {
-                                    if (orig.base != .slot) {
-                                        diamond_ok = false;
-                                        break;
-                                    }
-                                    const si = orig.base.slot.index();
-                                    if (aa.slot_captured[si] or slot_call_touched[si]) {
+                                if (has_opaque_non_atomic_write and !aa.isConstRoPtr(ptr)) {
+                                    diamond_ok = false;
+                                    break;
+                                }
+                                for (loop_calls.items) |call_iid| {
+                                    if (aa.mayCallClobber(func, func.instConst(call_iid), ptr, off, size, inst.data.load.flags)) {
                                         diamond_ok = false;
                                         break;
                                     }
                                 }
+                                if (!diamond_ok) break;
                                 for (loop_stores.items) |st| {
-                                    if (aa.mayAlias(ptr, off, size, st.ptr, st.off, st.size)) {
+                                    if (aa.mayStoreClobber(st.ptr, st.off, st.size, ptr, off, size, inst.data.load.flags)) {
                                         diamond_ok = false;
                                         break;
                                     }
@@ -1709,6 +1908,7 @@ fn hoistPureDiamonds(
                                 // Fault-safety: if not proven dereferenceable before `pre_bb`,
                                 // require `cond_bb` to execute unconditionally on loop entry.
                                 const safe_pre = isProvenInBoundsSlotLoad(func, &aa, inst) or
+                                    isProvenDereferenceableParamLoad(func, &aa, inst) or
                                     isLocationDereferencedBeforePreheader(
                                         func,
                                         cfg,
@@ -2012,7 +2212,7 @@ fn promoteLoopHeaderLoads(
                         break;
                     }
                     has_exact_store = true;
-                } else if (aa.mayAlias(ptr, off, sz, st.ptr, st.off, st.size)) {
+                } else if (aa.mayStoreClobber(st.ptr, st.off, st.size, ptr, off, sz, cand.data.load.flags)) {
                     alias_ok = false;
                     break;
                 }

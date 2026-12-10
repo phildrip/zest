@@ -40,6 +40,7 @@ pub const VerifyError = error{
     InvalidSwitchCaseRange,
     RetArityMismatch,
     RetTypeMismatch,
+    InvalidZestMetadata,
 } || Allocator.Error;
 
 pub fn verify(gpa: Allocator, func: *const Func) VerifyError!void {
@@ -87,6 +88,28 @@ pub fn verify(gpa: Allocator, func: *const Func) VerifyError!void {
             if (inst.ty == .void) return error.TypeMismatch;
             if (inst.block != bb) return error.InstBlockMismatch;
             if (inst.data.param_index != pi) return error.InvalidBlockParamIndex;
+        }
+
+        // Validate Core Zest parameter metadata once entry block parameters are verified.
+        if (bi == 0) {
+            const combined = func.param_const_ro_mask | func.param_mut_noalias_mask;
+            if (!func.zest_verified and combined != 0) return error.InvalidZestMetadata;
+            if ((func.param_const_ro_mask & func.param_mut_noalias_mask) != 0) return error.InvalidZestMetadata;
+            var rem_bits = combined;
+            while (rem_bits != 0) {
+                const bit_idx: usize = @ctz(rem_bits);
+                rem_bits &= rem_bits - 1;
+                if (bit_idx >= blk.params.items.len) return error.InvalidZestMetadata;
+                const p_inst = func.instConst(blk.params.items[bit_idx]);
+                if (p_inst.ty != .ptr) return error.InvalidZestMetadata;
+            }
+            for (func.param_deref, 0..) |dinfo, di| {
+                if (dinfo.bytes == 0 and dinfo.align_log2 == 0) continue;
+                if (dinfo.bytes == 0) return error.InvalidZestMetadata;
+                if (!func.zest_verified) return error.InvalidZestMetadata;
+                if (di >= blk.params.items.len) return error.InvalidZestMetadata;
+                if (func.instConst(blk.params.items[di]).ty != .ptr) return error.InvalidZestMetadata;
+            }
         }
 
         if (blk.insts.items.len == 0) return error.MissingTerminator;

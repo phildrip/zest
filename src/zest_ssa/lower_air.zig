@@ -28,6 +28,7 @@ const InternPool = @import("../InternPool.zig");
 const Type = @import("../Type.zig");
 const Value = @import("../Value.zig");
 const Zcu = @import("../Zcu.zig");
+const ZestCommon = @import("../zest_common.zig");
 const codegen = @import("../codegen.zig");
 
 const ir = @import("ir.zig");
@@ -2817,6 +2818,62 @@ const LowerCtx = struct {
         });
     }
 
+    /// Records Core Zest immutability (`param_const_ro_mask`) or exclusive-mutable noalias
+    /// (`param_mut_noalias_mask`) metadata for an entry `.ptr` block parameter when the
+    /// enclosing function passed Core Zest verification (`self.func.zest_verified`).
+    ///
+    /// Why: Core Zest enforces RW exclusivity (`zest.core.alias_conflict`), forbids `@constCast`,
+    /// and restricts interior mutability and mutable globals exclusively to `std.atomic.Value`
+    /// and `std.zest.Mutex`. Filtering out `many`/`c`/volatile/allowzero/opaque/interior-mutable
+    /// pointees ensures every set bit is 100% sound for alias, LICM, and SIMD overlap elision.
+    fn recordZestPtrParamMeta(self: *LowerCtx, param_inst: InstId, arg_ty: Type) void {
+        if (!self.func.zest_verified) return;
+        const inst = self.func.instConst(param_inst);
+        assert(inst.op == .block_param and inst.ty == .ptr and inst.block.index() == 0);
+        const pidx = inst.data.param_index;
+        if (pidx >= 64) return;
+
+        const zcu = self.zcu;
+        // Unwrap ptr-like/slice-like optional (`?*T`, `?[]T`) to inspect the underlying pointer.
+        const ptr_ty: Type = if (arg_ty.zigTypeTag(zcu) == .optional)
+            arg_ty.optionalChild(zcu)
+        else
+            arg_ty;
+        if (ptr_ty.zigTypeTag(zcu) != .pointer) return;
+
+        const ptr_info = ptr_ty.ptrInfo(zcu);
+        if (ptr_info.flags.size != .one and ptr_info.flags.size != .slice) return;
+        if (ptr_info.flags.is_volatile or ptr_info.flags.is_allowzero) return;
+        if (ptr_info.packed_offset.host_size != 0 or ptr_info.flags.vector_index != .none) return;
+        if (ptr_info.flags.address_space != .generic) return;
+
+        const child_ty = ptr_ty.childType(zcu);
+        if (!child_ty.hasRuntimeBits(zcu)) return;
+        if (!ZestCommon.isDeeplyInteriorImmutable(zcu, child_ty, 0)) return;
+
+        const bit: u64 = @as(u64, 1) << @intCast(pidx);
+        if (ptr_info.flags.is_const) {
+            self.func.param_const_ro_mask |= bit;
+        } else {
+            self.func.param_mut_noalias_mask |= bit;
+        }
+
+        // Non-optional single-item `*T` / `*const T` pointers are guaranteed valid and
+        // mapped for `@sizeOf(T)` bytes on function entry (never null, never 0-length slices).
+        if (arg_ty.zigTypeTag(zcu) == .pointer and ptr_info.flags.size == .one and pidx < self.func.param_deref.len) {
+            const abi_sz = child_ty.abiSize(zcu);
+            const align_bytes = ptr_ty.ptrAlignment(zcu).toByteUnits() orelse 1;
+            if (abi_sz > 0 and align_bytes > 0 and std.math.isPowerOfTwo(align_bytes)) {
+                const shift: u5 = @intCast(@min(@ctz(align_bytes), 15));
+                const capped_sz: u28 = @intCast(@min(abi_sz, std.math.maxInt(u28)));
+                self.func.param_deref[pidx] = .{
+                    .bytes = capped_sz,
+                    .align_log2 = @intCast(shift),
+                };
+            }
+        }
+    }
+
     fn lowerArg(self: *LowerCtx, arg_ty: Type) LowerError!LoweredVal {
         const zcu = self.zcu;
         if (!arg_ty.hasRuntimeBits(zcu)) return .void;
@@ -2841,6 +2898,7 @@ const LowerCtx = struct {
                 self.arg_gp_left -= 2;
                 const p = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), .ptr);
                 const l = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), self.ptrIntTy());
+                self.recordZestPtrParamMeta(p, arg_ty);
                 return .{ .slice = .{ .ptr = p, .len = l } };
             }
             const off = try self.allocIncomingStackArg(arg_ty);
@@ -2852,7 +2910,9 @@ const LowerCtx = struct {
         if (self.mapScalarType(arg_ty)) |sty| {
             if (self.arg_gp_left >= 1) {
                 self.arg_gp_left -= 1;
-                return .{ .scalar = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), sty) };
+                const p = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), sty);
+                if (sty == .ptr) self.recordZestPtrParamMeta(p, arg_ty);
+                return .{ .scalar = p };
             }
             const off = try self.allocIncomingStackArg(arg_ty);
             const ptr_id = try self.func.appendInst(self.gpa, self.cur_bb, .arg_addr, .ptr, .{ .param_index = off });
@@ -3861,10 +3921,35 @@ const LowerCtx = struct {
             zcu.zest_inline_cache.getParamNoCapture(zcu.comp.io, nav)
         else
             0;
-        var ssa_nc_mask: u32 = 0;
+        // When a `zest_verified` function calls another non-extern Core Zest function whose
+        // return type contains no pointers or slices AND none of its arguments can carry a
+        // `std.zest.Scope` (which could spawn a thread capturing another pointer argument
+        // past the call's return until `scope.waitAll()` / `scope.deinit()`), Core Zest's
+        // 3-universe type wall and global rules prove no pointer argument can escape the call.
+        // (`AliasCtx.mayCallClobber` still invalidates slots passed directly to *this* call!)
+        const zest_call_all_nc: bool = blk_nc: {
+            if (!self.func.zest_verified) break :blk_nc false;
+            const nav = direct_nav orelse break :blk_nc false;
+            const nav_obj = ip.getNav(nav);
+            if (nav_obj.getExtern(ip) != null) break :blk_nc false;
+            if (nav_obj.resolved) |r| {
+                if (r.is_extern_decl) break :blk_nc false;
+            }
+            if (!zcu.fileByIndex(zcu.navFileScopeIndex(nav)).isZest()) break :blk_nc false;
+            if (ZestCommon.typeCanContainPtrOrSlice(ret_ty, zcu, 0, .{
+                .allow_opaque = true,
+                .max_depth = 16,
+                .unknown_fallback = true,
+            })) break :blk_nc false;
+            for (eval_args.items) |ea| {
+                if (ZestCommon.typeCanContainScope(ea.ty, zcu, 0)) break :blk_nc false;
+            }
+            break :blk_nc true;
+        };
+        var ssa_nc_mask: u32 = if (ret_abi == .sret and zest_call_all_nc) 1 else 0;
 
         for (eval_args.items, 0..) |ea, arg_idx| {
-            const is_nc = arg_idx < 32 and ((callee_nc & (@as(u32, 1) << @intCast(arg_idx))) != 0);
+            const is_nc = zest_call_all_nc or (arg_idx < 32 and ((callee_nc & (@as(u32, 1) << @intCast(arg_idx))) != 0));
             const arg_ty = ea.ty;
             if (arg_ty.zigTypeTag(zcu) == .float) {
                 if (fp_left >= 1) {
@@ -3992,9 +4077,18 @@ pub fn lowerAirToSsa(
         return error.Unsupported;
     }
 
-    const fqn = ip.getNav(func_info.owner_nav).fqn.toSlice(ip);
+    const owner_nav = func_info.owner_nav;
+    const owner_nav_obj = ip.getNav(owner_nav);
+    const fqn = owner_nav_obj.fqn.toSlice(ip);
     var out = Func.init(fqn, target);
     errdefer out.deinit(gpa);
+
+    const is_extern = (owner_nav_obj.getExtern(ip) != null) or
+        (if (owner_nav_obj.resolved) |r| r.is_extern_decl else false);
+    const owner_file = zcu.fileByIndex(zcu.navFileScopeIndex(owner_nav));
+    out.zest_verified = owner_file.isZest() and
+        !is_extern and
+        !zcu.failed_analysis.contains(.wrap(.{ .func = func_index }));
 
     const entry_bb = try out.addBlock(gpa);
     const vals = try gpa.alloc(LoweredVal, air.instructions.len);
@@ -4042,6 +4136,23 @@ pub fn lowerAirToSsa(
             ctx.sret_ptr = try out.addBlockParam(gpa, entry_bb, .ptr);
             ctx.arg_gp_left -= 1;
             try out.addRetType(gpa, .ptr);
+            if (out.zest_verified) {
+                const pidx = out.instConst(ctx.sret_ptr).data.param_index;
+                if (pidx < 64) {
+                    out.param_mut_noalias_mask |= @as(u64, 1) << @intCast(pidx);
+                }
+                if (pidx < out.param_deref.len) {
+                    const abi_sz = ret_ty.abiSize(zcu);
+                    const align_bytes = ret_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+                    if (abi_sz > 0 and align_bytes > 0 and std.math.isPowerOfTwo(align_bytes)) {
+                        const shift: u5 = @intCast(@min(@ctz(align_bytes), 15));
+                        out.param_deref[pidx] = .{
+                            .bytes = @intCast(@min(abi_sz, std.math.maxInt(u28))),
+                            .align_log2 = @intCast(shift),
+                        };
+                    }
+                }
+            }
         },
     }
 

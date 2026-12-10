@@ -8040,3 +8040,587 @@ test "Regalloc v2 Neon Round 1 regression: bounded eviction must not evict multi
     const got = try verifyAndRunAllocated(gpa, &vf, &alloc, &.{ 2, 10 }, &.{});
     try testing.expectEqual(@as(u64, 2706), got);
 }
+
+// ============================================================================
+// Core Zest (`-fzest`) SSA Optimization Tests (`zest-3p1`)
+// ============================================================================
+
+test "zest-3p1: zest_verified noalias LICM & store-to-load invariance" {
+    const gpa = testing.allocator;
+
+    const buildLoop = struct {
+        fn build(alloc: std.mem.Allocator, zest_verified: bool) !Func {
+            var f = Func.init("zest_noalias_licm", .{ .ptr_bits = 64, .endian = .little });
+            errdefer f.deinit(alloc);
+            const bb0 = try f.addBlock(alloc);
+            const bb_hdr = try f.addBlock(alloc);
+            const bb_body = try f.addBlock(alloc);
+            const bb_exit = try f.addBlock(alloc);
+
+            const dst_p = try f.addBlockParam(alloc, bb0, .ptr); // param 0: mut_noalias
+            const src_p = try f.addBlockParam(alloc, bb0, .ptr); // param 1: const_ro
+            const n = try f.addBlockParam(alloc, bb0, .i64); // param 2
+            if (zest_verified) {
+                f.zest_verified = true;
+                f.param_mut_noalias_mask = @as(u64, 1) << 0;
+                f.param_const_ro_mask = @as(u64, 1) << 1;
+            }
+
+            const c0 = try f.addIconst(alloc, bb0, .i64, 0);
+            const c1 = try f.addIconst(alloc, bb0, .i64, 1);
+            const c2 = try f.addIconst(alloc, bb0, .i64, 2);
+            _ = try f.addJmp(alloc, bb0, bb_hdr, &.{c0});
+
+            const iv = try f.addBlockParam(alloc, bb_hdr, .i64);
+            // Loop-invariant load in header prefix (fault-safe to hoist if alias-safe).
+            const k = try f.appendInst(alloc, bb_hdr, .load, .i32, .{ .load = .{ .ptr = src_p, .off = 0, .flags = MemFlags.fromAlign(4) } });
+            const cond = try f.appendInst(alloc, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = iv, .b = n } });
+            _ = try f.addBrIf(alloc, bb_hdr, cond, bb_body, &.{}, bb_exit, &.{});
+
+            const off = try f.appendInst(alloc, bb_body, .shl, .i64, .{ .bin = .{ .a = iv, .b = c2 } });
+            const dp = try f.appendInst(alloc, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = dst_p, .b = off } });
+            _ = try f.appendInst(alloc, bb_body, .store, .void, .{ .store = .{ .ptr = dp, .val = k, .off = 0, .flags = MemFlags.fromAlign(4) } });
+            const iv_next = try f.appendInst(alloc, bb_body, .add, .i64, .{ .bin = .{ .a = iv, .b = c1 } });
+            _ = try f.addJmp(alloc, bb_body, bb_hdr, &.{iv_next});
+
+            _ = try f.addRet(alloc, bb_exit, &.{});
+            return f;
+        }
+    };
+
+    // Plain Zig (`zest_verified = false`): `dst` and `src` may alias, so `load [src]` MUST NOT hoist.
+    {
+        var f = try buildLoop.build(gpa, false);
+        defer f.deinit(gpa);
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try licm.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(u32, 0), st.loads_hoisted);
+    }
+
+    // Core Zest (`zest_verified = true`): `dst` (mut_noalias) and `src` (const_ro) are disjoint -> hoists!
+    {
+        var f = try buildLoop.build(gpa, true);
+        defer f.deinit(gpa);
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try licm.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+        try testing.expect(st.loads_hoisted >= 1);
+    }
+}
+
+test "zest-3p1: zest_verified const_ro load forwarding & LICM across calls" {
+    const gpa = testing.allocator;
+
+    // 1. Straight-line cross-call load forwarding: `a = load [cfg]; call bar(); b = load [cfg]; return a + b`.
+    const buildCrossCallFwd = struct {
+        fn build(alloc: std.mem.Allocator, zest_verified: bool) !Func {
+            var f = Func.init("zest_const_ro_call_fwd", .{ .ptr_bits = 64, .endian = .little });
+            errdefer f.deinit(alloc);
+            try f.addRetType(alloc, .i32);
+            const bb0 = try f.addBlock(alloc);
+            const cfg_p = try f.addBlockParam(alloc, bb0, .ptr);
+            if (zest_verified) {
+                f.zest_verified = true;
+                f.param_const_ro_mask = @as(u64, 1) << 0;
+            }
+            const a = try f.appendInst(alloc, bb0, .load, .i32, .{ .load = .{ .ptr = cfg_p, .off = 0, .flags = MemFlags.fromAlign(4) } });
+            _ = try f.addCall(alloc, bb0, .void, .nav, 42, 0, &.{});
+            const b = try f.appendInst(alloc, bb0, .load, .i32, .{ .load = .{ .ptr = cfg_p, .off = 0, .flags = MemFlags.fromAlign(4) } });
+            const sum = try f.appendInst(alloc, bb0, .add, .i32, .{ .bin = .{ .a = a, .b = b } });
+            _ = try f.addRet(alloc, bb0, &.{sum});
+            return f;
+        }
+    };
+
+    {
+        var f = try buildCrossCallFwd.build(gpa, false);
+        defer f.deinit(gpa);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try licm.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(u32, 0), st.loads_forwarded);
+    }
+    {
+        var f = try buildCrossCallFwd.build(gpa, true);
+        defer f.deinit(gpa);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try licm.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+        try testing.expect(st.loads_forwarded >= 1);
+    }
+
+    // 2. Loop-invariant `const_ro` load hoisting across a call in the loop body.
+    const buildCrossCallLicm = struct {
+        fn build(alloc: std.mem.Allocator, zest_verified: bool) !Func {
+            var f = Func.init("zest_const_ro_call_licm", .{ .ptr_bits = 64, .endian = .little });
+            errdefer f.deinit(alloc);
+            try f.addRetType(alloc, .i64);
+            const bb0 = try f.addBlock(alloc);
+            const bb_hdr = try f.addBlock(alloc);
+            const bb_body = try f.addBlock(alloc);
+            const bb_exit = try f.addBlock(alloc);
+
+            const cfg_p = try f.addBlockParam(alloc, bb0, .ptr);
+            const n = try f.addBlockParam(alloc, bb0, .i64);
+            if (zest_verified) {
+                f.zest_verified = true;
+                f.param_const_ro_mask = @as(u64, 1) << 0;
+            }
+            const c0 = try f.addIconst(alloc, bb0, .i64, 0);
+            const c1 = try f.addIconst(alloc, bb0, .i64, 1);
+            _ = try f.addJmp(alloc, bb0, bb_hdr, &.{ c0, c0 });
+
+            const iv = try f.addBlockParam(alloc, bb_hdr, .i64);
+            const acc = try f.addBlockParam(alloc, bb_hdr, .i64);
+            const scale = try f.appendInst(alloc, bb_hdr, .load, .i64, .{ .load = .{ .ptr = cfg_p, .off = 0, .flags = MemFlags.fromAlign(8) } });
+            const cond = try f.appendInst(alloc, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = iv, .b = n } });
+            _ = try f.addBrIf(alloc, bb_hdr, cond, bb_body, &.{}, bb_exit, &.{acc});
+
+            _ = try f.addCall(alloc, bb_body, .void, .nav, 99, 0, &.{});
+            const next_acc = try f.appendInst(alloc, bb_body, .add, .i64, .{ .bin = .{ .a = acc, .b = scale } });
+            const next_iv = try f.appendInst(alloc, bb_body, .add, .i64, .{ .bin = .{ .a = iv, .b = c1 } });
+            _ = try f.addJmp(alloc, bb_body, bb_hdr, &.{ next_iv, next_acc });
+
+            const out = try f.addBlockParam(alloc, bb_exit, .i64);
+            _ = try f.addRet(alloc, bb_exit, &.{out});
+            return f;
+        }
+    };
+
+    {
+        var f = try buildCrossCallLicm.build(gpa, false);
+        defer f.deinit(gpa);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try licm.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(u32, 0), st.loads_hoisted);
+    }
+    {
+        var f = try buildCrossCallLicm.build(gpa, true);
+        defer f.deinit(gpa);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try licm.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+        try testing.expect(st.loads_hoisted >= 1);
+    }
+}
+
+test "zest-3p1: per-call nocapture on local stack slot invalidates own call but not unrelated call" {
+    const gpa = testing.allocator;
+
+    var f = Func.init("zest_nocapture_slot_per_call", .{ .ptr_bits = 64, .endian = .little });
+    defer f.deinit(gpa);
+    f.zest_verified = true;
+    try f.addRetType(gpa, .i64);
+
+    const slot = try f.addSlot(gpa, .{ .size = 8, .alignment = 8 });
+    const bb0 = try f.addBlock(gpa);
+    const sp = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+    const c10 = try f.addIconst(gpa, bb0, .i64, 10);
+    _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = sp, .val = c10, .off = 0, .flags = MemFlags.fromAlign(8) } });
+
+    // `foo(&x)` with `nocapture_mask = 1`: does NOT capture `x`, but MAY mutate `x`!
+    const call_foo = try f.addCall(gpa, bb0, .void, .nav, 10, 0, &.{sp});
+    f.instPtr(call_foo).data.call.nocapture_mask = 1;
+
+    // `v1 = load [sp]`: MUST NOT forward `c10` across `foo(&x)`!
+    const v1 = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = sp, .off = 0, .flags = MemFlags.fromAlign(8) } });
+
+    // `bar()` does NOT take `sp`, and `slot` was NOT captured -> MUST NOT clobber `v1`!
+    _ = try f.addCall(gpa, bb0, .void, .nav, 20, 0, &.{});
+
+    // `v2 = load [sp]`: MUST forward `v1` across `bar()`!
+    const v2 = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = sp, .off = 0, .flags = MemFlags.fromAlign(8) } });
+    const sum = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = v1, .b = v2 } });
+    _ = try f.addRet(gpa, bb0, &.{sum});
+
+    try verify_mod.verify(gpa, &f);
+    var cfg = try Cfg.compute(gpa, &f);
+    defer cfg.deinit(gpa);
+    const st = try licm.run(gpa, &f, &cfg);
+    try verify_mod.verify(gpa, &f);
+
+    // Exactly 1 load forwarded (`v2 -> v1`), while `v1` MUST remain live (not replaced by `c10`)!
+    try testing.expectEqual(@as(u32, 1), st.loads_forwarded);
+    try testing.expectEqual(bb0, f.instConst(v1).block);
+    try testing.expectEqual(ir.BlockId.none, f.instConst(v2).block);
+    try testing.expectEqual(v1, f.instConst(sum).data.bin.a);
+    try testing.expectEqual(v1, f.instConst(sum).data.bin.b);
+}
+
+test "zest-3p1: vec_loop elides runtime overlap guard for zest_verified disjoint params" {
+    const gpa = testing.allocator;
+    const vc: vec_loop.VecConfig = .{
+        .vec_bytes = 32,
+        .unroll_factor = 4,
+        .has_int_mul_i16 = true,
+        .has_int_mul_i32 = true,
+        .has_float_vec = true,
+    };
+
+    const buildAddMap = struct {
+        fn build(alloc: std.mem.Allocator, zest_verified: bool) !Func {
+            var f = Func.init("zest_vec_add_map", .{ .ptr_bits = 64, .endian = .little });
+            errdefer f.deinit(alloc);
+            const bb0 = try f.addBlock(alloc);
+            const bb_hdr = try f.addBlock(alloc);
+            const bb_body = try f.addBlock(alloc);
+            const bb_exit = try f.addBlock(alloc);
+
+            const dst_p = try f.addBlockParam(alloc, bb0, .ptr); // 0: mut_noalias
+            const a_p = try f.addBlockParam(alloc, bb0, .ptr); // 1: const_ro
+            const b_p = try f.addBlockParam(alloc, bb0, .ptr); // 2: const_ro
+            const lim = try f.addBlockParam(alloc, bb0, .i64); // 3
+            if (zest_verified) {
+                f.zest_verified = true;
+                f.param_mut_noalias_mask = @as(u64, 1) << 0;
+                f.param_const_ro_mask = (@as(u64, 1) << 1) | (@as(u64, 1) << 2);
+            }
+            const c0 = try f.addIconst(alloc, bb0, .i64, 0);
+            const c1 = try f.addIconst(alloc, bb0, .i64, 1);
+            const c2 = try f.addIconst(alloc, bb0, .i64, 2);
+            _ = try f.addJmp(alloc, bb0, bb_hdr, &.{c0});
+
+            const iv = try f.addBlockParam(alloc, bb_hdr, .i64);
+            const cond = try f.appendInst(alloc, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = iv, .b = lim } });
+            _ = try f.addBrIf(alloc, bb_hdr, cond, bb_body, &.{}, bb_exit, &.{});
+
+            const off = try f.appendInst(alloc, bb_body, .shl, .i64, .{ .bin = .{ .a = iv, .b = c2 } });
+            const ap = try f.appendInst(alloc, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = a_p, .b = off } });
+            const bp = try f.appendInst(alloc, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = b_p, .b = off } });
+            const dp = try f.appendInst(alloc, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = dst_p, .b = off } });
+            const va = try f.appendInst(alloc, bb_body, .load, .i32, .{ .load = .{ .ptr = ap, .off = 0, .flags = MemFlags.fromAlign(4) } });
+            const vb = try f.appendInst(alloc, bb_body, .load, .i32, .{ .load = .{ .ptr = bp, .off = 0, .flags = MemFlags.fromAlign(4) } });
+            const sum = try f.appendInst(alloc, bb_body, .add, .i32, .{ .bin = .{ .a = va, .b = vb } });
+            _ = try f.appendInst(alloc, bb_body, .store, .void, .{ .store = .{ .ptr = dp, .val = sum, .off = 0, .flags = MemFlags.fromAlign(4) } });
+            const iv_next = try f.appendInst(alloc, bb_body, .add, .i64, .{ .bin = .{ .a = iv, .b = c1 } });
+            _ = try f.addJmp(alloc, bb_body, bb_hdr, &.{iv_next});
+
+            _ = try f.addRet(alloc, bb_exit, &.{});
+            return f;
+        }
+
+        fn countPtrToInt(func: *const Func) u32 {
+            var n: u32 = 0;
+            for (func.blocks.items) |*blk| {
+                for (blk.insts.items) |iid| {
+                    if (func.instConst(iid).op == .ptr_to_int) n += 1;
+                }
+            }
+            return n;
+        }
+    };
+
+    // Plain Zig (`zest_verified = false`): MUST emit runtime overlap checks (`ptr_to_int` for dst, a, b).
+    {
+        var f = try buildAddMap.build(gpa, false);
+        defer f.deinit(gpa);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try vec_loop.run(gpa, &f, &cfg, vc);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(u32, 1), st.maps_vectorized);
+        try testing.expect(buildAddMap.countPtrToInt(&f) >= 3);
+    }
+
+    // Core Zest (`zest_verified = true`): ZERO runtime overlap checks, bit-exact results!
+    {
+        var orig = try buildAddMap.build(gpa, true);
+        defer orig.deinit(gpa);
+        var opt = try buildAddMap.build(gpa, true);
+        defer opt.deinit(gpa);
+        var cfg = try Cfg.compute(gpa, &opt);
+        defer cfg.deinit(gpa);
+        const st = try vec_loop.run(gpa, &opt, &cfg, vc);
+        try verify_mod.verify(gpa, &opt);
+        try testing.expectEqual(@as(u32, 1), st.maps_vectorized);
+        try testing.expectEqual(@as(u32, 0), buildAddMap.countPtrToInt(&opt));
+
+        var mem_a: [1024]u8 = undefined;
+        var mem_b: [1024]u8 = undefined;
+        var len: u64 = 0;
+        while (len <= 35) : (len += 1) {
+            for (&mem_a, 0..) |*x, i| x.* = @truncate(i *% 19 +% 3);
+            mem_b = mem_a;
+            _ = evalVecSsa(&orig, &mem_a, &.{ 512, 64, 256, len });
+            _ = evalVecSsa(&opt, &mem_b, &.{ 512, 64, 256, len });
+            try testing.expectEqualSlices(u8, &mem_a, &mem_b);
+        }
+    }
+}
+
+test "zest-3p1: DSE eliminates dead trailing store to uncaptured local slot before ret" {
+    const gpa = testing.allocator;
+
+    // 1. Uncaptured local slot store right before `ret` -> eliminated!
+    {
+        var f = Func.init("zest_dse_before_ret", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        f.zest_verified = true;
+        try f.addRetType(gpa, .i64);
+
+        const slot = try f.addSlot(gpa, .{ .size = 8, .alignment = 8 });
+        const bb0 = try f.addBlock(gpa);
+        const sp = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        const c42 = try f.addIconst(gpa, bb0, .i64, 42);
+        const st_id = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = sp, .val = c42, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        _ = try f.addRet(gpa, bb0, &.{c42});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try licm.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(u32, 1), st.dead_stores_removed);
+        try testing.expectEqual(ir.BlockId.none, f.instConst(st_id).block);
+    }
+
+    // 2. Negative: `is_arg_area` slot or volatile store MUST NOT be eliminated before `ret`!
+    {
+        var f = Func.init("zest_dse_before_ret_neg", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        f.zest_verified = true;
+
+        const s_arg = try f.addSlot(gpa, .{ .size = 8, .alignment = 8, .is_arg_area = true });
+        const s_vol = try f.addSlot(gpa, .{ .size = 8, .alignment = 8 });
+        const bb0 = try f.addBlock(gpa);
+        const p_arg = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = s_arg, .off = 0 } });
+        const p_vol = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = s_vol, .off = 0 } });
+        const c7 = try f.addIconst(gpa, bb0, .i64, 7);
+        var vflags = MemFlags.fromAlign(8);
+        vflags.is_volatile = true;
+        const st1 = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p_arg, .val = c7, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        const st2 = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p_vol, .val = c7, .off = 0, .flags = vflags } });
+        _ = try f.addRet(gpa, bb0, &.{});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try licm.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(u32, 0), st.dead_stores_removed);
+        try testing.expectEqual(bb0, f.instConst(st1).block);
+        try testing.expectEqual(bb0, f.instConst(st2).block);
+    }
+}
+
+test "zest-3p1 negative safety: const_ro alias, atomic/volatile barriers, self-store, plain Zig" {
+    const gpa = testing.allocator;
+
+    // 1. Two `const_ro` params `a` & `b` CAN alias each other; `mut_noalias` `dst` CAN alias itself
+    //    at unknown offsets (`dst[i]` vs `dst[j]`); non-`const_ro` param `raw` MAY be clobbered by
+    //    an unknown store; atomic/volatile loads on `const_ro` MUST NOT be forwarded or hoisted.
+    {
+        var f = Func.init("zest_neg_aa", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        f.zest_verified = true;
+        try f.addRetType(gpa, .i32);
+
+        const bb0 = try f.addBlock(gpa);
+        const a_p = try f.addBlockParam(gpa, bb0, .ptr); // 0: const_ro
+        const b_p = try f.addBlockParam(gpa, bb0, .ptr); // 1: const_ro
+        const dst_p = try f.addBlockParam(gpa, bb0, .ptr); // 2: mut_noalias
+        const raw_p = try f.addBlockParam(gpa, bb0, .ptr); // 3: unmarked (e.g. *const AtomicBox)
+        const idx = try f.addBlockParam(gpa, bb0, .i64); // 4
+        f.param_const_ro_mask = (@as(u64, 1) << 0) | (@as(u64, 1) << 1);
+        f.param_mut_noalias_mask = @as(u64, 1) << 2;
+
+        const unk = try f.appendInst(gpa, bb0, .load, .ptr, .{ .load = .{ .ptr = raw_p, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        const dst_i = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = dst_p, .b = idx } });
+        const dst_j = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = dst_p, .b = idx } });
+        var aflags = MemFlags.fromAlign(4);
+        aflags.is_atomic = true;
+        const ld1 = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = a_p, .off = 0, .flags = aflags } });
+        _ = try f.addCall(gpa, bb0, .void, .nav, 1, 0, &.{});
+        const ld2 = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = a_p, .off = 0, .flags = aflags } });
+        const sum = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = ld1, .b = ld2 } });
+        _ = try f.addRet(gpa, bb0, &.{sum});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var aa = try licm.AliasCtx.compute(gpa, &f, &cfg);
+        defer aa.deinit(gpa);
+
+        // Two const_ro params MAY alias each other!
+        try testing.expect(aa.mayAlias(a_p, 0, 4, b_p, 0, 4));
+        // const_ro vs unknown ptr MAY alias symmetrically!
+        try testing.expect(aa.mayAlias(a_p, 0, 4, unk, 0, 4));
+        // Unmarked param (`*const AtomicBox`) MUST be clobbered by unknown store!
+        try testing.expect(aa.mayStoreClobber(unk, 0, 4, raw_p, 0, 4, MemFlags.fromAlign(4)));
+        // Atomic load on `const_ro` MUST NOT be treated as store/call-clobber-free!
+        try testing.expect(aa.mayStoreClobber(dst_p, 0, 4, a_p, 0, 4, aflags));
+        // `mut_noalias` vs itself at unknown offset MAY alias!
+        try testing.expect(aa.mayAlias(dst_i, 0, 4, dst_j, 0, 4));
+        // `mut_noalias` vs distinct `const_ro` or `raw_p` is strictly disjoint!
+        try testing.expect(!aa.mayAlias(dst_p, 0, 4, a_p, 0, 4));
+        try testing.expect(!aa.mayAlias(dst_p, 0, 4, raw_p, 0, 4));
+
+        // Atomic loads on `const_ro` across call MUST NOT forward!
+        const st = try licm.run(gpa, &f, &cfg);
+        try testing.expectEqual(@as(u32, 0), st.loads_forwarded);
+    }
+
+    // 2. Same-base shifted `vec_loop` (`dst[i] = dst[i + 1] + 1`) MUST KEEP runtime overlap check
+    //    even when `dst` is `mut_noalias` in a `zest_verified` function!
+    {
+        var f = Func.init("zest_vec_self_shift", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        f.zest_verified = true;
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_body = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const dst_p = try f.addBlockParam(gpa, bb0, .ptr);
+        const lim = try f.addBlockParam(gpa, bb0, .i64);
+        f.param_mut_noalias_mask = @as(u64, 1) << 0;
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        const c2 = try f.addIconst(gpa, bb0, .i64, 2);
+        const c1_32 = try f.addIconst(gpa, bb0, .i32, 1);
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{c0});
+
+        const iv = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const cond = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = iv, .b = lim } });
+        _ = try f.addBrIf(gpa, bb_hdr, cond, bb_body, &.{}, bb_exit, &.{});
+
+        const off = try f.appendInst(gpa, bb_body, .shl, .i64, .{ .bin = .{ .a = iv, .b = c2 } });
+        const dp = try f.appendInst(gpa, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = dst_p, .b = off } });
+        const v_next = try f.appendInst(gpa, bb_body, .load, .i32, .{ .load = .{ .ptr = dp, .off = 4, .flags = MemFlags.fromAlign(4) } });
+        const v_inc = try f.appendInst(gpa, bb_body, .add, .i32, .{ .bin = .{ .a = v_next, .b = c1_32 } });
+        _ = try f.appendInst(gpa, bb_body, .store, .void, .{ .store = .{ .ptr = dp, .val = v_inc, .off = 0, .flags = MemFlags.fromAlign(4) } });
+        const iv_next = try f.appendInst(gpa, bb_body, .add, .i64, .{ .bin = .{ .a = iv, .b = c1 } });
+        _ = try f.addJmp(gpa, bb_body, bb_hdr, &.{iv_next});
+        _ = try f.addRet(gpa, bb_exit, &.{});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const vc: vec_loop.VecConfig = .{ .vec_bytes = 16, .unroll_factor = 1, .has_int_mul_i16 = true, .has_int_mul_i32 = true, .has_float_vec = true };
+        const st = try vec_loop.run(gpa, &f, &cfg, vc);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(u32, 1), st.maps_vectorized);
+        var p2i: u32 = 0;
+        for (f.blocks.items) |*blk| {
+            for (blk.insts.items) |iid| {
+                if (f.instConst(iid).op == .ptr_to_int) p2i += 1;
+            }
+        }
+        try testing.expect(p2i >= 2);
+    }
+
+    // 3. Verifier rejects overlapping or non-zest-verified masks!
+    {
+        var f = Func.init("zest_bad_meta", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        _ = try f.addBlockParam(gpa, bb0, .ptr);
+        _ = try f.addRet(gpa, bb0, &.{});
+
+        f.zest_verified = false;
+        f.param_const_ro_mask = 1;
+        try testing.expectError(error.InvalidZestMetadata, verify_mod.verify(gpa, &f));
+
+        f.zest_verified = true;
+        f.param_mut_noalias_mask = 1;
+        try testing.expectError(error.InvalidZestMetadata, verify_mod.verify(gpa, &f));
+
+        // Non-zero `align_log2` with zero `bytes` is malformed `param_deref` metadata!
+        f.param_mut_noalias_mask = 0;
+        f.param_const_ro_mask = 0;
+        f.param_deref[0] = .{ .bytes = 0, .align_log2 = 3 };
+        try testing.expectError(error.InvalidZestMetadata, verify_mod.verify(gpa, &f));
+    }
+
+    // 3b. `AliasCtx.mayCallClobber` MUST fail closed (`true`) when a call argument has an
+    //     `InstId` beyond `aa.origins.len` (e.g. a newly appended inst after `AliasCtx.compute`).
+    {
+        var f = Func.init("zest_may_call_clobber_oob_arg", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        f.zest_verified = true;
+        try f.addRetType(gpa, .i64);
+
+        const slot = try f.addSlot(gpa, .{ .size = 8, .alignment = 8 });
+        const bb0 = try f.addBlock(gpa);
+        const sp = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        const v = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = sp, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        _ = try f.addRet(gpa, bb0, &.{v});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var aa = try licm.AliasCtx.compute(gpa, &f, &cfg);
+        defer aa.deinit(gpa);
+
+        // Append a new pointer inst & call AFTER `AliasCtx.compute` so `new_arg.index() >= aa.origins.len`.
+        const new_arg = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        const call_id = try f.addCall(gpa, bb0, .void, .nav, 77, 0, &.{new_arg});
+        try testing.expect(new_arg.index() >= aa.origins.len);
+        try testing.expect(aa.mayCallClobber(&f, f.instConst(call_id), sp, 0, 8, MemFlags.fromAlign(8)));
+    }
+
+    // 4. `param_deref` fault-safe hoisting from 0-trip loop body:
+    //    in-bounds aligned load on `*const Config` hoists across a call;
+    //    out-of-bounds offset, over-aligned load, or slice (`param_deref = 0`) MUST NOT hoist!
+    {
+        const runBodyHoist = struct {
+            fn go(alloc: std.mem.Allocator, deref: ir.ParamDerefInfo, load_off: i32, load_align: u32) !u32 {
+                var f = Func.init("zest_param_deref_body", .{ .ptr_bits = 64, .endian = .little });
+                defer f.deinit(alloc);
+                f.zest_verified = true;
+                f.param_const_ro_mask = 1;
+                f.param_deref[0] = deref;
+                try f.addRetType(alloc, .i64);
+
+                const bb0 = try f.addBlock(alloc);
+                const bb_hdr = try f.addBlock(alloc);
+                const bb_body = try f.addBlock(alloc);
+                const bb_exit = try f.addBlock(alloc);
+
+                const cfg_p = try f.addBlockParam(alloc, bb0, .ptr);
+                const n = try f.addBlockParam(alloc, bb0, .i64);
+                const c0 = try f.addIconst(alloc, bb0, .i64, 0);
+                const c1 = try f.addIconst(alloc, bb0, .i64, 1);
+                _ = try f.addJmp(alloc, bb0, bb_hdr, &.{ c0, c0 });
+
+                const iv = try f.addBlockParam(alloc, bb_hdr, .i64);
+                const acc = try f.addBlockParam(alloc, bb_hdr, .i64);
+                const cond = try f.appendInst(alloc, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = iv, .b = n } });
+                _ = try f.addBrIf(alloc, bb_hdr, cond, bb_body, &.{}, bb_exit, &.{acc});
+
+                const v = try f.appendInst(alloc, bb_body, .load, .i64, .{
+                    .load = .{ .ptr = cfg_p, .off = load_off, .flags = MemFlags.fromAlign(load_align) },
+                });
+                _ = try f.addCall(alloc, bb_body, .void, .nav, 7, 0, &.{});
+                const next_acc = try f.appendInst(alloc, bb_body, .add, .i64, .{ .bin = .{ .a = acc, .b = v } });
+                const next_iv = try f.appendInst(alloc, bb_body, .add, .i64, .{ .bin = .{ .a = iv, .b = c1 } });
+                _ = try f.addJmp(alloc, bb_body, bb_hdr, &.{ next_iv, next_acc });
+
+                const out = try f.addBlockParam(alloc, bb_exit, .i64);
+                _ = try f.addRet(alloc, bb_exit, &.{out});
+
+                try verify_mod.verify(alloc, &f);
+                var cfg = try Cfg.compute(alloc, &f);
+                defer cfg.deinit(alloc);
+                const st = try licm.run(alloc, &f, &cfg);
+                try verify_mod.verify(alloc, &f);
+                return st.loads_hoisted;
+            }
+        };
+
+        // Valid `*const Config` (24B, align 8), load at +8 align 8 -> hoists!
+        try testing.expectEqual(@as(u32, 1), try runBodyHoist.go(gpa, .{ .bytes = 24, .align_log2 = 3 }, 8, 8));
+        // Slice (`bytes = 0`): 0-trip loop might have dangling ptr -> MUST NOT hoist!
+        try testing.expectEqual(@as(u32, 0), try runBodyHoist.go(gpa, .{}, 0, 8));
+        // Out-of-bounds offset (+20 + 8 = 28 > 24) -> MUST NOT hoist!
+        try testing.expectEqual(@as(u32, 0), try runBodyHoist.go(gpa, .{ .bytes = 24, .align_log2 = 3 }, 20, 4));
+        // Over-aligned load (align 16 > ptr align 8) -> MUST NOT hoist!
+        try testing.expectEqual(@as(u32, 0), try runBodyHoist.go(gpa, .{ .bytes = 24, .align_log2 = 3 }, 0, 16));
+    }
+}

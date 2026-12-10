@@ -517,9 +517,35 @@ pub const UavEntry = struct {
     orig_ty: u32,
 };
 
+/// Proven dereferenceable byte extent and alignment for an entry `.ptr` block parameter
+/// originating from a non-optional, non-allowzero single-item `*T` / `*const T` (or `sret`)
+/// in a `zest_verified` function. Enables fault-safe LICM hoisting from 0-trip loop bodies.
+pub const ParamDerefInfo = packed struct(u32) {
+    bytes: u28 = 0,
+    align_log2: u4 = 0,
+};
+
 pub const Func = struct {
     name: []const u8,
     target: TargetConfig,
+    /// True iff this function passed Core Zest (`-fzest` / `.zest`) verification with no
+    /// analysis errors, enabling borrow/noalias/immutability optimizations in ZestSSA.
+    /// Always `false` for plain Zig functions.
+    zest_verified: bool = false,
+    /// Bit `i` (entry block param `i < 64`, `ty == .ptr`) is set iff the parameter derives
+    /// from a `*const T` or `[]const T` whose pointee `T` is deeply interior-immutable
+    /// (non-volatile, non-`anyopaque`, and recursively free of `std.atomic.Value` and
+    /// `std.zest.Mutex`).
+    param_const_ro_mask: u64 = 0,
+    /// Bit `i` (entry block param `i < 64`, `ty == .ptr`) is set iff the parameter derives
+    /// from an exclusive mutable `*T` / `[]T` (non-volatile, non-`anyopaque`, free of
+    /// `std.atomic.Value` and `std.zest.Mutex`) or hidden `sret` pointer of a `zest_verified`
+    /// function.
+    param_mut_noalias_mask: u64 = 0,
+    /// Guaranteed dereferenceable byte size & alignment for register-passed single-item
+    /// pointer entry parameters (`0..15`) of a `zest_verified` function (all zero for plain Zig,
+    /// slices, and optional pointers).
+    param_deref: [16]ParamDerefInfo = @splat(.{}),
     ret_types: std.ArrayListUnmanaged(ScalarType) = .empty,
     slots: std.ArrayListUnmanaged(StackSlot) = .empty,
     uavs: std.ArrayListUnmanaged(UavEntry) = .empty,

@@ -60,6 +60,14 @@ pub fn writeFunc(
             if (pid != .none and pid.index() < func.insts.items.len) {
                 const p = func.instConst(pid);
                 try w.print(": {s}", .{@tagName(p.ty)});
+                if (func.zest_verified and i < 64) {
+                    const bit = @as(u64, 1) << @intCast(i);
+                    if ((func.param_const_ro_mask & bit) != 0) {
+                        try w.writeAll(" const_ro");
+                    } else if ((func.param_mut_noalias_mask & bit) != 0) {
+                        try w.writeAll(" mut_noalias");
+                    }
+                }
             }
         }
     }
@@ -74,7 +82,9 @@ pub fn writeFunc(
         }
         try w.writeAll(")");
     }
-    try w.print(" ; ptr={d}b {s}\n{{\n", .{ func.target.ptr_bits, @tagName(func.target.endian) });
+    try w.print(" ; ptr={d}b {s}", .{ func.target.ptr_bits, @tagName(func.target.endian) });
+    if (func.zest_verified) try w.writeAll(" zest_verified");
+    try w.writeAll("\n{\n");
 
     if (func.slots.items.len > 0) {
         try w.writeAll("  stack_slots:\n");

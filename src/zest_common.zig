@@ -202,6 +202,19 @@ pub fn isStdStackTraceType(ty: Type, zcu: *const Zcu) bool {
     return isTypeInStdMod(ty, zcu) and isStructNamed(ty, zcu, "StackTrace");
 }
 
+/// Returns true if `ty` is `std.atomic.Value(...)`.
+pub fn isStdAtomicValue(ty: Type, zcu: *const Zcu) bool {
+    if (!isTypeInStdMod(ty, zcu)) return false;
+    const fqn = structFqn(ty, zcu) orelse return false;
+    return fqnMatchesPrefix(fqn, "atomic.Value(");
+}
+
+/// Returns true if `ty` is `std.zest.Scope`.
+pub fn isStdZestScope(ty: Type, zcu: *const Zcu) bool {
+    if (!isTypeInStdMod(ty, zcu)) return false;
+    return isStructNamed(ty, zcu, "zest.Scope");
+}
+
 /// Returns true if `ty` (unwrapping optionals/error unions) is a non-fn, non-opaque pointer/slice.
 pub fn isTypedPtrOrSlice(ty: Type, zcu: *const Zcu) bool {
     const u = unwrapOptAndErr(ty, zcu);
@@ -396,6 +409,179 @@ pub fn isOutSliceStructType(ty: Type, zcu: *Zcu, opts: StdZestStructOptions) boo
 /// Returns true if `ty` is `std.zest.BoundedArray(...)`.
 pub fn isBoundedArrayStructType(ty: Type, zcu: *Zcu, opts: StdZestStructOptions) bool {
     return isStdZestStructType(ty, zcu, "zest.BoundedArray(", opts);
+}
+
+/// Returns true if `ty` is `std.zest.Mutex(...)`.
+pub fn isStdZestMutex(ty: Type, zcu: *Zcu, opts: StdZestStructOptions) bool {
+    return isStdZestStructType(ty, zcu, "zest.Mutex(", opts);
+}
+
+/// Returns true iff `ty` (recursing through pointers, optionals, error unions,
+/// arrays, vectors, structs, tuples, and unions) is or may contain `std.zest.Scope`.
+///
+/// Fails closed (`true`) on `opaque` types, unresolved layouts, or depth > 16, while
+/// explicitly excluding `std.mem.Allocator` (whose internal `*anyopaque` context cannot
+/// spawn scoped threads capturing caller borrows).
+///
+/// Why: A Core Zest callee receiving `*std.zest.Scope` (or an aggregate containing one)
+/// may spawn a worker thread on the caller's scope that captures another pointer argument
+/// past the callee's return until `scope.waitAll()` / `scope.deinit()`. Such calls MUST NOT
+/// have their pointer arguments marked `nocapture`.
+pub fn typeCanContainScope(ty: Type, zcu: *Zcu, depth: u8) bool {
+    if (depth > 16) return true;
+    if (isPoisonOrNone(ty)) return false;
+    const ip = &zcu.intern_pool;
+    switch (ty.zigTypeTag(zcu)) {
+        .@"opaque" => return true,
+        .int,
+        .float,
+        .bool,
+        .@"enum",
+        .error_set,
+        .void,
+        .noreturn,
+        .null,
+        .undefined,
+        .comptime_int,
+        .comptime_float,
+        .enum_literal,
+        .type,
+        => return false,
+        .pointer => {
+            const child = ty.childType(zcu);
+            if (isPoisonOrNone(child)) return true;
+            if (child.zigTypeTag(zcu) == .@"fn") return false;
+            return typeCanContainScope(child, zcu, depth + 1);
+        },
+        .optional => return typeCanContainScope(ty.optionalChild(zcu), zcu, depth + 1),
+        .error_union => return typeCanContainScope(ty.errorUnionPayload(zcu), zcu, depth + 1),
+        .array, .vector => return typeCanContainScope(ty.childType(zcu), zcu, depth + 1),
+        .@"struct" => {
+            if (isStdZestScope(ty, zcu)) return true;
+            if (isMemAllocatorType(ty, zcu)) return false;
+            if (ty.isTuple(zcu)) {
+                const tuple = ip.indexToKey(ty.toIntern()).tuple_type;
+                for (tuple.types.get(ip)) |fty_ip| {
+                    if (typeCanContainScope(.fromInterned(fty_ip), zcu, depth + 1)) return true;
+                }
+                return false;
+            }
+            const st = ip.loadStructType(ty.toIntern());
+            if (st.layout == .@"packed") {
+                if (!st.want_layout) return true;
+                for (st.field_types.get(ip)) |fty_ip| {
+                    if (fty_ip == .none) return true;
+                    if (typeCanContainScope(.fromInterned(fty_ip), zcu, depth + 1)) return true;
+                }
+                return false;
+            }
+            if (!structFieldsAreResolved(st, ip)) return true;
+            for (st.field_types.get(ip)) |fty_ip| {
+                if (typeCanContainScope(.fromInterned(fty_ip), zcu, depth + 1)) return true;
+            }
+            return false;
+        },
+        .@"union" => {
+            const un = ip.loadUnionType(ty.toIntern());
+            if (un.layout == .@"packed") {
+                if (!un.want_layout) return true;
+                for (un.field_types.get(ip)) |fty_ip| {
+                    if (fty_ip == .none) return true;
+                    if (typeCanContainScope(.fromInterned(fty_ip), zcu, depth + 1)) return true;
+                }
+                return false;
+            }
+            if (!unionFieldsAreResolved(un, ip)) return true;
+            for (un.field_types.get(ip)) |fty_ip| {
+                if (typeCanContainScope(.fromInterned(fty_ip), zcu, depth + 1)) return true;
+            }
+            return false;
+        },
+        else => return true,
+    }
+}
+
+/// Returns true iff `ty` (and every value-embedded field/element up to depth 16) is free
+/// of `opaque` types, unresolved container layouts, and Core Zest interior-mutable
+/// synchronization primitives (`std.atomic.Value` and `std.zest.Mutex`).
+///
+/// Why: Core Zest forbids `@constCast`, raw casts, and mutable globals except for
+/// `std.atomic.Value` and `std.zest.Mutex`. Proving `isDeeplyInteriorImmutable` for a
+/// pointee type `T` therefore guarantees that:
+/// - `*const T` / `[]const T` pointee bytes are invariant across all stores and calls;
+/// - `*T` / `[]T` exclusive borrows cannot alias mutable globals or spawn-shared sync objects.
+pub fn isDeeplyInteriorImmutable(zcu: *Zcu, ty: Type, depth: u8) bool {
+    if (depth > 16) return false;
+    if (isPoisonOrNone(ty)) return false;
+    const ip = &zcu.intern_pool;
+    switch (ty.zigTypeTag(zcu)) {
+        .@"opaque" => return false,
+        .int,
+        .float,
+        .bool,
+        .@"enum",
+        .error_set,
+        .void,
+        .noreturn,
+        .null,
+        .undefined,
+        .comptime_int,
+        .comptime_float,
+        .enum_literal,
+        .type,
+        => return true,
+        .pointer => {
+            // A pointer field stored inside `T` has its own pointee (which becomes a fresh
+            // `BaseObj.unknown` on load); the pointer value bytes inside `*const T` itself
+            // cannot be mutated through `*const T`.
+            return true;
+        },
+        .optional => return isDeeplyInteriorImmutable(zcu, ty.optionalChild(zcu), depth + 1),
+        .error_union => return isDeeplyInteriorImmutable(zcu, ty.errorUnionPayload(zcu), depth + 1),
+        .array, .vector => return isDeeplyInteriorImmutable(zcu, ty.childType(zcu), depth + 1),
+        .@"struct" => {
+            if (isStdAtomicValue(ty, zcu)) return false;
+            if (isStdZestMutex(ty, zcu, .{ .unwrap_opt_err = false })) return false;
+            if (ty.isTuple(zcu)) {
+                const tuple = ip.indexToKey(ty.toIntern()).tuple_type;
+                for (tuple.types.get(ip)) |fty_ip| {
+                    if (!isDeeplyInteriorImmutable(zcu, .fromInterned(fty_ip), depth + 1)) return false;
+                }
+                return true;
+            }
+            const st = ip.loadStructType(ty.toIntern());
+            if (st.layout == .@"packed") {
+                if (!st.want_layout) return false;
+                for (st.field_types.get(ip)) |fty_ip| {
+                    if (fty_ip == .none) return false;
+                    if (!isDeeplyInteriorImmutable(zcu, .fromInterned(fty_ip), depth + 1)) return false;
+                }
+                return true;
+            }
+            if (!structFieldsAreResolved(st, ip)) return false;
+            for (st.field_types.get(ip)) |fty_ip| {
+                if (!isDeeplyInteriorImmutable(zcu, .fromInterned(fty_ip), depth + 1)) return false;
+            }
+            return true;
+        },
+        .@"union" => {
+            const un = ip.loadUnionType(ty.toIntern());
+            if (un.layout == .@"packed") {
+                if (!un.want_layout) return false;
+                for (un.field_types.get(ip)) |fty_ip| {
+                    if (fty_ip == .none) return false;
+                    if (!isDeeplyInteriorImmutable(zcu, .fromInterned(fty_ip), depth + 1)) return false;
+                }
+                return true;
+            }
+            if (!unionFieldsAreResolved(un, ip)) return false;
+            for (un.field_types.get(ip)) |fty_ip| {
+                if (!isDeeplyInteriorImmutable(zcu, .fromInterned(fty_ip), depth + 1)) return false;
+            }
+            return true;
+        },
+        else => return false,
+    }
 }
 
 /// Returns true if `ty` (unwrapping optionals/error unions) is `std.MultiArrayList(T)`.

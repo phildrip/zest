@@ -21,6 +21,7 @@ const Allocator = std.mem.Allocator;
 
 const ir = @import("ir.zig");
 const cfg_mod = @import("cfg.zig");
+const licm = @import("licm.zig");
 
 const Func = ir.Func;
 const InstId = ir.InstId;
@@ -51,6 +52,7 @@ pub const Stats = struct {
     loops_vectorized: u32 = 0,
     reductions_vectorized: u32 = 0,
     maps_vectorized: u32 = 0,
+    alias_checks_elided: u32 = 0,
 
     pub fn changedAny(self: Stats) bool {
         return self.loops_vectorized > 0;
@@ -125,16 +127,28 @@ pub fn run(gpa: Allocator, func: *Func, cfg: *const Cfg, vec_cfg: VecConfig) All
     var candidates: std.ArrayListUnmanaged(MatchedLoop) = .empty;
     defer candidates.deinit(gpa);
 
+    var has_store_map = false;
     for (cfg.loops, 0..) |_, li| {
         if (!is_innermost[li]) continue;
         const lid = LoopId.fromIndex(@intCast(li));
         if (try matchInnerLoop(func, cfg, lid, vec_cfg)) |m| {
+            if (m.kind == .store_map) has_store_map = true;
             try candidates.append(gpa, m);
         }
     }
 
+    // Compute Core Zest alias analysis once on the pre-mutation CFG/IR when `func.zest_verified`
+    // has store-map loops, allowing runtime overlap guards to be elided for statically disjoint
+    // base objects (zero overhead and zero behavior change for plain Zig functions).
+    var aa_opt: ?licm.AliasCtx = if (func.zest_verified and has_store_map)
+        try licm.AliasCtx.compute(gpa, func, cfg)
+    else
+        null;
+    defer if (aa_opt) |*aa| aa.deinit(gpa);
+    const aa_ptr: ?*const licm.AliasCtx = if (aa_opt) |*aa| aa else null;
+
     for (candidates.items) |*cand| {
-        try vectorizeLoop(gpa, func, cand, vec_cfg);
+        try vectorizeLoop(gpa, func, cand, vec_cfg, aa_ptr, &stats);
         stats.loops_vectorized += 1;
         switch (cand.kind) {
             .reduction => stats.reductions_vectorized += 1,
@@ -973,11 +987,28 @@ fn emitVecLoopStage(
     _ = try func.addJmp(gpa, exit_bb, next_target, exit_hdr_args[0..num_hdr_params]);
 }
 
+/// Returns true iff `store_base` and `load_base` derive from statically disjoint underlying
+/// memory objects across ALL loop offsets and trip counts (so no runtime overlap guard is needed).
+///
+/// Why the explicit `!oa.base.eql(ob.base)` check is mandatory: two accesses sharing the same
+/// base object at different constant offsets (e.g. `dst[i] = dst[i + 1] + 1`) are disjoint for a
+/// single element but overlap across iterations and MUST keep the runtime overlap guard.
+fn isStoreLoadPairDisjoint(aa: *const licm.AliasCtx, store_base: InstId, load_base: InstId) bool {
+    if (store_base.index() >= aa.origins.len or load_base.index() >= aa.origins.len) return false;
+    const oa = aa.origins[store_base.index()];
+    const ob = aa.origins[load_base.index()];
+    if (oa.base.eql(ob.base)) return false;
+    if (aa.isConstRoPtr(load_base)) return true;
+    return !aa.mayAlias(store_base, 0, 1, load_base, 0, 1);
+}
+
 fn vectorizeLoop(
     gpa: Allocator,
     func: *Func,
     m: *const MatchedLoop,
     vec_cfg: VecConfig,
+    aa_opt: ?*const licm.AliasCtx,
+    stats: *Stats,
 ) Allocator.Error!void {
     const ptr_int_ty = func.target.ptrIntType();
     const vec_bytes: u32 = vec_cfg.vec_bytes;
@@ -1036,13 +1067,18 @@ fn vectorizeLoop(
     var go_vec = try func.appendInst(gpa, vec_check, .icmp, .i1, .{ .icmp = .{ .cond = .uge, .a = rem, .b = c_lanes } });
 
     if (m.kind == .store_map and m.num_load_bases > 0) {
-        // Check if any source differs statically from `(dst_base, dst_const_off)`.
+        // Check if any source differs statically from `(dst_base, dst_const_off)` and is NOT
+        // statically proven base-disjoint by Core Zest alias metadata.
         var need_alias_check = false;
         for (m.load_bases[0..m.num_load_bases]) |lb| {
-            if (lb.base != m.store_addr.base or lb.const_off != m.store_addr.const_off) {
-                need_alias_check = true;
-                break;
+            if (lb.base == m.store_addr.base and lb.const_off == m.store_addr.const_off) continue;
+            if (aa_opt) |aa| {
+                if (isStoreLoadPairDisjoint(aa, m.store_addr.base, lb.base)) {
+                    stats.alias_checks_elided += 1;
+                    continue;
+                }
             }
+            need_alias_check = true;
         }
         if (need_alias_check) {
             // Bound `rem <= max_safe_trips` so `byte_len = rem * elem_bytes` cannot overflow or exceed 2^60.
@@ -1075,6 +1111,9 @@ fn vectorizeLoop(
 
             for (m.load_bases[0..m.num_load_bases]) |lb| {
                 if (lb.base == m.store_addr.base and lb.const_off == m.store_addr.const_off) continue;
+                if (aa_opt) |aa| {
+                    if (isStoreLoadPairDisjoint(aa, m.store_addr.base, lb.base)) continue;
+                }
                 const src_ptr_start = try func.appendInst(gpa, vec_check, .ptr_add, .ptr, .{ .bin = .{ .a = lb.base, .b = iv_bytes } });
                 var src_start = try func.appendInst(gpa, vec_check, .ptr_to_int, ptr_int_ty, .{ .un = .{ .a = src_ptr_start } });
                 if (lb.const_off != 0) {

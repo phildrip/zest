@@ -33,15 +33,11 @@ fn structFqn(ty: Type, zcu: *Zcu) ?[]const u8 {
 }
 
 fn isStdAtomicValue(ty: Type, zcu: *Zcu) bool {
-    if (!ZestCommon.isTypeInStdMod(ty, zcu)) return false;
-    const fqn = structFqn(ty, zcu) orelse return false;
-    return std.mem.startsWith(u8, fqn, "atomic.Value(") or std.mem.indexOf(u8, fqn, ".atomic.Value(") != null;
+    return ZestCommon.isStdAtomicValue(ty, zcu);
 }
 
 fn isStdZestScope(ty: Type, zcu: *Zcu) bool {
-    if (!ZestCommon.isTypeInStdMod(ty, zcu)) return false;
-    const fqn = structFqn(ty, zcu) orelse return false;
-    return std.mem.eql(u8, fqn, "zest.Scope") or std.mem.endsWith(u8, fqn, ".zest.Scope");
+    return ZestCommon.isStdZestScope(ty, zcu);
 }
 
 fn isKnownOwnerStruct(ty: Type, zcu: *Zcu) bool {
@@ -106,7 +102,7 @@ fn typeContainsMutexRec(ty: Type, zcu: *Zcu, stack: *[32]InternPool.Index, depth
     switch (u.zigTypeTag(zcu)) {
         .array => return typeContainsMutexRec(u.childType(zcu), zcu, stack, depth + 1),
         .@"struct" => {
-            if (ZestCommon.isStdZestStructType(u, zcu, "zest.Mutex(", .{ .unwrap_opt_err = false })) return true;
+            if (ZestCommon.isStdZestMutex(u, zcu, .{ .unwrap_opt_err = false })) return true;
             if (u.isTuple(zcu)) {
                 for (ip.indexToKey(key_ip).tuple_type.types.get(ip)) |fty_ip| {
                     if (typeContainsMutexRec(.fromInterned(fty_ip), zcu, stack, depth + 1)) return true;
