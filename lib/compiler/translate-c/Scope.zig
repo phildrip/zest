@@ -45,6 +45,18 @@ pub const Id = enum {
     loop,
     do_loop,
     @"switch",
+    /// Flattened switch arm inside a labeled-switch `goto` state machine;
+    /// redirects direct `break;` statements to `continue :<state_label> .<end_tag>;`.
+    sm_switch,
+};
+
+/// Scope wrapping a flattened top-level `switch` arm inside a labeled-switch
+/// `goto` state machine so direct `break;` statements jump to `end_tag` while
+/// inner loops / inner unflattened switches keep normal `break`.
+pub const SmSwitch = struct {
+    base: Scope,
+    state_label: []const u8,
+    end_tag: []const u8,
 };
 
 /// Used for the scope of condition expressions, for example `if (cond)`.
@@ -444,7 +456,7 @@ pub fn getAlias(scope: *Scope, name: []const u8) ?[]const u8 {
     return switch (scope.id) {
         .root => null,
         .block => @as(*Block, @fieldParentPtr("base", scope)).getAlias(name),
-        .loop, .do_loop, .condition, .@"switch" => scope.parent.?.getAlias(name),
+        .loop, .do_loop, .condition, .@"switch", .sm_switch => scope.parent.?.getAlias(name),
     };
 }
 
@@ -452,7 +464,7 @@ pub fn contains(scope: *Scope, name: []const u8) bool {
     return switch (scope.id) {
         .root => @as(*Root, @fieldParentPtr("base", scope)).contains(name),
         .block => @as(*Block, @fieldParentPtr("base", scope)).contains(name),
-        .loop, .do_loop, .condition, .@"switch" => scope.parent.?.contains(name),
+        .loop, .do_loop, .condition, .@"switch", .sm_switch => scope.parent.?.contains(name),
     };
 }
 

@@ -120,14 +120,48 @@ pub const GotoPlan = struct {
     }
 };
 
+/// Verified labeled-`switch` state-machine fallback plan for unstructured
+/// `goto` functions (backward loops, cross-case `goto` inside a top-level
+/// `switch`, crossing spans, or jumps over top-level declarations) that cannot
+/// be lowered by structured forward-`goto` blocks (`GotoPlan`).
+pub const GotoStateMachinePlan = struct {
+    /// True iff every `goto` in the function can be soundly lowered via a
+    /// Zig 0.17 labeled `switch` (`state: switch (State.entry)`) with
+    /// `continue :state .target` transitions and hoisted top-level locals.
+    valid: bool = false,
+    /// Set of top-level `switch_stmt` `Node.Index`es in the function body that
+    /// directly contain at least one targeted `labeled_stmt` and must be
+    /// flattened into state-machine arms.
+    flattened_switches: std.AutoHashMapUnmanaged(Node.Index, void) = .empty,
+    /// Set of C label names targeted by at least one `goto` in the function.
+    targeted_labels: std.StringHashMapUnmanaged(void) = .empty,
+
+    pub fn isFlattenedSwitch(self: *const GotoStateMachinePlan, switch_node: Node.Index) bool {
+        return self.flattened_switches.contains(switch_node);
+    }
+
+    pub fn isTargetedLabel(self: *const GotoStateMachinePlan, c_label: []const u8) bool {
+        return self.targeted_labels.contains(c_label);
+    }
+
+    pub fn deinit(self: *GotoStateMachinePlan, gpa: mem.Allocator) void {
+        self.flattened_switches.deinit(gpa);
+        self.targeted_labels.deinit(gpa);
+        self.* = undefined;
+    }
+};
+
 /// Per-declaration usage table keyed by exact Aro `.param` / `.variable` `Node.Index`.
 vars: std.AutoHashMapUnmanaged(Node.Index, VarInfo) = .empty,
 /// Verified structured forward-`goto` lowering plan for this function.
 goto_plan: GotoPlan = .{},
+/// Verified labeled-`switch` state-machine fallback plan for unstructured `goto`s.
+goto_state_machine: GotoStateMachinePlan = .{},
 
 pub fn deinit(self: *Analysis, gpa: mem.Allocator) void {
     self.vars.deinit(gpa);
     self.goto_plan.deinit(gpa);
+    self.goto_state_machine.deinit(gpa);
     self.* = undefined;
 }
 
@@ -158,6 +192,9 @@ pub fn analyze(
 
     try walker.walkCompound(body_node, true);
     try walker.finalizeGotoPlan();
+    if (!self.goto_plan.valid) {
+        try walker.finalizeGotoStateMachine(body_node);
+    }
     return self;
 }
 
@@ -183,8 +220,22 @@ pub fn scanDeclInSubtree(
     root: Node.Index,
     target_decl: Node.Index,
 ) SubtreeUsage {
+    return scanDeclInSubtreeSkipping(tree, comp, root, target_decl, &.{});
+}
+
+/// Like `scanDeclInSubtree`, but skips any AST subtrees rooted at a node in
+/// `skip_nodes`. Used to prove that a C89 outer-declared induction variable has
+/// zero references anywhere in the function outside its verified range-loop
+/// `for_stmt`s (preventing post-loop reads or mixed-loop elision bugs).
+pub fn scanDeclInSubtreeSkipping(
+    tree: *const Tree,
+    comp: *const aro.Compilation,
+    root: Node.Index,
+    target_decl: Node.Index,
+    skip_nodes: []const Node.Index,
+) SubtreeUsage {
     var usage: SubtreeUsage = .{};
-    scanSubtreeNode(tree, comp, root, target_decl, &usage, false);
+    scanSubtreeNode(tree, comp, root, target_decl, &usage, false, skip_nodes);
     return usage;
 }
 
@@ -938,7 +989,264 @@ const Walker = struct {
 
         plan.valid = true;
     }
+
+    fn containsVlaType(comp: *const aro.Compilation, qt: aro.QualType) bool {
+        var cur = qt;
+        while (true) {
+            switch (cur._index) {
+                .invalid, .auto_type, .c23_auto, .declarator_combine => return false,
+                else => {},
+            }
+            switch (cur.type(comp)) {
+                .array => |a| switch (a.len) {
+                    .variable, .unspecified_variable => return true,
+                    else => cur = a.elem,
+                },
+                .pointer => |p| cur = p.child,
+                .typedef => |td| cur = td.base,
+                .typeof => |to| cur = to.base,
+                .atomic => |inner| cur = inner,
+                else => return false,
+            }
+        }
+    }
+
+    /// Returns true if a variable declaration can be soundly hoisted before the
+    /// `state: switch` (no VLA, no `cleanup` attribute, no `_Thread_local`, no
+    /// incomplete/opaque type).
+    fn isHoistableStateMachineVar(w: *const Walker, var_node: Node.Index) bool {
+        const v = switch (var_node.get(w.tree)) {
+            .variable => |vr| vr,
+            else => return false,
+        };
+        if (v.thread_local) return false;
+        if (w.tree.attr_map.getAttribute(var_node, .cleanup) != null) return false;
+        if (containsVlaType(w.comp, v.qt)) return false;
+        if (v.storage_class != .@"extern") {
+            if (v.qt.hasIncompleteSize(w.comp)) return false;
+            if (isOpaqueOrDemotedType(w.comp, v.qt, 16)) return false;
+        }
+        return true;
+    }
+
+    /// Returns true if `stmt` contains any nested `case_stmt` or `default_stmt`
+    /// inside sub-statements (e.g. Duff's device), which cannot be flattened cleanly.
+    fn hasNestedCaseOrDefault(tree: *const Tree, node_idx: Node.Index) bool {
+        return switch (node_idx.get(tree)) {
+            .case_stmt, .default_stmt => true,
+            .compound_stmt => |c| {
+                for (c.body) |s| if (hasNestedCaseOrDefault(tree, s)) return true;
+                return false;
+            },
+            .labeled_stmt => |l| hasNestedCaseOrDefault(tree, l.body),
+            .if_stmt => |if_s| hasNestedCaseOrDefault(tree, if_s.then_body) or
+                (if (if_s.else_body) |eb| hasNestedCaseOrDefault(tree, eb) else false),
+            .while_stmt => |wh| hasNestedCaseOrDefault(tree, wh.body),
+            .do_while_stmt => |d| hasNestedCaseOrDefault(tree, d.body),
+            .for_stmt => |f| hasNestedCaseOrDefault(tree, f.body),
+            // Nested inner `switch_stmt` owns its own cases, not the outer switch's.
+            .switch_stmt => false,
+            else => false,
+        };
+    }
+
+    /// Checks whether a top-level function body with unstructured `goto`s
+    /// (rejected by `finalizeGotoPlan`) can be lowered soundly to a Zig 0.17
+    /// labeled-`switch` state machine (`state: switch (State.entry)`).
+    fn finalizeGotoStateMachine(w: *Walker, body_node: Node.Index) mem.Allocator.Error!void {
+        const sm = &w.analysis.goto_state_machine;
+        sm.valid = false;
+        if (w.has_computed_goto or w.gotos.items.len == 0) return;
+
+        const compound = switch (body_node.get(w.tree)) {
+            .compound_stmt => |c| c,
+            else => return,
+        };
+
+        for (w.gotos.items) |g| {
+            try sm.targeted_labels.put(w.gpa, g.c_label, {});
+        }
+
+        var found_labels: std.StringHashMapUnmanaged(void) = .empty;
+        defer found_labels.deinit(w.gpa);
+
+        var hoisted_names: std.StringHashMapUnmanaged(void) = .empty;
+        defer hoisted_names.deinit(w.gpa);
+
+        // Flatten bare top-level `{ ... }` compound statements that directly host
+        // targeted labels (e.g. libtiff's `LZWDecode`: `begin: { ... code_below_256: ... }`).
+        var top_items: std.ArrayList(FlatSmItem) = .empty;
+        defer top_items.deinit(w.gpa);
+        try flattenTopLevelCompoundStmts(w.gpa, w.tree, compound.body, &sm.targeted_labels, &top_items);
+
+        // Validate top-level statements, collect top-level labels and hoisted
+        // variable names, and identify any top-level `switch` that directly
+        // hosts a targeted label.
+        for (top_items.items) |item| {
+            const raw_stmt = switch (item) {
+                .label_only => |lbl| {
+                    try found_labels.put(w.gpa, lbl, {});
+                    continue;
+                },
+                .stmt => |s| s,
+            };
+            var cur = raw_stmt;
+            while (cur.get(w.tree) == .labeled_stmt) {
+                const l = cur.get(w.tree).labeled_stmt;
+                try found_labels.put(w.gpa, w.tree.tokSlice(l.label_tok), {});
+                cur = l.body;
+            }
+            switch (cur.get(w.tree)) {
+                .variable => |v| {
+                    if (!w.isHoistableStateMachineVar(cur)) return;
+                    const v_name = w.tree.tokSlice(v.name_tok);
+                    if ((try hoisted_names.getOrPut(w.gpa, v_name)).found_existing) return;
+                },
+                .decl_stmt => |ds| {
+                    for (ds.decls) |d| {
+                        if (d.get(w.tree) == .variable) {
+                            if (!w.isHoistableStateMachineVar(d)) return;
+                            const v_name = w.tree.tokSlice(d.get(w.tree).variable.name_tok);
+                            if ((try hoisted_names.getOrPut(w.gpa, v_name)).found_existing) return;
+                        }
+                    }
+                },
+                .switch_stmt => |sw| {
+                    const sw_body = switch (sw.body.get(w.tree)) {
+                        .compound_stmt => |sc| sc,
+                        else => continue,
+                    };
+                    // Check if any direct statement in this switch hosts a targeted label.
+                    var has_targeted = false;
+                    for (sw_body.body) |sw_raw| {
+                        var s_cur = sw_raw;
+                        while (true) {
+                            switch (s_cur.get(w.tree)) {
+                                .case_stmt => |cs| s_cur = cs.body,
+                                .default_stmt => |ds| s_cur = ds.body,
+                                .labeled_stmt => |ls| {
+                                    if (sm.targeted_labels.contains(w.tree.tokSlice(ls.label_tok))) {
+                                        has_targeted = true;
+                                    }
+                                    s_cur = ls.body;
+                                },
+                                else => break,
+                            }
+                        }
+                    }
+                    if (!has_targeted) continue;
+
+                    // Validate that every case/default is direct (no Duff's device)
+                    // and every direct variable decl in the switch can be hoisted
+                    // without shadowing a top-level hoisted variable.
+                    for (sw_body.body) |sw_raw| {
+                        var s_cur = sw_raw;
+                        while (true) {
+                            switch (s_cur.get(w.tree)) {
+                                .case_stmt => |cs| s_cur = cs.body,
+                                .default_stmt => |ds| s_cur = ds.body,
+                                .labeled_stmt => |ls| {
+                                    try found_labels.put(w.gpa, w.tree.tokSlice(ls.label_tok), {});
+                                    s_cur = ls.body;
+                                },
+                                else => break,
+                            }
+                        }
+                        if (hasNestedCaseOrDefault(w.tree, s_cur)) return;
+                        switch (s_cur.get(w.tree)) {
+                            .variable => |v| {
+                                if (!w.isHoistableStateMachineVar(s_cur)) return;
+                                const v_name = w.tree.tokSlice(v.name_tok);
+                                if ((try hoisted_names.getOrPut(w.gpa, v_name)).found_existing) return;
+                            },
+                            .decl_stmt => |ds| {
+                                for (ds.decls) |d| {
+                                    if (d.get(w.tree) == .variable) {
+                                        if (!w.isHoistableStateMachineVar(d)) return;
+                                        const v_name = w.tree.tokSlice(d.get(w.tree).variable.name_tok);
+                                        if ((try hoisted_names.getOrPut(w.gpa, v_name)).found_existing) return;
+                                    }
+                                }
+                            },
+                            else => {},
+                        }
+                    }
+                    try sm.flattened_switches.put(w.gpa, cur, {});
+                },
+                else => {},
+            }
+        }
+
+        // Every `goto` target MUST reside at top level or directly inside a
+        // validated flattened top-level `switch`. Any jump into a nested loop,
+        // `if`, or block fails cleanly and demotes to `extern fn`.
+        var it = sm.targeted_labels.keyIterator();
+        while (it.next()) |lbl| {
+            if (!found_labels.contains(lbl.*)) return;
+        }
+        sm.valid = true;
+    }
 };
+
+/// Returns true if `compound_node` directly contains (or via nested bare
+/// compound blocks contains) any `labeled_stmt` whose C label is in
+/// `targeted_labels`.
+fn compoundHasDirectTargetedLabel(
+    tree: *const Tree,
+    compound_node: Node.Index,
+    targeted_labels: *const std.StringHashMapUnmanaged(void),
+) bool {
+    const c = switch (compound_node.get(tree)) {
+        .compound_stmt => |cs| cs,
+        else => return false,
+    };
+    for (c.body) |raw_stmt| {
+        var cur = raw_stmt;
+        while (cur.get(tree) == .labeled_stmt) {
+            const l = cur.get(tree).labeled_stmt;
+            if (targeted_labels.contains(tree.tokSlice(l.label_tok))) return true;
+            cur = l.body;
+        }
+        if (cur.get(tree) == .compound_stmt) {
+            if (compoundHasDirectTargetedLabel(tree, cur, targeted_labels)) return true;
+        }
+    }
+    return false;
+}
+
+pub const FlatSmItem = union(enum) {
+    label_only: []const u8,
+    stmt: Node.Index,
+};
+
+/// Flattens top-level bare `{ ... }` compound statements that directly host
+/// targeted `goto` labels (e.g. `begin: { ... code_below_256: ... }` in
+/// libtiff's `LZWDecode`) into a flat top-level stream of labels and statements.
+pub fn flattenTopLevelCompoundStmts(
+    gpa: mem.Allocator,
+    tree: *const Tree,
+    stmts: []const Node.Index,
+    targeted_labels: *const std.StringHashMapUnmanaged(void),
+    out: *std.ArrayList(FlatSmItem),
+) mem.Allocator.Error!void {
+    for (stmts) |raw_stmt| {
+        var cur = raw_stmt;
+        while (cur.get(tree) == .labeled_stmt) {
+            cur = cur.get(tree).labeled_stmt.body;
+        }
+        if (cur.get(tree) == .compound_stmt and compoundHasDirectTargetedLabel(tree, cur, targeted_labels)) {
+            var lbl_cur = raw_stmt;
+            while (lbl_cur.get(tree) == .labeled_stmt) {
+                const l = lbl_cur.get(tree).labeled_stmt;
+                try out.append(gpa, .{ .label_only = tree.tokSlice(l.label_tok) });
+                lbl_cur = l.body;
+            }
+            try flattenTopLevelCompoundStmts(gpa, tree, cur.get(tree).compound_stmt.body, targeted_labels, out);
+        } else {
+            try out.append(gpa, .{ .stmt = raw_stmt });
+        }
+    }
+}
 
 // ============================================================================
 // Targeted subtree scanner (zero-allocation, exhaustive)
@@ -952,6 +1260,7 @@ fn scanQualType(
     qt: aro.QualType,
     target_decl: Node.Index,
     usage: *SubtreeUsage,
+    skip_nodes: []const Node.Index,
 ) void {
     switch (qt._index) {
         .invalid, .auto_type, .c23_auto, .declarator_combine => return,
@@ -959,18 +1268,18 @@ fn scanQualType(
     }
     switch (qt.type(comp)) {
         .typeof => |to| {
-            if (to.expr) |expr| scanSubtreeNode(tree, comp, expr, target_decl, usage, true);
-            scanQualType(tree, comp, to.base, target_decl, usage);
+            if (to.expr) |expr| scanSubtreeNode(tree, comp, expr, target_decl, usage, true, skip_nodes);
+            scanQualType(tree, comp, to.base, target_decl, usage, skip_nodes);
         },
-        .pointer => |p| scanQualType(tree, comp, p.child, target_decl, usage),
-        .array => |a| scanQualType(tree, comp, a.elem, target_decl, usage),
-        .vector => |v| scanQualType(tree, comp, v.elem, target_decl, usage),
+        .pointer => |p| scanQualType(tree, comp, p.child, target_decl, usage, skip_nodes),
+        .array => |a| scanQualType(tree, comp, a.elem, target_decl, usage, skip_nodes),
+        .vector => |v| scanQualType(tree, comp, v.elem, target_decl, usage, skip_nodes),
         .func => |f| {
-            scanQualType(tree, comp, f.return_type, target_decl, usage);
-            for (f.params) |param| scanQualType(tree, comp, param.qt, target_decl, usage);
+            scanQualType(tree, comp, f.return_type, target_decl, usage, skip_nodes);
+            for (f.params) |param| scanQualType(tree, comp, param.qt, target_decl, usage, skip_nodes);
         },
-        .block => |b| scanQualType(tree, comp, b.func, target_decl, usage),
-        .atomic, .complex => |inner| scanQualType(tree, comp, inner, target_decl, usage),
+        .block => |b| scanQualType(tree, comp, b.func, target_decl, usage, skip_nodes),
+        .atomic, .complex => |inner| scanQualType(tree, comp, inner, target_decl, usage, skip_nodes),
         .@"struct",
         .@"union",
         .@"enum",
@@ -993,7 +1302,11 @@ fn scanSubtreeNode(
     target_decl: Node.Index,
     usage: *SubtreeUsage,
     in_typeof: bool,
+    skip_nodes: []const Node.Index,
 ) void {
+    for (skip_nodes) |skip| {
+        if (node_idx == skip) return;
+    }
     switch (node_idx.get(tree)) {
         .decl_ref_expr => |dr| {
             if (dr.decl == target_decl) {
@@ -1017,8 +1330,8 @@ fn scanSubtreeNode(
             if (findLvalueRootDecl(tree, comp, b.lhs)) |dr| {
                 if (dr.decl == target_decl) usage.mutated = true;
             }
-            scanSubtreeNode(tree, comp, b.lhs, target_decl, usage, in_typeof);
-            scanSubtreeNode(tree, comp, b.rhs, target_decl, usage, in_typeof);
+            scanSubtreeNode(tree, comp, b.lhs, target_decl, usage, in_typeof, skip_nodes);
+            scanSubtreeNode(tree, comp, b.rhs, target_decl, usage, in_typeof, skip_nodes);
         },
 
         .pre_inc_expr,
@@ -1029,14 +1342,14 @@ fn scanSubtreeNode(
             if (findLvalueRootDecl(tree, comp, u.operand)) |dr| {
                 if (dr.decl == target_decl) usage.mutated = true;
             }
-            scanSubtreeNode(tree, comp, u.operand, target_decl, usage, in_typeof);
+            scanSubtreeNode(tree, comp, u.operand, target_decl, usage, in_typeof, skip_nodes);
         },
 
         .addr_of_expr => |u| {
             if (findLvalueRootDecl(tree, comp, u.operand)) |dr| {
                 if (dr.decl == target_decl) usage.addr_taken = true;
             }
-            scanSubtreeNode(tree, comp, u.operand, target_decl, usage, in_typeof);
+            scanSubtreeNode(tree, comp, u.operand, target_decl, usage, in_typeof, skip_nodes);
         },
 
         .cast => |c| {
@@ -1045,8 +1358,8 @@ fn scanSubtreeNode(
                     if (dr.decl == target_decl) usage.addr_taken = true;
                 }
             }
-            scanQualType(tree, comp, c.qt, target_decl, usage);
-            scanSubtreeNode(tree, comp, c.operand, target_decl, usage, in_typeof);
+            scanQualType(tree, comp, c.qt, target_decl, usage, skip_nodes);
+            scanSubtreeNode(tree, comp, c.operand, target_decl, usage, in_typeof, skip_nodes);
         },
 
         .array_access_expr => |aa| {
@@ -1057,69 +1370,69 @@ fn scanSubtreeNode(
                 }
                 break :blk aa.base;
             };
-            scanSubtreeNode(tree, comp, base, target_decl, usage, in_typeof);
-            scanSubtreeNode(tree, comp, aa.index, target_decl, usage, in_typeof);
+            scanSubtreeNode(tree, comp, base, target_decl, usage, in_typeof, skip_nodes);
+            scanSubtreeNode(tree, comp, aa.index, target_decl, usage, in_typeof, skip_nodes);
         },
 
         .compound_stmt => |c| {
-            for (c.body) |stmt| scanSubtreeNode(tree, comp, stmt, target_decl, usage, in_typeof);
+            for (c.body) |stmt| scanSubtreeNode(tree, comp, stmt, target_decl, usage, in_typeof, skip_nodes);
         },
-        .labeled_stmt => |l| scanSubtreeNode(tree, comp, l.body, target_decl, usage, in_typeof),
+        .labeled_stmt => |l| scanSubtreeNode(tree, comp, l.body, target_decl, usage, in_typeof, skip_nodes),
         .if_stmt => |if_s| {
-            scanSubtreeNode(tree, comp, if_s.cond, target_decl, usage, in_typeof);
-            scanSubtreeNode(tree, comp, if_s.then_body, target_decl, usage, in_typeof);
-            if (if_s.else_body) |eb| scanSubtreeNode(tree, comp, eb, target_decl, usage, in_typeof);
+            scanSubtreeNode(tree, comp, if_s.cond, target_decl, usage, in_typeof, skip_nodes);
+            scanSubtreeNode(tree, comp, if_s.then_body, target_decl, usage, in_typeof, skip_nodes);
+            if (if_s.else_body) |eb| scanSubtreeNode(tree, comp, eb, target_decl, usage, in_typeof, skip_nodes);
         },
         .switch_stmt => |s| {
-            scanSubtreeNode(tree, comp, s.cond, target_decl, usage, in_typeof);
-            scanSubtreeNode(tree, comp, s.body, target_decl, usage, in_typeof);
+            scanSubtreeNode(tree, comp, s.cond, target_decl, usage, in_typeof, skip_nodes);
+            scanSubtreeNode(tree, comp, s.body, target_decl, usage, in_typeof, skip_nodes);
         },
         .case_stmt => |c| {
-            scanSubtreeNode(tree, comp, c.start, target_decl, usage, in_typeof);
-            if (c.end) |e| scanSubtreeNode(tree, comp, e, target_decl, usage, in_typeof);
-            scanSubtreeNode(tree, comp, c.body, target_decl, usage, in_typeof);
+            scanSubtreeNode(tree, comp, c.start, target_decl, usage, in_typeof, skip_nodes);
+            if (c.end) |e| scanSubtreeNode(tree, comp, e, target_decl, usage, in_typeof, skip_nodes);
+            scanSubtreeNode(tree, comp, c.body, target_decl, usage, in_typeof, skip_nodes);
         },
-        .default_stmt => |d| scanSubtreeNode(tree, comp, d.body, target_decl, usage, in_typeof),
+        .default_stmt => |d| scanSubtreeNode(tree, comp, d.body, target_decl, usage, in_typeof, skip_nodes),
         .while_stmt => |wh| {
-            scanSubtreeNode(tree, comp, wh.cond, target_decl, usage, in_typeof);
-            scanSubtreeNode(tree, comp, wh.body, target_decl, usage, in_typeof);
+            scanSubtreeNode(tree, comp, wh.cond, target_decl, usage, in_typeof, skip_nodes);
+            scanSubtreeNode(tree, comp, wh.body, target_decl, usage, in_typeof, skip_nodes);
         },
         .do_while_stmt => |d| {
-            scanSubtreeNode(tree, comp, d.body, target_decl, usage, in_typeof);
-            scanSubtreeNode(tree, comp, d.cond, target_decl, usage, in_typeof);
+            scanSubtreeNode(tree, comp, d.body, target_decl, usage, in_typeof, skip_nodes);
+            scanSubtreeNode(tree, comp, d.cond, target_decl, usage, in_typeof, skip_nodes);
         },
         .for_stmt => |f| {
-            if (f.init) |init_n| scanSubtreeNode(tree, comp, init_n, target_decl, usage, in_typeof);
-            if (f.cond) |cond_n| scanSubtreeNode(tree, comp, cond_n, target_decl, usage, in_typeof);
-            if (f.incr) |incr_n| scanSubtreeNode(tree, comp, incr_n, target_decl, usage, in_typeof);
-            scanSubtreeNode(tree, comp, f.body, target_decl, usage, in_typeof);
+            if (f.init) |init_n| scanSubtreeNode(tree, comp, init_n, target_decl, usage, in_typeof, skip_nodes);
+            if (f.cond) |cond_n| scanSubtreeNode(tree, comp, cond_n, target_decl, usage, in_typeof, skip_nodes);
+            if (f.incr) |incr_n| scanSubtreeNode(tree, comp, incr_n, target_decl, usage, in_typeof, skip_nodes);
+            scanSubtreeNode(tree, comp, f.body, target_decl, usage, in_typeof, skip_nodes);
         },
-        .computed_goto_stmt => |g| scanSubtreeNode(tree, comp, g.expr, target_decl, usage, in_typeof),
+        .computed_goto_stmt => |g| scanSubtreeNode(tree, comp, g.expr, target_decl, usage, in_typeof, skip_nodes),
         .return_stmt => |r| switch (r.operand) {
-            .expr => |e| scanSubtreeNode(tree, comp, e, target_decl, usage, in_typeof),
+            .expr => |e| scanSubtreeNode(tree, comp, e, target_decl, usage, in_typeof, skip_nodes),
             .implicit, .none => {},
         },
         .asm_stmt => |a| {
-            scanSubtreeNode(tree, comp, a.asm_str, target_decl, usage, in_typeof);
+            scanSubtreeNode(tree, comp, a.asm_str, target_decl, usage, in_typeof, skip_nodes);
             for (a.outputs) |op| {
                 if (findLvalueRootDecl(tree, comp, op.expr)) |dr| {
                     if (dr.decl == target_decl) usage.mutated = true;
                 }
-                scanSubtreeNode(tree, comp, op.expr, target_decl, usage, in_typeof);
+                scanSubtreeNode(tree, comp, op.expr, target_decl, usage, in_typeof, skip_nodes);
             }
-            for (a.inputs) |op| scanSubtreeNode(tree, comp, op.expr, target_decl, usage, in_typeof);
+            for (a.inputs) |op| scanSubtreeNode(tree, comp, op.expr, target_decl, usage, in_typeof, skip_nodes);
         },
         .decl_stmt => |ds| {
-            for (ds.decls) |d| scanSubtreeNode(tree, comp, d, target_decl, usage, in_typeof);
+            for (ds.decls) |d| scanSubtreeNode(tree, comp, d, target_decl, usage, in_typeof, skip_nodes);
         },
         .variable => |v| {
-            scanQualType(tree, comp, v.qt, target_decl, usage);
-            if (v.initializer) |init_n| scanSubtreeNode(tree, comp, init_n, target_decl, usage, in_typeof);
+            scanQualType(tree, comp, v.qt, target_decl, usage, skip_nodes);
+            if (v.initializer) |init_n| scanSubtreeNode(tree, comp, init_n, target_decl, usage, in_typeof, skip_nodes);
         },
-        .typedef => |td| scanQualType(tree, comp, td.qt, target_decl, usage),
+        .typedef => |td| scanQualType(tree, comp, td.qt, target_decl, usage, skip_nodes),
         .static_assert => |sa| {
-            scanSubtreeNode(tree, comp, sa.cond, target_decl, usage, in_typeof);
-            if (sa.message) |m| scanSubtreeNode(tree, comp, m, target_decl, usage, in_typeof);
+            scanSubtreeNode(tree, comp, sa.cond, target_decl, usage, in_typeof, skip_nodes);
+            if (sa.message) |m| scanSubtreeNode(tree, comp, m, target_decl, usage, in_typeof, skip_nodes);
         },
 
         .comma_expr,
@@ -1142,8 +1455,8 @@ fn scanSubtreeNode(
         .div_expr,
         .mod_expr,
         => |b| {
-            scanSubtreeNode(tree, comp, b.lhs, target_decl, usage, in_typeof);
-            scanSubtreeNode(tree, comp, b.rhs, target_decl, usage, in_typeof);
+            scanSubtreeNode(tree, comp, b.lhs, target_decl, usage, in_typeof, skip_nodes);
+            scanSubtreeNode(tree, comp, b.rhs, target_decl, usage, in_typeof, skip_nodes);
         },
 
         .deref_expr,
@@ -1158,58 +1471,58 @@ fn scanSubtreeNode(
         .imaginary_literal,
         .compound_assign_dummy_expr,
         .cond_dummy_expr,
-        => |u| scanSubtreeNode(tree, comp, u.operand, target_decl, usage, in_typeof),
+        => |u| scanSubtreeNode(tree, comp, u.operand, target_decl, usage, in_typeof, skip_nodes),
 
         .member_access_expr, .member_access_ptr_expr => |ma| {
-            scanSubtreeNode(tree, comp, ma.base, target_decl, usage, in_typeof);
+            scanSubtreeNode(tree, comp, ma.base, target_decl, usage, in_typeof, skip_nodes);
         },
         .call_expr => |call| {
-            scanSubtreeNode(tree, comp, call.callee, target_decl, usage, in_typeof);
-            for (call.args) |arg| scanSubtreeNode(tree, comp, arg, target_decl, usage, in_typeof);
+            scanSubtreeNode(tree, comp, call.callee, target_decl, usage, in_typeof, skip_nodes);
+            for (call.args) |arg| scanSubtreeNode(tree, comp, arg, target_decl, usage, in_typeof, skip_nodes);
         },
         .builtin_call_expr => |call| {
-            for (call.args) |arg| scanSubtreeNode(tree, comp, arg, target_decl, usage, in_typeof);
+            for (call.args) |arg| scanSubtreeNode(tree, comp, arg, target_decl, usage, in_typeof, skip_nodes);
         },
         .builtin_convertvector => |cv| {
-            scanQualType(tree, comp, cv.dest_qt, target_decl, usage);
-            scanSubtreeNode(tree, comp, cv.operand, target_decl, usage, in_typeof);
+            scanQualType(tree, comp, cv.dest_qt, target_decl, usage, skip_nodes);
+            scanSubtreeNode(tree, comp, cv.operand, target_decl, usage, in_typeof, skip_nodes);
         },
         .builtin_types_compatible_p => |tc| {
-            scanQualType(tree, comp, tc.lhs, target_decl, usage);
-            scanQualType(tree, comp, tc.rhs, target_decl, usage);
+            scanQualType(tree, comp, tc.lhs, target_decl, usage, skip_nodes);
+            scanQualType(tree, comp, tc.rhs, target_decl, usage, skip_nodes);
         },
         .builtin_shufflevector => |sv| {
-            scanSubtreeNode(tree, comp, sv.lhs, target_decl, usage, in_typeof);
-            scanSubtreeNode(tree, comp, sv.rhs, target_decl, usage, in_typeof);
-            for (sv.indexes) |idx| scanSubtreeNode(tree, comp, idx, target_decl, usage, in_typeof);
+            scanSubtreeNode(tree, comp, sv.lhs, target_decl, usage, in_typeof, skip_nodes);
+            scanSubtreeNode(tree, comp, sv.rhs, target_decl, usage, in_typeof, skip_nodes);
+            for (sv.indexes) |idx| scanSubtreeNode(tree, comp, idx, target_decl, usage, in_typeof, skip_nodes);
         },
         .compound_literal_expr => |cl| {
-            scanQualType(tree, comp, cl.qt, target_decl, usage);
-            scanSubtreeNode(tree, comp, cl.initializer, target_decl, usage, in_typeof);
+            scanQualType(tree, comp, cl.qt, target_decl, usage, skip_nodes);
+            scanSubtreeNode(tree, comp, cl.initializer, target_decl, usage, in_typeof, skip_nodes);
         },
         .sizeof_expr, .alignof_expr => |ti| {
             if (ti.expr) |inner| {
-                scanSubtreeNode(tree, comp, inner, target_decl, usage, in_typeof);
+                scanSubtreeNode(tree, comp, inner, target_decl, usage, in_typeof, skip_nodes);
             } else {
-                scanQualType(tree, comp, ti.operand_qt, target_decl, usage);
+                scanQualType(tree, comp, ti.operand_qt, target_decl, usage, skip_nodes);
             }
         },
-        .generic_expr => |g| scanSubtreeNode(tree, comp, g.chosen, target_decl, usage, in_typeof),
+        .generic_expr => |g| scanSubtreeNode(tree, comp, g.chosen, target_decl, usage, in_typeof, skip_nodes),
         .generic_association_expr => |g| {
-            scanQualType(tree, comp, g.association_qt, target_decl, usage);
-            scanSubtreeNode(tree, comp, g.expr, target_decl, usage, in_typeof);
+            scanQualType(tree, comp, g.association_qt, target_decl, usage, skip_nodes);
+            scanSubtreeNode(tree, comp, g.expr, target_decl, usage, in_typeof, skip_nodes);
         },
-        .generic_default_expr => |g| scanSubtreeNode(tree, comp, g.expr, target_decl, usage, in_typeof),
+        .generic_default_expr => |g| scanSubtreeNode(tree, comp, g.expr, target_decl, usage, in_typeof, skip_nodes),
         .binary_cond_expr, .cond_expr, .builtin_choose_expr => |c| {
-            scanSubtreeNode(tree, comp, c.cond, target_decl, usage, in_typeof);
-            scanSubtreeNode(tree, comp, c.then_expr, target_decl, usage, in_typeof);
-            scanSubtreeNode(tree, comp, c.else_expr, target_decl, usage, in_typeof);
+            scanSubtreeNode(tree, comp, c.cond, target_decl, usage, in_typeof, skip_nodes);
+            scanSubtreeNode(tree, comp, c.then_expr, target_decl, usage, in_typeof, skip_nodes);
+            scanSubtreeNode(tree, comp, c.else_expr, target_decl, usage, in_typeof, skip_nodes);
         },
         .array_init_expr, .struct_init_expr => |ci| {
-            for (ci.items) |item| scanSubtreeNode(tree, comp, item, target_decl, usage, in_typeof);
+            for (ci.items) |item| scanSubtreeNode(tree, comp, item, target_decl, usage, in_typeof, skip_nodes);
         },
         .union_init_expr => |ui| {
-            if (ui.initializer) |init_n| scanSubtreeNode(tree, comp, init_n, target_decl, usage, in_typeof);
+            if (ui.initializer) |init_n| scanSubtreeNode(tree, comp, init_n, target_decl, usage, in_typeof, skip_nodes);
         },
 
         .empty_decl,
@@ -2147,6 +2460,167 @@ pub fn unwrapStdlibBytePtr(
     };
 }
 
+pub const TypedPtrMatch = struct {
+    expr: Node.Index,
+    elem_qt: aro.QualType,
+    fixed_array_expr: ?Node.Index = null,
+    fixed_array_qt: ?aro.QualType = null,
+};
+
+/// Unwraps implicit `void *` / `const void *` bitcasts, parens, and `_Generic`
+/// wrappers from a C stdlib pointer argument (`memset`/`memcpy`/`memmove`),
+/// returning the underlying typed pointer expression and concrete non-opaque,
+/// sized, non-volatile element `QualType`.
+pub fn unwrapStdlibTypedPtr(
+    tree: *const Tree,
+    comp: *const aro.Compilation,
+    arg: Node.Index,
+    allow_const_elem: bool,
+) ?TypedPtrMatch {
+    var cur = arg;
+    while (true) {
+        switch (cur.get(tree)) {
+            .paren_expr => |p| cur = p.operand,
+            .cast => |c| switch (c.kind) {
+                .no_op => if (c.implicit) {
+                    cur = c.operand;
+                } else break,
+                .bitcast => if (c.implicit and c.qt.isPointer(comp) and
+                    c.qt.childType(comp).base(comp).type == .void and
+                    c.operand.qt(tree).isPointer(comp))
+                {
+                    cur = c.operand;
+                } else break,
+                else => break,
+            },
+            .generic_expr => |g| cur = g.chosen,
+            .generic_association_expr => |g| cur = g.expr,
+            .generic_default_expr => |g| cur = g.expr,
+            else => break,
+        }
+    }
+    if (isNullPointerExpr(tree, cur)) return null;
+
+    const qt = cur.qt(tree);
+    if (qt.@"volatile") return null;
+    const ptr_ty = qt.get(comp, .pointer) orelse return null;
+    const child = ptr_ty.child;
+    if (child.@"volatile") return null;
+    if (!allow_const_elem and child.@"const") return null;
+    if (child.is(comp, .void) or child.hasIncompleteSize(comp)) return null;
+    if (child.base(comp).type == .atomic) return null;
+    if (isOpaqueOrDemotedType(comp, child, 16)) return null;
+    if (child.sizeof(comp) == 0) return null;
+
+    var fixed_arr_expr: ?Node.Index = null;
+    var fixed_arr_qt: ?aro.QualType = null;
+    if (cur.get(tree) == .cast and cur.get(tree).cast.kind == .array_to_pointer) {
+        const op = cur.get(tree).cast.operand;
+        const op_qt = op.qt(tree);
+        if (op.get(tree) != .string_literal_expr) {
+            if (op_qt.get(comp, .array)) |arr_ty| {
+                if (arr_ty.len == .fixed) {
+                    fixed_arr_expr = op;
+                    fixed_arr_qt = op_qt;
+                }
+            }
+        }
+    }
+
+    return .{
+        .expr = cur,
+        .elem_qt = child,
+        .fixed_array_expr = fixed_arr_expr,
+        .fixed_array_qt = fixed_arr_qt,
+    };
+}
+
+/// Returns true iff `std.mem.zeroes(T)` is guaranteed to pass Zig Sema for `qt`
+/// (scalars, arrays, enums, and concrete extern/packed structs/unions — never
+/// opaque, atomic, complex, or raw pointer types that may refine to non-optional).
+pub fn isZeroInitSafeQt(comp: *const aro.Compilation, qt: aro.QualType) bool {
+    if (qt.@"volatile" or qt.hasIncompleteSize(comp)) return false;
+    if (isOpaqueOrDemotedType(comp, qt, 16)) return false;
+    return switch (qt.base(comp).type) {
+        .bool, .int, .float, .@"enum", .@"struct", .@"union" => true,
+        .array => |a| a.len == .fixed and isZeroInitSafeQt(comp, a.elem),
+        else => false,
+    };
+}
+
+pub const TypedElemCount = union(enum) {
+    single,
+    const_count: u64,
+    expr: Node.Index,
+};
+
+pub fn evalConstU64(tree: *const Tree, comp: *const aro.Compilation, expr: Node.Index) ?u64 {
+    var cur = expr;
+    while (true) {
+        if (tree.value_map.get(cur)) |val| {
+            if (val.opt_ref == .none) return null;
+            const interned = comp.interner.get(val.ref());
+            if (interned != .int) return null;
+            var space: aro.Interner.Tag.Int.BigIntSpace = undefined;
+            const big = interned.toBigInt(&space);
+            if (!big.positive) return null;
+            return big.toInt(u64) catch null;
+        }
+        switch (cur.get(tree)) {
+            .paren_expr => |p| cur = p.operand,
+            .cast => |c| if (c.kind == .no_op or (c.implicit and c.kind == .int_cast)) {
+                cur = c.operand;
+            } else return null,
+            else => return null,
+        }
+    }
+}
+
+/// Matches a byte-length expression against an element byte size `elem_size`
+/// (`sizeof(T)`, `K * sizeof(T)`, `n * sizeof(T)`, or `sizeof(T) * n`) so
+/// typed `memcpy`/`memmove` can lift to `dst.* = src.*` or `@memcpy(dst[0..n], src[0..n])`.
+pub fn matchTypedByteCount(
+    tree: *const Tree,
+    comp: *const aro.Compilation,
+    byte_len_expr: Node.Index,
+    elem_size: u64,
+) ?TypedElemCount {
+    if (elem_size == 0) return null;
+    if (evalConstU64(tree, comp, byte_len_expr)) |bytes| {
+        if (bytes == 0 or (bytes % elem_size) != 0) return null;
+        const count = bytes / elem_size;
+        return if (count == 1) .single else .{ .const_count = count };
+    }
+    var cur = byte_len_expr;
+    while (true) {
+        switch (cur.get(tree)) {
+            .paren_expr => |p| cur = p.operand,
+            .cast => |c| if (c.implicit and (c.kind == .no_op or c.kind == .int_cast)) {
+                cur = c.operand;
+            } else break,
+            else => break,
+        }
+    }
+    const mul = switch (cur.get(tree)) {
+        .mul_expr => |b| b,
+        else => return null,
+    };
+    // Guard against narrow-width multiplication wrapping before widening to `size_t`.
+    if (mul.qt.bitSizeof(comp) < comp.target.ptrBitWidth()) return null;
+    if (evalConstU64(tree, comp, mul.rhs)) |rhs_c| {
+        if (rhs_c == elem_size) return .{ .expr = mul.lhs };
+    }
+    if (evalConstU64(tree, comp, mul.lhs)) |lhs_c| {
+        if (lhs_c == elem_size) return .{ .expr = mul.rhs };
+    }
+    return null;
+}
+
+/// Returns true iff `expr` evaluates to compile-time integer constant 0.
+pub fn isZeroIntConst(tree: *const Tree, comp: *const aro.Compilation, expr: Node.Index) bool {
+    return (evalConstU64(tree, comp, expr) orelse return false) == 0;
+}
+
 pub const MemcmpZeroMatch = struct {
     call_node: Node.Index,
     a: BytePtrMatch,
@@ -2772,20 +3246,27 @@ pub const PtrKind = enum(u8) {
     opt_many_ptr,
     /// Non-null Zig slice `[]T` / `[]const T` (absorbs following `size_t` param).
     slice_ptr,
-    /// `size_t` length parameter absorbed into the preceding `.slice_ptr` param.
+    /// Nullable Zig slice `?[]T` / `?[]const T` (absorbs following `size_t` param
+    /// when `data` is null-checked and `len` is only read under `data != NULL`).
+    opt_slice_ptr,
+    /// `size_t` length parameter absorbed into the preceding `.slice_ptr` / `.opt_slice_ptr` param.
     slice_len_omitted,
 
     pub inline fn isOptional(self: PtrKind) bool {
-        return self == .opt_single_ptr or self == .opt_many_ptr;
+        return self == .opt_single_ptr or self == .opt_many_ptr or self == .opt_slice_ptr;
+    }
+
+    pub inline fn isSlice(self: PtrKind) bool {
+        return self == .slice_ptr or self == .opt_slice_ptr;
     }
 
     /// True iff a Zig expression of type `self` implicitly coerces to `[*c]T`.
     /// Note that in Zig `*T` and `[*]T` coerce to `[*c]T`, while `?*T`, `?[*]T`,
-    /// and `[]T` do NOT.
+    /// `[]T`, and `?[]T` do NOT.
     pub inline fn coercesToCPtr(self: PtrKind) bool {
         return switch (self) {
             .c_ptr, .single_ptr, .many_ptr => true,
-            .opt_single_ptr, .opt_many_ptr, .slice_ptr, .slice_len_omitted => false,
+            .opt_single_ptr, .opt_many_ptr, .slice_ptr, .opt_slice_ptr, .slice_len_omitted => false,
         };
     }
 
@@ -2799,6 +3280,7 @@ pub const PtrKind = enum(u8) {
             .opt_single_ptr => src == .c_ptr or src == .single_ptr,
             .many_ptr => src == .c_ptr,
             .opt_many_ptr => src == .c_ptr or src == .many_ptr,
+            .opt_slice_ptr => src == .slice_ptr,
             .slice_ptr, .slice_len_omitted => false,
         };
     }
@@ -3244,7 +3726,7 @@ const TuWalker = struct {
         if (!flags.has_goto) return false;
         var fn_an = try Analysis.analyze(w.gpa, w.tree, w.comp, body_node);
         defer fn_an.deinit(w.gpa);
-        return !fn_an.goto_plan.valid;
+        return !fn_an.goto_plan.valid and !fn_an.goto_state_machine.valid;
     }
 
     fn disqualifyEnum(w: *TuWalker, enum_qt_idx: u32) void {
@@ -4309,7 +4791,6 @@ const TuWalker = struct {
                     if (w.unwrapPtrRef(other, true)) |ref| {
                         if (w.getUsagePtr(ref)) |u| {
                             u.null_checked = true;
-                            u.non_slice_use = true;
                         }
                         try w.walkPtrRefBase(other, true);
                     } else {
@@ -4423,7 +4904,6 @@ const TuWalker = struct {
                         if (w.unwrapPtrRef(c.operand, false)) |ref| {
                             if (w.getUsagePtr(ref)) |u| {
                                 u.null_checked = true;
-                                u.non_slice_use = true;
                             }
                             try w.walkPtrRefBase(c.operand, false);
                         } else {
@@ -4481,6 +4961,42 @@ const TuWalker = struct {
                                         try w.walkExpr(call.args[2]);
                                         return;
                                     }
+                                    // Typed `memcpy`/`memmove(dst, src, sizeof(T))` or `n * sizeof(T)`.
+                                    if (unwrapStdlibTypedPtr(w.tree, w.comp, call.args[0], false)) |dst_tp| {
+                                        if (unwrapStdlibTypedPtr(w.tree, w.comp, call.args[1], true)) |src_tp| {
+                                            if (dst_tp.elem_qt.unqualified().eql(src_tp.elem_qt.unqualified(), w.comp)) {
+                                                const elem_sz = dst_tp.elem_qt.sizeof(w.comp);
+                                                if (matchTypedByteCount(w.tree, w.comp, call.args[2], elem_sz)) |cnt| {
+                                                    switch (cnt) {
+                                                        .single => if (dst_tp.fixed_array_expr == null and src_tp.fixed_array_expr == null) {
+                                                            try w.walkDerefBase(dst_tp.expr);
+                                                            try w.walkDerefBase(src_tp.expr);
+                                                            try w.walkExpr(call.args[2]);
+                                                            return;
+                                                        } else {
+                                                            try w.walkLiftableStdlibBytePtr(dst_tp.expr);
+                                                            try w.walkLiftableStdlibBytePtr(src_tp.expr);
+                                                            try w.walkExpr(call.args[2]);
+                                                            return;
+                                                        },
+                                                        .const_count => {
+                                                            try w.walkLiftableStdlibBytePtr(dst_tp.expr);
+                                                            try w.walkLiftableStdlibBytePtr(src_tp.expr);
+                                                            try w.walkExpr(call.args[2]);
+                                                            return;
+                                                        },
+                                                        .expr => |count_expr| {
+                                                            try w.walkLiftableStdlibBytePtr(dst_tp.expr);
+                                                            try w.walkLiftableStdlibBytePtr(src_tp.expr);
+                                                            w.markLengthRoleInExpr(count_expr);
+                                                            try w.walkExpr(count_expr);
+                                                            return;
+                                                        },
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             },
                             .memset => {
@@ -4492,6 +5008,30 @@ const TuWalker = struct {
                                             w.markLengthRoleInExpr(call.args[2]);
                                             try w.walkExpr(call.args[2]);
                                             return;
+                                        }
+                                    }
+                                    // Typed zero-`memset(p, 0, sizeof(*p))` or `memset(arr, 0, sizeof(arr))`.
+                                    if (isZeroIntConst(w.tree, w.comp, call.args[1])) {
+                                        if (unwrapStdlibTypedPtr(w.tree, w.comp, call.args[0], false)) |dst_tp| {
+                                            if (dst_tp.fixed_array_expr) |arr_e| {
+                                                const arr_qt = dst_tp.fixed_array_qt.?;
+                                                if (isZeroInitSafeQt(w.comp, arr_qt) and !arr_qt.@"const") {
+                                                    if (evalConstU64(w.tree, w.comp, call.args[2])) |bytes| {
+                                                        if (bytes == arr_qt.sizeof(w.comp)) {
+                                                            try w.walkExpr(arr_e);
+                                                            return;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if (isZeroInitSafeQt(w.comp, dst_tp.elem_qt)) {
+                                                if (evalConstU64(w.tree, w.comp, call.args[2])) |bytes| {
+                                                    if (bytes == dst_tp.elem_qt.sizeof(w.comp)) {
+                                                        try w.walkDerefBase(dst_tp.expr);
+                                                        return;
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -5226,7 +5766,6 @@ const TuWalker = struct {
         if (w.unwrapPtrRef(cond, false)) |ref| {
             if (w.getUsagePtr(ref)) |u| {
                 u.null_checked = true;
-                u.non_slice_use = true;
             }
             try w.walkPtrRefBase(cond, false);
         } else {
@@ -5363,7 +5902,7 @@ const TuWalker = struct {
             .single_ptr => if (u.flows_to_c_ptr) .c_ptr else .opt_single_ptr,
             .many_ptr => if (u.flows_to_c_ptr or u.ptr_arith) .c_ptr else .opt_many_ptr,
             .opt_single_ptr, .opt_many_ptr => .c_ptr,
-            .slice_ptr => {
+            .slice_ptr, .opt_slice_ptr => {
                 w.downgradeRefFromSlice(ref);
                 return true;
             },
@@ -5377,7 +5916,7 @@ const TuWalker = struct {
     fn downgradeRefToC(w: *TuWalker, ref: PtrRef) bool {
         const cur = w.getRefKind(ref);
         if (cur == .c_ptr) return false;
-        if (cur == .slice_ptr) {
+        if (cur.isSlice()) {
             w.downgradeRefFromSlice(ref);
             if (w.getRefKind(ref) != .c_ptr) w.setRefKind(ref, .c_ptr);
             return true;
@@ -5418,6 +5957,78 @@ const TuWalker = struct {
         return w.isProvablySliceablePtrExpr(arg_p, callee_p_qt);
     }
 
+    /// Returns true if `expr` is a compile-time zero integer constant.
+    fn isZeroConstExpr(w: *const TuWalker, expr: Node.Index) bool {
+        var cur = expr;
+        while (true) {
+            if (w.tree.value_map.get(cur)) |val| {
+                return val.compare(.eq, .zero, w.comp);
+            }
+            switch (cur.get(w.tree)) {
+                .paren_expr => |p| cur = p.operand,
+                .cast => |c| if (c.kind == .no_op or c.kind == .int_cast) {
+                    cur = c.operand;
+                } else return false,
+                else => return false,
+            }
+        }
+    }
+
+    /// Returns true if `expr` is a pure, side-effect-free simple expression
+    /// (direct decl ref or compile-time literal) safe to place inside a
+    /// conditional `if (p != null) p[0..n] else null` without dropping side
+    /// effects or double-evaluating `p`.
+    fn isPureSimpleArg(w: *const TuWalker, expr: Node.Index) bool {
+        if (w.tree.value_map.get(expr) != null) return true;
+        var cur = expr;
+        while (true) {
+            switch (cur.get(w.tree)) {
+                .paren_expr => |p| cur = p.operand,
+                .cast => |c| if (c.kind == .lval_to_rval or c.kind == .no_op or (c.implicit and c.kind == .int_cast)) {
+                    cur = c.operand;
+                } else return false,
+                .decl_ref_expr => |dr| return !dr.qt.@"volatile",
+                .int_literal, .char_literal, .bool_literal, .enumeration_ref => return true,
+                else => return false,
+            }
+        }
+    }
+
+    /// Verifies that a `(arg_p, arg_len)` argument pair at a call site targeting
+    /// an optional-slice parameter (`?[]T` / `?[]const T`) can be soundly
+    /// lowered without dropping a non-zero `len` on `NULL` or double-evaluating
+    /// side effects:
+    /// - `NULL` is accepted ONLY when `arg_len` is provably compile-time `0`
+    ///   (so `foo(NULL, 5)` never loses its `len == 5`).
+    /// - Existing `.opt_slice_ptr` params are accepted when forwarded with their
+    ///   paired omitted length or a pure-simple length.
+    /// - Potentially-null `.c_ptr` / `.opt_many_ptr` args are accepted only when
+    ///   both `arg_p` and `arg_len` are pure-simple expressions so conditional
+    ///   `if (p != null) p[0..n] else null` preserves exact evaluation semantics.
+    /// - Non-null sliceable expressions (arrays, `.slice_ptr`, `.many_ptr`) always
+    ///   coerce cleanly from `[]T` to `?[]T`.
+    fn isOptSliceableCallArgPair(w: *const TuWalker, arg_p: Node.Index, arg_len: Node.Index, callee_p_qt: aro.QualType) bool {
+        if (!w.isUsizeCompatibleArg(arg_len)) return false;
+        if (isNullPointerExpr(w.tree, arg_p)) {
+            return w.isZeroConstExpr(arg_len);
+        }
+        if (w.unwrapPtrRef(arg_p, false)) |ref| {
+            return switch (w.getRefKind(ref)) {
+                .slice_ptr, .many_ptr => true,
+                .opt_slice_ptr => blk_os: {
+                    if (ref == .param) {
+                        const pm = w.params.get(ref.param) orelse break :blk_os false;
+                        if (w.isParamRefAt(arg_len, pm.owner_fn, pm.param_idx + 1)) break :blk_os true;
+                    }
+                    break :blk_os w.isPureSimpleArg(arg_p) and w.isPureSimpleArg(arg_len);
+                },
+                .c_ptr, .opt_many_ptr => w.isPureSimpleArg(arg_p) and w.isPureSimpleArg(arg_len),
+                .single_ptr, .opt_single_ptr, .slice_len_omitted => false,
+            };
+        }
+        return w.isProvablySliceablePtrExpr(arg_p, callee_p_qt);
+    }
+
     fn isProvablySliceablePtrExpr(w: *const TuWalker, arg_p: Node.Index, callee_p_qt: aro.QualType) bool {
         if (isNullPointerExpr(w.tree, arg_p)) return false;
         if (w.isAddrOfSingleObject(arg_p)) return false;
@@ -5440,7 +6051,7 @@ const TuWalker = struct {
         if (w.unwrapPtrRef(cur, false)) |ref| {
             return switch (w.getRefKind(ref)) {
                 .slice_ptr, .many_ptr, .c_ptr => true,
-                .single_ptr, .opt_single_ptr, .opt_many_ptr, .slice_len_omitted => false,
+                .single_ptr, .opt_single_ptr, .opt_many_ptr, .opt_slice_ptr, .slice_len_omitted => false,
             };
         }
 
@@ -5570,7 +6181,9 @@ const TuWalker = struct {
                     continue;
                 }
 
-                // Try slice pair `(T *p, size_t len)`.
+                // Try slice pair `(T *p, size_t len)` — either non-null `[]T`
+                // or null-checked `?[]T` (when `len` is provably only read under
+                // `p != NULL` so `p == NULL` can never observe a mismatched `len`).
                 if (k + 1 < func_ty.params.len) {
                     const len_node = func_ty.params[k + 1].node.unpack().?;
                     const lm = w.params.get(len_node).?;
@@ -5581,15 +6194,24 @@ const TuWalker = struct {
                         (lm.used_as_length_role or u_p.passed_with_paired_len) and
                         !u_p.mutated and !u_p.addr_taken and !u_p.in_typeof and !u_p.in_sizeof and
                         !u_p.bad_cast_or_escape and !u_p.non_slice_use and !u_p.derefed and
-                        !u_p.ptr_arith and !u_p.null_checked and !u_p.neg_indexed and !u_p.signed_var_indexed and
+                        !u_p.ptr_arith and !u_p.neg_indexed and !u_p.signed_var_indexed and
                         !u_p.flows_to_c_ptr and
                         !u_len.mutated and !u_len.addr_taken and !u_len.in_typeof and
                         (u_p.indexed or u_p.passed_with_paired_len))
                     {
-                        info.param_kinds[k] = .slice_ptr;
-                        info.param_kinds[k + 1] = .slice_len_omitted;
-                        k += 2;
-                        continue;
+                        if (!u_p.null_checked) {
+                            info.param_kinds[k] = .slice_ptr;
+                            info.param_kinds[k + 1] = .slice_len_omitted;
+                            k += 2;
+                            continue;
+                        } else if (f.body) |fn_body| {
+                            if (isLenGuardedByNonNull(w.tree, w.comp, fn_body, p_node, len_node)) {
+                                info.param_kinds[k] = .opt_slice_ptr;
+                                info.param_kinds[k + 1] = .slice_len_omitted;
+                                k += 2;
+                                continue;
+                            }
+                        }
                     }
                 }
 
@@ -5721,12 +6343,12 @@ const TuWalker = struct {
             for (w.flows.items) |edge| {
                 const src_k = w.getRefKind(edge.src);
                 const dst_k = w.getRefKind(edge.dst);
-                if (src_k == .slice_ptr) {
+                if (src_k.isSlice()) {
                     w.downgradeRefFromSlice(edge.src);
                     changed = true;
                     continue;
                 }
-                if (dst_k == .slice_ptr) continue;
+                if (dst_k.isSlice()) continue;
                 if (!src_k.coercesTo(dst_k)) {
                     if (src_k == .opt_single_ptr and dst_k == .single_ptr) {
                         if (w.downgradeRefToOptOrC(edge.dst)) changed = true;
@@ -5746,12 +6368,12 @@ const TuWalker = struct {
             for (w.eq_constraints.items) |eq| {
                 const ak = w.getRefKind(eq.a);
                 const bk = w.getRefKind(eq.b);
-                if (ak == .slice_ptr) {
+                if (ak.isSlice()) {
                     w.downgradeRefFromSlice(eq.a);
                     changed = true;
                     continue;
                 }
-                if (bk == .slice_ptr) {
+                if (bk.isSlice()) {
                     w.downgradeRefFromSlice(eq.b);
                     changed = true;
                     continue;
@@ -5803,6 +6425,14 @@ const TuWalker = struct {
                         k += 2;
                         continue;
                     }
+                    if (dst_k == .opt_slice_ptr) {
+                        if (k + 1 >= cs.args.len or !w.isOptSliceableCallArgPair(cs.args[k], cs.args[k + 1], callee_ty.params[k].qt)) {
+                            w.downgradeSliceParam(cs.callee_fn, k);
+                            changed = true;
+                        }
+                        k += 2;
+                        continue;
+                    }
 
                     if (k >= cs.args.len) break;
                     const arg = cs.args[k];
@@ -5814,7 +6444,7 @@ const TuWalker = struct {
                         }
                     } else if (w.unwrapPtrRef(arg, false)) |src_ref| {
                         const src_k = w.getRefKind(src_ref);
-                        if (src_k == .slice_ptr) {
+                        if (src_k.isSlice()) {
                             w.downgradeRefFromSlice(src_ref);
                             changed = true;
                         } else if (!src_k.coercesTo(dst_k)) {
@@ -5860,7 +6490,7 @@ const TuWalker = struct {
                     const pm = w.params.get(p_node).?;
                     const pk = info.param_kinds[k];
 
-                    if (pk == .slice_ptr) {
+                    if (pk.isSlice()) {
                         const len_pm = w.params.get(func_ty.params[k + 1].node.unpack().?).?;
                         if (!pm.usage.indexed or !len_pm.used_as_length_role) {
                             var feeds_active_slice = false;
@@ -5870,7 +6500,12 @@ const TuWalker = struct {
                                 if (callee_info.keep_c_abi) continue;
                                 for (cs.args, 0..) |arg, ai| {
                                     if (ai >= callee_info.param_kinds.len) break;
-                                    if (callee_info.param_kinds[ai] == .slice_ptr and ai + 1 < cs.args.len) {
+                                    const dk = callee_info.param_kinds[ai];
+                                    const feeds_compatible = if (pk == .opt_slice_ptr)
+                                        dk == .opt_slice_ptr
+                                    else
+                                        dk.isSlice();
+                                    if (feeds_compatible and ai + 1 < cs.args.len) {
                                         if (w.unwrapPtrRef(arg, false)) |ref| {
                                             if (ref == .param and ref.param == p_node and
                                                 w.isParamRefAt(cs.args[ai + 1], fn_decl, @intCast(k + 1)))
@@ -6259,4 +6894,351 @@ fn scanBodyDemoteRec(tree: *const Tree, node_idx: Node.Index, flags: *BodyDemote
         },
         else => {},
     }
+}
+
+// ============================================================================
+// Null-checked optional slice (`?[]T` / `?[]const T`) soundness verification
+// ============================================================================
+
+fn peelBoolCondWrappers(tree: *const Tree, expr: Node.Index) Node.Index {
+    var cur = expr;
+    while (true) {
+        switch (cur.get(tree)) {
+            .paren_expr => |p| cur = p.operand,
+            .cast => |c| if (c.implicit and (c.kind == .no_op or c.kind == .int_to_bool or c.kind == .pointer_to_bool or c.kind == .lval_to_rval)) {
+                cur = c.operand;
+            } else return cur,
+            else => return cur,
+        }
+    }
+}
+
+fn isDirectPtrParamRef(tree: *const Tree, comp: *const aro.Compilation, expr: Node.Index, ptr_param: Node.Index) bool {
+    var cur = expr;
+    while (true) {
+        switch (cur.get(tree)) {
+            .paren_expr => |p| cur = p.operand,
+            .cast => |c| switch (c.kind) {
+                .lval_to_rval, .pointer_to_bool => cur = c.operand,
+                .no_op, .bitcast => if (c.implicit and c.operand.qt(tree).isPointer(comp)) {
+                    cur = c.operand;
+                } else return false,
+                else => return false,
+            },
+            .decl_ref_expr => |dr| return dr.decl == ptr_param,
+            else => return false,
+        }
+    }
+}
+
+fn isNonNullCheckOf(tree: *const Tree, comp: *const aro.Compilation, expr: Node.Index, ptr_param: Node.Index) bool {
+    const cur = peelBoolCondWrappers(tree, expr);
+    return switch (cur.get(tree)) {
+        .not_equal_expr => |b| (isDirectPtrParamRef(tree, comp, b.lhs, ptr_param) and isNullPointerExpr(tree, b.rhs)) or
+            (isDirectPtrParamRef(tree, comp, b.rhs, ptr_param) and isNullPointerExpr(tree, b.lhs)),
+        .bool_not_expr => |u| isNullCheckOf(tree, comp, u.operand, ptr_param),
+        else => isDirectPtrParamRef(tree, comp, cur, ptr_param),
+    };
+}
+
+fn isNullCheckOf(tree: *const Tree, comp: *const aro.Compilation, expr: Node.Index, ptr_param: Node.Index) bool {
+    const cur = peelBoolCondWrappers(tree, expr);
+    return switch (cur.get(tree)) {
+        .equal_expr => |b| (isDirectPtrParamRef(tree, comp, b.lhs, ptr_param) and isNullPointerExpr(tree, b.rhs)) or
+            (isDirectPtrParamRef(tree, comp, b.rhs, ptr_param) and isNullPointerExpr(tree, b.lhs)),
+        .bool_not_expr => |u| isNonNullCheckOf(tree, comp, u.operand, ptr_param),
+        else => false,
+    };
+}
+
+fn isNoreturnCall(tree: *const Tree, expr: Node.Index) bool {
+    var cur = expr;
+    while (true) {
+        switch (cur.get(tree)) {
+            .paren_expr => |p| cur = p.operand,
+            .cast => |c| if (c.kind == .to_void or c.kind == .no_op) {
+                cur = c.operand;
+            } else break,
+            else => break,
+        }
+    }
+    const call = switch (cur.get(tree)) {
+        .call_expr => |c| c,
+        else => return false,
+    };
+    var callee = call.callee;
+    while (true) {
+        switch (callee.get(tree)) {
+            .paren_expr => |p| callee = p.operand,
+            .cast => |c| if (c.kind == .function_to_pointer or (c.kind == .no_op and c.implicit)) {
+                callee = c.operand;
+            } else return false,
+            .decl_ref_expr => |dr| {
+                if (dr.decl.get(tree) != .function) return false;
+                if (tree.attr_map.hasAttribute(dr.decl, .noreturn)) return true;
+                const canon = canonicalFnDecl(tree, dr.decl);
+                return tree.attr_map.hasAttribute(canon, .noreturn);
+            },
+            else => return false,
+        }
+    }
+}
+
+fn stmtContainsLabel(tree: *const Tree, stmt: Node.Index) bool {
+    return switch (stmt.get(tree)) {
+        .labeled_stmt => true,
+        .compound_stmt => |c| {
+            for (c.body) |s| if (stmtContainsLabel(tree, s)) return true;
+            return false;
+        },
+        .if_stmt => |if_s| stmtContainsLabel(tree, if_s.then_body) or
+            (if (if_s.else_body) |eb| stmtContainsLabel(tree, eb) else false),
+        .while_stmt => |wh| stmtContainsLabel(tree, wh.body),
+        .do_while_stmt => |d| stmtContainsLabel(tree, d.body),
+        .for_stmt => |f| stmtContainsLabel(tree, f.body),
+        .switch_stmt => |s| stmtContainsLabel(tree, s.body),
+        .case_stmt => |c| stmtContainsLabel(tree, c.body),
+        .default_stmt => |d| stmtContainsLabel(tree, d.body),
+        else => false,
+    };
+}
+
+fn stmtAlwaysExits(tree: *const Tree, stmt: Node.Index) bool {
+    var cur = stmt;
+    while (true) {
+        switch (cur.get(tree)) {
+            .paren_expr => |p| cur = p.operand,
+            .stmt_expr => |u| cur = u.operand,
+            .labeled_stmt => |l| cur = l.body,
+            .cast => |c| if (c.kind == .to_void or c.kind == .no_op) {
+                cur = c.operand;
+            } else break,
+            else => break,
+        }
+    }
+    return switch (cur.get(tree)) {
+        .return_stmt => true,
+        .call_expr => isNoreturnCall(tree, cur),
+        .compound_stmt => |c| {
+            var exits = false;
+            for (c.body) |s| {
+                // Any label inside the block may be entered via `goto`,
+                // invalidating an earlier `return` (e.g. `if (c) goto skip; return 0; skip: ;`).
+                if (stmtContainsLabel(tree, s)) {
+                    exits = false;
+                }
+                if (!exits and stmtAlwaysExits(tree, s)) {
+                    exits = true;
+                }
+            }
+            return exits;
+        },
+        .if_stmt => |if_s| if (if_s.else_body) |eb|
+            stmtAlwaysExits(tree, if_s.then_body) and stmtAlwaysExits(tree, eb)
+        else
+            false,
+        else => false,
+    };
+}
+
+/// Checks whether a boolean-OR chain `cond` establishes `ptr_param != NULL`
+/// whenever `cond` evaluates to false, without evaluating `len_param` before
+/// `ptr_param == NULL` has short-circuited.
+fn boolOrGuardedNullCheck(
+    tree: *const Tree,
+    comp: *const aro.Compilation,
+    cond: Node.Index,
+    ptr_param: Node.Index,
+    len_param: Node.Index,
+) bool {
+    const cur = peelBoolCondWrappers(tree, cond);
+    if (isNullCheckOf(tree, comp, cur, ptr_param)) return true;
+    return switch (cur.get(tree)) {
+        .bool_or_expr => |b| {
+            if (boolOrGuardedNullCheck(tree, comp, b.lhs, ptr_param, len_param)) return true;
+            if (exprReferencesDecl(tree, comp, b.lhs, len_param)) return false;
+            return boolOrGuardedNullCheck(tree, comp, b.rhs, ptr_param, len_param);
+        },
+        else => false,
+    };
+}
+
+/// Checks whether a boolean-AND chain `cond` establishes `ptr_param != NULL`
+/// whenever `cond` evaluates to true, without evaluating `len_param` before
+/// `ptr_param != NULL` has been established.
+fn boolAndGuardedNonNullCheck(
+    tree: *const Tree,
+    comp: *const aro.Compilation,
+    cond: Node.Index,
+    ptr_param: Node.Index,
+    len_param: Node.Index,
+) bool {
+    const cur = peelBoolCondWrappers(tree, cond);
+    if (isNonNullCheckOf(tree, comp, cur, ptr_param)) return true;
+    return switch (cur.get(tree)) {
+        .bool_and_expr => |b| {
+            if (boolAndGuardedNonNullCheck(tree, comp, b.lhs, ptr_param, len_param)) return true;
+            if (exprReferencesDecl(tree, comp, b.lhs, len_param)) return false;
+            return boolAndGuardedNonNullCheck(tree, comp, b.rhs, ptr_param, len_param);
+        },
+        else => false,
+    };
+}
+
+/// Returns true iff `stmt` guarantees `ptr_param != NULL` on fallthrough
+/// (via early `return` or `noreturn` call like `assert`/`abort`) and never
+/// reads `len_param` when `ptr_param == NULL`.
+fn isEarlyExitNullGuard(
+    tree: *const Tree,
+    comp: *const aro.Compilation,
+    stmt: Node.Index,
+    ptr_param: Node.Index,
+    len_param: Node.Index,
+) bool {
+    var cur = stmt;
+    while (true) {
+        switch (cur.get(tree)) {
+            .paren_expr => |p| cur = p.operand,
+            .stmt_expr => |u| cur = u.operand,
+            .cast => |c| if (c.kind == .to_void or c.kind == .no_op) {
+                cur = c.operand;
+            } else break,
+            .comma_expr => |b| {
+                // glibc `assert(data != NULL)` expands to `((void)sizeof(data != NULL ? 1 : 0), ({ if (data != NULL) ; else __assert_fail(...); }))`.
+                if (exprReferencesDecl(tree, comp, b.lhs, len_param)) return false;
+                cur = b.rhs;
+            },
+            .compound_stmt => |cs| {
+                if (cs.body.len == 1) {
+                    cur = cs.body[0];
+                } else break;
+            },
+            else => break,
+        }
+    }
+    return switch (cur.get(tree)) {
+        .if_stmt => |if_s| {
+            if (boolOrGuardedNullCheck(tree, comp, if_s.cond, ptr_param, len_param) and
+                stmtAlwaysExits(tree, if_s.then_body) and
+                !exprReferencesDecl(tree, comp, if_s.then_body, len_param))
+            {
+                return true;
+            }
+            if (if_s.else_body) |eb| {
+                if (boolAndGuardedNonNullCheck(tree, comp, if_s.cond, ptr_param, len_param) and
+                    stmtAlwaysExits(tree, eb) and
+                    !exprReferencesDecl(tree, comp, eb, len_param))
+                {
+                    return true;
+                }
+            }
+            return false;
+        },
+        .cond_expr => |ce| {
+            // Standard `assert(data != NULL)` expansion: `((data != NULL) ? (void)0 : __assert_fail(...))`.
+            if (isNonNullCheckOf(tree, comp, ce.cond, ptr_param) and
+                !exprReferencesDecl(tree, comp, ce.then_expr, len_param) and
+                stmtAlwaysExits(tree, ce.else_expr) and
+                !exprReferencesDecl(tree, comp, ce.else_expr, len_param))
+            {
+                return true;
+            }
+            if (isNullCheckOf(tree, comp, ce.cond, ptr_param) and
+                stmtAlwaysExits(tree, ce.then_expr) and
+                !exprReferencesDecl(tree, comp, ce.then_expr, len_param) and
+                !exprReferencesDecl(tree, comp, ce.else_expr, len_param))
+            {
+                return true;
+            }
+            return false;
+        },
+        else => false,
+    };
+}
+
+fn exprOnlyUsesLenUnderNonNull(
+    tree: *const Tree,
+    comp: *const aro.Compilation,
+    expr: Node.Index,
+    ptr_param: Node.Index,
+    len_param: Node.Index,
+) bool {
+    if (!exprReferencesDecl(tree, comp, expr, len_param)) return true;
+    const cur = peelBoolCondWrappers(tree, expr);
+    return switch (cur.get(tree)) {
+        .cond_expr => |ce| {
+            if (boolAndGuardedNonNullCheck(tree, comp, ce.cond, ptr_param, len_param) and
+                !exprReferencesDecl(tree, comp, ce.else_expr, len_param))
+            {
+                return true;
+            }
+            if (boolOrGuardedNullCheck(tree, comp, ce.cond, ptr_param, len_param) and
+                !exprReferencesDecl(tree, comp, ce.then_expr, len_param))
+            {
+                return true;
+            }
+            return false;
+        },
+        else => false,
+    };
+}
+
+fn stmtOnlyUsesLenUnderNonNull(
+    tree: *const Tree,
+    comp: *const aro.Compilation,
+    stmt: Node.Index,
+    ptr_param: Node.Index,
+    len_param: Node.Index,
+) bool {
+    if (!exprReferencesDecl(tree, comp, stmt, len_param)) return true;
+    return switch (stmt.get(tree)) {
+        .if_stmt => |if_s| {
+            if (boolAndGuardedNonNullCheck(tree, comp, if_s.cond, ptr_param, len_param)) {
+                return if (if_s.else_body) |eb| !exprReferencesDecl(tree, comp, eb, len_param) else true;
+            }
+            if (isNullCheckOf(tree, comp, if_s.cond, ptr_param)) {
+                return !exprReferencesDecl(tree, comp, if_s.then_body, len_param);
+            }
+            return false;
+        },
+        .return_stmt => |r| switch (r.operand) {
+            .expr => |e| exprOnlyUsesLenUnderNonNull(tree, comp, e, ptr_param, len_param),
+            .implicit, .none => true,
+        },
+        else => false,
+    };
+}
+
+/// Proves that `len_param` is NEVER read when `ptr_param == NULL` inside
+/// `body_node`, making it sound to pair `(ptr_param, len_param)` into a single
+/// Zig optional slice `?[]T` / `?[]const T` (whose length only exists when
+/// non-null). Rejects functions that inspect `len_param` prior to establishing
+/// `ptr_param != NULL` (which would diverge on `(NULL, non_zero)` calls).
+fn isLenGuardedByNonNull(
+    tree: *const Tree,
+    comp: *const aro.Compilation,
+    body_node: Node.Index,
+    ptr_param: Node.Index,
+    len_param: Node.Index,
+) bool {
+    const compound = switch (body_node.get(tree)) {
+        .compound_stmt => |c| c,
+        else => return false,
+    };
+    var non_null_established = false;
+    for (compound.body) |stmt| {
+        if (stmt.get(tree) == .labeled_stmt) {
+            // A `goto` could jump directly to this label, bypassing prior guards.
+            non_null_established = false;
+        }
+        if (non_null_established) continue;
+        if (isEarlyExitNullGuard(tree, comp, stmt, ptr_param, len_param)) {
+            non_null_established = true;
+            continue;
+        }
+        if (!stmtOnlyUsesLenUnderNonNull(tree, comp, stmt, ptr_param, len_param)) {
+            return false;
+        }
+    }
+    return true;
 }
