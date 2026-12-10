@@ -103,6 +103,11 @@ strict_flex_arrays: StrictFlexArraysLevel,
 /// macros, preserved hex/bin radices, simplified shifts/rem/do-while(0)/null
 /// comparisons, and reduced redundant `@as`/`@bitCast` noise).
 idiomatic: bool,
+/// When true (`-fexport-abi`), preserve C ABI (`export fn` / `export var` /
+/// `export const` with C-compatible parameter types) for external-linkage
+/// definitions even when `-fidiomatic` is enabled, so translated C libraries
+/// can be linked cleanly as C ABI static/shared libraries.
+export_abi: bool,
 
 gpa: mem.Allocator,
 arena: mem.Allocator,
@@ -348,6 +353,7 @@ pub const Options = struct {
     default_init: bool,
     strict_flex_arrays: StrictFlexArraysLevel,
     idiomatic: bool = false,
+    export_abi: bool = false,
 };
 
 pub fn translate(options: Options) mem.Allocator.Error![]u8 {
@@ -370,6 +376,7 @@ pub fn translate(options: Options) mem.Allocator.Error![]u8 {
         .default_init = options.default_init,
         .strict_flex_arrays = options.strict_flex_arrays,
         .idiomatic = options.idiomatic,
+        .export_abi = options.export_abi,
     };
     translator.global_scope.* = Scope.Root.init(&translator);
     defer {
@@ -393,7 +400,14 @@ pub fn translate(options: Options) mem.Allocator.Error![]u8 {
 
     if (translator.idiomatic) {
         try translator.collectRetainedBuiltinMacros();
-        translator.tu_info = try Analysis.TuInfo.analyze(gpa, options.tree, options.comp, options.pp, options.func_bodies);
+        translator.tu_info = try Analysis.TuInfo.analyze(
+            gpa,
+            options.tree,
+            options.comp,
+            options.pp,
+            options.func_bodies,
+            options.export_abi,
+        );
     }
 
     try translator.prepopulateGlobalNameTable();
@@ -1392,7 +1406,10 @@ fn transVarDecl(t: *Translator, scope: *Scope, variable: Node.Variable, decl_nod
 
     const array_ty = variable.qt.get(t.comp, .array);
     var is_const = variable.qt.@"const" or (array_ty != null and array_ty.?.elem.@"const");
-    var is_extern = variable.storage_class == .@"extern";
+    // In C (C99 §6.9.2p1), a file-scope `extern` declaration with an initializer
+    // is an external definition rather than an external import; Zig forbids
+    // initializers on `extern` bindings and exports definitions via `export`.
+    var is_extern = variable.storage_class == .@"extern" and variable.initializer == null;
 
     var self_referential = false;
     const init_node = init: {
@@ -1467,11 +1484,13 @@ fn transVarDecl(t: *Translator, scope: *Scope, variable: Node.Variable, decl_nod
     }
 
     const final_is_const = is_const and !self_referential;
+    const is_external_def = variable.storage_class == .auto or
+        (variable.storage_class == .@"extern" and variable.initializer != null);
     var node = try ZigTag.var_decl.create(t.arena, .{
         .is_pub = toplevel,
         .is_const = final_is_const,
         .is_extern = is_extern,
-        .is_export = toplevel and variable.storage_class == .auto and linkage == .strong,
+        .is_export = toplevel and is_external_def and linkage == .strong,
         .is_threadlocal = variable.thread_local,
         .linksection_string = linksection_string,
         .alignment = t.tree.attr_map.requestedAlignment(decl_node, t.comp) orelse null,
@@ -2349,14 +2368,16 @@ fn typeWasDemotedToOpaque(t: *Translator, qt: QualType) bool {
     return t.opaque_demotes.contains(qt.base(t.comp).qt);
 }
 
+/// Returns true when C arithmetic on `qt` wraps modulo 2^N: unsigned scalar
+/// integers and SIMD vectors of unsigned integers (`__attribute__((vector_size))`).
+/// Signed integers, floats, and pointers do not wrap in C (signed overflow is UB),
+/// while Zig traps on non-wrapping `+`/`-`/`*` over unsigned `@Vector` in
+/// ReleaseSafe unless `+%`/`-%`/`*%` are emitted.
 fn typeHasWrappingOverflow(t: *Translator, qt: QualType) bool {
-    if (t.signedness(qt) == .unsigned) {
-        // unsigned integer overflow wraps around.
-        return true;
-    } else {
-        // float, signed integer, and pointer overflow is undefined behavior.
-        return false;
-    }
+    return switch (qt.base(t.comp).type) {
+        .vector => |vec_ty| t.signedness(vec_ty.elem) == .unsigned,
+        else => t.signedness(qt) == .unsigned,
+    };
 }
 
 /// Signedness of type when translated to Zig.
@@ -2398,7 +2419,7 @@ fn transStmt(t: *Translator, scope: *Scope, stmt: Node.Index) TransError!ZigNode
         .while_stmt => |while_stmt| return t.transWhileStmt(scope, while_stmt),
         .do_while_stmt => |do_while_stmt| return t.transDoWhileStmt(scope, do_while_stmt),
         .for_stmt => |for_stmt| return t.transForStmt(scope, for_stmt),
-        .continue_stmt => return ZigTag.@"continue".init(),
+        .continue_stmt => return t.transContinueStmt(scope),
         .break_stmt => return t.transBreakStmt(scope),
         .typedef => |typedef_decl| {
             assert(!typedef_decl.implicit);
@@ -3336,8 +3357,8 @@ fn matchOptionalPtrCond(t: *const Translator, cond_expr: Node.Index) ?OptPtrCond
 
     const ptr_expr: Node.Index = switch (cur.get(t.tree)) {
         .not_equal_expr => |b| blk: {
-            const lhs_null = Analysis.isNullPointerExpr(t.tree, b.lhs);
-            const rhs_null = Analysis.isNullPointerExpr(t.tree, b.rhs);
+            const lhs_null = Analysis.isNullPointerExpr(t.tree, t.comp, b.lhs);
+            const rhs_null = Analysis.isNullPointerExpr(t.tree, t.comp, b.rhs);
             if (lhs_null == rhs_null) return null;
             break :blk if (rhs_null) b.lhs else b.rhs;
         },
@@ -3662,13 +3683,49 @@ fn tryTransWhileCapture(t: *Translator, scope: *Scope, while_stmt: Node.WhileStm
     });
 }
 
+/// Lowers a C `continue;` statement.
+///
+/// Inside a `for`/`while` loop (`.loop`), emits a plain Zig `continue;`.
+/// Inside a `do { ... } while (cond)` loop (`.do_loop`) whose body is wrapped
+/// in a labeled block so `continue` jumps to `cond` rather than bypassing it,
+/// emits `break :<continue_label>;` and marks the label as used. Enclosing
+/// `switch` / `block` / `condition` scopes are transparently skipped because C
+/// `continue` inside a `switch` targets the nearest enclosing loop.
+fn transContinueStmt(t: *Translator, scope: *Scope) TransError!ZigNode {
+    var cur: ?*Scope = scope;
+    while (cur) |s| : (cur = s.parent) {
+        switch (s.id) {
+            .loop => return ZigTag.@"continue".init(),
+            .do_loop => {
+                const do_loop: *Scope.DoLoop = @fieldParentPtr("base", s);
+                if (do_loop.continue_label) |label| {
+                    do_loop.continue_label_used = true;
+                    return ZigTag.break_label.create(t.arena, .{ .label = label });
+                }
+                return ZigTag.@"continue".init();
+            },
+            .root => break,
+            .block, .condition, .@"switch", .sm_switch => {},
+        }
+    }
+    return ZigTag.@"continue".init();
+}
+
+/// Lowers a C `do { ... } while (cond)` statement.
+///
+/// When no unnested `continue` targets this loop, emits the tidy flat form
+/// `while (true) { <body>; if (!cond) break; }`. When at least one unnested
+/// `continue` (including inside a `switch`, but excluding inner loops) targets
+/// this loop, wraps the body in a uniquely labeled block (`blk: { ... }`) so
+/// each targeting `continue;` becomes `break :blk;` and falls through to
+/// `if (!cond) break;` instead of skipping the termination test.
 fn transDoWhileStmt(t: *Translator, scope: *Scope, do_stmt: Node.DoWhileStmt) TransError!ZigNode {
     if (t.idiomatic and try t.isConstZeroInt(do_stmt.cond)) {
         // C macro wrappers commonly use `do { ... } while (0)` solely for statement
         // grouping. Check this BEFORE translating `do_stmt.cond` so dropped
         // compile-time zero conditions (e.g. `sizeof(__typeof__(x)) - sizeof(...)`)
         // never prematurely skip variable discards.
-        if (!t.stmtHasUnnestedLoopControl(do_stmt.body, false)) {
+        if (!t.stmtHasUnnestedLoopControl(do_stmt.body, false, .break_or_continue)) {
             return switch (do_stmt.body.get(t.tree)) {
                 .compound_stmt => t.transStmt(scope, do_stmt.body),
                 else => t.blockify(scope, do_stmt.body),
@@ -3676,17 +3733,30 @@ fn transDoWhileStmt(t: *Translator, scope: *Scope, do_stmt: Node.DoWhileStmt) Tr
         }
     }
 
-    var loop_scope: Scope = .{
-        .parent = scope,
-        .id = .do_loop,
+    const has_continue = t.stmtHasUnnestedLoopControl(do_stmt.body, false, .continue_only);
+    const continue_label: ?[]const u8 = if (has_continue) blk_lbl: {
+        const bs = try scope.findBlockScope(t);
+        break :blk_lbl try bs.makeLabelName("blk");
+    } else null;
+
+    var loop_scope: Scope.DoLoop = .{
+        .base = .{
+            .parent = scope,
+            .id = .do_loop,
+        },
+        .continue_label = continue_label,
     };
 
     // Translate the body before `do_stmt.cond`: if the body ends in a noreturn
-    // statement, `if (!cond) break;` is never emitted, so `do_stmt.cond` must
-    // not be translated (avoiding premature discard skipping for variables that
-    // only appear in the unreachable condition).
-    var body_node = try t.transStmt(&loop_scope, do_stmt.body);
-    if (body_node.isNoreturn()) {
+    // statement AND no `continue` targeted this loop, `if (!cond) break;` is
+    // unreachable so `do_stmt.cond` must not be translated (avoiding premature
+    // discard skipping for variables that only appear in the unreachable
+    // condition). When `continue_label_used` is true, `break :<label>;` can
+    // exit the body block normally even if its final statement is noreturn
+    // (e.g. `do { if (x) continue; return 1; } while (cond);`), so `cond` IS
+    // reachable and must be emitted.
+    var body_node = try t.transStmt(&loop_scope.base, do_stmt.body);
+    if (!loop_scope.continue_label_used and body_node.isNoreturn()) {
         return ZigTag.while_true.create(t.arena, body_node);
     }
 
@@ -3699,6 +3769,36 @@ fn transDoWhileStmt(t: *Translator, scope: *Scope, do_stmt: Node.DoWhileStmt) Tr
     };
     defer cond_scope.deinit();
     const cond = try t.transBoolExpr(&cond_scope.base, do_stmt.cond);
+    if (loop_scope.continue_label_used) {
+        const label = loop_scope.continue_label.?;
+        const labeled_body = if (body_node.castTag(.block)) |blk| blk_wrap: {
+            if (blk.data.label == null) {
+                blk.data.label = label;
+                break :blk_wrap body_node;
+            }
+            const inner = try t.arena.alloc(ZigNode, 1);
+            inner[0] = body_node;
+            break :blk_wrap try ZigTag.block.create(t.arena, .{ .label = label, .stmts = inner });
+        } else blk_wrap: {
+            const inner = try t.arena.alloc(ZigNode, 1);
+            inner[0] = body_node;
+            break :blk_wrap try ZigTag.block.create(t.arena, .{ .label = label, .stmts = inner });
+        };
+
+        if (cond.tag() == .true_literal) {
+            const outer_stmts = try t.arena.alloc(ZigNode, 1);
+            outer_stmts[0] = labeled_body;
+            const outer_block = try ZigTag.block.create(t.arena, .{ .label = null, .stmts = outer_stmts });
+            return ZigTag.while_true.create(t.arena, outer_block);
+        }
+        const if_not_break = try ZigTag.if_not_break.create(t.arena, cond);
+        const outer_stmts = try t.arena.alloc(ZigNode, 2);
+        outer_stmts[0] = labeled_body;
+        outer_stmts[1] = if_not_break;
+        const outer_block = try ZigTag.block.create(t.arena, .{ .label = null, .stmts = outer_stmts });
+        return ZigTag.while_true.create(t.arena, outer_block);
+    }
+
     if (cond.tag() == .true_literal) {
         const wrapped_body = switch (body_node.tag()) {
             .block, .empty_block, .block_single, .@"if", .if_capture, .@"while", .while_capture, .while_true, .for_range, .@"switch" => body_node,
@@ -4597,10 +4697,11 @@ fn transExpr(t: *Translator, scope: *Scope, expr: Node.Index, used: ResultUsed) 
                 } else sub_expr_node;
 
                 break :res try ZigTag.negate.create(t.arena, to_negate);
-            } else if (t.signedness(operand_qt) == .unsigned) {
-                // use -% x for unsigned integers
+            } else {
+                // Use wrapping negation (`-% x`) for unsigned scalar integers and
+                // unsigned integer vectors so C modulo 2^N negation never traps.
                 break :res try ZigTag.negate_wrap.create(t.arena, try t.transExpr(scope, negate_expr.operand, .used));
-            } else return t.fail(error.UnsupportedTranslation, negate_expr.op_tok, "C negation with non float non integer", .{});
+            }
         },
         .div_expr => |div_expr| res: {
             if (qt.isInt(t.comp) and t.signedness(qt) == .signed) {
@@ -4651,7 +4752,7 @@ fn transExpr(t: *Translator, scope: *Scope, expr: Node.Index, used: ResultUsed) 
                 break :res try t.transPointerArithmeticSignedOp(scope, add_expr, .add);
             }
 
-            if (t.signedness(qt) == .unsigned) {
+            if (t.typeHasWrappingOverflow(qt)) {
                 break :res try t.transBinExpr(scope, add_expr, .add_wrap);
             } else {
                 break :res try t.transBinExpr(scope, add_expr, .add);
@@ -4669,23 +4770,23 @@ fn transExpr(t: *Translator, scope: *Scope, expr: Node.Index, used: ResultUsed) 
 
             if (sub_expr.lhs.qt(t.tree).isPointer(t.comp) and sub_expr.rhs.qt(t.tree).isPointer(t.comp)) {
                 break :res try t.transPtrDiffExpr(scope, sub_expr);
-            } else if (t.signedness(qt) == .unsigned) {
+            } else if (t.typeHasWrappingOverflow(qt)) {
                 break :res try t.transBinExpr(scope, sub_expr, .sub_wrap);
             } else {
                 break :res try t.transBinExpr(scope, sub_expr, .sub);
             }
         },
-        .mul_expr => |mul_expr| if (t.signedness(qt) == .unsigned)
+        .mul_expr => |mul_expr| if (t.typeHasWrappingOverflow(qt))
             try t.transBinExpr(scope, mul_expr, .mul_wrap)
         else
             try t.transBinExpr(scope, mul_expr, .mul),
 
-        .less_than_expr => |lt| try t.transBinExpr(scope, lt, .less_than),
-        .greater_than_expr => |gt| try t.transBinExpr(scope, gt, .greater_than),
-        .less_than_equal_expr => |lte| try t.transBinExpr(scope, lte, .less_than_equal),
-        .greater_than_equal_expr => |gte| try t.transBinExpr(scope, gte, .greater_than_equal),
-        .equal_expr => |equal_expr| try t.transBinExpr(scope, equal_expr, .equal),
-        .not_equal_expr => |not_equal_expr| try t.transBinExpr(scope, not_equal_expr, .not_equal),
+        .less_than_expr => |lt| try t.transCmpExpr(scope, lt, .less_than),
+        .greater_than_expr => |gt| try t.transCmpExpr(scope, gt, .greater_than),
+        .less_than_equal_expr => |lte| try t.transCmpExpr(scope, lte, .less_than_equal),
+        .greater_than_equal_expr => |gte| try t.transCmpExpr(scope, gte, .greater_than_equal),
+        .equal_expr => |equal_expr| try t.transCmpExpr(scope, equal_expr, .equal),
+        .not_equal_expr => |not_equal_expr| try t.transCmpExpr(scope, not_equal_expr, .not_equal),
 
         .bool_and_expr => |bool_and_expr| try t.transBoolBinExpr(scope, bool_and_expr, .@"and"),
         .bool_or_expr => |bool_or_expr| try t.transBoolBinExpr(scope, bool_or_expr, .@"or"),
@@ -4889,9 +4990,15 @@ fn transBoolExpr(t: *Translator, scope: *Scope, expr: Node.Index) TransError!Zig
             .array_to_pointer => {
                 const operand = cast.operand.get(t.tree);
                 if (operand == .string_literal_expr) {
-                    // @intFromPtr("foo") != 0, always true
-                    const str = try t.transStringLiteral(scope, cast.operand, operand.string_literal_expr);
-                    const int_from_ptr = try ZigTag.int_from_ptr.create(t.arena, str);
+                    const lit = operand.string_literal_expr;
+                    // @intFromPtr("foo") != 0, always true; wide/UTF string literals
+                    // translate to named arrays and require `&` before `@intFromPtr`.
+                    const str = try t.transStringLiteral(scope, cast.operand, lit);
+                    const str_ptr = if (lit.kind == .utf8 or lit.kind == .ascii)
+                        str
+                    else
+                        try ZigTag.address_of.create(t.arena, str);
+                    const int_from_ptr = try ZigTag.int_from_ptr.create(t.arena, str_ptr);
                     return ZigTag.not_equal.create(t.arena, .{ .lhs = int_from_ptr, .rhs = ZigTag.zero_literal.init() });
                 }
             },
@@ -5037,7 +5144,26 @@ fn transCastExpr(
         .to_void => {
             return try t.transExpr(scope, cast.operand, used);
         },
-        .null_to_pointer => ZigTag.null_literal.init(),
+        .null_to_pointer => null_to_pointer: {
+            // Aro can fold `(side_effect(), 0)` to `.null_to_pointer` because its
+            // value is 0; evaluate impure operands before yielding `null` so
+            // side effects are never silently dropped.
+            if (!t.isSideEffectFreeConstExpr(cast.operand)) {
+                if (used == .unused) {
+                    return try t.transExpr(scope, cast.operand, .unused);
+                }
+                var block_scope = try Scope.Block.init(t, scope, true);
+                defer block_scope.deinit();
+                const side_effects = try t.transExpr(&block_scope.base, cast.operand, .unused);
+                try block_scope.statements.append(t.gpa, side_effects);
+                try block_scope.statements.append(t.gpa, try ZigTag.break_val.create(t.arena, .{
+                    .label = block_scope.label,
+                    .val = ZigTag.null_literal.init(),
+                }));
+                break :null_to_pointer try block_scope.complete();
+            }
+            break :null_to_pointer ZigTag.null_literal.init();
+        },
         .array_to_pointer => array_to_pointer: {
             const child_qt = dest_qt.childType(t.comp);
 
@@ -5053,7 +5179,7 @@ fn transCastExpr(
                     const casted = if (child_qt.@"const")
                         ref
                     else
-                        try ZigTag.const_cast.create(t.arena, sub_expr_node);
+                        try ZigTag.const_cast.create(t.arena, ref);
 
                     return t.maybeSuppressResult(used, casted);
                 },
@@ -5097,6 +5223,13 @@ fn transCastExpr(
             break :array_to_pointer try ZigTag.ptr_cast.create(t.arena, align_cast);
         },
         .int_to_pointer => int_to_pointer: {
+            // A side-effect-free compile-time zero integer cast to a pointer
+            // (e.g. `(void*)(uintptr_t)0`, `(unsigned char*)Z_NULL`) represents
+            // a null pointer; emitting `null` avoids `@ptrFromInt(0)` which traps
+            // in Zig ReleaseSafe on non-allowzero optional pointers.
+            if (try t.isConstZeroInt(cast.operand)) {
+                break :int_to_pointer ZigTag.null_literal.init();
+            }
             var sub_expr_node = try t.transExpr(scope, cast.operand, .used);
             const operand_qt = cast.operand.qt(t.tree);
             if (t.signedness(operand_qt) == .signed or operand_qt.bitSizeof(t.comp) > t.comp.target.ptrBitWidth()) {
@@ -5153,6 +5286,11 @@ fn transCastExpr(
             break :bool_to_float try ZigTag.float_from_int.create(t.arena, int_from_bool);
         },
         .bool_to_pointer => bool_to_pointer: {
+            if (t.isSideEffectFreeConstExpr(cast.operand)) {
+                if (t.tree.value_map.get(cast.operand)) |val| {
+                    if (val.isZero(t.comp)) break :bool_to_pointer ZigTag.null_literal.init();
+                }
+            }
             const sub_expr_node = try t.transExpr(scope, cast.operand, .used);
             const int_from_bool = try ZigTag.int_from_bool.create(t.arena, sub_expr_node);
             break :bool_to_pointer try ZigTag.ptr_from_int.create(t.arena, int_from_bool);
@@ -5179,7 +5317,7 @@ fn transCastExpr(
             break :pointer_to_int try ZigTag.int_cast.create(t.arena, ptr_node);
         },
         .bitcast => bitcast: {
-            if (t.idiomatic and dest_qt.isPointer(t.comp) and Analysis.isNullPointerExpr(t.tree, cast.operand)) {
+            if (t.idiomatic and dest_qt.isPointer(t.comp) and Analysis.isNullPointerExpr(t.tree, t.comp, cast.operand)) {
                 break :bitcast ZigTag.null_literal.init();
             }
             const sub_expr_node = try t.transPointerCastExpr(scope, cast.operand);
@@ -5223,6 +5361,16 @@ fn transCastExpr(
                 .lhs = union_type,
                 .inits = field_init[0..1],
             });
+        },
+        .vector_splat => vector_splat: {
+            // C scalar comparisons (`x == y`) have integer type `int` in C but
+            // lower to Zig `bool`; convert via `toNonBool` (`@intFromBool`) so
+            // `@splat` receives a scalar compatible with the vector element type.
+            const sub_expr_node = try t.toNonBool(
+                try t.transExpr(scope, cast.operand, .used),
+                cast.operand.qt(t.tree),
+            );
+            break :vector_splat try ZigTag.splat.create(t.arena, sub_expr_node);
         },
         else => return t.fail(error.UnsupportedTranslation, cast.l_paren, "TODO translate {s} cast", .{@tagName(cast.kind)}),
     };
@@ -5374,6 +5522,37 @@ fn markLvalueMutated(t: *const Translator, scope: *Scope, expr: Node.Index) void
     if (scope.getAlias(name)) |mangled_name| {
         scope.skipVariableDiscard(mangled_name, true);
     }
+}
+
+/// Translates a C comparison expression (`==`, `!=`, `<`, `<=`, `>`, `>=`).
+///
+/// For scalar operands, delegates directly to `transBinExpr`. For GCC/Clang
+/// SIMD vector comparisons, C returns an integer vector with all-1s (`-1` for
+/// signed lanes, `~@as(ElemT, 0)` / `maxInt` for unsigned lanes) in true lanes
+/// and `0` in false lanes — NOT Zig's `@Vector(N, bool)`. Lowers vector
+/// comparisons to `@select(ElemT, lhs op rhs, @as(ResVecT, @splat(all_ones)),
+/// @as(ResVecT, @splat(0)))` matching the C AST's result vector type `bin.qt`.
+fn transCmpExpr(t: *Translator, scope: *Scope, bin: Node.Binary, op_id: ZigTag) TransError!ZigNode {
+    const vec_ty = bin.qt.get(t.comp, .vector) orelse return t.transBinExpr(scope, bin, op_id);
+
+    const pred = try t.transBinExpr(scope, bin, op_id);
+    const elem_type = try t.transType(scope, vec_ty.elem, bin.op_tok);
+    const res_vec_type = try t.transType(scope, bin.qt, bin.op_tok);
+
+    const all_ones = if (t.signedness(vec_ty.elem) == .signed)
+        try ZigTag.negate.create(t.arena, ZigTag.one_literal.init())
+    else
+        try ZigTag.bit_not.create(t.arena, try t.createAsNode(elem_type, ZigTag.zero_literal.init()));
+
+    const true_vec = try t.createAsNode(res_vec_type, try ZigTag.splat.create(t.arena, all_ones));
+    const false_vec = try t.createAsNode(res_vec_type, try ZigTag.splat.create(t.arena, ZigTag.zero_literal.init()));
+
+    return ZigTag.select.create(t.arena, .{
+        .element_type = elem_type,
+        .pred = pred,
+        .a = true_vec,
+        .b = false_vec,
+    });
 }
 
 fn transBinExpr(t: *Translator, scope: *Scope, bin: Node.Binary, op_id: ZigTag) TransError!ZigNode {
@@ -6445,7 +6624,7 @@ fn transSliceCallArg(
     is_opt_slice: bool,
 ) TransError!ZigNode {
     // 0. Literal `NULL` targeting `?[]T` -> `null`.
-    if (is_opt_slice and Analysis.isNullPointerExpr(t.tree, arg_p)) {
+    if (is_opt_slice and Analysis.isNullPointerExpr(t.tree, t.comp, arg_p)) {
         return ZigTag.null_literal.init();
     }
 
@@ -7075,6 +7254,17 @@ fn transStructInit(
     return container_init;
 }
 
+/// Translates an element/field initializer expression inside an aggregate
+/// (`array_init_expr`, `struct_init_expr`, `union_init_expr`).
+///
+/// For string literal initializers, constructs an explicit non-sentinel
+/// `array_type` (`[N]T`) directly from `init_qt`'s element type and array
+/// length rather than `transTypeInit` (which produces `[N-1:0]T` that Zig will
+/// not coerce to `[N]T`) or `transType` (which returns `.identifier`/`.typeof`
+/// for `typedef`/`typeof` array aliases and violates `transStringLiteralInitializer`'s
+/// `.array_type` invariant). This ensures `"Jan"` initializing `char[4]` (or a
+/// `typedef char Name4[4]`) pads with a trailing NUL byte to exact `[4]u8`,
+/// while `"Jan"` initializing `char[3]` stays exact `[3]u8`.
 fn transInitializerExpr(
     t: *Translator,
     scope: *Scope,
@@ -7083,7 +7273,11 @@ fn transInitializerExpr(
 ) TransError!ZigNode {
     switch (item.get(t.tree)) {
         .string_literal_expr => |literal| {
-            const array_type = try t.transTypeInit(scope, init_qt, item, literal.literal_tok);
+            const elem_ty = try t.transType(scope, init_qt.childType(t.comp), literal.literal_tok);
+            const array_type = try ZigTag.array_type.create(t.arena, .{
+                .len = init_qt.arrayLen(t.comp).?,
+                .elem_type = elem_ty,
+            });
             return t.transStringLiteralInitializer(item, literal, array_type);
         },
         else => return t.toNonBool(try t.transExprCoercing(scope, item, .used), init_qt),
@@ -7419,149 +7613,10 @@ fn isValidCIntSuffix(suffix: []const u8) bool {
         mem.eql(u8, s, "wbu");
 }
 
-/// Exhaustively verifies that `expr` is a pure compile-time constant expression
-/// with zero side effects (no calls, comma expressions, assignments, inc/dec,
-/// statement expressions, or variable/volatile reads).
-///
-/// Aro may populate `tree.value_map` on expressions whose subexpressions carry
-/// side effects (e.g. `(side_effect(), 0)` or `cond ? a : b`); gating
-/// `constIntValue` with this check guarantees optimizations never delete side effects.
+/// Delegates to `Analysis.isSideEffectFreeConstExpr` so constant folding and
+/// null-pointer recognition share a single exhaustive purity check.
 fn isSideEffectFreeConstExpr(t: *const Translator, expr: Node.Index) bool {
-    return switch (expr.get(t.tree)) {
-        .int_literal,
-        .char_literal,
-        .bool_literal,
-        .nullptr_literal,
-        .enumeration_ref,
-        .builtin_types_compatible_p,
-        => true,
-
-        // `sizeof`/`alignof` of a non-VLA type or pure expression has no side effects.
-        .sizeof_expr, .alignof_expr => |ti| if (ti.expr) |inner|
-            t.isSideEffectFreeConstExpr(inner)
-        else
-            true,
-
-        .paren_expr,
-        .plus_expr,
-        .negate_expr,
-        .bit_not_expr,
-        .bool_not_expr,
-        => |u| t.isSideEffectFreeConstExpr(u.operand),
-
-        .cast => |c| t.isSideEffectFreeConstExpr(c.operand),
-
-        .add_expr,
-        .sub_expr,
-        .mul_expr,
-        .div_expr,
-        .mod_expr,
-        .shl_expr,
-        .shr_expr,
-        .bit_and_expr,
-        .bit_or_expr,
-        .bit_xor_expr,
-        .equal_expr,
-        .not_equal_expr,
-        .less_than_expr,
-        .less_than_equal_expr,
-        .greater_than_expr,
-        .greater_than_equal_expr,
-        .bool_and_expr,
-        .bool_or_expr,
-        => |b| t.isSideEffectFreeConstExpr(b.lhs) and t.isSideEffectFreeConstExpr(b.rhs),
-
-        .cond_expr, .binary_cond_expr, .builtin_choose_expr => |c| t.isSideEffectFreeConstExpr(c.cond) and
-            t.isSideEffectFreeConstExpr(c.then_expr) and
-            t.isSideEffectFreeConstExpr(c.else_expr),
-
-        .generic_expr => |g| t.isSideEffectFreeConstExpr(g.chosen),
-        .generic_association_expr => |g| t.isSideEffectFreeConstExpr(g.expr),
-        .generic_default_expr => |g| t.isSideEffectFreeConstExpr(g.expr),
-
-        // Explicitly reject comma, statement expressions, calls, assignments,
-        // inc/dec, variable/memory accesses, and all non-constant AST forms.
-        .comma_expr,
-        .stmt_expr,
-        .call_expr,
-        .builtin_call_expr,
-        .builtin_ref,
-        .builtin_convertvector,
-        .builtin_shufflevector,
-        .builtin_va_arg_pack,
-        .builtin_va_arg_pack_len,
-        .assign_expr,
-        .mul_assign_expr,
-        .div_assign_expr,
-        .mod_assign_expr,
-        .add_assign_expr,
-        .sub_assign_expr,
-        .shl_assign_expr,
-        .shr_assign_expr,
-        .bit_and_assign_expr,
-        .bit_xor_assign_expr,
-        .bit_or_assign_expr,
-        .compound_assign_dummy_expr,
-        .cond_dummy_expr,
-        .addr_of_expr,
-        .deref_expr,
-        .pre_inc_expr,
-        .pre_dec_expr,
-        .post_inc_expr,
-        .post_dec_expr,
-        .imag_expr,
-        .real_expr,
-        .addr_of_label,
-        .array_access_expr,
-        .member_access_expr,
-        .member_access_ptr_expr,
-        .decl_ref_expr,
-        .float_literal,
-        .string_literal_expr,
-        .imaginary_literal,
-        .compound_literal_expr,
-        .array_init_expr,
-        .struct_init_expr,
-        .union_init_expr,
-        .array_filler_expr,
-        .default_init_expr,
-        .empty_decl,
-        .static_assert,
-        .function,
-        .param,
-        .variable,
-        .typedef,
-        .global_asm,
-        .struct_decl,
-        .union_decl,
-        .enum_decl,
-        .struct_forward_decl,
-        .union_forward_decl,
-        .enum_forward_decl,
-        .enum_field,
-        .record_field,
-        .labeled_stmt,
-        .compound_stmt,
-        .if_stmt,
-        .switch_stmt,
-        .case_stmt,
-        .default_stmt,
-        .while_stmt,
-        .do_while_stmt,
-        .for_stmt,
-        .goto_stmt,
-        .computed_goto_stmt,
-        .continue_stmt,
-        .break_stmt,
-        .null_stmt,
-        .return_stmt,
-        .asm_stmt,
-        .decl_stmt,
-        .codegen_diagnostic,
-        .alignas_type,
-        .identifier_arg,
-        => false,
-    };
+    return Analysis.isSideEffectFreeConstExpr(t.tree, expr);
 }
 
 /// Returns Aro's compile-time integer value for `expr` if and only if `expr` is
@@ -7614,9 +7669,18 @@ fn isStrictlyPositiveConstInt(t: *const Translator, expr: Node.Index) Error!bool
     return big.positive and !big.eqlZero();
 }
 
+/// Selects which unnested loop-control statements `stmtHasUnnestedLoopControl`
+/// searches for: `.break_or_continue` (for unwrapping `do { ... } while (0)`)
+/// or `.continue_only` (for determining whether a `do { ... } while (cond)`
+/// loop needs a labeled body block so `continue;` evaluates `cond`).
+const LoopControlFilter = enum {
+    break_or_continue,
+    continue_only,
+};
+
 /// Exhaustively scans a C statement/expression subtree to determine whether it
-/// contains any `break` or `continue` that targets an enclosing
-/// `do { ... } while (0)` loop.
+/// contains any unnested `break` and/or `continue` (selected by `filter`) that
+/// targets an enclosing `do-while` loop.
 ///
 /// Inner loops (`while`, `do`, `for`) capture both `break` and `continue` within
 /// their bodies. A `switch` captures `break` (`in_switch = true`) but NOT
@@ -7624,64 +7688,69 @@ fn isStrictlyPositiveConstInt(t: *const Translator, expr: Node.Index) Error!bool
 /// All expression forms (including `__builtin_*` calls, compound literals,
 /// container initializers, and `_Generic`) are walked exhaustively so GNU
 /// statement expressions (`({ ... })`) can never hide loop control flow.
-fn stmtHasUnnestedLoopControl(t: *const Translator, node: Node.Index, in_switch: bool) bool {
+fn stmtHasUnnestedLoopControl(
+    t: *const Translator,
+    node: Node.Index,
+    in_switch: bool,
+    filter: LoopControlFilter,
+) bool {
     switch (node.get(t.tree)) {
-        .break_stmt => return !in_switch,
+        .break_stmt => return filter == .break_or_continue and !in_switch,
         .continue_stmt => return true,
 
         // Inner loop bodies capture both `break` and `continue`; only their
         // pre-body/condition expressions could contain a GNU stmt_expr targeting
         // the outer loop.
-        .while_stmt => |w| return t.stmtHasUnnestedLoopControl(w.cond, in_switch),
-        .do_while_stmt => |d| return t.stmtHasUnnestedLoopControl(d.cond, in_switch),
+        .while_stmt => |w| return t.stmtHasUnnestedLoopControl(w.cond, in_switch, filter),
+        .do_while_stmt => |d| return t.stmtHasUnnestedLoopControl(d.cond, in_switch, filter),
         .for_stmt => |f| {
-            if (f.init) |init_node| if (t.stmtHasUnnestedLoopControl(init_node, in_switch)) return true;
-            if (f.cond) |c| if (t.stmtHasUnnestedLoopControl(c, in_switch)) return true;
-            if (f.incr) |inc| if (t.stmtHasUnnestedLoopControl(inc, in_switch)) return true;
+            if (f.init) |init_node| if (t.stmtHasUnnestedLoopControl(init_node, in_switch, filter)) return true;
+            if (f.cond) |c| if (t.stmtHasUnnestedLoopControl(c, in_switch, filter)) return true;
+            if (f.incr) |inc| if (t.stmtHasUnnestedLoopControl(inc, in_switch, filter)) return true;
             return false;
         },
 
         // A switch captures `break`, but `continue` still targets the enclosing loop.
         .switch_stmt => |s| {
-            if (t.stmtHasUnnestedLoopControl(s.cond, in_switch)) return true;
-            return t.stmtHasUnnestedLoopControl(s.body, true);
+            if (t.stmtHasUnnestedLoopControl(s.cond, in_switch, filter)) return true;
+            return t.stmtHasUnnestedLoopControl(s.body, true, filter);
         },
 
         .compound_stmt => |c| {
             for (c.body) |stmt| {
-                if (t.stmtHasUnnestedLoopControl(stmt, in_switch)) return true;
+                if (t.stmtHasUnnestedLoopControl(stmt, in_switch, filter)) return true;
             }
             return false;
         },
         .if_stmt => |if_s| {
-            if (t.stmtHasUnnestedLoopControl(if_s.cond, in_switch)) return true;
-            if (t.stmtHasUnnestedLoopControl(if_s.then_body, in_switch)) return true;
+            if (t.stmtHasUnnestedLoopControl(if_s.cond, in_switch, filter)) return true;
+            if (t.stmtHasUnnestedLoopControl(if_s.then_body, in_switch, filter)) return true;
             if (if_s.else_body) |eb| {
-                if (t.stmtHasUnnestedLoopControl(eb, in_switch)) return true;
+                if (t.stmtHasUnnestedLoopControl(eb, in_switch, filter)) return true;
             }
             return false;
         },
-        .labeled_stmt => |l| return t.stmtHasUnnestedLoopControl(l.body, in_switch),
-        .case_stmt => |c| return t.stmtHasUnnestedLoopControl(c.body, in_switch),
-        .default_stmt => |d| return t.stmtHasUnnestedLoopControl(d.body, in_switch),
+        .labeled_stmt => |l| return t.stmtHasUnnestedLoopControl(l.body, in_switch, filter),
+        .case_stmt => |c| return t.stmtHasUnnestedLoopControl(c.body, in_switch, filter),
+        .default_stmt => |d| return t.stmtHasUnnestedLoopControl(d.body, in_switch, filter),
         .decl_stmt => |ds| {
             for (ds.decls) |d| {
-                if (t.stmtHasUnnestedLoopControl(d, in_switch)) return true;
+                if (t.stmtHasUnnestedLoopControl(d, in_switch, filter)) return true;
             }
             return false;
         },
         .variable => |v| {
             if (v.initializer) |init_expr| {
-                return t.stmtHasUnnestedLoopControl(init_expr, in_switch);
+                return t.stmtHasUnnestedLoopControl(init_expr, in_switch, filter);
             }
             return false;
         },
         .return_stmt => |r| switch (r.operand) {
-            .expr => |e| return t.stmtHasUnnestedLoopControl(e, in_switch),
+            .expr => |e| return t.stmtHasUnnestedLoopControl(e, in_switch, filter),
             .implicit, .none => return false,
         },
-        .computed_goto_stmt => |g| return t.stmtHasUnnestedLoopControl(g.expr, in_switch),
-        .stmt_expr => |se| return t.stmtHasUnnestedLoopControl(se.operand, in_switch),
+        .computed_goto_stmt => |g| return t.stmtHasUnnestedLoopControl(g.expr, in_switch, filter),
+        .stmt_expr => |se| return t.stmtHasUnnestedLoopControl(se.operand, in_switch, filter),
 
         // Unary expressions that can wrap a GNU `stmt_expr`.
         .paren_expr,
@@ -7700,10 +7769,10 @@ fn stmtHasUnnestedLoopControl(t: *const Translator, node: Node.Index, in_switch:
         .imaginary_literal,
         .compound_assign_dummy_expr,
         .cond_dummy_expr,
-        => |u| return t.stmtHasUnnestedLoopControl(u.operand, in_switch),
-        .cast => |c| return t.stmtHasUnnestedLoopControl(c.operand, in_switch),
-        .builtin_convertvector => |cv| return t.stmtHasUnnestedLoopControl(cv.operand, in_switch),
-        .compound_literal_expr => |cl| return t.stmtHasUnnestedLoopControl(cl.initializer, in_switch),
+        => |u| return t.stmtHasUnnestedLoopControl(u.operand, in_switch, filter),
+        .cast => |c| return t.stmtHasUnnestedLoopControl(c.operand, in_switch, filter),
+        .builtin_convertvector => |cv| return t.stmtHasUnnestedLoopControl(cv.operand, in_switch, filter),
+        .compound_literal_expr => |cl| return t.stmtHasUnnestedLoopControl(cl.initializer, in_switch, filter),
 
         // Binary expressions.
         .assign_expr,
@@ -7736,54 +7805,54 @@ fn stmtHasUnnestedLoopControl(t: *const Translator, node: Node.Index, in_switch:
         .mul_expr,
         .div_expr,
         .mod_expr,
-        => |b| return t.stmtHasUnnestedLoopControl(b.lhs, in_switch) or
-            t.stmtHasUnnestedLoopControl(b.rhs, in_switch),
+        => |b| return t.stmtHasUnnestedLoopControl(b.lhs, in_switch, filter) or
+            t.stmtHasUnnestedLoopControl(b.rhs, in_switch, filter),
 
-        .cond_expr, .binary_cond_expr, .builtin_choose_expr => |c| return t.stmtHasUnnestedLoopControl(c.cond, in_switch) or
-            t.stmtHasUnnestedLoopControl(c.then_expr, in_switch) or
-            t.stmtHasUnnestedLoopControl(c.else_expr, in_switch),
+        .cond_expr, .binary_cond_expr, .builtin_choose_expr => |c| return t.stmtHasUnnestedLoopControl(c.cond, in_switch, filter) or
+            t.stmtHasUnnestedLoopControl(c.then_expr, in_switch, filter) or
+            t.stmtHasUnnestedLoopControl(c.else_expr, in_switch, filter),
 
         .call_expr => |call| {
-            if (t.stmtHasUnnestedLoopControl(call.callee, in_switch)) return true;
+            if (t.stmtHasUnnestedLoopControl(call.callee, in_switch, filter)) return true;
             for (call.args) |arg| {
-                if (t.stmtHasUnnestedLoopControl(arg, in_switch)) return true;
+                if (t.stmtHasUnnestedLoopControl(arg, in_switch, filter)) return true;
             }
             return false;
         },
         .builtin_call_expr => |call| {
             for (call.args) |arg| {
-                if (t.stmtHasUnnestedLoopControl(arg, in_switch)) return true;
+                if (t.stmtHasUnnestedLoopControl(arg, in_switch, filter)) return true;
             }
             return false;
         },
         .builtin_shufflevector => |sv| {
-            if (t.stmtHasUnnestedLoopControl(sv.lhs, in_switch)) return true;
-            if (t.stmtHasUnnestedLoopControl(sv.rhs, in_switch)) return true;
+            if (t.stmtHasUnnestedLoopControl(sv.lhs, in_switch, filter)) return true;
+            if (t.stmtHasUnnestedLoopControl(sv.rhs, in_switch, filter)) return true;
             for (sv.indexes) |idx| {
-                if (t.stmtHasUnnestedLoopControl(idx, in_switch)) return true;
+                if (t.stmtHasUnnestedLoopControl(idx, in_switch, filter)) return true;
             }
             return false;
         },
-        .array_access_expr => |aa| return t.stmtHasUnnestedLoopControl(aa.base, in_switch) or
-            t.stmtHasUnnestedLoopControl(aa.index, in_switch),
-        .member_access_expr, .member_access_ptr_expr => |ma| return t.stmtHasUnnestedLoopControl(ma.base, in_switch),
+        .array_access_expr => |aa| return t.stmtHasUnnestedLoopControl(aa.base, in_switch, filter) or
+            t.stmtHasUnnestedLoopControl(aa.index, in_switch, filter),
+        .member_access_expr, .member_access_ptr_expr => |ma| return t.stmtHasUnnestedLoopControl(ma.base, in_switch, filter),
         .array_init_expr, .struct_init_expr => |ci| {
             for (ci.items) |item| {
-                if (t.stmtHasUnnestedLoopControl(item, in_switch)) return true;
+                if (t.stmtHasUnnestedLoopControl(item, in_switch, filter)) return true;
             }
             return false;
         },
         .union_init_expr => |ui| {
             if (ui.initializer) |init_expr| {
-                return t.stmtHasUnnestedLoopControl(init_expr, in_switch);
+                return t.stmtHasUnnestedLoopControl(init_expr, in_switch, filter);
             }
             return false;
         },
-        .generic_expr => |g| return t.stmtHasUnnestedLoopControl(g.chosen, in_switch),
-        .generic_association_expr => |g| return t.stmtHasUnnestedLoopControl(g.expr, in_switch),
-        .generic_default_expr => |g| return t.stmtHasUnnestedLoopControl(g.expr, in_switch),
+        .generic_expr => |g| return t.stmtHasUnnestedLoopControl(g.chosen, in_switch, filter),
+        .generic_association_expr => |g| return t.stmtHasUnnestedLoopControl(g.expr, in_switch, filter),
+        .generic_default_expr => |g| return t.stmtHasUnnestedLoopControl(g.expr, in_switch, filter),
         .sizeof_expr, .alignof_expr => |ti| {
-            if (ti.expr) |inner| return t.stmtHasUnnestedLoopControl(inner, in_switch);
+            if (ti.expr) |inner| return t.stmtHasUnnestedLoopControl(inner, in_switch, filter);
             return false;
         },
 
@@ -7969,23 +8038,10 @@ fn unwrapSafeUnsignedPromotion(
     }
 }
 
-/// Returns true if `expr` is a C null pointer constant (`nullptr`, `(void*)0`,
-/// `NULL`, or `0` implicitly converted to a pointer), possibly wrapped in
-/// parentheses or pointer no-op/bitcast conversions.
+/// Delegates to `Analysis.isNullPointerExpr` so analysis and lowering never
+/// diverge on which expressions are pure C null pointer constants.
 fn isNullPointerExpr(t: *const Translator, expr: Node.Index) bool {
-    var cur = expr;
-    while (true) {
-        switch (cur.get(t.tree)) {
-            .nullptr_literal => return true,
-            .paren_expr => |p| cur = p.operand,
-            .cast => |c| switch (c.kind) {
-                .null_to_pointer => return true,
-                .no_op, .bitcast => cur = c.operand,
-                else => return false,
-            },
-            else => return false,
-        }
-    }
+    return Analysis.isNullPointerExpr(t.tree, t.comp, expr);
 }
 
 /// Unwraps implicit pointer-to-pointer casts (such as `const struct Node *` ->
@@ -9402,6 +9458,41 @@ fn transMemsetByteValue(t: *Translator, scope: *Scope, c_expr: Node.Index) Trans
     return t.createAsNode(u8_ty, try ZigTag.truncate.create(t.arena, c_node));
 }
 
+/// Returns true when a stdlib pointer argument (`memcpy`/`memmove`/`memset`)
+/// translates to a Zig pointer that can be `null` at runtime: either an optional
+/// pointer (`?[*]T`, `?[]T`) or a C pointer (`[*c]T`) that is NOT a guaranteed
+/// non-null fixed-size array decay, string literal, or address-of expression.
+///
+/// Slicing a null `[*c]T` (`p[0..0]`) or unwrapping a null optional (`p.?[0..0]`)
+/// traps in Zig ReleaseSafe even when the length is `0`, so lifted builtins
+/// must be guarded with `if (len != 0)` unless `len` is statically known `> 0`.
+fn isNullableStdlibPtrArg(t: *const Translator, ptr_expr: Node.Index, pk: Analysis.PtrKind) bool {
+    switch (pk) {
+        .opt_many_ptr, .opt_slice_ptr => return true,
+        .many_ptr, .slice_ptr, .single_ptr, .opt_single_ptr, .slice_len_omitted => return false,
+        .c_ptr => {},
+    }
+    var cur = ptr_expr;
+    while (true) {
+        switch (cur.get(t.tree)) {
+            .paren_expr => |p| cur = p.operand,
+            .cast => |c| switch (c.kind) {
+                .no_op => if (c.implicit) {
+                    cur = c.operand;
+                } else return true,
+                .array_to_pointer => {
+                    if (t.isStringLiteralExpr(c.operand)) return false;
+                    if (c.operand.qt(t.tree).arrayLen(t.comp) != null) return false;
+                    return true;
+                },
+                else => return true,
+            },
+            .addr_of_expr => return false,
+            else => return true,
+        }
+    }
+}
+
 /// Lifts extern C `memcpy`, `memmove`, `memset` (when result is unused) and
 /// `strlen` calls into Zig builtins (`@memcpy`, `@memmove`, `@memset`) and
 /// `std.mem.len` in idiomatic mode.
@@ -9433,13 +9524,16 @@ fn maybeTransStdlibCall(
 
             const dst_opt = dst_pk == .opt_many_ptr or dst_pk == .opt_slice_ptr;
             const src_opt = src_pk == .opt_many_ptr or src_pk == .opt_slice_ptr;
-            const needs_opt_guard = dst_opt or src_opt;
+            const dst_nullable = t.isNullableStdlibPtrArg(dst_bp.?.expr, dst_pk);
+            const src_nullable = t.isNullableStdlibPtrArg(src_bp.?.expr, src_pk);
+            const len_known_nonzero = if (Analysis.evalConstU64(t.tree, t.comp, call.args[2])) |k| k > 0 else false;
+            const needs_zero_guard = (dst_nullable or src_nullable) and !len_known_nonzero;
             const dst_shortcut = t.isPairedSliceShortcut(dst_bp.?.expr, call.args[2]);
             const src_shortcut = t.isPairedSliceShortcut(src_bp.?.expr, call.args[2]);
-            const len_uses: u32 = @as(u32, @intFromBool(!dst_shortcut)) + @as(u32, @intFromBool(!src_shortcut)) + @as(u32, @intFromBool(needs_opt_guard));
+            const len_uses: u32 = @as(u32, @intFromBool(!dst_shortcut)) + @as(u32, @intFromBool(!src_shortcut)) + @as(u32, @intFromBool(needs_zero_guard));
             const hoist_len = len_uses > 1 and !t.isPureSimpleLenExpr(call.args[2]);
-            const hoist_dst = needs_opt_guard and !t.isPureSimplePtrExpr(dst_bp.?.expr);
-            const hoist_src = needs_opt_guard and !t.isPureSimplePtrExpr(src_bp.?.expr);
+            const hoist_dst = needs_zero_guard and !t.isPureSimplePtrExpr(dst_bp.?.expr);
+            const hoist_src = needs_zero_guard and !t.isPureSimplePtrExpr(src_bp.?.expr);
             const builtin_tag: ZigTag = if (std_fn == .memcpy) .memcpy_builtin else .memmove_builtin;
 
             if (hoist_len or hoist_dst or hoist_src) {
@@ -9477,7 +9571,7 @@ fn maybeTransStdlibCall(
                     ((try t.transStdlibSliceArg(&block_scope.base, src_bp.?.expr, call.args[2], len_node, false)) orelse return null).slice;
 
                 const op_node = try t.createBinOpNode(builtin_tag, dst_slice, src_slice);
-                if (needs_opt_guard) {
+                if (needs_zero_guard) {
                     const cond = try t.createBinOpNode(.not_equal, len_node, ZigTag.zero_literal.init());
                     try block_scope.statements.append(t.gpa, try ZigTag.@"if".create(t.arena, .{ .cond = cond, .then = op_node, .@"else" = null }));
                 } else {
@@ -9490,7 +9584,7 @@ fn maybeTransStdlibCall(
             const dst_res = (try t.transStdlibSliceArg(scope, dst_bp.?.expr, call.args[2], len_node, true)) orelse return null;
             const src_res = (try t.transStdlibSliceArg(scope, src_bp.?.expr, call.args[2], len_node, false)) orelse return null;
             const op_node = try t.createBinOpNode(builtin_tag, dst_res.slice, src_res.slice);
-            if (dst_res.is_opt or src_res.is_opt) {
+            if (needs_zero_guard) {
                 const cond = try t.createBinOpNode(.not_equal, len_node, ZigTag.zero_literal.init());
                 return try ZigTag.@"if".create(t.arena, .{ .cond = cond, .then = op_node, .@"else" = null });
             }
@@ -9507,11 +9601,14 @@ fn maybeTransStdlibCall(
             }
 
             const dst_opt = dst_pk == .opt_many_ptr or dst_pk == .opt_slice_ptr;
+            const dst_nullable = t.isNullableStdlibPtrArg(dst_bp.expr, dst_pk);
+            const len_known_nonzero = if (Analysis.evalConstU64(t.tree, t.comp, call.args[2])) |k| k > 0 else false;
+            const needs_zero_guard = dst_nullable and !len_known_nonzero;
             const dst_shortcut = t.isPairedSliceShortcut(dst_bp.expr, call.args[2]);
-            const len_uses: u32 = @as(u32, @intFromBool(!dst_shortcut)) + @as(u32, @intFromBool(dst_opt));
+            const len_uses: u32 = @as(u32, @intFromBool(!dst_shortcut)) + @as(u32, @intFromBool(needs_zero_guard));
             const hoist_len = len_uses > 1 and !t.isPureSimpleLenExpr(call.args[2]);
-            const hoist_dst = dst_opt and !t.isPureSimplePtrExpr(dst_bp.expr);
-            const hoist_fill = dst_opt and !t.isPureSimpleLenExpr(call.args[1]);
+            const hoist_dst = needs_zero_guard and !t.isPureSimplePtrExpr(dst_bp.expr);
+            const hoist_fill = needs_zero_guard and !t.isPureSimpleLenExpr(call.args[1]);
 
             if (hoist_len or hoist_dst or hoist_fill) {
                 var block_scope = try Scope.Block.init(t, scope, false);
@@ -9544,7 +9641,7 @@ fn maybeTransStdlibCall(
                     ((try t.transStdlibSliceArg(&block_scope.base, dst_bp.expr, call.args[2], len_node, true)) orelse return null).slice;
 
                 const op_node = try t.createBinOpNode(.memset_builtin, dst_slice, fill_node);
-                if (dst_opt) {
+                if (needs_zero_guard) {
                     const cond = try t.createBinOpNode(.not_equal, len_node, ZigTag.zero_literal.init());
                     try block_scope.statements.append(t.gpa, try ZigTag.@"if".create(t.arena, .{ .cond = cond, .then = op_node, .@"else" = null }));
                 } else {
@@ -9557,7 +9654,7 @@ fn maybeTransStdlibCall(
             const len_node = try t.transStdlibLenNode(scope, call.args[2]);
             const dst_res = (try t.transStdlibSliceArg(scope, dst_bp.expr, call.args[2], len_node, true)) orelse return null;
             const op_node = try t.createBinOpNode(.memset_builtin, dst_res.slice, fill_node);
-            if (dst_res.is_opt) {
+            if (needs_zero_guard) {
                 const cond = try t.createBinOpNode(.not_equal, len_node, ZigTag.zero_literal.init());
                 return try ZigTag.@"if".create(t.arena, .{ .cond = cond, .then = op_node, .@"else" = null });
             }
@@ -9565,7 +9662,7 @@ fn maybeTransStdlibCall(
         },
         .strlen => {
             if (call.args.len != 1) return null;
-            if (Analysis.isNullPointerExpr(t.tree, call.args[0])) return null;
+            if (Analysis.isNullPointerExpr(t.tree, t.comp, call.args[0])) return null;
             const pk = t.getExprPtrKind(call.args[0]);
             // Zig's `std.mem.len` requires a sentinel-terminated or `[*c]` pointer
             // (`[*c]const u8`, `[*:0]const u8`, `*[N:0]const u8` string literal).
@@ -9766,7 +9863,9 @@ fn maybeTransTypedMemCopy(
 
     const dst_opt = dst_pk == .opt_many_ptr or dst_pk == .opt_slice_ptr;
     const src_opt = src_pk == .opt_many_ptr or src_pk == .opt_slice_ptr;
-    const needs_opt_guard = dst_opt or src_opt;
+    const dst_nullable = t.isNullableStdlibPtrArg(dst_tp.expr, dst_pk);
+    const src_nullable = t.isNullableStdlibPtrArg(src_tp.expr, src_pk);
+    const needs_zero_guard = dst_nullable or src_nullable;
     const builtin_tag: ZigTag = if (is_memmove) .memmove_builtin else .memcpy_builtin;
 
     switch (elem_count) {
@@ -9777,8 +9876,10 @@ fn maybeTransTypedMemCopy(
                 .expr => unreachable,
             };
             const len_node = try t.createNumberNode(count);
-            const hoist_dst = needs_opt_guard and !t.isPureSimplePtrExpr(dst_tp.expr);
-            const hoist_src = needs_opt_guard and !t.isPureSimplePtrExpr(src_tp.expr);
+            // `matchTypedByteCount` guarantees `count >= 1`, so no zero-length
+            // guard is needed here; only hoist non-pure optional pointers if needed.
+            const hoist_dst = (dst_opt or src_opt) and !t.isPureSimplePtrExpr(dst_tp.expr);
+            const hoist_src = (dst_opt or src_opt) and !t.isPureSimplePtrExpr(src_tp.expr);
             if (hoist_dst or hoist_src) {
                 var block_scope = try Scope.Block.init(t, scope, false);
                 defer block_scope.deinit();
@@ -9802,12 +9903,14 @@ fn maybeTransTypedMemCopy(
             return try t.createBinOpNode(builtin_tag, dst_res.slice, src_res.slice);
         },
         .expr => |count_expr| {
+            const count_known_nonzero = if (Analysis.evalConstU64(t.tree, t.comp, count_expr)) |k| k > 0 else false;
+            const guard_zero = needs_zero_guard and !count_known_nonzero;
             const dst_shortcut = t.isPairedSliceShortcut(dst_tp.expr, count_expr);
             const src_shortcut = t.isPairedSliceShortcut(src_tp.expr, count_expr);
-            const len_uses: u32 = @as(u32, @intFromBool(!dst_shortcut)) + @as(u32, @intFromBool(!src_shortcut)) + @as(u32, @intFromBool(needs_opt_guard));
+            const len_uses: u32 = @as(u32, @intFromBool(!dst_shortcut)) + @as(u32, @intFromBool(!src_shortcut)) + @as(u32, @intFromBool(guard_zero));
             const hoist_len = len_uses > 1 and !t.isPureSimpleLenExpr(count_expr);
-            const hoist_dst = needs_opt_guard and !t.isPureSimplePtrExpr(dst_tp.expr);
-            const hoist_src = needs_opt_guard and !t.isPureSimplePtrExpr(src_tp.expr);
+            const hoist_dst = guard_zero and !t.isPureSimplePtrExpr(dst_tp.expr);
+            const hoist_src = guard_zero and !t.isPureSimplePtrExpr(src_tp.expr);
 
             if (hoist_len or hoist_dst or hoist_src) {
                 var block_scope = try Scope.Block.init(t, scope, false);
@@ -9844,7 +9947,7 @@ fn maybeTransTypedMemCopy(
                     ((try t.transStdlibSliceArg(&block_scope.base, src_tp.expr, count_expr, len_node, false)) orelse return null).slice;
 
                 const op_node = try t.createBinOpNode(builtin_tag, dst_slice, src_slice);
-                if (needs_opt_guard) {
+                if (guard_zero) {
                     const cond = try t.createBinOpNode(.not_equal, len_node, ZigTag.zero_literal.init());
                     try block_scope.statements.append(t.gpa, try ZigTag.@"if".create(t.arena, .{ .cond = cond, .then = op_node, .@"else" = null }));
                 } else {
@@ -9857,7 +9960,7 @@ fn maybeTransTypedMemCopy(
             const dst_res = (try t.transStdlibSliceArg(scope, dst_tp.expr, count_expr, len_node, true)) orelse return null;
             const src_res = (try t.transStdlibSliceArg(scope, src_tp.expr, count_expr, len_node, false)) orelse return null;
             const op_node = try t.createBinOpNode(builtin_tag, dst_res.slice, src_res.slice);
-            if (dst_res.is_opt or src_res.is_opt) {
+            if (guard_zero) {
                 const cond = try t.createBinOpNode(.not_equal, len_node, ZigTag.zero_literal.init());
                 return try ZigTag.@"if".create(t.arena, .{ .cond = cond, .then = op_node, .@"else" = null });
             }
@@ -9897,15 +10000,18 @@ fn maybeTransMemcmpZero(
     if (a_pk == .single_ptr or a_pk == .opt_single_ptr or
         b_pk == .single_ptr or b_pk == .opt_single_ptr) return null;
 
-    const a_opt = a_pk == .opt_many_ptr;
-    const b_opt = b_pk == .opt_many_ptr;
-    const needs_opt_guard = a_opt or b_opt;
+    const a_opt = a_pk == .opt_many_ptr or a_pk == .opt_slice_ptr;
+    const b_opt = b_pk == .opt_many_ptr or b_pk == .opt_slice_ptr;
+    const a_nullable = t.isNullableStdlibPtrArg(mc.a.expr, a_pk);
+    const b_nullable = t.isNullableStdlibPtrArg(mc.b.expr, b_pk);
+    const len_known_nonzero = if (Analysis.evalConstU64(t.tree, t.comp, mc.len_expr)) |k| k > 0 else false;
+    const needs_zero_guard = (a_nullable or b_nullable) and !len_known_nonzero;
     const a_shortcut = t.isPairedSliceShortcut(mc.a.expr, mc.len_expr);
     const b_shortcut = t.isPairedSliceShortcut(mc.b.expr, mc.len_expr);
-    const len_uses: u32 = @as(u32, @intFromBool(!a_shortcut)) + @as(u32, @intFromBool(!b_shortcut)) + @as(u32, @intFromBool(needs_opt_guard));
+    const len_uses: u32 = @as(u32, @intFromBool(!a_shortcut)) + @as(u32, @intFromBool(!b_shortcut)) + @as(u32, @intFromBool(needs_zero_guard));
     const hoist_len = len_uses > 1 and !t.isPureSimpleLenExpr(mc.len_expr);
-    const hoist_a = needs_opt_guard and !t.isPureSimplePtrExpr(mc.a.expr);
-    const hoist_b = needs_opt_guard and !t.isPureSimplePtrExpr(mc.b.expr);
+    const hoist_a = needs_zero_guard and !t.isPureSimplePtrExpr(mc.a.expr);
+    const hoist_b = needs_zero_guard and !t.isPureSimplePtrExpr(mc.b.expr);
     const use_inline = t.isStdNameShadowed(scope);
 
     if (hoist_len or hoist_a or hoist_b) {
@@ -9951,7 +10057,7 @@ fn maybeTransMemcmpZero(
             .args = eql_args,
             .use_inline_import = use_inline,
         });
-        const cmp_val = if (needs_opt_guard) blk_opt: {
+        const cmp_val = if (needs_zero_guard) blk_opt: {
             const eq_cond = try t.createBinOpNode(.equal, len_node, ZigTag.zero_literal.init());
             break :blk_opt try ZigTag.@"if".create(t.arena, .{
                 .cond = eq_cond,
@@ -9979,7 +10085,7 @@ fn maybeTransMemcmpZero(
         .args = eql_args,
         .use_inline_import = use_inline,
     });
-    const res_bool = if (a_res.is_opt or b_res.is_opt) blk_opt: {
+    const res_bool = if (needs_zero_guard) blk_opt: {
         const eq_cond = try t.createBinOpNode(.equal, len_node, ZigTag.zero_literal.init());
         break :blk_opt try ZigTag.@"if".create(t.arena, .{
             .cond = eq_cond,

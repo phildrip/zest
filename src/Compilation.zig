@@ -173,6 +173,10 @@ link_depfile: ?[]const u8,
 disable_c_depfile: bool,
 /// When true, `translate-c` emits cleaner, more idiomatic Zig code (`-fidiomatic`).
 translate_c_idiomatic: bool,
+/// When true, `translate-c` preserves C ABI symbol exports (`export fn` /
+/// `export var` / `export const`) for external-linkage C definitions even under
+/// `-fidiomatic` (`-fexport-abi`).
+translate_c_export_abi: bool,
 stack_report: bool,
 debug_compiler_runtime_libs: ?std.lang.Optimize,
 debug_compile_errors: bool,
@@ -1536,6 +1540,7 @@ pub const CreateOptions = struct {
     build_id: ?std.zig.BuildId = null,
     disable_c_depfile: bool = false,
     translate_c_idiomatic: bool = false,
+    translate_c_export_abi: bool = false,
     linker_z_nodelete: bool = false,
     linker_z_notext: bool = false,
     linker_z_defs: bool = false,
@@ -2135,6 +2140,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             .verbose_link = options.verbose_link,
             .disable_c_depfile = options.disable_c_depfile,
             .translate_c_idiomatic = options.translate_c_idiomatic,
+            .translate_c_export_abi = options.translate_c_export_abi,
             .reference_trace = options.reference_trace,
             .time_report = if (options.time_report) .init else null,
             .stack_report = options.stack_report,
@@ -5064,9 +5070,10 @@ pub fn translateC(
         const target = &owner_mod.resolved_target.result;
         const zig_lib = try arena.print("--zig-lib={f}", .{comp.dirs.zig_lib});
         try argv.appendSlice(&.{ "--zig-integration", zig_lib });
-        // Pass `-fidiomatic` before `--` so `translate-c/main.zig` parses it
-        // directly instead of forwarding it to Aro as a C compiler flag.
+        // Pass `-fidiomatic` / `-fexport-abi` before `--` so `translate-c/main.zig`
+        // parses them directly instead of forwarding them to Aro as C compiler flags.
         if (comp.translate_c_idiomatic) try argv.append("-fidiomatic");
+        if (comp.translate_c_export_abi) try argv.append("-fexport-abi");
         try argv.appendSlice(&.{ "--", "-x", "c" });
 
         const resource_path = try comp.dirs.zig_lib.join(arena, &.{ "compiler", "aro", "include" });

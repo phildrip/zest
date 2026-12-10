@@ -5,6 +5,7 @@ const Translator = @import("Translator.zig");
 
 pub const TestOpts = struct {
     idiomatic: bool = true,
+    export_abi: bool = false,
     pub_static: bool = true,
     func_bodies: bool = true,
     keep_macro_literals: bool = true,
@@ -72,6 +73,7 @@ pub fn translateSnippet(gpa: std.mem.Allocator, c_source: []const u8, opts: Test
         .default_init = opts.default_init,
         .strict_flex_arrays = .@"2",
         .idiomatic = opts.idiomatic,
+        .export_abi = opts.export_abi,
     });
     errdefer gpa.free(rendered);
 
@@ -3483,4 +3485,520 @@ test "v2 R1-7: Comments.zig handles // line splices (LF and CRLF) and CRLF strin
     try testing.expect(std.mem.indexOf(u8, out, "spliced line 2") != null);
     try testing.expect(std.mem.indexOf(u8, out, "body splice 1") != null);
     try testing.expect(std.mem.indexOf(u8, out, "body splice 2") != null);
+}
+
+test "wave2 item1: do-while continue jumps to condition without affecting inner loops or clean do-while" {
+    const c_src =
+        \\int do_continue(int n) {
+        \\    int i = 0, sum = 0;
+        \\    do {
+        \\        i++;
+        \\        if (i < 5) continue;
+        \\        sum += i;
+        \\    } while (i < n);
+        \\    return sum;
+        \\}
+        \\
+        \\int do_switch_continue(int x) {
+        \\    int sum = 0;
+        \\    do {
+        \\        switch (x) {
+        \\            case 1:
+        \\                x++;
+        \\                continue;
+        \\            default:
+        \\                break;
+        \\        }
+        \\        sum += x;
+        \\        x++;
+        \\    } while (x < 5);
+        \\    return sum;
+        \\}
+        \\
+        \\int do_inner_for_continue(int n) {
+        \\    int i = 0, sum = 0;
+        \\    do {
+        \\        for (int j = 0; j < n; j++) {
+        \\            if (j == 2) continue;
+        \\            sum += j;
+        \\        }
+        \\        i++;
+        \\    } while (i < 3);
+        \\    return sum;
+        \\}
+        \\
+        \\int do_continue_before_return(int n) {
+        \\    int i = 0;
+        \\    do {
+        \\        i++;
+        \\        if (i < n) continue;
+        \\        return i;
+        \\    } while (i < 10);
+        \\    return -1;
+        \\}
+        \\
+        \\int do_plain(int n) {
+        \\    int i = 0;
+        \\    do {
+        \\        i++;
+        \\    } while (i < n);
+        \\    return i;
+        \\}
+    ;
+
+    for ([_]bool{ true, false }) |idiomatic| {
+        const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = idiomatic });
+        defer testing.allocator.free(out);
+
+        const p1 = std.mem.indexOf(u8, out, "fn do_continue(") orelse return error.MissingFn1;
+        const p2 = std.mem.indexOf(u8, out, "fn do_switch_continue(") orelse return error.MissingFn2;
+        const p3 = std.mem.indexOf(u8, out, "fn do_inner_for_continue(") orelse return error.MissingFn3;
+        const p4 = std.mem.indexOf(u8, out, "fn do_continue_before_return(") orelse return error.MissingFn4;
+        const p5 = std.mem.indexOf(u8, out, "fn do_plain(") orelse return error.MissingFn5;
+
+        // do_continue: `continue` MUST lower to `break :<label>;`, NOT bare `continue;`!
+        const s1 = out[p1..p2];
+        try testing.expect(std.mem.indexOf(u8, s1, "continue;") == null);
+        try testing.expect(std.mem.indexOf(u8, s1, "break :") != null);
+
+        // do_switch_continue: `continue` inside `switch` targets the outer do-while!
+        const s2 = out[p2..p3];
+        try testing.expect(std.mem.indexOf(u8, s2, "continue;") == null);
+        try testing.expect(std.mem.indexOf(u8, s2, "break :") != null);
+
+        // do_inner_for_continue: `continue` inside inner `for` stays plain `continue;`,
+        // and outer do-while MUST NOT have an unnecessary labeled block!
+        const s3 = out[p3..p4];
+        try testing.expect(std.mem.indexOf(u8, s3, "continue;") != null);
+        try testing.expect(std.mem.indexOf(u8, s3, "break :") == null);
+
+        // do_continue_before_return: MUST still emit the loop condition check (`< 10` / `break`)!
+        const s4 = out[p4..p5];
+        try testing.expect(std.mem.indexOf(u8, s4, "continue;") == null);
+        try testing.expect(std.mem.indexOf(u8, s4, "break :") != null);
+        try testing.expect(std.mem.indexOf(u8, s4, "10") != null);
+        try testing.expect(std.mem.indexOf(u8, s4, "break;") != null);
+
+        // do_plain: no `continue` -> no unnecessary wrapper label!
+        const s5 = out[p5..];
+        try testing.expect(std.mem.indexOf(u8, s5, "break :") == null);
+    }
+}
+
+test "wave2 item2: unsigned @Vector wrapping arithmetic (+%, -%, *%) and compound assigns" {
+    const c_src =
+        \\typedef unsigned char u8x16 __attribute__((vector_size(16)));
+        \\typedef unsigned int u32x4 __attribute__((vector_size(16)));
+        \\typedef int i32x4 __attribute__((vector_size(16)));
+        \\
+        \\u8x16 vec_u8_ops(u8x16 a, u8x16 b) {
+        \\    u8x16 r = a + b;
+        \\    r = r - b;
+        \\    r = r * a;
+        \\    return r;
+        \\}
+        \\
+        \\u32x4 vec_u32_compound(u32x4 a, u32x4 b) {
+        \\    a += b;
+        \\    a -= b;
+        \\    a *= b;
+        \\    return a;
+        \\}
+        \\
+        \\i32x4 vec_i32_ops(i32x4 a, i32x4 b) {
+        \\    return (a + b) - (a * b);
+        \\}
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    const p1 = std.mem.indexOf(u8, out, "fn vec_u8_ops(") orelse return error.MissingFn1;
+    const p2 = std.mem.indexOf(u8, out, "fn vec_u32_compound(") orelse return error.MissingFn2;
+    const p3 = std.mem.indexOf(u8, out, "fn vec_i32_ops(") orelse return error.MissingFn3;
+
+    const s1 = out[p1..p2];
+    try testing.expect(std.mem.indexOf(u8, s1, "+%") != null);
+    try testing.expect(std.mem.indexOf(u8, s1, "-%") != null);
+    try testing.expect(std.mem.indexOf(u8, s1, "*%") != null);
+
+    const s2 = out[p2..p3];
+    try testing.expect(std.mem.indexOf(u8, s2, "+%=") != null);
+    try testing.expect(std.mem.indexOf(u8, s2, "-%=") != null);
+    try testing.expect(std.mem.indexOf(u8, s2, "*%=") != null);
+
+    const s3 = out[p3..];
+    try testing.expect(std.mem.indexOf(u8, s3, "+%") == null);
+    try testing.expect(std.mem.indexOf(u8, s3, "-%") == null);
+    try testing.expect(std.mem.indexOf(u8, s3, "*%") == null);
+}
+
+test "wave2 item3: C vector comparisons lower to @select lane masks" {
+    const c_src =
+        \\typedef int i32x4 __attribute__((vector_size(16)));
+        \\typedef unsigned int u32x4 __attribute__((vector_size(16)));
+        \\typedef float f32x4 __attribute__((vector_size(16)));
+        \\
+        \\i32x4 cmp_signed(i32x4 a, i32x4 b) {
+        \\    i32x4 m1 = (a == b);
+        \\    i32x4 m2 = (a < b);
+        \\    return m1 & m2;
+        \\}
+        \\
+        \\u32x4 cmp_unsigned(u32x4 a, u32x4 b) {
+        \\    return (a >= b) ^ (a != b);
+        \\}
+        \\
+        \\i32x4 cmp_float(f32x4 a, f32x4 b) {
+        \\    return (a > b) | (a <= b);
+        \\}
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    const p1 = std.mem.indexOf(u8, out, "fn cmp_signed(") orelse return error.MissingFn1;
+    const p2 = std.mem.indexOf(u8, out, "fn cmp_unsigned(") orelse return error.MissingFn2;
+    const p3 = std.mem.indexOf(u8, out, "fn cmp_float(") orelse return error.MissingFn3;
+
+    // All three functions MUST use @select with @splat and NEVER @intFromBool.
+    try testing.expect(std.mem.indexOf(u8, out[p1..p2], "@select(") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p1..p2], "@splat(-1)") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p1..p2], "@splat(0)") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p1..p2], "@intFromBool") == null);
+
+    try testing.expect(std.mem.indexOf(u8, out[p2..p3], "@select(") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p2..p3], "@splat(0)") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p2..p3], "@intFromBool") == null);
+
+    try testing.expect(std.mem.indexOf(u8, out[p3..], "@select(") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p3..], "@splat(-1)") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p3..], "@intFromBool") == null);
+}
+
+test "wave2 item4: fixed 2D/1D char array and struct field string literal NUL padding" {
+    const c_src =
+        \\static const char months[3][4] = { "Jan", "Feb", "Mar" };
+        \\static const char padded_2d[2][8] = { "hi", "a" };
+        \\static const char exact_2d[2][3] = { "Jan", "Feb" };
+        \\struct Label { char name[4]; char tag[8]; char exact[3]; };
+        \\static const struct Label lbl = { "Jan", "hi", "abc" };
+        \\static const char one_d_padded[8] = "hi";
+        \\static const char one_d_exact[3] = "Jan";
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    // months: `[3][4]u8` MUST pad "Jan" (len 3) with 1 zero byte to exact `[4]u8`, NOT bare `"Jan".*`!
+    const p_months = std.mem.indexOf(u8, out, "months") orelse return error.MissingMonths;
+    const p_pad2d = std.mem.indexOf(u8, out, "padded_2d") orelse return error.MissingPad2d;
+    const p_exact2d = std.mem.indexOf(u8, out, "exact_2d") orelse return error.MissingExact2d;
+    const p_lbl = std.mem.indexOf(u8, out, "const lbl") orelse return error.MissingLbl;
+
+    try testing.expect(std.mem.indexOf(u8, out[p_months..p_pad2d], "@as([1]u8, @splat(0))") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p_pad2d..p_exact2d], "@as([6]u8, @splat(0))") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p_pad2d..p_exact2d], "@as([7]u8, @splat(0))") != null);
+    // exact_2d: `[2][3]u8` needs NO padding!
+    try testing.expect(std.mem.indexOf(u8, out[p_exact2d..p_lbl], "@splat(0)") == null);
+    // struct Label: `name[4]` padded with 1 zero byte, `tag[8]` padded with 6 zero bytes!
+    try testing.expect(std.mem.indexOf(u8, out[p_lbl..], "@as([1]u8, @splat(0))") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p_lbl..], "@as([6]u8, @splat(0))") != null);
+}
+
+test "wave2 item5: cast of wide string literal (void*)L\"\" preserves address-of &" {
+    const c_src =
+        \\void *empty_wide(void) {
+        \\    return (void*)L"";
+        \\}
+        \\void *nonempty_wide(void) {
+        \\    return (void*)L"abc";
+        \\}
+        \\const void *const_wide(void) {
+        \\    return (const void*)L"xyz";
+        \\}
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    // Every @constCast on a wide_string_N array MUST take `&wide_string_N`, NEVER bare `wide_string_N`!
+    try testing.expect(std.mem.indexOf(u8, out, "@constCast(&wide_string_") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "@constCast(wide_string_") == null);
+}
+
+test "wave2 item6: guard 0-len @memcpy/@memmove/@memset on nullable [*c]T pointers" {
+    const c_src =
+        \\typedef unsigned long size_t;
+        \\void *memcpy(void *dst, const void *src, size_t n);
+        \\void *memmove(void *dst, const void *src, size_t n);
+        \\void *memset(void *dst, int c, size_t n);
+        \\typedef struct Buf { unsigned char *data; int *ints; } Buf;
+        \\unsigned char *get_dst(void);
+        \\const unsigned char *get_src(void);
+        \\size_t get_len(void);
+        \\
+        \\void copy_cptr(Buf *dst, Buf *src, size_t n) {
+        \\    memcpy(dst->data, src->data, n);
+        \\}
+        \\void move_cptr(Buf *dst, Buf *src, size_t n) {
+        \\    memmove(dst->data, src->data, n);
+        \\}
+        \\void fill_cptr(Buf *dst, int c, size_t n) {
+        \\    memset(dst->data, c, n);
+        \\}
+        \\void copy_typed_cptr(Buf *dst, Buf *src, size_t n) {
+        \\    memcpy(dst->ints, src->ints, n * sizeof(int));
+        \\}
+        \\void copy_side_effects(void) {
+        \\    memcpy(get_dst(), get_src(), get_len());
+        \\}
+        \\void copy_const_nonzero(Buf *dst, Buf *src) {
+        \\    memcpy(dst->data, src->data, 4);
+        \\}
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    const p1 = std.mem.indexOf(u8, out, "fn copy_cptr(") orelse return error.MissingFn1;
+    const p2 = std.mem.indexOf(u8, out, "fn move_cptr(") orelse return error.MissingFn2;
+    const p3 = std.mem.indexOf(u8, out, "fn fill_cptr(") orelse return error.MissingFn3;
+    const p4 = std.mem.indexOf(u8, out, "fn copy_typed_cptr(") orelse return error.MissingFn4;
+    const p5 = std.mem.indexOf(u8, out, "fn copy_side_effects(") orelse return error.MissingFn5;
+    const p6 = std.mem.indexOf(u8, out, "fn copy_const_nonzero(") orelse return error.MissingFn6;
+
+    // Runtime-len copies/fills on nullable `[*c]` fields MUST be guarded against 0 length!
+    try testing.expect(std.mem.indexOf(u8, out[p1..p2], "!= 0") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p1..p2], "@memcpy(") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p2..p3], "!= 0") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p2..p3], "@memmove(") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p3..p4], "!= 0") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p3..p4], "@memset(") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p4..p5], "!= 0") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p4..p5], "@memcpy(") != null);
+
+    // Side-effecting args MUST be hoisted once before the zero-length guard!
+    const s5 = out[p5..p6];
+    try testing.expect(std.mem.indexOf(u8, s5, "!= 0") != null);
+    const gl1 = std.mem.indexOf(u8, s5, "get_len()") orelse return error.MissingGetLen;
+    try testing.expect(std.mem.indexOf(u8, s5[gl1 + 9 ..], "get_len()") == null);
+
+    // Statically non-zero constant length (4) does NOT need a redundant `if (4 != 0)` guard.
+    try testing.expect(std.mem.indexOf(u8, out[p6..], "!= 0") == null);
+    try testing.expect(std.mem.indexOf(u8, out[p6..], "@memcpy(") != null);
+}
+
+test "wave2 item7: Z_NULL and integer-zero pointer casts emit null instead of @ptrFromInt(0)" {
+    const c_src =
+        \\#define Z_NULL 0
+        \\typedef unsigned long uintptr_t;
+        \\typedef void *(*alloc_fn)(void *opaque, unsigned n);
+        \\typedef struct Stream { unsigned char *next_in; alloc_fn zalloc; } Stream;
+        \\
+        \\int check_nulls(Stream *s) {
+        \\    if (s == Z_NULL) return 1;
+        \\    if (s->next_in == Z_NULL) return 2;
+        \\    if (s->next_in == (unsigned char *)(uintptr_t)0) return 3;
+        \\    if (s->zalloc == (alloc_fn)0) return 4;
+        \\    if (s->zalloc != Z_NULL) return 5;
+        \\    s->next_in = (unsigned char *)(uintptr_t)0;
+        \\    s->zalloc = Z_NULL;
+        \\    return 0;
+        \\}
+        \\
+        \\void *ret_null_zero(void) {
+        \\    return (void *)(uintptr_t)0;
+        \\}
+        \\
+        \\void *ret_z_null(void) {
+        \\    return Z_NULL;
+        \\}
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    try testing.expect(std.mem.indexOf(u8, out, "@ptrFromInt") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "s == null") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "next_in == null") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "zalloc == null") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "zalloc != null") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "return null;") != null);
+}
+
+test "wave2 item8: -fexport-abi exports external-linkage C functions and globals under -fidiomatic" {
+    const c_src =
+        \\typedef unsigned long size_t;
+        \\int g_counter = 42;
+        \\const int g_version = 7;
+        \\extern int g_ext_def = 99;
+        \\extern int g_ext_decl;
+        \\static int s_internal = 1;
+        \\
+        \\static int helper_sum(const int *arr, size_t n) {
+        \\    int s = 0;
+        \\    for (size_t i = 0; i < n; i++) s += arr[i];
+        \\    return s;
+        \\}
+        \\
+        \\int api_compute(const int *arr, size_t n) {
+        \\    return helper_sum(arr, n) + g_counter + g_version + g_ext_def + g_ext_decl + s_internal;
+        \\}
+        \\
+        \\int api_call_api(const int *arr, size_t n) {
+        \\    return api_compute(arr, n) + 1;
+        \\}
+    ;
+
+    // With -fexport-abi + -fidiomatic: external-linkage fns export with C ABI,
+    // while `static` helpers keep idiomatic non-export Zig signatures!
+    const out_exp = try translateSnippet(testing.allocator, c_src, .{
+        .idiomatic = true,
+        .export_abi = true,
+    });
+    defer testing.allocator.free(out_exp);
+
+    try testing.expect(std.mem.indexOf(u8, out_exp, "pub export var g_counter:") != null);
+    try testing.expect(std.mem.indexOf(u8, out_exp, "pub export const g_version:") != null);
+    try testing.expect(std.mem.indexOf(u8, out_exp, "pub export var g_ext_def:") != null);
+    try testing.expect(std.mem.indexOf(u8, out_exp, "pub extern var g_ext_decl:") != null);
+    try testing.expect(std.mem.indexOf(u8, out_exp, "pub export var s_internal") == null);
+    try testing.expect(std.mem.indexOf(u8, out_exp, "pub export fn api_compute(arr: [*c]const c_int, n: usize) c_int") != null);
+    try testing.expect(std.mem.indexOf(u8, out_exp, "pub export fn api_call_api(arr: [*c]const c_int, n: usize) c_int") != null);
+    try testing.expect(std.mem.indexOf(u8, out_exp, "export fn helper_sum") == null);
+    try testing.expect(std.mem.indexOf(u8, out_exp, "pub fn helper_sum(") != null);
+
+    // Without -fexport-abi (default -fidiomatic): existing behavior stays 100% intact!
+    const out_no_exp = try translateSnippet(testing.allocator, c_src, .{
+        .idiomatic = true,
+        .export_abi = false,
+    });
+    defer testing.allocator.free(out_no_exp);
+
+    try testing.expect(std.mem.indexOf(u8, out_no_exp, "export fn api_compute") == null);
+    try testing.expect(std.mem.indexOf(u8, out_no_exp, "pub fn api_compute(") != null);
+}
+
+test "wave2 r1-1: .vector_splat converts bool comparison operand via @intFromBool" {
+    const c_src =
+        \\typedef int v4i __attribute__((vector_size(16)));
+        \\v4i add_cmp(v4i a, int x, int y) {
+        \\    return a + (x == y);
+        \\}
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    // `x == y` yields a Zig `bool`, which MUST be converted via `@intFromBool` before `@splat`!
+    try testing.expect(std.mem.indexOf(u8, out, "@splat(@intFromBool(") != null);
+}
+
+test "wave2 r1-2: typedef and typeof fixed char arrays initialized with string literals pad cleanly without panic" {
+    const c_src =
+        \\typedef char Name4[4];
+        \\typedef char Name3[3];
+        \\static const Name4 months[2] = { "Jan", "Feb" };
+        \\static const Name3 exact_arr[2] = { "Jan", "Feb" };
+        \\struct S { Name4 name; Name3 tag; };
+        \\static const struct S s = { "Jan", "abc" };
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    const p_months = std.mem.indexOf(u8, out, "months") orelse return error.MissingMonths;
+    const p_exact = std.mem.indexOf(u8, out, "exact_arr") orelse return error.MissingExact;
+    const p_s = std.mem.indexOf(u8, out, "const s:") orelse return error.MissingS;
+
+    // Name4 (char[4]) MUST pad "Jan" to [4]u8; Name3 (char[3]) stays unpadded [3]u8.
+    try testing.expect(std.mem.indexOf(u8, out[p_months..p_exact], "@as([1]u8, @splat(0))") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p_exact..p_s], "@splat(0)") == null);
+    try testing.expect(std.mem.indexOf(u8, out[p_s..], "@as([1]u8, @splat(0))") != null);
+}
+
+test "wave2 r1-3: side-effecting comma zero cast to pointer is NOT treated as pure null" {
+    const c_src =
+        \\int side_effect(void);
+        \\void *cast_with_se(void) {
+        \\    return (void *)(char *)(side_effect(), (unsigned long)0);
+        \\}
+        \\int cmp_with_se(int *p) {
+        \\    if (p == (int *)(side_effect(), (unsigned long)0)) return 1;
+        \\    return 0;
+        \\}
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    const p1 = std.mem.indexOf(u8, out, "fn cast_with_se(") orelse return error.MissingFn1;
+    const p2 = std.mem.indexOf(u8, out, "fn cmp_with_se(") orelse return error.MissingFn2;
+
+    // `side_effect()` MUST be preserved in BOTH functions (never silently dropped as `null`)!
+    try testing.expect(std.mem.indexOf(u8, out[p1..p2], "side_effect()") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p2..], "side_effect()") != null);
+}
+
+test "wave2 r1-4: -fexport-abi exports C89/C17 empty-paren old-style function definitions" {
+    const c_src =
+        \\const char *zlibVersion() {
+        \\    return "1.3.1";
+        \\}
+        \\static const char *internal_ver() {
+        \\    return "0.0.1";
+        \\}
+    ;
+
+    const out_exp = try translateSnippet(testing.allocator, c_src, .{
+        .idiomatic = true,
+        .export_abi = true,
+        .c_standard = "c17",
+    });
+    defer testing.allocator.free(out_exp);
+
+    try testing.expect(std.mem.indexOf(u8, out_exp, "pub export fn zlibVersion()") != null);
+    try testing.expect(std.mem.indexOf(u8, out_exp, "export fn internal_ver") == null);
+
+    // Without -fexport-abi, existing idiomatic behavior stays non-export.
+    const out_no_exp = try translateSnippet(testing.allocator, c_src, .{
+        .idiomatic = true,
+        .export_abi = false,
+        .c_standard = "c17",
+    });
+    defer testing.allocator.free(out_no_exp);
+
+    try testing.expect(std.mem.indexOf(u8, out_no_exp, "export fn zlibVersion") == null);
+}
+
+test "wave2 r2-1: impure comma null_to_pointer downgrades callee param and local pointers to nullable" {
+    const c_src =
+        \\static int side_effect(void) { return 0; }
+        \\static void take_ptr(int *p) { *p = 1; }
+        \\void caller(void) {
+        \\    take_ptr((side_effect(), 0));
+        \\}
+        \\int assign_and_cmp(int *q) {
+        \\    int *p = (side_effect(), 0);
+        \\    if (q == (int *)(side_effect(), 0)) return 0;
+        \\    if (p) return *p;
+        \\    return *q;
+        \\}
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    const p_tp = std.mem.indexOf(u8, out, "fn take_ptr(") orelse return error.MissingTakePtr;
+    const p_caller = std.mem.indexOf(u8, out, "fn caller(") orelse return error.MissingCaller;
+    const p_ac = std.mem.indexOf(u8, out, "fn assign_and_cmp(") orelse return error.MissingAc;
+
+    // `take_ptr`'s param `p` MUST NOT be non-optional `*c_int` because `caller`
+    // passes an impure `.null_to_pointer` `(side_effect(), 0)` yielding `null`!
+    try testing.expect(std.mem.indexOf(u8, out[p_tp..p_caller], "p: *c_int") == null);
+    try testing.expect(std.mem.indexOf(u8, out[p_caller..p_ac], "side_effect()") != null);
+    // `q` in `assign_and_cmp` is compared against impure null and dereferenced -> MUST NOT be `*c_int`!
+    try testing.expect(std.mem.indexOf(u8, out[p_ac..], "q: *c_int") == null);
+    try testing.expect(std.mem.indexOf(u8, out[p_ac..], "side_effect()") != null);
 }

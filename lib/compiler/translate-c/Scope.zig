@@ -59,6 +59,20 @@ pub const SmSwitch = struct {
     end_tag: []const u8,
 };
 
+/// Scope for a C `do { ... } while (cond)` loop.
+///
+/// Because `translate-c` lowers `do-while` to `while (true) { <body>; if (!cond) break; }`,
+/// a bare Zig `continue;` inside `<body>` would jump straight back to `while (true)` and
+/// skip evaluating `cond` (causing infinite loops when `cond` terminates on continued
+/// iterations). When `<body>` contains an unnested `continue` targeting this loop,
+/// `continue_label` holds a unique Zig block label so `continue;` lowers to
+/// `break :<continue_label>;` and falls through to `if (!cond) break;`.
+pub const DoLoop = struct {
+    base: Scope,
+    continue_label: ?[]const u8 = null,
+    continue_label_used: bool = false,
+};
+
 /// Used for the scope of condition expressions, for example `if (cond)`.
 /// The block is lazily initialized because it is only needed for rare
 /// cases of comma operators being used.
