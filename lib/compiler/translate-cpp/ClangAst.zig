@@ -43,6 +43,10 @@ pub const FilterOptions = struct {
 pub const ParsedDecls = struct {
     arena: std.heap.ArenaAllocator,
     decls: []const std.json.Value,
+    /// Resolved origin file path for each declaration in `decls` (tracks
+    /// Clang's stateful `LastLocFilename` inheritance so comment extraction
+    /// always knows which source file owns each top-level node).
+    decl_files: []const ?[]const u8,
 
     pub fn deinit(self: *ParsedDecls) void {
         self.arena.deinit();
@@ -148,6 +152,7 @@ pub fn extractUserDecls(
     const inner_pos = findTopLevelInnerArray(json_bytes) orelse return error.InvalidAstJson;
 
     var decls: std.ArrayList(std.json.Value) = .empty;
+    var decl_files: std.ArrayList(?[]const u8) = .empty;
     var cur_file: ?[]const u8 = null;
 
     var i = inner_pos;
@@ -190,12 +195,18 @@ pub fn extractUserDecls(
                 .{},
             );
             try decls.append(arena_alloc, parsed);
+            const file_copy: ?[]const u8 = if (effective_file) |ef|
+                try arena_alloc.dupe(u8, ef)
+            else
+                null;
+            try decl_files.append(arena_alloc, file_copy);
         }
     }
 
     return .{
         .arena = arena,
         .decls = try decls.toOwnedSlice(arena_alloc),
+        .decl_files = try decl_files.toOwnedSlice(arena_alloc),
     };
 }
 
@@ -561,4 +572,106 @@ pub fn getAnyInitName(val: std.json.Value) ?[]const u8 {
     const obj = getObj(val) orelse return null;
     const ai = obj.get("anyInit") orelse return null;
     return getStr(ai, "name");
+}
+
+pub fn getInt(val: std.json.Value, key: []const u8) ?i64 {
+    const obj = getObj(val) orelse return null;
+    const child = obj.get(key) orelse return null;
+    return switch (child) {
+        .integer => |n| n,
+        else => null,
+    };
+}
+
+/// Extracts the best source byte offset for `node` (preferring the start of
+/// `range.begin` over `loc`, and preferring `expansionLoc` for macros so
+/// comments at the macro call site are found instead of inside a header).
+pub fn getNodeOffset(val: std.json.Value) ?usize {
+    const obj = getObj(val) orelse return null;
+    if (obj.get("range")) |range| {
+        if (getObj(range)) |ro| {
+            if (ro.get("begin")) |begin| {
+                if (extractLocOffset(begin)) |off| return off;
+            }
+        }
+    }
+    if (obj.get("loc")) |loc| {
+        if (extractLocOffset(loc)) |off| return off;
+    }
+    return null;
+}
+
+fn extractLocOffset(loc_val: std.json.Value) ?usize {
+    const obj = getObj(loc_val) orelse return null;
+    if (obj.get("expansionLoc")) |exp| {
+        if (getInt(exp, "offset")) |off| {
+            if (off >= 0) return @intCast(off);
+        }
+    }
+    if (getInt(loc_val, "offset")) |off| {
+        if (off >= 0) return @intCast(off);
+    }
+    return null;
+}
+
+/// Extracts an explicit non-includedFrom `"file"` path from `range.begin` or `loc`.
+pub fn getNodeFile(val: std.json.Value) ?[]const u8 {
+    const obj = getObj(val) orelse return null;
+    if (obj.get("range")) |range| {
+        if (getObj(range)) |ro| {
+            if (ro.get("begin")) |begin| {
+                if (extractLocFileFromVal(begin)) |f| return f;
+            }
+        }
+    }
+    if (obj.get("loc")) |loc| {
+        if (extractLocFileFromVal(loc)) |f| return f;
+    }
+    return null;
+}
+
+fn extractLocFileFromVal(loc_val: std.json.Value) ?[]const u8 {
+    const obj = getObj(loc_val) orelse return null;
+    if (obj.get("expansionLoc")) |exp| {
+        if (getStr(exp, "file")) |f| return f;
+    }
+    return getStr(loc_val, "file");
+}
+
+/// Returns the `"bases"` array of a `CXXRecordDecl`, if any.
+pub fn getBases(val: std.json.Value) []const std.json.Value {
+    const obj = getObj(val) orelse return &.{};
+    const bases = obj.get("bases") orelse return &.{};
+    return switch (bases) {
+        .array => |a| a.items,
+        else => &.{},
+    };
+}
+
+/// Returns true if a `CXXRecordDecl` is abstract (`definitionData.isAbstract`
+/// or declares any pure virtual method).
+pub fn isAbstractRecord(val: std.json.Value) bool {
+    if (getObj(val)) |obj| {
+        if (obj.get("definitionData")) |dd| {
+            if (getBool(dd, "isAbstract")) return true;
+        }
+    }
+    for (getInner(val)) |c| {
+        if (getBool(c, "pure")) return true;
+    }
+    return false;
+}
+
+/// Returns true if a `CXXRecordDecl` is polymorphic (`definitionData.isPolymorphic`
+/// or declares any virtual/pure method).
+pub fn isPolymorphicRecord(val: std.json.Value) bool {
+    if (getObj(val)) |obj| {
+        if (obj.get("definitionData")) |dd| {
+            if (getBool(dd, "isPolymorphic")) return true;
+        }
+    }
+    for (getInner(val)) |c| {
+        if (getBool(c, "virtual") or getBool(c, "pure")) return true;
+    }
+    return false;
 }

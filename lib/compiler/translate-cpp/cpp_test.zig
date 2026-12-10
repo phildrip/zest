@@ -515,3 +515,473 @@ test "mutable reference auto-deref, STL string_view/array, sizeof, and casts" {
         return error.ZigParityFailed;
     }
 }
+
+test "comment preservation: doc comments, regular comments, statement safety, zero duplicates" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    const work_dir = "/tmp/zest-cpp-parity-test";
+    try Io.Dir.cwd().createDirPath(io, work_dir);
+    const cpp_path = work_dir ++ "/comments_sample.cpp";
+
+    const src =
+        \\/// Mode for computation.
+        \\enum class Mode : int {
+        \\    /// Fast path.
+        \\    Fast = 0,
+        \\    /*! Accurate path. */
+        \\    Accurate = 1,
+        \\};
+        \\
+        \\/**
+        \\ * A 2D point with doc comments.
+        \\ */
+        \\struct Point {
+        \\    /// X coordinate.
+        \\    double x;
+        \\    /* Regular field comment */
+        \\    double y;
+        \\
+        \\    /// Computes squared norm.
+        \\    double norm2() const;
+        \\};
+        \\
+        \\// Out-of-line method implementation comment.
+        \\double Point::norm2() const {
+        \\    /// Doc-style comment before a statement MUST become regular `//`!
+        \\    double a = x * x, b = y * y; // trailing comment must not bleed
+        \\    /* Regular block comment before return */
+        \\    return a + b;
+        \\}
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cpp_path, .data = src });
+
+    const json_bytes = try ClangAst.dumpClangAstJson(allocator, io, .{ .source_path = cpp_path });
+    defer allocator.free(json_bytes);
+
+    const res = try CppTranslator.translateJson(allocator, json_bytes, .{
+        .source_file = cpp_path,
+    }, .{
+        .io = io,
+        .preserve_comments = true,
+    });
+    defer allocator.free(res.zig_source);
+
+    try testing.expectEqual(@as(usize, 0), res.parse_error_count);
+    // Lazy `std` import: this file never touches `std`, so `const std = @import("std");` must NOT appear!
+    try testing.expect(std.mem.find(u8, res.zig_source, "const std = @import(\"std\");") == null);
+    // Doc comments on decls, fields, enum variants -> `///`
+    try testing.expect(std.mem.find(u8, res.zig_source, "/// Mode for computation.") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "/// Fast path.") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "/// Accurate path.") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "/// A 2D point with doc comments.") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "/// X coordinate.") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "// Regular field comment") != null);
+    // Statement comment converted from `///` -> `//` (never `///` on a statement!)
+    try testing.expect(std.mem.find(u8, res.zig_source, "// Doc-style comment before a statement MUST become regular `//`!") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "/// Doc-style comment before a statement") == null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "// Regular block comment before return") != null);
+    // Zero duplicate comments (multi-var DeclStmt `double a = ..., b = ...;`)
+    const first_pos = std.mem.find(u8, res.zig_source, "Doc-style comment before a statement").?;
+    try testing.expect(std.mem.findPos(u8, res.zig_source, first_pos + 1, "Doc-style comment before a statement") == null);
+    // Trailing comment must NOT bleed onto the next statement
+    try testing.expect(std.mem.find(u8, res.zig_source, "trailing comment must not bleed") == null);
+}
+
+test "virtual abstract interface and derived subclasses -> Zig VTable runtime parity" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    const work_dir = "/tmp/zest-cpp-parity-test";
+    try Io.Dir.cwd().createDirPath(io, work_dir);
+    const cpp_path = work_dir ++ "/vtable_shapes.cpp";
+    const cpp_main_path = work_dir ++ "/vtable_shapes_main.cpp";
+    const cpp_bin_path = work_dir ++ "/vtable_shapes_bin";
+    const zig_gen_path = work_dir ++ "/vtable_shapes_gen.zig";
+    const zig_harness_path = work_dir ++ "/vtable_shapes_test.zig";
+
+    const src =
+        \\/// Abstract geometric shape interface.
+        \\class Shape {
+        \\public:
+        \\    virtual double area() const = 0;
+        \\    virtual void scale(double factor) = 0;
+        \\    virtual ~Shape() {}
+        \\};
+        \\
+        \\class Rect : public Shape {
+        \\public:
+        \\    double w;
+        \\    double h;
+        \\    Rect(double w_, double h_) : w(w_), h(h_) {}
+        \\    double area() const override { return w * h; }
+        \\    void scale(double factor) override {
+        \\        w *= factor;
+        \\        h *= factor;
+        \\    }
+        \\};
+        \\
+        \\class Triangle : public Shape {
+        \\public:
+        \\    double base;
+        \\    double height;
+        \\    Triangle(double b, double h) : base(b), height(h) {}
+        \\    double area() const override { return 0.5 * base * height; }
+        \\    void scale(double factor) override {
+        \\        base *= factor;
+        \\        height *= factor;
+        \\    }
+        \\};
+        \\
+        \\double scale_and_measure(Shape* s, double factor) {
+        \\    s->scale(factor);
+        \\    return s->area();
+        \\}
+        \\
+        \\double sum_areas(const Shape& a, const Shape& b) {
+        \\    return a.area() + b.area();
+        \\}
+        \\
+        \\double run_vtable_test() {
+        \\    Rect r(3.0, 4.0);
+        \\    Triangle t(6.0, 2.0);
+        \\    double a1 = scale_and_measure(&r, 2.0);
+        \\    double a2 = scale_and_measure(&t, 3.0);
+        \\    return a1 + a2 + sum_areas(r, t);
+        \\}
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cpp_path, .data = src });
+
+    const json_bytes = try ClangAst.dumpClangAstJson(allocator, io, .{ .source_path = cpp_path });
+    defer allocator.free(json_bytes);
+
+    const res = try CppTranslator.translateJson(allocator, json_bytes, .{ .source_file = cpp_path }, .{
+        .io = io,
+        .preserve_comments = true,
+    });
+    defer allocator.free(res.zig_source);
+
+    try testing.expectEqual(@as(usize, 0), res.parse_error_count);
+    try testing.expect(std.mem.find(u8, res.zig_source, "pub const VTable = struct {") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "pub fn asShape(") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "/// Abstract geometric shape interface.") != null);
+
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_gen_path, .data = res.zig_source });
+
+    const cpp_main =
+        \\#include <cstdio>
+        \\#include "vtable_shapes.cpp"
+        \\int main() {
+        \\    std::printf("%.17g\n", run_vtable_test());
+        \\    return 0;
+        \\}
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cpp_main_path, .data = cpp_main });
+
+    const cc_res = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "c++", "-std=c++20", "-I", work_dir, cpp_main_path, "-o", cpp_bin_path },
+    });
+    defer allocator.free(cc_res.stdout);
+    defer allocator.free(cc_res.stderr);
+    try testing.expectEqual(@as(u8, 0), cc_res.term.exited);
+
+    const cpp_run = try std.process.run(allocator, io, .{ .argv = &.{cpp_bin_path} });
+    defer allocator.free(cpp_run.stdout);
+    defer allocator.free(cpp_run.stderr);
+    const expected = try std.fmt.parseFloat(f64, std.mem.trim(u8, cpp_run.stdout, " \t\r\n"));
+
+    const harness = try allocator.print(
+        \\const std = @import("std");
+        \\const gen = @import("vtable_shapes_gen.zig");
+        \\
+        \\test "vtable runtime parity" {{
+        \\    try std.testing.expectEqual(@as(f64, {d}), gen.run_vtable_test());
+        \\}}
+        \\
+    , .{expected});
+    defer allocator.free(harness);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_harness_path, .data = harness });
+
+    const zig_res = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "test", zig_harness_path },
+    });
+    defer allocator.free(zig_res.stdout);
+    defer allocator.free(zig_res.stderr);
+    if (zig_res.term != .exited or zig_res.term.exited != 0) {
+        std.debug.print("vtable generated Zig failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
+            res.zig_source,
+            zig_res.stderr,
+        });
+        return error.ZigParityFailed;
+    }
+}
+
+test "new/delete, std shadowing guard, C math/memcpy lifting, and modern C++20 STL/range-for/ops/lambdas parity" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    const work_dir = "/tmp/zest-cpp-parity-test";
+    try Io.Dir.cwd().createDirPath(io, work_dir);
+    const cpp_path = work_dir ++ "/modern_cpp20.cpp";
+    const cpp_main_path = work_dir ++ "/modern_cpp20_main.cpp";
+    const cpp_bin_path = work_dir ++ "/modern_cpp20_bin";
+    const zig_gen_path = work_dir ++ "/modern_cpp20_gen.zig";
+    const zig_harness_path = work_dir ++ "/modern_cpp20_test.zig";
+
+    const src =
+        \\#include <math.h>
+        \\#include <string.h>
+        \\
+        \\namespace std {
+        \\    struct nullopt_t {};
+        \\    inline constexpr nullopt_t nullopt{};
+        \\
+        \\    template <typename T>
+        \\    class optional {
+        \\        bool engaged;
+        \\        T val;
+        \\    public:
+        \\        optional() : engaged(false), val{} {}
+        \\        optional(nullopt_t) : engaged(false), val{} {}
+        \\        optional(T v) : engaged(true), val(v) {}
+        \\        bool has_value() const { return engaged; }
+        \\        T value() const { return val; }
+        \\        T value_or(T d) const { return engaged ? val : d; }
+        \\    };
+        \\
+        \\    template <typename T>
+        \\    class vector {
+        \\        T buf[64];
+        \\        unsigned long len;
+        \\    public:
+        \\        vector() : len(0) {}
+        \\        void push_back(T v) { buf[len++] = v; }
+        \\        unsigned long size() const { return len; }
+        \\        bool empty() const { return len == 0; }
+        \\        void clear() { len = 0; }
+        \\        T* data() { return buf; }
+        \\        T& operator[](unsigned long i) { return buf[i]; }
+        \\        const T& operator[](unsigned long i) const { return buf[i]; }
+        \\        T* begin() { return buf; }
+        \\        T* end() { return buf + len; }
+        \\        const T* begin() const { return buf; }
+        \\        const T* end() const { return buf + len; }
+        \\    };
+        \\}
+        \\
+        \\struct Vec2i {
+        \\    int x;
+        \\    int y;
+        \\    Vec2i operator+(const Vec2i& o) const { return Vec2i{ x + o.x, y + o.y }; }
+        \\    bool operator==(const Vec2i& o) const { return x == o.x && y == o.y; }
+        \\    int operator[](int idx) const { return idx == 0 ? x : y; }
+        \\};
+        \\
+        \\Vec2i operator-(const Vec2i& a, const Vec2i& b) {
+        \\    return Vec2i{ a.x - b.x, a.y - b.y };
+        \\}
+        \\
+        \\std::optional<int> find_positive(const std::vector<int>& xs) {
+        \\    for (int v : xs) {
+        \\        if (v > 0) return v;
+        \\    }
+        \\    return std::nullopt;
+        \\}
+        \\
+        \\double test_heap_and_math(int n) {
+        \\    double* a = new double[n];
+        \\    double* b = new double[n];
+        \\    int* bonus = new int(7);
+        \\    for (int i = 0; i < n; ++i) {
+        \\        a[i] = static_cast<double>(i - 2);
+        \\    }
+        \\    memcpy(b, a, sizeof(double) * n);
+        \\    // Local named `std` must not shadow `@import("std")`!
+        \\    double std = 0.0;
+        \\    for (int i = 0; i < n; ++i) {
+        \\        std += fabs(b[i]);
+        \\    }
+        \\    double res = sqrt(std) + static_cast<double>(*bonus);
+        \\    delete[] a;
+        \\    delete[] b;
+        \\    delete bonus;
+        \\    return res;
+        \\}
+        \\
+        \\int run_modern_test() {
+        \\    std::vector<int> v;
+        \\    v.push_back(-5);
+        \\    v.push_back(10);
+        \\    v.push_back(20);
+        \\    // Mutable range-for doubling every element
+        \\    for (int& elem : v) {
+        \\        elem *= 2;
+        \\    }
+        \\    auto found = find_positive(v);
+        \\    std::optional<int> missing = std::nullopt;
+        \\    int opt_sum = (found.has_value() ? found.value() : 0) + missing.value_or(3);
+        \\
+        \\    Vec2i p{ 4, 9 };
+        \\    Vec2i q{ 1, 2 };
+        \\    Vec2i s = p + q;
+        \\    Vec2i d = s - q;
+        \\    int eq_bonus = (d == p) ? 100 : 0;
+        \\
+        \\    int base = 5;
+        \\    int acc = 0;
+        \\    auto add_base = [base](int x) { return x + base; };
+        \\    auto accum = [&acc](int x) { acc += x; };
+        \\    auto mul = [](int x, int y) { return x * y; };
+        \\    accum(add_base(s[0]));
+        \\    accum(mul(s[1], 2));
+        \\
+        \\    int vec_sum = 0;
+        \\    for (unsigned long i = 0; i < v.size(); ++i) {
+        \\        vec_sum += v[i];
+        \\    }
+        \\    return opt_sum + eq_bonus + acc + vec_sum + static_cast<int>(test_heap_and_math(5) * 100.0);
+        \\}
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cpp_path, .data = src });
+
+    const json_bytes = try ClangAst.dumpClangAstJson(allocator, io, .{ .source_path = cpp_path });
+    defer allocator.free(json_bytes);
+
+    const res = try CppTranslator.translateJson(allocator, json_bytes, .{ .source_file = cpp_path }, .{
+        .io = io,
+        .preserve_comments = true,
+    });
+    defer allocator.free(res.zig_source);
+
+    try testing.expectEqual(@as(usize, 0), res.parse_error_count);
+    try testing.expect(std.mem.find(u8, res.zig_source, "@abs(") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "@sqrt(") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "@memcpy(") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "std.ArrayListUnmanaged(i32)") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "?i32") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "std.heap.c_allocator.alloc") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "std.heap.c_allocator.free") != null);
+
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_gen_path, .data = res.zig_source });
+
+    const cpp_main =
+        \\#include <cstdio>
+        \\#include "modern_cpp20.cpp"
+        \\int main() {
+        \\    std::printf("%d\n", run_modern_test());
+        \\    return 0;
+        \\}
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cpp_main_path, .data = cpp_main });
+
+    const cc_res = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "c++", "-std=c++20", "-I", work_dir, cpp_main_path, "-o", cpp_bin_path },
+    });
+    defer allocator.free(cc_res.stdout);
+    defer allocator.free(cc_res.stderr);
+    if (cc_res.term != .exited or cc_res.term.exited != 0) {
+        std.debug.print("modern_cpp20 zig c++ failed:\n{s}\n", .{cc_res.stderr});
+        return error.CppCompileFailed;
+    }
+
+    const cpp_run = try std.process.run(allocator, io, .{ .argv = &.{cpp_bin_path} });
+    defer allocator.free(cpp_run.stdout);
+    defer allocator.free(cpp_run.stderr);
+    const expected = try std.fmt.parseInt(i32, std.mem.trim(u8, cpp_run.stdout, " \t\r\n"), 10);
+
+    const harness = try allocator.print(
+        \\const std = @import("std");
+        \\const gen = @import("modern_cpp20_gen.zig");
+        \\
+        \\test "modern C++20 runtime parity" {{
+        \\    try std.testing.expectEqual(@as(i32, {d}), gen.run_modern_test());
+        \\}}
+        \\
+    , .{expected});
+    defer allocator.free(harness);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_harness_path, .data = harness });
+
+    const zig_res = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "test", "-lc", zig_harness_path },
+    });
+    defer allocator.free(zig_res.stdout);
+    defer allocator.free(zig_res.stderr);
+    if (zig_res.term != .exited or zig_res.term.exited != 0) {
+        std.debug.print("modern_cpp20 generated Zig failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
+            res.zig_source,
+            zig_res.stderr,
+        });
+        return error.ZigParityFailed;
+    }
+}
+
+test "real-world C/C++ idioms: typedef struct, POD init, chained assign, tab-in-comment sanitization" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    const work_dir = "/tmp/zest-cpp-parity-test";
+    try Io.Dir.cwd().createDirPath(io, work_dir);
+    const cpp_path = work_dir ++ "/c_idioms.cpp";
+    const zig_gen_path = work_dir ++ "/c_idioms_gen.zig";
+    const zig_harness_path = work_dir ++ "/c_idioms_test.zig";
+
+    const src =
+        "typedef struct {\n" ++
+        "    int a;\n" ++
+        "    int b;\n" ++
+        "} Pair;\n" ++
+        "\n" ++
+        "// Comment containing a\ttab character must be sanitized for Zig.\n" ++
+        "int test_c_idioms(int v) {\n" ++
+        "    Pair p;\n" ++
+        "    p.a = p.b = v + 1;\n" ++
+        "    int x = 0, y = 0;\n" ++
+        "    x = y = p.a + p.b;\n" ++
+        "    return x + y;\n" ++
+        "}\n";
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cpp_path, .data = src });
+
+    const json_bytes = try ClangAst.dumpClangAstJson(allocator, io, .{ .source_path = cpp_path });
+    defer allocator.free(json_bytes);
+
+    const res = try CppTranslator.translateJson(allocator, json_bytes, .{ .source_file = cpp_path }, .{
+        .io = io,
+        .preserve_comments = true,
+    });
+    defer allocator.free(res.zig_source);
+
+    try testing.expectEqual(@as(usize, 0), res.parse_error_count);
+    try testing.expect(std.mem.find(u8, res.zig_source, "pub const Pair = struct {") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "Comment containing a tab character") != null);
+
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_gen_path, .data = res.zig_source });
+
+    const harness =
+        \\const std = @import("std");
+        \\const gen = @import("c_idioms_gen.zig");
+        \\
+        \\test "c idioms parity" {
+        \\    try std.testing.expectEqual(@as(i32, 20), gen.test_c_idioms(4));
+        \\}
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_harness_path, .data = harness });
+
+    const zig_res = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "test", zig_harness_path },
+    });
+    defer allocator.free(zig_res.stdout);
+    defer allocator.free(zig_res.stderr);
+    if (zig_res.term != .exited or zig_res.term.exited != 0) {
+        std.debug.print("c_idioms generated Zig failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
+            res.zig_source,
+            zig_res.stderr,
+        });
+        return error.ZigParityFailed;
+    }
+}

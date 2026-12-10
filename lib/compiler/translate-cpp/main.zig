@@ -80,7 +80,10 @@ pub fn main(init: std.process.Init) !void {
             .include_local_headers = true,
             .include_dirs = include_dirs.items,
         },
-        .{},
+        .{
+            .io = io,
+            .preserve_comments = true,
+        },
     );
     defer gpa.free(translated.zig_source);
 
