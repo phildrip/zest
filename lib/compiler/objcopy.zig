@@ -218,7 +218,7 @@ fn cmdObjCopy(arena: Allocator, io: Io, args: []const []const u8) !void {
             .in = &stdin_reader.interface,
             .out = &stdout_writer.interface,
         };
-        try server.serveStringMessage(.zig_version, builtin.zig_version_string);
+        try server.serveStringMessage(.zig_version, Server.compiler_version_string);
 
         var seen_update = false;
         while (true) {

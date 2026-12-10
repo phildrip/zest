@@ -169,6 +169,7 @@ int main(int argc, char **argv) {
             panic("unable to open config.zig for writing");
 
         const char *zig_version = "0.17.1-bootstrap";
+        const char *zest_version = "0.1.0-bootstrap+zig.0.17.1";
 
         int written = fprintf(f,
             "pub const have_llvm = false;\n"
@@ -178,6 +179,8 @@ int main(int argc, char **argv) {
             "pub const llvm_has_xtensa = false;\n"
             "pub const version: [:0]const u8 = \"%s\";\n"
             "pub const semver = @import(\"std\").SemanticVersion.parse(version) catch unreachable;\n"
+            "pub const zest_version: [:0]const u8 = \"%s\";\n"
+            "pub const zest_semver = @import(\"std\").SemanticVersion.parse(zest_version) catch unreachable;\n"
             "pub const enable_debug_extensions = false;\n"
             "pub const enable_logging = false;\n"
             "pub const enable_link_snapshots = false;\n"
@@ -188,7 +191,7 @@ int main(int argc, char **argv) {
             "pub const dev = .core;\n"
             "pub const io_mode: enum { threaded, evented } = .threaded;\n"
             "pub const value_interpret_mode = .direct;\n"
-        , zig_version);
+        , zig_version, zest_version);
         if (written < 100)
             panic("unable to write to config.zig file");
         if (fclose(f) != 0)

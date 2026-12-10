@@ -240,6 +240,7 @@ pub fn buildImportLib(comp: *Compilation, lib_name: []const u8, prog_node: std.P
     defer cache.manifest_dir.close(io);
 
     cache.hash.addBytes(build_options.version);
+    cache.hash.addBytes(build_options.zest_version);
     cache.hash.addOptionalBytes(comp.dirs.zig_lib.path);
     cache.hash.add(target.cpu.arch);
 

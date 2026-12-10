@@ -1,5 +1,6 @@
 const Server = @This();
 
+const builtin = @import("builtin");
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
@@ -12,6 +13,16 @@ const Configuration = std.Build.Configuration;
 
 in: *Reader,
 out: *Writer,
+
+/// Compiler identity string exchanged in the `.zig_version` IPC handshake.
+/// Under Zest builds this is `builtin.zest_version_string` so incompatible
+/// Zest versions and stock Zig compilers cannot talk across a mismatched
+/// protocol; when compiled by stock Zig (e.g. during bootstrap), it falls back
+/// to `builtin.zig_version_string`.
+pub const compiler_version_string: []const u8 = if (@hasDecl(builtin, "zest_version_string"))
+    builtin.zest_version_string
+else
+    builtin.zig_version_string;
 
 /// The ABI version of the build system protocol. Will be bumped whenever a
 /// backwards incompatible changes to the protocol is made.
