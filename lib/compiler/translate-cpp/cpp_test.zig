@@ -1571,3 +1571,1123 @@ test "adversarial R1 (2.3, 3.3, 4.3, 4.4): concrete/non-pure bases, struct memse
         return error.ZigSemaFailed;
     }
 }
+
+test "phase 3.1: smart header scoping (paired_header, all_local, main_only, extra_headers)" {
+    const synthetic_json =
+        \\{
+        \\  "id": "0x1",
+        \\  "kind": "TranslationUnitDecl",
+        \\  "inner": [
+        \\    {
+        \\      "id": "0x10",
+        \\      "kind": "FunctionDecl",
+        \\      "loc": { "file": "/proj/core/util.h", "line": 1 },
+        \\      "name": "util_helper",
+        \\      "type": { "qualType": "int ()" }
+        \\    },
+        \\    {
+        \\      "id": "0x11",
+        \\      "kind": "FunctionDecl",
+        \\      "loc": { "file": "/proj/core/extra.h", "line": 1 },
+        \\      "name": "extra_helper",
+        \\      "type": { "qualType": "int ()" }
+        \\    },
+        \\    {
+        \\      "id": "0x12",
+        \\      "kind": "FunctionDecl",
+        \\      "loc": { "file": "/proj/core/widget.h", "line": 1 },
+        \\      "name": "widget_decl",
+        \\      "type": { "qualType": "int ()" }
+        \\    },
+        \\    {
+        \\      "id": "0x13",
+        \\      "kind": "FunctionDecl",
+        \\      "loc": { "file": "/proj/core/widget.cpp", "line": 1 },
+        \\      "name": "widget_impl",
+        \\      "type": { "qualType": "int ()" }
+        \\    }
+        \\  ]
+        \\}
+    ;
+
+    // Default `.paired_header`: keeps ONLY widget.h + widget.cpp (skips util.h & extra.h).
+    {
+        var parsed = try ClangAst.extractUserDecls(testing.allocator, synthetic_json, .{
+            .source_file = "/proj/core/widget.cpp",
+            .header_scope = .paired_header,
+        });
+        defer parsed.deinit();
+        try testing.expectEqual(@as(usize, 2), parsed.decls.len);
+        try testing.expectEqualStrings("widget_decl", ClangAst.getStr(parsed.decls[0], "name").?);
+        try testing.expectEqualStrings("widget_impl", ClangAst.getStr(parsed.decls[1], "name").?);
+    }
+
+    // `.paired_header` + `extra_headers`: also keeps extra.h.
+    {
+        var parsed = try ClangAst.extractUserDecls(testing.allocator, synthetic_json, .{
+            .source_file = "/proj/core/widget.cpp",
+            .header_scope = .paired_header,
+            .extra_headers = &.{"extra.h"},
+        });
+        defer parsed.deinit();
+        try testing.expectEqual(@as(usize, 3), parsed.decls.len);
+        try testing.expectEqualStrings("extra_helper", ClangAst.getStr(parsed.decls[0], "name").?);
+        try testing.expectEqualStrings("widget_decl", ClangAst.getStr(parsed.decls[1], "name").?);
+        try testing.expectEqualStrings("widget_impl", ClangAst.getStr(parsed.decls[2], "name").?);
+    }
+
+    // `.main_only`: keeps ONLY widget.cpp.
+    {
+        var parsed = try ClangAst.extractUserDecls(testing.allocator, synthetic_json, .{
+            .source_file = "/proj/core/widget.cpp",
+            .header_scope = .main_only,
+        });
+        defer parsed.deinit();
+        try testing.expectEqual(@as(usize, 1), parsed.decls.len);
+        try testing.expectEqualStrings("widget_impl", ClangAst.getStr(parsed.decls[0], "name").?);
+    }
+
+    // `.all_local`: keeps all 4 local declarations.
+    {
+        var parsed = try ClangAst.extractUserDecls(testing.allocator, synthetic_json, .{
+            .source_file = "/proj/core/widget.cpp",
+            .header_scope = .all_local,
+        });
+        defer parsed.deinit();
+        try testing.expectEqual(@as(usize, 4), parsed.decls.len);
+    }
+}
+
+test "phase 3.2: reopened nested namespaces merge & anonymous namespace emits private decls" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    const work_dir = "/tmp/zest-cpp-parity-test";
+    try Io.Dir.cwd().createDirPath(io, work_dir);
+    const cpp_path = work_dir ++ "/reopened_ns.cpp";
+    const zig_gen_path = work_dir ++ "/reopened_ns_gen.zig";
+
+    const src =
+        \\namespace {
+        \\    const int kSecret = 40;
+        \\    int hidden_add(int x) { return x + kSecret; }
+        \\}
+        \\
+        \\int call_hidden(int y) {
+        \\    return hidden_add(y);
+        \\}
+        \\
+        \\namespace outer {
+        \\namespace inner {
+        \\    int first(int x);
+        \\}
+        \\}
+        \\
+        \\namespace outer {
+        \\namespace inner {
+        \\namespace {
+        \\    int helper(int v) { return v + 2; }
+        \\}
+        \\    int first(int x) { return helper(x); }
+        \\    int second(int x) { return first(x) * 3; }
+        \\}
+        \\}
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cpp_path, .data = src });
+
+    const json_bytes = try ClangAst.dumpClangAstJson(allocator, io, .{ .source_path = cpp_path });
+    defer allocator.free(json_bytes);
+
+    const res = try CppTranslator.translateJson(allocator, json_bytes, .{ .source_file = cpp_path }, .{
+        .io = io,
+    });
+    defer allocator.free(res.zig_source);
+
+    try testing.expectEqual(@as(usize, 0), res.parse_error_count);
+    // Anonymous namespace must NOT emit `anonymous_ns` wrapper; private decls live in enclosing scope.
+    try testing.expect(std.mem.find(u8, res.zig_source, "anonymous_ns") == null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "fn hidden_add(") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "pub fn hidden_add(") == null);
+    // `outer` and `inner` must each appear ONCE (merged, no duplicate struct decls!).
+    const first_outer = std.mem.find(u8, res.zig_source, "pub const outer = struct {").?;
+    try testing.expect(std.mem.findPos(u8, res.zig_source, first_outer + 1, "pub const outer = struct {") == null);
+    const first_inner = std.mem.find(u8, res.zig_source, "pub const inner = struct {").?;
+    try testing.expect(std.mem.findPos(u8, res.zig_source, first_inner + 1, "pub const inner = struct {") == null);
+
+    // Must pass Zig Sema!
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_gen_path, .data = res.zig_source });
+    const sema = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "build-obj", "-fno-emit-bin", zig_gen_path },
+    });
+    defer allocator.free(sema.stdout);
+    defer allocator.free(sema.stderr);
+    if (sema.term != .exited or sema.term.exited != 0) {
+        std.debug.print("reopened_ns Sema failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
+            res.zig_source,
+            sema.stderr,
+        });
+        return error.ZigSemaFailed;
+    }
+}
+
+test "phase 3.3: PDFium vocabulary (span, subspan<O,N>, Copy/Fill, Get/PutUInt32LSBFirst, StrictNumeric, CheckedNumeric, DataVector, fallback escaping)" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    const work_dir = "/tmp/zest-cpp-parity-test";
+    try Io.Dir.cwd().createDirPath(io, work_dir);
+    const hdr_path = work_dir ++ "/pdfium_vocab_mock.h";
+    const cpp_path = work_dir ++ "/pdfium_vocab.cpp";
+    const zig_gen_path = work_dir ++ "/pdfium_vocab_gen.zig";
+
+    // Separate mock header (skipped by `.paired_header`) mimicking PDFium's headers.
+    const mock_hdr =
+        \\#pragma once
+        \\#include <stddef.h>
+        \\#include <stdint.h>
+        \\#include <array>
+        \\#include <limits>
+        \\#include <optional>
+        \\#include <utility>
+        \\#include <vector>
+        \\
+        \\namespace pdfium {
+        \\inline constexpr size_t dynamic_extent = static_cast<size_t>(-1);
+        \\template <typename T, size_t Extent = dynamic_extent>
+        \\class span {
+        \\public:
+        \\    T* p = nullptr;
+        \\    size_t n = 0;
+        \\    constexpr span() = default;
+        \\    template <size_t N>
+        \\    constexpr span(T (&arr)[N]) : p(arr), n(N) {}
+        \\    template <size_t N>
+        \\    constexpr span(std::array<T, N>& arr) : p(arr.data()), n(N) {}
+        \\    constexpr span(T* ptr, size_t len) : p(ptr), n(len) {}
+        \\    template <typename U, size_t E>
+        \\    constexpr span(const span<U, E>& other) : p(other.p), n(other.n) {}
+        \\    constexpr size_t size() const { return n; }
+        \\    constexpr bool empty() const { return n == 0; }
+        \\    constexpr T* data() const { return p; }
+        \\    constexpr T& operator[](size_t i) const { return p[i]; }
+        \\    constexpr span<T> first(size_t count) const { return span<T>(p, count); }
+        \\    template <size_t Count>
+        \\    constexpr span<T, Count> first() const { return span<T, Count>(p, Count); }
+        \\    constexpr span<T> last(size_t count) const { return span<T>(p + (n - count), count); }
+        \\    constexpr span<T> subspan(size_t off) const { return span<T>(p + off, n - off); }
+        \\    constexpr span<T> subspan(size_t off, size_t count) const { return span<T>(p + off, count); }
+        \\    template <size_t Off, size_t Count = dynamic_extent>
+        \\    constexpr span<T, Count> subspan() const { return span<T, Count>(p + Off, Count == dynamic_extent ? n - Off : Count); }
+        \\};
+        \\template <typename T, size_t N> span(T (&)[N]) -> span<T, N>;
+        \\template <typename T, size_t N> span(std::array<T, N>&) -> span<T, N>;
+        \\template <typename T> using raw_span = span<T>;
+        \\
+        \\template <typename T>
+        \\class StrictNumeric {
+        \\public:
+        \\    T val;
+        \\    constexpr StrictNumeric(T v) : val(v) {}
+        \\    constexpr operator T() const { return val; }
+        \\};
+        \\
+        \\namespace internal {
+        \\template <typename T>
+        \\class CheckedNumeric {
+        \\public:
+        \\    T v = 0;
+        \\    bool ok = true;
+        \\    constexpr CheckedNumeric() = default;
+        \\    template <typename U> constexpr CheckedNumeric(U x) : v(static_cast<T>(x)) {}
+        \\    constexpr bool IsValid() const { return ok; }
+        \\    constexpr T ValueOrDie() const { return v; }
+        \\    template <typename U> CheckedNumeric& operator+=(U rhs) { v += static_cast<T>(rhs); return *this; }
+        \\    template <typename U> CheckedNumeric& operator-=(U rhs) { v -= static_cast<T>(rhs); return *this; }
+        \\    template <typename U> CheckedNumeric& operator*=(U rhs) { v *= static_cast<T>(rhs); return *this; }
+        \\    template <typename U> CheckedNumeric& operator/=(U rhs) { v /= static_cast<T>(rhs); return *this; }
+        \\};
+        \\}  // namespace internal
+        \\}  // namespace pdfium
+        \\
+        \\using FX_SAFE_UINT32 = pdfium::internal::CheckedNumeric<uint32_t>;
+        \\template <typename T> using DataVector = std::vector<T>;
+        \\
+        \\namespace fxcrt {
+        \\template <typename Src, typename Dst> void Copy(Src, Dst) {}
+        \\template <typename Dst, typename V> void Fill(Dst, V) {}
+        \\inline uint32_t GetUInt32LSBFirst(pdfium::span<const uint8_t, 4> s) { return s[0]; }
+        \\inline void PutUInt32LSBFirst(uint32_t v, pdfium::span<uint8_t, 4> s) { s[0] = static_cast<uint8_t>(v); }
+        \\}  // namespace fxcrt
+        \\
+        \\template <size_t Alignment>
+        \\inline size_t FxAlignToBoundary(size_t size) { return (size + Alignment - 1) & ~(Alignment - 1); }
+        \\
+        \\template <typename A, typename B> struct UnknownExternalPair { A a; B b; };
+        \\
+    ;
+    const src =
+        \\#include "pdfium_vocab_mock.h"
+        \\
+        \\struct Holder {
+        \\    static constexpr size_t kBlock = 4;
+        \\    std::array<uint32_t, kBlock> words;
+        \\    pdfium::raw_span<const uint8_t> view;
+        \\};
+        \\
+        \\uint32_t process_span(pdfium::span<const uint8_t> data, pdfium::span<uint8_t> out) {
+        \\    if (data.empty()) return 0;
+        \\    uint8_t tmp[8] = {};
+        \\    auto tmp_span = pdfium::span(tmp);
+        \\    fxcrt::Fill(tmp_span, static_cast<uint8_t>(0));
+        \\    fxcrt::Copy(data.first(4), tmp_span.subspan<0, 4>());
+        \\    uint32_t word = fxcrt::GetUInt32LSBFirst(tmp_span.subspan<0, 4>());
+        \\    fxcrt::PutUInt32LSBFirst(word, out.first<4u>());
+        \\    data = data.subspan<4u>();
+        \\    return word + static_cast<uint32_t>(data.size());
+        \\}
+        \\
+        \\size_t align8(pdfium::StrictNumeric<size_t> n) {
+        \\    size_t max_v = std::numeric_limits<size_t>::max();
+        \\    return FxAlignToBoundary<8>(n) < max_v ? FxAlignToBoundary<8>(n) : 0;
+        \\}
+        \\
+        \\std::optional<uint32_t> safe_mul_add(uint32_t a, int b) {
+        \\    FX_SAFE_UINT32 acc = a;
+        \\    acc *= b;
+        \\    acc += 7;
+        \\    acc /= 8;
+        \\    if (!acc.IsValid()) return std::nullopt;
+        \\    return acc.ValueOrDie();
+        \\}
+        \\
+        \\void swap_words(Holder* h) {
+        \\    std::swap(h->words[0], h->words[1]);
+        \\}
+        \\
+        \\DataVector<uint8_t> make_buf() {
+        \\    DataVector<uint8_t> buf(16);
+        \\    return buf;
+        \\}
+        \\
+        \\// Fallback sanitization check: unknown template type must NEVER emit raw `<...>`.
+        \\using WeirdAlias = UnknownExternalPair<int, float>;
+        \\
+    ;
+
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = hdr_path, .data = mock_hdr });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cpp_path, .data = src });
+
+    const json_bytes = try ClangAst.dumpClangAstJson(allocator, io, .{
+        .source_path = cpp_path,
+        .extra_args = &.{ "-I", work_dir },
+    });
+    defer allocator.free(json_bytes);
+
+    const res = try CppTranslator.translateJson(allocator, json_bytes, .{ .source_file = cpp_path }, .{
+        .io = io,
+    });
+    defer allocator.free(res.zig_source);
+
+    try testing.expectEqual(@as(usize, 0), res.parse_error_count);
+    // Zero raw C++ template angle brackets in emitted Zig!
+    try testing.expect(std.mem.find(u8, res.zig_source, "UnknownExternalPair<") == null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "pdfium::span") == null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "std.mem.readInt(u32,") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "std.mem.writeInt(u32,") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "@memcpy(") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "@memset(") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "std.mem.alignForward(usize,") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "std.math.maxInt(usize)") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "CheckedNumeric(u32)") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "std.mem.swap(@TypeOf(") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "std.ArrayListUnmanaged(u8)") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "data_arg: []const u8") != null);
+
+    // Strip the intentionally-unresolved external alias line before running Sema on the rest.
+    const alias_cut = std.mem.find(u8, res.zig_source, "pub const WeirdAlias") orelse res.zig_source.len;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_gen_path, .data = res.zig_source[0..alias_cut] });
+    const sema = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "build-obj", "-fno-emit-bin", zig_gen_path },
+    });
+    defer allocator.free(sema.stdout);
+    defer allocator.free(sema.stderr);
+    if (sema.term != .exited or sema.term.exited != 0) {
+        std.debug.print("pdfium_vocab Sema failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
+            res.zig_source,
+            sema.stderr,
+        });
+        return error.ZigSemaFailed;
+    }
+}
+
+test "phase 3.4: C++ semantics lifting (unsigned wrap, shift casts, @intFromBool, reassigned param, CXXDefaultInitExpr, CHECK/assert, static constexpr)" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    const work_dir = "/tmp/zest-cpp-parity-test";
+    try Io.Dir.cwd().createDirPath(io, work_dir);
+    const cpp_path = work_dir ++ "/semantics_p3.cpp";
+    const zig_gen_path = work_dir ++ "/semantics_p3_gen.zig";
+
+    const src =
+        \\#include <assert.h>
+        \\#include <stdint.h>
+        \\#include <stddef.h>
+        \\#include <array>
+        \\
+        \\namespace pdfium {
+        \\inline void ImmediateCrash() { __builtin_trap(); }
+        \\}
+        \\#define CHECK(cond) do { if (__builtin_expect(!(cond), 0)) pdfium::ImmediateCrash(); } while (false)
+        \\
+        \\struct Counter {
+        \\    static constexpr int32_t kStep = 16;
+        \\    size_t pos_ = 0;
+        \\    uint32_t limit_;
+        \\    explicit Counter(uint32_t lim) : limit_(lim) {
+        \\        CHECK(lim > 0);
+        \\        assert(lim <= 1024);
+        \\    }
+        \\};
+        \\
+        \\struct State {
+        \\    std::array<uint32_t, 2> total;
+        \\};
+        \\
+        \\uint32_t hash_step(uint32_t a, uint8_t b, uint32_t shift_amt) {
+        \\    State st;
+        \\    st.total[0] = 0;
+        \\    st.total[1] = 0;
+        \\    a += static_cast<uint32_t>(b) << shift_amt;
+        \\    uint32_t carry = (a < shift_amt);
+        \\    uint32_t mask = (1 << (7 - (shift_amt & 7)));
+        \\    a = a * 2654435761u - mask + carry + static_cast<uint32_t>(Counter::kStep);
+        \\    st.total[0] += a;
+        \\    return st.total[0];
+        \\}
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cpp_path, .data = src });
+
+    const json_bytes = try ClangAst.dumpClangAstJson(allocator, io, .{ .source_path = cpp_path });
+    defer allocator.free(json_bytes);
+
+    const res = try CppTranslator.translateJson(allocator, json_bytes, .{ .source_file = cpp_path }, .{
+        .io = io,
+    });
+    defer allocator.free(res.zig_source);
+
+    try testing.expectEqual(@as(usize, 0), res.parse_error_count);
+    // Unsigned wrapping ops
+    try testing.expect(std.mem.find(u8, res.zig_source, "+%=") != null or std.mem.find(u8, res.zig_source, "+%") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "*%") != null);
+    // Bool to int via @intFromBool
+    try testing.expect(std.mem.find(u8, res.zig_source, "@intFromBool(") != null);
+    // Reassigned parameter `a` -> `a_arg` + `var a = a_arg;`
+    try testing.expect(std.mem.find(u8, res.zig_source, "a_arg: u32") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "var a = a_arg;") != null);
+    // CXXDefaultInitExpr -> `self.pos_ = 0;` (not undefined)
+    try testing.expect(std.mem.find(u8, res.zig_source, "self.pos_ = 0;") != null);
+    // CHECK -> @panic("CHECK failed"), assert -> std.debug.assert
+    try testing.expect(std.mem.find(u8, res.zig_source, "@panic(\"CHECK failed\")") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "std.debug.assert(") != null);
+    // Static member constant
+    try testing.expect(std.mem.find(u8, res.zig_source, "pub const kStep: i32 = 16;") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "Counter.kStep") != null);
+
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_gen_path, .data = res.zig_source });
+    const sema = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "build-obj", "-fno-emit-bin", zig_gen_path },
+    });
+    defer allocator.free(sema.stdout);
+    defer allocator.free(sema.stderr);
+    if (sema.term != .exited or sema.term.exited != 0) {
+        std.debug.print("semantics_p3 Sema failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
+            res.zig_source,
+            sema.stderr,
+        });
+        return error.ZigSemaFailed;
+    }
+}
+
+test "phase 3.5: GoogleTest TEST/EXPECT_* auto-lifting compiles and passes zig test" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    const work_dir = "/tmp/zest-cpp-parity-test";
+    try Io.Dir.cwd().createDirPath(io, work_dir);
+    const shim_dir = work_dir ++ "/gtest-shim";
+    const cpp_path = work_dir ++ "/sample_gtest_unittest.cpp";
+    const zig_gen_path = work_dir ++ "/sample_gtest_unittest.zig";
+
+    try ClangAst.writeGtestShimHeaders(io, shim_dir);
+
+    const src =
+        \\#include "testing/gtest/include/gtest/gtest.h"
+        \\
+        \\static int square(int x) { return x * x; }
+        \\
+        \\TEST(MathSuite, BasicChecks) {
+        \\    EXPECT_EQ(9, square(3));
+        \\    ASSERT_EQ(16, square(4));
+        \\    EXPECT_NE(10, square(3));
+        \\    EXPECT_TRUE(square(5) == 25);
+        \\    EXPECT_FALSE(square(2) == 5);
+        \\    EXPECT_LT(square(2), square(3));
+        \\    EXPECT_LE(square(3), 9);
+        \\    EXPECT_GT(square(4), 10);
+        \\    EXPECT_GE(square(4), 16);
+        \\    EXPECT_NEAR(3.14, 3.1415, 0.01);
+        \\}
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cpp_path, .data = src });
+
+    const json_bytes = try ClangAst.dumpClangAstJson(allocator, io, .{
+        .source_path = cpp_path,
+        .extra_args = &.{ "-I", shim_dir },
+    });
+    defer allocator.free(json_bytes);
+
+    const res = try CppTranslator.translateJson(allocator, json_bytes, .{ .source_file = cpp_path }, .{
+        .io = io,
+    });
+    defer allocator.free(res.zig_source);
+
+    try testing.expectEqual(@as(usize, 0), res.parse_error_count);
+    try testing.expect(std.mem.find(u8, res.zig_source, "test \"MathSuite.BasicChecks\" {") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "try std.testing.expectEqual(") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "try std.testing.expect(") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "try std.testing.expectApproxEqAbs(") != null);
+
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_gen_path, .data = res.zig_source });
+    const run = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "test", zig_gen_path },
+    });
+    defer allocator.free(run.stdout);
+    defer allocator.free(run.stderr);
+    if (run.term != .exited or run.term.exited != 0) {
+        std.debug.print("gtest auto-lift zig test failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
+            res.zig_source,
+            run.stderr,
+        });
+        return error.ZigTestFailed;
+    }
+}
+
+test "phase 3.6: comma-operator flattening, unused range-for capture, empty ctor, and ternary literal cast" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    const work_dir = "/tmp/zest-cpp-parity-test";
+    try Io.Dir.cwd().createDirPath(io, work_dir);
+    const cpp_path = work_dir ++ "/p3_edges.cpp";
+    const zig_gen_path = work_dir ++ "/p3_edges_gen.zig";
+
+    const src =
+        \\#include <stddef.h>
+        \\#include <stdint.h>
+        \\
+        \\struct EmptyCtor {
+        \\    int x;
+        \\    EmptyCtor() {}
+        \\};
+        \\
+        \\uint32_t run_edges(uint32_t n, uint8_t b) {
+        \\    EmptyCtor e;
+        \\    e.x = 0;
+        \\    uint32_t acc = 0;
+        \\    for (size_t i = 0; i < n; ++i) {
+        \\        (acc ^= 1u, acc += 2u);
+        \\    }
+        \\    uint32_t bit = (b & 1) ? 1 : 0;
+        \\    return acc + bit + static_cast<uint32_t>(e.x);
+        \\}
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cpp_path, .data = src });
+
+    const json_bytes = try ClangAst.dumpClangAstJson(allocator, io, .{ .source_path = cpp_path });
+    defer allocator.free(json_bytes);
+
+    const res = try CppTranslator.translateJson(allocator, json_bytes, .{ .source_file = cpp_path }, .{
+        .io = io,
+    });
+    defer allocator.free(res.zig_source);
+
+    try testing.expectEqual(@as(usize, 0), res.parse_error_count);
+    try testing.expect(std.mem.find(u8, res.zig_source, ") |_| {") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "return undefined;") != null);
+
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_gen_path, .data = res.zig_source });
+    const sema = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "build-obj", "-fno-emit-bin", zig_gen_path },
+    });
+    defer allocator.free(sema.stdout);
+    defer allocator.free(sema.stderr);
+    if (sema.term != .exited or sema.term.exited != 0) {
+        std.debug.print("p3_edges Sema failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
+            res.zig_source,
+            sema.stderr,
+        });
+        return error.ZigSemaFailed;
+    }
+}
+
+test "phase 3 R1.1-R1.4: comptime_int casts, signed/unsigned conversions, compound /= %=, unsigned literals & unary minus" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    const work_dir = "/tmp/zest-cpp-parity-test";
+    try Io.Dir.cwd().createDirPath(io, work_dir);
+    const cpp_path = work_dir ++ "/r1_arith_casts.cpp";
+    const zig_gen_path = work_dir ++ "/r1_arith_casts_gen.zig";
+    const zig_harness_path = work_dir ++ "/r1_arith_casts_test.zig";
+
+    const src =
+        \\#include <stddef.h>
+        \\#include <stdint.h>
+        \\
+        \\enum LimitEnum { kLimit = 16 };
+        \\
+        \\uint64_t sign_ext_i32_to_u64(int32_t x) {
+        \\    return static_cast<uint64_t>(x);
+        \\}
+        \\
+        \\size_t sign_ext_i32_to_usize(int32_t x) {
+        \\    return static_cast<size_t>(x);
+        \\}
+        \\
+        \\int32_t narrow_i64_to_i32(int64_t x) {
+        \\    return static_cast<int32_t>(x);
+        \\}
+        \\
+        \\uint32_t comptime_casts(uint32_t n) {
+        \\    uint32_t a = static_cast<uint32_t>(kLimit);
+        \\    uint32_t b = -1u;
+        \\    uint32_t c = (1u + 2u) * 3u;
+        \\    uint32_t d = ((1u) << (n & 7u));
+        \\    uint32_t e = -n;
+        \\    return a + b + c + d + e;
+        \\}
+        \\
+        \\uint8_t compound_div_rem(uint8_t x, uint32_t d) {
+        \\    x /= d;
+        \\    x %= d;
+        \\    return x;
+        \\}
+        \\
+        \\int32_t signed_compound_div(int32_t x, int32_t d) {
+        \\    x /= d;
+        \\    x %= d;
+        \\    return x;
+        \\}
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cpp_path, .data = src });
+
+    const json_bytes = try ClangAst.dumpClangAstJson(allocator, io, .{ .source_path = cpp_path });
+    defer allocator.free(json_bytes);
+
+    const res = try CppTranslator.translateJson(allocator, json_bytes, .{ .source_file = cpp_path }, .{
+        .io = io,
+    });
+    defer allocator.free(res.zig_source);
+
+    try testing.expectEqual(@as(usize, 0), res.parse_error_count);
+    // Defect 1: enum constant must NOT emit `@bitCast(16)` on bare comptime_int!
+    try testing.expect(std.mem.find(u8, res.zig_source, "@bitCast(16)") == null);
+    // Defect 4: unary minus on unsigned uses `-%`
+    try testing.expect(std.mem.find(u8, res.zig_source, "-%") != null);
+
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_gen_path, .data = res.zig_source });
+    const harness =
+        \\const std = @import("std");
+        \\const m = @import("r1_arith_casts_gen.zig");
+        \\test "runtime semantics" {
+        \\    // Defect 2: signed -1 -> u64 / usize must sign-extend to all-1s without trapping!
+        \\    try std.testing.expectEqual(@as(u64, 0xFFFFFFFFFFFFFFFF), m.sign_ext_i32_to_u64(-1));
+        \\    try std.testing.expectEqual(@as(usize, std.math.maxInt(usize)), m.sign_ext_i32_to_usize(-1));
+        \\    // Defect 2: signed i64 narrowing to i32 wraps two's-complement without trapping!
+        \\    try std.testing.expectEqual(@as(i32, -1), m.narrow_i64_to_i32(0x1_FFFFFFFF));
+        \\    // Defect 3: uint8_t(200) /= uint32_t(256) must be 0, NOT divide by truncate(256)==0!
+        \\    try std.testing.expectEqual(@as(u8, 0), m.compound_div_rem(200, 256));
+        \\    try std.testing.expectEqual(@as(i32, 0), m.signed_compound_div(-10, 3));
+        \\    try std.testing.expectEqual(@as(i32, -2), m.signed_compound_div(-17, 3));
+        \\    // Defect 4: unsigned literal math, parenthesized literal shift, unary minus
+        \\    _ = m.comptime_casts(3);
+        \\}
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_harness_path, .data = harness });
+    const run = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "test", "-lc", zig_harness_path },
+    });
+    defer allocator.free(run.stdout);
+    defer allocator.free(run.stderr);
+    if (run.term != .exited or run.term.exited != 0) {
+        std.debug.print("r1_arith_casts failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
+            res.zig_source,
+            run.stderr,
+        });
+        return error.ZigTestFailed;
+    }
+}
+
+test "phase 3 R1.5-R1.6: CheckedNumeric mixed-sign/INT_MIN/cross-type & RAII std::move + early return" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    const work_dir = "/tmp/zest-cpp-parity-test";
+    try Io.Dir.cwd().createDirPath(io, work_dir);
+    const hdr_path = work_dir ++ "/r1_checked_mock.h";
+    const cpp_path = work_dir ++ "/r1_checked_raii.cpp";
+    const zig_gen_path = work_dir ++ "/r1_checked_raii_gen.zig";
+    const zig_harness_path = work_dir ++ "/r1_checked_raii_test.zig";
+
+    const mock_hdr =
+        \\#pragma once
+        \\#include <stddef.h>
+        \\#include <stdint.h>
+        \\#include <utility>
+        \\#include <vector>
+        \\namespace pdfium {
+        \\namespace internal {
+        \\template <typename T>
+        \\class CheckedNumeric {
+        \\public:
+        \\    T v = 0;
+        \\    bool ok = true;
+        \\    constexpr CheckedNumeric() = default;
+        \\    template <typename U> constexpr CheckedNumeric(U x) : v(static_cast<T>(x)) {}
+        \\    template <typename U> constexpr CheckedNumeric(const CheckedNumeric<U>& o) : v(static_cast<T>(o.v)), ok(o.ok) {}
+        \\    constexpr bool IsValid() const { return ok; }
+        \\    constexpr T ValueOrDie() const { return v; }
+        \\    template <typename U> CheckedNumeric& operator+=(U rhs) { return *this; }
+        \\    template <typename U> CheckedNumeric& operator-=(U rhs) { return *this; }
+        \\    template <typename U> CheckedNumeric& operator*=(U rhs) { return *this; }
+        \\    template <typename U> CheckedNumeric& operator/=(U rhs) { return *this; }
+        \\};
+        \\}
+        \\}
+        \\using FX_SAFE_UINT32 = pdfium::internal::CheckedNumeric<uint32_t>;
+        \\using FX_SAFE_INT32 = pdfium::internal::CheckedNumeric<int32_t>;
+        \\using FX_SAFE_SIZE_T = pdfium::internal::CheckedNumeric<size_t>;
+        \\
+    ;
+    const src =
+        \\#include "r1_checked_mock.h"
+        \\
+        \\bool test_int_min_div() {
+        \\    FX_SAFE_INT32 x = -2147483647 - 1;
+        \\    x /= -1;
+        \\    return x.IsValid();
+        \\}
+        \\
+        \\uint32_t test_mixed_sign() {
+        \\    FX_SAFE_UINT32 a = 10u;
+        \\    a += -3;
+        \\    a -= -2;
+        \\    FX_SAFE_UINT32 z = 0u;
+        \\    z *= -1;
+        \\    FX_SAFE_SIZE_T s(a);
+        \\    s += z;
+        \\    return static_cast<uint32_t>(s.ValueOrDie());
+        \\}
+        \\
+        \\bool test_mixed_sign_underflow() {
+        \\    FX_SAFE_UINT32 a = 2u;
+        \\    a += -5;
+        \\    return a.IsValid();
+        \\}
+        \\
+        \\std::vector<int> make_or_early(bool early) {
+        \\    std::vector<int> v;
+        \\    v.push_back(42);
+        \\    if (early) {
+        \\        return std::vector<int>();
+        \\    }
+        \\    return std::move(v);
+        \\}
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = hdr_path, .data = mock_hdr });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cpp_path, .data = src });
+
+    const json_bytes = try ClangAst.dumpClangAstJson(allocator, io, .{
+        .source_path = cpp_path,
+        .extra_args = &.{ "-I", work_dir },
+    });
+    defer allocator.free(json_bytes);
+
+    const res = try CppTranslator.translateJson(allocator, json_bytes, .{ .source_file = cpp_path }, .{
+        .io = io,
+    });
+    defer allocator.free(res.zig_source);
+
+    try testing.expectEqual(@as(usize, 0), res.parse_error_count);
+    // Defect 6: must track move flag so early return frees `v` and `return std::move(v)` does NOT UAF!
+    try testing.expect(std.mem.find(u8, res.zig_source, "v_moved") != null);
+
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_gen_path, .data = res.zig_source });
+    const harness =
+        \\const std = @import("std");
+        \\const m = @import("r1_checked_raii_gen.zig");
+        \\test "CheckedNumeric & RAII move parity" {
+        \\    try std.testing.expect(!m.test_int_min_div());
+        \\    try std.testing.expectEqual(@as(u32, 9), m.test_mixed_sign());
+        \\    try std.testing.expect(!m.test_mixed_sign_underflow());
+        \\    var v1 = m.make_or_early(false);
+        \\    defer v1.deinit(std.heap.c_allocator);
+        \\    try std.testing.expectEqual(@as(usize, 1), v1.items.len);
+        \\    try std.testing.expectEqual(@as(i32, 42), v1.items[0]);
+        \\    var v2 = m.make_or_early(true);
+        \\    defer v2.deinit(std.heap.c_allocator);
+        \\    try std.testing.expectEqual(@as(usize, 0), v2.items.len);
+        \\}
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_harness_path, .data = harness });
+    const run = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "test", "-lc", zig_harness_path },
+    });
+    defer allocator.free(run.stdout);
+    defer allocator.free(run.stderr);
+    if (run.term != .exited or run.term.exited != 0) {
+        std.debug.print("r1_checked_raii failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
+            res.zig_source,
+            run.stderr,
+        });
+        return error.ZigTestFailed;
+    }
+}
+
+test "phase 3 R1.7-R1.12: balanced template args, span copy/str-lit, bare-name guard, _arg collision, anon vis, path norm" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    // Defect 12a: Path normalization (`./foo.h` matches `foo.cpp`; `/proj/inc` must NOT match `/proj/inc_other/a.h`).
+    try testing.expect(ClangAst.isPairedHeader("./foo.h", "foo.cpp"));
+    try testing.expect(ClangAst.isPairedHeader("foo.h", "./foo.cpp"));
+    try testing.expect(ClangAst.isPairedHeader("./dir/foo.hpp", "dir/foo.cpp"));
+    const norm_json =
+        \\{
+        \\  "id": "0x1",
+        \\  "kind": "TranslationUnitDecl",
+        \\  "inner": [
+        \\    { "id": "0x2", "kind": "FunctionDecl", "loc": { "file": "/proj/inc_other/bad.h", "line": 1 }, "name": "bad_fn", "type": { "qualType": "int ()" } },
+        \\    { "id": "0x3", "kind": "FunctionDecl", "loc": { "file": "/proj/inc/good.h", "line": 1 }, "name": "good_fn", "type": { "qualType": "int ()" } },
+        \\    { "id": "0x4", "kind": "FunctionDecl", "loc": { "file": "/proj/src/main.cpp", "line": 1 }, "name": "main_fn", "type": { "qualType": "int ()" } }
+        \\  ]
+        \\}
+    ;
+    {
+        var parsed = try ClangAst.extractUserDecls(allocator, norm_json, .{
+            .source_file = "/proj/src/main.cpp",
+            .header_scope = .all_local,
+            .include_dirs = &.{"/proj/inc"},
+        });
+        defer parsed.deinit();
+        try testing.expectEqual(@as(usize, 2), parsed.decls.len);
+        try testing.expectEqualStrings("good_fn", ClangAst.getStr(parsed.decls[0], "name").?);
+        try testing.expectEqualStrings("main_fn", ClangAst.getStr(parsed.decls[1], "name").?);
+    }
+
+    const work_dir = "/tmp/zest-cpp-parity-test";
+    try Io.Dir.cwd().createDirPath(io, work_dir);
+    const hdr_path = work_dir ++ "/r1_misc_mock.h";
+    const cpp_path = work_dir ++ "/r1_misc.cpp";
+    const zig_gen_path = work_dir ++ "/r1_misc_gen.zig";
+
+    const mock_hdr =
+        \\#pragma once
+        \\#include <stddef.h>
+        \\#include <stdint.h>
+        \\namespace pdfium {
+        \\inline constexpr size_t dynamic_extent = static_cast<size_t>(-1);
+        \\template <typename T, size_t E = dynamic_extent>
+        \\struct span {
+        \\    T* p = nullptr; size_t n = 0;
+        \\    constexpr span() = default;
+        \\    template <size_t N> constexpr span(T (&a)[N]) : p(a), n(N) {}
+        \\    template <size_t Off, size_t Cnt = dynamic_extent>
+        \\    constexpr span<T, Cnt> subspan() const { return {}; }
+        \\};
+        \\template <typename T, size_t N> span(T (&)[N]) -> span<T, N>;
+        \\}
+        \\namespace fxcrt {
+        \\template <typename Src, typename Dst> void Copy(Src, Dst) {}
+        \\template <typename Dst, typename V> void Fill(Dst, V) {}
+        \\}
+        \\struct ExternalMetric {
+        \\    static int max() { return 99; }
+        \\};
+        \\int Copy(int a, int b);
+        \\
+    ;
+    const src =
+        \\#include "r1_misc_mock.h"
+        \\
+        \\struct Cfg {
+        \\    static constexpr size_t kOff = 2;
+        \\    static constexpr size_t kLen = 4;
+        \\};
+        \\
+        \\// Defect 7: nested template args + `::` inside subspan + shift expression
+        \\pdfium::span<const uint8_t, 4> slice_cfg(pdfium::span<const uint8_t> s) {
+        \\    return s.subspan<Cfg::kOff, (1 << 2)>();
+        \\}
+        \\
+        \\// Defect 8: span param passed to fxcrt::Fill/Copy must NOT become `var dst = dst_arg;`
+        \\// and string literal into span must NOT emit `&"abc"`.
+        \\void fill_and_copy(pdfium::span<uint8_t> dst) {
+        \\    fxcrt::Fill(dst, static_cast<uint8_t>(0));
+        \\    fxcrt::Copy(pdfium::span<const char>("abc"), dst);
+        \\}
+        \\
+        \\// Defect 9: unrelated `ExternalMetric::max()` and `Copy(int, int)` must NOT be hijacked!
+        \\int keep_unrelated(int a, int b) {
+        \\    return ExternalMetric::max() + Copy(a, b);
+        \\}
+        \\
+        \\// Defect 10: reassigned param `x` colliding with existing param `x_arg`
+        \\int param_collision(int x, int x_arg) {
+        \\    x += x_arg;
+        \\    return x;
+        \\}
+        \\
+        \\// Defect 11: anonymous namespace template & abstract interface must omit `pub`
+        \\namespace {
+        \\template <typename T>
+        \\struct AnonBox { T v; };
+        \\template <typename T>
+        \\T anon_id(T v) { return v; }
+        \\class AnonIface {
+        \\public:
+        \\    virtual int get() const = 0;
+        \\    virtual ~AnonIface() {}
+        \\};
+        \\}
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = hdr_path, .data = mock_hdr });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cpp_path, .data = src });
+
+    const json_bytes = try ClangAst.dumpClangAstJson(allocator, io, .{
+        .source_path = cpp_path,
+        .extra_args = &.{ "-I", work_dir },
+    });
+    defer allocator.free(json_bytes);
+
+    const res = try CppTranslator.translateJson(allocator, json_bytes, .{ .source_file = cpp_path }, .{
+        .io = io,
+    });
+    defer allocator.free(res.zig_source);
+
+    try testing.expectEqual(@as(usize, 0), res.parse_error_count);
+    // Defect 7: Cfg.kOff and (1 << 2) recovered cleanly!
+    try testing.expect(std.mem.find(u8, res.zig_source, "s[Cfg.kOff..][0..(1 << 2)]") != null);
+    // Defect 8: span param stays immutable and string literal coerces directly.
+    const res_imp = try CppTranslator.translateJson(allocator, norm_json, .{ .source_file = "/proj/src/main.cpp" }, .{
+        .extra_imports = &.{.{ .symbol = "Mod", .module_path = "a\"b\\c.zig" }},
+    });
+    defer allocator.free(res_imp.zig_source);
+    try testing.expect(std.mem.find(u8, res_imp.zig_source, "const Mod = @import(\"a\\\"b\\\\c.zig\").Mod;") != null);
+
+    // Defect 8: `dst` stays plain param (not mutated), `"abc"` coerces without `&`!
+    try testing.expect(std.mem.find(u8, res.zig_source, "pub fn fill_and_copy(dst: []u8) void") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "const _src = \"abc\";") != null);
+    // Defect 9: `ExternalMetric::max()` NOT turned into `std.math.maxInt`, `Copy(a, b)` NOT turned into `@memcpy` and `b` not mutated!
+    try testing.expect(std.mem.find(u8, res.zig_source, "maxInt") == null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "pub fn keep_unrelated(a: i32, b: i32) i32") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "Copy(a, b)") != null);
+    // Defect 10: no duplicate `x_arg` param name!
+    try testing.expect(std.mem.find(u8, res.zig_source, "x_arg_1: i32, x_arg: i32") != null);
+    // Defect 11: anonymous namespace template & interface must NOT have `pub`!
+    try testing.expect(std.mem.find(u8, res.zig_source, "pub fn AnonBox(") == null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "pub fn anon_id(") == null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "pub const AnonIface = struct {") == null);
+
+    // Verify Sema on the self-contained functions (strip `keep_unrelated` which calls external `ExternalMetric::max`).
+    const cut_pos = std.mem.find(u8, res.zig_source, "pub fn keep_unrelated") orelse res.zig_source.len;
+    const after_keep = std.mem.find(u8, res.zig_source, "pub fn param_collision") orelse res.zig_source.len;
+    const check_src = try std.mem.concat(allocator, u8, &.{ res.zig_source[0..cut_pos], res.zig_source[after_keep..] });
+    defer allocator.free(check_src);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_gen_path, .data = check_src });
+    const sema = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "build-obj", "-fno-emit-bin", zig_gen_path },
+    });
+    defer allocator.free(sema.stdout);
+    defer allocator.free(sema.stderr);
+    if (sema.term != .exited or sema.term.exited != 0) {
+        std.debug.print("r1_misc Sema failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
+            check_src,
+            sema.stderr,
+        });
+        return error.ZigSemaFailed;
+    }
+}
+
+test "phase 3 R2: shift RHS compound literals & mixed-sign compound /= %=" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    const work_dir = "/tmp/zest-cpp-parity-test";
+    try Io.Dir.cwd().createDirPath(io, work_dir);
+    const cpp_path = work_dir ++ "/r2_shift_div.cpp";
+    const zig_gen_path = work_dir ++ "/r2_shift_div_gen.zig";
+    const zig_harness_path = work_dir ++ "/r2_shift_div_test.zig";
+
+    const src =
+        \\#include <stdint.h>
+        \\
+        \\// R2.1: compound literal expressions on shift RHS emit concrete fixed-width
+        \\// types in Zig (`u32`/`i32`) and MUST be wrapped with `@intCast(...)`.
+        \\uint32_t shift_compound_rhs(uint32_t x) {
+        \\    uint32_t a = x >> (32u - 5u);
+        \\    uint32_t b = x << (1 << 2);
+        \\    return a + b;
+        \\}
+        \\
+        \\// R2.2: mixed-sign CompoundAssignOperator `/=` and `%=` must preserve
+        \\// C++20 two's-complement semantics without trapping on negative LHS
+        \\// or high-bit-set unsigned quotient cast back to signed.
+        \\int32_t mixed_div_i32_u32(int32_t x, uint32_t d) {
+        \\    x /= d;
+        \\    return x;
+        \\}
+        \\int32_t mixed_div_highbit(int32_t y) {
+        \\    y /= 1u;
+        \\    return y;
+        \\}
+        \\int8_t mixed_div_i8_u32(int8_t z) {
+        \\    z /= 2u;
+        \\    return z;
+        \\}
+        \\int32_t mixed_rem_i32_u32(int32_t x, uint32_t d) {
+        \\    x %= d;
+        \\    return x;
+        \\}
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cpp_path, .data = src });
+
+    const json_bytes = try ClangAst.dumpClangAstJson(allocator, io, .{ .source_path = cpp_path });
+    defer allocator.free(json_bytes);
+
+    const res = try CppTranslator.translateJson(allocator, json_bytes, .{ .source_file = cpp_path }, .{
+        .io = io,
+    });
+    defer allocator.free(res.zig_source);
+
+    try testing.expectEqual(@as(usize, 0), res.parse_error_count);
+    // R2.1: compound literal RHS on shifts MUST be wrapped with `@intCast(...)`.
+    try testing.expect(std.mem.find(u8, res.zig_source, "x >> @intCast((@as(u32, 32) -% 5))") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "x << @intCast((@as(i32, 1) << 2))") != null);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_gen_path, .data = res.zig_source });
+
+    const harness =
+        \\const std = @import("std");
+        \\const m = @import("r2_shift_div_gen.zig");
+        \\test "R2 shift RHS and mixed-sign /= %=" {
+        \\    // R2.1: (0x80000001 >> 27) + (0x80000001 << 4) == 0x10 + 0x10 == 0x20
+        \\    try std.testing.expectEqual(@as(u32, 0x20), m.shift_compound_rhs(0x80000001));
+        \\    // R2.2: C++20 bit-for-bit mixed-sign /= and %=
+        \\    // (int32_t)((uint32_t)(-10) / 3u) == 0xFFFFFFF6 / 3 == 1431655762
+        \\    try std.testing.expectEqual(@as(i32, 1431655762), m.mixed_div_i32_u32(-10, 3));
+        \\    // (int32_t)((uint32_t)(-10) / 1u) == -10 (high bit set back to signed!)
+        \\    try std.testing.expectEqual(@as(i32, -10), m.mixed_div_highbit(-10));
+        \\    // (int8_t)((uint32_t)(int8_t)(-4) / 2u) == (int8_t)(0x7FFFFFFE) == -2
+        \\    try std.testing.expectEqual(@as(i8, -2), m.mixed_div_i8_u32(-4));
+        \\    // (int32_t)((uint32_t)(-10) % 3u) == 0xFFFFFFF6 % 3 == 0
+        \\    try std.testing.expectEqual(@as(i32, 0), m.mixed_rem_i32_u32(-10, 3));
+        \\}
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_harness_path, .data = harness });
+    const run = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "test", zig_harness_path },
+    });
+    defer allocator.free(run.stdout);
+    defer allocator.free(run.stderr);
+    if (run.term != .exited or run.term.exited != 0) {
+        std.debug.print("r2_shift_div failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
+            res.zig_source,
+            run.stderr,
+        });
+        return error.ZigTestFailed;
+    }
+}
+
+test "phase 3 R3: runtime ternary of comptime numeric literals in arithmetic/bitwise" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    const work_dir = "/tmp/zest-cpp-parity-test";
+    try Io.Dir.cwd().createDirPath(io, work_dir);
+    const cpp_path = work_dir ++ "/r3_ternary.cpp";
+    const zig_gen_path = work_dir ++ "/r3_ternary_gen.zig";
+    const zig_harness_path = work_dir ++ "/r3_ternary_test.zig";
+
+    const src =
+        \\#include <stdint.h>
+        \\
+        \\uint32_t aes_rconst_step(uint32_t r) {
+        \\    uint32_t x = (r & 128) ? 27 : 0;
+        \\    uint32_t y = ((r & 127) << 1) ^ ((r & 128) ? 27 : 0);
+        \\    uint32_t z = ((r & 127) << 1) ^ ((r & 128) ? 27u : 0u);
+        \\    return (x ^ x) + y + (z ^ z);
+        \\}
+        \\
+        \\int32_t ternary_signed_neg(uint32_t r) {
+        \\    return ((r & 1) ? -1 : 1) + 10;
+        \\}
+        \\
+        \\double ternary_float_lit(uint32_t r) {
+        \\    return 1.0 + ((r & 1) ? 1.5 : 2.5);
+        \\}
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cpp_path, .data = src });
+
+    const json_bytes = try ClangAst.dumpClangAstJson(allocator, io, .{ .source_path = cpp_path });
+    defer allocator.free(json_bytes);
+
+    const res = try CppTranslator.translateJson(allocator, json_bytes, .{ .source_file = cpp_path }, .{
+        .io = io,
+    });
+    defer allocator.free(res.zig_source);
+
+    try testing.expectEqual(@as(usize, 0), res.parse_error_count);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_gen_path, .data = res.zig_source });
+
+    const harness =
+        \\const std = @import("std");
+        \\const m = @import("r3_ternary_gen.zig");
+        \\test "runtime ternary comptime numeric literals" {
+        \\    // r = 0x80: ((0x80 & 0x7f) << 1) ^ 0x1b == 0x1b == 27
+        \\    try std.testing.expectEqual(@as(u32, 27), m.aes_rconst_step(0x80));
+        \\    // r = 0x01: ((0x01 & 0x7f) << 1) ^ 0 == 2
+        \\    try std.testing.expectEqual(@as(u32, 2), m.aes_rconst_step(0x01));
+        \\    try std.testing.expectEqual(@as(i32, 9), m.ternary_signed_neg(1));
+        \\    try std.testing.expectEqual(@as(i32, 11), m.ternary_signed_neg(0));
+        \\    try std.testing.expectApproxEqAbs(@as(f64, 2.5), m.ternary_float_lit(1), 1e-9);
+        \\    try std.testing.expectApproxEqAbs(@as(f64, 3.5), m.ternary_float_lit(0), 1e-9);
+        \\}
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_harness_path, .data = harness });
+    const run = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "test", zig_harness_path },
+    });
+    defer allocator.free(run.stdout);
+    defer allocator.free(run.stderr);
+    if (run.term != .exited or run.term.exited != 0) {
+        std.debug.print("r3_ternary failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
+            res.zig_source,
+            run.stderr,
+        });
+        return error.ZigTestFailed;
+    }
+}

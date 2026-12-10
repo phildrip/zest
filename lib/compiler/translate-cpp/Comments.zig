@@ -40,6 +40,23 @@ pub const SourceComments = struct {
         try self.file_cache.put(self.arena, path, content);
     }
 
+    /// Returns the raw source byte slice `[begin_offset..end_offset_exclusive]`
+    /// from the cached file buffer for `file_path`, or `null` if unavailable or
+    /// out of bounds. Used by `CppTranslator` to recover explicit non-type
+    /// template arguments (e.g. `data.subspan<0, 4>()` or `FxAlignToBoundary<8>`)
+    /// that Clang's JSON AST omits from `MemberExpr` / `DeclRefExpr` nodes.
+    pub fn getSourceSlice(
+        self: *SourceComments,
+        file_path: []const u8,
+        begin_offset: usize,
+        end_offset_exclusive: usize,
+    ) ?[]const u8 {
+        if (file_path.len == 0 or ClangAst.isSystemHeader(file_path)) return null;
+        const src = self.loadFile(file_path) orelse return null;
+        if (begin_offset > end_offset_exclusive or end_offset_exclusive > src.len) return null;
+        return src[begin_offset..end_offset_exclusive];
+    }
+
     /// Emits any contiguous leading C++ comments immediately preceding
     /// `node_offset` in `file_path` directly into `out`, indented by `indent`
     /// levels (4 spaces per level).

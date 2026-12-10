@@ -29,15 +29,41 @@ pub const DumpOptions = struct {
     zig_exe: []const u8 = "zig",
 };
 
+/// Controls which non-system headers are retained alongside `source_file`
+/// during streaming Clang AST filtering.
+///
+/// Why `.paired_header` is the default:
+/// Real C++ projects (e.g. PDFium, Chromium) include dozens of local utility
+/// headers (`span.h`, `safe_math.h`, `byteorder.h`) in every `.cpp` file.
+/// Translating only `foo.cpp` + its paired `foo.h` prevents 10-50x header bloat
+/// while letting `CppTranslator` lift vocabulary types (`pdfium::span`,
+/// `CheckedNumeric`, etc.) directly to idiomatic Zig.
+pub const HeaderScope = enum {
+    /// Emit `source_file` plus its paired header in the same directory
+    /// (`foo.cpp` <-> `foo.h` / `.hpp` / `.hh` / `.hxx`) and `extra_headers`.
+    paired_header,
+    /// Emit `source_file` plus all non-system headers under `source_file`'s
+    /// directory or any configured `include_dirs`.
+    all_local,
+    /// Emit only declarations originating in `source_file` and `extra_headers`.
+    main_only,
+};
+
 pub const FilterOptions = struct {
     /// Main C++ source path. When null (e.g. synthetic JSON unit tests), all
     /// non-implicit top-level declarations are kept.
     source_file: ?[]const u8 = null,
-    /// When true, also keep declarations from non-system headers located under
-    /// the same parent directory as `source_file` or inside `include_dirs`.
+    /// Scoping policy for non-system project headers. Defaults to `.paired_header`.
+    header_scope: HeaderScope = .paired_header,
+    /// Legacy switch: setting `false` restricts to `.main_only` when
+    /// `header_scope` is left at its default.
     include_local_headers: bool = true,
-    /// Additional project include directories whose headers should be kept.
+    /// Additional project include directories whose headers are kept in
+    /// `.all_local` mode.
     include_dirs: []const []const u8 = &.{},
+    /// Extra header paths (exact match or path-suffix match, e.g. `"agg_array.h"`)
+    /// explicitly included regardless of `header_scope` (`--emit-header`).
+    extra_headers: []const []const u8 = &.{},
 };
 
 pub const ParsedDecls = struct {
@@ -387,25 +413,101 @@ fn shouldKeepDecl(is_implicit: bool, file_opt: ?[]const u8, filter: FilterOption
     if (std.mem.eql(u8, file, source_file)) return true;
     if (isSystemHeader(file)) return false;
 
-    if (filter.include_local_headers) {
-        if (std.fs.path.dirname(source_file)) |src_dir| {
-            if (std.mem.startsWith(u8, file, src_dir) and
-                file.len > src_dir.len and
-                file[src_dir.len] == '/')
-            {
-                return true;
-            }
-        }
-        for (filter.include_dirs) |inc| {
-            if (std.mem.startsWith(u8, file, inc)) return true;
-        }
+    for (filter.extra_headers) |extra| {
+        if (matchesExtraHeader(file, extra)) return true;
     }
 
+    const effective_scope: HeaderScope = if (!filter.include_local_headers and filter.header_scope == .paired_header)
+        .main_only
+    else
+        filter.header_scope;
+
+    switch (effective_scope) {
+        .main_only => return false,
+        .paired_header => return isPairedHeader(file, source_file),
+        .all_local => {
+            if (std.fs.path.dirname(source_file)) |src_dir| {
+                if (isPathUnderDir(file, src_dir)) return true;
+            }
+            for (filter.include_dirs) |inc| {
+                if (isPathUnderDir(file, inc)) return true;
+            }
+            return false;
+        },
+    }
+}
+
+/// Returns true if `header_path` is the paired C/C++ header for `source_file`:
+/// same normalized directory, header extension (`.h`/`.hpp`/`.hh`/`.hxx`), and
+/// identical filename stem (e.g. `./foo.h` <-> `foo.cpp`, `core/fxcrt/cfx_bitstream.h`
+/// <-> `core/fxcrt/cfx_bitstream.cpp`).
+pub fn isPairedHeader(header_path: []const u8, source_file: []const u8) bool {
+    const h_dir = normalizeRelDir(std.fs.path.dirname(header_path) orelse "");
+    const s_dir = normalizeRelDir(std.fs.path.dirname(source_file) orelse "");
+    if (!std.mem.eql(u8, h_dir, s_dir)) return false;
+
+    const h_base = std.fs.path.basename(header_path);
+    const s_base = std.fs.path.basename(source_file);
+
+    const h_ext = std.fs.path.extension(h_base);
+    const is_hdr_ext = std.mem.eql(u8, h_ext, ".h") or
+        std.mem.eql(u8, h_ext, ".hpp") or
+        std.mem.eql(u8, h_ext, ".hh") or
+        std.mem.eql(u8, h_ext, ".hxx");
+    if (!is_hdr_ext) return false;
+
+    const h_stem = h_base[0 .. h_base.len - h_ext.len];
+    const s_ext = std.fs.path.extension(s_base);
+    const s_stem = s_base[0 .. s_base.len - s_ext.len];
+    return h_stem.len > 0 and std.mem.eql(u8, h_stem, s_stem);
+}
+
+/// Normalizes a relative directory path by stripping leading `./` prefixes,
+/// collapsing `.` to `""`, and trimming trailing path separators.
+fn normalizeRelDir(raw_dir: []const u8) []const u8 {
+    var d = raw_dir;
+    while (d.len >= 2 and d[0] == '.' and std.fs.path.isSep(d[1])) {
+        d = d[2..];
+        while (d.len > 0 and std.fs.path.isSep(d[0])) {
+            d = d[1..];
+        }
+    }
+    while (d.len > 1 and std.fs.path.isSep(d[d.len - 1])) {
+        d = d[0 .. d.len - 1];
+    }
+    if (std.mem.eql(u8, d, ".")) return "";
+    return d;
+}
+
+/// Returns true if `file` lies strictly under `dir` at a path-separator boundary
+/// (so `/proj/inc` matches `/proj/inc/a.h` but NOT `/proj/inc_other/a.h`).
+fn isPathUnderDir(file: []const u8, dir: []const u8) bool {
+    var d = dir;
+    while (d.len > 1 and std.fs.path.isSep(d[d.len - 1])) {
+        d = d[0 .. d.len - 1];
+    }
+    if (d.len == 0) return false;
+    if (!std.mem.startsWith(u8, file, d)) return false;
+    if (d.len == 1 and std.fs.path.isSep(d[0])) return file.len > 1;
+    return file.len > d.len and std.fs.path.isSep(file[d.len]);
+}
+
+/// Returns true if `file` matches `extra` exactly or as a separator-bounded
+/// suffix (e.g. `extra = "agg_array.h"` matches `"/path/to/agg23/agg_array.h"`).
+fn matchesExtraHeader(file: []const u8, extra: []const u8) bool {
+    if (extra.len == 0) return false;
+    if (std.mem.eql(u8, file, extra)) return true;
+    if (file.len > extra.len and
+        std.mem.endsWith(u8, file, extra) and
+        std.fs.path.isSep(file[file.len - extra.len - 1]))
+    {
+        return true;
+    }
     return false;
 }
 
-/// Identifies standard library and OS system headers that should never be
-/// lowered into user translation output.
+/// Identifies standard library, OS system headers, and synthetic GTest shim
+/// headers that should never be lowered into user translation output.
 pub fn isSystemHeader(path: []const u8) bool {
     if (std.mem.startsWith(u8, path, "/usr/")) return true;
     if (std.mem.find(u8, path, "/lib/libcxx/") != null) return true;
@@ -413,8 +515,82 @@ pub fn isSystemHeader(path: []const u8) bool {
     if (std.mem.find(u8, path, "/lib/libunwind/") != null) return true;
     if (std.mem.find(u8, path, "/lib/include/") != null) return true;
     if (std.mem.find(u8, path, "/lib/libc/") != null) return true;
+    if (std.mem.find(u8, path, "zest-gtest-shim") != null) return true;
+    if (std.mem.find(u8, path, "gtest-shim") != null) return true;
     if (std.mem.startsWith(u8, path, "<")) return true;
     return false;
+}
+
+/// Lightweight, zero-template-bloat GoogleTest shim header contents.
+/// Expands `TEST(Suite, Name)` and `EXPECT_*` / `ASSERT_*` macros into
+/// recognizable `__zest_gtest_test_*` / `__zest_expect_*` marker functions
+/// that `CppTranslator` lifts directly into native Zig `test "..."` blocks
+/// and `try std.testing.expect*` calls.
+pub const gtest_shim_header_source =
+    \\#ifndef ZEST_GTEST_SHIM_H_
+    \\#define ZEST_GTEST_SHIM_H_
+    \\
+    \\template <typename A, typename B>
+    \\void __zest_expect_eq(const A& a, const B& b);
+    \\template <typename A, typename B>
+    \\void __zest_expect_ne(const A& a, const B& b);
+    \\template <typename A, typename B>
+    \\void __zest_expect_lt(const A& a, const B& b);
+    \\template <typename A, typename B>
+    \\void __zest_expect_le(const A& a, const B& b);
+    \\template <typename A, typename B>
+    \\void __zest_expect_gt(const A& a, const B& b);
+    \\template <typename A, typename B>
+    \\void __zest_expect_ge(const A& a, const B& b);
+    \\template <typename A, typename B, typename T>
+    \\void __zest_expect_near(const A& a, const B& b, const T& tol);
+    \\void __zest_expect_true(bool cond);
+    \\void __zest_expect_false(bool cond);
+    \\
+    \\#define TEST(Suite, Name) void __zest_gtest_test_##Suite##__##Name()
+    \\#define EXPECT_EQ(a, b) __zest_expect_eq((a), (b))
+    \\#define ASSERT_EQ(a, b) __zest_expect_eq((a), (b))
+    \\#define EXPECT_NE(a, b) __zest_expect_ne((a), (b))
+    \\#define ASSERT_NE(a, b) __zest_expect_ne((a), (b))
+    \\#define EXPECT_LT(a, b) __zest_expect_lt((a), (b))
+    \\#define ASSERT_LT(a, b) __zest_expect_lt((a), (b))
+    \\#define EXPECT_LE(a, b) __zest_expect_le((a), (b))
+    \\#define ASSERT_LE(a, b) __zest_expect_le((a), (b))
+    \\#define EXPECT_GT(a, b) __zest_expect_gt((a), (b))
+    \\#define ASSERT_GT(a, b) __zest_expect_gt((a), (b))
+    \\#define EXPECT_GE(a, b) __zest_expect_ge((a), (b))
+    \\#define ASSERT_GE(a, b) __zest_expect_ge((a), (b))
+    \\#define EXPECT_TRUE(x) __zest_expect_true(static_cast<bool>(x))
+    \\#define ASSERT_TRUE(x) __zest_expect_true(static_cast<bool>(x))
+    \\#define EXPECT_FALSE(x) __zest_expect_false(static_cast<bool>(x))
+    \\#define ASSERT_FALSE(x) __zest_expect_false(static_cast<bool>(x))
+    \\#define EXPECT_NEAR(a, b, tol) __zest_expect_near((a), (b), (tol))
+    \\#define ASSERT_NEAR(a, b, tol) __zest_expect_near((a), (b), (tol))
+    \\
+    \\#endif  // ZEST_GTEST_SHIM_H_
+    \\
+;
+
+/// Writes mock GoogleTest shim headers into `shim_dir` at both
+/// `testing/gtest/include/gtest/gtest.h` (Chromium/PDFium include path) and
+/// `gtest/gtest.h` (standard GTest include path) so `-I <shim_dir>` intercepts
+/// GTest includes with zero STL/iostream template overhead.
+pub fn writeGtestShimHeaders(io: Io, shim_dir: []const u8) !void {
+    const cwd = Io.Dir.cwd();
+    const subdirs = [_][]const u8{
+        "testing/gtest/include/gtest",
+        "gtest",
+    };
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    for (subdirs) |sub| {
+        const dir_path = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ shim_dir, sub });
+        try cwd.createDirPath(io, dir_path);
+        const file_path = try std.fmt.bufPrint(&path_buf, "{s}/{s}/gtest.h", .{ shim_dir, sub });
+        try cwd.writeFile(io, .{
+            .sub_path = file_path,
+            .data = gtest_shim_header_source,
+        });
+    }
 }
 
 fn findTopLevelInnerArray(json_bytes: []const u8) ?usize {
@@ -547,6 +723,14 @@ pub fn getDesugaredQualType(val: std.json.Value) []const u8 {
     return getStr(ty, "desugaredQualType") orelse getStr(ty, "qualType") orelse "";
 }
 
+/// Returns the desugared `computeLHSType` of a `CompoundAssignOperator` node
+/// (the common C++ promoted calculation type before truncating back to LHS).
+pub fn getComputeLHSType(val: std.json.Value) []const u8 {
+    const obj = getObj(val) orelse return "";
+    const ty = obj.get("computeLHSType") orelse return "";
+    return getStr(ty, "desugaredQualType") orelse getStr(ty, "qualType") orelse "";
+}
+
 pub fn getFixedUnderlyingType(val: std.json.Value) ?[]const u8 {
     const obj = getObj(val) orelse return null;
     const ty = obj.get("fixedUnderlyingType") orelse return null;
@@ -617,6 +801,82 @@ fn extractLocOffset(loc_val: std.json.Value) ?usize {
     }
     if (getInt(loc_val, "offset")) |off| {
         if (off >= 0) return @intCast(off);
+    }
+    return null;
+}
+
+pub const SourceByteRange = struct {
+    begin: usize,
+    end: usize,
+    /// Origin file path extracted from the SAME `spellingLoc`/`expansionLoc`/direct
+    /// loc object that supplied `begin`/`end`, preventing cross-file offset slicing.
+    file: ?[]const u8 = null,
+};
+
+const LocEndpoint = struct {
+    offset: usize,
+    tok_len: usize,
+    file: ?[]const u8,
+};
+
+/// Extracts the exact source byte span `[begin..end]` (inclusive of `end.tokLen`)
+/// and matching file path for `val` from its `"range"` object, preferring
+/// `"spellingLoc"` when present. Returns `null` if `begin` and `end` specify
+/// different explicit files (e.g. macro argument split across files).
+pub fn getNodeByteRange(val: std.json.Value) ?SourceByteRange {
+    const obj = getObj(val) orelse return null;
+    const range = obj.get("range") orelse return null;
+    const ro = getObj(range) orelse return null;
+    const begin_loc = ro.get("begin") orelse return null;
+    const end_loc = ro.get("end") orelse return null;
+    const b = extractLocEndpoint(begin_loc) orelse return null;
+    const e = extractLocEndpoint(end_loc) orelse return null;
+    if (b.file != null and e.file != null and !std.mem.eql(u8, b.file.?, e.file.?)) {
+        return null;
+    }
+    if (e.offset + e.tok_len < b.offset) return null;
+    return .{
+        .begin = b.offset,
+        .end = e.offset + e.tok_len,
+        .file = b.file orelse e.file,
+    };
+}
+
+fn extractLocEndpoint(loc_val: std.json.Value) ?LocEndpoint {
+    const obj = getObj(loc_val) orelse return null;
+    if (obj.get("spellingLoc")) |sp| {
+        if (getInt(sp, "offset")) |off| {
+            if (off >= 0) {
+                const tl_i = getInt(sp, "tokLen") orelse 1;
+                return .{
+                    .offset = @intCast(off),
+                    .tok_len = if (tl_i >= 0) @intCast(tl_i) else 1,
+                    .file = getStr(sp, "file"),
+                };
+            }
+        }
+    }
+    if (obj.get("expansionLoc")) |exp| {
+        if (getInt(exp, "offset")) |off| {
+            if (off >= 0) {
+                const tl_i = getInt(exp, "tokLen") orelse 1;
+                return .{
+                    .offset = @intCast(off),
+                    .tok_len = if (tl_i >= 0) @intCast(tl_i) else 1,
+                    .file = getStr(exp, "file"),
+                };
+            }
+        }
+    }
+    if (getInt(loc_val, "offset")) |off| {
+        if (off >= 0) {
+            const tl_i = getInt(loc_val, "tokLen") orelse 1;
+            return .{
+                .offset = @intCast(off),
+                .tok_len = if (tl_i >= 0) @intCast(tl_i) else 1,
+                .file = getStr(loc_val, "file"),
+            };
+        }
     }
     return null;
 }
