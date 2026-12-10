@@ -112,6 +112,10 @@ pub const ExternalSymbol = struct {
     /// Owning enum name when this symbol is an unscoped `EnumConstantDecl`,
     /// enabling `const kVal = _mod.EnumName.k_val;` re-exports.
     enum_owner: []const u8 = "",
+    /// Clang ID of the owning `EnumDecl` when an unscoped `EnumConstantDecl`
+    /// came from a still-anonymous `enum { ... }`, allowing a subsequent
+    /// `TypedefDecl` (`typedef enum { ... } Name;`) to back-patch `enum_owner`.
+    enum_decl_id: []const u8 = "",
     /// Positional template parameter metadata for a skipped `ClassTemplateDecl`.
     template_params: []const ExternalTemplateParam = &.{},
 };
@@ -1203,6 +1207,7 @@ const DeclMeta = struct {
     is_scoped_enum: bool = false,
     has_inner: bool = false,
     inner_pos: ?usize = null,
+    id: []const u8 = "",
     kind: []const u8 = "",
     name: []const u8 = "",
     loc_file: ?[]const u8 = null,
@@ -1236,6 +1241,14 @@ fn peekDeclMeta(obj_slice: []const u8) DeclMeta {
                     }
                 } else if (std.mem.eql(u8, key, "scopedEnumTag")) {
                     meta.is_scoped_enum = true;
+                } else if (std.mem.eql(u8, key, "id")) {
+                    if (i < obj_slice.len and obj_slice[i] == '"') {
+                        const vs = i + 1;
+                        const ve = skipJsonString(obj_slice, i) orelse break;
+                        meta.id = obj_slice[vs .. ve - 1];
+                        i = ve;
+                        continue;
+                    }
                 } else if (std.mem.eql(u8, key, "kind")) {
                     if (i < obj_slice.len and obj_slice[i] == '"') {
                         const vs = i + 1;
@@ -1354,8 +1367,6 @@ fn collectExternalSymbols(
         return;
     }
 
-    if (meta.name.len == 0) return;
-
     const is_record = std.mem.eql(u8, kind, "CXXRecordDecl");
     const is_class_tpl = std.mem.eql(u8, kind, "ClassTemplateDecl");
     const is_enum = std.mem.eql(u8, kind, "EnumDecl");
@@ -1367,32 +1378,60 @@ fn collectExternalSymbols(
         std.mem.eql(u8, kind, "VarDecl");
     if (!is_exportable) return;
 
-    const is_def = if (is_record)
-        meta.complete_definition
-    else if (is_class_tpl)
-        (if (meta.inner_pos) |ip| classTemplateHasCompleteDef(obj_slice, ip) else false)
-    else if (is_enum)
-        meta.has_inner
-    else
-        true;
+    // Anonymous unscoped enums (`enum { MODE_A = 1, MODE_B = 2 };`) have no
+    // outer type name, so skip exporting the enum type itself while still
+    // indexing its `EnumConstantDecl` enumerators below as direct top-level
+    // constants (`enum_owner = ""`).
+    if (meta.name.len > 0) {
+        const is_def = if (is_record)
+            meta.complete_definition
+        else if (is_class_tpl)
+            (if (meta.inner_pos) |ip| classTemplateHasCompleteDef(obj_slice, ip) else false)
+        else if (is_enum)
+            meta.has_inner
+        else
+            true;
 
-    var tpl_params: []const ExternalTemplateParam = &.{};
-    if (is_class_tpl) {
-        if (meta.inner_pos) |ip| {
-            tpl_params = try peekClassTemplateParams(arena, obj_slice, ip);
+        var tpl_params: []const ExternalTemplateParam = &.{};
+        if (is_class_tpl) {
+            if (meta.inner_pos) |ip| {
+                tpl_params = try peekClassTemplateParams(arena, obj_slice, ip);
+            }
         }
-    }
 
-    try out.append(arena, .{
-        .name = try arena.dupe(u8, meta.name),
-        .file = try arena.dupe(u8, effective_file),
-        .is_namespace = false,
-        .is_class_template = is_class_tpl,
-        .is_enum = is_enum,
-        .is_definition = is_def,
-        .ns_prefix = try arena.dupe(u8, ns_prefix),
-        .template_params = tpl_params,
-    });
+        try out.append(arena, .{
+            .name = try arena.dupe(u8, meta.name),
+            .file = try arena.dupe(u8, effective_file),
+            .is_namespace = false,
+            .is_class_template = is_class_tpl,
+            .is_enum = is_enum,
+            .is_definition = is_def,
+            .ns_prefix = try arena.dupe(u8, ns_prefix),
+            .template_params = tpl_params,
+        });
+
+        // When a `TypedefDecl` names an immediately-preceding anonymous enum
+        // (`typedef enum { MODE_A = 1 } MyMode;`), back-patch the previously
+        // indexed `EnumConstantDecl` symbols so auto-imports bind `MyMode.mode_a`
+        // rather than a non-existent top-level `MODE_A`.
+        if (std.mem.eql(u8, kind, "TypedefDecl")) {
+            if (meta.inner_pos) |ip| {
+                if (peekTypedefOwnedEnumId(obj_slice, ip)) |target_enum_id| {
+                    const owner_name = try arena.dupe(u8, meta.name);
+                    for (out.items) |*sym| {
+                        if (sym.enum_owner.len == 0 and
+                            sym.enum_decl_id.len > 0 and
+                            std.mem.eql(u8, sym.enum_decl_id, target_enum_id))
+                        {
+                            sym.enum_owner = owner_name;
+                        }
+                    }
+                }
+            }
+        }
+    } else if (!is_enum) {
+        return;
+    }
 
     // Also index unscoped `EnumConstantDecl` values inside local header enums
     // (e.g. `path_cmd_stop` inside `agg_basics.h::path_commands_e`) so consumer
@@ -1421,11 +1460,48 @@ fn collectExternalSymbols(
                         .is_definition = true,
                         .ns_prefix = try arena.dupe(u8, ns_prefix),
                         .enum_owner = try arena.dupe(u8, meta.name),
+                        .enum_decl_id = if (meta.name.len == 0) try arena.dupe(u8, meta.id) else "",
                     });
                 }
             }
         }
     }
+}
+
+/// Zero-DOM scan over a `TypedefDecl`'s `"inner"` array to extract the target
+/// `"decl": { "id": "..." }` ID when the typedef directly owns an anonymous
+/// `EnumType` (`typedef enum { ... } Name;`).
+fn peekTypedefOwnedEnumId(obj_slice: []const u8, inner_pos: usize) ?[]const u8 {
+    var pos = inner_pos + 1;
+    while (pos < obj_slice.len) {
+        pos = skipWhitespace(obj_slice, pos);
+        if (pos >= obj_slice.len or obj_slice[pos] == ']') break;
+        if (obj_slice[pos] == ',') {
+            pos += 1;
+            continue;
+        }
+        if (obj_slice[pos] != '{') break;
+        const c_end = findMatchingBrace(obj_slice, pos) orelse break;
+        const c_slice = obj_slice[pos..c_end];
+        pos = c_end;
+
+        const c_meta = peekDeclMeta(c_slice);
+        if (!std.mem.eql(u8, c_meta.kind, "EnumType") and !std.mem.eql(u8, c_meta.kind, "ElaboratedType")) continue;
+        // Scan for `"decl": { ... "id": "<hex>" ... }` inside this type node.
+        if (std.mem.find(u8, c_slice, "\"decl\"")) |decl_key_pos| {
+            var rp = decl_key_pos + "\"decl\"".len;
+            while (rp < c_slice.len and (c_slice[rp] == ' ' or c_slice[rp] == '\t' or c_slice[rp] == '\n' or c_slice[rp] == '\r' or c_slice[rp] == ':')) : (rp += 1) {}
+            if (rp < c_slice.len and c_slice[rp] == '{') {
+                if (findMatchingBrace(c_slice, rp)) |d_end| {
+                    const d_meta = peekDeclMeta(c_slice[rp..d_end]);
+                    if (d_meta.id.len > 0 and std.mem.eql(u8, d_meta.kind, "EnumDecl")) {
+                        return d_meta.id;
+                    }
+                }
+            }
+        }
+    }
+    return null;
 }
 
 /// Checks whether a skipped `ClassTemplateDecl` defines a complete body

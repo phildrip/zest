@@ -118,7 +118,7 @@ pub fn translateDecls(
     // `__zig_std` if user code declares a top-level `std`), optional user imports,
     // auto-wired cross-module imports, lazy CheckedNumeric / zest_gmock helpers,
     // and only the exact external C declarations actually referenced by user code.
-    if (translator.uses_checked_numeric or translator.uses_gmock or translator.uses_string_helpers) {
+    if (translator.uses_checked_numeric or translator.uses_gmock or translator.uses_string_helpers or translator.uses_wstring_helpers) {
         translator.uses_std = true;
     }
     var final_out: std.ArrayList(u8) = .empty;
@@ -158,7 +158,7 @@ pub fn translateDecls(
     if (translator.uses_default_init or translator.uses_gmock) {
         try translator.emitDefaultInitHelper(&final_out);
     }
-    if (translator.uses_string_helpers) {
+    if (translator.uses_string_helpers or translator.uses_wstring_helpers) {
         try translator.emitStringHelper(&final_out);
     }
     if (translator.uses_gmock) {
@@ -253,9 +253,19 @@ pub fn translateJson(
     return translateParsed(allocator, &parsed, filter.source_file, options);
 }
 
+/// Metadata for an `EnumConstantDecl` recorded in Pass 1.
+///
+/// Tracks `enum_decl_id` in addition to `enum_name` so `typedef enum { ... } Name;`
+/// (whose `TypedefDecl` is indexed after its anonymous `EnumDecl`) resolves to
+/// `Name.variant`, while true anonymous enums (`enum { MODE_A = 1 };`) have an
+/// empty resolved enum name and emit direct top-level `pub const MODE_A: T = 1;`
+/// constants referenced as `MODE_A`.
 const EnumConstInfo = struct {
+    enum_decl_id: []const u8,
     enum_name: []const u8,
     variant_name: []const u8,
+    raw_name: []const u8,
+    underlying_zig: []const u8,
 };
 
 /// Metadata for a single pure-virtual method lowered into a Zig VTable slot
@@ -376,6 +386,9 @@ const CppTranslator = struct {
     uses_pair: bool = false,
     uses_default_init: bool = false,
     uses_string_helpers: bool = false,
+    /// Set true lazily whenever generated Zig references `zest_wstr` (`std::wstring`
+    /// lifted to `std.ArrayListUnmanaged(i32)`).
+    uses_wstring_helpers: bool = false,
 
     /// Set true lazily whenever generated Zig uses `zest_gmock` matchers or
     /// `TEST_F`/`TEST_P` fixture runners.
@@ -389,6 +402,19 @@ const CppTranslator = struct {
     /// Nesting depth inside C++ anonymous `namespace { ... }` blocks. When > 0,
     /// declarations are emitted privately (omitting `pub`) in the enclosing scope.
     in_anonymous_ns: usize = 0,
+
+    /// Nesting depth inside `extern "C" { ... }` (`LinkageSpecDecl` with
+    /// `language == "C"`), used in Pass 1 to tag C-linkage functions and structs
+    /// so paired-header declarations propagate onto `.cpp` definitions.
+    in_extern_c: usize = 0,
+
+    /// Active Zig labeled-block name for the enclosing `switch` arm when that arm
+    /// contains an early `break;` targeting the `switch` rather than an outer loop.
+    /// Cleared while emitting nested loops/lambdas so their `break;` stays local.
+    active_switch_break_label: ?[]const u8 = null,
+
+    /// Monotonic counter for generating unique `sw_N` switch-arm block labels.
+    next_switch_lbl_id: usize = 0,
 
     /// Identifier bound to `@import("std")`. Defaults to `"std"`, switching to
     /// `"__zig_std"` if user code defines a top-level declaration named `"std"`.
@@ -485,6 +511,44 @@ const CppTranslator = struct {
     /// Maps function/method/ctor ID -> slice of booleans (true if param i is a VTable interface).
     fn_param_is_vtable: std.StringHashMapUnmanaged([]const bool) = .empty,
 
+    /// Maps function/method/ctor ID -> slice of optional default-argument AST nodes
+    /// (indexed by parameter position) for `CXXDefaultArgExpr` fallback resolution
+    /// when a Clang JSON dump omits `CXXDefaultArgExpr.inner`.
+    fn_param_default_exprs: std.StringHashMapUnmanaged([]const ?std.json.Value) = .empty,
+
+    /// Maps `"{record}|{arity}"` -> `CXXConstructorDecl` ID so user constructor
+    /// `CXXConstructExpr` calls can fall back to `fn_param_default_exprs`.
+    record_ctor_id_by_arity: std.StringHashMapUnmanaged([]const u8) = .empty,
+
+    /// Clang IDs of `FunctionDecl`s declared inside `extern "C"` (propagated across
+    /// `previousDecl` chains from paired headers onto `.cpp` definitions).
+    extern_c_func_ids: std.StringHashMapUnmanaged(void) = .empty,
+
+    /// Clang IDs and names of `CXXRecordDecl`s declared inside `extern "C"` blocks
+    /// so C API structs/unions emit `extern struct` / `extern union`.
+    extern_c_record_ids: std.StringHashMapUnmanaged(void) = .empty,
+    extern_c_record_names: std.StringHashMapUnmanaged(void) = .empty,
+
+    /// Maps anonymous `EnumDecl` ID -> its underlying Zig integer type (`"i32"` or
+    /// fixed underlying type), allowing `TypedefDecl` to register `enum_underlying_types`.
+    enum_decl_underlying_by_id: std.StringHashMapUnmanaged([]const u8) = .empty,
+
+    /// Maps anonymous `CXXRecordDecl` ID -> its ordered field names so C-style
+    /// `typedef struct { int x; int y; } Name;` records register `record_field_names`
+    /// for named Zig struct literal initialization (`.{ .x = 3, .y = 4 }`).
+    anon_record_fields_by_id: std.StringHashMapUnmanaged([]const []const u8) = .empty,
+
+    /// Set of record names (bare and namespace-qualified) that own by-value
+    /// `std::vector` / `std::string` / `std::wstring` fields (initialized to `.empty`
+    /// in Zig), so implicit default construction emits `zestDefaultInit(T)` instead
+    /// of uninitialized `undefined` garbage.
+    records_with_owned_fields: std.StringHashMapUnmanaged(void) = .empty,
+
+    /// Maps record names (qualified, and bare when at global scope or unclaimed)
+    /// -> complete `CXXRecordDecl` AST node so `isRecordCAbiCompatible` and
+    /// `recordHasOwnedFields` can inspect nested by-value record fields transitively.
+    record_nodes_by_name: std.StringHashMapUnmanaged(std.json.Value) = .empty,
+
     /// Maps variadic user function/method ID -> count of fixed params before `...`.
     variadic_fn_fixed_params: std.StringHashMapUnmanaged(usize) = .empty,
 
@@ -503,6 +567,9 @@ const CppTranslator = struct {
 
     /// Maps `ParmVarDecl` / `VarDecl` ID -> true if its C++ type is `std::string` (`std::basic_string<char, ...>`).
     stl_string_ids: std.StringHashMapUnmanaged(void) = .empty,
+
+    /// Maps `ParmVarDecl` / `VarDecl` ID -> true if its C++ type is `std::wstring` (`std::basic_string<wchar_t, ...>`).
+    stl_wstring_ids: std.StringHashMapUnmanaged(void) = .empty,
 
     /// Maps `BindingDecl` ID -> true when referenced by at least one `DeclRefExpr`
     /// in the function body (Clang does not always set `isUsed` on struct/array `BindingDecl`s).
@@ -684,6 +751,16 @@ const CppTranslator = struct {
             }
             if (std.mem.eql(u8, dk, "VarDecl")) {
                 try self.top_level_var_ids.put(self.arena, ClangAst.getId(decl), {});
+            } else if (std.mem.eql(u8, dk, "EnumDecl") and (ClangAst.getStr(decl, "name") == null or ClangAst.getStr(decl, "name").?.len == 0)) {
+                // Anonymous top-level enum constants emit directly as file-scope
+                // `pub const NAME: T = ...;` decls, so reserve their names against shadowing.
+                for (ClangAst.getInner(decl)) |ec| {
+                    if (std.mem.eql(u8, ClangAst.getKind(ec), "EnumConstantDecl")) {
+                        if (ClangAst.getStr(ec, "name")) |ec_name| {
+                            if (ec_name.len > 0) try self.top_level_global_names.put(self.arena, ec_name, {});
+                        }
+                    }
+                }
             } else if (std.mem.eql(u8, dk, "LinkageSpecDecl") or
                 (std.mem.eql(u8, dk, "NamespaceDecl") and (ClangAst.getStr(decl, "name") == null or ClangAst.getStr(decl, "name").?.len == 0)))
             {
@@ -704,6 +781,14 @@ const CppTranslator = struct {
                     }
                     if (std.mem.eql(u8, ck, "VarDecl")) {
                         try self.top_level_var_ids.put(self.arena, ClangAst.getId(child), {});
+                    } else if (std.mem.eql(u8, ck, "EnumDecl") and (ClangAst.getStr(child, "name") == null or ClangAst.getStr(child, "name").?.len == 0)) {
+                        for (ClangAst.getInner(child)) |ec| {
+                            if (std.mem.eql(u8, ClangAst.getKind(ec), "EnumConstantDecl")) {
+                                if (ClangAst.getStr(ec, "name")) |ec_name| {
+                                    if (ec_name.len > 0) try self.top_level_global_names.put(self.arena, ec_name, {});
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -789,6 +874,13 @@ const CppTranslator = struct {
         }
 
         if (std.mem.eql(u8, kind, "NamespaceDecl") or std.mem.eql(u8, kind, "LinkageSpecDecl")) {
+            const is_c_linkage = std.mem.eql(u8, kind, "LinkageSpecDecl") and
+                std.mem.eql(u8, ClangAst.getStr(node, "language") orelse "C", "C");
+            if (is_c_linkage) self.in_extern_c += 1;
+            defer if (is_c_linkage) {
+                self.in_extern_c -= 1;
+            };
+
             const raw_ns = ClangAst.getStr(node, "name");
             const is_named_ns = std.mem.eql(u8, kind, "NamespaceDecl") and raw_ns != null and raw_ns.?.len > 0;
             if (is_named_ns) {
@@ -830,10 +922,10 @@ const CppTranslator = struct {
         if (std.mem.eql(u8, kind, "EnumDecl")) {
             const eid = ClangAst.getId(node);
             const enum_name = ClangAst.getStr(node, "name") orelse "";
-            const underlying_zig = if (ClangAst.getFixedUnderlyingType(node)) |ft|
-                try self.translateType(ft, false)
-            else
-                "i32";
+            const underlying_zig = try self.inferEnumUnderlyingZigType(node);
+            if (eid.len > 0) {
+                try self.enum_decl_underlying_by_id.put(self.arena, eid, underlying_zig);
+            }
             if (enum_name.len > 0) {
                 try self.user_type_names.put(self.arena, enum_name, {});
                 try self.enum_underlying_types.put(self.arena, enum_name, underlying_zig);
@@ -847,11 +939,27 @@ const CppTranslator = struct {
                 if (std.mem.eql(u8, ClangAst.getKind(child), "EnumConstantDecl")) {
                     const cid = ClangAst.getId(child);
                     try self.user_decl_ids.put(self.arena, cid, {});
+                    if (cid.len > 0) {
+                        try self.recordDeclNs(cid);
+                        if (owner_record_name) |rn| {
+                            try self.decl_owner_record.put(self.arena, cid, rn);
+                        }
+                    }
+                    // Record Clang's `(unnamed enum at ...)` / `ns::(unnamed enum at ...)`
+                    // qualType -> underlying Zig int type so `auto x = MODE_A;` resolves
+                    // cleanly to `i32`/`u32`/`i64`/`u64` rather than a bogus sanitized ident.
+                    const ec_qt = stripTypeQualifiers(ClangAst.getQualType(child));
+                    if (isAnonymousEnumQualType(ec_qt)) {
+                        try self.enum_underlying_types.put(self.arena, ec_qt, underlying_zig);
+                    }
                     const cname = ClangAst.getStr(child, "name") orelse continue;
                     const tag = try toZigEnumTag(self.arena, cname);
                     try self.enum_consts.put(self.arena, cid, .{
+                        .enum_decl_id = eid,
                         .enum_name = enum_name,
                         .variant_name = tag,
+                        .raw_name = cname,
+                        .underlying_zig = underlying_zig,
                     });
                 }
             }
@@ -862,8 +970,43 @@ const CppTranslator = struct {
             if (ClangAst.getStr(node, "name")) |tname| {
                 try self.user_type_names.put(self.arena, tname, {});
                 // Handle C-style `typedef struct { ... } Name;` and `typedef enum { ... } Name;`
-                // by assigning the typedef's name to the underlying anonymous record/enum ID.
+                // by assigning the typedef's name to the underlying anonymous record/enum ID
+                // and propagating namespace-scoped `extern "C"` linkage and enum underlying types.
                 if (findTypedefTargetDeclId(node)) |target_id| {
+                    if (self.in_extern_c > 0) {
+                        try self.extern_c_record_ids.put(self.arena, target_id, {});
+                        if (tname.len > 0) {
+                            const qual_tname = try self.qualifyWithCurrentNs(tname);
+                            try self.extern_c_record_names.put(self.arena, qual_tname, {});
+                        }
+                    }
+                    if (self.enum_decl_underlying_by_id.get(target_id)) |eu| {
+                        try self.enum_underlying_types.put(self.arena, tname, eu);
+                        const qual_enum = try self.qualifyWithCurrentNs(tname);
+                        if (!std.mem.eql(u8, qual_enum, tname)) {
+                            try self.enum_underlying_types.put(self.arena, qual_enum, eu);
+                        }
+                    }
+                    if (self.anon_record_fields_by_id.get(target_id)) |afields| {
+                        if (self.ns_stack.items.len == 0 or !self.record_field_names.contains(tname)) {
+                            try self.record_field_names.put(self.arena, tname, afields);
+                        }
+                        if (self.ns_stack.items.len > 0) {
+                            const qual = try self.qualifyWithCurrentNs(tname);
+                            try self.record_field_names.put(self.arena, qual, afields);
+                        }
+                    }
+                    if (self.decl_nodes_by_id.get(target_id)) |target_node| {
+                        if (std.mem.eql(u8, ClangAst.getKind(target_node), "CXXRecordDecl")) {
+                            if (self.ns_stack.items.len == 0 or !self.record_nodes_by_name.contains(tname)) {
+                                try self.record_nodes_by_name.put(self.arena, tname, target_node);
+                            }
+                            if (self.ns_stack.items.len > 0) {
+                                const qual = try self.qualifyWithCurrentNs(tname);
+                                try self.record_nodes_by_name.put(self.arena, qual, target_node);
+                            }
+                        }
+                    }
                     if (!self.decl_zig_names.contains(target_id)) {
                         try self.decl_zig_names.put(self.arena, target_id, tname);
                         try self.anonymous_typedef_targets.put(self.arena, ClangAst.getId(node), {});
@@ -876,6 +1019,28 @@ const CppTranslator = struct {
         if (std.mem.eql(u8, kind, "CXXRecordDecl") or
             std.mem.eql(u8, kind, "ClassTemplateSpecializationDecl"))
         {
+            const rec_id = ClangAst.getId(node);
+            const raw_rec_name = ClangAst.getStr(node, "name");
+            // Tag `extern "C"` structs/unions BEFORE early-returning on forward
+            // declarations or anonymous `typedef struct { ... } Foo;` records so
+            // C ABI `extern struct`/`extern union` layout always propagates.
+            // Scope `extern_c_record_names` by enclosing namespace so a global
+            // `extern "C" { struct Header { ... }; }` never collides with
+            // `namespace internal { struct Header { std::string s; }; }`.
+            const prev_is_extern_c = if (ClangAst.getStr(node, "previousDecl")) |pid|
+                self.extern_c_record_ids.contains(pid)
+            else
+                false;
+            if (std.mem.eql(u8, kind, "CXXRecordDecl") and (self.in_extern_c > 0 or prev_is_extern_c)) {
+                if (rec_id.len > 0) try self.extern_c_record_ids.put(self.arena, rec_id, {});
+                if (raw_rec_name) |rn| {
+                    if (rn.len > 0) {
+                        const qual_rn = try self.qualifyWithCurrentNs(rn);
+                        try self.extern_c_record_names.put(self.arena, qual_rn, {});
+                    }
+                }
+            }
+
             // Skip pure forward declarations (`class Foo;`) so they do not mask
             // cross-module `--auto-imports` from their defining headers.
             if (std.mem.eql(u8, kind, "CXXRecordDecl") and
@@ -887,14 +1052,42 @@ const CppTranslator = struct {
             const rec_name = if (std.mem.eql(u8, kind, "ClassTemplateSpecializationDecl"))
                 try self.mangleSpecializationName(node)
             else
-                ClangAst.getStr(node, "name") orelse return;
+                raw_rec_name orelse {
+                    // Anonymous C `typedef struct { ... } Name;` record: capture its
+                    // field names by `rec_id` so the following `TypedefDecl` binds
+                    // `record_field_names[Name]` for named Zig struct initializers.
+                    if (rec_id.len > 0) {
+                        var anon_fields: std.ArrayList([]const u8) = .empty;
+                        for (ClangAst.getInner(node)) |child| {
+                            if (std.mem.eql(u8, ClangAst.getKind(child), "FieldDecl")) {
+                                if (ClangAst.getStr(child, "name")) |fnm| {
+                                    try anon_fields.append(self.arena, fnm);
+                                }
+                                const fid = ClangAst.getId(child);
+                                if (fid.len > 0) try self.user_decl_ids.put(self.arena, fid, {});
+                            }
+                        }
+                        if (anon_fields.items.len > 0) {
+                            try self.anon_record_fields_by_id.put(self.arena, rec_id, try anon_fields.toOwnedSlice(self.arena));
+                        }
+                    }
+                    return;
+                };
 
-            const rec_id = ClangAst.getId(node);
             if (rec_id.len > 0) {
                 try self.decl_zig_names.put(self.arena, rec_id, rec_name);
                 try self.recordDeclNs(rec_id);
             }
             try self.user_type_names.put(self.arena, rec_name, {});
+            if (ClangAst.getBool(node, "completeDefinition")) {
+                if (self.ns_stack.items.len == 0 or !self.record_nodes_by_name.contains(rec_name)) {
+                    try self.record_nodes_by_name.put(self.arena, rec_name, node);
+                }
+                if (self.ns_stack.items.len > 0) {
+                    const qual_rn = try self.qualifyWithCurrentNs(rec_name);
+                    try self.record_nodes_by_name.put(self.arena, qual_rn, node);
+                }
+            }
 
             if (std.mem.eql(u8, kind, "ClassTemplateSpecializationDecl")) {
                 const raw_name = ClangAst.getStr(node, "name") orelse rec_name;
@@ -920,6 +1113,17 @@ const CppTranslator = struct {
                     }
                     const fid = ClangAst.getId(child);
                     if (fid.len > 0) try self.user_decl_ids.put(self.arena, fid, {});
+                    const fqt = ClangAst.getQualType(child);
+                    const fdqt = ClangAst.getDesugaredQualType(child);
+                    if (!isPointerType(fqt) and !isReferenceType(fqt) and
+                        (isStlVectorType(fqt) or isStlVectorType(fdqt) or isAnyStlStringType(fqt) or isAnyStlStringType(fdqt)))
+                    {
+                        try self.records_with_owned_fields.put(self.arena, rec_name, {});
+                        if (self.ns_stack.items.len > 0) {
+                            const qual_rn = try self.qualifyWithCurrentNs(rec_name);
+                            try self.records_with_owned_fields.put(self.arena, qual_rn, {});
+                        }
+                    }
                 }
                 try self.indexDecl(child, &member_counts, rec_name);
 
@@ -966,7 +1170,12 @@ const CppTranslator = struct {
 
             if (field_names.items.len > 0) {
                 const fn_slice = try field_names.toOwnedSlice(self.arena);
-                try self.record_field_names.put(self.arena, rec_name, fn_slice);
+                // Global records own the unqualified name; namespaced records
+                // always register under their qualified name and only populate the
+                // bare fallback if no global record already claimed it.
+                if (self.ns_stack.items.len == 0 or !self.record_field_names.contains(rec_name)) {
+                    try self.record_field_names.put(self.arena, rec_name, fn_slice);
+                }
                 if (owner_record_name) |orn| {
                     const nested = try self.arena.print("{s}::{s}", .{ orn, rec_name });
                     try self.record_field_names.put(self.arena, nested, fn_slice);
@@ -1128,10 +1337,12 @@ const CppTranslator = struct {
                 if (self.param_is_ref.get(id)) |flags| try self.param_is_ref.put(self.arena, prev_id, flags);
                 if (self.fn_param_ids.get(id)) |pids| try self.fn_param_ids.put(self.arena, prev_id, pids);
                 if (self.fn_param_is_ptr.get(id)) |pptr| try self.fn_param_is_ptr.put(self.arena, prev_id, pptr);
+                try self.propagateParamDefaultExprs(prev_id, id);
                 return;
             }
+            const ctor_id = ClangAst.getId(node);
             const zig_name = try nextDisambiguatedName(self.arena, scope_counts, "init");
-            try self.decl_zig_names.put(self.arena, ClangAst.getId(node), zig_name);
+            try self.decl_zig_names.put(self.arena, ctor_id, zig_name);
             if (owner_record_name) |rn| {
                 try self.records_with_ctor.put(self.arena, rn, {});
                 var arity: usize = 0;
@@ -1141,6 +1352,7 @@ const CppTranslator = struct {
                 const akey = try self.arena.print("{s}|{d}", .{ rn, arity });
                 if (!self.record_ctor_by_arity.contains(akey)) {
                     try self.record_ctor_by_arity.put(self.arena, akey, zig_name);
+                    if (ctor_id.len > 0) try self.record_ctor_id_by_arity.put(self.arena, akey, ctor_id);
                 }
                 if (self.ns_stack.items.len > 0) {
                     const qn = try self.qualifyWithCurrentNs(rn);
@@ -1148,6 +1360,7 @@ const CppTranslator = struct {
                     const qakey = try self.arena.print("{s}|{d}", .{ qn, arity });
                     if (!self.record_ctor_by_arity.contains(qakey)) {
                         try self.record_ctor_by_arity.put(self.arena, qakey, zig_name);
+                        if (ctor_id.len > 0) try self.record_ctor_id_by_arity.put(self.arena, qakey, ctor_id);
                     }
                 }
             }
@@ -1174,6 +1387,7 @@ const CppTranslator = struct {
                 if (self.fn_param_ids.get(id)) |pids| try self.fn_param_ids.put(self.arena, prev_id, pids);
                 if (self.fn_param_is_ptr.get(id)) |pptr| try self.fn_param_is_ptr.put(self.arena, prev_id, pptr);
                 if (self.variadic_fn_fixed_params.get(id)) |fc| try self.variadic_fn_fixed_params.put(self.arena, prev_id, fc);
+                try self.propagateParamDefaultExprs(prev_id, id);
                 if (self.decl_zig_names.get(prev_id)) |zn| {
                     try self.decl_zig_names.put(self.arena, id, zn);
                 }
@@ -1189,8 +1403,17 @@ const CppTranslator = struct {
 
         if (std.mem.eql(u8, kind, "FunctionDecl")) {
             const id = ClangAst.getId(node);
+            const storage = ClangAst.getStr(node, "storageClass") orelse "";
+            const is_static = std.mem.eql(u8, storage, "static");
+            if (self.in_extern_c > 0 and !is_static and id.len > 0) {
+                try self.extern_c_func_ids.put(self.arena, id, {});
+            }
             if (ClangAst.getStr(node, "previousDecl")) |prev_id| {
                 try self.out_of_line_defs.put(self.arena, prev_id, node);
+                if (!is_static and (self.in_extern_c > 0 or self.extern_c_func_ids.contains(prev_id))) {
+                    if (id.len > 0) try self.extern_c_func_ids.put(self.arena, id, {});
+                    try self.extern_c_func_ids.put(self.arena, prev_id, {});
+                }
                 if (self.decl_nodes_by_id.get(prev_id)) |prev_node| {
                     try self.forward_fn_decls.put(self.arena, id, prev_node);
                 }
@@ -1205,6 +1428,7 @@ const CppTranslator = struct {
                 if (self.fn_param_ids.get(id)) |pids| try self.fn_param_ids.put(self.arena, prev_id, pids);
                 if (self.fn_param_is_ptr.get(id)) |pptr| try self.fn_param_is_ptr.put(self.arena, prev_id, pptr);
                 if (self.variadic_fn_fixed_params.get(id)) |fc| try self.variadic_fn_fixed_params.put(self.arena, prev_id, fc);
+                try self.propagateParamDefaultExprs(prev_id, id);
                 return;
             }
             const raw_name = ClangAst.getStr(node, "name") orelse return;
@@ -1473,10 +1697,39 @@ const CppTranslator = struct {
         }
     }
 
+    /// Merges parameter default-argument expressions bidirectionally across a
+    /// `previousDecl` -> redeclaration/definition pair so default values written
+    /// on a forward declaration in a header remain available when calls target the
+    /// definition ID (and vice versa).
+    fn propagateParamDefaultExprs(self: *CppTranslator, prev_id: []const u8, cur_id: []const u8) !void {
+        const prev_defs = self.fn_param_default_exprs.get(prev_id);
+        const cur_defs = self.fn_param_default_exprs.get(cur_id);
+        if (prev_defs == null and cur_defs == null) return;
+        if (prev_defs != null and cur_defs == null) {
+            try self.fn_param_default_exprs.put(self.arena, cur_id, prev_defs.?);
+            return;
+        }
+        if (prev_defs == null and cur_defs != null) {
+            try self.fn_param_default_exprs.put(self.arena, prev_id, cur_defs.?);
+            return;
+        }
+        const max_len = @max(prev_defs.?.len, cur_defs.?.len);
+        const merged = try self.arena.alloc(?std.json.Value, max_len);
+        for (0..max_len) |i| {
+            const c_val = if (i < cur_defs.?.len) cur_defs.?[i] else null;
+            const p_val = if (i < prev_defs.?.len) prev_defs.?[i] else null;
+            merged[i] = c_val orelse p_val;
+        }
+        try self.fn_param_default_exprs.put(self.arena, prev_id, merged);
+        try self.fn_param_default_exprs.put(self.arena, cur_id, merged);
+    }
+
     fn indexParams(self: *CppTranslator, fn_node: std.json.Value) !void {
         var ref_flags: std.ArrayList(bool) = .empty;
         var ptr_flags: std.ArrayList(bool) = .empty;
         var param_ids: std.ArrayList([]const u8) = .empty;
+        var default_exprs: std.ArrayList(?std.json.Value) = .empty;
+        var has_any_default = false;
         var count: usize = 0;
 
         for (ClangAst.getInner(fn_node)) |child| {
@@ -1491,10 +1744,19 @@ const CppTranslator = struct {
                 try ptr_flags.append(self.arena, is_ptr);
                 try param_ids.append(self.arena, pid);
 
+                const p_inner = ClangAst.getInner(child);
+                if (p_inner.len > 0) {
+                    try default_exprs.append(self.arena, p_inner[0]);
+                    has_any_default = true;
+                } else {
+                    try default_exprs.append(self.arena, null);
+                }
+
                 if (is_ref) try self.ref_var_ids.put(self.arena, pid, {});
                 if (isStlLiftedType(qt) or isStlLiftedType(dqt)) try self.stl_lifted_ids.put(self.arena, pid, {});
-                if (isStlVectorType(qt) or isStlVectorType(dqt) or isStlStringType(qt) or isStlStringType(dqt)) try self.stl_vector_ids.put(self.arena, pid, {});
+                if (isStlVectorType(qt) or isStlVectorType(dqt) or isAnyStlStringType(qt) or isAnyStlStringType(dqt)) try self.stl_vector_ids.put(self.arena, pid, {});
                 if (isStlStringType(qt) or isStlStringType(dqt)) try self.stl_string_ids.put(self.arena, pid, {});
+                if (isStlWStringType(qt) or isStlWStringType(dqt)) try self.stl_wstring_ids.put(self.arena, pid, {});
                 if (isStlOptionalType(qt) or isStlOptionalType(dqt)) try self.stl_optional_ids.put(self.arena, pid, {});
                 if (isCheckedNumericType(qt) or isCheckedNumericType(dqt)) try self.checked_numeric_ids.put(self.arena, pid, {});
                 count += 1;
@@ -1504,6 +1766,9 @@ const CppTranslator = struct {
         try self.param_is_ref.put(self.arena, fn_id, try ref_flags.toOwnedSlice(self.arena));
         try self.fn_param_is_ptr.put(self.arena, fn_id, try ptr_flags.toOwnedSlice(self.arena));
         try self.fn_param_ids.put(self.arena, fn_id, try param_ids.toOwnedSlice(self.arena));
+        if (has_any_default) {
+            try self.fn_param_default_exprs.put(self.arena, fn_id, try default_exprs.toOwnedSlice(self.arena));
+        }
         if (ClangAst.getBool(fn_node, "variadic")) {
             try self.variadic_fn_fixed_params.put(self.arena, fn_id, count);
         }
@@ -1533,11 +1798,14 @@ const CppTranslator = struct {
                 try self.ref_var_ids.put(self.arena, vid, {});
             }
             if (isStlLiftedType(qt) or isStlLiftedType(dqt)) try self.stl_lifted_ids.put(self.arena, vid, {});
-            if (isStlVectorType(qt) or isStlVectorType(dqt) or isStlStringType(qt) or isStlStringType(dqt)) {
+            if (isStlVectorType(qt) or isStlVectorType(dqt) or isAnyStlStringType(qt) or isAnyStlStringType(dqt)) {
                 try self.stl_vector_ids.put(self.arena, vid, {});
             }
             if (isStlStringType(qt) or isStlStringType(dqt)) {
                 try self.stl_string_ids.put(self.arena, vid, {});
+            }
+            if (isStlWStringType(qt) or isStlWStringType(dqt)) {
+                try self.stl_wstring_ids.put(self.arena, vid, {});
             }
             if (isStlOptionalType(qt) or isStlOptionalType(dqt)) try self.stl_optional_ids.put(self.arena, vid, {});
             if (isCheckedNumericType(qt) or isCheckedNumericType(dqt)) try self.checked_numeric_ids.put(self.arena, vid, {});
@@ -1577,7 +1845,7 @@ const CppTranslator = struct {
                 }
             }
             if (!isPointerType(qt) and !isReferenceType(qt) and
-                !isStlLiftedType(qt) and !isStlVectorType(qt) and !isStlStringType(qt) and !isStlOptionalType(qt) and
+                !isStlLiftedType(qt) and !isStlVectorType(qt) and !isAnyStlStringType(qt) and !isStlOptionalType(qt) and
                 self.typeHasDestructor(qt))
             {
                 // RAII `defer x.deinit()` requires `var x` for `*Self`.
@@ -1603,8 +1871,9 @@ const CppTranslator = struct {
                         const bqt = getBindingQualType(c);
                         const bdqt = getBindingDesugaredQualType(c);
                         if (isStlLiftedType(bqt) or isStlLiftedType(bdqt)) try self.stl_lifted_ids.put(self.arena, bid, {});
-                        if (isStlVectorType(bqt) or isStlVectorType(bdqt) or isStlStringType(bqt) or isStlStringType(bdqt)) try self.stl_vector_ids.put(self.arena, bid, {});
+                        if (isStlVectorType(bqt) or isStlVectorType(bdqt) or isAnyStlStringType(bqt) or isAnyStlStringType(bdqt)) try self.stl_vector_ids.put(self.arena, bid, {});
                         if (isStlStringType(bqt) or isStlStringType(bdqt)) try self.stl_string_ids.put(self.arena, bid, {});
+                        if (isStlWStringType(bqt) or isStlWStringType(bdqt)) try self.stl_wstring_ids.put(self.arena, bid, {});
                         if (isStlOptionalType(bqt) or isStlOptionalType(bdqt)) try self.stl_optional_ids.put(self.arena, bid, {});
                     }
                 } else if (init_expr == null) {
@@ -1832,6 +2101,29 @@ const CppTranslator = struct {
             }
         } else if (std.mem.eql(u8, kind, "CallExpr")) {
             if (inner.len >= 1) {
+                // Passing a fixed-size C array by pointer decay to a non-const
+                // pointer parameter (e.g. `memcpy(wbuf, ...)` or `copy_offset(dst, ...)`)
+                // requires `var` so `&dst` yields `*[N]T`. Require `isPointerType(arg_qt)`
+                // so non-decayed `T[N]` arguments (`std::to_array`, `std::move`,
+                // `std::forward`) stay `const`, and skip lifted STL algorithms
+                // whose mutability is handled explicitly below (`equal`, `copy`,
+                // `fill`, `Copy`, `Fill`).
+                const call_cid = findCalleeRefId(inner[0]);
+                const call_cname = findCalleeName(inner[0]) orelse "";
+                const is_lifted_stl_algo = (call_cid == null or !self.user_decl_ids.contains(call_cid.?)) and
+                    (std.mem.eql(u8, call_cname, "equal") or
+                    std.mem.eql(u8, call_cname, "copy") or
+                    std.mem.eql(u8, call_cname, "fill") or
+                    std.mem.eql(u8, call_cname, "Copy") or
+                    std.mem.eql(u8, call_cname, "Fill"));
+                if (!is_lifted_stl_algo) {
+                    for (inner[1..]) |arg| {
+                        const aqt = ClangAst.getQualType(arg);
+                        if (isPointerType(aqt) and !isConstPointee(aqt) and isFixedArrayDecayExpr(arg)) {
+                            try self.markExprMutated(unwrapArrayToPointerDecay(arg));
+                        }
+                    }
+                }
                 if (findCalleeName(inner[0])) |cname| {
                     if (std.mem.eql(u8, cname, "Copy") and inner.len == 3 and
                         self.isCopyableContainerExpr(inner[1]) and self.isCopyableContainerExpr(inner[2]))
@@ -1974,9 +2266,13 @@ const CppTranslator = struct {
                 try self.mutated_var_ids.put(self.arena, ClangAst.getId(rd), {});
             }
         } else if (std.mem.eql(u8, k, "MemberExpr")) {
+            const sub = ClangAst.getInner(unwrapped);
             if (!ClangAst.getBool(unwrapped, "isArrow")) {
-                const sub = ClangAst.getInner(unwrapped);
                 if (sub.len >= 1) try self.markExprMutated(sub[0]);
+            } else if (sub.len >= 1 and isFixedArrayDecayExpr(sub[0])) {
+                // `arr->field = val` on a fixed-size C array decays `arr` to `&arr`,
+                // requiring `var arr` so `(&arr)[0]` is mutable.
+                try self.markExprMutated(unwrapArrayToPointerDecay(sub[0]));
             }
         } else if (std.mem.eql(u8, k, "ArraySubscriptExpr")) {
             // Mutating `arr[i]` requires `var arr` ONLY for value arrays (`T[N]` /
@@ -2654,144 +2950,212 @@ const CppTranslator = struct {
         );
     }
 
-    /// Lazily emits the compact `zest_str` helper namespace whenever `std::string`
-    /// is lifted to `std.ArrayListUnmanaged(u8)`, maintaining the trailing-NUL
-    /// invariant (`capacity > items.len and items.ptr[items.len] == 0`) so
-    /// `s.c_str()` returns a sound, O(1) `[*:0]const u8` even on `const std::string&`
-    /// and copy/move/self-assignment never leak or double-free.
+    /// Lazily emits the generic `ZestBasicStr(comptime Elem: type)` helper plus
+    /// `zest_str` (`u8` for `std::string`) and/or `zest_wstr` (`i32` for
+    /// `std::wstring`), maintaining the trailing-NUL invariant
+    /// (`capacity > items.len and items.ptr[items.len] == 0`) so `c_str()` is O(1)
+    /// even on `const` refs and copy/move/append/self-append never alias or leak.
     fn emitStringHelper(self: *CppTranslator, dst: *std.ArrayList(u8)) !void {
         const s = self.std_alias;
         const helper = try self.arena.print(
-            \\const zest_str = struct {{
-            \\    fn writeNul(buf: *{s}.ArrayListUnmanaged(u8)) void {{
-            \\        if (buf.capacity > buf.items.len) {{
-            \\            buf.items.ptr[buf.items.len] = 0;
-            \\        }}
-            \\    }}
+            \\fn ZestBasicStr(comptime Elem: type) type {{
+            \\    return struct {{
+            \\        const List = {s}.ArrayListUnmanaged(Elem);
+            \\        const empty_cstr = [_:0]Elem{{}};
             \\
-            \\    pub fn asBytes(val: anytype) []const u8 {{
-            \\        const T = @TypeOf(val);
-            \\        return switch (@typeInfo(T)) {{
-            \\            .optional => if (val) |p| asBytes(p) else "",
-            \\            .pointer => |p| switch (p.size) {{
-            \\                .slice => val,
-            \\                .one => switch (@typeInfo(p.child)) {{
-            \\                    .array => |a| if (a.sentinel_ptr != null) val[0..] else {s}.mem.sliceTo(val, 0),
-            \\                    else => if (@typeInfo(p.child) == .@"struct" and @hasField(p.child, "items")) val.items else @compileError("expected byte source"),
-            \\                }},
-            \\                .many, .c => {s}.mem.span(val),
-            \\            }},
-            \\            .@"struct" => if (@hasField(T, "items")) val.items else @compileError("expected byte source"),
-            \\            else => @compileError("expected byte source"),
-            \\        }};
-            \\    }}
-            \\
-            \\    pub fn fromSlice(slice: []const u8) {s}.ArrayListUnmanaged(u8) {{
-            \\        var buf: {s}.ArrayListUnmanaged(u8) = .empty;
-            \\        if (slice.len == 0) return buf;
-            \\        buf.ensureTotalCapacity({s}.heap.c_allocator, slice.len + 1) catch @panic("OOM");
-            \\        buf.appendSliceAssumeCapacity(slice);
-            \\        buf.items.ptr[buf.items.len] = 0;
-            \\        return buf;
-            \\    }}
-            \\
-            \\    pub fn fromCStr(cs: anytype) {s}.ArrayListUnmanaged(u8) {{
-            \\        return fromSlice(asBytes(cs));
-            \\    }}
-            \\
-            \\    pub fn fromFill(count: usize, ch: u8) {s}.ArrayListUnmanaged(u8) {{
-            \\        var buf: {s}.ArrayListUnmanaged(u8) = .empty;
-            \\        if (count == 0) return buf;
-            \\        buf.ensureTotalCapacity({s}.heap.c_allocator, count + 1) catch @panic("OOM");
-            \\        buf.resize({s}.heap.c_allocator, count) catch @panic("OOM");
-            \\        @memset(buf.items, ch);
-            \\        buf.items.ptr[buf.items.len] = 0;
-            \\        return buf;
-            \\    }}
-            \\
-            \\    pub fn assignSlice(dst: *{s}.ArrayListUnmanaged(u8), slice: []const u8) void {{
-            \\        if (dst.items.ptr == slice.ptr and dst.items.len == slice.len) return;
-            \\        if (dst.capacity > 0) {{
-            \\            const dst_start = @intFromPtr(dst.items.ptr);
-            \\            const dst_end = dst_start + dst.capacity;
-            \\            const src_start = @intFromPtr(slice.ptr);
-            \\            if (src_start >= dst_start and src_start < dst_end) {{
-            \\                const fresh = fromSlice(slice);
-            \\                dst.deinit({s}.heap.c_allocator);
-            \\                dst.* = fresh;
-            \\                return;
+            \\        fn writeNul(buf: *List) void {{
+            \\            if (buf.capacity > buf.items.len) {{
+            \\                buf.items.ptr[buf.items.len] = 0;
             \\            }}
             \\        }}
-            \\        dst.clearRetainingCapacity();
-            \\        if (slice.len == 0) {{
-            \\            writeNul(dst);
-            \\            return;
+            \\
+            \\        pub fn asSlice(val: anytype) []const Elem {{
+            \\            const T = @TypeOf(val);
+            \\            return switch (@typeInfo(T)) {{
+            \\                .optional => if (val) |p| asSlice(p) else &.{{}},
+            \\                .pointer => |p| switch (p.size) {{
+            \\                    .slice => val,
+            \\                    .one => switch (@typeInfo(p.child)) {{
+            \\                        .array => {s}.mem.sliceTo(val, 0),
+            \\                        else => if (@typeInfo(p.child) == .@"struct" and @hasField(p.child, "items")) val.items else @compileError("expected string source"),
+            \\                    }},
+            \\                    .many, .c => blk: {{
+            \\                        if (p.size == .c and val == null) break :blk &.{{}};
+            \\                        break :blk if (p.sentinel_ptr != null) {s}.mem.span(val) else {s}.mem.sliceTo(val, 0);
+            \\                    }},
+            \\                }},
+            \\                .@"struct" => if (@hasField(T, "items")) val.items else @compileError("expected string source"),
+            \\                else => @compileError("expected string source"),
+            \\            }};
             \\        }}
-            \\        dst.ensureTotalCapacity({s}.heap.c_allocator, slice.len + 1) catch @panic("OOM");
-            \\        dst.appendSliceAssumeCapacity(slice);
-            \\        dst.items.ptr[dst.items.len] = 0;
-            \\    }}
             \\
-            \\    pub fn assignCStr(dst: *{s}.ArrayListUnmanaged(u8), cs: anytype) void {{
-            \\        assignSlice(dst, asBytes(cs));
-            \\    }}
+            \\        pub const asBytes = asSlice;
             \\
-            \\    pub fn assignCopy(dst: *{s}.ArrayListUnmanaged(u8), src: *const {s}.ArrayListUnmanaged(u8)) void {{
-            \\        if (dst == src) return;
-            \\        assignSlice(dst, src.items);
-            \\    }}
-            \\
-            \\    pub fn resize(dst: *{s}.ArrayListUnmanaged(u8), new_len: usize, fill: u8) void {{
-            \\        const old_len = dst.items.len;
-            \\        if (new_len > 0) {{
-            \\            dst.ensureTotalCapacity({s}.heap.c_allocator, new_len + 1) catch @panic("OOM");
-            \\        }}
-            \\        dst.resize({s}.heap.c_allocator, new_len) catch @panic("OOM");
-            \\        if (new_len > old_len) @memset(dst.items[old_len..], fill);
-            \\        writeNul(dst);
-            \\    }}
-            \\
-            \\    pub fn pushBack(dst: *{s}.ArrayListUnmanaged(u8), ch: u8) void {{
-            \\        dst.ensureTotalCapacity({s}.heap.c_allocator, dst.items.len + 2) catch @panic("OOM");
-            \\        dst.appendAssumeCapacity(ch);
-            \\        dst.items.ptr[dst.items.len] = 0;
-            \\    }}
-            \\
-            \\    pub fn popBack(dst: *{s}.ArrayListUnmanaged(u8)) void {{
-            \\        _ = dst.pop();
-            \\        writeNul(dst);
-            \\    }}
-            \\
-            \\    pub fn reserve(dst: *{s}.ArrayListUnmanaged(u8), new_cap: usize) void {{
-            \\        if (new_cap > 0) {{
-            \\            dst.ensureTotalCapacity({s}.heap.c_allocator, new_cap + 1) catch @panic("OOM");
-            \\        }}
-            \\        writeNul(dst);
-            \\    }}
-            \\
-            \\    pub fn clear(dst: *{s}.ArrayListUnmanaged(u8)) void {{
-            \\        dst.clearRetainingCapacity();
-            \\        writeNul(dst);
-            \\    }}
-            \\
-            \\    pub fn cStr(buf: anytype) [*:0]const u8 {{
-            \\        if (buf.items.len == 0) return "";
-            \\        if (buf.capacity > buf.items.len and buf.items.ptr[buf.items.len] == 0) {{
-            \\            return @ptrCast(buf.items.ptr);
-            \\        }}
-            \\        const T = @TypeOf(buf);
-            \\        if (comptime @typeInfo(T) == .pointer and !@typeInfo(T).pointer.attrs.@"const") {{
-            \\            buf.ensureTotalCapacity({s}.heap.c_allocator, buf.items.len + 1) catch @panic("OOM");
+            \\        pub fn fromSlice(slice: []const Elem) List {{
+            \\            var buf: List = .empty;
+            \\            if (slice.len == 0) return buf;
+            \\            buf.ensureTotalCapacity({s}.heap.c_allocator, slice.len + 1) catch @panic("OOM");
+            \\            buf.appendSliceAssumeCapacity(slice);
             \\            buf.items.ptr[buf.items.len] = 0;
-            \\            return @ptrCast(buf.items.ptr);
+            \\            return buf;
             \\        }}
-            \\        @panic("std::string buffer missing trailing NUL");
-            \\    }}
-            \\}};
             \\
+            \\        pub fn fromCStr(cs: anytype) List {{
+            \\            return fromSlice(asSlice(cs));
+            \\        }}
             \\
-        , .{ s, s, s, s, s, s, s, s, s, s, s, s, s, s, s, s, s, s, s, s, s, s, s, s, s, s, s });
+            \\        pub fn fromFill(count: usize, ch: Elem) List {{
+            \\            var buf: List = .empty;
+            \\            if (count == 0) return buf;
+            \\            buf.ensureTotalCapacity({s}.heap.c_allocator, count + 1) catch @panic("OOM");
+            \\            buf.resize({s}.heap.c_allocator, count) catch @panic("OOM");
+            \\            @memset(buf.items, ch);
+            \\            buf.items.ptr[buf.items.len] = 0;
+            \\            return buf;
+            \\        }}
+            \\
+            \\        pub fn assignSlice(dst: *List, slice: []const Elem) void {{
+            \\            if (dst.items.ptr == slice.ptr and dst.items.len == slice.len) return;
+            \\            if (dst.capacity > 0 and slice.len > 0) {{
+            \\                const dst_start = @intFromPtr(dst.items.ptr);
+            \\                const dst_end = dst_start + dst.capacity * @sizeOf(Elem);
+            \\                const src_start = @intFromPtr(slice.ptr);
+            \\                if (src_start >= dst_start and src_start < dst_end) {{
+            \\                    const fresh = fromSlice(slice);
+            \\                    dst.deinit({s}.heap.c_allocator);
+            \\                    dst.* = fresh;
+            \\                    return;
+            \\                }}
+            \\            }}
+            \\            dst.clearRetainingCapacity();
+            \\            if (slice.len == 0) {{
+            \\                writeNul(dst);
+            \\                return;
+            \\            }}
+            \\            dst.ensureTotalCapacity({s}.heap.c_allocator, slice.len + 1) catch @panic("OOM");
+            \\            dst.appendSliceAssumeCapacity(slice);
+            \\            dst.items.ptr[dst.items.len] = 0;
+            \\        }}
+            \\
+            \\        pub fn assignCStr(dst: *List, cs: anytype) void {{
+            \\            assignSlice(dst, asSlice(cs));
+            \\        }}
+            \\
+            \\        pub fn assignCopy(dst: *List, src: *const List) void {{
+            \\            if (dst == src) return;
+            \\            assignSlice(dst, src.items);
+            \\        }}
+            \\
+            \\        pub fn appendSlice(dst: *List, slice: []const Elem) void {{
+            \\            if (slice.len == 0) return;
+            \\            const new_len = dst.items.len + slice.len;
+            \\            if (dst.capacity > 0) {{
+            \\                const dst_start = @intFromPtr(dst.items.ptr);
+            \\                const dst_end = dst_start + dst.capacity * @sizeOf(Elem);
+            \\                const src_start = @intFromPtr(slice.ptr);
+            \\                if (src_start >= dst_start and src_start < dst_end) {{
+            \\                    const off = (src_start - dst_start) / @sizeOf(Elem);
+            \\                    dst.ensureTotalCapacity({s}.heap.c_allocator, new_len + 1) catch @panic("OOM");
+            \\                    dst.appendSliceAssumeCapacity(dst.items.ptr[off .. off + slice.len]);
+            \\                    dst.items.ptr[dst.items.len] = 0;
+            \\                    return;
+            \\                }}
+            \\            }}
+            \\            dst.ensureTotalCapacity({s}.heap.c_allocator, new_len + 1) catch @panic("OOM");
+            \\            dst.appendSliceAssumeCapacity(slice);
+            \\            dst.items.ptr[dst.items.len] = 0;
+            \\        }}
+            \\
+            \\        pub fn append(dst: *List, val: anytype) void {{
+            \\            appendSlice(dst, asSlice(val));
+            \\        }}
+            \\
+            \\        pub fn appendFill(dst: *List, count: usize, ch: Elem) void {{
+            \\            if (count == 0) return;
+            \\            const old_len = dst.items.len;
+            \\            dst.ensureTotalCapacity({s}.heap.c_allocator, old_len + count + 1) catch @panic("OOM");
+            \\            dst.resize({s}.heap.c_allocator, old_len + count) catch @panic("OOM");
+            \\            @memset(dst.items[old_len..], ch);
+            \\            dst.items.ptr[dst.items.len] = 0;
+            \\        }}
+            \\
+            \\        pub fn concat(a: anytype, b: anytype) List {{
+            \\            const TA = @TypeOf(a);
+            \\            const TB = @TypeOf(b);
+            \\            const a_single = comptime (TA == Elem or TA == comptime_int);
+            \\            const b_single = comptime (TB == Elem or TB == comptime_int);
+            \\            const a_buf = if (a_single) [_]Elem{{@as(Elem, a)}} else {{}};
+            \\            const b_buf = if (b_single) [_]Elem{{@as(Elem, b)}} else {{}};
+            \\            const sa: []const Elem = if (a_single) a_buf[0..] else asSlice(a);
+            \\            const sb: []const Elem = if (b_single) b_buf[0..] else asSlice(b);
+            \\            const total = sa.len + sb.len;
+            \\            var buf: List = .empty;
+            \\            if (total == 0) return buf;
+            \\            buf.ensureTotalCapacity({s}.heap.c_allocator, total + 1) catch @panic("OOM");
+            \\            buf.appendSliceAssumeCapacity(sa);
+            \\            buf.appendSliceAssumeCapacity(sb);
+            \\            buf.items.ptr[buf.items.len] = 0;
+            \\            return buf;
+            \\        }}
+            \\
+            \\        pub fn resize(dst: *List, new_len: usize, fill: Elem) void {{
+            \\            const old_len = dst.items.len;
+            \\            if (new_len > 0) {{
+            \\                dst.ensureTotalCapacity({s}.heap.c_allocator, new_len + 1) catch @panic("OOM");
+            \\            }}
+            \\            dst.resize({s}.heap.c_allocator, new_len) catch @panic("OOM");
+            \\            if (new_len > old_len) @memset(dst.items[old_len..], fill);
+            \\            writeNul(dst);
+            \\        }}
+            \\
+            \\        pub fn pushBack(dst: *List, ch: Elem) void {{
+            \\            dst.ensureTotalCapacity({s}.heap.c_allocator, dst.items.len + 2) catch @panic("OOM");
+            \\            dst.appendAssumeCapacity(ch);
+            \\            dst.items.ptr[dst.items.len] = 0;
+            \\        }}
+            \\
+            \\        pub fn popBack(dst: *List) void {{
+            \\            _ = dst.pop();
+            \\            writeNul(dst);
+            \\        }}
+            \\
+            \\        pub fn reserve(dst: *List, new_cap: usize) void {{
+            \\            if (new_cap > 0) {{
+            \\                dst.ensureTotalCapacity({s}.heap.c_allocator, new_cap + 1) catch @panic("OOM");
+            \\            }}
+            \\            writeNul(dst);
+            \\        }}
+            \\
+            \\        pub fn clear(dst: *List) void {{
+            \\            dst.clearRetainingCapacity();
+            \\            writeNul(dst);
+            \\        }}
+            \\
+            \\        pub fn cStr(buf: anytype) [*:0]const Elem {{
+            \\            if (buf.items.len == 0) return &empty_cstr;
+            \\            if (buf.capacity > buf.items.len and buf.items.ptr[buf.items.len] == 0) {{
+            \\                return @ptrCast(buf.items.ptr);
+            \\            }}
+            \\            const T = @TypeOf(buf);
+            \\            if (comptime @typeInfo(T) == .pointer and !@typeInfo(T).pointer.attrs.@"const") {{
+            \\                buf.ensureTotalCapacity({s}.heap.c_allocator, buf.items.len + 1) catch @panic("OOM");
+            \\                buf.items.ptr[buf.items.len] = 0;
+            \\                return @ptrCast(buf.items.ptr);
+            \\            }}
+            \\            @panic("std::basic_string buffer missing trailing NUL");
+            \\        }}
+            \\    }};
+            \\}}
+            \\
+        , .{ s, s, s, s, s, s, s, s, s, s, s, s, s, s, s, s, s, s, s });
         try dst.appendSlice(self.arena, helper);
+        if (self.uses_string_helpers) {
+            try dst.appendSlice(self.arena, "const zest_str = ZestBasicStr(u8);\n");
+        }
+        if (self.uses_wstring_helpers) {
+            try dst.appendSlice(self.arena, "const zest_wstr = ZestBasicStr(i32);\n");
+        }
+        try dst.appendSlice(self.arena, "\n");
     }
 
     /// Lazily emits a compact, zero-allocation `comptime` GMock matcher and
@@ -3455,17 +3819,119 @@ const CppTranslator = struct {
         try self.write(";\n");
     }
 
+    /// Infers the Zig underlying integer type for a C/C++ `EnumDecl`:
+    /// - Uses `fixedUnderlyingType` when explicitly specified (`enum Foo : uint16_t`).
+    /// - Otherwise scans all `EnumConstantDecl` values (tracking C +1 auto-increment)
+    ///   and picks `"i32"` when all values fit in `i32`, widening to `"u32"`, `"i64"`,
+    ///   or `"u64"` when unsigned or 64-bit constants (e.g. `0x80000000U`) require it.
+    fn inferEnumUnderlyingZigType(self: *CppTranslator, node: std.json.Value) ![]const u8 {
+        if (ClangAst.getFixedUnderlyingType(node)) |ft| {
+            return try self.translateType(ft, false);
+        }
+        var has_negative = false;
+        var min_signed: i128 = 0;
+        var max_unsigned: u128 = 0;
+        var next_val: ?i128 = 0;
+        for (ClangAst.getInner(node)) |child| {
+            if (!std.mem.eql(u8, ClangAst.getKind(child), "EnumConstantDecl")) continue;
+            const c_inner = ClangAst.getInner(child);
+            if (c_inner.len > 0) {
+                if (extractConstantExprValue(c_inner[0])) |val_str| {
+                    if (std.fmt.parseInt(i128, val_str, 10)) |sv| {
+                        if (sv < 0) {
+                            has_negative = true;
+                            if (sv < min_signed) min_signed = sv;
+                        } else {
+                            const uv: u128 = @intCast(sv);
+                            if (uv > max_unsigned) max_unsigned = uv;
+                        }
+                        next_val = std.math.add(i128, sv, 1) catch null;
+                        continue;
+                    } else |_| {}
+                    if (std.fmt.parseInt(u128, val_str, 10)) |uv| {
+                        if (uv > max_unsigned) max_unsigned = uv;
+                        next_val = null;
+                        continue;
+                    } else |_| {}
+                }
+                next_val = null;
+            } else if (next_val) |sv| {
+                if (sv < 0) {
+                    has_negative = true;
+                    if (sv < min_signed) min_signed = sv;
+                } else {
+                    const uv: u128 = @intCast(sv);
+                    if (uv > max_unsigned) max_unsigned = uv;
+                }
+                next_val = std.math.add(i128, sv, 1) catch null;
+            }
+        }
+        if (!has_negative) {
+            if (max_unsigned <= std.math.maxInt(i32)) return "i32";
+            if (max_unsigned <= std.math.maxInt(u32)) return "u32";
+            if (max_unsigned <= std.math.maxInt(i64)) return "i64";
+            return "u64";
+        }
+        if (min_signed >= std.math.minInt(i32) and max_unsigned <= std.math.maxInt(i32)) return "i32";
+        return "i64";
+    }
+
+    /// Emits a C/C++ `EnumDecl`:
+    /// - Named enums (including `typedef enum { ... } Name;` resolved via
+    ///   `decl_zig_names`) emit `pub const Name = enum(T) { ... };`.
+    /// - Anonymous C/C++ enums (`enum { MODE_A = 1, MODE_B = 2 };`) emit direct
+    ///   scope-level `pub const MODE_A: T = 1;` constants (preserving C's +1
+    ///   auto-increment semantics) so references resolve directly as `MODE_A`
+    ///   without any bogus enum prefix.
     fn emitEnum(self: *CppTranslator, node: std.json.Value, indent: usize) !void {
         const eid = ClangAst.getId(node);
-        const name = self.decl_zig_names.get(eid) orelse ClangAst.getStr(node, "name") orelse "AnonymousEnum";
-        const underlying = if (ClangAst.getFixedUnderlyingType(node)) |ft|
-            try self.translateType(ft, false)
-        else
-            "i32";
+        const resolved_name = self.decl_zig_names.get(eid) orelse ClangAst.getStr(node, "name") orelse "";
+        const underlying = try self.inferEnumUnderlyingZigType(node);
+
+        if (resolved_name.len == 0) {
+            try self.emitNodeComments(node, indent, true);
+            var next_int_val: ?i64 = 0;
+            var prev_const_name: ?[]const u8 = null;
+            for (ClangAst.getInner(node)) |child| {
+                if (!std.mem.eql(u8, ClangAst.getKind(child), "EnumConstantDecl")) continue;
+                const raw_name = ClangAst.getStr(child, "name") orelse continue;
+                const zig_ident = try escapeZigIdent(self.arena, raw_name);
+
+                try self.emitNodeComments(child, indent, true);
+                try self.writeIndent(indent);
+                try self.print("{s}const {s}: {s} = ", .{ self.declVisibility(), zig_ident, underlying });
+                const c_inner = ClangAst.getInner(child);
+                if (c_inner.len > 0) {
+                    if (extractConstantExprValue(c_inner[0])) |val_str| {
+                        try self.write(val_str);
+                        if (std.fmt.parseInt(i64, val_str, 10)) |parsed| {
+                            next_int_val = std.math.add(i64, parsed, 1) catch null;
+                        } else |_| {
+                            next_int_val = null;
+                        }
+                    } else {
+                        try self.emitExpr(c_inner[0]);
+                        next_int_val = null;
+                    }
+                } else if (next_int_val) |v| {
+                    try self.print("{d}", .{v});
+                    next_int_val = std.math.add(i64, v, 1) catch null;
+                } else if (prev_const_name) |pn| {
+                    try self.print("{s} + 1", .{pn});
+                } else {
+                    try self.write("0");
+                    next_int_val = 1;
+                }
+                try self.write(";\n");
+                prev_const_name = zig_ident;
+            }
+            try self.write("\n");
+            return;
+        }
 
         try self.emitNodeComments(node, indent, true);
         try self.writeIndent(indent);
-        try self.print("{s}const {s} = enum({s}) {{\n", .{ self.declVisibility(), try escapeZigIdent(self.arena, name), underlying });
+        try self.print("{s}const {s} = enum({s}) {{\n", .{ self.declVisibility(), try escapeZigIdent(self.arena, resolved_name), underlying });
 
         for (ClangAst.getInner(node)) |child| {
             if (!std.mem.eql(u8, ClangAst.getKind(child), "EnumConstantDecl")) continue;
@@ -3478,7 +3944,7 @@ const CppTranslator = struct {
             const c_inner = ClangAst.getInner(child);
             if (c_inner.len > 0) {
                 try self.write(" = ");
-                if (ClangAst.getStr(c_inner[0], "value")) |val_str| {
+                if (extractConstantExprValue(c_inner[0])) |val_str| {
                     try self.write(val_str);
                 } else {
                     try self.emitExpr(c_inner[0]);
@@ -3692,12 +4158,131 @@ const CppTranslator = struct {
             }
         }
 
+        const tag_used = ClangAst.getStr(node, "tagUsed") orelse "struct";
+        const is_union = std.mem.eql(u8, tag_used, "union");
+        const qual_name = try self.qualifyWithCurrentNs(name);
+        const is_extern_c_rec = !is_specialization and
+            (self.extern_c_record_ids.contains(id) or self.extern_c_record_names.contains(qual_name));
+        const c_abi_ok = self.isRecordNodeCAbiCompatible(node, 0);
+        const container_kw: []const u8 = if (is_union and c_abi_ok)
+            "extern union"
+        else if (is_union)
+            "union"
+        else if (is_extern_c_rec and c_abi_ok)
+            "extern struct"
+        else
+            "struct";
+
         try self.emitNodeComments(node, indent, true);
         try self.writeIndent(indent);
-        try self.print("{s}const {s} = struct {{\n", .{ self.declVisibility(), try escapeZigIdent(self.arena, name) });
+        try self.print("{s}const {s} = {s} {{\n", .{ self.declVisibility(), try escapeZigIdent(self.arena, name), container_kw });
         try self.emitRecordMembers(node, indent + 1, name);
         try self.writeIndent(indent);
         try self.write("};\n\n");
+    }
+
+    /// Recursively verifies that a `CXXRecordDecl` has C-ABI-compatible fields
+    /// and layout before emitting Zig `extern struct` / `extern union`.
+    ///
+    /// Rejects records with C++ inheritance, virtual methods, references,
+    /// non-ABI STL/vocabulary by-value fields (`std::string`, `std::vector`,
+    /// spans, tuples, etc.), or any by-value nested struct/union (including
+    /// fixed arrays thereof) whose own Zig layout is auto-layout rather than
+    /// `extern struct`/`extern union`. Bounded by `depth <= 16` against cycles.
+    fn isRecordNodeCAbiCompatible(self: *const CppTranslator, node: std.json.Value, depth: usize) bool {
+        if (depth > 16) return false;
+        if (ClangAst.getBases(node).len > 0) return false;
+        for (ClangAst.getInner(node)) |child| {
+            const ck = ClangAst.getKind(child);
+            if (std.mem.eql(u8, ck, "CXXMethodDecl") and
+                (ClangAst.getBool(child, "virtual") or ClangAst.getBool(child, "pure")))
+            {
+                return false;
+            }
+            if (!std.mem.eql(u8, ck, "FieldDecl")) continue;
+            const qt = ClangAst.getQualType(child);
+            const dqt = ClangAst.getDesugaredQualType(child);
+            if (isReferenceType(qt)) return false;
+            if (isPointerType(qt)) continue;
+
+            // Strip any fixed array dimensions `[N]` to inspect the element type
+            // (`InnerBad items[2]` has the same C-ABI requirement as `InnerBad`).
+            const elem_qt = stripFixedArrayDims(qt);
+            const elem_dqt = stripFixedArrayDims(dqt);
+            if (isPointerType(elem_qt) or isPointerType(elem_dqt)) continue;
+            if (std.mem.find(u8, elem_qt, "(*)") != null or std.mem.find(u8, elem_dqt, "(*)") != null) continue;
+            if (isAnyStlStringType(elem_qt) or isAnyStlStringType(elem_dqt) or
+                isStlVectorType(elem_qt) or isStlVectorType(elem_dqt) or
+                isStlLiftedType(elem_qt) or isStlLiftedType(elem_dqt) or
+                isStlOptionalType(elem_qt) or isStlOptionalType(elem_dqt) or
+                isStlTupleType(elem_qt) or isStlTupleType(elem_dqt) or
+                isStlPairType(elem_qt) or isStlPairType(elem_dqt) or
+                isSmartPtrType(elem_qt) or isSmartPtrType(elem_dqt) or
+                isCheckedNumericType(elem_qt) or isCheckedNumericType(elem_dqt) or
+                self.isVTableInterfaceRefOrPtr(elem_qt))
+            {
+                return false;
+            }
+            const clean_qt = stripTypeQualifiers(elem_qt);
+            const clean_dqt = stripTypeQualifiers(elem_dqt);
+            if (mapPrimitiveType(clean_qt) != null or mapPrimitiveType(clean_dqt) != null) continue;
+            if (self.enum_underlying_types.contains(clean_qt) or
+                self.enum_underlying_types.contains(clean_dqt) or
+                isAnonymousEnumQualType(clean_qt) or
+                isAnonymousEnumQualType(clean_dqt))
+            {
+                continue;
+            }
+            // Check nested by-value user struct/union: Zig forbids auto-layout
+            // `struct`/`union` fields inside `extern struct`/`extern union`.
+            const field_rec_opt = self.record_nodes_by_name.get(clean_qt) orelse
+                self.record_nodes_by_name.get(clean_dqt);
+            if (field_rec_opt) |fnode| {
+                const f_tag = ClangAst.getStr(fnode, "tagUsed") orelse "struct";
+                const f_is_union = std.mem.eql(u8, f_tag, "union");
+                const f_id = ClangAst.getId(fnode);
+                const f_is_extern_c = self.extern_c_record_ids.contains(f_id) or
+                    self.extern_c_record_names.contains(clean_qt) or
+                    self.extern_c_record_names.contains(clean_dqt);
+                if (!f_is_union and !f_is_extern_c) return false;
+                if (!self.isRecordNodeCAbiCompatible(fnode, depth + 1)) return false;
+                continue;
+            }
+            // Template specializations or unresolved class types cannot be assumed extern.
+            if (std.mem.findScalar(u8, clean_qt, '<') != null or
+                std.mem.findScalar(u8, clean_dqt, '<') != null or
+                self.template_type_names.contains(clean_qt) or
+                self.template_type_names.contains(clean_dqt))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// Recursively checks whether a record type owns any by-value `std::vector` /
+    /// `std::string` / `std::wstring` fields (directly or inside nested by-value
+    /// record fields) so implicit default construction emits `zestDefaultInit(T)`.
+    fn recordTypeHasOwnedFields(self: *const CppTranslator, clean_name: []const u8, depth: usize) bool {
+        if (depth > 16) return false;
+        if (self.records_with_owned_fields.contains(clean_name)) return true;
+        const rnode = self.record_nodes_by_name.get(clean_name) orelse return false;
+        for (ClangAst.getInner(rnode)) |child| {
+            if (!std.mem.eql(u8, ClangAst.getKind(child), "FieldDecl")) continue;
+            const qt = ClangAst.getQualType(child);
+            const dqt = ClangAst.getDesugaredQualType(child);
+            if (isPointerType(qt) or isReferenceType(qt)) continue;
+            const elem_qt = stripFixedArrayDims(qt);
+            const elem_dqt = stripFixedArrayDims(dqt);
+            if (isStlVectorType(elem_qt) or isStlVectorType(elem_dqt) or
+                isAnyStlStringType(elem_qt) or isAnyStlStringType(elem_dqt))
+            {
+                return true;
+            }
+            const fclean = stripTypeQualifiers(elem_qt);
+            if (self.recordTypeHasOwnedFields(fclean, depth + 1)) return true;
+        }
+        return false;
     }
 
     /// Emits a native Zig `test "Fixture.Name"` block for a `TEST_F` or `TEST_P`
@@ -3990,7 +4575,7 @@ const CppTranslator = struct {
                 const dqt = ClangAst.getDesugaredQualType(child);
                 const eff_qt = if (shouldPreferDesugaredType(qt, dqt)) dqt else qt;
                 const zig_ty = try self.translateType(eff_qt, self.indexed_ptr_ids.contains(fid));
-                const is_owned_vec = (isStlVectorType(qt) or isStlVectorType(dqt) or isStlStringType(qt) or isStlStringType(dqt)) and
+                const is_owned_vec = (isStlVectorType(qt) or isStlVectorType(dqt) or isAnyStlStringType(qt) or isAnyStlStringType(dqt)) and
                     !isPointerType(qt) and !isReferenceType(qt);
                 if (is_owned_vec) {
                     try owned_vec_fields.append(self.arena, fname);
@@ -4443,7 +5028,32 @@ const CppTranslator = struct {
         const prev_can_try = self.current_fn_can_try;
         self.current_fn_can_try = returns_err;
         defer self.current_fn_can_try = prev_can_try;
-        if (is_extern_c) {
+        const prev_sw_lbl = self.active_switch_break_label;
+        self.active_switch_break_label = null;
+        defer self.active_switch_break_label = prev_sw_lbl;
+
+        const raw_name = ClangAst.getStr(node, "name") orelse "";
+        const storage = ClangAst.getStr(node, "storageClass") orelse "";
+        const is_static = std.mem.eql(u8, storage, "static");
+        const mangled = ClangAst.getStr(node, "mangledName") orelse "";
+        // Propagate `extern "C"` linkage onto `.cpp` definitions via three signals:
+        // 1. Direct enclosure in `LinkageSpecDecl(language="C")` (`is_extern_c`).
+        // 2. Indexed `previousDecl` linkage from a paired header (`extern_c_func_ids`).
+        // 3. Unmangled global C symbol (`mangledName == name`) for non-paired headers.
+        // Never export `static` internal helpers, `main`, or GTest shim markers.
+        const eff_extern_c = !is_static and (is_extern_c or
+            self.extern_c_func_ids.contains(id) or
+            (self.ns_stack.items.len == 0 and
+                self.in_anonymous_ns == 0 and
+                !std.mem.eql(u8, raw_name, "main") and
+                !std.mem.startsWith(u8, raw_name, "__zest_gtest_") and
+                mangled.len > 0 and
+                std.mem.eql(u8, mangled, raw_name)));
+
+        // Guard `export fn ... callconv(.c)` against Zig-incompatible signatures
+        // (variadic `args: anytype` or GTest `!void` error unions).
+        const emit_export_c = eff_extern_c and !is_variadic and !returns_err;
+        if (emit_export_c) {
             try self.print("{s}export fn {s}(", .{ self.declVisibility(), try escapeZigIdent(self.arena, zig_name) });
         } else {
             try self.print("{s}fn {s}(", .{ self.declVisibility(), try escapeZigIdent(self.arena, zig_name) });
@@ -4453,7 +5063,11 @@ const CppTranslator = struct {
             if (params.len > 0) try self.write(", ");
             try self.write("args: anytype");
         }
-        try self.print(") {s} {{\n", .{ret_ty});
+        if (emit_export_c) {
+            try self.print(") callconv(.c) {s} {{\n", .{ret_ty});
+        } else {
+            try self.print(") {s} {{\n", .{ret_ty});
+        }
         try self.emitUnusedParamDiscards(params, indent + 1);
         if (is_variadic) {
             try self.writeIndent(indent + 1);
@@ -4657,12 +5271,24 @@ const CppTranslator = struct {
             try self.emitSwitchStmt(node, indent);
         } else if (std.mem.eql(u8, kind, "BreakStmt")) {
             try self.writeIndent(indent);
-            try self.write("break;\n");
+            if (self.active_switch_break_label) |lbl| {
+                try self.print("break :{s};\n", .{lbl});
+            } else {
+                try self.write("break;\n");
+            }
         } else if (std.mem.eql(u8, kind, "ContinueStmt")) {
             try self.writeIndent(indent);
             try self.write("continue;\n");
         } else if (std.mem.eql(u8, kind, "NullStmt")) {
             // No-op
+        } else if (std.mem.eql(u8, kind, "AttributedStmt")) {
+            // Unwrap C++ statement attributes (e.g. `[[fallthrough]];`, `[[likely]]`).
+            for (ClangAst.getInner(node)) |c| {
+                const ck = ClangAst.getKind(c);
+                if (!std.mem.endsWith(u8, ck, "Attr")) {
+                    try self.emitStmt(c, indent);
+                }
+            }
         } else if (std.mem.eql(u8, kind, "CXXTryStmt")) {
             try self.emitTryStmt(node, indent);
         } else if (std.mem.eql(u8, kind, "CXXDeleteExpr")) {
@@ -4723,7 +5349,7 @@ const CppTranslator = struct {
         const is_new_array = self.new_array_var_ids.contains(vid);
         const is_new_single = self.new_single_var_ids.contains(vid);
         const is_lambda = self.lambda_var_ids.contains(vid);
-        const is_vec = (isStlVectorType(qt) or isStlVectorType(dqt) or isStlStringType(qt) or isStlStringType(dqt)) and !isPointerType(qt) and !isReferenceType(qt);
+        const is_vec = (isStlVectorType(qt) or isStlVectorType(dqt) or isAnyStlStringType(qt) or isAnyStlStringType(dqt)) and !isPointerType(qt) and !isReferenceType(qt);
         const is_dtor_obj = !is_vec and !isPointerType(qt) and !isReferenceType(qt) and
             !isStlLiftedType(qt) and !isStlLiftedType(dqt) and
             !isStlOptionalType(qt) and !isCheckedNumericType(dqt) and
@@ -4822,10 +5448,10 @@ const CppTranslator = struct {
         }
     }
 
-    /// Emits a NUL-padded Zig array literal `("..." ++ "\x00").*` (or `@bitCast`
-    /// to `[N]i8` for `signed char` / `int8_t`) when a C/C++ fixed byte array is
-    /// initialized directly from a `StringLiteral`, re-encoding C octal/control
-    /// escapes into valid Zig escapes and preserving exact C array length.
+    /// Emits a NUL-padded Zig array literal when a C/C++ fixed byte or wide-char
+    /// array (`char[N]`, `uint8_t[N]`, `signed char[N]`, `wchar_t[N]`) is
+    /// initialized directly from a `StringLiteral`, re-encoding C escapes / wide
+    /// codepoints into valid Zig literals and preserving exact C array length.
     fn tryEmitFixedArrayStringInit(
         self: *CppTranslator,
         var_qt: []const u8,
@@ -4833,9 +5459,18 @@ const CppTranslator = struct {
     ) anyerror!bool {
         const u = unwrapCastsAndParens(init_expr);
         if (!std.mem.eql(u8, ClangAst.getKind(u), "StringLiteral")) return false;
+        const raw_s = ClangAst.getStr(u, "value") orelse "\"\"";
+
+        if (extractFixedWCharArrayLen(var_qt)) |arr_len| {
+            const cps = try decodeWideStringLiteral(self.arena, raw_s);
+            if (arr_len < cps.len) return false;
+            const formatted = try formatWideCodepoints(self.arena, cps, arr_len);
+            try self.write(formatted);
+            return true;
+        }
+
         const info = extractFixedByteArrayInfo(var_qt) orelse return false;
 
-        const raw_s = ClangAst.getStr(u, "value") orelse "\"\"";
         const enc = try reencodeCStringLiteralForZig(self.arena, raw_s);
         if (info.len < enc.byte_len) return false;
         const pad = info.len - enc.byte_len;
@@ -4966,6 +5601,9 @@ const CppTranslator = struct {
     fn emitCXXForRangeStmt(self: *CppTranslator, node: std.json.Value, indent: usize) anyerror!void {
         const inner = ClangAst.getInner(node);
         if (inner.len < 2) return;
+        const prev_sw_lbl = self.active_switch_break_label;
+        self.active_switch_break_label = null;
+        defer self.active_switch_break_label = prev_sw_lbl;
 
         var range_expr: ?std.json.Value = null;
         var loop_var: ?std.json.Value = null;
@@ -5135,6 +5773,10 @@ const CppTranslator = struct {
     fn emitWhileStmt(self: *CppTranslator, node: std.json.Value, indent: usize) anyerror!void {
         const inner = ClangAst.getInner(node);
         if (inner.len < 2) return;
+        const prev_sw_lbl = self.active_switch_break_label;
+        self.active_switch_break_label = null;
+        defer self.active_switch_break_label = prev_sw_lbl;
+
         try self.writeIndent(indent);
         try self.write("while (");
         try self.emitBoolExpr(inner[0]);
@@ -5151,6 +5793,10 @@ const CppTranslator = struct {
         // expansions (`do { if (__builtin_expect(..., 0)) pdfium::ImmediateCrash(); } while (false);`)
         // into clean `if (<cond>) @panic("CHECK failed");` statements!
         if (try self.tryEmitCheckMacro(inner[0], inner[1], indent)) return;
+
+        const prev_sw_lbl = self.active_switch_break_label;
+        self.active_switch_break_label = null;
+        defer self.active_switch_break_label = prev_sw_lbl;
 
         try self.writeIndent(indent);
         try self.write("while (true) {\n");
@@ -5201,6 +5847,9 @@ const CppTranslator = struct {
     fn emitForStmt(self: *CppTranslator, node: std.json.Value, indent: usize) anyerror!void {
         const inner = ClangAst.getInner(node);
         if (inner.len < 5) return;
+        const prev_sw_lbl = self.active_switch_break_label;
+        self.active_switch_break_label = null;
+        defer self.active_switch_break_label = prev_sw_lbl;
         const init_node = inner[0];
         const cond_node = inner[2];
         const inc_node = inner[3];
@@ -5297,71 +5946,246 @@ const CppTranslator = struct {
         return true;
     }
 
+    /// Emits a C/C++ `switch` statement as a Zig `switch`, handling:
+    /// - Both `CompoundStmt` and single-statement (`switch (x) default: return 1;`)
+    ///   switch bodies.
+    /// - Stacked case labels (`case 1: [[fallthrough]]; case 2: stmt; break;`)
+    ///   encoded as nested `CaseStmt`/`DefaultStmt` chains or consecutive empty
+    ///   case arms, coalesced into a single Zig multi-value prong (`1, 2 => { ... }`).
+    /// - Non-empty fallthrough (`case 1: x += 1; case 2: x += 2; break;`), lowered
+    ///   via Zig labeled switch (`sw_loop_N: switch (...) { 1 => { ... continue :sw_loop_N 2; }, ... }`)
+    ///   when falling through into a `case`, or by inlining the `default:` arm body
+    ///   when falling through into `default:`.
+    /// - Trailing `break;` stripping (including empty `case 0: break;` arms) and
+    ///   labeled arm blocks (`sw_N: { ... break :sw_N; }`) for early `break;` so
+    ///   switch breaks never escape into an enclosing `while`/`for` loop while
+    ///   preserving inner-loop `break;` and outer-loop `continue;`.
     fn emitSwitchStmt(self: *CppTranslator, node: std.json.Value, indent: usize) anyerror!void {
         const inner = ClangAst.getInner(node);
         if (inner.len < 2) return;
         const cond = inner[0];
         const body = inner[1];
 
-        try self.writeIndent(indent);
-        try self.write("switch (");
-        try self.emitExpr(cond);
-        try self.write(") {\n");
+        const CaseLabel = struct {
+            lhs: std.json.Value,
+            rhs: ?std.json.Value = null,
+        };
+        const SwitchArm = struct {
+            labels: []const CaseLabel,
+            stmts: []const std.json.Value,
+            is_default: bool,
+            falls_through: bool,
+        };
 
-        const stmts = ClangAst.getInner(body);
+        const single_body_stmt = [_]std.json.Value{body};
+        const stmts: []const std.json.Value = if (std.mem.eql(u8, ClangAst.getKind(body), "CompoundStmt"))
+            ClangAst.getInner(body)
+        else
+            &single_body_stmt;
+
+        // Pass 1: collect all switch arms into a flat slice so we know whether any
+        // non-empty arm falls through to a subsequent case (requiring a labeled switch).
+        var arms: std.ArrayList(SwitchArm) = .empty;
         var has_else = false;
         var idx: usize = 0;
         while (idx < stmts.len) {
             const st = stmts[idx];
             const sk = ClangAst.getKind(st);
-            if (std.mem.eql(u8, sk, "CaseStmt")) {
-                const c_inner = ClangAst.getInner(st);
-                if (c_inner.len >= 1) {
-                    try self.writeIndent(indent + 1);
-                    try self.emitSwitchCaseValue(c_inner[0]);
-                    try self.write(" => {\n");
-                    if (c_inner.len >= 2) {
-                        try self.emitStmt(c_inner[1], indent + 2);
-                    }
-                    idx += 1;
-                    while (idx < stmts.len) {
-                        const nk = ClangAst.getKind(stmts[idx]);
-                        if (std.mem.eql(u8, nk, "CaseStmt") or std.mem.eql(u8, nk, "DefaultStmt")) break;
-                        if (std.mem.eql(u8, nk, "BreakStmt")) {
-                            idx += 1;
-                            break;
+            if (!std.mem.eql(u8, sk, "CaseStmt") and !std.mem.eql(u8, sk, "DefaultStmt")) {
+                idx += 1;
+                continue;
+            }
+
+            var case_vals: std.ArrayList(CaseLabel) = .empty;
+            var arm_stmts: std.ArrayList(std.json.Value) = .empty;
+            var is_default = false;
+            var hit_trailing_break = false;
+            var ended_at_next_case = false;
+
+            var collecting_arm = true;
+            while (collecting_arm and idx < stmts.len) {
+                var cur: ?std.json.Value = stmts[idx];
+                while (cur) |cnode| {
+                    const ck = ClangAst.getKind(cnode);
+                    const ci = ClangAst.getInner(cnode);
+                    if (std.mem.eql(u8, ck, "CaseStmt")) {
+                        if (ci.len >= 3) {
+                            try case_vals.append(self.arena, .{ .lhs = ci[0], .rhs = ci[1] });
+                            cur = ci[2];
+                        } else if (ci.len >= 2) {
+                            try case_vals.append(self.arena, .{ .lhs = ci[0] });
+                            cur = ci[1];
+                        } else if (ci.len == 1) {
+                            try case_vals.append(self.arena, .{ .lhs = ci[0] });
+                            cur = null;
+                        } else {
+                            cur = null;
                         }
-                        try self.emitStmt(stmts[idx], indent + 2);
-                        idx += 1;
+                    } else if (std.mem.eql(u8, ck, "DefaultStmt")) {
+                        is_default = true;
+                        cur = if (ci.len >= 1) ci[0] else null;
+                    } else {
+                        if (std.mem.eql(u8, ck, "BreakStmt")) {
+                            hit_trailing_break = true;
+                        } else if (!isEmptyOrFallthroughStmt(cnode)) {
+                            try arm_stmts.append(self.arena, cnode);
+                        }
+                        cur = null;
                     }
-                    try self.writeIndent(indent + 1);
-                    try self.write("},\n");
-                    continue;
-                }
-            } else if (std.mem.eql(u8, sk, "DefaultStmt")) {
-                has_else = true;
-                const d_inner = ClangAst.getInner(st);
-                try self.writeIndent(indent + 1);
-                try self.write("else => {\n");
-                if (d_inner.len >= 1) {
-                    try self.emitStmt(d_inner[0], indent + 2);
                 }
                 idx += 1;
+                if (hit_trailing_break) break;
+
+                collecting_arm = false;
                 while (idx < stmts.len) {
                     const nk = ClangAst.getKind(stmts[idx]);
-                    if (std.mem.eql(u8, nk, "CaseStmt") or std.mem.eql(u8, nk, "DefaultStmt")) break;
                     if (std.mem.eql(u8, nk, "BreakStmt")) {
+                        hit_trailing_break = true;
                         idx += 1;
                         break;
                     }
-                    try self.emitStmt(stmts[idx], indent + 2);
+                    if (std.mem.eql(u8, nk, "CaseStmt") or std.mem.eql(u8, nk, "DefaultStmt")) {
+                        // Empty arm (or only `NullStmt`/`[[fallthrough]];`) falling
+                        // straight into the next case label: coalesce into one prong.
+                        if (arm_stmts.items.len == 0) {
+                            collecting_arm = true;
+                        } else {
+                            ended_at_next_case = true;
+                        }
+                        break;
+                    }
+                    if (!isEmptyOrFallthroughStmt(stmts[idx])) {
+                        try arm_stmts.append(self.arena, stmts[idx]);
+                    }
                     idx += 1;
+                }
+            }
+
+            if (!is_default and case_vals.items.len == 0) continue;
+            if (is_default) has_else = true;
+
+            const last_exits = arm_stmts.items.len > 0 and stmtAlwaysTerminates(arm_stmts.items[arm_stmts.items.len - 1]);
+            const falls_through = ended_at_next_case and !hit_trailing_break and !last_exits;
+
+            try arms.append(self.arena, .{
+                .labels = try case_vals.toOwnedSlice(self.arena),
+                .stmts = try arm_stmts.toOwnedSlice(self.arena),
+                .is_default = is_default,
+                .falls_through = falls_through,
+            });
+        }
+
+        // Determine if any arm falls through into a subsequent non-default case arm
+        // (which uses Zig's native labeled `continue :sw_loop_N <label>;`).
+        var needs_switch_label = false;
+        for (arms.items, 0..) |arm, ai| {
+            if (arm.falls_through and ai + 1 < arms.items.len and !arms.items[ai + 1].is_default and arms.items[ai + 1].labels.len > 0) {
+                needs_switch_label = true;
+                break;
+            }
+        }
+        const switch_lbl: ?[]const u8 = if (needs_switch_label) blk: {
+            const lbl = try self.arena.print("sw_loop_{d}", .{self.next_switch_lbl_id});
+            self.next_switch_lbl_id += 1;
+            break :blk lbl;
+        } else null;
+
+        // Pass 2: emit the Zig switch and each prong.
+        try self.writeIndent(indent);
+        if (switch_lbl) |slbl| {
+            try self.print("{s}: switch (", .{slbl});
+        } else {
+            try self.write("switch (");
+        }
+        try self.emitExpr(cond);
+        try self.write(") {\n");
+
+        for (arms.items, 0..) |arm, ai| {
+            try self.writeIndent(indent + 1);
+            if (arm.is_default) {
+                try self.write("else");
+            } else {
+                for (arm.labels, 0..) |cv, cidx| {
+                    if (cidx > 0) try self.write(", ");
+                    try self.emitSwitchCaseValue(cv.lhs);
+                    if (cv.rhs) |rhs| {
+                        try self.write("...");
+                        try self.emitSwitchCaseValue(rhs);
+                    }
+                }
+            }
+
+            // Determine fallthrough target if `arm.falls_through` is true:
+            // - Into a non-default case arm: `continue :sw_loop_N <target_lhs>;`
+            // - Into a `default:` arm (Zig cannot `continue :sw else`): inline the
+            //   default arm's statements directly at the end of this arm!
+            var inline_next_arm: ?usize = null;
+            var continue_target_label: ?std.json.Value = null;
+            if (arm.falls_through and ai + 1 < arms.items.len) {
+                const next_arm = arms.items[ai + 1];
+                if (!next_arm.is_default and next_arm.labels.len > 0) {
+                    continue_target_label = next_arm.labels[0].lhs;
+                } else if (next_arm.is_default) {
+                    inline_next_arm = ai + 1;
+                }
+            }
+
+            var needs_sw_break_label = false;
+            for (arm.stmts) |arm_s| {
+                if (stmtContainsSwitchBreak(arm_s)) {
+                    needs_sw_break_label = true;
+                    break;
+                }
+            }
+            if (!needs_sw_break_label and inline_next_arm != null) {
+                for (arms.items[inline_next_arm.?].stmts) |arm_s| {
+                    if (stmtContainsSwitchBreak(arm_s)) {
+                        needs_sw_break_label = true;
+                        break;
+                    }
+                }
+            }
+
+            const prev_sw_lbl = self.active_switch_break_label;
+            defer self.active_switch_break_label = prev_sw_lbl;
+
+            if (arm.stmts.len == 0 and continue_target_label == null and inline_next_arm == null) {
+                try self.write(" => {},\n");
+            } else {
+                if (needs_sw_break_label) {
+                    const sw_lbl = try self.arena.print("sw_{d}", .{self.next_switch_lbl_id});
+                    self.next_switch_lbl_id += 1;
+                    self.active_switch_break_label = sw_lbl;
+                    try self.print(" => {s}: {{\n", .{sw_lbl});
+                } else {
+                    self.active_switch_break_label = null;
+                    try self.write(" => {\n");
+                }
+                for (arm.stmts) |arm_s| {
+                    try self.emitStmt(arm_s, indent + 2);
+                }
+                if (continue_target_label) |target_lhs| {
+                    try self.writeIndent(indent + 2);
+                    try self.print("continue :{s} ", .{switch_lbl.?});
+                    try self.emitSwitchCaseValue(target_lhs);
+                    try self.write(";\n");
+                } else if (inline_next_arm) |next_idx| {
+                    const next_arm = arms.items[next_idx];
+                    for (next_arm.stmts) |ns| {
+                        try self.emitStmt(ns, indent + 2);
+                    }
+                    if (next_arm.falls_through and next_idx + 1 < arms.items.len and
+                        !arms.items[next_idx + 1].is_default and arms.items[next_idx + 1].labels.len > 0)
+                    {
+                        try self.writeIndent(indent + 2);
+                        try self.print("continue :{s} ", .{switch_lbl.?});
+                        try self.emitSwitchCaseValue(arms.items[next_idx + 1].labels[0].lhs);
+                        try self.write(";\n");
+                    }
                 }
                 try self.writeIndent(indent + 1);
                 try self.write("},\n");
-                continue;
             }
-            idx += 1;
         }
 
         if (!has_else) {
@@ -5374,13 +6198,22 @@ const CppTranslator = struct {
 
     fn emitSwitchCaseValue(self: *CppTranslator, val_node: std.json.Value) !void {
         const inner = ClangAst.getInner(val_node);
-        // Unwrap ConstantExpr to preserve enum tag `.ok` instead of raw integer!
+        // Unwrap ConstantExpr to preserve named enum tag `.ok` while emitting
+        // anonymous enum constants (`pub const MODE_A: i32 = 1;`) directly.
         if (std.mem.eql(u8, ClangAst.getKind(val_node), "ConstantExpr") and inner.len > 0) {
             const sub = unwrapCastsAndParens(inner[0]);
             if (std.mem.eql(u8, ClangAst.getKind(sub), "DeclRefExpr")) {
                 if (ClangAst.getRefDecl(sub)) |rd| {
                     if (self.enum_consts.get(ClangAst.getId(rd))) |ec| {
-                        try self.print(".{s}", .{try escapeZigIdent(self.arena, ec.variant_name)});
+                        const eff_enum_name = if (ec.enum_name.len > 0)
+                            ec.enum_name
+                        else
+                            self.decl_zig_names.get(ec.enum_decl_id) orelse "";
+                        if (eff_enum_name.len == 0) {
+                            try self.emitDeclRef(sub, false);
+                        } else {
+                            try self.print(".{s}", .{try escapeZigIdent(self.arena, ec.variant_name)});
+                        }
                         return;
                     }
                 }
@@ -5510,6 +6343,73 @@ const CppTranslator = struct {
         return false;
     }
 
+    /// Returns true when `qt` names a C/C++ `union` that was lowered to a Zig
+    /// bare (non-`extern`) `union` because it holds non-C-ABI fields. Assigning a
+    /// field on a bare Zig `union` must rewrite `u.field = val` to `u = .{ .field = val }`
+    /// to activate the union tag and avoid Debug/ReleaseSafe `inactiveUnionField` panics.
+    fn isBareUnionQualType(self: *const CppTranslator, qt: []const u8, dqt: []const u8) bool {
+        const clean_qt = stripTypeQualifiers(qt);
+        const clean_dqt = stripTypeQualifiers(dqt);
+        const rnode = self.record_nodes_by_name.get(clean_qt) orelse
+            self.record_nodes_by_name.get(clean_dqt) orelse return false;
+        const tag = ClangAst.getStr(rnode, "tagUsed") orelse "struct";
+        return std.mem.eql(u8, tag, "union") and !self.isRecordNodeCAbiCompatible(rnode, 0);
+    }
+
+    /// If `lhs` is a direct field access (`u.field` or `p->field`) on a bare Zig
+    /// `union`, emits `u = .{ .field = <rhs> }` (activating the union tag) and
+    /// returns `true`.
+    fn tryEmitBareUnionFieldAssign(
+        self: *CppTranslator,
+        lhs: std.json.Value,
+        rhs: std.json.Value,
+    ) anyerror!bool {
+        const lu = unwrapCastsAndParens(lhs);
+        if (!std.mem.eql(u8, ClangAst.getKind(lu), "MemberExpr")) return false;
+        const m_in = ClangAst.getInner(lu);
+        if (m_in.len == 0) return false;
+        const base = m_in[0];
+        const bqt = ClangAst.getQualType(base);
+        const bdqt = ClangAst.getDesugaredQualType(base);
+        if (!self.isBareUnionQualType(bqt, bdqt)) return false;
+        const field = ClangAst.getStr(lu, "name") orelse return false;
+        const is_arrow = ClangAst.getBool(lu, "isArrow");
+        if (is_arrow) {
+            const base_u = unwrapCastsAndParens(base);
+            const base_k = ClangAst.getKind(base_u);
+            const is_decayed_arr = isFixedArrayDecayExpr(base);
+            // Many-item pointers (`[*]T`, `?[*]T`), pointer arithmetic `(p + 1)`,
+            // and decayed fixed arrays (`(&arr)`) cannot use single-item `.*` in
+            // Zig — index element `[0]` (or `.?[0]` when optional) instead.
+            const is_many_ptr = std.mem.eql(u8, base_k, "BinaryOperator") or
+                self.isExprIndexedPtr(base) or is_decayed_arr;
+            const needs_parens = std.mem.eql(u8, base_k, "UnaryOperator") or
+                std.mem.eql(u8, base_k, "BinaryOperator") or
+                std.mem.eql(u8, base_k, "ConditionalOperator") or
+                is_decayed_arr;
+            if (needs_parens) try self.write("(");
+            try self.emitExpr(base);
+            if (needs_parens) try self.write(")");
+            if (is_many_ptr) {
+                if (self.exprProducesOptionalPtr(base)) {
+                    try self.write(".?[0]");
+                } else {
+                    try self.write("[0]");
+                }
+            } else if (self.exprProducesOptionalPtr(base)) {
+                try self.write(".?.*");
+            } else {
+                try self.write(".*");
+            }
+        } else {
+            try self.emitExpr(base);
+        }
+        try self.print(" = .{{ .{s} = ", .{try escapeZigIdent(self.arena, field)});
+        try self.emitExpr(rhs);
+        try self.write(" }");
+        return true;
+    }
+
     /// Emits `lhs = rhs;` cleanly, flattening C++ chained assignments
     /// (`d = i = 3;` -> `i = 3; d = @as(f64, @floatFromInt(i));`) while
     /// preserving any implicit/explicit conversion wrappers around the inner RHS.
@@ -5530,6 +6430,10 @@ const CppTranslator = struct {
             }
         }
         try self.writeIndent(indent);
+        if (try self.tryEmitBareUnionFieldAssign(lhs, rhs)) {
+            try self.write(";\n");
+            return;
+        }
         try self.emitExpr(lhs);
         try self.write(" = ");
         const rhs_new = unwrapCastsAndParens(rhs);
@@ -5792,11 +6696,23 @@ const CppTranslator = struct {
             try self.write("null");
         } else if (std.mem.eql(u8, kind, "StringLiteral")) {
             const raw_s = ClangAst.getStr(node, "value") orelse "\"\"";
-            const enc = try reencodeCStringLiteralForZig(self.arena, raw_s);
-            try self.write(enc.zig_quoted);
+            if (isWideStringLiteral(node)) {
+                const cps = try decodeWideStringLiteral(self.arena, raw_s);
+                const formatted = try formatWideCodepoints(self.arena, cps, null);
+                try self.write(formatted);
+            } else {
+                const enc = try reencodeCStringLiteralForZig(self.arena, raw_s);
+                try self.write(enc.zig_quoted);
+            }
         } else if (std.mem.eql(u8, kind, "CharacterLiteral")) {
             const val_num = ClangAst.getInt(node, "value") orelse 0;
             try self.print("{d}", .{val_num});
+        } else if (std.mem.eql(u8, kind, "CXXDefaultArgExpr")) {
+            if (inner.len > 0) {
+                try self.emitExpr(inner[0]);
+            } else {
+                try self.write("undefined");
+            }
         } else if (std.mem.eql(u8, kind, "ImplicitValueInitExpr") or
             std.mem.eql(u8, kind, "CXXScalarValueInitExpr"))
         {
@@ -5830,8 +6746,14 @@ const CppTranslator = struct {
             if (inner.len >= 2) {
                 // Unwrap ArrayToPointerDecay on fixed arrays so `arr[i]` doesn't become `(&arr)[i]`.
                 const sub_base = unwrapArrayToPointerDecay(inner[0]);
+                const sub_k = ClangAst.getKind(sub_base);
+                const needs_parens = isWideStringLiteral(sub_base) or
+                    std.mem.eql(u8, sub_k, "BinaryOperator") or
+                    std.mem.eql(u8, sub_k, "ConditionalOperator");
+                if (needs_parens) try self.write("(");
                 try self.emitExpr(sub_base);
-                if (self.isExprIndexedPtr(inner[0]) and (self.isExprNullablePtr(inner[0]) or isConstCharPtrType(ClangAst.getDesugaredQualType(sub_base)))) {
+                if (needs_parens) try self.write(")");
+                if (self.exprProducesOptionalPtr(inner[0])) {
                     try self.write(".?");
                 }
                 try self.write("[");
@@ -6036,6 +6958,10 @@ const CppTranslator = struct {
             try self.write(".{}");
             return;
         }
+        const prev_sw_lbl = self.active_switch_break_label;
+        self.active_switch_break_label = null;
+        defer self.active_switch_break_label = prev_sw_lbl;
+
         const record = inner[0];
         const body_stmt = inner[inner.len - 1];
         const cap_inits = inner[1 .. inner.len - 1];
@@ -6463,6 +7389,31 @@ const CppTranslator = struct {
                 try self.write("))");
                 return;
             }
+            // Anonymous C/C++ enum constants (both file-scope `(unnamed enum ...)`
+            // and namespace/struct-scoped `ns::(unnamed enum ...)`) are emitted as
+            // direct integer `pub const NAME: T = ...;` decls, so use their inferred
+            // underlying Zig integer type rather than an enum or bogus sanitized ident.
+            if (isAnonymousEnumQualType(src_qt) or isAnonymousEnumQualType(src_dqt)) {
+                const anon_src_ty: []const u8 = blk: {
+                    const cu = unwrapCastsAndParens(child);
+                    if (std.mem.eql(u8, ClangAst.getKind(cu), "DeclRefExpr")) {
+                        if (ClangAst.getRefDecl(cu)) |rd| {
+                            if (self.enum_consts.get(ClangAst.getId(rd))) |ec| {
+                                break :blk ec.underlying_zig;
+                            }
+                        }
+                    }
+                    if (self.enum_underlying_types.get(stripTypeQualifiers(src_qt))) |eu| break :blk eu;
+                    if (self.enum_underlying_types.get(stripTypeQualifiers(src_dqt))) |eu| break :blk eu;
+                    break :blk "i32";
+                };
+                if (!std.mem.eql(u8, dst, anon_src_ty)) {
+                    try self.emitIntConvert(child, anon_src_ty, dst);
+                } else {
+                    try self.emitExpr(child);
+                }
+                return;
+            }
             // Enum -> integer conversion (`static_cast<uint32_t>(kLimit)` or implicit
             // unscoped enum promotion): extract the underlying int with `@intFromEnum`
             // first so Zig never rejects `@intCast(EnumVal)`.
@@ -6601,7 +7552,20 @@ const CppTranslator = struct {
         }
 
         if (self.enum_consts.get(rid)) |ec| {
-            try self.print("{s}.{s}", .{ try escapeZigIdent(self.arena, ec.enum_name), try escapeZigIdent(self.arena, ec.variant_name) });
+            const eff_enum_name = if (ec.enum_name.len > 0)
+                ec.enum_name
+            else
+                self.decl_zig_names.get(ec.enum_decl_id) orelse "";
+            if (eff_enum_name.len == 0) {
+                // True anonymous enum constant emitted as direct `const NAME: T = ...;`:
+                // qualify with relative namespace / owning struct if referenced cross-scope,
+                // never emitting a bogus `_.` or `*.` prefix.
+                try self.emitRelativeScopePrefix(rid);
+                try self.write(try escapeZigIdent(self.arena, ec.raw_name));
+            } else {
+                try self.emitRelativeScopePrefix(rid);
+                try self.print("{s}.{s}", .{ try escapeZigIdent(self.arena, eff_enum_name), try escapeZigIdent(self.arena, ec.variant_name) });
+            }
             return;
         }
 
@@ -6648,8 +7612,16 @@ const CppTranslator = struct {
             return;
         }
 
-        // Emit relative namespace qualifier when calling a declaration in a
-        // nested or sibling namespace (e.g. `detail.double_it` from `geom`).
+        // Emit relative namespace / owning-struct qualifiers when referencing
+        // declarations across scopes.
+        try self.emitRelativeScopePrefix(rid);
+
+        try self.write(try escapeZigIdent(self.arena, name));
+    }
+
+    /// Emits any relative namespace path and/or owning-record prefix required to
+    /// reference declaration `rid` from the current `ns_stack` / `current_record`.
+    fn emitRelativeScopePrefix(self: *CppTranslator, rid: []const u8) !void {
         if (self.decl_ns_paths.get(rid)) |target_ns| {
             var common: usize = 0;
             while (common < self.ns_stack.items.len and
@@ -6669,16 +7641,12 @@ const CppTranslator = struct {
             }
         }
 
-        // Qualify static member constants referenced from outside their owning struct
-        // (e.g. `CRYPT_rc4_context::kPermutationLength` -> `CRYPT_rc4_context.kPermutationLength`).
         if (self.decl_owner_record.get(rid)) |owner_rec| {
             const same_rec = self.current_record != null and std.mem.eql(u8, self.current_record.?, owner_rec);
             if (!same_rec) {
                 try self.print("{s}.", .{try escapeZigIdent(self.arena, owner_rec)});
             }
         }
-
-        try self.write(try escapeZigIdent(self.arena, name));
     }
 
     fn emitMemberExpr(self: *CppTranslator, node: std.json.Value) anyerror!void {
@@ -6766,8 +7734,8 @@ const CppTranslator = struct {
             return;
         }
 
-        // `pdfium::span` / `pdfium::raw_span` / `std::span` / `std::string_view` construction -> Zig slice!
-        if (isSpanType(qt) or isSpanType(dqt) or isStringViewType(qt) or isStringViewType(dqt)) {
+        // `pdfium::span` / `pdfium::raw_span` / `std::span` / `std::string_view` / `std::wstring_view` -> Zig slice!
+        if (isSpanType(qt) or isSpanType(dqt) or isStringViewType(qt) or isStringViewType(dqt) or isStlWStringViewType(qt) or isStlWStringViewType(dqt)) {
             try self.emitSpanConstruct(qt, dqt, args);
             return;
         }
@@ -6836,25 +7804,28 @@ const CppTranslator = struct {
             }
         }
 
-        // `std::string` (`std::basic_string<char, ...>`) construction -> `std.ArrayListUnmanaged(u8)`
-        // via `zest_str` (maintaining trailing-NUL invariant and safe deep-copy / move ownership).
-        if (isStlStringType(qt) or isStlStringType(dqt)) {
+        // `std::string` / `std::wstring` construction -> `std.ArrayListUnmanaged(u8|i32)`
+        // via `zest_str` / `zest_wstr` (maintaining trailing-NUL invariant and safe deep-copy / move ownership).
+        if (isAnyStlStringType(qt) or isAnyStlStringType(dqt)) {
             if (args.len == 0) {
                 try self.write(".empty");
                 return;
             }
+            const is_wide = isStlWStringType(qt) or isStlWStringType(dqt);
+            const helper = if (is_wide) "zest_wstr" else "zest_str";
             self.uses_std = true;
-            self.uses_string_helpers = true;
+            if (is_wide) self.uses_wstring_helpers = true else self.uses_string_helpers = true;
             if (args.len == 1) {
                 if (extractStdMoveArg(args[0])) |moved_src| {
                     try self.emitMoveResetExpr(moved_src);
                     return;
                 }
-                if (self.isStlStringExpr(args[0])) {
+                const arg_same_str = if (is_wide) self.isStlWStringExpr(args[0]) else self.isStlStringExpr(args[0]);
+                if (arg_same_str) {
                     // Prvalue temporary (`makeStr()`, `CXXConstructExpr`) moves directly;
                     // lvalue (`std::string b = a;`) deep-clones to avoid double-free / aliasing!
                     if (isLvalueExpr(args[0])) {
-                        try self.write("zest_str.fromSlice((");
+                        try self.print("{s}.fromSlice((", .{helper});
                         try self.emitExpr(args[0]);
                         try self.write(").items)");
                     } else {
@@ -6864,20 +7835,22 @@ const CppTranslator = struct {
                 }
                 const a0 = unwrapCastsAndParens(args[0]);
                 if (isStringLiteralExpr(a0)) {
-                    try self.write("zest_str.fromSlice(");
+                    // Use `fromCStr` on 1-arg string literals so embedded `\0`
+                    // obeys C++ `basic_string(const CharT*)` `traits::length` semantics.
+                    try self.print("{s}.fromCStr(", .{helper});
                     try self.emitExpr(a0);
                     try self.write(")");
                 } else if (self.isSpanExpr(args[0])) {
-                    try self.write("zest_str.fromSlice(");
+                    try self.print("{s}.fromSlice(", .{helper});
                     try self.emitExpr(args[0]);
                     try self.write(")");
                 } else if (isFixedArrayDecayExpr(args[0])) {
                     const base_arr = unwrapArrayToPointerDecay(args[0]);
-                    try self.write("zest_str.fromCStr(&");
+                    try self.print("{s}.fromCStr(&", .{helper});
                     try self.emitExpr(base_arr);
                     try self.write(")");
                 } else {
-                    try self.write("zest_str.fromCStr(");
+                    try self.print("{s}.fromCStr(", .{helper});
                     try self.emitExpr(args[0]);
                     try self.write(")");
                 }
@@ -6886,16 +7859,16 @@ const CppTranslator = struct {
             if (args.len == 2) {
                 const a0_dqt = ClangAst.getDesugaredQualType(args[0]);
                 if (isIntegralCppType(a0_dqt)) {
-                    // `std::string(count, ch)`
-                    try self.write("zest_str.fromFill(");
+                    // `std::basic_string(count, ch)`
+                    try self.print("{s}.fromFill(", .{helper});
                     try self.emitIndexExpr(args[0]);
                     try self.write(", ");
                     try self.emitExpr(args[1]);
                     try self.write(")");
                     return;
                 }
-                // `std::string(ptr, len)` or `(first, last)`
-                try self.write("zest_str.fromSlice(");
+                // `std::basic_string(ptr, len)` or `(first, last)`
+                try self.print("{s}.fromSlice(", .{helper});
                 if (isIntegralCppType(ClangAst.getDesugaredQualType(args[1]))) {
                     try self.write("(");
                     try self.emitSliceTarget(args[0]);
@@ -7059,30 +8032,47 @@ const CppTranslator = struct {
             }
         }
 
-        // Implicit default construction of a POD struct with no user constructor
-        // (`regex_t re;`) lowers cleanly to `undefined` instead of nonexistent `.init()`.
-        if (args.len == 0 and !self.typeHasConstructor(qt)) {
+        // Implicit default construction of a struct owning `std::vector`/`std::string`/`std::wstring`
+        // fields MUST initialize them via `zestDefaultInit` so `.empty` defaults take effect
+        // rather than leaving uninitialized `undefined` slices/capacities.
+        if (inner.len == 0 and !self.typeHasConstructor(qt)) {
+            const clean_qt = stripTypeQualifiers(qt);
+            const clean_dqt = stripTypeQualifiers(dqt);
+            if (self.recordTypeHasOwnedFields(clean_qt, 0) or self.recordTypeHasOwnedFields(clean_dqt, 0)) {
+                self.uses_default_init = true;
+                const rec_zig = try self.translateType(qt, false);
+                try self.print("zestDefaultInit({s})", .{rec_zig});
+                return;
+            }
             try self.write("undefined");
             return;
         }
 
+        // User-defined Zig `init(...)` constructors take all declared parameters,
+        // so pass full `inner` arguments (preserving `CXXDefaultArgExpr` defaults!)
+        // rather than `args` which only stripped trailing allocator defaults for STL types.
+        const user_args = inner;
         const zig_ty = try self.translateType(qt, false);
-        const ctor_fn_name = blk: {
-            const k1 = try self.arena.print("{s}|{d}", .{ stripTypeQualifiers(qt), args.len });
-            if (self.record_ctor_by_arity.get(k1)) |zn| break :blk zn;
-            const k2 = try self.arena.print("{s}|{d}", .{ stripTypeQualifiers(dqt), args.len });
-            if (self.record_ctor_by_arity.get(k2)) |zn| break :blk zn;
+        const ctor_key = blk: {
+            const k1 = try self.arena.print("{s}|{d}", .{ stripTypeQualifiers(qt), user_args.len });
+            if (self.record_ctor_by_arity.contains(k1)) break :blk k1;
+            const k2 = try self.arena.print("{s}|{d}", .{ stripTypeQualifiers(dqt), user_args.len });
+            if (self.record_ctor_by_arity.contains(k2)) break :blk k2;
             if (self.template_type_names.get(stripTypeQualifiers(dqt))) |spec_nm| {
-                const k3 = try self.arena.print("{s}|{d}", .{ spec_nm, args.len });
-                if (self.record_ctor_by_arity.get(k3)) |zn| break :blk zn;
+                const k3 = try self.arena.print("{s}|{d}", .{ spec_nm, user_args.len });
+                if (self.record_ctor_by_arity.contains(k3)) break :blk k3;
             }
-            const k4 = try self.arena.print("{s}|{d}", .{ zig_ty, args.len });
-            if (self.record_ctor_by_arity.get(k4)) |zn| break :blk zn;
-            break :blk "init";
+            const k4 = try self.arena.print("{s}|{d}", .{ zig_ty, user_args.len });
+            if (self.record_ctor_by_arity.contains(k4)) break :blk k4;
+            break :blk @as(?[]const u8, null);
         };
+        const ctor_fn_name = if (ctor_key) |ck| self.record_ctor_by_arity.get(ck) orelse "init" else "init";
+        const ctor_decl_id = if (ctor_key) |ck| self.record_ctor_id_by_arity.get(ck) else null;
+
         try self.print("{s}.{s}(", .{ zig_ty, ctor_fn_name });
-        for (args, 0..) |arg, idx| {
+        for (user_args, 0..) |raw_arg, idx| {
             if (idx > 0) try self.write(", ");
+            const arg = self.resolveDefaultArgExpr(raw_arg, ctor_decl_id, idx) orelse raw_arg;
             if (ctorParamIsRef(ctor_ty, idx) and !self.isArgVTableInterface(arg)) {
                 try self.emitArgForRef(arg);
             } else if (ctorParamIsPtr(ctor_ty, idx) and self.isNewArrayExpr(arg)) {
@@ -7126,6 +8116,24 @@ const CppTranslator = struct {
                 try self.write(".items");
                 return;
             }
+            const is_wsv = isStlWStringViewType(qt) or isStlWStringViewType(dqt);
+            const is_sv = isStringViewType(qt) or isStringViewType(dqt);
+            if (is_wsv or is_sv) {
+                const a0_qt = ClangAst.getQualType(args[0]);
+                const a0_dqt = ClangAst.getDesugaredQualType(args[0]);
+                if (isStringLiteralExpr(a0) or isPointerType(a0_qt) or isPointerType(a0_dqt) or isFixedArrayDecayExpr(args[0])) {
+                    if (is_wsv) {
+                        self.uses_wstring_helpers = true;
+                        try self.write("zest_wstr.asSlice(");
+                    } else {
+                        self.uses_string_helpers = true;
+                        try self.write("zest_str.asBytes(");
+                    }
+                    try self.emitExpr(if (isStringLiteralExpr(a0)) a0 else args[0]);
+                    try self.write(")");
+                    return;
+                }
+            }
             const a0_qt = ClangAst.getQualType(a0);
             const a0_dqt = ClangAst.getDesugaredQualType(a0);
             if (!isStringLiteralExpr(a0) and
@@ -7162,8 +8170,11 @@ const CppTranslator = struct {
                 try self.emitIndexExpr(args[1]);
                 try self.write("]");
             } else {
+                // Parenthesize slice target so prefix `&[_:0]i32{...}` wide literals
+                // and `p.? + 1` pointer arithmetic bind tighter than `[0..len]`.
+                try self.write("(");
                 try self.emitSliceTarget(args[0]);
-                try self.write("[0..");
+                try self.write(")[0..");
                 try self.emitIndexExpr(args[1]);
                 try self.write("]");
             }
@@ -7190,11 +8201,15 @@ const CppTranslator = struct {
                     self.ref_var_ids.contains(ClangAst.getId(ClangAst.getRefDecl(base).?));
 
                 const is_str_base = self.isStlStringExpr(m_inner[0]);
+                const is_wstr_base = self.isStlWStringExpr(m_inner[0]);
+                const is_any_str_base = is_str_base or is_wstr_base;
+                const str_helper = if (is_wstr_base) "zest_wstr" else "zest_str";
+
                 if ((std.mem.eql(u8, raw_method, "push_back") or std.mem.eql(u8, raw_method, "emplace_back")) and args.len == 1) {
                     self.uses_std = true;
-                    if (is_str_base) {
-                        self.uses_string_helpers = true;
-                        try self.write("zest_str.pushBack(");
+                    if (is_any_str_base) {
+                        if (is_wstr_base) self.uses_wstring_helpers = true else self.uses_string_helpers = true;
+                        try self.print("{s}.pushBack(", .{str_helper});
                         if (is_ref_base) try self.emitDeclRef(base, false) else {
                             try self.write("&");
                             try self.emitExpr(m_inner[0]);
@@ -7210,10 +8225,58 @@ const CppTranslator = struct {
                     try self.write(") catch @panic(\"OOM\")");
                     return;
                 }
+                if (std.mem.eql(u8, raw_method, "append") and is_any_str_base and (args.len == 1 or args.len == 2)) {
+                    self.uses_std = true;
+                    if (is_wstr_base) self.uses_wstring_helpers = true else self.uses_string_helpers = true;
+                    if (args.len == 1) {
+                        try self.print("{s}.append(", .{str_helper});
+                        if (is_ref_base) try self.emitDeclRef(base, false) else {
+                            try self.write("&");
+                            try self.emitExpr(m_inner[0]);
+                        }
+                        try self.write(", ");
+                        try self.emitExpr(args[0]);
+                        try self.write(")");
+                        return;
+                    }
+                    const a0_dqt = ClangAst.getDesugaredQualType(args[0]);
+                    if (isIntegralCppType(a0_dqt)) {
+                        // `s.append(count, ch)`
+                        try self.print("{s}.appendFill(", .{str_helper});
+                        if (is_ref_base) try self.emitDeclRef(base, false) else {
+                            try self.write("&");
+                            try self.emitExpr(m_inner[0]);
+                        }
+                        try self.write(", ");
+                        try self.emitIndexExpr(args[0]);
+                        try self.write(", ");
+                        try self.emitExpr(args[1]);
+                        try self.write(")");
+                        return;
+                    }
+                    // `s.append(ptr, len)` or `(first, last)`
+                    try self.print("{s}.appendSlice(", .{str_helper});
+                    if (is_ref_base) try self.emitDeclRef(base, false) else {
+                        try self.write("&");
+                        try self.emitExpr(m_inner[0]);
+                    }
+                    try self.write(", ");
+                    if (isIntegralCppType(ClangAst.getDesugaredQualType(args[1]))) {
+                        try self.write("(");
+                        try self.emitSliceTarget(args[0]);
+                        try self.write(")[0..");
+                        try self.emitIndexExpr(args[1]);
+                        try self.write("]");
+                    } else {
+                        try self.emitPointerRangeSlice(args[0], args[1], false);
+                    }
+                    try self.write(")");
+                    return;
+                }
                 if (std.mem.eql(u8, raw_method, "pop_back") and args.len == 0) {
-                    if (is_str_base) {
-                        self.uses_string_helpers = true;
-                        try self.write("zest_str.popBack(");
+                    if (is_any_str_base) {
+                        if (is_wstr_base) self.uses_wstring_helpers = true else self.uses_string_helpers = true;
+                        try self.print("{s}.popBack(", .{str_helper});
                         if (is_ref_base) try self.emitDeclRef(base, false) else {
                             try self.write("&");
                             try self.emitExpr(m_inner[0]);
@@ -7238,9 +8301,9 @@ const CppTranslator = struct {
                     return;
                 }
                 if (std.mem.eql(u8, raw_method, "clear") and args.len == 0) {
-                    if (is_str_base) {
-                        self.uses_string_helpers = true;
-                        try self.write("zest_str.clear(");
+                    if (is_any_str_base) {
+                        if (is_wstr_base) self.uses_wstring_helpers = true else self.uses_string_helpers = true;
+                        try self.print("{s}.clear(", .{str_helper});
                         if (is_ref_base) try self.emitDeclRef(base, false) else {
                             try self.write("&");
                             try self.emitExpr(m_inner[0]);
@@ -7258,8 +8321,8 @@ const CppTranslator = struct {
                     return;
                 }
                 if (std.mem.eql(u8, raw_method, "c_str") and args.len == 0) {
-                    self.uses_string_helpers = true;
-                    try self.write("zest_str.cStr(");
+                    if (is_wstr_base) self.uses_wstring_helpers = true else self.uses_string_helpers = true;
+                    try self.print("{s}.cStr(", .{str_helper});
                     if (is_ref_base) try self.emitDeclRef(base, false) else {
                         try self.write("&");
                         try self.emitExpr(m_inner[0]);
@@ -7274,9 +8337,9 @@ const CppTranslator = struct {
                 }
                 if (std.mem.eql(u8, raw_method, "resize") and (args.len == 1 or args.len == 2)) {
                     self.uses_std = true;
-                    if (is_str_base) {
-                        self.uses_string_helpers = true;
-                        try self.write("zest_str.resize(");
+                    if (is_any_str_base) {
+                        if (is_wstr_base) self.uses_wstring_helpers = true else self.uses_string_helpers = true;
+                        try self.print("{s}.resize(", .{str_helper});
                         if (is_ref_base) try self.emitDeclRef(base, false) else {
                             try self.write("&");
                             try self.emitExpr(m_inner[0]);
@@ -7312,9 +8375,9 @@ const CppTranslator = struct {
                 }
                 if (std.mem.eql(u8, raw_method, "reserve") and args.len == 1) {
                     self.uses_std = true;
-                    if (is_str_base) {
-                        self.uses_string_helpers = true;
-                        try self.write("zest_str.reserve(");
+                    if (is_any_str_base) {
+                        if (is_wstr_base) self.uses_wstring_helpers = true else self.uses_string_helpers = true;
+                        try self.print("{s}.reserve(", .{str_helper});
                         if (is_ref_base) try self.emitDeclRef(base, false) else {
                             try self.write("&");
                             try self.emitExpr(m_inner[0]);
@@ -7610,7 +8673,7 @@ const CppTranslator = struct {
                 try self.print(".{s}(", .{try escapeZigIdent(self.arena, zig_method)});
             }
 
-            try self.emitCallArgList(args, ref_flags, ptr_flags, vt_flags, variadic_fixed, false);
+            try self.emitCallArgList(args, ref_flags, ptr_flags, vt_flags, variadic_fixed, false, if (mdecl_id.len > 0) mdecl_id else null);
             try self.write(")");
             if (method_returns_err and !self.current_fn_can_try) try self.write(" catch unreachable");
             return;
@@ -7692,14 +8755,18 @@ const CppTranslator = struct {
         // (e.g. `data = data.subspan(fill);` -> `data = data[fill..];` NOT `data.assign(...)`!)
         if ((std.mem.eql(u8, op_name, "operator==") or std.mem.eql(u8, op_name, "operator!=")) and
             inner.len >= 3 and (isStringViewType(ClangAst.getQualType(inner[1])) or isStringViewType(ClangAst.getDesugaredQualType(inner[1])) or
-            isStringViewType(ClangAst.getQualType(inner[2])) or isStringViewType(ClangAst.getDesugaredQualType(inner[2]))))
+            isStringViewType(ClangAst.getQualType(inner[2])) or isStringViewType(ClangAst.getDesugaredQualType(inner[2])) or
+            isStlWStringViewType(ClangAst.getQualType(inner[1])) or isStlWStringViewType(ClangAst.getDesugaredQualType(inner[1])) or
+            isStlWStringViewType(ClangAst.getQualType(inner[2])) or isStlWStringViewType(ClangAst.getDesugaredQualType(inner[2]))))
         {
+            const is_wide_sv = isStlWStringViewType(ClangAst.getQualType(inner[1])) or isStlWStringViewType(ClangAst.getDesugaredQualType(inner[1])) or
+                isStlWStringViewType(ClangAst.getQualType(inner[2])) or isStlWStringViewType(ClangAst.getDesugaredQualType(inner[2]));
             self.uses_std = true;
             if (std.mem.eql(u8, op_name, "operator!=")) try self.write("!");
-            try self.print("{s}.mem.eql(u8, ", .{self.std_alias});
-            try self.emitExpr(inner[1]);
+            try self.print("{s}.mem.eql({s}, ", .{ self.std_alias, if (is_wide_sv) "i32" else "u8" });
+            try self.emitStringViewOperand(inner[1], is_wide_sv);
             try self.write(", ");
-            try self.emitExpr(inner[2]);
+            try self.emitStringViewOperand(inner[2], is_wide_sv);
             try self.write(")");
             return;
         }
@@ -7718,26 +8785,88 @@ const CppTranslator = struct {
                 try self.emitExpr(inner[2]);
                 try self.write(").items)");
             } else if (self.isStlVectorExpr(inner[1])) {
-                self.uses_string_helpers = true;
-                try self.write("u8, (");
+                const is_w = self.isStlWStringExpr(inner[1]);
+                if (is_w) self.uses_wstring_helpers = true else self.uses_string_helpers = true;
+                try self.print("{s}, (", .{if (is_w) "i32" else "u8"});
                 try self.emitExpr(inner[1]);
                 try self.write(").items, ");
-                try self.emitStringArgAsBytes(inner[2]);
+                if (is_w) {
+                    try self.write("zest_wstr.asSlice(");
+                    try self.emitExpr(inner[2]);
+                    try self.write(")");
+                } else {
+                    try self.emitStringArgAsBytes(inner[2]);
+                }
                 try self.write(")");
             } else {
-                self.uses_string_helpers = true;
-                try self.write("u8, ");
-                try self.emitStringArgAsBytes(inner[1]);
+                const is_w = self.isStlWStringExpr(inner[2]);
+                if (is_w) self.uses_wstring_helpers = true else self.uses_string_helpers = true;
+                try self.print("{s}, ", .{if (is_w) "i32" else "u8"});
+                if (is_w) {
+                    try self.write("zest_wstr.asSlice(");
+                    try self.emitExpr(inner[1]);
+                    try self.write(")");
+                } else {
+                    try self.emitStringArgAsBytes(inner[1]);
+                }
                 try self.write(", (");
                 try self.emitExpr(inner[2]);
                 try self.write(").items)");
             }
             return;
         }
+        // `operator+=` on `std::string` / `std::wstring`:
+        // - single character (`text += ch`, `s += 'x'`) -> `zest_wstr.pushBack(text, ch)`
+        // - string/slice/ptr/array (`text += L"foo"`, `s += "bar"`) -> `zest_wstr.append(text, ...)`
+        if (std.mem.eql(u8, op_name, "operator+=") and inner.len >= 3 and
+            (self.isStlStringExpr(inner[1]) or self.isStlWStringExpr(inner[1])))
+        {
+            const is_wide = self.isStlWStringExpr(inner[1]);
+            const helper = if (is_wide) "zest_wstr" else "zest_str";
+            self.uses_std = true;
+            if (is_wide) self.uses_wstring_helpers = true else self.uses_string_helpers = true;
+            const rhs_u = unwrapCastsAndParens(inner[2]);
+            const rhs_qt = ClangAst.getQualType(inner[2]);
+            const rhs_dqt = ClangAst.getDesugaredQualType(inner[2]);
+            const is_single_char = std.mem.eql(u8, ClangAst.getKind(rhs_u), "CharacterLiteral") or
+                isIntegralCppType(rhs_dqt) or isIntegralCppType(rhs_qt);
+            if (is_single_char) {
+                try self.print("{s}.pushBack(", .{helper});
+                try self.emitRefPtr(inner[1]);
+                try self.write(", ");
+                try self.emitExpr(inner[2]);
+                try self.write(")");
+            } else {
+                try self.print("{s}.append(", .{helper});
+                try self.emitRefPtr(inner[1]);
+                try self.write(", ");
+                try self.emitExpr(inner[2]);
+                try self.write(")");
+            }
+            return;
+        }
+        // `operator+` on `std::string` / `std::wstring` -> `zest_str.concat(a, b)` / `zest_wstr.concat(a, b)`.
+        if (std.mem.eql(u8, op_name, "operator+") and inner.len >= 3 and
+            (self.isStlStringExpr(inner[1]) or self.isStlStringExpr(inner[2]) or
+            self.isStlWStringExpr(inner[1]) or self.isStlWStringExpr(inner[2])))
+        {
+            const is_wide = self.isStlWStringExpr(inner[1]) or self.isStlWStringExpr(inner[2]);
+            const helper = if (is_wide) "zest_wstr" else "zest_str";
+            self.uses_std = true;
+            if (is_wide) self.uses_wstring_helpers = true else self.uses_string_helpers = true;
+            try self.print("{s}.concat(", .{helper});
+            try self.emitExpr(inner[1]);
+            try self.write(", ");
+            try self.emitExpr(inner[2]);
+            try self.write(")");
+            return;
+        }
         if (std.mem.eql(u8, op_name, "operator=") and inner.len >= 3) {
-            if (self.isStlStringExpr(inner[1])) {
+            if (self.isStlStringExpr(inner[1]) or self.isStlWStringExpr(inner[1])) {
+                const is_wide = self.isStlWStringExpr(inner[1]);
+                const helper = if (is_wide) "zest_wstr" else "zest_str";
                 self.uses_std = true;
-                self.uses_string_helpers = true;
+                if (is_wide) self.uses_wstring_helpers = true else self.uses_string_helpers = true;
                 if (extractStdMoveArg(inner[2])) |moved_src| {
                     // Move-assign: guard self-move, free destination, transfer ownership, reset source.
                     const lbl = try self.allocBlkLabel();
@@ -7748,9 +8877,10 @@ const CppTranslator = struct {
                     try self.print("; if (_dst != _src) {{ _dst.deinit({s}.heap.c_allocator); _dst.* = _src.*; _src.* = .empty; }} break :{s}; }})", .{ self.std_alias, lbl });
                     return;
                 }
-                if (self.isStlStringExpr(inner[2])) {
+                const rhs_same_str = if (is_wide) self.isStlWStringExpr(inner[2]) else self.isStlStringExpr(inner[2]);
+                if (rhs_same_str) {
                     if (isLvalueExpr(inner[2])) {
-                        try self.write("zest_str.assignCopy(");
+                        try self.print("{s}.assignCopy(", .{helper});
                         try self.emitRefPtr(inner[1]);
                         try self.write(", ");
                         try self.emitRefPtr(inner[2]);
@@ -7766,12 +8896,20 @@ const CppTranslator = struct {
                     }
                     return;
                 }
-                // Assigning C-string literal, `const char*`, `std::string_view`, or `char[N]` to `std::string`.
-                try self.write("zest_str.assignSlice(");
-                try self.emitRefPtr(inner[1]);
-                try self.write(", ");
-                try self.emitStringArgAsBytes(inner[2]);
-                try self.write(")");
+                // Assigning C-string literal, `const char*`/`const wchar_t*`, `string_view`, or fixed array.
+                if (is_wide) {
+                    try self.write("zest_wstr.assignCStr(");
+                    try self.emitRefPtr(inner[1]);
+                    try self.write(", ");
+                    try self.emitExpr(inner[2]);
+                    try self.write(")");
+                } else {
+                    try self.write("zest_str.assignSlice(");
+                    try self.emitRefPtr(inner[1]);
+                    try self.write(", ");
+                    try self.emitStringArgAsBytes(inner[2]);
+                    try self.write(")");
+                }
                 return;
             }
             if (self.isStlVectorExpr(inner[1])) {
@@ -7893,7 +9031,7 @@ const CppTranslator = struct {
                 try self.emitExpr(inner[1]);
             }
             try self.write(".call(");
-            try self.emitCallArgList(inner[2..], ref_flags, ptr_flags, vt_flags, null, false);
+            try self.emitCallArgList(inner[2..], ref_flags, ptr_flags, vt_flags, null, false, cid);
             try self.write(")");
             return;
         }
@@ -7915,7 +9053,7 @@ const CppTranslator = struct {
                         try self.emitExpr(inner[1]);
                     }
                     try self.print(".{s}(", .{try escapeZigIdent(self.arena, zig_name)});
-                    try self.emitCallArgList(inner[2..], ref_flags, ptr_flags, vt_flags, null, false);
+                    try self.emitCallArgList(inner[2..], ref_flags, ptr_flags, vt_flags, null, false, cid);
                     try self.write(")");
                     return;
                 } else {
@@ -7923,7 +9061,7 @@ const CppTranslator = struct {
                     const callee_expr = unwrapFunctionDecay(inner[0]);
                     try self.emitExpr(callee_expr);
                     try self.write("(");
-                    try self.emitCallArgList(inner[1..], ref_flags, ptr_flags, vt_flags, null, false);
+                    try self.emitCallArgList(inner[1..], ref_flags, ptr_flags, vt_flags, null, false, cid);
                     try self.write(")");
                     return;
                 }
@@ -7939,6 +9077,9 @@ const CppTranslator = struct {
             return;
         }
         if (std.mem.eql(u8, op_name, "operator=") and inner.len >= 3) {
+            if (try self.tryEmitBareUnionFieldAssign(inner[1], inner[2])) {
+                return;
+            }
             try self.emitExpr(inner[1]);
             try self.write(" = ");
             try self.emitExpr(inner[2]);
@@ -7985,15 +9126,36 @@ const CppTranslator = struct {
         if (callee_returns_err and self.current_fn_can_try) try self.write("try ");
         try self.emitExpr(callee_expr);
         try self.write("(");
-        try self.emitCallArgList(args, ref_flags, ptr_flags, vt_flags, variadic_fixed, is_extern_call);
+        try self.emitCallArgList(args, ref_flags, ptr_flags, vt_flags, variadic_fixed, is_extern_call, callee_id);
         try self.write(")");
         if (callee_returns_err and !self.current_fn_can_try) try self.write(" catch unreachable");
     }
 
-    /// Emits a comma-separated call argument list, reconciling C++ reference
-    /// parameters (`*T`/`*const T` via `emitArgForRef`), VTable interface values
-    /// (passed by value without `&`), `new[]` slice-to-pointer decay (`.ptr`),
-    /// and trailing variadic arguments bundled into a Zig tuple (`.{ ... }`).
+    /// Resolves a `CXXDefaultArgExpr` to its concrete default-argument expression:
+    /// prefers the inline `CXXDefaultArgExpr.inner[0]` emitted by Clang 22, falling
+    /// back to the indexed `ParmVarDecl` default initializer on `callee_id` at
+    /// `arg_idx` (propagated across header forward declarations) when `inner` is absent.
+    fn resolveDefaultArgExpr(
+        self: *const CppTranslator,
+        arg: std.json.Value,
+        callee_id: ?[]const u8,
+        arg_idx: usize,
+    ) ?std.json.Value {
+        if (!std.mem.eql(u8, ClangAst.getKind(arg), "CXXDefaultArgExpr")) return arg;
+        const inner = ClangAst.getInner(arg);
+        if (inner.len > 0) return inner[0];
+        if (callee_id) |cid| {
+            if (self.fn_param_default_exprs.get(cid)) |defs| {
+                if (arg_idx < defs.len) return defs[arg_idx];
+            }
+        }
+        return null;
+    }
+
+    /// Emits a comma-separated call argument list, reconciling `CXXDefaultArgExpr`
+    /// default values, C++ reference parameters (`*T`/`*const T` via `emitArgForRef`),
+    /// VTable interface values (passed by value without `&`), `new[]` slice-to-pointer
+    /// decay (`.ptr`), and trailing variadic arguments bundled into a Zig tuple.
     fn emitCallArgList(
         self: *CppTranslator,
         args: []const std.json.Value,
@@ -8002,12 +9164,14 @@ const CppTranslator = struct {
         vt_flags: ?[]const bool,
         variadic_fixed: ?usize,
         is_extern_c_call: bool,
+        callee_id: ?[]const u8,
     ) anyerror!void {
         const fixed_limit = variadic_fixed orelse args.len;
         const fixed_count = @min(fixed_limit, args.len);
 
-        for (args[0..fixed_count], 0..) |arg, idx| {
+        for (args[0..fixed_count], 0..) |raw_arg, idx| {
             if (idx > 0) try self.write(", ");
+            const arg = self.resolveDefaultArgExpr(raw_arg, callee_id, idx) orelse raw_arg;
             const is_vt = vt_flags != null and idx < vt_flags.?.len and vt_flags.?[idx];
             const is_ref = !is_vt and ref_flags != null and idx < ref_flags.?.len and ref_flags.?[idx];
             const is_ptr = !is_vt and ((ptr_flags != null and idx < ptr_flags.?.len and ptr_flags.?[idx]) or is_extern_c_call);
@@ -8145,6 +9309,18 @@ const CppTranslator = struct {
                 return true;
             }
             if (std.mem.eql(u8, raw_name, "__zest_expect_eq") and args.len == 2) {
+                if (self.isStlWStringExpr(args[0]) or self.isStlWStringExpr(args[1]) or
+                    isStlWStringViewType(ClangAst.getQualType(args[0])) or isStlWStringViewType(ClangAst.getDesugaredQualType(args[0])) or
+                    isStlWStringViewType(ClangAst.getQualType(args[1])) or isStlWStringViewType(ClangAst.getDesugaredQualType(args[1])))
+                {
+                    self.uses_wstring_helpers = true;
+                    try self.print("try {s}.testing.expectEqualSlices(i32, zest_wstr.asSlice(", .{self.std_alias});
+                    try self.emitExpr(args[0]);
+                    try self.write("), zest_wstr.asSlice(");
+                    try self.emitExpr(args[1]);
+                    try self.write("))");
+                    return true;
+                }
                 if (self.isStlStringExpr(args[0]) and self.isStlStringExpr(args[1])) {
                     try self.print("try {s}.testing.expectEqualStrings((", .{self.std_alias});
                     try self.emitExpr(args[0]);
@@ -8180,6 +9356,18 @@ const CppTranslator = struct {
                 return true;
             }
             if (std.mem.eql(u8, raw_name, "__zest_expect_ne") and args.len == 2) {
+                if (self.isStlWStringExpr(args[0]) or self.isStlWStringExpr(args[1]) or
+                    isStlWStringViewType(ClangAst.getQualType(args[0])) or isStlWStringViewType(ClangAst.getDesugaredQualType(args[0])) or
+                    isStlWStringViewType(ClangAst.getQualType(args[1])) or isStlWStringViewType(ClangAst.getDesugaredQualType(args[1])))
+                {
+                    self.uses_wstring_helpers = true;
+                    try self.print("try {s}.testing.expect(!{s}.mem.eql(i32, zest_wstr.asSlice(", .{ self.std_alias, self.std_alias });
+                    try self.emitExpr(args[0]);
+                    try self.write("), zest_wstr.asSlice(");
+                    try self.emitExpr(args[1]);
+                    try self.write(")))");
+                    return true;
+                }
                 if (self.isStlVectorExpr(args[0]) and self.isStlVectorExpr(args[1])) {
                     try self.print("try {s}.testing.expect(!{s}.mem.eql(@TypeOf((", .{ self.std_alias, self.std_alias });
                     try self.emitExpr(args[0]);
@@ -8842,16 +10030,58 @@ const CppTranslator = struct {
             try self.emitExpr(unwrapArrayToPointerDecay(expr));
             return;
         }
-        if (self.isNewArrayExpr(expr) or isStringLiteralExpr(expr)) {
+        if (self.isNewArrayExpr(expr)) {
             try self.emitExpr(expr);
             return;
+        }
+        const u_expr = unwrapArrayToPointerDecay(expr);
+        const u_kind = ClangAst.getKind(u_expr);
+        if (isStringLiteralExpr(expr)) {
+            // Wide string literals lower to prefix `&[_:0]i32{...}`, which must be
+            // parenthesized so postfix `[0..len]` binds to the pointer, not the array.
+            // Check both `u_expr` (which unwraps transparent explicit casts like
+            // `static_cast<const wchar_t*>(L"hello")`) and `unwrapCastsAndParens(u_expr)`.
+            const is_wide_lit = isWideStringLiteral(u_expr) or isWideStringLiteral(unwrapCastsAndParens(u_expr));
+            if (is_wide_lit) try self.write("(");
+            try self.emitExpr(expr);
+            if (is_wide_lit) try self.write(")");
+            return;
+        }
+        // Lifted STL `.c_str()` / `.data()` and pointer arithmetic (`dst + 1`, `cp + 1`)
+        // already emit non-optional Zig multi/sentinel pointers (`[*:0]const T` / `[*]T`),
+        // so slice them directly without a redundant `@ptrCast` (which can also
+        // see libc++'s un-desugared `const value_type *` typedef). Parenthesize
+        // `BinaryOperator` so every `[0..len]` caller (`@memcpy`, `@memset`, views)
+        // slices `(dst + 1)[0..n]` rather than `dst + 1[0..n]`.
+        if (std.mem.eql(u8, u_kind, "BinaryOperator")) {
+            try self.write("(");
+            try self.emitExpr(u_expr);
+            try self.write(")");
+            return;
+        }
+        if (std.mem.eql(u8, u_kind, "CXXMemberCallExpr")) {
+            const u_in = ClangAst.getInner(u_expr);
+            if (u_in.len >= 1 and std.mem.eql(u8, ClangAst.getKind(u_in[0]), "MemberExpr")) {
+                const mname = ClangAst.getStr(u_in[0], "name") orelse "";
+                const m_in = ClangAst.getInner(u_in[0]);
+                if (m_in.len > 0 and (self.isStlVectorExpr(m_in[0]) or self.isStlLiftedExpr(m_in[0])) and
+                    (std.mem.eql(u8, mname, "c_str") or std.mem.eql(u8, mname, "data")))
+                {
+                    try self.emitExpr(u_expr);
+                    return;
+                }
+            }
         }
         if (self.isExprIndexedPtr(expr)) {
             try self.emitExpr(expr);
-            if (self.isExprNullablePtr(expr)) try self.write(".?");
+            if (self.exprProducesOptionalPtr(expr)) try self.write(".?");
             return;
         }
-        const qt = ClangAst.getQualType(expr);
+        const raw_qt = ClangAst.getQualType(expr);
+        const raw_dqt = ClangAst.getDesugaredQualType(expr);
+        // Prefer `desugaredQualType` so libc++ typedef returns like `const value_type *`
+        // (from `std::string::c_str()` / `std::wstring::c_str()`) resolve to `u8` / `i32`.
+        const qt = if (raw_dqt.len > 0) raw_dqt else raw_qt;
         const elem_ty = try self.translateElementOrPointeeType(qt);
         if (isConstPointee(qt)) {
             try self.print("@as([*]const {s}, @ptrCast(", .{elem_ty});
@@ -8864,7 +10094,8 @@ const CppTranslator = struct {
 
     /// Emits a guaranteed non-null raw pointer for `@ptrCast` / `std.mem.len`:
     /// extracts `.ptr` from `new[]` slices, takes `&arr` for fixed-size C arrays,
-    /// preserves string literals directly, and unwraps nullable `?*T`/`?[*]T` via `.?`.
+    /// preserves string literals directly, and unwraps optional pointers via `.?`
+    /// only when `exprProducesOptionalPtr` confirms the emitted Zig type is optional.
     fn emitRawPtrNonNull(self: *CppTranslator, expr: std.json.Value) anyerror!void {
         if (self.isNewArrayExpr(expr)) {
             try self.emitExpr(expr);
@@ -8881,20 +10112,23 @@ const CppTranslator = struct {
             return;
         }
         try self.emitExpr(expr);
-        if (self.isExprIndexedPtr(expr)) {
-            if (self.isExprNullablePtr(expr)) try self.write(".?");
-            return;
-        }
-        if (!self.isNewSingleExpr(expr) and !isAddressOfExpr(expr)) {
-            const qt = ClangAst.getQualType(expr);
-            if (isPointerType(qt)) try self.write(".?");
+        if (self.exprProducesOptionalPtr(expr)) {
+            try self.write(".?");
         }
     }
 
     /// Emits an argument for a C++ `const T&` / `T&` parameter:
     /// - If `arg` is already a C++ reference variable (`*T` / `*const T`), pass it directly.
     /// - Otherwise take its address (`&arg`).
-    fn emitArgForRef(self: *CppTranslator, arg: std.json.Value) !void {
+    /// Emits a pointer expression for a C++ reference parameter (`*T`/`*const T`).
+    /// When a literal or comptime numeric temporary (e.g. `const int& x = 42` or
+    /// `take_dbl_ref(3.5)`) is bound to a `const T&`, pins its concrete Zig type
+    /// via `&@as(T, expr)` so Zig doesn't reject `*const comptime_int` / `*const comptime_float`.
+    fn emitArgForRef(self: *CppTranslator, raw_arg: std.json.Value) !void {
+        const arg = if (std.mem.eql(u8, ClangAst.getKind(raw_arg), "CXXDefaultArgExpr") and ClangAst.getInner(raw_arg).len > 0)
+            ClangAst.getInner(raw_arg)[0]
+        else
+            raw_arg;
         const unwrapped = unwrapCastsAndParens(arg);
         if (std.mem.eql(u8, ClangAst.getKind(unwrapped), "DeclRefExpr")) {
             if (ClangAst.getRefDecl(unwrapped)) |rd| {
@@ -8902,6 +10136,18 @@ const CppTranslator = struct {
                     try self.emitDeclRef(unwrapped, false);
                     return;
                 }
+            }
+        }
+        if (isComptimeIntExpr(unwrapped) or isComptimeFloatExpr(unwrapped)) {
+            const arg_qt = ClangAst.getQualType(arg);
+            const arg_dqt = ClangAst.getDesugaredQualType(arg);
+            const raw_ty = try self.translateType(arg_qt, false);
+            const concrete_ty = if (isNumericZigType(raw_ty)) raw_ty else try self.translateType(arg_dqt, false);
+            if (isNumericZigType(concrete_ty)) {
+                try self.print("&@as({s}, ", .{concrete_ty});
+                try self.emitExpr(unwrapped);
+                try self.write(")");
+                return;
             }
         }
         try self.write("&");
@@ -9076,6 +10322,20 @@ const CppTranslator = struct {
                 try self.write("))");
                 return;
             }
+        }
+
+        // Pointer arithmetic `p + n` / `p - n` on optional C-string pointers
+        // (`?[*:0]const u8` / `?[*:0]const i32`): unwrap `.?` on LHS so Zig
+        // produces a non-optional `[*:0]const u8` / `[*:0]const i32`.
+        if (std.mem.eql(u8, kind, "BinaryOperator") and
+            (std.mem.eql(u8, op, "+") or std.mem.eql(u8, op, "-")) and
+            isPointerType(res_dqt) and
+            self.exprProducesOptionalPtr(inner[0]))
+        {
+            try self.emitExpr(inner[0]);
+            try self.print(".? {s} ", .{op});
+            try self.emitIndexExpr(inner[1]);
+            return;
         }
 
         // Zig forbids wrapping operators (`+%`, `-%`, `*%`) when BOTH operands are
@@ -9448,9 +10708,16 @@ const CppTranslator = struct {
         {
             return "[]const u8";
         }
+        if (isStlWStringViewType(stripped)) {
+            return "[]const i32";
+        }
         if (isStlStringType(stripped)) {
             self.uses_std = true;
             return try self.arena.print("{s}.ArrayListUnmanaged(u8)", .{self.std_alias});
+        }
+        if (isStlWStringType(stripped)) {
+            self.uses_std = true;
+            return try self.arena.print("{s}.ArrayListUnmanaged(i32)", .{self.std_alias});
         }
         if (extractTupleTemplateInner(stripped)) |tup_inner| {
             var buf: std.ArrayList(u8) = .empty;
@@ -9546,7 +10813,7 @@ const CppTranslator = struct {
         // 5d. Strip C++ `struct `/`class `/`enum `/`typename ` elaborators early
         // so known ClassTemplateDecl and specialization lookups match uniformly.
         var clean = stripped;
-        for ([_][]const u8{ "struct ", "class ", "enum ", "typename " }) |pfx| {
+        for ([_][]const u8{ "struct ", "union ", "class ", "enum ", "typename " }) |pfx| {
             if (std.mem.startsWith(u8, clean, pfx)) {
                 clean = std.mem.trimStart(u8, clean[pfx.len..], " ");
             }
@@ -9672,6 +10939,14 @@ const CppTranslator = struct {
             }
         }
 
+        // Anonymous C/C++ enum types (`(unnamed enum at ...)`, `ns::(unnamed enum at ...)`,
+        // e.g. from `auto x = MODE_A;`) resolve to their inferred underlying Zig int type
+        // rather than falling through to `sanitizeCppTypeToIdent`.
+        if (isAnonymousEnumQualType(stripped)) {
+            if (self.enum_underlying_types.get(stripped)) |eu| return eu;
+            return "i32";
+        }
+
         // Guaranteed-valid fallback sanitization: NEVER emit raw C++ template
         // syntax (`<`, `>`, `,`, spaces, `*`, `&`, `(`, `)`) into Zig code!
         if (hasInvalidZigTypePathChars(clean)) {
@@ -9717,6 +10992,9 @@ const CppTranslator = struct {
         if (!is_ref) {
             if (std.mem.eql(u8, base, "char") and is_const) {
                 return "?[*:0]const u8";
+            }
+            if (std.mem.eql(u8, base, "wchar_t") and is_const) {
+                return "?[*:0]const i32";
             }
             if (std.mem.eql(u8, base, "void")) {
                 return if (is_const) "?*const anyopaque" else "?*anyopaque";
@@ -9936,13 +11214,116 @@ const CppTranslator = struct {
         const unwrapped = unwrapCastsAndParens(expr);
         const qt = ClangAst.getQualType(unwrapped);
         const dqt = ClangAst.getDesugaredQualType(unwrapped);
-        if (isStlVectorType(qt) or isStlVectorType(dqt) or isStlStringType(qt) or isStlStringType(dqt)) return true;
+        if (isStlVectorType(qt) or isStlVectorType(dqt) or isAnyStlStringType(qt) or isAnyStlStringType(dqt)) return true;
         if (std.mem.eql(u8, ClangAst.getKind(unwrapped), "DeclRefExpr")) {
             if (ClangAst.getRefDecl(unwrapped)) |rd| {
                 return self.stl_vector_ids.contains(ClangAst.getId(rd));
             }
         }
         return false;
+    }
+
+    /// Emits a `[]const u8` (or `[]const i32` when `is_wide`) slice operand for
+    /// `std::string_view` / `std::wstring_view` equality comparisons (`==` / `!=`),
+    /// normalizing `std::string`/`std::wstring` via `.items` and C-string pointers/literals
+    /// via `zest_str.asBytes` / `zest_wstr.asSlice`.
+    fn emitStringViewOperand(self: *CppTranslator, expr: std.json.Value, is_wide: bool) anyerror!void {
+        const u = unwrapCastsAndParens(expr);
+        const qt = ClangAst.getQualType(u);
+        const dqt = ClangAst.getDesugaredQualType(u);
+        if (is_wide) {
+            if (isStlWStringViewType(qt) or isStlWStringViewType(dqt)) {
+                try self.emitExpr(expr);
+                return;
+            }
+            if (self.isStlWStringExpr(expr)) {
+                try self.write("(");
+                try self.emitExpr(expr);
+                try self.write(").items");
+                return;
+            }
+            self.uses_wstring_helpers = true;
+            try self.write("zest_wstr.asSlice(");
+            try self.emitExpr(expr);
+            try self.write(")");
+            return;
+        }
+        if (isStringViewType(qt) or isStringViewType(dqt) or self.isSpanExpr(expr)) {
+            try self.emitExpr(expr);
+            return;
+        }
+        if (self.isStlStringExpr(expr)) {
+            try self.write("(");
+            try self.emitExpr(expr);
+            try self.write(").items");
+            return;
+        }
+        self.uses_string_helpers = true;
+        try self.write("zest_str.asBytes(");
+        try self.emitExpr(expr);
+        try self.write(")");
+    }
+
+    /// Returns true ONLY when the emitted Zig expression for `expr` has an
+    /// optional pointer type (`?[*:0]const u8`, `?[*:0]const i32`, `?[*]T`, `?*T`)
+    /// requiring `.?` before subscripting, pointer arithmetic, or `@ptrCast` —
+    /// excluding non-optional pointer expressions (`this`, `c_str()`, `data()`,
+    /// pointer arithmetic `p + 1`, string literals, `&x`, non-nullable indexed `[*]T`,
+    /// lifted `std::begin`/`std::end`/`std::data`, and promoted `new`/`new[]` vars).
+    fn exprProducesOptionalPtr(self: *const CppTranslator, expr: std.json.Value) bool {
+        const u = unwrapArrayToPointerDecay(expr);
+        const k = ClangAst.getKind(u);
+        if (std.mem.eql(u8, k, "CXXThisExpr")) return false;
+        if (std.mem.eql(u8, k, "StringLiteral")) return false;
+        if (std.mem.eql(u8, k, "BinaryOperator")) return false;
+        if (isAddressOfExpr(expr)) return false;
+        if (std.mem.eql(u8, k, "CXXMemberCallExpr")) {
+            const inner = ClangAst.getInner(u);
+            if (inner.len >= 1 and std.mem.eql(u8, ClangAst.getKind(inner[0]), "MemberExpr")) {
+                const mname = ClangAst.getStr(inner[0], "name") orelse "";
+                const m_in = ClangAst.getInner(inner[0]);
+                if (m_in.len > 0 and (self.isStlVectorExpr(m_in[0]) or self.isStlLiftedExpr(m_in[0]))) {
+                    if (std.mem.eql(u8, mname, "c_str") or std.mem.eql(u8, mname, "data")) {
+                        return false;
+                    }
+                }
+            }
+        }
+        if (std.mem.eql(u8, k, "CallExpr")) {
+            const inner = ClangAst.getInner(u);
+            if (inner.len >= 1) {
+                const cid = findCalleeRefId(inner[0]);
+                if (cid == null or !self.user_decl_ids.contains(cid.?)) {
+                    if (findCalleeName(inner[0])) |cname| {
+                        if (std.mem.eql(u8, cname, "begin") or
+                            std.mem.eql(u8, cname, "end") or
+                            std.mem.eql(u8, cname, "data"))
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        if (std.mem.eql(u8, k, "DeclRefExpr")) {
+            if (ClangAst.getRefDecl(u)) |rd| {
+                const rid = ClangAst.getId(rd);
+                if (self.new_array_var_ids.contains(rid) or self.new_single_var_ids.contains(rid)) {
+                    return false;
+                }
+            }
+        }
+        const u_qt = ClangAst.getQualType(u);
+        const u_dqt = ClangAst.getDesugaredQualType(u);
+        if (isConstCharPtrType(u_dqt) or isConstCharPtrType(u_qt) or
+            isConstWCharPtrType(u_dqt) or isConstWCharPtrType(u_qt))
+        {
+            return true;
+        }
+        if (self.isExprIndexedPtr(expr)) {
+            return self.isExprNullablePtr(expr);
+        }
+        return isPointerType(u_qt) or isPointerType(u_dqt);
     }
 
     fn isStlStringExpr(self: *const CppTranslator, expr: std.json.Value) bool {
@@ -9953,6 +11334,20 @@ const CppTranslator = struct {
         if (std.mem.eql(u8, ClangAst.getKind(unwrapped), "DeclRefExpr")) {
             if (ClangAst.getRefDecl(unwrapped)) |rd| {
                 return self.stl_string_ids.contains(ClangAst.getId(rd));
+            }
+        }
+        return false;
+    }
+
+    /// Returns true when `expr` evaluates to `std::wstring` (`std::basic_string<wchar_t, ...>`).
+    fn isStlWStringExpr(self: *const CppTranslator, expr: std.json.Value) bool {
+        const unwrapped = unwrapCastsAndParens(expr);
+        const qt = ClangAst.getQualType(unwrapped);
+        const dqt = ClangAst.getDesugaredQualType(unwrapped);
+        if (isStlWStringType(qt) or isStlWStringType(dqt)) return true;
+        if (std.mem.eql(u8, ClangAst.getKind(unwrapped), "DeclRefExpr")) {
+            if (ClangAst.getRefDecl(unwrapped)) |rd| {
+                return self.stl_wstring_ids.contains(ClangAst.getId(rd));
             }
         }
         return false;
@@ -10007,12 +11402,14 @@ const CppTranslator = struct {
     }
 
     /// Emits a `[]const u8` byte-slice view for any C++ string-like argument
-    /// (string literal, `std::string_view`, `pdfium::span`, fixed `char[N]`, or `const char*`).
+    /// (`std::string_view`, `pdfium::span`, string literal, fixed `char[N]`, or `const char*`).
+    /// String literals route through `zest_str.asBytes(...)` (`std.mem.sliceTo(..., 0)`)
+    /// so embedded `\0` bytes obey C++ `const char*` `strlen` semantics on `=` and `==`.
     fn emitStringArgAsBytes(self: *CppTranslator, expr: std.json.Value) anyerror!void {
         const u = unwrapCastsAndParens(expr);
         const qt = ClangAst.getQualType(u);
         const dqt = ClangAst.getDesugaredQualType(u);
-        if (isStringLiteralExpr(u) or self.isSpanExpr(expr) or isStringViewType(qt) or isStringViewType(dqt)) {
+        if (self.isSpanExpr(expr) or isStringViewType(qt) or isStringViewType(dqt)) {
             try self.emitExpr(expr);
             return;
         }
@@ -10515,6 +11912,11 @@ const CppTranslator = struct {
             if (self.isCheckedNumericExpr(inner[1]) and isCompoundAssignOpName(op_name)) {
                 return true;
             }
+            if (std.mem.eql(u8, op_name, "operator+=") and inner.len >= 3 and
+                (self.isStlStringExpr(inner[1]) or self.isStlWStringExpr(inner[1])))
+            {
+                return true;
+            }
         }
         if (std.mem.eql(u8, kind, "CXXMemberCallExpr") and inner.len >= 1 and
             std.mem.eql(u8, ClangAst.getKind(inner[0]), "MemberExpr"))
@@ -10527,6 +11929,7 @@ const CppTranslator = struct {
             if (m_inner.len > 0 and self.isStlVectorExpr(m_inner[0])) {
                 return std.mem.eql(u8, mname, "push_back") or
                     std.mem.eql(u8, mname, "emplace_back") or
+                    std.mem.eql(u8, mname, "append") or
                     std.mem.eql(u8, mname, "pop_back") or
                     std.mem.eql(u8, mname, "clear") or
                     std.mem.eql(u8, mname, "reserve");
@@ -10742,6 +12145,8 @@ fn stripTypeQualifiers(qt: []const u8) []const u8 {
             s = std.mem.trimStart(u8, s["const ".len..], " ");
         } else if (std.mem.startsWith(u8, s, "struct ")) {
             s = std.mem.trimStart(u8, s["struct ".len..], " ");
+        } else if (std.mem.startsWith(u8, s, "union ")) {
+            s = std.mem.trimStart(u8, s["union ".len..], " ");
         } else if (std.mem.startsWith(u8, s, "class ")) {
             s = std.mem.trimStart(u8, s["class ".len..], " ");
         } else if (std.mem.startsWith(u8, s, "enum ")) {
@@ -10921,9 +12326,40 @@ fn isTrivialExpr(node: std.json.Value) bool {
     return false;
 }
 
+/// Returns true when `node` unwraps through parentheses, implicit casts,
+/// temporaries, and transparent `NoOp`/`ArrayToPointerDecay`/`LValueToRValue`
+/// explicit casts (such as `static_cast<const wchar_t*>(L"hello")`) directly to
+/// a `StringLiteral`.
 fn isStringLiteralExpr(node: std.json.Value) bool {
-    const u = unwrapCastsAndParens(node);
-    return std.mem.eql(u8, ClangAst.getKind(u), "StringLiteral");
+    var cur = node;
+    while (true) {
+        const k = ClangAst.getKind(cur);
+        const inner = ClangAst.getInner(cur);
+        if (inner.len > 0) {
+            if (std.mem.eql(u8, k, "ImplicitCastExpr") or
+                std.mem.eql(u8, k, "ParenExpr") or
+                std.mem.eql(u8, k, "ExprWithCleanups") or
+                std.mem.eql(u8, k, "MaterializeTemporaryExpr"))
+            {
+                cur = inner[0];
+                continue;
+            }
+            if (std.mem.eql(u8, k, "CXXStaticCastExpr") or
+                std.mem.eql(u8, k, "CStyleCastExpr") or
+                std.mem.eql(u8, k, "CXXFunctionalCastExpr"))
+            {
+                const ck = ClangAst.getStr(cur, "castKind") orelse "";
+                if (std.mem.eql(u8, ck, "ArrayToPointerDecay") or
+                    std.mem.eql(u8, ck, "NoOp") or
+                    std.mem.eql(u8, ck, "LValueToRValue"))
+                {
+                    cur = inner[0];
+                    continue;
+                }
+            }
+        }
+        return std.mem.eql(u8, k, "StringLiteral");
+    }
 }
 
 fn isFixedArrayDecayExpr(node: std.json.Value) bool {
@@ -11163,6 +12599,15 @@ fn isStringViewType(qt: []const u8) bool {
         std.mem.startsWith(u8, clean, "std::__1::basic_string_view<char");
 }
 
+/// Returns true when `qt` is `std::wstring_view` (`std::basic_string_view<wchar_t, ...>`).
+fn isStlWStringViewType(qt: []const u8) bool {
+    const clean = stripTypeQualifiers(qt);
+    return std.mem.eql(u8, clean, "std::wstring_view") or
+        std.mem.eql(u8, clean, "std::__1::wstring_view") or
+        std.mem.startsWith(u8, clean, "std::basic_string_view<wchar_t") or
+        std.mem.startsWith(u8, clean, "std::__1::basic_string_view<wchar_t");
+}
+
 fn isConstSpanType(qt: []const u8) bool {
     const inner = extractSpanTemplateInner(stripTypeQualifiers(qt)) orelse return false;
     var it = splitTopLevelCommas(inner);
@@ -11336,6 +12781,8 @@ fn isStlLiftedType(qt: []const u8) bool {
     return isSpanType(qt) or
         std.mem.find(u8, qt, "std::string_view") != null or
         std.mem.find(u8, qt, "std::__1::string_view") != null or
+        std.mem.find(u8, qt, "std::wstring_view") != null or
+        std.mem.find(u8, qt, "std::__1::wstring_view") != null or
         std.mem.find(u8, qt, "std::basic_string_view<") != null or
         isStdArrayType(qt);
 }
@@ -11390,6 +12837,37 @@ fn isStlStringType(qt: []const u8) bool {
     return false;
 }
 
+/// Anchored check that the outer type is `std::wstring` (`std::basic_string<wchar_t, ...>`),
+/// excluding `wstring_view`, nested containers like `std::pair<..., std::wstring>`, and arrays.
+fn isStlWStringType(qt: []const u8) bool {
+    if (std.mem.find(u8, qt, "string_view") != null) return false;
+    var clean = stripTypeQualifiers(qt);
+    for ([_][]const u8{ "class ", "struct ", "typename " }) |pfx| {
+        if (std.mem.startsWith(u8, clean, pfx)) clean = std.mem.trimStart(u8, clean[pfx.len..], " ");
+    }
+    if (std.mem.eql(u8, clean, "std::wstring") or std.mem.eql(u8, clean, "std::__1::wstring")) {
+        return true;
+    }
+    if (!std.mem.endsWith(u8, clean, ">")) return false;
+    const prefixes = [_][]const u8{
+        "std::basic_string<wchar_t",
+        "std::__1::basic_string<wchar_t",
+        "basic_string<wchar_t",
+    };
+    for (prefixes) |pfx| {
+        if (std.mem.startsWith(u8, clean, pfx) and clean.len > pfx.len) {
+            const next_ch = clean[pfx.len];
+            if (next_ch == ',' or next_ch == '>' or next_ch == ' ') return true;
+        }
+    }
+    return false;
+}
+
+/// Returns true when `qt` is either `std::string` or `std::wstring`.
+fn isAnyStlStringType(qt: []const u8) bool {
+    return isStlStringType(qt) or isStlWStringType(qt);
+}
+
 /// Extracts the inner template argument list of `std::tuple<...>` (or bare
 /// libc++ `tuple<...>`) when `qt` is a tuple type.
 fn extractTupleTemplateInner(raw_qt: []const u8) ?[]const u8 {
@@ -11437,7 +12915,7 @@ fn isStlPairType(qt: []const u8) bool {
 fn shouldPreferDesugaredType(qt: []const u8, dqt: []const u8) bool {
     if (dqt.len == 0) return false;
     if (isSpanType(dqt) or isCheckedNumericType(dqt) or isStdArrayType(dqt) or
-        isStlVectorType(dqt) or isStlStringType(dqt) or isStrictNumericType(dqt) or isSmartPtrType(dqt))
+        isStlVectorType(dqt) or isAnyStlStringType(dqt) or isStlWStringViewType(dqt) or isStrictNumericType(dqt) or isSmartPtrType(dqt))
     {
         return true;
     }
@@ -11477,6 +12955,308 @@ fn extractFixedByteArrayInfo(qt: []const u8) ?FixedByteArrayInfo {
     if (!is_unsigned and !is_signed) return null;
     const n = std.fmt.parseInt(usize, len_s, 10) catch return null;
     return .{ .len = n, .is_signed = is_signed };
+}
+
+/// If `qt` is a fixed-size C/C++ wide character array (`const wchar_t[N]` / `wchar_t[N]`),
+/// returns its compile-time length `N`.
+fn extractFixedWCharArrayLen(qt: []const u8) ?usize {
+    if (isReferenceType(qt) or isPointerType(qt)) return null;
+    const clean = stripTypeQualifiers(qt);
+    if (!std.mem.endsWith(u8, clean, "]")) return null;
+    const lbrack = std.mem.findScalarLast(u8, clean, '[') orelse return null;
+    const elem_s = std.mem.trim(u8, clean[0..lbrack], " ");
+    if (!std.mem.eql(u8, elem_s, "wchar_t")) return null;
+    const len_s = std.mem.trim(u8, clean[lbrack + 1 .. clean.len - 1], " ");
+    return std.fmt.parseInt(usize, len_s, 10) catch null;
+}
+
+/// Returns true when `node` is a wide `StringLiteral` (`L"..."` or `wchar_t[N]`).
+fn isWideStringLiteral(node: std.json.Value) bool {
+    if (!std.mem.eql(u8, ClangAst.getKind(node), "StringLiteral")) return false;
+    const raw_s = ClangAst.getStr(node, "value") orelse "";
+    if (std.mem.startsWith(u8, raw_s, "L\"")) return true;
+    const qt = ClangAst.getQualType(node);
+    return std.mem.find(u8, qt, "wchar_t") != null;
+}
+
+/// Decodes a Clang JSON wide string literal (`L"..."`) into a flat slice of
+/// Unicode codepoints (`u32`).
+///
+/// Handles all Clang AST dump escape forms:
+/// - Adjacent string boundaries `""` emitted by Clang immediately after `\x...`
+///   when the next character is a hex digit (e.g. `L"\x3B1""a"` for `L"αa"`).
+/// - Variable-length `\xHHHH...` hex escapes (up to 8 hex digits), `\uXXXX`,
+///   `\UXXXXXXXX`, 1–3 digit octal `\ooo` (used by Clang for Latin-1 like `\351` = `é`),
+///   and standard C escapes (`\n`, `\r`, `\t`, `\a`, `\b`, `\f`, `\v`, `\\`, `\"`, `\'`, `\?`).
+/// - Raw UTF-8 multibyte sequences if present in synthetic JSON.
+fn decodeWideStringLiteral(arena: Allocator, raw_c_quoted: []const u8) ![]const u32 {
+    var raw = raw_c_quoted;
+    if (raw.len >= 2 and (raw[0] == 'L' or raw[0] == 'u' or raw[0] == 'U') and raw[1] == '"') {
+        raw = raw[1..];
+    }
+    if (raw.len < 2 or raw[0] != '"' or raw[raw.len - 1] != '"') {
+        return &.{};
+    }
+    const s = raw[1 .. raw.len - 1];
+    var cps: std.ArrayList(u32) = .empty;
+    var i: usize = 0;
+    while (i < s.len) {
+        // Clang splits wide literals with `""` after `\x...` before a hex digit.
+        if (s[i] == '"' and i + 1 < s.len and s[i + 1] == '"') {
+            i += 2;
+            continue;
+        }
+        if (s[i] == '\\' and i + 1 < s.len) {
+            i += 1;
+            const esc = s[i];
+            if (esc == 'x') {
+                // C/C++ `\x` escapes consume ALL contiguous hex digits (including
+                // leading zeros like `L"\x0000000041"`), wrapping modulo 2^32.
+                i += 1;
+                var acc: u32 = 0;
+                while (i < s.len and std.ascii.isHex(s[i])) : (i += 1) {
+                    const ch = s[i];
+                    const d: u32 = if (ch >= '0' and ch <= '9')
+                        ch - '0'
+                    else if (ch >= 'a' and ch <= 'f')
+                        ch - 'a' + 10
+                    else
+                        ch - 'A' + 10;
+                    acc = (acc *% 16) | d;
+                }
+                try cps.append(arena, acc);
+            } else if (esc == 'u' or esc == 'U') {
+                const max_digits: usize = if (esc == 'u') 4 else 8;
+                i += 1;
+                var acc: u32 = 0;
+                var digits: usize = 0;
+                while (i < s.len and digits < max_digits and std.ascii.isHex(s[i])) : ({
+                    i += 1;
+                    digits += 1;
+                }) {
+                    const ch = s[i];
+                    const d: u32 = if (ch >= '0' and ch <= '9')
+                        ch - '0'
+                    else if (ch >= 'a' and ch <= 'f')
+                        ch - 'a' + 10
+                    else
+                        ch - 'A' + 10;
+                    acc = (acc << 4) | d;
+                }
+                try cps.append(arena, acc);
+            } else if (esc >= '0' and esc <= '7') {
+                var acc: u32 = 0;
+                var digits: usize = 0;
+                while (i < s.len and digits < 3 and s[i] >= '0' and s[i] <= '7') : ({
+                    i += 1;
+                    digits += 1;
+                }) {
+                    acc = acc * 8 + (s[i] - '0');
+                }
+                try cps.append(arena, acc);
+            } else {
+                i += 1;
+                const cp: u32 = switch (esc) {
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    '\\' => '\\',
+                    '"' => '"',
+                    '\'' => '\'',
+                    '?' => '?',
+                    'a' => 0x07,
+                    'b' => 0x08,
+                    'f' => 0x0c,
+                    'v' => 0x0b,
+                    else => esc,
+                };
+                try cps.append(arena, cp);
+            }
+        } else if (s[i] >= 0x80) {
+            const seq_len = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
+            if (seq_len > 1 and i + seq_len <= s.len) {
+                if (std.unicode.utf8Decode(s[i .. i + seq_len])) |cp| {
+                    try cps.append(arena, @as(u32, cp));
+                    i += seq_len;
+                    continue;
+                } else |_| {}
+            }
+            try cps.append(arena, s[i]);
+            i += 1;
+        } else {
+            try cps.append(arena, s[i]);
+            i += 1;
+        }
+    }
+    return try cps.toOwnedSlice(arena);
+}
+
+/// Formats decoded wide-string codepoints as either:
+/// - A NUL-terminated pointer literal `&[_:0]i32{ 'h', 'i', 0xe9 }` (`fixed_len == null`),
+///   which coerces cleanly to `?[*:0]const i32`, `[*:0]const i32`, `[*]const i32`, and `[]const i32`.
+/// - A fixed-size zero-padded array literal `[_]i32{ 'h', 'i', 0xe9, 0 }` (`fixed_len == N`)
+///   for `const wchar_t arr[N] = L"...";` initializers.
+fn formatWideCodepoints(arena: Allocator, cps: []const u32, fixed_len: ?usize) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    if (fixed_len == null) {
+        if (cps.len == 0) return "&[_:0]i32{}";
+        try out.appendSlice(arena, "&[_:0]i32{ ");
+    } else {
+        if (fixed_len.? == 0) return "[_]i32{}";
+        try out.appendSlice(arena, "[_]i32{ ");
+    }
+
+    const total = fixed_len orelse cps.len;
+    for (0..total) |idx| {
+        if (idx > 0) try out.appendSlice(arena, ", ");
+        const cp: u32 = if (idx < cps.len) cps[idx] else 0;
+        switch (cp) {
+            0 => try out.append(arena, '0'),
+            '\n' => try out.appendSlice(arena, "'\\n'"),
+            '\r' => try out.appendSlice(arena, "'\\r'"),
+            '\t' => try out.appendSlice(arena, "'\\t'"),
+            '\'' => try out.appendSlice(arena, "'\\''"),
+            '\\' => try out.appendSlice(arena, "'\\\\'"),
+            else => {
+                if (cp >= 0x20 and cp <= 0x7e) {
+                    try out.append(arena, '\'');
+                    try out.append(arena, @intCast(cp));
+                    try out.append(arena, '\'');
+                } else if (cp <= 0x7fff_ffff) {
+                    const hex = try std.fmt.allocPrint(arena, "0x{x}", .{cp});
+                    try out.appendSlice(arena, hex);
+                } else {
+                    const cast = try std.fmt.allocPrint(arena, "@as(i32, @bitCast(@as(u32, 0x{x})))", .{cp});
+                    try out.appendSlice(arena, cast);
+                }
+            },
+        }
+    }
+    try out.appendSlice(arena, " }");
+    return try out.toOwnedSlice(arena);
+}
+
+/// Extracts the constant integer text from an `EnumConstantDecl` initializer,
+/// unwrapping Clang's `ImplicitCastExpr` -> `ConstantExpr` wrapper chain.
+fn extractConstantExprValue(node: std.json.Value) ?[]const u8 {
+    var cur = node;
+    while (true) {
+        const k = ClangAst.getKind(cur);
+        if (std.mem.eql(u8, k, "ConstantExpr")) {
+            if (ClangAst.getStr(cur, "value")) |v| return v;
+        }
+        if (std.mem.eql(u8, k, "ImplicitCastExpr") or std.mem.eql(u8, k, "ParenExpr")) {
+            const inner = ClangAst.getInner(cur);
+            if (inner.len > 0) {
+                cur = inner[0];
+                continue;
+            }
+        }
+        return ClangAst.getStr(cur, "value");
+    }
+}
+
+/// Returns true when `qt` denotes an anonymous C/C++ enum type produced by
+/// Clang (either file-scope `(unnamed enum at ...)` or namespace/record-scoped
+/// `ns::(unnamed enum at ...)` / `(anonymous enum at ...)`).
+fn isAnonymousEnumQualType(qt: []const u8) bool {
+    return std.mem.find(u8, qt, "(unnamed enum") != null or
+        std.mem.find(u8, qt, "(anonymous enum") != null;
+}
+
+/// Returns true for empty statements (`NullStmt`) and C++17 `[[fallthrough]];`
+/// `AttributedStmt` wrappers around a `NullStmt`, so empty stacked cases like
+/// `case 1: [[fallthrough]]; case 2: ...` coalesce into one Zig switch prong.
+fn isEmptyOrFallthroughStmt(node: std.json.Value) bool {
+    const k = ClangAst.getKind(node);
+    if (std.mem.eql(u8, k, "NullStmt")) return true;
+    if (std.mem.eql(u8, k, "AttributedStmt")) {
+        for (ClangAst.getInner(node)) |c| {
+            const ck = ClangAst.getKind(c);
+            if (std.mem.endsWith(u8, ck, "Attr")) continue;
+            if (!isEmptyOrFallthroughStmt(c)) return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+/// Strips trailing C/C++ fixed-size array brackets (`T[N]`, `T[M][N]`) so
+/// C-ABI and owned-field checks inspect the underlying element type `T`.
+fn stripFixedArrayDims(qt: []const u8) []const u8 {
+    var s = std.mem.trim(u8, qt, " \t");
+    while (std.mem.endsWith(u8, s, "]")) {
+        const lbrack = std.mem.findScalarLast(u8, s, '[') orelse break;
+        s = std.mem.trimEnd(u8, s[0..lbrack], " \t");
+    }
+    return s;
+}
+
+/// Returns true when a statement unconditionally terminates control flow
+/// (`return`, `break`, `continue`, `throw`, exhaustive `if/else` where both
+/// branches terminate, or `AttributedStmt` wrapping a terminating statement),
+/// so a switch arm ending with it never emits unreachable `continue :sw_loop`.
+fn stmtAlwaysTerminates(node: std.json.Value) bool {
+    const k = ClangAst.getKind(node);
+    if (std.mem.eql(u8, k, "ReturnStmt") or
+        std.mem.eql(u8, k, "BreakStmt") or
+        std.mem.eql(u8, k, "ContinueStmt") or
+        std.mem.eql(u8, k, "CXXThrowExpr"))
+    {
+        return true;
+    }
+    if (std.mem.eql(u8, k, "CompoundStmt")) {
+        const inner = ClangAst.getInner(node);
+        if (inner.len > 0) return stmtAlwaysTerminates(inner[inner.len - 1]);
+    }
+    if (std.mem.eql(u8, k, "ExprWithCleanups")) {
+        const inner = ClangAst.getInner(node);
+        if (inner.len > 0) return stmtAlwaysTerminates(inner[0]);
+    }
+    if (std.mem.eql(u8, k, "AttributedStmt")) {
+        for (ClangAst.getInner(node)) |c| {
+            const ck = ClangAst.getKind(c);
+            if (!std.mem.endsWith(u8, ck, "Attr")) {
+                return stmtAlwaysTerminates(c);
+            }
+        }
+    }
+    if (std.mem.eql(u8, k, "IfStmt")) {
+        const inner = ClangAst.getInner(node);
+        // When `hasElse` is set (or synthetic 3-child `IfStmt` without init/var),
+        // Clang places `then` and `else` as the last two children regardless of
+        // optional C++17 `hasInit` / `hasVar` leading children.
+        const has_else = ClangAst.getBool(node, "hasElse") or
+            (!ClangAst.getBool(node, "hasInit") and !ClangAst.getBool(node, "hasVar") and inner.len == 3);
+        if (has_else and inner.len >= 3) {
+            return stmtAlwaysTerminates(inner[inner.len - 2]) and
+                stmtAlwaysTerminates(inner[inner.len - 1]);
+        }
+    }
+    return false;
+}
+
+/// Returns true if `node` contains a `BreakStmt` targeting the enclosing `switch`
+/// (stopping recursion at nested loops, nested switches, lambdas, or inner decls
+/// where `break;` targets the inner construct instead).
+fn stmtContainsSwitchBreak(node: std.json.Value) bool {
+    const kind = ClangAst.getKind(node);
+    if (std.mem.eql(u8, kind, "BreakStmt")) return true;
+    if (std.mem.eql(u8, kind, "WhileStmt") or
+        std.mem.eql(u8, kind, "ForStmt") or
+        std.mem.eql(u8, kind, "DoStmt") or
+        std.mem.eql(u8, kind, "CXXForRangeStmt") or
+        std.mem.eql(u8, kind, "SwitchStmt") or
+        std.mem.eql(u8, kind, "LambdaExpr") or
+        std.mem.eql(u8, kind, "FunctionDecl") or
+        std.mem.eql(u8, kind, "CXXRecordDecl"))
+    {
+        return false;
+    }
+    for (ClangAst.getInner(node)) |child| {
+        if (stmtContainsSwitchBreak(child)) return true;
+    }
+    return false;
 }
 
 const ReencodedZigString = struct {
@@ -11636,6 +13416,12 @@ fn isConstCharPtrType(qt: []const u8) bool {
     return std.mem.eql(u8, t, "const char *") or std.mem.eql(u8, t, "const char *const") or std.mem.eql(u8, t, "const char * const");
 }
 
+/// Returns true when `qt` is `const wchar_t *` (which lowers to `?[*:0]const i32`).
+fn isConstWCharPtrType(qt: []const u8) bool {
+    const t = std.mem.trim(u8, qt, " \t");
+    return std.mem.eql(u8, t, "const wchar_t *") or std.mem.eql(u8, t, "const wchar_t *const") or std.mem.eql(u8, t, "const wchar_t * const");
+}
+
 fn isPtrArithExpr(expr: std.json.Value) bool {
     const u = unwrapCastsAndParens(expr);
     if (!std.mem.eql(u8, ClangAst.getKind(u), "BinaryOperator")) return false;
@@ -11770,6 +13556,10 @@ fn isIntegralCppType(qt: []const u8) bool {
         std.mem.eql(u8, clean, "char") or
         std.mem.eql(u8, clean, "signed char") or
         std.mem.eql(u8, clean, "unsigned char") or
+        std.mem.eql(u8, clean, "wchar_t") or
+        std.mem.eql(u8, clean, "char8_t") or
+        std.mem.eql(u8, clean, "char16_t") or
+        std.mem.eql(u8, clean, "char32_t") or
         std.mem.eql(u8, clean, "size_t") or
         std.mem.eql(u8, clean, "ptrdiff_t") or
         std.mem.eql(u8, clean, "int8_t") or
@@ -11807,17 +13597,29 @@ fn innerAssignOp(node: std.json.Value) bool {
     return std.mem.eql(u8, op_name, "operator=");
 }
 
+/// Unwraps parentheses, temporaries, and transparent value/decay casts
+/// (`ImplicitCastExpr` and explicit `CXXStaticCastExpr`/`CStyleCastExpr`/
+/// `CXXFunctionalCastExpr` whose `castKind` is `ArrayToPointerDecay`, `NoOp`,
+/// or `LValueToRValue`), matching what `emitExplicitCast`/`emitImplicitCast`
+/// pass through without emitting a cast wrapper.
 fn unwrapArrayToPointerDecay(node: std.json.Value) std.json.Value {
     var cur = node;
     while (true) {
         const k = ClangAst.getKind(cur);
         const inner = ClangAst.getInner(cur);
         if (inner.len == 0) return cur;
-        if (std.mem.eql(u8, k, "ParenExpr")) {
+        if (std.mem.eql(u8, k, "ParenExpr") or
+            std.mem.eql(u8, k, "ExprWithCleanups") or
+            std.mem.eql(u8, k, "MaterializeTemporaryExpr"))
+        {
             cur = inner[0];
             continue;
         }
-        if (std.mem.eql(u8, k, "ImplicitCastExpr")) {
+        if (std.mem.eql(u8, k, "ImplicitCastExpr") or
+            std.mem.eql(u8, k, "CXXStaticCastExpr") or
+            std.mem.eql(u8, k, "CStyleCastExpr") or
+            std.mem.eql(u8, k, "CXXFunctionalCastExpr"))
+        {
             const ck = ClangAst.getStr(cur, "castKind") orelse "";
             if (std.mem.eql(u8, ck, "ArrayToPointerDecay") or
                 std.mem.eql(u8, ck, "NoOp") or
@@ -12006,14 +13808,14 @@ fn isCopyOrMoveCtor(ctor_ty: []const u8, constructed_qt: []const u8) bool {
     const params = std.mem.trim(u8, ctor_ty[lp + 1 .. rp], " ");
     if (std.mem.findScalar(u8, params, ',') != null) return false;
     if (!std.mem.endsWith(u8, params, "&")) return false;
-    // Strip qualifiers and compare tail with constructed type name
-    var p = std.mem.trimEnd(u8, params, " &");
-    if (std.mem.startsWith(u8, p, "const ")) p = std.mem.trimStart(u8, p["const ".len..], " ");
-    const base_name = if (std.mem.findLast(u8, constructed_qt, "::")) |sep|
-        constructed_qt[sep + 2 ..]
+    // Strip qualifiers (`const`, `struct`, `union`, `class`, `&`) and compare with constructed type.
+    const p = stripTypeQualifiers(params);
+    const clean_constructed = stripTypeQualifiers(constructed_qt);
+    const base_name = if (std.mem.findLast(u8, clean_constructed, "::")) |sep|
+        clean_constructed[sep + 2 ..]
     else
-        constructed_qt;
-    return std.mem.eql(u8, p, constructed_qt) or std.mem.eql(u8, p, base_name);
+        clean_constructed;
+    return std.mem.eql(u8, p, clean_constructed) or std.mem.eql(u8, p, base_name);
 }
 
 fn ctorParamIsRef(ctor_ty: []const u8, idx: usize) bool {
