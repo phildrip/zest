@@ -665,7 +665,7 @@ fn parseCPrimaryExpr(mt: *MacroTranslator, scope: *Scope) ParseError!ZigNode {
             }
 
             const identifier = try ZigTag.identifier.create(arena, mangled_name);
-            scope.skipVariableDiscard(mangled_name);
+            scope.skipVariableDiscard(mangled_name, false);
             refs_var: {
                 const ident_node = mt.t.global_scope.sym_table.get(slice) orelse break :refs_var;
                 const var_decl_node = ident_node.castTag(.var_decl) orelse break :refs_var;

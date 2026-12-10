@@ -77,14 +77,35 @@ pub const Block = struct {
     label: ?[]const u8 = null,
 
     /// By default all variables are discarded, since we do not know in advance if they
-    /// will be used. This maps the variable's name to the Discard payload, so that if
-    /// the variable is subsequently referenced we can indicate that the discard should
-    /// be skipped during the intermediate AST -> Zig AST render step.
-    variable_discards: std.StringArrayHashMapUnmanaged(*ast.Payload.Discard),
+    /// will be used. This maps the variable's mangled name to its Discard payload, so
+    /// that if the variable is subsequently referenced/mutated we can indicate that the
+    /// discard should be skipped during the intermediate AST -> Zig AST render step.
+    variable_discards: std.StringArrayHashMapUnmanaged(VariableDiscard),
+
+    /// If this block lowers a structured forward-`goto` span, holds the C label
+    /// name(s) that exit this block via `break :label`, and tracks whether at
+    /// least one `goto` was actually emitted targeting it (so unused labels can
+    /// be stripped before completion, avoiding Zig's `unused block label` error).
+    goto_c_labels: []const []const u8 = &.{},
+    goto_label_used: bool = false,
 
     /// When the block corresponds to a function, keep track of the return type
     /// so that the return expression can be cast, if necessary
     return_type: ?aro.QualType = null,
+
+    /// Tracks a deferred `_ = x;` / `_ = &x;` discard emitted at declaration
+    /// time so idiomatic mode can elide it once a real emitted use (or, for
+    /// mutable `var`s, an emitted mutation or address-of) proves Zig will not
+    /// diagnose an unused or never-mutated binding.
+    pub const VariableDiscard = struct {
+        node: *ast.Payload.Discard,
+        needs_mutation: bool,
+    };
+
+    pub const DiscardOpts = struct {
+        take_addr: bool = true,
+        needs_mutation: bool = true,
+    };
 
     /// C static local variables are wrapped in a block-local struct. The struct
     /// is named `mangle(static_local_ + name)` and the Zig variable within the
@@ -153,6 +174,24 @@ pub const Block = struct {
         return block.createMangledName(name, false, null);
     }
 
+    /// Allocates a unique Zig block label name that does not shadow any outer
+    /// variable, outer label, or global symbol, and reserves it so inner locals
+    /// and labels will mangle around it without hijacking C variable lookup
+    /// (`getAlias`) when a C label shares a name with a C variable.
+    pub fn makeLabelName(block: *Block, name: []const u8) ![]const u8 {
+        const arena = block.translator.arena;
+        var proposed_name = try arena.dupe(u8, name);
+        while (block.contains(proposed_name)) {
+            block.mangle_count += 1;
+            proposed_name = try std.fmt.allocPrint(arena, "{s}_{d}", .{ name, block.mangle_count });
+        }
+        try block.variables.append(block.translator.gpa, .{
+            .name = "",
+            .alias = proposed_name,
+        });
+        return proposed_name;
+    }
+
     pub fn createMangledName(block: *Block, name: []const u8, reservation: bool, prefix_opt: ?[]const u8) ![]const u8 {
         const arena = block.translator.arena;
         const name_copy = try arena.dupe(u8, name);
@@ -197,12 +236,23 @@ pub const Block = struct {
     }
 
     pub fn discardVariable(block: *Block, name: []const u8) Translator.Error!void {
+        return block.discardVariableOpts(name, .{});
+    }
+
+    pub fn discardVariableOpts(block: *Block, name: []const u8, opts: DiscardOpts) Translator.Error!void {
         const gpa = block.translator.gpa;
         const arena = block.translator.arena;
         const name_node = try ast.Node.Tag.identifier.create(arena, name);
-        const discard = try ast.Node.Tag.discard.create(arena, .{ .should_skip = false, .value = name_node });
+        const discard = try ast.Node.Tag.discard.create(arena, .{
+            .should_skip = false,
+            .take_addr = opts.take_addr,
+            .value = name_node,
+        });
         try block.statements.append(gpa, discard);
-        try block.variable_discards.putNoClobber(gpa, name, discard.castTag(.discard).?);
+        try block.variable_discards.putNoClobber(gpa, name, .{
+            .node = discard.castTag(.discard).?,
+            .needs_mutation = opts.needs_mutation,
+        });
     }
 };
 
@@ -424,23 +474,103 @@ pub fn appendNode(inner: *Scope, node: ast.Node) !void {
     }
 }
 
-pub fn skipVariableDiscard(inner: *Scope, name: []const u8) void {
-    if (true) {
-        // TODO: due to 'local variable is never mutated' errors, we can
-        // only skip discards if a variable is used as an lvalue, which
-        // we don't currently have detection for in translate-c.
-        // Once #17584 is completed, perhaps we can do away with this
-        // logic entirely, and instead rely on render to fixup code.
-        return;
+/// Searches enclosing block scopes for a lowered forward-`goto` block owning
+/// `c_label`. When found, marks that block's label as used and returns its
+/// mangled Zig label identifier.
+pub fn resolveGotoLabel(inner: *Scope, c_label: []const u8) ?[]const u8 {
+    var scope = inner;
+    while (true) {
+        switch (scope.id) {
+            .root => return null,
+            .block => {
+                const block: *Block = @fieldParentPtr("base", scope);
+                for (block.goto_c_labels) |lbl| {
+                    if (std.mem.eql(u8, lbl, c_label)) {
+                        block.goto_label_used = true;
+                        return block.label.?;
+                    }
+                }
+            },
+            else => {},
+        }
+        scope = scope.parent.?;
     }
+}
+
+/// Saved `should_skip` state of a deferred variable discard, used to roll back
+/// speculative expression translations (`typeof(expr)` / `_Static_assert`) when
+/// they fail and fall back so discarded expressions never silence Zig's unused
+/// or never-mutated variable checks.
+pub const DiscardSnapshot = struct {
+    node: *ast.Payload.Discard,
+    should_skip: bool,
+};
+
+/// Captures the current `should_skip` state of every variable discard along the
+/// enclosing block chain of `inner`. Caller frees the returned slice with `gpa`.
+pub fn snapshotDiscards(inner: *Scope, gpa: std.mem.Allocator) std.mem.Allocator.Error![]DiscardSnapshot {
+    var count: usize = 0;
+    var cur = inner;
+    while (true) {
+        switch (cur.id) {
+            .root => break,
+            .block => {
+                const block: *Block = @fieldParentPtr("base", cur);
+                if (!block.translator.idiomatic) return &.{};
+                count += block.variable_discards.count();
+            },
+            else => {},
+        }
+        cur = cur.parent.?;
+    }
+    if (count == 0) return &.{};
+
+    const saved = try gpa.alloc(DiscardSnapshot, count);
+    var idx: usize = 0;
+    cur = inner;
+    while (true) {
+        switch (cur.id) {
+            .root => break,
+            .block => {
+                const block: *Block = @fieldParentPtr("base", cur);
+                for (block.variable_discards.values()) |entry| {
+                    saved[idx] = .{
+                        .node = entry.node,
+                        .should_skip = entry.node.data.should_skip,
+                    };
+                    idx += 1;
+                }
+            },
+            else => {},
+        }
+        cur = cur.parent.?;
+    }
+    std.debug.assert(idx == saved.len);
+    return saved;
+}
+
+/// Restores deferred variable discard flags captured by `snapshotDiscards`.
+pub fn restoreDiscards(saved: []const DiscardSnapshot) void {
+    for (saved) |entry| {
+        entry.node.data.should_skip = entry.should_skip;
+    }
+}
+
+/// In idiomatic mode, marks a variable's deferred discard as skipped once an
+/// emitted reference (or, for mutable `var` bindings, an emitted mutation or
+/// address-of) proves Zig will not report an unused or never-mutated error.
+pub fn skipVariableDiscard(inner: *Scope, name: []const u8, is_mutation: bool) void {
     var scope = inner;
     while (true) {
         switch (scope.id) {
             .root => return,
             .block => {
                 const block: *Block = @fieldParentPtr("base", scope);
-                if (block.variable_discards.get(name)) |discard| {
-                    discard.data.should_skip = true;
+                if (!block.translator.idiomatic) return;
+                if (block.variable_discards.get(name)) |entry| {
+                    if (!entry.needs_mutation or is_mutation) {
+                        entry.node.data.should_skip = true;
+                    }
                     return;
                 }
             },

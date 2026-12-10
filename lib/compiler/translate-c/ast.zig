@@ -42,6 +42,8 @@ pub const Node = extern union {
         @"while",
         /// while (true) operand
         while_true,
+        /// [label: ]for (start..end) |capture| body
+        for_range,
         @"switch",
         /// else => operand,
         switch_else,
@@ -389,6 +391,7 @@ pub const Node = extern union {
                 .discard => Payload.Discard,
                 .@"if" => Payload.If,
                 .@"while" => Payload.While,
+                .for_range => Payload.ForRange,
                 .@"switch", .array_init, .switch_prong => Payload.Switch,
                 .break_val => Payload.BreakVal,
                 .break_label => Payload.BreakLabel,
@@ -539,6 +542,11 @@ pub const Payload = struct {
         base: Payload,
         data: struct {
             should_skip: bool,
+            /// When true and `value` is an identifier, renders `_ = &x;` so
+            /// Zig suppresses both "unused" and "local variable never mutated".
+            /// Set to false for genuinely unused `const` locals / immutable
+            /// parameters in idiomatic mode so they render as clean `_ = x;`.
+            take_addr: bool = true,
             value: Node,
         },
     };
@@ -558,6 +566,19 @@ pub const Payload = struct {
             cond: Node,
             body: Node,
             cont_expr: ?Node,
+        },
+    };
+
+    /// Zig ranged `for` loop (`[label: ]for (start..end) |capture| body`),
+    /// using `|_|` when `capture == null`.
+    pub const ForRange = struct {
+        base: Payload,
+        data: struct {
+            start: Node,
+            end: Node,
+            capture: ?[]const u8,
+            body: Node,
+            label: ?[]const u8 = null,
         },
     };
 
@@ -1048,6 +1069,12 @@ fn scanPreambleNode(usage: *PreambleUsage, node: Node) void {
             scanPreambleNode(usage, payload.body);
             if (payload.cont_expr) |cont| scanPreambleNode(usage, cont);
         },
+        .for_range => {
+            const payload = node.castTag(.for_range).?.data;
+            scanPreambleNode(usage, payload.start);
+            scanPreambleNode(usage, payload.end);
+            scanPreambleNode(usage, payload.body);
+        },
         .@"switch", .array_init, .switch_prong => {
             const payload: *const Payload.Switch = @alignCast(@fieldParentPtr("base", node.ptr_otherwise));
             scanPreambleNode(usage, payload.data.cond);
@@ -1408,7 +1435,7 @@ fn renderNode(c: *Context, node: Node) Allocator.Error!NodeIndex {
                 .data = undefined,
             });
             const main_token = try c.addToken(.equal, "=");
-            if (payload.value.tag() == .identifier) {
+            if (payload.take_addr and payload.value.tag() == .identifier) {
                 // Render as `_ = &foo;` to avoid tripping "pointless discard" and "local variable never mutated" errors.
                 var addr_of_pl: Payload.UnOp = .{
                     .base = .{ .tag = .address_of },
@@ -2237,6 +2264,43 @@ fn renderNode(c: *Context, node: Node) Allocator.Error!NodeIndex {
                 } },
             });
         },
+        .for_range => {
+            const payload = node.castTag(.for_range).?.data;
+            if (payload.label) |lbl| {
+                _ = try c.addIdentifier(lbl);
+                _ = try c.addToken(.colon, ":");
+            }
+            const for_tok = try c.addToken(.keyword_for, "for");
+            _ = try c.addToken(.l_paren, "(");
+            const start_node = try renderNode(c, payload.start);
+            const ellipsis_tok = try c.addToken(.ellipsis2, "..");
+            const end_node = try renderNode(c, payload.end);
+            const range_node = try c.addNode(.{
+                .tag = .for_range,
+                .main_token = ellipsis_tok,
+                .data = .{ .node_and_opt_node = .{
+                    start_node,
+                    end_node.toOptional(),
+                } },
+            });
+            _ = try c.addToken(.r_paren, ")");
+            _ = try c.addToken(.pipe, "|");
+            if (payload.capture) |cap| {
+                _ = try c.addIdentifier(cap);
+            } else {
+                _ = try c.addToken(.identifier, "_");
+            }
+            _ = try c.addToken(.pipe, "|");
+            const body = try renderNode(c, payload.body);
+            return c.addNode(.{
+                .tag = .for_simple,
+                .main_token = for_tok,
+                .data = .{ .node_and_node = .{
+                    range_node,
+                    body,
+                } },
+            });
+        },
         .@"if" => {
             const payload = node.castTag(.@"if").?.data;
             const if_tok = try c.addToken(.keyword_if, "if");
@@ -2856,6 +2920,10 @@ fn addSemicolonIfNeeded(c: *Context, node: Node) !void {
             const payload = node.castTag(.@"while").?.data;
             return addSemicolonIfNotBlock(c, payload.body);
         },
+        .for_range => {
+            const payload = node.castTag(.for_range).?.data;
+            return addSemicolonIfNotBlock(c, payload.body);
+        },
         .@"if" => {
             const payload = node.castTag(.@"if").?.data;
             if (payload.@"else") |some|
@@ -3019,6 +3087,7 @@ fn renderNodeGrouped(c: *Context, node: Node) !NodeIndex {
         .pub_var_simple,
         .enum_constant,
         .@"while",
+        .for_range,
         .@"break",
         .break_val,
         .break_label,

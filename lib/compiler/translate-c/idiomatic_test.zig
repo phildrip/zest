@@ -567,3 +567,607 @@ test "idiomatic safety (R1-6): parenthesized explicit cast in comma expr keeps @
     // Must keep @as(c_int, @truncate(x)) instead of leaving untyped @truncate(x) in block.
     try testing.expect(std.mem.indexOf(u8, out, "@as(c_int, @truncate(x))") != null);
 }
+
+// ============================================================================
+// Phase 2 TDD tests: Analysis, param/local cleanup, forward goto, for-ranges
+// ============================================================================
+
+test "phase2: idiomatic eliminates arg_x shadows and _ = &x clutter for immutable params" {
+    const out = try translateSnippet(testing.allocator,
+        \\int add(int a, int b) {
+        \\    return a + b;
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    try testing.expect(std.mem.indexOf(u8, out, "arg_a") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "arg_b") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "_ = &") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "(a: c_int, b: c_int)") != null);
+}
+
+test "phase2: mutated or addr-taken params keep mutable shadow copy" {
+    const out = try translateSnippet(testing.allocator,
+        \\int bump(int x) {
+        \\    x += 1;
+        \\    return x;
+        \\}
+        \\int take_addr(int y) {
+        \\    int *p = &y;
+        \\    *p = 7;
+        \\    return y;
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    try testing.expect(std.mem.indexOf(u8, out, "arg_x") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "var x") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "arg_y") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "var y") != null);
+}
+
+test "phase2: infers const for immutable locals and keeps var for mutated/field/elem/addr/volatile" {
+    const out = try translateSnippet(testing.allocator,
+        \\struct Pair { int a; int b; };
+        \\int locals_test(int x) {
+        \\    int imm = x + 1;
+        \\    int mut = x;
+        \\    mut += 2;
+        \\    struct Pair p = { 1, 2 };
+        \\    p.a = 3;
+        \\    int arr[2] = { 1, 2 };
+        \\    arr[0] = 4;
+        \\    volatile int vol = x;
+        \\    return imm + mut + p.a + arr[0] + vol;
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    try testing.expect(std.mem.indexOf(u8, out, "const imm: c_int") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "var mut: c_int") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "var p:") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "var arr:") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "var vol:") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "_ = &imm") == null);
+}
+
+test "phase2: merges split declaration and immediate assignment" {
+    const out = try translateSnippet(testing.allocator,
+        \\int merged(int a, int b) {
+        \\    int sum;
+        \\    sum = a + b;
+        \\    return sum;
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    try testing.expect(std.mem.indexOf(u8, out, "= undefined") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "const sum: c_int = a + b") != null);
+}
+
+test "phase2: structured forward goto lowers to labeled block instead of extern demotion" {
+    const out = try translateSnippet(testing.allocator,
+        \\int check_and_cleanup(int a, int b) {
+        \\    int rc = 0;
+        \\    if (a < 0) {
+        \\        rc = -1;
+        \\        goto cleanup;
+        \\    }
+        \\    if (b < 0) {
+        \\        rc = -2;
+        \\        goto err_b;
+        \\    }
+        \\    rc = a + b;
+        \\    goto cleanup;
+        \\err_b:
+        \\    rc -= 10;
+        \\cleanup:
+        \\    return rc;
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    // Must NOT demote to extern fn!
+    try testing.expect(std.mem.indexOf(u8, out, "extern fn check_and_cleanup") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "fn check_and_cleanup") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "break :") != null);
+}
+
+test "phase2: backward goto still safely demotes to extern fn" {
+    const out = try translateSnippet(testing.allocator,
+        \\int backward_loop(int n) {
+        \\    int acc = 0;
+        \\again:
+        \\    if (n <= 0) return acc;
+        \\    acc += n;
+        \\    n -= 1;
+        \\    goto again;
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    try testing.expect(std.mem.indexOf(u8, out, "extern fn backward_loop") != null);
+}
+
+test "phase2: canonical counting for loops lower to Zig for (start..end) ranges" {
+    const out = try translateSnippet(testing.allocator,
+        \\typedef unsigned char uint8_t;
+        \\typedef unsigned int uint32_t;
+        \\typedef unsigned long size_t;
+        \\uint32_t crc32_loop(const uint8_t *data, size_t len) {
+        \\    uint32_t crc = 0xFFFFFFFFu;
+        \\    for (size_t i = 0; i < len; i++) {
+        \\        crc ^= data[i];
+        \\        for (int b = 0; b < 8; b++) {
+        \\            uint32_t mask = -(crc & 1u);
+        \\            crc = (crc >> 1) ^ (0xEDB88320u & mask);
+        \\        }
+        \\    }
+        \\    return ~crc;
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    try testing.expect(std.mem.indexOf(u8, out, "for (0..len) |i|") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "for (0..8) |_|") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "const mask: u32") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "while (") == null);
+}
+
+test "phase2: unsafe counting loops stay while loops" {
+    const out = try translateSnippet(testing.allocator,
+        \\typedef unsigned long size_t;
+        \\int signed_bound(int n) {
+        \\    int s = 0;
+        \\    for (int i = 0; i < n; i++) {
+        \\        s += i;
+        \\    }
+        \\    return s;
+        \\}
+        \\size_t mutated_bound(size_t n) {
+        \\    size_t s = 0;
+        \\    for (size_t i = 0; i < n; i++) {
+        \\        s += i;
+        \\        if (i == 2) n = 3;
+        \\    }
+        \\    return s;
+        \\}
+        \\size_t mutated_iv(size_t n) {
+        \\    size_t s = 0;
+        \\    for (size_t i = 0; i < n; i++) {
+        \\        s += i;
+        \\        i += 1;
+        \\    }
+        \\    return s;
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    // None of these 3 loops may be converted to `for (0..`
+    try testing.expect(std.mem.indexOf(u8, out, "for (") == null);
+}
+
+test "phase2: shadowed locals, array decay, pointer writes, unused params, and static locals" {
+    const out = try translateSnippet(testing.allocator,
+        \\struct S { int a; };
+        \\void fill(int *p);
+        \\int shadowed_locals(void) {
+        \\    int x = 1;
+        \\    {
+        \\        int x = 2;
+        \\        x = 3;
+        \\    }
+        \\    return x;
+        \\}
+        \\int array_decay(void) {
+        \\    int a[4] = { 0 };
+        \\    fill(a);
+        \\    return a[0];
+        \\}
+        \\void set_ptr(int *p) {
+        \\    *p = 5;
+        \\}
+        \\void set_field(struct S *s) {
+        \\    s->a = 1;
+        \\}
+        \\int ignore_param(int a, int b) {
+        \\    return a;
+        \\}
+        \\int static_local(void) {
+        \\    static int counter = 0;
+        \\    counter += 1;
+        \\    return counter;
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    const sh_start = std.mem.indexOf(u8, out, "fn shadowed_locals") orelse return error.MissingSh;
+    const arr_start = std.mem.indexOf(u8, out, "fn array_decay") orelse return error.MissingArr;
+    const ptr_start = std.mem.indexOf(u8, out, "fn set_ptr") orelse return error.MissingPtr;
+    const fld_start = std.mem.indexOf(u8, out, "fn set_field") orelse return error.MissingFld;
+    const ign_start = std.mem.indexOf(u8, out, "fn ignore_param") orelse return error.MissingIgn;
+    const st_start = std.mem.indexOf(u8, out, "fn static_local") orelse return error.MissingSt;
+
+    // Shadowed locals: outer `x` is const, inner shadowed `x_1` is var.
+    try testing.expect(std.mem.indexOf(u8, out[sh_start..arr_start], "const x: c_int = 1;") != null);
+    try testing.expect(std.mem.indexOf(u8, out[sh_start..arr_start], "var x_1: c_int = 2;") != null);
+
+    // Array decay to pointer must stay `var a` (not `const a`).
+    try testing.expect(std.mem.indexOf(u8, out[arr_start..ptr_start], "var a: [4]c_int") != null);
+
+    // Writing through pointer (`*p = 5` and `s->a = 1`) does NOT mutate `p`/`s` themselves.
+    try testing.expect(std.mem.indexOf(u8, out[ptr_start..fld_start], "arg_p") == null);
+    try testing.expect(std.mem.indexOf(u8, out[fld_start..ign_start], "arg_s") == null);
+
+    // Unused immutable param emits clean `_ = b;` without `arg_b` or `_ = &b`.
+    try testing.expect(std.mem.indexOf(u8, out[ign_start..st_start], "arg_a") == null);
+    try testing.expect(std.mem.indexOf(u8, out[ign_start..st_start], "arg_b") == null);
+    try testing.expect(std.mem.indexOf(u8, out[ign_start..st_start], "_ = b;") != null);
+    try testing.expect(std.mem.indexOf(u8, out[ign_start..st_start], "_ = &") == null);
+
+    // Static local stays wrapped in `struct { var counter ... }` and skips discard when used.
+    try testing.expect(std.mem.indexOf(u8, out[st_start..], "struct") != null);
+    try testing.expect(std.mem.indexOf(u8, out[st_start..], "var counter: c_int") != null);
+}
+
+test "phase2: structured forward goto works in default mode and out of nested loops/switch" {
+    const c_src =
+        \\typedef unsigned long size_t;
+        \\int goto_nested(const int *arr, size_t n, int mode) {
+        \\    int rc = 0;
+        \\    for (size_t i = 0; i < n; i++) {
+        \\        switch (mode) {
+        \\            case 1:
+        \\                if (arr[i] < 0) {
+        \\                    rc = -1;
+        \\                    goto cleanup;
+        \\                }
+        \\                break;
+        \\            default:
+        \\                rc += arr[i];
+        \\                break;
+        \\        }
+        \\    }
+        \\cleanup:
+        \\    return rc;
+        \\}
+    ;
+
+    // Works in idiomatic mode AND default mode.
+    const out_idio = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out_idio);
+    try testing.expect(std.mem.indexOf(u8, out_idio, "extern fn goto_nested") == null);
+    try testing.expect(std.mem.indexOf(u8, out_idio, "break :cleanup;") != null);
+    try testing.expect(std.mem.indexOf(u8, out_idio, "for (0..n) |i|") != null);
+
+    const out_def = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = false });
+    defer testing.allocator.free(out_def);
+    try testing.expect(std.mem.indexOf(u8, out_def, "extern fn goto_nested") == null);
+    try testing.expect(std.mem.indexOf(u8, out_def, "break :cleanup;") != null);
+}
+
+test "phase2: goto stacked labels, trailing label, label/var name collision, and unsafe demotions" {
+    const out = try translateSnippet(testing.allocator,
+        \\int stacked_and_trailing(int a, int b) {
+        \\    int rc = 0;
+        \\    if (a < 0) { rc = -1; goto err1; }
+        \\    if (b < 0) { rc = -2; goto err2; }
+        \\    rc = 1;
+        \\err1:
+        \\err2:
+        \\    if (rc == 0) goto done;
+        \\    rc += 10;
+        \\done: ;
+        \\    return rc;
+        \\}
+        \\int same_name_label_var(int cleanup) {
+        \\    if (cleanup < 0) goto cleanup;
+        \\    cleanup += 1;
+        \\cleanup:
+        \\    return cleanup;
+        \\}
+        \\int skipped_var_used(int cond) {
+        \\    if (cond) goto skip;
+        \\    int x = 5;
+        \\skip:
+        \\    x = 1;
+        \\    return x;
+        \\}
+        \\int crossing_spans(int a, int b) {
+        \\    int rc = 0;
+        \\    if (a) goto L1;
+        \\    if (b) goto L2;
+        \\    rc = 1;
+        \\L1:
+        \\    rc += 10;
+        \\L2:
+        \\    return rc;
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    const st_start = std.mem.indexOf(u8, out, "fn stacked_and_trailing") orelse return error.MissingSt;
+    const sn_start = std.mem.indexOf(u8, out, "fn same_name_label_var") orelse return error.MissingSn;
+    const sk_start = std.mem.indexOf(u8, out, "fn skipped_var_used") orelse return error.MissingSk;
+    const cr_start = std.mem.indexOf(u8, out, "fn crossing_spans") orelse return error.MissingCr;
+
+    // Valid stacked + trailing labels lower cleanly.
+    try testing.expect(std.mem.indexOf(u8, out[st_start..sn_start], "extern fn") == null);
+    try testing.expect(std.mem.indexOf(u8, out[st_start..sn_start], "break :") != null);
+
+    // Label sharing name with variable mangles label without breaking variable.
+    try testing.expect(std.mem.indexOf(u8, out[sn_start..sk_start], "extern fn") == null);
+    try testing.expect(std.mem.indexOf(u8, out[sn_start..sk_start], "cleanup_1:") != null);
+    try testing.expect(std.mem.indexOf(u8, out[sn_start..sk_start], "break :cleanup_1;") != null);
+
+    // Skipped variable used after label MUST demote to extern fn.
+    try testing.expect(std.mem.indexOf(u8, out[sk_start - 12 .. cr_start], "extern fn skipped_var_used") != null);
+
+    // Partially overlapping / crossing spans MUST demote to extern fn.
+    try testing.expect(std.mem.indexOf(u8, out[cr_start - 12 ..], "extern fn crossing_spans") != null);
+}
+
+test "phase2: split decl merge guards self-ref, label boundary, and mutating follow-up" {
+    const out = try translateSnippet(testing.allocator,
+        \\int self_ref_split(void) {
+        \\    int x;
+        \\    x = x + 1;
+        \\    return x;
+        \\}
+        \\int label_boundary_split(int cond) {
+        \\    int x;
+        \\    if (cond) goto skip;
+        \\skip:
+        \\    x = 1;
+        \\    return x;
+        \\}
+        \\int mut_after_merge(int a, int b) {
+        \\    int sum;
+        \\    sum = a + b;
+        \\    sum += 1;
+        \\    return sum;
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    const sr_start = std.mem.indexOf(u8, out, "fn self_ref_split") orelse return error.MissingSr;
+    const lb_start = std.mem.indexOf(u8, out, "fn label_boundary_split") orelse return error.MissingLb;
+    const ma_start = std.mem.indexOf(u8, out, "fn mut_after_merge") orelse return error.MissingMa;
+
+    // Self-referential `int x; x = x + 1;` MUST NOT merge.
+    try testing.expect(std.mem.indexOf(u8, out[sr_start..lb_start], "= undefined;") != null);
+    // Label boundary MUST NOT merge.
+    try testing.expect(std.mem.indexOf(u8, out[lb_start..ma_start], "= undefined;") != null);
+    // Split decl followed by a second mutation merges into `var sum: c_int = a + b;`.
+    try testing.expect(std.mem.indexOf(u8, out[ma_start..], "= undefined;") == null);
+    try testing.expect(std.mem.indexOf(u8, out[ma_start..], "var sum: c_int = a + b;") != null);
+}
+
+test "phase2: for-range switch continue, step variants, IV wrap guard, and global bound guard" {
+    const out = try translateSnippet(testing.allocator,
+        \\typedef unsigned long size_t;
+        \\size_t global_n = 10;
+        \\size_t switch_continue_for(size_t len) {
+        \\    size_t acc = 0;
+        \\    for (size_t i = 0; i < len; i += 1) {
+        \\        switch (i) {
+        \\            case 1: continue;
+        \\            case 3: break;
+        \\            default: acc += i; break;
+        \\        }
+        \\        acc += 100;
+        \\    }
+        \\    return acc;
+        \\}
+        \\int const_range_nonzero(void) {
+        \\    int s = 0;
+        \\    for (int k = 2; 8 > k; ++k) {
+        \\        s += 1;
+        \\    }
+        \\    return s;
+        \\}
+        \\int u8_wrap_loop(void) {
+        \\    int s = 0;
+        \\    for (unsigned char i = 0; i < 300; i++) {
+        \\        s += 1;
+        \\        if (s > 10) break;
+        \\    }
+        \\    return s;
+        \\}
+        \\size_t global_bound_loop(void) {
+        \\    size_t s = 0;
+        \\    for (size_t i = 0; i < global_n; i++) {
+        \\        s += i;
+        \\    }
+        \\    return s;
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    const sw_start = std.mem.indexOf(u8, out, "fn switch_continue_for") orelse return error.MissingSw;
+    const nz_start = std.mem.indexOf(u8, out, "fn const_range_nonzero") orelse return error.MissingNz;
+    const u8_start = std.mem.indexOf(u8, out, "fn u8_wrap_loop") orelse return error.MissingU8;
+    const gb_start = std.mem.indexOf(u8, out, "fn global_bound_loop") orelse return error.MissingGb;
+
+    try testing.expect(std.mem.indexOf(u8, out[sw_start..nz_start], "for (0..len) |i|") != null);
+    try testing.expect(std.mem.indexOf(u8, out[sw_start..nz_start], "continue;") != null);
+    try testing.expect(std.mem.indexOf(u8, out[nz_start..u8_start], "for (2..8) |_|") != null);
+    // uint8_t i < 300 wraps in C -> MUST stay a while loop!
+    try testing.expect(std.mem.indexOf(u8, out[u8_start..gb_start], "for (") == null);
+    // global_n is mutable global -> MUST stay a while loop!
+    try testing.expect(std.mem.indexOf(u8, out[gb_start..], "for (") == null);
+}
+
+test "phase2 (R2-1): typeof(expr) is visible to goto, split-decl, const inference, and for-range" {
+    const out = try translateSnippet(testing.allocator,
+        \\int goto_typeof(int cond) {
+        \\    if (cond) goto done;
+        \\    int x = 1;
+        \\done:
+        \\    {
+        \\        __typeof__(x) y = 2;
+        \\        return y;
+        \\    }
+        \\}
+        \\int split_typeof(int a) {
+        \\    int x;
+        \\    x = (__typeof__(x))a;
+        \\    return x;
+        \\}
+        \\int const_typeof_mut(int a) {
+        \\    int x = a;
+        \\    __typeof__(x = 1) y = 2;
+        \\    return x + y;
+        \\}
+        \\unsigned long for_typeof(unsigned long n) {
+        \\    unsigned long acc = 0;
+        \\    for (unsigned long i = 0; i < n; i++) {
+        \\        __typeof__(i) x = i;
+        \\        unsigned long *p = &x;
+        \\        acc += *p;
+        \\    }
+        \\    return acc;
+        \\}
+        \\int for_typeof_unused_val(void) {
+        \\    int acc = 0;
+        \\    for (int i = 0; i < 4; i++) {
+        \\        __typeof__(i) x = 1;
+        \\        acc += x;
+        \\    }
+        \\    return acc;
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    const gt_start = std.mem.indexOf(u8, out, "fn goto_typeof") orelse return error.MissingGt;
+    const st_start = std.mem.indexOf(u8, out, "fn split_typeof") orelse return error.MissingSt;
+    const cm_start = std.mem.indexOf(u8, out, "fn const_typeof_mut") orelse return error.MissingCm;
+    const ft_start = std.mem.indexOf(u8, out, "fn for_typeof(") orelse return error.MissingFt;
+    const fu_start = std.mem.indexOf(u8, out, "fn for_typeof_unused_val") orelse return error.MissingFu;
+
+    // goto_typeof skips over `int x` referenced in `__typeof__(x)` after `done:` -> MUST demote to extern fn.
+    try testing.expect(std.mem.indexOf(u8, out[gt_start -| 12..st_start], "extern fn goto_typeof") != null);
+    // split_typeof references `x` in `__typeof__(x)` on RHS -> MUST NOT merge.
+    try testing.expect(std.mem.indexOf(u8, out[st_start..cm_start], "= undefined;") != null);
+    // const_typeof_mut mutates `x` inside `__typeof__(x = 1)` -> `x` MUST stay `var`.
+    try testing.expect(std.mem.indexOf(u8, out[cm_start..ft_start], "var x: c_int = a;") != null);
+    // for_typeof uses `__typeof__(i)` where `i` is `c_ulong` (not `usize`) -> MUST stay while loop.
+    try testing.expect(std.mem.indexOf(u8, out[ft_start..fu_start], "for (") == null);
+    // for_typeof_unused_val uses `__typeof__(i)` where `i` is `c_int` -> MUST stay while loop.
+    try testing.expect(std.mem.indexOf(u8, out[fu_start..], "for (") == null);
+}
+
+test "phase2 (R2-2): for-range const bound does not emit pre-truncation literal on narrowing init" {
+    const out = try translateSnippet(testing.allocator,
+        \\int narrow_init_const(void) {
+        \\    int s = 0;
+        \\    for (unsigned char i = 256; i < 4; i++) {
+        \\        s += 1;
+        \\    }
+        \\    return s;
+        \\}
+        \\int narrow_init_rt(unsigned char n) {
+        \\    int s = 0;
+        \\    for (unsigned char i = 256; i < n; i++) {
+        \\        s += 1;
+        \\    }
+        \\    return s;
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    const nc_start = std.mem.indexOf(u8, out, "fn narrow_init_const") orelse return error.MissingNc;
+    const nr_start = std.mem.indexOf(u8, out, "fn narrow_init_rt") orelse return error.MissingNr;
+
+    try testing.expect(std.mem.indexOf(u8, out[nc_start..nr_start], "for (0..4) |_|") != null);
+    try testing.expect(std.mem.indexOf(u8, out[nc_start..nr_start], "256") == null);
+    try testing.expect(std.mem.indexOf(u8, out[nr_start..], "for (0..n) |_|") != null);
+    try testing.expect(std.mem.indexOf(u8, out[nr_start..], "256") == null);
+}
+
+test "phase2 (R2-3): dropped do-while cond and speculative typeof/static_assert keep discards" {
+    const out = try translateSnippet(testing.allocator,
+        \\int do_noreturn_param(int a, int b) {
+        \\    do {
+        \\        return a;
+        \\    } while (b);
+        \\}
+        \\int do_noreturn_var(int a) {
+        \\    int v = 0;
+        \\    do {
+        \\        return a;
+        \\    } while (v++);
+        \\}
+        \\int do_const_zero_typeof(int a, int b) {
+        \\    do {
+        \\        a += 1;
+        \\    } while (sizeof(__typeof__(b)) - sizeof(__typeof__(b)));
+        \\    return a;
+        \\}
+        \\int typeof_fallback_unused(int a, int b) {
+        \\    __typeof__(({ int t = b; __asm__(""); t; })) y = a;
+        \\    return y;
+        \\}
+        \\int static_assert_fallback_unused(int a, int b) {
+        \\    _Static_assert(sizeof(({ (void)b; __asm__(""); 1; })) > 0, "ok");
+        \\    return a;
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    const dp_start = std.mem.indexOf(u8, out, "fn do_noreturn_param") orelse return error.MissingDp;
+    const dv_start = std.mem.indexOf(u8, out, "fn do_noreturn_var") orelse return error.MissingDv;
+    const dz_start = std.mem.indexOf(u8, out, "fn do_const_zero_typeof") orelse return error.MissingDz;
+    const tf_start = std.mem.indexOf(u8, out, "fn typeof_fallback_unused") orelse return error.MissingTf;
+    const sa_start = std.mem.indexOf(u8, out, "fn static_assert_fallback_unused") orelse return error.MissingSa;
+
+    // `b` is only mentioned in unreachable `while (b)` -> MUST keep `_ = b;`.
+    try testing.expect(std.mem.indexOf(u8, out[dp_start..dv_start], "_ = b;") != null);
+    // `v` is only mutated in unreachable `while (v++)` -> MUST keep `_ = &v;`.
+    try testing.expect(std.mem.indexOf(u8, out[dv_start..dz_start], "_ = &v;") != null);
+    // `b` is only mentioned in folded zero `while (...)` -> MUST keep `_ = b;`.
+    try testing.expect(std.mem.indexOf(u8, out[dz_start..tf_start], "_ = b;") != null);
+    // Speculative `__typeof__(({ int t = b; __asm__(""); t; }))` fails and falls back to `c_int` -> MUST keep `_ = b;`.
+    try testing.expect(std.mem.indexOf(u8, out[tf_start..sa_start], "_ = b;") != null);
+    // Speculative `_Static_assert` fails after touching `b` -> MUST roll back and keep `_ = b;`.
+    try testing.expect(std.mem.indexOf(u8, out[sa_start..], "_ = b;") != null);
+}
+
+test "phase2 (R2-4 & R2-5): stmt_expr noreturn goto and C23 switch unused label before decl" {
+    const out_stmt = try translateSnippet(testing.allocator,
+        \\int stmt_expr_goto(int a) {
+        \\    int x = ({
+        \\        if (a) { goto cleanup; }
+        \\        goto cleanup;
+        \\        1;
+        \\    });
+        \\    return x;
+        \\cleanup:
+        \\    return 0;
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(out_stmt);
+
+    // Must not emit unreachable `break :blk` after `break :cleanup;`.
+    try testing.expect(std.mem.indexOf(u8, out_stmt, "break :cleanup;") != null);
+    try testing.expect(std.mem.indexOf(u8, out_stmt, "break :blk") == null);
+
+    const out_c23 = try translateSnippet(testing.allocator,
+        \\int c23_switch_label_decl(int k) {
+        \\    switch (k) {
+        \\        case 1:
+        \\        unused:
+        \\            int x = 1;
+        \\            return x;
+        \\        default:
+        \\        unused2:
+        \\            int y = 2;
+        \\            return y;
+        \\    }
+        \\}
+    , .{ .idiomatic = true, .c_standard = "c23" });
+    defer testing.allocator.free(out_c23);
+
+    try testing.expect(std.mem.indexOf(u8, out_c23, "const x: c_int = 1;") != null);
+    try testing.expect(std.mem.indexOf(u8, out_c23, "const y: c_int = 2;") != null);
+}

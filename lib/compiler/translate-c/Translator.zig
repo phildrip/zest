@@ -11,6 +11,7 @@ const TokenIndex = Tree.TokenIndex;
 const QualType = aro.QualType;
 const Type = aro.TypeStore.Type;
 
+const Analysis = @import("Analysis.zig");
 const ast = @import("ast.zig");
 const ZigNode = ast.Node;
 const ZigTag = ZigNode.Tag;
@@ -156,6 +157,10 @@ wip_var_inits: std.AutoHashMapUnmanaged(Node.Index, void) = .empty,
 /// macros (e.g. `#define CHAR_BIT __CHAR_BIT__` in `<limits.h>`). Only
 /// populated in idiomatic mode so referenced predefined macros are retained.
 retained_builtin_macros: std.StringHashMapUnmanaged(void) = .empty,
+
+/// Per-function Aro AST usage and structured-`goto` analysis for the function
+/// currently being translated (saved/restored around nested `transFnDecl` calls).
+fn_analysis: ?*const Analysis = null,
 
 pub fn getMangle(t: *Translator) u32 {
     t.mangle_count += 1;
@@ -907,7 +912,15 @@ fn transFnDecl(t: *Translator, scope: *Scope, function: Node.Function, decl_node
     }
 
     // actual function definition with body
-    const body_stmt = function.body.?.get(t.tree).compound_stmt;
+    const body_node = function.body.?;
+    const body_stmt = body_node.get(t.tree).compound_stmt;
+
+    var analysis = try Analysis.analyze(t.gpa, t.tree, t.comp, body_node);
+    defer analysis.deinit(t.gpa);
+    const prev_analysis = t.fn_analysis;
+    t.fn_analysis = &analysis;
+    defer t.fn_analysis = prev_analysis;
+
     var block_scope = try Scope.Block.init(t, &t.global_scope.base, false);
     block_scope.return_type = func_ty.return_type;
     defer block_scope.deinit();
@@ -922,7 +935,16 @@ fn transFnDecl(t: *Translator, scope: *Scope, function: Node.Function, decl_node
             return t.addTopLevelDecl(fn_name, proto_node);
         };
 
-        const is_const = param_info.qt.@"const";
+        // In idiomatic mode, omit the `arg_x` mutable shadow copy whenever the
+        // parameter is never mutated, never address-taken, and not `volatile`.
+        const is_const = blk: {
+            if (param_info.qt.@"const") break :blk true;
+            if (!t.idiomatic) break :blk false;
+            if (param_info.qt.@"volatile") break :blk false;
+            const param_node = param_info.node.unpack() orelse break :blk false;
+            const info = analysis.getVarInfo(param_node);
+            break :blk !info.isMutated() and !info.addr_taken;
+        };
 
         const mangled_param_name = try block_scope.makeMangledName(param_name);
         param.name = mangled_param_name;
@@ -935,12 +957,19 @@ fn transFnDecl(t: *Translator, scope: *Scope, function: Node.Function, decl_node
             const redecl_node = try ZigTag.arg_redecl.create(t.arena, .{ .actual = mangled_param_name, .mangled = arg_name });
             try block_scope.statements.append(t.gpa, redecl_node);
         }
-        try block_scope.discardVariable(mangled_param_name);
+        if (t.idiomatic) {
+            try block_scope.discardVariableOpts(mangled_param_name, .{
+                .take_addr = !is_const,
+                .needs_mutation = !is_const,
+            });
+        } else {
+            try block_scope.discardVariable(mangled_param_name);
+        }
 
         param_id += 1;
     }
 
-    t.transCompoundStmtInline(body_stmt, &block_scope) catch |err| switch (err) {
+    t.transCompoundStmtInline(body_node, body_stmt, &block_scope) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
         error.SelfReferential => unreachable,
         error.UnsupportedTranslation,
@@ -1054,9 +1083,25 @@ fn transVarDecl(t: *Translator, scope: *Scope, variable: Node.Variable, decl_nod
         try t.warn(scope, variable.name_tok, "TODO {s} linkage ignored", .{@tagName(linkage)});
     }
 
+    // In idiomatic mode, infer `const` for initialized automatic/register locals
+    // that are never mutated, never address-taken, and not `volatile` or
+    // self-referential. Local `static`/`extern` variables stay wrapped `var`s.
+    if (!toplevel and t.idiomatic and !is_const and !self_referential and variable.initializer != null and
+        (variable.storage_class == .auto or variable.storage_class == .register) and
+        !variable.thread_local and !variable.qt.@"volatile")
+    {
+        if (t.fn_analysis) |analysis| {
+            const info = analysis.getVarInfo(decl_node);
+            if (!info.isMutated() and !info.addr_taken) {
+                is_const = true;
+            }
+        }
+    }
+
+    const final_is_const = is_const and !self_referential;
     var node = try ZigTag.var_decl.create(t.arena, .{
         .is_pub = toplevel,
-        .is_const = is_const and !self_referential,
+        .is_const = final_is_const,
         .is_extern = is_extern,
         .is_export = toplevel and variable.storage_class == .auto and linkage == .strong,
         .is_threadlocal = variable.thread_local,
@@ -1089,7 +1134,20 @@ fn transVarDecl(t: *Translator, scope: *Scope, variable: Node.Variable, decl_nod
             });
             try scope.appendNode(assign);
         }
-        try bs.discardVariable(name);
+        if (t.idiomatic) {
+            // `wrapped_local` (`static`/`extern` local) is itself a `const` struct
+            // binding, so any reference to `static_local_x.x` satisfies Zig's usage check.
+            const needs_mut = !use_base_name and !final_is_const;
+            try bs.discardVariableOpts(name, .{
+                .take_addr = needs_mut,
+                .needs_mutation = needs_mut,
+            });
+            if (self_referential) {
+                bs.base.skipVariableDiscard(name, true);
+            }
+        } else {
+            try bs.discardVariable(name);
+        }
 
         if (t.tree.attr_map.getAttribute(decl_node, .cleanup)) |attr| {
             const cleanup_func = attr.args.cleanup.function;
@@ -1106,8 +1164,62 @@ fn transVarDecl(t: *Translator, scope: *Scope, variable: Node.Variable, decl_nod
             const deferred_cleanup = try ZigTag.@"defer".create(t.arena, discard);
 
             try bs.statements.append(t.gpa, deferred_cleanup);
+            bs.base.skipVariableDiscard(name, true);
         }
     }
+}
+
+/// Translates a merged split local declaration + immediately-following plain
+/// assignment (`T x; x = rhs;`) directly into `const/var x: T = rhs;`.
+///
+/// The caller has already verified that `decl_node` is an uninitialized plain
+/// non-array, non-volatile, non-static local without `cleanup`, and that
+/// `rhs_expr` does not reference `decl_node`. Mutability excludes `assign_node`
+/// itself so single-assignment locals cleanly become `const`.
+fn transLocalVarDeclMerged(
+    t: *Translator,
+    scope: *Scope,
+    decl_node: Node.Index,
+    assign_node: Node.Index,
+    rhs_expr: Node.Index,
+) TransError!void {
+    const variable = decl_node.get(t.tree).variable;
+    const base_name = t.tree.tokSlice(variable.name_tok);
+    const bs: *Scope.Block = try scope.findBlockScope(t);
+
+    const type_node = try t.transType(scope, variable.qt, variable.name_tok);
+    const raw_init = try t.transExprCoercing(scope, rhs_expr, .used);
+    const init_node = try t.toNonBool(raw_init, variable.qt);
+
+    const name = try bs.makeMangledName(base_name);
+
+    const linkage = t.tree.linkage(decl_node);
+    if (linkage != .strong) {
+        try t.warn(scope, variable.name_tok, "TODO {s} linkage ignored", .{@tagName(linkage)});
+    }
+
+    const is_const = if (t.fn_analysis) |analysis| blk: {
+        const info = analysis.getVarInfo(decl_node);
+        break :blk !info.isMutatedOtherThan(assign_node) and !info.addr_taken;
+    } else false;
+
+    const node = try ZigTag.var_decl.create(t.arena, .{
+        .is_pub = false,
+        .is_const = is_const,
+        .is_extern = false,
+        .is_export = false,
+        .is_threadlocal = false,
+        .linksection_string = if (t.tree.attr_map.getAttribute(decl_node, .section)) |attr| attr.args.section else null,
+        .alignment = t.tree.attr_map.requestedAlignment(decl_node, t.comp) orelse null,
+        .name = name,
+        .type = type_node,
+        .init = init_node,
+    });
+    try scope.appendNode(node);
+    try bs.discardVariableOpts(name, .{
+        .take_addr = !is_const,
+        .needs_mutation = !is_const,
+    });
 }
 
 fn transEnumDecl(t: *Translator, scope: *Scope, enum_qt: QualType) Error!void {
@@ -1196,9 +1308,13 @@ fn transEnumDecl(t: *Translator, scope: *Scope, enum_qt: QualType) Error!void {
 }
 
 fn transStaticAssert(t: *Translator, scope: *Scope, static_assert: Node.StaticAssert) Error!void {
+    const saved_discards = try scope.snapshotDiscards(t.gpa);
+    defer t.gpa.free(saved_discards);
+
     const condition = t.transExpr(scope, static_assert.cond, .used) catch |err| switch (err) {
         error.SelfReferential => unreachable,
         error.UnsupportedTranslation, error.UnsupportedType => {
+            Scope.restoreDiscards(saved_discards);
             return try t.warn(&t.global_scope.base, static_assert.cond.tok(t.tree), "unable to translate _Static_assert condition", .{});
         },
         error.OutOfMemory => |e| return e,
@@ -1372,12 +1488,20 @@ fn transType(t: *Translator, scope: *Scope, qt: QualType, source_loc: TokenIndex
         },
         .typeof => |typeof_ty| {
             if (typeof_ty.expr) |expr| {
+                const saved_discards = try scope.snapshotDiscards(t.gpa);
+                defer t.gpa.free(saved_discards);
+
                 if (t.transExpr(scope, expr, .used)) |node| {
                     return ZigTag.typeof.create(t.arena, node);
                 } else |err| switch (err) {
-                    error.SelfReferential => {},
-                    error.UnsupportedTranslation => {},
-                    error.UnsupportedType => {},
+                    error.SelfReferential,
+                    error.UnsupportedTranslation,
+                    error.UnsupportedType,
+                    => {
+                        // Roll back any variable discards skipped while speculatively
+                        // translating `expr` since we are falling back to `typeof_ty.base`.
+                        Scope.restoreDiscards(saved_discards);
+                    },
                     error.OutOfMemory => return error.OutOfMemory,
                 }
             }
@@ -1731,7 +1855,7 @@ fn signedness(t: *Translator, qt: QualType) ?std.builtin.Signedness {
 fn transStmt(t: *Translator, scope: *Scope, stmt: Node.Index) TransError!ZigNode {
     switch (stmt.get(t.tree)) {
         .compound_stmt => |compound| {
-            return t.transCompoundStmt(scope, compound);
+            return t.transCompoundStmt(scope, stmt, compound);
         },
         .static_assert => |static_assert| {
             try t.transStaticAssert(scope, static_assert);
@@ -1784,7 +1908,26 @@ fn transStmt(t: *Translator, scope: *Scope, stmt: Node.Index) TransError!ZigNode
         .case_stmt, .default_stmt => {
             return t.fail(error.UnsupportedTranslation, stmt.tok(t.tree), "TODO complex switch", .{});
         },
-        .goto_stmt, .computed_goto_stmt, .labeled_stmt => {
+        .goto_stmt => |goto_stmt| {
+            const c_label = t.tree.tokSlice(goto_stmt.label_tok);
+            if (scope.resolveGotoLabel(c_label)) |zig_label| {
+                return ZigTag.break_label.create(t.arena, .{ .label = zig_label });
+            }
+            return t.fail(error.UnsupportedTranslation, goto_stmt.label_tok, "TODO goto", .{});
+        },
+        .labeled_stmt => |labeled_stmt| {
+            // Labels that appear outside direct compound-statement positions
+            // (e.g. inside `if`/`switch`/`while`) can only be safely unwrapped
+            // when the function's goto plan is valid and no `goto` targets them.
+            if (t.fn_analysis) |analysis| {
+                const c_label = t.tree.tokSlice(labeled_stmt.label_tok);
+                if (analysis.goto_plan.valid and !analysis.goto_plan.isTargetedLabel(c_label)) {
+                    return t.transStmt(scope, labeled_stmt.body);
+                }
+            }
+            return t.fail(error.UnsupportedTranslation, stmt.tok(t.tree), "TODO goto", .{});
+        },
+        .computed_goto_stmt => {
             return t.fail(error.UnsupportedTranslation, stmt.tok(t.tree), "TODO goto", .{});
         },
         .asm_stmt => {
@@ -1804,23 +1947,165 @@ fn transStmt(t: *Translator, scope: *Scope, stmt: Node.Index) TransError!ZigNode
     }
 }
 
-fn transCompoundStmtInline(t: *Translator, compound: Node.CompoundStmt, block: *Scope.Block) TransError!void {
-    for (compound.body) |stmt| {
-        const result = try t.transStmt(&block.base, stmt);
+fn transCompoundStmtInline(
+    t: *Translator,
+    compound_node: Node.Index,
+    compound: Node.CompoundStmt,
+    block: *Scope.Block,
+) TransError!void {
+    const spans = if (t.fn_analysis) |analysis|
+        analysis.goto_plan.spansFor(compound_node)
+    else
+        &[_]Analysis.GotoSpan{};
+    var next_span_idx: usize = 0;
+    try t.transCompoundRange(block, compound.body, spans, 0, compound.body.len, &next_span_idx);
+}
+
+/// Recursively emits `body[range_start..range_end)` into `block`, wrapping any
+/// verified forward-`goto` spans in nested Zig labeled blocks `label: { ... }`
+/// and (in idiomatic mode) merging split `T x; x = expr;` pairs within the same
+/// span.
+fn transCompoundRange(
+    t: *Translator,
+    block: *Scope.Block,
+    body: []const Node.Index,
+    spans: []const Analysis.GotoSpan,
+    range_start: usize,
+    range_end: usize,
+    next_span_idx: *usize,
+) TransError!void {
+    const has_valid_goto_plan = if (t.fn_analysis) |a| a.goto_plan.valid else false;
+    var idx = range_start;
+    while (idx < range_end) {
+        if (next_span_idx.* < spans.len and
+            spans[next_span_idx.*].start == idx and
+            spans[next_span_idx.*].end <= range_end)
+        {
+            const span = spans[next_span_idx.*];
+            next_span_idx.* += 1;
+
+            var goto_block = try Scope.Block.init(t, &block.base, false);
+            defer goto_block.deinit();
+            goto_block.label = try goto_block.makeLabelName(span.c_labels[0]);
+            goto_block.goto_c_labels = span.c_labels;
+
+            try t.transCompoundRange(&goto_block, body, spans, span.start, span.end, next_span_idx);
+
+            // Strip the label if every `goto` targeting it was pruned as
+            // unreachable (e.g. after a `return`), avoiding Zig's
+            // `unused block label` compile error.
+            if (!goto_block.goto_label_used) {
+                goto_block.label = null;
+            }
+            const blk_node = try goto_block.complete();
+            if (blk_node.tag() != .empty_block) {
+                try block.statements.append(t.gpa, blk_node);
+                if (blk_node.isNoreturn()) {
+                    while (next_span_idx.* < spans.len and spans[next_span_idx.*].end <= range_end) {
+                        next_span_idx.* += 1;
+                    }
+                    return;
+                }
+            }
+            idx = span.end;
+            continue;
+        }
+
+        // Unwrap any leading stacked `labeled_stmt` headers at `body[idx]`
+        // once all spans ending at `idx` have closed.
+        var cur_stmt = body[idx];
+        if (has_valid_goto_plan) {
+            while (cur_stmt.get(t.tree) == .labeled_stmt) {
+                cur_stmt = cur_stmt.get(t.tree).labeled_stmt.body;
+            }
+        }
+
+        // In idiomatic mode, merge an uninitialized local declaration followed
+        // immediately by a plain assignment (`T x; x = expr;`) when both stay
+        // inside the same goto block and `expr` does not reference `x`.
+        if (t.idiomatic and idx + 1 < range_end and
+            (next_span_idx.* >= spans.len or spans[next_span_idx.*].start != idx + 1))
+        {
+            if (t.matchSplitDeclAssign(cur_stmt, body[idx + 1])) |matched| {
+                try t.transLocalVarDeclMerged(&block.base, matched.var_node, body[idx + 1], matched.rhs);
+                idx += 2;
+                continue;
+            }
+        }
+
+        const result = try t.transStmt(&block.base, cur_stmt);
         switch (result.tag()) {
             .declaration, .empty_block => {},
             else => {
                 try block.statements.append(t.gpa, result);
-                if (result.isNoreturn()) return;
+                if (result.isNoreturn()) {
+                    // Advance past any dead nested spans contained in this range
+                    // so the enclosing caller's span cursor stays synchronized.
+                    while (next_span_idx.* < spans.len and spans[next_span_idx.*].end <= range_end) {
+                        next_span_idx.* += 1;
+                    }
+                    return;
+                }
             },
         }
+        idx += 1;
     }
 }
 
-fn transCompoundStmt(t: *Translator, scope: *Scope, compound: Node.CompoundStmt) TransError!ZigNode {
+const SplitDeclAssign = struct {
+    var_node: Node.Index,
+    rhs: Node.Index,
+};
+
+/// Matches an uninitialized plain local declaration (`T x;`) immediately
+/// followed by a direct assignment (`x = expr;`) where `x` is not referenced in
+/// `expr`, not volatile/const/static/extern/thread_local/array/opaque, and has
+/// no `cleanup` attribute.
+fn matchSplitDeclAssign(t: *Translator, decl_stmt: Node.Index, next_stmt: Node.Index) ?SplitDeclAssign {
+    const var_node = switch (decl_stmt.get(t.tree)) {
+        .variable => decl_stmt,
+        .decl_stmt => |ds| if (ds.decls.len == 1 and ds.decls[0].get(t.tree) == .variable)
+            ds.decls[0]
+        else
+            return null,
+        else => return null,
+    };
+    const variable = var_node.get(t.tree).variable;
+    if (variable.initializer != null) return null;
+    if (variable.storage_class != .auto and variable.storage_class != .register) return null;
+    if (variable.thread_local) return null;
+    if (variable.qt.@"volatile" or variable.qt.@"const") return null;
+    if (variable.qt.is(t.comp, .array)) return null;
+    if (t.typeWasDemotedToOpaque(variable.qt)) return null;
+    if (t.tree.attr_map.getAttribute(var_node, .cleanup) != null) return null;
+
+    // `next_stmt` must be a bare `assign_expr` (never a `labeled_stmt`, so a
+    // `goto` target between decl and assignment is never merged across).
+    const assign = switch (next_stmt.get(t.tree)) {
+        .assign_expr => |b| b,
+        else => return null,
+    };
+    var lhs = assign.lhs;
+    while (lhs.get(t.tree) == .paren_expr) {
+        lhs = lhs.get(t.tree).paren_expr.operand;
+    }
+    const lhs_dr = switch (lhs.get(t.tree)) {
+        .decl_ref_expr => |dr| dr,
+        else => return null,
+    };
+    if (lhs_dr.decl != var_node) return null;
+    if (Analysis.exprReferencesDecl(t.tree, t.comp, assign.rhs, var_node)) return null;
+
+    return .{
+        .var_node = var_node,
+        .rhs = assign.rhs,
+    };
+}
+
+fn transCompoundStmt(t: *Translator, scope: *Scope, compound_node: Node.Index, compound: Node.CompoundStmt) TransError!ZigNode {
     var block_scope = try Scope.Block.init(t, scope, false);
     defer block_scope.deinit();
-    try t.transCompoundStmtInline(compound, &block_scope);
+    try t.transCompoundStmtInline(compound_node, compound, &block_scope);
     return try block_scope.complete();
 }
 
@@ -1852,6 +2137,7 @@ fn maybeBlockify(t: *Translator, scope: *Scope, stmt: Node.Index) TransError!Zig
     switch (stmt.get(t.tree)) {
         .break_stmt,
         .continue_stmt,
+        .goto_stmt,
         .compound_stmt,
         .decl_ref_expr,
         .enumeration_ref,
@@ -1922,10 +2208,32 @@ fn transWhileStmt(t: *Translator, scope: *Scope, while_stmt: Node.WhileStmt) Tra
 }
 
 fn transDoWhileStmt(t: *Translator, scope: *Scope, do_stmt: Node.DoWhileStmt) TransError!ZigNode {
+    if (t.idiomatic and try t.isConstZeroInt(do_stmt.cond)) {
+        // C macro wrappers commonly use `do { ... } while (0)` solely for statement
+        // grouping. Check this BEFORE translating `do_stmt.cond` so dropped
+        // compile-time zero conditions (e.g. `sizeof(__typeof__(x)) - sizeof(...)`)
+        // never prematurely skip variable discards.
+        if (!t.stmtHasUnnestedLoopControl(do_stmt.body, false)) {
+            return switch (do_stmt.body.get(t.tree)) {
+                .compound_stmt => t.transStmt(scope, do_stmt.body),
+                else => t.blockify(scope, do_stmt.body),
+            };
+        }
+    }
+
     var loop_scope: Scope = .{
         .parent = scope,
         .id = .do_loop,
     };
+
+    // Translate the body before `do_stmt.cond`: if the body ends in a noreturn
+    // statement, `if (!cond) break;` is never emitted, so `do_stmt.cond` must
+    // not be translated (avoiding premature discard skipping for variables that
+    // only appear in the unreachable condition).
+    var body_node = try t.transStmt(&loop_scope, do_stmt.body);
+    if (body_node.isNoreturn()) {
+        return ZigTag.while_true.create(t.arena, body_node);
+    }
 
     // if (!cond) break;
     var cond_scope: Scope.Condition = .{
@@ -1936,30 +2244,16 @@ fn transDoWhileStmt(t: *Translator, scope: *Scope, do_stmt: Node.DoWhileStmt) Tr
     };
     defer cond_scope.deinit();
     const cond = try t.transBoolExpr(&cond_scope.base, do_stmt.cond);
-    if (t.idiomatic and (cond.tag() == .false_literal or try t.isConstZeroInt(do_stmt.cond))) {
-        // C macro wrappers commonly use `do { ... } while (0)` solely for statement
-        // grouping. When the body has no unnested `break` or `continue` targeting
-        // this loop, emit a plain lexical block instead of `while (true) { ... break; }`.
-        if (!t.stmtHasUnnestedLoopControl(do_stmt.body, false)) {
-            return switch (do_stmt.body.get(t.tree)) {
-                .compound_stmt => t.transStmt(scope, do_stmt.body),
-                else => t.blockify(scope, do_stmt.body),
-            };
-        }
+    if (cond.tag() == .true_literal) {
+        const wrapped_body = switch (body_node.tag()) {
+            .block, .empty_block, .block_single, .@"if", .@"while", .while_true, .for_range, .@"switch" => body_node,
+            else => try ZigTag.block_single.create(t.arena, body_node),
+        };
+        return ZigTag.while_true.create(t.arena, wrapped_body);
     }
-    const if_not_break = switch (cond.tag()) {
-        .true_literal => {
-            const body_node = try t.maybeBlockify(&loop_scope, do_stmt.body);
-            return ZigTag.while_true.create(t.arena, body_node);
-        },
-        else => try ZigTag.if_not_break.create(t.arena, cond),
-    };
+    const if_not_break = try ZigTag.if_not_break.create(t.arena, cond);
 
-    var body_node = try t.transStmt(&loop_scope, do_stmt.body);
-    if (body_node.isNoreturn()) {
-        // The body node ends in a noreturn statement. Simply put it in a while (true)
-        // in case it contains breaks or continues.
-    } else if (do_stmt.body.get(t.tree) == .compound_stmt) {
+    if (do_stmt.body.get(t.tree) == .compound_stmt) {
         // there's already a block in C, so we'll append our condition to it.
         // c: do {
         // c:   a;
@@ -1991,6 +2285,12 @@ fn transDoWhileStmt(t: *Translator, scope: *Scope, do_stmt: Node.DoWhileStmt) Tr
 }
 
 fn transForStmt(t: *Translator, scope: *Scope, for_stmt: Node.ForStmt) TransError!ZigNode {
+    if (t.idiomatic) {
+        if (try t.tryTransForRange(scope, for_stmt)) |for_range_node| {
+            return for_range_node;
+        }
+    }
+
     var loop_scope: Scope = .{
         .parent = scope,
         .id = .loop,
@@ -2036,6 +2336,345 @@ fn transForStmt(t: *Translator, scope: *Scope, for_stmt: Node.ForStmt) TransErro
     } else {
         return while_node;
     }
+}
+
+/// Attempts to lower a canonical C counting loop `for (T i = start; i < end; step) body`
+/// into a Zig range loop `for (start..end) |i| body` (or `|_|` when `i` is unused in
+/// `body`) without an outer `{ ... }` block wrapper.
+///
+/// Enforces every soundness invariant required for bit-for-bit equivalence with C:
+/// - `i` is a single non-volatile, non-static integer local, neither mutated nor
+///   address-taken inside `body`.
+/// - `step` is `i++`, `++i`, or `i += 1`.
+/// - `end` is provably loop-invariant (either a pure side-effect-free constant or an
+///   immutable, non-address-taken, non-volatile local variable/parameter).
+/// - Range safety: either `start == 0` with an unsigned runtime bound fitting in
+///   `usize` (and never exceeding `maxInt(T)`), or comptime constants with
+///   `0 <= start <= end <= min(maxInt(T), maxInt(usize))` so Zig can never panic on
+///   `start > end` or negative bounds and `i` can never wrap in C.
+/// - Capture type safety: when `i` is referenced in `body`, `T` must be a
+///   pointer-sized unsigned integer (matching Zig's `usize` capture type).
+fn tryTransForRange(t: *Translator, scope: *Scope, for_stmt: Node.ForStmt) TransError!?ZigNode {
+    const analysis = t.fn_analysis orelse return null;
+    const init_stmt = for_stmt.init orelse return null;
+    const cond_expr = for_stmt.cond orelse return null;
+    const incr_expr = for_stmt.incr orelse return null;
+
+    // 1. Single local integer induction variable `T i = start;`.
+    const var_node = switch (init_stmt.get(t.tree)) {
+        .variable => init_stmt,
+        .decl_stmt => |ds| if (ds.decls.len == 1 and ds.decls[0].get(t.tree) == .variable)
+            ds.decls[0]
+        else
+            return null,
+        else => return null,
+    };
+    const variable = var_node.get(t.tree).variable;
+    if (variable.storage_class != .auto and variable.storage_class != .register) return null;
+    if (variable.thread_local or variable.qt.@"volatile" or variable.qt.@"const") return null;
+    if (variable.qt.base(t.comp).type == .atomic) return null;
+    if (!variable.qt.isInt(t.comp) or variable.qt.is(t.comp, .bool)) return null;
+    if (t.tree.attr_map.getAttribute(var_node, .cleanup) != null) return null;
+    const start_expr = variable.initializer orelse return null;
+
+    const i_qt = variable.qt;
+    const ptr_bits = t.comp.target.ptrBitWidth();
+    const max_usize_u64: u64 = if (ptr_bits >= 64)
+        std.math.maxInt(u64)
+    else
+        (@as(u64, 1) << @intCast(ptr_bits)) - 1;
+
+    // 2. Non-negative compile-time `start` fitting in `usize`.
+    const start_val = (try t.constIntValue(start_expr)) orelse return null;
+    const start_u64 = t.nonNegativeConstU64(start_val) orelse return null;
+    if (start_u64 > max_usize_u64) return null;
+
+    // 3. Condition must be `i < end` or `end > i`.
+    var cond_cur = cond_expr;
+    while (true) {
+        switch (cond_cur.get(t.tree)) {
+            .paren_expr => |p| cond_cur = p.operand,
+            .cast => |c| if (c.implicit and (c.kind == .int_to_bool or c.kind == .no_op)) {
+                cond_cur = c.operand;
+            } else break,
+            else => break,
+        }
+    }
+    const end_expr: Node.Index = switch (cond_cur.get(t.tree)) {
+        .less_than_expr => |b| if (t.isForLoopVarExpr(b.lhs, var_node)) b.rhs else return null,
+        .greater_than_expr => |b| if (t.isForLoopVarExpr(b.rhs, var_node)) b.lhs else return null,
+        else => return null,
+    };
+
+    // 4. Increment must be `i++`, `++i`, or `i += 1`.
+    if (!try t.isForUnitIncrement(incr_expr, var_node)) return null;
+
+    // 5. Induction variable must be untouched in `body`; if read, must match `usize`.
+    //    If referenced inside `typeof(i)`, its Zig type must literally be `usize`
+    //    (e.g. `size_t`/`uintptr_t`), not a distinct same-width type like `c_ulong`.
+    const body_usage = Analysis.scanDeclInSubtree(t.tree, t.comp, for_stmt.body, var_node);
+    if (body_usage.mutated or body_usage.addr_taken) return null;
+    if (body_usage.referenced) {
+        if (t.signedness(i_qt) != .unsigned or i_qt.bitSizeof(t.comp) != ptr_bits) return null;
+        if (body_usage.in_typeof and !t.isLiterallyUsizeType(i_qt)) return null;
+    }
+
+    // 6. Verify `end` is loop-invariant, non-negative, >= `start`, and <= maxInt(i_qt).
+    const i_max_val = try aro.Value.maxInt(i_qt, t.comp);
+    const EndBound = union(enum) {
+        constant: struct { expr: Node.Index, val: aro.Value },
+        decl_ref: Node.DeclRef,
+    };
+    const end_bound: EndBound = if (try t.constIntValue(end_expr)) |end_val| blk: {
+        const end_u64 = t.nonNegativeConstU64(end_val) orelse return null;
+        if (end_u64 > max_usize_u64) return null;
+        if (start_u64 > end_u64) return null;
+        if (!end_val.compare(.lte, i_max_val, t.comp)) return null;
+        break :blk .{ .constant = .{ .expr = end_expr, .val = end_val } };
+    } else blk: {
+        if (start_u64 != 0) return null;
+        const end_dr = t.unwrapUnsignedLoopBoundDeclRef(end_expr) orelse return null;
+        if (end_dr.decl == var_node) return null;
+        const end_info = analysis.getVarInfo(end_dr.decl);
+        switch (end_dr.decl.get(t.tree)) {
+            .param => {},
+            .variable => |ev| {
+                if (!end_info.declared_in_fn) return null;
+                if (ev.storage_class != .auto and ev.storage_class != .register) return null;
+                if (ev.thread_local) return null;
+            },
+            else => return null,
+        }
+        if (end_dr.qt.@"volatile") return null;
+        if (end_dr.qt.base(t.comp).type == .atomic) return null;
+        if (!end_dr.qt.isInt(t.comp) or end_dr.qt.is(t.comp, .bool)) return null;
+        if (t.signedness(end_dr.qt) != .unsigned) return null;
+        const end_bits = end_dr.qt.bitSizeof(t.comp);
+        if (end_bits > ptr_bits) return null;
+
+        // Guarantee `end <= maxInt(i_qt)` so the C induction variable cannot wrap.
+        const i_bits = i_qt.bitSizeof(t.comp);
+        if (t.signedness(i_qt) == .unsigned) {
+            if (end_bits > i_bits) return null;
+        } else {
+            if (end_bits >= i_bits) return null;
+        }
+
+        if (end_info.isMutated() or end_info.addr_taken) return null;
+        break :blk .{ .decl_ref = end_dr };
+    };
+
+    // 7. Translate bounds and body without an outer `{ ... }` block wrapper.
+    const start_node = try t.transForRangeConstBound(scope, start_expr, start_val);
+    const end_node = switch (end_bound) {
+        .constant => |c| try t.transForRangeConstBound(scope, c.expr, c.val),
+        .decl_ref => |dr| try t.transDeclRefExpr(scope, dr),
+    };
+
+    var capture_scope = try Scope.Block.init(t, scope, false);
+    defer capture_scope.deinit();
+
+    var capture_name: ?[]const u8 = null;
+    var dummy_discard: ast.Payload.Discard = .{
+        .base = .{ .tag = .discard },
+        .data = .{ .should_skip = false, .take_addr = false, .value = ZigTag.zero_literal.init() },
+    };
+    if (body_usage.referenced) {
+        const i_name = t.tree.tokSlice(variable.name_tok);
+        const mangled_i = try capture_scope.makeMangledName(i_name);
+        capture_name = mangled_i;
+        try capture_scope.variable_discards.putNoClobber(t.gpa, mangled_i, .{
+            .node = &dummy_discard,
+            .needs_mutation = false,
+        });
+    }
+
+    var loop_scope: Scope = .{
+        .parent = &capture_scope.base,
+        .id = .loop,
+    };
+    const body = try t.maybeBlockify(&loop_scope, for_stmt.body);
+    // If every reference to `i` in `body` was dead code pruned after `return`,
+    // emit `|_|` so Zig never rejects an unused loop capture.
+    if (capture_name != null and !dummy_discard.data.should_skip) {
+        capture_name = null;
+    }
+    return try ZigTag.for_range.create(t.arena, .{
+        .start = start_node,
+        .end = end_node,
+        .capture = capture_name,
+        .body = body,
+        .label = null,
+    });
+}
+
+fn nonNegativeConstU64(t: *const Translator, val: aro.Value) ?u64 {
+    if (val.opt_ref == .none) return null;
+    const interned = t.comp.interner.get(val.ref());
+    if (interned != .int) return null;
+    var space: aro.Interner.Tag.Int.BigIntSpace = undefined;
+    const big = interned.toBigInt(&space);
+    if (!big.positive) return null;
+    return big.toInt(u64) catch null;
+}
+
+/// Returns true if `expr` is a direct read of loop induction variable `var_node`,
+/// allowing only parens, implicit `lval_to_rval`/`no_op`, and non-narrowing
+/// implicit integer promotions/conversions.
+fn isForLoopVarExpr(t: *const Translator, expr: Node.Index, var_node: Node.Index) bool {
+    var cur = expr;
+    while (true) {
+        switch (cur.get(t.tree)) {
+            .paren_expr => |p| cur = p.operand,
+            .cast => |c| switch (c.kind) {
+                .lval_to_rval, .no_op => cur = c.operand,
+                .int_cast => {
+                    if (!c.implicit) return false;
+                    const src_qt = c.operand.qt(t.tree);
+                    if (!src_qt.isInt(t.comp) or src_qt.is(t.comp, .bool)) return false;
+                    if (src_qt.bitSizeof(t.comp) > c.qt.bitSizeof(t.comp)) return false;
+                    cur = c.operand;
+                },
+                else => return false,
+            },
+            .decl_ref_expr => |dr| return dr.decl == var_node,
+            else => return false,
+        }
+    }
+}
+
+/// Peels parens, implicit `lval_to_rval`/`no_op`, and value-preserving unsigned
+/// widening casts to extract a direct `decl_ref_expr` for a runtime `for` bound.
+/// Never peels signed-to-unsigned or narrowing casts.
+fn unwrapUnsignedLoopBoundDeclRef(t: *Translator, expr: Node.Index) ?Node.DeclRef {
+    var cur = expr;
+    while (true) {
+        switch (cur.get(t.tree)) {
+            .paren_expr => |p| cur = p.operand,
+            .cast => |c| switch (c.kind) {
+                .lval_to_rval, .no_op => cur = c.operand,
+                .int_cast => {
+                    if (!c.implicit) return null;
+                    const src_qt = c.operand.qt(t.tree);
+                    if (!src_qt.isInt(t.comp) or src_qt.is(t.comp, .bool)) return null;
+                    if (t.signedness(src_qt) != .unsigned) return null;
+                    if (src_qt.bitSizeof(t.comp) > c.qt.bitSizeof(t.comp)) return null;
+                    cur = c.operand;
+                },
+                else => return null,
+            },
+            .decl_ref_expr => |dr| return dr,
+            else => return null,
+        }
+    }
+}
+
+/// Returns true if `incr_expr` is `i++`, `++i`, or `i += 1` targeting `var_node`.
+fn isForUnitIncrement(t: *const Translator, incr_expr: Node.Index, var_node: Node.Index) Error!bool {
+    var cur = incr_expr;
+    while (true) {
+        switch (cur.get(t.tree)) {
+            .paren_expr => |p| cur = p.operand,
+            .cast => |c| if (c.implicit and c.kind == .to_void) {
+                cur = c.operand;
+            } else break,
+            else => break,
+        }
+    }
+    switch (cur.get(t.tree)) {
+        .pre_inc_expr, .post_inc_expr => |u| {
+            var op = u.operand;
+            while (op.get(t.tree) == .paren_expr) op = op.get(t.tree).paren_expr.operand;
+            return op.get(t.tree) == .decl_ref_expr and op.get(t.tree).decl_ref_expr.decl == var_node;
+        },
+        .add_assign_expr => |b| {
+            var lhs = b.lhs;
+            while (lhs.get(t.tree) == .paren_expr) lhs = lhs.get(t.tree).paren_expr.operand;
+            if (lhs.get(t.tree) != .decl_ref_expr or lhs.get(t.tree).decl_ref_expr.decl != var_node) return false;
+
+            var rhs = b.rhs;
+            while (true) {
+                switch (rhs.get(t.tree)) {
+                    .paren_expr => |p| rhs = p.operand,
+                    .cast => |c| if (c.implicit and (c.kind == .int_cast or c.kind == .no_op)) {
+                        rhs = c.operand;
+                    } else break,
+                    else => break,
+                }
+            }
+            const add_b = switch (rhs.get(t.tree)) {
+                .add_expr => |ab| ab,
+                else => return false,
+            };
+            var dummy = add_b.lhs;
+            while (true) {
+                switch (dummy.get(t.tree)) {
+                    .paren_expr => |p| dummy = p.operand,
+                    .cast => |c| if (c.implicit and (c.kind == .lval_to_rval or c.kind == .no_op or c.kind == .int_cast)) {
+                        dummy = c.operand;
+                    } else break,
+                    else => break,
+                }
+            }
+            if (dummy.get(t.tree) != .compound_assign_dummy_expr) return false;
+
+            const step_val = (try t.constIntValue(add_b.rhs)) orelse return false;
+            return (t.nonNegativeConstU64(step_val) orelse return false) == 1;
+        },
+        else => return false,
+    }
+}
+
+/// Returns true iff `qt` translates directly to Zig's `usize` type (via
+/// `builtin_typedef_map`, e.g. `size_t` / `uintptr_t` or a typedef alias to
+/// one), as opposed to a distinct same-width C integer type like `c_ulong`.
+fn isLiterallyUsizeType(t: *const Translator, qt: QualType) bool {
+    var cur = qt;
+    while (true) {
+        switch (cur._index) {
+            .invalid, .auto_type, .c23_auto, .declarator_combine => return false,
+            else => {},
+        }
+        switch (cur.type(t.comp)) {
+            .typedef => |td| {
+                const td_name = td.name.lookup(t.comp);
+                if (builtin_typedef_map.get(td_name)) |builtin| {
+                    return mem.eql(u8, builtin, "usize");
+                }
+                cur = td.base;
+            },
+            .typeof => |ty| cur = ty.base,
+            else => return false,
+        }
+    }
+}
+
+fn transForRangeConstBound(t: *Translator, scope: *Scope, expr: Node.Index, val: aro.Value) TransError!ZigNode {
+    var cur = expr;
+    while (true) {
+        switch (cur.get(t.tree)) {
+            .paren_expr => |p| cur = p.operand,
+            .cast => |c| if (c.implicit and (c.kind == .no_op or c.kind == .lval_to_rval or c.kind == .int_cast)) {
+                cur = c.operand;
+            } else break,
+            .int_literal => {
+                // Only preserve the raw literal token if its value equals the
+                // evaluated `val`: an implicit narrowing `int_cast` (such as
+                // `unsigned char i = 256` -> `0`) changes the numeric value.
+                if (t.tree.value_map.get(cur)) |lit_val| {
+                    if (lit_val.opt_ref != .none and
+                        t.comp.interner.get(lit_val.ref()) == .int and
+                        lit_val.compare(.eq, val, t.comp))
+                    {
+                        return t.transIntLiteral(scope, cur, .used, .no_as);
+                    }
+                }
+                break;
+            },
+            else => break,
+        }
+    }
+    return t.createIntNode(val);
 }
 
 fn transSwitch(t: *Translator, scope: *Scope, switch_stmt: Node.SwitchStmt) TransError!ZigNode {
@@ -2205,9 +2844,13 @@ fn transSwitchProngStmtInline(
                     else => break,
                 };
                 const result = try t.transStmt(&block.base, sub);
-                assert(result.tag() != .declaration);
-                try block.statements.append(t.gpa, result);
-                if (result.isNoreturn()) return;
+                switch (result.tag()) {
+                    .declaration, .empty_block => {},
+                    else => {
+                        try block.statements.append(t.gpa, result);
+                        if (result.isNoreturn()) return;
+                    },
+                }
             },
             .default_stmt => |default_stmt| {
                 var sub = default_stmt.body;
@@ -2217,9 +2860,13 @@ fn transSwitchProngStmtInline(
                     else => break,
                 };
                 const result = try t.transStmt(&block.base, sub);
-                assert(result.tag() != .declaration);
-                try block.statements.append(t.gpa, result);
-                if (result.isNoreturn()) return;
+                switch (result.tag()) {
+                    .declaration, .empty_block => {},
+                    else => {
+                        try block.statements.append(t.gpa, result);
+                        if (result.isNoreturn()) return;
+                    },
+                }
             },
             else => {
                 const result = try t.transStmt(&block.base, stmt);
@@ -2274,7 +2921,11 @@ fn transExpr(t: *Translator, scope: *Scope, expr: Node.Index, used: ResultUsed) 
         .cast => |cast| return t.maybeTransCastExpr(scope, cast, cast.qt, used, .with_as),
         .decl_ref_expr => |decl_ref| try t.transDeclRefExpr(scope, decl_ref),
         .enumeration_ref => |enum_ref| try t.transDeclRefExpr(scope, enum_ref),
-        .addr_of_expr => |addr_of_expr| try ZigTag.address_of.create(t.arena, try t.transExpr(scope, addr_of_expr.operand, .used)),
+        .addr_of_expr => |addr_of_expr| addr_res: {
+            const inner = try t.transExpr(scope, addr_of_expr.operand, .used);
+            t.markLvalueMutated(scope, addr_of_expr.operand);
+            break :addr_res try ZigTag.address_of.create(t.arena, inner);
+        },
         .deref_expr => |deref_expr| res: {
             if (t.typeWasDemotedToOpaque(qt))
                 return t.fail(error.UnsupportedTranslation, deref_expr.op_tok, "cannot dereference opaque type", .{});
@@ -2745,6 +3396,7 @@ fn transCastExpr(
             }
 
             const sub_expr_node = try t.transExpr(scope, cast.operand, .used);
+            t.markLvalueMutated(scope, cast.operand);
             const ref = try ZigTag.address_of.create(t.arena, sub_expr_node);
             const align_cast = try ZigTag.align_cast.create(t.arena, ref);
             break :array_to_pointer try ZigTag.ptr_cast.create(t.arena, align_cast);
@@ -2949,8 +3601,20 @@ fn transDeclRefExpr(t: *Translator, scope: *Scope, decl_ref: Node.DeclRef) Trans
         break :blk identifier;
     };
 
-    scope.skipVariableDiscard(mangled_name);
+    scope.skipVariableDiscard(mangled_name, false);
     return ref_expr;
+}
+
+/// Notifies `scope` that the local variable or parameter rooted at `expr` has
+/// been mutated or had its address taken in emitted Zig code, allowing its
+/// deferred `_ = &x;` discard to be elided in idiomatic mode.
+fn markLvalueMutated(t: *const Translator, scope: *Scope, expr: Node.Index) void {
+    if (!t.idiomatic) return;
+    const dr = Analysis.findLvalueRootDecl(t.tree, t.comp, expr) orelse return;
+    const name = t.tree.tokSlice(dr.name_tok);
+    if (scope.getAlias(name)) |mangled_name| {
+        scope.skipVariableDiscard(mangled_name, true);
+    }
 }
 
 fn transBinExpr(t: *Translator, scope: *Scope, bin: Node.Binary, op_id: ZigTag) TransError!ZigNode {
@@ -3189,6 +3853,7 @@ fn transAssignExpr(t: *Translator, scope: *Scope, bin: Node.Binary, used: Result
         const rhs = try t.transExprCoercing(scope, bin.rhs, .used);
 
         const lhs_qt = bin.lhs.qt(t.tree);
+        t.markLvalueMutated(scope, bin.lhs);
         return t.createBinOpNode(.assign, lhs, try t.toNonBool(rhs, lhs_qt));
     }
 
@@ -3217,6 +3882,7 @@ fn transAssignExpr(t: *Translator, scope: *Scope, bin: Node.Binary, used: Result
     });
     try block_scope.statements.append(t.gpa, break_node);
 
+    t.markLvalueMutated(scope, bin.lhs);
     return try block_scope.complete();
 }
 
@@ -3230,6 +3896,7 @@ fn transCompoundAssign(
     // without a block
     if (used == .unused) {
         if (try t.transCompoundAssignSimple(scope, null, assign)) |some| {
+            t.markLvalueMutated(scope, assign.lhs);
             return some;
         }
     }
@@ -3268,6 +3935,7 @@ fn transCompoundAssign(
         });
         try block_scope.statements.append(t.gpa, break_node);
     }
+    t.markLvalueMutated(scope, assign.lhs);
     return block_scope.complete();
 }
 
@@ -3342,6 +4010,7 @@ fn transIncDecExpr(
     const one_literal = ZigTag.one_literal.init();
     if (used == .unused) {
         const operand = try t.transExpr(scope, un.operand, .used);
+        t.markLvalueMutated(scope, un.operand);
         return try t.createBinOpNode(op, operand, one_literal);
     }
 
@@ -3384,6 +4053,7 @@ fn transIncDecExpr(
         },
     }
 
+    t.markLvalueMutated(scope, un.operand);
     return try block_scope.complete();
 }
 
@@ -4224,7 +4894,7 @@ fn transStmtExpr(
 ) TransError!ZigNode {
     const compound_stmt = stmt_expr.operand.get(t.tree).compound_stmt;
     if (used == .unused) {
-        return t.transCompoundStmt(scope, compound_stmt);
+        return t.transCompoundStmt(scope, stmt_expr.operand, compound_stmt);
     }
     var block_scope = try Scope.Block.init(t, scope, true);
     defer block_scope.deinit();
@@ -4233,14 +4903,26 @@ fn transStmtExpr(
         const result = try t.transStmt(&block_scope.base, stmt);
         switch (result.tag()) {
             .declaration, .empty_block => {},
-            else => try block_scope.statements.append(t.gpa, result),
+            else => {
+                try block_scope.statements.append(t.gpa, result);
+                if (result.isNoreturn()) {
+                    // Prefix unconditionally transfers control (e.g. `return` or
+                    // `break :cleanup`); strip the unused value-block label and
+                    // skip the unreachable trailing value expression.
+                    block_scope.label = null;
+                    return block_scope.complete();
+                }
+            },
         }
     }
 
     const last_result = try t.transExpr(&block_scope.base, compound_stmt.body[compound_stmt.body.len - 1], .used);
     switch (last_result.tag()) {
         .declaration, .empty_block => {},
-        else => {
+        else => if (last_result.isNoreturn()) {
+            try block_scope.statements.append(t.gpa, last_result);
+            block_scope.label = null;
+        } else {
             const break_node = try ZigTag.break_val.create(t.arena, .{
                 .label = block_scope.label,
                 .val = last_result,
