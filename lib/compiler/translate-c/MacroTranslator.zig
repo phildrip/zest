@@ -886,6 +886,62 @@ fn parseCShiftExpr(mt: *MacroTranslator, scope: *Scope) ParseError!ZigNode {
     }
 }
 
+/// Returns true when `node` is known at macro-translation time to carry an
+/// explicit unsigned integer type (e.g. `@as(c_uint, 2)`, `@as(c_ulong, 2)`,
+/// `__helpers.promoteIntLiteral(c_uint, ...)`, `__helpers.cast(c_uint, ...)`,
+/// bitwise/shift expressions on unsigned operands such as `~0U` or `1U << 31`,
+/// or chained `__helpers.add`/`sub`/`mul` calls with an unsigned operand).
+/// Used so unsigned and mixed-sign macro arithmetic (`UINT_MAX`, `0xffffffffU + 1U`,
+/// `0x80000000U * 2U`, `~0U + 1`, `(__INT_MAX__ * 2U) + (-1)`) evaluates with
+/// C11 usual arithmetic conversions and modulo-2^N wrapping instead of signed
+/// `c_int` overflow or Zig unsigned overflow.
+fn isExplicitUnsignedMacroNode(node: ZigNode) bool {
+    const ty_name: []const u8 = switch (node.tag()) {
+        .as => blk: {
+            const lhs = node.castTag(.as).?.data.lhs;
+            break :blk if (lhs.castTag(.type)) |ty| ty.data else return false;
+        },
+        .helper_call => blk: {
+            const hc = node.castTag(.helper_call).?.data;
+            if (mem.eql(u8, hc.name, "promoteIntLiteral") or mem.eql(u8, hc.name, "cast")) {
+                if (hc.args.len < 1) return false;
+                break :blk if (hc.args[0].castTag(.type)) |ty| ty.data else return false;
+            }
+            if (mem.eql(u8, hc.name, "add") or mem.eql(u8, hc.name, "sub") or
+                mem.eql(u8, hc.name, "mul") or mem.eql(u8, hc.name, "div") or mem.eql(u8, hc.name, "rem"))
+            {
+                return hc.args.len >= 2 and
+                    (isExplicitUnsignedMacroNode(hc.args[0]) or isExplicitUnsignedMacroNode(hc.args[1]));
+            }
+            return false;
+        },
+        .bit_not => return isExplicitUnsignedMacroNode(node.castTag(.bit_not).?.data),
+        .shl => return isExplicitUnsignedMacroNode(node.castTag(.shl).?.data.lhs),
+        .shr => return isExplicitUnsignedMacroNode(node.castTag(.shr).?.data.lhs),
+        .bit_and => {
+            const b = node.castTag(.bit_and).?.data;
+            return isExplicitUnsignedMacroNode(b.lhs) or isExplicitUnsignedMacroNode(b.rhs);
+        },
+        .bit_or => {
+            const b = node.castTag(.bit_or).?.data;
+            return isExplicitUnsignedMacroNode(b.lhs) or isExplicitUnsignedMacroNode(b.rhs);
+        },
+        .bit_xor => {
+            const b = node.castTag(.bit_xor).?.data;
+            return isExplicitUnsignedMacroNode(b.lhs) or isExplicitUnsignedMacroNode(b.rhs);
+        },
+        else => return false,
+    };
+    return mem.eql(u8, ty_name, "c_uint") or
+        mem.eql(u8, ty_name, "c_ulong") or
+        mem.eql(u8, ty_name, "c_ulonglong") or
+        mem.eql(u8, ty_name, "usize") or
+        mem.eql(u8, ty_name, "u8") or
+        mem.eql(u8, ty_name, "u16") or
+        mem.eql(u8, ty_name, "u32") or
+        mem.eql(u8, ty_name, "u64");
+}
+
 fn parseCAddSubExpr(mt: *MacroTranslator, scope: *Scope) ParseError!ZigNode {
     var node = try mt.parseCMulExpr(scope);
     while (true) {
@@ -894,13 +950,27 @@ fn parseCAddSubExpr(mt: *MacroTranslator, scope: *Scope) ParseError!ZigNode {
                 mt.i += 1;
                 const lhs = try mt.macroIntFromBool(node);
                 const rhs = try mt.macroIntFromBool(try mt.parseCMulExpr(scope));
-                node = try ZigTag.add.create(mt.t.arena, .{ .lhs = lhs, .rhs = rhs });
+                // Route through `__helpers.add` whenever either operand is explicitly
+                // unsigned so both mixed-sign (`INT_MAX + 1U`) and wrapping unsigned
+                // (`0xffffffffU + 1U`) additions follow C11 modulo-2^N arithmetic.
+                if (isExplicitUnsignedMacroNode(lhs) or isExplicitUnsignedMacroNode(rhs)) {
+                    node = try mt.t.createHelperCallNode(.add, &.{ lhs, rhs });
+                } else {
+                    node = try ZigTag.add.create(mt.t.arena, .{ .lhs = lhs, .rhs = rhs });
+                }
             },
             .minus => {
                 mt.i += 1;
                 const lhs = try mt.macroIntFromBool(node);
                 const rhs = try mt.macroIntFromBool(try mt.parseCMulExpr(scope));
-                node = try ZigTag.sub.create(mt.t.arena, .{ .lhs = lhs, .rhs = rhs });
+                // Use `__helpers.sub` whenever either operand is explicitly unsigned so
+                // both mixed-sign (`0U - 1`) and wrapping unsigned (`0U - 1U`) macro
+                // subtractions wrap modulo 2^N instead of underflowing in Zig.
+                if (isExplicitUnsignedMacroNode(lhs) or isExplicitUnsignedMacroNode(rhs)) {
+                    node = try mt.t.createHelperCallNode(.sub, &.{ lhs, rhs });
+                } else {
+                    node = try ZigTag.sub.create(mt.t.arena, .{ .lhs = lhs, .rhs = rhs });
+                }
             },
             else => return node,
         }
@@ -927,7 +997,14 @@ fn parseCMulExpr(mt: *MacroTranslator, scope: *Scope) ParseError!ZigNode {
                 }
                 const lhs = try mt.macroIntFromBool(node);
                 const rhs = try mt.macroIntFromBool(try mt.parseCCastExpr(scope));
-                node = try ZigTag.mul.create(mt.t.arena, .{ .lhs = lhs, .rhs = rhs });
+                // Route through `__helpers.mul` whenever either operand is explicitly
+                // unsigned so both mixed-sign (`__INT_MAX__ * 2U`) and wrapping unsigned
+                // (`0x80000000U * 2U`) multiplications wrap modulo 2^N.
+                if (isExplicitUnsignedMacroNode(lhs) or isExplicitUnsignedMacroNode(rhs)) {
+                    node = try mt.t.createHelperCallNode(.mul, &.{ lhs, rhs });
+                } else {
+                    node = try ZigTag.mul.create(mt.t.arena, .{ .lhs = lhs, .rhs = rhs });
+                }
             },
             .slash => {
                 mt.i += 1;

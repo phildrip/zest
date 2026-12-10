@@ -690,6 +690,7 @@ const compile_usage =
     \\  -I[dir]                   Add directory to include search path
     \\  --embed-dir=[dir]         Add directory to embed search path
     \\  -D[macro]=[value]         Define C [macro] to [value] (1 if [value] omitted)
+    \\  -U[macro]                 Undefine C [macro]
     \\  -cflags [flags] --        Set extra flags for the next positional C source files
     \\  -rcflags [flags] --       Set extra flags for the next positional .rc source files
     \\  -rcincludes=[type]        Set the type of includes to use when compiling .rc source files
@@ -1440,6 +1441,10 @@ fn buildOutputType(
                         } });
                     } else if (mem.eql(u8, arg, "-D")) {
                         try cc_argv.appendSlice(arena, &.{ arg, args_iter.nextOrFatal() });
+                    } else if (mem.eql(u8, arg, "-U")) {
+                        // Forward `-U <macro>` to the C preprocessor (and Aro in `zig translate-c`)
+                        // alongside `-D` so callers can undefine predefined target macros such as `-U__SSE__`.
+                        try cc_argv.appendSlice(arena, &.{ arg, args_iter.nextOrFatal() });
                     } else if (mem.eql(u8, arg, "-I")) {
                         try cssan.addIncludePath(arena, &cc_argv, .I, arg, args_iter.nextOrFatal(), false);
                     } else if (mem.cutPrefix(u8, arg, "--embed-dir=")) |rest| {
@@ -1938,6 +1943,9 @@ fn buildOutputType(
                             .name_done = false,
                         } });
                     } else if (mem.startsWith(u8, arg, "-D")) {
+                        try cc_argv.append(arena, arg);
+                    } else if (mem.startsWith(u8, arg, "-U")) {
+                        // Forward joined `-U<macro>` (e.g. `-U__SSE__`) verbatim to cc/translate-c.
                         try cc_argv.append(arena, arg);
                     } else if (mem.cutPrefix(u8, arg, "-I")) |rest| {
                         try cssan.addIncludePath(arena, &cc_argv, .I, arg, rest, true);

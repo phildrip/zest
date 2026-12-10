@@ -4002,3 +4002,526 @@ test "wave2 r2-1: impure comma null_to_pointer downgrades callee param and local
     try testing.expect(std.mem.indexOf(u8, out[p_ac..], "q: *c_int") == null);
     try testing.expect(std.mem.indexOf(u8, out[p_ac..], "side_effect()") != null);
 }
+
+test "wave2b: item 1 - float/f32/f16/f64 literals preserve exact IEEE-754 round-trip precision" {
+    const c_src =
+        \\float dwt_alpha(void) { return -1.586134342f; }
+        \\float dwt_beta(void)  { return -0.052980118f; }
+        \\float dwt_gamma(void) { return  0.882911075f; }
+        \\float dwt_delta(void) { return  0.443506852f; }
+        \\float dwt_k1(void)    { return  1.230174105f; }
+        \\float dwt_k2(void)    { return  1.625732422f; }
+        \\float tiny_f(void)    { return  1.17549435e-38f; }
+        \\float huge_f(void)    { return  3.40282347e+38f; }
+        \\double exact_d(void)  { return  0.12345678901234568; }
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    // Extract each emitted f32 literal and assert exact IEEE-754 u32 bit identity!
+    const cases = [_]struct { fn_name: []const u8, expected: f32 }{
+        .{ .fn_name = "fn dwt_alpha()", .expected = -1.586134342 },
+        .{ .fn_name = "fn dwt_beta()", .expected = -0.052980118 },
+        .{ .fn_name = "fn dwt_gamma()", .expected = 0.882911075 },
+        .{ .fn_name = "fn dwt_delta()", .expected = 0.443506852 },
+        .{ .fn_name = "fn dwt_k1()", .expected = 1.230174105 },
+        .{ .fn_name = "fn dwt_k2()", .expected = 1.625732422 },
+        .{ .fn_name = "fn tiny_f()", .expected = 1.17549435e-38 },
+        .{ .fn_name = "fn huge_f()", .expected = 3.40282347e+38 },
+    };
+    for (cases) |c| {
+        const fn_pos = std.mem.indexOf(u8, out, c.fn_name) orelse return error.MissingFn;
+        const ret_pos = std.mem.indexOfPos(u8, out, fn_pos, "return ") orelse return error.MissingRet;
+        const semi_pos = std.mem.indexOfScalarPos(u8, out, ret_pos, ';') orelse return error.MissingSemi;
+        var expr = std.mem.trim(u8, out[ret_pos + "return ".len .. semi_pos], " \t\r\n");
+        var neg = false;
+        if (std.mem.startsWith(u8, expr, "-")) {
+            neg = true;
+            expr = expr[1..];
+        }
+        if (std.mem.startsWith(u8, expr, "@as(f32, ") and std.mem.endsWith(u8, expr, ")")) {
+            expr = expr["@as(f32, ".len .. expr.len - 1];
+        }
+        const parsed_abs = try std.fmt.parseFloat(f32, expr);
+        const parsed: f32 = if (neg) -parsed_abs else parsed_abs;
+        try testing.expectEqual(@as(u32, @bitCast(c.expected)), @as(u32, @bitCast(parsed)));
+    }
+    // Extreme exponents must NOT produce invalid `e-38.0` or `e38.0` syntax.
+    try testing.expect(std.mem.indexOf(u8, out, "e-38.0") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "e38.0") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "0.12345678901234568") != null);
+}
+
+test "wave2b: item 2 - @intFromBool on compound assigns, ptr arith, shifts, and array indexing" {
+    const c_src =
+        \\int compound_bools(int ok, int changed, int count, int x, int y, int a, int b, int flag) {
+        \\    ok &= (x == y);
+        \\    changed |= (a != b);
+        \\    count += (flag == 0);
+        \\    count -= (x < y);
+        \\    ok ^= (a > b);
+        \\    return ok + changed + count;
+        \\}
+        \\const char *ptr_bool_arith(const char *p, int size, int a, int b) {
+        \\    p += (size-- > 0);
+        \\    p -= (a < b);
+        \\    return p + (a > b);
+        \\}
+        \\int arr_bool_index(const int *dq, int n) {
+        \\    return dq[n > 0];
+        \\}
+        \\int shift_bool_rhs(int x, int a, int b) {
+        \\    x <<= (a > b);
+        \\    return x >> (a == b);
+        \\}
+    ;
+
+    for ([_]bool{ false, true }) |idiomatic| {
+        const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = idiomatic });
+        defer testing.allocator.free(out);
+
+        const p_cb = std.mem.indexOf(u8, out, "fn compound_bools(") orelse return error.MissingCb;
+        const p_pa = std.mem.indexOf(u8, out, "fn ptr_bool_arith(") orelse return error.MissingPa;
+        const p_ai = std.mem.indexOf(u8, out, "fn arr_bool_index(") orelse return error.MissingAi;
+        const p_sb = std.mem.indexOf(u8, out, "fn shift_bool_rhs(") orelse return error.MissingSb;
+
+        const cb_body = out[p_cb..p_pa];
+        const pa_body = out[p_pa..p_ai];
+        const ai_body = out[p_ai..p_sb];
+        const sb_body = out[p_sb..];
+
+        // Compound assigns MUST wrap bool comparisons in `@intFromBool`.
+        try testing.expect(std.mem.indexOf(u8, cb_body, "&= @intFromBool(") != null);
+        try testing.expect(std.mem.indexOf(u8, cb_body, "|= @intFromBool(") != null);
+        try testing.expect(std.mem.indexOf(u8, cb_body, "+= @intFromBool(") != null);
+        try testing.expect(std.mem.indexOf(u8, cb_body, "-= @intFromBool(") != null);
+        try testing.expect(std.mem.indexOf(u8, cb_body, "^= @intFromBool(") != null);
+
+        // Pointer arithmetic with bool MUST use `@intFromBool`, never `@intCast((...) > 0)`.
+        try testing.expect(std.mem.indexOf(u8, pa_body, "@intFromBool(") != null);
+        try testing.expect(std.mem.indexOf(u8, pa_body, "@intCast(") == null);
+
+        // Array indexing with bool MUST use `@intFromBool(n > 0)`.
+        try testing.expect(std.mem.indexOf(u8, ai_body, "@intFromBool(") != null);
+        try testing.expect(std.mem.indexOf(u8, ai_body, "@intCast(") == null);
+
+        // Shift RHS with bool MUST use `@intFromBool`, never `@intCast(a > b)`.
+        try testing.expect(std.mem.indexOf(u8, sb_body, "@intFromBool(") != null);
+        try testing.expect(std.mem.indexOf(u8, sb_body, "@intCast(") == null);
+    }
+}
+
+test "wave2b: item 3 - idiomatic strlen on string literals and embedded NUL" {
+    const c_src =
+        \\typedef unsigned long size_t;
+        \\size_t strlen(const char *s);
+        \\size_t lit_len(void) {
+        \\    return strlen("GUARD_BITS=");
+        \\}
+        \\size_t nul_lit_len(void) {
+        \\    return strlen("a\0b");
+        \\}
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    const p_lit = std.mem.indexOf(u8, out, "fn lit_len(") orelse return error.MissingLitLen;
+    const p_nul = std.mem.indexOf(u8, out, "fn nul_lit_len(") orelse return error.MissingNulLen;
+
+    // Must NOT emit invalid `std.mem.len("GUARD_BITS=")` on `*const [N:0]u8`.
+    try testing.expect(std.mem.indexOf(u8, out[p_lit..p_nul], "std.mem.len(\"GUARD_BITS=\")") == null);
+    try testing.expect(std.mem.indexOf(u8, out[p_lit..p_nul], "\"GUARD_BITS=\".len") != null);
+    // Embedded NUL literal must NOT use `"a\x00b".len` (which would give 3 instead of 1)
+    // and must coerce to `[*c]const u8` before passing to `std.mem.len`.
+    try testing.expect(std.mem.indexOf(u8, out[p_nul..], "\"a\\x00b\".len") == null);
+    try testing.expect(std.mem.indexOf(u8, out[p_nul..], "std.mem.len(\"a\\x00b\")") == null);
+    try testing.expect(std.mem.indexOf(u8, out[p_nul..], "std.mem.len(@as([*c]const u8, \"a\\x00b\"))") != null);
+}
+
+test "wave2b: item 4 - int cast of comparison to unsigned int widens @intFromBool without @bitCast" {
+    const c_src =
+        \\typedef enum { CSP_MODE_0 = 0, CSP_ALPHA_BIT = 4 } WebPEncCSP;
+        \\unsigned int ptr_is_null(const void *ptr) {
+        \\    return (unsigned int)(ptr == (void *)0);
+        \\}
+        \\WebPEncCSP csp_from_cmp(const void *a) {
+        \\    return (WebPEncCSP)(a == (void *)0);
+        \\}
+    ;
+
+    for ([_]bool{ false, true }) |idiomatic| {
+        const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = idiomatic });
+        defer testing.allocator.free(out);
+
+        try testing.expect(std.mem.indexOf(u8, out, "@bitCast(@intFromBool") == null);
+        try testing.expect(std.mem.indexOf(u8, out, "@intFromBool(") != null);
+    }
+}
+
+test "wave2b: item 5 - hoisted memcpy/memmove/memset length gets explicit usize type, never untyped @bitCast" {
+    const c_src =
+        \\typedef unsigned long size_t;
+        \\void *memcpy(void *dst, const void *src, size_t n);
+        \\void *memmove(void *dst, const void *src, size_t n);
+        \\void *memset(void *dst, int c, size_t n);
+        \\void copy_sum(unsigned char *dst, const unsigned char *src) {
+        \\    memcpy(dst, src, 8 + 8);
+        \\    memmove(dst, src, 4 + 4);
+        \\    memset(dst, 0, 2 + 2);
+        \\}
+        \\void copy_var_expr(unsigned char *dst, const unsigned char *src, int a, int b) {
+        \\    memcpy(dst, src, a + b);
+        \\    memset(dst, 0, a + b);
+        \\}
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    // Must NEVER emit untyped `const len = @bitCast(`.
+    try testing.expect(std.mem.indexOf(u8, out, "const len = @bitCast(") == null);
+    // Must NEVER emit naked `@bitCast(@as(c_long,` without result type.
+    try testing.expect(std.mem.indexOf(u8, out, "= @bitCast(@as(c_long,") == null);
+}
+
+test "wave2b: item 6 - array indexing with signed-to-unsigned constant cast never emits 32->64 @bitCast" {
+    const c_src =
+        \\#define MQC_NUMCTXS 19
+        \\#define MQC_CTXNO_UNI 17
+        \\int get_ctx(const int *ctxs) {
+        \\    return ctxs[(unsigned int)(MQC_CTXNO_UNI + 1)] + ctxs[(unsigned int)MQC_CTXNO_UNI];
+        \\}
+        \\int get_arr(void) {
+        \\    int arr[MQC_NUMCTXS] = { 0 };
+        \\    return arr[(unsigned int)(MQC_CTXNO_UNI + 1)];
+        \\}
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    // Must NEVER emit `[@bitCast(@as(c_int, ...))]` (32-bit c_int -> 64-bit usize mismatch).
+    try testing.expect(std.mem.indexOf(u8, out, "[@bitCast(@as(c_int,") == null);
+}
+
+test "wave2b: item 7 - self-referential static local initializes once inside wrapper struct" {
+    const c_src =
+        \\static int init_count = 0;
+        \\static void real_init(void) { init_count++; }
+        \\int webp_dsp_init_pattern(void) {
+        \\    static void (*f_last)(void) = (void (*)(void))&f_last;
+        \\    if (f_last != real_init) {
+        \\        real_init();
+        \\        f_last = real_init;
+        \\    }
+        \\    return init_count;
+        \\}
+    ;
+
+    for ([_]bool{ false, true }) |idiomatic| {
+        const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = idiomatic });
+        defer testing.allocator.free(out);
+
+        // Must NOT emit broken statement assignment to struct type `static_local_f_last = ...`.
+        try testing.expect(std.mem.indexOf(u8, out, "\n    static_local_f_last = ") == null);
+        // Must initialize `var f_last` inside `const static_local_f_last = struct { ... }` with `&f_last`.
+        try testing.expect(std.mem.indexOf(u8, out, "const static_local_f_last = struct {") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "&f_last") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "var f_last: ") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "= undefined;") == null);
+    }
+}
+
+test "wave2b: item 8 - null-guarded conditional ptr arith, &c_ptr[i] allowzero, and local struct const safety" {
+    const c_src =
+        \\typedef unsigned char uint8_t;
+        \\static int import_yuva(const uint8_t *r_ptr, const uint8_t *a_ptr, int has_alpha, int stride) {
+        \\    int sum = r_ptr[0];
+        \\    if (has_alpha) {
+        \\        sum += a_ptr[0];
+        \\        a_ptr += stride;
+        \\    }
+        \\    return sum;
+        \\}
+        \\int import_rgb(const uint8_t *rgb, int has_alpha, int stride) {
+        \\    const uint8_t *const a_ptr = has_alpha ? (rgb + 3) : (const uint8_t *)0;
+        \\    return import_yuva(rgb, a_ptr, has_alpha, stride);
+        \\}
+        \\static int read_elem(const int *p) {
+        \\    return *p;
+        \\}
+        \\int call_with_cptr_elem(int *c_ptr, int idx) {
+        \\    // Force c_ptr to remain [*c] via negative indexing, then pass &c_ptr[idx] (*allowzero).
+        \\    int prev = c_ptr[-1];
+        \\    return prev + read_elem(&c_ptr[idx]);
+        \\}
+        \\typedef struct {
+        \\    int field;
+        \\    int arr[4];
+        \\} Box;
+        \\void mutate_int(int *p);
+        \\int mutate_local_box(void) {
+        \\    Box s = { 0, { 1, 2, 3, 4 } };
+        \\    mutate_int(&0[s.arr]);
+        \\    return s.arr[0];
+        \\}
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    const p_yuva = std.mem.indexOf(u8, out, "fn import_yuva(") orelse return error.MissingYuva;
+    const p_rgb = std.mem.indexOf(u8, out, "fn import_rgb(") orelse return error.MissingRgb;
+    const p_read = std.mem.indexOf(u8, out, "fn read_elem(") orelse return error.MissingRead;
+    const p_call = std.mem.indexOf(u8, out, "fn call_with_cptr_elem(") orelse return error.MissingCall;
+    const p_box = std.mem.indexOf(u8, out, "fn mutate_local_box(") orelse return error.MissingBox;
+
+    // 8a: `import_yuva`'s `a_ptr` receives a nullable `a_ptr` from `import_rgb` (`has_alpha ? ... : NULL`)
+    //     and does `a_ptr += stride` -> MUST NOT be non-nullable `[*]const u8`!
+    try testing.expect(std.mem.indexOf(u8, out[p_yuva..p_rgb], "a_ptr: [*]const u8") == null);
+
+    // 8b: `read_elem` is called with `&c_ptr[idx]` (`*allowzero c_int`) -> MUST NOT be `*const c_int` or `?*const c_int`!
+    try testing.expect(std.mem.indexOf(u8, out[p_read..p_call], "p: *const c_int") == null);
+    try testing.expect(std.mem.indexOf(u8, out[p_read..p_call], "p: ?*const c_int") == null);
+
+    // 8c: `mutate_local_box`'s `s` has `&0[s.arr]` passed to mutable `mutate_int` -> MUST stay `var s`, not `const s`!
+    try testing.expect(std.mem.indexOf(u8, out[p_box..], "const s: Box") == null);
+    try testing.expect(std.mem.indexOf(u8, out[p_box..], "var s: Box") != null);
+}
+
+test "wave2b: item 9 - UINT_MAX / ULONG_MAX / ULLONG_MAX macros use unsigned arithmetic without c_int overflow" {
+    const c_src =
+        \\#define MY_UINT_MAX   (__INT_MAX__ * 2U + 1U)
+        \\#define MY_ULONG_MAX  (__LONG_MAX__ * 2UL + 1UL)
+        \\#define MY_ULLONG_MAX (__LONG_LONG_MAX__ * 2ULL + 1ULL)
+        \\unsigned int get_umax(void) { return MY_UINT_MAX; }
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    // Must NOT emit overflowing `(__INT_MAX__ * @as(c_uint, 2))` directly.
+    try testing.expect(std.mem.indexOf(u8, out, "__INT_MAX__ * @as(c_uint, 2)") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "__LONG_MAX__ * @as(c_ulong, 2)") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "__LONG_LONG_MAX__ * @as(c_ulonglong, 2)") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "MY_UINT_MAX") != null);
+}
+
+test "wave2b: item 10 - __builtin_clz/clzl/clzll and __builtin_ctz/ctzl/ctzll translate cleanly" {
+    const c_src =
+        \\int f_clz(unsigned int x) { return __builtin_clz(x); }
+        \\int f_clzl(unsigned long x) { return __builtin_clzl(x); }
+        \\int f_clzll(unsigned long long x) { return __builtin_clzll(x); }
+        \\int f_ctz(unsigned int x) { return __builtin_ctz(x); }
+        \\int f_ctzl(unsigned long x) { return __builtin_ctzl(x); }
+        \\int f_ctzll(unsigned long long x) { return __builtin_ctzll(x); }
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    try testing.expect(std.mem.indexOf(u8, out, "__builtin.clz(") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "__builtin.clzl(") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "__builtin.clzll(") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "__builtin.ctz(") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "__builtin.ctzl(") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "__builtin.ctzll(") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "TODO implement") == null);
+}
+
+test "wave2b: extra edge cases - default-init null struct field, commuted &idx[c_ptr], unsigned sub wrap" {
+    const c_src =
+        \\#define U_UNDERFLOW (0U - 1U)
+        \\#define CAST_UNDERFLOW ((unsigned int)0 - 1)
+        \\typedef unsigned char uint8_t;
+        \\typedef struct {
+        \\    const uint8_t *r;
+        \\    const uint8_t *a;
+        \\} Pic;
+        \\static int use_alpha(const uint8_t *a, int has_alpha) {
+        \\    if (has_alpha) {
+        \\        a += 1;
+        \\        return a[0];
+        \\    }
+        \\    return 0;
+        \\}
+        \\int init_and_call(const uint8_t *r) {
+        \\    Pic p = { r };
+        \\    return use_alpha(p.a, 0);
+        \\}
+        \\static int read_one(const int *p) { return *p; }
+        \\int call_commuted_allowzero(int *cp, int idx) {
+        \\    return cp[-1] + read_one(&idx[cp]);
+        \\}
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    const p_ua = std.mem.indexOf(u8, out, "fn use_alpha(") orelse return error.MissingUa;
+    const p_ic = std.mem.indexOf(u8, out, "fn init_and_call(") orelse return error.MissingIc;
+    const p_ro = std.mem.indexOf(u8, out, "fn read_one(") orelse return error.MissingRo;
+    const p_ca = std.mem.indexOf(u8, out, "fn call_commuted_allowzero(") orelse return error.MissingCa;
+
+    // `p.a` was default-zero-initialized to NULL -> `use_alpha.a` MUST NOT be `[*]const u8`.
+    try testing.expect(std.mem.indexOf(u8, out[p_ua..p_ic], "a: [*]const u8") == null);
+    // `&idx[cp]` is `*allowzero c_int` -> `read_one.p` MUST stay `[*c]const c_int`.
+    try testing.expect(std.mem.indexOf(u8, out[p_ro..p_ca], "p: *const c_int") == null);
+    try testing.expect(std.mem.indexOf(u8, out[p_ro..p_ca], "p: ?*const c_int") == null);
+    // Unsigned macro subtractions must route through `__helpers.sub` to wrap safely.
+    try testing.expect(std.mem.indexOf(u8, out, "pub const U_UNDERFLOW = __helpers.sub(") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "pub const CAST_UNDERFLOW = __helpers.sub(") != null);
+}
+
+test "wave2b r1: finding 1 - helpers.add/sub/mul handle comptime_float, comptime_int, negative comptime_int, narrow unsigned, negative ptr offset, and ptr - ptr" {
+    const h = std.zig.c_translation.helpers;
+
+    // 1a: comptime_float + unsigned int -> f64 (not c_uint!)
+    const f1 = h.add(1.5, @as(c_uint, 2));
+    try testing.expectEqual(f64, @TypeOf(f1));
+    try testing.expectEqual(@as(f64, 3.5), f1);
+    const f2 = h.add(2.0, @as(c_uint, 2));
+    try testing.expectEqual(f64, @TypeOf(f2));
+    try testing.expectEqual(@as(f64, 4.0), f2);
+
+    // 1b: both comptime_int or comptime_float
+    try testing.expectEqual(@as(comptime_int, 7), h.add(3, 4));
+    try testing.expectEqual(@as(comptime_int, -1), h.sub(3, 4));
+    try testing.expectEqual(@as(comptime_int, 12), h.mul(3, 4));
+    try testing.expectEqual(@as(comptime_float, 3.5), h.add(1.5, 2.0));
+    try testing.expectEqual(@as(comptime_float, 3.5), h.add(1.5, 2));
+
+    // 1c: negative comptime_int + unsigned int wraps modulo 2^N; narrow unsigned promotes to c_int
+    const neg_u = h.add(-1, @as(c_uint, 2));
+    try testing.expectEqual(c_uint, @TypeOf(neg_u));
+    try testing.expectEqual(@as(c_uint, 1), neg_u);
+    const narrow_u = h.add(1, @as(u8, 255));
+    try testing.expectEqual(c_int, @TypeOf(narrow_u));
+    try testing.expectEqual(@as(c_int, 256), narrow_u);
+
+    // 1d: pointer arithmetic with negative signed offset and ptr - ptr
+    var arr = [_]c_int{ 10, 20, 30, 40 };
+    const p2: [*c]c_int = &arr[2];
+    const p1 = h.add(p2, @as(c_int, -1));
+    try testing.expectEqual(@as(c_int, 20), p1.*);
+    const p3 = h.sub(p2, @as(c_int, -1));
+    try testing.expectEqual(@as(c_int, 40), p3.*);
+    const diff = h.sub(@as([*c]c_int, &arr[3]), @as([*c]c_int, &arr[1]));
+    try testing.expectEqual(isize, @TypeOf(diff));
+    try testing.expectEqual(@as(isize, 2), diff);
+}
+
+test "wave2b r1: finding 2 - unsigned macro add/mul wrap and recursive unsigned detection (~0U, chains)" {
+    const c_src =
+        \\#define U_ADD_WRAP (0xffffffffU + 1U)
+        \\#define U_MUL_WRAP (0x80000000U * 2U)
+        \\#define BITNOT_WRAP (~0U + 1)
+        \\#define CHAIN_MIX ((__INT_MAX__ * 2U) + (-1))
+        \\#define SHL_UNSIGNED ((1U << 31) + 1)
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    try testing.expect(std.mem.indexOf(u8, out, "pub const U_ADD_WRAP = __helpers.add(") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "pub const U_MUL_WRAP = __helpers.mul(") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "pub const BITNOT_WRAP = __helpers.add(") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "pub const CHAIN_MIX = __helpers.add(") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "pub const SHL_UNSIGNED = __helpers.add(") != null);
+}
+
+test "wave2b r1: finding 3 - canExprYieldNull does NOT short-circuit pointer-shape compatibility at call sites" {
+    const c_src =
+        \\static int take_many(int *p) {
+        \\    return p ? p[0] : 0;
+        \\}
+        \\static int take_single(const int *p) {
+        \\    return p ? *p : 0;
+        \\}
+        \\static char take_single_char(const char *p) {
+        \\    return p ? *p : 0;
+        \\}
+        \\int caller(int cond, int x, const int *arr) {
+        \\    int a = take_many(cond ? &x : (int *)0);
+        \\    int b = take_single(cond ? (arr + 1) : (const int *)0);
+        \\    char c = take_single_char(cond ? "abc" : (char *)0);
+        \\    return a + b + (int)c;
+        \\}
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    const p_tm = std.mem.indexOf(u8, out, "fn take_many(") orelse return error.MissingTm;
+    const p_ts = std.mem.indexOf(u8, out, "fn take_single(") orelse return error.MissingTs;
+    const p_tc = std.mem.indexOf(u8, out, "fn take_single_char(") orelse return error.MissingTc;
+    const p_cl = std.mem.indexOf(u8, out, "fn caller(") orelse return error.MissingCl;
+
+    // `take_many` receives `cond ? &x : NULL` (`?*c_int`) -> MUST downgrade to `[*c]c_int` (never `?[*]c_int`).
+    try testing.expect(std.mem.indexOf(u8, out[p_tm..p_ts], "p: ?[*]c_int") == null);
+    try testing.expect(std.mem.indexOf(u8, out[p_tm..p_ts], "p: [*c]c_int") != null);
+    // `take_single` receives `cond ? arr + 1 : NULL` -> MUST downgrade to `[*c]const c_int` (never `?*const c_int`).
+    try testing.expect(std.mem.indexOf(u8, out[p_ts..p_tc], "p: ?*const c_int") == null);
+    try testing.expect(std.mem.indexOf(u8, out[p_ts..p_tc], "p: [*c]const c_int") != null);
+    // `take_single_char` receives `cond ? "abc" : NULL` (`?*const [3:0]u8`) -> MUST downgrade to `[*c]const u8` (never `?*const u8`).
+    try testing.expect(std.mem.indexOf(u8, out[p_tc..p_cl], "p: ?*const u8") == null);
+    try testing.expect(std.mem.indexOf(u8, out[p_tc..p_cl], "p: [*c]const u8") != null);
+}
+
+test "wave2b r1: finding 4 - nullable [*c]T local is NOT treated as provably sliceable for non-optional []T" {
+    const c_src =
+        \\typedef unsigned char uint8_t;
+        \\typedef unsigned long size_t;
+        \\static int sum_bytes(const uint8_t *p, size_t n) {
+        \\    int acc = 0;
+        \\    for (size_t i = 0; i < n; ++i) acc += p[i];
+        \\    return acc;
+        \\}
+        \\int caller(const uint8_t *src, size_t n, int has_alpha) {
+        \\    const uint8_t *a = has_alpha ? (src + 3) : (const uint8_t *)0;
+        \\    return sum_bytes(a, has_alpha ? n : 0);
+        \\}
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    const p_sb = std.mem.indexOf(u8, out, "fn sum_bytes(") orelse return error.MissingSb;
+    const p_cl = std.mem.indexOf(u8, out, "fn caller(") orelse return error.MissingCl;
+
+    // `sum_bytes` receives nullable `a` (`has_alpha ? src + 3 : NULL`) -> MUST NOT stay non-optional `[]const u8` or `[*]const u8`!
+    try testing.expect(std.mem.indexOf(u8, out[p_sb..p_cl], "p: []const u8") == null);
+    try testing.expect(std.mem.indexOf(u8, out[p_sb..p_cl], "p: [*]const u8") == null);
+}
+
+test "wave2b r1: finding 5 - parenthesized &(arr)[i] refines to *T while explicit &((const int *)arr)[i] stays [*c]" {
+    const c_src =
+        \\static int read_single_paren(const int *p) {
+        \\    return *p;
+        \\}
+        \\static int read_single_explicit(const int *p) {
+        \\    return *p;
+        \\}
+        \\int caller(int i) {
+        \\    const int arr[4] = { 10, 20, 30, 40 };
+        \\    int a = read_single_paren(&(arr)[i]);
+        \\    int b = read_single_explicit(&((const int *)arr)[i]);
+        \\    return a + b;
+        \\}
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    const p_rp = std.mem.indexOf(u8, out, "fn read_single_paren(") orelse return error.MissingRp;
+    const p_re = std.mem.indexOf(u8, out, "fn read_single_explicit(") orelse return error.MissingRe;
+    const p_cl = std.mem.indexOf(u8, out, "fn caller(") orelse return error.MissingCl;
+
+    // `&(arr)[i]` unwraps in `transArrayAccess` to `&arr[i]` (`*const c_int`), NOT `*allowzero`.
+    try testing.expect(std.mem.indexOf(u8, out[p_rp..p_re], "p: *const c_int") != null);
+    // `&((const int *)arr)[i]` preserves the explicit cast (`@as([*c]const c_int, ...)[i]` -> `*allowzero`),
+    // so `read_single_explicit` MUST stay `[*c]const c_int` to compile cleanly in Zig.
+    try testing.expect(std.mem.indexOf(u8, out[p_re..p_cl], "p: [*c]const c_int") != null);
+}

@@ -273,27 +273,42 @@ pub fn findLvalueRootDecl(
             .paren_expr => |u| cur = u.operand,
             .member_access_expr => |ma| cur = ma.base,
             .array_access_expr => |aa| {
-                // Peel parens on `aa.base` to check whether this subscript
-                // indexes a local array (via Aro's implicit `array_to_pointer`
-                // decay) or a local vector, vs. a pointer variable.
-                var base = aa.base;
-                while (base.get(tree) == .paren_expr) {
-                    base = base.get(tree).paren_expr.operand;
-                }
-                switch (base.get(tree)) {
-                    .cast => |c| if (c.kind == .array_to_pointer) {
-                        cur = c.operand;
-                        continue;
-                    } else return null,
-                    else => {
-                        const base_qt = base.qt(tree);
-                        if (base_qt.is(comp, .vector) or base_qt.is(comp, .array)) {
-                            cur = base;
-                            continue;
+                // Peel parens and no-op casts on `aa.base` (and handle commuted
+                // `i[arr]` indexing via `aa.index`) to check whether this
+                // subscript indexes a local array (via Aro's implicit
+                // `array_to_pointer` decay) or a local vector, vs. a pointer.
+                const sub_sides = [2]Node.Index{ aa.base, aa.index };
+                var matched_side: ?Node.Index = null;
+                for (sub_sides) |side_init| {
+                    var side = side_init;
+                    while (true) {
+                        switch (side.get(tree)) {
+                            .paren_expr => |p| side = p.operand,
+                            .cast => |c| if (c.kind == .no_op) {
+                                side = c.operand;
+                            } else break,
+                            else => break,
                         }
-                        return null;
-                    },
+                    }
+                    switch (side.get(tree)) {
+                        .cast => |c| if (c.kind == .array_to_pointer) {
+                            matched_side = c.operand;
+                            break;
+                        },
+                        else => {
+                            const side_qt = side.qt(tree);
+                            if (side_qt.is(comp, .vector) or side_qt.is(comp, .array)) {
+                                matched_side = side;
+                                break;
+                            }
+                        },
+                    }
                 }
+                if (matched_side) |next| {
+                    cur = next;
+                    continue;
+                }
+                return null;
             },
             .cast => |c| switch (c.kind) {
                 .no_op, .array_to_pointer => cur = c.operand,
@@ -1799,6 +1814,46 @@ pub fn mayYieldNullPointerExpr(tree: *const Tree, comp: *const aro.Compilation, 
                 .int_to_pointer => return isSideEffectFreeConstExpr(tree, c.operand) and isZeroIntConst(tree, comp, c.operand),
                 .no_op, .bitcast => cur = c.operand,
                 else => return false,
+            },
+            else => return false,
+        }
+    }
+}
+
+/// Returns true if evaluating `expr` can possibly yield a null pointer on any
+/// execution path — including ternary expressions (`has_alpha ? p + 3 : NULL`),
+/// GNU binary conditionals (`p ?: NULL`), comma expressions, assignments, and
+/// `_Generic` selections — in addition to direct null pointer constants.
+///
+/// Distinct from `mayYieldNullPointerExpr` (which checks unconditional null
+/// constants for `p == NULL` detection) so conditional null sources downgrade
+/// non-optional `*T` / `[*]T` / `[]T` destinations without falsely marking
+/// comparisons against a ternary expression as null checks.
+pub fn canExprYieldNull(tree: *const Tree, comp: *const aro.Compilation, expr: Node.Index) bool {
+    var cur = expr;
+    while (true) {
+        switch (cur.get(tree)) {
+            .nullptr_literal => return true,
+            .default_init_expr => |d| return d.qt.isPointer(comp),
+            .paren_expr => |p| cur = p.operand,
+            .cast => |c| switch (c.kind) {
+                .null_to_pointer => return true,
+                .int_to_pointer => return isSideEffectFreeConstExpr(tree, c.operand) and isZeroIntConst(tree, comp, c.operand),
+                .lval_to_rval, .no_op, .bitcast => cur = c.operand,
+                else => return false,
+            },
+            .generic_expr => |g| cur = g.chosen,
+            .generic_association_expr => |g| cur = g.expr,
+            .generic_default_expr => |g| cur = g.expr,
+            .comma_expr => |b| cur = b.rhs,
+            .assign_expr => |b| cur = b.rhs,
+            .cond_expr, .builtin_choose_expr => |c| {
+                return canExprYieldNull(tree, comp, c.then_expr) or canExprYieldNull(tree, comp, c.else_expr);
+            },
+            .binary_cond_expr => |c| {
+                // `a ?: b` evaluates to `a` only when `a` is truthy (non-null),
+                // so only `else_expr` can yield null.
+                return canExprYieldNull(tree, comp, c.else_expr);
             },
             else => return false,
         }
@@ -3708,6 +3763,11 @@ const FlowEdge = struct {
     dst: PtrRef,
 };
 
+const AllowzeroAssign = struct {
+    dst: PtrRef,
+    rhs: Node.Index,
+};
+
 const EqConstraint = struct {
     a: PtrRef,
     b: PtrRef,
@@ -3749,6 +3809,7 @@ const TuWalker = struct {
     fields: std.AutoArrayHashMapUnmanaged(FieldKey, FieldMeta) = .empty,
     fn_order: std.ArrayList(Node.Index) = .empty,
     flows: std.ArrayList(FlowEdge) = .empty,
+    allowzero_assigns: std.ArrayList(AllowzeroAssign) = .empty,
     eq_constraints: std.ArrayList(EqConstraint) = .empty,
     call_sites: std.ArrayList(CallSite) = .empty,
 
@@ -3805,6 +3866,7 @@ const TuWalker = struct {
         w.fields.deinit(w.gpa);
         w.fn_order.deinit(w.gpa);
         w.flows.deinit(w.gpa);
+        w.allowzero_assigns.deinit(w.gpa);
         w.eq_constraints.deinit(w.gpa);
         w.call_sites.deinit(w.gpa);
         w.enum_candidates.deinit(w.gpa);
@@ -4233,6 +4295,14 @@ const TuWalker = struct {
         };
     }
 
+    fn getUsageConst(w: *const TuWalker, ref: PtrRef) ?PtrUsage {
+        return switch (ref) {
+            .param => |p| if (w.params.get(p)) |m| m.usage else null,
+            .local => |l| if (w.locals.get(l)) |m| m.usage else null,
+            .field => |f| if (w.fields.get(f)) |m| m.usage else null,
+        };
+    }
+
     fn unwrapPtrRef(w: *const TuWalker, expr: Node.Index, allow_implicit_bitcast: bool) ?PtrRef {
         var cur = expr;
         while (true) {
@@ -4525,6 +4595,90 @@ const TuWalker = struct {
                 },
                 .binary_cond_expr => |c| {
                     return w.mayYieldSinglePtrExpr(c.cond) or w.mayYieldSinglePtrExpr(c.else_expr);
+                },
+                else => return false,
+            }
+        }
+    }
+
+    /// Returns true if `expr` translates in Zig to a `*allowzero T` pointer —
+    /// specifically taking the address of an element (or member of an element)
+    /// subscripted from a `[*c]T` pointer (`&c_ptr[i]`, `&c_ptr[0]`, `&c_ptr[i].f`).
+    ///
+    /// Zig's `*allowzero T` cannot coerce to `*T`, `?*T`, `[*]T`, `?[*]T`, or
+    /// `[]T`, so any internal helper parameter or refined local/field receiving
+    /// such an expression must stay `.c_ptr` (`[*c]T`).
+    fn mayYieldAllowzeroPtrExpr(w: *const TuWalker, expr: Node.Index) bool {
+        var cur = expr;
+        while (true) {
+            switch (cur.get(w.tree)) {
+                .paren_expr => |p| cur = p.operand,
+                .cast => |c| if (c.kind == .lval_to_rval or c.kind == .no_op) {
+                    cur = c.operand;
+                } else return false,
+                .generic_expr => |g| cur = g.chosen,
+                .generic_association_expr => |g| cur = g.expr,
+                .generic_default_expr => |g| cur = g.expr,
+                .comma_expr => |b| cur = b.rhs,
+                .assign_expr => |b| cur = b.rhs,
+                .cond_expr, .builtin_choose_expr => |c| {
+                    return w.mayYieldAllowzeroPtrExpr(c.then_expr) or w.mayYieldAllowzeroPtrExpr(c.else_expr);
+                },
+                .binary_cond_expr => |c| {
+                    return w.mayYieldAllowzeroPtrExpr(c.cond) or w.mayYieldAllowzeroPtrExpr(c.else_expr);
+                },
+                .addr_of_expr => |u| {
+                    var op = u.operand;
+                    while (true) {
+                        switch (op.get(w.tree)) {
+                            .paren_expr => |p| op = p.operand,
+                            .member_access_expr => |ma| op = ma.base,
+                            .array_access_expr => |aa| {
+                                // Check both `aa.base` and `aa.index` to handle commuted C
+                                // subscripting (`&idx[c_ptr]` as well as `&c_ptr[idx]`).
+                                const sides = [2]Node.Index{ aa.base, aa.index };
+                                var found_array: ?Node.Index = null;
+                                for (sides) |side_init| {
+                                    var side = side_init;
+                                    while (true) {
+                                        switch (side.get(w.tree)) {
+                                            .paren_expr => |p| side = p.operand,
+                                            .cast => |c| if (c.kind == .no_op and c.implicit) {
+                                                side = c.operand;
+                                            } else break,
+                                            else => break,
+                                        }
+                                    }
+                                    // Fixed-size array decay (`&arr[i]`, `&(arr)[i]`) yields `*T`,
+                                    // never `*allowzero T`, unless the array is inside an outer `c_ptr[j]`.
+                                    // Explicit casts such as `&((const int *)arr)[i]` emit `[*c]` in
+                                    // `transArrayAccess`, so they DO yield `*allowzero T` and must not peel.
+                                    if (side.get(w.tree) == .cast and side.get(w.tree).cast.kind == .array_to_pointer) {
+                                        found_array = side.get(w.tree).cast.operand;
+                                        break;
+                                    }
+                                    if (side.qt(w.tree).is(w.comp, .array)) {
+                                        found_array = side;
+                                        break;
+                                    }
+                                    if (w.unwrapPtrRef(side_init, false)) |base_ref| {
+                                        return w.getRefKind(base_ref) == .c_ptr;
+                                    }
+                                    if (side_init.qt(w.tree).isPointer(w.comp)) {
+                                        // Any untracked pointer subscript (`&get_ptr()[i]`, `&(p + k)[i]`)
+                                        // translates with a `[*c]T` base, yielding `*allowzero T`.
+                                        return true;
+                                    }
+                                }
+                                if (found_array) |arr_op| {
+                                    op = arr_op;
+                                    continue;
+                                }
+                                return false;
+                            },
+                            else => return false,
+                        }
+                    }
                 },
                 else => return false,
             }
@@ -5982,6 +6136,9 @@ const TuWalker = struct {
             }
             return;
         }
+        if (canExprYieldNull(w.tree, w.comp, rhs)) {
+            if (w.getUsagePtr(dst_ref)) |u| u.assigned_null = true;
+        }
         if (w.unwrapPtrRef(rhs, false)) |src_ref| {
             if (w.getUsagePtr(src_ref)) |u| u.non_slice_use = true;
             try w.flows.append(w.gpa, .{ .src = src_ref, .dst = dst_ref });
@@ -5993,6 +6150,7 @@ const TuWalker = struct {
         }
         if (w.mayYieldSinglePtrExpr(rhs) or w.isAddrOfSingleObject(rhs)) {
             if (w.getUsagePtr(dst_ref)) |u| u.assigned_single_ptr = true;
+            try w.allowzero_assigns.append(w.gpa, .{ .dst = dst_ref, .rhs = rhs });
         }
         if (!w.isAddrOfSingleObject(rhs)) {
             if (w.getUsagePtr(dst_ref)) |u| u.assigned_from_c_ptr = true;
@@ -6227,7 +6385,7 @@ const TuWalker = struct {
     }
 
     fn isProvablySliceablePtrExpr(w: *const TuWalker, arg_p: Node.Index, callee_p_qt: aro.QualType) bool {
-        if (mayYieldNullPointerExpr(w.tree, w.comp, arg_p)) return false;
+        if (canExprYieldNull(w.tree, w.comp, arg_p)) return false;
         if (w.isAddrOfSingleObject(arg_p)) return false;
 
         var cur = arg_p;
@@ -6247,7 +6405,16 @@ const TuWalker = struct {
 
         if (w.unwrapPtrRef(cur, false)) |ref| {
             return switch (w.getRefKind(ref)) {
-                .slice_ptr, .many_ptr, .c_ptr => true,
+                .slice_ptr, .many_ptr => true,
+                .c_ptr => blk_cp: {
+                    // A `[*c]T` local/param/field known to be nullable (`assigned_null`
+                    // or `null_checked`) must NOT pass into a non-optional `[]T` slice,
+                    // because slicing `null[0..0]` traps in Zig ReleaseSafe.
+                    if (w.getUsageConst(ref)) |u| {
+                        if (u.assigned_null or u.null_checked) break :blk_cp false;
+                    }
+                    break :blk_cp true;
+                },
                 .single_ptr, .opt_single_ptr, .opt_many_ptr, .opt_slice_ptr, .slice_len_omitted => false,
             };
         }
@@ -6540,24 +6707,52 @@ const TuWalker = struct {
             for (w.flows.items) |edge| {
                 const src_k = w.getRefKind(edge.src);
                 const dst_k = w.getRefKind(edge.dst);
-                if (src_k.isSlice()) {
+                // Propagate concrete nullability transitively across flow edges:
+                // a nullable `[*c]T` local (e.g. `const p = cond ? q + 3 : NULL;`)
+                // still coerces at compile time to `*T`/`[*]T` in Zig, but traps
+                // at runtime if null!
+                const src_nullable = src_k == .opt_single_ptr or src_k == .opt_many_ptr or src_k == .opt_slice_ptr or blk_sn: {
+                    const su = w.getUsagePtr(edge.src) orelse break :blk_sn false;
+                    break :blk_sn su.assigned_null or su.null_checked;
+                };
+                if (src_nullable) {
+                    if (w.getUsagePtr(edge.dst)) |du| {
+                        if (!du.assigned_null) {
+                            du.assigned_null = true;
+                            changed = true;
+                        }
+                    }
+                    if (dst_k == .single_ptr or dst_k == .many_ptr or dst_k == .slice_ptr) {
+                        if (w.downgradeRefToOptOrC(edge.dst)) changed = true;
+                    }
+                }
+                const cur_src_k = w.getRefKind(edge.src);
+                const cur_dst_k = w.getRefKind(edge.dst);
+                if (cur_src_k.isSlice()) {
                     w.downgradeRefFromSlice(edge.src);
                     changed = true;
                     continue;
                 }
-                if (dst_k.isSlice()) continue;
-                if (!src_k.coercesTo(dst_k)) {
-                    if (src_k == .opt_single_ptr and dst_k == .single_ptr) {
+                if (cur_dst_k.isSlice()) continue;
+                if (!cur_src_k.coercesTo(cur_dst_k)) {
+                    if (cur_src_k == .opt_single_ptr and cur_dst_k == .single_ptr) {
                         if (w.downgradeRefToOptOrC(edge.dst)) changed = true;
-                    } else if (src_k == .opt_many_ptr and dst_k == .many_ptr) {
+                    } else if (cur_src_k == .opt_many_ptr and cur_dst_k == .many_ptr) {
                         if (w.downgradeRefToOptOrC(edge.dst)) changed = true;
-                    } else if (dst_k == .c_ptr and !src_k.coercesToCPtr()) {
+                    } else if (cur_dst_k == .c_ptr and !cur_src_k.coercesToCPtr()) {
                         if (w.downgradeRefToC(edge.src)) changed = true;
-                    } else if (src_k.coercesToCPtr()) {
+                    } else if (cur_src_k.coercesToCPtr()) {
                         if (w.downgradeRefToC(edge.dst)) changed = true;
                     } else {
                         if (w.downgradeRefToC(edge.src)) changed = true;
                     }
+                }
+            }
+
+            // 5a2. Assignments from `&c_ptr[i]` (`*allowzero T`) must stay `.c_ptr`.
+            for (w.allowzero_assigns.items) |az| {
+                if (w.getRefKind(az.dst) != .c_ptr and w.mayYieldAllowzeroPtrExpr(az.rhs)) {
+                    if (w.downgradeRefToC(az.dst)) changed = true;
                 }
             }
 
@@ -6635,21 +6830,56 @@ const TuWalker = struct {
                     const arg = cs.args[k];
                     const callee_p_ref: PtrRef = .{ .param = callee_ty.params[k].node.unpack().? };
 
-                    if (mayYieldNullPointerExpr(w.tree, w.comp, arg) or w.isOptionalSourceBitcast(arg)) {
+                    if (w.mayYieldAllowzeroPtrExpr(arg)) {
+                        if (w.downgradeRefToC(callee_p_ref)) changed = true;
+                    } else if (canExprYieldNull(w.tree, w.comp, arg) or w.isOptionalSourceBitcast(arg)) {
+                        if (w.getUsagePtr(callee_p_ref)) |cu| {
+                            if (!cu.assigned_null) {
+                                cu.assigned_null = true;
+                                changed = true;
+                            }
+                        }
                         if (dst_k == .single_ptr or dst_k == .many_ptr) {
                             if (w.downgradeRefToOptOrC(callee_p_ref)) changed = true;
                         }
+                        // Do NOT short-circuit pointer-shape checks on conditional null
+                        // expressions: e.g. `cond ? &x : NULL` cannot coerce to `?[*]T`,
+                        // and `cond ? arr + 1 : NULL` / `cond ? "abc" : NULL` cannot
+                        // coerce to `?*T`.
+                        const cur_dst_k = w.getRefKind(callee_p_ref);
+                        if (w.mayYieldSinglePtrExpr(arg) and (cur_dst_k == .many_ptr or cur_dst_k == .opt_many_ptr)) {
+                            if (w.downgradeRefToC(callee_p_ref)) changed = true;
+                        }
+                        if ((w.isStringLiteralArg(arg) or w.isNonSinglePtrExpr(arg)) and (cur_dst_k == .single_ptr or cur_dst_k == .opt_single_ptr)) {
+                            if (w.downgradeRefToC(callee_p_ref)) changed = true;
+                        }
                     } else if (w.unwrapPtrRef(arg, false)) |src_ref| {
                         const src_k = w.getRefKind(src_ref);
+                        const src_nullable = src_k == .opt_single_ptr or src_k == .opt_many_ptr or src_k == .opt_slice_ptr or blk_csn: {
+                            const su = w.getUsagePtr(src_ref) orelse break :blk_csn false;
+                            break :blk_csn su.assigned_null or su.null_checked;
+                        };
+                        if (src_nullable) {
+                            if (w.getUsagePtr(callee_p_ref)) |cu| {
+                                if (!cu.assigned_null) {
+                                    cu.assigned_null = true;
+                                    changed = true;
+                                }
+                            }
+                            if (dst_k == .single_ptr or dst_k == .many_ptr) {
+                                if (w.downgradeRefToOptOrC(callee_p_ref)) changed = true;
+                            }
+                        }
+                        const cur_dst_k = w.getRefKind(callee_p_ref);
                         if (src_k.isSlice()) {
                             w.downgradeRefFromSlice(src_ref);
                             changed = true;
-                        } else if (!src_k.coercesTo(dst_k)) {
-                            if ((src_k == .opt_single_ptr and dst_k == .single_ptr) or
-                                (src_k == .opt_many_ptr and dst_k == .many_ptr))
+                        } else if (!src_k.coercesTo(cur_dst_k)) {
+                            if ((src_k == .opt_single_ptr and cur_dst_k == .single_ptr) or
+                                (src_k == .opt_many_ptr and cur_dst_k == .many_ptr))
                             {
                                 if (w.downgradeRefToOptOrC(callee_p_ref)) changed = true;
-                            } else if (dst_k == .c_ptr and !src_k.coercesToCPtr()) {
+                            } else if (cur_dst_k == .c_ptr and !src_k.coercesToCPtr()) {
                                 if (w.downgradeRefToC(src_ref)) changed = true;
                             } else if (src_k.coercesToCPtr()) {
                                 if (w.downgradeRefToC(callee_p_ref)) changed = true;
