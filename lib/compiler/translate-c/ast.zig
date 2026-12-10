@@ -70,6 +70,8 @@ pub const Node = extern union {
         @"struct",
         @"union",
         @"opaque",
+        /// Native Zig `enum(BackingInt) { ..., _ }`.
+        zig_enum,
         @"comptime",
         @"defer",
         array_init,
@@ -122,6 +124,8 @@ pub const Node = extern union {
 
         /// @intCast(operand)
         int_cast,
+        /// @enumFromInt(operand)
+        enum_from_int,
         /// @constCast(operand)
         const_cast,
         /// @volatileCast(operand)
@@ -193,6 +197,15 @@ pub const Node = extern union {
         trunc,
         /// @floor(operand)
         floor,
+        /// @memcpy(lhs, rhs)
+        memcpy_builtin,
+        /// @memmove(lhs, rhs)
+        memmove_builtin,
+        /// @memset(lhs, rhs)
+        memset_builtin,
+
+        /// std.mem.<fn_name>(args...) or @import("std").mem.<fn_name>(args...)
+        std_mem_call,
 
         /// __helpers.<name>(argshelper_call)
         helper_call,
@@ -319,6 +332,7 @@ pub const Node = extern union {
                 .ptr_from_int,
                 .ptr_cast,
                 .int_cast,
+                .enum_from_int,
                 .const_cast,
                 .volatile_cast,
                 .byte_swap,
@@ -386,6 +400,9 @@ pub const Node = extern union {
                 .rem,
                 .static_assert,
                 .field_builtin,
+                .memcpy_builtin,
+                .memmove_builtin,
+                .memset_builtin,
                 => Payload.BinOp,
 
                 .integer_literal,
@@ -410,6 +427,8 @@ pub const Node = extern union {
                 .var_decl => Payload.VarDecl,
                 .func => Payload.Func,
                 .@"struct", .@"union", .@"opaque" => Payload.Container,
+                .zig_enum => Payload.ZigEnum,
+                .std_mem_call => Payload.StdMemCall,
                 .tuple => Payload.TupleInit,
                 .container_init => Payload.ContainerInit,
                 .container_init_dot => Payload.ContainerInitDot,
@@ -524,6 +543,23 @@ pub const Node = extern union {
             .false_literal,
             .true_literal,
             => return true,
+            .std_mem_call => return std.mem.eql(u8, res.castTag(.std_mem_call).?.data.fn_name, "eql"),
+            .@"if" => {
+                const payload = res.castTag(.@"if").?.data;
+                return payload.then.isBoolRes() and
+                    (if (payload.@"else") |e| e.isBoolRes() else false);
+            },
+            .block => {
+                const payload = res.castTag(.block).?.data;
+                if (payload.label == null or payload.stmts.len == 0) return false;
+                for (payload.stmts[0 .. payload.stmts.len - 1]) |s| {
+                    if (s.tag() != .var_simple) return false;
+                }
+                if (payload.stmts[payload.stmts.len - 1].castTag(.break_val)) |bv| {
+                    return bv.data.val.isBoolRes();
+                }
+                return false;
+            },
             else => return false,
         }
     }
@@ -714,6 +750,8 @@ pub const Payload = struct {
         base: Payload,
         data: struct {
             layout: enum { @"packed", @"extern", none },
+            /// Optional backing integer type for `packed struct(BackingInt)`.
+            backing_type: ?Node = null,
             fields: []Field,
             decls: []Node,
         },
@@ -724,6 +762,37 @@ pub const Payload = struct {
             alignment: ?u32,
             default_value: ?Node,
         };
+    };
+
+    /// Native Zig enum declaration `enum(BackingInt) { a = 0, b = 1, _ }`.
+    /// Non-exhaustive (`is_exhaustive == false`) emits a trailing `_` prong so
+    /// arbitrary C integer bit patterns loaded across an ABI boundary remain
+    /// well-defined in Zig.
+    pub const ZigEnum = struct {
+        base: Payload,
+        data: struct {
+            backing_type: Node,
+            fields: []Field,
+            is_exhaustive: bool,
+        },
+
+        pub const Field = struct {
+            name: []const u8,
+            value: Node,
+        };
+    };
+
+    /// Call to a `std.mem.<fn_name>(args...)` utility (`eql`, `len`).
+    /// When `use_inline_import` is true (because a C symbol shadows `std`),
+    /// renders `@import("std").mem.<fn_name>(args...)` instead of referencing
+    /// the top-level `const std = @import("std");` binding.
+    pub const StdMemCall = struct {
+        base: Payload,
+        data: struct {
+            fn_name: []const u8,
+            args: []const Node,
+            use_inline_import: bool = false,
+        },
     };
 
     pub const TupleInit = struct {
@@ -901,17 +970,18 @@ pub const Payload = struct {
 };
 
 /// Records which translate-c preamble declarations (`__root`, `__builtin`,
-/// `__helpers`) are actually referenced by a translated AST so idiomatic mode
-/// can omit unused boilerplate imports.
+/// `__helpers`, `std`) are actually referenced by a translated AST so idiomatic
+/// mode can omit unused boilerplate imports.
 pub const PreambleUsage = struct {
     root: bool = false,
     builtin: bool = false,
     helpers: bool = false,
+    std: bool = false,
 
-    /// Returns true once all three preamble symbols have been observed, allowing
+    /// Returns true once all preamble symbols have been observed, allowing
     /// the AST walk to terminate early.
     pub inline fn allUsed(self: PreambleUsage) bool {
-        return self.root and self.builtin and self.helpers;
+        return self.root and self.builtin and self.helpers and self.std;
     }
 };
 
@@ -980,6 +1050,11 @@ fn scanPreambleNode(usage: *PreambleUsage, node: Node) void {
             const payload = node.castTag(.helper_call).?.data;
             for (payload.args) |arg| scanPreambleNode(usage, arg);
         },
+        .std_mem_call => {
+            const payload = node.castTag(.std_mem_call).?.data;
+            if (!payload.use_inline_import) usage.std = true;
+            for (payload.args) |arg| scanPreambleNode(usage, arg);
+        },
         .identifier => {
             scanPreambleName(usage, node.castTag(.identifier).?.data);
         },
@@ -1024,6 +1099,7 @@ fn scanPreambleNode(usage: *PreambleUsage, node: Node) void {
         .ptr_from_int,
         .ptr_cast,
         .int_cast,
+        .enum_from_int,
         .const_cast,
         .volatile_cast,
         .byte_swap,
@@ -1095,6 +1171,9 @@ fn scanPreambleNode(usage: *PreambleUsage, node: Node) void {
         .rem,
         .static_assert,
         .field_builtin,
+        .memcpy_builtin,
+        .memmove_builtin,
+        .memset_builtin,
         => {
             const payload: *const Payload.BinOp = @alignCast(@fieldParentPtr("base", node.ptr_otherwise));
             scanPreambleNode(usage, payload.data.lhs);
@@ -1161,11 +1240,17 @@ fn scanPreambleNode(usage: *PreambleUsage, node: Node) void {
         },
         .@"struct", .@"union", .@"opaque" => {
             const payload: *const Payload.Container = @alignCast(@fieldParentPtr("base", node.ptr_otherwise));
+            if (payload.data.backing_type) |bt| scanPreambleNode(usage, bt);
             for (payload.data.fields) |field| {
                 scanPreambleNode(usage, field.type);
                 if (field.default_value) |dv| scanPreambleNode(usage, dv);
             }
             for (payload.data.decls) |decl| scanPreambleNode(usage, decl);
+        },
+        .zig_enum => {
+            const payload = node.castTag(.zig_enum).?.data;
+            scanPreambleNode(usage, payload.backing_type);
+            for (payload.fields) |field| scanPreambleNode(usage, field.value);
         },
         .tuple => {
             for (node.castTag(.tuple).?.data) |elem| scanPreambleNode(usage, elem);
@@ -1736,7 +1821,7 @@ fn renderNode(c: *Context, node: Node) Allocator.Error!NodeIndex {
             _ = try c.addToken(.period, ".");
             return c.addNode(.{
                 .tag = .enum_literal,
-                .main_token = try c.addToken(.identifier, payload),
+                .main_token = try c.addTokenFmt(.identifier, "{f}", .{std.zig.fmtIdFlags(payload, .{ .allow_primitive = true })}),
                 .data = undefined,
             });
         },
@@ -1952,6 +2037,37 @@ fn renderNode(c: *Context, node: Node) Allocator.Error!NodeIndex {
         .int_cast => {
             const payload = node.castTag(.int_cast).?.data;
             return renderBuiltinCall(c, "@intCast", &.{payload});
+        },
+        .enum_from_int => {
+            const payload = node.castTag(.enum_from_int).?.data;
+            return renderBuiltinCall(c, "@fromBackingInt", &.{payload});
+        },
+        .memcpy_builtin => {
+            const payload = node.castTag(.memcpy_builtin).?.data;
+            return renderBuiltinCall(c, "@memcpy", &.{ payload.lhs, payload.rhs });
+        },
+        .memmove_builtin => {
+            const payload = node.castTag(.memmove_builtin).?.data;
+            return renderBuiltinCall(c, "@memmove", &.{ payload.lhs, payload.rhs });
+        },
+        .memset_builtin => {
+            const payload = node.castTag(.memset_builtin).?.data;
+            return renderBuiltinCall(c, "@memset", &.{ payload.lhs, payload.rhs });
+        },
+        .std_mem_call => {
+            const payload = node.castTag(.std_mem_call).?.data;
+            const callee = if (payload.use_inline_import)
+                try renderStdImport(c, &.{ "mem", payload.fn_name })
+            else blk: {
+                const std_ident = try c.addNode(.{
+                    .tag = .identifier,
+                    .main_token = try c.addToken(.identifier, "std"),
+                    .data = undefined,
+                });
+                const mem_access = try renderFieldAccess(c, std_ident, "mem");
+                break :blk try renderFieldAccess(c, mem_access, payload.fn_name);
+            };
+            return renderCall(c, callee, payload.args);
         },
         .const_cast => {
             const payload = node.castTag(.const_cast).?.data;
@@ -2737,6 +2853,7 @@ fn renderNode(c: *Context, node: Node) Allocator.Error!NodeIndex {
             return renderBuiltinCall(c, "@field", &.{ payload.lhs, payload.rhs });
         },
         .@"struct", .@"union", .@"opaque" => return renderContainer(c, node),
+        .zig_enum => return renderZigEnum(c, node),
         .enum_constant => {
             const payload = node.castTag(.enum_constant).?.data;
 
@@ -2808,7 +2925,13 @@ fn renderNode(c: *Context, node: Node) Allocator.Error!NodeIndex {
             }
             _ = try c.addToken(.r_brace, "}");
 
-            if (payload.len < 3) {
+            if (payload.len == 0) {
+                return c.addNode(.{
+                    .tag = .struct_init_dot_two,
+                    .main_token = l_brace,
+                    .data = .{ .opt_node_and_opt_node = .{ .none, .none } },
+                });
+            } else if (payload.len < 3) {
                 return c.addNode(.{
                     .tag = .struct_init_dot_two_comma,
                     .main_token = l_brace,
@@ -2948,6 +3071,13 @@ fn renderContainer(c: *Context, node: Node) !NodeIndex {
     else
         unreachable;
 
+    const backing_expr_opt = if (payload.backing_type) |bt| blk: {
+        _ = try c.addToken(.l_paren, "(");
+        const arg_expr = try renderNode(c, bt);
+        _ = try c.addToken(.r_paren, ")");
+        break :blk arg_expr;
+    } else null;
+
     _ = try c.addToken(.l_brace, "{");
 
     const num_decls = payload.decls.len;
@@ -3021,6 +3151,21 @@ fn renderContainer(c: *Context, node: Node) !NodeIndex {
     };
     _ = try c.addToken(.r_brace, "}");
 
+    if (backing_expr_opt) |backing_expr| {
+        const span = try c.listToSpan(members);
+        return c.addNode(.{
+            .tag = if (trailing) .container_decl_arg_trailing else .container_decl_arg,
+            .main_token = kind_tok,
+            .data = .{ .node_and_extra = .{
+                backing_expr,
+                try c.addExtra(NodeSubRange{
+                    .start = span.start,
+                    .end = span.end,
+                }),
+            } },
+        });
+    }
+
     if (total_members == 0) {
         return c.addNode(.{
             .tag = .container_decl_two,
@@ -3046,6 +3191,75 @@ fn renderContainer(c: *Context, node: Node) !NodeIndex {
             .data = .{ .extra_range = span },
         });
     }
+}
+
+/// Renders a native Zig enum (`enum(BackingInt) { field = val, ..., _ }`)
+/// using Zig's `.container_decl_arg_trailing` and `.container_field_init` AST
+/// encoding (where `type_expr` holds the field identifier token so Zig's
+/// `Render.zig` converts it to a non-tuple enum tag).
+fn renderZigEnum(c: *Context, node: Node) !NodeIndex {
+    const payload = node.castTag(.zig_enum).?.data;
+    const enum_tok = try c.addToken(.keyword_enum, "enum");
+    _ = try c.addToken(.l_paren, "(");
+    const backing = try renderNode(c, payload.backing_type);
+    _ = try c.addToken(.r_paren, ")");
+    _ = try c.addToken(.l_brace, "{");
+
+    const extra_non_exhaustive: usize = if (payload.is_exhaustive) 0 else 1;
+    const total_members = payload.fields.len + extra_non_exhaustive;
+    const members = try c.gpa.alloc(NodeIndex, total_members);
+    defer c.gpa.free(members);
+
+    for (payload.fields, 0..) |field, i| {
+        const name_tok = try c.addTokenFmt(.identifier, "{f}", .{std.zig.fmtIdFlags(field.name, .{ .allow_primitive = true })});
+        const name_ident = try c.addNode(.{
+            .tag = .identifier,
+            .main_token = name_tok,
+            .data = undefined,
+        });
+        _ = try c.addToken(.equal, "=");
+        const val_expr = try renderNode(c, field.value);
+        members[i] = try c.addNode(.{
+            .tag = .container_field_init,
+            .main_token = name_tok,
+            .data = .{ .node_and_opt_node = .{
+                name_ident,
+                val_expr.toOptional(),
+            } },
+        });
+        _ = try c.addToken(.comma, ",");
+    }
+    if (!payload.is_exhaustive) {
+        const underscore_tok = try c.addToken(.identifier, "_");
+        const underscore_ident = try c.addNode(.{
+            .tag = .identifier,
+            .main_token = underscore_tok,
+            .data = undefined,
+        });
+        members[payload.fields.len] = try c.addNode(.{
+            .tag = .container_field_init,
+            .main_token = underscore_tok,
+            .data = .{ .node_and_opt_node = .{
+                underscore_ident,
+                .none,
+            } },
+        });
+        _ = try c.addToken(.comma, ",");
+    }
+    _ = try c.addToken(.r_brace, "}");
+
+    const span = try c.listToSpan(members);
+    return c.addNode(.{
+        .tag = .container_decl_arg_trailing,
+        .main_token = enum_tok,
+        .data = .{ .node_and_extra = .{
+            backing,
+            try c.addExtra(NodeSubRange{
+                .start = span.start,
+                .end = span.end,
+            }),
+        } },
+    });
 }
 
 fn renderFieldAccess(c: *Context, lhs: NodeIndex, field_name: []const u8) !NodeIndex {
@@ -3201,6 +3415,12 @@ fn renderNodeGrouped(c: *Context, node: Node) !NodeIndex {
         .div_trunc,
         .rem,
         .int_cast,
+        .enum_from_int,
+        .memcpy_builtin,
+        .memmove_builtin,
+        .memset_builtin,
+        .std_mem_call,
+        .zig_enum,
         .const_cast,
         .volatile_cast,
         .as,

@@ -309,7 +309,7 @@ pub const Root = struct {
         else
             param1_base.qt;
 
-        if (root.container_member_fns_map.getPtr(container_qt)) |members| {
+        if (root.container_member_fns_map.getPtr(container_qt.unqualified())) |members| {
             try members.member_fns.append(root.translator.gpa, func);
         }
     }
@@ -322,7 +322,7 @@ pub const Root = struct {
         defer member_names.deinit(gpa);
         for (root.container_member_fns_map.keys(), root.container_member_fns_map.values()) |container_qt, members| {
             // Get the container name
-            const container_name = root.translator.unnamed_typedefs.get(container_qt) orelse
+            const container_name = root.translator.unnamed_typedefs.get(container_qt.unqualified()) orelse
                 container_qt.getRecord(root.translator.comp).?.name.lookup(root.translator.comp);
             std.debug.assert(container_name.len > 0);
 
@@ -448,7 +448,7 @@ pub fn getAlias(scope: *Scope, name: []const u8) ?[]const u8 {
     };
 }
 
-fn contains(scope: *Scope, name: []const u8) bool {
+pub fn contains(scope: *Scope, name: []const u8) bool {
     return switch (scope.id) {
         .root => @as(*Root, @fieldParentPtr("base", scope)).contains(name),
         .block => @as(*Block, @fieldParentPtr("base", scope)).contains(name),

@@ -4779,14 +4779,23 @@ fn findScalarInitializer(
                 return true;
             }
 
-            if (il.node != .null or index >= struct_ty.fields.len) {
+            // C99 6.7.9p9: unnamed bit-field members do not participate in initialization.
+            var field_idx = index;
+            while (field_idx < struct_ty.fields.len and
+                struct_ty.fields[@intCast(field_idx)].bit_width != .null and
+                struct_ty.fields[@intCast(field_idx)].name_tok == 0)
+            {
+                field_idx += 1;
+            }
+
+            if (il.node != .null or field_idx >= struct_ty.fields.len) {
                 if (!warned_excess.*) try p.err(first_tok, .excess_struct_init, .{});
                 warned_excess.* = true;
                 return true;
             }
 
-            const field = struct_ty.fields[@intCast(index)];
-            const field_il = try il.find(gpa, index);
+            const field = struct_ty.fields[@intCast(field_idx)];
+            const field_il = try il.find(gpa, field_idx);
             if (try p.setInitializerIfEqual(field_il, field.qt, first_tok, res) or
                 try p.findScalarInitializer(
                     field_il,
@@ -4798,7 +4807,13 @@ fn findScalarInitializer(
                     index_list_top + 1,
                 ))
             {
-                const new_index = index + 1;
+                var new_index = field_idx + 1;
+                while (new_index < struct_ty.fields.len and
+                    struct_ty.fields[@intCast(new_index)].bit_width != .null and
+                    struct_ty.fields[@intCast(new_index)].name_tok == 0)
+                {
+                    new_index += 1;
+                }
                 index_list.items[index_list_top] = new_index;
                 index_list.items.len = index_list_top + 1;
                 return new_index >= struct_ty.fields.len;
@@ -4812,16 +4827,25 @@ fn findScalarInitializer(
                 return true;
             }
 
-            if (il.node != .null or il.list.items.len > 1 or
-                (il.list.items.len == 1 and il.list.items[0].index != index))
+            // C99 6.7.9p9: unnamed bit-field members do not participate in initialization.
+            var field_idx = index;
+            while (field_idx < union_ty.fields.len and
+                union_ty.fields[@intCast(field_idx)].bit_width != .null and
+                union_ty.fields[@intCast(field_idx)].name_tok == 0)
+            {
+                field_idx += 1;
+            }
+
+            if (il.node != .null or field_idx >= union_ty.fields.len or il.list.items.len > 1 or
+                (il.list.items.len == 1 and il.list.items[0].index != field_idx))
             {
                 if (!warned_excess.*) try p.err(first_tok, .excess_union_init, .{});
                 warned_excess.* = true;
                 return true;
             }
 
-            const field = union_ty.fields[@intCast(index)];
-            const field_il = try il.find(gpa, index);
+            const field = union_ty.fields[@intCast(field_idx)];
+            const field_il = try il.find(gpa, field_idx);
             if (try p.setInitializerIfEqual(field_il, field.qt, first_tok, res) or
                 try p.findScalarInitializer(
                     field_il,
@@ -4833,7 +4857,13 @@ fn findScalarInitializer(
                     index_list_top + 1,
                 ))
             {
-                const new_index = index + 1;
+                var new_index = field_idx + 1;
+                while (new_index < union_ty.fields.len and
+                    union_ty.fields[@intCast(new_index)].bit_width != .null and
+                    union_ty.fields[@intCast(new_index)].name_tok == 0)
+                {
+                    new_index += 1;
+                }
                 index_list.items[index_list_top] = new_index;
                 index_list.items.len = index_list_top + 1;
             }
@@ -4905,22 +4935,52 @@ fn findBracedInitializer(
         .@"struct" => |struct_ty| {
             if (il.node != .null) return null;
 
-            if (index < struct_ty.fields.len) {
-                index_list.items[0] = index + 1;
+            var field_idx = index;
+            while (field_idx < struct_ty.fields.len and
+                struct_ty.fields[@intCast(field_idx)].bit_width != .null and
+                struct_ty.fields[@intCast(field_idx)].name_tok == 0)
+            {
+                field_idx += 1;
+            }
+
+            if (field_idx < struct_ty.fields.len) {
+                var new_index = field_idx + 1;
+                while (new_index < struct_ty.fields.len and
+                    struct_ty.fields[@intCast(new_index)].bit_width != .null and
+                    struct_ty.fields[@intCast(new_index)].name_tok == 0)
+                {
+                    new_index += 1;
+                }
+                index_list.items[0] = new_index;
                 index_list.items.len = 1;
-                const field_qt = struct_ty.fields[@intCast(index)].qt;
-                return .{ .il = try il.find(gpa, index), .qt = field_qt };
+                const field_qt = struct_ty.fields[@intCast(field_idx)].qt;
+                return .{ .il = try il.find(gpa, field_idx), .qt = field_qt };
             }
         },
         .@"union" => |union_ty| {
             if (il.node != .null) return null;
             if (union_ty.fields.len == 0) return null;
 
-            if (index < union_ty.fields.len) {
-                index_list.items[0] = index + 1;
+            var field_idx = index;
+            while (field_idx < union_ty.fields.len and
+                union_ty.fields[@intCast(field_idx)].bit_width != .null and
+                union_ty.fields[@intCast(field_idx)].name_tok == 0)
+            {
+                field_idx += 1;
+            }
+
+            if (field_idx < union_ty.fields.len) {
+                var new_index = field_idx + 1;
+                while (new_index < union_ty.fields.len and
+                    union_ty.fields[@intCast(new_index)].bit_width != .null and
+                    union_ty.fields[@intCast(new_index)].name_tok == 0)
+                {
+                    new_index += 1;
+                }
+                index_list.items[0] = new_index;
                 index_list.items.len = 1;
-                const field_qt = union_ty.fields[@intCast(index)].qt;
-                return .{ .il = try il.find(gpa, index), .qt = field_qt };
+                const field_qt = union_ty.fields[@intCast(field_idx)].qt;
+                return .{ .il = try il.find(gpa, field_idx), .qt = field_qt };
             }
         },
         else => {

@@ -1333,11 +1333,925 @@ fn zigSignedness(comp: *const aro.Compilation, qt: aro.QualType) ?std.builtin.Si
     };
 }
 
+/// Verified Zig lowering plan for a C `struct` containing bitfields.
+///
+/// Computed strictly from Aro's resolved ABI layout (`record_ty.layout` and
+/// per-field `field.layout.offset_bits`/`size_bits`) on little-endian targets,
+/// then mathematically verified against Zig's `packed struct` / `extern struct`
+/// layout rules so every named field's bit offset, bit width, total struct size,
+/// and struct alignment match C identically.
+pub const BitfieldLayout = struct {
+    pub const Kind = enum {
+        /// Entire struct lowers to `packed struct(u<backing_bits>)`.
+        pure_packed,
+        /// Struct lowers to `extern struct` containing regular fields and
+        /// byte-aligned `_bfN: packed struct(u<W>)` bitfield storage units.
+        mixed_extern,
+    };
+
+    pub const PackedMember = struct {
+        /// Original index in `record_ty.fields`, or `null` for explicit `_padN` padding.
+        field_index: ?u32,
+        /// Bit width in the Zig `packed struct` (1..64 for fields, 1..64 for pads).
+        bit_width: u16,
+        /// True for `i<W>`, false for `u<W>` (always false for pads and bool/unsigned).
+        is_signed: bool,
+        /// True when the original C bitfield had type `_Bool` (width 1, stored as `u1`).
+        is_bool: bool = false,
+    };
+
+    pub const BitfieldGroup = struct {
+        group_idx: u16,
+        backing_bits: u16,
+        byte_offset: u64,
+        align_override: ?u32,
+        members_start: u32,
+        members_len: u32,
+    };
+
+    pub const ExternItem = union(enum) {
+        regular_field: struct {
+            field_index: u32,
+            align_override: ?u32,
+        },
+        bitfield_group: BitfieldGroup,
+        pad_bytes: struct {
+            pad_idx: u16,
+            byte_len: u64,
+        },
+    };
+
+    pub const FieldAccessInfo = struct {
+        /// For `mixed_extern`, index of the enclosing `_bf<group_idx>` field;
+        /// `null` for `pure_packed` or regular non-bitfield fields.
+        group_idx: ?u16 = null,
+        /// True if this field is emitted as a bit-sized integer in a `packed struct`.
+        is_bitfield: bool = false,
+        bit_width: u16 = 0,
+        is_signed: bool = false,
+        is_bool: bool = false,
+    };
+
+    kind: Kind,
+    /// For `pure_packed`, the backing integer width in bits (8, 16, 32, 64, or 128).
+    backing_bits: u16,
+    packed_members: []const PackedMember,
+    extern_items: []const ExternItem,
+    /// Parallel 1-to-1 with `record_ty.fields`.
+    field_info: []const FieldAccessInfo,
+
+    pub fn deinit(self: *BitfieldLayout, gpa: mem.Allocator) void {
+        gpa.free(self.packed_members);
+        gpa.free(self.extern_items);
+        gpa.free(self.field_info);
+        self.* = undefined;
+    }
+};
+
+/// Returns the natural ABI alignment in bytes of Zig's `packed struct(uN)`
+/// backing integer `u<backing_bits>` on `comp.target`, or `null` if that width
+/// does not have a portable power-of-two backing alignment on this target.
+/// Used to verify that Zig's `packed struct(uN)` alignment matches C's ABI.
+fn expectedBackingAlignBytes(comp: *const aro.Compilation, backing_bits: u16) ?u32 {
+    return switch (backing_bits) {
+        8 => 1,
+        16 => 2,
+        32 => 4,
+        64 => if (comp.target.ptrBitWidth() >= 64) 8 else null,
+        128 => if (comp.target.ptrBitWidth() >= 64) 16 else null,
+        else => null,
+    };
+}
+
+/// Returns true if any named field in `record_ty` already uses `candidate_name`.
+fn recordHasFieldName(comp: *const aro.Compilation, record_ty: aro.TypeStore.Type.Record, candidate_name: []const u8) bool {
+    for (record_ty.fields) |f| {
+        if (f.name_tok != 0 and mem.eql(u8, f.name.lookup(comp), candidate_name)) return true;
+    }
+    return false;
+}
+
+/// Advances `*counter` until `<prefix><counter>` does not collide with any
+/// existing C field name in `record_ty.fields`.
+fn nextFreeSynthIndex(comp: *const aro.Compilation, record_ty: aro.TypeStore.Type.Record, comptime prefix: []const u8, counter: *u16) u16 {
+    var buf: [32]u8 = undefined;
+    while (true) {
+        const idx = counter.*;
+        counter.* += 1;
+        const name = std.fmt.bufPrint(&buf, prefix ++ "{d}", .{idx}) catch continue;
+        if (!recordHasFieldName(comp, record_ty, name)) return idx;
+    }
+}
+
+fn alignForwardU64(val: u64, alignment: u64) u64 {
+    std.debug.assert(alignment > 0 and std.math.isPowerOfTwo(alignment));
+    return (val + alignment - 1) & ~(alignment - 1);
+}
+
+fn appendPadMembers(
+    gpa: mem.Allocator,
+    list: *std.ArrayList(BitfieldLayout.PackedMember),
+    gap_bits: u64,
+) mem.Allocator.Error!void {
+    var rem = gap_bits;
+    while (rem > 0) {
+        const chunk: u16 = @intCast(@min(rem, 64));
+        try list.append(gpa, .{
+            .field_index = null,
+            .bit_width = chunk,
+            .is_signed = false,
+            .is_bool = false,
+        });
+        rem -= chunk;
+    }
+}
+
+/// Attempts to construct and mathematically verify a Zig `BitfieldLayout` for a
+/// C `struct` containing bitfields. Returns `null` on big-endian targets,
+/// unsupported field types, misaligned/overlapping layouts, or any simulated
+/// offset/size/alignment mismatch, causing callers to fall back to `opaque {}`.
+/// When `allow_pure_packed` is false (e.g. because C takes `&s->regular_field`
+/// and needs a byte-aligned pointer `*T` rather than a bit-aligned packed field
+/// pointer), skips Case A and verifies Case B (`mixed_extern`) instead.
+pub fn computeBitfieldLayout(
+    gpa: mem.Allocator,
+    comp: *const aro.Compilation,
+    record_ty: aro.TypeStore.Type.Record,
+    allow_pure_packed: bool,
+) mem.Allocator.Error!?BitfieldLayout {
+    if (comp.target.cpu.arch.endian() != .little) return null;
+    const layout = record_ty.layout orelse return null;
+    if (layout.size_bits == 0 or (layout.size_bits % 8) != 0) return null;
+    if (layout.pointer_alignment_bits < 8 or (layout.pointer_alignment_bits % 8) != 0) return null;
+    const ptr_align_bytes: u32 = layout.pointer_alignment_bits / 8;
+    if (!std.math.isPowerOfTwo(ptr_align_bytes)) return null;
+
+    const ActiveField = struct {
+        field_index: u32,
+        is_bitfield: bool,
+        offset_bits: u64,
+        size_bits: u64,
+        is_signed: bool,
+        is_bool: bool,
+        is_plain_int: bool,
+    };
+
+    var active: std.ArrayList(ActiveField) = .empty;
+    defer active.deinit(gpa);
+
+    var any_bitfield = false;
+    var has_named_bitfield = false;
+    for (record_ty.fields, 0..) |field, fi| {
+        if (field.bit_width != .null) {
+            any_bitfield = true;
+            const bw = field.bit_width.unpack().?;
+            // Unnamed bitfields (`uint32_t : 5;` or `: 0;`) have `name_tok == 0`
+            // and `layout.offset_bits == INVALID`; Aro already baked their padding
+            // into subsequent fields' bit offsets, so skip them here.
+            if (field.name_tok == 0 or bw == 0 or field.layout.offset_bits == std.math.maxInt(u64)) {
+                continue;
+            }
+            if (bw > 64) return null;
+            if (field.layout.size_bits != bw) return null;
+            const base_t = field.qt.base(comp).type;
+            if (base_t != .int and base_t != .bool) return null;
+            if (field.qt.@"volatile") return null;
+
+            has_named_bitfield = true;
+            try active.append(gpa, .{
+                .field_index = @intCast(fi),
+                .is_bitfield = true,
+                .offset_bits = field.layout.offset_bits,
+                .size_bits = bw,
+                .is_signed = base_t == .int and zigSignedness(comp, field.qt) == .signed,
+                .is_bool = base_t == .bool,
+                .is_plain_int = true,
+            });
+        } else {
+            if (field.layout.offset_bits == std.math.maxInt(u64)) return null;
+            if (field.layout.size_bits == 0) return null;
+            // Reject flexible arrays or opaque value fields.
+            if (field.qt.get(comp, .array)) |arr| {
+                if (arr.len != .fixed and arr.len != .static) return null;
+            }
+            const base_t = field.qt.base(comp).type;
+            if (base_t != .pointer and isOpaqueOrDemotedType(comp, field.qt, 16)) return null;
+            const is_plain_int = base_t == .int and
+                !field.qt.@"volatile" and
+                (field.layout.size_bits == 8 or field.layout.size_bits == 16 or
+                    field.layout.size_bits == 32 or field.layout.size_bits == 64) and
+                field.qt.bitSizeof(comp) == field.layout.size_bits;
+
+            try active.append(gpa, .{
+                .field_index = @intCast(fi),
+                .is_bitfield = false,
+                .offset_bits = field.layout.offset_bits,
+                .size_bits = field.layout.size_bits,
+                .is_signed = base_t == .int and zigSignedness(comp, field.qt) == .signed,
+                .is_bool = false,
+                .is_plain_int = is_plain_int,
+            });
+        }
+    }
+
+    if (!any_bitfield or !has_named_bitfield) return null;
+
+    // Verify fields are strictly ordered, non-overlapping, and within `size_bits`.
+    var prev_end: u64 = 0;
+    for (active.items) |af| {
+        if (af.offset_bits < prev_end) return null;
+        if (af.offset_bits + af.size_bits > layout.size_bits) return null;
+        prev_end = af.offset_bits + af.size_bits;
+    }
+
+    // ------------------------------------------------------------------------
+    // Case A: Pure `packed struct(uN)` when total size & alignment match uN
+    // and every active field is a plain integer/bitfield.
+    // ------------------------------------------------------------------------
+    case_a: {
+        if (!allow_pure_packed) break :case_a;
+        const backing_bits: u16 = switch (layout.size_bits) {
+            8, 16, 32, 64, 128 => @intCast(layout.size_bits),
+            else => break :case_a,
+        };
+        const backing_align = expectedBackingAlignBytes(comp, backing_bits) orelse break :case_a;
+        if (backing_align != ptr_align_bytes) break :case_a;
+        if (layout.field_alignment_bits != layout.pointer_alignment_bits) break :case_a;
+
+        for (active.items) |af| {
+            if (!af.is_plain_int) break :case_a;
+        }
+
+        var members: std.ArrayList(BitfieldLayout.PackedMember) = .empty;
+        errdefer members.deinit(gpa);
+
+        var cursor: u64 = 0;
+        for (active.items) |af| {
+            if (af.offset_bits > cursor) {
+                try appendPadMembers(gpa, &members, af.offset_bits - cursor);
+            }
+            try members.append(gpa, .{
+                .field_index = af.field_index,
+                .bit_width = @intCast(af.size_bits),
+                .is_signed = af.is_signed,
+                .is_bool = af.is_bool,
+            });
+            cursor = af.offset_bits + af.size_bits;
+        }
+        if (cursor < layout.size_bits) {
+            try appendPadMembers(gpa, &members, layout.size_bits - cursor);
+        }
+
+        // Mathematical verification of exact bit offsets and total width.
+        var verify_bit: u64 = 0;
+        for (members.items) |m| {
+            if (m.field_index) |fi| {
+                const rf = record_ty.fields[fi];
+                if (rf.layout.offset_bits != verify_bit or rf.layout.size_bits != m.bit_width) {
+                    members.deinit(gpa);
+                    break :case_a;
+                }
+            }
+            verify_bit += m.bit_width;
+        }
+        if (verify_bit != layout.size_bits) {
+            members.deinit(gpa);
+            break :case_a;
+        }
+
+        const field_info = try gpa.alloc(BitfieldLayout.FieldAccessInfo, record_ty.fields.len);
+        errdefer gpa.free(field_info);
+        @memset(field_info, .{});
+        for (active.items) |af| {
+            field_info[af.field_index] = .{
+                .group_idx = null,
+                .is_bitfield = af.is_bitfield,
+                .bit_width = @intCast(af.size_bits),
+                .is_signed = af.is_signed,
+                .is_bool = af.is_bool,
+            };
+        }
+
+        return .{
+            .kind = .pure_packed,
+            .backing_bits = backing_bits,
+            .packed_members = try members.toOwnedSlice(gpa),
+            .extern_items = &.{},
+            .field_info = field_info,
+        };
+    }
+
+    // ------------------------------------------------------------------------
+    // Case B: Mixed `extern struct` with byte-aligned `packed struct(uW)` groups
+    // and regular C fields, verified via exact Zig extern-struct simulation.
+    // ------------------------------------------------------------------------
+    var packed_pool: std.ArrayList(BitfieldLayout.PackedMember) = .empty;
+    errdefer packed_pool.deinit(gpa);
+    var items: std.ArrayList(BitfieldLayout.ExternItem) = .empty;
+    errdefer items.deinit(gpa);
+    const field_info = try gpa.alloc(BitfieldLayout.FieldAccessInfo, record_ty.fields.len);
+    errdefer gpa.free(field_info);
+    @memset(field_info, .{});
+
+    var group_count: u16 = 0;
+    var pad_count: u16 = 0;
+    var sim_byte_offset: u64 = 0;
+    var sim_max_align: u32 = 1;
+
+    var idx: usize = 0;
+    while (idx < active.items.len) {
+        const af = active.items[idx];
+        if (!af.is_bitfield) {
+            // Regular field must be byte-aligned and whole-byte sized.
+            if ((af.offset_bits % 8) != 0 or (af.size_bits % 8) != 0) {
+                packed_pool.deinit(gpa);
+                items.deinit(gpa);
+                gpa.free(field_info);
+                return null;
+            }
+            const target_byte = af.offset_bits / 8;
+            const field_size_bytes = af.size_bits / 8;
+            const rf = record_ty.fields[af.field_index];
+            if (rf.qt.sizeof(comp) != field_size_bytes) {
+                packed_pool.deinit(gpa);
+                items.deinit(gpa);
+                gpa.free(field_info);
+                return null;
+            }
+            const nat_align: u32 = @intCast(rf.qt.alignof(comp));
+            if (nat_align == 0 or !std.math.isPowerOfTwo(nat_align)) {
+                packed_pool.deinit(gpa);
+                items.deinit(gpa);
+                gpa.free(field_info);
+                return null;
+            }
+
+            if (target_byte < sim_byte_offset) {
+                packed_pool.deinit(gpa);
+                items.deinit(gpa);
+                gpa.free(field_info);
+                return null;
+            }
+
+            var align_override: ?u32 = null;
+            var eff_align: u32 = nat_align;
+            const nat_placed = alignForwardU64(sim_byte_offset, nat_align);
+            if (nat_placed == target_byte and nat_align <= ptr_align_bytes) {
+                // Naturally aligned.
+            } else if (target_byte < nat_placed or nat_align > ptr_align_bytes) {
+                // Under-aligned field: find largest power-of-two <= min(nat_align, ptr_align_bytes)
+                // that places the field at `target_byte`.
+                var cand: u32 = @min(nat_align, ptr_align_bytes);
+                while (cand > 1) : (cand /= 2) {
+                    if (alignForwardU64(sim_byte_offset, cand) == target_byte) break;
+                }
+                if (alignForwardU64(sim_byte_offset, cand) != target_byte) {
+                    packed_pool.deinit(gpa);
+                    items.deinit(gpa);
+                    gpa.free(field_info);
+                    return null;
+                }
+                align_override = cand;
+                eff_align = cand;
+            } else {
+                // target_byte > nat_placed: emit explicit byte padding.
+                const pad_len = target_byte - sim_byte_offset;
+                const free_pad = nextFreeSynthIndex(comp, record_ty, "_pad_bytes", &pad_count);
+                try items.append(gpa, .{ .pad_bytes = .{ .pad_idx = free_pad, .byte_len = pad_len } });
+                sim_byte_offset += pad_len;
+                if (alignForwardU64(sim_byte_offset, nat_align) != target_byte) {
+                    packed_pool.deinit(gpa);
+                    items.deinit(gpa);
+                    gpa.free(field_info);
+                    return null;
+                }
+            }
+
+            try items.append(gpa, .{ .regular_field = .{
+                .field_index = af.field_index,
+                .align_override = align_override,
+            } });
+            sim_byte_offset = target_byte + field_size_bytes;
+            sim_max_align = @max(sim_max_align, eff_align);
+            idx += 1;
+            continue;
+        }
+
+        // Bitfield run: find maximal prefix starting at `idx` that fits cleanly
+        // in a single byte-aligned `packed struct(u8/u16/u32/u64)` unit.
+        const group_start_bits: u64 = af.offset_bits & ~@as(u64, 7);
+        const group_start_byte = group_start_bits / 8;
+        if (group_start_byte < sim_byte_offset) {
+            packed_pool.deinit(gpa);
+            items.deinit(gpa);
+            gpa.free(field_info);
+            return null;
+        }
+
+        // Collect consecutive bitfields.
+        var run_end = idx + 1;
+        while (run_end < active.items.len and active.items[run_end].is_bitfield) : (run_end += 1) {}
+
+        // Choose a prefix `[idx .. chosen_end)` and backing width `u8/u16/u32/u64`
+        // such that the unit does not overlap the following active field (or struct end).
+        var chosen_end: usize = idx;
+        var chosen_backing: u16 = 0;
+
+        // First try the entire contiguous bitfield run; if it doesn't fit a single
+        // standard width (e.g. 24-bit span), split at the largest byte-aligned boundary.
+        var try_end = run_end;
+        while (try_end > idx) : (try_end -= 1) {
+            // If splitting mid-run, the next bitfield must start on a byte boundary
+            // at or after the chosen unit's end.
+            const next_limit_bits: u64 = if (try_end < active.items.len)
+                active.items[try_end].offset_bits
+            else
+                layout.size_bits;
+            if (try_end < run_end and (next_limit_bits % 8) != 0) continue;
+
+            const last_bf = active.items[try_end - 1];
+            const span_bits = (last_bf.offset_bits + last_bf.size_bits) - group_start_bits;
+            const widths = [_]u16{ 8, 16, 32, 64 };
+            for (widths) |w| {
+                if (w < span_bits) continue;
+                if (expectedBackingAlignBytes(comp, w) == null) continue;
+                if (group_start_bits + w <= next_limit_bits) {
+                    chosen_end = try_end;
+                    chosen_backing = w;
+                    break;
+                }
+            }
+            if (chosen_backing != 0) break;
+        }
+
+        if (chosen_backing == 0) {
+            packed_pool.deinit(gpa);
+            items.deinit(gpa);
+            gpa.free(field_info);
+            return null;
+        }
+
+        const unit_bytes: u64 = chosen_backing / 8;
+        const unit_nat_align = expectedBackingAlignBytes(comp, chosen_backing).?;
+        var unit_align_override: ?u32 = null;
+        var unit_eff_align: u32 = unit_nat_align;
+        const unit_nat_placed = alignForwardU64(sim_byte_offset, unit_nat_align);
+        if (unit_nat_placed == group_start_byte and unit_nat_align <= ptr_align_bytes) {
+            // Naturally aligned.
+        } else if (group_start_byte < unit_nat_placed or unit_nat_align > ptr_align_bytes) {
+            var cand: u32 = @min(unit_nat_align, ptr_align_bytes);
+            while (cand > 1) : (cand /= 2) {
+                if (alignForwardU64(sim_byte_offset, cand) == group_start_byte) break;
+            }
+            if (alignForwardU64(sim_byte_offset, cand) != group_start_byte) {
+                packed_pool.deinit(gpa);
+                items.deinit(gpa);
+                gpa.free(field_info);
+                return null;
+            }
+            unit_align_override = cand;
+            unit_eff_align = cand;
+        } else {
+            const pad_len = group_start_byte - sim_byte_offset;
+            const free_pad = nextFreeSynthIndex(comp, record_ty, "_pad_bytes", &pad_count);
+            try items.append(gpa, .{ .pad_bytes = .{ .pad_idx = free_pad, .byte_len = pad_len } });
+            sim_byte_offset += pad_len;
+            if (alignForwardU64(sim_byte_offset, unit_nat_align) != group_start_byte) {
+                // `group_start_byte` is not a multiple of `unit_nat_align`; clamp alignment.
+                var cand: u32 = @min(unit_nat_align, ptr_align_bytes);
+                while (cand > 1) : (cand /= 2) {
+                    if (alignForwardU64(sim_byte_offset, cand) == group_start_byte) break;
+                }
+                if (alignForwardU64(sim_byte_offset, cand) != group_start_byte) {
+                    packed_pool.deinit(gpa);
+                    items.deinit(gpa);
+                    gpa.free(field_info);
+                    return null;
+                }
+                unit_align_override = cand;
+                unit_eff_align = cand;
+            }
+        }
+
+        const free_group = nextFreeSynthIndex(comp, record_ty, "_bf", &group_count);
+        const members_start: u32 = @intCast(packed_pool.items.len);
+        var rel_bit: u64 = 0;
+        for (active.items[idx..chosen_end]) |bf| {
+            const target_rel = bf.offset_bits - group_start_bits;
+            if (target_rel > rel_bit) {
+                try appendPadMembers(gpa, &packed_pool, target_rel - rel_bit);
+            }
+            try packed_pool.append(gpa, .{
+                .field_index = bf.field_index,
+                .bit_width = @intCast(bf.size_bits),
+                .is_signed = bf.is_signed,
+                .is_bool = bf.is_bool,
+            });
+            field_info[bf.field_index] = .{
+                .group_idx = free_group,
+                .is_bitfield = true,
+                .bit_width = @intCast(bf.size_bits),
+                .is_signed = bf.is_signed,
+                .is_bool = bf.is_bool,
+            };
+            rel_bit = target_rel + bf.size_bits;
+        }
+        if (rel_bit < chosen_backing) {
+            try appendPadMembers(gpa, &packed_pool, chosen_backing - rel_bit);
+        }
+        const members_len: u32 = @intCast(packed_pool.items.len - members_start);
+
+        try items.append(gpa, .{ .bitfield_group = .{
+            .group_idx = free_group,
+            .backing_bits = chosen_backing,
+            .byte_offset = group_start_byte,
+            .align_override = unit_align_override,
+            .members_start = members_start,
+            .members_len = members_len,
+        } });
+        sim_byte_offset = group_start_byte + unit_bytes;
+        sim_max_align = @max(sim_max_align, unit_eff_align);
+        idx = chosen_end;
+    }
+
+    // If overall simulated alignment is smaller than C's pointer alignment
+    // (e.g. `struct { uint32_t a : 4; uint8_t b; }` has align 4 in C), boost
+    // the first item at offset 0 with `align(ptr_align_bytes)`.
+    if (sim_max_align < ptr_align_bytes and items.items.len > 0) {
+        switch (items.items[0]) {
+            .regular_field => |*rf| {
+                if (record_ty.fields[rf.field_index].layout.offset_bits == 0) {
+                    rf.align_override = ptr_align_bytes;
+                    sim_max_align = ptr_align_bytes;
+                }
+            },
+            .bitfield_group => |*bg| {
+                if (bg.byte_offset == 0) {
+                    bg.align_override = ptr_align_bytes;
+                    sim_max_align = ptr_align_bytes;
+                }
+            },
+            .pad_bytes => {},
+        }
+    }
+
+    // Add trailing pad bytes if C struct has tail padding beyond `alignForward(sim_byte_offset, sim_max_align)`.
+    const target_size_bytes = layout.size_bits / 8;
+    if (sim_max_align != ptr_align_bytes) {
+        packed_pool.deinit(gpa);
+        items.deinit(gpa);
+        gpa.free(field_info);
+        return null;
+    }
+    const aligned_end = alignForwardU64(sim_byte_offset, sim_max_align);
+    if (aligned_end < target_size_bytes) {
+        const free_pad = nextFreeSynthIndex(comp, record_ty, "_pad_bytes", &pad_count);
+        try items.append(gpa, .{ .pad_bytes = .{
+            .pad_idx = free_pad,
+            .byte_len = target_size_bytes - sim_byte_offset,
+        } });
+    }
+
+    // Final end-to-end simulation check of Zig's `extern struct` layout!
+    var verify_byte: u64 = 0;
+    var verify_align: u32 = 1;
+    for (items.items) |it| {
+        switch (it) {
+            .regular_field => |rf| {
+                const f = record_ty.fields[rf.field_index];
+                const a: u32 = rf.align_override orelse @intCast(f.qt.alignof(comp));
+                verify_byte = alignForwardU64(verify_byte, a);
+                if (verify_byte * 8 != f.layout.offset_bits) {
+                    packed_pool.deinit(gpa);
+                    items.deinit(gpa);
+                    gpa.free(field_info);
+                    return null;
+                }
+                verify_byte += f.layout.size_bits / 8;
+                verify_align = @max(verify_align, a);
+            },
+            .bitfield_group => |bg| {
+                const a: u32 = bg.align_override orelse expectedBackingAlignBytes(comp, bg.backing_bits).?;
+                verify_byte = alignForwardU64(verify_byte, a);
+                if (verify_byte != bg.byte_offset) {
+                    packed_pool.deinit(gpa);
+                    items.deinit(gpa);
+                    gpa.free(field_info);
+                    return null;
+                }
+                var unit_bit: u64 = 0;
+                for (packed_pool.items[bg.members_start .. bg.members_start + bg.members_len]) |m| {
+                    if (m.field_index) |fi| {
+                        const f = record_ty.fields[fi];
+                        if (verify_byte * 8 + unit_bit != f.layout.offset_bits or m.bit_width != f.layout.size_bits) {
+                            packed_pool.deinit(gpa);
+                            items.deinit(gpa);
+                            gpa.free(field_info);
+                            return null;
+                        }
+                    }
+                    unit_bit += m.bit_width;
+                }
+                if (unit_bit != bg.backing_bits) {
+                    packed_pool.deinit(gpa);
+                    items.deinit(gpa);
+                    gpa.free(field_info);
+                    return null;
+                }
+                verify_byte += bg.backing_bits / 8;
+                verify_align = @max(verify_align, a);
+            },
+            .pad_bytes => |pb| {
+                verify_byte += pb.byte_len;
+            },
+        }
+    }
+    const final_size = alignForwardU64(verify_byte, verify_align);
+    if (final_size * 8 != layout.size_bits or verify_align * 8 != layout.pointer_alignment_bits) {
+        packed_pool.deinit(gpa);
+        items.deinit(gpa);
+        gpa.free(field_info);
+        return null;
+    }
+
+    const packed_members = try packed_pool.toOwnedSlice(gpa);
+    errdefer gpa.free(packed_members);
+    const extern_items = try items.toOwnedSlice(gpa);
+    return .{
+        .kind = .mixed_extern,
+        .backing_bits = 0,
+        .packed_members = packed_members,
+        .extern_items = extern_items,
+        .field_info = field_info,
+    };
+}
+
+/// Fast allocation-light check used by `isOpaqueOrDemotedType` to determine
+/// whether a bitfield struct will lower to a concrete Zig struct rather than
+/// `opaque {}`. Uses a fixed stack buffer so it never allocates on the heap.
+pub fn hasVerifiableBitfieldLayout(comp: *const aro.Compilation, record_ty: aro.TypeStore.Type.Record) bool {
+    var stack_buf: [8192]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
+    var res = computeBitfieldLayout(fba.allocator(), comp, record_ty, true) catch return false;
+    if (res) |*bl| {
+        bl.deinit(fba.allocator());
+        return true;
+    }
+    return false;
+}
+
+/// Recognized C standard library memory/string functions eligible for lifting
+/// to Zig builtins (`@memcpy`, `@memmove`, `@memset`) or `std.mem` (`eql`, `len`).
+pub const StdlibFn = enum {
+    memcpy,
+    memmove,
+    memset,
+    memcmp,
+    strlen,
+};
+
+/// Returns the `StdlibFn` kind iff `callee_fn` is a top-level `extern`
+/// declaration (no user-defined body in the TU) whose name and C parameter/return
+/// types match the standard C library signature.
+pub fn matchExternStdlibFn(
+    tree: *const Tree,
+    comp: *const aro.Compilation,
+    callee_fn: Node.Index,
+) ?StdlibFn {
+    const f = switch (callee_fn.get(tree)) {
+        .function => |fn_node| fn_node,
+        else => return null,
+    };
+    if (f.definition != null or f.body != null) return null;
+    const func_ty = f.qt.get(comp, .func) orelse return null;
+    if (func_ty.kind != .normal) return null;
+    const fn_name = tree.tokSlice(f.name_tok);
+
+    if (mem.eql(u8, fn_name, "memcpy") or mem.eql(u8, fn_name, "memmove")) {
+        if (func_ty.params.len != 3) return null;
+        if (!isVoidPtrQt(comp, func_ty.return_type, false)) return null;
+        if (!isVoidPtrQt(comp, func_ty.params[0].qt, false)) return null;
+        if (!isVoidPtrQt(comp, func_ty.params[1].qt, true)) return null;
+        if (!func_ty.params[2].qt.isInt(comp)) return null;
+        return if (fn_name[3] == 'c') .memcpy else .memmove;
+    }
+    if (mem.eql(u8, fn_name, "memset")) {
+        if (func_ty.params.len != 3) return null;
+        if (!isVoidPtrQt(comp, func_ty.return_type, false)) return null;
+        if (!isVoidPtrQt(comp, func_ty.params[0].qt, false)) return null;
+        if (!func_ty.params[1].qt.isInt(comp)) return null;
+        if (!func_ty.params[2].qt.isInt(comp)) return null;
+        return .memset;
+    }
+    if (mem.eql(u8, fn_name, "memcmp")) {
+        if (func_ty.params.len != 3) return null;
+        if (!func_ty.return_type.isInt(comp)) return null;
+        if (!isVoidPtrQt(comp, func_ty.params[0].qt, true)) return null;
+        if (!isVoidPtrQt(comp, func_ty.params[1].qt, true)) return null;
+        if (!func_ty.params[2].qt.isInt(comp)) return null;
+        return .memcmp;
+    }
+    if (mem.eql(u8, fn_name, "strlen")) {
+        if (func_ty.params.len != 1) return null;
+        if (!func_ty.return_type.isInt(comp) or zigSignedness(comp, func_ty.return_type) != .unsigned) return null;
+        const p0 = func_ty.params[0].qt;
+        if (p0.@"volatile") return null;
+        const ptr_ty = p0.get(comp, .pointer) orelse return null;
+        if (ptr_ty.child.@"volatile") return null;
+        switch (ptr_ty.child.base(comp).type) {
+            .int => |it| if (it != .char) return null,
+            else => return null,
+        }
+        return .strlen;
+    }
+    return null;
+}
+
+fn isVoidPtrQt(comp: *const aro.Compilation, qt: aro.QualType, allow_const: bool) bool {
+    if (qt.@"volatile") return false;
+    const ptr_ty = qt.get(comp, .pointer) orelse return false;
+    if (ptr_ty.child.@"volatile") return false;
+    if (!allow_const and ptr_ty.child.@"const") return false;
+    return ptr_ty.child.base(comp).type == .void;
+}
+
+pub const BytePtrMatch = struct {
+    /// Pre-void-cast pointer expression whose pointee is a single byte (`u8` or `i8`).
+    expr: Node.Index,
+    /// True for `signed char` (`i8`), false for `char` / `unsigned char` (`u8`).
+    is_signed_char: bool,
+};
+
+/// Unwraps implicit `void *` / `const void *` bitcasts and parens from a C
+/// stdlib pointer argument (`memcpy`/`memmove`/`memset`/`memcmp`), returning
+/// the underlying byte-pointer expression iff its pointee is non-volatile
+/// `char`, `unsigned char`, or `signed char` and it is not `&single_scalar`.
+pub fn unwrapStdlibBytePtr(
+    tree: *const Tree,
+    comp: *const aro.Compilation,
+    arg: Node.Index,
+) ?BytePtrMatch {
+    var cur = arg;
+    while (true) {
+        switch (cur.get(tree)) {
+            .paren_expr => |p| cur = p.operand,
+            .cast => |c| switch (c.kind) {
+                .no_op => if (c.implicit) {
+                    cur = c.operand;
+                } else break,
+                .bitcast => if (c.implicit and c.qt.isPointer(comp) and
+                    c.qt.childType(comp).base(comp).type == .void and
+                    c.operand.qt(tree).isPointer(comp))
+                {
+                    cur = c.operand;
+                } else break,
+                else => break,
+            },
+            .generic_expr => |g| cur = g.chosen,
+            .generic_association_expr => |g| cur = g.expr,
+            .generic_default_expr => |g| cur = g.expr,
+            else => break,
+        }
+    }
+    if (isNullPointerExpr(tree, cur)) return null;
+
+    // Reject `&single_byte` (Zig single-item `*u8` cannot be sliced `p[0..n]`).
+    var chk = cur;
+    while (true) {
+        switch (chk.get(tree)) {
+            .paren_expr => |p| chk = p.operand,
+            .cast => |c| if (c.kind == .lval_to_rval or c.kind == .no_op) {
+                chk = c.operand;
+            } else break,
+            .addr_of_expr => |u| {
+                const op_qt = u.operand.qt(tree);
+                if (!op_qt.is(comp, .array) and !op_qt.is(comp, .func)) return null;
+                break;
+            },
+            else => break,
+        }
+    }
+
+    const qt = cur.qt(tree);
+    if (qt.@"volatile") return null;
+    const ptr_ty = qt.get(comp, .pointer) orelse return null;
+    const child = ptr_ty.child;
+    if (child.@"volatile") return null;
+    return switch (child.base(comp).type) {
+        .int => |it| switch (it) {
+            .char, .uchar => .{ .expr = cur, .is_signed_char = false },
+            .schar => .{ .expr = cur, .is_signed_char = true },
+            else => null,
+        },
+        else => null,
+    };
+}
+
+pub const MemcmpZeroMatch = struct {
+    call_node: Node.Index,
+    a: BytePtrMatch,
+    b: BytePtrMatch,
+    len_expr: Node.Index,
+    /// True for `memcmp(...) == 0` / `!memcmp(...)`, false for `memcmp(...) != 0`.
+    is_eq_zero: bool,
+};
+
+fn isConstZeroIntExpr(tree: *const Tree, comp: *const aro.Compilation, expr: Node.Index) bool {
+    var cur = expr;
+    while (cur.get(tree) == .paren_expr) cur = cur.get(tree).paren_expr.operand;
+    if (!cur.qt(tree).isInt(comp)) return false;
+    const val = tree.value_map.get(cur) orelse return false;
+    return val.isZero(comp);
+}
+
+fn unwrapDirectStdlibCall(tree: *const Tree, comp: *const aro.Compilation, expr: Node.Index, want: StdlibFn) ?Node.Index {
+    var cur = expr;
+    while (true) {
+        switch (cur.get(tree)) {
+            .paren_expr => |p| cur = p.operand,
+            .cast => |c| if (c.implicit and (c.kind == .no_op or c.kind == .int_to_bool)) {
+                cur = c.operand;
+            } else return null,
+            .call_expr => |call| {
+                var callee = call.callee;
+                while (true) {
+                    switch (callee.get(tree)) {
+                        .paren_expr => |p| callee = p.operand,
+                        .cast => |c| if (c.kind == .function_to_pointer or (c.kind == .no_op and c.implicit)) {
+                            callee = c.operand;
+                        } else return null,
+                        .deref_expr, .addr_of_expr => |u| callee = u.operand,
+                        .decl_ref_expr => |dr| {
+                            if (dr.decl.get(tree) != .function) return null;
+                            const canon = canonicalFnDecl(tree, dr.decl);
+                            if (matchExternStdlibFn(tree, comp, canon) == want) return cur;
+                            return null;
+                        },
+                        else => return null,
+                    }
+                }
+            },
+            else => return null,
+        }
+    }
+}
+
+/// Matches `memcmp(a, b, n) == 0`, `0 == memcmp(a, b, n)`, `memcmp(a, b, n) != 0`,
+/// or `0 != memcmp(a, b, n)` when both `a` and `b` are liftable `u8` byte pointers.
+pub fn matchMemcmpZeroCmp(
+    tree: *const Tree,
+    comp: *const aro.Compilation,
+    lhs: Node.Index,
+    rhs: Node.Index,
+    is_eq: bool,
+) ?MemcmpZeroMatch {
+    const call_node = if (isConstZeroIntExpr(tree, comp, rhs))
+        unwrapDirectStdlibCall(tree, comp, lhs, .memcmp) orelse return null
+    else if (isConstZeroIntExpr(tree, comp, lhs))
+        unwrapDirectStdlibCall(tree, comp, rhs, .memcmp) orelse return null
+    else
+        return null;
+
+    const call = call_node.get(tree).call_expr;
+    if (call.args.len != 3) return null;
+    const a = unwrapStdlibBytePtr(tree, comp, call.args[0]) orelse return null;
+    const b = unwrapStdlibBytePtr(tree, comp, call.args[1]) orelse return null;
+    if (a.is_signed_char or b.is_signed_char) return null;
+    return .{
+        .call_node = call_node,
+        .a = a,
+        .b = b,
+        .len_expr = call.args[2],
+        .is_eq_zero = is_eq,
+    };
+}
+
+/// Matches `!memcmp(a, b, n)` (where `operand` is the child of `.bool_not_expr`).
+pub fn matchNotMemcmp(
+    tree: *const Tree,
+    comp: *const aro.Compilation,
+    operand: Node.Index,
+) ?MemcmpZeroMatch {
+    const call_node = unwrapDirectStdlibCall(tree, comp, operand, .memcmp) orelse return null;
+    const call = call_node.get(tree).call_expr;
+    if (call.args.len != 3) return null;
+    const a = unwrapStdlibBytePtr(tree, comp, call.args[0]) orelse return null;
+    const b = unwrapStdlibBytePtr(tree, comp, call.args[1]) orelse return null;
+    if (a.is_signed_char or b.is_signed_char) return null;
+    return .{
+        .call_node = call_node,
+        .a = a,
+        .b = b,
+        .len_expr = call.args[2],
+        .is_eq_zero = true,
+    };
+}
+
 /// Returns true if `qt` is opaque or would be demoted to `opaque {}` in Zig
 /// (incomplete record, `void`, unsupported field types such as `_Atomic`,
-/// `_Complex`, or unsupported float formats, records with bitfields, or
-/// records directly containing an opaque value/array field). Bounded recursion
-/// prevents cycles.
+/// `_Complex`, or unsupported float formats, unions with bitfields, structs
+/// with unverifiable bitfield layouts, or records directly containing an opaque
+/// value/array field). Bounded recursion prevents cycles.
 fn isOpaqueOrDemotedType(comp: *const aro.Compilation, qt: aro.QualType, depth: u8) bool {
     if (depth == 0) return true;
     switch (qt._index) {
@@ -1351,7 +2265,24 @@ fn isOpaqueOrDemotedType(comp: *const aro.Compilation, qt: aro.QualType, depth: 
             else => false,
         },
         .array => |a| isOpaqueOrDemotedType(comp, a.elem, depth - 1),
-        .@"struct", .@"union" => |record_ty| {
+        .@"struct" => |record_ty| {
+            if (record_ty.layout == null) return true;
+            var has_bitfield = false;
+            for (record_ty.fields) |field| {
+                if (field.bit_width != .null) {
+                    has_bitfield = true;
+                } else {
+                    // Only value/array fields cause opaque demotion; pointer fields do not.
+                    const base_t = field.qt.base(comp).type;
+                    if (base_t != .pointer) {
+                        if (isOpaqueOrDemotedType(comp, field.qt, depth - 1)) return true;
+                    }
+                }
+            }
+            if (has_bitfield) return !hasVerifiableBitfieldLayout(comp, record_ty);
+            return false;
+        },
+        .@"union" => |record_ty| {
             if (record_ty.layout == null) return true;
             for (record_ty.fields) |field| {
                 if (field.bit_width != .null) return true;
@@ -1899,8 +2830,38 @@ pub const FnInfo = struct {
     param_kinds: []PtrKind = &.{},
 };
 
-/// Whole-translation-unit pointer, slice, struct-field, and ABI analysis for
-/// idiomatic mode.
+/// Metadata for a C `enum` type promoted to a native Zig `enum(BackingInt)` in
+/// idiomatic mode after whole-TU soundness verification proves it has no
+/// duplicate tag values, no integer/bitflag/conversion abuse, and no macro
+/// references to its enumerator constants.
+pub const NativeEnumInfo = struct {
+    enum_qt: aro.QualType,
+    /// Zig variant names 1-to-1 with `enum_ty.fields`.
+    variant_names: []const []const u8,
+    /// True if each slice in `variant_names` was heap-allocated by `TuInfo`
+    /// (prefix-stripped snake_case) and must be freed in `deinit`.
+    owns_names: bool,
+    /// Variant name whose integer value is `0`, if present (for clean default init).
+    zero_variant_name: ?[]const u8 = null,
+
+    pub fn deinit(self: *NativeEnumInfo, gpa: mem.Allocator) void {
+        if (self.owns_names) {
+            for (self.variant_names) |s| gpa.free(s);
+        }
+        gpa.free(self.variant_names);
+        self.* = undefined;
+    }
+};
+
+/// Fast O(1) lookup payload mapping an Aro `.enum_field` `Node.Index` to its
+/// promoted Zig enum and variant name.
+pub const EnumFieldVariant = struct {
+    enum_qt_idx: u32,
+    variant_name: []const u8,
+};
+
+/// Whole-translation-unit pointer, slice, struct-field, native-enum, bitfield,
+/// and ABI analysis for idiomatic mode.
 ///
 /// Computed once before translating top-level declarations via a single linear
 /// AST walk followed by a bounded monotonic fixpoint pass that strictly
@@ -1912,6 +2873,15 @@ pub const TuInfo = struct {
     slice_len_to_ptr_param: std.AutoHashMapUnmanaged(Node.Index, Node.Index) = .empty,
     local_ptr_kinds: std.AutoHashMapUnmanaged(Node.Index, PtrKind) = .empty,
     refined_fields: std.AutoHashMapUnmanaged(FieldKey, PtrKind) = .empty,
+    /// Promoted native Zig enums keyed by normalized `@backingInt(enum_qt.unqualified()._index)`.
+    native_enums: std.AutoHashMapUnmanaged(u32, NativeEnumInfo) = .empty,
+    /// Maps each `.enum_field` `Node.Index` of a promoted enum to its Zig variant name.
+    enum_field_variants: std.AutoHashMapUnmanaged(Node.Index, EnumFieldVariant) = .empty,
+    /// Layout-verified bitfield struct lowering plans keyed by normalized record `QualType` index.
+    bitfield_layouts: std.AutoHashMapUnmanaged(u32, BitfieldLayout) = .empty,
+    /// True if any C declaration (top-level, parameter, or local) is named `std`,
+    /// preventing top-level `const std = @import("std");` from shadowing/colliding.
+    has_std_identifier: bool = false,
 
     pub fn deinit(self: *TuInfo, gpa: mem.Allocator) void {
         var it = self.fns.valueIterator();
@@ -1923,6 +2893,16 @@ pub const TuInfo = struct {
         self.slice_len_to_ptr_param.deinit(gpa);
         self.local_ptr_kinds.deinit(gpa);
         self.refined_fields.deinit(gpa);
+
+        var enum_it = self.native_enums.valueIterator();
+        while (enum_it.next()) |ne| ne.deinit(gpa);
+        self.native_enums.deinit(gpa);
+        self.enum_field_variants.deinit(gpa);
+
+        var bf_it = self.bitfield_layouts.valueIterator();
+        while (bf_it.next()) |bf| bf.deinit(gpa);
+        self.bitfield_layouts.deinit(gpa);
+
         self.* = undefined;
     }
 
@@ -1946,10 +2926,31 @@ pub const TuInfo = struct {
         return self.refined_fields.get(FieldKey.init(record_qt, field_index)) orelse .c_ptr;
     }
 
+    pub fn getNativeEnum(self: *const TuInfo, comp: *const aro.Compilation, enum_qt: aro.QualType) ?*const NativeEnumInfo {
+        const base = enum_qt.base(comp);
+        if (base.type != .@"enum") return null;
+        return self.native_enums.getPtr(@backingInt(base.qt.unqualified()._index));
+    }
+
+    pub fn getNativeEnumByIdx(self: *const TuInfo, enum_qt_idx: u32) ?*const NativeEnumInfo {
+        return self.native_enums.getPtr(enum_qt_idx);
+    }
+
+    pub fn getNativeEnumForField(self: *const TuInfo, enum_field_decl: Node.Index) ?EnumFieldVariant {
+        return self.enum_field_variants.get(enum_field_decl);
+    }
+
+    pub fn getBitfieldLayout(self: *const TuInfo, comp: *const aro.Compilation, record_qt: aro.QualType) ?*const BitfieldLayout {
+        const base = record_qt.base(comp);
+        if (base.type != .@"struct") return null;
+        return self.bitfield_layouts.getPtr(@backingInt(base.qt.unqualified()._index));
+    }
+
     pub fn analyze(
         gpa: mem.Allocator,
         tree: *const Tree,
         comp: *const aro.Compilation,
+        pp: ?*const aro.Preprocessor,
         func_bodies: bool,
     ) mem.Allocator.Error!TuInfo {
         var result: TuInfo = .{};
@@ -1959,6 +2960,7 @@ pub const TuInfo = struct {
             .gpa = gpa,
             .tree = tree,
             .comp = comp,
+            .pp = pp,
             .func_bodies = func_bodies,
             .result = &result,
         };
@@ -1966,6 +2968,8 @@ pub const TuInfo = struct {
 
         try w.preRegisterDecls();
         try w.walkTranslationUnit();
+        try w.downgradeAddrTakenPackedStructs();
+        w.auditUnwhitelistedEnumRefs();
         try w.solveFixpoint();
         try w.materialize();
         return result;
@@ -2043,10 +3047,16 @@ const CallSite = struct {
     args: []const Node.Index,
 };
 
+const EnumCandidate = struct {
+    enum_qt: aro.QualType,
+    disqualified: bool = false,
+};
+
 const TuWalker = struct {
     gpa: mem.Allocator,
     tree: *const Tree,
     comp: *const aro.Compilation,
+    pp: ?*const aro.Preprocessor,
     func_bodies: bool,
     result: *TuInfo,
 
@@ -2065,6 +3075,20 @@ const TuWalker = struct {
     flows: std.ArrayList(FlowEdge) = .empty,
     eq_constraints: std.ArrayList(EqConstraint) = .empty,
     call_sites: std.ArrayList(CallSite) = .empty,
+
+    /// Candidate native Zig enums keyed by normalized `enum_qt` index.
+    enum_candidates: std.AutoArrayHashMapUnmanaged(u32, EnumCandidate) = .empty,
+    /// Maps each `.enum_field` `Node.Index` to its owning candidate `enum_qt` index.
+    enum_field_to_enum: std.AutoHashMapUnmanaged(Node.Index, u32) = .empty,
+    /// Maps each enumerator C name to its owning candidate `enum_qt` index (for macro check).
+    enum_const_name_to_enum: std.StringHashMapUnmanaged(u32) = .empty,
+    /// Maps each candidate enum's tag/typedef type names to its `enum_qt` index (for macro cast check).
+    enum_type_name_to_enum: std.StringHashMapUnmanaged(u32) = .empty,
+    /// `.enumeration_ref` nodes verified in an allowed enum context during walking.
+    allowed_enum_refs: std.AutoHashMapUnmanaged(Node.Index, void) = .empty,
+    /// Pure-packed bitfield structs whose regular field had `&s.field` taken,
+    /// requiring downgrade to `mixed_extern` (or `opaque {}` fallback).
+    addr_taken_packed_structs: std.AutoHashMapUnmanaged(u32, aro.QualType) = .empty,
 
     current_fn: ?Node.Index = null,
     in_typeof: bool = false,
@@ -2086,6 +3110,12 @@ const TuWalker = struct {
         w.flows.deinit(w.gpa);
         w.eq_constraints.deinit(w.gpa);
         w.call_sites.deinit(w.gpa);
+        w.enum_candidates.deinit(w.gpa);
+        w.enum_field_to_enum.deinit(w.gpa);
+        w.enum_const_name_to_enum.deinit(w.gpa);
+        w.enum_type_name_to_enum.deinit(w.gpa);
+        w.allowed_enum_refs.deinit(w.gpa);
+        w.addr_taken_packed_structs.deinit(w.gpa);
     }
 
     fn hasCAbiAttr(w: *const TuWalker, decl: Node.Index) bool {
@@ -2112,12 +3142,32 @@ const TuWalker = struct {
         switch (base.type) {
             .@"struct" => |record_ty| {
                 const norm_qt = base.qt.unqualified();
-                const gop = try w.seen_structs.getOrPut(w.gpa, @backingInt(norm_qt._index));
+                const norm_idx = @backingInt(norm_qt._index);
+                const gop = try w.seen_structs.getOrPut(w.gpa, norm_idx);
                 if (gop.found_existing) return;
                 if (record_ty.layout == null) return;
+                var has_bf = false;
+                for (record_ty.fields) |field| {
+                    if (field.bit_width != .null) {
+                        has_bf = true;
+                        // Any enum used as a bitfield cannot be promoted to a native enum(c_int).
+                        const f_base = field.qt.base(w.comp);
+                        if (f_base.type == .@"enum") {
+                            w.disqualifyEnum(@backingInt(f_base.qt.unqualified()._index));
+                        }
+                    }
+                }
+                if (has_bf) {
+                    if (try computeBitfieldLayout(w.gpa, w.comp, record_ty, true)) |bf_layout_val| {
+                        var bf_layout = bf_layout_val;
+                        errdefer bf_layout.deinit(w.gpa);
+                        try w.result.bitfield_layouts.ensureUnusedCapacity(w.gpa, 1);
+                        w.result.bitfield_layouts.putAssumeCapacity(norm_idx, bf_layout);
+                    }
+                }
                 if (isOpaqueOrDemotedType(w.comp, norm_qt, 16)) return;
                 for (record_ty.fields, 0..) |field, fi| {
-                    if (isRefinablePointerQt(w.comp, field.qt)) {
+                    if (field.bit_width == .null and isRefinablePointerQt(w.comp, field.qt)) {
                         try w.fields.put(w.gpa, FieldKey.init(norm_qt, @intCast(fi)), .{ .qt = field.qt });
                     }
                     try w.registerStructsInQt(field.qt);
@@ -2128,6 +3178,12 @@ const TuWalker = struct {
                 const gop = try w.seen_structs.getOrPut(w.gpa, @backingInt(norm_qt._index));
                 if (gop.found_existing) return;
                 for (record_ty.fields) |field| {
+                    if (field.bit_width != .null) {
+                        const f_base = field.qt.base(w.comp);
+                        if (f_base.type == .@"enum") {
+                            w.disqualifyEnum(@backingInt(f_base.qt.unqualified()._index));
+                        }
+                    }
                     try w.registerStructsInQt(field.qt);
                 }
             },
@@ -2155,16 +3211,205 @@ const TuWalker = struct {
         return !fn_an.goto_plan.valid;
     }
 
+    fn disqualifyEnum(w: *TuWalker, enum_qt_idx: u32) void {
+        if (w.enum_candidates.getPtr(enum_qt_idx)) |cand| {
+            cand.disqualified = true;
+        }
+    }
+
+    fn candidateEnumIdx(w: *const TuWalker, qt: aro.QualType) ?u32 {
+        switch (qt._index) {
+            .invalid, .auto_type, .c23_auto, .declarator_combine => return null,
+            else => {},
+        }
+        const base = qt.base(w.comp);
+        if (base.type != .@"enum") return null;
+        const idx = @backingInt(base.qt.unqualified()._index);
+        if (w.enum_candidates.get(idx)) |cand| {
+            if (!cand.disqualified) return idx;
+        }
+        return null;
+    }
+
+    /// Registers every complete top-level C `enum` (named or top-level typedef'd)
+    /// that satisfies the structural prerequisites for native Zig `enum(BackingInt)`
+    /// promotion (concrete integer tag, >=1 enumerator, no duplicate tag values,
+    /// no `_` enumerator name), and immediately disqualifies any enum whose
+    /// enumerator names OR tag/typedef type names are referenced by a non-builtin
+    /// C macro (since macro translations operate on C integers/casts).
+    fn registerCandidateEnums(w: *TuWalker) mem.Allocator.Error!void {
+        // First collect all anonymous enums that have a top-level typedef name,
+        // and map all top-level typedef names referencing enums for macro checks.
+        var typedefd_enums: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        defer typedefd_enums.deinit(w.gpa);
+        for (w.tree.root_decls.items) |decl| {
+            if (decl.get(w.tree) == .typedef) {
+                const td = decl.get(w.tree).typedef;
+                const base = td.qt.base(w.comp);
+                if (base.type == .@"enum") {
+                    const e_idx = @backingInt(base.qt.unqualified()._index);
+                    try typedefd_enums.put(w.gpa, e_idx, {});
+                    try w.enum_type_name_to_enum.put(w.gpa, w.tree.tokSlice(td.name_tok), e_idx);
+                }
+            }
+        }
+
+        for (w.tree.root_decls.items) |decl| {
+            const enum_qt = switch (decl.get(w.tree)) {
+                .enum_decl => |ed| ed.container_qt,
+                else => continue,
+            };
+            const base = enum_qt.base(w.comp);
+            const enum_ty = base.type.@"enum";
+            if (enum_ty.incomplete or enum_ty.tag == null or enum_ty.fields.len == 0) continue;
+            const norm_qt = base.qt.unqualified();
+            const norm_idx = @backingInt(norm_qt._index);
+            if (w.enum_candidates.contains(norm_idx)) continue;
+
+            // Require a clean type name (either named `enum Foo` or typedef'd `typedef enum { ... } Foo`).
+            if (enum_ty.isAnonymous(w.comp) and !typedefd_enums.contains(norm_idx)) continue;
+
+            // Backing type must be a concrete integer type.
+            if (enum_ty.tag.?.base(w.comp).type != .int) continue;
+
+            // Reject duplicate enumerator integer values (forbidden by Zig enums)
+            // and reject `_` as an enumerator name.
+            const enum_decl = enum_ty.decl_node.get(w.tree).enum_decl;
+            var has_dup = false;
+            var vals = try w.gpa.alloc(aro.Value, enum_decl.fields.len);
+            defer w.gpa.free(vals);
+            for (enum_decl.fields, 0..) |field_node, fi| {
+                const f_name = enum_ty.fields[fi].name.lookup(w.comp);
+                if (mem.eql(u8, f_name, "_")) {
+                    has_dup = true;
+                    break;
+                }
+                const val = w.tree.value_map.get(field_node) orelse {
+                    has_dup = true;
+                    break;
+                };
+                for (vals[0..fi]) |prev_val| {
+                    if (val.compare(.eq, prev_val, w.comp)) {
+                        has_dup = true;
+                        break;
+                    }
+                }
+                if (has_dup) break;
+                vals[fi] = val;
+            }
+            if (has_dup) continue;
+
+            try w.enum_candidates.put(w.gpa, norm_idx, .{ .enum_qt = norm_qt });
+            if (!enum_ty.isAnonymous(w.comp)) {
+                try w.enum_type_name_to_enum.put(w.gpa, enum_ty.name.lookup(w.comp), norm_idx);
+            }
+            for (enum_decl.fields, enum_ty.fields) |field_node, field| {
+                try w.enum_field_to_enum.put(w.gpa, field_node, norm_idx);
+                try w.enum_const_name_to_enum.put(w.gpa, field.name.lookup(w.comp), norm_idx);
+            }
+        }
+
+        // Disqualify any candidate enum whose enumerator name or type name is
+        // referenced by a non-builtin, non-self-defined C macro, and detect any
+        // active macro named `std` to avoid colliding with `const std = @import("std");`.
+        if (w.pp) |pp| {
+            for (pp.defines.keys(), pp.defines.values()) |macro_name, macro| {
+                if (macro.isBuiltin()) continue;
+                if (macro.loc.id == aro.Source.Id.generated or macro.loc.id == aro.Source.Id.unused) continue;
+                const src = w.comp.getSource(macro.loc.id);
+                if (mem.eql(u8, src.path, "<builtin>")) continue;
+                if (!macro.is_func and macro.tokens.len >= 1) {
+                    const t0 = macro.tokens[0];
+                    if (mem.eql(u8, macro_name, src.buf[t0.start..t0.end])) continue;
+                }
+                if (mem.eql(u8, macro_name, "std")) w.result.has_std_identifier = true;
+                // Also disqualify if a macro collides with an enumerator/type name directly.
+                if (w.enum_const_name_to_enum.get(macro_name)) |e_idx| {
+                    w.disqualifyEnum(e_idx);
+                }
+                if (w.enum_type_name_to_enum.get(macro_name)) |e_idx| {
+                    w.disqualifyEnum(e_idx);
+                }
+                var skip_next = false;
+                for (macro.tokens) |tok| {
+                    switch (tok.id) {
+                        .invalid, .whitespace, .comment, .macro_ws => continue,
+                        .period, .arrow => {
+                            skip_next = true;
+                            continue;
+                        },
+                        .identifier, .extended_identifier => {
+                            if (skip_next) {
+                                skip_next = false;
+                                continue;
+                            }
+                            const ident = pp.tokSlice(tok);
+                            if (w.enum_const_name_to_enum.get(ident)) |e_idx| {
+                                w.disqualifyEnum(e_idx);
+                            }
+                            if (w.enum_type_name_to_enum.get(ident)) |e_idx| {
+                                w.disqualifyEnum(e_idx);
+                            }
+                        },
+                        else => skip_next = false,
+                    }
+                }
+            }
+        }
+    }
+
     fn preRegisterDecls(w: *TuWalker) mem.Allocator.Error!void {
+        try w.registerCandidateEnums();
         for (w.tree.root_decls.items) |decl| {
             switch (decl.get(w.tree)) {
-                .struct_decl => |sd| try w.registerStructsInQt(sd.container_qt),
-                .union_decl => |ud| try w.registerStructsInQt(ud.container_qt),
-                .typedef => |td| try w.registerStructsInQt(td.qt),
-                .variable => |v| try w.registerStructsInQt(v.qt),
+                .struct_decl => |sd| {
+                    if (mem.eql(u8, sd.container_qt.base(w.comp).type.@"struct".name.lookup(w.comp), "std")) {
+                        w.result.has_std_identifier = true;
+                    }
+                    try w.registerStructsInQt(sd.container_qt);
+                },
+                .union_decl => |ud| {
+                    if (mem.eql(u8, ud.container_qt.base(w.comp).type.@"union".name.lookup(w.comp), "std")) {
+                        w.result.has_std_identifier = true;
+                    }
+                    try w.registerStructsInQt(ud.container_qt);
+                },
+                .enum_decl => |ed| {
+                    const enum_ty = ed.container_qt.base(w.comp).type.@"enum";
+                    if (mem.eql(u8, enum_ty.name.lookup(w.comp), "std")) w.result.has_std_identifier = true;
+                    for (enum_ty.fields) |ef| {
+                        if (mem.eql(u8, ef.name.lookup(w.comp), "std")) w.result.has_std_identifier = true;
+                    }
+                },
+                .struct_forward_decl, .union_forward_decl, .enum_forward_decl => {
+                    const base = decl.qt(w.tree).base(w.comp);
+                    const tag_name = switch (base.type) {
+                        .@"struct" => |r| r.name.lookup(w.comp),
+                        .@"union" => |r| r.name.lookup(w.comp),
+                        .@"enum" => |e| e.name.lookup(w.comp),
+                        else => "",
+                    };
+                    if (mem.eql(u8, tag_name, "std")) w.result.has_std_identifier = true;
+                },
+                .typedef => |td| {
+                    if (mem.eql(u8, w.tree.tokSlice(td.name_tok), "std")) w.result.has_std_identifier = true;
+                    try w.registerStructsInQt(td.qt);
+                },
+                .variable => |v| {
+                    if (mem.eql(u8, w.tree.tokSlice(v.name_tok), "std")) w.result.has_std_identifier = true;
+                    try w.registerStructsInQt(v.qt);
+                },
                 .function => |f| {
                     try w.root_fn_decls.put(w.gpa, decl, {});
                     try w.registerStructsInQt(f.qt);
+                    if (mem.eql(u8, w.tree.tokSlice(f.name_tok), "std")) w.result.has_std_identifier = true;
+                    if (f.qt.get(w.comp, .func)) |fty_chk| {
+                        for (fty_chk.params) |p_chk| {
+                            if (p_chk.name != .empty and mem.eql(u8, p_chk.name.lookup(w.comp), "std")) {
+                                w.result.has_std_identifier = true;
+                            }
+                        }
+                    }
                     if (f.definition != null) continue;
 
                     const func_ty = f.qt.get(w.comp, .func) orelse continue;
@@ -2243,7 +3488,11 @@ const TuWalker = struct {
                 .variable => |v| {
                     if (v.definition != null) continue;
                     if (v.initializer) |init_n| {
-                        try w.walkNode(init_n);
+                        if (w.candidateEnumIdx(v.qt)) |e_idx| {
+                            try w.walkExpectedEnumExpr(init_n, e_idx);
+                        } else {
+                            try w.walkNode(init_n);
+                        }
                     }
                 },
                 .static_assert => |sa| {
@@ -2626,6 +3875,10 @@ const TuWalker = struct {
                 try w.walkStmt(f.body);
             },
             .switch_stmt => |s| {
+                if (w.extractEnumOperand(s.cond)) |e_idx| {
+                    if (try w.walkEnumSwitch(s, e_idx)) return;
+                    w.disqualifyEnum(e_idx);
+                }
                 try w.walkExpr(s.cond);
                 try w.walkStmt(s.body);
             },
@@ -2636,7 +3889,17 @@ const TuWalker = struct {
             },
             .default_stmt => |d| try w.walkStmt(d.body),
             .return_stmt => |r| switch (r.operand) {
-                .expr => |e| try w.walkExpr(e),
+                .expr => |e| {
+                    if (w.current_fn) |cur_fn| {
+                        if (cur_fn.get(w.tree).function.qt.get(w.comp, .func)) |fty| {
+                            if (w.candidateEnumIdx(fty.return_type)) |e_idx| {
+                                try w.walkExpectedEnumExpr(e, e_idx);
+                                return;
+                            }
+                        }
+                    }
+                    try w.walkExpr(e);
+                },
                 .implicit, .none => {},
             },
             .decl_stmt => |ds| {
@@ -2661,6 +3924,7 @@ const TuWalker = struct {
                 }
             },
             .variable => |v| {
+                if (mem.eql(u8, w.tree.tokSlice(v.name_tok), "std")) w.result.has_std_identifier = true;
                 try w.walkQualType(v.qt);
                 if (w.tree.attr_map.getAttribute(node_idx, .cleanup)) |attr| {
                     w.markFnAddrTaken(attr.args.cleanup.function);
@@ -2679,10 +3943,17 @@ const TuWalker = struct {
                         try w.walkAssignmentRhs(.{ .local = node_idx }, init_n);
                     }
                 } else if (v.initializer) |init_n| {
-                    try w.walkExpr(init_n);
+                    if (w.candidateEnumIdx(v.qt)) |e_idx| {
+                        try w.walkExpectedEnumExpr(init_n, e_idx);
+                    } else {
+                        try w.walkExpr(init_n);
+                    }
                 }
             },
-            .typedef => |td| try w.walkQualType(td.qt),
+            .typedef => |td| {
+                if (mem.eql(u8, w.tree.tokSlice(td.name_tok), "std")) w.result.has_std_identifier = true;
+                try w.walkQualType(td.qt);
+            },
             .struct_decl => |sd| try w.registerStructsInQt(sd.container_qt),
             .union_decl => |ud| try w.registerStructsInQt(ud.container_qt),
             .static_assert => |sa| {
@@ -2733,6 +4004,12 @@ const TuWalker = struct {
                         }
                     }
                     try w.walkAssignmentRhs(lhs_ref, b.rhs);
+                } else if (w.candidateEnumIdx(b.lhs.qt(w.tree))) |e_idx| {
+                    if (findLvalueRootDecl(w.tree, w.comp, b.lhs)) |dr| {
+                        if (w.params.getPtr(dr.decl)) |pm| pm.usage.mutated = true;
+                    }
+                    try w.walkEnumLvalue(b.lhs);
+                    try w.walkExpectedEnumExpr(b.rhs, e_idx);
                 } else {
                     if (findLvalueRootDecl(w.tree, w.comp, b.lhs)) |dr| {
                         if (w.params.getPtr(dr.decl)) |pm| pm.usage.mutated = true;
@@ -2793,6 +4070,26 @@ const TuWalker = struct {
             },
 
             .addr_of_expr => |u| {
+                // Taking `&s.regular_field` or `&p->regular_field` on a `pure_packed`
+                // bitfield struct would yield a bit-aligned Zig pointer (`*align(N:B:W) T`)
+                // instead of `*T` / `[*c]T`; record it to downgrade to `mixed_extern`.
+                {
+                    var ao_cur = u.operand;
+                    while (ao_cur.get(w.tree) == .paren_expr) ao_cur = ao_cur.get(w.tree).paren_expr.operand;
+                    const rec_qt_opt: ?aro.QualType = switch (ao_cur.get(w.tree)) {
+                        .member_access_expr => |ma| ma.base.qt(w.tree).base(w.comp).qt.unqualified(),
+                        .member_access_ptr_expr => |ma| ma.base.qt(w.tree).childType(w.comp).base(w.comp).qt.unqualified(),
+                        else => null,
+                    };
+                    if (rec_qt_opt) |r_qt| {
+                        const r_idx = @backingInt(r_qt._index);
+                        if (w.result.bitfield_layouts.get(r_idx)) |bf| {
+                            if (bf.kind == .pure_packed) {
+                                try w.addr_taken_packed_structs.put(w.gpa, r_idx, r_qt);
+                            }
+                        }
+                    }
+                }
                 if (w.unwrapPtrRef(u.operand, false)) |ref| {
                     if (w.getUsagePtr(ref)) |usage| {
                         usage.addr_taken = true;
@@ -2816,15 +4113,21 @@ const TuWalker = struct {
                     if (findLvalueRootDecl(w.tree, w.comp, u.operand)) |dr| {
                         if (w.params.getPtr(dr.decl)) |pm| pm.usage.addr_taken = true;
                     }
-                    try w.walkExpr(u.operand);
+                    if (w.candidateEnumIdx(u.operand.qt(w.tree)) != null) {
+                        try w.walkEnumLvalue(u.operand);
+                    } else {
+                        try w.walkExpr(u.operand);
+                    }
                 }
             },
 
             .deref_expr => |u| {
+                if (w.candidateEnumIdx(u.qt)) |e_idx| w.disqualifyEnum(e_idx);
                 try w.walkDerefBase(u.operand);
             },
 
             .member_access_ptr_expr => |ma| {
+                if (w.candidateEnumIdx(ma.qt)) |e_idx| w.disqualifyEnum(e_idx);
                 const fk = FieldKey.init(ma.base.qt(w.tree).childType(w.comp).base(w.comp).qt, ma.member_index);
                 if (w.fields.contains(fk)) {
                     w.markEscapingRef(.{ .field = fk });
@@ -2833,6 +4136,7 @@ const TuWalker = struct {
             },
 
             .member_access_expr => |ma| {
+                if (w.candidateEnumIdx(ma.qt)) |e_idx| w.disqualifyEnum(e_idx);
                 const fk = FieldKey.init(ma.base.qt(w.tree).base(w.comp).qt, ma.member_index);
                 if (w.fields.contains(fk)) {
                     w.markEscapingRef(.{ .field = fk });
@@ -2841,6 +4145,7 @@ const TuWalker = struct {
             },
 
             .array_access_expr => |aa| {
+                if (w.candidateEnumIdx(aa.qt)) |e_idx| w.disqualifyEnum(e_idx);
                 const base_node = aa.base.get(w.tree);
                 if (base_node == .cast and base_node.cast.kind == .array_to_pointer) {
                     try w.walkExpr(base_node.cast.operand);
@@ -2866,6 +4171,24 @@ const TuWalker = struct {
             },
 
             .equal_expr, .not_equal_expr => |b| {
+                const is_eq = node_idx.get(w.tree) == .equal_expr;
+                if (matchMemcmpZeroCmp(w.tree, w.comp, b.lhs, b.rhs, is_eq)) |mc| {
+                    try w.walkLiftableStdlibBytePtr(mc.a.expr);
+                    try w.walkLiftableStdlibBytePtr(mc.b.expr);
+                    try w.walkExpr(mc.len_expr);
+                    return;
+                }
+                const lhs_e = w.extractEnumOperand(b.lhs);
+                const rhs_e = w.extractEnumOperand(b.rhs);
+                if (lhs_e != null or rhs_e != null) {
+                    if (lhs_e != null and lhs_e == rhs_e) {
+                        try w.walkExpectedEnumExpr(b.lhs, lhs_e.?);
+                        try w.walkExpectedEnumExpr(b.rhs, rhs_e.?);
+                        return;
+                    }
+                    if (lhs_e) |e| w.disqualifyEnum(e);
+                    if (rhs_e) |e| w.disqualifyEnum(e);
+                }
                 const lhs_null = isNullPointerExpr(w.tree, b.lhs);
                 const rhs_null = isNullPointerExpr(w.tree, b.rhs);
                 if (lhs_null != rhs_null) {
@@ -2949,7 +4272,15 @@ const TuWalker = struct {
                 }
             },
 
-            .bool_not_expr => |u| try w.walkBoolCond(u.operand),
+            .bool_not_expr => |u| {
+                if (matchNotMemcmp(w.tree, w.comp, u.operand)) |mc| {
+                    try w.walkLiftableStdlibBytePtr(mc.a.expr);
+                    try w.walkLiftableStdlibBytePtr(mc.b.expr);
+                    try w.walkExpr(mc.len_expr);
+                    return;
+                }
+                try w.walkBoolCond(u.operand);
+            },
             .bool_and_expr, .bool_or_expr => |b| {
                 try w.walkBoolCond(b.lhs);
                 try w.walkBoolCond(b.rhs);
@@ -2957,6 +4288,10 @@ const TuWalker = struct {
 
             .cast => |c| {
                 try w.walkQualType(c.qt);
+                if (c.kind != .lval_to_rval and !(c.kind == .no_op and c.implicit)) {
+                    if (w.candidateEnumIdx(c.qt)) |e_idx| w.disqualifyEnum(e_idx);
+                    if (w.candidateEnumIdx(c.operand.qt(w.tree))) |e_idx| w.disqualifyEnum(e_idx);
+                }
                 switch (c.kind) {
                     .pointer_to_bool => {
                         if (w.unwrapPtrRef(c.operand, false)) |ref| {
@@ -3002,6 +4337,62 @@ const TuWalker = struct {
                 if (direct_callee == null) {
                     try w.walkExpr(call.callee);
                 }
+
+                // Check for liftable extern C stdlib calls (`memcpy`, `memmove`,
+                // `memset`, `strlen`) so byte pointers refine cleanly instead of
+                // being pinned to `[*c]u8` by `void *` implicit bitcasts.
+                if (direct_callee) |c_fn| {
+                    if (matchExternStdlibFn(w.tree, w.comp, c_fn)) |std_fn| {
+                        switch (std_fn) {
+                            .memcpy, .memmove => {
+                                if (!w.expr_value_used and call.args.len == 3) {
+                                    const dst_bp = unwrapStdlibBytePtr(w.tree, w.comp, call.args[0]);
+                                    const src_bp = unwrapStdlibBytePtr(w.tree, w.comp, call.args[1]);
+                                    if (dst_bp != null and src_bp != null and dst_bp.?.is_signed_char == src_bp.?.is_signed_char) {
+                                        try w.walkLiftableStdlibBytePtr(dst_bp.?.expr);
+                                        try w.walkLiftableStdlibBytePtr(src_bp.?.expr);
+                                        try w.walkExpr(call.args[2]);
+                                        return;
+                                    }
+                                }
+                            },
+                            .memset => {
+                                if (!w.expr_value_used and call.args.len == 3) {
+                                    if (unwrapStdlibBytePtr(w.tree, w.comp, call.args[0])) |dst_bp| {
+                                        if (!dst_bp.is_signed_char) {
+                                            try w.walkLiftableStdlibBytePtr(dst_bp.expr);
+                                            try w.walkExpr(call.args[1]);
+                                            try w.walkExpr(call.args[2]);
+                                            return;
+                                        }
+                                    }
+                                }
+                            },
+                            .strlen => {
+                                if (call.args.len == 1) {
+                                    if (w.unwrapPtrRef(call.args[0], false)) |ref| {
+                                        if (w.getUsagePtr(ref)) |u| {
+                                            u.flows_to_c_ptr = true;
+                                            u.non_slice_use = true;
+                                        }
+                                        try w.walkPtrRefBase(call.args[0], false);
+                                    } else {
+                                        try w.walkExpr(call.args[0]);
+                                    }
+                                    return;
+                                }
+                            },
+                            .memcmp => {},
+                        }
+                    }
+                }
+
+                const callee_qt = call.callee.qt(w.tree);
+                const callee_func_ty: ?aro.TypeStore.Type.Func = blk_fty: {
+                    const f_qt = if (callee_qt.get(w.comp, .pointer)) |p| p.child else callee_qt;
+                    break :blk_fty f_qt.get(w.comp, .func);
+                };
+
                 const tu_callee: ?Node.Index = if (direct_callee) |c_fn|
                     if (w.result.fns.get(c_fn)) |info| (if (!info.keep_c_abi) c_fn else null) else null
                 else
@@ -3028,16 +4419,38 @@ const TuWalker = struct {
                                 }
                             }
                             try w.walkPtrRefBase(arg, false);
+                        } else if (callee_func_ty != null and ai < callee_func_ty.?.params.len) {
+                            if (w.candidateEnumIdx(callee_func_ty.?.params[ai].qt)) |e_idx| {
+                                try w.walkExpectedEnumExpr(arg, e_idx);
+                            } else {
+                                try w.walkExpr(arg);
+                            }
                         } else {
                             try w.walkExpr(arg);
                         }
                     }
                 } else {
-                    for (call.args) |arg| try w.walkExpr(arg);
+                    for (call.args, 0..) |arg, ai| {
+                        if (callee_func_ty != null and ai < callee_func_ty.?.params.len) {
+                            if (w.candidateEnumIdx(callee_func_ty.?.params[ai].qt)) |e_idx| {
+                                try w.walkExpectedEnumExpr(arg, e_idx);
+                                continue;
+                            }
+                        }
+                        try w.walkExpr(arg);
+                    }
+                }
+            },
+
+            .enumeration_ref => |er| {
+                // Reached outside any verified same-enum context: disqualify!
+                if (w.enum_field_to_enum.get(er.decl)) |e_idx| {
+                    w.disqualifyEnum(e_idx);
                 }
             },
 
             .decl_ref_expr => |dr| {
+                if (w.candidateEnumIdx(dr.qt)) |e_idx| w.disqualifyEnum(e_idx);
                 if (dr.decl.get(w.tree) == .function) {
                     w.markFnAddrTaken(dr.decl);
                 } else if (w.params.getPtr(dr.decl)) |pm| {
@@ -3052,18 +4465,32 @@ const TuWalker = struct {
             },
 
             .struct_init_expr => |si| {
-                const rec_qt = node_idx.qt(w.tree).base(w.comp).qt;
+                const rec_base = node_idx.qt(w.tree).base(w.comp);
+                const rec_qt = rec_base.qt;
+                const rec_fields = if (rec_base.type == .@"struct") rec_base.type.@"struct".fields else &.{};
                 for (si.items, 0..) |item, fi| {
                     const fk = FieldKey.init(rec_qt, @intCast(fi));
                     if (w.fields.contains(fk)) {
                         try w.walkAssignmentRhs(.{ .field = fk }, item);
+                    } else if (fi < rec_fields.len and w.candidateEnumIdx(rec_fields[fi].qt) != null) {
+                        try w.walkExpectedEnumExpr(item, w.candidateEnumIdx(rec_fields[fi].qt).?);
                     } else {
                         try w.walkExpr(item);
                     }
                 }
             },
             .array_init_expr => |ai| {
-                for (ai.items) |item| try w.walkExpr(item);
+                const elem_enum = if (node_idx.qt(w.tree).get(w.comp, .array)) |arr|
+                    w.candidateEnumIdx(arr.elem)
+                else
+                    null;
+                for (ai.items) |item| {
+                    if (elem_enum) |e_idx| {
+                        try w.walkExpectedEnumExpr(item, e_idx);
+                    } else {
+                        try w.walkExpr(item);
+                    }
+                }
             },
             .union_init_expr => |ui| {
                 if (ui.initializer) |init_n| try w.walkExpr(init_n);
@@ -3073,7 +4500,11 @@ const TuWalker = struct {
                     const prev = w.in_sizeof;
                     w.in_sizeof = true;
                     defer w.in_sizeof = prev;
-                    try w.walkExpr(inner);
+                    if (w.candidateEnumIdx(inner.qt(w.tree))) |e_idx| {
+                        try w.walkExpectedEnumExpr(inner, e_idx);
+                    } else {
+                        try w.walkExpr(inner);
+                    }
                 } else {
                     try w.walkQualType(ti.operand_qt);
                 }
@@ -3150,6 +4581,328 @@ const TuWalker = struct {
             .cond_dummy_expr,
             => |u| try w.walkExpr(u.operand),
             else => {},
+        }
+    }
+
+    fn walkLiftableStdlibBytePtr(w: *TuWalker, ptr_expr: Node.Index) mem.Allocator.Error!void {
+        if (w.unwrapPtrRef(ptr_expr, false)) |ref| {
+            if (w.getUsagePtr(ref)) |u| {
+                u.indexed = true;
+            }
+            try w.walkPtrRefBase(ptr_expr, false);
+        } else {
+            try w.walkExpr(ptr_expr);
+        }
+    }
+
+    /// Extracts the owning candidate enum index from `expr`, unwrapping parens,
+    /// implicit `lval_to_rval` / `no_op`, and C's implicit enum<->int promotion
+    /// casts inserted by Aro around `==`, `!=`, and `switch`.
+    fn extractEnumOperand(w: *const TuWalker, expr: Node.Index) ?u32 {
+        var cur = expr;
+        while (true) {
+            switch (cur.get(w.tree)) {
+                .paren_expr => |p| cur = p.operand,
+                .generic_expr => |g| cur = g.chosen,
+                .generic_association_expr => |g| cur = g.expr,
+                .generic_default_expr => |g| cur = g.expr,
+                .cast => |c| switch (c.kind) {
+                    .lval_to_rval => cur = c.operand,
+                    .no_op => if (c.implicit) {
+                        cur = c.operand;
+                    } else return null,
+                    .int_cast => if (c.implicit) {
+                        // Implicit `Enum -> int` promotion or `enumerator(int) -> Enum`.
+                        if (w.candidateEnumIdx(c.operand.qt(w.tree))) |e_idx| return e_idx;
+                        if (w.candidateEnumIdx(c.qt) != null) {
+                            cur = c.operand;
+                            continue;
+                        }
+                        return null;
+                    } else return null,
+                    else => return null,
+                },
+                .enumeration_ref => |er| {
+                    const idx = w.enum_field_to_enum.get(er.decl) orelse return null;
+                    if (w.enum_candidates.get(idx)) |cand| {
+                        if (!cand.disqualified) return idx;
+                    }
+                    return null;
+                },
+                else => return w.candidateEnumIdx(cur.qt(w.tree)),
+            }
+        }
+    }
+
+    fn walkEnumLvalue(w: *TuWalker, expr: Node.Index) mem.Allocator.Error!void {
+        switch (expr.get(w.tree)) {
+            .paren_expr => |p| try w.walkEnumLvalue(p.operand),
+            .decl_ref_expr => {},
+            .member_access_expr => |ma| try w.walkExpr(ma.base),
+            .member_access_ptr_expr => |ma| try w.walkDerefBase(ma.base),
+            .deref_expr => |u| try w.walkDerefBase(u.operand),
+            .array_access_expr => |aa| {
+                const base_node = aa.base.get(w.tree);
+                if (base_node == .cast and base_node.cast.kind == .array_to_pointer) {
+                    try w.walkExpr(base_node.cast.operand);
+                    try w.walkExpr(aa.index);
+                } else if (w.unwrapPtrRef(aa.base, false)) |ref| {
+                    if (w.getUsagePtr(ref)) |u| {
+                        u.indexed = true;
+                        if (w.tree.value_map.get(aa.index)) |val| {
+                            if (val.compare(.lt, .zero, w.comp)) {
+                                u.neg_indexed = true;
+                                u.non_slice_use = true;
+                            }
+                        } else if (zigSignedness(w.comp, aa.index.qt(w.tree)) == .signed) {
+                            u.signed_var_indexed = true;
+                        }
+                    }
+                    try w.walkPtrRefBase(aa.base, false);
+                    try w.walkExpr(aa.index);
+                } else {
+                    try w.walkExpr(aa.base);
+                    try w.walkExpr(aa.index);
+                }
+            },
+            else => try w.walkExpr(expr),
+        }
+    }
+
+    /// Walks an expression in a typed context expecting candidate enum
+    /// `expected_enum` (return, var init, assignment RHS, typed call arg,
+    /// struct/array init, same-enum `==`/`!=`). Whitelists matching
+    /// `.enumeration_ref` nodes and disqualifies `expected_enum` if any
+    /// non-enum integer or different enum flows into this context.
+    fn walkExpectedEnumExpr(w: *TuWalker, expr: Node.Index, expected_enum: u32) mem.Allocator.Error!void {
+        switch (expr.get(w.tree)) {
+            .paren_expr => |p| try w.walkExpectedEnumExpr(p.operand, expected_enum),
+            .generic_expr => |g| try w.walkExpectedEnumExpr(g.chosen, expected_enum),
+            .generic_association_expr => |g| try w.walkExpectedEnumExpr(g.expr, expected_enum),
+            .generic_default_expr => |g| try w.walkExpectedEnumExpr(g.expr, expected_enum),
+            .default_init_expr => return,
+            .cast => |c| {
+                switch (c.kind) {
+                    .lval_to_rval => try w.walkExpectedEnumExpr(c.operand, expected_enum),
+                    .no_op => if (c.implicit) {
+                        try w.walkExpectedEnumExpr(c.operand, expected_enum);
+                    } else {
+                        w.disqualifyEnum(expected_enum);
+                        try w.walkExpr(expr);
+                    },
+                    .int_cast => if (c.implicit and
+                        (w.candidateEnumIdx(c.qt) == expected_enum or w.candidateEnumIdx(c.operand.qt(w.tree)) == expected_enum))
+                    {
+                        try w.walkExpectedEnumExpr(c.operand, expected_enum);
+                    } else {
+                        w.disqualifyEnum(expected_enum);
+                        try w.walkExpr(expr);
+                    },
+                    else => {
+                        w.disqualifyEnum(expected_enum);
+                        try w.walkExpr(expr);
+                    },
+                }
+            },
+            .enumeration_ref => |er| {
+                if (w.enum_field_to_enum.get(er.decl) == expected_enum) {
+                    try w.allowed_enum_refs.put(w.gpa, expr, {});
+                } else {
+                    w.disqualifyEnum(expected_enum);
+                    if (w.enum_field_to_enum.get(er.decl)) |other_e| w.disqualifyEnum(other_e);
+                }
+            },
+            .cond_expr, .builtin_choose_expr => |c| {
+                try w.walkBoolCond(c.cond);
+                try w.walkExpectedEnumExpr(c.then_expr, expected_enum);
+                try w.walkExpectedEnumExpr(c.else_expr, expected_enum);
+            },
+            .comma_expr => |b| {
+                try w.walkStmt(b.lhs);
+                try w.walkExpectedEnumExpr(b.rhs, expected_enum);
+            },
+            .decl_ref_expr => |dr| {
+                if (w.candidateEnumIdx(dr.qt) == expected_enum) return;
+                w.disqualifyEnum(expected_enum);
+                try w.walkExpr(expr);
+            },
+            .member_access_expr => |ma| {
+                if (w.candidateEnumIdx(ma.qt) == expected_enum) {
+                    try w.walkExpr(ma.base);
+                } else {
+                    w.disqualifyEnum(expected_enum);
+                    try w.walkExpr(expr);
+                }
+            },
+            .member_access_ptr_expr => |ma| {
+                if (w.candidateEnumIdx(ma.qt) == expected_enum) {
+                    try w.walkDerefBase(ma.base);
+                } else {
+                    w.disqualifyEnum(expected_enum);
+                    try w.walkExpr(expr);
+                }
+            },
+            .deref_expr => |u| {
+                if (w.candidateEnumIdx(u.qt) == expected_enum) {
+                    try w.walkDerefBase(u.operand);
+                } else {
+                    w.disqualifyEnum(expected_enum);
+                    try w.walkExpr(expr);
+                }
+            },
+            .array_access_expr => |aa| {
+                if (w.candidateEnumIdx(aa.qt) == expected_enum) {
+                    try w.walkEnumLvalue(expr);
+                } else {
+                    w.disqualifyEnum(expected_enum);
+                    try w.walkExpr(expr);
+                }
+            },
+            .call_expr => |call| {
+                if (w.candidateEnumIdx(call.qt) == expected_enum) {
+                    try w.walkExpr(expr);
+                } else {
+                    w.disqualifyEnum(expected_enum);
+                    try w.walkExpr(expr);
+                }
+            },
+            .assign_expr => |b| {
+                if (w.candidateEnumIdx(b.qt) == expected_enum) {
+                    if (findLvalueRootDecl(w.tree, w.comp, b.lhs)) |dr| {
+                        if (w.params.getPtr(dr.decl)) |pm| pm.usage.mutated = true;
+                    }
+                    try w.walkEnumLvalue(b.lhs);
+                    try w.walkExpectedEnumExpr(b.rhs, expected_enum);
+                } else {
+                    w.disqualifyEnum(expected_enum);
+                    try w.walkExpr(expr);
+                }
+            },
+            else => {
+                w.disqualifyEnum(expected_enum);
+                try w.walkExpr(expr);
+            },
+        }
+    }
+
+    /// Verifies and walks a `switch (st)` statement on candidate enum `e_idx`.
+    /// Returns `true` iff every direct `case` label in the switch body is a
+    /// non-range enumerator of `e_idx` (whitelisting those case `.enumeration_ref`
+    /// nodes and walking the condition and case bodies).
+    fn walkEnumSwitch(w: *TuWalker, s: Node.SwitchStmt, e_idx: u32) mem.Allocator.Error!bool {
+        if (s.body.get(w.tree) != .compound_stmt) return false;
+        const body = s.body.get(w.tree).compound_stmt.body;
+
+        // Pass 1: verify all direct case labels belong exclusively to `e_idx` and have no ranges.
+        for (body) |stmt| {
+            var cur = stmt;
+            while (true) {
+                switch (cur.get(w.tree)) {
+                    .case_stmt => |cs| {
+                        if (cs.end != null) return false;
+                        const label_ref = w.unwrapDirectEnumRef(cs.start) orelse return false;
+                        if (w.enum_field_to_enum.get(label_ref.get(w.tree).enumeration_ref.decl) != e_idx) {
+                            return false;
+                        }
+                        cur = cs.body;
+                    },
+                    .default_stmt => |ds| cur = ds.body,
+                    else => break,
+                }
+            }
+        }
+
+        // Pass 2: walk condition, whitelist verified case labels, and walk bodies.
+        try w.walkExpectedEnumExpr(s.cond, e_idx);
+        for (body) |stmt| {
+            var cur = stmt;
+            while (true) {
+                switch (cur.get(w.tree)) {
+                    .case_stmt => |cs| {
+                        const label_ref = w.unwrapDirectEnumRef(cs.start).?;
+                        try w.allowed_enum_refs.put(w.gpa, label_ref, {});
+                        cur = cs.body;
+                    },
+                    .default_stmt => |ds| cur = ds.body,
+                    else => break,
+                }
+            }
+            try w.walkStmt(cur);
+        }
+        return true;
+    }
+
+    fn unwrapDirectEnumRef(w: *const TuWalker, expr: Node.Index) ?Node.Index {
+        var cur = expr;
+        while (true) {
+            switch (cur.get(w.tree)) {
+                .paren_expr => |p| cur = p.operand,
+                .cast => |c| if (c.implicit and (c.kind == .no_op or c.kind == .int_cast)) {
+                    cur = c.operand;
+                } else return null,
+                .enumeration_ref => return cur,
+                else => return null,
+            }
+        }
+    }
+
+    /// Downgrades any `pure_packed` bitfield struct whose regular field had its
+    /// address taken (`&s.field` / `&p->field`) to `mixed_extern` so Zig emits a
+    /// standard byte-aligned `*T` pointer; if `mixed_extern` cannot be verified,
+    /// removes the layout (falling back to `opaque {}`) and pins pointers to it.
+    fn downgradeAddrTakenPackedStructs(w: *TuWalker) mem.Allocator.Error!void {
+        var it = w.addr_taken_packed_structs.iterator();
+        while (it.next()) |entry| {
+            const norm_idx = entry.key_ptr.*;
+            const rec_qt = entry.value_ptr.*;
+            const record_ty = rec_qt.base(w.comp).type.@"struct";
+            if (try computeBitfieldLayout(w.gpa, w.comp, record_ty, false)) |mixed_val| {
+                var mixed = mixed_val;
+                errdefer mixed.deinit(w.gpa);
+                const slot = w.result.bitfield_layouts.getPtr(norm_idx).?;
+                slot.deinit(w.gpa);
+                slot.* = mixed;
+            } else {
+                if (w.result.bitfield_layouts.fetchRemove(norm_idx)) |removed| {
+                    var old = removed.value;
+                    old.deinit(w.gpa);
+                }
+                // Pin any pointers to this now-opaque struct so pointer refinement stays sound.
+                for (w.params.values()) |*pm| {
+                    if (pm.is_refinable_ptr and pm.qt.childType(w.comp).base(w.comp).qt.unqualified()._index == rec_qt._index) {
+                        pm.usage.bad_cast_or_escape = true;
+                    }
+                }
+                for (w.locals.values()) |*lm| {
+                    if (lm.qt.childType(w.comp).base(w.comp).qt.unqualified()._index == rec_qt._index) {
+                        lm.usage.bad_cast_or_escape = true;
+                    }
+                }
+                for (w.fields.values()) |*fm| {
+                    if (fm.qt.childType(w.comp).base(w.comp).qt.unqualified()._index == rec_qt._index) {
+                        fm.usage.bad_cast_or_escape = true;
+                    }
+                }
+            }
+        }
+    }
+
+    /// O(N) whole-TU soundness audit over Aro's flat `nodes` tag array: any
+    /// `.enumeration_ref` in the entire AST (including array dimensions like
+    /// `int arr[STATUS_COUNT]`, enum constant initializers, bitfield widths,
+    /// `_Alignas`, or `_Static_assert`) that was NOT explicitly whitelisted by
+    /// a safe enum context disqualifies its owning enum.
+    fn auditUnwhitelistedEnumRefs(w: *TuWalker) void {
+        if (w.enum_candidates.count() == 0) return;
+        const tags = w.tree.nodes.items(.tag);
+        for (tags, 0..) |tag, raw_idx| {
+            if (tag != .enumeration_ref) continue;
+            const n_idx: Node.Index = @fromBackingInt(@as(u32, @intCast(raw_idx)));
+            if (w.allowed_enum_refs.contains(n_idx)) continue;
+            const er = n_idx.get(w.tree).enumeration_ref;
+            if (w.enum_field_to_enum.get(er.decl)) |e_idx| {
+                w.disqualifyEnum(e_idx);
+            }
         }
     }
 
@@ -3794,8 +5547,133 @@ const TuWalker = struct {
                 try w.result.refined_fields.put(w.gpa, fk, fm.kind);
             }
         }
+
+        // Materialize surviving candidate native Zig enums with clean variant names.
+        for (w.enum_candidates.keys(), w.enum_candidates.values()) |enum_idx, cand| {
+            if (cand.disqualified) continue;
+            const enum_ty = cand.enum_qt.base(w.comp).type.@"enum";
+            const enum_decl = enum_ty.decl_node.get(w.tree).enum_decl;
+            const variants, const owns_names = try computeEnumVariantNames(w.gpa, w.comp, enum_ty);
+            var ne: NativeEnumInfo = .{
+                .enum_qt = cand.enum_qt,
+                .variant_names = variants,
+                .owns_names = owns_names,
+                .zero_variant_name = null,
+            };
+            errdefer ne.deinit(w.gpa);
+
+            try w.result.enum_field_variants.ensureUnusedCapacity(w.gpa, @intCast(enum_decl.fields.len));
+            try w.result.native_enums.ensureUnusedCapacity(w.gpa, 1);
+
+            for (enum_decl.fields, variants) |field_node, vname| {
+                w.result.enum_field_variants.putAssumeCapacity(field_node, .{
+                    .enum_qt_idx = enum_idx,
+                    .variant_name = vname,
+                });
+                if (ne.zero_variant_name == null) {
+                    if (w.tree.value_map.get(field_node)) |val| {
+                        if (val.isZero(w.comp)) ne.zero_variant_name = vname;
+                    }
+                }
+            }
+            w.result.native_enums.putAssumeCapacity(enum_idx, ne);
+        }
     }
 };
+
+/// Computes clean Zig variant names for a promoted C enum.
+///
+/// If all enumerators share a common prefix ending with `_` (length >= 2, e.g.
+/// `STATUS_` in `STATUS_OK`, `STATUS_ERR_EOF`), strips that prefix and converts
+/// the suffixes to lowercase `snake_case` — ONLY if every resulting name is a
+/// valid, non-empty, lowercase-starting, non-keyword, non-primitive, distinct
+/// Zig identifier. Otherwise keeps the original C enumerator names.
+fn computeEnumVariantNames(
+    gpa: mem.Allocator,
+    comp: *const aro.Compilation,
+    enum_ty: aro.TypeStore.Type.Enum,
+) mem.Allocator.Error!struct { []const []const u8, bool } {
+    const n = enum_ty.fields.len;
+    std.debug.assert(n > 0);
+
+    // Find longest common prefix across all enumerator names, trimmed back to `_`.
+    var prefix: []const u8 = enum_ty.fields[0].name.lookup(comp);
+    for (enum_ty.fields[1..]) |f| {
+        const name = f.name.lookup(comp);
+        const min_len = @min(prefix.len, name.len);
+        var k: usize = 0;
+        while (k < min_len and prefix[k] == name[k]) : (k += 1) {}
+        prefix = prefix[0..k];
+    }
+    const prefix_len: usize = if (mem.lastIndexOfScalar(u8, prefix, '_')) |u_pos|
+        if (u_pos >= 1) u_pos + 1 else 0
+    else
+        0;
+
+    try_strip: {
+        if (prefix_len < 2) break :try_strip;
+
+        var stripped = try gpa.alloc([]const u8, n);
+        var built: usize = 0;
+        errdefer {
+            for (stripped[0..built]) |s| gpa.free(s);
+            gpa.free(stripped);
+        }
+
+        var valid = true;
+        for (enum_ty.fields, 0..) |f, i| {
+            const raw = f.name.lookup(comp)[prefix_len..];
+            if (raw.len == 0) {
+                valid = false;
+                break;
+            }
+            const buf = try gpa.alloc(u8, raw.len);
+            for (raw, 0..) |ch, ci| {
+                buf[ci] = std.ascii.toLower(ch);
+            }
+            stripped[i] = buf;
+            built += 1;
+
+            if (!(buf[0] >= 'a' and buf[0] <= 'z')) {
+                valid = false;
+                break;
+            }
+            for (buf) |ch| {
+                if (!((ch >= 'a' and ch <= 'z') or (ch >= '0' and ch <= '9') or ch == '_')) {
+                    valid = false;
+                    break;
+                }
+            }
+            if (!valid) break;
+            if (mem.eql(u8, buf, "_") or
+                std.zig.Token.getKeyword(buf) != null or
+                std.zig.primitives.isPrimitive(buf))
+            {
+                valid = false;
+                break;
+            }
+            for (stripped[0..i]) |prev| {
+                if (mem.eql(u8, prev, buf)) {
+                    valid = false;
+                    break;
+                }
+            }
+            if (!valid) break;
+        }
+
+        if (valid) {
+            return .{ stripped, true };
+        }
+        for (stripped[0..built]) |s| gpa.free(s);
+        gpa.free(stripped);
+    }
+
+    const orig = try gpa.alloc([]const u8, n);
+    for (enum_ty.fields, 0..) |f, i| {
+        orig[i] = f.name.lookup(comp);
+    }
+    return .{ orig, false };
+}
 
 const BodyDemoteFlags = struct {
     always_demotes: bool = false,

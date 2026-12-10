@@ -1602,7 +1602,7 @@ test "phase3 (R1-3 & R1-4): string literals, ptr arith, and value-used assign_ex
     try testing.expect(std.mem.indexOf(u8, out, "const cur: [*c]const c_int") != null);
     // R1-4: Value-used `assign_expr` MUST force `x`, `c`, `cur`, and `N4.next` to `[*c]`.
     try testing.expect(std.mem.indexOf(u8, out, "fn ret_assign(b: [*c]const N4, c: [*c]const N4)") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "next: [*c]struct_N4") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "next: [*c]N4") != null);
 }
 
 test "phase3 (R1-5 & R1-6): non-sliceable ternary/cast addr-of and bool array index" {
@@ -1792,4 +1792,612 @@ test "phase3 (R2-1, R2-2, R2-3): stmt-level value assign, explicit no_op casts, 
     const cb_pos = std.mem.indexOf(u8, out, "fn comptime_bool_idx") orelse return error.MissingCb;
     try testing.expect(std.mem.indexOf(u8, out[cb_pos..], "lut[@intFromBool(") != null);
     try testing.expect(std.mem.indexOf(u8, out[cb_pos..], "@intFromBool(") != null);
+}
+
+// ============================================================================
+// Phase 4 TDD tests: Struct dedup, native enums, bitfields, C stdlib lifting
+// ============================================================================
+
+test "phase4: deduplicates typedef struct Foo { ... } Foo; into a single pub const Foo" {
+    const out = try translateSnippet(testing.allocator,
+        \\typedef struct Node {
+        \\    int value;
+        \\    struct Node *next;
+        \\} Node;
+        \\int first_val(const Node *n) {
+        \\    return n->value;
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    try testing.expect(std.mem.indexOf(u8, out, "pub const Node = extern struct") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "struct_Node") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "next: ?*Node = null") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "pub fn first_val(n: *const Node) c_int") != null);
+}
+
+test "phase4: promotes clean status enum to native Zig enum(c_int) and keeps bitflag enum as int" {
+    const out = try translateSnippet(testing.allocator,
+        \\typedef enum {
+        \\    STATUS_OK = 0,
+        \\    STATUS_ERR_EOF = -1,
+        \\    STATUS_ERR_BAD = -2
+        \\} Status;
+        \\typedef enum {
+        \\    FLAG_A = 1,
+        \\    FLAG_B = 2
+        \\} Flags;
+        \\Status check_status(int x) {
+        \\    if (x < 0) return STATUS_ERR_BAD;
+        \\    if (x == 0) return STATUS_ERR_EOF;
+        \\    return STATUS_OK;
+        \\}
+        \\int is_ok(Status st) {
+        \\    switch (st) {
+        \\        case STATUS_OK: return 1;
+        \\        case STATUS_ERR_EOF: return 0;
+        \\        default: return -1;
+        \\    }
+        \\}
+        \\int combine_flags(void) {
+        \\    return FLAG_A | FLAG_B;
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    try testing.expect(std.mem.indexOf(u8, out, "pub const Status = enum(c_int)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "ok = 0") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "err_eof = -1") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "return .ok;") != null);
+    try testing.expect(std.mem.indexOf(u8, out, ".ok =>") != null);
+    // Bitflag enum used with `|` must NOT be promoted to Zig enum.
+    try testing.expect(std.mem.indexOf(u8, out, "pub const Flags = enum(") == null);
+}
+
+test "phase4: lowers layout-verified bitfield structs to packed struct instead of opaque" {
+    const out = try translateSnippet(testing.allocator,
+        \\typedef unsigned char uint8_t;
+        \\typedef unsigned short uint16_t;
+        \\typedef unsigned int uint32_t;
+        \\typedef struct Reg32 {
+        \\    uint32_t op : 5;
+        \\    uint32_t flags : 11;
+        \\    uint32_t payload : 16;
+        \\} Reg32;
+        \\typedef struct PacketHeader {
+        \\    uint8_t version : 4;
+        \\    uint8_t flags : 4;
+        \\    uint16_t length;
+        \\} PacketHeader;
+        \\uint32_t read_reg(const Reg32 *r) {
+        \\    return r->op + r->flags + r->payload;
+        \\}
+        \\uint32_t read_pkt(const PacketHeader *h) {
+        \\    return (uint32_t)h->version + (uint32_t)h->flags + (uint32_t)h->length;
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    try testing.expect(std.mem.indexOf(u8, out, "opaque {}") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "pub const Reg32 = packed struct(u32)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "op: u5 = 0") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "pub const PacketHeader = extern struct") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "packed struct(u8)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "length: u16 = 0") != null);
+}
+
+test "phase4: lifts memcpy, memset, memmove, memcmp == 0, and strlen to Zig builtins / std.mem" {
+    const out = try translateSnippet(testing.allocator,
+        \\typedef unsigned char uint8_t;
+        \\typedef unsigned long size_t;
+        \\void *memcpy(void *dst, const void *src, size_t n);
+        \\void *memmove(void *dst, const void *src, size_t n);
+        \\void *memset(void *dst, int c, size_t n);
+        \\int memcmp(const void *a, const void *b, size_t n);
+        \\size_t strlen(const char *s);
+        \\void buf_ops(uint8_t *dst, const uint8_t *src, size_t n) {
+        \\    memcpy(dst, src, n);
+        \\    memmove(dst, src, n);
+        \\    memset(dst, 0, n);
+        \\}
+        \\int buf_eq(const uint8_t *a, const uint8_t *b, size_t n) {
+        \\    return memcmp(a, b, n) == 0;
+        \\}
+        \\size_t str_len(const char *s) {
+        \\    return strlen(s);
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    try testing.expect(std.mem.indexOf(u8, out, "@memcpy(") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "@memmove(") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "@memset(") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "std.mem.eql(u8,") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "std.mem.len(") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "const std = @import(\"std\");") != null);
+}
+
+test "phase4 edge: struct/union/enum dedup collision guard, distinct alias, forward decl, and default mode unchanged" {
+    const src =
+        \\struct S;
+        \\typedef struct S S;
+        \\struct S { int x; };
+        \\typedef struct Opaque Opaque;
+        \\void take_opaque(Opaque *p);
+        \\typedef struct Base { int y; } Alias;
+        \\typedef union U { int a; float b; } U;
+        \\typedef enum Color { COLOR_RED = 0, COLOR_BLUE = 1 } Color;
+        \\Color pick_color(int flag) { return flag ? COLOR_RED : COLOR_BLUE; }
+        \\int read_s(const S *s) { return s->x; }
+        \\int read_u(const U *u) { return u->a; }
+    ;
+
+    const out = try translateSnippet(testing.allocator, src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    // Forward decl + same-name typedef deduplicates cleanly into a single `pub const S`.
+    try testing.expect(std.mem.indexOf(u8, out, "pub const S = extern struct") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "struct_S") == null);
+    // Forward-only opaque typedef emits `pub const Opaque = opaque { ... };`.
+    try testing.expect(std.mem.indexOf(u8, out, "pub const Opaque = opaque {") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "struct_Opaque") == null);
+    // Distinct alias keeps `struct_Base` and emits `pub const Alias = struct_Base;`.
+    try testing.expect(std.mem.indexOf(u8, out, "pub const struct_Base = extern struct") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "pub const Alias = struct_Base;") != null);
+    // Union and named enum deduplicate cleanly.
+    try testing.expect(std.mem.indexOf(u8, out, "pub const U = extern union") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "union_U") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "pub const Color = enum(c_uint)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "enum_Color") == null);
+
+    // Default mode stays 100% unchanged (`struct_S`, `union_U`, `enum_Color`).
+    const def_out = try translateSnippet(testing.allocator, src, .{ .idiomatic = false });
+    defer testing.allocator.free(def_out);
+    try testing.expect(std.mem.indexOf(u8, def_out, "pub const struct_S = extern struct") != null);
+    try testing.expect(std.mem.indexOf(u8, def_out, "pub const union_U = extern union") != null);
+    try testing.expect(std.mem.indexOf(u8, def_out, "pub const enum_Color = c_uint;") != null);
+
+    // Macro collision guard: `#define Collide 42` prevents dedup of `typedef struct Collide { ... } Collide;`.
+    const col_out = try translateSnippet(testing.allocator,
+        \\typedef struct Collide { int x; } Collide;
+        \\int get_c(const Collide *c) { return c->x; }
+        \\#define Collide 42
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(col_out);
+    try testing.expect(std.mem.indexOf(u8, col_out, "pub const struct_Collide = extern struct") != null);
+}
+
+test "phase4 edge: native enum soundness guards (dups, arith, rel, index, array size, mixed int, macro, default init, switch else)" {
+    const out = try translateSnippet(testing.allocator,
+        \\typedef enum { DUP_A = 0, DUP_B = 0 } DupEnum;
+        \\typedef enum { AR_A = 0, AR_B = 1 } ArithEnum;
+        \\typedef enum { REL_A = 0, REL_B = 1 } RelEnum;
+        \\typedef enum { IDX_A = 0, IDX_B = 1 } IdxEnum;
+        \\typedef enum { CNT_A = 0, CNT_B = 1, CNT_MAX } SizeEnum;
+        \\typedef enum { MIX_A = 0, MIX_B = 1 } MixEnum;
+        \\typedef enum { MAC_A = 0, MAC_B = 1 } MacroEnum;
+        \\#define MACRO_USE (MAC_A + 1)
+        \\typedef enum { NZ_ONE = 1, NZ_TWO = 2 } NonZeroEnum;
+        \\typedef enum { CLEAN_OK = 0, CLEAN_FAIL = 1 } CleanEnum;
+        \\typedef struct Holder {
+        \\    NonZeroEnum nz;
+        \\    CleanEnum cl;
+        \\} Holder;
+        \\int arr_sized[CNT_MAX];
+        \\int use_bad(ArithEnum a, RelEnum r, IdxEnum idx, int *p) {
+        \\    int x = MIX_A;
+        \\    return (a + 1) + (r < REL_B) + p[idx] + x;
+        \\}
+        \\int switch_no_default(CleanEnum c) {
+        \\    switch (c) {
+        \\        case CLEAN_OK: return 1;
+        \\        case CLEAN_FAIL: return 0;
+        \\    }
+        \\    return -1;
+        \\}
+        \\int cmp_nz(NonZeroEnum a, NonZeroEnum b) {
+        \\    return a == b || a == NZ_ONE;
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    // Every unsound enum must remain integer (NOT promoted to Zig `enum(...)`).
+    try testing.expect(std.mem.indexOf(u8, out, "pub const DupEnum = enum(") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "pub const ArithEnum = enum(") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "pub const RelEnum = enum(") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "pub const IdxEnum = enum(") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "pub const SizeEnum = enum(") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "pub const MixEnum = enum(") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "pub const MacroEnum = enum(") == null);
+
+    // Clean enums ARE promoted with proper non-exhaustive `, _` and safe default initializers.
+    try testing.expect(std.mem.indexOf(u8, out, "pub const NonZeroEnum = enum(") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "pub const CleanEnum = enum(") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "nz: NonZeroEnum = @fromBackingInt(0)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "cl: CleanEnum = .ok") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "else => {},") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "a == .one") != null);
+}
+
+test "phase4 edge: bitfield read/write, signed bitfields, padding gaps, struct initializers, and union fallback" {
+    const out = try translateSnippet(testing.allocator,
+        \\typedef unsigned char uint8_t;
+        \\typedef unsigned short uint16_t;
+        \\typedef unsigned int uint32_t;
+        \\typedef struct Gapped {
+        \\    uint32_t a : 3;
+        \\    uint32_t : 5;
+        \\    uint32_t b : 8;
+        \\    int s : 5;
+        \\    uint32_t c : 11;
+        \\} Gapped;
+        \\typedef struct Mixed {
+        \\    uint8_t ver : 4;
+        \\    uint8_t flg : 4;
+        \\    uint16_t len;
+        \\} Mixed;
+        \\typedef union BadUnion {
+        \\    uint32_t x : 5;
+        \\    uint32_t raw;
+        \\} BadUnion;
+        \\void write_bf(Gapped *g, Mixed *m, uint32_t v, int sv) {
+        \\    g->a = 3;
+        \\    g->b = v;
+        \\    g->s = -3;
+        \\    g->s = sv;
+        \\    g->a += 1;
+        \\    m->ver = (uint8_t)v;
+        \\}
+        \\Gapped make_gapped(uint32_t v) {
+        \\    Gapped g = { 1, v, -2, 7 };
+        \\    return g;
+        \\}
+        \\Mixed make_mixed(uint8_t v, uint16_t l) {
+        \\    Mixed m = { v, 2, l };
+        \\    return m;
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    try testing.expect(std.mem.indexOf(u8, out, "pub const Gapped = packed struct(u32)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "_pad0: u5 = 0") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "s: i5 = 0") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "g.a = 3;") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "g.b = @truncate(v);") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "g.s = -3;") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "m._bf0.ver = @truncate(") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "._bf0 = .{") != null);
+    // Unnamed bitfields (`uint32_t : 5;`) must be skipped in positional struct initializers (C99 6.7.9p9).
+    try testing.expect(std.mem.indexOf(u8, out, ".a = 1,") != null);
+    try testing.expect(std.mem.indexOf(u8, out, ".b = @truncate(v),") != null);
+    try testing.expect(std.mem.indexOf(u8, out, ".s = -2,") != null);
+    try testing.expect(std.mem.indexOf(u8, out, ".c = 7,") != null);
+    // Union with bitfield MUST fall back to `opaque {}`.
+    try testing.expect(std.mem.indexOf(u8, out, "pub const BadUnion = opaque {};") != null);
+}
+
+test "phase4 edge: stdlib lifting guards (used return, non-byte ptr, memset -1, std collision, copy_and_check)" {
+    const out = try translateSnippet(testing.allocator,
+        \\typedef unsigned char uint8_t;
+        \\typedef unsigned int uint32_t;
+        \\typedef unsigned long size_t;
+        \\void *memcpy(void *dst, const void *src, size_t n);
+        \\void *memset(void *dst, int c, size_t n);
+        \\int memcmp(const void *a, const void *b, size_t n);
+        \\size_t strlen(const char *s);
+        \\typedef enum {
+        \\    STATUS_OK = 0,
+        \\    STATUS_ERR_NULL = -1,
+        \\    STATUS_ERR_BAD = -2
+        \\} Status;
+        \\void *used_ret_copy(uint8_t *dst, const uint8_t *src, size_t n) {
+        \\    return memcpy(dst, src, n);
+        \\}
+        \\void int_copy(int *dst, const int *src, size_t n) {
+        \\    memcpy(dst, src, n * sizeof(int));
+        \\}
+        \\void fill_ff(uint8_t *dst, int c, size_t n) {
+        \\    memset(dst, -1, n);
+        \\    memset(dst, c, n);
+        \\}
+        \\int neq_and_not(const uint8_t *a, const uint8_t *b, size_t n) {
+        \\    if (memcmp(a, b, n) != 0) return 0;
+        \\    return !memcmp(a, b, n);
+        \\}
+        \\uint32_t crc32_simple(const uint8_t *data, size_t len) {
+        \\    uint32_t acc = 0;
+        \\    for (size_t i = 0; i < len; i++) acc += data[i];
+        \\    return acc;
+        \\}
+        \\Status copy_and_check(uint8_t *dst, const uint8_t *src, size_t n) {
+        \\    Status st = STATUS_OK;
+        \\    if (!dst || !src) {
+        \\        st = STATUS_ERR_NULL;
+        \\        goto cleanup;
+        \\    }
+        \\    memcpy(dst, src, n);
+        \\    if (crc32_simple(dst, n) == 0) {
+        \\        st = STATUS_ERR_BAD;
+        \\        goto cleanup;
+        \\    }
+        \\cleanup:
+        \\    return st;
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    // Used return value and non-byte `int *` must NOT lift to `@memcpy`.
+    const used_pos = std.mem.indexOf(u8, out, "fn used_ret_copy") orelse return error.MissingFn;
+    const int_pos = std.mem.indexOf(u8, out, "fn int_copy") orelse return error.MissingFn;
+    const fill_pos = std.mem.indexOf(u8, out, "fn fill_ff") orelse return error.MissingFn;
+    try testing.expect(std.mem.indexOf(u8, out[used_pos..int_pos], "return memcpy(") != null);
+    try testing.expect(std.mem.indexOf(u8, out[int_pos..fill_pos], "_ = memcpy(") != null);
+    // `memset(dst, -1, n)` truncates cleanly to `255` and runtime `c` uses `@truncate(@as(c_uint, @bitCast(c)))`.
+    try testing.expect(std.mem.indexOf(u8, out[fill_pos..], ", 255);") != null);
+    try testing.expect(std.mem.indexOf(u8, out[fill_pos..], "@truncate(@as(c_uint, @bitCast(") != null);
+    // `memcmp != 0` and `!memcmp(...)` lift to `!std.mem.eql(u8, ...)` and `std.mem.eql(u8, ...)`.
+    try testing.expect(std.mem.indexOf(u8, out, "!std.mem.eql(u8,") != null);
+    // `copy_and_check` combines `Status` enum + `cleanup:` goto block + guarded `@memcpy`.
+    const cc_pos = std.mem.indexOf(u8, out, "fn copy_and_check") orelse return error.MissingFn;
+    try testing.expect(std.mem.indexOf(u8, out[cc_pos..], "cleanup:") != null);
+    try testing.expect(std.mem.indexOf(u8, out[cc_pos..], "@memcpy(") != null);
+    try testing.expect(std.mem.indexOf(u8, out[cc_pos..], "st = .err_null;") != null);
+
+    // C identifier named `std` (global OR local) must NOT collide with `const std = @import("std");`.
+    const std_col = try translateSnippet(testing.allocator,
+        \\typedef unsigned long size_t;
+        \\size_t strlen(const char *s);
+        \\int std = 5;
+        \\size_t measure(const char *s) {
+        \\    return strlen(s) + (size_t)std;
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(std_col);
+    try testing.expect(std.mem.indexOf(u8, std_col, "const std = @import(\"std\");") == null);
+    try testing.expect(std.mem.indexOf(u8, std_col, "@import(\"std\").mem.len(") != null);
+
+    const local_std_col = try translateSnippet(testing.allocator,
+        \\typedef unsigned long size_t;
+        \\size_t strlen(const char *s);
+        \\size_t measure_local(const char *s) {
+        \\    int std = 5;
+        \\    return strlen(s) + (size_t)std;
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(local_std_col);
+    try testing.expect(std.mem.indexOf(u8, local_std_col, "const std = @import(\"std\");") == null);
+    try testing.expect(std.mem.indexOf(u8, local_std_col, "@import(\"std\").mem.len(") != null);
+}
+
+test "phase4 (R1-1..R1-4): enum compound-assign guard, unsigned switch case, keyword variant literal, builtin_choose_expr & macro type guard" {
+    // R1-1: `x += SA_B` MUST disqualify native enum promotion.
+    const r1_1 = try translateSnippet(testing.allocator,
+        \\typedef enum { SA_A = 0, SA_B = 1 } AddEnum;
+        \\void f(AddEnum *p) {
+        \\    AddEnum x = SA_A;
+        \\    x += SA_B;
+        \\    *p = x;
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(r1_1);
+    try testing.expect(std.mem.indexOf(u8, r1_1, "pub const AddEnum = enum(") == null);
+
+    // R1-2: `switch` on unsigned native enum emits clean `.zero =>` without `@as(c_uint, .zero)`.
+    const r1_2 = try translateSnippet(testing.allocator,
+        \\typedef enum { U_ZERO = 0, U_ONE = 1 } UEnum;
+        \\int sw_u(UEnum u) {
+        \\    switch (u) {
+        \\        case U_ZERO: return 1;
+        \\        case U_ONE: return 2;
+        \\    }
+        \\    return 0;
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(r1_2);
+    try testing.expect(std.mem.indexOf(u8, r1_2, "pub const UEnum = enum(c_uint)") != null);
+    try testing.expect(std.mem.indexOf(u8, r1_2, ".zero =>") != null);
+    try testing.expect(std.mem.indexOf(u8, r1_2, "@as(c_uint, .zero)") == null);
+
+    // R1-3: Zig keyword enum variant names must render as `.@"error"` / `.@"align"`.
+    const r1_3 = try translateSnippet(testing.allocator,
+        \\typedef enum { error = 0, align = 1 } KwEnum;
+        \\KwEnum get_kw(int x) { return x ? error : align; }
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(r1_3);
+    try testing.expect(std.mem.indexOf(u8, r1_3, ".@\"error\"") != null);
+    try testing.expect(std.mem.indexOf(u8, r1_3, ".@\"align\"") != null);
+
+    // R1-4: `__builtin_choose_expr` on native enum and macro referencing enum type name `MacroStatus`.
+    const r1_4 = try translateSnippet(testing.allocator,
+        \\typedef enum { CH_A = 0, CH_B = 1 } ChooseEnum;
+        \\ChooseEnum choose_it(void) { return __builtin_choose_expr(1, CH_A, CH_B); }
+        \\typedef enum { MS_OK = 0, MS_BAD = 1 } MacroStatus;
+        \\MacroStatus ms_id(MacroStatus s) { return s; }
+        \\#define DEFAULT_MS ((MacroStatus)0)
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(r1_4);
+    try testing.expect(std.mem.indexOf(u8, r1_4, "pub const ChooseEnum = enum(") != null);
+    try testing.expect(std.mem.indexOf(u8, r1_4, "return .a;") != null);
+    try testing.expect(std.mem.indexOf(u8, r1_4, "pub const MacroStatus = enum(") == null);
+}
+
+test "phase4 (R1-5..R1-8): bitfield addr-of regular field, bool/signed inc/dec, synthetic name collision, typeof & comma widening" {
+    const out = try translateSnippet(testing.allocator,
+        \\typedef unsigned char uint8_t;
+        \\typedef unsigned short uint16_t;
+        \\typedef unsigned int uint32_t;
+        \\typedef struct AddrBf {
+        \\    uint16_t flags : 16;
+        \\    uint16_t length;
+        \\} AddrBf;
+        \\uint16_t *get_len(AddrBf *r) { return &r->length; }
+        \\typedef struct IncBf {
+        \\    _Bool b : 1;
+        \\    int s : 5;
+        \\    uint32_t pad : 26;
+        \\} IncBf;
+        \\int inc_test(IncBf *r) {
+        \\    r->b++;
+        \\    r->b--;
+        \\    r->s++;
+        \\    return ++r->s;
+        \\}
+        \\typedef struct CollidePacked {
+        \\    uint32_t _pad0 : 3;
+        \\    uint32_t : 5;
+        \\    uint32_t a : 24;
+        \\} CollidePacked;
+        \\typedef struct CollideMix {
+        \\    uint8_t _bf0 : 4;
+        \\    uint8_t x : 4;
+        \\    uint16_t _pad0;
+        \\} CollideMix;
+        \\uint32_t read_collide(const CollidePacked *p, const CollideMix *m) {
+        \\    return p->_pad0 + p->a + m->_bf0 + m->_pad0;
+        \\}
+        \\typedef struct WidenBf {
+        \\    uint32_t op : 5;
+        \\    uint32_t rest : 27;
+        \\} WidenBf;
+        \\uint32_t comma_and_typeof(const WidenBf *r) {
+        \\    __typeof__(r->op) x = (1, r->op) + (1, r->op);
+        \\    return x;
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    // R1-5: `&r->length` forces `AddrBf` to `extern struct` (not `packed struct(u32)`).
+    try testing.expect(std.mem.indexOf(u8, out, "pub const AddrBf = extern struct") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "pub const AddrBf = packed struct") == null);
+
+    // R1-6: `_Bool` bitfield inc/dec uses `= 1` / `^= 1`, signed `i5` uses wrapping `+%=`.
+    const inc_pos = std.mem.indexOf(u8, out, "fn inc_test") orelse return error.MissingIncTest;
+    const col_pos = std.mem.indexOf(u8, out, "fn read_collide") orelse return error.MissingReadCollide;
+    const inc_body = out[inc_pos..col_pos];
+    try testing.expect(std.mem.indexOf(u8, inc_body, "= 1;") != null);
+    try testing.expect(std.mem.indexOf(u8, inc_body, "^= 1;") != null);
+    try testing.expect(std.mem.indexOf(u8, inc_body, "+%= 1") != null);
+
+    // R1-7: Synthetic `_padN` and `_bfN` must skip existing C field names.
+    try testing.expect(std.mem.indexOf(u8, out, "_pad1: u5 = 0") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "_bf1: packed struct(u8)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "m._bf1._bf0") != null);
+
+    // R1-8: `__typeof__(r->op)` resolves to `u32` (not `@TypeOf(r.op)`), and comma RHS widens `r.op`.
+    const wt_pos = std.mem.indexOf(u8, out, "fn comma_and_typeof") orelse return error.MissingWiden;
+    const wt_body = out[wt_pos..];
+    try testing.expect(std.mem.indexOf(u8, wt_body, "@TypeOf(r.op)") == null);
+    try testing.expect(std.mem.indexOf(u8, wt_body, "const x: u32 =") != null);
+    try testing.expect(std.mem.indexOf(u8, wt_body, "@as(u32, r.op)") != null);
+}
+
+test "phase4 (R1-9..R1-13): stdlib single-eval & opt side effects, strlen &s[i], enum std collision, const-first dedup, union unnamed bitfield" {
+    // R1-9: non-pure/volatile length hoisted to single evaluation; non-pure arg under opt guard hoisted before `if`.
+    const r1_9 = try translateSnippet(testing.allocator,
+        \\typedef unsigned char uint8_t;
+        \\typedef unsigned long size_t;
+        \\void *memcpy(void *dst, const void *src, size_t n);
+        \\size_t next_len(void);
+        \\const uint8_t *next_src(void);
+        \\extern volatile size_t vlen;
+        \\void copy_dyn(uint8_t *dst, const uint8_t *src) {
+        \\    memcpy(dst, src, next_len());
+        \\}
+        \\void copy_vol(uint8_t *dst, const uint8_t *src) {
+        \\    memcpy(dst, src, vlen);
+        \\}
+        \\void copy_opt_se(uint8_t *dst, size_t n) {
+        \\    if (!dst) return;
+        \\    memcpy(dst, next_src(), n);
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(r1_9);
+    const dyn_pos = std.mem.indexOf(u8, r1_9, "fn copy_dyn") orelse return error.MissingDyn;
+    const vol_pos = std.mem.indexOf(u8, r1_9, "fn copy_vol") orelse return error.MissingVol;
+    const opt_pos = std.mem.indexOf(u8, r1_9, "fn copy_opt_se") orelse return error.MissingOpt;
+    // `next_len()` must appear only ONCE in `copy_dyn`!
+    const dyn_body = r1_9[dyn_pos..vol_pos];
+    const first_nl = std.mem.indexOf(u8, dyn_body, "next_len()") orelse return error.MissingNextLen;
+    try testing.expect(std.mem.indexOf(u8, dyn_body[first_nl + 10 ..], "next_len()") == null);
+    // `vlen` must appear only ONCE in `copy_vol`!
+    const vol_body = r1_9[vol_pos..opt_pos];
+    const first_vl = std.mem.indexOf(u8, vol_body, "vlen") orelse return error.MissingVlen;
+    try testing.expect(std.mem.indexOf(u8, vol_body[first_vl + 4 ..], "vlen") == null);
+    // `next_src()` must NOT be gated inside `if (n != 0)` (must execute unconditionally before `if`)!
+    const opt_body = r1_9[opt_pos..];
+    const ns_pos = std.mem.indexOf(u8, opt_body, "next_src()") orelse return error.MissingNextSrc;
+    if (std.mem.indexOf(u8, opt_body, "if (n != 0)")) |if_pos| {
+        try testing.expect(ns_pos < if_pos);
+    }
+
+    // R1-10: `strlen(&s[i])` must coerce `&s[i]` to `[*c]const u8` (or keep `strlen`), never raw `std.mem.len(&s[i])`.
+    const r1_10 = try translateSnippet(testing.allocator,
+        \\typedef unsigned long size_t;
+        \\size_t strlen(const char *s);
+        \\size_t tail_len(const char *s, size_t i) {
+        \\    return strlen(&s[i]);
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(r1_10);
+    try testing.expect(std.mem.indexOf(u8, r1_10, "std.mem.len(&s[i])") == null);
+
+    // R1-11: Enum constant named `std` declared AFTER `strlen` must prevent `const std = @import("std");`.
+    const r1_11 = try translateSnippet(testing.allocator,
+        \\typedef unsigned long size_t;
+        \\size_t strlen(const char *s);
+        \\size_t sl(const char *s) { return strlen(s); }
+        \\enum Mode { std = 0 };
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(r1_11);
+    try testing.expect(std.mem.indexOf(u8, r1_11, "const std = @import(\"std\");") == null);
+    try testing.expect(std.mem.indexOf(u8, r1_11, "@import(\"std\").mem.len(") != null);
+
+    // R1-12: `extern const struct CFoo g_cfoo;` before `typedef struct CFoo CFoo; struct CFoo { int x; };` deduplicates cleanly.
+    const r1_12 = try translateSnippet(testing.allocator,
+        \\extern const struct CFoo g_cfoo;
+        \\typedef struct CFoo CFoo;
+        \\struct CFoo { int x; };
+        \\int get_cfoo(const CFoo *f) { return f->x; }
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(r1_12);
+    try testing.expect(std.mem.indexOf(u8, r1_12, "pub const CFoo = extern struct") != null);
+    try testing.expect(std.mem.indexOf(u8, r1_12, "struct_CFoo") == null);
+
+    // R1-13: Union with leading unnamed bitfield `union UBf { int : 4; int x; } u = { 42 };` parses cleanly without error.
+    const r1_13 = try translateSnippet(testing.allocator,
+        \\typedef union UBf { int : 4; int x; } UBf;
+        \\int init_ubf(void) {
+        \\    UBf u = { 42 };
+        \\    return u.x;
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(r1_13);
+    try testing.expect(std.mem.indexOf(u8, r1_13, "pub const UBf = opaque") != null);
+}
+
+test "phase4 (R2-1): hoisted decayed fixed-size array under optional guard stays pointer (not value copy)" {
+    const out = try translateSnippet(testing.allocator,
+        \\typedef unsigned char uint8_t;
+        \\typedef unsigned long size_t;
+        \\void *memcpy(void *dst, const void *src, size_t n);
+        \\int memcmp(const void *a, const void *b, size_t n);
+        \\typedef struct Box { uint8_t buf[16]; } Box;
+        \\Box *get_box(void);
+        \\void copy_into_box(const uint8_t *opt_src, size_t n) {
+        \\    if (!opt_src) return;
+        \\    memcpy(get_box()->buf, opt_src, n);
+        \\}
+        \\int cmp_box(const uint8_t *opt_src, size_t n) {
+        \\    if (!opt_src) return 0;
+        \\    return memcmp(get_box()->buf, opt_src, n) == 0;
+        \\}
+    , .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    // Must decay `get_box()->buf` to a mutable pointer (not `const dst = get_box().*.buf;` by value!).
+    try testing.expect(std.mem.indexOf(u8, out, "const dst = get_box().*.buf;") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "const lhs = get_box().*.buf;") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "@ptrCast(@alignCast(&get_box().*.buf))") != null);
+    // Hoisted/guarded `memcmp(...) == 0` returning `c_int` must wrap the bool block in `@intFromBool`.
+    try testing.expect(std.mem.indexOf(u8, out, "return @intFromBool(") != null);
 }
