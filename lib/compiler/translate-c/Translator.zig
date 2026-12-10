@@ -1428,7 +1428,7 @@ fn transVarDecl(t: *Translator, scope: *Scope, variable: Node.Variable, decl_nod
     };
 
     const array_ty = variable.qt.get(t.comp, .array);
-    var is_const = variable.qt.@"const" or (array_ty != null and array_ty.?.elem.@"const");
+    var is_const = isArrayOrElemConst(t.comp, variable.qt);
     // In C (C99 §6.9.2p1), a file-scope `extern` declaration with an initializer
     // is an external definition rather than an external import; Zig forbids
     // initializers on `extern` bindings and exports definitions via `export`.
@@ -1881,9 +1881,12 @@ fn transType(t: *Translator, scope: *Scope, qt: QualType, source_loc: TokenIndex
         .pointer => |pointer_ty| {
             const child_qt = pointer_ty.child;
 
+            // Per C99 §6.7.3p8, qualifiers on a pointer-to-array (`const char (*)[20]`)
+            // attach to the nested array element type; propagate them onto the Zig
+            // pointer (`[*c]const [20]u8`) because Zig arrays carry no element `const`.
             const is_fn_proto = child_qt.is(t.comp, .func);
-            const is_const = is_fn_proto or child_qt.@"const";
-            const is_volatile = child_qt.@"volatile";
+            const is_const = is_fn_proto or isArrayOrElemConst(t.comp, child_qt);
+            const is_volatile = isArrayOrElemVolatile(t.comp, child_qt);
             const elem_type = try t.transType(scope, child_qt, source_loc);
             const ptr_info: @FieldType(ast.Payload.Pointer, "data") = .{
                 .is_const = is_const,
@@ -1906,9 +1909,11 @@ fn transType(t: *Translator, scope: *Scope, qt: QualType, source_loc: TokenIndex
             switch (array_ty.len) {
                 .incomplete, .unspecified_variable => {
                     const elem_type = try t.transType(scope, elem_qt, source_loc);
+                    // Propagate `const`/`volatile` from outer array or any nested element
+                    // (e.g. `extern const char rows[][16]` -> `[*c]const [16]u8`).
                     return ZigTag.c_pointer.create(t.arena, .{
-                        .is_const = elem_qt.@"const",
-                        .is_volatile = elem_qt.@"volatile",
+                        .is_const = isArrayOrElemConst(t.comp, qt),
+                        .is_volatile = isArrayOrElemVolatile(t.comp, qt),
                         .is_allowzero = false,
                         .elem_type = elem_type,
                     });
@@ -2249,19 +2254,22 @@ fn transPointerTypeWithKind(
     const child_qt = ptr_ty.child;
     const elem_type = try t.transType(scope, child_qt, source_loc);
     // Defensively match `transType` if translating `child_qt` demoted the record
-    // to `opaque {}` (where Zig only permits optional single pointers `?*T`).
+    // to `opaque {}` (where Zig only permits optional single pointers `?*T`), and
+    // propagate nested array-element `const`/`volatile` onto the Zig pointer.
+    const is_const = isArrayOrElemConst(t.comp, child_qt);
+    const is_volatile = isArrayOrElemVolatile(t.comp, child_qt);
     if (t.typeIsOpaque(child_qt) or t.typeWasDemotedToOpaque(child_qt)) {
         const ptr = try ZigTag.single_pointer.create(t.arena, .{
-            .is_const = child_qt.@"const",
-            .is_volatile = child_qt.@"volatile",
+            .is_const = is_const,
+            .is_volatile = is_volatile,
             .is_allowzero = false,
             .elem_type = elem_type,
         });
         return ZigTag.optional_type.create(t.arena, ptr);
     }
     const ptr_info: @FieldType(ast.Payload.Pointer, "data") = .{
-        .is_const = child_qt.@"const",
-        .is_volatile = child_qt.@"volatile",
+        .is_const = is_const,
+        .is_volatile = is_volatile,
         .is_allowzero = false,
         .elem_type = elem_type,
     };
@@ -4727,14 +4735,19 @@ fn transExpr(t: *Translator, scope: *Scope, expr: Node.Index, used: ResultUsed) 
             }
             const bool_operand = try t.transBoolExpr(scope, bool_not_expr.operand);
             if (t.idiomatic) {
-                // Fold `!(p != null)` -> `p == null` and `!(p == null)` -> `p != null`
-                // directly so C idioms like `if (!p)` emit clean Zig null checks.
+                // Fold `!(p != null)` -> `p == null`, `!(p == null)` -> `p != null`,
+                // and `!(@backingInt(e) != 0)` -> `@backingInt(e) == 0` (and vice versa)
+                // so C idioms like `if (!p)` and `if (!get_status())` emit clean Zig checks.
                 if (bool_operand.castTag(.not_equal)) |bin| {
-                    if (bin.data.lhs.tag() == .null_literal or bin.data.rhs.tag() == .null_literal) {
+                    if (bin.data.lhs.tag() == .null_literal or bin.data.rhs.tag() == .null_literal or
+                        (bin.data.lhs.tag() == .int_from_enum and bin.data.rhs.tag() == .zero_literal))
+                    {
                         break :bool_not_res try ZigTag.equal.create(t.arena, bin.data);
                     }
                 } else if (bool_operand.castTag(.equal)) |bin| {
-                    if (bin.data.lhs.tag() == .null_literal or bin.data.rhs.tag() == .null_literal) {
+                    if (bin.data.lhs.tag() == .null_literal or bin.data.rhs.tag() == .null_literal or
+                        (bin.data.lhs.tag() == .int_from_enum and bin.data.rhs.tag() == .zero_literal))
+                    {
                         break :bool_not_res try ZigTag.not_equal.create(t.arena, bin.data);
                     }
                 }
@@ -5102,7 +5115,7 @@ fn transBoolExpr(t: *Translator, scope: *Scope, expr: Node.Index) TransError!Zig
         return maybe_bool_res;
     }
 
-    return t.finishBoolExpr(expr.qt(t.tree), maybe_bool_res);
+    return t.finishBoolExpr(scope, expr.qt(t.tree), maybe_bool_res);
 }
 
 fn toNonBool(t: *Translator, node: ZigNode, qt: QualType) Error!ZigNode {
@@ -5111,7 +5124,60 @@ fn toNonBool(t: *Translator, node: ZigNode, qt: QualType) Error!ZigNode {
     return ZigTag.int_from_bool.create(t.arena, node);
 }
 
-fn finishBoolExpr(t: *Translator, qt: QualType, node: ZigNode) TransError!ZigNode {
+/// Returns true when `-fidiomatic` promoted C type `qt` to a native Zig `enum(...)`
+/// rather than emitting it as a plain integer typedef.
+fn isNativeEnumType(t: *const Translator, qt: QualType) bool {
+    if (!t.idiomatic) return false;
+    const tu = if (t.tu_info) |*info| info else return false;
+    return tu.getNativeEnum(t.comp, qt) != null;
+}
+
+/// Returns true if `node` may have untyped `@TypeOf(.enum_literal)` in Zig
+/// (a bare `.variant`, or an `if`/block whose result branches are all untyped
+/// enum literals) so `@backingInt(...)` cannot infer a concrete enum type.
+fn mayBeUntypedEnumLiteral(node: ZigNode) bool {
+    return switch (node.tag()) {
+        .enum_literal => true,
+        .@"if" => blk: {
+            const payload = node.castTag(.@"if").?.data;
+            const then_untyped = mayBeUntypedEnumLiteral(payload.then);
+            const else_untyped = if (payload.@"else") |e| mayBeUntypedEnumLiteral(e) else true;
+            break :blk then_untyped and else_untyped;
+        },
+        .block => blk: {
+            const payload = node.castTag(.block).?.data;
+            if (payload.stmts.len == 0) break :blk false;
+            const last = payload.stmts[payload.stmts.len - 1];
+            if (last.castTag(.break_val)) |bv| {
+                break :blk mayBeUntypedEnumLiteral(bv.data.val);
+            }
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
+/// Converts a translated expression of promoted native Zig enum type `qt` to its
+/// backing integer via `@backingInt(...)` so integer comparisons against `0`
+/// (from C truthiness checks like `if (get_status())`) typecheck in Zig.
+///
+/// If `node` may resolve to `@TypeOf(.enum_literal)` (e.g. bare `.variant` or
+/// `if (cond) .a else .b`), annotates it with `@as(EnumT, node)` first because
+/// `@backingInt(...)` requires a concrete enum type.
+fn wrapNativeEnumAsInt(t: *Translator, scope: *Scope, qt: QualType, node: ZigNode) TransError!ZigNode {
+    if (!t.isNativeEnumType(qt)) return node;
+    const enum_node = if (mayBeUntypedEnumLiteral(node)) blk: {
+        const ne = t.tu_info.?.getNativeEnum(t.comp, qt).?;
+        const ty_node = try t.transType(scope, ne.enum_qt, 0);
+        break :blk try t.createAsNode(ty_node, node);
+    } else node;
+    return ZigTag.int_from_enum.create(t.arena, enum_node);
+}
+
+/// Finishes lowering a C scalar expression `node` (with C type `qt`) into a Zig
+/// `bool` condition (`!= null` for pointers, `@backingInt(node) != 0` for
+/// promoted native Zig enums, and `!= 0` for arithmetic scalars).
+fn finishBoolExpr(t: *Translator, scope: *Scope, qt: QualType, node: ZigNode) TransError!ZigNode {
     const sk = qt.scalarKind(t.comp);
     if (sk == .bool) return node;
     if (sk == .nullptr_t) {
@@ -5123,8 +5189,9 @@ fn finishBoolExpr(t: *Translator, qt: QualType, node: ZigNode) TransError!ZigNod
         return ZigTag.not_equal.create(t.arena, .{ .lhs = node, .rhs = ZigTag.null_literal.init() });
     }
     if (sk != .none) {
-        // node != 0
-        return ZigTag.not_equal.create(t.arena, .{ .lhs = node, .rhs = ZigTag.zero_literal.init() });
+        // Native Zig enums cannot be compared directly with integer `0`.
+        const lhs = try t.wrapNativeEnumAsInt(scope, qt, node);
+        return ZigTag.not_equal.create(t.arena, .{ .lhs = lhs, .rhs = ZigTag.zero_literal.init() });
     }
     unreachable; // Unexpected bool expression type
 }
@@ -5156,6 +5223,15 @@ fn transCastExpr(
             const operand = cast.operand.get(t.tree);
             if (operand == .cast and operand.cast.kind != .lval_to_rval) {
                 return t.transCastExpr(scope, operand.cast, dest_qt, used, suppress_as);
+            }
+            // For signed native enums (`enum(c_int)`), Aro lowers C's implicit
+            // `int -> SignedStatus` conversion (e.g. `ERR_OK`) as `.no_op` rather
+            // than `.int_cast`. Delegate to `transNativeEnumExpr` so `suppress_as`
+            // controls whether `.ok` gets `@as(SignedStatus, .ok)` consistently
+            // with unsigned enums (`enum(c_uint)`).
+            if (t.idiomatic and cast.implicit and t.isNativeEnumType(dest_qt)) {
+                const dest_idx = @backingInt(dest_qt.base(t.comp).qt.unqualified()._index);
+                return t.maybeSuppressResult(used, try t.transNativeEnumExpr(scope, cast.operand, dest_idx, suppress_as));
             }
             var res = try t.transExpr(scope, cast.operand, used);
             if (used == .used and dest_qt.isPointer(t.comp) and cast.operand.qt(t.tree).isPointer(t.comp)) {
@@ -5388,8 +5464,10 @@ fn transCastExpr(
             }
             const sub_expr_node = try t.transExpr(scope, cast.operand, .used);
             if (sub_expr_node.isBoolRes()) return sub_expr_node;
-            if (cast.operand.qt(t.tree).is(t.comp, .bool)) return sub_expr_node;
-            const cmp_node = try ZigTag.not_equal.create(t.arena, .{ .lhs = sub_expr_node, .rhs = ZigTag.zero_literal.init() });
+            const operand_qt = cast.operand.qt(t.tree);
+            if (operand_qt.is(t.comp, .bool)) return sub_expr_node;
+            const lhs = try t.wrapNativeEnumAsInt(scope, operand_qt, sub_expr_node);
+            const cmp_node = try ZigTag.not_equal.create(t.arena, .{ .lhs = lhs, .rhs = ZigTag.zero_literal.init() });
             return t.maybeSuppressResult(used, cmp_node);
         },
         .float_to_bool => {
@@ -5690,28 +5768,11 @@ fn markLvalueMutated(t: *const Translator, scope: *Scope, expr: Node.Index) void
     }
 }
 
-/// Returns true if `qt` (or any nested array element type of `qt`, per C99
-/// §6.7.3p8 where qualifiers on an array attach to its element type) is `const`.
-fn isArrayOrElemConst(comp: *const aro.Compilation, qt: QualType) bool {
-    var cur = qt;
-    while (true) {
-        if (cur.@"const") return true;
-        if (cur.get(comp, .array)) |arr| {
-            cur = arr.elem;
-        } else return false;
-    }
-}
+/// Delegates to `Analysis.isArrayOrElemConst` (C99 §6.7.3p8 array/element `const`).
+const isArrayOrElemConst = Analysis.isArrayOrElemConst;
 
-/// Returns true if `qt` (or any nested array element type of `qt`) is `volatile`.
-fn isArrayOrElemVolatile(comp: *const aro.Compilation, qt: QualType) bool {
-    var cur = qt;
-    while (true) {
-        if (cur.@"volatile") return true;
-        if (cur.get(comp, .array)) |arr| {
-            cur = arr.elem;
-        } else return false;
-    }
-}
+/// Delegates to `Analysis.isArrayOrElemVolatile` (C99 §6.7.3p8 array/element `volatile`).
+const isArrayOrElemVolatile = Analysis.isArrayOrElemVolatile;
 
 /// Returns the fixed array length of `expr` if its emitted Zig declaration has
 /// a fixed `[N]T` array type.
@@ -6117,7 +6178,7 @@ fn transBinaryCondExpr(
     defer cond_scope.deinit();
 
     const cond_ident = try ZigTag.identifier.create(t.arena, cond_temp);
-    const cond_node = try t.finishBoolExpr(conditional.cond.qt(t.tree), cond_ident);
+    const cond_node = try t.finishBoolExpr(&cond_scope.base, conditional.cond.qt(t.tree), cond_ident);
     var then_body = cond_ident;
     if (!res_is_bool and init_node.isBoolRes()) {
         then_body = try ZigTag.int_from_bool.create(t.arena, then_body);
@@ -6191,8 +6252,15 @@ fn transAssignExpr(t: *Translator, scope: *Scope, bin: Node.Binary, used: Result
 
     const tmp = try block_scope.reserveMangledName("tmp");
 
-    const rhs = try t.transExpr(&block_scope.base, bin.rhs, .used);
     const lhs_qt = bin.lhs.qt(t.tree);
+    // When assigning to a promoted native Zig enum in a value-producing expression
+    // (e.g. `if ((st = ERR_OK))`), translate the RHS with `.with_as` so `tmp`
+    // gets concrete type `SignedStatus` rather than `@TypeOf(.enum_literal)`
+    // (which Zig rejects in `@backingInt(blk)`).
+    const rhs = if (t.isNativeEnumType(lhs_qt)) blk_enum: {
+        const lhs_enum_idx = @backingInt(lhs_qt.base(t.comp).qt.unqualified()._index);
+        break :blk_enum try t.transNativeEnumExpr(&block_scope.base, bin.rhs, lhs_enum_idx, .with_as);
+    } else try t.transExpr(&block_scope.base, bin.rhs, .used);
     const tmp_decl = try ZigTag.var_simple.create(t.arena, .{
         .name = tmp,
         .init = try t.toNonBool(rhs, lhs_qt),
@@ -7193,7 +7261,7 @@ fn transSliceCallArg(
         // Only mark the local array as mutated when passing a mutable slice (`[]T`);
         // for `[]const T`, keep `_ = &arr;` if `arr` remained `var` so Zig does not
         // diagnose "local variable is never mutated".
-        if (!callee_param_qt.childType(t.comp).@"const") {
+        if (!isArrayOrElemConst(t.comp, callee_param_qt.childType(t.comp))) {
             t.markLvalueMutated(scope, arr_expr);
         }
         break :blk arr_node;

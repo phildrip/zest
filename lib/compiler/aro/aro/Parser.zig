@@ -7061,6 +7061,19 @@ pub const Result = struct {
         const a_sk = a.qt.scalarKind(p.comp);
         const b_sk = b.qt.scalarKind(p.comp);
 
+        // C99 §6.5.13/§6.5.14: logical `&&` and `||` compare each scalar
+        // operand independently against 0 and must NOT run usual arithmetic
+        // conversions between LHS and RHS (which would otherwise cast an `int`
+        // RHS to an `enum` or `double` LHS type).
+        if (kind == .boolean_logic) {
+            if (!(a_sk != .none or a_sk == .nullptr_t) or
+                !(b_sk != .none or b_sk == .nullptr_t))
+            {
+                return a.invalidBinTy(tok, b, p);
+            }
+            return;
+        }
+
         if (a_sk.isInt() and b_sk.isInt()) {
             try a.usualArithmeticConversion(b, p, tok);
             return;
@@ -7078,17 +7091,7 @@ pub const Result = struct {
         if (kind == .arithmetic) return a.invalidBinTy(tok, b, p);
 
         switch (kind) {
-            .boolean_logic => {
-                if (!(a_sk != .none or a_sk == .nullptr_t) or
-                    !(b_sk != .none or b_sk == .nullptr_t))
-                {
-                    return a.invalidBinTy(tok, b, p);
-                }
-
-                // Do integer promotions but nothing else
-                if (a_sk.isInt()) try a.castToInt(p, a.qt.promoteInt(p.comp), tok);
-                if (b_sk.isInt()) try b.castToInt(p, b.qt.promoteInt(p.comp), tok);
-            },
+            .boolean_logic => unreachable,
             .relational, .equality => {
                 if (kind == .equality and (a_sk == .nullptr_t or b_sk == .nullptr_t)) {
                     if (a_sk == .nullptr_t and b_sk == .nullptr_t) return;
@@ -9764,6 +9767,13 @@ fn fieldAccess(
     return result;
 }
 
+/// Resolves `ctx.target_name` inside `record_ty` (recursing into unnamed
+/// anonymous struct/union members) and builds the `MemberAccess` node(s).
+///
+/// Per C99 §6.5.2.3p3-4, accessing a member of a `const`- or `volatile`-qualified
+/// struct/union inherits those qualifiers onto the resulting member lvalue type,
+/// which ensures subsequent array-to-pointer decay (§6.7.3p8), `&` address-of,
+/// and nested member accesses preserve `const`/`volatile`.
 fn fieldAccessExtra(
     p: *Parser,
     base: Node.Index,
@@ -9781,9 +9791,13 @@ fn fieldAccessExtra(
         if (field.name_tok == 0) if (field.qt.getRecord(p.comp)) |field_record_ty| {
             if (!field_record_ty.hasField(p.comp, ctx.target_name)) continue;
 
+            var field_qt = field.qt;
+            field_qt.@"const" = field_qt.@"const" or ctx.base_qt.@"const";
+            field_qt.@"volatile" = field_qt.@"volatile" or ctx.base_qt.@"volatile";
+
             const access: Node.MemberAccess = .{
                 .access_tok = ctx.access_tok,
-                .qt = field.qt,
+                .qt = field_qt,
                 .base = base,
                 .member_index = @intCast(field_index),
             };
@@ -9792,15 +9806,23 @@ fn fieldAccessExtra(
             else
                 .{ .member_access_expr = access });
 
-            const ret, const offset_bits = try p.fieldAccessExtra(inner, field_record_ty, false, ctx);
+            // Forward the merged qualifiers so both `const Outer { struct { ... }; }`
+            // and `Outer { const struct { ... }; }` qualify the leaf field.
+            var inner_ctx = ctx.*;
+            inner_ctx.base_qt = field_qt;
+            const ret, const offset_bits = try p.fieldAccessExtra(inner, field_record_ty, false, &inner_ctx);
             return .{ ret, offset_bits + field.layout.offset_bits };
         };
         if (ctx.target_name == field.name) {
             if (ctx.check_deprecated) try p.checkDeprecatedUnavailable(field.field_decl, ctx.name_tok);
 
+            var field_qt = field.qt;
+            field_qt.@"const" = field_qt.@"const" or ctx.base_qt.@"const";
+            field_qt.@"volatile" = field_qt.@"volatile" or ctx.base_qt.@"volatile";
+
             const access: Node.MemberAccess = .{
                 .access_tok = ctx.access_tok,
-                .qt = field.qt,
+                .qt = field_qt,
                 .base = base,
                 .member_index = @intCast(field_index),
             };
@@ -9808,7 +9830,7 @@ fn fieldAccessExtra(
                 .{ .member_access_ptr_expr = access }
             else
                 .{ .member_access_expr = access });
-            return .{ .{ .qt = field.qt, .node = result_node }, field.layout.offset_bits };
+            return .{ .{ .qt = field_qt, .node = result_node }, field.layout.offset_bits };
         }
     }
     try p.err(ctx.name_tok, .no_such_member, .{ p.tokSlice(ctx.name_tok), ctx.base_qt });
