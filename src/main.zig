@@ -92,6 +92,7 @@ const normal_usage =
     \\  fmt              Reformat Zig source into canonical form
     \\  reduce           Minimize a bug report
     \\  translate-c      Convert C code to Zig code
+    \\  translate-cpp    Convert C++ code to Zig code
     \\
     \\  ar               Combine object files into static archive
     \\  cc               Use Zig as a drop-in C compiler
@@ -258,6 +259,7 @@ const Cmd = enum {
     cc,
     @"c++",
     @"translate-c",
+    @"translate-cpp",
     rc,
     fmt,
     objcopy,
@@ -387,6 +389,13 @@ fn mainArgs(
         .@"translate-c" => {
             dev.check(.translate_c_command);
             return buildOutputType(gpa, arena, io, args, .translate_c, environ_map);
+        },
+        .@"translate-cpp" => {
+            return jitCmd(gpa, arena, io, cmd_args, environ_map, .{
+                .cmd_name = "translate-cpp",
+                .root_src_path = "translate-cpp/main.zig",
+                .prepend_zig_exe_path = true,
+            });
         },
         .rc => {
             const use_server = cmd_args.len > 0 and std.mem.eql(u8, cmd_args[0], "--zig-integration");

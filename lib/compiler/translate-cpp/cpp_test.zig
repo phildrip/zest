@@ -3715,3 +3715,572 @@ test "phase 4 R1: multi-level namespace auto-imports, scoped enum isolation, for
         return error.ZigTestFailed;
     }
 }
+
+test "StreamingDeclExtractor: chunk-boundary invariance matches extractUserDecls" {
+    const allocator = testing.allocator;
+    const synthetic_json =
+        \\{
+        \\  "id": "0x1",
+        \\  "kind": "TranslationUnitDecl",
+        \\  "inner": [
+        \\    {
+        \\      "id": "0x2",
+        \\      "kind": "TypedefDecl",
+        \\      "isImplicit": true,
+        \\      "name": "__int128_t",
+        \\      "type": { "qualType": "__int128" },
+        \\      "inner": [
+        \\        { "id": "0x2a", "kind": "BuiltinType", "loc": { "file": "/usr/include/sys.h" } }
+        \\      ]
+        \\    },
+        \\    {
+        \\      "id": "0x3",
+        \\      "kind": "NamespaceDecl",
+        \\      "loc": { "file": "/usr/lib/libcxx/include/vector", "line": 10, "includedFrom": { "file": "/proj/foo.cpp" } },
+        \\      "name": "std",
+        \\      "inner": [
+        \\        {
+        \\          "id": "0x3a",
+        \\          "kind": "FunctionDecl",
+        \\          "loc": { "line": 12, "includedFrom": { "file": "/proj/foo.cpp" } },
+        \\          "name": "file",
+        \\          "value": "escaped \"file\": \"/wrong.h\" and \\\"includedFrom\\\": {}",
+        \\          "inner": [
+        \\            { "id": "0x3b", "kind": "CompoundStmt", "loc": { "file": "/usr/lib/libcxx/include/algorithm", "includedFrom": { "file": "/proj/foo.cpp" } } }
+        \\          ]
+        \\        }
+        \\      ]
+        \\    },
+        \\    {
+        \\      "id": "0x4",
+        \\      "kind": "FunctionDecl",
+        \\      "loc": { "line": 99 },
+        \\      "name": "inherited_sys_fn",
+        \\      "type": { "qualType": "void ()" }
+        \\    },
+        \\    {
+        \\      "id": "0x5",
+        \\      "kind": "NamespaceDecl",
+        \\      "loc": { "file": "/proj/inc/helper.h", "line": 5 },
+        \\      "name": "helper",
+        \\      "inner": [
+        \\        {
+        \\          "id": "0x5a",
+        \\          "kind": "ClassTemplateDecl",
+        \\          "name": "Box",
+        \\          "inner": [
+        \\            { "id": "0x5b", "kind": "TemplateTypeParmDecl", "name": "T" },
+        \\            {
+        \\              "id": "0x5c",
+        \\              "kind": "NonTypeTemplateParmDecl",
+        \\              "name": "N",
+        \\              "defaultArg": { "kind": "IntegerLiteral", "value": "8" }
+        \\            },
+        \\            { "id": "0x5d", "kind": "CXXRecordDecl", "name": "Box", "completeDefinition": true }
+        \\          ]
+        \\        },
+        \\        {
+        \\          "id": "0x5e",
+        \\          "kind": "EnumDecl",
+        \\          "name": "Flags",
+        \\          "inner": [
+        \\            { "id": "0x5f", "kind": "EnumConstantDecl", "name": "kReady" }
+        \\          ]
+        \\        }
+        \\      ]
+        \\    },
+        \\    {
+        \\      "id": "0x6",
+        \\      "kind": "FunctionDecl",
+        \\      "loc": { "file": "/proj/foo.cpp", "line": 1 },
+        \\      "name": "alpha",
+        \\      "type": { "qualType": "int ()" },
+        \\      "inner": [
+        \\        { "id": "0x6a", "kind": "CompoundStmt", "inner": [
+        \\          { "id": "0x6b", "kind": "ReturnStmt", "inner": [
+        \\            { "id": "0x6c", "kind": "IntegerLiteral", "type": { "qualType": "int" }, "value": "11" }
+        \\          ]}
+        \\        ]}
+        \\      ]
+        \\    },
+        \\    {
+        \\      "id": "0x7",
+        \\      "kind": "FunctionDecl",
+        \\      "loc": { "line": 2 },
+        \\      "name": "beta",
+        \\      "type": { "qualType": "int ()" },
+        \\      "inner": [
+        \\        { "id": "0x7a", "kind": "CompoundStmt", "inner": [
+        \\          { "id": "0x7b", "kind": "ReturnStmt", "inner": [
+        \\            { "id": "0x7c", "kind": "IntegerLiteral", "type": { "qualType": "int" }, "value": "22" }
+        \\          ]}
+        \\        ]}
+        \\      ]
+        \\    }
+        \\  ]
+        \\}
+    ;
+
+    const filter: ClangAst.FilterOptions = .{
+        .source_file = "/proj/foo.cpp",
+        .project_root = "/proj",
+        .include_dirs = &.{"/proj/inc"},
+    };
+
+    var ref_parsed = try ClangAst.extractUserDecls(allocator, synthetic_json, filter);
+    defer ref_parsed.deinit();
+    const ref_zig = try CppTranslator.translateParsed(allocator, &ref_parsed, filter.source_file, .{});
+    defer ref_zig.deinit(allocator);
+
+    try testing.expectEqual(@as(usize, 2), ref_parsed.decls.len);
+    try testing.expect(ref_parsed.external_symbols.len >= 3);
+
+    for ([_]usize{ 1, 2, 3, 7, 17, 64, synthetic_json.len }) |chunk_sz| {
+        var ext: ClangAst.StreamingDeclExtractor = .init(allocator, filter);
+        defer ext.deinit();
+
+        var off: usize = 0;
+        while (off < synthetic_json.len) {
+            const end = @min(off + chunk_sz, synthetic_json.len);
+            try ext.feed(synthetic_json[off..end]);
+            off = end;
+        }
+        var streamed = try ext.finish();
+        defer streamed.deinit();
+
+        try testing.expectEqual(ref_parsed.decls.len, streamed.decls.len);
+        try testing.expectEqual(ref_parsed.decl_files.len, streamed.decl_files.len);
+        for (ref_parsed.decl_files, streamed.decl_files) |rf, sf| {
+            try testing.expectEqualStrings(rf.?, sf.?);
+        }
+        try testing.expectEqual(ref_parsed.external_symbols.len, streamed.external_symbols.len);
+        for (ref_parsed.external_symbols, streamed.external_symbols) |rs, ss| {
+            try testing.expectEqualStrings(rs.name, ss.name);
+            try testing.expectEqualStrings(rs.file, ss.file);
+            try testing.expectEqualStrings(rs.ns_prefix, ss.ns_prefix);
+            try testing.expectEqualStrings(rs.enum_owner, ss.enum_owner);
+            try testing.expectEqual(rs.is_class_template, ss.is_class_template);
+            try testing.expectEqual(rs.is_definition, ss.is_definition);
+            try testing.expectEqual(rs.template_params.len, ss.template_params.len);
+        }
+
+        const streamed_zig = try CppTranslator.translateParsed(allocator, &streamed, filter.source_file, .{});
+        defer streamed_zig.deinit(allocator);
+        try testing.expectEqualStrings(ref_zig.zig_source, streamed_zig.zig_source);
+    }
+}
+
+test "streamClangAstDecls: byte-for-byte parity with dumpClangAstJson on C++20 STL + local header + auto-imports" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(work_dir);
+
+    const ext_h = try std.fmt.allocPrint(allocator, "{s}/ext_math.h", .{work_dir});
+    defer allocator.free(ext_h);
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = ext_h,
+        .data =
+        \\#pragma once
+        \\struct ScalePair {
+        \\    int factor;
+        \\    int bias;
+        \\};
+        \\int apply_scale(ScalePair s, int x);
+        \\
+        ,
+    });
+
+    const paired_h = try std.fmt.allocPrint(allocator, "{s}/stream_sample.h", .{work_dir});
+    defer allocator.free(paired_h);
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = paired_h,
+        .data =
+        \\#pragma once
+        \\#include <vector>
+        \\#include <algorithm>
+        \\#include <cmath>
+        \\#include "ext_math.h"
+        \\
+        \\/// Computes a scaled sum with STL includes present.
+        \\int compute_stream_sum(ScalePair sp, int n);
+        \\
+        ,
+    });
+
+    const cpp_path = try std.fmt.allocPrint(allocator, "{s}/stream_sample.cpp", .{work_dir});
+    defer allocator.free(cpp_path);
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = cpp_path,
+        .data =
+        \\#include "stream_sample.h"
+        \\
+        \\// Leading implementation comment must be preserved identically.
+        \\int compute_stream_sum(ScalePair sp, int n) {
+        \\    int acc = 0;
+        \\    for (int i = 0; i < n; ++i) {
+        \\        acc += apply_scale(sp, i);
+        \\    }
+        \\    return acc;
+        \\}
+        \\
+        ,
+    });
+
+    const out_zig = try std.fmt.allocPrint(allocator, "{s}/stream_sample.zig", .{work_dir});
+    defer allocator.free(out_zig);
+
+    const dump_opts: ClangAst.DumpOptions = .{
+        .source_path = cpp_path,
+        .std_version = "c++20",
+        .extra_args = &.{ "-I", work_dir },
+    };
+    const filter: ClangAst.FilterOptions = .{
+        .source_file = cpp_path,
+        .header_scope = .paired_header,
+        .include_dirs = &.{work_dir},
+        .project_root = work_dir,
+    };
+    const tr_opts: CppTranslator.TranslateOptions = .{
+        .io = io,
+        .preserve_comments = true,
+        .auto_imports = true,
+        .project_root = work_dir,
+        .output_file = out_zig,
+    };
+
+    // 1. Buffered path
+    const raw_json = try ClangAst.dumpClangAstJson(allocator, io, dump_opts);
+    defer allocator.free(raw_json);
+    const buffered = try CppTranslator.translateJson(allocator, raw_json, filter, tr_opts);
+    defer buffered.deinit(allocator);
+
+    // 2. Streaming pipe path
+    var streamed_decls = try ClangAst.streamClangAstDecls(allocator, io, dump_opts, filter);
+    defer streamed_decls.deinit();
+    const streamed = try CppTranslator.translateParsed(allocator, &streamed_decls, cpp_path, tr_opts);
+    defer streamed.deinit(allocator);
+
+    try testing.expectEqual(@as(usize, 0), buffered.parse_error_count);
+    try testing.expectEqual(@as(usize, 0), streamed.parse_error_count);
+    try testing.expectEqualStrings(buffered.zig_source, streamed.zig_source);
+    try testing.expectEqual(buffered.referenced_headers.len, streamed.referenced_headers.len);
+    for (buffered.referenced_headers, streamed.referenced_headers) |bh, sh| {
+        try testing.expectEqualStrings(bh, sh);
+    }
+    // Verify comment preservation and auto-import actually fired.
+    try testing.expect(std.mem.find(u8, streamed.zig_source, "Leading implementation comment") != null);
+    try testing.expect(std.mem.find(u8, streamed.zig_source, "ext_math.zig") != null);
+}
+
+test "streamClangAstDecls: syntax error, large stderr warning burst without pipe deadlock, and isNoLlvmError" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    // 1. Unit-test isNoLlvmError detection
+    try testing.expect(ClangAst.isNoLlvmError("error: ZigCompilerNotBuiltWithLLVMExtensions\n"));
+    try testing.expect(ClangAst.isNoLlvmError("foo.cpp:1:1: error: aro does not support compiling C objects yet\n"));
+    try testing.expect(ClangAst.isNoLlvmError("error: `zig cc` and `zig c++` unavailable: compiler built without LLVM extensions\n"));
+    try testing.expect(!ClangAst.isNoLlvmError("foo.cpp:3:5: error: use of undeclared identifier 'bar'\n"));
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(work_dir);
+
+    // 2. Invalid C++ syntax must fail cleanly with error.ClangFailed and real stderr diagnostic
+    const bad_cpp = try std.fmt.allocPrint(allocator, "{s}/broken.cpp", .{work_dir});
+    defer allocator.free(bad_cpp);
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = bad_cpp,
+        .data = "int broken_fn( { return ???; }\n",
+    });
+    var stderr_diag: std.ArrayList(u8) = .empty;
+    defer stderr_diag.deinit(allocator);
+    try testing.expectError(
+        error.ClangFailed,
+        ClangAst.streamClangAstDecls(
+            allocator,
+            io,
+            .{
+                .source_path = bad_cpp,
+                .log_errors = false,
+                .stderr_out = &stderr_diag,
+            },
+            .{ .source_file = bad_cpp },
+        ),
+    );
+    try testing.expect(std.mem.find(u8, stderr_diag.items, "error:") != null);
+
+    // 3. Large stderr warning burst (>128 KB, well over Linux's 64 KB pipe buffer)
+    // must drain concurrently without deadlocking and still produce valid Zig.
+    const noisy_cpp = try std.fmt.allocPrint(allocator, "{s}/noisy_warnings.cpp", .{work_dir});
+    defer allocator.free(noisy_cpp);
+    var noisy_src: std.ArrayList(u8) = .empty;
+    defer noisy_src.deinit(allocator);
+    for (0..1200) |idx| {
+        try noisy_src.print(
+            allocator,
+            "#warning \"synthetic pipe-stress warning number {d} padded to exceed sixty-four kilobytes of clang stderr output\"\n",
+            .{idx},
+        );
+    }
+    try noisy_src.appendSlice(allocator, "int ok_after_warnings(int x) { return x + 1; }\n");
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = noisy_cpp,
+        .data = noisy_src.items,
+    });
+
+    var parsed = try ClangAst.streamClangAstDecls(
+        allocator,
+        io,
+        .{ .source_path = noisy_cpp },
+        .{ .source_file = noisy_cpp },
+    );
+    defer parsed.deinit();
+    const res = try CppTranslator.translateParsed(allocator, &parsed, noisy_cpp, .{});
+    defer res.deinit(allocator);
+    try testing.expectEqual(@as(usize, 0), res.parse_error_count);
+    try testing.expect(std.mem.find(u8, res.zig_source, "pub fn ok_after_warnings(") != null);
+}
+
+test "translate-cpp CLI: arg parsing (--zig=, --zig-exe, --clang-zig, ZEST_CLANG_ZIG) and --help completeness" {
+    const CliMain = @import("main.zig");
+    var arena_inst = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+
+    // Verify usage text documents all required flags.
+    for ([_][]const u8{
+        "-I",
+        "-D",
+        "-o",
+        "--std=",
+        "--all-local-headers",
+        "--main-only",
+        "--emit-header",
+        "--auto-imports",
+        "--project-root",
+        "--out-dir",
+        "--follow-headers",
+        "--gtest-shim",
+        "--import",
+        "--json",
+        "--zig-exe",
+        "--clang-zig",
+        "ZEST_CLANG_ZIG",
+    }) |flag| {
+        try testing.expect(std.mem.find(u8, CliMain.usage_text, flag) != null);
+    }
+
+    // jitCmd prepends `--zig=<self_exe_path>` as args[1].
+    {
+        var err_msg: []const u8 = "";
+        const cfg = try CliMain.parseCliArgs(arena, &.{
+            "translate-cpp",
+            "--zig=/opt/zest/zig",
+            "foo.cpp",
+            "-I",
+            "inc",
+            "-D",
+            "FOO=1",
+            "-DBAR=2",
+            "-o",
+            "foo.zig",
+        }, null, &err_msg);
+        try testing.expectEqualStrings("/opt/zest/zig", cfg.zig_exe);
+        try testing.expect(!cfg.zig_exe_explicit);
+        try testing.expectEqual(@as(usize, 1), cfg.input_paths.len);
+        try testing.expectEqualStrings("foo.cpp", cfg.input_paths[0]);
+        try testing.expectEqualStrings("foo.zig", cfg.output_path.?);
+        // Two-arg `-D FOO=1` must stay in extra_args, NOT become a positional input!
+        try testing.expectEqual(@as(usize, 5), cfg.extra_args.len);
+        try testing.expectEqualStrings("-I", cfg.extra_args[0]);
+        try testing.expectEqualStrings("inc", cfg.extra_args[1]);
+        try testing.expectEqualStrings("-D", cfg.extra_args[2]);
+        try testing.expectEqualStrings("FOO=1", cfg.extra_args[3]);
+        try testing.expectEqualStrings("-DBAR=2", cfg.extra_args[4]);
+    }
+
+    // ZEST_CLANG_ZIG overrides jitCmd's `--zig=` AND counts as explicit.
+    {
+        const cfg = try CliMain.parseCliArgs(arena, &.{
+            "translate-cpp",
+            "--zig=/opt/zest/no-llvm-zig",
+            "foo.cpp",
+        }, "/usr/local/bin/llvm-zig", null);
+        try testing.expectEqualStrings("/usr/local/bin/llvm-zig", cfg.zig_exe);
+        try testing.expect(cfg.zig_exe_explicit);
+    }
+
+    // Explicit `--zig-exe` or `--clang-zig` overrides both jitCmd and ZEST_CLANG_ZIG.
+    {
+        const cfg = try CliMain.parseCliArgs(arena, &.{
+            "translate-cpp",
+            "--zig=/opt/zest/no-llvm-zig",
+            "--zig-exe",
+            "/custom/zig",
+            "foo.cpp",
+        }, "/usr/local/bin/llvm-zig", null);
+        try testing.expectEqualStrings("/custom/zig", cfg.zig_exe);
+        try testing.expect(cfg.zig_exe_explicit);
+    }
+    {
+        const cfg = try CliMain.parseCliArgs(arena, &.{
+            "translate-cpp",
+            "--clang-zig=/custom/clang-zig",
+            "foo.cpp",
+        }, null, null);
+        try testing.expectEqualStrings("/custom/clang-zig", cfg.zig_exe);
+        try testing.expect(cfg.zig_exe_explicit);
+    }
+
+    // Direct invocation without `--zig=` defaults to `"zig"`.
+    {
+        const cfg = try CliMain.parseCliArgs(arena, &.{
+            "translate-cpp",
+            "--help",
+        }, null, null);
+        try testing.expect(cfg.show_help);
+        try testing.expectEqualStrings("zig", cfg.zig_exe);
+        try testing.expect(!cfg.zig_exe_explicit);
+    }
+
+    // Fallback policy: ONLY implicit non-"zig" paths fall back to PATH "zig".
+    try testing.expect(CliMain.shouldFallbackToPathZig("/opt/zest/no-llvm-zig", false));
+    try testing.expect(!CliMain.shouldFallbackToPathZig("/opt/zest/no-llvm-zig", true));
+    try testing.expect(!CliMain.shouldFallbackToPathZig("zig", false));
+    try testing.expect(!CliMain.shouldFallbackToPathZig("zig", true));
+
+    // Reject bare trailing `-I` / `-D`, empty `-I ""` / `-D ""`, empty `--zig-exe ""` / `--clang-zig ""`, and empty `--std=`.
+    const invalid_cases = [_][]const []const u8{
+        &.{ "translate-cpp", "foo.cpp", "-I" },
+        &.{ "translate-cpp", "foo.cpp", "-I", "" },
+        &.{ "translate-cpp", "foo.cpp", "-D" },
+        &.{ "translate-cpp", "foo.cpp", "-D", "" },
+        &.{ "translate-cpp", "foo.cpp", "--zig-exe", "" },
+        &.{ "translate-cpp", "foo.cpp", "--clang-zig", "" },
+        &.{ "translate-cpp", "foo.cpp", "--zig-exe=" },
+        &.{ "translate-cpp", "foo.cpp", "--clang-zig=" },
+        &.{ "translate-cpp", "foo.cpp", "--std=" },
+    };
+    for (invalid_cases) |argv| {
+        var msg: []const u8 = "";
+        try testing.expectError(error.InvalidArgument, CliMain.parseCliArgs(arena, argv, null, &msg));
+        try testing.expect(msg.len > 0);
+    }
+}
+
+test "translate-cpp CLI fallback policy and mid-stream malformed AST stderr reporting" {
+    const CliMain = @import("main.zig");
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(work_dir);
+
+    const sample_cpp = try std.fmt.allocPrint(allocator, "{s}/sample.cpp", .{work_dir});
+    defer allocator.free(sample_cpp);
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = sample_cpp,
+        .data = "int ok_val() { return 7; }\n",
+    });
+
+    // 1. Fake no-LLVM `zig` script: proves explicit `--zig-exe` / `ZEST_CLANG_ZIG`
+    // returns `error.CliReportedFailure` (allowing defers to unwind, NO silent fallback),
+    // while implicit `jitCmd` `--zig=` transparently falls back to `"zig"` on PATH.
+    const fake_nollvm = try std.fmt.allocPrint(allocator, "{s}/fake_nollvm_zig.sh", .{work_dir});
+    defer allocator.free(fake_nollvm);
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = fake_nollvm,
+        .data =
+        \\#!/bin/sh
+        \\echo "error: ZigCompilerNotBuiltWithLLVMExtensions" >&2
+        \\exit 1
+        \\
+        ,
+    });
+    const chmod1 = try std.process.run(allocator, io, .{ .argv = &.{ "chmod", "+x", fake_nollvm } });
+    defer allocator.free(chmod1.stdout);
+    defer allocator.free(chmod1.stderr);
+
+    // Explicit binary: MUST NOT silently fall back, MUST return error.CliReportedFailure (no exit(1)).
+    {
+        var active_exe: []const u8 = fake_nollvm;
+        try testing.expectError(
+            error.CliReportedFailure,
+            CliMain.streamDeclsWithLlvmFallback(
+                allocator,
+                io,
+                &active_exe,
+                true,
+                sample_cpp,
+                "c++20",
+                &.{},
+                .{ .source_file = sample_cpp },
+                false,
+            ),
+        );
+        try testing.expectEqualStrings(fake_nollvm, active_exe);
+    }
+
+    // Implicit `jitCmd` binary: transparently falls back to `"zig"` on PATH and updates `active_exe`.
+    {
+        var active_exe: []const u8 = fake_nollvm;
+        var parsed = try CliMain.streamDeclsWithLlvmFallback(
+            allocator,
+            io,
+            &active_exe,
+            false,
+            sample_cpp,
+            "c++20",
+            &.{},
+            .{ .source_file = sample_cpp },
+            false,
+        );
+        defer parsed.deinit();
+        try testing.expectEqualStrings("zig", active_exe);
+        try testing.expect(parsed.decls.len > 0);
+    }
+
+    // 2. Fake mid-stream malformed JSON script: proves `streamClangAstDecls` returns
+    // `error.InvalidAstJson` and still captures stderr diagnostics cleanly.
+    const fake_badjson = try std.fmt.allocPrint(allocator, "{s}/fake_badjson_zig.sh", .{work_dir});
+    defer allocator.free(fake_badjson);
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = fake_badjson,
+        .data =
+        \\#!/bin/sh
+        \\printf '{"kind":"TranslationUnitDecl","inner":[INVALID_TOKEN'
+        \\echo "mid-stream-stderr-marker" >&2
+        \\exit 0
+        \\
+        ,
+    });
+    const chmod2 = try std.process.run(allocator, io, .{ .argv = &.{ "chmod", "+x", fake_badjson } });
+    defer allocator.free(chmod2.stdout);
+    defer allocator.free(chmod2.stderr);
+
+    var stderr_buf: std.ArrayList(u8) = .empty;
+    defer stderr_buf.deinit(allocator);
+    try testing.expectError(
+        error.InvalidAstJson,
+        ClangAst.streamClangAstDecls(
+            allocator,
+            io,
+            .{
+                .source_path = sample_cpp,
+                .zig_exe = fake_badjson,
+                .log_errors = false,
+                .stderr_out = &stderr_buf,
+            },
+            .{ .source_file = sample_cpp },
+        ),
+    );
+    try testing.expect(std.mem.find(u8, stderr_buf.items, "mid-stream-stderr-marker") != null);
+}
