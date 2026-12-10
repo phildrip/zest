@@ -242,14 +242,16 @@ fn emitBlockComment(
     const prefix = if (is_doc) "///" else "//";
 
     // Collect lines so we can trim leading/trailing empty decoration lines
-    // typical of `/**\n * Foo\n */`.
+    // typical of `/**\n * Foo\n */`. Only strip leading `*` decoration on
+    // interior lines (`line_idx > 0`) so single-line `/* *ptr = 5; */` keeps
+    // its leading dereference `*`.
     var lines: std.ArrayList([]const u8) = .empty;
     var it = std.mem.splitScalar(u8, inner, '\n');
-    while (it.next()) |line| {
+    var line_idx: usize = 0;
+    while (it.next()) |line| : (line_idx += 1) {
         var s = std.mem.trimEnd(u8, line, " \t\r");
         s = std.mem.trimStart(u8, s, " \t");
-        // Strip single leading `*` decoration on interior lines of `/* ... */`.
-        if (s.len > 0 and s[0] == '*') {
+        if (line_idx > 0 and s.len > 0 and s[0] == '*') {
             s = s[1..];
             if (s.len > 0 and s[0] == ' ') s = s[1..];
         }
@@ -314,21 +316,28 @@ fn countLeadingHorizSpace(slice: []const u8) usize {
 }
 
 /// Scans backwards from `block_end` (immediately after `*/`) to find the
-/// matching `/*` opening delimiter. Stops early if an intervening `*/` is hit.
+/// outermost `/*` opening delimiter after any earlier true `*/`.
+///
+/// Why outermost + `/*/` guard:
+/// In C/C++, `/*` does not nest — `/* Note: /* inner */` starts at the first
+/// `/*`, and `/*/\ncomment\n*/` starts with `/*` followed by `/` (not a
+/// closing `*/`). Scanning past inner `/*` tokens until an earlier non-`/*/`
+/// closing `*/` handles both cases accurately.
 fn findMatchingBlockCommentStart(src: []const u8, block_end: usize) ?usize {
     if (block_end < 4) return null;
+    var last_open: ?usize = null;
     var i = block_end - 2;
     while (i >= 2) {
         if (src[i - 2] == '/' and src[i - 1] == '*') {
-            return i - 2;
-        }
-        // Do not cross an earlier closing `*/`.
-        if (src[i - 2] == '*' and src[i - 1] == '/') {
-            return null;
+            last_open = i - 2;
+        } else if (src[i - 2] == '*' and src[i - 1] == '/') {
+            // `/*/` is an opening `/*` followed by `/`, NOT a closing `*/`.
+            const is_slash_star_slash = i >= 3 and src[i - 3] == '/';
+            if (!is_slash_star_slash) break;
         }
         i -= 1;
     }
-    return null;
+    return last_open;
 }
 
 fn writeIndent(arena: Allocator, out: *std.ArrayList(u8), indent: usize) !void {

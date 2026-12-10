@@ -985,3 +985,589 @@ test "real-world C/C++ idioms: typedef struct, POD init, chained assign, tab-in-
         return error.ZigParityFailed;
     }
 }
+
+test "adversarial R1 (1.1, 1.2): tricky block comments, pointer-star comments, forward decl doc comments" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    const work_dir = "/tmp/zest-cpp-parity-test";
+    try Io.Dir.cwd().createDirPath(io, work_dir);
+    const cpp_path = work_dir ++ "/r1_comments.cpp";
+
+    const src =
+        \\/// Forward declaration doc comment.
+        \\int compute_with_fwd(int x);
+        \\
+        \\/* Note: /* inner open delimiter */
+        \\int a_fn() {
+        \\    /* *ptr = 5; */
+        \\    int v = 1;
+        \\    /*/
+        \\    slash-star-slash comment
+        \\    */
+        \\    return v;
+        \\}
+        \\
+        \\// Definition comment.
+        \\int compute_with_fwd(int x) {
+        \\    return x + 1;
+        \\}
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cpp_path, .data = src });
+
+    const json_bytes = try ClangAst.dumpClangAstJson(allocator, io, .{ .source_path = cpp_path });
+    defer allocator.free(json_bytes);
+
+    const res = try CppTranslator.translateJson(allocator, json_bytes, .{ .source_file = cpp_path }, .{
+        .io = io,
+        .preserve_comments = true,
+    });
+    defer allocator.free(res.zig_source);
+
+    try testing.expectEqual(@as(usize, 0), res.parse_error_count);
+    try testing.expect(std.mem.find(u8, res.zig_source, "/// Forward declaration doc comment.") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "// Definition comment.") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "// Note: /* inner open delimiter") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "// *ptr = 5;") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "// slash-star-slash comment") != null);
+}
+
+test "adversarial R1 (2.1, 2.2, 2.3): VTable ctx param, cross-ns, multi-interface, null/this/deref parity" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    const work_dir = "/tmp/zest-cpp-parity-test";
+    try Io.Dir.cwd().createDirPath(io, work_dir);
+    const cpp_path = work_dir ++ "/r1_vtable.cpp";
+    const cpp_main_path = work_dir ++ "/r1_vtable_main.cpp";
+    const cpp_bin_path = work_dir ++ "/r1_vtable_bin";
+    const zig_gen_path = work_dir ++ "/r1_vtable_gen.zig";
+    const zig_harness_path = work_dir ++ "/r1_vtable_test.zig";
+
+    const src =
+        \\namespace iface {
+        \\    class IRead {
+        \\    public:
+        \\        virtual int read(int ctx) const = 0;
+        \\        virtual ~IRead() {}
+        \\    };
+        \\    class IWrite {
+        \\    public:
+        \\        virtual void write(int ctx) = 0;
+        \\        virtual ~IWrite() {}
+        \\    };
+        \\    class IMixed {
+        \\    public:
+        \\        virtual int get() const = 0;
+        \\        virtual void bump(int d) = 0;
+        \\        virtual ~IMixed() {}
+        \\    };
+        \\}
+        \\
+        \\namespace impl {
+        \\    int read_from(const iface::IRead& r, int k) { return r.read(k); }
+        \\    int read_opt(iface::IRead* r, int k) {
+        \\        if (r == nullptr) return -1;
+        \\        return read_from(*r, k);
+        \\    }
+        \\    int inspect_mixed(const iface::IMixed& m) { return m.get(); }
+        \\
+        \\    class Cell : public iface::IRead, public iface::IWrite {
+        \\    public:
+        \\        int v;
+        \\        Cell(int init) : v(init) {}
+        \\        int read(int ctx) const override { return v + ctx; }
+        \\        void write(int ctx) override { v = ctx; }
+        \\        int self_read(int k) { return read_opt(this, k); }
+        \\    };
+        \\
+        \\    class Counter : public iface::IMixed {
+        \\    public:
+        \\        int n;
+        \\        Counter(int init) : n(init) {}
+        \\        int get() const override { return n; }
+        \\        void bump(int d) override { n += d; }
+        \\    };
+        \\
+        \\    int run_vtable_r1() {
+        \\        Cell c(10);
+        \\        iface::IWrite* w = &c;
+        \\        w->write(25);
+        \\        Cell* null_cell = nullptr;
+        \\        int r_null = read_opt(null_cell, 5);
+        \\        Cell* heap_cell = new Cell(100);
+        \\        int r_heap = read_opt(heap_cell, 7);
+        \\        delete heap_cell;
+        \\        const Counter cnt(42);
+        \\        int r_const = inspect_mixed(cnt);
+        \\        return c.self_read(3) + r_null + r_heap + r_const;
+        \\    }
+        \\}
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cpp_path, .data = src });
+
+    const json_bytes = try ClangAst.dumpClangAstJson(allocator, io, .{ .source_path = cpp_path });
+    defer allocator.free(json_bytes);
+
+    const res = try CppTranslator.translateJson(allocator, json_bytes, .{ .source_file = cpp_path }, .{
+        .io = io,
+        .preserve_comments = true,
+    });
+    defer allocator.free(res.zig_source);
+
+    try testing.expectEqual(@as(usize, 0), res.parse_error_count);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_gen_path, .data = res.zig_source });
+
+    const cpp_main =
+        \\#include <cstdio>
+        \\#include "r1_vtable.cpp"
+        \\int main() {
+        \\    std::printf("%d\n", impl::run_vtable_r1());
+        \\    return 0;
+        \\}
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cpp_main_path, .data = cpp_main });
+
+    const cc_res = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "c++", "-std=c++20", "-I", work_dir, cpp_main_path, "-o", cpp_bin_path },
+    });
+    defer allocator.free(cc_res.stdout);
+    defer allocator.free(cc_res.stderr);
+    if (cc_res.term != .exited or cc_res.term.exited != 0) {
+        std.debug.print("r1_vtable zig c++ failed:\n{s}\n", .{cc_res.stderr});
+        return error.CppCompileFailed;
+    }
+
+    const cpp_run = try std.process.run(allocator, io, .{ .argv = &.{cpp_bin_path} });
+    defer allocator.free(cpp_run.stdout);
+    defer allocator.free(cpp_run.stderr);
+    const expected = try std.fmt.parseInt(i32, std.mem.trim(u8, cpp_run.stdout, " \t\r\n"), 10);
+
+    const harness = try allocator.print(
+        \\const std = @import("std");
+        \\const gen = @import("r1_vtable_gen.zig");
+        \\
+        \\test "r1 vtable parity" {{
+        \\    try std.testing.expectEqual(@as(i32, {d}), gen.impl.run_vtable_r1());
+        \\}}
+        \\
+    , .{expected});
+    defer allocator.free(harness);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_harness_path, .data = harness });
+
+    const zig_res = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "test", "-lc", zig_harness_path },
+    });
+    defer allocator.free(zig_res.stdout);
+    defer allocator.free(zig_res.stderr);
+    if (zig_res.term != .exited or zig_res.term.exited != 0) {
+        std.debug.print("r1_vtable generated Zig failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
+            res.zig_source,
+            zig_res.stderr,
+        });
+        return error.ZigParityFailed;
+    }
+}
+
+test "adversarial R1 (3.1, 3.2, 3.3, 5.1): new-disqualify, shadowing/global-std, memcpy/memset/strlen, unique blk, chained cast" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    const work_dir = "/tmp/zest-cpp-parity-test";
+    try Io.Dir.cwd().createDirPath(io, work_dir);
+    const cpp_path = work_dir ++ "/r1_mem_and_names.cpp";
+    const cpp_main_path = work_dir ++ "/r1_mem_and_names_main.cpp";
+    const cpp_bin_path = work_dir ++ "/r1_mem_and_names_bin";
+    const zig_gen_path = work_dir ++ "/r1_mem_and_names_gen.zig";
+    const zig_harness_path = work_dir ++ "/r1_mem_and_names_test.zig";
+
+    const src =
+        \\#include <string.h>
+        \\
+        \\int std = 7;
+        \\
+        \\int helper() { return 100; }
+        \\
+        \\struct PtrHolder {
+        \\    double* p;
+        \\    PtrHolder(double* p_) : p(p_) {}
+        \\    double first() const { return p[0]; }
+        \\};
+        \\
+        \\static int g_calls = 0;
+        \\int next_count() {
+        \\    g_calls += 1;
+        \\    return 2;
+        \\}
+        \\
+        \\int run_r1_mem_and_names() {
+        \\    // 3.2: local shadowing top-level fn `helper` AND collision with `helper_val`
+        \\    int helper = 5;
+        \\    int helper_val = 6;
+        \\
+        \\    // 3.1: disqualified new[] (null-checked & reassigned) + constructor taking new[] ptr
+        \\    double* ok_arr = new double[3];
+        \\    ok_arr[0] = 9.0;
+        \\    PtrHolder h(ok_arr);
+        \\    int h_val = static_cast<int>(h.first());
+        \\    delete[] ok_arr;
+        \\
+        \\    int* mut_arr = new int[2];
+        \\    int* saved = mut_arr;
+        \\    int null_check_ok = (mut_arr != nullptr) ? 1 : 0;
+        \\    mut_arr = nullptr;
+        \\    delete[] saved;
+        \\
+        \\    // 3.3: cross-type memcpy (u8 <- i32), memset with -1, side-effecting count, strlen literal, fixed array
+        \\    int src_ints[2] = { 0x01020304, 0x05060708 };
+        \\    unsigned char dst_bytes[8];
+        \\    g_calls = 0;
+        \\    memcpy(dst_bytes, src_ints, sizeof(int) * next_count());
+        \\    unsigned char ff_buf[4];
+        \\    memset(ff_buf, -1, 4);
+        \\    unsigned long lit_len = strlen("hello");
+        \\
+        \\    // 5.1: nested ++ expressions (unique blk labels) + chained assignment with implicit int->double cast
+        \\    int a = 1;
+        \\    int b = 2;
+        \\    int inc_sum = (a++) + (b++);
+        \\    double d;
+        \\    int ci;
+        \\    d = ci = 3;
+        \\
+        \\    return std + helper + helper_val + h_val + null_check_ok +
+        \\           g_calls + static_cast<int>(dst_bytes[0]) + static_cast<int>(ff_buf[0]) +
+        \\           static_cast<int>(lit_len) + inc_sum + static_cast<int>(d) + ci;
+        \\}
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cpp_path, .data = src });
+
+    const json_bytes = try ClangAst.dumpClangAstJson(allocator, io, .{ .source_path = cpp_path });
+    defer allocator.free(json_bytes);
+
+    const res = try CppTranslator.translateJson(allocator, json_bytes, .{ .source_file = cpp_path }, .{
+        .io = io,
+        .preserve_comments = true,
+    });
+    defer allocator.free(res.zig_source);
+
+    try testing.expectEqual(@as(usize, 0), res.parse_error_count);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_gen_path, .data = res.zig_source });
+
+    const cpp_main =
+        \\extern "C" int printf(const char*, ...);
+        \\#include "r1_mem_and_names.cpp"
+        \\int main() {
+        \\    printf("%d\n", run_r1_mem_and_names());
+        \\    return 0;
+        \\}
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cpp_main_path, .data = cpp_main });
+
+    const cc_res = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "c++", "-std=c++20", "-I", work_dir, cpp_main_path, "-o", cpp_bin_path },
+    });
+    defer allocator.free(cc_res.stdout);
+    defer allocator.free(cc_res.stderr);
+    if (cc_res.term != .exited or cc_res.term.exited != 0) {
+        std.debug.print("r1_mem_and_names zig c++ failed:\n{s}\n", .{cc_res.stderr});
+        return error.CppCompileFailed;
+    }
+
+    const cpp_run = try std.process.run(allocator, io, .{ .argv = &.{cpp_bin_path} });
+    defer allocator.free(cpp_run.stdout);
+    defer allocator.free(cpp_run.stderr);
+    const expected = try std.fmt.parseInt(i32, std.mem.trim(u8, cpp_run.stdout, " \t\r\n"), 10);
+
+    const harness = try allocator.print(
+        \\const std = @import("std");
+        \\const gen = @import("r1_mem_and_names_gen.zig");
+        \\
+        \\test "r1 mem/names/blk/chained-cast parity" {{
+        \\    try std.testing.expectEqual(@as(i32, {d}), gen.run_r1_mem_and_names());
+        \\}}
+        \\
+    , .{expected});
+    defer allocator.free(harness);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_harness_path, .data = harness });
+
+    const zig_res = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "test", "-lc", zig_harness_path },
+    });
+    defer allocator.free(zig_res.stdout);
+    defer allocator.free(zig_res.stderr);
+    if (zig_res.term != .exited or zig_res.term.exited != 0) {
+        std.debug.print("r1_mem_and_names generated Zig failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
+            res.zig_source,
+            zig_res.stderr,
+        });
+        return error.ZigParityFailed;
+    }
+}
+
+test "adversarial R1 (4.1, 4.2, 4.3, 4.4): range-for edge cases, mutable/this/init lambdas, extra ops, std::move/multi-arg STL" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    const work_dir = "/tmp/zest-cpp-parity-test";
+    try Io.Dir.cwd().createDirPath(io, work_dir);
+    const cpp_path = work_dir ++ "/r1_cpp20.cpp";
+    const cpp_main_path = work_dir ++ "/r1_cpp20_main.cpp";
+    const cpp_bin_path = work_dir ++ "/r1_cpp20_bin";
+    const zig_gen_path = work_dir ++ "/r1_cpp20_gen.zig";
+    const zig_harness_path = work_dir ++ "/r1_cpp20_test.zig";
+
+    const src =
+        \\namespace std {
+        \\    template <typename T>
+        \\    struct default_alloc {};
+        \\
+        \\    template <typename T, unsigned long Extent = 0>
+        \\    struct span {
+        \\        T* ptr;
+        \\        unsigned long len;
+        \\        T* begin() const { return ptr; }
+        \\        T* end() const { return ptr + len; }
+        \\    };
+        \\
+        \\    template <typename T, typename Alloc = default_alloc<T>>
+        \\    class vector {
+        \\        T buf[16];
+        \\        unsigned long len;
+        \\    public:
+        \\        vector() : len(0) {}
+        \\        void push_back(T v) { buf[len++] = v; }
+        \\        unsigned long size() const { return len; }
+        \\    };
+        \\
+        \\    template <typename T>
+        \\    T&& move(T& x) { return static_cast<T&&>(x); }
+        \\}
+        \\
+        \\struct Accum {
+        \\    int val;
+        \\    Accum(int v) : val(v) {}
+        \\    Accum& operator+=(int d) {
+        \\        val += d;
+        \\        return *this;
+        \\    }
+        \\    int test_member_lambdas(int x) {
+        \\        auto f_this = [this](int k) { return val + k; };
+        \\        auto f_mut = [c = x + 1](int& out) mutable {
+        \\            c += 2;
+        \\            out += c;
+        \\            return c;
+        \\        };
+        \\        int out = 0;
+        \\        int r1 = f_this(4);
+        \\        int r2 = f_mut(out);
+        \\        int r3 = f_mut(out);
+        \\        return r1 + r2 + r3 + out;
+        \\    }
+        \\};
+        \\
+        \\int sum_span_ref(const std::span<const int, 0>& s) {
+        \\    int total = 0;
+        \\    for (int x : s) {
+        \\        x += 1; // mutating by-value capture
+        \\        total += x;
+        \\    }
+        \\    return total;
+        \\}
+        \\
+        \\int run_r1_cpp20() {
+        \\    int arr[3] = { 1, 2, 3 };
+        \\    // 4.1: mutable ref over by-value local fixed array
+        \\    for (int& e : arr) {
+        \\        e *= 10;
+        \\    }
+        \\    // 4.1: unused loop capture
+        \\    int count = 0;
+        \\    for (int unused_item : arr) {
+        \\        count += 1;
+        \\    }
+        \\
+        \\    // 4.4: multi-arg std::vector<T, Alloc> + std::move
+        \\    std::vector<int, std::default_alloc<int>> v;
+        \\    int moved_in = 7;
+        \\    v.push_back(std::move(moved_in));
+        \\
+        \\    // 4.2: lambda capturing new[] slice
+        \\    int* heap_arr = new int[2];
+        \\    heap_arr[0] = 11;
+        \\    heap_arr[1] = 22;
+        \\    auto read_heap = [heap_arr](int idx) { return heap_arr[idx]; };
+        \\    int hv = read_heap(0) + read_heap(1);
+        \\    delete[] heap_arr;
+        \\
+        \\    // 4.3: operator+= + 4.2: [this] + mutable init-capture + ref param
+        \\    Accum acc(5);
+        \\    acc += 3;
+        \\    int lam_res = acc.test_member_lambdas(10);
+        \\
+        \\    const int sdata[3] = { 2, 4, 6 };
+        \\    std::span<const int, 0> sp{ sdata, 3 };
+        \\    int sp_sum = sum_span_ref(sp);
+        \\
+        \\    return arr[0] + arr[1] + arr[2] + count + static_cast<int>(v.size()) + hv + lam_res + sp_sum;
+        \\}
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cpp_path, .data = src });
+
+    const json_bytes = try ClangAst.dumpClangAstJson(allocator, io, .{ .source_path = cpp_path });
+    defer allocator.free(json_bytes);
+
+    const res = try CppTranslator.translateJson(allocator, json_bytes, .{ .source_file = cpp_path }, .{
+        .io = io,
+        .preserve_comments = true,
+    });
+    defer allocator.free(res.zig_source);
+
+    try testing.expectEqual(@as(usize, 0), res.parse_error_count);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_gen_path, .data = res.zig_source });
+
+    const cpp_main =
+        \\#include <cstdio>
+        \\#include "r1_cpp20.cpp"
+        \\int main() {
+        \\    std::printf("%d\n", run_r1_cpp20());
+        \\    return 0;
+        \\}
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cpp_main_path, .data = cpp_main });
+
+    const cc_res = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "c++", "-std=c++20", "-I", work_dir, cpp_main_path, "-o", cpp_bin_path },
+    });
+    defer allocator.free(cc_res.stdout);
+    defer allocator.free(cc_res.stderr);
+    if (cc_res.term != .exited or cc_res.term.exited != 0) {
+        std.debug.print("r1_cpp20 zig c++ failed:\n{s}\n", .{cc_res.stderr});
+        return error.CppCompileFailed;
+    }
+
+    const cpp_run = try std.process.run(allocator, io, .{ .argv = &.{cpp_bin_path} });
+    defer allocator.free(cpp_run.stdout);
+    defer allocator.free(cpp_run.stderr);
+    const expected = try std.fmt.parseInt(i32, std.mem.trim(u8, cpp_run.stdout, " \t\r\n"), 10);
+
+    const harness = try allocator.print(
+        \\const std = @import("std");
+        \\const gen = @import("r1_cpp20_gen.zig");
+        \\
+        \\test "r1 cpp20 parity" {{
+        \\    try std.testing.expectEqual(@as(i32, {d}), gen.run_r1_cpp20());
+        \\}}
+        \\
+    , .{expected});
+    defer allocator.free(harness);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_harness_path, .data = harness });
+
+    const zig_res = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "test", "-lc", zig_harness_path },
+    });
+    defer allocator.free(zig_res.stdout);
+    defer allocator.free(zig_res.stderr);
+    if (zig_res.term != .exited or zig_res.term.exited != 0) {
+        std.debug.print("r1_cpp20 generated Zig failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
+            res.zig_source,
+            zig_res.stderr,
+        });
+        return error.ZigParityFailed;
+    }
+}
+
+test "adversarial R1 (2.3, 3.3, 4.3, 4.4): concrete/non-pure bases, struct memset, extra ops, extern fn-ptr callconv" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    const work_dir = "/tmp/zest-cpp-parity-test";
+    try Io.Dir.cwd().createDirPath(io, work_dir);
+    const cpp_path = work_dir ++ "/r1_edge_extras.cpp";
+    const zig_gen_path = work_dir ++ "/r1_edge_extras_gen.zig";
+
+    const src =
+        \\#include <cstdlib>
+        \\#include <cstring>
+        \\
+        \\// 2.3: Non-pure virtual base must NOT be lowered to pure VTable interface,
+        \\// and concrete inheritance emits a clear TODO(inheritance) note.
+        \\struct ConcreteBase {
+        \\    int base_val;
+        \\    virtual int compute() const { return base_val; }
+        \\    virtual ~ConcreteBase() = default;
+        \\};
+        \\
+        \\struct DerivedConcrete : public ConcreteBase {
+        \\    int extra;
+        \\};
+        \\
+        \\// 3.3: Struct array memset(..., 0, sizeof(Pod) * 2) must use byte fallback, NOT typed `@memset(..., 0)`.
+        \\struct Pod { int a; int b; };
+        \\void zero_pods(Pod* p) {
+        \\    std::memset(p, 0, sizeof(Pod) * 2);
+        \\}
+        \\
+        \\// 4.3: Conversion operator + bitwise/shift operators must lower to valid Zig identifiers.
+        \\struct Flags {
+        \\    unsigned int bits;
+        \\    explicit operator bool() const { return bits != 0; }
+        \\    Flags& operator|=(unsigned int m) { bits |= m; return *this; }
+        \\    unsigned int operator<<(int n) const { return bits << n; }
+        \\};
+        \\
+        \\// 4.4: Calling C stdlib `atexit` emits `callconv(.c)` on the callback fn-ptr param.
+        \\extern "C" void on_exit_cb() {}
+        \\
+        \\int register_exit_cb() {
+        \\    return std::atexit(on_exit_cb);
+        \\}
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cpp_path, .data = src });
+
+    const json_bytes = try ClangAst.dumpClangAstJson(allocator, io, .{ .source_path = cpp_path });
+    defer allocator.free(json_bytes);
+
+    const res = try CppTranslator.translateJson(allocator, json_bytes, .{ .source_file = cpp_path }, .{
+        .io = io,
+        .preserve_comments = true,
+    });
+    defer allocator.free(res.zig_source);
+
+    try testing.expectEqual(@as(usize, 0), res.parse_error_count);
+    // 2.3 checks
+    try testing.expect(std.mem.find(u8, res.zig_source, "TODO(inheritance): concrete base class `ConcreteBase`") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "pub const VTable") == null);
+    // 3.3 struct memset byte fallback check
+    try testing.expect(std.mem.find(u8, res.zig_source, "@memset(@as([*]u8, @ptrCast(") != null);
+    // 4.3 operator lowering checks
+    try testing.expect(std.mem.find(u8, res.zig_source, "pub fn toBool(") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "pub fn bitOrAssign(") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "pub fn shl(") != null);
+    // 4.4 atexit callback fn-ptr `callconv(.c)` check
+    try testing.expect(std.mem.find(u8, res.zig_source, "extern \"c\" fn atexit(") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, ") callconv(.c) void") != null);
+
+    // Full Zig Sema check (`zig build-obj -fno-emit-bin -lc`)
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_gen_path, .data = res.zig_source });
+    const sema_res = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "build-obj", "-fno-emit-bin", "-lc", zig_gen_path },
+    });
+    defer allocator.free(sema_res.stdout);
+    defer allocator.free(sema_res.stderr);
+    if (sema_res.term != .exited or sema_res.term.exited != 0) {
+        std.debug.print("r1_edge_extras Zig Sema failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
+            res.zig_source,
+            sema_res.stderr,
+        });
+        return error.ZigSemaFailed;
+    }
+}

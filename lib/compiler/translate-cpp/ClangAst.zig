@@ -574,6 +574,13 @@ pub fn getAnyInitName(val: std.json.Value) ?[]const u8 {
     return getStr(ai, "name");
 }
 
+pub fn getAnyInitId(val: std.json.Value) ?[]const u8 {
+    const obj = getObj(val) orelse return null;
+    const ai = obj.get("anyInit") orelse return null;
+    const id = getId(ai);
+    return if (id.len > 0) id else null;
+}
+
 pub fn getInt(val: std.json.Value, key: []const u8) ?i64 {
     const obj = getObj(val) orelse return null;
     const child = obj.get(key) orelse return null;
