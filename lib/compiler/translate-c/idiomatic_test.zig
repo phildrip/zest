@@ -4525,3 +4525,495 @@ test "wave2b r1: finding 5 - parenthesized &(arr)[i] refines to *T while explici
     // so `read_single_explicit` MUST stay `[*c]const c_int` to compile cleanly in Zig.
     try testing.expect(std.mem.indexOf(u8, out[p_re..p_cl], "p: [*c]const c_int") != null);
 }
+
+test "vwl 1: C (&array)[1] pointer-to-array indexing casts to many-ptr instead of auto-deref" {
+    const c_src =
+        \\long *end_of_buf(void) {
+        \\    static long buffer[2048];
+        \\    return (long *)(&buffer)[1];
+        \\}
+        \\const long *end_of_const_buf(void) {
+        \\    static const long cbuf[4] = { 1, 2, 3, 4 };
+        \\    return (const long *)(&cbuf)[1];
+        \\}
+        \\long read_via_addr(int idx) {
+        \\    long buffer[8] = { 10, 20, 30, 40, 50, 60, 70, 80 };
+        \\    return (&buffer)[0][idx];
+        \\}
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    // Must cast `*[N]T` to `[*][N]T` / `[*]const [N]T` before indexing so `[1]`
+    // steps by the entire array rather than auto-dereferencing into element 1.
+    try testing.expect(std.mem.indexOf(u8, out, "[*][2048]c_long") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "[*]const [4]c_long") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "(&buffer)[1]") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "(&cbuf)[1]") == null);
+}
+
+test "vwl 2: high-bit signed char literals do not read uninitialized memory or panic" {
+    const c_src =
+        \\static const char af_blue_strings[] = { '\xF0', '\x9F', '\x80', '\x7F', '\x00', 'A' };
+        \\int get_neg_char(void) {
+        \\    return '\xF0';
+        \\}
+        \\unsigned char first_byte(void) {
+        \\    return (unsigned char)af_blue_strings[0];
+        \\}
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    try testing.expect(std.mem.indexOf(u8, out, "2863311530") == null);
+    // On targets with signed char (x86_64 Linux), `'\xF0'` has int value -16;
+    // on unsigned-char targets, 240. Either way it must be valid and exact.
+    try testing.expect(std.mem.indexOf(u8, out, "-16") != null or std.mem.indexOf(u8, out, "240") != null or std.mem.indexOf(u8, out, "'\\xf0'") != null);
+}
+
+test "vwl 3: empty C function body containing only comments emits valid closing brace" {
+    const c_src =
+        \\void ft_debug_init(void) {
+        \\    /* nothing */
+        \\}
+        \\void ft_empty_do(void) {
+        \\    /* nothing */
+        \\    do { } while (0);
+        \\}
+        \\void ft_unused_only(int x) {
+        \\    /* nothing */
+        \\    (void)x;
+        \\}
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    // translateSnippet already asserts 0 std.zig.Ast parse errors; also confirm
+    // every function body renders cleanly.
+    try testing.expect(std.mem.indexOf(u8, out, "fn ft_debug_init") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "fn ft_empty_do") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "fn ft_unused_only") != null);
+}
+
+test "vwl 4: negative integer cast to pointer uses isize->usize bitCast" {
+    const c_src =
+        \\typedef long ptrdiff_t;
+        \\#define MAP_FAILED ((void *)-1)
+        \\void *get_map_failed(void) {
+        \\    return (void *)-1;
+        \\}
+        \\void *get_masked_ptr(void) {
+        \\    return (void *)~(ptrdiff_t)1;
+        \\}
+        \\void *from_signed(int x) {
+        \\    return (void *)x;
+        \\}
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    // Signed-to-pointer must sign-extend to `isize` and `@bitCast` to `usize`
+    // rather than `@as(usize, @intCast(-...))` which fails comptime.
+    try testing.expect(std.mem.indexOf(u8, out, "@as(usize, @intCast(-") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "@as(usize, @bitCast(@as(isize, @intCast(") != null);
+}
+
+test "vwl 5: commutative int + ptr swaps operands and preserves side-effect order" {
+    const c_src =
+        \\extern unsigned long ft_stream_pos(void *stream);
+        \\unsigned char *add_call_lhs(void *stream, unsigned char *p) {
+        \\    return ft_stream_pos(stream) + p;
+        \\}
+        \\unsigned char *add_ulong_lhs(unsigned long n, unsigned char *p) {
+        \\    return n + p;
+        \\}
+        \\unsigned char *add_signed_lhs(int n, unsigned char *p) {
+        \\    return n + p;
+        \\}
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    // Zig only supports `ptr + int`, never `int + ptr`.
+    try testing.expect(std.mem.indexOf(u8, out, "ft_stream_pos(stream) + p") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "n + p") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "p + ") != null);
+}
+
+test "vwl 6: relational pointer comparisons on void* and single/optional pointers use @intFromPtr" {
+    const c_src =
+        \\int cmp_void(void *a, void *b) {
+        \\    return a > b;
+        \\}
+        \\int cmp_const_void(const void *a, const void *b) {
+        \\    return a <= b;
+        \\}
+        \\int cmp_void_null(void *a) {
+        \\    return a > (void *)0;
+        \\}
+        \\int cmp_addr(int *arr, int *p) {
+        \\    return p < &arr[4];
+        \\}
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    try testing.expect(std.mem.indexOf(u8, out, "@intFromPtr(a) > @intFromPtr(b)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "@intFromPtr(a) <= @intFromPtr(b)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "@intFromPtr(a) > 0") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "@intFromPtr(null)") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "@intFromPtr(p) < @intFromPtr(") != null);
+}
+
+test "vwl 7: idiomatic strlen on non-sentinel [*]u8 casts to [*:0]const u8" {
+    const c_src =
+        \\typedef unsigned long size_t;
+        \\extern size_t strlen(const char *s);
+        \\static size_t cff_len_offset(char *name, size_t idx) {
+        \\    name[0] = 'a';
+        \\    return strlen(name + idx);
+        \\}
+        \\static size_t cff_len_direct(const char *name) {
+        \\    char c = name[0];
+        \\    return (size_t)c + strlen(name);
+        \\}
+        \\size_t entry(char *buf, size_t i) {
+        \\    return cff_len_offset(buf, i) + cff_len_direct(buf);
+        \\}
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    // Must never emit bare `std.mem.len(name + idx)` when `name` is promoted to `[*]u8`.
+    try testing.expect(std.mem.indexOf(u8, out, "std.mem.len(name + idx)") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "std.mem.len(@as([*:0]const u8, @ptrCast(name + idx)))") != null);
+}
+
+test "vwl 8: pointer casts discarding volatile insert @volatileCast" {
+    const c_src =
+        \\typedef struct { int buf[4]; } jmp_buf_tag;
+        \\typedef jmp_buf_tag jmp_buf[1];
+        \\extern int my_setjmp(jmp_buf_tag *env);
+        \\extern int my_setjmp_void(void *env);
+        \\struct Valid {
+        \\    volatile jmp_buf jump_buffer;
+        \\};
+        \\int run_valid(volatile struct Valid *v) {
+        \\    return my_setjmp((jmp_buf_tag *)v->jump_buffer) +
+        \\           my_setjmp_void((void *)&v->jump_buffer);
+        \\}
+        \\int *strip_vol(volatile int *vp) {
+        \\    return (int *)vp;
+        \\}
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    const p_run = std.mem.indexOf(u8, out, "fn run_valid(") orelse return error.MissingRun;
+    const p_strip = std.mem.indexOf(u8, out, "fn strip_vol(") orelse return error.MissingStrip;
+
+    // Both `run_valid` casts and `strip_vol` must emit `@volatileCast`.
+    try testing.expect(std.mem.indexOf(u8, out[p_run..p_strip], "@volatileCast(") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p_strip..], "@volatileCast(") != null);
+}
+
+test "vwl 9: array-to-pointer decay emits & in struct literal initializers including forward-declared arrays" {
+    const c_src =
+        \\typedef struct { int a; int b; } Range;
+        \\typedef struct { const Range *uni_ranges; } Script;
+        \\static const Range fixed_ranges[2] = { { 1, 2 }, { 0, 0 } };
+        \\static const Script s_fixed = { .uni_ranges = fixed_ranges };
+        \\static const Range fwd_static[];
+        \\static const Script s_fwd_static = { .uni_ranges = fwd_static };
+        \\static const Range fwd_static[] = { { 3, 4 }, { 0, 0 } };
+        \\extern const Range fwd_extern[];
+        \\static const Script s_fwd_extern = { .uni_ranges = fwd_extern };
+        \\const Range fwd_extern[] = { { 5, 6 }, { 0, 0 } };
+        \\extern const Range true_extern[];
+        \\static const Script s_true_extern = { .uni_ranges = true_extern };
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    try testing.expect(std.mem.indexOf(u8, out, "&fixed_ranges") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "&fwd_static") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "&fwd_extern") != null);
+    // True extern incomplete array is `@extern([*c]const Range, ...)` so must NOT take `&`.
+    try testing.expect(std.mem.indexOf(u8, out, "&true_extern") == null);
+    try testing.expect(std.mem.indexOf(u8, out, ".uni_ranges = true_extern") != null);
+}
+
+test "vwl 10: __builtin_va_arg lowers to @cVaArg instead of demoting function to extern" {
+    const c_src =
+        \\typedef __builtin_va_list va_list;
+        \\int sum_va(int n, va_list ap) {
+        \\    int total = 0;
+        \\    for (int i = 0; i < n; i++) {
+        \\        total += __builtin_va_arg(ap, int);
+        \\    }
+        \\    return total;
+        \\}
+        \\double get_double_va(va_list ap) {
+        \\    return __builtin_va_arg(ap, double);
+        \\}
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    try testing.expect(std.mem.indexOf(u8, out, "demoted to extern") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "@cVaArg(") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "callconv(.c)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "const std = @import(\"std\");") != null);
+    // On x86_64 SysV (`va_list` is `[1]struct __va_list_tag`), `ap` parameter is
+    // already a pointer to the tag struct; must NEVER take `&ap` (double pointer!).
+    if (@import("builtin").cpu.arch == .x86_64 and @import("builtin").os.tag == .linux) {
+        try testing.expect(std.mem.indexOf(u8, out, "@alignCast(ap)") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "@alignCast(&ap)") == null);
+    }
+}
+
+test "vwl 11: string literals in C ternary expressions coerce to C pointer type" {
+    const c_src =
+        \\extern int my_printf(const char *fmt, ...);
+        \\char *pick_str(int cond) {
+        \\    return cond ? "a" : "bb";
+        \\}
+        \\char *fallback_str(char *ptr) {
+        \\    return ptr ? ptr : "lit";
+        \\}
+        \\const char *const_pick(int cond) {
+        \\    return cond ? (const char *)"short" : "much longer";
+        \\}
+        \\char *gnu_fallback(char *ptr) {
+        \\    return ptr ?: "lit";
+        \\}
+        \\int log_pick(int cond) {
+        \\    return my_printf("%s", cond ? "yes" : "no way");
+        \\}
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    // Every string-literal branch in a pointer ternary must be explicitly typed
+    // as `[*c]u8` / `[*c]const u8` so peer-type resolution never fails or yields `[:0]u8`.
+    try testing.expect(std.mem.indexOf(u8, out, "@as([*c]u8, @constCast(\"a\"))") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "@as([*c]u8, @constCast(\"bb\"))") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "@as([*c]u8, @constCast(\"lit\"))") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "@as([*c]const u8, \"short\")") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "@as([*c]const u8, \"much longer\")") != null);
+}
+
+test "vwl 12: idiomatic struct typedef dedup applies inside translated inline macro functions" {
+    const c_src =
+        \\typedef struct jpeg_decompress_struct jpeg_decompress_struct;
+        \\struct jpeg_decompress_struct {
+        \\    int image_width;
+        \\};
+        \\#define GET_W(p) (((struct jpeg_decompress_struct *)(p))->image_width)
+        \\typedef union MyUnion MyUnion;
+        \\union MyUnion {
+        \\    int a;
+        \\    float b;
+        \\};
+        \\#define AS_U(p) ((union MyUnion *)(p))
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    try testing.expect(std.mem.indexOf(u8, out, "pub const jpeg_decompress_struct = extern struct") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "struct_jpeg_decompress_struct") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "pub inline fn GET_W") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "union_MyUnion") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "pub inline fn AS_U") != null);
+}
+
+test "vwl r1: finding 1 - ternary and comma pointer-to-array indexing cast to many/c ptr" {
+    const c_src =
+        \\long *ternary_arr_end(int c) {
+        \\    static long a[4];
+        \\    static long b[4];
+        \\    return (long *)(c ? &a : &b)[1];
+        \\}
+        \\long *comma_arr_end(void) {
+        \\    static long a[4];
+        \\    return (long *)(0, &a)[1];
+        \\}
+        \\long *nullable_arr_end(int c) {
+        \\    static long a[4];
+        \\    return (long *)(c ? &a : (long (*)[4])0)[1];
+        \\}
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    const p_ter = std.mem.indexOf(u8, out, "fn ternary_arr_end(") orelse return error.MissingTer;
+    const p_com = std.mem.indexOf(u8, out, "fn comma_arr_end(") orelse return error.MissingCom;
+    const p_nul = std.mem.indexOf(u8, out, "fn nullable_arr_end(") orelse return error.MissingNul;
+
+    try testing.expect(std.mem.indexOf(u8, out[p_ter..p_com], "[*][4]c_long") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p_com..p_nul], "[*][4]c_long") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p_nul..], "[*c][4]c_long") != null);
+}
+
+test "vwl r1: finding 2 - _Bool var and call cast to pointer uses @intFromBool" {
+    const c_src =
+        \\extern _Bool get_flag(void);
+        \\void *bool_var_to_ptr(_Bool b) {
+        \\    return (void *)b;
+        \\}
+        \\void *bool_call_to_ptr(void) {
+        \\    return (void *)get_flag();
+        \\}
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    try testing.expect(std.mem.indexOf(u8, out, "@ptrFromInt(@intFromBool(b))") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "@ptrFromInt(@intFromBool(get_flag()))") != null);
+}
+
+test "vwl r1: finding 3 - _Bool var and call in pointer arithmetic uses @intFromBool" {
+    const c_src =
+        \\extern _Bool get_flag(void);
+        \\unsigned char *ptr_plus_bool(unsigned char *p, _Bool b) {
+        \\    return p + b;
+        \\}
+        \\unsigned char *bool_plus_ptr(_Bool b, unsigned char *p) {
+        \\    return b + p;
+        \\}
+        \\unsigned char *ptr_minus_bool(unsigned char *p, _Bool b) {
+        \\    return p - b;
+        \\}
+        \\unsigned char *call_bool_plus_ptr(unsigned char *p) {
+        \\    return get_flag() + p;
+        \\}
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    try testing.expect(std.mem.indexOf(u8, out, "@intFromBool(b)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "@intFromBool(get_flag())") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "b + p") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "get_flag() + p") == null);
+}
+
+test "vwl r1: finding 4 - relational comparison on optional slice unwraps to @intFromPtr(s.ptr) else 0" {
+    const c_src =
+        \\typedef unsigned long size_t;
+        \\static int cmp_opt_slice(const int *p, size_t n, const int *end) {
+        \\    int acc = 0;
+        \\    if (p) {
+        \\        for (size_t i = 0; i < n; ++i) acc += p[i];
+        \\    }
+        \\    return acc + (p < end);
+        \\}
+        \\int caller(const int *arr, size_t n, int flag) {
+        \\    return cmp_opt_slice(flag ? arr : (const int *)0, flag ? n : 0, arr + n);
+        \\}
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    // Must never emit invalid `@intFromPtr(p)` on `?[]const c_int` or `[]const c_int`.
+    if (std.mem.indexOf(u8, out, "p: ?[]const c_int") != null) {
+        try testing.expect(std.mem.indexOf(u8, out, "@intFromPtr(p)") == null);
+        try testing.expect(std.mem.indexOf(u8, out, ".ptr) else 0") != null);
+    } else if (std.mem.indexOf(u8, out, "p: []const c_int") != null) {
+        try testing.expect(std.mem.indexOf(u8, out, "@intFromPtr(p)") == null);
+        try testing.expect(std.mem.indexOf(u8, out, "@intFromPtr(p.ptr)") != null);
+    }
+}
+
+test "vwl r1: finding 5 - relational comparison on narrow and wide string literals uses @intFromPtr" {
+    const c_src =
+        \\int cmp_narrow_lits(void) {
+        \\    return "abc" < "def";
+        \\}
+        \\int cmp_wide_lits(void) {
+        \\    return L"a" < L"b";
+        \\}
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    try testing.expect(std.mem.indexOf(u8, out, "@intFromPtr(@constCast(\"abc\")) < @intFromPtr(@constCast(\"def\"))") != null);
+    // Wide string literals also use `@intFromPtr(...) < @intFromPtr(...)`.
+    const p_wide = std.mem.indexOf(u8, out, "fn cmp_wide_lits(") orelse return error.MissingWide;
+    try testing.expect(std.mem.indexOf(u8, out[p_wide..], "@intFromPtr(") != null);
+}
+
+test "vwl r1: finding 6 - explicit no-op cast preserves refined pointer kind in getExprPtrKind" {
+    const c_src =
+        \\typedef unsigned long size_t;
+        \\extern size_t strlen(const char *s);
+        \\static size_t len_explicit_same_type(const char *name, size_t idx) {
+        \\    char c = name[0];
+        \\    return (size_t)c + strlen((const char *)(name + idx));
+        \\}
+        \\size_t entry(const char *buf, size_t i) {
+        \\    return len_explicit_same_type(buf, i);
+        \\}
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    // Explicit same-type `(const char *)(name + idx)` is an explicit `.no_op` cast
+    // on `name: [*]const u8`; `getExprPtrKind` must follow it so `strlen` emits
+    // `std.mem.len(@as([*:0]const u8, @ptrCast(name + idx)))`, never bare `std.mem.len(name + idx)`.
+    try testing.expect(std.mem.indexOf(u8, out, "std.mem.len(name + idx)") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "std.mem.len(@as([*:0]const u8, @ptrCast(name + idx)))") != null);
+}
+
+test "vwl r1: finding 7 - _Generic wrapping __builtin_va_arg keeps callconv(.c)" {
+    const c_src =
+        \\typedef __builtin_va_list va_list;
+        \\int generic_va(va_list ap) {
+        \\    return _Generic(0, int: __builtin_va_arg(ap, int), default: 0);
+        \\}
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    try testing.expect(std.mem.indexOf(u8, out, "demoted to extern") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "callconv(.c)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "@cVaArg(") != null);
+}
+
+test "vwl r1: finding 8 - GNU binary conditional with string literal LHS coerces LHS to C pointer type" {
+    const c_src =
+        \\char *gnu_lit_lhs_ptr_rhs(char *ptr) {
+        \\    return "a" ?: ptr;
+        \\}
+        \\char *gnu_lit_both(void) {
+        \\    return "a" ?: "bb";
+        \\}
+    ;
+
+    const out = try translateSnippet(testing.allocator, c_src, .{ .idiomatic = true });
+    defer testing.allocator.free(out);
+
+    const p1 = std.mem.indexOf(u8, out, "fn gnu_lit_lhs_ptr_rhs(") orelse return error.MissingP1;
+    const p2 = std.mem.indexOf(u8, out, "fn gnu_lit_both(") orelse return error.MissingP2;
+    try testing.expect(std.mem.indexOf(u8, out[p1..p2], "@as([*c]u8, @constCast(\"a\"))") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p2..], "@as([*c]u8, @constCast(\"a\"))") != null);
+    try testing.expect(std.mem.indexOf(u8, out[p2..], "@as([*c]u8, @constCast(\"bb\"))") != null);
+}

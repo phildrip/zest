@@ -152,6 +152,13 @@ weak_global_names: std.StringArrayHashMapUnmanaged(void) = .empty,
 /// Used when parsing macros.
 typedefs: std.StringArrayHashMapUnmanaged(void) = .empty,
 
+/// Maps C tag-prefixed names (`"struct_Foo"`, `"union_Bar"`, `"enum_Baz"`) to
+/// the actual Zig top-level declaration name emitted by `transRecordDecl` /
+/// `transEnumDecl`. Used by `MacroTranslator` so macros referencing `struct Foo`
+/// resolve to `Foo` when `-fidiomatic` same-name typedef deduplication omits
+/// `struct_Foo` (or to mangled names like `struct_Foo_1`).
+tag_type_names: std.StringHashMapUnmanaged([]const u8) = .empty,
+
 /// The lhs lval of a compound assignment expression.
 compound_assign_dummy: ?ZigNode = null,
 
@@ -397,6 +404,7 @@ pub fn translate(options: Options) mem.Allocator.Error![]u8 {
         translator.unnamed_typedefs.deinit(gpa);
         translator.anonymous_record_field_names.deinit(gpa);
         translator.typedefs.deinit(gpa);
+        translator.tag_type_names.deinit(gpa);
         translator.global_scope.deinit();
         translator.wip_var_inits.deinit(gpa);
         translator.wip_static_local_inits.deinit(gpa);
@@ -849,7 +857,9 @@ fn transRecordDecl(t: *Translator, scope: *Scope, record_qt: QualType) Error!voi
     const container_kind: ZigTag = if (base.type == .@"union") .@"union" else .@"struct";
     const container_kind_name = @tagName(container_kind);
 
-    var bare_name = record_ty.name.lookup(t.comp);
+    const orig_tag_name = record_ty.name.lookup(t.comp);
+    const orig_is_anon = record_ty.isAnonymous(t.comp);
+    var bare_name = orig_tag_name;
     var is_unnamed = false;
     var name = bare_name;
 
@@ -857,7 +867,7 @@ fn transRecordDecl(t: *Translator, scope: *Scope, record_qt: QualType) Error!voi
         bare_name = typedef_name;
         name = typedef_name;
     } else {
-        if (record_ty.isAnonymous(t.comp)) {
+        if (orig_is_anon) {
             bare_name = try std.fmt.allocPrint(t.arena, "unnamed_{d}", .{t.getMangle()});
             is_unnamed = true;
         }
@@ -868,6 +878,10 @@ fn transRecordDecl(t: *Translator, scope: *Scope, record_qt: QualType) Error!voi
     }
     if (!toplevel) name = try bs.makeMangledName(name);
     try t.container_types.putNoClobber(t.gpa, base.qt.unqualified(), name);
+    if (toplevel and !orig_is_anon) {
+        const tag_key = try std.fmt.allocPrint(t.arena, "{s}_{s}", .{ container_kind_name, orig_tag_name });
+        try t.tag_type_names.put(t.gpa, tag_key, name);
+    }
 
     const is_pub = toplevel and !is_unnamed;
     const init_node = init: {
@@ -1647,14 +1661,16 @@ fn transEnumDecl(t: *Translator, scope: *Scope, enum_qt: QualType) Error!void {
     const toplevel = scope.id == .root;
     const bs: *Scope.Block = if (!toplevel) try scope.findBlockScope(t) else undefined;
 
-    var bare_name = enum_ty.name.lookup(t.comp);
+    const orig_tag_name = enum_ty.name.lookup(t.comp);
+    const orig_is_anon = enum_ty.isAnonymous(t.comp);
+    var bare_name = orig_tag_name;
     var is_unnamed = false;
     var name = bare_name;
     if (t.unnamed_typedefs.get(base.qt.unqualified())) |typedef_name| {
         bare_name = typedef_name;
         name = typedef_name;
     } else {
-        if (enum_ty.isAnonymous(t.comp)) {
+        if (orig_is_anon) {
             bare_name = try std.fmt.allocPrint(t.arena, "unnamed_{d}", .{t.getMangle()});
             is_unnamed = true;
         }
@@ -1662,6 +1678,10 @@ fn transEnumDecl(t: *Translator, scope: *Scope, enum_qt: QualType) Error!void {
     }
     if (!toplevel) name = try bs.makeMangledName(name);
     try t.container_types.putNoClobber(t.gpa, base.qt.unqualified(), name);
+    if (toplevel and !orig_is_anon) {
+        const tag_key = try std.fmt.allocPrint(t.arena, "enum_{s}", .{orig_tag_name});
+        try t.tag_type_names.put(t.gpa, tag_key, name);
+    }
 
     const enum_type_node = if (!base.qt.hasIncompleteSize(t.comp)) blk: {
         const enum_decl = enum_ty.decl_node.get(t.tree).enum_decl;
@@ -2267,10 +2287,7 @@ fn getExprPtrKind(t: *const Translator, expr: Node.Index) Analysis.PtrKind {
         switch (cur.get(t.tree)) {
             .paren_expr => |p| cur = p.operand,
             .cast => |c| switch (c.kind) {
-                .lval_to_rval => cur = c.operand,
-                .no_op => if (c.implicit) {
-                    cur = c.operand;
-                } else return .c_ptr,
+                .lval_to_rval, .no_op => cur = c.operand,
                 .array_to_pointer => return if (t.isStringLiteralExpr(c.operand)) .many_ptr else .c_ptr,
                 else => return .c_ptr,
             },
@@ -2297,6 +2314,23 @@ fn getExprPtrKind(t: *const Translator, expr: Node.Index) Analysis.PtrKind {
                 const op_qt = u.operand.qt(t.tree);
                 if (!op_qt.is(t.comp, .array) and !op_qt.is(t.comp, .func)) return .single_ptr;
                 return .c_ptr;
+            },
+            .add_expr => |b| {
+                // Pointer addition (`ptr + idx` / `idx + ptr`) preserves the
+                // Zig pointer kind of the pointer operand (e.g. `[*]u8 + idx`
+                // stays `[*]u8`, never silently becoming `[*c]u8`).
+                if (b.lhs.qt(t.tree).isPointer(t.comp)) {
+                    cur = b.lhs;
+                } else if (b.rhs.qt(t.tree).isPointer(t.comp)) {
+                    cur = b.rhs;
+                } else return .c_ptr;
+            },
+            .sub_expr => |b| {
+                // Pointer-minus-integer (`ptr - idx`) preserves the pointer's
+                // Zig representation (`[*]T` stays `[*]T`).
+                if (b.lhs.qt(t.tree).isPointer(t.comp) and !b.rhs.qt(t.tree).isPointer(t.comp)) {
+                    cur = b.lhs;
+                } else return .c_ptr;
             },
             else => return .c_ptr,
         }
@@ -2543,6 +2577,15 @@ fn transCompoundStmtInline(
     compound: Node.CompoundStmt,
     block: *Scope.Block,
 ) TransError!void {
+    if (t.idiomatic and compound.body.len == 0) {
+        // Preserve comments inside empty C blocks (`void f(void) { /* nothing */ }`)
+        // by extracting comments leading the immediately following `}` token.
+        const next_tok = compound.l_brace_tok + 1;
+        if (next_tok < t.tree.tokens.len and t.tree.tokens.items(.id)[next_tok] == .r_brace) {
+            try t.appendStmtComments(block, next_tok);
+        }
+        return;
+    }
     const spans = if (t.fn_analysis) |analysis|
         analysis.goto_plan.spansFor(compound_node)
     else
@@ -4780,13 +4823,20 @@ fn transExpr(t: *Translator, scope: *Scope, expr: Node.Index, used: ResultUsed) 
             break :res try t.transBinExpr(scope, mod_expr, .mod);
         },
         .add_expr => |add_expr| res: {
-            // `ptr + idx` and `idx + ptr` -> ptr + @as(usize, @bitCast(@as(isize, @intCast(idx))))
+            // C pointer addition is commutative (`ptr + idx` and `idx + ptr`)
+            // and permits signed or arbitrarily wide integer offsets, whereas
+            // Zig only supports `ptr + usize`. Route all pointer additions with
+            // a signed offset, a non-pointer LHS, or an over-wide/bool offset
+            // through `transPointerArithmeticOp`.
             const lhs_qt = add_expr.lhs.qt(t.tree);
             const rhs_qt = add_expr.rhs.qt(t.tree);
-            if (qt.isPointer(t.comp) and (t.signedness(lhs_qt) == .signed or
-                t.signedness(rhs_qt) == .signed))
+            if (qt.isPointer(t.comp) and (!lhs_qt.isPointer(t.comp) or
+                t.signedness(lhs_qt) == .signed or
+                t.signedness(rhs_qt) == .signed or
+                rhs_qt.is(t.comp, .bool) or
+                rhs_qt.bitSizeof(t.comp) > t.comp.target.ptrBitWidth()))
             {
-                break :res try t.transPointerArithmeticSignedOp(scope, add_expr, .add);
+                break :res try t.transPointerArithmeticOp(scope, add_expr, .add);
             }
 
             if (t.typeHasWrappingOverflow(qt)) {
@@ -4796,13 +4846,16 @@ fn transExpr(t: *Translator, scope: *Scope, expr: Node.Index, used: ResultUsed) 
             }
         },
         .sub_expr => |sub_expr| res: {
-            // `ptr - idx` -> ptr - @as(usize, @bitCast(@as(isize, @intCast(idx))))
+            // `ptr - idx` -> ptr - usize_offset
             const lhs_qt = sub_expr.lhs.qt(t.tree);
             const rhs_qt = sub_expr.rhs.qt(t.tree);
-            if (qt.isPointer(t.comp) and (t.signedness(lhs_qt) == .signed or
-                t.signedness(rhs_qt) == .signed))
+            if (qt.isPointer(t.comp) and !rhs_qt.isPointer(t.comp) and
+                (t.signedness(lhs_qt) == .signed or
+                    t.signedness(rhs_qt) == .signed or
+                    rhs_qt.is(t.comp, .bool) or
+                    rhs_qt.bitSizeof(t.comp) > t.comp.target.ptrBitWidth()))
             {
-                break :res try t.transPointerArithmeticSignedOp(scope, sub_expr, .sub);
+                break :res try t.transPointerArithmeticOp(scope, sub_expr, .sub);
             }
 
             if (sub_expr.lhs.qt(t.tree).isPointer(t.comp) and sub_expr.rhs.qt(t.tree).isPointer(t.comp)) {
@@ -5101,10 +5154,21 @@ fn transCastExpr(
     const operand = switch (cast.kind) {
         .no_op => {
             const operand = cast.operand.get(t.tree);
-            if (operand == .cast) {
-                return t.transCastExpr(scope, operand.cast, cast.qt, used, suppress_as);
+            if (operand == .cast and operand.cast.kind != .lval_to_rval) {
+                return t.transCastExpr(scope, operand.cast, dest_qt, used, suppress_as);
             }
-            return t.transExpr(scope, cast.operand, used);
+            var res = try t.transExpr(scope, cast.operand, used);
+            if (used == .used and dest_qt.isPointer(t.comp) and cast.operand.qt(t.tree).isPointer(t.comp)) {
+                const src_elem = cast.operand.qt(t.tree).childType(t.comp);
+                const dest_elem = dest_qt.childType(t.comp);
+                if ((isArrayOrElemConst(t.comp, src_elem) or src_elem.is(t.comp, .func)) and !isArrayOrElemConst(t.comp, dest_elem)) {
+                    res = try ZigTag.const_cast.create(t.arena, res);
+                }
+                if (isArrayOrElemVolatile(t.comp, src_elem) and !isArrayOrElemVolatile(t.comp, dest_elem)) {
+                    res = try ZigTag.volatile_cast.create(t.arena, res);
+                }
+            }
+            return res;
         },
         .lval_to_rval => {
             if (t.idiomatic and used == .used) {
@@ -5148,7 +5212,12 @@ fn transCastExpr(
                     const max_int = try aro.Value.maxInt(dest_qt, t.comp);
                     const min_int = try aro.Value.minInt(dest_qt, t.comp);
 
-                    if (val.compare(.lte, max_int, t.comp) and val.compare(.gte, min_int, t.comp)) {
+                    // `translate-c` maps C `char` to Zig `u8` (unsigned) even when
+                    // target C `char` is signed (`minInt(.char) == -128`). Never
+                    // bypass `transIntCast` for negative constants targeting an
+                    // unsigned Zig type (e.g. `'\xF0'` = -16 in `const char s[]`).
+                    const fits_zig_signedness = t.signedness(dest_qt) != .unsigned or val.compare(.gte, .zero, t.comp);
+                    if (fits_zig_signedness and val.compare(.lte, max_int, t.comp) and val.compare(.gte, min_int, t.comp)) {
                         break :int_cast try t.transExprCoercing(scope, cast.operand, .used);
                     }
                 }
@@ -5235,10 +5304,14 @@ fn transCastExpr(
                 else => {},
             }
 
-            // Flexible array members are translated as member functions returning
-            // [*c]T, so no address-of + @ptrCast wrapping is needed.
+            // Flexible array members and true extern incomplete arrays are
+            // already translated as pointers (`[*c]T`) or member accessors, so
+            // no address-of + @ptrCast wrapping is needed. Forward-declared
+            // static/extern arrays that are later defined in this TU (`definition
+            // != null`) emit as fixed `[N]T` arrays in Zig, so check
+            // `effectiveArrayLen` rather than only the forward decl's `qt`.
             flexible: {
-                if (cast.operand.qt(t.tree).arrayLen(t.comp) == null) {
+                if (t.effectiveArrayLen(cast.operand) == null) {
                     return try t.transExpr(scope, cast.operand, used);
                 }
 
@@ -5257,7 +5330,15 @@ fn transCastExpr(
             t.markLvalueMutated(scope, cast.operand);
             const ref = try ZigTag.address_of.create(t.arena, sub_expr_node);
             const align_cast = try ZigTag.align_cast.create(t.arena, ref);
-            break :array_to_pointer try ZigTag.ptr_cast.create(t.arena, align_cast);
+            var decayed = try ZigTag.ptr_cast.create(t.arena, align_cast);
+            const src_arr_qt = cast.operand.qt(t.tree);
+            if (isArrayOrElemConst(t.comp, src_arr_qt) and !isArrayOrElemConst(t.comp, child_qt)) {
+                decayed = try ZigTag.const_cast.create(t.arena, decayed);
+            }
+            if (isArrayOrElemVolatile(t.comp, src_arr_qt) and !isArrayOrElemVolatile(t.comp, child_qt)) {
+                decayed = try ZigTag.volatile_cast.create(t.arena, decayed);
+            }
+            break :array_to_pointer decayed;
         },
         .int_to_pointer => int_to_pointer: {
             // A side-effect-free compile-time zero integer cast to a pointer
@@ -5269,13 +5350,33 @@ fn transCastExpr(
             }
             var sub_expr_node = try t.transExpr(scope, cast.operand, .used);
             const operand_qt = cast.operand.qt(t.tree);
-            if (t.signedness(operand_qt) == .signed or operand_qt.bitSizeof(t.comp) > t.comp.target.ptrBitWidth()) {
-                sub_expr_node = try ZigTag.as.create(t.arena, .{
-                    .lhs = try ZigTag.type.create(t.arena, "usize"),
-                    .rhs = try ZigTag.int_cast.create(t.arena, sub_expr_node),
-                });
-            } else if (sub_expr_node.isBoolRes()) {
+            const ptr_bits = t.comp.target.ptrBitWidth();
+            if (sub_expr_node.isBoolRes() or operand_qt.is(t.comp, .bool)) {
                 sub_expr_node = try ZigTag.int_from_bool.create(t.arena, sub_expr_node);
+            } else if (operand_qt.bitSizeof(t.comp) > ptr_bits) {
+                if (t.signedness(operand_qt) == .signed) {
+                    // Truncate wider signed integer to `isize`, then bitcast to
+                    // `usize` so negative values like `(void*)-1` keep C two's
+                    // complement semantics without comptime/runtime `@intCast` errors.
+                    const isize_node = try ZigTag.as.create(t.arena, .{
+                        .lhs = try ZigTag.type.create(t.arena, "isize"),
+                        .rhs = try ZigTag.truncate.create(t.arena, sub_expr_node),
+                    });
+                    sub_expr_node = try ZigTag.as.create(t.arena, .{
+                        .lhs = try ZigTag.type.create(t.arena, "usize"),
+                        .rhs = try ZigTag.bit_cast.create(t.arena, isize_node),
+                    });
+                } else {
+                    sub_expr_node = try ZigTag.as.create(t.arena, .{
+                        .lhs = try ZigTag.type.create(t.arena, "usize"),
+                        .rhs = try ZigTag.truncate.create(t.arena, sub_expr_node),
+                    });
+                }
+            } else if (t.signedness(operand_qt) == .signed) {
+                // Sign-extend signed integers to `isize` and `@bitCast` to
+                // `usize` so negative pointer sentinels like `(void *)-1`
+                // (`MAP_FAILED`) and `(void *)~(ptrdiff_t)1` compile cleanly.
+                sub_expr_node = try t.usizeCastForWrappingPtrArithmetic(sub_expr_node);
             }
             break :int_to_pointer try ZigTag.ptr_from_int.create(t.arena, sub_expr_node);
         },
@@ -5357,6 +5458,28 @@ fn transCastExpr(
             if (t.idiomatic and dest_qt.isPointer(t.comp) and Analysis.isNullPointerExpr(t.tree, t.comp, cast.operand)) {
                 break :bitcast ZigTag.null_literal.init();
             }
+            if (t.idiomatic and dest_qt.isPointer(t.comp)) {
+                // Avoid `@ptrCast(@alignCast(@constCast("lit")))` when widening
+                // a narrow string literal from C's non-const `char *` to
+                // `const char *` / `const unsigned char *`: Zig string literals
+                // are already `*const [N:0]u8` and coerce directly to `[*c]const u8`.
+                const dest_elem = dest_qt.childType(t.comp);
+                const is_u8_elem = switch (dest_elem.base(t.comp).type) {
+                    .int => |int_ty| int_ty == .char or int_ty == .uchar,
+                    else => false,
+                };
+                if (dest_elem.@"const" and !dest_elem.@"volatile" and is_u8_elem) {
+                    if (cast.operand.get(t.tree) == .cast and cast.operand.get(t.tree).cast.kind == .array_to_pointer) {
+                        const inner = cast.operand.get(t.tree).cast.operand;
+                        if (inner.get(t.tree) == .string_literal_expr) {
+                            const lit = inner.get(t.tree).string_literal_expr;
+                            if (lit.kind == .ascii or lit.kind == .utf8) {
+                                break :bitcast try t.transExpr(scope, inner, .used);
+                            }
+                        }
+                    }
+                }
+            }
             const sub_expr_node = try t.transPointerCastExpr(scope, cast.operand);
             const operand_qt = cast.operand.qt(t.tree);
             if (dest_qt.isPointer(t.comp) and operand_qt.isPointer(t.comp)) {
@@ -5365,10 +5488,10 @@ fn transCastExpr(
 
                 const src_elem = operand_qt.childType(t.comp);
                 const dest_elem = dest_qt.childType(t.comp);
-                if ((src_elem.@"const" or src_elem.is(t.comp, .func)) and !dest_elem.@"const") {
+                if ((isArrayOrElemConst(t.comp, src_elem) or src_elem.is(t.comp, .func)) and !isArrayOrElemConst(t.comp, dest_elem)) {
                     casted = try ZigTag.const_cast.create(t.arena, casted);
                 }
-                if (src_elem.@"volatile" and !dest_elem.@"volatile") {
+                if (isArrayOrElemVolatile(t.comp, src_elem) and !isArrayOrElemVolatile(t.comp, dest_elem)) {
                     casted = try ZigTag.volatile_cast.create(t.arena, casted);
                 }
                 break :bitcast casted;
@@ -5567,15 +5690,157 @@ fn markLvalueMutated(t: *const Translator, scope: *Scope, expr: Node.Index) void
     }
 }
 
+/// Returns true if `qt` (or any nested array element type of `qt`, per C99
+/// §6.7.3p8 where qualifiers on an array attach to its element type) is `const`.
+fn isArrayOrElemConst(comp: *const aro.Compilation, qt: QualType) bool {
+    var cur = qt;
+    while (true) {
+        if (cur.@"const") return true;
+        if (cur.get(comp, .array)) |arr| {
+            cur = arr.elem;
+        } else return false;
+    }
+}
+
+/// Returns true if `qt` (or any nested array element type of `qt`) is `volatile`.
+fn isArrayOrElemVolatile(comp: *const aro.Compilation, qt: QualType) bool {
+    var cur = qt;
+    while (true) {
+        if (cur.@"volatile") return true;
+        if (cur.get(comp, .array)) |arr| {
+            cur = arr.elem;
+        } else return false;
+    }
+}
+
+/// Returns the fixed array length of `expr` if its emitted Zig declaration has
+/// a fixed `[N]T` array type.
+///
+/// For forward-declared incomplete arrays (`extern const T a[];` or
+/// `static const T a[];`) that are later defined in the same translation unit
+/// (`const T a[] = { ... };`), Aro's `decl_ref_expr` carries the forward
+/// declaration's incomplete `QualType` (`arrayLen == null`), while `transDecl`
+/// skips the forward declaration and emits only the complete `[N]T` definition.
+/// Following `variable.definition` ensures `.array_to_pointer` still emits `&a`
+/// for these arrays while keeping true `extern T a[];` (emitted as `@extern([*c]T, ...)`)
+/// as a pointer without `&`.
+fn effectiveArrayLen(t: *const Translator, expr: Node.Index) ?u64 {
+    if (expr.qt(t.tree).arrayLen(t.comp)) |len| return len;
+    var cur = expr;
+    while (cur.get(t.tree) == .paren_expr) {
+        cur = cur.get(t.tree).paren_expr.operand;
+    }
+    if (cur.get(t.tree) == .decl_ref_expr) {
+        var decl = cur.get(t.tree).decl_ref_expr.decl;
+        while (decl.get(t.tree) == .variable) {
+            const v = decl.get(t.tree).variable;
+            const def = v.definition orelse break;
+            if (def == decl) break;
+            decl = def;
+            if (decl.qt(t.tree).arrayLen(t.comp)) |len| return len;
+        }
+    }
+    return null;
+}
+
+/// Returns true when a C pointer expression `expr` translates to a Zig pointer
+/// representation that does NOT support relational ordering operators (`<`, `<=`,
+/// `>`, `>=`) directly — specifically `void*` / opaque / function pointers
+/// (`?*T`), single-item pointers (`*T`, `&x`), decayed string literals
+/// (`*const [N:0]u8` / `&wide_lit`), optional pointers (`?[*]T`, `?*T`),
+/// slices, or `null` literals.
+fn needsIntFromPtrForRelCmp(t: *Translator, expr: Node.Index) bool {
+    const expr_qt = expr.qt(t.tree);
+    if (!expr_qt.isPointer(t.comp)) return false;
+    const child_qt = expr_qt.childType(t.comp);
+    if (child_qt.is(t.comp, .func) or t.typeIsOpaque(child_qt) or t.typeWasDemotedToOpaque(child_qt)) {
+        return true;
+    }
+    if (Analysis.isNullPointerExpr(t.tree, t.comp, expr)) return true;
+    if (t.mayYieldSingleItemPtr(expr)) return true;
+    if (t.isDecayedStringLiteral(expr)) return true;
+    if (t.idiomatic) {
+        switch (t.getExprPtrKind(expr)) {
+            .single_ptr, .opt_single_ptr, .opt_many_ptr, .slice_ptr, .opt_slice_ptr => return true,
+            .many_ptr, .c_ptr, .slice_len_omitted => {},
+        }
+    }
+    return false;
+}
+
+/// Converts a translated pointer expression into an integer address (`usize` or
+/// `0` for `null_literal` / side-effect-free null pointer expressions) for
+/// relational pointer comparisons (`<`, `<=`, `>`, `>=`).
+///
+/// For idiomatic slices (`[]T`) extracts `.ptr` before `@intFromPtr`; for
+/// optional slices (`?[]T`) lowers to `if (node) |s| @intFromPtr(s.ptr) else 0`
+/// so `node` is evaluated once and Zig never rejects `@intFromPtr(?[]T)`.
+fn ptrNodeToIntForRelCmp(t: *Translator, scope: *Scope, expr: Node.Index, node: ZigNode) TransError!ZigNode {
+    if (node.tag() == .null_literal or
+        (Analysis.isNullPointerExpr(t.tree, t.comp, expr) and t.isSideEffectFreeConstExpr(expr)))
+    {
+        return ZigTag.zero_literal.init();
+    }
+    if (t.idiomatic) {
+        switch (t.getExprPtrKind(expr)) {
+            .slice_ptr => {
+                const ptr_field = try ZigTag.field_access.create(t.arena, .{
+                    .lhs = node,
+                    .field_name = "ptr",
+                });
+                return ZigTag.int_from_ptr.create(t.arena, ptr_field);
+            },
+            .opt_slice_ptr => {
+                const cap_name = if (scope.id != .root)
+                    try (try scope.findBlockScope(t)).makeLabelName("s")
+                else
+                    "s";
+                const cap_ident = try ZigTag.identifier.create(t.arena, cap_name);
+                const ptr_field = try ZigTag.field_access.create(t.arena, .{
+                    .lhs = cap_ident,
+                    .field_name = "ptr",
+                });
+                const then_int = try ZigTag.int_from_ptr.create(t.arena, ptr_field);
+                return ZigTag.if_capture.create(t.arena, .{
+                    .cond = node,
+                    .capture = cap_name,
+                    .then = then_int,
+                    .@"else" = ZigTag.zero_literal.init(),
+                });
+            },
+            else => {},
+        }
+    }
+    return ZigTag.int_from_ptr.create(t.arena, node);
+}
+
 /// Translates a C comparison expression (`==`, `!=`, `<`, `<=`, `>`, `>=`).
 ///
-/// For scalar operands, delegates directly to `transBinExpr`. For GCC/Clang
-/// SIMD vector comparisons, C returns an integer vector with all-1s (`-1` for
-/// signed lanes, `~@as(ElemT, 0)` / `maxInt` for unsigned lanes) in true lanes
-/// and `0` in false lanes — NOT Zig's `@Vector(N, bool)`. Lowers vector
-/// comparisons to `@select(ElemT, lhs op rhs, @as(ResVecT, @splat(all_ones)),
-/// @as(ResVecT, @splat(0)))` matching the C AST's result vector type `bin.qt`.
+/// For relational pointer comparisons (`<`, `<=`, `>`, `>=`) where either side
+/// is `void*` (`?*anyopaque`), an opaque/function pointer, a single-item pointer
+/// (`&x`, `*T`, string literal), an optional pointer/slice, or `null`, lowers
+/// both operands to `@intFromPtr(...)` (or `0` for `null`) because Zig only
+/// permits relational ordering directly on non-optional many/C pointers.
+///
+/// For GCC/Clang SIMD vector comparisons, C returns an integer vector with
+/// all-1s (`-1` for signed lanes, `~@as(ElemT, 0)` / `maxInt` for unsigned
+/// lanes) in true lanes and `0` in false lanes — NOT Zig's `@Vector(N, bool)`.
+/// Lowers vector comparisons to `@select(ElemT, lhs op rhs, @as(ResVecT,
+/// @splat(all_ones)), @as(ResVecT, @splat(0)))` matching the C AST's result
+/// vector type `bin.qt`.
 fn transCmpExpr(t: *Translator, scope: *Scope, bin: Node.Binary, op_id: ZigTag) TransError!ZigNode {
+    if (op_id == .less_than or op_id == .less_than_equal or op_id == .greater_than or op_id == .greater_than_equal) {
+        if (bin.lhs.qt(t.tree).isPointer(t.comp) and bin.rhs.qt(t.tree).isPointer(t.comp)) {
+            if (t.needsIntFromPtrForRelCmp(bin.lhs) or t.needsIntFromPtrForRelCmp(bin.rhs)) {
+                const lhs_raw = try t.transExpr(scope, bin.lhs, .used);
+                const rhs_raw = try t.transExpr(scope, bin.rhs, .used);
+                const lhs_int = try t.ptrNodeToIntForRelCmp(scope, bin.lhs, lhs_raw);
+                const rhs_int = try t.ptrNodeToIntForRelCmp(scope, bin.rhs, rhs_raw);
+                return t.createBinOpNode(op_id, lhs_int, rhs_int);
+            }
+        }
+    }
+
     const vec_ty = bin.qt.get(t.comp, .vector) orelse return t.transBinExpr(scope, bin, op_id);
 
     const pred = try t.transBinExpr(scope, bin, op_id);
@@ -5714,6 +5979,31 @@ fn transShiftRhs(t: *Translator, scope: *Scope, lhs_qt: QualType, rhs_expr: Node
     return ZigTag.int_cast.create(t.arena, rhs);
 }
 
+/// Returns true when `expr` is a C string literal decayed to a pointer via
+/// `.array_to_pointer` (through parens, `_Generic`, or implicit `.no_op` casts).
+/// Such expressions translate to `*const [N:0]u8` / `*[N:0]u8` (via `@constCast`)
+/// without an `@as([*c]..., ...)` wrapper, which causes Zig peer-type resolution
+/// in ternary expressions (`cond ? "a" : "bb"`, `ptr ? ptr : "lit"`) to either
+/// fail (`incompatible types: '[*c]u8' and '*[N:0]u8'`) or resolve to a slice
+/// `[:0]u8` (rejected by C variadic functions like `printf`).
+fn isDecayedStringLiteral(t: *const Translator, expr: Node.Index) bool {
+    var cur = expr;
+    while (true) {
+        switch (cur.get(t.tree)) {
+            .paren_expr => |p| cur = p.operand,
+            .generic_expr => |g| cur = g.chosen,
+            .generic_association_expr => |g| cur = g.expr,
+            .generic_default_expr => |g| cur = g.expr,
+            .cast => |c| switch (c.kind) {
+                .no_op => cur = c.operand,
+                .array_to_pointer => return t.isStringLiteralExpr(c.operand),
+                else => return false,
+            },
+            else => return false,
+        }
+    }
+}
+
 fn transCondExpr(
     t: *Translator,
     scope: *Scope,
@@ -5731,16 +6021,30 @@ fn transCondExpr(
     const res_is_bool = conditional.qt.is(t.comp, .bool);
     const cond = try t.transBoolExpr(&cond_scope.base, conditional.cond);
 
+    const res_ptr_ty: ?ZigNode = if (used == .used and conditional.qt.isPointer(t.comp) and
+        (t.isDecayedStringLiteral(conditional.then_expr) or t.isDecayedStringLiteral(conditional.else_expr)))
+        try t.transType(scope, conditional.qt, conditional.cond_tok)
+    else
+        null;
+
     var then_body = try t.transExpr(scope, conditional.then_expr, used);
     if (used == .unused) {
         then_body = try ZigTag.block_single.create(t.arena, then_body);
     } else if (!res_is_bool and then_body.isBoolRes()) {
         then_body = try ZigTag.int_from_bool.create(t.arena, then_body);
+    } else if (res_ptr_ty) |ptr_ty| {
+        if (t.isDecayedStringLiteral(conditional.then_expr)) {
+            then_body = try t.createAsNode(ptr_ty, then_body);
+        }
     }
 
     var else_body = try t.transExpr(scope, conditional.else_expr, used);
     if (!res_is_bool and else_body.isBoolRes()) {
         else_body = try ZigTag.int_from_bool.create(t.arena, else_body);
+    } else if (res_ptr_ty) |ptr_ty| {
+        if (t.isDecayedStringLiteral(conditional.else_expr)) {
+            else_body = try t.createAsNode(ptr_ty, else_body);
+        }
     }
 
     // The `ResultUsed` is forwarded to both branches so no need to suppress the result here.
@@ -5788,8 +6092,19 @@ fn transBinaryCondExpr(
     var block_scope = try Scope.Block.init(t, scope, true);
     defer block_scope.deinit();
 
+    const res_ptr_ty: ?ZigNode = if (conditional.qt.isPointer(t.comp) and
+        (t.isDecayedStringLiteral(conditional.cond) or t.isDecayedStringLiteral(conditional.else_expr)))
+        try t.transType(&block_scope.base, conditional.qt, conditional.cond_tok)
+    else
+        null;
+
     const cond_temp = try block_scope.reserveMangledName("cond_temp");
-    const init_node = try t.transExpr(&block_scope.base, conditional.cond, .used);
+    var init_node = try t.transExpr(&block_scope.base, conditional.cond, .used);
+    if (res_ptr_ty) |ptr_ty| {
+        if (t.isDecayedStringLiteral(conditional.cond)) {
+            init_node = try t.createAsNode(ptr_ty, init_node);
+        }
+    }
     const temp_decl = try ZigTag.var_simple.create(t.arena, .{ .name = cond_temp, .init = init_node });
     try block_scope.statements.append(t.gpa, temp_decl);
 
@@ -5811,6 +6126,10 @@ fn transBinaryCondExpr(
     var else_body = try t.transExpr(&block_scope.base, conditional.else_expr, .used);
     if (!res_is_bool and else_body.isBoolRes()) {
         else_body = try ZigTag.int_from_bool.create(t.arena, else_body);
+    } else if (res_ptr_ty) |ptr_ty| {
+        if (t.isDecayedStringLiteral(conditional.else_expr)) {
+            else_body = try t.createAsNode(ptr_ty, else_body);
+        }
     }
     const if_node = try ZigTag.@"if".create(t.arena, .{
         .cond = cond_node,
@@ -6222,26 +6541,101 @@ fn transPtrDiffExpr(t: *Translator, scope: *Scope, bin: Node.Binary) TransError!
 }
 
 /// Translate an arithmetic expression with a pointer operand and a signed-integer operand.
-/// Zig requires a usize argument for pointer arithmetic, so we intCast to isize and then
-/// bitcast to usize; pointer wraparound makes the math work.
-/// Zig pointer addition is not commutative (unlike C); the pointer operand needs to be on the left.
-/// The + operator in C is not a sequence point so it should be safe to switch the order if necessary.
-fn transPointerArithmeticSignedOp(t: *Translator, scope: *Scope, bin: Node.Binary, op_id: ZigTag) TransError!ZigNode {
+/// Returns true if `expr` is trivially pure (no calls, mutations, or volatile
+/// reads) so swapping `int + ptr` to `ptr + int` cannot change observable
+/// evaluation order.
+fn isTriviallyPureOffsetExpr(t: *const Translator, expr: Node.Index) bool {
+    var cur = expr;
+    while (true) {
+        switch (cur.get(t.tree)) {
+            .paren_expr => |p| cur = p.operand,
+            .cast => |c| cur = c.operand,
+            .int_literal, .char_literal, .enumeration_ref, .sizeof_expr, .alignof_expr => return true,
+            .decl_ref_expr => |dr| return !dr.qt.@"volatile",
+            .negate_expr, .plus_expr, .bit_not_expr => |u| cur = u.operand,
+            else => return false,
+        }
+    }
+}
+
+/// Converts an integer offset expression `raw_offset` (of C type `int_qt`) into
+/// a Zig `usize` offset suitable for pointer `+` / `-`. Signed values sign-extend
+/// (or truncate if wider than `isize`) to `isize` then `@bitCast` to `usize` so
+/// pointer wraparound preserves C negative offsets; over-wide unsigned values
+/// truncate to `usize`.
+fn convertPtrArithOffset(t: *Translator, int_qt: QualType, raw_offset: ZigNode) TransError!ZigNode {
+    if (raw_offset.isBoolRes() or int_qt.is(t.comp, .bool)) {
+        return ZigTag.int_from_bool.create(t.arena, raw_offset);
+    }
+    const ptr_bits = t.comp.target.ptrBitWidth();
+    if (t.signedness(int_qt) == .signed) {
+        if (int_qt.bitSizeof(t.comp) > ptr_bits) {
+            const isize_node = try ZigTag.as.create(t.arena, .{
+                .lhs = try ZigTag.type.create(t.arena, "isize"),
+                .rhs = try ZigTag.truncate.create(t.arena, raw_offset),
+            });
+            return ZigTag.as.create(t.arena, .{
+                .lhs = try ZigTag.type.create(t.arena, "usize"),
+                .rhs = try ZigTag.bit_cast.create(t.arena, isize_node),
+            });
+        }
+        return t.usizeCastForWrappingPtrArithmetic(raw_offset);
+    }
+    if (int_qt.bitSizeof(t.comp) > ptr_bits) {
+        return ZigTag.as.create(t.arena, .{
+            .lhs = try ZigTag.type.create(t.arena, "usize"),
+            .rhs = try ZigTag.truncate.create(t.arena, raw_offset),
+        });
+    }
+    return raw_offset;
+}
+
+/// Translates C pointer-plus-integer (`ptr + idx` or commutative `idx + ptr`)
+/// and pointer-minus-integer (`ptr - idx`).
+///
+/// Zig requires the pointer on the LHS and a `usize` offset on the RHS. When C
+/// puts the integer on the LHS (`idx + ptr`), swaps operands into `ptr + offset`;
+/// if the integer LHS may have side effects (such as a function call
+/// `FT_Stream_Pos(stream) + p`), evaluates it into a temporary binding inside a
+/// labeled block first to preserve LHS-before-RHS evaluation order.
+fn transPointerArithmeticOp(t: *Translator, scope: *Scope, bin: Node.Binary, op_id: ZigTag) TransError!ZigNode {
     std.debug.assert(op_id == .add or op_id == .sub);
 
     const lhs_qt = bin.lhs.qt(t.tree);
-    const swap_operands = op_id == .add and t.signedness(lhs_qt) == .signed;
+    const swap_operands = op_id == .add and !lhs_qt.isPointer(t.comp);
 
-    const swizzled_lhs = if (swap_operands) bin.rhs else bin.lhs;
-    const swizzled_rhs = if (swap_operands) bin.lhs else bin.rhs;
+    if (swap_operands and !t.isTriviallyPureOffsetExpr(bin.lhs)) {
+        var block_scope = try Scope.Block.init(t, scope, true);
+        defer block_scope.deinit();
 
-    const lhs_node = try t.transExpr(scope, swizzled_lhs, .used);
-    const rhs_node = try t.transExpr(scope, swizzled_rhs, .used);
+        const off_name = try block_scope.reserveMangledName("offset");
+        const off_init = try t.transExpr(&block_scope.base, bin.lhs, .used);
+        const off_decl = try ZigTag.var_simple.create(t.arena, .{
+            .name = off_name,
+            .init = off_init,
+        });
+        try block_scope.statements.append(t.gpa, off_decl);
 
-    const offset_node = if (rhs_node.isBoolRes())
-        try ZigTag.int_from_bool.create(t.arena, rhs_node)
-    else
-        try t.usizeCastForWrappingPtrArithmetic(rhs_node);
+        const ptr_node = try t.transExpr(&block_scope.base, bin.rhs, .used);
+        const off_ident = try ZigTag.identifier.create(t.arena, off_name);
+        const off_node = if (off_init.isBoolRes() or lhs_qt.is(t.comp, .bool))
+            try ZigTag.int_from_bool.create(t.arena, off_ident)
+        else
+            try t.convertPtrArithOffset(lhs_qt, off_ident);
+        const add_node = try t.createBinOpNode(.add, ptr_node, off_node);
+        try block_scope.statements.append(t.gpa, try ZigTag.break_val.create(t.arena, .{
+            .label = block_scope.label,
+            .val = add_node,
+        }));
+        return block_scope.complete();
+    }
+
+    const ptr_expr = if (swap_operands) bin.rhs else bin.lhs;
+    const int_expr = if (swap_operands) bin.lhs else bin.rhs;
+
+    const lhs_node = try t.transExpr(scope, ptr_expr, .used);
+    const rhs_node = try t.transExpr(scope, int_expr, .used);
+    const offset_node = try t.convertPtrArithOffset(int_expr.qt(t.tree), rhs_node);
 
     return t.createBinOpNode(op_id, lhs_node, offset_node);
 }
@@ -6342,16 +6736,42 @@ fn transArrayAccess(t: *Translator, scope: *Scope, array_access: Node.ArrayAcces
     else
         .c_ptr;
     const raw_base_node = opt_base orelse try t.transExpr(scope, base, .used);
-    const base_node = if (t.idiomatic and (base_ptr_kind == .opt_many_ptr or base_ptr_kind == .opt_slice_ptr))
+    var base_node = if (t.idiomatic and (base_ptr_kind == .opt_many_ptr or base_ptr_kind == .opt_slice_ptr or base_ptr_kind == .opt_single_ptr))
         try ZigTag.unwrap.create(t.arena, raw_base_node)
     else
         raw_base_node;
 
-    const is_clean_indexable = t.idiomatic and (base_ptr_kind == .slice_ptr or
+    // In C, indexing a pointer-to-array `(&array)[1]`, `(c ? &a : &b)[1]`,
+    // `(0, &a)[1]`, or a single-item pointer `(&x)[i]` steps by whole pointees
+    // (`sizeof(array)` / `sizeof(x)`). In Zig, indexing a single-item
+    // pointer-to-array `(*[N]T)[1]` silently auto-derefs into `[N]T` and
+    // indexes element `1` instead of stepping by `N` elements, and indexing
+    // `*T` fails to compile. Cast single-item pointer bases to a many-item
+    // pointer (`[*][N]T` / `[*]T`, or `[*c][N]T` when nullable) before `[idx]`.
+    const base_qt = base.qt(t.tree);
+    const cast_single_ptr_to_many = opt_base == null and base_qt.isPointer(t.comp) and
+        (t.mayYieldSingleItemPtr(base) or base_ptr_kind == .single_ptr or base_ptr_kind == .opt_single_ptr);
+    if (cast_single_ptr_to_many) {
+        const child_qt = base_qt.childType(t.comp);
+        const elem_type = try t.transType(scope, child_qt, base.tok(t.tree));
+        const ptr_info: @FieldType(ast.Payload.Pointer, "data") = .{
+            .elem_type = elem_type,
+            .is_const = isArrayOrElemConst(t.comp, child_qt),
+            .is_volatile = isArrayOrElemVolatile(t.comp, child_qt),
+            .is_allowzero = false,
+        };
+        const target_ptr_ty = if (base_ptr_kind != .opt_single_ptr and Analysis.canExprYieldNull(t.tree, t.comp, base))
+            try ZigTag.c_pointer.create(t.arena, ptr_info)
+        else
+            try ZigTag.many_pointer.create(t.arena, ptr_info);
+        base_node = try t.createAsNode(target_ptr_ty, try ZigTag.ptr_cast.create(t.arena, base_node));
+    }
+
+    const is_clean_indexable = t.idiomatic and !cast_single_ptr_to_many and (base_ptr_kind == .slice_ptr or
         base_ptr_kind == .opt_slice_ptr or
         base_ptr_kind == .many_ptr or
         base_ptr_kind == .opt_many_ptr or
-        base.qt(t.tree).is(t.comp, .array) or
+        base_qt.is(t.comp, .array) or
         t.isStringLiteralExpr(base));
 
     const index = index: {
@@ -6445,6 +6865,62 @@ fn transMemberDesignator(t: *Translator, scope: *Scope, arg: Node.Index) TransEr
     }
 }
 
+/// Translates `__builtin_va_arg(ap, T)` into Zig's `@cVaArg(@as(*std.lang.VaList,
+/// @ptrCast(@alignCast(ap_ptr))), T)`.
+///
+/// On targets where C `va_list` is a 1-element struct array (`[1]struct __va_list_tag`,
+/// e.g. x86_64 SysV, powerpc, s390x, hexagon musl), Aro's `lvalConversion` produces
+/// a pointer-to-record `struct __va_list_tag *` for both local arrays
+/// (`.array_to_pointer`) and decayed parameters (`.lval_to_rval`), so `ap_arg`
+/// is already a pointer to the `VaList` struct and must NOT have `&` taken again.
+/// On targets where C `va_list` is a non-array value (struct on aarch64 Linux /
+/// arm / xtensa, or `char *`/`void *` on Windows / x86 / riscv / wasm), unwraps
+/// `.lval_to_rval`, marks the lvalue mutated, and takes `&ap` before casting to
+/// `*std.lang.VaList`.
+fn transVaArg(t: *Translator, scope: *Scope, call: Node.BuiltinCall) TransError!ZigNode {
+    assert(call.args.len == 1);
+    const ap_arg = call.args[0];
+    const ap_qt = ap_arg.qt(t.tree);
+    const is_decayed_va_list_struct_ptr = ap_qt.isPointer(t.comp) and ap_qt.childType(t.comp).getRecord(t.comp) != null;
+
+    const ap_ptr: ZigNode = if (is_decayed_va_list_struct_ptr) blk_arr: {
+        var raw = try t.transExpr(scope, ap_arg, .used);
+        if (t.idiomatic) {
+            switch (t.getExprPtrKind(ap_arg)) {
+                .opt_single_ptr, .opt_many_ptr => raw = try ZigTag.unwrap.create(t.arena, raw),
+                else => {},
+            }
+        }
+        break :blk_arr raw;
+    } else blk_val: {
+        const ap_lval = switch (ap_arg.get(t.tree)) {
+            .cast => |c| if (c.kind == .lval_to_rval) c.operand else ap_arg,
+            else => ap_arg,
+        };
+        t.markLvalueMutated(scope, ap_lval);
+        const lval_node = try t.transExpr(scope, ap_lval, .used);
+        break :blk_val try ZigTag.address_of.create(t.arena, lval_node);
+    };
+
+    const use_inline_import = !t.idiomatic or t.isStdNameShadowed(scope);
+    const va_list_ty = try ZigTag.std_lang_va_list.create(t.arena, use_inline_import);
+    const va_list_ptr_ty = try ZigTag.single_pointer.create(t.arena, .{
+        .elem_type = va_list_ty,
+        .is_const = false,
+        .is_volatile = false,
+        .is_allowzero = false,
+    });
+    const align_cast = try ZigTag.align_cast.create(t.arena, ap_ptr);
+    const ptr_cast = try ZigTag.ptr_cast.create(t.arena, align_cast);
+    const typed_ap = try t.createAsNode(va_list_ptr_ty, ptr_cast);
+
+    const dest_type = try t.transType(scope, call.qt, call.builtin_tok);
+    return ZigTag.c_va_arg.create(t.arena, .{
+        .lhs = typed_ap,
+        .rhs = dest_type,
+    });
+}
+
 fn transBuiltinCall(
     t: *Translator,
     scope: *Scope,
@@ -6454,6 +6930,10 @@ fn transBuiltinCall(
     const builtin_name = t.tree.tokSlice(call.builtin_tok);
     if (std.mem.eql(u8, builtin_name, "__builtin_offsetof")) {
         const res = try t.transOffsetof(scope, call.args[0]);
+        return t.maybeSuppressResult(used, res);
+    }
+    if (std.mem.eql(u8, builtin_name, "__builtin_va_arg")) {
+        const res = try t.transVaArg(scope, call);
         return t.maybeSuppressResult(used, res);
     }
 
@@ -6706,7 +7186,7 @@ fn transSliceCallArg(
     }
     const is_fixed_array = p_cur.get(t.tree) == .cast and p_cur.get(t.tree).cast.kind == .array_to_pointer and
         !t.isStringLiteralExpr(p_cur.get(t.tree).cast.operand) and
-        p_cur.get(t.tree).cast.operand.qt(t.tree).arrayLen(t.comp) != null;
+        t.effectiveArrayLen(p_cur.get(t.tree).cast.operand) != null;
     const base_node = if (is_fixed_array) blk: {
         const arr_expr = p_cur.get(t.tree).cast.operand;
         const arr_node = try t.transExpr(scope, arr_expr, .used);
@@ -6919,12 +7399,17 @@ fn transCharLiteral(
     const narrow = char_literal.kind == .ascii or char_literal.kind == .utf8;
 
     // C has a somewhat obscure feature called multi-character character constant
-    // e.g. 'abcd'
-    const int_value = val.toInt(u32, t.comp).?;
-    const int_lit_node = if (char_literal.kind == .ascii and int_value > 255)
-        try t.createNumberNode(int_value)
+    // e.g. 'abcd'. On targets where `char` is signed, a single high-bit literal
+    // like `'\xF0'` evaluates to a negative `int` (e.g. `-16`, per C99 6.4.4.4p10),
+    // for which `val.toInt(u32, ...)` returns `null`; render negative values via
+    // `createIntNode` instead of unwrapping `null`.
+    const int_lit_node = if (val.toInt(u32, t.comp)) |int_value|
+        if (char_literal.kind == .ascii and int_value > 255)
+            try t.createNumberNode(int_value)
+        else
+            try t.createCharLiteralNode(narrow, int_value)
     else
-        try t.createCharLiteralNode(narrow, int_value);
+        try t.createIntNode(val);
 
     if (suppress_as == .no_as) {
         return t.maybeSuppressResult(used, int_lit_node);
@@ -9535,7 +10020,7 @@ fn transStdlibSliceArg(
     }
     const base_node = if (p_cur.get(t.tree) == .cast and p_cur.get(t.tree).cast.kind == .array_to_pointer and
         !t.isStringLiteralExpr(p_cur.get(t.tree).cast.operand) and
-        p_cur.get(t.tree).cast.operand.qt(t.tree).arrayLen(t.comp) != null)
+        t.effectiveArrayLen(p_cur.get(t.tree).cast.operand) != null)
     blk: {
         const arr_expr = p_cur.get(t.tree).cast.operand;
         const arr_node = try t.transExpr(scope, arr_expr, .used);
@@ -9644,7 +10129,7 @@ fn isNullableStdlibPtrArg(t: *const Translator, ptr_expr: Node.Index, pk: Analys
                 } else return true,
                 .array_to_pointer => {
                     if (t.isStringLiteralExpr(c.operand)) return false;
-                    if (c.operand.qt(t.tree).arrayLen(t.comp) != null) return false;
+                    if (t.effectiveArrayLen(c.operand) != null) return false;
                     return true;
                 },
                 else => return true,
@@ -9841,7 +10326,8 @@ fn maybeTransStdlibCall(
                 }
                 break :blk_sl if (t.isStringLiteralExpr(c)) c else null;
             };
-            if (pk != .c_ptr and str_lit_node == null) return null;
+            if (pk != .c_ptr and pk != .many_ptr and str_lit_node == null) return null;
+            if (call.args[0].qt(t.tree).isPointer(t.comp) and call.args[0].qt(t.tree).childType(t.comp).@"volatile") return null;
 
             if (str_lit_node) |lit_idx| {
                 const lit = lit_idx.get(t.tree).string_literal_expr;
@@ -9893,9 +10379,21 @@ fn maybeTransStdlibCall(
             }
 
             var s_node = try t.transExpr(scope, call.args[0], .used);
-            // `&s[i]` or `&c` translates to a Zig single-item pointer (`*const u8` / `*u8`),
-            // which `std.mem.len` rejects; coerce explicitly to `[*c]const u8`.
-            if (s_node.tag() == .address_of or t.mayYieldSingleItemPtr(call.args[0])) {
+            if (pk == .many_ptr) {
+                // `std.mem.len` requires a sentinel-terminated pointer and rejects
+                // non-sentinel `[*]u8` / `[*]const u8` (e.g. `name + idx` when
+                // `-fidiomatic` promoted `name` to `[*]u8`). Cast explicitly to
+                // `[*:0]const u8`.
+                const sentinel_ptr_const_u8 = try ZigTag.sentinel_pointer.create(t.arena, .{
+                    .elem_type = try ZigTag.type.create(t.arena, "u8"),
+                    .is_const = true,
+                    .is_volatile = false,
+                    .is_allowzero = false,
+                });
+                s_node = try t.createAsNode(sentinel_ptr_const_u8, try ZigTag.ptr_cast.create(t.arena, s_node));
+            } else if (s_node.tag() == .address_of or t.mayYieldSingleItemPtr(call.args[0])) {
+                // `&s[i]` or `&c` translates to a Zig single-item pointer (`*const u8` / `*u8`),
+                // which `std.mem.len` rejects; coerce explicitly to `[*c]const u8`.
                 const c_ptr_const_u8 = try ZigTag.c_pointer.create(t.arena, .{
                     .elem_type = try ZigTag.type.create(t.arena, "u8"),
                     .is_const = true,

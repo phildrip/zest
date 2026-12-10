@@ -1134,17 +1134,24 @@ fn parseCSpecifierQualifierList(mt: *MacroTranslator, scope: *Scope) ParseError!
                 return null;
             }
 
-            // struct Foo will be declared as struct_Foo by transRecordDecl
+            // Resolve `struct/union/enum Foo` to the actual Zig declaration name
+            // emitted by `transRecordDecl` / `transEnumDecl`. In `-fidiomatic`
+            // mode, same-name `typedef struct Foo Foo;` deduplication emits `Foo`
+            // instead of `struct_Foo` (and mangling can emit `struct_Foo_1`), so
+            // look up `tag_type_names` first and verify the target actually exists
+            // in `global_scope.sym_table` (`containsNow`) rather than the
+            // speculative `weak_global_names` set.
             const identifier = mt.tokSlice();
             try mt.expect(.identifier);
 
-            const name = try std.fmt.allocPrint(mt.t.arena, "{s}_{s}", .{ tag_name, identifier });
-            if (!mt.t.global_scope.contains(name)) {
-                try mt.fail("unable to translate C expr: '{s}' not found", .{name});
+            const prefixed_name = try std.fmt.allocPrint(mt.t.arena, "{s}_{s}", .{ tag_name, identifier });
+            const resolved_name = mt.t.tag_type_names.get(prefixed_name) orelse prefixed_name;
+            if (!mt.t.global_scope.containsNow(resolved_name)) {
+                try mt.fail("unable to translate C expr: '{s}' not found", .{resolved_name});
                 return error.ParseError;
             }
 
-            return try ZigTag.identifier.create(mt.t.arena, name);
+            return try ZigTag.identifier.create(mt.t.arena, resolved_name);
         },
         else => {},
     }
