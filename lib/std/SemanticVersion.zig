@@ -298,3 +298,22 @@ test "zig_version" {
     const compatible = comptime @import("builtin").zig_version.order(older_version) == .gt;
     if (!compatible) @compileError("zig_version test failed");
 }
+
+test "zest_version" {
+    const dev = try parse("0.1.0-dev.76+zig.0.17.1.6676cb837");
+    const rc = try parse("0.1.0-rc.1+zig.0.17.1");
+    const release = try parse("0.1.0+zig.0.17.1");
+
+    try expect(order(dev, rc) == .lt);
+    try expect(order(rc, release) == .lt);
+    try expect(std.mem.eql(u8, release.build.?, "zig.0.17.1"));
+
+    const builtin = @import("builtin");
+    if (@hasDecl(builtin, "zest_version")) {
+        const parsed = try parse(builtin.zest_version_string);
+        try expect(builtin.zest_version.order(parsed) == .eq);
+        try expect(builtin.zest_version.build != null);
+        try expect(std.mem.startsWith(u8, builtin.zest_version.build.?, "zig."));
+        try expect(builtin.zig_version.order(.{ .major = 0, .minor = 17, .patch = 1 }) != .lt);
+    }
+}

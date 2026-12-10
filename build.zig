@@ -8,8 +8,10 @@ const Io = std.Io;
 
 const tests = @import("test/tests.zig");
 const DevEnv = @import("src/dev.zig").Env;
+const zest_version_util = @import("src/zest_version.zig");
 
 const zig_version: std.SemanticVersion = .{ .major = 0, .minor = 17, .patch = 1 };
+const zest_version: std.SemanticVersion = .{ .major = 0, .minor = 1, .patch = 0 };
 const stack_size = 46 * 1024 * 1024;
 
 const IoMode = enum { threaded, evented };
@@ -259,14 +261,26 @@ pub fn build(b: *std.Build) !void {
     const enable_debug_extensions = b.option(bool, "debug-extensions", "Enable commands and options useful for debugging the compiler") orelse is_debug;
     const enable_logging = b.option(bool, "log", "Enable debug logging with --debug-log") orelse is_debug;
 
-    const opt_version_string = b.option([]const u8, "version-string", "Override Zig version string. Default is to find out with git.");
-    const version_slice = if (opt_version_string) |version| version else v: {
+    const upstream_version_string = b.fmt("{d}.{d}.{d}", .{
+        zig_version.major,
+        zig_version.minor,
+        zig_version.patch,
+    });
+    const opt_version_string = b.option([]const u8, "version-string", "Override upstream Zig compatibility version string. Default is the upstream baseline.");
+    const version_slice = opt_version_string orelse upstream_version_string;
+    const version = try arena.dupeSentinel(u8, version_slice, 0);
+    exe_options.addOption([:0]const u8, "version", version);
+
+    const opt_zest_version_string = b.option([]const u8, "zest-version-string", "Override Zest version string. Default is to find out with git.");
+    const zest_version_slice = if (opt_zest_version_string) |zver| zver else v: {
+        const fallback_release = try zest_version_util.formatReleaseVersion(arena, zest_version, zig_version);
         if (!std.process.can_spawn) {
-            std.log.info("version info can be provided explicitly via \"-Dversion-string\"", .{});
+            std.log.info("version info can be provided explicitly via \"-Dzest-version-string\"", .{});
             std.process.fatal("version info cannot be retrieved from git", .{});
         }
 
-        // Ensure git version changes get picked up.
+        // Ensure git version changes get picked up. Gracefully skip when `.git`
+        // is absent (e.g. source tarballs).
         git: {
             const io = b.graph.io;
             const git_file = b.root.openFile(io, ".git", .{ .allow_directory = false }) catch |err| switch (err) {
@@ -274,6 +288,7 @@ pub fn build(b: *std.Build) !void {
                     b.dependOnFileMetadata(b.path(".git/logs/HEAD"));
                     break :git;
                 },
+                error.FileNotFound => break :git,
                 else => |e| return e,
             };
             defer git_file.close(io);
@@ -292,61 +307,72 @@ pub fn build(b: *std.Build) !void {
             }
         }
 
-        const version_string = b.fmt("{d}.{d}.{d}", .{ zig_version.major, zig_version.minor, zig_version.patch });
-
+        const repo_root = b.fmt("{f}", .{b.root});
         var code: u8 = undefined;
-        const git_describe_untrimmed = b.runAllowFail(&[_][]const u8{
+        if (b.runAllowFail(&[_][]const u8{
             "git",
-            "-C", b.fmt("{f}", .{b.root}), // affects the --git-dir argument
+            "-C", repo_root, // affects the --git-dir argument
             "--git-dir", ".git", // affected by the -C argument
-            "describe", "--match",    "*.*.*", //
+            "describe", "--match", "zest-*",
             "--tags",   "--abbrev=9",
-        }, &code, .ignore) catch {
-            break :v version_string;
-        };
-        const git_describe = mem.trim(u8, git_describe_untrimmed, " \n\r");
-
-        switch (mem.countScalar(u8, git_describe, '-')) {
-            0 => {
-                // Tagged release version (e.g. 0.10.0).
-                if (!mem.eql(u8, git_describe, version_string)) {
-                    std.process.fatal("zig version {q} does not match Git tag {q}", .{
-                        version_string, git_describe,
-                    });
-                }
-                break :v version_string;
-            },
-            2 => {
-                // Untagged development build (e.g. 0.10.0-dev.2025+ecf0050a9).
-                var it = mem.splitScalar(u8, git_describe, '-');
-                const tagged_ancestor = it.first();
-                const commit_height = it.next().?;
-                const commit_id = it.next().?;
-
-                const ancestor_ver = try std.SemanticVersion.parse(tagged_ancestor);
-                if (zig_version.order(ancestor_ver) != .gt) {
-                    std.process.fatal("zig version {f} must be greater than tagged ancestor {qf}", .{
-                        zig_version, ancestor_ver,
-                    });
-                }
-
-                // Check that the commit hash is prefixed with a 'g' (a Git convention).
-                if (commit_id.len < 1 or commit_id[0] != 'g') {
-                    std.log.warn("unexpected \"git describe\" output: {s}", .{git_describe});
-                    break :v version_string;
-                }
-
-                // The version is reformatted in accordance with the https://semver.org specification.
-                break :v b.fmt("{s}-dev.{s}+{s}", .{ version_string, commit_height, commit_id[1..] });
-            },
-            else => {
+        }, &code, .ignore)) |git_describe_untrimmed| {
+            const resolved = zest_version_util.resolveFromGitDescribe(
+                arena,
+                zest_version,
+                zig_version,
+                git_describe_untrimmed,
+            ) catch {
+                const git_describe = mem.trim(u8, git_describe_untrimmed, " \n\r");
                 std.log.warn("unexpected \"git describe\" output: {s}", .{git_describe});
-                break :v version_string;
-            },
+                break :v fallback_release;
+            };
+            switch (resolved) {
+                .version => |ver| break :v ver,
+                .tag_mismatch => |m| std.process.fatal("zest version {f} does not match Git tag {q}", .{
+                    m.expected, m.found_tag,
+                }),
+                .not_greater_than_ancestor => |m| std.process.fatal("zest version {f} must be greater than tagged ancestor {qf}", .{
+                    m.base, m.ancestor,
+                }),
+            }
+        } else |_| {
+            // No `zest-*` tag exists yet (or shallow history): fall back to
+            // commit count since upstream Zig baseline (or total commits on HEAD)
+            // plus abbreviated HEAD SHA. If git is unavailable, emit the base
+            // release string cleanly.
+            const sha_untrimmed = b.runAllowFail(&[_][]const u8{
+                "git",
+                "-C", repo_root,
+                "--git-dir", ".git",
+                "rev-parse", "--short=9", "HEAD",
+            }, &code, .ignore) catch break :v fallback_release;
+            const sha = mem.trim(u8, sha_untrimmed, " \t\n\r");
+
+            const range_arg = b.fmt("{s}..HEAD", .{upstream_version_string});
+            const count_untrimmed = b.runAllowFail(&[_][]const u8{
+                "git",
+                "-C", repo_root,
+                "--git-dir", ".git",
+                "rev-list", "--count", range_arg,
+            }, &code, .ignore) catch b.runAllowFail(&[_][]const u8{
+                "git",
+                "-C", repo_root,
+                "--git-dir", ".git",
+                "rev-list", "--count", "HEAD",
+            }, &code, .ignore) catch break :v fallback_release;
+            const count = mem.trim(u8, count_untrimmed, " \t\n\r");
+
+            break :v zest_version_util.formatDevVersion(
+                arena,
+                zest_version,
+                zig_version,
+                count,
+                sha,
+            ) catch break :v fallback_release;
         }
     };
-    const version = try arena.dupeSentinel(u8, version_slice, 0);
-    exe_options.addOption([:0]const u8, "version", version);
+    const zest_version_z = try arena.dupeSentinel(u8, zest_version_slice, 0);
+    exe_options.addOption([:0]const u8, "zest_version", zest_version_z);
 
     if (enable_llvm) {
         const cmake_cfg = if (static_llvm) null else blk: {
@@ -393,8 +419,15 @@ pub fn build(b: *std.Build) !void {
         }
     }
 
-    const semver = try std.SemanticVersion.parse(version);
+    const semver = std.SemanticVersion.parse(version) catch |err| {
+        std.process.fatal("invalid zig version string {q}: {t}", .{ version, err });
+    };
     exe_options.addOption(std.SemanticVersion, "semver", semver);
+
+    const zest_semver = std.SemanticVersion.parse(zest_version_z) catch |err| {
+        std.process.fatal("invalid zest version string {q}: {t}", .{ zest_version_z, err });
+    };
+    exe_options.addOption(std.SemanticVersion, "zest_semver", zest_semver);
 
     exe_options.addOption(bool, "enable_debug_extensions", enable_debug_extensions);
     exe_options.addOption(bool, "enable_logging", enable_logging);
@@ -706,7 +739,7 @@ pub fn build(b: *std.Build) !void {
         .test_target_filters = test_target_filters,
     })) |test_llvm_ir_step| test_step.dependOn(test_llvm_ir_step);
 
-    try addWasiUpdateStep(b, version);
+    try addWasiUpdateStep(b, version, zest_version_z);
 
     const update_mingw_step = b.step("update-mingw", "Update zig's bundled mingw");
     const opt_mingw_src_path = b.option([]const u8, "mingw-src", "path to mingw-w64 source directory");
@@ -815,8 +848,9 @@ pub fn build(b: *std.Build) !void {
     }
 }
 
-fn addWasiUpdateStep(b: *std.Build, version: [:0]const u8) !void {
+fn addWasiUpdateStep(b: *std.Build, version: [:0]const u8, zest_version_z: [:0]const u8) !void {
     const semver = try std.SemanticVersion.parse(version);
+    const zest_semver = try std.SemanticVersion.parse(zest_version_z);
 
     const exe = addCompilerStep(b, .{
         .optimize = .small,
@@ -834,7 +868,9 @@ fn addWasiUpdateStep(b: *std.Build, version: [:0]const u8) !void {
     exe_options.addOption(bool, "have_llvm", false);
     exe_options.addOption(bool, "debug_gpa", false);
     exe_options.addOption([:0]const u8, "version", version);
+    exe_options.addOption([:0]const u8, "zest_version", zest_version_z);
     exe_options.addOption(std.SemanticVersion, "semver", semver);
+    exe_options.addOption(std.SemanticVersion, "zest_semver", zest_semver);
     exe_options.addOption(bool, "enable_debug_extensions", false);
     exe_options.addOption(bool, "enable_logging", false);
     exe_options.addOption(bool, "enable_tracy", false);

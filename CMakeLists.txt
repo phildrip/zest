@@ -40,46 +40,142 @@ project(zig
 set(ZIG_VERSION_MAJOR 0)
 set(ZIG_VERSION_MINOR 17)
 set(ZIG_VERSION_PATCH 1)
-set(ZIG_VERSION "" CACHE STRING "Override Zig version string. Default is to find out with git.")
+set(ZIG_BASE_VERSION "${ZIG_VERSION_MAJOR}.${ZIG_VERSION_MINOR}.${ZIG_VERSION_PATCH}")
+set(ZIG_VERSION "" CACHE STRING "Override upstream Zig compatibility version string. Default is upstream baseline.")
 
 if("${ZIG_VERSION}" STREQUAL "")
-    set(RESOLVED_ZIG_VERSION "${ZIG_VERSION_MAJOR}.${ZIG_VERSION_MINOR}.${ZIG_VERSION_PATCH}")
+    set(RESOLVED_ZIG_VERSION "${ZIG_BASE_VERSION}")
+else()
+    set(RESOLVED_ZIG_VERSION "${ZIG_VERSION}")
+endif()
+
+set(ZEST_VERSION_MAJOR 0)
+set(ZEST_VERSION_MINOR 1)
+set(ZEST_VERSION_PATCH 0)
+set(ZEST_BASE_VERSION "${ZEST_VERSION_MAJOR}.${ZEST_VERSION_MINOR}.${ZEST_VERSION_PATCH}")
+set(ZEST_VERSION "" CACHE STRING "Override Zest version string. Default is to find out with git.")
+
+# Validate a SemVer 2.0 prerelease string (without leading '-').
+# Rejects empty segments, non-[0-9A-Za-z-] characters, and numeric identifiers with leading zeros.
+function(zest_validate_semver_pre pre out_var)
+    if("${pre}" STREQUAL "" OR pre MATCHES "(^\\.|\\.\\.|\\.$)")
+        set(${out_var} FALSE PARENT_SCOPE)
+        return()
+    endif()
+    string(REPLACE "." ";" _parts "${pre}")
+    foreach(_id IN LISTS _parts)
+        if(NOT _id MATCHES "^[0-9A-Za-z-]+$" OR _id MATCHES "^0[0-9]+$")
+            set(${out_var} FALSE PARENT_SCOPE)
+            return()
+        endif()
+    endforeach()
+    set(${out_var} TRUE PARENT_SCOPE)
+endfunction()
+
+if("${ZEST_VERSION}" STREQUAL "")
+    set(RESOLVED_ZEST_VERSION "${ZEST_BASE_VERSION}+zig.${ZIG_BASE_VERSION}")
     find_program(GIT_EXE NAMES git NAMES_PER_DIR)
     if(GIT_EXE AND EXISTS "${PROJECT_SOURCE_DIR}/.git")
+        if(IS_DIRECTORY "${PROJECT_SOURCE_DIR}/.git")
+            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/.git/HEAD")
+        endif()
         execute_process(
-            COMMAND ${GIT_EXE} -C "${PROJECT_SOURCE_DIR}" describe --match *.*.* --tags --abbrev=9
+            COMMAND ${GIT_EXE} -C "${PROJECT_SOURCE_DIR}" describe --match "zest-*" --tags --abbrev=9
             RESULT_VARIABLE EXIT_STATUS
             OUTPUT_VARIABLE GIT_DESCRIBE
             OUTPUT_STRIP_TRAILING_WHITESPACE
             ERROR_QUIET)
         if(EXIT_STATUS EQUAL "0")
-            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/.git/HEAD")
-            if(GIT_DESCRIBE MATCHES "^v?([0-9]+\\.[0-9]+\\.[0-9]+)$")
-                # Tagged release version.
-                set(GIT_TAG ${CMAKE_MATCH_1})
-                if(NOT GIT_TAG VERSION_EQUAL RESOLVED_ZIG_VERSION)
-                    message(SEND_ERROR "Zig version (${RESOLVED_ZIG_VERSION}) does not match Git tag (${GIT_TAG}).")
+            # Match git-describe's `-<digits>-g<...>` suffix shape first so malformed
+            # ahead-of-tag descriptors (e.g. count=0, leading zeros, non-hex SHA) never
+            # fall through as exact prerelease tags. Mirrors `src/zest_version.zig`.
+            if(GIT_DESCRIBE MATCHES "^zest-(.+)-([0-9]+)-g([^ -]+)$")
+                set(GIT_TAG_REST "${CMAKE_MATCH_1}")
+                set(GIT_COMMITS_AFTER_TAG "${CMAKE_MATCH_2}")
+                set(GIT_COMMIT "${CMAKE_MATCH_3}")
+                set(_AHEAD_VALID FALSE)
+                if(GIT_COMMITS_AFTER_TAG MATCHES "^[1-9][0-9]*$"
+                   AND GIT_COMMIT MATCHES "^[0-9a-f][0-9a-f][0-9a-f][0-9a-f]+$"
+                   AND GIT_TAG_REST MATCHES "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-([^+]+))?$")
+                    set(GIT_TAG_BASE "${CMAKE_MATCH_1}.${CMAKE_MATCH_2}.${CMAKE_MATCH_3}")
+                    set(GIT_TAG_PRE_BODY "${CMAKE_MATCH_5}")
+                    if("${GIT_TAG_PRE_BODY}" STREQUAL "")
+                        set(_AHEAD_VALID TRUE)
+                    else()
+                        zest_validate_semver_pre("${GIT_TAG_PRE_BODY}" _AHEAD_VALID)
+                    endif()
                 endif()
-            elseif(GIT_DESCRIBE MATCHES "^v?([0-9]+\\.[0-9]+\\.[0-9]+)-([0-9]+)-g(.+)$")
-                # Untagged pre-release. The Zig version is updated to include the number of commits
-                # since the last tagged version and the commit hash. The version is formatted in
-                # accordance with the https://semver.org specification.
-                set(GIT_TAG ${CMAKE_MATCH_1})
-                set(GIT_COMMITS_AFTER_TAG ${CMAKE_MATCH_2})
-                set(GIT_COMMIT ${CMAKE_MATCH_3})
-                if(NOT RESOLVED_ZIG_VERSION VERSION_GREATER GIT_TAG)
-                    message(SEND_ERROR "Zig version (${RESOLVED_ZIG_VERSION}) must be greater than tagged ancestor (${GIT_TAG}).")
+                if(NOT _AHEAD_VALID)
+                    message(WARNING "Failed to parse Zest version from output of `git describe`: ${GIT_DESCRIBE}")
+                else()
+                    set(ANCESTOR_IS_OLDER FALSE)
+                    if(ZEST_BASE_VERSION VERSION_GREATER GIT_TAG_BASE)
+                        set(ANCESTOR_IS_OLDER TRUE)
+                    elseif(ZEST_BASE_VERSION VERSION_EQUAL GIT_TAG_BASE AND NOT "${GIT_TAG_PRE_BODY}" STREQUAL "")
+                        set(ANCESTOR_IS_OLDER TRUE)
+                    endif()
+                    if(NOT ANCESTOR_IS_OLDER)
+                        message(SEND_ERROR "Zest version (${ZEST_BASE_VERSION}) must be greater than tagged ancestor (${GIT_TAG_REST}).")
+                    elseif(ZEST_BASE_VERSION VERSION_EQUAL GIT_TAG_BASE AND NOT "${GIT_TAG_PRE_BODY}" STREQUAL "")
+                        # Preserve prerelease prefix for strict SemVer 2.0 monotonic ordering:
+                        # 0.1.0-dev.N < 0.1.0-rc.1 < 0.1.0-rc.1.dev.N < 0.1.0-rc.2 < 0.1.0
+                        set(RESOLVED_ZEST_VERSION "${ZEST_BASE_VERSION}-${GIT_TAG_PRE_BODY}.dev.${GIT_COMMITS_AFTER_TAG}+zig.${ZIG_BASE_VERSION}.${GIT_COMMIT}")
+                    else()
+                        set(RESOLVED_ZEST_VERSION "${ZEST_BASE_VERSION}-dev.${GIT_COMMITS_AFTER_TAG}+zig.${ZIG_BASE_VERSION}.${GIT_COMMIT}")
+                    endif()
                 endif()
-                set(RESOLVED_ZIG_VERSION "${RESOLVED_ZIG_VERSION}-dev.${GIT_COMMITS_AFTER_TAG}+${GIT_COMMIT}")
+            elseif(GIT_DESCRIBE MATCHES "^zest-(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-([^+]+))?$")
+                # Exact zest-* release or prerelease tag on HEAD.
+                set(GIT_TAG_BASE "${CMAKE_MATCH_1}.${CMAKE_MATCH_2}.${CMAKE_MATCH_3}")
+                set(GIT_TAG_PRE_BODY "${CMAKE_MATCH_5}")
+                set(_EXACT_VALID TRUE)
+                if(NOT "${GIT_TAG_PRE_BODY}" STREQUAL "")
+                    zest_validate_semver_pre("${GIT_TAG_PRE_BODY}" _EXACT_VALID)
+                endif()
+                if(NOT _EXACT_VALID)
+                    message(WARNING "Failed to parse Zest version from output of `git describe`: ${GIT_DESCRIBE}")
+                elseif(NOT GIT_TAG_BASE VERSION_EQUAL ZEST_BASE_VERSION)
+                    message(SEND_ERROR "Zest version (${ZEST_BASE_VERSION}) does not match Git tag (${GIT_DESCRIBE}).")
+                elseif(NOT "${GIT_TAG_PRE_BODY}" STREQUAL "")
+                    set(RESOLVED_ZEST_VERSION "${GIT_TAG_BASE}-${GIT_TAG_PRE_BODY}+zig.${ZIG_BASE_VERSION}")
+                else()
+                    set(RESOLVED_ZEST_VERSION "${GIT_TAG_BASE}+zig.${ZIG_BASE_VERSION}")
+                endif()
             else()
-                message(WARNING "Failed to parse version from output of `git describe`.")
+                message(WARNING "Failed to parse Zest version from output of `git describe`: ${GIT_DESCRIBE}")
+            endif()
+        else()
+            # No zest-* tag exists yet: fall back to commit count since upstream Zig tag + short SHA.
+            execute_process(
+                COMMAND ${GIT_EXE} -C "${PROJECT_SOURCE_DIR}" rev-parse --short=9 HEAD
+                RESULT_VARIABLE SHA_STATUS
+                OUTPUT_VARIABLE GIT_COMMIT
+                OUTPUT_STRIP_TRAILING_WHITESPACE
+                ERROR_QUIET)
+            execute_process(
+                COMMAND ${GIT_EXE} -C "${PROJECT_SOURCE_DIR}" rev-list --count "${ZIG_BASE_VERSION}..HEAD"
+                RESULT_VARIABLE COUNT_STATUS
+                OUTPUT_VARIABLE GIT_COMMIT_COUNT
+                OUTPUT_STRIP_TRAILING_WHITESPACE
+                ERROR_QUIET)
+            if(NOT COUNT_STATUS EQUAL "0")
+                execute_process(
+                    COMMAND ${GIT_EXE} -C "${PROJECT_SOURCE_DIR}" rev-list --count HEAD
+                    RESULT_VARIABLE COUNT_STATUS
+                    OUTPUT_VARIABLE GIT_COMMIT_COUNT
+                    OUTPUT_STRIP_TRAILING_WHITESPACE
+                    ERROR_QUIET)
+            endif()
+            if(SHA_STATUS EQUAL "0" AND COUNT_STATUS EQUAL "0" AND GIT_COMMIT MATCHES "^[0-9a-f][0-9a-f][0-9a-f][0-9a-f]+$" AND GIT_COMMIT_COUNT MATCHES "^(0|[1-9][0-9]*)$")
+                set(RESOLVED_ZEST_VERSION "${ZEST_BASE_VERSION}-dev.${GIT_COMMIT_COUNT}+zig.${ZIG_BASE_VERSION}.${GIT_COMMIT}")
             endif()
         endif()
     endif()
 else()
-    set(RESOLVED_ZIG_VERSION "${ZIG_VERSION}")
+    set(RESOLVED_ZEST_VERSION "${ZEST_VERSION}")
 endif()
-message(STATUS "Configuring zig version ${RESOLVED_ZIG_VERSION}")
+message(STATUS "Configuring zig compatibility version ${RESOLVED_ZIG_VERSION}")
+message(STATUS "Configuring zest version ${RESOLVED_ZEST_VERSION}")
 
 set(ZIG_NO_LIB off CACHE BOOL
     "Disable copying lib/ files to install prefix during the build phase")
@@ -748,6 +844,7 @@ set(ZIG_BUILD_ARGS
   "--zig-lib=${PROJECT_SOURCE_DIR}/lib"
 
   "-Dversion-string=${RESOLVED_ZIG_VERSION}"
+  "-Dzest-version-string=${RESOLVED_ZEST_VERSION}"
   "-Dtarget=${ZIG_TARGET_TRIPLE}"
   "-Dcpu=${ZIG_TARGET_MCPU}"
 

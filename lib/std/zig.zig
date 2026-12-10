@@ -1936,7 +1936,7 @@ pub fn buildExeSubprocess(
 
         switch (header.tag) {
             .zig_version => {
-                if (!mem.eql(u8, builtin.zig_version_string, body)) {
+                if (!mem.eql(u8, Server.compiler_version_string, body)) {
                     log.err("zig protocol version mismatch from command: {f}", .{cmd});
                     return error.AlreadyReported;
                 }

@@ -1725,7 +1725,7 @@ pub fn addCommentString(self: *Elf) !void {
     if (self.comment_merge_section_index != null) return;
     const msec_index = try self.getOrCreateMergeSection(".comment", elf.SHF_MERGE | elf.SHF_STRINGS, elf.SHT_PROGBITS);
     const msec = self.mergeSection(msec_index);
-    const res = try msec.insertZ(gpa, "zig " ++ builtin.zig_version_string);
+    const res = try msec.insertZ(gpa, "zest " ++ build_options.zest_version);
     if (res.found_existing) return;
     const msub_index = try msec.addMergeSubsection(gpa);
     const msub = msec.mergeSubsection(msub_index);

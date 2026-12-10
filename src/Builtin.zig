@@ -21,8 +21,16 @@ wasi_exec_model: std.lang.WasiExecModel,
 
 /// Compute an abstract hash representing this `Builtin`. This is *not* a hash
 /// of the resulting file contents.
+///
+/// Includes both `build_options.version` and `build_options.zest_version` so
+/// `global_cache/b/<digest>/builtin.zig` never collides across Zest versions
+/// or between Zest and stock Zig sharing the same global cache directory.
 pub fn hash(opts: @This()) [std.Build.Cache.bin_digest_len]u8 {
     var h: Cache.Hasher = Cache.hasher_init;
+    h.update(std.mem.asBytes(&build_options.version.len));
+    h.update(build_options.version);
+    h.update(std.mem.asBytes(&build_options.zest_version.len));
+    h.update(build_options.zest_version);
     inline for (@typeInfo(@This()).@"struct".field_names) |f_name| {
         if (comptime std.mem.eql(u8, f_name, "target")) {
             // This needs special handling.
@@ -55,6 +63,8 @@ pub fn append(opts: @This(), buffer: *std.array_list.Managed(u8)) Allocator.Erro
         \\const std = @import("std");
         \\pub const zig_version = std.SemanticVersion.parse(zig_version_string) catch unreachable;
         \\pub const zig_version_string = "{s}";
+        \\pub const zest_version = std.SemanticVersion.parse(zest_version_string) catch unreachable;
+        \\pub const zest_version_string = "{s}";
         \\pub const zig_backend = std.lang.CompilerBackend.{f};
         \\
         \\pub const output_mode: std.lang.OutputMode = .{f};
@@ -72,6 +82,7 @@ pub fn append(opts: @This(), buffer: *std.array_list.Managed(u8)) Allocator.Erro
         \\
     , .{
         build_options.version,
+        build_options.zest_version,
         std.zig.fmtIdPU(@tagName(zig_backend)),
         std.zig.fmtIdPU(@tagName(opts.output_mode)),
         std.zig.fmtIdPU(@tagName(opts.link_mode)),

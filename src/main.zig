@@ -38,6 +38,7 @@ const Module = @import("Module.zig");
 test {
     _ = @import("codegen.zig");
     _ = link.MappedFile;
+    _ = @import("zest_version.zig");
 }
 
 const thread_stack_size = 60 << 20;
@@ -463,7 +464,7 @@ fn mainArgs(
         },
         .version => {
             dev.check(.version_command);
-            try Io.File.stdout().writeStreamingAll(io, build_options.version ++ "\n");
+            try Io.File.stdout().writeStreamingAll(io, build_options.zest_version ++ "\n");
             return;
         },
         .env => {
@@ -3108,9 +3109,9 @@ fn buildOutputType(
                 } else if (mem.eql(u8, arg, "-V")) {
                     warn("ignoring request for supported emulations: unimplemented", .{});
                 } else if (mem.eql(u8, arg, "-v")) {
-                    try Io.File.stdout().writeStreamingAll(io, "zig ld " ++ build_options.version ++ "\n");
+                    try Io.File.stdout().writeStreamingAll(io, "zest ld " ++ build_options.zest_version ++ "\n");
                 } else if (mem.eql(u8, arg, "--version")) {
-                    try Io.File.stdout().writeStreamingAll(io, "zig ld " ++ build_options.version ++ "\n");
+                    try Io.File.stdout().writeStreamingAll(io, "zest ld " ++ build_options.zest_version ++ "\n");
                     process.exit(0);
                 } else {
                     fatal("unsupported linker arg: {s}", .{arg});
@@ -4476,7 +4477,7 @@ fn serve(
     const io = comp.io;
 
     var server: Server = .{ .in = in, .out = out };
-    try server.serveStringMessage(.zig_version, build_options.version);
+    try server.serveStringMessage(.zig_version, build_options.zest_version);
 
     try server.serveConfig(.{ .flags = .{
         .output_mode = comp.config.output_mode,

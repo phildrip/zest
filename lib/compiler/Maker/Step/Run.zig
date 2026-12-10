@@ -879,10 +879,10 @@ fn waitZigTest(
         switch (header.tag) {
             else => {}, // ignore other messages
             .zig_version => {
-                if (!std.mem.eql(u8, builtin.zig_version_string, body)) return step.fail(
+                if (!std.mem.eql(u8, std.zig.Server.compiler_version_string, body)) return step.fail(
                     maker,
                     "zig version mismatch build runner vs compiler: '{s}' vs '{s}'",
-                    .{ builtin.zig_version_string, body },
+                    .{ std.zig.Server.compiler_version_string, body },
                 );
             },
             .error_bundle => step.result_error_bundle = try std.zig.Server.allocErrorBundle(gpa, body),
@@ -1220,10 +1220,10 @@ const FuzzTestRunner = struct {
         switch (header.tag) {
             else => {}, // ignore other messages
             .zig_version => {
-                if (!std.mem.eql(u8, builtin.zig_version_string, body)) return step.fail(
+                if (!std.mem.eql(u8, std.zig.Server.compiler_version_string, body)) return step.fail(
                     maker,
                     "zig version mismatch build runner vs compiler: '{s}' vs '{s}'",
-                    .{ builtin.zig_version_string, body },
+                    .{ std.zig.Server.compiler_version_string, body },
                 );
             },
             .coverage_id => {

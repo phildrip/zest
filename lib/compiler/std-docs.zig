@@ -382,7 +382,7 @@ fn buildWasmBinary(
 
         switch (header.tag) {
             .zig_version => {
-                if (!std.mem.eql(u8, builtin.zig_version_string, body)) {
+                if (!std.mem.eql(u8, std.zig.Server.compiler_version_string, body)) {
                     return error.ZigProtocolVersionMismatch;
                 }
             },

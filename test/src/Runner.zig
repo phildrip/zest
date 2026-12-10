@@ -76,7 +76,7 @@ pub const ProtocolError = error{
     ServerEndOfStream,
 } || FailError;
 pub fn runServer(runner: *Runner) ProtocolError {
-    runner.server.serveStringMessage(.zig_version, builtin.zig_version_string) catch |err| switch (err) {
+    runner.server.serveStringMessage(.zig_version, std.zig.Server.compiler_version_string) catch |err| switch (err) {
         error.WriteFailed => return error.ServerWriteFailed,
     };
     while (true) {
@@ -2085,10 +2085,10 @@ fn runClient(
             else => try client.in.discardAll(hdr.bytes_len),
             .zig_version => {
                 const actual_version = try client.in.take(hdr.bytes_len);
-                if (!std.mem.eql(u8, builtin.zig_version_string, actual_version)) {
+                if (!std.mem.eql(u8, std.zig.Server.compiler_version_string, actual_version)) {
                     try stderr.print(
                         "error: zig version mismatch compiler test runner vs compiler: {q} vs {q}\n",
-                        .{ builtin.zig_version_string, actual_version },
+                        .{ std.zig.Server.compiler_version_string, actual_version },
                     );
                     try stderr.flush();
                     std.process.exit(1);

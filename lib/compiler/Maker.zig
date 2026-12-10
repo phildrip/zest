@@ -639,6 +639,9 @@ pub fn main(init: process.Init.Minimal) !void {
     comptime assert(@typeInfo(std.zig.Server.Message.PathPrefix).@"enum".field_names.len == 5);
 
     graph.cache.hash.addBytes(builtin.zig_version_string);
+    if (@hasDecl(builtin, "zest_version_string")) {
+        graph.cache.hash.addBytes(builtin.zest_version_string);
+    }
 
     const NO_COLOR = EnvVar.NO_COLOR.isSet(&graph.environ_map);
     const CLICOLOR_FORCE = EnvVar.CLICOLOR_FORCE.isSet(&graph.environ_map);
@@ -1372,6 +1375,9 @@ fn configure(graph: *Graph, options: ConfigureOptions) !ScannedConfig {
                     // Atomically create the file in a directory named after the hash of its contents.
                     var hh: Cache.HashHelper = .{};
                     hh.addBytes(builtin.zig_version_string);
+                    if (@hasDecl(builtin, "zest_version_string")) {
+                        hh.addBytes(builtin.zest_version_string);
+                    }
                     hh.addBytes(dependencies_source.items);
                     const hex_digest = hh.final();
                     const dependencies_zig_path: Path = .{
