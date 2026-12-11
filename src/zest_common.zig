@@ -286,6 +286,21 @@ pub fn isAnyTaskGroupType(ty: Type, zcu: *const Zcu) bool {
     return isIoGroupType(ty, zcu) or isStdZestTaskGroup(ty, zcu);
 }
 
+/// Returns true if `ty` is `std.zest.SimIo` (single-threaded deterministic simulation runtime).
+pub fn isStdZestSimIo(ty: Type, zcu: *const Zcu) bool {
+    return isTypeInStdMod(ty, zcu) and
+        (isStructNamed(ty, zcu, "zest.sim_io.SimIo") or isStructNamed(ty, zcu, "zest.SimIo"));
+}
+
+/// Returns true if `ty` is `std.Io.Select(...)`.
+pub fn isIoSelectType(ty: Type, zcu: *Zcu) bool {
+    const u = unwrapOptAndErr(ty, zcu);
+    if (!isStdZestStructType(u, zcu, "Io.Select(", .{ .unwrap_opt_err = false })) return false;
+    const ip = &zcu.intern_pool;
+    const fqn = ip.loadStructType(u.toIntern()).fqn.toSlice(ip);
+    return std.mem.endsWith(u8, fqn, ")");
+}
+
 /// Returns true if `ty` (unwrapping optionals/error unions) is a non-fn, non-opaque pointer/slice.
 pub fn isTypedPtrOrSlice(ty: Type, zcu: *const Zcu) bool {
     const u = unwrapOptAndErr(ty, zcu);
@@ -759,7 +774,7 @@ pub fn typeCanContainScope(ty: Type, zcu: *Zcu, _: u8) bool {
             .array, .vector => walker.push(gpa, cur.childType(zcu).toIntern()) catch return true,
             .@"struct" => {
                 if (isStdZestScope(cur, zcu) or isAnyTaskGroupType(cur, zcu) or isAnyFutureType(cur, zcu)) return true;
-                if (isMemAllocatorType(cur, zcu) or isIoType(cur, zcu)) continue;
+                if (isMemAllocatorType(cur, zcu) or isIoType(cur, zcu) or isStdZestSimIo(cur, zcu)) continue;
                 if (cur.isTuple(zcu)) {
                     const tuple = ip.indexToKey(cur_ip).tuple_type;
                     for (tuple.types.get(ip)) |fty_ip| {

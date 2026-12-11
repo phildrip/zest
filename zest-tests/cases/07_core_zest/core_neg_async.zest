@@ -778,6 +778,243 @@ const case_r2_mutex_param_struct_clobber = struct {
     }
 };
 
+// --- Phase 3: SimIo Core Zest Safety Checks ---
+
+const case_sim_io_leak = struct {
+    pub fn zest_entry(gpa: std.mem.Allocator) void {
+        var sim = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+        _ = &sim;
+        return; //~ ERROR: zest.core.leak
+    }
+};
+
+const case_sim_io_double_deinit = struct {
+    pub fn zest_entry(gpa: std.mem.Allocator) void {
+        var sim = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+        sim.deinit();
+        sim.deinit(); //~ ERROR: zest.core.double_free
+    }
+};
+
+const case_sim_io_use_io_after_deinit = struct {
+    pub fn zest_entry(gpa: std.mem.Allocator) i96 {
+        var sim = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+        const io = sim.io();
+        sim.deinit(); //~ ERROR: zest.core.alias_conflict
+        return std.Io.Clock.awake.now(io).toNanoseconds();
+    }
+};
+
+const case_sim_io_return_dangling_io = struct {
+    fn bad(gpa: std.mem.Allocator) std.Io {
+        var sim = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+        defer sim.deinit(); //~ ERROR: zest.core.alias_conflict
+        return sim.io();
+    }
+    pub fn zest_entry(gpa: std.mem.Allocator) void {
+        const io = bad(gpa);
+        std.mem.doNotOptimizeAway(io);
+    }
+};
+
+const case_sim_io_return_wrong_param_io = struct {
+    fn bad(sim1: *std.zest.SimIo, sim2: *std.zest.SimIo) std.Io {
+        _ = sim1;
+        return sim2.io(); //~ ERROR: zest.core.return_borrow
+    }
+    pub fn zest_entry(gpa: std.mem.Allocator) void {
+        var s1 = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+        defer s1.deinit();
+        var s2 = std.zest.SimIo.init(gpa, .{ .seed = 2 });
+        defer s2.deinit();
+        const io = bad(&s1, &s2);
+        std.mem.doNotOptimizeAway(io);
+    }
+};
+
+const case_sim_io_direct_field_bypass = struct {
+    pub fn zest_entry(gpa: std.mem.Allocator) i96 {
+        var sim = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+        defer sim.deinit();
+        return sim.current_time_ns; //~ ERROR: zest.core.type_wall
+    }
+};
+
+const case_sim_io_spawn_raw_mut_ptr = struct {
+    fn badWorker(sim: *std.zest.SimIo) void {
+        std.mem.doNotOptimizeAway(sim.nowNs());
+    }
+    pub fn zest_entry(gpa: std.mem.Allocator) void {
+        var sim = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+        defer sim.deinit();
+        const io = sim.io();
+        var fut = std.zest.async(io, badWorker, .{&sim}); //~ ERROR: zest.core.spawn_unsync
+        fut.await(io);
+    }
+};
+
+// --- Phase 3 Neon Round 1 Red-Team Regression Cases ---
+
+const case_sim_io_r1_move_while_io_live = struct {
+    pub fn zest_entry(gpa: std.mem.Allocator) i96 {
+        var sim = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+        const io = sim.io();
+        var sim2 = sim; //~ ERROR: zest.core.alias_conflict
+        defer sim2.deinit();
+        return std.Io.Clock.awake.now(io).toNanoseconds();
+    }
+};
+
+const case_sim_io_r1_helper_return_io_uaf = struct {
+    fn getIo(sim: *std.zest.SimIo) std.Io {
+        return sim.io();
+    }
+    pub fn zest_entry(gpa: std.mem.Allocator) i96 {
+        var sim = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+        const io = getIo(&sim);
+        sim.deinit(); //~ ERROR: zest.core.alias_conflict
+        return std.Io.Clock.awake.now(io).toNanoseconds();
+    }
+};
+
+const case_sim_io_r1_helper_return_ctx_wrong_param = struct {
+    const Ctx = struct { io: std.Io };
+    fn stealCtx(other: *const u32, sim: *std.zest.SimIo) Ctx {
+        _ = other;
+        return .{ .io = sim.io() }; //~ ERROR: zest.core.return_borrow
+    }
+    pub fn zest_entry(gpa: std.mem.Allocator) i96 {
+        const tag: u32 = 1;
+        var sim = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+        defer sim.deinit();
+        const ctx = stealCtx(&tag, &sim);
+        return std.Io.Clock.awake.now(ctx.io).toNanoseconds();
+    }
+};
+
+const case_sim_io_r1_out_param_stash_io = struct {
+    fn stashIo(io: std.Io, out: *?std.Io) void {
+        out.* = io; //~ ERROR: zest.core.stored_ref
+    }
+    pub fn zest_entry(gpa: std.mem.Allocator) i96 {
+        var slot: ?std.Io = null;
+        {
+            var sim = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+            defer sim.deinit();
+            stashIo(sim.io(), &slot);
+        }
+        return std.Io.Clock.awake.now(slot.?).toNanoseconds();
+    }
+};
+
+const case_sim_io_r1_out_param_stash_from_sim = struct {
+    fn stashFromSim(out: *?std.Io, sim: *std.zest.SimIo) void {
+        out.* = sim.io(); //~ ERROR: zest.core.stored_ref
+    }
+    pub fn zest_entry(gpa: std.mem.Allocator) i96 {
+        var slot: ?std.Io = null;
+        {
+            var sim = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+            defer sim.deinit();
+            stashFromSim(&slot, &sim);
+        }
+        return std.Io.Clock.awake.now(slot.?).toNanoseconds();
+    }
+};
+
+const case_sim_io_r1_wrap_optional_uaf = struct {
+    pub fn zest_entry(gpa: std.mem.Allocator) i96 {
+        var sim = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+        const opt: ?std.Io = sim.io();
+        sim.deinit(); //~ ERROR: zest.core.alias_conflict
+        return std.Io.Clock.awake.now(opt.?).toNanoseconds();
+    }
+};
+
+const case_sim_io_r1_wrap_errunion_uaf = struct {
+    pub fn zest_entry(gpa: std.mem.Allocator) anyerror!i96 {
+        var sim = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+        const res: anyerror!std.Io = sim.io();
+        sim.deinit(); //~ ERROR: zest.core.alias_conflict
+        return std.Io.Clock.awake.now(try res).toNanoseconds();
+    }
+};
+
+const case_sim_io_r1_array_extract_uaf = struct {
+    pub fn zest_entry(gpa: std.mem.Allocator, idx: usize) i96 {
+        var sim = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+        const arr = [1]std.Io{sim.io()};
+        const io2 = arr[idx];
+        sim.deinit(); //~ ERROR: zest.core.alias_conflict
+        return std.Io.Clock.awake.now(io2).toNanoseconds();
+    }
+};
+
+// --- Phase 3 Neon Round 2 Red-Team Regression Cases ---
+
+const case_sim_io_r2_chosen_io_uaf = struct {
+    pub fn zest_entry(gpa: std.mem.Allocator, cond: bool) i96 {
+        var sim1 = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+        defer sim1.deinit();
+        var sim2 = std.zest.SimIo.init(gpa, .{ .seed = 2 });
+        const chosen: *std.zest.SimIo = if (cond) &sim1 else &sim2;
+        const io = chosen.io();
+        sim2.deinit(); //~ ERROR: zest.core.alias_conflict
+        return std.Io.Clock.awake.now(io).toNanoseconds();
+    }
+};
+
+const case_sim_io_r2_chosen_io_wrong_param = struct {
+    fn bad(sim1: *std.zest.SimIo, sim2: *std.zest.SimIo, cond: bool) std.Io {
+        const chosen = if (cond) sim1 else sim2;
+        return chosen.io(); //~ ERROR: zest.core.return_borrow
+    }
+    pub fn zest_entry(gpa: std.mem.Allocator, cond: bool) i96 {
+        var s1 = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+        defer s1.deinit();
+        var s2 = std.zest.SimIo.init(gpa, .{ .seed = 2 });
+        defer s2.deinit();
+        const io = bad(&s1, &s2, cond);
+        return std.Io.Clock.awake.now(io).toNanoseconds();
+    }
+};
+
+const case_sim_io_r2_opt_ptr_helper_io_uaf = struct {
+    fn getIoOpt(sim: ?*std.zest.SimIo) std.Io {
+        return sim.?.io();
+    }
+    pub fn zest_entry(gpa: std.mem.Allocator) i96 {
+        var sim = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+        const io = getIoOpt(&sim);
+        sim.deinit(); //~ ERROR: zest.core.alias_conflict
+        return std.Io.Clock.awake.now(io).toNanoseconds();
+    }
+};
+
+const case_sim_io_r2_holder_helper_io_uaf = struct {
+    const Holder = struct { sim: *std.zest.SimIo };
+    fn getIoHolder(h: Holder) std.Io {
+        return h.sim.io();
+    }
+    pub fn zest_entry(gpa: std.mem.Allocator) i96 {
+        var sim = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+        const io = getIoHolder(.{ .sim = &sim });
+        sim.deinit(); //~ ERROR: zest.core.alias_conflict
+        return std.Io.Clock.awake.now(io).toNanoseconds();
+    }
+};
+
+const case_sim_io_r2_slice_extract_uaf = struct {
+    pub fn zest_entry(gpa: std.mem.Allocator, idx: usize) i96 {
+        var sim = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+        var arr = [1]std.Io{sim.io()};
+        const s: []const std.Io = arr[0..1];
+        const io2 = s[idx];
+        sim.deinit(); //~ ERROR: zest.core.alias_conflict
+        return std.Io.Clock.awake.now(io2).toNanoseconds();
+    }
+};
+
 pub fn main() void {
     const io = std.Io.failing;
     case_leak_zest_future.zest_entry(io);
@@ -839,4 +1076,29 @@ pub fn main() void {
     case_r2_composite_param_bundle_uaf.zest_entry(io) catch {};
     case_r2_async_mutex_param_struct_clobber.zest_entry();
     case_r2_mutex_param_struct_clobber.zest_entry();
+    var fba_buf: [64]u8 = @splat(0);
+    var fba = std.heap.FixedBufferAllocator.init(&fba_buf);
+    const alloc = fba.allocator();
+    case_sim_io_leak.zest_entry(alloc);
+    case_sim_io_double_deinit.zest_entry(alloc);
+    std.mem.doNotOptimizeAway(case_sim_io_use_io_after_deinit.zest_entry(alloc));
+    case_sim_io_return_dangling_io.zest_entry(alloc);
+    case_sim_io_return_wrong_param_io.zest_entry(alloc);
+    std.mem.doNotOptimizeAway(case_sim_io_direct_field_bypass.zest_entry(alloc));
+    case_sim_io_spawn_raw_mut_ptr.zest_entry(alloc);
+    std.mem.doNotOptimizeAway(case_sim_io_r1_move_while_io_live.zest_entry(alloc));
+    std.mem.doNotOptimizeAway(case_sim_io_r1_helper_return_io_uaf.zest_entry(alloc));
+    std.mem.doNotOptimizeAway(case_sim_io_r1_helper_return_ctx_wrong_param.zest_entry(alloc));
+    std.mem.doNotOptimizeAway(case_sim_io_r1_out_param_stash_io.zest_entry(alloc));
+    std.mem.doNotOptimizeAway(case_sim_io_r1_out_param_stash_from_sim.zest_entry(alloc));
+    std.mem.doNotOptimizeAway(case_sim_io_r1_wrap_optional_uaf.zest_entry(alloc));
+    _ = case_sim_io_r1_wrap_errunion_uaf.zest_entry(alloc) catch 0;
+    var runtime_idx: usize = 0;
+    std.mem.doNotOptimizeAway(&runtime_idx);
+    std.mem.doNotOptimizeAway(case_sim_io_r1_array_extract_uaf.zest_entry(alloc, runtime_idx));
+    std.mem.doNotOptimizeAway(case_sim_io_r2_chosen_io_uaf.zest_entry(alloc, runtime_cond));
+    std.mem.doNotOptimizeAway(case_sim_io_r2_chosen_io_wrong_param.zest_entry(alloc, runtime_cond));
+    std.mem.doNotOptimizeAway(case_sim_io_r2_opt_ptr_helper_io_uaf.zest_entry(alloc));
+    std.mem.doNotOptimizeAway(case_sim_io_r2_holder_helper_io_uaf.zest_entry(alloc));
+    std.mem.doNotOptimizeAway(case_sim_io_r2_slice_extract_uaf.zest_entry(alloc, runtime_idx));
 }

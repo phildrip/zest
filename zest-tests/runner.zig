@@ -739,6 +739,7 @@ fn runInfraSuite(
         .{ .name = "fzest_reader_fixed_shared_borrow_soundness", .func = infraFzestReaderFixedSharedBorrowSoundness },
         .{ .name = "fzest_neon_r1_diag_ux_and_reader_fixes", .func = infraFzestNeonR1DiagUxAndReaderFixes },
         .{ .name = "fzest_structured_async_safety", .func = infraFzestStructuredAsyncSafety },
+        .{ .name = "fzest_sim_io_end_to_end", .func = infraFzestSimIoEndToEnd },
     };
 
     var passed: usize = 0;
@@ -3171,6 +3172,158 @@ fn infraFzestStructuredAsyncSafety(_: mem.Allocator, arena: mem.Allocator, io: I
         \\}
         \\
     , false, "zest.core.dangling_return");
+}
+
+fn infraFzestSimIoEndToEnd(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    // 1. Positive E2E: compile AND execute a `-fzest` program running SimIo + TaskGroup +
+    // Channel + AsyncMutex + selectFirst with deterministic virtual time.
+    const e2e_src = try Dir.path.join(arena, &.{ dir, "sim_io_e2e.zig" });
+    try Dir.cwd().writeFile(io, .{
+        .sub_path = e2e_src,
+        .data =
+        \\const std = @import("std");
+        \\
+        \\fn addLocked(v: *u64, delta: u64) u64 {
+        \\    v.* += delta;
+        \\    return v.*;
+        \\}
+        \\
+        \\fn producer(io: std.Io, ch: *std.zest.Channel(u32)) std.Io.Cancelable!void {
+        \\    defer ch.close(io);
+        \\    var i: u32 = 1;
+        \\    while (i <= 10) : (i += 1) {
+        \\        try io.sleep(.fromMilliseconds(1), .awake);
+        \\        ch.putOne(io, i) catch |err| switch (err) {
+        \\            error.Closed => return,
+        \\            error.Canceled => return error.Canceled,
+        \\        };
+        \\    }
+        \\}
+        \\
+        \\fn consumer(io: std.Io, ch: *std.zest.Channel(u32), mu: *std.zest.AsyncMutex(u64)) std.Io.Cancelable!void {
+        \\    while (true) {
+        \\        const item = ch.getOne(io) catch |err| switch (err) {
+        \\            error.Closed => return,
+        \\            error.Canceled => return error.Canceled,
+        \\        };
+        \\        _ = try mu.withLock(io, addLocked, @as(u64, item));
+        \\    }
+        \\}
+        \\
+        \\fn fastArm(io: std.Io) std.Io.Cancelable!u32 {
+        \\    try io.sleep(.fromMilliseconds(5), .awake);
+        \\    return 42;
+        \\}
+        \\
+        \\fn slowArm(io: std.Io) std.Io.Cancelable!u32 {
+        \\    try io.sleep(.fromSeconds(3600), .awake);
+        \\    return 999;
+        \\}
+        \\
+        \\fn runSim(gpa: std.mem.Allocator) !void {
+        \\    var sim = std.zest.SimIo.init(gpa, .{ .seed = 0xCAFE_BABE });
+        \\    defer sim.deinit();
+        \\    const io = sim.io();
+        \\
+        \\    var ch_buf: [4]u32 = undefined;
+        \\    var ch = std.zest.Channel(u32).init(&ch_buf);
+        \\    var mu = std.zest.AsyncMutex(u64).init(0);
+        \\
+        \\    var group = std.zest.TaskGroup.init();
+        \\    defer group.cancel(io);
+        \\    try group.concurrent(io, producer, .{ io, &ch });
+        \\    try group.concurrent(io, consumer, .{ io, &ch, &mu });
+        \\    try group.await(io);
+        \\
+        \\    const sum = try mu.withLock(io, addLocked, @as(u64, 0));
+        \\    if (sum != 55) @panic("wrong channel/mutex sum");
+        \\    if (sim.nowNs() != 10 * std.time.ns_per_ms) @panic("wrong virtual time after group");
+        \\
+        \\    const race = try std.zest.selectFirst(io, .{
+        \\        .fast = .{ fastArm, .{io} },
+        \\        .slow = .{ slowArm, .{io} },
+        \\    });
+        \\    const winner_val: u32 = switch (race) {
+        \\        .fast => |r| try r,
+        \\        .slow => @panic("slow arm should have been canceled"),
+        \\    };
+        \\    if (winner_val != 42) @panic("wrong winner value");
+        \\    if (sim.nowNs() != 15 * std.time.ns_per_ms) @panic("wrong virtual time after selectFirst");
+        \\    if (sim.stats().tasks_canceled < 1) @panic("expected canceled loser task");
+        \\}
+        \\
+        \\pub fn main() !void {
+        \\    var mem_buf: [512 * 1024]u8 = @splat(0);
+        \\    var fba = std.heap.FixedBufferAllocator.init(&mem_buf);
+        \\    try runSim(fba.allocator());
+        \\}
+        \\
+        ,
+    });
+    const bin_path = try Dir.path.join(arena, &.{ dir, "sim_io_e2e_bin" });
+    const emit_arg = try std.fmt.allocPrint(arena, "-femit-bin={s}", .{bin_path});
+    const build_res = try std.process.run(arena, io, .{
+        .argv = &.{ compiler, "build-exe", "-fzest", "--zig-lib-dir", lib_dir, "--global-cache-dir", global_cache, emit_arg, e2e_src },
+        .cwd = .{ .path = dir },
+    });
+    if (build_res.term != .exited or build_res.term.exited != 0) {
+        std.debug.print("sim_io_e2e build stderr:\n{s}\n", .{build_res.stderr});
+        return error.BuildFailed;
+    }
+    const run_res = try std.process.run(arena, io, .{
+        .argv = &.{bin_path},
+        .cwd = .{ .path = dir },
+    });
+    if (run_res.term != .exited or run_res.term.exited != 0) {
+        std.debug.print("sim_io_e2e run stderr:\n{s}\n", .{run_res.stderr});
+        return error.RunFailed;
+    }
+
+    // 2. Negative `-fzest` checks for SimIo on plain `.zig`.
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "sim_io_leak_bad.zig",
+        \\const std = @import("std");
+        \\fn bad(gpa: std.mem.Allocator) void {
+        \\    var sim = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+        \\    _ = &sim;
+        \\}
+        \\pub fn main() void {
+        \\    var buf: [64]u8 = @splat(0);
+        \\    var fba = std.heap.FixedBufferAllocator.init(&buf);
+        \\    bad(fba.allocator());
+        \\}
+        \\
+    , false, "zest.core.leak");
+
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "sim_io_uaf_io_bad.zig",
+        \\const std = @import("std");
+        \\fn bad(gpa: std.mem.Allocator) i96 {
+        \\    var sim = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+        \\    const io = sim.io();
+        \\    sim.deinit();
+        \\    return std.Io.Clock.awake.now(io).toNanoseconds();
+        \\}
+        \\pub fn main() void {
+        \\    var buf: [64]u8 = @splat(0);
+        \\    var fba = std.heap.FixedBufferAllocator.init(&buf);
+        \\    std.mem.doNotOptimizeAway(bad(fba.allocator()));
+        \\}
+        \\
+    , false, "zest.core.alias_conflict");
+
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "sim_io_field_bypass_bad.zig",
+        \\const std = @import("std");
+        \\fn bad(gpa: std.mem.Allocator) i96 {
+        \\    var sim = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+        \\    defer sim.deinit();
+        \\    return sim.current_time_ns;
+        \\}
+        \\pub fn main() void {
+        \\    var buf: [64]u8 = @splat(0);
+        \\    var fba = std.heap.FixedBufferAllocator.init(&buf);
+        \\    std.mem.doNotOptimizeAway(bad(fba.allocator()));
+        \\}
+        \\
+    , false, "zest.core.type_wall");
 }
 
 fn fatal(comptime fmt: []const u8, args: anytype) noreturn {

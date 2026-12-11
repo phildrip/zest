@@ -1,8 +1,8 @@
 // EXPECT-OK
-// CHECKS: 11
+// CHECKS: 16
 // CORE-ONLY
 // PASS: 0
-// DESC: Positive Core Zest structured async patterns (Future, TaskGroup, Io.Group, Channel, AsyncMutex, selectFirst)
+// DESC: Positive Core Zest structured async patterns (Future, TaskGroup, Io.Group, Channel, AsyncMutex, selectFirst, SimIo)
 
 const std = @import("std");
 
@@ -249,6 +249,133 @@ const case_conditional_channel_producer_consumer = struct {
     }
 };
 
+const case_sim_io_structured_simulation = struct {
+    fn incLocked(v: *u64, delta: u64) u64 {
+        v.* += delta;
+        return v.*;
+    }
+    fn producer(io: std.Io, ch: *std.zest.Channel(u32)) std.Io.Cancelable!void {
+        defer ch.close(io);
+        try io.sleep(.fromMilliseconds(5), .awake);
+        ch.putOne(io, 17) catch |err| switch (err) {
+            error.Closed => return,
+            error.Canceled => return error.Canceled,
+        };
+    }
+    fn consumer(io: std.Io, ch: *std.zest.Channel(u32), mu: *std.zest.AsyncMutex(u64)) std.Io.Cancelable!void {
+        while (true) {
+            const item = ch.getOne(io) catch |err| switch (err) {
+                error.Closed => return,
+                error.Canceled => return error.Canceled,
+            };
+            _ = try mu.withLock(io, incLocked, @as(u64, item));
+        }
+    }
+    fn fastArm(io: std.Io) std.Io.Cancelable!u32 {
+        try io.sleep(.fromMilliseconds(1), .awake);
+        return 25;
+    }
+    fn slowArm(io: std.Io) std.Io.Cancelable!u32 {
+        try io.sleep(.fromSeconds(3600), .awake);
+        return 999;
+    }
+
+    fn run(gpa: std.mem.Allocator) !u64 {
+        var sim = std.zest.SimIo.init(gpa, .{ .seed = 42 });
+        defer sim.deinit();
+        const io = sim.io();
+
+        var buf: [4]u32 = undefined;
+        var ch = std.zest.Channel(u32).init(&buf);
+        var mu = std.zest.AsyncMutex(u64).init(0);
+
+        var group = std.zest.TaskGroup.init();
+        defer group.cancel(io);
+        try group.concurrent(io, producer, .{ io, &ch });
+        try group.concurrent(io, consumer, .{ io, &ch, &mu });
+        try group.await(io);
+
+        const race = try std.zest.selectFirst(io, .{
+            .fast = .{ fastArm, .{io} },
+            .slow = .{ slowArm, .{io} },
+        });
+        const bonus: u64 = switch (race) {
+            .fast => |r| try r,
+            .slow => |r| try r,
+        };
+
+        const t_ns = sim.nowNs();
+        const st = sim.stats();
+        const sum = try mu.withLock(io, incLocked, bonus);
+        return sum + @as(u64, @intCast(t_ns)) + st.tasks_completed;
+    }
+};
+
+const case_sim_io_return_owned_slice_no_false_taint = struct {
+    fn worker(io: std.Io, out: *std.atomic.Value(u32)) std.Io.Cancelable!void {
+        try io.sleep(.fromMilliseconds(2), .awake);
+        out.store(9, .release);
+    }
+
+    fn run(gpa: std.mem.Allocator) !std.zest.OwnedSlice(u32) {
+        var sim = std.zest.SimIo.init(gpa, .{ .seed = 7 });
+        defer sim.deinit();
+        const io = sim.io();
+
+        var res: std.atomic.Value(u32) = .init(0);
+        var group = std.zest.TaskGroup.init();
+        defer group.cancel(io);
+        try group.concurrent(io, worker, .{ io, &res });
+        try group.await(io);
+
+        var out = try std.zest.OwnedSlice(u32).init(gpa, 1);
+        out.slice()[0] = res.load(.acquire);
+        return out;
+    }
+};
+
+const case_sim_io_factory_return = struct {
+    fn makeSim(gpa: std.mem.Allocator) std.zest.SimIo {
+        const sim = std.zest.SimIo.init(gpa, .{ .seed = 11 });
+        return sim;
+    }
+
+    fn run(gpa: std.mem.Allocator) i96 {
+        var sim = makeSim(gpa);
+        defer sim.deinit();
+        return sim.nowNs();
+    }
+};
+
+const case_sim_io_two_sim_helper = struct {
+    fn both(s1: *std.zest.SimIo, s2: *std.zest.SimIo) i96 {
+        return s1.nowNs() + s2.nowNs();
+    }
+
+    fn run(gpa: std.mem.Allocator) i96 {
+        var s1 = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+        defer s1.deinit();
+        var s2 = std.zest.SimIo.init(gpa, .{ .seed = 2 });
+        defer s2.deinit();
+        return both(&s1, &s2);
+    }
+};
+
+const case_sim_io_chosen_two_params_now_ns = struct {
+    fn pickNow(s1: *std.zest.SimIo, s2: *std.zest.SimIo, cond: bool) i96 {
+        const chosen = if (cond) s1 else s2;
+        return chosen.nowNs();
+    }
+
+    fn run(gpa: std.mem.Allocator, cond: bool) i96 {
+        var s1 = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+        defer s1.deinit();
+        var s2 = std.zest.SimIo.init(gpa, .{ .seed = 2 });
+        defer s2.deinit();
+        return pickNow(&s1, &s2, cond);
+    }
+};
+
 pub fn main() void {
     const io = std.Io.failing;
     case_async_future_and_borrow_then_mutate.run(io);
@@ -262,4 +389,15 @@ pub fn main() void {
     _ = case_select_first_structured.run(io) catch 0;
     std.mem.doNotOptimizeAway(case_conditional_await_with_defer_cancel.run(io, true));
     _ = case_conditional_channel_producer_consumer.run(io, true) catch 0;
+    var fba_buf: [64]u8 = @splat(0);
+    var fba = std.heap.FixedBufferAllocator.init(&fba_buf);
+    const alloc = fba.allocator();
+    _ = case_sim_io_structured_simulation.run(alloc) catch 0;
+    if (case_sim_io_return_owned_slice_no_false_taint.run(alloc)) |owned| {
+        var owned_mut = owned;
+        owned_mut.deinit(alloc);
+    } else |_| {}
+    std.mem.doNotOptimizeAway(case_sim_io_factory_return.run(alloc));
+    std.mem.doNotOptimizeAway(case_sim_io_two_sim_helper.run(alloc));
+    std.mem.doNotOptimizeAway(case_sim_io_chosen_two_params_now_ns.run(alloc, true));
 }
