@@ -86,8 +86,29 @@ pub const FilterOptions = struct {
 /// is a non-type value parameter (`unsigned S = 6`, `size_t N`) vs a type
 /// parameter (`class T`), along with any default argument literal or type.
 pub const ExternalTemplateParam = struct {
+    name: []const u8 = "",
     is_non_type: bool = false,
     default_arg: ?[]const u8 = null,
+};
+
+/// Lightweight field summary captured from a skipped complete record/template
+/// during the zero-DOM AST byte scan so demand-driven external structs emit
+/// exact field types without parsing full header DOMs.
+pub const ExternalField = struct {
+    name: []const u8,
+    qual_type: []const u8,
+    desugared_qual_type: []const u8 = "",
+};
+
+/// Lightweight method signature summary captured from a skipped complete record
+/// or class template, enabling both exact external method synthesis and
+/// non-const reference parameter passing (`int& out` -> `&out`) at call sites.
+pub const ExternalMethod = struct {
+    decl_id: []const u8 = "",
+    name: []const u8,
+    qual_type: []const u8,
+    is_static: bool = false,
+    is_const: bool = false,
 };
 
 /// Classification of a skipped external header declaration indexed during the
@@ -158,6 +179,12 @@ pub const ExternalSymbol = struct {
     enum_decl_id: []const u8 = "",
     /// Positional template parameter metadata for a skipped `ClassTemplateDecl`.
     template_params: []const ExternalTemplateParam = &.{},
+    /// Direct `FieldDecl` summaries captured from complete skipped records/templates.
+    fields: []const ExternalField = &.{},
+    /// Direct `CXXMethodDecl` signature summaries captured from complete skipped records/templates.
+    methods: []const ExternalMethod = &.{},
+    /// Direct C++ base-class `qualType` strings from `"bases": [...]` on complete `CXXRecordDecl`s.
+    base_names: []const []const u8 = &.{},
 };
 
 pub const ParsedDecls = struct {
@@ -1248,8 +1275,10 @@ const DeclMeta = struct {
     complete_definition: bool = false,
     is_scoped_enum: bool = false,
     is_union: bool = false,
+    is_static: bool = false,
     has_inner: bool = false,
     inner_pos: ?usize = null,
+    bases_pos: ?usize = null,
     id: []const u8 = "",
     kind: []const u8 = "",
     name: []const u8 = "",
@@ -1345,6 +1374,24 @@ fn peekDeclMeta(obj_slice: []const u8) DeclMeta {
                         if (findMatchingBrace(obj_slice, i)) |loc_end| {
                             meta.loc_file = extractLocFile(obj_slice[i..loc_end]);
                             i = loc_end;
+                            continue;
+                        }
+                    }
+                } else if (std.mem.eql(u8, key, "storageClass")) {
+                    if (i < obj_slice.len and obj_slice[i] == '"') {
+                        const vs = i + 1;
+                        const ve = skipJsonString(obj_slice, i) orelse break;
+                        if (std.mem.eql(u8, obj_slice[vs .. ve - 1], "static")) {
+                            meta.is_static = true;
+                        }
+                        i = ve;
+                        continue;
+                    }
+                } else if (std.mem.eql(u8, key, "bases")) {
+                    if (i < obj_slice.len and obj_slice[i] == '[') {
+                        meta.bases_pos = i;
+                        if (findMatchingBracket(obj_slice, i)) |b_end| {
+                            i = b_end;
                             continue;
                         }
                     }
@@ -1568,10 +1615,24 @@ fn collectExternalSymbols(
             true;
 
         var tpl_params: []const ExternalTemplateParam = &.{};
+        var ext_fields: []const ExternalField = &.{};
+        var ext_methods: []const ExternalMethod = &.{};
+        var ext_bases: []const []const u8 = &.{};
         if (is_class_tpl) {
             if (meta.inner_pos) |ip| {
                 tpl_params = try peekClassTemplateParams(arena, obj_slice, ip);
+                if (is_def) {
+                    const tpl_body = try peekClassTemplateBodyMembers(arena, obj_slice, ip);
+                    ext_fields = tpl_body.fields;
+                    ext_methods = tpl_body.methods;
+                    ext_bases = tpl_body.base_names;
+                }
             }
+        } else if (is_record and meta.complete_definition) {
+            const rec_body = try peekRecordMembersAndBases(arena, obj_slice, meta.bases_pos, meta.inner_pos);
+            ext_fields = rec_body.fields;
+            ext_methods = rec_body.methods;
+            ext_bases = rec_body.base_names;
         }
 
         const raw_qt = if (is_enum) meta.fixed_underlying_type else meta.qual_type;
@@ -1591,6 +1652,9 @@ fn collectExternalSymbols(
             .qual_type = if (raw_qt.len > 0) try arena.dupe(u8, raw_qt) else "",
             .desugared_qual_type = if (meta.desugared_qual_type.len > 0) try arena.dupe(u8, meta.desugared_qual_type) else "",
             .template_params = tpl_params,
+            .fields = ext_fields,
+            .methods = ext_methods,
+            .base_names = ext_bases,
         });
 
         // When a `TypedefDecl` names an immediately-preceding anonymous enum
@@ -1746,6 +1810,169 @@ fn peekTypedefOwnedEnumId(obj_slice: []const u8, inner_pos: usize) ?[]const u8 {
     return null;
 }
 
+/// Result of zero-DOM extraction of fields, methods, and base classes from a
+/// complete skipped `CXXRecordDecl` / `RecordDecl` or `ClassTemplateDecl` body.
+const RecordMembersSummary = struct {
+    fields: []const ExternalField = &.{},
+    methods: []const ExternalMethod = &.{},
+    base_names: []const []const u8 = &.{},
+};
+
+/// Finds the byte offset just past the matching `]` for `[` at `start`.
+fn findMatchingBracket(s: []const u8, start: usize) ?usize {
+    if (start >= s.len or s[start] != '[') return null;
+    var depth: usize = 0;
+    var i: usize = start;
+    while (i < s.len) {
+        const c = s[i];
+        if (c == '"') {
+            i = skipJsonString(s, i) orelse return null;
+            continue;
+        }
+        if (c == '[') {
+            depth += 1;
+        } else if (c == ']') {
+            depth -= 1;
+            if (depth == 0) return i + 1;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+/// Extracts direct `FieldDecl`s, `CXXMethodDecl` signatures, and `"bases"` class
+/// names from a complete skipped `CXXRecordDecl` / `RecordDecl` in a single linear
+/// zero-DOM pass so demand-driven external structs emit real field/method types.
+fn peekRecordMembersAndBases(
+    arena: Allocator,
+    obj_slice: []const u8,
+    bases_pos: ?usize,
+    inner_pos: ?usize,
+) !RecordMembersSummary {
+    var fields: std.ArrayList(ExternalField) = .empty;
+    var methods: std.ArrayList(ExternalMethod) = .empty;
+    var base_names: std.ArrayList([]const u8) = .empty;
+
+    if (bases_pos) |bp| {
+        var bpos = bp + 1;
+        while (bpos < obj_slice.len) {
+            bpos = skipWhitespace(obj_slice, bpos);
+            if (bpos >= obj_slice.len or obj_slice[bpos] == ']') break;
+            if (obj_slice[bpos] == ',') {
+                bpos += 1;
+                continue;
+            }
+            if (obj_slice[bpos] != '{') break;
+            const b_end = findMatchingBrace(obj_slice, bpos) orelse break;
+            const b_slice = obj_slice[bpos..b_end];
+            bpos = b_end;
+            const b_meta = peekDeclMeta(b_slice);
+            if (b_meta.qual_type.len > 0) {
+                try base_names.append(arena, try arena.dupe(u8, b_meta.qual_type));
+            }
+        }
+    }
+
+    if (inner_pos) |ip| {
+        var pos = ip + 1;
+        while (pos < obj_slice.len) {
+            pos = skipWhitespace(obj_slice, pos);
+            if (pos >= obj_slice.len or obj_slice[pos] == ']') break;
+            if (obj_slice[pos] == ',') {
+                pos += 1;
+                continue;
+            }
+            if (obj_slice[pos] != '{') break;
+            const c_end = findMatchingBrace(obj_slice, pos) orelse break;
+            const c_slice = obj_slice[pos..c_end];
+            pos = c_end;
+            const c_meta = peekDeclMeta(c_slice);
+            if (c_meta.is_implicit) continue;
+            if (std.mem.eql(u8, c_meta.kind, "FieldDecl") and c_meta.name.len > 0 and c_meta.qual_type.len > 0) {
+                try fields.append(arena, .{
+                    .name = try arena.dupe(u8, c_meta.name),
+                    .qual_type = try arena.dupe(u8, c_meta.qual_type),
+                    .desugared_qual_type = if (c_meta.desugared_qual_type.len > 0) try arena.dupe(u8, c_meta.desugared_qual_type) else "",
+                });
+            } else if (std.mem.eql(u8, c_meta.kind, "CXXMethodDecl") and c_meta.name.len > 0 and c_meta.qual_type.len > 0) {
+                try methods.append(arena, .{
+                    .decl_id = if (c_meta.id.len > 0) try arena.dupe(u8, c_meta.id) else "",
+                    .name = try arena.dupe(u8, c_meta.name),
+                    .qual_type = try arena.dupe(u8, c_meta.qual_type),
+                    .is_static = c_meta.is_static,
+                    .is_const = hasConstMethodQualifier(c_meta.qual_type),
+                });
+            }
+        }
+    }
+
+    return .{
+        .fields = try fields.toOwnedSlice(arena),
+        .methods = try methods.toOwnedSlice(arena),
+        .base_names = try base_names.toOwnedSlice(arena),
+    };
+}
+
+/// Returns true when a C++ method `qualType` carries a `const` cv-qualifier
+/// in its trailing qualifier suffix after the parameter list (handling
+/// `int () const`, `int () const noexcept`, `int () const noexcept(true)`,
+/// `int () const &`, and `int () const &&` without false-matching a `const`
+/// return type such as `const int *()`).
+fn hasConstMethodQualifier(qual_type: []const u8) bool {
+    // Strip trailing `noexcept` / `noexcept(...)` first so its parentheses never
+    // mask the parameter list's closing `)`.
+    var s = std.mem.trimEnd(u8, qual_type, " \t");
+    if (std.mem.find(u8, s, "noexcept")) |nx| {
+        s = std.mem.trimEnd(u8, s[0..nx], " \t");
+    }
+    const rp = std.mem.findScalarLast(u8, s, ')') orelse return false;
+    var suffix = std.mem.trim(u8, s[rp + 1 ..], " \t");
+    // Strip trailing C++11 ref-qualifiers (`&`, `&&`) and `volatile`.
+    while (suffix.len > 0) {
+        if (std.mem.endsWith(u8, suffix, "&&")) {
+            suffix = std.mem.trimEnd(u8, suffix[0 .. suffix.len - 2], " \t");
+            continue;
+        }
+        if (std.mem.endsWith(u8, suffix, "&")) {
+            suffix = std.mem.trimEnd(u8, suffix[0 .. suffix.len - 1], " \t");
+            continue;
+        }
+        break;
+    }
+    var tok_it = std.mem.tokenizeAny(u8, suffix, " \t");
+    while (tok_it.next()) |tok| {
+        if (std.mem.eql(u8, tok, "const")) return true;
+    }
+    return false;
+}
+
+/// Extracts fields, methods, and base classes from the complete `CXXRecordDecl`
+/// body inside a skipped `ClassTemplateDecl`.
+fn peekClassTemplateBodyMembers(
+    arena: Allocator,
+    obj_slice: []const u8,
+    inner_pos: usize,
+) !RecordMembersSummary {
+    var pos = inner_pos + 1;
+    while (pos < obj_slice.len) {
+        pos = skipWhitespace(obj_slice, pos);
+        if (pos >= obj_slice.len or obj_slice[pos] == ']') break;
+        if (obj_slice[pos] == ',') {
+            pos += 1;
+            continue;
+        }
+        if (obj_slice[pos] != '{') break;
+        const c_end = findMatchingBrace(obj_slice, pos) orelse break;
+        const c_slice = obj_slice[pos..c_end];
+        pos = c_end;
+        const c_meta = peekDeclMeta(c_slice);
+        if (std.mem.eql(u8, c_meta.kind, "CXXRecordDecl") and c_meta.complete_definition) {
+            return try peekRecordMembersAndBases(arena, c_slice, c_meta.bases_pos, c_meta.inner_pos);
+        }
+    }
+    return .{};
+}
+
 /// Checks whether a skipped `ClassTemplateDecl` defines a complete body
 /// (`CXXRecordDecl` with `"completeDefinition": true`) rather than a bare
 /// forward declaration (`template <class T> class Foo;`).
@@ -1798,12 +2025,14 @@ fn peekClassTemplateParams(
         if (std.mem.eql(u8, c_meta.kind, "TemplateTypeParmDecl")) {
             const def_ty = extractFirstQualTypeInDefaultArg(c_slice);
             try params.append(arena, .{
+                .name = if (c_meta.name.len > 0) try arena.dupe(u8, c_meta.name) else "",
                 .is_non_type = false,
                 .default_arg = if (def_ty) |dt| try arena.dupe(u8, dt) else null,
             });
         } else if (std.mem.eql(u8, c_meta.kind, "NonTypeTemplateParmDecl")) {
             const def_val = try extractNonTypeDefaultFromSlice(arena, c_slice);
             try params.append(arena, .{
+                .name = if (c_meta.name.len > 0) try arena.dupe(u8, c_meta.name) else "",
                 .is_non_type = true,
                 .default_arg = def_val,
             });
