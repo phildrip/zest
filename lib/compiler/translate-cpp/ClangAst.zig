@@ -88,6 +88,10 @@ pub const FilterOptions = struct {
 pub const ExternalTemplateParam = struct {
     name: []const u8 = "",
     is_non_type: bool = false,
+    /// True when a non-type template parameter has an integral type (`int`,
+    /// `size_t`, `unsigned`, etc.) suitable for array dimensions — false for
+    /// `bool`, pointer, or reference non-type parameters.
+    is_integral: bool = true,
     default_arg: ?[]const u8 = null,
 };
 
@@ -1490,11 +1494,18 @@ fn extractEnumConstValueFromSlice(arena: Allocator, c_slice: []const u8) !?[]con
     }
     const lit_pos = std.mem.find(u8, c_slice, "\"IntegerLiteral\"") orelse return null;
     const prefix = c_slice[0..lit_pos];
-    // Reject compound expressions (`1 + 2`, `~0`, `1 << 4`) whose `ConstantExpr`
-    // value was omitted so we never silently extract only the left operand.
+    // Reject compound, subscript, member, identifier, constructor, init-list, and
+    // template-argument expressions whose `ConstantExpr` value was omitted so we
+    // never mis-extract an array index (`tbl[0]` -> `0`) or template arg (`Trait<4>::value` -> `4`).
     if (std.mem.find(u8, prefix, "\"BinaryOperator\"") != null or
         std.mem.find(u8, prefix, "\"ConditionalOperator\"") != null or
-        std.mem.find(u8, prefix, "\"CallExpr\"") != null)
+        std.mem.find(u8, prefix, "\"CallExpr\"") != null or
+        std.mem.find(u8, prefix, "\"ArraySubscriptExpr\"") != null or
+        std.mem.find(u8, prefix, "\"MemberExpr\"") != null or
+        std.mem.find(u8, prefix, "\"DeclRefExpr\"") != null or
+        std.mem.find(u8, prefix, "\"CXXConstructExpr\"") != null or
+        std.mem.find(u8, prefix, "\"InitListExpr\"") != null or
+        std.mem.find(u8, prefix, "\"TemplateArgument\"") != null)
     {
         return null;
     }
@@ -1519,6 +1530,37 @@ fn extractEnumConstValueFromSlice(arena: Allocator, c_slice: []const u8) !?[]con
         return try std.fmt.allocPrint(arena, "-{s}", .{digits});
     }
     return try arena.dupe(u8, digits);
+}
+
+/// Returns true when `qt` names a `const`-qualified C/C++ scalar integer type
+/// (excluding pointers, references, and arrays), so an external `VarDecl` with
+/// an evaluated integer literal/ConstantExpr initializer can safely emit as a
+/// comptime-known Zig `pub const`.
+fn isConstIntegralQualType(raw_qt: []const u8) bool {
+    const s = std.mem.trim(u8, raw_qt, " \t");
+    if (s.len == 0) return false;
+    if (std.mem.findAny(u8, s, "*&[(") != null) return false;
+    var base: []const u8 = "";
+    if (std.mem.startsWith(u8, s, "const ")) {
+        base = std.mem.trim(u8, s["const ".len..], " \t");
+    } else if (std.mem.endsWith(u8, s, " const")) {
+        base = std.mem.trim(u8, s[0 .. s.len - " const".len], " \t");
+    } else {
+        return false;
+    }
+    const ints = [_][]const u8{
+        "int",       "unsigned int",       "signed int",    "unsigned",
+        "long",      "unsigned long",      "long int",      "unsigned long int",
+        "long long", "unsigned long long", "short",         "unsigned short",
+        "char",      "signed char",        "unsigned char", "size_t",
+        "ptrdiff_t", "intptr_t",           "uintptr_t",     "int8_t",
+        "uint8_t",   "int16_t",            "uint16_t",      "int32_t",
+        "uint32_t",  "int64_t",            "uint64_t",      "std::size_t",
+    };
+    for (ints) |it| {
+        if (std.mem.eql(u8, base, it)) return true;
+    }
+    return false;
 }
 
 /// Zero-DOM shallow recorder for declarations skipped in local project and
@@ -1668,6 +1710,11 @@ fn collectExternalSymbols(
         }
 
         const raw_qt = if (is_enum) meta.fixed_underlying_type else meta.qual_type;
+        const var_const_val: ?[]const u8 = if (is_var and
+            (isConstIntegralQualType(meta.qual_type) or isConstIntegralQualType(meta.desugared_qual_type)))
+            try extractEnumConstValueFromSlice(arena, obj_slice)
+        else
+            null;
         try out.append(arena, .{
             .name = try arena.dupe(u8, meta.name),
             .file = try arena.dupe(u8, effective_file),
@@ -1684,6 +1731,7 @@ fn collectExternalSymbols(
             .ns_prefix = try arena.dupe(u8, ns_prefix),
             .qual_type = if (raw_qt.len > 0) try arena.dupe(u8, raw_qt) else "",
             .desugared_qual_type = if (meta.desugared_qual_type.len > 0) try arena.dupe(u8, meta.desugared_qual_type) else "",
+            .enum_const_value = var_const_val,
             .template_params = tpl_params,
             .fields = ext_fields,
             .methods = ext_methods,
@@ -1740,7 +1788,9 @@ fn collectExternalSymbols(
                         std.mem.eql(u8, ck, "EnumDecl") or
                         std.mem.eql(u8, ck, "TypedefDecl") or
                         std.mem.eql(u8, ck, "TypeAliasDecl") or
-                        std.mem.eql(u8, ck, "ClassTemplateDecl"))
+                        std.mem.eql(u8, ck, "ClassTemplateDecl") or
+                        (std.mem.eql(u8, ck, "VarDecl") and
+                            (isConstIntegralQualType(c_meta.qual_type) or isConstIntegralQualType(c_meta.desugared_qual_type))))
                     {
                         try collectExternalSymbols(arena, out, c_slice, c_meta, effective_file, nested_ns, filter, depth + 1, in_extern_c);
                     }
@@ -2076,9 +2126,14 @@ fn peekClassTemplateParams(
             });
         } else if (std.mem.eql(u8, c_meta.kind, "NonTypeTemplateParmDecl")) {
             const def_val = try extractNonTypeDefaultFromSlice(arena, c_slice);
+            const ntp_qt = std.mem.trim(u8, c_meta.qual_type, " \t");
+            const ntp_is_int = ntp_qt.len == 0 or (!std.mem.eql(u8, ntp_qt, "bool") and
+                std.mem.findAny(u8, ntp_qt, "*&(") == null and
+                !std.mem.eql(u8, ntp_qt, "float") and !std.mem.eql(u8, ntp_qt, "double"));
             try params.append(arena, .{
                 .name = if (c_meta.name.len > 0) try arena.dupe(u8, c_meta.name) else "",
                 .is_non_type = true,
+                .is_integral = ntp_is_int,
                 .default_arg = def_val,
             });
         } else {
@@ -2793,6 +2848,20 @@ pub fn getFixedUnderlyingType(val: std.json.Value) ?[]const u8 {
 pub fn getRefDecl(val: std.json.Value) ?std.json.Value {
     const obj = getObj(val) orelse return null;
     return obj.get("referencedDecl");
+}
+
+pub fn getFoundRefDecl(val: std.json.Value) ?std.json.Value {
+    const obj = getObj(val) orelse return null;
+    return obj.get("foundReferencedDecl");
+}
+
+pub fn getLookups(val: std.json.Value) []const std.json.Value {
+    const obj = getObj(val) orelse return &.{};
+    const child = obj.get("lookups") orelse return &.{};
+    return switch (child) {
+        .array => |a| a.items,
+        else => &.{},
+    };
 }
 
 pub fn getReferencedMemberDeclId(val: std.json.Value) ?[]const u8 {

@@ -360,10 +360,15 @@ pub const AutoExternFn = struct {
 };
 
 /// Minimal type captured from a Clang `referencedDecl` for an external C global
-/// variable (e.g. `stdout`, `stderr`) referenced by user code.
+/// variable (e.g. `stdout`, `stderr`) or external compile-time integral constant
+/// (`static const int kMax = 9;`) referenced by user code.
 pub const AutoExternVar = struct {
     name: []const u8,
     qual_type: []const u8,
+    /// Non-null when the external `VarDecl` is a `const`/`constexpr` integral
+    /// constant with a known compile-time integer value, so Zig emits
+    /// `pub const NAME: T = VAL;` (usable in comptime container initializers).
+    const_value: ?[]const u8 = null,
 };
 
 /// Demand category for an external header symbol lazily pulled into standalone
@@ -416,6 +421,9 @@ pub const DemandedExternal = struct {
     fn_returns_ref: bool = false,
     /// Evaluated integer literal string for `.enum_const` (when known).
     enum_val: ?[]const u8 = null,
+    /// When true on `.cpp_func`, synthesizes `comptime _T0: type` returning `_T0`
+    /// for external function templates called with explicit `<T>` (e.g. `saturate_cast<T>(v)`).
+    is_generic_ret_param: bool = false,
 };
 
 /// Active `CallExpr` metadata threaded into `emitDeclRef` -> `demandExternalCppFunc`
@@ -1025,6 +1033,23 @@ pub const CppTranslator = struct {
     /// to their deterministic Zig field names (`anon_0`, `anon_1`, ...) so `MemberExpr`
     /// with empty `name` emits `obj.anon_0` matching the emitted struct layout.
     anon_field_names_by_id: std.StringHashMapUnmanaged([]const u8) = .empty,
+    /// Maps `owner_record|method_name|arity` -> `[]const bool` (whether each
+    /// parameter is a C++ reference) so calls to class-template methods via
+    /// specializations (`pt.dot(pt)`) or dependent scopes (`r.contains(*this)`)
+    /// still pass `&arg` / `self` cleanly.
+    method_param_is_ref_by_key: std.StringHashMapUnmanaged([]const bool) = .empty,
+    /// Maps external generic function template `name|arity` -> disambiguated Zig
+    /// function name (e.g. `saturate_cast(comptime _T0: type, _a0: anytype) _T0`).
+    ext_generic_fn_names: std.StringHashMapUnmanaged([]const u8) = .empty,
+    /// Maps user-defined `TypeAliasDecl` / `TypedefDecl` names (bare and qualified)
+    /// to their underlying C++ `desugaredQualType` / `qualType` so external member
+    /// resolution can follow aliases like `using NodeHeap = ExtHeap<NodePair>;`
+    /// even when Clang omits `desugaredQualType` on array/member expressions.
+    user_type_alias_targets: std.StringHashMapUnmanaged([]const u8) = .empty,
+    /// Set of `FieldDecl` IDs whose C++ type is a reference (`T&` / `const T&`,
+    /// excluding VTable interfaces), so constructor member initializers bind
+    /// their address (`&expr` / `ref`) matching the `*T` / `*const T` field type.
+    ref_field_ids: std.StringHashMapUnmanaged(void) = .empty,
     /// Set of anonymous record `qualType` strings (`union (unnamed at ...)`) owned by
     /// user-defined structs so `resolveExternalRecordKey` only synthesizes fields on
     /// genuinely external anonymous records (like header-defined `flags_` unions).

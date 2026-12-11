@@ -423,6 +423,16 @@ fn indexDecl(
             try self.user_type_names.put(self.arena, tname, {});
             const ta_qt = ClangAst.getQualType(node);
             const ta_dqt = ClangAst.getDesugaredQualType(node);
+            const ta_target = if (ta_dqt.len > 0) ta_dqt else ta_qt;
+            if (ta_target.len > 0) {
+                const qual_ta_all = try self.qualifyWithCurrentNs(tname);
+                if (!self.user_type_alias_targets.contains(tname)) {
+                    try self.user_type_alias_targets.put(self.arena, tname, ta_target);
+                }
+                if (!std.mem.eql(u8, qual_ta_all, tname)) {
+                    try self.user_type_alias_targets.put(self.arena, qual_ta_all, ta_target);
+                }
+            }
             // Only register non-pointer value aliases (`using IntVec = std::vector<int>`),
             // NEVER pointer aliases (`using IntVecPtr = std::vector<int>*`), and record
             // both qualified (`ns::Alias`) and bare names so qualified lookups resolve first.
@@ -550,6 +560,14 @@ fn indexDecl(
                                 if (ClangAst.getBool(child, "mutable")) {
                                     try self.mutable_field_ids.put(self.arena, fid, {});
                                 }
+                                const afqt = ClangAst.getQualType(child);
+                                const afdqt = ClangAst.getDesugaredQualType(child);
+                                if ((Types.isReferenceType(afqt) or Types.isReferenceType(afdqt)) and
+                                    !AstUtils.isVTableInterfaceRefOrPtr(self, afqt) and
+                                    !AstUtils.isVTableInterfaceRefOrPtr(self, afdqt))
+                                {
+                                    try self.ref_field_ids.put(self.arena, fid, {});
+                                }
                             }
                         } else if (!ClangAst.getBool(child, "isImplicit")) {
                             if (std.mem.eql(u8, ClangAst.getStr(child, "name") orelse "", "operator()")) {
@@ -633,6 +651,12 @@ fn indexDecl(
                 }
                 const fqt = ClangAst.getQualType(child);
                 const fdqt = ClangAst.getDesugaredQualType(child);
+                if (fid.len > 0 and (Types.isReferenceType(fqt) or Types.isReferenceType(fdqt)) and
+                    !AstUtils.isVTableInterfaceRefOrPtr(self, fqt) and
+                    !AstUtils.isVTableInterfaceRefOrPtr(self, fdqt))
+                {
+                    try self.ref_field_ids.put(self.arena, fid, {});
+                }
                 if (!Types.isPointerType(fqt) and !Types.isReferenceType(fqt) and
                     (Types.isStlVectorType(fqt) or Types.isStlVectorType(fdqt) or Types.isAnyStlStringType(fqt) or Types.isAnyStlStringType(fdqt) or Types.isStlMapType(fqt) or Types.isStlMapType(fdqt)))
                 {
@@ -986,6 +1010,14 @@ fn indexDecl(
                     try self.record_ctor_by_sig.put(self.arena, sk, zig_name);
                     if (ctor_id.len > 0) try self.record_ctor_id_by_sig.put(self.arena, sk, ctor_id);
                 }
+                const norm_sig = try Types.normalizeTemplateCtorSig(self.arena, ctor_qt);
+                if (!std.mem.eql(u8, norm_sig, ctor_qt)) {
+                    const nsk = try self.arena.print("{s}|{s}", .{ rn, norm_sig });
+                    if (!self.record_ctor_by_sig.contains(nsk)) {
+                        try self.record_ctor_by_sig.put(self.arena, nsk, zig_name);
+                        if (ctor_id.len > 0) try self.record_ctor_id_by_sig.put(self.arena, nsk, ctor_id);
+                    }
+                }
             }
             if (ctor_dqt.len > 0) {
                 const sdk = try self.arena.print("{s}|{s}", .{ rn, ctor_dqt });
@@ -1079,6 +1111,21 @@ fn indexDecl(
         }
         _ = is_static;
         try indexParams(self, node);
+        if (owner_record_name) |rn| {
+            if (self.param_is_ref.get(id)) |rflags| {
+                const mkey = try self.arena.print("{s}|{s}|{d}", .{ rn, raw_name, param_count });
+                if (!self.method_param_is_ref_by_key.contains(mkey)) {
+                    try self.method_param_is_ref_by_key.put(self.arena, mkey, rflags);
+                }
+                if (self.ns_stack.items.len > 0) {
+                    const qrn = try self.qualifyWithCurrentNs(rn);
+                    const qmkey = try self.arena.print("{s}|{s}|{d}", .{ qrn, raw_name, param_count });
+                    if (!self.method_param_is_ref_by_key.contains(qmkey)) {
+                        try self.method_param_is_ref_by_key.put(self.arena, qmkey, rflags);
+                    }
+                }
+            }
+        }
         return;
     }
 
@@ -1167,9 +1214,13 @@ fn indexDerivedInterfaces(self: *CppTranslator, node: std.json.Value) !void {
         return;
     }
 
-    if (std.mem.eql(u8, kind, "CXXRecordDecl")) {
+    if (std.mem.eql(u8, kind, "CXXRecordDecl") or std.mem.eql(u8, kind, "ClassTemplateSpecializationDecl")) {
+        const is_tpl_spec = std.mem.eql(u8, kind, "ClassTemplateSpecializationDecl");
         const rec_id = ClangAst.getId(node);
-        const rec_name = ClangAst.getStr(node, "name") orelse "";
+        const rec_name = if (is_tpl_spec)
+            (self.decl_zig_names.get(rec_id) orelse "")
+        else
+            (ClangAst.getStr(node, "name") orelse "");
         const is_gtest_synth = std.mem.startsWith(u8, rec_name, "__zest_gtest_fixture_") or
             std.mem.startsWith(u8, rec_name, "__zest_gtest_param_");
         const bases = ClangAst.getBases(node);
@@ -2768,6 +2819,35 @@ fn analyzeUsage(self: *CppTranslator, node: std.json.Value) !void {
                 }
             }
         }
+        // Passing a local variable to a non-const lvalue reference constructor parameter
+        // on a real user/external class (`RefHolder(const int& c, int& m, ...)` -> `&m`)
+        // requires `var`. Skip natively-lifted STL/vocabulary types (`std::optional`,
+        // `std::span`, `std::vector`, etc.) whose constructors lower by value/slice.
+        const is_lifted_ctor = Types.isSpanType(qt) or Types.isSpanType(dqt) or
+            Types.isStringViewType(qt) or Types.isStringViewType(dqt) or
+            Types.isStlWStringViewType(qt) or Types.isStlWStringViewType(dqt) or
+            Types.isStlOptionalType(qt) or Types.isStlOptionalType(dqt) or
+            Types.isStlVectorType(qt) or Types.isStlVectorType(dqt) or
+            Types.isAnyStlStringType(qt) or Types.isAnyStlStringType(dqt) or
+            Types.isStlMapType(qt) or Types.isStlMapType(dqt) or
+            Types.isStlSetType(qt) or Types.isStlSetType(dqt) or
+            Types.isStlPairType(qt) or Types.isStlPairType(dqt) or
+            Types.isStlTupleType(qt) or Types.isStlTupleType(dqt) or
+            Types.isSmartPtrType(qt) or Types.isSmartPtrType(dqt) or
+            Types.isCheckedNumericType(qt) or Types.isCheckedNumericType(dqt) or
+            Types.isStrictNumericType(qt) or Types.isStrictNumericType(dqt) or
+            Types.isStdArrayType(qt) or Types.isStdArrayType(dqt) or
+            Types.isStlIterType(qt) or Types.isStlIterType(dqt);
+        if (!is_lifted_ctor) {
+            const ctor_ty = ClangAst.getCtorType(node);
+            if (ctor_ty.len > 0) {
+                for (inner, 0..) |arg, idx| {
+                    if (Types.fnParamIsNonConstRef(ctor_ty, idx)) {
+                        try markExprMutated(self, arg);
+                    }
+                }
+            }
+        }
         // Move-constructing a lifted `std::vector` / `std::string` / `std::map`
         // resets the moved-from source (`src = .empty`), so mark `src` mutated
         // ONLY when the destination actually owns a lifted container (not `std::variant`).
@@ -2911,13 +2991,36 @@ fn analyzeUsage(self: *CppTranslator, node: std.json.Value) !void {
             // Direct reassignment of a `new`/`new[]` pointer disqualifies `[]T`/`*T`.
             try disqualifyNewVarIfDeclRef(self, inner[0]);
             if (inner.len >= 2) {
-                if (AstUtils.isNullLiteralExpr(inner[1])) {
+                // Follow chained assignments (`a = b = 0;`, `a = b = ptr;`) so
+                // nullability and pointer-flow edges propagate to outer targets.
+                var chain_rhs = inner[1];
+                var chain_src = inner[1];
+                var first_chain = true;
+                var chain_depth: usize = 0;
+                while (chain_depth < 16) : (chain_depth += 1) {
+                    const cu = AstUtils.unwrapCastsAndParens(chain_rhs);
+                    if (std.mem.eql(u8, ClangAst.getKind(cu), "BinaryOperator") and
+                        std.mem.eql(u8, ClangAst.getStr(cu, "opcode") orelse "", "="))
+                    {
+                        const cin = ClangAst.getInner(cu);
+                        if (cin.len == 2) {
+                            if (first_chain) {
+                                chain_src = cin[0];
+                                first_chain = false;
+                            }
+                            chain_rhs = cin[1];
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                if (AstUtils.isNullLiteralExpr(chain_rhs)) {
                     try markPtrNullable(self, inner[0]);
                 }
                 if (Types.isPointerType(ClangAst.getQualType(inner[0]))) {
-                    try disqualifyNewVarIfDeclRef(self, inner[1]);
+                    try disqualifyNewVarIfDeclRef(self, chain_src);
                     if (AstUtils.extractDeclOrMemberId(inner[0])) |dst_id| {
-                        if (AstUtils.extractDeclOrMemberId(inner[1])) |src_id| {
+                        if (AstUtils.extractDeclOrMemberId(chain_src)) |src_id| {
                             try self.ptr_flow_edges.append(self.arena, .{ .dst = dst_id, .src = src_id });
                         }
                     }
@@ -3066,6 +3169,19 @@ fn analyzeUsage(self: *CppTranslator, node: std.json.Value) !void {
                     if (idx < pids.len and AstUtils.isExprIndexedOrArrayPtr(self, arg)) {
                         try self.indexed_ptr_ids.put(self.arena, pids[idx], {});
                     }
+                }
+            }
+            // Passing a fixed-size array by pointer decay to a non-const pointer
+            // parameter of a member function (e.g. `self.points(pt)` where `pts: T*`)
+            // requires `var pt: [N]T` so `&pt` coerces to `[*]T`.
+            for (inner[1..]) |arg| {
+                const aqt = ClangAst.getQualType(arg);
+                const adqt = ClangAst.getDesugaredQualType(arg);
+                if ((Types.isPointerType(aqt) or Types.isPointerType(adqt)) and
+                    !Types.isConstPointee(aqt) and !Types.isConstPointee(adqt) and
+                    AstUtils.isFixedArrayDecayExpr(arg))
+                {
+                    try markExprMutated(self, AstUtils.unwrapArrayToPointerDecay(arg));
                 }
             }
         }
@@ -3341,6 +3457,9 @@ fn markExprMutated(self: *CppTranslator, expr: std.json.Value) !void {
                 try markExprMutated(self, sub[0]);
             }
         }
+    } else if (std.mem.eql(u8, k, "CXXReinterpretCastExpr") or std.mem.eql(u8, k, "CXXConstCastExpr")) {
+        const sub = ClangAst.getInner(unwrapped);
+        if (sub.len >= 1) try markExprMutated(self, sub[0]);
     } else if (std.mem.eql(u8, k, "CXXOperatorCallExpr")) {
         // Deep mutability for `std::array` subscript writes (`ctx.total[0] = 0;`,
         // `iv[i] = ct[i];`): recurse into the base value container, while NOT

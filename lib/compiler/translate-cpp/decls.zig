@@ -1316,6 +1316,11 @@ fn emitRecordMembers(
             const fid = ClangAst.getId(child);
             const qt = ClangAst.getQualType(child);
             const dqt = ClangAst.getDesugaredQualType(child);
+            if (fid.len > 0 and (Types.isReferenceType(qt) or Types.isReferenceType(dqt)) and
+                !AstUtils.isVTableInterfaceRefOrPtr(self, qt) and !AstUtils.isVTableInterfaceRefOrPtr(self, dqt))
+            {
+                try self.ref_field_ids.put(self.arena, fid, {});
+            }
             const eff_qt = if (Types.shouldPreferDesugaredType(qt, dqt)) dqt else qt;
             const clean_fqt = Types.stripTypeQualifiers(eff_qt);
 
@@ -1788,6 +1793,7 @@ fn emitConstructor(
     const CtorInitItem = struct {
         field_name: []const u8,
         expr: std.json.Value,
+        is_ref: bool = false,
     };
     const concrete_bases = self.concrete_bases_by_id.get(owner_rec_id) orelse &.{};
 
@@ -1805,7 +1811,9 @@ fn emitConstructor(
             continue;
         }
         if (ClangAst.getAnyInitName(c)) |fname| {
-            try inits.append(self.arena, .{ .field_name = fname, .expr = ci_inner[0] });
+            const init_fid = ClangAst.getAnyInitId(c) orelse "";
+            const is_ref_field = init_fid.len > 0 and self.ref_field_ids.contains(init_fid);
+            try inits.append(self.arena, .{ .field_name = fname, .expr = ci_inner[0], .is_ref = is_ref_field });
         } else if (ClangAst.getBaseInitQualType(c)) |bqt| {
             const clean_bqt = Types.stripTypeQualifiers(bqt);
             const bare_bqt = Types.bareNameAfterColons(clean_bqt);
@@ -1885,7 +1893,11 @@ fn emitConstructor(
         for (inits.items) |ci| {
             try self.writeIndent(indent + 2);
             try self.print(".{s} = ", .{try Types.escapeZigIdent(self.arena, ci.field_name)});
-            try Exprs.emitExpr(self, ci.expr);
+            if (ci.is_ref) {
+                try Exprs.emitArgForRef(self, ci.expr);
+            } else {
+                try Exprs.emitExpr(self, ci.expr);
+            }
             try self.write(",\n");
         }
         try self.writeIndent(indent + 1);
@@ -1902,7 +1914,11 @@ fn emitConstructor(
         for (inits.items) |ci| {
             try self.writeIndent(indent + 1);
             try self.print("self.{s} = ", .{try Types.escapeZigIdent(self.arena, ci.field_name)});
-            try Exprs.emitExpr(self, ci.expr);
+            if (ci.is_ref) {
+                try Exprs.emitArgForRef(self, ci.expr);
+            } else {
+                try Exprs.emitExpr(self, ci.expr);
+            }
             try self.write(";\n");
         }
         if (body_stmt) |bs| {

@@ -22,6 +22,120 @@ const Exprs = @import("exprs.zig");
 const Types = @import("types.zig");
 const AstUtils = @import("ast_utils.zig");
 
+/// Resolves the Zig constructor overload name (`init`, `init_2`, ...) and Clang
+/// `CXXConstructorDecl` ID for a user record or class template (stripping `<...>`
+/// template argument lists and following user type aliases like `Point2f -> Point_<float>`).
+pub fn resolveCtorByArity(
+    self: *CppTranslator,
+    qt: []const u8,
+    dqt: []const u8,
+    zig_ty: []const u8,
+    arg_count: usize,
+) !?[]const u8 {
+    const clean_qt = Types.stripTypeQualifiers(qt);
+    const clean_dqt = Types.stripTypeQualifiers(dqt);
+    const candidates = [_][]const u8{
+        clean_qt,
+        clean_dqt,
+        Types.bareNameAfterColons(clean_qt),
+        Types.bareNameAfterColons(clean_dqt),
+        zig_ty,
+    };
+    for (candidates) |cand| {
+        if (cand.len == 0) continue;
+        const k = try self.arena.print("{s}|{d}", .{ cand, arg_count });
+        if (self.record_ctor_by_arity.contains(k)) return k;
+        // Strip template argument list (`Point_<float>`, `Complex<_Tp>` -> `Point_`, `Complex`)
+        // to match primary `ClassTemplateDecl` constructor keys!
+        if (Types.findMatchingOpenAngle(cand)) |lt| {
+            const head = std.mem.trim(u8, cand[0..lt], " \t");
+            if (head.len > 0) {
+                const kh = try self.arena.print("{s}|{d}", .{ head, arg_count });
+                if (self.record_ctor_by_arity.contains(kh)) return kh;
+                const bare_h = Types.bareNameAfterColons(head);
+                const kbh = try self.arena.print("{s}|{d}", .{ bare_h, arg_count });
+                if (self.record_ctor_by_arity.contains(kbh)) return kbh;
+            }
+        }
+        // Strip Zig comptime call args (`Point_(f32)` -> `Point_`).
+        if (std.mem.findScalar(u8, cand, '(')) |lp| {
+            const head = std.mem.trim(u8, cand[0..lp], " \t");
+            if (head.len > 0) {
+                const kh = try self.arena.print("{s}|{d}", .{ head, arg_count });
+                if (self.record_ctor_by_arity.contains(kh)) return kh;
+                if (std.mem.findScalarLast(u8, head, '.')) |dp| {
+                    const kbh = try self.arena.print("{s}|{d}", .{ head[dp + 1 ..], arg_count });
+                    if (self.record_ctor_by_arity.contains(kbh)) return kbh;
+                }
+            }
+        }
+        // Follow user type aliases (`Point2f` -> `Point_<float>` -> `Point_`).
+        if (self.user_type_alias_targets.get(cand)) |at| {
+            const at_clean = Types.stripTypeQualifiers(at);
+            if (Types.findMatchingOpenAngle(at_clean)) |lt| {
+                const head = std.mem.trim(u8, at_clean[0..lt], " \t");
+                if (head.len > 0) {
+                    const kh = try self.arena.print("{s}|{d}", .{ head, arg_count });
+                    if (self.record_ctor_by_arity.contains(kh)) return kh;
+                    const bare_h = Types.bareNameAfterColons(head);
+                    const kbh = try self.arena.print("{s}|{d}", .{ bare_h, arg_count });
+                    if (self.record_ctor_by_arity.contains(kbh)) return kbh;
+                }
+            }
+        }
+    }
+    if (self.template_type_names.get(clean_dqt)) |spec_nm| {
+        const k3 = try self.arena.print("{s}|{d}", .{ spec_nm, arg_count });
+        if (self.record_ctor_by_arity.contains(k3)) return k3;
+    }
+    return null;
+}
+
+/// Looks up `param_is_ref` flags for a method call by `(receiver_type, method_name, arity)`
+/// when exact Clang `mdecl_id` lookup misses (e.g. calls on `ClassTemplateSpecializationDecl`
+/// methods like `pt.dot(pt)` or `CXXDependentScopeMemberExpr` like `r.contains(*this)`).
+pub fn lookupMethodRefFlagsByRecv(
+    self: *CppTranslator,
+    recv_qt: []const u8,
+    recv_dqt: []const u8,
+    method_name: []const u8,
+    arity: usize,
+) !?[]const bool {
+    if (method_name.len == 0) return null;
+    const raw_cands = [_][]const u8{
+        Types.stripTypeQualifiers(Types.stripPtrRefQuals(recv_qt)),
+        Types.stripTypeQualifiers(Types.stripPtrRefQuals(recv_dqt)),
+    };
+    for (raw_cands) |cand| {
+        if (cand.len == 0) continue;
+        const k1 = try self.arena.print("{s}|{s}|{d}", .{ cand, method_name, arity });
+        if (self.method_param_is_ref_by_key.get(k1)) |rf| return rf;
+        const bare = Types.bareNameAfterColons(cand);
+        const kb = try self.arena.print("{s}|{s}|{d}", .{ bare, method_name, arity });
+        if (self.method_param_is_ref_by_key.get(kb)) |rf| return rf;
+        if (Types.findMatchingOpenAngle(cand)) |lt| {
+            const head = std.mem.trim(u8, cand[0..lt], " \t");
+            const kh = try self.arena.print("{s}|{s}|{d}", .{ head, method_name, arity });
+            if (self.method_param_is_ref_by_key.get(kh)) |rf| return rf;
+            const bare_h = Types.bareNameAfterColons(head);
+            const kbh = try self.arena.print("{s}|{s}|{d}", .{ bare_h, method_name, arity });
+            if (self.method_param_is_ref_by_key.get(kbh)) |rf| return rf;
+        }
+        if (self.user_type_alias_targets.get(cand) orelse self.user_type_alias_targets.get(bare)) |at| {
+            const at_c = Types.stripTypeQualifiers(Types.stripPtrRefQuals(at));
+            if (Types.findMatchingOpenAngle(at_c)) |lt| {
+                const head = std.mem.trim(u8, at_c[0..lt], " \t");
+                const kh = try self.arena.print("{s}|{s}|{d}", .{ head, method_name, arity });
+                if (self.method_param_is_ref_by_key.get(kh)) |rf| return rf;
+                const bare_h = Types.bareNameAfterColons(head);
+                const kbh = try self.arena.print("{s}|{s}|{d}", .{ bare_h, method_name, arity });
+                if (self.method_param_is_ref_by_key.get(kbh)) |rf| return rf;
+            }
+        }
+    }
+    return null;
+}
+
 pub fn emitConstructExpr(self: *CppTranslator, node: std.json.Value) anyerror!void {
     const qt = ClangAst.getQualType(node);
     const dqt = ClangAst.getDesugaredQualType(node);
@@ -493,8 +607,17 @@ pub fn emitConstructExpr(self: *CppTranslator, node: std.json.Value) anyerror!vo
                     } else if (!AstUtils.isNullLiteralExpr(args[0])) {
                         // External class hierarchy (`std::unique_ptr<ExtBase>(std::unique_ptr<ExtDerived>)`):
                         // skipped headers don't emit `.base` fields, so bridge via `@as(DstPtr, @ptrCast(...))`
-                        // (adding `@alignCast` only when target is not `anyopaque`).
-                        const dst_sp_zig = try Types.translateType(self, if (dqt.len > 0) dqt else qt, false);
+                        // (adding `@alignCast` only when target is not `anyopaque`), ONLY when
+                        // the source and destination Zig pointer types actually differ (avoiding
+                        // spurious casts when `dqt` merely desugared a typedef like `uint64_t` -> `unsigned long`).
+                        const eff_dst_qt = if (Types.shouldPreferDesugaredType(qt, dqt)) dqt else qt;
+                        const dst_sp_zig = try Types.translateType(self, eff_dst_qt, false);
+                        const eff_src_qt = if (Types.shouldPreferDesugaredType(a0_qt, a0_dqt)) a0_dqt else a0_qt;
+                        const src_sp_zig = try Types.translateType(self, eff_src_qt, false);
+                        if (std.mem.eql(u8, dst_sp_zig, src_sp_zig)) {
+                            try Exprs.emitExpr(self, args[0]);
+                            return;
+                        }
                         const sp_allow_ac = std.mem.find(u8, dst_sp_zig, "anyopaque") == null;
                         try self.print("@as({s}, {s}", .{ dst_sp_zig, if (sp_allow_ac) "@ptrCast(@alignCast(" else "@ptrCast(" });
                         try Exprs.emitExpr(self, args[0]);
@@ -573,7 +696,8 @@ pub fn emitConstructExpr(self: *CppTranslator, node: std.json.Value) anyerror!vo
     // so pass full `inner` arguments (preserving `CXXDefaultArgExpr` defaults!)
     // rather than `args` which only stripped trailing allocator defaults for STL types.
     const user_args = inner;
-    const eff_ctor_qt = if (Types.shouldPreferDesugaredType(qt, dqt)) dqt else qt;
+    const eff_ctor_qt = if (Types.shouldPreferDesugaredType(qt, dqt) or
+        ExternalDecls.shouldPreferDesugaredReturnType(self, qt, dqt)) dqt else qt;
     const zig_ty = try Types.translateType(self, eff_ctor_qt, false);
     // Prefer exact `(record_name | ctor_signature)` match so overloaded same-arity
     // constructors (e.g. `DualStream(ExtStreamBase*, int)` vs `DualStream(vector<u8>, int)`)
@@ -594,21 +718,34 @@ pub fn emitConstructExpr(self: *CppTranslator, node: std.json.Value) anyerror!vo
         }
         const sk4 = try self.arena.print("{s}|{s}", .{ zig_ty, ctor_ty });
         if (self.record_ctor_by_sig.contains(sk4)) break :blk_sig sk4;
+        // Match overloaded template constructors by normalized signature (`<...>` -> `<>`),
+        // e.g. `Rect_<float>(const Point_<float>&, const Point_<float>&)` -> `Rect_|void (const Point_<> &, const Point_<> &)`.
+        const norm_ct = try Types.normalizeTemplateCtorSig(self.arena, ctor_ty);
+        for ([_][]const u8{ clean_qt, clean_dqt, bare_qt }) |cand| {
+            if (cand.len == 0) continue;
+            const head = if (Types.findMatchingOpenAngle(cand)) |lt|
+                Types.bareNameAfterColons(std.mem.trim(u8, cand[0..lt], " \t"))
+            else
+                Types.bareNameAfterColons(cand);
+            if (head.len > 0) {
+                const nsk = try self.arena.print("{s}|{s}", .{ head, norm_ct });
+                if (self.record_ctor_by_sig.contains(nsk)) break :blk_sig nsk;
+            }
+            if (self.user_type_alias_targets.get(cand) orelse self.user_type_alias_targets.get(head)) |at| {
+                const at_c = Types.stripTypeQualifiers(at);
+                if (Types.findMatchingOpenAngle(at_c)) |lt| {
+                    const ah = Types.bareNameAfterColons(std.mem.trim(u8, at_c[0..lt], " \t"));
+                    const nsk = try self.arena.print("{s}|{s}", .{ ah, norm_ct });
+                    if (self.record_ctor_by_sig.contains(nsk)) break :blk_sig nsk;
+                }
+            }
+        }
         break :blk_sig null;
     } else null;
-    const ctor_key = if (ctor_sig_key == null) blk: {
-        const k1 = try self.arena.print("{s}|{d}", .{ Types.stripTypeQualifiers(qt), user_args.len });
-        if (self.record_ctor_by_arity.contains(k1)) break :blk k1;
-        const k2 = try self.arena.print("{s}|{d}", .{ Types.stripTypeQualifiers(dqt), user_args.len });
-        if (self.record_ctor_by_arity.contains(k2)) break :blk k2;
-        if (self.template_type_names.get(Types.stripTypeQualifiers(dqt))) |spec_nm| {
-            const k3 = try self.arena.print("{s}|{d}", .{ spec_nm, user_args.len });
-            if (self.record_ctor_by_arity.contains(k3)) break :blk k3;
-        }
-        const k4 = try self.arena.print("{s}|{d}", .{ zig_ty, user_args.len });
-        if (self.record_ctor_by_arity.contains(k4)) break :blk k4;
-        break :blk @as(?[]const u8, null);
-    } else null;
+    const ctor_key = if (ctor_sig_key == null)
+        try resolveCtorByArity(self, qt, dqt, zig_ty, user_args.len)
+    else
+        null;
     var ctor_fn_name = if (ctor_sig_key) |sk|
         self.record_ctor_by_sig.get(sk) orelse "init"
     else if (ctor_key) |ck|
@@ -643,6 +780,7 @@ pub fn emitConstructExpr(self: *CppTranslator, node: std.json.Value) anyerror!vo
     }
 
     const ctor_param_ids = if (ctor_decl_id) |cid| self.fn_param_ids.get(cid) else null;
+    const ctor_ref_flags = if (ctor_decl_id) |cid| self.param_is_ref.get(cid) else null;
     try self.print("{s}.{s}(", .{ zig_ty, ctor_fn_name });
     for (user_args, 0..) |raw_arg, idx| {
         if (idx > 0) try self.write(", ");
@@ -650,7 +788,9 @@ pub fn emitConstructExpr(self: *CppTranslator, node: std.json.Value) anyerror!vo
         const pid_opt: ?[]const u8 = if (ctor_param_ids != null and idx < ctor_param_ids.?.len) ctor_param_ids.?[idx] else null;
         const param_is_indexed_ptr = pid_opt != null and self.indexed_ptr_ids.contains(pid_opt.?);
         const param_is_nullable_ptr = pid_opt != null and self.nullable_ptr_ids.contains(pid_opt.?);
-        if (Types.ctorParamIsRef(ctor_ty, idx) and !AstUtils.isArgVTableInterface(self, arg)) {
+        const param_is_ref = Types.ctorParamIsRef(ctor_ty, idx) or
+            (ctor_ref_flags != null and idx < ctor_ref_flags.?.len and ctor_ref_flags.?[idx]);
+        if (param_is_ref and !AstUtils.isArgVTableInterface(self, arg)) {
             try Exprs.emitArgForRef(self, arg);
         } else if (Types.ctorParamIsPtr(ctor_ty, idx) and AstUtils.isNewArrayExpr(self, arg)) {
             try Exprs.emitExpr(self, arg);
@@ -679,6 +819,8 @@ pub fn emitConstructExpr(self: *CppTranslator, node: std.json.Value) anyerror!vo
         } else if (ctor_decl_id != null and Types.ctorParamIsPtr(ctor_ty, idx) and !param_is_indexed_ptr and
             (AstUtils.isExprIndexedPtr(self, arg) or AstUtils.isPtrArithExpr(arg) or AstUtils.isFixedArrayDecayExpr(arg)) and
             !AstUtils.isNullLiteralExpr(arg) and
+            !Types.isVaListType(ClangAst.getQualType(arg)) and
+            !Types.isVaListType(ClangAst.getQualType(AstUtils.unwrapArrayToPointerDecay(arg))) and
             !Types.isConstCharPtrType(ClangAst.getDesugaredQualType(arg)) and
             !Types.isConstWCharPtrType(ClangAst.getDesugaredQualType(arg)))
         {
@@ -1675,7 +1817,11 @@ pub fn emitMemberCallExpr(self: *CppTranslator, node: std.json.Value) anyerror!v
         var zig_method = self.decl_zig_names.get(mdecl_id) orelse
             (try Types.mapCppOperatorNameEx(self.arena, raw_method, true, args.len)) orelse
             raw_method;
-        const ref_flags = self.param_is_ref.get(mdecl_id);
+        const ref_flags = self.param_is_ref.get(mdecl_id) orelse
+            (if (m_inner.len > 0)
+                try lookupMethodRefFlagsByRecv(self, ClangAst.getQualType(m_inner[0]), ClangAst.getDesugaredQualType(m_inner[0]), raw_method, args.len)
+            else
+                null);
         const ptr_flags = self.fn_param_is_ptr.get(mdecl_id);
         const vt_flags = self.fn_param_is_vtable.get(mdecl_id);
         const variadic_fixed = self.variadic_fn_fixed_params.get(mdecl_id);
@@ -1781,15 +1927,24 @@ pub fn emitMemberCallExpr(self: *CppTranslator, node: std.json.Value) anyerror!v
                         }
                         break :blk_mr m_inner[0];
                     } else m_inner[0];
-                    try Exprs.emitExpr(self, eff_mrecv);
-                    if (is_arrow) {
-                        const is_opt = AstUtils.exprProducesOptionalPtr(self, eff_mrecv);
-                        const is_many = AstUtils.isExprIndexedPtr(self, eff_mrecv) and !AstUtils.isNewArrayExpr(self, eff_mrecv);
-                        if (is_opt) try self.write(".?");
-                        if (is_many) try self.write("[0]");
-                        try self.print(".{s}(", .{try Types.escapeZigIdent(self.arena, zig_method)});
+                    if (is_arrow and AstUtils.isFixedArrayDecayExpr(eff_mrecv)) {
+                        // Fixed-size array decayed to pointer for `arr->method()` (e.g.
+                        // `step->beams_->heap()`): index element `[0]` directly on the array
+                        // instead of emitting a stray leading `&` that breaks `&arr->method()`.
+                        const arr_base = AstUtils.unwrapArrayToPointerDecay(eff_mrecv);
+                        try Exprs.emitExpr(self, arr_base);
+                        try self.print("[0].{s}(", .{try Types.escapeZigIdent(self.arena, zig_method)});
                     } else {
-                        try self.print(".{s}(", .{try Types.escapeZigIdent(self.arena, zig_method)});
+                        try Exprs.emitExpr(self, eff_mrecv);
+                        if (is_arrow) {
+                            const is_opt = AstUtils.exprProducesOptionalPtr(self, eff_mrecv);
+                            const is_many = AstUtils.isExprIndexedPtr(self, eff_mrecv) and !AstUtils.isNewArrayExpr(self, eff_mrecv);
+                            if (is_opt) try self.write(".?");
+                            if (is_many) try self.write("[0]");
+                            try self.print(".{s}(", .{try Types.escapeZigIdent(self.arena, zig_method)});
+                        } else {
+                            try self.print(".{s}(", .{try Types.escapeZigIdent(self.arena, zig_method)});
+                        }
                     }
                 }
             }
@@ -2352,15 +2507,7 @@ pub fn emitOperatorCallExpr(self: *CppTranslator, node: std.json.Value) anyerror
                     "";
                 if (AstUtils.isPrimitiveOrLiftedScalarExpr(inner[2]) or rhs_is_tparam or Types.isNumericZigType(rhs_zig_1c3) or std.mem.eql(u8, rhs_zig_1c3, "bool")) {
                     if (std.mem.eql(u8, sym, "/") and (lhs_is_tparam or rhs_is_tparam)) {
-                        const seq = self.next_blk_id;
-                        const lbl = try self.allocBlkLabel();
-                        try self.print("({s}: {{ const _da_{d} = ", .{ lbl, seq });
-                        try Exprs.emitExpr(self, inner[1]);
-                        try self.print("; const _db_{d} = ", .{seq});
-                        try Exprs.emitExpr(self, inner[2]);
-                        try self.print("; const _DT_{d} = @TypeOf(_da_{d}, _db_{d}); break :{s} if (@typeInfo(_DT_{d}) == .int and @typeInfo(_DT_{d}).int.signedness == .signed) @divTrunc(@as(_DT_{d}, _da_{d}), @as(_DT_{d}, _db_{d})) else @as(_DT_{d}, _da_{d}) / @as(_DT_{d}, _db_{d}); }})", .{
-                            seq, seq, seq, lbl, seq, seq, seq, seq, seq, seq, seq, seq, seq, seq,
-                        });
+                        try Exprs.emitDependentDiv(self, inner[1], inner[2]);
                         return;
                     }
                     if (std.mem.eql(u8, sym, "/") and Types.isSignedIntZigType(lhs_zig_1c3)) {
@@ -2372,9 +2519,19 @@ pub fn emitOperatorCallExpr(self: *CppTranslator, node: std.json.Value) anyerror
                         return;
                     }
                     try self.write("(");
-                    try Exprs.emitExpr(self, inner[1]);
-                    try self.print(" {s} ", .{sym});
-                    try Exprs.emitExpr(self, inner[2]);
+                    if (Types.isFloatZigType(lhs_zig_1c3) and rhs_is_tparam) {
+                        try Exprs.emitExpr(self, inner[1]);
+                        try self.print(" {s} ", .{sym});
+                        try Exprs.emitComptimeFloatConvert(self, lhs_zig_1c3, inner[2]);
+                    } else if (Types.isFloatZigType(rhs_zig_1c3) and lhs_is_tparam) {
+                        try Exprs.emitComptimeFloatConvert(self, rhs_zig_1c3, inner[1]);
+                        try self.print(" {s} ", .{sym});
+                        try Exprs.emitExpr(self, inner[2]);
+                    } else {
+                        try Exprs.emitExpr(self, inner[1]);
+                        try self.print(" {s} ", .{sym});
+                        try Exprs.emitExpr(self, inner[2]);
+                    }
                     try self.write(")");
                     return;
                 }
@@ -2749,15 +2906,42 @@ pub fn emitOperatorCallExpr(self: *CppTranslator, node: std.json.Value) anyerror
         }
         const sym = op_name["operator".len..];
         const is_cmp_assign = AstUtils.isCompoundAssignOpName(op_name);
+        const l_qt = Types.stripTypeQualifiers(ClangAst.getQualType(inner[1]));
+        const r_qt = Types.stripTypeQualifiers(ClangAst.getQualType(inner[2]));
+        const l_dqt = Types.stripTypeQualifiers(ClangAst.getDesugaredQualType(inner[1]));
+        const r_dqt = Types.stripTypeQualifiers(ClangAst.getDesugaredQualType(inner[2]));
+        const l_is_dep = Types.isDependentOrAutoType(l_qt) or self.known_template_param_names.contains(l_qt) or
+            std.mem.startsWith(u8, l_qt, "type-parameter-") or std.mem.startsWith(u8, l_dqt, "type-parameter-");
+        const r_is_dep = Types.isDependentOrAutoType(r_qt) or self.known_template_param_names.contains(r_qt) or
+            std.mem.startsWith(u8, r_qt, "type-parameter-") or std.mem.startsWith(u8, r_dqt, "type-parameter-");
+        const is_dep_binary = !is_cmp_assign and (l_is_dep or r_is_dep) and
+            (std.mem.eql(u8, sym, "+") or std.mem.eql(u8, sym, "-") or
+                std.mem.eql(u8, sym, "*") or std.mem.eql(u8, sym, "/") or
+                std.mem.eql(u8, sym, "%") or std.mem.eql(u8, sym, "&&") or
+                std.mem.eql(u8, sym, "||") or std.mem.eql(u8, sym, "==") or
+                std.mem.eql(u8, sym, "!=") or std.mem.eql(u8, sym, "<") or
+                std.mem.eql(u8, sym, "<=") or std.mem.eql(u8, sym, ">") or
+                std.mem.eql(u8, sym, ">="));
+        if (is_dep_binary) {
+            try Exprs.emitDependentBinaryOp(self, sym, inner[1], inner[2]);
+            return;
+        }
         if (!is_cmp_assign) try self.write("(");
+        const zig_sym: []const u8 = if (std.mem.eql(u8, sym, "&&"))
+            "and"
+        else if (std.mem.eql(u8, sym, "||"))
+            "or"
+        else
+            sym;
         try Exprs.emitExpr(self, inner[1]);
-        try self.print(" {s} ", .{sym});
+        try self.print(" {s} ", .{zig_sym});
         try Exprs.emitExpr(self, inner[2]);
         if (!is_cmp_assign) try self.write(")");
         return;
     }
     // Unary non-user operator fallback (`operator->`, `operator*`, `operator-`, etc.) —
-    // record demanded stub on external records so `-v` -> `v.neg()` compiles cleanly!
+    // record demanded stub on external records so `-v` -> `v.neg()` compiles cleanly,
+    // while using comptime-dispatched blocks for dependent unary operators (`-`, `~`, `!`, `+`)!
     if (std.mem.startsWith(u8, op_name, "operator") and inner.len == 2) {
         if (std.mem.eql(u8, op_name, "operator*")) {
             // Dereferencing a lifted `std::map` iterator as a value (`auto p = *it;`)
@@ -2770,10 +2954,22 @@ pub fn emitOperatorCallExpr(self: *CppTranslator, node: std.json.Value) anyerror
                 return;
             }
         }
+        const u_unw = AstUtils.unwrapCastsAndParens(inner[1]);
+        const u_qt_c = Types.stripTypeQualifiers(ClangAst.getQualType(inner[1]));
+        const u_dqt_c = Types.stripTypeQualifiers(ClangAst.getDesugaredQualType(inner[1]));
+        if (Types.isDependentOrAutoType(u_qt_c) or self.known_template_param_names.contains(u_qt_c) or
+            std.mem.startsWith(u8, u_qt_c, "type-parameter-") or std.mem.startsWith(u8, u_dqt_c, "type-parameter-"))
+        {
+            if (std.mem.eql(u8, op_name, "operator-") or std.mem.eql(u8, op_name, "operator~") or
+                std.mem.eql(u8, op_name, "operator!") or std.mem.eql(u8, op_name, "operator+"))
+            {
+                try Exprs.emitDependentUnaryOp(self, op_name["operator".len..], inner[1]);
+                return;
+            }
+        }
         if (try Types.mapCppOperatorNameEx(self.arena, op_name, true, 0)) |mapped_u_raw| {
             var mapped_u = mapped_u_raw;
             const op_u_ret_lval = ExternalDecls.isLvalueRefReturnCall(self, node, op_name);
-            const u_unw = AstUtils.unwrapCastsAndParens(inner[1]);
             const u_rk = (try ExternalDecls.resolveExternalRecordKey(self, ClangAst.getQualType(u_unw), ClangAst.getDesugaredQualType(u_unw))) orelse
                 try ExternalDecls.resolveExternalRecordKey(self, ClangAst.getQualType(inner[1]), ClangAst.getDesugaredQualType(inner[1]));
             if (u_rk) |rec_key| {
@@ -2953,14 +3149,60 @@ pub fn emitCallExpr(self: *CppTranslator, node: std.json.Value) anyerror!void {
         }
     }
 
+    // External C++ function template called with an explicit type template argument
+    // inside a template body (e.g. `saturate_cast<_Tp>(x)`, `clampCast<T>(x)`):
+    // Clang represents the callee as `UnresolvedLookupExpr` with a `TemplateArgument`
+    // child and `lookups[0].kind == "FunctionTemplateDecl"`. Lower to a generic Zig
+    // comptime function `fn(comptime _T0: type, _a0: anytype, ...) _T0`!
+    if (!is_user_decl and std.mem.eql(u8, ClangAst.getKind(callee_expr), "UnresolvedLookupExpr")) {
+        const u_in = ClangAst.getInner(callee_expr);
+        const lookups = ClangAst.getLookups(callee_expr);
+        const is_fn_tpl_lookup = lookups.len > 0 and
+            std.mem.eql(u8, ClangAst.getKind(lookups[0]), "FunctionTemplateDecl") and
+            !self.user_decl_ids.contains(ClangAst.getId(lookups[0]));
+        if (is_fn_tpl_lookup and u_in.len == 1 and std.mem.eql(u8, ClangAst.getKind(u_in[0]), "TemplateArgument")) {
+            const targ_qt = ClangAst.getQualType(u_in[0]);
+            const raw_uname = ClangAst.getStr(callee_expr, "name") orelse "";
+            if (targ_qt.len > 0 and raw_uname.len > 0) {
+                const zig_targ = try Types.translateType(self, targ_qt, false);
+                const gen_name = try ExternalDecls.demandExternalGenericFn(self, raw_uname, args.len);
+                try self.print("{s}({s}", .{ try Types.escapeZigIdent(self.arena, gen_name), zig_targ });
+                for (args) |arg| {
+                    try self.write(", ");
+                    try Exprs.emitExpr(self, arg);
+                }
+                try self.write(")");
+                return;
+            }
+        }
+    }
+
+    // Dependent member call inside a class template (`r.contains(*this)`):
+    // recover `ref_flags` from the primary class template's indexed method signatures!
+    var dep_ref_flags = ref_flags;
+    if (dep_ref_flags == null and std.mem.eql(u8, ClangAst.getKind(callee_expr), "CXXDependentScopeMemberExpr")) {
+        const dep_mname = ClangAst.getStr(callee_expr, "member") orelse ClangAst.getStr(callee_expr, "name") orelse "";
+        const dep_in = ClangAst.getInner(callee_expr);
+        if (dep_in.len > 0 and dep_mname.len > 0) {
+            dep_ref_flags = try lookupMethodRefFlagsByRecv(
+                self,
+                ClangAst.getQualType(dep_in[0]),
+                ClangAst.getDesugaredQualType(dep_in[0]),
+                dep_mname,
+                args.len,
+            );
+        }
+    }
+
     const is_extern_call = !is_user_decl or (callee_id != null and !self.decl_zig_names.contains(callee_id.?));
     const callee_returns_err = callee_id != null and self.fn_returns_error.contains(callee_id.?);
     if (callee_returns_err and self.current_fn_can_try) try self.write("try ");
     // Thread concrete `CallExpr` return type & argument count into `emitDeclRef` ->
-    // `demandExternalCppFunc` so external function templates (`MakeRetain<T>`,
-    // `std::get<T>`) and overloaded header functions get exact Zig stubs!
+    // `demandExternalCppFunc` and `CXXDependentScopeMemberExpr` -> `recordDemandedExtMember`
+    // so external function templates and inherited external base template methods get exact Zig stubs!
     const prev_call_ctx = self.active_call_ctx;
-    if (!is_user_decl and std.mem.eql(u8, ClangAst.getKind(callee_expr), "DeclRefExpr")) {
+    const is_dep_member_callee = std.mem.eql(u8, ClangAst.getKind(callee_expr), "CXXDependentScopeMemberExpr");
+    if ((!is_user_decl and std.mem.eql(u8, ClangAst.getKind(callee_expr), "DeclRefExpr")) or is_dep_member_callee) {
         self.active_call_ctx = .{
             .ret_qt = ClangAst.getQualType(node),
             .ret_dqt = ClangAst.getDesugaredQualType(node),
@@ -2997,7 +3239,7 @@ pub fn emitCallExpr(self: *CppTranslator, node: std.json.Value) anyerror!void {
         break :blk_cv null;
     } else null;
     try self.write("(");
-    try emitCallArgListEx(self, args, ref_flags, ptr_flags, vt_flags, variadic_fixed, c_variadic_fixed, is_extern_call, callee_id);
+    try emitCallArgListEx(self, args, dep_ref_flags, ptr_flags, vt_flags, variadic_fixed, c_variadic_fixed, is_extern_call, callee_id);
     try self.write(")");
     if (callee_returns_err and !self.current_fn_can_try) try self.write(" catch unreachable");
     if (ExternalDecls.isLvalueRefReturnCall(self, node, AstUtils.findCalleeName(callee_expr) orelse "")) {
@@ -3141,6 +3383,8 @@ fn emitCallArgListEx(
         } else if (is_ptr and !param_is_indexed_ptr and
             (AstUtils.isExprIndexedPtr(self, arg) or AstUtils.isPtrArithExpr(arg) or AstUtils.isFixedArrayDecayExpr(arg)) and
             !AstUtils.isNullLiteralExpr(arg) and
+            !Types.isVaListType(ClangAst.getQualType(arg)) and
+            !Types.isVaListType(ClangAst.getQualType(AstUtils.unwrapArrayToPointerDecay(arg))) and
             !Types.isConstCharPtrType(ClangAst.getDesugaredQualType(arg)) and
             !Types.isConstWCharPtrType(ClangAst.getDesugaredQualType(arg)) and
             (!is_extern_c_call or (ptr_flags != null and idx < ptr_flags.?.len and ptr_flags.?[idx])))

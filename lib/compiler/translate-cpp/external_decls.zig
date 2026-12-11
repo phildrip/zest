@@ -488,7 +488,39 @@ pub fn emitAutoExterns(self: *CppTranslator, dst: *std.ArrayList(u8)) !void {
     var extern_decls_buf: std.ArrayList(u8) = .empty;
     for (self.auto_extern_vars_list.items) |v| {
         const zig_ty = try Types.translateType(self, v.qual_type, false);
-        const line = try self.arena.print("extern \"c\" var {s}: {s};\n", .{ try Types.escapeZigIdent(self.arena, v.name), zig_ty });
+        const line = if (v.const_value) |cv| blk: {
+            const esc_name = try Types.escapeZigIdent(self.arena, v.name);
+            if (Types.zigIntInfo(zig_ty)) |int_info| {
+                const fits = fits_blk: {
+                    const parsed = std.fmt.parseInt(i128, cv, 10) catch break :fits_blk false;
+                    if (int_info.is_unsigned) {
+                        if (parsed < 0) break :fits_blk false;
+                        if (int_info.bits >= 127) break :fits_blk true;
+                        break :fits_blk parsed <= (@as(i128, 1) << @intCast(int_info.bits)) - 1;
+                    } else {
+                        if (int_info.bits >= 128) break :fits_blk true;
+                        const half: i128 = @as(i128, 1) << @intCast(int_info.bits - 1);
+                        break :fits_blk parsed >= -half and parsed <= half - 1;
+                    }
+                };
+                if (!fits) {
+                    // C++ negative or narrowing integer constants initialized into
+                    // `constexpr` vars (`static_cast<uint8_t>(-1000)`, `static_cast<int8_t>(0xFF)`)
+                    // wrap modulo 2^N via two's complement truncation in Zig.
+                    if (int_info.is_unsigned) {
+                        break :blk try self.arena.print(
+                            "pub const {0s}: {1s} = @as({1s}, @truncate(@as(u128, @bitCast(@as(i128, {2s})))));\n",
+                            .{ esc_name, zig_ty, cv },
+                        );
+                    }
+                    break :blk try self.arena.print(
+                        "pub const {0s}: {1s} = @as({1s}, @bitCast(@as(@Int(.unsigned, @bitSizeOf({1s})), @truncate(@as(u128, @bitCast(@as(i128, {2s})))))));\n",
+                        .{ esc_name, zig_ty, cv },
+                    );
+                }
+            }
+            break :blk try self.arena.print("pub const {s}: {s} = {s};\n", .{ esc_name, zig_ty, cv });
+        } else try self.arena.print("extern \"c\" var {s}: {s};\n", .{ try Types.escapeZigIdent(self.arena, v.name), zig_ty });
         try extern_decls_buf.appendSlice(self.arena, line);
     }
     for (self.auto_extern_fns_list.items) |f| {
@@ -710,9 +742,9 @@ pub fn emitAutoExterns(self: *CppTranslator, dst: *std.ArrayList(u8)) !void {
                 }
             }
             var body_buf: std.ArrayList(u8) = .empty;
-            const is_ext_compat = try renderExtRecordBody(tr, full_path, false, &body_buf, depth + 1, &nested_names);
+            const br = try renderExtRecordBody(tr, full_path, false, &body_buf, depth + 1, &nested_names);
             for (0..depth) |_| try out.appendSlice(arena, "    ");
-            const struct_kw: []const u8 = if (is_ext_compat) "extern struct" else "struct";
+            const struct_kw: []const u8 = if (br.is_ext_compat) "extern struct" else "struct";
             const hdr = try arena.print("pub const {s} = {s} {{\n", .{ try Types.escapeZigIdent(arena, node.name), struct_kw });
             try out.appendSlice(arena, hdr);
             if (body_buf.items.len > 0) {
@@ -838,7 +870,8 @@ fn renderDemandedExternal(
             }
             try buf.appendSlice(self.arena, ") type {\n");
             var body_buf: std.ArrayList(u8) = .empty;
-            const is_ext_compat = try renderExtRecordBody(self, item.emit_path, true, &body_buf, 2, null);
+            const br = try renderExtRecordBody(self, item.emit_path, true, &body_buf, 2, null);
+            const is_ext_compat = br.is_ext_compat;
             for (0..arity) |idx| {
                 const pname = try self.arena.print("_P{d}", .{idx});
                 if (!AstUtils.containsIdentToken(body_buf.items, pname)) {
@@ -940,6 +973,20 @@ fn renderDemandedExternal(
                 }
             }
             var buf: std.ArrayList(u8) = .empty;
+            if (item.is_generic_ret_param) {
+                try buf.appendSlice(self.arena, try self.arena.print("pub fn {s}(comptime _T0: type", .{escaped_leaf}));
+                for (0..param_count) |idx| {
+                    try buf.appendSlice(self.arena, try self.arena.print(", _a{d}: anytype", .{idx}));
+                }
+                try buf.appendSlice(self.arena, ") _T0 {\n");
+                for (0..param_count) |idx| {
+                    try buf.appendSlice(self.arena, try self.arena.print("    _ = _a{d};\n", .{idx}));
+                }
+                self.uses_default_init = true;
+                try buf.appendSlice(self.arena, "    if (@inComptime()) return zestDefaultInit(_T0);\n");
+                try buf.appendSlice(self.arena, "    @panic(\"external C++ function template\");\n}\n");
+                return try buf.toOwnedSlice(self.arena);
+            }
             try buf.appendSlice(self.arena, try self.arena.print("pub fn {s}(", .{escaped_leaf}));
             for (0..param_count) |idx| {
                 if (idx > 0) try buf.appendSlice(self.arena, ", ");
@@ -1038,14 +1085,28 @@ fn renderDemandedExternal(
                     const int_ty = Types.inferIntTypeForConstStr(val_s);
                     return try self.arena.print("pub const {s}: {s} = {s};\n", .{ escaped_leaf, int_ty, val_s });
                 } else if (sym.kind == .record and sym.is_union) {
+                    var ubody: std.ArrayList(u8) = .empty;
+                    const ur = try renderExtRecordBody(self, item.emit_path, false, &ubody, 1, null);
+                    if (ubody.items.len > 0) {
+                        const union_kw: []const u8 = if (ur.is_ext_compat) "extern union" else "union";
+                        // Zig forbids 0-field `extern union` / `union`: when only methods or
+                        // ctors were demanded on an external union, prepend a fallback `_raw: u8` field.
+                        const pad_field: []const u8 = if (ur.field_count == 0) "    _raw: u8,\n" else "";
+                        return try self.arena.print("pub const {s} = {s} {{\n{s}{s}}};\n", .{
+                            escaped_leaf,
+                            union_kw,
+                            pad_field,
+                            ubody.items,
+                        });
+                    }
                     return try self.arena.print("pub const {s} = extern union {{ _raw: u8 }};\n", .{escaped_leaf});
                 }
             }
             if (item.kind == .value_type) {
                 var body_buf: std.ArrayList(u8) = .empty;
-                const is_ext_compat = try renderExtRecordBody(self, item.emit_path, false, &body_buf, 1, null);
+                const br = try renderExtRecordBody(self, item.emit_path, false, &body_buf, 1, null);
                 if (body_buf.items.len > 0) {
-                    const struct_kw: []const u8 = if (is_ext_compat) "extern struct" else "struct";
+                    const struct_kw: []const u8 = if (br.is_ext_compat) "extern struct" else "struct";
                     return try self.arena.print("pub const {s} = {s} {{\n{s}}};\n", .{
                         escaped_leaf,
                         struct_kw,
@@ -1074,6 +1135,16 @@ pub fn resolveExternalRecordKey(
     raw_qt: []const u8,
     raw_dqt: []const u8,
 ) !?[]const u8 {
+    return try resolveExternalRecordKeyDepth(self, raw_qt, raw_dqt, 0);
+}
+
+fn resolveExternalRecordKeyDepth(
+    self: *CppTranslator,
+    raw_qt: []const u8,
+    raw_dqt: []const u8,
+    depth: usize,
+) anyerror!?[]const u8 {
+    if (depth > 8) return null;
     if (self.options.auto_imports) return null;
     const qt_trim = std.mem.trim(u8, raw_qt, " \t");
     const dqt_trim = std.mem.trim(u8, raw_dqt, " \t");
@@ -1085,6 +1156,7 @@ pub fn resolveExternalRecordKey(
     // `CJBig2_Image`, `CJBig2_GRDProc`)!
     const prefer_dqt = dqt_trim.len > 0 and (qt_trim.len == 0 or
         Types.shouldPreferDesugaredType(qt_trim, dqt_trim) or
+        shouldPreferDesugaredReturnType(self, qt_trim, dqt_trim) or
         std.mem.find(u8, qt_trim, "value_type") != null or
         std.mem.find(u8, qt_trim, "reference") != null or
         std.mem.find(u8, qt_trim, "pointer") != null or
@@ -1093,11 +1165,12 @@ pub fn resolveExternalRecordKey(
     var s = if (prefer_dqt) dqt_trim else qt_trim;
     if (s.len == 0) return null;
 
-    // Peel pointers, references, leading/trailing const, and C++ elaborators
-    // in a loop so every qualifier order (`const class ELIST_LINK *`,
-    // `LinkNode *const`, `class ELIST_LINK const &`) reduces cleanly to `ELIST_LINK`.
+    // Peel pointers, references, fixed array dims (`ExtHeap[60]`), leading/trailing
+    // const, and C++ elaborators in a loop so every qualifier order (`const class ELIST_LINK *`,
+    // `LinkNode *const`, `class ELIST_LINK const &`, `RecodeHeap[60]`) reduces cleanly.
     while (s.len > 0) {
         const before = s;
+        s = Types.stripFixedArrayDims(s);
         s = Types.stripTrailingPtrCvQuals(s);
         if (std.mem.endsWith(u8, s, "*") or std.mem.endsWith(u8, s, "&")) {
             s = std.mem.trimEnd(u8, s[0 .. s.len - 1], " \t");
@@ -1117,6 +1190,7 @@ pub fn resolveExternalRecordKey(
     // ARE resolved to their sanitized identifier so field accesses (`flags_.s`,
     // `flags_.c`) synthesize cleanly on the stub type!
     if (Types.isAnonymousEnumQualType(s) or
+        Types.isDependentOrAutoType(s) or
         std.mem.eql(u8, s, "testing::Test") or
         std.mem.startsWith(u8, s, "testing::TestWithParam<") or
         self.known_template_param_names.contains(s))
@@ -1146,7 +1220,7 @@ pub fn resolveExternalRecordKey(
         var pit = Types.splitTopLevelCommas(sp_inner);
         const first_arg = std.mem.trim(u8, pit.next() orelse sp_inner, " \t");
         if (first_arg.len > 0 and !std.mem.endsWith(u8, first_arg, "[]")) {
-            return try resolveExternalRecordKey(self, first_arg, "");
+            return try resolveExternalRecordKeyDepth(self, first_arg, "", depth + 1);
         }
         return null;
     }
@@ -1183,10 +1257,20 @@ pub fn resolveExternalRecordKey(
             const stripped_base = self.stripCurrentNamespace(raw_base);
             if (self.class_templates.get(raw_base) orelse self.class_templates.get(stripped_base)) |info| {
                 if (self.user_emitted_templates.contains(info.name)) return null;
-                const emit_tpl_path = if (std.mem.find(u8, stripped_base, "::") != null)
-                    try std.mem.replaceOwned(u8, self.arena, stripped_base, "::", ".")
+                // Keep canonical namespace-qualified emit path (`ns.Tpl`) WITHOUT
+                // stripping `current_ns`, so overloads invoked both inside and outside
+                // `namespace ns` share ONE `record_key` and disambiguate cleanly.
+                const tpl_sym_opt = self.ext_sym_by_qual.get(raw_base) orelse
+                    self.ext_sym_by_name.get(Types.bareNameAfterColons(raw_base));
+                const emit_tpl_path = if (std.mem.find(u8, raw_base, "::") != null)
+                    try std.mem.replaceOwned(u8, self.arena, raw_base, "::", ".")
+                else if (tpl_sym_opt != null and tpl_sym_opt.?.ns_prefix.len > 0)
+                    try self.arena.print("{s}.{s}", .{
+                        try std.mem.replaceOwned(u8, self.arena, tpl_sym_opt.?.ns_prefix, "::", "."),
+                        raw_base,
+                    })
                 else
-                    stripped_base;
+                    raw_base;
                 // Count template args for demandExternalTemplate in case it hasn't been queued yet.
                 var arg_cnt: usize = 0;
                 var ait = Types.splitTopLevelCommas(s[lt + 1 .. s.len - 1]);
@@ -1260,7 +1344,27 @@ pub fn resolveExternalRecordKey(
         {
             return null;
         }
+        // Only fall back to bare `user_type_alias_targets` lookup when `cur_cpp` is
+        // itself unqualified, so a namespace-qualified external type (`ext::ExtType`)
+        // never collides with an unrelated local/nested alias (`struct S { using ExtType = ...; }`).
+        const alias_opt = self.user_type_alias_targets.get(cur_cpp) orelse
+            (if (std.mem.find(u8, cur_cpp, "::") == null) self.user_type_alias_targets.get(bare) else null);
+        if (alias_opt) |alias_target| {
+            // Follow user-defined type aliases (`using TopPair = ExtTemplate<...>;`,
+            // `using extns::NodeHeap = ExtHeap<NodePair>;`) so constructors/methods
+            // called through the alias synthesize on the real underlying external type.
+            const peeled_next = Types.stripTypeQualifiers(Types.stripFixedArrayDims(alias_target));
+            if (peeled_next.len > 0 and !std.mem.eql(u8, peeled_next, cur_cpp) and !std.mem.eql(u8, peeled_next, bare)) {
+                return try resolveExternalRecordKeyDepth(self, alias_target, "", depth + 1);
+            }
+        }
         if (std.mem.find(u8, cur_cpp, "::") == null and self.user_type_names.contains(cur_cpp)) {
+            if (dqt_trim.len > 0) {
+                const peeled_next = Types.stripTypeQualifiers(Types.stripFixedArrayDims(dqt_trim));
+                if (peeled_next.len > 0 and !std.mem.eql(u8, peeled_next, cur_cpp)) {
+                    return try resolveExternalRecordKeyDepth(self, dqt_trim, "", depth + 1);
+                }
+            }
             return null;
         }
         // Check if this typedef resolves to an external template or underlying struct.
@@ -1298,7 +1402,7 @@ pub fn resolveExternalRecordKey(
                     // If typedef targets a class template (`WideStringView = StringViewTemplate<wchar_t>`),
                     // resolve onto that template!
                     if (std.mem.findScalar(u8, next_clean, '<') != null) {
-                        return try resolveExternalRecordKey(self, next_clean, "");
+                        return try resolveExternalRecordKeyDepth(self, next_clean, "", depth + 1);
                     }
                     cur_cpp = next_clean;
                     continue;
@@ -1338,6 +1442,38 @@ fn canonicalizeExternalEmitPath(
 /// sites (`ExtOver::set(int)` vs `ExtOver::set(int, int)`), deterministically
 /// disambiguates overloads by arity (`set`, `set_2`, `set_3`, ...) and returns
 /// that exact Zig name so both the call site and the synthesized stub agree!
+/// Ensures an external record/template `record_key` emits at least one field
+/// (preferring its first indexed header field when available, else a 1-byte
+/// `_zest_pad: u8` matching C++'s `sizeof >= 1` rule). Prevents Zig from treating
+/// `&ext_val` inside `reinterpret_cast<T&>(ext_val)` as a zero-sized comptime pointer.
+pub fn ensureExternalRecordNonEmpty(self: *CppTranslator, record_key: []const u8) !void {
+    if (self.demanded_ext_members.get(record_key)) |list| {
+        for (list.items) |m| {
+            if (m.kind == .field) return;
+        }
+    }
+    const leaf = if (std.mem.findScalarLast(u8, record_key, '.')) |dp|
+        record_key[dp + 1 ..]
+    else
+        record_key;
+    if (self.ext_sym_by_name.get(leaf)) |sym| {
+        if (sym.fields.len > 0) {
+            _ = try recordDemandedExtMember(self, record_key, .{
+                .name = sym.fields[0].name,
+                .kind = .field,
+                .qual_type = sym.fields[0].qual_type,
+                .desugared_qual_type = sym.fields[0].desugared_qual_type,
+            });
+            return;
+        }
+    }
+    _ = try recordDemandedExtMember(self, record_key, .{
+        .name = "_zest_pad",
+        .kind = .field,
+        .qual_type = "unsigned char",
+    });
+}
+
 pub fn recordDemandedExtMember(
     self: *CppTranslator,
     record_key: []const u8,
@@ -1483,7 +1619,10 @@ fn resolveExtMemberTypedefQualType(
         if (std.mem.eql(u8, td.name, bare_inner)) {
             const target = if (td.desugared_qual_type.len > 0) td.desugared_qual_type else td.qual_type;
             if (target.len == 0 or std.mem.eql(u8, target, bare_inner)) return null;
-            return try rewrapPtrRefQuals(self, raw_qt, target);
+            // Follow multi-hop member typedef chains within the same template
+            // (e.g. `using CharType = T; using const_iterator = const CharType*;`).
+            const chained = (try resolveExtMemberTypedefQualType(self, record_key, target, depth + 1)) orelse target;
+            return try rewrapPtrRefQuals(self, raw_qt, chained);
         }
     }
     for (sym.base_names) |bname| {
@@ -1558,12 +1697,24 @@ pub fn inferTemplateReturnParam(
     ret_qt: []const u8,
     ret_dqt: []const u8,
 ) !TemplateRetParamMatch {
-    const src = if (std.mem.findScalar(u8, recv_dqt, '<') != null)
-        recv_dqt
-    else if (std.mem.findScalar(u8, recv_qt, '<') != null)
-        recv_qt
-    else
+    const src = blk_src: {
+        if (std.mem.findScalar(u8, recv_dqt, '<') != null) break :blk_src recv_dqt;
+        if (std.mem.findScalar(u8, recv_qt, '<') != null) break :blk_src recv_qt;
+        // Follow user/external typedef aliases (e.g. `NodeHeap*` -> `ExtHeap<NodePair>`)
+        // so calls through an alias still infer `_P{idx}` instead of conflicting!
+        const peeled = Types.stripTypeQualifiers(Types.stripPtrRefQuals(Types.stripFixedArrayDims(recv_qt)));
+        const bare_p = Types.bareNameAfterColons(peeled);
+        if (self.user_type_alias_targets.get(peeled) orelse self.user_type_alias_targets.get(bare_p)) |ut| {
+            if (std.mem.findScalar(u8, ut, '<') != null) break :blk_src ut;
+        }
+        if (self.ext_sym_by_qual.get(peeled) orelse self.ext_sym_by_name.get(bare_p)) |es| {
+            if (es.kind == .typedef) {
+                if (std.mem.findScalar(u8, es.desugared_qual_type, '<') != null) break :blk_src es.desugared_qual_type;
+                if (std.mem.findScalar(u8, es.qual_type, '<') != null) break :blk_src es.qual_type;
+            }
+        }
         return .{};
+    };
     var s = std.mem.trim(u8, src, " \t");
     while (s.len > 0) {
         const before = s;
@@ -1582,20 +1733,28 @@ pub fn inferTemplateReturnParam(
 
     var eff_ret = if (ret_dqt.len > 0) ret_dqt else ret_qt;
     if (eff_ret.len == 0 or std.mem.eql(u8, eff_ret, "void")) return .{};
-    const ret_is_ptr = Types.isPointerType(eff_ret) or Types.isPointerType(ret_qt);
-    const ret_is_const = Types.isConstPointee(eff_ret) or Types.isConstPointee(ret_qt);
+    var ret_is_ptr = Types.isPointerType(eff_ret) or Types.isPointerType(ret_qt);
+    var ret_is_const = Types.isConstPointee(eff_ret) or Types.isConstPointee(ret_qt);
 
     // When Clang omits `desugaredQualType` on a pointer-to-member-typedef return
-    // (e.g. `const ElemType *` where `using ElemType = T;`), look up `ElemType`
-    // directly in the external class template's indexed `member_typedefs` and
-    // match against `template_params`!
+    // (e.g. `const ElemType *` where `using ElemType = T;`, or multi-hop
+    // `using CharType = T; using const_iterator = const CharType *;`), look up
+    // in the external class template's indexed `member_typedefs`, preserving
+    // pointer/const qualifiers introduced by the resolved typedef target!
     const leaf = if (std.mem.findScalarLast(u8, record_key, '.')) |dp|
         record_key[dp + 1 ..]
     else
         record_key;
     if (self.ext_sym_by_name.get(leaf)) |sym| {
         if (sym.is_class_template) {
-            if (try resolveExtMemberTypedefQualType(self, record_key, ret_qt, 0)) |resolved_td| {
+            const td_cand = (try resolveExtMemberTypedefQualType(self, record_key, ret_qt, 0)) orelse
+                (if (ret_dqt.len > 0 and !std.mem.eql(u8, ret_dqt, ret_qt))
+                    try resolveExtMemberTypedefQualType(self, record_key, ret_dqt, 0)
+                else
+                    null);
+            if (td_cand) |resolved_td| {
+                const td_is_ptr = ret_is_ptr or Types.isPointerType(resolved_td);
+                const td_is_const = ret_is_const or Types.isConstPointee(resolved_td);
                 const td_inner = Types.stripTypeQualifiers(Types.stripPtrRefQuals(resolved_td));
                 for (sym.template_params, 0..) |tp, pidx| {
                     if (tp.name.len > 0 and std.mem.eql(u8, td_inner, tp.name)) {
@@ -1613,9 +1772,9 @@ pub fn inferTemplateReturnParam(
                         const conc_is_char = std.mem.eql(u8, conc_arg, "char") or std.mem.eql(u8, conc_arg, "wchar_t");
                         return .{
                             .param_idx = pidx,
-                            .is_ptr = ret_is_ptr,
-                            .is_const = ret_is_const,
-                            .is_cstr = ret_is_ptr and ret_is_const and conc_is_char,
+                            .is_ptr = td_is_ptr,
+                            .is_const = td_is_const,
+                            .is_cstr = td_is_ptr and td_is_const and conc_is_char,
                         };
                     }
                 }
@@ -1623,23 +1782,42 @@ pub fn inferTemplateReturnParam(
                 // not actually desugar `ret_qt` (remember `ClangAst.getDesugaredQualType`
                 // falls back to `qualType` when `desugaredQualType` is absent — never
                 // clobber a genuinely desugared `unsigned int` with `std::make_unsigned<T>`!).
-                if (ret_dqt.len == 0 or std.mem.eql(u8, ret_dqt, ret_qt)) eff_ret = resolved_td;
+                if (ret_dqt.len == 0 or std.mem.eql(u8, ret_dqt, ret_qt)) {
+                    eff_ret = resolved_td;
+                    ret_is_ptr = td_is_ptr;
+                    ret_is_const = td_is_const;
+                }
             }
         }
     }
 
     const ret_is_cstr = ret_is_ptr and ret_is_const and
         (Types.isConstCharPtrType(eff_ret) or Types.isConstWCharPtrType(eff_ret));
-    const ret_inner = Types.stripTypeQualifiers(Types.stripPtrRefQuals(eff_ret));
+    var ret_inner = Types.stripTypeQualifiers(Types.stripPtrRefQuals(eff_ret));
+    if (std.mem.findScalar(u8, ret_inner, '<') == null) {
+        const bare_ri = Types.bareNameAfterColons(ret_inner);
+        if (self.user_type_alias_targets.get(ret_inner) orelse self.user_type_alias_targets.get(bare_ri)) |ut| {
+            ret_inner = Types.stripTypeQualifiers(Types.stripPtrRefQuals(ut));
+        }
+    }
     const ret_prim = Types.mapPrimitiveType(ret_inner);
+    const ret_norm = try stripNsPrefixesForTemplateMatch(self.arena, ret_inner);
 
     var it = Types.splitTopLevelCommas(args_inner);
     var idx: usize = 0;
     while (it.next()) |raw_arg| : (idx += 1) {
-        const arg_clean = Types.stripTypeQualifiers(std.mem.trim(u8, raw_arg, " \t"));
+        var arg_clean = Types.stripTypeQualifiers(std.mem.trim(u8, raw_arg, " \t"));
         if (arg_clean.len == 0) continue;
+        if (std.mem.findScalar(u8, arg_clean, '<') == null) {
+            const bare_ac = Types.bareNameAfterColons(arg_clean);
+            if (self.user_type_alias_targets.get(arg_clean) orelse self.user_type_alias_targets.get(bare_ac)) |ut| {
+                arg_clean = Types.stripTypeQualifiers(Types.stripPtrRefQuals(ut));
+            }
+        }
         const arg_prim = Types.mapPrimitiveType(arg_clean);
+        const arg_norm = try stripNsPrefixesForTemplateMatch(self.arena, arg_clean);
         const matched = std.mem.eql(u8, arg_clean, ret_inner) or
+            std.mem.eql(u8, arg_norm, ret_norm) or
             (ret_prim != null and arg_prim != null and std.mem.eql(u8, ret_prim.?, arg_prim.?));
         if (matched) {
             return .{
@@ -1669,9 +1847,55 @@ pub fn inferTemplateReturnParam(
     return .{};
 }
 
+/// Strips C++ namespace qualifiers (`ns::`, `a::b::`) and `class `/`struct `
+/// elaborators across an entire type spelling (including nested template args)
+/// so `ns::Pair<double, ns::Node>` matches `Pair<double, Node>` when inferring
+/// whether an external template method returns `_P{idx}`.
+fn stripNsPrefixesForTemplateMatch(arena: std.mem.Allocator, s: []const u8) ![]const u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < s.len) {
+        // Skip `class ` / `struct ` / `typename ` elaborators at token boundaries.
+        const at_boundary = i == 0 or !(std.ascii.isAlphanumeric(s[i - 1]) or s[i - 1] == '_');
+        if (at_boundary) {
+            if (std.mem.startsWith(u8, s[i..], "class ")) {
+                i += "class ".len;
+                continue;
+            }
+            if (std.mem.startsWith(u8, s[i..], "struct ")) {
+                i += "struct ".len;
+                continue;
+            }
+            if (std.mem.startsWith(u8, s[i..], "typename ")) {
+                i += "typename ".len;
+                continue;
+            }
+        }
+        // Skip any identifier immediately followed by `::` (namespace/scope prefix).
+        if (std.ascii.isAlphabetic(s[i]) or s[i] == '_') {
+            var j = i + 1;
+            while (j < s.len and (std.ascii.isAlphanumeric(s[j]) or s[j] == '_')) : (j += 1) {}
+            if (j + 1 < s.len and s[j] == ':' and s[j + 1] == ':') {
+                i = j + 2;
+                continue;
+            }
+            try buf.appendSlice(arena, s[i..j]);
+            i = j;
+            continue;
+        }
+        if (s[i] == ' ' or s[i] == '\t') {
+            i += 1;
+            continue;
+        }
+        try buf.append(arena, s[i]);
+        i += 1;
+    }
+    return try buf.toOwnedSlice(arena);
+}
+
 /// Looks up the real `FieldDecl` qualType for `field_name` on external symbol
 /// `record_key` (walking `base_names` up to depth 4 for inherited fields).
-fn findExternalFieldQualType(
+pub fn findExternalFieldQualType(
     self: *const CppTranslator,
     record_key: []const u8,
     field_name: []const u8,
@@ -1688,17 +1912,68 @@ fn findExternalFieldQualType(
     }
     for (sym.base_names) |bname| {
         const clean_b = Types.stripTypeQualifiers(bname);
-        const bare_b = Types.bareNameAfterColons(clean_b);
+        const base_no_tpl = if (Types.findMatchingOpenAngle(clean_b)) |lt|
+            std.mem.trim(u8, clean_b[0..lt], " \t")
+        else
+            clean_b;
+        const bare_b = Types.bareNameAfterColons(base_no_tpl);
         if (findExternalFieldQualType(self, bare_b, field_name, depth + 1)) |bf| return bf;
     }
     return null;
 }
 
+const ExtRecordBodyResult = struct {
+    is_ext_compat: bool = true,
+    field_count: usize = 0,
+};
+
+/// Substitutes integral non-type template parameter identifiers (`m`, `n`, `N`)
+/// in a C++ fixed-array bracket expression (`m * n`, `N`) with their Zig `_P{idx}`
+/// names, returning `null` if any identifier token is unknown or expression is empty.
+fn substituteTemplateArrayDimExpr(
+    arena: std.mem.Allocator,
+    dim_expr: []const u8,
+    template_params: []const ClangAst.ExternalTemplateParam,
+) !?[]const u8 {
+    const s = std.mem.trim(u8, dim_expr, " \t");
+    if (s.len == 0) return null;
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    var saw_any = false;
+    while (i < s.len) {
+        const ch = s[i];
+        if (std.ascii.isAlphabetic(ch) or ch == '_') {
+            const start = i;
+            i += 1;
+            while (i < s.len and (std.ascii.isAlphanumeric(s[i]) or s[i] == '_')) : (i += 1) {}
+            const tok = s[start..i];
+            var found_idx: ?usize = null;
+            for (template_params, 0..) |tp, pidx| {
+                if (tp.is_non_type and tp.is_integral and tp.name.len > 0 and std.mem.eql(u8, tp.name, tok)) {
+                    found_idx = pidx;
+                    break;
+                }
+            }
+            const idx = found_idx orelse return null;
+            try out.appendSlice(arena, try arena.print("_P{d}", .{idx}));
+            saw_any = true;
+        } else if (std.ascii.isDigit(ch) or ch == ' ' or ch == '\t' or
+            ch == '+' or ch == '-' or ch == '*' or ch == '/' or ch == '(' or ch == ')')
+        {
+            try out.append(arena, ch);
+            i += 1;
+        } else {
+            return null;
+        }
+    }
+    if (!saw_any) return null;
+    return try out.toOwnedSlice(arena);
+}
+
 /// Renders all demanded fields, `const Self = @This();`, constructors (`init`),
 /// and methods for external record/template `record_key` into `out_buf`.
-/// Returns `true` when every emitted field is Zig `extern struct`-compatible
-/// (so C ABI structs stay `extern struct`), or `false` when any field uses a
-/// Zig-only type (slice, `ArrayListUnmanaged`, etc.), requiring plain `struct`.
+/// Returns `{ .is_ext_compat, .field_count }` so callers choose `extern struct` /
+/// `extern union` vs plain `struct` / `union` and never emit illegal 0-field unions.
 fn renderExtRecordBody(
     self: *CppTranslator,
     record_key: []const u8,
@@ -1706,15 +1981,15 @@ fn renderExtRecordBody(
     out_buf: *std.ArrayList(u8),
     indent_depth: usize,
     skip_names: ?*const std.StringHashMapUnmanaged(void),
-) !bool {
+) !ExtRecordBodyResult {
     const list_opt = self.demanded_ext_members.get(record_key) orelse blk: {
         if (std.mem.findScalarLast(u8, record_key, '.')) |dp| {
             break :blk self.demanded_ext_members.get(record_key[dp + 1 ..]);
         }
         break :blk null;
     };
-    const members = if (list_opt) |l| l.items else return true;
-    if (members.len == 0) return true;
+    const members = if (list_opt) |l| l.items else return .{};
+    if (members.len == 0) return .{};
 
     const dot_pos = std.mem.findScalarLast(u8, record_key, '.');
     const parent_ns_dot = if (dot_pos) |dp| record_key[0..dp] else "";
@@ -1722,6 +1997,7 @@ fn renderExtRecordBody(
     const ext_sym = self.ext_sym_by_name.get(leaf);
 
     var is_ext_compat = true;
+    var emitted_field_count: usize = 0;
     var emitted_names: std.StringHashMapUnmanaged(void) = .empty;
 
     // 1. Emit demanded fields first (fields must precede decls cleanly).
@@ -1732,6 +2008,7 @@ fn renderExtRecordBody(
         }
         if (emitted_names.contains(m.name)) continue;
         try emitted_names.put(self.arena, m.name, {});
+        emitted_field_count += 1;
 
         const field_is_indexed = m.decl_id.len > 0 and self.ext_indexed_field_ids.contains(m.decl_id);
         const field_is_nullable = m.decl_id.len > 0 and self.ext_nullable_field_ids.contains(m.decl_id);
@@ -1747,10 +2024,62 @@ fn renderExtRecordBody(
                     break;
                 }
             }
+            // Fixed-array member on a class template (or inherited from a template base,
+            // e.g. `T val[m * n]`): preserve concrete element types (`char name[32]`) and
+            // concrete integer dimensions (`T data[8]`), and map dependent dimensions onto
+            // integral non-type template parameters (`m * n` -> `_P1 * _P2`, `cn` -> `_P1`).
+            if (!matched_tp and Types.isFixedArrayType(fqt)) {
+                const elem_s = Types.stripTypeQualifiers(Types.stripFixedArrayDims(fqt));
+                const elem_is_concrete = Types.mapPrimitiveType(elem_s) != null or
+                    self.user_type_names.contains(elem_s) or
+                    self.ext_sym_by_name.contains(elem_s) or
+                    !Types.isSimpleIdent(elem_s);
+                var elem_pidx: ?usize = null;
+                var first_int_ntp: ?usize = null;
+                for (ext_sym.?.template_params, 0..) |tp, pidx| {
+                    if (!tp.is_non_type and elem_pidx == null) {
+                        if (tp.name.len > 0 and std.mem.eql(u8, elem_s, tp.name)) {
+                            elem_pidx = pidx;
+                        }
+                    } else if (tp.is_non_type and tp.is_integral and first_int_ntp == null) {
+                        first_int_ntp = pidx;
+                    }
+                }
+                if (elem_pidx == null and !elem_is_concrete) {
+                    // Inherited template base may use a different type parameter name (`T` vs `_Tp`).
+                    for (ext_sym.?.template_params, 0..) |tp, pidx| {
+                        if (!tp.is_non_type) {
+                            elem_pidx = pidx;
+                            break;
+                        }
+                    }
+                }
+                if (elem_pidx) |ep| {
+                    const lb = std.mem.findScalar(u8, fqt, '[');
+                    const rb = if (lb) |l| std.mem.findScalarPos(u8, fqt, l + 1, ']') else null;
+                    const dim_raw = if (lb != null and rb != null) std.mem.trim(u8, fqt[lb.? + 1 .. rb.?], " \t") else "";
+                    const dim_is_concrete_int = dim_raw.len > 0 and blk_ci: {
+                        for (dim_raw) |ch| {
+                            if (!std.ascii.isDigit(ch)) break :blk_ci false;
+                        }
+                        break :blk_ci true;
+                    };
+                    if (dim_is_concrete_int) {
+                        field_zig_ty = try self.arena.print("[{s}]_P{d}", .{ dim_raw, ep });
+                    } else if (try substituteTemplateArrayDimExpr(self.arena, dim_raw, ext_sym.?.template_params)) |dim_sub| {
+                        field_zig_ty = try self.arena.print("[{s}]_P{d}", .{ dim_sub, ep });
+                    } else if (first_int_ntp) |lp| {
+                        field_zig_ty = try self.arena.print("[_P{d}]_P{d}", .{ lp, ep });
+                    } else {
+                        field_zig_ty = try self.arena.print("[4]_P{d}", .{ep});
+                    }
+                    matched_tp = true;
+                }
+            }
             if (!matched_tp) {
-                const raw_t = if (m.desugared_qual_type.len > 0 and Types.shouldPreferDesugaredType(m.qual_type, m.desugared_qual_type))
+                const raw_t = if (m.desugared_qual_type.len > 0 and !Types.isDependentOrAutoType(m.desugared_qual_type) and Types.shouldPreferDesugaredType(m.qual_type, m.desugared_qual_type))
                     m.desugared_qual_type
-                else if (m.qual_type.len > 0)
+                else if (m.qual_type.len > 0 and !Types.isDependentOrAutoType(m.qual_type))
                     m.qual_type
                 else
                     real_f.?.qual_type;
@@ -1888,17 +2217,52 @@ fn renderExtRecordBody(
                 ret_ty = "*@This()";
                 resolved_tpl_ret = true;
             }
+            // Prefix `++it` / `--it` on external iterator types return a reference
+            // to the iterator itself (`*@This()`), avoiding unresolved nested
+            // `iterator` / `const_iterator` member typedefs.
+            if (!resolved_tpl_ret and m.returns_ref and
+                (std.mem.eql(u8, m.name, "inc") or std.mem.eql(u8, m.name, "dec")) and
+                (Types.isStlIterType(m.qual_type) or Types.isStlIterType(m.desugared_qual_type)))
+            {
+                ret_ty = "*@This()";
+                resolved_tpl_ret = true;
+            }
             if (!resolved_tpl_ret) {
                 const resolved_td = if (!is_template and (m.desugared_qual_type.len == 0 or std.mem.eql(u8, m.desugared_qual_type, m.qual_type)))
                     try resolveExtMemberTypedefQualType(self, record_key, m.qual_type, 0)
                 else
                     null;
                 const eff_dqt = resolved_td orelse m.desugared_qual_type;
-                const raw_ret = if (eff_dqt.len > 0 and
+                var raw_ret = if (eff_dqt.len > 0 and
                     shouldPreferDesugaredReturnType(self, m.qual_type, eff_dqt))
                     eff_dqt
                 else
                     m.qual_type;
+                // When a method was demanded from an uninstantiated template body
+                // (`<dependent type>`), recover its concrete return type from the
+                // indexed skipped-header method signature (e.g. `int extHelper(int)` -> `i32`).
+                if ((raw_ret.len == 0 or Types.isDependentOrAutoType(raw_ret)) and ext_sym != null) {
+                    const lookup_m = if (m.base_name.len > 0) m.base_name else m.name;
+                    for (ext_sym.?.methods) |em| {
+                        if (std.mem.eql(u8, em.name, lookup_m) and em.qual_type.len > 0) {
+                            const cand_r = Types.extractReturnType(em.qual_type);
+                            const cand_inner = Types.stripTypeQualifiers(Types.stripPtrRefQuals(cand_r));
+                            var mentions_tp = std.mem.findScalar(u8, cand_r, '<') != null;
+                            if (!mentions_tp) {
+                                for (ext_sym.?.template_params) |tp| {
+                                    if (tp.name.len > 0 and std.mem.eql(u8, cand_inner, tp.name)) {
+                                        mentions_tp = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (cand_r.len > 0 and !Types.isDependentOrAutoType(cand_r) and !mentions_tp) {
+                                raw_ret = cand_r;
+                                break;
+                            }
+                        }
+                    }
+                }
                 ret_ty = if (raw_ret.len > 0 and !std.mem.eql(u8, raw_ret, "void"))
                     try translateExtMemberType(self, raw_ret, record_key, leaf, parent_ns_dot, false, false)
                 else
@@ -1936,7 +2300,7 @@ fn renderExtRecordBody(
             try out_buf.appendSlice(self.arena, "}\n");
         }
     }
-    return is_ext_compat;
+    return .{ .is_ext_compat = is_ext_compat, .field_count = emitted_field_count };
 }
 
 /// Translates a field or return type inside external container `record_key`,
@@ -2287,6 +2651,36 @@ fn qualifyAmbiguousTypeInNs(
     return zig_ty;
 }
 
+/// Returns true when `qt` is an unqualified non-primitive member typedef
+/// (e.g. `StringView` -> `ns::ViewTpl<wchar_t>`, `pos_type` -> `std::fpos<mbstate_t>`)
+/// that is neither a user-defined type nor a top-level external symbol, and `dqt`
+/// names a concrete template instantiation or qualified external type. Used symmetrically
+/// for both external method return types and `auto` local `VarDecl` bindings so
+/// `const position = stream.tellg();` always agrees with `stream.tellg()`'s return type.
+pub fn isUnqualifiedMemberTypedefToTemplateOrQual(self: *const CppTranslator, qt: []const u8, dqt: []const u8) bool {
+    if (dqt.len == 0) return false;
+    // Leave unresolved STL container member typedefs (`iterator`, `const_iterator`,
+    // `value_type`, etc.) intact so `emitLocalVarDecl` omits the annotation and lets
+    // Zig infer the exact lifted container iterator/element type from the initializer.
+    if (Types.isUnresolvedStlTypedefType(qt)) return false;
+    const clean_qt = Types.stripTypeQualifiers(qt);
+    if (Types.isPointerType(qt) or Types.isVaListType(clean_qt) or Types.isSimdVectorTypedef(clean_qt)) return false;
+    if (Types.mapPrimitiveType(clean_qt) != null) return false;
+    const bare_qt = Types.bareNameAfterColons(Types.stripPtrRefQuals(qt));
+    if (self.user_type_names.contains(bare_qt) or self.enum_underlying_types.contains(bare_qt)) return false;
+    const clean_dqt = Types.stripTypeQualifiers(dqt);
+    if (std.mem.find(u8, clean_qt, "::") == null and
+        std.mem.findScalar(u8, clean_qt, '<') == null and
+        (std.mem.endsWith(u8, clean_dqt, ">") or std.mem.find(u8, clean_dqt, "::") != null))
+    {
+        const sym_opt = self.ext_sym_by_name.get(clean_qt);
+        if (sym_opt == null or sym_opt.?.ns_prefix.len > 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /// Returns true when `dqt` should replace `qt` as the return type of a
 /// demand-synthesized external function or method. Desugars un-indexed C++
 /// typedef/alias templates whose underlying type is a primitive scalar,
@@ -2311,7 +2705,46 @@ pub fn shouldPreferDesugaredReturnType(self: *const CppTranslator, qt: []const u
     // Desugar non-pointer alias templates that resolve to raw pointers
     // (e.g. `std::ranges::borrowed_iterator_t<...>` -> `const FX_CHARSET_MAP *`).
     if (Types.isPointerType(dqt) and !Types.isPointerType(qt)) return true;
-    return false;
+    // Desugar unqualified member typedefs (e.g. `StringView` -> `ns::ViewTpl<wchar_t>`,
+    // `const_iterator &` -> `std::__map_const_iterator<...> &`, `pos_type` -> `std::fpos<...>`)
+    // when `qt` is not a user type or top-level external symbol and `dqt` names a concrete
+    // template instantiation or qualified external type.
+    return isUnqualifiedMemberTypedefToTemplateOrQual(self, qt, dqt);
+}
+
+/// Queues a generic external C++ function template (`template<typename T> T fn(args...)`)
+/// called with an explicit template type argument (`saturate_cast<_Tp>(v)`, `clampCast<T>(v)`),
+/// synthesizing `pub fn <name>(comptime _T0: type, _a0: anytype, ...) _T0` without
+/// colliding with concrete `extern "c"` or `.cpp_func` overloads.
+pub fn demandExternalGenericFn(
+    self: *CppTranslator,
+    raw_name: []const u8,
+    arg_count: usize,
+) ![]const u8 {
+    const key = try self.arena.print("{s}|{d}", .{ raw_name, arg_count });
+    if (self.ext_generic_fn_names.get(key)) |existing| return existing;
+    var cand = raw_name;
+    var suffix: usize = 2;
+    while (self.demanded_ext_index.contains(cand) or
+        self.top_level_global_names.contains(cand) or
+        self.auto_extern_fns_seen.contains(cand) or
+        self.user_ns_symbol_owner.contains(cand) or
+        isDeclaredInInnerContainer(self, cand))
+    {
+        cand = try self.arena.print("{s}_tpl_{d}", .{ raw_name, suffix });
+        suffix += 1;
+    }
+    try self.ext_generic_fn_names.put(self.arena, key, cand);
+    const idx = self.demanded_ext_list.items.len;
+    try self.demanded_ext_index.put(self.arena, cand, idx);
+    try self.demanded_ext_list.append(self.arena, .{
+        .emit_path = cand,
+        .lookup_name = raw_name,
+        .kind = .cpp_func,
+        .call_param_count = arg_count,
+        .is_generic_ret_param = true,
+    });
+    return cand;
 }
 
 /// Queues an external C++ function (`extns::extAlloc`, `cv::error`,
@@ -2416,7 +2849,12 @@ pub fn demandExternalCppFunc(
         }
         const collides_root = ns_dot.len == 0 and
             (self.top_level_global_names.contains(chosen_leaf) or self.auto_extern_fns_seen.contains(chosen_leaf));
-        if (collides_root) continue;
+        // Also avoid colliding with a user function/symbol declared inside an
+        // enclosing namespace (e.g. external `cv::norm(Vec)` vs user `cv::norm(Point3_)`)
+        // so single-namespace reparenting never drops the external stub!
+        const collides_user_ns = self.user_ns_symbol_owner.contains(chosen_leaf) or
+            isDeclaredInInnerContainer(self, chosen_leaf);
+        if (collides_root or collides_user_ns) continue;
 
         if (self.demanded_ext_index.get(chosen_path)) |existing_idx| {
             const ex = self.demanded_ext_list.items[existing_idx];
@@ -2765,6 +3203,10 @@ fn countFnQualTypeParams(qt: []const u8) usize {
 }
 
 pub fn recordAutoExternVar(self: *CppTranslator, name: []const u8, qt: []const u8) !void {
+    try recordAutoExternVarEx(self, name, qt, null);
+}
+
+pub fn recordAutoExternVarEx(self: *CppTranslator, name: []const u8, qt: []const u8, const_value: ?[]const u8) !void {
     if (name.len == 0) return;
     if (self.top_level_global_names.contains(name)) return;
     // Never emit broken `extern "c" var foo: unnamed_at_...;` for external
@@ -2772,7 +3214,14 @@ pub fn recordAutoExternVar(self: *CppTranslator, name: []const u8, qt: []const u
     if (Types.isAnonymousRecordQualType(qt)) return;
     const gop = try self.auto_extern_vars_seen.getOrPut(self.arena, name);
     if (!gop.found_existing) {
-        try self.auto_extern_vars_list.append(self.arena, .{ .name = name, .qual_type = qt });
+        try self.auto_extern_vars_list.append(self.arena, .{ .name = name, .qual_type = qt, .const_value = const_value });
+    } else if (const_value != null) {
+        for (self.auto_extern_vars_list.items) |*item| {
+            if (std.mem.eql(u8, item.name, name) and item.const_value == null) {
+                item.const_value = const_value;
+                break;
+            }
+        }
     }
 }
 
@@ -2805,7 +3254,7 @@ pub fn wouldResolveExternalRecordKey(self: *const CppTranslator, raw_qt: []const
         if (s.len == before.len and std.mem.eql(u8, s, before)) break;
     }
     if (s.len == 0 or Types.mapPrimitiveType(s) != null or Types.isVaListType(s)) return false;
-    if (Types.isAnonymousRecordQualType(s) or Types.isAnonymousEnumQualType(s)) return false;
+    if (Types.isAnonymousRecordQualType(s) or Types.isAnonymousEnumQualType(s) or Types.isDependentOrAutoType(s)) return false;
     if (self.known_template_param_names.contains(s) or self.known_template_param_names.contains(Types.stripTypeQualifiers(qt_trim))) return false;
     if (self.enum_underlying_types.contains(s) or self.enum_underlying_types.contains(Types.bareNameAfterColons(s))) return false;
     if (self.user_type_names.contains(s) or self.user_type_names.contains(Types.bareNameAfterColons(s))) return false;

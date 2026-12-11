@@ -886,10 +886,16 @@ pub fn emitVecHelper(self: *CppTranslator, dst: *std.ArrayList(u8)) !void {
         \\            // Free function comparator (`fn(a, b) bool`, which has `@sizeOf == 0` in Zig):
         \\            // inspect `param_types[0]` so `const T&` (`*const T`) vs `T` by-value both work!
         \\            const fn_info = @typeInfo(C).@"fn";
-        \\            const p0_is_ptr = fn_info.param_types.len >= 1 and (if (fn_info.param_types[0]) |pt| @typeInfo(pt) == .pointer else false);
+        \\            const p0_is_ptr = fn_info.param_types.len >= 1 and (if (fn_info.param_types[0]) |pt| @typeInfo(pt) == .pointer and @typeInfo(pt).pointer.size == .one and @typeInfo(pt).pointer.child == Elem else false);
+        \\            const p0_is_mut = fn_info.param_types.len >= 1 and (if (fn_info.param_types[0]) |pt| @typeInfo(pt) == .pointer and @typeInfo(pt).pointer.size == .one and @typeInfo(pt).pointer.child == Elem and !@typeInfo(pt).pointer.attrs.@"const" else false);
         \\            const fn_ptr: *const C = &comp;
         \\            {0s}.mem.sort(Elem, v.items[lo..hi], fn_ptr, struct {{
         \\                fn lt(f: *const C, a: Elem, b: Elem) bool {{
+        \\                    if (comptime p0_is_mut) {{
+        \\                        var am = a;
+        \\                        var bm = b;
+        \\                        return f(&am, &bm);
+        \\                    }}
         \\                    if (comptime p0_is_ptr) return f(&a, &b);
         \\                    return f(a, b);
         \\                }}
@@ -902,9 +908,26 @@ pub fn emitVecHelper(self: *CppTranslator, dst: *std.ArrayList(u8)) !void {
         \\            {0s}.mem.sort(Elem, v.items[lo..hi], {{}}, struct {{
         \\                fn lt(_: void, a: Elem, b: Elem) bool {{
         \\                    if (comptime @typeInfo(C) == .@"struct" and @hasDecl(C, "call")) {{
-        \\                        const c: C = undefined;
         \\                        const fn_info = @typeInfo(@TypeOf(C.call)).@"fn";
-        \\                        const p1_is_ptr = fn_info.param_types.len >= 2 and (if (fn_info.param_types[1]) |pt| @typeInfo(pt) == .pointer else false);
+        \\                        const self_is_mut = fn_info.param_types.len >= 1 and (if (fn_info.param_types[0]) |pt| @typeInfo(pt) == .pointer and !@typeInfo(pt).pointer.attrs.@"const" else false);
+        \\                        const p1_is_ptr = fn_info.param_types.len >= 2 and (if (fn_info.param_types[1]) |pt| @typeInfo(pt) == .pointer and @typeInfo(pt).pointer.size == .one and @typeInfo(pt).pointer.child == Elem else false);
+        \\                        const p1_is_mut = fn_info.param_types.len >= 2 and (if (fn_info.param_types[1]) |pt| @typeInfo(pt) == .pointer and @typeInfo(pt).pointer.size == .one and @typeInfo(pt).pointer.child == Elem and !@typeInfo(pt).pointer.attrs.@"const" else false);
+        \\                        if (comptime self_is_mut) {{
+        \\                            var c: C = undefined;
+        \\                            if (comptime p1_is_mut) {{
+        \\                                var am = a;
+        \\                                var bm = b;
+        \\                                return c.call(&am, &bm);
+        \\                            }}
+        \\                            if (comptime p1_is_ptr) return c.call(&a, &b);
+        \\                            return c.call(a, b);
+        \\                        }}
+        \\                        const c: C = undefined;
+        \\                        if (comptime p1_is_mut) {{
+        \\                            var am = a;
+        \\                            var bm = b;
+        \\                            return c.call(&am, &bm);
+        \\                        }}
         \\                        if (comptime p1_is_ptr) return c.call(&a, &b);
         \\                        return c.call(a, b);
         \\                    }}
@@ -915,22 +938,52 @@ pub fn emitVecHelper(self: *CppTranslator, dst: *std.ArrayList(u8)) !void {
         \\        }}
         \\        {0s}.mem.sort(Elem, v.items[lo..hi], &comp, struct {{
         \\            fn lt(cp: *const C, a: Elem, b: Elem) bool {{
-        \\                const c = cp.*;
         \\                if (comptime @typeInfo(C) == .@"struct" and @hasDecl(C, "call")) {{
         \\                    const fn_info = @typeInfo(@TypeOf(C.call)).@"fn";
-        \\                    const p1_is_ptr = fn_info.param_types.len >= 2 and (if (fn_info.param_types[1]) |pt| @typeInfo(pt) == .pointer else false);
+        \\                    const self_is_mut = fn_info.param_types.len >= 1 and (if (fn_info.param_types[0]) |pt| @typeInfo(pt) == .pointer and !@typeInfo(pt).pointer.attrs.@"const" else false);
+        \\                    const p1_is_ptr = fn_info.param_types.len >= 2 and (if (fn_info.param_types[1]) |pt| @typeInfo(pt) == .pointer and @typeInfo(pt).pointer.size == .one and @typeInfo(pt).pointer.child == Elem else false);
+        \\                    const p1_is_mut = fn_info.param_types.len >= 2 and (if (fn_info.param_types[1]) |pt| @typeInfo(pt) == .pointer and @typeInfo(pt).pointer.size == .one and @typeInfo(pt).pointer.child == Elem and !@typeInfo(pt).pointer.attrs.@"const" else false);
+        \\                    if (comptime self_is_mut) {{
+        \\                        var c = cp.*;
+        \\                        if (comptime p1_is_mut) {{
+        \\                            var am = a;
+        \\                            var bm = b;
+        \\                            return c.call(&am, &bm);
+        \\                        }}
+        \\                        if (comptime p1_is_ptr) return c.call(&a, &b);
+        \\                        return c.call(a, b);
+        \\                    }}
+        \\                    const c = cp.*;
+        \\                    if (comptime p1_is_mut) {{
+        \\                        var am = a;
+        \\                        var bm = b;
+        \\                        return c.call(&am, &bm);
+        \\                    }}
         \\                    if (comptime p1_is_ptr) return c.call(&a, &b);
         \\                    return c.call(a, b);
         \\                }}
+        \\                const c = cp.*;
         \\                if (comptime @typeInfo(C) == .pointer and @typeInfo(@typeInfo(C).pointer.child) == .@"fn") {{
         \\                    const fn_info = @typeInfo(@typeInfo(C).pointer.child).@"fn";
-        \\                    const p0_is_ptr = fn_info.param_types.len >= 1 and (if (fn_info.param_types[0]) |pt| @typeInfo(pt) == .pointer else false);
+        \\                    const p0_is_ptr = fn_info.param_types.len >= 1 and (if (fn_info.param_types[0]) |pt| @typeInfo(pt) == .pointer and @typeInfo(pt).pointer.size == .one and @typeInfo(pt).pointer.child == Elem else false);
+        \\                    const p0_is_mut = fn_info.param_types.len >= 1 and (if (fn_info.param_types[0]) |pt| @typeInfo(pt) == .pointer and @typeInfo(pt).pointer.size == .one and @typeInfo(pt).pointer.child == Elem and !@typeInfo(pt).pointer.attrs.@"const" else false);
+        \\                    if (comptime p0_is_mut) {{
+        \\                        var am = a;
+        \\                        var bm = b;
+        \\                        return c(&am, &bm);
+        \\                    }}
         \\                    if (comptime p0_is_ptr) return c(&a, &b);
         \\                    return c(a, b);
         \\                }}
         \\                if (comptime @typeInfo(C) == .optional and @typeInfo(@typeInfo(C).optional.child) == .pointer and @typeInfo(@typeInfo(@typeInfo(C).optional.child).pointer.child) == .@"fn") {{
         \\                    const fn_info = @typeInfo(@typeInfo(@typeInfo(C).optional.child).pointer.child).@"fn";
-        \\                    const p0_is_ptr = fn_info.param_types.len >= 1 and (if (fn_info.param_types[0]) |pt| @typeInfo(pt) == .pointer else false);
+        \\                    const p0_is_ptr = fn_info.param_types.len >= 1 and (if (fn_info.param_types[0]) |pt| @typeInfo(pt) == .pointer and @typeInfo(pt).pointer.size == .one and @typeInfo(pt).pointer.child == Elem else false);
+        \\                    const p0_is_mut = fn_info.param_types.len >= 1 and (if (fn_info.param_types[0]) |pt| @typeInfo(pt) == .pointer and @typeInfo(pt).pointer.size == .one and @typeInfo(pt).pointer.child == Elem and !@typeInfo(pt).pointer.attrs.@"const" else false);
+        \\                    if (comptime p0_is_mut) {{
+        \\                        var am = a;
+        \\                        var bm = b;
+        \\                        return c.?(&am, &bm);
+        \\                    }}
         \\                    if (comptime p0_is_ptr) return c.?(&a, &b);
         \\                    return c.?(a, b);
         \\                }}

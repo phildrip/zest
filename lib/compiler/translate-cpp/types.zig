@@ -837,6 +837,19 @@ fn translatePointerOrRef(
         is_const = true;
         base = std.mem.trimStart(u8, base["const ".len..], " ");
     }
+    // Preserve top-level `const` hidden behind a user type alias (`using ConstU32 = const uint32_t;`)
+    // even when Clang omits `desugaredQualType` on `VarDecl` (`ConstU32 &` -> `*const ConstU32`).
+    if (!is_const) {
+        const alias_key = stripTypeQualifiers(base);
+        if (self.user_type_alias_targets.get(alias_key)) |at| {
+            const at_trim = std.mem.trim(u8, at, " \t");
+            if (std.mem.endsWith(u8, at_trim, " const") or
+                (std.mem.startsWith(u8, at_trim, "const ") and !isPointerType(at_trim)))
+            {
+                is_const = true;
+            }
+        }
+    }
 
     // VTable Interface pointer/reference lowers directly to fat-pointer value
     // (`?Interface` for nullable pointers, `Interface` for non-null refs),
@@ -1079,7 +1092,18 @@ pub fn mapCppOperatorNameEx(
         if (std.mem.eql(u8, raw, entry[0])) return if (is_member) entry[1] else entry[2];
     }
     if (std.mem.startsWith(u8, raw, "operator ")) {
-        const target = std.mem.trim(u8, raw["operator ".len..], " \t");
+        var target = std.mem.trim(u8, raw["operator ".len..], " \t");
+        // For templated conversion operators (`operator cv::Vec<type-parameter-0-0, 2>`,
+        // `operator Vec<float, 2>`), normalize to the bare template name (`Vec` -> `to_Vec`)
+        // so class-template declarations and concrete call sites always match.
+        if (std.mem.findScalar(u8, target, '<')) |lt| {
+            var base = std.mem.trim(u8, target[0..lt], " \t");
+            for ([_][]const u8{ "const ", "struct ", "class ", "typename " }) |pfx| {
+                if (std.mem.startsWith(u8, base, pfx)) base = std.mem.trimStart(u8, base[pfx.len..], " \t");
+            }
+            base = bareNameAfterColons(base);
+            if (base.len > 0) target = base;
+        }
         if (target.len > 0) {
             var buf: std.ArrayList(u8) = .empty;
             try buf.appendSlice(arena, "to_");
@@ -1117,6 +1141,42 @@ pub fn makeAsInterfaceMethodName(arena: Allocator, base_name: []const u8) ![]con
     try buf.appendSlice(arena, "as");
     try buf.append(arena, std.ascii.toUpper(base_name[0]));
     try buf.appendSlice(arena, base_name[1..]);
+    return try buf.toOwnedSlice(arena);
+}
+
+/// Normalizes a C++ constructor signature (`void (const cv::Point_<float> &, const cv::Point_<float> &)`)
+/// by stripping namespace prefixes (`cv::`) and collapsing `<...>` template argument lists to `<>`
+/// (`void (const Point_<> &, const Point_<> &)`) so concrete template instantiations match the
+/// exact overloaded constructor on the primary `ClassTemplateDecl` even when two overloads share
+/// the same arity (e.g. `Rect_(Point_, Size_)` vs `Rect_(Point_, Point_)`).
+pub fn normalizeTemplateCtorSig(arena: Allocator, sig: []const u8) ![]const u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < sig.len) {
+        if (sig[i] == '<') {
+            var depth: usize = 1;
+            var j = i + 1;
+            while (j < sig.len and depth > 0) : (j += 1) {
+                if (sig[j] == '<') depth += 1 else if (sig[j] == '>') depth -= 1;
+            }
+            try buf.appendSlice(arena, "<>");
+            i = j;
+            continue;
+        }
+        if (std.ascii.isAlphabetic(sig[i]) or sig[i] == '_') {
+            var j = i + 1;
+            while (j < sig.len and (std.ascii.isAlphanumeric(sig[j]) or sig[j] == '_')) : (j += 1) {}
+            if (j + 1 < sig.len and sig[j] == ':' and sig[j + 1] == ':') {
+                i = j + 2;
+                continue;
+            }
+            try buf.appendSlice(arena, sig[i..j]);
+            i = j;
+            continue;
+        }
+        try buf.append(arena, sig[i]);
+        i += 1;
+    }
     return try buf.toOwnedSlice(arena);
 }
 
@@ -1547,13 +1607,13 @@ pub fn isStdArrayType(qt: []const u8) bool {
 }
 
 pub fn isSpanType(qt: []const u8) bool {
-    return std.mem.find(u8, qt, "std::span<") != null or
-        std.mem.find(u8, qt, "std::__1::span<") != null or
-        std.mem.find(u8, qt, "pdfium::span<") != null or
-        std.mem.find(u8, qt, "pdfium::raw_span<") != null or
-        std.mem.find(u8, qt, "fxcrt::span<") != null or
-        std.mem.startsWith(u8, std.mem.trimStart(u8, qt, " "), "span<") or
-        std.mem.startsWith(u8, std.mem.trimStart(u8, qt, " "), "const span<");
+    const clean = stripTypeQualifiers(stripPtrRefQuals(qt));
+    return std.mem.startsWith(u8, clean, "std::span<") or
+        std.mem.startsWith(u8, clean, "std::__1::span<") or
+        std.mem.startsWith(u8, clean, "pdfium::span<") or
+        std.mem.startsWith(u8, clean, "pdfium::raw_span<") or
+        std.mem.startsWith(u8, clean, "fxcrt::span<") or
+        std.mem.startsWith(u8, clean, "span<");
 }
 
 pub fn isStringViewType(qt: []const u8) bool {
@@ -2218,7 +2278,8 @@ pub fn shouldPreferDesugaredType(qt: []const u8, dqt: []const u8) bool {
     const clean_qt = stripTypeQualifiers(qt);
     if (isVaListType(clean_qt) or isSimdVectorTypedef(clean_qt)) return false;
     if (isSpanType(dqt) or isCheckedNumericType(dqt) or isStdArrayType(dqt) or
-        isStlVectorType(dqt) or isAnyStlStringType(dqt) or isStlWStringViewType(dqt) or isStrictNumericType(dqt) or isSmartPtrType(dqt))
+        isStlVectorType(dqt) or isAnyStlStringType(dqt) or isStlWStringViewType(dqt) or isStrictNumericType(dqt) or
+        (!isSmartPtrType(qt) and isSmartPtrType(dqt)))
     {
         return true;
     }
@@ -2228,6 +2289,34 @@ pub fn shouldPreferDesugaredType(qt: []const u8, dqt: []const u8) bool {
         (std.mem.find(u8, qt, "value_type") != null and std.mem.find(u8, dqt, "value_type") == null))
     {
         return true;
+    }
+    // Preserve hidden `const` pointee/referent qualifiers carried by typedef aliases
+    // (`using ConstU32 = const uint32_t; ConstU32& r;` -> `*const u32`) and typedefs
+    // expanding to references (`using CRef = const int&; CRef r_;` -> `*const i32`).
+    if (((isReferenceType(qt) or isPointerType(qt)) and !isConstPointee(qt) and isConstPointee(dqt)) or
+        (!isReferenceType(qt) and isReferenceType(dqt)))
+    {
+        return true;
+    }
+    // When `qt` is already a recognized smart pointer (`std::unique_ptr<T>`,
+    // `UnownedPtr<std::list<Alias>>`), translate `qt` directly so typedefs inside
+    // its pointee (e.g. `uint64_t` vs desugared `unsigned long`) are preserved —
+    // UNLESS the pointee itself is an unqualified member typedef (e.g.
+    // `RetainPtr<StringData>` -> `RetainPtr<ns::StringDataTemplate<wchar_t>>`).
+    if (isSmartPtrType(qt)) {
+        if (extractSmartPtrInner(qt)) |qi| {
+            if (extractSmartPtrInner(dqt)) |di| {
+                const qi_clean = stripTypeQualifiers(qi);
+                const di_clean = stripTypeQualifiers(di);
+                if (std.mem.findScalar(u8, qi_clean, '<') == null and
+                    std.mem.find(u8, qi_clean, "::") == null and
+                    (std.mem.findScalar(u8, di_clean, '<') != null or std.mem.find(u8, di_clean, "::") != null))
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
     if (isStlTupleType(dqt) or isStlPairType(dqt)) {
         const clean = stripTypeQualifiers(qt);
