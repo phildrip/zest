@@ -76,6 +76,37 @@ pub fn shouldFallbackToPathZig(zig_exe: []const u8, zig_exe_explicit: bool) bool
     return !zig_exe_explicit and !std.mem.eql(u8, zig_exe, "zig");
 }
 
+/// Returns true for Clang preprocessor, include-search, language, and depfile
+/// flags that take a separate following argument (`<flag> <value>`).
+///
+/// Why this exists:
+/// Build databases (`compile_commands.json`) routinely emit `-isystem <dir>`,
+/// `-iquote <dir>`, `-include <hdr>`, `-MT <target>`, etc. Without explicitly
+/// consuming the paired value token, `parseCliArgs` would misclassify `<dir>`
+/// as a positional C++ input file and fail Clang invocation on a directory.
+fn isClangTwoArgFlag(arg: []const u8) bool {
+    const flags = [_][]const u8{
+        "-isystem",
+        "-iquote",
+        "-idirafter",
+        "-include",
+        "-imacros",
+        "-iframework",
+        "-x",
+        "-MT",
+        "-MQ",
+        "-MF",
+        "-U",
+        "-F",
+        "-isysroot",
+        "--sysroot",
+    };
+    for (flags) |f| {
+        if (std.mem.eql(u8, arg, f)) return true;
+    }
+    return false;
+}
+
 fn failArg(
     arena: std.mem.Allocator,
     err_msg: ?*[]const u8,
@@ -229,6 +260,13 @@ pub fn parseCliArgs(
             try extra_args.append(arena, args[i]);
         } else if (std.mem.startsWith(u8, arg, "-D")) {
             try extra_args.append(arena, arg);
+        } else if (isClangTwoArgFlag(arg)) {
+            if (i + 1 >= args.len or args[i + 1].len == 0) {
+                return failArg(arena, err_msg, "{s} requires a non-empty argument", .{arg});
+            }
+            i += 1;
+            try extra_args.append(arena, arg);
+            try extra_args.append(arena, args[i]);
         } else if (!std.mem.startsWith(u8, arg, "-")) {
             try input_paths.append(arena, arg);
         } else {
