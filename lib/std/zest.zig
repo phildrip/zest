@@ -6,6 +6,8 @@
 //! - `BoundedArray(T, capacity)`: fixed-capacity array-backed list tracking an initialized prefix.
 //! - `pod`: alignment-safe, bounds-checked byte views for plain-old-data types.
 //! - `splitAt` and `splitAtConst`: bounds-checked disjoint slice splitting.
+//! - Structured async primitives on Zig 0.17 `std.Io`: `Future`, `TaskGroup`, `Channel`,
+//!   `AsyncMutex`, `async`, `concurrent`, and `selectFirst`.
 
 const std = @import("std.zig");
 const builtin = @import("builtin");
@@ -1049,6 +1051,318 @@ pub fn scope(
     }
 }
 
+/// Affine structured-concurrency handle wrapping `std.Io.Future(T)`.
+///
+/// Why: Plain `std.Io.Future(T)` provides zero compile-time leak or borrow safety.
+/// Core Zest tracks `std.zest.Future(T)` (and `std.Io.Future(T)`) as an affine `Owner`:
+/// every future must be joined via `.await(io)` or `.cancel(io)` on every control-flow
+/// path (including `try` early returns), and borrowed stack arguments passed into the
+/// spawned task remain read-locked until completion.
+///
+/// How: Zero-overhead wrapper directly embedding `std.Io.Future(T)` with no extra
+/// runtime state or heap allocation.
+pub fn Future(comptime T: type) type {
+    return struct {
+        const Self = @This();
+
+        /// Result type produced when this future completes.
+        pub const Result = T;
+
+        raw: std.Io.Future(T),
+
+        /// Waits (yielding the active `std.Io` task/fiber) until the task finishes and
+        /// returns its result. Safe to pair with `defer _ = fut.cancel(io);`.
+        pub fn await(self: *Self, io: std.Io) T {
+            return self.raw.await(io);
+        }
+
+        /// Requests cooperative cancellation (`error.Canceled` at the task's next `std.Io`
+        /// cancellation point) and waits until the task exits before returning its result.
+        /// Idempotent when called after `await` (e.g. from `defer _ = fut.cancel(io);`).
+        pub fn cancel(self: *Self, io: std.Io) T {
+            return self.raw.cancel(io);
+        }
+    };
+}
+
+/// Spawns `func` with `args` asynchronously on `io` and returns an affine `Future`.
+///
+/// Why: Provides opportunistic concurrency (may execute inline on single-threaded `Io`
+/// backends without failing with `ConcurrencyUnavailable`) while enforcing Core Zest's
+/// affine join and Send-safety rules.
+pub fn async(
+    io: std.Io,
+    comptime func: anytype,
+    args: std.meta.ArgsTuple(@TypeOf(func)),
+) Future(@typeInfo(@TypeOf(func)).@"fn".return_type.?) {
+    return .{ .raw = io.async(func, args) };
+}
+
+/// Spawns `func` with `args` with guaranteed concurrency on `io` and returns an affine `Future`.
+///
+/// Why: Required when caller and callee communicate concurrently (e.g. via `Channel` or
+/// `AsyncMutex`) so single-threaded backends fail explicitly with `error.ConcurrencyUnavailable`
+/// instead of deadlocking.
+pub fn concurrent(
+    io: std.Io,
+    comptime func: anytype,
+    args: std.meta.ArgsTuple(@TypeOf(func)),
+) std.Io.ConcurrentError!Future(@typeInfo(@TypeOf(func)).@"fn".return_type.?) {
+    return .{ .raw = try io.concurrent(func, args) };
+}
+
+/// Affine structured-concurrency task group wrapping `std.Io.Group`.
+///
+/// Why: Lets a scope fan out arbitrary concurrent tasks that safely borrow caller stack
+/// state without `Arc` or heap reference counting. Core Zest tracks `TaskGroup` as an
+/// affine `Owner` that must be joined via `.await(io)` or `.cancel(io)` on every path
+/// (canonically `var g = TaskGroup.init(); defer g.cancel(io); ... try g.await(io);`).
+///
+/// How: Zero-overhead wrapper directly embedding `std.Io.Group`.
+pub const TaskGroup = struct {
+    raw: std.Io.Group = .init,
+
+    /// Initializes an empty `TaskGroup` with no pending tasks.
+    pub fn init() TaskGroup {
+        return .{ .raw = .init };
+    }
+
+    /// Spawns `func` with `args` asynchronously into this group.
+    /// `func` must return `void` or `std.Io.Cancelable!void`.
+    pub fn async(
+        self: *TaskGroup,
+        io: std.Io,
+        comptime func: anytype,
+        args: std.meta.ArgsTuple(@TypeOf(func)),
+    ) void {
+        self.raw.async(io, func, args);
+    }
+
+    /// Spawns `func` with `args` with guaranteed concurrency into this group.
+    /// `func` must return `void` or `std.Io.Cancelable!void`.
+    pub fn concurrent(
+        self: *TaskGroup,
+        io: std.Io,
+        comptime func: anytype,
+        args: std.meta.ArgsTuple(@TypeOf(func)),
+    ) std.Io.ConcurrentError!void {
+        return self.raw.concurrent(io, func, args);
+    }
+
+    /// Blocks until every task spawned in this group finishes, propagating cancellation
+    /// requests to member tasks. Safe to pair with `defer group.cancel(io);`.
+    pub fn await(self: *TaskGroup, io: std.Io) std.Io.Cancelable!void {
+        return self.raw.await(io);
+    }
+
+    /// Requests cooperative cancellation on all pending tasks and waits until every
+    /// task exits so borrowed stack locals are never accessed after return.
+    pub fn cancel(self: *TaskGroup, io: std.Io) void {
+        self.raw.cancel(io);
+    }
+};
+
+/// Send-safe bounded MPMC channel wrapping `std.Io.Queue(T)`.
+///
+/// Why: Enables safe producer/consumer communication between concurrent tasks without
+/// raw shared mutable pointers or OS-thread-blocking locks; full/empty contention yields
+/// the executing `std.Io` task/fiber.
+///
+/// How: Borrows a caller-owned ring buffer `[]T` (classified as a synchronized `View`
+/// in Core Zest, which also enforces that `T` is a Send-safe `Value` type and prevents
+/// unsynchronized direct access to the backing buffer while the channel is live).
+pub fn Channel(comptime T: type) type {
+    comptime {
+        if (@sizeOf(T) == 0) {
+            @compileError("std.zest.Channel requires a non-zero-sized element type");
+        }
+    }
+    return struct {
+        const Self = @This();
+
+        /// Element type transmitted through this channel.
+        pub const Elem = T;
+
+        raw: std.Io.Queue(T),
+
+        /// Initializes a bounded channel backed by caller-owned `buffer`.
+        pub fn init(buffer: []T) Self {
+            return .{ .raw = .init(buffer) };
+        }
+
+        /// Appends `item` to the channel, yielding if full until space frees up, the
+        /// channel is closed (`error.Closed`), or the task is canceled (`error.Canceled`).
+        pub fn putOne(self: *Self, io: std.Io, item: T) (std.Io.Cancelable || std.Io.QueueClosedError)!void {
+            return self.raw.putOne(io, item);
+        }
+
+        /// Receives one item from the channel, yielding if empty until an item arrives,
+        /// the channel is closed and drained (`error.Closed`), or the task is canceled (`error.Canceled`).
+        pub fn getOne(self: *Self, io: std.Io) (std.Io.Cancelable || std.Io.QueueClosedError)!T {
+            return self.raw.getOne(io);
+        }
+
+        /// Marks the channel closed and wakes all blocked senders and receivers.
+        /// Any items already buffered remain readable via `getOne` before `error.Closed`.
+        pub fn close(self: *Self, io: std.Io) void {
+            self.raw.close(io);
+        }
+
+        /// Returns the fixed buffer capacity in elements of `T`.
+        pub fn capacity(self: *const Self) usize {
+            return self.raw.capacity();
+        }
+    };
+}
+
+fn AsyncMutexReturn(comptime R: type) type {
+    return switch (@typeInfo(R)) {
+        .error_union => |eu| (std.Io.Cancelable || eu.error_set)!eu.payload,
+        else => std.Io.Cancelable!R,
+    };
+}
+
+/// Data-owning async mutex wrapping `std.Io.Mutex` and payload `T`.
+///
+/// Why: Unlike `std.zest.Mutex(T)` (which spins on an atomic flag), `AsyncMutex(T)` uses
+/// `std.Io.Mutex` so lock contention yields the active `std.Io` task/fiber instead of
+/// burning CPU or blocking carrier threads. Core Zest forbids direct `.raw`/`.value`
+/// field access (`zest.core.mutex_bypass`), guaranteeing all accesses hold the lock.
+pub fn AsyncMutex(comptime T: type) type {
+    return struct {
+        const Self = @This();
+
+        raw: std.Io.Mutex = .init,
+        value: T,
+
+        /// Initializes an unlocked `AsyncMutex` owning `value`.
+        pub fn init(value: T) Self {
+            return .{ .value = value };
+        }
+
+        /// Acquires the lock (yielding on contention, cancelable via `error.Canceled`),
+        /// invokes `func(&self.value)` (or `func(&self.value, ctx)` when `ctx` is non-`void`),
+        /// and unlocks on return.
+        pub fn withLock(
+            self: *Self,
+            io: std.Io,
+            comptime func: anytype,
+            ctx: anytype,
+        ) AsyncMutexReturn(@typeInfo(@TypeOf(func)).@"fn".return_type.?) {
+            try self.raw.lock(io);
+            defer self.raw.unlock(io);
+            if (@TypeOf(ctx) == void) {
+                return func(&self.value);
+            } else {
+                return func(&self.value, ctx);
+            }
+        }
+
+        /// Same as `withLock`, except acquiring the lock does not introduce a cancellation
+        /// point (useful inside `defer` cleanup blocks).
+        pub fn withLockUncancelable(
+            self: *Self,
+            io: std.Io,
+            comptime func: anytype,
+            ctx: anytype,
+        ) @typeInfo(@TypeOf(func)).@"fn".return_type.? {
+            self.raw.lockUncancelable(io);
+            defer self.raw.unlock(io);
+            if (@TypeOf(ctx) == void) {
+                return func(&self.value);
+            } else {
+                return func(&self.value, ctx);
+            }
+        }
+    };
+}
+
+/// Computes the tagged union returned by `selectFirst(io, tasks)`, with one variant per
+/// task spec field whose payload type matches that task function's return type.
+pub fn SelectFirstResult(comptime Tasks: type) type {
+    const info = switch (@typeInfo(Tasks)) {
+        .@"struct" => |s| s,
+        else => @compileError("selectFirst expects a struct or tuple of .{ func, args } task specs"),
+    };
+    const count = info.field_names.len;
+    if (count == 0) @compileError("selectFirst requires at least one task");
+
+    var field_types: [count]type = undefined;
+    for (info.field_types, &field_types) |spec_ty, *out_ty| {
+        const spec_info = switch (@typeInfo(spec_ty)) {
+            .@"struct" => |s| s,
+            else => @compileError("each selectFirst entry must be a .{ func, args } tuple"),
+        };
+        if (!spec_info.is_tuple or spec_info.field_types.len != 2) {
+            @compileError("each selectFirst entry must be a 2-tuple .{ func, args }");
+        }
+        const fn_info = switch (@typeInfo(spec_info.field_types[0])) {
+            .@"fn" => |f| f,
+            else => @compileError("first element of each selectFirst entry must be a function"),
+        };
+        out_ty.* = fn_info.return_type orelse @compileError("selectFirst task function must have a concrete return type");
+    }
+    const Tag = @Enum(u32, .exhaustive, info.field_names, &std.simd.iota(u32, count));
+    return @Union(.auto, Tag, info.field_names, &field_types, &@splat(.{}));
+}
+
+fn SelectWireUnion(comptime Tasks: type, comptime U: type) type {
+    if (@sizeOf(U) > 0) return U;
+    // `std.Io.Select(U)` routes completions through `std.Io.Queue(U)` which divides by
+    // `@sizeOf(U)`. When `U` is zero-sized (e.g. a 1-branch `void` select), append a
+    // never-constructed `u8` padding variant so the wire union is non-zero-sized while
+    // preserving exact `std.Io.Select` cancellation and concurrency semantics.
+    const info = @typeInfo(Tasks).@"struct";
+    const count = info.field_names.len;
+    const u_info = @typeInfo(U).@"union";
+    var wire_names: [count + 1][]const u8 = undefined;
+    var wire_types: [count + 1]type = undefined;
+    for (u_info.field_names, u_info.field_types, 0..) |fname, fty, i| {
+        wire_names[i] = fname;
+        wire_types[i] = fty;
+    }
+    wire_names[count] = "_zest_zst_pad";
+    wire_types[count] = u8;
+    const WireTag = @Enum(u32, .exhaustive, &wire_names, &std.simd.iota(u32, count + 1));
+    return @Union(.auto, WireTag, &wire_names, &wire_types, &@splat(.{}));
+}
+
+/// Structured race helper: spawns every `.{ func, args }` branch concurrently via
+/// `std.Io.Select`, awaits the first branch to complete, and **cancels and joins all
+/// remaining losers** before returning so borrowed stack state is never accessed after return.
+///
+/// How: Allocates a stack-resident result buffer sized for all branches and uses
+/// `defer sel.cancelDiscard()` (which closes the internal queue prior to canceling the
+/// group) so losers cannot deadlock even if multiple tasks complete simultaneously.
+/// Zero-sized result unions (such as a 1-branch `void` select) transparently route through
+/// a non-zero-sized `SelectWireUnion` so `std.Io.Queue` never divides by zero.
+pub fn selectFirst(
+    io: std.Io,
+    tasks: anytype,
+) (std.Io.ConcurrentError || std.Io.Cancelable)!SelectFirstResult(@TypeOf(tasks)) {
+    const Tasks = @TypeOf(tasks);
+    const U = SelectFirstResult(Tasks);
+    const WireU = SelectWireUnion(Tasks, U);
+    const info = @typeInfo(Tasks).@"struct";
+    var buf: [info.field_names.len]WireU = undefined;
+    var sel = std.Io.Select(WireU).init(io, &buf);
+    defer sel.cancelDiscard();
+    inline for (info.field_names) |name| {
+        const spec = @field(tasks, name);
+        try sel.concurrent(@field(std.Io.Select(WireU).Field, name), spec[0], spec[1]);
+    }
+    const raw = try sel.await();
+    if (comptime WireU == U) {
+        return raw;
+    }
+    inline for (info.field_names) |name| {
+        if (raw == @field(std.Io.Select(WireU).Field, name)) {
+            return @unionInit(U, name, @field(raw, name));
+        }
+    }
+    unreachable;
+}
+
 test "Mutex and Scope basic usage" {
     var m = Mutex(u32).init(10);
     const inc = struct {
@@ -1058,5 +1372,209 @@ test "Mutex and Scope basic usage" {
         }
     }.run;
     try std.testing.expectEqual(@as(u32, 15), m.withLock(inc, @as(u32, 5)));
+}
+
+test "zest Future, async, concurrent, and idempotent cancel after await" {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const Helpers = struct {
+        fn addConfig(cfg: *const u32, delta: u32) u32 {
+            return cfg.* + delta;
+        }
+        fn setFlag(flag: *std.atomic.Value(u32)) void {
+            flag.store(1, .release);
+        }
+        fn waitUntilCanceled(inner_io: std.Io, done: *std.atomic.Value(u32)) std.Io.Cancelable!u32 {
+            defer done.store(1, .release);
+            try inner_io.sleep(.fromSeconds(60), .awake);
+            return 99;
+        }
+    };
+
+    var cfg: u32 = 30;
+    var f_val: Future(u32) = async(io, Helpers.addConfig, .{ &cfg, 12 });
+    defer _ = f_val.cancel(io);
+    try std.testing.expectEqual(@as(u32, 42), f_val.await(io));
+    // Mutating cfg after await is safe once the future has completed.
+    cfg = 100;
+    try std.testing.expectEqual(@as(u32, 100), cfg);
+
+    // Void-returning future.
+    var flag: std.atomic.Value(u32) = .init(0);
+    var f_void: Future(void) = async(io, Helpers.setFlag, .{&flag});
+    f_void.await(io);
+    try std.testing.expectEqual(@as(u32, 1), flag.load(.acquire));
+
+    // Cancellation path via concurrent future.
+    var canceled_done: std.atomic.Value(u32) = .init(0);
+    var f_cancel = try concurrent(io, Helpers.waitUntilCanceled, .{ io, &canceled_done });
+    try std.testing.expectError(error.Canceled, f_cancel.cancel(io));
+    try std.testing.expectEqual(@as(u32, 1), canceled_done.load(.acquire));
+}
+
+test "zest TaskGroup async, concurrent, await, and structured cancel" {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const Workers = struct {
+        fn addAtomic(acc: *std.atomic.Value(u32), val: *const u32) void {
+            _ = acc.fetchAdd(val.*, .acq_rel);
+        }
+        fn sleepCanceled(inner_io: std.Io, exited: *std.atomic.Value(u32)) std.Io.Cancelable!void {
+            defer exited.store(1, .release);
+            try inner_io.sleep(.fromSeconds(60), .awake);
+        }
+    };
+
+    var total: std.atomic.Value(u32) = .init(0);
+    const a: u32 = 15;
+    const b: u32 = 27;
+    {
+        var group = TaskGroup.init();
+        defer group.cancel(io);
+        group.async(io, Workers.addAtomic, .{ &total, &a });
+        try group.concurrent(io, Workers.addAtomic, .{ &total, &b });
+        try group.await(io);
+    }
+    try std.testing.expectEqual(@as(u32, 42), total.load(.acquire));
+
+    // Structured cancellation joins member tasks before returning.
+    var exited: std.atomic.Value(u32) = .init(0);
+    {
+        var group = TaskGroup.init();
+        try group.concurrent(io, Workers.sleepCanceled, .{ io, &exited });
+        group.cancel(io);
+    }
+    try std.testing.expectEqual(@as(u32, 1), exited.load(.acquire));
+}
+
+test "zest Channel producer/consumer and close semantics" {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const Workers = struct {
+        fn producer(inner_io: std.Io, ch: *Channel(u32)) std.Io.Cancelable!void {
+            defer ch.close(inner_io);
+            var i: u32 = 1;
+            while (i <= 10) : (i += 1) {
+                ch.putOne(inner_io, i) catch |err| switch (err) {
+                    error.Closed => return,
+                    error.Canceled => return error.Canceled,
+                };
+            }
+        }
+        fn consumer(inner_io: std.Io, ch: *Channel(u32), sum: *std.atomic.Value(u32)) std.Io.Cancelable!void {
+            while (true) {
+                const item = ch.getOne(inner_io) catch |err| switch (err) {
+                    error.Closed => return,
+                    error.Canceled => return error.Canceled,
+                };
+                _ = sum.fetchAdd(item, .acq_rel);
+            }
+        }
+    };
+
+    var buf: [3]u32 = undefined;
+    var ch = Channel(u32).init(&buf);
+    try std.testing.expectEqual(@as(usize, 3), ch.capacity());
+
+    var sum: std.atomic.Value(u32) = .init(0);
+    var group = TaskGroup.init();
+    defer group.cancel(io);
+    try group.concurrent(io, Workers.producer, .{ io, &ch });
+    try group.concurrent(io, Workers.consumer, .{ io, &ch, &sum });
+    try group.await(io);
+
+    try std.testing.expectEqual(@as(u32, 55), sum.load(.acquire));
+    try std.testing.expectError(error.Closed, ch.getOne(io));
+    try std.testing.expectError(error.Closed, ch.putOne(io, 99));
+}
+
+test "zest AsyncMutex concurrent updates" {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const Workers = struct {
+        fn addOne(v: *u32, delta: u32) u32 {
+            v.* += delta;
+            return v.*;
+        }
+        fn readVal(v: *u32) u32 {
+            return v.*;
+        }
+        fn worker(inner_io: std.Io, mu: *AsyncMutex(u32), iters: u32) std.Io.Cancelable!void {
+            var i: u32 = 0;
+            while (i < iters) : (i += 1) {
+                _ = try mu.withLock(inner_io, addOne, @as(u32, 1));
+            }
+        }
+    };
+
+    var mu = AsyncMutex(u32).init(0);
+    var group = TaskGroup.init();
+    defer group.cancel(io);
+    try group.concurrent(io, Workers.worker, .{ io, &mu, 200 });
+    try group.concurrent(io, Workers.worker, .{ io, &mu, 200 });
+    try group.await(io);
+
+    try std.testing.expectEqual(@as(u32, 400), try mu.withLock(io, Workers.readVal, {}));
+    try std.testing.expectEqual(@as(u32, 400), mu.withLockUncancelable(io, Workers.readVal, {}));
+}
+
+test "zest selectFirst returns winner and cancels+joins losers before return" {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const Workers = struct {
+        fn fast(cfg: *const u32) u32 {
+            return cfg.* + 1;
+        }
+        fn slow(inner_io: std.Io, loser_joined: *std.atomic.Value(u32)) std.Io.Cancelable!u32 {
+            defer loser_joined.store(1, .release);
+            try inner_io.sleep(.fromSeconds(60), .awake);
+            return 0;
+        }
+    };
+
+    const cfg: u32 = 41;
+    var loser_joined: std.atomic.Value(u32) = .init(0);
+    const winner = try selectFirst(io, .{
+        .fast = .{ Workers.fast, .{&cfg} },
+        .slow = .{ Workers.slow, .{ io, &loser_joined } },
+    });
+
+    switch (winner) {
+        .fast => |v| try std.testing.expectEqual(@as(u32, 42), v),
+        .slow => return error.UnexpectedWinner,
+    }
+    // Loser MUST have been canceled and joined before selectFirst returned.
+    try std.testing.expectEqual(@as(u32, 1), loser_joined.load(.acquire));
+}
+
+test "zest selectFirst handles 1-branch void result without ZST division by zero" {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const Workers = struct {
+        fn setFlag(flag: *std.atomic.Value(u32)) void {
+            flag.store(7, .release);
+        }
+    };
+
+    var flag: std.atomic.Value(u32) = .init(0);
+    const winner = try selectFirst(io, .{
+        .only = .{ Workers.setFlag, .{&flag} },
+    });
+    switch (winner) {
+        .only => {},
+    }
+    try std.testing.expectEqual(@as(u32, 7), flag.load(.acquire));
 }
 

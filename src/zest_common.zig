@@ -271,6 +271,21 @@ pub fn isStdZestScope(ty: Type, zcu: *const Zcu) bool {
     return isStructNamed(ty, zcu, "zest.Scope");
 }
 
+/// Returns true if `ty` is Zig 0.17's `std.Io.Group`.
+pub fn isIoGroupType(ty: Type, zcu: *const Zcu) bool {
+    return isTypeInStdMod(ty, zcu) and isStructNamed(ty, zcu, "Io.Group");
+}
+
+/// Returns true if `ty` is `std.zest.TaskGroup`.
+pub fn isStdZestTaskGroup(ty: Type, zcu: *const Zcu) bool {
+    return isTypeInStdMod(ty, zcu) and isStructNamed(ty, zcu, "zest.TaskGroup");
+}
+
+/// Returns true if `ty` is either `std.Io.Group` or `std.zest.TaskGroup`.
+pub fn isAnyTaskGroupType(ty: Type, zcu: *const Zcu) bool {
+    return isIoGroupType(ty, zcu) or isStdZestTaskGroup(ty, zcu);
+}
+
 /// Returns true if `ty` (unwrapping optionals/error unions) is a non-fn, non-opaque pointer/slice.
 pub fn isTypedPtrOrSlice(ty: Type, zcu: *const Zcu) bool {
     const u = unwrapOptAndErr(ty, zcu);
@@ -493,6 +508,7 @@ pub fn typeCanContainMutablePtrOrSlice(ty: Type, zcu: *const Zcu) bool {
                 }
             },
             .@"struct" => {
+                if (isIoType(u, zcu)) continue;
                 if (u.isTuple(zcu)) {
                     const tuple = ip.indexToKey(u.toIntern()).tuple_type;
                     for (tuple.types.get(ip)) |fty_ip| {
@@ -625,6 +641,53 @@ pub fn isStdZestMutex(ty: Type, zcu: *Zcu, opts: StdZestStructOptions) bool {
     return isStdZestStructType(ty, zcu, "zest.Mutex(", opts);
 }
 
+/// Returns true if `ty` is `std.zest.AsyncMutex(...)`.
+/// Uses trailing `)` check so unrelated nested helper structs cannot match.
+pub fn isStdZestAsyncMutex(ty: Type, zcu: *Zcu, opts: StdZestStructOptions) bool {
+    const u = if (opts.unwrap_opt_err) unwrapOptAndErr(ty, zcu) else ty;
+    if (!isStdZestStructType(u, zcu, "zest.AsyncMutex(", .{ .unwrap_opt_err = false, .require_layout = opts.require_layout })) {
+        return false;
+    }
+    const ip = &zcu.intern_pool;
+    const fqn = ip.loadStructType(u.toIntern()).fqn.toSlice(ip);
+    return std.mem.endsWith(u8, fqn, ")");
+}
+
+/// Returns true if `ty` is `std.zest.Channel(...)`.
+/// Uses trailing `)` check so unrelated nested helper structs cannot match.
+pub fn isStdZestChannel(ty: Type, zcu: *Zcu, opts: StdZestStructOptions) bool {
+    const u = if (opts.unwrap_opt_err) unwrapOptAndErr(ty, zcu) else ty;
+    if (!isStdZestStructType(u, zcu, "zest.Channel(", .{ .unwrap_opt_err = false, .require_layout = opts.require_layout })) {
+        return false;
+    }
+    const ip = &zcu.intern_pool;
+    const fqn = ip.loadStructType(u.toIntern()).fqn.toSlice(ip);
+    return std.mem.endsWith(u8, fqn, ")");
+}
+
+/// Returns true if `ty` is Zig 0.17's `std.Io.Future(...)`.
+pub fn isIoFutureType(ty: Type, zcu: *Zcu) bool {
+    const u = unwrapOptAndErr(ty, zcu);
+    if (!isStdZestStructType(u, zcu, "Io.Future(", .{ .unwrap_opt_err = false })) return false;
+    const ip = &zcu.intern_pool;
+    const fqn = ip.loadStructType(u.toIntern()).fqn.toSlice(ip);
+    return std.mem.endsWith(u8, fqn, ")");
+}
+
+/// Returns true if `ty` is `std.zest.Future(...)`.
+pub fn isStdZestFuture(ty: Type, zcu: *Zcu) bool {
+    const u = unwrapOptAndErr(ty, zcu);
+    if (!isStdZestStructType(u, zcu, "zest.Future(", .{ .unwrap_opt_err = false })) return false;
+    const ip = &zcu.intern_pool;
+    const fqn = ip.loadStructType(u.toIntern()).fqn.toSlice(ip);
+    return std.mem.endsWith(u8, fqn, ")");
+}
+
+/// Returns true if `ty` is either `std.Io.Future(...)` or `std.zest.Future(...)`.
+pub fn isAnyFutureType(ty: Type, zcu: *Zcu) bool {
+    return isIoFutureType(ty, zcu) or isStdZestFuture(ty, zcu);
+}
+
 /// Returns true iff `ty` (traversing pointers, optionals, error unions, arrays, vectors,
 /// structs, tuples, and unions) is or may contain `std.zest.Scope`.
 ///
@@ -695,8 +758,8 @@ pub fn typeCanContainScope(ty: Type, zcu: *Zcu, _: u8) bool {
             .error_union => walker.push(gpa, cur.errorUnionPayload(zcu).toIntern()) catch return true,
             .array, .vector => walker.push(gpa, cur.childType(zcu).toIntern()) catch return true,
             .@"struct" => {
-                if (isStdZestScope(cur, zcu)) return true;
-                if (isMemAllocatorType(cur, zcu)) continue;
+                if (isStdZestScope(cur, zcu) or isAnyTaskGroupType(cur, zcu) or isAnyFutureType(cur, zcu)) return true;
+                if (isMemAllocatorType(cur, zcu) or isIoType(cur, zcu)) continue;
                 if (cur.isTuple(zcu)) {
                     const tuple = ip.indexToKey(cur_ip).tuple_type;
                     for (tuple.types.get(ip)) |fty_ip| {
@@ -706,7 +769,19 @@ pub fn typeCanContainScope(ty: Type, zcu: *Zcu, _: u8) bool {
                 }
                 const st = ip.loadStructType(cur_ip);
                 if (st.layout == .@"packed") {
-                    if (!st.want_layout) return true;
+                    if (!st.want_layout) {
+                        // `std.hash_map.*.Metadata` is a 1-byte packed struct (`u7 + u1`) behind
+                        // `?[*]Metadata` whose layout may not yet be demanded before `put`/`getPtr`
+                        // is analyzed; it can never contain a Scope/TaskGroup/Future.
+                        if (cur.getNamespace(zcu).unwrap()) |ns| {
+                            if (zcu.namespacePtr(ns).fileScope(zcu).mod == zcu.std_mod and
+                                std.mem.endsWith(u8, st.fqn.toSlice(ip), ".Metadata"))
+                            {
+                                continue;
+                            }
+                        }
+                        return true;
+                    }
                     for (st.field_types.get(ip)) |fty_ip| {
                         if (fty_ip == .none) return true;
                         walker.push(gpa, fty_ip) catch return true;
@@ -780,6 +855,8 @@ pub fn isDeeplyInteriorImmutable(zcu: *Zcu, ty: Type, depth: u8) bool {
         .@"struct" => {
             if (isStdAtomicValue(ty, zcu)) return false;
             if (isStdZestMutex(ty, zcu, .{ .unwrap_opt_err = false })) return false;
+            if (isStdZestAsyncMutex(ty, zcu, .{ .unwrap_opt_err = false })) return false;
+            if (isStdZestChannel(ty, zcu, .{ .unwrap_opt_err = false })) return false;
             if (ty.isTuple(zcu)) {
                 const tuple = ip.indexToKey(ty.toIntern()).tuple_type;
                 for (tuple.types.get(ip)) |fty_ip| {

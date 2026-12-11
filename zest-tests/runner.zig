@@ -738,6 +738,7 @@ fn runInfraSuite(
         .{ .name = "fzest_array_to_vector_simd", .func = infraFzestArrayToVectorSimd },
         .{ .name = "fzest_reader_fixed_shared_borrow_soundness", .func = infraFzestReaderFixedSharedBorrowSoundness },
         .{ .name = "fzest_neon_r1_diag_ux_and_reader_fixes", .func = infraFzestNeonR1DiagUxAndReaderFixes },
+        .{ .name = "fzest_structured_async_safety", .func = infraFzestStructuredAsyncSafety },
     };
 
     var passed: usize = 0;
@@ -3043,6 +3044,133 @@ fn infraFzestNeonR1DiagUxAndReaderFixes(_: mem.Allocator, arena: mem.Allocator, 
         \\}
         \\
     , false, "zest.uninit.read");
+}
+
+fn infraFzestStructuredAsyncSafety(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    // Positive: canonical Zig 0.17 structured async on plain .zig under -fzest
+    // (Future, TaskGroup, Io.Future, Io.Group, Channel, AsyncMutex, selectFirst, borrow + mutate after await).
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "async_safe_ok.zig",
+        \\const std = @import("std");
+        \\fn readCfg(cfg: *const u32) u32 {
+        \\    return cfg.* + 1;
+        \\}
+        \\fn addLocked(v: *u32, d: u32) u32 {
+        \\    v.* += d;
+        \\    return v.*;
+        \\}
+        \\fn producer(io: std.Io, ch: *std.zest.Channel(u32), cfg: *const u32) std.Io.Cancelable!void {
+        \\    defer ch.close(io);
+        \\    ch.putOne(io, cfg.*) catch |err| switch (err) {
+        \\        error.Closed => return,
+        \\        error.Canceled => return error.Canceled,
+        \\    };
+        \\}
+        \\fn consumer(io: std.Io, ch: *std.zest.Channel(u32), mu: *std.zest.AsyncMutex(u32)) std.Io.Cancelable!void {
+        \\    while (true) {
+        \\        const item = ch.getOne(io) catch |err| switch (err) {
+        \\            error.Closed => return,
+        \\            error.Canceled => return error.Canceled,
+        \\        };
+        \\        _ = try mu.withLock(io, addLocked, item);
+        \\    }
+        \\}
+        \\fn run(io: std.Io) !u32 {
+        \\    var cfg: u32 = 20;
+        \\    var fut = std.zest.async(io, readCfg, .{&cfg});
+        \\    defer _ = fut.cancel(io);
+        \\    const f_res = fut.await(io);
+        \\    cfg = 22;
+        \\
+        \\    var buf: [4]u32 = undefined;
+        \\    var ch = std.zest.Channel(u32).init(&buf);
+        \\    var mu = std.zest.AsyncMutex(u32).init(0);
+        \\    var group = std.zest.TaskGroup.init();
+        \\    defer group.cancel(io);
+        \\    try group.concurrent(io, producer, .{ io, &ch, &cfg });
+        \\    try group.concurrent(io, consumer, .{ io, &ch, &mu });
+        \\    try group.await(io);
+        \\    const total = try mu.withLock(io, addLocked, f_res);
+        \\    return total;
+        \\}
+        \\pub fn main() void {
+        \\    std.mem.doNotOptimizeAway(run(std.Io.failing) catch 0);
+        \\}
+        \\
+    , false, null);
+
+    // Negative 1: leaked Future on try early-return path -> zest.core.leak.
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "async_leak_try_bad.zig",
+        \\const std = @import("std");
+        \\fn work(x: u32) u32 {
+        \\    return x + 1;
+        \\}
+        \\fn mayFail(flag: bool) error{Boom}!void {
+        \\    if (flag) return error.Boom;
+        \\}
+        \\fn bad(io: std.Io, flag: bool) !u32 {
+        \\    var fut = std.zest.async(io, work, .{1});
+        \\    try mayFail(flag);
+        \\    return fut.await(io);
+        \\}
+        \\pub fn main() void {
+        \\    std.mem.doNotOptimizeAway(bad(std.Io.failing, false) catch 0);
+        \\}
+        \\
+    , false, "zest.core.leak");
+
+    // Negative 2: mutating stack local borrowed by active Future -> zest.core.alias_conflict.
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "async_mutate_borrowed_bad.zig",
+        \\const std = @import("std");
+        \\fn readCfg(cfg: *const u32) u32 {
+        \\    return cfg.*;
+        \\}
+        \\fn bad(io: std.Io) u32 {
+        \\    var cfg: u32 = 10;
+        \\    var fut = std.zest.async(io, readCfg, .{&cfg});
+        \\    cfg = 99;
+        \\    return fut.await(io);
+        \\}
+        \\pub fn main() void {
+        \\    std.mem.doNotOptimizeAway(bad(std.Io.failing));
+        \\}
+        \\
+    , false, "zest.core.alias_conflict");
+
+    // Negative 3: passing raw mutable *u32 into io.async -> zest.core.spawn_unsync.
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "async_raw_mut_spawn_bad.zig",
+        \\const std = @import("std");
+        \\fn race(p: *u32) void {
+        \\    p.* += 1;
+        \\}
+        \\fn bad(io: std.Io) void {
+        \\    var x: u32 = 0;
+        \\    var fut = io.async(race, .{&x});
+        \\    fut.await(io);
+        \\}
+        \\pub fn main() void {
+        \\    bad(std.Io.failing);
+        \\}
+        \\
+    , false, "zest.core.spawn_unsync");
+
+    // Negative 4: returning Future borrowing local stack var -> zest.core.dangling_return.
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "async_return_dangling_future_bad.zig",
+        \\const std = @import("std");
+        \\fn readCfg(cfg: *const u32) u32 {
+        \\    return cfg.*;
+        \\}
+        \\fn bad(io: std.Io, x: u32) std.zest.Future(u32) {
+        \\    const cfg: u32 = x + 1;
+        \\    return std.zest.async(io, readCfg, .{&cfg});
+        \\}
+        \\pub fn main() void {
+        \\    var x: u32 = 7;
+        \\    std.mem.doNotOptimizeAway(&x);
+        \\    var f = bad(std.Io.failing, x);
+        \\    std.mem.doNotOptimizeAway(f.await(std.Io.failing));
+        \\}
+        \\
+    , false, "zest.core.dangling_return");
 }
 
 fn fatal(comptime fmt: []const u8, args: anytype) noreturn {

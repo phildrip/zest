@@ -2610,6 +2610,17 @@ const UninitChecker = struct {
             isOutSliceStructType(zcu, ret_ty);
     }
 
+    /// Returns true if `callee` is `std.zest.Channel(T).init(buffer: []T)`.
+    /// Passing an uninitialized `&buf` does not read `buf`; `Channel` only writes
+    /// queued items before reading them, while `buf` remains uninitialized for direct reads.
+    fn isChannelInitCall(zcu: *Zcu, callee: Air.Inst.Ref, args: []const Air.Inst.Ref, ret_ty: Type) bool {
+        if (args.len < 1) return false;
+        const nav = resolveOrigCalleeNav(zcu, callee) orelse return false;
+        if (!isStdModNav(zcu, nav)) return false;
+        return navFqnHasStructPrefixAndSuffix(zcu, nav, "zest.Channel(", ").init") and
+            ZestCommon.isStdZestChannel(ret_ty, zcu, .{ .unwrap_opt_err = false });
+    }
+
     /// Returns true if `callee` is Zig 0.17's `std.Io.Writer.fixed(buffer: []u8) Writer`.
     /// Passing an uninitialized `&buf` does not read `buf`; `Writer` only writes up to `end`,
     /// while `buf` itself stays uninitialized for direct reads.
@@ -6822,6 +6833,7 @@ const UninitChecker = struct {
                     }
                     const is_out_slice_init = isOutSliceInitCall(self.zcu, call.callee, call.args, ret_ty);
                     const is_io_writer_fixed = isIoWriterFixedCall(self.zcu, call.callee, call.args, ret_ty);
+                    const is_channel_init = isChannelInitCall(self.zcu, call.callee, call.args, ret_ty);
                     const is_do_not_opt = isStdMemDoNotOptimizeAway(self.zcu, call.callee);
                     const orig_nav = resolveOrigCalleeNav(self.zcu, call.callee);
                     const is_std_callee = if (orig_nav) |n| isStdModNav(self.zcu, n) else false;
@@ -6883,6 +6895,7 @@ const UninitChecker = struct {
                         const is_io_reader_out_buf = io_reader_out_kind != .none and arg_idx == 1;
                         const skip_out_buf_read = (is_out_slice_init and arg_idx == 0) or
                             (is_io_writer_fixed and arg_idx == 0) or
+                            (is_channel_init and arg_idx == 0) or
                             (is_alloc_mem_mgmt and arg_idx >= 1) or
                             skip_heap_partial_read or
                             is_crypto_out_buf or
