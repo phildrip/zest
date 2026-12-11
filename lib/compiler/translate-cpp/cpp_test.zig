@@ -21,6 +21,7 @@ const testing = std.testing;
 const Io = std.Io;
 const ClangAst = @import("ClangAst.zig");
 const CppTranslator = @import("CppTranslator.zig");
+const main_cli = @import("main.zig");
 
 test "streaming JSON filter skips implicit decls and system headers while preserving stateful file inheritance" {
     const synthetic_json =
@@ -8352,6 +8353,931 @@ test "zest-7gg Neon R1 (1-6): field/Self collision, class template record_stack,
     defer allocator.free(run.stderr);
     if (run.term != .exited or run.term.exited != 0) {
         std.debug.print("zest-7gg Neon R1 test failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
+            res.zig_source,
+            run.stderr,
+        });
+        return error.ZigTestFailed;
+    }
+}
+
+test "zest-p9p wave1: CLI 2-arg Clang flags never misparsed as input files" {
+    const allocator = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const argv = [_][]const u8{
+        "translate-cpp",
+        "src/foo.cpp",
+        "-isystem",
+        "/opt/gmock/include",
+        "-iquote",
+        "/opt/local/inc",
+        "-idirafter",
+        "/opt/after/inc",
+        "-include",
+        "pch.h",
+        "-imacros",
+        "defs.h",
+        "-iframework",
+        "/System/Frameworks",
+        "-x",
+        "c++",
+        "-MT",
+        "foo.o",
+        "-MQ",
+        "bar.o",
+        "-MF",
+        "foo.d",
+        "-o",
+        "out.zig",
+    };
+
+    var err_msg: []const u8 = "";
+    const cfg = try main_cli.parseCliArgs(a, &argv, null, &err_msg);
+    try testing.expectEqual(@as(usize, 1), cfg.input_paths.len);
+    try testing.expectEqualStrings("src/foo.cpp", cfg.input_paths[0]);
+    try testing.expectEqualStrings("out.zig", cfg.output_path.?);
+    // All 2-arg flags must be forwarded intact in extra_args.
+    try testing.expectEqual(@as(usize, 20), cfg.extra_args.len);
+    try testing.expectEqualStrings("-isystem", cfg.extra_args[0]);
+    try testing.expectEqualStrings("/opt/gmock/include", cfg.extra_args[1]);
+    try testing.expectEqualStrings("-MF", cfg.extra_args[18]);
+    try testing.expectEqualStrings("foo.d", cfg.extra_args[19]);
+}
+
+test "zest-p9p wave1: demand-driven external decl tree-shaking passes ast-check with zero bloat" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(work_dir);
+
+    const ext_hdr_path = try std.fmt.allocPrint(allocator, "{s}/ext_api.h", .{work_dir});
+    defer allocator.free(ext_hdr_path);
+    const ext_hdr_src =
+        \\#pragma once
+        \\typedef unsigned char ext_uchar;
+        \\typedef long ext_off_t;
+        \\typedef void* ext_tdata_t;
+        \\typedef ext_off_t ext_unused_typedef_bloat;
+        \\enum ExtFlags {
+        \\    EXT_FLAG_A = 1,
+        \\    EXT_FLAG_B = 4,
+        \\    EXT_FLAG_C,
+        \\    EXT_UNUSED_BLOAT = 999
+        \\};
+        \\struct ExtOpaque { int secret; };
+        \\struct ExtBase { int base_tag; };
+        \\struct ExtUnusedRecordBloat { double huge[64]; };
+        \\template <typename T, int N = 16>
+        \\struct ExtBuf { T items[N]; };
+        \\namespace extns {
+        \\struct Matrix { int rows; int cols; };
+        \\template <typename T>
+        \\struct Point_ { T x; T y; };
+        \\void* extAlloc(unsigned long n);
+        \\struct UnusedNsBloat { int z; };
+        \\} // namespace extns
+        \\extern "C" int ext_c_api(ExtOpaque* obj, ext_tdata_t buf, ext_off_t sz);
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = ext_hdr_path, .data = ext_hdr_src });
+
+    const cpp_path = try std.fmt.allocPrint(allocator, "{s}/consumer.cpp", .{work_dir});
+    defer allocator.free(cpp_path);
+    const zig_gen_path = try std.fmt.allocPrint(allocator, "{s}/consumer.zig", .{work_dir});
+    defer allocator.free(zig_gen_path);
+
+    const cpp_src =
+        \\#include <vector>
+        \\#include <set>
+        \\#include <memory>
+        \\#include "ext_api.h"
+        \\using namespace std;
+        \\
+        \\class Derived : public ExtBase {
+        \\public:
+        \\    ext_uchar flags;
+        \\    ExtBuf<double, 32> buf;
+        \\    set<int> ids;
+        \\};
+        \\
+        \\vector<extns::Matrix> make_mats(ExtOpaque* obj, ext_tdata_t p, ext_off_t n) {
+        \\    vector<extns::Matrix> out;
+        \\    if (ext_c_api(obj, p, n) == EXT_FLAG_C) {
+        \\        void* mem = extns::extAlloc(16);
+        \\        (void)mem;
+        \\    }
+        \\    return out;
+        \\}
+        \\
+        \\extns::Point_<int> take_pt(std::unique_ptr<int, void (*)(void*)> up) {
+        \\    (void)up;
+        \\    extns::Point_<int> pt;
+        \\    return pt;
+        \\}
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cpp_path, .data = cpp_src });
+
+    const json_bytes = try ClangAst.dumpClangAstJson(allocator, io, .{
+        .source_path = cpp_path,
+        .extra_args = &.{ "-I", work_dir },
+    });
+    defer allocator.free(json_bytes);
+
+    const res = try CppTranslator.translateJson(allocator, json_bytes, .{
+        .source_file = cpp_path,
+        .include_dirs = &.{work_dir},
+    }, .{ .io = io });
+    defer res.deinit(allocator);
+
+    try testing.expectEqual(@as(usize, 0), res.parse_error_count);
+    // Demand-driven: referenced external symbols emitted, unreferenced header bloat skipped!
+    try testing.expect(std.mem.find(u8, res.zig_source, "ext_uchar") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "EXT_FLAG_C") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "= 5;") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "ExtUnusedRecordBloat") == null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "ext_unused_typedef_bloat") == null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "EXT_UNUSED_BLOAT") == null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "UnusedNsBloat") == null);
+    // Unqualified `vector<...>` & `set<...>` lowered directly (no mangled `vector_*` or `set_*`).
+    try testing.expect(std.mem.find(u8, res.zig_source, "vector_extns") == null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "set_int") == null);
+
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_gen_path, .data = res.zig_source });
+    const ast_run = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "ast-check", zig_gen_path },
+    });
+    defer allocator.free(ast_run.stdout);
+    defer allocator.free(ast_run.stderr);
+    if (ast_run.term != .exited or ast_run.term.exited != 0) {
+        std.debug.print("zest-p9p demand-driven ast-check failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
+            res.zig_source,
+            ast_run.stderr,
+        });
+        return error.ZigAstCheckFailed;
+    }
+}
+
+test "zest-p9p wave1: surgical AST and Sema fixes (buckets 9-25)" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(work_dir);
+
+    const shim_dir = try std.fmt.allocPrint(allocator, "{s}/shim", .{work_dir});
+    defer allocator.free(shim_dir);
+    try ClangAst.writeGtestShimHeaders(io, shim_dir);
+
+    // Skipped external header for shadowing (`model`), overloaded decls, and custom string `==`
+    const ext_hdr_path = try std.fmt.allocPrint(allocator, "{s}/ext_types.h", .{work_dir});
+    defer allocator.free(ext_hdr_path);
+    const ext_hdr_src =
+        \\#pragma once
+        \\struct model { int n; };
+        \\struct CustomStr { const char* s; };
+        \\bool operator==(const CustomStr& a, const char* b);
+        \\int ext_overloaded(int a);
+        \\int ext_overloaded(int a, int b);
+        \\struct ExtStaticHelper {
+        \\    static bool isValidSize(int w, int h);
+        \\};
+        \\namespace ext_cv {
+        \\void* fastAlloc(unsigned long n);
+        \\}
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = ext_hdr_path, .data = ext_hdr_src });
+
+    // Paired header `surgical.h` declaring extern const array + namespace alias + VTable interface
+    const paired_hdr_path = try std.fmt.allocPrint(allocator, "{s}/surgical.h", .{work_dir});
+    defer allocator.free(paired_hdr_path);
+    const paired_hdr_src =
+        \\#pragma once
+        \\#include <stddef.h>
+        \\extern const int kPairedTable[4];
+        \\namespace ns_box {
+        \\struct Box {
+        \\    int v;
+        \\    Box(int x) : v(x) {}
+        \\};
+        \\inline Box makeBox(int x) { return Box(x); }
+        \\class Iface {
+        \\public:
+        \\    virtual ~Iface() = default;
+        \\    virtual int getVal() const = 0;
+        \\};
+        \\class OuterWithNestedIface {
+        \\public:
+        \\    class NestedIface {
+        \\    public:
+        \\        virtual ~NestedIface() = default;
+        \\        virtual void onNotify() = 0;
+        \\    };
+        \\    int x;
+        \\};
+        \\} // namespace ns_box
+        \\using Box = ns_box::Box;
+        \\using Iface = ns_box::Iface;
+        \\template <int N, typename T>
+        \\inline T alignUp(T size) {
+        \\    return (size + (N - 1)) & ~(N - 1);
+        \\}
+        \\template <typename T, size_t N>
+        \\constexpr size_t countOf(T const (&)[N]) {
+        \\    return N;
+        \\}
+        \\template <typename T>
+        \\bool operator==(const ns_box::Box& a, T b) { return a.v == static_cast<int>(b); }
+        \\template <typename T>
+        \\bool operator==(T a, const ns_box::Box& b) { return static_cast<int>(a) == b.v; }
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = paired_hdr_path, .data = paired_hdr_src });
+
+    const cpp_path = try std.fmt.allocPrint(allocator, "{s}/surgical.cpp", .{work_dir});
+    defer allocator.free(cpp_path);
+    const zig_gen_path = try std.fmt.allocPrint(allocator, "{s}/surgical.zig", .{work_dir});
+    defer allocator.free(zig_gen_path);
+
+    const cpp_src =
+        \\#include <stdarg.h>
+        \\#include <stdint.h>
+        \\#include <optional>
+        \\#include <string>
+        \\#include "ext_types.h"
+        \\#include "surgical.h"
+        \\
+        \\// Read-only std::optional local must stay `const` (never `local variable is never mutated`)
+        \\int unwrapOpt(std::optional<int> maybe) {
+        \\    auto pos = maybe;
+        \\    return pos.has_value() ? pos.value() : -1;
+        \\}
+        \\
+        \\// External static CXXMethodDecl call must be demand-emitted
+        \\bool checkSize(int w, int h) { return ExtStaticHelper::isValidSize(w, h); }
+        \\
+        \\// #9: paired-header extern const defined in .cpp + overloaded definitions from skipped header
+        \\const int kPairedTable[4] = { 10, 20, 30, 40 };
+        \\int ext_overloaded(int a) { return a + 1; }
+        \\int ext_overloaded(int a, int b) { return a + b; }
+        \\namespace ext_cv {
+        \\void* fastAlloc(unsigned long n) { (void)n; return nullptr; }
+        \\}
+        \\void* callFastAlloc(unsigned long n) { return ext_cv::fastAlloc(n); }
+        \\
+        \\// #11 & #14: variadic with local `va_list args;` + `va_list` param
+        \\void logFmt(const char* fmt, ...) {
+        \\    (void)fmt;
+        \\    va_list args;
+        \\    (void)args;
+        \\}
+        \\void takeVaList(va_list ap) { (void)ap; }
+        \\
+        \\// #13 & #17: parameter & reassigned local shadowing external type `model`
+        \\int useModel(const model* model) { return model != nullptr ? 1 : 0; }
+        \\void clearModel(model* model) { model = nullptr; }
+        \\
+        \\// #15: custom string `==` with string literal
+        \\bool isXml(const CustomStr& s) { return s == "XML"; }
+        \\
+        \\// #16: unary negative zero integer literal
+        \\const int8_t kSkew[2] = { -0, -2 };
+        \\
+        \\// #18: delete[] on already-used local pointer (no pointless discard)
+        \\int sumAndDelete(int n) {
+        \\    int* buf = new int[n];
+        \\    buf = buf + 0;
+        \\    int x = buf[0];
+        \\    delete[] buf;
+        \\    return x;
+        \\}
+        \\
+        \\// #19: function-local static returning address
+        \\struct Counter { int count; };
+        \\Counter* getGlobalCounter() {
+        \\    static Counter g_counter = { 42 };
+        \\    return &g_counter;
+        \\}
+        \\
+        \\// #20: pointer-to-member call
+        \\struct Caller {
+        \\    int base;
+        \\    int (Caller::*fn)(int) const;
+        \\    int invoke(int x) const { return (this->*fn)(x); }
+        \\};
+        \\
+        \\// #22: global const std::string & std::wstring initialized from literal
+        \\const std::string kGlobalStr = "hello";
+        \\const std::wstring kGlobalWStr = L"world";
+        \\
+        \\// #23: duplicate C++ enum tag alias
+        \\enum class BlendMode {
+        \\    kNormal = 0,
+        \\    kLuminosity = 15,
+        \\    kLast = kLuminosity,
+        \\};
+        \\
+        \\// #24: 2D array dimension order (`int[6][4]` -> `[6][4]i32`)
+        \\const int kGrid[6][4] = {
+        \\    { 0, 1, 2, 3 }, { 4, 5, 6, 7 }, { 8, 9, 10, 11 },
+        \\    { 12, 13, 14, 15 }, { 16, 17, 18, 19 }, { 20, 21, 22, 23 },
+        \\};
+        \\
+        \\// #25: SIMD vector typedefs
+        \\typedef double __m256d __attribute__((__vector_size__(32), __aligned__(32)));
+        \\typedef float __m128 __attribute__((__vector_size__(16), __aligned__(16)));
+        \\extern "C" __m256d simd_zero_pd();
+        \\__m256d useSimd(__m128 a) {
+        \\    (void)a;
+        \\    __m256d z = simd_zero_pd();
+        \\    return z;
+        \\}
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cpp_path, .data = cpp_src });
+
+    const json_bytes = try ClangAst.dumpClangAstJson(allocator, io, .{
+        .source_path = cpp_path,
+        .extra_args = &.{ "-I", work_dir, "-I", shim_dir },
+    });
+    defer allocator.free(json_bytes);
+
+    const res = try CppTranslator.translateJson(allocator, json_bytes, .{
+        .source_file = cpp_path,
+        .include_dirs = &.{work_dir},
+    }, .{ .io = io });
+    defer res.deinit(allocator);
+
+    try testing.expectEqual(@as(usize, 0), res.parse_error_count);
+    // Spot-check key syntactic invariants
+    try testing.expect(std.mem.find(u8, res.zig_source, "_zest_varargs: anytype") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "comptime N:") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "builtin.VaList") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "mem.eql(u8,") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "-0") == null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "_static_g_counter") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "->*") == null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "pub const k_last: @This() = .k_luminosity;") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "[6][4]i32") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "pub const __m256d = @Vector(4, f64);") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "pub const __m128 = @Vector(4, f32);") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "ext_cv.fastAlloc(") != null);
+
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_gen_path, .data = res.zig_source });
+    const ast_run = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "ast-check", zig_gen_path },
+    });
+    defer allocator.free(ast_run.stdout);
+    defer allocator.free(ast_run.stderr);
+    if (ast_run.term != .exited or ast_run.term.exited != 0) {
+        std.debug.print("zest-p9p surgical ast-check failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
+            res.zig_source,
+            ast_run.stderr,
+        });
+        return error.ZigAstCheckFailed;
+    }
+
+    // Also verify Deep Sema on the comptime global wstring, enum alias, 2D array, SIMD, static local, and alignUp!
+    const sema_driver_path = try std.fmt.allocPrint(allocator, "{s}/sema_driver.zig", .{work_dir});
+    defer allocator.free(sema_driver_path);
+    const sema_driver =
+        \\const m = @import("surgical.zig");
+        \\comptime {
+        \\    _ = m.kPairedTable;
+        \\    _ = m.kGlobalStr;
+        \\    _ = m.kGlobalWStr;
+        \\    _ = m.BlendMode.k_last;
+        \\    _ = m.kGrid;
+        \\    _ = m.kSkew;
+        \\    _ = m.useSimd;
+        \\    _ = m.getGlobalCounter;
+        \\    _ = m.Caller.invoke;
+        \\    _ = m.alignUp(16, i32, 17);
+        \\    _ = m.ns_box.makeBox;
+        \\    _ = m.Iface.getVal;
+        \\    _ = m.ext_overloaded;
+        \\    _ = m.callFastAlloc;
+        \\}
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = sema_driver_path, .data = sema_driver });
+    const sema_run = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "build-obj", "-fno-emit-bin", "-lc", sema_driver_path },
+    });
+    defer allocator.free(sema_run.stdout);
+    defer allocator.free(sema_run.stderr);
+    if (sema_run.term != .exited or sema_run.term.exited != 0) {
+        std.debug.print("zest-p9p surgical Deep Sema failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
+            res.zig_source,
+            sema_run.stderr,
+        });
+        return error.ZigSemaFailed;
+    }
+}
+
+test "zest-p9p wave1 neon r1: all 12 adversarial defects" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    // Defect #10b: multiarch GCC stdlib header path must be detected by isCppStdlibHeader
+    try testing.expect(ClangAst.isCppStdlibHeader("/usr/include/x86_64-linux-gnu/c++/13/bits/c++config.h"));
+    try testing.expect(ClangAst.isCppStdlibHeader("/usr/include/c++/13/vector"));
+    try testing.expect(!ClangAst.isCppStdlibHeader("/usr/include/regex.h"));
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(work_dir);
+
+    const shim_dir = try std.fmt.allocPrint(allocator, "{s}/shim", .{work_dir});
+    defer allocator.free(shim_dir);
+    try ClangAst.writeGtestShimHeaders(io, shim_dir);
+
+    // Skipped external header exercising Defects #2, #3, #10a
+    const ext_hdr_path = try std.fmt.allocPrint(allocator, "{s}/r1_ext.h", .{work_dir});
+    defer allocator.free(ext_hdr_path);
+    const ext_hdr_src =
+        \\#pragma once
+        \\#include <vector>
+        \\struct OpaqueFileImpl { int fd; };
+        \\typedef OpaqueFileImpl MyFile;
+        \\extern "C" int ext_read_file(MyFile* f);
+        \\struct ExtPath {
+        \\    struct Point { float x; float y; };
+        \\};
+        \\struct TransitiveVal { int v; };
+        \\typedef TransitiveVal TransitiveAlias;
+        \\typedef std::vector<int> ExtIntVec;
+        \\struct ExtWideStr { const wchar_t* s; };
+        \\bool operator==(const ExtWideStr& a, const wchar_t* b);
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = ext_hdr_path, .data = ext_hdr_src });
+
+    // Paired header exercising Defects #5, #9, #12
+    const paired_hdr_path = try std.fmt.allocPrint(allocator, "{s}/r1_defects.h", .{work_dir});
+    defer allocator.free(paired_hdr_path);
+    const paired_hdr_src =
+        \\#pragma once
+        \\extern const int kOrderTable[2];
+        \\namespace outer_ns {
+        \\struct Shared { int v; };
+        \\namespace inner_ns {
+        \\inline Shared makeShared(int x) { return Shared{ x }; }
+        \\} // namespace inner_ns
+        \\} // namespace outer_ns
+        \\using Shared = outer_ns::Shared;
+        \\
+        \\template <typename T, T Bias>
+        \\inline T addBias(T x) { return x + Bias; }
+        \\
+        \\template <auto K>
+        \\inline int getAutoConst() { return static_cast<int>(K); }
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = paired_hdr_path, .data = paired_hdr_src });
+
+    const cpp_path = try std.fmt.allocPrint(allocator, "{s}/r1_defects.cpp", .{work_dir});
+    defer allocator.free(cpp_path);
+    const zig_gen_path = try std.fmt.allocPrint(allocator, "{s}/r1_defects.zig", .{work_dir});
+    defer allocator.free(zig_gen_path);
+
+    const cpp_src =
+        \\#include <memory>
+        \\#include <deque>
+        \\#include <set>
+        \\#include <stdint.h>
+        \\#include "r1_ext.h"
+        \\#include "r1_defects.h"
+        \\#include "testing/gtest/include/gtest/gtest.h"
+        \\
+        \\// Defect #1: pointer-to-array + fn ptr returning unique_ptr with fn-ptr deleter
+        \\int sumRows(const int (*mat)[4], int rows) {
+        \\    int s = 0;
+        \\    for (int i = 0; i < rows; ++i) s += mat[i][0];
+        \\    return s;
+        \\}
+        \\using UniqueFn = std::unique_ptr<int, void (*)(void*)> (*)(int);
+        \\void takeUniqueFn(UniqueFn f) { (void)f; }
+        \\
+        \\// Defect #2: pointer-first then transitive value upgrade + nested record type + typedef-to-opaque
+        \\void takeTransPtr(TransitiveVal* p) { (void)p; }
+        \\TransitiveAlias takeTransVal(TransitiveAlias v) { return v; }
+        \\void takePathAndPoint(ExtPath* p, ExtPath::Point pt) { (void)p; (void)pt; }
+        \\int callExtFile(MyFile* f) { return ext_read_file(f); }
+        \\
+        \\// Defect #3: typedef to std::vector from skipped header must trigger `const std = @import("std");`
+        \\void takeExtVec(ExtIntVec* v) { (void)v; }
+        \\
+        \\// Defect #4: wide string == L"..." + C pointer null == "" must be false (not true!) + char* single ptr
+        \\bool isWideXml(const ExtWideStr& w) { return w == L"XML"; }
+        \\bool rawNullEqEmpty(const char* p) { return p == ""; }
+        \\
+        \\// Defect #5: enum alias auto-increment preservation + switch on alias enumerator
+        \\enum class ColorMode {
+        \\    kFirst = 0,
+        \\    kAlias = kFirst,
+        \\    kNext,
+        \\};
+        \\int matchColor(ColorMode m) {
+        \\    switch (m) {
+        \\        case ColorMode::kAlias: return 10;
+        \\        case ColorMode::kNext: return 20;
+        \\        default: return 0;
+        \\    }
+        \\}
+        \\
+        \\// Defect #6: uninitialized static zero-init + static with user ctor + static auto + sibling blocks
+        \\struct NonTrivialInit {
+        \\    int val;
+        \\    NonTrivialInit() : val(77) {}
+        \\};
+        \\int bumpStaticZero() {
+        \\    static int counter;
+        \\    counter += 1;
+        \\    return counter;
+        \\}
+        \\int getNonTrivialStatic() {
+        \\    static NonTrivialInit inst;
+        \\    return inst.val;
+        \\}
+        \\int siblingStaticBlocks(bool pick) {
+        \\    if (pick) {
+        \\        static int s = 11;
+        \\        return s;
+        \\    } else {
+        \\        static int s = 22;
+        \\        return s;
+        \\    }
+        \\}
+        \\
+        \\// Defect #7: SIMD vector pointer/array + long (isize) 8-byte lane + `sizeof(double) * 4`
+        \\typedef long simd_i64x2 __attribute__((__vector_size__(16)));
+        \\typedef double simd_f64x4 __attribute__((__vector_size__(sizeof(double) * 4)));
+        \\typedef int simd_i32x4 __attribute__((__vector_size__(2 * 8)));
+        \\void takeSimdPtr(const simd_f64x4* p, simd_i64x2 a, simd_i32x4 b) { (void)p; (void)a; (void)b; }
+        \\
+        \\// Defect #8: fn ptr taking data-member-ptr param (NOT a PMF!) + const noexcept PMF + typedef PMF
+        \\struct PmfTarget {
+        \\    int base;
+        \\    int get(int x) const noexcept { return base + x; }
+        \\};
+        \\using PmfAlias = int (PmfTarget::*)(int) const noexcept;
+        \\void registerMemberPtrCb(void (*cb)(int PmfTarget::*)) { (void)cb; }
+        \\int invokeTypedefPmf(const PmfTarget* t, PmfAlias fn_ptr, int x) {
+        \\    return (t->*fn_ptr)(x);
+        \\}
+        \\
+        \\// Defect #9: definition followed by trailing `extern` redeclaration must NOT be dropped!
+        \\const int kOrderTable[2] = { 100, 200 };
+        \\extern const int kOrderTable[2];
+        \\
+        \\// Defect #11: std::unique_ptr<const int[]> + std::deque/std::set RAII deinit
+        \\void useUniqueConstArr(std::unique_ptr<const int[]> p) { (void)p; }
+        \\void useDequeAndSet() {
+        \\    std::deque<int> dq;
+        \\    std::set<int> st;
+        \\}
+        \\
+        \\TEST(NeonR1Defects, RuntimeChecks) {
+        \\    // Defect #1
+        \\    const int grid[2][4] = { { 3, 0, 0, 0 }, { 7, 0, 0, 0 } };
+        \\    EXPECT_EQ(10, sumRows(grid, 2));
+        \\    // Defect #4: nullptr == "" MUST be false!
+        \\    EXPECT_FALSE(rawNullEqEmpty(nullptr));
+        \\    // Defect #5: kNext must equal 1 (NOT 2!), and switch on kAlias matches kFirst!
+        \\    EXPECT_EQ(1, static_cast<int>(ColorMode::kNext));
+        \\    EXPECT_EQ(10, matchColor(ColorMode::kFirst));
+        \\    EXPECT_EQ(20, matchColor(ColorMode::kNext));
+        \\    // Defect #6: uninitialized static starts at 0, user-ctor static runs ctor, sibling statics distinct
+        \\    EXPECT_EQ(1, bumpStaticZero());
+        \\    EXPECT_EQ(2, bumpStaticZero());
+        \\    EXPECT_EQ(77, getNonTrivialStatic());
+        \\    EXPECT_EQ(11, siblingStaticBlocks(true));
+        \\    EXPECT_EQ(22, siblingStaticBlocks(false));
+        \\    // Defect #9: definition preserved despite trailing extern redecl
+        \\    EXPECT_EQ(300, kOrderTable[0] + kOrderTable[1]);
+        \\    // Defect #12: nested namespace referencing outer_ns::Shared + template <typename T, T Bias>
+        \\    outer_ns::Shared sh = outer_ns::inner_ns::makeShared(9);
+        \\    EXPECT_EQ(9, sh.v);
+        \\}
+        \\
+    ;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cpp_path, .data = cpp_src });
+
+    const json_bytes = try ClangAst.dumpClangAstJson(allocator, io, .{
+        .source_path = cpp_path,
+        .extra_args = &.{ "-I", work_dir, "-I", shim_dir },
+    });
+    defer allocator.free(json_bytes);
+
+    const res = try CppTranslator.translateJson(allocator, json_bytes, .{
+        .source_file = cpp_path,
+        .include_dirs = &.{work_dir},
+    }, .{ .io = io });
+    defer res.deinit(allocator);
+
+    try testing.expectEqual(@as(usize, 0), res.parse_error_count);
+    // Defect #1: pointer-to-array must NOT become `fn () i32`
+    try testing.expect(std.mem.find(u8, res.zig_source, "[4]i32") != null);
+    // Defect #2: typedef-to-opaque must remain `?*MyFile` (NOT `[*c]MyFile`), and ExtPath merged once
+    try testing.expect(std.mem.find(u8, res.zig_source, "[*c]MyFile") == null);
+    // Defect #4: wide string == uses zest_wstr / i32
+    try testing.expect(std.mem.find(u8, res.zig_source, "zest_wstr.asSlice") != null);
+    // Defect #5: k_next explicitly gets `= 1` after skipped alias
+    try testing.expect(std.mem.find(u8, res.zig_source, "k_next = 1") != null);
+    // Defect #7: simd_i64x2 -> @Vector(2, isize), simd_f64x4 -> @Vector(4, f64), simd_i32x4 -> @Vector(4, i32)
+    try testing.expect(std.mem.find(u8, res.zig_source, "@Vector(2, isize)") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "@Vector(4, f64)") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "@Vector(4, i32)") != null);
+    // Defect #8: typedef'd PMF call unwraps `.?`
+    try testing.expect(std.mem.find(u8, res.zig_source, "fn_ptr.?(t.?, x)") != null);
+    // Defect #11: unique_ptr<const int[]> -> ?[*]const i32 and deque/set get RAII deinit
+    try testing.expect(std.mem.find(u8, res.zig_source, "?[*]const i32") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "defer dq.deinit(") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "defer zest_map.deinit(&st)") != null);
+    // Defect #12: `template <typename T, T Bias>` has `comptime Bias: T`, `template <auto K>` has `comptime K: anytype`,
+    // and nested `inner_ns` qualifies `outer_ns.Shared` (NOT `outer_ns.inner_ns.Shared`)!
+    try testing.expect(std.mem.find(u8, res.zig_source, "comptime Bias: T") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "comptime K: anytype") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "outer_ns.inner_ns.Shared") == null);
+
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_gen_path, .data = res.zig_source });
+    const run = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "test", "-lc", zig_gen_path },
+    });
+    defer allocator.free(run.stdout);
+    defer allocator.free(run.stderr);
+    if (run.term != .exited or run.term.exited != 0) {
+        std.debug.print("zest-p9p Neon R1 test failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
+            res.zig_source,
+            run.stderr,
+        });
+        return error.ZigTestFailed;
+    }
+
+    // Standalone Defect #3 verification: a TU with ZERO direct `std.` usage
+    // whose ONLY `std.` comes from a demanded external typedef (`typedef std::vector<int> ExtIntVec;`)
+    // MUST still emit `const std = @import("std");` and pass `zig ast-check`!
+    const std_only_cpp = try std.fmt.allocPrint(allocator, "{s}/r1_std_from_ext.cpp", .{work_dir});
+    defer allocator.free(std_only_cpp);
+    const std_only_zig = try std.fmt.allocPrint(allocator, "{s}/r1_std_from_ext.zig", .{work_dir});
+    defer allocator.free(std_only_zig);
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = std_only_cpp,
+        .data =
+            \\#include "r1_ext.h"
+            \\void onlyExtVec(ExtIntVec* v) { (void)v; }
+            \\
+        ,
+    });
+    const std_json = try ClangAst.dumpClangAstJson(allocator, io, .{
+        .source_path = std_only_cpp,
+        .extra_args = &.{ "-I", work_dir },
+    });
+    defer allocator.free(std_json);
+    const std_res = try CppTranslator.translateJson(allocator, std_json, .{
+        .source_file = std_only_cpp,
+        .include_dirs = &.{work_dir},
+    }, .{ .io = io });
+    defer std_res.deinit(allocator);
+    try testing.expectEqual(@as(usize, 0), std_res.parse_error_count);
+    try testing.expect(std.mem.find(u8, std_res.zig_source, "const std = @import(\"std\");") != null);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = std_only_zig, .data = std_res.zig_source });
+    const std_ast = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "ast-check", std_only_zig },
+    });
+    defer allocator.free(std_ast.stdout);
+    defer allocator.free(std_ast.stderr);
+    if (std_ast.term != .exited or std_ast.term.exited != 0) {
+        std.debug.print("Defect #3 standalone ast-check failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
+            std_res.zig_source,
+            std_ast.stderr,
+        });
+        return error.ZigAstCheckFailed;
+    }
+
+    // Standalone Defect #10a verification: synthetic JSON enum with a BinaryOperator
+    // initializer lacking `ConstantExpr.value` must NOT mis-extract the left operand (`1`)
+    // nor fabricate `next_val` for a following enumerator.
+    const synth_enum_json =
+        \\{
+        \\  "id": "0x1",
+        \\  "kind": "TranslationUnitDecl",
+        \\  "inner": [
+        \\    {
+        \\      "id": "0x10",
+        \\      "kind": "EnumDecl",
+        \\      "loc": { "file": "/proj/ext.h" },
+        \\      "inner": [
+        \\        {
+        \\          "id": "0x11",
+        \\          "kind": "EnumConstantDecl",
+        \\          "name": "EXPR_CONST",
+        \\          "inner": [
+        \\            {
+        \\              "id": "0x12",
+        \\              "kind": "BinaryOperator",
+        \\              "opcode": "+",
+        \\              "inner": [
+        \\                { "id": "0x13", "kind": "IntegerLiteral", "value": "1" },
+        \\                { "id": "0x14", "kind": "IntegerLiteral", "value": "2" }
+        \\              ]
+        \\            }
+        \\          ]
+        \\        },
+        \\        {
+        \\          "id": "0x15",
+        \\          "kind": "EnumConstantDecl",
+        \\          "name": "AFTER_EXPR"
+        \\        }
+        \\      ]
+        \\    }
+        \\  ]
+        \\}
+    ;
+    var parsed_synth = try ClangAst.extractUserDecls(allocator, synth_enum_json, .{
+        .source_file = "/proj/main.cpp",
+        .include_dirs = &.{"/proj"},
+    });
+    defer parsed_synth.deinit();
+    for (parsed_synth.external_symbols) |sym| {
+        if (std.mem.eql(u8, sym.name, "EXPR_CONST") or std.mem.eql(u8, sym.name, "AFTER_EXPR")) {
+            try testing.expect(sym.enum_const_value == null);
+        }
+    }
+}
+
+test "zest-p9p wave1 neon r2: 4 surgical sema fixes" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const work_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(work_dir);
+    const ext_dir = try std.fmt.allocPrint(allocator, "{s}/r2_ext_inc", .{work_dir});
+    defer allocator.free(ext_dir);
+    try Io.Dir.cwd().createDirPath(io, ext_dir);
+    const shim_dir = try std.fmt.allocPrint(allocator, "{s}/gtest_shim", .{work_dir});
+    defer allocator.free(shim_dir);
+    try ClangAst.writeGtestShimHeaders(io, shim_dir);
+
+    const ext_hdr_path = try std.fmt.allocPrint(allocator, "{s}/r2_ext.h", .{ext_dir});
+    defer allocator.free(ext_hdr_path);
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = ext_hdr_path,
+        .data =
+            \\#pragma once
+            \\// Fix #3: self-referential typedef, anonymous struct typedef, and pointer typedef
+            \\typedef struct SelfCtx SelfCtx;
+            \\typedef struct { int x; } AnonCtx;
+            \\struct OpaqueHandleImpl;
+            \\typedef struct OpaqueHandleImpl* OpaqueHandle;
+            \\extern "C" int useSelfCtx(SelfCtx* c);
+            \\extern "C" int useAnonCtx(AnonCtx* c);
+            \\extern "C" void closeHandle(OpaqueHandle* h);
+            \\
+            \\// Fix #4a: 2-hop typedef chain for .pointer_type -> .value_type upgrade
+            \\struct TwoHopTarget {};
+            \\typedef TwoHopTarget TwoHopMid;
+            \\typedef TwoHopMid TwoHopLeaf;
+            \\
+            \\// Fix #4b: multi-level external paths inside an existing top-level user namespace
+            \\namespace ext_cv {
+            \\    struct Mat {
+            \\        struct MSize { int dims; };
+            \\    };
+            \\    namespace detail {
+            \\        struct Helper { int id; };
+            \\    }
+            \\}
+            \\
+        ,
+    });
+
+    const cpp_path = try std.fmt.allocPrint(allocator, "{s}/r2_fixes.cpp", .{work_dir});
+    defer allocator.free(cpp_path);
+    const zig_gen_path = try std.fmt.allocPrint(allocator, "{s}/r2_fixes.zig", .{work_dir});
+    defer allocator.free(zig_gen_path);
+
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = cpp_path,
+        .data =
+            \\#include <cstddef>
+            \\#include "gtest/gtest.h"
+            \\#include "r2_ext.h"
+            \\
+            \\// Fix #1: function-local static reference auto-deref
+            \\int g_static_ref_target = 42;
+            \\int readStaticRef() {
+            \\    static const int& r = g_static_ref_target;
+            \\    return r;
+            \\}
+            \\
+            \\// Fix #2: direct nullptr == "" / NULL == "" pointer comparison
+            \\bool directNullEqEmpty() {
+            \\    return (nullptr == "") || ("" == nullptr) || (NULL == "");
+            \\}
+            \\bool directNullNeEmpty() {
+            \\    return (nullptr != "") && ("" != nullptr);
+            \\}
+            \\
+            \\// Fix #3: extern "C" prototypes on self-ref, anonymous-struct, and pointer typedefs
+            \\int callExternalCtxs(SelfCtx* a, AnonCtx* b, OpaqueHandle* h) {
+            \\    closeHandle(h);
+            \\    return useSelfCtx(a) + useAnonCtx(b);
+            \\}
+            \\
+            \\// Fix #4a: pointer demand on target+mid BEFORE by-value demand on leaf
+            \\void takeTwoHopPtrs(TwoHopTarget* t, TwoHopMid* m) { (void)t; (void)m; }
+            \\struct HoldsTwoHopLeaf {
+            \\    TwoHopLeaf leaf;
+            \\};
+            \\
+            \\// Fix #4b: user namespace `ext_cv` + multi-level external members `ext_cv::Mat::MSize` / `ext_cv::detail::Helper`
+            \\namespace ext_cv {
+            \\    void userMarker(int x) { (void)x; }
+            \\}
+            \\void touchExtCvNested(ext_cv::Mat* m, ext_cv::Mat::MSize* s, ext_cv::detail::Helper* h) {
+            \\    (void)m;
+            \\    (void)s;
+            \\    (void)h;
+            \\}
+            \\
+            \\TEST(NeonR2Fixes, RuntimeAndSemaChecks) {
+            \\    // Fix #1
+            \\    EXPECT_EQ(42, readStaticRef());
+            \\    g_static_ref_target = 99;
+            \\    EXPECT_EQ(99, readStaticRef());
+            \\    // Fix #2
+            \\    EXPECT_FALSE(directNullEqEmpty());
+            \\    EXPECT_TRUE(directNullNeEmpty());
+            \\    // Fix #4a: instantiate HoldsTwoHopLeaf by value to prove TwoHopTarget is sized!
+            \\    HoldsTwoHopLeaf holder{};
+            \\    (void)holder;
+            \\    // Fix #4b: call touchExtCvNested with nulls to verify multi-level splice into `pub const ext_cv`!
+            \\    ext_cv::userMarker(1);
+            \\    touchExtCvNested(nullptr, nullptr, nullptr);
+            \\    // Fix #3: call external C functions through opaque/pointer typedefs at runtime!
+            \\    EXPECT_EQ(12, callExternalCtxs(nullptr, nullptr, nullptr));
+            \\}
+            \\
+        ,
+    });
+
+    const json_bytes = try ClangAst.dumpClangAstJson(allocator, io, .{
+        .source_path = cpp_path,
+        .extra_args = &.{ "-I", ext_dir, "-I", shim_dir },
+    });
+    defer allocator.free(json_bytes);
+
+    const res = try CppTranslator.translateJson(allocator, json_bytes, .{
+        .source_file = cpp_path,
+        .include_dirs = &.{work_dir},
+    }, .{ .io = io });
+    defer res.deinit(allocator);
+
+    try testing.expectEqual(@as(usize, 0), res.parse_error_count);
+    // Fix #3: opaque self-ref & anon-struct typedefs must use `?*`, never `[*c]`
+    try testing.expect(std.mem.find(u8, res.zig_source, "[*c]SelfCtx") == null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "[*c]AnonCtx") == null);
+    // Fix #4a: TwoHopTarget upgraded to `extern struct {}` across 2-hop typedef chain
+    try testing.expect(std.mem.find(u8, res.zig_source, "pub const TwoHopTarget = extern struct {};") != null);
+    // Fix #4b: multi-level `ext_cv.Mat.MSize` / `ext_cv.detail.Helper` spliced inside existing `pub const ext_cv = struct {`
+    try testing.expect(std.mem.find(u8, res.zig_source, "pub const ext_cv = extern struct") == null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "    pub const Mat = extern struct {") != null);
+    try testing.expect(std.mem.find(u8, res.zig_source, "    pub const detail = extern struct {") != null);
+
+    const c_stubs_path = try std.fmt.allocPrint(allocator, "{s}/r2_stubs.c", .{work_dir});
+    defer allocator.free(c_stubs_path);
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = c_stubs_path,
+        .data =
+            \\void closeHandle(void** h) { (void)h; }
+            \\int useSelfCtx(void* c) { return c ? 1 : 7; }
+            \\int useAnonCtx(void* c) { return c ? 2 : 5; }
+            \\
+        ,
+    });
+
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_gen_path, .data = res.zig_source });
+    const run = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "test", "-lc", c_stubs_path, zig_gen_path },
+    });
+    defer allocator.free(run.stdout);
+    defer allocator.free(run.stderr);
+    if (run.term != .exited or run.term.exited != 0) {
+        std.debug.print("zest-p9p Neon R2 test failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
             res.zig_source,
             run.stderr,
         });

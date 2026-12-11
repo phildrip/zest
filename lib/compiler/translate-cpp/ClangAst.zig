@@ -90,29 +90,65 @@ pub const ExternalTemplateParam = struct {
     default_arg: ?[]const u8 = null,
 };
 
+/// Classification of a skipped external header declaration indexed during the
+/// zero-DOM AST byte scan. Drives demand-driven Zig emission (exact typedefs,
+/// evaluated enum constants, sized struct/union placeholders vs opaque types,
+/// generic template stubs, and external functions/namespaces) without dumping
+/// full included headers.
+pub const ExternalDeclKind = enum {
+    record,
+    class_template,
+    enum_decl,
+    enum_const,
+    typedef,
+    function,
+    variable,
+    namespace,
+};
+
 /// Lightweight external symbol record collected during `extractUserDecls`'s
-/// zero-DOM byte scan over skipped non-system local project headers.
+/// zero-DOM byte scan over skipped local project and non-STL C/POSIX headers.
 ///
 /// Why this exists:
 /// When translating a `.cpp` under `.paired_header` / `.main_only` scoping,
-/// declarations in included local headers are intentionally skipped to prevent
-/// 10-50x AST bloat. Recording only the symbol name, owning header path,
-/// namespace prefix, and optional class-template parameter descriptors lets
-/// `CppTranslator` auto-wire cross-module `@import("<rel>.zig")` bindings and
-/// Zig `comptime` generic calls without calling `std.json.parseFromSlice`.
+/// declarations in included headers are intentionally skipped to prevent
+/// 10-50x AST bloat. Recording lightweight metadata (kind, Clang ID, name,
+/// owning header, namespace prefix, underlying typedef/function/var `qualType`,
+/// evaluated `EnumConstantDecl` integer value, and template parameter descriptors)
+/// lets `CppTranslator` both auto-wire cross-module `@import("<rel>.zig")`
+/// bindings AND demand-emit ONLY transitively referenced external declarations
+/// in standalone zero-AI mode without calling `std.json.parseFromSlice`.
 pub const ExternalSymbol = struct {
     name: []const u8,
     file: []const u8,
+    kind: ExternalDeclKind = .record,
+    /// Clang AST node hex ID (`"0x..."`) for O(1) exact decl lookup.
+    decl_id: []const u8 = "",
     is_namespace: bool = false,
     is_class_template: bool = false,
     is_enum: bool = false,
+    is_scoped_enum: bool = false,
+    is_union: bool = false,
+    /// True when the owning header is outside the local project (e.g. C/POSIX
+    /// `/usr/include/...` or `-isystem`), so `--auto-imports` never emits
+    /// `@import(...)` for system headers while demand-driven emission still
+    /// resolves `off_t`, `REG_ESPACE`, `tdata_t`, etc.
+    is_system_header: bool = false,
     /// True for full definitions (`completeDefinition: true`, functions,
     /// typedefs, vars, defined enums/class templates) vs bare forward declarations
     /// (`class Foo;`, `template <class T> class Bar;`), so auto-imports always
     /// resolve to the defining header.
     is_definition: bool = true,
-    /// Enclosing C++ namespace path (e.g. `"pdfium::agg"`), or `""` at file scope.
+    /// Enclosing C++ namespace or parent-record path (e.g. `"pdfium::agg"` or
+    /// `"CFX_Path"`), or `""` at file scope.
     ns_prefix: []const u8 = "",
+    /// Underlying `type.qualType` for typedefs, functions, vars, or fixed enum type.
+    qual_type: []const u8 = "",
+    /// Underlying `type.desugaredQualType` when Clang provides one.
+    desugared_qual_type: []const u8 = "",
+    /// Exact Clang-evaluated integer value string (e.g. `"12"`, `"-1"`) for an
+    /// `EnumConstantDecl` (including C +1 auto-increment across siblings).
+    enum_const_value: ?[]const u8 = null,
     /// Owning enum name when this symbol is an unscoped `EnumConstantDecl`,
     /// enabling `const kVal = _mod.EnumName.k_val;` re-exports.
     enum_owner: []const u8 = "",
@@ -852,10 +888,12 @@ pub const StreamingDeclExtractor = struct {
                     const meta = peekDeclMeta(self.obj_buf.items);
                     const effective_file = meta.loc_file orelse self.curFile();
                     const keep = shouldKeepDecl(meta.is_implicit, effective_file, self.filter);
-                    const index_local = !keep and !meta.is_implicit and
-                        (effective_file != null and isLocalProjectHeader(effective_file.?, self.filter));
+                    const is_std_ns = std.mem.eql(u8, meta.kind, "NamespaceDecl") and
+                        (std.mem.eql(u8, meta.name, "std") or std.mem.startsWith(u8, meta.name, "__"));
+                    const index_ext = !keep and !meta.is_implicit and !is_std_ns and
+                        (effective_file != null and !isCppStdlibHeader(effective_file.?));
 
-                    if (keep or index_local) {
+                    if (keep or index_ext) {
                         self.decided_buffer_all = true;
                         self.obj_bracket_depth += 1;
                         continue;
@@ -1089,7 +1127,7 @@ pub const StreamingDeclExtractor = struct {
             try self.decl_files.append(arena_alloc, file_copy);
         } else if (!meta.is_implicit) {
             if (effective_file) |ef| {
-                if (isLocalProjectHeader(ef, self.filter)) {
+                if (!isCppStdlibHeader(ef)) {
                     try collectExternalSymbols(
                         arena_alloc,
                         &self.ext_syms,
@@ -1187,10 +1225,10 @@ pub fn extractUserDecls(
             try decl_files.append(arena_alloc, file_copy);
         } else if (!meta.is_implicit) {
             // Zero-DOM symbol indexing: record lightweight symbol metadata for
-            // declarations skipped in non-system local project headers so
-            // CppTranslator can auto-wire cross-module `@import(...)` bindings.
+            // declarations skipped in local project and C/POSIX headers so
+            // CppTranslator can auto-wire `@import(...)` or demand-emit stubs.
             if (effective_file) |ef| {
-                if (isLocalProjectHeader(ef, filter)) {
+                if (!isCppStdlibHeader(ef)) {
                     try collectExternalSymbols(arena_alloc, &ext_syms, obj_slice, meta, ef, "", filter, 0);
                 }
             }
@@ -1209,17 +1247,22 @@ const DeclMeta = struct {
     is_implicit: bool = false,
     complete_definition: bool = false,
     is_scoped_enum: bool = false,
+    is_union: bool = false,
     has_inner: bool = false,
     inner_pos: ?usize = null,
     id: []const u8 = "",
     kind: []const u8 = "",
     name: []const u8 = "",
+    qual_type: []const u8 = "",
+    desugared_qual_type: []const u8 = "",
+    fixed_underlying_type: []const u8 = "",
     loc_file: ?[]const u8 = null,
 };
 
 /// Fast shallow scan over a top-level declaration JSON object to extract its
-/// `"kind"`, `"name"`, `"isImplicit"`, `"completeDefinition"`, `"loc"` file
-/// path, and `"inner"` array offset without parsing `"inner"` into a DOM.
+/// `"kind"`, `"name"`, `"type"` (`qualType`/`desugaredQualType`), `"tagUsed"`,
+/// `"isImplicit"`, `"completeDefinition"`, `"loc"` file path, and `"inner"`
+/// array offset without parsing `"inner"` into a DOM.
 fn peekDeclMeta(obj_slice: []const u8) DeclMeta {
     var meta: DeclMeta = .{};
     var depth: usize = 0;
@@ -1245,6 +1288,16 @@ fn peekDeclMeta(obj_slice: []const u8) DeclMeta {
                     }
                 } else if (std.mem.eql(u8, key, "scopedEnumTag")) {
                     meta.is_scoped_enum = true;
+                } else if (std.mem.eql(u8, key, "tagUsed")) {
+                    if (i < obj_slice.len and obj_slice[i] == '"') {
+                        const vs = i + 1;
+                        const ve = skipJsonString(obj_slice, i) orelse break;
+                        if (std.mem.eql(u8, obj_slice[vs .. ve - 1], "union")) {
+                            meta.is_union = true;
+                        }
+                        i = ve;
+                        continue;
+                    }
                 } else if (std.mem.eql(u8, key, "id")) {
                     if (i < obj_slice.len and obj_slice[i] == '"') {
                         const vs = i + 1;
@@ -1268,6 +1321,24 @@ fn peekDeclMeta(obj_slice: []const u8) DeclMeta {
                         meta.name = obj_slice[vs .. ve - 1];
                         i = ve;
                         continue;
+                    }
+                } else if (std.mem.eql(u8, key, "type")) {
+                    if (i < obj_slice.len and obj_slice[i] == '{') {
+                        if (findMatchingBrace(obj_slice, i)) |ty_end| {
+                            const ty_slice = obj_slice[i..ty_end];
+                            meta.qual_type = extractShallowStringField(ty_slice, "qualType") orelse "";
+                            meta.desugared_qual_type = extractShallowStringField(ty_slice, "desugaredQualType") orelse "";
+                            i = ty_end;
+                            continue;
+                        }
+                    }
+                } else if (std.mem.eql(u8, key, "fixedUnderlyingType")) {
+                    if (i < obj_slice.len and obj_slice[i] == '{') {
+                        if (findMatchingBrace(obj_slice, i)) |ty_end| {
+                            meta.fixed_underlying_type = extractShallowStringField(obj_slice[i..ty_end], "qualType") orelse "";
+                            i = ty_end;
+                            continue;
+                        }
                     }
                 } else if (std.mem.eql(u8, key, "loc")) {
                     if (i < obj_slice.len and obj_slice[i] == '{') {
@@ -1300,15 +1371,101 @@ fn peekDeclMeta(obj_slice: []const u8) DeclMeta {
     return meta;
 }
 
-/// Zero-DOM shallow recorder for declarations skipped in local project headers.
+/// Extracts a direct depth-1 string property value (`"field_name": "..."`) from
+/// a shallow JSON object slice (e.g. Clang's `"type": { "qualType": "..." }`)
+/// without allocating a JSON DOM.
+fn extractShallowStringField(obj_slice: []const u8, field_name: []const u8) ?[]const u8 {
+    var depth: usize = 0;
+    var i: usize = 0;
+    while (i < obj_slice.len) {
+        const c = obj_slice[i];
+        if (c == '"') {
+            const s = i + 1;
+            const e = skipJsonString(obj_slice, i) orelse break;
+            const key = obj_slice[s .. e - 1];
+            i = skipWhitespace(obj_slice, e);
+            if (depth == 1 and i < obj_slice.len and obj_slice[i] == ':') {
+                i = skipWhitespace(obj_slice, i + 1);
+                if (std.mem.eql(u8, key, field_name) and i < obj_slice.len and obj_slice[i] == '"') {
+                    const vs = i + 1;
+                    const ve = skipJsonString(obj_slice, i) orelse break;
+                    return obj_slice[vs .. ve - 1];
+                }
+            }
+            continue;
+        }
+        if (c == '{' or c == '[') depth += 1 else if (c == '}' or c == ']') {
+            if (depth > 0) depth -= 1;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+/// Zero-DOM extraction of an `EnumConstantDecl`'s evaluated integer value from
+/// its JSON slice. Prefers Clang's pre-evaluated `ConstantExpr.value` (read
+/// strictly at depth 1 of the `ConstantExpr` object via `extractShallowStringField`),
+/// falling back to a direct `IntegerLiteral` (with optional enclosing unary `-`)
+/// ONLY when no `BinaryOperator` or non-`-` `UnaryOperator` wraps it.
+fn extractEnumConstValueFromSlice(arena: Allocator, c_slice: []const u8) !?[]const u8 {
+    if (std.mem.find(u8, c_slice, "\"ConstantExpr\"")) |ce_pos| {
+        // Walk backwards to the opening '{' of the `ConstantExpr` object so
+        // `extractShallowStringField` reads only `ConstantExpr`'s own `"value"`
+        // field and never descends into an inner `IntegerLiteral` child.
+        var obj_start = ce_pos;
+        while (obj_start > 0 and c_slice[obj_start] != '{') : (obj_start -= 1) {}
+        if (c_slice[obj_start] == '{') {
+            if (findMatchingBrace(c_slice, obj_start)) |obj_end| {
+                if (extractShallowStringField(c_slice[obj_start..obj_end], "value")) |v| {
+                    if (v.len > 0) return try arena.dupe(u8, v);
+                }
+            }
+        }
+    }
+    const lit_pos = std.mem.find(u8, c_slice, "\"IntegerLiteral\"") orelse return null;
+    const prefix = c_slice[0..lit_pos];
+    // Reject compound expressions (`1 + 2`, `~0`, `1 << 4`) whose `ConstantExpr`
+    // value was omitted so we never silently extract only the left operand.
+    if (std.mem.find(u8, prefix, "\"BinaryOperator\"") != null or
+        std.mem.find(u8, prefix, "\"ConditionalOperator\"") != null or
+        std.mem.find(u8, prefix, "\"CallExpr\"") != null)
+    {
+        return null;
+    }
+    var is_neg = false;
+    if (std.mem.find(u8, prefix, "\"UnaryOperator\"")) |upos| {
+        if (std.mem.find(u8, prefix[upos..], "\"-\"") != null) {
+            is_neg = true;
+        } else if (std.mem.find(u8, prefix[upos..], "\"+\"") == null) {
+            // Non-sign unary operator (e.g. `~`, `!`) — cannot fold raw digits.
+            return null;
+        }
+    }
+    const val_key = std.mem.findPos(u8, c_slice, lit_pos, "\"value\"") orelse return null;
+    var i = skipWhitespace(c_slice, val_key + "\"value\"".len);
+    if (i >= c_slice.len or c_slice[i] != ':') return null;
+    i = skipWhitespace(c_slice, i + 1);
+    if (i >= c_slice.len or c_slice[i] != '"') return null;
+    const ve = skipJsonString(c_slice, i) orelse return null;
+    const digits = c_slice[i + 1 .. ve - 1];
+    if (digits.len == 0) return null;
+    if (is_neg) {
+        return try std.fmt.allocPrint(arena, "-{s}", .{digits});
+    }
+    return try arena.dupe(u8, digits);
+}
+
+/// Zero-DOM shallow recorder for declarations skipped in local project and
+/// non-STL C/POSIX headers.
 ///
 /// How it works:
-/// Records named top-level declarations (`CXXRecordDecl`, `ClassTemplateDecl`,
-/// `FunctionDecl`, `EnumDecl`, `TypedefDecl`, `TypeAliasDecl`, `VarDecl`, etc.),
-/// peeks default template arguments on skipped `ClassTemplateDecl`s (so
-/// `pod_deque<point_type>` expands to `pod_deque(point_type, 6)`), and descends
-/// into `NamespaceDecl` / `LinkageSpecDecl` / `EnumDecl` up to bounded depth 4
-/// while tracking Clang's stateful `LastLocFilename`.
+/// Records named declarations (`CXXRecordDecl`/`RecordDecl`, `ClassTemplateDecl`,
+/// `FunctionDecl`, `EnumDecl`, `TypedefDecl`, `TypeAliasDecl`, `VarDecl`),
+/// preserves exact `type.qualType`/`desugaredQualType` and evaluated enum constant
+/// integer values (tracking C +1 auto-increment), peeks default template arguments
+/// on skipped `ClassTemplateDecl`s, and descends into `NamespaceDecl`,
+/// `LinkageSpecDecl`, complete `CXXRecordDecl` (for nested member types like
+/// `CFX_Path::Point`), and `EnumDecl` up to bounded depth 4.
 fn collectExternalSymbols(
     arena: Allocator,
     out: *std.ArrayList(ExternalSymbol),
@@ -1321,12 +1478,13 @@ fn collectExternalSymbols(
 ) !void {
     if (depth > 4) return;
     const kind = meta.kind;
+    const is_sys = !isLocalProjectHeader(effective_file, filter);
 
     // Recurse into skipped `NamespaceDecl` and `LinkageSpecDecl` blocks to index
-    // local project symbols declared inside namespaces (e.g. `pdfium::agg::pod_deque`).
+    // external symbols declared inside namespaces or `extern "C"` blocks.
     if (std.mem.eql(u8, kind, "NamespaceDecl") or std.mem.eql(u8, kind, "LinkageSpecDecl")) {
         const is_ns = std.mem.eql(u8, kind, "NamespaceDecl");
-        if (is_ns and std.mem.eql(u8, meta.name, "std")) return;
+        if (is_ns and (std.mem.eql(u8, meta.name, "std") or std.mem.startsWith(u8, meta.name, "__"))) return;
         const child_ns: []const u8 = if (is_ns and meta.name.len > 0) blk: {
             if (ns_prefix.len == 0) break :blk meta.name;
             break :blk try std.fmt.allocPrint(arena, "{s}::{s}", .{ ns_prefix, meta.name });
@@ -1336,7 +1494,10 @@ fn collectExternalSymbols(
             try out.append(arena, .{
                 .name = try arena.dupe(u8, meta.name),
                 .file = try arena.dupe(u8, effective_file),
+                .kind = .namespace,
+                .decl_id = try arena.dupe(u8, meta.id),
                 .is_namespace = true,
+                .is_system_header = is_sys,
                 .is_definition = true,
                 .ns_prefix = try arena.dupe(u8, ns_prefix),
             });
@@ -1364,23 +1525,33 @@ fn collectExternalSymbols(
             } else if (c_meta.loc_file) |lf| {
                 child_file = lf;
             }
-            if (!c_meta.is_implicit and isLocalProjectHeader(c_eff_file, filter)) {
+            if (!c_meta.is_implicit and !isCppStdlibHeader(c_eff_file)) {
                 try collectExternalSymbols(arena, out, c_slice, c_meta, c_eff_file, child_ns, filter, depth + 1);
             }
         }
         return;
     }
 
-    const is_record = std.mem.eql(u8, kind, "CXXRecordDecl");
+    const is_record = std.mem.eql(u8, kind, "CXXRecordDecl") or std.mem.eql(u8, kind, "RecordDecl");
     const is_class_tpl = std.mem.eql(u8, kind, "ClassTemplateDecl");
     const is_enum = std.mem.eql(u8, kind, "EnumDecl");
-    const is_exportable = is_record or is_class_tpl or is_enum or
-        std.mem.eql(u8, kind, "FunctionDecl") or
-        std.mem.eql(u8, kind, "FunctionTemplateDecl") or
-        std.mem.eql(u8, kind, "TypedefDecl") or
-        std.mem.eql(u8, kind, "TypeAliasDecl") or
-        std.mem.eql(u8, kind, "VarDecl");
-    if (!is_exportable) return;
+    const is_typedef = std.mem.eql(u8, kind, "TypedefDecl") or std.mem.eql(u8, kind, "TypeAliasDecl");
+    const is_func = std.mem.eql(u8, kind, "FunctionDecl") or std.mem.eql(u8, kind, "FunctionTemplateDecl");
+    const is_var = std.mem.eql(u8, kind, "VarDecl");
+    if (!is_record and !is_class_tpl and !is_enum and !is_typedef and !is_func and !is_var) return;
+
+    const ext_kind: ExternalDeclKind = if (is_record)
+        .record
+    else if (is_class_tpl)
+        .class_template
+    else if (is_enum)
+        .enum_decl
+    else if (is_typedef)
+        .typedef
+    else if (is_func)
+        .function
+    else
+        .variable;
 
     // Anonymous unscoped enums (`enum { MODE_A = 1, MODE_B = 2 };`) have no
     // outer type name, so skip exporting the enum type itself while still
@@ -1403,14 +1574,22 @@ fn collectExternalSymbols(
             }
         }
 
+        const raw_qt = if (is_enum) meta.fixed_underlying_type else meta.qual_type;
         try out.append(arena, .{
             .name = try arena.dupe(u8, meta.name),
             .file = try arena.dupe(u8, effective_file),
+            .kind = ext_kind,
+            .decl_id = try arena.dupe(u8, meta.id),
             .is_namespace = false,
             .is_class_template = is_class_tpl,
             .is_enum = is_enum,
+            .is_scoped_enum = is_enum and meta.is_scoped_enum,
+            .is_union = is_record and meta.is_union,
+            .is_system_header = is_sys,
             .is_definition = is_def,
             .ns_prefix = try arena.dupe(u8, ns_prefix),
+            .qual_type = if (raw_qt.len > 0) try arena.dupe(u8, raw_qt) else "",
+            .desugared_qual_type = if (meta.desugared_qual_type.len > 0) try arena.dupe(u8, meta.desugared_qual_type) else "",
             .template_params = tpl_params,
         });
 
@@ -1433,17 +1612,55 @@ fn collectExternalSymbols(
                 }
             }
         }
+
+        // Index direct nested member types (`CXXRecordDecl`, `EnumDecl`,
+        // `TypedefDecl`, `TypeAliasDecl`, `ClassTemplateDecl`) inside complete
+        // skipped records (e.g. `CFX_Path::Point`, `cv::Mat::MSize`).
+        if (is_record and meta.complete_definition and depth < 4) {
+            if (meta.inner_pos) |ip| {
+                const nested_ns: []const u8 = if (ns_prefix.len == 0)
+                    meta.name
+                else
+                    try std.fmt.allocPrint(arena, "{s}::{s}", .{ ns_prefix, meta.name });
+                var pos = ip + 1;
+                while (pos < obj_slice.len) {
+                    pos = skipWhitespace(obj_slice, pos);
+                    if (pos >= obj_slice.len or obj_slice[pos] == ']') break;
+                    if (obj_slice[pos] == ',') {
+                        pos += 1;
+                        continue;
+                    }
+                    if (obj_slice[pos] != '{') break;
+                    const c_end = findMatchingBrace(obj_slice, pos) orelse break;
+                    const c_slice = obj_slice[pos..c_end];
+                    pos = c_end;
+                    const c_meta = peekDeclMeta(c_slice);
+                    if (c_meta.is_implicit) continue;
+                    const ck = c_meta.kind;
+                    if (std.mem.eql(u8, ck, "CXXRecordDecl") or
+                        std.mem.eql(u8, ck, "RecordDecl") or
+                        std.mem.eql(u8, ck, "EnumDecl") or
+                        std.mem.eql(u8, ck, "TypedefDecl") or
+                        std.mem.eql(u8, ck, "TypeAliasDecl") or
+                        std.mem.eql(u8, ck, "ClassTemplateDecl"))
+                    {
+                        try collectExternalSymbols(arena, out, c_slice, c_meta, effective_file, nested_ns, filter, depth + 1);
+                    }
+                }
+            }
+        }
     } else if (!is_enum) {
         return;
     }
 
-    // Also index unscoped `EnumConstantDecl` values inside local header enums
-    // (e.g. `path_cmd_stop` inside `agg_basics.h::path_commands_e`) so consumer
-    // modules can auto-import enum constants seamlessly. Scoped `enum class`
-    // enumerators are intentionally excluded so `Color::None` and `Mode::None`
-    // never collide in bare symbol lookup.
+    // Also index unscoped `EnumConstantDecl` values inside skipped header enums
+    // (e.g. `REG_ESPACE`, `CV_SHAPE_ELLIPSE`, `MCSVM_CS`, `path_cmd_stop`) with
+    // exact evaluated integer values (tracking C's +1 auto-increment). Scoped
+    // `enum class` enumerators are intentionally excluded from bare lookup so
+    // `Color::None` and `Mode::None` never collide.
     if (is_enum and !meta.is_scoped_enum) {
         if (meta.inner_pos) |ip| {
+            var next_val: ?i128 = 0;
             var pos = ip + 1;
             while (pos < obj_slice.len) {
                 pos = skipWhitespace(obj_slice, pos);
@@ -1458,11 +1675,32 @@ fn collectExternalSymbols(
                 pos = c_end;
                 const c_meta = peekDeclMeta(c_slice);
                 if (std.mem.eql(u8, c_meta.kind, "EnumConstantDecl") and c_meta.name.len > 0) {
+                    var val_str: ?[]const u8 = try extractEnumConstValueFromSlice(arena, c_slice);
+                    if (val_str) |vs| {
+                        if (std.fmt.parseInt(i128, vs, 10)) |sv| {
+                            next_val = std.math.add(i128, sv, 1) catch null;
+                        } else |_| {
+                            next_val = null;
+                        }
+                    } else if (!c_meta.has_inner) {
+                        if (next_val) |nv| {
+                            val_str = try std.fmt.allocPrint(arena, "{d}", .{nv});
+                            next_val = std.math.add(i128, nv, 1) catch null;
+                        }
+                    } else {
+                        // Enumerator had an unevaluated initializer expression:
+                        // do not fabricate `next_val` for it or subsequent siblings.
+                        next_val = null;
+                    }
                     try out.append(arena, .{
                         .name = try arena.dupe(u8, c_meta.name),
                         .file = try arena.dupe(u8, effective_file),
+                        .kind = .enum_const,
+                        .decl_id = try arena.dupe(u8, c_meta.id),
+                        .is_system_header = is_sys,
                         .is_definition = true,
                         .ns_prefix = try arena.dupe(u8, ns_prefix),
+                        .enum_const_value = val_str,
                         .enum_owner = try arena.dupe(u8, meta.name),
                         .enum_decl_id = if (meta.name.len == 0) try arena.dupe(u8, meta.id) else "",
                     });
@@ -1887,6 +2125,24 @@ fn matchesExtraHeader(file: []const u8, extra: []const u8) bool {
     {
         return true;
     }
+    return false;
+}
+
+/// Returns true for C++ standard library / compiler-runtime headers whose
+/// massive template subtrees are always lifted natively and must be skipped
+/// in O(1) memory without buffering. C/POSIX system headers (e.g. `regex.h`,
+/// `sys/types.h`, `tiffio.h`) and `-isystem` third-party headers return false
+/// so our zero-DOM indexer can capture their typedefs, enum constants, and
+/// struct declarations for demand-driven emission.
+pub fn isCppStdlibHeader(path: []const u8) bool {
+    if (path.len == 0) return true;
+    if (std.mem.startsWith(u8, path, "<")) return true;
+    if (std.mem.find(u8, path, "/lib/libcxx/") != null) return true;
+    if (std.mem.find(u8, path, "/lib/libcxxabi/") != null) return true;
+    if (std.mem.find(u8, path, "/lib/libunwind/") != null) return true;
+    if (std.mem.find(u8, path, "/c++/") != null) return true;
+    if (std.mem.find(u8, path, "zest-gtest-shim") != null) return true;
+    if (std.mem.find(u8, path, "gtest-shim") != null) return true;
     return false;
 }
 
