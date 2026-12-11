@@ -10353,6 +10353,9 @@ test "zest-p9p wave2 neon R1 (1-12): signed ptr stride, zero/opaque ptr diff, mt
     }, .{ .io = io });
     defer res_run.deinit(allocator);
 
+    if (res_run.parse_error_count != 0) {
+        std.debug.print("wave3 batch2 parse errors ({d}):\n{s}\n", .{ res_run.parse_error_count, res_run.zig_source });
+    }
     try testing.expectEqual(@as(usize, 0), res_run.parse_error_count);
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_run_path, .data = res_run.zig_source });
     try Io.Dir.cwd().writeFile(io, .{
@@ -10512,6 +10515,9 @@ test "zest-p9p wave2 neon R2 (1-3): extern struct with sentinel C-string field, 
     }, .{ .io = io });
     defer res_run.deinit(allocator);
 
+    if (res_run.parse_error_count != 0) {
+        std.debug.print("wave3 batch2 parse errors ({d}):\n{s}\n", .{ res_run.parse_error_count, res_run.zig_source });
+    }
     try testing.expectEqual(@as(usize, 0), res_run.parse_error_count);
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = run_zig, .data = res_run.zig_source });
     try Io.Dir.cwd().writeFile(io, .{
@@ -10539,5 +10545,1677 @@ test "zest-p9p wave2 neon R2 (1-3): extern struct with sentinel C-string field, 
         return error.ZigTestFailed;
     }
 }
+
+test "zest-p9p wave3 batch1: void ternary, fnptr deref, ptr cmp/arith/idx, const-method opt ptr, vector* & vector<bool>, enum cast, const/align ptrCast, variadic extern, ctor *this" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(work_dir);
+
+    const ext_h = try std.fmt.allocPrint(allocator, "{s}/w3_ext1.h", .{work_dir});
+    defer allocator.free(ext_h);
+    const cpp_sema = try std.fmt.allocPrint(allocator, "{s}/w3_b1_sema.cpp", .{work_dir});
+    defer allocator.free(cpp_sema);
+    const zig_sema = try std.fmt.allocPrint(allocator, "{s}/w3_b1_sema.zig", .{work_dir});
+    defer allocator.free(zig_sema);
+    const harness_sema = try std.fmt.allocPrint(allocator, "{s}/w3_b1_sema_harness.zig", .{work_dir});
+    defer allocator.free(harness_sema);
+
+    const cpp_run = try std.fmt.allocPrint(allocator, "{s}/w3_b1_run.cpp", .{work_dir});
+    defer allocator.free(cpp_run);
+    const zig_run = try std.fmt.allocPrint(allocator, "{s}/w3_b1_run.zig", .{work_dir});
+    defer allocator.free(zig_run);
+    const zig_test = try std.fmt.allocPrint(allocator, "{s}/w3_b1_run_test.zig", .{work_dir});
+    defer allocator.free(zig_test);
+
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = ext_h,
+        .data =
+            \\#pragma once
+            \\#include <cstdint>
+            \\typedef void* thandle_t;
+            \\struct ExtSimd {
+            \\    int RoundInputs(int n) const;
+            \\};
+            \\extern "C" {
+            \\extern const ExtSimd* g_ext_simd;
+            \\int ext_variadic_set(void* h, int tag, ...);
+            \\}
+            \\namespace w3ns {
+            \\void ext_tprintf(const char* fmt, ...);
+            \\struct ExtErr {
+            \\    void fail(const char* msg, int line) const;
+            \\};
+            \\extern ExtErr EXT_ASSERT_FAILED;
+            \\struct ExtCoord {
+            \\    int x;
+            \\    int y;
+            \\};
+            \\ExtCoord operator+=(ExtCoord& a, const ExtCoord& b);
+            \\}
+            \\namespace pdfium {
+            \\template <typename T>
+            \\class StrictNumeric {
+            \\public:
+            \\    T v_;
+            \\    constexpr StrictNumeric(T v) : v_(v) {}
+            \\    constexpr operator T() const { return v_; }
+            \\};
+            \\template <typename L, typename R>
+            \\constexpr bool operator<(StrictNumeric<L> l, R r) { return static_cast<L>(l) < r; }
+            \\}
+            \\
+        ,
+    });
+
+    // Part A: Deep Sema TU covering external variadics, extern ptr var, void ternary,
+    // typedef void* alignment cast, non-void operator+= stmt, StrictNumeric<T> operator<.
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = cpp_sema,
+        .data =
+            \\#include "w3_ext1.h"
+            \\#include <cstdint>
+            \\
+            \\struct MemBuf {
+            \\    uint64_t end;
+            \\    uint64_t curr;
+            \\    char* buffer;
+            \\};
+            \\
+            \\int useExtPatterns(thandle_t fd, const unsigned char* raw, int x, w3ns::ExtCoord pos, w3ns::ExtCoord delta) {
+            \\    (x >= 0) ? (void)0 : w3ns::EXT_ASSERT_FAILED.fail("x >= 0", 12);
+            \\    MemBuf* mf = (MemBuf*)fd;
+            \\    mf->buffer = (char*)raw;
+            \\    w3ns::ext_tprintf("single arg\n");
+            \\    w3ns::ext_tprintf("multi %d %s %f\n", x, "ok", 1.5);
+            \\    ext_variadic_set(fd, 262, 0);
+            \\    pos += delta;
+            \\    int r = (g_ext_simd != nullptr) ? g_ext_simd->RoundInputs(x) : x;
+            \\    pdfium::StrictNumeric<int> sn(r);
+            \\    if (sn < 10) return r + 1;
+            \\    return r;
+            \\}
+            \\
+        ,
+    });
+
+    const sema_json = try ClangAst.dumpClangAstJson(allocator, io, .{
+        .source_path = cpp_sema,
+        .extra_args = &.{ "-I", work_dir },
+    });
+    defer allocator.free(sema_json);
+
+    const res_sema = try CppTranslator.translateJson(allocator, sema_json, .{
+        .source_file = cpp_sema,
+    }, .{ .io = io });
+    defer res_sema.deinit(allocator);
+
+    try testing.expectEqual(@as(usize, 0), res_sema.parse_error_count);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_sema, .data = res_sema.zig_source });
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = harness_sema,
+        .data =
+            \\const M = @import("w3_b1_sema.zig");
+            \\comptime {
+            \\    _ = &M.useExtPatterns;
+            \\}
+            \\export fn _zest_sema_anchor() void {}
+            \\
+        ,
+    });
+    const run_s = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "build-obj", "-fno-emit-bin", "-lc", harness_sema },
+    });
+    defer allocator.free(run_s.stdout);
+    defer allocator.free(run_s.stderr);
+    if (run_s.term != .exited or run_s.term.exited != 0) {
+        std.debug.print("wave3 batch1 sema failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
+            res_sema.zig_source,
+            run_s.stderr,
+        });
+        return error.ZigSemaFailed;
+    }
+
+    // Part B: Runtime-executed TU covering fn-ptr deref, ptr relational cmp,
+    // const-method optional ptr field/method, single-ptr arith & 2D indexing,
+    // ctor *this = src, nested enum-to-int cast, const-stripping ptrCast,
+    // vector<bool>, vector<int>*, float += double, uint64_t max -> int64_t.
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = cpp_run,
+        .data =
+            \\#include <cstdint>
+            \\#include <vector>
+            \\
+            \\// 1. Function-pointer dereference call (*fp)(args)
+            \\typedef int (*BinOp)(int, int);
+            \\int addTwo(int a, int b) { return a + b; }
+            \\struct OpsHolder { BinOp fn; };
+            \\int testFnPtrDeref() {
+            \\    OpsHolder h = { &addTwo };
+            \\    BinOp fp = &addTwo;
+            \\    return (*fp)(3, 4) + (*h.fn)(10, 20);
+            \\}
+            \\
+            \\// 2. Pointer relational comparisons + pointer != 0
+            \\int testPtrRelational() {
+            \\    const wchar_t* s = L"abcdef";
+            \\    const wchar_t* p = s + 2;
+            \\    const wchar_t* end = s + 6;
+            \\    void* vp = (void*)s;
+            \\    int ok = (p >= s && p < end && vp != 0) ? 1 : 0;
+            \\    return ok;
+            \\}
+            \\
+            \\// 3. Const-method optional pointer field & method access (`T *const`)
+            \\struct LinkNode {
+            \\    LinkNode* next;
+            \\    int val;
+            \\    int getVal() const { return val; }
+            \\};
+            \\class LinkList {
+            \\public:
+            \\    LinkNode* last;
+            \\    LinkList(LinkNode* n) : last(n) {}
+            \\    bool singleton() const {
+            \\        return last ? (last == last->next) : false;
+            \\    }
+            \\    int lastVal() const {
+            \\        return last ? last->getVal() : -1;
+            \\    }
+            \\};
+            \\int testConstMethodOptPtr() {
+            \\    LinkNode n;
+            \\    n.next = &n;
+            \\    n.val = 42;
+            \\    LinkList lst(&n);
+            \\    return (lst.singleton() ? 100 : 0) + lst.lastVal();
+            \\}
+            \\
+            \\// 4. Single-item ptr arithmetic + 2D pointer indexing + const-stripping ptrCast
+            \\int compareDouble(const void* a, const void* b) {
+            \\    if (*(double*)a > *(double*)b) return -1;
+            \\    if (*(double*)a < *(double*)b) return 1;
+            \\    return 0;
+            \\}
+            \\int testPtrArithAnd2DIndex() {
+            \\    unsigned char buf[16] = { 0 };
+            \\    buf[6] = 77;
+            \\    void* raw = buf;
+            \\    int stride = 3;
+            \\    unsigned char* p = (unsigned char*)raw + (2 * stride);
+            \\    float row0[2] = { 1.0f, 2.0f };
+            \\    float row1[2] = { 3.0f, 4.0f };
+            \\    float* rows[2] = { row0, row1 };
+            \\    float** matrix = rows;
+            \\    int msum = static_cast<int>(matrix[0][1] + matrix[1][1]); // 6
+            \\    double d1 = 2.0, d2 = 5.0;
+            \\    int cmp = compareDouble(&d1, &d2); // 1
+            \\    return static_cast<int>(*p) + msum + cmp; // 77 + 6 + 1 = 84
+            \\}
+            \\
+            \\// 5. Copy constructor using `*this = src` + nested enum cast
+            \\namespace inner {
+            \\struct Box {
+            \\    enum Dir { DIR_LTR = 1, DIR_RTL = 2, DIR_COUNT = 3 };
+            \\    int v;
+            \\    Box(int x) : v(x) {}
+            \\    Box(const Box& src) : v(0) {
+            \\        *this = src;
+            \\    }
+            \\    Box& operator=(const Box& src) {
+            \\        v = src.v;
+            \\        return *this;
+            \\    }
+            \\    int countDirs() const {
+            \\        int sum = 0;
+            \\        for (int d = 0; d < Dir::DIR_COUNT; ++d) sum += d;
+            \\        return sum;
+            \\    }
+            \\};
+            \\}
+            \\int testCtorDerefThisAndEnum() {
+            \\    inner::Box a(15);
+            \\    inner::Box b(a);
+            \\    return b.v + b.countDirs(); // 15 + 3 = 18
+            \\}
+            \\
+            \\// 6. std::vector<bool> and std::vector<int>* arrow methods
+            \\void fillVecPtr(std::vector<int>* out) {
+            \\    out->clear();
+            \\    out->reserve(4);
+            \\    out->push_back(10);
+            \\    out->push_back(20);
+            \\    out->resize(3, 5);
+            \\}
+            \\int testVectorBoolAndPtr() {
+            \\    std::vector<bool> flags = { true, false, true };
+            \\    int cnt = 0;
+            \\    for (size_t i = 0; i < flags.size(); ++i) {
+            \\        if (!flags[i]) continue;
+            \\        cnt += 1;
+            \\    }
+            \\    std::vector<int> nums;
+            \\    fillVecPtr(&nums);
+            \\    return cnt + static_cast<int>(nums.size()) + nums[0] + nums[2]; // 2 + 3 + 10 + 5 = 20
+            \\}
+            \\
+            \\// 7. Float += double ternary + uint64_t max -> int64_t
+            \\int testFloatAndI64Max(bool flag) {
+            \\    float pen = 10.0f;
+            \\    pen += flag ? -1.5 : -0.5;
+            \\    int64_t sentinel = 18446744073709551615ULL;
+            \\    return static_cast<int>(pen * 2.0f) + static_cast<int>(sentinel); // 17 + (-1) = 16
+            \\}
+            \\
+        ,
+    });
+
+    const run_json = try ClangAst.dumpClangAstJson(allocator, io, .{
+        .source_path = cpp_run,
+    });
+    defer allocator.free(run_json);
+
+    const res_run = try CppTranslator.translateJson(allocator, run_json, .{
+        .source_file = cpp_run,
+    }, .{ .io = io });
+    defer res_run.deinit(allocator);
+
+    if (res_run.parse_error_count != 0) {
+        std.debug.print("wave3 batch2 parse errors ({d}):\n{s}\n", .{ res_run.parse_error_count, res_run.zig_source });
+    }
+    try testing.expectEqual(@as(usize, 0), res_run.parse_error_count);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_run, .data = res_run.zig_source });
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = zig_test,
+        .data =
+            \\const std = @import("std");
+            \\const M = @import("w3_b1_run.zig");
+            \\test "wave3 batch1 runtime" {
+            \\    try std.testing.expectEqual(@as(i32, 37), M.testFnPtrDeref());
+            \\    try std.testing.expectEqual(@as(i32, 1), M.testPtrRelational());
+            \\    try std.testing.expectEqual(@as(i32, 142), M.testConstMethodOptPtr());
+            \\    try std.testing.expectEqual(@as(i32, 84), M.testPtrArithAnd2DIndex());
+            \\    try std.testing.expectEqual(@as(i32, 18), M.testCtorDerefThisAndEnum());
+            \\    try std.testing.expectEqual(@as(i32, 20), M.testVectorBoolAndPtr());
+            \\    try std.testing.expectEqual(@as(i32, 16), M.testFloatAndI64Max(true));
+            \\}
+            \\
+        ,
+    });
+    const run_r = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "test", "-lc", zig_test },
+    });
+    defer allocator.free(run_r.stdout);
+    defer allocator.free(run_r.stderr);
+    if (run_r.term != .exited or run_r.term.exited != 0) {
+        std.debug.print("wave3 batch1 runtime failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
+            res_run.zig_source,
+            run_r.stderr,
+        });
+        return error.ZigTestFailed;
+    }
+}
+
+test "zest-p9p wave3 batch2: ns ext unification, ext base chain, smart-ptr DerivedToBase, member fn template, ptr-kind call coercion, map find/range-for, enum(bool), mutable const-method, mutated for-i, 2D char init" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(work_dir);
+
+    const ext_h = try std.fmt.allocPrint(allocator, "{s}/w3_ext2.h", .{work_dir});
+    defer allocator.free(ext_h);
+    const cpp_sema = try std.fmt.allocPrint(allocator, "{s}/w3_b2_sema.cpp", .{work_dir});
+    defer allocator.free(cpp_sema);
+    const zig_sema = try std.fmt.allocPrint(allocator, "{s}/w3_b2_sema.zig", .{work_dir});
+    defer allocator.free(zig_sema);
+    const harness_sema = try std.fmt.allocPrint(allocator, "{s}/w3_b2_sema_harness.zig", .{work_dir});
+    defer allocator.free(harness_sema);
+
+    const cpp_run = try std.fmt.allocPrint(allocator, "{s}/w3_b2_run.cpp", .{work_dir});
+    defer allocator.free(cpp_run);
+    const zig_run = try std.fmt.allocPrint(allocator, "{s}/w3_b2_run.zig", .{work_dir});
+    defer allocator.free(zig_run);
+    const zig_test = try std.fmt.allocPrint(allocator, "{s}/w3_b2_run_test.zig", .{work_dir});
+    defer allocator.free(zig_test);
+
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = ext_h,
+        .data =
+            \\#pragma once
+            \\#include <cstddef>
+            \\#include <cstdint>
+            \\namespace extcv {
+            \\struct Mat {
+            \\    int rows;
+            \\    int cols;
+            \\};
+            \\Mat imread(const char* path);
+            \\}
+            \\namespace extcrt {
+            \\template <typename T>
+            \\class StringViewTemplate {
+            \\public:
+            \\    using CharType = T;
+            \\    size_t GetLength() const;
+            \\    const CharType& operator[](size_t i) const;
+            \\    const CharType* unterminated_c_str() const;
+            \\};
+            \\using ByteView = StringViewTemplate<char>;
+            \\}
+            \\struct ExtGrandBase {
+            \\    int gp_type;
+            \\    int gp_count;
+            \\    int gpGet() const;
+            \\};
+            \\struct ExtMidBase : public ExtGrandBase {
+            \\    int mid_scale;
+            \\};
+            \\struct ExtOpaqueBase {
+            \\    virtual ~ExtOpaqueBase() = default;
+            \\};
+            \\struct ExtOpaqueDerived : public ExtOpaqueBase {
+            \\    int Load();
+            \\};
+            \\typedef struct _ExtMat2 {
+            \\    int xx;
+            \\    int yy;
+            \\} ExtMat2;
+            \\struct ExtVariantBox {
+            \\    ExtVariantBox();
+            \\};
+            \\extern "C" int ext_open_cstr(const char* path, int flags);
+            \\
+        ,
+    });
+
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = cpp_sema,
+        .data =
+            \\#include "w3_ext2.h"
+            \\#include <memory>
+            \\#include <vector>
+            \\using namespace extcv;
+            \\using extcrt::ByteView;
+            \\
+            \\// 1. Namespace-qualified vs bare external type unification + template operator[] + CharType*
+            \\int useUnifiedExt(ByteView bv) {
+            \\    Mat m = extcv::imread("a.png");
+            \\    int fd = ext_open_cstr(bv.unterminated_c_str(), 0);
+            \\    int sum = m.rows + fd;
+            \\    for (size_t i = 0; i < bv.GetLength(); ++i) {
+            \\        if (bv[i] == 'x') sum += 1;
+            \\    }
+            \\    return sum;
+            \\}
+            \\
+            \\// 2. Multi-level user -> external -> external inheritance (fields & methods)
+            \\class UserLeaf : public ExtMidBase {
+            \\public:
+            \\    int extra;
+            \\    UserLeaf() : extra(0) {
+            \\        gp_type = 7;
+            \\        gp_count = mid_scale;
+            \\    }
+            \\    int readGp() const {
+            \\        return gpGet() + gp_count + mid_scale;
+            \\    }
+            \\};
+            \\
+            \\// 3. External opaque derived-to-base return
+            \\ExtOpaqueBase* makeOpaqueBase() {
+            \\    ExtOpaqueDerived* d = new ExtOpaqueDerived();
+            \\    if (d->Load()) return d;
+            \\    delete d;
+            \\    return nullptr;
+            \\}
+            \\
+            \\// 4. External typedef struct aggregate InitListExpr + by-value vector param moved
+            \\struct StreamBox {
+            \\    std::vector<uint8_t> saved;
+            \\    int takeReadOnly(std::vector<uint8_t> data) {
+            \\        int n = static_cast<int>(data.size());
+            \\        saved = std::move(data);
+            \\        return n;
+            \\    }
+            \\};
+            \\int useExtMat2() {
+            \\    ExtMat2 m = { 65536, 65536 };
+            \\    return m.xx + m.yy;
+            \\}
+            \\
+        ,
+    });
+
+    const sema_json = try ClangAst.dumpClangAstJson(allocator, io, .{
+        .source_path = cpp_sema,
+        .extra_args = &.{ "-I", work_dir },
+    });
+    defer allocator.free(sema_json);
+
+    const res_sema = try CppTranslator.translateJson(allocator, sema_json, .{
+        .source_file = cpp_sema,
+    }, .{ .io = io });
+    defer res_sema.deinit(allocator);
+
+    try testing.expectEqual(@as(usize, 0), res_sema.parse_error_count);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_sema, .data = res_sema.zig_source });
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = harness_sema,
+        .data =
+            \\const M = @import("w3_b2_sema.zig");
+            \\comptime {
+            \\    _ = &M.useUnifiedExt;
+            \\    _ = &M.UserLeaf.init;
+            \\    _ = &M.UserLeaf.readGp;
+            \\    _ = &M.makeOpaqueBase;
+            \\    _ = &M.StreamBox.takeReadOnly;
+            \\    _ = &M.useExtMat2;
+            \\}
+            \\export fn _zest_sema_anchor() void {}
+            \\
+        ,
+    });
+    const run_s = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "build-obj", "-fno-emit-bin", "-lc", harness_sema },
+    });
+    defer allocator.free(run_s.stdout);
+    defer allocator.free(run_s.stderr);
+    if (run_s.term != .exited or run_s.term.exited != 0) {
+        std.debug.print("wave3 batch2 sema failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
+            res_sema.zig_source,
+            run_s.stderr,
+        });
+        return error.ZigSemaFailed;
+    }
+
+    // Part B: Runtime-verified TU
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = cpp_run,
+        .data =
+            \\#include <cstdint>
+            \\#include <map>
+            \\#include <memory>
+            \\#include <set>
+            \\#include <string>
+            \\#include <unordered_map>
+            \\
+            \\// 1. Smart-pointer converting ctor Derived -> Base + new Derived -> Base*
+            \\struct BaseDec {
+            \\    int kind;
+            \\    BaseDec() : kind(10) {}
+            \\};
+            \\struct DerivedDec : public BaseDec {
+            \\    int factor;
+            \\    DerivedDec() : factor(3) { kind = 12; }
+            \\};
+            \\std::unique_ptr<BaseDec> createDec() {
+            \\    auto d = std::make_unique<DerivedDec>();
+            \\    return d;
+            \\}
+            \\int testSmartPtrAndNewDerivedToBase() {
+            \\    auto p = createDec();
+            \\    BaseDec* raw = nullptr;
+            \\    raw = new DerivedDec();
+            \\    int res = p->kind + raw->kind;
+            \\    delete raw;
+            \\    return res; // 24
+            \\}
+            \\
+            \\// 2. Member FunctionTemplateDecl specializations on regular class
+            \\struct Reader {
+            \\    int seed;
+            \\    template <typename T>
+            \\    bool readVal(T* out) const {
+            \\        *out = static_cast<T>(seed);
+            \\        return true;
+            \\    }
+            \\};
+            \\int testMemberFnTemplate() {
+            \\    Reader r = { 55 };
+            \\    uint32_t u = 0;
+            \\    int32_t i = 0;
+            \\    r.readVal(&u);
+            \\    r.readVal(&i);
+            \\    return static_cast<int>(u) + i; // 110
+            \\}
+            \\
+            \\// 3. Call-site pointer-kind coercion (`?*T` <-> `[*]T`)
+            \\int sumIndexed(const int* arr, int n) {
+            \\    int s = 0;
+            \\    for (int i = 0; i < n; ++i) s += arr[i];
+            \\    return s;
+            \\}
+            \\int forwardUnindexed(const int* ptr, int n) {
+            \\    return sumIndexed(ptr, n);
+            \\}
+            \\int testPtrKindCallCoercion() {
+            \\    int vals[3] = { 4, 5, 6 };
+            \\    return forwardUnindexed(vals, 3); // 15
+            \\}
+            \\
+            \\// 4. std::map find(), it != end(), it->first, it->second, range-for + std::set init
+            \\int testMapFindAndRangeFor() {
+            \\    std::map<int, int> m;
+            \\    m[2] = 20;
+            \\    m[5] = 50;
+            \\    auto it = m.find(5);
+            \\    int found = (it != m.end()) ? (it->first + it->second) : -1; // 55
+            \\    int missing = (m.find(99) == m.end()) ? 1 : 0; // 1
+            \\    int total = 0;
+            \\    for (const auto& kv : m) {
+            \\        total += kv.first + kv.second; // 2+20+5+50 = 77
+            \\    }
+            \\    std::set<int> s;
+            \\    s.insert(7);
+            \\    return found + missing + total + (s.count(7) ? 7 : 0); // 55 + 1 + 77 + 7 = 140
+            \\}
+            \\
+            \\// 5. enum : bool, mutable field in const method, mutated for-loop var, 2D char init
+            \\enum class BoolTag : bool { TAG_OFF = false, TAG_ON = true };
+            \\struct LazyCache {
+            \\    mutable int cached;
+            \\    LazyCache() : cached(0) {}
+            \\    int get() const {
+            \\        if (cached == 0) cached = 33;
+            \\        return cached;
+            \\    }
+            \\};
+            \\int testMiscCleanups() {
+            \\    BoolTag t = BoolTag::TAG_ON;
+            \\    LazyCache lc;
+            \\    int sum = 0;
+            \\    for (size_t i = 0; i < 6; ++i) {
+            \\        if (i == 2) {
+            \\            ++i;
+            \\            continue;
+            \\        }
+            \\        sum += static_cast<int>(i); // 0 + 1 + 4 + 5 = 10
+            \\    }
+            \\    char names[2][16] = { "FlateDecode", "Fl" };
+            \\    return (t == BoolTag::TAG_ON ? 1 : 0) + lc.get() + sum + (names[1][0] == 'F' ? 2 : 0); // 1 + 33 + 10 + 2 = 46
+            \\}
+            \\
+        ,
+    });
+
+    const run_json = try ClangAst.dumpClangAstJson(allocator, io, .{
+        .source_path = cpp_run,
+    });
+    defer allocator.free(run_json);
+
+    const res_run = try CppTranslator.translateJson(allocator, run_json, .{
+        .source_file = cpp_run,
+    }, .{ .io = io });
+    defer res_run.deinit(allocator);
+
+    if (res_run.parse_error_count != 0) {
+        std.debug.print("wave3 batch2 parse errors ({d}):\n{s}\n", .{ res_run.parse_error_count, res_run.zig_source });
+    }
+    try testing.expectEqual(@as(usize, 0), res_run.parse_error_count);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_run, .data = res_run.zig_source });
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = zig_test,
+        .data =
+            \\const std = @import("std");
+            \\const M = @import("w3_b2_run.zig");
+            \\test "wave3 batch2 runtime" {
+            \\    try std.testing.expectEqual(@as(i32, 24), M.testSmartPtrAndNewDerivedToBase());
+            \\    try std.testing.expectEqual(@as(i32, 110), M.testMemberFnTemplate());
+            \\    try std.testing.expectEqual(@as(i32, 15), M.testPtrKindCallCoercion());
+            \\    try std.testing.expectEqual(@as(i32, 140), M.testMapFindAndRangeFor());
+            \\    try std.testing.expectEqual(@as(i32, 46), M.testMiscCleanups());
+            \\}
+            \\
+        ,
+    });
+    const run_r = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "test", "-lc", zig_test },
+    });
+    defer allocator.free(run_r.stdout);
+    defer allocator.free(run_r.stderr);
+    if (run_r.term != .exited or run_r.term.exited != 0) {
+        std.debug.print("wave3 batch2 runtime failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
+            res_run.zig_source,
+            run_r.stderr,
+        });
+        return error.ZigTestFailed;
+    }
+}
+
+test "zest-p9p wave3 batch3: ext D2B member receiver, map prvalue .empty, chained vec assign, nested InitList null ptr, ostringstream shl, ptr<->int cast, T*&/T** out-param, fn-ptr ref args, switch int enum, CheckedNumeric binops, checked_cast, const_cast non-opt" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(work_dir);
+
+    const ext_h = try std.fmt.allocPrint(allocator, "{s}/w3_ext3.h", .{work_dir});
+    defer allocator.free(ext_h);
+    const cpp_sema = try std.fmt.allocPrint(allocator, "{s}/w3_b3_sema.cpp", .{work_dir});
+    defer allocator.free(cpp_sema);
+    const zig_sema = try std.fmt.allocPrint(allocator, "{s}/w3_b3_sema.zig", .{work_dir});
+    defer allocator.free(zig_sema);
+    const harness_sema = try std.fmt.allocPrint(allocator, "{s}/w3_b3_sema_harness.zig", .{work_dir});
+    defer allocator.free(harness_sema);
+
+    const cpp_run = try std.fmt.allocPrint(allocator, "{s}/w3_b3_run.cpp", .{work_dir});
+    defer allocator.free(cpp_run);
+    const zig_run = try std.fmt.allocPrint(allocator, "{s}/w3_b3_run.zig", .{work_dir});
+    defer allocator.free(zig_run);
+    const zig_test = try std.fmt.allocPrint(allocator, "{s}/w3_b3_run_test.zig", .{work_dir});
+    defer allocator.free(zig_test);
+
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = ext_h,
+        .data =
+            \\#pragma once
+            \\#include <cstdint>
+            \\#include <sstream>
+            \\struct ExtStreamBase {
+            \\    virtual int GetSize() const = 0;
+            \\};
+            \\struct ExtReadStream : public ExtStreamBase {
+            \\    int ReadByte();
+            \\};
+            \\struct ExtVec2 {
+            \\    int x;
+            \\    int y;
+            \\    ExtVec2 operator-() const;
+            \\};
+            \\struct ExtJpegErr {
+            \\    void (*error_exit)(void* cinfo);
+            \\};
+            \\namespace pdfium {
+            \\template <typename Dst, typename Src>
+            \\Dst checked_cast(Src v);
+            \\}
+            \\
+        ,
+    });
+
+    // Part A: Deep Sema TU covering external D2B member calls (regression guard!),
+    // ostringstream << chaining, unary external operator-, C callback fn-ptr field,
+    // checked_cast<Dst>(src), and unique_ptr<wchar_t[]> from raw pointer.
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = cpp_sema,
+        .data =
+            \\#include "w3_ext3.h"
+            \\#include <memory>
+            \\#include <sstream>
+            \\
+            \\extern "C" void my_jpeg_fatal(void* cinfo) { (void)cinfo; }
+            \\extern "C" wchar_t* ext_stem_raw(const wchar_t* s);
+            \\extern "C" void ext_stem_free(wchar_t* s);
+            \\
+            \\int useExtD2BAndStreams(ExtReadStream* stream, ExtVec2 v, int64_t big, const wchar_t* ws) {
+            \\    std::ostringstream oss;
+            \\    oss << "size=" << stream->GetSize() << " x=" << (-v).x;
+            \\    ExtJpegErr err;
+            \\    err.error_exit = &my_jpeg_fatal;
+            \\    auto owned = std::unique_ptr<wchar_t[], decltype(ext_stem_free)*>(ext_stem_raw(ws), ext_stem_free);
+            \\    int32_t narrow = pdfium::checked_cast<int32_t>(big);
+            \\    uint16_t u16v = pdfium::checked_cast<uint16_t>(narrow);
+            \\    return stream->GetSize() + static_cast<int>(u16v) + (owned.get() ? 1 : 0);
+            \\}
+            \\
+        ,
+    });
+
+    const sema_json = try ClangAst.dumpClangAstJson(allocator, io, .{
+        .source_path = cpp_sema,
+        .extra_args = &.{ "-I", work_dir },
+    });
+    defer allocator.free(sema_json);
+
+    const res_sema = try CppTranslator.translateJson(allocator, sema_json, .{
+        .source_file = cpp_sema,
+    }, .{ .io = io });
+    defer res_sema.deinit(allocator);
+
+    try testing.expectEqual(@as(usize, 0), res_sema.parse_error_count);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_sema, .data = res_sema.zig_source });
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = harness_sema,
+        .data =
+            \\const M = @import("w3_b3_sema.zig");
+            \\comptime {
+            \\    _ = &M.useExtD2BAndStreams;
+            \\}
+            \\export fn _zest_sema_anchor() void {}
+            \\
+        ,
+    });
+    const run_s = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "build-obj", "-fno-emit-bin", "-lc", harness_sema },
+    });
+    defer allocator.free(run_s.stdout);
+    defer allocator.free(run_s.stderr);
+    if (run_s.term != .exited or run_s.term.exited != 0) {
+        std.debug.print("wave3 batch3 sema failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
+            res_sema.zig_source,
+            run_s.stderr,
+        });
+        return error.ZigSemaFailed;
+    }
+
+    // Part B: Runtime-executed TU covering map prvalue .empty assign, chained
+    // (v = makeVec()).size(), nested InitListExpr nullptr on indexed field,
+    // ptr<->int xor cast, T*& and T** out-params, indirect fn-ptr taking const ref,
+    // switch(int) with enum cases, const_cast on span.data(), and enum compound-assign |=
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = cpp_run,
+        .data =
+            \\#include <cstdint>
+            \\#include <cstring>
+            \\#include <map>
+            \\#include <span>
+            \\#include <vector>
+            \\
+            \\// 1. Prvalue map reset + chained vector assign `(v = makeVec()).size()`
+            \\std::vector<int> makeSmallVec(int a, int b) {
+            \\    std::vector<int> r;
+            \\    r.push_back(a);
+            \\    r.push_back(b);
+            \\    return r;
+            \\}
+            \\int testMapResetAndChainedVecAssign() {
+            \\    std::map<int, int> m;
+            \\    m[1] = 10;
+            \\    m = std::map<int, int>();
+            \\    std::vector<int> v;
+            \\    int ok = ((v = makeSmallVec(7, 8)).size() == 2) ? (v[0] + v[1]) : -1;
+            \\    return ok + static_cast<int>(m.size()); // 15
+            \\}
+            \\
+            \\// 2. Nested InitListExpr with nullptr on indexed struct pointer field
+            \\struct TblEntry { int v; };
+            \\struct TblWrap { bool flag; const TblEntry* lines; int n; };
+            \\const TblEntry kEntries[2] = { { 11 }, { 22 } };
+            \\const TblWrap kWraps[2] = { { false, nullptr, 0 }, { true, kEntries, 2 } };
+            \\int testNestedInitListNullPtr() {
+            \\    return kWraps[1].lines ? (kWraps[1].lines[0].v + kWraps[1].lines[1].v) : 0; // 33
+            \\}
+            \\
+            \\// 3. PointerToIntegral & IntegralToPointer (Leptonica GET_DATA_BYTE xor pattern)
+            \\int testPtrIntRoundtrip() {
+            \\    uint8_t bytes[4] = { 10, 20, 30, 40 };
+            \\    const uint8_t* p = bytes;
+            \\    uintptr_t addr = reinterpret_cast<uintptr_t>(p + 1);
+            \\    const uint8_t* back = reinterpret_cast<const uint8_t*>(addr);
+            \\    return static_cast<int>(*back); // 20
+            \\}
+            \\
+            \\// 4. T*& and T** out-params (svm/linear.cpp clone & group_classes pattern)
+            \\template <typename T>
+            \\void cloneArr(T*& dst, T* src, int n) {
+            \\    dst = new T[n];
+            \\    memcpy(dst, src, sizeof(T) * n);
+            \\}
+            \\void fillOutPtr(int** out_ret) {
+            \\    int* buf = new int[2];
+            \\    buf[0] = 3;
+            \\    buf[1] = 4;
+            \\    *out_ret = buf;
+            \\}
+            \\int testPtrOutParams() {
+            \\    double src[2] = { 5.0, 6.0 };
+            \\    double* dst = nullptr;
+            \\    cloneArr(dst, src, 2);
+            \\    int* out = nullptr;
+            \\    fillOutPtr(&out);
+            \\    int total = static_cast<int>(dst[0] + dst[1]) + out[0] + out[1]; // 11 + 7 = 18
+            \\    delete[] dst;
+            \\    delete[] out;
+            \\    return total;
+            \\}
+            \\
+            \\// 5. Indirect function-pointer call taking const std::vector<char>& + return [*]u8 as ?*u8
+            \\typedef int (*VecReader)(const std::vector<char>&, const char*);
+            \\int readVecLen(const std::vector<char>& v, const char* tag) {
+            \\    return static_cast<int>(v.size()) + (tag ? 1 : 0);
+            \\}
+            \\char* returnIndexedAsSingle(char* buf, int sz) {
+            \\    if (sz > 0) buf[0] = 'Z';
+            \\    return sz > 0 ? buf : nullptr;
+            \\}
+            \\int testFnPtrConstRefAndReturn() {
+            \\    std::vector<char> v = { 'a', 'b', 'c' };
+            \\    VecReader fn = &readVecLen;
+            \\    char raw[4] = { 0 };
+            \\    char* p = returnIndexedAsSingle(raw, 4);
+            \\    return (*fn)(v, "ok") + (p && *p == 'Z' ? 10 : 0); // 4 + 10 = 14
+            \\}
+            \\
+            \\// 6. switch(int) with enum cases + const_cast on span.data() + enum |= operator
+            \\enum FmtKind { FMT_PNG = 1, FMT_TIFF = 2 };
+            \\enum BitFlag { BF_NONE = 0, BF_A = 1, BF_B = 2 };
+            \\inline BitFlag& operator|=(BitFlag& a, BitFlag b) {
+            \\    a = static_cast<BitFlag>(static_cast<int>(a) | static_cast<int>(b));
+            \\    return a;
+            \\}
+            \\int testSwitchIntEnumAndConstCastSpan() {
+            \\    int fmt = FMT_TIFF;
+            \\    int res = 0;
+            \\    switch (fmt) {
+            \\        case FMT_PNG: res = 1; break;
+            \\        case FMT_TIFF: res = 20; break;
+            \\        default: res = -1; break;
+            \\    }
+            \\    uint8_t arr[2] = { 9, 8 };
+            \\    std::span<const uint8_t> cs(arr, 2);
+            \\    std::span<uint8_t> ms(const_cast<uint8_t*>(cs.data()), cs.size());
+            \\    BitFlag bf = BF_A;
+            \\    bf |= BF_B;
+            \\    return res + static_cast<int>(ms[0]) + static_cast<int>(bf); // 20 + 9 + 3 = 32
+            \\}
+            \\
+        ,
+    });
+
+    const run_json = try ClangAst.dumpClangAstJson(allocator, io, .{
+        .source_path = cpp_run,
+    });
+    defer allocator.free(run_json);
+
+    const res_run = try CppTranslator.translateJson(allocator, run_json, .{
+        .source_file = cpp_run,
+    }, .{ .io = io });
+    defer res_run.deinit(allocator);
+
+    if (res_run.parse_error_count != 0) {
+        std.debug.print("wave3 batch3 parse errors ({d}):\n{s}\n", .{ res_run.parse_error_count, res_run.zig_source });
+    }
+    try testing.expectEqual(@as(usize, 0), res_run.parse_error_count);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_run, .data = res_run.zig_source });
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = zig_test,
+        .data =
+            \\const std = @import("std");
+            \\const M = @import("w3_b3_run.zig");
+            \\test "wave3 batch3 runtime" {
+            \\    try std.testing.expectEqual(@as(i32, 15), M.testMapResetAndChainedVecAssign());
+            \\    try std.testing.expectEqual(@as(i32, 33), M.testNestedInitListNullPtr());
+            \\    try std.testing.expectEqual(@as(i32, 20), M.testPtrIntRoundtrip());
+            \\    try std.testing.expectEqual(@as(i32, 18), M.testPtrOutParams());
+            \\    try std.testing.expectEqual(@as(i32, 14), M.testFnPtrConstRefAndReturn());
+            \\    try std.testing.expectEqual(@as(i32, 32), M.testSwitchIntEnumAndConstCastSpan());
+            \\}
+            \\
+        ,
+    });
+    const run_r = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "test", "-lc", zig_test },
+    });
+    defer allocator.free(run_r.stdout);
+    defer allocator.free(run_r.stderr);
+    if (run_r.term != .exited or run_r.term.exited != 0) {
+        std.debug.print("wave3 batch3 runtime failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
+            res_run.zig_source,
+            run_r.stderr,
+        });
+        return error.ZigTestFailed;
+    }
+}
+
+test "zest-p9p wave3 batch4: non-extern-C callback, map ptr find, span ==, optional assign, &vec[0] cstr, nullable->nonnull indexed arg, set<const Base*> insert(this), ext static method via instance" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(work_dir);
+
+    const ext_h = try std.fmt.allocPrint(allocator, "{s}/w3_ext4.h", .{work_dir});
+    defer allocator.free(ext_h);
+    const cpp_path = try std.fmt.allocPrint(allocator, "{s}/w3_b4.cpp", .{work_dir});
+    defer allocator.free(cpp_path);
+    const zig_path = try std.fmt.allocPrint(allocator, "{s}/w3_b4.zig", .{work_dir});
+    defer allocator.free(zig_path);
+    const harness_path = try std.fmt.allocPrint(allocator, "{s}/w3_b4_harness.zig", .{work_dir});
+    defer allocator.free(harness_path);
+
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = ext_h,
+        .data =
+            \\#pragma once
+            \\#include <cstdint>
+            \\#include <span>
+            \\#include <string>
+            \\struct ExtCBStruct {
+            \\    void (*on_err)(void* ctx);
+            \\    const uint8_t* next_byte;
+            \\};
+            \\struct ExtUtil {
+            \\    static std::string Cleanup(const char* s);
+            \\};
+            \\struct ExtStream;
+            \\ExtStream& WriteExtStream(ExtStream& os, int v);
+            \\struct ExtOpaqueItem;
+            \\namespace pdfium {
+            \\template <typename T>
+            \\struct span {
+            \\    const T* data() const;
+            \\    size_t size() const;
+            \\    bool operator==(span<T> other) const;
+            \\};
+            \\}
+            \\
+        ,
+    });
+
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = cpp_path,
+        .data =
+            \\#include "w3_ext4.h"
+            \\#include <cstdint>
+            \\#include <map>
+            \\#include <optional>
+            \\#include <set>
+            \\#include <span>
+            \\#include <vector>
+            \\
+            \\// 1. Non-extern-C user callback assigned to external C struct fn-ptr field
+            \\void my_cpp_cb(void* ctx) { (void)ctx; }
+            \\
+            \\// 2. Concrete inheritance + std::set<const Base*>::insert(this) + `delete this`
+            \\struct BaseObj { int id = 0; };
+            \\struct DerivedObj : public BaseObj {
+            \\    int extra = 1;
+            \\    void track(std::set<const BaseObj*>* visited) const {
+            \\        visited->insert(this);
+            \\    }
+            \\    void destroySelf() { delete this; }
+            \\};
+            \\using IntMapAlias = std::map<int, int>;
+            \\
+            \\// 3. Nullable indexed ptr (`?[*]double`) passed to non-nullable indexed param (`[*]double`)
+            \\double sumTwo(double* w) { return w[0] + w[1]; }
+            \\struct WeightHolder { double* w = nullptr; };
+            \\
+            \\// 4. Passing `&vec[0]` to `const char*` + `map*->find(k)` (through alias!) + `span == span`
+            \\//    + `std::optional<size_t>` assign + `span.data()` to `const uint8_t*`
+            \\//    + external static method called through instance + opaque lvalue-ref return
+            \\//    + `delete` on external opaque pointer
+            \\bool acceptCStr(const char* p, size_t n) { return p != nullptr && n > 0; }
+            \\
+            \\int runBatch4(
+            \\    WeightHolder* h,
+            \\    IntMapAlias* mp,
+            \\    pdfium::span<const uint8_t> a,
+            \\    pdfium::span<const uint8_t> b,
+            \\    ExtUtil& util,
+            \\    ExtStream& os,
+            \\    ExtOpaqueItem* dead_item
+            \\) {
+            \\    delete dead_item;
+            \\    ExtCBStruct cb;
+            \\    cb.on_err = &my_cpp_cb;
+            \\    cb.next_byte = a.data();
+            \\    std::optional<size_t> off;
+            \\    size_t k = 42;
+            \\    off = k;
+            \\    std::vector<char> buf = { 'h', 'i', 0 };
+            \\    bool c_ok = acceptCStr(&buf[0], buf.size());
+            \\    auto it = mp->find(7);
+            \\    int found = (it != mp->end()) ? it->second : 0;
+            \\    bool eq = (a == b);
+            \\    std::string cleaned = util.Cleanup("abc");
+            \\    WriteExtStream(os, 9);
+            \\    double s = h->w ? sumTwo(h->w) : 0.0;
+            \\    std::set<const BaseObj*> seen;
+            \\    DerivedObj d;
+            \\    d.track(&seen);
+            \\    return found + static_cast<int>(off.value_or(0)) + (c_ok ? 1 : 0) +
+            \\           (eq ? 1 : 0) + static_cast<int>(cleaned.size()) + static_cast<int>(s);
+            \\}
+            \\
+        ,
+    });
+
+    const json_out = try ClangAst.dumpClangAstJson(allocator, io, .{
+        .source_path = cpp_path,
+        .extra_args = &.{ "-I", work_dir },
+    });
+    defer allocator.free(json_out);
+
+    const res = try CppTranslator.translateJson(allocator, json_out, .{
+        .source_file = cpp_path,
+    }, .{ .io = io });
+    defer res.deinit(allocator);
+
+    try testing.expectEqual(@as(usize, 0), res.parse_error_count);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_path, .data = res.zig_source });
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = harness_path,
+        .data =
+            \\const M = @import("w3_b4.zig");
+            \\comptime {
+            \\    _ = &M.runBatch4;
+            \\    _ = &M.DerivedObj.destroySelf;
+            \\}
+            \\export fn _zest_sema_anchor() void {}
+            \\
+        ,
+    });
+    const run_s = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "build-obj", "-fno-emit-bin", "-lc", harness_path },
+    });
+    defer allocator.free(run_s.stdout);
+    defer allocator.free(run_s.stderr);
+    if (run_s.term != .exited or run_s.term.exited != 0) {
+        std.debug.print("wave3 batch4 sema failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
+            res.zig_source,
+            run_s.stderr,
+        });
+        return error.ZigSemaFailed;
+    }
+}
+
+test "zest-p9p wave3 r1: Neon R1 18 defects (deep sema + runtime)" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(work_dir);
+
+    const ext_hdr = try std.fmt.allocPrint(allocator, "{s}/r1_ext.h", .{work_dir});
+    defer allocator.free(ext_hdr);
+    const cpp_path = try std.fmt.allocPrint(allocator, "{s}/w3_r1.cpp", .{work_dir});
+    defer allocator.free(cpp_path);
+    const zig_path = try std.fmt.allocPrint(allocator, "{s}/w3_r1.zig", .{work_dir});
+    defer allocator.free(zig_path);
+    const runner_path = try std.fmt.allocPrint(allocator, "{s}/w3_r1_runner.zig", .{work_dir});
+    defer allocator.free(runner_path);
+    const exe_path = try std.fmt.allocPrint(allocator, "{s}/w3_r1_runner", .{work_dir});
+    defer allocator.free(exe_path);
+
+    // External header providing C callback struct, CheckedNumeric/casts,
+    // Fill/span, custom-namespace MaybeOwned, and an external template with
+    // both `CharType` and `ExtSpan<CharType>` return types.
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = ext_hdr,
+        .data =
+            \\#pragma once
+            \\#include <cstddef>
+            \\#include <cstdint>
+            \\#include <span>
+            \\#include <vector>
+            \\
+            \\extern "C" {
+            \\typedef struct R1CbTable {
+            \\    void (*on_event)(void* ctx);
+            \\} R1CbTable;
+            \\}
+            \\
+            \\namespace r1_math {
+            \\template <typename T>
+            \\class CheckedNumeric {
+            \\public:
+            \\    CheckedNumeric(T v) : v_(v) {}
+            \\    T ValueOrDie() const { return v_; }
+            \\    CheckedNumeric operator+(const CheckedNumeric& o) const { return CheckedNumeric(v_ + o.v_); }
+            \\    CheckedNumeric operator-(const CheckedNumeric& o) const { return CheckedNumeric(v_ - o.v_); }
+            \\    template <typename U>
+            \\    friend CheckedNumeric operator+(U lhs, const CheckedNumeric& rhs) {
+            \\        return CheckedNumeric(static_cast<T>(lhs) + rhs.v_);
+            \\    }
+            \\    template <typename U>
+            \\    friend CheckedNumeric operator-(U lhs, const CheckedNumeric& rhs) {
+            \\        return CheckedNumeric(static_cast<T>(lhs) - rhs.v_);
+            \\    }
+            \\private:
+            \\    T v_;
+            \\};
+            \\template <typename Dst, typename Src> Dst checked_cast(Src v) { return static_cast<Dst>(v); }
+            \\template <typename Dst, typename U> Dst checked_cast(CheckedNumeric<U> v) { return static_cast<Dst>(v.ValueOrDie()); }
+            \\template <typename Dst, typename Src> Dst saturated_cast(Src v) { return static_cast<Dst>(v); }
+            \\} // namespace r1_math
+            \\
+            \\namespace r1_util {
+            \\template <typename T, typename V>
+            \\void Fill(std::span<T> dst, V val) {
+            \\    for (auto& e : dst) e = static_cast<T>(val);
+            \\}
+            \\template <typename T>
+            \\bool operator==(std::span<const T> a, const std::vector<T>& b) {
+            \\    if (a.size() != b.size()) return false;
+            \\    for (size_t i = 0; i < a.size(); ++i) if (a[i] != b[i]) return false;
+            \\    return true;
+            \\}
+            \\} // namespace r1_util
+            \\
+            \\namespace my_ns {
+            \\template <typename T>
+            \\class MaybeOwned {
+            \\public:
+            \\    MaybeOwned(T* p = nullptr) : p_(p) {}
+            \\    T* Get() const { return p_; }
+            \\    explicit operator bool() const { return p_ != nullptr; }
+            \\private:
+            \\    T* p_;
+            \\};
+            \\} // namespace my_ns
+            \\
+            \\template <typename CharType>
+            \\struct ExtSpan {
+            \\    const CharType* ptr;
+            \\    size_t len;
+            \\};
+            \\
+            \\template <typename CharType>
+            \\struct ExtStringBox {
+            \\    CharType front() const;
+            \\    ExtSpan<CharType> span() const;
+            \\};
+            \\
+        ,
+    });
+
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = cpp_path,
+        .data =
+            \\#include "r1_ext.h"
+            \\#include <cstdint>
+            \\#include <map>
+            \\#include <memory>
+            \\#include <set>
+            \\#include <span>
+            \\#include <vector>
+            \\
+            \\// --- Defect 1: ReturnStmt assignment splitting (side effects + outer casts) ---
+            \\struct Cursor {
+            \\    int* p;
+            \\    int writeNext() { return *p++ = 42; }
+            \\};
+            \\int retArrPostInc(int* a, int& idx) { return a[idx++] += 10; }
+            \\bool retAssignToBool(int& x) { return x = 5; }
+            \\double retAssignToDouble(int& x) { return x += 1; }
+            \\
+            \\// --- Defect 2: Free operator*(float, Vec2) + scalar <op> CheckedNumeric ---
+            \\struct Vec2 { float x; float y; };
+            \\Vec2 operator*(float s, const Vec2& v) { return Vec2{s * v.x, s * v.y}; }
+            \\float testScaledVec(float s) {
+            \\    Vec2 v{3.0f, 4.0f};
+            \\    Vec2 r = s * v;
+            \\    return r.x + r.y;
+            \\}
+            \\int testScalarChecked() {
+            \\    r1_math::CheckedNumeric<int> a(41);
+            \\    auto b = 1 + a;
+            \\    auto c = 100 - r1_math::CheckedNumeric<int>(58);
+            \\    return b.ValueOrDie() + c.ValueOrDie();
+            \\}
+            \\
+            \\// --- Defect 3: enum : bool with alias + bool<->enum casts ---
+            \\enum class AliasBoolEnum : bool { kOff = false, kAlias = kOff };
+            \\enum class FlagBool : bool { kNo = false, kYes = true };
+            \\int testBoolEnum(bool b, int n) {
+            \\    AliasBoolEnum a = AliasBoolEnum::kAlias;
+            \\    FlagBool f1 = static_cast<FlagBool>(b);
+            \\    FlagBool f2 = static_cast<FlagBool>(n);
+            \\    return static_cast<int>(a) + static_cast<int>(f1) + static_cast<int>(f2);
+            \\}
+            \\
+            \\// --- Defect 4: PointerToIntegral to signed i32 and i64 ---
+            \\int64_t ptrToI64(const void* p) { return reinterpret_cast<intptr_t>(p); }
+            \\int32_t ptrToI32(const void* p) { return static_cast<int32_t>(reinterpret_cast<uintptr_t>(p)); }
+            \\
+            \\// --- Defect 5: Fill / @memset with static_cast<int>(5u) and static_cast<int>(-1) ---
+            \\int testFillCasts() {
+            \\    uint8_t buf1[4] = {0, 0, 0, 0};
+            \\    uint8_t buf2[4] = {0, 0, 0, 0};
+            \\    r1_util::Fill(std::span<uint8_t>(buf1, 4), static_cast<int>(5u));
+            \\    r1_util::Fill(std::span<uint8_t>(buf2, 4), static_cast<int>(-1));
+            \\    return static_cast<int>(buf1[0]) + static_cast<int>(buf2[0]);
+            \\}
+            \\
+            \\// --- Defect 6: Chained vector/map operator= & return (v = makeVec()) ---
+            \\std::vector<int> makeSmallVec(int v) {
+            \\    std::vector<int> res;
+            \\    res.push_back(v);
+            \\    res.push_back(v + 1);
+            \\    return res;
+            \\}
+            \\std::vector<int> assignAndReturnVec(int v) {
+            \\    std::vector<int> a;
+            \\    std::vector<int> b;
+            \\    a = (b = makeSmallVec(v));
+            \\    return (b = makeSmallVec(v + 10));
+            \\}
+            \\int testChainedVecAssign() {
+            \\    std::vector<int> a;
+            \\    std::vector<int> b;
+            \\    a = (b = makeSmallVec(3));
+            \\    size_t sz = (b = makeSmallVec(9)).size();
+            \\    auto c = assignAndReturnVec(5);
+            \\    return a[0] + b[0] + c[0] + static_cast<int>(sz);
+            \\}
+            \\std::map<int, int> makeSmallMap(int k, int v) {
+            \\    std::map<int, int> m;
+            \\    m[k] = v;
+            \\    return m;
+            \\}
+            \\int testChainedMapAssign() {
+            \\    std::map<int, int> m1;
+            \\    std::map<int, int> m2;
+            \\    m1 = (m2 = makeSmallMap(7, 88));
+            \\    return m1[7] + m2[7];
+            \\}
+            \\
+            \\// --- Defect 7: vec.emplace_back() lvalue mutation & reference binding ---
+            \\struct Item { int x; int y; };
+            \\int testEmplaceBackLvalue() {
+            \\    std::vector<Item> items;
+            \\    items.emplace_back().x = 5;
+            \\    auto& r = items.emplace_back();
+            \\    r.x = 9;
+            \\    r.y = 3;
+            \\    return items[0].x + items[1].x + items[1].y;
+            \\}
+            \\
+            \\// --- Defect 8: checked_cast / saturated_cast (bool, enum, CheckedNumeric, clamping) ---
+            \\enum class Color : int32_t { kRed = 0, kGreen = 1, kBlue = 2 };
+            \\int testSafeCasts() {
+            \\    uint8_t s_neg = r1_math::saturated_cast<uint8_t>(-5);
+            \\    uint8_t s_hi = r1_math::saturated_cast<uint8_t>(999);
+            \\    uint8_t s_mid = r1_math::saturated_cast<uint8_t>(42);
+            \\    int c_bool = r1_math::checked_cast<int>(true);
+            \\    int c_enum = r1_math::checked_cast<int>(Color::kBlue);
+            \\    r1_math::CheckedNumeric<int> cn(7);
+            \\    uint32_t c_cn = r1_math::checked_cast<uint32_t>(cn);
+            \\    return static_cast<int>(s_neg) + static_cast<int>(s_hi) + static_cast<int>(s_mid) +
+            \\           c_bool + c_enum + static_cast<int>(c_cn);
+            \\}
+            \\
+            \\// --- Defect 9: ptr < new_array, (cond ? p1 : p2) + 1, (p = getPtr()) + 1 ---
+            \\int g_arr[4] = {10, 20, 30, 40};
+            \\int* getSinglePtr() { return &g_arr[0]; }
+            \\int testPtrOps(bool cond) {
+            \\    int* buf = new int[4];
+            \\    buf[0] = 1;
+            \\    int* other = &g_arr[1];
+            \\    bool cmp = (other < buf) || (other >= buf);
+            \\    int* p1 = &g_arr[0];
+            \\    int* p2 = &g_arr[1];
+            \\    int* q = (cond ? p1 : p2) + 1;
+            \\    int* p = nullptr;
+            \\    int* r = (p = getSinglePtr()) + 2;
+            \\    int v = (0, getSinglePtr())[3];
+            \\    delete[] buf;
+            \\    return (cmp ? 1 : 0) + *q + *r + v;
+            \\}
+            \\
+            \\// --- Defect 10: isConstPointee for `int const *const` ---
+            \\int readConstPtr(int const *const cp) { return *cp; }
+            \\
+            \\// --- Defect 11: mutable field inside ctor / dtor / const method / non-const method ---
+            \\class CacheBox {
+            \\public:
+            \\    mutable int hits;
+            \\    CacheBox() : hits(0) { hits = 1; }
+            \\    ~CacheBox() { hits = 0; }
+            \\    int peek() const { hits += 1; return hits; }
+            \\    void bump() { hits += 10; }
+            \\};
+            \\int testMutableField() {
+            \\    CacheBox box;
+            \\    box.bump();
+            \\    return box.peek();
+            \\}
+            \\
+            \\// --- Defect 12: forward-declared C callback gets callconv(.c) on definition ---
+            \\void fwd_cb(void* ctx);
+            \\void registerFwdCb(R1CbTable* tbl) { tbl->on_event = &fwd_cb; }
+            \\void fwd_cb(void* ctx) { (void)ctx; }
+            \\
+            \\// --- Defect 13: std::unique_ptr<int>(nullptr) stays optional ---
+            \\bool testNullUniquePtr() {
+            \\    std::unique_ptr<int> p(nullptr);
+            \\    return p == nullptr;
+            \\}
+            \\
+            \\// --- Defect 14: switch(uint32_t) with signed enum case ---
+            \\enum SignedTag : int32_t { kTagOne = 1, kTagTwo = 2 };
+            \\int testSwitchSignedEnum(uint32_t code) {
+            \\    switch (code) {
+            \\        case static_cast<uint32_t>(Color::kBlue): return 20;
+            \\        default: break;
+            \\    }
+            \\    switch (code) {
+            \\        case kTagOne: return 11;
+            \\        case kTagTwo: return 22;
+            \\        default: return 0;
+            \\    }
+            \\}
+            \\
+            \\// --- Defect 15: external template returning `ExtSpan<CharType>` vs `CharType` ---
+            \\size_t testExtTemplateRet(const ExtStringBox<uint8_t>& box) {
+            \\    ExtSpan<uint8_t> sp = box.span();
+            \\    uint8_t ch = box.front();
+            \\    return sp.len + static_cast<size_t>(ch);
+            \\}
+            \\
+            \\// --- Defect 16: pointer vector alias + set alias + span == vec ---
+            \\using IntVecPtr = std::vector<int>*;
+            \\using MyIntSet = std::set<int>;
+            \\int testStlAliasesAndSpanVecEq(IntVecPtr vp) {
+            \\    MyIntSet s;
+            \\    s.insert(10);
+            \\    s.insert(20);
+            \\    int cnt = static_cast<int>(s.count(10));
+            \\    std::vector<int> v;
+            \\    v.push_back(1);
+            \\    v.push_back(2);
+            \\    int raw[2] = {1, 2};
+            \\    std::span<const int> sp(raw, 2);
+            \\    using r1_util::operator==;
+            \\    bool eq = (sp == v);
+            \\    return cnt + (eq ? 1 : 0) + (vp != nullptr ? static_cast<int>(vp->size()) : 0);
+            \\}
+            \\
+            \\// --- Defect 18: custom namespace MaybeOwned + (*it).second on map.find ---
+            \\int testMaybeOwnedAndMapDeref(my_ns::MaybeOwned<int> mo) {
+            \\    std::map<int, int> m;
+            \\    m[3] = 33;
+            \\    auto it = m.find(3);
+            \\    int mv = (it != m.end()) ? (*it).second : 0;
+            \\    return mv + (mo ? *mo.Get() : 0);
+            \\}
+            \\
+        ,
+    });
+
+    const json_out = try ClangAst.dumpClangAstJson(allocator, io, .{
+        .source_path = cpp_path,
+        .extra_args = &.{ "-I", work_dir },
+    });
+    defer allocator.free(json_out);
+
+    const res = try CppTranslator.translateJson(allocator, json_out, .{
+        .source_file = cpp_path,
+    }, .{ .io = io });
+    defer res.deinit(allocator);
+
+    try testing.expectEqual(@as(usize, 0), res.parse_error_count);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_path, .data = res.zig_source });
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = runner_path,
+        .data =
+            \\const std = @import("std");
+            \\const M = @import("w3_r1.zig");
+            \\
+            \\comptime {
+            \\    // Ensure external-dependent functions are deeply Sema-checked too.
+            \\    _ = &M.registerFwdCb;
+            \\    _ = &M.fwd_cb;
+            \\    _ = &M.testExtTemplateRet;
+            \\}
+            \\
+            \\pub fn main() !void {
+            \\    // Defect 1: side-effecting LHS evaluated once + outer casts preserved
+            \\    var arr = [_]i32{ 1, 2, 3 };
+            \\    var cur = M.Cursor{ .p = &arr };
+            \\    const r1 = cur.writeNext();
+            \\    if (r1 != 42 or arr[0] != 42 or cur.p != @as(?[*]i32, @ptrCast(&arr[1]))) return error.Defect1PtrPostInc;
+            \\    var idx: i32 = 1;
+            \\    const r2 = M.retArrPostInc(&arr, &idx);
+            \\    if (r2 != 12 or arr[1] != 12 or idx != 2) return error.Defect1ArrPostInc;
+            \\    var x: i32 = 0;
+            \\    if (!M.retAssignToBool(&x) or x != 5) return error.Defect1Bool;
+            \\    const d = M.retAssignToDouble(&x);
+            \\    if (d != 6.0 or x != 6) return error.Defect1Double;
+            \\
+            \\    // Defect 2: user operator*(float, Vec2) + scalar <op> CheckedNumeric
+            \\    if (M.testScaledVec(2.0) != 14.0) return error.Defect2Vec;
+            \\    if (M.testScalarChecked() != 84) return error.Defect2Checked;
+            \\
+            \\    // Defect 3: enum : bool with alias + bool<->enum casts
+            \\    if (M.testBoolEnum(true, 1) != 2) return error.Defect3BoolEnum;
+            \\    if (M.testBoolEnum(false, 0) != 0) return error.Defect3BoolEnumZero;
+            \\
+            \\    // Defect 4: PointerToIntegral to signed i32 and i64
+            \\    if (M.ptrToI64(&x) == 0) return error.Defect4I64;
+            \\    _ = M.ptrToI32(&x);
+            \\
+            \\    // Defect 5: Fill / @memset with static_cast<int>(5u) and static_cast<int>(-1)
+            \\    if (M.testFillCasts() != 5 + 255) return error.Defect5Fill;
+            \\
+            \\    // Defect 6: chained vector/map operator= and return (v = makeVec())
+            \\    if (M.testChainedVecAssign() != 3 + 9 + 15 + 2) return error.Defect6Vec;
+            \\    if (M.testChainedMapAssign() != 176) return error.Defect6Map;
+            \\
+            \\    // Defect 7: vec.emplace_back() lvalue mutation & reference binding
+            \\    if (M.testEmplaceBackLvalue() != 17) return error.Defect7Emplace;
+            \\
+            \\    // Defect 8: saturated_cast clamping + checked_cast(bool/enum/CheckedNumeric)
+            \\    // 0 + 255 + 42 + 1 + 2 + 7 = 307
+            \\    if (M.testSafeCasts() != 307) return error.Defect8SafeCasts;
+            \\
+            \\    // Defect 9: ptr < new_array, (cond ? p1 : p2) + 1, (p = getPtr()) + 1
+            \\    // cmp(1) + g_arr[1](20) + g_arr[2](30) + g_arr[3](40) = 91
+            \\    if (M.testPtrOps(true) != 91) return error.Defect9PtrOps;
+            \\
+            \\    // Defect 10: int const *const
+            \\    const cv: i32 = 77;
+            \\    if (M.readConstPtr(&cv) != 77) return error.Defect10ConstPtr;
+            \\
+            \\    // Defect 11: mutable field in ctor/dtor/const/non-const
+            \\    if (M.testMutableField() != 12) return error.Defect11Mutable;
+            \\
+            \\    // Defect 13: std::unique_ptr<int>(nullptr)
+            \\    if (!M.testNullUniquePtr()) return error.Defect13UniqueNull;
+            \\
+            \\    // Defect 14: switch(u32) with signed enum cases
+            \\    if (M.testSwitchSignedEnum(1) != 11 or M.testSwitchSignedEnum(2) != 20) return error.Defect14Switch;
+            \\
+            \\    // Defect 16: pointer vector alias + set alias + span == vec
+            \\    if (M.testStlAliasesAndSpanVecEq(null) != 2) return error.Defect16Aliases;
+            \\
+            \\    // Defect 18: custom namespace MaybeOwned + (*it).second
+            \\    var mv_in: i32 = 7;
+            \\    if (M.testMaybeOwnedAndMapDeref(&mv_in) != 40) return error.Defect18MaybeOwned;
+            \\}
+            \\
+        ,
+    });
+
+    const emit_bin_flag = try std.fmt.allocPrint(allocator, "-femit-bin={s}", .{exe_path});
+    defer allocator.free(emit_bin_flag);
+    const build_r = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "build-exe", "-lc", emit_bin_flag, runner_path },
+    });
+    defer allocator.free(build_r.stdout);
+    defer allocator.free(build_r.stderr);
+    if (build_r.term != .exited or build_r.term.exited != 0) {
+        std.debug.print("wave3 r1 build-exe failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
+            res.zig_source,
+            build_r.stderr,
+        });
+        return error.ZigBuildFailed;
+    }
+
+    const run_r = try std.process.run(allocator, io, .{
+        .argv = &.{exe_path},
+    });
+    defer allocator.free(run_r.stdout);
+    defer allocator.free(run_r.stderr);
+    if (run_r.term != .exited or run_r.term.exited != 0) {
+        std.debug.print("wave3 r1 runtime failed! stdout={s} stderr={s}\n", .{ run_r.stdout, run_r.stderr });
+        return error.RuntimeCheckFailed;
+    }
+}
+
+test "zest-p9p wave3 r2: Neon R2 3 edge cases (deep sema + runtime)" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(work_dir);
+
+    const cpp_path = try std.fmt.allocPrint(allocator, "{s}/w3_r2.cpp", .{work_dir});
+    defer allocator.free(cpp_path);
+    const zig_path = try std.fmt.allocPrint(allocator, "{s}/w3_r2.zig", .{work_dir});
+    defer allocator.free(zig_path);
+    const runner_path = try std.fmt.allocPrint(allocator, "{s}/w3_r2_runner.zig", .{work_dir});
+    defer allocator.free(runner_path);
+    const exe_path = try std.fmt.allocPrint(allocator, "{s}/w3_r2_runner", .{work_dir});
+    defer allocator.free(exe_path);
+
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = cpp_path,
+        .data =
+            \\#include <cstddef>
+            \\#include <map>
+            \\#include <optional>
+            \\#include <string>
+            \\
+            \\// --- R2-1: std::string / std::wstring operator= lvalue + prvalue .empty ---
+            \\std::string makeStr(const char* s) { return std::string(s); }
+            \\std::string retAssignedStr() {
+            \\    std::string s = "old";
+            \\    return (s = makeStr("fresh"));
+            \\}
+            \\int testStringAssignOps() {
+            \\    std::string a = "init";
+            \\    std::string b = "init2";
+            \\    a = (b = "hi");
+            \\    size_t sz1 = a.size() + b.size(); // 2 + 2 = 4
+            \\    a = (b = makeStr("world"));
+            \\    size_t sz2 = a.size() + b.size(); // 5 + 5 = 10
+            \\    size_t sz3 = (a = "abcdef").size(); // 6
+            \\    a = std::string();
+            \\    size_t sz4 = a.size(); // 0
+            \\    std::string c = retAssignedStr();
+            \\    size_t sz5 = c.size(); // 5
+            \\    std::wstring wa = L"x";
+            \\    std::wstring wb = L"y";
+            \\    wa = (wb = L"ok");
+            \\    size_t sz6 = wa.size() + wb.size(); // 2 + 2 = 4
+            \\    wa = std::wstring();
+            \\    size_t sz7 = wa.size(); // 0
+            \\    return static_cast<int>(sz1 + sz2 + sz3 + sz4 + sz5 + sz6 + sz7); // 29
+            \\}
+            \\
+            \\// --- R2-2: IntegralToBoolean with named enum source (enum : bool & unscoped) ---
+            \\enum class FlagBool : bool { kNo = false, kYes = true };
+            \\enum UnscopedBool : bool { kOff = false, kOn = true };
+            \\int testEnumToBool(FlagBool f, UnscopedBool u) {
+            \\    bool bf = static_cast<bool>(f);
+            \\    int r = bf ? 10 : 0;
+            \\    if (u) r += 1;
+            \\    return r;
+            \\}
+            \\
+            \\// --- R2-3: ReturnStmt assignment splitting on map[i++] and parenthesized (*p++) ---
+            \\int retMapSubscriptInc(std::map<int, int>& m, int& idx) {
+            \\    return m[idx++] = 42;
+            \\}
+            \\struct ParenCursor {
+            \\    int* p;
+            \\    int writeParen() { return (*p++) = 99; }
+            \\};
+            \\struct OptCursor {
+            \\    std::optional<int>* p;
+            \\    std::optional<int> writeOpt() { return (*p++) = 7; }
+            \\};
+            \\int testReturnAssignEdgeCases() {
+            \\    std::map<int, int> m;
+            \\    int idx = 0;
+            \\    int v1 = retMapSubscriptInc(m, idx); // idx must become 1 (NOT 2!), m[0] == 42
+            \\    int arr[3] = {1, 2, 3};
+            \\    ParenCursor pc{arr};
+            \\    int v2 = pc.writeParen(); // arr[0] == 99, pc.p == &arr[1]
+            \\    int step1 = static_cast<int>(pc.p - arr); // must be 1 (NOT 2!)
+            \\    std::optional<int> oarr[2] = {std::nullopt, std::nullopt};
+            \\    OptCursor oc{oarr};
+            \\    auto v3 = oc.writeOpt();
+            \\    int step2 = static_cast<int>(oc.p - oarr); // must be 1 (NOT 2!)
+            \\    return v1 + m[0] + idx * 1000 + v2 + arr[0] + step1 * 10000 +
+            \\           v3.value_or(0) + oarr[0].value_or(0) + step2 * 100000;
+            \\}
+            \\
+        ,
+    });
+
+    const json_out = try ClangAst.dumpClangAstJson(allocator, io, .{
+        .source_path = cpp_path,
+        .extra_args = &.{ "-I", work_dir },
+    });
+    defer allocator.free(json_out);
+
+    const res = try CppTranslator.translateJson(allocator, json_out, .{
+        .source_file = cpp_path,
+    }, .{ .io = io });
+    defer res.deinit(allocator);
+
+    try testing.expectEqual(@as(usize, 0), res.parse_error_count);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_path, .data = res.zig_source });
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = runner_path,
+        .data =
+            \\const M = @import("w3_r2.zig");
+            \\
+            \\pub fn main() !void {
+            \\    // R2-1: std::string / std::wstring operator= lvalue & .empty
+            \\    if (M.testStringAssignOps() != 29) return error.R2StringAssign;
+            \\
+            \\    // R2-2: IntegralToBoolean named enum source
+            \\    if (M.testEnumToBool(.k_yes, .k_on) != 11) return error.R2EnumBoolBoth;
+            \\    if (M.testEnumToBool(.k_yes, .k_off) != 10) return error.R2EnumBoolScoped;
+            \\    if (M.testEnumToBool(.k_no, .k_on) != 1) return error.R2EnumBoolUnscoped;
+            \\    if (M.testEnumToBool(.k_no, .k_off) != 0) return error.R2EnumBoolZero;
+            \\
+            \\    // R2-3: ReturnStmt map[idx++] = 42 and (*p++) = 99 / (*op++) = 7 (single eval!)
+            \\    // 42 + 42 + 1000 + 99 + 99 + 10000 + 7 + 7 + 100000 = 111296
+            \\    if (M.testReturnAssignEdgeCases() != 111296) return error.R2ReturnAssign;
+            \\}
+            \\
+        ,
+    });
+
+    const emit_bin_flag = try std.fmt.allocPrint(allocator, "-femit-bin={s}", .{exe_path});
+    defer allocator.free(emit_bin_flag);
+    const build_r = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig", "build-exe", "-lc", emit_bin_flag, runner_path },
+    });
+    defer allocator.free(build_r.stdout);
+    defer allocator.free(build_r.stderr);
+    if (build_r.term != .exited or build_r.term.exited != 0) {
+        std.debug.print("wave3 r2 build-exe failed!\n--- GENERATED ---\n{s}\n--- STDERR ---\n{s}\n", .{
+            res.zig_source,
+            build_r.stderr,
+        });
+        return error.ZigBuildFailed;
+    }
+
+    const run_r = try std.process.run(allocator, io, .{
+        .argv = &.{exe_path},
+    });
+    defer allocator.free(run_r.stdout);
+    defer allocator.free(run_r.stderr);
+    if (run_r.term != .exited or run_r.term.exited != 0) {
+        std.debug.print("wave3 r2 runtime failed! stdout={s} stderr={s}\n", .{ run_r.stdout, run_r.stderr });
+        return error.RuntimeCheckFailed;
+    }
+}
+
+
+
+
+
+
 
 
