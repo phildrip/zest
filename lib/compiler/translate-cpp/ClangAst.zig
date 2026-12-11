@@ -111,6 +111,16 @@ pub const ExternalMethod = struct {
     is_const: bool = false,
 };
 
+/// Member `using` / `typedef` alias captured from a complete skipped external
+/// class or class template (e.g. `using Elem = T;`, `using CharT = wchar_t;`),
+/// enabling exact template-parameter and concrete-type resolution even when
+/// Clang omits `desugaredQualType` on pointer-to-typedef call expressions.
+pub const ExternalMemberTypedef = struct {
+    name: []const u8,
+    qual_type: []const u8,
+    desugared_qual_type: []const u8 = "",
+};
+
 /// Classification of a skipped external header declaration indexed during the
 /// zero-DOM AST byte scan. Drives demand-driven Zig emission (exact typedefs,
 /// evaluated enum constants, sized struct/union placeholders vs opaque types,
@@ -150,6 +160,9 @@ pub const ExternalSymbol = struct {
     is_enum: bool = false,
     is_scoped_enum: bool = false,
     is_union: bool = false,
+    /// True when declared inside an `extern "C"` `LinkageSpecDecl` block, so
+    /// C function-pointer typedefs (e.g. FreeType/libjpeg callbacks) emit `callconv(.c)`.
+    is_extern_c: bool = false,
     /// True when the owning header is outside the local project (e.g. C/POSIX
     /// `/usr/include/...` or `-isystem`), so `--auto-imports` never emits
     /// `@import(...)` for system headers while demand-driven emission still
@@ -183,6 +196,8 @@ pub const ExternalSymbol = struct {
     fields: []const ExternalField = &.{},
     /// Direct `CXXMethodDecl` signature summaries captured from complete skipped records/templates.
     methods: []const ExternalMethod = &.{},
+    /// Direct member `TypeAliasDecl` / `TypedefDecl` summaries from complete skipped records/templates.
+    member_typedefs: []const ExternalMemberTypedef = &.{},
     /// Direct C++ base-class `qualType` strings from `"bases": [...]` on complete `CXXRecordDecl`s.
     base_names: []const []const u8 = &.{},
 };
@@ -1164,6 +1179,7 @@ pub const StreamingDeclExtractor = struct {
                         "",
                         self.filter,
                         0,
+                        false,
                     );
                 }
             }
@@ -1256,7 +1272,7 @@ pub fn extractUserDecls(
             // CppTranslator can auto-wire `@import(...)` or demand-emit stubs.
             if (effective_file) |ef| {
                 if (!isCppStdlibHeader(ef)) {
-                    try collectExternalSymbols(arena_alloc, &ext_syms, obj_slice, meta, ef, "", filter, 0);
+                    try collectExternalSymbols(arena_alloc, &ext_syms, obj_slice, meta, ef, "", filter, 0, false);
                 }
             }
         }
@@ -1275,6 +1291,9 @@ const DeclMeta = struct {
     complete_definition: bool = false,
     is_scoped_enum: bool = false,
     is_union: bool = false,
+    /// True when declared inside an `extern "C"` `LinkageSpecDecl` block, so
+    /// C function-pointer typedefs (e.g. FreeType/libjpeg callbacks) emit `callconv(.c)`.
+    is_extern_c: bool = false,
     is_static: bool = false,
     has_inner: bool = false,
     inner_pos: ?usize = null,
@@ -1522,6 +1541,7 @@ fn collectExternalSymbols(
     ns_prefix: []const u8,
     filter: FilterOptions,
     depth: usize,
+    in_extern_c: bool,
 ) !void {
     if (depth > 4) return;
     const kind = meta.kind;
@@ -1532,6 +1552,15 @@ fn collectExternalSymbols(
     if (std.mem.eql(u8, kind, "NamespaceDecl") or std.mem.eql(u8, kind, "LinkageSpecDecl")) {
         const is_ns = std.mem.eql(u8, kind, "NamespaceDecl");
         if (is_ns and (std.mem.eql(u8, meta.name, "std") or std.mem.startsWith(u8, meta.name, "__"))) return;
+        // A nested `LinkageSpecDecl` (`extern "C" { extern "C++" { ... } }`)
+        // overrides the enclosing linkage specification rather than OR'ing with it,
+        // whereas a `NamespaceDecl` inherits the enclosing linkage.
+        const child_extern_c = if (is_ns) in_extern_c else blk_ec: {
+            if (extractShallowStringField(obj_slice[0..@min(obj_slice.len, meta.inner_pos orelse obj_slice.len)], "language")) |lang| {
+                break :blk_ec std.mem.eql(u8, lang, "C");
+            }
+            break :blk_ec in_extern_c;
+        };
         const child_ns: []const u8 = if (is_ns and meta.name.len > 0) blk: {
             if (ns_prefix.len == 0) break :blk meta.name;
             break :blk try std.fmt.allocPrint(arena, "{s}::{s}", .{ ns_prefix, meta.name });
@@ -1573,7 +1602,7 @@ fn collectExternalSymbols(
                 child_file = lf;
             }
             if (!c_meta.is_implicit and !isCppStdlibHeader(c_eff_file)) {
-                try collectExternalSymbols(arena, out, c_slice, c_meta, c_eff_file, child_ns, filter, depth + 1);
+                try collectExternalSymbols(arena, out, c_slice, c_meta, c_eff_file, child_ns, filter, depth + 1, child_extern_c);
             }
         }
         return;
@@ -1617,6 +1646,7 @@ fn collectExternalSymbols(
         var tpl_params: []const ExternalTemplateParam = &.{};
         var ext_fields: []const ExternalField = &.{};
         var ext_methods: []const ExternalMethod = &.{};
+        var ext_member_typedefs: []const ExternalMemberTypedef = &.{};
         var ext_bases: []const []const u8 = &.{};
         if (is_class_tpl) {
             if (meta.inner_pos) |ip| {
@@ -1625,6 +1655,7 @@ fn collectExternalSymbols(
                     const tpl_body = try peekClassTemplateBodyMembers(arena, obj_slice, ip);
                     ext_fields = tpl_body.fields;
                     ext_methods = tpl_body.methods;
+                    ext_member_typedefs = tpl_body.member_typedefs;
                     ext_bases = tpl_body.base_names;
                 }
             }
@@ -1632,6 +1663,7 @@ fn collectExternalSymbols(
             const rec_body = try peekRecordMembersAndBases(arena, obj_slice, meta.bases_pos, meta.inner_pos);
             ext_fields = rec_body.fields;
             ext_methods = rec_body.methods;
+            ext_member_typedefs = rec_body.member_typedefs;
             ext_bases = rec_body.base_names;
         }
 
@@ -1646,6 +1678,7 @@ fn collectExternalSymbols(
             .is_enum = is_enum,
             .is_scoped_enum = is_enum and meta.is_scoped_enum,
             .is_union = is_record and meta.is_union,
+            .is_extern_c = in_extern_c,
             .is_system_header = is_sys,
             .is_definition = is_def,
             .ns_prefix = try arena.dupe(u8, ns_prefix),
@@ -1654,6 +1687,7 @@ fn collectExternalSymbols(
             .template_params = tpl_params,
             .fields = ext_fields,
             .methods = ext_methods,
+            .member_typedefs = ext_member_typedefs,
             .base_names = ext_bases,
         });
 
@@ -1708,7 +1742,7 @@ fn collectExternalSymbols(
                         std.mem.eql(u8, ck, "TypeAliasDecl") or
                         std.mem.eql(u8, ck, "ClassTemplateDecl"))
                     {
-                        try collectExternalSymbols(arena, out, c_slice, c_meta, effective_file, nested_ns, filter, depth + 1);
+                        try collectExternalSymbols(arena, out, c_slice, c_meta, effective_file, nested_ns, filter, depth + 1, in_extern_c);
                     }
                 }
             }
@@ -1815,6 +1849,7 @@ fn peekTypedefOwnedEnumId(obj_slice: []const u8, inner_pos: usize) ?[]const u8 {
 const RecordMembersSummary = struct {
     fields: []const ExternalField = &.{},
     methods: []const ExternalMethod = &.{},
+    member_typedefs: []const ExternalMemberTypedef = &.{},
     base_names: []const []const u8 = &.{},
 };
 
@@ -1851,6 +1886,7 @@ fn peekRecordMembersAndBases(
 ) !RecordMembersSummary {
     var fields: std.ArrayList(ExternalField) = .empty;
     var methods: std.ArrayList(ExternalMethod) = .empty;
+    var member_typedefs: std.ArrayList(ExternalMemberTypedef) = .empty;
     var base_names: std.ArrayList([]const u8) = .empty;
 
     if (bases_pos) |bp| {
@@ -1902,6 +1938,14 @@ fn peekRecordMembersAndBases(
                     .is_static = c_meta.is_static,
                     .is_const = hasConstMethodQualifier(c_meta.qual_type),
                 });
+            } else if ((std.mem.eql(u8, c_meta.kind, "TypeAliasDecl") or std.mem.eql(u8, c_meta.kind, "TypedefDecl")) and
+                c_meta.name.len > 0 and c_meta.qual_type.len > 0)
+            {
+                try member_typedefs.append(arena, .{
+                    .name = try arena.dupe(u8, c_meta.name),
+                    .qual_type = try arena.dupe(u8, c_meta.qual_type),
+                    .desugared_qual_type = if (c_meta.desugared_qual_type.len > 0) try arena.dupe(u8, c_meta.desugared_qual_type) else "",
+                });
             }
         }
     }
@@ -1909,6 +1953,7 @@ fn peekRecordMembersAndBases(
     return .{
         .fields = try fields.toOwnedSlice(arena),
         .methods = try methods.toOwnedSlice(arena),
+        .member_typedefs = try member_typedefs.toOwnedSlice(arena),
         .base_names = try base_names.toOwnedSlice(arena),
     };
 }
