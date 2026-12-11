@@ -2194,6 +2194,27 @@ test "zest SimIo fiber_stack_size clamps minimum and avoids maxInt alignment ove
         defer sim_huge2.deinit();
         try std.testing.expectEqual(@as(i96, 0), sim_huge2.nowNs());
     }
+
+    // `fiber_stack_size = maxInt(usize)` with `guard_pages = true` must NOT overflow usize
+    // when aligning up and prepending the guard page; `concurrent` returns ConcurrencyUnavailable
+    // cleanly and `deinit` asserts `mapped_stacks == 0`.
+    {
+        var sim_guarded_huge = SimIo.init(std.testing.allocator, .{
+            .fiber_stack_size = std.math.maxInt(usize),
+            .guard_pages = true,
+            .measure_stack_watermark = true,
+        });
+        defer sim_guarded_huge.deinit();
+        const io = sim_guarded_huge.io();
+        const work = struct {
+            fn f() u32 {
+                return 7;
+            }
+        }.f;
+        try std.testing.expectError(error.ConcurrencyUnavailable, concurrent(io, work, .{}));
+        try std.testing.expectEqual(@as(u64, 0), sim_guarded_huge.stats().tasks_spawned);
+        try std.testing.expectEqual(@as(usize, 0), sim_guarded_huge.stats().peak_fiber_stack_bytes);
+    }
 }
 
 test "zest SimIo remains safely movable after tasks finish" {
@@ -2223,5 +2244,216 @@ test "zest SimIo remains safely movable after tasks finish" {
     const r2 = try fut2.await(io2);
     try std.testing.expectEqual(@as(u32, 25), r2);
     try std.testing.expectEqual(@as(i96, 35 * std.time.ns_per_ms), moved_sim.nowNs());
+}
+
+test "zest SimIo guard_pages and measure_stack_watermark tracking and stack recycling" {
+    const stack_size: usize = 64 * 1024;
+    const Workers = struct {
+        noinline fn heavyStackTask(inner_io: std.Io) std.Io.Cancelable!u32 {
+            var buf: [4096]u8 = undefined;
+            const vol: [*]volatile u8 = &buf;
+            vol[0] = 0x11;
+            vol[2048] = 0x22;
+            vol[4095] = 0x33;
+            try inner_io.sleep(.fromMilliseconds(1), .awake);
+            return @as(u32, vol[0]) + @as(u32, vol[2048]) + @as(u32, vol[4095]);
+        }
+
+        noinline fn lightStackTask(x: u32) u32 {
+            return x * 3 + 1;
+        }
+
+        fn addToMutex(v: *u64, delta: u64) void {
+            v.* += delta;
+        }
+
+        fn producer(
+            inner_io: std.Io,
+            ch: *Channel(u32),
+            val: u32,
+            remaining: *std.atomic.Value(u32),
+        ) std.Io.Cancelable!void {
+            defer {
+                if (remaining.fetchSub(1, .acq_rel) == 1) ch.close(inner_io);
+            }
+            try inner_io.sleep(.fromMicroseconds(val * 10), .awake);
+            ch.putOne(inner_io, val) catch |err| switch (err) {
+                error.Closed => return,
+                error.Canceled => return error.Canceled,
+            };
+        }
+
+        fn consumer(inner_io: std.Io, ch: *Channel(u32), mu: *AsyncMutex(u64)) std.Io.Cancelable!void {
+            while (true) {
+                const item = ch.getOne(inner_io) catch |err| switch (err) {
+                    error.Closed => return,
+                    error.Canceled => return error.Canceled,
+                };
+                try mu.withLock(inner_io, addToMutex, @as(u64, item));
+            }
+        }
+    };
+
+    // 1. Default (`measure_stack_watermark = false`) reports 0 watermark bytes.
+    {
+        var sim_off = SimIo.init(std.testing.allocator, .{ .seed = 1 });
+        defer sim_off.deinit();
+        const io = sim_off.io();
+        var f = try concurrent(io, Workers.lightStackTask, .{10});
+        try std.testing.expectEqual(@as(u32, 31), f.await(io));
+        try std.testing.expectEqual(@as(usize, 0), sim_off.stats().peak_fiber_stack_bytes);
+        try std.testing.expectEqual(@as(usize, 0), sim_off.stats().last_fiber_stack_bytes);
+    }
+
+    // 2. Guard pages + watermark tracking + stack recycling accuracy.
+    {
+        var sim = SimIo.init(std.testing.allocator, .{
+            .seed = 42,
+            .schedule_strategy = .fifo,
+            .fiber_stack_size = stack_size,
+            .guard_pages = true,
+            .measure_stack_watermark = true,
+        });
+        defer sim.deinit();
+        const io = sim.io();
+
+        // Phase A: heavy stack fiber (> 4 KiB frame).
+        var f_heavy = try concurrent(io, Workers.heavyStackTask, .{io});
+        try std.testing.expectEqual(@as(u32, 0x11 + 0x22 + 0x33), try f_heavy.await(io));
+        const st_heavy = sim.stats();
+        try std.testing.expect(st_heavy.last_fiber_stack_bytes >= 4096);
+        try std.testing.expect(st_heavy.last_fiber_stack_bytes < stack_size);
+        try std.testing.expectEqual(st_heavy.last_fiber_stack_bytes, st_heavy.peak_fiber_stack_bytes);
+
+        // Phase B: light fiber reuses the exact recycled guarded stack; watermark MUST reset
+        // so `last_fiber_stack_bytes` drops sharply while `peak_fiber_stack_bytes` stays high!
+        var f_light = try concurrent(io, Workers.lightStackTask, .{14});
+        try std.testing.expectEqual(@as(u32, 43), f_light.await(io));
+        const st_light = sim.stats();
+        try std.testing.expect(st_light.last_fiber_stack_bytes > 0);
+        try std.testing.expect(st_light.last_fiber_stack_bytes < st_heavy.last_fiber_stack_bytes);
+        try std.testing.expectEqual(st_heavy.peak_fiber_stack_bytes, st_light.peak_fiber_stack_bytes);
+
+        // Phase C: concurrent TaskGroup with Channel, AsyncMutex, and sleep on guarded stacks.
+        var buf: [4]u32 = undefined;
+        var ch = Channel(u32).init(&buf);
+        var mu = AsyncMutex(u64).init(0);
+        var remaining: std.atomic.Value(u32) = .init(8);
+        var group = TaskGroup.init();
+        defer group.cancel(io);
+        var i: u32 = 1;
+        while (i <= 8) : (i += 1) {
+            try group.concurrent(io, Workers.producer, .{ io, &ch, i, &remaining });
+        }
+        var c: u32 = 0;
+        while (c < 4) : (c += 1) {
+            try group.concurrent(io, Workers.consumer, .{ io, &ch, &mu });
+        }
+        try group.await(io);
+
+        const readVal = struct {
+            fn f(v: *u64) u64 {
+                return v.*;
+            }
+        }.f;
+        try std.testing.expectEqual(@as(u64, 36), try mu.withLock(io, readVal, {}));
+        const st_final = sim.stats();
+        try std.testing.expectEqual(@as(u64, 14), st_final.tasks_completed);
+        try std.testing.expect(st_final.peak_fiber_stack_bytes >= st_heavy.peak_fiber_stack_bytes);
+        try std.testing.expect(st_final.peak_fiber_stack_bytes < stack_size);
+    }
+}
+
+test "zest SimIo 1000-fiber stress with Channel, AsyncMutex, virtual sleeps, guard pages, and watermark" {
+    const num_producers: u32 = 500;
+    const num_consumers: u32 = 500;
+    const total_fibers: u64 = num_producers + num_consumers;
+    const stack_size: usize = 64 * 1024;
+
+    const wall_start = std.Io.Clock.awake.now(std.testing.io);
+
+    var sim = SimIo.init(std.testing.allocator, .{
+        .seed = 20260417,
+        .schedule_strategy = .random,
+        .fiber_stack_size = stack_size,
+        .guard_pages = true,
+        .measure_stack_watermark = true,
+    });
+    defer sim.deinit();
+    const io = sim.io();
+
+    const Workers = struct {
+        fn addItem(total: *u64, item: u64) void {
+            total.* += item;
+        }
+        fn readTotal(total: *u64) u64 {
+            return total.*;
+        }
+        fn producer(
+            inner_io: std.Io,
+            ch: *Channel(u32),
+            id: u32,
+            remaining: *std.atomic.Value(u32),
+        ) std.Io.Cancelable!void {
+            defer {
+                if (remaining.fetchSub(1, .acq_rel) == 1) {
+                    ch.close(inner_io);
+                }
+            }
+            const delay_us: i64 = @intCast(((id % 17) + 1) * 10);
+            try inner_io.sleep(.fromMicroseconds(delay_us), .awake);
+            ch.putOne(inner_io, id) catch |err| switch (err) {
+                error.Closed => return,
+                error.Canceled => return error.Canceled,
+            };
+        }
+        fn consumer(
+            inner_io: std.Io,
+            ch: *Channel(u32),
+            mu: *AsyncMutex(u64),
+        ) std.Io.Cancelable!void {
+            while (true) {
+                const item = ch.getOne(inner_io) catch |err| switch (err) {
+                    error.Closed => return,
+                    error.Canceled => return error.Canceled,
+                };
+                try inner_io.sleep(.fromMicroseconds(5), .awake);
+                try mu.withLock(inner_io, addItem, @as(u64, item));
+            }
+        }
+    };
+
+    var ch_buf: [16]u32 = undefined;
+    var ch = Channel(u32).init(&ch_buf);
+    var mu = AsyncMutex(u64).init(0);
+    var remaining: std.atomic.Value(u32) = .init(num_producers);
+
+    var group = TaskGroup.init();
+    defer group.cancel(io);
+
+    var id: u32 = 1;
+    while (id <= num_producers) : (id += 1) {
+        try group.concurrent(io, Workers.producer, .{ io, &ch, id, &remaining });
+    }
+    var ci: u32 = 0;
+    while (ci < num_consumers) : (ci += 1) {
+        try group.concurrent(io, Workers.consumer, .{ io, &ch, &mu });
+    }
+    try group.await(io);
+
+    const wall_elapsed_ns = wall_start.durationTo(std.Io.Clock.awake.now(std.testing.io)).toNanoseconds();
+
+    const expected_sum: u64 = (@as(u64, num_producers) * (@as(u64, num_producers) + 1)) / 2;
+    try std.testing.expectEqual(expected_sum, try mu.withLock(io, Workers.readTotal, {}));
+
+    const st = sim.stats();
+    try std.testing.expectEqual(total_fibers, st.tasks_spawned);
+    try std.testing.expectEqual(total_fibers, st.tasks_completed);
+    try std.testing.expect(st.peak_fiber_stack_bytes > 0);
+    try std.testing.expect(st.peak_fiber_stack_bytes < stack_size);
+    try std.testing.expect(st.futex_waits > 0);
+    try std.testing.expect(st.futex_wakes > 0);
+    // 1,000 cooperative fibers should complete in milliseconds of real wall-clock time.
+    try std.testing.expect(wall_elapsed_ns < 5 * std.time.ns_per_s);
 }
 

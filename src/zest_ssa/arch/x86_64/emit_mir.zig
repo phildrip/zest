@@ -19,6 +19,7 @@ const mach = @import("../../mach.zig");
 const regalloc = @import("../../regalloc.zig");
 const xtarget = @import("target.zig");
 const isel = @import("isel.zig");
+const frame_layout = @import("frame_layout.zig");
 
 const X86Op = isel.X86Op;
 const PhysReg = mach.PhysReg;
@@ -41,6 +42,30 @@ pub const EmitError = error{
     Unsupported,
 } || Allocator.Error;
 
+/// Emitted x86_64 MIR plus exact static stack-frame metrics for ZestSSA stack budgeting.
+///
+/// Why: Returning `total_stack_bytes` directly alongside `Mir` guarantees `stack_budget.zig`
+/// and `ZEST_STACK_BUDGET=1` telemetry match the exact prologue/epilogue and transient
+/// scratch pushes emitted into machine code, with zero divergence.
+pub const EmitResult = struct {
+    mir: Mir,
+    /// Worst-case stack bytes consumed by this function itself (including the 8-byte
+    /// x86_64 return address pushed by the caller's `call` instruction).
+    total_stack_bytes: u32,
+    /// True iff a frame (`push rbp; mov rbp, rsp`) was emitted.
+    has_frame: bool,
+    /// Bytes pushed for callee-saved GP registers.
+    saved_gp_bytes: u32,
+    /// Bytes subtracted from `rsp` for local slots, spill slots, and 16B alignment padding.
+    sub_rsp_bytes: u32,
+    /// Bytes subtracted from `rsp` for outgoing stack-passed call arguments.
+    call_stack_bytes: u32,
+    /// Worst-case padding subtracted by `and rsp, -stack_align` when dynamic alignment is emitted.
+    dynamic_align_pad_bytes: u32,
+    /// Peak transient push bytes emitted inside the body (e.g. `br_table` stashing `rax`).
+    transient_push_bytes: u32,
+};
+
 pub fn emitMir(
     gpa: Allocator,
     ssa_func: *const ir.Func,
@@ -50,7 +75,7 @@ pub fn emitMir(
     strip: bool,
     needs_stack_probe: bool,
     allow_jump_table: bool,
-) EmitError!Mir {
+) EmitError!EmitResult {
     const vfunc = &isel_res.vfunc;
     const num_blocks = vfunc.blocks.items.len;
 
@@ -67,10 +92,9 @@ pub fn emitMir(
         }
     }
     const saved_gp = saved_gp_buf[0..saved_gp_len];
-    const saved_bytes: i32 = @intCast(saved_gp.len * 8);
 
-    // 2. Lay out local IR StackSlots and RA SpillSlots at negative rbp-relative offsets
-    //    below the pushed callee-saved registers.
+    // 2. Lay out local IR StackSlots and RA SpillSlots via the shared `frame_layout` pass
+    //    so emitted prologue offsets and static stack-budget totals share a single source of truth.
     const slot_used = try gpa.alloc(bool, ssa_func.slots.items.len);
     defer gpa.free(slot_used);
     @memset(slot_used, false);
@@ -78,52 +102,27 @@ pub fn emitMir(
         if (m.slot != .none) slot_used[m.slot.index()] = true;
     }
 
-    const slot_disps = try gpa.alloc(i32, ssa_func.slots.items.len);
-    defer gpa.free(slot_disps);
-    const spill_disps = try gpa.alloc(i32, alloc.spill_slots.len);
-    defer gpa.free(spill_disps);
+    var layout = try frame_layout.compute(gpa, ssa_func, .{
+        .used_callee_saved_gp = alloc.used_callee_saved_gp,
+        .spill_slots = alloc.spill_slots,
+        .slot_used = slot_used,
+        .has_calls = isel_res.has_calls,
+        .has_arg_addr = isel_res.has_arg_addr,
+        .has_avx = has_avx,
+        .needs_stack_probe = needs_stack_probe,
+    });
+    defer layout.deinit(gpa);
 
-    var frame_cursor: u32 = @intCast(saved_bytes);
-    for (ssa_func.slots.items, 0..) |slot, i| {
-        if (slot.size == 0 and !slot_used[i]) {
-            slot_disps[i] = 0;
-            continue;
-        }
-        const al: u32 = @min(@max(slot.alignment, 1), 16);
-        const sz: u32 = @max(slot.size, 1);
-        frame_cursor = std.mem.alignForward(u32, frame_cursor + sz, al);
-        slot_disps[i] = -@as(i32, @intCast(frame_cursor));
-    }
-    for (alloc.spill_slots, 0..) |sp, i| {
-        const al: u32 = @min(@max(sp.alignment, 1), 16);
-        const sz: u32 = @max(sp.size, 1);
-        frame_cursor = std.mem.alignForward(u32, frame_cursor + sz, al);
-        spill_disps[i] = -@as(i32, @intCast(frame_cursor));
-    }
-
-    const raw_local_bytes: u32 = frame_cursor - @as(u32, @intCast(saved_bytes));
+    assert(layout.saved_gp_count == saved_gp.len);
+    const saved_bytes: i32 = @intCast(layout.saved_bytes);
+    const slot_disps = layout.slot_disps;
+    const spill_disps = layout.spill_disps;
     const has_call_stack = ssa_func.call_stack_bytes > 0;
-    const has_frame = (saved_gp.len > 0) or (raw_local_bytes > 0) or isel_res.has_calls or isel_res.has_arg_addr or has_call_stack;
-    // Zig `.auto` ABI requires 32-byte aligned `rsp` before calls on AVX targets (callees may
-    // allocate 32-byte aligned `@Vector` locals relative to `rbp`).
-    const base_stack_align: u32 = if (has_avx) 32 else 16;
-    if (ssa_func.call_stack_align == 0 or ssa_func.call_stack_align > 64 or !std.math.isPowerOfTwo(ssa_func.call_stack_align)) {
-        return error.Unsupported;
-    }
-    const stack_align: u32 = @max(base_stack_align, @as(u32, ssa_func.call_stack_align));
-    // Keep `(saved_bytes + sub_rsp_bytes)` 16-byte aligned whenever we have locals OR calls!
-    const need_16b_pad = (raw_local_bytes > 0) or ((isel_res.has_calls or has_call_stack) and (saved_gp.len % 2 != 0));
-    const sub_rsp_bytes: u32 = if (need_16b_pad)
-        std.mem.alignForward(u32, frame_cursor, 16) - @as(u32, @intCast(saved_bytes))
-    else
-        0;
-    const call_stack_aligned: u32 = if (has_call_stack)
-        std.mem.alignForward(u32, ssa_func.call_stack_bytes, stack_align)
-    else
-        0;
-    const needs_dynamic_align = (isel_res.has_calls or has_call_stack) and stack_align > 16;
-    const max_stack_frame: u64 = if (needs_stack_probe) 4096 else 262144;
-    if (@as(u64, sub_rsp_bytes) + @as(u64, call_stack_aligned) > max_stack_frame) return error.Unsupported;
+    const has_frame = layout.has_frame;
+    const stack_align = layout.stack_align;
+    const sub_rsp_bytes = layout.sub_rsp_bytes;
+    const call_stack_aligned = layout.call_stack_aligned;
+    const needs_dynamic_align = layout.needs_dynamic_align;
 
     // 3. Precompute `.at_target_entry` edge edits for multi-succ blocks and 1-succ
     //    blocks whose terminator has `.use` operands (split into a trampoline).
@@ -294,13 +293,22 @@ pub fn emitMir(
     errdefer gpa.free(extra_owned);
     const table_owned = try e.table.toOwnedSlice(gpa);
     return .{
-        .instructions = e.insts.toOwnedSlice(),
-        .extra = extra_owned,
-        .string_bytes = &.{},
-        .locals = &.{},
-        .table = table_owned,
-        .frame_locs = .empty,
-        .trace_origins = &.{},
+        .mir = .{
+            .instructions = e.insts.toOwnedSlice(),
+            .extra = extra_owned,
+            .string_bytes = &.{},
+            .locals = &.{},
+            .table = table_owned,
+            .frame_locs = .empty,
+            .trace_origins = &.{},
+        },
+        .total_stack_bytes = layout.totalStackBytes(e.max_transient_push_bytes),
+        .has_frame = layout.has_frame,
+        .saved_gp_bytes = layout.saved_bytes,
+        .sub_rsp_bytes = layout.sub_rsp_bytes,
+        .call_stack_bytes = layout.call_stack_aligned,
+        .dynamic_align_pad_bytes = layout.dynamic_align_pad_bytes,
+        .transient_push_bytes = e.max_transient_push_bytes,
     };
 }
 
@@ -322,6 +330,7 @@ const Emitter = struct {
     needs_dynamic_align: bool,
     allow_jump_table: bool,
     stack_align: u32,
+    max_transient_push_bytes: u32 = 0,
 
     insts: std.MultiArrayList(Mir.Inst) = .empty,
     extra: std.ArrayListUnmanaged(u32) = .empty,
@@ -2082,6 +2091,7 @@ const Emitter = struct {
                 const eff_pr = if (stashed_rax) xtarget.gp.rax else val_pr;
                 const val_reg = xtarget.gpReg(eff_pr, tbl.byte_size);
                 if (stashed_rax) {
+                    self.max_transient_push_bytes = @max(self.max_transient_push_bytes, 8);
                     try self.asmR(.{ ._, .push }, .rax);
                     try self.asmRR(.{ ._, .mov }, .rax, .r10);
                 }
@@ -2615,4 +2625,99 @@ fn fitsImm32ForCmp(val: u64, byte_size: u8) ?i32 {
         },
         else => null,
     };
+}
+
+test "emit_mir: EmitResult.total_stack_bytes on frameless leaf vs framed function with spills and callee-saved regs" {
+    const testing = std.testing;
+    const cfg_mod = @import("../../cfg.zig");
+    const gpa = testing.allocator;
+
+    // 1. Frameless leaf: `fn add(a: i64, b: i64) i64 { return a + b; }` -> exact 8B (ret addr only).
+    {
+        var f = ir.Func.init("emit_leaf", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const a = try f.addBlockParam(gpa, bb0, .i64);
+        const b = try f.addBlockParam(gpa, bb0, .i64);
+        const sum = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = a, .b = b } });
+        _ = try f.addRet(gpa, bb0, &.{sum});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, false);
+        defer emit_res.mir.deinit(gpa);
+
+        try testing.expect(!emit_res.has_frame);
+        try testing.expectEqual(@as(u32, 0), emit_res.saved_gp_bytes);
+        try testing.expectEqual(@as(u32, 0), emit_res.sub_rsp_bytes);
+        try testing.expectEqual(@as(u32, 8), emit_res.total_stack_bytes);
+    }
+
+    // 2. Framed function with local slot + 10 live values across a direct call (forcing both
+    //    callee-saved GP regs AND spill slots!).
+    {
+        var f = ir.Func.init("emit_framed_spills", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const slot = try f.addSlot(gpa, .{ .size = 32, .alignment = 8 });
+        const bb0 = try f.addBlock(gpa);
+
+        // Create 10 live values derived from entry params so they cannot be rematerialized and
+        // exceed x86_64's 5 callee-saved GP regs, forcing both callee-saved pushes AND spills!
+        const p0 = try f.addBlockParam(gpa, bb0, .i64);
+        const p1 = try f.addBlockParam(gpa, bb0, .i64);
+        const p2 = try f.addBlockParam(gpa, bb0, .i64);
+        const p3 = try f.addBlockParam(gpa, bb0, .i64);
+        const sp = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = sp, .val = p0, .off = 0, .flags = ir.MemFlags.fromAlign(8) } });
+
+        var live: [10]ir.InstId = undefined;
+        live[0] = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = p0, .b = p1 } });
+        live[1] = try f.appendInst(gpa, bb0, .sub, .i64, .{ .bin = .{ .a = p0, .b = p2 } });
+        live[2] = try f.appendInst(gpa, bb0, .mul, .i64, .{ .bin = .{ .a = p1, .b = p3 } });
+        live[3] = try f.appendInst(gpa, bb0, .bit_xor, .i64, .{ .bin = .{ .a = p2, .b = p3 } });
+        live[4] = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = live[0], .b = p2 } });
+        live[5] = try f.appendInst(gpa, bb0, .sub, .i64, .{ .bin = .{ .a = live[1], .b = p3 } });
+        live[6] = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = live[2], .b = p0 } });
+        live[7] = try f.appendInst(gpa, bb0, .bit_xor, .i64, .{ .bin = .{ .a = live[3], .b = p1 } });
+        live[8] = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = live[4], .b = live[5] } });
+        live[9] = try f.appendInst(gpa, bb0, .sub, .i64, .{ .bin = .{ .a = live[6], .b = live[7] } });
+
+        var acc = try f.addCall(gpa, bb0, .i64, .nav, 42, 0, &.{ p0, p1 });
+        for (live) |v| {
+            acc = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = acc, .b = v } });
+        }
+        const ld = try f.appendInst(gpa, bb0, .load, .i64, .{ .load = .{ .ptr = sp, .off = 0, .flags = ir.MemFlags.fromAlign(8) } });
+        acc = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = acc, .b = ld } });
+        _ = try f.addRet(gpa, bb0, &.{acc});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        try testing.expect(alloc.used_callee_saved_gp != 0);
+        try testing.expect(alloc.spill_slots.len > 0);
+
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, false);
+        defer emit_res.mir.deinit(gpa);
+
+        try testing.expect(emit_res.has_frame);
+        try testing.expect(emit_res.saved_gp_bytes > 0);
+        try testing.expect(emit_res.sub_rsp_bytes >= 32 + alloc.spill_slots.len * 8);
+        try testing.expectEqual(
+            8 + 8 + emit_res.saved_gp_bytes + emit_res.sub_rsp_bytes + emit_res.call_stack_bytes + emit_res.dynamic_align_pad_bytes + emit_res.transient_push_bytes,
+            emit_res.total_stack_bytes,
+        );
+    }
 }

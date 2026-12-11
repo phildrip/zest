@@ -27,9 +27,11 @@ pub const schedule = @import("zest_ssa/schedule.zig");
 pub const mach = @import("zest_ssa/mach.zig");
 pub const mach_licm = @import("zest_ssa/mach_licm.zig");
 pub const regalloc = @import("zest_ssa/regalloc.zig");
+pub const stack_budget = @import("zest_ssa/stack_budget.zig");
 pub const x86_64 = struct {
     pub const target = @import("zest_ssa/arch/x86_64/target.zig");
     pub const isel = @import("zest_ssa/arch/x86_64/isel.zig");
+    pub const frame_layout = @import("zest_ssa/arch/x86_64/frame_layout.zig");
     pub const emit_mir = @import("zest_ssa/arch/x86_64/emit_mir.zig");
 };
 
@@ -80,6 +82,10 @@ pub fn tryGenerateX86_64(
     else
         false;
     const print_stats = if (comp.environ_map.get("ZEST_SSA_STATS")) |v|
+        std.mem.eql(u8, v, "1")
+    else
+        false;
+    const print_stack_budget = if (comp.environ_map.get("ZEST_STACK_BUDGET")) |v|
         std.mem.eql(u8, v, "1")
     else
         false;
@@ -285,7 +291,7 @@ pub fn tryGenerateX86_64(
     defer alloc.deinit(gpa);
 
     const allow_jump_table = !mod.pic and target_res.ofmt == .elf;
-    const mir = x86_64.emit_mir.emitMir(gpa, &ssa_func, &isel_res, &alloc, isel_opts.has_avx, mod.strip, isel_opts.needs_stack_probe, allow_jump_table) catch |err| switch (err) {
+    var emit_res = x86_64.emit_mir.emitMir(gpa, &ssa_func, &isel_res, &alloc, isel_opts.has_avx, mod.strip, isel_opts.needs_stack_probe, allow_jump_table) catch |err| switch (err) {
         error.Unsupported => {
             if (trace_matched or print_stats) {
                 logLine(zcu, "ZEST_SSA fallback (emit_mir): {s}\n", .{fqn});
@@ -294,6 +300,18 @@ pub fn tryGenerateX86_64(
         },
         error.OutOfMemory => return error.OutOfMemory,
     };
+    errdefer emit_res.mir.deinit(gpa);
+
+    if (print_stack_budget) {
+        var summary = try stack_budget.summarizeFunc(gpa, &ssa_func, emit_res.total_stack_bytes);
+        defer summary.deinit(gpa);
+        logLine(zcu, "ZEST_STACK_BUDGET: {s} local_frame={d}B callees={d} indirect={}\n", .{
+            fqn,
+            summary.local_frame_bytes,
+            summary.direct_callees.len,
+            summary.has_indirect_call,
+        });
+    }
 
     if (print_stats or trace_matched) {
         logLine(zcu, "ZEST_SSA compiled: {s} (blocks={d}, insts={d}, loops={d}, mir={d}, spills={d})\n", .{
@@ -301,12 +319,12 @@ pub fn tryGenerateX86_64(
             ssa_func.blocks.items.len,
             ssa_func.insts.items.len,
             ssa_cfg.loops.len,
-            mir.instructions.len,
+            emit_res.mir.instructions.len,
             alloc.spill_slots.len,
         });
     }
 
-    return mir;
+    return emit_res.mir;
 }
 
 fn logLine(zcu: *Zcu, comptime fmt: []const u8, args: anytype) void {
@@ -355,6 +373,8 @@ fn logVerifyFailure(zcu: *Zcu, fqn: []const u8, ssa_func: *const ir.Func, err: a
 }
 
 test {
+    _ = stack_budget;
     _ = x86_64.isel;
+    _ = x86_64.emit_mir;
     _ = @import("codegen/x86_64/encoder.zig");
 }

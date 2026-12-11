@@ -1,0 +1,184 @@
+//! Exact x86_64 stack-frame layout and static stack-byte accounting for ZestSSA.
+//!
+//! Why: Both `emit_mir.zig` (prologue/epilogue and slot/spill displacements) and
+//! `stack_budget.zig` (static call-graph fiber stack budgeting) need the exact same
+//! byte-for-byte frame size calculation. Keeping this pure layout pass independent of
+//! Zig's `codegen/x86_64/*` modules provides a single source of truth that can be unit-
+//! tested directly via `zig test src/zest_ssa/test.zig` as well as in `emit_mir.zig`.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+
+const ir = @import("../../ir.zig");
+const regalloc = @import("../../regalloc.zig");
+
+pub const LayoutError = error{
+    Unsupported,
+} || Allocator.Error;
+
+/// Architecture-independent inputs extracted from isel/regalloc for x86_64 frame layout.
+pub const FrameInputs = struct {
+    /// Bitmask of callee-saved GP registers used by the function (`alloc.used_callee_saved_gp`).
+    used_callee_saved_gp: u64 = 0,
+    /// RA spill slots (`alloc.spill_slots`).
+    spill_slots: []const regalloc.SpillSlotInfo = &.{},
+    /// Optional per-IR-slot usage flags (`slot_used[i] == true` forces zero-size slots to
+    /// occupy 1 byte; when `null`, all non-zero slots are laid out normally).
+    slot_used: ?[]const bool = null,
+    /// True iff isel observed any direct or indirect call in this function.
+    has_calls: bool = false,
+    /// True iff isel observed any `arg_addr` referencing caller stack arguments via `rbp`.
+    has_arg_addr: bool = false,
+    /// True iff targeting AVX (Zig `.auto` ABI requires 32-byte aligned `rsp` before calls).
+    has_avx: bool = false,
+    /// True iff targeting Windows (4 KiB stack-probe ceiling in ZestSSA).
+    needs_stack_probe: bool = false,
+};
+
+/// Exact x86_64 SysV / Zig `.auto` ABI stack-frame layout computed before MIR emission.
+///
+/// How: Lays out callee-saved GP pushes, IR `StackSlot`s, and RA `SpillSlot`s at negative
+/// `rbp`-relative offsets, enforces 16-byte frame alignment and optional AVX / over-aligned
+/// call-stack dynamic alignment, and exposes `totalStackBytes()` giving the exact worst-case
+/// stack bytes consumed by the function (including the 8-byte return address pushed by the
+/// caller's `call` instruction).
+pub const FrameLayout = struct {
+    /// Negative `rbp`-relative displacement for each IR `StackSlot`.
+    slot_disps: []i32,
+    /// Negative `rbp`-relative displacement for each RA `SpillSlot`.
+    spill_disps: []i32,
+    /// Number of callee-saved GP registers pushed in the prologue.
+    saved_gp_count: u8,
+    /// Total bytes pushed for callee-saved GP registers (`saved_gp_count * 8`).
+    saved_bytes: u32,
+    /// Bytes subtracted from `rsp` for local slots, spill slots, and 16-byte alignment padding.
+    sub_rsp_bytes: u32,
+    /// Bytes subtracted from `rsp` for outgoing stack-passed call arguments.
+    call_stack_aligned: u32,
+    /// Worst-case bytes subtracted by `and rsp, -stack_align` when dynamic alignment is emitted.
+    dynamic_align_pad_bytes: u32,
+    /// Required stack alignment before calls (`16`, `32`, or `64`).
+    stack_align: u32,
+    /// True iff a frame (`push rbp; mov rbp, rsp`) is emitted.
+    has_frame: bool,
+    /// True iff `and rsp, -stack_align` is emitted in the prologue.
+    needs_dynamic_align: bool,
+
+    pub const ret_addr_bytes: u32 = 8;
+    pub const saved_rbp_bytes: u32 = 8;
+
+    pub fn deinit(self: *FrameLayout, gpa: Allocator) void {
+        gpa.free(self.slot_disps);
+        gpa.free(self.spill_disps);
+        self.* = undefined;
+    }
+
+    /// Returns the exact worst-case stack bytes consumed by this function itself
+    /// (excluding transitive callees), adding `transient_push_bytes` for any temporary
+    /// scratch pushes emitted in the function body (e.g. `br_table` stashing `rax`).
+    pub fn totalStackBytes(self: *const FrameLayout, transient_push_bytes: u32) u32 {
+        const frame_ptr_bytes: u32 = if (self.has_frame) saved_rbp_bytes else 0;
+        return ret_addr_bytes +|
+            frame_ptr_bytes +|
+            self.saved_bytes +|
+            self.sub_rsp_bytes +|
+            self.dynamic_align_pad_bytes +|
+            self.call_stack_aligned +|
+            transient_push_bytes;
+    }
+};
+
+/// Computes the exact x86_64 stack frame layout for `ssa_func`.
+///
+/// Mirrors the prologue emitted by `emit_mir.zig`:
+/// - Frameless leaf (`!has_frame`): only the caller's 8-byte return address sits on stack.
+/// - Framed (`has_frame`): `push rbp` (8B) + callee-saved pushes (`saved_bytes`) +
+///   `sub rsp, sub_rsp_bytes` (aligned so `saved_bytes + sub_rsp_bytes` is 16B-aligned when
+///   locals or calls exist) + optional `and rsp, -stack_align` (at most `stack_align - 16`B) +
+///   `sub rsp, call_stack_aligned`.
+pub fn compute(
+    gpa: Allocator,
+    ssa_func: *const ir.Func,
+    inputs: FrameInputs,
+) LayoutError!FrameLayout {
+    const saved_gp_count: u8 = @intCast(@popCount(inputs.used_callee_saved_gp));
+    const saved_bytes: u32 = @as(u32, saved_gp_count) * 8;
+
+    if (ssa_func.call_stack_align == 0 or ssa_func.call_stack_align > 64 or !std.math.isPowerOfTwo(ssa_func.call_stack_align)) {
+        return error.Unsupported;
+    }
+    if (inputs.slot_used) |su| {
+        assert(su.len == ssa_func.slots.items.len);
+    }
+
+    const slot_disps = try gpa.alloc(i32, ssa_func.slots.items.len);
+    errdefer gpa.free(slot_disps);
+    const spill_disps = try gpa.alloc(i32, inputs.spill_slots.len);
+    errdefer gpa.free(spill_disps);
+
+    const max_stack_frame: u64 = if (inputs.needs_stack_probe) 4096 else 262144;
+    // Track cursor in u64 so pathological huge slots cleanly return `error.Unsupported`
+    // rather than overflowing u32/i32.
+    var frame_cursor: u64 = saved_bytes;
+    for (ssa_func.slots.items, 0..) |slot, i| {
+        const is_used = if (inputs.slot_used) |su| su[i] else false;
+        if (slot.size == 0 and !is_used) {
+            slot_disps[i] = 0;
+            continue;
+        }
+        const al: u64 = @min(@max(slot.alignment, 1), 16);
+        const sz: u64 = @max(slot.size, 1);
+        frame_cursor = std.mem.alignForward(u64, frame_cursor + sz, al);
+        if (frame_cursor - saved_bytes > max_stack_frame) return error.Unsupported;
+        slot_disps[i] = -@as(i32, @intCast(frame_cursor));
+    }
+    for (inputs.spill_slots, 0..) |sp, i| {
+        const al: u64 = @min(@max(sp.alignment, 1), 16);
+        const sz: u64 = @max(sp.size, 1);
+        frame_cursor = std.mem.alignForward(u64, frame_cursor + sz, al);
+        if (frame_cursor - saved_bytes > max_stack_frame) return error.Unsupported;
+        spill_disps[i] = -@as(i32, @intCast(frame_cursor));
+    }
+
+    const raw_local_bytes: u64 = frame_cursor - saved_bytes;
+    const has_call_stack = ssa_func.call_stack_bytes > 0;
+    const has_frame = (saved_gp_count > 0) or (raw_local_bytes > 0) or inputs.has_calls or inputs.has_arg_addr or has_call_stack;
+    // Zig `.auto` ABI requires 32-byte aligned `rsp` before calls on AVX targets (callees may
+    // allocate 32-byte aligned `@Vector` locals relative to `rbp`).
+    const base_stack_align: u32 = if (inputs.has_avx) 32 else 16;
+    const stack_align: u32 = @max(base_stack_align, @as(u32, ssa_func.call_stack_align));
+    // Keep `(saved_bytes + sub_rsp_bytes)` 16-byte aligned whenever we have locals OR calls.
+    const need_16b_pad = (raw_local_bytes > 0) or ((inputs.has_calls or has_call_stack) and (saved_gp_count % 2 != 0));
+    const sub_rsp_bytes_u64: u64 = if (need_16b_pad)
+        std.mem.alignForward(u64, frame_cursor, 16) - saved_bytes
+    else
+        0;
+    const call_stack_aligned_u64: u64 = if (has_call_stack)
+        std.mem.alignForward(u64, @as(u64, ssa_func.call_stack_bytes), stack_align)
+    else
+        0;
+    const needs_dynamic_align = (inputs.has_calls or has_call_stack) and stack_align > 16;
+    if (sub_rsp_bytes_u64 + call_stack_aligned_u64 > max_stack_frame) return error.Unsupported;
+
+    // Before `and rsp, -stack_align`, `rsp` is already 16-byte aligned (return address +
+    // saved `rbp` + 16B-aligned `saved_bytes + sub_rsp_bytes`), so alignment masks off at
+    // most `stack_align - 16` bytes.
+    const dynamic_align_pad_bytes: u32 = if (has_frame and needs_dynamic_align) blk: {
+        assert(stack_align >= 16);
+        break :blk stack_align - 16;
+    } else 0;
+
+    return .{
+        .slot_disps = slot_disps,
+        .spill_disps = spill_disps,
+        .saved_gp_count = saved_gp_count,
+        .saved_bytes = saved_bytes,
+        .sub_rsp_bytes = @intCast(sub_rsp_bytes_u64),
+        .call_stack_aligned = @intCast(call_stack_aligned_u64),
+        .dynamic_align_pad_bytes = dynamic_align_pad_bytes,
+        .stack_align = stack_align,
+        .has_frame = has_frame,
+        .needs_dynamic_align = needs_dynamic_align,
+    };
+}

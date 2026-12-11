@@ -62,6 +62,15 @@ pub const SimIo = struct {
         fiber_stack_size: usize = 64 * 1024,
         /// Optional deterministic livelock budget (`0` = unlimited; non-zero panics once exceeded).
         max_context_switches: u64 = 0,
+        /// When `true`, maps each fiber stack with a leading `PROT_NONE` OS guard page via
+        /// POSIX `mmap`/`mprotect` so stack overflow traps deterministically instead of corrupting
+        /// adjacent heap memory (falls back cleanly to `gpa` on non-POSIX targets). Defaults to
+        /// `false` so `std.testing.allocator` tracks all stack memory by default.
+        guard_pages: bool = false,
+        /// When `true`, paints each fiber's usable stack with `0xA5` sentinel bytes before entry
+        /// and scans upward from the stack bottom upon completion to record exact peak stack
+        /// usage in `Stats.peak_fiber_stack_bytes` and `Stats.last_fiber_stack_bytes`.
+        measure_stack_watermark: bool = false,
     };
 
     /// Runtime observability counters collected during a simulation run.
@@ -74,10 +83,40 @@ pub const SimIo = struct {
         futex_waits: u64 = 0,
         futex_wakes: u64 = 0,
         current_time_ns: i96 = 0,
+        /// Highest single-fiber stack usage observed when `measure_stack_watermark = true`.
+        peak_fiber_stack_bytes: usize = 0,
+        /// Most recently completed fiber's stack usage when `measure_stack_watermark = true`.
+        last_fiber_stack_bytes: usize = 0,
     };
 
     const min_fiber_stack_size: usize = 16 * 1024;
     const inline_payload_size: usize = 128;
+    const stack_watermark_sentinel: u8 = 0xA5;
+    /// True iff `std.posix.mmap` / `std.posix.system.mprotect` / `std.posix.munmap` are available.
+    ///
+    /// Why: In Zig 0.17 (`lib/std/posix.zig`), `std.posix.system` resolves to `std.os.linux`
+    /// on Linux and to `std.c` on other POSIX OSes only when `builtin.link_libc` is true.
+    /// Gating non-Linux POSIX targets on `builtin.link_libc` ensures `SimIo` compiles cleanly
+    /// on non-libc BSD/Darwin builds even when `guard_pages = false`.
+    const supports_posix_guard_pages = (builtin.os.tag == .linux) or
+        (builtin.link_libc and switch (builtin.os.tag) {
+            .macos, .freebsd, .netbsd, .openbsd, .dragonfly => true,
+            else => false,
+        });
+
+    /// Backing allocation for a cooperative fiber stack.
+    ///
+    /// Why: Unifies `gpa`-allocated stacks and POSIX `mmap`-backed guarded stacks
+    /// (`[PROT_NONE guard page | PROT_READ|WRITE usable stack]`) in a flat 4-word value with
+    /// zero auxiliary heap indirection. Tracking `dirty_bytes` lets stack recycling repaint
+    /// only the suffix actually touched by the previous fiber when watermark tracking is on.
+    const FiberStack = struct {
+        usable: []align(16) u8 = &.{},
+        /// Leading `PROT_NONE` guard region size in bytes (`0` iff backed by `SimIo.gpa`).
+        guard_bytes: usize = 0,
+        /// High-water suffix bytes from the top of `usable` that may differ from `0xA5`.
+        dirty_bytes: usize = 0,
+    };
 
     /// Small-buffer-optimized byte storage supporting arbitrary runtime size and alignment.
     ///
@@ -185,7 +224,7 @@ pub const SimIo = struct {
     const Fiber = struct {
         sim: *SimIo = undefined,
         context: Io.fiber.Context = undefined,
-        stack: []align(16) u8 = &.{},
+        stack: FiberStack = .{},
         kind: FiberKind = .root,
         state: FiberState = .running,
         wake_reason: WakeReason = .none,
@@ -318,7 +357,9 @@ pub const SimIo = struct {
     timers: std.ArrayListUnmanaged(TimerEntry),
     next_timer_seq: u64,
     futex_queues: std.AutoHashMapUnmanaged(usize, FutexQueue),
-    free_stacks: std.ArrayListUnmanaged([]align(16) u8),
+    free_stacks: std.ArrayListUnmanaged(FiberStack),
+    /// Count of live POSIX `mmap` guarded stacks (asserted `0` in `deinit` to prove zero VM leaks).
+    mapped_stacks: usize,
 
     sched_rng: std.Random.DefaultPrng,
     user_rng: std.Random.DefaultPrng,
@@ -349,6 +390,7 @@ pub const SimIo = struct {
             .next_timer_seq = 0,
             .futex_queues = .empty,
             .free_stacks = .empty,
+            .mapped_stacks = 0,
             .sched_rng = std.Random.DefaultPrng.init(options.seed),
             .user_rng = std.Random.DefaultPrng.init(options.seed ^ 0x9E37_79B9_7F4A_7C15),
             .current_time_ns = options.initial_time_ns,
@@ -368,8 +410,9 @@ pub const SimIo = struct {
         assert(self.futex_queues.count() == 0);
 
         for (self.free_stacks.items) |stack| {
-            self.gpa.free(stack);
+            self.freeStack(stack);
         }
+        assert(self.mapped_stacks == 0);
         self.free_stacks.deinit(self.gpa);
         self.ready_queue.deinit(self.gpa);
         self.timers.deinit(self.gpa);
@@ -478,17 +521,123 @@ pub const SimIo = struct {
         try self.futex_queues.ensureTotalCapacity(self.gpa, @intCast(needed));
     }
 
-    fn acquireStack(self: *SimIo) Allocator.Error![]align(16) u8 {
+    fn allocStack(self: *SimIo) Allocator.Error!FiberStack {
+        if (comptime supports_posix_guard_pages) {
+            comptime assert(std.heap.page_size_min >= 16);
+            if (self.options.guard_pages) {
+                const page_size = std.heap.pageSize();
+                assert(std.math.isPowerOfTwo(page_size));
+                assert(page_size >= std.heap.page_size_min);
+                // Guard against usize overflow when rounding up and prepending the guard page.
+                const max_usable = std.mem.alignBackward(usize, std.math.maxInt(usize) - page_size, page_size);
+                if (self.effective_stack_size > max_usable) return error.OutOfMemory;
+                const usable_len = std.mem.alignForward(usize, self.effective_stack_size, page_size);
+                const total_len = usable_len + page_size;
+
+                // Map entire region PROT_NONE first so the leading guard page is never committed,
+                // then mark only the upper usable stack pages read/write.
+                const mapped = std.posix.mmap(
+                    null,
+                    total_len,
+                    .{},
+                    .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+                    -1,
+                    0,
+                ) catch return error.OutOfMemory;
+                errdefer std.posix.munmap(mapped);
+
+                const usable_region: []align(std.heap.page_size_min) u8 = @alignCast(mapped[page_size..total_len]);
+                const rw: std.posix.PROT = .{ .READ = true, .WRITE = true };
+                switch (std.posix.errno(std.posix.system.mprotect(usable_region.ptr, usable_region.len, rw))) {
+                    .SUCCESS => {},
+                    else => return error.OutOfMemory,
+                }
+                self.mapped_stacks += 1;
+                return .{
+                    .usable = @alignCast(usable_region),
+                    .guard_bytes = page_size,
+                    .dirty_bytes = usable_region.len,
+                };
+            }
+        }
+        const mem = try self.gpa.alignedAlloc(u8, .@"16", self.effective_stack_size);
+        return .{
+            .usable = mem,
+            .guard_bytes = 0,
+            .dirty_bytes = mem.len,
+        };
+    }
+
+    fn freeStack(self: *SimIo, stack: FiberStack) void {
+        if (stack.usable.len == 0) return;
+        if (comptime supports_posix_guard_pages) {
+            if (stack.guard_bytes > 0) {
+                const base_addr = @intFromPtr(stack.usable.ptr) - stack.guard_bytes;
+                const total_len = stack.usable.len + stack.guard_bytes;
+                assert(base_addr % std.heap.page_size_min == 0);
+                const mapped: [*]align(std.heap.page_size_min) const u8 = @ptrFromInt(base_addr);
+                std.posix.munmap(mapped[0..total_len]);
+                assert(self.mapped_stacks > 0);
+                self.mapped_stacks -= 1;
+                return;
+            }
+        }
+        assert(stack.guard_bytes == 0);
+        self.gpa.free(stack.usable);
+    }
+
+    fn acquireStack(self: *SimIo) Allocator.Error!FiberStack {
         if (self.free_stacks.pop()) |cached| {
             return cached;
         }
-        return self.gpa.alignedAlloc(u8, .@"16", self.effective_stack_size);
+        return self.allocStack();
     }
 
-    fn releaseStack(self: *SimIo, stack: []align(16) u8) void {
+    fn releaseStack(self: *SimIo, stack: FiberStack) void {
         self.free_stacks.append(self.gpa, stack) catch {
-            self.gpa.free(stack);
+            self.freeStack(stack);
         };
+    }
+
+    /// Paints the dirty suffix of `stack.usable` with `0xA5` sentinel bytes before fiber entry
+    /// when `measure_stack_watermark` is enabled.
+    ///
+    /// Why: On a freshly allocated stack, `dirty_bytes == usable.len` so the entire usable stack
+    /// is painted. On a recycled stack, every byte below `len - dirty_bytes` was just verified
+    /// untouched (`0xA5`) when the previous fiber exited, so repainting only the dirty tail keeps
+    /// recycling fast while ensuring each fiber's `last_fiber_stack_bytes` is exact.
+    fn prepareStackForRun(self: *const SimIo, stack: *FiberStack) void {
+        if (!self.options.measure_stack_watermark) return;
+        const len = stack.usable.len;
+        const to_paint = @min(stack.dirty_bytes, len);
+        @memset(stack.usable[len - to_paint ..], stack_watermark_sentinel);
+        stack.dirty_bytes = len;
+    }
+
+    /// Scans a `0xA5`-painted downward-growing stack from its lowest address upward using
+    /// word-sized (`usize`) comparisons first, returning the exact byte count from the stack
+    /// top to the lowest modified byte.
+    fn measureStackHighWaterMark(usable: []align(16) const u8) usize {
+        const word_size = @sizeOf(usize);
+        assert(usable.len % word_size == 0);
+        const sentinel_word: usize = @bitCast(@as([word_size]u8, @splat(stack_watermark_sentinel)));
+        const words: []const usize = std.mem.bytesAsSlice(usize, usable);
+
+        var first_dirty: usize = usable.len;
+        for (words, 0..) |w, wi| {
+            if (w != sentinel_word) {
+                const base = wi * word_size;
+                var bi: usize = 0;
+                while (bi < word_size) : (bi += 1) {
+                    if (usable[base + bi] != stack_watermark_sentinel) {
+                        first_dirty = base + bi;
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+        return usable.len - first_dirty;
     }
 
     fn destroyFiber(self: *SimIo, fiber: *Fiber) void {
@@ -498,9 +647,17 @@ pub const SimIo = struct {
         assert(fiber.group_prev == null and fiber.group_next == null);
         fiber.context_buf.deinit(self.gpa);
         fiber.result_buf.deinit(self.gpa);
-        if (fiber.stack.len > 0) {
+        if (fiber.stack.usable.len > 0) {
+            if (self.options.measure_stack_watermark) {
+                const used = measureStackHighWaterMark(fiber.stack.usable);
+                self.stats_data.last_fiber_stack_bytes = used;
+                if (used > self.stats_data.peak_fiber_stack_bytes) {
+                    self.stats_data.peak_fiber_stack_bytes = used;
+                }
+                fiber.stack.dirty_bytes = used;
+            }
             self.releaseStack(fiber.stack);
-            fiber.stack = &.{};
+            fiber.stack = .{};
         }
         self.gpa.destroy(fiber);
         assert(self.live_fibers > 0);
@@ -520,7 +677,7 @@ pub const SimIo = struct {
     /// On x86_64 SysV ABI, sets `rsp = slot_addr - 8` (with a zero return-address sentinel)
     /// so `%rsp % 16 == 8` upon entry to `fiberMain`, matching a `call` instruction.
     fn initFiberContext(fiber: *Fiber) void {
-        const stack_end = @intFromPtr(fiber.stack.ptr) + fiber.stack.len;
+        const stack_end = @intFromPtr(fiber.stack.usable.ptr) + fiber.stack.usable.len;
         assert(stack_end % 16 == 0);
         const slot_addr = stack_end - 16;
         @as(**Fiber, @ptrFromInt(slot_addr)).* = fiber;
@@ -960,6 +1117,7 @@ pub const SimIo = struct {
             .context_buf = ctx_buf,
             .result_buf = res_buf,
         };
+        self.prepareStackForRun(&fiber.stack);
         initFiberContext(fiber);
 
         self.live_fibers += 1;
@@ -1086,6 +1244,7 @@ pub const SimIo = struct {
             .start = .{ .group = start },
             .context_buf = ctx_buf,
         };
+        self.prepareStackForRun(&fiber.stack);
         initFiberContext(fiber);
 
         self.live_fibers += 1;
