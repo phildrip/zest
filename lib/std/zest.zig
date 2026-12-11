@@ -2251,6 +2251,8 @@ test "zest SimIo guard_pages and measure_stack_watermark tracking and stack recy
     const Workers = struct {
         noinline fn heavyStackTask(inner_io: std.Io) std.Io.Cancelable!u32 {
             var buf: [4096]u8 = undefined;
+            // Prevent LLVM SROA in ReleaseFast/ReleaseSafe from shrinking `buf` to 3 scalar slots.
+            std.mem.doNotOptimizeAway(&buf);
             const vol: [*]volatile u8 = &buf;
             vol[0] = 0x11;
             vol[2048] = 0x22;
@@ -2455,5 +2457,406 @@ test "zest SimIo 1000-fiber stress with Channel, AsyncMutex, virtual sleeps, gua
     try std.testing.expect(st.futex_wakes > 0);
     // 1,000 cooperative fibers should complete in milliseconds of real wall-clock time.
     try std.testing.expect(wall_elapsed_ns < 5 * std.time.ns_per_s);
+}
+
+test "zest SimIo timer_jitter_ns and traceHash determinism, RNG independence, and saturation" {
+    const Workload = struct {
+        const Outcome = struct {
+            trace_hash: u64,
+            now_ns: i96,
+            sum: u64,
+            winner: u32,
+            canceled: u64,
+        };
+
+        fn addLocked(v: *u64, delta: u64) void {
+            v.* += delta;
+        }
+        fn readLocked(v: *u64) u64 {
+            return v.*;
+        }
+        fn producer(
+            inner_io: std.Io,
+            ch: *Channel(u32),
+            id: u32,
+            remaining: *std.atomic.Value(u32),
+        ) std.Io.Cancelable!void {
+            defer {
+                if (remaining.fetchSub(1, .acq_rel) == 1) ch.close(inner_io);
+            }
+            try inner_io.sleep(.fromMilliseconds(@as(i64, id)), .awake);
+            ch.putOne(inner_io, id) catch |err| switch (err) {
+                error.Closed => return,
+                error.Canceled => return error.Canceled,
+            };
+        }
+        fn consumer(
+            inner_io: std.Io,
+            ch: *Channel(u32),
+            mu: *AsyncMutex(u64),
+        ) std.Io.Cancelable!void {
+            while (true) {
+                const item = ch.getOne(inner_io) catch |err| switch (err) {
+                    error.Closed => return,
+                    error.Canceled => return error.Canceled,
+                };
+                try inner_io.sleep(.fromMicroseconds(500), .awake);
+                try mu.withLock(inner_io, addLocked, @as(u64, item));
+            }
+        }
+        fn fastArm(inner_io: std.Io) std.Io.Cancelable!u32 {
+            try inner_io.sleep(.fromMilliseconds(10), .awake);
+            return 77;
+        }
+        fn slowArm(inner_io: std.Io) std.Io.Cancelable!u32 {
+            try inner_io.sleep(.fromSeconds(60), .awake);
+            return 999;
+        }
+
+        fn run(seed: u64, jitter_ns: u64) !Outcome {
+            var sim = SimIo.init(std.testing.allocator, .{
+                .seed = seed,
+                .schedule_strategy = .random,
+                .timer_jitter_ns = jitter_ns,
+            });
+            defer sim.deinit();
+            const io = sim.io();
+
+            var ch_buf: [2]u32 = undefined;
+            var ch = Channel(u32).init(&ch_buf);
+            var mu = AsyncMutex(u64).init(0);
+            var remaining: std.atomic.Value(u32) = .init(6);
+
+            var group = TaskGroup.init();
+            defer group.cancel(io);
+            var i: u32 = 1;
+            while (i <= 6) : (i += 1) {
+                try group.concurrent(io, producer, .{ io, &ch, i, &remaining });
+            }
+            var c: u32 = 0;
+            while (c < 3) : (c += 1) {
+                try group.concurrent(io, consumer, .{ io, &ch, &mu });
+            }
+            try group.await(io);
+
+            // Also exercise jittered futexWaitTimeout.
+            var futex_word: u32 = 1;
+            try io.futexWaitTimeout(u32, &futex_word, 1, .{
+                .duration = .{ .raw = .fromMilliseconds(2), .clock = .awake },
+            });
+
+            const race = try selectFirst(io, .{
+                .fast = .{ fastArm, .{io} },
+                .slow = .{ slowArm, .{io} },
+            });
+            const winner: u32 = switch (race) {
+                .fast => |r| try r,
+                .slow => unreachable,
+            };
+
+            const st = sim.stats();
+            try std.testing.expectEqual(sim.traceHash(), st.trace_hash);
+
+            return .{
+                .trace_hash = sim.traceHash(),
+                .now_ns = sim.nowNs(),
+                .sum = try mu.withLock(io, readLocked, {}),
+                .winner = winner,
+                .canceled = st.tasks_canceled,
+            };
+        }
+    };
+
+    // 1. Exact determinism: same seed + timer_jitter_ns = 5ms produces identical traceHash & nowNs.
+    const r1 = try Workload.run(0x1234_5678, 5_000_000);
+    const r2 = try Workload.run(0x1234_5678, 5_000_000);
+    try std.testing.expectEqual(@as(u64, 21), r1.sum);
+    try std.testing.expectEqual(@as(u32, 77), r1.winner);
+    try std.testing.expect(r1.canceled >= 1);
+    try std.testing.expectEqual(r1.trace_hash, r2.trace_hash);
+    try std.testing.expectEqual(r1.now_ns, r2.now_ns);
+
+    // 2. Across 20 different seeds, all meet invariants while exploring many distinct traces & virtual times.
+    var hashes: [20]u64 = undefined;
+    var times: [20]i96 = undefined;
+    var distinct_hashes: usize = 0;
+    var distinct_times: usize = 0;
+    var s: u64 = 0;
+    while (s < 20) : (s += 1) {
+        const out = try Workload.run(1000 + s, 5_000_000);
+        try std.testing.expectEqual(@as(u64, 21), out.sum);
+        try std.testing.expectEqual(@as(u32, 77), out.winner);
+        try std.testing.expect(out.canceled >= 1);
+
+        var seen_h = false;
+        for (hashes[0..distinct_hashes]) |prev| {
+            if (prev == out.trace_hash) {
+                seen_h = true;
+                break;
+            }
+        }
+        if (!seen_h) {
+            hashes[distinct_hashes] = out.trace_hash;
+            distinct_hashes += 1;
+        }
+
+        var seen_t = false;
+        for (times[0..distinct_times]) |prev| {
+            if (prev == out.now_ns) {
+                seen_t = true;
+                break;
+            }
+        }
+        if (!seen_t) {
+            times[distinct_times] = out.now_ns;
+            distinct_times += 1;
+        }
+    }
+    try std.testing.expect(distinct_hashes >= 15);
+    try std.testing.expect(distinct_times >= 15);
+
+    // 3. `io.random` stream stays independent of `timer_jitter_ns`.
+    {
+        var sim_no_jitter = SimIo.init(std.testing.allocator, .{ .seed = 777, .timer_jitter_ns = 0 });
+        defer sim_no_jitter.deinit();
+        var sim_jitter = SimIo.init(std.testing.allocator, .{ .seed = 777, .timer_jitter_ns = 5_000_000 });
+        defer sim_jitter.deinit();
+
+        try sim_no_jitter.io().sleep(.fromMilliseconds(1), .awake);
+        try sim_jitter.io().sleep(.fromMilliseconds(1), .awake);
+
+        var b1: [32]u8 = undefined;
+        var b2: [32]u8 = undefined;
+        sim_no_jitter.io().random(&b1);
+        sim_jitter.io().random(&b2);
+        try std.testing.expectEqualSlices(u8, &b1, &b2);
+    }
+
+    // 4. Saturation safety near maxInt(i96) & maxInt(u64) jitter, and sleep(.zero) stays immediate yield.
+    {
+        var sim_sat = SimIo.init(std.testing.allocator, .{
+            .seed = 99,
+            .initial_time_ns = std.math.maxInt(i96) - 10,
+            .timer_jitter_ns = std.math.maxInt(u64),
+        });
+        defer sim_sat.deinit();
+        const io = sim_sat.io();
+        // Zero sleep remains immediate yield (does not advance clock).
+        try io.sleep(.zero, .awake);
+        try std.testing.expectEqual(@as(i96, std.math.maxInt(i96) - 10), sim_sat.nowNs());
+        // Positive sleep saturates cleanly to maxInt(i96) without integer overflow.
+        try io.sleep(.fromNanoseconds(5), .awake);
+        try std.testing.expectEqual(@as(i96, std.math.maxInt(i96)), sim_sat.nowNs());
+    }
+}
+
+test "zest 50-seed bounded concurrent RPC fan-out pipeline on both Threaded and SimIo" {
+    const Pipeline = struct {
+        const Job = struct {
+            id: u32,
+            payload: u64,
+            work_us: i64,
+        };
+
+        const Summary = struct {
+            completed: u32 = 0,
+            checksum: u64 = 0,
+            timed_out_rpcs: u32 = 0,
+            slow_canceled: u32 = 0,
+        };
+
+        const UpdateArg = struct {
+            payload: u64,
+        };
+
+        fn recordJob(sum: *Summary, arg: UpdateArg) void {
+            sum.completed += 1;
+            sum.checksum +%= arg.payload;
+        }
+
+        fn recordTimeout(sum: *Summary) void {
+            sum.timed_out_rpcs += 1;
+        }
+
+        fn readSummary(sum: *Summary) Summary {
+            return sum.*;
+        }
+
+        fn dispatcher(inner_io: std.Io, ch: *Channel(Job), num_jobs: u32) std.Io.Cancelable!void {
+            defer ch.close(inner_io);
+            var id: u32 = 1;
+            while (id <= num_jobs) : (id += 1) {
+                const job: Job = .{
+                    .id = id,
+                    .payload = @as(u64, id) * 100 + 7,
+                    .work_us = @intCast(((id % 4) + 1) * 50),
+                };
+                ch.putOne(inner_io, job) catch |err| switch (err) {
+                    error.Closed => return,
+                    error.Canceled => return error.Canceled,
+                };
+            }
+        }
+
+        fn worker(inner_io: std.Io, ch: *Channel(Job), mu: *AsyncMutex(Summary)) std.Io.Cancelable!void {
+            while (true) {
+                const job = ch.getOne(inner_io) catch |err| switch (err) {
+                    error.Closed => return,
+                    error.Canceled => return error.Canceled,
+                };
+                try inner_io.sleep(.fromMicroseconds(job.work_us), .awake);
+                try mu.withLock(inner_io, recordJob, UpdateArg{ .payload = job.payload });
+            }
+        }
+
+        fn slowRpc(inner_io: std.Io, canceled_flag: *std.atomic.Value(u32)) std.Io.Cancelable!u32 {
+            inner_io.sleep(.fromMilliseconds(250), .awake) catch |err| switch (err) {
+                error.Canceled => {
+                    canceled_flag.store(1, .release);
+                    return error.Canceled;
+                },
+            };
+            return 999;
+        }
+
+        fn rpcTimeout(inner_io: std.Io) std.Io.Cancelable!u32 {
+            try inner_io.sleep(.fromMilliseconds(3), .awake);
+            return 0;
+        }
+
+        /// Generic structured-async RPC fan-out pipeline running identically on any `std.Io`.
+        fn run(io: std.Io) !Summary {
+            const num_jobs: u32 = 16;
+            const num_workers: u32 = 4;
+
+            var ch_buf: [4]Job = undefined;
+            var ch = Channel(Job).init(&ch_buf);
+            var mu = AsyncMutex(Summary).init(.{});
+
+            var group = TaskGroup.init();
+            defer group.cancel(io);
+
+            try group.concurrent(io, dispatcher, .{ io, &ch, num_jobs });
+            var w: u32 = 0;
+            while (w < num_workers) : (w += 1) {
+                try group.concurrent(io, worker, .{ io, &ch, &mu });
+            }
+            try group.await(io);
+
+            var slow_canceled: std.atomic.Value(u32) = .init(0);
+            const race = try selectFirst(io, .{
+                .timeout = .{ rpcTimeout, .{io} },
+                .slow_rpc = .{ slowRpc, .{ io, &slow_canceled } },
+            });
+            switch (race) {
+                .timeout => |r| {
+                    try std.testing.expectEqual(@as(u32, 0), try r);
+                    try mu.withLock(io, recordTimeout, {});
+                },
+                .slow_rpc => return error.SlowRpcShouldHaveTimedOut,
+            }
+
+            var out = try mu.withLock(io, readSummary, {});
+            out.slow_canceled = slow_canceled.load(.acquire);
+            return out;
+        }
+
+        fn expectedChecksum() u64 {
+            var acc: u64 = 0;
+            var id: u32 = 1;
+            while (id <= 16) : (id += 1) {
+                acc +%= @as(u64, id) * 100 + 7;
+            }
+            return acc;
+        }
+    };
+
+    const expected_checksum = Pipeline.expectedChecksum();
+
+    // 1. Run on real OS threads (`std.Io.Threaded`).
+    {
+        var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+        defer threaded.deinit();
+        const res = try Pipeline.run(threaded.io());
+        try std.testing.expectEqual(@as(u32, 16), res.completed);
+        try std.testing.expectEqual(expected_checksum, res.checksum);
+        try std.testing.expectEqual(@as(u32, 1), res.timed_out_rpcs);
+        try std.testing.expectEqual(@as(u32, 1), res.slow_canceled);
+    }
+
+    // 2. Run across 50 deterministic `SimIo` chaos seeds with guard pages, watermarks, and timer jitter!
+    const num_seeds: usize = 50;
+    const stack_size: usize = 64 * 1024;
+    var seen_hashes: [num_seeds]u64 = undefined;
+    var distinct_hashes: usize = 0;
+    var peak_stack_overall: usize = 0;
+    var seed17_hash: u64 = 0;
+    var seed17_time: i96 = 0;
+
+    var seed: u64 = 1;
+    while (seed <= num_seeds) : (seed += 1) {
+        var sim = SimIo.init(std.testing.allocator, .{
+            .seed = seed,
+            .schedule_strategy = .random,
+            .fiber_stack_size = stack_size,
+            .guard_pages = true,
+            .measure_stack_watermark = true,
+            .timer_jitter_ns = 1_000_000,
+        });
+        defer sim.deinit();
+
+        const res = try Pipeline.run(sim.io());
+        try std.testing.expectEqual(@as(u32, 16), res.completed);
+        try std.testing.expectEqual(expected_checksum, res.checksum);
+        try std.testing.expectEqual(@as(u32, 1), res.timed_out_rpcs);
+        try std.testing.expectEqual(@as(u32, 1), res.slow_canceled);
+
+        const st = sim.stats();
+        try std.testing.expectEqual(sim.traceHash(), st.trace_hash);
+        try std.testing.expect(st.peak_fiber_stack_bytes > 0);
+        try std.testing.expect(st.peak_fiber_stack_bytes < stack_size);
+        if (st.peak_fiber_stack_bytes > peak_stack_overall) {
+            peak_stack_overall = st.peak_fiber_stack_bytes;
+        }
+
+        if (seed == 17) {
+            seed17_hash = sim.traceHash();
+            seed17_time = sim.nowNs();
+        }
+
+        var found = false;
+        for (seen_hashes[0..distinct_hashes]) |h| {
+            if (h == st.trace_hash) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            seen_hashes[distinct_hashes] = st.trace_hash;
+            distinct_hashes += 1;
+        }
+    }
+
+    try std.testing.expect(distinct_hashes >= 40);
+    try std.testing.expect(peak_stack_overall > 0);
+
+    // 3. Exact replay verification for seed 17.
+    {
+        var replay = SimIo.init(std.testing.allocator, .{
+            .seed = 17,
+            .schedule_strategy = .random,
+            .fiber_stack_size = stack_size,
+            .guard_pages = true,
+            .measure_stack_watermark = true,
+            .timer_jitter_ns = 1_000_000,
+        });
+        defer replay.deinit();
+
+        const res = try Pipeline.run(replay.io());
+        try std.testing.expectEqual(@as(u32, 16), res.completed);
+        try std.testing.expectEqual(expected_checksum, res.checksum);
+        try std.testing.expectEqual(seed17_hash, replay.traceHash());
+        try std.testing.expectEqual(seed17_time, replay.nowNs());
+    }
 }
 

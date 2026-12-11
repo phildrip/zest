@@ -441,6 +441,158 @@ pub fn recommendFiberStackSize(budget: BudgetResult, min_bytes: usize, page_size
     return std.mem.alignForward(usize, target_bytes, eff_page);
 }
 
+/// Thread-safe module-level collector accumulating per-function ZestSSA stack summaries
+/// across parallel codegen workers and emitting a sorted transitive call-graph report.
+///
+/// Why: ZestSSA compiles functions concurrently across worker threads in arbitrary order.
+/// Storing each function's local frame size, deduplicated direct callee `FnId`s, and owned
+/// FQN string inside a mutex-guarded collector lets `Compilation.update` materialize the
+/// complete call graph once codegen finishes and report exact transitive stack bounds
+/// deterministically regardless of thread scheduling.
+///
+/// How:
+/// - `recordIrFunc` runs `summarizeFunc` and duplicates `name` *before* acquiring `mutex`,
+///   keeping the critical section minimal.
+/// - `names` maps each recorded `FnId` to an owned slice so `InternPool` resizes or
+///   post-codegen resets cannot dangle; re-recording the same `FnId` frees the old name.
+/// - `writeReport` sorts recorded functions by `(name, fn_id)` and resolves each root via
+///   `StackBudgetGraph.computeBudget` (which memoizes shared subgraphs in O(V + E)).
+/// - `deinit` frees every owned name and resets the collector to `.empty` so repeated
+///   compilations or leak-checked tests leave zero residual allocations.
+pub const StackBudgetCollector = struct {
+    mutex: std.Io.Mutex = .init,
+    graph: StackBudgetGraph = .empty,
+    names: std.AutoHashMapUnmanaged(FnId, []u8) = .empty,
+
+    pub const empty: StackBudgetCollector = .{};
+
+    /// Frees all accumulated graph storage and owned symbol names and resets to `.empty`.
+    pub fn deinit(self: *StackBudgetCollector, gpa: Allocator) void {
+        var it = self.names.valueIterator();
+        while (it.next()) |name_ptr| {
+            gpa.free(name_ptr.*);
+        }
+        self.names.deinit(gpa);
+        self.graph.deinit(gpa);
+        self.* = .empty;
+    }
+
+    /// Returns the number of distinct functions currently recorded.
+    pub fn count(self: *const StackBudgetCollector) usize {
+        return self.graph.functionCount();
+    }
+
+    /// Records (or replaces) a function's stack summary and owned symbol name thread-safely.
+    ///
+    /// OOM-safe: pre-allocates `name_copy` and reserves `names` capacity before mutating
+    /// `graph` so an allocation failure never leaves `graph` and `names` out of sync.
+    pub fn recordSummary(
+        self: *StackBudgetCollector,
+        io: std.Io,
+        gpa: Allocator,
+        fn_id: FnId,
+        name: []const u8,
+        summary: FnStackSummary,
+    ) Allocator.Error!void {
+        const name_copy = try gpa.dupe(u8, name);
+        errdefer gpa.free(name_copy);
+
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+
+        try self.names.ensureUnusedCapacity(gpa, 1);
+        try self.graph.addFunction(gpa, fn_id, summary);
+        const gop = self.names.getOrPutAssumeCapacity(fn_id);
+        if (gop.found_existing) {
+            gpa.free(gop.value_ptr.*);
+        }
+        gop.value_ptr.* = name_copy;
+    }
+
+    /// Extracts direct callees and call flags from `func` outside the lock, then records
+    /// the resulting summary under `mutex`.
+    pub fn recordIrFunc(
+        self: *StackBudgetCollector,
+        io: std.Io,
+        gpa: Allocator,
+        fn_id: FnId,
+        name: []const u8,
+        func: *const ir.Func,
+        local_frame_bytes: u32,
+    ) Allocator.Error!void {
+        var owned = try summarizeFunc(gpa, func, local_frame_bytes);
+        defer owned.deinit(gpa);
+        try self.recordSummary(io, gpa, fn_id, name, owned.asSummary());
+    }
+
+    /// Computes transitive stack budgets for all recorded functions and writes one sorted
+    /// `ZEST_STACK_BUDGET_GRAPH:` line per function to `writer`.
+    ///
+    /// Caller must hold exclusive access to `self` (e.g. after detaching from the registry
+    /// at the end of compilation).
+    pub fn writeReport(
+        self: *StackBudgetCollector,
+        gpa: Allocator,
+        writer: *std.Io.Writer,
+        min_stack_bytes: usize,
+        page_size: usize,
+    ) (Allocator.Error || std.Io.Writer.Error)!void {
+        const n = self.graph.nodes.items.len;
+        if (n == 0) return;
+
+        const SortEntry = struct {
+            name: []const u8,
+            fn_id: FnId,
+            local_frame_bytes: u32,
+
+            fn lessThan(_: void, a: @This(), b: @This()) bool {
+                const ord = std.mem.order(u8, a.name, b.name);
+                if (ord != .eq) return ord == .lt;
+                return a.fn_id.index() < b.fn_id.index();
+            }
+        };
+
+        const entries = try gpa.alloc(SortEntry, n);
+        defer gpa.free(entries);
+
+        for (self.graph.nodes.items, 0..) |node, i| {
+            entries[i] = .{
+                .name = self.names.get(node.fn_id) orelse "<unnamed>",
+                .fn_id = node.fn_id,
+                .local_frame_bytes = node.local_frame_bytes,
+            };
+        }
+        std.mem.sort(SortEntry, entries, {}, SortEntry.lessThan);
+
+        for (entries) |e| {
+            const budget = try self.graph.computeBudget(gpa, e.fn_id);
+            const rec_stack = recommendFiberStackSize(budget, min_stack_bytes, page_size);
+            switch (budget) {
+                .bounded => |b| try writer.print(
+                    "ZEST_STACK_BUDGET_GRAPH: {s} local={d}B total={d}B depth={d} rec_stack={d}B\n",
+                    .{ e.name, e.local_frame_bytes, b.max_bytes, b.deepest_path_len, rec_stack },
+                ),
+                .unbounded_recursion => try writer.print(
+                    "ZEST_STACK_BUDGET_GRAPH: {s} local={d}B total=unbounded_recursion rec_stack={d}B\n",
+                    .{ e.name, e.local_frame_bytes, rec_stack },
+                ),
+                .unbounded_dynamic_alloca => try writer.print(
+                    "ZEST_STACK_BUDGET_GRAPH: {s} local={d}B total=unbounded_dynamic_alloca rec_stack={d}B\n",
+                    .{ e.name, e.local_frame_bytes, rec_stack },
+                ),
+                .unbounded_indirect => try writer.print(
+                    "ZEST_STACK_BUDGET_GRAPH: {s} local={d}B total=unbounded_indirect rec_stack={d}B\n",
+                    .{ e.name, e.local_frame_bytes, rec_stack },
+                ),
+                .unbounded_external => try writer.print(
+                    "ZEST_STACK_BUDGET_GRAPH: {s} local={d}B total=unbounded_external rec_stack={d}B\n",
+                    .{ e.name, e.local_frame_bytes, rec_stack },
+                ),
+            }
+        }
+    }
+};
+
 // =============================================================================
 // Unit Tests (TDD)
 // =============================================================================
@@ -813,4 +965,80 @@ test "stack_budget: x86_64 frame layout integration (frameless leaf vs framed sp
         } },
         budget,
     );
+}
+
+test "stack_budget: StackBudgetCollector emits sorted deterministic transitive graph report and resets cleanly" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var collector: StackBudgetCollector = .empty;
+    defer collector.deinit(gpa);
+
+    // Record out-of-order: diamond DAG (root -> {left, right} -> leaf), recursive fn,
+    // indirect-call fn, external-call fn, and dynamic-alloca fn.
+    const id_leaf = FnId.fromIndex(10);
+    const id_left = FnId.fromIndex(11);
+    const id_right = FnId.fromIndex(12);
+    const id_root = FnId.fromIndex(13);
+    const id_rec = FnId.fromIndex(14);
+    const id_ind = FnId.fromIndex(15);
+    const id_ext = FnId.fromIndex(16);
+    const id_dyn = FnId.fromIndex(17);
+
+    // Record initial version of `leaf`, then overwrite it to prove zero leaks on re-record.
+    try collector.recordSummary(io, gpa, id_leaf, "z_old_leaf", .{ .local_frame_bytes = 999 });
+    try collector.recordSummary(io, gpa, id_root, "app.diamondRoot", .{
+        .local_frame_bytes = 32,
+        .direct_callees = &.{ id_left, id_right },
+    });
+    try collector.recordSummary(io, gpa, id_rec, "app.recurse", .{
+        .local_frame_bytes = 48,
+        .direct_callees = &.{id_rec},
+    });
+    try collector.recordSummary(io, gpa, id_leaf, "app.leaf", .{ .local_frame_bytes = 16 });
+    try collector.recordSummary(io, gpa, id_right, "app.right", .{
+        .local_frame_bytes = 48,
+        .direct_callees = &.{id_leaf},
+    });
+    try collector.recordSummary(io, gpa, id_left, "app.left", .{
+        .local_frame_bytes = 128,
+        .direct_callees = &.{id_leaf},
+    });
+    try collector.recordSummary(io, gpa, id_ind, "app.indirect", .{
+        .local_frame_bytes = 24,
+        .has_indirect_call = true,
+    });
+    try collector.recordSummary(io, gpa, id_ext, "app.external", .{
+        .local_frame_bytes = 24,
+        .has_external_call = true,
+    });
+    try collector.recordSummary(io, gpa, id_dyn, "app.dynAlloca", .{
+        .local_frame_bytes = 40,
+        .has_dynamic_alloca = true,
+    });
+
+    try testing.expectEqual(@as(usize, 8), collector.count());
+
+    var out = std.Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    try collector.writeReport(gpa, &out.writer, 4096, 4096);
+
+    const expected =
+        \\ZEST_STACK_BUDGET_GRAPH: app.diamondRoot local=32B total=176B depth=3 rec_stack=8192B
+        \\ZEST_STACK_BUDGET_GRAPH: app.dynAlloca local=40B total=unbounded_dynamic_alloca rec_stack=65536B
+        \\ZEST_STACK_BUDGET_GRAPH: app.external local=24B total=unbounded_external rec_stack=65536B
+        \\ZEST_STACK_BUDGET_GRAPH: app.indirect local=24B total=unbounded_indirect rec_stack=65536B
+        \\ZEST_STACK_BUDGET_GRAPH: app.leaf local=16B total=16B depth=1 rec_stack=8192B
+        \\ZEST_STACK_BUDGET_GRAPH: app.left local=128B total=144B depth=2 rec_stack=8192B
+        \\ZEST_STACK_BUDGET_GRAPH: app.recurse local=48B total=unbounded_recursion rec_stack=65536B
+        \\ZEST_STACK_BUDGET_GRAPH: app.right local=48B total=64B depth=2 rec_stack=8192B
+        \\
+    ;
+    try testing.expectEqualStrings(expected, out.written());
+
+    // Reset/deinit leaves collector empty and reusable without leaks.
+    collector.deinit(gpa);
+    try testing.expectEqual(@as(usize, 0), collector.count());
+    try collector.recordSummary(io, gpa, id_leaf, "app.leaf", .{ .local_frame_bytes = 8 });
+    try testing.expectEqual(@as(usize, 1), collector.count());
 }

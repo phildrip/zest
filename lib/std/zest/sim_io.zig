@@ -71,6 +71,11 @@ pub const SimIo = struct {
         /// and scans upward from the stack bottom upon completion to record exact peak stack
         /// usage in `Stats.peak_fiber_stack_bytes` and `Stats.last_fiber_stack_bytes`.
         measure_stack_watermark: bool = false,
+        /// Optional upper bound (in nanoseconds) of deterministic PRNG jitter added to future
+        /// virtual timers in `sleep` and `futexWait` (`0` = disabled). Draws from a dedicated
+        /// jitter PRNG stream seeded from `seed` so `io.random`/`randomSecure` stay independent.
+        /// Saturates safely in `i96`; zero or already-elapsed deadlines stay immediate yields/returns.
+        timer_jitter_ns: u64 = 0,
     };
 
     /// Runtime observability counters collected during a simulation run.
@@ -87,6 +92,9 @@ pub const SimIo = struct {
         peak_fiber_stack_bytes: usize = 0,
         /// Most recently completed fiber's stack usage when `measure_stack_watermark = true`.
         last_fiber_stack_bytes: usize = 0,
+        /// Rolling 64-bit deterministic execution digest covering task spawns, context switches,
+        /// virtual clock advances, timer expiries, futex wakes, and task cancellations.
+        trace_hash: u64 = 0,
     };
 
     const min_fiber_stack_size: usize = 16 * 1024;
@@ -223,6 +231,9 @@ pub const SimIo = struct {
     /// node allocations.
     const Fiber = struct {
         sim: *SimIo = undefined,
+        /// Deterministic monotonic task identifier (`0` for root fiber, `1..` for spawned fibers).
+        /// Used for `trace_hash` so digests never depend on ASLR pointer addresses.
+        id: u64 = 0,
         context: Io.fiber.Context = undefined,
         stack: FiberStack = .{},
         kind: FiberKind = .root,
@@ -341,6 +352,17 @@ pub const SimIo = struct {
         }
     };
 
+    const TraceEvent = enum(u64) {
+        task_spawn = 1,
+        context_switch = 2,
+        clock_advance = 3,
+        timer_expiry = 4,
+        futex_wake = 5,
+        task_cancel = 6,
+    };
+
+    const trace_hash_init: u64 = 0xcbf29ce484222325;
+
     gpa: Allocator,
     options: Options,
     effective_stack_size: usize,
@@ -351,6 +373,7 @@ pub const SimIo = struct {
     /// Group fiber awaiting destruction on the next resumed fiber's stack.
     reap_fiber: ?*Fiber,
     live_fibers: usize,
+    next_task_id: u64,
 
     ready_queue: std.ArrayListUnmanaged(*Fiber),
     ready_head: usize,
@@ -363,8 +386,10 @@ pub const SimIo = struct {
 
     sched_rng: std.Random.DefaultPrng,
     user_rng: std.Random.DefaultPrng,
+    jitter_rng: std.Random.DefaultPrng,
 
     current_time_ns: i96,
+    trace_hash: u64,
     stats_data: Stats,
 
     /// Initializes a deterministic simulation runtime with zero upfront heap allocations.
@@ -384,6 +409,7 @@ pub const SimIo = struct {
             .current_fiber = null,
             .reap_fiber = null,
             .live_fibers = 0,
+            .next_task_id = 1,
             .ready_queue = .empty,
             .ready_head = 0,
             .timers = .empty,
@@ -393,7 +419,9 @@ pub const SimIo = struct {
             .mapped_stacks = 0,
             .sched_rng = std.Random.DefaultPrng.init(options.seed),
             .user_rng = std.Random.DefaultPrng.init(options.seed ^ 0x9E37_79B9_7F4A_7C15),
+            .jitter_rng = std.Random.DefaultPrng.init(options.seed ^ 0xBF58_476D_1CE4_E5B9),
             .current_time_ns = options.initial_time_ns,
+            .trace_hash = trace_hash_init,
             .stats_data = .{},
         };
     }
@@ -434,11 +462,43 @@ pub const SimIo = struct {
         return self.current_time_ns;
     }
 
-    /// Returns a snapshot of simulation statistics including the current virtual clock.
+    /// Returns the rolling 64-bit deterministic execution digest accumulated so far.
+    ///
+    /// Why: Enables O(1), zero-allocation determinism verification and replay auditing
+    /// across chaos seeds. Two runs with identical `seed` and workload produce bit-for-bit
+    /// identical digests; distinct interleavings or timer jitters produce distinct digests.
+    pub fn traceHash(self: *const SimIo) u64 {
+        return self.trace_hash;
+    }
+
+    /// Returns a snapshot of simulation statistics including the current virtual clock
+    /// and rolling execution `trace_hash`.
     pub fn stats(self: *const SimIo) Stats {
         var out = self.stats_data;
         out.current_time_ns = self.current_time_ns;
+        out.trace_hash = self.trace_hash;
         return out;
+    }
+
+    /// Mixes a 64-bit word into a rolling trace digest using FNV-1a prime multiplication
+    /// followed by a splitmix64 avalanche finalizer so sequential task IDs and small
+    /// timestamps diffuse uniformly across all 64 bits with zero allocations.
+    inline fn mixTraceU64(h: u64, x: u64) u64 {
+        var z = (h ^ x) *% 0x100000001b3;
+        z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+        z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+        return z ^ (z >> 31);
+    }
+
+    inline fn recordTrace1(self: *SimIo, event: TraceEvent, a: u64) void {
+        const h = mixTraceU64(self.trace_hash, @backingInt(event));
+        self.trace_hash = mixTraceU64(h, a);
+    }
+
+    inline fn recordTrace2(self: *SimIo, event: TraceEvent, a: u64, b: u64) void {
+        var h = mixTraceU64(self.trace_hash, @backingInt(event));
+        h = mixTraceU64(h, a);
+        self.trace_hash = mixTraceU64(h, b);
     }
 
     // -------------------------------------------------------------------------
@@ -791,6 +851,10 @@ pub const SimIo = struct {
             const next_deadline = self.timers.items[0].deadline_ns;
             if (next_deadline > self.current_time_ns) {
                 self.current_time_ns = next_deadline;
+                const bits: u96 = @bitCast(self.current_time_ns);
+                const lo: u64 = @truncate(bits);
+                const hi: u64 = @intCast(bits >> 64);
+                self.recordTrace2(.clock_advance, lo, hi);
             }
             self.wakeExpiredTimers();
         }
@@ -815,6 +879,7 @@ pub const SimIo = struct {
             @panic("SimIo livelock budget exceeded: max_context_switches reached");
         }
         self.stats_data.context_switches += 1;
+        self.recordTrace2(.context_switch, prev.id, next.id);
         // Keep root fiber normalized to `null` so `SimIo` never retains a stale `&self.root_fiber`
         // self-pointer if moved by value after all tasks complete.
         self.current_fiber = if (next == &self.root_fiber) null else next;
@@ -947,6 +1012,7 @@ pub const SimIo = struct {
             }
             fiber.wake_reason = .timer;
             fiber.state = .runnable;
+            self.recordTrace1(.timer_expiry, fiber.id);
             self.enqueueReady(fiber);
         }
     }
@@ -985,6 +1051,7 @@ pub const SimIo = struct {
         if (gs.cancel_requested) {
             fiber.cancel_requested = true;
             self.stats_data.tasks_canceled += 1;
+            self.recordTrace1(.task_cancel, fiber.id);
         }
     }
 
@@ -1041,6 +1108,7 @@ pub const SimIo = struct {
         if (fiber.state == .finished or fiber.cancel_requested) return;
         fiber.cancel_requested = true;
         self.stats_data.tasks_canceled += 1;
+        self.recordTrace1(.task_cancel, fiber.id);
 
         if (!fiber.isCancelUnblocked()) return;
 
@@ -1079,6 +1147,14 @@ pub const SimIo = struct {
         };
     }
 
+    /// Deterministically adds seeded PRNG jitter in `[0, options.timer_jitter_ns]` to a
+    /// future timer deadline using `jitter_rng`, saturating safely in `i96`.
+    inline fn applyTimerJitter(self: *SimIo, base_deadline: i96) i96 {
+        if (self.options.timer_jitter_ns == 0) return base_deadline;
+        const jitter = self.jitter_rng.random().uintAtMost(u64, self.options.timer_jitter_ns);
+        return base_deadline +| @as(i96, jitter);
+    }
+
     // -------------------------------------------------------------------------
     // `std.Io.VTable` Implementation
     // -------------------------------------------------------------------------
@@ -1108,8 +1184,11 @@ pub const SimIo = struct {
 
         const res_buf = try PayloadBuf.initEmpty(self.gpa, result_len, result_alignment);
 
+        const task_id = self.next_task_id;
+        self.next_task_id += 1;
         fiber.* = .{
             .sim = self,
+            .id = task_id,
             .stack = stack,
             .kind = .future,
             .state = .runnable,
@@ -1122,6 +1201,7 @@ pub const SimIo = struct {
 
         self.live_fibers += 1;
         self.stats_data.tasks_spawned += 1;
+        self.recordTrace1(.task_spawn, task_id);
         self.enqueueReady(fiber);
         self.maybeRandomYield();
         return fiber;
@@ -1236,8 +1316,11 @@ pub const SimIo = struct {
             break :blk created;
         };
 
+        const task_id = self.next_task_id;
+        self.next_task_id += 1;
         fiber.* = .{
             .sim = self,
+            .id = task_id,
             .stack = stack,
             .kind = .group,
             .state = .runnable,
@@ -1249,6 +1332,7 @@ pub const SimIo = struct {
 
         self.live_fibers += 1;
         self.stats_data.tasks_spawned += 1;
+        self.recordTrace1(.task_spawn, task_id);
         self.addToGroup(gs, fiber);
         self.enqueueReady(fiber);
         self.maybeRandomYield();
@@ -1370,12 +1454,12 @@ pub const SimIo = struct {
             return;
         }
 
-        const maybe_deadline = self.timeoutToDeadlineNs(timeout);
-        if (maybe_deadline) |deadline| {
-            if (deadline <= self.current_time_ns) {
+        const maybe_deadline: ?i96 = if (self.timeoutToDeadlineNs(timeout)) |base_deadline| blk: {
+            if (base_deadline <= self.current_time_ns) {
                 return;
             }
-        }
+            break :blk self.applyTimerJitter(base_deadline);
+        } else null;
 
         const addr = @intFromPtr(ptr);
         // Use `getOrPut` rather than `getOrPutAssumeCapacity` so repeated insert/remove
@@ -1457,6 +1541,7 @@ pub const SimIo = struct {
             self.timerRemove(waiter);
             waiter.wake_reason = .futex;
             waiter.state = .runnable;
+            self.recordTrace1(.futex_wake, waiter.id);
             self.enqueueReady(waiter);
         }
 
@@ -1492,8 +1577,8 @@ pub const SimIo = struct {
         self.stats_data.virtual_sleeps += 1;
 
         const maybe_deadline = self.timeoutToDeadlineNs(timeout);
-        if (maybe_deadline) |deadline| {
-            if (deadline <= self.current_time_ns) {
+        if (maybe_deadline) |base_deadline| {
+            if (base_deadline <= self.current_time_ns) {
                 // Zero or already-elapsed sleep acts as a clean cooperative yield point.
                 cur.state = .runnable;
                 self.enqueueReady(cur);
@@ -1503,6 +1588,7 @@ pub const SimIo = struct {
                 }
                 return;
             }
+            const deadline = self.applyTimerJitter(base_deadline);
             self.timerInsert(cur, deadline);
         }
 
