@@ -4,6 +4,9 @@
 //! - `PoolHandle(T, capacity)`, `Handle(T)`, and `Pool(T, capacity)`: generational index/slot arena with ABA protection.
 //! - `OutSlice(T)`: bounded initialized-prefix writer over a caller-owned slice.
 //! - `BoundedArray(T, capacity)`: fixed-capacity array-backed list tracking an initialized prefix.
+//! - `Box(T)` and `OwnedSlice(T)`: affine single-item and slice heap owners with recursive cleanup.
+//! - `replace`, `deinitOwned`, `deinitOwnedList`/`clearOwnedList`, `deinitOwnedMap`/`clearOwnedMap`:
+//!   leak-proof ownership helpers for Owner-element containers and recursive structs.
 //! - `pod`: alignment-safe, bounds-checked byte views for plain-old-data types.
 //! - `splitAt` and `splitAtConst`: bounds-checked disjoint slice splitting.
 //! - Structured async primitives on Zig 0.17 `std.Io`: `Future`, `TaskGroup`, `Channel`,
@@ -933,22 +936,468 @@ test "BoundedArray init, append, appendAssumeCapacity, appendSlice, get, set, po
     try std.testing.expectError(error.Overflow, zero.append(1));
 }
 
+fn isStdZestBoxType(comptime T: type) bool {
+    if (@typeInfo(T) != .@"struct" or !@hasDecl(T, "Child")) return false;
+    if (@TypeOf(T.Child) != type) return false;
+    return T == Box(T.Child);
+}
+
+fn isStdZestOwnedSliceType(comptime T: type) bool {
+    if (@typeInfo(T) != .@"struct" or !@hasDecl(T, "Child")) return false;
+    if (@TypeOf(T.Child) != type) return false;
+    return T == OwnedSlice(T.Child);
+}
+
+fn isStdArrayListUnmanaged(comptime T: type) bool {
+    if (@typeInfo(T) != .@"struct") return false;
+    if (!@hasDecl(T, "Slice") or !@hasField(T, "items") or !@hasField(T, "capacity")) return false;
+    const slice_info = @typeInfo(T.Slice);
+    if (slice_info != .pointer or slice_info.pointer.size != .slice) return false;
+    const Elem = slice_info.pointer.child;
+    const align_bytes = slice_info.pointer.attrs.@"align" orelse @alignOf(Elem);
+    const a = std.mem.Alignment.fromByteUnits(align_bytes);
+    return T == std.array_list.Aligned(Elem, null) or T == std.array_list.Aligned(Elem, a);
+}
+
+fn isStdArrayListManaged(comptime T: type) bool {
+    if (@typeInfo(T) != .@"struct") return false;
+    if (!@hasDecl(T, "Slice") or !@hasField(T, "items") or !@hasField(T, "capacity") or !@hasField(T, "allocator")) return false;
+    const slice_info = @typeInfo(T.Slice);
+    if (slice_info != .pointer or slice_info.pointer.size != .slice) return false;
+    const Elem = slice_info.pointer.child;
+    const align_bytes = slice_info.pointer.attrs.@"align" orelse @alignOf(Elem);
+    const a = std.mem.Alignment.fromByteUnits(align_bytes);
+    return T == std.array_list.AlignedManaged(Elem, null) or T == std.array_list.AlignedManaged(Elem, a);
+}
+
+fn isStdHashMapManaged(comptime T: type) bool {
+    return @typeInfo(T) == .@"struct" and
+        @hasDecl(T, "KV") and
+        @hasDecl(T, "Unmanaged") and
+        @hasField(T, "unmanaged") and
+        @hasField(T, "allocator") and
+        @hasDecl(T, "valueIterator") and
+        @hasDecl(T, "deinit");
+}
+
+fn isStdHashMapUnmanaged(comptime T: type) bool {
+    return @typeInfo(T) == .@"struct" and
+        @hasDecl(T, "KV") and
+        @hasField(T, "metadata") and
+        @hasField(T, "size") and
+        @hasField(T, "available") and
+        @hasDecl(T, "valueIterator") and
+        @hasDecl(T, "deinit");
+}
+
+fn isStdArrayHashMapUnmanaged(comptime T: type) bool {
+    return @typeInfo(T) == .@"struct" and
+        @hasDecl(T, "KV") and
+        @hasField(T, "entries") and
+        @hasField(T, "index_header") and
+        @hasDecl(T, "values") and
+        @hasDecl(T, "deinit");
+}
+
+fn isStdHashMapLike(comptime T: type) bool {
+    return isStdHashMapManaged(T) or isStdHashMapUnmanaged(T) or isStdArrayHashMapUnmanaged(T);
+}
+
+/// Returns `true` at comptime if values of type `T` own heap resources that must be
+/// destroyed via `deinitOwned(T, ptr, alloc)` rather than silently dropped.
+///
+/// Why: Enables zero-overhead comptime elision of element cleanup loops on plain `Value`
+/// types (`Box(u64)`, `OwnedSlice(u8)`, `ArrayList(i32)`) while guaranteeing recursive
+/// destruction of owned payloads (`Box`, `OwnedSlice`, `ArrayList`, `HashMap`, or structs/
+/// unions/optionals/arrays containing them).
+///
+/// How: Terminates immediately with `true` on owning heap handles (`Box`, `OwnedSlice`,
+/// `ArrayList`, `HashMap`) without recursing into their element types, so self-referential
+/// recursive structs like `const Node = struct { val: i32, next: ?Box(Node) };` never
+/// trigger a comptime dependency cycle.
+pub fn typeRequiresOwnedDeinit(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .optional => |opt| typeRequiresOwnedDeinit(opt.child),
+        .error_union => |eu| typeRequiresOwnedDeinit(eu.payload),
+        .array => |arr| arr.len > 0 and typeRequiresOwnedDeinit(arr.child),
+        .@"struct" => |info| blk: {
+            if (info.layout == .@"packed") break :blk false;
+            if (isStdZestBoxType(T) or
+                isStdZestOwnedSliceType(T) or
+                isStdArrayListUnmanaged(T) or
+                isStdArrayListManaged(T) or
+                isStdHashMapLike(T))
+            {
+                break :blk true;
+            }
+            inline for (info.field_types, info.field_attrs) |fty, attr| {
+                if (!attr.@"comptime" and typeRequiresOwnedDeinit(fty)) break :blk true;
+            }
+            break :blk false;
+        },
+        .@"union" => |info| blk: {
+            if (info.layout == .@"packed" or info.tag_type == null) break :blk false;
+            inline for (info.field_types) |fty| {
+                if (typeRequiresOwnedDeinit(fty)) break :blk true;
+            }
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
+/// Recursively destroys any heap-owned resources inside `ptr.*` using `alloc`.
+///
+/// Why: Provides a uniform, zero-leak teardown primitive used by `Box(T).deinit`,
+/// `OwnedSlice(T).deinit`, `deinitOwnedList`, and `deinitOwnedMap` so arbitrarily nested
+/// and self-referential `Owner` types (such as `Box(Node)`, `ArrayList(Box(OwnedSlice(u8)))`,
+/// `ArrayList(anyerror!Box(u32))`, and `AutoHashMapUnmanaged(u64, Box(Node))`) never leak memory.
+///
+/// How: Specializes completely at comptime. Plain `Value` types compile to an empty no-op.
+/// Trusted standard containers (`Box`, `OwnedSlice`, `ArrayList`, `HashMap`/`ArrayHashMap`)
+/// recursively destroy their owned elements before freeing their own storage; user structs
+/// and tagged unions always recurse into their owned fields / active payloads directly rather
+/// than trusting arbitrary user `deinit` methods (which could be no-ops or have mismatched args).
+pub fn deinitOwned(comptime T: type, ptr: *T, alloc: std.mem.Allocator) void {
+    if (comptime !typeRequiresOwnedDeinit(T)) return;
+    switch (@typeInfo(T)) {
+        .optional => |opt| {
+            if (ptr.*) |*inner| {
+                deinitOwned(opt.child, inner, alloc);
+                ptr.* = null;
+            }
+        },
+        .error_union => |eu| {
+            if (ptr.*) |*inner| {
+                deinitOwned(eu.payload, inner, alloc);
+            } else |_| {}
+        },
+        .array => |arr| {
+            for (ptr) |*elem| {
+                deinitOwned(arr.child, elem, alloc);
+            }
+        },
+        .@"struct" => |info| {
+            if (comptime isStdZestBoxType(T) or isStdZestOwnedSliceType(T)) {
+                ptr.deinit(alloc);
+                return;
+            }
+            if (comptime isStdArrayListUnmanaged(T) or isStdArrayListManaged(T)) {
+                deinitOwnedList(ptr, alloc);
+                return;
+            }
+            if (comptime isStdHashMapLike(T)) {
+                deinitOwnedMap(ptr, alloc);
+                return;
+            }
+            inline for (info.field_names, info.field_types, info.field_attrs) |fname, fty, attr| {
+                if (!attr.@"comptime") {
+                    deinitOwned(fty, &@field(ptr.*, fname), alloc);
+                }
+            }
+        },
+        .@"union" => |info| {
+            if (comptime info.tag_type != null) {
+                switch (ptr.*) {
+                    inline else => |*payload| {
+                        deinitOwned(@TypeOf(payload.*), payload, alloc);
+                    },
+                }
+            }
+        },
+        else => {},
+    }
+}
+
+/// Replaces `dest.*` with `value` in place and returns the previous value.
+///
+/// Why: In Core Zest, directly assigning `slot.* = new_owner` through a borrowed pointer
+/// (`Box.getMut()`, `&list.items[i]`, `map.getPtr(k).?`, or `node.next`) would silently
+/// clobber and leak the previous `Owner`. `replace` atomically swaps in `value` and returns
+/// the previous value as a tracked `Owner` so the caller must consume or destroy it.
+pub fn replace(
+    dest: anytype,
+    value: @typeInfo(@TypeOf(dest)).pointer.child,
+) @typeInfo(@TypeOf(dest)).pointer.child {
+    const PtrInfo = @typeInfo(@TypeOf(dest));
+    comptime {
+        if (PtrInfo != .pointer or PtrInfo.pointer.size != .one or PtrInfo.pointer.attrs.@"const") {
+            @compileError("std.zest.replace expects a mutable single-item pointer *T");
+        }
+    }
+    const prev = dest.*;
+    dest.* = value;
+    return prev;
+}
+
+/// Destroys every owned element stored in `list` using `alloc`, then frees `list`'s
+/// backing storage.
+///
+/// Why: Zig's `std.ArrayList.deinit` only frees the outer slice buffer and leaks
+/// heap-owning elements. Core Zest requires Owner-element `ArrayList`s to be torn down
+/// via `deinitOwnedList` so every element is recursively destroyed without leaks.
+pub fn deinitOwnedList(list: anytype, alloc: std.mem.Allocator) void {
+    const PtrInfo = @typeInfo(@TypeOf(list));
+    comptime {
+        if (PtrInfo != .pointer or PtrInfo.pointer.size != .one or PtrInfo.pointer.attrs.@"const") {
+            @compileError("std.zest.deinitOwnedList expects a mutable single-item pointer *std.ArrayList(T)");
+        }
+    }
+    const List = PtrInfo.pointer.child;
+    comptime {
+        if (!isStdArrayListUnmanaged(List) and !isStdArrayListManaged(List)) {
+            @compileError("std.zest.deinitOwnedList expects *std.ArrayList(T)");
+        }
+    }
+    const Elem = @typeInfo(List.Slice).pointer.child;
+    if (comptime typeRequiresOwnedDeinit(Elem)) {
+        for (list.items) |*elem| {
+            deinitOwned(Elem, elem, alloc);
+        }
+    }
+    if (comptime isStdArrayListManaged(List)) {
+        list.deinit();
+    } else {
+        list.deinit(alloc);
+    }
+}
+
+/// Destroys every owned element stored in `list` using `alloc` and resets `list.items.len`
+/// to `0` while retaining allocated capacity for reuse.
+pub fn clearOwnedList(list: anytype, alloc: std.mem.Allocator) void {
+    const PtrInfo = @typeInfo(@TypeOf(list));
+    comptime {
+        if (PtrInfo != .pointer or PtrInfo.pointer.size != .one or PtrInfo.pointer.attrs.@"const") {
+            @compileError("std.zest.clearOwnedList expects a mutable single-item pointer *std.ArrayList(T)");
+        }
+    }
+    const List = PtrInfo.pointer.child;
+    comptime {
+        if (!isStdArrayListUnmanaged(List) and !isStdArrayListManaged(List)) {
+            @compileError("std.zest.clearOwnedList expects *std.ArrayList(T)");
+        }
+    }
+    const Elem = @typeInfo(List.Slice).pointer.child;
+    if (comptime typeRequiresOwnedDeinit(Elem)) {
+        for (list.items) |*elem| {
+            deinitOwned(Elem, elem, alloc);
+        }
+    }
+    list.clearRetainingCapacity();
+}
+
+/// Destroys every owned value stored in `map` using `alloc`, then frees `map`'s backing
+/// hash table storage.
+///
+/// Why: Zig's `HashMap.deinit` and `ArrayHashMap.deinit` only free the table arrays and
+/// leak heap-owning values. Core Zest requires Owner-value maps to be torn down via
+/// `deinitOwnedMap` so every value is recursively destroyed without leaks.
+pub fn deinitOwnedMap(map: anytype, alloc: std.mem.Allocator) void {
+    const PtrInfo = @typeInfo(@TypeOf(map));
+    comptime {
+        if (PtrInfo != .pointer or PtrInfo.pointer.size != .one or PtrInfo.pointer.attrs.@"const") {
+            @compileError("std.zest.deinitOwnedMap expects a mutable single-item pointer to a std HashMap/ArrayHashMap");
+        }
+    }
+    const Map = PtrInfo.pointer.child;
+    comptime {
+        if (!isStdHashMapLike(Map)) {
+            @compileError("std.zest.deinitOwnedMap expects a pointer to a std HashMap or ArrayHashMap");
+        }
+    }
+    const Val = @FieldType(Map.KV, "value");
+    if (comptime typeRequiresOwnedDeinit(Val)) {
+        if (comptime isStdArrayHashMapUnmanaged(Map)) {
+            for (map.values()) |*v| {
+                deinitOwned(Val, v, alloc);
+            }
+        } else {
+            var it = map.valueIterator();
+            while (it.next()) |v| {
+                deinitOwned(Val, v, alloc);
+            }
+        }
+    }
+    if (comptime isStdHashMapManaged(Map)) {
+        map.deinit();
+    } else {
+        map.deinit(alloc);
+    }
+}
+
+/// Destroys every owned value stored in `map` using `alloc` and clears all entries while
+/// retaining backing capacity for reuse.
+pub fn clearOwnedMap(map: anytype, alloc: std.mem.Allocator) void {
+    const PtrInfo = @typeInfo(@TypeOf(map));
+    comptime {
+        if (PtrInfo != .pointer or PtrInfo.pointer.size != .one or PtrInfo.pointer.attrs.@"const") {
+            @compileError("std.zest.clearOwnedMap expects a mutable single-item pointer to a std HashMap/ArrayHashMap");
+        }
+    }
+    const Map = PtrInfo.pointer.child;
+    comptime {
+        if (!isStdHashMapLike(Map)) {
+            @compileError("std.zest.clearOwnedMap expects a pointer to a std HashMap or ArrayHashMap");
+        }
+    }
+    const Val = @FieldType(Map.KV, "value");
+    if (comptime typeRequiresOwnedDeinit(Val)) {
+        if (comptime isStdArrayHashMapUnmanaged(Map)) {
+            for (map.values()) |*v| {
+                deinitOwned(Val, v, alloc);
+            }
+        } else {
+            var it = map.valueIterator();
+            while (it.next()) |v| {
+                deinitOwned(Val, v, alloc);
+            }
+        }
+    }
+    map.clearRetainingCapacity();
+}
+
+/// Single-item affine owning heap pointer for Core Zest (`Owner` universe).
+///
+/// Why: Provides a safe, zero-overhead, leak-proof heap allocation primitive equivalent
+/// to Rust's `Box<T>` / C++'s `std::unique_ptr<T>`. Supports both `Value` payloads and
+/// nested/recursive `Owner` payloads (such as `const Node = struct { val: i32, next: ?Box(Node) };`).
+///
+/// How: Stores `ptr: ?*T` (same size and alignment as `*T` via null-pointer optimization).
+/// Always initialized via `init` (never `undefined`), clears `self.ptr = null` on `deinit`
+/// and `intoInner` so misuse from unsafe `.zig` panics deterministically instead of
+/// double-freeing, and lazily inspects `T` inside methods so recursive structs never hit
+/// comptime dependency loops.
+pub fn Box(comptime T: type) type {
+    return struct {
+        const Self = @This();
+
+        /// Element type owned on the heap by this `Box`.
+        pub const Child = T;
+
+        ptr: ?*T,
+
+        /// Allocates heap storage for `value` using `alloc` and moves `value` into it.
+        /// On `error.OutOfMemory`, `value` is NOT destroyed (caller retains ownership).
+        pub fn init(alloc: std.mem.Allocator, value: T) std.mem.Allocator.Error!Self {
+            const p = try alloc.create(T);
+            p.* = value;
+            return .{ .ptr = p };
+        }
+
+        /// Recursively destroys the owned payload `T` (if `T` owns heap resources) and
+        /// frees the box allocation using `alloc`. Panics on double-free or use after `intoInner`.
+        pub fn deinit(self: *Self, alloc: std.mem.Allocator) void {
+            const p = self.ptr orelse @panic("std.zest.Box: double-free or use after intoInner");
+            self.ptr = null;
+            deinitOwned(T, p, alloc);
+            alloc.destroy(p);
+        }
+
+        /// Returns a shared borrowed pointer to the boxed value.
+        pub fn get(self: *const Self) *const T {
+            return self.ptr orelse @panic("std.zest.Box: use after deinit/intoInner");
+        }
+
+        /// Returns an exclusive mutable borrowed pointer to the boxed value.
+        pub fn getMut(self: *Self) *T {
+            return self.ptr orelse @panic("std.zest.Box: use after deinit/intoInner");
+        }
+
+        /// Moves the owned value `T` out of the box and frees only the box shell using `alloc`
+        /// without destroying `T`. Consumes `self`.
+        pub fn intoInner(self: *Self, alloc: std.mem.Allocator) T {
+            const p = self.ptr orelse @panic("std.zest.Box: use after deinit/intoInner");
+            self.ptr = null;
+            const val = p.*;
+            alloc.destroy(p);
+            return val;
+        }
+
+        /// Replaces the boxed value in place with `value` without reallocating and returns
+        /// the previous `T` so an `Owner` payload is never silently leaked.
+        pub fn replace(self: *Self, value: T) T {
+            const p = self.ptr orelse @panic("std.zest.Box: use after deinit/intoInner");
+            const prev = p.*;
+            p.* = value;
+            return prev;
+        }
+
+        /// Allocates a new `Box(T)` containing a bitwise copy of the payload.
+        /// Only allowed for copyable `Value` types; compile-errors on `Owner` types to
+        /// prevent shallow-copy double-frees.
+        pub fn clone(self: *const Self, alloc: std.mem.Allocator) std.mem.Allocator.Error!Self {
+            comptime {
+                if (typeRequiresOwnedDeinit(T)) {
+                    @compileError("std.zest.Box.clone requires a copyable Value type (cannot shallow-copy an Owner)");
+                }
+            }
+            const p = self.ptr orelse @panic("std.zest.Box: use after deinit/intoInner");
+            return init(alloc, p.*);
+        }
+    };
+}
+
 /// Affine owned heap slice for Core Zest (`Owner` universe).
+///
+/// Supports both `Value` and `Owner` elements. When `T` owns heap resources, `deinit`
+/// recursively destroys every element before freeing the slice buffer, `init` only allows
+/// optional `?Owner` (initializing every slot to `null`), `fromArrayList` transfers
+/// initialized elements cleanly from a `std.ArrayList(T)`, and `swap` replaces an element
+/// in place without leaking the previous `Owner`.
 pub fn OwnedSlice(comptime T: type) type {
     return struct {
         const Self = @This();
+
+        /// Element type stored in this owned slice.
+        pub const Child = T;
+
         items: []T = &.{},
 
         pub const empty: Self = .{ .items = &.{} };
 
+        /// Allocates a slice of `n` elements. For optional `Owner` element types (`?Box(U)`),
+        /// initializes all slots to `null` so `deinit` never inspects uninitialized memory.
+        /// Compile-errors for non-optional `Owner` types (use `fromArrayList` instead).
         pub fn init(alloc: std.mem.Allocator, n: usize) std.mem.Allocator.Error!Self {
+            if (comptime typeRequiresOwnedDeinit(T)) {
+                if (comptime @typeInfo(T) != .optional) {
+                    @compileError("std.zest.OwnedSlice.init cannot allocate uninitialized Owner elements (use OwnedSlice(?T).init or OwnedSlice(T).fromArrayList)");
+                }
+                if (n == 0) return .empty;
+                const buf = try alloc.alloc(T, n);
+                @memset(buf, null);
+                return .{ .items = buf };
+            }
             if (n == 0) return .empty;
             return .{ .items = try alloc.alloc(T, n) };
         }
 
+        /// Duplicates `src` into a newly allocated `OwnedSlice(T)`.
+        /// Only allowed for copyable `Value` types; compile-errors on `Owner` types.
         pub fn dupe(alloc: std.mem.Allocator, src: []const T) std.mem.Allocator.Error!Self {
+            comptime {
+                if (typeRequiresOwnedDeinit(T)) {
+                    @compileError("std.zest.OwnedSlice.dupe requires a copyable Value type (cannot shallow-copy Owner elements)");
+                }
+            }
             if (src.len == 0) return .empty;
             return .{ .items = try alloc.dupe(T, src) };
+        }
+
+        /// Transfers ownership of all initialized elements from `list` into an `OwnedSlice(T)`
+        /// and resets `list` to `.empty`. On `error.OutOfMemory`, `list` remains intact.
+        pub fn fromArrayList(alloc: std.mem.Allocator, list: *std.ArrayList(T)) std.mem.Allocator.Error!Self {
+            const owned = try list.toOwnedSlice(alloc);
+            return .{ .items = owned };
+        }
+
+        /// Replaces `self.items[index]` with `value` and returns the previous element without
+        /// leaking owned resources. Panics if `index >= self.items.len`.
+        pub fn swap(self: *Self, index: usize, value: T) T {
+            if (index >= self.items.len) @panic("std.zest.OwnedSlice: index out of bounds");
+            const prev = self.items[index];
+            self.items[index] = value;
+            return prev;
         }
 
         pub fn len(self: *const Self) usize {
@@ -964,7 +1413,14 @@ pub fn OwnedSlice(comptime T: type) type {
         }
 
         pub fn deinit(self: *Self, alloc: std.mem.Allocator) void {
-            if (self.items.len > 0) alloc.free(self.items);
+            if (self.items.len > 0) {
+                if (comptime typeRequiresOwnedDeinit(T)) {
+                    for (self.items) |*elem| {
+                        deinitOwned(T, elem, alloc);
+                    }
+                }
+                alloc.free(self.items);
+            }
             self.items = &.{};
         }
     };
@@ -977,6 +1433,269 @@ test "OwnedSlice init, dupe, slice, and deinit" {
     try std.testing.expectEqualSlices(u8, "zest", os.constSlice());
     os.slice()[0] = 'Z';
     try std.testing.expectEqualSlices(u8, "Zest", os.constSlice());
+}
+
+test "Box(Value) init, get, getMut, replace, clone, intoInner, and deinit" {
+    const alloc = std.testing.allocator;
+
+    var b = try Box(u64).init(alloc, 42);
+    defer b.deinit(alloc);
+    try std.testing.expectEqual(@as(u64, 42), b.get().*);
+    b.getMut().* = 99;
+    try std.testing.expectEqual(@as(u64, 99), b.get().*);
+
+    const prev = b.replace(123);
+    try std.testing.expectEqual(@as(u64, 99), prev);
+    try std.testing.expectEqual(@as(u64, 123), b.get().*);
+
+    var cloned = try b.clone(alloc);
+    try std.testing.expectEqual(@as(u64, 123), cloned.get().*);
+    cloned.getMut().* = 456;
+    try std.testing.expectEqual(@as(u64, 123), b.get().*);
+    const inner = cloned.intoInner(alloc);
+    try std.testing.expectEqual(@as(u64, 456), inner);
+
+    // Zero-sized payload works without leaking or panicking.
+    var z = try Box(void).init(alloc, {});
+    z.deinit(alloc);
+}
+
+test "Box(Owner) recursive Node linked list, replace, intoInner, and zero-leak deinit" {
+    const alloc = std.testing.allocator;
+    const Node = struct {
+        val: i32,
+        next: ?Box(@This()) = null,
+    };
+
+    // Build a 4-node chain: 1 -> 2 -> 3 -> 4.
+    const n4 = try Box(Node).init(alloc, .{ .val = 4, .next = null });
+    const n3 = try Box(Node).init(alloc, .{ .val = 3, .next = n4 });
+    const n2 = try Box(Node).init(alloc, .{ .val = 2, .next = n3 });
+    var head = try Box(Node).init(alloc, .{ .val = 1, .next = n2 });
+    defer head.deinit(alloc);
+
+    // Traverse with immutable get().
+    var sum: i32 = 0;
+    var cur: ?*const Box(Node) = &head;
+    while (cur) |node_box| {
+        const node = node_box.get();
+        sum += node.val;
+        cur = if (node.next) |*nxt| nxt else null;
+    }
+    try std.testing.expectEqual(@as(i32, 10), sum);
+
+    // Splice using std.zest.replace on nested optional Box without leaking.
+    const detached = replace(&head.getMut().next, null);
+    try std.testing.expect(head.get().next == null);
+    try std.testing.expect(detached != null);
+    var detached_box = detached.?;
+    try std.testing.expectEqual(@as(i32, 2), detached_box.get().val);
+
+    // Move out via intoInner without destroying children, then destroy child manually.
+    var moved_node = detached_box.intoInner(alloc);
+    try std.testing.expectEqual(@as(i32, 2), moved_node.val);
+    try std.testing.expect(moved_node.next != null);
+    moved_node.next.?.deinit(alloc);
+}
+
+test "Box(OwnedSlice), OwnedSlice(Box), OwnedSlice(?Box), and nested Owner containers" {
+    const alloc = std.testing.allocator;
+
+    // Box(OwnedSlice(u8)) recursive cleanup.
+    {
+        var s = try OwnedSlice(u8).dupe(alloc, "hello");
+        errdefer s.deinit(alloc);
+        var b = try Box(OwnedSlice(u8)).init(alloc, s);
+        defer b.deinit(alloc);
+        try std.testing.expectEqualSlices(u8, "hello", b.get().constSlice());
+        b.getMut().slice()[0] = 'H';
+        try std.testing.expectEqualSlices(u8, "Hello", b.get().constSlice());
+
+        var s2 = try OwnedSlice(u8).dupe(alloc, "world");
+        errdefer s2.deinit(alloc);
+        var old = b.replace(s2);
+        defer old.deinit(alloc);
+        try std.testing.expectEqualSlices(u8, "Hello", old.constSlice());
+        try std.testing.expectEqualSlices(u8, "world", b.get().constSlice());
+    }
+
+    // OwnedSlice(Box(u32)) via fromArrayList + swap + recursive deinit.
+    {
+        var list: std.ArrayList(Box(u32)) = .empty;
+        defer deinitOwnedList(&list, alloc);
+        for (0..3) |i| {
+            var item = try Box(u32).init(alloc, @intCast(i * 10));
+            errdefer item.deinit(alloc);
+            try list.append(alloc, item);
+        }
+        var os = try OwnedSlice(Box(u32)).fromArrayList(alloc, &list);
+        defer os.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 0), list.items.len);
+        try std.testing.expectEqual(@as(usize, 3), os.len());
+        try std.testing.expectEqual(@as(u32, 20), os.constSlice()[2].get().*);
+
+        var repl = try Box(u32).init(alloc, 999);
+        errdefer repl.deinit(alloc);
+        var prev = os.swap(1, repl);
+        defer prev.deinit(alloc);
+        try std.testing.expectEqual(@as(u32, 10), prev.get().*);
+        try std.testing.expectEqual(@as(u32, 999), os.constSlice()[1].get().*);
+    }
+
+    // OwnedSlice(?Box(u32)).init initializes all slots to null and frees populated ones.
+    {
+        var opt_slice = try OwnedSlice(?Box(u32)).init(alloc, 4);
+        defer opt_slice.deinit(alloc);
+        try std.testing.expect(opt_slice.constSlice()[0] == null);
+        var b = try Box(u32).init(alloc, 77);
+        errdefer b.deinit(alloc);
+        const old = opt_slice.swap(2, b);
+        try std.testing.expect(old == null);
+        try std.testing.expectEqual(@as(u32, 77), opt_slice.constSlice()[2].?.get().*);
+    }
+}
+
+test "deinitOwnedList, clearOwnedList, deinitOwnedMap, clearOwnedMap, and OOM safety" {
+    const alloc = std.testing.allocator;
+
+    // ArrayList(ArrayList(Box(u32))) nested teardown + clear.
+    {
+        var outer: std.ArrayList(std.ArrayList(Box(u32))) = .empty;
+        defer deinitOwnedList(&outer, alloc);
+
+        var inner: std.ArrayList(Box(u32)) = .empty;
+        errdefer deinitOwnedList(&inner, alloc);
+        var b1 = try Box(u32).init(alloc, 11);
+        errdefer b1.deinit(alloc);
+        try inner.append(alloc, b1);
+        try outer.append(alloc, inner);
+
+        clearOwnedList(&outer, alloc);
+        try std.testing.expectEqual(@as(usize, 0), outer.items.len);
+
+        var inner2: std.ArrayList(Box(u32)) = .empty;
+        errdefer deinitOwnedList(&inner2, alloc);
+        var b2 = try Box(u32).init(alloc, 22);
+        errdefer b2.deinit(alloc);
+        try inner2.append(alloc, b2);
+        try outer.append(alloc, inner2);
+    }
+
+    // AutoHashMapUnmanaged(u64, Box(OwnedSlice(u8))) and AutoArrayHashMapUnmanaged(u32, Box(u32)).
+    {
+        var map: std.AutoHashMapUnmanaged(u64, Box(OwnedSlice(u8))) = .empty;
+        defer deinitOwnedMap(&map, alloc);
+
+        var s1 = try OwnedSlice(u8).dupe(alloc, "alpha");
+        var b1 = Box(OwnedSlice(u8)).init(alloc, s1) catch |err| {
+            s1.deinit(alloc);
+            return err;
+        };
+        map.putNoClobber(alloc, 1, b1) catch |err| {
+            b1.deinit(alloc);
+            return err;
+        };
+
+        var s2 = try OwnedSlice(u8).dupe(alloc, "beta");
+        var b2 = Box(OwnedSlice(u8)).init(alloc, s2) catch |err| {
+            s2.deinit(alloc);
+            return err;
+        };
+        const displaced = map.fetchPut(alloc, 1, b2) catch |err| {
+            b2.deinit(alloc);
+            return err;
+        };
+        if (displaced) |old_kv| {
+            var old = old_kv;
+            defer old.value.deinit(alloc);
+            try std.testing.expectEqualSlices(u8, "alpha", old.value.get().constSlice());
+        } else {
+            return error.ExpectedExistingEntry;
+        }
+
+        clearOwnedMap(&map, alloc);
+        try std.testing.expectEqual(@as(u32, 0), map.count());
+
+        var arr_map: std.AutoArrayHashMapUnmanaged(u32, Box(u32)) = .empty;
+        defer deinitOwnedMap(&arr_map, alloc);
+        var bx = try Box(u32).init(alloc, 55);
+        errdefer bx.deinit(alloc);
+        try arr_map.putNoClobber(alloc, 7, bx);
+        try std.testing.expectEqual(@as(u32, 55), arr_map.getPtr(7).?.get().*);
+    }
+
+    // OOM check via FailingAllocator: zero leaks and zero double-frees across every failure point.
+    {
+        const runOom = struct {
+            fn f(a: std.mem.Allocator) !void {
+                var list: std.ArrayList(Box(OwnedSlice(u8))) = .empty;
+                defer deinitOwnedList(&list, a);
+                for (0..4) |_| {
+                    var b = blk: {
+                        var s = try OwnedSlice(u8).dupe(a, "oom-check");
+                        errdefer s.deinit(a);
+                        break :blk try Box(OwnedSlice(u8)).init(a, s);
+                    };
+                    errdefer b.deinit(a);
+                    try list.append(a, b);
+                }
+            }
+        }.f;
+        try std.testing.checkAllAllocationFailures(alloc, runOom, .{});
+    }
+}
+
+test "deinitOwned handles error_union payloads and ignores arbitrary user deinit methods" {
+    const alloc = std.testing.allocator;
+
+    // 1. Error-union payloads inside ArrayList and Box must be recursively destroyed (0 leaks).
+    {
+        var list: std.ArrayList(anyerror!Box(u32)) = .empty;
+        defer deinitOwnedList(&list, alloc);
+        var b_ok = try Box(u32).init(alloc, 123);
+        errdefer b_ok.deinit(alloc);
+        try list.append(alloc, b_ok);
+        try list.append(alloc, error.OutOfMemory);
+        try std.testing.expect(typeRequiresOwnedDeinit(anyerror!Box(u32)));
+
+        var b_eu_ok = try Box(anyerror!Box(u32)).init(alloc, try Box(u32).init(alloc, 456));
+        defer b_eu_ok.deinit(alloc);
+        var b_eu_err = try Box(anyerror!Box(u32)).init(alloc, error.OutOfMemory);
+        defer b_eu_err.deinit(alloc);
+    }
+
+    // 2. Arbitrary user `pub fn deinit` must NOT override recursive field teardown (prevents
+    //    no-op user `deinit` from silently leaking inner owned fields).
+    {
+        const Leaky = struct {
+            inner: Box(u32),
+            pub fn deinit(self: *@This()) void {
+                _ = self;
+            }
+        };
+        var b = try Box(Leaky).init(alloc, .{ .inner = try Box(u32).init(alloc, 77) });
+        defer b.deinit(alloc);
+
+        var list: std.ArrayList(Leaky) = .empty;
+        defer deinitOwnedList(&list, alloc);
+        try list.append(alloc, .{ .inner = try Box(u32).init(alloc, 88) });
+    }
+
+    // 3. Value struct with a custom `pub fn deinit` still counts as non-owning so Box.clone works.
+    {
+        const ValWithCustomDeinit = struct {
+            x: u32,
+            pub fn deinit(self: *@This(), tag: u32) void {
+                self.x = tag;
+            }
+        };
+        try std.testing.expect(!typeRequiresOwnedDeinit(ValWithCustomDeinit));
+        var b1 = try Box(ValWithCustomDeinit).init(alloc, .{ .x = 9 });
+        defer b1.deinit(alloc);
+        var b2 = try b1.clone(alloc);
+        defer b2.deinit(alloc);
+        try std.testing.expectEqual(@as(u32, 9), b2.get().x);
+    }
 }
 
 /// Lock-bound mutex owner for Core Zest: data can only be accessed inside `withLock`.
@@ -2859,4 +3578,3 @@ test "zest 50-seed bounded concurrent RPC fan-out pipeline on both Threaded and 
         try std.testing.expectEqual(seed17_time, replay.nowNs());
     }
 }
-

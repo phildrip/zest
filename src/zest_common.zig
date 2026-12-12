@@ -698,6 +698,26 @@ pub fn isStdZestFuture(ty: Type, zcu: *Zcu) bool {
     return std.mem.endsWith(u8, fqn, ")");
 }
 
+/// Returns true if `ty` is `std.zest.Box(...)`.
+/// Uses trailing `)` check so unrelated nested helper structs cannot match.
+pub fn isStdZestBox(ty: Type, zcu: *Zcu) bool {
+    const u = unwrapOptAndErr(ty, zcu);
+    if (!isStdZestStructType(u, zcu, "zest.Box(", .{ .unwrap_opt_err = false })) return false;
+    const ip = &zcu.intern_pool;
+    const fqn = ip.loadStructType(u.toIntern()).fqn.toSlice(ip);
+    return std.mem.endsWith(u8, fqn, ")");
+}
+
+/// Returns true if `ty` is `std.zest.OwnedSlice(...)`.
+/// Uses trailing `)` check so unrelated nested helper structs cannot match.
+pub fn isStdZestOwnedSlice(ty: Type, zcu: *Zcu) bool {
+    const u = unwrapOptAndErr(ty, zcu);
+    if (!isStdZestStructType(u, zcu, "zest.OwnedSlice(", .{ .unwrap_opt_err = false })) return false;
+    const ip = &zcu.intern_pool;
+    const fqn = ip.loadStructType(u.toIntern()).fqn.toSlice(ip);
+    return std.mem.endsWith(u8, fqn, ")");
+}
+
 /// Returns true if `ty` is either `std.Io.Future(...)` or `std.zest.Future(...)`.
 pub fn isAnyFutureType(ty: Type, zcu: *Zcu) bool {
     return isIoFutureType(ty, zcu) or isStdZestFuture(ty, zcu);

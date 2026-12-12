@@ -2482,7 +2482,7 @@ fn infraFzestDiagUxTypeWallHints(_: mem.Allocator, arena: mem.Allocator, io: Io,
             \\
         , true);
         const d = try findDiagWithPrefix(rep, "zest.core.type_wall:");
-        try assertContains(d.message, "requires Value elements (got View)", "tw_container_view");
+        try assertContains(d.message, "requires Value or movable Owner elements (got View)", "tw_container_view");
         try assertContains(d.message, "std.zest.OwnedSlice", "tw_container_view");
         try assertContains(d.message, "index ranges", "tw_container_view");
     }

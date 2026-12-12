@@ -1,0 +1,388 @@
+// EXPECT-OK
+// CHECKS: 14
+// CORE-ONLY
+// PASS: 0
+// DESC: Positive Core Zest tests for std.zest.Box(T), OwnedSlice.dupe, and Owner-element containers (14 cases)
+
+const std = @import("std");
+
+const case_pos_owned_slice_dupe = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var s = std.zest.OwnedSlice(u8).dupe(alloc, "hello zest") catch return;
+        defer s.deinit(alloc);
+        std.mem.doNotOptimizeAway(s.constSlice()[0]);
+        s.slice()[0] = 'H';
+        std.mem.doNotOptimizeAway(s.len());
+    }
+};
+
+const case_pos_box_value_lifecycle = struct {
+    fn peek(b: *const std.zest.Box(u64)) *const u64 {
+        return b.get();
+    }
+
+    fn makeBox(alloc: std.mem.Allocator, v: u64) !std.zest.Box(u64) {
+        return std.zest.Box(u64).init(alloc, v);
+    }
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var b = makeBox(alloc, 42) catch return;
+        defer b.deinit(alloc);
+
+        const r1 = peek(&b);
+        const r2 = b.get();
+        std.mem.doNotOptimizeAway(r1.* + r2.*);
+
+        const m = b.getMut();
+        m.* = 100;
+        std.mem.doNotOptimizeAway(m.*);
+
+        const old = b.replace(200);
+        std.mem.doNotOptimizeAway(old);
+
+        var c = b.clone(alloc) catch return;
+        const inner = c.intoInner(alloc);
+        std.mem.doNotOptimizeAway(inner);
+    }
+};
+
+const case_pos_box_owner_payload = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var s = std.zest.OwnedSlice(u8).dupe(alloc, "boxed") catch return;
+        var b = std.zest.Box(std.zest.OwnedSlice(u8)).init(alloc, s) catch {
+            s.deinit(alloc);
+            return;
+        };
+        defer b.deinit(alloc);
+
+        b.getMut().slice()[0] = 'B';
+        std.mem.doNotOptimizeAway(b.get().constSlice()[0]);
+
+        const s2 = std.zest.OwnedSlice(u8).dupe(alloc, "replaced") catch return;
+        var prev = b.replace(s2);
+        defer prev.deinit(alloc);
+        std.mem.doNotOptimizeAway(prev.constSlice()[0]);
+    }
+};
+
+const case_pos_box_into_inner_owner = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var inner = std.zest.Box(u32).init(alloc, 7) catch return;
+        var outer = std.zest.Box(std.zest.Box(u32)).init(alloc, inner) catch {
+            inner.deinit(alloc);
+            return;
+        };
+        var extracted = outer.intoInner(alloc);
+        defer extracted.deinit(alloc);
+        std.mem.doNotOptimizeAway(extracted.get().*);
+    }
+};
+
+const case_pos_box_recursive_node = struct {
+    const Node = struct {
+        val: i32,
+        next: ?std.zest.Box(Node) = null,
+    };
+
+    fn buildChain(alloc: std.mem.Allocator) !std.zest.Box(Node) {
+        const tail = try std.zest.Box(Node).init(alloc, .{ .val = 3, .next = null });
+        const mid = blk: {
+            var mid_node: Node = .{ .val = 2, .next = tail };
+            errdefer if (mid_node.next) |*n| n.deinit(alloc);
+            break :blk try std.zest.Box(Node).init(alloc, mid_node);
+        };
+        var head_node: Node = .{ .val = 1, .next = mid };
+        errdefer if (head_node.next) |*n| n.deinit(alloc);
+        return std.zest.Box(Node).init(alloc, head_node);
+    }
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var head = buildChain(alloc) catch return;
+        defer head.deinit(alloc);
+
+        std.mem.doNotOptimizeAway(head.get().val);
+        head.getMut().val = 10;
+
+        // Splice out child via std.zest.replace without leaking.
+        const detached = std.zest.replace(&head.getMut().next, null);
+        if (detached) |d_val| {
+            var d = d_val;
+            defer d.deinit(alloc);
+            std.mem.doNotOptimizeAway(d.get().val);
+        }
+    }
+};
+
+const case_pos_arraylist_of_box = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(std.zest.Box(u32)) = .empty;
+        defer std.zest.deinitOwnedList(&list, alloc);
+
+        var b1 = std.zest.Box(u32).init(alloc, 10) catch return;
+        list.append(alloc, b1) catch {
+            b1.deinit(alloc);
+            return;
+        };
+
+        var b2 = std.zest.Box(u32).init(alloc, 20) catch return;
+        list.append(alloc, b2) catch {
+            b2.deinit(alloc);
+            return;
+        };
+
+        // Borrow in place via &list.items[i] and for (list.items) |*item|.
+        var total: u32 = 0;
+        for (list.items) |*item| {
+            item.getMut().* += 1;
+            total += item.get().*;
+        }
+        std.mem.doNotOptimizeAway(total);
+
+        // Replace element in place without leaking.
+        const b3 = std.zest.Box(u32).init(alloc, 99) catch return;
+        var old = std.zest.replace(&list.items[0], b3);
+        old.deinit(alloc);
+
+        // Destructive pop produces tracked Owner.
+        if (list.pop()) |popped_val| {
+            var popped = popped_val;
+            defer popped.deinit(alloc);
+            std.mem.doNotOptimizeAway(popped.get().*);
+        }
+
+        // Destructive swapRemove / orderedRemove produce tracked Owner.
+        if (list.items.len > 0) {
+            var removed = list.swapRemove(0);
+            removed.deinit(alloc);
+        }
+    }
+};
+
+const case_pos_arraylist_of_arraylist = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var outer: std.ArrayList(std.ArrayList(u32)) = .empty;
+        defer std.zest.deinitOwnedList(&outer, alloc);
+
+        var inner: std.ArrayList(u32) = .empty;
+        inner.append(alloc, 7) catch {
+            inner.deinit(alloc);
+            return;
+        };
+        outer.append(alloc, inner) catch {
+            inner.deinit(alloc);
+            return;
+        };
+
+        outer.items[0].append(alloc, 8) catch return;
+        std.mem.doNotOptimizeAway(outer.items[0].items.len);
+        std.zest.clearOwnedList(&outer, alloc);
+    }
+};
+
+const case_pos_owned_slice_of_box = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(std.zest.Box(u32)) = .empty;
+        defer std.zest.deinitOwnedList(&list, alloc);
+
+        var b = std.zest.Box(u32).init(alloc, 5) catch return;
+        list.append(alloc, b) catch {
+            b.deinit(alloc);
+            return;
+        };
+
+        var os = std.zest.OwnedSlice(std.zest.Box(u32)).fromArrayList(alloc, &list) catch return;
+        defer os.deinit(alloc);
+
+        std.mem.doNotOptimizeAway(os.constSlice()[0].get().*);
+
+        const repl = std.zest.Box(u32).init(alloc, 12) catch return;
+        var prev = os.swap(0, repl);
+        prev.deinit(alloc);
+    }
+};
+
+const case_pos_owned_slice_of_opt_box = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var os = std.zest.OwnedSlice(?std.zest.Box(u32)).init(alloc, 3) catch return;
+        defer os.deinit(alloc);
+
+        const b = std.zest.Box(u32).init(alloc, 33) catch return;
+        const old = os.swap(1, b);
+        if (old) |o_val| {
+            var o = o_val;
+            o.deinit(alloc);
+        }
+        if (os.constSlice()[1]) |*slot| {
+            std.mem.doNotOptimizeAway(slot.get().*);
+        }
+    }
+};
+
+const case_pos_hashmap_of_owner = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var map: std.AutoHashMapUnmanaged(u64, std.zest.Box(u32)) = .empty;
+        defer std.zest.deinitOwnedMap(&map, alloc);
+
+        var b1 = std.zest.Box(u32).init(alloc, 11) catch return;
+        map.putNoClobber(alloc, 1, b1) catch {
+            b1.deinit(alloc);
+            return;
+        };
+
+        if (map.getPtr(1)) |bp| {
+            bp.getMut().* += 4;
+            std.mem.doNotOptimizeAway(bp.get().*);
+        }
+
+        var b2 = std.zest.Box(u32).init(alloc, 22) catch return;
+        const displaced = map.fetchPut(alloc, 1, b2) catch {
+            b2.deinit(alloc);
+            return;
+        };
+        if (displaced) |kv_val| {
+            var kv = kv_val;
+            kv.value.deinit(alloc);
+        }
+
+        if (map.fetchRemove(1)) |kv_val| {
+            var kv = kv_val;
+            kv.value.deinit(alloc);
+        }
+    }
+};
+
+const case_pos_array_hashmap_of_owner = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var map: std.AutoArrayHashMapUnmanaged(u32, std.zest.OwnedSlice(u8)) = .empty;
+        defer std.zest.deinitOwnedMap(&map, alloc);
+
+        var s1 = std.zest.OwnedSlice(u8).dupe(alloc, "one") catch return;
+        map.putNoClobber(alloc, 1, s1) catch {
+            s1.deinit(alloc);
+            return;
+        };
+
+        var s2 = std.zest.OwnedSlice(u8).dupe(alloc, "two") catch return;
+        map.putNoClobber(alloc, 2, s2) catch {
+            s2.deinit(alloc);
+            return;
+        };
+
+        for (map.values()) |*v| {
+            std.mem.doNotOptimizeAway(v.len());
+        }
+
+        if (map.fetchSwapRemove(1)) |kv_val| {
+            var kv = kv_val;
+            kv.value.deinit(alloc);
+        }
+
+        if (map.pop()) |kv_val| {
+            var kv = kv_val;
+            kv.value.deinit(alloc);
+        }
+    }
+};
+
+const case_pos_box_arena_and_const_method = struct {
+    const Table = struct {
+        items: std.ArrayList(std.zest.Box(u32)) = .empty,
+
+        fn sumAll(self: *const Table) u32 {
+            var acc: u32 = 0;
+            for (self.items.items) |*b| {
+                acc += b.get().*;
+            }
+            return acc;
+        }
+    };
+
+    pub fn zest_entry() void {
+        const gpa = std.heap.page_allocator;
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const aa = arena.allocator();
+
+        var tbl: Table = .{};
+        defer std.zest.deinitOwnedList(&tbl.items, aa);
+
+        var b = std.zest.Box(u32).init(aa, 77) catch return;
+        tbl.items.append(aa, b) catch {
+            b.deinit(aa);
+            return;
+        };
+        std.mem.doNotOptimizeAway(tbl.sumAll());
+    }
+};
+
+// Positive Finding 11: fallible insert/conversion of an already-empty list or null-field
+// struct must NOT spuriously restore an uninitialized/null owner on OOM.
+const case_pos_empty_and_null_oom_return = struct {
+    const Node = struct {
+        val: i32,
+        next: ?std.zest.Box(Node) = null,
+    };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var empty_list: std.ArrayList(std.zest.Box(u32)) = .empty;
+        var os = std.zest.OwnedSlice(std.zest.Box(u32)).fromArrayList(alloc, &empty_list) catch return;
+        defer os.deinit(alloc);
+
+        const leaf: Node = .{ .val = 42, .next = null };
+        var boxed_leaf = std.zest.Box(Node).init(alloc, leaf) catch return;
+        defer boxed_leaf.deinit(alloc);
+        std.mem.doNotOptimizeAway(boxed_leaf.get().val);
+    }
+};
+
+// Positive Finding 10: std.zest.replace on local struct/optional tracks the newly installed
+// owner and returns the old one cleanly.
+const case_pos_zest_replace_local_struct = struct {
+    const Holder = struct {
+        list: std.ArrayList(u32) = .empty,
+    };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var h: Holder = .{};
+        defer h.list.deinit(alloc);
+
+        var live: std.ArrayList(u32) = .empty;
+        live.append(alloc, 7) catch {
+            live.deinit(alloc);
+            return;
+        };
+        var old = std.zest.replace(&h, .{ .list = live });
+        old.list.deinit(alloc);
+        std.mem.doNotOptimizeAway(h.list.items.len);
+    }
+};
+
+pub fn main() void {
+    case_pos_owned_slice_dupe.zest_entry();
+    case_pos_box_value_lifecycle.zest_entry();
+    case_pos_box_owner_payload.zest_entry();
+    case_pos_box_into_inner_owner.zest_entry();
+    case_pos_box_recursive_node.zest_entry();
+    case_pos_arraylist_of_box.zest_entry();
+    case_pos_arraylist_of_arraylist.zest_entry();
+    case_pos_owned_slice_of_box.zest_entry();
+    case_pos_owned_slice_of_opt_box.zest_entry();
+    case_pos_hashmap_of_owner.zest_entry();
+    case_pos_array_hashmap_of_owner.zest_entry();
+    case_pos_box_arena_and_const_method.zest_entry();
+    case_pos_empty_and_null_oom_return.zest_entry();
+    case_pos_zest_replace_local_struct.zest_entry();
+}

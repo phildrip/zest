@@ -1,0 +1,1304 @@
+// EXPECT-MULTI
+// CORE-ONLY
+// PASS: 0
+// DESC: Negative Core Zest tests for std.zest.Box(T), OwnedSlice.dupe raw_alloc boundary, and Owner-element containers (80 cases)
+
+const std = @import("std");
+
+// 1. Raw allocator.dupe MUST remain rejected even though OwnedSlice.dupe is allowed.
+const case_neg_raw_alloc_dupe_still_rejected = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const s = alloc.dupe(u8, "raw") catch return; //~ ERROR: zest.core.raw_alloc
+        std.mem.doNotOptimizeAway(s[0]);
+    }
+};
+
+// 2. Box(*u32) rejected by Type Wall.
+const case_neg_box_ref_forbidden = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var x: u32 = 1;
+        var b = std.zest.Box(*u32).init(alloc, &x) catch return; //~ ERROR: zest.core.type_wall
+        defer b.deinit(alloc);
+    }
+};
+
+// 3. Box([]const u8) rejected by Type Wall.
+const case_neg_box_slice_forbidden = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var b = std.zest.Box([]const u8).init(alloc, "hi") catch return; //~ ERROR: zest.core.type_wall
+        defer b.deinit(alloc);
+    }
+};
+
+// 4. Box(Mutex) / Box(Scope) / Box(Allocator) rejected by Type Wall (non-movable/capability owners).
+const case_neg_box_mutex_forbidden = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var b = std.zest.Box(std.zest.Mutex(u32)).init(alloc, std.zest.Mutex(u32).init(0)) catch return; //~ ERROR: zest.core.type_wall
+        defer b.deinit(alloc);
+    }
+};
+
+// 5. Recursive struct mixing ?Box(Self) with raw pointer rejected by Type Wall.
+const case_neg_box_recursive_evil_ref = struct {
+    const EvilNode = struct {
+        bad: *u32,
+        next: ?std.zest.Box(EvilNode) = null,
+    };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var x: u32 = 1;
+        var b = std.zest.Box(EvilNode).init(alloc, .{ .bad = &x, .next = null }) catch return; //~ ERROR: zest.core.type_wall
+        defer b.deinit(alloc);
+    }
+};
+
+// 6. Direct .ptr field access on Box forbidden.
+const case_neg_box_direct_ptr_access = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var b = std.zest.Box(u32).init(alloc, 1) catch return;
+        defer b.deinit(alloc);
+        const p = b.ptr; //~ ERROR: zest.core.type_wall
+        std.mem.doNotOptimizeAway(p);
+    }
+};
+
+// 7. Box leak at function exit.
+const case_neg_box_leak = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var b = std.zest.Box(u32).init(alloc, 1) catch return;
+        std.mem.doNotOptimizeAway(b.get().*); //~ ERROR: zest.core.leak
+    }
+};
+
+// 8. Box double-free via deinit twice.
+const case_neg_box_double_free = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var b = std.zest.Box(u32).init(alloc, 1) catch return;
+        b.deinit(alloc);
+        b.deinit(alloc); //~ ERROR: zest.core.double_free
+    }
+};
+
+// 9. Box deinit after intoInner is double-free.
+const case_neg_box_deinit_after_into_inner = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var b = std.zest.Box(u32).init(alloc, 1) catch return;
+        const v = b.intoInner(alloc);
+        std.mem.doNotOptimizeAway(v);
+        b.deinit(alloc); //~ ERROR: zest.core.double_free
+    }
+};
+
+// 10. Box UAF: reading get() ref after deinit / intoInner.
+const case_neg_box_uaf_after_deinit = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var b = std.zest.Box(u32).init(alloc, 42) catch return;
+        const r = b.get();
+        b.deinit(alloc); //~ ERROR: zest.core.alias_conflict
+        std.mem.doNotOptimizeAway(r.*);
+    }
+};
+
+// 11. Box aliasing: getMut() while get() is live.
+const case_neg_box_alias_get_and_getmut = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var b = std.zest.Box(u32).init(alloc, 42) catch return;
+        defer b.deinit(alloc);
+        const r = b.get();
+        const m = b.getMut(); //~ ERROR: zest.core.alias_conflict
+        m.* = 99;
+        std.mem.doNotOptimizeAway(r.*);
+    }
+};
+
+// 12. Box aliasing: replace() while get() is live.
+const case_neg_box_alias_replace_while_borrowed = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var b = std.zest.Box(u32).init(alloc, 42) catch return;
+        defer b.deinit(alloc);
+        const r = b.get();
+        _ = b.replace(99); //~ ERROR: zest.core.alias_conflict
+        std.mem.doNotOptimizeAway(r.*);
+    }
+};
+
+// 13. Box dangling return of local box.get() (rejected by defer borrow conflict / dangling return).
+const case_neg_box_dangling_return = struct {
+    fn bad() *const u32 {
+        const alloc = std.heap.page_allocator;
+        var b = std.zest.Box(u32).init(alloc, 42) catch unreachable;
+        defer b.deinit(alloc); //~ ERROR: zest.core.alias_conflict
+        return b.get();
+    }
+
+    pub fn zest_entry() void {
+        _ = bad();
+    }
+};
+
+// 14. Box(Owner).replace discarding old Owner leaks.
+const case_neg_box_replace_discard_owner_leak = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var s1 = std.zest.OwnedSlice(u8).dupe(alloc, "a") catch return;
+        var b = std.zest.Box(std.zest.OwnedSlice(u8)).init(alloc, s1) catch {
+            s1.deinit(alloc);
+            return;
+        };
+        defer b.deinit(alloc); //~ ERROR: zest.core.leak
+        const s2 = std.zest.OwnedSlice(u8).dupe(alloc, "b") catch return;
+        _ = b.replace(s2);
+    }
+};
+
+// 15. Box(Owner).intoInner discarding Owner leaks.
+const case_neg_box_into_inner_discard_owner_leak = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var inner = std.zest.Box(u32).init(alloc, 1) catch return;
+        var outer = std.zest.Box(std.zest.Box(u32)).init(alloc, inner) catch {
+            inner.deinit(alloc);
+            return;
+        };
+        _ = outer.intoInner(alloc); //~ ERROR: zest.core.leak
+    }
+};
+
+// 16. Box(Owner).init OOM without errdefer leaks payload.
+const case_neg_box_init_oom_leak = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const s = std.zest.OwnedSlice(u8).dupe(alloc, "oom") catch return;
+        var b = std.zest.Box(std.zest.OwnedSlice(u8)).init(alloc, s) catch return; //~ ERROR: zest.core.leak
+        b.deinit(alloc);
+    }
+};
+
+// 17. Box(Owner).getMut().deinit(alloc) leaves dangling inner Owner -> double_free.
+const case_neg_box_inner_deinit_double_free = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var s = std.zest.OwnedSlice(u8).dupe(alloc, "hi") catch return;
+        var b = std.zest.Box(std.zest.OwnedSlice(u8)).init(alloc, s) catch {
+            s.deinit(alloc);
+            return;
+        };
+        defer b.deinit(alloc);
+        b.getMut().deinit(alloc); //~ ERROR: zest.core.double_free
+    }
+};
+
+// 18. Box(Owner).getMut().* = other overwrites live inner Owner -> leak.
+const case_neg_box_inner_overwrite_leak = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var s1 = std.zest.OwnedSlice(u8).dupe(alloc, "a") catch return;
+        var b = std.zest.Box(std.zest.OwnedSlice(u8)).init(alloc, s1) catch {
+            s1.deinit(alloc);
+            return;
+        };
+        defer b.deinit(alloc);
+        const s2 = std.zest.OwnedSlice(u8).dupe(alloc, "b") catch return;
+        b.getMut().* = s2; //~ ERROR: zest.core.leak
+    }
+};
+
+// 19. Copying Owner out of Box via box.get().* -> use_after_move.
+const case_neg_box_copy_out_owner = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var s = std.zest.OwnedSlice(u8).dupe(alloc, "a") catch return;
+        var b = std.zest.Box(std.zest.OwnedSlice(u8)).init(alloc, s) catch {
+            s.deinit(alloc);
+            return;
+        };
+        defer b.deinit(alloc);
+        var stolen = b.get().*; //~ ERROR: zest.core.use_after_move
+        stolen.deinit(alloc);
+    }
+};
+
+// 20. ArrayList(Owner): raw list.deinit(alloc) leaks elements.
+const case_neg_list_owner_raw_deinit_leak = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(std.zest.Box(u32)) = .empty;
+        defer list.deinit(alloc); //~ ERROR: zest.core.leak
+        var b = std.zest.Box(u32).init(alloc, 1) catch return;
+        list.append(alloc, b) catch {
+            b.deinit(alloc);
+            return;
+        };
+    }
+};
+
+// 21. ArrayList(Owner): use/deinit element after append consumes it.
+const case_neg_list_owner_use_after_append = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(std.zest.Box(u32)) = .empty;
+        defer std.zest.deinitOwnedList(&list, alloc);
+        var b = std.zest.Box(u32).init(alloc, 1) catch return;
+        list.append(alloc, b) catch {
+            b.deinit(alloc);
+            return;
+        };
+        std.mem.doNotOptimizeAway(b.get().*); //~ ERROR: zest.core.use_after_move
+    }
+};
+
+// 22. ArrayList(Owner): append OOM without freeing element leaks.
+const case_neg_list_owner_append_oom_leak = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(std.zest.Box(u32)) = .empty;
+        defer std.zest.deinitOwnedList(&list, alloc); //~ ERROR: zest.core.leak
+        const b = std.zest.Box(u32).init(alloc, 1) catch return;
+        list.append(alloc, b) catch return;
+    }
+};
+
+// 23. ArrayList(Owner): silent copy-out via list.items[0].
+const case_neg_list_owner_copy_out = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(std.zest.Box(u32)) = .empty;
+        defer std.zest.deinitOwnedList(&list, alloc);
+        var b = std.zest.Box(u32).init(alloc, 1) catch return;
+        list.append(alloc, b) catch {
+            b.deinit(alloc);
+            return;
+        };
+        var stolen = list.items[0]; //~ ERROR: zest.core.use_after_move
+        stolen.deinit(alloc);
+    }
+};
+
+// 24. ArrayList(Owner): silent overwrite via list.items[0] = new_box.
+const case_neg_list_owner_overwrite_leak = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(std.zest.Box(u32)) = .empty;
+        defer std.zest.deinitOwnedList(&list, alloc);
+        var b1 = std.zest.Box(u32).init(alloc, 1) catch return;
+        list.append(alloc, b1) catch {
+            b1.deinit(alloc);
+            return;
+        };
+        const b2 = std.zest.Box(u32).init(alloc, 2) catch return;
+        list.items[0] = b2; //~ ERROR: zest.core.leak
+    }
+};
+
+// 25. ArrayList(Owner): destroying element in-place via list.items[0].deinit(alloc).
+const case_neg_list_owner_elem_deinit = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(std.zest.Box(u32)) = .empty;
+        defer std.zest.deinitOwnedList(&list, alloc);
+        var b = std.zest.Box(u32).init(alloc, 1) catch return;
+        list.append(alloc, b) catch {
+            b.deinit(alloc);
+            return;
+        };
+        list.items[0].deinit(alloc); //~ ERROR: zest.core.double_free
+    }
+};
+
+// 26. ArrayList(Owner): discarding list.pop() leaks Owner.
+const case_neg_list_owner_discard_pop = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(std.zest.Box(u32)) = .empty;
+        defer std.zest.deinitOwnedList(&list, alloc); //~ ERROR: zest.core.leak
+        var b = std.zest.Box(u32).init(alloc, 1) catch return;
+        list.append(alloc, b) catch {
+            b.deinit(alloc);
+            return;
+        };
+        _ = list.pop();
+    }
+};
+
+// 27. ArrayList(Owner): shallow clone forbidden.
+const case_neg_list_owner_clone = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(std.zest.Box(u32)) = .empty;
+        defer std.zest.deinitOwnedList(&list, alloc);
+        var dup = list.clone(alloc) catch return; //~ ERROR: zest.core.use_after_move
+        std.zest.deinitOwnedList(&dup, alloc);
+    }
+};
+
+// 28. ArrayList(Owner): appending while borrowing &list.items[0] -> alias_conflict.
+const case_neg_list_owner_reallocate_while_borrowed = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(std.zest.Box(u32)) = .empty;
+        defer std.zest.deinitOwnedList(&list, alloc);
+        var b1 = std.zest.Box(u32).init(alloc, 1) catch return;
+        list.append(alloc, b1) catch {
+            b1.deinit(alloc);
+            return;
+        };
+        const r = list.items[0].get();
+        var b2 = std.zest.Box(u32).init(alloc, 2) catch return;
+        list.append(alloc, b2) catch { //~ ERROR: zest.core.alias_conflict
+            b2.deinit(alloc);
+            return;
+        };
+        std.mem.doNotOptimizeAway(r.*);
+    }
+};
+
+// 29. HashMap(u64, Owner): plain put() forbidden (would silently clobber/leak existing value).
+const case_neg_map_owner_plain_put = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var map: std.AutoHashMapUnmanaged(u64, std.zest.Box(u32)) = .empty;
+        defer std.zest.deinitOwnedMap(&map, alloc);
+        var b = std.zest.Box(u32).init(alloc, 1) catch return;
+        map.put(alloc, 1, b) catch { //~ ERROR: zest.core.leak
+            b.deinit(alloc);
+            return;
+        };
+    }
+};
+
+// 30. HashMap(u64, Owner): get() forbidden (would copy Owner out of map).
+const case_neg_map_owner_get_copy = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var map: std.AutoHashMapUnmanaged(u64, std.zest.Box(u32)) = .empty;
+        defer std.zest.deinitOwnedMap(&map, alloc);
+        var b = std.zest.Box(u32).init(alloc, 1) catch return;
+        map.putNoClobber(alloc, 1, b) catch {
+            b.deinit(alloc);
+            return;
+        };
+        if (map.get(1)) |copied| { //~ ERROR: zest.core.use_after_move
+            var c = copied;
+            c.deinit(alloc);
+        }
+    }
+};
+
+// 31. HashMap(u64, Owner): raw map.deinit(alloc) leaks owned values.
+const case_neg_map_owner_raw_deinit = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var map: std.AutoHashMapUnmanaged(u64, std.zest.Box(u32)) = .empty;
+        defer map.deinit(alloc); //~ ERROR: zest.core.leak
+        var b = std.zest.Box(u32).init(alloc, 1) catch return;
+        map.putNoClobber(alloc, 1, b) catch {
+            b.deinit(alloc);
+            return;
+        };
+    }
+};
+
+// 32. StringHashMap(Owner) still rejected because []const u8 keys are borrowed Refs.
+const case_neg_string_hashmap_owner_key_forbidden = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var map: std.StringHashMapUnmanaged(std.zest.Box(u32)) = .empty; //~ ERROR: zest.core.type_wall
+        defer std.zest.deinitOwnedMap(&map, alloc);
+    }
+};
+
+// 33. Box allocated from local ArenaAllocator cannot outlive arena.deinit().
+const case_neg_box_arena_uaf = struct {
+    pub fn zest_entry() void {
+        const gpa = std.heap.page_allocator;
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        const aa = arena.allocator();
+        var b = std.zest.Box(u32).init(aa, 9) catch {
+            arena.deinit();
+            return;
+        };
+        arena.deinit(); //~ ERROR: zest.core.alias_conflict
+        std.mem.doNotOptimizeAway(b.get().*);
+        b.deinit(aa);
+    }
+};
+
+// 34. ArrayList(Owner): resize forbidden (would create uninitialized Owner slots).
+const case_neg_list_owner_resize = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(std.zest.Box(u32)) = .empty;
+        defer std.zest.deinitOwnedList(&list, alloc);
+        list.resize(alloc, 4) catch return; //~ ERROR: zest.core.unsupported_op
+    }
+};
+
+// 35. ArrayList(Owner): addOne forbidden (would expose uninitialized Owner slot).
+const case_neg_list_owner_add_one = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(std.zest.Box(u32)) = .empty;
+        defer std.zest.deinitOwnedList(&list, alloc);
+        const slot = list.addOne(alloc) catch return; //~ ERROR: zest.core.unsupported_op
+        std.mem.doNotOptimizeAway(slot);
+    }
+};
+
+// 36. HashMap(u64, Owner): getOrPut forbidden (would expose uninitialized Owner value slot).
+const case_neg_map_owner_get_or_put = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var map: std.AutoHashMapUnmanaged(u64, std.zest.Box(u32)) = .empty;
+        defer std.zest.deinitOwnedMap(&map, alloc);
+        const gop = map.getOrPut(alloc, 1) catch return; //~ ERROR: zest.core.unsupported_op
+        std.mem.doNotOptimizeAway(gop.found_existing);
+    }
+};
+
+// 37. OwnedSlice(Owner): dupe forbidden (would shallow-copy Owner elements).
+const case_neg_owned_slice_owner_dupe = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(std.zest.Box(u32)) = .empty;
+        defer std.zest.deinitOwnedList(&list, alloc);
+        var dup = std.zest.OwnedSlice(std.zest.Box(u32)).dupe(alloc, list.items) catch return; //~ ERROR: zest.core.use_after_move
+        dup.deinit(alloc);
+    }
+};
+
+// 38. OwnedSlice(NonOptOwner): init forbidden (would allocate uninitialized Owner slots).
+const case_neg_owned_slice_owner_init = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var os = std.zest.OwnedSlice(std.zest.Box(u32)).init(alloc, 4) catch return; //~ ERROR: zest.core.unsupported_op
+        os.deinit(alloc);
+    }
+};
+
+// 39. HashMap(u64, Owner): discarding fetchRemove leaks removed Owner.
+const case_neg_map_owner_discard_fetch_remove = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var map: std.AutoHashMapUnmanaged(u64, std.zest.Box(u32)) = .empty;
+        defer std.zest.deinitOwnedMap(&map, alloc); //~ ERROR: zest.core.leak
+        var b = std.zest.Box(u32).init(alloc, 1) catch return;
+        map.putNoClobber(alloc, 1, b) catch {
+            b.deinit(alloc);
+            return;
+        };
+        _ = map.fetchRemove(1);
+    }
+};
+
+// 40. HashMap(u64, Owner): inserting while holding getPtr borrow -> alias_conflict.
+const case_neg_map_owner_rehash_while_borrowed = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var map: std.AutoHashMapUnmanaged(u64, std.zest.Box(u32)) = .empty;
+        defer std.zest.deinitOwnedMap(&map, alloc);
+        var b1 = std.zest.Box(u32).init(alloc, 1) catch return;
+        map.putNoClobber(alloc, 1, b1) catch {
+            b1.deinit(alloc);
+            return;
+        };
+        const p = map.getPtr(1).?;
+        var b2 = std.zest.Box(u32).init(alloc, 2) catch return;
+        map.putNoClobber(alloc, 2, b2) catch { //~ ERROR: zest.core.alias_conflict
+            b2.deinit(alloc);
+            return;
+        };
+        std.mem.doNotOptimizeAway(p.get().*);
+    }
+};
+
+// 41. Returning fallible Box(Node).init(alloc, head_node) directly without errdefer leaks on OOM.
+const case_neg_box_return_oom_leak = struct {
+    const Node = struct {
+        val: i32,
+        next: ?std.zest.Box(Node) = null,
+    };
+
+    fn badBuild(alloc: std.mem.Allocator) !std.zest.Box(Node) {
+        const tail = try std.zest.Box(Node).init(alloc, .{ .val = 2, .next = null });
+        const head_node: Node = .{ .val = 1, .next = tail };
+        return std.zest.Box(Node).init(alloc, head_node); //~ ERROR: zest.core.leak
+    }
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        if (badBuild(alloc)) |b| {
+            var x = b;
+            x.deinit(alloc);
+        } else |_| {}
+    }
+};
+
+// --- Neon Round 1 Red-Team Regression Tests (Findings 1-7, 10, 11) ---
+
+// 42. [F1] Direct mutation of ArrayList.items.len silently leaks/corrupts container.
+const case_neg_r1_list_items_len_mut = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(std.zest.Box(u32)) = .empty;
+        defer std.zest.deinitOwnedList(&list, alloc);
+        var b = std.zest.Box(u32).init(alloc, 1) catch return;
+        list.append(alloc, b) catch {
+            b.deinit(alloc);
+            return;
+        };
+        list.items.len = 0; //~ ERROR: zest.core.const_interior_mut
+    }
+};
+
+// 43. [F1] Direct mutation of ArrayList.capacity.
+const case_neg_r1_list_capacity_mut = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(u32) = .empty;
+        defer list.deinit(alloc);
+        list.append(alloc, 1) catch return;
+        list.capacity = 0; //~ ERROR: zest.core.const_interior_mut
+    }
+};
+
+// 44. [F1] Taking mutable pointer &list.items.len and passing to helper.
+const case_neg_r1_list_items_len_ptr_mut = struct {
+    fn zero(p: *usize) void {
+        p.* = 0;
+    }
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(std.zest.Box(u32)) = .empty;
+        defer std.zest.deinitOwnedList(&list, alloc);
+        var b = std.zest.Box(u32).init(alloc, 1) catch return;
+        list.append(alloc, b) catch {
+            b.deinit(alloc);
+            return;
+        };
+        zero(&list.items.len); //~ ERROR: zest.core.const_interior_mut
+    }
+};
+
+// 45. [F1] Direct mutation of OwnedSlice.items.len.
+const case_neg_r1_owned_slice_len_mut = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var os = std.zest.OwnedSlice(?std.zest.Box(u32)).init(alloc, 2) catch return;
+        defer os.deinit(alloc);
+        os.items.len = 0; //~ ERROR: zest.core.const_interior_mut
+    }
+};
+
+// 46. [F1] Direct access/mutation of HashMap internal field `size`.
+const case_neg_r1_hashmap_size_mut = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var map: std.AutoHashMapUnmanaged(u64, std.zest.Box(u32)) = .empty;
+        defer std.zest.deinitOwnedMap(&map, alloc);
+        var b = std.zest.Box(u32).init(alloc, 1) catch return;
+        map.putNoClobber(alloc, 1, b) catch {
+            b.deinit(alloc);
+            return;
+        };
+        map.size = 0; //~ ERROR: zest.core.type_wall
+    }
+};
+
+// 47. [F2] Copying affine Owner field out of SSA struct (`agg_field_val`).
+const case_neg_r1_agg_field_val_dup = struct {
+    const Pair = struct { a: std.zest.Box(u32), x: u32 };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const b = std.zest.Box(u32).init(alloc, 1) catch return;
+        const p: Pair = .{ .a = b, .x = 1 };
+        var copy1 = p.a;
+        var holder = p; //~ ERROR: zest.core.use_after_move
+        copy1.deinit(alloc);
+        holder.a.deinit(alloc);
+    }
+};
+
+// 48. [F2] Copying affine Owner out of SSA array (`array_elem_val`).
+const case_neg_r1_array_elem_val_dup = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const b1 = std.zest.Box(u32).init(alloc, 1) catch return;
+        const b2 = std.zest.Box(u32).init(alloc, 2) catch {
+            var tmp = b1;
+            tmp.deinit(alloc);
+            return;
+        };
+        const arr: [2]std.zest.Box(u32) = .{ b1, b2 };
+        var c1 = arr[0];
+        var rest = arr; //~ ERROR: zest.core.use_after_move
+        c1.deinit(alloc);
+        rest[0].deinit(alloc);
+        rest[1].deinit(alloc);
+    }
+};
+
+// 49. [F2] Copying affine Owner out of HashMap.fetchRemove KV SSA result.
+const case_neg_r1_kv_agg_field_val_dup = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var map: std.AutoHashMapUnmanaged(u64, std.zest.Box(u32)) = .empty;
+        defer std.zest.deinitOwnedMap(&map, alloc);
+        var b = std.zest.Box(u32).init(alloc, 1) catch return;
+        map.putNoClobber(alloc, 1, b) catch {
+            b.deinit(alloc);
+            return;
+        };
+        if (map.fetchRemove(1)) |kv| {
+            var c1 = kv.value;
+            var c2 = kv; //~ ERROR: zest.core.use_after_move
+            c1.deinit(alloc);
+            c2.value.deinit(alloc);
+        }
+    }
+};
+
+// 50. [F3] Spilled pointer &list.items[0] overwriting Owner element leaks old Box.
+const case_neg_r1_spilled_list_elem_ptr_overwrite = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(std.zest.Box(u32)) = .empty;
+        defer std.zest.deinitOwnedList(&list, alloc);
+        var b1 = std.zest.Box(u32).init(alloc, 1) catch return;
+        list.append(alloc, b1) catch {
+            b1.deinit(alloc);
+            return;
+        };
+        const b2 = std.zest.Box(u32).init(alloc, 2) catch return;
+        const p: *std.zest.Box(u32) = &list.items[0];
+        p.* = b2; //~ ERROR: zest.core.leak
+    }
+};
+
+// 51. [F3] Large array (> 64 elements) of ?Box overwriting slot leaks old Box.
+const case_neg_r1_large_array_owner_overwrite = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var arr: [65]?std.zest.Box(u32) = @splat(null);
+        defer std.zest.deinitOwned([65]?std.zest.Box(u32), &arr, alloc);
+        const b1 = std.zest.Box(u32).init(alloc, 1) catch return;
+        arr[0] = b1; //~ ERROR: zest.core.leak
+    }
+};
+
+// 52. [F4] HashMap.getEntry().value_ptr.deinit must be rejected as double_free.
+const case_neg_r1_hashmap_iterator_value_deinit = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var map: std.AutoHashMapUnmanaged(u64, std.zest.Box(u32)) = .empty;
+        defer std.zest.deinitOwnedMap(&map, alloc);
+        var b = std.zest.Box(u32).init(alloc, 1) catch return;
+        map.putNoClobber(alloc, 1, b) catch {
+            b.deinit(alloc);
+            return;
+        };
+        if (map.getEntry(1)) |entry| {
+            const vp = entry.value_ptr;
+            vp.deinit(alloc); //~ ERROR: zest.core.double_free
+        }
+    }
+};
+
+// 53. [F5] ArrayList(Owner).expandToCapacity exposes uninitialized Owner slots.
+const case_neg_r1_list_expand_to_capacity = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(std.zest.Box(u32)) = .empty;
+        defer std.zest.deinitOwnedList(&list, alloc);
+        list.ensureTotalCapacity(alloc, 4) catch return;
+        list.expandToCapacity(); //~ ERROR: zest.core.unsupported_op
+    }
+};
+
+// 54. [F5] ArrayHashMap(u32, Owner).shrinkAndFree leaks truncated Owner values.
+const case_neg_r1_array_hashmap_shrink_and_free = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var map: std.AutoArrayHashMapUnmanaged(u32, std.zest.Box(u32)) = .empty;
+        defer std.zest.deinitOwnedMap(&map, alloc);
+        var b = std.zest.Box(u32).init(alloc, 1) catch return;
+        map.putNoClobber(alloc, 1, b) catch {
+            b.deinit(alloc);
+            return;
+        };
+        map.shrinkAndFree(alloc, 0); //~ ERROR: zest.core.leak
+    }
+};
+
+// 55. [F5] ArrayHashMap(u32, Owner).reinit leaks/shallow-copies Owner values.
+const case_neg_r1_array_hashmap_reinit = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var map: std.AutoArrayHashMapUnmanaged(u32, std.zest.Box(u32)) = .empty;
+        defer std.zest.deinitOwnedMap(&map, alloc);
+        var b = std.zest.Box(u32).init(alloc, 1) catch return;
+        map.putNoClobber(alloc, 1, b) catch {
+            b.deinit(alloc);
+            return;
+        };
+        map.reinit(alloc, &.{}, &.{}) catch return; //~ ERROR: zest.core.leak
+    }
+};
+
+// 56. [F6] std.mem.copyForwards on []Box(u32) duplicates affine Owners.
+const case_neg_r1_mem_copy_forwards_owner = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(std.zest.Box(u32)) = .empty;
+        defer std.zest.deinitOwnedList(&list, alloc);
+        var b1 = std.zest.Box(u32).init(alloc, 1) catch return;
+        list.append(alloc, b1) catch {
+            b1.deinit(alloc);
+            return;
+        };
+        var b2 = std.zest.Box(u32).init(alloc, 2) catch return;
+        list.append(alloc, b2) catch {
+            b2.deinit(alloc);
+            return;
+        };
+        std.mem.copyForwards(std.zest.Box(u32), list.items[0..1], list.items[1..2]); //~ ERROR: zest.core.unsupported_op
+    }
+};
+
+// 57. [F6] std.mem.zeroes(Box(u32)) forges null Box.
+const case_neg_r1_mem_zeroes_box = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var b = std.mem.zeroes(std.zest.Box(u32)); //~ ERROR: zest.raw.ptr_cast
+        b.deinit(alloc);
+    }
+};
+
+// 58. [F6] std.mem.bytesToValue(Box(u32), ...) forges arbitrary heap pointer.
+const case_neg_r1_mem_bytes_to_value_box = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const raw: [@sizeOf(std.zest.Box(u32))]u8 = @splat(0);
+        var b = std.mem.bytesToValue(std.zest.Box(u32), &raw); //~ ERROR: zest.raw.ptr_cast
+        b.deinit(alloc);
+    }
+};
+
+// 59. [F6] std.mem.asBytes(&box) exposes raw pointer bytes of an Owner.
+const case_neg_r1_mem_as_bytes_box = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var b = std.zest.Box(u32).init(alloc, 5) catch return;
+        defer b.deinit(alloc);
+        const raw = std.mem.asBytes(&b); //~ ERROR: zest.raw.ptr_cast
+        std.mem.doNotOptimizeAway(raw);
+    }
+};
+
+// 60. [F7] std.zest.deinitOwned on Future must be rejected (would be a no-op).
+const case_neg_r1_deinit_owned_future = struct {
+    fn worker() u32 {
+        return 7;
+    }
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var sim = std.zest.SimIo.init(alloc, .{});
+        defer sim.deinit();
+        var fut = std.zest.async(sim.io(), worker, .{});
+        std.zest.deinitOwned(@TypeOf(fut), &fut, alloc); //~ ERROR: zest.core.unsupported_op
+    }
+};
+
+// 61. [F10] std.zest.replace(&local_struct, live_owner) must track newly installed sub-owner.
+const case_neg_r1_zest_replace_local_struct_leak = struct {
+    const Holder = struct {
+        list: std.ArrayList(u32) = .empty,
+    };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var h: Holder = .{};
+        var live: std.ArrayList(u32) = .empty;
+        live.append(alloc, 9) catch {
+            live.deinit(alloc);
+            return;
+        };
+        var old = std.zest.replace(&h, .{ .list = live });
+        old.list.deinit(alloc); //~ ERROR: zest.core.leak
+    }
+};
+
+// 62. [F11] SRET return of OwnedSlice.fromArrayList without errdefer leaks list on OOM.
+const case_neg_r1_sret_from_array_list_oom_leak = struct {
+    fn badConvert(alloc: std.mem.Allocator) !std.zest.OwnedSlice(std.zest.Box(u32)) {
+        var list: std.ArrayList(std.zest.Box(u32)) = .empty;
+        var b = try std.zest.Box(u32).init(alloc, 1);
+        list.append(alloc, b) catch |err| {
+            b.deinit(alloc);
+            return err;
+        };
+        return std.zest.OwnedSlice(std.zest.Box(u32)).fromArrayList(alloc, &list); //~ ERROR: zest.core.leak
+    }
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        if (badConvert(alloc)) |os_val| {
+            var os = os_val;
+            os.deinit(alloc);
+        } else |_| {}
+    }
+};
+
+// 63. [F11] Spilled error union from list.append handled later still catches OOM leak.
+const case_neg_r1_spilled_err_union_oom_leak = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(std.zest.Box(u32)) = .empty;
+        defer std.zest.deinitOwnedList(&list, alloc); //~ ERROR: zest.core.leak
+        const b = std.zest.Box(u32).init(alloc, 1) catch return;
+        var res: std.mem.Allocator.Error!void = list.append(alloc, b);
+        var cond: bool = false;
+        std.mem.doNotOptimizeAway(&cond);
+        if (cond) res = {};
+        res catch return;
+    }
+};
+
+// 64. [F6] std.mem.reverse on []Box(u32) rejected as unsupported_op.
+const case_neg_r1_mem_reverse_owner = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(std.zest.Box(u32)) = .empty;
+        defer std.zest.deinitOwnedList(&list, alloc);
+        var b = std.zest.Box(u32).init(alloc, 1) catch return;
+        list.append(alloc, b) catch {
+            b.deinit(alloc);
+            return;
+        };
+        std.mem.reverse(std.zest.Box(u32), list.items); //~ ERROR: zest.core.unsupported_op
+    }
+};
+
+// 65. [F2] Double-consuming an SSA Box value (`var c1 = b; var c2 = b;`) rejected as use_after_move.
+const case_neg_r1_ssa_owner_double_move = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const b = std.zest.Box(u32).init(alloc, 9) catch return;
+        var c1 = b;
+        var c2 = b; //~ ERROR: zest.core.use_after_move
+        c1.deinit(alloc);
+        c2.deinit(alloc);
+    }
+};
+
+// 66. [F2] Double-consuming a by-value Owner parameter rejected as use_after_move.
+const case_neg_r1_by_val_param_double_move = struct {
+    fn steal(alloc: std.mem.Allocator, b: std.zest.Box(u32)) void {
+        var c1 = b;
+        var c2 = b; //~ ERROR: zest.core.use_after_move
+        c1.deinit(alloc);
+        c2.deinit(alloc);
+    }
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const b = std.zest.Box(u32).init(alloc, 9) catch return;
+        steal(alloc, b);
+    }
+};
+
+// 67. [F11] Block-wrapped error union from list.append still catches OOM leak.
+const case_neg_r1_block_err_union_oom_leak = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(std.zest.Box(u32)) = .empty;
+        defer std.zest.deinitOwnedList(&list, alloc); //~ ERROR: zest.core.leak
+        const b = std.zest.Box(u32).init(alloc, 1) catch return;
+        const res = blk: {
+            break :blk list.append(alloc, b);
+        };
+        res catch return;
+    }
+};
+
+// --- Neon Round 2 Red-Team Regression Tests (Findings R2-1 through R2-5) ---
+
+// 68. [R2-1a] View-holder/iterator derived Entry value_ptr.deinit -> double_free.
+const case_neg_r2_view_holder_entry_deinit = struct {
+    const Entry = struct { value_ptr: *std.zest.Box(u32) };
+    const Holder = struct {
+        map: *std.AutoHashMapUnmanaged(u64, std.zest.Box(u32)),
+        fn next(self: @This()) ?Entry {
+            if (self.map.getPtr(1)) |vp| return .{ .value_ptr = vp };
+            return null;
+        }
+    };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var map: std.AutoHashMapUnmanaged(u64, std.zest.Box(u32)) = .empty;
+        defer std.zest.deinitOwnedMap(&map, alloc);
+        var b = std.zest.Box(u32).init(alloc, 1) catch return;
+        map.putNoClobber(alloc, 1, b) catch {
+            b.deinit(alloc);
+            return;
+        };
+        const it: Holder = .{ .map = &map };
+        if (it.next()) |entry| {
+            entry.value_ptr.deinit(alloc); //~ ERROR: zest.core.double_free
+        }
+    }
+};
+
+// 69. [R2-1b] View-holder/iterator derived Entry value_ptr.* = b2 -> overwrite leak.
+const case_neg_r2_view_holder_entry_overwrite = struct {
+    const Entry = struct { value_ptr: *std.zest.Box(u32) };
+    const Holder = struct {
+        map: *std.AutoHashMapUnmanaged(u64, std.zest.Box(u32)),
+        fn next(self: @This()) ?Entry {
+            if (self.map.getPtr(1)) |vp| return .{ .value_ptr = vp };
+            return null;
+        }
+    };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var map: std.AutoHashMapUnmanaged(u64, std.zest.Box(u32)) = .empty;
+        defer std.zest.deinitOwnedMap(&map, alloc);
+        var b1 = std.zest.Box(u32).init(alloc, 1) catch return;
+        map.putNoClobber(alloc, 1, b1) catch {
+            b1.deinit(alloc);
+            return;
+        };
+        const b2 = std.zest.Box(u32).init(alloc, 2) catch return;
+        const it: Holder = .{ .map = &map };
+        if (it.next()) |entry| {
+            entry.value_ptr.* = b2; //~ ERROR: zest.core.leak
+        } else {
+            var tmp = b2;
+            tmp.deinit(alloc);
+        }
+    }
+};
+
+// 70. [R2-1c] View-holder/iterator derived Entry live across map.putNoClobber rehash -> alias_conflict.
+const case_neg_r2_view_holder_entry_rehash_uaf = struct {
+    const Entry = struct { value_ptr: *std.zest.Box(u32) };
+    const Holder = struct {
+        map: *std.AutoHashMapUnmanaged(u64, std.zest.Box(u32)),
+        fn next(self: @This()) ?Entry {
+            if (self.map.getPtr(1)) |vp| return .{ .value_ptr = vp };
+            return null;
+        }
+    };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var map: std.AutoHashMapUnmanaged(u64, std.zest.Box(u32)) = .empty;
+        defer std.zest.deinitOwnedMap(&map, alloc);
+        var b1 = std.zest.Box(u32).init(alloc, 1) catch return;
+        map.putNoClobber(alloc, 1, b1) catch {
+            b1.deinit(alloc);
+            return;
+        };
+        const it: Holder = .{ .map = &map };
+        if (it.next()) |entry| {
+            var b2 = std.zest.Box(u32).init(alloc, 2) catch return;
+            map.putNoClobber(alloc, 2, b2) catch { //~ ERROR: zest.core.alias_conflict
+                b2.deinit(alloc);
+                return;
+            };
+            std.mem.doNotOptimizeAway(entry.value_ptr.get().*);
+        }
+    }
+};
+
+// 71. [R2-2a] Tagged union with ArrayList(Box): u.list.items[0].deinit must fail double_free.
+const case_neg_r2_union_list_elem_deinit = struct {
+    const U = union(enum) {
+        list: std.ArrayList(std.zest.Box(u32)),
+        none: void,
+    };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(std.zest.Box(u32)) = .empty;
+        var b1 = std.zest.Box(u32).init(alloc, 1) catch return;
+        list.append(alloc, b1) catch {
+            b1.deinit(alloc);
+            std.zest.deinitOwnedList(&list, alloc);
+            return;
+        };
+        var u: U = .{ .list = list };
+        u.list.items[0].deinit(alloc); //~ ERROR: zest.core.double_free
+    }
+};
+
+// 72. [R2-2b] Tagged union with Pair{a, b}: u.pair.a.deinit must not mark whole union moved (leaking b).
+const case_neg_r2_union_pair_partial_deinit = struct {
+    const Pair = struct { a: std.zest.Box(u32), b: std.zest.Box(u32) };
+    const U = union(enum) {
+        pair: Pair,
+        none: void,
+    };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const b1 = std.zest.Box(u32).init(alloc, 1) catch return;
+        const b2 = std.zest.Box(u32).init(alloc, 2) catch {
+            var tmp = b1;
+            tmp.deinit(alloc);
+            return;
+        };
+        const p: Pair = .{ .a = b1, .b = b2 };
+        var u: U = .{ .pair = p };
+        u.pair.a.deinit(alloc); //~ ERROR: zest.core.double_free
+    }
+};
+
+// 73. [R2-3a] std.sort.min on []Box(u32) shallow-copies Owner -> unsupported_op.
+const case_neg_r2_sort_min_owner = struct {
+    fn lt(_: void, a: std.zest.Box(u32), b: std.zest.Box(u32)) bool {
+        return a.get().* < b.get().*;
+    }
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(std.zest.Box(u32)) = .empty;
+        defer std.zest.deinitOwnedList(&list, alloc);
+        var b = std.zest.Box(u32).init(alloc, 1) catch return;
+        list.append(alloc, b) catch {
+            b.deinit(alloc);
+            return;
+        };
+        if (std.sort.min(std.zest.Box(u32), list.items, {}, lt)) |m| { //~ ERROR: zest.core.unsupported_op
+            var x = m;
+            x.deinit(alloc);
+        }
+    }
+};
+
+// 74. [R2-3b] std.sort.insertion on []Box(u32) passes Owners by value -> unsupported_op.
+const case_neg_r2_sort_insertion_owner = struct {
+    fn lt(_: void, a: std.zest.Box(u32), b: std.zest.Box(u32)) bool {
+        return a.get().* < b.get().*;
+    }
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(std.zest.Box(u32)) = .empty;
+        defer std.zest.deinitOwnedList(&list, alloc);
+        var b = std.zest.Box(u32).init(alloc, 1) catch return;
+        list.append(alloc, b) catch {
+            b.deinit(alloc);
+            return;
+        };
+        std.sort.insertion(std.zest.Box(u32), list.items, {}, lt); //~ ERROR: zest.core.unsupported_op
+    }
+};
+
+// 75. [R2-4a] Consuming outer by-value Box param inside a loop -> loop_move.
+const case_neg_r2_loop_move_by_val_param = struct {
+    fn badLoop(alloc: std.mem.Allocator, b: std.zest.Box(u32)) void {
+        for (0..2) |_| {
+            var c = b;
+            c.deinit(alloc);
+        } //~ ERROR: zest.core.loop_move
+    }
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const b = std.zest.Box(u32).init(alloc, 1) catch return;
+        badLoop(alloc, b);
+    }
+};
+
+// 76. [R2-4b] Calling non-consuming std method (m.contains(1)) on moved by-value HashMap param -> use_after_move.
+const case_neg_r2_use_after_move_std_recv_param = struct {
+    fn badUse(alloc: std.mem.Allocator, m: std.AutoHashMapUnmanaged(u64, u32)) void {
+        var c = m; //~ ERROR: zest.core.use_after_move
+        c.deinit(alloc);
+        std.mem.doNotOptimizeAway(m.contains(1));
+    }
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var m: std.AutoHashMapUnmanaged(u64, u32) = .empty;
+        m.put(alloc, 1, 10) catch {
+            m.deinit(alloc);
+            return;
+        };
+        badUse(alloc, m);
+    }
+};
+
+// 77. [R2-5a] Multi-origin std.zest.replace(if (cond) &o1 else &o2, null) rejected.
+const case_neg_r2_multi_origin_zest_replace = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var o1: ?std.zest.Box(u32) = std.zest.Box(u32).init(alloc, 1) catch return;
+        defer if (o1) |*x| x.deinit(alloc);
+        var o2: ?std.zest.Box(u32) = std.zest.Box(u32).init(alloc, 2) catch return;
+        defer if (o2) |*x| x.deinit(alloc);
+        var cond: bool = false;
+        std.mem.doNotOptimizeAway(&cond);
+        const old = std.zest.replace(if (cond) &o1 else &o2, null); //~ ERROR: zest.core.unsupported_op
+        if (old) |v| {
+            var tmp = v;
+            tmp.deinit(alloc);
+        }
+    }
+};
+
+// 78. [R2-5b] Multi-origin OwnedSlice.fromArrayList(alloc, if (cond) &l1 else &l2) rejected.
+const case_neg_r2_multi_origin_from_array_list = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var l1: std.ArrayList(std.zest.Box(u32)) = .empty;
+        defer std.zest.deinitOwnedList(&l1, alloc);
+        var l2: std.ArrayList(std.zest.Box(u32)) = .empty;
+        defer std.zest.deinitOwnedList(&l2, alloc);
+        var b1 = std.zest.Box(u32).init(alloc, 1) catch return;
+        l1.append(alloc, b1) catch {
+            b1.deinit(alloc);
+            return;
+        };
+        var cond: bool = false;
+        std.mem.doNotOptimizeAway(&cond);
+        var os = std.zest.OwnedSlice(std.zest.Box(u32)).fromArrayList(alloc, if (cond) &l1 else &l2) catch return; //~ ERROR: zest.core.unsupported_op
+        os.deinit(alloc);
+    }
+};
+
+// 79. [R2-5c] Overwriting spilled error-union variable discards OOM ownership -> leak.
+const case_neg_r2_overwrite_spilled_err_union_leak = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(std.zest.Box(u32)) = .empty;
+        defer std.zest.deinitOwnedList(&list, alloc); //~ ERROR: zest.core.leak
+        const b = std.zest.Box(u32).init(alloc, 1) catch return;
+        var res: std.mem.Allocator.Error!void = list.append(alloc, b);
+        res = {};
+        res catch {};
+    }
+};
+
+// 80. [R2-1d] *const View cursor `&it` unwraps slot_places[it] -> append while peeked ref live is alias_conflict.
+const case_neg_r2_const_view_cursor_rehash_uaf = struct {
+    const Cursor = struct {
+        items: []const u32,
+        fn peek(self: *const @This()) ?*const u32 {
+            if (self.items.len > 0) return &self.items[0];
+            return null;
+        }
+    };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var list: std.ArrayList(u32) = .empty;
+        defer list.deinit(alloc);
+        list.append(alloc, 1) catch return;
+        const it: Cursor = .{ .items = list.items };
+        if (it.peek()) |vp| {
+            list.append(alloc, 2) catch return; //~ ERROR: zest.core.alias_conflict
+            std.mem.doNotOptimizeAway(vp.*);
+        }
+    }
+};
+
+pub fn main() void {
+    case_neg_raw_alloc_dupe_still_rejected.zest_entry();
+    case_neg_box_ref_forbidden.zest_entry();
+    case_neg_box_slice_forbidden.zest_entry();
+    case_neg_box_mutex_forbidden.zest_entry();
+    case_neg_box_recursive_evil_ref.zest_entry();
+    case_neg_box_direct_ptr_access.zest_entry();
+    case_neg_box_leak.zest_entry();
+    case_neg_box_double_free.zest_entry();
+    case_neg_box_deinit_after_into_inner.zest_entry();
+    case_neg_box_uaf_after_deinit.zest_entry();
+    case_neg_box_alias_get_and_getmut.zest_entry();
+    case_neg_box_alias_replace_while_borrowed.zest_entry();
+    case_neg_box_dangling_return.zest_entry();
+    case_neg_box_replace_discard_owner_leak.zest_entry();
+    case_neg_box_into_inner_discard_owner_leak.zest_entry();
+    case_neg_box_init_oom_leak.zest_entry();
+    case_neg_box_inner_deinit_double_free.zest_entry();
+    case_neg_box_inner_overwrite_leak.zest_entry();
+    case_neg_box_copy_out_owner.zest_entry();
+    case_neg_list_owner_raw_deinit_leak.zest_entry();
+    case_neg_list_owner_use_after_append.zest_entry();
+    case_neg_list_owner_append_oom_leak.zest_entry();
+    case_neg_list_owner_copy_out.zest_entry();
+    case_neg_list_owner_overwrite_leak.zest_entry();
+    case_neg_list_owner_elem_deinit.zest_entry();
+    case_neg_list_owner_discard_pop.zest_entry();
+    case_neg_list_owner_clone.zest_entry();
+    case_neg_list_owner_reallocate_while_borrowed.zest_entry();
+    case_neg_map_owner_plain_put.zest_entry();
+    case_neg_map_owner_get_copy.zest_entry();
+    case_neg_map_owner_raw_deinit.zest_entry();
+    case_neg_string_hashmap_owner_key_forbidden.zest_entry();
+    case_neg_box_arena_uaf.zest_entry();
+    case_neg_list_owner_resize.zest_entry();
+    case_neg_list_owner_add_one.zest_entry();
+    case_neg_map_owner_get_or_put.zest_entry();
+    case_neg_owned_slice_owner_dupe.zest_entry();
+    case_neg_owned_slice_owner_init.zest_entry();
+    case_neg_map_owner_discard_fetch_remove.zest_entry();
+    case_neg_map_owner_rehash_while_borrowed.zest_entry();
+    case_neg_box_return_oom_leak.zest_entry();
+    case_neg_r1_list_items_len_mut.zest_entry();
+    case_neg_r1_list_capacity_mut.zest_entry();
+    case_neg_r1_list_items_len_ptr_mut.zest_entry();
+    case_neg_r1_owned_slice_len_mut.zest_entry();
+    case_neg_r1_hashmap_size_mut.zest_entry();
+    case_neg_r1_agg_field_val_dup.zest_entry();
+    case_neg_r1_array_elem_val_dup.zest_entry();
+    case_neg_r1_kv_agg_field_val_dup.zest_entry();
+    case_neg_r1_spilled_list_elem_ptr_overwrite.zest_entry();
+    case_neg_r1_large_array_owner_overwrite.zest_entry();
+    case_neg_r1_hashmap_iterator_value_deinit.zest_entry();
+    case_neg_r1_list_expand_to_capacity.zest_entry();
+    case_neg_r1_array_hashmap_shrink_and_free.zest_entry();
+    case_neg_r1_array_hashmap_reinit.zest_entry();
+    case_neg_r1_mem_copy_forwards_owner.zest_entry();
+    case_neg_r1_mem_zeroes_box.zest_entry();
+    case_neg_r1_mem_bytes_to_value_box.zest_entry();
+    case_neg_r1_mem_as_bytes_box.zest_entry();
+    case_neg_r1_deinit_owned_future.zest_entry();
+    case_neg_r1_zest_replace_local_struct_leak.zest_entry();
+    case_neg_r1_sret_from_array_list_oom_leak.zest_entry();
+    case_neg_r1_spilled_err_union_oom_leak.zest_entry();
+    case_neg_r1_mem_reverse_owner.zest_entry();
+    case_neg_r1_ssa_owner_double_move.zest_entry();
+    case_neg_r1_by_val_param_double_move.zest_entry();
+    case_neg_r1_block_err_union_oom_leak.zest_entry();
+    case_neg_r2_view_holder_entry_deinit.zest_entry();
+    case_neg_r2_view_holder_entry_overwrite.zest_entry();
+    case_neg_r2_view_holder_entry_rehash_uaf.zest_entry();
+    case_neg_r2_union_list_elem_deinit.zest_entry();
+    case_neg_r2_union_pair_partial_deinit.zest_entry();
+    case_neg_r2_sort_min_owner.zest_entry();
+    case_neg_r2_sort_insertion_owner.zest_entry();
+    case_neg_r2_loop_move_by_val_param.zest_entry();
+    case_neg_r2_use_after_move_std_recv_param.zest_entry();
+    case_neg_r2_multi_origin_zest_replace.zest_entry();
+    case_neg_r2_multi_origin_from_array_list.zest_entry();
+    case_neg_r2_overwrite_spilled_err_union_leak.zest_entry();
+    case_neg_r2_const_view_cursor_rehash_uaf.zest_entry();
+}

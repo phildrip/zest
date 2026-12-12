@@ -95,12 +95,12 @@ const case_mal_const_init_capacity_var_copy = struct {
     pub fn zest_entry() void {
         const alloc = std.heap.page_allocator;
         const nodes = std.MultiArrayList(Node).initCapacity(alloc, 4) catch return;
-        var copy = nodes;
+        var copy = nodes; //~ ERROR: zest.core.use_after_move
         copy.appendAssumeCapacity(.{ .x = 1, .y = 2 });
         const xs = nodes.items(.x);
         copy.deinit(alloc);
         xs[0] = 99;
-        std.mem.doNotOptimizeAway(xs[0]); //~ ERROR: zest.core.leak
+        std.mem.doNotOptimizeAway(xs[0]);
     }
 };
 
@@ -115,7 +115,7 @@ const case_mal_header_len_mut_while_items_live = struct {
         try nodes.append(alloc, .{ .parent = 1, .disabled = false });
 
         const p = nodes.items(.parent);
-        const lp: *usize = &nodes.len; //~ ERROR: zest.core.alias_conflict
+        const lp: *usize = &nodes.len; //~ ERROR: zest.core.const_interior_mut
         lp.* = 0;
         p[0] = 42;
         std.mem.doNotOptimizeAway(p[0]);
@@ -388,8 +388,8 @@ const case_multi_array_list_direct_items_header_mut_conflict = struct {
         var nodes: std.MultiArrayList(Node) = .empty;
         defer nodes.deinit(alloc);
         nodes.append(alloc, .{ .parent = null, .disabled = false }) catch return;
-        const lp: *usize = &nodes.len;
-        const p = nodes.items(.parent); //~ ERROR: zest.core.alias_conflict
+        const lp: *usize = &nodes.len; //~ ERROR: zest.core.const_interior_mut
+        const p = nodes.items(.parent);
         lp.* = 0;
         p[0] = 1;
     }

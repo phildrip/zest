@@ -25,8 +25,8 @@ const case_core_rt15_nested_owner_container = struct {
 
     pub fn zest_entry() void {
         const alloc = std.heap.page_allocator;
-        var list: std.ArrayList(std.ArrayList(u32)) = .empty; //~ ERROR: zest.core.type_wall
-        defer list.deinit(alloc);
+        var list: std.ArrayList(std.ArrayList(u32)) = .empty;
+        defer list.deinit(alloc); //~ ERROR: zest.core.leak
         var inner: std.ArrayList(u32) = .empty;
         inner.append(alloc, 1) catch {
             inner.deinit(alloc);
