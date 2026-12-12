@@ -738,6 +738,9 @@ fn runInfraSuite(
         .{ .name = "fzest_array_to_vector_simd", .func = infraFzestArrayToVectorSimd },
         .{ .name = "fzest_reader_fixed_shared_borrow_soundness", .func = infraFzestReaderFixedSharedBorrowSoundness },
         .{ .name = "fzest_neon_r1_diag_ux_and_reader_fixes", .func = infraFzestNeonR1DiagUxAndReaderFixes },
+        .{ .name = "fzest_structured_async_safety", .func = infraFzestStructuredAsyncSafety },
+        .{ .name = "fzest_sim_io_end_to_end", .func = infraFzestSimIoEndToEnd },
+        .{ .name = "fzest_stack_budget_and_dst_chaos", .func = infraFzestStackBudgetAndDstChaos },
     };
 
     var passed: usize = 0;
@@ -3043,6 +3046,617 @@ fn infraFzestNeonR1DiagUxAndReaderFixes(_: mem.Allocator, arena: mem.Allocator, 
         \\}
         \\
     , false, "zest.uninit.read");
+}
+
+fn infraFzestStructuredAsyncSafety(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    // Positive: canonical Zig 0.17 structured async on plain .zig under -fzest
+    // (Future, TaskGroup, Io.Future, Io.Group, Channel, AsyncMutex, selectFirst, borrow + mutate after await).
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "async_safe_ok.zig",
+        \\const std = @import("std");
+        \\fn readCfg(cfg: *const u32) u32 {
+        \\    return cfg.* + 1;
+        \\}
+        \\fn addLocked(v: *u32, d: u32) u32 {
+        \\    v.* += d;
+        \\    return v.*;
+        \\}
+        \\fn producer(io: std.Io, ch: *std.zest.Channel(u32), cfg: *const u32) std.Io.Cancelable!void {
+        \\    defer ch.close(io);
+        \\    ch.putOne(io, cfg.*) catch |err| switch (err) {
+        \\        error.Closed => return,
+        \\        error.Canceled => return error.Canceled,
+        \\    };
+        \\}
+        \\fn consumer(io: std.Io, ch: *std.zest.Channel(u32), mu: *std.zest.AsyncMutex(u32)) std.Io.Cancelable!void {
+        \\    while (true) {
+        \\        const item = ch.getOne(io) catch |err| switch (err) {
+        \\            error.Closed => return,
+        \\            error.Canceled => return error.Canceled,
+        \\        };
+        \\        _ = try mu.withLock(io, addLocked, item);
+        \\    }
+        \\}
+        \\fn run(io: std.Io) !u32 {
+        \\    var cfg: u32 = 20;
+        \\    var fut = std.zest.async(io, readCfg, .{&cfg});
+        \\    defer _ = fut.cancel(io);
+        \\    const f_res = fut.await(io);
+        \\    cfg = 22;
+        \\
+        \\    var buf: [4]u32 = undefined;
+        \\    var ch = std.zest.Channel(u32).init(&buf);
+        \\    var mu = std.zest.AsyncMutex(u32).init(0);
+        \\    var group = std.zest.TaskGroup.init();
+        \\    defer group.cancel(io);
+        \\    try group.concurrent(io, producer, .{ io, &ch, &cfg });
+        \\    try group.concurrent(io, consumer, .{ io, &ch, &mu });
+        \\    try group.await(io);
+        \\    const total = try mu.withLock(io, addLocked, f_res);
+        \\    return total;
+        \\}
+        \\pub fn main() void {
+        \\    std.mem.doNotOptimizeAway(run(std.Io.failing) catch 0);
+        \\}
+        \\
+    , false, null);
+
+    // Negative 1: leaked Future on try early-return path -> zest.core.leak.
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "async_leak_try_bad.zig",
+        \\const std = @import("std");
+        \\fn work(x: u32) u32 {
+        \\    return x + 1;
+        \\}
+        \\fn mayFail(flag: bool) error{Boom}!void {
+        \\    if (flag) return error.Boom;
+        \\}
+        \\fn bad(io: std.Io, flag: bool) !u32 {
+        \\    var fut = std.zest.async(io, work, .{1});
+        \\    try mayFail(flag);
+        \\    return fut.await(io);
+        \\}
+        \\pub fn main() void {
+        \\    std.mem.doNotOptimizeAway(bad(std.Io.failing, false) catch 0);
+        \\}
+        \\
+    , false, "zest.core.leak");
+
+    // Negative 2: mutating stack local borrowed by active Future -> zest.core.alias_conflict.
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "async_mutate_borrowed_bad.zig",
+        \\const std = @import("std");
+        \\fn readCfg(cfg: *const u32) u32 {
+        \\    return cfg.*;
+        \\}
+        \\fn bad(io: std.Io) u32 {
+        \\    var cfg: u32 = 10;
+        \\    var fut = std.zest.async(io, readCfg, .{&cfg});
+        \\    cfg = 99;
+        \\    return fut.await(io);
+        \\}
+        \\pub fn main() void {
+        \\    std.mem.doNotOptimizeAway(bad(std.Io.failing));
+        \\}
+        \\
+    , false, "zest.core.alias_conflict");
+
+    // Negative 3: passing raw mutable *u32 into io.async -> zest.core.spawn_unsync.
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "async_raw_mut_spawn_bad.zig",
+        \\const std = @import("std");
+        \\fn race(p: *u32) void {
+        \\    p.* += 1;
+        \\}
+        \\fn bad(io: std.Io) void {
+        \\    var x: u32 = 0;
+        \\    var fut = io.async(race, .{&x});
+        \\    fut.await(io);
+        \\}
+        \\pub fn main() void {
+        \\    bad(std.Io.failing);
+        \\}
+        \\
+    , false, "zest.core.spawn_unsync");
+
+    // Negative 4: returning Future borrowing local stack var -> zest.core.dangling_return.
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "async_return_dangling_future_bad.zig",
+        \\const std = @import("std");
+        \\fn readCfg(cfg: *const u32) u32 {
+        \\    return cfg.*;
+        \\}
+        \\fn bad(io: std.Io, x: u32) std.zest.Future(u32) {
+        \\    const cfg: u32 = x + 1;
+        \\    return std.zest.async(io, readCfg, .{&cfg});
+        \\}
+        \\pub fn main() void {
+        \\    var x: u32 = 7;
+        \\    std.mem.doNotOptimizeAway(&x);
+        \\    var f = bad(std.Io.failing, x);
+        \\    std.mem.doNotOptimizeAway(f.await(std.Io.failing));
+        \\}
+        \\
+    , false, "zest.core.dangling_return");
+}
+
+fn infraFzestSimIoEndToEnd(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    // 1. Positive E2E: compile AND execute a `-fzest` program running SimIo + TaskGroup +
+    // Channel + AsyncMutex + selectFirst with deterministic virtual time.
+    const e2e_src = try Dir.path.join(arena, &.{ dir, "sim_io_e2e.zig" });
+    try Dir.cwd().writeFile(io, .{
+        .sub_path = e2e_src,
+        .data =
+        \\const std = @import("std");
+        \\
+        \\fn addLocked(v: *u64, delta: u64) u64 {
+        \\    v.* += delta;
+        \\    return v.*;
+        \\}
+        \\
+        \\fn producer(io: std.Io, ch: *std.zest.Channel(u32)) std.Io.Cancelable!void {
+        \\    defer ch.close(io);
+        \\    var i: u32 = 1;
+        \\    while (i <= 10) : (i += 1) {
+        \\        try io.sleep(.fromMilliseconds(1), .awake);
+        \\        ch.putOne(io, i) catch |err| switch (err) {
+        \\            error.Closed => return,
+        \\            error.Canceled => return error.Canceled,
+        \\        };
+        \\    }
+        \\}
+        \\
+        \\fn consumer(io: std.Io, ch: *std.zest.Channel(u32), mu: *std.zest.AsyncMutex(u64)) std.Io.Cancelable!void {
+        \\    while (true) {
+        \\        const item = ch.getOne(io) catch |err| switch (err) {
+        \\            error.Closed => return,
+        \\            error.Canceled => return error.Canceled,
+        \\        };
+        \\        _ = try mu.withLock(io, addLocked, @as(u64, item));
+        \\    }
+        \\}
+        \\
+        \\fn fastArm(io: std.Io) std.Io.Cancelable!u32 {
+        \\    try io.sleep(.fromMilliseconds(5), .awake);
+        \\    return 42;
+        \\}
+        \\
+        \\fn slowArm(io: std.Io) std.Io.Cancelable!u32 {
+        \\    try io.sleep(.fromSeconds(3600), .awake);
+        \\    return 999;
+        \\}
+        \\
+        \\fn runSim(gpa: std.mem.Allocator) !void {
+        \\    var sim = std.zest.SimIo.init(gpa, .{ .seed = 0xCAFE_BABE });
+        \\    defer sim.deinit();
+        \\    const io = sim.io();
+        \\
+        \\    var ch_buf: [4]u32 = undefined;
+        \\    var ch = std.zest.Channel(u32).init(&ch_buf);
+        \\    var mu = std.zest.AsyncMutex(u64).init(0);
+        \\
+        \\    var group = std.zest.TaskGroup.init();
+        \\    defer group.cancel(io);
+        \\    try group.concurrent(io, producer, .{ io, &ch });
+        \\    try group.concurrent(io, consumer, .{ io, &ch, &mu });
+        \\    try group.await(io);
+        \\
+        \\    const sum = try mu.withLock(io, addLocked, @as(u64, 0));
+        \\    if (sum != 55) @panic("wrong channel/mutex sum");
+        \\    if (sim.nowNs() != 10 * std.time.ns_per_ms) @panic("wrong virtual time after group");
+        \\
+        \\    const race = try std.zest.selectFirst(io, .{
+        \\        .fast = .{ fastArm, .{io} },
+        \\        .slow = .{ slowArm, .{io} },
+        \\    });
+        \\    const winner_val: u32 = switch (race) {
+        \\        .fast => |r| try r,
+        \\        .slow => @panic("slow arm should have been canceled"),
+        \\    };
+        \\    if (winner_val != 42) @panic("wrong winner value");
+        \\    if (sim.nowNs() != 15 * std.time.ns_per_ms) @panic("wrong virtual time after selectFirst");
+        \\    if (sim.stats().tasks_canceled < 1) @panic("expected canceled loser task");
+        \\}
+        \\
+        \\pub fn main() !void {
+        \\    var mem_buf: [512 * 1024]u8 = @splat(0);
+        \\    var fba = std.heap.FixedBufferAllocator.init(&mem_buf);
+        \\    try runSim(fba.allocator());
+        \\}
+        \\
+        ,
+    });
+    const bin_path = try Dir.path.join(arena, &.{ dir, "sim_io_e2e_bin" });
+    const emit_arg = try std.fmt.allocPrint(arena, "-femit-bin={s}", .{bin_path});
+    const build_res = try std.process.run(arena, io, .{
+        .argv = &.{ compiler, "build-exe", "-fzest", "--zig-lib-dir", lib_dir, "--global-cache-dir", global_cache, emit_arg, e2e_src },
+        .cwd = .{ .path = dir },
+    });
+    if (build_res.term != .exited or build_res.term.exited != 0) {
+        std.debug.print("sim_io_e2e build stderr:\n{s}\n", .{build_res.stderr});
+        return error.BuildFailed;
+    }
+    const run_res = try std.process.run(arena, io, .{
+        .argv = &.{bin_path},
+        .cwd = .{ .path = dir },
+    });
+    if (run_res.term != .exited or run_res.term.exited != 0) {
+        std.debug.print("sim_io_e2e run stderr:\n{s}\n", .{run_res.stderr});
+        return error.RunFailed;
+    }
+
+    // 2. Negative `-fzest` checks for SimIo on plain `.zig`.
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "sim_io_leak_bad.zig",
+        \\const std = @import("std");
+        \\fn bad(gpa: std.mem.Allocator) void {
+        \\    var sim = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+        \\    _ = &sim;
+        \\}
+        \\pub fn main() void {
+        \\    var buf: [64]u8 = @splat(0);
+        \\    var fba = std.heap.FixedBufferAllocator.init(&buf);
+        \\    bad(fba.allocator());
+        \\}
+        \\
+    , false, "zest.core.leak");
+
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "sim_io_uaf_io_bad.zig",
+        \\const std = @import("std");
+        \\fn bad(gpa: std.mem.Allocator) i96 {
+        \\    var sim = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+        \\    const io = sim.io();
+        \\    sim.deinit();
+        \\    return std.Io.Clock.awake.now(io).toNanoseconds();
+        \\}
+        \\pub fn main() void {
+        \\    var buf: [64]u8 = @splat(0);
+        \\    var fba = std.heap.FixedBufferAllocator.init(&buf);
+        \\    std.mem.doNotOptimizeAway(bad(fba.allocator()));
+        \\}
+        \\
+    , false, "zest.core.alias_conflict");
+
+    try assertFzestExpectCode(arena, io, compiler, lib_dir, global_cache, dir, "sim_io_field_bypass_bad.zig",
+        \\const std = @import("std");
+        \\fn bad(gpa: std.mem.Allocator) i96 {
+        \\    var sim = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+        \\    defer sim.deinit();
+        \\    return sim.current_time_ns;
+        \\}
+        \\pub fn main() void {
+        \\    var buf: [64]u8 = @splat(0);
+        \\    var fba = std.heap.FixedBufferAllocator.init(&buf);
+        \\    std.mem.doNotOptimizeAway(bad(fba.allocator()));
+        \\}
+        \\
+    , false, "zest.core.type_wall");
+}
+
+fn parseStackBudgetField(line: []const u8, prefix: []const u8) ?[]const u8 {
+    const start = mem.indexOf(u8, line, prefix) orelse return null;
+    const rest = line[start + prefix.len ..];
+    const end = mem.indexOfScalar(u8, rest, ' ') orelse rest.len;
+    return rest[0..end];
+}
+
+fn parseByteValue(tok: []const u8) !u64 {
+    if (!mem.endsWith(u8, tok, "B")) return error.InvalidBudgetFormat;
+    return std.fmt.parseInt(u64, tok[0 .. tok.len - 1], 10);
+}
+
+fn infraFzestStackBudgetAndDstChaos(_: mem.Allocator, arena: mem.Allocator, io: Io, compiler: []const u8, lib_dir: []const u8, global_cache: []const u8, dir: []const u8) !void {
+    // 1. End-to-end transitive call-graph stack budgets (`ZEST_STACK_BUDGET=1` and `=summary`)
+    //    on a real multi-function program containing a leaf, a diamond call DAG, direct recursion,
+    //    and an indirect call.
+    const sb_src = try Dir.path.join(arena, &.{ dir, "stack_budget_dag.zig" });
+    try Dir.cwd().writeFile(io, .{
+        .sub_path = sb_src,
+        .data =
+        \\noinline fn leafFn(a: i64, b: i64) i64 {
+        \\    return a +% b;
+        \\}
+        \\
+        \\noinline fn leftBranch(a: i64, b: i64) i64 {
+        \\    var buf: [16]i64 = .{
+        \\        a,      b,      a ^ b,  a +% b,
+        \\        a -% b, a *% b, b +% 1, a +% 2,
+        \\        a +% 3, b +% 4, a ^ 5,  b ^ 6,
+        \\        a +% 7, b +% 8, a -% 9, b +% 10,
+        \\    };
+        \\    const idx: usize = @intCast(@as(u64, @bitCast(a)) & 15);
+        \\    const idx2: usize = @intCast(@as(u64, @bitCast(b)) & 15);
+        \\    buf[idx] = leafFn(buf[idx], buf[idx2]);
+        \\    return buf[idx] +% buf[idx2];
+        \\}
+        \\
+        \\noinline fn rightBranch(a: i64, b: i64) i64 {
+        \\    return leafFn(a, b) +% 1;
+        \\}
+        \\
+        \\noinline fn diamondRoot(a: i64, b: i64) i64 {
+        \\    return leftBranch(a, b) +% rightBranch(b, a);
+        \\}
+        \\
+        \\noinline fn directRecurse(n: i64) i64 {
+        \\    if (n <= 0) return 1;
+        \\    return n +% directRecurse(n - 1);
+        \\}
+        \\
+        \\noinline fn indirectCaller(f: *const fn (i64, i64) i64, x: i64, y: i64) i64 {
+        \\    return f(x, y);
+        \\}
+        \\
+        \\pub fn main() void {
+        \\    const r = diamondRoot(10, 20) +% directRecurse(5) +% indirectCaller(&leafFn, 3, 4);
+        \\    if (r == 0) unreachable;
+        \\}
+        \\
+        ,
+    });
+
+    const sb_cache = try Dir.path.join(arena, &.{ dir, "sb_cache" });
+    const sb_obj = try Dir.path.join(arena, &.{ dir, "stack_budget_dag.o" });
+    const emit_obj = try std.fmt.allocPrint(arena, "-femit-bin={s}", .{sb_obj});
+
+    var env_verbose = std.process.Environ.Map.init(arena);
+    try env_verbose.put("ZEST_STACK_BUDGET", "1");
+
+    const sb_res = try std.process.run(arena, io, .{
+        .argv = &.{
+            compiler, "build-obj", "-OReleaseFast", "-fno-llvm",
+            "--zig-lib-dir", lib_dir,
+            "--cache-dir", sb_cache,
+            "--global-cache-dir", global_cache,
+            emit_obj, sb_src,
+        },
+        .cwd = .{ .path = dir },
+        .environ_map = &env_verbose,
+    });
+    if (sb_res.term != .exited or sb_res.term.exited != 0) {
+        std.debug.print("stack_budget_dag build stderr:\n{s}\n", .{sb_res.stderr});
+        return error.BuildFailed;
+    }
+
+    var leaf_local: ?u64 = null;
+    var leaf_total: ?u64 = null;
+    var left_local: ?u64 = null;
+    var left_total: ?u64 = null;
+    var right_local: ?u64 = null;
+    var right_total: ?u64 = null;
+    var root_local: ?u64 = null;
+    var root_total: ?u64 = null;
+    var saw_recurse = false;
+    var saw_indirect = false;
+
+    var lines = mem.splitScalar(u8, sb_res.stderr, '\n');
+    while (lines.next()) |line| {
+        if (!mem.startsWith(u8, line, "ZEST_STACK_BUDGET_GRAPH: ")) continue;
+        if (mem.indexOf(u8, line, ".leafFn ") != null) {
+            leaf_local = try parseByteValue(parseStackBudgetField(line, "local=") orelse return error.MissingBudgetField);
+            leaf_total = try parseByteValue(parseStackBudgetField(line, "total=") orelse return error.MissingBudgetField);
+            const depth = parseStackBudgetField(line, "depth=") orelse return error.MissingBudgetField;
+            if (!mem.eql(u8, depth, "1")) return error.WrongLeafDepth;
+            if (parseStackBudgetField(line, "rec_stack=") == null) return error.MissingRecStack;
+        } else if (mem.indexOf(u8, line, ".leftBranch ") != null) {
+            left_local = try parseByteValue(parseStackBudgetField(line, "local=") orelse return error.MissingBudgetField);
+            left_total = try parseByteValue(parseStackBudgetField(line, "total=") orelse return error.MissingBudgetField);
+            const depth = parseStackBudgetField(line, "depth=") orelse return error.MissingBudgetField;
+            if (!mem.eql(u8, depth, "2")) return error.WrongLeftDepth;
+        } else if (mem.indexOf(u8, line, ".rightBranch ") != null) {
+            right_local = try parseByteValue(parseStackBudgetField(line, "local=") orelse return error.MissingBudgetField);
+            right_total = try parseByteValue(parseStackBudgetField(line, "total=") orelse return error.MissingBudgetField);
+            const depth = parseStackBudgetField(line, "depth=") orelse return error.MissingBudgetField;
+            if (!mem.eql(u8, depth, "2")) return error.WrongRightDepth;
+        } else if (mem.indexOf(u8, line, ".diamondRoot ") != null) {
+            root_local = try parseByteValue(parseStackBudgetField(line, "local=") orelse return error.MissingBudgetField);
+            root_total = try parseByteValue(parseStackBudgetField(line, "total=") orelse return error.MissingBudgetField);
+            const depth = parseStackBudgetField(line, "depth=") orelse return error.MissingBudgetField;
+            if (!mem.eql(u8, depth, "3")) return error.WrongRootDepth;
+        } else if (mem.indexOf(u8, line, ".directRecurse ") != null) {
+            const total = parseStackBudgetField(line, "total=") orelse return error.MissingBudgetField;
+            if (!mem.eql(u8, total, "unbounded_recursion")) return error.WrongRecurseTotal;
+            saw_recurse = true;
+        } else if (mem.indexOf(u8, line, ".indirectCaller ") != null) {
+            const total = parseStackBudgetField(line, "total=") orelse return error.MissingBudgetField;
+            if (!mem.eql(u8, total, "unbounded_indirect")) return error.WrongIndirectTotal;
+            saw_indirect = true;
+        }
+    }
+
+    if (leaf_local == null or left_local == null or right_local == null or root_local == null or !saw_recurse or !saw_indirect) {
+        std.debug.print("stack_budget_dag missing expected graph lines; stderr:\n{s}\n", .{sb_res.stderr});
+        return error.MissingStackBudgetGraphLines;
+    }
+    if (leaf_total.? != leaf_local.?) return error.WrongLeafTotal;
+    if (left_total.? != left_local.? + leaf_total.?) return error.WrongLeftTotal;
+    if (right_total.? != right_local.? + leaf_total.?) return error.WrongRightTotal;
+    const expected_root_total = root_local.? + @max(left_total.?, right_total.?);
+    if (root_total.? != expected_root_total) {
+        std.debug.print("diamondRoot total={d} expected={d} (root_local={d}, left_total={d}, right_total={d})\n", .{
+            root_total.?, expected_root_total, root_local.?, left_total.?, right_total.?,
+        });
+        return error.WrongDiamondRootTotal;
+    }
+
+    // 1b. Also verify `ZEST_STACK_BUDGET=summary` emits ONLY `ZEST_STACK_BUDGET_GRAPH:` lines
+    //     (no noisy per-function `ZEST_STACK_BUDGET:` lines).
+    const sb_cache_sum = try Dir.path.join(arena, &.{ dir, "sb_cache_sum" });
+    const sb_obj_sum = try Dir.path.join(arena, &.{ dir, "stack_budget_dag_sum.o" });
+    const emit_obj_sum = try std.fmt.allocPrint(arena, "-femit-bin={s}", .{sb_obj_sum});
+    var env_summary = std.process.Environ.Map.init(arena);
+    try env_summary.put("ZEST_STACK_BUDGET", "summary");
+    const sb_sum_res = try std.process.run(arena, io, .{
+        .argv = &.{
+            compiler, "build-obj", "-OReleaseFast", "-fno-llvm",
+            "--zig-lib-dir", lib_dir,
+            "--cache-dir", sb_cache_sum,
+            "--global-cache-dir", global_cache,
+            emit_obj_sum, sb_src,
+        },
+        .cwd = .{ .path = dir },
+        .environ_map = &env_summary,
+    });
+    if (sb_sum_res.term != .exited or sb_sum_res.term.exited != 0) {
+        std.debug.print("stack_budget_dag summary stderr:\n{s}\n", .{sb_sum_res.stderr});
+        return error.BuildFailed;
+    }
+    if (mem.indexOf(u8, sb_sum_res.stderr, "ZEST_STACK_BUDGET: ") != null) {
+        std.debug.print("ZEST_STACK_BUDGET=summary unexpectedly emitted per-fn line:\n{s}\n", .{sb_sum_res.stderr});
+        return error.UnexpectedVerboseBudgetLine;
+    }
+    if (mem.indexOf(u8, sb_sum_res.stderr, "ZEST_STACK_BUDGET_GRAPH: ") == null) {
+        std.debug.print("ZEST_STACK_BUDGET=summary missing graph output:\n{s}\n", .{sb_sum_res.stderr});
+        return error.MissingStackBudgetGraphLines;
+    }
+
+    // 2. Compile & run a `-fzest` program exercising `SimIo` with `timer_jitter_ns`,
+    //    `guard_pages`, `measure_stack_watermark`, and deterministic `traceHash()` replay!
+    const dst_src = try Dir.path.join(arena, &.{ dir, "dst_chaos_fzest.zig" });
+    try Dir.cwd().writeFile(io, .{
+        .sub_path = dst_src,
+        .data =
+        \\const std = @import("std");
+        \\
+        \\fn addLocked(v: *u64, d: u64) void {
+        \\    v.* += d;
+        \\}
+        \\
+        \\fn readLocked(v: *u64) u64 {
+        \\    return v.*;
+        \\}
+        \\
+        \\fn worker(io: std.Io, ch: *std.zest.Channel(u32), mu: *std.zest.AsyncMutex(u64)) std.Io.Cancelable!void {
+        \\    while (true) {
+        \\        const item = ch.getOne(io) catch |err| switch (err) {
+        \\            error.Closed => return,
+        \\            error.Canceled => return error.Canceled,
+        \\        };
+        \\        try io.sleep(.fromMicroseconds(100), .awake);
+        \\        try mu.withLock(io, addLocked, @as(u64, item));
+        \\    }
+        \\}
+        \\
+        \\fn sender(io: std.Io, ch: *std.zest.Channel(u32)) std.Io.Cancelable!void {
+        \\    defer ch.close(io);
+        \\    var i: u32 = 1;
+        \\    while (i <= 8) : (i += 1) {
+        \\        ch.putOne(io, i) catch |err| switch (err) {
+        \\            error.Closed => return,
+        \\            error.Canceled => return error.Canceled,
+        \\        };
+        \\    }
+        \\}
+        \\
+        \\fn fastArm(io: std.Io) std.Io.Cancelable!u32 {
+        \\    try io.sleep(.fromMilliseconds(3), .awake);
+        \\    return 11;
+        \\}
+        \\
+        \\fn slowArm(io: std.Io) std.Io.Cancelable!u32 {
+        \\    try io.sleep(.fromSeconds(60), .awake);
+        \\    return 99;
+        \\}
+        \\
+        \\const RunDigest = struct {
+        \\    trace_hash: u64,
+        \\    now_ns: i96,
+        \\    peak_stack: usize,
+        \\};
+        \\
+        \\fn runSeed(gpa: std.mem.Allocator, seed: u64) !RunDigest {
+        \\    var sim = std.zest.SimIo.init(gpa, .{
+        \\        .seed = seed,
+        \\        .schedule_strategy = .random,
+        \\        .guard_pages = true,
+        \\        .measure_stack_watermark = true,
+        \\        .timer_jitter_ns = 2_000_000,
+        \\    });
+        \\    defer sim.deinit();
+        \\    const io = sim.io();
+        \\
+        \\    var buf: [3]u32 = undefined;
+        \\    var ch = std.zest.Channel(u32).init(&buf);
+        \\    var mu = std.zest.AsyncMutex(u64).init(0);
+        \\    var group = std.zest.TaskGroup.init();
+        \\    defer group.cancel(io);
+        \\    try group.concurrent(io, sender, .{ io, &ch });
+        \\    try group.concurrent(io, worker, .{ io, &ch, &mu });
+        \\    try group.concurrent(io, worker, .{ io, &ch, &mu });
+        \\    try group.await(io);
+        \\
+        \\    const total = try mu.withLock(io, readLocked, {});
+        \\    if (total != 36) @panic("wrong sum");
+        \\
+        \\    const race = try std.zest.selectFirst(io, .{
+        \\        .fast = .{ fastArm, .{io} },
+        \\        .slow = .{ slowArm, .{io} },
+        \\    });
+        \\    const winner: u32 = switch (race) {
+        \\        .fast => |r| try r,
+        \\        .slow => @panic("slow arm should be canceled"),
+        \\    };
+        \\    if (winner != 11) @panic("wrong winner");
+        \\
+        \\    const st = sim.stats();
+        \\    if (sim.traceHash() != st.trace_hash) @panic("traceHash mismatch with stats");
+        \\    if (st.peak_fiber_stack_bytes == 0) @panic("expected non-zero peak stack");
+        \\    return .{
+        \\        .trace_hash = sim.traceHash(),
+        \\        .now_ns = sim.nowNs(),
+        \\        .peak_stack = st.peak_fiber_stack_bytes,
+        \\    };
+        \\}
+        \\
+        \\pub fn main() !void {
+        \\    var mem_buf: [256 * 1024]u8 = @splat(0);
+        \\    var fba = std.heap.FixedBufferAllocator.init(&mem_buf);
+        \\    const a = try runSeed(fba.allocator(), 42);
+        \\    fba.reset();
+        \\    const b = try runSeed(fba.allocator(), 42);
+        \\    if (a.trace_hash != b.trace_hash) @panic("traceHash replay mismatch");
+        \\    if (a.now_ns != b.now_ns) @panic("nowNs replay mismatch");
+        \\
+        \\    var distinct: usize = 0;
+        \\    var hashes: [10]u64 = @splat(0);
+        \\    var s: u64 = 1;
+        \\    while (s <= 10) : (s += 1) {
+        \\        fba.reset();
+        \\        const d = try runSeed(fba.allocator(), s);
+        \\        var seen = false;
+        \\        for (hashes[0..distinct]) |prev| {
+        \\            if (prev == d.trace_hash) {
+        \\                seen = true;
+        \\                break;
+        \\            }
+        \\        }
+        \\        if (!seen) {
+        \\            hashes[distinct] = d.trace_hash;
+        \\            distinct += 1;
+        \\        }
+        \\    }
+        \\    if (distinct < 8) @panic("expected distinct traceHashes across seeds");
+        \\}
+        \\
+        ,
+    });
+    const dst_bin = try Dir.path.join(arena, &.{ dir, "dst_chaos_fzest_bin" });
+    const emit_dst = try std.fmt.allocPrint(arena, "-femit-bin={s}", .{dst_bin});
+    const dst_build = try std.process.run(arena, io, .{
+        .argv = &.{
+            compiler, "build-exe", "-fzest",
+            "--zig-lib-dir", lib_dir,
+            "--global-cache-dir", global_cache,
+            emit_dst, dst_src,
+        },
+        .cwd = .{ .path = dir },
+    });
+    if (dst_build.term != .exited or dst_build.term.exited != 0) {
+        std.debug.print("dst_chaos_fzest build stderr:\n{s}\n", .{dst_build.stderr});
+        return error.BuildFailed;
+    }
+    const dst_run = try std.process.run(arena, io, .{
+        .argv = &.{dst_bin},
+        .cwd = .{ .path = dir },
+    });
+    if (dst_run.term != .exited or dst_run.term.exited != 0) {
+        std.debug.print("dst_chaos_fzest run stderr:\n{s}\n", .{dst_run.stderr});
+        return error.RunFailed;
+    }
 }
 
 fn fatal(comptime fmt: []const u8, args: anytype) noreturn {

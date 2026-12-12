@@ -17,6 +17,11 @@ const schedule = @import("schedule.zig");
 const mach = @import("mach.zig");
 const mach_licm = @import("mach_licm.zig");
 const regalloc = @import("regalloc.zig");
+const stack_budget = @import("stack_budget.zig");
+
+test {
+    testing.refAllDecls(stack_budget);
+}
 
 const Func = ir.Func;
 const Cfg = cfg_mod.Cfg;

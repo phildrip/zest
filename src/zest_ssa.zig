@@ -8,6 +8,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const Air = @import("Air.zig");
+const Compilation = @import("Compilation.zig");
 const InternPool = @import("InternPool.zig");
 const Zcu = @import("Zcu.zig");
 const link = @import("link.zig");
@@ -27,9 +28,11 @@ pub const schedule = @import("zest_ssa/schedule.zig");
 pub const mach = @import("zest_ssa/mach.zig");
 pub const mach_licm = @import("zest_ssa/mach_licm.zig");
 pub const regalloc = @import("zest_ssa/regalloc.zig");
+pub const stack_budget = @import("zest_ssa/stack_budget.zig");
 pub const x86_64 = struct {
     pub const target = @import("zest_ssa/arch/x86_64/target.zig");
     pub const isel = @import("zest_ssa/arch/x86_64/isel.zig");
+    pub const frame_layout = @import("zest_ssa/arch/x86_64/frame_layout.zig");
     pub const emit_mir = @import("zest_ssa/arch/x86_64/emit_mir.zig");
 };
 
@@ -83,6 +86,7 @@ pub fn tryGenerateX86_64(
         std.mem.eql(u8, v, "1")
     else
         false;
+    const budget_mode = stackBudgetMode(comp.environ_map);
 
     var lower_why: ?[]const u8 = null;
     var ssa_func = lower_air.lowerAirToSsa(gpa, pt, func_index, air, ssa_target, .{
@@ -285,7 +289,7 @@ pub fn tryGenerateX86_64(
     defer alloc.deinit(gpa);
 
     const allow_jump_table = !mod.pic and target_res.ofmt == .elf;
-    const mir = x86_64.emit_mir.emitMir(gpa, &ssa_func, &isel_res, &alloc, isel_opts.has_avx, mod.strip, isel_opts.needs_stack_probe, allow_jump_table) catch |err| switch (err) {
+    var emit_res = x86_64.emit_mir.emitMir(gpa, &ssa_func, &isel_res, &alloc, isel_opts.has_avx, mod.strip, isel_opts.needs_stack_probe, allow_jump_table) catch |err| switch (err) {
         error.Unsupported => {
             if (trace_matched or print_stats) {
                 logLine(zcu, "ZEST_SSA fallback (emit_mir): {s}\n", .{fqn});
@@ -294,6 +298,22 @@ pub fn tryGenerateX86_64(
         },
         error.OutOfMemory => return error.OutOfMemory,
     };
+    errdefer emit_res.mir.deinit(gpa);
+
+    if (budget_mode != .off) {
+        var summary = try stack_budget.summarizeFunc(gpa, &ssa_func, emit_res.total_stack_bytes);
+        defer summary.deinit(gpa);
+        if (budget_mode == .verbose) {
+            logLine(zcu, "ZEST_STACK_BUDGET: {s} local_frame={d}B callees={d} indirect={}\n", .{
+                fqn,
+                summary.local_frame_bytes,
+                summary.direct_callees.len,
+                summary.has_indirect_call,
+            });
+        }
+        const fn_id = stack_budget.FnId.fromIndex(@backingInt(func_info.owner_nav));
+        try budget_registry.record(comp, fn_id, fqn, summary.asSummary());
+    }
 
     if (print_stats or trace_matched) {
         logLine(zcu, "ZEST_SSA compiled: {s} (blocks={d}, insts={d}, loops={d}, mir={d}, spills={d})\n", .{
@@ -301,12 +321,149 @@ pub fn tryGenerateX86_64(
             ssa_func.blocks.items.len,
             ssa_func.insts.items.len,
             ssa_cfg.loops.len,
-            mir.instructions.len,
+            emit_res.mir.instructions.len,
             alloc.spill_slots.len,
         });
     }
 
-    return mir;
+    return emit_res.mir;
+}
+
+const StackBudgetMode = enum {
+    off,
+    /// `ZEST_STACK_BUDGET=1`: emit per-function lines AND end-of-compilation transitive graph report.
+    verbose,
+    /// `ZEST_STACK_BUDGET=summary`: emit only the sorted end-of-compilation transitive graph report.
+    summary,
+};
+
+/// Parses `ZEST_STACK_BUDGET` from `environ_map` (`"1"` -> `.verbose`, `"summary"` -> `.summary`).
+/// Returns `.off` for any other value or when unset, keeping default builds zero-overhead.
+inline fn stackBudgetMode(environ_map: *const std.process.Environ.Map) StackBudgetMode {
+    const v = environ_map.get("ZEST_STACK_BUDGET") orelse return .off;
+    if (std.mem.eql(u8, v, "1")) return .verbose;
+    if (std.mem.eql(u8, v, "summary")) return .summary;
+    return .off;
+}
+
+/// Process-wide thread-safe registry mapping active `Compilation` pointers to lazily-allocated
+/// `StackBudgetCollector` instances when `ZEST_STACK_BUDGET` is enabled.
+///
+/// Why: A single compiler process can run concurrent sub-compilations (`compiler_rt`, `zigc`,
+/// `ubsan_rt`) with separate `InternPool.Nav.Index` namespaces. Keying entries by
+/// `@intFromPtr(comp)` prevents cross-compilation `FnId` collisions and ensures flushing a
+/// sub-compilation never wipes the parent's graph. Allocating each `Entry` from its own
+/// `comp.gpa` and freeing it on flush/discard guarantees zero allocator leaks.
+const BudgetRegistry = struct {
+    const Entry = struct {
+        comp_key: usize,
+        gpa: Allocator,
+        collector: stack_budget.StackBudgetCollector = .empty,
+        next: ?*Entry = null,
+    };
+
+    mutex: std.Io.Mutex = .init,
+    head: ?*Entry = null,
+
+    fn record(
+        self: *BudgetRegistry,
+        comp: *const Compilation,
+        fn_id: stack_budget.FnId,
+        name: []const u8,
+        summary: stack_budget.FnStackSummary,
+    ) Allocator.Error!void {
+        const key = @intFromPtr(comp);
+        const gpa = comp.gpa;
+        const io = comp.io;
+
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+
+        var cur = self.head;
+        while (cur) |e| : (cur = e.next) {
+            if (e.comp_key == key) {
+                try e.collector.recordSummary(io, e.gpa, fn_id, name, summary);
+                return;
+            }
+        }
+
+        const created = try gpa.create(Entry);
+        created.* = .{
+            .comp_key = key,
+            .gpa = gpa,
+            .collector = .empty,
+            .next = self.head,
+        };
+        self.head = created;
+        try created.collector.recordSummary(io, gpa, fn_id, name, summary);
+    }
+
+    fn take(self: *BudgetRegistry, comp: *const Compilation) ?*Entry {
+        const key = @intFromPtr(comp);
+        const io = comp.io;
+
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+
+        var prev: ?*Entry = null;
+        var cur = self.head;
+        while (cur) |e| : (cur = e.next) {
+            if (e.comp_key == key) {
+                if (prev) |p| {
+                    p.next = e.next;
+                } else {
+                    self.head = e.next;
+                }
+                e.next = null;
+                return e;
+            }
+            prev = e;
+        }
+        return null;
+    }
+};
+
+var budget_registry: BudgetRegistry = .{};
+
+/// Resolves transitive call-graph stack budgets for all ZestSSA-compiled functions in `comp`,
+/// emits sorted `ZEST_STACK_BUDGET_GRAPH:` summary lines to stderr, and frees the collector.
+///
+/// No-op with zero locking or allocation when `ZEST_STACK_BUDGET` is unset.
+pub fn flushStackBudgetReport(comp: *const Compilation) void {
+    if (stackBudgetMode(comp.environ_map) == .off) return;
+    const entry = budget_registry.take(comp) orelse return;
+    defer {
+        entry.collector.deinit(entry.gpa);
+        entry.gpa.destroy(entry);
+    }
+    if (entry.collector.count() == 0) return;
+
+    var buf = std.Io.Writer.Allocating.init(entry.gpa);
+    defer buf.deinit();
+    entry.collector.writeReport(entry.gpa, &buf.writer, 4096, 4096) catch return;
+
+    const io = comp.io;
+    const stderr = io.lockStderr(&.{}, null) catch |err| switch (err) {
+        error.Canceled => {
+            io.recancel();
+            return;
+        },
+    };
+    defer io.unlockStderr();
+    const w = &stderr.file_writer.interface;
+    w.writeAll(buf.written()) catch return;
+    w.flush() catch {};
+}
+
+/// Discards and frees any unflushed stack-budget entries recorded for `comp` (e.g. when
+/// `Compilation.update` returns early due to errors or cache hit).
+///
+/// No-op with zero locking or allocation when `ZEST_STACK_BUDGET` is unset.
+pub fn discardStackBudget(comp: *const Compilation) void {
+    if (stackBudgetMode(comp.environ_map) == .off) return;
+    const entry = budget_registry.take(comp) orelse return;
+    entry.collector.deinit(entry.gpa);
+    entry.gpa.destroy(entry);
 }
 
 fn logLine(zcu: *Zcu, comptime fmt: []const u8, args: anytype) void {
@@ -355,6 +512,8 @@ fn logVerifyFailure(zcu: *Zcu, fqn: []const u8, ssa_func: *const ir.Func, err: a
 }
 
 test {
+    _ = stack_budget;
     _ = x86_64.isel;
+    _ = x86_64.emit_mir;
     _ = @import("codegen/x86_64/encoder.zig");
 }

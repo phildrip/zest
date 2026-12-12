@@ -1,0 +1,1104 @@
+// EXPECT-MULTI
+// CORE-ONLY
+// PASS: 4
+// DESC: Negative Core Zest structured async safety checks (leaks, double-await, alias_conflict, spawn_unsync, dangling_return, type_wall, mutex_bypass)
+
+const std = @import("std");
+
+const case_leak_zest_future = struct {
+    fn work(x: u32) u32 {
+        return x + 1;
+    }
+    pub fn zest_entry(io: std.Io) void {
+        var fut = std.zest.async(io, work, .{41});
+        _ = &fut;
+        return; //~ ERROR: zest.core.leak
+    }
+};
+
+const case_leak_std_io_future = struct {
+    fn work(x: u32) u32 {
+        return x + 1;
+    }
+    pub fn zest_entry(io: std.Io) void {
+        var fut = io.async(work, .{41});
+        _ = &fut;
+        return; //~ ERROR: zest.core.leak
+    }
+};
+
+const case_leak_future_on_try_early_return = struct {
+    fn work(x: u32) u32 {
+        return x + 1;
+    }
+    fn mayFail(flag: bool) error{Boom}!void {
+        if (flag) return error.Boom;
+    }
+    pub fn zest_entry(io: std.Io, flag: bool) anyerror!u32 {
+        var fut = std.zest.async(io, work, .{41});
+        try mayFail(flag); //~ ERROR: zest.core.leak
+        return fut.await(io);
+    }
+};
+
+const case_leak_unstored_future = struct {
+    fn work(x: u32) u32 {
+        return x + 1;
+    }
+    pub fn zest_entry(io: std.Io) void {
+        _ = std.zest.async(io, work, .{41});
+        return; //~ ERROR: zest.core.leak
+    }
+};
+
+const case_leak_task_group = struct {
+    fn worker(x: u32) void {
+        std.mem.doNotOptimizeAway(x);
+    }
+    pub fn zest_entry(io: std.Io) void {
+        var group = std.zest.TaskGroup.init();
+        group.async(io, worker, .{1});
+        return; //~ ERROR: zest.core.leak
+    }
+};
+
+const case_leak_std_io_group = struct {
+    fn worker(x: u32) void {
+        std.mem.doNotOptimizeAway(x);
+    }
+    pub fn zest_entry(io: std.Io) void {
+        var group: std.Io.Group = .init;
+        group.async(io, worker, .{1});
+        return; //~ ERROR: zest.core.leak
+    }
+};
+
+const case_double_await_future = struct {
+    fn work(x: u32) u32 {
+        return x + 1;
+    }
+    pub fn zest_entry(io: std.Io) u32 {
+        var fut = std.zest.async(io, work, .{1});
+        const a = fut.await(io);
+        const b = fut.await(io); //~ ERROR: zest.core.double_free
+        return a + b;
+    }
+};
+
+const case_await_after_cancel_future = struct {
+    fn work(x: u32) u32 {
+        return x + 1;
+    }
+    pub fn zest_entry(io: std.Io) u32 {
+        var fut = std.zest.async(io, work, .{1});
+        const a = fut.cancel(io);
+        const b = fut.await(io); //~ ERROR: zest.core.double_free
+        return a + b;
+    }
+};
+
+const case_double_cancel_future = struct {
+    fn work(x: u32) u32 {
+        return x + 1;
+    }
+    pub fn zest_entry(io: std.Io) u32 {
+        var fut = std.zest.async(io, work, .{1});
+        const a = fut.cancel(io);
+        const b = fut.cancel(io); //~ ERROR: zest.core.double_free
+        return a + b;
+    }
+};
+
+const case_spawn_into_awaited_task_group = struct {
+    fn worker(x: u32) void {
+        std.mem.doNotOptimizeAway(x);
+    }
+    pub fn zest_entry(io: std.Io) anyerror!void {
+        var group = std.zest.TaskGroup.init();
+        group.async(io, worker, .{1});
+        try group.await(io);
+        group.async(io, worker, .{2}); //~ ERROR: zest.core.use_after_move
+    }
+};
+
+const case_mutate_stack_var_while_future_borrows = struct {
+    fn readCfg(cfg: *const u32) u32 {
+        return cfg.*;
+    }
+    pub fn zest_entry(io: std.Io) u32 {
+        var cfg: u32 = 10;
+        var fut = std.zest.async(io, readCfg, .{&cfg});
+        cfg = 20; //~ ERROR: zest.core.alias_conflict
+        return fut.await(io);
+    }
+};
+
+const case_mutate_stack_var_while_task_group_borrows = struct {
+    fn readCfg(cfg: *const u32) void {
+        std.mem.doNotOptimizeAway(cfg.*);
+    }
+    pub fn zest_entry(io: std.Io) anyerror!void {
+        var cfg: u32 = 10;
+        var group = std.zest.TaskGroup.init();
+        defer group.cancel(io);
+        group.async(io, readCfg, .{&cfg});
+        cfg = 20; //~ ERROR: zest.core.alias_conflict
+        try group.await(io);
+    }
+};
+
+const case_mutate_channel_buf_while_active = struct {
+    fn consumer(io: std.Io, ch: *std.zest.Channel(u32)) std.Io.Cancelable!void {
+        _ = ch.getOne(io) catch {};
+    }
+    pub fn zest_entry(io: std.Io) anyerror!void {
+        var buf: [4]u32 = @splat(0);
+        var ch = std.zest.Channel(u32).init(&buf);
+        var group = std.zest.TaskGroup.init();
+        defer group.cancel(io);
+        try group.concurrent(io, consumer, .{ io, &ch });
+        buf[0] = 99; //~ ERROR: zest.core.alias_conflict
+        try group.await(io);
+    }
+};
+
+const case_spawn_raw_mut_ptr_io_async = struct {
+    fn badWorker(p: *u32) void {
+        p.* += 1;
+    }
+    pub fn zest_entry(io: std.Io) void {
+        var x: u32 = 0;
+        var fut = io.async(badWorker, .{&x}); //~ ERROR: zest.core.spawn_unsync
+        fut.await(io);
+    }
+};
+
+const case_spawn_raw_mut_slice_task_group = struct {
+    fn badWorker(s: []u8) void {
+        if (s.len > 0) s[0] = 1;
+    }
+    pub fn zest_entry(io: std.Io) anyerror!void {
+        var buf = [_]u8{ 0, 0, 0, 0 };
+        var group = std.zest.TaskGroup.init();
+        defer group.cancel(io);
+        try group.concurrent(io, badWorker, .{&buf}); //~ ERROR: zest.core.spawn_unsync
+        try group.await(io);
+    }
+};
+
+const case_spawn_raw_mut_ptr_select_first = struct {
+    fn badA(p: *u32) u32 {
+        p.* += 1;
+        return p.*;
+    }
+    fn goodB() u32 {
+        return 1;
+    }
+    pub fn zest_entry(io: std.Io) anyerror!u32 {
+        var x: u32 = 0;
+        const w = try std.zest.selectFirst(io, .{ //~ ERROR: zest.core.spawn_unsync
+            .a = .{ badA, .{&x} },
+            .b = .{ goodB, .{} },
+        });
+        return switch (w) {
+            .a => |v| v,
+            .b => |v| v,
+        };
+    }
+};
+
+const case_channel_non_send_elem = struct {
+    pub fn zest_entry() void {
+        var buf: [2]*u32 = undefined;
+        var ch = std.zest.Channel(*u32).init(&buf); //~ ERROR: zest.core.type_wall
+        std.mem.doNotOptimizeAway(&ch);
+    }
+};
+
+const case_async_mutex_non_send_payload = struct {
+    pub fn zest_entry() void {
+        var buf = [_]u8{ 1, 2 };
+        var mu = std.zest.AsyncMutex([]u8).init(&buf); //~ ERROR: zest.core.type_wall
+        std.mem.doNotOptimizeAway(&mu);
+    }
+};
+
+const case_return_local_future_borrowing_stack = struct {
+    fn readCfg(cfg: *const u32) u32 {
+        return cfg.*;
+    }
+    fn bad(io: std.Io) std.zest.Future(u32) {
+        var cfg: u32 = 42;
+        std.mem.doNotOptimizeAway(&cfg);
+        const fut = std.zest.async(io, readCfg, .{&cfg});
+        return fut; //~ ERROR: zest.core.dangling_return
+    }
+    pub fn zest_entry(io: std.Io) u32 {
+        var f = bad(io);
+        return f.await(io);
+    }
+};
+
+const case_return_direct_future_borrowing_stack = struct {
+    fn readCfg(cfg: *const u32) u32 {
+        return cfg.*;
+    }
+    fn bad(io: std.Io) std.zest.Future(u32) {
+        var cfg: u32 = 42;
+        return std.zest.async(io, readCfg, .{&cfg}); //~ ERROR: zest.core.dangling_return
+    }
+    pub fn zest_entry(io: std.Io) u32 {
+        var f = bad(io);
+        return f.await(io);
+    }
+};
+
+const case_async_mutex_direct_field_bypass = struct {
+    pub fn zest_entry() u32 {
+        const mu = std.zest.AsyncMutex(u32).init(5);
+        return mu.value; //~ ERROR: zest.core.mutex_bypass
+    }
+};
+
+const case_future_direct_field_bypass = struct {
+    fn work(x: u32) u32 {
+        return x;
+    }
+    pub fn zest_entry(io: std.Io) void {
+        var fut = std.zest.async(io, work, .{5});
+        _ = fut.raw; //~ ERROR: zest.core.type_wall
+        _ = fut.await(io);
+    }
+};
+
+const case_pass_unstored_future_with_borrow = struct {
+    fn readCfg(cfg: *const u32) u32 {
+        return cfg.*;
+    }
+    fn consume(io: std.Io, f: std.zest.Future(u32)) u32 {
+        var mut_f = f;
+        return mut_f.await(io);
+    }
+    pub fn zest_entry(io: std.Io, x: u32) u32 {
+        const cfg: u32 = x + 1;
+        return consume(io, std.zest.async(io, readCfg, .{&cfg})); //~ ERROR: zest.core.dangling_return
+    }
+};
+
+const case_return_local_channel = struct {
+    fn bad() std.zest.Channel(u32) {
+        var buf: [4]u32 = @splat(0);
+        return std.zest.Channel(u32).init(&buf); //~ ERROR: zest.core.return_borrow
+    }
+    pub fn zest_entry() void {
+        const ch = bad();
+        std.mem.doNotOptimizeAway(ch.capacity());
+    }
+};
+
+const case_loop_backedge_mutate_borrowed_by_task_group = struct {
+    fn readCfg(cfg: *const u32) void {
+        std.mem.doNotOptimizeAway(cfg.*);
+    }
+    pub fn zest_entry(io: std.Io) anyerror!void {
+        var cfg: u32 = 0;
+        var group = std.zest.TaskGroup.init();
+        defer group.cancel(io);
+        for (0..2) |_| {
+            cfg = 1;
+            group.async(io, readCfg, .{&cfg});
+        } //~ ERROR: zest.core.alias_conflict
+        try group.await(io);
+    }
+};
+
+const case_spawn_local_onto_param_task_group = struct {
+    fn readCfg(cfg: *const u32) void {
+        std.mem.doNotOptimizeAway(cfg.*);
+    }
+    fn helper(io: std.Io, g: *std.zest.TaskGroup, x: u32) void {
+        const local: u32 = x + 1;
+        g.async(io, readCfg, .{&local}); //~ ERROR: zest.core.dangling_return
+    }
+    pub fn zest_entry(io: std.Io, x: u32) anyerror!void {
+        var group = std.zest.TaskGroup.init();
+        defer group.cancel(io);
+        helper(io, &group, x);
+        try group.await(io);
+    }
+};
+
+const case_future_returning_ref_rejected = struct {
+    fn badRef(p: *const u32) *const u32 {
+        return p;
+    }
+    pub fn zest_entry(io: std.Io) void {
+        const x: u32 = 5;
+        var fut = std.zest.async(io, badRef, .{&x}); //~ ERROR: zest.core.type_wall
+        std.mem.doNotOptimizeAway(fut.await(io).*);
+    }
+};
+
+// --- Neon Round 1 Red-Team Regression Cases ---
+
+const case_r1_group_cancel_await_join_then_spawn = struct {
+    fn readLocal(p: *const u32) void {
+        std.mem.doNotOptimizeAway(p.*);
+    }
+    pub fn zest_entry(io: std.Io, cond: bool, x: u32) anyerror!void {
+        const secret: u32 = x + 1;
+        var group = std.zest.TaskGroup.init();
+        if (cond) {
+            group.cancel(io);
+        } else {
+            try group.await(io);
+        }
+        group.async(io, readLocal, .{&secret}); //~ ERROR: zest.core.use_after_move
+    }
+};
+
+const case_r1_group_partial_cancel_then_spawn = struct {
+    fn worker(x: u32) void {
+        std.mem.doNotOptimizeAway(x);
+    }
+    pub fn zest_entry(io: std.Io, cond: bool) anyerror!void {
+        var group = std.zest.TaskGroup.init();
+        if (cond) {
+            group.cancel(io);
+        }
+        group.async(io, worker, .{1}); //~ ERROR: zest.core.use_after_move
+        try group.await(io);
+    }
+};
+
+const case_r1_future_cancel_await_join_then_return = struct {
+    fn work(x: u32) u32 {
+        return x + 1;
+    }
+    fn bad(io: std.Io, cond: bool) std.zest.Future(u32) {
+        var fut = std.zest.async(io, work, .{1});
+        if (cond) {
+            _ = fut.cancel(io);
+        } else {
+            _ = fut.await(io);
+        }
+        return fut; //~ ERROR: zest.core.use_after_move
+    }
+    pub fn zest_entry(io: std.Io, cond: bool) u32 {
+        var f = bad(io, cond);
+        return f.await(io);
+    }
+};
+
+const case_r1_future_partial_await_then_return = struct {
+    fn work(x: u32) u32 {
+        return x + 1;
+    }
+    fn bad(io: std.Io, cond: bool) std.zest.Future(u32) {
+        var fut = std.zest.async(io, work, .{1});
+        if (cond) {
+            _ = fut.await(io);
+        }
+        return fut; //~ ERROR: zest.core.use_after_move
+    }
+    pub fn zest_entry(io: std.Io, cond: bool) u32 {
+        var f = bad(io, cond);
+        return f.await(io);
+    }
+};
+
+const case_r1_transitive_slice_ptr_borrow = struct {
+    const SliceView = struct { s: []const u8 };
+    fn readSliceView(sv: *const SliceView) u8 {
+        return sv.s[0];
+    }
+    pub fn zest_entry(io: std.Io) u8 {
+        var buf = [_]u8{ 1, 2, 3, 4 };
+        const sv: SliceView = .{ .s = &buf };
+        var fut = std.zest.async(io, readSliceView, .{&sv});
+        buf[0] = 99; //~ ERROR: zest.core.alias_conflict
+        return fut.await(io);
+    }
+};
+
+const case_r1_transitive_view_struct_ptr_borrow = struct {
+    const Ctx = struct { a: *const u32 };
+    fn readCtx(ctx: *const Ctx) u32 {
+        return ctx.a.*;
+    }
+    pub fn zest_entry(io: std.Io) u32 {
+        var a: u32 = 10;
+        const ctx: Ctx = .{ .a = &a };
+        var fut = std.zest.async(io, readCtx, .{&ctx});
+        a = 99; //~ ERROR: zest.core.alias_conflict
+        return fut.await(io);
+    }
+};
+
+const case_r1_channel_in_struct_buf_mutate = struct {
+    const Box = struct { ch: std.zest.Channel(u32) };
+    fn consumer(io: std.Io, ch: *std.zest.Channel(u32)) std.Io.Cancelable!void {
+        _ = ch.getOne(io) catch {};
+    }
+    pub fn zest_entry(io: std.Io) anyerror!void {
+        var buf: [4]u32 = @splat(0);
+        var box: Box = .{ .ch = std.zest.Channel(u32).init(&buf) };
+        var group = std.zest.TaskGroup.init();
+        defer group.cancel(io);
+        try group.concurrent(io, consumer, .{ io, &box.ch });
+        buf[0] = 99; //~ ERROR: zest.core.alias_conflict
+        try group.await(io);
+    }
+};
+
+const case_r1_conditional_channel_alt_buf_mutate = struct {
+    fn consumer(io: std.Io, ch: *std.zest.Channel(u32)) std.Io.Cancelable!void {
+        _ = ch.getOne(io) catch {};
+    }
+    pub fn zest_entry(io: std.Io, cond: bool) anyerror!void {
+        var buf1: [4]u32 = @splat(0);
+        var buf2: [4]u32 = @splat(0);
+        var ch = if (cond) std.zest.Channel(u32).init(&buf1) else std.zest.Channel(u32).init(&buf2);
+        var group = std.zest.TaskGroup.init();
+        defer group.cancel(io);
+        try group.concurrent(io, consumer, .{ io, &ch });
+        buf2[0] = 99; //~ ERROR: zest.core.alias_conflict
+        try group.await(io);
+    }
+};
+
+const case_r1_conditional_view_alt_borrow_mutate = struct {
+    const Ctx = struct { a: *const u32 };
+    fn readCtx(c: *const Ctx) u32 {
+        return c.a.*;
+    }
+    pub fn zest_entry(io: std.Io, cond: bool) u32 {
+        var a: u32 = 1;
+        var b: u32 = 2;
+        const ctx = if (cond) Ctx{ .a = &a } else Ctx{ .a = &b };
+        var fut = std.zest.async(io, readCtx, .{&ctx});
+        defer _ = fut.cancel(io);
+        b = 99; //~ ERROR: zest.core.alias_conflict
+        return fut.await(io);
+    }
+};
+
+const case_r1_async_mutex_with_lock_escape_ptr = struct {
+    fn escapePtr(v: *u32) *u32 {
+        return v;
+    }
+    pub fn zest_entry(io: std.Io) anyerror!u32 {
+        var mu = std.zest.AsyncMutex(u32).init(1);
+        const p = try mu.withLock(io, escapePtr, {}); //~ ERROR: zest.core.mutex_bypass
+        p.* += 1;
+        return p.*;
+    }
+};
+
+const case_r1_async_mutex_with_lock_uncancelable_escape_ptr = struct {
+    fn escapePtr(v: *u32) *u32 {
+        return v;
+    }
+    pub fn zest_entry(io: std.Io) u32 {
+        var mu = std.zest.AsyncMutex(u32).init(1);
+        const p = mu.withLockUncancelable(io, escapePtr, {}); //~ ERROR: zest.core.mutex_bypass
+        p.* += 1;
+        return p.*;
+    }
+};
+
+const case_r1_async_mutex_with_lock_ctx_task_group = struct {
+    const SpawnCtx = struct { io: std.Io, g: *std.zest.TaskGroup };
+    fn readConst(p: *const u32) void {
+        std.mem.doNotOptimizeAway(p.*);
+    }
+    fn spawnLocked(v: *u32, ctx: SpawnCtx) void {
+        ctx.g.async(ctx.io, readConst, .{v});
+    }
+    pub fn zest_entry(io: std.Io) anyerror!void {
+        var mu = std.zest.AsyncMutex(u32).init(1);
+        var group = std.zest.TaskGroup.init();
+        defer group.cancel(io);
+        try mu.withLock(io, spawnLocked, SpawnCtx{ .io = io, .g = &group }); //~ ERROR: zest.core.mutex_bypass
+        try group.await(io);
+    }
+};
+
+const case_r1_1hop_helper_group_borrow_race = struct {
+    fn readConst(p: *const u32) void {
+        std.mem.doNotOptimizeAway(p.*);
+    }
+    fn spawnHelper(io: std.Io, g: *std.zest.TaskGroup, p: *const u32) void {
+        g.async(io, readConst, .{p});
+    }
+    pub fn zest_entry(io: std.Io) anyerror!void {
+        var x: u32 = 10;
+        var group = std.zest.TaskGroup.init();
+        defer group.cancel(io);
+        spawnHelper(io, &group, &x);
+        x = 99; //~ ERROR: zest.core.alias_conflict
+        try group.await(io);
+    }
+};
+
+const case_r1_2hop_helper_group_local_uaf = struct {
+    fn readConst(p: *const u32) void {
+        std.mem.doNotOptimizeAway(p.*);
+    }
+    fn spawnHelper(io: std.Io, g: *std.zest.TaskGroup, p: *const u32) void {
+        g.async(io, readConst, .{p});
+    }
+    fn frameWithLocal(io: std.Io, g: *std.zest.TaskGroup, x: u32) void {
+        const local: u32 = x + 1;
+        spawnHelper(io, g, &local); //~ ERROR: zest.core.dangling_return
+    }
+    pub fn zest_entry(io: std.Io, x: u32) anyerror!void {
+        var group = std.zest.TaskGroup.init();
+        defer group.cancel(io);
+        frameWithLocal(io, &group, x);
+        try group.await(io);
+    }
+};
+
+// --- Neon Round 2 Regression Tests ---
+
+const case_r2_loop_backedge_cancel_after_await = struct {
+    fn work(x: u32) u32 {
+        return x + 1;
+    }
+    pub fn zest_entry(io: std.Io) void {
+        var fut = std.zest.async(io, work, .{1});
+        _ = fut.await(io);
+        var i: usize = 0;
+        while (i < 2) : (i += 1) { //~ ERROR: zest.core.loop_move
+            _ = fut.cancel(io);
+        }
+    }
+};
+
+const case_r2_loop_backedge_cond_await_then_cond_cancel = struct {
+    fn work(x: u32) u32 {
+        return x + 1;
+    }
+    pub fn zest_entry(io: std.Io, cond1: bool, cond2: bool) void {
+        var fut = std.zest.async(io, work, .{1});
+        defer _ = fut.cancel(io);
+        if (cond1) {
+            _ = fut.await(io);
+        }
+        var i: usize = 0;
+        while (i < 2) : (i += 1) { //~ ERROR: zest.core.loop_move
+            if (cond2) {
+                _ = fut.cancel(io);
+            }
+        }
+    }
+};
+
+const case_r2_wrap_conditional_channel_alt_buf_mutate = struct {
+    const Wrap = struct { ch: *std.zest.Channel(u32) };
+    fn worker(io: std.Io, w: Wrap) std.Io.Cancelable!void {
+        _ = w.ch.getOne(io) catch {};
+    }
+    pub fn zest_entry(io: std.Io, cond: bool) anyerror!void {
+        var b1: [4]u32 = @splat(0);
+        var b2: [4]u32 = @splat(0);
+        var ch = if (cond) std.zest.Channel(u32).init(&b1) else std.zest.Channel(u32).init(&b2);
+        const w_tmp = Wrap{ .ch = &ch };
+        var w: Wrap = undefined;
+        w = w_tmp;
+        var fut = try std.zest.concurrent(io, worker, .{ io, w });
+        defer fut.cancel(io) catch {};
+        b2[0] = 99; //~ ERROR: zest.core.alias_conflict
+        try fut.await(io);
+    }
+};
+
+const case_r2_multi_origin_group_alt_borrow_race = struct {
+    fn readCfg(p: *const u32) void {
+        std.mem.doNotOptimizeAway(p.*);
+    }
+    pub fn zest_entry(io: std.Io, cond: bool) anyerror!void {
+        var g1 = std.zest.TaskGroup.init();
+        defer g1.cancel(io);
+        var g2 = std.zest.TaskGroup.init();
+        defer g2.cancel(io);
+        var cfg: u32 = 1;
+        const gp = if (cond) &g1 else &g2;
+        gp.async(io, readCfg, .{&cfg});
+        try g1.await(io);
+        cfg = 99; //~ ERROR: zest.core.alias_conflict
+        try g2.await(io);
+    }
+};
+
+const case_r2_multi_origin_group_param_local_uaf = struct {
+    fn readCfg(p: *const u32) void {
+        std.mem.doNotOptimizeAway(p.*);
+    }
+    fn bad(io: std.Io, g_param: *std.zest.TaskGroup, cond: bool, x: u32) anyerror!void {
+        var g1 = std.zest.TaskGroup.init();
+        defer g1.cancel(io);
+        const cfg: u32 = x + 1;
+        const gp = if (cond) &g1 else g_param;
+        gp.async(io, readCfg, .{&cfg}); //~ ERROR: zest.core.dangling_return
+        try g1.await(io);
+    }
+    pub fn zest_entry(io: std.Io, cond: bool, x: u32) anyerror!void {
+        var outer = std.zest.TaskGroup.init();
+        defer outer.cancel(io);
+        try bad(io, &outer, cond, x);
+        try outer.await(io);
+    }
+};
+
+const case_r2_multi_origin_group_helper_race = struct {
+    fn readCfg(p: *const u32) void {
+        std.mem.doNotOptimizeAway(p.*);
+    }
+    fn spawnHelper(gp: *std.zest.TaskGroup, io: std.Io, p: *const u32) void {
+        gp.async(io, readCfg, .{p});
+    }
+    pub fn zest_entry(io: std.Io, cond: bool) anyerror!void {
+        var g1 = std.zest.TaskGroup.init();
+        defer g1.cancel(io);
+        var g2 = std.zest.TaskGroup.init();
+        defer g2.cancel(io);
+        var cfg: u32 = 1;
+        const gp = if (cond) &g1 else &g2;
+        spawnHelper(gp, io, &cfg);
+        try g1.await(io);
+        cfg = 99; //~ ERROR: zest.core.alias_conflict
+        try g2.await(io);
+    }
+};
+
+const case_r2_multi_origin_group_helper_param_uaf = struct {
+    fn readCfg(p: *const u32) void {
+        std.mem.doNotOptimizeAway(p.*);
+    }
+    fn spawnHelper(gp: *std.zest.TaskGroup, io: std.Io, p: *const u32) void {
+        gp.async(io, readCfg, .{p});
+    }
+    fn bad(io: std.Io, g_param: *std.zest.TaskGroup, cond: bool, x: u32) anyerror!void {
+        var g1 = std.zest.TaskGroup.init();
+        defer g1.cancel(io);
+        const cfg: u32 = x + 1;
+        const gp = if (cond) &g1 else g_param;
+        spawnHelper(gp, io, &cfg); //~ ERROR: zest.core.dangling_return
+        try g1.await(io);
+    }
+    pub fn zest_entry(io: std.Io, cond: bool, x: u32) anyerror!void {
+        var outer = std.zest.TaskGroup.init();
+        defer outer.cancel(io);
+        try bad(io, &outer, cond, x);
+        try outer.await(io);
+    }
+};
+
+const case_r2_composite_bundle_1hop_race = struct {
+    const Bundle = struct { g: std.zest.TaskGroup, cfg: u32 };
+    const Pair = struct { g: *std.zest.TaskGroup, cfg: *const u32 };
+    fn readCfg(p: *const u32) void {
+        std.mem.doNotOptimizeAway(p.*);
+    }
+    fn helper(io: std.Io, p: Pair) void {
+        p.g.async(io, readCfg, .{p.cfg});
+    }
+    pub fn zest_entry(io: std.Io) anyerror!void {
+        var b = Bundle{ .g = std.zest.TaskGroup.init(), .cfg = 1 };
+        defer b.g.cancel(io);
+        helper(io, .{ .g = &b.g, .cfg = &b.cfg });
+        b.cfg = 99; //~ ERROR: zest.core.alias_conflict
+        try b.g.await(io);
+    }
+};
+
+const case_r2_composite_bundle_2hop_param_uaf = struct {
+    const Bundle = struct { g: std.zest.TaskGroup, cfg: u32 };
+    const Pair = struct { g: *std.zest.TaskGroup, cfg: *const u32 };
+    fn readCfg(p: *const u32) void {
+        std.mem.doNotOptimizeAway(p.*);
+    }
+    fn helper(io: std.Io, p: Pair) void {
+        p.g.async(io, readCfg, .{p.cfg});
+    }
+    fn bad(io: std.Io, g_param: *std.zest.TaskGroup, x: u32) anyerror!void {
+        var b = Bundle{ .g = std.zest.TaskGroup.init(), .cfg = x + 1 };
+        defer b.g.cancel(io);
+        helper(io, .{ .g = g_param, .cfg = &b.cfg }); //~ ERROR: zest.core.dangling_return
+        try b.g.await(io);
+    }
+    pub fn zest_entry(io: std.Io, x: u32) anyerror!void {
+        var outer = std.zest.TaskGroup.init();
+        defer outer.cancel(io);
+        try bad(io, &outer, x);
+        try outer.await(io);
+    }
+};
+
+const case_r2_composite_param_bundle_uaf = struct {
+    const Bundle = struct { g: std.zest.TaskGroup, cfg: u32 };
+    const Pair = struct { g: *std.zest.TaskGroup, cfg: *const u32 };
+    fn readCfg(p: *const u32) void {
+        std.mem.doNotOptimizeAway(p.*);
+    }
+    fn helper(io: std.Io, p: Pair) void {
+        p.g.async(io, readCfg, .{p.cfg});
+    }
+    fn bad(io: std.Io, b: *Bundle) void {
+        helper(io, .{ .g = &b.g, .cfg = &b.cfg });
+        b.cfg = 99; //~ ERROR: zest.core.alias_conflict
+    }
+    pub fn zest_entry(io: std.Io) anyerror!void {
+        var outer = Bundle{ .g = std.zest.TaskGroup.init(), .cfg = 1 };
+        defer outer.g.cancel(io);
+        bad(io, &outer);
+        try outer.g.await(io);
+    }
+};
+
+const case_r2_async_mutex_param_struct_clobber = struct {
+    fn clobber(mu: *std.zest.AsyncMutex(u32)) void {
+        mu.* = std.zest.AsyncMutex(u32).init(0); //~ ERROR: zest.core.mutex_bypass
+    }
+    pub fn zest_entry() void {
+        var mu = std.zest.AsyncMutex(u32).init(1);
+        clobber(&mu);
+    }
+};
+
+const case_r2_mutex_param_struct_clobber = struct {
+    fn clobber(mu: *std.zest.Mutex(u32)) void {
+        mu.* = std.zest.Mutex(u32).init(0); //~ ERROR: zest.core.mutex_bypass
+    }
+    pub fn zest_entry() void {
+        var mu = std.zest.Mutex(u32).init(1);
+        clobber(&mu);
+    }
+};
+
+// --- Phase 3: SimIo Core Zest Safety Checks ---
+
+const case_sim_io_leak = struct {
+    pub fn zest_entry(gpa: std.mem.Allocator) void {
+        var sim = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+        _ = &sim;
+        return; //~ ERROR: zest.core.leak
+    }
+};
+
+const case_sim_io_double_deinit = struct {
+    pub fn zest_entry(gpa: std.mem.Allocator) void {
+        var sim = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+        sim.deinit();
+        sim.deinit(); //~ ERROR: zest.core.double_free
+    }
+};
+
+const case_sim_io_use_io_after_deinit = struct {
+    pub fn zest_entry(gpa: std.mem.Allocator) i96 {
+        var sim = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+        const io = sim.io();
+        sim.deinit(); //~ ERROR: zest.core.alias_conflict
+        return std.Io.Clock.awake.now(io).toNanoseconds();
+    }
+};
+
+const case_sim_io_return_dangling_io = struct {
+    fn bad(gpa: std.mem.Allocator) std.Io {
+        var sim = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+        defer sim.deinit(); //~ ERROR: zest.core.alias_conflict
+        return sim.io();
+    }
+    pub fn zest_entry(gpa: std.mem.Allocator) void {
+        const io = bad(gpa);
+        std.mem.doNotOptimizeAway(io);
+    }
+};
+
+const case_sim_io_return_wrong_param_io = struct {
+    fn bad(sim1: *std.zest.SimIo, sim2: *std.zest.SimIo) std.Io {
+        _ = sim1;
+        return sim2.io(); //~ ERROR: zest.core.return_borrow
+    }
+    pub fn zest_entry(gpa: std.mem.Allocator) void {
+        var s1 = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+        defer s1.deinit();
+        var s2 = std.zest.SimIo.init(gpa, .{ .seed = 2 });
+        defer s2.deinit();
+        const io = bad(&s1, &s2);
+        std.mem.doNotOptimizeAway(io);
+    }
+};
+
+const case_sim_io_direct_field_bypass = struct {
+    pub fn zest_entry(gpa: std.mem.Allocator) i96 {
+        var sim = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+        defer sim.deinit();
+        return sim.current_time_ns; //~ ERROR: zest.core.type_wall
+    }
+};
+
+const case_sim_io_spawn_raw_mut_ptr = struct {
+    fn badWorker(sim: *std.zest.SimIo) void {
+        std.mem.doNotOptimizeAway(sim.nowNs());
+    }
+    pub fn zest_entry(gpa: std.mem.Allocator) void {
+        var sim = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+        defer sim.deinit();
+        const io = sim.io();
+        var fut = std.zest.async(io, badWorker, .{&sim}); //~ ERROR: zest.core.spawn_unsync
+        fut.await(io);
+    }
+};
+
+// --- Phase 3 Neon Round 1 Red-Team Regression Cases ---
+
+const case_sim_io_r1_move_while_io_live = struct {
+    pub fn zest_entry(gpa: std.mem.Allocator) i96 {
+        var sim = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+        const io = sim.io();
+        var sim2 = sim; //~ ERROR: zest.core.alias_conflict
+        defer sim2.deinit();
+        return std.Io.Clock.awake.now(io).toNanoseconds();
+    }
+};
+
+const case_sim_io_r1_helper_return_io_uaf = struct {
+    fn getIo(sim: *std.zest.SimIo) std.Io {
+        return sim.io();
+    }
+    pub fn zest_entry(gpa: std.mem.Allocator) i96 {
+        var sim = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+        const io = getIo(&sim);
+        sim.deinit(); //~ ERROR: zest.core.alias_conflict
+        return std.Io.Clock.awake.now(io).toNanoseconds();
+    }
+};
+
+const case_sim_io_r1_helper_return_ctx_wrong_param = struct {
+    const Ctx = struct { io: std.Io };
+    fn stealCtx(other: *const u32, sim: *std.zest.SimIo) Ctx {
+        _ = other;
+        return .{ .io = sim.io() }; //~ ERROR: zest.core.return_borrow
+    }
+    pub fn zest_entry(gpa: std.mem.Allocator) i96 {
+        const tag: u32 = 1;
+        var sim = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+        defer sim.deinit();
+        const ctx = stealCtx(&tag, &sim);
+        return std.Io.Clock.awake.now(ctx.io).toNanoseconds();
+    }
+};
+
+const case_sim_io_r1_out_param_stash_io = struct {
+    fn stashIo(io: std.Io, out: *?std.Io) void {
+        out.* = io; //~ ERROR: zest.core.stored_ref
+    }
+    pub fn zest_entry(gpa: std.mem.Allocator) i96 {
+        var slot: ?std.Io = null;
+        {
+            var sim = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+            defer sim.deinit();
+            stashIo(sim.io(), &slot);
+        }
+        return std.Io.Clock.awake.now(slot.?).toNanoseconds();
+    }
+};
+
+const case_sim_io_r1_out_param_stash_from_sim = struct {
+    fn stashFromSim(out: *?std.Io, sim: *std.zest.SimIo) void {
+        out.* = sim.io(); //~ ERROR: zest.core.stored_ref
+    }
+    pub fn zest_entry(gpa: std.mem.Allocator) i96 {
+        var slot: ?std.Io = null;
+        {
+            var sim = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+            defer sim.deinit();
+            stashFromSim(&slot, &sim);
+        }
+        return std.Io.Clock.awake.now(slot.?).toNanoseconds();
+    }
+};
+
+const case_sim_io_r1_wrap_optional_uaf = struct {
+    pub fn zest_entry(gpa: std.mem.Allocator) i96 {
+        var sim = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+        const opt: ?std.Io = sim.io();
+        sim.deinit(); //~ ERROR: zest.core.alias_conflict
+        return std.Io.Clock.awake.now(opt.?).toNanoseconds();
+    }
+};
+
+const case_sim_io_r1_wrap_errunion_uaf = struct {
+    pub fn zest_entry(gpa: std.mem.Allocator) anyerror!i96 {
+        var sim = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+        const res: anyerror!std.Io = sim.io();
+        sim.deinit(); //~ ERROR: zest.core.alias_conflict
+        return std.Io.Clock.awake.now(try res).toNanoseconds();
+    }
+};
+
+const case_sim_io_r1_array_extract_uaf = struct {
+    pub fn zest_entry(gpa: std.mem.Allocator, idx: usize) i96 {
+        var sim = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+        const arr = [1]std.Io{sim.io()};
+        const io2 = arr[idx];
+        sim.deinit(); //~ ERROR: zest.core.alias_conflict
+        return std.Io.Clock.awake.now(io2).toNanoseconds();
+    }
+};
+
+// --- Phase 3 Neon Round 2 Red-Team Regression Cases ---
+
+const case_sim_io_r2_chosen_io_uaf = struct {
+    pub fn zest_entry(gpa: std.mem.Allocator, cond: bool) i96 {
+        var sim1 = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+        defer sim1.deinit();
+        var sim2 = std.zest.SimIo.init(gpa, .{ .seed = 2 });
+        const chosen: *std.zest.SimIo = if (cond) &sim1 else &sim2;
+        const io = chosen.io();
+        sim2.deinit(); //~ ERROR: zest.core.alias_conflict
+        return std.Io.Clock.awake.now(io).toNanoseconds();
+    }
+};
+
+const case_sim_io_r2_chosen_io_wrong_param = struct {
+    fn bad(sim1: *std.zest.SimIo, sim2: *std.zest.SimIo, cond: bool) std.Io {
+        const chosen = if (cond) sim1 else sim2;
+        return chosen.io(); //~ ERROR: zest.core.return_borrow
+    }
+    pub fn zest_entry(gpa: std.mem.Allocator, cond: bool) i96 {
+        var s1 = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+        defer s1.deinit();
+        var s2 = std.zest.SimIo.init(gpa, .{ .seed = 2 });
+        defer s2.deinit();
+        const io = bad(&s1, &s2, cond);
+        return std.Io.Clock.awake.now(io).toNanoseconds();
+    }
+};
+
+const case_sim_io_r2_opt_ptr_helper_io_uaf = struct {
+    fn getIoOpt(sim: ?*std.zest.SimIo) std.Io {
+        return sim.?.io();
+    }
+    pub fn zest_entry(gpa: std.mem.Allocator) i96 {
+        var sim = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+        const io = getIoOpt(&sim);
+        sim.deinit(); //~ ERROR: zest.core.alias_conflict
+        return std.Io.Clock.awake.now(io).toNanoseconds();
+    }
+};
+
+const case_sim_io_r2_holder_helper_io_uaf = struct {
+    const Holder = struct { sim: *std.zest.SimIo };
+    fn getIoHolder(h: Holder) std.Io {
+        return h.sim.io();
+    }
+    pub fn zest_entry(gpa: std.mem.Allocator) i96 {
+        var sim = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+        const io = getIoHolder(.{ .sim = &sim });
+        sim.deinit(); //~ ERROR: zest.core.alias_conflict
+        return std.Io.Clock.awake.now(io).toNanoseconds();
+    }
+};
+
+const case_sim_io_r2_slice_extract_uaf = struct {
+    pub fn zest_entry(gpa: std.mem.Allocator, idx: usize) i96 {
+        var sim = std.zest.SimIo.init(gpa, .{ .seed = 1 });
+        var arr = [1]std.Io{sim.io()};
+        const s: []const std.Io = arr[0..1];
+        const io2 = s[idx];
+        sim.deinit(); //~ ERROR: zest.core.alias_conflict
+        return std.Io.Clock.awake.now(io2).toNanoseconds();
+    }
+};
+
+pub fn main() void {
+    const io = std.Io.failing;
+    case_leak_zest_future.zest_entry(io);
+    case_leak_std_io_future.zest_entry(io);
+    _ = case_leak_future_on_try_early_return.zest_entry(io, false) catch 0;
+    case_leak_unstored_future.zest_entry(io);
+    case_leak_task_group.zest_entry(io);
+    case_leak_std_io_group.zest_entry(io);
+    std.mem.doNotOptimizeAway(case_double_await_future.zest_entry(io));
+    std.mem.doNotOptimizeAway(case_await_after_cancel_future.zest_entry(io));
+    std.mem.doNotOptimizeAway(case_double_cancel_future.zest_entry(io));
+    case_spawn_into_awaited_task_group.zest_entry(io) catch {};
+    std.mem.doNotOptimizeAway(case_mutate_stack_var_while_future_borrows.zest_entry(io));
+    case_mutate_stack_var_while_task_group_borrows.zest_entry(io) catch {};
+    case_mutate_channel_buf_while_active.zest_entry(io) catch {};
+    case_spawn_raw_mut_ptr_io_async.zest_entry(io);
+    case_spawn_raw_mut_slice_task_group.zest_entry(io) catch {};
+    _ = case_spawn_raw_mut_ptr_select_first.zest_entry(io) catch 0;
+    case_channel_non_send_elem.zest_entry();
+    case_async_mutex_non_send_payload.zest_entry();
+    std.mem.doNotOptimizeAway(case_return_local_future_borrowing_stack.zest_entry(io));
+    std.mem.doNotOptimizeAway(case_return_direct_future_borrowing_stack.zest_entry(io));
+    std.mem.doNotOptimizeAway(case_async_mutex_direct_field_bypass.zest_entry());
+    case_future_direct_field_bypass.zest_entry(io);
+    var runtime_x: u32 = 7;
+    std.mem.doNotOptimizeAway(&runtime_x);
+    std.mem.doNotOptimizeAway(case_pass_unstored_future_with_borrow.zest_entry(io, runtime_x));
+    case_return_local_channel.zest_entry();
+    case_loop_backedge_mutate_borrowed_by_task_group.zest_entry(io) catch {};
+    case_spawn_local_onto_param_task_group.zest_entry(io, runtime_x) catch {};
+    case_future_returning_ref_rejected.zest_entry(io);
+    var runtime_cond: bool = true;
+    std.mem.doNotOptimizeAway(&runtime_cond);
+    case_r1_group_cancel_await_join_then_spawn.zest_entry(io, runtime_cond, runtime_x) catch {};
+    case_r1_group_partial_cancel_then_spawn.zest_entry(io, runtime_cond) catch {};
+    std.mem.doNotOptimizeAway(case_r1_future_cancel_await_join_then_return.zest_entry(io, runtime_cond));
+    std.mem.doNotOptimizeAway(case_r1_future_partial_await_then_return.zest_entry(io, runtime_cond));
+    std.mem.doNotOptimizeAway(case_r1_transitive_slice_ptr_borrow.zest_entry(io));
+    std.mem.doNotOptimizeAway(case_r1_transitive_view_struct_ptr_borrow.zest_entry(io));
+    case_r1_channel_in_struct_buf_mutate.zest_entry(io) catch {};
+    case_r1_conditional_channel_alt_buf_mutate.zest_entry(io, runtime_cond) catch {};
+    std.mem.doNotOptimizeAway(case_r1_conditional_view_alt_borrow_mutate.zest_entry(io, runtime_cond));
+    _ = case_r1_async_mutex_with_lock_escape_ptr.zest_entry(io) catch 0;
+    std.mem.doNotOptimizeAway(case_r1_async_mutex_with_lock_uncancelable_escape_ptr.zest_entry(io));
+    case_r1_async_mutex_with_lock_ctx_task_group.zest_entry(io) catch {};
+    case_r1_1hop_helper_group_borrow_race.zest_entry(io) catch {};
+    case_r1_2hop_helper_group_local_uaf.zest_entry(io, runtime_x) catch {};
+    var runtime_cond2: bool = false;
+    std.mem.doNotOptimizeAway(&runtime_cond2);
+    case_r2_loop_backedge_cancel_after_await.zest_entry(io);
+    case_r2_loop_backedge_cond_await_then_cond_cancel.zest_entry(io, runtime_cond, runtime_cond2);
+    case_r2_wrap_conditional_channel_alt_buf_mutate.zest_entry(io, runtime_cond) catch {};
+    case_r2_multi_origin_group_alt_borrow_race.zest_entry(io, runtime_cond) catch {};
+    case_r2_multi_origin_group_param_local_uaf.zest_entry(io, runtime_cond, runtime_x) catch {};
+    case_r2_multi_origin_group_helper_race.zest_entry(io, runtime_cond) catch {};
+    case_r2_multi_origin_group_helper_param_uaf.zest_entry(io, runtime_cond, runtime_x) catch {};
+    case_r2_composite_bundle_1hop_race.zest_entry(io) catch {};
+    case_r2_composite_bundle_2hop_param_uaf.zest_entry(io, runtime_x) catch {};
+    case_r2_composite_param_bundle_uaf.zest_entry(io) catch {};
+    case_r2_async_mutex_param_struct_clobber.zest_entry();
+    case_r2_mutex_param_struct_clobber.zest_entry();
+    var fba_buf: [64]u8 = @splat(0);
+    var fba = std.heap.FixedBufferAllocator.init(&fba_buf);
+    const alloc = fba.allocator();
+    case_sim_io_leak.zest_entry(alloc);
+    case_sim_io_double_deinit.zest_entry(alloc);
+    std.mem.doNotOptimizeAway(case_sim_io_use_io_after_deinit.zest_entry(alloc));
+    case_sim_io_return_dangling_io.zest_entry(alloc);
+    case_sim_io_return_wrong_param_io.zest_entry(alloc);
+    std.mem.doNotOptimizeAway(case_sim_io_direct_field_bypass.zest_entry(alloc));
+    case_sim_io_spawn_raw_mut_ptr.zest_entry(alloc);
+    std.mem.doNotOptimizeAway(case_sim_io_r1_move_while_io_live.zest_entry(alloc));
+    std.mem.doNotOptimizeAway(case_sim_io_r1_helper_return_io_uaf.zest_entry(alloc));
+    std.mem.doNotOptimizeAway(case_sim_io_r1_helper_return_ctx_wrong_param.zest_entry(alloc));
+    std.mem.doNotOptimizeAway(case_sim_io_r1_out_param_stash_io.zest_entry(alloc));
+    std.mem.doNotOptimizeAway(case_sim_io_r1_out_param_stash_from_sim.zest_entry(alloc));
+    std.mem.doNotOptimizeAway(case_sim_io_r1_wrap_optional_uaf.zest_entry(alloc));
+    _ = case_sim_io_r1_wrap_errunion_uaf.zest_entry(alloc) catch 0;
+    var runtime_idx: usize = 0;
+    std.mem.doNotOptimizeAway(&runtime_idx);
+    std.mem.doNotOptimizeAway(case_sim_io_r1_array_extract_uaf.zest_entry(alloc, runtime_idx));
+    std.mem.doNotOptimizeAway(case_sim_io_r2_chosen_io_uaf.zest_entry(alloc, runtime_cond));
+    std.mem.doNotOptimizeAway(case_sim_io_r2_chosen_io_wrong_param.zest_entry(alloc, runtime_cond));
+    std.mem.doNotOptimizeAway(case_sim_io_r2_opt_ptr_helper_io_uaf.zest_entry(alloc));
+    std.mem.doNotOptimizeAway(case_sim_io_r2_holder_helper_io_uaf.zest_entry(alloc));
+    std.mem.doNotOptimizeAway(case_sim_io_r2_slice_extract_uaf.zest_entry(alloc, runtime_idx));
+}

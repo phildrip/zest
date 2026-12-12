@@ -6,11 +6,16 @@
 //! - `BoundedArray(T, capacity)`: fixed-capacity array-backed list tracking an initialized prefix.
 //! - `pod`: alignment-safe, bounds-checked byte views for plain-old-data types.
 //! - `splitAt` and `splitAtConst`: bounds-checked disjoint slice splitting.
+//! - Structured async primitives on Zig 0.17 `std.Io`: `Future`, `TaskGroup`, `Channel`,
+//!   `AsyncMutex`, `async`, `concurrent`, `selectFirst`, and `SimIo` deterministic simulator.
 
 const std = @import("std.zig");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
 const native_endian = builtin.target.cpu.arch.endian();
+
+/// Single-threaded deterministic cooperative-fiber `std.Io` runtime for simulation testing.
+pub const SimIo = @import("zest/sim_io.zig").SimIo;
 
 /// A generational handle referencing a slot inside `Pool(T, capacity)`.
 ///
@@ -1049,6 +1054,318 @@ pub fn scope(
     }
 }
 
+/// Affine structured-concurrency handle wrapping `std.Io.Future(T)`.
+///
+/// Why: Plain `std.Io.Future(T)` provides zero compile-time leak or borrow safety.
+/// Core Zest tracks `std.zest.Future(T)` (and `std.Io.Future(T)`) as an affine `Owner`:
+/// every future must be joined via `.await(io)` or `.cancel(io)` on every control-flow
+/// path (including `try` early returns), and borrowed stack arguments passed into the
+/// spawned task remain read-locked until completion.
+///
+/// How: Zero-overhead wrapper directly embedding `std.Io.Future(T)` with no extra
+/// runtime state or heap allocation.
+pub fn Future(comptime T: type) type {
+    return struct {
+        const Self = @This();
+
+        /// Result type produced when this future completes.
+        pub const Result = T;
+
+        raw: std.Io.Future(T),
+
+        /// Waits (yielding the active `std.Io` task/fiber) until the task finishes and
+        /// returns its result. Safe to pair with `defer _ = fut.cancel(io);`.
+        pub fn await(self: *Self, io: std.Io) T {
+            return self.raw.await(io);
+        }
+
+        /// Requests cooperative cancellation (`error.Canceled` at the task's next `std.Io`
+        /// cancellation point) and waits until the task exits before returning its result.
+        /// Idempotent when called after `await` (e.g. from `defer _ = fut.cancel(io);`).
+        pub fn cancel(self: *Self, io: std.Io) T {
+            return self.raw.cancel(io);
+        }
+    };
+}
+
+/// Spawns `func` with `args` asynchronously on `io` and returns an affine `Future`.
+///
+/// Why: Provides opportunistic concurrency (may execute inline on single-threaded `Io`
+/// backends without failing with `ConcurrencyUnavailable`) while enforcing Core Zest's
+/// affine join and Send-safety rules.
+pub fn async(
+    io: std.Io,
+    comptime func: anytype,
+    args: std.meta.ArgsTuple(@TypeOf(func)),
+) Future(@typeInfo(@TypeOf(func)).@"fn".return_type.?) {
+    return .{ .raw = io.async(func, args) };
+}
+
+/// Spawns `func` with `args` with guaranteed concurrency on `io` and returns an affine `Future`.
+///
+/// Why: Required when caller and callee communicate concurrently (e.g. via `Channel` or
+/// `AsyncMutex`) so single-threaded backends fail explicitly with `error.ConcurrencyUnavailable`
+/// instead of deadlocking.
+pub fn concurrent(
+    io: std.Io,
+    comptime func: anytype,
+    args: std.meta.ArgsTuple(@TypeOf(func)),
+) std.Io.ConcurrentError!Future(@typeInfo(@TypeOf(func)).@"fn".return_type.?) {
+    return .{ .raw = try io.concurrent(func, args) };
+}
+
+/// Affine structured-concurrency task group wrapping `std.Io.Group`.
+///
+/// Why: Lets a scope fan out arbitrary concurrent tasks that safely borrow caller stack
+/// state without `Arc` or heap reference counting. Core Zest tracks `TaskGroup` as an
+/// affine `Owner` that must be joined via `.await(io)` or `.cancel(io)` on every path
+/// (canonically `var g = TaskGroup.init(); defer g.cancel(io); ... try g.await(io);`).
+///
+/// How: Zero-overhead wrapper directly embedding `std.Io.Group`.
+pub const TaskGroup = struct {
+    raw: std.Io.Group = .init,
+
+    /// Initializes an empty `TaskGroup` with no pending tasks.
+    pub fn init() TaskGroup {
+        return .{ .raw = .init };
+    }
+
+    /// Spawns `func` with `args` asynchronously into this group.
+    /// `func` must return `void` or `std.Io.Cancelable!void`.
+    pub fn async(
+        self: *TaskGroup,
+        io: std.Io,
+        comptime func: anytype,
+        args: std.meta.ArgsTuple(@TypeOf(func)),
+    ) void {
+        self.raw.async(io, func, args);
+    }
+
+    /// Spawns `func` with `args` with guaranteed concurrency into this group.
+    /// `func` must return `void` or `std.Io.Cancelable!void`.
+    pub fn concurrent(
+        self: *TaskGroup,
+        io: std.Io,
+        comptime func: anytype,
+        args: std.meta.ArgsTuple(@TypeOf(func)),
+    ) std.Io.ConcurrentError!void {
+        return self.raw.concurrent(io, func, args);
+    }
+
+    /// Blocks until every task spawned in this group finishes, propagating cancellation
+    /// requests to member tasks. Safe to pair with `defer group.cancel(io);`.
+    pub fn await(self: *TaskGroup, io: std.Io) std.Io.Cancelable!void {
+        return self.raw.await(io);
+    }
+
+    /// Requests cooperative cancellation on all pending tasks and waits until every
+    /// task exits so borrowed stack locals are never accessed after return.
+    pub fn cancel(self: *TaskGroup, io: std.Io) void {
+        self.raw.cancel(io);
+    }
+};
+
+/// Send-safe bounded MPMC channel wrapping `std.Io.Queue(T)`.
+///
+/// Why: Enables safe producer/consumer communication between concurrent tasks without
+/// raw shared mutable pointers or OS-thread-blocking locks; full/empty contention yields
+/// the executing `std.Io` task/fiber.
+///
+/// How: Borrows a caller-owned ring buffer `[]T` (classified as a synchronized `View`
+/// in Core Zest, which also enforces that `T` is a Send-safe `Value` type and prevents
+/// unsynchronized direct access to the backing buffer while the channel is live).
+pub fn Channel(comptime T: type) type {
+    comptime {
+        if (@sizeOf(T) == 0) {
+            @compileError("std.zest.Channel requires a non-zero-sized element type");
+        }
+    }
+    return struct {
+        const Self = @This();
+
+        /// Element type transmitted through this channel.
+        pub const Elem = T;
+
+        raw: std.Io.Queue(T),
+
+        /// Initializes a bounded channel backed by caller-owned `buffer`.
+        pub fn init(buffer: []T) Self {
+            return .{ .raw = .init(buffer) };
+        }
+
+        /// Appends `item` to the channel, yielding if full until space frees up, the
+        /// channel is closed (`error.Closed`), or the task is canceled (`error.Canceled`).
+        pub fn putOne(self: *Self, io: std.Io, item: T) (std.Io.Cancelable || std.Io.QueueClosedError)!void {
+            return self.raw.putOne(io, item);
+        }
+
+        /// Receives one item from the channel, yielding if empty until an item arrives,
+        /// the channel is closed and drained (`error.Closed`), or the task is canceled (`error.Canceled`).
+        pub fn getOne(self: *Self, io: std.Io) (std.Io.Cancelable || std.Io.QueueClosedError)!T {
+            return self.raw.getOne(io);
+        }
+
+        /// Marks the channel closed and wakes all blocked senders and receivers.
+        /// Any items already buffered remain readable via `getOne` before `error.Closed`.
+        pub fn close(self: *Self, io: std.Io) void {
+            self.raw.close(io);
+        }
+
+        /// Returns the fixed buffer capacity in elements of `T`.
+        pub fn capacity(self: *const Self) usize {
+            return self.raw.capacity();
+        }
+    };
+}
+
+fn AsyncMutexReturn(comptime R: type) type {
+    return switch (@typeInfo(R)) {
+        .error_union => |eu| (std.Io.Cancelable || eu.error_set)!eu.payload,
+        else => std.Io.Cancelable!R,
+    };
+}
+
+/// Data-owning async mutex wrapping `std.Io.Mutex` and payload `T`.
+///
+/// Why: Unlike `std.zest.Mutex(T)` (which spins on an atomic flag), `AsyncMutex(T)` uses
+/// `std.Io.Mutex` so lock contention yields the active `std.Io` task/fiber instead of
+/// burning CPU or blocking carrier threads. Core Zest forbids direct `.raw`/`.value`
+/// field access (`zest.core.mutex_bypass`), guaranteeing all accesses hold the lock.
+pub fn AsyncMutex(comptime T: type) type {
+    return struct {
+        const Self = @This();
+
+        raw: std.Io.Mutex = .init,
+        value: T,
+
+        /// Initializes an unlocked `AsyncMutex` owning `value`.
+        pub fn init(value: T) Self {
+            return .{ .value = value };
+        }
+
+        /// Acquires the lock (yielding on contention, cancelable via `error.Canceled`),
+        /// invokes `func(&self.value)` (or `func(&self.value, ctx)` when `ctx` is non-`void`),
+        /// and unlocks on return.
+        pub fn withLock(
+            self: *Self,
+            io: std.Io,
+            comptime func: anytype,
+            ctx: anytype,
+        ) AsyncMutexReturn(@typeInfo(@TypeOf(func)).@"fn".return_type.?) {
+            try self.raw.lock(io);
+            defer self.raw.unlock(io);
+            if (@TypeOf(ctx) == void) {
+                return func(&self.value);
+            } else {
+                return func(&self.value, ctx);
+            }
+        }
+
+        /// Same as `withLock`, except acquiring the lock does not introduce a cancellation
+        /// point (useful inside `defer` cleanup blocks).
+        pub fn withLockUncancelable(
+            self: *Self,
+            io: std.Io,
+            comptime func: anytype,
+            ctx: anytype,
+        ) @typeInfo(@TypeOf(func)).@"fn".return_type.? {
+            self.raw.lockUncancelable(io);
+            defer self.raw.unlock(io);
+            if (@TypeOf(ctx) == void) {
+                return func(&self.value);
+            } else {
+                return func(&self.value, ctx);
+            }
+        }
+    };
+}
+
+/// Computes the tagged union returned by `selectFirst(io, tasks)`, with one variant per
+/// task spec field whose payload type matches that task function's return type.
+pub fn SelectFirstResult(comptime Tasks: type) type {
+    const info = switch (@typeInfo(Tasks)) {
+        .@"struct" => |s| s,
+        else => @compileError("selectFirst expects a struct or tuple of .{ func, args } task specs"),
+    };
+    const count = info.field_names.len;
+    if (count == 0) @compileError("selectFirst requires at least one task");
+
+    var field_types: [count]type = undefined;
+    for (info.field_types, &field_types) |spec_ty, *out_ty| {
+        const spec_info = switch (@typeInfo(spec_ty)) {
+            .@"struct" => |s| s,
+            else => @compileError("each selectFirst entry must be a .{ func, args } tuple"),
+        };
+        if (!spec_info.is_tuple or spec_info.field_types.len != 2) {
+            @compileError("each selectFirst entry must be a 2-tuple .{ func, args }");
+        }
+        const fn_info = switch (@typeInfo(spec_info.field_types[0])) {
+            .@"fn" => |f| f,
+            else => @compileError("first element of each selectFirst entry must be a function"),
+        };
+        out_ty.* = fn_info.return_type orelse @compileError("selectFirst task function must have a concrete return type");
+    }
+    const Tag = @Enum(u32, .exhaustive, info.field_names, &std.simd.iota(u32, count));
+    return @Union(.auto, Tag, info.field_names, &field_types, &@splat(.{}));
+}
+
+fn SelectWireUnion(comptime Tasks: type, comptime U: type) type {
+    if (@sizeOf(U) > 0) return U;
+    // `std.Io.Select(U)` routes completions through `std.Io.Queue(U)` which divides by
+    // `@sizeOf(U)`. When `U` is zero-sized (e.g. a 1-branch `void` select), append a
+    // never-constructed `u8` padding variant so the wire union is non-zero-sized while
+    // preserving exact `std.Io.Select` cancellation and concurrency semantics.
+    const info = @typeInfo(Tasks).@"struct";
+    const count = info.field_names.len;
+    const u_info = @typeInfo(U).@"union";
+    var wire_names: [count + 1][]const u8 = undefined;
+    var wire_types: [count + 1]type = undefined;
+    for (u_info.field_names, u_info.field_types, 0..) |fname, fty, i| {
+        wire_names[i] = fname;
+        wire_types[i] = fty;
+    }
+    wire_names[count] = "_zest_zst_pad";
+    wire_types[count] = u8;
+    const WireTag = @Enum(u32, .exhaustive, &wire_names, &std.simd.iota(u32, count + 1));
+    return @Union(.auto, WireTag, &wire_names, &wire_types, &@splat(.{}));
+}
+
+/// Structured race helper: spawns every `.{ func, args }` branch concurrently via
+/// `std.Io.Select`, awaits the first branch to complete, and **cancels and joins all
+/// remaining losers** before returning so borrowed stack state is never accessed after return.
+///
+/// How: Allocates a stack-resident result buffer sized for all branches and uses
+/// `defer sel.cancelDiscard()` (which closes the internal queue prior to canceling the
+/// group) so losers cannot deadlock even if multiple tasks complete simultaneously.
+/// Zero-sized result unions (such as a 1-branch `void` select) transparently route through
+/// a non-zero-sized `SelectWireUnion` so `std.Io.Queue` never divides by zero.
+pub fn selectFirst(
+    io: std.Io,
+    tasks: anytype,
+) (std.Io.ConcurrentError || std.Io.Cancelable)!SelectFirstResult(@TypeOf(tasks)) {
+    const Tasks = @TypeOf(tasks);
+    const U = SelectFirstResult(Tasks);
+    const WireU = SelectWireUnion(Tasks, U);
+    const info = @typeInfo(Tasks).@"struct";
+    var buf: [info.field_names.len]WireU = undefined;
+    var sel = std.Io.Select(WireU).init(io, &buf);
+    defer sel.cancelDiscard();
+    inline for (info.field_names) |name| {
+        const spec = @field(tasks, name);
+        try sel.concurrent(@field(std.Io.Select(WireU).Field, name), spec[0], spec[1]);
+    }
+    const raw = try sel.await();
+    if (comptime WireU == U) {
+        return raw;
+    }
+    inline for (info.field_names) |name| {
+        if (raw == @field(std.Io.Select(WireU).Field, name)) {
+            return @unionInit(U, name, @field(raw, name));
+        }
+    }
+    unreachable;
+}
+
 test "Mutex and Scope basic usage" {
     var m = Mutex(u32).init(10);
     const inc = struct {
@@ -1058,5 +1375,1488 @@ test "Mutex and Scope basic usage" {
         }
     }.run;
     try std.testing.expectEqual(@as(u32, 15), m.withLock(inc, @as(u32, 5)));
+}
+
+test "zest Future, async, concurrent, and idempotent cancel after await" {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const Helpers = struct {
+        fn addConfig(cfg: *const u32, delta: u32) u32 {
+            return cfg.* + delta;
+        }
+        fn setFlag(flag: *std.atomic.Value(u32)) void {
+            flag.store(1, .release);
+        }
+        fn waitUntilCanceled(inner_io: std.Io, done: *std.atomic.Value(u32)) std.Io.Cancelable!u32 {
+            defer done.store(1, .release);
+            try inner_io.sleep(.fromSeconds(60), .awake);
+            return 99;
+        }
+    };
+
+    var cfg: u32 = 30;
+    var f_val: Future(u32) = async(io, Helpers.addConfig, .{ &cfg, 12 });
+    defer _ = f_val.cancel(io);
+    try std.testing.expectEqual(@as(u32, 42), f_val.await(io));
+    // Mutating cfg after await is safe once the future has completed.
+    cfg = 100;
+    try std.testing.expectEqual(@as(u32, 100), cfg);
+
+    // Void-returning future.
+    var flag: std.atomic.Value(u32) = .init(0);
+    var f_void: Future(void) = async(io, Helpers.setFlag, .{&flag});
+    f_void.await(io);
+    try std.testing.expectEqual(@as(u32, 1), flag.load(.acquire));
+
+    // Cancellation path via concurrent future.
+    var canceled_done: std.atomic.Value(u32) = .init(0);
+    var f_cancel = try concurrent(io, Helpers.waitUntilCanceled, .{ io, &canceled_done });
+    try std.testing.expectError(error.Canceled, f_cancel.cancel(io));
+    try std.testing.expectEqual(@as(u32, 1), canceled_done.load(.acquire));
+}
+
+test "zest TaskGroup async, concurrent, await, and structured cancel" {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const Workers = struct {
+        fn addAtomic(acc: *std.atomic.Value(u32), val: *const u32) void {
+            _ = acc.fetchAdd(val.*, .acq_rel);
+        }
+        fn sleepCanceled(inner_io: std.Io, exited: *std.atomic.Value(u32)) std.Io.Cancelable!void {
+            defer exited.store(1, .release);
+            try inner_io.sleep(.fromSeconds(60), .awake);
+        }
+    };
+
+    var total: std.atomic.Value(u32) = .init(0);
+    const a: u32 = 15;
+    const b: u32 = 27;
+    {
+        var group = TaskGroup.init();
+        defer group.cancel(io);
+        group.async(io, Workers.addAtomic, .{ &total, &a });
+        try group.concurrent(io, Workers.addAtomic, .{ &total, &b });
+        try group.await(io);
+    }
+    try std.testing.expectEqual(@as(u32, 42), total.load(.acquire));
+
+    // Structured cancellation joins member tasks before returning.
+    var exited: std.atomic.Value(u32) = .init(0);
+    {
+        var group = TaskGroup.init();
+        try group.concurrent(io, Workers.sleepCanceled, .{ io, &exited });
+        group.cancel(io);
+    }
+    try std.testing.expectEqual(@as(u32, 1), exited.load(.acquire));
+}
+
+test "zest Channel producer/consumer and close semantics" {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const Workers = struct {
+        fn producer(inner_io: std.Io, ch: *Channel(u32)) std.Io.Cancelable!void {
+            defer ch.close(inner_io);
+            var i: u32 = 1;
+            while (i <= 10) : (i += 1) {
+                ch.putOne(inner_io, i) catch |err| switch (err) {
+                    error.Closed => return,
+                    error.Canceled => return error.Canceled,
+                };
+            }
+        }
+        fn consumer(inner_io: std.Io, ch: *Channel(u32), sum: *std.atomic.Value(u32)) std.Io.Cancelable!void {
+            while (true) {
+                const item = ch.getOne(inner_io) catch |err| switch (err) {
+                    error.Closed => return,
+                    error.Canceled => return error.Canceled,
+                };
+                _ = sum.fetchAdd(item, .acq_rel);
+            }
+        }
+    };
+
+    var buf: [3]u32 = undefined;
+    var ch = Channel(u32).init(&buf);
+    try std.testing.expectEqual(@as(usize, 3), ch.capacity());
+
+    var sum: std.atomic.Value(u32) = .init(0);
+    var group = TaskGroup.init();
+    defer group.cancel(io);
+    try group.concurrent(io, Workers.producer, .{ io, &ch });
+    try group.concurrent(io, Workers.consumer, .{ io, &ch, &sum });
+    try group.await(io);
+
+    try std.testing.expectEqual(@as(u32, 55), sum.load(.acquire));
+    try std.testing.expectError(error.Closed, ch.getOne(io));
+    try std.testing.expectError(error.Closed, ch.putOne(io, 99));
+}
+
+test "zest AsyncMutex concurrent updates" {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const Workers = struct {
+        fn addOne(v: *u32, delta: u32) u32 {
+            v.* += delta;
+            return v.*;
+        }
+        fn readVal(v: *u32) u32 {
+            return v.*;
+        }
+        fn worker(inner_io: std.Io, mu: *AsyncMutex(u32), iters: u32) std.Io.Cancelable!void {
+            var i: u32 = 0;
+            while (i < iters) : (i += 1) {
+                _ = try mu.withLock(inner_io, addOne, @as(u32, 1));
+            }
+        }
+    };
+
+    var mu = AsyncMutex(u32).init(0);
+    var group = TaskGroup.init();
+    defer group.cancel(io);
+    try group.concurrent(io, Workers.worker, .{ io, &mu, 200 });
+    try group.concurrent(io, Workers.worker, .{ io, &mu, 200 });
+    try group.await(io);
+
+    try std.testing.expectEqual(@as(u32, 400), try mu.withLock(io, Workers.readVal, {}));
+    try std.testing.expectEqual(@as(u32, 400), mu.withLockUncancelable(io, Workers.readVal, {}));
+}
+
+test "zest selectFirst returns winner and cancels+joins losers before return" {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const Workers = struct {
+        fn fast(cfg: *const u32) u32 {
+            return cfg.* + 1;
+        }
+        fn slow(inner_io: std.Io, loser_joined: *std.atomic.Value(u32)) std.Io.Cancelable!u32 {
+            defer loser_joined.store(1, .release);
+            try inner_io.sleep(.fromSeconds(60), .awake);
+            return 0;
+        }
+    };
+
+    const cfg: u32 = 41;
+    var loser_joined: std.atomic.Value(u32) = .init(0);
+    const winner = try selectFirst(io, .{
+        .fast = .{ Workers.fast, .{&cfg} },
+        .slow = .{ Workers.slow, .{ io, &loser_joined } },
+    });
+
+    switch (winner) {
+        .fast => |v| try std.testing.expectEqual(@as(u32, 42), v),
+        .slow => return error.UnexpectedWinner,
+    }
+    // Loser MUST have been canceled and joined before selectFirst returned.
+    try std.testing.expectEqual(@as(u32, 1), loser_joined.load(.acquire));
+}
+
+test "zest selectFirst handles 1-branch void result without ZST division by zero" {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const Workers = struct {
+        fn setFlag(flag: *std.atomic.Value(u32)) void {
+            flag.store(7, .release);
+        }
+    };
+
+    var flag: std.atomic.Value(u32) = .init(0);
+    const winner = try selectFirst(io, .{
+        .only = .{ Workers.setFlag, .{&flag} },
+    });
+    switch (winner) {
+        .only => {},
+    }
+    try std.testing.expectEqual(@as(u32, 7), flag.load(.acquire));
+}
+
+test "zest SimIo virtual time travel completes 24h in under 5ms wall clock" {
+    const wall_start = std.Io.Clock.awake.now(std.testing.io);
+
+    var sim = SimIo.init(std.testing.allocator, .{
+        .seed = 42,
+        .schedule_strategy = .random,
+        .initial_time_ns = 0,
+    });
+    defer sim.deinit();
+    const io = sim.io();
+
+    const Record = struct {
+        id: u8,
+        done_ns: i96,
+    };
+    const State = struct {
+        order: [3]Record = undefined,
+        len: usize = 0,
+    };
+    const Workers = struct {
+        fn sleepAndRecord(
+            inner_io: std.Io,
+            state: *State,
+            id: u8,
+            duration: std.Io.Duration,
+        ) std.Io.Cancelable!void {
+            try inner_io.sleep(duration, .awake);
+            const now = std.Io.Clock.awake.now(inner_io).toNanoseconds();
+            state.order[state.len] = .{ .id = id, .done_ns = now };
+            state.len += 1;
+        }
+    };
+
+    var state: State = .{};
+    var group = TaskGroup.init();
+    defer group.cancel(io);
+    try group.concurrent(io, Workers.sleepAndRecord, .{ io, &state, 1, std.Io.Duration.fromSeconds(3600) }); // 1 hour
+    try group.concurrent(io, Workers.sleepAndRecord, .{ io, &state, 2, std.Io.Duration.fromSeconds(600) }); // 10 minutes
+    try group.concurrent(io, Workers.sleepAndRecord, .{ io, &state, 3, std.Io.Duration.fromSeconds(86400) }); // 1 day
+    try group.await(io);
+
+    const wall_elapsed_ns = wall_start.durationTo(std.Io.Clock.awake.now(std.testing.io)).toNanoseconds();
+    try std.testing.expect(wall_elapsed_ns < 5 * std.time.ns_per_ms);
+
+    try std.testing.expectEqual(@as(usize, 3), state.len);
+    try std.testing.expectEqual(@as(u8, 2), state.order[0].id);
+    try std.testing.expectEqual(@as(i96, 600 * std.time.ns_per_s), state.order[0].done_ns);
+    try std.testing.expectEqual(@as(u8, 1), state.order[1].id);
+    try std.testing.expectEqual(@as(i96, 3600 * std.time.ns_per_s), state.order[1].done_ns);
+    try std.testing.expectEqual(@as(u8, 3), state.order[2].id);
+    try std.testing.expectEqual(@as(i96, 86_400_000_000_000), state.order[2].done_ns);
+    try std.testing.expectEqual(@as(i96, 86_400_000_000_000), sim.nowNs());
+
+    const st = sim.stats();
+    try std.testing.expectEqual(@as(u64, 3), st.tasks_spawned);
+    try std.testing.expectEqual(@as(u64, 3), st.tasks_completed);
+    try std.testing.expectEqual(@as(u64, 3), st.virtual_sleeps);
+    try std.testing.expectEqual(@as(i96, 86_400_000_000_000), st.current_time_ns);
+}
+
+test "zest SimIo bounded Channel multiple producers and consumers" {
+    var sim = SimIo.init(std.testing.allocator, .{ .seed = 1337, .schedule_strategy = .random });
+    defer sim.deinit();
+    const io = sim.io();
+
+    const Workers = struct {
+        fn producer(
+            inner_io: std.Io,
+            ch: *Channel(u32),
+            start_val: u32,
+            count: u32,
+            remaining_producers: *std.atomic.Value(u32),
+        ) std.Io.Cancelable!void {
+            defer {
+                if (remaining_producers.fetchSub(1, .acq_rel) == 1) {
+                    ch.close(inner_io);
+                }
+            }
+            var i: u32 = 0;
+            while (i < count) : (i += 1) {
+                ch.putOne(inner_io, start_val + i) catch |err| switch (err) {
+                    error.Closed => return,
+                    error.Canceled => return error.Canceled,
+                };
+            }
+        }
+        fn consumer(
+            inner_io: std.Io,
+            ch: *Channel(u32),
+            sum: *std.atomic.Value(u64),
+            consumed: *std.atomic.Value(u32),
+        ) std.Io.Cancelable!void {
+            while (true) {
+                const item = ch.getOne(inner_io) catch |err| switch (err) {
+                    error.Closed => return,
+                    error.Canceled => return error.Canceled,
+                };
+                _ = sum.fetchAdd(item, .acq_rel);
+                _ = consumed.fetchAdd(1, .acq_rel);
+            }
+        }
+    };
+
+    var buf: [4]u32 = undefined;
+    var ch = Channel(u32).init(&buf);
+    var remaining_producers: std.atomic.Value(u32) = .init(4);
+    var sum: std.atomic.Value(u64) = .init(0);
+    var consumed: std.atomic.Value(u32) = .init(0);
+
+    var group = TaskGroup.init();
+    defer group.cancel(io);
+    // 4 producers * 25 items = 100 items: 1..=100, sum = 5050.
+    try group.concurrent(io, Workers.producer, .{ io, &ch, 1, 25, &remaining_producers });
+    try group.concurrent(io, Workers.producer, .{ io, &ch, 26, 25, &remaining_producers });
+    try group.concurrent(io, Workers.producer, .{ io, &ch, 51, 25, &remaining_producers });
+    try group.concurrent(io, Workers.producer, .{ io, &ch, 76, 25, &remaining_producers });
+    // 3 concurrent consumers draining the capacity-4 channel.
+    try group.concurrent(io, Workers.consumer, .{ io, &ch, &sum, &consumed });
+    try group.concurrent(io, Workers.consumer, .{ io, &ch, &sum, &consumed });
+    try group.concurrent(io, Workers.consumer, .{ io, &ch, &sum, &consumed });
+    try group.await(io);
+
+    try std.testing.expectEqual(@as(u32, 100), consumed.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 5050), sum.load(.acquire));
+    try std.testing.expectError(error.Closed, ch.getOne(io));
+    try std.testing.expect(sim.stats().futex_waits > 0);
+    try std.testing.expect(sim.stats().futex_wakes > 0);
+}
+
+test "zest SimIo AsyncMutex contention with 8 concurrent tasks and sleeps" {
+    var sim = SimIo.init(std.testing.allocator, .{ .seed = 9001, .schedule_strategy = .random });
+    defer sim.deinit();
+    const io = sim.io();
+
+    const Workers = struct {
+        fn incWithYield(v: *u64, inner_io: std.Io) std.Io.Cancelable!void {
+            const cur = v.*;
+            // Sleep while holding the mutex to force deterministic contention across fibers.
+            try inner_io.sleep(.fromMicroseconds(10), .awake);
+            v.* = cur + 1;
+        }
+        fn readVal(v: *u64) u64 {
+            return v.*;
+        }
+        fn worker(inner_io: std.Io, mu: *AsyncMutex(u64), iters: u32) std.Io.Cancelable!void {
+            var i: u32 = 0;
+            while (i < iters) : (i += 1) {
+                try mu.withLock(inner_io, incWithYield, inner_io);
+                try inner_io.sleep(.zero, .awake);
+            }
+        }
+    };
+
+    var mu = AsyncMutex(u64).init(0);
+    var group = TaskGroup.init();
+    defer group.cancel(io);
+    var t: u32 = 0;
+    while (t < 8) : (t += 1) {
+        try group.concurrent(io, Workers.worker, .{ io, &mu, 50 });
+    }
+    try group.await(io);
+
+    try std.testing.expectEqual(@as(u64, 400), try mu.withLock(io, Workers.readVal, {}));
+    try std.testing.expectEqual(@as(i96, 400 * 10 * std.time.ns_per_us), sim.nowNs());
+    try std.testing.expect(sim.stats().futex_waits > 0);
+}
+
+test "zest SimIo TaskGroup selectFirst races fast 10ms vs slow 10h and cancels loser" {
+    var sim = SimIo.init(std.testing.allocator, .{ .seed = 777, .schedule_strategy = .random });
+    defer sim.deinit();
+    const io = sim.io();
+
+    const Workers = struct {
+        fn fast(inner_io: std.Io) std.Io.Cancelable!u32 {
+            try inner_io.sleep(.fromMilliseconds(10), .awake);
+            return 101;
+        }
+        fn slow(inner_io: std.Io, canceled_flag: *std.atomic.Value(u32)) std.Io.Cancelable!u32 {
+            defer canceled_flag.store(1, .release);
+            try inner_io.sleep(.fromSeconds(10 * 3600), .awake);
+            return 999;
+        }
+    };
+
+    var canceled_flag: std.atomic.Value(u32) = .init(0);
+    const winner = try selectFirst(io, .{
+        .fast = .{ Workers.fast, .{io} },
+        .slow = .{ Workers.slow, .{ io, &canceled_flag } },
+    });
+
+    switch (winner) {
+        .fast => |res| try std.testing.expectEqual(@as(u32, 101), try res),
+        .slow => return error.UnexpectedWinner,
+    }
+    try std.testing.expectEqual(@as(u32, 1), canceled_flag.load(.acquire));
+    try std.testing.expectEqual(@as(i96, 10 * std.time.ns_per_ms), sim.nowNs());
+    try std.testing.expect(sim.stats().tasks_canceled >= 1);
+}
+
+test "zest SimIo bit-for-bit seed reproducibility and interleaving diversity" {
+    const TraceEvent = struct {
+        task_id: u8,
+        step: u8,
+        rand_byte: u8,
+        time_ns: i96,
+    };
+
+    const Harness = struct {
+        const TraceLog = struct {
+            events: [96]TraceEvent = undefined,
+            len: usize = 0,
+            checksum: u64 = 0,
+
+            fn append(self: *@This(), ev: TraceEvent) void {
+                self.events[self.len] = ev;
+                self.len += 1;
+            }
+        };
+
+        const Ctx = struct {
+            io: std.Io,
+            mu: *AsyncMutex(TraceLog),
+            ch: *Channel(u32),
+            remaining_senders: *std.atomic.Value(u32),
+            consumed_sum: *std.atomic.Value(u64),
+        };
+
+        fn record(log: *TraceLog, ev: TraceEvent) void {
+            log.append(ev);
+        }
+
+        fn addCheck(log: *TraceLog, val: u64) void {
+            log.checksum += val;
+        }
+
+        fn senderTask(ctx: *const Ctx, id: u8) std.Io.Cancelable!void {
+            defer {
+                if (ctx.remaining_senders.fetchSub(1, .acq_rel) == 1) {
+                    ctx.ch.close(ctx.io);
+                }
+            }
+            var step: u8 = 0;
+            while (step < 4) : (step += 1) {
+                var rbuf: [1]u8 = undefined;
+                ctx.io.random(&rbuf);
+                const delay_us: i64 = @as(i64, rbuf[0] % 5) + 1;
+                try ctx.io.sleep(.fromMicroseconds(delay_us), .awake);
+                const now = std.Io.Clock.awake.now(ctx.io).toNanoseconds();
+                try ctx.mu.withLock(ctx.io, record, TraceEvent{
+                    .task_id = id,
+                    .step = step,
+                    .rand_byte = rbuf[0],
+                    .time_ns = now,
+                });
+                const val: u32 = @as(u32, id) * 10 + step + 1;
+                ctx.ch.putOne(ctx.io, val) catch |err| switch (err) {
+                    error.Closed => return,
+                    error.Canceled => return error.Canceled,
+                };
+            }
+        }
+
+        fn receiverTask(ctx: *const Ctx, id: u8) std.Io.Cancelable!void {
+            var step: u8 = 0;
+            while (true) : (step += 1) {
+                const item = ctx.ch.getOne(ctx.io) catch |err| switch (err) {
+                    error.Closed => return,
+                    error.Canceled => return error.Canceled,
+                };
+                var rbuf: [1]u8 = undefined;
+                ctx.io.random(&rbuf);
+                const now = std.Io.Clock.awake.now(ctx.io).toNanoseconds();
+                try ctx.mu.withLock(ctx.io, record, TraceEvent{
+                    .task_id = id,
+                    .step = step,
+                    .rand_byte = rbuf[0],
+                    .time_ns = now,
+                });
+                try ctx.mu.withLock(ctx.io, addCheck, @as(u64, item));
+                _ = ctx.consumed_sum.fetchAdd(item, .acq_rel);
+            }
+        }
+
+        fn runSeed(seed: u64) !struct { log: TraceLog, end_ns: i96, sum: u64 } {
+            var sim = SimIo.init(std.testing.allocator, .{
+                .seed = seed,
+                .schedule_strategy = .random,
+            });
+            defer sim.deinit();
+            const io = sim.io();
+
+            var mu = AsyncMutex(TraceLog).init(.{});
+            var buf: [2]u32 = undefined;
+            var ch = Channel(u32).init(&buf);
+            var remaining_senders: std.atomic.Value(u32) = .init(4);
+            var consumed_sum: std.atomic.Value(u64) = .init(0);
+            const ctx: Ctx = .{
+                .io = io,
+                .mu = &mu,
+                .ch = &ch,
+                .remaining_senders = &remaining_senders,
+                .consumed_sum = &consumed_sum,
+            };
+
+            var group = TaskGroup.init();
+            defer group.cancel(io);
+            // 4 senders + 2 receivers = 6 concurrent tasks.
+            try group.concurrent(io, senderTask, .{ &ctx, 1 });
+            try group.concurrent(io, senderTask, .{ &ctx, 2 });
+            try group.concurrent(io, senderTask, .{ &ctx, 3 });
+            try group.concurrent(io, senderTask, .{ &ctx, 4 });
+            try group.concurrent(io, receiverTask, .{ &ctx, 10 });
+            try group.concurrent(io, receiverTask, .{ &ctx, 11 });
+            try group.await(io);
+
+            const readLog = struct {
+                fn get(l: *TraceLog) TraceLog {
+                    return l.*;
+                }
+            }.get;
+            return .{
+                .log = try mu.withLock(io, readLog, {}),
+                .end_ns = sim.nowNs(),
+                .sum = consumed_sum.load(.acquire),
+            };
+        }
+    };
+
+    // Expected sum: for id in 1..=4, step in 0..4 => sum(id*10 + step + 1)
+    // = 4*(10+20+30+40) + 4*(1+2+3+4) = 400 + 40 = 440.
+    const run_a = try Harness.runSeed(0xCAFE_BABE);
+    const run_b = try Harness.runSeed(0xCAFE_BABE);
+
+    try std.testing.expectEqual(@as(u64, 440), run_a.sum);
+    try std.testing.expectEqual(@as(u64, 440), run_a.log.checksum);
+    try std.testing.expectEqual(@as(usize, 32), run_a.log.len); // 16 sends + 16 recvs
+    try std.testing.expectEqual(run_a.end_ns, run_b.end_ns);
+    try std.testing.expectEqual(run_a.log.len, run_b.log.len);
+    for (run_a.log.events[0..run_a.log.len], run_b.log.events[0..run_b.log.len]) |ea, eb| {
+        try std.testing.expectEqual(ea, eb);
+    }
+
+    // Across 10 distinct seeds, all produce the exact invariant sum (440) while exploring
+    // genuinely distinct interleavings (task_id order sequences).
+    var distinct_orders: usize = 0;
+    var first_order: [32]u8 = undefined;
+    var seed_idx: u64 = 1;
+    while (seed_idx <= 10) : (seed_idx += 1) {
+        const res = try Harness.runSeed(seed_idx *% 0x9E37_79B9_7F4A_7C15);
+        try std.testing.expectEqual(@as(u64, 440), res.sum);
+        try std.testing.expectEqual(@as(u64, 440), res.log.checksum);
+        try std.testing.expectEqual(@as(usize, 32), res.log.len);
+
+        var cur_order: [32]u8 = undefined;
+        for (res.log.events[0..32], 0..) |ev, i| {
+            cur_order[i] = ev.task_id;
+        }
+        if (seed_idx == 1) {
+            first_order = cur_order;
+            distinct_orders = 1;
+        } else if (!std.mem.eql(u8, &first_order, &cur_order)) {
+            distinct_orders += 1;
+        }
+    }
+    try std.testing.expect(distinct_orders >= 5);
+}
+
+test "zest SimIo cancel protection, recancel, and futexWaitTimeout virtual deadline" {
+    var sim = SimIo.init(std.testing.allocator, .{
+        .seed = 2026,
+        .schedule_strategy = .fifo,
+        .initial_time_ns = 1_000_000,
+    });
+    defer sim.deinit();
+    const io = sim.io();
+
+    const Workers = struct {
+        fn protectedTask(
+            inner_io: std.Io,
+            protected_completed: *std.atomic.Value(u32),
+            saw_first_cancel: *std.atomic.Value(u32),
+            saw_recancel: *std.atomic.Value(u32),
+        ) std.Io.Cancelable!void {
+            // Protected section must finish its full 20ms virtual sleep despite cancel at t=+5ms.
+            {
+                const old = inner_io.swapCancelProtection(.blocked);
+                defer _ = inner_io.swapCancelProtection(old);
+                try inner_io.sleep(.fromMilliseconds(20), .awake);
+                protected_completed.store(1, .release);
+            }
+            // Now unblocked: first cancelation point must observe error.Canceled.
+            inner_io.checkCancel() catch |err| switch (err) {
+                error.Canceled => {
+                    saw_first_cancel.store(1, .release);
+                    // One-shot: next checkCancel without recancel must succeed.
+                    try inner_io.checkCancel();
+                    // Re-arm cancellation and observe it again.
+                    inner_io.recancel();
+                    inner_io.checkCancel() catch |err2| switch (err2) {
+                        error.Canceled => {
+                            saw_recancel.store(1, .release);
+                            return error.Canceled;
+                        },
+                    };
+                },
+            };
+        }
+    };
+
+    var protected_completed: std.atomic.Value(u32) = .init(0);
+    var saw_first_cancel: std.atomic.Value(u32) = .init(0);
+    var saw_recancel: std.atomic.Value(u32) = .init(0);
+
+    var fut = try concurrent(io, Workers.protectedTask, .{
+        io,
+        &protected_completed,
+        &saw_first_cancel,
+        &saw_recancel,
+    });
+    // Sleep 5ms, then cancel while protectedTask is inside its 20ms cancel-protected sleep.
+    try io.sleep(.fromMilliseconds(5), .awake);
+    try std.testing.expectEqual(@as(i96, 1_000_000 + 5 * std.time.ns_per_ms), sim.nowNs());
+    try std.testing.expectError(error.Canceled, fut.cancel(io));
+
+    try std.testing.expectEqual(@as(u32, 1), protected_completed.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), saw_first_cancel.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), saw_recancel.load(.acquire));
+    // Virtual clock must have advanced to 1ms + 20ms for the protected sleep!
+    try std.testing.expectEqual(@as(i96, 1_000_000 + 20 * std.time.ns_per_ms), sim.nowNs());
+
+    // Now verify futexWaitTimeout wakes precisely at the virtual deadline.
+    var futex_word: u32 = 42;
+    const before_ns = sim.nowNs();
+    try io.futexWaitTimeout(u32, &futex_word, 42, .{
+        .duration = .{ .raw = .fromMilliseconds(35), .clock = .awake },
+    });
+    try std.testing.expectEqual(before_ns + 35 * std.time.ns_per_ms, sim.nowNs());
+
+    // Also verify Io.Event.waitTimeout returns error.Timeout at exact virtual deadline.
+    var ev: std.Io.Event = .unset;
+    const ev_start = sim.nowNs();
+    try std.testing.expectError(error.Timeout, ev.waitTimeout(io, .{
+        .duration = .{ .raw = .fromMilliseconds(15), .clock = .awake },
+    }));
+    try std.testing.expectEqual(ev_start + 15 * std.time.ns_per_ms, sim.nowNs());
+}
+
+test "zest SimIo edge cases: cancel never-started, cancel finished, large aligned args, nested group cancel" {
+    var sim = SimIo.init(std.testing.allocator, .{ .seed = 1234, .schedule_strategy = .fifo });
+    defer sim.deinit();
+    const io = sim.io();
+
+    const LargeAligned = struct {
+        data: [2048]u8 align(64),
+    };
+    const Workers = struct {
+        fn checkCancelImmediate(inner_io: std.Io) std.Io.Cancelable!u32 {
+            try inner_io.checkCancel();
+            return 7;
+        }
+        fn instantVal() u32 {
+            return 55;
+        }
+        fn transformLarge(in: LargeAligned) LargeAligned {
+            var out = in;
+            out.data[0] ^= 0xFF;
+            out.data[2047] ^= 0xAA;
+            return out;
+        }
+        fn innerSleep(inner_io: std.Io, exited: *std.atomic.Value(u32)) std.Io.Cancelable!void {
+            defer exited.store(1, .release);
+            try inner_io.sleep(.fromSeconds(3600), .awake);
+        }
+        fn outerAwaitingGroup(inner_io: std.Io, inner_exited: *std.atomic.Value(u32)) std.Io.Cancelable!u32 {
+            var g = TaskGroup.init();
+            defer g.cancel(inner_io);
+            g.concurrent(inner_io, innerSleep, .{ inner_io, inner_exited }) catch return 0;
+            try g.await(inner_io);
+            return 99;
+        }
+    };
+
+    // 1. Cancel a never-started future (still queued in FIFO ready_queue).
+    var f_never = try concurrent(io, Workers.checkCancelImmediate, .{io});
+    try std.testing.expectError(error.Canceled, f_never.cancel(io));
+
+    // 2. Cancel an already-completed future (yield to let it complete first).
+    var f_done = try concurrent(io, Workers.instantVal, .{});
+    try io.sleep(.zero, .awake);
+    try std.testing.expectEqual(@as(u32, 55), f_done.cancel(io));
+
+    // 3. Large (2 KiB) and over-aligned (align(64)) context and result buffers.
+    var payload: LargeAligned = .{ .data = @splat(0x5A) };
+    payload.data[0] = 0x0F;
+    payload.data[2047] = 0x55;
+    var f_big = try concurrent(io, Workers.transformLarge, .{payload});
+    const res_big = f_big.await(io);
+    try std.testing.expectEqual(@as(u8, 0xF0), res_big.data[0]);
+    try std.testing.expectEqual(@as(u8, 0xFF), res_big.data[2047]);
+    try std.testing.expectEqual(@as(u8, 0x5A), res_big.data[100]);
+
+    // 4. Nested TaskGroup cancellation propagation.
+    var inner_exited: std.atomic.Value(u32) = .init(0);
+    var f_nested = try concurrent(io, Workers.outerAwaitingGroup, .{ io, &inner_exited });
+    try io.sleep(.fromMilliseconds(1), .awake);
+    try std.testing.expectError(error.Canceled, f_nested.cancel(io));
+    try std.testing.expectEqual(@as(u32, 1), inner_exited.load(.acquire));
+    try std.testing.expectEqual(@as(i96, std.time.ns_per_ms), sim.nowNs());
+}
+
+test "zest SimIo FIFO vs LIFO order, randomSecure determinism, max_context_switches, and futex tombstone stress" {
+    const OrderRecorder = struct {
+        buf: [4]u8 = undefined,
+        len: usize = 0,
+        fn push(self: *@This(), id: u8) void {
+            self.buf[self.len] = id;
+            self.len += 1;
+        }
+    };
+
+    // FIFO order: spawned 1, 2, 3 -> runs 1, 2, 3.
+    {
+        var sim = SimIo.init(std.testing.allocator, .{
+            .schedule_strategy = .fifo,
+            .max_context_switches = 64,
+        });
+        defer sim.deinit();
+        const io = sim.io();
+        var rec: OrderRecorder = .{};
+        var g = TaskGroup.init();
+        defer g.cancel(io);
+        try g.concurrent(io, OrderRecorder.push, .{ &rec, 1 });
+        try g.concurrent(io, OrderRecorder.push, .{ &rec, 2 });
+        try g.concurrent(io, OrderRecorder.push, .{ &rec, 3 });
+        try g.await(io);
+        try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, rec.buf[0..rec.len]);
+    }
+
+    // LIFO order: spawned 1, 2, 3 -> runs 3, 2, 1.
+    {
+        var sim = SimIo.init(std.testing.allocator, .{
+            .schedule_strategy = .lifo,
+            .max_context_switches = 64,
+        });
+        defer sim.deinit();
+        const io = sim.io();
+        var rec: OrderRecorder = .{};
+        var g = TaskGroup.init();
+        defer g.cancel(io);
+        try g.concurrent(io, OrderRecorder.push, .{ &rec, 1 });
+        try g.concurrent(io, OrderRecorder.push, .{ &rec, 2 });
+        try g.concurrent(io, OrderRecorder.push, .{ &rec, 3 });
+        try g.await(io);
+        try std.testing.expectEqualSlices(u8, &.{ 3, 2, 1 }, rec.buf[0..rec.len]);
+    }
+
+    // Deterministic `randomSecure` across identical seeds + distinct futex address tombstone stress.
+    var r1: [32]u8 = undefined;
+    var r2: [32]u8 = undefined;
+    {
+        var sim1 = SimIo.init(std.testing.allocator, .{ .seed = 0xDEADBEEF });
+        defer sim1.deinit();
+        try sim1.io().randomSecure(&r1);
+
+        var sim2 = SimIo.init(std.testing.allocator, .{ .seed = 0xDEADBEEF });
+        defer sim2.deinit();
+        try sim2.io().randomSecure(&r2);
+        try std.testing.expectEqualSlices(u8, &r1, &r2);
+
+        // Stress 256 distinct futex addresses inserting and removing via virtual timeouts
+        // to ensure open-addressing tombstones never exhaust `futex_queues`.
+        var words: [256]u32 = @splat(0);
+        const io2 = sim2.io();
+        for (&words) |*w| {
+            try io2.futexWaitTimeout(u32, w, 0, .{
+                .duration = .{ .raw = .fromNanoseconds(10), .clock = .awake },
+            });
+        }
+        try std.testing.expectEqual(@as(i96, 256 * 10), sim2.nowNs());
+    }
+}
+
+test "zest SimIo fiber_stack_size clamps minimum and avoids maxInt alignment overflow" {
+    // Small stack sizes clamp cleanly to >= 16 KiB and 16-byte alignment.
+    {
+        var sim_small = SimIo.init(std.testing.allocator, .{ .fiber_stack_size = 0 });
+        defer sim_small.deinit();
+        const io = sim_small.io();
+        const work = struct {
+            fn f() u32 {
+                return 123;
+            }
+        }.f;
+        var fut = try concurrent(io, work, .{});
+        try std.testing.expectEqual(@as(u32, 123), fut.await(io));
+    }
+
+    // Near-maxInt(usize) stack size must NOT panic with integer overflow in SimIo.init!
+    // (No task is spawned so no allocation of maxInt bytes is attempted.)
+    {
+        var sim_huge = SimIo.init(std.testing.allocator, .{
+            .fiber_stack_size = std.math.maxInt(usize),
+        });
+        defer sim_huge.deinit();
+        try std.testing.expectEqual(@as(i96, 0), sim_huge.nowNs());
+    }
+    {
+        var sim_huge2 = SimIo.init(std.testing.allocator, .{
+            .fiber_stack_size = std.math.maxInt(usize) - 7,
+        });
+        defer sim_huge2.deinit();
+        try std.testing.expectEqual(@as(i96, 0), sim_huge2.nowNs());
+    }
+
+    // `fiber_stack_size = maxInt(usize)` with `guard_pages = true` must NOT overflow usize
+    // when aligning up and prepending the guard page; `concurrent` returns ConcurrencyUnavailable
+    // cleanly and `deinit` asserts `mapped_stacks == 0`.
+    {
+        var sim_guarded_huge = SimIo.init(std.testing.allocator, .{
+            .fiber_stack_size = std.math.maxInt(usize),
+            .guard_pages = true,
+            .measure_stack_watermark = true,
+        });
+        defer sim_guarded_huge.deinit();
+        const io = sim_guarded_huge.io();
+        const work = struct {
+            fn f() u32 {
+                return 7;
+            }
+        }.f;
+        try std.testing.expectError(error.ConcurrencyUnavailable, concurrent(io, work, .{}));
+        try std.testing.expectEqual(@as(u64, 0), sim_guarded_huge.stats().tasks_spawned);
+        try std.testing.expectEqual(@as(usize, 0), sim_guarded_huge.stats().peak_fiber_stack_bytes);
+    }
+}
+
+test "zest SimIo remains safely movable after tasks finish" {
+    const Helpers = struct {
+        fn sleepMs(inner_io: std.Io, ms: i64) std.Io.Cancelable!u32 {
+            try inner_io.sleep(.fromMilliseconds(ms), .awake);
+            return @intCast(ms);
+        }
+        fn makeWarmedSim(gpa: std.mem.Allocator) !SimIo {
+            var sim = SimIo.init(gpa, .{ .seed = 55 });
+            errdefer sim.deinit();
+            const io = sim.io();
+            var fut = try concurrent(io, sleepMs, .{ io, 10 });
+            const r = try fut.await(io);
+            try std.testing.expectEqual(@as(u32, 10), r);
+            // Return `sim` by value after tasks finished -> moves `sim` to caller's frame!
+            return sim;
+        }
+    };
+
+    var moved_sim = try Helpers.makeWarmedSim(std.testing.allocator);
+    defer moved_sim.deinit();
+    try std.testing.expectEqual(@as(i96, 10 * std.time.ns_per_ms), moved_sim.nowNs());
+
+    const io2 = moved_sim.io();
+    var fut2 = try concurrent(io2, Helpers.sleepMs, .{ io2, 25 });
+    const r2 = try fut2.await(io2);
+    try std.testing.expectEqual(@as(u32, 25), r2);
+    try std.testing.expectEqual(@as(i96, 35 * std.time.ns_per_ms), moved_sim.nowNs());
+}
+
+test "zest SimIo guard_pages and measure_stack_watermark tracking and stack recycling" {
+    const stack_size: usize = 64 * 1024;
+    const Workers = struct {
+        noinline fn heavyStackTask(inner_io: std.Io) std.Io.Cancelable!u32 {
+            var buf: [4096]u8 = undefined;
+            // Prevent LLVM SROA in ReleaseFast/ReleaseSafe from shrinking `buf` to 3 scalar slots.
+            std.mem.doNotOptimizeAway(&buf);
+            const vol: [*]volatile u8 = &buf;
+            vol[0] = 0x11;
+            vol[2048] = 0x22;
+            vol[4095] = 0x33;
+            try inner_io.sleep(.fromMilliseconds(1), .awake);
+            return @as(u32, vol[0]) + @as(u32, vol[2048]) + @as(u32, vol[4095]);
+        }
+
+        noinline fn lightStackTask(x: u32) u32 {
+            return x * 3 + 1;
+        }
+
+        fn addToMutex(v: *u64, delta: u64) void {
+            v.* += delta;
+        }
+
+        fn producer(
+            inner_io: std.Io,
+            ch: *Channel(u32),
+            val: u32,
+            remaining: *std.atomic.Value(u32),
+        ) std.Io.Cancelable!void {
+            defer {
+                if (remaining.fetchSub(1, .acq_rel) == 1) ch.close(inner_io);
+            }
+            try inner_io.sleep(.fromMicroseconds(val * 10), .awake);
+            ch.putOne(inner_io, val) catch |err| switch (err) {
+                error.Closed => return,
+                error.Canceled => return error.Canceled,
+            };
+        }
+
+        fn consumer(inner_io: std.Io, ch: *Channel(u32), mu: *AsyncMutex(u64)) std.Io.Cancelable!void {
+            while (true) {
+                const item = ch.getOne(inner_io) catch |err| switch (err) {
+                    error.Closed => return,
+                    error.Canceled => return error.Canceled,
+                };
+                try mu.withLock(inner_io, addToMutex, @as(u64, item));
+            }
+        }
+    };
+
+    // 1. Default (`measure_stack_watermark = false`) reports 0 watermark bytes.
+    {
+        var sim_off = SimIo.init(std.testing.allocator, .{ .seed = 1 });
+        defer sim_off.deinit();
+        const io = sim_off.io();
+        var f = try concurrent(io, Workers.lightStackTask, .{10});
+        try std.testing.expectEqual(@as(u32, 31), f.await(io));
+        try std.testing.expectEqual(@as(usize, 0), sim_off.stats().peak_fiber_stack_bytes);
+        try std.testing.expectEqual(@as(usize, 0), sim_off.stats().last_fiber_stack_bytes);
+    }
+
+    // 2. Guard pages + watermark tracking + stack recycling accuracy.
+    {
+        var sim = SimIo.init(std.testing.allocator, .{
+            .seed = 42,
+            .schedule_strategy = .fifo,
+            .fiber_stack_size = stack_size,
+            .guard_pages = true,
+            .measure_stack_watermark = true,
+        });
+        defer sim.deinit();
+        const io = sim.io();
+
+        // Phase A: heavy stack fiber (> 4 KiB frame).
+        var f_heavy = try concurrent(io, Workers.heavyStackTask, .{io});
+        try std.testing.expectEqual(@as(u32, 0x11 + 0x22 + 0x33), try f_heavy.await(io));
+        const st_heavy = sim.stats();
+        try std.testing.expect(st_heavy.last_fiber_stack_bytes >= 4096);
+        try std.testing.expect(st_heavy.last_fiber_stack_bytes < stack_size);
+        try std.testing.expectEqual(st_heavy.last_fiber_stack_bytes, st_heavy.peak_fiber_stack_bytes);
+
+        // Phase B: light fiber reuses the exact recycled guarded stack; watermark MUST reset
+        // so `last_fiber_stack_bytes` drops sharply while `peak_fiber_stack_bytes` stays high!
+        var f_light = try concurrent(io, Workers.lightStackTask, .{14});
+        try std.testing.expectEqual(@as(u32, 43), f_light.await(io));
+        const st_light = sim.stats();
+        try std.testing.expect(st_light.last_fiber_stack_bytes > 0);
+        try std.testing.expect(st_light.last_fiber_stack_bytes < st_heavy.last_fiber_stack_bytes);
+        try std.testing.expectEqual(st_heavy.peak_fiber_stack_bytes, st_light.peak_fiber_stack_bytes);
+
+        // Phase C: concurrent TaskGroup with Channel, AsyncMutex, and sleep on guarded stacks.
+        var buf: [4]u32 = undefined;
+        var ch = Channel(u32).init(&buf);
+        var mu = AsyncMutex(u64).init(0);
+        var remaining: std.atomic.Value(u32) = .init(8);
+        var group = TaskGroup.init();
+        defer group.cancel(io);
+        var i: u32 = 1;
+        while (i <= 8) : (i += 1) {
+            try group.concurrent(io, Workers.producer, .{ io, &ch, i, &remaining });
+        }
+        var c: u32 = 0;
+        while (c < 4) : (c += 1) {
+            try group.concurrent(io, Workers.consumer, .{ io, &ch, &mu });
+        }
+        try group.await(io);
+
+        const readVal = struct {
+            fn f(v: *u64) u64 {
+                return v.*;
+            }
+        }.f;
+        try std.testing.expectEqual(@as(u64, 36), try mu.withLock(io, readVal, {}));
+        const st_final = sim.stats();
+        try std.testing.expectEqual(@as(u64, 14), st_final.tasks_completed);
+        try std.testing.expect(st_final.peak_fiber_stack_bytes >= st_heavy.peak_fiber_stack_bytes);
+        try std.testing.expect(st_final.peak_fiber_stack_bytes < stack_size);
+    }
+}
+
+test "zest SimIo 1000-fiber stress with Channel, AsyncMutex, virtual sleeps, guard pages, and watermark" {
+    const num_producers: u32 = 500;
+    const num_consumers: u32 = 500;
+    const total_fibers: u64 = num_producers + num_consumers;
+    const stack_size: usize = 64 * 1024;
+
+    const wall_start = std.Io.Clock.awake.now(std.testing.io);
+
+    var sim = SimIo.init(std.testing.allocator, .{
+        .seed = 20260417,
+        .schedule_strategy = .random,
+        .fiber_stack_size = stack_size,
+        .guard_pages = true,
+        .measure_stack_watermark = true,
+    });
+    defer sim.deinit();
+    const io = sim.io();
+
+    const Workers = struct {
+        fn addItem(total: *u64, item: u64) void {
+            total.* += item;
+        }
+        fn readTotal(total: *u64) u64 {
+            return total.*;
+        }
+        fn producer(
+            inner_io: std.Io,
+            ch: *Channel(u32),
+            id: u32,
+            remaining: *std.atomic.Value(u32),
+        ) std.Io.Cancelable!void {
+            defer {
+                if (remaining.fetchSub(1, .acq_rel) == 1) {
+                    ch.close(inner_io);
+                }
+            }
+            const delay_us: i64 = @intCast(((id % 17) + 1) * 10);
+            try inner_io.sleep(.fromMicroseconds(delay_us), .awake);
+            ch.putOne(inner_io, id) catch |err| switch (err) {
+                error.Closed => return,
+                error.Canceled => return error.Canceled,
+            };
+        }
+        fn consumer(
+            inner_io: std.Io,
+            ch: *Channel(u32),
+            mu: *AsyncMutex(u64),
+        ) std.Io.Cancelable!void {
+            while (true) {
+                const item = ch.getOne(inner_io) catch |err| switch (err) {
+                    error.Closed => return,
+                    error.Canceled => return error.Canceled,
+                };
+                try inner_io.sleep(.fromMicroseconds(5), .awake);
+                try mu.withLock(inner_io, addItem, @as(u64, item));
+            }
+        }
+    };
+
+    var ch_buf: [16]u32 = undefined;
+    var ch = Channel(u32).init(&ch_buf);
+    var mu = AsyncMutex(u64).init(0);
+    var remaining: std.atomic.Value(u32) = .init(num_producers);
+
+    var group = TaskGroup.init();
+    defer group.cancel(io);
+
+    var id: u32 = 1;
+    while (id <= num_producers) : (id += 1) {
+        try group.concurrent(io, Workers.producer, .{ io, &ch, id, &remaining });
+    }
+    var ci: u32 = 0;
+    while (ci < num_consumers) : (ci += 1) {
+        try group.concurrent(io, Workers.consumer, .{ io, &ch, &mu });
+    }
+    try group.await(io);
+
+    const wall_elapsed_ns = wall_start.durationTo(std.Io.Clock.awake.now(std.testing.io)).toNanoseconds();
+
+    const expected_sum: u64 = (@as(u64, num_producers) * (@as(u64, num_producers) + 1)) / 2;
+    try std.testing.expectEqual(expected_sum, try mu.withLock(io, Workers.readTotal, {}));
+
+    const st = sim.stats();
+    try std.testing.expectEqual(total_fibers, st.tasks_spawned);
+    try std.testing.expectEqual(total_fibers, st.tasks_completed);
+    try std.testing.expect(st.peak_fiber_stack_bytes > 0);
+    try std.testing.expect(st.peak_fiber_stack_bytes < stack_size);
+    try std.testing.expect(st.futex_waits > 0);
+    try std.testing.expect(st.futex_wakes > 0);
+    // 1,000 cooperative fibers should complete in milliseconds of real wall-clock time.
+    try std.testing.expect(wall_elapsed_ns < 5 * std.time.ns_per_s);
+}
+
+test "zest SimIo timer_jitter_ns and traceHash determinism, RNG independence, and saturation" {
+    const Workload = struct {
+        const Outcome = struct {
+            trace_hash: u64,
+            now_ns: i96,
+            sum: u64,
+            winner: u32,
+            canceled: u64,
+        };
+
+        fn addLocked(v: *u64, delta: u64) void {
+            v.* += delta;
+        }
+        fn readLocked(v: *u64) u64 {
+            return v.*;
+        }
+        fn producer(
+            inner_io: std.Io,
+            ch: *Channel(u32),
+            id: u32,
+            remaining: *std.atomic.Value(u32),
+        ) std.Io.Cancelable!void {
+            defer {
+                if (remaining.fetchSub(1, .acq_rel) == 1) ch.close(inner_io);
+            }
+            try inner_io.sleep(.fromMilliseconds(@as(i64, id)), .awake);
+            ch.putOne(inner_io, id) catch |err| switch (err) {
+                error.Closed => return,
+                error.Canceled => return error.Canceled,
+            };
+        }
+        fn consumer(
+            inner_io: std.Io,
+            ch: *Channel(u32),
+            mu: *AsyncMutex(u64),
+        ) std.Io.Cancelable!void {
+            while (true) {
+                const item = ch.getOne(inner_io) catch |err| switch (err) {
+                    error.Closed => return,
+                    error.Canceled => return error.Canceled,
+                };
+                try inner_io.sleep(.fromMicroseconds(500), .awake);
+                try mu.withLock(inner_io, addLocked, @as(u64, item));
+            }
+        }
+        fn fastArm(inner_io: std.Io) std.Io.Cancelable!u32 {
+            try inner_io.sleep(.fromMilliseconds(10), .awake);
+            return 77;
+        }
+        fn slowArm(inner_io: std.Io) std.Io.Cancelable!u32 {
+            try inner_io.sleep(.fromSeconds(60), .awake);
+            return 999;
+        }
+
+        fn run(seed: u64, jitter_ns: u64) !Outcome {
+            var sim = SimIo.init(std.testing.allocator, .{
+                .seed = seed,
+                .schedule_strategy = .random,
+                .timer_jitter_ns = jitter_ns,
+            });
+            defer sim.deinit();
+            const io = sim.io();
+
+            var ch_buf: [2]u32 = undefined;
+            var ch = Channel(u32).init(&ch_buf);
+            var mu = AsyncMutex(u64).init(0);
+            var remaining: std.atomic.Value(u32) = .init(6);
+
+            var group = TaskGroup.init();
+            defer group.cancel(io);
+            var i: u32 = 1;
+            while (i <= 6) : (i += 1) {
+                try group.concurrent(io, producer, .{ io, &ch, i, &remaining });
+            }
+            var c: u32 = 0;
+            while (c < 3) : (c += 1) {
+                try group.concurrent(io, consumer, .{ io, &ch, &mu });
+            }
+            try group.await(io);
+
+            // Also exercise jittered futexWaitTimeout.
+            var futex_word: u32 = 1;
+            try io.futexWaitTimeout(u32, &futex_word, 1, .{
+                .duration = .{ .raw = .fromMilliseconds(2), .clock = .awake },
+            });
+
+            const race = try selectFirst(io, .{
+                .fast = .{ fastArm, .{io} },
+                .slow = .{ slowArm, .{io} },
+            });
+            const winner: u32 = switch (race) {
+                .fast => |r| try r,
+                .slow => unreachable,
+            };
+
+            const st = sim.stats();
+            try std.testing.expectEqual(sim.traceHash(), st.trace_hash);
+
+            return .{
+                .trace_hash = sim.traceHash(),
+                .now_ns = sim.nowNs(),
+                .sum = try mu.withLock(io, readLocked, {}),
+                .winner = winner,
+                .canceled = st.tasks_canceled,
+            };
+        }
+    };
+
+    // 1. Exact determinism: same seed + timer_jitter_ns = 5ms produces identical traceHash & nowNs.
+    const r1 = try Workload.run(0x1234_5678, 5_000_000);
+    const r2 = try Workload.run(0x1234_5678, 5_000_000);
+    try std.testing.expectEqual(@as(u64, 21), r1.sum);
+    try std.testing.expectEqual(@as(u32, 77), r1.winner);
+    try std.testing.expect(r1.canceled >= 1);
+    try std.testing.expectEqual(r1.trace_hash, r2.trace_hash);
+    try std.testing.expectEqual(r1.now_ns, r2.now_ns);
+
+    // 2. Across 20 different seeds, all meet invariants while exploring many distinct traces & virtual times.
+    var hashes: [20]u64 = undefined;
+    var times: [20]i96 = undefined;
+    var distinct_hashes: usize = 0;
+    var distinct_times: usize = 0;
+    var s: u64 = 0;
+    while (s < 20) : (s += 1) {
+        const out = try Workload.run(1000 + s, 5_000_000);
+        try std.testing.expectEqual(@as(u64, 21), out.sum);
+        try std.testing.expectEqual(@as(u32, 77), out.winner);
+        try std.testing.expect(out.canceled >= 1);
+
+        var seen_h = false;
+        for (hashes[0..distinct_hashes]) |prev| {
+            if (prev == out.trace_hash) {
+                seen_h = true;
+                break;
+            }
+        }
+        if (!seen_h) {
+            hashes[distinct_hashes] = out.trace_hash;
+            distinct_hashes += 1;
+        }
+
+        var seen_t = false;
+        for (times[0..distinct_times]) |prev| {
+            if (prev == out.now_ns) {
+                seen_t = true;
+                break;
+            }
+        }
+        if (!seen_t) {
+            times[distinct_times] = out.now_ns;
+            distinct_times += 1;
+        }
+    }
+    try std.testing.expect(distinct_hashes >= 15);
+    try std.testing.expect(distinct_times >= 15);
+
+    // 3. `io.random` stream stays independent of `timer_jitter_ns`.
+    {
+        var sim_no_jitter = SimIo.init(std.testing.allocator, .{ .seed = 777, .timer_jitter_ns = 0 });
+        defer sim_no_jitter.deinit();
+        var sim_jitter = SimIo.init(std.testing.allocator, .{ .seed = 777, .timer_jitter_ns = 5_000_000 });
+        defer sim_jitter.deinit();
+
+        try sim_no_jitter.io().sleep(.fromMilliseconds(1), .awake);
+        try sim_jitter.io().sleep(.fromMilliseconds(1), .awake);
+
+        var b1: [32]u8 = undefined;
+        var b2: [32]u8 = undefined;
+        sim_no_jitter.io().random(&b1);
+        sim_jitter.io().random(&b2);
+        try std.testing.expectEqualSlices(u8, &b1, &b2);
+    }
+
+    // 4. Saturation safety near maxInt(i96) & maxInt(u64) jitter, and sleep(.zero) stays immediate yield.
+    {
+        var sim_sat = SimIo.init(std.testing.allocator, .{
+            .seed = 99,
+            .initial_time_ns = std.math.maxInt(i96) - 10,
+            .timer_jitter_ns = std.math.maxInt(u64),
+        });
+        defer sim_sat.deinit();
+        const io = sim_sat.io();
+        // Zero sleep remains immediate yield (does not advance clock).
+        try io.sleep(.zero, .awake);
+        try std.testing.expectEqual(@as(i96, std.math.maxInt(i96) - 10), sim_sat.nowNs());
+        // Positive sleep saturates cleanly to maxInt(i96) without integer overflow.
+        try io.sleep(.fromNanoseconds(5), .awake);
+        try std.testing.expectEqual(@as(i96, std.math.maxInt(i96)), sim_sat.nowNs());
+    }
+}
+
+test "zest 50-seed bounded concurrent RPC fan-out pipeline on both Threaded and SimIo" {
+    const Pipeline = struct {
+        const Job = struct {
+            id: u32,
+            payload: u64,
+            work_us: i64,
+        };
+
+        const Summary = struct {
+            completed: u32 = 0,
+            checksum: u64 = 0,
+            timed_out_rpcs: u32 = 0,
+            slow_canceled: u32 = 0,
+        };
+
+        const UpdateArg = struct {
+            payload: u64,
+        };
+
+        fn recordJob(sum: *Summary, arg: UpdateArg) void {
+            sum.completed += 1;
+            sum.checksum +%= arg.payload;
+        }
+
+        fn recordTimeout(sum: *Summary) void {
+            sum.timed_out_rpcs += 1;
+        }
+
+        fn readSummary(sum: *Summary) Summary {
+            return sum.*;
+        }
+
+        fn dispatcher(inner_io: std.Io, ch: *Channel(Job), num_jobs: u32) std.Io.Cancelable!void {
+            defer ch.close(inner_io);
+            var id: u32 = 1;
+            while (id <= num_jobs) : (id += 1) {
+                const job: Job = .{
+                    .id = id,
+                    .payload = @as(u64, id) * 100 + 7,
+                    .work_us = @intCast(((id % 4) + 1) * 50),
+                };
+                ch.putOne(inner_io, job) catch |err| switch (err) {
+                    error.Closed => return,
+                    error.Canceled => return error.Canceled,
+                };
+            }
+        }
+
+        fn worker(inner_io: std.Io, ch: *Channel(Job), mu: *AsyncMutex(Summary)) std.Io.Cancelable!void {
+            while (true) {
+                const job = ch.getOne(inner_io) catch |err| switch (err) {
+                    error.Closed => return,
+                    error.Canceled => return error.Canceled,
+                };
+                try inner_io.sleep(.fromMicroseconds(job.work_us), .awake);
+                try mu.withLock(inner_io, recordJob, UpdateArg{ .payload = job.payload });
+            }
+        }
+
+        fn slowRpc(inner_io: std.Io, canceled_flag: *std.atomic.Value(u32)) std.Io.Cancelable!u32 {
+            inner_io.sleep(.fromMilliseconds(250), .awake) catch |err| switch (err) {
+                error.Canceled => {
+                    canceled_flag.store(1, .release);
+                    return error.Canceled;
+                },
+            };
+            return 999;
+        }
+
+        fn rpcTimeout(inner_io: std.Io) std.Io.Cancelable!u32 {
+            try inner_io.sleep(.fromMilliseconds(3), .awake);
+            return 0;
+        }
+
+        /// Generic structured-async RPC fan-out pipeline running identically on any `std.Io`.
+        fn run(io: std.Io) !Summary {
+            const num_jobs: u32 = 16;
+            const num_workers: u32 = 4;
+
+            var ch_buf: [4]Job = undefined;
+            var ch = Channel(Job).init(&ch_buf);
+            var mu = AsyncMutex(Summary).init(.{});
+
+            var group = TaskGroup.init();
+            defer group.cancel(io);
+
+            try group.concurrent(io, dispatcher, .{ io, &ch, num_jobs });
+            var w: u32 = 0;
+            while (w < num_workers) : (w += 1) {
+                try group.concurrent(io, worker, .{ io, &ch, &mu });
+            }
+            try group.await(io);
+
+            var slow_canceled: std.atomic.Value(u32) = .init(0);
+            const race = try selectFirst(io, .{
+                .timeout = .{ rpcTimeout, .{io} },
+                .slow_rpc = .{ slowRpc, .{ io, &slow_canceled } },
+            });
+            switch (race) {
+                .timeout => |r| {
+                    try std.testing.expectEqual(@as(u32, 0), try r);
+                    try mu.withLock(io, recordTimeout, {});
+                },
+                .slow_rpc => return error.SlowRpcShouldHaveTimedOut,
+            }
+
+            var out = try mu.withLock(io, readSummary, {});
+            out.slow_canceled = slow_canceled.load(.acquire);
+            return out;
+        }
+
+        fn expectedChecksum() u64 {
+            var acc: u64 = 0;
+            var id: u32 = 1;
+            while (id <= 16) : (id += 1) {
+                acc +%= @as(u64, id) * 100 + 7;
+            }
+            return acc;
+        }
+    };
+
+    const expected_checksum = Pipeline.expectedChecksum();
+
+    // 1. Run on real OS threads (`std.Io.Threaded`).
+    {
+        var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+        defer threaded.deinit();
+        const res = try Pipeline.run(threaded.io());
+        try std.testing.expectEqual(@as(u32, 16), res.completed);
+        try std.testing.expectEqual(expected_checksum, res.checksum);
+        try std.testing.expectEqual(@as(u32, 1), res.timed_out_rpcs);
+        try std.testing.expectEqual(@as(u32, 1), res.slow_canceled);
+    }
+
+    // 2. Run across 50 deterministic `SimIo` chaos seeds with guard pages, watermarks, and timer jitter!
+    const num_seeds: usize = 50;
+    const stack_size: usize = 64 * 1024;
+    var seen_hashes: [num_seeds]u64 = undefined;
+    var distinct_hashes: usize = 0;
+    var peak_stack_overall: usize = 0;
+    var seed17_hash: u64 = 0;
+    var seed17_time: i96 = 0;
+
+    var seed: u64 = 1;
+    while (seed <= num_seeds) : (seed += 1) {
+        var sim = SimIo.init(std.testing.allocator, .{
+            .seed = seed,
+            .schedule_strategy = .random,
+            .fiber_stack_size = stack_size,
+            .guard_pages = true,
+            .measure_stack_watermark = true,
+            .timer_jitter_ns = 1_000_000,
+        });
+        defer sim.deinit();
+
+        const res = try Pipeline.run(sim.io());
+        try std.testing.expectEqual(@as(u32, 16), res.completed);
+        try std.testing.expectEqual(expected_checksum, res.checksum);
+        try std.testing.expectEqual(@as(u32, 1), res.timed_out_rpcs);
+        try std.testing.expectEqual(@as(u32, 1), res.slow_canceled);
+
+        const st = sim.stats();
+        try std.testing.expectEqual(sim.traceHash(), st.trace_hash);
+        try std.testing.expect(st.peak_fiber_stack_bytes > 0);
+        try std.testing.expect(st.peak_fiber_stack_bytes < stack_size);
+        if (st.peak_fiber_stack_bytes > peak_stack_overall) {
+            peak_stack_overall = st.peak_fiber_stack_bytes;
+        }
+
+        if (seed == 17) {
+            seed17_hash = sim.traceHash();
+            seed17_time = sim.nowNs();
+        }
+
+        var found = false;
+        for (seen_hashes[0..distinct_hashes]) |h| {
+            if (h == st.trace_hash) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            seen_hashes[distinct_hashes] = st.trace_hash;
+            distinct_hashes += 1;
+        }
+    }
+
+    try std.testing.expect(distinct_hashes >= 40);
+    try std.testing.expect(peak_stack_overall > 0);
+
+    // 3. Exact replay verification for seed 17.
+    {
+        var replay = SimIo.init(std.testing.allocator, .{
+            .seed = 17,
+            .schedule_strategy = .random,
+            .fiber_stack_size = stack_size,
+            .guard_pages = true,
+            .measure_stack_watermark = true,
+            .timer_jitter_ns = 1_000_000,
+        });
+        defer replay.deinit();
+
+        const res = try Pipeline.run(replay.io());
+        try std.testing.expectEqual(@as(u32, 16), res.completed);
+        try std.testing.expectEqual(expected_checksum, res.checksum);
+        try std.testing.expectEqual(seed17_hash, replay.traceHash());
+        try std.testing.expectEqual(seed17_time, replay.nowNs());
+    }
 }
 

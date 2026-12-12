@@ -43,6 +43,7 @@ const Builtin = @import("Builtin.zig");
 const LlvmObject = @import("codegen/llvm.zig").Object;
 const dev = @import("dev.zig");
 const Module = @import("Module.zig");
+const ZestSsa = @import("zest_ssa.zig");
 
 pub const Config = @import("Compilation/Config.zig");
 
@@ -2796,6 +2797,7 @@ pub fn update(comp: *Compilation, main_progress_node: std.Progress.Node) UpdateE
     var tmp_dir_rand_int: u64 = undefined;
     var man: Cache.Manifest = undefined;
     defer cleanupAfterUpdate(comp, tmp_dir_rand_int);
+    defer ZestSsa.discardStackBudget(comp);
 
     // If using the whole caching strategy, we check for *everything* up front, including
     // C source files.
@@ -3153,6 +3155,8 @@ pub fn update(comp: *Compilation, main_progress_node: std.Progress.Node) UpdateE
             whole.lock = man.toOwnedLock();
         },
     }
+
+    ZestSsa.flushStackBudgetReport(comp);
 }
 
 /// Thread-safe. Assumes that `comp.mutex` is *not* already held by the caller.
