@@ -987,9 +987,38 @@ const LowerCtx = struct {
                             }
                         },
                         .repeated_elem => |elem| {
-                            for (0..@intCast(total_len)) |idx| {
-                                const e_ip = if (idx < arr.len) elem else arr.sentinel;
-                                try self.storeInternedConstInto(dst_ptr, base_off + idx * elem_size, e_ip, dst_flags, is_safe);
+                            const repeated_bytes = arr.len * elem_size;
+                            // Fast-path all-zero repeated array initializers (e.g. `@splat(0)`):
+                            // emit wide 64-bit stores / `memset` instead of N scalar element stores.
+                            const elem_val = Value.fromInterned(elem);
+                            const is_zero_elem = !elem_val.isUndef(zcu) and blk: {
+                                switch (elem_ty.zigTypeTag(zcu)) {
+                                    .int => {
+                                        if (elem_ty.intInfo(zcu).bits <= 64 and self.mapScalarType(elem_ty) != null) {
+                                            break :blk (self.intConstBits(elem_val, elem_ty, self.mapScalarType(elem_ty).?) catch 1) == 0;
+                                        }
+                                        break :blk false;
+                                    },
+                                    .float => switch (elem_ty.floatBits(zcu.getTarget())) {
+                                        32 => break :blk @as(u32, @bitCast(elem_val.toFloat(f32, zcu))) == 0,
+                                        64 => break :blk @as(u64, @bitCast(elem_val.toFloat(f64, zcu))) == 0,
+                                        else => break :blk false,
+                                    },
+                                    .bool => break :blk !elem_val.toBool(),
+                                    else => break :blk false,
+                                }
+                            };
+                            if (is_zero_elem and repeated_bytes >= 16) {
+                                const dst = try self.emitPtrAddConst(dst_ptr, base_off);
+                                try self.emitFillConstBytes(dst, 0, repeated_bytes, subFlags(dst_flags, base_off));
+                                if (arr.sentinel != .none) {
+                                    try self.storeInternedConstInto(dst_ptr, base_off + repeated_bytes, arr.sentinel, dst_flags, is_safe);
+                                }
+                            } else {
+                                for (0..@intCast(total_len)) |idx| {
+                                    const e_ip = if (idx < arr.len) elem else arr.sentinel;
+                                    try self.storeInternedConstInto(dst_ptr, base_off + idx * elem_size, e_ip, dst_flags, is_safe);
+                                }
                             }
                         },
                     }
@@ -1147,6 +1176,20 @@ const LowerCtx = struct {
         }
 
         if (self.isSupportedMemType(ty)) {
+            // Compile-time constant arrays (e.g. lookup tables indexed via `array_elem_val`)
+            // and large constant aggregates (>16B) are read-only values in AIR: emit a direct
+            // `.rodata` UAV symbol address instead of allocating a stack slot and copying/storing
+            // every element inside the current basic block (which could be inside a hot loop!).
+            // Small non-array constants (<=16B) keep stack-slot materialization so SROA/mem2reg
+            // can fold individual field reads directly to scalar immediates.
+            if (!val.isUndef(zcu) and (ty.zigTypeTag(zcu) == .array or ty.abiSize(zcu) > 16)) {
+                const orig_ptr_ty = try self.pt.singleConstPtrType(ty);
+                const uav_idx = try self.func.addUav(self.gpa, @backingInt(val_ip), @backingInt(orig_ptr_ty.toIntern()));
+                const uav_ptr = try self.func.appendInst(self.gpa, self.cur_bb, .sym_addr, .ptr, .{
+                    .sym = .{ .kind = .uav, .id = uav_idx },
+                });
+                return .{ .mem = .{ .ptr = uav_ptr, .ty = ty } };
+            }
             const slot_ptr = try self.allocSlotForType(ty);
             const al = ty.abiAlignment(zcu).toByteUnits() orelse 1;
             try self.storeInternedConstInto(slot_ptr, 0, val_ip, memFlagsForAlign(al, false), false);

@@ -2,18 +2,29 @@
 //!
 //! Vectorizes canonical innermost counted loops (after `mem2reg` + `simplify_cfg`
 //! + `gvn` + `range` + `licm` have eliminated redundant safety checks and hoisted
-//! loop invariants) into target-independent `v128`/`v256` vector loops with a
-//! clean scalar tail (reusing the original loop) and wrap-free runtime alias
-//! guards for store loops.
+//! loop invariants) into target-independent `v128`/`v256` vector loops with clean
+//! scalar tails (reusing the original loop) and wrap-free runtime alias guards for
+//! store loops.
 //!
-//! Supported patterns:
-//!   1. Integer reductions (`add`, `bit_and`, `bit_or`, `bit_xor`) over `i8`..`i64`
-//!      (1..4 reductions per loop, with up to 4x accumulator unrolling + 1x vector
-//!      cleanup + original scalar tail). Float reductions are intentionally NOT
-//!      vectorized to preserve strict IEEE-754 non-associativity.
+//! Supported general patterns:
+//!   1. Contiguous integer reductions (`add`, `bit_and`, `bit_or`, `bit_xor`, and
+//!      `smin`/`smax`/`umin`/`umax` via `select(icmp, ...)`) over `i8`..`i64`
+//!      (1..4 reductions per loop, register-pressure-aware up to 4x accumulator
+//!      unrolling + 1x vector cleanup + original scalar tail). Single-accumulator
+//!      float reductions are intentionally NOT reassociated to preserve strict
+//!      IEEE-754 bit-exact semantics.
 //!   2. Contiguous elementwise map/store loops (`dst[i] = expr(a[i], b[i], k)`)
-//!      over `i8`..`i64`, `f32`, `f64`, with an O(1) wrap-free runtime no-overlap
-//!      guard for every distinct source pointer.
+//!      over `i8`..`i64`, `f32`, `f64`, supporting arithmetic/bitwise ops,
+//!      widened integer loads (`zext`/`sext` of `i8`/`i16` -> `i32`/`i64`),
+//!      integer `smin`/`smax`/`umin`/`umax`, packed FMA (`@mulAdd`), branchless
+//!      `select` predication (`vcmp` + `vselect`), invariant scalar broadcasts,
+//!      and wrap-free runtime no-overlap guards (elided when provably disjoint).
+//!   3. SLP lane-parallel multi-accumulator loops (`while (i + K <= n) : (i += K)`
+//!      or `while (i < limit) : (i += K)` with `K` independent isomorphic scalar
+//!      accumulators `s_0..s_{K-1}` accessing `base[i + 0..K-1]`). Packs the `K`
+//!      independent accumulators directly into `K / lanes` vector registers with
+//!      the exact same trip count and ZERO reassociation, making it 100% strict
+//!      IEEE-754 bit-exact for both `f32`/`f64` AND integer loops!
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -22,12 +33,15 @@ const Allocator = std.mem.Allocator;
 const ir = @import("ir.zig");
 const cfg_mod = @import("cfg.zig");
 const licm = @import("licm.zig");
+const simplify_cfg = @import("simplify_cfg.zig");
 
 const Func = ir.Func;
 const InstId = ir.InstId;
 const BlockId = ir.BlockId;
 const ScalarType = ir.ScalarType;
 const Opcode = ir.Opcode;
+const ICmpCond = ir.ICmpCond;
+const FCmpCond = ir.FCmpCond;
 const MemFlags = ir.MemFlags;
 const VecElem = ir.VecElem;
 const VecBinOp = ir.VecBinOp;
@@ -38,7 +52,7 @@ const LoopId = cfg_mod.LoopId;
 pub const VecConfig = struct {
     /// Preferred vector register width in bytes: 0 = disabled, 16 = v128, 32 = v256.
     vec_bytes: u8 = 0,
-    /// Unroll factor for single-reduction loops (1, 2, or 4).
+    /// Maximum unroll factor for single-reduction loops (1, 2, or 4).
     unroll_factor: u8 = 1,
     /// Target supports integer lane multiply for i16 (`pmullw`/`vpmullw`).
     has_int_mul_i16: bool = false,
@@ -46,12 +60,21 @@ pub const VecConfig = struct {
     has_int_mul_i32: bool = false,
     /// Target supports packed f32/f64 add/sub/mul.
     has_float_vec: bool = false,
+    /// Target supports integer lane `smin`/`smax`/`umin`/`umax` (`i8`/`i16`/`i32`).
+    has_int_minmax: bool = false,
+    /// Target supports widening contiguous integer loads (`vpmovzx*`/`vpmovsx*`).
+    has_load_ext: bool = false,
+    /// Target supports packed floating-point FMA (`vfmadd132ps/pd`).
+    has_fma: bool = false,
+    /// Target supports lane-wise vector compare + blend (`vcmp` + `vselect`).
+    has_vselect: bool = false,
 };
 
 pub const Stats = struct {
     loops_vectorized: u32 = 0,
     reductions_vectorized: u32 = 0,
     maps_vectorized: u32 = 0,
+    slp_vectorized: u32 = 0,
     alias_checks_elided: u32 = 0,
 
     pub fn changedAny(self: Stats) bool {
@@ -60,33 +83,55 @@ pub const Stats = struct {
 };
 
 const MAX_REDUCTIONS = 4;
+const MAX_SLP_LANES = 8;
 const MAX_LOAD_BASES = 8;
-const MAX_VISITED_LOADS = 16;
+const MAX_VISITED_LOADS = 32;
 const MAX_EXPR_DEPTH = 16;
 
 const UnitStrideAddr = struct {
     base: InstId,
     const_off: i32,
+    /// Stride / element byte size in memory (may be narrower than loop `elem_bytes` for `vload_ext`).
+    elem_bytes: u32 = 0,
 };
 
 const ReductionInfo = struct {
     param_idx: u32,
     param_id: InstId,
     update_id: InstId,
+    /// Optional `icmp` helper instruction belonging to a `select(icmp, ...)` min/max reduction.
+    cond_id: InstId = .none,
     rhs_expr: InstId,
     op: Opcode,
     vec_bin_op: VecBinOp,
     vec_red_op: VecRedOp,
 };
 
+const SlpLaneInfo = struct {
+    param_idx: u32,
+    param_id: InstId,
+    update_id: InstId,
+    rhs_expr: InstId,
+};
+
 const LoopKind = enum {
     reduction,
     store_map,
+    slp_accum,
+};
+
+const SlpBoundMode = enum {
+    /// `iv < limit` with `iv_next = iv + K`.
+    iv_ult_limit,
+    /// `iv + K <= limit` with `iv_next = iv + K`.
+    iv_plus_k_ule_limit,
 };
 
 const MatchedLoop = struct {
     header: BlockId,
     body: BlockId,
+    exit_bb: BlockId = .none,
+    exit_unique_pred: bool = false,
     iv_param_idx: u32,
     iv_id: InstId,
     limit_id: InstId,
@@ -100,11 +145,18 @@ const MatchedLoop = struct {
     num_reductions: u8 = 0,
     store_id: InstId = .none,
     store_val: InstId = .none,
-    store_addr: UnitStrideAddr = .{ .base = .none, .const_off = 0 },
+    store_addr: UnitStrideAddr = .{ .base = .none, .const_off = 0, .elem_bytes = 0 },
     load_bases: [MAX_LOAD_BASES]UnitStrideAddr = undefined,
     num_load_bases: u8 = 0,
     visited_loads: [MAX_VISITED_LOADS]InstId = undefined,
     num_visited_loads: u8 = 0,
+    // SLP lane-parallel multi-accumulator fields (`kind == .slp_accum`).
+    slp_lanes: [MAX_SLP_LANES]SlpLaneInfo = undefined,
+    slp_count: u8 = 0,
+    slp_op: Opcode = .add,
+    slp_vec_bin_op: VecBinOp = .add,
+    slp_bound_mode: SlpBoundMode = .iv_ult_limit,
+    slp_body_on_then: bool = true,
 };
 
 pub fn run(gpa: Allocator, func: *Func, cfg: *const Cfg, vec_cfg: VecConfig) Allocator.Error!Stats {
@@ -137,22 +189,34 @@ pub fn run(gpa: Allocator, func: *Func, cfg: *const Cfg, vec_cfg: VecConfig) All
         }
     }
 
-    // Compute Core Zest alias analysis once on the pre-mutation CFG/IR when `func.zest_verified`
-    // has store-map loops, allowing runtime overlap guards to be elided for statically disjoint
-    // base objects (zero overhead and zero behavior change for plain Zig functions).
-    var aa_opt: ?licm.AliasCtx = if (func.zest_verified and has_store_map)
+    // Compute alias analysis once on the pre-mutation CFG/IR when store-map loops exist.
+    // Even for plain Zig functions, `.uav` read-only constant tables are provably disjoint
+    // from mutable destinations, and for `func.zest_verified` functions borrow bitmasks
+    // elide runtime overlap guards across disjoint pointer parameters as well.
+    var aa_opt: ?licm.AliasCtx = if (has_store_map)
         try licm.AliasCtx.compute(gpa, func, cfg)
     else
         null;
     defer if (aa_opt) |*aa| aa.deinit(gpa);
     const aa_ptr: ?*const licm.AliasCtx = if (aa_opt) |*aa| aa else null;
 
-    for (candidates.items) |*cand| {
-        try vectorizeLoop(gpa, func, cand, vec_cfg, aa_ptr, &stats);
-        stats.loops_vectorized += 1;
+    for (candidates.items, 0..) |*cand, ci| {
         switch (cand.kind) {
-            .reduction => stats.reductions_vectorized += 1,
-            .store_map => stats.maps_vectorized += 1,
+            .slp_accum => {
+                try vectorizeSlpLoop(gpa, func, cand, vec_cfg, candidates.items[ci + 1 ..]);
+                stats.loops_vectorized += 1;
+                stats.slp_vectorized += 1;
+            },
+            .reduction => {
+                try vectorizeLoop(gpa, func, cand, vec_cfg, aa_ptr, &stats);
+                stats.loops_vectorized += 1;
+                stats.reductions_vectorized += 1;
+            },
+            .store_map => {
+                try vectorizeLoop(gpa, func, cand, vec_cfg, aa_ptr, &stats);
+                stats.loops_vectorized += 1;
+                stats.maps_vectorized += 1;
+            },
         }
     }
 
@@ -219,14 +283,247 @@ fn scalarBinToVecBin(op: Opcode, elem_ty: ScalarType, vec_cfg: VecConfig) ?VecBi
     return null;
 }
 
+fn isMinMaxSupported(vop: VecBinOp, elem_ty: ScalarType, vec_cfg: VecConfig) bool {
+    if (!vec_cfg.has_int_minmax) {
+        // Baseline SSE2 supports only `pminub`/`pmaxub` (`i8` unsigned) and `pminsw`/`pmaxsw` (`i16` signed).
+        if (vec_cfg.vec_bytes == 16) {
+            if (elem_ty == .i8 and (vop == .umin or vop == .umax)) return true;
+            if (elem_ty == .i16 and (vop == .smin or vop == .smax)) return true;
+        }
+        return false;
+    }
+    return elem_ty == .i8 or elem_ty == .i16 or elem_ty == .i32;
+}
+
+const MinMaxMatch = struct {
+    bin_op: VecBinOp,
+    red_op: VecRedOp,
+    cond_id: InstId,
+    a: InstId,
+    b: InstId,
+};
+
+/// Recognizes integer min/max expressed as `select(icmp(cond, a, b), a/b, b/a)`.
+fn matchIntMinMax(func: *const Func, sel_id: InstId, vec_cfg: VecConfig) ?MinMaxMatch {
+    const sel = func.instConst(sel_id);
+    if (sel.op != .select) return null;
+    if (sel.ty != .i8 and sel.ty != .i16 and sel.ty != .i32) return null;
+    const cond_id = sel.data.select.cond;
+    const ci = func.instConst(cond_id);
+    if (ci.op != .icmp or ci.block != sel.block) return null;
+    const ca = ci.data.icmp.a;
+    const cb = ci.data.icmp.b;
+    if (func.instConst(ca).ty != sel.ty or func.instConst(cb).ty != sel.ty) return null;
+
+    const t = sel.data.select.t;
+    const f = sel.data.select.f;
+    const same_order = (t == ca and f == cb);
+    const swap_order = (t == cb and f == ca);
+    if (!same_order and !swap_order) return null;
+
+    const pair: struct { bin: VecBinOp, red: VecRedOp } = switch (ci.data.icmp.cond) {
+        .slt, .sle => if (same_order) .{ .bin = .smin, .red = .smin } else .{ .bin = .smax, .red = .smax },
+        .sgt, .sge => if (same_order) .{ .bin = .smax, .red = .smax } else .{ .bin = .smin, .red = .smin },
+        .ult, .ule => if (same_order) .{ .bin = .umin, .red = .umin } else .{ .bin = .umax, .red = .umax },
+        .ugt, .uge => if (same_order) .{ .bin = .umax, .red = .umax } else .{ .bin = .umin, .red = .umin },
+        else => return null,
+    };
+    if (!isMinMaxSupported(pair.bin, sel.ty, vec_cfg)) return null;
+    return .{ .bin_op = pair.bin, .red_op = pair.red, .cond_id = cond_id, .a = ca, .b = cb };
+}
+
+const VecSelectMatch = struct {
+    is_float: bool,
+    cond_u8: u8,
+    ca: InstId,
+    cb: InstId,
+    t: InstId,
+    f: InstId,
+};
+
+/// Matches branchless `select(icmp/fcmp(ca, cb), t, f)` lowerable to target-independent `vcmp` + `vselect`.
+/// Normalizes integer `ne`/`sle`/`sge` by inverting the condition and swapping `(t, f)`.
+fn matchVecSelect(func: *const Func, sel_id: InstId, elem_ty: ScalarType, vec_cfg: VecConfig) ?VecSelectMatch {
+    if (!vec_cfg.has_vselect) return null;
+    const sel = func.instConst(sel_id);
+    if (sel.op != .select or sel.ty != elem_ty) return null;
+    const ci = func.instConst(sel.data.select.cond);
+    if (ci.block != sel.block) return null;
+    if (ci.op == .icmp) {
+        if (!elem_ty.isInt() or elem_ty == .i1 or elem_ty == .i128) return null;
+        if (elem_ty == .i64 and vec_cfg.vec_bytes != 32) return null;
+        const ca = ci.data.icmp.a;
+        const cb = ci.data.icmp.b;
+        if (func.instConst(ca).ty != elem_ty or func.instConst(cb).ty != elem_ty) return null;
+        const t = sel.data.select.t;
+        const f = sel.data.select.f;
+        return switch (ci.data.icmp.cond) {
+            .eq, .sgt, .slt => .{ .is_float = false, .cond_u8 = @backingInt(ci.data.icmp.cond), .ca = ca, .cb = cb, .t = t, .f = f },
+            .ne => .{ .is_float = false, .cond_u8 = @backingInt(ICmpCond.eq), .ca = ca, .cb = cb, .t = f, .f = t },
+            .sle => .{ .is_float = false, .cond_u8 = @backingInt(ICmpCond.sgt), .ca = ca, .cb = cb, .t = f, .f = t },
+            .sge => .{ .is_float = false, .cond_u8 = @backingInt(ICmpCond.slt), .ca = ca, .cb = cb, .t = f, .f = t },
+            else => null,
+        };
+    }
+    if (ci.op == .fcmp) {
+        if (!elem_ty.isFloat() or !vec_cfg.has_float_vec) return null;
+        const ca = ci.data.fcmp.a;
+        const cb = ci.data.fcmp.b;
+        if (func.instConst(ca).ty != elem_ty or func.instConst(cb).ty != elem_ty) return null;
+        if (vec_cfg.vec_bytes == 16) {
+            switch (ci.data.fcmp.cond) {
+                .oeq, .olt, .ole, .ogt, .oge, .uno, .une, .uge, .ugt, .ord => {},
+                else => return null,
+            }
+        }
+        return .{
+            .is_float = true,
+            .cond_u8 = @backingInt(ci.data.fcmp.cond),
+            .ca = ca,
+            .cb = cb,
+            .t = sel.data.select.t,
+            .f = sel.data.select.f,
+        };
+    }
+    return null;
+}
+
+const WidenedLoadMatch = struct {
+    load_id: InstId,
+    src_elem: VecElem,
+    signed: bool,
+    addr: UnitStrideAddr,
+};
+
 fn isConstVal(func: *const Func, id: InstId, val: u64) bool {
     const inst = func.instConst(id);
     return inst.op == .iconst and inst.data.imm64 == val;
 }
 
+fn getConstInt(func: *const Func, id: InstId) ?u64 {
+    const inst = func.instConst(id);
+    return if (inst.op == .iconst) inst.data.imm64 else null;
+}
+
 fn isOutsideLoop(func: *const Func, id: InstId, header: BlockId, body: BlockId) bool {
     const blk = func.instConst(id).block;
     return blk != header and blk != body;
+}
+
+/// Extracts `(iv, const_elem_delta)` from `iv`, `add(iv, k)`, or `add(k, iv)` where `0 <= k <= 64`.
+fn matchIvPlusConst(func: *const Func, body: BlockId, iv: InstId, id: InstId) ?i64 {
+    if (id == iv) return 0;
+    const inst = func.instConst(id);
+    if (inst.block != body or inst.op != .add) return null;
+    if (inst.data.bin.a == iv) {
+        if (getConstInt(func, inst.data.bin.b)) |c| {
+            if (c <= 64) return @intCast(c);
+        }
+    } else if (inst.data.bin.b == iv) {
+        if (getConstInt(func, inst.data.bin.a)) |c| {
+            if (c <= 64) return @intCast(c);
+        }
+    }
+    return null;
+}
+
+/// Matches a unit-stride memory address `base + (iv + k) * elem_bytes + const_off`.
+/// When `allow_const_iv_shift` is false, requires `k == 0` (classic step-1 vector loops);
+/// when true, accepts small element offsets `k in 0..64` (used by SLP lane matching).
+fn matchStridedAddr(
+    func: *const Func,
+    cfg: *const Cfg,
+    header: BlockId,
+    body: BlockId,
+    iv: InstId,
+    elem_bytes: u32,
+    ptr_id: InstId,
+    load_or_store_off: i32,
+    allow_const_iv_shift: bool,
+) ?UnitStrideAddr {
+    const ptr_inst = func.instConst(ptr_id);
+    if (ptr_inst.op != .ptr_add) return null;
+    if (ptr_inst.block != body) return null;
+
+    var base = ptr_inst.data.bin.a;
+    var off_id = ptr_inst.data.bin.b;
+    var extra_byte_off: i64 = load_or_store_off;
+
+    // Unwrap `ptr_add(ptr_add(base, scaled), const_bytes)` if present.
+    if (allow_const_iv_shift) {
+        if (getConstInt(func, off_id)) |c_bytes| {
+            const c_signed: i64 = @bitCast(c_bytes);
+            if (c_signed < -4096 or c_signed > 4096) return null;
+            const inner = func.instConst(base);
+            if (inner.op != .ptr_add or inner.block != body) return null;
+            extra_byte_off += c_signed;
+            base = inner.data.bin.a;
+            off_id = inner.data.bin.b;
+        }
+    }
+
+    if (!isOutsideLoop(func, base, header, body)) return null;
+    if (!cfg.dominates(func.instConst(base).block, header)) return null;
+
+    // Unwrap `add(scaled_off, const_bytes)` when `allow_const_iv_shift` is enabled.
+    if (allow_const_iv_shift) {
+        const oi0 = func.instConst(off_id);
+        if (oi0.op == .add and oi0.block == body) {
+            if (getConstInt(func, oi0.data.bin.b)) |c| {
+                const cs: i64 = @bitCast(c);
+                if (cs >= -4096 and cs <= 4096 and matchIvPlusConst(func, body, iv, off_id) == null) {
+                    extra_byte_off += cs;
+                    off_id = oi0.data.bin.a;
+                }
+            }
+        }
+    }
+
+    const elem_delta_opt: ?i64 = blk: {
+        if (elem_bytes == 1) {
+            if (off_id == iv) break :blk 0;
+            if (allow_const_iv_shift) {
+                if (matchIvPlusConst(func, body, iv, off_id)) |d| break :blk d;
+            }
+            const oi = func.instConst(off_id);
+            if (oi.op == .shl and isConstVal(func, oi.data.bin.b, 0)) {
+                if (oi.data.bin.a == iv) break :blk 0;
+                if (allow_const_iv_shift) break :blk matchIvPlusConst(func, body, iv, oi.data.bin.a);
+            }
+            if (oi.op == .mul and isConstVal(func, oi.data.bin.b, 1)) {
+                if (oi.data.bin.a == iv) break :blk 0;
+                if (allow_const_iv_shift) break :blk matchIvPlusConst(func, body, iv, oi.data.bin.a);
+            }
+            break :blk null;
+        }
+        const oi = func.instConst(off_id);
+        if (oi.block != body) break :blk null;
+        const sh = elemShift(elem_bytes);
+        if (oi.op == .shl and isConstVal(func, oi.data.bin.b, sh)) {
+            if (oi.data.bin.a == iv) break :blk 0;
+            if (allow_const_iv_shift) break :blk matchIvPlusConst(func, body, iv, oi.data.bin.a);
+        }
+        if (oi.op == .mul) {
+            if (isConstVal(func, oi.data.bin.b, elem_bytes)) {
+                if (oi.data.bin.a == iv) break :blk 0;
+                if (allow_const_iv_shift) break :blk matchIvPlusConst(func, body, iv, oi.data.bin.a);
+            }
+            if (isConstVal(func, oi.data.bin.a, elem_bytes)) {
+                if (oi.data.bin.b == iv) break :blk 0;
+                if (allow_const_iv_shift) break :blk matchIvPlusConst(func, body, iv, oi.data.bin.b);
+            }
+        }
+        break :blk null;
+    };
+    const elem_delta = elem_delta_opt orelse return null;
+    const total_off: i64 = extra_byte_off + elem_delta * @as(i64, elem_bytes);
+
+    // Ensure adding max unroll offset (e.g. +256 bytes) cannot overflow i32.
+    if (total_off > std.math.maxInt(i32) - 512 or total_off < std.math.minInt(i32) + 512) {
+        return null;
+    }
+
+    return .{ .base = base, .const_off = @intCast(total_off), .elem_bytes = elem_bytes };
 }
 
 fn matchUnitStrideAddr(
@@ -239,40 +536,511 @@ fn matchUnitStrideAddr(
     ptr_id: InstId,
     load_or_store_off: i32,
 ) ?UnitStrideAddr {
-    const ptr_inst = func.instConst(ptr_id);
-    if (ptr_inst.op != .ptr_add) return null;
-    if (ptr_inst.block != body) return null;
+    return matchStridedAddr(func, cfg, header, body, iv, elem_bytes, ptr_id, load_or_store_off, false);
+}
 
-    const base = ptr_inst.data.bin.a;
-    const off_id = ptr_inst.data.bin.b;
-    if (!isOutsideLoop(func, base, header, body)) return null;
-    if (!cfg.dominates(func.instConst(base).block, header)) return null;
+fn matchWidenedLoad(
+    func: *const Func,
+    cfg: *const Cfg,
+    header: BlockId,
+    body: BlockId,
+    iv: InstId,
+    dst_elem_ty: ScalarType,
+    expr_id: InstId,
+    vec_cfg: VecConfig,
+    allow_const_iv_shift: bool,
+) ?WidenedLoadMatch {
+    if (!vec_cfg.has_load_ext) return null;
+    const inst = func.instConst(expr_id);
+    if ((inst.op != .zext and inst.op != .sext) or inst.ty != dst_elem_ty or inst.block != body) return null;
+    if (!dst_elem_ty.isInt() or dst_elem_ty == .i1 or dst_elem_ty == .i128) return null;
+    const dst_ve = scalarToVecElem(dst_elem_ty) orelse return null;
 
-    const ok_stride: bool = blk: {
-        if (elem_bytes == 1) {
-            if (off_id == iv) break :blk true;
-            const oi = func.instConst(off_id);
-            if (oi.op == .shl and oi.data.bin.a == iv and isConstVal(func, oi.data.bin.b, 0)) break :blk true;
-            if (oi.op == .mul and ((oi.data.bin.a == iv and isConstVal(func, oi.data.bin.b, 1)) or
-                (oi.data.bin.b == iv and isConstVal(func, oi.data.bin.a, 1)))) break :blk true;
-            break :blk false;
-        }
-        const oi = func.instConst(off_id);
-        if (oi.block != body) break :blk false;
-        const sh = elemShift(elem_bytes);
-        if (oi.op == .shl and oi.data.bin.a == iv and isConstVal(func, oi.data.bin.b, sh)) break :blk true;
-        if (oi.op == .mul and ((oi.data.bin.a == iv and isConstVal(func, oi.data.bin.b, elem_bytes)) or
-            (oi.data.bin.b == iv and isConstVal(func, oi.data.bin.a, elem_bytes)))) break :blk true;
-        break :blk false;
+    const ld_id = inst.data.un.a;
+    const ld = func.instConst(ld_id);
+    if (ld.op != .load or ld.block != body) return null;
+    if (ld.data.load.flags.is_volatile or ld.data.load.flags.is_atomic) return null;
+    if (!ld.ty.isInt() or ld.ty == .i1 or ld.ty == .i128) return null;
+    const src_ve = scalarToVecElem(ld.ty) orelse return null;
+    if (src_ve.byteSize() >= dst_ve.byteSize()) return null;
+
+    const addr = matchStridedAddr(
+        func,
+        cfg,
+        header,
+        body,
+        iv,
+        src_ve.byteSize(),
+        ld.data.load.ptr,
+        ld.data.load.off,
+        allow_const_iv_shift,
+    ) orelse return null;
+
+    return .{
+        .load_id = ld_id,
+        .src_elem = src_ve,
+        .signed = inst.op == .sext,
+        .addr = addr,
     };
-    if (!ok_stride) return null;
+}
 
-    // Ensure adding max unroll offset (e.g. +128 bytes) cannot overflow i32.
-    if (load_or_store_off > std.math.maxInt(i32) - 512 or load_or_store_off < std.math.minInt(i32) + 512) {
+fn recordLoad(m: *MatchedLoop, load_id: InstId, addr: UnitStrideAddr) bool {
+    var load_seen = false;
+    for (m.visited_loads[0..m.num_visited_loads]) |vid| {
+        if (vid == load_id) {
+            load_seen = true;
+            break;
+        }
+    }
+    if (!load_seen) {
+        if (m.num_visited_loads >= MAX_VISITED_LOADS) return false;
+        m.visited_loads[m.num_visited_loads] = load_id;
+        m.num_visited_loads += 1;
+    }
+    var found = false;
+    for (m.load_bases[0..m.num_load_bases]) |lb| {
+        if (lb.base == addr.base and lb.const_off == addr.const_off and lb.elem_bytes == addr.elem_bytes) {
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        if (m.num_load_bases >= MAX_LOAD_BASES) return false;
+        m.load_bases[m.num_load_bases] = addr;
+        m.num_load_bases += 1;
+    }
+    return true;
+}
+
+/// Finds the first contiguous strided load inside `expr_id` (used to anchor SLP lane ordering).
+fn findFirstLoadAddr(
+    func: *const Func,
+    cfg: *const Cfg,
+    header: BlockId,
+    body: BlockId,
+    iv: InstId,
+    elem_ty: ScalarType,
+    expr_id: InstId,
+    vec_cfg: VecConfig,
+    depth: u32,
+) ?UnitStrideAddr {
+    if (depth >= MAX_EXPR_DEPTH) return null;
+    const inst = func.instConst(expr_id);
+    if (isOutsideLoop(func, expr_id, header, body) or inst.block == header) return null;
+    switch (inst.op) {
+        .load => {
+            if (inst.ty != elem_ty) return null;
+            const ve = scalarToVecElem(elem_ty) orelse return null;
+            return matchStridedAddr(func, cfg, header, body, iv, ve.byteSize(), inst.data.load.ptr, inst.data.load.off, true);
+        },
+        .zext, .sext => {
+            if (matchWidenedLoad(func, cfg, header, body, iv, elem_ty, expr_id, vec_cfg, true)) |wl| {
+                return wl.addr;
+            }
+            return null;
+        },
+        .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .fadd, .fsub, .fmul => {
+            return findFirstLoadAddr(func, cfg, header, body, iv, elem_ty, inst.data.bin.a, vec_cfg, depth + 1) orelse
+                findFirstLoadAddr(func, cfg, header, body, iv, elem_ty, inst.data.bin.b, vec_cfg, depth + 1);
+        },
+        .fma => {
+            return findFirstLoadAddr(func, cfg, header, body, iv, elem_ty, inst.data.fma.a, vec_cfg, depth + 1) orelse
+                findFirstLoadAddr(func, cfg, header, body, iv, elem_ty, inst.data.fma.b, vec_cfg, depth + 1) orelse
+                findFirstLoadAddr(func, cfg, header, body, iv, elem_ty, inst.data.fma.c, vec_cfg, depth + 1);
+        },
+        else => return null,
+    }
+}
+
+/// Checks that `expr_k` is structurally isomorphic to `expr_0` shifted by exactly `+lane_k` elements
+/// on every memory load, with identical loop-invariant scalars/constants on every leaf.
+fn matchIsomorphicSlpExpr(
+    func: *const Func,
+    cfg: *const Cfg,
+    m: *MatchedLoop,
+    expr_0: InstId,
+    expr_k: InstId,
+    lane_k: u32,
+    vec_cfg: VecConfig,
+    depth: u32,
+) bool {
+    if (depth >= MAX_EXPR_DEPTH) return false;
+    const inst0 = func.instConst(expr_0);
+    const instk = func.instConst(expr_k);
+    if (inst0.ty != m.elem_ty or instk.ty != m.elem_ty) return false;
+
+    if (isOutsideLoop(func, expr_0, m.header, m.body)) {
+        return expr_0 == expr_k;
+    }
+    if (inst0.block == m.header or instk.block == m.header) return false;
+
+    if (inst0.op == .iconst or inst0.op == .fconst) {
+        return instk.op == inst0.op and instk.data.imm64 == inst0.data.imm64;
+    }
+    if (inst0.op != instk.op) return false;
+
+    switch (inst0.op) {
+        .load => {
+            if (instk.data.load.flags.is_volatile or instk.data.load.flags.is_atomic) return false;
+            const a0 = matchStridedAddr(func, cfg, m.header, m.body, m.iv_id, m.elem_bytes, inst0.data.load.ptr, inst0.data.load.off, true) orelse return false;
+            const ak = matchStridedAddr(func, cfg, m.header, m.body, m.iv_id, m.elem_bytes, instk.data.load.ptr, instk.data.load.off, true) orelse return false;
+            if (a0.base != ak.base) return false;
+            const want_off: i64 = @as(i64, a0.const_off) + @as(i64, lane_k) * @as(i64, m.elem_bytes);
+            if (@as(i64, ak.const_off) != want_off) return false;
+            return recordLoad(m, expr_k, a0);
+        },
+        .zext, .sext => {
+            const w0 = matchWidenedLoad(func, cfg, m.header, m.body, m.iv_id, m.elem_ty, expr_0, vec_cfg, true) orelse return false;
+            const wk = matchWidenedLoad(func, cfg, m.header, m.body, m.iv_id, m.elem_ty, expr_k, vec_cfg, true) orelse return false;
+            if (w0.src_elem != wk.src_elem or w0.signed != wk.signed) return false;
+            if (w0.addr.base != wk.addr.base) return false;
+            const want_off: i64 = @as(i64, w0.addr.const_off) + @as(i64, lane_k) * @as(i64, w0.src_elem.byteSize());
+            if (@as(i64, wk.addr.const_off) != want_off) return false;
+            return recordLoad(m, wk.load_id, w0.addr);
+        },
+        .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .fadd, .fsub, .fmul => {
+            if (scalarBinToVecBin(inst0.op, m.elem_ty, vec_cfg) == null) return false;
+            if (matchIsomorphicSlpExpr(func, cfg, m, inst0.data.bin.a, instk.data.bin.a, lane_k, vec_cfg, depth + 1) and
+                matchIsomorphicSlpExpr(func, cfg, m, inst0.data.bin.b, instk.data.bin.b, lane_k, vec_cfg, depth + 1))
+            {
+                return true;
+            }
+            const is_comm = inst0.op != .sub and inst0.op != .fsub;
+            if (is_comm) {
+                return matchIsomorphicSlpExpr(func, cfg, m, inst0.data.bin.a, instk.data.bin.b, lane_k, vec_cfg, depth + 1) and
+                    matchIsomorphicSlpExpr(func, cfg, m, inst0.data.bin.b, instk.data.bin.a, lane_k, vec_cfg, depth + 1);
+            }
+            return false;
+        },
+        .fma => {
+            if (!vec_cfg.has_fma) return false;
+            return matchIsomorphicSlpExpr(func, cfg, m, inst0.data.fma.a, instk.data.fma.a, lane_k, vec_cfg, depth + 1) and
+                matchIsomorphicSlpExpr(func, cfg, m, inst0.data.fma.b, instk.data.fma.b, lane_k, vec_cfg, depth + 1) and
+                matchIsomorphicSlpExpr(func, cfg, m, inst0.data.fma.c, instk.data.fma.c, lane_k, vec_cfg, depth + 1);
+        },
+        else => return false,
+    }
+}
+
+/// Attempts to match a K-way unrolled SLP lane-parallel multi-accumulator loop
+/// (`while (i + K <= n) : (i += K)` or `while (i < limit) : (i += K)`).
+fn matchSlpLoop(
+    func: *const Func,
+    cfg: *const Cfg,
+    header: BlockId,
+    body: BlockId,
+    exit_bb: BlockId,
+    body_on_then: bool,
+    hdr_term_id: InstId,
+    cond_id: InstId,
+    body_load_count: usize,
+    vec_cfg: VecConfig,
+) ?MatchedLoop {
+    const hdr_blk = func.blockConst(header);
+    const body_blk = func.blockConst(body);
+    const num_params = hdr_blk.params.items.len;
+    if (num_params < 3 or num_params > 1 + MAX_SLP_LANES) return null;
+    const k_count: u32 = @intCast(num_params - 1);
+    if (!std.math.isPowerOfTwo(k_count)) return null;
+
+    const body_term = func.instConst(body_blk.terminator().?);
+    const back_args = func.extraInsts(body_term.data.jmp.args);
+    const cond_inst = func.instConst(cond_id);
+    const ptr_int_ty = func.target.ptrIntType();
+
+    // Parse header bound: either `iv < limit` OR `add(iv, K) <= limit` (in any orientation).
+    var bound_lhs: InstId = .none;
+    var limit_id: InstId = .none;
+    var bound_mode: SlpBoundMode = .iv_ult_limit;
+    if (body_on_then) {
+        switch (cond_inst.data.icmp.cond) {
+            .ult => {
+                bound_lhs = cond_inst.data.icmp.a;
+                limit_id = cond_inst.data.icmp.b;
+                bound_mode = .iv_ult_limit;
+            },
+            .ugt => {
+                bound_lhs = cond_inst.data.icmp.b;
+                limit_id = cond_inst.data.icmp.a;
+                bound_mode = .iv_ult_limit;
+            },
+            .ule => {
+                bound_lhs = cond_inst.data.icmp.a;
+                limit_id = cond_inst.data.icmp.b;
+                bound_mode = .iv_plus_k_ule_limit;
+            },
+            .uge => {
+                bound_lhs = cond_inst.data.icmp.b;
+                limit_id = cond_inst.data.icmp.a;
+                bound_mode = .iv_plus_k_ule_limit;
+            },
+            else => return null,
+        }
+    } else {
+        switch (cond_inst.data.icmp.cond) {
+            .uge => {
+                bound_lhs = cond_inst.data.icmp.a;
+                limit_id = cond_inst.data.icmp.b;
+                bound_mode = .iv_ult_limit;
+            },
+            .ule => {
+                bound_lhs = cond_inst.data.icmp.b;
+                limit_id = cond_inst.data.icmp.a;
+                bound_mode = .iv_ult_limit;
+            },
+            .ugt => {
+                bound_lhs = cond_inst.data.icmp.a;
+                limit_id = cond_inst.data.icmp.b;
+                bound_mode = .iv_plus_k_ule_limit;
+            },
+            .ult => {
+                bound_lhs = cond_inst.data.icmp.b;
+                limit_id = cond_inst.data.icmp.a;
+                bound_mode = .iv_plus_k_ule_limit;
+            },
+            else => return null,
+        }
+    }
+
+    var iv_id: InstId = .none;
+    var hdr_add_id: InstId = .none;
+    var hdr_step_const_id: InstId = .none;
+    if (bound_mode == .iv_ult_limit) {
+        iv_id = bound_lhs;
+    } else {
+        const bl = func.instConst(bound_lhs);
+        if (bl.block != header or bl.op != .add or bl.ty != ptr_int_ty) return null;
+        hdr_add_id = bound_lhs;
+        if (isConstVal(func, bl.data.bin.b, k_count)) {
+            iv_id = bl.data.bin.a;
+            if (func.instConst(bl.data.bin.b).block == header) hdr_step_const_id = bl.data.bin.b;
+        } else if (isConstVal(func, bl.data.bin.a, k_count)) {
+            iv_id = bl.data.bin.b;
+            if (func.instConst(bl.data.bin.a).block == header) hdr_step_const_id = bl.data.bin.a;
+        } else {
+            return null;
+        }
+    }
+    if (func.instConst(iv_id).ty != ptr_int_ty) return null;
+
+    var iv_param_idx: ?u32 = null;
+    for (hdr_blk.params.items, 0..) |pid, pi| {
+        if (pid == iv_id) {
+            iv_param_idx = @intCast(pi);
+            break;
+        }
+    }
+    const iv_pidx = iv_param_idx orelse return null;
+
+    var limit_in_header_const: ?u64 = null;
+    const limit_inst = func.instConst(limit_id);
+    if (limit_inst.block == body) return null;
+    if (limit_inst.block == header) {
+        if (limit_inst.op != .iconst) return null;
+        limit_in_header_const = limit_inst.data.imm64;
+    } else {
+        if (!cfg.dominates(limit_inst.block, header)) return null;
+    }
+
+    // Header must contain ONLY `cond`, optional `hdr_add_id`, optional header constants, and `hdr_term`.
+    for (hdr_blk.insts.items) |hi| {
+        if (hi == hdr_term_id or hi == cond_id) continue;
+        if (hdr_add_id != .none and hi == hdr_add_id) continue;
+        if (hdr_step_const_id != .none and hi == hdr_step_const_id) continue;
+        if (limit_in_header_const != null and hi == limit_id) continue;
         return null;
     }
 
-    return .{ .base = base, .const_off = load_or_store_off };
+    // Verify `iv_next == iv + K` (either `hdr_add_id` from header or `add(iv, K)` in body).
+    const iv_next_id = back_args[iv_pidx];
+    if (iv_next_id != hdr_add_id) {
+        const iv_next = func.instConst(iv_next_id);
+        if (iv_next.block != body or iv_next.op != .add or iv_next.ty != ptr_int_ty) return null;
+        const is_inc_k = (iv_next.data.bin.a == iv_id and isConstVal(func, iv_next.data.bin.b, k_count)) or
+            (iv_next.data.bin.b == iv_id and isConstVal(func, iv_next.data.bin.a, k_count));
+        if (!is_inc_k) return null;
+    }
+
+    // `SlpExtChecker` skips operands inside `header` itself, so explicitly verify the exit
+    // edge arguments of `br_if`: `vectorizeSlpLoop` remaps header `.block_param`s to `unpacked`,
+    // whereas any non-param instruction defined in `header` (or `body`) would reference a dead
+    // block once emitted into `unpack_bb`.
+    const hdr_br = func.getBrIf(func.instConst(hdr_term_id).data.br_if.payload);
+    const hdr_exit_args = func.extraInsts(if (body_on_then) hdr_br.else_args else hdr_br.then_args);
+    for (hdr_exit_args) |ea| {
+        if (ea == .none) continue;
+        const e_inst = func.instConst(ea);
+        if (e_inst.block == body or (e_inst.block == header and e_inst.op != .block_param)) {
+            return null;
+        }
+    }
+
+    // Check external uses: no body inst or non-param header inst may be used outside the loop;
+    // header params may be used outside the loop ONLY if `exit_bb` has `header` as its sole pred.
+    const exit_unique_pred = cfg.preds(exit_bb).len == 1 and cfg.preds(exit_bb)[0] == header;
+    {
+        const SlpExtChecker = struct {
+            func: *const Func,
+            header: BlockId,
+            body: BlockId,
+            allow_hdr_param_ext: bool,
+            cur_blk: BlockId = .none,
+            bad: bool = false,
+
+            fn check(self: *@This(), used: InstId) error{}!void {
+                if (self.bad or used == .none) return;
+                const uinst = self.func.instConst(used);
+                if (uinst.block == self.body and self.cur_blk != self.body) {
+                    self.bad = true;
+                }
+                if (uinst.block == self.header and self.cur_blk != self.header and self.cur_blk != self.body) {
+                    if (uinst.op != .block_param or !self.allow_hdr_param_ext) {
+                        self.bad = true;
+                    }
+                }
+            }
+        };
+        var chk: SlpExtChecker = .{
+            .func = func,
+            .header = header,
+            .body = body,
+            .allow_hdr_param_ext = exit_unique_pred,
+        };
+        for (func.blocks.items, 0..) |*blk, bi| {
+            chk.cur_blk = BlockId.fromIndex(@intCast(bi));
+            for (blk.insts.items) |iid| {
+                func.forEachOperand(func.instConst(iid), &chk, error{}, SlpExtChecker.check) catch unreachable;
+                if (chk.bad) return null;
+            }
+        }
+    }
+
+    // Collect the K accumulators and verify they share one vectorizable element type & update op.
+    var raw_lanes: [MAX_SLP_LANES]SlpLaneInfo = undefined;
+    var raw_anchor_offs: [MAX_SLP_LANES]i32 = undefined;
+    var raw_anchor_base: InstId = .none;
+    var raw_anchor_eb: u32 = 0;
+    var elem_ty: ScalarType = .void;
+    var acc_op: Opcode = .undef;
+    var raw_count: usize = 0;
+
+    for (hdr_blk.params.items, 0..) |pid, pi| {
+        if (pi == iv_pidx) continue;
+        const p_ty = func.instConst(pid).ty;
+        const ve = scalarToVecElem(p_ty) orelse return null;
+        if (elem_ty == .void) {
+            elem_ty = p_ty;
+        } else if (elem_ty != p_ty) {
+            return null;
+        }
+
+        const upd_id = back_args[pi];
+        const upd = func.instConst(upd_id);
+        if (upd.block != body or upd.ty != p_ty) return null;
+        if (scalarBinToVecBin(upd.op, p_ty, vec_cfg) == null) return null;
+        if (acc_op == .undef) {
+            acc_op = upd.op;
+        } else if (acc_op != upd.op) {
+            return null;
+        }
+
+        const is_comm = upd.op != .sub and upd.op != .fsub;
+        const rhs_expr: InstId = if (upd.data.bin.a == pid and upd.data.bin.b != pid)
+            upd.data.bin.b
+        else if (is_comm and upd.data.bin.b == pid and upd.data.bin.a != pid)
+            upd.data.bin.a
+        else
+            return null;
+
+        // `pid` must ONLY be used inside `body` by `upd_id`.
+        const PCheck = struct {
+            target: InstId,
+            allowed: InstId,
+            cur: InstId = .none,
+            bad: bool = false,
+            fn check(self: *@This(), used: InstId) error{}!void {
+                if (used == self.target and self.cur != self.allowed) self.bad = true;
+            }
+        };
+        var pc: PCheck = .{ .target = pid, .allowed = upd_id };
+        for (body_blk.insts.items) |bi| {
+            pc.cur = bi;
+            func.forEachOperand(func.instConst(bi), &pc, error{}, PCheck.check) catch unreachable;
+            if (pc.bad) return null;
+        }
+
+        const anchor = findFirstLoadAddr(func, cfg, header, body, iv_id, p_ty, rhs_expr, vec_cfg, 0) orelse return null;
+        if (raw_anchor_base == .none) {
+            raw_anchor_base = anchor.base;
+            raw_anchor_eb = anchor.elem_bytes;
+        } else if (anchor.base != raw_anchor_base or anchor.elem_bytes != raw_anchor_eb) {
+            return null;
+        }
+        _ = ve;
+        raw_lanes[raw_count] = .{ .param_idx = @intCast(pi), .param_id = pid, .update_id = upd_id, .rhs_expr = rhs_expr };
+        raw_anchor_offs[raw_count] = anchor.const_off;
+        raw_count += 1;
+    }
+
+    if (raw_count != k_count) return null;
+    const vec_elem = scalarToVecElem(elem_ty) orelse return null;
+    const eb = vec_elem.byteSize();
+    const lanes: u32 = vec_cfg.vec_bytes / eb;
+    if (lanes < 2 or k_count < lanes or (k_count % lanes) != 0) return null;
+    if (k_count / lanes > 4) return null;
+    // On targets without SSE4.1/AVX, `vinsert` is only available for `f64`.
+    if (vec_elem != .f64 and vec_cfg.vec_bytes == 16 and !vec_cfg.has_load_ext) return null;
+
+    // Sort the K accumulators into contiguous lane order `0..K-1` based on their anchor offsets.
+    var min_off: i32 = raw_anchor_offs[0];
+    for (raw_anchor_offs[1..raw_count]) |o| {
+        if (o < min_off) min_off = o;
+    }
+    var matched: MatchedLoop = .{
+        .header = header,
+        .body = body,
+        .exit_bb = exit_bb,
+        .exit_unique_pred = exit_unique_pred,
+        .iv_param_idx = iv_pidx,
+        .iv_id = iv_id,
+        .limit_id = limit_id,
+        .limit_in_header_const = limit_in_header_const,
+        .elem_ty = elem_ty,
+        .vec_elem = vec_elem,
+        .elem_bytes = eb,
+        .elem_shift = elemShift(eb),
+        .kind = .slp_accum,
+        .slp_count = @intCast(k_count),
+        .slp_op = acc_op,
+        .slp_vec_bin_op = scalarBinToVecBin(acc_op, elem_ty, vec_cfg).?,
+        .slp_bound_mode = bound_mode,
+        .slp_body_on_then = body_on_then,
+    };
+
+    var filled: [MAX_SLP_LANES]bool = @splat(false);
+    for (0..raw_count) |ri| {
+        const delta: i64 = @as(i64, raw_anchor_offs[ri]) - @as(i64, min_off);
+        if (delta < 0 or @mod(delta, @as(i64, raw_anchor_eb)) != 0) return null;
+        const lane_u64: u64 = @intCast(@divExact(delta, @as(i64, raw_anchor_eb)));
+        if (lane_u64 >= k_count) return null;
+        const lane_idx: usize = @intCast(lane_u64);
+        if (filled[lane_idx]) return null;
+        filled[lane_idx] = true;
+        matched.slp_lanes[lane_idx] = raw_lanes[ri];
+    }
+
+    // Validate lane 0 expression (allowing shifted constant offsets) and verify lanes `1..K-1`
+    // are exact contiguous isomorphic copies of lane 0!
+    if (!validateVecExpr(func, cfg, &matched, matched.slp_lanes[0].rhs_expr, vec_cfg, 0, true)) return null;
+    for (1..k_count) |lk| {
+        if (!matchIsomorphicSlpExpr(func, cfg, &matched, matched.slp_lanes[0].rhs_expr, matched.slp_lanes[lk].rhs_expr, @intCast(lk), vec_cfg, 0)) {
+            return null;
+        }
+    }
+    if (matched.num_load_bases == 0) return null;
+    if (matched.num_visited_loads != body_load_count) return null;
+
+    return matched;
 }
 
 fn matchInnerLoop(
@@ -308,7 +1076,7 @@ fn matchInnerLoop(
     const hdr_blk = func.blockConst(header);
     const body_blk = func.blockConst(body);
     if (body_blk.params.items.len != 0) return null;
-    if (hdr_blk.params.items.len == 0 or hdr_blk.params.items.len > 1 + MAX_REDUCTIONS) return null;
+    if (hdr_blk.params.items.len == 0 or hdr_blk.params.items.len > 1 + MAX_SLP_LANES) return null;
 
     // Body terminator must be `jmp header(back_args...)`.
     const body_term_id = body_blk.terminator() orelse return null;
@@ -328,12 +1096,50 @@ fn matchInnerLoop(
         false
     else
         return null;
+    const exit_bb = if (body_on_then) br.else_bb else br.then_bb;
 
     const cond_id = hdr_term.data.br_if.cond;
     const cond_inst = func.instConst(cond_id);
     if (cond_inst.op != .icmp or cond_inst.block != header) return null;
 
-    // Identify `(iv, limit)` from unsigned loop bound compare.
+    // Scan `body` for disallowed side-effects, loads, stores.
+    var store_id: InstId = .none;
+    var store_pos: ?usize = null;
+    var last_load_pos: ?usize = null;
+    var body_load_count: usize = 0;
+    for (body_blk.insts.items, 0..) |iid, pos| {
+        const inst = func.instConst(iid);
+        switch (inst.op) {
+            .jmp => {},
+            .load => {
+                if (inst.data.load.flags.is_volatile or inst.data.load.flags.is_atomic) return null;
+                last_load_pos = pos;
+                body_load_count += 1;
+            },
+            .store => {
+                if (inst.data.store.flags.is_volatile or inst.data.store.flags.is_atomic) return null;
+                if (store_id != .none) return null; // at most 1 store
+                store_id = iid;
+                store_pos = pos;
+            },
+            .call, .call_indirect, .call_ret2, .memcpy, .memmove, .memset, .div_u, .div_s, .rem_u, .rem_s, .trap, .unreach, .br_if, .br_table, .ret => return null,
+            else => {
+                if (inst.op.hasSideEffects()) return null;
+            },
+        }
+    }
+
+    // Try SLP lane-parallel multi-accumulator matching first when there is no store
+    // and >= 2 accumulators (handles K-way unrolled FP & integer dot/sum loops).
+    if (store_id == .none and hdr_blk.params.items.len >= 3) {
+        if (matchSlpLoop(func, cfg, header, body, exit_bb, body_on_then, hdr_term_id, cond_id, body_load_count, vec_cfg)) |slp_m| {
+            return slp_m;
+        }
+    }
+
+    if (hdr_blk.params.items.len > 1 + MAX_REDUCTIONS) return null;
+
+    // Identify `(iv, limit)` from unsigned loop bound compare (`iv < limit`).
     var iv_id: InstId = .none;
     var limit_id: InstId = .none;
     if (body_on_then) {
@@ -430,33 +1236,6 @@ fn matchInnerLoop(
         }
     }
 
-    // Scan `body` for disallowed side-effects, loads, stores.
-    var store_id: InstId = .none;
-    var store_pos: ?usize = null;
-    var last_load_pos: ?usize = null;
-    var body_load_count: usize = 0;
-    for (body_blk.insts.items, 0..) |iid, pos| {
-        const inst = func.instConst(iid);
-        switch (inst.op) {
-            .jmp => {},
-            .load => {
-                if (inst.data.load.flags.is_volatile or inst.data.load.flags.is_atomic) return null;
-                last_load_pos = pos;
-                body_load_count += 1;
-            },
-            .store => {
-                if (inst.data.store.flags.is_volatile or inst.data.store.flags.is_atomic) return null;
-                if (store_id != .none) return null; // at most 1 store
-                store_id = iid;
-                store_pos = pos;
-            },
-            .call, .call_indirect, .call_ret2, .memcpy, .memmove, .memset, .div_u, .div_s, .rem_u, .rem_s, .trap, .unreach, .br_if, .br_table, .ret => return null,
-            else => {
-                if (inst.op.hasSideEffects()) return null;
-            },
-        }
-    }
-
     // If there's a store, every load must precede it (no post-store loads).
     if (store_pos) |sp| {
         if (last_load_pos) |lp_pos| {
@@ -467,6 +1246,7 @@ fn matchInnerLoop(
     var matched: MatchedLoop = .{
         .header = header,
         .body = body,
+        .exit_bb = exit_bb,
         .iv_param_idx = iv_pidx,
         .iv_id = iv_id,
         .limit_id = limit_id,
@@ -497,7 +1277,7 @@ fn matchInnerLoop(
         matched.store_val = val_id;
         matched.store_addr = dst_addr;
 
-        if (!validateVecExpr(func, cfg, &matched, val_id, vec_cfg, 0)) return null;
+        if (!validateVecExpr(func, cfg, &matched, val_id, vec_cfg, 0, false)) return null;
         // Every `.load` in `body` must be consumed by `store_val` (never drop a dead faulting load).
         if (matched.num_visited_loads != body_load_count) return null;
         return matched;
@@ -511,7 +1291,7 @@ fn matchInnerLoop(
     for (hdr_blk.params.items, 0..) |pid, pi| {
         if (pi == iv_pidx) continue;
         const p_ty = func.instConst(pid).ty;
-        // STRICT IEEE-754 SAFETY: never auto-vectorize float reductions!
+        // STRICT IEEE-754 SAFETY: never reassociate single-accumulator float reductions!
         if (!p_ty.isInt() or p_ty == .i1 or p_ty == .i128) return null;
         if (elem_ty == .void) {
             elem_ty = p_ty;
@@ -522,29 +1302,50 @@ fn matchInnerLoop(
         const upd_id = back_args[pi];
         const upd = func.instConst(upd_id);
         if (upd.block != body or upd.ty != p_ty) return null;
-        const rops = reductionOps(upd.op) orelse return null;
 
-        const rhs_expr: InstId = if (upd.data.bin.a == pid and upd.data.bin.b != pid)
-            upd.data.bin.b
-        else if (upd.data.bin.b == pid and upd.data.bin.a != pid)
-            upd.data.bin.a
-        else
+        var red_bin_op: VecBinOp = undefined;
+        var red_red_op: VecRedOp = undefined;
+        var red_cond_id: InstId = .none;
+        var rhs_expr: InstId = .none;
+
+        if (reductionOps(upd.op)) |rops| {
+            red_bin_op = rops.bin;
+            red_red_op = rops.red;
+            rhs_expr = if (upd.data.bin.a == pid and upd.data.bin.b != pid)
+                upd.data.bin.b
+            else if (upd.data.bin.b == pid and upd.data.bin.a != pid)
+                upd.data.bin.a
+            else
+                return null;
+        } else if (matchIntMinMax(func, upd_id, vec_cfg)) |mm| {
+            red_bin_op = mm.bin_op;
+            red_red_op = mm.red_op;
+            red_cond_id = mm.cond_id;
+            rhs_expr = if (mm.a == pid and mm.b != pid)
+                mm.b
+            else if (mm.b == pid and mm.a != pid)
+                mm.a
+            else
+                return null;
+        } else {
             return null;
+        }
 
-        // `pid` must ONLY be used inside `body` by `upd_id`!
+        // `pid` must ONLY be used inside `body` by `upd_id` (and `red_cond_id` for min/max)!
         const ParamUseCheck = struct {
             target: InstId,
             allowed_inst: InstId,
+            allowed_cond: InstId,
             cur_inst: InstId = .none,
             bad: bool = false,
 
             fn check(self: *@This(), used: InstId) error{}!void {
-                if (used == self.target and self.cur_inst != self.allowed_inst) {
+                if (used == self.target and self.cur_inst != self.allowed_inst and self.cur_inst != self.allowed_cond) {
                     self.bad = true;
                 }
             }
         };
-        var puc: ParamUseCheck = .{ .target = pid, .allowed_inst = upd_id };
+        var puc: ParamUseCheck = .{ .target = pid, .allowed_inst = upd_id, .allowed_cond = red_cond_id };
         for (body_blk.insts.items) |bi| {
             puc.cur_inst = bi;
             func.forEachOperand(func.instConst(bi), &puc, error{}, ParamUseCheck.check) catch unreachable;
@@ -555,10 +1356,11 @@ fn matchInnerLoop(
             .param_idx = @intCast(pi),
             .param_id = pid,
             .update_id = upd_id,
+            .cond_id = red_cond_id,
             .rhs_expr = rhs_expr,
             .op = upd.op,
-            .vec_bin_op = rops.bin,
-            .vec_red_op = rops.red,
+            .vec_bin_op = red_bin_op,
+            .vec_red_op = red_red_op,
         };
         matched.num_reductions += 1;
     }
@@ -572,7 +1374,7 @@ fn matchInnerLoop(
     matched.elem_shift = elemShift(eb);
 
     for (matched.reductions[0..matched.num_reductions]) |r| {
-        if (!validateVecExpr(func, cfg, &matched, r.rhs_expr, vec_cfg, 0)) return null;
+        if (!validateVecExpr(func, cfg, &matched, r.rhs_expr, vec_cfg, 0, false)) return null;
     }
     // Require at least one contiguous vector load in a reduction, and every `.load` in
     // `body` must be consumed by a reduction RHS (never drop a dead faulting load).
@@ -589,6 +1391,7 @@ fn validateVecExpr(
     expr_id: InstId,
     vec_cfg: VecConfig,
     depth: u32,
+    allow_const_iv_shift: bool,
 ) bool {
     if (depth >= MAX_EXPR_DEPTH) return false;
     const inst = func.instConst(expr_id).*;
@@ -606,7 +1409,7 @@ fn validateVecExpr(
         .iconst, .fconst => return true,
         .load => {
             if (inst.data.load.flags.is_volatile or inst.data.load.flags.is_atomic) return false;
-            const addr = matchUnitStrideAddr(
+            const addr = matchStridedAddr(
                 func,
                 cfg,
                 m.header,
@@ -615,39 +1418,37 @@ fn validateVecExpr(
                 m.elem_bytes,
                 inst.data.load.ptr,
                 inst.data.load.off,
+                allow_const_iv_shift,
             ) orelse return false;
-            // Record unique visited load `InstId` so we verify zero dead loads exist in `body`.
-            var load_seen = false;
-            for (m.visited_loads[0..m.num_visited_loads]) |vid| {
-                if (vid == expr_id) {
-                    load_seen = true;
-                    break;
-                }
-            }
-            if (!load_seen) {
-                if (m.num_visited_loads >= MAX_VISITED_LOADS) return false;
-                m.visited_loads[m.num_visited_loads] = expr_id;
-                m.num_visited_loads += 1;
-            }
-            // Record unique `(base, const_off)` for alias checking.
-            var found = false;
-            for (m.load_bases[0..m.num_load_bases]) |lb| {
-                if (lb.base == addr.base and lb.const_off == addr.const_off) {
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) {
-                if (m.num_load_bases >= MAX_LOAD_BASES) return false;
-                m.load_bases[m.num_load_bases] = addr;
-                m.num_load_bases += 1;
-            }
-            return true;
+            return recordLoad(m, expr_id, addr);
+        },
+        .zext, .sext => {
+            const wl = matchWidenedLoad(func, cfg, m.header, m.body, m.iv_id, m.elem_ty, expr_id, vec_cfg, allow_const_iv_shift) orelse return false;
+            return recordLoad(m, wl.load_id, wl.addr);
         },
         .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .fadd, .fsub, .fmul => {
             if (scalarBinToVecBin(inst.op, m.elem_ty, vec_cfg) == null) return false;
-            return validateVecExpr(func, cfg, m, inst.data.bin.a, vec_cfg, depth + 1) and
-                validateVecExpr(func, cfg, m, inst.data.bin.b, vec_cfg, depth + 1);
+            return validateVecExpr(func, cfg, m, inst.data.bin.a, vec_cfg, depth + 1, allow_const_iv_shift) and
+                validateVecExpr(func, cfg, m, inst.data.bin.b, vec_cfg, depth + 1, allow_const_iv_shift);
+        },
+        .fma => {
+            if (!vec_cfg.has_fma or !m.elem_ty.isFloat()) return false;
+            return validateVecExpr(func, cfg, m, inst.data.fma.a, vec_cfg, depth + 1, allow_const_iv_shift) and
+                validateVecExpr(func, cfg, m, inst.data.fma.b, vec_cfg, depth + 1, allow_const_iv_shift) and
+                validateVecExpr(func, cfg, m, inst.data.fma.c, vec_cfg, depth + 1, allow_const_iv_shift);
+        },
+        .select => {
+            if (matchIntMinMax(func, expr_id, vec_cfg)) |mm| {
+                return validateVecExpr(func, cfg, m, mm.a, vec_cfg, depth + 1, allow_const_iv_shift) and
+                    validateVecExpr(func, cfg, m, mm.b, vec_cfg, depth + 1, allow_const_iv_shift);
+            }
+            if (matchVecSelect(func, expr_id, m.elem_ty, vec_cfg)) |vs| {
+                return validateVecExpr(func, cfg, m, vs.ca, vec_cfg, depth + 1, allow_const_iv_shift) and
+                    validateVecExpr(func, cfg, m, vs.cb, vec_cfg, depth + 1, allow_const_iv_shift) and
+                    validateVecExpr(func, cfg, m, vs.t, vec_cfg, depth + 1, allow_const_iv_shift) and
+                    validateVecExpr(func, cfg, m, vs.f, vec_cfg, depth + 1, allow_const_iv_shift);
+            }
+            return false;
         },
         else => return false,
     }
@@ -751,46 +1552,91 @@ fn collectSplats(
         return;
     }
     switch (inst.op) {
-        .load => {},
+        .load, .zext, .sext => {},
         .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .fadd, .fsub, .fmul => {
             assert(scalarBinToVecBin(inst.op, m.elem_ty, vec_cfg) != null);
             try collectSplats(gpa, func, pre_bb, cache, m, inst.data.bin.a, vec_ty, vec_cfg);
             try collectSplats(gpa, func, pre_bb, cache, m, inst.data.bin.b, vec_ty, vec_cfg);
         },
+        .fma => {
+            try collectSplats(gpa, func, pre_bb, cache, m, inst.data.fma.a, vec_ty, vec_cfg);
+            try collectSplats(gpa, func, pre_bb, cache, m, inst.data.fma.b, vec_ty, vec_cfg);
+            try collectSplats(gpa, func, pre_bb, cache, m, inst.data.fma.c, vec_ty, vec_cfg);
+        },
+        .select => {
+            if (matchIntMinMax(func, expr_id, vec_cfg)) |mm| {
+                try collectSplats(gpa, func, pre_bb, cache, m, mm.a, vec_ty, vec_cfg);
+                try collectSplats(gpa, func, pre_bb, cache, m, mm.b, vec_ty, vec_cfg);
+            } else {
+                const vs = matchVecSelect(func, expr_id, m.elem_ty, vec_cfg).?;
+                try collectSplats(gpa, func, pre_bb, cache, m, vs.ca, vec_ty, vec_cfg);
+                try collectSplats(gpa, func, pre_bb, cache, m, vs.cb, vec_ty, vec_cfg);
+                try collectSplats(gpa, func, pre_bb, cache, m, vs.t, vec_ty, vec_cfg);
+                try collectSplats(gpa, func, pre_bb, cache, m, vs.f, vec_ty, vec_cfg);
+            }
+        },
         else => unreachable,
     }
 }
 
-const BasePtrCache = std.AutoHashMapUnmanaged(InstId, InstId);
+const BasePtrKey = struct {
+    base: InstId,
+    shift: u3,
+};
+const BasePtrCache = std.AutoHashMapUnmanaged(BasePtrKey, InstId);
 
-fn getLoopBasePtr(
-    gpa: Allocator,
-    func: *Func,
-    loop_bb: BlockId,
-    cache: *BasePtrCache,
-    base_ptr: InstId,
-    iv_byte_off: InstId,
-) Allocator.Error!InstId {
-    if (cache.get(base_ptr)) |p| return p;
-    const p = try func.appendInst(gpa, loop_bb, .ptr_add, .ptr, .{
-        .bin = .{ .a = base_ptr, .b = iv_byte_off },
-    });
-    try cache.put(gpa, base_ptr, p);
-    return p;
-}
+/// Caches `v_iv << shift` per shift amount (`0..3`) and `ptr_add(base, iv_byte_off)` per `(base, shift)`
+/// inside a single vectorized loop body so mixed-width loads (`vload_ext` + normal `load`/`store`)
+/// share address calculations cleanly.
+const LoopAddrCache = struct {
+    v_iv: InstId,
+    ptr_int_ty: ScalarType,
+    shift_consts: [4]InstId = .{ .none, .none, .none, .none },
+    iv_offs: [4]InstId = .{ .none, .none, .none, .none },
+    base_ptrs: BasePtrCache = .empty,
+
+    fn deinit(self: *LoopAddrCache, gpa: Allocator) void {
+        self.base_ptrs.deinit(gpa);
+    }
+
+    fn getIvOff(self: *LoopAddrCache, gpa: Allocator, func: *Func, pre_bb: BlockId, loop_bb: BlockId, shift: u3) Allocator.Error!InstId {
+        if (shift == 0) return self.v_iv;
+        if (self.iv_offs[shift] != .none) return self.iv_offs[shift];
+        if (self.shift_consts[shift] == .none) {
+            self.shift_consts[shift] = try func.addIconst(gpa, pre_bb, self.ptr_int_ty, shift);
+        }
+        const off = try func.appendInst(gpa, loop_bb, .shl, self.ptr_int_ty, .{
+            .bin = .{ .a = self.v_iv, .b = self.shift_consts[shift] },
+        });
+        self.iv_offs[shift] = off;
+        return off;
+    }
+
+    fn getBasePtr(self: *LoopAddrCache, gpa: Allocator, func: *Func, pre_bb: BlockId, loop_bb: BlockId, base: InstId, shift: u3) Allocator.Error!InstId {
+        const key: BasePtrKey = .{ .base = base, .shift = shift };
+        if (self.base_ptrs.get(key)) |p| return p;
+        const iv_off = try self.getIvOff(gpa, func, pre_bb, loop_bb, shift);
+        const p = try func.appendInst(gpa, loop_bb, .ptr_add, .ptr, .{
+            .bin = .{ .a = base, .b = iv_off },
+        });
+        try self.base_ptrs.put(gpa, key, p);
+        return p;
+    }
+};
 
 fn emitVecExpr(
     gpa: Allocator,
     func: *Func,
+    pre_bb: BlockId,
     loop_bb: BlockId,
     m: *const MatchedLoop,
     expr_id: InstId,
     vec_ty: ScalarType,
+    lanes: u32,
     vec_cfg: VecConfig,
     splat_cache: *const SplatCache,
-    base_cache: *BasePtrCache,
-    iv_byte_off: InstId,
-    lane_byte_disp: i32,
+    addr_cache: *LoopAddrCache,
+    unroll_idx: u32,
 ) Allocator.Error!InstId {
     const inst = func.instConst(expr_id).*;
     if (isOutsideLoop(func, expr_id, m.header, m.body) or inst.op == .iconst or inst.op == .fconst) {
@@ -798,25 +1644,136 @@ fn emitVecExpr(
     }
     switch (inst.op) {
         .load => {
-            // `inst.data.load.ptr` is `ptr_add(base, off_inst)`.
+            const allow_shift = m.kind == .slp_accum;
+            // Re-extract `(base, const_off)` for this load.
             const ptr_inst = func.instConst(inst.data.load.ptr);
-            const base = ptr_inst.data.bin.a;
-            const elem_ptr = try getLoopBasePtr(gpa, func, loop_bb, base_cache, base, iv_byte_off);
-            const total_off: i32 = inst.data.load.off + lane_byte_disp;
+            const addr_info: struct { base: InstId, off: i32 } = if (!allow_shift)
+                .{ .base = ptr_inst.data.bin.a, .off = inst.data.load.off }
+            else blk: {
+                const a = matchStridedAddrExactBaseOff(func, m.header, m.body, m.iv_id, m.elem_bytes, inst.data.load.ptr, inst.data.load.off);
+                break :blk .{ .base = a.base, .off = a.const_off };
+            };
+            const elem_ptr = try addr_cache.getBasePtr(gpa, func, pre_bb, loop_bb, addr_info.base, m.elem_shift);
+            const lane_byte_disp: i32 = @intCast(unroll_idx * lanes * m.elem_bytes);
+            const total_off: i32 = addr_info.off + lane_byte_disp;
             return try func.appendInst(gpa, loop_bb, .load, vec_ty, .{
                 .load = .{ .ptr = elem_ptr, .off = total_off, .flags = MemFlags.fromAlign(1) },
             });
         },
+        .zext, .sext => {
+            const ld = func.instConst(inst.data.un.a);
+            const src_elem = scalarToVecElem(ld.ty).?;
+            const src_eb = src_elem.byteSize();
+            const allow_shift = m.kind == .slp_accum;
+            const addr_info: struct { base: InstId, off: i32 } = if (!allow_shift)
+                .{ .base = func.instConst(ld.data.load.ptr).data.bin.a, .off = ld.data.load.off }
+            else blk: {
+                const a = matchStridedAddrExactBaseOff(func, m.header, m.body, m.iv_id, src_eb, ld.data.load.ptr, ld.data.load.off);
+                break :blk .{ .base = a.base, .off = a.const_off };
+            };
+            const elem_ptr = try addr_cache.getBasePtr(gpa, func, pre_bb, loop_bb, addr_info.base, elemShift(src_eb));
+            const lane_byte_disp: i32 = @intCast(unroll_idx * lanes * src_eb);
+            const total_off: i32 = addr_info.off + lane_byte_disp;
+            return try func.appendInst(gpa, loop_bb, .vload_ext, vec_ty, .{
+                .vload_ext = .{
+                    .src_elem = src_elem,
+                    .dst_elem = m.vec_elem,
+                    .signed = inst.op == .sext,
+                    .flags = MemFlags.fromAlign(1),
+                    .ptr = elem_ptr,
+                    .off = total_off,
+                },
+            });
+        },
         .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .fadd, .fsub, .fmul => {
             const vop = scalarBinToVecBin(inst.op, m.elem_ty, vec_cfg).?;
-            const va = try emitVecExpr(gpa, func, loop_bb, m, inst.data.bin.a, vec_ty, vec_cfg, splat_cache, base_cache, iv_byte_off, lane_byte_disp);
-            const vb = try emitVecExpr(gpa, func, loop_bb, m, inst.data.bin.b, vec_ty, vec_cfg, splat_cache, base_cache, iv_byte_off, lane_byte_disp);
+            const va = try emitVecExpr(gpa, func, pre_bb, loop_bb, m, inst.data.bin.a, vec_ty, lanes, vec_cfg, splat_cache, addr_cache, unroll_idx);
+            const vb = try emitVecExpr(gpa, func, pre_bb, loop_bb, m, inst.data.bin.b, vec_ty, lanes, vec_cfg, splat_cache, addr_cache, unroll_idx);
             return try func.appendInst(gpa, loop_bb, .vbin, vec_ty, .{
                 .vbin = .{ .op = vop, .elem = m.vec_elem, .a = va, .b = vb },
             });
         },
+        .fma => {
+            const va = try emitVecExpr(gpa, func, pre_bb, loop_bb, m, inst.data.fma.a, vec_ty, lanes, vec_cfg, splat_cache, addr_cache, unroll_idx);
+            const vb = try emitVecExpr(gpa, func, pre_bb, loop_bb, m, inst.data.fma.b, vec_ty, lanes, vec_cfg, splat_cache, addr_cache, unroll_idx);
+            const vc = try emitVecExpr(gpa, func, pre_bb, loop_bb, m, inst.data.fma.c, vec_ty, lanes, vec_cfg, splat_cache, addr_cache, unroll_idx);
+            return try func.appendInst(gpa, loop_bb, .vfma, vec_ty, .{
+                .vfma = .{ .elem = m.vec_elem, .a = va, .b = vb, .c = vc },
+            });
+        },
+        .select => {
+            if (matchIntMinMax(func, expr_id, vec_cfg)) |mm| {
+                const va = try emitVecExpr(gpa, func, pre_bb, loop_bb, m, mm.a, vec_ty, lanes, vec_cfg, splat_cache, addr_cache, unroll_idx);
+                const vb = try emitVecExpr(gpa, func, pre_bb, loop_bb, m, mm.b, vec_ty, lanes, vec_cfg, splat_cache, addr_cache, unroll_idx);
+                return try func.appendInst(gpa, loop_bb, .vbin, vec_ty, .{
+                    .vbin = .{ .op = mm.bin_op, .elem = m.vec_elem, .a = va, .b = vb },
+                });
+            }
+            const vs = matchVecSelect(func, expr_id, m.elem_ty, vec_cfg).?;
+            const vca = try emitVecExpr(gpa, func, pre_bb, loop_bb, m, vs.ca, vec_ty, lanes, vec_cfg, splat_cache, addr_cache, unroll_idx);
+            const vcb = try emitVecExpr(gpa, func, pre_bb, loop_bb, m, vs.cb, vec_ty, lanes, vec_cfg, splat_cache, addr_cache, unroll_idx);
+            const vt = try emitVecExpr(gpa, func, pre_bb, loop_bb, m, vs.t, vec_ty, lanes, vec_cfg, splat_cache, addr_cache, unroll_idx);
+            const vf = try emitVecExpr(gpa, func, pre_bb, loop_bb, m, vs.f, vec_ty, lanes, vec_cfg, splat_cache, addr_cache, unroll_idx);
+            const mask = try func.appendInst(gpa, loop_bb, .vcmp, vec_ty, .{
+                .vcmp = .{ .elem = m.vec_elem, .is_float = vs.is_float, .cond = vs.cond_u8, .a = vca, .b = vcb },
+            });
+            return try func.appendInst(gpa, loop_bb, .vselect, vec_ty, .{
+                .vselect = .{ .elem = m.vec_elem, .mask = mask, .t = vt, .f = vf },
+            });
+        },
         else => unreachable,
     }
+}
+
+/// Re-extracts `(base, const_off)` for a previously validated SLP load (without needing CFG).
+fn matchStridedAddrExactBaseOff(
+    func: *const Func,
+    header: BlockId,
+    body: BlockId,
+    iv: InstId,
+    elem_bytes: u32,
+    ptr_id: InstId,
+    load_off: i32,
+) UnitStrideAddr {
+    const ptr_inst = func.instConst(ptr_id);
+    var base = ptr_inst.data.bin.a;
+    var off_id = ptr_inst.data.bin.b;
+    var extra_byte_off: i64 = load_off;
+    if (getConstInt(func, off_id)) |c_bytes| {
+        const inner = func.instConst(base);
+        extra_byte_off += @as(i64, @bitCast(c_bytes));
+        base = inner.data.bin.a;
+        off_id = inner.data.bin.b;
+    }
+    const oi0 = func.instConst(off_id);
+    if (oi0.op == .add and oi0.block == body) {
+        if (getConstInt(func, oi0.data.bin.b)) |c| {
+            if (matchIvPlusConst(func, body, iv, off_id) == null) {
+                extra_byte_off += @as(i64, @bitCast(c));
+                off_id = oi0.data.bin.a;
+            }
+        }
+    }
+    _ = header;
+    const elem_delta: i64 = blk: {
+        if (elem_bytes == 1) {
+            if (off_id == iv) break :blk 0;
+            if (matchIvPlusConst(func, body, iv, off_id)) |d| break :blk d;
+            const oi = func.instConst(off_id);
+            break :blk matchIvPlusConst(func, body, iv, oi.data.bin.a).?;
+        }
+        const oi = func.instConst(off_id);
+        if (oi.op == .shl) break :blk matchIvPlusConst(func, body, iv, oi.data.bin.a).?;
+        if (isConstVal(func, oi.data.bin.b, elem_bytes)) {
+            break :blk matchIvPlusConst(func, body, iv, oi.data.bin.a).?;
+        }
+        break :blk matchIvPlusConst(func, body, iv, oi.data.bin.b).?;
+    };
+    return .{
+        .base = base,
+        .const_off = @intCast(extra_byte_off + elem_delta * @as(i64, elem_bytes)),
+        .elem_bytes = elem_bytes,
+    };
 }
 
 fn emitInitVecAcc(
@@ -826,21 +1783,62 @@ fn emitInitVecAcc(
     vec_ty: ScalarType,
     m: *const MatchedLoop,
     red: ReductionInfo,
+    in_scalar_acc: InstId,
 ) Allocator.Error!InstId {
-    if (red.vec_red_op == .bit_and) {
-        const all_ones: u64 = switch (m.elem_ty) {
-            .i8 => 0xff,
-            .i16 => 0xffff,
-            .i32 => 0xffff_ffff,
-            .i64 => 0xffff_ffff_ffff_ffff,
-            else => unreachable,
-        };
-        const c_ones = try func.addIconst(gpa, bb, m.elem_ty, all_ones);
-        return try func.appendInst(gpa, bb, .vsplat, vec_ty, .{
-            .vsplat = .{ .elem = m.vec_elem, .a = c_ones },
-        });
+    switch (red.vec_red_op) {
+        .smin, .smax, .umin, .umax => {
+            // Min/max is idempotent: seeding every lane with the incoming scalar accumulator
+            // preserves exact semantics without materializing signed/unsigned sentinel constants.
+            return try func.appendInst(gpa, bb, .vsplat, vec_ty, .{
+                .vsplat = .{ .elem = m.vec_elem, .a = in_scalar_acc },
+            });
+        },
+        .bit_and => {
+            const all_ones: u64 = switch (m.elem_ty) {
+                .i8 => 0xff,
+                .i16 => 0xffff,
+                .i32 => 0xffff_ffff,
+                .i64 => 0xffff_ffff_ffff_ffff,
+                else => unreachable,
+            };
+            const c_ones = try func.addIconst(gpa, bb, m.elem_ty, all_ones);
+            return try func.appendInst(gpa, bb, .vsplat, vec_ty, .{
+                .vsplat = .{ .elem = m.vec_elem, .a = c_ones },
+            });
+        },
+        else => return try func.appendInst(gpa, bb, .vzero, vec_ty, .{ .none = {} }),
     }
-    return try func.appendInst(gpa, bb, .vzero, vec_ty, .{ .none = {} });
+}
+
+fn emitCombineScalarRed(
+    gpa: Allocator,
+    func: *Func,
+    exit_bb: BlockId,
+    elem_ty: ScalarType,
+    red: ReductionInfo,
+    a: InstId,
+    b: InstId,
+) Allocator.Error!InstId {
+    switch (red.vec_red_op) {
+        .smin, .smax, .umin, .umax => {
+            const cond_op: ICmpCond = switch (red.vec_red_op) {
+                .smin => .slt,
+                .smax => .sgt,
+                .umin => .ult,
+                .umax => .ugt,
+                else => unreachable,
+            };
+            const cmp = try func.appendInst(gpa, exit_bb, .icmp, .i1, .{
+                .icmp = .{ .cond = cond_op, .a = a, .b = b },
+            });
+            return try func.appendInst(gpa, exit_bb, .select, elem_ty, .{
+                .select = .{ .cond = cmp, .t = a, .f = b },
+            });
+        },
+        else => return try func.appendInst(gpa, exit_bb, red.op, elem_ty, .{
+            .bin = .{ .a = a, .b = b },
+        }),
+    }
 }
 
 fn emitVecLoopStage(
@@ -848,7 +1846,6 @@ fn emitVecLoopStage(
     func: *Func,
     m: *const MatchedLoop,
     vec_ty: ScalarType,
-    vec_bytes: u32,
     lanes: u32,
     uf: u32,
     vec_cfg: VecConfig,
@@ -870,10 +1867,6 @@ fn emitVecLoopStage(
     const vec_trips = try func.appendInst(gpa, init_bb, .bit_and, ptr_int_ty, .{ .bin = .{ .a = rem_in, .b = c_mask } });
     const vec_end = try func.appendInst(gpa, init_bb, .add, ptr_int_ty, .{ .bin = .{ .a = iv_in, .b = vec_trips } });
     const c_step = try func.addIconst(gpa, init_bb, ptr_int_ty, step);
-    const c_shift: InstId = if (m.elem_shift > 0)
-        try func.addIconst(gpa, init_bb, ptr_int_ty, m.elem_shift)
-    else
-        .none;
 
     const loop_bb = try func.addBlock(gpa);
     const exit_bb = try func.addBlock(gpa);
@@ -889,7 +1882,7 @@ fn emitVecLoopStage(
     if (m.kind == .reduction) {
         var idx: usize = 0;
         for (m.reductions[0..m.num_reductions]) |red| {
-            const init_vec = try emitInitVecAcc(gpa, func, init_bb, vec_ty, m, red);
+            const init_vec = try emitInitVecAcc(gpa, func, init_bb, vec_ty, m, red, in_hdr_args[red.param_idx]);
             var u: u32 = 0;
             while (u < uf) : (u += 1) {
                 try init_args.append(gpa, init_vec);
@@ -898,41 +1891,39 @@ fn emitVecLoopStage(
             }
         }
     }
-    _ = try func.addJmp(gpa, init_bb, loop_bb, init_args.items);
 
-    // Inside `loop_bb`:
-    const iv_byte_off: InstId = if (m.elem_shift > 0)
-        try func.appendInst(gpa, loop_bb, .shl, ptr_int_ty, .{ .bin = .{ .a = v_iv, .b = c_shift } })
-    else
-        v_iv;
-
-    var base_cache: BasePtrCache = .empty;
-    defer base_cache.deinit(gpa);
+    // Reserve shift constants in `init_bb` BEFORE appending `init_bb`'s terminator!
+    // Pre-populate shifts lazily via `LoopAddrCache` by appending loop body first, then `init_bb`'s jmp.
+    var addr_cache: LoopAddrCache = .{ .v_iv = v_iv, .ptr_int_ty = ptr_int_ty };
+    defer addr_cache.deinit(gpa);
 
     var v_acc_nexts: [MAX_REDUCTIONS * 4]InstId = undefined;
     var u: u32 = 0;
     while (u < uf) : (u += 1) {
-        const lane_disp: i32 = @intCast(u * vec_bytes);
         switch (m.kind) {
             .reduction => {
                 for (m.reductions[0..m.num_reductions], 0..) |red, ri| {
                     const slot = ri * @as(usize, uf) + u;
-                    const vrhs = try emitVecExpr(gpa, func, loop_bb, m, red.rhs_expr, vec_ty, vec_cfg, splat_cache, &base_cache, iv_byte_off, lane_disp);
+                    const vrhs = try emitVecExpr(gpa, func, init_bb, loop_bb, m, red.rhs_expr, vec_ty, lanes, vec_cfg, splat_cache, &addr_cache, u);
                     v_acc_nexts[slot] = try func.appendInst(gpa, loop_bb, .vbin, vec_ty, .{
                         .vbin = .{ .op = red.vec_bin_op, .elem = m.vec_elem, .a = v_acc_params[slot], .b = vrhs },
                     });
                 }
             },
             .store_map => {
-                const vval = try emitVecExpr(gpa, func, loop_bb, m, m.store_val, vec_ty, vec_cfg, splat_cache, &base_cache, iv_byte_off, lane_disp);
-                const dst_ptr = try getLoopBasePtr(gpa, func, loop_bb, &base_cache, m.store_addr.base, iv_byte_off);
-                const total_off: i32 = m.store_addr.const_off + lane_disp;
+                const vval = try emitVecExpr(gpa, func, init_bb, loop_bb, m, m.store_val, vec_ty, lanes, vec_cfg, splat_cache, &addr_cache, u);
+                const dst_ptr = try addr_cache.getBasePtr(gpa, func, init_bb, loop_bb, m.store_addr.base, m.elem_shift);
+                const total_off: i32 = m.store_addr.const_off + @as(i32, @intCast(u * lanes * m.elem_bytes));
                 _ = try func.appendInst(gpa, loop_bb, .store, .void, .{
                     .store = .{ .ptr = dst_ptr, .val = vval, .off = total_off, .flags = MemFlags.fromAlign(1) },
                 });
             },
+            .slp_accum => unreachable,
         }
     }
+
+    // Now that all shift constants have been appended to `init_bb`, emit `init_bb`'s terminator!
+    _ = try func.addJmp(gpa, init_bb, loop_bb, init_args.items);
 
     const v_iv_next = try func.appendInst(gpa, loop_bb, .add, ptr_int_ty, .{ .bin = .{ .a = v_iv, .b = c_step } });
     const v_cont = try func.appendInst(gpa, loop_bb, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = v_iv_next, .b = vec_end } });
@@ -976,15 +1967,205 @@ fn emitVecLoopStage(
             const hred = try func.appendInst(gpa, exit_bb, .vreduce, m.elem_ty, .{
                 .vred = .{ .op = red.vec_red_op, .elem = m.vec_elem, .a = combined },
             });
-            const acc_merged = try func.appendInst(gpa, exit_bb, red.op, m.elem_ty, .{
-                .bin = .{ .a = in_hdr_args[red.param_idx], .b = hred },
-            });
-            exit_hdr_args[red.param_idx] = acc_merged;
+            exit_hdr_args[red.param_idx] = try emitCombineScalarRed(gpa, func, exit_bb, m.elem_ty, red, in_hdr_args[red.param_idx], hred);
         }
     }
 
     _ = limit_val;
     _ = try func.addJmp(gpa, exit_bb, next_target, exit_hdr_args[0..num_hdr_params]);
+}
+
+/// Remaps a cached `InstId` through `replace_map` if present in bounds.
+fn remapInstId(replace_map: []const InstId, id: InstId) InstId {
+    if (id == .none or id.index() >= replace_map.len) return id;
+    return replace_map[id.index()];
+}
+
+/// Vectorizes a matched SLP lane-parallel multi-accumulator loop (`kind == .slp_accum`)
+/// while preserving the EXACT original trip count and per-lane operation order (100% strict
+/// IEEE-754 bit-exact for floating-point accumulators, zero scalar tail required).
+fn vectorizeSlpLoop(
+    gpa: Allocator,
+    func: *Func,
+    m: *const MatchedLoop,
+    vec_cfg: VecConfig,
+    remaining_cands: []MatchedLoop,
+) Allocator.Error!void {
+    const ptr_int_ty = func.target.ptrIntType();
+    const vec_bytes: u32 = vec_cfg.vec_bytes;
+    const vec_ty: ScalarType = if (vec_bytes == 32) .v256 else .v128;
+    const lanes: u32 = vec_bytes / m.elem_bytes;
+    const num_vecs: u32 = @as(u32, m.slp_count) / lanes;
+    assert(num_vecs >= 1 and num_vecs <= 4);
+
+    // Snapshot original header params & live exit target/args before creating new blocks.
+    // Why we read `live_exit_bb` from `orig_br` instead of `m.exit_bb`: if an earlier loop
+    // candidate (`L2`) was processed before this loop (`L1`) and `L1` exited directly into
+    // `L2.header`, `L2`'s `redirectOutsidePreds` already retargeted `orig_br` to `L2`'s new
+    // entry block (`pack_bb`/`entry_bb`), making cached `m.exit_bb` stale.
+    var orig_hdr_params: [1 + MAX_SLP_LANES]InstId = undefined;
+    var hdr_param_tys: [1 + MAX_SLP_LANES]ScalarType = undefined;
+    const num_hdr_params = func.blockConst(m.header).params.items.len;
+    for (func.blockConst(m.header).params.items, 0..) |pid, pi| {
+        orig_hdr_params[pi] = pid;
+        hdr_param_tys[pi] = func.instConst(pid).ty;
+    }
+
+    const orig_term = func.instConst(func.blockConst(m.header).terminator().?);
+    const orig_br = func.getBrIf(orig_term.data.br_if.payload);
+    const live_exit_bb = if (m.slp_body_on_then) orig_br.else_bb else orig_br.then_bb;
+    const orig_exit_range = if (m.slp_body_on_then) orig_br.else_args else orig_br.then_args;
+    const orig_exit_args = try gpa.dupe(InstId, func.extraInsts(orig_exit_range));
+    defer gpa.free(orig_exit_args);
+
+    // 1. `pack_bb`: receive original header params, pack K scalars into `num_vecs` vector accumulators,
+    //    and hoist all loop-invariant scalar broadcasts.
+    const pack_bb = try func.addBlock(gpa);
+    var pack_params: [1 + MAX_SLP_LANES]InstId = undefined;
+    for (0..num_hdr_params) |pi| {
+        pack_params[pi] = try func.addBlockParam(gpa, pack_bb, hdr_param_tys[pi]);
+    }
+    redirectOutsidePreds(func, m.header, m.body, pack_bb);
+
+    var splat_cache: SplatCache = .empty;
+    defer splat_cache.deinit(gpa);
+    try collectSplats(gpa, func, pack_bb, &splat_cache, m, m.slp_lanes[0].rhs_expr, vec_ty, vec_cfg);
+
+    var v_inits: [4]InstId = undefined;
+    for (0..num_vecs) |g| {
+        var acc_v = try func.appendInst(gpa, pack_bb, .vzero, vec_ty, .{ .none = {} });
+        for (0..lanes) |l| {
+            const lane_info = m.slp_lanes[g * lanes + l];
+            const init_scalar = pack_params[lane_info.param_idx];
+            acc_v = try func.appendInst(gpa, pack_bb, .vinsert, vec_ty, .{
+                .vinsert = .{ .elem = m.vec_elem, .lane = @intCast(l), .vec = acc_v, .val = init_scalar },
+            });
+        }
+        v_inits[g] = acc_v;
+    }
+    const c_step = try func.addIconst(gpa, pack_bb, ptr_int_ty, m.slp_count);
+    const limit_val: InstId = if (m.limit_in_header_const) |imm|
+        try func.addIconst(gpa, pack_bb, ptr_int_ty, imm)
+    else
+        m.limit_id;
+
+    // 2. `vec_hdr`, `vec_body`, `unpack_bb`.
+    const vec_hdr = try func.addBlock(gpa);
+    const vec_body = try func.addBlock(gpa);
+    const unpack_bb = try func.addBlock(gpa);
+
+    const v_iv = try func.addBlockParam(gpa, vec_hdr, ptr_int_ty);
+    var v_acc_params: [4]InstId = undefined;
+    for (0..num_vecs) |g| {
+        v_acc_params[g] = try func.addBlockParam(gpa, vec_hdr, vec_ty);
+    }
+
+    // Build `vec_hdr` condition matching the exact original trip condition!
+    var v_iv_next_hdr: InstId = .none;
+    const hdr_cond: InstId = switch (m.slp_bound_mode) {
+        .iv_ult_limit => try func.appendInst(gpa, vec_hdr, .icmp, .i1, .{
+            .icmp = .{ .cond = .ult, .a = v_iv, .b = limit_val },
+        }),
+        .iv_plus_k_ule_limit => blk: {
+            v_iv_next_hdr = try func.appendInst(gpa, vec_hdr, .add, ptr_int_ty, .{
+                .bin = .{ .a = v_iv, .b = c_step },
+            });
+            break :blk try func.appendInst(gpa, vec_hdr, .icmp, .i1, .{
+                .icmp = .{ .cond = .ule, .a = v_iv_next_hdr, .b = limit_val },
+            });
+        },
+    };
+    _ = try func.addBrIf(gpa, vec_hdr, hdr_cond, vec_body, &.{}, unpack_bb, &.{});
+
+    // 3. `vec_body`: execute lane-parallel vector updates for each vector group `0..num_vecs-1`.
+    var addr_cache: LoopAddrCache = .{ .v_iv = v_iv, .ptr_int_ty = ptr_int_ty };
+    defer addr_cache.deinit(gpa);
+
+    var v_acc_nexts: [4]InstId = undefined;
+    for (0..num_vecs) |g| {
+        const vrhs = try emitVecExpr(gpa, func, pack_bb, vec_body, m, m.slp_lanes[0].rhs_expr, vec_ty, lanes, vec_cfg, &splat_cache, &addr_cache, @intCast(g));
+        v_acc_nexts[g] = try func.appendInst(gpa, vec_body, .vbin, vec_ty, .{
+            .vbin = .{ .op = m.slp_vec_bin_op, .elem = m.vec_elem, .a = v_acc_params[g], .b = vrhs },
+        });
+    }
+    const v_iv_next = if (v_iv_next_hdr != .none)
+        v_iv_next_hdr
+    else
+        try func.appendInst(gpa, vec_body, .add, ptr_int_ty, .{ .bin = .{ .a = v_iv, .b = c_step } });
+
+    var back_args: [5]InstId = undefined;
+    back_args[0] = v_iv_next;
+    for (0..num_vecs) |g| back_args[1 + g] = v_acc_nexts[g];
+    _ = try func.addJmp(gpa, vec_body, vec_hdr, back_args[0 .. 1 + num_vecs]);
+
+    // Finish `pack_bb` terminator now that all shift constants are appended to `pack_bb`.
+    var pack_args: [5]InstId = undefined;
+    pack_args[0] = pack_params[m.iv_param_idx];
+    for (0..num_vecs) |g| pack_args[1 + g] = v_inits[g];
+    _ = try func.addJmp(gpa, pack_bb, vec_hdr, pack_args[0 .. 1 + num_vecs]);
+
+    // 4. `unpack_bb`: extract every scalar accumulator lane back out and forward to `m.exit_bb`.
+    var unpacked: [1 + MAX_SLP_LANES]InstId = undefined;
+    unpacked[m.iv_param_idx] = v_iv;
+    for (0..num_vecs) |g| {
+        for (0..lanes) |l| {
+            const lane_info = m.slp_lanes[g * lanes + l];
+            unpacked[lane_info.param_idx] = try func.appendInst(gpa, unpack_bb, .vextract, m.elem_ty, .{
+                .vextract = .{ .elem = m.vec_elem, .lane = @intCast(l), .a = v_acc_params[g] },
+            });
+        }
+    }
+
+    // Map original `exit_args` (replacing any references to `orig_hdr_params` with `unpacked`).
+    const mapped_exit_args = try gpa.alloc(InstId, orig_exit_args.len);
+    defer gpa.free(mapped_exit_args);
+    for (orig_exit_args, 0..) |ea, idx| {
+        var repl = ea;
+        for (0..num_hdr_params) |pi| {
+            if (ea == orig_hdr_params[pi]) {
+                repl = unpacked[pi];
+                break;
+            }
+        }
+        mapped_exit_args[idx] = repl;
+    }
+    _ = try func.addJmp(gpa, unpack_bb, live_exit_bb, mapped_exit_args);
+
+    // If `m.exit_bb` had `m.header` as its sole predecessor, rewrite any direct outside-loop
+    // references to `orig_hdr_params` across the function to use `unpacked` instead, and update
+    // cached external-value `InstId`s on remaining pre-matched candidates so subsequent loops
+    // don't emit references to the now-dead original header block params.
+    if (m.exit_unique_pred) {
+        const replace_map = try gpa.alloc(InstId, func.insts.items.len);
+        defer gpa.free(replace_map);
+        for (replace_map, 0..) |*slot, i| slot.* = InstId.fromIndex(@intCast(i));
+        for (0..num_hdr_params) |pi| {
+            replace_map[orig_hdr_params[pi].index()] = unpacked[pi];
+        }
+        for (func.blocks.items, 0..) |*blk, bi| {
+            const bid = BlockId.fromIndex(@intCast(bi));
+            if (bid == m.header or bid == m.body or bid == pack_bb or bid == vec_hdr or bid == vec_body or bid == unpack_bb) {
+                continue;
+            }
+            for (blk.insts.items) |iid| {
+                simplify_cfg.rewriteOperands(func, iid, replace_map);
+            }
+        }
+        for (remaining_cands) |*rc| {
+            rc.limit_id = remapInstId(replace_map, rc.limit_id);
+            rc.store_val = remapInstId(replace_map, rc.store_val);
+            rc.store_addr.base = remapInstId(replace_map, rc.store_addr.base);
+            for (rc.load_bases[0..rc.num_load_bases]) |*lb| {
+                lb.base = remapInstId(replace_map, lb.base);
+            }
+            for (rc.reductions[0..rc.num_reductions]) |*red| {
+                red.rhs_expr = remapInstId(replace_map, red.rhs_expr);
+            }
+            for (rc.slp_lanes[0..rc.slp_count]) |*sl| {
+                sl.rhs_expr = remapInstId(replace_map, sl.rhs_expr);
+            }
+        }
+    }
 }
 
 /// Returns true iff `store_base` and `load_base` derive from statically disjoint underlying
@@ -1015,22 +2196,6 @@ fn vectorizeLoop(
     const vec_ty: ScalarType = if (vec_bytes == 32) .v256 else .v128;
     const lanes: u32 = vec_bytes / m.elem_bytes;
     assert(lanes >= 2 and std.math.isPowerOfTwo(lanes));
-
-    // Choose unroll factor carefully to avoid FP register spills.
-    const cfg_uf: u32 = switch (vec_cfg.unroll_factor) {
-        4 => 4,
-        2 => 2,
-        else => 1,
-    };
-    const uf: u32 = switch (m.kind) {
-        .reduction => if (m.num_reductions == 1)
-            cfg_uf
-        else if (m.num_reductions == 2)
-            @min(cfg_uf, 2)
-        else
-            1,
-        .store_map => if (m.num_load_bases <= 2) @min(cfg_uf, 2) else 1,
-    };
 
     // Snapshot original header param types before adding blocks (realloc-safe!).
     var hdr_param_tys: [1 + MAX_REDUCTIONS]ScalarType = undefined;
@@ -1067,11 +2232,11 @@ fn vectorizeLoop(
     var go_vec = try func.appendInst(gpa, vec_check, .icmp, .i1, .{ .icmp = .{ .cond = .uge, .a = rem, .b = c_lanes } });
 
     if (m.kind == .store_map and m.num_load_bases > 0) {
-        // Check if any source differs statically from `(dst_base, dst_const_off)` and is NOT
-        // statically proven base-disjoint by Core Zest alias metadata.
+        // Check if any source differs statically from `(dst_base, dst_const_off, dst_elem_bytes)`
+        // and is NOT statically proven base-disjoint by alias analysis.
         var need_alias_check = false;
         for (m.load_bases[0..m.num_load_bases]) |lb| {
-            if (lb.base == m.store_addr.base and lb.const_off == m.store_addr.const_off) continue;
+            if (lb.base == m.store_addr.base and lb.const_off == m.store_addr.const_off and lb.elem_bytes == m.elem_bytes) continue;
             if (aa_opt) |aa| {
                 if (isStoreLoadPairDisjoint(aa, m.store_addr.base, lb.base)) {
                     stats.alias_checks_elided += 1;
@@ -1091,16 +2256,16 @@ fn vectorizeLoop(
                 try func.addIconst(gpa, vec_check, ptr_int_ty, m.elem_shift)
             else
                 .none;
-            const byte_len: InstId = if (m.elem_shift > 0)
+            const dst_byte_len: InstId = if (m.elem_shift > 0)
                 try func.appendInst(gpa, vec_check, .shl, ptr_int_ty, .{ .bin = .{ .a = rem, .b = c_sh } })
             else
                 rem;
-            const iv_bytes: InstId = if (m.elem_shift > 0)
+            const dst_iv_bytes: InstId = if (m.elem_shift > 0)
                 try func.appendInst(gpa, vec_check, .shl, ptr_int_ty, .{ .bin = .{ .a = iv_in, .b = c_sh } })
             else
                 iv_in;
 
-            const dst_ptr_start = try func.appendInst(gpa, vec_check, .ptr_add, .ptr, .{ .bin = .{ .a = m.store_addr.base, .b = iv_bytes } });
+            const dst_ptr_start = try func.appendInst(gpa, vec_check, .ptr_add, .ptr, .{ .bin = .{ .a = m.store_addr.base, .b = dst_iv_bytes } });
             var dst_start = try func.appendInst(gpa, vec_check, .ptr_to_int, ptr_int_ty, .{ .un = .{ .a = dst_ptr_start } });
             if (m.store_addr.const_off != 0) {
                 const off_u: u64 = @bitCast(@as(i64, m.store_addr.const_off));
@@ -1110,11 +2275,26 @@ fn vectorizeLoop(
             }
 
             for (m.load_bases[0..m.num_load_bases]) |lb| {
-                if (lb.base == m.store_addr.base and lb.const_off == m.store_addr.const_off) continue;
+                const same_width = lb.elem_bytes == m.elem_bytes;
+                if (same_width and lb.base == m.store_addr.base and lb.const_off == m.store_addr.const_off) continue;
                 if (aa_opt) |aa| {
                     if (isStoreLoadPairDisjoint(aa, m.store_addr.base, lb.base)) continue;
                 }
-                const src_ptr_start = try func.appendInst(gpa, vec_check, .ptr_add, .ptr, .{ .bin = .{ .a = lb.base, .b = iv_bytes } });
+                const lb_shift = elemShift(lb.elem_bytes);
+                const src_iv_bytes: InstId = if (same_width)
+                    dst_iv_bytes
+                else if (lb_shift > 0) blk: {
+                    const c_lsh = try func.addIconst(gpa, vec_check, ptr_int_ty, lb_shift);
+                    break :blk try func.appendInst(gpa, vec_check, .shl, ptr_int_ty, .{ .bin = .{ .a = iv_in, .b = c_lsh } });
+                } else iv_in;
+                const src_byte_len: InstId = if (same_width)
+                    dst_byte_len
+                else if (lb_shift > 0) blk: {
+                    const c_lsh = try func.addIconst(gpa, vec_check, ptr_int_ty, lb_shift);
+                    break :blk try func.appendInst(gpa, vec_check, .shl, ptr_int_ty, .{ .bin = .{ .a = rem, .b = c_lsh } });
+                } else rem;
+
+                const src_ptr_start = try func.appendInst(gpa, vec_check, .ptr_add, .ptr, .{ .bin = .{ .a = lb.base, .b = src_iv_bytes } });
                 var src_start = try func.appendInst(gpa, vec_check, .ptr_to_int, ptr_int_ty, .{ .un = .{ .a = src_ptr_start } });
                 if (lb.const_off != 0) {
                     const off_u: u64 = @bitCast(@as(i64, lb.const_off));
@@ -1122,15 +2302,19 @@ fn vectorizeLoop(
                     const c_off = try func.addIconst(gpa, vec_check, ptr_int_ty, off_u & mask);
                     src_start = try func.appendInst(gpa, vec_check, .add, ptr_int_ty, .{ .bin = .{ .a = src_start, .b = c_off } });
                 }
-                // Wrap-free exact disjointness or identical lane-to-lane address:
-                // `(dst_start == src_start) || ((src_start -% dst_start >= byte_len) && (dst_start -% src_start >= byte_len))`
-                const same = try func.appendInst(gpa, vec_check, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = dst_start, .b = src_start } });
+                // Wrap-free disjointness between `[dst_start, dst_start + dst_byte_len)` and
+                // `[src_start, src_start + src_byte_len)`:
+                //   `(src_start -% dst_start >= dst_byte_len) && (dst_start -% src_start >= src_byte_len)`.
+                // In-place `dst_start == src_start` is also safe ONLY when `lb.elem_bytes == m.elem_bytes`.
                 const d1 = try func.appendInst(gpa, vec_check, .sub, ptr_int_ty, .{ .bin = .{ .a = src_start, .b = dst_start } });
                 const d2 = try func.appendInst(gpa, vec_check, .sub, ptr_int_ty, .{ .bin = .{ .a = dst_start, .b = src_start } });
-                const ok1 = try func.appendInst(gpa, vec_check, .icmp, .i1, .{ .icmp = .{ .cond = .uge, .a = d1, .b = byte_len } });
-                const ok2 = try func.appendInst(gpa, vec_check, .icmp, .i1, .{ .icmp = .{ .cond = .uge, .a = d2, .b = byte_len } });
+                const ok1 = try func.appendInst(gpa, vec_check, .icmp, .i1, .{ .icmp = .{ .cond = .uge, .a = d1, .b = dst_byte_len } });
+                const ok2 = try func.appendInst(gpa, vec_check, .icmp, .i1, .{ .icmp = .{ .cond = .uge, .a = d2, .b = src_byte_len } });
                 const disj = try func.appendInst(gpa, vec_check, .bit_and, .i1, .{ .bin = .{ .a = ok1, .b = ok2 } });
-                const pair_ok = try func.appendInst(gpa, vec_check, .bit_or, .i1, .{ .bin = .{ .a = same, .b = disj } });
+                const pair_ok: InstId = if (same_width) blk: {
+                    const same = try func.appendInst(gpa, vec_check, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = dst_start, .b = src_start } });
+                    break :blk try func.appendInst(gpa, vec_check, .bit_or, .i1, .{ .bin = .{ .a = same, .b = disj } });
+                } else disj;
                 go_vec = try func.appendInst(gpa, vec_check, .bit_and, .i1, .{ .bin = .{ .a = go_vec, .b = pair_ok } });
             }
         }
@@ -1149,7 +2333,35 @@ fn vectorizeLoop(
         .store_map => {
             try collectSplats(gpa, func, vec_pre, &splat_cache, m, m.store_val, vec_ty, vec_cfg);
         },
+        .slp_accum => unreachable,
     }
+
+    // 5. Register-pressure-aware unroll factor selection: reserve 3 vector scratch temps
+    //    out of the 15 allocatable SIMD registers (`xmm0..xmm14`) so hoisting splats and
+    //    unrolling accumulators never causes vector spills inside the hot loop.
+    const cfg_uf: u32 = switch (vec_cfg.unroll_factor) {
+        4 => 4,
+        2 => 2,
+        else => 1,
+    };
+    const splat_count: u32 = @intCast(splat_cache.count());
+    const avail_vec_regs: u32 = if (splat_count < 12) 12 - splat_count else 1;
+    const uf: u32 = switch (m.kind) {
+        .reduction => blk: {
+            const base_uf: u32 = if (m.num_reductions == 1)
+                cfg_uf
+            else if (m.num_reductions == 2)
+                @min(cfg_uf, 2)
+            else
+                1;
+            const max_by_regs: u32 = avail_vec_regs / @as(u32, m.num_reductions);
+            if (base_uf >= 4 and max_by_regs >= 4) break :blk 4;
+            if (base_uf >= 2 and max_by_regs >= 2) break :blk 2;
+            break :blk 1;
+        },
+        .store_map => if (m.num_load_bases <= 2 and splat_count <= 4) @min(cfg_uf, 2) else 1,
+        .slp_accum => unreachable,
+    };
 
     if (uf > 1) {
         const vec_u_init = try func.addBlock(gpa);
@@ -1168,7 +2380,6 @@ fn vectorizeLoop(
             func,
             m,
             vec_ty,
-            vec_bytes,
             lanes,
             uf,
             vec_cfg,
@@ -1194,7 +2405,6 @@ fn vectorizeLoop(
             func,
             m,
             vec_ty,
-            vec_bytes,
             lanes,
             1,
             vec_cfg,
@@ -1212,7 +2422,6 @@ fn vectorizeLoop(
             func,
             m,
             vec_ty,
-            vec_bytes,
             lanes,
             1,
             vec_cfg,

@@ -307,6 +307,51 @@ fn verifyInstTypes(gpa: Allocator, func: *const Func, inst: *const Inst) VerifyE
             if (inst.data.vred.elem == .f32 or inst.data.vred.elem == .f64) return error.TypeMismatch;
             if (inst.ty != inst.data.vred.elem.scalarType()) return error.TypeMismatch;
         },
+        .vextract => {
+            const vx = inst.data.vextract;
+            const src_ty = func.instConst(vx.a).ty;
+            if (!src_ty.isVector()) return error.TypeMismatch;
+            const lanes: u32 = (if (src_ty == .v256) @as(u32, 32) else @as(u32, 16)) / vx.elem.byteSize();
+            if (vx.lane >= lanes) return error.InvalidImmediate;
+            if (inst.ty != vx.elem.scalarType()) return error.TypeMismatch;
+        },
+        .vinsert => {
+            const vi = inst.data.vinsert;
+            if (!inst.ty.isVector()) return error.TypeMismatch;
+            if (func.instConst(vi.vec).ty != inst.ty) return error.TypeMismatch;
+            if (func.instConst(vi.val).ty != vi.elem.scalarType()) return error.TypeMismatch;
+            const lanes: u32 = (if (inst.ty == .v256) @as(u32, 32) else @as(u32, 16)) / vi.elem.byteSize();
+            if (vi.lane >= lanes) return error.InvalidImmediate;
+        },
+        .vload_ext => {
+            const vl = inst.data.vload_ext;
+            if (!inst.ty.isVector()) return error.TypeMismatch;
+            if (func.instConst(vl.ptr).ty != .ptr) return error.TypeMismatch;
+            if (vl.src_elem == .f32 or vl.src_elem == .f64 or vl.dst_elem == .f32 or vl.dst_elem == .f64) return error.TypeMismatch;
+            if (vl.src_elem.byteSize() >= vl.dst_elem.byteSize()) return error.TypeMismatch;
+        },
+        .vfma => {
+            const vf = inst.data.vfma;
+            if (!inst.ty.isVector()) return error.TypeMismatch;
+            if (vf.elem != .f32 and vf.elem != .f64) return error.TypeMismatch;
+            if (func.instConst(vf.a).ty != inst.ty or func.instConst(vf.b).ty != inst.ty or func.instConst(vf.c).ty != inst.ty) {
+                return error.TypeMismatch;
+            }
+        },
+        .vcmp => {
+            const vc = inst.data.vcmp;
+            if (!inst.ty.isVector()) return error.TypeMismatch;
+            if (func.instConst(vc.a).ty != inst.ty or func.instConst(vc.b).ty != inst.ty) return error.TypeMismatch;
+            const elem_is_float = vc.elem == .f32 or vc.elem == .f64;
+            if (vc.is_float != elem_is_float) return error.TypeMismatch;
+        },
+        .vselect => {
+            const vs = inst.data.vselect;
+            if (!inst.ty.isVector()) return error.TypeMismatch;
+            if (func.instConst(vs.mask).ty != inst.ty or func.instConst(vs.t).ty != inst.ty or func.instConst(vs.f).ty != inst.ty) {
+                return error.TypeMismatch;
+            }
+        },
         .undef => {
             if (inst.ty == .void) return error.TypeMismatch;
         },

@@ -183,6 +183,46 @@ pub fn writeInst(w: *std.Io.Writer, func: *const Func, iid: InstId) std.Io.Write
             try w.print(" {s}.{s} ", .{ @tagName(inst.data.vred.op), @tagName(inst.data.vred.elem) });
             try writeInstId(w, inst.data.vred.a);
         },
+        .vextract => {
+            try w.print(" .{s}[{d}] ", .{ @tagName(inst.data.vextract.elem), inst.data.vextract.lane });
+            try writeInstId(w, inst.data.vextract.a);
+        },
+        .vinsert => {
+            try w.print(" .{s}[{d}] ", .{ @tagName(inst.data.vinsert.elem), inst.data.vinsert.lane });
+            try writeInstId(w, inst.data.vinsert.vec);
+            try w.writeAll(", ");
+            try writeInstId(w, inst.data.vinsert.val);
+        },
+        .vload_ext => {
+            const vl = inst.data.vload_ext;
+            try w.print(" {s}.{s}->{s} [", .{ if (vl.signed) "sext" else "zext", @tagName(vl.src_elem), @tagName(vl.dst_elem) });
+            try writeInstId(w, vl.ptr);
+            try writeSignedOff(w, vl.off);
+            try w.print("] align={d}", .{vl.flags.alignment()});
+        },
+        .vfma => {
+            try w.print(" .{s} ", .{@tagName(inst.data.vfma.elem)});
+            try writeInstId(w, inst.data.vfma.a);
+            try w.writeAll(", ");
+            try writeInstId(w, inst.data.vfma.b);
+            try w.writeAll(", ");
+            try writeInstId(w, inst.data.vfma.c);
+        },
+        .vcmp => {
+            const vc = inst.data.vcmp;
+            try w.print(" {s}.{d}.{s} ", .{ if (vc.is_float) "f" else "i", vc.cond, @tagName(vc.elem) });
+            try writeInstId(w, vc.a);
+            try w.writeAll(", ");
+            try writeInstId(w, vc.b);
+        },
+        .vselect => {
+            try w.print(" .{s} ", .{@tagName(inst.data.vselect.elem)});
+            try writeInstId(w, inst.data.vselect.mask);
+            try w.writeAll(", ");
+            try writeInstId(w, inst.data.vselect.t);
+            try w.writeAll(", ");
+            try writeInstId(w, inst.data.vselect.f);
+        },
         .stack_addr => {
             try w.writeAll(" ");
             try writeSlotId(w, inst.data.slot_off.slot);

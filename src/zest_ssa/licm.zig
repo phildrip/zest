@@ -257,11 +257,15 @@ pub const AliasCtx = struct {
     }
 
     /// Returns true iff `ptr` derives from a deeply interior-immutable `*const T` / `[]const T`
+    /// Returns `true` if `ptr` provably points into immutable read-only storage:
+    /// either a compiler-emitted `.uav` constant (`.rodata`, always immutable even
+    /// outside Core Zest) or a deeply interior-immutable `*const T`/`[]const T`
     /// entry parameter of a Core Zest verified function.
     pub fn isConstRoPtr(self: *const AliasCtx, ptr: InstId) bool {
-        if (!self.zest_verified) return false;
         if (ptr.index() >= self.origins.len) return false;
         const orig = self.origins[ptr.index()];
+        if (orig.base == .sym and orig.base.sym.kind == .uav) return true;
+        if (!self.zest_verified) return false;
         return orig.base == .param and self.isConstRoParam(orig.base.param);
     }
 
@@ -521,6 +525,7 @@ fn blockHasHardBarrier(func: *const Func, bid: BlockId) bool {
         const inst = func.instConst(iid);
         switch (inst.op) {
             .load => if (inst.data.load.flags.is_volatile or inst.data.load.flags.is_atomic) return true,
+            .vload_ext => if (inst.data.vload_ext.flags.is_volatile or inst.data.vload_ext.flags.is_atomic) return true,
             .store => if (inst.data.store.flags.is_volatile or inst.data.store.flags.is_atomic) return true,
             .memcpy, .memmove, .memset => if (inst.data.mem_op.flags.is_volatile or inst.data.mem_op.flags.is_atomic) return true,
             else => {},
@@ -558,6 +563,7 @@ fn blockMayClobberLoc(
                 if (!aa.isConstRoPtr(ptr)) return true;
             },
             .load => if (inst.data.load.flags.is_volatile or inst.data.load.flags.is_atomic) return true,
+            .vload_ext => if (inst.data.vload_ext.flags.is_volatile or inst.data.vload_ext.flags.is_atomic) return true,
             else => {},
         }
     }
@@ -701,6 +707,18 @@ fn runLocalMemOpt(
             const inst = func.instConst(iid);
 
             switch (inst.op) {
+                .vload_ext => {
+                    if (inst.data.vload_ext.flags.is_volatile or inst.data.vload_ext.flags.is_atomic) {
+                        // Volatile/atomic widened load is an observation barrier: drop forwarding & DSE state.
+                        entry_len = 0;
+                    } else {
+                        // Widened vector load reads memory that may overlap any pending store: keep forwarding
+                        // values intact but prevent dead-store elimination of earlier stores.
+                        for (entries[0..entry_len]) |*e| e.dead_store_candidate = .none;
+                    }
+                    try out_insts.append(gpa, iid);
+                    continue;
+                },
                 .load => {
                     if (inst.data.load.flags.is_volatile or inst.data.load.flags.is_atomic) {
                         // Volatile/atomic load is an observation barrier: do not forward or DSE past it.
@@ -974,6 +992,10 @@ fn isHoistablePureOp(inst: *const Inst) bool {
     return switch (inst.op) {
         .fconst => inst.data.imm64 != 0,
         .iconst => !fitsSignedI32(inst.data.imm64),
+        // Symbol/UAV addresses (`lea [rip + sym]`) are pure, loop-invariant, and rematerializable;
+        // hoisting them at SSA level unlocks GVN deduplication, invariant UAV load hoisting, and
+        // loop-invariant base recognition in `vec_loop`.
+        .sym_addr,
         .add,
         .sub,
         .mul,
@@ -1019,6 +1041,11 @@ fn isHoistablePureOp(inst: *const Inst) bool {
         .vsplat,
         .vbin,
         .vreduce,
+        .vextract,
+        .vinsert,
+        .vfma,
+        .vcmp,
+        .vselect,
         => true,
         else => false,
     };
@@ -1188,6 +1215,11 @@ fn runLicm(
                             has_atomic_or_volatile = true;
                         }
                     },
+                    .vload_ext => {
+                        if (inst.data.vload_ext.flags.is_volatile or inst.data.vload_ext.flags.is_atomic) {
+                            has_atomic_or_volatile = true;
+                        }
+                    },
                     .store => {
                         if (inst.data.store.flags.is_volatile or inst.data.store.flags.is_atomic) {
                             has_atomic_or_volatile = true;
@@ -1247,6 +1279,7 @@ fn runLicm(
                     const inst_may_trap_or_effect = switch (inst.op) {
                         .call, .call_indirect, .call_ret2, .div_u, .div_s, .rem_u, .rem_s, .float_to_int_s, .float_to_int_u, .trap, .unreach, .store, .memcpy, .memmove, .memset => true,
                         .load => inst.data.load.flags.is_volatile or inst.data.load.flags.is_atomic,
+                        .vload_ext => inst.data.vload_ext.flags.is_volatile or inst.data.vload_ext.flags.is_atomic,
                         else => false,
                     };
 
@@ -1408,7 +1441,7 @@ fn isLocationDereferencedBeforePreheader(
                 }
                 if (!isProvenInBoundsSlotLoad(func, aa, inst)) break;
             },
-            .call, .call_indirect, .call_ret2, .div_u, .div_s, .rem_u, .rem_s, .float_to_int_s, .float_to_int_u, .trap, .unreach, .store, .memcpy, .memmove, .memset => break,
+            .call, .call_indirect, .call_ret2, .div_u, .div_s, .rem_u, .rem_s, .float_to_int_s, .float_to_int_u, .trap, .unreach, .store, .memcpy, .memmove, .memset, .vload_ext => break,
             else => {},
         }
     }
@@ -1425,6 +1458,9 @@ fn isLocationDereferencedBeforePreheader(
             const inst = func.instConst(insts[i]);
             switch (inst.op) {
                 .call, .call_indirect => if (!aa.isConstRoPtr(ptr)) return false,
+                .vload_ext => {
+                    if (inst.data.vload_ext.flags.is_volatile or inst.data.vload_ext.flags.is_atomic) return false;
+                },
                 .load => {
                     if (inst.data.load.flags.is_volatile or inst.data.load.flags.is_atomic) return false;
                     if (inst.ty.byteSize(func.target) >= size and
@@ -1527,6 +1563,7 @@ fn instMayTrapOrEffectForDiamond(func: *const Func, aa: *const AliasCtx, inst: *
         .memset,
         => true,
         .load => !isProvenInBoundsSlotLoad(func, aa, inst),
+        .vload_ext => true,
         else => false,
     };
 }
@@ -1740,6 +1777,11 @@ fn hoistPureDiamonds(
                     switch (inst.op) {
                         .load => {
                             if (inst.data.load.flags.is_volatile or inst.data.load.flags.is_atomic) {
+                                has_atomic_or_volatile = true;
+                            }
+                        },
+                        .vload_ext => {
+                            if (inst.data.vload_ext.flags.is_volatile or inst.data.vload_ext.flags.is_atomic) {
                                 has_atomic_or_volatile = true;
                             }
                         },
@@ -2153,6 +2195,11 @@ fn promoteLoopHeaderLoads(
                             has_blocker = true;
                         }
                     },
+                    .vload_ext => {
+                        if (inst.data.vload_ext.flags.is_volatile or inst.data.vload_ext.flags.is_atomic) {
+                            has_blocker = true;
+                        }
+                    },
                     .store => {
                         if (inst.data.store.flags.is_volatile or inst.data.store.flags.is_atomic) {
                             has_blocker = true;
@@ -2190,7 +2237,7 @@ fn promoteLoopHeaderLoads(
         for (hdr_insts) |cand_id| {
             const cand = func.instConst(cand_id);
             const stops_prefix = switch (cand.op) {
-                .call, .call_indirect, .call_ret2, .div_u, .div_s, .rem_u, .rem_s, .float_to_int_s, .float_to_int_u, .trap, .unreach, .store, .memcpy, .memmove, .memset => true,
+                .call, .call_indirect, .call_ret2, .div_u, .div_s, .rem_u, .rem_s, .float_to_int_s, .float_to_int_u, .trap, .unreach, .store, .memcpy, .memmove, .memset, .vload_ext => true,
                 .load => cand.data.load.flags.is_volatile or cand.data.load.flags.is_atomic,
                 else => false,
             };
@@ -2866,6 +2913,36 @@ fn remapClonedInst(
         .vreduce => {
             const p = func.instPtr(new_iid);
             p.data.vred.a = mapInst(inst_map, p.data.vred.a);
+        },
+        .vextract => {
+            const p = func.instPtr(new_iid);
+            p.data.vextract.a = mapInst(inst_map, p.data.vextract.a);
+        },
+        .vinsert => {
+            const p = func.instPtr(new_iid);
+            p.data.vinsert.vec = mapInst(inst_map, p.data.vinsert.vec);
+            p.data.vinsert.val = mapInst(inst_map, p.data.vinsert.val);
+        },
+        .vload_ext => {
+            const p = func.instPtr(new_iid);
+            p.data.vload_ext.ptr = mapInst(inst_map, p.data.vload_ext.ptr);
+        },
+        .vfma => {
+            const p = func.instPtr(new_iid);
+            p.data.vfma.a = mapInst(inst_map, p.data.vfma.a);
+            p.data.vfma.b = mapInst(inst_map, p.data.vfma.b);
+            p.data.vfma.c = mapInst(inst_map, p.data.vfma.c);
+        },
+        .vcmp => {
+            const p = func.instPtr(new_iid);
+            p.data.vcmp.a = mapInst(inst_map, p.data.vcmp.a);
+            p.data.vcmp.b = mapInst(inst_map, p.data.vcmp.b);
+        },
+        .vselect => {
+            const p = func.instPtr(new_iid);
+            p.data.vselect.mask = mapInst(inst_map, p.data.vselect.mask);
+            p.data.vselect.t = mapInst(inst_map, p.data.vselect.t);
+            p.data.vselect.f = mapInst(inst_map, p.data.vselect.f);
         },
         .select => {
             const p = func.instPtr(new_iid);

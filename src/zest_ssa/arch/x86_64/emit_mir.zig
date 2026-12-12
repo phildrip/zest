@@ -397,6 +397,22 @@ const Emitter = struct {
         });
     }
 
+    fn asmRRRR(self: *Emitter, tag: Mir.Inst.FixedTag, r1: Register, r2: Register, r3: Register, r4: Register) Allocator.Error!void {
+        _ = try self.addInst(.{
+            .tag = tag[1],
+            .ops = .rrrr,
+            .data = .{ .rrrr = .{ .fixes = tag[0], .r1 = r1, .r2 = r2, .r3 = r3, .r4 = r4 } },
+        });
+    }
+
+    fn asmRRRI_u(self: *Emitter, tag: Mir.Inst.FixedTag, r1: Register, r2: Register, r3: Register, imm: u8) Allocator.Error!void {
+        _ = try self.addInst(.{
+            .tag = tag[1],
+            .ops = .rrri,
+            .data = .{ .rrri = .{ .fixes = tag[0], .r1 = r1, .r2 = r2, .r3 = r3, .i = imm } },
+        });
+    }
+
     fn asmRRI_u(self: *Emitter, tag: Mir.Inst.FixedTag, r1: Register, r2: Register, imm: u32) Allocator.Error!void {
         _ = try self.addInst(.{
             .tag = tag[1],
@@ -1168,6 +1184,34 @@ const Emitter = struct {
                     try self.asmRRI_s(.{ .i_, .mul }, xtarget.gpReg(regs[0], bs), xtarget.gpReg(regs[1], bs), imm_s);
                 }
             },
+            .andn => {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                try self.asmRRR(.{ ._, .andn }, xtarget.gpReg(regs[0], bs), xtarget.gpReg(regs[1], bs), xtarget.gpReg(regs[2], bs));
+            },
+            .gp_alu_mem, .gp_alu_sib => {
+                const am = self.isel_res.gp_alu_mem_ops.items[inst.payload];
+                const bs = am.mem.byte_size;
+                const tag: Mir.Inst.FixedTag = switch (am.kind) {
+                    .add => .{ ._, .add },
+                    .sub => .{ ._, .sub },
+                    .bit_and => .{ ._, .@"and" },
+                    .bit_or => .{ ._, .@"or" },
+                    .bit_xor => .{ ._, .xor },
+                };
+                const mem: bits.Memory = if (xop == .gp_alu_sib)
+                    sibMem(
+                        xtarget.gpReg64(regs[2]),
+                        xtarget.gpReg64(regs[3]),
+                        bits.Memory.Scale.fromFactor(@intCast(am.mem.scale)),
+                        am.mem.disp,
+                        xtarget.memSize(bs),
+                    )
+                else if (am.mem.slot != .none) blk: {
+                    assert(self.slot_disps[am.mem.slot.index()] < 0);
+                    break :blk rbpMem(self.slot_disps[am.mem.slot.index()] + am.mem.disp, xtarget.memSize(bs));
+                } else regMem(xtarget.gpReg64(regs[2]), am.mem.disp, xtarget.memSize(bs));
+                try self.asmRM(tag, xtarget.gpReg(regs[0], bs), mem);
+            },
             .add, .sub, .bit_and, .bit_or, .bit_xor => {
                 const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
                 const tag: Mir.Inst.FixedTag = switch (xop) {
@@ -1708,6 +1752,10 @@ const Emitter = struct {
                         .bit_and => .bit_and,
                         .bit_or => .bit_or,
                         .bit_xor => .bit_xor,
+                        .smin => .smin,
+                        .smax => .smax,
+                        .umin => .umin,
+                        .umax => .umax,
                     }, elem);
                     try self.asmRRR(comb_tag, .xmm15, .xmm15, src_x);
                 } else if (self.has_avx) {
@@ -1716,12 +1764,71 @@ const Emitter = struct {
                     try self.asmRR(.{ ._dqa, .mov }, .xmm15, xtarget.fpReg(regs[1]));
                 }
                 const movq_tag: Mir.Inst.FixedTag = if (use_vex) .{ .v_q, .mov } else .{ ._q, .mov };
-                if (vop != .add) {
+                if (vop == .smin or vop == .smax or vop == .umin or vop == .umax) {
+                    const cc: Condition = switch (vop) {
+                        .smin => .l,
+                        .smax => .g,
+                        .umin => .b,
+                        .umax => .a,
+                        else => unreachable,
+                    };
+                    const lanes_per_qword: usize = switch (elem) {
+                        .i8 => 8,
+                        .i16 => 4,
+                        .i32 => 2,
+                        else => unreachable,
+                    };
+                    const shift_bits: u32 = switch (elem) {
+                        .i8 => 8,
+                        .i16 => 16,
+                        .i32 => 32,
+                        else => unreachable,
+                    };
+                    const cmp_dst: Register = switch (elem) {
+                        .i8 => dst8,
+                        .i16 => dst16,
+                        .i32 => dst32,
+                        else => unreachable,
+                    };
+                    const cmp_r10: Register = switch (elem) {
+                        .i8 => .r10b,
+                        .i16 => .r10w,
+                        .i32 => .r10d,
+                        else => unreachable,
+                    };
+                    // Low 64 bits: seed `dst32` with lane 0, fold remaining lanes.
+                    try self.asmRR(movq_tag, .r10, .xmm15);
+                    try self.asmRR(.{ ._, .mov }, dst32, .r10d);
+                    for (1..lanes_per_qword) |_| {
+                        try self.asmRI_u(.{ ._r, .sh }, .r10, shift_bits);
+                        try self.asmRR(.{ ._, .cmp }, cmp_r10, cmp_dst);
+                        try self.asmCmovcc(cc, dst32, .r10d);
+                    }
+                    // High 64 bits: shift `xmm15` right by 8 bytes, fold all lanes.
+                    if (use_vex) {
+                        try self.asmRRI_u(.{ .vp_dq, .srl }, .xmm15, .xmm15, 8);
+                    } else {
+                        try self.asmRI_u(.{ .p_dq, .srl }, .xmm15, 8);
+                    }
+                    try self.asmRR(movq_tag, .r10, .xmm15);
+                    try self.asmRR(.{ ._, .cmp }, cmp_r10, cmp_dst);
+                    try self.asmCmovcc(cc, dst32, .r10d);
+                    for (1..lanes_per_qword) |_| {
+                        try self.asmRI_u(.{ ._r, .sh }, .r10, shift_bits);
+                        try self.asmRR(.{ ._, .cmp }, cmp_r10, cmp_dst);
+                        try self.asmCmovcc(cc, dst32, .r10d);
+                    }
+                    if (elem == .i16) {
+                        try self.asmRR(.{ ._, .movzx }, dst32, dst16);
+                    } else if (elem == .i8) {
+                        try self.asmRR(.{ ._, .movzx }, dst32, dst8);
+                    }
+                } else if (vop != .add) {
                     const gp_tag: Mir.Inst.FixedTag = switch (vop) {
                         .bit_and => .{ ._, .@"and" },
                         .bit_or => .{ ._, .@"or" },
                         .bit_xor => .{ ._, .xor },
-                        .add => unreachable,
+                        else => unreachable,
                     };
                     try self.asmRR(movq_tag, dst64, .xmm15);
                     if (use_vex) {
@@ -1820,6 +1927,318 @@ const Emitter = struct {
                         },
                         else => unreachable,
                     }
+                }
+            },
+            .vextract => {
+                const src_bs = vfunc.vregInfo(ops[1].vreg).byte_size;
+                const lane: u8 = @truncate(inst.payload >> 8);
+                const elem: ir.VecElem = @fromBackingInt(@as(u8, @truncate(inst.payload)));
+                const use_vex = src_bs == 32 or self.has_avx;
+                const src_x = xtarget.fpReg(regs[1]);
+                const lanes_128: u8 = @intCast(16 / elem.byteSize());
+                const in_hi = lane >= lanes_128;
+                const sub_lane: u8 = lane % lanes_128;
+                switch (elem) {
+                    .f64 => {
+                        const dst_x = xtarget.fpReg(regs[0]);
+                        if (in_hi) {
+                            try self.asmRRI_u(.{ .v_f128, .extract }, dst_x, xtarget.fpReg256(regs[1]), 1);
+                            if (sub_lane == 1) {
+                                try self.asmRRR(.{ .v_pd, .unpckh }, dst_x, dst_x, dst_x);
+                            }
+                        } else if (sub_lane == 1) {
+                            if (use_vex) {
+                                try self.asmRRR(.{ .v_pd, .unpckh }, dst_x, src_x, src_x);
+                            } else {
+                                if (dst_x != src_x) try self.asmRR(.{ ._pd, .mova }, dst_x, src_x);
+                                try self.asmRR(.{ ._pd, .unpckh }, dst_x, dst_x);
+                            }
+                        } else if (dst_x != src_x) {
+                            try self.asmRR(if (use_vex) .{ .v_pd, .mova } else .{ ._pd, .mova }, dst_x, src_x);
+                        }
+                    },
+                    .f32 => {
+                        const dst_x = xtarget.fpReg(regs[0]);
+                        if (in_hi) {
+                            try self.asmRRI_u(.{ .v_f128, .extract }, dst_x, xtarget.fpReg256(regs[1]), 1);
+                            if (sub_lane != 0) {
+                                try self.asmRRI_u(.{ .vp_d, .shuf }, dst_x, dst_x, sub_lane);
+                            }
+                        } else if (sub_lane != 0) {
+                            try self.asmRRI_u(if (use_vex) .{ .vp_d, .shuf } else .{ .p_d, .shuf }, dst_x, src_x, sub_lane);
+                        } else if (dst_x != src_x) {
+                            try self.asmRR(if (use_vex) .{ .v_ps, .mova } else .{ ._ps, .mova }, dst_x, src_x);
+                        }
+                    },
+                    .i64 => {
+                        const dst64 = xtarget.gpReg64(regs[0]);
+                        const movq_tag: Mir.Inst.FixedTag = if (use_vex) .{ .v_q, .mov } else .{ ._q, .mov };
+                        if (in_hi) {
+                            try self.asmRRI_u(.{ .v_i128, .extract }, .xmm15, xtarget.fpReg256(regs[1]), 1);
+                            if (sub_lane == 1) try self.asmRRI_u(.{ .vp_dq, .srl }, .xmm15, .xmm15, 8);
+                            try self.asmRR(movq_tag, dst64, .xmm15);
+                        } else if (sub_lane == 1) {
+                            if (use_vex) {
+                                try self.asmRRI_u(.{ .vp_dq, .srl }, .xmm15, src_x, 8);
+                            } else {
+                                try self.asmRR(.{ ._dqa, .mov }, .xmm15, src_x);
+                                try self.asmRI_u(.{ .p_dq, .srl }, .xmm15, 8);
+                            }
+                            try self.asmRR(movq_tag, dst64, .xmm15);
+                        } else {
+                            try self.asmRR(movq_tag, dst64, src_x);
+                        }
+                    },
+                    .i32 => {
+                        const dst32 = xtarget.gpReg(regs[0], 4);
+                        const movd_tag: Mir.Inst.FixedTag = if (use_vex) .{ .v_d, .mov } else .{ ._d, .mov };
+                        if (in_hi) {
+                            try self.asmRRI_u(.{ .v_i128, .extract }, .xmm15, xtarget.fpReg256(regs[1]), 1);
+                            if (sub_lane != 0) try self.asmRRI_u(.{ .vp_d, .shuf }, .xmm15, .xmm15, sub_lane);
+                            try self.asmRR(movd_tag, dst32, .xmm15);
+                        } else if (sub_lane != 0) {
+                            try self.asmRRI_u(if (use_vex) .{ .vp_d, .shuf } else .{ .p_d, .shuf }, .xmm15, src_x, sub_lane);
+                            try self.asmRR(movd_tag, dst32, .xmm15);
+                        } else {
+                            try self.asmRR(movd_tag, dst32, src_x);
+                        }
+                    },
+                    .i16, .i8 => {
+                        const dst32 = xtarget.gpReg(regs[0], 4);
+                        const movd_tag: Mir.Inst.FixedTag = if (use_vex) .{ .v_d, .mov } else .{ ._d, .mov };
+                        const byte_off: u32 = @as(u32, sub_lane) * elem.byteSize();
+                        if (in_hi) {
+                            try self.asmRRI_u(.{ .v_i128, .extract }, .xmm15, xtarget.fpReg256(regs[1]), 1);
+                            if (byte_off != 0) try self.asmRRI_u(.{ .vp_dq, .srl }, .xmm15, .xmm15, byte_off);
+                            try self.asmRR(movd_tag, dst32, .xmm15);
+                        } else if (byte_off != 0) {
+                            if (use_vex) {
+                                try self.asmRRI_u(.{ .vp_dq, .srl }, .xmm15, src_x, byte_off);
+                            } else {
+                                try self.asmRR(.{ ._dqa, .mov }, .xmm15, src_x);
+                                try self.asmRI_u(.{ .p_dq, .srl }, .xmm15, byte_off);
+                            }
+                            try self.asmRR(movd_tag, dst32, .xmm15);
+                        } else {
+                            try self.asmRR(movd_tag, dst32, src_x);
+                        }
+                        try self.asmRR(.{ ._, .movzx }, dst32, xtarget.gpReg(regs[0], @intCast(elem.byteSize())));
+                    },
+                }
+            },
+            .vinsert => {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                const lane: u8 = @truncate(inst.payload >> 8);
+                const elem: ir.VecElem = @fromBackingInt(@as(u8, @truncate(inst.payload)));
+                const dst_x = xtarget.fpReg(regs[0]);
+                const vec_x = xtarget.fpReg(regs[1]);
+                const lanes_128: u8 = @intCast(16 / elem.byteSize());
+                const half: u8 = if (lane >= lanes_128) 1 else 0;
+                const sub_lane: u8 = lane % lanes_128;
+                if (bs == 32) {
+                    const dst_y = xtarget.fpReg256(regs[0]);
+                    const vec_y = xtarget.fpReg256(regs[1]);
+                    const lo_src: Register = if (half == 1) blk: {
+                        const ext_tag: Mir.Inst.FixedTag = if (elem == .f32 or elem == .f64) .{ .v_f128, .extract } else .{ .v_i128, .extract };
+                        try self.asmRRI_u(ext_tag, .xmm15, vec_y, 1);
+                        break :blk .xmm15;
+                    } else vec_x;
+                    switch (elem) {
+                        .f64 => {
+                            const val_x = xtarget.fpReg(regs[2]);
+                            if (sub_lane == 0) {
+                                try self.asmRRR(.{ .v_sd, .mov }, .xmm15, lo_src, val_x);
+                            } else {
+                                try self.asmRRR(.{ .v_pd, .unpckl }, .xmm15, lo_src, val_x);
+                            }
+                            try self.asmRRRI_u(.{ .v_f128, .insert }, dst_y, vec_y, .xmm15, half);
+                        },
+                        .f32 => {
+                            const val_x = xtarget.fpReg(regs[2]);
+                            try self.asmRRRI_u(.{ .v_ps, .insert }, .xmm15, lo_src, val_x, sub_lane << 4);
+                            try self.asmRRRI_u(.{ .v_f128, .insert }, dst_y, vec_y, .xmm15, half);
+                        },
+                        .i64 => {
+                            try self.asmRRRI_u(.{ .vp_q, .insr }, .xmm15, lo_src, xtarget.gpReg64(regs[2]), sub_lane);
+                            try self.asmRRRI_u(.{ .v_i128, .insert }, dst_y, vec_y, .xmm15, half);
+                        },
+                        .i32 => {
+                            try self.asmRRRI_u(.{ .vp_d, .insr }, .xmm15, lo_src, xtarget.gpReg(regs[2], 4), sub_lane);
+                            try self.asmRRRI_u(.{ .v_i128, .insert }, dst_y, vec_y, .xmm15, half);
+                        },
+                        .i16 => {
+                            try self.asmRRRI_u(.{ .vp_w, .insr }, .xmm15, lo_src, xtarget.gpReg(regs[2], 4), sub_lane);
+                            try self.asmRRRI_u(.{ .v_i128, .insert }, dst_y, vec_y, .xmm15, half);
+                        },
+                        .i8 => {
+                            try self.asmRRRI_u(.{ .vp_b, .insr }, .xmm15, lo_src, xtarget.gpReg(regs[2], 4), sub_lane);
+                            try self.asmRRRI_u(.{ .v_i128, .insert }, dst_y, vec_y, .xmm15, half);
+                        },
+                    }
+                } else if (self.has_avx) {
+                    switch (elem) {
+                        .f64 => {
+                            const val_x = xtarget.fpReg(regs[2]);
+                            if (sub_lane == 0) {
+                                try self.asmRRR(.{ .v_sd, .mov }, dst_x, vec_x, val_x);
+                            } else {
+                                try self.asmRRR(.{ .v_pd, .unpckl }, dst_x, vec_x, val_x);
+                            }
+                        },
+                        .f32 => try self.asmRRRI_u(.{ .v_ps, .insert }, dst_x, vec_x, xtarget.fpReg(regs[2]), sub_lane << 4),
+                        .i64 => try self.asmRRRI_u(.{ .vp_q, .insr }, dst_x, vec_x, xtarget.gpReg64(regs[2]), sub_lane),
+                        .i32 => try self.asmRRRI_u(.{ .vp_d, .insr }, dst_x, vec_x, xtarget.gpReg(regs[2], 4), sub_lane),
+                        .i16 => try self.asmRRRI_u(.{ .vp_w, .insr }, dst_x, vec_x, xtarget.gpReg(regs[2], 4), sub_lane),
+                        .i8 => try self.asmRRRI_u(.{ .vp_b, .insr }, dst_x, vec_x, xtarget.gpReg(regs[2], 4), sub_lane),
+                    }
+                } else {
+                    switch (elem) {
+                        .f64 => {
+                            const val_x = xtarget.fpReg(regs[2]);
+                            if (sub_lane == 0) {
+                                try self.asmRR(.{ ._sd, .mov }, dst_x, val_x);
+                            } else {
+                                try self.asmRR(.{ ._pd, .unpckl }, dst_x, val_x);
+                            }
+                        },
+                        .f32 => try self.asmRRI_u(.{ ._ps, .insert }, dst_x, xtarget.fpReg(regs[2]), @as(u32, sub_lane) << 4),
+                        .i64 => try self.asmRRI_u(.{ .p_q, .insr }, dst_x, xtarget.gpReg64(regs[2]), sub_lane),
+                        .i32 => try self.asmRRI_u(.{ .p_d, .insr }, dst_x, xtarget.gpReg(regs[2], 4), sub_lane),
+                        .i16 => try self.asmRRI_u(.{ .p_w, .insr }, dst_x, xtarget.gpReg(regs[2], 4), sub_lane),
+                        .i8 => try self.asmRRI_u(.{ .p_b, .insr }, dst_x, xtarget.gpReg(regs[2], 4), sub_lane),
+                    }
+                }
+            },
+            .vload_ext_mem, .vload_ext_sib => {
+                const vl = self.isel_res.vload_ext_ops.items[inst.payload];
+                const dst_bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                const use_vex = dst_bs == 32 or self.has_avx;
+                const dst = xtarget.fpRegWidth(regs[0], dst_bs);
+                const msz = xtarget.memSize(vl.mem.byte_size);
+                const mem: bits.Memory = if (xop == .vload_ext_sib)
+                    sibMem(
+                        xtarget.gpReg64(regs[1]),
+                        xtarget.gpReg64(regs[2]),
+                        bits.Memory.Scale.fromFactor(@intCast(vl.mem.scale)),
+                        vl.mem.disp,
+                        msz,
+                    )
+                else if (vl.mem.slot != .none) blk: {
+                    assert(self.slot_disps[vl.mem.slot.index()] < 0);
+                    break :blk rbpMem(self.slot_disps[vl.mem.slot.index()] + vl.mem.disp, msz);
+                } else regMem(xtarget.gpReg64(regs[1]), vl.mem.disp, msz);
+                const tag: Mir.Inst.FixedTag = vloadExtTag(vl.src_elem, vl.dst_elem, vl.signed, use_vex);
+                try self.asmRM(tag, dst, mem);
+            },
+            .vfma => {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                const elem: ir.VecElem = @fromBackingInt(@as(u8, @truncate(inst.payload)));
+                const tag: Mir.Inst.FixedTag = if (elem == .f32) .{ .v_ps, .fmadd132 } else .{ .v_pd, .fmadd132 };
+                // `vfmadd132ps/pd dst(=a), c, b` computes `a * b + c` with single IEEE-754 rounding.
+                try self.asmRRR(
+                    tag,
+                    xtarget.fpRegWidth(regs[0], bs),
+                    xtarget.fpRegWidth(regs[3], bs),
+                    xtarget.fpRegWidth(regs[2], bs),
+                );
+            },
+            .vcmp => {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                const cond_u8: u8 = @truncate(inst.payload >> 9);
+                const is_float = ((inst.payload >> 8) & 1) != 0;
+                const elem: ir.VecElem = @fromBackingInt(@as(u8, @truncate(inst.payload)));
+                const use_vex = bs == 32 or self.has_avx;
+                if (!is_float) {
+                    const ic: ir.ICmpCond = @fromBackingInt(cond_u8);
+                    const tag: Mir.Inst.FixedTag = if (use_vex) switch (ic) {
+                        .eq => switch (elem) {
+                            .i8 => .{ .vp_b, .cmpeq },
+                            .i16 => .{ .vp_w, .cmpeq },
+                            .i32 => .{ .vp_d, .cmpeq },
+                            .i64 => .{ .vp_q, .cmpeq },
+                            else => unreachable,
+                        },
+                        .sgt => switch (elem) {
+                            .i8 => .{ .vp_b, .cmpgt },
+                            .i16 => .{ .vp_w, .cmpgt },
+                            .i32 => .{ .vp_d, .cmpgt },
+                            .i64 => .{ .vp_q, .cmpgt },
+                            else => unreachable,
+                        },
+                        else => unreachable,
+                    } else switch (ic) {
+                        .eq => switch (elem) {
+                            .i8 => .{ .p_b, .cmpeq },
+                            .i16 => .{ .p_w, .cmpeq },
+                            .i32 => .{ .p_d, .cmpeq },
+                            else => unreachable,
+                        },
+                        .sgt => switch (elem) {
+                            .i8 => .{ .p_b, .cmpgt },
+                            .i16 => .{ .p_w, .cmpgt },
+                            .i32 => .{ .p_d, .cmpgt },
+                            else => unreachable,
+                        },
+                        else => unreachable,
+                    };
+                    if (use_vex) {
+                        try self.asmRRR(tag, xtarget.fpRegWidth(regs[0], bs), xtarget.fpRegWidth(regs[1], bs), xtarget.fpRegWidth(regs[2], bs));
+                    } else {
+                        try self.asmRR(tag, xtarget.fpReg(regs[0]), xtarget.fpReg(regs[2]));
+                    }
+                } else {
+                    const fc: ir.FCmpCond = @fromBackingInt(cond_u8);
+                    const imm: u8 = switch (fc) {
+                        .oeq => 0,
+                        .olt => 1,
+                        .ole => 2,
+                        .uno => 3,
+                        .une => 4,
+                        .uge => 5,
+                        .ugt => 6,
+                        .ord => 7,
+                        .ueq => 8,
+                        .ult => 9,
+                        .ule => 10,
+                        .one => 12,
+                        .oge => 13,
+                        .ogt => 14,
+                    };
+                    if (use_vex) {
+                        const tag: Mir.Inst.FixedTag = if (elem == .f32) .{ .v_ps, .cmp } else .{ .v_pd, .cmp };
+                        try self.asmRRRI_u(tag, xtarget.fpRegWidth(regs[0], bs), xtarget.fpRegWidth(regs[1], bs), xtarget.fpRegWidth(regs[2], bs), imm);
+                    } else {
+                        const tag: Mir.Inst.FixedTag = if (elem == .f32) .{ ._ps, .cmp } else .{ ._pd, .cmp };
+                        try self.asmRRI_u(tag, xtarget.fpReg(regs[0]), xtarget.fpReg(regs[2]), imm);
+                    }
+                }
+            },
+            .vselect => {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                const elem: ir.VecElem = @fromBackingInt(@as(u8, @truncate(inst.payload)));
+                if (bs == 32 or self.has_avx) {
+                    const tag: Mir.Inst.FixedTag = switch (elem) {
+                        .f32 => .{ .v_ps, .blendv },
+                        .f64 => .{ .v_pd, .blendv },
+                        else => .{ .vp_b, .blendv },
+                    };
+                    // `v[p]blendv* dst, f, t, mask` selects `t` where MSB(mask) == 1, else `f`.
+                    try self.asmRRRR(
+                        tag,
+                        xtarget.fpRegWidth(regs[0], bs),
+                        xtarget.fpRegWidth(regs[3], bs),
+                        xtarget.fpRegWidth(regs[2], bs),
+                        xtarget.fpRegWidth(regs[1], bs),
+                    );
+                } else {
+                    // Baseline SSE2 (`dst` tied to `t`): `xmm15 = (~mask) & f; dst &= mask; dst |= xmm15`.
+                    const dst_x = xtarget.fpReg(regs[0]);
+                    const mask_x = xtarget.fpReg(regs[1]);
+                    const f_x = xtarget.fpReg(regs[3]);
+                    try self.asmRR(.{ ._dqa, .mov }, .xmm15, mask_x);
+                    try self.asmRR(.{ .p_, .andn }, .xmm15, f_x);
+                    try self.asmRR(.{ .p_, .@"and" }, dst_x, mask_x);
+                    try self.asmRR(.{ .p_, .@"or" }, dst_x, .xmm15);
                 }
             },
             .icmp => {
@@ -2536,6 +2955,30 @@ fn vbinTag256(vop: ir.VecBinOp, elem: ir.VecElem) Mir.Inst.FixedTag {
         .bit_and => .{ .vp_, .@"and" },
         .bit_or => .{ .vp_, .@"or" },
         .bit_xor => .{ .vp_, .xor },
+        .smin => switch (elem) {
+            .i8 => .{ .vp_b, .mins },
+            .i16 => .{ .vp_w, .mins },
+            .i32 => .{ .vp_d, .mins },
+            else => unreachable,
+        },
+        .smax => switch (elem) {
+            .i8 => .{ .vp_b, .maxs },
+            .i16 => .{ .vp_w, .maxs },
+            .i32 => .{ .vp_d, .maxs },
+            else => unreachable,
+        },
+        .umin => switch (elem) {
+            .i8 => .{ .vp_b, .minu },
+            .i16 => .{ .vp_w, .minu },
+            .i32 => .{ .vp_d, .minu },
+            else => unreachable,
+        },
+        .umax => switch (elem) {
+            .i8 => .{ .vp_b, .maxu },
+            .i16 => .{ .vp_w, .maxu },
+            .i32 => .{ .vp_d, .maxu },
+            else => unreachable,
+        },
     };
 }
 
@@ -2567,7 +3010,47 @@ fn vbinTag128(vop: ir.VecBinOp, elem: ir.VecElem) Mir.Inst.FixedTag {
         .bit_and => .{ .p_, .@"and" },
         .bit_or => .{ .p_, .@"or" },
         .bit_xor => .{ .p_, .xor },
+        .smin => switch (elem) {
+            .i8 => .{ .p_b, .mins },
+            .i16 => .{ .p_w, .mins },
+            .i32 => .{ .p_d, .mins },
+            else => unreachable,
+        },
+        .smax => switch (elem) {
+            .i8 => .{ .p_b, .maxs },
+            .i16 => .{ .p_w, .maxs },
+            .i32 => .{ .p_d, .maxs },
+            else => unreachable,
+        },
+        .umin => switch (elem) {
+            .i8 => .{ .p_b, .minu },
+            .i16 => .{ .p_w, .minu },
+            .i32 => .{ .p_d, .minu },
+            else => unreachable,
+        },
+        .umax => switch (elem) {
+            .i8 => .{ .p_b, .maxu },
+            .i16 => .{ .p_w, .maxu },
+            .i32 => .{ .p_d, .maxu },
+            else => unreachable,
+        },
     };
+}
+
+fn vloadExtTag(src: ir.VecElem, dst: ir.VecElem, signed: bool, use_vex: bool) Mir.Inst.FixedTag {
+    const op: Mir.Inst.Tag = switch (src) {
+        .i8 => if (signed) .movsxb else .movzxb,
+        .i16 => if (signed) .movsxw else .movzxw,
+        .i32 => if (signed) .movsxd else .movzxd,
+        else => unreachable,
+    };
+    const fix: Mir.Inst.Fixes = switch (dst) {
+        .i16 => if (use_vex) .vp_w else .p_w,
+        .i32 => if (use_vex) .vp_d else .p_d,
+        .i64 => if (use_vex) .vp_q else .p_q,
+        else => unreachable,
+    };
+    return .{ fix, op };
 }
 
 fn rbpMem(disp: i32, size: bits.Memory.Size) bits.Memory {

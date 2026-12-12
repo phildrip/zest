@@ -297,6 +297,10 @@ pub const VecBinOp = enum(u8) {
     bit_and,
     bit_or,
     bit_xor,
+    smin,
+    smax,
+    umin,
+    umax,
 };
 
 pub const VecRedOp = enum(u8) {
@@ -304,6 +308,10 @@ pub const VecRedOp = enum(u8) {
     bit_and,
     bit_or,
     bit_xor,
+    smin,
+    smax,
+    umin,
+    umax,
 };
 
 pub const Opcode = enum(u8) {
@@ -371,6 +379,12 @@ pub const Opcode = enum(u8) {
     vsplat,
     vbin,
     vreduce,
+    vextract, // extract scalar lane `lane` from v128/v256
+    vinsert, // insert scalar `val` at lane `lane` of v128/v256
+    vload_ext, // contiguous widening load (i8/i16/i32 -> i32/i64 lanes)
+    vfma, // packed FMA `(a * b) + c` (f32/f64, single rounding)
+    vcmp, // lane-wise compare -> all-1s / all-0s mask vector
+    vselect, // lane-wise blend `mask ? t : f` (each mask lane MUST be all-1s or all-0s, e.g. from `vcmp`, so bitwise SSE2 fallback `(t & mask) | (~mask & f)` is sound)
 
     // Comparisons & select
     icmp,
@@ -413,6 +427,7 @@ pub const Opcode = enum(u8) {
     pub fn hasSideEffects(self: Opcode) bool {
         return switch (self) {
             .load,
+            .vload_ext,
             .store,
             .memcpy,
             .memmove,
@@ -474,6 +489,12 @@ pub const InstData = union {
     vsplat: struct { elem: VecElem, a: InstId },
     vbin: struct { op: VecBinOp, elem: VecElem, a: InstId, b: InstId },
     vred: struct { op: VecRedOp, elem: VecElem, a: InstId },
+    vextract: struct { elem: VecElem, lane: u8, a: InstId },
+    vinsert: struct { elem: VecElem, lane: u8, vec: InstId, val: InstId },
+    vload_ext: struct { src_elem: VecElem, dst_elem: VecElem, signed: bool, flags: MemFlags, ptr: InstId, off: i32 },
+    vfma: struct { elem: VecElem, a: InstId, b: InstId, c: InstId },
+    vcmp: struct { elem: VecElem, is_float: bool, cond: u8, a: InstId, b: InstId },
+    vselect: struct { elem: VecElem, mask: InstId, t: InstId, f: InstId },
     select: struct { cond: InstId, t: InstId, f: InstId },
     fma: struct { a: InstId, b: InstId, c: InstId },
     load: struct { ptr: InstId, off: i32, flags: MemFlags },
@@ -898,6 +919,26 @@ pub const Func = struct {
                 try cb(ctx, inst.data.vbin.b);
             },
             .vreduce => try cb(ctx, inst.data.vred.a),
+            .vextract => try cb(ctx, inst.data.vextract.a),
+            .vinsert => {
+                try cb(ctx, inst.data.vinsert.vec);
+                try cb(ctx, inst.data.vinsert.val);
+            },
+            .vload_ext => try cb(ctx, inst.data.vload_ext.ptr),
+            .vfma => {
+                try cb(ctx, inst.data.vfma.a);
+                try cb(ctx, inst.data.vfma.b);
+                try cb(ctx, inst.data.vfma.c);
+            },
+            .vcmp => {
+                try cb(ctx, inst.data.vcmp.a);
+                try cb(ctx, inst.data.vcmp.b);
+            },
+            .vselect => {
+                try cb(ctx, inst.data.vselect.mask);
+                try cb(ctx, inst.data.vselect.t);
+                try cb(ctx, inst.data.vselect.f);
+            },
             .select => {
                 try cb(ctx, inst.data.select.cond);
                 try cb(ctx, inst.data.select.t);

@@ -552,7 +552,33 @@ const Ctx = struct {
                         try self.setRange(an.sum_id, r_sum.tightenUnsigned(@intCast(lo128), @intCast(hi128)));
                         try self.setRange(an.part_id, r_part.tightenUnsigned(r_part.u_lo, max_u - r_other.u_lo));
                         try self.setRange(other_id, r_other.tightenUnsigned(r_other.u_lo, max_u - r_part.u_lo));
+                        // No unsigned overflow + positive addend implies strict inequality `part <u sum`.
+                        if (r_other.u_lo >= 1) try self.addRel(an.part_id, an.sum_id, .ult);
+                        if (r_part.u_lo >= 1) try self.addRel(other_id, an.sum_id, .ult);
                     }
+                }
+            }
+        }
+
+        // Stride-K bound propagation: if a non-overflowing sum `s = x + y` satisfies
+        // `s <=u bound` (or `s <u bound`) and `x <u s` is already known, record the direct
+        // edge `x <u bound` so 1-hop transitivity reaches `x <u bound <=u slice.len`!
+        const sum_bound: ?struct { sum_id: InstId, bound_id: InstId, strict: bool } = switch (eff_cond) {
+            .ule => .{ .sum_id = a_id, .bound_id = b_id, .strict = false },
+            .ult => .{ .sum_id = a_id, .bound_id = b_id, .strict = true },
+            .uge => .{ .sum_id = b_id, .bound_id = a_id, .strict = false },
+            .ugt => .{ .sum_id = b_id, .bound_id = a_id, .strict = true },
+            else => null,
+        };
+        if (sum_bound) |sb| {
+            const si = self.func.instConst(sb.sum_id);
+            if (si.op == .add) {
+                const need_rel: ICmpCond = if (sb.strict) .ule else .ult;
+                if (self.queryRel(si.data.bin.a, sb.sum_id, need_rel) == true) {
+                    try self.addRel(si.data.bin.a, sb.bound_id, .ult);
+                }
+                if (self.queryRel(si.data.bin.b, sb.sum_id, need_rel) == true) {
+                    try self.addRel(si.data.bin.b, sb.bound_id, .ult);
                 }
             }
         }
@@ -774,29 +800,89 @@ const Ctx = struct {
             }
         }
 
-        // 7. Offset-1 relational checks (`a <u b => a + 1 <=u b`, `a <s b => a + 1 <=s b`).
+        // 7. Offset-K relational checks:
+        //    (a) `a <u b => a + 1 <=u b`, `a <s b => a + 1 <=s b`.
+        //    (b) Stride-K bounds: if `add(base, k)` cannot wrap (`base.u_hi <= max_u - k`) and
+        //        there is a dominating non-overflowing sum `s = add(base, K)` (`base <u s`, `K > k`)
+        //        with `s <=u bound`, then `base + k <u s <=u bound`!
         if (a_inst.op == .add) {
             const rhs_c = self.func.instConst(a_inst.data.bin.b);
-            if (rhs_c.op == .iconst and (rhs_c.data.imm64 & fullUnsignedMax(bits)) == 1) {
+            if (rhs_c.op == .iconst) {
+                const full_max = fullUnsignedMax(bits);
+                const k = rhs_c.data.imm64 & full_max;
                 const base = a_inst.data.bin.a;
-                if (cond == .ule and self.queryRel(base, b_id, .ult) == true) return true;
-                if (cond == .ugt and self.queryRel(base, b_id, .ult) == true) return false;
-                if (cond == .sle and self.queryRel(base, b_id, .slt) == true) return true;
-                if (cond == .sgt and self.queryRel(base, b_id, .slt) == true) return false;
+                if (k == 1) {
+                    if (cond == .ule and self.queryRel(base, b_id, .ult) == true) return true;
+                    if (cond == .ugt and self.queryRel(base, b_id, .ult) == true) return false;
+                    if (cond == .sle and self.queryRel(base, b_id, .slt) == true) return true;
+                    if (cond == .sgt and self.queryRel(base, b_id, .slt) == true) return false;
+                }
+                if (k >= 1 and self.proveAddConstUlt(base, k, b_id, bits, full_max)) {
+                    switch (cond) {
+                        .ult, .ule, .ne => return true,
+                        .uge, .ugt, .eq => return false,
+                        else => {},
+                    }
+                }
             }
         }
         if (b_inst.op == .add) {
             const rhs_c = self.func.instConst(b_inst.data.bin.b);
-            if (rhs_c.op == .iconst and (rhs_c.data.imm64 & fullUnsignedMax(bits)) == 1) {
+            if (rhs_c.op == .iconst) {
+                const full_max = fullUnsignedMax(bits);
+                const k = rhs_c.data.imm64 & full_max;
                 const base = b_inst.data.bin.a;
-                if (cond == .uge and self.queryRel(base, a_id, .ult) == true) return true;
-                if (cond == .ult and self.queryRel(base, a_id, .ult) == true) return false;
-                if (cond == .sge and self.queryRel(base, a_id, .slt) == true) return true;
-                if (cond == .slt and self.queryRel(base, a_id, .slt) == true) return false;
+                if (k == 1) {
+                    if (cond == .uge and self.queryRel(base, a_id, .ult) == true) return true;
+                    if (cond == .ult and self.queryRel(base, a_id, .ult) == true) return false;
+                    if (cond == .sge and self.queryRel(base, a_id, .slt) == true) return true;
+                    if (cond == .slt and self.queryRel(base, a_id, .slt) == true) return false;
+                }
+                if (k >= 1 and self.proveAddConstUlt(base, k, a_id, bits, full_max)) {
+                    switch (cond) {
+                        .ugt, .uge, .ne => return true,
+                        .ule, .ult, .eq => return false,
+                        else => {},
+                    }
+                }
             }
         }
 
         return null;
+    }
+
+    /// Proves `base + k <u bound` (without overflow) when `base.u_hi <= max_u - k` and an active
+    /// relational fact shows `base <u s` for some `s = add(base, K)` (`K > k`) with `s <=u bound`.
+    fn proveAddConstUlt(self: *const Ctx, base: InstId, k: u64, bound: InstId, bits: u16, max_u: u64) bool {
+        const rb = self.getRange(base);
+        if (!rb.isValid() or rb.u_hi > max_u - k) return false;
+        const base_idx = base.index();
+        const undo_items = self.rel_undo.items;
+        const scan_start = if (undo_items.len > 64) undo_items.len - 64 else 0;
+        for (undo_items[scan_start..]) |u| {
+            const s_idx: u32 = if (u.key.a == base_idx)
+                u.key.b
+            else if (u.key.b == base_idx)
+                u.key.a
+            else
+                continue;
+            const s_id = InstId.fromIndex(s_idx);
+            if ((self.directRelMask(base_idx, s_idx) & condBit(.ult)) == 0) continue;
+            const s_inst = self.func.instConst(s_id);
+            if (s_inst.op != .add) continue;
+            const other_id: InstId = if (s_inst.data.bin.a == base)
+                s_inst.data.bin.b
+            else if (s_inst.data.bin.b == base)
+                s_inst.data.bin.a
+            else
+                continue;
+            const other_inst = self.func.instConst(other_id);
+            if (other_inst.op != .iconst) continue;
+            const big_k = other_inst.data.imm64 & fullUnsignedMax(bits);
+            if (big_k <= k) continue;
+            if (self.queryRel(s_id, bound, .ule) == true) return true;
+        }
+        return false;
     }
 
     fn matchSignedAddOvf(self: *const Ctx, l0: InstId, l1: InstId, r0: InstId, r1: InstId, min_s: i128, max_s: i128) bool {

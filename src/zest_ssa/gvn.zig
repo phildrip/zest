@@ -58,6 +58,11 @@ fn isPureForGvn(op: Opcode) bool {
         .vsplat,
         .vbin,
         .vreduce,
+        .vextract,
+        .vinsert,
+        .vfma,
+        .vcmp,
+        .vselect,
         .stack_addr,
         .sym_addr,
         .arg_addr,
@@ -143,7 +148,7 @@ fn makeGvnKey(inst: *const Inst) ?GvnKey {
             var a = inst.data.vbin.a.index();
             var b = inst.data.vbin.b.index();
             const is_comm = switch (inst.data.vbin.op) {
-                .add, .mul, .bit_and, .bit_or, .bit_xor => true,
+                .add, .mul, .bit_and, .bit_or, .bit_xor, .smin, .smax, .umin, .umax => true,
                 .sub => false,
             };
             if (is_comm and a > b) std.mem.swap(u32, &a, &b);
@@ -160,6 +165,42 @@ fn makeGvnKey(inst: *const Inst) ?GvnKey {
             .ty = inst.ty,
             .extra = (@as(u16, @backingInt(inst.data.vred.op)) << 8) | @backingInt(inst.data.vred.elem),
             .a = inst.data.vred.a.index(),
+        },
+        .vextract => .{
+            .op = .vextract,
+            .ty = inst.ty,
+            .extra = (@as(u16, inst.data.vextract.lane) << 8) | @backingInt(inst.data.vextract.elem),
+            .a = inst.data.vextract.a.index(),
+        },
+        .vinsert => .{
+            .op = .vinsert,
+            .ty = inst.ty,
+            .extra = (@as(u16, inst.data.vinsert.lane) << 8) | @backingInt(inst.data.vinsert.elem),
+            .a = inst.data.vinsert.vec.index(),
+            .b = inst.data.vinsert.val.index(),
+        },
+        .vfma => .{
+            .op = .vfma,
+            .ty = inst.ty,
+            .extra = @backingInt(inst.data.vfma.elem),
+            .a = inst.data.vfma.a.index(),
+            .b = inst.data.vfma.b.index(),
+            .c = inst.data.vfma.c.index(),
+        },
+        .vcmp => .{
+            .op = .vcmp,
+            .ty = inst.ty,
+            .extra = (@as(u16, inst.data.vcmp.cond) << 8) | (@as(u16, @intFromBool(inst.data.vcmp.is_float)) << 7) | @backingInt(inst.data.vcmp.elem),
+            .a = inst.data.vcmp.a.index(),
+            .b = inst.data.vcmp.b.index(),
+        },
+        .vselect => .{
+            .op = .vselect,
+            .ty = inst.ty,
+            .extra = @backingInt(inst.data.vselect.elem),
+            .a = inst.data.vselect.mask.index(),
+            .b = inst.data.vselect.t.index(),
+            .c = inst.data.vselect.f.index(),
         },
         .stack_addr => .{
             .op = .stack_addr,
@@ -826,6 +867,32 @@ const GvnCtx = struct {
                         self.stats.insts_simplified += 1;
                         return null;
                     }
+                }
+            },
+            .fmul => {
+                // Exact IEEE-754 strength reduction: `x * 2.0 == x + x` (and `2.0 * x == x + x`)
+                // for all IEEE-754 values including +0.0, -0.0, subnormals, infinities, and NaNs.
+                // Replaces a 4-cycle `vmulss/sd` + constant register with a 3-cycle `vaddss/sd`.
+                const two_bits: u64 = switch (inst.ty) {
+                    .f32 => @as(u32, @bitCast(@as(f32, 2.0))),
+                    .f64 => @bitCast(@as(f64, 2.0)),
+                    else => return null,
+                };
+                const a_id = inst.data.bin.a;
+                const b_id = inst.data.bin.b;
+                const a_i = self.func.instConst(a_id);
+                const b_i = self.func.instConst(b_id);
+                if (b_i.op == .fconst and b_i.data.imm64 == two_bits) {
+                    inst.op = .fadd;
+                    inst.data = .{ .bin = .{ .a = a_id, .b = a_id } };
+                    self.stats.insts_simplified += 1;
+                    return null;
+                }
+                if (a_i.op == .fconst and a_i.data.imm64 == two_bits) {
+                    inst.op = .fadd;
+                    inst.data = .{ .bin = .{ .a = b_id, .b = b_id } };
+                    self.stats.insts_simplified += 1;
+                    return null;
                 }
             },
             .select => {

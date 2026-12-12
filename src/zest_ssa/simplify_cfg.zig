@@ -1647,6 +1647,30 @@ pub fn rewriteOperands(func: *Func, iid: InstId, map: []const InstId) void {
         .vreduce => {
             inst.data.vred.a = replaceId(map, inst.data.vred.a);
         },
+        .vextract => {
+            inst.data.vextract.a = replaceId(map, inst.data.vextract.a);
+        },
+        .vinsert => {
+            inst.data.vinsert.vec = replaceId(map, inst.data.vinsert.vec);
+            inst.data.vinsert.val = replaceId(map, inst.data.vinsert.val);
+        },
+        .vload_ext => {
+            inst.data.vload_ext.ptr = replaceId(map, inst.data.vload_ext.ptr);
+        },
+        .vfma => {
+            inst.data.vfma.a = replaceId(map, inst.data.vfma.a);
+            inst.data.vfma.b = replaceId(map, inst.data.vfma.b);
+            inst.data.vfma.c = replaceId(map, inst.data.vfma.c);
+        },
+        .vcmp => {
+            inst.data.vcmp.a = replaceId(map, inst.data.vcmp.a);
+            inst.data.vcmp.b = replaceId(map, inst.data.vcmp.b);
+        },
+        .vselect => {
+            inst.data.vselect.mask = replaceId(map, inst.data.vselect.mask);
+            inst.data.vselect.t = replaceId(map, inst.data.vselect.t);
+            inst.data.vselect.f = replaceId(map, inst.data.vselect.f);
+        },
         .select => {
             inst.data.select.cond = replaceId(map, inst.data.select.cond);
             inst.data.select.t = replaceId(map, inst.data.select.t);
