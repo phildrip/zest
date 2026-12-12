@@ -29,7 +29,7 @@ Zest checks `.zest` files unconditionally, and checks plain `.zig` modules when 
 - **Use-after-free, double-free, and leaks:** Affine ownership tracking for heap owners (`std.zest.OwnedSlice`, `std.ArrayList`, `std.MultiArrayList`, `std.HashMap`, `std.heap.ArenaAllocator`, `std.Io.Writer.Allocating`, `std.zest.Scope`) across branches, loops, error returns, and moves.
 - **Dangling pointers and escaping borrows:** Returned references and views must provably borrow from parameter 0 (or static data/`null`/errors) and cannot be stored in globals, heap containers, or owner structs.
 - **Aliasing and iterator invalidation:** Local exclusivity (`zest.core.alias_conflict`) forbids overlapping mutable borrows while permitting disjoint struct fields, constant indices and slice ranges, `splitAt`, `copyForwards`, `@memmove` on value slices, and read-only `std.Io.Reader.fixed` views. Diagnostics point to the conflict, where the borrow was created, and where it is later used.
-- **Data races:** Mutable module-level `var` is restricted to `std.atomic.Value` and `std.zest.Mutex`. Raw `std.Thread` is disallowed; concurrency goes through `std.zest.Scope` with `Send`/sync checks on spawned arguments, and `std.zest.Mutex(T)` guards its payload behind `withLock`.
+- **Structured concurrency and async (`std.zest`):** Raw `std.Thread` is disallowed; concurrency goes through `std.zest.Scope` and cancellation-safe `std.zest.TaskGroup` / `Future` / `Channel` / `AsyncMutex` / `selectFirst` built on Zig 0.17's `std.Io`, with `Send`/sync checks, anti-clobber borrow proofs, and deterministic simulation via `std.zest.SimIo`. Shared mutable state goes through `std.zest.Mutex(T)` or `std.atomic.Value`.
 - **Uninitialized memory:** `UninitChecker` tracks definite initialization across control flow, loops, struct padding, and write-only buffers (`std.zest.OutSlice`, `std.zest.BoundedArray`, `std.Io.Writer.fixed`, `std.Io.Reader.readSliceAll`/`readSliceEndian`/`readSliceShort`).
 - **Unsafe escapes:** A fail-closed AIR allowlist rejects raw pointer casts, runtime `@ptrFromInt`, `@fieldParentPtr`, `[*]T`/`[*c]T`/`*anyopaque`/`allowzero`, untagged unions, inline assembly, `extern` declarations, `std.posix`/`std.os`/`std.c`, and unsafe `std.Io` methods that bypass bounds or constness.
 
@@ -80,22 +80,24 @@ Extends Zig's Aro-based C translator with an opt-in `-fidiomatic` / `--idiomatic
 
 ### `zig translate-cpp`
 
-A C++20-to-Zig translator wired into `zig translate-cpp` via `jitCmd`, driven by Clang 22's typed AST (`-fsyntax-only -Xclang -ast-dump=json`) through a streaming pipe filter that discards skipped system and libc++ headers incrementally in constant memory:
+A modular C++20-to-Zig translator wired into `zig translate-cpp` via `jitCmd`, driven by Clang 22's typed AST (`-fsyntax-only -Xclang -ast-dump=json`) through a streaming pipe filter that discards skipped system and libc++ headers incrementally in constant memory:
 
-- Preserves source comments and merges reopened namespaces
-- Translates classes, constructors/destructors, RAII `defer`, virtual interfaces (VTables), `new[]`/`delete[]` (`Allocator`), lambdas, operator overloads, and common STL / Chromium-style types (`span`, `vector`, `array`, `optional`, `string_view`, `CheckedNumeric`, `CHECK`/`DCHECK`)
-- Maps C++ class templates to Zig `comptime` generic functions and supports multi-file `--auto-imports`, `--out-dir`, and `--follow-headers`
+- Preserves source comments, merges reopened namespaces, and tree-shakes demanded external header declarations automatically
+- Translates classes, concrete and virtual inheritance (VTables), constructors/destructors, RAII `defer`, `new[]`/`delete[]` (`Allocator`), lambdas, operator overloads, and common STL / Chromium-style types (`span`, `vector`, `array`, `map`, `set`, `list`, `unique_ptr`, `shared_ptr`, `optional`, `string_view`, `CheckedNumeric`, `CHECK`/`DCHECK`)
+- Maps C++ class and function templates to Zig `comptime` generic functions and supports multi-file `--auto-imports`, `--out-dir`, and `--follow-headers`
 - Includes `--gtest-shim` to translate GoogleTest and GMock suites (`TEST`, `TEST_F`, `TEST_P`, `EXPECT_*`, `EXPECT_THAT` via a small `comptime` matcher layer) into `zig test` blocks
 
 ---
 
 ## Standard Library Helpers (`std.zest`)
 
-Defined in [lib/std/zest.zig](lib/std/zest.zig):
+Defined in [lib/std/zest.zig](lib/std/zest.zig) and [lib/std/zest/sim_io.zig](lib/std/zest/sim_io.zig):
 
 - `OwnedSlice(T)` — affine owned heap slice requiring `deinit` or move
 - `Mutex(T)` — data-owning mutex accessed exclusively via `withLock`
 - `Scope` / `scope` — structured concurrency scope joining all spawned tasks on exit
+- `Future(T)`, `TaskGroup`, `Channel(T, cap)`, `AsyncMutex(T)`, `selectFirst` — cancellation-safe, colorless structured async built on Zig 0.17's `std.Io`
+- `SimIo` — deterministic cooperative-fiber `std.Io` simulator with virtual time, seed-reproducible scheduling, fault/jitter injection, stack guard pages, and rolling `traceHash()`
 - `OutSlice(T)` — write-then-commit uninitialized output buffer
 - `BoundedArray(T, capacity)` — stack-allocated growable array with value semantics
 - `Pool(T, capacity)` / `PoolHandle(T, capacity)` / `Handle(T)` — generational handle pool for graph and list structures
@@ -237,11 +239,14 @@ The compiler binary is written to `./zig-out/bin/zig`.
 See [zest-tests/README.md](zest-tests/README.md) for test directives and layout. Run suites sequentially:
 
 ```bash
-# Compile-pass / compile-fail safety corpus (32 files, 509 checks)
+# Compile-pass / compile-fail safety corpus (34 files, 598 checks)
 ./zig-out/bin/zig run zest-tests/runner.zig -- --compiler ./zig-out/bin/zig
 
-# CLI, cycle-safety, std.Io soundness, and diagnostic tests (40 tests)
+# CLI, cycle-safety, std.Io, structured async, and diagnostic tests (43 tests)
 ./zig-out/bin/zig run zest-tests/runner.zig -- --infra --compiler ./zig-out/bin/zig
+
+# std.zest & SimIo unit and chaos tests (101 tests)
+./zig-out/bin/zig test lib/std/std.zig --test-filter "zest"
 
 # Verify baseline cases compile under stock Zig 0.17.1
 ./zig-out/bin/zig run zest-tests/runner.zig -- --verify-baseline
@@ -263,11 +268,11 @@ zig test --dep aro -Mroot=lib/compiler/translate-c/idiomatic_test.zig -Maro=lib/
 - [src/zest_core.zig](src/zest_core.zig) — Static safety checker (type wall, affine ownership, borrow exclusivity, concurrency, AIR allowlist)
 - [src/zest_check.zig](src/zest_check.zig) — Sema raw-unsafe checks, `UninitChecker`, and pass orchestration
 - [src/zest_common.zig](src/zest_common.zig) — Multi-note diagnostics, cycle-safe type walkers, and shared classifiers
-- [src/zest_ssa/](src/zest_ssa/) & [src/zest_opt/](src/zest_opt/) — Native SSA optimizing backend (`ZestSSA`) and AIR pre-passes
+- [src/zest_ssa/](src/zest_ssa/) & [src/zest_opt/](src/zest_opt/) — Native SSA optimizing backend (`ZestSSA`), call-graph fiber stack budgets (`stack_budget.zig`), and AIR pre-passes
 - [src/zest_version.zig](src/zest_version.zig) — Dual-version SemVer resolution
 - [lib/compiler/translate-c/](lib/compiler/translate-c/) — Idiomatic C → Zig translator (`-fidiomatic`)
-- [lib/compiler/translate-cpp/](lib/compiler/translate-cpp/) — Streaming Clang AST C++20 → Zig translator (`zig translate-cpp`)
-- [lib/std/zest.zig](lib/std/zest.zig) — `std.zest` standard library helpers
+- [lib/compiler/translate-cpp/](lib/compiler/translate-cpp/) — Modular streaming Clang AST C++20 → Zig translator (`zig translate-cpp`)
+- [lib/std/zest.zig](lib/std/zest.zig) & [lib/std/zest/sim_io.zig](lib/std/zest/sim_io.zig) — `std.zest` safe containers, structured async primitives, and deterministic `SimIo` runtime
 - [zest-tests/](zest-tests/) — Safety corpus and infrastructure test runner
 
 ---
@@ -276,11 +281,9 @@ zig test --dep aro -Mroot=lib/compiler/translate-c/idiomatic_test.zig -Maro=lib/
 
 Areas actively being explored or planned next:
 
-- **Laundry mode (`-flaunder`):** An end-to-end C/C++ safety pipeline that translates legacy C and C++ into idiomatic Zig, lifts pointer-walking loops, raw allocations, and uninitialized state into slices, `OwnedSlice`, and `SafeAllocator`, isolates any remaining C ABI boundary into a thin `c_abi.zig` membrane, and verifies the core under `-fzest`.
-- **Structured async:** Cancellation-safe, scope-bound async tasks built on Zig 0.17's `std.Io` and Core Zest's borrow and ownership checks, without function coloring.
 - **Pure-Zig libc:** Moving libc primitives into native, safety-checked Zig to shrink the C trust boundary.
-- **Additional `ZestSSA` targets (`aarch64` / RISC-V):** Extending the target-independent SSA pipeline beyond `x86_64`.
-- **Full-project C++20 migration:** Deeper `translate-cpp` support for concrete inheritance hierarchies, standard containers (`unique_ptr`, `shared_ptr`, `map`), and an optional in-process Clang `ASTConsumer` to bypass JSON serialization when LLVM is linked.
+- **Additional `ZestSSA` targets (`aarch64` / RISC-V):** Extending the target-independent SSA pipeline beyond `x86_64` (an `aarch64` Linux + macOS backend is in progress pending hardware verification).
+- **Full-project C++20 translation:** `compile_commands.json` project ingestion, multi-platform AST diff/merge, and an optional in-process Clang `ASTConsumer` to bypass JSON serialization when LLVM is linked.
 - **Declarative substrate contracts:** Letting `.zig` substrate libraries declare ownership and write-only buffer contracts directly instead of maintaining a compiler-side `std` allowlist.
 
 ---
