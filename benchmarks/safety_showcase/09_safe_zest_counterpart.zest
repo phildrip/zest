@@ -1,0 +1,116 @@
+//! Safety Showcase 09: Idiomatic Safe Core Zest Counterpart (`.zest`)
+//!
+//! Demonstrates how Core Zest solves every single bug class from 01–08
+//! statically and cleanly — compiles with 0 errors under Zest and executes
+//! cleanly with verified runtime assertions:
+//!   - `std.zest.OwnedSlice` + `defer deinit` (no UAF, double-free, or leak)
+//!   - `std.zest.OutSlice` (no uninitialized reads or dangling returns)
+//!   - `std.zest.splitAt` (disjoint mutable slice splitting, no aliasing bugs)
+//!   - `std.zest.Scope` + `std.zest.Mutex` (structured threads, zero data races)
+//!   - `std.zest.SimIo` + `std.zest.TaskGroup` + `std.zest.Future` (affine async)
+
+const std = @import("std");
+
+fn bumpMutex(val: *u64, delta: u64) u64 {
+    val.* += delta;
+    return val.*;
+}
+
+fn threadWorker(mu: *std.zest.Mutex(u64), count: u64) void {
+    var i: u64 = 0;
+    while (i < count) : (i += 1) {
+        _ = mu.withLock(bumpMutex, @as(u64, 1));
+    }
+}
+
+fn asyncDouble(cfg: *const u32) u32 {
+    return cfg.* * 2;
+}
+
+fn groupWorker(io: std.Io, acc: *std.atomic.Value(u32), delta: *const u32) std.Io.Cancelable!void {
+    try io.sleep(.fromMilliseconds(1), .awake);
+    _ = acc.fetchAdd(delta.*, .acq_rel);
+}
+
+fn fillHeader(out: *std.zest.OutSlice(u8), tag: u8) !void {
+    try out.append(tag);
+    try out.appendSlice("ZEST");
+}
+
+fn fillOwned(s: []u32) void {
+    var i: usize = 0;
+    while (i < s.len) : (i += 1) {
+        s[i] = @intCast((i + 1) * 10);
+    }
+}
+
+fn addDisjointHalves(left: []u32, right: []const u32) void {
+    const n = @min(left.len, right.len);
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        left[i] += right[i];
+    }
+}
+
+pub fn main() !void {
+    const alloc = std.heap.page_allocator;
+
+    // 1. OwnedSlice: affine ownership prevents UAF, double-free, and leaks.
+    var owned = try std.zest.OwnedSlice(u32).init(alloc, 8);
+    defer owned.deinit(alloc);
+    fillOwned(owned.slice());
+
+    // 2. Disjoint mutable slice splitting via `std.zest.splitAt`: zero aliasing.
+    {
+        const halves = try std.zest.splitAt(u32, owned.slice(), 4);
+        addDisjointHalves(halves.left, halves.right);
+    }
+    const split_sum = owned.constSlice()[0] + owned.constSlice()[3];
+    if (split_sum != 180) return error.SplitSumMismatch;
+
+    // 3. OutSlice: tracks initialized prefix — never reads uninitialized memory.
+    var header_buf: [16]u8 = @splat(0);
+    var out = std.zest.OutSlice(u8).init(&header_buf);
+    try fillHeader(&out, '!');
+    if (!std.mem.eql(u8, out.written(), "!ZEST")) return error.OutSliceMismatch;
+
+    // 4. Structured OS concurrency (`Scope` + `Mutex`): zero data races.
+    var mu = std.zest.Mutex(u64).init(0);
+    {
+        var sc = std.zest.Scope.init();
+        defer sc.deinit();
+        try sc.spawn(threadWorker, .{ &mu, 250 });
+        try sc.spawn(threadWorker, .{ &mu, 250 });
+        sc.waitAll();
+    }
+    const mutex_total = mu.withLock(bumpMutex, @as(u64, 0));
+    if (mutex_total != 500) return error.MutexMismatch;
+
+    // 5. Affine structured async (`SimIo` + `Future` + `TaskGroup`): zero leaked tasks.
+    var sim = std.zest.SimIo.init(alloc, .{ .seed = 42 });
+    defer sim.deinit();
+    const io = sim.io();
+
+    const cfg: u32 = 21;
+    var fut = std.zest.async(io, asyncDouble, .{&cfg});
+    defer _ = fut.cancel(io);
+    const doubled = fut.await(io);
+    if (doubled != 42) return error.FutureMismatch;
+
+    var async_acc: std.atomic.Value(u32) = .init(0);
+    const step_a: u32 = 15;
+    const step_b: u32 = 27;
+    {
+        var group = std.zest.TaskGroup.init();
+        defer group.cancel(io);
+        try group.concurrent(io, groupWorker, .{ io, &async_acc, &step_a });
+        try group.concurrent(io, groupWorker, .{ io, &async_acc, &step_b });
+        try group.await(io);
+    }
+    if (async_acc.load(.acquire) != 42) return error.TaskGroupMismatch;
+
+    std.debug.print(
+        "SAFE_COUNTERPART_OK split_sum={d} header={s} mutex={d} future={d} group={d}\n",
+        .{ split_sum, out.written(), mutex_total, doubled, async_acc.load(.acquire) },
+    );
+}

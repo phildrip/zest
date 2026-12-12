@@ -1,0 +1,263 @@
+//! Pillar 3: Structured Async + `SimIo` Deterministic Simulation Testing (DST)
+//! + Compile-Time Fiber Stack Budgets (`ZEST_STACK_BUDGET=summary`).
+//!
+//! 100% Core Zest (`.zest`):
+//!   - `std.zest.SimIo` deterministic single-threaded cooperative fiber scheduler
+//!   - `std.zest.TaskGroup` affine structured concurrency (borrowed stack state, zero leaks)
+//!   - `std.zest.Channel` bounded MPMC RPC queue with backpressure
+//!   - `std.zest.AsyncMutex` fiber-yielding data-owning lock
+//!   - `std.zest.selectFirst` structured race canceling & joining losing branches
+//!   - OS `PROT_NONE` guard pages + exact `0xA5` stack watermark telemetry
+//!
+//! Runs 50 chaos seeds × 24+ virtual hours each (>1,200 simulated hours) in
+//! milliseconds of real wall time while proving bit-exact replay determinism.
+
+const std = @import("std");
+
+const RpcMsg = struct {
+    epoch: u32,
+    seq: u32,
+    payload: u64,
+};
+
+const ClusterState = struct {
+    committed_ops: u64 = 0,
+    checksum: u64 = 0,
+};
+
+const SeedSummary = struct {
+    trace_hash: u64,
+    sim_ns: i96,
+    tasks_spawned: u64,
+    tasks_completed: u64,
+    tasks_canceled: u64,
+    context_switches: u64,
+    virtual_sleeps: u64,
+    peak_stack_bytes: usize,
+    committed_ops: u64,
+};
+
+fn commitLocked(state: *ClusterState, msg: RpcMsg) void {
+    state.committed_ops += 1;
+    // Order-independent commutative checksum so all interleavings converge on the
+    // exact same committed state invariant while still exercising random schedules.
+    state.checksum +%= msg.payload *% (@as(u64, msg.epoch) +% 1) +% @as(u64, msg.seq);
+}
+
+fn readStateLocked(state: *ClusterState) ClusterState {
+    return state.*;
+}
+
+noinline fn computeRpcDigest(epoch: u32, seq: u32, replica_id: u32) u64 {
+    var h: u64 = 0xcbf29ce484222325 ^ (@as(u64, epoch) << 16) ^ @as(u64, seq);
+    var round: u32 = 0;
+    while (round < 8) : (round += 1) {
+        h = (h ^ (@as(u64, replica_id) +% round)) *% 0x100000001b3;
+    }
+    return h;
+}
+
+noinline fn verifyQuorumEntry(msg: RpcMsg, replica_id: u32) u64 {
+    var scratch: [16]u64 = @splat(msg.payload);
+    const digest = computeRpcDigest(msg.epoch, msg.seq, replica_id);
+    scratch[msg.seq & 15] ^= digest;
+    return scratch[msg.seq & 15] +% digest;
+}
+
+fn leaderFiber(io: std.Io, ch: *std.zest.Channel(RpcMsg), epochs: u32, msgs_per_epoch: u32) std.Io.Cancelable!void {
+    defer ch.close(io);
+    var epoch: u32 = 0;
+    while (epoch < epochs) : (epoch += 1) {
+        var seq: u32 = 0;
+        while (seq < msgs_per_epoch) : (seq += 1) {
+            const msg: RpcMsg = .{
+                .epoch = epoch,
+                .seq = seq,
+                .payload = (@as(u64, epoch) *% 1000) +% @as(u64, seq) +% 1,
+            };
+            ch.putOne(io, msg) catch |err| switch (err) {
+                error.Closed => return,
+                error.Canceled => return error.Canceled,
+            };
+        }
+        // Advance virtual cluster clock by 1 full simulated hour per epoch.
+        try io.sleep(.fromSeconds(3600), .awake);
+    }
+}
+
+fn replicaFiber(
+    io: std.Io,
+    replica_id: u32,
+    ch: *std.zest.Channel(RpcMsg),
+    state_mu: *std.zest.AsyncMutex(ClusterState),
+) std.Io.Cancelable!void {
+    while (true) {
+        const msg = ch.getOne(io) catch |err| switch (err) {
+            error.Closed => return,
+            error.Canceled => return error.Canceled,
+        };
+        const digest = verifyQuorumEntry(msg, replica_id);
+        std.mem.doNotOptimizeAway(digest);
+        // Simulate replica RPC RTT (subject to SimIo deterministic timer_jitter_ns).
+        try io.sleep(.fromMilliseconds(15), .awake);
+        try state_mu.withLock(io, commitLocked, msg);
+    }
+}
+
+fn fastQuorumAck(io: std.Io, epoch_ms: i64) std.Io.Cancelable!u32 {
+    try io.sleep(.fromMilliseconds(epoch_ms), .awake);
+    return 1;
+}
+
+fn slowTimeoutArm(io: std.Io) std.Io.Cancelable!u32 {
+    // 2-hour timeout arm that must be canceled & joined immediately when quorum wins.
+    try io.sleep(.fromSeconds(7200), .awake);
+    return 0;
+}
+
+noinline fn runClusterSeed(alloc: std.mem.Allocator, seed: u64) !SeedSummary {
+    const epochs: u32 = 24;
+    const msgs_per_epoch: u32 = 6;
+    const expected_ops: u64 = @as(u64, epochs) * @as(u64, msgs_per_epoch);
+    var expected_checksum: u64 = 0;
+    {
+        var e: u32 = 0;
+        while (e < epochs) : (e += 1) {
+            var q: u32 = 0;
+            while (q < msgs_per_epoch) : (q += 1) {
+                const payload: u64 = (@as(u64, e) *% 1000) +% @as(u64, q) +% 1;
+                expected_checksum +%= payload *% (@as(u64, e) +% 1) +% @as(u64, q);
+            }
+        }
+    }
+
+    var sim = std.zest.SimIo.init(alloc, .{
+        .seed = seed,
+        .schedule_strategy = .random,
+        .initial_time_ns = 0,
+        .fiber_stack_size = 32 * 1024,
+        .guard_pages = true,
+        .measure_stack_watermark = true,
+        .timer_jitter_ns = 5_000_000, // 5ms deterministic network jitter
+    });
+    defer sim.deinit();
+    const io = sim.io();
+
+    var ring: [4]RpcMsg = @splat(.{ .epoch = 0, .seq = 0, .payload = 0 });
+    var ch = std.zest.Channel(RpcMsg).init(&ring);
+    var state_mu = std.zest.AsyncMutex(ClusterState).init(.{});
+
+    {
+        var group = std.zest.TaskGroup.init();
+        defer group.cancel(io);
+        try group.concurrent(io, leaderFiber, .{ io, &ch, epochs, msgs_per_epoch });
+        try group.concurrent(io, replicaFiber, .{ io, 1, &ch, &state_mu });
+        try group.concurrent(io, replicaFiber, .{ io, 2, &ch, &state_mu });
+        try group.concurrent(io, replicaFiber, .{ io, 3, &ch, &state_mu });
+        try group.await(io);
+    }
+
+    const final_state = try state_mu.withLock(io, readStateLocked, {});
+    if (final_state.committed_ops != expected_ops) return error.CommittedOpsMismatch;
+    if (final_state.checksum != expected_checksum) return error.CommittedChecksumMismatch;
+
+    // Structured race: quorum ack wins in 20ms, 2-hour timeout arm is canceled & joined.
+    const race = try std.zest.selectFirst(io, .{
+        .quorum = .{ fastQuorumAck, .{ io, @as(i64, 20) } },
+        .timeout = .{ slowTimeoutArm, .{io} },
+    });
+    switch (race) {
+        .quorum => |res| {
+            const v = try res;
+            if (v != 1) return error.QuorumResultMismatch;
+        },
+        .timeout => return error.UnexpectedTimeout,
+    }
+
+    const st = sim.stats();
+    if (st.tasks_canceled < 1) return error.TimeoutNotCanceled;
+    if (sim.traceHash() != st.trace_hash) return error.TraceHashInconsistent;
+    if (st.peak_fiber_stack_bytes == 0) return error.MissingWatermark;
+
+    return .{
+        .trace_hash = st.trace_hash,
+        .sim_ns = st.current_time_ns,
+        .tasks_spawned = st.tasks_spawned,
+        .tasks_completed = st.tasks_completed,
+        .tasks_canceled = st.tasks_canceled,
+        .context_switches = st.context_switches,
+        .virtual_sleeps = st.virtual_sleeps,
+        .peak_stack_bytes = st.peak_fiber_stack_bytes,
+        .committed_ops = final_state.committed_ops,
+    };
+}
+
+pub fn main() !void {
+    const alloc = std.heap.page_allocator;
+    const num_seeds: usize = 50;
+
+    // 1. Verify bit-exact replay determinism on seed 42 (run A == run B) and diversity vs seed 43.
+    const replay_a = try runClusterSeed(alloc, 42);
+    const replay_b = try runClusterSeed(alloc, 42);
+    if (replay_a.trace_hash != replay_b.trace_hash) return error.ReplayHashMismatch;
+    if (replay_a.sim_ns != replay_b.sim_ns) return error.ReplayTimeMismatch;
+
+    const replay_43 = try runClusterSeed(alloc, 43);
+    if (replay_a.trace_hash == replay_43.trace_hash) return error.SeedDiversityFailure;
+
+    // 2. Run 50 chaos seeds (>1,200 total simulated hours) with guard pages & stack watermarks.
+    var hashes: [num_seeds]u64 = @splat(0);
+    var distinct: usize = 0;
+    var total_sim_ns: i128 = 0;
+    var total_fibers: u64 = 0;
+    var total_switches: u64 = 0;
+    var total_canceled: u64 = 0;
+    var total_ops: u64 = 0;
+    var max_peak_stack: usize = 0;
+
+    var s: usize = 0;
+    while (s < num_seeds) : (s += 1) {
+        const res = try runClusterSeed(alloc, @as(u64, s) + 1);
+        total_sim_ns += res.sim_ns;
+        total_fibers += res.tasks_spawned;
+        total_switches += res.context_switches;
+        total_canceled += res.tasks_canceled;
+        total_ops += res.committed_ops;
+        if (res.peak_stack_bytes > max_peak_stack) {
+            max_peak_stack = res.peak_stack_bytes;
+        }
+
+        var seen = false;
+        var j: usize = 0;
+        while (j < distinct) : (j += 1) {
+            if (hashes[j] == res.trace_hash) {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen) {
+            hashes[distinct] = res.trace_hash;
+            distinct += 1;
+        }
+    }
+
+    if (distinct < 45) return error.InsufficientChaosDiversity;
+    const total_sim_sec: u64 = @intCast(@divTrunc(total_sim_ns, std.time.ns_per_s));
+
+    std.debug.print(
+        \\SIMIO_OK seeds={d} sim_seconds={d} total_fibers={d} context_switches={d} tasks_canceled={d} committed_ops={d} peak_stack_bytes={d} distinct_traces={d} seed42_a=0x{x:0>16} seed42_b=0x{x:0>16} seed43=0x{x:0>16}
+        \\
+    , .{
+        num_seeds,
+        total_sim_sec,
+        total_fibers,
+        total_switches,
+        total_canceled,
+        total_ops,
+        max_peak_stack,
+        distinct,
+        replay_a.trace_hash,
+        replay_b.trace_hash,
+        replay_43.trace_hash,
+    });
+}

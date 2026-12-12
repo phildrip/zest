@@ -1,0 +1,29 @@
+//! Safety Showcase 08: Leaked Structured-Concurrency Future (`.zest`)
+//!
+//! Zest (`zig build-obj -fno-emit-bin`): REJECTED AT COMPILE TIME.
+//!
+//! Bug: Spawns a `std.zest.Future` borrowing caller stack data and returns
+//! on an error path without `.await(io)` or `.cancel(io)`. Zest's affine
+//! future checker rejects leaked tasks statically.
+
+const std = @import("std");
+
+fn compute(cfg: *const u32) u32 {
+    return cfg.* * 2 + 1;
+}
+
+fn mayFail(flag: bool) error{Boom}!void {
+    if (flag) return error.Boom;
+}
+
+fn leakedFuture(io: std.Io, flag: bool) !u32 {
+    const cfg: u32 = 21;
+    var fut = std.zest.async(io, compute, .{&cfg});
+    // Missing `defer _ = fut.cancel(io);` — early return leaks `fut`!
+    try mayFail(flag);
+    return fut.await(io);
+}
+
+export fn demoLeakedFuture(flag: bool) u32 {
+    return leakedFuture(std.Io.failing, flag) catch 0;
+}
