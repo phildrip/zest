@@ -1,13 +1,20 @@
 //! Zest HTTP/1.1 keep-alive benchmark server substrate.
 //!
-//! Uses `std.Io.Threaded` (the shipping Zig 0.17.1 `std.Io` runtime; `std.Io.Uring`
-//! currently fails to compile in upstream Zig 0.17.1 at `Uring.zig:2405,2528`),
-//! delegating all HTTP framing, work computation, and response formatting to the
+//! Supports both:
+//!   - `--mode threaded` (default): `std.Io.Threaded` (1:1 OS threads for `concurrent` tasks)
+//!   - `--mode uring`: Zest's hardened `std.Io.Uring` M:N Linux `io_uring` fiber runtime (4 threads)
+//!
+//! Delegates all HTTP framing, work computation, and response formatting to the
 //! `-fzest`-verified `server_core.zest` module.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const core = @import("server_core");
+
+const Mode = enum {
+    threaded,
+    uring,
+};
 
 fn setTcpNoDelay(fd: std.posix.socket_t) void {
     if (builtin.os.tag == .linux) {
@@ -77,18 +84,7 @@ fn handleConnection(io: std.Io, stream: std.Io.net.Stream) void {
     }
 }
 
-pub fn main() !void {
-    const alloc = std.heap.smp_allocator;
-    // Note: `std.Io.Threaded` runs 1:1 OS threads for `concurrent` connections;
-    // the benchmark runner pins the server process to 4 CPU cores via `taskset -c 0-3`.
-    // Use a 64 KiB thread stack so 2,048 concurrent connections keep RSS compact.
-    var threaded: std.Io.Threaded = .init(alloc, .{
-        .async_limit = .limited(3),
-        .stack_size = 64 * 1024,
-    });
-    defer threaded.deinit();
-    const io = threaded.io();
-
+fn serve(io: std.Io) !void {
     const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
     var server = try addr.listen(io, .{
         .reuse_address = true,
@@ -118,5 +114,54 @@ pub fn main() !void {
             stream.close(io);
             continue;
         };
+    }
+}
+
+pub fn main(init: std.process.Init) !void {
+    var mode: Mode = .threaded;
+
+    var args_it = try init.minimal.args.iterateAllocator(init.gpa);
+    defer args_it.deinit();
+    _ = args_it.next(); // argv[0]
+    while (args_it.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--mode")) {
+            const val = args_it.next() orelse return error.InvalidArgs;
+            if (std.mem.eql(u8, val, "threaded")) {
+                mode = .threaded;
+            } else if (std.mem.eql(u8, val, "uring")) {
+                mode = .uring;
+            } else {
+                return error.InvalidMode;
+            }
+        }
+    }
+
+    const alloc = std.heap.smp_allocator;
+    switch (mode) {
+        .threaded => {
+            // Note: `std.Io.Threaded` runs 1:1 OS threads for `concurrent` connections;
+            // the benchmark runner pins the server process to 4 CPU cores via `taskset -c 0-3`.
+            // Use a 64 KiB thread stack so 2,048 concurrent connections keep RSS compact.
+            var threaded: std.Io.Threaded = .init(alloc, .{
+                .async_limit = .limited(3),
+                .stack_size = 64 * 1024,
+            });
+            defer threaded.deinit();
+            try serve(threaded.io());
+        },
+        .uring => {
+            if (builtin.os.tag != .linux) return error.UnsupportedOs;
+            // 1 main thread + 3 worker threads = 4 OS threads matching 4 pinned cores.
+            // 2^11 = 2048 SQEs per ring avoids SQ backpressure even at C=2048.
+            var uring: std.Io.Uring = undefined;
+            try uring.init(alloc, .{
+                .backing_allocator_needs_mutex = false,
+                .thread_limit = 3,
+                .stack_size = 64 * 1024,
+                .log2_ring_entries = 11,
+            });
+            defer uring.deinit();
+            try serve(uring.io());
+        },
     }
 }

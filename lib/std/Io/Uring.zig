@@ -55,21 +55,32 @@ const tracy = if (@hasDecl(@import("root"), "tracy")) @import("root").tracy else
 /// Empirically saw >128KB being used by the self-hosted backend to panic.
 /// Empirically saw glibc complain about 256KB.
 const idle_stack_size = 512 * 1024;
+const default_stack_size = 1024 * 1024;
+const min_usable_stack_size = 16 * 1024;
 
 const max_idle_search = 1;
 const max_steal_ready_search = 2;
 const max_steal_free_search = 4;
+const group_futex_shards = 64;
+
+/// Cache-line-aligned generation counter used by `Group.lock`/`Group.unlock` so
+/// waking waiters never touches `Io.Group` memory after the lock is released.
+const GroupFutexShard = struct {
+    gen: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
+};
 
 backing_allocator_needs_mutex: bool,
-backing_allocator_mutex: Io.Mutex,
+backing_allocator_mutex: OsMutex,
 /// Does not need to be thread-safe if not used elsewhere.
 backing_allocator: Allocator,
 main_fiber_buffer: [
     std.mem.alignForward(usize, @sizeOf(Fiber), @alignOf(Completion)) + @sizeOf(Completion)
 ]u8 align(@max(@alignOf(Fiber), @alignOf(Completion))),
+fiber_allocation_size: usize,
 log2_ring_entries: u4,
 threads: Thread.List,
 sync_limit: ?Io.Semaphore,
+group_futexes: [group_futex_shards]GroupFutexShard,
 
 stderr_writer_initialized: bool = false,
 stderr_mutex: Io.Mutex,
@@ -111,11 +122,11 @@ const Thread = struct {
         return self.?;
     }
 
-    fn deinit(thread: *Thread, gpa: Allocator) void {
+    fn deinit(thread: *Thread, gpa: Allocator, fiber_allocation_size: usize) void {
         var next_fiber = thread.free_queue;
         while (next_fiber) |free_fiber| {
             next_fiber = free_fiber.status.free_next;
-            gpa.free(free_fiber.allocatedSlice());
+            gpa.free(free_fiber.allocatedSlice(fiber_allocation_size));
         }
         thread.io_uring.deinit();
     }
@@ -130,6 +141,24 @@ const Thread = struct {
             thread.submit();
             continue;
         };
+    }
+
+    /// Reserves two adjacent SQEs in the same submission batch so an `IOSQE_IO_LINK`
+    /// head SQE is never submitted separately from its linked `LINK_TIMEOUT` tail.
+    fn enqueuePair(thread: *Thread) [2]*linux.io_uring_sqe {
+        assert(thread.io_uring.sq.sqes.len >= 2);
+        while (true) {
+            if (thread.io_uring.sq.sqes.len - thread.io_uring.sq_ready() < 2) {
+                thread.submit();
+                continue;
+            }
+            const first = thread.io_uring.get_sqe() catch {
+                thread.submit();
+                continue;
+            };
+            const second = thread.io_uring.get_sqe() catch unreachable;
+            return .{ first, second };
+        }
     }
 
     fn submit(thread: *Thread) void {
@@ -155,7 +184,11 @@ const Fiber = struct {
     },
     status: union(enum) {
         queue_next: ?*Fiber,
+        /// Registered cancelably in `Group.await` (`cancel_status.awaiting == .group`).
         awaiting_group: Group,
+        /// Registered uncancelably in `Group.cancel` or `Group.await` with cancel protection
+        /// blocked (`cancel_status.awaiting == .nothing`), so `removeFiber` wakes directly.
+        awaiting_group_uncancelable: Group,
         free_next: ?*Fiber,
     },
     cancel_status: CancelStatus,
@@ -201,10 +234,12 @@ const Fiber = struct {
             old_awaiting: Awaiting,
             new_awaiting: Awaiting,
         ) bool {
+            // `.acq_rel` ensures writes to `fiber.status` (e.g. `.awaiting_group`) happen-before
+            // a concurrent `requestCancel` observes `.group` on weakly-ordered architectures.
             const old_cancel_status = @atomicRmw(CancelStatus, cancel_status, .Add, .{
                 .requested = false,
                 .awaiting = new_awaiting.subWrap(old_awaiting),
-            }, .monotonic);
+            }, .acq_rel);
             assert(old_cancel_status.awaiting == old_awaiting);
             return old_cancel_status.requested;
         }
@@ -251,20 +286,24 @@ const Fiber = struct {
 
     const max_result_align: Alignment = .@"16";
     const max_result_size = max_result_align.forward(512);
-    /// This includes any stack realignments that need to happen, and also the
-    /// initial frame return address slot and argument frame, depending on target.
-    const min_stack_size = 60 * 1024 * 1024;
     const max_context_align: Alignment = .@"16";
     const max_context_size = max_context_align.forward(1024);
     const max_closure_size: usize = @sizeOf(AsyncClosure);
     const max_closure_align: Alignment = .of(AsyncClosure);
-    const allocation_size = std.mem.alignForward(
-        usize,
-        max_closure_align.max(max_context_align).forward(
-            max_result_align.forward(@sizeOf(Fiber)) + max_result_size + min_stack_size,
-        ) + max_closure_size + max_context_size,
-        std.heap.page_size_max,
-    );
+
+    /// Computes total per-fiber allocation size (Fiber header + result slot + stack + closure + context)
+    /// rounded up to the OS page size so callers can tune stack budgets cleanly.
+    fn computeAllocationSize(stack_size: usize) usize {
+        const clamped_stack = @max(stack_size, min_usable_stack_size);
+        return std.mem.alignForward(
+            usize,
+            max_closure_align.max(max_context_align).forward(
+                max_result_align.forward(@sizeOf(Fiber)) + max_result_size + clamped_stack,
+            ) + max_closure_size + max_context_size,
+            std.heap.pageSize(),
+        );
+    }
+
     comptime {
         assert(max_result_align.compare(.gte, .of(Completion)));
         assert(max_result_size >= @sizeOf(Completion));
@@ -299,7 +338,7 @@ const Fiber = struct {
             return free_fiber;
         }
         @atomicStore(?*Fiber, &thread.free_queue, null, .monotonic);
-        return @ptrCast(try ev.allocator().alignedAlloc(u8, .of(Fiber), allocation_size));
+        return @ptrCast(try ev.allocator().alignedAlloc(u8, .of(Fiber), ev.fiber_allocation_size));
     }
 
     fn destroy(fiber: *Fiber) void {
@@ -316,12 +355,12 @@ const Fiber = struct {
         ) orelse break;
     }
 
-    fn allocatedSlice(f: *Fiber) []align(@alignOf(Fiber)) u8 {
+    fn allocatedSlice(f: *Fiber, allocation_size: usize) []align(@alignOf(Fiber)) u8 {
         return @as([*]align(@alignOf(Fiber)) u8, @ptrCast(f))[0..allocation_size];
     }
 
-    fn allocatedEnd(f: *Fiber) [*]u8 {
-        const allocated_slice = f.allocatedSlice();
+    fn allocatedEnd(f: *Fiber, allocation_size: usize) [*]u8 {
+        const allocated_slice = f.allocatedSlice(allocation_size);
         return allocated_slice[allocated_slice.len..].ptr;
     }
 
@@ -360,7 +399,7 @@ const Fiber = struct {
             &fiber.cancel_status,
             .Or,
             .{ .requested = true, .awaiting = @fromBackingInt(@intCast(0)) },
-            .acquire,
+            .acq_rel,
         );
         assert(!cancel_status.requested);
         switch (cancel_status.awaiting) {
@@ -370,7 +409,8 @@ const Fiber = struct {
                 // so propagate the cancelation to the group.
                 if (fiber.status.awaiting_group.cancel(ev, null)) {
                     fiber.status = .{ .queue_next = null };
-                    _ = ev.schedule(.current(), .{ .head = fiber, .tail = fiber });
+                    const thread: *Thread = .current();
+                    if (ev.schedule(thread, .{ .head = fiber, .tail = fiber })) thread.submit();
                 }
             },
             _ => |awaiting| {
@@ -400,13 +440,16 @@ const Fiber = struct {
                     .addr = @backingInt(linux.IORING_MSG_RING_COMMAND.DATA),
                     .len = 0,
                     .rw_flags = 0,
-                    .user_data = @backingInt(Completion.Userdata.cleanup),
+                    .user_data = @backingInt(Completion.Userdata.wakeup),
                     .buf_index = 0,
                     .personality = 0,
                     .splice_fd_in = 0,
                     .addr3 = 0,
                     .resv = 0,
                 };
+                // Submit immediately so cancelation is not stalled if the caller continues
+                // running ready fibers without entering `idle()`.
+                thread.submit();
             },
         }
     }
@@ -452,6 +495,12 @@ const CancelRegion = struct {
             status.awaiting,
         )) {
             @branchHint(.unlikely);
+            // `changeAwaiting` above already moved `fiber.cancel_status.awaiting` to
+            // `status.awaiting`. Reset it back to `.nothing` before returning `error.Canceled`
+            // because `cancel_region.status = .unrequested` tells `deinit()` not to touch it.
+            if (status.awaiting != .nothing) {
+                _ = cancel_region.fiber.cancel_status.changeAwaiting(status.awaiting, .nothing);
+            }
             cancel_region.fiber.cancel_protection.acknowledge();
             cancel_region.status = .unrequested;
             return error.Canceled;
@@ -498,9 +547,15 @@ const CancelRegion = struct {
 
             fn enterSync(maybe: *Maybe, ev: *Evented) Io.Cancelable!*Sync {
                 switch (maybe.*) {
-                    .cancel_region => |cancel_region| {
-                        if (ev.sync_limit) |*sync_limit| try sync_limit.wait(ev.io());
-                        maybe.* = .{ .sync = .{ .cancel_region = cancel_region } };
+                    .cancel_region => |*cancel_region| {
+                        // Reset `fiber.cancel_status.awaiting` back to `.nothing` before
+                        // awaiting `sync_limit`, because `Semaphore.wait` may enter a nested
+                        // `CancelRegion` in `futexWait` which expects `awaiting == .nothing`.
+                        if (ev.sync_limit) |*sync_limit| {
+                            try cancel_region.await(.nothing);
+                            try sync_limit.wait(ev.io());
+                        }
+                        maybe.* = .{ .sync = .{ .cancel_region = cancel_region.* } };
                     },
                     .sync => {},
                 }
@@ -605,6 +660,48 @@ const CachedFd = struct {
     }
 };
 
+/// Non-yielding OS-level futex wait/wake for short internal runtime critical sections
+/// (`Group.Mutex` and `backing_allocator_mutex`) that may execute on `thread.idle_context`
+/// (e.g. inside `SwitchMessage.handle` or `schedule()`), where fiber-yielding `io_uring`
+/// futex waits cannot run because there is no current `Fiber`.
+fn osFutexWait(ptr: *const u32, expected: u32) void {
+    _ = linux.futex_4arg(ptr, .{ .cmd = .WAIT, .private = true }, expected, null);
+}
+
+fn osFutexWake(ptr: *const u32, max_waiters: u32) void {
+    _ = linux.futex_3arg(ptr, .{ .cmd = .WAKE, .private = true }, max_waiters);
+}
+
+const OsMutex = struct {
+    state: std.atomic.Value(u32),
+
+    const init: OsMutex = .{ .state = .init(0) };
+
+    fn lock(m: *OsMutex) void {
+        if (m.state.cmpxchgWeak(0, 1, .acquire, .monotonic) == null) {
+            @branchHint(.likely);
+            return;
+        }
+        for (0..64) |_| {
+            std.atomic.spinLoopHint();
+            if (m.state.load(.monotonic) == 0 and
+                m.state.cmpxchgWeak(0, 1, .acquire, .monotonic) == null)
+            {
+                return;
+            }
+        }
+        while (m.state.swap(2, .acquire) != 0) {
+            osFutexWait(&m.state.raw, 2);
+        }
+    }
+
+    fn unlock(m: *OsMutex) void {
+        if (m.state.swap(0, .release) == 2) {
+            osFutexWake(&m.state.raw, 1);
+        }
+    }
+};
+
 pub fn allocator(ev: *Evented) std.mem.Allocator {
     return if (ev.backing_allocator_needs_mutex) .{
         .ptr = ev,
@@ -619,9 +716,8 @@ pub fn allocator(ev: *Evented) std.mem.Allocator {
 
 fn alloc(userdata: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
     const ev: *Evented = @ptrCast(@alignCast(userdata));
-    const ev_io = ev.io();
-    ev.backing_allocator_mutex.lockUncancelable(ev_io);
-    defer ev.backing_allocator_mutex.unlock(ev_io);
+    ev.backing_allocator_mutex.lock();
+    defer ev.backing_allocator_mutex.unlock();
     return ev.backing_allocator.rawAlloc(len, alignment, ret_addr);
 }
 
@@ -633,9 +729,8 @@ fn resize(
     ret_addr: usize,
 ) bool {
     const ev: *Evented = @ptrCast(@alignCast(userdata));
-    const ev_io = ev.io();
-    ev.backing_allocator_mutex.lockUncancelable(ev_io);
-    defer ev.backing_allocator_mutex.unlock(ev_io);
+    ev.backing_allocator_mutex.lock();
+    defer ev.backing_allocator_mutex.unlock();
     return ev.backing_allocator.rawResize(memory, alignment, new_len, ret_addr);
 }
 
@@ -647,17 +742,15 @@ fn remap(
     ret_addr: usize,
 ) ?[*]u8 {
     const ev: *Evented = @ptrCast(@alignCast(userdata));
-    const ev_io = ev.io();
-    ev.backing_allocator_mutex.lockUncancelable(ev_io);
-    defer ev.backing_allocator_mutex.unlock(ev_io);
+    ev.backing_allocator_mutex.lock();
+    defer ev.backing_allocator_mutex.unlock();
     return ev.backing_allocator.rawRemap(memory, alignment, new_len, ret_addr);
 }
 
 fn free(userdata: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
     const ev: *Evented = @ptrCast(@alignCast(userdata));
-    const ev_io = ev.io();
-    ev.backing_allocator_mutex.lockUncancelable(ev_io);
-    defer ev.backing_allocator_mutex.unlock(ev_io);
+    ev.backing_allocator_mutex.lock();
+    defer ev.backing_allocator_mutex.unlock();
     return ev.backing_allocator.rawFree(memory, alignment, ret_addr);
 }
 
@@ -771,10 +864,10 @@ pub fn io(ev: *Evented) Io {
             .random = random,
             .randomSecure = randomSecure,
 
-            .netListenIp = netListenIpUnavailable,
-            .netAccept = netAcceptUnavailable,
+            .netListenIp = netListenIp,
+            .netAccept = netAccept,
             .netBindIp = netBindIp,
-            .netConnectIp = netConnectIpUnavailable,
+            .netConnectIp = netConnectIp,
             .netListenUnix = netListenUnixUnavailable,
             .netConnectUnix = netConnectUnixUnavailable,
             .netSocketCreatePair = netSocketCreatePairUnavailable,
@@ -796,6 +889,9 @@ pub const InitOptions = struct {
     thread_limit: ?usize = null,
     /// Maximum number of threads that may perform synchronous syscalls.
     sync_limit: Io.Limit = .unlimited,
+
+    /// Stack size for each spawned fiber.
+    stack_size: usize = default_stack_size,
 
     log2_ring_entries: u4 = 3,
 
@@ -822,13 +918,16 @@ pub fn init(ev: *Evented, backing_allocator: Allocator, options: InitOptions) !v
         .backing_allocator_mutex = .init,
         .backing_allocator = backing_allocator,
         .main_fiber_buffer = undefined,
-        .log2_ring_entries = options.log2_ring_entries,
+        .fiber_allocation_size = Fiber.computeAllocationSize(options.stack_size),
+        // Require at least 2 SQE slots so `IOSQE_IO_LINK` pairs always fit in one batch.
+        .log2_ring_entries = @max(options.log2_ring_entries, 1),
         .threads = .{
             .allocated = @ptrCast(allocated_slice[0..threads_size]),
             .reserved = 1,
             .active = 1,
         },
         .sync_limit = if (options.sync_limit.toInt()) |sync_limit| .{ .permits = sync_limit } else null,
+        .group_futexes = @splat(.{}),
 
         .stderr_writer_initialized = false,
         .stderr_mutex = .init,
@@ -918,7 +1017,7 @@ pub fn deinit(ev: *Evented) void {
         std.heap.pageSize(),
     );
     for (ev.threads.allocated[1..active_threads]) |*thread| thread.thread.join();
-    for (ev.threads.allocated[0..active_threads]) |*thread| thread.deinit(ev.backing_allocator);
+    for (ev.threads.allocated[0..active_threads]) |*thread| thread.deinit(ev.backing_allocator, ev.fiber_allocation_size);
     assert(active_threads == ev.threads.active); // spawned threads while there was no pending async?
     ev.backing_allocator.free(allocated_ptr[0..idle_stack_end_offset]);
     ev.* = undefined;
@@ -1154,6 +1253,7 @@ fn idle(ev: *Evented, thread: *Thread) void {
             else => |e| @panic(@errorName(e)),
         };
         var maybe_ready_queue: ?Fiber.Queue = null;
+        var needs_submit = false;
         while (true) {
             var cqes_buffer: [1 << 8]linux.io_uring_cqe = undefined;
             const cqes = cqes_buffer[0 .. thread.io_uring.copy_cqes(&cqes_buffer, 0) catch |err| switch (err) {
@@ -1194,22 +1294,31 @@ fn idle(ev: *Evented, thread: *Thread) void {
                         break :ready_fiber ready_fiber;
                     },
                     0b01 => {
-                        thread.enqueue().* = .{
-                            .opcode = .ASYNC_CANCEL,
-                            .flags = linux.IOSQE_CQE_SKIP_SUCCESS,
-                            .ioprio = 0,
-                            .fd = 0,
-                            .off = 0,
-                            .addr = cqe.user_data & ~@as(usize, 0b11),
-                            .len = 0,
-                            .rw_flags = 0,
-                            .user_data = @backingInt(Completion.Userdata.wakeup),
-                            .buf_index = 0,
-                            .personality = 0,
-                            .splice_fd_in = 0,
-                            .addr3 = 0,
-                            .resv = 0,
-                        };
+                        const target_fiber: *Fiber = @ptrFromInt(cqe.user_data & ~@as(usize, 0b11));
+                        const cs = @atomicLoad(Fiber.CancelStatus, &target_fiber.cancel_status, .acquire);
+                        // Guard against stale cross-thread `MSG_RING` cancelations arriving after
+                        // the target fiber already finished its SQE or was recycled into a new task.
+                        if (cs.requested and
+                            cs.awaiting == Fiber.CancelStatus.Awaiting.fromIoUringFd(thread.io_uring.fd))
+                        {
+                            thread.enqueue().* = .{
+                                .opcode = .ASYNC_CANCEL,
+                                .flags = linux.IOSQE_CQE_SKIP_SUCCESS,
+                                .ioprio = 0,
+                                .fd = 0,
+                                .off = 0,
+                                .addr = @intFromPtr(target_fiber),
+                                .len = 0,
+                                .rw_flags = 0,
+                                .user_data = @backingInt(Completion.Userdata.wakeup),
+                                .buf_index = 0,
+                                .personality = 0,
+                                .splice_fd_in = 0,
+                                .addr3 = 0,
+                                .resv = 0,
+                            };
+                            needs_submit = true;
+                        }
                         break :ready_fiber null;
                     },
                     0b10 => {
@@ -1260,7 +1369,12 @@ fn idle(ev: *Evented, thread: *Thread) void {
                 },
             };
         }
-        if (maybe_ready_queue) |ready_queue| _ = ev.schedule(thread, ready_queue);
+        if (maybe_ready_queue) |ready_queue| {
+            if (ev.schedule(thread, ready_queue)) needs_submit = true;
+        }
+        // Flush queued ASYNC_CANCEL / MSG_RING SQEs before switching away to a ready fiber
+        // so peer wakeups and cancelations are never stalled behind CPU work.
+        if (needs_submit and maybe_ready_fiber != null) thread.submit();
     }
 }
 
@@ -1293,23 +1407,28 @@ const SwitchMessage = struct {
             .reschedule => if (message.contexts.old != &thread.idle_context) {
                 const fiber: *Fiber = @alignCast(@fieldParentPtr("context", message.contexts.old));
                 assert(fiber.status.queue_next == null);
-                _ = ev.schedule(thread, .{ .head = fiber, .tail = fiber });
+                if (ev.schedule(thread, .{ .head = fiber, .tail = fiber })) thread.submit();
             },
             .await => |awaiting| {
                 const awaiter: *Fiber = @alignCast(@fieldParentPtr("context", message.contexts.old));
                 assert(awaiter.status.queue_next == null);
                 if (@atomicRmw(?*Fiber, &awaiting.link.awaiter, .Xchg, awaiter, .acq_rel) ==
-                    Fiber.finished) _ = ev.schedule(thread, .{ .head = awaiter, .tail = awaiter });
+                    Fiber.finished)
+                {
+                    if (ev.schedule(thread, .{ .head = awaiter, .tail = awaiter })) thread.submit();
+                }
             },
             .group_await => |group| {
                 const fiber: *Fiber = @alignCast(@fieldParentPtr("context", message.contexts.old));
-                if (group.await(ev, fiber))
-                    _ = ev.schedule(thread, .{ .head = fiber, .tail = fiber });
+                if (group.await(ev, fiber)) {
+                    if (ev.schedule(thread, .{ .head = fiber, .tail = fiber })) thread.submit();
+                }
             },
             .group_cancel => |group| {
                 const fiber: *Fiber = @alignCast(@fieldParentPtr("context", message.contexts.old));
-                if (group.cancel(ev, fiber))
-                    _ = ev.schedule(thread, .{ .head = fiber, .tail = fiber });
+                if (group.cancel(ev, fiber)) {
+                    if (ev.schedule(thread, .{ .head = fiber, .tail = fiber })) thread.submit();
+                }
             },
             .batch_await => |batch| {
                 const fiber: *Fiber = @alignCast(@fieldParentPtr("context", message.contexts.old));
@@ -1322,7 +1441,7 @@ const SwitchMessage = struct {
                     .monotonic,
                 )) |head| {
                     assert(@as(u2, @truncate(@intFromPtr(head))) != 0b00);
-                    _ = ev.schedule(thread, .{ .head = fiber, .tail = fiber });
+                    if (ev.schedule(thread, .{ .head = fiber, .tail = fiber })) thread.submit();
                 }
             },
             .destroy => {
@@ -1378,9 +1497,9 @@ const AsyncClosure = struct {
     start: *const fn (context: *const anyopaque, result: *anyopaque) void,
     result_align: Alignment,
 
-    fn fromFiber(fiber: *Fiber) *AsyncClosure {
+    fn fromFiber(fiber: *Fiber, allocation_size: usize) *AsyncClosure {
         return @ptrFromInt(Fiber.max_context_align.max(.of(AsyncClosure)).backward(
-            @intFromPtr(fiber.allocatedEnd()) - Fiber.max_context_size,
+            @intFromPtr(fiber.allocatedEnd(allocation_size)) - Fiber.max_context_size,
         ) - @sizeOf(AsyncClosure));
     }
 
@@ -1459,7 +1578,7 @@ fn concurrent(
         error.OutOfMemory => return error.ConcurrencyUnavailable,
     };
 
-    const closure: *AsyncClosure = .fromFiber(fiber);
+    const closure: *AsyncClosure = .fromFiber(fiber, ev.fiber_allocation_size);
     fiber.* = .{
         .required_align = {},
         .context = switch (builtin.cpu.arch) {
@@ -1570,8 +1689,19 @@ const Group = struct {
         return @ptrCast(&group.ptr.state);
     }
 
+    fn futexShard(group: Group, ev: *Evented) *std.atomic.Value(u32) {
+        const shift: std.math.Log2Int(usize) = comptime @intCast(@as(usize, @bitSizeOf(usize)) - std.math.log2_int(usize, group_futex_shards));
+        const h = (@intFromPtr(group.ptr) >> 4) *% 0x9e3779b97f4a7c15;
+        return &ev.group_futexes[h >> shift].gen;
+    }
+
     fn lock(group: Group, ev: *Evented) void {
         const mutex = group.mutexPtr();
+        // Fast uncontended acquire + brief adaptive spin before falling back to an OS-level
+        // futex wait on an `Evented`-owned shard counter (never yields to another fiber,
+        // because `Group.await`/`Group.cancel` run inside `SwitchMessage.handle` which may
+        // execute on `thread.idle_context`, and never waits directly on `&group.ptr.state`
+        // so `Group.unlock` cannot UAF a freed `Io.Group`).
         {
             const old_state = @atomicRmw(
                 Mutex,
@@ -1584,28 +1714,48 @@ const Group = struct {
                 @branchHint(.likely);
                 return;
             }
-            if (old_state.contended) {
-                futexWaitUncancelable(ev, @ptrCast(mutex), @bitCast(old_state));
+            if (!old_state.contended) {
+                for (0..64) |_| {
+                    std.atomic.spinLoopHint();
+                    if (!@atomicLoad(Mutex, mutex, .monotonic).locked) {
+                        const retry = @atomicRmw(
+                            Mutex,
+                            mutex,
+                            .Or,
+                            .{ .locked = true, .contended = false, .shared2 = 0 },
+                            .acquire,
+                        );
+                        if (!retry.locked) return;
+                    }
+                }
             }
         }
+        const shard = group.futexShard(ev);
         while (true) {
-            var old_state = @atomicRmw(
+            // Snapshot shard generation BEFORE marking `.contended = true` on `mutex`.
+            // `.acquire` on `shard.load` orders the load before the `.acq_rel` RMW on `mutex`,
+            // guaranteeing that any concurrent unlock releasing the lock after this RMW observes
+            // `.contended == true` and increments `shard` after our snapshot.
+            const gen = shard.load(.acquire);
+            const old_state = @atomicRmw(
                 Mutex,
                 mutex,
                 .Or,
                 .{ .locked = true, .contended = true, .shared2 = 0 },
-                .acquire,
+                .acq_rel,
             );
             if (!old_state.locked) {
                 @branchHint(.likely);
                 return;
             }
-            old_state.contended = true;
-            futexWaitUncancelable(ev, @ptrCast(mutex), @bitCast(old_state));
+            osFutexWait(&shard.raw, gen);
         }
     }
 
     fn unlock(group: Group, ev: *Evented) void {
+        // Compute shard pointer BEFORE releasing the lock so we never dereference `group.ptr`
+        // after `.And` releases ownership (another thread may immediately destroy `group.ptr`).
+        const shard = group.futexShard(ev);
         const mutex = group.mutexPtr();
         const old_state = @atomicRmw(
             Mutex,
@@ -1615,71 +1765,159 @@ const Group = struct {
             .release,
         );
         assert(old_state.locked);
-        if (old_state.contended) futexWake(ev, @ptrCast(mutex), 1);
+        if (old_state.contended) {
+            _ = shard.fetchAdd(1, .release);
+            // Wake all waiters on this shard because multiple `Io.Group`s may hash to it.
+            osFutexWake(&shard.raw, std.math.maxInt(i32));
+        }
     }
 
     fn addFiber(group: Group, ev: *Evented, fiber: *Fiber) void {
-        group.lock(ev);
-        defer group.unlock(ev);
         const list_ptr = group.listPtr();
-        const list = @atomicLoad(List, list_ptr, .monotonic);
-        if (list.cancel_requested) fiber.cancel_status = .{ .requested = true, .awaiting = .nothing };
-        const old_head = list.fibers.unpack();
-        if (old_head) |head| head.link.group.prev = fiber;
-        fiber.link.group.next = old_head;
-        @atomicStore(List, list_ptr, .{
-            .cancel_requested = list.cancel_requested,
-            .awaiter_delayed = list.awaiter_delayed,
-            .fibers = .pack(fiber),
-        }, .monotonic);
+        while (true) {
+            group.lock(ev);
+            const list = @atomicLoad(List, list_ptr, .monotonic);
+            if (list.fibers == .all_ones) {
+                // Previous last fiber has released `group.lock` and is about to clear `g.token`
+                // to `null`. Release the lock and wait for that single store before inserting.
+                group.unlock(ev);
+                while (@atomicLoad(List, list_ptr, .acquire).fibers == .all_ones) {
+                    std.atomic.spinLoopHint();
+                }
+                continue;
+            }
+            defer group.unlock(ev);
+            if (list.cancel_requested) fiber.cancel_status = .{ .requested = true, .awaiting = .nothing };
+            const old_head = list.fibers.unpack();
+            if (old_head) |head| head.link.group.prev = fiber;
+            fiber.link.group.next = old_head;
+            @atomicStore(List, list_ptr, .{
+                .cancel_requested = list.cancel_requested,
+                .awaiter_delayed = list.awaiter_delayed,
+                .fibers = .pack(fiber),
+            }, .monotonic);
+            return;
+        }
     }
 
     fn removeFiber(group: Group, ev: *Evented, fiber: *Fiber) ?*Fiber {
         group.lock(ev);
-        defer group.unlock(ev);
         const list_ptr = group.listPtr();
         const list = @atomicLoad(List, list_ptr, .monotonic);
         if (fiber.link.group.next) |next| next.link.group.prev = fiber.link.group.prev;
         if (fiber.link.group.prev) |prev| {
             prev.link.group.next = fiber.link.group.next;
+            group.unlock(ev);
+            return null;
         } else if (fiber.link.group.next) |new_head| {
             @atomicStore(List, list_ptr, .{
                 .cancel_requested = list.cancel_requested,
                 .awaiter_delayed = list.awaiter_delayed,
                 .fibers = .pack(new_head),
             }, .monotonic);
+            group.unlock(ev);
+            return null;
         } else if (@atomicLoad(Awaiter, group.awaiterPtr(), .monotonic).awaiter.unpack()) |awaiter| {
-            if (!awaiter.cancel_status.changeAwaiting(.group, .nothing) or list.cancel_requested) {
-                @atomicStore(List, list_ptr, .{
-                    .cancel_requested = false,
-                    .awaiter_delayed = false,
-                    .fibers = .null,
-                }, .release);
-                assert(awaiter.status.awaiting_group.ptr == group.ptr);
-                awaiter.status = .{ .queue_next = null };
-                return awaiter;
+            // Clear the registered awaiter slot under the group lock so the `Io.Group` can be
+            // safely reused for subsequent `async`/`concurrent` + `await`/`cancel` cycles.
+            _ = @atomicRmw(
+                Awaiter,
+                group.awaiterPtr(),
+                .And,
+                .{ .locked = true, .contended = true, .awaiter = .null },
+                .monotonic,
+            );
+            switch (awaiter.status) {
+                .awaiting_group_uncancelable => |g| {
+                    assert(g.ptr == group.ptr);
+                    // Registered uncancelably (`Group.cancel`, blocked `cancel_protection`, or
+                    // pre-canceled `Group.await`): `awaiter.cancel_status.awaiting` was never
+                    // armed with `.group`, so wake `awaiter` directly without touching it.
+                    @atomicStore(List, list_ptr, .{
+                        .cancel_requested = false,
+                        .awaiter_delayed = false,
+                        .fibers = .null,
+                    }, .release);
+                    awaiter.status = .{ .queue_next = null };
+                    group.unlock(ev);
+                    return awaiter;
+                },
+                .awaiting_group => |g| {
+                    assert(g.ptr == group.ptr);
+                    // Wake directly if no `Fiber.requestCancel` observed `.group`, OR if
+                    // `requestCancel` already ran `cancelLocked(ev, null)` (setting
+                    // `list.cancel_requested = true`) and returned `false` before we locked.
+                    if (!awaiter.cancel_status.changeAwaiting(.group, .nothing) or list.cancel_requested) {
+                        @atomicStore(List, list_ptr, .{
+                            .cancel_requested = false,
+                            .awaiter_delayed = false,
+                            .fibers = .null,
+                        }, .release);
+                        awaiter.status = .{ .queue_next = null };
+                        // Safe to unlock here because `awaiter` cannot resume until we return it.
+                        group.unlock(ev);
+                        return awaiter;
+                    }
+                    // Race with `Fiber.requestCancel`: it observed `awaiting == .group` and is
+                    // still reading `awaiter.status.awaiting_group` before acquiring `group.lock`.
+                    // Keep `awaiter.status` intact and delegate wakeup via `awaiter_delayed = true`.
+                    @atomicStore(List, list_ptr, .{
+                        .cancel_requested = false,
+                        .awaiter_delayed = true,
+                        .fibers = .null,
+                    }, .monotonic);
+                    group.unlock(ev);
+                    return null;
+                },
+                else => unreachable,
             }
-            // Race with `Fiber.requestCancel`
+        } else {
+            // No awaiter is registered yet. Do NOT clear `g.token` to `null` before releasing
+            // `group.lock(ev)`: `Io.Group.await` checks `g.token == null` locklessly and would
+            // immediately return and destroy `group` while we are still calling `group.unlock`,
+            // causing a stack use-after-free. Instead, publish the non-null `.all_ones`
+            // sentinel under the lock, release the lock, and then clear `g.token` to `null`
+            // as our very last touch of `group`.
             @atomicStore(List, list_ptr, .{
                 .cancel_requested = false,
-                .awaiter_delayed = true,
-                .fibers = .null,
+                .awaiter_delayed = false,
+                .fibers = .all_ones,
             }, .monotonic);
-        } else @atomicStore(List, list_ptr, .{
-            .cancel_requested = false,
-            .awaiter_delayed = false,
-            .fibers = .null,
-        }, .release);
-        return null;
+            group.unlock(ev);
+            @atomicStore(List, list_ptr, .{
+                .cancel_requested = false,
+                .awaiter_delayed = false,
+                .fibers = .null,
+            }, .release);
+            return null;
+        }
     }
 
     fn await(group: Group, ev: *Evented, awaiter: *Fiber) bool {
+        const list_ptr = group.listPtr();
         group.lock(ev);
+        const list = @atomicLoad(List, list_ptr, .monotonic);
+        if (list.fibers == .all_ones) {
+            group.unlock(ev);
+            while (@atomicLoad(List, list_ptr, .acquire).fibers == .all_ones) {
+                std.atomic.spinLoopHint();
+            }
+            return true;
+        }
         defer group.unlock(ev);
-        if (@atomicLoad(List, group.listPtr(), .monotonic).fibers.unpack()) |_| {
-            if (group.registerAwaiter(awaiter) and awaiter.cancel_protection.check() == .unblocked) {
-                // The awaiter already had an unacknowledged cancelation request before
-                // attempting to await a group, so propagate the cancelation to the group.
+        if (list.fibers.unpack()) |_| {
+            if (awaiter.cancel_protection.check() == .blocked) {
+                // Cancel protection is blocked (or cancel was already acknowledged): register
+                // uncancelably so `removeFiber` always wakes `awaiter` directly without
+                // deadlocking or letting external cancelation bypass cancel protection.
+                group.registerAwaiterUncancelable(awaiter);
+            } else if (group.registerAwaiter(awaiter)) {
+                // The awaiter already had an unacknowledged cancelation request BEFORE we armed
+                // `.group` (`requestCancel` already ran and saw `.nothing`). Disarm `.group`
+                // immediately and mark the awaiter uncancelable before propagating cancelation
+                // to the group's member fibers.
+                _ = awaiter.cancel_status.changeAwaiting(.group, .nothing);
+                awaiter.status = .{ .awaiting_group_uncancelable = group };
                 assert(!group.cancelLocked(ev, null));
             }
             return false;
@@ -1688,7 +1926,15 @@ const Group = struct {
     }
 
     fn cancel(group: Group, ev: *Evented, maybe_awaiter: ?*Fiber) bool {
+        const list_ptr = group.listPtr();
         group.lock(ev);
+        if (@atomicLoad(List, list_ptr, .monotonic).fibers == .all_ones) {
+            group.unlock(ev);
+            while (@atomicLoad(List, list_ptr, .acquire).fibers == .all_ones) {
+                std.atomic.spinLoopHint();
+            }
+            return true;
+        }
         defer group.unlock(ev);
         return group.cancelLocked(ev, maybe_awaiter);
     }
@@ -1699,18 +1945,20 @@ const Group = struct {
         const list = @atomicRmw(
             List,
             list_ptr,
-            .Add,
+            .Or,
             .{ .cancel_requested = true, .awaiter_delayed = false, .fibers = .null },
             .monotonic,
         );
-        assert(!list.cancel_requested);
+        if (list.cancel_requested) return false;
         if (list.fibers.unpack()) |head| {
             var maybe_fiber: ?*Fiber = head;
             while (maybe_fiber) |fiber| {
                 fiber.requestCancel(ev);
                 maybe_fiber = fiber.link.group.next;
             }
-            if (maybe_awaiter) |awaiter| _ = group.registerAwaiter(awaiter);
+            // Register uncancelably: the group is already being canceled, so arming `.group`
+            // on `awaiter` would allow an outer `requestCancel` to race on `awaiter.status`.
+            if (maybe_awaiter) |awaiter| group.registerAwaiterUncancelable(awaiter);
             return false;
         }
         @atomicStore(
@@ -1722,7 +1970,7 @@ const Group = struct {
         return if (maybe_awaiter) |_| true else list.awaiter_delayed;
     }
 
-    /// Assumes the mutex is held.
+    /// Assumes the mutex is held. Registers `awaiter` cancelably (arms `cancel_status.awaiting = .group`).
     fn registerAwaiter(group: Group, awaiter: *Fiber) bool {
         assert(awaiter.status.queue_next == null);
         awaiter.status = .{ .awaiting_group = group };
@@ -1736,15 +1984,28 @@ const Group = struct {
         return awaiter.cancel_status.changeAwaiting(.nothing, .group);
     }
 
+    /// Assumes the mutex is held. Registers `awaiter` without arming `cancel_status.awaiting = .group`.
+    fn registerAwaiterUncancelable(group: Group, awaiter: *Fiber) void {
+        assert(awaiter.status.queue_next == null);
+        awaiter.status = .{ .awaiting_group_uncancelable = group };
+        assert(@atomicRmw(
+            Awaiter,
+            group.awaiterPtr(),
+            .Add,
+            .{ .locked = false, .contended = false, .awaiter = .pack(awaiter) },
+            .monotonic,
+        ).awaiter == .null);
+    }
+
     const AsyncClosure = struct {
         evented: *Evented,
         group: Group,
         fiber: *Fiber,
         start: *const fn (context: *const anyopaque) void,
 
-        fn fromFiber(fiber: *Fiber) *Group.AsyncClosure {
+        fn fromFiber(fiber: *Fiber, allocation_size: usize) *Group.AsyncClosure {
             return @ptrFromInt(Fiber.max_context_align.max(.of(Group.AsyncClosure)).backward(
-                @intFromPtr(fiber.allocatedEnd()) - Fiber.max_context_size,
+                @intFromPtr(fiber.allocatedEnd(allocation_size)) - Fiber.max_context_size,
             ) - @sizeOf(Group.AsyncClosure));
         }
 
@@ -1823,7 +2084,7 @@ fn groupConcurrent(
         error.OutOfMemory => return error.ConcurrencyUnavailable,
     };
 
-    const closure: *Group.AsyncClosure = .fromFiber(fiber);
+    const closure: *Group.AsyncClosure = .fromFiber(fiber, ev.fiber_allocation_size);
     fiber.* = .{
         .required_align = {},
         .context = switch (builtin.cpu.arch) {
@@ -1880,6 +2141,9 @@ fn groupAwait(
     const ev: *Evented = @ptrCast(@alignCast(userdata));
     _ = initial_token;
     ev.yield(null, .{ .group_await = .{ .ptr = type_erased } });
+    // Honor `Io.Group.await` contract: once all members finish after cancel propagation,
+    // return `error.Canceled` if cancelation was requested on the awaiter.
+    return checkCancel(ev);
 }
 
 fn groupCancel(userdata: ?*anyopaque, type_erased: *Io.Group, initial_token: *anyopaque) void {
@@ -1959,46 +2223,71 @@ fn futexWait(
     var cancel_region: CancelRegion = .init();
     defer cancel_region.deinit();
     const thread = try cancel_region.awaitIoUring();
-    thread.enqueue().* = .{
-        .opcode = .FUTEX_WAIT,
-        .flags = if (timespec) |_| linux.IOSQE_IO_LINK else 0,
-        .ioprio = 0,
-        .fd = @bitCast(linux.FUTEX2_FLAGS{ .size = .U32, .private = true }),
-        .off = expected,
-        .addr = @intFromPtr(ptr),
-        .len = 0,
-        .rw_flags = 0,
-        .user_data = @intFromPtr(cancel_region.fiber),
-        .buf_index = 0,
-        .personality = 0,
-        .splice_fd_in = 0,
-        .addr3 = std.math.maxInt(u32),
-        .resv = 0,
-    };
-    if (timespec) |*timespec_ptr| thread.enqueue().* = .{
-        .opcode = .LINK_TIMEOUT,
-        .flags = linux.IOSQE_CQE_SKIP_SUCCESS,
-        .ioprio = 0,
-        .fd = 0,
-        .off = 0,
-        .addr = @intFromPtr(timespec_ptr),
-        .len = 1,
-        .rw_flags = timeout_flags | @as(u32, switch (clock) {
-            .real => linux.IORING_TIMEOUT_REALTIME,
-            else => 0,
-            .boot => linux.IORING_TIMEOUT_BOOTTIME,
-        }),
-        .user_data = @backingInt(Completion.Userdata.wakeup),
-        .buf_index = 0,
-        .personality = 0,
-        .splice_fd_in = 0,
-        .addr3 = 0,
-        .resv = 0,
-    };
+    if (timespec) |*timespec_ptr| {
+        const wait_sqe, const timeout_sqe = thread.enqueuePair();
+        wait_sqe.* = .{
+            .opcode = .FUTEX_WAIT,
+            .flags = linux.IOSQE_IO_LINK,
+            .ioprio = 0,
+            .fd = @bitCast(linux.FUTEX2_FLAGS{ .size = .U32, .private = true }),
+            .off = expected,
+            .addr = @intFromPtr(ptr),
+            .len = 0,
+            .rw_flags = 0,
+            .user_data = @intFromPtr(cancel_region.fiber),
+            .buf_index = 0,
+            .personality = 0,
+            .splice_fd_in = 0,
+            .addr3 = std.math.maxInt(u32),
+            .resv = 0,
+        };
+        timeout_sqe.* = .{
+            .opcode = .LINK_TIMEOUT,
+            .flags = linux.IOSQE_CQE_SKIP_SUCCESS,
+            .ioprio = 0,
+            .fd = 0,
+            .off = 0,
+            .addr = @intFromPtr(timespec_ptr),
+            .len = 1,
+            .rw_flags = timeout_flags | @as(u32, switch (clock) {
+                .real => linux.IORING_TIMEOUT_REALTIME,
+                else => 0,
+                .boot => linux.IORING_TIMEOUT_BOOTTIME,
+            }),
+            .user_data = @backingInt(Completion.Userdata.wakeup),
+            .buf_index = 0,
+            .personality = 0,
+            .splice_fd_in = 0,
+            .addr3 = 0,
+            .resv = 0,
+        };
+    } else {
+        thread.enqueue().* = .{
+            .opcode = .FUTEX_WAIT,
+            .flags = 0,
+            .ioprio = 0,
+            .fd = @bitCast(linux.FUTEX2_FLAGS{ .size = .U32, .private = true }),
+            .off = expected,
+            .addr = @intFromPtr(ptr),
+            .len = 0,
+            .rw_flags = 0,
+            .user_data = @intFromPtr(cancel_region.fiber),
+            .buf_index = 0,
+            .personality = 0,
+            .splice_fd_in = 0,
+            .addr3 = std.math.maxInt(u32),
+            .resv = 0,
+        };
+    }
     ev.yield(null, .nothing);
     switch (cancel_region.errno()) {
         .SUCCESS => {}, // notified by `wake()`
-        .INTR, .CANCELED => {}, // caller's responsibility to retry
+        .INTR => {}, // caller's responsibility to retry
+        .CANCELED => {
+            // Distinguishes fiber cancelation (returns `error.Canceled`) from
+            // `LINK_TIMEOUT` expiry (where `cancel_status.requested == false`).
+            try cancel_region.await(.nothing);
+        },
         .AGAIN => {}, // ptr.* != expect
         .INVAL => {}, // possibly timeout overflow
         .TIMEDOUT => unreachable,
@@ -2108,17 +2397,40 @@ fn operate(userdata: ?*anyopaque, operation: Io.Operation) Io.Cancelable!Io.Oper
         },
         .net_send => |o| .{
             .net_send = r: {
-                _ = o;
-                break :r .{ error.NetworkDown, 0 }; // TODO
+                const opt_err, const n = ev.netSend(&maybe_sync.cancel_region, o.socket_handle, o.messages, o.flags);
+                break :r .{
+                    if (opt_err) |err| switch (err) {
+                        error.Canceled => |e| return e,
+                        else => |e| e,
+                    } else null,
+                    n,
+                };
             },
         },
         .net_read => |o| .{
-            .net_read = r: {
-                _ = o;
-                break :r error.NetworkDown; // TODO
+            .net_read = ev.netRead(
+                &maybe_sync.cancel_region,
+                o.socket_handle,
+                o.data,
+                o.control,
+            ) catch |err| switch (err) {
+                error.Canceled => |e| return e,
+                else => |e| e,
             },
         },
-        .net_write => @panic("TODO implement net_write operation"),
+        .net_write => |o| .{
+            .net_write = ev.netWrite(
+                &maybe_sync.cancel_region,
+                o.socket_handle,
+                o.header,
+                o.data,
+                o.splat,
+                o.control,
+            ) catch |err| switch (err) {
+                error.Canceled => |e| return e,
+                else => |e| e,
+            },
+        },
     };
 }
 
@@ -2402,10 +2714,6 @@ fn batchDrainSubmitted(
                 return error.ConcurrencyUnavailable
             else
                 .{ .device_io_control = try ev.deviceIoControl(try maybe_sync.enterSync(ev), o) },
-            .net_accept => |o| {
-                _ = o;
-                @panic("TODO implement batchDrainSubmitted for net_receive");
-            },
             .net_receive => |o| {
                 _ = o;
                 @panic("TODO implement batchDrainSubmitted for net_receive");
@@ -2525,7 +2833,6 @@ fn batchDrainReady(batch: *Io.Batch) Io.Timeout.Error!void {
                     },
                 },
                 .device_io_control => unreachable,
-                .net_accept => @panic("TODO"),
                 .net_receive => @panic("TODO"),
                 .net_send => @panic("TODO"),
                 .net_read => @panic("TODO"),
@@ -4946,6 +5253,9 @@ fn now(userdata: ?*anyopaque, clock: Io.Clock) Io.Timestamp {
 fn sleep(userdata: ?*anyopaque, timeout: Io.Timeout) Io.Cancelable!void {
     const ev: *Evented = @ptrCast(@alignCast(userdata));
 
+    // Convert `.duration` to an absolute deadline before entering the retry loop so
+    // any spurious `.INTR` / stale `.CANCELED` retries against the remaining time
+    // rather than resetting the duration or returning prematurely.
     const timespec: linux.kernel_timespec, const clock: Io.Clock, const timeout_flags: u32 = timespec: switch (timeout) {
         .none => .{
             .{
@@ -4956,14 +5266,14 @@ fn sleep(userdata: ?*anyopaque, timeout: Io.Timeout) Io.Cancelable!void {
             linux.IORING_TIMEOUT_ABS,
         },
         .duration => |duration| {
-            const ns = duration.raw.toNanoseconds();
+            const deadline_ns = now(ev, duration.clock).addDuration(duration.raw).toNanoseconds();
             break :timespec .{
                 .{
-                    .sec = @intCast(@divFloor(ns, std.time.ns_per_s)),
-                    .nsec = @intCast(@mod(ns, std.time.ns_per_s)),
+                    .sec = @intCast(@divFloor(deadline_ns, std.time.ns_per_s)),
+                    .nsec = @intCast(@mod(deadline_ns, std.time.ns_per_s)),
                 },
                 duration.clock,
-                0,
+                linux.IORING_TIMEOUT_ABS,
             };
         },
         .deadline => |deadline| {
@@ -4980,32 +5290,40 @@ fn sleep(userdata: ?*anyopaque, timeout: Io.Timeout) Io.Cancelable!void {
     };
     var cancel_region: CancelRegion = .init();
     defer cancel_region.deinit();
-    const thread = try cancel_region.awaitIoUring();
-    thread.enqueue().* = .{
-        .opcode = .TIMEOUT,
-        .flags = 0,
-        .ioprio = 0,
-        .fd = 0,
-        .off = 0,
-        .addr = @intFromPtr(&timespec),
-        .len = 1,
-        .rw_flags = timeout_flags | @as(u32, switch (clock) {
-            .real => linux.IORING_TIMEOUT_REALTIME,
-            else => 0,
-            .boot => linux.IORING_TIMEOUT_BOOTTIME,
-        }),
-        .user_data = @intFromPtr(cancel_region.fiber),
-        .buf_index = 0,
-        .personality = 0,
-        .splice_fd_in = 0,
-        .addr3 = 0,
-        .resv = 0,
-    };
-    ev.yield(null, .nothing);
-    // Handles SUCCESS as well as clock not available and unexpected
-    // errors. The user had a chance to check clock resolution before
-    // getting here, which would have reported 0, making this a legal
-    // amount of time to sleep.
+    while (true) {
+        const thread = try cancel_region.awaitIoUring();
+        thread.enqueue().* = .{
+            .opcode = .TIMEOUT,
+            .flags = 0,
+            .ioprio = 0,
+            .fd = 0,
+            .off = 0,
+            .addr = @intFromPtr(&timespec),
+            .len = 1,
+            .rw_flags = timeout_flags | @as(u32, switch (clock) {
+                .real => linux.IORING_TIMEOUT_REALTIME,
+                else => 0,
+                .boot => linux.IORING_TIMEOUT_BOOTTIME,
+            }),
+            .user_data = @intFromPtr(cancel_region.fiber),
+            .buf_index = 0,
+            .personality = 0,
+            .splice_fd_in = 0,
+            .addr3 = 0,
+            .resv = 0,
+        };
+        ev.yield(null, .nothing);
+        switch (cancel_region.errno()) {
+            .INTR, .CANCELED => {
+                // Propagate `error.Canceled` if cancelation is active and unblocked;
+                // otherwise retry until the absolute deadline expires.
+                try cancel_region.await(.nothing);
+                continue;
+            },
+            // Handles SUCCESS / ETIME as well as clock-not-available errors.
+            else => return,
+        }
+    }
 }
 
 fn random(userdata: ?*anyopaque, buffer: []u8) void {
@@ -5050,28 +5368,125 @@ fn randomSecure(userdata: ?*anyopaque, buffer: []u8) Io.RandomSecureError!void {
     };
 }
 
-fn netListenIpUnavailable(
+fn netListenIp(
     userdata: ?*anyopaque,
     address: *const net.IpAddress,
     options: net.IpAddress.ListenOptions,
 ) net.IpAddress.ListenError!net.Socket {
     const ev: *Evented = @ptrCast(@alignCast(userdata));
-    _ = ev;
-    _ = address;
-    _ = options;
-    return error.NetworkDown;
+    const family = posixAddressFamily(address);
+    var maybe_sync: CancelRegion.Sync.Maybe = .{ .cancel_region = .init() };
+    defer maybe_sync.deinit(ev);
+
+    const socket_fd = try ev.socket(&maybe_sync.cancel_region, family, .{
+        .mode = options.mode,
+        .protocol = options.protocol,
+    });
+    errdefer ev.closeAsync(socket_fd);
+
+    if (options.reuse_address) {
+        try ev.setsockopt(&maybe_sync.cancel_region, socket_fd, linux.SOL.SOCKET, linux.SO.REUSEADDR, 1);
+        try ev.setsockopt(&maybe_sync.cancel_region, socket_fd, linux.SOL.SOCKET, linux.SO.REUSEPORT, 1);
+    }
+
+    var storage: PosixAddress = undefined;
+    var addr_len = addressToPosix(address, &storage);
+    try ev.bind(&maybe_sync.cancel_region, socket_fd, &storage.any, addr_len);
+    try ev.listen(&maybe_sync.cancel_region, socket_fd, options.kernel_backlog);
+    try ev.getsockname(try maybe_sync.enterSync(ev), socket_fd, &storage.any, &addr_len);
+    return .{ .handle = socket_fd, .address = addressFromPosix(&storage) };
 }
 
-fn netAcceptUnavailable(
+fn listen(
+    ev: *Evented,
+    cancel_region: *CancelRegion,
+    socket_fd: fd_t,
+    backlog: u31,
+) !void {
+    while (true) {
+        const thread = try cancel_region.awaitIoUring();
+        thread.enqueue().* = .{
+            .opcode = .LISTEN,
+            .flags = 0,
+            .ioprio = 0,
+            .fd = socket_fd,
+            .off = 0,
+            .addr = 0,
+            .len = backlog,
+            .rw_flags = 0,
+            .user_data = @intFromPtr(cancel_region.fiber),
+            .buf_index = 0,
+            .personality = 0,
+            .splice_fd_in = 0,
+            .addr3 = 0,
+            .resv = 0,
+        };
+        ev.yield(null, .nothing);
+        switch (cancel_region.errno()) {
+            .SUCCESS => return,
+            .INTR, .CANCELED => {},
+            .ADDRINUSE => return error.AddressInUse,
+            .BADF => |err| return errnoBug(err), // File descriptor used after closed.
+            .NOTSOCK => |err| return errnoBug(err),
+            .OPNOTSUPP => return error.SocketModeUnsupported,
+            else => |err| return unexpectedErrno(err),
+        }
+    }
+}
+
+fn netAccept(
     userdata: ?*anyopaque,
     listen_handle: net.Socket.Handle,
     options: net.Server.AcceptOptions,
 ) net.Server.AcceptError!net.Socket {
     const ev: *Evented = @ptrCast(@alignCast(userdata));
-    _ = ev;
-    _ = listen_handle;
     _ = options;
-    return error.NetworkDown;
+    var cancel_region: CancelRegion = .init();
+    defer cancel_region.deinit();
+
+    var storage: PosixAddress = undefined;
+    var addr_len: linux.socklen_t = @sizeOf(PosixAddress);
+    while (true) {
+        const thread = try cancel_region.awaitIoUring();
+        thread.enqueue().* = .{
+            .opcode = .ACCEPT,
+            .flags = 0,
+            .ioprio = 0,
+            .fd = listen_handle,
+            .off = @intFromPtr(&addr_len),
+            .addr = @intFromPtr(&storage.any),
+            .len = 0,
+            .rw_flags = linux.SOCK.CLOEXEC,
+            .user_data = @intFromPtr(cancel_region.fiber),
+            .buf_index = 0,
+            .personality = 0,
+            .splice_fd_in = 0,
+            .addr3 = 0,
+            .resv = 0,
+        };
+        ev.yield(null, .nothing);
+        const completion = cancel_region.completion();
+        switch (completion.errno()) {
+            .SUCCESS => return .{
+                .handle = completion.result,
+                .address = addressFromPosix(&storage),
+            },
+            .INTR, .CANCELED => {},
+            .AGAIN => return error.WouldBlock,
+            .BADF => |err| return errnoBug(err), // File descriptor used after closed.
+            .CONNABORTED => return error.ConnectionAborted,
+            .FAULT => |err| return errnoBug(err),
+            .INVAL => return error.SocketNotListening,
+            .NOTSOCK => |err| return errnoBug(err),
+            .MFILE => return error.ProcessFdQuotaExceeded,
+            .NFILE => return error.SystemFdQuotaExceeded,
+            .NOBUFS, .NOMEM => return error.SystemResources,
+            .OPNOTSUPP => |err| return errnoBug(err),
+            .PROTO => return error.ProtocolFailure,
+            .PERM => return error.BlockedByFirewall,
+            else => |err| return unexpectedErrno(err),
+        }
+    }
 }
 
 fn netBindIp(
@@ -5093,16 +5508,151 @@ fn netBindIp(
     return .{ .handle = socket_fd, .address = addressFromPosix(&storage) };
 }
 
-fn netConnectIpUnavailable(
+fn netConnectIp(
     userdata: ?*anyopaque,
     address: *const net.IpAddress,
     options: net.IpAddress.ConnectOptions,
 ) net.IpAddress.ConnectError!net.Socket {
     const ev: *Evented = @ptrCast(@alignCast(userdata));
-    _ = ev;
-    _ = address;
-    _ = options;
-    return error.NetworkDown;
+    const family = posixAddressFamily(address);
+    var maybe_sync: CancelRegion.Sync.Maybe = .{ .cancel_region = .init() };
+    defer maybe_sync.deinit(ev);
+
+    const socket_fd = try ev.socket(&maybe_sync.cancel_region, family, .{
+        .mode = options.mode,
+        .protocol = options.protocol,
+    });
+    errdefer ev.closeAsync(socket_fd);
+
+    var storage: PosixAddress = undefined;
+    var addr_len = addressToPosix(address, &storage);
+    try ev.connect(&maybe_sync.cancel_region, socket_fd, &storage.any, addr_len, options.timeout);
+    try ev.getsockname(try maybe_sync.enterSync(ev), socket_fd, &storage.any, &addr_len);
+    return .{ .handle = socket_fd, .address = addressFromPosix(&storage) };
+}
+
+fn connect(
+    ev: *Evented,
+    cancel_region: *CancelRegion,
+    socket_fd: fd_t,
+    addr: *const linux.sockaddr,
+    addr_len: linux.socklen_t,
+    timeout: Io.Timeout,
+) !void {
+    const timespec: ?linux.kernel_timespec, const clock: Io.Clock, const timeout_flags: u32 = switch (timeout) {
+        .none => .{ null, .awake, 0 },
+        .duration => |duration| blk: {
+            const ns = duration.raw.toNanoseconds();
+            break :blk .{
+                .{
+                    .sec = @intCast(@divFloor(ns, std.time.ns_per_s)),
+                    .nsec = @intCast(@mod(ns, std.time.ns_per_s)),
+                },
+                duration.clock,
+                0,
+            };
+        },
+        .deadline => |deadline| blk: {
+            const ns = deadline.raw.toNanoseconds();
+            break :blk .{
+                .{
+                    .sec = @intCast(@divFloor(ns, std.time.ns_per_s)),
+                    .nsec = @intCast(@mod(ns, std.time.ns_per_s)),
+                },
+                deadline.clock,
+                linux.IORING_TIMEOUT_ABS,
+            };
+        },
+    };
+    while (true) {
+        const thread = try cancel_region.awaitIoUring();
+        if (timespec) |*ts_ptr| {
+            const connect_sqe, const timeout_sqe = thread.enqueuePair();
+            connect_sqe.* = .{
+                .opcode = .CONNECT,
+                .flags = linux.IOSQE_IO_LINK,
+                .ioprio = 0,
+                .fd = socket_fd,
+                .off = addr_len,
+                .addr = @intFromPtr(addr),
+                .len = 0,
+                .rw_flags = 0,
+                .user_data = @intFromPtr(cancel_region.fiber),
+                .buf_index = 0,
+                .personality = 0,
+                .splice_fd_in = 0,
+                .addr3 = 0,
+                .resv = 0,
+            };
+            timeout_sqe.* = .{
+                .opcode = .LINK_TIMEOUT,
+                .flags = linux.IOSQE_CQE_SKIP_SUCCESS,
+                .ioprio = 0,
+                .fd = 0,
+                .off = 0,
+                .addr = @intFromPtr(ts_ptr),
+                .len = 1,
+                .rw_flags = timeout_flags | @as(u32, switch (clock) {
+                    .real => linux.IORING_TIMEOUT_REALTIME,
+                    else => 0,
+                    .boot => linux.IORING_TIMEOUT_BOOTTIME,
+                }),
+                .user_data = @backingInt(Completion.Userdata.wakeup),
+                .buf_index = 0,
+                .personality = 0,
+                .splice_fd_in = 0,
+                .addr3 = 0,
+                .resv = 0,
+            };
+        } else {
+            thread.enqueue().* = .{
+                .opcode = .CONNECT,
+                .flags = 0,
+                .ioprio = 0,
+                .fd = socket_fd,
+                .off = addr_len,
+                .addr = @intFromPtr(addr),
+                .len = 0,
+                .rw_flags = 0,
+                .user_data = @intFromPtr(cancel_region.fiber),
+                .buf_index = 0,
+                .personality = 0,
+                .splice_fd_in = 0,
+                .addr3 = 0,
+                .resv = 0,
+            };
+        }
+        ev.yield(null, .nothing);
+        switch (cancel_region.errno()) {
+            .SUCCESS => return,
+            .INTR => {},
+            .CANCELED => {
+                // Distinguish explicit fiber cancelation from linked timeout expiry.
+                try cancel_region.await(.nothing);
+                if (timespec != null) return error.Timeout;
+            },
+            .ADDRNOTAVAIL => return error.AddressUnavailable,
+            .AFNOSUPPORT => return error.AddressFamilyUnsupported,
+            .AGAIN, .INPROGRESS => return error.WouldBlock,
+            .ALREADY => return error.ConnectionPending,
+            .CONNREFUSED => return error.ConnectionRefused,
+            .CONNRESET => return error.ConnectionResetByPeer,
+            .HOSTUNREACH => return error.HostUnreachable,
+            .NETUNREACH => return error.NetworkUnreachable,
+            .TIMEDOUT => return error.Timeout,
+            .ACCES => return error.AccessDenied,
+            .NETDOWN => return error.NetworkDown,
+            .BADF => |err| return errnoBug(err),
+            .CONNABORTED => |err| return errnoBug(err),
+            .FAULT => |err| return errnoBug(err),
+            .ISCONN => |err| return errnoBug(err),
+            .NOENT => |err| return errnoBug(err),
+            .NOTSOCK => |err| return errnoBug(err),
+            .PERM => |err| return errnoBug(err),
+            .PROTOTYPE => |err| return errnoBug(err),
+            else => |err| return unexpectedErrno(err),
+        }
+    }
 }
 
 fn netListenUnixUnavailable(
@@ -5222,6 +5772,283 @@ fn netReceive(
             .TIMEDOUT => return .{ error.ConnectionTimedOut, message_i },
             .NETDOWN => return .{ error.NetworkDown, message_i },
             else => |err| return .{ unexpectedErrno(err), message_i },
+        }
+    }
+}
+
+fn netSend(
+    ev: *Evented,
+    cancel_region: *CancelRegion,
+    handle: net.Socket.Handle,
+    messages: []net.OutgoingMessage,
+    flags: net.SendFlags,
+) struct { ?net.Socket.SendError, usize } {
+    const msg_flags: u32 = linux.MSG.NOSIGNAL |
+        @as(u32, if (flags.confirm) linux.MSG.CONFIRM else 0) |
+        @as(u32, if (flags.dont_route) linux.MSG.DONTROUTE else 0) |
+        @as(u32, if (flags.eor) linux.MSG.EOR else 0) |
+        @as(u32, if (flags.oob) linux.MSG.OOB else 0) |
+        @as(u32, if (flags.fastopen) linux.MSG.FASTOPEN else 0);
+
+    var i: usize = 0;
+    while (i < messages.len) {
+        const message = &messages[i];
+        var storage: PosixAddress = undefined;
+        var iov: iovec_const = .{ .base = message.data_ptr, .len = message.data_len };
+        const msg: linux.msghdr_const = .{
+            .name = &storage.any,
+            .namelen = addressToPosix(message.address, &storage),
+            .iov = (&iov)[0..1],
+            .iovlen = 1,
+            .control = if (message.control.len == 0) null else @constCast(message.control.ptr),
+            .controllen = @intCast(message.control.len),
+            .flags = 0,
+        };
+        const thread = cancel_region.awaitIoUring() catch |err| return .{ err, i };
+        thread.enqueue().* = .{
+            .opcode = .SENDMSG,
+            .flags = 0,
+            .ioprio = 0,
+            .fd = handle,
+            .off = 0,
+            .addr = @intFromPtr(&msg),
+            .len = 1,
+            .rw_flags = msg_flags,
+            .user_data = @intFromPtr(cancel_region.fiber),
+            .buf_index = 0,
+            .personality = 0,
+            .splice_fd_in = 0,
+            .addr3 = 0,
+            .resv = 0,
+        };
+        ev.yield(null, .nothing);
+        const completion = cancel_region.completion();
+        switch (completion.errno()) {
+            .SUCCESS => {
+                message.data_len = @as(u32, @bitCast(completion.result));
+                i += 1;
+            },
+            .INTR, .CANCELED => {},
+            .ACCES => return .{ error.AccessDenied, i },
+            .AGAIN => return .{ errnoBug(.AGAIN), i },
+            .ALREADY => return .{ error.FastOpenAlreadyInProgress, i },
+            .CONNRESET => return .{ error.ConnectionResetByPeer, i },
+            .MSGSIZE => return .{ error.MessageOversize, i },
+            .NOBUFS, .NOMEM => return .{ error.SystemResources, i },
+            .PIPE => return .{ error.SocketUnconnected, i },
+            .AFNOSUPPORT => return .{ error.AddressFamilyUnsupported, i },
+            .HOSTUNREACH => return .{ error.HostUnreachable, i },
+            .NETUNREACH => return .{ error.NetworkUnreachable, i },
+            .NOTCONN => return .{ error.SocketUnconnected, i },
+            .TIMEDOUT => return .{ error.ConnectionTimedOut, i },
+            .NETDOWN => return .{ error.NetworkDown, i },
+            .CONNREFUSED => return .{ error.ConnectionRefused, i },
+            .BADF, .DESTADDRREQ, .FAULT, .INVAL, .ISCONN, .NOTSOCK, .OPNOTSUPP => |err| return .{ errnoBug(err), i },
+            else => |err| return .{ unexpectedErrno(err), i },
+        }
+    }
+    return .{ null, i };
+}
+
+fn netRead(
+    ev: *Evented,
+    cancel_region: *CancelRegion,
+    fd: net.Socket.Handle,
+    data: [][]u8,
+    control: []u8,
+) net.Stream.Reader.Error!net.Stream.ReadResult {
+    var iovecs_buffer: [max_iovecs_len]iovec = undefined;
+    var i: usize = 0;
+    for (data) |buf| {
+        if (iovecs_buffer.len - i == 0) break;
+        if (buf.len != 0) {
+            iovecs_buffer[i] = .{ .base = buf.ptr, .len = buf.len };
+            i += 1;
+        }
+    }
+    const dest = iovecs_buffer[0..i];
+    assert(dest[0].len > 0);
+
+    // Hot path: single contiguous buffer with no control data uses `.RECV` directly,
+    // avoiding `msghdr`/`iovec` marshaling overhead on every socket read.
+    const use_recv = control.len == 0 and dest.len == 1 and dest[0].len <= 0xfffff000;
+    while (true) {
+        var msg: linux.msghdr = undefined;
+        const thread = try cancel_region.awaitIoUring();
+        if (use_recv) {
+            thread.enqueue().* = .{
+                .opcode = .RECV,
+                .flags = 0,
+                .ioprio = 0,
+                .fd = fd,
+                .off = 0,
+                .addr = @intFromPtr(dest[0].base),
+                .len = @intCast(dest[0].len),
+                .rw_flags = 0,
+                .user_data = @intFromPtr(cancel_region.fiber),
+                .buf_index = 0,
+                .personality = 0,
+                .splice_fd_in = 0,
+                .addr3 = 0,
+                .resv = 0,
+            };
+        } else {
+            msg = .{
+                .name = null,
+                .namelen = 0,
+                .iov = dest.ptr,
+                .iovlen = @intCast(dest.len),
+                .control = if (control.len == 0) null else control.ptr,
+                .controllen = @intCast(control.len),
+                .flags = 0,
+            };
+            thread.enqueue().* = .{
+                .opcode = .RECVMSG,
+                .flags = 0,
+                .ioprio = 0,
+                .fd = fd,
+                .off = 0,
+                .addr = @intFromPtr(&msg),
+                .len = 1,
+                .rw_flags = linux.MSG.CMSG_CLOEXEC,
+                .user_data = @intFromPtr(cancel_region.fiber),
+                .buf_index = 0,
+                .personality = 0,
+                .splice_fd_in = 0,
+                .addr3 = 0,
+                .resv = 0,
+            };
+        }
+        ev.yield(null, .nothing);
+        const completion = cancel_region.completion();
+        switch (completion.errno()) {
+            .SUCCESS => return .{
+                .data_len = @as(u32, @bitCast(completion.result)),
+                .control_len = if (use_recv) 0 else @intCast(msg.controllen),
+                .control_truncated = if (use_recv) false else (msg.flags & linux.MSG.CTRUNC) != 0,
+            },
+            .INTR, .CANCELED => {},
+            .INVAL, .FAULT, .AGAIN, .BADF => |err| return errnoBug(err),
+            .NOBUFS, .NOMEM => return error.SystemResources,
+            .NOTCONN, .PIPE => return error.SocketUnconnected,
+            .CONNRESET => return error.ConnectionResetByPeer,
+            .TIMEDOUT => return error.ConnectionTimedOut,
+            .NETDOWN => return error.NetworkDown,
+            .ACCES => return error.AccessDenied,
+            else => |err| return unexpectedErrno(err),
+        }
+    }
+}
+
+fn netWrite(
+    ev: *Evented,
+    cancel_region: *CancelRegion,
+    fd: net.Socket.Handle,
+    header: []const u8,
+    data: []const []const u8,
+    splat: usize,
+    control: []const u8,
+) net.Stream.Writer.Error!usize {
+    var iovecs: [max_iovecs_len]iovec_const = undefined;
+    var iovlen: iovlen_t = 0;
+    addBuf(&iovecs, &iovlen, header);
+    var splat_backup_buffer: [splat_buffer_size]u8 = undefined;
+    if (data.len > 0) {
+        for (data[0 .. data.len - 1]) |bytes| addBuf(&iovecs, &iovlen, bytes);
+        const pattern = data[data.len - 1];
+
+        if (iovecs.len - iovlen != 0) switch (splat) {
+            0 => {},
+            1 => addBuf(&iovecs, &iovlen, pattern),
+            else => switch (pattern.len) {
+                0 => {},
+                1 => {
+                    const splat_buffer = &splat_backup_buffer;
+                    const memset_len = @min(splat_buffer.len, splat);
+                    const buf = splat_buffer[0..memset_len];
+                    @memset(buf, pattern[0]);
+                    addBuf(&iovecs, &iovlen, buf);
+                    var remaining_splat = splat - buf.len;
+                    while (remaining_splat > splat_buffer.len and iovecs.len - iovlen != 0) {
+                        assert(buf.len == splat_buffer.len);
+                        addBuf(&iovecs, &iovlen, splat_buffer);
+                        remaining_splat -= splat_buffer.len;
+                    }
+                    addBuf(&iovecs, &iovlen, splat_buffer[0..@min(remaining_splat, splat_buffer.len)]);
+                },
+                else => for (0..@min(splat, iovecs.len - iovlen)) |_| {
+                    addBuf(&iovecs, &iovlen, pattern);
+                },
+            },
+        };
+    }
+    if (iovlen == 0 and control.len == 0) return 0;
+
+    // Hot path: single contiguous payload with no control data uses `.SEND` directly,
+    // avoiding `msghdr`/`iovec` copies into the kernel on every response write.
+    const use_send = control.len == 0 and iovlen == 1 and iovecs[0].len <= 0xfffff000;
+    const msg: linux.msghdr_const = .{
+        .name = null,
+        .namelen = 0,
+        .iov = &iovecs,
+        .iovlen = iovlen,
+        .control = if (control.len == 0) null else @constCast(control.ptr),
+        .controllen = @intCast(control.len),
+        .flags = 0,
+    };
+    while (true) {
+        const thread = try cancel_region.awaitIoUring();
+        if (use_send) {
+            thread.enqueue().* = .{
+                .opcode = .SEND,
+                .flags = 0,
+                .ioprio = 0,
+                .fd = fd,
+                .off = 0,
+                .addr = @intFromPtr(iovecs[0].base),
+                .len = @intCast(iovecs[0].len),
+                .rw_flags = linux.MSG.NOSIGNAL,
+                .user_data = @intFromPtr(cancel_region.fiber),
+                .buf_index = 0,
+                .personality = 0,
+                .splice_fd_in = 0,
+                .addr3 = 0,
+                .resv = 0,
+            };
+        } else {
+            thread.enqueue().* = .{
+                .opcode = .SENDMSG,
+                .flags = 0,
+                .ioprio = 0,
+                .fd = fd,
+                .off = 0,
+                .addr = @intFromPtr(&msg),
+                .len = 1,
+                .rw_flags = linux.MSG.NOSIGNAL,
+                .user_data = @intFromPtr(cancel_region.fiber),
+                .buf_index = 0,
+                .personality = 0,
+                .splice_fd_in = 0,
+                .addr3 = 0,
+                .resv = 0,
+            };
+        }
+        ev.yield(null, .nothing);
+        const completion = cancel_region.completion();
+        switch (completion.errno()) {
+            .SUCCESS => return @as(u32, @bitCast(completion.result)),
+            .INTR, .CANCELED => {},
+            .ACCES, .AGAIN, .BADF, .DESTADDRREQ, .FAULT, .INVAL, .ISCONN, .MSGSIZE, .NOTSOCK, .OPNOTSUPP => |err| return errnoBug(err),
+            .ALREADY => return error.FastOpenAlreadyInProgress,
+            .CONNRESET => return error.ConnectionResetByPeer,
+            .NOBUFS, .NOMEM => return error.SystemResources,
+            .PIPE, .NOTCONN => return error.SocketUnconnected,
+            .AFNOSUPPORT => return error.AddressFamilyUnsupported,
+            .HOSTUNREACH => return error.HostUnreachable,
+            .NETUNREACH => return error.NetworkUnreachable,
+            .TIMEDOUT => return error.ConnectionTimedOut,
+            .NETDOWN => return error.NetworkDown,
+            else => |err| return unexpectedErrno(err),
         }
     }
 }
@@ -6174,4 +7001,7 @@ fn writeSync(sync: *CancelRegion.Sync, fd: fd_t, buffer: []const u8) File.Writer
 
 test {
     _ = Fiber.CancelProtection;
+    if (builtin.os.tag == .linux) {
+        _ = @import("Uring/test.zig");
+    }
 }

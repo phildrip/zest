@@ -317,7 +317,7 @@ def discover_tools(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def probe_uring_status(tools: dict[str, Any], cache_dir: Path, env: dict[str, str]) -> dict[str, Any]:
-    """Quick compile probe checking whether Zig 0.17's std.Io.Uring compiles on this toolchain."""
+    """Quick compile probe checking whether std.Io.Uring compiles on upstream Zig 0.17.1 vs Zest."""
     probe_dir = ensure_dir(cache_dir / "uring_probe")
     probe_src = probe_dir / "probe_uring.zig"
     probe_src.write_text(
@@ -329,32 +329,55 @@ def probe_uring_status(tools: dict[str, Any], cache_dir: Path, env: dict[str, st
         "    _ = u.io();\n"
         "}\n"
     )
-    argv = [
+
+    def run_probe(argv: list[str]) -> tuple[bool, str]:
+        proc, _ = run_cmd_timed(argv, env=env)
+        if proc.returncode == 0:
+            return True, "std.Io.Uring compiled cleanly"
+        first_err = ""
+        for line in proc.stderr.splitlines():
+            if "error:" in line:
+                first_err = line.strip()
+                break
+        # Strip any local prefix before lib/std/ so reports stay portable.
+        idx = first_err.find("lib/std/")
+        if idx != -1:
+            first_err = first_err[idx:]
+        return False, first_err or f"exit {proc.returncode}"
+
+    upstream_argv = [
         str(tools["upstream_zig"]),
         "build-exe",
         "-OReleaseFast",
         "--cache-dir",
-        str(probe_dir / "lcache"),
+        str(clean_dir(probe_dir / "lcache_upstream")),
         "--global-cache-dir",
         str(cache_dir / "zig_gcache"),
-        f"-femit-bin={probe_dir / 'probe_uring'}",
+        f"-femit-bin={probe_dir / 'probe_uring_upstream'}",
         str(probe_src),
     ]
-    proc, _ = run_cmd_timed(argv, env=env)
-    if proc.returncode == 0:
-        return {"compiles": True, "detail": "std.Io.Uring compiled cleanly"}
-    first_err = ""
-    for line in proc.stderr.splitlines():
-        if "error:" in line:
-            first_err = line.strip()
-            break
-    # Strip any local prefix before lib/std/ so reports stay portable.
-    idx = first_err.find("lib/std/")
-    if idx != -1:
-        first_err = first_err[idx:]
+    upstream_ok, upstream_detail = run_probe(upstream_argv)
+
+    zest_argv = [
+        str(tools["zest"]),
+        "build-exe",
+        "-OReleaseFast",
+        "-fno-llvm",
+        "--cache-dir",
+        str(clean_dir(probe_dir / "lcache_zest")),
+        "--global-cache-dir",
+        str(cache_dir / "zest_gcache"),
+    ]
+    if tools["zest_lib"] is not None:
+        zest_argv.extend(["--zig-lib-dir", str(tools["zest_lib"])])
+    zest_argv.extend([f"-femit-bin={probe_dir / 'probe_uring_zest'}", str(probe_src)])
+    zest_ok, zest_detail = run_probe(zest_argv)
+
     return {
-        "compiles": False,
-        "detail": first_err or f"exit {proc.returncode}",
+        "compiles": upstream_ok,
+        "detail": upstream_detail,
+        "zest_compiles": zest_ok,
+        "zest_detail": zest_detail,
     }
 
 
@@ -604,7 +627,7 @@ def build_all_and_time(
 
 def run_http_tier(
     lang: str,
-    server_bin: Path,
+    server_cmd: list[str],
     loadgen_bin: Path,
     conns: int,
     warmup_ms: int,
@@ -619,7 +642,7 @@ def run_http_tier(
     if lang == "go":
         srv_env["GOMAXPROCS"] = "4"
 
-    srv_argv = pin_argv(pin_info, "server_cores", [str(server_bin)])
+    srv_argv = pin_argv(pin_info, "server_cores", server_cmd)
     srv = subprocess.Popen(
         srv_argv,
         env=srv_env,
@@ -717,16 +740,23 @@ def run_http_suite(
     duration_ms = 2000 if quick else 5000
     work_n = 64
 
-    langs = ["zest", "zig", "rust", "go", "c"]
-    results: dict[str, dict[str, Any]] = {lang: {} for lang in langs}
+    server_configs = [
+        ("zest_uring", [str(bins["zest"]["server"]), "--mode", "uring"]),
+        ("zest_threaded", [str(bins["zest"]["server"]), "--mode", "threaded"]),
+        ("zig", [str(bins["zig"]["server"])]),
+        ("rust", [str(bins["rust"]["server"])]),
+        ("go", [str(bins["go"]["server"])]),
+        ("c", [str(bins["c"]["server"])]),
+    ]
+    results: dict[str, dict[str, Any]] = {key: {} for key, _ in server_configs}
     golden_checksum: str | None = None
 
     for conns in tiers:
-        for lang in langs:
-            print(f"  [HTTP] {lang:5s} C={conns:<4d} ({warmup_ms}ms warmup + {duration_ms}ms)...", flush=True)
+        for lang, server_cmd in server_configs:
+            print(f"  [HTTP] {lang:13s} C={conns:<4d} ({warmup_ms}ms warmup + {duration_ms}ms)...", flush=True)
             res = run_http_tier(
                 lang=lang,
-                server_bin=bins[lang]["server"],
+                server_cmd=server_cmd,
                 loadgen_bin=bins["loadgen"]["bin"],
                 conns=conns,
                 warmup_ms=warmup_ms,
@@ -777,6 +807,7 @@ def run_runtime_suite(
     runs = 2 if quick else 5
 
     configs = [
+        ("zest_uring", "Zest (std.Io.Uring 4W)", [str(bins["zest"]["runtime"]), "--mode", "uring"]),
         ("zest_threaded", "Zest (std.Io.Threaded)", [str(bins["zest"]["runtime"]), "--mode", "threaded"]),
         ("zest_simio", "Zest (std.zest.SimIo 1T)", [str(bins["zest"]["runtime"]), "--mode", "simio"]),
         ("zig_threaded", "Upstream Zig 0.17.1 (Threaded)", [str(bins["zig"]["runtime"])]),
@@ -875,14 +906,20 @@ def render_markdown(report: dict[str, Any]) -> str:
     else:
         lines.append("- **CPU Core Pinning:** Unavailable on this host (degraded gracefully without `taskset`).")
     if uring["compiles"]:
-        lines.append(f"- **`std.Io.Uring` Probe:** Available ({uring['detail']}).")
+        lines.append(f"- **`std.Io.Uring` Probe:** Available on both toolchains ({uring['detail']}).")
     else:
+        zest_status = (
+            "**Compiles & runs cleanly on Zest** (`std.Io.Uring` M:N Linux `io_uring` fiber runtime, 4 threads, 64 KiB stacks)"
+            if uring.get("zest_compiles")
+            else f"Zest probe: `{uring.get('zest_detail', 'unknown')}`"
+        )
         lines.append(
-            f"- **`std.Io.Uring` Probe:** **Does not compile in upstream Zig 0.17.1** "
-            f"(`{uring['detail']}`). Both Zest and Upstream Zig therefore benchmark the shipping "
-            f"`std.Io.Threaded` backend (1:1 OS threads for `concurrent` tasks, bounded 4-thread pool for `async` tasks). "
-            f"Part B additionally benchmarks Zest's `std.zest.SimIo` deterministic single-thread cooperative M:N fiber runtime "
-            f"(configured with `.schedule_strategy = .fifo`, 32 KiB heap fiber stacks, `guard_pages = false`, `measure_stack_watermark = false`, no cross-core synchronization)."
+            f"- **`std.Io.Uring` Probe:** **Does not compile in stock upstream Zig 0.17.1** "
+            f"(`{uring['detail']}`), so upstream Zig benchmarks its shipping `std.Io.Threaded` backend "
+            f"(1:1 OS threads for `concurrent` tasks, bounded 4-thread pool for `async`). "
+            f"{zest_status}; Zest benchmarks both `std.Io.Uring` and `std.Io.Threaded` head-to-head "
+            f"(plus `std.zest.SimIo` deterministic single-thread cooperative fibers in Part B, configured with "
+            f"`.schedule_strategy = .fifo`, 32 KiB stacks, `guard_pages = false`, `measure_stack_watermark = false`)."
         )
     lines.append("")
 
@@ -897,7 +934,8 @@ def render_markdown(report: dict[str, Any]) -> str:
         )
         lines.append("")
         lang_labels = [
-            ("zest", "Zest (`-fzest` + ZestSSA, `Threaded`)"),
+            ("zest_uring", "Zest (`-fzest` + ZestSSA, `Uring` 4W)"),
+            ("zest_threaded", "Zest (`-fzest` + ZestSSA, `Threaded`)"),
             ("zig", "Upstream Zig 0.17.1 (LLVM, `Threaded`)"),
             ("rust", "Rust (`tokio`, 4W `epoll`)"),
             ("go", "Go (`goroutines`, 4P `epoll`)"),
@@ -931,6 +969,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         lines.append("")
 
         rt_order = [
+            "zest_uring",
             "zest_threaded",
             "zest_simio",
             "zig_threaded",
@@ -1012,9 +1051,10 @@ def main() -> int:
     print("=== 5-Way Async Benchmark Suite ===", flush=True)
     print(f"CPU: {detect_cpu_model()} ({pin_info['ncpu']} cores) | Pinning: {pin_info['enabled']}", flush=True)
 
-    print("Probing std.Io.Uring availability on Zig 0.17.1...", flush=True)
+    print("Probing std.Io.Uring availability on Upstream Zig 0.17.1 vs Zest...", flush=True)
     uring_probe = probe_uring_status(tools, cache_dir, env)
-    print(f"  std.Io.Uring compiles: {uring_probe['compiles']} ({uring_probe['detail']})", flush=True)
+    print(f"  Upstream Zig 0.17.1 std.Io.Uring compiles: {uring_probe['compiles']} ({uring_probe['detail']})", flush=True)
+    print(f"  Zest std.Io.Uring compiles:                {uring_probe['zest_compiles']} ({uring_probe['zest_detail']})", flush=True)
 
     clean_build_runs = 1 if args.quick else 3
     print(f"Building all 5 languages + loadgen (clean build median of {clean_build_runs})...", flush=True)

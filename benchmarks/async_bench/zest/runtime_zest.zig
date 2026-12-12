@@ -1,7 +1,8 @@
 //! Zest in-process async runtime benchmark harness.
 //!
-//! Drives the `-fzest`-verified `runtime_core.zest` workloads on either:
+//! Drives the `-fzest`-verified `runtime_core.zest` workloads on:
 //!   - `--mode threaded`: `std.Io.Threaded` (4-thread pool, `async_limit = .limited(3)`)
+//!   - `--mode uring`: Zest's hardened `std.Io.Uring` M:N Linux `io_uring` fiber runtime (4 threads)
 //!   - `--mode simio`: `std.zest.SimIo` (deterministic single-thread cooperative fibers)
 
 const std = @import("std");
@@ -10,6 +11,7 @@ const core = @import("runtime_core");
 
 const Mode = enum {
     threaded,
+    uring,
     simio,
 };
 
@@ -80,6 +82,8 @@ pub fn main(init: std.process.Init) !void {
             const val = args_it.next() orelse return error.InvalidArgs;
             if (std.mem.eql(u8, val, "threaded")) {
                 mode = .threaded;
+            } else if (std.mem.eql(u8, val, "uring")) {
+                mode = .uring;
             } else if (std.mem.eql(u8, val, "simio")) {
                 mode = .simio;
             } else {
@@ -120,6 +124,28 @@ pub fn main(init: std.process.Init) !void {
             }
             if (workload == .all or workload == .mutex_cancel_race) {
                 try runWorkload("mutex_cancel_race", core.race_total_ops, timer_io, timer_io, core.runMutexCancelRace);
+            }
+        },
+        .uring => {
+            if (builtin.os.tag != .linux) return error.UnsupportedOs;
+            var uring: std.Io.Uring = undefined;
+            try uring.init(alloc, .{
+                .backing_allocator_needs_mutex = false,
+                .thread_limit = 3,
+                .stack_size = 64 * 1024,
+                .log2_ring_entries = 10,
+            });
+            defer uring.deinit();
+            const uring_io = uring.io();
+
+            if (workload == .all or workload == .fanout_fanin) {
+                try runWorkload("fanout_fanin", core.fanout_total_ops, timer_io, uring_io, core.runFanoutFanin);
+            }
+            if (workload == .all or workload == .channel_ring) {
+                try runWorkload("channel_ring", core.ring_total_ops, timer_io, uring_io, core.runChannelRing);
+            }
+            if (workload == .all or workload == .mutex_cancel_race) {
+                try runWorkload("mutex_cancel_race", core.race_total_ops, timer_io, uring_io, core.runMutexCancelRace);
             }
         },
         .simio => {
