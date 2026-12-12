@@ -1,0 +1,116 @@
+//! Core Zest (`.zest`) HTTP/1.1 keep-alive framing, deterministic work kernel,
+//! and fixed-format response builder.
+//!
+//! Verified under `-fzest` with zero raw pointers, zero `undefined` buffers,
+//! and bounds-checked slice operations.
+
+const std = @import("std");
+
+pub const response_prefix = "HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: keep-alive\r\n\r\n";
+pub const response_len: usize = response_prefix.len + 16;
+
+const request_prefix = "GET /work?n=";
+const http_suffix = " HTTP/1.1\r\n";
+const hex_digits = "0123456789abcdef";
+
+pub const ParseResult = union(enum) {
+    incomplete,
+    invalid,
+    ok: struct {
+        n: u32,
+        consumed: usize,
+    },
+};
+
+/// Finds the first `\r\n\r\n` header terminator in `buf` and returns the end
+/// offset (immediately after the terminator), or `null` if incomplete.
+fn findHeaderEnd(buf: []const u8) ?usize {
+    if (buf.len < 4) return null;
+    var i: usize = 0;
+    const limit = buf.len - 3;
+    while (i < limit) : (i += 1) {
+        if (buf[i] == '\r' and buf[i + 1] == '\n' and buf[i + 2] == '\r' and buf[i + 3] == '\n') {
+            return i + 4;
+        }
+    }
+    return null;
+}
+
+/// Parses one minimal HTTP/1.1 `GET /work?n=<u32> HTTP/1.1\r\n...\r\n\r\n`
+/// request from the front of `buf`.
+pub fn parseRequest(buf: []const u8) ParseResult {
+    const header_end = findHeaderEnd(buf) orelse return .incomplete;
+    if (header_end < request_prefix.len + 1 + http_suffix.len) return .invalid;
+
+    // Verify `GET /work?n=` prefix.
+    var p: usize = 0;
+    while (p < request_prefix.len) : (p += 1) {
+        if (buf[p] != request_prefix[p]) return .invalid;
+    }
+
+    // Parse decimal `n` up to space.
+    var n: u32 = 0;
+    var digits: usize = 0;
+    while (p < header_end) : (p += 1) {
+        const ch = buf[p];
+        if (ch == ' ') break;
+        if (ch < '0' or ch > '9') return .invalid;
+        const d: u32 = @intCast(ch - '0');
+        const mul_res = @mulWithOverflow(n, @as(u32, 10));
+        if (mul_res[1] != 0) return .invalid;
+        const add_res = @addWithOverflow(mul_res[0], d);
+        if (add_res[1] != 0) return .invalid;
+        n = add_res[0];
+        digits += 1;
+    }
+    if (digits == 0) return .invalid;
+
+    // Verify ` HTTP/1.1\r\n`.
+    if (p + http_suffix.len > header_end) return .invalid;
+    var s: usize = 0;
+    while (s < http_suffix.len) : (s += 1) {
+        if (buf[p + s] != http_suffix[s]) return .invalid;
+    }
+
+    return .{ .ok = .{
+        .n = n,
+        .consumed = header_end,
+    } };
+}
+
+/// Deterministic FNV-1a-style 64-bit work kernel matching Zig, Rust, Go, and C
+/// bit-for-bit. `noinline` prevents cross-module constant folding when called
+/// with dynamic request parameters.
+pub noinline fn computeWork(n: u32) u64 {
+    var h: u64 = 0xcbf29ce484222325;
+    var i: u64 = 0;
+    const limit: u64 = n;
+    while (i < limit) : (i += 1) {
+        h = (h ^ (i *% 0x9e3779b97f4a7c15 +% 0x517cc1b727220a95)) *% 0x100000001b3;
+    }
+    return h;
+}
+
+/// Formats the exact 79-byte HTTP/1.1 keep-alive response into `out`.
+pub fn formatResponse(checksum: u64, out: *[response_len]u8) void {
+    var i: usize = 0;
+    while (i < response_prefix.len) : (i += 1) {
+        out[i] = response_prefix[i];
+    }
+    var shift: u6 = 60;
+    var d: usize = 0;
+    while (d < 16) : (d += 1) {
+        const nibble: usize = @intCast((checksum >> shift) & 0x0f);
+        out[response_prefix.len + d] = hex_digits[nibble];
+        if (d < 15) {
+            shift -= 4;
+        }
+    }
+}
+
+/// Processes a single parsed request parameter `n` into a formatted 79-byte
+/// response buffer.
+pub fn handleWorkRequest(n: u32, out: *[response_len]u8) void {
+    const checksum = computeWork(n);
+    formatResponse(checksum, out);
+}

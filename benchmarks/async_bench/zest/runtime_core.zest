@@ -1,0 +1,240 @@
+//! Core Zest (`.zest`) in-process async runtime micro-benchmark suite.
+//!
+//! Verified under `-fzest` using affine structured concurrency (`TaskGroup`),
+//! bounded Send-safe channels (`Channel`), data-owning fiber-yielding locks
+//! (`AsyncMutex`), and structured cancellation races (`selectFirst`).
+//!
+//! Every workload is generic over `std.Io` and executes identically on both
+//! `std.Io.Threaded` (OS threads) and `std.zest.SimIo` (deterministic M:N fibers).
+
+const std = @import("std");
+
+pub const fanout_batches: u64 = 50;
+pub const fanout_tasks_per_batch: u64 = 1000;
+pub const fanout_total_ops: u64 = fanout_batches * fanout_tasks_per_batch;
+
+pub const ring_size: usize = 64;
+pub const ring_chan_cap: usize = 16;
+pub const ring_in_flight: u64 = 8;
+pub const ring_hops_per_token: u64 = 25000;
+pub const ring_total_ops: u64 = ring_in_flight * ring_hops_per_token;
+
+pub const race_tasks: u64 = 64;
+pub const race_rounds: u64 = 100;
+pub const race_total_ops: u64 = race_tasks * race_rounds;
+
+/// Deterministic per-task hash for Workload 1 (`fanout_fanin`).
+noinline fn taskHash(batch: u64, idx: u64) u64 {
+    var h: u64 = 0xcbf29ce484222325 ^ (batch *% 0x9e3779b97f4a7c15) ^ idx;
+    var r: u64 = 0;
+    while (r < 8) : (r += 1) {
+        h = (h ^ (r +% idx)) *% 0x100000001b3;
+    }
+    return h;
+}
+
+fn fanoutWorker(batch: u64, idx: u64, acc: *std.atomic.Value(u64)) void {
+    const h = taskHash(batch, idx);
+    _ = acc.fetchAdd(h, .monotonic);
+}
+
+/// Workload 1: 50 batches x 1,000 structured tasks spawned via `TaskGroup.async`.
+pub fn runFanoutFanin(io: std.Io) std.Io.Cancelable!u64 {
+    var total_checksum: u64 = 0;
+    var batch: u64 = 0;
+    while (batch < fanout_batches) : (batch += 1) {
+        var batch_acc: std.atomic.Value(u64) = .init(0);
+        {
+            var group = std.zest.TaskGroup.init();
+            defer group.cancel(io);
+            var idx: u64 = 0;
+            while (idx < fanout_tasks_per_batch) : (idx += 1) {
+                group.async(io, fanoutWorker, .{ batch, idx, &batch_acc });
+            }
+            try group.await(io);
+        }
+        total_checksum +%= batch_acc.load(.acquire);
+    }
+    return total_checksum;
+}
+
+pub const RingToken = struct {
+    remaining: u64 = 0,
+    value: u64 = 0,
+};
+
+fn ringWorker(
+    io: std.Io,
+    node_id: usize,
+    recv_count: u64,
+    rx: *std.zest.Channel(RingToken),
+    tx: *std.zest.Channel(RingToken),
+    checksum: *std.atomic.Value(u64),
+) std.Io.Cancelable!void {
+    const id_u64: u64 = @intCast(node_id);
+    var count: u64 = 0;
+    while (count < recv_count) : (count += 1) {
+        const tok = rx.getOne(io) catch |err| switch (err) {
+            error.Closed => return,
+            error.Canceled => return error.Canceled,
+        };
+        if (tok.remaining == 0) {
+            _ = checksum.fetchAdd(tok.value, .monotonic);
+        } else {
+            const next_val = (tok.value ^ (id_u64 +% tok.remaining)) *% 0x100000001b3;
+            tx.putOne(io, .{
+                .remaining = tok.remaining - 1,
+                .value = next_val,
+            }) catch |err| switch (err) {
+                error.Closed => return,
+                error.Canceled => return error.Canceled,
+            };
+        }
+    }
+}
+
+const half_ring: usize = ring_size / 2;
+
+fn initHalfChans(backing: *[half_ring][ring_chan_cap]RingToken) [half_ring]std.zest.Channel(RingToken) {
+    const C = std.zest.Channel(RingToken);
+    return .{
+        C.init(&backing[0]),  C.init(&backing[1]),  C.init(&backing[2]),  C.init(&backing[3]),
+        C.init(&backing[4]),  C.init(&backing[5]),  C.init(&backing[6]),  C.init(&backing[7]),
+        C.init(&backing[8]),  C.init(&backing[9]),  C.init(&backing[10]), C.init(&backing[11]),
+        C.init(&backing[12]), C.init(&backing[13]), C.init(&backing[14]), C.init(&backing[15]),
+        C.init(&backing[16]), C.init(&backing[17]), C.init(&backing[18]), C.init(&backing[19]),
+        C.init(&backing[20]), C.init(&backing[21]), C.init(&backing[22]), C.init(&backing[23]),
+        C.init(&backing[24]), C.init(&backing[25]), C.init(&backing[26]), C.init(&backing[27]),
+        C.init(&backing[28]), C.init(&backing[29]), C.init(&backing[30]), C.init(&backing[31]),
+    };
+}
+
+/// Workload 2: 64 concurrent tasks in a bounded channel ring (cap 16), 200,000 hops.
+/// Splits channels into even/odd arrays so every task's `(rx, tx)` pair borrows from
+/// provably disjoint stack containers under Core Zest's static alias checker.
+pub fn runChannelRing(io: std.Io) (std.Io.ConcurrentError || std.Io.Cancelable)!u64 {
+    var even_backing: [half_ring][ring_chan_cap]RingToken = @splat(@splat(.{}));
+    var odd_backing: [half_ring][ring_chan_cap]RingToken = @splat(@splat(.{}));
+    var even_chans = initHalfChans(&even_backing);
+    var odd_chans = initHalfChans(&odd_backing);
+
+    var checksum: std.atomic.Value(u64) = .init(0);
+    const full_laps: u64 = ring_hops_per_token / ring_size;
+    const final_node: usize = @intCast(ring_hops_per_token % ring_size);
+
+    // Pre-seed initial tokens into node 0 before spawning tasks (ring_in_flight <= ring_chan_cap
+    // guarantees non-blocking insertion with zero borrow conflict against the TaskGroup).
+    var k: u64 = 0;
+    while (k < ring_in_flight) : (k += 1) {
+        even_chans[0].putOne(io, .{
+            .remaining = ring_hops_per_token,
+            .value = 0xcbf29ce484222325 ^ (k + 1),
+        }) catch |err| switch (err) {
+            error.Closed => break,
+            error.Canceled => return error.Canceled,
+        };
+    }
+
+    {
+        var group = std.zest.TaskGroup.init();
+        defer group.cancel(io);
+
+        var pair: usize = 0;
+        while (pair < half_ring) : (pair += 1) {
+            const even_node = pair * 2;
+            const odd_node = even_node + 1;
+            const next_pair = (pair + 1) % half_ring;
+
+            const even_extra: u64 = if (even_node <= final_node) 1 else 0;
+            try group.concurrent(io, ringWorker, .{
+                io,
+                even_node,
+                ring_in_flight * (full_laps + even_extra),
+                &even_chans[pair],
+                &odd_chans[pair],
+                &checksum,
+            });
+
+            const odd_extra: u64 = if (odd_node <= final_node) 1 else 0;
+            try group.concurrent(io, ringWorker, .{
+                io,
+                odd_node,
+                ring_in_flight * (full_laps + odd_extra),
+                &odd_chans[pair],
+                &even_chans[next_pair],
+                &checksum,
+            });
+        }
+
+        try group.await(io);
+    }
+
+    return checksum.load(.acquire);
+}
+
+const SharedState = struct {
+    ops: u64 = 0,
+    checksum: u64 = 0,
+};
+
+fn addSharedState(state: *SharedState, val: u64) void {
+    state.ops += 1;
+    state.checksum +%= val;
+}
+
+fn readSharedState(state: *SharedState) SharedState {
+    return state.*;
+}
+
+noinline fn fastRaceWork(task_id: u64, round: u64) u64 {
+    var h: u64 = 0xcbf29ce484222325 ^ (task_id *% 0x9e3779b97f4a7c15) ^ round;
+    var i: u64 = 0;
+    while (i < 16) : (i += 1) {
+        h = (h ^ (i +% round)) *% 0x100000001b3;
+    }
+    return h;
+}
+
+fn slowCancelBranch(io: std.Io) std.Io.Cancelable!u64 {
+    try io.sleep(.fromSeconds(10), .awake);
+    return 0;
+}
+
+fn raceWorker(
+    io: std.Io,
+    mu: *std.zest.AsyncMutex(SharedState),
+    task_id: u64,
+) std.Io.Cancelable!void {
+    var r: u64 = 0;
+    while (r < race_rounds) : (r += 1) {
+        const winner = std.zest.selectFirst(io, .{
+            .fast = .{ fastRaceWork, .{ task_id, r } },
+            .slow = .{ slowCancelBranch, .{io} },
+        }) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            error.ConcurrencyUnavailable => return error.Canceled,
+        };
+        const val: u64 = switch (winner) {
+            .fast => |v| v,
+            .slow => 0,
+        };
+        try mu.withLock(io, addSharedState, val);
+    }
+}
+
+/// Workload 3: 64 concurrent tasks racing `selectFirst` (fast vs 10s cancelable
+/// branch) and updating shared state under `AsyncMutex`.
+pub fn runMutexCancelRace(io: std.Io) (std.Io.ConcurrentError || std.Io.Cancelable)!u64 {
+    var mu = std.zest.AsyncMutex(SharedState).init(.{});
+    {
+        var group = std.zest.TaskGroup.init();
+        defer group.cancel(io);
+        var t: u64 = 0;
+        while (t < race_tasks) : (t += 1) {
+            try group.concurrent(io, raceWorker, .{ io, &mu, t });
+        }
+        try group.await(io);
+    }
+    const final_state = try mu.withLock(io, readSharedState, {});
+    return final_state.checksum ^ (final_state.ops *% 0x9e3779b97f4a7c15);
+}
