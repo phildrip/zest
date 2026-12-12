@@ -19,7 +19,7 @@ Scientifically controlled, bit-exact 5-way async comparison:
 - **100% checksum verification:** Every HTTP response is verified byte-for-byte against the golden hash (`128a00e861ad1465`), and every in-process runtime workload verifies bit-exact `u64` checksum parity across all 5 languages (hard-failing on any mismatch or dropped response).
 - **Exact peak RSS (`VmHWM`):** Server peak RSS is read from `/proc/<pid>/status` (`VmHWM`) before shutdown; in-process runtime binaries read `/proc/self/status` (`VmHWM`) after stopping the workload timer so Linux `fork()` parent-process RSS floors never contaminate measurements.
 - **Warm toolchain caches:** Clean local build times warm compiler/stdlib/crate caches once, then time clean project builds (median of 3 runs).
-- **Honest `std.Io.Uring` status on Upstream Zig 0.17.1 vs Zest:** Stock upstream Zig `0.17.1` ships a broken `std.Io.Uring` implementation that fails to compile (`lib/std/Io/Uring.zig:2405:14: error: enum '@typeInfo(Io.Operation).@"union".tag_type.?' has no member named 'net_accept'`), so upstream Zig benchmarks its shipping `std.Io.Threaded` backend (using `std.heap.smp_allocator`, bounded 4-thread pool for `async`, 1:1 OS threads with 64 KiB stacks for `concurrent`). Zest fixes and hardens `std.Io.Uring` (full `io_uring` TCP/UDP networking, configurable fiber stack budgets, cancellation/group/idle-context safety fixes) and benchmarks **both** `std.Io.Uring` (4 OS threads, 64 KiB fiber stacks, `log2_ring_entries = 11` for HTTP / `10` for runtime) and `std.Io.Threaded` head-to-head — plus `std.zest.SimIo` deterministic single-thread cooperative M:N fibers in Part B (`.schedule_strategy = .fifo`, 32 KiB stacks, `guard_pages = false`, `measure_stack_watermark = false`, no cross-core sync).
+- **Honest `std.Io.Uring` status on Upstream Zig 0.17.1 vs Zest:** Stock upstream Zig `0.17.1` ships a broken `std.Io.Uring` implementation that fails to compile (`lib/std/Io/Uring.zig:2405:14: error: enum '@typeInfo(Io.Operation).@"union".tag_type.?' has no member named 'net_accept'`), so upstream Zig benchmarks its shipping `std.Io.Threaded` backend (using `std.heap.smp_allocator`, bounded 4-thread pool for `async`, 1:1 OS threads with 64 KiB stacks for `concurrent`). Zest fixes, hardens, and data-orients `std.Io.Uring` (full `io_uring` TCP/UDP networking, top-of-allocation `Fiber` headers with inline `Completion`, hot/cold `operate`/`netRead`/`netWrite`/`SwitchMessage` stack-frame splits, lock-free per-worker `runnext` + 512-slot `runq` work-stealing + 64-hop fair poller cadence, thread-local fiber freelists, and a sharded userspace fiber futex table) and benchmarks **both** `std.Io.Uring` (4 OS threads, 16 KiB usable fiber stacks with apples-to-apples 4096-byte per-connection `read_buf`, `log2_ring_entries = 11` for HTTP / `10` for runtime) and `std.Io.Threaded` head-to-head — plus `std.zest.SimIo` deterministic single-thread cooperative M:N fibers in Part B (`.schedule_strategy = .fifo`, 32 KiB stacks, `guard_pages = false`, `measure_stack_watermark = false`, no cross-core sync).
 
 ## Quick Reproduction
 
@@ -69,39 +69,39 @@ Supported flags: `--zest`, `--zest-lib`, `--upstream-zig`, `--rustc`, `--cargo`,
 
 | Language / Runtime | Throughput (req/s) | p50 (µs) | p99 (µs) | p99.9 (µs) | Peak RSS `VmHWM` (MiB) | Checksum |
 |---|---:|---:|---:|---:|---:|---|
-| Zest (`-fzest` + ZestSSA, `Uring` 4W) | 308,284 | 159 | 832 | 3,392 | 4.09 | `128a00e861ad1465` |
-| Zest (`-fzest` + ZestSSA, `Threaded`) | 290,057 | 176 | 696 | 3,392 | 18.28 | `128a00e861ad1465` |
-| Upstream Zig 0.17.1 (LLVM, `Threaded`) | 305,045 | 173 | 648 | 3,136 | 17.41 | `128a00e861ad1465` |
-| Rust (`tokio`, 4W `epoll`) | 298,208 | 170 | 648 | 3,264 | 3.59 | `128a00e861ad1465` |
-| Go (`goroutines`, 4P `epoll`) | 272,158 | 178 | 1,936 | 3,648 | 5.26 | `128a00e861ad1465` |
-| Pure C (4W `epoll` `SO_REUSEPORT`) | 319,791 | 152 | 696 | 3,392 | 2.29 | `128a00e861ad1465` |
+| Zest (`-fzest` + ZestSSA, `Uring` 4W) | 310,320 | 157 | 728 | 3,424 | 4.15 | `128a00e861ad1465` |
+| Zest (`-fzest` + ZestSSA, `Threaded`) | 289,756 | 176 | 704 | 3,392 | 18.30 | `128a00e861ad1465` |
+| Upstream Zig 0.17.1 (LLVM, `Threaded`) | 307,617 | 172 | 640 | 3,136 | 17.41 | `128a00e861ad1465` |
+| Rust (`tokio`, 4W `epoll`) | 314,076 | 163 | 632 | 3,200 | 3.66 | `128a00e861ad1465` |
+| Go (`goroutines`, 4P `epoll`) | 279,898 | 177 | 1,456 | 3,584 | 5.21 | `128a00e861ad1465` |
+| Pure C (4W `epoll` `SO_REUSEPORT`) | 324,380 | 151 | 664 | 3,392 | 2.29 | `128a00e861ad1465` |
 
 #### Concurrency C = 512
 
 | Language / Runtime | Throughput (req/s) | p50 (µs) | p99 (µs) | p99.9 (µs) | Peak RSS `VmHWM` (MiB) | Checksum |
 |---|---:|---:|---:|---:|---:|---|
-| Zest (`-fzest` + ZestSSA, `Uring` 4W) | 301,666 | 1,568 | 5,376 | 6,272 | 11.09 | `128a00e861ad1465` |
-| Zest (`-fzest` + ZestSSA, `Threaded`) | 266,667 | 1,856 | 5,568 | 6,592 | 135.59 | `128a00e861ad1465` |
-| Upstream Zig 0.17.1 (LLVM, `Threaded`) | 269,228 | 1,840 | 5,440 | 6,528 | 134.71 | `128a00e861ad1465` |
-| Rust (`tokio`, 4W `epoll`) | 311,067 | 1,520 | 5,376 | 6,976 | 5.70 | `128a00e861ad1465` |
-| Go (`goroutines`, 4P `epoll`) | 284,847 | 1,616 | 5,696 | 7,552 | 8.54 | `128a00e861ad1465` |
-| Pure C (4W `epoll` `SO_REUSEPORT`) | 296,902 | 1,488 | 5,504 | 7,232 | 5.56 | `128a00e861ad1465` |
+| Zest (`-fzest` + ZestSSA, `Uring` 4W) | 295,801 | 1,600 | 5,440 | 6,400 | 9.17 | `128a00e861ad1465` |
+| Zest (`-fzest` + ZestSSA, `Threaded`) | 246,700 | 1,968 | 5,888 | 7,040 | 135.60 | `128a00e861ad1465` |
+| Upstream Zig 0.17.1 (LLVM, `Threaded`) | 269,441 | 1,840 | 5,504 | 6,656 | 134.72 | `128a00e861ad1465` |
+| Rust (`tokio`, 4W `epoll`) | 309,201 | 1,520 | 5,440 | 7,232 | 5.83 | `128a00e861ad1465` |
+| Go (`goroutines`, 4P `epoll`) | 295,759 | 1,568 | 5,504 | 7,040 | 8.59 | `128a00e861ad1465` |
+| Pure C (4W `epoll` `SO_REUSEPORT`) | 303,373 | 1,472 | 5,440 | 7,296 | 5.54 | `128a00e861ad1465` |
 
 #### Concurrency C = 2048
 
 | Language / Runtime | Throughput (req/s) | p50 (µs) | p99 (µs) | p99.9 (µs) | Peak RSS `VmHWM` (MiB) | Checksum |
 |---|---:|---:|---:|---:|---:|---|
-| Zest (`-fzest` + ZestSSA, `Uring` 4W) | 254,330 | 7,872 | 17,920 | 26,624 | 35.09 | `128a00e861ad1465` |
-| Zest (`-fzest` + ZestSSA, `Threaded`) | 213,705 | 9,472 | 14,080 | 16,384 | 537.77 | `128a00e861ad1465` |
-| Upstream Zig 0.17.1 (LLVM, `Threaded`) | 217,513 | 9,344 | 13,824 | 15,360 | 536.91 | `128a00e861ad1465` |
-| Rust (`tokio`, 4W `epoll`) | 266,809 | 7,552 | 16,640 | 25,856 | 12.88 | `128a00e861ad1465` |
-| Go (`goroutines`, 4P `epoll`) | 233,205 | 8,576 | 14,976 | 19,456 | 20.35 | `128a00e861ad1465` |
-| Pure C (4W `epoll` `SO_REUSEPORT`) | 274,193 | 7,104 | 14,720 | 17,920 | 17.56 | `128a00e861ad1465` |
+| Zest (`-fzest` + ZestSSA, `Uring` 4W) | 251,710 | 8,128 | 13,440 | 18,944 | 23.94 | `128a00e861ad1465` |
+| Zest (`-fzest` + ZestSSA, `Threaded`) | 210,373 | 9,728 | 14,208 | 15,744 | 537.79 | `128a00e861ad1465` |
+| Upstream Zig 0.17.1 (LLVM, `Threaded`) | 218,903 | 9,216 | 14,208 | 18,176 | 536.84 | `128a00e861ad1465` |
+| Rust (`tokio`, 4W `epoll`) | 270,441 | 7,488 | 15,616 | 24,064 | 13.03 | `128a00e861ad1465` |
+| Go (`goroutines`, 4P `epoll`) | 239,672 | 8,448 | 14,464 | 17,664 | 20.33 | `128a00e861ad1465` |
+| Pure C (4W `epoll` `SO_REUSEPORT`) | 258,100 | 7,808 | 14,592 | 18,688 | 17.43 | `128a00e861ad1465` |
 
 **Key Part A takeaways:**
-- **Zest `std.Io.Uring` M:N fibers vs `std.Io.Threaded` (apples-to-apples jump):** Switching Zest from `std.Io.Threaded` (the only compiling backend in stock upstream Zig 0.17.1) to Zest's hardened `std.Io.Uring` cuts peak RSS by **4.5x at C=64** (`4.09` vs `18.28 MiB`), **12.2x at C=512** (`11.09` vs `135.59 MiB`), and **15.3x at C=2048** (`35.09` vs `537.77 MiB`) while boosting throughput by **+6.3% at C=64**, **+13.1% at C=512**, and **+19.0% at C=2048**.
-- **Head-to-head against Rust Tokio, Go, and Pure C `epoll`:** Zest `std.Io.Uring` outperforms Go across all three tiers (`308k` vs `272k` at C=64, `302k` vs `285k` at C=512, `254k` vs `233k` at C=2048), beats Pure C `epoll` at C=512 (`301.7k` vs `296.9k`) with the lowest p99.9 latency of all 6 runtimes (`6,272 µs`), beats Rust Tokio at C=64 (`308.3k` vs `298.2k`), and stays within **4.7%** of Rust Tokio (`254.3k` vs `266.8k`) and **7.2%** of Pure C `epoll` (`274.2k`) at C=2048.
-- **Where Rust Tokio & Pure C still win on memory:** Stackless futures (Rust `12.88 MiB` at C=2048) and manual state-machine C (`17.56 MiB` at C=2048) use ~2–2.7x less RSS at C=2048 than stackful 64 KiB fibers (`35.09 MiB` touched across 2,048 fibers), while Zest compiles **12.5x faster than Upstream Zig LLVM** and **2.3x faster than Rust** with full `-fzest` compile-time safety checks.
+- **Zest `std.Io.Uring` M:N fibers vs `std.Io.Threaded` (apples-to-apples jump):** Switching Zest from `std.Io.Threaded` (the only compiling backend in stock upstream Zig 0.17.1) to Zest's Data-Oriented `std.Io.Uring` cuts peak RSS by **4.4x at C=64** (`4.15` vs `18.30 MiB`), **14.8x at C=512** (`9.17` vs `135.60 MiB`), and **22.5x at C=2048** (`23.94` vs `537.79 MiB`) while boosting throughput by **+7.1% at C=64**, **+19.9% at C=512**, and **+19.6% at C=2048**.
+- **Head-to-head against Rust Tokio, Go, and Pure C `epoll`:** Zest `std.Io.Uring` outperforms Go across all three tiers (`310.3k` vs `279.9k` at C=64, `295.8k` vs `295.8k` at C=512, `251.7k` vs `239.7k` at C=2048) with **lower RSS than Go at C=64 (`4.15` vs `5.21 MiB`)**, achieves the **lowest p99.9 latency at C=512 (`6,400 µs`, ahead of Rust's `7,232 µs` and Pure C's `7,296 µs`)** and the **lowest C=2048 p99 latency of all 6 runtimes (`13,440 µs`, ahead of Rust Tokio's `15,616 µs`, Pure C's `14,592 µs`, and Go's `14,464 µs`)**, and stays within **2.5%** of Pure C `epoll` (`258.1k`) and **6.9%** of Rust Tokio (`270.4k`) at C=2048.
+- **Where Rust Tokio & Pure C still win on C=2048 memory:** Stackless futures (Rust `13.03 MiB` at C=2048) and manual state-machine C (`17.43 MiB` at C=2048) remain ~1.4–1.8x leaner at C=2048 than stackful 16 KiB fibers (`23.94 MiB`, ~2–3 demand-paged 4 KiB pages per connection including the 4096-byte `read_buf`), while Zest compiles **12.0x faster than Upstream Zig LLVM** and **2.3x faster than Rust** with full `-fzest` compile-time safety checks.
 
 ---
 
@@ -113,41 +113,41 @@ Median of 5 runs after 1 warmup; exact per-process peak RSS via `/proc/self/stat
 
 | Language / Runtime | Median Wall (ms) | Throughput (ops/s) | Peak RSS (MiB) | Checksum |
 |---|---:|---:|---:|---|
-| Zest (`std.Io.Uring` 4W) | 36.304 | 1,377,259 | 3.09 | `0x2f0f11378e36fe28` |
-| Zest (`std.Io.Threaded`) | 20.950 | 2,386,635 | 2.79 | `0x2f0f11378e36fe28` |
-| Zest (`std.zest.SimIo` 1T fibers) | 14.680 | 3,405,995 | 6.12 | `0x2f0f11378e36fe28` |
-| Upstream Zig 0.17.1 (`Threaded`) | 7.538 | 6,633,059 | 1.76 | `0x2f0f11378e36fe28` |
-| Rust (`tokio` 4W) | 15.501 | 3,225,598 | 3.50 | `0x2f0f11378e36fe28` |
-| Go (`goroutines` 4P) | 9.493 | 5,267,039 | 7.47 | `0x2f0f11378e36fe28` |
-| Pure C (`pthreads` 4W pool, per-task submit) | 9.804 | 5,099,959 | 1.96 | `0x2f0f11378e36fe28` |
+| Zest (`std.Io.Uring` 4W) | 11.918 | 4,195,335 | 4.02 | `0x2f0f11378e36fe28` |
+| Zest (`std.Io.Threaded`) | 21.111 | 2,368,434 | 2.76 | `0x2f0f11378e36fe28` |
+| Zest (`std.zest.SimIo` 1T fibers) | 15.305 | 3,266,906 | 6.16 | `0x2f0f11378e36fe28` |
+| Upstream Zig 0.17.1 (`Threaded`) | 7.146 | 6,996,921 | 1.75 | `0x2f0f11378e36fe28` |
+| Rust (`tokio` 4W) | 15.858 | 3,152,983 | 3.54 | `0x2f0f11378e36fe28` |
+| Go (`goroutines` 4P) | 9.945 | 5,027,652 | 7.49 | `0x2f0f11378e36fe28` |
+| Pure C (`pthreads` 4W pool, per-task submit) | 9.607 | 5,204,538 | 1.96 | `0x2f0f11378e36fe28` |
 
 #### Workload 2: `channel_ring` (64 tasks, bounded cap-16 channels, 200,000 hops)
 
 | Language / Runtime | Median Wall (ms) | Throughput (ops/s) | Peak RSS (MiB) | Checksum |
 |---|---:|---:|---:|---|
-| Zest (`std.Io.Uring` 4W) | 81.819 | 2,444,420 | 3.71 | `0x9f286abcb02307e4` |
-| Zest (`std.Io.Threaded`) | 102.509 | 1,951,048 | 18.07 | `0x9f286abcb02307e4` |
-| Zest (`std.zest.SimIo` 1T fibers) | 12.805 | 15,618,899 | 2.07 | `0x9f286abcb02307e4` |
-| Upstream Zig 0.17.1 (`Threaded`) | 102.111 | 1,958,653 | 17.32 | `0x9f286abcb02307e4` |
-| Rust (`tokio` 4W `mpsc`) | 13.542 | 14,768,867 | 3.54 | `0x9f286abcb02307e4` |
-| Go (`goroutines` 4P `chan`) | 8.448 | 23,674,242 | 2.48 | `0x9f286abcb02307e4` |
-| Pure C (64 `pthreads` + mutex/condvar) | 103.109 | 1,939,695 | 2.45 | `0x9f286abcb02307e4` |
+| Zest (`std.Io.Uring` 4W) | 11.061 | 18,081,548 | 3.76 | `0x9f286abcb02307e4` |
+| Zest (`std.Io.Threaded`) | 103.182 | 1,938,323 | 18.18 | `0x9f286abcb02307e4` |
+| Zest (`std.zest.SimIo` 1T fibers) | 12.717 | 15,726,980 | 2.25 | `0x9f286abcb02307e4` |
+| Upstream Zig 0.17.1 (`Threaded`) | 100.445 | 1,991,139 | 17.31 | `0x9f286abcb02307e4` |
+| Rust (`tokio` 4W `mpsc`) | 13.712 | 14,585,764 | 3.52 | `0x9f286abcb02307e4` |
+| Go (`goroutines` 4P `chan`) | 7.845 | 25,493,945 | 2.48 | `0x9f286abcb02307e4` |
+| Pure C (64 `pthreads` + mutex/condvar) | 102.684 | 1,947,723 | 2.45 | `0x9f286abcb02307e4` |
 
 #### Workload 3: `mutex_cancel_race` (64 tasks x 100 structured cancel races + mutex = 6,400 ops)
 
 | Language / Runtime | Median Wall (ms) | Throughput (ops/s) | Peak RSS (MiB) | Checksum |
 |---|---:|---:|---:|---|
-| Zest (`std.Io.Uring` 4W) | 8.595 | 744,619 | 4.26 | `0x14bcb3f0c7e9c380` |
-| Zest (`std.Io.Threaded`) | 93.909 | 68,151 | 40.97 | `0x14bcb3f0c7e9c380` |
-| Zest (`std.zest.SimIo` 1T fibers) | 8.899 | 719,182 | 3.43 | `0x14bcb3f0c7e9c380` |
-| Upstream Zig 0.17.1 (`Threaded`) | 74.618 | 85,770 | 38.81 | `0x14bcb3f0c7e9c380` |
-| Rust (`tokio` 4W 2x `spawn` + `select!` + `abort`) | 5.627 | 1,137,373 | 3.48 | `0x14bcb3f0c7e9c380` |
-| Go (`goroutines` 4P `select` + `WithCancel`) | 4.634 | 1,381,096 | 7.01 | `0x14bcb3f0c7e9c380` |
-| Pure C (`pthreads` + `cond_timedwait`) | 119.560 | 53,530 | 3.61 | `0x14bcb3f0c7e9c380` |
+| Zest (`std.Io.Uring` 4W) | 6.111 | 1,047,292 | 5.42 | `0x14bcb3f0c7e9c380` |
+| Zest (`std.Io.Threaded`) | 81.834 | 78,207 | 39.82 | `0x14bcb3f0c7e9c380` |
+| Zest (`std.zest.SimIo` 1T fibers) | 8.837 | 724,228 | 3.55 | `0x14bcb3f0c7e9c380` |
+| Upstream Zig 0.17.1 (`Threaded`) | 75.864 | 84,362 | 39.84 | `0x14bcb3f0c7e9c380` |
+| Rust (`tokio` 4W 2x `spawn` + `select!` + `abort`) | 5.178 | 1,235,998 | 3.47 | `0x14bcb3f0c7e9c380` |
+| Go (`goroutines` 4P `select` + `WithCancel`) | 4.861 | 1,316,602 | 7.19 | `0x14bcb3f0c7e9c380` |
+| Pure C (`pthreads` + `cond_timedwait`) | 122.140 | 52,399 | 3.59 | `0x14bcb3f0c7e9c380` |
 
 **Key Part B takeaways:**
-- **Zest `std.Io.Uring` M:N cancellation & channel jump over `Threaded`:** On `mutex_cancel_race`, Zest `std.Io.Uring` achieves **8.60 ms** (**10.9x faster** than Zest `Threaded`'s 93.91 ms, **8.7x faster** than Upstream Zig 0.17.1 `Threaded`'s 74.62 ms, **13.9x faster** than Pure C `pthreads`'s 119.56 ms, and even ahead of single-threaded `SimIo`'s 8.90 ms) at **9.6x lower RSS** (`4.26` vs `40.97 MiB`). On `channel_ring`, `std.Io.Uring` cuts RSS by **4.9x** (`3.71` vs `18.07 MiB`) and runs **25% faster** than `Threaded` (`81.82` vs `102.51 ms`), though `Io.Queue` still routes wakeups through kernel `IORING_OP_FUTEX_WAIT`/`FUTEX_WAKE` whereas Go (`8.45 ms`), `SimIo` (`12.81 ms`), and Tokio (`13.54 ms`) park/wake purely in userspace.
-- **Where Upstream Zig LLVM, Go, Rust, and C win:** Upstream Zig LLVM's `std.Io.Threaded` (`7.54 ms`) and Go (`9.49 ms`) / C (`9.80 ms`) lead `fanout_fanin` (Zest `std.Io.Uring` allocates/links a fiber per `group.async` task at `36.30 ms`, while `SimIo` finishes in `14.68 ms`, ahead of Tokio's `15.50 ms`). Go leads `channel_ring` (`8.45 ms`) and `mutex_cancel_race` (`4.63 ms`), followed by Rust Tokio (`5.63 ms`).
+- **Zest `std.Io.Uring` Data-Oriented M:N scheduler beats Rust Tokio on BOTH `fanout_fanin` AND `channel_ring`:** With thread-local fiber freelists, lock-free per-worker `runnext` + `runq` work-stealing, and a sharded userspace fiber futex table, Zest `std.Io.Uring` runs `fanout_fanin` in **11.92 ms** (**33.1% faster** than Rust Tokio's `15.86 ms` and **1.77x faster** than Zest `Threaded`'s `21.11 ms`), runs `channel_ring` in **11.06 ms / 18.08M ops/s** (**24.0% faster** than Rust Tokio's `13.71 ms`, **9.1x faster** than Upstream Zig `Threaded`'s `100.45 ms`, and **9.3x faster** than Pure C `pthreads`'s `102.68 ms` at **4.8x lower RSS** than `Threaded`), and runs `mutex_cancel_race` in **6.11 ms** (**12.4x faster** than Upstream Zig `Threaded`'s `75.86 ms`, **13.4x faster** than Zest `Threaded`'s `81.83 ms`, and **20.0x faster** than Pure C `pthreads`'s `122.14 ms`).
+- **Where Upstream Zig LLVM, Go, Rust, and C win:** Upstream Zig LLVM's `std.Io.Threaded` (`7.15 ms`), Pure C (`9.61 ms`), and Go (`9.95 ms`) lead `fanout_fanin`. Go leads `channel_ring` (`7.85 ms`) and `mutex_cancel_race` (`4.86 ms`), with Rust Tokio second on `mutex_cancel_race` (`5.18 ms`).
 
 ---
 
@@ -155,13 +155,13 @@ Median of 5 runs after 1 warmup; exact per-process peak RSS via `/proc/self/stat
 
 | Language / Toolchain | HTTP Server Build (ms) | Runtime Suite Build (ms) |
 |---|---:|---:|
-| Zest (`-fzest -fno-llvm` ZestSSA) | 960.3 | 1,076.4 |
-| Upstream Zig 0.17.1 (LLVM) | 12,029.8 | 12,932.2 |
-| Rust (`cargo clean -p` + `--release`, warm `tokio` deps, `lto = "thin"`, `codegen-units = 1`) | 2,233.8 | 2,681.5 |
-| Go (`go build`, warm stdlib cache) | 145.5 | 110.6 |
-| Pure C (`cc -O3 -march=native -pthread`) | 128.0 | 125.1 |
+| Zest (`-fzest -fno-llvm` ZestSSA) | 998.7 | 1,094.6 |
+| Upstream Zig 0.17.1 (LLVM) | 12,029.7 | 12,845.5 |
+| Rust (`cargo clean -p` + `--release`, warm `tokio` deps, `lto = "thin"`, `codegen-units = 1`) | 2,255.0 | 2,724.1 |
+| Go (`go build`, warm stdlib cache) | 150.8 | 112.0 |
+| Pure C (`cc -O3 -march=native -pthread`) | 129.2 | 127.6 |
 
-Zest (`-fzest` + ZestSSA) compiles **12.5x faster** than Upstream Zig LLVM (`960 ms` vs `12,030 ms`) and **2.3x faster** than Rust's clean crate rebuild (warm `tokio` deps, ThinLTO; `2,234 ms`) while running full Core `.zest` safety verification and compiling both `std.Io.Uring` and `std.Io.Threaded` backends.
+Zest (`-fzest` + ZestSSA) compiles **12.0x faster** than Upstream Zig LLVM (`999 ms` vs `12,030 ms`) and **2.3x faster** than Rust's clean crate rebuild (warm `tokio` deps, ThinLTO; `2,255 ms`) while running full Core `.zest` safety verification and compiling both `std.Io.Uring` and `std.Io.Threaded` backends.
 
 ---
 

@@ -58,16 +58,55 @@ const idle_stack_size = 512 * 1024;
 const default_stack_size = 1024 * 1024;
 const min_usable_stack_size = 16 * 1024;
 
-const max_idle_search = 1;
-const max_steal_ready_search = 2;
-const max_steal_free_search = 4;
+const max_local_free: u16 = 64;
+const local_free_spill_batch: u16 = 32;
+const runq_len: u32 = 512;
+const runq_mask: u32 = runq_len - 1;
+const max_steal_batch: u32 = 32;
+const poll_cadence_mask: u8 = 63;
+const idle_spin_iters: u32 = 20;
 const group_futex_shards = 64;
+const futex_bucket_count: u31 = 128;
 
 /// Cache-line-aligned generation counter used by `Group.lock`/`Group.unlock` so
 /// waking waiters never touches `Io.Group` memory after the lock is released.
 const GroupFutexShard = struct {
     gen: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
 };
+
+/// Cache-line-aligned intrusive waitlist bucket for userspace fiber-to-fiber
+/// `futexWait` / `futexWake`, eliminating kernel `IORING_OP_FUTEX_WAIT`/`WAKE`
+/// syscalls on untimed `Mutex`, `Condition`, `Event`, `Semaphore`, and `Queue` waits.
+const FutexBucket = struct {
+    mutex: OsMutex align(std.atomic.cache_line) = .init,
+    head: ?*Fiber = null,
+    tail: ?*Fiber = null,
+    /// Active timed `futexWaitTimeout` waiters parked in kernel `IORING_OP_FUTEX_WAIT`
+    /// that hash to this bucket. When 0 (the common case), `futexWake` performs zero syscalls.
+    kernel_waiters: u32 = 0,
+
+    fn unlink(bucket: *FutexBucket, fiber: *Fiber) void {
+        const node = fiber.futexWaitNode();
+        if (node.prev) |prev| {
+            prev.futexWaitNode().next = node.next;
+        } else {
+            assert(bucket.head == fiber);
+            bucket.head = node.next;
+        }
+        if (node.next) |next| {
+            next.futexWaitNode().prev = node.prev;
+        } else {
+            assert(bucket.tail == fiber);
+            bucket.tail = node.prev;
+        }
+    }
+};
+
+fn futexBucketIndex(ptr: *const u32) u31 {
+    const shift: std.math.Log2Int(usize) = comptime @intCast(@as(usize, @bitSizeOf(usize)) - std.math.log2_int(usize, futex_bucket_count));
+    const h = (@intFromPtr(ptr) >> 2) *% 0x9e3779b97f4a7c15;
+    return @intCast(h >> shift);
+}
 
 backing_allocator_needs_mutex: bool,
 backing_allocator_mutex: OsMutex,
@@ -79,8 +118,17 @@ main_fiber_buffer: [
 fiber_allocation_size: usize,
 log2_ring_entries: u4,
 threads: Thread.List,
+/// Number of worker threads currently parked (or entering) `io_uring.submit_and_wait`.
+/// Checked locklessly in `schedule()` so busy workers never issue redundant `MSG_RING` syscalls.
+parked_threads: std.atomic.Value(u32),
+/// Overflow FIFO ready queue used when a worker's fixed-size `runq` fills up.
+global_ready_mutex: OsMutex,
+global_ready_head: ?*Fiber,
+global_ready_tail: ?*Fiber,
+global_ready_count: std.atomic.Value(u32),
 sync_limit: ?Io.Semaphore,
 group_futexes: [group_futex_shards]GroupFutexShard,
+futex_buckets: [futex_bucket_count]FutexBucket,
 
 stderr_writer_initialized: bool = false,
 stderr_mutex: Io.Mutex,
@@ -103,11 +151,39 @@ csprng_mutex: Io.Mutex,
 csprng: Csprng,
 
 const Thread = struct {
-    required_align: void align(4),
+    /// Cache-line align each worker `Thread` in `ev.threads.allocated` so per-worker
+    /// scheduler state (`runnext`, `runq_head`, `runq_tail`, `parked`, `local_free`)
+    /// never false-shares cache lines across CPU cores.
+    required_align: void align(std.atomic.cache_line),
     thread: std.Thread,
     idle_context: Io.fiber.Context,
     current_context: *Io.fiber.Context,
-    ready_queue: ?*Fiber,
+    /// Single-slot LIFO fast handoff (Go `p.runnext` / Tokio LIFO slot pattern).
+    /// Atomically stealable by idle peers so a spinning fiber can never strand
+    /// runnable work in another worker's private slot.
+    runnext: std.atomic.Value(?*Fiber),
+    /// Lock-free FIFO work-stealing ring buffer: owner writes `runq_tail` without
+    /// RMW; stealers batch-steal half via a single CAS on `runq_head`.
+    runq_head: std.atomic.Value(u32),
+    runq_tail: std.atomic.Value(u32),
+    runq: [runq_len]std.atomic.Value(?*Fiber),
+    /// True only while this worker is entering / sleeping in `io_uring.submit_and_wait`.
+    parked: std.atomic.Value(bool),
+    /// True once `IORING_REGISTER_ENABLE_RINGS` has succeeded on this thread's ring;
+    /// `handleExit` waits for this before submitting `MSG_RING(.exit)` so Linux never
+    /// drops/rejects an exit message aimed at a freshly-spawned `R_DISABLED` ring.
+    ring_enabled: std.atomic.Value(bool),
+    /// Set when `stealFrom` enqueues a `MSG_RING` wakeup for a parked peer before
+    /// `contextSwitch`; flushed immediately inside `SwitchMessage.handle` after the
+    /// outgoing fiber's context is safely saved.
+    needs_wakeup_submit: bool,
+    /// Incremented on every local userspace fiber switch; every `poll_cadence_mask + 1`
+    /// hops we flush pending SQEs, reap ready CQEs, and check FIFO queues for fairness.
+    local_ticks: u8,
+    /// Thread-local fiber freelist (zero atomics on hot create/destroy).
+    local_free: ?*Fiber,
+    local_free_count: u16,
+    /// Shared stealable fiber freelist (batch spill/refill via ABA-free `Xchg(null)`).
     free_queue: ?*Fiber,
     io_uring: IoUring,
     idle_search_index: u32,
@@ -123,17 +199,174 @@ const Thread = struct {
     }
 
     fn deinit(thread: *Thread, gpa: Allocator, fiber_allocation_size: usize) void {
-        var next_fiber = thread.free_queue;
+        var next_fiber = thread.local_free;
         while (next_fiber) |free_fiber| {
             next_fiber = free_fiber.status.free_next;
             gpa.free(free_fiber.allocatedSlice(fiber_allocation_size));
         }
+        thread.local_free = null;
+        thread.local_free_count = 0;
+        next_fiber = thread.free_queue;
+        while (next_fiber) |free_fiber| {
+            next_fiber = free_fiber.status.free_next;
+            gpa.free(free_fiber.allocatedSlice(fiber_allocation_size));
+        }
+        thread.free_queue = null;
         thread.io_uring.deinit();
     }
 
     fn currentFiber(thread: *Thread) *Fiber {
         assert(thread.current_context != &thread.idle_context);
         return @fieldParentPtr("context", thread.current_context);
+    }
+
+    fn pushLocal(thread: *Thread, ev: *Evented, fiber: *Fiber) void {
+        assert(fiber.status.queue_next == null);
+        const h = thread.runq_head.load(.acquire);
+        const t = thread.runq_tail.load(.monotonic);
+        if (t -% h < runq_len) {
+            @branchHint(.likely);
+            thread.runq[t & runq_mask].store(fiber, .unordered);
+            // `.seq_cst` store forms the Dekker total-order pair with `stealFrom`'s
+            // `victim.runq_tail.load(.seq_cst)` and `schedule`'s `parked_threads.load(.seq_cst)`.
+            thread.runq_tail.store(t +% 1, .seq_cst);
+            return;
+        }
+        thread.pushLocalSlow(ev, fiber);
+    }
+
+    /// Cold overflow path when `runq` is full: drains a contiguous batch into
+    /// `ev.global_ready` in one lock acquisition so `pushLocal` stays tiny and RMW-free.
+    noinline fn pushLocalSlow(thread: *Thread, ev: *Evented, extra: *Fiber) void {
+        @branchHint(.cold);
+        var batch: [max_steal_batch]*Fiber = undefined;
+        while (true) {
+            const h = thread.runq_head.load(.acquire);
+            const t = thread.runq_tail.load(.monotonic);
+            const n = t -% h;
+            if (n < runq_len) {
+                thread.runq[t & runq_mask].store(extra, .unordered);
+                thread.runq_tail.store(t +% 1, .seq_cst);
+                return;
+            }
+            const spill: u32 = @min(n / 2, max_steal_batch);
+            for (0..spill) |i| {
+                batch[i] = thread.runq[(h +% @as(u32, @intCast(i))) & runq_mask].load(.unordered).?;
+            }
+            if (thread.runq_head.cmpxchgStrong(h, h +% spill, .acq_rel, .monotonic) == null) {
+                for (0..spill - 1) |i| {
+                    batch[i].status.queue_next = batch[i + 1];
+                }
+                batch[spill - 1].status.queue_next = extra;
+                extra.status.queue_next = null;
+                ev.pushGlobalBatch(batch[0], extra, spill + 1);
+                return;
+            }
+        }
+    }
+
+    fn popLocal(thread: *Thread) ?*Fiber {
+        while (true) {
+            const h = thread.runq_head.load(.acquire);
+            const t = thread.runq_tail.load(.monotonic);
+            if (h == t) return null;
+            const fiber = thread.runq[h & runq_mask].load(.unordered).?;
+            if (thread.runq_head.cmpxchgWeak(h, h +% 1, .acq_rel, .monotonic) == null) {
+                return fiber;
+            }
+        }
+    }
+
+    /// Batch-steals up to half (capped at `max_steal_batch`) of `victim.runq` in a single
+    /// CAS on `victim.runq_head`, returning the first fiber and stashing the rest locally.
+    noinline fn stealFrom(dst: *Thread, ev: *Evented, victim: *Thread) ?*Fiber {
+        var batch: [max_steal_batch]*Fiber = undefined;
+        while (true) {
+            const h = victim.runq_head.load(.acquire);
+            const t = victim.runq_tail.load(.seq_cst);
+            const n = t -% h;
+            if (n == 0) return null;
+            // `n > runq_len` means `h` was stale while `victim` was actively churning; retry.
+            if (n > runq_len) continue;
+            const steal_count: u32 = @min((n + 1) / 2, max_steal_batch);
+            var valid: bool = true;
+            for (0..steal_count) |i| {
+                batch[i] = victim.runq[(h +% @as(u32, @intCast(i))) & runq_mask].load(.unordered) orelse {
+                    valid = false;
+                    break;
+                };
+            }
+            if (!valid) continue;
+            if (victim.runq_head.cmpxchgStrong(h, h +% steal_count, .acq_rel, .monotonic) == null) {
+                const first = batch[0];
+                if (steal_count > 1) {
+                    var dst_t = dst.runq_tail.load(.monotonic);
+                    const dst_h = dst.runq_head.load(.acquire);
+                    const avail = runq_len - (dst_t -% dst_h);
+                    const keep = @min(steal_count - 1, avail);
+                    for (0..keep) |i| {
+                        dst.runq[(dst_t +% @as(u32, @intCast(i))) & runq_mask].store(batch[i + 1], .unordered);
+                    }
+                    dst_t +%= keep;
+                    dst.runq_tail.store(dst_t, .seq_cst);
+                    for (batch[1 + keep .. steal_count]) |extra| {
+                        dst.pushLocal(ev, extra);
+                    }
+                    // If we stashed surplus fibers and peers are parked, wake one (deferred
+                    // submit via `needs_wakeup_submit` so we never submit an unsaved fiber's SQE).
+                    if (ev.parked_threads.load(.seq_cst) > 0 and ev.wakeParkedWorker(dst)) {
+                        dst.needs_wakeup_submit = true;
+                    }
+                }
+                return first;
+            }
+        }
+    }
+
+    fn pushFreeChain(target_queue: *?*Fiber, head: *Fiber, tail: *Fiber) void {
+        var cur = @atomicLoad(?*Fiber, target_queue, .monotonic);
+        while (true) {
+            tail.status = .{ .free_next = cur };
+            cur = @cmpxchgWeak(?*Fiber, target_queue, cur, head, .release, .monotonic) orelse break;
+        }
+    }
+
+    /// Cold spill when `local_free_count > max_local_free`: detaches `local_free_spill_batch`
+    /// fibers and pushes the whole chain to `thread.free_queue` in a single atomic CAS.
+    noinline fn spillLocalFree(thread: *Thread) void {
+        @branchHint(.cold);
+        const head = thread.local_free orelse return;
+        var tail = head;
+        var count: u16 = 1;
+        while (count < local_free_spill_batch) : (count += 1) {
+            tail = tail.status.free_next orelse break;
+        }
+        thread.local_free = tail.status.free_next;
+        thread.local_free_count -= count;
+        pushFreeChain(&thread.free_queue, head, tail);
+    }
+
+    /// Claims an exclusively-owned free chain popped via `Xchg(null)`, returning its head
+    /// and stashing up to `max_local_free` fibers into `thread.local_free`.
+    fn adoptFreeChain(thread: *Thread, head: *Fiber) *Fiber {
+        var cur = head.status.free_next;
+        var kept: u16 = thread.local_free_count;
+        while (cur) |f| {
+            if (kept >= max_local_free) {
+                // Push remaining surplus back onto our shared `free_queue`.
+                var tail = f;
+                while (tail.status.free_next) |nxt| tail = nxt;
+                pushFreeChain(&thread.free_queue, f, tail);
+                break;
+            }
+            const nxt = f.status.free_next;
+            f.status = .{ .free_next = thread.local_free };
+            thread.local_free = f;
+            kept += 1;
+            cur = nxt;
+        }
+        thread.local_free_count = kept;
+        return head;
     }
 
     fn enqueue(thread: *Thread) *linux.io_uring_sqe {
@@ -159,6 +392,13 @@ const Thread = struct {
             const second = thread.io_uring.get_sqe() catch unreachable;
             return .{ first, second };
         }
+    }
+
+    /// Returns true if the kernel has pending `COOP_TASKRUN` completions (`IORING_SQ_TASKRUN`)
+    /// or CQ overflow entries (`IORING_SQ_CQ_OVERFLOW`) requiring an `io_uring_enter(GETEVENTS)`.
+    fn hasPendingKernelWork(thread: *Thread) bool {
+        const flags = @atomicLoad(u32, thread.io_uring.sq.flags, .acquire);
+        return (flags & (linux.IORING_SQ_CQ_OVERFLOW | linux.IORING_SQ_TASKRUN)) != 0;
     }
 
     fn submit(thread: *Thread) void {
@@ -189,11 +429,30 @@ const Fiber = struct {
         /// Registered uncancelably in `Group.cancel` or `Group.await` with cancel protection
         /// blocked (`cancel_status.awaiting == .nothing`), so `removeFiber` wakes directly.
         awaiting_group_uncancelable: Group,
+        /// Parked cancelably in a userspace `FutexBucket` (`cancel_status.awaiting` encodes bucket).
+        futex_wait: FutexWaitNode,
+        /// Parked uncancelably in a userspace `FutexBucket` (`cancel_status.awaiting == .nothing`).
+        futex_wait_uncancelable: FutexWaitNode,
         free_next: ?*Fiber,
     },
     cancel_status: CancelStatus,
     cancel_protection: CancelProtection,
+    completion: Completion,
     name: if (tracy.enable) [*:0]const u8 else void,
+
+    const FutexWaitNode = struct {
+        addr: usize,
+        prev: ?*Fiber,
+        next: ?*Fiber,
+    };
+
+    fn futexWaitNode(fiber: *Fiber) *FutexWaitNode {
+        return switch (fiber.status) {
+            .futex_wait => |*n| n,
+            .futex_wait_uncancelable => |*n| n,
+            else => unreachable,
+        };
+    }
 
     var next_name: u64 = 0;
 
@@ -206,15 +465,33 @@ const Fiber = struct {
         const Awaiting = enum(u31) {
             nothing = std.math.maxInt(u31),
             group = std.math.maxInt(u31) - 1,
-            /// An io_uring fd.
+            /// `[futex_base .. futex_base + futex_bucket_count - 1]` encodes a userspace
+            /// `FutexBucket` index; values `< futex_base` encode an `io_uring` fd.
             _,
+
+            const futex_base: u31 = std.math.maxInt(u31) - 1 - futex_bucket_count;
 
             fn subWrap(lhs: Awaiting, rhs: Awaiting) Awaiting {
                 return @fromBackingInt(@intCast(@backingInt(lhs) -% @backingInt(rhs)));
             }
 
+            fn fromFutexBucket(bucket_idx: u31) Awaiting {
+                assert(bucket_idx < futex_bucket_count);
+                return @fromBackingInt(futex_base + bucket_idx);
+            }
+
+            fn toFutexBucket(awaiting: Awaiting) ?u31 {
+                const raw = @backingInt(awaiting);
+                if (raw >= futex_base and raw < futex_base + futex_bucket_count) {
+                    return raw - futex_base;
+                }
+                return null;
+            }
+
             fn fromIoUringFd(fd: fd_t) Awaiting {
-                const awaiting: Awaiting = @fromBackingInt(@intCast(fd));
+                const raw: u31 = @intCast(fd);
+                assert(raw < futex_base);
+                const awaiting: Awaiting = @fromBackingInt(raw);
                 switch (awaiting) {
                     .nothing, .group => unreachable,
                     _ => return awaiting,
@@ -224,7 +501,11 @@ const Fiber = struct {
             fn toIoUringFd(awaiting: Awaiting) fd_t {
                 switch (awaiting) {
                     .nothing, .group => unreachable,
-                    _ => return @backingInt(awaiting),
+                    _ => {
+                        const raw = @backingInt(awaiting);
+                        assert(raw < futex_base);
+                        return @intCast(raw);
+                    },
                 }
             }
         };
@@ -288,88 +569,80 @@ const Fiber = struct {
     const max_result_size = max_result_align.forward(512);
     const max_context_align: Alignment = .@"16";
     const max_context_size = max_context_align.forward(1024);
-    const max_closure_size: usize = @sizeOf(AsyncClosure);
-    const max_closure_align: Alignment = .of(AsyncClosure);
+    const max_closure_size: usize = @max(@sizeOf(AsyncClosure), @sizeOf(Group.AsyncClosure));
+    const max_closure_align: Alignment = Alignment.of(AsyncClosure).max(.of(Group.AsyncClosure));
+    const alloc_align: Alignment = Alignment.of(Fiber).max(max_result_align);
+    /// Fixed top region holding only the `Fiber` header (with inline `Completion`) at the
+    /// high end of the allocation (~128 B). `Group` tasks place `AsyncClosure` + `context`
+    /// directly below `Fiber` (no 512 B result reservation!), leaving ~3.9 KiB of usable stack
+    /// on the very same top OS page so a 4 KiB socket buffer fits cleanly inside 2 pages (8 KiB).
+    const top_reserved: usize = alloc_align.forward(@sizeOf(Fiber));
 
-    /// Computes total per-fiber allocation size (Fiber header + result slot + stack + closure + context)
-    /// rounded up to the OS page size so callers can tune stack budgets cleanly.
+    /// Computes total per-fiber allocation size rounded up to the OS page size so callers
+    /// always receive at least `stack_size` usable stack bytes even with maximum result + context.
     fn computeAllocationSize(stack_size: usize) usize {
         const clamped_stack = @max(stack_size, min_usable_stack_size);
         return std.mem.alignForward(
             usize,
-            max_closure_align.max(max_context_align).forward(
-                max_result_align.forward(@sizeOf(Fiber)) + max_result_size + clamped_stack,
-            ) + max_closure_size + max_context_size,
+            clamped_stack + max_result_size + max_result_align.toByteUnits() +
+                max_context_size + max_context_align.max(max_closure_align).toByteUnits() +
+                max_closure_size + top_reserved,
             std.heap.pageSize(),
         );
     }
 
-    comptime {
-        assert(max_result_align.compare(.gte, .of(Completion)));
-        assert(max_result_size >= @sizeOf(Completion));
-    }
-
     fn create(ev: *Evented) error{OutOfMemory}!*Fiber {
         const thread: *Thread = .current();
-        if (@atomicRmw(?*Fiber, &thread.free_queue, .Xchg, finished, .acquire)) |free_fiber| {
-            assert(free_fiber != finished);
-            @atomicStore(?*Fiber, &thread.free_queue, free_fiber.status.free_next, .release);
+        // Zero-atomic O(1) fast path: pop from thread-local freelist.
+        if (thread.local_free) |free_fiber| {
+            @branchHint(.likely);
+            thread.local_free = free_fiber.status.free_next;
+            thread.local_free_count -= 1;
             return free_fiber;
+        }
+        return createSlow(ev, thread);
+    }
+
+    noinline fn createSlow(ev: *Evented, thread: *Thread) error{OutOfMemory}!*Fiber {
+        @branchHint(.cold);
+        if (@atomicRmw(?*Fiber, &thread.free_queue, .Xchg, null, .acquire)) |chain| {
+            return thread.adoptFreeChain(chain);
         }
         const active_threads = @atomicLoad(u32, &ev.threads.active, .acquire);
-        for (0..@min(max_steal_free_search, active_threads)) |_| {
+        for (0..active_threads) |_| {
             defer thread.steal_free_search_index += 1;
-            if (thread.steal_free_search_index == active_threads) thread.steal_free_search_index = 0;
-            const steal_free_search_thread =
-                &ev.threads.allocated[0..active_threads][thread.steal_free_search_index];
-            if (steal_free_search_thread == thread) continue;
-            const free_fiber =
-                @atomicLoad(?*Fiber, &steal_free_search_thread.free_queue, .monotonic) orelse continue;
-            if (free_fiber == finished) continue;
-            if (@cmpxchgWeak(
-                ?*Fiber,
-                &steal_free_search_thread.free_queue,
-                free_fiber,
-                null,
-                .acquire,
-                .monotonic,
-            )) |_| continue;
-            @atomicStore(?*Fiber, &thread.free_queue, free_fiber.status.free_next, .release);
-            return free_fiber;
+            if (thread.steal_free_search_index >= active_threads) thread.steal_free_search_index = 0;
+            const peer = &ev.threads.allocated[0..active_threads][thread.steal_free_search_index];
+            if (peer == thread) continue;
+            if (@atomicLoad(?*Fiber, &peer.free_queue, .monotonic) == null) continue;
+            if (@atomicRmw(?*Fiber, &peer.free_queue, .Xchg, null, .acquire)) |chain| {
+                return thread.adoptFreeChain(chain);
+            }
         }
-        @atomicStore(?*Fiber, &thread.free_queue, null, .monotonic);
-        return @ptrCast(try ev.allocator().alignedAlloc(u8, .of(Fiber), ev.fiber_allocation_size));
+        const raw = try ev.allocator().alignedAlloc(u8, alloc_align, ev.fiber_allocation_size);
+        return @ptrCast(@alignCast(raw.ptr + (ev.fiber_allocation_size - top_reserved)));
     }
 
     fn destroy(fiber: *Fiber) void {
         const thread: *Thread = .current();
         assert(fiber.status.queue_next == null);
-        fiber.status = .{ .free_next = @atomicLoad(?*Fiber, &thread.free_queue, .acquire) };
-        while (true) fiber.status.free_next = @cmpxchgWeak(
-            ?*Fiber,
-            &thread.free_queue,
-            fiber.status.free_next,
-            fiber,
-            .acq_rel,
-            .acquire,
-        ) orelse break;
+        fiber.status = .{ .free_next = thread.local_free };
+        thread.local_free = fiber;
+        thread.local_free_count += 1;
+        if (thread.local_free_count > max_local_free) {
+            thread.spillLocalFree();
+        }
     }
 
-    fn allocatedSlice(f: *Fiber, allocation_size: usize) []align(@alignOf(Fiber)) u8 {
-        return @as([*]align(@alignOf(Fiber)) u8, @ptrCast(f))[0..allocation_size];
+    fn allocatedSlice(f: *Fiber, allocation_size: usize) []align(alloc_align.toByteUnits()) u8 {
+        const base: [*]align(alloc_align.toByteUnits()) u8 = @ptrFromInt(
+            @intFromPtr(f) - (allocation_size - top_reserved),
+        );
+        return base[0..allocation_size];
     }
 
-    fn allocatedEnd(f: *Fiber, allocation_size: usize) [*]u8 {
-        const allocated_slice = f.allocatedSlice(allocation_size);
-        return allocated_slice[allocated_slice.len..].ptr;
-    }
-
-    fn resultPointer(f: *Fiber, comptime Result: type) *Result {
-        return @ptrCast(@alignCast(f.resultBytes(.of(Result))));
-    }
-
-    fn resultBytes(f: *Fiber, alignment: Alignment) [*]u8 {
-        return @ptrFromInt(alignment.forward(@intFromPtr(f) + @sizeOf(Fiber)));
+    fn resultBytes(f: *Fiber, result_len: usize, alignment: Alignment) [*]u8 {
+        return @ptrFromInt(alignment.backward(@intFromPtr(f) - result_len));
     }
 
     const Queue = struct { head: *Fiber, tail: *Fiber };
@@ -414,6 +687,25 @@ const Fiber = struct {
                 }
             },
             _ => |awaiting| {
+                if (awaiting.toFutexBucket()) |bucket_idx| {
+                    // Cancelable userspace futex wait: serialize with `futexWake` under
+                    // the bucket lock. Check atomic `cancel_status.awaiting == awaiting`
+                    // (NOT non-atomic `fiber.status`) because `futexWake` may already have
+                    // unlinked, disarmed, and resumed `fiber` on another thread.
+                    const bucket = &ev.futex_buckets[bucket_idx];
+                    bucket.mutex.lock();
+                    if (@atomicLoad(Fiber.CancelStatus, &fiber.cancel_status, .acquire).awaiting == awaiting) {
+                        bucket.unlink(fiber);
+                        _ = fiber.cancel_status.changeAwaiting(awaiting, .nothing);
+                        fiber.status = .{ .queue_next = null };
+                        bucket.mutex.unlock();
+                        const thread: *Thread = .current();
+                        if (ev.schedule(thread, .{ .head = fiber, .tail = fiber })) thread.submit();
+                    } else {
+                        bucket.mutex.unlock();
+                    }
+                    return;
+                }
                 const awaiting_io_uring_fd = awaiting.toIoUringFd();
                 const thread: *Thread = .current();
                 thread.enqueue().* = if (thread.io_uring.fd == awaiting_io_uring_fd) .{
@@ -513,7 +805,7 @@ const CancelRegion = struct {
         return thread;
     }
     fn completion(cancel_region: *const CancelRegion) Completion {
-        return cancel_region.fiber.resultPointer(Completion).*;
+        return cancel_region.fiber.completion;
     }
     fn errno(cancel_region: *const CancelRegion) linux.E {
         return cancel_region.completion().errno();
@@ -904,6 +1196,26 @@ pub const InitOptions = struct {
     environ: process.Environ = .empty,
 };
 
+/// Initializes a per-worker `io_uring` ring with `IORING_SETUP_TASKRUN_FLAG` so the
+/// kernel sets `IORING_SQ_TASKRUN` in `sq.flags` whenever `COOP_TASKRUN` task_work is
+/// pending; falls back cleanly to `base_flags` on pre-5.19 kernels that lack the flag.
+fn initRing(entries: u16, base_flags: u32, wq_fd: ?u32) !IoUring {
+    var params = std.mem.zeroInit(linux.io_uring_params, .{
+        .flags = base_flags | linux.IORING_SETUP_TASKRUN_FLAG,
+        .wq_fd = wq_fd orelse 0,
+    });
+    return IoUring.init_params(entries, &params) catch |err| switch (err) {
+        error.SystemOutdated, error.ArgumentsInvalid => {
+            var fallback = std.mem.zeroInit(linux.io_uring_params, .{
+                .flags = base_flags,
+                .wq_fd = wq_fd orelse 0,
+            });
+            return IoUring.init_params(entries, &fallback);
+        },
+        else => |e| return e,
+    };
+}
+
 pub fn init(ev: *Evented, backing_allocator: Allocator, options: InitOptions) !void {
     const threads_size = @sizeOf(Thread) * if (options.thread_limit) |thread_limit|
         1 + thread_limit
@@ -926,8 +1238,14 @@ pub fn init(ev: *Evented, backing_allocator: Allocator, options: InitOptions) !v
             .reserved = 1,
             .active = 1,
         },
+        .parked_threads = .init(0),
+        .global_ready_mutex = .init,
+        .global_ready_head = null,
+        .global_ready_tail = null,
+        .global_ready_count = .init(0),
         .sync_limit = if (options.sync_limit.toInt()) |sync_limit| .{ .permits = sync_limit } else null,
         .group_futexes = @splat(.{}),
+        .futex_buckets = @splat(.{}),
 
         .stderr_writer_initialized = false,
         .stderr_mutex = .init,
@@ -957,44 +1275,53 @@ pub fn init(ev: *Evented, backing_allocator: Allocator, options: InitOptions) !v
         .status = .{ .queue_next = null },
         .cancel_status = .unrequested,
         .cancel_protection = .unblocked,
+        .completion = undefined,
         .name = if (tracy.enable) "main task",
     };
     const main_thread = &ev.threads.allocated[0];
     Thread.self = main_thread;
-    main_thread.* = .{
-        .required_align = {},
-        .thread = undefined,
-        .idle_context = switch (builtin.cpu.arch) {
-            .aarch64 => .{
-                .sp = @intFromPtr(allocated_slice[idle_stack_end_offset..].ptr),
-                .fp = @intFromPtr(ev),
-                .pc = @intFromPtr(&mainIdleEntry),
-            },
-            .riscv64 => .{
-                .sp = @intFromPtr(allocated_slice[idle_stack_end_offset..].ptr),
-                .fp = @intFromPtr(ev),
-                .pc = @intFromPtr(&mainIdleEntry),
-            },
-            .x86_64 => .{
-                .rsp = @intFromPtr(allocated_slice[idle_stack_end_offset..].ptr),
-                .rbp = @intFromPtr(ev),
-                .rip = @intFromPtr(&mainIdleEntry),
-            },
-            else => @compileError("unimplemented architecture"),
+    // Initialize fields in-place so `runq` (2 KiB) is never materialized as a temporary on stack.
+    main_thread.required_align = {};
+    main_thread.thread = undefined;
+    main_thread.idle_context = switch (builtin.cpu.arch) {
+        .aarch64 => .{
+            .sp = @intFromPtr(allocated_slice[idle_stack_end_offset..].ptr),
+            .fp = @intFromPtr(ev),
+            .pc = @intFromPtr(&mainIdleEntry),
         },
-        .current_context = &main_fiber.context,
-        .ready_queue = null,
-        .free_queue = null,
-        .io_uring = try .init(
-            @as(u16, 1) << ev.log2_ring_entries,
-            linux.IORING_SETUP_COOP_TASKRUN | linux.IORING_SETUP_SINGLE_ISSUER,
-        ),
-        .idle_search_index = 1,
-        .steal_ready_search_index = 1,
-        .steal_free_search_index = 1,
-        .name_arena = .{},
-        .csprng = .uninitialized,
+        .riscv64 => .{
+            .sp = @intFromPtr(allocated_slice[idle_stack_end_offset..].ptr),
+            .fp = @intFromPtr(ev),
+            .pc = @intFromPtr(&mainIdleEntry),
+        },
+        .x86_64 => .{
+            .rsp = @intFromPtr(allocated_slice[idle_stack_end_offset..].ptr),
+            .rbp = @intFromPtr(ev),
+            .rip = @intFromPtr(&mainIdleEntry),
+        },
+        else => @compileError("unimplemented architecture"),
     };
+    main_thread.current_context = &main_fiber.context;
+    main_thread.runnext = .init(null);
+    main_thread.runq_head = .init(0);
+    main_thread.runq_tail = .init(0);
+    main_thread.parked = .init(false);
+    main_thread.ring_enabled = .init(true);
+    main_thread.needs_wakeup_submit = false;
+    main_thread.local_ticks = 0;
+    main_thread.local_free = null;
+    main_thread.local_free_count = 0;
+    main_thread.free_queue = null;
+    main_thread.io_uring = try initRing(
+        @as(u16, 1) << ev.log2_ring_entries,
+        linux.IORING_SETUP_COOP_TASKRUN | linux.IORING_SETUP_SINGLE_ISSUER,
+        null,
+    );
+    main_thread.idle_search_index = 1;
+    main_thread.steal_ready_search_index = 1;
+    main_thread.steal_free_search_index = 1;
+    main_thread.name_arena = .{};
+    main_thread.csprng = .uninitialized;
     errdefer main_thread.io_uring.deinit();
     if (tracy.enable) tracy.fiberEnter(main_fiber.name);
 }
@@ -1004,8 +1331,12 @@ pub fn deinit(ev: *Evented) void {
     assert(Thread.current().currentFiber() == main_fiber);
     const active_threads = @atomicLoad(u32, &ev.threads.active, .acquire);
     for (ev.threads.allocated[0..active_threads]) |*thread| {
-        const ready_fiber = @atomicLoad(?*Fiber, &thread.ready_queue, .monotonic);
-        assert(ready_fiber == null or ready_fiber == Fiber.finished); // pending async
+        assert(thread.runnext.load(.monotonic) == null); // pending async
+        assert(thread.runq_head.load(.monotonic) == thread.runq_tail.load(.monotonic)); // pending async
+    }
+    assert(ev.global_ready_count.load(.monotonic) == 0); // pending async
+    for (&ev.futex_buckets) |*bucket| {
+        assert(bucket.head == null and bucket.tail == null and bucket.kernel_waiters == 0);
     }
     ev.yield(null, .exit);
     ev.null_fd.close();
@@ -1023,46 +1354,143 @@ pub fn deinit(ev: *Evented) void {
     ev.* = undefined;
 }
 
-fn findReadyFiber(ev: *Evented, thread: *Thread) ?*Fiber {
-    if (@atomicRmw(?*Fiber, &thread.ready_queue, .Xchg, Fiber.finished, .acquire)) |ready_fiber| {
-        assert(ready_fiber != Fiber.finished);
-        @atomicStore(?*Fiber, &thread.ready_queue, ready_fiber.status.queue_next, .release);
-        ready_fiber.status.queue_next = null;
-        return ready_fiber;
+fn pushGlobalBatch(ev: *Evented, head: *Fiber, tail: *Fiber, count: u32) void {
+    assert(tail.status.queue_next == null);
+    ev.global_ready_mutex.lock();
+    if (ev.global_ready_tail) |t| {
+        t.status.queue_next = head;
+    } else {
+        ev.global_ready_head = head;
     }
+    ev.global_ready_tail = tail;
+    _ = ev.global_ready_count.fetchAdd(count, .seq_cst);
+    ev.global_ready_mutex.unlock();
+}
+
+noinline fn popGlobal(ev: *Evented, thread: *Thread) ?*Fiber {
+    if (ev.global_ready_count.load(.seq_cst) == 0) return null;
+    ev.global_ready_mutex.lock();
+    const head = ev.global_ready_head orelse {
+        ev.global_ready_mutex.unlock();
+        return null;
+    };
+    const total = ev.global_ready_count.load(.monotonic);
+    const active_threads = @atomicLoad(u32, &ev.threads.active, .monotonic);
+    const want: u32 = @min(@max(1, total / @max(active_threads, 1)), max_steal_batch);
+    var cur: ?*Fiber = head;
+    var taken: u32 = 0;
+    var batch: [max_steal_batch]*Fiber = undefined;
+    while (cur) |f| {
+        batch[taken] = f;
+        taken += 1;
+        cur = f.status.queue_next;
+        f.status.queue_next = null;
+        if (taken == want) break;
+    }
+    ev.global_ready_head = cur;
+    if (cur == null) ev.global_ready_tail = null;
+    _ = ev.global_ready_count.fetchSub(taken, .release);
+    ev.global_ready_mutex.unlock();
+
+    if (taken > 1) {
+        for (batch[1..taken]) |f| thread.pushLocal(ev, f);
+    }
+    return batch[0];
+}
+
+noinline fn stealReadyFiber(ev: *Evented, thread: *Thread) ?*Fiber {
     const active_threads = @atomicLoad(u32, &ev.threads.active, .acquire);
-    for (0..@min(max_steal_ready_search, active_threads)) |_| {
-        defer thread.steal_ready_search_index += 1;
-        if (thread.steal_ready_search_index == active_threads) thread.steal_ready_search_index = 0;
-        const steal_ready_search_thread =
-            &ev.threads.allocated[0..active_threads][thread.steal_ready_search_index];
-        if (steal_ready_search_thread == thread) continue;
-        const ready_fiber =
-            @atomicLoad(?*Fiber, &steal_ready_search_thread.ready_queue, .monotonic) orelse continue;
-        if (ready_fiber == Fiber.finished) continue;
-        if (@cmpxchgWeak(
-            ?*Fiber,
-            &steal_ready_search_thread.ready_queue,
-            ready_fiber,
-            null,
-            .acquire,
-            .monotonic,
-        )) |_| continue;
-        @atomicStore(?*Fiber, &thread.ready_queue, ready_fiber.status.queue_next, .release);
-        ready_fiber.status.queue_next = null;
+    if (active_threads <= 1) return null;
+    const start = thread.steal_ready_search_index % active_threads;
+    thread.steal_ready_search_index = start +% 1;
+    // Pass 1: batch-steal half of a peer's FIFO `runq` without disturbing its hot `runnext`.
+    for (0..active_threads) |offset| {
+        const idx = (start + @as(u32, @intCast(offset))) % active_threads;
+        const victim = &ev.threads.allocated[idx];
+        if (victim == thread) continue;
+        if (thread.stealFrom(ev, victim)) |ready_fiber| return ready_fiber;
+    }
+    // Pass 2: if all peer `runq`s are empty, steal a peer's `runnext` so a spinning
+    // fiber can never strand parallel work while idle workers are available.
+    for (0..active_threads) |offset| {
+        const idx = (start + @as(u32, @intCast(offset))) % active_threads;
+        const victim = &ev.threads.allocated[idx];
+        if (victim == thread) continue;
+        if (victim.runnext.load(.seq_cst) != null) {
+            if (victim.runnext.swap(null, .acq_rel)) |ready_fiber| return ready_fiber;
+        }
+    }
+    return null;
+}
+
+noinline fn findReadyFiberSlow(ev: *Evented, thread: *Thread) ?*Fiber {
+    if (ev.popGlobal(thread)) |ready_fiber| return ready_fiber;
+    return ev.stealReadyFiber(thread);
+}
+
+fn findReadyFiber(ev: *Evented, thread: *Thread) ?*Fiber {
+    if (thread.runnext.swap(null, .acq_rel)) |ready_fiber| {
+        @branchHint(.likely);
         return ready_fiber;
     }
-    // couldn't find anything to do, so we are now open for business
-    @atomicStore(?*Fiber, &thread.ready_queue, null, .monotonic);
-    return null;
+    if (thread.popLocal()) |ready_fiber| {
+        @branchHint(.likely);
+        return ready_fiber;
+    }
+    return ev.findReadyFiberSlow(thread);
+}
+
+/// Non-blocking kernel flush for `COOP_TASKRUN` / `CQ_OVERFLOW` completions.
+noinline fn enterFlushEvents(thread: *Thread, to_submit: u32) void {
+    @branchHint(.cold);
+    _ = thread.io_uring.enter(to_submit, 0, linux.IORING_ENTER_GETEVENTS) catch |err| switch (err) {
+        error.SignalInterrupt => 0,
+        else => |e| @panic(@errorName(e)),
+    };
+}
+
+/// Periodic I/O liveness poll run inside `SwitchMessage.handle` AFTER `contextSwitch`
+/// has completely saved the outgoing fiber's context. Flushes any queued SQEs and
+/// non-blockingly reaps ready CQEs (including `COOP_TASKRUN` task_work and CQ overflow
+/// flagged in `sq.flags`) so `sleep` / TCP completions never starve behind tight
+/// userspace futex/channel ping-pong loops — with zero syscalls when idle.
+noinline fn pollAfterSwitch(ev: *Evented, thread: *Thread) void {
+    @branchHint(.cold);
+    const has_sq = thread.io_uring.sq_ready() > 0;
+    if (thread.hasPendingKernelWork()) {
+        enterFlushEvents(thread, if (has_sq) thread.io_uring.flush_sq() else 0);
+    } else if (has_sq) {
+        thread.submit();
+    }
+    if (thread.io_uring.cq_ready() > 0) {
+        ev.pollCqesSmall(thread);
+    }
+}
+
+/// Fair 1-in-64 fiber pick: checks `popGlobal` FIRST (Go's `schedtick % 61` rule),
+/// then FIFO `popLocal`, BEFORE LIFO `runnext`, so spilled global fibers, I/O completions,
+/// and cross-thread wakeups can never sit behind a saturated local `runq` or ping-pong pair.
+noinline fn findReadyFiberFair(ev: *Evented, thread: *Thread) ?*Fiber {
+    @branchHint(.cold);
+    if (ev.popGlobal(thread)) |ready_fiber| return ready_fiber;
+    if (thread.popLocal()) |ready_fiber| return ready_fiber;
+    if (thread.runnext.swap(null, .acq_rel)) |ready_fiber| return ready_fiber;
+    return ev.stealReadyFiber(thread);
 }
 
 fn yield(ev: *Evented, maybe_ready_fiber: ?*Fiber, pending_task: SwitchMessage.PendingTask) void {
     const thread: *Thread = .current();
-    const ready_context = if (maybe_ready_fiber orelse ev.findReadyFiber(thread)) |ready_fiber|
-        &ready_fiber.context
-    else
-        &thread.idle_context;
+    const ready_context: *Io.fiber.Context = if (pending_task == .exit)
+        &thread.idle_context
+    else blk: {
+        thread.local_ticks +%= 1;
+        if (maybe_ready_fiber) |direct| break :blk &direct.context;
+        const next_fiber = if ((thread.local_ticks & poll_cadence_mask) == 0)
+            ev.findReadyFiberFair(thread)
+        else
+            ev.findReadyFiber(thread);
+        break :blk if (next_fiber) |ready_fiber| &ready_fiber.context else &thread.idle_context;
+    };
     const message: SwitchMessage = .{
         .contexts = .{
             .old = thread.current_context,
@@ -1073,111 +1501,219 @@ fn yield(ev: *Evented, maybe_ready_fiber: ?*Fiber, pending_task: SwitchMessage.P
     contextSwitch(&message).handle(ev);
 }
 
-fn schedule(ev: *Evented, thread: *Thread, ready_queue: Fiber.Queue) bool {
-    // shared fields of previous `Thread` must be initialized before later ones are marked as active
-    const new_thread_index = @atomicLoad(u32, &ev.threads.active, .acquire);
-    for (0..@min(max_idle_search, new_thread_index)) |_| {
-        defer thread.idle_search_index += 1;
-        if (thread.idle_search_index == new_thread_index) thread.idle_search_index = 0;
-        const idle_search_thread = &ev.threads.allocated[0..new_thread_index][thread.idle_search_index];
-        if (idle_search_thread == thread) continue;
-        if (@cmpxchgWeak(
-            ?*Fiber,
-            &idle_search_thread.ready_queue,
-            null,
-            ready_queue.head,
-            .release,
-            .monotonic,
-        )) |_| continue;
-        thread.enqueue().* = .{
-            .opcode = .MSG_RING,
-            .flags = linux.IOSQE_CQE_SKIP_SUCCESS,
-            .ioprio = 0,
-            .fd = idle_search_thread.io_uring.fd,
-            .off = @backingInt(Completion.Userdata.wakeup),
-            .addr = @backingInt(linux.IORING_MSG_RING_COMMAND.DATA),
-            .len = 0,
-            .rw_flags = 0,
-            .user_data = @backingInt(Completion.Userdata.wakeup),
-            .buf_index = 0,
-            .personality = 0,
-            .splice_fd_in = 0,
-            .addr3 = 0,
-            .resv = 0,
-        };
-        return true;
+noinline fn wakeParkedWorker(ev: *Evented, thread: *Thread) bool {
+    const active_threads = @atomicLoad(u32, &ev.threads.active, .acquire);
+    const start = thread.idle_search_index % active_threads;
+    thread.idle_search_index = start +% 1;
+    for (0..active_threads) |offset| {
+        const idx = (start + @as(u32, @intCast(offset))) % active_threads;
+        const other = &ev.threads.allocated[idx];
+        if (other == thread) continue;
+        if (!other.parked.load(.seq_cst)) continue;
+        if (other.parked.cmpxchgStrong(true, false, .acq_rel, .monotonic) == null) {
+            _ = ev.parked_threads.fetchSub(1, .seq_cst);
+            thread.enqueue().* = .{
+                .opcode = .MSG_RING,
+                .flags = linux.IOSQE_CQE_SKIP_SUCCESS,
+                .ioprio = 0,
+                .fd = other.io_uring.fd,
+                .off = @backingInt(Completion.Userdata.wakeup),
+                .addr = @backingInt(linux.IORING_MSG_RING_COMMAND.DATA),
+                .len = 0,
+                .rw_flags = 0,
+                .user_data = @backingInt(Completion.Userdata.wakeup),
+                .buf_index = 0,
+                .personality = 0,
+                .splice_fd_in = 0,
+                .addr3 = 0,
+                .resv = 0,
+            };
+            return true;
+        }
     }
-    spawn_thread: {
-        // previous failed reservations must have completed before retrying
-        if (new_thread_index == ev.threads.allocated.len or @cmpxchgWeak(
-            u32,
-            &ev.threads.reserved,
-            new_thread_index,
-            new_thread_index + 1,
-            .acquire,
-            .monotonic,
-        ) != null) break :spawn_thread;
-        const new_thread = &ev.threads.allocated[new_thread_index];
-        const next_thread_index = new_thread_index + 1;
-        var params = std.mem.zeroInit(linux.io_uring_params, .{
-            .flags = linux.IORING_SETUP_ATTACH_WQ |
-                linux.IORING_SETUP_R_DISABLED |
-                linux.IORING_SETUP_COOP_TASKRUN |
-                linux.IORING_SETUP_SINGLE_ISSUER,
-            .wq_fd = @as(u32, @intCast(ev.threads.allocated[0].io_uring.fd)),
-        });
-        new_thread.* = .{
-            .required_align = {},
-            .thread = undefined,
-            .idle_context = undefined,
-            .current_context = &new_thread.idle_context,
-            .ready_queue = ready_queue.head,
-            .free_queue = null,
-            .io_uring = IoUring.init_params(@as(u16, 1) << ev.log2_ring_entries, &params) catch |err| {
-                @atomicStore(u32, &ev.threads.reserved, new_thread_index, .release);
-                // no more access to `thread` after giving up reservation
-                log.warn("unable to create worker thread due to io_uring init failure: {s}", .{
-                    @errorName(err),
-                });
-                break :spawn_thread;
-            },
-            .idle_search_index = 0,
-            .steal_ready_search_index = 0,
-            .steal_free_search_index = 0,
-            .name_arena = .{},
-            .csprng = .uninitialized,
-        };
-        new_thread.thread = std.Thread.spawn(.{
-            .stack_size = idle_stack_size,
-            .allocator = ev.allocator(),
-        }, threadEntry, .{ ev, new_thread_index }) catch |err| {
-            new_thread.io_uring.deinit();
-            @atomicStore(u32, &ev.threads.reserved, new_thread_index, .release);
-            // no more access to `thread` after giving up reservation
-            log.warn("unable to create worker thread due spawn failure: {s}", .{@errorName(err)});
-            break :spawn_thread;
-        };
-        // shared fields of `Thread` must be initialized before being marked active
-        @atomicStore(u32, &ev.threads.active, next_thread_index, .release);
-        return false;
-    }
-    // nobody wanted it, so just queue it on ourselves
-    while (true) ready_queue.tail.status.queue_next = @cmpxchgWeak(
-        ?*Fiber,
-        &thread.ready_queue,
-        ready_queue.tail.status.queue_next,
-        ready_queue.head,
-        .acq_rel,
-        .acquire,
-    ) orelse break;
     return false;
+}
+
+noinline fn trySpawnWorker(ev: *Evented, first: *Fiber) bool {
+    @branchHint(.cold);
+    const new_thread_index = @atomicLoad(u32, &ev.threads.active, .acquire);
+    if (new_thread_index == ev.threads.allocated.len or @cmpxchgWeak(
+        u32,
+        &ev.threads.reserved,
+        new_thread_index,
+        new_thread_index + 1,
+        .acquire,
+        .monotonic,
+    ) != null) return false;
+    const new_thread = &ev.threads.allocated[new_thread_index];
+    const next_thread_index = new_thread_index + 1;
+    // Initialize `new_thread` fields in-place to avoid materializing a 4 KiB `Thread`
+    // struct temporary on the spawning fiber's stack (keeps tight 16 KiB stacks safe).
+    new_thread.required_align = {};
+    new_thread.thread = undefined;
+    new_thread.idle_context = undefined;
+    new_thread.current_context = &new_thread.idle_context;
+    new_thread.runnext = .init(first);
+    new_thread.runq_head = .init(0);
+    new_thread.runq_tail = .init(0);
+    new_thread.parked = .init(false);
+    new_thread.ring_enabled = .init(false);
+    new_thread.needs_wakeup_submit = false;
+    new_thread.local_ticks = 0;
+    new_thread.local_free = null;
+    new_thread.local_free_count = 0;
+    new_thread.free_queue = null;
+    new_thread.io_uring = initRing(
+        @as(u16, 1) << ev.log2_ring_entries,
+        linux.IORING_SETUP_ATTACH_WQ |
+            linux.IORING_SETUP_R_DISABLED |
+            linux.IORING_SETUP_COOP_TASKRUN |
+            linux.IORING_SETUP_SINGLE_ISSUER,
+        @as(u32, @intCast(ev.threads.allocated[0].io_uring.fd)),
+    ) catch |err| {
+        @atomicStore(u32, &ev.threads.reserved, new_thread_index, .release);
+        // no more access to `thread` after giving up reservation
+        log.warn("unable to create worker thread due to io_uring init failure: {s}", .{
+            @errorName(err),
+        });
+        return false;
+    };
+    new_thread.idle_search_index = 0;
+    new_thread.steal_ready_search_index = 0;
+    new_thread.steal_free_search_index = 0;
+    new_thread.name_arena = .{};
+    new_thread.csprng = .uninitialized;
+    new_thread.thread = std.Thread.spawn(.{
+        .stack_size = idle_stack_size,
+        .allocator = ev.allocator(),
+    }, threadEntry, .{ ev, new_thread_index }) catch |err| {
+        new_thread.io_uring.deinit();
+        @atomicStore(u32, &ev.threads.reserved, new_thread_index, .release);
+        // no more access to `thread` after giving up reservation
+        log.warn("unable to create worker thread due spawn failure: {s}", .{@errorName(err)});
+        return false;
+    };
+    // Happens-before gate: `threadEntry` spins on `ev.threads.active > new_thread_index`
+    // (.acquire) before running `first`, guaranteeing `new_thread.thread` and
+    // `ev.threads.active` are published before `first` can complete and enter `deinit()`.
+    @atomicStore(u32, &ev.threads.active, next_thread_index, .release);
+    return true;
+}
+
+fn schedule(ev: *Evented, thread: *Thread, ready_queue: Fiber.Queue) bool {
+    return ev.scheduleWithCallerBusy(thread, ready_queue, thread.current_context != &thread.idle_context);
+}
+
+/// Schedules `ready_queue` onto `thread` and wakes/spawns peers as needed.
+/// `caller_busy` is true whenever `thread` will NOT immediately drain `runnext`/`runq`
+/// itself — either because `thread` is running a fiber OR because `idle()` has already
+/// claimed `res.first_ready` into `maybe_ready_fiber` and will switch directly into it.
+fn scheduleWithCallerBusy(
+    ev: *Evented,
+    thread: *Thread,
+    ready_queue: Fiber.Queue,
+    caller_busy: bool,
+) bool {
+    const first = ready_queue.head;
+    const rest = first.status.queue_next;
+    first.status.queue_next = null;
+    if (rest != null) {
+        @branchHint(.unlikely);
+        return ev.scheduleBatch(thread, first, rest.?, caller_busy);
+    }
+
+    // Single-fiber hot path: lazily spawn a worker only when all existing workers are
+    // busy (`parked_threads == 0`) and we have parallel work.
+    if (@atomicLoad(u32, &ev.threads.active, .monotonic) < ev.threads.allocated.len and
+        ev.parked_threads.load(.acquire) == 0 and
+        (caller_busy or thread.runnext.load(.monotonic) != null))
+    {
+        if (ev.trySpawnWorker(first)) return false;
+    }
+
+    // Publish `first` into `thread.runnext` with `.seq_cst`. If `prev` is displaced,
+    // `pushLocal` publishes `prev` with `runq_tail.store(..., .seq_cst)`, maintaining full
+    // Dekker total ordering before checking `parked_threads.load(.seq_cst)`.
+    const prev = thread.runnext.swap(first, .seq_cst);
+    if (prev) |evicted| {
+        thread.pushLocal(ev, evicted);
+    }
+
+    if (ev.parked_threads.load(.seq_cst) > 0) {
+        var needs_submit = ev.wakeParkedWorker(thread);
+        if (prev != null and caller_busy and
+            ev.parked_threads.load(.seq_cst) > 0)
+        {
+            if (ev.wakeParkedWorker(thread)) needs_submit = true;
+        }
+        return needs_submit;
+    }
+    return false;
+}
+
+/// Multi-fiber batch scheduler (e.g. `Event.set`, `Condition.broadcast`, `futexWake(max)`,
+/// multi-CQE reap): publishes all `K` fibers and wakes/spawns up to `K` (when `caller_busy`)
+/// or `K - 1` (when `thread` is free on `idle_context`) peer workers so broadcasts and CQE
+/// batches feeding a multi-core barrier never stall.
+noinline fn scheduleBatch(
+    ev: *Evented,
+    thread: *Thread,
+    first: *Fiber,
+    initial_rest: *Fiber,
+    caller_busy: bool,
+) bool {
+    @branchHint(.cold);
+    var count: u32 = 1;
+    var cur: ?*Fiber = initial_rest;
+    while (cur) |f| {
+        const next = f.status.queue_next;
+        f.status.queue_next = null;
+        thread.pushLocal(ev, f);
+        count += 1;
+        cur = next;
+    }
+    if (thread.runnext.swap(first, .seq_cst)) |evicted| {
+        thread.pushLocal(ev, evicted);
+        count += 1;
+    }
+
+    const want_peers: u32 = if (caller_busy) count else count -| 1;
+    var needs_submit = false;
+    var i: u32 = 0;
+    while (i < want_peers) : (i += 1) {
+        if (ev.parked_threads.load(.seq_cst) > 0) {
+            if (ev.wakeParkedWorker(thread)) {
+                needs_submit = true;
+                continue;
+            }
+        }
+        if (@atomicLoad(u32, &ev.threads.active, .acquire) < ev.threads.allocated.len) {
+            const handoff = thread.popLocal() orelse thread.runnext.swap(null, .acq_rel) orelse break;
+            if (!ev.trySpawnWorker(handoff)) {
+                thread.pushLocal(ev, handoff);
+                break;
+            }
+            continue;
+        }
+        break;
+    }
+    return needs_submit;
 }
 
 fn threadEntry(ev: *Evented, index: u32) void {
     const thread: *Thread = &ev.threads.allocated[index];
     Thread.self = thread;
+    // Wait until `trySpawnWorker` has written `thread.thread` and published
+    // `ev.threads.active > index` (.release) before touching `runnext` or running any
+    // fiber, ensuring `deinit()` can never miss joining this thread.
+    while (@atomicLoad(u32, &ev.threads.active, .acquire) <= index) {
+        std.atomic.spinLoopHint();
+    }
     switch (linux.errno(linux.io_uring_register(thread.io_uring.fd, .REGISTER_ENABLE_RINGS, null, 0))) {
-        .SUCCESS => ev.idle(thread),
+        .SUCCESS => {
+            thread.ring_enabled.store(true, .release);
+            ev.idle(thread);
+        },
         else => |err| @panic(@tagName(err)),
     }
 }
@@ -1233,12 +1769,160 @@ fn mainIdleEntry() callconv(.naked) void {
 fn mainIdle(
     ev: *Evented,
     contexts: *const Io.fiber.Switch,
-) callconv(.withStackAlign(.c, @max(@alignOf(Thread), @alignOf(Io.fiber.Context)))) noreturn {
+) callconv(.withStackAlign(.c, @max(@alignOf(Io.fiber.Context), 16))) noreturn {
     const message: *const SwitchMessage = @fieldParentPtr("contexts", contexts);
     message.handle(ev);
     ev.idle(&ev.threads.allocated[0]);
     ev.yield(@ptrCast(&ev.main_fiber_buffer), .nothing);
     unreachable; // switched to dead fiber
+}
+
+const CqeDrainResult = struct {
+    first_ready: ?*Fiber = null,
+    extra_queue: ?Fiber.Queue = null,
+    needs_submit: bool = false,
+    exited: bool = false,
+};
+
+fn processCqeSlice(
+    thread: *Thread,
+    cqes: []const linux.io_uring_cqe,
+    res: *CqeDrainResult,
+) void {
+    for (cqes) |cqe| if (cqe.flags & linux.IORING_CQE_F_SKIP == 0) switch (@as(
+        Completion.Userdata,
+        @fromBackingInt(@intCast(cqe.user_data)),
+    )) {
+        .unused => unreachable, // bad submission queued?
+        .wakeup => {},
+        .futex_wake => switch (Completion.errno(.{ .result = cqe.res, .flags = cqe.flags })) {
+            .SUCCESS => recoverableOsBugDetected(), // success is skipped
+            .INVAL => {}, // invalid futex_wait() on ptr done elsewhere
+            .INTR, .CANCELED => recoverableOsBugDetected(), // `Completion.Userdata.futex_wake` is not cancelable
+            .FAULT => {}, // pointer became invalid while doing the wake
+            else => recoverableOsBugDetected(), // deadlock due to operating system bug
+        },
+        .close => switch (Completion.errno(.{ .result = cqe.res, .flags = cqe.flags })) {
+            .BADF => recoverableOsBugDetected(), // Always a race condition.
+            .INTR => {}, // This is still a success. See https://github.com/ziglang/zig/issues/2425
+            else => {},
+        },
+        .cleanup => @panic("failed to notify other threads that we are exiting"),
+        .exit => {
+            assert(res.first_ready == null and res.extra_queue == null); // pending async
+            res.exited = true;
+            return;
+        },
+        _ => if (@as(?*Fiber, ready_fiber: switch (@as(u2, @truncate(cqe.user_data))) {
+            0b00 => {
+                const ready_fiber: *Fiber = @ptrFromInt(cqe.user_data & ~@as(usize, 0b11));
+                ready_fiber.completion = .{
+                    .result = cqe.res,
+                    .flags = cqe.flags,
+                };
+                break :ready_fiber ready_fiber;
+            },
+            0b01 => {
+                const target_fiber: *Fiber = @ptrFromInt(cqe.user_data & ~@as(usize, 0b11));
+                const cs = @atomicLoad(Fiber.CancelStatus, &target_fiber.cancel_status, .acquire);
+                // Guard against stale cross-thread `MSG_RING` cancelations arriving after
+                // the target fiber already finished its SQE or was recycled into a new task.
+                if (cs.requested and
+                    cs.awaiting == Fiber.CancelStatus.Awaiting.fromIoUringFd(thread.io_uring.fd))
+                {
+                    thread.enqueue().* = .{
+                        .opcode = .ASYNC_CANCEL,
+                        .flags = linux.IOSQE_CQE_SKIP_SUCCESS,
+                        .ioprio = 0,
+                        .fd = 0,
+                        .off = 0,
+                        .addr = @intFromPtr(target_fiber),
+                        .len = 0,
+                        .rw_flags = 0,
+                        .user_data = @backingInt(Completion.Userdata.wakeup),
+                        .buf_index = 0,
+                        .personality = 0,
+                        .splice_fd_in = 0,
+                        .addr3 = 0,
+                        .resv = 0,
+                    };
+                    res.needs_submit = true;
+                }
+                break :ready_fiber null;
+            },
+            0b10 => {
+                const batch_userdata: *Io.Operation.Storage.Pending.Userdata =
+                    @ptrFromInt(cqe.user_data & ~@as(usize, 0b11));
+                const batch: *Io.Batch = @ptrFromInt(batch_userdata[0]);
+                var next: usize = 0b00;
+                batch_userdata[0..3].* = .{ next, @as(u32, @bitCast(cqe.res)), cqe.flags };
+                while (true) {
+                    next = @cmpxchgWeak(
+                        usize,
+                        @as(*usize, @ptrCast(&batch.userdata)),
+                        next,
+                        cqe.user_data,
+                        .release,
+                        .acquire,
+                    ) orelse break;
+                    batch_userdata[0] = next;
+                }
+                break :ready_fiber switch (@as(u2, @truncate(next))) {
+                    0b00 => @ptrFromInt(next),
+                    0b01 => null, // the timeout completion already woke this fiber
+                    0b10, 0b11 => null,
+                };
+            },
+            0b11 => switch (Completion.errno(.{ .result = cqe.res, .flags = cqe.flags })) {
+                .SUCCESS => unreachable, // no event count specified
+                .TIME => {
+                    const context: *usize = @ptrFromInt(cqe.user_data & ~@as(usize, 0b11));
+                    const fiber = @atomicRmw(usize, context, .Add, 0b01, .acquire);
+                    break :ready_fiber switch (@as(u2, @truncate(fiber))) {
+                        else => unreachable, // timeout completed multiple times
+                        0b00 => @ptrFromInt(fiber & ~@as(usize, 0b11)),
+                        0b10 => null,
+                    };
+                },
+                .CANCELED => null, // user data may have been invalidated
+                else => |err| unexpectedErrno(err) catch null,
+            },
+        })) |ready_fiber| {
+            assert(ready_fiber.status.queue_next == null);
+            if (res.first_ready == null) {
+                res.first_ready = ready_fiber;
+            } else if (res.extra_queue) |*ready_queue| {
+                ready_queue.tail.status.queue_next = ready_fiber;
+                ready_queue.tail = ready_fiber;
+            } else res.extra_queue = .{ .head = ready_fiber, .tail = ready_fiber };
+        },
+    };
+}
+
+/// Non-blocking CQE poll safe to run on a tight 16 KiB fiber stack (8 CQEs = 128 bytes;
+/// loops until all ready CQEs are drained so fibers stay strictly inside 2 OS pages).
+noinline fn pollCqesSmall(ev: *Evented, thread: *Thread) void {
+    @branchHint(.cold);
+    var res: CqeDrainResult = .{};
+    while (true) {
+        var cqes_buffer: [8]linux.io_uring_cqe = undefined;
+        const cqes = cqes_buffer[0 .. thread.io_uring.copy_cqes(&cqes_buffer, 0) catch |err| switch (err) {
+            error.SignalInterrupt => 0,
+            else => |e| @panic(@errorName(e)),
+        }];
+        if (cqes.len == 0) break;
+        processCqeSlice(thread, cqes, &res);
+        assert(!res.exited);
+    }
+    if (res.first_ready) |first| {
+        if (res.extra_queue) |extra| {
+            first.status.queue_next = extra.head;
+            if (ev.schedule(thread, .{ .head = first, .tail = extra.tail })) res.needs_submit = true;
+        } else {
+            if (ev.schedule(thread, .{ .head = first, .tail = first })) res.needs_submit = true;
+        }
+    }
+    if (res.needs_submit) thread.submit();
 }
 
 fn idle(ev: *Evented, thread: *Thread) void {
@@ -1248,12 +1932,74 @@ fn idle(ev: *Evented, thread: *Thread) void {
             ev.yield(ready_fiber, .nothing);
             maybe_ready_fiber = null;
         }
-        _ = thread.io_uring.submit_and_wait(1) catch |err| switch (err) {
-            error.SignalInterrupt => {},
-            else => |e| @panic(@errorName(e)),
-        };
-        var maybe_ready_queue: ?Fiber.Queue = null;
-        var needs_submit = false;
+
+        // If no SQEs are waiting to be flushed and no CQEs/task_work are ready yet, do a brief
+        // adaptive spin on multi-core pools before entering the kernel so tight in-process
+        // workloads (`channel_ring`, `fanout_fanin`) steal work without park/unpark syscalls.
+        if (thread.io_uring.sq_ready() == 0 and thread.io_uring.cq_ready() == 0 and
+            !thread.hasPendingKernelWork() and
+            @atomicLoad(u32, &ev.threads.active, .monotonic) > 1)
+        {
+            var spins: u32 = 0;
+            while (spins < idle_spin_iters) : (spins += 1) {
+                std.atomic.spinLoopHint();
+                if (thread.io_uring.cq_ready() > 0 or thread.hasPendingKernelWork()) break;
+                if (ev.findReadyFiber(thread)) |ready_fiber| {
+                    maybe_ready_fiber = ready_fiber;
+                    break;
+                }
+            }
+            if (maybe_ready_fiber != null) continue;
+        }
+
+        // Only park in `submit_and_wait(1)` if there are no ready CQEs or pending kernel
+        // task_work already waiting. Always run the post-`parked = true` Dekker re-check
+        // EVEN when `sq_ready() > 0`, because queued `IOSQE_CQE_SKIP_SUCCESS` SQEs complete
+        // with 0 CQEs and must not mask concurrently-published ready fibers.
+        if (thread.io_uring.cq_ready() == 0 and !thread.hasPendingKernelWork()) {
+            // Increment `parked_threads` BEFORE setting `thread.parked = true` so
+            // `wakeParkedWorker` can never observe `parked == true` and underflow
+            // `parked_threads`. Both stores are `.seq_cst` (Dekker pair with `schedule`).
+            _ = ev.parked_threads.fetchAdd(1, .seq_cst);
+            thread.parked.store(true, .seq_cst);
+
+            if (thread.io_uring.cq_ready() > 0 or thread.hasPendingKernelWork()) {
+                if (thread.parked.swap(false, .acq_rel)) {
+                    _ = ev.parked_threads.fetchSub(1, .seq_cst);
+                }
+                if (thread.hasPendingKernelWork()) {
+                    enterFlushEvents(thread, if (thread.io_uring.sq_ready() > 0) thread.io_uring.flush_sq() else 0);
+                } else if (thread.io_uring.sq_ready() > 0) {
+                    thread.submit();
+                }
+            } else if (ev.findReadyFiber(thread)) |ready_fiber| {
+                if (thread.parked.swap(false, .acq_rel)) {
+                    _ = ev.parked_threads.fetchSub(1, .seq_cst);
+                }
+                // Clear any deferred steal-wakeup flag before flushing pending SQEs so
+                // `SwitchMessage.handle` does not issue a redundant empty `submit()`.
+                thread.needs_wakeup_submit = false;
+                if (thread.io_uring.sq_ready() > 0) thread.submit();
+                maybe_ready_fiber = ready_fiber;
+                continue;
+            } else {
+                _ = thread.io_uring.submit_and_wait(1) catch |err| switch (err) {
+                    error.SignalInterrupt => {},
+                    else => |e| @panic(@errorName(e)),
+                };
+                if (thread.parked.swap(false, .acq_rel)) {
+                    _ = ev.parked_threads.fetchSub(1, .seq_cst);
+                }
+            }
+        } else {
+            if (thread.hasPendingKernelWork()) {
+                enterFlushEvents(thread, if (thread.io_uring.sq_ready() > 0) thread.io_uring.flush_sq() else 0);
+            } else if (thread.io_uring.sq_ready() > 0) {
+                thread.submit();
+            }
+        }
+
+        var res: CqeDrainResult = .{};
         while (true) {
             var cqes_buffer: [1 << 8]linux.io_uring_cqe = undefined;
             const cqes = cqes_buffer[0 .. thread.io_uring.copy_cqes(&cqes_buffer, 0) catch |err| switch (err) {
@@ -1261,120 +2007,20 @@ fn idle(ev: *Evented, thread: *Thread) void {
                 else => |e| @panic(@errorName(e)),
             }];
             if (cqes.len == 0) break;
-            for (cqes) |cqe| if (cqe.flags & linux.IORING_CQE_F_SKIP == 0) switch (@as(
-                Completion.Userdata,
-                @fromBackingInt(@intCast(cqe.user_data)),
-            )) {
-                .unused => unreachable, // bad submission queued?
-                .wakeup => {},
-                .futex_wake => switch (Completion.errno(.{ .result = cqe.res, .flags = cqe.flags })) {
-                    .SUCCESS => recoverableOsBugDetected(), // success is skipped
-                    .INVAL => {}, // invalid futex_wait() on ptr done elsewhere
-                    .INTR, .CANCELED => recoverableOsBugDetected(), // `Completion.Userdata.futex_wake` is not cancelable
-                    .FAULT => {}, // pointer became invalid while doing the wake
-                    else => recoverableOsBugDetected(), // deadlock due to operating system bug
-                },
-                .close => switch (Completion.errno(.{ .result = cqe.res, .flags = cqe.flags })) {
-                    .BADF => recoverableOsBugDetected(), // Always a race condition.
-                    .INTR => {}, // This is still a success. See https://github.com/ziglang/zig/issues/2425
-                    else => {},
-                },
-                .cleanup => @panic("failed to notify other threads that we are exiting"),
-                .exit => {
-                    assert(maybe_ready_fiber == null and maybe_ready_queue == null); // pending async
-                    return;
-                },
-                _ => if (@as(?*Fiber, ready_fiber: switch (@as(u2, @truncate(cqe.user_data))) {
-                    0b00 => {
-                        const ready_fiber: *Fiber = @ptrFromInt(cqe.user_data & ~@as(usize, 0b11));
-                        ready_fiber.resultPointer(Completion).* = .{
-                            .result = cqe.res,
-                            .flags = cqe.flags,
-                        };
-                        break :ready_fiber ready_fiber;
-                    },
-                    0b01 => {
-                        const target_fiber: *Fiber = @ptrFromInt(cqe.user_data & ~@as(usize, 0b11));
-                        const cs = @atomicLoad(Fiber.CancelStatus, &target_fiber.cancel_status, .acquire);
-                        // Guard against stale cross-thread `MSG_RING` cancelations arriving after
-                        // the target fiber already finished its SQE or was recycled into a new task.
-                        if (cs.requested and
-                            cs.awaiting == Fiber.CancelStatus.Awaiting.fromIoUringFd(thread.io_uring.fd))
-                        {
-                            thread.enqueue().* = .{
-                                .opcode = .ASYNC_CANCEL,
-                                .flags = linux.IOSQE_CQE_SKIP_SUCCESS,
-                                .ioprio = 0,
-                                .fd = 0,
-                                .off = 0,
-                                .addr = @intFromPtr(target_fiber),
-                                .len = 0,
-                                .rw_flags = 0,
-                                .user_data = @backingInt(Completion.Userdata.wakeup),
-                                .buf_index = 0,
-                                .personality = 0,
-                                .splice_fd_in = 0,
-                                .addr3 = 0,
-                                .resv = 0,
-                            };
-                            needs_submit = true;
-                        }
-                        break :ready_fiber null;
-                    },
-                    0b10 => {
-                        const batch_userdata: *Io.Operation.Storage.Pending.Userdata =
-                            @ptrFromInt(cqe.user_data & ~@as(usize, 0b11));
-                        const batch: *Io.Batch = @ptrFromInt(batch_userdata[0]);
-                        var next: usize = 0b00;
-                        batch_userdata[0..3].* = .{ next, @as(u32, @bitCast(cqe.res)), cqe.flags };
-                        while (true) {
-                            next = @cmpxchgWeak(
-                                usize,
-                                @as(*usize, @ptrCast(&batch.userdata)),
-                                next,
-                                cqe.user_data,
-                                .release,
-                                .acquire,
-                            ) orelse break;
-                            batch_userdata[0] = next;
-                        }
-                        break :ready_fiber switch (@as(u2, @truncate(next))) {
-                            0b00 => @ptrFromInt(next),
-                            0b01 => null, // the timeout completion already woke this fiber
-                            0b10, 0b11 => null,
-                        };
-                    },
-                    0b11 => switch (Completion.errno(.{ .result = cqe.res, .flags = cqe.flags })) {
-                        .SUCCESS => unreachable, // no event count specified
-                        .TIME => {
-                            const context: *usize = @ptrFromInt(cqe.user_data & ~@as(usize, 0b11));
-                            const fiber = @atomicRmw(usize, context, .Add, 0b01, .acquire);
-                            break :ready_fiber switch (@as(u2, @truncate(fiber))) {
-                                else => unreachable, // timeout completed multiple times
-                                0b00 => @ptrFromInt(fiber & ~@as(usize, 0b11)),
-                                0b10 => null,
-                            };
-                        },
-                        .CANCELED => null, // user data may have been invalidated
-                        else => |err| unexpectedErrno(err) catch null,
-                    },
-                })) |ready_fiber| {
-                    assert(ready_fiber.status.queue_next == null);
-                    if (maybe_ready_fiber == null) {
-                        maybe_ready_fiber = ready_fiber;
-                    } else if (maybe_ready_queue) |*ready_queue| {
-                        ready_queue.tail.status.queue_next = ready_fiber;
-                        ready_queue.tail = ready_fiber;
-                    } else maybe_ready_queue = .{ .head = ready_fiber, .tail = ready_fiber };
-                },
-            };
+            processCqeSlice(thread, cqes, &res);
+            if (res.exited) return;
         }
-        if (maybe_ready_queue) |ready_queue| {
-            if (ev.schedule(thread, ready_queue)) needs_submit = true;
+        maybe_ready_fiber = res.first_ready;
+        if (res.extra_queue) |ready_queue| {
+            // `idle()` has already claimed `res.first_ready` into `maybe_ready_fiber` and will
+            // switch directly into it without draining `runnext`/`runq`, so pass `caller_busy = true`
+            // so all fibers in `ready_queue` wake/spawn peers instead of assuming this thread is free.
+            assert(maybe_ready_fiber != null);
+            if (ev.scheduleWithCallerBusy(thread, ready_queue, true)) res.needs_submit = true;
         }
         // Flush queued ASYNC_CANCEL / MSG_RING SQEs before switching away to a ready fiber
         // so peer wakeups and cancelations are never stalled behind CPU work.
-        if (needs_submit and maybe_ready_fiber != null) thread.submit();
+        if (res.needs_submit and maybe_ready_fiber != null) thread.submit();
     }
 }
 
@@ -1382,12 +2028,20 @@ const SwitchMessage = struct {
     contexts: Io.fiber.Switch,
     pending_task: PendingTask,
 
+    const FutexWaitTask = struct {
+        ptr: *const u32,
+        expected: u32,
+        cancelable: bool,
+    };
+
     const PendingTask = union(enum) {
         nothing,
         reschedule,
         await: *Fiber,
         group_await: Group,
         group_cancel: Group,
+        futex_wait: FutexWaitTask,
+        finish_future,
         batch_await: *Io.Batch,
         destroy,
         exit,
@@ -1395,15 +2049,43 @@ const SwitchMessage = struct {
 
     fn handle(message: *const SwitchMessage, ev: *Evented) void {
         const thread: *Thread = .current();
-        thread.current_context = message.contexts.new;
+        // Lifetime invariant: `message` lives on the outgoing (`old`) fiber's stack.
+        // Once `handlePendingTask` runs (`.destroy`, `.finish_future`, `.reschedule`,
+        // `.await`, `.group_await`, `.group_cancel`, `.futex_wait`, `.batch_await`),
+        // another thread may immediately resume or reclaim `old`'s stack. Snapshot
+        // `new_ctx` and `pending_tag` into our own stack BEFORE calling `handlePendingTask`
+        // and never dereference `message` afterward.
+        const new_ctx = message.contexts.new;
+        const pending_tag = std.meta.activeTag(message.pending_task);
+        thread.current_context = new_ctx;
         if (tracy.enable) {
-            if (message.contexts.new != &thread.idle_context) {
-                const fiber: *Fiber = @alignCast(@fieldParentPtr("context", message.contexts.new));
+            if (new_ctx != &thread.idle_context) {
+                const fiber: *Fiber = @alignCast(@fieldParentPtr("context", new_ctx));
                 tracy.fiberEnter(fiber.name);
             } else tracy.fiberLeave();
         }
+        // Hot/cold split: I/O yields (`netRead`, `netWrite`, `sleep`) pass `.nothing`,
+        // keeping `handle`'s stack frame tiny (~64 B instead of ~880 B) on the hot path.
+        if (pending_tag != .nothing) {
+            @branchHint(.unlikely);
+            message.handlePendingTask(ev, thread);
+        }
+        if (thread.needs_wakeup_submit) {
+            @branchHint(.unlikely);
+            thread.needs_wakeup_submit = false;
+            thread.submit();
+        }
+        if (pending_tag != .exit and new_ctx != &thread.idle_context and
+            (thread.local_ticks & poll_cadence_mask) == 0)
+        {
+            ev.pollAfterSwitch(thread);
+        }
+    }
+
+    noinline fn handlePendingTask(message: *const SwitchMessage, ev: *Evented, thread: *Thread) void {
+        @branchHint(.cold);
         switch (message.pending_task) {
-            .nothing => {},
+            .nothing => unreachable,
             .reschedule => if (message.contexts.old != &thread.idle_context) {
                 const fiber: *Fiber = @alignCast(@fieldParentPtr("context", message.contexts.old));
                 assert(fiber.status.queue_next == null);
@@ -1430,6 +2112,17 @@ const SwitchMessage = struct {
                     if (ev.schedule(thread, .{ .head = fiber, .tail = fiber })) thread.submit();
                 }
             },
+            .futex_wait => |wait| handleFutexWait(ev, thread, message.contexts.old, wait),
+            .finish_future => {
+                // Publish `Fiber.finished` ONLY after `contextSwitch` has completely left
+                // `fiber`'s stack, preventing `await()` on another thread from calling
+                // `fiber.destroy()` and recycling `fiber` while `AsyncClosure.call` is still
+                // executing `ev.yield()` on its stack.
+                const fiber: *Fiber = @alignCast(@fieldParentPtr("context", message.contexts.old));
+                if (@atomicRmw(?*Fiber, &fiber.link.awaiter, .Xchg, Fiber.finished, .acq_rel)) |awaiter| {
+                    if (ev.schedule(thread, .{ .head = awaiter, .tail = awaiter })) thread.submit();
+                }
+            },
             .batch_await => |batch| {
                 const fiber: *Fiber = @alignCast(@fieldParentPtr("context", message.contexts.old));
                 if (@cmpxchgStrong(
@@ -1448,26 +2141,83 @@ const SwitchMessage = struct {
                 const fiber: *Fiber = @alignCast(@fieldParentPtr("context", message.contexts.old));
                 fiber.destroy();
             },
-            .exit => for (
-                ev.threads.allocated[0..@atomicLoad(u32, &ev.threads.active, .acquire)],
-            ) |*each_thread| {
-                thread.enqueue().* = .{
-                    .opcode = .MSG_RING,
-                    .flags = linux.IOSQE_CQE_SKIP_SUCCESS,
-                    .ioprio = 0,
-                    .fd = each_thread.io_uring.fd,
-                    .off = @backingInt(Completion.Userdata.exit),
-                    .addr = @backingInt(linux.IORING_MSG_RING_COMMAND.DATA),
-                    .len = 0,
-                    .rw_flags = 0,
-                    .user_data = @backingInt(Completion.Userdata.cleanup),
-                    .buf_index = 0,
-                    .personality = 0,
-                    .splice_fd_in = 0,
-                    .addr3 = 0,
-                    .resv = 0,
-                };
-            },
+            .exit => handleExit(ev, thread),
+        }
+    }
+
+    noinline fn handleFutexWait(
+        ev: *Evented,
+        thread: *Thread,
+        old_ctx: *Io.fiber.Context,
+        wait: FutexWaitTask,
+    ) void {
+        const waiter: *Fiber = @alignCast(@fieldParentPtr("context", old_ctx));
+        assert(waiter.status.queue_next == null);
+        const bucket_idx = futexBucketIndex(wait.ptr);
+        const bucket = &ev.futex_buckets[bucket_idx];
+        const cancelable = wait.cancelable and waiter.cancel_protection.check() == .unblocked;
+        bucket.mutex.lock();
+        if (@atomicLoad(u32, wait.ptr, .acquire) != wait.expected) {
+            bucket.mutex.unlock();
+            if (ev.schedule(thread, .{ .head = waiter, .tail = waiter })) thread.submit();
+        } else {
+            const node: Fiber.FutexWaitNode = .{
+                .addr = @intFromPtr(wait.ptr),
+                .prev = bucket.tail,
+                .next = null,
+            };
+            waiter.status = if (cancelable)
+                .{ .futex_wait = node }
+            else
+                .{ .futex_wait_uncancelable = node };
+            if (bucket.tail) |tail| {
+                tail.futexWaitNode().next = waiter;
+            } else {
+                bucket.head = waiter;
+            }
+            bucket.tail = waiter;
+            if (cancelable) {
+                const bucket_tag = Fiber.CancelStatus.Awaiting.fromFutexBucket(bucket_idx);
+                if (waiter.cancel_status.changeAwaiting(.nothing, bucket_tag)) {
+                    // Cancel was requested before we armed `bucket_tag`; abort park immediately.
+                    bucket.unlink(waiter);
+                    _ = waiter.cancel_status.changeAwaiting(bucket_tag, .nothing);
+                    waiter.status = .{ .queue_next = null };
+                    bucket.mutex.unlock();
+                    if (ev.schedule(thread, .{ .head = waiter, .tail = waiter })) thread.submit();
+                    return;
+                }
+            }
+            bucket.mutex.unlock();
+        }
+    }
+
+    noinline fn handleExit(ev: *Evented, thread: *Thread) void {
+        @branchHint(.cold);
+        for (
+            ev.threads.allocated[0..@atomicLoad(u32, &ev.threads.active, .acquire)],
+        ) |*each_thread| {
+            // Ensure freshly-spawned workers have finished `REGISTER_ENABLE_RINGS`
+            // before sending `MSG_RING(.exit)`; Linux rejects `MSG_RING` on a disabled ring.
+            while (!each_thread.ring_enabled.load(.acquire)) {
+                std.atomic.spinLoopHint();
+            }
+            thread.enqueue().* = .{
+                .opcode = .MSG_RING,
+                .flags = linux.IOSQE_CQE_SKIP_SUCCESS,
+                .ioprio = 0,
+                .fd = each_thread.io_uring.fd,
+                .off = @backingInt(Completion.Userdata.exit),
+                .addr = @backingInt(linux.IORING_MSG_RING_COMMAND.DATA),
+                .len = 0,
+                .rw_flags = 0,
+                .user_data = @backingInt(Completion.Userdata.cleanup),
+                .buf_index = 0,
+                .personality = 0,
+                .splice_fd_in = 0,
+                .addr3 = 0,
+                .resv = 0,
+            };
         }
     }
 };
@@ -1495,12 +2245,14 @@ const AsyncClosure = struct {
     evented: *Evented,
     fiber: *Fiber,
     start: *const fn (context: *const anyopaque, result: *anyopaque) void,
-    result_align: Alignment,
+    result_ptr: [*]u8,
 
-    fn fromFiber(fiber: *Fiber, allocation_size: usize) *AsyncClosure {
-        return @ptrFromInt(Fiber.max_context_align.max(.of(AsyncClosure)).backward(
-            @intFromPtr(fiber.allocatedEnd(allocation_size)) - Fiber.max_context_size,
-        ) - @sizeOf(AsyncClosure));
+    fn fromBelowAddr(upper_addr: usize, context_len: usize) *AsyncClosure {
+        comptime assert(@sizeOf(AsyncClosure) % Fiber.max_context_align.toByteUnits() == 0);
+        const context_addr = Fiber.max_context_align.max(.of(AsyncClosure)).backward(
+            upper_addr - context_len,
+        );
+        return @ptrFromInt(context_addr - @sizeOf(AsyncClosure));
     }
 
     fn contextPointer(closure: *AsyncClosure) [*]align(Fiber.max_context_align.toByteUnits()) u8 {
@@ -1537,10 +2289,9 @@ const AsyncClosure = struct {
     ) callconv(.withStackAlign(.c, @alignOf(AsyncClosure))) noreturn {
         const message: *const SwitchMessage = @fieldParentPtr("contexts", contexts);
         const ev = closure.evented;
-        const fiber = closure.fiber;
         message.handle(ev);
-        closure.start(closure.contextPointer(), fiber.resultBytes(closure.result_align));
-        ev.yield(@atomicRmw(?*Fiber, &fiber.link.awaiter, .Xchg, Fiber.finished, .acq_rel), .nothing);
+        closure.start(closure.contextPointer(), closure.result_ptr);
+        ev.yield(null, .finish_future);
         unreachable; // switched to dead fiber
     }
 };
@@ -1578,7 +2329,8 @@ fn concurrent(
         error.OutOfMemory => return error.ConcurrencyUnavailable,
     };
 
-    const closure: *AsyncClosure = .fromFiber(fiber, ev.fiber_allocation_size);
+    const result_ptr = fiber.resultBytes(result_len, result_alignment);
+    const closure: *AsyncClosure = .fromBelowAddr(@intFromPtr(result_ptr), context.len);
     fiber.* = .{
         .required_align = {},
         .context = switch (builtin.cpu.arch) {
@@ -1603,6 +2355,7 @@ fn concurrent(
         .status = .{ .queue_next = null },
         .cancel_status = .unrequested,
         .cancel_protection = .unblocked,
+        .completion = undefined,
         .name = if (tracy.enable) name: {
             const thread: *Thread = .current();
             var name_arena = thread.name_arena.promote(std.heap.page_allocator);
@@ -1619,7 +2372,7 @@ fn concurrent(
         .evented = ev,
         .fiber = fiber,
         .start = start,
-        .result_align = result_alignment,
+        .result_ptr = result_ptr,
     };
     @memcpy(closure.contextPointer(), context);
 
@@ -1638,7 +2391,7 @@ fn await(
     const awaiting: *Fiber = @ptrCast(@alignCast(future));
     if (@atomicLoad(?*Fiber, &awaiting.link.awaiter, .acquire) != Fiber.finished)
         ev.yield(null, .{ .await = awaiting });
-    @memcpy(result, awaiting.resultBytes(result_alignment));
+    @memcpy(result, awaiting.resultBytes(result.len, result_alignment));
     awaiting.destroy();
 }
 
@@ -2003,10 +2756,12 @@ const Group = struct {
         fiber: *Fiber,
         start: *const fn (context: *const anyopaque) void,
 
-        fn fromFiber(fiber: *Fiber, allocation_size: usize) *Group.AsyncClosure {
-            return @ptrFromInt(Fiber.max_context_align.max(.of(Group.AsyncClosure)).backward(
-                @intFromPtr(fiber.allocatedEnd(allocation_size)) - Fiber.max_context_size,
-            ) - @sizeOf(Group.AsyncClosure));
+        fn fromFiber(fiber: *Fiber, context_len: usize) *Group.AsyncClosure {
+            comptime assert(@sizeOf(Group.AsyncClosure) % Fiber.max_context_align.toByteUnits() == 0);
+            const context_addr = Fiber.max_context_align.max(.of(Group.AsyncClosure)).backward(
+                @intFromPtr(fiber) - context_len,
+            );
+            return @ptrFromInt(context_addr - @sizeOf(Group.AsyncClosure));
         }
 
         fn contextPointer(
@@ -2084,7 +2839,7 @@ fn groupConcurrent(
         error.OutOfMemory => return error.ConcurrencyUnavailable,
     };
 
-    const closure: *Group.AsyncClosure = .fromFiber(fiber, ev.fiber_allocation_size);
+    const closure: *Group.AsyncClosure = .fromFiber(fiber, context.len);
     fiber.* = .{
         .required_align = {},
         .context = switch (builtin.cpu.arch) {
@@ -2109,6 +2864,7 @@ fn groupConcurrent(
         .status = .{ .queue_next = null },
         .cancel_status = .unrequested,
         .cancel_protection = .unblocked,
+        .completion = undefined,
         .name = if (tracy.enable) name: {
             const thread: *Thread = .current();
             var name_arena = thread.name_arena.promote(std.heap.page_allocator);
@@ -2184,6 +2940,9 @@ fn checkCancel(userdata: ?*anyopaque) Io.Cancelable!void {
     }
 }
 
+/// Userspace sharded fiber futex wait for untimed waits (zero `io_uring` SQEs /
+/// syscalls); timed waits delegate to `futexWaitTimed` using `IORING_OP_FUTEX_WAIT`
+/// + `LINK_TIMEOUT`.
 fn futexWait(
     userdata: ?*anyopaque,
     ptr: *const u32,
@@ -2191,15 +2950,33 @@ fn futexWait(
     timeout: Io.Timeout,
 ) Io.Cancelable!void {
     const ev: *Evented = @ptrCast(@alignCast(userdata));
-    const timespec: ?linux.kernel_timespec, const clock: Io.Clock, const timeout_flags: u32 = timespec: switch (timeout) {
-        .none => .{
-            null,
-            .awake,
-            linux.IORING_TIMEOUT_ABS,
-        },
-        .duration => |duration| {
+    if (timeout != .none) {
+        @branchHint(.unlikely);
+        return ev.futexWaitTimed(ptr, expected, timeout);
+    }
+    try checkCancel(ev);
+    if (@atomicLoad(u32, ptr, .acquire) != expected) return;
+    ev.yield(null, .{ .futex_wait = .{
+        .ptr = ptr,
+        .expected = expected,
+        .cancelable = true,
+    } });
+    return checkCancel(ev);
+}
+
+noinline fn futexWaitTimed(
+    ev: *Evented,
+    ptr: *const u32,
+    expected: u32,
+    timeout: Io.Timeout,
+) Io.Cancelable!void {
+    @branchHint(.cold);
+    try checkCancel(ev);
+    const timespec: linux.kernel_timespec, const clock: Io.Clock, const timeout_flags: u32 = switch (timeout) {
+        .none => unreachable,
+        .duration => |duration| blk: {
             const ns = duration.raw.toNanoseconds();
-            break :timespec .{
+            break :blk .{
                 .{
                     .sec = @intCast(@divFloor(ns, std.time.ns_per_s)),
                     .nsec = @intCast(@mod(ns, std.time.ns_per_s)),
@@ -2208,9 +2985,9 @@ fn futexWait(
                 0,
             };
         },
-        .deadline => |deadline| {
+        .deadline => |deadline| blk: {
             const ns = deadline.raw.toNanoseconds();
-            break :timespec .{
+            break :blk .{
                 .{
                     .sec = @intCast(@divFloor(ns, std.time.ns_per_s)),
                     .nsec = @intCast(@mod(ns, std.time.ns_per_s)),
@@ -2220,65 +2997,60 @@ fn futexWait(
             };
         },
     };
+    const bucket = &ev.futex_buckets[futexBucketIndex(ptr)];
+    bucket.mutex.lock();
+    if (@atomicLoad(u32, ptr, .acquire) != expected) {
+        bucket.mutex.unlock();
+        return;
+    }
+    bucket.kernel_waiters += 1;
+    bucket.mutex.unlock();
+    defer {
+        bucket.mutex.lock();
+        bucket.kernel_waiters -= 1;
+        bucket.mutex.unlock();
+    }
+
     var cancel_region: CancelRegion = .init();
     defer cancel_region.deinit();
     const thread = try cancel_region.awaitIoUring();
-    if (timespec) |*timespec_ptr| {
-        const wait_sqe, const timeout_sqe = thread.enqueuePair();
-        wait_sqe.* = .{
-            .opcode = .FUTEX_WAIT,
-            .flags = linux.IOSQE_IO_LINK,
-            .ioprio = 0,
-            .fd = @bitCast(linux.FUTEX2_FLAGS{ .size = .U32, .private = true }),
-            .off = expected,
-            .addr = @intFromPtr(ptr),
-            .len = 0,
-            .rw_flags = 0,
-            .user_data = @intFromPtr(cancel_region.fiber),
-            .buf_index = 0,
-            .personality = 0,
-            .splice_fd_in = 0,
-            .addr3 = std.math.maxInt(u32),
-            .resv = 0,
-        };
-        timeout_sqe.* = .{
-            .opcode = .LINK_TIMEOUT,
-            .flags = linux.IOSQE_CQE_SKIP_SUCCESS,
-            .ioprio = 0,
-            .fd = 0,
-            .off = 0,
-            .addr = @intFromPtr(timespec_ptr),
-            .len = 1,
-            .rw_flags = timeout_flags | @as(u32, switch (clock) {
-                .real => linux.IORING_TIMEOUT_REALTIME,
-                else => 0,
-                .boot => linux.IORING_TIMEOUT_BOOTTIME,
-            }),
-            .user_data = @backingInt(Completion.Userdata.wakeup),
-            .buf_index = 0,
-            .personality = 0,
-            .splice_fd_in = 0,
-            .addr3 = 0,
-            .resv = 0,
-        };
-    } else {
-        thread.enqueue().* = .{
-            .opcode = .FUTEX_WAIT,
-            .flags = 0,
-            .ioprio = 0,
-            .fd = @bitCast(linux.FUTEX2_FLAGS{ .size = .U32, .private = true }),
-            .off = expected,
-            .addr = @intFromPtr(ptr),
-            .len = 0,
-            .rw_flags = 0,
-            .user_data = @intFromPtr(cancel_region.fiber),
-            .buf_index = 0,
-            .personality = 0,
-            .splice_fd_in = 0,
-            .addr3 = std.math.maxInt(u32),
-            .resv = 0,
-        };
-    }
+    const wait_sqe, const timeout_sqe = thread.enqueuePair();
+    wait_sqe.* = .{
+        .opcode = .FUTEX_WAIT,
+        .flags = linux.IOSQE_IO_LINK,
+        .ioprio = 0,
+        .fd = @bitCast(linux.FUTEX2_FLAGS{ .size = .U32, .private = true }),
+        .off = expected,
+        .addr = @intFromPtr(ptr),
+        .len = 0,
+        .rw_flags = 0,
+        .user_data = @intFromPtr(cancel_region.fiber),
+        .buf_index = 0,
+        .personality = 0,
+        .splice_fd_in = 0,
+        .addr3 = std.math.maxInt(u32),
+        .resv = 0,
+    };
+    timeout_sqe.* = .{
+        .opcode = .LINK_TIMEOUT,
+        .flags = linux.IOSQE_CQE_SKIP_SUCCESS,
+        .ioprio = 0,
+        .fd = 0,
+        .off = 0,
+        .addr = @intFromPtr(&timespec),
+        .len = 1,
+        .rw_flags = timeout_flags | @as(u32, switch (clock) {
+            .real => linux.IORING_TIMEOUT_REALTIME,
+            else => 0,
+            .boot => linux.IORING_TIMEOUT_BOOTTIME,
+        }),
+        .user_data = @backingInt(Completion.Userdata.wakeup),
+        .buf_index = 0,
+        .personality = 0,
+        .splice_fd_in = 0,
+        .addr3 = 0,
+        .resv = 0,
+    };
     ev.yield(null, .nothing);
     switch (cancel_region.errno()) {
         .SUCCESS => {}, // notified by `wake()`
@@ -2298,63 +3070,133 @@ fn futexWait(
 
 fn futexWaitUncancelable(userdata: ?*anyopaque, ptr: *const u32, expected: u32) void {
     const ev: *Evented = @ptrCast(@alignCast(userdata));
-    var cancel_region: CancelRegion = .initBlocked();
-    defer cancel_region.deinit();
-    const thread = cancel_region.awaitIoUring() catch |err| switch (err) {
-        error.Canceled => unreachable, // blocked
-    };
-    thread.enqueue().* = .{
-        .opcode = .FUTEX_WAIT,
-        .flags = 0,
-        .ioprio = 0,
-        .fd = @bitCast(linux.FUTEX2_FLAGS{ .size = .U32, .private = true }),
-        .off = expected,
-        .addr = @intFromPtr(ptr),
-        .len = 0,
-        .rw_flags = 0,
-        .user_data = @intFromPtr(cancel_region.fiber),
-        .buf_index = 0,
-        .personality = 0,
-        .splice_fd_in = 0,
-        .addr3 = std.math.maxInt(u32),
-        .resv = 0,
-    };
-    ev.yield(null, .nothing);
-    switch (cancel_region.errno()) {
-        .SUCCESS => {}, // notified by `wake()`
-        .INTR, .CANCELED => {}, // caller's responsibility to retry
-        .AGAIN => {}, // ptr.* != expect
-        .INVAL => {}, // possibly timeout overflow
-        .FAULT => recoverableOsBugDetected(), // ptr was invalid
-        else => recoverableOsBugDetected(),
-    }
+    if (@atomicLoad(u32, ptr, .acquire) != expected) return;
+    ev.yield(null, .{ .futex_wait = .{
+        .ptr = ptr,
+        .expected = expected,
+        .cancelable = false,
+    } });
 }
 
 fn futexWake(userdata: ?*anyopaque, ptr: *const u32, max_waiters: u32) void {
+    if (max_waiters == 0) return;
     const ev: *Evented = @ptrCast(@alignCast(userdata));
-    _ = ev;
+    const addr = @intFromPtr(ptr);
+    const bucket_idx = futexBucketIndex(ptr);
+    const bucket = &ev.futex_buckets[bucket_idx];
+
+    var woken_head: ?*Fiber = null;
+    var woken_tail: ?*Fiber = null;
+    var woken_count: u32 = 0;
+
+    bucket.mutex.lock();
+    var cur = bucket.head;
+    while (cur) |waiter| {
+        const node = waiter.futexWaitNode();
+        const next = node.next;
+        if (node.addr == addr) {
+            const was_cancelable = waiter.status == .futex_wait;
+            bucket.unlink(waiter);
+            waiter.status = .{ .queue_next = null };
+            if (was_cancelable) {
+                _ = waiter.cancel_status.changeAwaiting(
+                    Fiber.CancelStatus.Awaiting.fromFutexBucket(bucket_idx),
+                    .nothing,
+                );
+            }
+            if (woken_tail) |t| {
+                t.status.queue_next = waiter;
+                woken_tail = waiter;
+            } else {
+                woken_head = waiter;
+                woken_tail = waiter;
+            }
+            woken_count += 1;
+            if (woken_count == max_waiters) break;
+        }
+        cur = next;
+    }
+    const has_kernel_waiters = bucket.kernel_waiters > 0;
+    bucket.mutex.unlock();
+
     const thread: *Thread = .current();
-    thread.enqueue().* = .{
-        .opcode = .FUTEX_WAKE,
-        .flags = linux.IOSQE_CQE_SKIP_SUCCESS,
-        .ioprio = 0,
-        .fd = @bitCast(linux.FUTEX2_FLAGS{ .size = .U32, .private = true }),
-        .off = max_waiters,
-        .addr = @intFromPtr(ptr),
-        .len = 0,
-        .rw_flags = 0,
-        .user_data = @backingInt(Completion.Userdata.futex_wake),
-        .buf_index = 0,
-        .personality = 0,
-        .splice_fd_in = 0,
-        .addr3 = std.math.maxInt(u32),
-        .resv = 0,
-    };
-    thread.submit();
+    var needs_submit = false;
+    if (woken_head) |head| {
+        if (ev.schedule(thread, .{ .head = head, .tail = woken_tail.? })) {
+            needs_submit = true;
+        }
+    }
+    if (has_kernel_waiters and woken_count < max_waiters) {
+        @branchHint(.unlikely);
+        thread.enqueue().* = .{
+            .opcode = .FUTEX_WAKE,
+            .flags = linux.IOSQE_CQE_SKIP_SUCCESS,
+            .ioprio = 0,
+            .fd = @bitCast(linux.FUTEX2_FLAGS{ .size = .U32, .private = true }),
+            .off = max_waiters - woken_count,
+            .addr = addr,
+            .len = 0,
+            .rw_flags = 0,
+            .user_data = @backingInt(Completion.Userdata.futex_wake),
+            .buf_index = 0,
+            .personality = 0,
+            .splice_fd_in = 0,
+            .addr3 = std.math.maxInt(u32),
+            .resv = 0,
+        };
+        needs_submit = true;
+    }
+    if (needs_submit) thread.submit();
 }
 
+/// Thin hot/cold dispatcher keeping `operate`'s stack frame minimal on the hot
+/// `.net_read` / `.net_write` paths (prevents ZestSSA from reserving stack slots
+/// for all 7 `Io.Operation` variants simultaneously on every socket call).
 fn operate(userdata: ?*anyopaque, operation: Io.Operation) Io.Cancelable!Io.Operation.Result {
     const ev: *Evented = @ptrCast(@alignCast(userdata));
+    return switch (operation) {
+        .net_read => |o| ev.operateNetRead(o.socket_handle, o.data, o.control),
+        .net_write => |o| ev.operateNetWrite(o.socket_handle, o.header, o.data, o.splat, o.control),
+        else => ev.operateSlow(operation),
+    };
+}
+
+noinline fn operateNetRead(
+    ev: *Evented,
+    socket_handle: net.Socket.Handle,
+    data: [][]u8,
+    control: []u8,
+) Io.Cancelable!Io.Operation.Result {
+    var cancel_region: CancelRegion = .init();
+    defer cancel_region.deinit();
+    return .{
+        .net_read = ev.netRead(&cancel_region, socket_handle, data, control) catch |err| switch (err) {
+            error.Canceled => |e| return e,
+            else => |e| e,
+        },
+    };
+}
+
+noinline fn operateNetWrite(
+    ev: *Evented,
+    socket_handle: net.Socket.Handle,
+    header: []const u8,
+    data: []const []const u8,
+    splat: usize,
+    control: []const u8,
+) Io.Cancelable!Io.Operation.Result {
+    var cancel_region: CancelRegion = .init();
+    defer cancel_region.deinit();
+    return .{
+        .net_write = ev.netWrite(&cancel_region, socket_handle, header, data, splat, control) catch |err| switch (err) {
+            error.Canceled => |e| return e,
+            else => |e| e,
+        },
+    };
+}
+
+noinline fn operateSlow(ev: *Evented, operation: Io.Operation) Io.Cancelable!Io.Operation.Result {
+    @branchHint(.cold);
     var maybe_sync: CancelRegion.Sync.Maybe = .{ .cancel_region = .init() };
     defer maybe_sync.deinit(ev);
     return switch (operation) {
@@ -2407,30 +3249,7 @@ fn operate(userdata: ?*anyopaque, operation: Io.Operation) Io.Cancelable!Io.Oper
                 };
             },
         },
-        .net_read => |o| .{
-            .net_read = ev.netRead(
-                &maybe_sync.cancel_region,
-                o.socket_handle,
-                o.data,
-                o.control,
-            ) catch |err| switch (err) {
-                error.Canceled => |e| return e,
-                else => |e| e,
-            },
-        },
-        .net_write => |o| .{
-            .net_write = ev.netWrite(
-                &maybe_sync.cancel_region,
-                o.socket_handle,
-                o.header,
-                o.data,
-                o.splat,
-                o.control,
-            ) catch |err| switch (err) {
-                error.Canceled => |e| return e,
-                else => |e| e,
-            },
-        },
+        .net_read, .net_write => unreachable,
     };
 }
 
@@ -5850,6 +6669,9 @@ fn netSend(
     return .{ null, i };
 }
 
+/// Hot/cold stack-frame split for socket reads: single contiguous buffer with no
+/// control data runs `.RECV` directly with zero `iovec`/`msghdr` stack locals;
+/// scatter-gather and control-message reads delegate to `noinline netReadSlow`.
 fn netRead(
     ev: *Evented,
     cancel_region: *CancelRegion,
@@ -5857,6 +6679,58 @@ fn netRead(
     data: [][]u8,
     control: []u8,
 ) net.Stream.Reader.Error!net.Stream.ReadResult {
+    if (control.len == 0 and data.len == 1 and data[0].len > 0 and data[0].len <= 0xfffff000) {
+        @branchHint(.likely);
+        const buf = data[0];
+        while (true) {
+            const thread = try cancel_region.awaitIoUring();
+            thread.enqueue().* = .{
+                .opcode = .RECV,
+                .flags = 0,
+                .ioprio = 0,
+                .fd = fd,
+                .off = 0,
+                .addr = @intFromPtr(buf.ptr),
+                .len = @intCast(buf.len),
+                .rw_flags = 0,
+                .user_data = @intFromPtr(cancel_region.fiber),
+                .buf_index = 0,
+                .personality = 0,
+                .splice_fd_in = 0,
+                .addr3 = 0,
+                .resv = 0,
+            };
+            ev.yield(null, .nothing);
+            const completion = cancel_region.completion();
+            switch (completion.errno()) {
+                .SUCCESS => return .{
+                    .data_len = @as(u32, @bitCast(completion.result)),
+                    .control_len = 0,
+                    .control_truncated = false,
+                },
+                .INTR, .CANCELED => {},
+                .INVAL, .FAULT, .AGAIN, .BADF => |err| return errnoBug(err),
+                .NOBUFS, .NOMEM => return error.SystemResources,
+                .NOTCONN, .PIPE => return error.SocketUnconnected,
+                .CONNRESET => return error.ConnectionResetByPeer,
+                .TIMEDOUT => return error.ConnectionTimedOut,
+                .NETDOWN => return error.NetworkDown,
+                .ACCES => return error.AccessDenied,
+                else => |err| return unexpectedErrno(err),
+            }
+        }
+    }
+    return ev.netReadSlow(cancel_region, fd, data, control);
+}
+
+noinline fn netReadSlow(
+    ev: *Evented,
+    cancel_region: *CancelRegion,
+    fd: net.Socket.Handle,
+    data: [][]u8,
+    control: []u8,
+) net.Stream.Reader.Error!net.Stream.ReadResult {
+    @branchHint(.cold);
     var iovecs_buffer: [max_iovecs_len]iovec = undefined;
     var i: usize = 0;
     for (data) |buf| {
@@ -5869,8 +6743,6 @@ fn netRead(
     const dest = iovecs_buffer[0..i];
     assert(dest[0].len > 0);
 
-    // Hot path: single contiguous buffer with no control data uses `.RECV` directly,
-    // avoiding `msghdr`/`iovec` marshaling overhead on every socket read.
     const use_recv = control.len == 0 and dest.len == 1 and dest[0].len <= 0xfffff000;
     while (true) {
         var msg: linux.msghdr = undefined;
@@ -5940,6 +6812,10 @@ fn netRead(
     }
 }
 
+/// Hot/cold stack-frame split for socket writes: single contiguous buffer with no
+/// header, splat == 1, and no control data runs `.SEND` directly with zero `iovec`,
+/// `splat_backup_buffer`, or `msghdr_const` stack locals; scatter-gather, header,
+/// splat, and control writes delegate to `noinline netWriteSlow`.
 fn netWrite(
     ev: *Evented,
     cancel_region: *CancelRegion,
@@ -5949,6 +6825,60 @@ fn netWrite(
     splat: usize,
     control: []const u8,
 ) net.Stream.Writer.Error!usize {
+    if (control.len == 0 and header.len == 0 and data.len == 1 and splat == 1 and data[0].len <= 0xfffff000) {
+        @branchHint(.likely);
+        const buf = data[0];
+        if (buf.len == 0) return 0;
+        while (true) {
+            const thread = try cancel_region.awaitIoUring();
+            thread.enqueue().* = .{
+                .opcode = .SEND,
+                .flags = 0,
+                .ioprio = 0,
+                .fd = fd,
+                .off = 0,
+                .addr = @intFromPtr(buf.ptr),
+                .len = @intCast(buf.len),
+                .rw_flags = linux.MSG.NOSIGNAL,
+                .user_data = @intFromPtr(cancel_region.fiber),
+                .buf_index = 0,
+                .personality = 0,
+                .splice_fd_in = 0,
+                .addr3 = 0,
+                .resv = 0,
+            };
+            ev.yield(null, .nothing);
+            const completion = cancel_region.completion();
+            switch (completion.errno()) {
+                .SUCCESS => return @as(u32, @bitCast(completion.result)),
+                .INTR, .CANCELED => {},
+                .ACCES, .AGAIN, .BADF, .DESTADDRREQ, .FAULT, .INVAL, .ISCONN, .MSGSIZE, .NOTSOCK, .OPNOTSUPP => |err| return errnoBug(err),
+                .ALREADY => return error.FastOpenAlreadyInProgress,
+                .CONNRESET => return error.ConnectionResetByPeer,
+                .NOBUFS, .NOMEM => return error.SystemResources,
+                .PIPE, .NOTCONN => return error.SocketUnconnected,
+                .AFNOSUPPORT => return error.AddressFamilyUnsupported,
+                .HOSTUNREACH => return error.HostUnreachable,
+                .NETUNREACH => return error.NetworkUnreachable,
+                .TIMEDOUT => return error.ConnectionTimedOut,
+                .NETDOWN => return error.NetworkDown,
+                else => |err| return unexpectedErrno(err),
+            }
+        }
+    }
+    return ev.netWriteSlow(cancel_region, fd, header, data, splat, control);
+}
+
+noinline fn netWriteSlow(
+    ev: *Evented,
+    cancel_region: *CancelRegion,
+    fd: net.Socket.Handle,
+    header: []const u8,
+    data: []const []const u8,
+    splat: usize,
+    control: []const u8,
+) net.Stream.Writer.Error!usize {
+    @branchHint(.cold);
     var iovecs: [max_iovecs_len]iovec_const = undefined;
     var iovlen: iovlen_t = 0;
     addBuf(&iovecs, &iovlen, header);
@@ -5984,8 +6914,6 @@ fn netWrite(
     }
     if (iovlen == 0 and control.len == 0) return 0;
 
-    // Hot path: single contiguous payload with no control data uses `.SEND` directly,
-    // avoiding `msghdr`/`iovec` copies into the kernel on every response write.
     const use_send = control.len == 0 and iovlen == 1 and iovecs[0].len <= 0xfffff000;
     const msg: linux.msghdr_const = .{
         .name = null,

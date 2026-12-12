@@ -909,7 +909,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         lines.append(f"- **`std.Io.Uring` Probe:** Available on both toolchains ({uring['detail']}).")
     else:
         zest_status = (
-            "**Compiles & runs cleanly on Zest** (`std.Io.Uring` M:N Linux `io_uring` fiber runtime, 4 threads, 64 KiB stacks)"
+            "**Compiles & runs cleanly on Zest** (`std.Io.Uring` M:N Linux `io_uring` fiber runtime, 4 threads, 16 KiB fiber stacks)"
             if uring.get("zest_compiles")
             else f"Zest probe: `{uring.get('zest_detail', 'unknown')}`"
         )

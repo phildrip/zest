@@ -132,7 +132,7 @@ pub fn main(init: std.process.Init) !void {
             try uring.init(alloc, .{
                 .backing_allocator_needs_mutex = false,
                 .thread_limit = 3,
-                .stack_size = 64 * 1024,
+                .stack_size = 16 * 1024,
                 .log2_ring_entries = 10,
             });
             defer uring.deinit();

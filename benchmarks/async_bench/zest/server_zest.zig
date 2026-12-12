@@ -153,11 +153,14 @@ pub fn main(init: std.process.Init) !void {
             if (builtin.os.tag != .linux) return error.UnsupportedOs;
             // 1 main thread + 3 worker threads = 4 OS threads matching 4 pinned cores.
             // 2^11 = 2048 SQEs per ring avoids SQ backpressure even at C=2048.
+            // With top-of-allocation Fiber headers and hot/cold `operate`/`netRead`/`netWrite`
+            // stack-frame splits, 16 KiB usable fiber stacks leave >10 KiB headroom above
+            // the 4096-byte `read_buf` while touching only 2 pages (8 KiB) per connection.
             var uring: std.Io.Uring = undefined;
             try uring.init(alloc, .{
                 .backing_allocator_needs_mutex = false,
                 .thread_limit = 3,
-                .stack_size = 64 * 1024,
+                .stack_size = 16 * 1024,
                 .log2_ring_entries = 11,
             });
             defer uring.deinit();
