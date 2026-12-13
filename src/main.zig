@@ -91,6 +91,7 @@ const normal_usage =
     \\
     \\  ast-check        Look for simple compile errors in any set of files
     \\  fmt              Reformat Zig source into canonical form
+    \\  lsp              Start Zest Language Server (JSON-RPC 2.0 over stdio)
     \\  reduce           Minimize a bug report
     \\  translate-c      Convert C code to Zig code
     \\  translate-cpp    Convert C++ code to Zig code
@@ -263,6 +264,7 @@ const Cmd = enum {
     @"translate-cpp",
     rc,
     fmt,
+    lsp,
     objcopy,
     objdump,
     std,
@@ -411,6 +413,10 @@ fn mainArgs(
         .fmt => {
             dev.check(.fmt_command);
             return @import("fmt.zig").run(gpa, arena, io, cmd_args);
+        },
+        .lsp => {
+            dev.check(.lsp_command);
+            return @import("zest_lsp.zig").run(gpa, arena, io, cmd_args, environ_map);
         },
         .objcopy => {
             return jitCmd(gpa, arena, io, cmd_args, environ_map, .{
