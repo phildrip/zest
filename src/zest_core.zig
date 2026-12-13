@@ -331,6 +331,7 @@ fn isDirectHeapOwnerType(ty: Type, zcu: *Zcu) bool {
         ZestCommon.isMultiArrayListStruct(u, zcu) or
         ZestCommon.isStdZestBox(u, zcu) or
         ZestCommon.isStdZestOwnedSlice(u, zcu) or
+        ZestCommon.isStdZestSlotMap(u, zcu) or
         isStdZestScope(u, zcu) or
         ZestCommon.isAnyFutureType(u, zcu) or
         ZestCommon.isAnyTaskGroupType(u, zcu) or
@@ -409,6 +410,41 @@ fn extractOwnedSliceElemType(u: Type, zcu: *Zcu) ?Type {
     return null;
 }
 
+/// Extracts the element type `T` from `std.zest.SlotMap(T)`.
+///
+/// How: Inspects the `values: ArrayListUnmanaged(?T)` field when resolved (unwrapping
+/// exactly one optional layer so `SlotMap(?U)` preserves `?U`), falling back to the
+/// struct's comptime type capture so cyclic/recursive structs resolve cleanly.
+fn extractSlotMapElemType(u: Type, zcu: *Zcu) ?Type {
+    const ip = &zcu.intern_pool;
+    if (u.zigTypeTag(zcu) != .@"struct" or u.isTuple(zcu)) return null;
+    const st = ip.loadStructType(u.toIntern());
+    if (ZestCommon.structFieldsAreResolved(st, ip)) {
+        for (st.field_names.get(ip), st.field_types.get(ip)) |fname_ip, fty_ip| {
+            if (std.mem.eql(u8, fname_ip.toSlice(ip), "values")) {
+                const list_ty: Type = .fromInterned(fty_ip);
+                if (extractArrayListElemType(list_ty, zcu)) |opt_elem| {
+                    if (!ZestCommon.isPoisonOrNone(opt_elem) and opt_elem.zigTypeTag(zcu) == .optional) {
+                        return opt_elem.optionalChild(zcu);
+                    }
+                }
+                break;
+            }
+        }
+    }
+    for (st.captures.get(ip)) |cap| {
+        switch (cap.unwrap()) {
+            .@"comptime" => |ci| {
+                if (ci != .none and ip.typeOf(ci) == .type_type) {
+                    return .fromInterned(ci);
+                }
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
 /// Returns true if `u` is a managed `std` container (`AlignedManaged` or `hash_map.HashMap`)
 /// that embeds a `std.mem.Allocator` field internally.
 fn isManagedStdContainer(u: Type, zcu: *Zcu) bool {
@@ -465,10 +501,11 @@ fn isContainerSafeOwnerTypeRec(ty: Type, zcu: *Zcu, stack: *[32]InternPool.Index
             {
                 break :blk false;
             }
-            // Pure heap owners (Box, OwnedSlice, unmanaged ArrayList/HashMap/ArrayHashMap)
+            // Pure heap owners (Box, OwnedSlice, SlotMap, unmanaged ArrayList/HashMap/ArrayHashMap)
             // are trivially relocatable and uniformly destructible via `deinitOwned`.
             if (ZestCommon.isStdZestBox(u, zcu) or
                 ZestCommon.isStdZestOwnedSlice(u, zcu) or
+                ZestCommon.isStdZestSlotMap(u, zcu) or
                 ZestCommon.isArrayListStruct(u, zcu) or
                 ZestCommon.isHashMapStruct(u, zcu))
             {
@@ -1202,6 +1239,14 @@ fn classifyTypeRec(ty: Type, zcu: *Zcu, pt: ?Zcu.PerThread, stack: *[32]Classify
                 if (eu == .owner and isContainerSafeOwnerType(elem, zcu)) return .owner;
                 return .forbidden;
             }
+            if (ZestCommon.isStdZestSlotMap(u, zcu)) {
+                stack[depth].is_owning_indirection = true;
+                const elem = extractSlotMapElemType(u, zcu) orelse return .forbidden;
+                const eu = classifyTypeRec(elem, zcu, pt, stack, depth + 1);
+                if (eu == .value) return .owner;
+                if (eu == .owner and isContainerSafeOwnerType(elem, zcu)) return .owner;
+                return .forbidden;
+            }
             if (ZestCommon.isPoolStruct(u, zcu) or
                 ZestCommon.isStdZestStructType(u, zcu, "zest.Pool(", .{}))
             {
@@ -1668,6 +1713,19 @@ fn explainForbiddenTypeRec(
                     if (eu != .value and eu != .owner) return formatForbiddenReason(buf, p, "container 'OwnedSlice' requires Value or movable Owner elements (got {s}){s}", .{ universeDisplayName(eu), containerElemHint(eu) });
                 }
                 return formatForbiddenReason(buf, p, "container 'OwnedSlice' requires Value or movable Owner elements", .{});
+            }
+            if (ZestCommon.isStdZestSlotMap(u, zcu)) {
+                stack[depth].is_owning_indirection = true;
+                if (extractSlotMapElemType(u, zcu)) |elem| {
+                    var cstack = stack.*;
+                    const eu = classifyTypeRec(elem, zcu, null, &cstack, depth + 1);
+                    if (eu == .forbidden) return explainForbiddenTypeRec(elem, zcu, stack, depth + 1, path, path_len, buf);
+                    if (eu == .owner and !isContainerSafeOwnerType(elem, zcu)) {
+                        return formatForbiddenReason(buf, p, "container 'SlotMap' cannot store non-movable lock/scope/allocator owner '{f}'", .{elem.fmt(zcu)});
+                    }
+                    if (eu != .value and eu != .owner) return formatForbiddenReason(buf, p, "container 'SlotMap' requires Value or movable Owner elements (got {s}){s}", .{ universeDisplayName(eu), containerElemHint(eu) });
+                }
+                return formatForbiddenReason(buf, p, "container 'SlotMap' requires Value or movable Owner elements", .{});
             }
             if (ZestCommon.isPoolStruct(u, zcu) or ZestCommon.isStdZestStructType(u, zcu, "zest.Pool(", .{})) {
                 const st = ip.loadStructType(key_ip);
@@ -4071,7 +4129,15 @@ const CoreChecker = struct {
             ZestCommon.fqnMatchesPrefix(fqn, "heap.ArenaAllocator.") or
             ZestCommon.fqnMatchesPrefix(fqn, "Io.Writer.Allocating.") or
             ZestCommon.fqnMatchesPrefix(fqn, "zest.Box(") or
-            ZestCommon.fqnMatchesPrefix(fqn, "zest.OwnedSlice(");
+            ZestCommon.fqnMatchesPrefix(fqn, "zest.OwnedSlice(") or
+            isSlotMapMethodFqn(fqn);
+    }
+
+    /// Returns true if `fqn` is a method declared inside `std.zest.SlotMap(T)`.
+    fn isSlotMapMethodFqn(fqn: []const u8) bool {
+        return ZestCommon.fqnMatchesPrefix(fqn, "zest.slot_map_arena.SlotMap(") or
+            ZestCommon.fqnMatchesPrefix(fqn, "zest.slot_map.SlotMap(") or
+            ZestCommon.fqnMatchesPrefix(fqn, "zest.SlotMap(");
     }
 
     /// Returns true if `fqn`/`name` is `std.zest.Box(T).intoInner` (consumes the `Box`
@@ -4111,6 +4177,11 @@ const CoreChecker = struct {
         }
         if (ZestCommon.fqnMatchesPrefix(fqn, "zest.OwnedSlice(")) {
             return std.mem.eql(u8, name, "slice") or std.mem.eql(u8, name, "constSlice");
+        }
+        if (isSlotMapMethodFqn(fqn)) {
+            return std.mem.eql(u8, name, "get") or
+                std.mem.eql(u8, name, "getMut") or
+                std.mem.eql(u8, name, "getTwoMut");
         }
         if (ZestCommon.fqnMatchesPrefix(fqn, "array_list.Aligned(") or
             ZestCommon.fqnMatchesPrefix(fqn, "array_list.AlignedManaged("))
@@ -4163,6 +4234,10 @@ const CoreChecker = struct {
             const child = extractBoxChildType(u, zcu) orelse return false;
             return isHeapOwnerType(child, zcu);
         }
+        if (ZestCommon.isStdZestSlotMap(u, zcu)) {
+            const elem = extractSlotMapElemType(u, zcu) orelse return false;
+            return isHeapOwnerType(elem, zcu);
+        }
         return false;
     }
 
@@ -4187,6 +4262,7 @@ const CoreChecker = struct {
             std.mem.eql(u8, name, "items") or
             std.mem.eql(u8, name, "count") or
             std.mem.eql(u8, name, "len") or
+            std.mem.eql(u8, name, "nextHandle") or
             std.mem.eql(u8, name, "capacity") or
             std.mem.eql(u8, name, "queryCapacity") or
             std.mem.eql(u8, name, "contains") or
@@ -4355,7 +4431,16 @@ const CoreChecker = struct {
                     }
                     return;
                 }
-                if (ZestCommon.isStdZestProvidedPacket(ty, self.zcu) or ZestCommon.isAnyFutureType(ty, self.zcu)) {
+                if (ZestCommon.isStdZestSlotMap(ty, self.zcu)) {
+                    if (under_ptr or !self.isEmptySlotMapAggregate(ty, agg, 0)) {
+                        return self.fail("zest.core.type_wall: forged non-empty struct-literal construction of '{f}' is forbidden in Core Zest (use '.empty' or 'init()')", .{ty.fmt(self.zcu)});
+                    }
+                    return;
+                }
+                if (ZestCommon.isStdZestProvidedPacket(ty, self.zcu) or
+                    ZestCommon.isAnyFutureType(ty, self.zcu) or
+                    ZestCommon.isStdZestSlotMapTwoMut(ty, self.zcu))
+                {
                     return self.fail("zest.core.type_wall: direct struct-literal construction of '{f}' is forbidden in Core Zest", .{ty.fmt(self.zcu)});
                 }
                 switch (agg.storage) {
@@ -4370,6 +4455,38 @@ const CoreChecker = struct {
             },
             else => {},
         }
+    }
+
+    /// Returns true iff `agg` is an empty `std.zest.SlotMap(T)` aggregate (`.empty`:
+    /// all internal SoA `ArrayListUnmanaged` buffers have `capacity == 0` and
+    /// `live_count == 0`).
+    fn isEmptySlotMapAggregate(self: *const CoreChecker, ty: Type, agg: InternPool.Key.Aggregate, depth: usize) bool {
+        if (!ZestCommon.isStdZestSlotMap(ty, self.zcu)) return false;
+        const ip = &self.zcu.intern_pool;
+        const st = ip.loadStructType(ty.toIntern());
+        if (!ZestCommon.structFieldsAreResolved(st, ip)) return false;
+        const fnames = st.field_names.get(ip);
+        const elems = switch (agg.storage) {
+            .elems => |es| es,
+            else => return false,
+        };
+        if (elems.len != fnames.len) return false;
+        for (fnames, elems) |fname_ip, elem_ip| {
+            if (std.mem.eql(u8, fname_ip.toSlice(ip), "live_count")) {
+                const is_zero = switch (ip.indexToKey(elem_ip)) {
+                    .int => |iv| switch (iv.storage) {
+                        .u64 => |u| u == 0,
+                        .i64 => |si| si == 0,
+                        else => false,
+                    },
+                    else => false,
+                };
+                if (!is_zero) return false;
+            } else if (!self.isNonOwningIpValue(elem_ip, depth + 1)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     fn isEmptyContainerRef(self: *const CoreChecker, ref: Air.Inst.Ref) bool {
@@ -4475,6 +4592,7 @@ const CoreChecker = struct {
                     return false;
                 }
                 if (self.isUninitUringAggregate(ty, agg)) return true;
+                if (self.isEmptySlotMapAggregate(ty, agg, depth)) return true;
                 if (ZestCommon.isHashMapStruct(ty, self.zcu)) return false;
                 if (isKnownOwnerStruct(ty, self.zcu)) return false;
                 return switch (agg.storage) {
@@ -4815,6 +4933,8 @@ const CoreChecker = struct {
                         cur_ty = extractBoxChildType(cur_ty, self.zcu) orelse return null;
                     } else if (ZestCommon.isStdZestOwnedSlice(cur_ty, self.zcu)) {
                         cur_ty = extractOwnedSliceElemType(cur_ty, self.zcu) orelse return null;
+                    } else if (ZestCommon.isStdZestSlotMap(cur_ty, self.zcu)) {
+                        cur_ty = extractSlotMapElemType(cur_ty, self.zcu) orelse return null;
                     } else if (ZestCommon.isArrayListStruct(cur_ty, self.zcu)) {
                         cur_ty = extractArrayListElemType(cur_ty, self.zcu) orelse return null;
                     } else if (ZestCommon.isHashMapStruct(cur_ty, self.zcu)) {
@@ -6742,6 +6862,14 @@ const CoreChecker = struct {
                         return self.fail("zest.core.unsupported_op: OwnedSlice.{s} is not allowed on Owner-element OwnedSlice '{f}'", .{ callee_name, ret_unwrapped_for_policy.fmt(self.zcu) });
                     }
                 }
+                if (ZestCommon.isStdZestSlotMap(ret_unwrapped_for_policy, self.zcu) and
+                    containerHasOwnerElements(ret_unwrapped_for_policy, self.zcu) and
+                    isSlotMapMethodFqn(fqn))
+                {
+                    if (!std.mem.eql(u8, callee_name, "init")) {
+                        return self.fail("zest.core.unsupported_op: SlotMap.{s} is not allowed on Owner-element SlotMap '{f}'", .{ callee_name, ret_unwrapped_for_policy.fmt(self.zcu) });
+                    }
+                }
                 if (ZestCommon.isArrayListStruct(ret_unwrapped_for_policy, self.zcu) and
                     containerHasOwnerElements(ret_unwrapped_for_policy, self.zcu) and
                     (ZestCommon.fqnMatchesPrefix(fqn, "array_list.Aligned(") or ZestCommon.fqnMatchesPrefix(fqn, "array_list.AlignedManaged(")))
@@ -6806,6 +6934,26 @@ const CoreChecker = struct {
                             !std.mem.eql(u8, callee_name, "swap"))
                         {
                             return self.fail("zest.core.unsupported_op: OwnedSlice.{s} is not allowed on Owner-element OwnedSlice '{f}'", .{ callee_name, recv_base.fmt(self.zcu) });
+                        }
+                    }
+                    if (ZestCommon.isStdZestSlotMap(recv_base, self.zcu) and
+                        containerHasOwnerElements(recv_base, self.zcu) and
+                        isSlotMapMethodFqn(fqn))
+                    {
+                        const is_allowed_owner_slot_map_method =
+                            std.mem.eql(u8, callee_name, "deinit") or
+                            std.mem.eql(u8, callee_name, "insert") or
+                            std.mem.eql(u8, callee_name, "remove") or
+                            std.mem.eql(u8, callee_name, "contains") or
+                            std.mem.eql(u8, callee_name, "count") or
+                            std.mem.eql(u8, callee_name, "get") or
+                            std.mem.eql(u8, callee_name, "getMut") or
+                            std.mem.eql(u8, callee_name, "getTwoMut") or
+                            std.mem.eql(u8, callee_name, "swap") or
+                            std.mem.eql(u8, callee_name, "clearRetainingCapacity") or
+                            std.mem.eql(u8, callee_name, "nextHandle");
+                        if (!is_allowed_owner_slot_map_method) {
+                            return self.fail("zest.core.unsupported_op: SlotMap.{s} is not allowed on Owner-element SlotMap '{f}'", .{ callee_name, recv_base.fmt(self.zcu) });
                         }
                     }
                     if (ZestCommon.isArrayListStruct(recv_base, self.zcu) and
@@ -9414,8 +9562,10 @@ const CoreChecker = struct {
                         var alts = akv.value;
                         defer alts.deinit(self.zcu.gpa);
                         if (self.cur_is_core) {
-                            const is_channel_blk = ZestCommon.isStdZestChannel(self.air.typeOfIndex(inst, ip), self.zcu, .{});
-                            const blk_range = if (is_channel_blk and blk.body.len > 0)
+                            const blk_ty = self.air.typeOfIndex(inst, ip);
+                            const is_transfer_view_blk = ZestCommon.isStdZestChannel(blk_ty, self.zcu, .{}) or
+                                ZestCommon.isStdZestSlotMapTwoMut(blk_ty, self.zcu);
+                            const blk_range = if (is_transfer_view_blk and blk.body.len > 0)
                                 self.body_ranges.get(@intFromPtr(blk.body.ptr))
                             else
                                 null;
@@ -10153,7 +10303,10 @@ const CoreChecker = struct {
                         _ = try self.checkTypeAllowed(ty, "composite value");
                         if (ZestCommon.isStdZestUring(ty, self.zcu) or
                             ZestCommon.isStdZestProvidedPacket(ty, self.zcu) or
-                            ZestCommon.isAnyFutureType(ty, self.zcu))
+                            ZestCommon.isAnyFutureType(ty, self.zcu) or
+                            ((ZestCommon.isStdZestSlotMap(ty, self.zcu) or
+                                ZestCommon.isStdZestSlotMapTwoMut(ty, self.zcu)) and
+                                !ZestCommon.isStdModNav(self.zcu, self.owner_nav)))
                         {
                             return self.fail("zest.core.type_wall: direct struct-literal construction of '{f}' is forbidden in Core Zest", .{ty.fmt(self.zcu)});
                         }
@@ -10473,6 +10626,15 @@ const CoreChecker = struct {
                             if (ZestCommon.isStdZestBox(struct_ty, self.zcu)) {
                                 return self.fail("zest.core.type_wall: direct field access on '{f}' is forbidden in Core Zest (use get/getMut/intoInner/replace)", .{struct_ty.fmt(self.zcu)});
                             }
+                            if (ZestCommon.isStdZestSlotMap(struct_ty, self.zcu) and !ZestCommon.isStdModNav(self.zcu, self.owner_nav)) {
+                                return self.fail("zest.core.type_wall: direct field access on '{f}' is forbidden in Core Zest (use insert/remove/get/getMut/getTwoMut/contains/count/nextHandle)", .{struct_ty.fmt(self.zcu)});
+                            }
+                            if (ZestCommon.isStdZestSlotMapTwoMut(struct_ty, self.zcu) and
+                                !ZestCommon.isStdModNav(self.zcu, self.owner_nav) and
+                                self.ptr_non_read_use.contains(inst))
+                            {
+                                return self.fail("zest.core.type_wall: direct field mutation or struct-literal construction of '{f}' is forbidden in Core Zest (use SlotMap.getTwoMut)", .{struct_ty.fmt(self.zcu)});
+                            }
                             if (ZestCommon.isStdZestSimIo(struct_ty, self.zcu)) {
                                 return self.fail("zest.core.type_wall: direct field access on std.zest.SimIo is forbidden in Core Zest", .{});
                             }
@@ -10669,6 +10831,9 @@ const CoreChecker = struct {
                         if (ZestCommon.isStdZestBox(struct_ty, self.zcu)) {
                             return self.fail("zest.core.type_wall: direct field access on '{f}' is forbidden in Core Zest (use get/getMut/intoInner/replace)", .{struct_ty.fmt(self.zcu)});
                         }
+                        if (ZestCommon.isStdZestSlotMap(struct_ty, self.zcu) and !ZestCommon.isStdModNav(self.zcu, self.owner_nav)) {
+                            return self.fail("zest.core.type_wall: direct field access on '{f}' is forbidden in Core Zest (use insert/remove/get/getMut/getTwoMut/contains/count/nextHandle)", .{struct_ty.fmt(self.zcu)});
+                        }
                         if (ZestCommon.isStdZestSimIo(struct_ty, self.zcu)) {
                             return self.fail("zest.core.type_wall: direct field access on std.zest.SimIo is forbidden in Core Zest", .{});
                         }
@@ -10734,6 +10899,11 @@ const CoreChecker = struct {
                                     const resolved_src = self.resolvePlace(sf.struct_operand);
                                     const src_holder = if (resolved_src) |sp| (sp.holder orelse src_inst) else src_inst;
                                     const is_derived_view = resolved_src != null and resolved_src.?.holder != null;
+                                    // `SlotMap(T).TwoMut` holds two runtime-proven disjoint mutable pointers
+                                    // (`first`, `second`), so projecting each field appends its field index
+                                    // to make `first` and `second` disjoint while both still conflict with
+                                    // the owning `SlotMap`.
+                                    const is_disjoint_view = ZestCommon.isStdZestSlotMapTwoMut(struct_ty, self.zcu);
                                     const field_is_mut_capable = ZestCommon.typeCanContainMutablePtrOrSlice(res_ty, self.zcu);
                                     var resolved_fp: ?Place = null;
                                     const fp_opt: ?Place = if (is_derived_view) resolved_src else self.resolvePlace(inst.toRef());
@@ -10741,6 +10911,9 @@ const CoreChecker = struct {
                                         var fp_copy = fp;
                                         fp_copy.holder = inst;
                                         fp_copy.is_mut = field_is_mut_capable and !fp_copy.readonly_view;
+                                        if (is_disjoint_view) {
+                                            if (!fp_copy.push(.{ .field = sf.field_index })) fp_copy.truncated = true;
+                                        }
                                         try self.ssa_places.put(self.zcu.gpa, inst, fp_copy);
                                         resolved_fp = fp_copy;
                                     }
@@ -10760,7 +10933,7 @@ const CoreChecker = struct {
                                                     nb.expires_at = dst_exp;
                                                     nb.place.holder = inst;
                                                     nb.place.is_mut = field_is_mut_capable and !nb.place.readonly_view;
-                                                    if (!is_derived_view) {
+                                                    if (!is_derived_view or is_disjoint_view) {
                                                         if (!nb.place.push(.{ .field = sf.field_index })) nb.place.truncated = true;
                                                     }
                                                     try self.active_borrows.append(self.zcu.gpa, nb);
@@ -10778,7 +10951,7 @@ const CoreChecker = struct {
                                         for (list.items) |p| {
                                             var np = p;
                                             np.holder = inst;
-                                            if (!is_derived_view) {
+                                            if (!is_derived_view or is_disjoint_view) {
                                                 if (!np.push(.{ .field = sf.field_index })) np.truncated = true;
                                             }
                                             try self.addAltPlaceForInst(inst, np);

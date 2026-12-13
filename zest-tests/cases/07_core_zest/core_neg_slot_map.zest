@@ -1,0 +1,296 @@
+// EXPECT-MULTI
+// CORE-ONLY
+// PASS: 0
+// DESC: Negative Core Zest tests for std.zest.SlotMap(T) and std.zest.Handle(T) (21 cases)
+
+const std = @import("std");
+
+// 1. SlotMap(*u32) rejected by Type Wall.
+const case_neg_slot_map_ref_elem = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var x: u32 = 1;
+        var map: std.zest.SlotMap(*u32) = .empty; //~ ERROR: zest.core.type_wall
+        defer map.deinit(alloc);
+        _ = map.insert(alloc, &x) catch return;
+    }
+};
+
+// 2. SlotMap([]const u8) rejected by Type Wall.
+const case_neg_slot_map_slice_elem = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var map: std.zest.SlotMap([]const u8) = .empty; //~ ERROR: zest.core.type_wall
+        defer map.deinit(alloc);
+        _ = map.insert(alloc, "hi") catch return;
+    }
+};
+
+// 3. SlotMap(Mutex(u32)) rejected by Type Wall (non-movable owner).
+const case_neg_slot_map_mutex_elem = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var map: std.zest.SlotMap(std.zest.Mutex(u32)) = .empty; //~ ERROR: zest.core.type_wall
+        defer map.deinit(alloc);
+        _ = map.insert(alloc, std.zest.Mutex(u32).init(0)) catch return;
+    }
+};
+
+// 4. Leak SlotMap at function exit.
+const case_neg_slot_map_leak = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var map: std.zest.SlotMap(u64) = .empty;
+        const h = map.insert(alloc, 10) catch return;
+        std.mem.doNotOptimizeAway(map.contains(h)); //~ ERROR: zest.core.leak
+    }
+};
+
+// 5. Double-free SlotMap.
+const case_neg_slot_map_double_free = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var map: std.zest.SlotMap(u64) = .empty;
+        _ = map.insert(alloc, 10) catch return;
+        map.deinit(alloc);
+        map.deinit(alloc); //~ ERROR: zest.core.double_free
+    }
+};
+
+// 6. Copy SlotMap (affine Owner cannot be copied).
+const case_neg_slot_map_copy = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var map: std.zest.SlotMap(u64) = .empty;
+        _ = map.insert(alloc, 10) catch return;
+        var m1 = map;
+        var m2 = map; //~ ERROR: zest.core.use_after_move
+        m1.deinit(alloc);
+        m2.deinit(alloc);
+    }
+};
+
+// 7. Use-after-move of Box passed to insert.
+const case_neg_slot_map_insert_use_after_move = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var map: std.zest.SlotMap(std.zest.Box(u64)) = .empty;
+        defer map.deinit(alloc);
+        var b = std.zest.Box(u64).init(alloc, 42) catch return;
+        _ = map.insert(alloc, b) catch {
+            b.deinit(alloc);
+            return;
+        };
+        std.mem.doNotOptimizeAway(b.get().*); //~ ERROR: zest.core.use_after_move
+    }
+};
+
+// 8. Leak Box on OOM catch branch when insert fails.
+const case_neg_slot_map_insert_oom_leak = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var map: std.zest.SlotMap(std.zest.Box(u64)) = .empty;
+        defer map.deinit(alloc); //~ ERROR: zest.core.leak
+        const b = std.zest.Box(u64).init(alloc, 42) catch return;
+        _ = map.insert(alloc, b) catch return;
+    }
+};
+
+// 9. Leak returned ?Box from remove.
+const case_neg_slot_map_remove_leak = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var map: std.zest.SlotMap(std.zest.Box(u64)) = .empty;
+        defer map.deinit(alloc); //~ ERROR: zest.core.leak
+        var b = std.zest.Box(u64).init(alloc, 42) catch return;
+        const h = map.insert(alloc, b) catch {
+            b.deinit(alloc);
+            return;
+        };
+        _ = map.remove(h);
+    }
+};
+
+// 10. Overlapping getMut + getMut.
+const case_neg_slot_map_overlapping_get_mut = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var map: std.zest.SlotMap(u64) = .empty;
+        defer map.deinit(alloc);
+        const h1 = map.insert(alloc, 1) catch return;
+        const h2 = map.insert(alloc, 2) catch return;
+        const p1 = map.getMut(h1).?;
+        const p2 = map.getMut(h2).?; //~ ERROR: zest.core.alias_conflict
+        p1.* += p2.*;
+    }
+};
+
+// 11. get + remove while borrowed.
+const case_neg_slot_map_get_then_remove = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var map: std.zest.SlotMap(u64) = .empty;
+        defer map.deinit(alloc);
+        const h = map.insert(alloc, 1) catch return;
+        const p = map.get(h).?;
+        _ = map.remove(h); //~ ERROR: zest.core.alias_conflict
+        std.mem.doNotOptimizeAway(p.*);
+    }
+};
+
+// 12. getTwoMut + remove while borrowed.
+const case_neg_slot_map_get_two_mut_then_remove = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var map: std.zest.SlotMap(u64) = .empty;
+        defer map.deinit(alloc);
+        const h1 = map.insert(alloc, 1) catch return;
+        const h2 = map.insert(alloc, 2) catch return;
+        const pair = map.getTwoMut(h1, h2).?;
+        _ = map.remove(h1); //~ ERROR: zest.core.alias_conflict
+        pair.first.* += pair.second.*;
+    }
+};
+
+// 13. getTwoMut + getMut while pair.first is live.
+const case_neg_slot_map_get_two_mut_then_get_mut = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var map: std.zest.SlotMap(u64) = .empty;
+        defer map.deinit(alloc);
+        const h1 = map.insert(alloc, 1) catch return;
+        const h2 = map.insert(alloc, 2) catch return;
+        const pair = map.getTwoMut(h1, h2).?;
+        const p1 = pair.first;
+        const p3 = map.getMut(h2).?; //~ ERROR: zest.core.alias_conflict
+        p1.* += p3.*;
+    }
+};
+
+// 14. getTwoMut aliasing same pointer twice in a call.
+const case_neg_slot_map_get_two_mut_dup_first = struct {
+    fn mix(a: *u64, b: *u64) void {
+        a.* += b.*;
+    }
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var map: std.zest.SlotMap(u64) = .empty;
+        defer map.deinit(alloc);
+        const h1 = map.insert(alloc, 1) catch return;
+        const h2 = map.insert(alloc, 2) catch return;
+        const pair = map.getTwoMut(h1, h2).?;
+        mix(pair.first, pair.first); //~ ERROR: zest.core.alias_conflict
+    }
+};
+
+// 15. Direct internal field read on SlotMap forbidden.
+const case_neg_slot_map_direct_field_read = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var map: std.zest.SlotMap(u64) = .empty;
+        defer map.deinit(alloc);
+        const n = map.live_count; //~ ERROR: zest.core.type_wall
+        std.mem.doNotOptimizeAway(n);
+    }
+};
+
+// 16. Direct internal field mutation on SlotMap forbidden.
+const case_neg_slot_map_direct_field_mut = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var map: std.zest.SlotMap(u64) = .empty;
+        defer map.deinit(alloc);
+        map.live_count = 99; //~ ERROR: zest.core.type_wall
+    }
+};
+
+// 17. Forged non-empty struct-literal SlotMap forbidden.
+const case_neg_slot_map_forged_literal = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var map: std.zest.SlotMap(u64) = .{ .live_count = 1 }; //~ ERROR: zest.core.type_wall
+        defer map.deinit(alloc);
+    }
+};
+
+// 18. Direct overwrite of Box inside SlotMap via getMut().* leaks previous Box.
+const case_neg_slot_map_overwrite_owner_via_get_mut = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var map: std.zest.SlotMap(std.zest.Box(u64)) = .empty;
+        defer map.deinit(alloc);
+        var b1 = std.zest.Box(u64).init(alloc, 1) catch return;
+        const h = map.insert(alloc, b1) catch {
+            b1.deinit(alloc);
+            return;
+        };
+        const b2 = std.zest.Box(u64).init(alloc, 2) catch return;
+        map.getMut(h).?.* = b2; //~ ERROR: zest.core.leak
+    }
+};
+
+// 19. Runtime aggregate_init forged SlotMap with runtime live_count forbidden.
+const case_neg_slot_map_runtime_forged_live_count = struct {
+    fn take(m: std.zest.SlotMap(u64), alloc: std.mem.Allocator) void {
+        var owned = m;
+        owned.deinit(alloc);
+    }
+
+    fn forge(n: usize) void {
+        const alloc = std.heap.page_allocator;
+        take(.{ .live_count = n }, alloc); //~ ERROR: zest.core.type_wall
+    }
+
+    pub fn zest_entry() void {
+        forge(99);
+    }
+};
+
+// 20. Runtime aggregate_init forged SlotMap with pre-populated free_slots forbidden.
+const case_neg_slot_map_runtime_forged_free_slots = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var free: std.ArrayListUnmanaged(u32) = .empty;
+        free.append(alloc, 12345) catch {
+            free.deinit(alloc);
+            return;
+        };
+        var map: std.zest.SlotMap(u64) = .{ .free_slots = free }; //~ ERROR: zest.core.type_wall
+        defer map.deinit(alloc);
+    }
+};
+
+// 21. Direct struct-literal construction of SlotMap(T).TwoMut forbidden.
+const case_neg_slot_map_forged_two_mut = struct {
+    pub fn zest_entry() void {
+        var x: u64 = 1;
+        var y: u64 = 2;
+        const fake: std.zest.SlotMap(u64).TwoMut = .{ .first = &x, .second = &y }; //~ ERROR: zest.core.type_wall
+        fake.first.* += fake.second.*;
+    }
+};
+
+pub fn main() void {
+    case_neg_slot_map_ref_elem.zest_entry();
+    case_neg_slot_map_slice_elem.zest_entry();
+    case_neg_slot_map_mutex_elem.zest_entry();
+    case_neg_slot_map_leak.zest_entry();
+    case_neg_slot_map_double_free.zest_entry();
+    case_neg_slot_map_copy.zest_entry();
+    case_neg_slot_map_insert_use_after_move.zest_entry();
+    case_neg_slot_map_insert_oom_leak.zest_entry();
+    case_neg_slot_map_remove_leak.zest_entry();
+    case_neg_slot_map_overlapping_get_mut.zest_entry();
+    case_neg_slot_map_get_then_remove.zest_entry();
+    case_neg_slot_map_get_two_mut_then_remove.zest_entry();
+    case_neg_slot_map_get_two_mut_then_get_mut.zest_entry();
+    case_neg_slot_map_get_two_mut_dup_first.zest_entry();
+    case_neg_slot_map_direct_field_read.zest_entry();
+    case_neg_slot_map_direct_field_mut.zest_entry();
+    case_neg_slot_map_forged_literal.zest_entry();
+    case_neg_slot_map_overwrite_owner_via_get_mut.zest_entry();
+    case_neg_slot_map_runtime_forged_live_count.zest_entry();
+    case_neg_slot_map_runtime_forged_free_slots.zest_entry();
+    case_neg_slot_map_forged_two_mut.zest_entry();
+}

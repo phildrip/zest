@@ -1,7 +1,8 @@
 //! Safe, zero-overhead, libc-free primitives designed for Zest and low-allocation Zig.
 //!
 //! Provides:
-//! - `PoolHandle(T, capacity)`, `Handle(T)`, and `Pool(T, capacity)`: generational index/slot arena with ABA protection.
+//! - `PoolHandle(T, capacity)` and `Pool(T, capacity)`: fixed-capacity generational arena with ABA protection.
+//! - `Handle(T)` and `SlotMap(T)`: data-oriented growable generational handle arena with ABA protection.
 //! - `OutSlice(T)`: bounded initialized-prefix writer over a caller-owned slice.
 //! - `BoundedArray(T, capacity)`: fixed-capacity array-backed list tracking an initialized prefix.
 //! - `Box(T)` and `OwnedSlice(T)`: affine single-item and slice heap owners with recursive cleanup.
@@ -55,10 +56,11 @@ pub fn PoolHandle(comptime T: type, comptime capacity: usize) type {
     };
 }
 
-/// A generational handle type for `T` uncoupled from a specific pool capacity.
-pub fn Handle(comptime T: type) type {
-    return PoolHandle(T, 0);
-}
+/// Typed 32-bit generational handle (`index: u20`, `gen: u12`) referencing a slot in `SlotMap(T)`.
+pub const Handle = @import("zest/slot_map.zest").Handle;
+
+/// Data-oriented growable generational handle arena (`Owner` universe) with ABA protection.
+pub const SlotMap = @import("zest/slot_map_arena.zig").SlotMap;
 
 /// Fixed-capacity, zero-allocation generational object pool indexed by `Pool(T, capacity).Handle`.
 ///
@@ -951,6 +953,12 @@ fn isStdZestOwnedSliceType(comptime T: type) bool {
     return T == OwnedSlice(T.Child);
 }
 
+fn isStdZestSlotMapType(comptime T: type) bool {
+    if (@typeInfo(T) != .@"struct" or !@hasDecl(T, "Child")) return false;
+    if (@TypeOf(T.Child) != type) return false;
+    return T == SlotMap(T.Child);
+}
+
 fn isStdArrayListUnmanaged(comptime T: type) bool {
     if (@typeInfo(T) != .@"struct") return false;
     if (!@hasDecl(T, "Slice") or !@hasField(T, "items") or !@hasField(T, "capacity")) return false;
@@ -1027,6 +1035,7 @@ pub fn typeRequiresOwnedDeinit(comptime T: type) bool {
             if (info.layout == .@"packed") break :blk false;
             if (isStdZestBoxType(T) or
                 isStdZestOwnedSliceType(T) or
+                isStdZestSlotMapType(T) or
                 isStdArrayListUnmanaged(T) or
                 isStdArrayListManaged(T) or
                 isStdHashMapLike(T))
@@ -1081,7 +1090,7 @@ pub fn deinitOwned(comptime T: type, ptr: *T, alloc: std.mem.Allocator) void {
             }
         },
         .@"struct" => |info| {
-            if (comptime isStdZestBoxType(T) or isStdZestOwnedSliceType(T)) {
+            if (comptime isStdZestBoxType(T) or isStdZestOwnedSliceType(T) or isStdZestSlotMapType(T)) {
                 ptr.deinit(alloc);
                 return;
             }
@@ -3583,6 +3592,8 @@ test "zest 50-seed bounded concurrent RPC fan-out pipeline on both Threaded and 
 }
 
 test {
+    _ = @import("zest/slot_map.zest");
+    _ = @import("zest/slot_map_test.zig");
     if (builtin.os.tag == .linux) {
         _ = @import("zest/uring_test.zig");
     }

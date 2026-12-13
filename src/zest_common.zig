@@ -731,6 +731,36 @@ pub fn isStdZestOwnedSlice(ty: Type, zcu: *Zcu) bool {
     return std.mem.endsWith(u8, fqn, ")");
 }
 
+/// Returns true if `ty` is `std.zest.SlotMap(...)`.
+/// Uses trailing `)` check so unrelated nested helper structs (e.g. `TwoMut`) cannot match.
+pub fn isStdZestSlotMap(ty: Type, zcu: *Zcu) bool {
+    const u = unwrapOptAndErr(ty, zcu);
+    if (!isStdZestStructType(u, zcu, "zest.slot_map_arena.SlotMap(", .{ .unwrap_opt_err = false }) and
+        !isStdZestStructType(u, zcu, "zest.slot_map.SlotMap(", .{ .unwrap_opt_err = false }) and
+        !isStdZestStructType(u, zcu, "zest.SlotMap(", .{ .unwrap_opt_err = false }))
+    {
+        return false;
+    }
+    const ip = &zcu.intern_pool;
+    const fqn = ip.loadStructType(u.toIntern()).fqn.toSlice(ip);
+    return std.mem.endsWith(u8, fqn, ")");
+}
+
+/// Returns true if `ty` is `std.zest.SlotMap(...).TwoMut` (a disjoint mutable pointer pair
+/// `{ first: *T, second: *T }` returned by `SlotMap.getTwoMut`).
+pub fn isStdZestSlotMapTwoMut(ty: Type, zcu: *Zcu) bool {
+    const u = unwrapOptAndErr(ty, zcu);
+    if (!isStdZestStructType(u, zcu, "zest.slot_map_arena.SlotMap(", .{ .unwrap_opt_err = false }) and
+        !isStdZestStructType(u, zcu, "zest.slot_map.SlotMap(", .{ .unwrap_opt_err = false }) and
+        !isStdZestStructType(u, zcu, "zest.SlotMap(", .{ .unwrap_opt_err = false }))
+    {
+        return false;
+    }
+    const ip = &zcu.intern_pool;
+    const fqn = ip.loadStructType(u.toIntern()).fqn.toSlice(ip);
+    return std.mem.endsWith(u8, fqn, ").TwoMut");
+}
+
 /// Returns true if `ty` is `std.zest.Uring.TaskHandle(...)`.
 /// Uses trailing `)` check so unrelated nested helper structs cannot match.
 pub fn isStdZestUringTaskHandle(ty: Type, zcu: *Zcu) bool {

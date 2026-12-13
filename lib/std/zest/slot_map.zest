@@ -1,0 +1,189 @@
+//! Pure Core Zest (`.zest`) generational handle and slot metadata engine for
+//! `std.zest.SlotMap(T)`.
+//!
+//! Why: Isolating `Handle(T)`, `SlotMeta`, generational validation, ABA-proof
+//! generation retirement, capacity bounds, borrow-free cursor scanning, and
+//! disjoint-index proofs inside a 100% Core `.zest` module ensures the `-fzest`
+//! static safety checker verifies every generational invariant with zero raw
+//! pointers and zero unsafe escape hatches.
+//!
+//! How:
+//! - `Handle(T)` packs `(index: u20, gen: u12)` into 4 bytes with `gen == 0`
+//!   permanently reserved as the invalid sentinel.
+//! - `SlotMeta` packs `(gen: u12, occupied: bool)` into 2 bytes so hot metadata
+//!   scans fit 32 slots per 64-byte cache line separate from cold `T` payloads.
+//! - When a live slot reaches `max_gen` (`4095`), removal retires the slot
+//!   (`gen = 0`, withheld from the freelist) instead of wrapping, making ABA
+//!   collisions impossible.
+
+inline fn assert(ok: bool) void {
+    if (!ok) unreachable;
+}
+
+/// Maximum valid 20-bit slot index (`2^20 - 1 = 1_048_575`).
+pub const max_slot_index: usize = (1 << 20) - 1;
+
+/// Maximum valid 12-bit generation (`2^12 - 1 = 4095`). Slots removed at this
+/// generation are permanently retired (`gen = 0`) instead of wrapping.
+pub const max_gen: u12 = 0xFFF;
+
+/// Typed 32-bit generational handle referencing a slot inside `SlotMap(T)`.
+///
+/// Why: Parameterizing by `T` prevents indexing a `SlotMap(A)` with a handle
+/// minted by `SlotMap(B)`, while packing `(index: u20, gen: u12)` into 4 bytes
+/// halves handle footprint vs 64-bit pointers and eliminates UAF/ABA bugs.
+///
+/// How: `gen == 0` is reserved as the invalid sentinel so zero-initialized
+/// handles (`@bitCast(@as(u32, 0))`) are always rejected. Valid handles carry
+/// `gen` in `1 ..= max_gen` and `index` in `0 ..= max_slot_index`.
+pub fn Handle(comptime T: type) type {
+    return packed struct(u32) {
+        const Self = @This();
+
+        /// Phantom element type tag isolating handles across distinct `SlotMap(T)` types.
+        pub const Tag = T;
+
+        /// Zero-based slot index within the owning `SlotMap(T)` (`0 .. 2^20 - 1`).
+        index: u20,
+        /// Non-zero generation counter (`1 .. 4095`); `0` is the invalid sentinel.
+        gen: u12,
+
+        /// Canonical invalid handle sentinel (`index = 0, gen = 0`).
+        pub const invalid: Self = .{
+            .index = 0,
+            .gen = 0,
+        };
+
+        /// Returns `true` iff `a` and `b` refer to the exact same slot index and generation.
+        pub fn eql(a: Self, b: Self) bool {
+            return a.index == b.index and a.gen == b.gen;
+        }
+    };
+}
+
+/// Compact per-slot generational metadata stored in a hot SoA array separate from
+/// potentially large `T` payloads (2 bytes per slot; 32 slots per 64B cache line).
+pub const SlotMeta = packed struct(u16) {
+    gen: u12,
+    occupied: bool,
+    _reserved: u3 = 0,
+};
+
+/// Result of releasing an occupied slot's metadata on `remove` or `clearRetainingCapacity`.
+pub const ReleaseOutcome = enum(u1) {
+    /// Generation was incremented (`< max_gen`); caller must push slot index to `free_slots`.
+    reusable = 0,
+    /// Generation reached `max_gen`; slot is permanently retired (`gen = 0`) and must NOT be reused.
+    retired = 1,
+};
+
+/// Validates `(index, gen)` against `meta` in O(1), rejecting `gen == 0`,
+/// out-of-range indices, unoccupied slots, and generation mismatches.
+pub fn isValidSlot(meta: []const SlotMeta, index: u20, gen: u12) bool {
+    if (gen == 0) return false;
+    const idx: usize = index;
+    if (idx >= meta.len) return false;
+    const m = meta[idx];
+    return m.occupied and m.gen == gen;
+}
+
+/// Returns `true` iff `next_idx` fits in a 20-bit `Handle.index` without truncation.
+pub fn canAllocateIndex(next_idx: usize) bool {
+    return next_idx <= max_slot_index;
+}
+
+/// Transitions an unoccupied reusable slot to occupied and returns its active generation.
+pub fn occupyFreeSlot(slot: *SlotMeta) u12 {
+    assert(!slot.occupied);
+    assert(slot.gen != 0);
+    slot.occupied = true;
+    return slot.gen;
+}
+
+/// Transitions an occupied slot to unoccupied, either incrementing its generation
+/// (returning `.reusable`) or retiring it permanently at `max_gen` (setting `gen = 0`
+/// and returning `.retired`).
+pub fn releaseOccupiedSlot(slot: *SlotMeta) ReleaseOutcome {
+    assert(slot.occupied);
+    assert(slot.gen != 0);
+    slot.occupied = false;
+    if (slot.gen == max_gen) {
+        slot.gen = 0;
+        return .retired;
+    }
+    slot.gen += 1;
+    return .reusable;
+}
+
+/// Returns `true` iff `a` and `b` are both valid live slots with strictly distinct
+/// indices (guaranteeing disjoint mutable borrows for `getTwoMut`).
+pub fn areDistinctValidSlots(
+    meta: []const SlotMeta,
+    index_a: u20,
+    gen_a: u12,
+    index_b: u20,
+    gen_b: u12,
+) bool {
+    if (index_a == index_b) return false;
+    return isValidSlot(meta, index_a, gen_a) and isValidSlot(meta, index_b, gen_b);
+}
+
+/// Advances `cursor.*` past empty and retired slots in `meta`, returning the next
+/// live `(index, gen)` pair or `null` when all slots have been scanned.
+pub fn nextLiveSlot(meta: []const SlotMeta, cursor: *usize) ?struct { index: u20, gen: u12 } {
+    while (cursor.* < meta.len) {
+        const idx = cursor.*;
+        cursor.* = idx + 1;
+        const m = meta[idx];
+        if (m.occupied) {
+            assert(m.gen != 0);
+            return .{
+                .index = @intCast(idx),
+                .gen = m.gen,
+            };
+        }
+    }
+    return null;
+}
+
+test "slot_map core: Handle bit layout, SlotMeta transitions, retirement, and cursor scan" {
+    comptime {
+        assert(@sizeOf(Handle(u32)) == 4);
+        assert(@sizeOf(SlotMeta) == 2);
+        assert(Handle(u32) != Handle(u64));
+    }
+
+    var meta: [3]SlotMeta = .{
+        .{ .gen = 1, .occupied = true },
+        .{ .gen = max_gen, .occupied = true },
+        .{ .gen = 0, .occupied = false },
+    };
+
+    assert(isValidSlot(&meta, 0, 1));
+    assert(!isValidSlot(&meta, 0, 0));
+    assert(!isValidSlot(&meta, 0, 2));
+    assert(!isValidSlot(&meta, 3, 1));
+    assert(areDistinctValidSlots(&meta, 0, 1, 1, max_gen));
+    assert(!areDistinctValidSlots(&meta, 0, 1, 0, 1));
+
+    var cursor: usize = 0;
+    const first = nextLiveSlot(&meta, &cursor).?;
+    assert(first.index == 0 and first.gen == 1);
+    const second = nextLiveSlot(&meta, &cursor).?;
+    assert(second.index == 1 and second.gen == max_gen);
+    assert(nextLiveSlot(&meta, &cursor) == null);
+
+    assert(releaseOccupiedSlot(&meta[0]) == .reusable);
+    assert(!meta[0].occupied and meta[0].gen == 2);
+    assert(occupyFreeSlot(&meta[0]) == 2);
+    assert(meta[0].occupied);
+
+    assert(releaseOccupiedSlot(&meta[1]) == .retired);
+    assert(!meta[1].occupied and meta[1].gen == 0);
+    assert(!isValidSlot(&meta, 1, max_gen));
+    assert(!isValidSlot(&meta, 1, 0));
+
+    assert(canAllocateIndex(0));
+    assert(canAllocateIndex(max_slot_index));
+    assert(!canAllocateIndex(max_slot_index + 1));
+}

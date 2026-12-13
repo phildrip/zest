@@ -1,0 +1,259 @@
+// EXPECT-OK
+// CHECKS: 10
+// CORE-ONLY
+// PASS: 0
+// DESC: Positive Core Zest tests for std.zest.SlotMap(T) and std.zest.Handle(T) (10 cases)
+
+const std = @import("std");
+
+const case_pos_slot_map_pod_lifecycle = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var map: std.zest.SlotMap(u64) = .empty;
+        defer map.deinit(alloc);
+
+        const h1 = map.insert(alloc, 10) catch return;
+        const h2 = map.insert(alloc, 20) catch return;
+        std.mem.doNotOptimizeAway(map.count());
+        std.mem.doNotOptimizeAway(map.contains(h1));
+        std.mem.doNotOptimizeAway(h1.eql(h2));
+
+        if (map.get(h1)) |p| {
+            std.mem.doNotOptimizeAway(p.*);
+        }
+        if (map.getMut(h2)) |p| {
+            p.* = 25;
+        }
+        _ = map.swap(h1, h2);
+        if (map.remove(h1)) |removed| {
+            std.mem.doNotOptimizeAway(removed);
+        }
+        map.clearRetainingCapacity(alloc);
+    }
+};
+
+const case_pos_slot_map_init_and_empty_noop = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        // Unused `.empty` SlotMap starts uninitialized (zero allocations, no deinit required).
+        var unused: std.zest.SlotMap(u32) = .empty;
+        std.mem.doNotOptimizeAway(unused.count());
+
+        // `init()` creates a tracked Owner that must be deinited.
+        var map = std.zest.SlotMap(u32).init();
+        defer map.deinit(alloc);
+        const h = map.insert(alloc, 7) catch return;
+        std.mem.doNotOptimizeAway(map.contains(h));
+    }
+};
+
+const case_pos_slot_map_owner_box = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var map: std.zest.SlotMap(std.zest.Box(u64)) = .empty;
+        defer map.deinit(alloc);
+
+        var b1 = std.zest.Box(u64).init(alloc, 100) catch return;
+        const h1 = map.insert(alloc, b1) catch {
+            b1.deinit(alloc);
+            return;
+        };
+        var b2 = std.zest.Box(u64).init(alloc, 200) catch return;
+        const h2 = map.insert(alloc, b2) catch {
+            b2.deinit(alloc);
+            return;
+        };
+
+        if (map.getMut(h1)) |bp| {
+            bp.getMut().* = 150;
+        }
+        _ = map.swap(h1, h2);
+
+        if (map.remove(h2)) |removed_val| {
+            var removed = removed_val;
+            defer removed.deinit(alloc);
+            std.mem.doNotOptimizeAway(removed.get().*);
+        }
+
+        map.clearRetainingCapacity(alloc);
+    }
+};
+
+const case_pos_slot_map_owner_slice = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var map: std.zest.SlotMap(std.zest.OwnedSlice(u8)) = .empty;
+        defer map.deinit(alloc);
+
+        var s = std.zest.OwnedSlice(u8).dupe(alloc, "slot") catch return;
+        const h = map.insert(alloc, s) catch {
+            s.deinit(alloc);
+            return;
+        };
+        if (map.get(h)) |sp| {
+            std.mem.doNotOptimizeAway(sp.constSlice()[0]);
+        }
+    }
+};
+
+const case_pos_slot_map_nested = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var outer: std.zest.SlotMap(std.zest.SlotMap(u32)) = .empty;
+        defer outer.deinit(alloc);
+
+        var inner: std.zest.SlotMap(u32) = .empty;
+        _ = inner.insert(alloc, 42) catch {
+            inner.deinit(alloc);
+            return;
+        };
+        const oh = outer.insert(alloc, inner) catch {
+            inner.deinit(alloc);
+            return;
+        };
+        if (outer.get(oh)) |ip| {
+            std.mem.doNotOptimizeAway(ip.count());
+        }
+    }
+};
+
+const case_pos_slot_map_get_two_mut = struct {
+    fn mix(a: *u64, b: *u64) void {
+        a.* += b.*;
+        b.* += 1;
+    }
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var map: std.zest.SlotMap(u64) = .empty;
+        defer map.deinit(alloc);
+
+        const h1 = map.insert(alloc, 10) catch return;
+        const h2 = map.insert(alloc, 20) catch return;
+
+        if (map.getTwoMut(h1, h2)) |pair| {
+            const p1 = pair.first;
+            const p2 = pair.second;
+            p1.* += 1;
+            p2.* += 2;
+            mix(p1, p2);
+        }
+        std.mem.doNotOptimizeAway(map.count());
+    }
+};
+
+const case_pos_slot_map_next_handle_loop = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var map: std.zest.SlotMap(u64) = .empty;
+        defer map.deinit(alloc);
+
+        _ = map.insert(alloc, 1) catch return;
+        _ = map.insert(alloc, 2) catch return;
+        _ = map.insert(alloc, 3) catch return;
+
+        var cursor: usize = 0;
+        while (map.nextHandle(&cursor)) |h| {
+            if (map.getMut(h)) |p| {
+                p.* += 10;
+            }
+        }
+    }
+};
+
+const case_pos_slot_map_cyclic_graph = struct {
+    const Node = struct {
+        val: i32,
+        parent: ?std.zest.Handle(Node) = null,
+        children: std.ArrayListUnmanaged(std.zest.Handle(Node)) = .empty,
+    };
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var arena: std.zest.SlotMap(Node) = .empty;
+        defer arena.deinit(alloc);
+
+        const root = arena.insert(alloc, .{ .val = 1 }) catch return;
+        const child = arena.insert(alloc, .{ .val = 2, .parent = root }) catch return;
+
+        if (arena.getMut(root)) |rp| {
+            rp.children.append(alloc, child) catch return;
+        }
+        if (arena.getMut(child)) |cp| {
+            cp.children.append(alloc, root) catch return;
+        }
+
+        if (arena.getTwoMut(root, child)) |pair| {
+            pair.first.val += 10;
+            pair.second.val += 20;
+        }
+
+        var cursor: usize = 0;
+        while (arena.nextHandle(&cursor)) |h| {
+            if (arena.getMut(h)) |np| {
+                np.val += 1;
+            }
+        }
+    }
+};
+
+const case_pos_slot_map_oom_catch_recovery = struct {
+    fn tryInsert(
+        map: *std.zest.SlotMap(std.zest.Box(u64)),
+        alloc: std.mem.Allocator,
+    ) !std.zest.Handle(std.zest.Box(u64)) {
+        var b = try std.zest.Box(u64).init(alloc, 77);
+        errdefer b.deinit(alloc);
+        return try map.insert(alloc, b);
+    }
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var map: std.zest.SlotMap(std.zest.Box(u64)) = .empty;
+        defer map.deinit(alloc);
+
+        const h = tryInsert(&map, alloc) catch return;
+        std.mem.doNotOptimizeAway(map.contains(h));
+    }
+};
+
+const case_pos_slot_map_cond_get_two_mut = struct {
+    fn mix(a: *u64, b: *u64) void {
+        a.* += b.*;
+        b.* += 1;
+    }
+
+    fn run(cond: bool) void {
+        const alloc = std.heap.page_allocator;
+        var map1: std.zest.SlotMap(u64) = .empty;
+        defer map1.deinit(alloc);
+        var map2: std.zest.SlotMap(u64) = .empty;
+        defer map2.deinit(alloc);
+
+        const a = map1.insert(alloc, 1) catch return;
+        const b = map1.insert(alloc, 2) catch return;
+        const c = map2.insert(alloc, 3) catch return;
+        const d = map2.insert(alloc, 4) catch return;
+
+        const pair = if (cond) map1.getTwoMut(a, b).? else map2.getTwoMut(c, d).?;
+        mix(pair.first, pair.second);
+    }
+
+    pub fn zest_entry() void {
+        run(true);
+        run(false);
+    }
+};
+
+pub fn main() void {
+    case_pos_slot_map_pod_lifecycle.zest_entry();
+    case_pos_slot_map_init_and_empty_noop.zest_entry();
+    case_pos_slot_map_owner_box.zest_entry();
+    case_pos_slot_map_owner_slice.zest_entry();
+    case_pos_slot_map_nested.zest_entry();
+    case_pos_slot_map_get_two_mut.zest_entry();
+    case_pos_slot_map_next_handle_loop.zest_entry();
+    case_pos_slot_map_cyclic_graph.zest_entry();
+    case_pos_slot_map_oom_catch_recovery.zest_entry();
+    case_pos_slot_map_cond_get_two_mut.zest_entry();
+}
