@@ -1,0 +1,598 @@
+// EXPECT-MULTI
+// CORE-ONLY
+// PASS: 4
+// DESC: Negative Core Zest native std.zest.Uring safety checks (Uring lifecycle, linear ProvidedPacket, TaskHandle, spawnGroupSized, spawnDetached)
+
+const std = @import("std");
+
+const case_uring_leak_unfreed = struct {
+    pub fn zest_entry(gpa: std.mem.Allocator) anyerror!void {
+        var rt: std.zest.Uring = .uninit;
+        try rt.init(gpa, .{ .thread_limit = 1 });
+        return; //~ ERROR: zest.core.leak
+    }
+};
+
+const case_uring_double_deinit = struct {
+    pub fn zest_entry(gpa: std.mem.Allocator) anyerror!void {
+        var rt: std.zest.Uring = .uninit;
+        try rt.init(gpa, .{ .thread_limit = 1 });
+        rt.deinit();
+        rt.deinit(); //~ ERROR: zest.core.double_free
+    }
+};
+
+const case_uring_double_init_leak = struct {
+    pub fn zest_entry(gpa: std.mem.Allocator) anyerror!void {
+        var rt: std.zest.Uring = .uninit;
+        try rt.init(gpa, .{ .thread_limit = 1 });
+        defer rt.deinit();
+        try rt.init(gpa, .{ .thread_limit = 1 }); //~ ERROR: zest.core.leak
+    }
+};
+
+const case_uring_use_before_init = struct {
+    pub fn zest_entry() void {
+        var rt: std.zest.Uring = .uninit;
+        _ = rt.io(); //~ ERROR: zest.core.use_after_move
+    }
+};
+
+const case_uring_use_io_after_deinit = struct {
+    pub fn zest_entry(gpa: std.mem.Allocator) anyerror!i96 {
+        var rt: std.zest.Uring = .uninit;
+        try rt.init(gpa, .{ .thread_limit = 1 });
+        const io = rt.io();
+        rt.deinit(); //~ ERROR: zest.core.alias_conflict
+        return std.Io.Clock.awake.now(io).toNanoseconds();
+    }
+};
+
+const case_uring_return_dangling_io = struct {
+    fn bad(gpa: std.mem.Allocator) anyerror!std.Io {
+        var rt: std.zest.Uring = .uninit;
+        try rt.init(gpa, .{ .thread_limit = 1 });
+        defer rt.deinit(); //~ ERROR: zest.core.alias_conflict
+        return rt.io();
+    }
+    pub fn zest_entry(gpa: std.mem.Allocator) void {
+        _ = bad(gpa) catch {};
+    }
+};
+
+const case_uring_direct_field_access = struct {
+    pub fn zest_entry(gpa: std.mem.Allocator) anyerror!bool {
+        var rt: std.zest.Uring = .uninit;
+        try rt.init(gpa, .{ .thread_limit = 1 });
+        defer rt.deinit();
+        return rt.initialized; //~ ERROR: zest.core.type_wall
+    }
+};
+
+const case_uring_spawn_detached_forbidden = struct {
+    fn worker(x: u32) void {
+        std.mem.doNotOptimizeAway(x);
+    }
+    pub fn zest_entry(gpa: std.mem.Allocator) anyerror!void {
+        var rt: std.zest.Uring = .uninit;
+        try rt.init(gpa, .{ .thread_limit = 1 });
+        defer rt.deinit();
+        try rt.spawnDetached(.small_8k, worker, .{1}); //~ ERROR: zest.core.untrusted_call
+    }
+};
+
+const case_pkt_leak_no_release = struct {
+    pub fn zest_entry(rt: *std.zest.Uring, fd: std.Io.net.Socket.Handle) anyerror!usize {
+        var pkt = try rt.netRecvProvided(fd);
+        const n = pkt.len();
+        return n; //~ ERROR: zest.core.leak
+    }
+};
+
+const case_pkt_leak_on_try_early_return = struct {
+    fn mayFail(flag: bool) error{Boom}!void {
+        if (flag) return error.Boom;
+    }
+    pub fn zest_entry(rt: *std.zest.Uring, fd: std.Io.net.Socket.Handle, flag: bool) anyerror!usize {
+        var pkt = try rt.netRecvProvided(fd);
+        try mayFail(flag); //~ ERROR: zest.core.leak
+        const n = pkt.len();
+        pkt.release();
+        return n;
+    }
+};
+
+const case_pkt_double_release = struct {
+    pub fn zest_entry(rt: *std.zest.Uring, fd: std.Io.net.Socket.Handle) anyerror!void {
+        var pkt = try rt.netRecvProvided(fd);
+        pkt.release();
+        pkt.release(); //~ ERROR: zest.core.double_free
+    }
+};
+
+const case_pkt_release_then_deinit = struct {
+    pub fn zest_entry(rt: *std.zest.Uring, fd: std.Io.net.Socket.Handle) anyerror!void {
+        var pkt = try rt.netRecvProvided(fd);
+        pkt.release();
+        pkt.deinit(); //~ ERROR: zest.core.double_free
+    }
+};
+
+const case_pkt_use_bytes_after_release = struct {
+    pub fn zest_entry(rt: *std.zest.Uring, fd: std.Io.net.Socket.Handle) anyerror!usize {
+        var pkt = try rt.netRecvProvided(fd);
+        pkt.release();
+        const b = pkt.bytes(); //~ ERROR: zest.core.use_after_move
+        return b.len;
+    }
+};
+
+const case_pkt_bytes_held_across_release = struct {
+    pub fn zest_entry(rt: *std.zest.Uring, fd: std.Io.net.Socket.Handle) anyerror!u8 {
+        var pkt = try rt.netRecvProvided(fd);
+        const b = pkt.bytes();
+        pkt.release();
+        return b[0]; //~ ERROR: zest.core.use_after_move
+    }
+};
+
+const case_pkt_send_bytes_after_release = struct {
+    pub fn zest_entry(rt: *std.zest.Uring, fd: std.Io.net.Socket.Handle) anyerror!void {
+        var pkt = try rt.netRecvProvided(fd);
+        const b = pkt.bytes();
+        pkt.release();
+        try rt.netSendAll(fd, b); //~ ERROR: zest.core.use_after_move
+    }
+};
+
+const case_pkt_return_dangling_bytes = struct {
+    fn bad(rt: *std.zest.Uring, fd: std.Io.net.Socket.Handle) anyerror![]const u8 {
+        var pkt = try rt.netRecvProvided(fd);
+        defer pkt.release();
+        return pkt.bytes(); //~ ERROR: zest.core.dangling_return
+    }
+    pub fn zest_entry(rt: *std.zest.Uring, fd: std.Io.net.Socket.Handle) void {
+        _ = bad(rt, fd) catch {};
+    }
+};
+
+const case_pkt_uring_deinit_while_pkt_live = struct {
+    pub fn zest_entry(gpa: std.mem.Allocator, fd: std.Io.net.Socket.Handle) anyerror!void {
+        var rt: std.zest.Uring = .uninit;
+        try rt.init(gpa, .{ .thread_limit = 1 });
+        errdefer rt.deinit();
+        var pkt = try rt.netRecvProvided(fd);
+        rt.deinit(); //~ ERROR: zest.core.alias_conflict
+        pkt.release();
+    }
+};
+
+const case_pkt_return_from_local_uring = struct {
+    fn bad(gpa: std.mem.Allocator, fd: std.Io.net.Socket.Handle) anyerror!std.zest.Uring.ProvidedPacket {
+        var rt: std.zest.Uring = .uninit;
+        try rt.init(gpa, .{ .thread_limit = 1 });
+        defer rt.deinit(); //~ ERROR: zest.core.alias_conflict
+        return try rt.netRecvProvided(fd);
+    }
+    pub fn zest_entry(gpa: std.mem.Allocator, fd: std.Io.net.Socket.Handle) void {
+        if (bad(gpa, fd)) |pkt_val| {
+            var pkt = pkt_val;
+            pkt.release();
+        } else |_| {}
+    }
+};
+
+const case_pkt_direct_field_access = struct {
+    pub fn zest_entry(rt: *std.zest.Uring, fd: std.Io.net.Socket.Handle) anyerror!usize {
+        var pkt = try rt.netRecvProvided(fd);
+        defer pkt.release();
+        return pkt.data.len; //~ ERROR: zest.core.type_wall
+    }
+};
+
+const case_pkt_in_box_forbidden = struct {
+    pub fn zest_entry(gpa: std.mem.Allocator, rt: *std.zest.Uring, fd: std.Io.net.Socket.Handle) anyerror!void {
+        const pkt = try rt.netRecvProvided(fd);
+        var b = try std.zest.Box(std.zest.Uring.ProvidedPacket).init(gpa, pkt); //~ ERROR: zest.core.type_wall
+        b.deinit(gpa);
+    }
+};
+
+const case_pkt_in_arraylist_forbidden = struct {
+    pub fn zest_entry(gpa: std.mem.Allocator) void {
+        var list: std.ArrayList(std.zest.Uring.ProvidedPacket) = .empty; //~ ERROR: zest.core.type_wall
+        list.deinit(gpa);
+    }
+};
+
+const case_pkt_spawn_non_send = struct {
+    fn worker(p: std.zest.Uring.ProvidedPacket) usize {
+        var pm = p;
+        defer pm.release();
+        return pm.len();
+    }
+    pub fn zest_entry(rt: *std.zest.Uring, fd: std.Io.net.Socket.Handle) anyerror!usize {
+        const pkt = try rt.netRecvProvided(fd);
+        var fut = try rt.spawn(worker, .{pkt}); //~ ERROR: zest.core.spawn_unsync
+        return fut.await();
+    }
+};
+
+const case_task_handle_leak = struct {
+    fn work(x: u32) u32 {
+        return x + 1;
+    }
+    pub fn zest_entry(rt: *std.zest.Uring) anyerror!void {
+        var fut = try rt.spawn(work, .{1});
+        _ = &fut;
+        return; //~ ERROR: zest.core.leak
+    }
+};
+
+const case_task_handle_double_await = struct {
+    fn work(x: u32) u32 {
+        return x + 1;
+    }
+    pub fn zest_entry(rt: *std.zest.Uring) anyerror!u32 {
+        var fut = try rt.spawn(work, .{1});
+        const a = fut.await();
+        const b = fut.await(); //~ ERROR: zest.core.double_free
+        return a + b;
+    }
+};
+
+const case_task_handle_mutate_borrowed_stack = struct {
+    fn readCfg(cfg: *const u32) u32 {
+        return cfg.* + 1;
+    }
+    pub fn zest_entry(rt: *std.zest.Uring) anyerror!u32 {
+        var x: u32 = 1;
+        var fut = try rt.spawn(readCfg, .{&x});
+        x = 2; //~ ERROR: zest.core.alias_conflict
+        return fut.await();
+    }
+};
+
+const case_task_handle_uring_deinit_while_live = struct {
+    fn work(x: u32) u32 {
+        return x + 1;
+    }
+    pub fn zest_entry(gpa: std.mem.Allocator) anyerror!u32 {
+        var rt: std.zest.Uring = .uninit;
+        try rt.init(gpa, .{ .thread_limit = 1 });
+        errdefer rt.deinit();
+        var fut = try rt.spawn(work, .{1});
+        rt.deinit(); //~ ERROR: zest.core.alias_conflict
+        return fut.await();
+    }
+};
+
+const case_task_handle_direct_field_access = struct {
+    fn work(x: u32) u32 {
+        return x + 1;
+    }
+    pub fn zest_entry(rt: *std.zest.Uring) anyerror!u32 {
+        var fut = try rt.spawn(work, .{1});
+        defer _ = fut.cancel();
+        _ = fut.fiber_id; //~ ERROR: zest.core.type_wall
+        return fut.await();
+    }
+};
+
+const case_uring_group_spawn_mutate_borrowed = struct {
+    fn readCfgVoid(cfg: *const u32) void {
+        std.mem.doNotOptimizeAway(cfg.*);
+    }
+    pub fn zest_entry(rt: *std.zest.Uring) anyerror!void {
+        const io = rt.io();
+        var x: u32 = 1;
+        var group: std.Io.Group = .init;
+        defer group.cancel(io);
+        try rt.spawnGroupSized(&group, .small_8k, readCfgVoid, .{&x});
+        x = 2; //~ ERROR: zest.core.alias_conflict
+        try group.await(io);
+    }
+};
+
+const case_uring_group_spawn_raw_mut_ptr = struct {
+    fn mutFn(p: *u32) void {
+        p.* += 1;
+    }
+    pub fn zest_entry(rt: *std.zest.Uring) anyerror!void {
+        const io = rt.io();
+        var x: u32 = 1;
+        var group: std.Io.Group = .init;
+        defer group.cancel(io);
+        try rt.spawnGroupSized(&group, .small_8k, mutFn, .{&x}); //~ ERROR: zest.core.spawn_unsync
+        try group.await(io);
+    }
+};
+
+const case_r2_move_live_uring = struct {
+    pub fn zest_entry(gpa: std.mem.Allocator) anyerror!void {
+        var rt: std.zest.Uring = .uninit;
+        try rt.init(gpa, .{ .thread_limit = 1 });
+        var rt2 = rt; //~ ERROR: zest.core.use_after_move
+        rt2.deinit();
+    }
+};
+
+const case_r2_return_live_uring = struct {
+    fn makeRt(gpa: std.mem.Allocator) anyerror!std.zest.Uring {
+        var rt: std.zest.Uring = .uninit;
+        try rt.init(gpa, .{ .thread_limit = 1 });
+        return rt; //~ ERROR: zest.core.use_after_move
+    }
+    pub fn zest_entry(gpa: std.mem.Allocator) void {
+        if (makeRt(gpa)) |rt_val| {
+            var rt = rt_val;
+            rt.deinit();
+        } else |_| {}
+    }
+};
+
+const case_r2_move_nested_live_uring = struct {
+    const Wrap = struct { rt: std.zest.Uring };
+    pub fn zest_entry(gpa: std.mem.Allocator) anyerror!void {
+        var w: Wrap = .{ .rt = .uninit };
+        try w.rt.init(gpa, .{ .thread_limit = 1 });
+        var w2 = w; //~ ERROR: zest.core.use_after_move
+        w2.rt.deinit();
+    }
+};
+
+const case_r2_const_method_stats_on_uninit = struct {
+    pub fn zest_entry() u64 {
+        var rt: std.zest.Uring = .uninit;
+        return rt.stats().total_spawns; //~ ERROR: zest.core.use_after_move
+    }
+};
+
+const case_r2_deinit_on_uninit = struct {
+    pub fn zest_entry() void {
+        var rt: std.zest.Uring = .uninit;
+        rt.deinit(); //~ ERROR: zest.core.double_free
+    }
+};
+
+const case_r2_init_on_param_ptr = struct {
+    pub fn zest_entry(rt: *std.zest.Uring, gpa: std.mem.Allocator) anyerror!void {
+        try rt.init(gpa, .{ .thread_limit = 1 }); //~ ERROR: zest.core.leak
+    }
+};
+
+const case_r2_multi_origin_init = struct {
+    pub fn zest_entry(gpa: std.mem.Allocator, cond: bool) anyerror!void {
+        var rt1: std.zest.Uring = .uninit;
+        var rt2: std.zest.Uring = .uninit;
+        const p = if (cond) &rt1 else &rt2;
+        try p.init(gpa, .{ .thread_limit = 1 }); //~ ERROR: zest.core.unsupported_op
+    }
+};
+
+const case_r2_multi_origin_io_uninit = struct {
+    pub fn zest_entry(gpa: std.mem.Allocator, cond: bool) anyerror!void {
+        var rt1: std.zest.Uring = .uninit;
+        try rt1.init(gpa, .{ .thread_limit = 1 });
+        defer rt1.deinit();
+        var rt2: std.zest.Uring = .uninit;
+        const p = if (cond) &rt1 else &rt2;
+        _ = p.io(); //~ ERROR: zest.core.use_after_move
+    }
+};
+
+const case_r2_forged_uring_struct_literal = struct {
+    pub fn zest_entry() void {
+        var rt: std.zest.Uring = .{ .initialized = true }; //~ ERROR: zest.core.type_wall
+        rt.deinit();
+    }
+};
+
+const case_r2_forged_task_handle_literal = struct {
+    pub fn zest_entry(rt: *std.zest.Uring) u32 {
+        var fake: std.zest.Uring.TaskHandle(u32) = .{ .uring = rt, .fiber_id = .{ .raw = 0x0010_0001 }, .result = 0 }; //~ ERROR: zest.core.type_wall
+        return fake.await();
+    }
+};
+
+const case_r3_uninit_uring_passed_to_user_helper = struct {
+    fn helper(r: *const std.zest.Uring) u64 {
+        return r.stats().total_spawns;
+    }
+    pub fn zest_entry() u64 {
+        var rt: std.zest.Uring = .uninit;
+        return helper(&rt); //~ ERROR: zest.core.use_after_move
+    }
+};
+
+const case_r3_uninit_uring_struct_wrap_helper = struct {
+    const Wrap = struct { rt: std.zest.Uring };
+    fn helper(w: *const Wrap) u64 {
+        return w.rt.stats().total_spawns;
+    }
+    pub fn zest_entry() u64 {
+        var w: Wrap = .{ .rt = .uninit };
+        return helper(&w); //~ ERROR: zest.core.use_after_move
+    }
+};
+
+const case_r3_init_dynamic_array_index = struct {
+    pub fn zest_entry(gpa: std.mem.Allocator, idx: usize) anyerror!void {
+        var arr = [2]std.zest.Uring{ .uninit, .uninit };
+        try arr[idx].init(gpa, .{ .thread_limit = 1 }); //~ ERROR: zest.core.leak
+    }
+};
+
+const case_r3_init_tagged_union_uring = struct {
+    const U = union(enum) { rt: std.zest.Uring, none: void };
+    pub fn zest_entry(gpa: std.mem.Allocator) anyerror!void {
+        var u: U = .{ .rt = .uninit };
+        try u.rt.init(gpa, .{ .thread_limit = 1 }); //~ ERROR: zest.core.unsupported_op
+    }
+};
+
+const case_r3_stats_tagged_union_uninit_uring = struct {
+    const U = union(enum) { rt: std.zest.Uring, none: void };
+    pub fn zest_entry() u64 {
+        var u: U = .{ .rt = .uninit };
+        return u.rt.stats().total_spawns; //~ ERROR: zest.core.use_after_move
+    }
+};
+
+const case_r3_const_forged_uring_ptr_to_helper = struct {
+    fn helper(r: *const std.zest.Uring) u64 {
+        return r.stats().total_spawns;
+    }
+    pub fn zest_entry() u64 {
+        const rt: std.zest.Uring = .{ .initialized = true }; //~ ERROR: zest.core.type_wall
+        return helper(&rt);
+    }
+};
+
+const case_r3_const_uninit_uring_ptr_to_helper = struct {
+    fn helper(r: *const std.zest.Uring) u64 {
+        return r.stats().total_spawns;
+    }
+    pub fn zest_entry() u64 {
+        const rt: std.zest.Uring = .uninit;
+        return helper(&rt); //~ ERROR: zest.core.type_wall
+    }
+};
+
+const case_r4_uninit_uring_opt_ptr_helper = struct {
+    fn helper(r: ?*const std.zest.Uring) u64 {
+        if (r) |p| return p.stats().total_spawns;
+        return 0;
+    }
+    pub fn zest_entry() u64 {
+        var rt: std.zest.Uring = .uninit;
+        return helper(&rt); //~ ERROR: zest.core.use_after_move
+    }
+};
+
+const case_r4_uninit_uring_view_by_value_helper = struct {
+    const View = struct { r: *const std.zest.Uring };
+    fn helper(v: View) u64 {
+        return v.r.stats().total_spawns;
+    }
+    pub fn zest_entry() u64 {
+        var rt: std.zest.Uring = .uninit;
+        const v: View = .{ .r = &rt };
+        return helper(v); //~ ERROR: zest.core.use_after_move
+    }
+};
+
+const case_r4_uninit_uring_ptr_to_view_helper = struct {
+    const View = struct { r: *const std.zest.Uring };
+    fn helper(v: *const View) u64 { //~ ERROR: zest.core.type_wall
+        return v.r.stats().total_spawns;
+    }
+    pub fn zest_entry() u64 {
+        var rt: std.zest.Uring = .uninit;
+        var v: View = .{ .r = &rt };
+        return helper(&v); //~ ERROR: zest.core.type_wall
+    }
+};
+
+const case_r4_const_undef_uring_ptr_to_helper = struct {
+    fn helper(r: *const std.zest.Uring) u64 {
+        return r.stats().total_spawns;
+    }
+    pub fn zest_entry() u64 {
+        const rt: std.zest.Uring = undefined;
+        return helper(&rt); //~ ERROR: zest.uninit.read
+    }
+};
+
+const case_r5_deinited_uring_opt_ptr_helper = struct {
+    fn helper(r: ?*const std.zest.Uring) u64 {
+        if (r) |p| return p.stats().total_spawns;
+        return 0;
+    }
+    pub fn zest_entry(gpa: std.mem.Allocator) anyerror!u64 {
+        var rt: std.zest.Uring = .uninit;
+        try rt.init(gpa, .{ .thread_limit = 1 });
+        rt.deinit();
+        return helper(&rt); //~ ERROR: zest.core.use_after_move
+    }
+};
+
+const case_r5_deinited_uring_view_by_value_helper = struct {
+    const View = struct { r: *const std.zest.Uring };
+    fn helper(v: View) u64 {
+        return v.r.stats().total_spawns;
+    }
+    pub fn zest_entry(gpa: std.mem.Allocator) anyerror!u64 {
+        var rt: std.zest.Uring = .uninit;
+        try rt.init(gpa, .{ .thread_limit = 1 });
+        rt.deinit();
+        const v: View = .{ .r = &rt };
+        return helper(v); //~ ERROR: zest.core.use_after_move
+    }
+};
+
+pub fn main() void {
+    var fba_buf: [64]u8 = @splat(0);
+    var fba = std.heap.FixedBufferAllocator.init(&fba_buf);
+    const alloc = fba.allocator();
+    var rt: std.zest.Uring = .uninit;
+    rt.init(alloc, .{ .thread_limit = 1 }) catch return;
+    defer rt.deinit();
+    var runtime_flag: bool = false;
+    std.mem.doNotOptimizeAway(&runtime_flag);
+    var runtime_idx: usize = 0;
+    std.mem.doNotOptimizeAway(&runtime_idx);
+
+    case_uring_leak_unfreed.zest_entry(alloc) catch {};
+    case_uring_double_deinit.zest_entry(alloc) catch {};
+    case_uring_double_init_leak.zest_entry(alloc) catch {};
+    case_uring_use_before_init.zest_entry();
+    _ = case_uring_use_io_after_deinit.zest_entry(alloc) catch 0;
+    case_uring_return_dangling_io.zest_entry(alloc);
+    _ = case_uring_direct_field_access.zest_entry(alloc) catch false;
+    case_uring_spawn_detached_forbidden.zest_entry(alloc) catch {};
+    _ = case_pkt_leak_no_release.zest_entry(&rt, 0) catch 0;
+    _ = case_pkt_leak_on_try_early_return.zest_entry(&rt, 0, runtime_flag) catch 0;
+    case_pkt_double_release.zest_entry(&rt, 0) catch {};
+    case_pkt_release_then_deinit.zest_entry(&rt, 0) catch {};
+    _ = case_pkt_use_bytes_after_release.zest_entry(&rt, 0) catch 0;
+    _ = case_pkt_bytes_held_across_release.zest_entry(&rt, 0) catch 0;
+    case_pkt_send_bytes_after_release.zest_entry(&rt, 0) catch {};
+    case_pkt_return_dangling_bytes.zest_entry(&rt, 0);
+    case_pkt_uring_deinit_while_pkt_live.zest_entry(alloc, 0) catch {};
+    case_pkt_return_from_local_uring.zest_entry(alloc, 0);
+    _ = case_pkt_direct_field_access.zest_entry(&rt, 0) catch 0;
+    case_pkt_in_box_forbidden.zest_entry(alloc, &rt, 0) catch {};
+    case_pkt_in_arraylist_forbidden.zest_entry(alloc);
+    _ = case_pkt_spawn_non_send.zest_entry(&rt, 0) catch 0;
+    case_task_handle_leak.zest_entry(&rt) catch {};
+    _ = case_task_handle_double_await.zest_entry(&rt) catch 0;
+    _ = case_task_handle_mutate_borrowed_stack.zest_entry(&rt) catch 0;
+    _ = case_task_handle_uring_deinit_while_live.zest_entry(alloc) catch 0;
+    _ = case_task_handle_direct_field_access.zest_entry(&rt) catch 0;
+    case_uring_group_spawn_mutate_borrowed.zest_entry(&rt) catch {};
+    case_uring_group_spawn_raw_mut_ptr.zest_entry(&rt) catch {};
+    case_r2_move_live_uring.zest_entry(alloc) catch {};
+    case_r2_return_live_uring.zest_entry(alloc);
+    case_r2_move_nested_live_uring.zest_entry(alloc) catch {};
+    std.mem.doNotOptimizeAway(case_r2_const_method_stats_on_uninit.zest_entry());
+    case_r2_deinit_on_uninit.zest_entry();
+    case_r2_init_on_param_ptr.zest_entry(&rt, alloc) catch {};
+    case_r2_multi_origin_init.zest_entry(alloc, runtime_flag) catch {};
+    case_r2_multi_origin_io_uninit.zest_entry(alloc, runtime_flag) catch {};
+    case_r2_forged_uring_struct_literal.zest_entry();
+    std.mem.doNotOptimizeAway(case_r2_forged_task_handle_literal.zest_entry(&rt));
+    std.mem.doNotOptimizeAway(case_r3_uninit_uring_passed_to_user_helper.zest_entry());
+    std.mem.doNotOptimizeAway(case_r3_uninit_uring_struct_wrap_helper.zest_entry());
+    case_r3_init_dynamic_array_index.zest_entry(alloc, runtime_idx) catch {};
+    case_r3_init_tagged_union_uring.zest_entry(alloc) catch {};
+    std.mem.doNotOptimizeAway(case_r3_stats_tagged_union_uninit_uring.zest_entry());
+    std.mem.doNotOptimizeAway(case_r3_const_forged_uring_ptr_to_helper.zest_entry());
+    std.mem.doNotOptimizeAway(case_r3_const_uninit_uring_ptr_to_helper.zest_entry());
+    std.mem.doNotOptimizeAway(case_r4_uninit_uring_opt_ptr_helper.zest_entry());
+    std.mem.doNotOptimizeAway(case_r4_uninit_uring_view_by_value_helper.zest_entry());
+    std.mem.doNotOptimizeAway(case_r4_uninit_uring_ptr_to_view_helper.zest_entry());
+    std.mem.doNotOptimizeAway(case_r4_const_undef_uring_ptr_to_helper.zest_entry());
+    _ = case_r5_deinited_uring_opt_ptr_helper.zest_entry(alloc) catch 0;
+    _ = case_r5_deinited_uring_view_by_value_helper.zest_entry(alloc) catch 0;
+}

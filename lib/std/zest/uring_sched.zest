@@ -1,0 +1,1116 @@
+//! Core Zest (`.zest`) safe scheduler engine for `std.zest.Uring`.
+//!
+//! Why: Isolating all scheduler state machines, generational `FiberId` handles,
+//! out-of-band `FiberSlotMeta` freelists, core-preferred `io_ready` FIFO queues,
+//! 128-shard `FutexBucketState` waiter lists, `SwitchAction` value handoffs,
+//! `StackClass` budget selection, and `ProvidedPacketHandle` accounting inside
+//! a 100% Core `.zest` module ensures the `-fzest` static safety checker verifies
+//! every scheduler invariant with zero raw pointers and zero unsafe escape hatches.
+//!
+//! How:
+//! - Uses 32-bit generational `FiberId` handles (`index: u20`, `gen: u12`) instead
+//!   of 64-bit `*Fiber` pointers so queue links shrink 8B -> 4B and stale
+//!   cross-thread cancelations are rejected by generation mismatch.
+//! - Keeps all freelist links (`free_next: u32`) strictly out-of-band in
+//!   `FiberSlotMeta` so Page 0 of every fiber stack is never dirtied.
+//! - Uses value-copied `SwitchAction` records on the worker struct instead of
+//!   pointers into the outgoing fiber's stack, eliminating outgoing-stack UAFs
+//!   by construction.
+
+inline fn assert(ok: bool) void {
+    if (!ok) unreachable;
+}
+
+/// Maximum number of fiber slots addressable by a 20-bit `FiberId.index`
+/// (`0xFFFFF` is reserved as the invalid sentinel).
+pub const max_fiber_slots: u32 = (1 << 20) - 1;
+
+/// Sentinel index for empty intrusive `u32` links (`free_next`, `queue_next`,
+/// `futex_prev`, `futex_next`, `group_prev`, `group_next`).
+pub const none_index: u32 = 0xFFFF_FFFF;
+
+/// Sentinel `u20` index reserved inside `FiberId`.
+pub const invalid_fiber_index: u20 = 0xF_FFFF;
+
+/// Number of cache-line-sharded userspace futex wait buckets.
+pub const futex_bucket_count: u31 = 128;
+
+/// Maximum CQE-woken fibers kept in a worker's zero-atomic core-preferred
+/// `io_ready` FIFO before spilling surplus work into the stealable `runq`.
+pub const io_ready_capacity: u8 = 32;
+
+/// Maximum fibers cached per `StackClass` in a worker's thread-local freelist
+/// before spilling a batch back to the shared slab freelist.
+pub const max_local_free: u16 = 64;
+
+/// Number of fibers detached in a single cold freelist spill batch.
+pub const local_free_spill_batch: u16 = 32;
+
+/// Per-worker `IORING_REGISTER_PBUF_RING` entry count (fits in a single `u64`
+/// cross-worker atomic return bitmask).
+pub const pbuf_ring_entries: u16 = 64;
+
+/// Byte size of each provided buffer in a worker's `PBUF_RING` (64 x 4 KiB = 256 KiB).
+pub const pbuf_buf_size: u32 = 4096;
+
+/// Safety margin matching `src/zest_ssa/stack_budget.zig` (`default_safety_margin_bytes`).
+pub const stack_budget_safety_margin_bytes: usize = 4 * 1024;
+
+/// Default fallback stack size matching `src/zest_ssa/stack_budget.zig`
+/// (`default_unbounded_stack_bytes`).
+pub const stack_budget_unbounded_bytes: usize = 64 * 1024;
+
+/// Number of discrete stack size classes managed by the out-of-band fiber slab.
+pub const stack_class_count: usize = 4;
+
+/// Discrete page-backed fiber stack size classes integrated with ZestSSA's
+/// compile-time transitive call-graph stack budget analyzer (`stack_budget.zig`).
+///
+/// Why: Anonymous `mmap` stacks grow downward from `base + slabBytes()`. Because
+/// all fiber metadata and freelist links live out-of-band in `FiberSlotMeta`,
+/// Page 0 of every fiber stack is never touched until real stack depth reaches it.
+/// A `small_4k` (8 KiB slab) task with <4 KiB frame depth touches only 1 OS page
+/// (4 KiB RSS) while keeping an untouched 4 KiB safety margin below it.
+pub const StackClass = enum(u2) {
+    /// 8 KiB virtual slab slot (4 KiB proven budget + 4 KiB margin; ~4 KiB RSS).
+    small_4k = 0,
+    /// 16 KiB virtual slab slot (up to 12 KiB budget + 4 KiB margin).
+    medium_8k = 1,
+    /// 32 KiB virtual slab slot (up to 28 KiB budget + 4 KiB margin).
+    large_16k = 2,
+    /// 64 KiB virtual slab slot (default for unbounded recursion / indirect / external calls).
+    xl_64k = 3,
+
+    /// Convenience alias emphasizing the 8 KiB page-backed slab size of `small_4k`.
+    pub const small_8k: StackClass = .small_4k;
+
+    /// Returns the total usable virtual stack bytes mapped per slot in this class.
+    pub fn slabBytes(self: StackClass) usize {
+        return switch (self) {
+            .small_4k => 8 * 1024,
+            .medium_8k => 16 * 1024,
+            .large_16k => 32 * 1024,
+            .xl_64k => 64 * 1024,
+        };
+    }
+
+    /// Returns the conservative call-graph budget ceiling (before safety margin)
+    /// that maps into this class.
+    pub fn maxBudgetBytes(self: StackClass) usize {
+        return switch (self) {
+            .small_4k => 4 * 1024,
+            .medium_8k => 12 * 1024,
+            .large_16k => 28 * 1024,
+            .xl_64k => 64 * 1024,
+        };
+    }
+
+    /// Number of stacks allocated together in a single batch `mmap` region for
+    /// this class (amortizes `mmap` syscalls while demand paging keeps unused
+    /// slots at 0 RSS).
+    pub fn batchCount(self: StackClass) u16 {
+        return switch (self) {
+            .small_4k => 64,
+            .medium_8k => 32,
+            .large_16k => 16,
+            .xl_64k => 8,
+        };
+    }
+
+    /// Selects the tightest `StackClass` for a raw transitive stack budget in
+    /// bytes (`BoundedBudget.max_bytes`), adding `stack_budget_safety_margin_bytes`
+    /// (4 KiB) exactly like `src/zest_ssa/stack_budget.zig`.
+    pub fn forBudget(budget_bytes: usize) StackClass {
+        const with_margin = budget_bytes +| stack_budget_safety_margin_bytes;
+        return forRecommendedStack(with_margin);
+    }
+
+    /// Selects the tightest `StackClass` for a page-aligned recommended stack
+    /// size already computed by `stack_budget.recommendFiberStackSize`.
+    pub fn forRecommendedStack(rec_stack_bytes: usize) StackClass {
+        if (rec_stack_bytes <= 8 * 1024) return .small_4k;
+        if (rec_stack_bytes <= 16 * 1024) return .medium_8k;
+        if (rec_stack_bytes <= 32 * 1024) return .large_16k;
+        return .xl_64k;
+    }
+
+    /// Maps an optional compile-time static bound (`null` = unbounded recursion,
+    /// indirect call, or external call) directly to a `StackClass`.
+    pub fn forStackBudgetResult(bounded_bytes: ?u64) StackClass {
+        const b = bounded_bytes orelse return .xl_64k;
+        const with_margin: u64 = b +| @as(u64, stack_budget_safety_margin_bytes);
+        if (with_margin <= 8 * 1024) return .small_4k;
+        if (with_margin <= 16 * 1024) return .medium_8k;
+        if (with_margin <= 32 * 1024) return .large_16k;
+        return .xl_64k;
+    }
+
+    /// Converts the enum tag to a `0..3` array index.
+    pub fn asIndex(self: StackClass) usize {
+        return @backingInt(self);
+    }
+};
+
+/// Compact 32-bit generational fiber handle (`index: u20`, `gen: u12`).
+///
+/// Why: Replaces 8-byte raw `*Fiber` pointers across `runnext`, `runq`,
+/// `io_ready`, `FutexBucket`, `Group`, and `io_uring` `user_data`. Halves
+/// work-stealing deque memory footprint and provides generational ABA immunity
+/// against stale cross-thread cancellations and delayed completions.
+pub const FiberId = struct {
+    /// Raw packed bits: bits `[0..19]` = `index: u20`, bits `[20..31]` = `gen: u12`.
+    raw: u32,
+
+    pub const invalid: FiberId = .{ .raw = 0 };
+    pub const finished_sentinel: FiberId = .{ .raw = 0xFFFF_FFFF };
+    pub const main_id: FiberId = fromParts(0, 1);
+
+    /// Constructs a `FiberId` from its 20-bit slot index and 12-bit generation.
+    pub fn fromParts(idx: u20, generation: u12) FiberId {
+        const packed_raw: u32 = (@as(u32, generation) << 20) | @as(u32, idx);
+        return .{ .raw = packed_raw };
+    }
+
+    /// Decodes a `FiberId` from its raw 32-bit integer representation.
+    pub fn fromU32(raw: u32) FiberId {
+        return .{ .raw = raw };
+    }
+
+    /// Encodes a `FiberId` into its raw 32-bit integer representation.
+    pub fn toU32(self: FiberId) u32 {
+        return self.raw;
+    }
+
+    /// Extracts the 20-bit slot index into the flat `FiberSlot` table.
+    pub fn index(self: FiberId) u20 {
+        return @truncate(self.raw & 0x000F_FFFF);
+    }
+
+    /// Extracts the 12-bit generation counter (`0` = invalid sentinel).
+    pub fn gen(self: FiberId) u12 {
+        return @truncate(self.raw >> 20);
+    }
+
+    /// Returns true iff this handle carries a valid slot index and non-zero
+    /// generation (and is not `finished_sentinel`).
+    pub fn isValid(self: FiberId) bool {
+        return self.gen() != 0 and self.index() != invalid_fiber_index;
+    }
+
+    /// Returns true iff this handle is the `finished_sentinel` marker.
+    pub fn isFinishedSentinel(self: FiberId) bool {
+        return self.raw == finished_sentinel.raw;
+    }
+
+    /// Returns true iff two `FiberId` handles refer to the exact same slot and
+    /// generation.
+    pub fn eql(a: FiberId, b: FiberId) bool {
+        return a.raw == b.raw;
+    }
+
+    /// Advances a 12-bit slot generation counter, skipping `0` (reserved for
+    /// `invalid`) so valid generations always cycle cleanly through `1..4095`.
+    pub fn nextGen(current: u12) u12 {
+        if (current == 0 or current == 0xFFF) return 1;
+        return current + 1;
+    }
+};
+
+/// Lifecycle state of a `FiberSlot` in the flat fiber slab.
+pub const FiberState = enum(u8) {
+    free = 0,
+    ready = 1,
+    running = 2,
+    parked_io = 3,
+    parked_futex = 4,
+    parked_await = 5,
+    parked_group = 6,
+    finished = 7,
+};
+
+/// Encodes what cancellation target a fiber is currently waiting on.
+/// Matches the atomic bit layout used by the kernel's `CancelStatus` RMWs:
+/// - `nothing` (`maxInt(u31)`)
+/// - `group` (`maxInt(u31) - 1`)
+/// - `[futex_base .. futex_base + 127]` = userspace `FutexBucket` index
+/// - `[0 .. futex_base - 1]` = owning worker's `io_uring` fd
+pub const CancelAwaiting = struct {
+    pub const nothing: u31 = 0x7FFF_FFFF;
+    pub const group: u31 = 0x7FFF_FFFF - 1;
+    pub const futex_base: u31 = 0x7FFF_FFFF - 1 - futex_bucket_count;
+
+    /// Encodes a userspace `FutexBucket` shard index (`0..127`).
+    pub fn fromFutexBucket(bucket_idx: u31) u31 {
+        assert(bucket_idx < futex_bucket_count);
+        return futex_base + bucket_idx;
+    }
+
+    /// Decodes a userspace `FutexBucket` shard index, or `null` if not waiting
+    /// on a userspace futex bucket.
+    pub fn toFutexBucket(raw: u31) ?u31 {
+        if (raw >= futex_base and raw < futex_base + futex_bucket_count) {
+            return raw - futex_base;
+        }
+        return null;
+    }
+
+    /// Encodes an `io_uring` file descriptor as a cancellation target.
+    pub fn fromIoUringFd(fd: i32) u31 {
+        assert(fd >= 0);
+        const raw: u31 = @intCast(fd);
+        assert(raw < futex_base);
+        return raw;
+    }
+
+    /// Decodes an `io_uring` file descriptor target.
+    pub fn toIoUringFd(raw: u31) i32 {
+        assert(raw < futex_base);
+        return @intCast(raw);
+    }
+};
+
+/// Atomic 32-bit cancellation word stored per fiber (`bit 0 = requested`,
+/// `bits 1..31 = awaiting`).
+///
+/// How: Represented as plain `u32` arithmetic helpers so Core `.zest` stays
+/// free of raw pointer casts while supporting lock-free atomic `.Add` / `.Or`
+/// transitions in `uring_kernel.zig`.
+pub const CancelStatusWord = struct {
+    pub const unrequested: u32 = (@as(u32, CancelAwaiting.nothing) << 1);
+    pub const requested_bit: u32 = 1;
+
+    /// Constructs a `CancelStatusWord` from `requested` and `awaiting_val`.
+    pub fn encode(requested: bool, awaiting_val: u31) u32 {
+        return (@as(u32, awaiting_val) << 1) | @as(u32, @intFromBool(requested));
+    }
+
+    /// Returns true if cancellation has been requested on this fiber.
+    pub fn isRequested(word: u32) bool {
+        return (word & requested_bit) != 0;
+    }
+
+    /// Extracts the 31-bit `CancelAwaiting` field.
+    pub fn awaiting(word: u32) u31 {
+        return @truncate(word >> 1);
+    }
+
+    /// Computes the wrapping delta to pass to `@atomicRmw(.Add, ...)` to change
+    /// `awaiting` from `old_awaiting` to `new_awaiting` without disturbing the
+    /// `requested` bit in bit 0.
+    pub fn changeDelta(old_awaiting: u31, new_awaiting: u31) u32 {
+        const diff: u31 = new_awaiting -% old_awaiting;
+        return @as(u32, diff) << 1;
+    }
+};
+
+/// Per-fiber cancellation protection state (user-blocked flag + one-shot
+/// acknowledged flag).
+pub const CancelProtection = struct {
+    user_blocked: bool = false,
+    acknowledged: bool = false,
+
+    pub const unblocked: CancelProtection = .{
+        .user_blocked = false,
+        .acknowledged = false,
+    };
+
+    /// Returns true iff cancellation is currently blocked (either explicitly by
+    /// the user or because a cancellation was already acknowledged).
+    pub fn isBlocked(self: CancelProtection) bool {
+        return self.user_blocked or self.acknowledged;
+    }
+
+    /// Acknowledges a pending cancellation (one-shot).
+    pub fn acknowledge(self: *CancelProtection) void {
+        assert(!self.acknowledged);
+        self.acknowledged = true;
+    }
+
+    /// Re-arms an acknowledged cancellation so the next cancellation point
+    /// observes `error.Canceled` again.
+    pub fn recancel(self: *CancelProtection) void {
+        assert(self.acknowledged);
+        self.acknowledged = false;
+    }
+};
+
+/// Operating mode negotiated with the Linux kernel for per-worker `PBUF_RING`.
+pub const PbufMode = enum(u8) {
+    /// Linux 6.12+ `IORING_PBUF_RING_INC` (`{ .inc = true }`): multiple small
+    /// receives pack sequentially into one 4 KiB buffer before returning it.
+    incremental = 0,
+    /// Linux 5.19–6.11 `{ .inc = false }`: each receive consumes one whole 4 KiB
+    /// buffer and returns it immediately upon packet release.
+    non_incremental = 1,
+    /// Pre-5.19 or explicitly disabled: falls back to standard `RECV` into a
+    /// temporary buffer owned by `ProvidedPacket`.
+    fallback_recv = 2,
+};
+
+/// Lifecycle state of a `ProvidedPacketHandle`.
+pub const PacketState = enum(u8) {
+    /// EOF / zero-length packet (no ring buffer leased).
+    empty = 0,
+    /// Active borrowed slice from a worker's `PBUF_RING` (or fallback buffer).
+    live = 1,
+    /// Already released back to the owning ring; any further read or release is
+    /// a bug caught by `assertLive()` / `consumeRelease()`.
+    released = 2,
+};
+
+/// Action returned by `ProvidedPacketHandle.consumeRelease` telling the kernel
+/// how to return the underlying buffer.
+pub const PacketReleaseAction = enum(u8) {
+    none = 0,
+    return_ring_buf = 1,
+    free_fallback_buf = 2,
+};
+
+/// Pure Core `.zest` verified resource handle describing a zero-copy buffer
+/// leased from a worker's `IORING_REGISTER_PBUF_RING`.
+///
+/// Why: Enforces single-release discipline and prevents double-release or
+/// use-after-release bugs by explicitly transitioning `.live -> .released`.
+pub const ProvidedPacketHandle = struct {
+    owner_worker: u16 = 0,
+    bid: u16 = 0,
+    offset: u16 = 0,
+    len: u16 = 0,
+    mode: PbufMode = .fallback_recv,
+    has_more: bool = false,
+    state: PacketState = .empty,
+
+    /// Creates an empty (EOF) packet handle that holds no leased buffer.
+    pub fn initEmpty(mode: PbufMode) ProvidedPacketHandle {
+        return .{
+            .mode = mode,
+            .state = .empty,
+        };
+    }
+
+    /// Creates a live handle borrowing `[offset .. offset + len]` of buffer
+    /// `bid` owned by `owner_worker`.
+    pub fn initLive(
+        owner_worker: u16,
+        bid: u16,
+        offset: u16,
+        len: u16,
+        mode: PbufMode,
+        has_more: bool,
+    ) ProvidedPacketHandle {
+        assert(len > 0);
+        if (mode != .fallback_recv) {
+            assert(bid < pbuf_ring_entries);
+            assert(@as(u32, offset) + @as(u32, len) <= pbuf_buf_size);
+        }
+        return .{
+            .owner_worker = owner_worker,
+            .bid = bid,
+            .offset = offset,
+            .len = len,
+            .mode = mode,
+            .has_more = has_more,
+            .state = .live,
+        };
+    }
+
+    /// Asserts that this packet has not been released (allowed for `.live` and
+    /// `.empty` EOF packets).
+    pub fn assertReadable(self: ProvidedPacketHandle) void {
+        assert(self.state != .released);
+    }
+
+    /// Returns true if the packet currently owns a live buffer lease.
+    pub fn isLive(self: ProvidedPacketHandle) bool {
+        return self.state == .live;
+    }
+
+    /// Returns true if the packet has already been released.
+    pub fn isReleased(self: ProvidedPacketHandle) bool {
+        return self.state == .released;
+    }
+
+    /// Consumes the packet handle, transitioning `.live`/`.empty` -> `.released`
+    /// and returning what release action the micro-kernel must perform.
+    /// Panics via `assert` on double-release.
+    pub fn consumeRelease(self: *ProvidedPacketHandle) PacketReleaseAction {
+        assert(self.state != .released);
+        const prev = self.state;
+        self.state = .released;
+        if (prev == .empty) return .none;
+        return switch (self.mode) {
+            .incremental, .non_incremental => .return_ring_buf,
+            .fallback_recv => .free_fallback_buf,
+        };
+    }
+};
+
+/// Pure Core `.zest` accounting helpers for `PBUF_RING` atomic lease words.
+///
+/// Encoding of each buffer's atomic `u32` `lease_state[bid]`:
+/// - Bits `0..15`: `active_leases: u16` (live `ProvidedPacket`s referencing `bid`)
+/// - Bit `16`: `sealed: u1` (`1` once the kernel delivered the final CQE for `bid`,
+///   i.e., `IORING_CQE_F_BUF_MORE == 0`)
+///
+/// Invariant: A buffer `bid` is replenished back to the kernel's `io_uring_buf_ring`
+/// if and only if BOTH `sealed == 1` AND `active_leases == 0`. That guarantees
+/// safe cross-worker `release()` even under Linux 6.12+ `{ .inc = true }` where
+/// multiple fibers concurrently hold slices of the same 4 KiB buffer across cores.
+pub const PbufLeaseWord = struct {
+    pub const sealed_bit: u32 = 1 << 16;
+    pub const lease_mask: u32 = 0xFFFF;
+
+    /// Returns the atomic `fetchAdd` delta applied by the owning worker when
+    /// reaping a non-empty `PBUF_RING` `RECV` CQE.
+    pub fn cqeRecvDelta(has_more: bool) u32 {
+        return if (has_more) 1 else (1 | sealed_bit);
+    }
+
+    /// Returns true if `new_word` (after a `fetchSub(1)` in `release()`) means
+    /// this caller released the final lease on an already-sealed buffer and must
+    /// now replenish `bid` back to the owning worker's ring.
+    pub fn releaseShouldReplenish(prev_word: u32) bool {
+        const leases = prev_word & lease_mask;
+        assert(leases > 0);
+        const new_word = prev_word - 1;
+        return new_word == sealed_bit;
+    }
+
+    /// Returns true if `prev_word` (from a `fetchAdd(sealed_bit)` on a rare
+    /// zero-byte CQE that carried `IORING_CQE_F_BUFFER` without `BUF_MORE`)
+    /// had zero live leases, meaning the owning worker can replenish immediately.
+    pub fn sealOnlyShouldReplenish(prev_word: u32) bool {
+        assert((prev_word & sealed_bit) == 0);
+        return (prev_word & lease_mask) == 0;
+    }
+};
+
+/// Owning-worker-local head offsets for incremental `PBUF_RING` consumption.
+/// Accessed exclusively by the worker thread that owns the ring during CQE reap.
+pub const PbufHeadTracker = struct {
+    heads: [pbuf_ring_entries]u16 = @splat(0),
+
+    /// Records a reaped CQE of `bytes_len` bytes on `bid`, returning the starting
+    /// byte offset inside `bid` and updating `heads[bid]` for incremental mode.
+    pub fn consumeCqe(self: *PbufHeadTracker, bid: u16, bytes_len: u16, has_more: bool) u16 {
+        assert(bid < pbuf_ring_entries);
+        const offset = self.heads[bid];
+        assert(@as(u32, offset) + @as(u32, bytes_len) <= pbuf_buf_size);
+        if (has_more) {
+            self.heads[bid] = offset + bytes_len;
+        } else {
+            self.heads[bid] = 0;
+        }
+        return offset;
+    }
+
+    /// Resets `heads[bid]` to 0 on a zero-length sealed completion.
+    pub fn resetBid(self: *PbufHeadTracker, bid: u16) void {
+        assert(bid < pbuf_ring_entries);
+        self.heads[bid] = 0;
+    }
+};
+
+/// Flat, out-of-band scheduler metadata for one fiber slot.
+///
+/// Why: Storing all scheduler state, freelist links (`free_next: u32`), ready
+/// queue links (`queue_next: u32`), futex waiter links, group links, and CQE
+/// results in a flat table completely separate from fiber stack pages ensures
+/// Page 0 of every fiber stack is NEVER written by the runtime.
+pub const FiberSlotMeta = struct {
+    gen: u12 = 1,
+    size_class: StackClass = .xl_64k,
+    state: FiberState = .free,
+    cancel_protection: CancelProtection = .unblocked,
+
+    /// Out-of-band freelist link (`none_index` = end of list).
+    free_next: u32 = none_index,
+    /// Intrusive ready/global/woken batch queue link (`none_index` = end of list).
+    queue_next: u32 = none_index,
+
+    /// Intrusive doubly-linked userspace `FutexBucket` waiter links (4B each!).
+    futex_prev: u32 = none_index,
+    futex_next: u32 = none_index,
+    futex_addr: usize = 0,
+    futex_cancelable: bool = false,
+
+    /// Intrusive doubly-linked `Group` member links (4B each!).
+    group_prev: u32 = none_index,
+    group_next: u32 = none_index,
+    /// Opaque group handle token (`0` when not awaiting a group).
+    awaiting_group_token: usize = 0,
+    awaiting_group_uncancelable: bool = false,
+
+    /// Raw `io_uring` CQE completion result and flags.
+    io_result: i32 = 0,
+    io_flags: u32 = 0,
+
+    /// Zero-copy `PBUF_RING` packet descriptor filled by CQE reaper.
+    pbuf_worker: u16 = 0,
+    pbuf_bid: u16 = 0,
+    pbuf_offset: u16 = 0,
+    pbuf_len: u16 = 0,
+    pbuf_mode: PbufMode = .fallback_recv,
+    pbuf_has_more: bool = false,
+    pbuf_has_buffer: bool = false,
+
+    /// Resets transient fields when a slot is allocated from a freelist for a
+    /// fresh task, returning the slot's active generational `FiberId`.
+    pub fn markAllocated(self: *FiberSlotMeta, slot_index: u20, class: StackClass) FiberId {
+        assert(self.state == .free);
+        assert(self.gen != 0);
+        self.size_class = class;
+        self.state = .ready;
+        self.cancel_protection = .unblocked;
+        self.free_next = none_index;
+        self.queue_next = none_index;
+        self.futex_prev = none_index;
+        self.futex_next = none_index;
+        self.futex_addr = 0;
+        self.futex_cancelable = false;
+        self.group_prev = none_index;
+        self.group_next = none_index;
+        self.awaiting_group_token = 0;
+        self.awaiting_group_uncancelable = false;
+        self.io_result = 0;
+        self.io_flags = 0;
+        self.pbuf_has_buffer = false;
+        return FiberId.fromParts(slot_index, self.gen);
+    }
+
+    /// Marks the slot free and bumps its 12-bit generation counter so any stale
+    /// `FiberId` referencing the previous occupant is rejected immediately.
+    pub fn markFreed(self: *FiberSlotMeta) void {
+        assert(self.state != .free);
+        assert(self.queue_next == none_index);
+        self.state = .free;
+        self.gen = FiberId.nextGen(self.gen);
+        self.free_next = none_index;
+        self.awaiting_group_token = 0;
+        self.futex_addr = 0;
+        self.pbuf_has_buffer = false;
+    }
+
+    /// Records a reaped `io_uring` CQE into this slot.
+    pub fn recordIoCompletion(self: *FiberSlotMeta, result: i32, flags: u32) void {
+        self.io_result = result;
+        self.io_flags = flags;
+        self.pbuf_has_buffer = false;
+    }
+
+    /// Records a reaped `PBUF_RING` `RECV` completion into this slot.
+    pub fn recordPbufCompletion(
+        self: *FiberSlotMeta,
+        result: i32,
+        flags: u32,
+        owner_worker: u16,
+        bid: u16,
+        offset: u16,
+        len: u16,
+        mode: PbufMode,
+        has_more: bool,
+    ) void {
+        self.io_result = result;
+        self.io_flags = flags;
+        self.pbuf_worker = owner_worker;
+        self.pbuf_bid = bid;
+        self.pbuf_offset = offset;
+        self.pbuf_len = len;
+        self.pbuf_mode = mode;
+        self.pbuf_has_more = has_more;
+        self.pbuf_has_buffer = true;
+    }
+};
+
+/// Value-copied post-context-switch action stored directly on the executing
+/// `Worker` (NEVER referenced through a pointer into the outgoing fiber's stack).
+///
+/// Why: Eliminates outgoing-stack `*SwitchMessage` UAFs by construction. The
+/// incoming fiber copies `SwitchAction` by value off `Worker` before running it,
+/// so even if the action immediately schedules or destroys the outgoing fiber on
+/// another OS thread, zero bytes of the outgoing stack are ever touched after
+/// `contextSwitch`.
+pub const SwitchAction = struct {
+    old_id: FiberId = .invalid,
+    new_id: FiberId = .invalid,
+    kind: Kind = .none,
+
+    pub const FutexWaitArgs = struct {
+        addr: usize,
+        expected: u32,
+        cancelable: bool,
+    };
+
+    pub const Kind = union(enum(u8)) {
+        none: void,
+        reschedule: void,
+        await_fiber: FiberId,
+        finish_future: void,
+        group_await: usize,
+        group_cancel: usize,
+        futex_wait: FutexWaitArgs,
+        destroy: void,
+        exit: void,
+    };
+
+    pub const empty: SwitchAction = .{};
+};
+
+/// Core-preferred zero-atomic bounded local FIFO queue for CQE-woken fibers.
+///
+/// Why: Empirical HTTP spike data showed that avoiding atomic RMWs when a worker
+/// wakes its own I/O completions cuts userspace scheduler CPU by ~30% while
+/// capping local depth at 32 and spilling whenever `parked_threads > 0` or on
+/// periodic fairness ticks prevents starvation under CPU bursts and keeps all
+/// workers balanced within +/-4%.
+pub const IoReadyFifo = struct {
+    buf: [io_ready_capacity]FiberId = @splat(.invalid),
+    head: u8 = 0,
+    tail: u8 = 0,
+    len: u8 = 0,
+
+    pub const EnqueueDecision = enum(u8) {
+        kept_local,
+        spill_to_runq,
+    };
+
+    /// Enqueues `id` locally with zero atomics if `parked_threads == 0` and
+    /// capacity remains (`len < 32`); otherwise instructs the caller to spill
+    /// into the stealable work-stealing `runq` / wake peers.
+    pub fn tryPushLocal(self: *IoReadyFifo, id: FiberId, parked_threads: u32) EnqueueDecision {
+        assert(id.isValid());
+        if (parked_threads > 0 or self.len >= io_ready_capacity) {
+            return .spill_to_runq;
+        }
+        self.buf[self.tail] = id;
+        self.tail = (self.tail + 1) & (io_ready_capacity - 1);
+        self.len += 1;
+        return .kept_local;
+    }
+
+    /// Pops the oldest locally queued I/O fiber in O(1) with zero atomics.
+    pub fn popLocal(self: *IoReadyFifo) ?FiberId {
+        if (self.len == 0) return null;
+        const id = self.buf[self.head];
+        self.buf[self.head] = .invalid;
+        self.head = (self.head + 1) & (io_ready_capacity - 1);
+        self.len -= 1;
+        return id;
+    }
+
+    /// Returns true if queued local I/O fibers should be spilled into the
+    /// stealable `runq` to prevent CPU-burst starvation when another worker is
+    /// parked or on periodic fairness ticks (1 in 64 local switches).
+    pub fn shouldSpillForFairness(self: *const IoReadyFifo, parked_threads: u32, local_ticks: u8) bool {
+        if (self.len == 0) return false;
+        return parked_threads > 0 or (local_ticks & 63) == 0;
+    }
+
+    /// Drains up to half (at least 1) of queued fibers into `out` so the caller
+    /// can publish them into its stealable `runq` and wake parked peers.
+    pub fn drainHalf(self: *IoReadyFifo, out: *[io_ready_capacity]FiberId) u8 {
+        if (self.len == 0) return 0;
+        const count: u8 = (self.len + 1) / 2;
+        var i: u8 = 0;
+        while (i < count) : (i += 1) {
+            out[i] = self.popLocal().?;
+        }
+        return count;
+    }
+
+    /// Returns true iff no fibers are queued.
+    pub fn isEmpty(self: *const IoReadyFifo) bool {
+        return self.len == 0;
+    }
+};
+
+/// Pure Core `.zest` Fibonacci hash mapping a futex word address to one of
+/// `futex_bucket_count` (128 = 2^7) cache-line-aligned shards.
+pub fn futexBucketIndex(addr: usize) u31 {
+    const shift = comptime @as(u6, @intCast(@bitSizeOf(usize) - 7));
+    const h = (addr >> 2) *% 0x9e3779b97f4a7c15;
+    return @intCast(h >> shift);
+}
+
+/// Pure Core `.zest` index-linked waiter list for one sharded `FutexBucket`.
+///
+/// How: Links waiters via `u32` slot indices (`futex_prev` / `futex_next`)
+/// stored out-of-band in `FiberSlotMeta`. The caller holds the shard's `OsMutex`
+/// around every call.
+pub const FutexBucketState = struct {
+    head: u32 = none_index,
+    tail: u32 = none_index,
+    /// Active timed `futexWaitTimeout` waiters parked in kernel `IORING_OP_FUTEX_WAIT`
+    /// that hash to this shard. When `0` (the common case), `futexWake` performs zero syscalls.
+    kernel_waiters: u32 = 0,
+    waiter_count: u32 = 0,
+
+    /// Returns true iff the shard has neither userspace nor kernel waiters.
+    pub fn isEmpty(self: *const FutexBucketState) bool {
+        return self.head == none_index and self.tail == none_index and self.kernel_waiters == 0 and self.waiter_count == 0;
+    }
+
+    /// Appends `waiter_idx` to the tail of this bucket's intrusive waiter list.
+    pub fn pushBack(
+        self: *FutexBucketState,
+        waiter_idx: u32,
+        waiter: *FiberSlotMeta,
+        tail_meta: ?*FiberSlotMeta,
+        addr: usize,
+        cancelable: bool,
+    ) void {
+        assert(waiter_idx != none_index);
+        assert(waiter.queue_next == none_index);
+        waiter.futex_addr = addr;
+        waiter.futex_cancelable = cancelable;
+        waiter.futex_prev = self.tail;
+        waiter.futex_next = none_index;
+        waiter.state = .parked_futex;
+        if (tail_meta) |t| {
+            assert(self.tail != none_index);
+            t.futex_next = waiter_idx;
+        } else {
+            assert(self.head == none_index and self.tail == none_index);
+            self.head = waiter_idx;
+        }
+        self.tail = waiter_idx;
+        self.waiter_count += 1;
+    }
+
+    /// Unlinks `waiter_idx` from this bucket given optional `prev_meta` and
+    /// `next_meta` resolved by the kernel from `waiter.futex_prev` / `futex_next`.
+    pub fn unlink(
+        self: *FutexBucketState,
+        waiter_idx: u32,
+        waiter: *FiberSlotMeta,
+        prev_meta: ?*FiberSlotMeta,
+        next_meta: ?*FiberSlotMeta,
+    ) void {
+        assert(self.waiter_count > 0);
+        if (prev_meta) |prev| {
+            prev.futex_next = waiter.futex_next;
+        } else {
+            assert(self.head == waiter_idx);
+            self.head = waiter.futex_next;
+        }
+        if (next_meta) |next| {
+            next.futex_prev = waiter.futex_prev;
+        } else {
+            assert(self.tail == waiter_idx);
+            self.tail = waiter.futex_prev;
+        }
+        waiter.futex_prev = none_index;
+        waiter.futex_next = none_index;
+        waiter.futex_addr = 0;
+        waiter.futex_cancelable = false;
+        waiter.state = .ready;
+        self.waiter_count -= 1;
+    }
+};
+
+/// Per-worker out-of-band freelist header for one `StackClass`.
+///
+/// Why: Stores only a `u32` slot index head and `u16` count — freelist chains
+/// traverse `FiberSlotMeta.free_next`, NEVER touching Page 0 of any fiber stack.
+pub const LocalFreelist = struct {
+    head: u32 = none_index,
+    count: u16 = 0,
+
+    /// Pushes `slot_idx` onto the head of this thread-local freelist.
+    /// Returns true if `count > max_local_free` and the caller should spill a
+    /// batch back to the shared slab freelist.
+    pub fn push(self: *LocalFreelist, slot_idx: u32, slot_meta: *FiberSlotMeta) bool {
+        assert(slot_idx != none_index);
+        assert(slot_meta.state == .free);
+        slot_meta.free_next = self.head;
+        self.head = slot_idx;
+        self.count += 1;
+        return self.count > max_local_free;
+    }
+
+    /// Pops the head slot index from this thread-local freelist, given its
+    /// `next_idx` (`slots[head].meta.free_next`), or returns `null` if empty.
+    pub fn pop(self: *LocalFreelist, next_idx: u32) u32 {
+        assert(self.head != none_index);
+        assert(self.count > 0);
+        const popped = self.head;
+        self.head = next_idx;
+        self.count -= 1;
+        return popped;
+    }
+
+    /// Returns true iff this local freelist has cached slots.
+    pub fn isEmpty(self: *const LocalFreelist) bool {
+        return self.head == none_index;
+    }
+};
+
+/// Explicit lifecycle state of an OS worker thread in the pool.
+pub const WorkerState = enum(u8) {
+    uninitialized = 0,
+    spawning = 1,
+    enabling_ring = 2,
+    running = 3,
+    exiting = 4,
+    joined = 5,
+};
+
+/// Pure scheduling policy decisions computed in Core `.zest`.
+pub const SchedulePolicy = struct {
+    /// Computes how many peer workers should be woken or lazily spawned when
+    /// scheduling a single fiber (`prev_displaced` is true if `runnext.swap`
+    /// evicted a previous fiber into `runq`).
+    pub fn singlePeerWakeCount(caller_busy: bool, prev_displaced: bool) u32 {
+        return @as(u32, @intFromBool(caller_busy)) + @as(u32, @intFromBool(prev_displaced));
+    }
+
+    /// Computes how many peer workers should be woken or lazily spawned when
+    /// scheduling a batch of `batch_count` ready fibers.
+    ///
+    /// Why: When `caller_busy` is true (either running a fiber or `idle()` has
+    /// already claimed `first_ready` into `maybe_ready_fiber`), this worker will
+    /// NOT immediately drain `runq`, so all `batch_count` fibers need peer
+    /// workers; when `caller_busy` is false, this worker will execute 1 itself.
+    pub fn batchPeerWakeCount(batch_count: u32, caller_busy: bool) u32 {
+        if (caller_busy) return batch_count;
+        return batch_count -| 1;
+    }
+};
+
+/// Pure Core `.zest` encoder/decoder for `io_uring` CQE `user_data` words.
+///
+/// Layout:
+/// - `0..15`: reserved control/maintenance events (`unused`, `wakeup`,
+///   `futex_wake`, `close`, `cleanup`, `exit`).
+/// - `>= 16`: `(@as(u64, fiber_id.toU32()) << 2) | tag`, where:
+///   - `tag = 0`: normal fiber I/O completion
+///   - `tag = 1`: cross-thread `MSG_RING` cancellation targeting `fiber_id`
+///                (generation-checked against `slot.meta.gen`!)
+///   - `tag = 2`: `PBUF_RING` `RECV` completion for `fiber_id`
+/// Because valid `FiberId`s always have `gen >= 1` in bits `20..31`,
+/// `(fiber_id.toU32() << 2)` is always `>= 0x0040_0000`, completely disjoint
+/// from reserved tags `0..15`.
+pub const CqeUserdata = struct {
+    pub const unused: u64 = 0;
+    pub const wakeup: u64 = 1;
+    pub const futex_wake: u64 = 2;
+    pub const close: u64 = 3;
+    pub const cleanup: u64 = 4;
+    pub const exit: u64 = 5;
+
+    pub const tag_fiber_io: u2 = 0;
+    pub const tag_fiber_cancel: u2 = 1;
+    pub const tag_fiber_pbuf: u2 = 2;
+
+    pub const Decoded = union(enum) {
+        unused,
+        wakeup,
+        futex_wake,
+        close,
+        cleanup,
+        exit,
+        fiber_io: FiberId,
+        fiber_cancel: FiberId,
+        fiber_pbuf: FiberId,
+    };
+
+    /// Encodes a normal fiber I/O completion `user_data`.
+    pub fn encodeFiberIo(id: FiberId) u64 {
+        assert(id.isValid());
+        return (@as(u64, id.toU32()) << 2) | tag_fiber_io;
+    }
+
+    /// Encodes a generation-tagged cross-thread cancellation `MSG_RING` payload.
+    pub fn encodeFiberCancel(id: FiberId) u64 {
+        assert(id.isValid());
+        return (@as(u64, id.toU32()) << 2) | tag_fiber_cancel;
+    }
+
+    /// Encodes a `PBUF_RING` `RECV` completion `user_data`.
+    pub fn encodeFiberPbuf(id: FiberId) u64 {
+        assert(id.isValid());
+        return (@as(u64, id.toU32()) << 2) | tag_fiber_pbuf;
+    }
+
+    /// Decodes a raw CQE `user_data` word into a strongly typed `Decoded` event.
+    pub fn decode(raw: u64) Decoded {
+        switch (raw) {
+            unused => return .unused,
+            wakeup => return .wakeup,
+            futex_wake => return .futex_wake,
+            close => return .close,
+            cleanup => return .cleanup,
+            exit => return .exit,
+            else => {
+                const tag: u2 = @truncate(raw & 0b11);
+                const id = FiberId.fromU32(@truncate(raw >> 2));
+                assert(id.isValid());
+                return switch (tag) {
+                    tag_fiber_io => .{ .fiber_io = id },
+                    tag_fiber_cancel => .{ .fiber_cancel = id },
+                    tag_fiber_pbuf => .{ .fiber_pbuf = id },
+                    3 => .unused,
+                };
+            },
+        }
+    }
+};
+
+// =============================================================================
+// Pure Core `.zest` Unit Tests (Zero external imports so `-fzest` verifies standalone!)
+// =============================================================================
+
+fn expectTrue(ok: bool) error{TestFailed}!void {
+    if (!ok) return error.TestFailed;
+}
+
+test "uring_sched: FiberId bit packing, generation wrap, and CqeUserdata disjointness" {
+    const id0 = FiberId.fromParts(0, 1);
+    try expectTrue(id0.isValid());
+    try expectTrue(id0.index() == 0);
+    try expectTrue(id0.gen() == 1);
+    try expectTrue(FiberId.eql(id0, FiberId.fromU32(id0.toU32())));
+    try expectTrue(!FiberId.invalid.isValid());
+    try expectTrue(!FiberId.finished_sentinel.isValid());
+    try expectTrue(FiberId.finished_sentinel.isFinishedSentinel());
+
+    // Generation wrap skips 0 (reserved for invalid).
+    try expectTrue(FiberId.nextGen(1) == 2);
+    try expectTrue(FiberId.nextGen(0xFFF) == 1);
+    try expectTrue(FiberId.nextGen(0) == 1);
+
+    // CqeUserdata encoding is strictly disjoint from reserved tags 0..15.
+    const io_ud = CqeUserdata.encodeFiberIo(id0);
+    const cancel_ud = CqeUserdata.encodeFiberCancel(id0);
+    const pbuf_ud = CqeUserdata.encodeFiberPbuf(id0);
+    try expectTrue(io_ud >= 16);
+    try expectTrue(cancel_ud >= 16);
+    try expectTrue(pbuf_ud >= 16);
+    switch (CqeUserdata.decode(io_ud)) {
+        .fiber_io => |d| try expectTrue(FiberId.eql(id0, d)),
+        else => return error.TestFailed,
+    }
+    switch (CqeUserdata.decode(cancel_ud)) {
+        .fiber_cancel => |d| try expectTrue(FiberId.eql(id0, d)),
+        else => return error.TestFailed,
+    }
+    switch (CqeUserdata.decode(pbuf_ud)) {
+        .fiber_pbuf => |d| try expectTrue(FiberId.eql(id0, d)),
+        else => return error.TestFailed,
+    }
+    try expectTrue(CqeUserdata.decode(CqeUserdata.exit) == .exit);
+}
+
+test "uring_sched: StackClass budget selection matches stack_budget.zig" {
+    try expectTrue(StackClass.small_4k == StackClass.small_8k);
+    try expectTrue(StackClass.small_4k.slabBytes() == 8192);
+    try expectTrue(StackClass.medium_8k.slabBytes() == 16384);
+    try expectTrue(StackClass.large_16k.slabBytes() == 32768);
+    try expectTrue(StackClass.xl_64k.slabBytes() == 65536);
+
+    try expectTrue(StackClass.forBudget(512) == .small_4k);
+    try expectTrue(StackClass.forBudget(4096) == .small_4k);
+    try expectTrue(StackClass.forBudget(4097) == .medium_8k);
+    try expectTrue(StackClass.forBudget(12288) == .medium_8k);
+    try expectTrue(StackClass.forBudget(12289) == .large_16k);
+    try expectTrue(StackClass.forBudget(28672) == .large_16k);
+    try expectTrue(StackClass.forBudget(28673) == .xl_64k);
+    try expectTrue(StackClass.forStackBudgetResult(null) == .xl_64k);
+    try expectTrue(StackClass.forStackBudgetResult(24) == .small_4k);
+}
+
+test "uring_sched: IoReadyFifo bounded local queue and spill fairness policy" {
+    var fifo: IoReadyFifo = .{};
+    try expectTrue(fifo.isEmpty());
+    try expectTrue(!fifo.shouldSpillForFairness(0, 0));
+
+    // When parked_threads == 0, accepts up to 32 local CQEs; 33rd spills.
+    var i: u20 = 0;
+    while (i < io_ready_capacity) : (i += 1) {
+        try expectTrue(fifo.tryPushLocal(FiberId.fromParts(i + 1, 1), 0) == .kept_local);
+    }
+    try expectTrue(fifo.tryPushLocal(FiberId.fromParts(99, 1), 0) == .spill_to_runq);
+
+    // Fairness check triggers when parked_threads > 0 or on tick % 64 == 0.
+    try expectTrue(fifo.shouldSpillForFairness(1, 3));
+    try expectTrue(fifo.shouldSpillForFairness(0, 64));
+    try expectTrue(!fifo.shouldSpillForFairness(0, 16));
+
+    // drainHalf drains 16 items in FIFO order (1..16).
+    var drained: [io_ready_capacity]FiberId = @splat(.invalid);
+    const n = fifo.drainHalf(&drained);
+    try expectTrue(n == 16);
+    try expectTrue(drained[0].index() == 1);
+    try expectTrue(drained[15].index() == 16);
+    try expectTrue(fifo.len == 16);
+
+    // Pop remaining 16 items in FIFO order (17..32).
+    const first_rem = fifo.popLocal().?;
+    try expectTrue(first_rem.index() == 17);
+
+    // When parked_threads > 0, new enqueue immediately spills.
+    try expectTrue(fifo.tryPushLocal(FiberId.fromParts(200, 1), 1) == .spill_to_runq);
+}
+
+test "uring_sched: ProvidedPacketHandle and PbufLeaseWord incremental accounting" {
+    var heads: PbufHeadTracker = .{};
+    const off1 = heads.consumeCqe(3, 80, true);
+    const off2 = heads.consumeCqe(3, 120, false);
+    try expectTrue(off1 == 0);
+    try expectTrue(off2 == 80);
+    try expectTrue(heads.heads[3] == 0);
+
+    // Simulate incremental ref/seal word across 2 packets on bid 3.
+    var word: u32 = 0;
+    word += PbufLeaseWord.cqeRecvDelta(true); // packet 1: leases=1, sealed=0
+    word += PbufLeaseWord.cqeRecvDelta(false); // packet 2: leases=2, sealed=1
+    try expectTrue(!PbufLeaseWord.releaseShouldReplenish(word));
+    word -= 1; // leases=1, sealed=1
+    try expectTrue(PbufLeaseWord.releaseShouldReplenish(word));
+
+    var pkt = ProvidedPacketHandle.initLive(0, 3, off1, 80, .incremental, true);
+    try expectTrue(pkt.isLive());
+    try expectTrue(pkt.consumeRelease() == .return_ring_buf);
+    try expectTrue(pkt.isReleased());
+}
+
+test "uring_sched: FiberSlotMeta freelist, FutexBucketState, and SchedulePolicy" {
+    var slots: [4]FiberSlotMeta = @splat(.{});
+    var fl: LocalFreelist = .{};
+
+    // Push slots 1, 2, 3 onto out-of-band freelist.
+    _ = fl.push(1, &slots[1]);
+    _ = fl.push(2, &slots[2]);
+    _ = fl.push(3, &slots[3]);
+    try expectTrue(fl.count == 3);
+
+    const s3 = fl.pop(slots[fl.head].free_next);
+    const s2 = fl.pop(slots[fl.head].free_next);
+    try expectTrue(s3 == 3);
+    try expectTrue(s2 == 2);
+
+    const id3 = slots[3].markAllocated(3, .small_4k);
+    const id2 = slots[2].markAllocated(2, .medium_8k);
+    try expectTrue(id3.gen() == 1);
+    try expectTrue(id2.gen() == 1);
+
+    // Push both onto a FutexBucketState and unlink in reverse order.
+    var bucket: FutexBucketState = .{};
+    bucket.pushBack(3, &slots[3], null, 0x1000, true);
+    bucket.pushBack(2, &slots[2], &slots[3], 0x1000, false);
+    try expectTrue(bucket.waiter_count == 2);
+    bucket.unlink(3, &slots[3], null, &slots[2]);
+    bucket.unlink(2, &slots[2], null, null);
+    try expectTrue(bucket.isEmpty());
+
+    // SchedulePolicy peer wake counts.
+    try expectTrue(SchedulePolicy.singlePeerWakeCount(false, false) == 0);
+    try expectTrue(SchedulePolicy.singlePeerWakeCount(true, false) == 1);
+    try expectTrue(SchedulePolicy.singlePeerWakeCount(true, true) == 2);
+    try expectTrue(SchedulePolicy.batchPeerWakeCount(3, false) == 2);
+    try expectTrue(SchedulePolicy.batchPeerWakeCount(3, true) == 3);
+
+    // Freeing bumps generation from 1 -> 2.
+    slots[3].markFreed();
+    try expectTrue(slots[3].gen == 2);
+}

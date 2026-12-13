@@ -46,6 +46,8 @@ fn isKnownOwnerStruct(ty: Type, zcu: *Zcu) bool {
     if (isStdZestScope(ty, zcu)) return true;
     if (ZestCommon.isAnyTaskGroupType(ty, zcu)) return true;
     if (ZestCommon.isStdZestSimIo(ty, zcu)) return true;
+    if (ZestCommon.isStdZestUring(ty, zcu)) return true;
+    if (ZestCommon.isStdZestProvidedPacket(ty, zcu)) return true;
     return false;
 }
 
@@ -86,6 +88,74 @@ fn typeContainsScopeRec(ty: Type, zcu: *Zcu, stack: *[32]InternPool.Index, depth
             if (un.layout == .@"packed" or !ZestCommon.unionFieldsAreResolved(un, ip)) return false;
             for (un.field_types.get(ip)) |fty_ip| {
                 if (typeContainsScopeRec(.fromInterned(fty_ip), zcu, stack, depth + 1)) return true;
+            }
+            return false;
+        },
+        else => return false,
+    }
+}
+
+/// Returns true iff `ty` (recursively traversing value-embedded structs, tuples, arrays,
+/// unions, optionals, and error unions) is or contains a pinned `std.zest.Uring` runtime.
+///
+/// Why: `Uring.init()` pins worker/idle context pointers to `&self.kernel`. Moving or
+/// returning a live `Uring` by value invalidates those pointers and causes immediate stack UAF.
+fn typeContainsUring(ty: Type, zcu: *Zcu) bool {
+    var stack: [32]InternPool.Index = undefined;
+    return typeContainsUringRec(ty, zcu, &stack, 0, false);
+}
+
+/// Returns true iff `ty` (also traversing `.pointer` edges, while skipping opaque stdlib
+/// handle internals like `TaskHandle`, `ProvidedPacket`, `std.Io`, and `Allocator`) can
+/// reach a `std.zest.Uring` directly or through pointers/views (`?*const Uring`,
+/// `struct { r: *const Uring }`, `*const View`, etc.).
+fn typeCanReachUring(ty: Type, zcu: *Zcu) bool {
+    var stack: [32]InternPool.Index = undefined;
+    return typeContainsUringRec(ty, zcu, &stack, 0, true);
+}
+
+fn typeContainsUringRec(ty: Type, zcu: *Zcu, stack: *[32]InternPool.Index, depth: usize, traverse_ptrs: bool) bool {
+    const u = ZestCommon.unwrapOptAndErr(ty, zcu);
+    if (ZestCommon.isPoisonOrNone(u) or depth >= 32) return false;
+    const ip = &zcu.intern_pool;
+    const key_ip = u.toIntern();
+    for (stack[0..depth]) |prev| if (prev == key_ip) return false;
+    stack[depth] = key_ip;
+    switch (u.zigTypeTag(zcu)) {
+        .pointer => {
+            if (!traverse_ptrs) return false;
+            const child = u.childType(zcu);
+            if (ZestCommon.isPoisonOrNone(child) or child.zigTypeTag(zcu) == .@"fn") return false;
+            return typeContainsUringRec(child, zcu, stack, depth + 1, true);
+        },
+        .array => return typeContainsUringRec(u.childType(zcu), zcu, stack, depth + 1, traverse_ptrs),
+        .@"struct" => {
+            if (ZestCommon.isStdZestUring(u, zcu)) return true;
+            if (traverse_ptrs and (ZestCommon.isAnyFutureType(u, zcu) or
+                ZestCommon.isStdZestProvidedPacket(u, zcu) or
+                ZestCommon.isIoType(u, zcu) or
+                ZestCommon.isMemAllocatorType(u, zcu)))
+            {
+                return false;
+            }
+            if (u.isTuple(zcu)) {
+                for (ip.indexToKey(key_ip).tuple_type.types.get(ip)) |fty_ip| {
+                    if (typeContainsUringRec(.fromInterned(fty_ip), zcu, stack, depth + 1, traverse_ptrs)) return true;
+                }
+                return false;
+            }
+            const st = ip.loadStructType(key_ip);
+            if (!ZestCommon.structFieldsAreResolved(st, ip)) return false;
+            for (st.field_types.get(ip)) |fty_ip| {
+                if (typeContainsUringRec(.fromInterned(fty_ip), zcu, stack, depth + 1, traverse_ptrs)) return true;
+            }
+            return false;
+        },
+        .@"union" => {
+            const un = ip.loadUnionType(key_ip);
+            if (un.layout == .@"packed" or !ZestCommon.unionFieldsAreResolved(un, ip)) return false;
+            for (un.field_types.get(ip)) |fty_ip| {
+                if (typeContainsUringRec(.fromInterned(fty_ip), zcu, stack, depth + 1, traverse_ptrs)) return true;
             }
             return false;
         },
@@ -265,6 +335,8 @@ fn isDirectHeapOwnerType(ty: Type, zcu: *Zcu) bool {
         ZestCommon.isAnyFutureType(u, zcu) or
         ZestCommon.isAnyTaskGroupType(u, zcu) or
         ZestCommon.isStdZestSimIo(u, zcu) or
+        ZestCommon.isStdZestUring(u, zcu) or
+        ZestCommon.isStdZestProvidedPacket(u, zcu) or
         ZestCommon.isHashMapStruct(u, zcu);
 }
 
@@ -379,6 +451,8 @@ fn isContainerSafeOwnerTypeRec(ty: Type, zcu: *Zcu, stack: *[32]InternPool.Index
             if (ZestCommon.isMemAllocatorType(u, zcu) or
                 ZestCommon.isIoType(u, zcu) or
                 ZestCommon.isStdZestSimIo(u, zcu) or
+                ZestCommon.isStdZestUring(u, zcu) or
+                ZestCommon.isStdZestProvidedPacket(u, zcu) or
                 ZestCommon.isArenaAllocatorType(u, zcu) or
                 ZestCommon.isIoWriterAllocatingType(u, zcu) or
                 isStdZestScope(u, zcu) or
@@ -460,12 +534,18 @@ fn typeCanContainIoOrTaskRec(ty: Type, zcu: *Zcu, stack: *[32]InternPool.Index, 
         .pointer => typeCanContainIoOrTaskRec(u.childType(zcu), zcu, stack, depth + 1),
         .array, .vector => typeCanContainIoOrTaskRec(u.childType(zcu), zcu, stack, depth + 1),
         .@"struct" => blk: {
-            // `SimIo` and `Allocator` are owning/capability roots, not borrowed `std.Io`/task
-            // handles — do not walk `SimIo`'s private `root_fiber` fields (which reference `Io.Group`).
-            if (ZestCommon.isStdZestSimIo(u, zcu) or ZestCommon.isMemAllocatorType(u, zcu)) break :blk false;
+            // `SimIo`, `Uring`, and `Allocator` are owning/capability roots, not borrowed
+            // `std.Io`/task handles — do not walk their private runtime fields.
+            if (ZestCommon.isStdZestSimIo(u, zcu) or
+                ZestCommon.isStdZestUring(u, zcu) or
+                ZestCommon.isMemAllocatorType(u, zcu))
+            {
+                break :blk false;
+            }
             if (ZestCommon.isIoType(u, zcu) or
                 ZestCommon.isAnyFutureType(u, zcu) or
                 ZestCommon.isAnyTaskGroupType(u, zcu) or
+                ZestCommon.isStdZestProvidedPacket(u, zcu) or
                 ZestCommon.isIoSelectType(u, zcu))
             {
                 break :blk true;
@@ -497,15 +577,29 @@ fn typeCanContainIoOrTaskRec(ty: Type, zcu: *Zcu, stack: *[32]InternPool.Index, 
     };
 }
 
-/// Extracts the result payload type `T` from `std.Io.Future(T)` or `std.zest.Future(T)`.
+/// Extracts the result payload type `T` from `std.Io.Future(T)`, `std.zest.Future(T)`,
+/// or `std.zest.Uring.TaskHandle(T)`.
 ///
-/// Why: Both future wrappers contain an internal `any_future: ?*AnyFuture` opaque pointer
-/// that must be blessed through the Type Wall only when the user-visible result type `T`
-/// is a Send-safe `Value` (preventing borrowed refs from escaping across tasks).
+/// Why: Future handles wrap internal runtime pointers/IDs that must be blessed through the
+/// Type Wall only when the user-visible result type `T` is a Send-safe `Value` (preventing
+/// borrowed refs from escaping across tasks).
 fn extractFutureResultType(u: Type, zcu: *Zcu) ?Type {
     const ip = &zcu.intern_pool;
     if (u.zigTypeTag(zcu) != .@"struct" or u.isTuple(zcu)) return null;
     const st = ip.loadStructType(u.toIntern());
+    if (ZestCommon.isStdZestUringTaskHandle(u, zcu)) {
+        for (st.captures.get(ip)) |cap| {
+            switch (cap.unwrap()) {
+                .@"comptime" => |ci| {
+                    if (ci != .none and ip.typeOf(ci) == .type_type) {
+                        return .fromInterned(ci);
+                    }
+                },
+                else => {},
+            }
+        }
+        return null;
+    }
     if (!ZestCommon.structFieldsAreResolved(st, ip)) return null;
     const fnames = st.field_names.get(ip);
     const ftypes = st.field_types.get(ip);
@@ -4174,6 +4268,110 @@ const CoreChecker = struct {
         };
     }
 
+    /// Returns true iff `agg` is `std.zest.Uring.uninit` (`initialized == false`),
+    /// allowing `var rt: std.zest.Uring = .uninit; try rt.init(...);` to start `.uninit`
+    /// and avoid false leak diagnostics when `init` returns an error.
+    fn isUninitUringAggregate(self: *const CoreChecker, ty: Type, agg: InternPool.Key.Aggregate) bool {
+        if (!ZestCommon.isStdZestUring(ty, self.zcu)) return false;
+        const ip = &self.zcu.intern_pool;
+        const st = ip.loadStructType(ty.toIntern());
+        if (!ZestCommon.structFieldsAreResolved(st, ip)) return false;
+        const fnames = st.field_names.get(ip);
+        for (fnames, 0..) |fname_ip, fi| {
+            if (std.mem.eql(u8, fname_ip.toSlice(ip), "initialized")) {
+                const elem_ip: InternPool.Index = switch (agg.storage) {
+                    .elems => |es| if (fi < es.len) es[fi] else return false,
+                    else => return false,
+                };
+                return elem_ip == .bool_false;
+            }
+        }
+        return false;
+    }
+
+    /// Rejects interned comptime struct-literal forgeries of `std.zest.Uring` (anything
+    /// other than direct `Uring.uninit` with `initialized == false`, or ANY `Uring`
+    /// accessed through a comptime `.ptr`/`.slice`), `std.zest.Uring.ProvidedPacket`,
+    /// or any future handle (`std.Io.Future`, `std.zest.Future`, `std.zest.Uring.TaskHandle`).
+    ///
+    /// Why: Zig constant-folds comptime-known struct literals (and `&const_rt` pointers
+    /// to them) directly into interned `.aggregate`/`.ptr` values instead of emitting
+    /// runtime `.aggregate_init` instructions.
+    fn checkNoForgedHandleConstRef(self: *const CoreChecker, ref: Air.Inst.Ref) Zcu.SemaError!void {
+        const ip_idx = ref.toInterned() orelse return;
+        try self.checkNoForgedHandleIpValue(ip_idx, 0, false);
+    }
+
+    fn checkNoForgedHandleIpValue(self: *const CoreChecker, ip_idx: InternPool.Index, depth: usize, under_ptr: bool) Zcu.SemaError!void {
+        if (depth >= 8) return;
+        const ip = &self.zcu.intern_pool;
+        switch (ip.indexToKey(ip_idx)) {
+            .ptr => |p| {
+                const ptr_ty: Type = .fromInterned(p.ty);
+                if (!ZestCommon.isPoisonOrNone(ptr_ty) and ptr_ty.zigTypeTag(self.zcu) == .pointer) {
+                    const child = ptr_ty.childType(self.zcu);
+                    if (typeCanReachUring(child, self.zcu) or
+                        ZestCommon.isStdZestProvidedPacket(child, self.zcu) or
+                        ZestCommon.isAnyFutureType(child, self.zcu))
+                    {
+                        return self.fail("zest.core.type_wall: comptime pointer to '{f}' is forbidden in Core Zest (runtime handles must live in a local initialized 'var')", .{child.fmt(self.zcu)});
+                    }
+                }
+                switch (p.base_addr) {
+                    .uav => |uav| try self.checkNoForgedHandleIpValue(uav.val, depth + 1, true),
+                    .comptime_field => |cf| try self.checkNoForgedHandleIpValue(cf, depth + 1, true),
+                    .field => |f| try self.checkNoForgedHandleIpValue(f.base, depth + 1, true),
+                    .arr_elem => |e| try self.checkNoForgedHandleIpValue(e.base, depth + 1, true),
+                    .opt_payload, .eu_payload => |base| try self.checkNoForgedHandleIpValue(base, depth + 1, true),
+                    .nav => |nav| if (ip.getNav(nav).resolved) |res| {
+                        if (res.value != .none) try self.checkNoForgedHandleIpValue(res.value, depth + 1, true);
+                    },
+                    else => {},
+                }
+            },
+            .undef => |undef_ty_ip| {
+                if (under_ptr) {
+                    const uty: Type = .fromInterned(undef_ty_ip);
+                    if (typeCanReachUring(uty, self.zcu) or
+                        ZestCommon.isStdZestProvidedPacket(uty, self.zcu) or
+                        ZestCommon.isAnyFutureType(uty, self.zcu))
+                    {
+                        return self.fail("zest.core.type_wall: comptime pointer to undefined '{f}' is forbidden in Core Zest", .{uty.fmt(self.zcu)});
+                    }
+                }
+            },
+            .slice => |s| try self.checkNoForgedHandleIpValue(s.ptr, depth + 1, true),
+            .opt => |o| if (o.val != .none) try self.checkNoForgedHandleIpValue(o.val, depth + 1, under_ptr),
+            .error_union => |eu| switch (eu.val) {
+                .payload => |p| try self.checkNoForgedHandleIpValue(p, depth + 1, under_ptr),
+                else => {},
+            },
+            .un => |u| if (u.val != .none) try self.checkNoForgedHandleIpValue(u.val, depth + 1, under_ptr),
+            .aggregate => |agg| {
+                const ty: Type = .fromInterned(agg.ty);
+                if (ZestCommon.isStdZestUring(ty, self.zcu)) {
+                    if (under_ptr or !self.isUninitUringAggregate(ty, agg)) {
+                        return self.fail("zest.core.type_wall: direct struct-literal construction or comptime pointer to std.zest.Uring is forbidden in Core Zest (use 'var rt: std.zest.Uring = .uninit;' and 'try rt.init(...)')", .{});
+                    }
+                    return;
+                }
+                if (ZestCommon.isStdZestProvidedPacket(ty, self.zcu) or ZestCommon.isAnyFutureType(ty, self.zcu)) {
+                    return self.fail("zest.core.type_wall: direct struct-literal construction of '{f}' is forbidden in Core Zest", .{ty.fmt(self.zcu)});
+                }
+                switch (agg.storage) {
+                    .bytes => {},
+                    .repeated_elem => |el| try self.checkNoForgedHandleIpValue(el, depth + 1, under_ptr),
+                    .elems => |es| {
+                        for (es) |el| {
+                            try self.checkNoForgedHandleIpValue(el, depth + 1, under_ptr);
+                        }
+                    },
+                }
+            },
+            else => {},
+        }
+    }
+
     fn isEmptyContainerRef(self: *const CoreChecker, ref: Air.Inst.Ref) bool {
         const ip = &self.zcu.intern_pool;
         const idx = ref.toInterned() orelse return false;
@@ -4182,6 +4380,7 @@ const CoreChecker = struct {
             else => return false,
         };
         const ty: Type = .fromInterned(agg.ty);
+        if (self.isUninitUringAggregate(ty, agg)) return true;
         if (!ZestCommon.isArrayListStruct(ty, self.zcu) and !ZestCommon.isMultiArrayListStruct(ty, self.zcu)) {
             return false;
         }
@@ -4275,6 +4474,7 @@ const CoreChecker = struct {
                     }
                     return false;
                 }
+                if (self.isUninitUringAggregate(ty, agg)) return true;
                 if (ZestCommon.isHashMapStruct(ty, self.zcu)) return false;
                 if (isKnownOwnerStruct(ty, self.zcu)) return false;
                 return switch (agg.storage) {
@@ -4895,6 +5095,73 @@ const CoreChecker = struct {
         }
     }
 
+    /// Checks that any `std.zest.Uring` reachable through `cand` (or transitively
+    /// through `slot_places` / `alt_places` for pointer-holding views) is strictly
+    /// `.live` before escaping into a call, rejecting both uninitialized and
+    /// already-deinitialized/moved runtimes.
+    fn checkPlaceUringInitialized(self: *const CoreChecker, cand: Place, callee_name: []const u8, depth: usize) Zcu.SemaError!void {
+        if (depth >= 8) {
+            return self.fail("zest.core.use_after_move: cannot statically verify initialization state of deeply nested std.zest.Uring in call to '{s}'", .{callee_name});
+        }
+        if (cand.root != .alloc) return;
+        const alloc_inst = cand.root.alloc;
+        if (self.hasOwnerEntries(alloc_inst)) {
+            const path = extractOwnerPath(cand);
+            const prefix = path.slice();
+            var oit = self.owners.iterator();
+            while (oit.next()) |kv| {
+                if (kv.key_ptr.alloc != alloc_inst) continue;
+                if (!(kv.key_ptr.matchesPrefix(prefix) or kv.key_ptr.isStrictAncestorOf(prefix))) continue;
+                if (!self.ownerKeyContainsUring(kv.key_ptr.*)) continue;
+                if (kv.value_ptr.* != .live) {
+                    if (kv.value_ptr.* == .moved or kv.value_ptr.* == .awaited or kv.value_ptr.* == .live_or_awaited) {
+                        return self.failWithNote(
+                            self.owner_locs.get(kv.key_ptr.*),
+                            "owner previously moved/freed here",
+                            "zest.core.use_after_move: passing deinitialized or moved std.zest.Uring in call to '{s}'",
+                            .{callee_name},
+                        );
+                    }
+                    return self.fail("zest.core.use_after_move: passing uninitialized std.zest.Uring in call to '{s}' (call try rt.init(...) first)", .{callee_name});
+                }
+            }
+        }
+        if (self.unknown_origin_insts.contains(alloc_inst)) {
+            return self.fail("zest.core.use_after_move: cannot statically verify initialization state of std.zest.Uring in call to '{s}'", .{callee_name});
+        }
+        if (self.slot_places.get(alloc_inst)) |sp| {
+            try self.checkPlaceUringInitialized(sp, callee_name, depth + 1);
+        }
+        if (self.alt_places.get(alloc_inst)) |alts| {
+            for (alts.items) |ap| {
+                try self.checkPlaceUringInitialized(ap, callee_name, depth + 1);
+            }
+        }
+    }
+
+    /// Resolves the type projected by `key` inside its local `alloc` and returns true iff
+    /// that slot is or contains a pinned `std.zest.Uring` runtime.
+    fn ownerKeyContainsUring(self: *const CoreChecker, key: OwnerKey) bool {
+        const ip = &self.zcu.intern_pool;
+        var cur = ZestCommon.unwrapOptAndErr(self.air.typeOfIndex(key.alloc, ip).childType(self.zcu), self.zcu);
+        for (key.steps[0..key.len]) |step| {
+            cur = ZestCommon.unwrapOptAndErr(cur, self.zcu);
+            if (ZestCommon.isPoisonOrNone(cur)) return false;
+            switch (step.kind) {
+                .field => {
+                    if (cur.zigTypeTag(self.zcu) != .@"struct") return false;
+                    if (step.idx >= cur.structFieldCount(self.zcu)) return false;
+                    cur = cur.fieldType(step.idx, self.zcu);
+                },
+                .elem => {
+                    if (cur.zigTypeTag(self.zcu) != .array) return false;
+                    cur = cur.childType(self.zcu);
+                },
+            }
+        }
+        return typeContainsUring(cur, self.zcu);
+    }
+
     fn markOwnerMovedByPlace(self: *CoreChecker, place: Place, ty: Type, comptime msg: []const u8) Zcu.SemaError!void {
         const alloc_inst = switch (place.root) {
             .alloc => |a| a,
@@ -4928,6 +5195,9 @@ const CoreChecker = struct {
             matched = true;
             if (isConsumedOrInvalidOwnerState(kv.value_ptr.*, ty, self.zcu)) {
                 return self.failWithNote(self.owner_locs.get(kv.key_ptr.*), "owner previously moved/freed here", msg, .{ty.fmt(self.zcu)});
+            }
+            if ((kv.value_ptr.* == .live or kv.value_ptr.* == .maybe_live) and self.ownerKeyContainsUring(kv.key_ptr.*)) {
+                return self.fail("zest.core.use_after_move: cannot move or return live std.zest.Uring by value (runtime pins worker/idle pointers to its stack address)", .{});
             }
         }
         if (matched) {
@@ -4995,6 +5265,9 @@ const CoreChecker = struct {
                     .{ callee_name, ty.fmt(self.zcu) },
                 );
             }
+            if (kv.value_ptr.* == .uninit and (ZestCommon.isStdZestUring(ty, self.zcu) or self.ownerKeyContainsUring(kv.key_ptr.*))) {
+                return self.fail("zest.core.double_free: '{s}' called on uninitialized std.zest.Uring (call try rt.init(...) first)", .{callee_name});
+            }
         }
         if (matched) {
             var it2 = self.owners.iterator();
@@ -5026,6 +5299,9 @@ const CoreChecker = struct {
                             "zest.core.double_free: '{s}' called on already moved/freed owner '{f}' (pass '*const T' to borrow without moving ownership)",
                             .{ callee_name, ty.fmt(self.zcu) },
                         );
+                    }
+                    if (kv.value_ptr.* == .uninit and ZestCommon.isStdZestUring(ty, self.zcu)) {
+                        return self.fail("zest.core.double_free: '{s}' called on uninitialized std.zest.Uring (call try rt.init(...) first)", .{callee_name});
                     }
                     kv.value_ptr.* = .moved;
                     try self.owner_locs.put(self.zcu.gpa, kv.key_ptr.*, self.curDbgLoc());
@@ -6302,6 +6578,26 @@ const CoreChecker = struct {
             std.mem.eql(u8, name, expected);
     }
 
+    fn isUringMethod(fqn: []const u8, name: []const u8, expected: []const u8) bool {
+        return (ZestCommon.fqnMatchesPrefix(fqn, "zest.uring.Uring.") or
+            ZestCommon.fqnMatchesPrefix(fqn, "zest.Uring.")) and
+            std.mem.eql(u8, name, expected);
+    }
+
+    /// Returns true for non-lifecycle methods on `std.zest.Uring` (`spawn*`, `net*`,
+    /// `sleep`, `yield`, `futex*`, `io`, etc.) that share the initialized runtime
+    /// safely alongside live `ProvidedPacket`, `TaskHandle`, or `std.Io` handles.
+    /// Lifecycle transitions (`init`, `deinit`) are excluded so they enforce exclusive access.
+    fn isUringRuntimeOp(is_std: bool, fqn: []const u8, name: []const u8) bool {
+        if (!is_std) return false;
+        if (!ZestCommon.fqnMatchesPrefix(fqn, "zest.uring.Uring.") and
+            !ZestCommon.fqnMatchesPrefix(fqn, "zest.Uring."))
+        {
+            return false;
+        }
+        return !std.mem.eql(u8, name, "init") and !std.mem.eql(u8, name, "deinit");
+    }
+
     fn isAllocatorGetter(fqn: []const u8, name: []const u8) bool {
         if (ZestCommon.fqnMatchesPrefix(fqn, "heap.ArenaAllocator.") and std.mem.eql(u8, name, "allocator")) return true;
         if (ZestCommon.fqnMatchesPrefix(fqn, "heap.FixedBufferAllocator.") and
@@ -6310,6 +6606,7 @@ const CoreChecker = struct {
             return true;
         }
         if (isSimIoMethod(fqn, name, "io")) return true;
+        if (isUringMethod(fqn, name, "io")) return true;
         return false;
     }
 
@@ -6323,6 +6620,7 @@ const CoreChecker = struct {
             return true;
         }
         if (isSimIoMethod(fqn, name, "deinit")) return true;
+        if (isUringMethod(fqn, name, "deinit")) return true;
         return false;
     }
 
@@ -6332,7 +6630,7 @@ const CoreChecker = struct {
             ty.childType(self.zcu)
         else
             ty;
-        return ZestCommon.isStdZestSimIo(base, self.zcu);
+        return ZestCommon.isStdZestSimIo(base, self.zcu) or ZestCommon.isStdZestUring(base, self.zcu);
     }
 
     fn isReadonlyViewViolatingStdCall(fqn: []const u8, name: []const u8) bool {
@@ -6378,6 +6676,10 @@ const CoreChecker = struct {
                     std.mem.startsWith(u8, fqn, "c."))
                 {
                     return self.fail("zest.core.untrusted_call: low-level std call '{s}' is forbidden in Core Zest", .{fqn});
+                }
+
+                if (isUringMethod(fqn, callee_name, "spawnDetached")) {
+                    return self.fail("zest.core.untrusted_call: std.zest.Uring.spawnDetached is forbidden in Core Zest (use structured spawn, spawnSized, spawnBudgeted, or spawnGroupSized)", .{});
                 }
 
                 if (isZestReplaceCall(true, fqn, callee_name) and arg_refs.len >= 2) {
@@ -7024,27 +7326,45 @@ const CoreChecker = struct {
         // Structured concurrency spawn safety & borrowed-arg lifetime tracking:
         // Covers `std.zest.Scope.spawn`, `std.Io.Group.{async,concurrent}`,
         // `std.zest.TaskGroup.{async,concurrent}`, `std.Io.{async,concurrent}`,
-        // `std.zest.{async,concurrent}`, and `std.zest.selectFirst`.
+        // `std.zest.{async,concurrent}`, `std.zest.Uring.{spawn,spawnSized,spawnBudgeted,spawnGroupSized}`,
+        // and `std.zest.selectFirst`.
         const is_scope_spawn = std.mem.eql(u8, callee_name, "spawn") and arg_refs.len >= 2 and blk_sc: {
             const recv_ty = self.air.typeOf(arg_refs[0], ip);
             break :blk_sc recv_ty.zigTypeTag(self.zcu) == .pointer and isStdZestScope(recv_ty.childType(self.zcu), self.zcu);
         };
-        const is_group_spawn = is_std and (std.mem.eql(u8, callee_name, "async") or std.mem.eql(u8, callee_name, "concurrent")) and
+        const is_uring_group_spawn = is_std and isUringMethod(fqn, callee_name, "spawnGroupSized") and
+            arg_refs.len >= 4 and blk_ugs: {
+            const grp_ty = self.air.typeOf(arg_refs[1], ip);
+            break :blk_ugs grp_ty.zigTypeTag(self.zcu) == .pointer and ZestCommon.isAnyTaskGroupType(grp_ty.childType(self.zcu), self.zcu);
+        };
+        const is_group_spawn = is_uring_group_spawn or (is_std and (std.mem.eql(u8, callee_name, "async") or std.mem.eql(u8, callee_name, "concurrent")) and
             arg_refs.len >= 2 and blk_gs: {
             const recv_ty = self.air.typeOf(arg_refs[0], ip);
             break :blk_gs recv_ty.zigTypeTag(self.zcu) == .pointer and ZestCommon.isAnyTaskGroupType(recv_ty.childType(self.zcu), self.zcu);
-        };
-        const is_future_spawn = is_std and (std.mem.eql(u8, callee_name, "async") or std.mem.eql(u8, callee_name, "concurrent")) and
+        });
+        const is_uring_future_spawn = is_std and
+            (isUringMethod(fqn, callee_name, "spawn") or
+                isUringMethod(fqn, callee_name, "spawnSized") or
+                isUringMethod(fqn, callee_name, "spawnBudgeted")) and
+            arg_refs.len >= 2 and ZestCommon.isAnyFutureType(ret_ty, self.zcu);
+        const is_future_spawn = is_uring_future_spawn or (is_std and (std.mem.eql(u8, callee_name, "async") or std.mem.eql(u8, callee_name, "concurrent")) and
             arg_refs.len >= 1 and ZestCommon.isAnyFutureType(ret_ty, self.zcu) and
-            ZestCommon.isIoType(self.air.typeOf(arg_refs[0], ip), self.zcu);
+            ZestCommon.isIoType(self.air.typeOf(arg_refs[0], ip), self.zcu));
         const is_select_first = is_std and std.mem.eql(u8, callee_name, "selectFirst") and
             (std.mem.eql(u8, fqn, "zest.selectFirst") or std.mem.endsWith(u8, fqn, ".zest.selectFirst")) and
             arg_refs.len >= 1 and ZestCommon.isIoType(self.air.typeOf(arg_refs[0], ip), self.zcu);
 
         const spawn_args_ref: ?Air.Inst.Ref = if (is_scope_spawn)
             arg_refs[1]
+        else if (is_uring_group_spawn)
+            arg_refs[3]
         else if (is_group_spawn)
             (if (arg_refs.len >= 3) arg_refs[2] else null)
+        else if (is_uring_future_spawn)
+            (if (isUringMethod(fqn, callee_name, "spawnSized"))
+                (if (arg_refs.len >= 3) arg_refs[2] else null)
+            else
+                arg_refs[1])
         else if (is_future_spawn or is_select_first)
             (if (arg_refs.len >= 2) arg_refs[1] else null)
         else
@@ -7081,7 +7401,8 @@ const CoreChecker = struct {
                     var recv_origins: std.ArrayListUnmanaged(Place) = .empty;
                     defer recv_origins.deinit(self.zcu.gpa);
                     var recv_unk = false;
-                    try self.collectRefOriginPlaces(arg_refs[0], false, &recv_origins, &recv_unk);
+                    const group_or_scope_ref = if (is_uring_group_spawn) arg_refs[1] else arg_refs[0];
+                    try self.collectRefOriginPlaces(group_or_scope_ref, false, &recv_origins, &recv_unk);
                     var has_param_or_unk_recv = recv_unk or recv_origins.items.len == 0;
                     for (recv_origins.items) |rp| {
                         if (rp.root == .param) has_param_or_unk_recv = true;
@@ -7159,9 +7480,14 @@ const CoreChecker = struct {
                     ZestCommon.isAnyTaskGroupType(recv_ty.childType(self.zcu), self.zcu));
         };
 
+        const is_provided_packet_release = is_std and std.mem.eql(u8, callee_name, "release") and arg_refs.len >= 1 and blk_ppr: {
+            const recv_ty = self.air.typeOf(arg_refs[0], ip);
+            break :blk_ppr recv_ty.zigTypeTag(self.zcu) == .pointer and
+                ZestCommon.isStdZestProvidedPacket(recv_ty.childType(self.zcu), self.zcu);
+        };
         const is_box_consuming = isBoxConsumingCall(is_std, fqn, callee_name);
         const is_zest_destroy_helper = isZestOwnedDestroyHelper(is_std, fqn, callee_name);
-        const is_destroy_call = isDestroyMethod(callee_name) or is_box_consuming or is_zest_destroy_helper;
+        const is_destroy_call = isDestroyMethod(callee_name) or is_box_consuming or is_zest_destroy_helper or is_provided_packet_release;
         const is_from_array_list = isOwnedSliceFromArrayListCall(is_std, fqn, callee_name);
         const is_zest_replace = isZestReplaceCall(is_std, fqn, callee_name);
         const is_heap_deref_borrow = isHeapDerefBorrowCall(is_std, fqn, callee_name);
@@ -7349,6 +7675,7 @@ const CoreChecker = struct {
         };
 
         const is_alloc_getter = is_std and isAllocatorGetter(fqn, callee_name);
+        const is_uring_runtime_op = isUringRuntimeOp(is_std, fqn, callee_name);
         const is_arena_or_fba_reset_deinit = is_std and isArenaOrFbaResetOrDeinit(fqn, callee_name);
         const is_ro_violating_std = is_std and isReadonlyViewViolatingStdCall(fqn, callee_name);
 
@@ -7361,6 +7688,7 @@ const CoreChecker = struct {
 
         for (arg_refs, 0..) |arg, ai| {
             try self.checkGlobalAccess(arg);
+            try self.checkNoForgedHandleConstRef(arg);
             try self.collectAllocatorOriginsRec(arg, &call_alloc_origins, 0);
 
             const arg_ty = self.air.typeOf(arg, ip);
@@ -7450,7 +7778,7 @@ const CoreChecker = struct {
                 {
                     ap.is_mut = false;
                 }
-                if (ai == 0 and is_alloc_getter) {
+                if (ai == 0 and (is_alloc_getter or is_uring_runtime_op)) {
                     ap.is_mut = false;
                 } else if ((ai == 0 and (is_destroy_call or is_async_await or is_async_cancel or is_arena_or_fba_reset_deinit)) or
                     (arg_ty.zigTypeTag(self.zcu) != .pointer and isHeapOwnerType(arg_ty, self.zcu) and !(ai == 0 and isNonConsumingStdOwnerMethod(is_std, fqn, arg_ty, self.zcu, callee_name))))
@@ -7520,7 +7848,7 @@ const CoreChecker = struct {
                             (if (self.isBorrowDescendant(ai_inst, orig_holder)) ai_inst else orig_holder)
                         else
                             orig_holder;
-                        backing.is_mut = if ((ai == 0 and is_alloc_getter) or is_shared_io_reader)
+                        backing.is_mut = if ((ai == 0 and (is_alloc_getter or is_uring_runtime_op)) or is_shared_io_reader)
                             false
                         else
                             arg_ty.ptrIsMutable(self.zcu);
@@ -7544,7 +7872,7 @@ const CoreChecker = struct {
                                 (if (self.isBorrowDescendant(ai_inst, orig_holder)) ai_inst else orig_holder)
                             else
                                 orig_holder;
-                            backing.is_mut = if ((ai == 0 and is_alloc_getter) or is_shared_io_reader)
+                            backing.is_mut = if ((ai == 0 and (is_alloc_getter or is_uring_runtime_op)) or is_shared_io_reader)
                                 false
                             else
                                 arg_ty.ptrIsMutable(self.zcu);
@@ -7643,10 +7971,42 @@ const CoreChecker = struct {
                     for (arg_origins.items) |cand| {
                         try self.checkOwnerNotMovedByPlace(cand, child_ty, callee_name);
                     }
-                    if (self.resolvePlace(arg)) |ap| {
-                        if (ai == 0 and arg_ty.ptrIsMutable(self.zcu) and isDirectHeapOwnerType(child_ty, self.zcu)) {
-                            if (self.promoteUninitOwnerToLive(ap) and ret_ty.zigTypeTag(self.zcu) == .error_union) {
-                                try self.err_uninit_owners.put(self.zcu.gpa, inst, ap);
+                    if (ai == 0 and is_std and isUringMethod(fqn, callee_name, "init") and ZestCommon.isStdZestUring(child_ty, self.zcu)) {
+                        if (arg_origins.items.len != 1 or arg_has_unknown) {
+                            return self.fail("zest.core.unsupported_op: cannot call std.zest.Uring.init through multi-origin or unknown pointer (initialize a single local 'var rt: std.zest.Uring = .uninit;' directly)", .{});
+                        }
+                        const ap = arg_origins.items[0];
+                        if (ap.root != .alloc or self.isIndirectOwnerPtr(arg)) {
+                            return self.fail("zest.core.leak: cannot call std.zest.Uring.init on borrowed parameter or indirect pointer (initialize a local 'var rt: std.zest.Uring = .uninit;' instead)", .{});
+                        }
+                        const path = extractOwnerPath(ap);
+                        if (path.has_dyn_elem or path.truncated or path.is_indirect) {
+                            return self.fail("zest.core.unsupported_op: cannot statically track std.zest.Uring.init through dynamic array index or deep/indirect path (initialize a direct local 'var rt: std.zest.Uring = .uninit;')", .{});
+                        }
+                        if (self.hasOwnerEntries(ap.root.alloc)) {
+                            const prefix = path.slice();
+                            var oit = self.owners.iterator();
+                            while (oit.next()) |kv| {
+                                if (kv.key_ptr.alloc != ap.root.alloc) continue;
+                                if (!(kv.key_ptr.matchesPrefix(prefix) or kv.key_ptr.isStrictAncestorOf(prefix))) continue;
+                                if (!self.ownerKeyContainsUring(kv.key_ptr.*)) continue;
+                                if (kv.value_ptr.* == .live or kv.value_ptr.* == .maybe_live) {
+                                    return self.fail("zest.core.leak: calling 'init' on an already-initialized std.zest.Uring would leak the active runtime (call deinit() first)", .{});
+                                }
+                            }
+                        }
+                        if (!self.promoteUninitOwnerToLive(ap)) {
+                            return self.fail("zest.core.unsupported_op: cannot statically track std.zest.Uring.init on union or large-array (>64) element (initialize a direct local 'var rt: std.zest.Uring = .uninit;')", .{});
+                        }
+                        if (ret_ty.zigTypeTag(self.zcu) == .error_union) {
+                            try self.err_uninit_owners.put(self.zcu.gpa, inst, ap);
+                        }
+                    } else if (!ZestCommon.isStdZestUring(child_ty, self.zcu)) {
+                        if (self.resolvePlace(arg)) |ap| {
+                            if (ai == 0 and arg_ty.ptrIsMutable(self.zcu) and isDirectHeapOwnerType(child_ty, self.zcu)) {
+                                if (self.promoteUninitOwnerToLive(ap) and ret_ty.zigTypeTag(self.zcu) == .error_union) {
+                                    try self.err_uninit_owners.put(self.zcu.gpa, inst, ap);
+                                }
                             }
                         }
                     }
@@ -7702,6 +8062,26 @@ const CoreChecker = struct {
                     }
                 }
             }
+            // Enforce initialized-Uring invariant for EVERY argument type that can
+            // reach a `std.zest.Uring` (`*Uring`, `*const Uring`, `?*const Uring`,
+            // `View = struct { r: *const Uring }`, `*const View`, etc.), excluding
+            // `Uring.init` (which initializes `.uninit`) and `Uring.deinit` (handled
+            // by `markOwnerDestroyedByPlace`).
+            const is_uring_init_arg = ai == 0 and is_std and isUringMethod(fqn, callee_name, "init") and
+                arg_ty.zigTypeTag(self.zcu) == .pointer and ZestCommon.isStdZestUring(arg_ty.childType(self.zcu), self.zcu);
+            if (!is_uring_init_arg and !(ai == 0 and is_destroy_call) and typeCanReachUring(arg_ty, self.zcu)) {
+                if (arg_has_unknown) {
+                    return self.fail("zest.core.use_after_move: cannot statically verify initialization state of std.zest.Uring in call to '{s}'", .{callee_name});
+                }
+                for (arg_origins.items) |cand| {
+                    try self.checkPlaceUringInitialized(cand, callee_name, 0);
+                }
+                if (arg_ty.zigTypeTag(self.zcu) == .pointer) {
+                    if (self.resolveAllocRoot(arg)) |arg_slot| {
+                        try self.checkPlaceUringInitialized(.{ .root = .{ .alloc = arg_slot } }, callee_name, 0);
+                    }
+                }
+            }
         }
 
         // Clear Scope/Future/TaskGroup borrows when waitAll/deinit/await/cancel completes.
@@ -7738,14 +8118,15 @@ const CoreChecker = struct {
                     }
                 }
             }
-        } else if ((!isDestroyMethod(callee_name) and !is_zest_destroy_helper) and !is_async_await and !is_async_cancel) {
-            // Also include direct `*SimIo` / `?*SimIo` argument places (including all `alt_places`)
-            // in `call_alloc_origins` so helper calls taking `*SimIo` and an out-param propagate
-            // `sim`'s borrow onto any Io/task-capable mutable pointer argument.
+        } else if ((!isDestroyMethod(callee_name) and !is_zest_destroy_helper and !is_provided_packet_release) and !is_async_await and !is_async_cancel) {
+            // Also include direct `*SimIo` / `?*SimIo` / `*Uring` / `?*Uring` argument places
+            // (including all `alt_places`) in `call_alloc_origins` so calls returning or writing
+            // `std.Io`, `TaskHandle`, or `ProvidedPacket` propagate the runtime borrow origin.
             for (arg_refs) |arg| {
                 const aty = ZestCommon.unwrapOptAndErr(self.air.typeOf(arg, ip), self.zcu);
                 if (!ZestCommon.isPoisonOrNone(aty) and aty.zigTypeTag(self.zcu) == .pointer and
-                    ZestCommon.isStdZestSimIo(aty.childType(self.zcu), self.zcu))
+                    (ZestCommon.isStdZestSimIo(aty.childType(self.zcu), self.zcu) or
+                        ZestCommon.isStdZestUring(aty.childType(self.zcu), self.zcu)))
                 {
                     var sim_origins: std.ArrayListUnmanaged(Place) = .empty;
                     defer sim_origins.deinit(self.zcu.gpa);
@@ -8182,6 +8563,7 @@ const CoreChecker = struct {
                         }
                         try self.checkGlobalAccess(data.bin_op.lhs);
                         try self.checkGlobalAccess(data.bin_op.rhs);
+                        try self.checkNoForgedHandleConstRef(data.bin_op.rhs);
                         try self.consumeSsaOwner(data.bin_op.rhs);
 
                         const dst_ptr = data.bin_op.lhs;
@@ -8898,6 +9280,7 @@ const CoreChecker = struct {
                             }
                             self.ret_checked = true;
                         }
+                        try self.checkNoForgedHandleConstRef(data.un_op);
                         try self.checkReturnBorrowOrigin(data.un_op, ret_ty, false);
                         if (self.hasPendingFutureBorrows(data.un_op)) {
                             return self.fail("zest.core.dangling_return: cannot return Future '{f}' while it holds active spawned borrows (await or cancel before returning)", .{ret_ty.fmt(self.zcu)});
@@ -9163,6 +9546,9 @@ const CoreChecker = struct {
                     _ = try self.checkBody(blk.body);
                 },
                 .br => {
+                    if (self.cur_is_core) {
+                        try self.checkNoForgedHandleConstRef(data.br.operand);
+                    }
                     const target_blk = data.br.block_inst;
                     if (self.blk_joins.getPtr(target_blk)) |jm| {
                         try self.joinOwnersInto(jm, &self.owners);
@@ -9765,6 +10151,12 @@ const CoreChecker = struct {
                     if (self.cur_is_core) {
                         const ty = self.air.typeOfIndex(inst, ip);
                         _ = try self.checkTypeAllowed(ty, "composite value");
+                        if (ZestCommon.isStdZestUring(ty, self.zcu) or
+                            ZestCommon.isStdZestProvidedPacket(ty, self.zcu) or
+                            ZestCommon.isAnyFutureType(ty, self.zcu))
+                        {
+                            return self.fail("zest.core.type_wall: direct struct-literal construction of '{f}' is forbidden in Core Zest", .{ty.fmt(self.zcu)});
+                        }
                         const len: usize = @intCast(ty.arrayLen(self.zcu));
                         const elems: []const Air.Inst.Ref = @ptrCast(self.air.extra.items[data.ty_pl.payload..][0..len]);
                         var elem_places: [16]Place = undefined;
@@ -9772,6 +10164,7 @@ const CoreChecker = struct {
                         var has_live_ssa_owner = false;
                         for (elems, 0..) |el, ei| {
                             try self.checkGlobalAccess(el);
+                            try self.checkNoForgedHandleConstRef(el);
                             const el_was_ssa = if (el.toIndex()) |eli| self.ssa_owners.contains(eli) else false;
                             try self.consumeSsaOwner(el);
                             const el_ty = self.air.typeOf(el, ip);
@@ -9839,6 +10232,7 @@ const CoreChecker = struct {
                         const u = try self.checkTypeAllowed(ty, "composite value");
                         const ui = self.air.extraData(Air.UnionInit, data.ty_pl.payload).data;
                         try self.checkGlobalAccess(ui.init);
+                        try self.checkNoForgedHandleConstRef(ui.init);
                         const init_was_ssa = if (ui.init.toIndex()) |uii| self.ssa_owners.contains(uii) else false;
                         try self.consumeSsaOwner(ui.init);
                         const init_ty = self.air.typeOf(ui.init, ip);
@@ -9971,6 +10365,7 @@ const CoreChecker = struct {
                 .wrap_optional, .wrap_errunion_payload => {
                     if (self.cur_is_core) {
                         const op = data.ty_op.operand;
+                        try self.checkNoForgedHandleConstRef(op);
                         const was_ssa_owner = if (op.toIndex()) |oi| self.ssa_owners.contains(oi) else false;
                         try self.consumeSsaOwner(op);
                         if (isHeapOwnerType(self.air.typeOfIndex(inst, ip), self.zcu) and
@@ -10080,6 +10475,12 @@ const CoreChecker = struct {
                             }
                             if (ZestCommon.isStdZestSimIo(struct_ty, self.zcu)) {
                                 return self.fail("zest.core.type_wall: direct field access on std.zest.SimIo is forbidden in Core Zest", .{});
+                            }
+                            if (ZestCommon.isStdZestUring(struct_ty, self.zcu)) {
+                                return self.fail("zest.core.type_wall: direct field access on std.zest.Uring is forbidden in Core Zest", .{});
+                            }
+                            if (ZestCommon.isStdZestProvidedPacket(struct_ty, self.zcu)) {
+                                return self.fail("zest.core.type_wall: direct field access on std.zest.Uring.ProvidedPacket is forbidden in Core Zest (use bytes/len/isEmpty/release)", .{});
                             }
                             if (ZestCommon.isHashMapStruct(struct_ty, self.zcu)) {
                                 return self.fail("zest.core.type_wall: direct field access on '{f}' is forbidden in Core Zest (use container methods like count/getPtr/iterator)", .{struct_ty.fmt(self.zcu)});
@@ -10270,6 +10671,12 @@ const CoreChecker = struct {
                         }
                         if (ZestCommon.isStdZestSimIo(struct_ty, self.zcu)) {
                             return self.fail("zest.core.type_wall: direct field access on std.zest.SimIo is forbidden in Core Zest", .{});
+                        }
+                        if (ZestCommon.isStdZestUring(struct_ty, self.zcu)) {
+                            return self.fail("zest.core.type_wall: direct field access on std.zest.Uring is forbidden in Core Zest", .{});
+                        }
+                        if (ZestCommon.isStdZestProvidedPacket(struct_ty, self.zcu)) {
+                            return self.fail("zest.core.type_wall: direct field access on std.zest.Uring.ProvidedPacket is forbidden in Core Zest (use bytes/len/isEmpty/release)", .{});
                         }
                         if (ZestCommon.isHashMapStruct(struct_ty, self.zcu)) {
                             return self.fail("zest.core.type_wall: direct field access on '{f}' is forbidden in Core Zest (use container methods like count/getPtr/iterator)", .{struct_ty.fmt(self.zcu)});
