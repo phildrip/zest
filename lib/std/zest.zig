@@ -20,6 +20,9 @@ const native_endian = builtin.target.cpu.arch.endian();
 /// Single-threaded deterministic cooperative-fiber `std.Io` runtime for simulation testing.
 pub const SimIo = @import("zest/sim_io.zig").SimIo;
 
+/// Native M:N Linux `io_uring` async runtime with Core `.zest` scheduler and `PBUF_RING`.
+pub const Uring = @import("zest/uring.zig").Uring;
+
 /// A generational handle referencing a slot inside `Pool(T, capacity)`.
 ///
 /// Parameterizing by both `T` and `capacity` isolates handle types across pools
@@ -3576,5 +3579,11 @@ test "zest 50-seed bounded concurrent RPC fan-out pipeline on both Threaded and 
         try std.testing.expectEqual(expected_checksum, res.checksum);
         try std.testing.expectEqual(seed17_hash, replay.traceHash());
         try std.testing.expectEqual(seed17_time, replay.nowNs());
+    }
+}
+
+test {
+    if (builtin.os.tag == .linux) {
+        _ = @import("zest/uring_test.zig");
     }
 }

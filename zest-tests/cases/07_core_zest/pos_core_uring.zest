@@ -1,0 +1,182 @@
+// EXPECT-OK
+// CHECKS: 9
+// CORE-ONLY
+// PASS: 0
+// DESC: Positive Core Zest native std.zest.Uring patterns (Uring lifecycle, ProvidedPacket linear lease, TaskHandle, spawnSized, spawnBudgeted, spawnGroupSized)
+
+const std = @import("std");
+
+const case_uring_init_defer_deinit_and_io = struct {
+    fn run(gpa: std.mem.Allocator) !u64 {
+        var rt: std.zest.Uring = .uninit;
+        try rt.init(gpa, .{ .thread_limit = 1 });
+        defer rt.deinit();
+        const io = rt.io();
+        const t1 = rt.now(.awake).toNanoseconds();
+        const t2 = std.Io.Clock.awake.now(io).toNanoseconds();
+        const st = rt.stats();
+        return @as(u64, @intCast(t1 & 0xff)) + @as(u64, @intCast(t2 & 0xff)) + st.total_spawns;
+    }
+};
+
+const case_uring_init_error_no_false_leak = struct {
+    fn run(gpa: std.mem.Allocator) !usize {
+        var rt: std.zest.Uring = .uninit;
+        try rt.init(gpa, .{ .thread_limit = 1 });
+        defer rt.deinit();
+        return rt.stats().max_workers;
+    }
+};
+
+const case_uring_spawn_sized_budgeted_and_await = struct {
+    fn readCfg(cfg: *const u32, add: u32) u32 {
+        return cfg.* + add;
+    }
+
+    fn run(gpa: std.mem.Allocator) !u32 {
+        var rt: std.zest.Uring = .uninit;
+        try rt.init(gpa, .{ .thread_limit = 1 });
+        defer rt.deinit();
+
+        var cfg: u32 = 10;
+        var f1 = try rt.spawn(readCfg, .{ &cfg, 1 });
+        defer _ = f1.cancel();
+        var f2 = try rt.spawnSized(.small_8k, readCfg, .{ &cfg, 2 });
+        defer _ = f2.cancel();
+        var f3 = try rt.spawnBudgeted(2048, readCfg, .{ &cfg, 3 });
+        defer _ = f3.cancel();
+        const sum = f1.await() + f2.await() + f3.await();
+        // After all TaskHandles are awaited, mutating cfg is safe again.
+        cfg = 99;
+        return sum + cfg;
+    }
+};
+
+const case_uring_spawn_defer_cancel_happy_path = struct {
+    fn work(cfg: *const u32) u32 {
+        return cfg.* * 2;
+    }
+
+    fn mayFail(flag: bool) error{Boom}!void {
+        if (flag) return error.Boom;
+    }
+
+    fn run(gpa: std.mem.Allocator, flag: bool) !u32 {
+        var rt: std.zest.Uring = .uninit;
+        try rt.init(gpa, .{ .thread_limit = 1 });
+        defer rt.deinit();
+
+        const cfg: u32 = 21;
+        var fut = try rt.spawn(work, .{&cfg});
+        defer _ = fut.cancel();
+        try mayFail(flag);
+        return fut.await();
+    }
+};
+
+const case_uring_spawn_group_sized_and_await = struct {
+    fn worker(cfg: *const u32, acc: *std.atomic.Value(u32)) void {
+        _ = acc.fetchAdd(cfg.*, .acq_rel);
+    }
+
+    fn run(gpa: std.mem.Allocator) !u32 {
+        var rt: std.zest.Uring = .uninit;
+        try rt.init(gpa, .{ .thread_limit = 1 });
+        defer rt.deinit();
+        const io = rt.io();
+
+        var cfg: u32 = 7;
+        var acc: std.atomic.Value(u32) = .init(0);
+        var group: std.Io.Group = .init;
+        defer group.cancel(io);
+        try rt.spawnGroupSized(&group, .small_8k, worker, .{ &cfg, &acc });
+        try group.await(io);
+        // Safe to mutate cfg once group has joined.
+        cfg = 5;
+        return acc.load(.acquire) + cfg;
+    }
+};
+
+const case_uring_provided_packet_echo_loop = struct {
+    fn run(gpa: std.mem.Allocator, fd: std.Io.net.Socket.Handle) !usize {
+        var rt: std.zest.Uring = .uninit;
+        try rt.init(gpa, .{ .thread_limit = 1 });
+        defer rt.deinit();
+
+        var pkt = try rt.netRecvProvided(fd);
+        defer pkt.release();
+        if (!pkt.isEmpty()) {
+            const data = pkt.bytes();
+            try rt.netSendAll(fd, data);
+            return pkt.len();
+        }
+        return 0;
+    }
+};
+
+const case_uring_provided_packet_deinit_alias = struct {
+    fn run(gpa: std.mem.Allocator, fd: std.Io.net.Socket.Handle) !usize {
+        var rt: std.zest.Uring = .uninit;
+        try rt.init(gpa, .{ .thread_limit = 1 });
+        defer rt.deinit();
+
+        var pkt = try rt.netRecvProvided(fd);
+        defer pkt.deinit();
+        const inc: usize = if (pkt.isIncremental()) 1 else 0;
+        const more: usize = if (pkt.hasMore()) 2 else 0;
+        return pkt.len() + inc + more;
+    }
+};
+
+const case_uring_return_owned_slice_no_false_taint = struct {
+    fn work(x: u32) u32 {
+        return x + 1;
+    }
+
+    fn run(gpa: std.mem.Allocator) !std.zest.OwnedSlice(u32) {
+        var rt: std.zest.Uring = .uninit;
+        try rt.init(gpa, .{ .thread_limit = 1 });
+        defer rt.deinit();
+
+        var fut = try rt.spawn(work, .{41});
+        const v = fut.await();
+        var out = try std.zest.OwnedSlice(u32).init(gpa, 1);
+        out.slice()[0] = v;
+        return out;
+    }
+};
+
+const case_uring_param_helper_and_pkt_borrow = struct {
+    fn echoOnce(rt: *std.zest.Uring, fd: std.Io.net.Socket.Handle) !usize {
+        var pkt = try rt.netRecvProvided(fd);
+        defer pkt.release();
+        const bytes = pkt.bytes();
+        if (bytes.len == 0) return 0;
+        return try rt.netSend(fd, bytes);
+    }
+
+    fn run(gpa: std.mem.Allocator, fd: std.Io.net.Socket.Handle) !usize {
+        var rt: std.zest.Uring = .uninit;
+        try rt.init(gpa, .{ .thread_limit = 1 });
+        defer rt.deinit();
+        return try echoOnce(&rt, fd);
+    }
+};
+
+pub fn main() void {
+    var fba_buf: [64]u8 = @splat(0);
+    var fba = std.heap.FixedBufferAllocator.init(&fba_buf);
+    const alloc = fba.allocator();
+    _ = case_uring_init_defer_deinit_and_io.run(alloc) catch 0;
+    _ = case_uring_init_error_no_false_leak.run(alloc) catch 0;
+    _ = case_uring_spawn_sized_budgeted_and_await.run(alloc) catch 0;
+    _ = case_uring_spawn_defer_cancel_happy_path.run(alloc, false) catch 0;
+    _ = case_uring_spawn_group_sized_and_await.run(alloc) catch 0;
+    _ = case_uring_provided_packet_echo_loop.run(alloc, 0) catch 0;
+    _ = case_uring_provided_packet_deinit_alias.run(alloc, 0) catch 0;
+    if (case_uring_return_owned_slice_no_false_taint.run(alloc)) |owned| {
+        var owned_mut = owned;
+        owned_mut.deinit(alloc);
+    } else |_| {}
+    _ = case_uring_param_helper_and_pkt_borrow.run(alloc, 0) catch 0;
+}

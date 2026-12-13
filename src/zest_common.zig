@@ -292,6 +292,19 @@ pub fn isStdZestSimIo(ty: Type, zcu: *const Zcu) bool {
         (isStructNamed(ty, zcu, "zest.sim_io.SimIo") or isStructNamed(ty, zcu, "zest.SimIo"));
 }
 
+/// Returns true if `ty` is `std.zest.Uring` (native M:N Linux `io_uring` async runtime).
+pub fn isStdZestUring(ty: Type, zcu: *const Zcu) bool {
+    return isTypeInStdMod(ty, zcu) and
+        (isStructNamed(ty, zcu, "zest.uring.Uring") or isStructNamed(ty, zcu, "zest.Uring"));
+}
+
+/// Returns true if `ty` is `std.zest.Uring.ProvidedPacket` (affine zero-copy `PBUF_RING` lease).
+pub fn isStdZestProvidedPacket(ty: Type, zcu: *const Zcu) bool {
+    return isTypeInStdMod(ty, zcu) and
+        (isStructNamed(ty, zcu, "zest.uring.Uring.ProvidedPacket") or
+            isStructNamed(ty, zcu, "zest.Uring.ProvidedPacket"));
+}
+
 /// Returns true if `ty` is `std.Io.Select(...)`.
 pub fn isIoSelectType(ty: Type, zcu: *Zcu) bool {
     const u = unwrapOptAndErr(ty, zcu);
@@ -718,9 +731,24 @@ pub fn isStdZestOwnedSlice(ty: Type, zcu: *Zcu) bool {
     return std.mem.endsWith(u8, fqn, ")");
 }
 
-/// Returns true if `ty` is either `std.Io.Future(...)` or `std.zest.Future(...)`.
+/// Returns true if `ty` is `std.zest.Uring.TaskHandle(...)`.
+/// Uses trailing `)` check so unrelated nested helper structs cannot match.
+pub fn isStdZestUringTaskHandle(ty: Type, zcu: *Zcu) bool {
+    const u = unwrapOptAndErr(ty, zcu);
+    if (!isStdZestStructType(u, zcu, "zest.uring.Uring.TaskHandle(", .{ .unwrap_opt_err = false }) and
+        !isStdZestStructType(u, zcu, "zest.Uring.TaskHandle(", .{ .unwrap_opt_err = false }))
+    {
+        return false;
+    }
+    const ip = &zcu.intern_pool;
+    const fqn = ip.loadStructType(u.toIntern()).fqn.toSlice(ip);
+    return std.mem.endsWith(u8, fqn, ")");
+}
+
+/// Returns true if `ty` is `std.Io.Future(...)`, `std.zest.Future(...)`, or
+/// `std.zest.Uring.TaskHandle(...)`.
 pub fn isAnyFutureType(ty: Type, zcu: *Zcu) bool {
-    return isIoFutureType(ty, zcu) or isStdZestFuture(ty, zcu);
+    return isIoFutureType(ty, zcu) or isStdZestFuture(ty, zcu) or isStdZestUringTaskHandle(ty, zcu);
 }
 
 /// Returns true iff `ty` (traversing pointers, optionals, error unions, arrays, vectors,
@@ -794,7 +822,14 @@ pub fn typeCanContainScope(ty: Type, zcu: *Zcu, _: u8) bool {
             .array, .vector => walker.push(gpa, cur.childType(zcu).toIntern()) catch return true,
             .@"struct" => {
                 if (isStdZestScope(cur, zcu) or isAnyTaskGroupType(cur, zcu) or isAnyFutureType(cur, zcu)) return true;
-                if (isMemAllocatorType(cur, zcu) or isIoType(cur, zcu) or isStdZestSimIo(cur, zcu)) continue;
+                if (isMemAllocatorType(cur, zcu) or
+                    isIoType(cur, zcu) or
+                    isStdZestSimIo(cur, zcu) or
+                    isStdZestUring(cur, zcu) or
+                    isStdZestProvidedPacket(cur, zcu))
+                {
+                    continue;
+                }
                 if (cur.isTuple(zcu)) {
                     const tuple = ip.indexToKey(cur_ip).tuple_type;
                     for (tuple.types.get(ip)) |fty_ip| {
