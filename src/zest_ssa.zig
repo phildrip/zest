@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const build_options = @import("build_options");
 
 const Air = @import("Air.zig");
 const Compilation = @import("Compilation.zig");
@@ -29,6 +30,7 @@ pub const mach = @import("zest_ssa/mach.zig");
 pub const mach_licm = @import("zest_ssa/mach_licm.zig");
 pub const regalloc = @import("zest_ssa/regalloc.zig");
 pub const stack_budget = @import("zest_ssa/stack_budget.zig");
+pub const func_cache = @import("zest_ssa/func_cache.zig");
 pub const x86_64 = struct {
     pub const target = @import("zest_ssa/arch/x86_64/target.zig");
     pub const isel = @import("zest_ssa/arch/x86_64/isel.zig");
@@ -37,6 +39,7 @@ pub const x86_64 = struct {
 };
 
 const X86Mir = @import("codegen/x86_64/Mir.zig");
+const X86Bits = @import("codegen/x86_64/bits.zig");
 
 pub fn tryGenerateX86_64(
     lf: *link.File,
@@ -116,6 +119,98 @@ pub fn tryGenerateX86_64(
                 @panic("ZestSSA verify failed on lowered AIR");
             },
         };
+    }
+
+    const has_avx2 = target_res.cpu.has(.x86, .avx2);
+    const has_sse4_1 = target_res.cpu.has(.x86, .sse4_1);
+    const vec_cfg: vec_loop.VecConfig = .{
+        .vec_bytes = if (has_avx2) 32 else 16,
+        .unroll_factor = if (has_avx2) 4 else 2,
+        .has_int_mul_i16 = true,
+        .has_int_mul_i32 = has_avx2 or has_sse4_1,
+        .has_float_vec = true,
+    };
+    const isel_opts: x86_64.isel.IselOptions = .{
+        .any_error_tracing = comp.config.any_error_tracing,
+        .has_lzcnt = target_res.cpu.has(.x86, .lzcnt),
+        .has_bmi = target_res.cpu.has(.x86, .bmi),
+        .has_bmi2 = target_res.cpu.has(.x86, .bmi2),
+        .has_popcnt = target_res.cpu.has(.x86, .popcnt),
+        .has_sse4_1 = has_sse4_1,
+        .has_avx = target_res.cpu.has(.x86, .avx),
+        .has_avx2 = has_avx2,
+        .has_fma = target_res.cpu.has(.x86, .fma),
+        .needs_stack_probe = target_res.os.tag == .windows,
+    };
+    const allow_jump_table = !mod.pic and target_res.ofmt == .elf;
+
+    // Content-addressed per-function BLAKE3 cache: skips all middle-end passes, isel,
+    // regalloc, and emit_mir on warm hits while re-materializing current Nav/UAV IDs.
+    // Bypassed when tracing or collecting stack budgets (budget needs post-opt `ssa_func`).
+    const cache_enabled = !trace_matched and budget_mode == .off and !(if (comp.environ_map.get("ZEST_SSA_NO_CACHE")) |v|
+        std.mem.eql(u8, v, "1")
+    else
+        false);
+    var cache_key: ?func_cache.KeyResult = null;
+    defer if (cache_key) |*ck| ck.deinit(gpa);
+
+    if (cache_enabled) {
+        comptime std.debug.assert(
+            @typeInfo(x86_64.isel.IselOptions).@"struct".field_names.len ==
+                @typeInfo(func_cache.IselFlags).@"struct".field_names.len,
+        );
+        const cache_cfg: func_cache.CacheConfig = .{
+            .compiler_version = build_options.version ++ "\x00" ++ build_options.zest_version,
+            .mir_schema_hash = x86_mir_schema_hash,
+            .optimize_mode = mod.optimize_mode,
+            .pic = mod.pic,
+            .strip = mod.strip,
+            .any_error_tracing = comp.config.any_error_tracing,
+            .allow_jump_table = allow_jump_table,
+            .needs_stack_probe = isel_opts.needs_stack_probe,
+            .arch = target_res.cpu.arch,
+            .os_tag = target_res.os.tag,
+            .abi = target_res.abi,
+            .ofmt = target_res.ofmt,
+            .cpu_features = target_res.cpu.features,
+            .vec_cfg = vec_cfg,
+            .isel_opts = .{
+                .any_error_tracing = isel_opts.any_error_tracing,
+                .has_lzcnt = isel_opts.has_lzcnt,
+                .has_bmi = isel_opts.has_bmi,
+                .has_bmi2 = isel_opts.has_bmi2,
+                .has_popcnt = isel_opts.has_popcnt,
+                .has_sse4_1 = isel_opts.has_sse4_1,
+                .has_avx = isel_opts.has_avx,
+                .has_avx2 = isel_opts.has_avx2,
+                .has_fma = isel_opts.has_fma,
+                .needs_stack_probe = isel_opts.needs_stack_probe,
+            },
+        };
+        cache_key = try func_cache.computeKey(gpa, &ssa_func, cache_cfg);
+        const ck = &cache_key.?;
+        if (try func_cache.loadFromDir(
+            gpa,
+            comp.io,
+            comp.dirs.global_cache.handle,
+            &ck.digest,
+            ck.nav_table.raw_navs.items.len,
+            ssa_func.uavs.items.len,
+        )) |blob_val| {
+            var blob = blob_val;
+            defer blob.deinit(gpa);
+            if (try blobToX86Mir(gpa, &blob, &ck.nav_table, ssa_func.uavs.items)) |cached_mir_val| {
+                var cached_mir = cached_mir_val;
+                errdefer cached_mir.deinit(gpa);
+                if (print_stats) {
+                    logLine(zcu, "ZEST_SSA cache hit: {s} (mir={d})\n", .{
+                        fqn,
+                        cached_mir.instructions.len,
+                    });
+                }
+                return cached_mir;
+            }
+        }
     }
 
     var ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
@@ -210,15 +305,6 @@ pub fn tryGenerateX86_64(
         }
         if (licm_stats.loops_unswitched == 0 and licm_stats.diamonds_hoisted == 0 and !range2.changedAny()) break;
     }
-    const has_avx2 = target_res.cpu.has(.x86, .avx2);
-    const has_sse4_1 = target_res.cpu.has(.x86, .sse4_1);
-    const vec_cfg: vec_loop.VecConfig = .{
-        .vec_bytes = if (has_avx2) 32 else 16,
-        .unroll_factor = if (has_avx2) 4 else 2,
-        .has_int_mul_i16 = true,
-        .has_int_mul_i32 = has_avx2 or has_sse4_1,
-        .has_float_vec = true,
-    };
     const vec_stats = try vec_loop.run(gpa, &ssa_func, &ssa_cfg, vec_cfg);
     if (vec_stats.changedAny()) {
         post_licm_changed = true;
@@ -245,19 +331,6 @@ pub fn tryGenerateX86_64(
     if (trace_matched) {
         dumpTraceSsa(zcu, fqn, &ssa_func, &ssa_cfg);
     }
-
-    const isel_opts: x86_64.isel.IselOptions = .{
-        .any_error_tracing = comp.config.any_error_tracing,
-        .has_lzcnt = target_res.cpu.has(.x86, .lzcnt),
-        .has_bmi = target_res.cpu.has(.x86, .bmi),
-        .has_bmi2 = target_res.cpu.has(.x86, .bmi2),
-        .has_popcnt = target_res.cpu.has(.x86, .popcnt),
-        .has_sse4_1 = has_sse4_1,
-        .has_avx = target_res.cpu.has(.x86, .avx),
-        .has_avx2 = has_avx2,
-        .has_fma = target_res.cpu.has(.x86, .fma),
-        .needs_stack_probe = target_res.os.tag == .windows,
-    };
 
     var isel_res = x86_64.isel.select(gpa, &ssa_func, &ssa_cfg, isel_opts) catch |err| switch (err) {
         error.Unsupported => {
@@ -288,7 +361,6 @@ pub fn tryGenerateX86_64(
     };
     defer alloc.deinit(gpa);
 
-    const allow_jump_table = !mod.pic and target_res.ofmt == .elf;
     var emit_res = x86_64.emit_mir.emitMir(gpa, &ssa_func, &isel_res, &alloc, isel_opts.has_avx, mod.strip, isel_opts.needs_stack_probe, allow_jump_table) catch |err| switch (err) {
         error.Unsupported => {
             if (trace_matched or print_stats) {
@@ -300,19 +372,16 @@ pub fn tryGenerateX86_64(
     };
     errdefer emit_res.mir.deinit(gpa);
 
-    if (budget_mode != .off) {
-        var summary = try stack_budget.summarizeFunc(gpa, &ssa_func, emit_res.total_stack_bytes);
-        defer summary.deinit(gpa);
-        if (budget_mode == .verbose) {
-            logLine(zcu, "ZEST_STACK_BUDGET: {s} local_frame={d}B callees={d} indirect={}\n", .{
-                fqn,
-                summary.local_frame_bytes,
-                summary.direct_callees.len,
-                summary.has_indirect_call,
-            });
+    if (cache_key) |*ck| {
+        if (try x86MirToBlob(gpa, &emit_res.mir, emit_res.total_stack_bytes, &ck.nav_table, ssa_func.uavs.items)) |blob_val| {
+            var blob = blob_val;
+            defer blob.deinit(gpa);
+            try func_cache.saveToDir(gpa, comp.io, comp.dirs.global_cache.handle, &ck.digest, &blob);
         }
-        const fn_id = stack_budget.FnId.fromIndex(@backingInt(func_info.owner_nav));
-        try budget_registry.record(comp, fn_id, fqn, summary.asSummary());
+    }
+
+    if (budget_mode != .off) {
+        try recordStackBudget(gpa, zcu, comp, func_info.owner_nav, fqn, &ssa_func, emit_res.total_stack_bytes, budget_mode);
     }
 
     if (print_stats or trace_matched) {
@@ -511,8 +580,741 @@ fn logVerifyFailure(zcu: *Zcu, fqn: []const u8, ssa_func: *const ir.Func, err: a
     w.flush() catch {};
 }
 
+fn recordStackBudget(
+    gpa: Allocator,
+    zcu: *Zcu,
+    comp: *Compilation,
+    owner_nav: InternPool.Nav.Index,
+    fqn: []const u8,
+    ssa_func: *const ir.Func,
+    total_stack_bytes: u32,
+    budget_mode: StackBudgetMode,
+) Allocator.Error!void {
+    var summary = try stack_budget.summarizeFunc(gpa, ssa_func, total_stack_bytes);
+    defer summary.deinit(gpa);
+    if (budget_mode == .verbose) {
+        logLine(zcu, "ZEST_STACK_BUDGET: {s} local_frame={d}B callees={d} indirect={}\n", .{
+            fqn,
+            summary.local_frame_bytes,
+            summary.direct_callees.len,
+            summary.has_indirect_call,
+        });
+    }
+    const fn_id = stack_budget.FnId.fromIndex(@backingInt(owner_nav));
+    try budget_registry.record(comp, fn_id, fqn, summary.asSummary());
+}
+
+/// Converts an `X86Mir` emitted by `ZestSSA` into a position-independent `CachedMirBlob`
+/// with zeroed padding bytes and symbolic `SymPatch` entries for all Nav/UAV references.
+/// Returns `null` if the MIR contains an unexpected non-ZestSSA payload so caching skips
+/// cleanly without failing compilation.
+fn x86MirToBlob(
+    gpa: Allocator,
+    mir: *const X86Mir,
+    total_stack_bytes: u32,
+    nav_table: *const func_cache.NavTable,
+    uavs: []const ir.UavEntry,
+) Allocator.Error!?func_cache.CachedMirBlob {
+    if (mir.string_bytes.len != 0 or mir.locals.len != 0 or mir.frame_locs.len != 0 or mir.trace_origins.len != 0) {
+        return null;
+    }
+
+    const inst_count = mir.instructions.len;
+    const tags = try gpa.alloc(u8, inst_count);
+    errdefer gpa.free(tags);
+    const ops = try gpa.alloc(u8, inst_count);
+    errdefer gpa.free(ops);
+    const data = try gpa.alloc([func_cache.INST_DATA_WIRE_SIZE]u8, inst_count);
+    errdefer gpa.free(data);
+    const extra = try gpa.dupe(u32, mir.extra);
+    errdefer gpa.free(extra);
+    const table = try gpa.dupe(u32, mir.table);
+    errdefer gpa.free(table);
+
+    var patches: std.ArrayListUnmanaged(func_cache.SymPatch) = .empty;
+    errdefer patches.deinit(gpa);
+
+    const mir_tags = mir.instructions.items(.tag);
+    const mir_ops = mir.instructions.items(.ops);
+    const mir_data = mir.instructions.items(.data);
+
+    // Each `asm*` helper in `emit_mir` appends a fresh `Mir.Memory` slice to `extra`, so
+    // each instruction's `mem_extra_idx` is distinct and yields at most one `SymPatch`.
+    for (0..inst_count) |i| {
+        const tag = mir_tags[i];
+        const op = mir_ops[i];
+        const d = mir_data[i];
+        tags[i] = @backingInt(tag);
+        ops[i] = @backingInt(op);
+
+        var wire: [func_cache.INST_DATA_WIRE_SIZE]u8 = @splat(0);
+        var mem_extra_idx: ?u32 = null;
+
+        switch (op) {
+            .none, .pseudo_dbg_end_none => {
+                wire[0] = @backingInt(d.none.fixes);
+            },
+            .inst, .pseudo_j_z_and_np_inst, .pseudo_j_nz_or_p_inst => {
+                wire[0] = @backingInt(d.inst.fixes);
+                std.mem.writeInt(u32, wire[4..8], d.inst.inst, .little);
+            },
+            .r, .pseudo_cfi_def_cfa_register_r => {
+                wire[0] = @backingInt(d.r.fixes);
+                wire[1] = @backingInt(d.r.r1);
+            },
+            .rr, .pseudo_set_z_and_np_r, .pseudo_set_nz_or_p_r => {
+                wire[0] = @backingInt(d.rr.fixes);
+                wire[1] = @backingInt(d.rr.r1);
+                wire[2] = @backingInt(d.rr.r2);
+            },
+            .rrr => {
+                wire[0] = @backingInt(d.rrr.fixes);
+                wire[1] = @backingInt(d.rrr.r1);
+                wire[2] = @backingInt(d.rrr.r2);
+                wire[3] = @backingInt(d.rrr.r3);
+            },
+            .rrrr => {
+                wire[0] = @backingInt(d.rrrr.fixes);
+                wire[1] = @backingInt(d.rrrr.r1);
+                wire[2] = @backingInt(d.rrrr.r2);
+                wire[3] = @backingInt(d.rrrr.r3);
+                wire[4] = @backingInt(d.rrrr.r4);
+            },
+            .rrri => {
+                wire[0] = @backingInt(d.rrri.fixes);
+                wire[1] = @backingInt(d.rrri.r1);
+                wire[2] = @backingInt(d.rrri.r2);
+                wire[3] = @backingInt(d.rrri.r3);
+                wire[4] = d.rrri.i;
+            },
+            .rri_u, .rri_s => {
+                wire[0] = @backingInt(d.rri.fixes);
+                wire[1] = @backingInt(d.rri.r1);
+                wire[2] = @backingInt(d.rri.r2);
+                std.mem.writeInt(u32, wire[4..8], d.rri.i, .little);
+            },
+            .ri_s, .ri_u, .pseudo_cfi_rel_offset_ri_s => {
+                wire[0] = @backingInt(d.ri.fixes);
+                wire[1] = @backingInt(d.ri.r1);
+                std.mem.writeInt(u32, wire[4..8], d.ri.i, .little);
+            },
+            .pseudo_cfi_adjust_cfa_offset_i_s => {
+                wire[0] = @backingInt(d.i.fixes);
+                std.mem.writeInt(u32, wire[4..8], d.i.i, .little);
+            },
+            .ri_64 => {
+                wire[0] = @backingInt(d.rx.fixes);
+                wire[1] = @backingInt(d.rx.r1);
+                std.mem.writeInt(u32, wire[4..8], d.rx.payload, .little);
+            },
+            .rm, .mr => {
+                wire[0] = @backingInt(d.rx.fixes);
+                wire[1] = @backingInt(d.rx.r1);
+                std.mem.writeInt(u32, wire[4..8], d.rx.payload, .little);
+                mem_extra_idx = d.rx.payload;
+            },
+            .rmi_s => {
+                wire[0] = @backingInt(d.rx.fixes);
+                wire[1] = @backingInt(d.rx.r1);
+                std.mem.writeInt(u32, wire[4..8], d.rx.payload, .little);
+                mem_extra_idx = d.rx.payload + 1;
+            },
+            .rrm => {
+                wire[0] = @backingInt(d.rrx.fixes);
+                wire[1] = @backingInt(d.rrx.r1);
+                wire[2] = @backingInt(d.rrx.r2);
+                std.mem.writeInt(u32, wire[4..8], d.rrx.payload, .little);
+                mem_extra_idx = d.rrx.payload;
+            },
+            .m => {
+                wire[0] = @backingInt(d.x.fixes);
+                std.mem.writeInt(u32, wire[4..8], d.x.payload, .little);
+                mem_extra_idx = d.x.payload;
+            },
+            .mi_s => {
+                wire[0] = @backingInt(d.x.fixes);
+                std.mem.writeInt(u32, wire[4..8], d.x.payload, .little);
+                mem_extra_idx = d.x.payload + 1;
+            },
+            .nav => {
+                const raw_nav_id: u32 = @backingInt(d.nav.index);
+                const local_idx = nav_table.lookupLocal(raw_nav_id) orelse {
+                    patches.deinit(gpa);
+                    freeTempMirBlob(gpa, tags, ops, data, extra, table);
+                    return null;
+                };
+                try patches.append(gpa, .{
+                    .kind = .inst_nav,
+                    .site_index = @intCast(i),
+                    .sym_index = local_idx,
+                });
+                // wire[0..4] stays 0; wire[4..8] carries signed offset.
+                std.mem.writeInt(u32, wire[4..8], @bitCast(d.nav.off), .little);
+            },
+            else => {
+                patches.deinit(gpa);
+                freeTempMirBlob(gpa, tags, ops, data, extra, table);
+                return null;
+            },
+        }
+        data[i] = wire;
+
+        if (mem_extra_idx) |mx| {
+            if (@as(u64, mx) + 3 >= extra.len) {
+                patches.deinit(gpa);
+                freeTempMirBlob(gpa, tags, ops, data, extra, table);
+                return null;
+            }
+            var info: X86Mir.Memory.Info = @bitCast(extra[mx]);
+            // Clear the 13-bit undefined padding field for deterministic wire bytes.
+            info._ = 0;
+            extra[mx] = @bitCast(info);
+            switch (info.base) {
+                .none, .table => {
+                    extra[mx + 1] = 0;
+                    if (info.mod == .rm) extra[mx + 3] = 0;
+                },
+                .reg, .frame, .rip_inst => {
+                    if (info.mod == .rm) extra[mx + 3] = 0;
+                },
+                .nav => {
+                    const raw_nav_id = extra[mx + 1];
+                    const local_idx = nav_table.lookupLocal(raw_nav_id) orelse {
+                        patches.deinit(gpa);
+                        freeTempMirBlob(gpa, tags, ops, data, extra, table);
+                        return null;
+                    };
+                    try patches.append(gpa, .{
+                        .kind = .extra_mem_nav,
+                        .site_index = mx,
+                        .sym_index = local_idx,
+                    });
+                    extra[mx + 1] = 0;
+                    if (info.mod == .rm) extra[mx + 3] = 0;
+                },
+                .uav => {
+                    const uav_val = extra[mx + 1];
+                    const uav_orig_ty = extra[mx + 3];
+                    const uav_idx: u32 = find_uav: {
+                        for (uavs, 0..) |u, idx| {
+                            if (u.val == uav_val and u.orig_ty == uav_orig_ty) break :find_uav @intCast(idx);
+                        }
+                        patches.deinit(gpa);
+                        freeTempMirBlob(gpa, tags, ops, data, extra, table);
+                        return null;
+                    };
+                    try patches.append(gpa, .{
+                        .kind = .extra_mem_uav,
+                        .site_index = mx,
+                        .sym_index = uav_idx,
+                    });
+                    extra[mx + 1] = 0;
+                    extra[mx + 3] = 0;
+                },
+                .lazy_sym, .extern_func => {
+                    patches.deinit(gpa);
+                    freeTempMirBlob(gpa, tags, ops, data, extra, table);
+                    return null;
+                },
+            }
+        }
+    }
+
+    const patches_owned = try patches.toOwnedSlice(gpa);
+    return .{
+        .total_stack_bytes = total_stack_bytes,
+        .tags = tags,
+        .ops = ops,
+        .data = data,
+        .extra = extra,
+        .table = table,
+        .patches = patches_owned,
+    };
+}
+
+/// Reconstructs an owned `X86Mir` from a validated `CachedMirBlob`, re-materializing all
+/// symbolic Nav and UAV references using the current compilation's `nav_table` and `uavs`.
+/// Validates every enum value, jump target, `extra` payload bound, and patch target/coverage;
+/// returns `null` (with zero leaks) on any violation.
+fn blobToX86Mir(
+    gpa: Allocator,
+    blob: *const func_cache.CachedMirBlob,
+    nav_table: *const func_cache.NavTable,
+    uavs: []const ir.UavEntry,
+) Allocator.Error!?X86Mir {
+    const inst_count = blob.tags.len;
+    const max_tag = @typeInfo(X86Mir.Inst.Tag).@"enum".field_names.len;
+    const max_ops = @typeInfo(X86Mir.Inst.Ops).@"enum".field_names.len;
+
+    var insts: std.MultiArrayList(X86Mir.Inst) = .empty;
+    errdefer insts.deinit(gpa);
+    try insts.ensureTotalCapacity(gpa, inst_count);
+
+    var expected_nav_insts: usize = 0;
+    var expected_mem_navs: usize = 0;
+    var expected_mem_uavs: usize = 0;
+
+    for (0..inst_count) |i| {
+        const raw_tag = blob.tags[i];
+        const raw_op = blob.ops[i];
+        if (raw_tag >= max_tag or raw_op >= max_ops) {
+            insts.deinit(gpa);
+            return null;
+        }
+        const tag: X86Mir.Inst.Tag = @fromBackingInt(@intCast(raw_tag));
+        const op: X86Mir.Inst.Ops = @fromBackingInt(@intCast(raw_op));
+        const d = decodeInstData(op, &blob.data[i]) orelse {
+            insts.deinit(gpa);
+            return null;
+        };
+
+        // Validate intra-function jump targets and `extra` payload bounds so corrupt
+        // blobs can never trigger OOB accesses in `Emit.zig`.
+        var mem_extra_idx: ?u32 = null;
+        switch (op) {
+            .inst, .pseudo_j_z_and_np_inst, .pseudo_j_nz_or_p_inst => {
+                if (d.inst.inst >= inst_count) {
+                    insts.deinit(gpa);
+                    return null;
+                }
+            },
+            .ri_64 => {
+                if (@as(u64, d.rx.payload) + 1 >= blob.extra.len) {
+                    insts.deinit(gpa);
+                    return null;
+                }
+            },
+            .rm, .mr => {
+                if (@as(u64, d.rx.payload) + 3 >= blob.extra.len) {
+                    insts.deinit(gpa);
+                    return null;
+                }
+                mem_extra_idx = d.rx.payload;
+            },
+            .rrm => {
+                if (@as(u64, d.rrx.payload) + 3 >= blob.extra.len) {
+                    insts.deinit(gpa);
+                    return null;
+                }
+                mem_extra_idx = d.rrx.payload;
+            },
+            .m => {
+                if (@as(u64, d.x.payload) + 3 >= blob.extra.len) {
+                    insts.deinit(gpa);
+                    return null;
+                }
+                mem_extra_idx = d.x.payload;
+            },
+            .rmi_s => {
+                if (@as(u64, d.rx.payload) + 4 >= blob.extra.len) {
+                    insts.deinit(gpa);
+                    return null;
+                }
+                mem_extra_idx = d.rx.payload + 1;
+            },
+            .mi_s => {
+                if (@as(u64, d.x.payload) + 4 >= blob.extra.len) {
+                    insts.deinit(gpa);
+                    return null;
+                }
+                mem_extra_idx = d.x.payload + 1;
+            },
+            .nav => {
+                expected_nav_insts += 1;
+            },
+            else => {},
+        }
+
+        if (mem_extra_idx) |mx| {
+            const info: X86Mir.Memory.Info = @bitCast(blob.extra[mx]);
+            switch (info.base) {
+                .nav => expected_mem_navs += 1,
+                .uav => expected_mem_uavs += 1,
+                .none, .table, .reg, .frame, .rip_inst => {},
+                .lazy_sym, .extern_func => {
+                    insts.deinit(gpa);
+                    return null;
+                },
+            }
+        }
+
+        insts.appendAssumeCapacity(.{
+            .tag = tag,
+            .ops = op,
+            .data = d,
+        });
+    }
+
+    const extra = try gpa.dupe(u32, blob.extra);
+    errdefer gpa.free(extra);
+    const table = try gpa.dupe(X86Mir.Inst.Index, blob.table);
+    errdefer gpa.free(table);
+
+    // Track patched sites so every `.nav` inst and `.nav`/`.uav` memory operand is
+    // patched exactly once, and no patch can corrupt an unrelated untagged union arm.
+    var patched_insts = try std.DynamicBitSetUnmanaged.initEmpty(gpa, inst_count);
+    defer patched_insts.deinit(gpa);
+    var patched_extra = try std.DynamicBitSetUnmanaged.initEmpty(gpa, extra.len);
+    defer patched_extra.deinit(gpa);
+
+    var patched_nav_insts: usize = 0;
+    var patched_mem_navs: usize = 0;
+    var patched_mem_uavs: usize = 0;
+
+    const inst_ops = insts.items(.ops);
+    const inst_data = insts.items(.data);
+    for (blob.patches) |p| {
+        switch (p.kind) {
+            .inst_nav => {
+                if (p.site_index >= inst_count or
+                    p.sym_index >= nav_table.raw_navs.items.len or
+                    inst_ops[p.site_index] != .nav or
+                    patched_insts.isSet(p.site_index))
+                {
+                    gpa.free(table);
+                    gpa.free(extra);
+                    insts.deinit(gpa);
+                    return null;
+                }
+                patched_insts.set(p.site_index);
+                inst_data[p.site_index].nav.index = @fromBackingInt(nav_table.raw_navs.items[p.sym_index]);
+                patched_nav_insts += 1;
+            },
+            .extra_mem_nav => {
+                if (@as(u64, p.site_index) + 3 >= extra.len or
+                    p.sym_index >= nav_table.raw_navs.items.len or
+                    patched_extra.isSet(p.site_index))
+                {
+                    gpa.free(table);
+                    gpa.free(extra);
+                    insts.deinit(gpa);
+                    return null;
+                }
+                const info: X86Mir.Memory.Info = @bitCast(extra[p.site_index]);
+                if (info.base != .nav) {
+                    gpa.free(table);
+                    gpa.free(extra);
+                    insts.deinit(gpa);
+                    return null;
+                }
+                patched_extra.set(p.site_index);
+                extra[p.site_index + 1] = nav_table.raw_navs.items[p.sym_index];
+                patched_mem_navs += 1;
+            },
+            .extra_mem_uav => {
+                if (@as(u64, p.site_index) + 3 >= extra.len or
+                    p.sym_index >= uavs.len or
+                    patched_extra.isSet(p.site_index))
+                {
+                    gpa.free(table);
+                    gpa.free(extra);
+                    insts.deinit(gpa);
+                    return null;
+                }
+                const info: X86Mir.Memory.Info = @bitCast(extra[p.site_index]);
+                if (info.base != .uav) {
+                    gpa.free(table);
+                    gpa.free(extra);
+                    insts.deinit(gpa);
+                    return null;
+                }
+                patched_extra.set(p.site_index);
+                const u = uavs[p.sym_index];
+                extra[p.site_index + 1] = u.val;
+                extra[p.site_index + 3] = u.orig_ty;
+                patched_mem_uavs += 1;
+            },
+        }
+    }
+
+    if (patched_nav_insts != expected_nav_insts or
+        patched_mem_navs != expected_mem_navs or
+        patched_mem_uavs != expected_mem_uavs)
+    {
+        gpa.free(table);
+        gpa.free(extra);
+        insts.deinit(gpa);
+        return null;
+    }
+
+    return .{
+        .instructions = insts.toOwnedSlice(),
+        .extra = extra,
+        .string_bytes = &.{},
+        .locals = &.{},
+        .table = table,
+        .frame_locs = .empty,
+    };
+}
+
+/// Comptime BLAKE3 digest over `X86Mir` enum/struct schemas (`Tag`, `Ops`, `Fixes`,
+/// `Register`, and `Memory.Info`). Included in every cache key so any enum renumbering
+/// or layout change automatically invalidates stale disk entries.
+const x86_mir_schema_hash: [32]u8 = computeX86MirSchemaHash();
+
+fn computeX86MirSchemaHash() [32]u8 {
+    @setEvalBranchQuota(1_000_000);
+    var h = std.crypto.hash.Blake3.init(.{});
+    inline for (.{ X86Mir.Inst.Tag, X86Mir.Inst.Ops, X86Mir.Inst.Fixes, X86Bits.Register }) |E| {
+        const ei = @typeInfo(E).@"enum";
+        var len_b: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len_b, @intCast(ei.field_names.len), .little);
+        h.update(&len_b);
+        for (ei.field_names, ei.field_values) |name, val| {
+            var nlen_b: [4]u8 = undefined;
+            std.mem.writeInt(u32, &nlen_b, @intCast(name.len), .little);
+            h.update(&nlen_b);
+            h.update(name);
+            var val_b: [8]u8 = undefined;
+            std.mem.writeInt(i64, &val_b, @intCast(val), .little);
+            h.update(&val_b);
+        }
+    }
+    const mi = @typeInfo(X86Mir.Memory.Info).@"struct";
+    var mlen_b: [4]u8 = undefined;
+    std.mem.writeInt(u32, &mlen_b, @intCast(mi.field_names.len), .little);
+    h.update(&mlen_b);
+    inline for (mi.field_names, mi.field_types) |fname, FType| {
+        var flen_b: [4]u8 = undefined;
+        std.mem.writeInt(u32, &flen_b, @intCast(fname.len), .little);
+        h.update(&flen_b);
+        h.update(fname);
+        var bit_off_b: [4]u8 = undefined;
+        std.mem.writeInt(u32, &bit_off_b, @intCast(@bitOffsetOf(X86Mir.Memory.Info, fname)), .little);
+        h.update(&bit_off_b);
+        var bit_sz_b: [4]u8 = undefined;
+        std.mem.writeInt(u32, &bit_sz_b, @intCast(@bitSizeOf(FType)), .little);
+        h.update(&bit_sz_b);
+        if (@typeInfo(FType) == .@"enum") {
+            const fei = @typeInfo(FType).@"enum";
+            for (fei.field_names, fei.field_values) |ename, eval| {
+                h.update(ename);
+                var ev_b: [8]u8 = undefined;
+                std.mem.writeInt(i64, &ev_b, @intCast(eval), .little);
+                h.update(&ev_b);
+            }
+        }
+    }
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn decodeFixes(b: u8) ?X86Mir.Inst.Fixes {
+    if (b >= @typeInfo(X86Mir.Inst.Fixes).@"enum".field_names.len) return null;
+    return @fromBackingInt(@intCast(b));
+}
+
+fn decodeReg(b: u8) ?X86Bits.Register {
+    if (b >= @typeInfo(X86Bits.Register).@"enum".field_names.len) return null;
+    return @fromBackingInt(@intCast(b));
+}
+
+fn decodeInstData(op: X86Mir.Inst.Ops, wire: *const [func_cache.INST_DATA_WIRE_SIZE]u8) ?X86Mir.Inst.Data {
+    return switch (op) {
+        .none, .pseudo_dbg_end_none => .{ .none = .{
+            .fixes = decodeFixes(wire[0]) orelse return null,
+        } },
+        .inst, .pseudo_j_z_and_np_inst, .pseudo_j_nz_or_p_inst => .{ .inst = .{
+            .fixes = decodeFixes(wire[0]) orelse return null,
+            .inst = std.mem.readInt(u32, wire[4..8], .little),
+        } },
+        .r, .pseudo_cfi_def_cfa_register_r => .{ .r = .{
+            .fixes = decodeFixes(wire[0]) orelse return null,
+            .r1 = decodeReg(wire[1]) orelse return null,
+        } },
+        .rr, .pseudo_set_z_and_np_r, .pseudo_set_nz_or_p_r => .{ .rr = .{
+            .fixes = decodeFixes(wire[0]) orelse return null,
+            .r1 = decodeReg(wire[1]) orelse return null,
+            .r2 = decodeReg(wire[2]) orelse return null,
+        } },
+        .rrr => .{ .rrr = .{
+            .fixes = decodeFixes(wire[0]) orelse return null,
+            .r1 = decodeReg(wire[1]) orelse return null,
+            .r2 = decodeReg(wire[2]) orelse return null,
+            .r3 = decodeReg(wire[3]) orelse return null,
+        } },
+        .rrrr => .{ .rrrr = .{
+            .fixes = decodeFixes(wire[0]) orelse return null,
+            .r1 = decodeReg(wire[1]) orelse return null,
+            .r2 = decodeReg(wire[2]) orelse return null,
+            .r3 = decodeReg(wire[3]) orelse return null,
+            .r4 = decodeReg(wire[4]) orelse return null,
+        } },
+        .rrri => .{ .rrri = .{
+            .fixes = decodeFixes(wire[0]) orelse return null,
+            .r1 = decodeReg(wire[1]) orelse return null,
+            .r2 = decodeReg(wire[2]) orelse return null,
+            .r3 = decodeReg(wire[3]) orelse return null,
+            .i = wire[4],
+        } },
+        .rri_u, .rri_s => .{ .rri = .{
+            .fixes = decodeFixes(wire[0]) orelse return null,
+            .r1 = decodeReg(wire[1]) orelse return null,
+            .r2 = decodeReg(wire[2]) orelse return null,
+            .i = std.mem.readInt(u32, wire[4..8], .little),
+        } },
+        .ri_s, .ri_u, .pseudo_cfi_rel_offset_ri_s => .{ .ri = .{
+            .fixes = decodeFixes(wire[0]) orelse return null,
+            .r1 = decodeReg(wire[1]) orelse return null,
+            .i = std.mem.readInt(u32, wire[4..8], .little),
+        } },
+        .pseudo_cfi_adjust_cfa_offset_i_s => .{ .i = .{
+            .fixes = decodeFixes(wire[0]) orelse return null,
+            .i = std.mem.readInt(u32, wire[4..8], .little),
+        } },
+        .ri_64, .rm, .mr, .rmi_s => .{ .rx = .{
+            .fixes = decodeFixes(wire[0]) orelse return null,
+            .r1 = decodeReg(wire[1]) orelse return null,
+            .payload = std.mem.readInt(u32, wire[4..8], .little),
+        } },
+        .rrm => .{ .rrx = .{
+            .fixes = decodeFixes(wire[0]) orelse return null,
+            .r1 = decodeReg(wire[1]) orelse return null,
+            .r2 = decodeReg(wire[2]) orelse return null,
+            .payload = std.mem.readInt(u32, wire[4..8], .little),
+        } },
+        .m, .mi_s => .{ .x = .{
+            .fixes = decodeFixes(wire[0]) orelse return null,
+            .payload = std.mem.readInt(u32, wire[4..8], .little),
+        } },
+        .nav => .{ .nav = .{
+            .index = @fromBackingInt(0),
+            .off = @bitCast(std.mem.readInt(u32, wire[4..8], .little)),
+        } },
+        else => null,
+    };
+}
+
+fn freeTempMirBlob(
+    gpa: Allocator,
+    tags: []u8,
+    ops: []u8,
+    data: [][func_cache.INST_DATA_WIRE_SIZE]u8,
+    extra: []u32,
+    table: []u32,
+) void {
+    gpa.free(tags);
+    gpa.free(ops);
+    gpa.free(data);
+    gpa.free(extra);
+    gpa.free(table);
+}
+
+test "func_cache: x86MirToBlob -> serialize -> deserialize -> blobToX86Mir round-trip & malformed rejection" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    // Build a synthetic X86Mir containing a `.nav` call, a `.rm` nav memory operand,
+    // a `.rm` uav memory operand, a `.j` intra-function jump, and a `.ret`.
+    var insts: std.MultiArrayList(X86Mir.Inst) = .empty;
+    defer insts.deinit(gpa);
+    var extra_list: std.ArrayListUnmanaged(u32) = .empty;
+    defer extra_list.deinit(gpa);
+
+    const nav_mem_idx: u32 = @intCast(extra_list.items.len);
+    const nav_mem = X86Mir.Memory.encode(.{
+        .base = .{ .nav = @fromBackingInt(100) },
+        .mod = .{ .rm = .{ .size = .qword } },
+    });
+    try extra_list.appendSlice(gpa, &.{ @bitCast(nav_mem.info), nav_mem.base, nav_mem.off, nav_mem.extra });
+
+    const uav_mem_idx: u32 = @intCast(extra_list.items.len);
+    const uav_mem = X86Mir.Memory.encode(.{
+        .base = .{ .uav = .{ .val = @fromBackingInt(500), .orig_ty = @fromBackingInt(600) } },
+        .mod = .{ .rm = .{ .size = .qword } },
+    });
+    try extra_list.appendSlice(gpa, &.{ @bitCast(uav_mem.info), uav_mem.base, uav_mem.off, uav_mem.extra });
+
+    try insts.append(gpa, .{ .tag = .lea, .ops = .rm, .data = .{ .rx = .{ .r1 = .rax, .payload = nav_mem_idx } } });
+    try insts.append(gpa, .{ .tag = .lea, .ops = .rm, .data = .{ .rx = .{ .r1 = .rcx, .payload = uav_mem_idx } } });
+    try insts.append(gpa, .{ .tag = .call, .ops = .nav, .data = .{ .nav = .{ .index = @fromBackingInt(200), .off = 0 } } });
+    try insts.append(gpa, .{ .tag = .j, .ops = .inst, .data = .{ .inst = .{ .fixes = ._mp, .inst = 4 } } });
+    try insts.append(gpa, .{ .tag = .ret, .ops = .none, .data = .{ .none = .{} } });
+
+    const orig_mir: X86Mir = .{
+        .instructions = insts.slice(),
+        .extra = extra_list.items,
+        .string_bytes = &.{},
+        .locals = &.{},
+        .table = &.{ 0, 4 },
+        .frame_locs = .empty,
+    };
+
+    var nav_table1: func_cache.NavTable = .{};
+    defer nav_table1.deinit(gpa);
+    _ = try nav_table1.intern(gpa, 100);
+    _ = try nav_table1.intern(gpa, 200);
+    const uavs1 = [_]ir.UavEntry{.{ .val = 500, .orig_ty = 600 }};
+
+    var blob = (try x86MirToBlob(gpa, &orig_mir, 48, &nav_table1, &uavs1)) orelse
+        return error.TestExpectedBlob;
+    defer blob.deinit(gpa);
+
+    const wire = try func_cache.serialize(gpa, &blob);
+    defer gpa.free(wire);
+
+    var dec_blob = (try func_cache.deserialize(gpa, wire, 2, 1)) orelse
+        return error.TestExpectedDeserialize;
+    defer dec_blob.deinit(gpa);
+
+    // Re-materialize into Compilation #2 with completely shifted Nav & UAV IDs!
+    var nav_table2: func_cache.NavTable = .{};
+    defer nav_table2.deinit(gpa);
+    _ = try nav_table2.intern(gpa, 9100);
+    _ = try nav_table2.intern(gpa, 9200);
+    const uavs2 = [_]ir.UavEntry{.{ .val = 7500, .orig_ty = 7600 }};
+
+    var remat_mir = (try blobToX86Mir(gpa, &dec_blob, &nav_table2, &uavs2)) orelse
+        return error.TestExpectedRematMir;
+    defer remat_mir.deinit(gpa);
+
+    try testing.expectEqual(@as(usize, 5), remat_mir.instructions.len);
+    try testing.expectEqual(@as(u32, 9200), @backingInt(remat_mir.instructions.items(.data)[2].nav.index));
+    try testing.expectEqual(@as(u32, 9100), remat_mir.extra[nav_mem_idx + 1]);
+    try testing.expectEqual(@as(u32, 7500), remat_mir.extra[uav_mem_idx + 1]);
+    try testing.expectEqual(@as(u32, 7600), remat_mir.extra[uav_mem_idx + 3]);
+
+    // Malformed #1: `.inst_nav` patch pointing to a non-`.nav` instruction (index 0 is `.rm`) -> null, 0 leaks.
+    var bad_patch_blob = dec_blob;
+    const saved_patches = dec_blob.patches;
+    const bad_patches_1 = try gpa.dupe(func_cache.SymPatch, saved_patches);
+    defer gpa.free(bad_patches_1);
+    for (bad_patches_1) |*p| {
+        if (p.kind == .inst_nav) p.site_index = 0;
+    }
+    bad_patch_blob.patches = bad_patches_1;
+    try testing.expect((try blobToX86Mir(gpa, &bad_patch_blob, &nav_table2, &uavs2)) == null);
+
+    // Malformed #2: Missing `.inst_nav` patch (leaves `.nav` instruction unpatched at Nav 0) -> null, 0 leaks.
+    var bad_patches_2: std.ArrayListUnmanaged(func_cache.SymPatch) = .empty;
+    defer bad_patches_2.deinit(gpa);
+    for (saved_patches) |p| {
+        if (p.kind != .inst_nav) try bad_patches_2.append(gpa, p);
+    }
+    bad_patch_blob.patches = bad_patches_2.items;
+    try testing.expect((try blobToX86Mir(gpa, &bad_patch_blob, &nav_table2, &uavs2)) == null);
+
+    // Malformed #3: Out-of-bounds `d.inst.inst` jump target -> null, 0 leaks.
+    var bad_jmp_data = try gpa.dupe([func_cache.INST_DATA_WIRE_SIZE]u8, dec_blob.data);
+    defer gpa.free(bad_jmp_data);
+    std.mem.writeInt(u32, bad_jmp_data[3][4..8], 999, .little);
+    var bad_jmp_blob = dec_blob;
+    bad_jmp_blob.data = bad_jmp_data;
+    try testing.expect((try blobToX86Mir(gpa, &bad_jmp_blob, &nav_table2, &uavs2)) == null);
+
+    // Malformed #4: Out-of-bounds `extra` payload offset in `.rm` -> null, 0 leaks.
+    var bad_rm_data = try gpa.dupe([func_cache.INST_DATA_WIRE_SIZE]u8, dec_blob.data);
+    defer gpa.free(bad_rm_data);
+    std.mem.writeInt(u32, bad_rm_data[0][4..8], 999, .little);
+    var bad_rm_blob = dec_blob;
+    bad_rm_blob.data = bad_rm_data;
+    try testing.expect((try blobToX86Mir(gpa, &bad_rm_blob, &nav_table2, &uavs2)) == null);
+}
+
 test {
     _ = stack_budget;
+    _ = func_cache;
     _ = x86_64.isel;
     _ = x86_64.emit_mir;
     _ = @import("codegen/x86_64/encoder.zig");

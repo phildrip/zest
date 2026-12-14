@@ -1,0 +1,843 @@
+//! Per-function content-addressed BLAKE3 cache for ZestSSA x86_64 codegen.
+//!
+//! ## Why this exists
+//! Zig 0.17's `-fincremental` keeps `Zcu`/`InternPool` in memory across `--listen`
+//! (`--watch`) updates, giving ~20-40 ms incremental rebuilds within a watch session,
+//! but separate CLI invocations (`zig build`, `zig build-exe`, CI, or clean local-cache
+//! rebuilds) start from a fresh `Zcu` and re-run ZestSSA's full optimization and
+//! register-allocation pipeline (`cfg` -> `mem2reg` -> `gvn` -> `range` -> `licm` ->
+//! `vec_loop` -> `schedule` -> `isel` -> `mach_licm` -> `regalloc` -> `emit_mir`) for
+//! every unchanged function.
+//!
+//! ## Soundness invariant
+//! None of ZestSSA's passes after `lower_air` touch `Zcu` or `InternPool`. Therefore
+//! the emitted `X86Mir` (modulo remapping `InternPool.Nav.Index` and UAV `(val, orig_ty)`
+//! pairs) is a pure mathematical function of:
+//!   `(canonical_ssa_func, CacheConfig)`.
+//!
+//! To make the BLAKE3 key stable across compilations (where `InternPool.Nav.Index` and
+//! `InternPool.Index` arena numbers shift), `computeKey` normalizes every `.nav` symbol
+//! ID in `ir.Func` to a dense local index `0..N` in first-encounter order (`NavTable`),
+//! while `.uav` IDs are already dense local indices into `ir.Func.uavs`. On a cache hit,
+//! symbolic `SymPatch` records re-materialize the current compilation's exact `Nav.Index`
+//! and UAV `(val, orig_ty)` pairs back into the deserialized `X86Mir`.
+//!
+//! ## Wire format (little-endian, ABI-independent across Debug/Release compiler builds)
+//! ```
+//! Header (64 bytes):
+//!   [0..8]   magic:             [8]u8 = "ZESTSSA1"
+//!   [8..12]  format_version:    u32   = 1
+//!   [12..16] total_stack_bytes: u32
+//!   [16..20] inst_count:        u32
+//!   [20..24] extra_count:       u32
+//!   [24..28] table_count:       u32
+//!   [28..32] patch_count:       u32
+//!   [32..64] payload_blake3:    [32]u8  (BLAKE3 over all payload bytes)
+//!
+//! Payload (immediately after Header):
+//!   tags:    [inst_count]u8
+//!   ops:     [inst_count]u8
+//!   data:    [inst_count][8]u8  (normalized 8-byte wire encoding; nav/uav fields zeroed)
+//!   extra:   [extra_count]u32   (nav/uav base/extra words zeroed)
+//!   table:   [table_count]u32
+//!   patches: [patch_count]SymPatch (12 bytes each: kind u8, pad [3]u8, site_index u32, sym_index u32)
+//! ```
+//!
+//! ## Concurrency & corruption resilience
+//! Writes go to a random-suffixed temp file in `<cache_dir>/zest_ssa_v1/<xx>/` and are
+//! published via atomic `rename`. Readers bound file size (`MAX_CACHE_FILE_BYTES`),
+//! verify magic, version, checked payload length, BLAKE3 checksum, and every index bound;
+//! any mismatch or I/O error is treated as a clean cache miss.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+const Blake3 = std.crypto.hash.Blake3;
+
+const ir = @import("ir.zig");
+const vec_loop = @import("vec_loop.zig");
+
+pub const CACHE_SUBDIR = "zest_ssa_v1";
+pub const CACHE_MAGIC: [8]u8 = "ZESTSSA1".*;
+/// Bump whenever ZestSSA optimization passes, isel, regalloc, emit_mir, or the wire
+/// format changes in a way that alters emitted MIR for the same lowered `ir.Func`.
+pub const CACHE_FORMAT_VERSION: u32 = 1;
+pub const HEADER_SIZE: usize = 64;
+pub const INST_DATA_WIRE_SIZE: usize = 8;
+pub const SYM_PATCH_WIRE_SIZE: usize = 12;
+/// Hard ceiling on cache file size read from disk to guard against corrupt/hostile files.
+pub const MAX_CACHE_FILE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Target-specific instruction-selection feature flags hashed into the BLAKE3 key.
+/// Kept decoupled from `arch/x86_64/isel.zig` so `func_cache.zig` has zero imports
+/// outside `src/zest_ssa/` and runs in standalone unit tests in milliseconds.
+pub const IselFlags = struct {
+    any_error_tracing: bool,
+    has_lzcnt: bool,
+    has_bmi: bool,
+    has_bmi2: bool,
+    has_popcnt: bool,
+    has_sse4_1: bool,
+    has_avx: bool,
+    has_avx2: bool,
+    has_fma: bool,
+    needs_stack_probe: bool,
+};
+
+/// All compilation and target parameters that influence ZestSSA passes after `lower_air`.
+/// Every field is hashed into the BLAKE3 cache key.
+pub const CacheConfig = struct {
+    /// Compiler & Zest version string so upgrading/rebuilding the compiler invalidates cached MIR.
+    compiler_version: []const u8,
+    /// Comptime BLAKE3 hash over `X86Mir` enum/struct schemas so renumbering MIR enums invalidates the cache.
+    mir_schema_hash: [32]u8,
+    optimize_mode: std.builtin.OptimizeMode,
+    pic: bool,
+    strip: bool,
+    any_error_tracing: bool,
+    allow_jump_table: bool,
+    needs_stack_probe: bool,
+    arch: std.Target.Cpu.Arch,
+    os_tag: std.Target.Os.Tag,
+    abi: std.Target.Abi,
+    ofmt: std.Target.ObjectFormat,
+    /// Full CPU feature bitset so any `-mcpu` or feature-flag change invalidates the key.
+    cpu_features: std.Target.Cpu.Feature.Set,
+    vec_cfg: vec_loop.VecConfig,
+    isel_opts: IselFlags,
+};
+
+comptime {
+    // Guard against silently omitting newly added VecConfig or IselFlags fields from computeKey.
+    assert(@typeInfo(vec_loop.VecConfig).@"struct".field_names.len == 9);
+    assert(@typeInfo(IselFlags).@"struct".field_names.len == 10);
+}
+
+/// Bidirectional mapping between the current compilation's raw `Nav.Index` integers and
+/// dense local indices `0..N` assigned in deterministic first-encounter order while
+/// hashing `ir.Func`.
+pub const NavTable = struct {
+    /// `raw_navs.items[local_idx]` is the current compilation's raw `Nav.Index` backing int.
+    raw_navs: std.ArrayListUnmanaged(u32) = .empty,
+    /// Reverse lookup `raw_nav_id -> local_idx`.
+    raw_to_local: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+
+    pub fn deinit(self: *NavTable, gpa: Allocator) void {
+        self.raw_navs.deinit(gpa);
+        self.raw_to_local.deinit(gpa);
+    }
+
+    /// Returns the dense local index for `raw_nav_id`, inserting it on first encounter.
+    pub fn intern(self: *NavTable, gpa: Allocator, raw_nav_id: u32) Allocator.Error!u32 {
+        const gop = try self.raw_to_local.getOrPut(gpa, raw_nav_id);
+        if (!gop.found_existing) {
+            const local_idx: u32 = @intCast(self.raw_navs.items.len);
+            errdefer _ = self.raw_to_local.remove(raw_nav_id);
+            try self.raw_navs.append(gpa, raw_nav_id);
+            gop.value_ptr.* = local_idx;
+        }
+        return gop.value_ptr.*;
+    }
+
+    pub fn lookupLocal(self: *const NavTable, raw_nav_id: u32) ?u32 {
+        return self.raw_to_local.get(raw_nav_id);
+    }
+};
+
+/// Kind of symbolic relocation patch recorded in a cached MIR blob.
+pub const SymPatchKind = enum(u8) {
+    /// Patch `insts[site_index].data.nav.index` with `nav_table.raw_navs[sym_index]`.
+    inst_nav = 0,
+    /// Patch `extra[site_index + 1]` (`Mir.Memory.base`) with `nav_table.raw_navs[sym_index]`.
+    extra_mem_nav = 1,
+    /// Patch `extra[site_index + 1]` (`uav.val`) and `extra[site_index + 3]` (`uav.orig_ty`)
+    /// from `ssa_func.uavs[sym_index]`.
+    extra_mem_uav = 2,
+};
+
+/// Single symbolic patch site in a serialized MIR blob.
+pub const SymPatch = struct {
+    kind: SymPatchKind,
+    site_index: u32,
+    sym_index: u32,
+};
+
+/// Flat, owned representation of a cached x86_64 MIR function, decoupled from `Mir.zig`
+/// and `InternPool` so it can be unit-tested standalone and serialized with zero undefined
+/// padding bytes.
+pub const CachedMirBlob = struct {
+    total_stack_bytes: u32,
+    tags: []u8,
+    ops: []u8,
+    /// Fixed 8-byte little-endian normalized `Mir.Inst.Data` per instruction.
+    data: [][INST_DATA_WIRE_SIZE]u8,
+    extra: []u32,
+    table: []u32,
+    patches: []SymPatch,
+
+    pub fn deinit(self: *CachedMirBlob, gpa: Allocator) void {
+        gpa.free(self.tags);
+        gpa.free(self.ops);
+        gpa.free(self.data);
+        gpa.free(self.extra);
+        gpa.free(self.table);
+        gpa.free(self.patches);
+        self.* = undefined;
+    }
+};
+
+pub const KeyResult = struct {
+    digest: [32]u8,
+    nav_table: NavTable,
+
+    pub fn deinit(self: *KeyResult, gpa: Allocator) void {
+        self.nav_table.deinit(gpa);
+    }
+};
+
+/// Computes the deterministic BLAKE3 cache key for `(func, config)` and populates a
+/// `NavTable` mapping the current compilation's raw `Nav.Index` IDs to dense local IDs.
+///
+/// Exhaustively switches on `ir.Opcode` so adding a new SSA opcode without hashing its
+/// payload is a compile error rather than a silent stale-cache bug.
+pub fn computeKey(
+    gpa: Allocator,
+    func: *const ir.Func,
+    config: CacheConfig,
+) Allocator.Error!KeyResult {
+    var h = Blake3.init(.{});
+    var nav_table: NavTable = .{};
+    errdefer nav_table.deinit(gpa);
+
+    // 1. Format identity, compiler version, & X86Mir schema hash.
+    h.update(&CACHE_MAGIC);
+    hashU32(&h, CACHE_FORMAT_VERSION);
+    hashU32(&h, @intCast(config.compiler_version.len));
+    h.update(config.compiler_version);
+    h.update(&config.mir_schema_hash);
+
+    // 2. Compilation & target configuration.
+    hashU8(&h, @backingInt(config.optimize_mode));
+    hashBool(&h, config.pic);
+    hashBool(&h, config.strip);
+    hashBool(&h, config.any_error_tracing);
+    hashBool(&h, config.allow_jump_table);
+    hashBool(&h, config.needs_stack_probe);
+    hashU32(&h, @backingInt(config.arch));
+    hashU32(&h, @backingInt(config.os_tag));
+    hashU32(&h, @backingInt(config.abi));
+    hashU32(&h, @backingInt(config.ofmt));
+    for (config.cpu_features.ints) |word| {
+        hashU64(&h, @as(u64, word));
+    }
+    hashU32(&h, config.vec_cfg.vec_bytes);
+    hashU32(&h, config.vec_cfg.unroll_factor);
+    hashBool(&h, config.vec_cfg.has_int_mul_i16);
+    hashBool(&h, config.vec_cfg.has_int_mul_i32);
+    hashBool(&h, config.vec_cfg.has_float_vec);
+    hashBool(&h, config.vec_cfg.has_int_minmax);
+    hashBool(&h, config.vec_cfg.has_load_ext);
+    hashBool(&h, config.vec_cfg.has_fma);
+    hashBool(&h, config.vec_cfg.has_vselect);
+    hashBool(&h, config.isel_opts.any_error_tracing);
+    hashBool(&h, config.isel_opts.has_lzcnt);
+    hashBool(&h, config.isel_opts.has_bmi);
+    hashBool(&h, config.isel_opts.has_bmi2);
+    hashBool(&h, config.isel_opts.has_popcnt);
+    hashBool(&h, config.isel_opts.has_sse4_1);
+    hashBool(&h, config.isel_opts.has_avx);
+    hashBool(&h, config.isel_opts.has_avx2);
+    hashBool(&h, config.isel_opts.has_fma);
+    hashBool(&h, config.isel_opts.needs_stack_probe);
+
+    // 3. Function-level metadata (note: `func.name` is intentionally NOT hashed so
+    //    structurally identical monomorphized generics can share a cache entry).
+    hashU8(&h, func.target.ptr_bits);
+    hashU8(&h, @backingInt(func.target.endian));
+    hashBool(&h, func.zest_verified);
+    hashU64(&h, func.param_const_ro_mask);
+    hashU64(&h, func.param_mut_noalias_mask);
+    for (func.param_deref) |pd| {
+        hashU32(&h, @bitCast(pd));
+    }
+
+    hashU32(&h, @intCast(func.ret_types.items.len));
+    for (func.ret_types.items) |rt| {
+        hashU8(&h, @backingInt(rt));
+    }
+
+    hashU32(&h, @intCast(func.slots.items.len));
+    for (func.slots.items) |slot| {
+        hashU32(&h, slot.size);
+        hashU16(&h, slot.alignment);
+        hashBool(&h, slot.is_arg_area);
+        hashBool(&h, slot.escaped);
+    }
+
+    // UAVs are already deduplicated into dense local indices 0..uavs.len.
+    // Raw InternPool indices are not hashed because they shift across compilations;
+    // only the count matters for bounds, and each sym_addr(.uav, idx) hashes `idx`.
+    hashU32(&h, @intCast(func.uavs.items.len));
+    hashU32(&h, func.call_stack_bytes);
+    hashU16(&h, func.call_stack_align);
+
+    // 4. Blocks (params + instruction order).
+    hashU32(&h, @intCast(func.blocks.items.len));
+    for (func.blocks.items) |blk| {
+        hashU32(&h, @intCast(blk.params.items.len));
+        for (blk.params.items) |pid| hashU32(&h, @backingInt(pid));
+        hashU32(&h, @intCast(blk.insts.items.len));
+        for (blk.insts.items) |iid| hashU32(&h, @backingInt(iid));
+    }
+
+    // 5. Extra pool (jump/call/ret InstId slices, BrIfPayload, br_table tables).
+    hashU32(&h, @intCast(func.extra.items.len));
+    for (func.extra.items) |word| {
+        hashU32(&h, word);
+    }
+
+    // 6. Instructions (exhaustive switch over ir.Opcode; normalize `.nav` IDs).
+    hashU32(&h, @intCast(func.insts.items.len));
+    for (func.insts.items) |inst| {
+        hashU8(&h, @backingInt(inst.op));
+        hashU8(&h, @backingInt(inst.ty));
+        hashU32(&h, @backingInt(inst.block));
+
+        switch (inst.op) {
+            .undef, .vzero, .trap, .unreach => {},
+            .iconst, .fconst => hashU64(&h, inst.data.imm64),
+            .block_param, .arg_addr, .call_arg_addr => hashU32(&h, inst.data.param_index),
+            .stack_addr => {
+                hashU32(&h, @backingInt(inst.data.slot_off.slot));
+                hashU32(&h, inst.data.slot_off.off);
+            },
+            .sym_addr => {
+                hashU8(&h, @backingInt(inst.data.sym.kind));
+                const normalized_id: u32 = switch (inst.data.sym.kind) {
+                    .nav => try nav_table.intern(gpa, inst.data.sym.id),
+                    .uav, .extern_sym, .lazy_sym => inst.data.sym.id,
+                };
+                hashU32(&h, normalized_id);
+            },
+            .load => {
+                hashU32(&h, @backingInt(inst.data.load.ptr));
+                hashI32(&h, inst.data.load.off);
+                hashU8(&h, @bitCast(inst.data.load.flags));
+            },
+            .store => {
+                hashU32(&h, @backingInt(inst.data.store.ptr));
+                hashU32(&h, @backingInt(inst.data.store.val));
+                hashI32(&h, inst.data.store.off);
+                hashU8(&h, @bitCast(inst.data.store.flags));
+            },
+            .memcpy, .memmove, .memset => {
+                hashU32(&h, @backingInt(inst.data.mem_op.dst));
+                hashU32(&h, @backingInt(inst.data.mem_op.src_or_byte));
+                hashU32(&h, @backingInt(inst.data.mem_op.len));
+                hashU8(&h, @bitCast(inst.data.mem_op.flags));
+            },
+            .add,
+            .sub,
+            .mul,
+            .mul_hi_u,
+            .mul_hi_s,
+            .div_u,
+            .div_s,
+            .rem_u,
+            .rem_s,
+            .bit_and,
+            .bit_or,
+            .bit_xor,
+            .shl,
+            .shr_u,
+            .shr_s,
+            .rotl,
+            .rotr,
+            .ptr_add,
+            .fadd,
+            .fsub,
+            .fmul,
+            .fdiv,
+            .fmin,
+            .fmax,
+            => {
+                hashU32(&h, @backingInt(inst.data.bin.a));
+                hashU32(&h, @backingInt(inst.data.bin.b));
+            },
+            .clz,
+            .ctz,
+            .popcnt,
+            .bswap,
+            .neg,
+            .bit_not,
+            .fneg,
+            .fabs,
+            .fsqrt,
+            .zext,
+            .sext,
+            .trunc,
+            .bitcast,
+            .int_to_float_s,
+            .int_to_float_u,
+            .float_to_int_s,
+            .float_to_int_u,
+            .float_cast,
+            .ptr_to_int,
+            .int_to_ptr,
+            .call_ret2,
+            => {
+                hashU32(&h, @backingInt(inst.data.un.a));
+            },
+            .fma => {
+                hashU32(&h, @backingInt(inst.data.fma.a));
+                hashU32(&h, @backingInt(inst.data.fma.b));
+                hashU32(&h, @backingInt(inst.data.fma.c));
+            },
+            .vsplat => {
+                hashU8(&h, @backingInt(inst.data.vsplat.elem));
+                hashU32(&h, @backingInt(inst.data.vsplat.a));
+            },
+            .vbin => {
+                hashU8(&h, @backingInt(inst.data.vbin.op));
+                hashU8(&h, @backingInt(inst.data.vbin.elem));
+                hashU32(&h, @backingInt(inst.data.vbin.a));
+                hashU32(&h, @backingInt(inst.data.vbin.b));
+            },
+            .vreduce => {
+                hashU8(&h, @backingInt(inst.data.vred.op));
+                hashU8(&h, @backingInt(inst.data.vred.elem));
+                hashU32(&h, @backingInt(inst.data.vred.a));
+            },
+            .vextract => {
+                hashU8(&h, @backingInt(inst.data.vextract.elem));
+                hashU8(&h, inst.data.vextract.lane);
+                hashU32(&h, @backingInt(inst.data.vextract.a));
+            },
+            .vinsert => {
+                hashU8(&h, @backingInt(inst.data.vinsert.elem));
+                hashU8(&h, inst.data.vinsert.lane);
+                hashU32(&h, @backingInt(inst.data.vinsert.vec));
+                hashU32(&h, @backingInt(inst.data.vinsert.val));
+            },
+            .vload_ext => {
+                hashU8(&h, @backingInt(inst.data.vload_ext.src_elem));
+                hashU8(&h, @backingInt(inst.data.vload_ext.dst_elem));
+                hashBool(&h, inst.data.vload_ext.signed);
+                hashU8(&h, @bitCast(inst.data.vload_ext.flags));
+                hashU32(&h, @backingInt(inst.data.vload_ext.ptr));
+                hashI32(&h, inst.data.vload_ext.off);
+            },
+            .vfma => {
+                hashU8(&h, @backingInt(inst.data.vfma.elem));
+                hashU32(&h, @backingInt(inst.data.vfma.a));
+                hashU32(&h, @backingInt(inst.data.vfma.b));
+                hashU32(&h, @backingInt(inst.data.vfma.c));
+            },
+            .vcmp => {
+                hashU8(&h, @backingInt(inst.data.vcmp.elem));
+                hashBool(&h, inst.data.vcmp.is_float);
+                hashU8(&h, inst.data.vcmp.cond);
+                hashU32(&h, @backingInt(inst.data.vcmp.a));
+                hashU32(&h, @backingInt(inst.data.vcmp.b));
+            },
+            .vselect => {
+                hashU8(&h, @backingInt(inst.data.vselect.elem));
+                hashU32(&h, @backingInt(inst.data.vselect.mask));
+                hashU32(&h, @backingInt(inst.data.vselect.t));
+                hashU32(&h, @backingInt(inst.data.vselect.f));
+            },
+            .icmp => {
+                hashU8(&h, @backingInt(inst.data.icmp.cond));
+                hashU32(&h, @backingInt(inst.data.icmp.a));
+                hashU32(&h, @backingInt(inst.data.icmp.b));
+            },
+            .fcmp => {
+                hashU8(&h, @backingInt(inst.data.fcmp.cond));
+                hashU32(&h, @backingInt(inst.data.fcmp.a));
+                hashU32(&h, @backingInt(inst.data.fcmp.b));
+            },
+            .select => {
+                hashU32(&h, @backingInt(inst.data.select.cond));
+                hashU32(&h, @backingInt(inst.data.select.t));
+                hashU32(&h, @backingInt(inst.data.select.f));
+            },
+            .call => {
+                hashU8(&h, @backingInt(inst.data.call.sym_kind));
+                const normalized_id: u32 = switch (inst.data.call.sym_kind) {
+                    .nav => try nav_table.intern(gpa, inst.data.call.sym_id),
+                    .uav, .extern_sym, .lazy_sym => inst.data.call.sym_id,
+                };
+                hashU32(&h, normalized_id);
+                hashU32(&h, inst.data.call.args.start);
+                hashU32(&h, inst.data.call.args.len);
+                hashU8(&h, inst.data.call.cc);
+                hashU32(&h, inst.data.call.nocapture_mask);
+            },
+            .call_indirect => {
+                hashU8(&h, @backingInt(inst.data.call.sym_kind));
+                hashU32(&h, inst.data.call.sym_id);
+                hashU32(&h, inst.data.call.args.start);
+                hashU32(&h, inst.data.call.args.len);
+                hashU8(&h, inst.data.call.cc);
+                hashU32(&h, inst.data.call.nocapture_mask);
+            },
+            .jmp => {
+                hashU32(&h, @backingInt(inst.data.jmp.target));
+                hashU32(&h, inst.data.jmp.args.start);
+                hashU32(&h, inst.data.jmp.args.len);
+            },
+            .br_if => {
+                hashU32(&h, @backingInt(inst.data.br_if.cond));
+                hashU32(&h, inst.data.br_if.payload);
+            },
+            .br_table => {
+                hashU32(&h, @backingInt(inst.data.br_table.val));
+                hashU32(&h, inst.data.br_table.payload);
+            },
+            .ret => {
+                hashU32(&h, inst.data.ret.vals.start);
+                hashU32(&h, inst.data.ret.vals.len);
+            },
+        }
+    }
+
+    var digest: [32]u8 = undefined;
+    h.final(&digest);
+    return .{
+        .digest = digest,
+        .nav_table = nav_table,
+    };
+}
+
+/// Serializes `blob` into a single contiguous little-endian byte buffer with a 64-byte
+/// header and a BLAKE3 integrity checksum over the payload.
+pub fn serialize(gpa: Allocator, blob: *const CachedMirBlob) Allocator.Error![]u8 {
+    assert(blob.tags.len == blob.ops.len);
+    assert(blob.tags.len == blob.data.len);
+
+    const inst_count: usize = blob.tags.len;
+    const extra_count: usize = blob.extra.len;
+    const table_count: usize = blob.table.len;
+    const patch_count: usize = blob.patches.len;
+
+    const payload_len = checkedPayloadLen(inst_count, extra_count, table_count, patch_count) orelse
+        return error.OutOfMemory;
+    const total_len = std.math.add(usize, HEADER_SIZE, payload_len) catch return error.OutOfMemory;
+
+    const buf = try gpa.alloc(u8, total_len);
+    errdefer gpa.free(buf);
+
+    // Fill payload first so we can hash it into the header.
+    var off: usize = HEADER_SIZE;
+    @memcpy(buf[off..][0..inst_count], blob.tags);
+    off += inst_count;
+
+    @memcpy(buf[off..][0..inst_count], blob.ops);
+    off += inst_count;
+
+    for (blob.data) |d| {
+        @memcpy(buf[off..][0..INST_DATA_WIRE_SIZE], &d);
+        off += INST_DATA_WIRE_SIZE;
+    }
+
+    for (blob.extra) |w| {
+        std.mem.writeInt(u32, buf[off..][0..4], w, .little);
+        off += 4;
+    }
+
+    for (blob.table) |t| {
+        std.mem.writeInt(u32, buf[off..][0..4], t, .little);
+        off += 4;
+    }
+
+    for (blob.patches) |p| {
+        buf[off] = @backingInt(p.kind);
+        buf[off + 1] = 0;
+        buf[off + 2] = 0;
+        buf[off + 3] = 0;
+        std.mem.writeInt(u32, buf[off + 4 ..][0..4], p.site_index, .little);
+        std.mem.writeInt(u32, buf[off + 8 ..][0..4], p.sym_index, .little);
+        off += SYM_PATCH_WIRE_SIZE;
+    }
+    assert(off == total_len);
+
+    // Write header fields [0..32] first so the BLAKE3 checksum covers BOTH header metadata
+    // (total_stack_bytes and all counts) and payload bytes, preventing header tampering or
+    // length-preserving count swaps.
+    @memcpy(buf[0..8], &CACHE_MAGIC);
+    std.mem.writeInt(u32, buf[8..12], CACHE_FORMAT_VERSION, .little);
+    std.mem.writeInt(u32, buf[12..16], blob.total_stack_bytes, .little);
+    std.mem.writeInt(u32, buf[16..20], @intCast(inst_count), .little);
+    std.mem.writeInt(u32, buf[20..24], @intCast(extra_count), .little);
+    std.mem.writeInt(u32, buf[24..28], @intCast(table_count), .little);
+    std.mem.writeInt(u32, buf[28..32], @intCast(patch_count), .little);
+
+    var integrity_hash: [32]u8 = undefined;
+    var bh = Blake3.init(.{});
+    bh.update(buf[0..32]);
+    bh.update(buf[HEADER_SIZE..]);
+    bh.final(&integrity_hash);
+    @memcpy(buf[32..64], &integrity_hash);
+
+    return buf;
+}
+
+/// Validates and deserializes a cached MIR byte buffer.
+/// Returns `null` (without leaking) on any corruption: bad magic/version, truncated or
+/// oversized buffer, checksum mismatch, unknown patch kind, or out-of-bounds indices.
+pub fn deserialize(
+    gpa: Allocator,
+    bytes: []const u8,
+    max_nav_count: usize,
+    max_uav_count: usize,
+) Allocator.Error!?CachedMirBlob {
+    if (bytes.len < HEADER_SIZE or bytes.len > MAX_CACHE_FILE_BYTES) return null;
+    if (!std.mem.eql(u8, bytes[0..8], &CACHE_MAGIC)) return null;
+
+    const version = std.mem.readInt(u32, bytes[8..12], .little);
+    if (version != CACHE_FORMAT_VERSION) return null;
+
+    const total_stack_bytes = std.mem.readInt(u32, bytes[12..16], .little);
+    const inst_count: usize = std.mem.readInt(u32, bytes[16..20], .little);
+    const extra_count: usize = std.mem.readInt(u32, bytes[20..24], .little);
+    const table_count: usize = std.mem.readInt(u32, bytes[24..28], .little);
+    const patch_count: usize = std.mem.readInt(u32, bytes[28..32], .little);
+
+    const expected_payload = checkedPayloadLen(inst_count, extra_count, table_count, patch_count) orelse return null;
+    if (bytes.len - HEADER_SIZE != expected_payload) return null;
+
+    var actual_hash: [32]u8 = undefined;
+    var bh = Blake3.init(.{});
+    bh.update(bytes[0..32]);
+    bh.update(bytes[HEADER_SIZE..]);
+    bh.final(&actual_hash);
+    if (!std.mem.eql(u8, &actual_hash, bytes[32..64])) return null;
+
+    const tags = try gpa.alloc(u8, inst_count);
+    errdefer gpa.free(tags);
+    const ops = try gpa.alloc(u8, inst_count);
+    errdefer gpa.free(ops);
+    const data = try gpa.alloc([INST_DATA_WIRE_SIZE]u8, inst_count);
+    errdefer gpa.free(data);
+    const extra = try gpa.alloc(u32, extra_count);
+    errdefer gpa.free(extra);
+    const table = try gpa.alloc(u32, table_count);
+    errdefer gpa.free(table);
+    const patches = try gpa.alloc(SymPatch, patch_count);
+    errdefer gpa.free(patches);
+
+    var off: usize = HEADER_SIZE;
+    @memcpy(tags, bytes[off..][0..inst_count]);
+    off += inst_count;
+
+    @memcpy(ops, bytes[off..][0..inst_count]);
+    off += inst_count;
+
+    for (data) |*d| {
+        @memcpy(d, bytes[off..][0..INST_DATA_WIRE_SIZE]);
+        off += INST_DATA_WIRE_SIZE;
+    }
+
+    for (extra) |*w| {
+        w.* = std.mem.readInt(u32, bytes[off..][0..4], .little);
+        off += 4;
+    }
+
+    for (table) |*t| {
+        const idx = std.mem.readInt(u32, bytes[off..][0..4], .little);
+        if (idx >= inst_count) {
+            freeBlobSlices(gpa, tags, ops, data, extra, table, patches);
+            return null;
+        }
+        t.* = idx;
+        off += 4;
+    }
+
+    for (patches) |*p| {
+        const raw_kind = bytes[off];
+        if (raw_kind > @backingInt(SymPatchKind.extra_mem_uav)) {
+            freeBlobSlices(gpa, tags, ops, data, extra, table, patches);
+            return null;
+        }
+        const kind: SymPatchKind = @fromBackingInt(@intCast(raw_kind));
+        const site_index = std.mem.readInt(u32, bytes[off + 4 ..][0..4], .little);
+        const sym_index = std.mem.readInt(u32, bytes[off + 8 ..][0..4], .little);
+        off += SYM_PATCH_WIRE_SIZE;
+
+        const valid = switch (kind) {
+            .inst_nav => site_index < inst_count and sym_index < max_nav_count,
+            .extra_mem_nav => (@as(u64, site_index) + 3 < extra_count) and sym_index < max_nav_count,
+            .extra_mem_uav => (@as(u64, site_index) + 3 < extra_count) and sym_index < max_uav_count,
+        };
+        if (!valid) {
+            freeBlobSlices(gpa, tags, ops, data, extra, table, patches);
+            return null;
+        }
+
+        p.* = .{
+            .kind = kind,
+            .site_index = site_index,
+            .sym_index = sym_index,
+        };
+    }
+    assert(off == bytes.len);
+
+    return .{
+        .total_stack_bytes = total_stack_bytes,
+        .tags = tags,
+        .ops = ops,
+        .data = data,
+        .extra = extra,
+        .table = table,
+        .patches = patches,
+    };
+}
+
+/// Formats the relative cache path `zest_ssa_v1/<xx>/<64-hex>.bin` into `out_buf`.
+pub fn formatCacheRelPath(digest: *const [32]u8, out_buf: *[96]u8) []const u8 {
+    const hex = std.fmt.bytesToHex(digest.*, .lower);
+    return std.fmt.bufPrint(out_buf, "{s}/{s}/{s}.bin", .{
+        CACHE_SUBDIR,
+        hex[0..2],
+        hex[0..64],
+    }) catch unreachable;
+}
+
+/// Loads and validates a cached MIR blob from `cache_root_dir`.
+/// Returns `null` on cache miss, corrupt file, or any non-OOM I/O error.
+pub fn loadFromDir(
+    gpa: Allocator,
+    io: std.Io,
+    cache_root_dir: std.Io.Dir,
+    digest: *const [32]u8,
+    max_nav_count: usize,
+    max_uav_count: usize,
+) Allocator.Error!?CachedMirBlob {
+    var path_buf: [96]u8 = undefined;
+    const rel_path = formatCacheRelPath(digest, &path_buf);
+
+    const file_bytes = cache_root_dir.readFileAlloc(
+        io,
+        rel_path,
+        gpa,
+        .limited(MAX_CACHE_FILE_BYTES),
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer gpa.free(file_bytes);
+
+    return deserialize(gpa, file_bytes, max_nav_count, max_uav_count);
+}
+
+/// Atomically writes `blob` into `cache_root_dir` using a random-suffixed temporary file
+/// followed by `rename`. Non-OOM I/O errors are ignored so a read-only cache directory or
+/// concurrent race never breaks compilation.
+pub fn saveToDir(
+    gpa: Allocator,
+    io: std.Io,
+    cache_root_dir: std.Io.Dir,
+    digest: *const [32]u8,
+    blob: *const CachedMirBlob,
+) Allocator.Error!void {
+    const encoded = try serialize(gpa, blob);
+    defer gpa.free(encoded);
+
+    const hex = std.fmt.bytesToHex(digest.*, .lower);
+    var dir_buf: [32]u8 = undefined;
+    const bucket_dir = std.fmt.bufPrint(&dir_buf, "{s}/{s}", .{
+        CACHE_SUBDIR,
+        hex[0..2],
+    }) catch unreachable;
+
+    cache_root_dir.createDirPath(io, bucket_dir) catch return;
+
+    var rand_bytes: [8]u8 = undefined;
+    io.random(&rand_bytes);
+    const rand_hex = std.fmt.bytesToHex(rand_bytes, .lower);
+
+    var tmp_buf: [128]u8 = undefined;
+    const tmp_path = std.fmt.bufPrint(&tmp_buf, "{s}/{s}/{s}.tmp.{s}", .{
+        CACHE_SUBDIR,
+        hex[0..2],
+        hex[0..64],
+        rand_hex[0..16],
+    }) catch unreachable;
+
+    var final_buf: [96]u8 = undefined;
+    const final_path = formatCacheRelPath(digest, &final_buf);
+
+    cache_root_dir.writeFile(io, .{ .sub_path = tmp_path, .data = encoded }) catch {
+        cache_root_dir.deleteFile(io, tmp_path) catch {};
+        return;
+    };
+
+    std.Io.Dir.rename(cache_root_dir, tmp_path, cache_root_dir, final_path, io) catch {
+        cache_root_dir.deleteFile(io, tmp_path) catch {};
+        return;
+    };
+}
+
+fn checkedPayloadLen(
+    inst_count: usize,
+    extra_count: usize,
+    table_count: usize,
+    patch_count: usize,
+) ?usize {
+    const inst_bytes = std.math.mul(usize, inst_count, 2 + INST_DATA_WIRE_SIZE) catch return null;
+    const extra_bytes = std.math.mul(usize, extra_count, 4) catch return null;
+    const table_bytes = std.math.mul(usize, table_count, 4) catch return null;
+    const patch_bytes = std.math.mul(usize, patch_count, SYM_PATCH_WIRE_SIZE) catch return null;
+    const s1 = std.math.add(usize, inst_bytes, extra_bytes) catch return null;
+    const s2 = std.math.add(usize, s1, table_bytes) catch return null;
+    return std.math.add(usize, s2, patch_bytes) catch return null;
+}
+
+fn freeBlobSlices(
+    gpa: Allocator,
+    tags: []u8,
+    ops: []u8,
+    data: [][INST_DATA_WIRE_SIZE]u8,
+    extra: []u32,
+    table: []u32,
+    patches: []SymPatch,
+) void {
+    gpa.free(tags);
+    gpa.free(ops);
+    gpa.free(data);
+    gpa.free(extra);
+    gpa.free(table);
+    gpa.free(patches);
+}
+
+inline fn hashBool(h: *Blake3, v: bool) void {
+    const b: [1]u8 = .{@intFromBool(v)};
+    h.update(&b);
+}
+
+inline fn hashU8(h: *Blake3, v: u8) void {
+    const b: [1]u8 = .{v};
+    h.update(&b);
+}
+
+inline fn hashU16(h: *Blake3, v: u16) void {
+    var b: [2]u8 = undefined;
+    std.mem.writeInt(u16, &b, v, .little);
+    h.update(&b);
+}
+
+inline fn hashU32(h: *Blake3, v: u32) void {
+    var b: [4]u8 = undefined;
+    std.mem.writeInt(u32, &b, v, .little);
+    h.update(&b);
+}
+
+inline fn hashI32(h: *Blake3, v: i32) void {
+    hashU32(h, @bitCast(v));
+}
+
+inline fn hashU64(h: *Blake3, v: u64) void {
+    var b: [8]u8 = undefined;
+    std.mem.writeInt(u64, &b, v, .little);
+    h.update(&b);
+}

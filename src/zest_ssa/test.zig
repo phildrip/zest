@@ -18,9 +18,11 @@ const mach = @import("mach.zig");
 const mach_licm = @import("mach_licm.zig");
 const regalloc = @import("regalloc.zig");
 const stack_budget = @import("stack_budget.zig");
+const func_cache = @import("func_cache.zig");
 
 test {
     testing.refAllDecls(stack_budget);
+    testing.refAllDecls(func_cache);
 }
 
 const Func = ir.Func;
@@ -9609,4 +9611,295 @@ test "zest-ok9 Neon #3: LICM treats .vload_ext as potentially faulting in diamon
     // Diamond contains a load from `p_inv` after a potentially-faulting `.vload_ext` in `bb_hdr`:
     // hoisting it above `bb_hdr` would fault before `p_vec`!
     try testing.expectEqual(@as(u32, 0), st.diamonds_hoisted);
+}
+
+fn defaultTestCacheConfig() func_cache.CacheConfig {
+    return .{
+        .compiler_version = "0.17.0-zest-test",
+        .mir_schema_hash = @splat(0x5a),
+        .optimize_mode = .fast,
+        .pic = false,
+        .strip = false,
+        .any_error_tracing = false,
+        .allow_jump_table = true,
+        .needs_stack_probe = false,
+        .arch = .x86_64,
+        .os_tag = .linux,
+        .abi = .gnu,
+        .ofmt = .elf,
+        .cpu_features = .empty,
+        .vec_cfg = .{
+            .vec_bytes = 32,
+            .unroll_factor = 4,
+            .has_int_mul_i16 = true,
+            .has_int_mul_i32 = true,
+            .has_float_vec = true,
+            .has_int_minmax = true,
+            .has_load_ext = true,
+            .has_fma = true,
+            .has_vselect = true,
+        },
+        .isel_opts = .{
+            .any_error_tracing = false,
+            .has_lzcnt = true,
+            .has_bmi = true,
+            .has_bmi2 = true,
+            .has_popcnt = true,
+            .has_sse4_1 = true,
+            .has_avx = true,
+            .has_avx2 = true,
+            .has_fma = true,
+            .needs_stack_probe = false,
+        },
+    };
+}
+
+fn buildCacheTestFunc(
+    gpa: std.mem.Allocator,
+    nav_a: u32,
+    nav_b: u32,
+    const_val: u64,
+    slot_size: u32,
+    call_cc: u8,
+    nocapture_mask: u32,
+) !Func {
+    var f = Func.init("cache_test_fn", .{ .ptr_bits = 64, .endian = .little });
+    errdefer f.deinit(gpa);
+    try f.addRetType(gpa, .i64);
+    const s0 = try f.addSlot(gpa, .{ .size = slot_size, .alignment = 8 });
+    const uav0 = try f.addUav(gpa, 1111, 2222);
+    const bb0 = try f.addBlock(gpa);
+    const p0 = try f.addBlockParam(gpa, bb0, .i64);
+    const c = try f.addIconst(gpa, bb0, .i64, const_val);
+    const sp = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = s0, .off = 0 } });
+    const up = try f.appendInst(gpa, bb0, .sym_addr, .ptr, .{ .sym = .{ .kind = .uav, .id = uav0 } });
+    const np = try f.appendInst(gpa, bb0, .sym_addr, .ptr, .{ .sym = .{ .kind = .nav, .id = nav_a } });
+    _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = sp, .val = p0, .off = 0, .flags = MemFlags.fromAlign(8) } });
+    const r_call = try f.addCall(gpa, bb0, .i64, .nav, nav_b, call_cc, &.{ c, up, np });
+    f.instPtr(r_call).data.call.nocapture_mask = nocapture_mask;
+    _ = try f.addRet(gpa, bb0, &.{r_call});
+    return f;
+}
+
+test "func_cache: Nav normalization produces identical key across shifted InternPool IDs" {
+    const gpa = testing.allocator;
+    const cfg = defaultTestCacheConfig();
+
+    // Two compilations with completely different raw Nav.Index IDs (100, 200 vs 9001, 7777)
+    // and different UAV InternPool IDs must hash identically.
+    var f1 = try buildCacheTestFunc(gpa, 100, 200, 42, 16, 0, 0b10);
+    defer f1.deinit(gpa);
+    var f2 = try buildCacheTestFunc(gpa, 9001, 7777, 42, 16, 0, 0b10);
+    defer f2.deinit(gpa);
+    f2.uavs.items[0] = .{ .val = 88888, .orig_ty = 99999 };
+    f2.name = "different_generic_monomorph_name";
+
+    var k1 = try func_cache.computeKey(gpa, &f1, cfg);
+    defer k1.deinit(gpa);
+    var k2 = try func_cache.computeKey(gpa, &f2, cfg);
+    defer k2.deinit(gpa);
+
+    try testing.expectEqualSlices(u8, &k1.digest, &k2.digest);
+    try testing.expectEqualSlices(u32, &.{ 100, 200 }, k1.nav_table.raw_navs.items);
+    try testing.expectEqualSlices(u32, &.{ 9001, 7777 }, k2.nav_table.raw_navs.items);
+
+    // Changing the equivalence relation (nav_a == nav_b vs nav_a != nav_b) MUST invalidate the key.
+    var f_same = try buildCacheTestFunc(gpa, 100, 100, 42, 16, 0, 0b10);
+    defer f_same.deinit(gpa);
+    var k_same = try func_cache.computeKey(gpa, &f_same, cfg);
+    defer k_same.deinit(gpa);
+    try testing.expect(!std.mem.eql(u8, &k1.digest, &k_same.digest));
+}
+
+test "func_cache: key invalidates on IR body, optimize_mode, CPU features, slot layout, and callee signature" {
+    const gpa = testing.allocator;
+    const base_cfg = defaultTestCacheConfig();
+
+    var f_base = try buildCacheTestFunc(gpa, 10, 20, 42, 16, 0, 0);
+    defer f_base.deinit(gpa);
+    var k_base = try func_cache.computeKey(gpa, &f_base, base_cfg);
+    defer k_base.deinit(gpa);
+
+    // 1. IR body change (constant 42 -> 43)
+    var f_body = try buildCacheTestFunc(gpa, 10, 20, 43, 16, 0, 0);
+    defer f_body.deinit(gpa);
+    var k_body = try func_cache.computeKey(gpa, &f_body, base_cfg);
+    defer k_body.deinit(gpa);
+    try testing.expect(!std.mem.eql(u8, &k_base.digest, &k_body.digest));
+
+    // 2. optimize_mode change (.release_fast -> .release_safe)
+    var cfg_safe = base_cfg;
+    cfg_safe.optimize_mode = .safe;
+    var k_safe = try func_cache.computeKey(gpa, &f_base, cfg_safe);
+    defer k_safe.deinit(gpa);
+    try testing.expect(!std.mem.eql(u8, &k_base.digest, &k_safe.digest));
+
+    // 3. Target CPU feature change
+    var cfg_cpu = base_cfg;
+    cfg_cpu.cpu_features.ints[0] ^= 1;
+    var k_cpu = try func_cache.computeKey(gpa, &f_base, cfg_cpu);
+    defer k_cpu.deinit(gpa);
+    try testing.expect(!std.mem.eql(u8, &k_base.digest, &k_cpu.digest));
+
+    // 4. Struct / stack slot layout change (16B -> 24B)
+    var f_slot = try buildCacheTestFunc(gpa, 10, 20, 42, 24, 0, 0);
+    defer f_slot.deinit(gpa);
+    var k_slot = try func_cache.computeKey(gpa, &f_slot, base_cfg);
+    defer k_slot.deinit(gpa);
+    try testing.expect(!std.mem.eql(u8, &k_base.digest, &k_slot.digest));
+
+    // 5. Callee calling convention change (0 -> 1)
+    var f_cc = try buildCacheTestFunc(gpa, 10, 20, 42, 16, 1, 0);
+    defer f_cc.deinit(gpa);
+    var k_cc = try func_cache.computeKey(gpa, &f_cc, base_cfg);
+    defer k_cc.deinit(gpa);
+    try testing.expect(!std.mem.eql(u8, &k_base.digest, &k_cc.digest));
+
+    // 6. Callee nocapture mask change (0 -> 1)
+    var f_nc = try buildCacheTestFunc(gpa, 10, 20, 42, 16, 0, 1);
+    defer f_nc.deinit(gpa);
+    var k_nc = try func_cache.computeKey(gpa, &f_nc, base_cfg);
+    defer k_nc.deinit(gpa);
+    try testing.expect(!std.mem.eql(u8, &k_base.digest, &k_nc.digest));
+
+    // 7. zest_verified toggle
+    var f_zv = try buildCacheTestFunc(gpa, 10, 20, 42, 16, 0, 0);
+    defer f_zv.deinit(gpa);
+    f_zv.zest_verified = true;
+    var k_zv = try func_cache.computeKey(gpa, &f_zv, base_cfg);
+    defer k_zv.deinit(gpa);
+    try testing.expect(!std.mem.eql(u8, &k_base.digest, &k_zv.digest));
+
+    // 8. compiler_version change (Finding 1)
+    var cfg_ver = base_cfg;
+    cfg_ver.compiler_version = "0.17.0-zest-test-v2";
+    var k_ver = try func_cache.computeKey(gpa, &f_base, cfg_ver);
+    defer k_ver.deinit(gpa);
+    try testing.expect(!std.mem.eql(u8, &k_base.digest, &k_ver.digest));
+
+    // 9. mir_schema_hash change (Finding 1)
+    var cfg_schema = base_cfg;
+    cfg_schema.mir_schema_hash[0] ^= 0x01;
+    var k_schema = try func_cache.computeKey(gpa, &f_base, cfg_schema);
+    defer k_schema.deinit(gpa);
+    try testing.expect(!std.mem.eql(u8, &k_base.digest, &k_schema.digest));
+
+    // 10. All 4 previously omitted vec_cfg fields (Finding 2)
+    inline for (.{ "has_int_minmax", "has_load_ext", "has_fma", "has_vselect" }) |field_name| {
+        var cfg_vec = base_cfg;
+        @field(cfg_vec.vec_cfg, field_name) = !@field(cfg_vec.vec_cfg, field_name);
+        var k_vec = try func_cache.computeKey(gpa, &f_base, cfg_vec);
+        defer k_vec.deinit(gpa);
+        try testing.expect(!std.mem.eql(u8, &k_base.digest, &k_vec.digest));
+    }
+}
+
+test "func_cache: disk round-trip and corrupt/truncated file recovery" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var f = try buildCacheTestFunc(gpa, 10, 20, 42, 16, 0, 0);
+    defer f.deinit(gpa);
+    var key = try func_cache.computeKey(gpa, &f, defaultTestCacheConfig());
+    defer key.deinit(gpa);
+
+    // Cold cache must return null.
+    const miss = try func_cache.loadFromDir(gpa, io, tmp.dir, &key.digest, 2, 1);
+    try testing.expect(miss == null);
+
+    var tags = [_]u8{ 1, 2, 3, 4 };
+    var ops = [_]u8{ 10, 20, 30, 40 };
+    var data = [_][func_cache.INST_DATA_WIRE_SIZE]u8{
+        .{ 1, 2, 3, 4, 5, 6, 7, 8 },
+        .{ 9, 10, 11, 12, 13, 14, 15, 16 },
+        .{ 0, 0, 0, 0, 0, 0, 0, 0 },
+        .{ 255, 0, 1, 0, 2, 0, 3, 0 },
+    };
+    var extra = [_]u32{ 0x1111, 0, 0x2222, 0, 0x3333, 0, 0x4444, 0 };
+    var table = [_]u32{ 0, 2, 3 };
+    var patches = [_]func_cache.SymPatch{
+        .{ .kind = .inst_nav, .site_index = 2, .sym_index = 1 },
+        .{ .kind = .extra_mem_nav, .site_index = 0, .sym_index = 0 },
+        .{ .kind = .extra_mem_uav, .site_index = 4, .sym_index = 0 },
+    };
+    const orig_blob: func_cache.CachedMirBlob = .{
+        .total_stack_bytes = 64,
+        .tags = &tags,
+        .ops = &ops,
+        .data = &data,
+        .extra = &extra,
+        .table = &table,
+        .patches = &patches,
+    };
+
+    try func_cache.saveToDir(gpa, io, tmp.dir, &key.digest, &orig_blob);
+
+    // Warm hit must produce byte-identical data.
+    var hit = (try func_cache.loadFromDir(gpa, io, tmp.dir, &key.digest, 2, 1)) orelse
+        return error.TestExpectedCacheHit;
+    defer hit.deinit(gpa);
+
+    try testing.expectEqual(@as(u32, 64), hit.total_stack_bytes);
+    try testing.expectEqualSlices(u8, &tags, hit.tags);
+    try testing.expectEqualSlices(u8, &ops, hit.ops);
+    for (data, hit.data) |exp_d, got_d| {
+        try testing.expectEqualSlices(u8, &exp_d, &got_d);
+    }
+    try testing.expectEqualSlices(u32, &extra, hit.extra);
+    try testing.expectEqualSlices(u32, &table, hit.table);
+    try testing.expectEqual(patches.len, hit.patches.len);
+    for (patches, hit.patches) |exp_p, got_p| {
+        try testing.expectEqual(exp_p, got_p);
+    }
+
+    // Out-of-bounds max_nav_count must reject cleanly as miss (0 leaks).
+    try testing.expect((try func_cache.loadFromDir(gpa, io, tmp.dir, &key.digest, 1, 1)) == null);
+
+    // Corrupt file: bit-flip in payload must be caught by BLAKE3 checksum -> clean miss.
+    var rel_buf: [96]u8 = undefined;
+    const rel_path = func_cache.formatCacheRelPath(&key.digest, &rel_buf);
+    const raw = try tmp.dir.readFileAlloc(io, rel_path, gpa, .limited(1024 * 1024));
+    defer gpa.free(raw);
+
+    const flipped = try gpa.dupe(u8, raw);
+    defer gpa.free(flipped);
+    flipped[func_cache.HEADER_SIZE] ^= 0x01;
+    try tmp.dir.writeFile(io, .{ .sub_path = rel_path, .data = flipped });
+    try testing.expect((try func_cache.loadFromDir(gpa, io, tmp.dir, &key.digest, 2, 1)) == null);
+
+    // Truncated file -> clean miss.
+    try tmp.dir.writeFile(io, .{ .sub_path = rel_path, .data = raw[0 .. func_cache.HEADER_SIZE - 5] });
+    try testing.expect((try func_cache.loadFromDir(gpa, io, tmp.dir, &key.digest, 2, 1)) == null);
+
+    // Bad magic -> clean miss.
+    const bad_magic = try gpa.dupe(u8, raw);
+    defer gpa.free(bad_magic);
+    bad_magic[0] = 'X';
+    try tmp.dir.writeFile(io, .{ .sub_path = rel_path, .data = bad_magic });
+    try testing.expect((try func_cache.loadFromDir(gpa, io, tmp.dir, &key.digest, 2, 1)) == null);
+
+    // Header tamper: bit-flip in total_stack_bytes (bytes[12..16]) must be rejected by BLAKE3 (Finding 4).
+    const bad_stack = try gpa.dupe(u8, raw);
+    defer gpa.free(bad_stack);
+    bad_stack[12] ^= 0x01;
+    try tmp.dir.writeFile(io, .{ .sub_path = rel_path, .data = bad_stack });
+    try testing.expect((try func_cache.loadFromDir(gpa, io, tmp.dir, &key.digest, 2, 1)) == null);
+
+    // Header tamper: length-preserving count swap (inst_count - 2 = -20B, extra_count + 5 = +20B)
+    // must be rejected by BLAKE3 (Finding 4).
+    const bad_counts = try gpa.dupe(u8, raw);
+    defer gpa.free(bad_counts);
+    std.mem.writeInt(u32, bad_counts[16..20], @intCast(tags.len - 2), .little);
+    std.mem.writeInt(u32, bad_counts[20..24], @intCast(extra.len + 5), .little);
+    try tmp.dir.writeFile(io, .{ .sub_path = rel_path, .data = bad_counts });
+    try testing.expect((try func_cache.loadFromDir(gpa, io, tmp.dir, &key.digest, 2, 1)) == null);
+
+    // Overwriting corrupt file via saveToDir recovers cleanly.
+    try func_cache.saveToDir(gpa, io, tmp.dir, &key.digest, &orig_blob);
+    var recovered = (try func_cache.loadFromDir(gpa, io, tmp.dir, &key.digest, 2, 1)) orelse
+        return error.TestExpectedCacheHit;
+    defer recovered.deinit(gpa);
+    try testing.expectEqual(@as(u32, 64), recovered.total_stack_bytes);
 }
