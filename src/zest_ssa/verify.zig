@@ -352,6 +352,16 @@ fn verifyInstTypes(gpa: Allocator, func: *const Func, inst: *const Inst) VerifyE
                 return error.TypeMismatch;
             }
         },
+        .vmovemask => {
+            if (inst.ty != .i32) return error.TypeMismatch;
+            if (!func.instConst(inst.data.un.a).ty.isVector()) return error.TypeMismatch;
+        },
+        .vshufb => {
+            if (!inst.ty.isVector()) return error.TypeMismatch;
+            if (func.instConst(inst.data.bin.a).ty != inst.ty or func.instConst(inst.data.bin.b).ty != inst.ty) {
+                return error.TypeMismatch;
+            }
+        },
         .undef => {
             if (inst.ty == .void) return error.TypeMismatch;
         },

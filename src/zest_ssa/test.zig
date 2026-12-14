@@ -4890,6 +4890,30 @@ fn evalVecSsa(func: *const Func, mem: []u8, entry_args: []const u64) u64 {
                     }
                     vals[iid.index()] = .{ .vec = out };
                 },
+                .vmovemask => {
+                    const src_inst = func.instConst(inst.data.un.a);
+                    const v = vals[inst.data.un.a.index()].vec;
+                    const total: usize = if (src_inst.ty == .v256) 32 else 16;
+                    var mask: u32 = 0;
+                    for (0..total) |lane| {
+                        if ((v[lane] & 0x80) != 0) mask |= (@as(u32, 1) << @intCast(lane));
+                    }
+                    vals[iid.index()] = .{ .scalar = mask };
+                },
+                .vshufb => {
+                    const va = vals[inst.data.bin.a.index()].vec;
+                    const vb = vals[inst.data.bin.b.index()].vec;
+                    const total: usize = if (inst.ty == .v256) 32 else 16;
+                    var out: [32]u8 = @splat(0);
+                    var lane_base: usize = 0;
+                    while (lane_base < total) : (lane_base += 16) {
+                        for (0..16) |j| {
+                            const ctrl = vb[lane_base + j];
+                            out[lane_base + j] = if ((ctrl & 0x80) != 0) 0 else va[lane_base + (ctrl & 0x0f)];
+                        }
+                    }
+                    vals[iid.index()] = .{ .vec = out };
+                },
                 .load => {
                     const base = vals[inst.data.load.ptr.index()].scalar;
                     const addr = base +% @as(u64, @bitCast(@as(i64, inst.data.load.off)));
@@ -9645,6 +9669,7 @@ fn defaultTestCacheConfig() func_cache.CacheConfig {
             .has_bmi = true,
             .has_bmi2 = true,
             .has_popcnt = true,
+            .has_ssse3 = true,
             .has_sse4_1 = true,
             .has_avx = true,
             .has_avx2 = true,
@@ -9902,4 +9927,63 @@ test "func_cache: disk round-trip and corrupt/truncated file recovery" {
         return error.TestExpectedCacheHit;
     defer recovered.deinit(gpa);
     try testing.expectEqual(@as(u32, 64), recovered.total_stack_bytes);
+}
+
+test "zest-ahp: vmovemask and vshufb verify, GVN, interpret, and invalidate func_cache on ISA flags" {
+    const gpa = testing.allocator;
+
+    // 1. Build a function using v256 vshufb + vmovemask and verify + interpret it.
+    var f = Func.init("avx2_shufb_movemask", .{ .ptr_bits = 64, .endian = .little });
+    defer f.deinit(gpa);
+    try f.addRetType(gpa, .i32);
+    const bb0 = try f.addBlock(gpa);
+    const ptr = try f.addBlockParam(gpa, bb0, .ptr);
+    const v_data = try f.appendInst(gpa, bb0, .load, .v256, .{ .load = .{ .ptr = ptr, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+    const v_ctrl = try f.appendInst(gpa, bb0, .load, .v256, .{ .load = .{ .ptr = ptr, .off = 32, .flags = ir.MemFlags.fromAlign(1) } });
+    const sh1 = try f.appendInst(gpa, bb0, .vshufb, .v256, .{ .bin = .{ .a = v_data, .b = v_ctrl } });
+    const sh2 = try f.appendInst(gpa, bb0, .vshufb, .v256, .{ .bin = .{ .a = v_data, .b = v_ctrl } });
+    const mm1 = try f.appendInst(gpa, bb0, .vmovemask, .i32, .{ .un = .{ .a = sh1 } });
+    const mm2 = try f.appendInst(gpa, bb0, .vmovemask, .i32, .{ .un = .{ .a = sh2 } });
+    const out = try f.appendInst(gpa, bb0, .bit_or, .i32, .{ .bin = .{ .a = mm1, .b = mm2 } });
+    _ = try f.addRet(gpa, bb0, &.{out});
+
+    try verify_mod.verify(gpa, &f);
+
+    // Prepare 64B memory: lane 0 has 0x80 at index 3, lane 1 has 0x80 at index 5;
+    // control picks index 3 at pos 0, 0x80 (zero) at pos 1, index 5 at pos 16+2 = 18.
+    var mem: [64]u8 = @splat(0);
+    mem[3] = 0x80;
+    mem[16 + 5] = 0x80;
+    mem[32 + 0] = 3; // lane 0 pos 0 -> 0x80 (bit 0)
+    mem[32 + 1] = 0x83; // high bit set -> 0 (not bit 1!)
+    mem[32 + 16 + 2] = 5; // lane 1 pos 2 (global byte 18) -> 0x80 (bit 18)
+    const expected_mask: u64 = (@as(u64, 1) << 0) | (@as(u64, 1) << 18);
+
+    const before = evalVecSsa(&f, &mem, &.{0});
+    try testing.expectEqual(expected_mask, before);
+
+    var cfg = try Cfg.compute(gpa, &f);
+    defer cfg.deinit(gpa);
+    _ = try gvn.run(gpa, &f, &cfg);
+    try verify_mod.verify(gpa, &f);
+
+    const after = evalVecSsa(&f, &mem, &.{0});
+    try testing.expectEqual(expected_mask, after);
+
+    // 2. func_cache key must invalidate when has_ssse3 / has_bmi / has_bmi2 / has_avx2 change.
+    const cfg_base = defaultTestCacheConfig();
+    var k_base = try func_cache.computeKey(gpa, &f, cfg_base);
+    defer k_base.deinit(gpa);
+
+    var cfg_no_ssse3 = cfg_base;
+    cfg_no_ssse3.isel_opts.has_ssse3 = false;
+    var k_no_ssse3 = try func_cache.computeKey(gpa, &f, cfg_no_ssse3);
+    defer k_no_ssse3.deinit(gpa);
+    try testing.expect(!std.mem.eql(u8, &k_base.digest, &k_no_ssse3.digest));
+
+    var cfg_no_bmi2 = cfg_base;
+    cfg_no_bmi2.isel_opts.has_bmi2 = false;
+    var k_no_bmi2 = try func_cache.computeKey(gpa, &f, cfg_no_bmi2);
+    defer k_no_bmi2.deinit(gpa);
+    try testing.expect(!std.mem.eql(u8, &k_base.digest, &k_no_bmi2.digest));
 }

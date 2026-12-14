@@ -63,6 +63,8 @@ fn isPureForGvn(op: Opcode) bool {
         .vfma,
         .vcmp,
         .vselect,
+        .vmovemask,
+        .vshufb,
         .stack_addr,
         .sym_addr,
         .arg_addr,
@@ -201,6 +203,17 @@ fn makeGvnKey(inst: *const Inst) ?GvnKey {
             .a = inst.data.vselect.mask.index(),
             .b = inst.data.vselect.t.index(),
             .c = inst.data.vselect.f.index(),
+        },
+        .vmovemask => .{
+            .op = .vmovemask,
+            .ty = inst.ty,
+            .a = inst.data.un.a.index(),
+        },
+        .vshufb => .{
+            .op = .vshufb,
+            .ty = inst.ty,
+            .a = inst.data.bin.a.index(),
+            .b = inst.data.bin.b.index(),
         },
         .stack_addr => .{
             .op = .stack_addr,

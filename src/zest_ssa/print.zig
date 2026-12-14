@@ -223,6 +223,16 @@ pub fn writeInst(w: *std.Io.Writer, func: *const Func, iid: InstId) std.Io.Write
             try w.writeAll(", ");
             try writeInstId(w, inst.data.vselect.f);
         },
+        .vmovemask => {
+            try w.writeAll(" ");
+            try writeInstId(w, inst.data.un.a);
+        },
+        .vshufb => {
+            try w.writeAll(" ");
+            try writeInstId(w, inst.data.bin.a);
+            try w.writeAll(", ");
+            try writeInstId(w, inst.data.bin.b);
+        },
         .stack_addr => {
             try w.writeAll(" ");
             try writeSlotId(w, inst.data.slot_off.slot);

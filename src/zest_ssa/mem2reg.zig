@@ -1123,6 +1123,13 @@ fn rewriteInstOperands(func: *Func, iid: InstId, map: []const InstId) void {
             inst.data.vselect.t = replaceId(map, inst.data.vselect.t);
             inst.data.vselect.f = replaceId(map, inst.data.vselect.f);
         },
+        .vmovemask => {
+            inst.data.un.a = replaceId(map, inst.data.un.a);
+        },
+        .vshufb => {
+            inst.data.bin.a = replaceId(map, inst.data.bin.a);
+            inst.data.bin.b = replaceId(map, inst.data.bin.b);
+        },
         .select => {
             inst.data.select.cond = replaceId(map, inst.data.select.cond);
             inst.data.select.t = replaceId(map, inst.data.select.t);
