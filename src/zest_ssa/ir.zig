@@ -385,6 +385,8 @@ pub const Opcode = enum(u8) {
     vfma, // packed FMA `(a * b) + c` (f32/f64, single rounding)
     vcmp, // lane-wise compare -> all-1s / all-0s mask vector
     vselect, // lane-wise blend `mask ? t : f` (each mask lane MUST be all-1s or all-0s, e.g. from `vcmp`, so bitwise SSE2 fallback `(t & mask) | (~mask & f)` is sound)
+    vmovemask, // extract MSB of each byte lane of v128/v256 into low 16/32 bits of i32 (`[v]pmovmskb`)
+    vshufb, // in-lane 16-byte lookup/zero shuffle of v128/v256 (`[v]pshufb`)
 
     // Comparisons & select
     icmp,
@@ -861,6 +863,7 @@ pub const Func = struct {
             .ctz,
             .popcnt,
             .bswap,
+            .vmovemask,
             .fneg,
             .fabs,
             .fsqrt,
@@ -938,6 +941,10 @@ pub const Func = struct {
                 try cb(ctx, inst.data.vselect.mask);
                 try cb(ctx, inst.data.vselect.t);
                 try cb(ctx, inst.data.vselect.f);
+            },
+            .vshufb => {
+                try cb(ctx, inst.data.bin.a);
+                try cb(ctx, inst.data.bin.b);
             },
             .select => {
                 try cb(ctx, inst.data.select.cond);

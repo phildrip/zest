@@ -262,6 +262,8 @@ fn memKind(inst: *const ir.Inst) MemKind {
         .vfma,
         .vcmp,
         .vselect,
+        .vmovemask,
+        .vshufb,
         .undef,
         .stack_addr,
         .sym_addr,

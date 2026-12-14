@@ -1046,6 +1046,8 @@ fn isHoistablePureOp(inst: *const Inst) bool {
         .vfma,
         .vcmp,
         .vselect,
+        .vmovemask,
+        .vshufb,
         => true,
         else => false,
     };
@@ -2943,6 +2945,15 @@ fn remapClonedInst(
             p.data.vselect.mask = mapInst(inst_map, p.data.vselect.mask);
             p.data.vselect.t = mapInst(inst_map, p.data.vselect.t);
             p.data.vselect.f = mapInst(inst_map, p.data.vselect.f);
+        },
+        .vmovemask => {
+            const p = func.instPtr(new_iid);
+            p.data.un.a = mapInst(inst_map, p.data.un.a);
+        },
+        .vshufb => {
+            const p = func.instPtr(new_iid);
+            p.data.bin.a = mapInst(inst_map, p.data.bin.a);
+            p.data.bin.b = mapInst(inst_map, p.data.bin.b);
         },
         .select => {
             const p = func.instPtr(new_iid);

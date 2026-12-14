@@ -1188,6 +1188,16 @@ const Emitter = struct {
                 const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
                 try self.asmRRR(.{ ._, .andn }, xtarget.gpReg(regs[0], bs), xtarget.gpReg(regs[1], bs), xtarget.gpReg(regs[2], bs));
             },
+            .blsr, .blsi, .blsmsk => {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                const tag: Mir.Inst.FixedTag = switch (xop) {
+                    .blsr => .{ ._r, .bls },
+                    .blsi => .{ ._i, .bls },
+                    .blsmsk => .{ ._msk, .bls },
+                    else => unreachable,
+                };
+                try self.asmRR(tag, xtarget.gpReg(regs[0], bs), xtarget.gpReg(regs[1], bs));
+            },
             .gp_alu_mem, .gp_alu_sib => {
                 const am = self.isel_res.gp_alu_mem_ops.items[inst.payload];
                 const bs = am.mem.byte_size;
@@ -1295,6 +1305,16 @@ const Emitter = struct {
                 const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
                 try self.asmRRI_u(.{ ._rx, .ro }, xtarget.gpReg(regs[0], bs), xtarget.gpReg(regs[1], bs), inst.payload);
             },
+            .shlx, .shrx, .sarx => {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                const tag: Mir.Inst.FixedTag = switch (xop) {
+                    .shlx => .{ ._lx, .sh },
+                    .shrx => .{ ._rx, .sh },
+                    .sarx => .{ ._rx, .sa },
+                    else => unreachable,
+                };
+                try self.asmRRR(tag, xtarget.gpReg(regs[0], bs), xtarget.gpReg(regs[1], bs), xtarget.gpReg(regs[2], bs));
+            },
             .shl_cl, .shr_cl, .sar_cl, .rol_cl, .ror_cl => {
                 const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
                 const tag: Mir.Inst.FixedTag = switch (xop) {
@@ -1342,9 +1362,38 @@ const Emitter = struct {
                 const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
                 try self.asmRR(.{ ._, .lzcnt }, xtarget.gpReg(regs[0], bs), xtarget.gpReg(regs[1], bs));
             },
+            .clz_bsr => {
+                // Baseline x86_64 branchless CLZ:
+                //   bsr dst, src           ; dst = highest set bit (0..W-1), ZF = (src == 0)
+                //   mov r10d, 2*W-1        ; 63 (i32) or 127 (i64); does NOT modify ZF
+                //   cmove dst, r10         ; if src == 0, dst = 63 / 127
+                //   xor dst, W-1           ; 0..W-1 -> W-1..0, and (2*W-1)^(W-1) == W
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                const dst_r = xtarget.gpReg(regs[0], bs);
+                const src_r = xtarget.gpReg(regs[1], bs);
+                const zero_sentinel: u32 = if (bs == 8) 127 else 63;
+                const xor_mask: u32 = if (bs == 8) 63 else 31;
+                try self.asmRR(.{ ._r, .bs }, dst_r, src_r);
+                try self.asmRI_u(.{ ._, .mov }, .r10d, zero_sentinel);
+                try self.asmCmovcc(.e, dst_r, if (bs == 8) .r10 else .r10d);
+                try self.asmRI_u(.{ ._, .xor }, dst_r, xor_mask);
+            },
             .ctz => {
                 const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
                 try self.asmRR(.{ ._, .tzcnt }, xtarget.gpReg(regs[0], bs), xtarget.gpReg(regs[1], bs));
+            },
+            .ctz_bsf => {
+                // Baseline x86_64 branchless CTZ:
+                //   bsf dst, src           ; dst = lowest set bit (0..W-1), ZF = (src == 0)
+                //   mov r10d, W            ; 32 (i32) or 64 (i64); does NOT modify ZF
+                //   cmove dst, r10         ; if src == 0, dst = W
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                const dst_r = xtarget.gpReg(regs[0], bs);
+                const src_r = xtarget.gpReg(regs[1], bs);
+                const width_bits: u32 = if (bs == 8) 64 else 32;
+                try self.asmRR(.{ ._f, .bs }, dst_r, src_r);
+                try self.asmRI_u(.{ ._, .mov }, .r10d, width_bits);
+                try self.asmCmovcc(.e, dst_r, if (bs == 8) .r10 else .r10d);
             },
             .popcnt => {
                 const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
@@ -2239,6 +2288,28 @@ const Emitter = struct {
                     try self.asmRR(.{ .p_, .andn }, .xmm15, f_x);
                     try self.asmRR(.{ .p_, .@"and" }, dst_x, mask_x);
                     try self.asmRR(.{ .p_, .@"or" }, dst_x, .xmm15);
+                }
+            },
+            .vmovemask => {
+                const src_bs = vfunc.vregInfo(ops[1].vreg).byte_size;
+                const dst32 = xtarget.gpReg(regs[0], 4);
+                if (src_bs == 32 or self.has_avx) {
+                    try self.asmRR(.{ .vp_b, .movmsk }, dst32, xtarget.fpRegWidth(regs[1], src_bs));
+                } else {
+                    try self.asmRR(.{ .p_b, .movmsk }, dst32, xtarget.fpReg(regs[1]));
+                }
+            },
+            .vshufb => {
+                const bs = vfunc.vregInfo(ops[0].vreg).byte_size;
+                if (bs == 32 or self.has_avx) {
+                    try self.asmRRR(
+                        .{ .vp_b, .shuf },
+                        xtarget.fpRegWidth(regs[0], bs),
+                        xtarget.fpRegWidth(regs[1], bs),
+                        xtarget.fpRegWidth(regs[2], bs),
+                    );
+                } else {
+                    try self.asmRR(.{ .p_b, .shuf }, xtarget.fpReg(regs[0]), xtarget.fpReg(regs[2]));
                 }
             },
             .icmp => {
@@ -3202,5 +3273,138 @@ test "emit_mir: EmitResult.total_stack_bytes on frameless leaf vs framed functio
             8 + 8 + emit_res.saved_gp_bytes + emit_res.sub_rsp_bytes + emit_res.call_stack_bytes + emit_res.dynamic_align_pad_bytes + emit_res.transient_push_bytes,
             emit_res.total_stack_bytes,
         );
+    }
+}
+
+test "zest-ahp: emitMir encodes BMI2 shlx/shrx/sarx/rorx, BMI1 blsr/blsi/blsmsk, clz/ctz baseline fallbacks, and AVX2/SSE2 vmovemask/vshufb" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const cfg_mod = @import("../../cfg.zig");
+
+    // 1. Modern ISA: BMI2 shlx/shrx/sarx/rorx + BMI1 blsr/blsi/blsmsk + lzcnt/tzcnt/popcnt + AVX2 vpshufb/vpmovmskb
+    {
+        var f = ir.Func.init("emit_modern_isa", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i64);
+        const cnt = try f.addBlockParam(gpa, bb0, .i64);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        const c7 = try f.addIconst(gpa, bb0, .i64, 7);
+        const s1 = try f.appendInst(gpa, bb0, .shl, .i64, .{ .bin = .{ .a = x, .b = cnt } });
+        const s2 = try f.appendInst(gpa, bb0, .shr_u, .i64, .{ .bin = .{ .a = s1, .b = cnt } });
+        const s3 = try f.appendInst(gpa, bb0, .shr_s, .i64, .{ .bin = .{ .a = s2, .b = cnt } });
+        const r = try f.appendInst(gpa, bb0, .rotl, .i64, .{ .bin = .{ .a = s3, .b = c7 } });
+        const rm1 = try f.appendInst(gpa, bb0, .sub, .i64, .{ .bin = .{ .a = r, .b = c1 } });
+        const b1 = try f.appendInst(gpa, bb0, .bit_and, .i64, .{ .bin = .{ .a = r, .b = rm1 } });
+        const rn = try f.appendInst(gpa, bb0, .neg, .i64, .{ .un = .{ .a = r } });
+        const b2 = try f.appendInst(gpa, bb0, .bit_and, .i64, .{ .bin = .{ .a = r, .b = rn } });
+        const b3 = try f.appendInst(gpa, bb0, .bit_xor, .i64, .{ .bin = .{ .a = r, .b = rm1 } });
+        const lz = try f.appendInst(gpa, bb0, .clz, .i64, .{ .un = .{ .a = b1 } });
+        const tz = try f.appendInst(gpa, bb0, .ctz, .i64, .{ .un = .{ .a = b2 } });
+        const pc = try f.appendInst(gpa, bb0, .popcnt, .i64, .{ .un = .{ .a = b3 } });
+
+        const v1 = try f.appendInst(gpa, bb0, .load, .v256, .{ .load = .{ .ptr = p, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+        const v2 = try f.appendInst(gpa, bb0, .load, .v256, .{ .load = .{ .ptr = p, .off = 32, .flags = ir.MemFlags.fromAlign(1) } });
+        const sh = try f.appendInst(gpa, bb0, .vshufb, .v256, .{ .bin = .{ .a = v1, .b = v2 } });
+        const mm = try f.appendInst(gpa, bb0, .vmovemask, .i32, .{ .un = .{ .a = sh } });
+        const mm64 = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = mm } });
+
+        const a1 = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = lz, .b = tz } });
+        const a2 = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = a1, .b = pc } });
+        const out = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = a2, .b = mm64 } });
+        _ = try f.addRet(gpa, bb0, &.{out});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{
+            .has_lzcnt = true,
+            .has_bmi = true,
+            .has_bmi2 = true,
+            .has_popcnt = true,
+            .has_ssse3 = true,
+            .has_sse4_1 = true,
+            .has_avx = true,
+            .has_avx2 = true,
+        });
+        defer isel_res.deinit(gpa);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, true, true, false, false);
+        defer emit_res.mir.deinit(gpa);
+
+        var saw_shlx = false;
+        var saw_shrx = false;
+        var saw_sarx = false;
+        var saw_rorx = false;
+        var saw_blsr = false;
+        var saw_blsi = false;
+        var saw_blsmsk = false;
+        var saw_lzcnt = false;
+        var saw_tzcnt = false;
+        var saw_popcnt = false;
+        var saw_vpshufb = false;
+        var saw_vpmovmskb = false;
+        for (emit_res.mir.instructions.items(.tag), emit_res.mir.instructions.items(.ops), emit_res.mir.instructions.items(.data)) |tag, ops, data| {
+            if (tag == .sh and ops == .rrr and data.rrr.fixes == ._lx) saw_shlx = true;
+            if (tag == .sh and ops == .rrr and data.rrr.fixes == ._rx) saw_shrx = true;
+            if (tag == .sa and ops == .rrr and data.rrr.fixes == ._rx) saw_sarx = true;
+            if (tag == .ro and ops == .rri_u and data.rri.fixes == ._rx) saw_rorx = true;
+            if (tag == .bls and ops == .rr and data.rr.fixes == ._r) saw_blsr = true;
+            if (tag == .bls and ops == .rr and data.rr.fixes == ._i) saw_blsi = true;
+            if (tag == .bls and ops == .rr and data.rr.fixes == ._msk) saw_blsmsk = true;
+            if (tag == .lzcnt) saw_lzcnt = true;
+            if (tag == .tzcnt) saw_tzcnt = true;
+            if (tag == .popcnt) saw_popcnt = true;
+            if (tag == .shuf and ops == .rrr and data.rrr.fixes == .vp_b) saw_vpshufb = true;
+            if (tag == .movmsk and ops == .rr and data.rr.fixes == .vp_b) saw_vpmovmskb = true;
+        }
+        try testing.expect(saw_shlx and saw_shrx and saw_sarx and saw_rorx);
+        try testing.expect(saw_blsr and saw_blsi and saw_blsmsk);
+        try testing.expect(saw_lzcnt and saw_tzcnt and saw_popcnt);
+        try testing.expect(saw_vpshufb and saw_vpmovmskb);
+    }
+
+    // 2. Baseline x86_64 fallback: `clz_bsr` (`bsr` + `cmove` + `xor`), `ctz_bsf` (`bsf` + `cmove`),
+    //    and SSE2 `pmovmskb` (`p_b_rr`).
+    {
+        var f = ir.Func.init("emit_baseline_isa", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i32);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+
+        const lz = try f.appendInst(gpa, bb0, .clz, .i32, .{ .un = .{ .a = x } });
+        const tz = try f.appendInst(gpa, bb0, .ctz, .i32, .{ .un = .{ .a = x } });
+        const v1 = try f.appendInst(gpa, bb0, .load, .v128, .{ .load = .{ .ptr = p, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+        const mm = try f.appendInst(gpa, bb0, .vmovemask, .i32, .{ .un = .{ .a = v1 } });
+        const s1 = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = lz, .b = tz } });
+        const out = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = s1, .b = mm } });
+        _ = try f.addRet(gpa, bb0, &.{out});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, false);
+        defer emit_res.mir.deinit(gpa);
+
+        var saw_bsr = false;
+        var saw_bsf = false;
+        var saw_pmovmskb = false;
+        for (emit_res.mir.instructions.items(.tag), emit_res.mir.instructions.items(.ops), emit_res.mir.instructions.items(.data)) |tag, ops, data| {
+            if (tag == .bs and ops == .rr and data.rr.fixes == ._r) saw_bsr = true;
+            if (tag == .bs and ops == .rr and data.rr.fixes == ._f) saw_bsf = true;
+            if (tag == .movmsk and ops == .rr and data.rr.fixes == .p_b) saw_pmovmskb = true;
+            try testing.expect(tag != .lzcnt and tag != .tzcnt);
+        }
+        try testing.expect(saw_bsr and saw_bsf and saw_pmovmskb);
     }
 }

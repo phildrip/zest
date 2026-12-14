@@ -52,7 +52,13 @@ pub const X86Op = enum(u16) {
     lea_scale, // def0 = use0 + use0*scale (payload = 2/4/8 for *3/*5/*9)
     imul_imm, // def0 = use0 * imm32 (32/64-bit, payload -> imms64)
     rorx_imm, // BMI2 3-addr rotate right: def0 = rotr(use0, payload) (32/64-bit)
+    shlx, // BMI2 3-addr flag-free logical shift left: def0 = use0 << use1 (32/64-bit, any count reg)
+    shrx, // BMI2 3-addr flag-free logical shift right: def0 = use0 >>u use1 (32/64-bit, any count reg)
+    sarx, // BMI2 3-addr flag-free arithmetic shift right: def0 = use0 >>s use1 (32/64-bit, any count reg)
     andn, // BMI1 3-addr bit-clear: def0 = (~use0) & use1 (32/64-bit)
+    blsr, // BMI1 2-addr non-destructive reset lowest set bit: def0 = use0 & (use0 - 1) (32/64-bit)
+    blsi, // BMI1 2-addr non-destructive extract lowest set bit: def0 = use0 & (-use0) (32/64-bit)
+    blsmsk, // BMI1 2-addr non-destructive mask up to lowest set bit: def0 = use0 ^ (use0 - 1) (32/64-bit)
     gp_alu_mem, // def0(tied to use0) = alu(use0, [use1 + disp] or [rbp - slot + disp])
     gp_alu_sib, // def0(tied to use0) = alu(use0, [use1 + use2*scale + disp])
 
@@ -82,8 +88,10 @@ pub const X86Op = enum(u16) {
     bit_not,
     bool_not, // xor r8, 1
     bswap,
-    clz,
-    ctz,
+    clz, // ABM/LZCNT: def0 = lzcnt(use0) (32/64-bit)
+    clz_bsr, // Baseline x86_64 fallback: bsr + cmove(63/127) + xor(31/63) (32/64-bit)
+    ctz, // BMI1: def0 = tzcnt(use0) (32/64-bit)
+    ctz_bsf, // Baseline x86_64 fallback: bsf + cmove(32/64) (32/64-bit)
     popcnt,
 
     // Fixed-reg division/remainder/wide-mul
@@ -133,6 +141,8 @@ pub const X86Op = enum(u16) {
     vfma, // def0(tied to use0=a) = a * b + c (vfmadd132ps/pd)
     vcmp, // def0(vec mask) = cmp(use0, use1)
     vselect, // def0(vec) = blend(mask=use0, t=use1, f=use2)
+    vmovemask, // def0(gp i32) = [v]pmovmskb(use0(vec)) (SSE2/AVX v128, AVX2 v256)
+    vshufb, // def0(vec) = [v]pshufb(use0(vec), use1(vec)) (SSSE3/AVX v128, AVX2 v256)
 
     // Comparisons & select
     icmp, // def0(i1) = cmp(use0, use1)
@@ -226,6 +236,7 @@ pub const IselOptions = struct {
     has_bmi: bool = false,
     has_bmi2: bool = false,
     has_popcnt: bool = false,
+    has_ssse3: bool = false,
     has_sse4_1: bool = false,
     has_avx: bool = false,
     has_avx2: bool = false,
@@ -665,8 +676,9 @@ pub fn select(
                 .sub => false,
                 else => continue,
             };
-            // Let BMI1 `andn` handle `(~x) & y` rather than fusing a load into `and`.
-            if (matchAndn(func, inst, opts) != null) continue;
+            // Let BMI1 `blsr`/`blsi`/`blsmsk` and `andn` handle bit-manipulation idioms
+            // rather than fusing a load into `and`/`xor`.
+            if (matchBmi1Bls(func, inst, opts) != null or matchAndn(func, inst, opts) != null) continue;
             const bs = scalarByteSize(inst.ty) orelse continue;
             // If `b` already folds as an immediate, keep immediate encoding.
             if (constI32Func(func, inst.data.bin.b, bs) != null) continue;
@@ -821,6 +833,8 @@ pub fn select(
                         try dh.mark(other);
                         const ld = func.instConst(fused_ld);
                         try dh.markAddr(func, ld.data.load.ptr, ld.data.load.off);
+                    } else if (matchBmi1Bls(func, inst, opts)) |bls| {
+                        try dh.mark(bls.src);
                     } else if (matchAndn(func, inst, opts)) |an| {
                         try dh.mark(an.not_src);
                         try dh.mark(an.other);
@@ -1044,6 +1058,78 @@ fn swapICmpCond(c: ICmpCond) ICmpCond {
         .sgt => .slt,
         .sge => .sle,
     };
+}
+
+/// Matches `x - 1` or `x + (-1)` (wrapping at `ty` width, 32 or 64 bits) and returns `x`.
+/// Used by `matchBmi1Bls` for BMI1 `blsr` (`x & (x - 1)`) and `blsmsk` (`x ^ (x - 1)`).
+fn matchSubOne(func: *const Func, id: InstId, ty: ScalarType) ?InstId {
+    const inst = func.instConst(id);
+    if (inst.ty != ty) return null;
+    const mask: u64 = if (ty == .i64) std.math.maxInt(u64) else std.math.maxInt(u32);
+    if (inst.op == .sub) {
+        const b = func.instConst(inst.data.bin.b);
+        if (b.op == .iconst and (b.data.imm64 & mask) == 1) return inst.data.bin.a;
+    } else if (inst.op == .add) {
+        const b = func.instConst(inst.data.bin.b);
+        if (b.op == .iconst and (b.data.imm64 & mask) == mask) return inst.data.bin.a;
+        const a = func.instConst(inst.data.bin.a);
+        if (a.op == .iconst and (a.data.imm64 & mask) == mask) return inst.data.bin.b;
+    }
+    return null;
+}
+
+/// Matches `-x` (`neg(x)` or `sub(0, x)`) at `ty` width and returns `x`.
+/// Used by `matchBmi1Bls` for BMI1 `blsi` (`x & -x`).
+fn matchNeg(func: *const Func, id: InstId, ty: ScalarType) ?InstId {
+    const inst = func.instConst(id);
+    if (inst.ty != ty) return null;
+    if (inst.op == .neg) return inst.data.un.a;
+    if (inst.op == .sub) {
+        const mask: u64 = if (ty == .i64) std.math.maxInt(u64) else std.math.maxInt(u32);
+        const a = func.instConst(inst.data.bin.a);
+        if (a.op == .iconst and (a.data.imm64 & mask) == 0) return inst.data.bin.b;
+    }
+    return null;
+}
+
+/// Matches BMI1 lowest-set-bit idioms on 32/64-bit `bit_and` / `bit_xor` when BMI1 is enabled:
+///   - `blsr`:   `x & (x - 1)` or `(x - 1) & x` (reset lowest set bit)
+///   - `blsi`:   `x & (-x)`    or `(-x) & x`    (extract lowest set isolated bit)
+///   - `blsmsk`: `x ^ (x - 1)` or `(x - 1) ^ x` (mask up to lowest set bit)
+///
+/// Why safe across blocks: `src` is already a direct operand of `inst`, so it is guaranteed
+/// to dominate `inst`, and `DemandHelper` automatically dead-eliminates single-use `sub`/`neg`.
+fn matchBmi1Bls(func: *const Func, inst: *const ir.Inst, opts: IselOptions) ?struct { op: X86Op, src: InstId } {
+    if (!opts.has_bmi) return null;
+    if (inst.ty != .i32 and inst.ty != .i64) return null;
+    const a = inst.data.bin.a;
+    const b = inst.data.bin.b;
+    switch (inst.op) {
+        .bit_and => {
+            if (matchSubOne(func, b, inst.ty)) |x| {
+                if (x == a) return .{ .op = .blsr, .src = a };
+            }
+            if (matchSubOne(func, a, inst.ty)) |x| {
+                if (x == b) return .{ .op = .blsr, .src = b };
+            }
+            if (matchNeg(func, b, inst.ty)) |x| {
+                if (x == a) return .{ .op = .blsi, .src = a };
+            }
+            if (matchNeg(func, a, inst.ty)) |x| {
+                if (x == b) return .{ .op = .blsi, .src = b };
+            }
+        },
+        .bit_xor => {
+            if (matchSubOne(func, b, inst.ty)) |x| {
+                if (x == a) return .{ .op = .blsmsk, .src = a };
+            }
+            if (matchSubOne(func, a, inst.ty)) |x| {
+                if (x == b) return .{ .op = .blsmsk, .src = b };
+            }
+        },
+        else => {},
+    }
+    return null;
 }
 
 /// Matches BMI1 `andn` (`(~not_src) & other`) on 32/64-bit `bit_and` when BMI1 is enabled.
@@ -1636,6 +1722,33 @@ const Ctx = struct {
                     .{ .vreg = f_v, .kind = .use },
                 }, .{ .payload = @backingInt(vs.elem) });
             },
+            .vmovemask => {
+                const src_ty = self.func.instConst(inst.data.un.a).ty;
+                if (src_ty == .v256 and !self.opts.has_avx2) return error.Unsupported;
+                const dst = self.vregOf(iid);
+                const src_v = self.vregOf(inst.data.un.a);
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.vmovemask), &.{
+                    .{ .vreg = dst, .kind = .def },
+                    .{ .vreg = src_v, .kind = .use },
+                }, .{});
+            },
+            .vshufb => {
+                if (inst.ty == .v256) {
+                    if (!self.opts.has_avx2) return error.Unsupported;
+                } else {
+                    if (!self.opts.has_ssse3 and !self.opts.has_avx) return error.Unsupported;
+                }
+                const use_vex = inst.ty == .v256 or self.opts.has_avx;
+                const dst = self.vregOf(iid);
+                const a_v = self.vregOf(inst.data.bin.a);
+                const b_v = self.vregOf(inst.data.bin.b);
+                const def_c: mach.RegConstraint = if (use_vex) .any else .{ .tied = 1 };
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.vshufb), &.{
+                    .{ .vreg = dst, .kind = .def, .constraint = def_c },
+                    .{ .vreg = a_v, .kind = .use },
+                    .{ .vreg = b_v, .kind = .use },
+                }, .{});
+            },
             .undef => {
                 const dst = self.vregOf(iid);
                 if (inst.ty.isVector()) {
@@ -1884,7 +1997,16 @@ const Ctx = struct {
                     return;
                 }
 
-                // 2. BMI1 3-address `andn dst, not_src, other` for `(~x) & y`.
+                // 2. BMI1 2-address non-destructive `blsr`/`blsi`/`blsmsk` for lowest-set-bit idioms.
+                if (matchBmi1Bls(self.func, inst, self.opts)) |bls| {
+                    _ = try vf.appendInst(self.gpa, mb, @backingInt(bls.op), &.{
+                        .{ .vreg = dst, .kind = .def },
+                        .{ .vreg = self.vregOf(bls.src), .kind = .use },
+                    }, .{});
+                    return;
+                }
+
+                // 3. BMI1 3-address `andn dst, not_src, other` for `(~x) & y`.
                 if (matchAndn(self.func, inst, self.opts)) |an| {
                     _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.andn), &.{
                         .{ .vreg = dst, .kind = .def },
@@ -2049,6 +2171,22 @@ const Ctx = struct {
                     }, .{ .payload = shift_amt });
                 } else {
                     const b_v = self.vregOf(inst.data.bin.b);
+                    if (self.opts.has_bmi2 and (inst.op == .shl or inst.op == .shr_u or inst.op == .shr_s) and (inst.ty == .i32 or inst.ty == .i64)) {
+                        // BMI2 3-address non-destructive flag-free variable shift:
+                        // shift count can live in ANY GP register (no `rcx` pinning!).
+                        const op: X86Op = switch (inst.op) {
+                            .shl => .shlx,
+                            .shr_u => .shrx,
+                            .shr_s => .sarx,
+                            else => unreachable,
+                        };
+                        _ = try vf.appendInst(self.gpa, mb, @backingInt(op), &.{
+                            .{ .vreg = dst, .kind = .def },
+                            .{ .vreg = a_v, .kind = .use },
+                            .{ .vreg = b_v, .kind = .use },
+                        }, .{});
+                        return;
+                    }
                     const op: X86Op = switch (inst.op) {
                         .shl => .shl_cl,
                         .shr_u => .shr_cl,
@@ -2100,21 +2238,21 @@ const Ctx = struct {
                 }, .{});
             },
             .clz => {
-                if (!self.opts.has_lzcnt) return error.Unsupported;
                 if (inst.ty != .i32 and inst.ty != .i64) return error.Unsupported;
                 const dst = self.vregOf(iid);
                 const a_v = self.vregOf(inst.data.un.a);
-                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.clz), &.{
+                const op: X86Op = if (self.opts.has_lzcnt) .clz else .clz_bsr;
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(op), &.{
                     .{ .vreg = dst, .kind = .def },
                     .{ .vreg = a_v, .kind = .use },
                 }, .{});
             },
             .ctz => {
-                if (!self.opts.has_bmi) return error.Unsupported;
                 if (inst.ty != .i32 and inst.ty != .i64) return error.Unsupported;
                 const dst = self.vregOf(iid);
                 const a_v = self.vregOf(inst.data.un.a);
-                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.ctz), &.{
+                const op: X86Op = if (self.opts.has_bmi) .ctz else .ctz_bsf;
+                _ = try vf.appendInst(self.gpa, mb, @backingInt(op), &.{
                     .{ .vreg = dst, .kind = .def },
                     .{ .vreg = a_v, .kind = .use },
                 }, .{});
@@ -3338,5 +3476,248 @@ test "zest-ok9 Neon #3/#4: volatile vload_ext blocks GP ALU fusion and v256 vcmp
             }
         }
         try testing.expect(saw_vcmp and saw_vselect);
+    }
+}
+
+test "zest-ahp: x86_64 isel selects BMI2 shlx/shrx/sarx/rorx, BMI1 blsr/blsi/blsmsk, ABM clz/ctz fallbacks, and AVX2 vmovemask/vshufb" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    // 1. BMI2 variable shifts (`shlx`/`shrx`/`sarx`) on 32/64-bit vs baseline `sh*_cl`, plus `i16` fallback.
+    {
+        var f = Func.init("bmi2_var_shifts", .{});
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const x64 = try f.addBlockParam(gpa, bb0, .i64);
+        const cnt64 = try f.addBlockParam(gpa, bb0, .i64);
+        const x32 = try f.addBlockParam(gpa, bb0, .i32);
+        const cnt32 = try f.addBlockParam(gpa, bb0, .i32);
+        const x16 = try f.addBlockParam(gpa, bb0, .i16);
+        const cnt16 = try f.addBlockParam(gpa, bb0, .i16);
+
+        const l64 = try f.appendInst(gpa, bb0, .shl, .i64, .{ .bin = .{ .a = x64, .b = cnt64 } });
+        const ru64 = try f.appendInst(gpa, bb0, .shr_u, .i64, .{ .bin = .{ .a = l64, .b = cnt64 } });
+        const rs64 = try f.appendInst(gpa, bb0, .shr_s, .i64, .{ .bin = .{ .a = ru64, .b = cnt64 } });
+
+        const l32 = try f.appendInst(gpa, bb0, .shl, .i32, .{ .bin = .{ .a = x32, .b = cnt32 } });
+        const ru32 = try f.appendInst(gpa, bb0, .shr_u, .i32, .{ .bin = .{ .a = l32, .b = cnt32 } });
+        const rs32 = try f.appendInst(gpa, bb0, .shr_s, .i32, .{ .bin = .{ .a = ru32, .b = cnt32 } });
+
+        const l16 = try f.appendInst(gpa, bb0, .shl, .i16, .{ .bin = .{ .a = x16, .b = cnt16 } });
+        const z32 = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = rs32 } });
+        const z16 = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = l16 } });
+        const s1 = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = rs64, .b = z32 } });
+        const s2 = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = s1, .b = z16 } });
+        _ = try f.addRet(gpa, bb0, &.{s2});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+
+        // BMI2 enabled: 2x shlx, 2x shrx, 2x sarx (all non-tied, non-rcx), and 1x shl_cl for i16!
+        var bmi2 = try select(gpa, &f, &cfg, .{ .has_bmi2 = true });
+        defer bmi2.deinit(gpa);
+        var n_shlx: usize = 0;
+        var n_shrx: usize = 0;
+        var n_sarx: usize = 0;
+        var n_cl: usize = 0;
+        for (bmi2.vfunc.insts.items) |vi| {
+            const xop: X86Op = @fromBackingInt(@intCast(vi.arch_op));
+            const ops = bmi2.vfunc.operands.items[vi.operands.start .. vi.operands.start + vi.operands.len];
+            switch (xop) {
+                .shlx, .shrx, .sarx => {
+                    if (xop == .shlx) n_shlx += 1;
+                    if (xop == .shrx) n_shrx += 1;
+                    if (xop == .sarx) n_sarx += 1;
+                    try testing.expectEqual(mach.RegConstraint.any, ops[0].constraint);
+                    try testing.expectEqual(mach.RegConstraint.any, ops[2].constraint);
+                },
+                .shl_cl, .shr_cl, .sar_cl => n_cl += 1,
+                else => {},
+            }
+        }
+        try testing.expectEqual(@as(usize, 2), n_shlx);
+        try testing.expectEqual(@as(usize, 2), n_shrx);
+        try testing.expectEqual(@as(usize, 2), n_sarx);
+        try testing.expectEqual(@as(usize, 1), n_cl);
+
+        // Baseline: 0 shlx/shrx/sarx, 7x *_cl.
+        var base = try select(gpa, &f, &cfg, .{ .has_bmi2 = false });
+        defer base.deinit(gpa);
+        var base_bmi2: usize = 0;
+        var base_cl: usize = 0;
+        for (base.vfunc.insts.items) |vi| {
+            const xop: X86Op = @fromBackingInt(@intCast(vi.arch_op));
+            switch (xop) {
+                .shlx, .shrx, .sarx => base_bmi2 += 1,
+                .shl_cl, .shr_cl, .sar_cl => base_cl += 1,
+                else => {},
+            }
+        }
+        try testing.expectEqual(@as(usize, 0), base_bmi2);
+        try testing.expectEqual(@as(usize, 7), base_cl);
+    }
+
+    // 2. BMI1 `blsr`, `blsi`, `blsmsk` on 32/64-bit (both `sub(x,1)`/`add(x,-1)` and `neg(x)`/`sub(0,x)`),
+    //    verifying dead-elimination of single-use inner ops and clean baseline fallback.
+    {
+        var f = Func.init("bmi1_bls_idioms", .{});
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const x64 = try f.addBlockParam(gpa, bb0, .i64);
+        const x32 = try f.addBlockParam(gpa, bb0, .i32);
+
+        const c1_64 = try f.addIconst(gpa, bb0, .i64, 1);
+        const cm1_32 = try f.addIconst(gpa, bb0, .i32, 0xffff_ffff);
+        const c0_32 = try f.addIconst(gpa, bb0, .i32, 0);
+
+        const xm1_64 = try f.appendInst(gpa, bb0, .sub, .i64, .{ .bin = .{ .a = x64, .b = c1_64 } });
+        const blsr_64 = try f.appendInst(gpa, bb0, .bit_and, .i64, .{ .bin = .{ .a = x64, .b = xm1_64 } });
+        const neg_64 = try f.appendInst(gpa, bb0, .neg, .i64, .{ .un = .{ .a = x64 } });
+        const blsi_64 = try f.appendInst(gpa, bb0, .bit_and, .i64, .{ .bin = .{ .a = neg_64, .b = x64 } });
+        const blsmsk_64 = try f.appendInst(gpa, bb0, .bit_xor, .i64, .{ .bin = .{ .a = xm1_64, .b = x64 } });
+
+        const xm1_32 = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = x32, .b = cm1_32 } });
+        const blsr_32 = try f.appendInst(gpa, bb0, .bit_and, .i32, .{ .bin = .{ .a = xm1_32, .b = x32 } });
+        const neg_32 = try f.appendInst(gpa, bb0, .sub, .i32, .{ .bin = .{ .a = c0_32, .b = x32 } });
+        const blsi_32 = try f.appendInst(gpa, bb0, .bit_and, .i32, .{ .bin = .{ .a = x32, .b = neg_32 } });
+        const blsmsk_32 = try f.appendInst(gpa, bb0, .bit_xor, .i32, .{ .bin = .{ .a = x32, .b = xm1_32 } });
+
+        const t32_1 = try f.appendInst(gpa, bb0, .bit_or, .i32, .{ .bin = .{ .a = blsr_32, .b = blsi_32 } });
+        const t32_2 = try f.appendInst(gpa, bb0, .bit_or, .i32, .{ .bin = .{ .a = t32_1, .b = blsmsk_32 } });
+        const t32_z = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = t32_2 } });
+        const t64_1 = try f.appendInst(gpa, bb0, .bit_or, .i64, .{ .bin = .{ .a = blsr_64, .b = blsi_64 } });
+        const t64_2 = try f.appendInst(gpa, bb0, .bit_or, .i64, .{ .bin = .{ .a = t64_1, .b = blsmsk_64 } });
+        const out = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = t64_2, .b = t32_z } });
+        _ = try f.addRet(gpa, bb0, &.{out});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+
+        var bmi = try select(gpa, &f, &cfg, .{ .has_bmi = true });
+        defer bmi.deinit(gpa);
+        var n_blsr: usize = 0;
+        var n_blsi: usize = 0;
+        var n_blsmsk: usize = 0;
+        var n_neg: usize = 0;
+        var n_sub: usize = 0;
+        for (bmi.vfunc.insts.items) |vi| {
+            const xop: X86Op = @fromBackingInt(@intCast(vi.arch_op));
+            switch (xop) {
+                .blsr => n_blsr += 1,
+                .blsi => n_blsi += 1,
+                .blsmsk => n_blsmsk += 1,
+                .neg => n_neg += 1,
+                .sub, .sub_imm => n_sub += 1,
+                else => {},
+            }
+        }
+        try testing.expectEqual(@as(usize, 2), n_blsr);
+        try testing.expectEqual(@as(usize, 2), n_blsi);
+        try testing.expectEqual(@as(usize, 2), n_blsmsk);
+        // Every `sub`/`neg` was only consumed by blsr/blsi/blsmsk -> dead-eliminated!
+        try testing.expectEqual(@as(usize, 0), n_neg);
+        try testing.expectEqual(@as(usize, 0), n_sub);
+
+        var base = try select(gpa, &f, &cfg, .{ .has_bmi = false });
+        defer base.deinit(gpa);
+        for (base.vfunc.insts.items) |vi| {
+            const xop: X86Op = @fromBackingInt(@intCast(vi.arch_op));
+            try testing.expect(xop != .blsr and xop != .blsi and xop != .blsmsk);
+        }
+    }
+
+    // 3. ABM/BMI1 `clz` & `ctz` native vs baseline `clz_bsr` / `ctz_bsf` fallback.
+    {
+        var f = Func.init("clz_ctz_fallback", .{});
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i64);
+        const a = try f.appendInst(gpa, bb0, .clz, .i64, .{ .un = .{ .a = x } });
+        const b = try f.appendInst(gpa, bb0, .ctz, .i64, .{ .un = .{ .a = x } });
+        const s = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = a, .b = b } });
+        _ = try f.addRet(gpa, bb0, &.{s});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+
+        var modern = try select(gpa, &f, &cfg, .{ .has_lzcnt = true, .has_bmi = true });
+        defer modern.deinit(gpa);
+        var saw_clz = false;
+        var saw_ctz = false;
+        for (modern.vfunc.insts.items) |vi| {
+            const xop: X86Op = @fromBackingInt(@intCast(vi.arch_op));
+            if (xop == .clz) saw_clz = true;
+            if (xop == .ctz) saw_ctz = true;
+        }
+        try testing.expect(saw_clz and saw_ctz);
+
+        var base = try select(gpa, &f, &cfg, .{ .has_lzcnt = false, .has_bmi = false });
+        defer base.deinit(gpa);
+        var saw_bsr = false;
+        var saw_bsf = false;
+        for (base.vfunc.insts.items) |vi| {
+            const xop: X86Op = @fromBackingInt(@intCast(vi.arch_op));
+            if (xop == .clz_bsr) saw_bsr = true;
+            if (xop == .ctz_bsf) saw_bsf = true;
+        }
+        try testing.expect(saw_bsr and saw_bsf);
+    }
+
+    // 4. AVX2 / SSSE3 / SSE2 `vmovemask` and `vshufb` feature gating.
+    {
+        var f = Func.init("avx2_movemask_shufb", .{});
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const v1 = try f.appendInst(gpa, bb0, .load, .v256, .{ .load = .{ .ptr = p, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+        const v2 = try f.appendInst(gpa, bb0, .load, .v256, .{ .load = .{ .ptr = p, .off = 32, .flags = ir.MemFlags.fromAlign(1) } });
+        const sh = try f.appendInst(gpa, bb0, .vshufb, .v256, .{ .bin = .{ .a = v1, .b = v2 } });
+        const mm = try f.appendInst(gpa, bb0, .vmovemask, .i32, .{ .un = .{ .a = sh } });
+        _ = try f.addRet(gpa, bb0, &.{mm});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+
+        try testing.expectError(error.Unsupported, select(gpa, &f, &cfg, .{ .has_avx2 = false }));
+        var avx2 = try select(gpa, &f, &cfg, .{ .has_avx = true, .has_avx2 = true });
+        defer avx2.deinit(gpa);
+        var saw_shufb = false;
+        var saw_mm = false;
+        for (avx2.vfunc.insts.items) |vi| {
+            const xop: X86Op = @fromBackingInt(@intCast(vi.arch_op));
+            if (xop == .vshufb) saw_shufb = true;
+            if (xop == .vmovemask) saw_mm = true;
+        }
+        try testing.expect(saw_shufb and saw_mm);
+    }
+    {
+        var f = Func.init("ssse3_v128_shufb", .{});
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const v1 = try f.appendInst(gpa, bb0, .load, .v128, .{ .load = .{ .ptr = p, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+        const v2 = try f.appendInst(gpa, bb0, .load, .v128, .{ .load = .{ .ptr = p, .off = 16, .flags = ir.MemFlags.fromAlign(1) } });
+        const sh = try f.appendInst(gpa, bb0, .vshufb, .v128, .{ .bin = .{ .a = v1, .b = v2 } });
+        const mm = try f.appendInst(gpa, bb0, .vmovemask, .i32, .{ .un = .{ .a = sh } });
+        _ = try f.addRet(gpa, bb0, &.{mm});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+
+        try testing.expectError(error.Unsupported, select(gpa, &f, &cfg, .{ .has_ssse3 = false, .has_avx = false }));
+        var ssse3 = try select(gpa, &f, &cfg, .{ .has_ssse3 = true, .has_avx = false });
+        defer ssse3.deinit(gpa);
+        for (ssse3.vfunc.insts.items) |vi| {
+            const xop: X86Op = @fromBackingInt(@intCast(vi.arch_op));
+            if (xop == .vshufb) {
+                const ops = ssse3.vfunc.operands.items[vi.operands.start .. vi.operands.start + vi.operands.len];
+                try testing.expectEqual(mach.RegConstraint{ .tied = 1 }, ops[0].constraint);
+            }
+        }
     }
 }

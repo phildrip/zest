@@ -61,7 +61,7 @@ pub const CACHE_SUBDIR = "zest_ssa_v1";
 pub const CACHE_MAGIC: [8]u8 = "ZESTSSA1".*;
 /// Bump whenever ZestSSA optimization passes, isel, regalloc, emit_mir, or the wire
 /// format changes in a way that alters emitted MIR for the same lowered `ir.Func`.
-pub const CACHE_FORMAT_VERSION: u32 = 1;
+pub const CACHE_FORMAT_VERSION: u32 = 2;
 pub const HEADER_SIZE: usize = 64;
 pub const INST_DATA_WIRE_SIZE: usize = 8;
 pub const SYM_PATCH_WIRE_SIZE: usize = 12;
@@ -77,6 +77,7 @@ pub const IselFlags = struct {
     has_bmi: bool,
     has_bmi2: bool,
     has_popcnt: bool,
+    has_ssse3: bool,
     has_sse4_1: bool,
     has_avx: bool,
     has_avx2: bool,
@@ -110,7 +111,7 @@ pub const CacheConfig = struct {
 comptime {
     // Guard against silently omitting newly added VecConfig or IselFlags fields from computeKey.
     assert(@typeInfo(vec_loop.VecConfig).@"struct".field_names.len == 9);
-    assert(@typeInfo(IselFlags).@"struct".field_names.len == 10);
+    assert(@typeInfo(IselFlags).@"struct".field_names.len == 11);
 }
 
 /// Bidirectional mapping between the current compilation's raw `Nav.Index` integers and
@@ -244,6 +245,7 @@ pub fn computeKey(
     hashBool(&h, config.isel_opts.has_bmi);
     hashBool(&h, config.isel_opts.has_bmi2);
     hashBool(&h, config.isel_opts.has_popcnt);
+    hashBool(&h, config.isel_opts.has_ssse3);
     hashBool(&h, config.isel_opts.has_sse4_1);
     hashBool(&h, config.isel_opts.has_avx);
     hashBool(&h, config.isel_opts.has_avx2);
@@ -445,6 +447,13 @@ pub fn computeKey(
                 hashU32(&h, @backingInt(inst.data.vselect.mask));
                 hashU32(&h, @backingInt(inst.data.vselect.t));
                 hashU32(&h, @backingInt(inst.data.vselect.f));
+            },
+            .vmovemask => {
+                hashU32(&h, @backingInt(inst.data.un.a));
+            },
+            .vshufb => {
+                hashU32(&h, @backingInt(inst.data.bin.a));
+                hashU32(&h, @backingInt(inst.data.bin.b));
             },
             .icmp => {
                 hashU8(&h, @backingInt(inst.data.icmp.cond));
