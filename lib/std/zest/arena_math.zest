@@ -1,0 +1,143 @@
+//! Pure Core Zest (`.zest`) bump-allocation arithmetic and chunk growth policy
+//! for `std.zest.Arena`.
+//!
+//! Why: Isolating alignment rounding, overflow-checked cursor bumping, total-size
+//! multiplication, and geometric chunk growth inside a 100% Core `.zest` module
+//! ensures the `-fzest` static safety checker verifies every integer boundary
+//! with zero raw pointers and zero unsafe escape hatches.
+//!
+//! How:
+//! - All arithmetic uses `@addWithOverflow` / `@mulWithOverflow` and returns
+//!   optional results (`?usize` / `?BumpResult`) instead of wrapping or panicking.
+//! - Chunk growth doubles from `default_chunk_size` (4096 bytes) while always
+//!   satisfying `min_needed` for oversized single allocations.
+
+inline fn assert(ok: bool) void {
+    if (!ok) unreachable;
+}
+
+/// Default initial payload capacity in bytes for the first dynamically grown chunk.
+pub const default_chunk_size: usize = 4096;
+
+/// Snapshot of `std.zest.Arena` memory utilization.
+pub const ArenaStats = struct {
+    /// Total live bytes handed out since initialization or the most recent `reset()`.
+    bytes_used: usize,
+    /// Total usable payload capacity across all currently retained chunks.
+    capacity: usize,
+    /// Number of currently retained backing chunks.
+    chunk_count: usize,
+};
+
+/// Result of a successful bump allocation inside a single chunk.
+pub const BumpResult = struct {
+    /// Aligned starting byte offset of the allocation within the chunk.
+    aligned_offset: usize,
+    /// Updated cursor offset after advancing past the allocation (`<= chunk_len`).
+    new_offset: usize,
+};
+
+/// Returns `true` iff `n` is a non-zero power of two.
+pub fn isPowerOfTwo(n: usize) bool {
+    return n != 0 and (n & (n - 1)) == 0;
+}
+
+/// Rounds `offset` upward to the nearest multiple of `alignment`, returning
+/// `null` on `usize` overflow. `alignment` must be a non-zero power of two.
+pub fn alignForwardChecked(offset: usize, alignment: usize) ?usize {
+    assert(isPowerOfTwo(alignment));
+    const mask = alignment - 1;
+    const sum = @addWithOverflow(offset, mask);
+    if (sum[1] != 0) return null;
+    return sum[0] & ~mask;
+}
+
+/// Attempts to bump `offset` within a chunk of length `chunk_len` for an
+/// allocation of `size` bytes aligned to `alignment`.
+///
+/// Returns `null` if the aligned range would overflow `usize` or exceed `chunk_len`.
+pub fn tryBump(offset: usize, chunk_len: usize, size: usize, alignment: usize) ?BumpResult {
+    assert(offset <= chunk_len);
+    assert(isPowerOfTwo(alignment));
+    const aligned = alignForwardChecked(offset, alignment) orelse return null;
+    const end = @addWithOverflow(aligned, size);
+    if (end[1] != 0) return null;
+    if (end[0] > chunk_len) return null;
+    return .{
+        .aligned_offset = aligned,
+        .new_offset = end[0],
+    };
+}
+
+/// Computes `count * elem_size` with overflow checking, returning `null` on overflow.
+pub fn checkedTotalBytes(count: usize, elem_size: usize) ?usize {
+    const prod = @mulWithOverflow(count, elem_size);
+    if (prod[1] != 0) return null;
+    return prod[0];
+}
+
+/// Computes the payload size in bytes for the next chunk given the previous
+/// chunk's payload capacity `current_cap` and the minimum required allocation
+/// size `min_needed`.
+///
+/// Uses 2x geometric growth starting from `default_chunk_size`, clamped to
+/// `min_needed` for oversized allocations and returning `null` only if
+/// `min_needed` cannot be satisfied (currently always succeeds for valid `usize`).
+pub fn nextChunkSize(current_cap: usize, min_needed: usize) ?usize {
+    const max_usize: usize = ~@as(usize, 0);
+    const grown: usize = if (current_cap == 0)
+        default_chunk_size
+    else blk: {
+        const doubled = @mulWithOverflow(current_cap, 2);
+        break :blk if (doubled[1] != 0) max_usize else doubled[0];
+    };
+    const base = if (grown < default_chunk_size) default_chunk_size else grown;
+    return if (min_needed > base) min_needed else base;
+}
+
+test "arena_math core: alignment, bump, checked multiply, and geometric growth" {
+    const max_usize: usize = ~@as(usize, 0);
+
+    assert(!isPowerOfTwo(0));
+    assert(isPowerOfTwo(1));
+    assert(isPowerOfTwo(8));
+    assert(!isPowerOfTwo(6));
+    assert(isPowerOfTwo(4096));
+
+    assert(alignForwardChecked(0, 1).? == 0);
+    assert(alignForwardChecked(0, 16).? == 0);
+    assert(alignForwardChecked(1, 16).? == 16);
+    assert(alignForwardChecked(16, 16).? == 16);
+    assert(alignForwardChecked(17, 16).? == 32);
+    assert(alignForwardChecked(max_usize, 1).? == max_usize);
+    assert(alignForwardChecked(max_usize, 2) == null);
+    assert(alignForwardChecked(max_usize - 7, 16) == null);
+
+    const b1 = tryBump(0, 64, 5, 1).?;
+    assert(b1.aligned_offset == 0 and b1.new_offset == 5);
+    const b2 = tryBump(b1.new_offset, 64, 16, 8).?;
+    assert(b2.aligned_offset == 8 and b2.new_offset == 24);
+    const b3 = tryBump(24, 64, 40, 8).?;
+    assert(b3.aligned_offset == 24 and b3.new_offset == 64);
+    assert(tryBump(64, 64, 1, 1) == null);
+    assert(tryBump(60, 64, 8, 8) == null);
+    assert(tryBump(10, 64, max_usize, 1) == null);
+
+    assert(checkedTotalBytes(0, 8).? == 0);
+    assert(checkedTotalBytes(16, 4).? == 64);
+    assert(checkedTotalBytes(max_usize, 2) == null);
+
+    assert(nextChunkSize(0, 16).? == default_chunk_size);
+    assert(nextChunkSize(0, 10_000).? == 10_000);
+    assert(nextChunkSize(4096, 16).? == 8192);
+    assert(nextChunkSize(4096, 20_000).? == 20_000);
+    assert(nextChunkSize(128, 16).? == default_chunk_size);
+    assert(nextChunkSize(max_usize, 64).? == max_usize);
+
+    const st: ArenaStats = .{
+        .bytes_used = 128,
+        .capacity = 4096,
+        .chunk_count = 1,
+    };
+    assert(st.bytes_used == 128 and st.capacity == 4096 and st.chunk_count == 1);
+}

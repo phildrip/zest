@@ -48,6 +48,7 @@ fn isKnownOwnerStruct(ty: Type, zcu: *Zcu) bool {
     if (ZestCommon.isStdZestSimIo(ty, zcu)) return true;
     if (ZestCommon.isStdZestUring(ty, zcu)) return true;
     if (ZestCommon.isStdZestProvidedPacket(ty, zcu)) return true;
+    if (ZestCommon.isStdZestArena(ty, zcu)) return true;
     return false;
 }
 
@@ -338,6 +339,7 @@ fn isDirectHeapOwnerType(ty: Type, zcu: *Zcu) bool {
         ZestCommon.isStdZestSimIo(u, zcu) or
         ZestCommon.isStdZestUring(u, zcu) or
         ZestCommon.isStdZestProvidedPacket(u, zcu) or
+        ZestCommon.isStdZestArena(u, zcu) or
         ZestCommon.isHashMapStruct(u, zcu);
 }
 
@@ -489,6 +491,7 @@ fn isContainerSafeOwnerTypeRec(ty: Type, zcu: *Zcu, stack: *[32]InternPool.Index
                 ZestCommon.isStdZestSimIo(u, zcu) or
                 ZestCommon.isStdZestUring(u, zcu) or
                 ZestCommon.isStdZestProvidedPacket(u, zcu) or
+                ZestCommon.isStdZestArena(u, zcu) or
                 ZestCommon.isArenaAllocatorType(u, zcu) or
                 ZestCommon.isIoWriterAllocatingType(u, zcu) or
                 isStdZestScope(u, zcu) or
@@ -1991,6 +1994,16 @@ const PlaceStep = union(enum) {
     /// Still overlaps the whole container for borrow/deinit exclusivity, while distinguishing
     /// heap-interior elements from directly-tracked local stack `OwnerKey` slots.
     heap_deref,
+    /// Disjoint bump-allocated region minted by a single `std.zest.Arena` allocation
+    /// call (`create`/`alloc`/`dupe`/`dupeZ`/`allocBytes`), keyed by the AIR call
+    /// instruction index. Distinct allocation calls do not overlap each other, while
+    /// every allocation overlaps the whole `Arena` (so `reset()`/`deinit()` conflict
+    /// with any live arena borrow) and overlaps itself (catching `swap(a, a)` aliasing).
+    arena_alloc: u32,
+    /// Read-only metadata query on `std.zest.Arena` (`bytesUsed`/`capacity`/
+    /// `chunkCount`/`stats`). Disjoint from `.arena_alloc(_)`, while still overlapping
+    /// whole-place `Arena` borrows (`reset`/`deinit`/`*Arena`).
+    arena_meta,
 
     const Range = struct { start: u64, end: ?u64 };
 
@@ -2063,6 +2076,15 @@ const Place = struct {
                 },
                 .slice_ptr => switch (sb) {
                     .slice_len => return false,
+                    else => {},
+                },
+                .arena_alloc => |ia| switch (sb) {
+                    .arena_alloc => |ib| if (ia != ib) return false,
+                    .arena_meta => return false,
+                    else => {},
+                },
+                .arena_meta => switch (sb) {
+                    .arena_alloc => return false,
                     else => {},
                 },
                 else => {},
@@ -3862,7 +3884,9 @@ const CoreChecker = struct {
         for (self.active_borrows.items) |b| {
             if (pos > b.expires_at) continue;
             if (b.named_borrow) |bname| {
-                if (access.root.eql(b.place.root) and access.len == 0 and b.place.len == 0 and
+                const is_arena_sub_access = access.len == 1 and
+                    (access.steps[0] == .arena_alloc or access.steps[0] == .arena_meta);
+                if (access.root.eql(b.place.root) and (access.len == 0 or is_arena_sub_access) and b.place.len == 0 and
                     self.locStartsWithIdent(bname))
                 {
                     const mentions_orig = if (b.place.root == .alloc and self.cur_dbg != null) blk_m: {
@@ -4130,7 +4154,34 @@ const CoreChecker = struct {
             ZestCommon.fqnMatchesPrefix(fqn, "Io.Writer.Allocating.") or
             ZestCommon.fqnMatchesPrefix(fqn, "zest.Box(") or
             ZestCommon.fqnMatchesPrefix(fqn, "zest.OwnedSlice(") or
-            isSlotMapMethodFqn(fqn);
+            isSlotMapMethodFqn(fqn) or
+            isStdZestArenaMethodFqn(fqn);
+    }
+
+    /// Returns true if `fqn` is a method declared inside `std.zest.Arena`.
+    fn isStdZestArenaMethodFqn(fqn: []const u8) bool {
+        return ZestCommon.fqnMatchesPrefix(fqn, "zest.arena.Arena.") or
+            ZestCommon.fqnMatchesPrefix(fqn, "zest.Arena.");
+    }
+
+    /// Returns true if `fqn`/`name` is a bump-allocation method on `std.zest.Arena`
+    /// returning a disjoint scope-bound borrow tied to `self`.
+    fn isStdZestArenaAllocCall(is_std: bool, fqn: []const u8, name: []const u8) bool {
+        if (!is_std or !isStdZestArenaMethodFqn(fqn)) return false;
+        return std.mem.eql(u8, name, "create") or
+            std.mem.eql(u8, name, "alloc") or
+            std.mem.eql(u8, name, "dupe") or
+            std.mem.eql(u8, name, "dupeZ") or
+            std.mem.eql(u8, name, "allocBytes");
+    }
+
+    /// Returns true if `fqn`/`name` is a read-only metadata query on `std.zest.Arena`.
+    fn isStdZestArenaMetaCall(is_std: bool, fqn: []const u8, name: []const u8) bool {
+        if (!is_std or !isStdZestArenaMethodFqn(fqn)) return false;
+        return std.mem.eql(u8, name, "bytesUsed") or
+            std.mem.eql(u8, name, "capacity") or
+            std.mem.eql(u8, name, "chunkCount") or
+            std.mem.eql(u8, name, "stats");
     }
 
     /// Returns true if `fqn` is a method declared inside `std.zest.SlotMap(T)`.
@@ -4439,7 +4490,8 @@ const CoreChecker = struct {
                 }
                 if (ZestCommon.isStdZestProvidedPacket(ty, self.zcu) or
                     ZestCommon.isAnyFutureType(ty, self.zcu) or
-                    ZestCommon.isStdZestSlotMapTwoMut(ty, self.zcu))
+                    ZestCommon.isStdZestSlotMapTwoMut(ty, self.zcu) or
+                    (ZestCommon.isStdZestArena(ty, self.zcu) and !ZestCommon.isStdModNav(self.zcu, self.owner_nav)))
                 {
                     return self.fail("zest.core.type_wall: direct struct-literal construction of '{f}' is forbidden in Core Zest", .{ty.fmt(self.zcu)});
                 }
@@ -4742,7 +4794,7 @@ const CoreChecker = struct {
                     break;
                 },
                 .opt_payload, .err_payload => {},
-                .heap_deref => {
+                .heap_deref, .arena_alloc, .arena_meta => {
                     out.is_indirect = true;
                     break;
                 },
@@ -4762,7 +4814,7 @@ const CoreChecker = struct {
         if (pl.root == .param or pl.truncated) return true;
         for (pl.steps[0..pl.len]) |step| {
             switch (step) {
-                .heap_deref, .slice_ptr, .slice_range, .elem_dyn => return true,
+                .heap_deref, .arena_alloc, .arena_meta, .slice_ptr, .slice_range, .elem_dyn => return true,
                 else => {},
             }
         }
@@ -4943,7 +4995,7 @@ const CoreChecker = struct {
                         return null;
                     }
                 },
-                .mal_col, .slice_len, .slice_ptr => return null,
+                .mal_col, .slice_len, .slice_ptr, .arena_alloc, .arena_meta => return null,
             }
         }
         return cur_ty;
@@ -6741,6 +6793,11 @@ const CoreChecker = struct {
         }
         if (isSimIoMethod(fqn, name, "deinit")) return true;
         if (isUringMethod(fqn, name, "deinit")) return true;
+        if (isStdZestArenaMethodFqn(fqn) and
+            (std.mem.eql(u8, name, "deinit") or std.mem.eql(u8, name, "reset")))
+        {
+            return true;
+        }
         return false;
     }
 
@@ -6832,6 +6889,21 @@ const CoreChecker = struct {
 
                 if (!isSafeStdHeapCall(fqn, callee_name)) {
                     return self.fail("zest.core.raw_alloc: raw heap call '{s}' is forbidden in Core Zest (use std.zest.Box, std.zest.OwnedSlice, std.ArrayList, std.zest.Pool, or ArenaAllocator)", .{fqn});
+                }
+
+                if (isStdZestArenaMethodFqn(fqn)) {
+                    if (std.mem.eql(u8, callee_name, "allocator")) {
+                        return self.fail("zest.core.raw_alloc: std.zest.Arena.allocator() is forbidden in Core Zest (use create/alloc/dupe/dupeZ/allocBytes for scope-bound borrows)", .{});
+                    }
+                    if (isStdZestArenaAllocCall(is_std, fqn, callee_name)) {
+                        const ret_u_ptr = ZestCommon.unwrapOptAndErr(ret_ty, self.zcu);
+                        if (!ZestCommon.isPoisonOrNone(ret_u_ptr) and ret_u_ptr.zigTypeTag(self.zcu) == .pointer) {
+                            const elem_ty = ret_u_ptr.childType(self.zcu);
+                            if (classifyType(elem_ty, self.zcu) != .value) {
+                                return self.fail("zest.core.type_wall: std.zest.Arena.{s} requires a Value element type, got '{f}'", .{ callee_name, elem_ty.fmt(self.zcu) });
+                            }
+                        }
+                    }
                 }
 
                 const is_safe_zest_owner_alloc_fn =
@@ -7639,6 +7711,8 @@ const CoreChecker = struct {
         const is_from_array_list = isOwnedSliceFromArrayListCall(is_std, fqn, callee_name);
         const is_zest_replace = isZestReplaceCall(is_std, fqn, callee_name);
         const is_heap_deref_borrow = isHeapDerefBorrowCall(is_std, fqn, callee_name);
+        const is_zest_arena_alloc = isStdZestArenaAllocCall(is_std, fqn, callee_name);
+        const is_zest_arena_meta = isStdZestArenaMetaCall(is_std, fqn, callee_name);
 
         // Interprocedural scope/group capture tracking: any non-spawning, non-joining call
         // receiving a Scope/TaskGroup/Io.Group/Future (directly or inside a composite arg)
@@ -7914,7 +7988,13 @@ const CoreChecker = struct {
                         ap.is_mut = false;
                     }
                 }
-                if (ai == 0 and mal_col != null) {
+                if (ai == 0 and is_zest_arena_alloc) {
+                    _ = ap.push(.{ .arena_alloc = @backingInt(inst) });
+                    ap.is_mut = true;
+                } else if (ai == 0 and is_zest_arena_meta) {
+                    _ = ap.push(.arena_meta);
+                    ap.is_mut = false;
+                } else if (ai == 0 and mal_col != null) {
                     _ = ap.push(.{ .mal_col = mal_col.? });
                     const param_readonly = ap.root == .param and !(self.param_is_mut.get(ap.root.param) orelse true);
                     if (ret_ty.zigTypeTag(self.zcu) == .pointer and !ret_ty.ptrInfo(self.zcu).flags.is_const and !param_readonly) {
@@ -7988,6 +8068,11 @@ const CoreChecker = struct {
                             return self.fail("zest.core.const_interior_mut: cannot pass *const view/owner to mutating call '{s}'", .{callee_name});
                         }
                         var backing = sp;
+                        if (ai == 0 and is_zest_arena_alloc) {
+                            _ = backing.push(.{ .arena_alloc = @backingInt(inst) });
+                        } else if (ai == 0 and is_zest_arena_meta) {
+                            _ = backing.push(.arena_meta);
+                        }
                         const orig_holder = sp.holder orelse arg_slot;
                         // If `arg` was loaded/cast out of `arg_slot`, it is a borrow
                         // descendant of `orig_holder`; use `arg` as the access holder so
@@ -8015,6 +8100,11 @@ const CoreChecker = struct {
                                 return self.fail("zest.core.const_interior_mut: cannot pass *const view/owner to mutating call '{s}'", .{callee_name});
                             }
                             var backing = ap;
+                            if (ai == 0 and is_zest_arena_alloc) {
+                                _ = backing.push(.{ .arena_alloc = @backingInt(inst) });
+                            } else if (ai == 0 and is_zest_arena_meta) {
+                                _ = backing.push(.arena_meta);
+                            }
                             const orig_holder = ap.holder orelse arg_slot;
                             backing.holder = if (arg.toIndex()) |ai_inst|
                                 (if (self.isBorrowDescendant(ai_inst, orig_holder)) ai_inst else orig_holder)
@@ -8379,14 +8469,16 @@ const CoreChecker = struct {
                         bty;
                     break :blk_rv ZestCommon.isIoReaderType(bbase, self.zcu) or ZestCommon.fqnMatchesPrefix(fqn, "Io.Reader.");
                 };
-                if (self.resolveAllocRoot(borrow_arg)) |arg0_slot| {
-                    if (!self.slot_places.contains(arg0_slot) or self.countBorrowsForHolder(arg0_slot) > 1) {
-                        try self.copyBorrowsToHolder(arg0_slot, inst);
+                if (!is_zest_arena_alloc) {
+                    if (self.resolveAllocRoot(borrow_arg)) |arg0_slot| {
+                        if (!self.slot_places.contains(arg0_slot) or self.countBorrowsForHolder(arg0_slot) > 1) {
+                            try self.copyBorrowsToHolder(arg0_slot, inst);
+                        }
+                        try self.copyAltPlacesToInst(arg0_slot, inst);
                     }
-                    try self.copyAltPlacesToInst(arg0_slot, inst);
-                }
-                if (borrow_arg.toIndex()) |a0i| {
-                    try self.copyAltPlacesToInst(a0i, inst);
+                    if (borrow_arg.toIndex()) |a0i| {
+                        try self.copyAltPlacesToInst(a0i, inst);
+                    }
                 }
                 var arg0_origins: std.ArrayListUnmanaged(Place) = .empty;
                 defer arg0_origins.deinit(self.zcu.gpa);
@@ -8428,6 +8520,9 @@ const CoreChecker = struct {
                     if (mal_col) |col| _ = rp.push(.{ .mal_col = col });
                     if (is_heap_deref_borrow) {
                         if (!rp.push(.heap_deref)) rp.truncated = true;
+                    }
+                    if (is_zest_arena_alloc) {
+                        if (!rp.push(.{ .arena_alloc = @backingInt(inst) })) rp.truncated = true;
                     }
                     if (is_io_reader_buf_view) {
                         rp.readonly_view = true;
@@ -8476,7 +8571,12 @@ const CoreChecker = struct {
     }
 
     fn ensureActiveBorrowsForAltPlaces(self: *CoreChecker, inst: Air.Inst.Index) !void {
-        const eff_holder = if (self.ssa_places.get(inst)) |sp| (sp.holder orelse inst) else inst;
+        const eff_holder = if (self.ssa_places.get(inst)) |sp|
+            (sp.holder orelse inst)
+        else if (self.slot_places.get(inst)) |sp|
+            (sp.holder orelse inst)
+        else
+            inst;
         const inst_exp = self.last_use.get(inst) orelse 0;
         if (self.alt_places.get(inst)) |alts| {
             for (alts.items) |alt| {
@@ -8874,6 +8974,9 @@ const CoreChecker = struct {
                                             try self.spilled_ssas.put(self.zcu.gpa, rhs_inst.?, alloc_inst);
                                         }
                                     }
+                                    if (!is_arg_spill) {
+                                        try self.ensureActiveBorrowsForAltPlaces(alloc_inst);
+                                    }
                                     // When `src_p` unwrapped through `slot_places[orig_alloc]`, also
                                     // record active borrows on `bp` and every copied `alt_place` of
                                     // `orig_alloc` onto `unwrapped_holder` (even when `transferred`
@@ -8966,7 +9069,7 @@ const CoreChecker = struct {
                                                     break;
                                                 },
                                                 .opt_payload, .err_payload => {},
-                                                .slice_len, .slice_ptr, .mal_col, .heap_deref => {
+                                                .slice_len, .slice_ptr, .mal_col, .heap_deref, .arena_alloc, .arena_meta => {
                                                     has_dyn_or_trunc = true;
                                                     break;
                                                 },
@@ -9932,6 +10035,7 @@ const CoreChecker = struct {
                                 try self.borrow_parent.put(self.zcu.gpa, inst, eui);
                             }
                             try self.copyAltPlacesToInst(eui, inst);
+                            try self.ensureActiveBorrowsForAltPlaces(inst);
                         }
                         try self.copyPendingFutureBorrows(tr.error_union, inst);
                         var try_ao: std.ArrayListUnmanaged(Place) = .empty;
@@ -9972,6 +10076,7 @@ const CoreChecker = struct {
                                 try self.borrow_parent.put(self.zcu.gpa, inst, eui);
                             }
                             try self.copyAltPlacesToInst(eui, inst);
+                            try self.ensureActiveBorrowsForAltPlaces(inst);
                         }
                     }
                 },
@@ -10305,7 +10410,8 @@ const CoreChecker = struct {
                             ZestCommon.isStdZestProvidedPacket(ty, self.zcu) or
                             ZestCommon.isAnyFutureType(ty, self.zcu) or
                             ((ZestCommon.isStdZestSlotMap(ty, self.zcu) or
-                                ZestCommon.isStdZestSlotMapTwoMut(ty, self.zcu)) and
+                                ZestCommon.isStdZestSlotMapTwoMut(ty, self.zcu) or
+                                ZestCommon.isStdZestArena(ty, self.zcu)) and
                                 !ZestCommon.isStdModNav(self.zcu, self.owner_nav)))
                         {
                             return self.fail("zest.core.type_wall: direct struct-literal construction of '{f}' is forbidden in Core Zest", .{ty.fmt(self.zcu)});
@@ -10505,6 +10611,7 @@ const CoreChecker = struct {
                                 try self.borrow_parent.put(self.zcu.gpa, inst, oi);
                             }
                             try self.copyAltPlacesToInst(oi, inst);
+                            try self.ensureActiveBorrowsForAltPlaces(inst);
                         }
                         try self.copyPendingFutureBorrows(op, inst);
                         var op_ao: std.ArrayListUnmanaged(Place) = .empty;
@@ -10531,6 +10638,7 @@ const CoreChecker = struct {
                                 try self.borrow_parent.put(self.zcu.gpa, inst, oi);
                             }
                             try self.copyAltPlacesToInst(oi, inst);
+                            try self.ensureActiveBorrowsForAltPlaces(inst);
                         }
                         try self.copyPendingFutureBorrows(op, inst);
                         var op_ao: std.ArrayListUnmanaged(Place) = .empty;
@@ -10628,6 +10736,9 @@ const CoreChecker = struct {
                             }
                             if (ZestCommon.isStdZestSlotMap(struct_ty, self.zcu) and !ZestCommon.isStdModNav(self.zcu, self.owner_nav)) {
                                 return self.fail("zest.core.type_wall: direct field access on '{f}' is forbidden in Core Zest (use insert/remove/get/getMut/getTwoMut/contains/count/nextHandle)", .{struct_ty.fmt(self.zcu)});
+                            }
+                            if (ZestCommon.isStdZestArena(struct_ty, self.zcu) and !ZestCommon.isStdModNav(self.zcu, self.owner_nav)) {
+                                return self.fail("zest.core.type_wall: direct field access on std.zest.Arena is forbidden in Core Zest (use create/alloc/dupe/dupeZ/allocBytes/reset/deinit)", .{});
                             }
                             if (ZestCommon.isStdZestSlotMapTwoMut(struct_ty, self.zcu) and
                                 !ZestCommon.isStdModNav(self.zcu, self.owner_nav) and
@@ -10833,6 +10944,9 @@ const CoreChecker = struct {
                         }
                         if (ZestCommon.isStdZestSlotMap(struct_ty, self.zcu) and !ZestCommon.isStdModNav(self.zcu, self.owner_nav)) {
                             return self.fail("zest.core.type_wall: direct field access on '{f}' is forbidden in Core Zest (use insert/remove/get/getMut/getTwoMut/contains/count/nextHandle)", .{struct_ty.fmt(self.zcu)});
+                        }
+                        if (ZestCommon.isStdZestArena(struct_ty, self.zcu) and !ZestCommon.isStdModNav(self.zcu, self.owner_nav)) {
+                            return self.fail("zest.core.type_wall: direct field access on std.zest.Arena is forbidden in Core Zest (use create/alloc/dupe/dupeZ/allocBytes/reset/deinit)", .{});
                         }
                         if (ZestCommon.isStdZestSimIo(struct_ty, self.zcu)) {
                             return self.fail("zest.core.type_wall: direct field access on std.zest.SimIo is forbidden in Core Zest", .{});

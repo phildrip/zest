@@ -1,0 +1,185 @@
+// EXPECT-OK
+// CHECKS: 8
+// CORE-ONLY
+// PASS: 0
+// DESC: Positive Core Zest tests for std.zest.Arena scope-bound borrows (8 cases)
+
+const std = @import("std");
+
+fn swapFirstBytes(a: []u8, b: []u8) void {
+    if (a.len == 0 or b.len == 0) return;
+    const tmp = a[0];
+    a[0] = b[0];
+    b[0] = tmp;
+}
+
+fn makeGreeting(arena: *std.zest.Arena, name: []const u8) std.mem.Allocator.Error![]u8 {
+    return arena.dupe(u8, name);
+}
+
+fn makeArena(alloc: std.mem.Allocator) std.zest.Arena {
+    return std.zest.Arena.init(alloc);
+}
+
+const case_pos_arena_basic_coexisting = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var arena = std.zest.Arena.init(alloc);
+        defer arena.deinit();
+
+        const a = arena.dupe(u8, "hello") catch return;
+        const b = arena.dupe(u8, "world") catch return;
+        const c = arena.alloc(u32, 4) catch return;
+        const p = arena.create(u64, 42) catch return;
+        const z = arena.dupeZ(u8, "abc") catch return;
+        const raw = arena.allocBytes(16) catch return;
+
+        a[0] = 'H';
+        b[0] = 'W';
+        c[0] = 100;
+        p.* += 1;
+        z[0] = 'A';
+        raw[0] = 7;
+
+        swapFirstBytes(a, b);
+        std.mem.doNotOptimizeAway(arena.bytesUsed());
+        std.mem.doNotOptimizeAway(arena.capacity());
+        std.mem.doNotOptimizeAway(arena.chunkCount());
+        std.mem.doNotOptimizeAway(arena.stats());
+        std.mem.doNotOptimizeAway(a[0]);
+        std.mem.doNotOptimizeAway(b[0]);
+        std.mem.doNotOptimizeAway(c[0]);
+        std.mem.doNotOptimizeAway(p.*);
+        std.mem.doNotOptimizeAway(z[0]);
+        std.mem.doNotOptimizeAway(raw[0]);
+
+        // All prior arena borrows have ended; reset() is now legal.
+        arena.reset();
+
+        const after = arena.dupe(u8, "reused") catch return;
+        after[0] = 'R';
+        std.mem.doNotOptimizeAway(after[0]);
+    }
+};
+
+const case_pos_arena_init_with_capacity = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var arena = std.zest.Arena.initWithCapacity(alloc, 1024) catch return;
+        defer arena.deinit();
+
+        const buf = arena.allocBytes(128) catch return;
+        buf[0] = 9;
+        std.mem.doNotOptimizeAway(buf[0]);
+    }
+};
+
+const case_pos_arena_helper_return = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var arena = std.zest.Arena.init(alloc);
+        defer arena.deinit();
+
+        const g = makeGreeting(&arena, "zest") catch return;
+        g[0] = 'Z';
+        std.mem.doNotOptimizeAway(g[0]);
+
+        arena.reset();
+        const g2 = makeGreeting(&arena, "arena") catch return;
+        std.mem.doNotOptimizeAway(g2[0]);
+    }
+};
+
+const case_pos_arena_dupe_from_self = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var arena = std.zest.Arena.init(alloc);
+        defer arena.deinit();
+
+        const a = arena.dupe(u8, "origin") catch return;
+        const b = arena.dupe(u8, a) catch return;
+        a[0] = 'O';
+        b[0] = 'C';
+        std.mem.doNotOptimizeAway(a[0]);
+        std.mem.doNotOptimizeAway(b[0]);
+    }
+};
+
+const case_pos_arena_reset_loop = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var arena = std.zest.Arena.init(alloc);
+        defer arena.deinit();
+
+        var i: usize = 0;
+        while (i < 4) : (i += 1) {
+            const tmp = arena.alloc(u32, 8) catch return;
+            tmp[0] = @intCast(i);
+            std.mem.doNotOptimizeAway(tmp[0]);
+            arena.reset();
+        }
+    }
+};
+
+const case_pos_arena_with_box_and_slot_map = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var arena = std.zest.Arena.init(alloc);
+        defer arena.deinit();
+
+        var box = std.zest.Box(u64).init(alloc, 123) catch return;
+        defer box.deinit(alloc);
+
+        var map: std.zest.SlotMap(u32) = .empty;
+        defer map.deinit(alloc);
+
+        const h = map.insert(alloc, 77) catch return;
+        const scratch = arena.dupe(u8, "request-scratch") catch return;
+        scratch[0] = 'R';
+
+        std.mem.doNotOptimizeAway(box.get().*);
+        std.mem.doNotOptimizeAway(map.contains(h));
+        std.mem.doNotOptimizeAway(scratch[0]);
+    }
+};
+
+fn allocTwoViaPtr(ap: *std.zest.Arena) std.mem.Allocator.Error!u8 {
+    const a = try ap.dupe(u8, "left");
+    const b = try ap.dupe(u8, "right");
+    swapFirstBytes(a, b);
+    std.mem.doNotOptimizeAway(ap.bytesUsed());
+    return a[0] ^ b[0];
+}
+
+const case_pos_arena_via_ptr_param = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var arena = std.zest.Arena.init(alloc);
+        defer arena.deinit();
+
+        const tag = allocTwoViaPtr(&arena) catch return;
+        std.mem.doNotOptimizeAway(tag);
+    }
+};
+
+const case_pos_arena_move_return = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var arena = makeArena(alloc);
+        defer arena.deinit();
+
+        const p = arena.create(u32, 55) catch return;
+        std.mem.doNotOptimizeAway(p.*);
+    }
+};
+
+pub fn main() void {
+    case_pos_arena_basic_coexisting.zest_entry();
+    case_pos_arena_init_with_capacity.zest_entry();
+    case_pos_arena_helper_return.zest_entry();
+    case_pos_arena_dupe_from_self.zest_entry();
+    case_pos_arena_reset_loop.zest_entry();
+    case_pos_arena_with_box_and_slot_map.zest_entry();
+    case_pos_arena_via_ptr_param.zest_entry();
+    case_pos_arena_move_return.zest_entry();
+}
