@@ -1,0 +1,367 @@
+// EXPECT-MULTI
+// CORE-ONLY
+// PASS: 0
+// DESC: Negative Core Zest tests for std.zest.Arena (24 cases)
+
+const std = @import("std");
+
+fn swapFirstBytes(a: []u8, b: []u8) void {
+    if (a.len == 0 or b.len == 0) return;
+    const tmp = a[0];
+    a[0] = b[0];
+    b[0] = tmp;
+}
+
+fn swapU64(a: *u64, b: *u64) void {
+    const tmp = a.*;
+    a.* = b.*;
+    b.* = tmp;
+}
+
+// 1. Leak Arena at function exit.
+const case_neg_arena_leak = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var arena = std.zest.Arena.init(alloc);
+        if (arena.dupe(u8, "leak")) |s| {
+            std.mem.doNotOptimizeAway(s[0]); //~ ERROR: zest.core.leak
+        } else |_| {}
+    }
+};
+
+// 2. Double-free Arena.
+const case_neg_arena_double_free = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var arena = std.zest.Arena.init(alloc);
+        arena.deinit();
+        arena.deinit(); //~ ERROR: zest.core.double_free
+    }
+};
+
+// 3. Copy Arena (affine Owner cannot be copied).
+const case_neg_arena_copy = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        const arena = std.zest.Arena.init(alloc);
+        var a1 = arena;
+        var a2 = arena; //~ ERROR: zest.core.use_after_move
+        a1.deinit();
+        a2.deinit();
+    }
+};
+
+// 4. Use Arena after deinit.
+const case_neg_arena_use_after_deinit_method = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var arena = std.zest.Arena.init(alloc);
+        arena.deinit();
+        const s = arena.dupe(u8, "dead") catch return; //~ ERROR: zest.core.use_after_move
+        std.mem.doNotOptimizeAway(s[0]);
+    }
+};
+
+// 5. Returning slice from local Arena in 0-param function (return_borrow).
+const case_neg_arena_return_borrow_slice = struct {
+    fn escapeSlice() std.mem.Allocator.Error![]u8 {
+        const alloc = std.heap.page_allocator;
+        var arena = std.zest.Arena.init(alloc);
+        defer arena.deinit();
+        return try arena.dupe(u8, "escape"); //~ ERROR: zest.core.return_borrow
+    }
+
+    pub fn zest_entry() void {
+        const s = escapeSlice() catch return;
+        std.mem.doNotOptimizeAway(s.len);
+    }
+};
+
+// 6. Returning pointer from local Arena in 0-param function (return_borrow).
+const case_neg_arena_return_borrow_ptr = struct {
+    fn escapePtr() std.mem.Allocator.Error!*u64 {
+        const alloc = std.heap.page_allocator;
+        var arena = std.zest.Arena.init(alloc);
+        defer arena.deinit();
+        return try arena.create(u64, 42); //~ ERROR: zest.core.return_borrow
+    }
+
+    pub fn zest_entry() void {
+        const p = escapePtr() catch return;
+        std.mem.doNotOptimizeAway(p.*);
+    }
+};
+
+// 7. Escaping slice from local Arena with defer deinit (caught as alias_conflict on defer).
+const case_neg_arena_dangling_return_slice = struct {
+    fn escapeSlice(input: []const u8) std.mem.Allocator.Error![]u8 {
+        const alloc = std.heap.page_allocator;
+        var arena = std.zest.Arena.init(alloc);
+        defer arena.deinit(); //~ ERROR: zest.core.alias_conflict
+        return try arena.dupe(u8, input);
+    }
+
+    pub fn zest_entry() void {
+        const s = escapeSlice("hello") catch return;
+        std.mem.doNotOptimizeAway(s.len);
+    }
+};
+
+// 8. Escaping pointer from local Arena with defer deinit (caught as alias_conflict on defer).
+const case_neg_arena_dangling_return_ptr = struct {
+    fn escapePtr(seed: *const u64) std.mem.Allocator.Error!*u64 {
+        const alloc = std.heap.page_allocator;
+        var arena = std.zest.Arena.init(alloc);
+        defer arena.deinit(); //~ ERROR: zest.core.alias_conflict
+        return try arena.create(u64, seed.*);
+    }
+
+    pub fn zest_entry() void {
+        const v: u64 = 42;
+        const p = escapePtr(&v) catch return;
+        std.mem.doNotOptimizeAway(p.*);
+    }
+};
+
+// 9. Use-after-reset of slice allocated from Arena.
+const case_neg_arena_use_after_reset_slice = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var arena = std.zest.Arena.init(alloc);
+        defer arena.deinit();
+        const s = arena.alloc(u8, 16) catch return;
+        arena.reset(); //~ ERROR: zest.core.alias_conflict
+        std.mem.doNotOptimizeAway(s[0]);
+    }
+};
+
+// 10. Use-after-reset of pointer allocated from Arena.
+const case_neg_arena_use_after_reset_ptr = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var arena = std.zest.Arena.init(alloc);
+        defer arena.deinit();
+        const p = arena.create(u64, 7) catch return;
+        arena.reset(); //~ ERROR: zest.core.alias_conflict
+        p.* = 8;
+        std.mem.doNotOptimizeAway(p.*);
+    }
+};
+
+// 11. Use-after-deinit of slice allocated from Arena.
+const case_neg_arena_use_after_deinit_slice = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var arena = std.zest.Arena.init(alloc);
+        const s = arena.dupe(u8, "stale") catch {
+            arena.deinit();
+            return;
+        };
+        arena.deinit(); //~ ERROR: zest.core.alias_conflict
+        std.mem.doNotOptimizeAway(s[0]);
+    }
+};
+
+// 12. Aliasing same arena slice `a` with `a`.
+const case_neg_arena_alias_same_slice = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var arena = std.zest.Arena.init(alloc);
+        defer arena.deinit();
+        const a = arena.dupe(u8, "same") catch return;
+        swapFirstBytes(a, a); //~ ERROR: zest.core.alias_conflict
+    }
+};
+
+// 13. Aliasing same arena pointer `p` with `p`.
+const case_neg_arena_alias_same_ptr = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var arena = std.zest.Arena.init(alloc);
+        defer arena.deinit();
+        const p = arena.create(u64, 9) catch return;
+        swapU64(p, p); //~ ERROR: zest.core.alias_conflict
+    }
+};
+
+// 14. Calling arena.allocator() in Core Zest is forbidden.
+const case_neg_arena_raw_allocator = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var arena = std.zest.Arena.init(alloc);
+        defer arena.deinit();
+        const raw = arena.allocator(); //~ ERROR: zest.core.raw_alloc
+        std.mem.doNotOptimizeAway(raw);
+    }
+};
+
+// 15. Runtime struct-literal construction of std.zest.Arena is forbidden.
+const case_neg_arena_forged_runtime = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var n: usize = 4;
+        std.mem.doNotOptimizeAway(&n);
+        var forged: std.zest.Arena = .{ //~ ERROR: zest.core.type_wall
+            .backing = alloc,
+            .offset = n,
+        };
+        forged.deinit();
+    }
+};
+
+// 16. Comptime struct-literal construction of std.zest.Arena is forbidden.
+const case_neg_arena_forged_comptime = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var forged: std.zest.Arena = .{ //~ ERROR: zest.core.type_wall
+            .backing = alloc,
+        };
+        forged.deinit();
+    }
+};
+
+// 17. Direct internal field read on std.zest.Arena is forbidden.
+const case_neg_arena_field_read = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var arena = std.zest.Arena.init(alloc);
+        defer arena.deinit();
+        const off = arena.offset; //~ ERROR: zest.core.type_wall
+        std.mem.doNotOptimizeAway(off);
+    }
+};
+
+// 18. Direct internal field mutation on std.zest.Arena is forbidden.
+const case_neg_arena_field_mut = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var arena = std.zest.Arena.init(alloc);
+        defer arena.deinit();
+        arena.offset = 0; //~ ERROR: zest.core.type_wall
+    }
+};
+
+// 19. Allocating a pointer type (*u32) inside Arena is forbidden in Core Zest.
+const case_neg_arena_alloc_ptr_type = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var arena = std.zest.Arena.init(alloc);
+        defer arena.deinit();
+        var x: u32 = 5;
+        const p = arena.create(*u32, &x) catch return; //~ ERROR: zest.core.type_wall
+        std.mem.doNotOptimizeAway(p);
+    }
+};
+
+// 20. Allocating a slice type ([]u8) inside Arena is forbidden in Core Zest.
+const case_neg_arena_alloc_slice_type = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var arena = std.zest.Arena.init(alloc);
+        defer arena.deinit();
+        const s = arena.alloc([]u8, 2) catch return; //~ ERROR: zest.core.type_wall
+        std.mem.doNotOptimizeAway(s);
+    }
+};
+
+// 21. Direct dangling_return from local Arena (returning local arena borrow instead of param).
+const case_neg_arena_direct_dangling_return = struct {
+    fn escapeDirect(out: *std.zest.Arena, input: []const u8) std.mem.Allocator.Error![]u8 {
+        _ = out;
+        const alloc = std.heap.page_allocator;
+        var local = std.zest.Arena.init(alloc);
+        const s = local.dupe(u8, input) catch |err| {
+            local.deinit();
+            return err;
+        };
+        return s; //~ ERROR: zest.core.dangling_return
+    }
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var outer = std.zest.Arena.init(alloc);
+        defer outer.deinit();
+        const s = escapeDirect(&outer, "oops") catch return;
+        std.mem.doNotOptimizeAway(s.len);
+    }
+};
+
+// 22. Use-after-reset of slice returned from a helper taking *std.zest.Arena.
+const case_neg_arena_helper_use_after_reset = struct {
+    fn allocViaHelper(a: *std.zest.Arena) std.mem.Allocator.Error![]u8 {
+        return a.dupe(u8, "from-helper");
+    }
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var arena = std.zest.Arena.init(alloc);
+        defer arena.deinit();
+        const s = allocViaHelper(&arena) catch return;
+        arena.reset(); //~ ERROR: zest.core.alias_conflict
+        std.mem.doNotOptimizeAway(s[0]);
+    }
+};
+
+// 23. Moving Arena by value while a borrow from it is still live.
+const case_neg_arena_move_while_borrowed = struct {
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var arena = std.zest.Arena.init(alloc);
+        const s = arena.dupe(u8, "pinned") catch {
+            arena.deinit();
+            return;
+        };
+        var moved = arena; //~ ERROR: zest.core.alias_conflict
+        std.mem.doNotOptimizeAway(s[0]);
+        moved.deinit();
+    }
+};
+
+// 24. Conditional borrow from arena1 or arena2 invalidated by arena2.reset().
+const case_neg_arena_conditional_reset = struct {
+    fn checkCond(arena1: *std.zest.Arena, arena2: *std.zest.Arena, cond: bool) std.mem.Allocator.Error!void {
+        const chosen = if (cond) arena1 else arena2;
+        const s = try chosen.dupe(u8, "two");
+
+        arena2.reset(); //~ ERROR: zest.core.alias_conflict
+        std.mem.doNotOptimizeAway(s[0]);
+    }
+
+    pub fn zest_entry() void {
+        const alloc = std.heap.page_allocator;
+        var cond: bool = true;
+        std.mem.doNotOptimizeAway(&cond);
+        var arena1 = std.zest.Arena.init(alloc);
+        defer arena1.deinit();
+        var arena2 = std.zest.Arena.init(alloc);
+        defer arena2.deinit();
+        checkCond(&arena1, &arena2, cond) catch return;
+    }
+};
+
+pub fn main() void {
+    case_neg_arena_leak.zest_entry();
+    case_neg_arena_double_free.zest_entry();
+    case_neg_arena_copy.zest_entry();
+    case_neg_arena_use_after_deinit_method.zest_entry();
+    case_neg_arena_return_borrow_slice.zest_entry();
+    case_neg_arena_return_borrow_ptr.zest_entry();
+    case_neg_arena_dangling_return_slice.zest_entry();
+    case_neg_arena_dangling_return_ptr.zest_entry();
+    case_neg_arena_use_after_reset_slice.zest_entry();
+    case_neg_arena_use_after_reset_ptr.zest_entry();
+    case_neg_arena_use_after_deinit_slice.zest_entry();
+    case_neg_arena_alias_same_slice.zest_entry();
+    case_neg_arena_alias_same_ptr.zest_entry();
+    case_neg_arena_raw_allocator.zest_entry();
+    case_neg_arena_forged_runtime.zest_entry();
+    case_neg_arena_forged_comptime.zest_entry();
+    case_neg_arena_field_read.zest_entry();
+    case_neg_arena_field_mut.zest_entry();
+    case_neg_arena_alloc_ptr_type.zest_entry();
+    case_neg_arena_alloc_slice_type.zest_entry();
+    case_neg_arena_direct_dangling_return.zest_entry();
+    case_neg_arena_helper_use_after_reset.zest_entry();
+    case_neg_arena_move_while_borrowed.zest_entry();
+    case_neg_arena_conditional_reset.zest_entry();
+}

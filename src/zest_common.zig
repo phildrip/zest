@@ -305,6 +305,12 @@ pub fn isStdZestProvidedPacket(ty: Type, zcu: *const Zcu) bool {
             isStructNamed(ty, zcu, "zest.Uring.ProvidedPacket"));
 }
 
+/// Returns true if `ty` is `std.zest.Arena` (scoped chunked bump allocator).
+pub fn isStdZestArena(ty: Type, zcu: *const Zcu) bool {
+    return isTypeInStdMod(ty, zcu) and
+        (isStructNamed(ty, zcu, "zest.arena.Arena") or isStructNamed(ty, zcu, "zest.Arena"));
+}
+
 /// Returns true if `ty` is `std.Io.Select(...)`.
 pub fn isIoSelectType(ty: Type, zcu: *Zcu) bool {
     const u = unwrapOptAndErr(ty, zcu);
@@ -856,7 +862,8 @@ pub fn typeCanContainScope(ty: Type, zcu: *Zcu, _: u8) bool {
                     isIoType(cur, zcu) or
                     isStdZestSimIo(cur, zcu) or
                     isStdZestUring(cur, zcu) or
-                    isStdZestProvidedPacket(cur, zcu))
+                    isStdZestProvidedPacket(cur, zcu) or
+                    isStdZestArena(cur, zcu))
                 {
                     continue;
                 }

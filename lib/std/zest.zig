@@ -62,6 +62,9 @@ pub const Handle = @import("zest/slot_map.zest").Handle;
 /// Data-oriented growable generational handle arena (`Owner` universe) with ABA protection.
 pub const SlotMap = @import("zest/slot_map_arena.zig").SlotMap;
 
+/// First-class chunked bump allocator (`Owner` universe) with scope-bound borrows in Core `.zest`.
+pub const Arena = @import("zest/arena.zig").Arena;
+
 /// Fixed-capacity, zero-allocation generational object pool indexed by `Pool(T, capacity).Handle`.
 ///
 /// Each slot stores an explicit `generation` (`0` = invalid/retired, `>= 1` = active or
@@ -959,6 +962,10 @@ fn isStdZestSlotMapType(comptime T: type) bool {
     return T == SlotMap(T.Child);
 }
 
+fn isStdZestArenaType(comptime T: type) bool {
+    return T == Arena;
+}
+
 fn isStdArrayListUnmanaged(comptime T: type) bool {
     if (@typeInfo(T) != .@"struct") return false;
     if (!@hasDecl(T, "Slice") or !@hasField(T, "items") or !@hasField(T, "capacity")) return false;
@@ -1036,6 +1043,7 @@ pub fn typeRequiresOwnedDeinit(comptime T: type) bool {
             if (isStdZestBoxType(T) or
                 isStdZestOwnedSliceType(T) or
                 isStdZestSlotMapType(T) or
+                isStdZestArenaType(T) or
                 isStdArrayListUnmanaged(T) or
                 isStdArrayListManaged(T) or
                 isStdHashMapLike(T))
@@ -1092,6 +1100,10 @@ pub fn deinitOwned(comptime T: type, ptr: *T, alloc: std.mem.Allocator) void {
         .@"struct" => |info| {
             if (comptime isStdZestBoxType(T) or isStdZestOwnedSliceType(T) or isStdZestSlotMapType(T)) {
                 ptr.deinit(alloc);
+                return;
+            }
+            if (comptime isStdZestArenaType(T)) {
+                ptr.deinit();
                 return;
             }
             if (comptime isStdArrayListUnmanaged(T) or isStdArrayListManaged(T)) {
@@ -3592,6 +3604,8 @@ test "zest 50-seed bounded concurrent RPC fan-out pipeline on both Threaded and 
 }
 
 test {
+    _ = @import("zest/arena_math.zest");
+    _ = @import("zest/arena_test.zig");
     _ = @import("zest/slot_map.zest");
     _ = @import("zest/slot_map_test.zig");
     if (builtin.os.tag == .linux) {
