@@ -489,13 +489,14 @@ const GvnCtx = struct {
     }
 
     fn processBlock(self: *GvnCtx, bb: BlockId) Allocator.Error!void {
-        const insts = self.func.blockConst(bb).insts.items;
-        for (insts) |iid| {
+        var idx: usize = 0;
+        while (idx < self.func.blockConst(bb).insts.items.len) : (idx += 1) {
+            const iid = self.func.blockConst(bb).insts.items[idx];
             // 1. Rewrite operands using already-found dominating replacements.
             simplify_cfg.rewriteOperands(self.func, iid, self.replace.items);
 
-            // 2. Constant fold & algebraic InstCombine.
-            if (try self.trySimplify(iid)) |rep_id| {
+            // 2. Constant fold & algebraic InstCombine (may insert helper insts before `iid`).
+            if (try self.trySimplify(bb, &idx, iid)) |rep_id| {
                 self.replace.items[iid.index()] = rep_id;
                 self.removed.items[iid.index()] = true;
                 self.stats.insts_simplified += 1;
@@ -517,6 +518,31 @@ const GvnCtx = struct {
         }
     }
 
+    /// Inserts a new pure instruction into `bb` immediately before `bb.insts[idx.*]`,
+    /// keeping `replace`/`removed` synchronized and advancing `idx.*` so the loop
+    /// continues pointing at the same instruction.
+    fn insertInstBefore(
+        self: *GvnCtx,
+        bb: BlockId,
+        idx: *usize,
+        op: Opcode,
+        ty: ScalarType,
+        data: ir.InstData,
+    ) Allocator.Error!InstId {
+        const id = InstId.fromIndex(@intCast(self.func.insts.items.len));
+        try self.func.insts.append(self.gpa, .{
+            .op = op,
+            .ty = ty,
+            .block = bb,
+            .data = data,
+        });
+        try self.replace.append(self.gpa, .none);
+        try self.removed.append(self.gpa, false);
+        try self.func.blockPtr(bb).insts.insert(self.gpa, idx.*, id);
+        idx.* += 1;
+        return id;
+    }
+
     fn foldToIconst(self: *GvnCtx, iid: InstId, val: u64) void {
         const inst = self.func.instPtr(iid);
         const mask = typeMask(inst.ty, self.func.target) orelse return;
@@ -527,7 +553,7 @@ const GvnCtx = struct {
 
     /// Returns `InstId` if `iid` simplifies directly to an existing SSA value,
     /// or `null` if `iid` remains (possibly rewritten in-place to a simpler op or `iconst`).
-    fn trySimplify(self: *GvnCtx, iid: InstId) Allocator.Error!?InstId {
+    fn trySimplify(self: *GvnCtx, bb: BlockId, idx: *usize, iid: InstId) Allocator.Error!?InstId {
         const target = self.func.target;
         const inst = self.func.instPtr(iid);
 
@@ -576,6 +602,13 @@ const GvnCtx = struct {
                     return null;
                 }
                 if (b_i.op == .iconst and b_i.data.imm64 == 0) return a_id;
+                // Modular algebraic cancellation: `(x + y) - x -> y` and `(y + x) - x -> y`.
+                // Exact for all wrapping integer widths; eliminates redundant empty-slice
+                // checks in `haystack[i .. i + nlen]` loops.
+                if (a_i.op == .add) {
+                    if (a_i.data.bin.a == b_id) return a_i.data.bin.b;
+                    if (a_i.data.bin.b == b_id) return a_i.data.bin.a;
+                }
             },
             .mul => {
                 const mask = typeMask(inst.ty, target) orelse return null;
@@ -705,6 +738,9 @@ const GvnCtx = struct {
                     }
                     if (c == mask) return a_id;
                     if ((knownPossibleOneBits(self.func, a_id, target, 4) & ~c) == 0) return a_id;
+                }
+                if (inst.ty == .i1) {
+                    if (try self.tryFuseDisjointBitfieldAnd(bb, idx, iid, a_id, b_id)) return null;
                 }
             },
             .bit_or => {
@@ -923,6 +959,20 @@ const GvnCtx = struct {
                     inst.data.select.f = t_id;
                     self.stats.insts_simplified += 1;
                 }
+                // `select(c1, c2, false)` on `.i1` is `bit_and(c1, c2)`, exposing
+                // disjoint bitfield conjunctions to `tryFuseDisjointBitfieldAnd`.
+                if (inst.ty == .i1) {
+                    const cur_c = inst.data.select.cond;
+                    const cur_t = inst.data.select.t;
+                    const cur_f = inst.data.select.f;
+                    const cf_i = self.func.instConst(cur_f);
+                    if (cf_i.op == .iconst and cf_i.data.imm64 == 0) {
+                        inst.op = .bit_and;
+                        inst.data = .{ .bin = .{ .a = cur_c, .b = cur_t } };
+                        self.stats.insts_simplified += 1;
+                        return try self.trySimplify(bb, idx, iid);
+                    }
+                }
             },
             else => {},
         }
@@ -961,7 +1011,202 @@ const GvnCtx = struct {
         self.stats.insts_simplified += 1;
         return true;
     }
+
+    /// Fuses `bit_and(c1, c2)` on `.i1` when `c1` and `c2` test disjoint bitfields
+    /// of the same integer `x`:
+    ///   `((x & m1) == v1) & ((x & m2) == v2)` with `(m1 & m2) == 0`
+    ///   -> `(x & (m1 | m2)) == (v1 | v2)` (or `x == (v1 | v2)` when `m1 | m2 == typeMask`).
+    /// For `std.hash_map.Metadata`, turns `isUsed() and fingerprint == fp` into a single
+    /// byte compare `m == (fp | 0x80)` where `fp | 0x80` is loop-invariant for LICM!
+    fn tryFuseDisjointBitfieldAnd(
+        self: *GvnCtx,
+        bb: BlockId,
+        idx: *usize,
+        iid: InstId,
+        a_id: InstId,
+        b_id: InstId,
+    ) Allocator.Error!bool {
+        const target = self.func.target;
+        const bf1 = matchBitfieldEq(self.func, a_id, target) orelse return false;
+        const bf2 = matchBitfieldEq(self.func, b_id, target) orelse return false;
+        if (bf1.base != bf2.base or bf1.ty != bf2.ty) return false;
+        if ((bf1.mask & bf2.mask) != 0) return false;
+
+        const full = typeMask(bf1.ty, target) orelse return false;
+        const combined_mask = (bf1.mask | bf2.mask) & full;
+        if (combined_mask == 0) return false;
+
+        const rhs_id: InstId = if (bf1.val == .none and bf2.val == .none)
+            try self.getOrCreateHoistedIconst(bf1.ty, (bf1.const_val | bf2.const_val) & full)
+        else if (bf1.val == .none) blk: {
+            const k = bf1.const_val & full;
+            if (k == 0) break :blk bf2.val;
+            const kc = try self.getOrCreateHoistedIconst(bf1.ty, k);
+            break :blk try self.insertInstBefore(bb, idx, .bit_or, bf1.ty, .{ .bin = .{ .a = bf2.val, .b = kc } });
+        } else if (bf2.val == .none) blk: {
+            const k = bf2.const_val & full;
+            if (k == 0) break :blk bf1.val;
+            const kc = try self.getOrCreateHoistedIconst(bf1.ty, k);
+            break :blk try self.insertInstBefore(bb, idx, .bit_or, bf1.ty, .{ .bin = .{ .a = bf1.val, .b = kc } });
+        } else try self.insertInstBefore(bb, idx, .bit_or, bf1.ty, .{ .bin = .{ .a = bf1.val, .b = bf2.val } });
+
+        const lhs_id: InstId = if (combined_mask == full)
+            bf1.base
+        else blk: {
+            const mc = try self.getOrCreateHoistedIconst(bf1.ty, combined_mask);
+            break :blk try self.insertInstBefore(bb, idx, .bit_and, bf1.ty, .{ .bin = .{ .a = bf1.base, .b = mc } });
+        };
+
+        const m = self.func.instPtr(iid);
+        m.op = .icmp;
+        m.data = .{ .icmp = .{ .cond = .eq, .a = lhs_id, .b = rhs_id } };
+        self.stats.insts_simplified += 1;
+        return true;
+    }
 };
+
+/// Canonical description of a bitfield equality test `(base & mask) == expected`.
+/// When `val == .none`, `expected` is the constant `const_val` (proven `(const_val & ~mask) == 0`).
+/// Otherwise `expected` is the dynamic SSA value `val`, proven to have `(knownPossibleOneBits(val) & ~mask) == 0`.
+pub const BitfieldEq = struct {
+    base: InstId,
+    ty: ScalarType,
+    mask: u64,
+    val: InstId,
+    const_val: u64,
+};
+
+/// Matches `.i1` conditions testing a bitfield of an 8..64-bit integer `base`:
+/// - `icmp eq (bit_and(x, m), k)` or `icmp eq (bit_and(x, m), v)` (with `v` proven inside `m`)
+/// - `icmp ne (bit_and(x, 1<<b), 0)` (single-bit non-zero test)
+/// - `icmp slt/sge (x, 0)` and `icmp uge/ult (x, 1<<(W-1))` (MSB sign-bit test)
+/// - `icmp eq (shr_u(x, s), k)` and `icmp ne (shr_u(x, W-1), 0)`
+/// - `trunc(.i1, shr_u(x, s))`, `trunc(.i1, x)`, and `bit_not` of single-bit tests.
+pub fn matchBitfieldEq(func: *const Func, cond_id: InstId, target: ir.TargetConfig) ?BitfieldEq {
+    const inst = func.instConst(cond_id);
+    if (inst.ty != .i1) return null;
+
+    switch (inst.op) {
+        .trunc => {
+            const src_id = inst.data.un.a;
+            const src = func.instConst(src_id);
+            const bits = src.ty.bitSize(target);
+            if (bits < 8 or bits > 64) return null;
+            if (src.op == .shr_u) {
+                const sh_i = func.instConst(src.data.bin.b);
+                if (sh_i.op == .iconst and sh_i.data.imm64 < bits) {
+                    const bit: u64 = @as(u64, 1) << @intCast(sh_i.data.imm64);
+                    return .{ .base = src.data.bin.a, .ty = src.ty, .mask = bit, .val = .none, .const_val = bit };
+                }
+            }
+            return .{ .base = src_id, .ty = src.ty, .mask = 1, .val = .none, .const_val = 1 };
+        },
+        .bit_not => {
+            const inner = matchBitfieldEq(func, inst.data.un.a, target) orelse return null;
+            if (inner.val == .none and std.math.isPowerOfTwo(inner.mask)) {
+                return .{
+                    .base = inner.base,
+                    .ty = inner.ty,
+                    .mask = inner.mask,
+                    .val = .none,
+                    .const_val = inner.const_val ^ inner.mask,
+                };
+            }
+            return null;
+        },
+        .icmp => {
+            var cond = inst.data.icmp.cond;
+            var a_id = inst.data.icmp.a;
+            var b_id = inst.data.icmp.b;
+            const ty = func.instConst(a_id).ty;
+            const bits = ty.bitSize(target);
+            if (bits < 8 or bits > 64) return null;
+            const full = typeMask(ty, target) orelse return null;
+            const msb: u64 = @as(u64, 1) << @intCast(bits - 1);
+
+            if (func.instConst(a_id).op == .iconst and func.instConst(b_id).op != .iconst) {
+                std.mem.swap(InstId, &a_id, &b_id);
+                cond = cond.swap();
+            }
+            const a_i = func.instConst(a_id);
+            const b_i = func.instConst(b_id);
+
+            if (b_i.op == .iconst) {
+                const k = b_i.data.imm64 & full;
+                switch (cond) {
+                    .slt => if (k == 0) return .{ .base = a_id, .ty = ty, .mask = msb, .val = .none, .const_val = msb },
+                    .sge => if (k == 0) return .{ .base = a_id, .ty = ty, .mask = msb, .val = .none, .const_val = 0 },
+                    .uge => if (k == msb) return .{ .base = a_id, .ty = ty, .mask = msb, .val = .none, .const_val = msb },
+                    .ult => if (k == msb) return .{ .base = a_id, .ty = ty, .mask = msb, .val = .none, .const_val = 0 },
+                    .ne => {
+                        if (k == 0) {
+                            if (matchAndConst(func, a_id, full)) |ac| {
+                                if (std.math.isPowerOfTwo(ac.mask)) {
+                                    return .{ .base = ac.base, .ty = ty, .mask = ac.mask, .val = .none, .const_val = ac.mask };
+                                }
+                            } else if (a_i.op == .shr_u) {
+                                const sh_i = func.instConst(a_i.data.bin.b);
+                                if (sh_i.op == .iconst and sh_i.data.imm64 == bits - 1) {
+                                    return .{ .base = a_i.data.bin.a, .ty = ty, .mask = msb, .val = .none, .const_val = msb };
+                                }
+                            }
+                        }
+                    },
+                    .eq => {
+                        if (matchAndConst(func, a_id, full)) |ac| {
+                            if (ac.mask != 0 and (k & ~ac.mask) == 0) {
+                                return .{ .base = ac.base, .ty = ty, .mask = ac.mask, .val = .none, .const_val = k };
+                            }
+                        } else if (a_i.op == .shr_u) {
+                            const sh_i = func.instConst(a_i.data.bin.b);
+                            if (sh_i.op == .iconst and sh_i.data.imm64 < bits) {
+                                const sh: u6 = @intCast(sh_i.data.imm64);
+                                const max_k = full >> sh;
+                                if (k <= max_k) {
+                                    return .{
+                                        .base = a_i.data.bin.a,
+                                        .ty = ty,
+                                        .mask = max_k << sh,
+                                        .val = .none,
+                                        .const_val = k << sh,
+                                    };
+                                }
+                            }
+                        }
+                    },
+                    else => {},
+                }
+                return null;
+            }
+
+            // Dynamic RHS/LHS: `icmp eq (bit_and(x, m), v)` where `v` is proven to have no 1-bits outside `m`.
+            if (cond == .eq) {
+                if (matchAndConst(func, a_id, full)) |ac| {
+                    if (ac.mask != 0 and (knownPossibleOneBits(func, b_id, target, 4) & ~ac.mask) == 0) {
+                        return .{ .base = ac.base, .ty = ty, .mask = ac.mask, .val = b_id, .const_val = 0 };
+                    }
+                }
+                if (matchAndConst(func, b_id, full)) |ac| {
+                    if (ac.mask != 0 and (knownPossibleOneBits(func, a_id, target, 4) & ~ac.mask) == 0) {
+                        return .{ .base = ac.base, .ty = ty, .mask = ac.mask, .val = a_id, .const_val = 0 };
+                    }
+                }
+            }
+            return null;
+        },
+        else => return null,
+    }
+}
+
+fn matchAndConst(func: *const Func, id: InstId, full: u64) ?struct { base: InstId, mask: u64 } {
+    const inst = func.instConst(id);
+    if (inst.op != .bit_and) return null;
+    const b_i = func.instConst(inst.data.bin.b);
+    if (b_i.op == .iconst) return .{ .base = inst.data.bin.a, .mask = b_i.data.imm64 & full };
+    const a_i = func.instConst(inst.data.bin.a);
+    if (a_i.op == .iconst) return .{ .base = inst.data.bin.b, .mask = a_i.data.imm64 & full };
+    return null;
+}
 
 /// Returns a conservative bitmask of bits that MAY be 1 in `id` (0 bits are proven zero).
 fn knownPossibleOneBits(func: *const Func, id: InstId, target: ir.TargetConfig, depth: u8) u64 {

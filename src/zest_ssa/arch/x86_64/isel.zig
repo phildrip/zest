@@ -997,8 +997,12 @@ pub fn select(
         }
     }
 
-    // Pair same-block 64-bit `mul(a, b)` + `mul_hi_u(a, b)` (in either operand or
-    // instruction order) into a single widening multiply (`mulx` on BMI2 or `mul`).
+    // Pair same-block or dominating-block 64-bit `mul(a, b)` + `mul_hi_u(a, b)` (in either
+    // operand or instruction order) into a single widening multiply (`mulx` on BMI2 or `mul`).
+    // Why: `Wyhash.final2` and 128-bit widening multiplies often have `mul` and `mul_hi_u`
+    // separated across a dominating block and a dominated block after CFG/LICM transforms;
+    // emitting `mulx_u` at the dominating site defines both `lo` and `hi` in one instruction
+    // while preserving SSA dominance for all uses of the skipped partner.
     const fused_mul_partner = try gpa.alloc(InstId, num_insts);
     defer gpa.free(fused_mul_partner);
     @memset(fused_mul_partner, .none);
@@ -1006,23 +1010,37 @@ pub fn select(
     defer gpa.free(fused_mul_skip);
     @memset(fused_mul_skip, false);
 
-    for (cfg.rpo) |bid| {
-        const blk = func.blockConst(bid);
-        const insts = blk.insts.items;
-        for (insts, 0..) |iid, i| {
-            if (!needed[iid.index()] or fused_mul_partner[iid.index()] != .none or fused_mul_skip[iid.index()]) continue;
+    {
+        var mul_insts: std.ArrayListUnmanaged(InstId) = .empty;
+        defer mul_insts.deinit(gpa);
+        for (cfg.rpo) |bid| {
+            const blk = func.blockConst(bid);
+            for (blk.insts.items) |iid| {
+                if (!needed[iid.index()]) continue;
+                const inst = func.instConst(iid);
+                if (inst.ty == .i64 and (inst.op == .mul or inst.op == .mul_hi_u)) {
+                    try mul_insts.append(gpa, iid);
+                }
+            }
+        }
+        // RPO order guarantees any dominating block appears before every block it dominates,
+        // and within the same block instructions appear in program order.
+        for (mul_insts.items, 0..) |iid, i| {
+            if (fused_mul_partner[iid.index()] != .none or fused_mul_skip[iid.index()]) continue;
             const inst = func.instConst(iid);
-            if (inst.ty != .i64 or (inst.op != .mul and inst.op != .mul_hi_u)) continue;
             const want_op: ir.Opcode = if (inst.op == .mul) .mul_hi_u else .mul;
             const a = inst.data.bin.a;
             const b = inst.data.bin.b;
-            for (insts[i + 1 ..]) |pid| {
-                if (!needed[pid.index()] or fused_mul_partner[pid.index()] != .none or fused_mul_skip[pid.index()]) continue;
+            if (inst_vreg[a.index()] == .none or inst_vreg[b.index()] == .none) continue;
+            const dom_bb = inst.block;
+            for (mul_insts.items[i + 1 ..]) |pid| {
+                if (fused_mul_partner[pid.index()] != .none or fused_mul_skip[pid.index()]) continue;
                 const p = func.instConst(pid);
-                if (p.op != want_op or p.ty != .i64) continue;
+                if (p.op != want_op) continue;
                 const same_ops = (p.data.bin.a == a and p.data.bin.b == b) or
                     (p.data.bin.a == b and p.data.bin.b == a);
-                if (same_ops) {
+                if (!same_ops) continue;
+                if (p.block == dom_bb or cfg.strictlyDominates(dom_bb, p.block)) {
                     fused_mul_partner[iid.index()] = pid;
                     fused_mul_skip[pid.index()] = true;
                     break;
@@ -2305,15 +2323,31 @@ const Ctx = struct {
             },
             .zext, .sext, .trunc => {
                 const dst = self.vregOf(iid);
+                const src_inst = self.func.instConst(inst.data.un.a);
                 if (inst.op == .zext and self.fused_zext_load[inst.data.un.a.index()]) {
                     // Load of i8/i16/i32 already zero-extends directly into 64-bit GP dst!
-                    try self.lowerLoadInto(mb, dst, self.func.instConst(inst.data.un.a));
+                    try self.lowerLoadInto(mb, dst, src_inst);
                     return;
                 }
-                const src_ty = self.func.instConst(inst.data.un.a).ty;
+                const src_ty = src_inst.ty;
                 const src_bs = scalarByteSize(src_ty) orelse return error.Unsupported;
                 const dst_bs = scalarByteSize(inst.ty) orelse return error.Unsupported;
                 const a_v = self.vregOf(inst.data.un.a);
+                // On x86_64, GP loads of i8/i16/i32 (`movzbl`/`movzwl`/`movl`) and their
+                // spill reloads (`load_spill`) always zero-extend all 64 bits of the GP register,
+                // and `move_reg` copies all 64 bits. Thus widening a non-fused i8/i16/i32 load
+                // needs no `movzx`; emit a coalescable 64-bit identity move (`.trunc` 8->8,
+                // `is_move = true`) so regalloc eliminates the instruction entirely when coalesced.
+                if (inst.op == .zext and src_inst.op == .load and
+                    (src_ty == .i8 or src_ty == .i16 or src_ty == .i32))
+                {
+                    const payload = try self.addCastOp(.{ .src_bytes = 8, .dst_bytes = 8 });
+                    _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.trunc), &.{
+                        .{ .vreg = dst, .kind = .def },
+                        .{ .vreg = a_v, .kind = .use },
+                    }, .{ .flags = .{ .is_move = true }, .payload = payload });
+                    return;
+                }
                 if (inst.op == .sext and src_ty == .i1) return error.Unsupported;
                 const payload = try self.addCastOp(.{
                     .src_bytes = src_bs,
@@ -3810,4 +3844,88 @@ test "isel: multi-use icmp_imm fuses into all br_if uses without materializing i
     try testing.expectEqual(@as(usize, 2), br_if_icmp_imm_count);
     try testing.expectEqual(@as(usize, 0), icmp_imm_count);
     try testing.expectEqual(@as(usize, 0), plain_br_if_count);
+}
+
+test "isel: cross-block mul + mul_hi_u fuses into mulx_u and zext(load) elides redundant movzx" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    // 1. Cross-block `mul(a, b)` in bb0 + `mul_hi_u(b, a)` in dominated bb1 -> 1 `mulx_u`, 0 `imul`/`mul_hi_u`.
+    {
+        var f = Func.init("cross_block_mulx", .{});
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const bb1 = try f.addBlock(gpa);
+        const bb2 = try f.addBlock(gpa);
+
+        const a = try f.addBlockParam(gpa, bb0, .i64);
+        const b = try f.addBlockParam(gpa, bb0, .i64);
+        const flag = try f.addBlockParam(gpa, bb0, .i1);
+        const lo = try f.appendInst(gpa, bb0, .mul, .i64, .{ .bin = .{ .a = a, .b = b } });
+        _ = try f.addBrIf(gpa, bb0, flag, bb1, &.{}, bb2, &.{});
+
+        const hi = try f.appendInst(gpa, bb1, .mul_hi_u, .i64, .{ .bin = .{ .a = b, .b = a } });
+        const xored = try f.appendInst(gpa, bb1, .bit_xor, .i64, .{ .bin = .{ .a = lo, .b = hi } });
+        _ = try f.addRet(gpa, bb1, &.{xored});
+
+        _ = try f.addRet(gpa, bb2, &.{lo});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var res = try select(gpa, &f, &cfg, .{ .has_bmi2 = true });
+        defer res.deinit(gpa);
+
+        var mulx_count: usize = 0;
+        var imul_count: usize = 0;
+        var mul_hi_count: usize = 0;
+        for (res.vfunc.insts.items) |vi| {
+            const xop: X86Op = @fromBackingInt(@intCast(vi.arch_op));
+            if (xop == .mulx_u) mulx_count += 1;
+            if (xop == .imul) imul_count += 1;
+            if (xop == .mul_hi_u) mul_hi_count += 1;
+        }
+        try testing.expectEqual(@as(usize, 1), mulx_count);
+        try testing.expectEqual(@as(usize, 0), imul_count);
+        try testing.expectEqual(@as(usize, 0), mul_hi_count);
+    }
+
+    // 2. Multi-use `load .i8` (already zero-extended by `movzbl`) followed by `zext .i64`:
+    //    `fused_zext_load` cannot fire because `ld` has 2 uses, yet `zext` MUST be lowered
+    //    as a coalescable 64-bit identity move (`.trunc` with `is_move = true`), NOT `.zext`.
+    {
+        var f = Func.init("zext_load_elide", .{});
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const bb1 = try f.addBlock(gpa);
+        const bb2 = try f.addBlock(gpa);
+
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const c0 = try f.addIconst(gpa, bb0, .i8, 0);
+        const ld = try f.appendInst(gpa, bb0, .load, .i8, .{ .load = .{ .ptr = p, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+        const is_zero = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = ld, .b = c0 } });
+        _ = try f.addBrIf(gpa, bb0, is_zero, bb1, &.{}, bb2, &.{});
+
+        const r0 = try f.addIconst(gpa, bb1, .i64, 0);
+        _ = try f.addRet(gpa, bb1, &.{r0});
+
+        const zx = try f.appendInst(gpa, bb2, .zext, .i64, .{ .un = .{ .a = ld } });
+        _ = try f.addRet(gpa, bb2, &.{zx});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var res = try select(gpa, &f, &cfg, .{});
+        defer res.deinit(gpa);
+
+        var zext_count: usize = 0;
+        var move_trunc_count: usize = 0;
+        for (res.vfunc.insts.items) |vi| {
+            const xop: X86Op = @fromBackingInt(@intCast(vi.arch_op));
+            if (xop == .zext) zext_count += 1;
+            if (xop == .trunc and vi.flags.is_move) move_trunc_count += 1;
+        }
+        try testing.expectEqual(@as(usize, 0), zext_count);
+        try testing.expectEqual(@as(usize, 1), move_trunc_count);
+    }
 }

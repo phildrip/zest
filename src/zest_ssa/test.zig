@@ -10196,3 +10196,237 @@ test "zest-68t: emitConstEqlBytes lowers 0..16B to overlapping unaligned loads a
         try testing.expectEqual(@as(usize, 4), loads);
     }
 }
+
+test "Wave P1: br_table jump threading with escaping loop-carried block params" {
+    const gpa = testing.allocator;
+
+    // Synthetic labeled-switch state machine (like `std.zig.Tokenizer.next`):
+    //   bb0 -> bb_dispatch(state=0, tag=10, start=x)
+    //   bb_dispatch(p_state, p_tag, p_start): br_table(p_state, 0 -> arm_start, 1 -> arm_ident, default -> arm_eof)
+    //   arm_start: if (p_start == 0) -> bb_exit else -> bb_dispatch(1, 20, p_start + 1)
+    //   arm_ident: if (p_start == 1) -> bb_dispatch(2, p_tag, p_start + 10) else -> bb_exit
+    //   arm_eof:   jmp bb_exit
+    //   bb_exit:   ret (p_tag + p_start)  -- directly uses `bb_dispatch`'s escaping params!
+    var f = Func.init("br_table_escaping_params", .{ .ptr_bits = 64, .endian = .little });
+    defer f.deinit(gpa);
+    try f.addRetType(gpa, .i64);
+
+    const bb0 = try f.addBlock(gpa);
+    const bb_dispatch = try f.addBlock(gpa);
+    const arm_start = try f.addBlock(gpa);
+    const arm_ident = try f.addBlock(gpa);
+    const arm_eof = try f.addBlock(gpa);
+    const bb_exit = try f.addBlock(gpa);
+
+    const x = try f.addBlockParam(gpa, bb0, .i64);
+    const s0 = try f.addIconst(gpa, bb0, .i8, 0);
+    const s1 = try f.addIconst(gpa, bb0, .i8, 1);
+    const s2 = try f.addIconst(gpa, bb0, .i8, 2);
+    const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+    const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+    const c10 = try f.addIconst(gpa, bb0, .i64, 10);
+    const c20 = try f.addIconst(gpa, bb0, .i64, 20);
+    _ = try f.addJmp(gpa, bb0, bb_dispatch, &.{ s0, c10, x });
+
+    const p_state = try f.addBlockParam(gpa, bb_dispatch, .i8);
+    const p_tag = try f.addBlockParam(gpa, bb_dispatch, .i64);
+    const p_start = try f.addBlockParam(gpa, bb_dispatch, .i64);
+    _ = try f.addBrTable(gpa, bb_dispatch, p_state, arm_eof, &.{}, &.{
+        .{ .lo = 0, .hi = 0, .target = arm_start, .args = &.{} },
+        .{ .lo = 1, .hi = 1, .target = arm_ident, .args = &.{} },
+    });
+
+    const is_zero = try f.appendInst(gpa, arm_start, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = p_start, .b = c0 } });
+    const start_plus_1 = try f.appendInst(gpa, arm_start, .add, .i64, .{ .bin = .{ .a = p_start, .b = c1 } });
+    _ = try f.addBrIf(gpa, arm_start, is_zero, bb_exit, &.{}, bb_dispatch, &.{ s1, c20, start_plus_1 });
+
+    const is_one = try f.appendInst(gpa, arm_ident, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = p_start, .b = c1 } });
+    const start_plus_10 = try f.appendInst(gpa, arm_ident, .add, .i64, .{ .bin = .{ .a = p_start, .b = c10 } });
+    _ = try f.addBrIf(gpa, arm_ident, is_one, bb_dispatch, &.{ s2, p_tag, start_plus_10 }, bb_exit, &.{});
+
+    _ = try f.addJmp(gpa, arm_eof, bb_exit, &.{});
+
+    const res = try f.appendInst(gpa, bb_exit, .add, .i64, .{ .bin = .{ .a = p_tag, .b = p_start } });
+    _ = try f.addRet(gpa, bb_exit, &.{res});
+
+    try verify_mod.verify(gpa, &f);
+
+    // Evaluate semantics before optimization:
+    // x = 0 -> arm_start -> bb_exit -> 10 + 0 = 10
+    // x = 5 -> arm_start -> arm_ident (tag=20, start=6) -> bb_exit -> 20 + 6 = 26
+    // x = maxInt(u64) -> arm_start (start+1 = 0) -> arm_ident (start=0 != 1) -> bb_exit -> 20 + 0 = 20
+    const inputs = [_]u64{ 0, 1, 5, std.math.maxInt(u64) };
+    var before_vals: [inputs.len]u64 = undefined;
+    for (inputs, 0..) |inp, i| {
+        before_vals[i] = evalSsaFunc(&f, &.{inp}).ok;
+    }
+
+    const st = try simplify_cfg.run(gpa, &f);
+    try verify_mod.verify(gpa, &f);
+
+    try testing.expect(st.jumps_threaded >= 2);
+    // All constant-state edges should have threaded through `bb_dispatch`, leaving zero `br_table`!
+    var br_table_count: usize = 0;
+    for (f.blocks.items) |*blk| {
+        for (blk.insts.items) |iid| {
+            if (f.instConst(iid).op == .br_table) br_table_count += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), br_table_count);
+
+    // Verify 100% semantic equivalence after threading!
+    for (inputs, 0..) |inp, i| {
+        const after_val = evalSsaFunc(&f, &.{inp}).ok;
+        try testing.expectEqual(before_vals[i], after_val);
+    }
+}
+
+test "Wave P1: GVN algebraic (x + y) - x -> y and disjoint bitfield conjunction fusion" {
+    const gpa = testing.allocator;
+
+    // 1. Algebraic `sub(add(x, y), x) -> y` and `sub(add(y, x), x) -> y`.
+    {
+        var f = Func.init("gvn_sub_add_cancel", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i64);
+        const y = try f.addBlockParam(gpa, bb0, .i64);
+        const sum1 = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = x, .b = y } });
+        const diff1 = try f.appendInst(gpa, bb0, .sub, .i64, .{ .bin = .{ .a = sum1, .b = x } });
+        const sum2 = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = y, .b = x } });
+        const diff2 = try f.appendInst(gpa, bb0, .sub, .i64, .{ .bin = .{ .a = sum2, .b = x } });
+        const out = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = diff1, .b = diff2 } });
+        _ = try f.addRet(gpa, bb0, &.{out});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try gvn.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+
+        for (f.blockConst(bb0).insts.items) |iid| {
+            try testing.expect(f.instConst(iid).op != .sub);
+        }
+        try testing.expectEqual(@as(u64, 84), evalSsaFunc(&f, &.{ 12345, 42 }).ok);
+    }
+
+    // 2. Branchless disjoint bitfield conjunction fusion in GVN:
+    //    `((m & 0x80) != 0) & ((m & 0x7f) == fp)` (where `fp = h & 0x7f`) -> `m == (fp | 0x80)`.
+    {
+        var f = Func.init("gvn_bitfield_conj_pos", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i1);
+        const bb0 = try f.addBlock(gpa);
+        const m = try f.addBlockParam(gpa, bb0, .i8);
+        const h = try f.addBlockParam(gpa, bb0, .i8);
+        const c80 = try f.addIconst(gpa, bb0, .i8, 0x80);
+        const c7f = try f.addIconst(gpa, bb0, .i8, 0x7f);
+        const c0 = try f.addIconst(gpa, bb0, .i8, 0);
+
+        const fp = try f.appendInst(gpa, bb0, .bit_and, .i8, .{ .bin = .{ .a = h, .b = c7f } });
+        const m_hi = try f.appendInst(gpa, bb0, .bit_and, .i8, .{ .bin = .{ .a = m, .b = c80 } });
+        const is_used = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = m_hi, .b = c0 } });
+        const m_lo = try f.appendInst(gpa, bb0, .bit_and, .i8, .{ .bin = .{ .a = m, .b = c7f } });
+        const fp_eq = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = m_lo, .b = fp } });
+        const both = try f.appendInst(gpa, bb0, .bit_and, .i1, .{ .bin = .{ .a = is_used, .b = fp_eq } });
+        _ = try f.addRet(gpa, bb0, &.{both});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try gvn.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+
+        var icmp_count: usize = 0;
+        var bit_or_count: usize = 0;
+        for (f.blockConst(bb0).insts.items) |iid| {
+            const inst = f.instConst(iid);
+            if (inst.op == .icmp) icmp_count += 1;
+            if (inst.op == .bit_or) bit_or_count += 1;
+            try testing.expect(!(inst.op == .bit_and and inst.ty == .i1));
+        }
+        try testing.expectEqual(@as(usize, 1), icmp_count);
+        try testing.expectEqual(@as(usize, 1), bit_or_count);
+
+        // Exhaustive spot check across edge values!
+        try testing.expectEqual(@as(u64, 1), evalSsaFunc(&f, &.{ 0x85, 0x05 }).ok);
+        try testing.expectEqual(@as(u64, 0), evalSsaFunc(&f, &.{ 0x05, 0x05 }).ok);
+        try testing.expectEqual(@as(u64, 0), evalSsaFunc(&f, &.{ 0x86, 0x05 }).ok);
+        try testing.expectEqual(@as(u64, 1), evalSsaFunc(&f, &.{ 0x85, 0x85 }).ok);
+    }
+
+    // 3. Negative soundness test: `fp` does NOT have bit 7 proven 0 -> MUST NOT fuse!
+    //    If `m = 0x85` and `fp = 0x85`: original `(0x85 & 0x7f) == 0x85` is FALSE,
+    //    whereas fused `0x85 == (0x85 | 0x80)` would wrongly return TRUE!
+    {
+        var f = Func.init("gvn_bitfield_conj_neg", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i1);
+        const bb0 = try f.addBlock(gpa);
+        const m = try f.addBlockParam(gpa, bb0, .i8);
+        const fp_unmasked = try f.addBlockParam(gpa, bb0, .i8);
+        const c80 = try f.addIconst(gpa, bb0, .i8, 0x80);
+        const c7f = try f.addIconst(gpa, bb0, .i8, 0x7f);
+        const c0 = try f.addIconst(gpa, bb0, .i8, 0);
+
+        const m_hi = try f.appendInst(gpa, bb0, .bit_and, .i8, .{ .bin = .{ .a = m, .b = c80 } });
+        const is_used = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = m_hi, .b = c0 } });
+        const m_lo = try f.appendInst(gpa, bb0, .bit_and, .i8, .{ .bin = .{ .a = m, .b = c7f } });
+        const fp_eq = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = m_lo, .b = fp_unmasked } });
+        const both = try f.appendInst(gpa, bb0, .bit_and, .i1, .{ .bin = .{ .a = is_used, .b = fp_eq } });
+        _ = try f.addRet(gpa, bb0, &.{both});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try gvn.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+
+        try testing.expectEqual(@as(u64, 0), evalSsaFunc(&f, &.{ 0x85, 0x85 }).ok);
+    }
+
+    // 4. Short-circuit CFG `if (m <s 0 and (m & 0x7f) == fp)` (exact `std.hash_map.getIndex` pattern):
+    //    `simplify_cfg` + `gvn` MUST fuse the 2 branches into 1 `br_if` comparing `m == (fp | 0x80)`!
+    {
+        var f = Func.init("cfg_bitfield_branch_fuse", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const bb1 = try f.addBlock(gpa);
+        const bb_hit = try f.addBlock(gpa);
+        const bb_miss = try f.addBlock(gpa);
+
+        const m = try f.addBlockParam(gpa, bb0, .i8);
+        const h = try f.addBlockParam(gpa, bb0, .i8);
+        const c0 = try f.addIconst(gpa, bb0, .i8, 0);
+        const c7f = try f.addIconst(gpa, bb0, .i8, 0x7f);
+        const fp = try f.appendInst(gpa, bb0, .bit_and, .i8, .{ .bin = .{ .a = h, .b = c7f } });
+        const is_used = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .slt, .a = m, .b = c0 } });
+        _ = try f.addBrIf(gpa, bb0, is_used, bb1, &.{}, bb_miss, &.{});
+
+        const m_lo = try f.appendInst(gpa, bb1, .bit_and, .i8, .{ .bin = .{ .a = m, .b = c7f } });
+        const fp_eq = try f.appendInst(gpa, bb1, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = m_lo, .b = fp } });
+        _ = try f.addBrIf(gpa, bb1, fp_eq, bb_hit, &.{}, bb_miss, &.{});
+
+        const r_hit = try f.addIconst(gpa, bb_hit, .i64, 1);
+        _ = try f.addRet(gpa, bb_hit, &.{r_hit});
+        const r_miss = try f.addIconst(gpa, bb_miss, .i64, 0);
+        _ = try f.addRet(gpa, bb_miss, &.{r_miss});
+
+        _ = try simplify_cfg.run(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try gvn.run(gpa, &f, &cfg);
+        _ = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+
+        var br_if_count: usize = 0;
+        for (f.blocks.items) |*blk| {
+            for (blk.insts.items) |iid| {
+                if (f.instConst(iid).op == .br_if) br_if_count += 1;
+            }
+        }
+        try testing.expectEqual(@as(usize, 1), br_if_count);
+        try testing.expectEqual(@as(u64, 1), evalSsaFunc(&f, &.{ 0x85, 0x05 }).ok);
+        try testing.expectEqual(@as(u64, 0), evalSsaFunc(&f, &.{ 0x05, 0x05 }).ok);
+        try testing.expectEqual(@as(u64, 0), evalSsaFunc(&f, &.{ 0x86, 0x05 }).ok);
+    }
+}

@@ -17,6 +17,7 @@ const Allocator = std.mem.Allocator;
 
 const ir = @import("ir.zig");
 const cfg_mod = @import("cfg.zig");
+const gvn = @import("gvn.zig");
 
 const Func = ir.Func;
 const Inst = ir.Inst;
@@ -91,10 +92,12 @@ pub fn run(gpa: Allocator, func: *Func) Allocator.Error!Stats {
 
         if (try foldConstantAndUnreachBranches(gpa, func, &stats)) round_changed = true;
         if (try removeUnusedBlockParams(gpa, func, &stats)) round_changed = true;
+        if (try localizeBrTableEscapingParams(gpa, func)) round_changed = true;
         if (try threadConstantBlockParams(gpa, func, &stats)) round_changed = true;
         if (try threadDiamondConstantParamBlocks(gpa, func, &stats)) round_changed = true;
         if (try forwardEmptyJumpBlocks(gpa, func, &stats)) round_changed = true;
         if (try ifConvertPureBranches(gpa, func, &stats)) round_changed = true;
+        if (try fuseDisjointBitfieldBranches(gpa, func, &stats)) round_changed = true;
         if (try compactUnreachableBlocks(gpa, func, &stats)) round_changed = true;
         if (try eliminateSinglePredBlockParams(gpa, func, &stats)) round_changed = true;
         if (try mergeLinearBlocks(gpa, func, &stats)) round_changed = true;
@@ -441,6 +444,499 @@ fn threadConstantBlockParams(gpa: Allocator, func: *Func, stats: *Stats) Allocat
         }
     }
 
+    return changed;
+}
+
+/// Pushes escaping loop-carried block parameters of a pure `br_table(param)` dispatch
+/// block `bb` down into the needed dominator-tree children of `bb` so that all params
+/// of `bb` become strictly local to `bb`.
+///
+/// Why: Zig labeled-switch state machines (`state: switch (State.start)` in
+/// `std.zig.Tokenizer.next`) carry loop state (`result.tag`, `result.loc.start`) as
+/// block params on the dispatch block `bb` and reference them directly in arms and the
+/// post-switch exit block. That made `blockParamsStayLocal(bb)` false and blocked
+/// `threadConstantBlockParams` from threading `continue :state .next` directly to the
+/// target arm.
+///
+/// How: By the dominator-tree theorem, every reachable predecessor `p` of a child `C`
+/// (`idom(C) == bb`) is either `bb` itself or inside `DomSubtree(C')` for a unique
+/// child `C'` of `bb`. Propagating `needs[C]` backward across predecessors, adding the
+/// needed block params to each `C`, rewriting uses in `DomSubtree(C)` to `C`'s new
+/// params, and forwarding args on every edge `p -> C` preserves 100% valid SSA and
+/// makes every param of `bb` local so `threadConstantBlockParams` threads all constant
+/// state edges immediately afterward.
+fn localizeBrTableEscapingParams(gpa: Allocator, func: *Func) Allocator.Error!bool {
+    const num_blocks = func.blocks.items.len;
+    if (num_blocks < 3) return false;
+
+    const total_uses = try computeUseCounts(gpa, func);
+    defer gpa.free(total_uses);
+
+    // Quick pre-scan: find candidate pure `br_table(param)` dispatch blocks whose
+    // discriminant param is local (`uses == 1`) while other params escape.
+    var cand_bb: BlockId = .none;
+    var cand_state_idx: usize = 0;
+
+    for (1..num_blocks) |bi| {
+        const bb = BlockId.fromIndex(@intCast(bi));
+        const blk = func.blockConst(bb);
+        if (blk.insts.items.len != 1) continue;
+        if (blk.params.items.len < 2 or blk.params.items.len > 17) continue;
+        const term = func.instConst(blk.insts.items[0]);
+        if (term.op != .br_table) continue;
+        const val_inst = func.instConst(term.data.br_table.val);
+        if (val_inst.op != .block_param or val_inst.block != bb) continue;
+        const sidx = val_inst.data.param_index;
+        if (total_uses[blk.params.items[sidx].index()] != 1) continue;
+        if (blockParamsStayLocal(func, bb, total_uses)) continue;
+
+        // Only localize if at least one incoming edge passes an `.iconst` for `sidx`
+        // that resolves to a non-self target block.
+        const view = func.getBrTable(term.data.br_table.payload);
+        var has_const_edge = false;
+        for (0..num_blocks) |pbi| {
+            const pblk = func.blockConst(BlockId.fromIndex(@intCast(pbi)));
+            const ptid = pblk.terminator() orelse continue;
+            const pt = func.instConst(ptid);
+            const checkArgs = struct {
+                fn f(fn_ptr: *const Func, er: ExtraRange, idx: usize, v: ir.Func.BrTableView, self_bb: BlockId) bool {
+                    const args = fn_ptr.extraInsts(er);
+                    if (idx >= args.len) return false;
+                    const ai = fn_ptr.instConst(args[idx]);
+                    if (ai.op != .iconst) return false;
+                    var tgt = v.default_bb;
+                    for (0..v.case_count) |ci| {
+                        const c = v.caseAt(fn_ptr, @intCast(ci));
+                        if (ai.data.imm64 >= c.lo and ai.data.imm64 <= c.hi) {
+                            tgt = c.target;
+                            break;
+                        }
+                    }
+                    return tgt != self_bb;
+                }
+            }.f;
+            switch (pt.op) {
+                .jmp => if (pt.data.jmp.target == bb and checkArgs(func, pt.data.jmp.args, sidx, view, bb)) {
+                    has_const_edge = true;
+                    break;
+                },
+                .br_if => {
+                    const pbr = func.getBrIf(pt.data.br_if.payload);
+                    if ((pbr.then_bb == bb and checkArgs(func, pbr.then_args, sidx, view, bb)) or
+                        (pbr.else_bb == bb and checkArgs(func, pbr.else_args, sidx, view, bb)))
+                    {
+                        has_const_edge = true;
+                        break;
+                    }
+                },
+                .br_table => {
+                    const pv = func.getBrTable(pt.data.br_table.payload);
+                    if (pv.default_bb == bb and checkArgs(func, pv.default_args, sidx, view, bb)) {
+                        has_const_edge = true;
+                        break;
+                    }
+                    for (0..pv.case_count) |ci| {
+                        const c = pv.caseAt(func, @intCast(ci));
+                        if (c.target == bb and checkArgs(func, c.args, sidx, view, bb)) {
+                            has_const_edge = true;
+                            break;
+                        }
+                    }
+                    if (has_const_edge) break;
+                },
+                else => {},
+            }
+        }
+        if (has_const_edge) {
+            cand_bb = bb;
+            cand_state_idx = sidx;
+            break;
+        }
+    }
+
+    if (cand_bb == .none) return false;
+
+    var cfg = try cfg_mod.Cfg.compute(gpa, func);
+    defer cfg.deinit(gpa);
+    if (cfg.rpo_index[cand_bb.index()] == cfg_mod.invalid_rpo) return false;
+
+    const bb = cand_bb;
+    const pcount = func.blockConst(bb).params.items.len;
+    var orig_params: [17]InstId = @splat(.none);
+    for (0..pcount) |pi| orig_params[pi] = func.blockConst(bb).params.items[pi];
+
+    // Map each escaping param to a compact bit index 0..esc_count-1 (<= 16).
+    var esc_param_idx: [16]usize = undefined;
+    var esc_count: usize = 0;
+    for (0..pcount) |pi| {
+        if (pi == cand_state_idx) continue;
+        if (total_uses[orig_params[pi].index()] == 0) continue;
+        if (esc_count >= 16) return false;
+        esc_param_idx[esc_count] = pi;
+        esc_count += 1;
+    }
+    if (esc_count == 0) return false;
+
+    const topDomChild = struct {
+        fn f(c: *const Cfg, b: BlockId, root: BlockId) BlockId {
+            var cur = b;
+            while (cur != .none and cur != root) {
+                const parent = c.idom[cur.index()];
+                if (parent == root) return cur;
+                cur = parent;
+            }
+            return .none;
+        }
+    }.f;
+
+    // 1. Collect direct uses of escaping params in all blocks; bail if any unreachable block uses them.
+    const needs = try gpa.alloc(u16, num_blocks);
+    defer gpa.free(needs);
+    @memset(needs, 0);
+
+    var work: std.ArrayListUnmanaged(BlockId) = .empty;
+    defer work.deinit(gpa);
+
+    const UseScanner = struct {
+        orig: *const [17]InstId,
+        esc_idx: *const [16]usize,
+        esc_n: usize,
+        mask: u16 = 0,
+        fn visit(self: *@This(), ref: InstId) error{}!void {
+            for (0..self.esc_n) |ei| {
+                if (ref == self.orig[self.esc_idx[ei]]) {
+                    self.mask |= @as(u16, 1) << @intCast(ei);
+                }
+            }
+        }
+    };
+
+    for (0..num_blocks) |ubi| {
+        const ubb = BlockId.fromIndex(@intCast(ubi));
+        if (ubb == bb) continue;
+        const ublk = func.blockConst(ubb);
+        if (ublk.insts.items.len == 0) continue;
+        var sc: UseScanner = .{ .orig = &orig_params, .esc_idx = &esc_param_idx, .esc_n = esc_count };
+        for (ublk.insts.items) |iid| {
+            func.forEachOperand(func.instConst(iid), &sc, error{}, UseScanner.visit) catch unreachable;
+        }
+        if (sc.mask == 0) continue;
+        if (cfg.rpo_index[ubi] == cfg_mod.invalid_rpo) return false; // Unreachable block references escaping param.
+        const child = topDomChild(&cfg, ubb, bb);
+        if (child == .none) return false;
+        const prev = needs[child.index()];
+        if ((prev | sc.mask) != prev) {
+            needs[child.index()] = prev | sc.mask;
+            try work.append(gpa, child);
+        }
+    }
+
+    // 2. Propagate `needs` backward across predecessors of each dominator-tree child `C`.
+    while (work.pop()) |child| {
+        const cmask = needs[child.index()];
+        for (cfg.preds(child)) |p| {
+            if (p == bb) continue;
+            const pchild = topDomChild(&cfg, p, bb);
+            if (pchild == .none) return false;
+            const prev = needs[pchild.index()];
+            if ((prev | cmask) != prev) {
+                needs[pchild.index()] = prev | cmask;
+                try work.append(gpa, pchild);
+            }
+        }
+    }
+
+    // 3. Guard: no needed child `C` may have an unreachable predecessor (keeps `verify` valid),
+    //    and cap total added block params to avoid blowup on pathological generated switches.
+    var total_added: usize = 0;
+    for (0..num_blocks) |ci| {
+        if (needs[ci] != 0) total_added += @popCount(needs[ci]);
+    }
+    if (total_added == 0 or total_added > 512) return false;
+
+    for (0..num_blocks) |pbi| {
+        if (cfg.rpo_index[pbi] != cfg_mod.invalid_rpo) continue;
+        const pblk = func.blockConst(BlockId.fromIndex(@intCast(pbi)));
+        const ptid = pblk.terminator() orelse continue;
+        const pt = func.instConst(ptid);
+        switch (pt.op) {
+            .jmp => if (needs[pt.data.jmp.target.index()] != 0) return false,
+            .br_if => {
+                const pbr = func.getBrIf(pt.data.br_if.payload);
+                if (needs[pbr.then_bb.index()] != 0 or needs[pbr.else_bb.index()] != 0) return false;
+            },
+            .br_table => {
+                const pv = func.getBrTable(pt.data.br_table.payload);
+                if (needs[pv.default_bb.index()] != 0) return false;
+                for (0..pv.case_count) |ci| {
+                    if (needs[pv.caseAt(func, @intCast(ci)).target.index()] != 0) return false;
+                }
+            },
+            else => {},
+        }
+    }
+
+    // 4. Add new block params to each needed child `C` in ascending escaping-param order.
+    const child_params = try gpa.alloc([16]InstId, num_blocks);
+    defer gpa.free(child_params);
+    for (child_params) |*cp| cp.* = @splat(.none);
+
+    for (0..num_blocks) |ci| {
+        const mask = needs[ci];
+        if (mask == 0) continue;
+        const cbb = BlockId.fromIndex(@intCast(ci));
+        for (0..esc_count) |ei| {
+            if ((mask & (@as(u16, 1) << @intCast(ei))) != 0) {
+                const pty = func.instConst(orig_params[esc_param_idx[ei]]).ty;
+                child_params[ci][ei] = try func.addBlockParam(gpa, cbb, pty);
+            }
+        }
+    }
+
+    // 5. Rewrite all uses of `orig_params` inside each `DomSubtree(C)` to `child_params[C]`.
+    const rep = try gpa.alloc(InstId, func.insts.items.len);
+    defer gpa.free(rep);
+    @memset(rep, .none);
+
+    for (cfg.rpo) |ubb| {
+        if (ubb == bb) continue;
+        const child = topDomChild(&cfg, ubb, bb);
+        if (child == .none) continue;
+        const mask = needs[child.index()];
+        if (mask == 0) continue;
+        for (0..esc_count) |ei| {
+            if ((mask & (@as(u16, 1) << @intCast(ei))) != 0) {
+                rep[orig_params[esc_param_idx[ei]].index()] = child_params[child.index()][ei];
+            }
+        }
+        for (func.blockConst(ubb).insts.items) |iid| {
+            rewriteOperands(func, iid, rep);
+        }
+        for (0..esc_count) |ei| {
+            if ((mask & (@as(u16, 1) << @intCast(ei))) != 0) {
+                rep[orig_params[esc_param_idx[ei]].index()] = .none;
+            }
+        }
+    }
+
+    // 6. Append forwarded arguments to every reachable edge `p -> C` where `needs[C] != 0`.
+    var tmp_args: std.ArrayListUnmanaged(InstId) = .empty;
+    defer tmp_args.deinit(gpa);
+
+    const buildForwarded = struct {
+        fn f(
+            g: Allocator,
+            fn_ptr: *Func,
+            p: BlockId,
+            dst: BlockId,
+            existing: ExtraRange,
+            root: BlockId,
+            c: *const Cfg,
+            needs_arr: []const u16,
+            cp_arr: []const [16]InstId,
+            orig: *const [17]InstId,
+            esc_idx: *const [16]usize,
+            esc_n: usize,
+            buf: *std.ArrayListUnmanaged(InstId),
+        ) Allocator.Error!?ExtraRange {
+            const dmask = needs_arr[dst.index()];
+            if (dmask == 0) return null;
+            buf.clearRetainingCapacity();
+            try buf.appendSlice(g, fn_ptr.extraInsts(existing));
+            const pchild = if (p == root) BlockId.none else topDomChild(c, p, root);
+            for (0..esc_n) |ei| {
+                if ((dmask & (@as(u16, 1) << @intCast(ei))) != 0) {
+                    const arg = if (p == root) orig[esc_idx[ei]] else cp_arr[pchild.index()][ei];
+                    assert(arg != .none);
+                    try buf.append(g, arg);
+                }
+            }
+            return try fn_ptr.addInstList(g, buf.items);
+        }
+    }.f;
+
+    for (cfg.rpo) |p| {
+        const pblk = func.blockConst(p);
+        const ptid = pblk.terminator() orelse continue;
+        const pt = func.instConst(ptid);
+        switch (pt.op) {
+            .jmp => {
+                if (try buildForwarded(gpa, func, p, pt.data.jmp.target, pt.data.jmp.args, bb, &cfg, needs, child_params, &orig_params, &esc_param_idx, esc_count, &tmp_args)) |nr| {
+                    func.instPtr(ptid).data.jmp.args = nr;
+                }
+            },
+            .br_if => {
+                const pl = pt.data.br_if.payload;
+                const pbr0 = func.getBrIf(pl);
+                if (try buildForwarded(gpa, func, p, pbr0.then_bb, pbr0.then_args, bb, &cfg, needs, child_params, &orig_params, &esc_param_idx, esc_count, &tmp_args)) |nr| {
+                    func.extra.items[pl + 1] = nr.start;
+                    func.extra.items[pl + 2] = nr.len;
+                }
+                const pbr1 = func.getBrIf(pl);
+                if (try buildForwarded(gpa, func, p, pbr1.else_bb, pbr1.else_args, bb, &cfg, needs, child_params, &orig_params, &esc_param_idx, esc_count, &tmp_args)) |nr| {
+                    func.extra.items[pl + 4] = nr.start;
+                    func.extra.items[pl + 5] = nr.len;
+                }
+            },
+            .br_table => {
+                const pl = pt.data.br_table.payload;
+                const pv0 = func.getBrTable(pl);
+                if (try buildForwarded(gpa, func, p, pv0.default_bb, pv0.default_args, bb, &cfg, needs, child_params, &orig_params, &esc_param_idx, esc_count, &tmp_args)) |nr| {
+                    func.extra.items[pl + 1] = nr.start;
+                    func.extra.items[pl + 2] = nr.len;
+                }
+                for (0..pv0.case_count) |ci| {
+                    const pv = func.getBrTable(pl);
+                    const c = pv.caseAt(func, @intCast(ci));
+                    if (try buildForwarded(gpa, func, p, c.target, c.args, bb, &cfg, needs, child_params, &orig_params, &esc_param_idx, esc_count, &tmp_args)) |nr| {
+                        const off = pv.cases_base + @as(u32, @intCast(ci)) * 7;
+                        func.extra.items[off + 5] = nr.start;
+                        func.extra.items[off + 6] = nr.len;
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+
+    return true;
+}
+
+/// Fuses short-circuiting disjoint bitfield branch pairs (`if (c1 and c2) T else F`)
+/// where `c1` and `c2` test disjoint bitfields of the same integer `x` (such as
+/// `std.hash_map.Metadata.isUsed() and metadata.fingerprint == fp`):
+///   `bb1: br_if c1, bb2(), F(args_f)`
+///   `bb2: (<= 3 pure insts); br_if c2, T(args_t), F(args_f)`
+/// into a single branch `bb1: (bb2 pure insts); bit_and(c1, c2); br_if, T(args_t), F(args_f)`.
+/// `gvn` immediately folds `bit_and(c1, c2)` into a single compare `x == (fp | 0x80)` and
+/// `licm` hoists `fp | 0x80` out of the hash-table probe loop!
+fn fuseDisjointBitfieldBranches(gpa: Allocator, func: *Func, stats: *Stats) Allocator.Error!bool {
+    const num_blocks = func.blocks.items.len;
+    if (num_blocks < 3) return false;
+
+    const pred_count = try gpa.alloc(u32, num_blocks);
+    defer gpa.free(pred_count);
+    @memset(pred_count, 0);
+
+    for (0..num_blocks) |bi| {
+        const blk = func.blockConst(BlockId.fromIndex(@intCast(bi)));
+        const tid = blk.terminator() orelse continue;
+        const term = func.instConst(tid);
+        switch (term.op) {
+            .jmp => pred_count[term.data.jmp.target.index()] +|= 1,
+            .br_if => {
+                const br = func.getBrIf(term.data.br_if.payload);
+                pred_count[br.then_bb.index()] +|= 1;
+                pred_count[br.else_bb.index()] +|= 1;
+            },
+            .br_table => {
+                const view = func.getBrTable(term.data.br_table.payload);
+                pred_count[view.default_bb.index()] +|= 1;
+                for (0..view.case_count) |ci| {
+                    pred_count[view.caseAt(func, @intCast(ci)).target.index()] +|= 1;
+                }
+            },
+            else => {},
+        }
+    }
+
+    var changed = false;
+    for (0..num_blocks) |bi| {
+        const bb1 = BlockId.fromIndex(@intCast(bi));
+        const blk1 = func.blockConst(bb1);
+        const tid1 = blk1.terminator() orelse continue;
+        const term1 = func.instConst(tid1);
+        if (term1.op != .br_if) continue;
+
+        const pl1 = term1.data.br_if.payload;
+        const br1 = func.getBrIf(pl1);
+        const c1 = term1.data.br_if.cond;
+        const bf1_raw = gvn.matchBitfieldEq(func, c1, func.target) orelse continue;
+
+        const sides = [2]struct { bb2: BlockId, bb2_args: ExtraRange, fail_bb: BlockId, fail_args: ExtraRange, neg1: bool }{
+            .{ .bb2 = br1.then_bb, .bb2_args = br1.then_args, .fail_bb = br1.else_bb, .fail_args = br1.else_args, .neg1 = false },
+            .{ .bb2 = br1.else_bb, .bb2_args = br1.else_args, .fail_bb = br1.then_bb, .fail_args = br1.then_args, .neg1 = true },
+        };
+
+        for (sides) |side| {
+            if (side.bb2 == bb1 or side.bb2 == side.fail_bb or side.bb2.index() == 0) continue;
+            if (side.bb2_args.len != 0) continue;
+            if (pred_count[side.bb2.index()] != 1) continue;
+            // For negated c1, only invert single-bit constant tests so the conjunction remains a BitfieldEq.
+            if (side.neg1 and (bf1_raw.val != .none or !std.math.isPowerOfTwo(bf1_raw.mask))) continue;
+
+            const blk2 = func.blockConst(side.bb2);
+            if (blk2.params.items.len != 0) continue;
+            if (blk2.insts.items.len == 0 or blk2.insts.items.len > 4) continue;
+            const tid2 = blk2.insts.items[blk2.insts.items.len - 1];
+            const term2 = func.instConst(tid2);
+            if (term2.op != .br_if) continue;
+
+            var all_pure = true;
+            for (blk2.insts.items[0 .. blk2.insts.items.len - 1]) |iid| {
+                if (!func.instConst(iid).op.isPure()) {
+                    all_pure = false;
+                    break;
+                }
+            }
+            if (!all_pure) continue;
+
+            const br2 = func.getBrIf(term2.data.br_if.payload);
+            const c2 = term2.data.br_if.cond;
+            const bf2_raw = gvn.matchBitfieldEq(func, c2, func.target) orelse continue;
+            if (bf1_raw.base != bf2_raw.base or bf1_raw.ty != bf2_raw.ty) continue;
+            if ((bf1_raw.mask & bf2_raw.mask) != 0) continue;
+
+            const fail_args_slice = func.extraInsts(side.fail_args);
+            const match_else = br2.else_bb == side.fail_bb and std.mem.eql(InstId, func.extraInsts(br2.else_args), fail_args_slice);
+            const match_then = br2.then_bb == side.fail_bb and std.mem.eql(InstId, func.extraInsts(br2.then_args), fail_args_slice);
+            if (!match_else and !match_then) continue;
+
+            const neg2 = !match_else;
+            if (neg2 and (bf2_raw.val != .none or !std.math.isPowerOfTwo(bf2_raw.mask))) continue;
+
+            const succ_bb = if (neg2) br2.else_bb else br2.then_bb;
+            const succ_args = if (neg2) br2.else_args else br2.then_args;
+            const fail_bb = side.fail_bb;
+            const fail_args = side.fail_args;
+
+            // Hoist `bb2`'s pure instructions into `bb1` before `term1`, combine `c1 & c2`,
+            // and rewrite `term1` to branch directly to `succ_bb` / `fail_bb`.
+            _ = func.blockPtr(bb1).insts.pop(); // remove `tid1` temporarily
+            const n_hoist = func.blockConst(side.bb2).insts.items.len - 1;
+            for (0..n_hoist) |hi| {
+                const hi_id = func.blockConst(side.bb2).insts.items[hi];
+                func.instPtr(hi_id).block = bb1;
+                try func.blockPtr(bb1).insts.append(gpa, hi_id);
+            }
+            const c1_eff = if (side.neg1)
+                try func.appendInst(gpa, bb1, .bit_not, .i1, .{ .un = .{ .a = c1 } })
+            else
+                c1;
+            const c2_eff = if (neg2)
+                try func.appendInst(gpa, bb1, .bit_not, .i1, .{ .un = .{ .a = c2 } })
+            else
+                c2;
+            const fused_cond = try func.appendInst(gpa, bb1, .bit_and, .i1, .{ .bin = .{ .a = c1_eff, .b = c2_eff } });
+
+            func.instPtr(tid1).data.br_if.cond = fused_cond;
+            func.extra.items[pl1 + 0] = @backingInt(succ_bb);
+            func.extra.items[pl1 + 1] = succ_args.start;
+            func.extra.items[pl1 + 2] = succ_args.len;
+            func.extra.items[pl1 + 3] = @backingInt(fail_bb);
+            func.extra.items[pl1 + 4] = fail_args.start;
+            func.extra.items[pl1 + 5] = fail_args.len;
+            try func.blockPtr(bb1).insts.append(gpa, tid1);
+
+            func.instPtr(tid2).block = .none;
+            func.blockPtr(side.bb2).insts.clearRetainingCapacity();
+            pred_count[side.bb2.index()] = 0;
+
+            stats.branches_folded += 1;
+            changed = true;
+            break;
+        }
+    }
     return changed;
 }
 

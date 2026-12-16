@@ -2594,29 +2594,44 @@ const Emitter = struct {
                 const default_bb = succs[0].target;
 
                 // Dense unsigned jump table for non-PIC ELF (`jmp *table(,%r10,8)`):
-                // eliminates sequential mispredicted branch chains on switches like AST/bytecode/JSON dispatch!
-                // Require >= 2 distinct case targets so single-target sets (like whitespace `' '|'\t'|'\n'|'\r'`)
-                // use the faster branch-predictor-friendly 64-bit `bt` bitmask path below instead of an indirect jump!
-                if (self.allow_jump_table and cases.len >= 4) jt: {
+                // eliminates sequential mispredicted branch chains on switches like AST/bytecode/JSON dispatch.
+                // Gate on distinct non-default target blocks (not raw range span!) so 2-target character-class
+                // range switches (e.g. `0x01..0x09, 0x0b..0x1f, 0x7f` in `std.zig.Tokenizer`) stay compact
+                // range/branch checks instead of emitting 1 KB inline jump tables in `.text`.
+                // Requiring `distinct_targets >= 5` and `distinct_targets * 12 >= table_len` bounds table
+                // overhead to <= 96 bytes per distinct arm while preserving dense multi-arm dispatch tables.
+                if (self.allow_jump_table and cases.len >= 5) jt: {
                     var min_lo: u64 = std.math.maxInt(u64);
                     var max_hi: u64 = 0;
-                    var total_items: u64 = 0;
-                    const first_tgt = succs[cases[0].succ_idx].target;
-                    var multi_target = false;
+                    // Since `span < 512` (`table_len <= 512`), 48 distinct targets already guarantees
+                    // `48 * 12 = 576 >= table_len`, so a fixed stack buffer is exact with zero heap allocs.
+                    var seen_targets: [48]mach.MBlockId = undefined;
+                    var distinct_targets: usize = 0;
                     for (cases) |c| {
                         if (c.lo > c.hi) break :jt;
-                        if (succs[c.succ_idx].target != first_tgt) multi_target = true;
                         if (c.lo < min_lo) min_lo = c.lo;
                         if (c.hi > max_hi) max_hi = c.hi;
-                        total_items +|= (c.hi - c.lo) +| 1;
+                        const tgt = succs[c.succ_idx].target;
+                        if (tgt != default_bb and distinct_targets < seen_targets.len) {
+                            var found = false;
+                            for (seen_targets[0..distinct_targets]) |st| {
+                                if (st == tgt) {
+                                    found = true;
+                                    break;
+                                }
+                            }
+                            if (!found) {
+                                seen_targets[distinct_targets] = tgt;
+                                distinct_targets += 1;
+                            }
+                        }
                     }
-                    if (!multi_target) break :jt;
+                    if (distinct_targets < 5) break :jt;
                     if (min_lo > std.math.maxInt(i32)) break :jt;
                     const span: u64 = max_hi - min_lo;
                     if (span >= 512) break :jt;
                     const table_len: usize = @intCast(span + 1);
-                    const max_inv_density: u64 = if (table_len <= 128) 6 else 4;
-                    if (total_items * max_inv_density < table_len) break :jt;
+                    if (distinct_targets * 12 < table_len) break :jt;
 
                     const table_start = self.table.items.len;
                     const disp_bytes: u64 = @as(u64, table_start) * 8;
@@ -3603,5 +3618,87 @@ test "emit_mir: conditional vzeroupper skips scalar-only functions and scalar fa
         }
         try testing.expectEqual(@as(usize, 2), ret_count);
         try testing.expectEqual(@as(usize, 1), vzu_count);
+    }
+}
+
+test "emit_mir: br_table jump-table heuristic rejects few-target ranges and keeps dense 6-target switches" {
+    const testing = std.testing;
+    const cfg_mod = @import("../../cfg.zig");
+    const gpa = testing.allocator;
+
+    // 1. 2-target range switch (`0x01..0x09, 0x0b..0x1f -> B1`, `0x20, 0x7f -> B2`, `default -> B0`):
+    //    MUST NOT emit a 1 KB jump table (`table.len == 0`); uses compact range/branch checks instead.
+    {
+        var f = ir.Func.init("emit_br_table_2target_ranges", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const b_def = try f.addBlock(gpa);
+        const b1 = try f.addBlock(gpa);
+        const b2 = try f.addBlock(gpa);
+
+        const ch = try f.addBlockParam(gpa, bb0, .i8);
+        _ = try f.addBrTable(gpa, bb0, ch, b_def, &.{}, &.{
+            .{ .lo = 0x01, .hi = 0x09, .target = b1, .args = &.{} },
+            .{ .lo = 0x0b, .hi = 0x1f, .target = b1, .args = &.{} },
+            .{ .lo = 0x20, .hi = 0x20, .target = b2, .args = &.{} },
+            .{ .lo = 0x7f, .hi = 0x7f, .target = b2, .args = &.{} },
+        });
+
+        const r0 = try f.addIconst(gpa, b_def, .i64, 0);
+        _ = try f.addRet(gpa, b_def, &.{r0});
+        const r1 = try f.addIconst(gpa, b1, .i64, 1);
+        _ = try f.addRet(gpa, b1, &.{r1});
+        const r2 = try f.addIconst(gpa, b2, .i64, 2);
+        _ = try f.addRet(gpa, b2, &.{r2});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, true);
+        defer emit_res.mir.deinit(gpa);
+        try testing.expectEqual(@as(usize, 0), emit_res.mir.table.len);
+    }
+
+    // 2. 6-target dense switch (`0..5 -> 6 distinct targets`): MUST emit a 6-entry jump table.
+    {
+        var f = ir.Func.init("emit_br_table_6target_dense", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const b_def = try f.addBlock(gpa);
+        var arms: [6]ir.BlockId = undefined;
+        for (0..6) |i| arms[i] = try f.addBlock(gpa);
+
+        const x = try f.addBlockParam(gpa, bb0, .i8);
+        var cases: [6]ir.Func.SwitchCaseInput = undefined;
+        for (0..6) |i| {
+            cases[i] = .{ .lo = i, .hi = i, .target = arms[i], .args = &.{} };
+        }
+        _ = try f.addBrTable(gpa, bb0, x, b_def, &.{}, &cases);
+
+        const rd = try f.addIconst(gpa, b_def, .i64, 99);
+        _ = try f.addRet(gpa, b_def, &.{rd});
+        for (0..6) |i| {
+            const rv = try f.addIconst(gpa, arms[i], .i64, i + 10);
+            _ = try f.addRet(gpa, arms[i], &.{rv});
+        }
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, true);
+        defer emit_res.mir.deinit(gpa);
+        try testing.expectEqual(@as(usize, 6), emit_res.mir.table.len);
     }
 }

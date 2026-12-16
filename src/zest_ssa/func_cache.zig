@@ -61,7 +61,7 @@ pub const CACHE_SUBDIR = "zest_ssa_v1";
 pub const CACHE_MAGIC: [8]u8 = "ZESTSSA1".*;
 /// Bump whenever ZestSSA optimization passes, isel, regalloc, emit_mir, or the wire
 /// format changes in a way that alters emitted MIR for the same lowered `ir.Func`.
-pub const CACHE_FORMAT_VERSION: u32 = 4;
+pub const CACHE_FORMAT_VERSION: u32 = 5;
 pub const HEADER_SIZE: usize = 64;
 pub const INST_DATA_WIRE_SIZE: usize = 8;
 pub const SYM_PATCH_WIRE_SIZE: usize = 12;
