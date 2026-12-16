@@ -337,6 +337,10 @@ pub fn run(gpa: Allocator, func: *Func, cfg: *const Cfg) Allocator.Error!Stats {
     defer removed.deinit(gpa);
     try removed.appendNTimes(gpa, false, orig_num_insts);
 
+    var subsumed_loads: std.ArrayListUnmanaged(bool) = .empty;
+    defer subsumed_loads.deinit(gpa);
+    try subsumed_loads.appendNTimes(gpa, false, orig_num_insts);
+
     var gvn_map: std.AutoHashMapUnmanaged(GvnKey, InstId) = .empty;
     defer gvn_map.deinit(gpa);
 
@@ -355,6 +359,7 @@ pub fn run(gpa: Allocator, func: *Func, cfg: *const Cfg) Allocator.Error!Stats {
         .func = func,
         .replace = &replace,
         .removed = &removed,
+        .subsumed_loads = &subsumed_loads,
         .gvn_map = &gvn_map,
         .undo_log = &undo_log,
         .hoisted_consts = &hoisted_consts,
@@ -454,16 +459,234 @@ pub fn run(gpa: Allocator, func: *Func, cfg: *const Cfg) Allocator.Error!Stats {
 
     // Pure DCE across reachable blocks (counting uses across ALL blocks so unreachable
     // blocks stay verifier-valid!).
-    try runPureDce(gpa, func, cfg, &stats);
+    try runPureDce(gpa, func, cfg, subsumed_loads.items, &stats);
 
     return stats;
 }
+
+/// Canonical decomposed memory address for intra-block store-to-load forwarding and
+/// contiguous multi-byte load coalescing (`bswap32(load32)`).
+///
+/// Represents `base + (idx << scale_shift) + off` (or `stack_slot[base_id] + (idx << scale_shift) + off`).
+/// Distributing `shl(add/sub(idx, k), s)` over pointer-width (64-bit) wrapping arithmetic is
+/// exact mod 2^64 (`((idx +% k) << s) == (idx << s) +% (k << s)`), allowing `w[i]` and
+/// `w[(i + 2) - 2]` after loop unrolling to share identical `(base_id, idx_id, scale_shift, off)`.
+const CanonAddr = struct {
+    base_id: u32,
+    is_slot: bool,
+    idx_id: InstId = .none,
+    scale_shift: u6 = 0,
+    off: i64,
+
+    fn sameBase(a: CanonAddr, b: CanonAddr) bool {
+        return a.is_slot == b.is_slot and
+            a.base_id == b.base_id and
+            a.idx_id == b.idx_id and
+            a.scale_shift == b.scale_shift;
+    }
+
+    fn eql(a: CanonAddr, b: CanonAddr) bool {
+        return a.sameBase(b) and a.off == b.off;
+    }
+
+    /// Returns true iff `[a.off, a.off + a_size)` and `[b.off, b.off + b_size)` are
+    /// proven non-overlapping (disjoint stack slots, or same base with non-overlapping
+    /// constant byte ranges checked at target pointer width so 32-bit wraparound cannot
+    /// produce false disjointness).
+    fn isProvenDisjoint(a: CanonAddr, a_size: i64, b: CanonAddr, b_size: i64, is_ptr32: bool) bool {
+        if (a.is_slot and b.is_slot and a.base_id != b.base_id) return true;
+        if (a.sameBase(b)) {
+            const a_end = checkedPtrAdd(a.off, a_size, is_ptr32) orelse return false;
+            const b_end = checkedPtrAdd(b.off, b_size, is_ptr32) orelse return false;
+            return a_end <= b.off or b_end <= a.off;
+        }
+        return false;
+    }
+};
+
+/// Sign-extends a pointer-width constant immediate to `i64` so 32-bit targets
+/// (`ptr_bits == 32`) treat `0xffff_ffff` as `-1` rather than `+4294967295`.
+inline fn signExtendPtrImm(imm: u64, is_ptr32: bool) i64 {
+    return if (is_ptr32)
+        @as(i64, @as(i32, @truncate(@as(i64, @bitCast(imm)))))
+    else
+        @bitCast(imm);
+}
+
+/// Checked signed addition at target pointer width (`i32` for 32-bit targets, `i64` for 64-bit).
+inline fn checkedPtrAdd(a: i64, b: i64, is_ptr32: bool) ?i64 {
+    if (is_ptr32) {
+        const a32 = std.math.cast(i32, a) orelse return null;
+        const b32 = std.math.cast(i32, b) orelse return null;
+        return @as(i64, std.math.add(i32, a32, b32) catch return null);
+    }
+    return std.math.add(i64, a, b) catch return null;
+}
+
+/// Checked signed subtraction at target pointer width (`i32` for 32-bit targets, `i64` for 64-bit).
+inline fn checkedPtrSub(a: i64, b: i64, is_ptr32: bool) ?i64 {
+    if (is_ptr32) {
+        const a32 = std.math.cast(i32, a) orelse return null;
+        const b32 = std.math.cast(i32, b) orelse return null;
+        return @as(i64, std.math.sub(i32, a32, b32) catch return null);
+    }
+    return std.math.sub(i64, a, b) catch return null;
+}
+
+/// Checked exact left shift at target pointer width (`i32` for 32-bit targets, `i64` for 64-bit).
+inline fn checkedPtrShl(a: i64, sh: u6, is_ptr32: bool) ?i64 {
+    if (is_ptr32) {
+        const a32 = std.math.cast(i32, a) orelse return null;
+        return @as(i64, std.math.shlExact(i32, a32, @intCast(sh)) catch return null);
+    }
+    return std.math.shlExact(i64, a, sh) catch return null;
+}
+
+/// Decomposes `(ptr, off)` into a canonical `CanonAddr` by peeling constant `ptr_add`
+/// chains, `stack_addr` bases, and scaled pointer-width index offsets `shl(idx + k, s)`.
+/// Enforces pointer-width signed overflow checks so 32-bit wraparound can never produce
+/// false disjointness.
+fn canonicalMemAddr(func: *const Func, ptr_in: InstId, off_in: i32) CanonAddr {
+    const is_ptr32 = func.target.ptr_bits == 32;
+    var cur = ptr_in;
+    var off: i64 = off_in;
+    var idx_id: InstId = .none;
+    var scale_shift: u6 = 0;
+
+    var depth: usize = 0;
+    while (depth < 8) : (depth += 1) {
+        const inst = func.instConst(cur);
+        switch (inst.op) {
+            .stack_addr => {
+                const so = inst.data.slot_off;
+                const total = checkedPtrAdd(off, @as(i64, so.off), is_ptr32) orelse break;
+                return .{
+                    .base_id = so.slot.index(),
+                    .is_slot = true,
+                    .idx_id = idx_id,
+                    .scale_shift = scale_shift,
+                    .off = total,
+                };
+            },
+            .ptr_add => {
+                const rhs = func.instConst(inst.data.bin.b);
+                if (rhs.op == .iconst) {
+                    const delta = signExtendPtrImm(rhs.data.imm64, is_ptr32);
+                    off = checkedPtrAdd(off, delta, is_ptr32) orelse break;
+                    cur = inst.data.bin.a;
+                    continue;
+                }
+                if (idx_id == .none and rhs.ty == func.target.ptrIntType()) {
+                    var idx_expr = inst.data.bin.b;
+                    // First peel outer constant byte offsets `add(shl(i, s), k)` / `sub(shl(i, s), k)`
+                    // (e.g. `block[i * 4 + 1]` in big-endian word loads!).
+                    var outer_off: i64 = 0;
+                    var outer_steps: usize = 0;
+                    var outer_ok = true;
+                    while (outer_steps < 4) : (outer_steps += 1) {
+                        const oe = func.instConst(idx_expr);
+                        if (oe.ty != func.target.ptrIntType()) break;
+                        if (oe.op == .add) {
+                            const ob = func.instConst(oe.data.bin.b);
+                            if (ob.op == .iconst) {
+                                outer_off = checkedPtrAdd(outer_off, signExtendPtrImm(ob.data.imm64, is_ptr32), is_ptr32) orelse {
+                                    outer_ok = false;
+                                    break;
+                                };
+                                idx_expr = oe.data.bin.a;
+                                continue;
+                            }
+                        } else if (oe.op == .sub) {
+                            const ob = func.instConst(oe.data.bin.b);
+                            if (ob.op == .iconst) {
+                                outer_off = checkedPtrSub(outer_off, signExtendPtrImm(ob.data.imm64, is_ptr32), is_ptr32) orelse {
+                                    outer_ok = false;
+                                    break;
+                                };
+                                idx_expr = oe.data.bin.a;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    if (!outer_ok) break;
+                    var sh: u6 = 0;
+                    const sh_cand = func.instConst(idx_expr);
+                    if (sh_cand.op == .shl) {
+                        const sh_i = func.instConst(sh_cand.data.bin.b);
+                        if (sh_i.op == .iconst and sh_i.data.imm64 <= 3) {
+                            idx_expr = sh_cand.data.bin.a;
+                            sh = @intCast(sh_i.data.imm64);
+                        }
+                    }
+                    // Then peel inner constant element offsets `shl(add(idx, k), s)` / `shl(sub(idx, k), s)`.
+                    var inner_off: i64 = 0;
+                    var peel_steps: usize = 0;
+                    var inner_ok = true;
+                    while (peel_steps < 4) : (peel_steps += 1) {
+                        const ie = func.instConst(idx_expr);
+                        if (ie.ty != func.target.ptrIntType()) break;
+                        if (ie.op == .add) {
+                            const ib = func.instConst(ie.data.bin.b);
+                            if (ib.op == .iconst) {
+                                inner_off = checkedPtrAdd(inner_off, signExtendPtrImm(ib.data.imm64, is_ptr32), is_ptr32) orelse {
+                                    inner_ok = false;
+                                    break;
+                                };
+                                idx_expr = ie.data.bin.a;
+                                continue;
+                            }
+                        } else if (ie.op == .sub) {
+                            const ib = func.instConst(ie.data.bin.b);
+                            if (ib.op == .iconst) {
+                                inner_off = checkedPtrSub(inner_off, signExtendPtrImm(ib.data.imm64, is_ptr32), is_ptr32) orelse {
+                                    inner_ok = false;
+                                    break;
+                                };
+                                idx_expr = ie.data.bin.a;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    if (!inner_ok) break;
+                    const scaled_off = checkedPtrShl(inner_off, sh, is_ptr32) orelse break;
+                    const delta_off = checkedPtrAdd(outer_off, scaled_off, is_ptr32) orelse break;
+                    off = checkedPtrAdd(off, delta_off, is_ptr32) orelse break;
+                    idx_id = idx_expr;
+                    scale_shift = sh;
+                    cur = inst.data.bin.a;
+                    continue;
+                }
+                break;
+            },
+            else => break,
+        }
+    }
+
+    return .{
+        .base_id = cur.index(),
+        .is_slot = false,
+        .idx_id = idx_id,
+        .scale_shift = scale_shift,
+        .off = off,
+    };
+}
+
+/// Entry in the per-block local store-to-load / load-to-load forwarding table.
+const MemEntry = struct {
+    addr: CanonAddr,
+    size: i64,
+    ty: ScalarType,
+    val: InstId,
+};
 
 const GvnCtx = struct {
     gpa: Allocator,
     func: *Func,
     replace: *std.ArrayListUnmanaged(InstId),
     removed: *std.ArrayListUnmanaged(bool),
+    subsumed_loads: *std.ArrayListUnmanaged(bool),
     gvn_map: *std.AutoHashMapUnmanaged(GvnKey, InstId),
     undo_log: *std.ArrayListUnmanaged(GvnKey),
     hoisted_consts: *std.ArrayListUnmanaged(InstId),
@@ -483,12 +706,19 @@ const GvnCtx = struct {
         });
         try self.replace.append(self.gpa, .none);
         try self.removed.append(self.gpa, false);
+        try self.subsumed_loads.append(self.gpa, false);
         try self.hoisted_consts.append(self.gpa, id);
         try self.hoisted_const_map.put(self.gpa, key, id);
         return id;
     }
 
     fn processBlock(self: *GvnCtx, bb: BlockId) Allocator.Error!void {
+        // Per-block local store-to-load and load-to-load forwarding table.
+        // Kept small and stack-allocated (zero heap churn) while covering unrolled
+        // loops like SHA-256's 4x message schedule (`w[i]` -> `w[(i+2)-2]`).
+        var recent_mem: [32]MemEntry = undefined;
+        var recent_len: usize = 0;
+
         var idx: usize = 0;
         while (idx < self.func.blockConst(bb).insts.items.len) : (idx += 1) {
             const iid = self.func.blockConst(bb).insts.items[idx];
@@ -503,8 +733,92 @@ const GvnCtx = struct {
                 continue;
             }
 
-            // 3. DomTree GVN lookup/insert for pure instructions.
+            // 3. Local intra-block store-to-load / load-to-load forwarding.
             const inst = self.func.instConst(iid);
+            switch (inst.op) {
+                .call, .call_indirect, .memcpy, .memmove, .memset => {
+                    recent_len = 0;
+                },
+                .vload_ext => {
+                    if (inst.data.vload_ext.flags.is_volatile or inst.data.vload_ext.flags.is_atomic) {
+                        recent_len = 0;
+                    }
+                },
+                .store => {
+                    const st = inst.data.store;
+                    if (st.flags.is_volatile or st.flags.is_atomic) {
+                        recent_len = 0;
+                    } else {
+                        const val_ty = self.func.instConst(st.val).ty;
+                        const st_size: i64 = @intCast(val_ty.byteSize(self.func.target));
+                        const st_addr = canonicalMemAddr(self.func, st.ptr, st.off);
+                        // Evict any prior entry that may alias this store.
+                        const is_ptr32 = self.func.target.ptr_bits == 32;
+                        var w: usize = 0;
+                        for (recent_mem[0..recent_len]) |entry| {
+                            if (CanonAddr.isProvenDisjoint(entry.addr, entry.size, st_addr, st_size, is_ptr32)) {
+                                recent_mem[w] = entry;
+                                w += 1;
+                            }
+                        }
+                        recent_len = w;
+                        if (st_size > 0) {
+                            if (recent_len == recent_mem.len) {
+                                std.mem.copyForwards(MemEntry, recent_mem[0 .. recent_mem.len - 1], recent_mem[1..recent_mem.len]);
+                                recent_len -= 1;
+                            }
+                            recent_mem[recent_len] = .{
+                                .addr = st_addr,
+                                .size = st_size,
+                                .ty = val_ty,
+                                .val = st.val,
+                            };
+                            recent_len += 1;
+                        }
+                    }
+                },
+                .load => {
+                    const ld = inst.data.load;
+                    if (ld.flags.is_volatile or ld.flags.is_atomic) {
+                        recent_len = 0;
+                    } else {
+                        const ld_size: i64 = @intCast(inst.ty.byteSize(self.func.target));
+                        const ld_addr = canonicalMemAddr(self.func, ld.ptr, ld.off);
+                        var forwarded: ?InstId = null;
+                        var ri: usize = recent_len;
+                        while (ri > 0) {
+                            ri -= 1;
+                            const entry = recent_mem[ri];
+                            if (entry.addr.eql(ld_addr) and entry.size == ld_size and entry.ty == inst.ty) {
+                                forwarded = entry.val;
+                                break;
+                            }
+                        }
+                        if (forwarded) |val_id| {
+                            self.replace.items[iid.index()] = val_id;
+                            self.removed.items[iid.index()] = true;
+                            self.stats.gvn_hits += 1;
+                            continue;
+                        }
+                        if (ld_size > 0) {
+                            if (recent_len == recent_mem.len) {
+                                std.mem.copyForwards(MemEntry, recent_mem[0 .. recent_mem.len - 1], recent_mem[1..recent_mem.len]);
+                                recent_len -= 1;
+                            }
+                            recent_mem[recent_len] = .{
+                                .addr = ld_addr,
+                                .size = ld_size,
+                                .ty = inst.ty,
+                                .val = iid,
+                            };
+                            recent_len += 1;
+                        }
+                    }
+                },
+                else => {},
+            }
+
+            // 4. DomTree GVN lookup/insert for pure instructions.
             if (makeGvnKey(inst)) |key| {
                 if (self.gvn_map.get(key)) |existing| {
                     self.replace.items[iid.index()] = existing;
@@ -519,8 +833,8 @@ const GvnCtx = struct {
     }
 
     /// Inserts a new pure instruction into `bb` immediately before `bb.insts[idx.*]`,
-    /// keeping `replace`/`removed` synchronized and advancing `idx.*` so the loop
-    /// continues pointing at the same instruction.
+    /// keeping `replace`/`removed`/`subsumed_loads` synchronized and advancing `idx.*`
+    /// so the loop continues pointing at the same instruction.
     fn insertInstBefore(
         self: *GvnCtx,
         bb: BlockId,
@@ -538,6 +852,7 @@ const GvnCtx = struct {
         });
         try self.replace.append(self.gpa, .none);
         try self.removed.append(self.gpa, false);
+        try self.subsumed_loads.append(self.gpa, false);
         try self.func.blockPtr(bb).insts.insert(self.gpa, idx.*, id);
         idx.* += 1;
         return id;
@@ -584,6 +899,26 @@ const GvnCtx = struct {
                     return null;
                 }
                 if (b_i.op == .iconst and b_i.data.imm64 == 0) return a_id;
+                // Reassociate constant offsets: `add(add(x, c1), c2) -> add(x, c1 +% c2)` and
+                // `add(sub(x, c1), c2) -> add(x, c2 -% c1)`. Exact in wrapping modular arithmetic;
+                // collapses chained IV increments in unrolled loops so `isel` folds `shl(add(i, k), s)`
+                // directly into SIB displacements instead of keeping intermediate IVs live.
+                if (b_i.op == .iconst and (a_i.op == .add or a_i.op == .sub)) {
+                    const a_rhs = self.func.instConst(a_i.data.bin.b);
+                    if (a_rhs.op == .iconst) {
+                        const base = a_i.data.bin.a;
+                        const c_sum = if (a_i.op == .add)
+                            (a_rhs.data.imm64 +% b_i.data.imm64) & mask
+                        else
+                            (b_i.data.imm64 -% a_rhs.data.imm64) & mask;
+                        if (c_sum == 0) return base;
+                        const sum_c = try self.getOrCreateHoistedIconst(inst.ty, c_sum);
+                        const m = self.func.instPtr(iid);
+                        m.data = .{ .bin = .{ .a = base, .b = sum_c } };
+                        self.stats.insts_simplified += 1;
+                        return null;
+                    }
+                }
                 // Rotate recognition: `add(shl(x, k), shr_u(x, W-k))` -> `rotl(x, k)`
                 if (try self.tryFoldRotate(iid, a_id, b_id)) return null;
             },
@@ -608,6 +943,21 @@ const GvnCtx = struct {
                 if (a_i.op == .add) {
                     if (a_i.data.bin.a == b_id) return a_i.data.bin.b;
                     if (a_i.data.bin.b == b_id) return a_i.data.bin.a;
+                    // Reassociate constant offset: `sub(add(x, c1), c2) -> add(x, c1 -% c2)` (or `x` if equal).
+                    if (b_i.op == .iconst) {
+                        const a_rhs = self.func.instConst(a_i.data.bin.b);
+                        if (a_rhs.op == .iconst) {
+                            const base = a_i.data.bin.a;
+                            const diff = (a_rhs.data.imm64 -% b_i.data.imm64) & mask;
+                            if (diff == 0) return base;
+                            const diff_c = try self.getOrCreateHoistedIconst(inst.ty, diff);
+                            const m = self.func.instPtr(iid);
+                            m.op = .add;
+                            m.data = .{ .bin = .{ .a = base, .b = diff_c } };
+                            self.stats.insts_simplified += 1;
+                            return null;
+                        }
+                    }
                 }
             },
             .mul => {
@@ -763,6 +1113,7 @@ const GvnCtx = struct {
                     }
                 }
                 if (try self.tryFoldRotate(iid, a_id, b_id)) return null;
+                if (try self.tryFoldBeLoad32(bb, idx, iid)) return null;
             },
             .bit_xor => {
                 const mask = typeMask(inst.ty, target) orelse return null;
@@ -780,6 +1131,34 @@ const GvnCtx = struct {
                 }
                 if (b_i.op == .iconst and (b_i.data.imm64 & mask) == 0) return a_id;
                 if (try self.tryFoldRotate(iid, a_id, b_id)) return null;
+                // Boolean distributive factoring: `(a & b) ^ (a & c)` (any operand order)
+                // -> `a & (b ^ c)`. Saves one bitwise instruction and shortens critical path
+                // (e.g. SHA-256 `maj = (a & b) ^ (a & c) ^ (b & c)`).
+                if (a_i.op == .bit_and and b_i.op == .bit_and) {
+                    const a1 = a_i.data.bin.a;
+                    const a2 = a_i.data.bin.b;
+                    const b1 = b_i.data.bin.a;
+                    const b2 = b_i.data.bin.b;
+                    const factored: ?struct { common: InstId, x: InstId, y: InstId } =
+                        if (a1 == b1)
+                            .{ .common = a1, .x = a2, .y = b2 }
+                        else if (a1 == b2)
+                            .{ .common = a1, .x = a2, .y = b1 }
+                        else if (a2 == b1)
+                            .{ .common = a2, .x = a1, .y = b2 }
+                        else if (a2 == b2)
+                            .{ .common = a2, .x = a1, .y = b1 }
+                        else
+                            null;
+                    if (factored) |f| {
+                        const xor_xy = try self.insertInstBefore(bb, idx, .bit_xor, inst.ty, .{ .bin = .{ .a = f.x, .b = f.y } });
+                        const cur = self.func.instPtr(iid);
+                        cur.op = .bit_and;
+                        cur.data = .{ .bin = .{ .a = f.common, .b = xor_xy } };
+                        self.stats.insts_simplified += 1;
+                        return null;
+                    }
+                }
             },
             .shl, .shr_u, .shr_s => {
                 const bits = inst.ty.bitSize(target);
@@ -977,6 +1356,131 @@ const GvnCtx = struct {
             else => {},
         }
         return null;
+    }
+
+    /// Recognizes the standard 4-byte big-endian u32 load assembly idiom within a single
+    /// basic block on little-endian targets:
+    ///   `(zext(load8(p + 0)) << 24) | (zext(load8(p + 1)) << 16) | (zext(load8(p + 2)) << 8) | zext(load8(p + 3))`
+    /// (in any associative `|` tree order) with no intervening memory writes/barriers between
+    /// the earliest byte load and `iid`, and replaces it with `bswap(load32(p))`.
+    /// Marks the 4 replaced byte loads in `subsumed_loads` so pure DCE deletes them if dead
+    /// (safe because `load32(p)` unconditionally accesses the exact same 4 bytes `[p..p+4)`).
+    fn tryFoldBeLoad32(self: *GvnCtx, bb: BlockId, idx: *usize, iid: InstId) Allocator.Error!bool {
+        if (self.func.target.endian != .little) return false;
+        const inst = self.func.instConst(iid);
+        if (inst.ty != .i32 or inst.op != .bit_or) return false;
+
+        // Collect up to 4 associative `.bit_or` leaves.
+        var leaves: [4]InstId = undefined;
+        var leaf_count: usize = 0;
+        var work: [8]InstId = undefined;
+        var work_len: usize = 0;
+        work[0] = inst.data.bin.a;
+        work[1] = inst.data.bin.b;
+        work_len = 2;
+
+        while (work_len > 0) {
+            work_len -= 1;
+            const cur_id = work[work_len];
+            const cur = self.func.instConst(cur_id);
+            if (cur.op == .bit_or and cur.ty == .i32 and cur.block == bb) {
+                if (work_len + 2 > work.len) return false;
+                work[work_len] = cur.data.bin.a;
+                work[work_len + 1] = cur.data.bin.b;
+                work_len += 2;
+            } else {
+                if (leaf_count >= 4) return false;
+                leaves[leaf_count] = cur_id;
+                leaf_count += 1;
+            }
+        }
+        if (leaf_count != 4) return false;
+
+        // Match each leaf to one of the 4 big-endian byte lanes:
+        // lane 0 -> shift 24 (p+0), lane 1 -> shift 16 (p+1), lane 2 -> shift 8 (p+2), lane 3 -> shift 0 (p+3).
+        var lane_loads: [4]InstId = @splat(.none);
+        var lane_addrs: [4]CanonAddr = undefined;
+        for (leaves) |leaf_id| {
+            const leaf = self.func.instConst(leaf_id);
+            var zext_id = leaf_id;
+            var shift: u64 = 0;
+            if (leaf.op == .shl) {
+                const sh_i = self.func.instConst(leaf.data.bin.b);
+                if (sh_i.op != .iconst) return false;
+                shift = sh_i.data.imm64;
+                if (shift != 8 and shift != 16 and shift != 24) return false;
+                zext_id = leaf.data.bin.a;
+            }
+            const zx = self.func.instConst(zext_id);
+            if (zx.op != .zext or zx.ty != .i32) return false;
+            const ld_id = zx.data.un.a;
+            const ld = self.func.instConst(ld_id);
+            if (ld.op != .load or ld.ty != .i8 or ld.block != bb) return false;
+            if (ld.data.load.flags.is_volatile or ld.data.load.flags.is_atomic) return false;
+
+            const lane: usize = switch (shift) {
+                24 => 0,
+                16 => 1,
+                8 => 2,
+                0 => 3,
+                else => return false,
+            };
+            if (lane_loads[lane] != .none) return false;
+            lane_loads[lane] = ld_id;
+            lane_addrs[lane] = canonicalMemAddr(self.func, ld.data.load.ptr, ld.data.load.off);
+        }
+
+        // Verify all 4 addresses are contiguous: `addr[k] == addr[0] + k`.
+        const a0 = lane_addrs[0];
+        for (1..4) |k| {
+            if (!lane_addrs[k].sameBase(a0)) return false;
+            const expected_off = std.math.add(i64, a0.off, @as(i64, @intCast(k))) catch return false;
+            if (lane_addrs[k].off != expected_off) return false;
+        }
+
+        // Find earliest byte load position in `bb` and verify no intervening memory writes/barriers
+        // between it and `idx.*`.
+        const blk_insts = self.func.blockConst(bb).insts.items;
+        var min_pos: usize = idx.*;
+        var found_loads: usize = 0;
+        for (blk_insts[0..idx.*], 0..) |bi_id, pos| {
+            for (lane_loads) |ld_id| {
+                if (bi_id == ld_id) {
+                    if (pos < min_pos) min_pos = pos;
+                    found_loads += 1;
+                    break;
+                }
+            }
+        }
+        if (found_loads != 4) return false;
+
+        for (blk_insts[min_pos..idx.*]) |mid_id| {
+            const mid = self.func.instConst(mid_id);
+            switch (mid.op) {
+                .store, .call, .call_indirect, .memcpy, .memmove, .memset => return false,
+                .load => if (mid.data.load.flags.is_volatile or mid.data.load.flags.is_atomic) return false,
+                .vload_ext => if (mid.data.vload_ext.flags.is_volatile or mid.data.vload_ext.flags.is_atomic) return false,
+                else => {},
+            }
+        }
+
+        // Emit unaligned 32-bit load at `lane_loads[0]`'s address and rewrite `iid` to `bswap32`.
+        const ld0 = self.func.instConst(lane_loads[0]).data.load;
+        const ld32 = try self.insertInstBefore(bb, idx, .load, .i32, .{
+            .load = .{
+                .ptr = ld0.ptr,
+                .off = ld0.off,
+                .flags = ir.MemFlags.fromAlign(1),
+            },
+        });
+        const cur = self.func.instPtr(iid);
+        cur.op = .bswap;
+        cur.data = .{ .un = .{ .a = ld32 } };
+        for (lane_loads) |ld_id| {
+            self.subsumed_loads.items[ld_id.index()] = true;
+        }
+        self.stats.insts_simplified += 1;
+        return true;
     }
 
     /// Recognizes `(x << k) | (x >> (W - k))` (or `+` / `^`, in either order) for
@@ -1231,7 +1735,7 @@ fn knownPossibleOneBits(func: *const Func, id: InstId, target: ir.TargetConfig, 
     };
 }
 
-fn runPureDce(gpa: Allocator, func: *Func, cfg: *const Cfg, stats: *Stats) Allocator.Error!void {
+fn runPureDce(gpa: Allocator, func: *Func, cfg: *const Cfg, subsumed_loads: []const bool, stats: *Stats) Allocator.Error!void {
     const use_counts = try gpa.alloc(u32, func.insts.items.len);
     defer gpa.free(use_counts);
 
@@ -1258,7 +1762,8 @@ fn runPureDce(gpa: Allocator, func: *Func, cfg: *const Cfg, stats: *Stats) Alloc
             var write_i: usize = 0;
             for (blk.insts.items) |iid| {
                 const inst = func.instConst(iid);
-                if (use_counts[iid.index()] == 0 and (isPureForDce(inst.op) or isDeadInBoundsStackLoad(func, inst))) {
+                const is_subsumed = iid.index() < subsumed_loads.len and subsumed_loads[iid.index()];
+                if (use_counts[iid.index()] == 0 and (isPureForDce(inst.op) or is_subsumed or isDeadInBoundsStackLoad(func, inst))) {
                     func.instPtr(iid).block = .none;
                     stats.dce_removed += 1;
                     removed_any = true;

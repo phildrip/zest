@@ -290,7 +290,14 @@ pub fn run(gpa: Allocator, vfunc: *VFunc) Allocator.Error!Stats {
         @memset(in_loop_vreg.items, false);
         for (loop.blocks.items) |bid| in_loop_blk[bid.index()] = true;
 
-        // Require single-entry dedicated preheader (`pre_bb` has sole succ `hdr`).
+        // Require a unique external predecessor `pre_bb` dominating `hdr`.
+        // When `pre_bb` is a dedicated single-successor preheader (`pre_succs.len == 1`),
+        // any `is_hoistable` pure op (GP or FP/YMM) can be hoisted into `pre_bb`.
+        // When `pre_bb` is a rotated-loop entry guard (`br_if` with `pre_succs.len > 1`),
+        // hoisting pure non-trapping GP materializations (`lea_table_base`, `sym_addr`,
+        // `sym_uav`, `mov_imm`) is still 100% fault-safe and avoids re-materializing table
+        // bases inside rotated loops; FP/YMM ops are NOT hoisted across `br_if` so scalar
+        // fast paths never dirty YMM upper lanes or trigger extra `vzeroupper` instructions.
         var pre_bb: MBlockId = .none;
         var ext_preds: usize = 0;
         const hdr_preds = pred_data[pred_starts[hdr.index()]..pred_starts[hdr.index() + 1]];
@@ -303,7 +310,15 @@ pub fn run(gpa: Allocator, vfunc: *VFunc) Allocator.Error!Stats {
         if (ext_preds != 1 or pre_bb == .none) continue;
 
         const pre_succs = vfunc.blocks.items[pre_bb.index()].succs.items;
-        if (pre_succs.len != 1 or pre_succs[0].target != hdr) continue;
+        const pre_is_dedicated = pre_succs.len == 1 and pre_succs[0].target == hdr;
+        var pre_targets_hdr = false;
+        for (pre_succs) |edge| {
+            if (edge.target == hdr) {
+                pre_targets_hdr = true;
+                break;
+            }
+        }
+        if (!pre_targets_hdr) continue;
 
         // Verify no non-header loop block has an external predecessor.
         var single_entry = true;
@@ -394,6 +409,10 @@ pub fn run(gpa: Allocator, vfunc: *VFunc) Allocator.Error!Stats {
                         idx += 1;
                         continue;
                     }
+                    if (!pre_is_dedicated and def_fp > 0) {
+                        idx += 1;
+                        continue;
+                    }
                     if (hoisted_gp + def_gp > max_gp_hoist or hoisted_fp + def_fp > max_fp_hoist) {
                         idx += 1;
                         continue;
@@ -442,7 +461,7 @@ pub fn run(gpa: Allocator, vfunc: *VFunc) Allocator.Error!Stats {
                         const info = vfunc.vregInfo(op.vreg);
                         switch (info.class) {
                             .gp => if (hoisted_gp >= max_gp_hoist) continue,
-                            .fp => if (hoisted_fp >= max_fp_hoist) continue,
+                            .fp => if (!pre_is_dedicated or hoisted_fp >= max_fp_hoist) continue,
                         }
                         const v_loc = try vfunc.addVReg(gpa, info.class, info.byte_size);
                         try vreg_def_count.append(gpa, 1);

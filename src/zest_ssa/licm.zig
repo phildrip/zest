@@ -3455,8 +3455,9 @@ pub fn rotateLoops(gpa: Allocator, func: *Func, cfg_ptr: *Cfg) Allocator.Error!u
     var tmp_exit_args: std.ArrayListUnmanaged(InstId) = .empty;
     defer tmp_exit_args.deinit(gpa);
 
+    const max_rounds: usize = @min(@max(func.blocks.items.len, 8), 64);
     var round: usize = 0;
-    while (round < 8) : (round += 1) {
+    while (round < max_rounds) : (round += 1) {
         const cfg = cfg_ptr;
         if (cfg.is_irreducible or cfg.loops.len == 0) break;
 
@@ -3474,25 +3475,68 @@ pub fn rotateLoops(gpa: Allocator, func: *Func, cfg_ptr: *Cfg) Allocator.Error!u
             const hdr = loop.header;
             if (hdr.index() == 0) continue;
             if (touched[hdr.index()]) continue;
-            // Require `hdr` to have exactly 2 predecessors (`pre_bb` and `latch`)
-            // so detaching `hdr` after cloning into `pre_bb` and `latch` never leaves
-            // any third incoming edge dangling.
-            if (cfg.preds(hdr).len != 2) continue;
 
+            // Support single- and multi-latch natural loops (`1 <= latches.len <= 8`),
+            // e.g. string/lexer inner loops with separate normal & escape backedges.
             const latches = cfg.loopLatches(lid);
-            if (latches.len != 1) continue;
-            const latch = latches[0];
-            if (latch == hdr or touched[latch.index()]) continue;
+            if (latches.len == 0 or latches.len > 8) continue;
+            // Every predecessor of `hdr` must be either the unique external preheader
+            // or one of `latches`, so detaching `hdr` never leaves a dangling edge.
+            if (cfg.preds(hdr).len != 1 + latches.len) continue;
 
-            const latch_tid = func.blockConst(latch).terminator() orelse continue;
-            const latch_term = func.instConst(latch_tid);
-            if (latch_term.op != .jmp or latch_term.data.jmp.target != hdr) continue;
+            var latches_ok = true;
+            var any_jmp_latch = false;
+            var latch_is_br_if: [8]bool = @splat(false);
+            for (latches, 0..) |latch, l_idx| {
+                if (latch == hdr or touched[latch.index()]) {
+                    latches_ok = false;
+                    break;
+                }
+                for (latches[0..l_idx]) |prev_l| {
+                    if (prev_l == latch) {
+                        latches_ok = false;
+                        break;
+                    }
+                }
+                if (!latches_ok) break;
+                const l_tid = func.blockConst(latch).terminator() orelse {
+                    latches_ok = false;
+                    break;
+                };
+                const l_term = func.instConst(l_tid);
+                switch (l_term.op) {
+                    .jmp => {
+                        if (l_term.data.jmp.target != hdr) {
+                            latches_ok = false;
+                            break;
+                        }
+                        any_jmp_latch = true;
+                    },
+                    .br_if => {
+                        const lbr = func.getBrIf(l_term.data.br_if.payload);
+                        if ((lbr.then_bb == hdr) == (lbr.else_bb == hdr)) {
+                            latches_ok = false;
+                            break;
+                        }
+                        latch_is_br_if[l_idx] = true;
+                    },
+                    else => {
+                        latches_ok = false;
+                        break;
+                    },
+                }
+            }
+            // Require at least one unconditional `jmp hdr` backedge: rotating a loop
+            // whose latches are already all `br_if` cannot eliminate any unconditional
+            // jump and would otherwise ping-pong multi-exit loops across rounds.
+            if (!latches_ok or !any_jmp_latch) continue;
 
             // Mark blocks belonging to this loop.
             @memset(in_loop, false);
             for (cfg.loopBlocks(lid)) |lb| in_loop[lb.index()] = true;
 
-            // Find dedicated single outside preheader `P` ending in `jmp hdr(...)`.
+            // Find unique outside preheader `P` ending in `jmp hdr(...)` or a `br_if`
+            // with exactly one arm targeting `hdr` (which we split into a dedicated guard block).
             var pre_bb: BlockId = .none;
             var ext_preds: usize = 0;
             for (cfg.preds(hdr)) |p| {
@@ -3504,7 +3548,18 @@ pub fn rotateLoops(gpa: Allocator, func: *Func, cfg_ptr: *Cfg) Allocator.Error!u
             if (ext_preds != 1 or pre_bb == .none or touched[pre_bb.index()]) continue;
             const pre_tid = func.blockConst(pre_bb).terminator() orelse continue;
             const pre_term = func.instConst(pre_tid);
-            if (pre_term.op != .jmp or pre_term.data.jmp.target != hdr) continue;
+            const pre_is_br_if: bool = switch (pre_term.op) {
+                .jmp => blk: {
+                    if (pre_term.data.jmp.target != hdr) continue;
+                    break :blk false;
+                },
+                .br_if => blk: {
+                    const pbr = func.getBrIf(pre_term.data.br_if.payload);
+                    if ((pbr.then_bb == hdr) == (pbr.else_bb == hdr)) continue;
+                    break :blk true;
+                },
+                else => continue,
+            };
 
             // Inspect header terminator: must be `br_if` with 1 in-loop target (`Body`)
             // and 1 out-of-loop target (`Exit`).
@@ -3553,7 +3608,7 @@ pub fn rotateLoops(gpa: Allocator, func: *Func, cfg_ptr: *Cfg) Allocator.Error!u
             // Classify uses of header-defined values in all reachable blocks `u != hdr`.
             var needs_body_param: [32]bool = @splat(false);
             var needs_exit_param: [32]bool = @splat(false);
-            const exit_single_pred = cfg.preds(exit_bb).len == 1;
+            const exit_single_pred = exit_bb.index() != 0 and cfg.preds(exit_bb).len == 1;
             var escape_ok = true;
 
             const EscapeScanner = struct {
@@ -3599,10 +3654,26 @@ pub fn rotateLoops(gpa: Allocator, func: *Func, cfg_ptr: *Cfg) Allocator.Error!u
             }
             if (!escape_ok) continue;
 
-            // Sanity-check incoming jump arities.
-            const pre_args = func.extraInsts(pre_term.data.jmp.args);
-            const latch_args = func.extraInsts(latch_term.data.jmp.args);
-            if (pre_args.len != hdr_blk.params.items.len or latch_args.len != hdr_blk.params.items.len) continue;
+            // Sanity-check incoming jump arities on `pre_bb` and every latch.
+            const pre_args = if (pre_is_br_if) blk: {
+                const pbr = func.getBrIf(pre_term.data.br_if.payload);
+                break :blk func.extraInsts(if (pbr.then_bb == hdr) pbr.then_args else pbr.else_args);
+            } else func.extraInsts(pre_term.data.jmp.args);
+            if (pre_args.len != hdr_blk.params.items.len) continue;
+            var arity_ok = true;
+            for (latches, 0..) |latch, l_idx| {
+                const l_tid = func.blockConst(latch).terminator().?;
+                const l_term = func.instConst(l_tid);
+                const l_args = if (latch_is_br_if[l_idx]) blk: {
+                    const lbr = func.getBrIf(l_term.data.br_if.payload);
+                    break :blk func.extraInsts(if (lbr.then_bb == hdr) lbr.then_args else lbr.else_args);
+                } else func.extraInsts(l_term.data.jmp.args);
+                if (l_args.len != hdr_blk.params.items.len) {
+                    arity_ok = false;
+                    break;
+                }
+            }
+            if (!arity_ok) continue;
 
             // Copy header lists and edge arg slices before mutating `func.insts` / `func.extra`.
             hdr_params_buf.clearRetainingCapacity();
@@ -3660,16 +3731,30 @@ pub fn rotateLoops(gpa: Allocator, func: *Func, cfg_ptr: *Cfg) Allocator.Error!u
                 }
             }
 
-            // Read `latch`'s `next_args` AFTER rewriting `L \ {H}` so any header-def
-            // forwarded by `latch` now references `Body`'s new block parameter.
-            next_args_buf.clearRetainingCapacity();
-            try next_args_buf.appendSlice(gpa, func.extraInsts(func.instConst(latch_tid).data.jmp.args));
+            // Determine the entry guard block: reuse `pre_bb` when it ends in `jmp hdr`,
+            // or split the `br_if -> hdr` edge into a fresh dedicated guard block.
+            const entry_guard_bb: BlockId = if (pre_is_br_if) blk: {
+                const split_bb = try func.addBlock(gpa);
+                _ = try func.addJmp(gpa, split_bb, hdr, &.{});
+                const payload_idx = func.instConst(pre_tid).data.br_if.payload;
+                const pbr = func.getBrIf(payload_idx);
+                if (pbr.then_bb == hdr) {
+                    func.extra.items[payload_idx + 0] = @backingInt(split_bb);
+                    func.extra.items[payload_idx + 1] = 0;
+                    func.extra.items[payload_idx + 2] = 0;
+                } else {
+                    func.extra.items[payload_idx + 3] = @backingInt(split_bb);
+                    func.extra.items[payload_idx + 4] = 0;
+                    func.extra.items[payload_idx + 5] = 0;
+                }
+                break :blk split_bb;
+            } else pre_bb;
 
-            // Clone header test into preheader `P` (entry guard) and `Latch` (bottom-tested backedge).
+            // Clone header test into entry guard block and into EVERY latch (bottom-tested backedges).
             try cloneHeaderTestInto(
                 gpa,
                 func,
-                pre_bb,
+                entry_guard_bb,
                 hdr_params_buf.items,
                 hdr_insts_buf.items,
                 hdr_cond,
@@ -3685,25 +3770,53 @@ pub fn rotateLoops(gpa: Allocator, func: *Func, cfg_ptr: *Cfg) Allocator.Error!u
                 &tmp_body_args,
                 &tmp_exit_args,
             );
-            try cloneHeaderTestInto(
-                gpa,
-                func,
-                latch,
-                hdr_params_buf.items,
-                hdr_insts_buf.items,
-                hdr_cond,
-                body_bb,
-                exit_bb,
-                body_is_then,
-                orig_body_args_buf.items,
-                orig_exit_args_buf.items,
-                next_args_buf.items,
-                defs_slice,
-                needs_body_param[0..total_hdr_defs],
-                needs_exit_param[0..total_hdr_defs],
-                &tmp_body_args,
-                &tmp_exit_args,
-            );
+            for (latches, 0..) |latch, l_idx| {
+                // Read `latch`'s `next_args` AFTER rewriting `L \ {H}` so any header-def
+                // forwarded by `latch` now references `Body`'s new block parameter.
+                const l_tid = func.blockConst(latch).terminator().?;
+                const latch_dst_bb: BlockId = if (latch_is_br_if[l_idx]) blk: {
+                    const payload_idx = func.instConst(l_tid).data.br_if.payload;
+                    const lbr = func.getBrIf(payload_idx);
+                    next_args_buf.clearRetainingCapacity();
+                    try next_args_buf.appendSlice(gpa, func.extraInsts(if (lbr.then_bb == hdr) lbr.then_args else lbr.else_args));
+                    const split_bb = try func.addBlock(gpa);
+                    _ = try func.addJmp(gpa, split_bb, hdr, &.{});
+                    if (lbr.then_bb == hdr) {
+                        func.extra.items[payload_idx + 0] = @backingInt(split_bb);
+                        func.extra.items[payload_idx + 1] = 0;
+                        func.extra.items[payload_idx + 2] = 0;
+                    } else {
+                        func.extra.items[payload_idx + 3] = @backingInt(split_bb);
+                        func.extra.items[payload_idx + 4] = 0;
+                        func.extra.items[payload_idx + 5] = 0;
+                    }
+                    break :blk split_bb;
+                } else blk: {
+                    next_args_buf.clearRetainingCapacity();
+                    try next_args_buf.appendSlice(gpa, func.extraInsts(func.instConst(l_tid).data.jmp.args));
+                    break :blk latch;
+                };
+
+                try cloneHeaderTestInto(
+                    gpa,
+                    func,
+                    latch_dst_bb,
+                    hdr_params_buf.items,
+                    hdr_insts_buf.items,
+                    hdr_cond,
+                    body_bb,
+                    exit_bb,
+                    body_is_then,
+                    orig_body_args_buf.items,
+                    orig_exit_args_buf.items,
+                    next_args_buf.items,
+                    defs_slice,
+                    needs_body_param[0..total_hdr_defs],
+                    needs_exit_param[0..total_hdr_defs],
+                    &tmp_body_args,
+                    &tmp_exit_args,
+                );
+            }
 
             // Detach the now-dead original header `H` (compacted by `simplify_cfg`).
             for (func.blockConst(hdr).insts.items) |iid| func.instPtr(iid).block = .none;
@@ -3714,9 +3827,13 @@ pub fn rotateLoops(gpa: Allocator, func: *Func, cfg_ptr: *Cfg) Allocator.Error!u
             touched[pre_bb.index()] = true;
             touched[hdr.index()] = true;
             touched[body_bb.index()] = true;
-            touched[latch.index()] = true;
+            for (latches) |latch| touched[latch.index()] = true;
             touched[exit_bb.index()] = true;
             round_rotated += 1;
+            // Recompute `Cfg` (`cfg.rpo`, dominators, loop nests) immediately before rotating
+            // another loop so any newly created `split_bb` is visible to escape analysis and
+            // operand rewriting in subsequent nested/outer loop rotations.
+            break;
         }
 
         total_rotated += round_rotated;
@@ -3727,4 +3844,393 @@ pub fn rotateLoops(gpa: Allocator, func: *Func, cfg_ptr: *Cfg) Allocator.Error!u
     }
 
     return total_rotated;
+}
+
+/// Returns true iff `inst` is safe to clone during counted loop unrolling.
+/// Allows pure operations and non-volatile/non-atomic loads and stores; rejects calls,
+/// traps, memory intrinsics, fences, and terminators.
+fn isSafeToUnrollInst(inst: *const Inst) bool {
+    if (isSafeToDuplicateInHeader(inst)) return true;
+    return switch (inst.op) {
+        .load => !inst.data.load.flags.is_volatile and !inst.data.load.flags.is_atomic,
+        .store => !inst.data.store.flags.is_volatile and !inst.data.store.flags.is_atomic,
+        .div_u, .div_s, .rem_u, .rem_s => false,
+        else => false,
+    };
+}
+
+/// Helper to remap an `InstId` through `val_map` (identity when unmapped).
+inline fn remapUnrollVal(id: InstId, val_map: []const InstId) InstId {
+    if (id == .none or id.index() >= val_map.len) return id;
+    const m = val_map[id.index()];
+    return if (m != .none) m else id;
+}
+
+/// Clones `orig_iid` into `dst_bb`, remapping every SSA operand via `val_map`.
+fn cloneInstForUnroll(
+    gpa: Allocator,
+    func: *Func,
+    dst_bb: BlockId,
+    orig_iid: InstId,
+    val_map: []const InstId,
+) Allocator.Error!InstId {
+    const orig = func.instConst(orig_iid).*;
+    var data = orig.data;
+    switch (orig.op) {
+        .iconst, .fconst, .vzero, .undef, .stack_addr, .sym_addr, .arg_addr => {},
+        .neg,
+        .bit_not,
+        .clz,
+        .ctz,
+        .popcnt,
+        .bswap,
+        .fneg,
+        .fabs,
+        .fsqrt,
+        .zext,
+        .sext,
+        .trunc,
+        .bitcast,
+        .int_to_float_s,
+        .int_to_float_u,
+        .float_to_int_s,
+        .float_to_int_u,
+        .float_cast,
+        .ptr_to_int,
+        .int_to_ptr,
+        => {
+            data.un.a = remapUnrollVal(data.un.a, val_map);
+        },
+        .add,
+        .sub,
+        .mul,
+        .mul_hi_u,
+        .mul_hi_s,
+        .bit_and,
+        .bit_or,
+        .bit_xor,
+        .shl,
+        .shr_u,
+        .shr_s,
+        .rotl,
+        .rotr,
+        .ptr_add,
+        .fadd,
+        .fsub,
+        .fmul,
+        .fdiv,
+        .fmin,
+        .fmax,
+        => {
+            data.bin.a = remapUnrollVal(data.bin.a, val_map);
+            data.bin.b = remapUnrollVal(data.bin.b, val_map);
+        },
+        .icmp => {
+            data.icmp.a = remapUnrollVal(data.icmp.a, val_map);
+            data.icmp.b = remapUnrollVal(data.icmp.b, val_map);
+        },
+        .fcmp => {
+            data.fcmp.a = remapUnrollVal(data.fcmp.a, val_map);
+            data.fcmp.b = remapUnrollVal(data.fcmp.b, val_map);
+        },
+        .select => {
+            data.select.cond = remapUnrollVal(data.select.cond, val_map);
+            data.select.t = remapUnrollVal(data.select.t, val_map);
+            data.select.f = remapUnrollVal(data.select.f, val_map);
+        },
+        .fma => {
+            data.fma.a = remapUnrollVal(data.fma.a, val_map);
+            data.fma.b = remapUnrollVal(data.fma.b, val_map);
+            data.fma.c = remapUnrollVal(data.fma.c, val_map);
+        },
+        .load => {
+            data.load.ptr = remapUnrollVal(data.load.ptr, val_map);
+        },
+        .store => {
+            data.store.ptr = remapUnrollVal(data.store.ptr, val_map);
+            data.store.val = remapUnrollVal(data.store.val, val_map);
+        },
+        else => unreachable,
+    }
+    return try func.appendInst(gpa, dst_bb, orig.op, orig.ty, data);
+}
+
+/// General Counted Loop Unrolling pass (run after `rotateLoops` and before cleanup `gvn` + `licm`).
+///
+/// Matches single-block rotated counted loops `B` with exact constant trip count `N >= 4`
+/// and unit stride (`iv_next = iv + 1`), then selects a general unroll factor `U`:
+/// - For cyclic shift-register / FIFO loops (where non-IV block params shift into each other
+///   on the backedge, e.g. crypto rounds, Fibonacci, FIR filters), prefers `U = K` (the state
+///   rotation period, `2 <= K <= 8`) when `N % K == 0` and `body * K <= 512`, eliminating ALL
+///   inter-iteration register-rotation copies!
+/// - For non-cyclic counted loops (e.g. recurrence / message-schedule loops), prefers `U = 4`
+///   when `N % 4 == 0` and `body <= 48`, else `U = 2` when `N % 2 == 0` and `body <= 64`.
+///
+/// Because `N % U == 0`, the unrolled block has zero intermediate exits; SSA values thread
+/// directly across iterations and any dominated external uses in `u != B` receive the final
+/// `(U-1)`-th iteration's value.
+pub fn unrollCountedLoops(gpa: Allocator, func: *Func, cfg: *const Cfg) Allocator.Error!u32 {
+    if (cfg.is_irreducible or cfg.loops.len == 0) return 0;
+
+    var total_unrolled: u32 = 0;
+
+    var orig_params: std.ArrayListUnmanaged(InstId) = .empty;
+    defer orig_params.deinit(gpa);
+    var orig_body: std.ArrayListUnmanaged(InstId) = .empty;
+    defer orig_body.deinit(gpa);
+    var orig_back_args: std.ArrayListUnmanaged(InstId) = .empty;
+    defer orig_back_args.deinit(gpa);
+    var orig_exit_args: std.ArrayListUnmanaged(InstId) = .empty;
+    defer orig_exit_args.deinit(gpa);
+    var iter_params: std.ArrayListUnmanaged(InstId) = .empty;
+    defer iter_params.deinit(gpa);
+    var final_back_args: std.ArrayListUnmanaged(InstId) = .empty;
+    defer final_back_args.deinit(gpa);
+    var final_exit_args: std.ArrayListUnmanaged(InstId) = .empty;
+    defer final_exit_args.deinit(gpa);
+
+    for (cfg.loops, 0..) |loop, li| {
+        const lid = cfg_mod.LoopId.fromIndex(@intCast(li));
+        const lblocks = cfg.loopBlocks(lid);
+        if (lblocks.len != 1) continue;
+        const bb = loop.header;
+        if (bb.index() == 0) continue;
+
+        const blk = func.blockConst(bb);
+        if (blk.insts.items.len < 2 or blk.params.items.len == 0) continue;
+        const n_non_term = blk.insts.items.len - 1;
+        if (n_non_term > 128) continue;
+
+        // Require `bb` to end in `br_if(cond, then_bb, else_bb)` with one self-edge `bb -> bb`
+        // and one exit edge `bb -> exit_bb` (`exit_bb != bb`).
+        const term_id = blk.insts.items[n_non_term];
+        const term = func.instConst(term_id);
+        if (term.op != .br_if) continue;
+        const br = func.getBrIf(term.data.br_if.payload);
+        if ((br.then_bb == bb) == (br.else_bb == bb)) continue;
+        const back_is_then = (br.then_bb == bb);
+        const exit_bb = if (back_is_then) br.else_bb else br.then_bb;
+
+        // Require exactly 1 external predecessor `pre_bb != bb` (plus the single self-edge).
+        var pre_bb: BlockId = .none;
+        var ext_preds: usize = 0;
+        var self_preds: usize = 0;
+        for (cfg.preds(bb)) |p| {
+            if (p == bb) {
+                self_preds += 1;
+            } else {
+                ext_preds += 1;
+                pre_bb = p;
+            }
+        }
+        if (ext_preds != 1 or self_preds != 1 or pre_bb == .none) continue;
+
+        // Extract `init_args` from the unique edge `pre_bb -> bb`.
+        const pre_tid = func.blockConst(pre_bb).terminator() orelse continue;
+        const pre_term = func.instConst(pre_tid);
+        const init_args: []const InstId = switch (pre_term.op) {
+            .jmp => blk: {
+                if (pre_term.data.jmp.target != bb) continue;
+                break :blk func.extraInsts(pre_term.data.jmp.args);
+            },
+            .br_if => blk: {
+                const pbr = func.getBrIf(pre_term.data.br_if.payload);
+                if ((pbr.then_bb == bb) == (pbr.else_bb == bb)) continue;
+                break :blk func.extraInsts(if (pbr.then_bb == bb) pbr.then_args else pbr.else_args);
+            },
+            else => continue,
+        };
+        const back_args = func.extraInsts(if (back_is_then) br.then_args else br.else_args);
+        if (init_args.len != blk.params.items.len or back_args.len != blk.params.items.len) continue;
+
+        // Match counted loop condition `icmp_{ult,ne,slt}(iv_next, const_limit)` defined in `bb`.
+        const cond_id = term.data.br_if.cond;
+        const cond_inst = func.instConst(cond_id);
+        if (cond_inst.op != .icmp or cond_inst.block != bb) continue;
+        var eff_cond = if (back_is_then) cond_inst.data.icmp.cond else cond_inst.data.icmp.cond.invert();
+        var cmp_lhs = cond_inst.data.icmp.a;
+        var cmp_rhs = cond_inst.data.icmp.b;
+        if (func.instConst(cmp_lhs).op == .iconst and func.instConst(cmp_rhs).op != .iconst) {
+            std.mem.swap(InstId, &cmp_lhs, &cmp_rhs);
+            eff_cond = eff_cond.swap();
+        }
+        if (eff_cond != .ult and eff_cond != .ne and eff_cond != .slt) continue;
+        const limit_inst = func.instConst(cmp_rhs);
+        if (limit_inst.op != .iconst) continue;
+
+        // Match `iv_next = add(p_iv, 1)` where `p_iv` is a block param of `bb` and
+        // `back_args[iv_idx] == iv_next`.
+        const iv_next_inst = func.instConst(cmp_lhs);
+        if (iv_next_inst.op != .add or iv_next_inst.block != bb) continue;
+        const iv_ty = iv_next_inst.ty;
+        const iv_bits = iv_ty.bitSize(func.target);
+        if (iv_bits < 8 or iv_bits > 64) continue;
+        const iv_mask: u64 = if (iv_bits == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(iv_bits)) - 1;
+
+        var iv_param: InstId = .none;
+        const add_a = func.instConst(iv_next_inst.data.bin.a);
+        const add_b = func.instConst(iv_next_inst.data.bin.b);
+        if (add_b.op == .iconst and (add_b.data.imm64 & iv_mask) == 1) {
+            iv_param = iv_next_inst.data.bin.a;
+        } else if (add_a.op == .iconst and (add_a.data.imm64 & iv_mask) == 1) {
+            iv_param = iv_next_inst.data.bin.b;
+        } else continue;
+
+        var iv_idx: ?usize = null;
+        for (blk.params.items, 0..) |pid, pi| {
+            if (pid == iv_param) {
+                iv_idx = pi;
+                break;
+            }
+        }
+        const idx_iv = iv_idx orelse continue;
+        if (back_args[idx_iv] != cmp_lhs) continue;
+
+        const init_inst = func.instConst(init_args[idx_iv]);
+        if (init_inst.op != .iconst) continue;
+
+        // Compute exact constant trip count `N`.
+        const trip_count: u64 = switch (eff_cond) {
+            .ult, .ne => blk: {
+                const init_u = init_inst.data.imm64 & iv_mask;
+                const lim_u = limit_inst.data.imm64 & iv_mask;
+                if (init_u >= lim_u) continue;
+                break :blk lim_u - init_u;
+            },
+            .slt => blk: {
+                const sh: u6 = @intCast(64 - iv_bits);
+                const init_s: i64 = @as(i64, @bitCast(init_inst.data.imm64 << sh)) >> sh;
+                const lim_s: i64 = @as(i64, @bitCast(limit_inst.data.imm64 << sh)) >> sh;
+                if (init_s >= lim_s) continue;
+                const diff: u64 = @as(u64, @bitCast(lim_s)) -% @as(u64, @bitCast(init_s));
+                break :blk diff;
+            },
+            else => unreachable,
+        };
+        if (trip_count < 4 or trip_count > 1_000_000) continue;
+
+        // Verify all non-terminator instructions in `bb` are safe to clone.
+        var all_safe = true;
+        for (blk.insts.items[0..n_non_term]) |iid| {
+            if (!isSafeToUnrollInst(func.instConst(iid))) {
+                all_safe = false;
+                break;
+            }
+        }
+        if (!all_safe) continue;
+
+        // Detect cyclic shift-register / FIFO block-param rotation to choose `U`.
+        const n_params = blk.params.items.len;
+        const total_state = n_params - 1;
+        var copy_params: usize = 0;
+        var max_chain_len: usize = 0;
+        for (0..n_params) |pi| {
+            if (pi == idx_iv) continue;
+            // Follow pure copy chain `p_cur <- p_src` among non-IV params.
+            var cur_idx = pi;
+            var chain: usize = 1;
+            while (chain <= 8) {
+                const src = back_args[cur_idx];
+                var found_src: ?usize = null;
+                for (blk.params.items, 0..) |cand, ci| {
+                    if (ci != idx_iv and ci != cur_idx and cand == src) {
+                        found_src = ci;
+                        break;
+                    }
+                }
+                if (found_src) |next_ci| {
+                    if (chain == 1) copy_params += 1;
+                    chain += 1;
+                    if (next_ci == pi) break;
+                    cur_idx = next_ci;
+                } else break;
+            }
+            if (chain > max_chain_len) max_chain_len = chain;
+        }
+
+        const unroll_factor: usize = blk: {
+            if (copy_params >= 2 and total_state >= 2 and total_state <= 8 and copy_params * 2 >= total_state) {
+                const k = total_state;
+                if (trip_count % k == 0 and n_non_term * k <= 512) break :blk k;
+                if (k >= 4 and trip_count % 4 == 0 and n_non_term * 4 <= 320) break :blk 4;
+                if (trip_count % 2 == 0 and n_non_term * 2 <= 256) break :blk 2;
+                continue;
+            } else if (max_chain_len >= 2 and max_chain_len <= 8 and copy_params >= 1) {
+                const k = max_chain_len;
+                if (trip_count % k == 0 and n_non_term * k <= 512) break :blk k;
+                if (trip_count % 4 == 0 and n_non_term * 4 <= 320) break :blk 4;
+                if (trip_count % 2 == 0 and n_non_term * 2 <= 256) break :blk 2;
+                continue;
+            } else {
+                if (trip_count % 4 == 0 and n_non_term <= 48) break :blk 4;
+                if (trip_count % 2 == 0 and n_non_term <= 64) break :blk 2;
+                continue;
+            }
+        };
+
+        // Snapshot original lists before mutating `func.insts` / `func.extra`.
+        orig_params.clearRetainingCapacity();
+        try orig_params.appendSlice(gpa, blk.params.items);
+        orig_body.clearRetainingCapacity();
+        try orig_body.appendSlice(gpa, blk.insts.items[0..n_non_term]);
+        orig_back_args.clearRetainingCapacity();
+        try orig_back_args.appendSlice(gpa, back_args);
+        orig_exit_args.clearRetainingCapacity();
+        try orig_exit_args.appendSlice(gpa, func.extraInsts(if (back_is_then) br.else_args else br.then_args));
+
+        // Remove old terminator from `bb` (iter 0's body stays in place!).
+        _ = func.blockPtr(bb).insts.pop();
+        func.instPtr(term_id).block = .none;
+
+        const orig_num_insts = func.insts.items.len;
+        const val_map = try gpa.alloc(InstId, orig_num_insts);
+        defer gpa.free(val_map);
+        @memset(val_map, .none);
+        for (orig_params.items) |pid| val_map[pid.index()] = pid;
+        for (orig_body.items) |iid| val_map[iid.index()] = iid;
+
+        // Clone iterations `1 .. unroll_factor - 1` into `bb`, threading SSA values directly.
+        for (1..unroll_factor) |_| {
+            iter_params.clearRetainingCapacity();
+            for (orig_back_args.items) |arg| {
+                try iter_params.append(gpa, remapUnrollVal(arg, val_map));
+            }
+            for (orig_params.items, 0..) |pid, pi| {
+                val_map[pid.index()] = iter_params.items[pi];
+            }
+            for (orig_body.items) |orig_iid| {
+                const cloned = try cloneInstForUnroll(gpa, func, bb, orig_iid, val_map);
+                val_map[orig_iid.index()] = cloned;
+            }
+        }
+
+        // Emit final `br_if` using the `(unroll_factor - 1)`-th iteration's condition and args.
+        final_back_args.clearRetainingCapacity();
+        for (orig_back_args.items) |arg| {
+            try final_back_args.append(gpa, remapUnrollVal(arg, val_map));
+        }
+        final_exit_args.clearRetainingCapacity();
+        for (orig_exit_args.items) |arg| {
+            try final_exit_args.append(gpa, remapUnrollVal(arg, val_map));
+        }
+        const final_cond = remapUnrollVal(cond_id, val_map);
+        if (back_is_then) {
+            _ = try func.addBrIf(gpa, bb, final_cond, bb, final_back_args.items, exit_bb, final_exit_args.items);
+        } else {
+            _ = try func.addBrIf(gpa, bb, final_cond, exit_bb, final_exit_args.items, bb, final_back_args.items);
+        }
+
+        // Rewrite any dominated external uses of `bb`'s original defs in blocks `u != bb`
+        // to the final `(unroll_factor - 1)`-th iteration's values.
+        for (func.blocks.items, 0..) |*ub, ubi| {
+            if (ubi == bb.index()) continue;
+            for (ub.insts.items) |iid| {
+                simplify_cfg.rewriteOperands(func, iid, val_map);
+            }
+        }
+
+        total_unrolled += 1;
+    }
+
+    return total_unrolled;
 }

@@ -343,10 +343,29 @@ pub fn tryGenerateX86_64(
 
     if (try licm.rotateLoops(gpa, &ssa_func, &ssa_cfg) > 0) {
         post_licm_changed = true;
+        const gvn_rot = try gvn.run(gpa, &ssa_func, &ssa_cfg);
         const scfg_rot = try simplify_cfg.run(gpa, &ssa_func);
-        if (scfg_rot.changedAny()) {
+        if (gvn_rot.changedAny() or scfg_rot.changedAny()) {
             ssa_cfg.deinit(gpa);
             ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
+        }
+    }
+
+    if (try licm.unrollCountedLoops(gpa, &ssa_func, &ssa_cfg) > 0) {
+        post_licm_changed = true;
+        const gvn_u = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+        const scfg_u = try simplify_cfg.run(gpa, &ssa_func);
+        if (gvn_u.changedAny() or scfg_u.changedAny()) {
+            ssa_cfg.deinit(gpa);
+            ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
+        }
+        const licm_u = try licm.run(gpa, &ssa_func, &ssa_cfg);
+        if (licm_u.changedAny()) {
+            const scfg_u2 = try simplify_cfg.run(gpa, &ssa_func);
+            if (scfg_u2.changedAny()) {
+                ssa_cfg.deinit(gpa);
+                ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
+            }
         }
     }
 

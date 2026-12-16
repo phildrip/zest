@@ -2587,6 +2587,20 @@ const Emitter = struct {
                     try self.emitUcomi(c.byte_size, c.fcond, regs[0], regs[1]);
                 try self.emitCondBranch(bid, cc, next_bid, patches);
             },
+            .br_if_bt => {
+                // Fused 64-bit bitmask membership branch:
+                // `cmp diff, span; ja else_bb; bt mask, diff; jc/jnc then_bb/else_bb`.
+                // Both `ja` and `jnc` target `succs[1]` (which is already a critical-edge
+                // trampoline if `else_bb` has parallel copies), preserving all edge args.
+                const c = self.isel_res.cmp_ops.items[inst.payload];
+                const succs = vfunc.blockConst(bid).succs.items;
+                const else_bb = succs[1].target;
+                try self.asmRI_s(.{ ._, .cmp }, xtarget.gpReg(regs[0], c.byte_size), c.imm32);
+                const ja_else = try self.asmJccPlaceholder(.a);
+                try patches.append(self.gpa, .{ .mir_idx = ja_else, .target = else_bb });
+                try self.asmRR(.{ ._, .bt }, xtarget.gpReg64(regs[1]), xtarget.gpReg64(regs[0]));
+                try self.emitCondBranch(bid, .c, next_bid, patches);
+            },
             .lea_table_base => {
                 // Only emit the RIP-relative table base when jump tables are enabled;
                 // otherwise `br_table` falls back to branch/bitmask lowering and `regs[0]` is unused.
