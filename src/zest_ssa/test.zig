@@ -3726,6 +3726,7 @@ fn sextBits(v: u64, bits: u16) i64 {
 /// Pure SSA reference interpreter for exhaustive equivalence checking before vs. after optimization.
 fn evalSsaFunc(func: *const Func, entry_args: []const u64) EvalResult {
     var vals: [256]u64 = @splat(0);
+    var stack_buf: [64]u8 align(16) = @splat(0);
     std.debug.assert(func.insts.items.len <= vals.len);
 
     var cur_bb = ir.BlockId.fromIndex(0);
@@ -3867,6 +3868,21 @@ fn evalSsaFunc(func: *const Func, entry_args: []const u64) EvalResult {
                         .i64, .ptr => @as(*const u64, @ptrFromInt(addr)).*,
                         else => unreachable,
                     };
+                },
+                .store => {
+                    const addr: usize = @intCast(vals[inst.data.store.ptr.index()] +% @as(u64, @bitCast(@as(i64, inst.data.store.off))));
+                    const v = vals[inst.data.store.val.index()];
+                    switch (func.instConst(inst.data.store.val).ty) {
+                        .i8 => @as(*u8, @ptrFromInt(addr)).* = @truncate(v),
+                        .i16 => @as(*u16, @ptrFromInt(addr)).* = @truncate(v),
+                        .i32 => @as(*u32, @ptrFromInt(addr)).* = @truncate(v),
+                        .i64, .ptr => @as(*u64, @ptrFromInt(addr)).* = v,
+                        else => unreachable,
+                    }
+                },
+                .stack_addr => {
+                    const base = @intFromPtr(&stack_buf) + @as(usize, inst.data.slot_off.slot.index()) * 16 + inst.data.slot_off.off;
+                    vals[iid.index()] = base;
                 },
                 .trap, .unreach => return .trapped,
                 else => unreachable,
@@ -11787,5 +11803,428 @@ test "wave P3 Neon R2: rotateLoops terminates in 1 round on 2-exit loops and 32-
 
         const sum_inst = f.instConst(sum);
         try testing.expect(sum_inst.data.bin.a != sum_inst.data.bin.b);
+    }
+}
+
+test "licm: P4 promoteLoopMemory, br_table promotion, and per-loop reducibility" {
+    const gpa = testing.allocator;
+
+    // 1. Full scalar promotion: uncaptured stack slot loaded & stored unconditionally in a loop
+    //    with a shared exit block. Must hoist initial load to preheader, remove both load & store
+    //    from the loop body, sink the store to the loop exit edge, and preserve exact semantics.
+    {
+        var f = Func.init("p4_promote_mem_slot", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const slot = try f.addSlot(gpa, .{ .size = 8, .alignment = 8 });
+        const bb0 = try f.addBlock(gpa);
+        const bb_pre = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const n = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        const addr = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = addr, .val = c0, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        const enter_cond = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ugt, .a = n, .b = c0 } });
+        _ = try f.addBrIf(gpa, bb0, enter_cond, bb_pre, &.{}, bb_exit, &.{});
+
+        _ = try f.addJmp(gpa, bb_pre, bb_hdr, &.{});
+
+        const v_ld = try f.appendInst(gpa, bb_hdr, .load, .i64, .{ .load = .{ .ptr = addr, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        const v_next = try f.appendInst(gpa, bb_hdr, .add, .i64, .{ .bin = .{ .a = v_ld, .b = c1 } });
+        _ = try f.appendInst(gpa, bb_hdr, .store, .void, .{ .store = .{ .ptr = addr, .val = v_next, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        const loop_cond = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = v_next, .b = n } });
+        _ = try f.addBrIf(gpa, bb_hdr, loop_cond, bb_hdr, &.{}, bb_exit, &.{});
+
+        const res = try f.appendInst(gpa, bb_exit, .load, .i64, .{ .load = .{ .ptr = addr, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        _ = try f.addRet(gpa, bb_exit, &.{res});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try licm.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+
+        // `bb_hdr` must have 0 loads and 0 stores after full scalar promotion!
+        var hdr_loads: usize = 0;
+        var hdr_stores: usize = 0;
+        for (f.blockConst(bb_hdr).insts.items) |iid| {
+            const op = f.instConst(iid).op;
+            if (op == .load) hdr_loads += 1;
+            if (op == .store) hdr_stores += 1;
+        }
+        try testing.expectEqual(@as(usize, 0), hdr_loads);
+        try testing.expectEqual(@as(usize, 0), hdr_stores);
+        try testing.expectEqual(@as(u64, 0), evalSsaFunc(&f, &.{0}).ok);
+        try testing.expectEqual(@as(u64, 7), evalSsaFunc(&f, &.{7}).ok);
+    }
+
+    // 2. `br_table` backedge loop (Tokenizer.next identifier pattern):
+    //    `load [self + 16]`, `add 1`, `store [self + 16]`, `load [buf + v1]`, `br_table` back to `hdr`.
+    //    Even when `[buf + v1]` may alias `[self + 16]`, header load promotion MUST eliminate the
+    //    reload of `[self + 16]` in `hdr` while keeping the store for alias soundness!
+    {
+        var f = Func.init("p4_br_table_header_load_promote", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const self_ptr = try f.addBlockParam(gpa, bb0, .ptr);
+        const buf_ptr = try f.addBlockParam(gpa, bb0, .ptr);
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{});
+
+        const v_idx = try f.appendInst(gpa, bb_hdr, .load, .i64, .{ .load = .{ .ptr = self_ptr, .off = 16, .flags = MemFlags.fromAlign(8) } });
+        const v_next = try f.appendInst(gpa, bb_hdr, .add, .i64, .{ .bin = .{ .a = v_idx, .b = c1 } });
+        _ = try f.appendInst(gpa, bb_hdr, .store, .void, .{ .store = .{ .ptr = self_ptr, .val = v_next, .off = 16, .flags = MemFlags.fromAlign(8) } });
+        const ch_ptr = try f.appendInst(gpa, bb_hdr, .ptr_add, .ptr, .{ .bin = .{ .a = buf_ptr, .b = v_next } });
+        const ch = try f.appendInst(gpa, bb_hdr, .load, .i8, .{ .load = .{ .ptr = ch_ptr, .off = 0, .flags = MemFlags.fromAlign(1) } });
+        _ = try f.addBrTable(gpa, bb_hdr, ch, bb_exit, &.{}, &.{
+            .{ .lo = 'a', .hi = 'z', .target = bb_hdr, .args = &.{} },
+            .{ .lo = 'A', .hi = 'Z', .target = bb_hdr, .args = &.{} },
+        });
+
+        const final_idx = try f.appendInst(gpa, bb_exit, .load, .i64, .{ .load = .{ .ptr = self_ptr, .off = 16, .flags = MemFlags.fromAlign(8) } });
+        _ = try f.addRet(gpa, bb_exit, &.{final_idx});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try licm.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+
+        // `bb_hdr` must have ONLY 1 load (the byte load `ch`), NOT the reload of `[self + 16]`!
+        var hdr_i64_loads: usize = 0;
+        var hdr_stores: usize = 0;
+        for (f.blockConst(bb_hdr).insts.items) |iid| {
+            const inst = f.instConst(iid);
+            if (inst.op == .load and inst.ty == .i64) hdr_i64_loads += 1;
+            if (inst.op == .store) hdr_stores += 1;
+        }
+        try testing.expectEqual(@as(usize, 0), hdr_i64_loads);
+        try testing.expectEqual(@as(usize, 1), hdr_stores);
+    }
+
+    // 3. Per-loop reducibility: a function containing BOTH an irreducible cycle (`bb_irr1 <-> bb_irr2`)
+    //    AND a separate reducible single-entry natural loop (`bb_loop`) must STILL hoist invariant
+    //    loads out of `bb_loop`!
+    {
+        var f = Func.init("p4_irreducible_sibling_licm", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb_irr1 = try f.addBlock(gpa);
+        const bb_irr2 = try f.addBlock(gpa);
+        const bb_pre = try f.addBlock(gpa);
+        const bb_loop = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const mode = try f.addBlockParam(gpa, bb0, .i64);
+        const self_ptr = try f.addBlockParam(gpa, bb0, .ptr);
+        const n = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        _ = try f.addBrTable(gpa, bb0, mode, bb_pre, &.{}, &.{
+            .{ .lo = 1, .hi = 1, .target = bb_irr1, .args = &.{} },
+            .{ .lo = 2, .hi = 2, .target = bb_irr2, .args = &.{} },
+        });
+
+        // Irreducible cycle: bb_irr1 <-> bb_irr2, both entered from bb0.
+        const cond1 = try f.appendInst(gpa, bb_irr1, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = n, .b = c0 } });
+        _ = try f.addBrIf(gpa, bb_irr1, cond1, bb_exit, &.{c0}, bb_irr2, &.{});
+        const cond2 = try f.appendInst(gpa, bb_irr2, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = n, .b = c1 } });
+        _ = try f.addBrIf(gpa, bb_irr2, cond2, bb_exit, &.{c1}, bb_irr1, &.{});
+
+        // Reducible single-entry loop: loads `[self_ptr + 0]` (invariant!) while storing `[self_ptr + 16]`.
+        _ = try f.addJmp(gpa, bb_pre, bb_loop, &.{c0});
+        const p_i = try f.addBlockParam(gpa, bb_loop, .i64);
+        const inv_val = try f.appendInst(gpa, bb_loop, .load, .i64, .{ .load = .{ .ptr = self_ptr, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        const i_next = try f.appendInst(gpa, bb_loop, .add, .i64, .{ .bin = .{ .a = p_i, .b = c1 } });
+        _ = try f.appendInst(gpa, bb_loop, .store, .void, .{ .store = .{ .ptr = self_ptr, .val = i_next, .off = 16, .flags = MemFlags.fromAlign(8) } });
+        const lcond = try f.appendInst(gpa, bb_loop, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = i_next, .b = n } });
+        _ = try f.addBrIf(gpa, bb_loop, lcond, bb_loop, &.{i_next}, bb_exit, &.{inv_val});
+
+        const ret_val = try f.addBlockParam(gpa, bb_exit, .i64);
+        _ = try f.addRet(gpa, bb_exit, &.{ret_val});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        try testing.expect(cfg.is_irreducible);
+
+        const stats = try licm.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+        try testing.expect(stats.loads_hoisted >= 1);
+        // `inv_val` must have been hoisted out of `bb_loop` into `bb_pre`!
+        try testing.expectEqual(bb_pre, f.instConst(inv_val).block);
+    }
+
+    // 4. Negative safety: DO NOT sink store when an exit edge is NOT dominated by a store!
+    {
+        var f = Func.init("p4_no_speculative_exit_store", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const slot = try f.addSlot(gpa, .{ .size = 8, .alignment = 8 });
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_store = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const n = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        const addr = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = addr, .val = c0, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{});
+
+        // Exit directly from `bb_hdr` BEFORE any store!
+        const v_ld = try f.appendInst(gpa, bb_hdr, .load, .i64, .{ .load = .{ .ptr = addr, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        const cond = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = v_ld, .b = n } });
+        _ = try f.addBrIf(gpa, bb_hdr, cond, bb_store, &.{}, bb_exit, &.{});
+
+        const v_next = try f.appendInst(gpa, bb_store, .add, .i64, .{ .bin = .{ .a = v_ld, .b = c1 } });
+        _ = try f.appendInst(gpa, bb_store, .store, .void, .{ .store = .{ .ptr = addr, .val = v_next, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        _ = try f.addJmp(gpa, bb_store, bb_hdr, &.{});
+
+        const res = try f.appendInst(gpa, bb_exit, .load, .i64, .{ .load = .{ .ptr = addr, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        _ = try f.addRet(gpa, bb_exit, &.{res});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try licm.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+
+        // Store must NOT be sunk onto `bb_hdr -> bb_exit` (which didn't store); `bb_store` still stores!
+        var store_count_in_bb_store: usize = 0;
+        for (f.blockConst(bb_store).insts.items) |iid| {
+            if (f.instConst(iid).op == .store) store_count_in_bb_store += 1;
+        }
+        try testing.expectEqual(@as(usize, 1), store_count_in_bb_store);
+        try testing.expectEqual(@as(u64, 0), evalSsaFunc(&f, &.{0}).ok);
+        try testing.expectEqual(@as(u64, 5), evalSsaFunc(&f, &.{5}).ok);
+    }
+}
+
+test "licm: P4 Neon R1 findings (nested loop store sink, trap-load guards, min align, unreachable pred)" {
+    const gpa = testing.allocator;
+
+    // Finding 1: Nested outer loop L0 + inner loop L1 where L1 sinks a store onto a split
+    // exit edge targeting L0.header! Must NOT continue to L0 with stale Cfg.
+    {
+        var f = Func.init("p4_r1_nested_store_sink", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const slot0 = try f.addSlot(gpa, .{ .size = 8, .alignment = 8 });
+        const slot1 = try f.addSlot(gpa, .{ .size = 8, .alignment = 8 });
+        const bb0 = try f.addBlock(gpa);
+        const bb_l0 = try f.addBlock(gpa);
+        const bb_l1_pre = try f.addBlock(gpa);
+        const bb_l1 = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const n = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        const a0 = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot0, .off = 0 } });
+        const a1 = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot1, .off = 0 } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = a0, .val = c0, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = a1, .val = c0, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        _ = try f.addJmp(gpa, bb0, bb_l0, &.{});
+
+        // Outer loop L0: loads & stores slot0, then enters inner loop L1 or exits.
+        const v0 = try f.appendInst(gpa, bb_l0, .load, .i64, .{ .load = .{ .ptr = a0, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        const v0_next = try f.appendInst(gpa, bb_l0, .add, .i64, .{ .bin = .{ .a = v0, .b = c1 } });
+        _ = try f.appendInst(gpa, bb_l0, .store, .void, .{ .store = .{ .ptr = a0, .val = v0_next, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        const l0_cond = try f.appendInst(gpa, bb_l0, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = v0_next, .b = n } });
+        _ = try f.addBrIf(gpa, bb_l0, l0_cond, bb_l1_pre, &.{}, bb_exit, &.{});
+
+        _ = try f.addJmp(gpa, bb_l1_pre, bb_l1, &.{});
+
+        // Inner loop L1: loads & stores slot1, exits directly back to L0.header (`bb_l0`)!
+        const v1 = try f.appendInst(gpa, bb_l1, .load, .i64, .{ .load = .{ .ptr = a1, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        const v1_next = try f.appendInst(gpa, bb_l1, .add, .i64, .{ .bin = .{ .a = v1, .b = c1 } });
+        _ = try f.appendInst(gpa, bb_l1, .store, .void, .{ .store = .{ .ptr = a1, .val = v1_next, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        const l1_cond = try f.appendInst(gpa, bb_l1, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = v1_next, .b = v0_next } });
+        _ = try f.addBrIf(gpa, bb_l1, l1_cond, bb_l1, &.{}, bb_l0, &.{});
+
+        const r0 = try f.appendInst(gpa, bb_exit, .load, .i64, .{ .load = .{ .ptr = a0, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        const r1 = try f.appendInst(gpa, bb_exit, .load, .i64, .{ .load = .{ .ptr = a1, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        const sum = try f.appendInst(gpa, bb_exit, .add, .i64, .{ .bin = .{ .a = r0, .b = r1 } });
+        _ = try f.addRet(gpa, bb_exit, &.{sum});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try licm.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(u64, 7), evalSsaFunc(&f, &.{4}).ok);
+    }
+
+    // Finding 4a: Non-slot (Core Zest `mut_noalias` param) store before a potentially-faulting
+    // load of another pointer must NOT sink the store past the potentially-faulting load!
+    {
+        var f = Func.init("p4_r1_no_sink_past_fault_load", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        f.zest_verified = true;
+        f.param_mut_noalias_mask = 1 << 0; // param 0 (`p_out`) is noalias with param 1 (`p_in`)
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const p_out = try f.addBlockParam(gpa, bb0, .ptr);
+        const p_in = try f.addBlockParam(gpa, bb0, .ptr);
+        const n = try f.addBlockParam(gpa, bb0, .i64);
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{});
+
+        const v = try f.appendInst(gpa, bb_hdr, .load, .i64, .{ .load = .{ .ptr = p_out, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        const v_next = try f.appendInst(gpa, bb_hdr, .add, .i64, .{ .bin = .{ .a = v, .b = c1 } });
+        _ = try f.appendInst(gpa, bb_hdr, .store, .void, .{ .store = .{ .ptr = p_out, .val = v_next, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        // Potentially-faulting load from `p_in` (not proven dereferenceable)!
+        const other_ld = try f.appendInst(gpa, bb_hdr, .load, .i64, .{ .load = .{ .ptr = p_in, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        const cond = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = other_ld, .b = n } });
+        _ = try f.addBrIf(gpa, bb_hdr, cond, bb_hdr, &.{}, bb_exit, &.{v_next});
+
+        const res = try f.addBlockParam(gpa, bb_exit, .i64);
+        _ = try f.addRet(gpa, bb_exit, &.{res});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try licm.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+
+        // Store to `p_out` MUST remain in `bb_hdr` (cannot sink past potentially-faulting `other_ld`)!
+        var hdr_stores: usize = 0;
+        for (f.blockConst(bb_hdr).insts.items) |iid| {
+            if (f.instConst(iid).op == .store) hdr_stores += 1;
+        }
+        try testing.expectEqual(@as(usize, 1), hdr_stores);
+    }
+
+    // Finding 4b: A candidate load in `hdr` AFTER an unproven-dereferenceable load must NOT be
+    // hoisted into `pre_bb` (would speculate a load before a potentially-faulting load)!
+    {
+        var f = Func.init("p4_r1_no_hoist_past_fault_load", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const p_guard = try f.addBlockParam(gpa, bb0, .ptr);
+        const p_acc = try f.addBlockParam(gpa, bb0, .ptr);
+        const n = try f.addBlockParam(gpa, bb0, .i64);
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{});
+
+        // Potentially-faulting load FIRST in `bb_hdr`!
+        const g_ld = try f.appendInst(gpa, bb_hdr, .load, .i64, .{ .load = .{ .ptr = p_guard, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        const v = try f.appendInst(gpa, bb_hdr, .load, .i64, .{ .load = .{ .ptr = p_acc, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        const v_next = try f.appendInst(gpa, bb_hdr, .add, .i64, .{ .bin = .{ .a = v, .b = c1 } });
+        _ = try f.appendInst(gpa, bb_hdr, .store, .void, .{ .store = .{ .ptr = p_acc, .val = v_next, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        const cond = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = g_ld, .b = n } });
+        _ = try f.addBrIf(gpa, bb_hdr, cond, bb_hdr, &.{}, bb_exit, &.{v_next});
+
+        const res = try f.addBlockParam(gpa, bb_exit, .i64);
+        _ = try f.addRet(gpa, bb_exit, &.{res});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const stats = try licm.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(u32, 0), stats.loads_promoted);
+    }
+
+    // Finding 4c: Mixed-alignment stores to the promoted slot must sink with minimum `align_log2`!
+    {
+        var f = Func.init("p4_r1_min_align_sunk_store", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const slot = try f.addSlot(gpa, .{ .size = 8, .alignment = 1 });
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const n = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        const addr = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = addr, .val = c0, .off = 0, .flags = MemFlags.fromAlign(1) } });
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{});
+
+        const v_ld = try f.appendInst(gpa, bb_hdr, .load, .i64, .{ .load = .{ .ptr = addr, .off = 0, .flags = MemFlags.fromAlign(1) } });
+        const v1 = try f.appendInst(gpa, bb_hdr, .add, .i64, .{ .bin = .{ .a = v_ld, .b = c1 } });
+        // First store has align 8, second store has align 1 -> sunk store MUST use align 1!
+        _ = try f.appendInst(gpa, bb_hdr, .store, .void, .{ .store = .{ .ptr = addr, .val = v1, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        const v2 = try f.appendInst(gpa, bb_hdr, .add, .i64, .{ .bin = .{ .a = v1, .b = c1 } });
+        _ = try f.appendInst(gpa, bb_hdr, .store, .void, .{ .store = .{ .ptr = addr, .val = v2, .off = 0, .flags = MemFlags.fromAlign(1) } });
+        const cond = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = v2, .b = n } });
+        _ = try f.addBrIf(gpa, bb_hdr, cond, bb_hdr, &.{}, bb_exit, &.{});
+
+        const res = try f.appendInst(gpa, bb_exit, .load, .i64, .{ .load = .{ .ptr = addr, .off = 0, .flags = MemFlags.fromAlign(1) } });
+        _ = try f.addRet(gpa, bb_exit, &.{res});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const stats = try licm.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+        try testing.expect(stats.stores_sunk > 0);
+        // Every remaining store outside `bb0` must have `align_log2 == 0` (1-byte alignment)!
+        for (f.blocks.items, 0..) |*blk, bi| {
+            if (bi == bb0.index()) continue;
+            for (blk.insts.items) |iid| {
+                const inst = f.instConst(iid);
+                if (inst.op == .store) {
+                    try testing.expectEqual(@as(u4, 0), inst.data.store.flags.align_log2);
+                }
+            }
+        }
+    }
+
+    // Finding 4d: Unreachable predecessor block targeting `loop.header` must skip `promoteLoopMemory`
+    // cleanly instead of leaving `BlockArgCountMismatch` in `verify`!
+    {
+        var f = Func.init("p4_r1_unreachable_pred_to_hdr", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const slot = try f.addSlot(gpa, .{ .size = 8, .alignment = 8 });
+        const bb0 = try f.addBlock(gpa);
+        const bb_dead = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const n = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        const addr = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = addr, .val = c0, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{});
+
+        // Unreachable block `bb_dead` jumps directly to `bb_hdr`!
+        _ = try f.addJmp(gpa, bb_dead, bb_hdr, &.{});
+
+        const v_ld = try f.appendInst(gpa, bb_hdr, .load, .i64, .{ .load = .{ .ptr = addr, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        const v_next = try f.appendInst(gpa, bb_hdr, .add, .i64, .{ .bin = .{ .a = v_ld, .b = c1 } });
+        _ = try f.appendInst(gpa, bb_hdr, .store, .void, .{ .store = .{ .ptr = addr, .val = v_next, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        const cond = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = v_next, .b = n } });
+        _ = try f.addBrIf(gpa, bb_hdr, cond, bb_hdr, &.{}, bb_exit, &.{});
+
+        const res = try f.appendInst(gpa, bb_exit, .load, .i64, .{ .load = .{ .ptr = addr, .off = 0, .flags = MemFlags.fromAlign(8) } });
+        _ = try f.addRet(gpa, bb_exit, &.{res});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try licm.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
     }
 }

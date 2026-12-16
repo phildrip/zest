@@ -26,6 +26,7 @@ const NaturalLoop = cfg_mod.NaturalLoop;
 pub const Stats = struct {
     loads_forwarded: u32 = 0,
     loads_promoted: u32 = 0,
+    stores_sunk: u32 = 0,
     dead_stores_removed: u32 = 0,
     insts_hoisted: u32 = 0,
     loads_hoisted: u32 = 0,
@@ -36,6 +37,7 @@ pub const Stats = struct {
     pub fn changedAny(self: Stats) bool {
         return self.loads_forwarded > 0 or
             self.loads_promoted > 0 or
+            self.stores_sunk > 0 or
             self.dead_stores_removed > 0 or
             self.insts_hoisted > 0 or
             self.loads_hoisted > 0 or
@@ -45,7 +47,10 @@ pub const Stats = struct {
     }
 
     pub fn cfgChanged(self: Stats) bool {
-        return self.diamonds_hoisted > 0 or self.loops_unswitched > 0 or self.preheaders_created > 0;
+        return self.diamonds_hoisted > 0 or
+            self.loops_unswitched > 0 or
+            self.preheaders_created > 0 or
+            self.stores_sunk > 0;
     }
 };
 
@@ -452,28 +457,36 @@ pub fn run(gpa: Allocator, func: *Func, cfg_ptr: *Cfg) Allocator.Error!Stats {
         try runLocalMemOpt(gpa, func, cfg_ptr, &aa, &stats);
     }
 
-    // 2. Ensure dedicated preheaders for single-entry loops before LICM & Loop Unswitching
-    //    so `cfg` and `in_loop_blk` are 100% fresh and exact across nested loops.
-    if (cfg_ptr.loops.len > 0 and !cfg_ptr.is_irreducible and cfg_ptr.loops.len <= 32) {
+    // 2. Ensure dedicated preheaders for single-entry natural loops before LICM & scalar
+    //    promotion. Per-loop single-entry checks inside `ensureLoopPreheaders` guarantee
+    //    soundness even when an unrelated part of the function (e.g. a labeled-switch state
+    //    machine like `std.zig.Tokenizer.next`) contains an irreducible cycle.
+    if (cfg_ptr.loops.len > 0 and cfg_ptr.loops.len <= 64) {
         if (try ensureLoopPreheaders(gpa, func, cfg_ptr, &stats)) {
             cfg_ptr.deinit(gpa);
             cfg_ptr.* = try Cfg.compute(gpa, func);
         }
     }
 
-    // 3. LICM over natural loops (innermost-first), fault-safe pure multi-block diamond
-    //    hoisting (e.g. `HashMap.capacity()`), and loop-carried header load promotion.
-    if (cfg_ptr.loops.len > 0 and !cfg_ptr.is_irreducible) {
+    // 3. LICM over single-entry natural loops (innermost-first), fault-safe pure multi-block
+    //    diamond hoisting (e.g. `HashMap.capacity()`), and loop-carried scalar promotion
+    //    (hoisting header loads and, when alias-free & exit-dominated, sinking stores to exits).
+    if (cfg_ptr.loops.len > 0) {
         const prev_hoisted = stats.loads_hoisted;
         const prev_promoted = stats.loads_promoted;
         try runLicm(gpa, func, cfg_ptr, &stats);
-        if (try hoistPureDiamonds(gpa, func, cfg_ptr, &stats)) {
+        if (!cfg_ptr.is_irreducible and try hoistPureDiamonds(gpa, func, cfg_ptr, &stats)) {
             // Re-run scalar LICM immediately so instructions consuming the hoisted diamond
             // result (e.g. `zext(cap)` / `end = metadata + cap`) move to the new preheader
             // and expose loop-invariant conditions to loop unswitching in the same pass.
             try runLicm(gpa, func, cfg_ptr, &stats);
         }
-        try promoteLoopHeaderLoads(gpa, func, cfg_ptr, &stats);
+        var promote_rounds: usize = 0;
+        while (promote_rounds < 4) : (promote_rounds += 1) {
+            if (!try promoteLoopMemory(gpa, func, cfg_ptr, &stats)) break;
+            cfg_ptr.deinit(gpa);
+            cfg_ptr.* = try Cfg.compute(gpa, func);
+        }
         // Forward newly hoisted/preheader loads against dominating stores in the same preheader block!
         if (stats.loads_hoisted > prev_hoisted or stats.loads_promoted > prev_promoted) {
             var aa = try AliasCtx.compute(gpa, func, cfg_ptr);
@@ -1053,6 +1066,14 @@ fn isHoistablePureOp(inst: *const Inst) bool {
     };
 }
 
+/// Synthesizes a dedicated `.jmp`-terminated preheader block for every single-entry natural
+/// loop whose external entry edges do not already funnel through a single `.jmp` predecessor.
+///
+/// Why: State-machine loops (e.g. `std.zig.Tokenizer.next`) frequently enter a single-entry
+/// loop from a `br_if`, a `br_table` arm, or multiple external blocks (`ext_count >= 2`).
+/// Funneling all external entry edges through one fresh `pre_bb` (carrying matching block
+/// params) gives `runLicm` and `promoteLoopMemory` a unique dominating insertion point
+/// without altering any in-loop backedges.
 fn ensureLoopPreheaders(
     gpa: Allocator,
     func: *Func,
@@ -1062,6 +1083,10 @@ fn ensureLoopPreheaders(
     const num_blocks = func.blocks.items.len;
     const in_loop_blk = try gpa.alloc(bool, num_blocks);
     defer gpa.free(in_loop_blk);
+    var ext_preds: std.ArrayListUnmanaged(BlockId) = .empty;
+    defer ext_preds.deinit(gpa);
+    var pre_params: std.ArrayListUnmanaged(InstId) = .empty;
+    defer pre_params.deinit(gpa);
 
     var any_created = false;
     for (cfg.loops, 0..) |*loop, li| {
@@ -1072,15 +1097,21 @@ fn ensureLoopPreheaders(
         @memset(in_loop_blk, false);
         for (lblocks) |bid| in_loop_blk[bid.index()] = true;
 
-        var ext_pred: BlockId = .none;
-        var ext_count: usize = 0;
+        ext_preds.clearRetainingCapacity();
         for (cfg.preds(hdr)) |p| {
             if (!in_loop_blk[p.index()]) {
-                ext_pred = p;
-                ext_count += 1;
+                // Deduplicate multi-edge predecessors (e.g. `br_table` with several cases to `hdr`).
+                var dup = false;
+                for (ext_preds.items) |prev| {
+                    if (prev == p) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) try ext_preds.append(gpa, p);
             }
         }
-        if (ext_count != 1) continue;
+        if (ext_preds.items.len == 0) continue;
 
         // Verify single-entry (no non-header loop block has an external predecessor).
         var single_entry = true;
@@ -1096,32 +1127,75 @@ fn ensureLoopPreheaders(
         }
         if (!single_entry) continue;
 
-        const p_blk = func.blockConst(ext_pred);
-        const term_id = p_blk.terminator() orelse continue;
-        const term = func.instConst(term_id);
-        if (term.op != .br_if) continue;
+        // Already has a dedicated `.jmp` preheader if there is a single external `.jmp` pred.
+        if (ext_preds.items.len == 1) {
+            const term_id = func.blockConst(ext_preds.items[0]).terminator() orelse continue;
+            if (func.instConst(term_id).op == .jmp) continue;
+        }
 
-        const br = func.getBrIf(term.data.br_if.payload);
-        const then_hits = br.then_bb == hdr;
-        const else_hits = br.else_bb == hdr;
-        if (then_hits == else_hits) continue;
+        // Verify every external predecessor ends in a rewriteable branch terminator.
+        var all_ok = true;
+        for (ext_preds.items) |p| {
+            const term_id = func.blockConst(p).terminator() orelse {
+                all_ok = false;
+                break;
+            };
+            const top = func.instConst(term_id).op;
+            if (top != .jmp and top != .br_if and top != .br_table) {
+                all_ok = false;
+                break;
+            }
+        }
+        if (!all_ok) continue;
 
-        const orig_args_range = if (then_hits) br.then_args else br.else_args;
-        const orig_args = try gpa.dupe(InstId, func.extraInsts(orig_args_range));
-        defer gpa.free(orig_args);
-
+        // Create `pre_bb` with block parameters matching `hdr`, then jump unconditionally to `hdr`.
         const pre_bb = try func.addBlock(gpa);
-        _ = try func.addJmp(gpa, pre_bb, hdr, orig_args);
+        pre_params.clearRetainingCapacity();
+        const hdr_param_count = func.blockConst(hdr).params.items.len;
+        for (0..hdr_param_count) |pi| {
+            const hp = func.blockConst(hdr).params.items[pi];
+            const pty = func.instConst(hp).ty;
+            const pp = try func.addBlockParam(gpa, pre_bb, pty);
+            try pre_params.append(gpa, pp);
+        }
+        _ = try func.addJmp(gpa, pre_bb, hdr, pre_params.items);
 
-        const payload_idx = func.instConst(term_id).data.br_if.payload;
-        if (then_hits) {
-            func.extra.items[payload_idx + 0] = @backingInt(pre_bb);
-            func.extra.items[payload_idx + 1] = 0;
-            func.extra.items[payload_idx + 2] = 0;
-        } else {
-            func.extra.items[payload_idx + 3] = @backingInt(pre_bb);
-            func.extra.items[payload_idx + 4] = 0;
-            func.extra.items[payload_idx + 5] = 0;
+        // Redirect every external edge targeting `hdr` to `pre_bb`, keeping its existing arg list.
+        for (ext_preds.items) |p| {
+            const term_id = func.blockConst(p).terminator().?;
+            const term = func.instConst(term_id);
+            switch (term.op) {
+                .jmp => {
+                    if (term.data.jmp.target == hdr) {
+                        func.instPtr(term_id).data.jmp.target = pre_bb;
+                    }
+                },
+                .br_if => {
+                    const payload = term.data.br_if.payload;
+                    const br = func.getBrIf(payload);
+                    if (br.then_bb == hdr) {
+                        func.extra.items[payload + 0] = @backingInt(pre_bb);
+                    }
+                    if (br.else_bb == hdr) {
+                        func.extra.items[payload + 3] = @backingInt(pre_bb);
+                    }
+                },
+                .br_table => {
+                    const payload = term.data.br_table.payload;
+                    const view = func.getBrTable(payload);
+                    if (view.default_bb == hdr) {
+                        func.extra.items[payload + 0] = @backingInt(pre_bb);
+                    }
+                    for (0..view.case_count) |ci| {
+                        const off = view.cases_base + @as(u32, @intCast(ci)) * 7;
+                        const tgt: BlockId = @fromBackingInt(func.extra.items[off + 4]);
+                        if (tgt == hdr) {
+                            func.extra.items[off + 4] = @backingInt(pre_bb);
+                        }
+                    }
+                },
+                else => unreachable,
+            }
         }
         stats.preheaders_created += 1;
         any_created = true;
@@ -1250,6 +1324,9 @@ fn runLicm(
         }
 
         const pre_bb = findDedicatedPreheader(func, cfg, loop, lblocks, in_loop_blk) orelse continue;
+        // Guard: skip if any unreachable block still targets `loop.header` (adding a header
+        // block param would leave an unreachable edge with mismatched arg count).
+        if (hasUnreachablePredTargeting(func, cfg, loop.header)) continue;
 
         // Sort loop blocks in RPO order so dominating loop defs are checked first.
         var rpo_lblocks: std.ArrayListUnmanaged(BlockId) = .empty;
@@ -1814,6 +1891,9 @@ fn hoistPureDiamonds(
             }
 
             const pre_bb = findDedicatedPreheader(func, cfg, loop, lblocks, in_loop_blk) orelse continue;
+        // Guard: skip if any unreachable block still targets `loop.header` (adding a header
+        // block param would leave an unreachable edge with mismatched arg count).
+        if (hasUnreachablePredTargeting(func, cfg, loop.header)) continue;
 
             rpo_lblocks.clearRetainingCapacity();
             for (cfg.rpo) |bid| {
@@ -2112,24 +2192,95 @@ fn hoistPureDiamonds(
 /// into a loop-header SSA block parameter when:
 /// - the loop has a dedicated preheader (`jmp loop_hdr`) and contains no calls or opaque writes;
 /// - every store in the loop either does not alias `[p + off]` or writes the exact same location and type;
-/// - all in-loop control-flow merges agree on the reaching SSA value of `[p + off]` (no inner backedges).
-/// All stores remain in place so early exits/traps preserve exact memory state while removing every
-/// store-to-load forwarding reload inside the loop!
-fn promoteLoopHeaderLoads(
+/// Returns `true` iff `inst` (a non-volatile, non-atomic `.load`) is mathematically guaranteed
+/// not to fault — either an in-bounds read from a local `StackSlot` or a proven-dereferenceable
+/// non-optional Core Zest single-item pointer parameter load.
+fn isProvenSafeLoad(func: *const Func, aa: *const AliasCtx, inst: *const Inst) bool {
+    const ptr = inst.data.load.ptr;
+    const off = inst.data.load.off;
+    const size = inst.ty.byteSize(func.target);
+    if (size > 0 and ptr.index() < aa.origins.len) {
+        const orig = aa.origins[ptr.index()];
+        if (orig.base == .slot and orig.off != null) {
+            const slot_sz = func.slots.items[orig.base.slot.index()].size;
+            const lo: i128 = @as(i128, orig.off.?) + @as(i128, off);
+            if (lo >= 0 and lo + @as(i128, size) <= @as(i128, slot_sz)) return true;
+        }
+    }
+    return isProvenDereferenceableParamLoad(func, aa, inst);
+}
+
+/// Returns `true` iff any unreachable block in `func` has a terminator edge targeting `target`.
+///
+/// Why: `Cfg.preds` only indexes reachable predecessors, whereas `verify` checks block-arg
+/// arity on every block in `func.blocks`. Adding a new block parameter to `loop.header` while
+/// an unreachable block still jumps to `loop.header` would leave a `BlockArgCountMismatch`.
+fn hasUnreachablePredTargeting(func: *const Func, cfg: *const Cfg, target: BlockId) bool {
+    for (func.blocks.items, 0..) |*blk, bi| {
+        const bid = BlockId.fromIndex(@intCast(bi));
+        if (bi < cfg.rpo_index.len and cfg.isReachable(bid)) continue;
+        const tid = blk.terminator() orelse continue;
+        const term = func.instConst(tid);
+        switch (term.op) {
+            .jmp => if (term.data.jmp.target == target) return true,
+            .br_if => {
+                const br = func.getBrIf(term.data.br_if.payload);
+                if (br.then_bb == target or br.else_bb == target) return true;
+            },
+            .br_table => {
+                const view = func.getBrTable(term.data.br_table.payload);
+                if (view.default_bb == target) return true;
+                for (0..view.case_count) |ci| {
+                    if (view.caseAt(func, @intCast(ci)).target == target) return true;
+                }
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
+/// Loop-carried memory scalar promotion (`promoteLoopMemory`) for single-entry natural loops.
+///
+/// Why: Tight scanner/parser/accumulator loops (e.g. `std.zig.Tokenizer.next` updating
+/// `self.index`, or local-slot accumulators) repeatedly load, update, and store the same
+/// loop-invariant scalar location `[ptr + off]`, incurring a 5-cycle store-to-load forwarding
+/// stall on every iteration.
+///
+/// How: For each single-entry natural loop (innermost-first, including loops with `.br_table`
+/// backedges and loops inside functions with unrelated irreducible cycles):
+/// 1. Finds a candidate `[ptr + off]` loaded in `loop.header`'s fault-safe prefix and stored
+///    at the exact same location/type in the loop, with no aliasing other stores, calls, or
+///    memory barriers, and uniform reaching SSA values at all in-loop merges (no inner cycles).
+/// 2. Hoists the initial load into the dedicated preheader `pre_bb`, threads a new block param
+///    `v_phi` through `loop.header` and all `.jmp`/`.br_if`/`.br_table` backedges, and replaces
+///    every exact-location load in the loop with its reaching SSA value.
+/// 3. **Full store sinking (register promotion):** When additionally NO other load in the loop
+///    may alias `[ptr + off]`, the loop contains no trapping ops, and EVERY loop exit edge is
+///    dominated by an exact-location store (`out_stored[u] == true`), deletes all in-loop stores
+///    to `[ptr + off]` and sinks the final store onto each loop exit edge (splitting conditional
+///    or `br_table` exit edges into dedicated exit-store blocks). Otherwise, leaves the stores
+///    in place so aliasing reads and early exits observe exact memory state while still
+///    eliminating the store-to-load forwarding reload!
+///
+/// Returns `true` iff any CFG blocks were added (requiring `Cfg.compute` refresh).
+fn promoteLoopMemory(
     gpa: Allocator,
     func: *Func,
     cfg: *const Cfg,
     stats: *Stats,
-) Allocator.Error!void {
-    if (cfg.loops.len == 0 or cfg.is_irreducible) return;
+) Allocator.Error!bool {
+    if (cfg.loops.len == 0) return false;
 
-    const num_blocks = func.blocks.items.len;
-    const in_loop_blk = try gpa.alloc(bool, num_blocks);
+    const orig_num_blocks = func.blocks.items.len;
+    const in_loop_blk = try gpa.alloc(bool, orig_num_blocks);
     defer gpa.free(in_loop_blk);
-    const visited = try gpa.alloc(bool, num_blocks);
+    const visited = try gpa.alloc(bool, orig_num_blocks);
     defer gpa.free(visited);
-    const out_val = try gpa.alloc(InstId, num_blocks);
+    const out_val = try gpa.alloc(InstId, orig_num_blocks);
     defer gpa.free(out_val);
+    const out_stored = try gpa.alloc(bool, orig_num_blocks);
+    defer gpa.free(out_stored);
 
     var rpo_lblocks: std.ArrayListUnmanaged(BlockId) = .empty;
     defer rpo_lblocks.deinit(gpa);
@@ -2139,6 +2290,8 @@ fn promoteLoopHeaderLoads(
     const LoadRepl = struct { ld: InstId, val: InstId };
     var repls: std.ArrayListUnmanaged(LoadRepl) = .empty;
     defer repls.deinit(gpa);
+    var exact_stores: std.ArrayListUnmanaged(InstId) = .empty;
+    defer exact_stores.deinit(gpa);
     var edge_buf: std.ArrayListUnmanaged(InstId) = .empty;
     defer edge_buf.deinit(gpa);
 
@@ -2148,6 +2301,7 @@ fn promoteLoopHeaderLoads(
     // Process loops innermost-first. Recompute `AliasCtx` per loop only if we actually mutated IR.
     var aa_opt: ?AliasCtx = null;
     defer if (aa_opt) |*a| a.deinit(gpa);
+    var cfg_changed = false;
 
     var li: usize = cfg.loops.len;
     while (li > 0) {
@@ -2159,8 +2313,11 @@ fn promoteLoopHeaderLoads(
         for (lblocks) |bid| in_loop_blk[bid.index()] = true;
 
         const pre_bb = findDedicatedPreheader(func, cfg, loop, lblocks, in_loop_blk) orelse continue;
+        // Guard: skip if any unreachable block still targets `loop.header` (adding a header
+        // block param would leave an unreachable edge with mismatched arg count).
+        if (hasUnreachablePredTargeting(func, cfg, loop.header)) continue;
 
-        // Verify all backedges targeting `loop.header` use `.jmp` or `.br_if`.
+        // Verify all backedges targeting `loop.header` use `.jmp`, `.br_if`, or `.br_table`.
         var backedges_ok = true;
         var has_backedge = false;
         for (cfg.preds(loop.header)) |p| {
@@ -2171,7 +2328,7 @@ fn promoteLoopHeaderLoads(
                 break;
             };
             const top = func.instConst(tid).op;
-            if (top != .jmp and top != .br_if) {
+            if (top != .jmp and top != .br_if and top != .br_table) {
                 backedges_ok = false;
                 break;
             }
@@ -2185,6 +2342,8 @@ fn promoteLoopHeaderLoads(
 
         loop_stores.clearRetainingCapacity();
         var has_blocker = false;
+        var has_vload_ext = false;
+        var has_trapping_op = false;
         for (lblocks) |bid| {
             const blk = func.blockConst(bid);
             for (blk.params.items) |pid| in_loop_def[pid.index()] = true;
@@ -2198,6 +2357,7 @@ fn promoteLoopHeaderLoads(
                         }
                     },
                     .vload_ext => {
+                        has_vload_ext = true;
                         if (inst.data.vload_ext.flags.is_volatile or inst.data.vload_ext.flags.is_atomic) {
                             has_blocker = true;
                         }
@@ -2216,6 +2376,9 @@ fn promoteLoopHeaderLoads(
                     },
                     .call, .call_indirect, .memcpy, .memmove, .memset => {
                         has_blocker = true;
+                    },
+                    .div_u, .div_s, .rem_u, .rem_s, .float_to_int_s, .float_to_int_u, .trap, .unreach => {
+                        has_trapping_op = true;
                     },
                     else => {},
                 }
@@ -2236,6 +2399,7 @@ fn promoteLoopHeaderLoads(
 
         // Scan the fault-safe prefix of `loop.header` for a promotable loop-carried load.
         const hdr_insts = func.blockConst(loop.header).insts.items;
+        var saw_may_fault_load = false;
         for (hdr_insts) |cand_id| {
             const cand = func.instConst(cand_id);
             const stops_prefix = switch (cand.op) {
@@ -2249,6 +2413,11 @@ fn promoteLoopHeaderLoads(
             const off = cand.data.load.off;
             const ty = cand.ty;
             const sz = ty.byteSize(func.target);
+            const cand_proven_safe = isProvenSafeLoad(func, aa, cand);
+            const cand_ok_after_fault_load = !saw_may_fault_load or cand_proven_safe or
+                isLocationDereferencedBeforePreheader(func, cfg, aa, pre_bb, loop.header, ptr, off, sz, cand.data.load.flags.alignment());
+            if (!cand_proven_safe) saw_may_fault_load = true;
+            if (!cand_ok_after_fault_load) continue;
             if (sz == 0 or ptr.index() >= in_loop_def.len or in_loop_def[ptr.index()]) continue;
 
             // Every store in the loop must either be NoAlias or an exact-location store of type `ty`.
@@ -2268,22 +2437,30 @@ fn promoteLoopHeaderLoads(
             }
             if (!alias_ok or !has_exact_store) continue;
 
-            // Forward RPO dataflow over the loop to verify every in-loop merge agrees on one reaching value.
+            // Forward RPO dataflow over the loop to verify every in-loop merge agrees on one
+            // reaching value, collect exact loads/stores, and check store-sinking safety.
             @memset(visited, false);
             @memset(out_val, .none);
+            @memset(out_stored, false);
             repls.clearRetainingCapacity();
+            exact_stores.clearRetainingCapacity();
 
             var flow_ok = true;
+            var has_other_aliasing_load = has_vload_ext;
+            var has_other_may_fault_load = false;
             for (rpo_lblocks.items) |bid| {
                 var cur_val: InstId = .none;
+                var cur_stored = false;
                 if (bid == loop.header) {
                     cur_val = SENTINEL_PHI;
+                    cur_stored = false;
                 } else {
                     const preds = cfg.preds(bid);
                     if (preds.len == 0) {
                         flow_ok = false;
                         break;
                     }
+                    cur_stored = true;
                     for (preds) |p| {
                         if (!in_loop_blk[p.index()] or !visited[p.index()]) {
                             flow_ok = false;
@@ -2296,6 +2473,7 @@ fn promoteLoopHeaderLoads(
                             flow_ok = false;
                             break;
                         }
+                        if (!out_stored[p.index()]) cur_stored = false;
                     }
                     if (!flow_ok) break;
                 }
@@ -2307,17 +2485,31 @@ fn promoteLoopHeaderLoads(
                             if (inst.ty == ty) {
                                 try repls.append(gpa, .{ .ld = iid, .val = cur_val });
                             } else {
-                                // Different-typed load of same address (unlikely): keep it, safe because stores remain.
+                                // Mixed-width load of same address: cannot sink stores; keep load.
+                                has_other_aliasing_load = true;
+                            }
+                        } else {
+                            if (!has_other_aliasing_load) {
+                                const lsz = inst.ty.byteSize(func.target);
+                                if (aa.mayAlias(inst.data.load.ptr, inst.data.load.off, lsz, ptr, off, sz)) {
+                                    has_other_aliasing_load = true;
+                                }
+                            }
+                            if (!has_other_may_fault_load and !isProvenSafeLoad(func, aa, inst)) {
+                                has_other_may_fault_load = true;
                             }
                         }
                     } else if (inst.op == .store) {
                         if (aa.sameExactLoc(ptr, off, inst.data.store.ptr, inst.data.store.off)) {
                             cur_val = inst.data.store.val;
+                            cur_stored = true;
+                            try exact_stores.append(gpa, iid);
                         }
                     }
                 }
                 visited[bid.index()] = true;
                 out_val[bid.index()] = cur_val;
+                out_stored[bid.index()] = cur_stored;
             }
             if (!flow_ok or repls.items.len == 0) continue;
 
@@ -2330,6 +2522,74 @@ fn promoteLoopHeaderLoads(
                 }
             }
             if (!flow_ok) continue;
+
+            // Determine whether full store-sinking scalar promotion is 100% race/trap/alias-safe:
+            // every loop exit path must be dominated by an exact store (`out_stored[u] == true`),
+            // and for non-local-slot locations we must not sink a store past a potentially-faulting
+            // load of another pointer.
+            const is_uncaptured_slot = ptr.index() < aa.origins.len and
+                aa.origins[ptr.index()].base == .slot and
+                !aa.slot_captured[aa.origins[ptr.index()].base.slot.index()];
+            var can_sink_stores = !has_other_aliasing_load and !has_trapping_op and
+                (is_uncaptured_slot or !has_other_may_fault_load) and exact_stores.items.len > 0;
+            if (can_sink_stores) {
+                for (rpo_lblocks.items) |u| {
+                    const tid = func.blockConst(u).terminator() orelse {
+                        can_sink_stores = false;
+                        break;
+                    };
+                    const term = func.instConst(tid);
+                    var has_exit = false;
+                    switch (term.op) {
+                        .ret => has_exit = true,
+                        .jmp => {
+                            const t = term.data.jmp.target;
+                            if (t.index() >= orig_num_blocks or !in_loop_blk[t.index()]) has_exit = true;
+                        },
+                        .br_if => {
+                            const br = func.getBrIf(term.data.br_if.payload);
+                            if (br.then_bb.index() >= orig_num_blocks or !in_loop_blk[br.then_bb.index()]) has_exit = true;
+                            if (br.else_bb.index() >= orig_num_blocks or !in_loop_blk[br.else_bb.index()]) has_exit = true;
+                        },
+                        .br_table => {
+                            const view = func.getBrTable(term.data.br_table.payload);
+                            if (view.default_bb.index() >= orig_num_blocks or !in_loop_blk[view.default_bb.index()]) {
+                                has_exit = true;
+                            } else {
+                                for (0..view.case_count) |ci| {
+                                    const c = view.caseAt(func, @intCast(ci));
+                                    if (c.target.index() >= orig_num_blocks or !in_loop_blk[c.target.index()]) {
+                                        has_exit = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        },
+                        else => {
+                            can_sink_stores = false;
+                            break;
+                        },
+                    }
+                    if (has_exit and !out_stored[u.index()]) {
+                        can_sink_stores = false;
+                        break;
+                    }
+                }
+            }
+
+            // Capture conservative minimum alignment across ALL exact stores before mutating IR.
+            var sink_store_flags = if (exact_stores.items.len > 0)
+                func.instConst(exact_stores.items[0]).data.store.flags
+            else
+                cand.data.load.flags;
+            if (exact_stores.items.len > 1) {
+                for (exact_stores.items[1..]) |st_id| {
+                    sink_store_flags.align_log2 = @min(
+                        sink_store_flags.align_log2,
+                        func.instConst(st_id).data.store.flags.align_log2,
+                    );
+                }
+            }
 
             // Commit promotion!
             // 1. Insert initial load in `pre_bb` before its `.jmp` terminator.
@@ -2356,7 +2616,7 @@ fn promoteLoopHeaderLoads(
             const hdr_preds = cfg.preds(loop.header);
             for (hdr_preds, 0..) |p, pi| {
                 if (!in_loop_blk[p.index()]) continue;
-                // Deduplicate multi-edge predecessors (e.g. `br_if` with both arms to `loop.header`).
+                // Deduplicate multi-edge predecessors (e.g. `br_if`/`br_table` with multiple arms to `loop.header`).
                 var dup = false;
                 for (hdr_preds[0..pi]) |prev_p| {
                     if (prev_p == p) {
@@ -2397,6 +2657,30 @@ fn promoteLoopHeaderLoads(
                             func.extra.items[payload + 5] = new_range.len;
                         }
                     },
+                    .br_table => {
+                        const payload = pt.data.br_table.payload;
+                        const view = func.getBrTable(payload);
+                        if (view.default_bb == loop.header) {
+                            edge_buf.clearRetainingCapacity();
+                            try edge_buf.appendSlice(gpa, func.extraInsts(view.default_args));
+                            try edge_buf.append(gpa, edge_v);
+                            const new_range = try func.addInstList(gpa, edge_buf.items);
+                            func.extra.items[payload + 1] = new_range.start;
+                            func.extra.items[payload + 2] = new_range.len;
+                        }
+                        for (0..view.case_count) |ci| {
+                            const c = view.caseAt(func, @intCast(ci));
+                            if (c.target == loop.header) {
+                                edge_buf.clearRetainingCapacity();
+                                try edge_buf.appendSlice(gpa, func.extraInsts(c.args));
+                                try edge_buf.append(gpa, edge_v);
+                                const new_range = try func.addInstList(gpa, edge_buf.items);
+                                const off_c = view.cases_base + @as(u32, @intCast(ci)) * 7;
+                                func.extra.items[off_c + 5] = new_range.start;
+                                func.extra.items[off_c + 6] = new_range.len;
+                            }
+                        }
+                    },
                     else => unreachable,
                 }
             }
@@ -2433,14 +2717,143 @@ fn promoteLoopHeaderLoads(
                 }
             }
 
+            // 5. If full store sinking is safe, delete all in-loop exact stores and emit the
+            //    final store on every loop exit edge.
+            if (can_sink_stores) {
+                for (exact_stores.items) |st_id| {
+                    const blk_id = func.instConst(st_id).block;
+                    if (blk_id != .none) {
+                        removeInstFromBlock(func, blk_id, st_id);
+                        func.instPtr(st_id).block = .none;
+                        stats.stores_sunk += 1;
+                    }
+                }
+
+                for (rpo_lblocks.items) |u| {
+                    const raw_v = out_val[u.index()];
+                    var exit_v = if (raw_v == SENTINEL_PHI) v_phi else raw_v;
+                    if (exit_v.index() < repl_map.len and repl_map[exit_v.index()] != .none) {
+                        exit_v = repl_map[exit_v.index()];
+                    }
+                    const tid = func.blockConst(u).terminator().?;
+                    const term = func.instConst(tid);
+                    switch (term.op) {
+                        .ret => {
+                            const st_new = InstId.fromIndex(@intCast(func.insts.items.len));
+                            try func.insts.append(gpa, .{
+                                .op = .store,
+                                .ty = .void,
+                                .block = u,
+                                .data = .{ .store = .{ .ptr = ptr, .val = exit_v, .off = off, .flags = sink_store_flags } },
+                            });
+                            try insertBeforeTerminator(gpa, func, u, st_new);
+                        },
+                        .jmp => {
+                            const tgt = term.data.jmp.target;
+                            if (tgt.index() >= orig_num_blocks or !in_loop_blk[tgt.index()]) {
+                                const st_new = InstId.fromIndex(@intCast(func.insts.items.len));
+                                try func.insts.append(gpa, .{
+                                    .op = .store,
+                                    .ty = .void,
+                                    .block = u,
+                                    .data = .{ .store = .{ .ptr = ptr, .val = exit_v, .off = off, .flags = sink_store_flags } },
+                                });
+                                try insertBeforeTerminator(gpa, func, u, st_new);
+                            }
+                        },
+                        .br_if => {
+                            const payload = term.data.br_if.payload;
+                            const br = func.getBrIf(payload);
+                            if (br.then_bb.index() >= orig_num_blocks or !in_loop_blk[br.then_bb.index()]) {
+                                const orig_args = try gpa.dupe(InstId, func.extraInsts(br.then_args));
+                                defer gpa.free(orig_args);
+                                const exit_bb = try func.addBlock(gpa);
+                                _ = try func.appendInst(gpa, exit_bb, .store, .void, .{ .store = .{
+                                    .ptr = ptr,
+                                    .val = exit_v,
+                                    .off = off,
+                                    .flags = sink_store_flags,
+                                } });
+                                _ = try func.addJmp(gpa, exit_bb, br.then_bb, orig_args);
+                                func.extra.items[payload + 0] = @backingInt(exit_bb);
+                                func.extra.items[payload + 1] = 0;
+                                func.extra.items[payload + 2] = 0;
+                                cfg_changed = true;
+                            }
+                            if (br.else_bb.index() >= orig_num_blocks or !in_loop_blk[br.else_bb.index()]) {
+                                const orig_args = try gpa.dupe(InstId, func.extraInsts(br.else_args));
+                                defer gpa.free(orig_args);
+                                const exit_bb = try func.addBlock(gpa);
+                                _ = try func.appendInst(gpa, exit_bb, .store, .void, .{ .store = .{
+                                    .ptr = ptr,
+                                    .val = exit_v,
+                                    .off = off,
+                                    .flags = sink_store_flags,
+                                } });
+                                _ = try func.addJmp(gpa, exit_bb, br.else_bb, orig_args);
+                                func.extra.items[payload + 3] = @backingInt(exit_bb);
+                                func.extra.items[payload + 4] = 0;
+                                func.extra.items[payload + 5] = 0;
+                                cfg_changed = true;
+                            }
+                        },
+                        .br_table => {
+                            const payload = term.data.br_table.payload;
+                            const view = func.getBrTable(payload);
+                            if (view.default_bb.index() >= orig_num_blocks or !in_loop_blk[view.default_bb.index()]) {
+                                const orig_args = try gpa.dupe(InstId, func.extraInsts(view.default_args));
+                                defer gpa.free(orig_args);
+                                const exit_bb = try func.addBlock(gpa);
+                                _ = try func.appendInst(gpa, exit_bb, .store, .void, .{ .store = .{
+                                    .ptr = ptr,
+                                    .val = exit_v,
+                                    .off = off,
+                                    .flags = sink_store_flags,
+                                } });
+                                _ = try func.addJmp(gpa, exit_bb, view.default_bb, orig_args);
+                                func.extra.items[payload + 0] = @backingInt(exit_bb);
+                                func.extra.items[payload + 1] = 0;
+                                func.extra.items[payload + 2] = 0;
+                                cfg_changed = true;
+                            }
+                            for (0..view.case_count) |ci| {
+                                const c = view.caseAt(func, @intCast(ci));
+                                if (c.target.index() >= orig_num_blocks or !in_loop_blk[c.target.index()]) {
+                                    const orig_args = try gpa.dupe(InstId, func.extraInsts(c.args));
+                                    defer gpa.free(orig_args);
+                                    const exit_bb = try func.addBlock(gpa);
+                                    _ = try func.appendInst(gpa, exit_bb, .store, .void, .{ .store = .{
+                                        .ptr = ptr,
+                                        .val = exit_v,
+                                        .off = off,
+                                        .flags = sink_store_flags,
+                                    } });
+                                    _ = try func.addJmp(gpa, exit_bb, c.target, orig_args);
+                                    const off_c = view.cases_base + @as(u32, @intCast(ci)) * 7;
+                                    func.extra.items[off_c + 4] = @backingInt(exit_bb);
+                                    func.extra.items[off_c + 5] = 0;
+                                    func.extra.items[off_c + 6] = 0;
+                                    cfg_changed = true;
+                                }
+                            }
+                        },
+                        else => unreachable,
+                    }
+                }
+            }
+
             // Invalidate `aa_opt` because `func.insts.items` grew with `v_init` & `v_phi`.
             if (aa_opt) |*a| {
                 a.deinit(gpa);
                 aa_opt = null;
             }
-            break; // At most 1 promoted load per loop per pass keeps `in_loop_def` exact.
+            // If exit-edge splitting added CFG blocks, stop immediately so the caller refreshes
+            // `Cfg` before processing enclosing outer loops (avoids stale `preds`/`loopBlocks`).
+            if (cfg_changed) return true;
+            break; // At most 1 promoted location per loop per pass keeps `in_loop_def` exact.
         }
     }
+    return cfg_changed;
 }
 
 fn removeInstFromBlock(func: *Func, bb: BlockId, iid: InstId) void {
