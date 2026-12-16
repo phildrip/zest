@@ -142,14 +142,100 @@ pub fn emitMir(
         }
     }
 
-    var uses_ymm = false;
+    // Compute per-block YMM upper-128-bit dirty reachability when `has_avx` is enabled and the
+    // function has any 256-bit vreg or `.v256` entry parameter.
+    //
+    // Why: Emitting `vzeroupper` unconditionally on every `ret`/`call` whenever the function
+    // contains a `.v256` loop anywhere penalizes scalar fast paths (e.g., `mem.eqlBytes` for
+    // `len <= 16` or `mem.findScalarPos` for `len < 64`) that never execute a single YMM
+    // instruction. Tracking forward YMM reachability over the CFG guarantees `vzeroupper` is
+    // emitted ONLY on paths that can actually dirty YMM upper lanes, with zero overhead on
+    // scalar-only functions (where `ymm_in` is skipped completely).
+    var any_ymm_vreg = false;
+    var entry_has_ymm_param = false;
     if (has_avx) {
-        for (vfunc.vregs.items) |vr| {
-            if (vr.byte_size == 32) {
-                uses_ymm = true;
-                break;
+        if (ssa_func.blocks.items.len > 0) {
+            for (ssa_func.blocks.items[0].params.items) |pid| {
+                if (ssa_func.instConst(pid).ty == .v256) {
+                    entry_has_ymm_param = true;
+                    any_ymm_vreg = true;
+                    break;
+                }
             }
         }
+        if (!any_ymm_vreg) {
+            for (vfunc.vregs.items) |vr| {
+                if (vr.byte_size == 32) {
+                    any_ymm_vreg = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    var ymm_in: ?[]bool = null;
+    defer if (ymm_in) |yi| gpa.free(yi);
+    if (any_ymm_vreg) {
+        const yi = try gpa.alloc(bool, num_blocks);
+        errdefer gpa.free(yi);
+        @memset(yi, false);
+        const ymm_gen = try gpa.alloc(bool, num_blocks);
+        defer gpa.free(ymm_gen);
+        @memset(ymm_gen, false);
+        const ymm_out = try gpa.alloc(bool, num_blocks);
+        defer gpa.free(ymm_out);
+        @memset(ymm_out, false);
+
+        if (entry_has_ymm_param and num_blocks > 0) {
+            yi[0] = true;
+        }
+        for (alloc.rpo_blocks) |bid| {
+            const bi = bid.index();
+            if (editsTouchYmm(target_entry_edits[bi])) {
+                ymm_gen[bi] = true;
+                continue;
+            }
+            const blk = vfunc.blockConst(bid);
+            for (blk.insts.items) |iid| {
+                if (alloc.isInstRematSkipped(vfunc, iid)) continue;
+                if (editsTouchYmm(alloc.beforeInstEdits(iid)) or
+                    editsTouchYmm(alloc.afterInstEdits(iid)) or
+                    instTouchesYmm(vfunc, iid))
+                {
+                    ymm_gen[bi] = true;
+                    break;
+                }
+            }
+            if (!ymm_gen[bi] and blk.succs.items.len == 1 and
+                (blk.is_trampoline or regalloc.AllocResult.edgePlacement(vfunc, bid) == .before_terminator))
+            {
+                if (editsTouchYmm(alloc.edgeEdits(bid, 0))) {
+                    ymm_gen[bi] = true;
+                }
+            }
+        }
+
+        // Monotone forward reachability: once a block can touch YMM, every successor reachable
+        // from it enters with `ymm_in == true`. Converges in 1-2 RPO passes.
+        var changed = true;
+        while (changed) {
+            changed = false;
+            for (alloc.rpo_blocks) |bid| {
+                const bi = bid.index();
+                if ((yi[bi] or ymm_gen[bi]) and !ymm_out[bi]) {
+                    ymm_out[bi] = true;
+                    changed = true;
+                    for (vfunc.blockConst(bid).succs.items) |edge| {
+                        const ti = edge.target.index();
+                        if (!yi[ti]) {
+                            yi[ti] = true;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        ymm_in = yi;
     }
 
     var e: Emitter = .{
@@ -164,7 +250,7 @@ pub fn emitMir(
         .sub_rsp_bytes = sub_rsp_bytes,
         .call_stack_aligned = call_stack_aligned,
         .has_avx = has_avx,
-        .uses_ymm = uses_ymm,
+        .ymm_dirty = false,
         .has_frame = has_frame,
         .has_calls = isel_res.has_calls or has_call_stack,
         .needs_dynamic_align = needs_dynamic_align,
@@ -216,10 +302,12 @@ pub fn emitMir(
         else
             null;
         block_mir_start[bid.index()] = @intCast(e.insts.len);
+        e.ymm_dirty = if (ymm_in) |yi| yi[bid.index()] else false;
 
         // Emit incoming edge edits placed at target entry.
         if (target_entry_edits[bid.index()].len > 0) {
             try e.emitEdits(target_entry_edits[bid.index()]);
+            if (any_ymm_vreg and editsTouchYmm(target_entry_edits[bid.index()])) e.ymm_dirty = true;
         }
 
         const blk = vfunc.blockConst(bid);
@@ -229,14 +317,19 @@ pub fn emitMir(
             if (inst.flags.is_terminator and blk.succs.items.len == 1 and
                 regalloc.AllocResult.edgePlacement(vfunc, bid) == .before_terminator)
             {
-                try e.emitEdits(alloc.edgeEdits(bid, 0));
+                const e_edits = alloc.edgeEdits(bid, 0);
+                try e.emitEdits(e_edits);
+                if (any_ymm_vreg and editsTouchYmm(e_edits)) e.ymm_dirty = true;
             }
             const before_edits = alloc.beforeInstEdits(iid);
             const after_edits = alloc.afterInstEdits(iid);
             const folded = e.findFoldableSpill(iid, before_edits, after_edits);
             try e.emitEditsSkipping(before_edits, if (folded) |f| f.edit_idx else null);
+            if (any_ymm_vreg and editsTouchYmm(before_edits)) e.ymm_dirty = true;
             try e.emitVInst(bid, iid, next_bid, folded, &patches, &table_patches);
+            if (any_ymm_vreg and instTouchesYmm(vfunc, iid)) e.ymm_dirty = true;
             try e.emitEdits(after_edits);
+            if (any_ymm_vreg and editsTouchYmm(after_edits)) e.ymm_dirty = true;
         }
 
         if (blk.is_trampoline) {
@@ -324,7 +417,8 @@ const Emitter = struct {
     sub_rsp_bytes: u32,
     call_stack_aligned: u32,
     has_avx: bool,
-    uses_ymm: bool,
+    /// True iff any 256-bit YMM register may have dirty upper 128 bits at the current emission point.
+    ymm_dirty: bool,
     has_frame: bool,
     has_calls: bool,
     needs_dynamic_align: bool,
@@ -2802,11 +2896,12 @@ const Emitter = struct {
     }
 
     fn emitVzeroupperBeforeCall(self: *Emitter, vfunc: *const mach.VFunc, ops: []const mach.Operand) Allocator.Error!void {
-        if (!self.uses_ymm) return;
+        if (!self.ymm_dirty) return;
         for (ops) |op| {
             if (op.kind == .use and vfunc.vregInfo(op.vreg).byte_size == 32) return;
         }
         try self.asmNone(.{ .v_, .zeroupper });
+        self.ymm_dirty = false;
     }
 
     fn emitUcomi(self: *Emitter, byte_size: u8, fcond: FCmpCond, a_pr: PhysReg, b_pr: PhysReg) Allocator.Error!Condition {
@@ -2982,7 +3077,7 @@ const Emitter = struct {
             }
             try self.asmR(.{ ._, .pop }, .rbp);
         }
-        if (self.uses_ymm) {
+        if (self.ymm_dirty) {
             var returns_ymm = false;
             for (self.ssa_func.ret_types.items) |rt| {
                 if (rt == .v256) {
@@ -2997,6 +3092,30 @@ const Emitter = struct {
         try self.asmNone(.{ ._, .ret });
     }
 };
+
+/// Returns true iff `iid` has any 256-bit (32-byte) virtual register operand, meaning
+/// emitting `iid` can touch a YMM register and dirty its upper 128 bits.
+fn instTouchesYmm(vfunc: *const mach.VFunc, iid: mach.VInstId) bool {
+    for (vfunc.instOperands(iid)) |op| {
+        if (vfunc.vregInfo(op.vreg).byte_size == 32) return true;
+    }
+    return false;
+}
+
+/// Returns true iff any register-allocator edit in `edits` moves, spills, reloads, or
+/// rematerializes a 256-bit (32-byte) YMM register.
+fn editsTouchYmm(edits: []const Edit) bool {
+    for (edits) |ed| {
+        const bs: u8 = switch (ed) {
+            .move_reg => |m| m.byte_size,
+            .load_spill => |l| l.byte_size,
+            .store_spill => |s| s.byte_size,
+            .remat => |r| r.byte_size,
+        };
+        if (bs == 32) return true;
+    }
+    return false;
+}
 
 fn vbinTag256(vop: ir.VecBinOp, elem: ir.VecElem) Mir.Inst.FixedTag {
     return switch (vop) {
@@ -3406,5 +3525,83 @@ test "zest-ahp: emitMir encodes BMI2 shlx/shrx/sarx/rorx, BMI1 blsr/blsi/blsmsk,
             try testing.expect(tag != .lzcnt and tag != .tzcnt);
         }
         try testing.expect(saw_bsr and saw_bsf and saw_pmovmskb);
+    }
+}
+
+test "emit_mir: conditional vzeroupper skips scalar-only functions and scalar fast paths" {
+    const testing = std.testing;
+    const cfg_mod = @import("../../cfg.zig");
+    const gpa = testing.allocator;
+
+    // 1. Scalar-only function compiled with has_avx=true must emit 0 `vzeroupper`.
+    {
+        var f = ir.Func.init("emit_scalar_avx", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const a = try f.addBlockParam(gpa, bb0, .i64);
+        const b = try f.addBlockParam(gpa, bb0, .i64);
+        const sum = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = a, .b = b } });
+        _ = try f.addRet(gpa, bb0, &.{sum});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{ .has_avx = true, .has_avx2 = true });
+        defer isel_res.deinit(gpa);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, true, true, false, false);
+        defer emit_res.mir.deinit(gpa);
+
+        var vzu_count: usize = 0;
+        for (emit_res.mir.instructions.items(.tag)) |tag| {
+            if (tag == .zeroupper) vzu_count += 1;
+        }
+        try testing.expectEqual(@as(usize, 0), vzu_count);
+    }
+
+    // 2. AVX2 function with a scalar-only fast path: `bb_scalar` returns without touching YMM,
+    //    `bb_avx` loads a `.v256` and extracts its movemask. Only `bb_avx`'s `ret` should emit
+    //    `vzeroupper` (1 total, NOT 2).
+    {
+        var f = ir.Func.init("emit_avx_scalar_fastpath", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+        const bb0 = try f.addBlock(gpa);
+        const bb_scalar = try f.addBlock(gpa);
+        const bb_avx = try f.addBlock(gpa);
+
+        const flag = try f.addBlockParam(gpa, bb0, .i1);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        _ = try f.addBrIf(gpa, bb0, flag, bb_scalar, &.{}, bb_avx, &.{});
+
+        const zero = try f.addIconst(gpa, bb_scalar, .i32, 0);
+        _ = try f.addRet(gpa, bb_scalar, &.{zero});
+
+        const v256 = try f.appendInst(gpa, bb_avx, .load, .v256, .{ .load = .{ .ptr = p, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+        const mm = try f.appendInst(gpa, bb_avx, .vmovemask, .i32, .{ .un = .{ .a = v256 } });
+        _ = try f.addRet(gpa, bb_avx, &.{mm});
+
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        var isel_res = try isel.select(gpa, &f, &cfg, .{ .has_avx = true, .has_avx2 = true });
+        defer isel_res.deinit(gpa);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+
+        var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, true, true, false, false);
+        defer emit_res.mir.deinit(gpa);
+
+        var vzu_count: usize = 0;
+        var ret_count: usize = 0;
+        for (emit_res.mir.instructions.items(.tag)) |tag| {
+            if (tag == .zeroupper) vzu_count += 1;
+            if (tag == .ret) ret_count += 1;
+        }
+        try testing.expectEqual(@as(usize, 2), ret_count);
+        try testing.expectEqual(@as(usize, 1), vzu_count);
     }
 }

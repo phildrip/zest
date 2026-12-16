@@ -1245,9 +1245,25 @@ pub fn allEqual(comptime T: type, slice: []const T, scalar: T) bool {
 }
 
 /// Remove a set of values from the beginning of a slice.
+/// Fast-paths 0, 1, and 2 strip values inline to avoid out-of-line `findScalarPos` calls
+/// on common whitespace/delimiter trims (e.g. `" "` or `" \t"`).
 pub fn trimStart(comptime T: type, slice: []const T, values_to_strip: []const T) []const T {
     var begin: usize = 0;
-    while (begin < slice.len and findScalar(T, values_to_strip, slice[begin]) != null) : (begin += 1) {}
+    switch (values_to_strip.len) {
+        0 => return slice,
+        1 => {
+            const v0 = values_to_strip[0];
+            while (begin < slice.len and slice[begin] == v0) : (begin += 1) {}
+        },
+        2 => {
+            const v0 = values_to_strip[0];
+            const v1 = values_to_strip[1];
+            while (begin < slice.len and (slice[begin] == v0 or slice[begin] == v1)) : (begin += 1) {}
+        },
+        else => {
+            while (begin < slice.len and findScalar(T, values_to_strip, slice[begin]) != null) : (begin += 1) {}
+        },
+    }
     return slice[begin..];
 }
 
@@ -1256,9 +1272,25 @@ test trimStart {
 }
 
 /// Remove a set of values from the end of a slice.
+/// Fast-paths 0, 1, and 2 strip values inline to avoid out-of-line `findScalarPos` calls
+/// on common whitespace/delimiter trims (e.g. `" "` or `" \t"`).
 pub fn trimEnd(comptime T: type, slice: []const T, values_to_strip: []const T) []const T {
     var end: usize = slice.len;
-    while (end > 0 and findScalar(T, values_to_strip, slice[end - 1]) != null) : (end -= 1) {}
+    switch (values_to_strip.len) {
+        0 => return slice,
+        1 => {
+            const v0 = values_to_strip[0];
+            while (end > 0 and slice[end - 1] == v0) : (end -= 1) {}
+        },
+        2 => {
+            const v0 = values_to_strip[0];
+            const v1 = values_to_strip[1];
+            while (end > 0 and (slice[end - 1] == v0 or slice[end - 1] == v1)) : (end -= 1) {}
+        },
+        else => {
+            while (end > 0 and findScalar(T, values_to_strip, slice[end - 1]) != null) : (end -= 1) {}
+        },
+    }
     return slice[0..end];
 }
 
@@ -1267,11 +1299,29 @@ test trimEnd {
 }
 
 /// Remove a set of values from the beginning and end of a slice.
+/// Fast-paths 0, 1, and 2 strip values inline to avoid out-of-line `findScalarPos` calls
+/// on common whitespace/delimiter trims (e.g. `" "` or `" \t"`).
 pub fn trim(comptime T: type, slice: []const T, values_to_strip: []const T) []const T {
     var begin: usize = 0;
     var end: usize = slice.len;
-    while (begin < end and findScalar(T, values_to_strip, slice[begin]) != null) : (begin += 1) {}
-    while (end > begin and findScalar(T, values_to_strip, slice[end - 1]) != null) : (end -= 1) {}
+    switch (values_to_strip.len) {
+        0 => return slice,
+        1 => {
+            const v0 = values_to_strip[0];
+            while (begin < end and slice[begin] == v0) : (begin += 1) {}
+            while (end > begin and slice[end - 1] == v0) : (end -= 1) {}
+        },
+        2 => {
+            const v0 = values_to_strip[0];
+            const v1 = values_to_strip[1];
+            while (begin < end and (slice[begin] == v0 or slice[begin] == v1)) : (begin += 1) {}
+            while (end > begin and (slice[end - 1] == v0 or slice[end - 1] == v1)) : (end -= 1) {}
+        },
+        else => {
+            while (begin < end and findScalar(T, values_to_strip, slice[begin]) != null) : (begin += 1) {}
+            while (end > begin and findScalar(T, values_to_strip, slice[end - 1]) != null) : (end -= 1) {}
+        },
+    }
     return slice[begin..end];
 }
 
@@ -1335,7 +1385,7 @@ pub fn findScalarPos(comptime T: type, slice: []const T, start_index: usize, val
                         const block: Block = slice[i..][0..block_len].*;
                         const matches = block == mask;
                         if (@reduce(.Or, matches)) {
-                            return i + std.simd.firstTrue(matches).?;
+                            return i + @call(.always_inline, std.simd.firstTrue, .{matches}).?;
                         }
                         i += block_len;
                     }
@@ -1354,7 +1404,7 @@ pub fn findScalarPos(comptime T: type, slice: []const T, start_index: usize, val
                     const block: BlockX = slice[i..][0..block_x_len].*;
                     const matches = block == mask;
                     if (@reduce(.Or, matches)) {
-                        return i + std.simd.firstTrue(matches).?;
+                        return i + @call(.always_inline, std.simd.firstTrue, .{matches}).?;
                     }
                     i += block_x_len;
                 }
@@ -3263,7 +3313,7 @@ test startsWith {
 /// Returns true if haystack ends with needle.
 /// Time complexity: O(needle.len)
 pub fn endsWith(comptime T: type, haystack: []const T, needle: []const T) bool {
-    return if (needle.len > haystack.len) false else eql(T, haystack[haystack.len - needle.len ..], needle);
+    return if (needle.len > haystack.len) false else eql(T, haystack[haystack.len - needle.len ..][0..needle.len], needle);
 }
 
 test endsWith {

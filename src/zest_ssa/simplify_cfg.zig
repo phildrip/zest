@@ -2115,3 +2115,97 @@ fn ifConvertPureBranches(gpa: Allocator, func: *Func, stats: *Stats) Allocator.E
 
     return changed;
 }
+
+/// Lowers `std.mem.eqlBytes(p1, len1, p2, len2)` calls (tagged with `is_std_eql_bytes = true`
+/// during AIR lowering) whose slice lengths have folded to constants after `mem2reg` +
+/// `simplify_cfg` + `gvn`.
+///
+/// Why: `std.mem.sliceAsBytes` inserts a runtime `if (slice.len == 0)` diamond before calling
+/// `mem.eqlBytes`, so `len1`/`len2` often start as `block_param`s during AIR lowering and only
+/// become `iconst(N)` after the first `simplify_cfg` + `gvn` pass. Lowering `0 <= N <= 16`
+/// (and mismatched constant lengths) here eliminates the out-of-line call, preserves UAV
+/// relocations for `func_cache` soundness (no UAV bytes are read after `func_cache.computeKey`),
+/// and unlocks leaf-frame elision and LICM in callers.
+pub fn lowerConstEqlBytesCalls(gpa: Allocator, func: *Func) Allocator.Error!usize {
+    var lowered: usize = 0;
+    var replace: std.ArrayListUnmanaged(InstId) = .empty;
+    defer replace.deinit(gpa);
+
+    for (func.blocks.items, 0..) |*blk, bi| {
+        if (blk.insts.items.len == 0) continue;
+        const bid = BlockId.fromIndex(@intCast(bi));
+        var pos: usize = 0;
+        while (pos < blk.insts.items.len) {
+            const cid = blk.insts.items[pos];
+            const cinst = func.instConst(cid);
+            if (cinst.op != .call or !cinst.data.call.is_std_eql_bytes or cinst.ty != .i1) {
+                pos += 1;
+                continue;
+            }
+            const args = func.extraInsts(cinst.data.call.args);
+            if (args.len != 4) {
+                pos += 1;
+                continue;
+            }
+            const len1_inst = func.instConst(args[1]);
+            const len2_inst = func.instConst(args[3]);
+            if (len1_inst.op != .iconst or len2_inst.op != .iconst) {
+                pos += 1;
+                continue;
+            }
+            const len1 = len1_inst.data.imm64;
+            const len2 = len2_inst.data.imm64;
+            if (len1 == len2 and len1 > 16) {
+                pos += 1;
+                continue;
+            }
+
+            const p1 = args[0];
+            const p2 = args[2];
+            const old_len = blk.insts.items.len;
+            const eq_id: InstId = if (len1 != len2)
+                try func.addIconst(gpa, bid, .i1, 0)
+            else
+                try ir.emitConstEqlBytes(func, gpa, bid, p1, p2, len1, null, null);
+
+            // Re-fetch block pointer after `func` mutations and splice the newly appended
+            // instructions directly into `pos` in place of the removed call.
+            const mut_blk = func.blockPtr(bid);
+            const new_count = mut_blk.insts.items.len - old_len;
+            var tmp_buf: [16]InstId = undefined;
+            std.debug.assert(new_count <= tmp_buf.len);
+            @memcpy(tmp_buf[0..new_count], mut_blk.insts.items[old_len..]);
+            mut_blk.insts.items.len = old_len;
+            try mut_blk.insts.replaceRange(gpa, pos, 1, tmp_buf[0..new_count]);
+
+            func.instPtr(cid).block = .none;
+            if (replace.items.len < func.insts.items.len) {
+                const start = replace.items.len;
+                try replace.resize(gpa, func.insts.items.len);
+                for (start..replace.items.len) |i| {
+                    replace.items[i] = InstId.fromIndex(@intCast(i));
+                }
+            }
+            replace.items[cid.index()] = eq_id;
+            lowered += 1;
+            pos += new_count;
+        }
+    }
+
+    if (lowered > 0) {
+        if (replace.items.len < func.insts.items.len) {
+            const start = replace.items.len;
+            try replace.resize(gpa, func.insts.items.len);
+            for (start..replace.items.len) |i| {
+                replace.items[i] = InstId.fromIndex(@intCast(i));
+            }
+        }
+        for (func.blocks.items) |blk| {
+            if (blk.insts.items.len == 0) continue;
+            for (blk.insts.items) |iid| {
+                rewriteOperands(func, iid, replace.items);
+            }
+        }
+    }
+    return lowered;
+}

@@ -117,6 +117,7 @@ pub const sysv_int_param_regs = [6]PhysReg{
 /// Full clobber mask for a `.auto` call (includes caller-saved allocatable + scratch).
 pub const auto_call_clobbers_gp: u64 = auto_target_desc.gp_caller_saved | gp.r10.mask();
 pub const auto_call_clobbers_gp_err_trace: u64 = auto_target_desc_err_trace.gp_caller_saved | gp.r10.mask();
+pub const sysv_call_clobbers_gp: u64 = sysv_target_desc.gp_caller_saved | gp.r10.mask();
 pub const auto_call_clobbers_fp: u64 = auto_target_desc.fp_caller_saved | fp.xmm15.mask();
 
 /// `.auto` integer parameter registers (shrinks by 1 when `any_error_tracing` reserves `r9`).

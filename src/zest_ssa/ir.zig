@@ -502,7 +502,7 @@ pub const InstData = union {
     load: struct { ptr: InstId, off: i32, flags: MemFlags },
     store: struct { ptr: InstId, val: InstId, off: i32, flags: MemFlags },
     mem_op: struct { dst: InstId, src_or_byte: InstId, len: InstId, flags: MemFlags },
-    call: struct { sym_kind: SymKind, sym_id: u32, args: ExtraRange, cc: u8, nocapture_mask: u32 = 0 },
+    call: struct { sym_kind: SymKind, sym_id: u32, args: ExtraRange, cc: u8, nocapture_mask: u32 = 0, is_std_eql_bytes: bool = false },
     jmp: struct { target: BlockId, args: ExtraRange },
     br_if: struct { cond: InstId, payload: u32 },
     br_table: struct { val: InstId, payload: u32 },
@@ -1024,3 +1024,104 @@ pub const Func = struct {
         }
     }
 };
+
+/// Lowers a known small constant-length (`0 <= len <= 16`) byte-slice equality comparison
+/// `mem.eqlBytes(p1[0..len], p2[0..len])` directly into branchless overlapping unaligned
+/// scalar loads + `xor`/`or` + `icmp(.eq)`.
+///
+/// Why: Calling out-of-line `std.mem.eqlBytes` for small string-literal comparisons
+/// (`startsWith`, `endsWith`, `HashMap`, `std.mem.eql`) costs ~28-30 ns/call, forces a stack
+/// frame + callee-saved spills in callers, and blocks alias/LICM optimizations. Lowering
+/// `0..16B` directly in SSA eliminates the call completely and, when either side is a known
+/// rodata literal (`lhs_const_bytes` / `rhs_const_bytes`), folds its bytes directly into
+/// integer immediates (zero rodata loads and zero register pressure for the literal pointer).
+///
+/// How:
+/// - `len == 0`: returns `iconst(.i1, 1)` with zero memory accesses.
+/// - `len in {1, 2, 4, 8}`: single unaligned `i8`/`i16`/`i32`/`i64` load per runtime side + `icmp(.eq)`.
+/// - `len == 3`: two overlapping `i16` loads at offsets `0` and `1` + `xor`/`or` + `icmp(.eq, 0)`.
+/// - `len in 5..7`: two overlapping `i32` loads at offsets `0` and `len - 4` + `xor`/`or` + `icmp(.eq, 0)`.
+/// - `len in 9..16`: two overlapping `i64` loads at offsets `0` and `len - 8` + `xor`/`or` + `icmp(.eq, 0)`.
+pub fn emitConstEqlBytes(
+    func: *Func,
+    gpa: Allocator,
+    bb: BlockId,
+    p1: InstId,
+    p2: InstId,
+    len: u64,
+    lhs_const_bytes: ?[]const u8,
+    rhs_const_bytes: ?[]const u8,
+) Allocator.Error!InstId {
+    assert(len <= 16);
+    if (len == 0) {
+        return func.addIconst(gpa, bb, .i1, 1);
+    }
+    if (lhs_const_bytes) |lb| {
+        if (rhs_const_bytes) |rb| {
+            const eq = std.mem.eql(u8, lb[0..@intCast(len)], rb[0..@intCast(len)]);
+            return func.addIconst(gpa, bb, .i1, @intFromBool(eq));
+        }
+    }
+
+    const endian = func.target.endian;
+    const unaligned = MemFlags.fromAlign(1);
+
+    const loadChunk = struct {
+        fn call(
+            f: *Func,
+            alloc: Allocator,
+            blk: BlockId,
+            ptr: InstId,
+            off: u32,
+            ty: ScalarType,
+            bytes_opt: ?[]const u8,
+            end: std.builtin.Endian,
+            flags: MemFlags,
+        ) Allocator.Error!InstId {
+            if (bytes_opt) |bytes| {
+                const imm: u64 = switch (ty) {
+                    .i8 => bytes[off],
+                    .i16 => std.mem.readInt(u16, bytes[off..][0..2], end),
+                    .i32 => std.mem.readInt(u32, bytes[off..][0..4], end),
+                    .i64 => std.mem.readInt(u64, bytes[off..][0..8], end),
+                    else => unreachable,
+                };
+                return f.addIconst(alloc, blk, ty, imm);
+            }
+            return f.appendInst(alloc, blk, .load, ty, .{
+                .load = .{ .ptr = ptr, .off = @intCast(off), .flags = flags },
+            });
+        }
+    }.call;
+
+    // Single-chunk exact widths: 1, 2, 4, 8 -> direct `icmp(.eq, a, b)`.
+    if (len == 1 or len == 2 or len == 4 or len == 8) {
+        const ty: ScalarType = switch (len) {
+            1 => .i8,
+            2 => .i16,
+            4 => .i32,
+            8 => .i64,
+            else => unreachable,
+        };
+        const a = try loadChunk(func, gpa, bb, p1, 0, ty, lhs_const_bytes, endian, unaligned);
+        const b = try loadChunk(func, gpa, bb, p2, 0, ty, rhs_const_bytes, endian, unaligned);
+        return func.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = a, .b = b } });
+    }
+
+    // Two overlapping chunks covering [0..width) and [len-width..len).
+    const chunk_ty: ScalarType = if (len == 3) .i16 else if (len <= 7) .i32 else .i64;
+    const width: u32 = if (len == 3) 2 else if (len <= 7) 4 else 8;
+    const hi_off: u32 = @as(u32, @intCast(len)) - width;
+
+    const a0 = try loadChunk(func, gpa, bb, p1, 0, chunk_ty, lhs_const_bytes, endian, unaligned);
+    const b0 = try loadChunk(func, gpa, bb, p2, 0, chunk_ty, rhs_const_bytes, endian, unaligned);
+    const d0 = try func.appendInst(gpa, bb, .bit_xor, chunk_ty, .{ .bin = .{ .a = a0, .b = b0 } });
+
+    const a1 = try loadChunk(func, gpa, bb, p1, hi_off, chunk_ty, lhs_const_bytes, endian, unaligned);
+    const b1 = try loadChunk(func, gpa, bb, p2, hi_off, chunk_ty, rhs_const_bytes, endian, unaligned);
+    const d1 = try func.appendInst(gpa, bb, .bit_xor, chunk_ty, .{ .bin = .{ .a = a1, .b = b1 } });
+
+    const diff = try func.appendInst(gpa, bb, .bit_or, chunk_ty, .{ .bin = .{ .a = d0, .b = d1 } });
+    const zero = try func.addIconst(gpa, bb, chunk_ty, 0);
+    return func.appendInst(gpa, bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = diff, .b = zero } });
+}

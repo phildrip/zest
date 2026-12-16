@@ -245,6 +245,14 @@ pub fn tryGenerateX86_64(
         ssa_cfg.deinit(gpa);
         ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
     }
+    if (try simplify_cfg.lowerConstEqlBytesCalls(gpa, &ssa_func) > 0) {
+        _ = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+        const scfg_eq = try simplify_cfg.run(gpa, &ssa_func);
+        if (scfg_eq.changedAny()) {
+            ssa_cfg.deinit(gpa);
+            ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
+        }
+    }
     const range1 = try range.run(gpa, &ssa_func, &ssa_cfg);
     if (range1.changedAny()) {
         const scfg_r1 = try simplify_cfg.run(gpa, &ssa_func);

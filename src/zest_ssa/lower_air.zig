@@ -2913,6 +2913,16 @@ const LowerCtx = struct {
                     _ = try self.func.appendInst(self.gpa, self.cur_bb, .unreach, .void, .{ .none = {} });
                     self.terminated = true;
                 },
+                .ret_addr => {
+                    // `arg_addr(0)` forces a frame pointer (`has_arg_addr` -> `push rbp; mov rbp, rsp`)
+                    // and yields `rbp + 16`; loading at offset `-8` reads the saved return address at `8(%rbp)`.
+                    if (self.zcu.getTarget().cpu.arch != .x86_64) return self.fail("ret_addr");
+                    const p = try self.func.appendInst(self.gpa, self.cur_bb, .arg_addr, .ptr, .{ .param_index = 0 });
+                    const ra = try self.func.appendInst(self.gpa, self.cur_bb, .load, self.ptrIntTy(), .{
+                        .load = .{ .ptr = p, .off = -8, .flags = .{ .align_log2 = 3 } },
+                    });
+                    self.vals[bi] = .{ .scalar = ra };
+                },
                 else => return self.fail(@tagName(tag)),
             }
         }
@@ -4144,6 +4154,127 @@ const LowerCtx = struct {
         self.terminated = true;
     }
 
+    /// Evaluates a simple constant integer SSA value (`iconst`, `copy`, or `mul`/`add`/`sub`
+    /// of constants, up to bounded depth) for compile-time length recognition during AIR lowering.
+    fn constIntVal(func: *const ir.Func, start_id: InstId, depth: u8) ?u64 {
+        if (depth == 0) return null;
+        const inst = func.instConst(start_id);
+        return switch (inst.op) {
+            .iconst => inst.data.imm64,
+            .mul => blk: {
+                const a = constIntVal(func, inst.data.bin.a, depth - 1) orelse break :blk null;
+                const b = constIntVal(func, inst.data.bin.b, depth - 1) orelse break :blk null;
+                break :blk a *% b;
+            },
+            .add => blk: {
+                const a = constIntVal(func, inst.data.bin.a, depth - 1) orelse break :blk null;
+                const b = constIntVal(func, inst.data.bin.b, depth - 1) orelse break :blk null;
+                break :blk a +% b;
+            },
+            .sub => blk: {
+                const a = constIntVal(func, inst.data.bin.a, depth - 1) orelse break :blk null;
+                const b = constIntVal(func, inst.data.bin.b, depth - 1) orelse break :blk null;
+                break :blk a -% b;
+            },
+            else => null,
+        };
+    }
+
+    /// If `ptr_id` addresses a read-only byte-array UAV (e.g. a string literal) with at least
+    /// `need_len` bytes available at its offset, returns that constant byte slice so
+    /// `emitConstEqlBytes` can fold comparisons into immediate integer constants.
+    fn tryExtractConstBytes(self: *const LowerCtx, ptr_id: InstId, need_len: u64) ?[]const u8 {
+        const zcu = self.zcu;
+        const ip = self.ip;
+        var cur = ptr_id;
+        var byte_off: u64 = 0;
+        var depth: u8 = 0;
+        while (depth < 4) : (depth += 1) {
+            const inst = self.func.instConst(cur);
+            switch (inst.op) {
+                .ptr_add => {
+                    const off = constIntVal(self.func, inst.data.bin.b, 4) orelse return null;
+                    byte_off = std.math.add(u64, byte_off, off) catch return null;
+                    cur = inst.data.bin.a;
+                },
+                .sym_addr => {
+                    if (inst.data.sym.kind != .uav) return null;
+                    if (inst.data.sym.id >= self.func.uavs.items.len) return null;
+                    const uav = self.func.uavs.items[inst.data.sym.id];
+                    const orig_ty: Type = .fromInterned(@enumFromInt(uav.orig_ty));
+                    if (!orig_ty.isConstPtr(zcu)) return null;
+                    const key = ip.indexToKey(@enumFromInt(uav.val));
+                    if (key != .aggregate) return null;
+                    const agg = key.aggregate;
+                    if (agg.storage != .bytes) return null;
+                    const agg_ty: Type = .fromInterned(agg.ty);
+                    if (agg_ty.zigTypeTag(zcu) != .array) return null;
+                    if (agg_ty.childType(zcu).toIntern() != .u8_type) return null;
+                    const arr_len: usize = @intCast(agg_ty.arrayLenIncludingSentinel(zcu));
+                    const bytes = agg.storage.bytes.toSlice(arr_len, ip);
+                    if (byte_off > bytes.len or bytes.len - byte_off < need_len) return null;
+                    return bytes[@intCast(byte_off)..][0..@intCast(need_len)];
+                },
+                else => return null,
+            }
+        }
+        return null;
+    }
+
+    /// Returns true iff `nav` is `std.mem.eqlBytes` with `([]const u8, []const u8) bool` signature.
+    fn isStdEqlBytesCall(
+        self: *const LowerCtx,
+        nav: InternPool.Nav.Index,
+        ret_ty: Type,
+        a_ty: Type,
+        a_val: LoweredVal,
+        b_ty: Type,
+        b_val: LoweredVal,
+    ) bool {
+        const zcu = self.zcu;
+        const ip = self.ip;
+        if (ret_ty.toIntern() != .bool_type) return false;
+        if (a_val != .slice or b_val != .slice) return false;
+        if (zcu.fileByIndex(zcu.navFileScopeIndex(nav)).mod != zcu.std_mod) return false;
+        if (!std.mem.eql(u8, ip.getNav(nav).fqn.toSlice(ip), "mem.eqlBytes")) return false;
+        if (a_ty.childType(zcu).toIntern() != .u8_type or b_ty.childType(zcu).toIntern() != .u8_type) return false;
+        return true;
+    }
+
+    /// Recognizes direct calls to `std.mem.eqlBytes(a, b)` with compile-time constant slice
+    /// lengths (`<= 16` bytes, or mismatched constant lengths) and lowers them directly in SSA
+    /// via `ir.emitConstEqlBytes` instead of emitting an out-of-line call.
+    fn tryLowerConstEqlBytes(
+        self: *LowerCtx,
+        inst: Air.Inst.Index,
+        a_val: LoweredVal,
+        b_val: LoweredVal,
+    ) LowerError!bool {
+        const len1 = constIntVal(self.func, a_val.slice.len, 4) orelse return false;
+        const len2 = constIntVal(self.func, b_val.slice.len, 4) orelse return false;
+        if (len1 != len2) {
+            const c_false = try self.func.addIconst(self.gpa, self.cur_bb, .i1, 0);
+            self.vals[@backingInt(inst)] = .{ .scalar = c_false };
+            return true;
+        }
+        if (len1 > 16) return false;
+
+        const lhs_bytes = self.tryExtractConstBytes(a_val.slice.ptr, len1);
+        const rhs_bytes = self.tryExtractConstBytes(b_val.slice.ptr, len1);
+        const eq_id = try ir.emitConstEqlBytes(
+            self.func,
+            self.gpa,
+            self.cur_bb,
+            a_val.slice.ptr,
+            b_val.slice.ptr,
+            len1,
+            lhs_bytes,
+            rhs_bytes,
+        );
+        self.vals[@backingInt(inst)] = .{ .scalar = eq_id };
+        return true;
+    }
+
     fn lowerCall(self: *LowerCtx, inst: Air.Inst.Index) LowerError!void {
         const zcu = self.zcu;
         const ip = self.ip;
@@ -4154,10 +4285,12 @@ const LowerCtx = struct {
             break :blk callee_ty.childType(zcu);
         } else callee_ty;
         const fn_info = zcu.typeToFunc(fn_ty) orelse return self.fail("call_fn_info");
-        if (fn_info.is_var_args or fn_info.cc != .auto) return self.fail("call_cc");
+        const is_sysv_call = (fn_info.cc == .x86_64_sysv) and !self.any_error_tracing and self.zcu.getTarget().cpu.arch == .x86_64;
+        if (fn_info.is_var_args or (fn_info.cc != .auto and !is_sysv_call)) return self.fail("call_cc");
 
         const ret_ty: Type = .fromInterned(fn_info.return_type);
         const ret_abi = self.classifyRetAbi(ret_ty) orelse return self.fail("call_ret_abi");
+        if (is_sysv_call and ret_abi != .none and ret_abi != .scalar) return self.fail("call_cc");
 
         var reg_args: std.ArrayListUnmanaged(InstId) = .empty;
         defer reg_args.deinit(self.gpa);
@@ -4174,7 +4307,7 @@ const LowerCtx = struct {
             try reg_args.append(self.gpa, callee_ptr);
         }
 
-        var gp_left: usize = if (self.any_error_tracing) 7 else 8;
+        var gp_left: usize = if (is_sysv_call) 6 else if (self.any_error_tracing) 7 else 8;
         var fp_left: usize = 8;
         var stack_off: u64 = 0;
         var max_stack_align: u64 = 16;
@@ -4199,8 +4332,29 @@ const LowerCtx = struct {
             const arg_ty = self.air.typeOf(arg_ref, ip);
             if (!arg_ty.hasRuntimeBits(zcu)) continue;
             if (arg_ty.isVector(zcu)) return self.fail("call_arg_vec");
+            if (is_sysv_call and self.mapScalarType(arg_ty) == null) return self.fail("call_cc");
             const v = try self.lowerRef(arg_ref);
             try eval_args.append(self.gpa, .{ .ty = arg_ty, .val = v, .ref = arg_ref });
+        }
+
+        // Inline small constant-length `std.mem.eqlBytes(a, b)` calls (0..16B) directly in SSA
+        // before emitting a call instruction, or tag the call so post-GVN `lowerConstEqlBytesCalls`
+        // can inline it once `sliceAsBytes` diamonds fold to constant lengths.
+        const is_std_eql_bytes: bool = if (direct_nav) |nav|
+            eval_args.items.len == 2 and self.isStdEqlBytesCall(
+                nav,
+                ret_ty,
+                eval_args.items[0].ty,
+                eval_args.items[0].val,
+                eval_args.items[1].ty,
+                eval_args.items[1].val,
+            )
+        else
+            false;
+        if (is_std_eql_bytes) {
+            if (try self.tryLowerConstEqlBytes(inst, eval_args.items[0].val, eval_args.items[1].val)) {
+                return;
+            }
         }
 
         const callee_nc: u32 = if (direct_nav) |nav|
@@ -4275,6 +4429,7 @@ const LowerCtx = struct {
                 }
             }
 
+            if (is_sysv_call) return self.fail("call_cc");
             // Stack-passed argument (large aggregate, u128, or reg overflow)!
             const param_align: u64 = arg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
             if (param_align == 0 or param_align > 64 or !std.math.isPowerOfTwo(param_align)) {
@@ -4308,6 +4463,7 @@ const LowerCtx = struct {
         const call_id = if (direct_nav) |nav| blk: {
             const cid = try self.func.addCall(self.gpa, self.cur_bb, call_ret_sty, .nav, @backingInt(nav), cc_u8, reg_args.items);
             self.func.instPtr(cid).data.call.nocapture_mask = ssa_nc_mask;
+            self.func.instPtr(cid).data.call.is_std_eql_bytes = is_std_eql_bytes;
             break :blk cid;
         } else blk: {
             const range = try self.func.addInstList(self.gpa, reg_args.items);

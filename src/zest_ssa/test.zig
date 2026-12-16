@@ -10066,3 +10066,133 @@ test "zest-306: SysV CC hashes into func_cache key" {
     defer k_sysv.deinit(gpa);
     try testing.expect(!std.mem.eql(u8, &k_auto.digest, &k_sysv.digest));
 }
+
+test "zest-68t: emitConstEqlBytes lowers 0..16B to overlapping unaligned loads and folds rodata immediates" {
+    const gpa = testing.allocator;
+
+    // 1. All lengths 0..16 with runtime pointers produce valid IR with 0 calls and exact expected load counts.
+    const expected_loads = [_]usize{
+        0, // len 0 -> iconst(1)
+        2, // len 1 -> 1x i8 per side
+        2, // len 2 -> 1x i16 per side
+        4, // len 3 -> 2x i16 per side
+        2, // len 4 -> 1x i32 per side
+        4, // len 5 -> 2x i32 per side
+        4, // len 6 -> 2x i32 per side
+        4, // len 7 -> 2x i32 per side
+        2, // len 8 -> 1x i64 per side
+        4, // len 9 -> 2x i64 per side
+        4, // len 10
+        4, // len 11
+        4, // len 12
+        4, // len 13
+        4, // len 14
+        4, // len 15
+        4, // len 16 -> 2x i64 per side
+    };
+    for (0..17) |n| {
+        var f = Func.init("const_eql_rt", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i1);
+        const bb0 = try f.addBlock(gpa);
+        const p1 = try f.addBlockParam(gpa, bb0, .ptr);
+        const p2 = try f.addBlockParam(gpa, bb0, .ptr);
+
+        const eq = try ir.emitConstEqlBytes(&f, gpa, bb0, p1, p2, n, null, null);
+        _ = try f.addRet(gpa, bb0, &.{eq});
+        try verify_mod.verify(gpa, &f);
+
+        var loads: usize = 0;
+        var calls: usize = 0;
+        for (f.insts.items) |inst| {
+            if (inst.op == .load) loads += 1;
+            if (inst.op == .call or inst.op == .call_indirect) calls += 1;
+        }
+        try testing.expectEqual(@as(usize, 0), calls);
+        try testing.expectEqual(expected_loads[n], loads);
+    }
+
+    // 2. When rhs is a constant literal (e.g. "const "), only lhs is loaded (2 loads, not 4)
+    //    and rhs chunks are folded to immediates.
+    {
+        var f = Func.init("const_eql_lit", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i1);
+        const bb0 = try f.addBlock(gpa);
+        const p1 = try f.addBlockParam(gpa, bb0, .ptr);
+        const p2 = try f.addBlockParam(gpa, bb0, .ptr);
+
+        const eq = try ir.emitConstEqlBytes(&f, gpa, bb0, p1, p2, 6, null, "const ");
+        _ = try f.addRet(gpa, bb0, &.{eq});
+        try verify_mod.verify(gpa, &f);
+
+        var loads: usize = 0;
+        var saw_lo = false;
+        var saw_hi = false;
+        const exp_lo: u64 = std.mem.readInt(u32, "cons", .little);
+        const exp_hi: u64 = std.mem.readInt(u32, "nst ", .little);
+        for (f.insts.items) |inst| {
+            if (inst.op == .load) loads += 1;
+            if (inst.op == .iconst and inst.ty == .i32) {
+                if (inst.data.imm64 == exp_lo) saw_lo = true;
+                if (inst.data.imm64 == exp_hi) saw_hi = true;
+            }
+        }
+        try testing.expectEqual(@as(usize, 2), loads);
+        try testing.expect(saw_lo and saw_hi);
+    }
+
+    // 3. When both sides are constant literals, folds directly to a constant i1 with 0 loads.
+    {
+        var f = Func.init("const_eql_both", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i1);
+        const bb0 = try f.addBlock(gpa);
+        const p1 = try f.addBlockParam(gpa, bb0, .ptr);
+        const p2 = try f.addBlockParam(gpa, bb0, .ptr);
+
+        const eq_t = try ir.emitConstEqlBytes(&f, gpa, bb0, p1, p2, 5, "hello", "hello");
+        const eq_f = try ir.emitConstEqlBytes(&f, gpa, bb0, p1, p2, 5, "hello", "world");
+        try testing.expectEqual(@as(u64, 1), f.instConst(eq_t).data.imm64);
+        try testing.expectEqual(@as(u64, 0), f.instConst(eq_f).data.imm64);
+        _ = try f.addRet(gpa, bb0, &.{eq_t});
+        try verify_mod.verify(gpa, &f);
+    }
+
+    // 4. Post-GVN `simplify_cfg.lowerConstEqlBytesCalls` lowers tagged calls (0..16B and
+    //    mismatched const lengths), skips untagged calls, and `func_cache` hashes the tag.
+    {
+        var f = Func.init("const_eql_pass", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i1);
+        const bb0 = try f.addBlock(gpa);
+        const p1 = try f.addBlockParam(gpa, bb0, .ptr);
+        const p2 = try f.addBlockParam(gpa, bb0, .ptr);
+        const c6a = try f.addIconst(gpa, bb0, .i64, 6);
+        const c6b = try f.addIconst(gpa, bb0, .i64, 6);
+        const cid = try f.addCall(gpa, bb0, .i1, .nav, 99, 0, &.{ p1, c6a, p2, c6b });
+        _ = try f.addRet(gpa, bb0, &.{cid});
+
+        // Cache key MUST differ between untagged call and `is_std_eql_bytes = true`.
+        const cfg_base = defaultTestCacheConfig();
+        var k_plain = try func_cache.computeKey(gpa, &f, cfg_base);
+        defer k_plain.deinit(gpa);
+        f.instPtr(cid).data.call.is_std_eql_bytes = true;
+        var k_eql = try func_cache.computeKey(gpa, &f, cfg_base);
+        defer k_eql.deinit(gpa);
+        try testing.expect(!std.mem.eql(u8, &k_plain.digest, &k_eql.digest));
+
+        // Now run `lowerConstEqlBytesCalls` -> call is eliminated and replaced with 4 i32 loads!
+        const n_lowered = try simplify_cfg.lowerConstEqlBytesCalls(gpa, &f);
+        try testing.expectEqual(@as(usize, 1), n_lowered);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(ir.BlockId.none, f.instConst(cid).block);
+        var loads: usize = 0;
+        for (f.blockConst(bb0).insts.items) |iid| {
+            const inst = f.instConst(iid);
+            try testing.expect(inst.op != .call);
+            if (inst.op == .load) loads += 1;
+        }
+        try testing.expectEqual(@as(usize, 4), loads);
+    }
+}

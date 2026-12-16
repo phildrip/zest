@@ -386,12 +386,16 @@ pub fn select(
     const num_insts = func.insts.items.len;
     const num_blocks = func.blocks.items.len;
 
-    // Count uses of each SSA value for single-use cmp-br fusion.
+    // Count reachable uses of each SSA value for single-use and multi-use cmp-br fusion.
     const use_counts = try gpa.alloc(u32, num_insts);
     defer gpa.free(use_counts);
     @memset(use_counts, 0);
+    const cmp_fusible_uses = try gpa.alloc(u32, num_insts);
+    defer gpa.free(cmp_fusible_uses);
+    @memset(cmp_fusible_uses, 0);
 
-    for (func.blocks.items) |*blk| {
+    for (cfg.rpo) |bid| {
+        const blk = func.blockConst(bid);
         for (blk.insts.items) |iid| {
             const inst = func.instConst(iid);
             const UseCounter = struct {
@@ -402,6 +406,11 @@ pub fn select(
             };
             var c: UseCounter = .{ .counts = use_counts };
             func.forEachOperand(inst, &c, error{}, UseCounter.visit) catch unreachable;
+            if (inst.op == .br_if) {
+                cmp_fusible_uses[inst.data.br_if.cond.index()] +|= 1;
+            } else if (inst.op == .select and scalarRegClass(inst.ty) == .gp) {
+                cmp_fusible_uses[inst.data.select.cond.index()] +|= 1;
+            }
         }
     }
 
@@ -511,6 +520,25 @@ pub fn select(
                     const src_inst = func.instConst(src_id);
                     if (src_inst.op == .load and (src_inst.ty == .i8 or src_inst.ty == .i16 or src_inst.ty == .i32)) {
                         fused_zext_load[src_id.index()] = true;
+                    }
+                }
+            }
+            if (inst.op == .icmp and use_counts[iid.index()] > 1 and
+                cmp_fusible_uses[iid.index()] == use_counts[iid.index()])
+            {
+                // Multi-use `icmp(reg, imm32)` consumed exclusively by `br_if`/`select`:
+                // rematerializing `cmp reg, imm32; jcc` at each branch eliminates `setcc`,
+                // `test`, and the long live range of the materialized `i1` flag (which GVN
+                // often CSEs across dozens of blocks, inflating callee-saved register pressure
+                // and spills), while strictly never increasing register pressure (`<= 0` net).
+                const lhs_ty = func.instConst(inst.data.icmp.a).ty;
+                if (scalarRegClass(lhs_ty) == .gp) {
+                    if (scalarByteSize(lhs_ty)) |bs| {
+                        if (constI32Func(func, inst.data.icmp.b, bs) != null or
+                            constI32Func(func, inst.data.icmp.a, bs) != null)
+                        {
+                            fused_cmp[iid.index()] = true;
+                        }
                     }
                 }
             }
@@ -2616,8 +2644,14 @@ const Ctx = struct {
                         .kind = .use,
                     });
                 }
+                const is_sysv_call = inst.data.call.cc == @backingInt(std.builtin.CallingConvention.Tag.x86_64_sysv);
                 const call_args = if (is_indirect) raw_args[1..] else raw_args;
-                const max_gp: usize = if (self.opts.any_error_tracing) 7 else xtarget.auto_int_param_regs.len;
+                const call_int_regs: []const mach.PhysReg = if (is_sysv_call)
+                    &xtarget.sysv_int_param_regs
+                else if (self.opts.any_error_tracing)
+                    xtarget.auto_int_param_regs[0..7]
+                else
+                    &xtarget.auto_int_param_regs;
                 var gp_i: usize = 0;
                 var fp_i: usize = 0;
                 for (call_args) |arg_id| {
@@ -2625,8 +2659,8 @@ const Ctx = struct {
                     const arg_rc = scalarRegClass(arg_ty) orelse return error.Unsupported;
                     const preg = switch (arg_rc) {
                         .gp => blk: {
-                            if (gp_i >= max_gp) return error.Unsupported;
-                            const r = xtarget.auto_int_param_regs[gp_i];
+                            if (gp_i >= call_int_regs.len) return error.Unsupported;
+                            const r = call_int_regs[gp_i];
                             gp_i += 1;
                             break :blk r;
                         },
@@ -2644,7 +2678,9 @@ const Ctx = struct {
                     });
                 }
 
-                const clobbers_gp = if (self.opts.any_error_tracing)
+                const clobbers_gp = if (is_sysv_call)
+                    xtarget.sysv_call_clobbers_gp
+                else if (self.opts.any_error_tracing)
                     xtarget.auto_call_clobbers_gp_err_trace
                 else
                     xtarget.auto_call_clobbers_gp;
@@ -3728,4 +3764,50 @@ test "zest-ahp: x86_64 isel selects BMI2 shlx/shrx/sarx/rorx, BMI1 blsr/blsi/bls
             }
         }
     }
+}
+
+test "isel: multi-use icmp_imm fuses into all br_if uses without materializing i1" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    // Simulates GVN CSE'ing `len < 6` across two `startsWith` checks in different blocks:
+    // both `br_if`s should emit `br_if_icmp_imm` and ZERO `icmp_imm` / `br_if` instructions!
+    var f = Func.init("multi_use_icmp_imm", .{});
+    defer f.deinit(gpa);
+    try f.addRetType(gpa, .i64);
+    const bb0 = try f.addBlock(gpa);
+    const bb1 = try f.addBlock(gpa);
+    const bb2 = try f.addBlock(gpa);
+    const bb3 = try f.addBlock(gpa);
+
+    const len = try f.addBlockParam(gpa, bb0, .i64);
+    const c6 = try f.addIconst(gpa, bb0, .i64, 6);
+    const lt6 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = len, .b = c6 } });
+    _ = try f.addBrIf(gpa, bb0, lt6, bb1, &.{}, bb2, &.{});
+
+    const r1 = try f.addIconst(gpa, bb1, .i64, 1);
+    _ = try f.addRet(gpa, bb1, &.{r1});
+
+    _ = try f.addBrIf(gpa, bb2, lt6, bb3, &.{}, bb1, &.{});
+
+    const r3 = try f.addIconst(gpa, bb3, .i64, 3);
+    _ = try f.addRet(gpa, bb3, &.{r3});
+
+    var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+    defer cfg.deinit(gpa);
+    var res = try select(gpa, &f, &cfg, .{});
+    defer res.deinit(gpa);
+
+    var br_if_icmp_imm_count: usize = 0;
+    var icmp_imm_count: usize = 0;
+    var plain_br_if_count: usize = 0;
+    for (res.vfunc.insts.items) |vi| {
+        const xop: X86Op = @fromBackingInt(@intCast(vi.arch_op));
+        if (xop == .br_if_icmp_imm) br_if_icmp_imm_count += 1;
+        if (xop == .icmp_imm) icmp_imm_count += 1;
+        if (xop == .br_if) plain_br_if_count += 1;
+    }
+    try testing.expectEqual(@as(usize, 2), br_if_icmp_imm_count);
+    try testing.expectEqual(@as(usize, 0), icmp_imm_count);
+    try testing.expectEqual(@as(usize, 0), plain_br_if_count);
 }

@@ -61,7 +61,7 @@ pub const CACHE_SUBDIR = "zest_ssa_v1";
 pub const CACHE_MAGIC: [8]u8 = "ZESTSSA1".*;
 /// Bump whenever ZestSSA optimization passes, isel, regalloc, emit_mir, or the wire
 /// format changes in a way that alters emitted MIR for the same lowered `ir.Func`.
-pub const CACHE_FORMAT_VERSION: u32 = 3;
+pub const CACHE_FORMAT_VERSION: u32 = 4;
 pub const HEADER_SIZE: usize = 64;
 pub const INST_DATA_WIRE_SIZE: usize = 8;
 pub const SYM_PATCH_WIRE_SIZE: usize = 12;
@@ -482,6 +482,7 @@ pub fn computeKey(
                 hashU32(&h, inst.data.call.args.len);
                 hashU8(&h, inst.data.call.cc);
                 hashU32(&h, inst.data.call.nocapture_mask);
+                hashU8(&h, @intFromBool(inst.data.call.is_std_eql_bytes));
             },
             .call_indirect => {
                 hashU8(&h, @backingInt(inst.data.call.sym_kind));
@@ -490,6 +491,7 @@ pub fn computeKey(
                 hashU32(&h, inst.data.call.args.len);
                 hashU8(&h, inst.data.call.cc);
                 hashU32(&h, inst.data.call.nocapture_mask);
+                hashU8(&h, @intFromBool(inst.data.call.is_std_eql_bytes));
             },
             .jmp => {
                 hashU32(&h, @backingInt(inst.data.jmp.target));
