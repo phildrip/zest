@@ -190,6 +190,9 @@
         .elf2 = .{
             .path = "elf2",
         },
+        .elf_symbol_visibility = .{
+            .path = "elf_symbol_visibility",
+        },
         .run_args = .{
             .path = "run_args",
         },

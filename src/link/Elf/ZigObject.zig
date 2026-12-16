@@ -1913,6 +1913,16 @@ pub fn updateExports(
             .weak => elf.STB_WEAK,
         };
         const stt_bits: u8 = @as(u4, @truncate(esym.st_info));
+        // Propagate `@export` visibility to `st_other` so `markImportsExports`
+        // (and `SharedObject.markImportExports`) honours `STV_HIDDEN` and
+        // `STV_PROTECTED`. Leaving `st_other` zeroed caused `.hidden` exports
+        // (notably `compiler_rt`'s `memcpy`/`memset`/`bcmp`/etc.) to leak into
+        // `.dynsym` as `WEAK DEFAULT` and interpose over `libc.so.6`.
+        const stv_bits: elf.STV = switch (exp.opts.visibility) {
+            .default => .DEFAULT,
+            .hidden => .HIDDEN,
+            .protected => .PROTECTED,
+        };
         const name_off = try self.strtab.insert(gpa, exp_name);
         try metadata.exports.append(gpa, global_sym_index);
 
@@ -1924,6 +1934,7 @@ pub fn updateExports(
         global_esym.st_value = @intCast(value);
         global_esym.st_shndx = esym.st_shndx;
         global_esym.st_info = (stb_bits << 4) | stt_bits;
+        global_esym.st_other = @backingInt(stv_bits);
         global_esym.st_name = name_off;
         global_esym.st_size = esym.st_size;
         self.symtab.items(.shndx)[global_sym.esym_index] = esym_shndx;
