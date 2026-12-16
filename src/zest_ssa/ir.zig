@@ -551,6 +551,9 @@ pub const ParamDerefInfo = packed struct(u32) {
 pub const Func = struct {
     name: []const u8,
     target: TargetConfig,
+    /// True iff this function uses the System V AMD64 C calling convention (`callconv(.c)` / `.x86_64_sysv`)
+    /// rather than Zig's `.auto` (`zigcc`) calling convention.
+    is_sysv_cc: bool = false,
     /// True iff this function passed Core Zest (`-fzest` / `.zest`) verification with no
     /// analysis errors, enabling borrow/noalias/immutability optimizations in ZestSSA.
     /// Always `false` for plain Zig functions.

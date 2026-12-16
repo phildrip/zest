@@ -94,6 +94,26 @@ pub const auto_target_desc_err_trace: TargetDesc = .{
     .scratch_fp = fp.xmm15,
 };
 
+/// System V AMD64 C calling convention (`callconv(.c)` / `.x86_64_sysv`) on x86_64:
+/// - Caller-saved GP: rax, rdx, rcx, rsi, rdi, r8, r9, r11 (plus scratch r10)
+/// - Callee-saved GP: rbx, r12, r13, r14, r15
+/// - Caller-saved FP: xmm0..xmm14 (plus scratch xmm15); 0 callee-saved FP
+pub const sysv_target_desc: TargetDesc = .{
+    .gp_allocatable = 0b11_1110_1111_1111, // bits 0..7 and 9..13 (excludes scratch bit 8 = r10)
+    .fp_allocatable = 0b0111_1111_1111_1111, // bits 0..14 (excludes scratch bit 15 = xmm15)
+    .gp_caller_saved = 0b00_0010_1111_1011, // rax, rdx, rcx, rsi, rdi, r8, r9, r11
+    .gp_callee_saved = 0b11_1100_0000_0100, // rbx, r14, r15, r12, r13
+    .fp_caller_saved = 0b0111_1111_1111_1111, // xmm0..xmm14
+    .fp_callee_saved = 0,
+    .scratch_gp = gp.r10,
+    .scratch_fp = fp.xmm15,
+};
+
+/// System V AMD64 integer parameter registers (`rdi, rsi, rdx, rcx, r8, r9`).
+pub const sysv_int_param_regs = [6]PhysReg{
+    gp.rdi, gp.rsi, gp.rdx, gp.rcx, gp.r8, gp.r9,
+};
+
 /// Full clobber mask for a `.auto` call (includes caller-saved allocatable + scratch).
 pub const auto_call_clobbers_gp: u64 = auto_target_desc.gp_caller_saved | gp.r10.mask();
 pub const auto_call_clobbers_gp_err_trace: u64 = auto_target_desc_err_trace.gp_caller_saved | gp.r10.mask();

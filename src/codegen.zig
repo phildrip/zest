@@ -85,6 +85,20 @@ pub fn legalizeFeatures(pt: Zcu.PerThread, nav_index: InternPool.Nav.Index) ?*co
         .stage2_spirv,
         => |backend| {
             dev.check(devFeatureForBackend(backend));
+            if (backend == .stage2_x86_64 and ZestSsa.isEnabledFor(zcu, nav_index)) {
+                // Keep `cmp_vector` and padded-element `bit_cast` (`@as(u16/u32, @bitCast(bool_vec))`)
+                // unscalarized so ZestSSA can lower them to hardware SIMD (`vpcmpeq*` + `vpmovmskb`).
+                // If ZestSSA falls back to `CodeGen.generate`, `generateFunction` runs the deferred
+                // scalarization passes on-demand.
+                return comptime blk: {
+                    var f = importBackend(.stage2_x86_64).legalizeFeatures(undefined).*;
+                    f.remove(.scalarize_cmp_vector);
+                    f.remove(.scalarize_cmp_vector_optimized);
+                    f.remove(.scalarize_bit_cast_padded_elems);
+                    const result = f;
+                    break :blk &result;
+                };
+            }
             return importBackend(backend).legalizeFeatures(target);
         },
     }
@@ -156,8 +170,8 @@ pub fn generateFunction(
     lf: *link.File,
     pt: Zcu.PerThread,
     func_index: InternPool.Index,
-    air: *const Air,
-    liveness: *const ?Air.Liveness,
+    air: *Air,
+    liveness: *?Air.Liveness,
 ) Error!AnyMir {
     const zcu = pt.zcu;
     const func = zcu.funcInfo(func_index);
@@ -178,6 +192,27 @@ pub fn generateFunction(
             if (backend == .stage2_x86_64) {
                 if (try ZestSsa.tryGenerateX86_64(lf, pt, func_index, air)) |ssa_mir| {
                     return .{ .x86_64 = ssa_mir };
+                }
+                // ZestSSA fell back to legacy `x86_64/CodeGen.zig`: if `cmp_vector` or
+                // padded-element `bit_cast` legalization was deferred, scalarize them now
+                // and refresh liveness. Null out `liveness.*` before re-analyzing so an OOM
+                // in `Liveness.analyze` cannot double-free via `PerThread`'s defer.
+                if (mem.indexOfAny(Air.Inst.Tag, air.instructions.items(.tag), &.{
+                    .cmp_vector,
+                    .cmp_vector_optimized,
+                    .bit_cast,
+                    .bit_cast_safe,
+                }) != null) {
+                    try air.legalize(pt, comptime &.initMany(&.{
+                        .scalarize_cmp_vector,
+                        .scalarize_cmp_vector_optimized,
+                        .scalarize_bit_cast_padded_elems,
+                    }));
+                    if (liveness.*) |*old_l| {
+                        old_l.deinit(zcu.gpa);
+                        liveness.* = null;
+                    }
+                    liveness.* = try Air.Liveness.analyze(zcu, air.*, &zcu.intern_pool);
                 }
             }
             const CodeGen = importBackend(backend);

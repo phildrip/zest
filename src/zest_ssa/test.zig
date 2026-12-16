@@ -9987,3 +9987,82 @@ test "zest-ahp: vmovemask and vshufb verify, GVN, interpret, and invalidate func
     defer k_no_bmi2.deinit(gpa);
     try testing.expect(!std.mem.eql(u8, &k_base.digest, &k_no_bmi2.digest));
 }
+
+test "zest-306: GVN DCE eliminates dead non-volatile in-bounds stack loads & preserves volatile/OOB/param loads" {
+    const gpa = testing.allocator;
+    var f = Func.init("dead_stack_load", .{});
+    defer f.deinit(gpa);
+
+    try f.ret_types.append(gpa, .i64);
+    const bb0 = try f.addBlock(gpa);
+    const p_ext = try f.addBlockParam(gpa, bb0, .ptr);
+
+    const slot = try f.addSlot(gpa, .{ .size = 16, .alignment = 16 });
+    const saddr = try f.appendInst(gpa, bb0, .stack_addr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+    const c42 = try f.addIconst(gpa, bb0, .i64, 42);
+    _ = try f.appendInst(gpa, bb0, .store, .void, .{
+        .store = .{ .ptr = saddr, .val = c42, .off = 0, .flags = .{ .align_log2 = 3 } },
+    });
+
+    // 1. Dead non-volatile in-bounds stack loads (direct & via ptr_add(stack_addr, iconst)) -> MUST be removed.
+    const dead_ok = try f.appendInst(gpa, bb0, .load, .i8, .{
+        .load = .{ .ptr = saddr, .off = 15, .flags = .{ .align_log2 = 0 } },
+    });
+    const c5 = try f.addIconst(gpa, bb0, .i64, 5);
+    const saddr_p5 = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = saddr, .b = c5 } });
+    const dead_ok_ptr_add = try f.appendInst(gpa, bb0, .load, .i8, .{
+        .load = .{ .ptr = saddr_p5, .off = 0, .flags = .{ .align_log2 = 0 } },
+    });
+    // 2. Dead volatile stack load -> MUST NOT be removed.
+    const dead_vol = try f.appendInst(gpa, bb0, .load, .i8, .{
+        .load = .{ .ptr = saddr, .off = 0, .flags = .{ .align_log2 = 0, .is_volatile = true } },
+    });
+    // 2b. Dead atomic (non-volatile) stack load -> MUST NOT be removed.
+    const dead_atomic = try f.appendInst(gpa, bb0, .load, .i8, .{
+        .load = .{ .ptr = saddr, .off = 1, .flags = .{ .align_log2 = 0, .is_atomic = true } },
+    });
+    // 3. Dead out-of-bounds stack load (off=16, size=1 > slot.size=16) -> MUST NOT be removed.
+    const dead_oob = try f.appendInst(gpa, bb0, .load, .i8, .{
+        .load = .{ .ptr = saddr, .off = 16, .flags = .{ .align_log2 = 0 } },
+    });
+    // 4. Dead load from arbitrary pointer parameter -> MUST NOT be removed (may fault).
+    const dead_ext = try f.appendInst(gpa, bb0, .load, .i8, .{
+        .load = .{ .ptr = p_ext, .off = 0, .flags = .{ .align_log2 = 0 } },
+    });
+
+    _ = try f.addRet(gpa, bb0, &.{c42});
+
+    var cfg = try Cfg.compute(gpa, &f);
+    defer cfg.deinit(gpa);
+    _ = try gvn.run(gpa, &f, &cfg);
+    try verify_mod.verify(gpa, &f);
+
+    try testing.expectEqual(ir.BlockId.none, f.instConst(dead_ok).block);
+    try testing.expectEqual(ir.BlockId.none, f.instConst(dead_ok_ptr_add).block);
+    try testing.expect(f.instConst(dead_vol).block != .none);
+    try testing.expect(f.instConst(dead_atomic).block != .none);
+    try testing.expect(f.instConst(dead_oob).block != .none);
+    try testing.expect(f.instConst(dead_ext).block != .none);
+}
+
+test "zest-306: SysV CC hashes into func_cache key" {
+    const gpa = testing.allocator;
+    var f = Func.init("sysv_add", .{});
+    defer f.deinit(gpa);
+
+    try f.ret_types.append(gpa, .i64);
+    const bb0 = try f.addBlock(gpa);
+    const a = try f.addBlockParam(gpa, bb0, .i64);
+    const b = try f.addBlockParam(gpa, bb0, .i64);
+    const sum = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = a, .b = b } });
+    _ = try f.addRet(gpa, bb0, &.{sum});
+
+    // func_cache key MUST differ between .auto and .x86_64_sysv.
+    const cfg_base = defaultTestCacheConfig();
+    var k_auto = try func_cache.computeKey(gpa, &f, cfg_base);
+    defer k_auto.deinit(gpa);
+    f.is_sysv_cc = true;
+    var k_sysv = try func_cache.computeKey(gpa, &f, cfg_base);
+    defer k_sysv.deinit(gpa);
+    try testing.expect(!std.mem.eql(u8, &k_auto.digest, &k_sysv.digest));
+}

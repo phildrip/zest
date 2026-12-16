@@ -1013,7 +1013,7 @@ fn runPureDce(gpa: Allocator, func: *Func, cfg: *const Cfg, stats: *Stats) Alloc
             var write_i: usize = 0;
             for (blk.insts.items) |iid| {
                 const inst = func.instConst(iid);
-                if (use_counts[iid.index()] == 0 and isPureForDce(inst.op)) {
+                if (use_counts[iid.index()] == 0 and (isPureForDce(inst.op) or isDeadInBoundsStackLoad(func, inst))) {
                     func.instPtr(iid).block = .none;
                     stats.dce_removed += 1;
                     removed_any = true;
@@ -1026,6 +1026,33 @@ fn runPureDce(gpa: Allocator, func: *Func, cfg: *const Cfg, stats: *Stats) Alloc
         }
         if (!removed_any) break;
     }
+}
+
+/// Returns true iff `inst` is a non-volatile, non-atomic `.load` strictly inside a local stack
+/// slot (`stack_addr` or `ptr_add(stack_addr, iconst)` base). Such loads cannot fault or observe
+/// side effects, so dead-eliminating them is sound and unlocks subsequent `mem2reg` promotion of
+/// the slot (e.g. dead scalar `array_elem_val` loads left behind after `aggregate_init` vector-load
+/// fast paths).
+fn isDeadInBoundsStackLoad(func: *const Func, inst: *const Inst) bool {
+    if (inst.op != .load) return false;
+    const ld = inst.data.load;
+    if (ld.flags.is_volatile or ld.flags.is_atomic) return false;
+    var base = func.instConst(ld.ptr);
+    var extra_off: i64 = ld.off;
+    if (base.op == .ptr_add) {
+        const rhs = func.instConst(base.data.bin.b);
+        if (rhs.op != .iconst) return false;
+        extra_off = std.math.add(i64, extra_off, @bitCast(rhs.data.imm64)) catch return false;
+        base = func.instConst(base.data.bin.a);
+    }
+    if (base.op != .stack_addr) return false;
+    const so = base.data.slot_off;
+    const total_off = std.math.add(i64, @as(i64, so.off), extra_off) catch return false;
+    if (total_off < 0) return false;
+    const slot = func.slots.items[so.slot.index()];
+    const load_bytes: u64 = inst.ty.byteSize(func.target);
+    const end_off = std.math.add(u64, @intCast(total_off), load_bytes) catch return false;
+    return end_off <= slot.size;
 }
 
 /// Replaces any `.ptr` block parameter `p_i` of block `B` where EVERY incoming edge

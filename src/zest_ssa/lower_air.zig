@@ -48,6 +48,7 @@ pub const LowerError = error{
 
 pub const LowerOptions = struct {
     any_error_tracing: bool = false,
+    has_avx2: bool = false,
     why_out: ?*?[]const u8 = null,
 };
 
@@ -58,6 +59,17 @@ const LoweredVal = union(enum) {
     slice: struct { ptr: InstId, len: InstId },
     pair128: struct { lo: InstId, hi: InstId },
     mem: struct { ptr: InstId, ty: Type },
+    /// Lane-mask SIMD vector for `@Vector(N, bool)` produced by `cmp_vector`.
+    /// Each lane of width `elem` in `mask` is all-1s (`true`) or all-0s (`false`),
+    /// logically negated when `inverted == true` so `a != b` needs zero extra ops
+    /// beyond `vcmp(.eq)`. Never stored directly as a bit-packed bool vector.
+    vec_mask: struct {
+        mask: InstId,
+        sty: ScalarType,
+        elem: ir.VecElem,
+        len: u32,
+        inverted: bool,
+    },
 };
 
 const BlockTarget = struct {
@@ -74,6 +86,7 @@ const ResultKind = enum {
     slice,
     pair128,
     mem,
+    vec_mask,
 };
 
 const RetAbi = enum {
@@ -95,6 +108,7 @@ const LowerCtx = struct {
     func: *Func,
     target: TargetConfig,
     any_error_tracing: bool,
+    has_avx2: bool,
     why_out: ?*?[]const u8,
 
     /// Lowered value for each `Air.Inst.Index`.
@@ -494,7 +508,10 @@ const LowerCtx = struct {
 
     fn allocTempSlot(self: *LowerCtx, size: u64, align_bytes_in: u64) LowerError!InstId {
         if (size == 0 or size > 262144) return self.fail("temp_slot_size");
-        const align_bytes: u64 = @min(@max(align_bytes_in, 1), 16);
+        // Preserve up to 32B alignment for SIMD vector temp slots so non-escaping slots
+        // promote via `mem2reg` (`size == 0`), while any surviving >16B-aligned slot is
+        // cleanly rejected by `isel.zig` instead of silently under-aligning.
+        const align_bytes: u64 = @min(@max(align_bytes_in, 1), 32);
         if (!std.math.isPowerOfTwo(align_bytes)) return self.fail("temp_slot_align");
         const slot = try self.func.addSlot(self.gpa, .{
             .size = @intCast(size),
@@ -509,7 +526,8 @@ const LowerCtx = struct {
         const zcu = self.zcu;
         const size = ty.abiSize(zcu);
         const align_bytes = ty.abiAlignment(zcu).toByteUnits() orelse 1;
-        if (align_bytes > 16) return self.fail("slot_align_gt16");
+        const max_align: u64 = if (self.mapVectorType(ty) != null) 32 else 16;
+        if (align_bytes > max_align) return self.fail("slot_align_gt16");
         return self.allocTempSlot(size, align_bytes);
     }
 
@@ -611,9 +629,17 @@ const LowerCtx = struct {
         if (size == 0) return;
         if (size <= 64) {
             var off: u64 = 0;
+            const allow_vec = !src_flags.is_volatile and !dst_flags.is_volatile;
             while (off < size) {
                 const rem = size - off;
-                const chunk: u64, const sty: ScalarType = if (rem >= 8)
+                // Prefer full-width SIMD chunks for 16B/32B non-volatile copies so
+                // `[16]u8`/`[32]u8` loads bitcast to `@Vector(16/32, u8)` match
+                // store/load widths and are promoted to pure SSA regs by `mem2reg`.
+                const chunk: u64, const sty: ScalarType = if (allow_vec and rem >= 32 and self.has_avx2)
+                    .{ 32, .v256 }
+                else if (allow_vec and rem >= 16)
+                    .{ 16, .v128 }
+                else if (rem >= 8)
                     .{ 8, .i64 }
                 else if (rem >= 4)
                     .{ 4, .i32 }
@@ -777,6 +803,7 @@ const LowerCtx = struct {
                 const src_align = ty.abiAlignment(zcu).toByteUnits() orelse 1;
                 try self.emitCopyTyped(dst_ptr, m.ptr, ty, flags, memFlagsForAlign(src_align, false));
             },
+            .vec_mask => return self.fail("store_vec_mask"),
             .none => return self.fail("store_none"),
         }
     }
@@ -1731,6 +1758,14 @@ const LowerCtx = struct {
                 },
                 .not => {
                     const ty_op = datas[bi].ty_op;
+                    if (ty_op.ty.isVector(zcu) and ty_op.ty.childType(zcu).zigTypeTag(zcu) == .bool) {
+                        const op_val = try self.lowerRef(ty_op.operand);
+                        if (op_val != .vec_mask) return self.fail("not_vec_mask");
+                        var vm = op_val.vec_mask;
+                        vm.inverted = !vm.inverted;
+                        self.vals[bi] = .{ .vec_mask = vm };
+                        continue;
+                    }
                     if (self.is128Int(ty_op.ty)) {
                         const a = try self.lowerPair128Ref(ty_op.operand);
                         const lo = try self.func.appendInst(self.gpa, self.cur_bb, .bit_not, .i64, .{ .un = .{ .a = a.lo } });
@@ -2261,6 +2296,29 @@ const LowerCtx = struct {
                 .reduce, .reduce_optimized => {
                     const red = datas[bi].reduce;
                     const vec_ty = self.air.typeOf(red.operand, ip);
+                    if (vec_ty.isVector(zcu) and vec_ty.childType(zcu).zigTypeTag(zcu) == .bool) {
+                        // Reduce a lane-mask vector (`cmp_vector`) to `i1` via `vmovemask` + `icmp`.
+                        // Because every lane is all-1s or all-0s, every byte's MSB equals its lane's
+                        // truth value regardless of element width (`i8`/`i16`/`i32`/`i64`).
+                        const op_val = try self.lowerRef(red.operand);
+                        if (op_val != .vec_mask) return self.fail("reduce_bool_vec");
+                        const vm = op_val.vec_mask;
+                        const full_mask: u64 = if (vm.sty == .v256) 0xFFFF_FFFF else 0xFFFF;
+                        const bits = try self.func.appendInst(self.gpa, self.cur_bb, .vmovemask, .i32, .{
+                            .un = .{ .a = vm.mask },
+                        });
+                        const rhs_val: u64, const cond: ir.ICmpCond = switch (red.operation) {
+                            .Or => if (!vm.inverted) .{ 0, .ne } else .{ full_mask, .ne },
+                            .And => if (!vm.inverted) .{ full_mask, .eq } else .{ 0, .eq },
+                            else => return self.fail("reduce_bool_op"),
+                        };
+                        const rhs = try self.func.addIconst(self.gpa, self.cur_bb, .i32, rhs_val);
+                        const id = try self.func.appendInst(self.gpa, self.cur_bb, .icmp, .i1, .{
+                            .icmp = .{ .cond = cond, .a = bits, .b = rhs },
+                        });
+                        self.vals[bi] = .{ .scalar = id };
+                        continue;
+                    }
                     const vt = self.mapVectorType(vec_ty) orelse return self.fail("reduce_ty");
                     const rop: ir.VecRedOp = switch (red.operation) {
                         .Add => .add,
@@ -2274,6 +2332,59 @@ const LowerCtx = struct {
                         .vred = .{ .op = rop, .elem = vt.elem, .a = a },
                     });
                     self.vals[bi] = .{ .scalar = id };
+                },
+                .splat => {
+                    const ty_op = datas[bi].ty_op;
+                    const vt = self.mapVectorType(ty_op.ty) orelse return self.fail("splat_ty");
+                    const a = try self.lowerScalarRef(ty_op.operand);
+                    const id = try self.func.appendInst(self.gpa, self.cur_bb, .vsplat, vt.sty, .{
+                        .vsplat = .{ .elem = vt.elem, .a = a },
+                    });
+                    self.vals[bi] = .{ .scalar = id };
+                },
+                .array_to_vector => {
+                    const ty_op = datas[bi].ty_op;
+                    const src_ty = self.air.typeOf(ty_op.operand, ip);
+                    const dst_ty = ty_op.ty;
+                    if (self.mapVectorType(dst_ty) == null) return self.fail("array_to_vec_ty");
+                    if (src_ty.abiSize(zcu) != dst_ty.abiSize(zcu)) return self.fail("array_to_vec_size");
+                    const src_val = try self.lowerRef(ty_op.operand);
+                    const ptr = try self.ensureMemPtr(src_val, src_ty);
+                    const al = @min(src_ty.abiAlignment(zcu).toByteUnits() orelse 1, dst_ty.abiAlignment(zcu).toByteUnits() orelse 1);
+                    self.vals[bi] = try self.emitLoadVal(ptr, 0, dst_ty, memFlagsForAlign(al, false));
+                },
+                .cmp_vector, .cmp_vector_optimized => {
+                    const ty_pl = datas[bi].ty_pl;
+                    const vc = self.air.extraData(Air.VectorCmp, ty_pl.payload).data;
+                    const lhs_ty = self.air.typeOf(vc.lhs, ip);
+                    const vt = self.mapVectorType(lhs_ty) orelse return self.fail("cmp_vec_ty");
+                    const is_signed = self.isSignedIntType(lhs_ty.childType(zcu));
+                    const icond: ir.ICmpCond, const inverted: bool = switch (vc.compareOperator()) {
+                        .eq => .{ .eq, false },
+                        .neq => .{ .eq, true },
+                        .gt => if (is_signed) .{ .sgt, false } else return self.fail("cmp_vec_unsigned"),
+                        .lt => if (is_signed) .{ .slt, false } else return self.fail("cmp_vec_unsigned"),
+                        .lte => if (is_signed) .{ .sgt, true } else return self.fail("cmp_vec_unsigned"),
+                        .gte => if (is_signed) .{ .slt, true } else return self.fail("cmp_vec_unsigned"),
+                    };
+                    const a = try self.lowerScalarRef(vc.lhs);
+                    const b = try self.lowerScalarRef(vc.rhs);
+                    const mask = try self.func.appendInst(self.gpa, self.cur_bb, .vcmp, vt.sty, .{
+                        .vcmp = .{
+                            .elem = vt.elem,
+                            .is_float = false,
+                            .cond = @backingInt(icond),
+                            .a = a,
+                            .b = b,
+                        },
+                    });
+                    self.vals[bi] = .{ .vec_mask = .{
+                        .mask = mask,
+                        .sty = vt.sty,
+                        .elem = vt.elem,
+                        .len = @intCast(lhs_ty.vectorLen(zcu)),
+                        .inverted = inverted,
+                    } };
                 },
                 .ptr_cast => {
                     const ty_op = datas[bi].ty_op;
@@ -2636,6 +2747,19 @@ const LowerCtx = struct {
                     } else if (self.mapScalarType(blk_ty)) |sty| blk: {
                         const p = try self.func.addBlockParam(self.gpa, cont_bb, sty);
                         break :blk .{ .scalar, .{ .scalar = p } };
+                    } else if (blk_ty.isVector(zcu) and blk_ty.childType(zcu).zigTypeTag(zcu) == .bool and
+                        (blk_ty.vectorLen(zcu) == 16 or blk_ty.vectorLen(zcu) == 32))
+                    blk: {
+                        const vlen: u32 = @intCast(blk_ty.vectorLen(zcu));
+                        const vsty: ScalarType = if (vlen == 32) .v256 else .v128;
+                        const p = try self.func.addBlockParam(self.gpa, cont_bb, vsty);
+                        break :blk .{ .vec_mask, .{ .vec_mask = .{
+                            .mask = p,
+                            .sty = vsty,
+                            .elem = .i8,
+                            .len = vlen,
+                            .inverted = false,
+                        } } };
                     } else if (self.isSupportedMemType(blk_ty)) blk: {
                         // Allocate dominating result slot; M5 SROA + mem2reg promotes it into pure SSA!
                         const slot_ptr = try self.allocSlotForType(blk_ty);
@@ -2693,6 +2817,28 @@ const LowerCtx = struct {
                                 try self.emitStoreVal(res_ptr, 0, bt.result_ty, v, flags, false);
                             }
                             _ = try self.func.addJmp(self.gpa, self.cur_bb, bt.cont_bb, &.{});
+                        },
+                        .vec_mask => {
+                            const v = try self.lowerRef(br.operand);
+                            if (v != .vec_mask) return self.fail("br_vec_mask");
+                            const dst_vm = bt.result_val.vec_mask;
+                            const src_vm = v.vec_mask;
+                            if (src_vm.sty != dst_vm.sty or src_vm.len != dst_vm.len) return self.fail("br_vec_mask_ty");
+                            var m = src_vm.mask;
+                            if (src_vm.inverted) {
+                                // Materialize logical NOT of an all-1s/all-0s lane mask via `vcmp(.eq, m, 0)`.
+                                const vz = try self.func.appendInst(self.gpa, self.cur_bb, .vzero, src_vm.sty, .{ .none = {} });
+                                m = try self.func.appendInst(self.gpa, self.cur_bb, .vcmp, src_vm.sty, .{
+                                    .vcmp = .{
+                                        .elem = .i8,
+                                        .is_float = false,
+                                        .cond = @backingInt(ir.ICmpCond.eq),
+                                        .a = m,
+                                        .b = vz,
+                                    },
+                                });
+                            }
+                            _ = try self.func.addJmp(self.gpa, self.cur_bb, bt.cont_bb, &.{m});
                         },
                     }
                     self.terminated = true;
@@ -2922,6 +3068,22 @@ const LowerCtx = struct {
         if (!arg_ty.hasRuntimeBits(zcu)) return .void;
         if (arg_ty.isVector(zcu)) return self.fail("arg_vec");
 
+        // Under System V AMD64 C ABI, only support scalar GP/FP parameters that fit in registers
+        // (avoids SysV aggregate eightbyte classification and stack-arg ABI edge cases).
+        if (self.func.is_sysv_cc) {
+            if (arg_ty.zigTypeTag(zcu) == .float) {
+                const sty = self.mapScalarType(arg_ty) orelse return self.fail("sysv_arg");
+                if (self.arg_fp_left == 0) return self.fail("sysv_arg");
+                self.arg_fp_left -= 1;
+                return .{ .scalar = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), sty) };
+            }
+            const sty = self.mapScalarType(arg_ty) orelse return self.fail("sysv_arg");
+            if (sty.isFloat() or sty.isVector() or self.arg_gp_left == 0) return self.fail("sysv_arg");
+            self.arg_gp_left -= 1;
+            const p = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), sty);
+            return .{ .scalar = p };
+        }
+
         // Float parameter: SSE reg if available, else stack.
         if (arg_ty.zigTypeTag(zcu) == .float) {
             const sty = self.mapScalarType(arg_ty) orelse return self.fail("arg_float_ty");
@@ -3142,7 +3304,60 @@ const LowerCtx = struct {
     fn lowerAggregateInit(self: *LowerCtx, agg_ty: Type, payload: u32) LowerError!LoweredVal {
         const zcu = self.zcu;
         if (!agg_ty.hasRuntimeBits(zcu)) return .void;
-        if (agg_ty.isVector(zcu)) return self.fail("agg_init_vec");
+        if (agg_ty.isVector(zcu)) {
+            if (self.mapVectorType(agg_ty) == null) return self.fail("agg_init_vec");
+            const len: usize = @intCast(agg_ty.vectorLen(zcu));
+            const elems: []const Air.Inst.Ref = @ptrCast(self.air.extra.items[payload..][0..len]);
+            const elem_ty = agg_ty.childType(zcu);
+            const elem_size = elem_ty.abiSize(zcu);
+
+            // Fast-path: contiguous array-to-vector coercion lowered as `aggregate_init` of
+            // `array_elem_val(base, 0), ..., array_elem_val(base, len - 1)` -> single vector load!
+            if (len > 0) blk: {
+                var common_base: ?Air.Inst.Ref = null;
+                const tags_arr = self.air.instructions.items(.tag);
+                const datas_arr = self.air.instructions.items(.data);
+                for (elems, 0..) |er, idx| {
+                    const inst_idx = er.toIndexAllowNone() orelse break :blk;
+                    const raw_i = @backingInt(inst_idx);
+                    if (tags_arr[raw_i] != .array_elem_val) break :blk;
+                    const bin = datas_arr[raw_i].bin_op;
+                    const idx_ip = bin.rhs.toInterned() orelse break :blk;
+                    const idx_val: Value = .fromInterned(idx_ip);
+                    if (idx_val.isUndef(zcu)) break :blk;
+                    if ((idx_val.getUnsignedInt(zcu) orelse break :blk) != idx) break :blk;
+                    if (common_base) |cb| {
+                        if (cb != bin.lhs) break :blk;
+                    } else {
+                        common_base = bin.lhs;
+                    }
+                }
+                if (common_base) |base_ref| {
+                    const base_ty = self.air.typeOf(base_ref, self.ip);
+                    const base_tag = base_ty.zigTypeTag(zcu);
+                    if ((base_tag == .array or base_tag == .vector) and
+                        base_ty.childType(zcu).toIntern() == elem_ty.toIntern() and
+                        base_ty.abiSize(zcu) == agg_ty.abiSize(zcu))
+                    {
+                        const base_val = try self.lowerRef(base_ref);
+                        const ptr = try self.ensureMemPtr(base_val, base_ty);
+                        const al = @min(base_ty.abiAlignment(zcu).toByteUnits() orelse 1, agg_ty.abiAlignment(zcu).toByteUnits() orelse 1);
+                        return self.emitLoadVal(ptr, 0, agg_ty, memFlagsForAlign(al, false));
+                    }
+                }
+            }
+
+            // General vector aggregate_init: populate a temp stack slot and load as `vt.sty`.
+            const slot_ptr = try self.allocSlotForType(agg_ty);
+            const vec_align = agg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+            const base_flags = memFlagsForAlign(vec_align, false);
+            for (elems, 0..) |er, idx| {
+                const ev = try self.lowerRef(er);
+                const off: u64 = @as(u64, idx) * elem_size;
+                try self.emitStoreVal(slot_ptr, @intCast(off), elem_ty, ev, subFlags(base_flags, off), false);
+            }
+            return self.emitLoadVal(slot_ptr, 0, agg_ty, base_flags);
+        }
 
         switch (agg_ty.zigTypeTag(zcu)) {
             .@"struct" => {
@@ -3468,10 +3683,38 @@ const LowerCtx = struct {
             }
         }
 
+        // `@as(u16/u32, @bitCast(bool_vec16/32))` from `cmp_vector` -> `vmovemask`!
+        if (src_ty.isVector(zcu) and src_ty.childType(zcu).zigTypeTag(zcu) == .bool and dst_ty.zigTypeTag(zcu) == .int) {
+            const src_val = try self.lowerRef(op_ref);
+            if (src_val == .vec_mask and src_val.vec_mask.elem == .i8 and dst_ty.intInfo(zcu).bits == src_val.vec_mask.len) {
+                const vm = src_val.vec_mask;
+                var bits = try self.func.appendInst(self.gpa, self.cur_bb, .vmovemask, .i32, .{
+                    .un = .{ .a = vm.mask },
+                });
+                if (vm.inverted) {
+                    const full_mask: u64 = if (vm.sty == .v256) 0xFFFF_FFFF else 0xFFFF;
+                    const fm = try self.func.addIconst(self.gpa, self.cur_bb, .i32, full_mask);
+                    bits = try self.func.appendInst(self.gpa, self.cur_bb, .bit_xor, .i32, .{
+                        .bin = .{ .a = bits, .b = fm },
+                    });
+                }
+                const dst_sty = self.mapScalarType(dst_ty) orelse return self.fail("bitcast_ty");
+                if (dst_sty != .i32) {
+                    bits = try self.func.appendInst(self.gpa, self.cur_bb, .trunc, dst_sty, .{
+                        .un = .{ .a = bits },
+                    });
+                }
+                return .{ .scalar = bits };
+            }
+        }
+
         // General same-ABI-size bitcast via stack slot (M5 SROA eliminates the slot when non-escaping!).
+        // Supported non-bool SIMD vectors (`mapVectorType != null`) have identical memory layout to `[N]T`.
         const src_size = src_ty.abiSize(zcu);
         const dst_size = dst_ty.abiSize(zcu);
-        if (src_size == dst_size and src_size > 0 and src_size <= 262144 and !src_ty.isVector(zcu) and !dst_ty.isVector(zcu)) {
+        const src_vec_ok = !src_ty.isVector(zcu) or self.mapVectorType(src_ty) != null;
+        const dst_vec_ok = !dst_ty.isVector(zcu) or self.mapVectorType(dst_ty) != null;
+        if (src_size == dst_size and src_size > 0 and src_size <= 262144 and src_vec_ok and dst_vec_ok) {
             const src_val = try self.lowerRef(op_ref);
             const ptr = try self.ensureMemPtr(src_val, src_ty);
             const al = @min(src_ty.abiAlignment(zcu).toByteUnits() orelse 1, dst_ty.abiAlignment(zcu).toByteUnits() orelse 1);
@@ -4115,7 +4358,8 @@ pub fn lowerAirToSsa(
     const func_info = zcu.funcInfo(func_index);
     const fn_ty: Type = .fromInterned(func_info.ty);
     const fn_info = zcu.typeToFunc(fn_ty) orelse return error.Unsupported;
-    if (fn_info.is_var_args or fn_info.cc != .auto) {
+    const is_sysv_cc = fn_info.cc == .x86_64_sysv and !opts.any_error_tracing;
+    if (fn_info.is_var_args or (fn_info.cc != .auto and !is_sysv_cc)) {
         if (opts.why_out) |w| w.* = "fn_cc";
         return error.Unsupported;
     }
@@ -4125,6 +4369,7 @@ pub fn lowerAirToSsa(
     const fqn = owner_nav_obj.fqn.toSlice(ip);
     var out = Func.init(fqn, target);
     errdefer out.deinit(gpa);
+    out.is_sysv_cc = is_sysv_cc;
 
     const is_extern = (owner_nav_obj.getExtern(ip) != null) or
         (if (owner_nav_obj.resolved) |r| r.is_extern_decl else false);
@@ -4147,17 +4392,19 @@ pub fn lowerAirToSsa(
         .func = &out,
         .target = target,
         .any_error_tracing = opts.any_error_tracing,
+        .has_avx2 = opts.has_avx2,
         .why_out = opts.why_out,
         .vals = vals,
         .fn_ret_ty = ret_ty,
         .fn_ret_abi = .none,
-        .arg_gp_left = if (opts.any_error_tracing) 7 else 8,
+        .arg_gp_left = if (is_sysv_cc) 6 else if (opts.any_error_tracing) 7 else 8,
         .arg_fp_left = 8,
         .cur_bb = entry_bb,
     };
     defer ctx.deinit();
 
     const ret_abi = ctx.classifyRetAbi(ret_ty) orelse return ctx.fail("fn_ret_abi");
+    if (is_sysv_cc and ret_abi != .none and ret_abi != .scalar) return ctx.fail("sysv_ret_abi");
     ctx.fn_ret_abi = ret_abi;
 
     switch (ret_abi) {

@@ -371,7 +371,9 @@ pub fn select(
         if (scalarRegClass(func.ret_types.items[0]) == null) return error.Unsupported;
     }
 
-    const target_desc = if (opts.any_error_tracing)
+    const target_desc = if (func.is_sysv_cc)
+        xtarget.sysv_target_desc
+    else if (opts.any_error_tracing)
         xtarget.auto_target_desc_err_trace
     else
         xtarget.auto_target_desc;
@@ -423,9 +425,15 @@ pub fn select(
     @memset(inst_vreg, .none);
 
     // Pre-allocate VRegs for all block parameters:
-    // - bb0 params are mapped to fixed `.auto` entry ABI regs via `entry_args` inst.
+    // - bb0 params are mapped to fixed `.auto` (or `.x86_64_sysv`) entry ABI regs via `entry_args`.
     // - bb1..bbN params become MBlock params.
-    const max_gp_params: usize = if (opts.any_error_tracing) 7 else xtarget.auto_int_param_regs.len;
+    const param_gprs: []const mach.PhysReg = if (func.is_sysv_cc)
+        &xtarget.sysv_int_param_regs
+    else if (opts.any_error_tracing)
+        xtarget.auto_int_param_regs[0..7]
+    else
+        &xtarget.auto_int_param_regs;
+    const max_gp_params: usize = param_gprs.len;
     {
         const entry_blk = func.blockConst(BlockId.fromIndex(0));
         var entry_ops: std.ArrayListUnmanaged(Operand) = .empty;
@@ -441,7 +449,7 @@ pub fn select(
             const preg = switch (rc) {
                 .gp => blk: {
                     if (gp_i >= max_gp_params) return error.Unsupported;
-                    const r = xtarget.auto_int_param_regs[gp_i];
+                    const r = param_gprs[gp_i];
                     gp_i += 1;
                     break :blk r;
                 },

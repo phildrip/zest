@@ -41,6 +41,29 @@ pub const x86_64 = struct {
 const X86Mir = @import("codegen/x86_64/Mir.zig");
 const X86Bits = @import("codegen/x86_64/bits.zig");
 
+/// Returns true iff ZestSSA will be attempted for `nav_index` on x86_64.
+/// Used by `codegen.legalizeFeatures` to preserve unscalarized `cmp_vector`
+/// instructions for ZestSSA SIMD lowering while keeping fallback legalization exact.
+pub fn isEnabledFor(zcu: *Zcu, nav_index: InternPool.Nav.Index) bool {
+    const comp = zcu.comp;
+    const enabled = if (comp.environ_map.get("ZEST_SSA")) |v|
+        !std.mem.eql(u8, v, "0")
+    else
+        true;
+    if (!enabled) return false;
+    const mod = zcu.navFileScope(nav_index).mod orelse return false;
+    if (mod.optimize_mode == .debug) return false;
+    const target_res = &mod.resolved_target.result;
+    if (target_res.cpu.arch != .x86_64) return false;
+    if (target_res.cpu.has(.x86, .soft_float) or
+        !target_res.cpu.has(.x86, .sse2) or
+        !target_res.cpu.has(.x86, .cmov))
+    {
+        return false;
+    }
+    return true;
+}
+
 pub fn tryGenerateX86_64(
     lf: *link.File,
     pt: Zcu.PerThread,
@@ -50,24 +73,10 @@ pub fn tryGenerateX86_64(
     _ = lf;
     const zcu = pt.zcu;
     const comp = zcu.comp;
-    const enabled = if (comp.environ_map.get("ZEST_SSA")) |v|
-        !std.mem.eql(u8, v, "0")
-    else
-        true;
-    if (!enabled) return null;
-
     const func_info = zcu.funcInfo(func_index);
-    const mod = zcu.navFileScope(func_info.owner_nav).mod orelse return null;
-    if (mod.optimize_mode == .debug) return null;
-
+    if (!isEnabledFor(zcu, func_info.owner_nav)) return null;
+    const mod = zcu.navFileScope(func_info.owner_nav).mod.?;
     const target_res = &mod.resolved_target.result;
-    if (target_res.cpu.arch != .x86_64) return null;
-    if (target_res.cpu.has(.x86, .soft_float) or
-        !target_res.cpu.has(.x86, .sse2) or
-        !target_res.cpu.has(.x86, .cmov))
-    {
-        return null;
-    }
     const ssa_target: ir.TargetConfig = .{
         .ptr_bits = @intCast(target_res.ptrBitWidth()),
         .endian = target_res.cpu.arch.endian(),
@@ -91,9 +100,13 @@ pub fn tryGenerateX86_64(
         false;
     const budget_mode = stackBudgetMode(comp.environ_map);
 
+    const has_avx2 = target_res.cpu.has(.x86, .avx2);
+    const has_sse4_1 = target_res.cpu.has(.x86, .sse4_1);
+
     var lower_why: ?[]const u8 = null;
     var ssa_func = lower_air.lowerAirToSsa(gpa, pt, func_index, air, ssa_target, .{
         .any_error_tracing = comp.config.any_error_tracing,
+        .has_avx2 = has_avx2,
         .why_out = if (trace_matched or print_stats) &lower_why else null,
     }) catch |err| switch (err) {
         error.Unsupported => {
@@ -121,8 +134,6 @@ pub fn tryGenerateX86_64(
         };
     }
 
-    const has_avx2 = target_res.cpu.has(.x86, .avx2);
-    const has_sse4_1 = target_res.cpu.has(.x86, .sse4_1);
     const vec_cfg: vec_loop.VecConfig = .{
         .vec_bytes = if (has_avx2) 32 else 16,
         .unroll_factor = if (has_avx2) 4 else 2,
@@ -225,6 +236,10 @@ pub fn tryGenerateX86_64(
         ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
     }
     const gvn_stats = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+    // If GVN DCE removed dead stack loads, re-run `mem2reg` so newly-unblocked slots promote to SSA regs.
+    if (gvn_stats.dce_removed > 0 and ssa_func.slots.items.len > 0) {
+        _ = try mem2reg.run(gpa, &ssa_func, &ssa_cfg);
+    }
     const scfg2 = try simplify_cfg.run(gpa, &ssa_func);
     if (scfg2.changedAny()) {
         ssa_cfg.deinit(gpa);
@@ -705,9 +720,11 @@ fn x86MirToBlob(
                 std.mem.writeInt(u32, wire[4..8], d.i.i, .little);
             },
             .ri_64 => {
-                wire[0] = @backingInt(d.rx.fixes);
-                wire[1] = @backingInt(d.rx.r1);
-                std.mem.writeInt(u32, wire[4..8], d.rx.payload, .little);
+                // `.ri_64` uses the `.ri` union payload (`d.ri.i` indexes `Mir.Imm64` in `extra`),
+                // matching `Mir.Inst.Ops.ri_64` and `src/codegen/x86_64/Lower.zig`.
+                wire[0] = @backingInt(d.ri.fixes);
+                wire[1] = @backingInt(d.ri.r1);
+                std.mem.writeInt(u32, wire[4..8], d.ri.i, .little);
             },
             .rm, .mr => {
                 wire[0] = @backingInt(d.rx.fixes);
@@ -881,7 +898,8 @@ fn blobToX86Mir(
                 }
             },
             .ri_64 => {
-                if (@as(u64, d.rx.payload) + 1 >= blob.extra.len) {
+                // `Mir.Imm64` spans two `u32` words (`d.ri.i` and `d.ri.i + 1`) in `extra`.
+                if (@as(u64, d.ri.i) + 1 >= blob.extra.len) {
                     insts.deinit(gpa);
                     return null;
                 }
@@ -1156,7 +1174,7 @@ fn decodeInstData(op: X86Mir.Inst.Ops, wire: *const [func_cache.INST_DATA_WIRE_S
             .r2 = decodeReg(wire[2]) orelse return null,
             .i = std.mem.readInt(u32, wire[4..8], .little),
         } },
-        .ri_s, .ri_u, .pseudo_cfi_rel_offset_ri_s => .{ .ri = .{
+        .ri_s, .ri_u, .ri_64, .pseudo_cfi_rel_offset_ri_s => .{ .ri = .{
             .fixes = decodeFixes(wire[0]) orelse return null,
             .r1 = decodeReg(wire[1]) orelse return null,
             .i = std.mem.readInt(u32, wire[4..8], .little),
@@ -1165,7 +1183,7 @@ fn decodeInstData(op: X86Mir.Inst.Ops, wire: *const [func_cache.INST_DATA_WIRE_S
             .fixes = decodeFixes(wire[0]) orelse return null,
             .i = std.mem.readInt(u32, wire[4..8], .little),
         } },
-        .ri_64, .rm, .mr, .rmi_s => .{ .rx = .{
+        .rm, .mr, .rmi_s => .{ .rx = .{
             .fixes = decodeFixes(wire[0]) orelse return null,
             .r1 = decodeReg(wire[1]) orelse return null,
             .payload = std.mem.readInt(u32, wire[4..8], .little),
@@ -1312,6 +1330,70 @@ test "func_cache: x86MirToBlob -> serialize -> deserialize -> blobToX86Mir round
     var bad_rm_blob = dec_blob;
     bad_rm_blob.data = bad_rm_data;
     try testing.expect((try blobToX86Mir(gpa, &bad_rm_blob, &nav_table2, &uavs2)) == null);
+}
+
+test "func_cache: ri_64 uses .ri union payload on round-trip & bounds check" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    var insts: std.MultiArrayList(X86Mir.Inst) = .empty;
+    defer insts.deinit(gpa);
+    var extra_list: std.ArrayListUnmanaged(u32) = .empty;
+    defer extra_list.deinit(gpa);
+
+    // `.ri_64` stores a 64-bit immediate in `extra[d.ri.i .. d.ri.i + 2]` using the `.ri` union payload
+    // (matching `src/codegen/x86_64/Lower.zig:467` and `Mir.Inst.Ops.ri_64`).
+    const imm64_idx: u32 = @intCast(extra_list.items.len);
+    const imm64: u64 = 0xdead_beef_cafe_babe;
+    try extra_list.appendSlice(gpa, &.{ @truncate(imm64), @truncate(imm64 >> 32) });
+
+    try insts.append(gpa, .{
+        .tag = .mov,
+        .ops = .ri_64,
+        .data = .{ .ri = .{ .r1 = .rax, .i = imm64_idx } },
+    });
+    try insts.append(gpa, .{ .tag = .ret, .ops = .none, .data = .{ .none = .{} } });
+
+    const orig_mir: X86Mir = .{
+        .instructions = insts.slice(),
+        .extra = extra_list.items,
+        .string_bytes = &.{},
+        .locals = &.{},
+        .table = &.{},
+        .frame_locs = .empty,
+    };
+
+    var nav_table: func_cache.NavTable = .{};
+    defer nav_table.deinit(gpa);
+
+    var blob = (try x86MirToBlob(gpa, &orig_mir, 16, &nav_table, &.{})) orelse
+        return error.TestExpectedBlob;
+    defer blob.deinit(gpa);
+
+    const wire = try func_cache.serialize(gpa, &blob);
+    defer gpa.free(wire);
+
+    var dec_blob = (try func_cache.deserialize(gpa, wire, 0, 0)) orelse
+        return error.TestExpectedDeserialize;
+    defer dec_blob.deinit(gpa);
+
+    var remat_mir = (try blobToX86Mir(gpa, &dec_blob, &nav_table, &.{})) orelse
+        return error.TestExpectedRematMir;
+    defer remat_mir.deinit(gpa);
+
+    try testing.expectEqual(@as(usize, 2), remat_mir.instructions.len);
+    try testing.expectEqual(X86Mir.Inst.Ops.ri_64, remat_mir.instructions.items(.ops)[0]);
+    const ri = remat_mir.instructions.items(.data)[0].ri;
+    try testing.expectEqual(@as(@TypeOf(ri.r1), .rax), ri.r1);
+    try testing.expectEqual(imm64_idx, ri.i);
+
+    // Out-of-bounds `extra` offset for `.ri_64` (needs 2 u32 words: `i` and `i + 1`) must return null.
+    var bad_data = try gpa.dupe([func_cache.INST_DATA_WIRE_SIZE]u8, dec_blob.data);
+    defer gpa.free(bad_data);
+    std.mem.writeInt(u32, bad_data[0][4..8], 1, .little);
+    var bad_blob = dec_blob;
+    bad_blob.data = bad_data;
+    try testing.expect((try blobToX86Mir(gpa, &bad_blob, &nav_table, &.{})) == null);
 }
 
 test {
