@@ -163,7 +163,11 @@ pub const X86Op = enum(u16) {
     br_if_icmp_mem, // cmp(use0, [use1 + disp]) -> succ[0] else succ[1]
     br_if_icmp_sib, // cmp(use0, [use1 + use2*scale + disp]) -> succ[0] else succ[1]
     br_if_fcmp, // ucomi(use0, use1) -> succ[0] else succ[1]
-    br_table, // use0(int) -> br_tables[payload]
+    /// Materializes the RIP-relative base address of the function's 4-byte PC-relative
+    /// jump table (`lea table(%rip), dst`). Pure and marked `is_hoistable` so `mach_licm`
+    /// hoists it out of dispatch loops into the preheader.
+    lea_table_base, // def0(gp64) = &mir.table[0]
+    br_table, // use0(int)[, use1(gp64 table_base)] -> br_tables[payload]
     ret,
     trap,
     unreach,
@@ -229,6 +233,62 @@ pub const GpAluMemOp = struct {
     kind: GpAluMemKind,
     mem: MemOp,
 };
+
+pub const JumpTableMeta = struct {
+    min_lo: u64,
+    table_len: usize,
+};
+
+/// Shared density heuristic deciding whether a `br_table` lowers to a compact 4-byte
+/// PC-relative jump table rather than a branch/bitmask chain.
+///
+/// Gated on distinct non-default target blocks (not raw range span) so 2-target
+/// character-class switches stay compact range checks, while dense multi-arm dispatch
+/// switches (e.g. JSON/AST/bytecode lexers) get an O(1) indirect jump table.
+pub fn shouldUseJumpTable(
+    cases: []const BrTableCase,
+    succs: []const mach.MEdge,
+    default_bb: mach.MBlockId,
+    byte_size: u8,
+) ?JumpTableMeta {
+    if (cases.len < 5) return null;
+    switch (byte_size) {
+        1, 2, 4, 8 => {},
+        else => return null,
+    }
+    var min_lo: u64 = std.math.maxInt(u64);
+    var max_hi: u64 = 0;
+    // Since `span < 512` (`table_len <= 512`), 48 distinct targets already guarantees
+    // `48 * 12 = 576 >= table_len`, so a fixed stack buffer is exact with zero heap allocs.
+    var seen_targets: [48]mach.MBlockId = undefined;
+    var distinct_targets: usize = 0;
+    for (cases) |c| {
+        if (c.lo > c.hi) return null;
+        if (c.lo < min_lo) min_lo = c.lo;
+        if (c.hi > max_hi) max_hi = c.hi;
+        const tgt = succs[c.succ_idx].target;
+        if (tgt != default_bb and distinct_targets < seen_targets.len) {
+            var found = false;
+            for (seen_targets[0..distinct_targets]) |st| {
+                if (st == tgt) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                seen_targets[distinct_targets] = tgt;
+                distinct_targets += 1;
+            }
+        }
+    }
+    if (distinct_targets < 5) return null;
+    if (min_lo > std.math.maxInt(i32)) return null;
+    const span: u64 = max_hi - min_lo;
+    if (span >= 512) return null;
+    const table_len: usize = @intCast(span + 1);
+    if (distinct_targets * 12 < table_len) return null;
+    return .{ .min_lo = min_lo, .table_len = table_len };
+}
 
 pub const IselOptions = struct {
     any_error_tracing: bool = false,
@@ -2930,12 +2990,32 @@ const Ctx = struct {
                     .cases_start = cases_start,
                     .cases_len = view.case_count,
                 });
-                _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.br_table), &.{
-                    .{ .vreg = val_v, .kind = .use },
-                }, .{
-                    .flags = .{ .is_terminator = true },
-                    .payload = tbl_idx,
-                });
+                const cases_slice = self.out.br_table_cases.items[cases_start .. cases_start + view.case_count];
+                const succs_slice = vf.blockConst(mb).succs.items;
+                if (shouldUseJumpTable(cases_slice, succs_slice, succs_slice[0].target, bs) != null) {
+                    // Emit hoistable `lea table(%rip), v_base` so `mach_licm` lifts the
+                    // jump-table base address out of dispatch loops into the preheader.
+                    const v_base = try vf.addVReg(self.gpa, .gp, 8);
+                    _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.lea_table_base), &.{
+                        .{ .vreg = v_base, .kind = .def },
+                    }, .{
+                        .flags = .{ .is_hoistable = true },
+                    });
+                    _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.br_table), &.{
+                        .{ .vreg = val_v, .kind = .use },
+                        .{ .vreg = v_base, .kind = .use },
+                    }, .{
+                        .flags = .{ .is_terminator = true },
+                        .payload = tbl_idx,
+                    });
+                } else {
+                    _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.br_table), &.{
+                        .{ .vreg = val_v, .kind = .use },
+                    }, .{
+                        .flags = .{ .is_terminator = true },
+                        .payload = tbl_idx,
+                    });
+                }
             },
             .ret => {
                 const vals = self.func.extraInsts(inst.data.ret.vals);

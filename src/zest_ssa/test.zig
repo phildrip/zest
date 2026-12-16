@@ -3855,6 +3855,19 @@ fn evalSsaFunc(func: *const Func, entry_args: []const u64) EvalResult {
                     const rv = func.extraInsts(inst.data.ret.vals);
                     return .{ .ok = if (rv.len > 0) vals[rv[0].index()] else 0 };
                 },
+                .ptr_add => {
+                    vals[iid.index()] = vals[inst.data.bin.a.index()] +% vals[inst.data.bin.b.index()];
+                },
+                .load => {
+                    const addr: usize = @intCast(vals[inst.data.load.ptr.index()] +% @as(u64, @bitCast(@as(i64, inst.data.load.off))));
+                    vals[iid.index()] = switch (inst.ty) {
+                        .i8 => @as(*const u8, @ptrFromInt(addr)).*,
+                        .i16 => @as(*const u16, @ptrFromInt(addr)).*,
+                        .i32 => @as(*const u32, @ptrFromInt(addr)).*,
+                        .i64, .ptr => @as(*const u64, @ptrFromInt(addr)).*,
+                        else => unreachable,
+                    };
+                },
                 .trap, .unreach => return .trapped,
                 else => unreachable,
             }
@@ -10428,5 +10441,545 @@ test "Wave P1: GVN algebraic (x + y) - x -> y and disjoint bitfield conjunction 
         try testing.expectEqual(@as(u64, 1), evalSsaFunc(&f, &.{ 0x85, 0x05 }).ok);
         try testing.expectEqual(@as(u64, 0), evalSsaFunc(&f, &.{ 0x05, 0x05 }).ok);
         try testing.expectEqual(@as(u64, 0), evalSsaFunc(&f, &.{ 0x86, 0x05 }).ok);
+    }
+}
+
+test "wave P2: simplify_cfg range-check folding (x >= lo && x <= hi) -> (x - lo) <=u (hi - lo)" {
+    const gpa = testing.allocator;
+
+    // 1. Short-circuit CFG unsigned range `'a' <= c && c <= 'z'` -> 1 `br_if` with `sub` + `icmp(.ule, ..., 25)`.
+    {
+        var f = Func.init("cfg_range_fold_az", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const bb1 = try f.addBlock(gpa);
+        const bb_t = try f.addBlock(gpa);
+        const bb_f = try f.addBlock(gpa);
+
+        const c = try f.addBlockParam(gpa, bb0, .i8);
+        const ca = try f.addIconst(gpa, bb0, .i8, 'a');
+        const ge_a = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .uge, .a = c, .b = ca } });
+        _ = try f.addBrIf(gpa, bb0, ge_a, bb1, &.{}, bb_f, &.{});
+
+        const cz = try f.addIconst(gpa, bb1, .i8, 'z');
+        const le_z = try f.appendInst(gpa, bb1, .icmp, .i1, .{ .icmp = .{ .cond = .ule, .a = c, .b = cz } });
+        _ = try f.addBrIf(gpa, bb1, le_z, bb_t, &.{}, bb_f, &.{});
+
+        const r1 = try f.addIconst(gpa, bb_t, .i64, 1);
+        _ = try f.addRet(gpa, bb_t, &.{r1});
+        const r0 = try f.addIconst(gpa, bb_f, .i64, 0);
+        _ = try f.addRet(gpa, bb_f, &.{r0});
+
+        _ = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+
+        var br_if_count: usize = 0;
+        var has_ule_25 = false;
+        for (f.blocks.items) |*blk| {
+            for (blk.insts.items) |iid| {
+                const inst = f.instConst(iid);
+                if (inst.op == .br_if) br_if_count += 1;
+                if (inst.op == .icmp and inst.data.icmp.cond == .ule) {
+                    const rhs = f.instConst(inst.data.icmp.b);
+                    if (rhs.op == .iconst and rhs.data.imm64 == 25) has_ule_25 = true;
+                }
+            }
+        }
+        try testing.expectEqual(@as(usize, 1), br_if_count);
+        try testing.expect(has_ule_25);
+
+        for (0..256) |b| {
+            const want: u64 = if (b >= 'a' and b <= 'z') 1 else 0;
+            try testing.expectEqual(want, evalSsaFunc(&f, &.{b}).ok);
+        }
+    }
+
+    // 2. Signed range check `x >=s -5 && x <=s 10` on `.i8` -> unsigned `(x - 0xfb) <=u 15`.
+    {
+        var f = Func.init("cfg_range_fold_signed", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const bb1 = try f.addBlock(gpa);
+        const bb_t = try f.addBlock(gpa);
+        const bb_f = try f.addBlock(gpa);
+
+        const x = try f.addBlockParam(gpa, bb0, .i8);
+        const clo = try f.addIconst(gpa, bb0, .i8, @as(u8, @bitCast(@as(i8, -5))));
+        const ge_lo = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .sge, .a = x, .b = clo } });
+        _ = try f.addBrIf(gpa, bb0, ge_lo, bb1, &.{}, bb_f, &.{});
+
+        const chi = try f.addIconst(gpa, bb1, .i8, 10);
+        const le_hi = try f.appendInst(gpa, bb1, .icmp, .i1, .{ .icmp = .{ .cond = .sle, .a = x, .b = chi } });
+        _ = try f.addBrIf(gpa, bb1, le_hi, bb_t, &.{}, bb_f, &.{});
+
+        const r1 = try f.addIconst(gpa, bb_t, .i64, 1);
+        _ = try f.addRet(gpa, bb_t, &.{r1});
+        const r0 = try f.addIconst(gpa, bb_f, .i64, 0);
+        _ = try f.addRet(gpa, bb_f, &.{r0});
+
+        _ = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+
+        var br_if_count: usize = 0;
+        for (f.blocks.items) |*blk| {
+            for (blk.insts.items) |iid| {
+                if (f.instConst(iid).op == .br_if) br_if_count += 1;
+            }
+        }
+        try testing.expectEqual(@as(usize, 1), br_if_count);
+
+        for (0..256) |b| {
+            const s: i8 = @bitCast(@as(u8, @intCast(b)));
+            const want: u64 = if (s >= -5 and s <= 10) 1 else 0;
+            try testing.expectEqual(want, evalSsaFunc(&f, &.{b}).ok);
+        }
+    }
+
+    // 3. Value-level `.i1` `bit_and(c >= 'a', c <= 'z')` -> single `icmp(.ule, sub(c, 'a'), 25)`.
+    {
+        var f = Func.init("val_range_fold_az", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i1);
+        const bb0 = try f.addBlock(gpa);
+        const c = try f.addBlockParam(gpa, bb0, .i8);
+        const ca = try f.addIconst(gpa, bb0, .i8, 'a');
+        const cz = try f.addIconst(gpa, bb0, .i8, 'z');
+        const ge_a = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .uge, .a = c, .b = ca } });
+        const le_z = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ule, .a = c, .b = cz } });
+        const both = try f.appendInst(gpa, bb0, .bit_and, .i1, .{ .bin = .{ .a = ge_a, .b = le_z } });
+        _ = try f.addRet(gpa, bb0, &.{both});
+
+        _ = try simplify_cfg.run(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try gvn.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+
+        var icmp_count: usize = 0;
+        for (f.blocks.items[0].insts.items) |iid| {
+            if (f.instConst(iid).op == .icmp) icmp_count += 1;
+        }
+        try testing.expectEqual(@as(usize, 1), icmp_count);
+
+        for (0..256) |b| {
+            const want: u64 = if (b >= 'a' and b <= 'z') 1 else 0;
+            try testing.expectEqual(want, evalSsaFunc(&f, &.{b}).ok);
+        }
+    }
+}
+
+test "wave P2: simplify_cfg multi-constant or-chain -> 64-bit bitmask test" {
+    const gpa = testing.allocator;
+
+    // 1. Short-circuit CFG JSON number chars:
+    //    `c == '-' || (c >= '0' && c <= '9') || c == '.' || c == 'e' || c == 'E' || c == '+'`
+    //    6 sequential branches MUST fold into 1 `br_if` using 64-bit bitmask!
+    {
+        var f = Func.init("cfg_bitmask_json_num", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const bb_ge0 = try f.addBlock(gpa);
+        const bb_le9 = try f.addBlock(gpa);
+        const bb_dot = try f.addBlock(gpa);
+        const bb_e = try f.addBlock(gpa);
+        const bb_E = try f.addBlock(gpa);
+        const bb_plus = try f.addBlock(gpa);
+        const bb_t = try f.addBlock(gpa);
+        const bb_f = try f.addBlock(gpa);
+
+        const c = try f.addBlockParam(gpa, bb0, .i8);
+        const c_minus = try f.addIconst(gpa, bb0, .i8, '-');
+        const eq_minus = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = c, .b = c_minus } });
+        _ = try f.addBrIf(gpa, bb0, eq_minus, bb_t, &.{}, bb_ge0, &.{});
+
+        const c0 = try f.addIconst(gpa, bb_ge0, .i8, '0');
+        const ge0 = try f.appendInst(gpa, bb_ge0, .icmp, .i1, .{ .icmp = .{ .cond = .uge, .a = c, .b = c0 } });
+        _ = try f.addBrIf(gpa, bb_ge0, ge0, bb_le9, &.{}, bb_dot, &.{});
+
+        const c9 = try f.addIconst(gpa, bb_le9, .i8, '9');
+        const le9 = try f.appendInst(gpa, bb_le9, .icmp, .i1, .{ .icmp = .{ .cond = .ule, .a = c, .b = c9 } });
+        _ = try f.addBrIf(gpa, bb_le9, le9, bb_t, &.{}, bb_dot, &.{});
+
+        const c_dot = try f.addIconst(gpa, bb_dot, .i8, '.');
+        const eq_dot = try f.appendInst(gpa, bb_dot, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = c, .b = c_dot } });
+        _ = try f.addBrIf(gpa, bb_dot, eq_dot, bb_t, &.{}, bb_e, &.{});
+
+        const c_e = try f.addIconst(gpa, bb_e, .i8, 'e');
+        const eq_e = try f.appendInst(gpa, bb_e, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = c, .b = c_e } });
+        _ = try f.addBrIf(gpa, bb_e, eq_e, bb_t, &.{}, bb_E, &.{});
+
+        const c_E = try f.addIconst(gpa, bb_E, .i8, 'E');
+        const eq_E = try f.appendInst(gpa, bb_E, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = c, .b = c_E } });
+        _ = try f.addBrIf(gpa, bb_E, eq_E, bb_t, &.{}, bb_plus, &.{});
+
+        const c_plus = try f.addIconst(gpa, bb_plus, .i8, '+');
+        const eq_plus = try f.appendInst(gpa, bb_plus, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = c, .b = c_plus } });
+        _ = try f.addBrIf(gpa, bb_plus, eq_plus, bb_t, &.{}, bb_f, &.{});
+
+        const r1 = try f.addIconst(gpa, bb_t, .i64, 1);
+        _ = try f.addRet(gpa, bb_t, &.{r1});
+        const r0 = try f.addIconst(gpa, bb_f, .i64, 0);
+        _ = try f.addRet(gpa, bb_f, &.{r0});
+
+        _ = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+
+        var br_if_count: usize = 0;
+        var has_shr = false;
+        for (f.blocks.items) |*blk| {
+            for (blk.insts.items) |iid| {
+                const inst = f.instConst(iid);
+                if (inst.op == .br_if) br_if_count += 1;
+                if (inst.op == .shr_u) has_shr = true;
+            }
+        }
+        try testing.expectEqual(@as(usize, 1), br_if_count);
+        try testing.expect(has_shr);
+
+        for (0..256) |b| {
+            const want: u64 = if (b == '-' or (b >= '0' and b <= '9') or b == '.' or b == 'e' or b == 'E' or b == '+') 1 else 0;
+            try testing.expectEqual(want, evalSsaFunc(&f, &.{b}).ok);
+        }
+    }
+
+    // 2. Value-level `.i1` `bit_or` chain for ASCII whitespace `' ' || '\t' || '\n' || '\r'`:
+    {
+        var f = Func.init("val_bitmask_ws", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i1);
+        const bb0 = try f.addBlock(gpa);
+        const c = try f.addBlockParam(gpa, bb0, .i8);
+        const c_sp = try f.addIconst(gpa, bb0, .i8, ' ');
+        const c_tab = try f.addIconst(gpa, bb0, .i8, '\t');
+        const c_nl = try f.addIconst(gpa, bb0, .i8, '\n');
+        const c_cr = try f.addIconst(gpa, bb0, .i8, '\r');
+        const e1 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = c, .b = c_sp } });
+        const e2 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = c, .b = c_tab } });
+        const e3 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = c, .b = c_nl } });
+        const e4 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = c, .b = c_cr } });
+        const o1 = try f.appendInst(gpa, bb0, .bit_or, .i1, .{ .bin = .{ .a = e1, .b = e2 } });
+        const o2 = try f.appendInst(gpa, bb0, .bit_or, .i1, .{ .bin = .{ .a = o1, .b = e3 } });
+        const o3 = try f.appendInst(gpa, bb0, .bit_or, .i1, .{ .bin = .{ .a = o2, .b = e4 } });
+        _ = try f.addRet(gpa, bb0, &.{o3});
+
+        _ = try simplify_cfg.run(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        _ = try gvn.run(gpa, &f, &cfg);
+        try verify_mod.verify(gpa, &f);
+
+        var has_shr = false;
+        for (f.blocks.items[0].insts.items) |iid| {
+            if (f.instConst(iid).op == .shr_u) has_shr = true;
+        }
+        try testing.expect(has_shr);
+
+        for (0..256) |b| {
+            const want: u64 = if (b == ' ' or b == '\t' or b == '\n' or b == '\r') 1 else 0;
+            try testing.expectEqual(want, evalSsaFunc(&f, &.{b}).ok);
+        }
+    }
+}
+
+test "wave P2: licm.rotateLoops rotates top-tested while loops into bottom-tested latches" {
+    const gpa = testing.allocator;
+
+    // 1. `while (data[i] < pivot) i += 1;` (Spot #5 quicksortU64 inner scan loop):
+    //    Top-tested header with load + icmp + br_if must rotate so the loop has
+    //    1 conditional backedge (`br_if -> body`) and 0 unconditional `jmp` inside the loop.
+    {
+        var f = Func.init("rotate_qsort_scan", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb_pre = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_body = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const base = try f.addBlockParam(gpa, bb_pre, .ptr);
+        const pivot = try f.addBlockParam(gpa, bb_pre, .i64);
+        const c0 = try f.addIconst(gpa, bb_pre, .i64, 0);
+        const c1 = try f.addIconst(gpa, bb_pre, .i64, 1);
+        const c8 = try f.addIconst(gpa, bb_pre, .i64, 8);
+        _ = try f.addJmp(gpa, bb_pre, bb_hdr, &.{c0});
+
+        const p_i = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const off = try f.appendInst(gpa, bb_hdr, .mul, .i64, .{ .bin = .{ .a = p_i, .b = c8 } });
+        const elem_ptr = try f.appendInst(gpa, bb_hdr, .ptr_add, .ptr, .{ .bin = .{ .a = base, .b = off } });
+        const elem = try f.appendInst(gpa, bb_hdr, .load, .i64, .{ .load = .{
+            .ptr = elem_ptr,
+            .off = 0,
+            .flags = .{ .align_log2 = 3 },
+        } });
+        const cond = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = elem, .b = pivot } });
+        _ = try f.addBrIf(gpa, bb_hdr, cond, bb_body, &.{}, bb_exit, &.{p_i});
+
+        const i_next = try f.appendInst(gpa, bb_body, .add, .i64, .{ .bin = .{ .a = p_i, .b = c1 } });
+        _ = try f.addJmp(gpa, bb_body, bb_hdr, &.{i_next});
+
+        const res = try f.addBlockParam(gpa, bb_exit, .i64);
+        _ = try f.addRet(gpa, bb_exit, &.{res});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const rotated = try licm.rotateLoops(gpa, &f, &cfg);
+        try testing.expectEqual(@as(u32, 1), rotated);
+        _ = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+
+        // Verify loop shape: 0 unconditional `jmp` in the function, and 1 self-backedge `br_if`.
+        var jmp_count: usize = 0;
+        var self_br_if_count: usize = 0;
+        for (f.blocks.items, 0..) |*blk, bi| {
+            const bid = ir.BlockId.fromIndex(@intCast(bi));
+            if (blk.terminator()) |tid| {
+                const term = f.instConst(tid);
+                if (term.op == .jmp) jmp_count += 1;
+                if (term.op == .br_if) {
+                    const br = f.getBrIf(term.data.br_if.payload);
+                    if (br.then_bb == bid or br.else_bb == bid) self_br_if_count += 1;
+                }
+            }
+        }
+        try testing.expectEqual(@as(usize, 0), jmp_count);
+        try testing.expectEqual(@as(usize, 1), self_br_if_count);
+
+        // Semantic equivalence via IR interpreter (0, 1, and 4 iterations).
+        var arr = [_]u64{ 10, 20, 30, 40, 50, 100 };
+        const base_addr = @intFromPtr(&arr[0]);
+        try testing.expectEqual(@as(u64, 0), evalSsaFunc(&f, &.{ base_addr, 5 }).ok);
+        try testing.expectEqual(@as(u64, 1), evalSsaFunc(&f, &.{ base_addr, 15 }).ok);
+        try testing.expectEqual(@as(u64, 4), evalSsaFunc(&f, &.{ base_addr, 45 }).ok);
+    }
+
+    // 2. Top-tested loop where header block param `i` escapes directly into `bb_exit` (no exit_args):
+    //    `while (i < n) i += 1; return i;`
+    {
+        var f = Func.init("rotate_escaping_header_param", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+
+        const bb_pre = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_body = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const n = try f.addBlockParam(gpa, bb_pre, .i64);
+        const c0 = try f.addIconst(gpa, bb_pre, .i64, 0);
+        const c1 = try f.addIconst(gpa, bb_pre, .i64, 1);
+        _ = try f.addJmp(gpa, bb_pre, bb_hdr, &.{c0});
+
+        const p_i = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const cond = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = p_i, .b = n } });
+        _ = try f.addBrIf(gpa, bb_hdr, cond, bb_body, &.{}, bb_exit, &.{});
+
+        const i_next = try f.appendInst(gpa, bb_body, .add, .i64, .{ .bin = .{ .a = p_i, .b = c1 } });
+        _ = try f.addJmp(gpa, bb_body, bb_hdr, &.{i_next});
+
+        _ = try f.addRet(gpa, bb_exit, &.{p_i});
+
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const rotated = try licm.rotateLoops(gpa, &f, &cfg);
+        try testing.expectEqual(@as(u32, 1), rotated);
+        _ = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+
+        try testing.expectEqual(@as(u64, 0), evalSsaFunc(&f, &.{0}).ok);
+        try testing.expectEqual(@as(u64, 1), evalSsaFunc(&f, &.{1}).ok);
+        try testing.expectEqual(@as(u64, 7), evalSsaFunc(&f, &.{7}).ok);
+    }
+}
+
+test "wave P2 Neon R1: rotateLoops skips irreducible CFG and non-2-pred headers" {
+    const gpa = testing.allocator;
+
+    // Irreducible CFG: `bb0 -> bb_hdr` and `bb0 -> bb_alt`, where `bb_alt` and `bb_body`
+    // both enter `bb_hdr` (creating a 2-entry irreducible cycle), so `bb_hdr` has 3 preds
+    // (`bb0`, `bb_alt`, `bb_body`) and `cfg.is_irreducible == true`.
+    // `rotateLoops` MUST skip it cleanly without detaching `bb_hdr` or breaking `verify`.
+    var f = Func.init("rotate_irreducible_skip", .{ .ptr_bits = 64, .endian = .little });
+    defer f.deinit(gpa);
+    try f.addRetType(gpa, .i64);
+
+    const bb0 = try f.addBlock(gpa);
+    const bb_pre = try f.addBlock(gpa);
+    const bb_alt = try f.addBlock(gpa);
+    const bb_hdr = try f.addBlock(gpa);
+    const bb_body = try f.addBlock(gpa);
+    const bb_exit = try f.addBlock(gpa);
+
+    const flag = try f.addBlockParam(gpa, bb0, .i1);
+    const n = try f.addBlockParam(gpa, bb0, .i64);
+    const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+    const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+    _ = try f.addBrIf(gpa, bb0, flag, bb_pre, &.{}, bb_alt, &.{});
+
+    _ = try f.addJmp(gpa, bb_pre, bb_hdr, &.{c0});
+    _ = try f.addJmp(gpa, bb_alt, bb_body, &.{});
+
+    const p_i = try f.addBlockParam(gpa, bb_hdr, .i64);
+    const cond = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = p_i, .b = n } });
+    _ = try f.addBrIf(gpa, bb_hdr, cond, bb_body, &.{}, bb_exit, &.{p_i});
+
+    // Irreducible second entry: `bb_alt -> bb_body -> bb_hdr(c1)` while `bb_hdr -> bb_body`.
+    _ = try f.addJmp(gpa, bb_body, bb_hdr, &.{c1});
+
+    const res = try f.addBlockParam(gpa, bb_exit, .i64);
+    _ = try f.addRet(gpa, bb_exit, &.{res});
+
+    var cfg = try Cfg.compute(gpa, &f);
+    defer cfg.deinit(gpa);
+    try testing.expect(cfg.is_irreducible);
+
+    const rotated = try licm.rotateLoops(gpa, &f, &cfg);
+    try testing.expectEqual(@as(u32, 0), rotated);
+    try verify_mod.verify(gpa, &f);
+}
+
+test "wave P2 Neon R1: range/bitmask folding preserves local values forwarded in terminator edge args" {
+    const gpa = testing.allocator;
+
+    // 1. `foldRangeCheckBranches`: `bb1` defines local `v = add(c, 1)` and forwards `v` in `succ_args`
+    //    to `bb_t(v)`. Must NOT detach `bb1` (leaving `v` with `block == .none`)!
+    {
+        var f = Func.init("range_fold_local_edge_arg", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const bb1 = try f.addBlock(gpa);
+        const bb_t = try f.addBlock(gpa);
+        const bb_f = try f.addBlock(gpa);
+
+        const c = try f.addBlockParam(gpa, bb0, .i8);
+        const ca = try f.addIconst(gpa, bb0, .i8, 'a');
+        const ge_a = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .uge, .a = c, .b = ca } });
+        _ = try f.addBrIf(gpa, bb0, ge_a, bb1, &.{}, bb_f, &.{});
+
+        const cz = try f.addIconst(gpa, bb1, .i8, 'z');
+        const le_z = try f.appendInst(gpa, bb1, .icmp, .i1, .{ .icmp = .{ .cond = .ule, .a = c, .b = cz } });
+        const v_local = try f.appendInst(gpa, bb1, .zext, .i64, .{ .un = .{ .a = c } });
+        _ = try f.addBrIf(gpa, bb1, le_z, bb_t, &.{v_local}, bb_f, &.{});
+
+        const tp = try f.addBlockParam(gpa, bb_t, .i64);
+        _ = try f.addRet(gpa, bb_t, &.{tp});
+        const r0 = try f.addIconst(gpa, bb_f, .i64, 0);
+        _ = try f.addRet(gpa, bb_f, &.{r0});
+
+        _ = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(u64, 'm'), evalSsaFunc(&f, &.{'m'}).ok);
+        try testing.expectEqual(@as(u64, 0), evalSsaFunc(&f, &.{'A'}).ok);
+    }
+
+    // 2. `foldOrChainToBitmaskBranches`: last chain block `bb2` defines local `v_local` and forwards
+    //    it in `false_args` to `bb_f(v_local)`. Must NOT detach `bb2`!
+    {
+        var f = Func.init("bitmask_fold_local_false_arg", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const bb1 = try f.addBlock(gpa);
+        const bb2 = try f.addBlock(gpa);
+        const bb_t = try f.addBlock(gpa);
+        const bb_f = try f.addBlock(gpa);
+
+        const c = try f.addBlockParam(gpa, bb0, .i8);
+        const k1 = try f.addIconst(gpa, bb0, .i8, 'a');
+        const e1 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = c, .b = k1 } });
+        _ = try f.addBrIf(gpa, bb0, e1, bb_t, &.{}, bb1, &.{});
+
+        const k2 = try f.addIconst(gpa, bb1, .i8, 'b');
+        const e2 = try f.appendInst(gpa, bb1, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = c, .b = k2 } });
+        _ = try f.addBrIf(gpa, bb1, e2, bb_t, &.{}, bb2, &.{});
+
+        const k3 = try f.addIconst(gpa, bb2, .i8, 'c');
+        const e3 = try f.appendInst(gpa, bb2, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = c, .b = k3 } });
+        const v_local = try f.appendInst(gpa, bb2, .zext, .i64, .{ .un = .{ .a = c } });
+        _ = try f.addBrIf(gpa, bb2, e3, bb_t, &.{}, bb_f, &.{v_local});
+
+        const r1 = try f.addIconst(gpa, bb_t, .i64, 999);
+        _ = try f.addRet(gpa, bb_t, &.{r1});
+        const fp = try f.addBlockParam(gpa, bb_f, .i64);
+        _ = try f.addRet(gpa, bb_f, &.{fp});
+
+        _ = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+        try testing.expectEqual(@as(u64, 999), evalSsaFunc(&f, &.{'b'}).ok);
+        try testing.expectEqual(@as(u64, 'z'), evalSsaFunc(&f, &.{'z'}).ok);
+    }
+}
+
+test "wave P2 Neon R1: 64-bit bitmask folding handles maxInt(u64) without overflow" {
+    const gpa = testing.allocator;
+    const umax = std.math.maxInt(u64);
+    const vals_to_test = [_]u64{ 0, 1, umax - 3, umax - 2, umax - 1, umax };
+
+    // 1. Short-circuit CFG `or`-chain on `.i64`: `x == umax-2 || x == umax-1 || x == umax`
+    {
+        var f = Func.init("cfg_bitmask_u64_max", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const bb1 = try f.addBlock(gpa);
+        const bb2 = try f.addBlock(gpa);
+        const bb_t = try f.addBlock(gpa);
+        const bb_f = try f.addBlock(gpa);
+
+        const x = try f.addBlockParam(gpa, bb0, .i64);
+        const k1 = try f.addIconst(gpa, bb0, .i64, umax - 2);
+        const e1 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = x, .b = k1 } });
+        _ = try f.addBrIf(gpa, bb0, e1, bb_t, &.{}, bb1, &.{});
+
+        const k2 = try f.addIconst(gpa, bb1, .i64, umax - 1);
+        const e2 = try f.appendInst(gpa, bb1, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = x, .b = k2 } });
+        _ = try f.addBrIf(gpa, bb1, e2, bb_t, &.{}, bb2, &.{});
+
+        const k3 = try f.addIconst(gpa, bb2, .i64, umax);
+        const e3 = try f.appendInst(gpa, bb2, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = x, .b = k3 } });
+        _ = try f.addBrIf(gpa, bb2, e3, bb_t, &.{}, bb_f, &.{});
+
+        const r1 = try f.addIconst(gpa, bb_t, .i64, 1);
+        _ = try f.addRet(gpa, bb_t, &.{r1});
+        const r0 = try f.addIconst(gpa, bb_f, .i64, 0);
+        _ = try f.addRet(gpa, bb_f, &.{r0});
+
+        _ = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+
+        for (vals_to_test) |v| {
+            const want: u64 = if (v >= umax - 2) 1 else 0;
+            try testing.expectEqual(want, evalSsaFunc(&f, &.{v}).ok);
+        }
+    }
+
+    // 2. Value-level `.i1` `bit_or` chain on `.i64`: `x == umax-2 | x == umax-1 | x == umax`
+    {
+        var f = Func.init("val_bitmask_u64_max", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i1);
+        const bb0 = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .i64);
+        const k1 = try f.addIconst(gpa, bb0, .i64, umax - 2);
+        const k2 = try f.addIconst(gpa, bb0, .i64, umax - 1);
+        const k3 = try f.addIconst(gpa, bb0, .i64, umax);
+        const e1 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = x, .b = k1 } });
+        const e2 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = x, .b = k2 } });
+        const e3 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = x, .b = k3 } });
+        const o1 = try f.appendInst(gpa, bb0, .bit_or, .i1, .{ .bin = .{ .a = e1, .b = e2 } });
+        const o2 = try f.appendInst(gpa, bb0, .bit_or, .i1, .{ .bin = .{ .a = o1, .b = e3 } });
+        _ = try f.addRet(gpa, bb0, &.{o2});
+
+        _ = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+
+        for (vals_to_test) |v| {
+            const want: u64 = if (v >= umax - 2) 1 else 0;
+            try testing.expectEqual(want, evalSsaFunc(&f, &.{v}).ok);
+        }
     }
 }

@@ -12,6 +12,9 @@ extra: []const u32,
 string_bytes: []const u8,
 locals: []const Local,
 table: []const Inst.Index,
+/// When true, `table` holds 4-byte PC-relative `i32` offsets (`target - table_base`)
+/// resolved intra-function with zero linker relocations (used by ZestSSA `br_table`).
+table_rel32: bool = false,
 /// Optional data which, when present, can be used to accelerate encoding speed.
 memoized_encodings: []const u0 = &.{},
 frame_locs: std.MultiArrayList(FrameLoc).Slice,
@@ -1916,7 +1919,7 @@ pub const Memory = struct {
                 },
             },
             .base = switch (mem.base) {
-                .none, .table => undefined,
+                .none, .table, .rip_table => undefined,
                 .reg => |reg| @backingInt(reg),
                 .frame => |frame_index| @backingInt(frame_index),
                 .rip_inst => |inst_index| inst_index,
@@ -1957,6 +1960,7 @@ pub const Memory = struct {
                         .reg => .{ .reg = @fromBackingInt(@intCast(mem.base)) },
                         .frame => .{ .frame = @fromBackingInt(@intCast(mem.base)) },
                         .table => .table,
+                        .rip_table => .rip_table,
                         .rip_inst => .{ .rip_inst = mem.base },
                         .nav => .{ .nav = @fromBackingInt(@intCast(mem.base)) },
                         .uav => .{ .uav = .{ .val = @fromBackingInt(@intCast(mem.base)), .orig_ty = @fromBackingInt(@intCast(mem.extra)) } },
@@ -2196,7 +2200,7 @@ pub fn resolveFrameAddr(mir: Mir, frame_addr: bits.FrameAddr) bits.RegisterOffse
 pub fn resolveMemoryExtra(mir: Mir, payload: u32) Memory {
     const mem = mir.extraData(Mir.Memory, payload).data;
     return switch (mem.info.base) {
-        .none, .reg, .table, .rip_inst, .nav, .uav, .lazy_sym, .extern_func => mem,
+        .none, .reg, .table, .rip_table, .rip_inst, .nav, .uav, .lazy_sym, .extern_func => mem,
         .frame => if (mir.frame_locs.len > 0) .{
             .info = .{
                 .base = .reg,

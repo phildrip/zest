@@ -127,7 +127,7 @@ pub const Instruction = struct {
                 .moffs => true,
                 .rip => false,
                 .sib => |s| switch (s.base) {
-                    .none, .frame, .table, .rip_inst, .nav, .uav, .lazy_sym, .extern_func => false,
+                    .none, .frame, .table, .rip_table, .rip_inst, .nav, .uav, .lazy_sym, .extern_func => false,
                     .reg => |reg| reg.isClass(.segment),
                 },
             };
@@ -200,7 +200,7 @@ pub const Instruction = struct {
                 .none, .imm => 0b00,
                 .reg => |reg| @truncate(reg.enc() >> 3),
                 .mem => |mem| switch (mem.base()) {
-                    .none, .frame, .table, .rip_inst, .nav, .uav, .lazy_sym, .extern_func => 0b00, // rsp, rbp, and rip are not extended
+                    .none, .frame, .table, .rip_table, .rip_inst, .nav, .uav, .lazy_sym, .extern_func => 0b00, // rsp, rbp, and rip are not extended
                     .reg => |reg| @truncate(reg.enc() >> 3),
                 },
                 .bytes => unreachable,
@@ -251,6 +251,7 @@ pub const Instruction = struct {
                                 .reg => |reg| try w.print("{s}", .{@tagName(reg)}),
                                 .frame => |frame_index| try w.print("{f}", .{frame_index}),
                                 .table => try w.print("Table", .{}),
+                                .rip_table => try w.print("RipTable", .{}),
                                 .rip_inst => |inst_index| try w.print("RipInst({d})", .{inst_index}),
                                 .nav => |nav| try w.print("Nav({d})", .{@backingInt(nav)}),
                                 .uav => |uav| try w.print("Uav({d})", .{@backingInt(uav.val)}),
@@ -691,7 +692,7 @@ pub const Instruction = struct {
                     try encoder.modRm_indirectDisp32(operand_enc, 0);
                     try encoder.disp32(undefined);
                 } else return error.CannotEncode,
-                .rip_inst => {
+                .rip_inst, .rip_table => {
                     try encoder.modRm_RIPDisp32(operand_enc);
                     try encoder.disp32(sib.disp);
                 },

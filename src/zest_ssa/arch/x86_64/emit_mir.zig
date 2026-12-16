@@ -392,6 +392,7 @@ pub fn emitMir(
             .string_bytes = &.{},
             .locals = &.{},
             .table = table_owned,
+            .table_rel32 = table_owned.len > 0,
             .frame_locs = .empty,
             .trace_origins = &.{},
         },
@@ -2586,6 +2587,16 @@ const Emitter = struct {
                     try self.emitUcomi(c.byte_size, c.fcond, regs[0], regs[1]);
                 try self.emitCondBranch(bid, cc, next_bid, patches);
             },
+            .lea_table_base => {
+                // Only emit the RIP-relative table base when jump tables are enabled;
+                // otherwise `br_table` falls back to branch/bitmask lowering and `regs[0]` is unused.
+                if (self.allow_jump_table) {
+                    try self.asmRM(.{ ._, .lea }, xtarget.gpReg64(regs[0]), .{
+                        .base = .rip_table,
+                        .mod = .{ .rm = .{ .size = .qword, .disp = 0 } },
+                    });
+                }
+            },
             .br_table => {
                 const tbl = self.isel_res.br_tables.items[inst.payload];
                 const cases = self.isel_res.br_table_cases.items[tbl.cases_start .. tbl.cases_start + tbl.cases_len];
@@ -2593,48 +2604,18 @@ const Emitter = struct {
                 const val_pr = regs[0];
                 const default_bb = succs[0].target;
 
-                // Dense unsigned jump table for non-PIC ELF (`jmp *table(,%r10,8)`):
-                // eliminates sequential mispredicted branch chains on switches like AST/bytecode/JSON dispatch.
-                // Gate on distinct non-default target blocks (not raw range span!) so 2-target character-class
-                // range switches (e.g. `0x01..0x09, 0x0b..0x1f, 0x7f` in `std.zig.Tokenizer`) stay compact
-                // range/branch checks instead of emitting 1 KB inline jump tables in `.text`.
-                // Requiring `distinct_targets >= 5` and `distinct_targets * 12 >= table_len` bounds table
-                // overhead to <= 96 bytes per distinct arm while preserving dense multi-arm dispatch tables.
-                if (self.allow_jump_table and cases.len >= 5) jt: {
-                    var min_lo: u64 = std.math.maxInt(u64);
-                    var max_hi: u64 = 0;
-                    // Since `span < 512` (`table_len <= 512`), 48 distinct targets already guarantees
-                    // `48 * 12 = 576 >= table_len`, so a fixed stack buffer is exact with zero heap allocs.
-                    var seen_targets: [48]mach.MBlockId = undefined;
-                    var distinct_targets: usize = 0;
-                    for (cases) |c| {
-                        if (c.lo > c.hi) break :jt;
-                        if (c.lo < min_lo) min_lo = c.lo;
-                        if (c.hi > max_hi) max_hi = c.hi;
-                        const tgt = succs[c.succ_idx].target;
-                        if (tgt != default_bb and distinct_targets < seen_targets.len) {
-                            var found = false;
-                            for (seen_targets[0..distinct_targets]) |st| {
-                                if (st == tgt) {
-                                    found = true;
-                                    break;
-                                }
-                            }
-                            if (!found) {
-                                seen_targets[distinct_targets] = tgt;
-                                distinct_targets += 1;
-                            }
-                        }
-                    }
-                    if (distinct_targets < 5) break :jt;
-                    if (min_lo > std.math.maxInt(i32)) break :jt;
-                    const span: u64 = max_hi - min_lo;
-                    if (span >= 512) break :jt;
-                    const table_len: usize = @intCast(span + 1);
-                    if (distinct_targets * 12 < table_len) break :jt;
+                // Compact 4-byte PC-relative jump table (`movsxd r10, [base + r10*4 + disp]; add r10, base; jmp r10`):
+                // halves `.text` table footprint vs 8-byte absolute pointers, emits zero linker relocations
+                // (safe across ELF/MachO/COFF and PIC/PIE), and pairs with `mach_licm`-hoisted `lea_table_base`.
+                if (self.allow_jump_table and regs.len >= 2 and regs[1] != xtarget.gp.r10) jt: {
+                    const meta = isel.shouldUseJumpTable(cases, succs, default_bb, tbl.byte_size) orelse break :jt;
+                    const min_lo = meta.min_lo;
+                    const table_len = meta.table_len;
+                    const base_pr = regs[1];
+                    const base_reg = xtarget.gpReg64(base_pr);
 
                     const table_start = self.table.items.len;
-                    const disp_bytes: u64 = @as(u64, table_start) * 8;
+                    const disp_bytes: u64 = @as(u64, table_start) * 4;
                     if (disp_bytes > std.math.maxInt(i32)) break :jt;
 
                     // Zero-extend `val_pr` into reserved scratch `r10`.
@@ -2672,15 +2653,17 @@ const Emitter = struct {
                         }
                     }
 
-                    try self.asmM(.{ ._mp, .j }, .{
-                        .base = .table,
+                    try self.asmRM(.{ ._d, .movsx }, .r10, .{
+                        .base = .{ .reg = base_reg },
                         .mod = .{ .rm = .{
-                            .size = .qword,
+                            .size = .dword,
                             .index = .r10,
-                            .scale = .@"8",
+                            .scale = .@"4",
                             .disp = @intCast(disp_bytes),
                         } },
                     });
+                    try self.asmRR(.{ ._, .add }, .r10, base_reg);
+                    try self.asmR(.{ ._mp, .j }, .r10);
                     return;
                 }
 
@@ -3700,5 +3683,28 @@ test "emit_mir: br_table jump-table heuristic rejects few-target ranges and keep
         var emit_res = try emitMir(gpa, &f, &isel_res, &alloc, false, true, false, true);
         defer emit_res.mir.deinit(gpa);
         try testing.expectEqual(@as(usize, 6), emit_res.mir.table.len);
+        try testing.expect(emit_res.mir.table_rel32);
+        // Verify compact 4-byte PC-relative dispatch: `lea [rip_table], base`,
+        // `movsxd r10, [base + r10*4]`, `add r10, base`, `jmp r10`.
+        var saw_lea_rip_table = false;
+        var saw_movsxd_scale4 = false;
+        var saw_jmp_r10 = false;
+        const tags = emit_res.mir.instructions.items(.tag);
+        const ops_arr = emit_res.mir.instructions.items(.ops);
+        const data_arr = emit_res.mir.instructions.items(.data);
+        for (0..tags.len) |mi| {
+            if (tags[mi] == .lea and ops_arr[mi] == .rm) {
+                const mem = emit_res.mir.resolveMemoryExtra(data_arr[mi].rx.payload);
+                if (mem.info.base == .rip_table) saw_lea_rip_table = true;
+            } else if (tags[mi] == .movsx and ops_arr[mi] == .rm) {
+                const mem = emit_res.mir.resolveMemoryExtra(data_arr[mi].rx.payload);
+                if (mem.info.scale == .@"4" and mem.info.index == .r10) saw_movsxd_scale4 = true;
+            } else if (tags[mi] == .j and ops_arr[mi] == .r and data_arr[mi].r.r1 == .r10) {
+                saw_jmp_r10 = true;
+            }
+        }
+        try testing.expect(saw_lea_rip_table);
+        try testing.expect(saw_movsxd_scale4);
+        try testing.expect(saw_jmp_r10);
     }
 }

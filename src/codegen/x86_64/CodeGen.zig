@@ -180107,7 +180107,7 @@ fn genSetMem(
         .none => .{ .immediate = @bitCast(@as(i64, disp)) },
         .reg => |base_reg| .{ .register_offset = .{ .reg = base_reg, .off = disp } },
         .frame => |base_frame_index| .{ .lea_frame = .{ .index = base_frame_index, .off = disp } },
-        .table, .rip_inst, .lazy_sym => unreachable,
+        .table, .rip_table, .rip_inst, .lazy_sym => unreachable,
         .nav => |nav| {
             // hack around linker relocation bugs
             const addr_reg = try cg.copyToTmpRegister(.usize, .{ .lea_nav = nav });
@@ -180235,7 +180235,7 @@ fn genSetMem(
                     .index = frame_index,
                     .off = disp,
                 }).compare(.gte, src_align),
-                .table, .rip_inst, .lazy_sym, .extern_func => unreachable,
+                .table, .rip_table, .rip_inst, .lazy_sym, .extern_func => unreachable,
                 .nav => |nav| ip.getNav(nav).resolved.?.@"align".compare(.gte, src_align),
                 .uav => |uav| Type.fromInterned(uav.orig_ty).ptrAlignment(zcu).compare(.gte, src_align),
             })).write(cg, .{
@@ -180675,7 +180675,7 @@ fn atomicOp(
     const mem_lock = switch (ptr_mem.base) {
         .none, .frame, .nav, .uav => null,
         .reg => |reg| self.register_manager.lockReg(reg),
-        .table, .rip_inst, .lazy_sym, .extern_func => unreachable,
+        .table, .rip_table, .rip_inst, .lazy_sym, .extern_func => unreachable,
     };
     defer if (mem_lock) |lock| self.register_manager.unlockReg(lock);
 

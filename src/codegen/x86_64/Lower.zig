@@ -396,7 +396,7 @@ fn mem(lower: *Lower, op_index: InstOpIndex, payload: u32) Memory {
     switch (m) {
         .sib => |*sib| switch (sib.base) {
             .none, .reg, .frame => {},
-            .table => sib.disp = lower.reloc(op_index, .table, sib.disp).signed,
+            .table, .rip_table => sib.disp = lower.reloc(op_index, .table, sib.disp).signed,
             .rip_inst => |inst_index| sib.disp = lower.reloc(op_index, .{ .inst = inst_index }, sib.disp).signed,
             .nav => |nav| sib.disp = lower.reloc(op_index, .{ .nav = nav }, sib.disp).signed,
             .uav => |uav| sib.disp = lower.reloc(op_index, .{ .uav = uav }, sib.disp).signed,

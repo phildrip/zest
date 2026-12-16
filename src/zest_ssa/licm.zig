@@ -3197,3 +3197,534 @@ pub fn sinkPureInsts(gpa: Allocator, func: *Func, cfg: *const Cfg) Allocator.Err
     }
     return total_sunk;
 }
+
+/// Returns true iff `inst` is safe to duplicate from a loop header into both the
+/// loop preheader and the loop latch during bottom-tested loop rotation.
+/// Pure ops and non-volatile/non-atomic loads are safe because the rotated guard
+/// executes on the exact same dynamic paths as the original header test (preheader
+/// before iteration 0; latch before iteration k+1), never hoisting a load past a
+/// dominating bounds check.
+fn isSafeToDuplicateInHeader(inst: *const Inst) bool {
+    return switch (inst.op) {
+        .iconst,
+        .fconst,
+        .vzero,
+        .undef,
+        .stack_addr,
+        .sym_addr,
+        .arg_addr,
+        .neg,
+        .bit_not,
+        .clz,
+        .ctz,
+        .popcnt,
+        .bswap,
+        .fneg,
+        .fabs,
+        .fsqrt,
+        .zext,
+        .sext,
+        .trunc,
+        .bitcast,
+        .int_to_float_s,
+        .int_to_float_u,
+        .float_to_int_s,
+        .float_to_int_u,
+        .float_cast,
+        .ptr_to_int,
+        .int_to_ptr,
+        .add,
+        .sub,
+        .mul,
+        .mul_hi_u,
+        .mul_hi_s,
+        .bit_and,
+        .bit_or,
+        .bit_xor,
+        .shl,
+        .shr_u,
+        .shr_s,
+        .rotl,
+        .rotr,
+        .ptr_add,
+        .fadd,
+        .fsub,
+        .fmul,
+        .fdiv,
+        .fmin,
+        .fmax,
+        .icmp,
+        .fcmp,
+        .select,
+        .fma,
+        => true,
+        .load => !inst.data.load.flags.is_volatile and !inst.data.load.flags.is_atomic,
+        else => false,
+    };
+}
+
+fn lookupSmallMap(keys: []const InstId, vals: []const InstId, id: InstId) InstId {
+    for (keys, vals) |k, v| {
+        if (k == id) return v;
+    }
+    return id;
+}
+
+/// Clones `hdr`'s non-terminator instructions and terminating `br_if` into `dst`
+/// (replacing `dst`'s terminating `jmp hdr(edge_args)`).
+///
+/// Maps `hdr`'s block parameters to `edge_args`, appends cloned instructions to `dst`,
+/// and builds the rotated `Body` and `Exit` argument lists (original edge args plus
+/// any header-defined values promoted to `Body`/`Exit` block params).
+fn cloneHeaderTestInto(
+    gpa: Allocator,
+    func: *Func,
+    dst: BlockId,
+    hdr_params: []const InstId,
+    hdr_non_term: []const InstId,
+    hdr_cond: InstId,
+    body_bb: BlockId,
+    exit_bb: BlockId,
+    body_is_then: bool,
+    orig_body_args: []const InstId,
+    orig_exit_args: []const InstId,
+    edge_args: []const InstId,
+    hdr_defs: []const InstId,
+    needs_body_param: []const bool,
+    needs_exit_param: []const bool,
+    tmp_body_args: *std.ArrayListUnmanaged(InstId),
+    tmp_exit_args: *std.ArrayListUnmanaged(InstId),
+) Allocator.Error!void {
+    assert(hdr_params.len == edge_args.len);
+    var map_keys: [32]InstId = undefined;
+    var map_vals: [32]InstId = undefined;
+    var map_len: usize = 0;
+
+    for (hdr_params, edge_args) |pid, arg| {
+        map_keys[map_len] = pid;
+        map_vals[map_len] = arg;
+        map_len += 1;
+    }
+
+    // Remove `dst`'s terminating `jmp hdr(...)`.
+    const old_jmp_id = func.blockPtr(dst).insts.pop().?;
+    func.instPtr(old_jmp_id).block = .none;
+
+    // Clone each header instruction into `dst` with remapped operands.
+    for (hdr_non_term) |hid| {
+        const orig = func.instConst(hid).*;
+        var data = orig.data;
+        switch (orig.op) {
+            .iconst, .fconst, .vzero, .undef, .stack_addr, .sym_addr, .arg_addr => {},
+            .neg,
+            .bit_not,
+            .clz,
+            .ctz,
+            .popcnt,
+            .bswap,
+            .fneg,
+            .fabs,
+            .fsqrt,
+            .zext,
+            .sext,
+            .trunc,
+            .bitcast,
+            .int_to_float_s,
+            .int_to_float_u,
+            .float_to_int_s,
+            .float_to_int_u,
+            .float_cast,
+            .ptr_to_int,
+            .int_to_ptr,
+            => {
+                data.un.a = lookupSmallMap(map_keys[0..map_len], map_vals[0..map_len], data.un.a);
+            },
+            .add,
+            .sub,
+            .mul,
+            .mul_hi_u,
+            .mul_hi_s,
+            .bit_and,
+            .bit_or,
+            .bit_xor,
+            .shl,
+            .shr_u,
+            .shr_s,
+            .rotl,
+            .rotr,
+            .ptr_add,
+            .fadd,
+            .fsub,
+            .fmul,
+            .fdiv,
+            .fmin,
+            .fmax,
+            => {
+                data.bin.a = lookupSmallMap(map_keys[0..map_len], map_vals[0..map_len], data.bin.a);
+                data.bin.b = lookupSmallMap(map_keys[0..map_len], map_vals[0..map_len], data.bin.b);
+            },
+            .icmp => {
+                data.icmp.a = lookupSmallMap(map_keys[0..map_len], map_vals[0..map_len], data.icmp.a);
+                data.icmp.b = lookupSmallMap(map_keys[0..map_len], map_vals[0..map_len], data.icmp.b);
+            },
+            .fcmp => {
+                data.fcmp.a = lookupSmallMap(map_keys[0..map_len], map_vals[0..map_len], data.fcmp.a);
+                data.fcmp.b = lookupSmallMap(map_keys[0..map_len], map_vals[0..map_len], data.fcmp.b);
+            },
+            .select => {
+                data.select.cond = lookupSmallMap(map_keys[0..map_len], map_vals[0..map_len], data.select.cond);
+                data.select.t = lookupSmallMap(map_keys[0..map_len], map_vals[0..map_len], data.select.t);
+                data.select.f = lookupSmallMap(map_keys[0..map_len], map_vals[0..map_len], data.select.f);
+            },
+            .fma => {
+                data.fma.a = lookupSmallMap(map_keys[0..map_len], map_vals[0..map_len], data.fma.a);
+                data.fma.b = lookupSmallMap(map_keys[0..map_len], map_vals[0..map_len], data.fma.b);
+                data.fma.c = lookupSmallMap(map_keys[0..map_len], map_vals[0..map_len], data.fma.c);
+            },
+            .load => {
+                data.load.ptr = lookupSmallMap(map_keys[0..map_len], map_vals[0..map_len], data.load.ptr);
+            },
+            else => unreachable,
+        }
+        const new_id = try func.appendInst(gpa, dst, orig.op, orig.ty, data);
+        map_keys[map_len] = hid;
+        map_vals[map_len] = new_id;
+        map_len += 1;
+    }
+
+    tmp_body_args.clearRetainingCapacity();
+    for (orig_body_args) |a| {
+        try tmp_body_args.append(gpa, lookupSmallMap(map_keys[0..map_len], map_vals[0..map_len], a));
+    }
+    for (hdr_defs, 0..) |def_id, di| {
+        if (needs_body_param[di]) {
+            try tmp_body_args.append(gpa, lookupSmallMap(map_keys[0..map_len], map_vals[0..map_len], def_id));
+        }
+    }
+
+    tmp_exit_args.clearRetainingCapacity();
+    for (orig_exit_args) |a| {
+        try tmp_exit_args.append(gpa, lookupSmallMap(map_keys[0..map_len], map_vals[0..map_len], a));
+    }
+    for (hdr_defs, 0..) |def_id, di| {
+        if (needs_exit_param[di]) {
+            try tmp_exit_args.append(gpa, lookupSmallMap(map_keys[0..map_len], map_vals[0..map_len], def_id));
+        }
+    }
+
+    const mapped_cond = lookupSmallMap(map_keys[0..map_len], map_vals[0..map_len], hdr_cond);
+    if (body_is_then) {
+        _ = try func.addBrIf(gpa, dst, mapped_cond, body_bb, tmp_body_args.items, exit_bb, tmp_exit_args.items);
+    } else {
+        _ = try func.addBrIf(gpa, dst, mapped_cond, exit_bb, tmp_exit_args.items, body_bb, tmp_body_args.items);
+    }
+}
+
+/// Bottom-tested Loop Rotation pass (run after `licm` and `vec_loop`, before `sinkPureInsts`).
+///
+/// Transforms top-tested single-latch natural loops (`cmp; jcc exit; body; jmp header`)
+/// into bottom-tested loops (`preheader guard -> body; cmp; jcc body`) with a single
+/// conditional backedge and zero unconditional `jmp` inside the loop.
+///
+/// Safety invariants:
+/// - Only rotates single-latch natural loops with a dedicated single preheader `P -> H`,
+///   a small header (`<= 8` non-terminator insts, total header defs `<= 32`), and a
+///   single-predecessor loop body `Body`.
+/// - Only duplicates pure ops and non-volatile/non-atomic loads (`isSafeToDuplicateInHeader`).
+/// - Preserves strict SSA dominance: header-defined values used inside `L \ {H}` or
+///   blocks dominated by `Body` become block parameters of `Body`; values used in blocks
+///   dominated by a single-pred `Exit` become block parameters of `Exit`. Any other
+///   escaping header use causes the loop to be skipped cleanly.
+pub fn rotateLoops(gpa: Allocator, func: *Func, cfg_ptr: *Cfg) Allocator.Error!u32 {
+    var total_rotated: u32 = 0;
+
+    var init_args_buf: std.ArrayListUnmanaged(InstId) = .empty;
+    defer init_args_buf.deinit(gpa);
+    var next_args_buf: std.ArrayListUnmanaged(InstId) = .empty;
+    defer next_args_buf.deinit(gpa);
+    var orig_body_args_buf: std.ArrayListUnmanaged(InstId) = .empty;
+    defer orig_body_args_buf.deinit(gpa);
+    var orig_exit_args_buf: std.ArrayListUnmanaged(InstId) = .empty;
+    defer orig_exit_args_buf.deinit(gpa);
+    var hdr_params_buf: std.ArrayListUnmanaged(InstId) = .empty;
+    defer hdr_params_buf.deinit(gpa);
+    var hdr_insts_buf: std.ArrayListUnmanaged(InstId) = .empty;
+    defer hdr_insts_buf.deinit(gpa);
+    var tmp_body_args: std.ArrayListUnmanaged(InstId) = .empty;
+    defer tmp_body_args.deinit(gpa);
+    var tmp_exit_args: std.ArrayListUnmanaged(InstId) = .empty;
+    defer tmp_exit_args.deinit(gpa);
+
+    var round: usize = 0;
+    while (round < 8) : (round += 1) {
+        const cfg = cfg_ptr;
+        if (cfg.is_irreducible or cfg.loops.len == 0) break;
+
+        const num_blocks = func.blocks.items.len;
+        const touched = try gpa.alloc(bool, num_blocks);
+        defer gpa.free(touched);
+        @memset(touched, false);
+
+        const in_loop = try gpa.alloc(bool, num_blocks);
+        defer gpa.free(in_loop);
+
+        var round_rotated: u32 = 0;
+        for (cfg.loops, 0..) |loop, li| {
+            const lid = cfg_mod.LoopId.fromIndex(@intCast(li));
+            const hdr = loop.header;
+            if (hdr.index() == 0) continue;
+            if (touched[hdr.index()]) continue;
+            // Require `hdr` to have exactly 2 predecessors (`pre_bb` and `latch`)
+            // so detaching `hdr` after cloning into `pre_bb` and `latch` never leaves
+            // any third incoming edge dangling.
+            if (cfg.preds(hdr).len != 2) continue;
+
+            const latches = cfg.loopLatches(lid);
+            if (latches.len != 1) continue;
+            const latch = latches[0];
+            if (latch == hdr or touched[latch.index()]) continue;
+
+            const latch_tid = func.blockConst(latch).terminator() orelse continue;
+            const latch_term = func.instConst(latch_tid);
+            if (latch_term.op != .jmp or latch_term.data.jmp.target != hdr) continue;
+
+            // Mark blocks belonging to this loop.
+            @memset(in_loop, false);
+            for (cfg.loopBlocks(lid)) |lb| in_loop[lb.index()] = true;
+
+            // Find dedicated single outside preheader `P` ending in `jmp hdr(...)`.
+            var pre_bb: BlockId = .none;
+            var ext_preds: usize = 0;
+            for (cfg.preds(hdr)) |p| {
+                if (!in_loop[p.index()]) {
+                    ext_preds += 1;
+                    pre_bb = p;
+                }
+            }
+            if (ext_preds != 1 or pre_bb == .none or touched[pre_bb.index()]) continue;
+            const pre_tid = func.blockConst(pre_bb).terminator() orelse continue;
+            const pre_term = func.instConst(pre_tid);
+            if (pre_term.op != .jmp or pre_term.data.jmp.target != hdr) continue;
+
+            // Inspect header terminator: must be `br_if` with 1 in-loop target (`Body`)
+            // and 1 out-of-loop target (`Exit`).
+            const hdr_blk = func.blockConst(hdr);
+            if (hdr_blk.insts.items.len == 0) continue;
+            const n_non_term = hdr_blk.insts.items.len - 1;
+            if (n_non_term > 8) continue;
+            const total_hdr_defs = hdr_blk.params.items.len + n_non_term;
+            if (total_hdr_defs > 32) continue;
+
+            const hdr_tid = hdr_blk.insts.items[n_non_term];
+            const hdr_term = func.instConst(hdr_tid);
+            if (hdr_term.op != .br_if) continue;
+
+            const br = func.getBrIf(hdr_term.data.br_if.payload);
+            const then_in = in_loop[br.then_bb.index()];
+            const else_in = in_loop[br.else_bb.index()];
+            if (then_in == else_in) continue;
+
+            const body_is_then = then_in;
+            const body_bb = if (body_is_then) br.then_bb else br.else_bb;
+            const exit_bb = if (body_is_then) br.else_bb else br.then_bb;
+            if (body_bb == hdr or exit_bb == hdr or body_bb == exit_bb) continue;
+            if (touched[body_bb.index()] or touched[exit_bb.index()]) continue;
+            // `Body` becomes the new loop header; require single entry from `H`.
+            if (cfg.preds(body_bb).len != 1) continue;
+
+            // Verify every header non-terminator instruction is safe to duplicate.
+            var safe_hdr = true;
+            for (hdr_blk.insts.items[0..n_non_term]) |hid| {
+                if (!isSafeToDuplicateInHeader(func.instConst(hid))) {
+                    safe_hdr = false;
+                    break;
+                }
+            }
+            if (!safe_hdr) continue;
+
+            // Collect all header-defined SSA values (`params` + `non_term insts`).
+            var hdr_defs: [32]InstId = undefined;
+            for (hdr_blk.params.items, 0..) |pid, pi| hdr_defs[pi] = pid;
+            for (hdr_blk.insts.items[0..n_non_term], 0..) |hid, hi| {
+                hdr_defs[hdr_blk.params.items.len + hi] = hid;
+            }
+            const defs_slice = hdr_defs[0..total_hdr_defs];
+
+            // Classify uses of header-defined values in all reachable blocks `u != hdr`.
+            var needs_body_param: [32]bool = @splat(false);
+            var needs_exit_param: [32]bool = @splat(false);
+            const exit_single_pred = cfg.preds(exit_bb).len == 1;
+            var escape_ok = true;
+
+            const EscapeScanner = struct {
+                defs: []const InstId,
+                in_body_dom: bool,
+                in_exit_dom: bool,
+                needs_body: *[32]bool,
+                needs_exit: *[32]bool,
+                ok: *bool,
+                fn visit(s: *@This(), ref: InstId) error{}!void {
+                    for (s.defs, 0..) |d, di| {
+                        if (ref == d) {
+                            if (s.in_body_dom) {
+                                s.needs_body[di] = true;
+                            } else if (s.in_exit_dom) {
+                                s.needs_exit[di] = true;
+                            } else {
+                                s.ok.* = false;
+                            }
+                            return;
+                        }
+                    }
+                }
+            };
+
+            for (cfg.rpo) |u| {
+                if (u == hdr) continue;
+                const in_body_dom = in_loop[u.index()] or cfg.dominates(body_bb, u);
+                const in_exit_dom = !in_body_dom and exit_single_pred and cfg.dominates(exit_bb, u);
+                var scanner: EscapeScanner = .{
+                    .defs = defs_slice,
+                    .in_body_dom = in_body_dom,
+                    .in_exit_dom = in_exit_dom,
+                    .needs_body = &needs_body_param,
+                    .needs_exit = &needs_exit_param,
+                    .ok = &escape_ok,
+                };
+                for (func.blockConst(u).insts.items) |iid| {
+                    func.forEachOperand(func.instConst(iid), &scanner, error{}, EscapeScanner.visit) catch unreachable;
+                    if (!escape_ok) break;
+                }
+                if (!escape_ok) break;
+            }
+            if (!escape_ok) continue;
+
+            // Sanity-check incoming jump arities.
+            const pre_args = func.extraInsts(pre_term.data.jmp.args);
+            const latch_args = func.extraInsts(latch_term.data.jmp.args);
+            if (pre_args.len != hdr_blk.params.items.len or latch_args.len != hdr_blk.params.items.len) continue;
+
+            // Copy header lists and edge arg slices before mutating `func.insts` / `func.extra`.
+            hdr_params_buf.clearRetainingCapacity();
+            try hdr_params_buf.appendSlice(gpa, hdr_blk.params.items);
+            hdr_insts_buf.clearRetainingCapacity();
+            try hdr_insts_buf.appendSlice(gpa, hdr_blk.insts.items[0..n_non_term]);
+            init_args_buf.clearRetainingCapacity();
+            try init_args_buf.appendSlice(gpa, pre_args);
+            orig_body_args_buf.clearRetainingCapacity();
+            try orig_body_args_buf.appendSlice(gpa, func.extraInsts(if (body_is_then) br.then_args else br.else_args));
+            orig_exit_args_buf.clearRetainingCapacity();
+            try orig_exit_args_buf.appendSlice(gpa, func.extraInsts(if (body_is_then) br.else_args else br.then_args));
+            const hdr_cond = hdr_term.data.br_if.cond;
+
+            // Add promoted block parameters to `Body` and `Exit` and rewrite dominated uses.
+            var body_param_ids: [32]InstId = @splat(.none);
+            var exit_param_ids: [32]InstId = @splat(.none);
+            var any_body_rewrites = false;
+            var any_exit_rewrites = false;
+            for (defs_slice, 0..) |def_id, di| {
+                const ty = func.instConst(def_id).ty;
+                if (needs_body_param[di]) {
+                    body_param_ids[di] = try func.addBlockParam(gpa, body_bb, ty);
+                    any_body_rewrites = true;
+                }
+                if (needs_exit_param[di]) {
+                    exit_param_ids[di] = try func.addBlockParam(gpa, exit_bb, ty);
+                    any_exit_rewrites = true;
+                }
+            }
+
+            if (any_body_rewrites or any_exit_rewrites) {
+                const body_repl = try gpa.alloc(InstId, func.insts.items.len);
+                defer gpa.free(body_repl);
+                @memset(body_repl, .none);
+                const exit_repl = try gpa.alloc(InstId, func.insts.items.len);
+                defer gpa.free(exit_repl);
+                @memset(exit_repl, .none);
+                for (defs_slice, 0..) |def_id, di| {
+                    if (body_param_ids[di] != .none) body_repl[def_id.index()] = body_param_ids[di];
+                    if (exit_param_ids[di] != .none) exit_repl[def_id.index()] = exit_param_ids[di];
+                }
+                for (cfg.rpo) |u| {
+                    if (u == hdr) continue;
+                    const in_body_dom = in_loop[u.index()] or cfg.dominates(body_bb, u);
+                    if (in_body_dom and any_body_rewrites) {
+                        for (func.blockConst(u).insts.items) |iid| {
+                            simplify_cfg.rewriteOperands(func, iid, body_repl);
+                        }
+                    } else if (!in_body_dom and exit_single_pred and cfg.dominates(exit_bb, u) and any_exit_rewrites) {
+                        for (func.blockConst(u).insts.items) |iid| {
+                            simplify_cfg.rewriteOperands(func, iid, exit_repl);
+                        }
+                    }
+                }
+            }
+
+            // Read `latch`'s `next_args` AFTER rewriting `L \ {H}` so any header-def
+            // forwarded by `latch` now references `Body`'s new block parameter.
+            next_args_buf.clearRetainingCapacity();
+            try next_args_buf.appendSlice(gpa, func.extraInsts(func.instConst(latch_tid).data.jmp.args));
+
+            // Clone header test into preheader `P` (entry guard) and `Latch` (bottom-tested backedge).
+            try cloneHeaderTestInto(
+                gpa,
+                func,
+                pre_bb,
+                hdr_params_buf.items,
+                hdr_insts_buf.items,
+                hdr_cond,
+                body_bb,
+                exit_bb,
+                body_is_then,
+                orig_body_args_buf.items,
+                orig_exit_args_buf.items,
+                init_args_buf.items,
+                defs_slice,
+                needs_body_param[0..total_hdr_defs],
+                needs_exit_param[0..total_hdr_defs],
+                &tmp_body_args,
+                &tmp_exit_args,
+            );
+            try cloneHeaderTestInto(
+                gpa,
+                func,
+                latch,
+                hdr_params_buf.items,
+                hdr_insts_buf.items,
+                hdr_cond,
+                body_bb,
+                exit_bb,
+                body_is_then,
+                orig_body_args_buf.items,
+                orig_exit_args_buf.items,
+                next_args_buf.items,
+                defs_slice,
+                needs_body_param[0..total_hdr_defs],
+                needs_exit_param[0..total_hdr_defs],
+                &tmp_body_args,
+                &tmp_exit_args,
+            );
+
+            // Detach the now-dead original header `H` (compacted by `simplify_cfg`).
+            for (func.blockConst(hdr).insts.items) |iid| func.instPtr(iid).block = .none;
+            for (func.blockConst(hdr).params.items) |pid| func.instPtr(pid).block = .none;
+            func.blockPtr(hdr).insts.clearRetainingCapacity();
+            func.blockPtr(hdr).params.clearRetainingCapacity();
+
+            touched[pre_bb.index()] = true;
+            touched[hdr.index()] = true;
+            touched[body_bb.index()] = true;
+            touched[latch.index()] = true;
+            touched[exit_bb.index()] = true;
+            round_rotated += 1;
+        }
+
+        total_rotated += round_rotated;
+        if (round_rotated == 0) break;
+
+        cfg_ptr.deinit(gpa);
+        cfg_ptr.* = try Cfg.compute(gpa, func);
+    }
+
+    return total_rotated;
+}

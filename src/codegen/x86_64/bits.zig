@@ -752,6 +752,7 @@ pub const Memory = struct {
         reg: Register,
         frame: FrameIndex,
         table,
+        rip_table,
         rip_inst: Mir.Inst.Index,
         nav: InternPool.Nav.Index,
         uav: InternPool.Key.Ptr.BaseAddr.Uav,

@@ -984,7 +984,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                                         loc_buf[0] = switch (mem.base()) {
                                             .none => .{ .constu = 0 },
                                             .reg => |reg| .{ .breg = reg.dwarfNum() },
-                                            .frame, .table, .rip_inst => unreachable,
+                                            .frame, .table, .rip_table, .rip_inst => unreachable,
                                             .nav => |nav| @unionInit(
                                                 DwarfLoc,
                                                 addr_loc,
@@ -1081,46 +1081,71 @@ pub fn emitMir(emit: *Emit) Error!void {
         }
     }
     if (emit.lower.mir.table.len > 0) {
-        const ptr_size = @divExact(emit.lower.target.ptrBitWidth(), 8);
-        var table_offset = std.mem.alignForward(u32, @intCast(emit.w.end), ptr_size);
-        if (emit.bin_file.cast(.elf)) |elf_file| {
-            const zo = elf_file.zigObjectPtr().?;
-            const atom = zo.symbol(@backingInt(emit.atom_id)).atom(elf_file).?;
-
-            for (emit.table_relocs.items) |table_reloc| try atom.addReloc(gpa, .{
-                .r_offset = table_reloc.source_offset,
-                .r_info = @as(u64, @backingInt(emit.atom_id)) << 32 | @backingInt(std.elf.R_X86_64.@"32S"),
-                .r_addend = @as(i64, table_offset) + table_reloc.target_offset,
-            }, zo);
-            for (emit.lower.mir.table) |entry| {
-                try atom.addReloc(gpa, .{
-                    .r_offset = table_offset,
-                    .r_info = @as(u64, @backingInt(emit.atom_id)) << 32 | @backingInt(std.elf.R_X86_64.@"64"),
-                    .r_addend = emit.code_offset_mapping.items[entry],
-                }, zo);
-                table_offset += ptr_size;
-            }
+        if (emit.lower.mir.table_rel32) {
+            // Compact 4-byte PC-relative jump table (`entry = target_off - table_off`):
+            // halves `.text` footprint vs 8-byte absolute entries and requires zero external
+            // linker relocations, making it safe across ELF/elf2/MachO/COFF and PIC/PIE.
+            const table_offset = std.mem.alignForward(u32, @intCast(emit.w.end), 4);
             try emit.w.splatByteAll(0, table_offset - emit.w.end);
-        } else if (emit.bin_file.cast(.elf2)) |elf| {
-            for (emit.table_relocs.items) |table_reloc| try elf.addReloc(
-                emit.atom_id,
-                table_reloc.source_offset,
-                elf.symbolForAtom(emit.atom_id),
-                @as(i64, table_offset) + table_reloc.target_offset,
-                .{ .X86_64 = .@"32S" },
-            );
-            for (emit.lower.mir.table) |entry| {
-                try elf.addReloc(
-                    emit.atom_id,
-                    table_offset,
-                    elf.symbolForAtom(emit.atom_id),
-                    emit.code_offset_mapping.items[entry],
-                    .{ .X86_64 = .@"64" },
+            const inst_bytes = emit.w.buffered();
+            for (emit.table_relocs.items) |table_reloc| {
+                const disp = (@as(i64, table_offset) + table_reloc.target_offset) -
+                    @as(i64, table_reloc.source_offset + 4);
+                std.mem.writeInt(
+                    i32,
+                    inst_bytes[table_reloc.source_offset..][0..4],
+                    @intCast(disp),
+                    .little,
                 );
-                table_offset += ptr_size;
             }
-            try emit.w.splatByteAll(0, table_offset - emit.w.end);
-        } else unreachable;
+            for (emit.lower.mir.table) |entry| {
+                const rel = @as(i64, emit.code_offset_mapping.items[entry]) - @as(i64, table_offset);
+                var buf: [4]u8 = undefined;
+                std.mem.writeInt(i32, &buf, @intCast(rel), .little);
+                emit.w.writeAll(&buf) catch return error.OutOfMemory;
+            }
+        } else {
+            const ptr_size = @divExact(emit.lower.target.ptrBitWidth(), 8);
+            var table_offset = std.mem.alignForward(u32, @intCast(emit.w.end), ptr_size);
+            if (emit.bin_file.cast(.elf)) |elf_file| {
+                const zo = elf_file.zigObjectPtr().?;
+                const atom = zo.symbol(@backingInt(emit.atom_id)).atom(elf_file).?;
+
+                for (emit.table_relocs.items) |table_reloc| try atom.addReloc(gpa, .{
+                    .r_offset = table_reloc.source_offset,
+                    .r_info = @as(u64, @backingInt(emit.atom_id)) << 32 | @backingInt(std.elf.R_X86_64.@"32S"),
+                    .r_addend = @as(i64, table_offset) + table_reloc.target_offset,
+                }, zo);
+                for (emit.lower.mir.table) |entry| {
+                    try atom.addReloc(gpa, .{
+                        .r_offset = table_offset,
+                        .r_info = @as(u64, @backingInt(emit.atom_id)) << 32 | @backingInt(std.elf.R_X86_64.@"64"),
+                        .r_addend = emit.code_offset_mapping.items[entry],
+                    }, zo);
+                    table_offset += ptr_size;
+                }
+                try emit.w.splatByteAll(0, table_offset - emit.w.end);
+            } else if (emit.bin_file.cast(.elf2)) |elf| {
+                for (emit.table_relocs.items) |table_reloc| try elf.addReloc(
+                    emit.atom_id,
+                    table_reloc.source_offset,
+                    elf.symbolForAtom(emit.atom_id),
+                    @as(i64, table_offset) + table_reloc.target_offset,
+                    .{ .X86_64 = .@"32S" },
+                );
+                for (emit.lower.mir.table) |entry| {
+                    try elf.addReloc(
+                        emit.atom_id,
+                        table_offset,
+                        elf.symbolForAtom(emit.atom_id),
+                        emit.code_offset_mapping.items[entry],
+                        .{ .X86_64 = .@"64" },
+                    );
+                    table_offset += ptr_size;
+                }
+                try emit.w.splatByteAll(0, table_offset - emit.w.end);
+            } else unreachable;
+        }
     }
 }
 

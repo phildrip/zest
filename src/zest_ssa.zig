@@ -154,7 +154,9 @@ pub fn tryGenerateX86_64(
         .has_fma = target_res.cpu.has(.x86, .fma),
         .needs_stack_probe = target_res.os.tag == .windows,
     };
-    const allow_jump_table = !mod.pic and target_res.ofmt == .elf;
+    // 4-byte PC-relative jump tables resolve intra-function with zero linker relocations,
+    // so they are safe on ELF/elf2/MachO/COFF and both PIC and non-PIC builds.
+    const allow_jump_table = true;
 
     // Content-addressed per-function BLAKE3 cache: skips all middle-end passes, isel,
     // regalloc, and emit_mir on warm hits while re-materializing current Nav/UAV IDs.
@@ -337,6 +339,15 @@ pub fn tryGenerateX86_64(
         _ = scfg_v;
         ssa_cfg.deinit(gpa);
         ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
+    }
+
+    if (try licm.rotateLoops(gpa, &ssa_func, &ssa_cfg) > 0) {
+        post_licm_changed = true;
+        const scfg_rot = try simplify_cfg.run(gpa, &ssa_func);
+        if (scfg_rot.changedAny()) {
+            ssa_cfg.deinit(gpa);
+            ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
+        }
     }
 
     const sunk_insts = try licm.sinkPureInsts(gpa, &ssa_func, &ssa_cfg);
@@ -797,7 +808,7 @@ fn x86MirToBlob(
             info._ = 0;
             extra[mx] = @bitCast(info);
             switch (info.base) {
-                .none, .table => {
+                .none, .table, .rip_table => {
                     extra[mx + 1] = 0;
                     if (info.mod == .rm) extra[mx + 3] = 0;
                 },
@@ -958,7 +969,7 @@ fn blobToX86Mir(
             switch (info.base) {
                 .nav => expected_mem_navs += 1,
                 .uav => expected_mem_uavs += 1,
-                .none, .table, .reg, .frame, .rip_inst => {},
+                .none, .table, .rip_table, .reg, .frame, .rip_inst => {},
                 .lazy_sym, .extern_func => {
                     insts.deinit(gpa);
                     return null;
@@ -1071,6 +1082,7 @@ fn blobToX86Mir(
         .string_bytes = &.{},
         .locals = &.{},
         .table = table,
+        .table_rel32 = table.len > 0,
         .frame_locs = .empty,
     };
 }
