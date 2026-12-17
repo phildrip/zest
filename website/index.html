@@ -47,47 +47,47 @@
 
   <main class="container">
     <section class="page-section">
-      <h2>Core <code>.zest</code> in 12 Lines</h2>
+      <h2>What Zest Looks Like</h2>
       <div class="code-block">
         <div class="code-block-header">
           <span>example.zest</span>
-          <span>zero lifetime annotations &middot; <code>.zig</code> files stay 100% compatible</span>
+          <span>no lifetime annotations &middot; existing <code>.zig</code> files work unchanged</span>
         </div>
         <pre><code>const std = @import("std");
 
 pub fn main() !void {
     const alloc = std.heap.page_allocator;
     var buf = try std.zest.OwnedSlice(u32).init(alloc, 8);
-    defer buf.deinit(alloc); // affine Owner: missing or double deinit is a compile error
+    defer buf.deinit(alloc); // owned memory: forgetting or double-freeing is a compile error
 
     for (buf.slice(), 0..) |*s, i| s.* = @intCast((i + 1) * 10);
     const parts = try std.zest.splitAt(u32, buf.slice(), 4);
-    parts.left[0] += parts.right[0]; // disjoint mutable Views proven at compile time
+    parts.left[0] += parts.right[0]; // compiler proves the two mutable halves never overlap
 
     var raw: [16]u8 = undefined;
-    var out = std.zest.OutSlice(u8).init(&amp;raw); // only initialized prefix is readable
+    var out = std.zest.OutSlice(u8).init(&amp;raw); // uninitialized bytes cannot be read until written
     try out.appendSlice("ZEST");
 }</code></pre>
       </div>
     </section>
 
     <section class="page-section">
-      <h2>Platform Status (<code>v0.1.0</code>)</h2>
+      <h2>Supported Platforms (<code>v0.1.0</code>)</h2>
       <ul class="platform-strip">
         <li class="platform-row">
           <span class="platform-target">Linux x86_64</span>
           <span class="badge badge-pass">Full</span>
-          <span class="platform-detail"><code>ZestSSA</code> ELF + AVX2, <code>std.zest.uring</code>, <code>pprof</code></span>
+          <span class="platform-detail">Native <code>ZestSSA</code> backend (ELF + AVX2), <code>io_uring</code> async I/O, <code>pprof</code> profiler</span>
         </li>
         <li class="platform-row">
           <span class="platform-target">Windows x86_64</span>
           <span class="badge badge-pass">Full</span>
-          <span class="platform-detail"><code>ZestSSA</code> Win64 COFF (10/10 bit-exact), <code>std.zest.iocp</code></span>
+          <span class="platform-detail">Native <code>ZestSSA</code> backend (Win64 COFF, 10/10 bit-exact), <code>IOCP</code> async I/O</span>
         </li>
         <li class="platform-row">
           <span class="platform-target">macOS aarch64</span>
           <span class="badge badge-pass">Full</span>
-          <span class="platform-detail"><code>ZestSSA</code> Mach-O (<code>x18</code> reserved, 9/9 scalar kernels), <code>kqueue</code></span>
+          <span class="platform-detail">Native <code>ZestSSA</code> backend (Mach-O, 9/9 scalar kernels), <code>kqueue</code> async I/O</span>
         </li>
       </ul>
     </section>
@@ -96,20 +96,20 @@ pub fn main() !void {
       <h2>Explore</h2>
       <div class="nav-cards">
         <a class="nav-card" href="safety.html">
-          <span class="nav-card-title">Safety &amp; Lean 4 <span class="nav-card-arrow">&rarr;</span></span>
-          <span class="nav-card-desc">3-universe type wall, 8/8 static catches, 50 Lean 4 proofs, and live WASM <code>SlotMap</code> visualizer.</span>
+          <span class="nav-card-title">Safety &amp; Proofs <span class="nav-card-arrow">&rarr;</span></span>
+          <span class="nav-card-desc">Memory safety without lifetime annotations, 8/8 bugs caught at compile time, 50 Lean 4 proofs, and a live browser demo.</span>
         </a>
         <a class="nav-card" href="benchmarks.html">
           <span class="nav-card-title">Benchmarks &amp; WASM <span class="nav-card-arrow">&rarr;</span></span>
-          <span class="nav-card-desc">Live Core <code>.zest</code> WASM micro-runner, <code>ZestSSA</code> vs LLVM numbers, Winnow 100%, and known gaps.</span>
+          <span class="nav-card-desc">Live WebAssembly demo, build and runtime speed vs LLVM, C/C++ translation results, and honest gaps.</span>
         </a>
         <a class="nav-card" href="changes.html">
           <span class="nav-card-title">Changes &amp; Roadmap <span class="nav-card-arrow">&rarr;</span></span>
-          <span class="nav-card-desc">Plain diff against Zig 0.17.1, current rough edges, and the <code>v0.1.0</code> &rarr; <code>v1.0</code> plan.</span>
+          <span class="nav-card-desc">What changed from Zig 0.17.1, what is still rough, and the plan from <code>v0.1.0</code> to <code>v1.0</code>.</span>
         </a>
         <a class="nav-card" href="install.html">
           <span class="nav-card-title">Install <span class="nav-card-arrow">&rarr;</span></span>
-          <span class="nav-card-desc">Prebuilt archives for Linux, macOS, and Windows, checksums, and zero-LLVM source builds.</span>
+          <span class="nav-card-desc">Prebuilt downloads for Linux, macOS, and Windows, checksums, and building from source without LLVM.</span>
         </a>
       </div>
     </section>

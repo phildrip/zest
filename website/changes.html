@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Changes vs Zig 0.17.1 &amp; Roadmap — Zest</title>
-  <meta name="description" content="Plain diff of Zest against upstream Zig 0.17.1, current rough edges, and the v0.1.0 to v1.0 roadmap.">
+  <meta name="description" content="What Zest changes from Zig 0.17.1, what is still rough, and the roadmap from v0.1.0 to v1.0.">
   <link rel="stylesheet" href="style.css">
   <script defer src="zest.js"></script>
 </head>
@@ -30,16 +30,16 @@
   <main class="container">
     <h1>Changes vs Zig 0.17.1 &amp; Roadmap</h1>
     <p class="lead">
-      Zest is a separate fork of Zig <code>0.17.1</code> (respecting upstream's policy against AI-assisted contributions) while keeping <code>builtin.zig_version == 0.17.1</code> for full package and ZLS compatibility.
+      Zest is an independent fork of Zig <code>0.17.1</code> (respecting upstream's policy against AI-assisted contributions). It keeps <code>builtin.zig_version == 0.17.1</code> so existing Zig packages and ZLS work out of the box.
     </p>
 
-    <h2>Diff Against Upstream Zig 0.17.1</h2>
+    <h2>What Changed From Zig 0.17.1</h2>
     <p>
-      Zest adds the 5-pass <code>-fzest</code> safety engine, the zero-LLVM <code>ZestSSA</code> backend, <code>std.zest</code>, Lean 4 proofs, the Winnow C/C++20 translator, and an ELF visibility fix (<code>111 &rarr; 14</code> <code>.dynsym</code> symbols).
+      Zest adds compile-time memory safety (<code>-fzest</code>), our own zero-LLVM compiler backend (<code>ZestSSA</code>), the <code>std.zest</code> standard library, 50 Lean 4 proofs, the Winnow C/C++20 translator, and cleaner shared-library exports (<code>111 &rarr; 14</code> exported symbols).
     </p>
 
     <details class="disclosure">
-      <summary>Full 7-Area Upstream Diff Table</summary>
+      <summary>Full 7-Area Diff Against Zig 0.17.1</summary>
       <div class="disclosure-body">
         <div class="table-wrap">
           <table>
@@ -51,28 +51,28 @@
             </thead>
             <tbody>
               <tr>
-                <td><strong>Release Codegen</strong></td>
-                <td><strong><code>ZestSSA</code></strong> pure-Zig SSA backend + BLAKE3 MIR cache (zero LLVM): Linux <code>x86_64</code> (1.18&times; vs LLVM, 3.6&times; faster Winnow compile), Windows <code>x86_64</code> COFF, macOS <code>aarch64</code> Mach-O (<code>x18</code> reserved).</td>
+                <td><strong>Compiler Backend</strong></td>
+                <td>Our own pure-Zig optimizing backend (<strong><code>ZestSSA</code></strong>) with a BLAKE3 incremental cache and zero LLVM: Linux <code>x86_64</code> (1.18&times; faster runtime vs LLVM, 3.6&times; faster Winnow build), Windows <code>x86_64</code> COFF, macOS <code>aarch64</code> Mach-O (<code>x18</code> reserved).</td>
               </tr>
               <tr>
-                <td><strong>Static Safety</strong></td>
-                <td><strong><code>-fzest</code> / <code>.zest</code></strong> 5-pass engine (<code>Value</code>/<code>Owner</code>/<code>View</code>, affine ownership, borrow exclusivity, uninit, structured concurrency) with strict file-level <code>.zest</code>/<code>.zig</code> wall.</td>
+                <td><strong>Compile-Time Safety</strong></td>
+                <td>Opt-in <strong><code>.zest</code> / <code>-fzest</code></strong> files enforce single ownership, non-overlapping borrows, definite initialization, and data-race freedom across three type categories (<code>Value</code>, <code>Owner</code>, <code>View</code>), separated by a strict per-file boundary from unchecked <code>.zig</code>.</td>
               </tr>
               <tr>
                 <td><strong>Standard Library</strong></td>
-                <td>Adds <strong><code>std.zest</code></strong>: <code>Arena</code>, <code>Box</code>, <code>OwnedSlice</code>, <code>OutSlice</code>, <code>SlotMap</code>, <code>Mutex</code>, <code>Scope</code>, <code>TaskGroup</code>/<code>Channel</code>/<code>Future</code>, native reactors (<code>uring</code>/<code>iocp</code>/<code>kqueue</code>), <code>SimIo</code>, and Linux <code>pprof</code>.</td>
+                <td>Adds <strong><code>std.zest</code></strong>: safe containers (<code>Arena</code>, <code>Box</code>, <code>OwnedSlice</code>, <code>OutSlice</code>, <code>SlotMap</code>), concurrency (<code>Mutex</code>, <code>Scope</code>, <code>TaskGroup</code>, <code>Channel</code>, <code>Future</code>), native async I/O (<code>io_uring</code>, <code>IOCP</code>, <code>kqueue</code>), deterministic I/O simulator (<code>SimIo</code>), and Linux CPU profiler (<code>pprof</code>).</td>
               </tr>
               <tr>
                 <td><strong>Formal Proofs</strong></td>
-                <td><strong><code>proofs/lean4/</code></strong>: 50 Lean 4 theorems (0 <code>sorry</code>s), 233/233 differential <code>ZestSSA</code> cases, and <code>zest_verify</code> BLAKE3 receipts.</td>
+                <td><strong><code>proofs/lean4/</code></strong>: 50 Lean 4 theorems (0 <code>sorry</code>s), 233/233 differential <code>ZestSSA</code> backend tests, and <code>zest_verify</code> BLAKE3 receipts.</td>
               </tr>
               <tr>
-                <td><strong>ELF Visibility</strong></td>
-                <td>Fixed <code>st_other</code> propagation in <code>Elf/ZigObject.zig:updateExports</code> (<code>111 &rarr; 14</code> <code>.dynsym</code> symbols, 0 leaked <code>compiler_rt</code> symbols).</td>
+                <td><strong>Shared-Library Exports</strong></td>
+                <td>Fixed symbol visibility (<code>st_other</code> propagation) in <code>Elf/ZigObject.zig:updateExports</code> (<code>111 &rarr; 14</code> <code>.dynsym</code> symbols, 0 leaked <code>compiler_rt</code> symbols).</td>
               </tr>
               <tr>
                 <td><strong>C/C++20 Migration</strong></td>
-                <td><code>translate-c -fidiomatic</code>, <code>translate-cpp</code>, and standalone <strong>Winnow</strong> (100% Honest Deep Sema across 22 libs, TernFS, <code>mold</code>, and <code>musl</code>).</td>
+                <td><code>translate-c -fidiomatic</code>, <code>translate-cpp</code>, and standalone <strong>Winnow</strong> (100% full type-check across 22 libraries, TernFS, <code>mold</code>, and <code>musl</code>).</td>
               </tr>
               <tr>
                 <td><strong>Versioning</strong></td>
@@ -86,43 +86,43 @@
 
     <h2>What Is Still Rough</h2>
     <ul>
-      <li><strong><code>aarch64</code> NEON &amp; <code>sret</code>:</strong> 9/9 scalar kernels pass bit-exact on Cortex-A76; NEON vectorization and large <code>sret</code> lowering are in progress.</li>
-      <li><strong>Binary <code>.text</code> size:</strong> 50k-LOC <code>winnow</code> emits <code>15.99 MB</code> vs LLVM's <code>5.56 MB</code> (outlining/dedup pending).</li>
+      <li><strong>ARM64 (<code>aarch64</code>) NEON &amp; large struct returns:</strong> 9/9 scalar kernels pass bit-exact on Cortex-A76; NEON auto-vectorization and returning large structs by value (<code>sret</code>) are in progress.</li>
+      <li><strong>Compiled code size (<code>.text</code>):</strong> 50k-LOC <code>winnow</code> emits <code>15.99 MB</code> vs LLVM's <code>5.56 MB</code> (outlining and deduplication planned).</li>
       <li><strong><code>std.zig.Tokenizer.next</code>:</strong> Currently <code>+7.4%</code> slower than LLVM (<code>795 ms</code> vs <code>741 ms</code>).</li>
-      <li><strong>Dynamic dispatch:</strong> Go-style <code>View</code> + <code>Box</code> <code>interface</code> syntax (<code>zest-2f0</code>) is designed, not yet landed.</li>
-      <li><strong>Winnow C++ exceptions:</strong> <code>try</code>/<code>catch</code> lowering and 3-way safety summary (<code>zest-pdm</code>) are in progress.</li>
-      <li><strong>Native GPU compute:</strong> <code>std.zest.gpu</code> (<code>ZestSSA</code> &rarr; SPIR-V / KFD, <code>zest-h00</code>) is planned for <code>v0.3.0</code>.</li>
+      <li><strong>Interfaces (dynamic dispatch):</strong> Go-style <code>interface</code> support for <code>View</code> and <code>Box</code> is designed, not yet landed.</li>
+      <li><strong>Winnow C++ exceptions:</strong> Translating C++ <code>try</code>/<code>catch</code> blocks and per-file safety migration reports are in progress.</li>
+      <li><strong>Native GPU compute:</strong> <code>std.zest.gpu</code> (<code>ZestSSA</code> &rarr; SPIR-V / AMD KFD) is planned for <code>v0.3.0</code>.</li>
     </ul>
 
     <h2>Roadmap (<code>v0.1.0</code> &rarr; <code>v1.0</code>)</h2>
 
     <h3><code>v0.1.0</code> &mdash; Public Alpha <span class="badge badge-pass">Shipped</span></h3>
     <ul>
-      <li>Core <code>.zest</code> 5-pass static safety + strict <code>.zest</code>/<code>.zig</code> boundary.</li>
-      <li><code>ZestSSA</code> native backend on Linux <code>x86_64</code>, Windows <code>x86_64</code>, and macOS <code>aarch64</code>.</li>
-      <li><code>std.zest</code> batteries (<code>Arena</code>, <code>SlotMap</code>, <code>uring</code>/<code>iocp</code>/<code>kqueue</code>, <code>SimIo</code>, <code>pprof</code>).</li>
-      <li>50 Lean 4 theorems (0 <code>sorry</code>s), 233/233 diff cases, and Winnow 100% Honest Deep Sema.</li>
+      <li>Compile-time memory safety in <code>.zest</code> files with a strict <code>.zest</code> / <code>.zig</code> boundary.</li>
+      <li>Native <code>ZestSSA</code> backend on Linux <code>x86_64</code>, Windows <code>x86_64</code>, and macOS <code>aarch64</code> (zero LLVM).</li>
+      <li><code>std.zest</code> standard library (<code>Arena</code>, <code>SlotMap</code>, <code>io_uring</code>/<code>IOCP</code>/<code>kqueue</code>, <code>SimIo</code>, <code>pprof</code>).</li>
+      <li>50 Lean 4 theorems (0 <code>sorry</code>s), 233/233 backend diff tests, and 100% full type-check in Winnow.</li>
     </ul>
 
-    <h3><code>v0.2.0</code> &mdash; Codegen Polish, Interfaces &amp; Hybrid Linker <span class="badge badge-wip">Next</span></h3>
+    <h3><code>v0.2.0</code> &mdash; Codegen Polish, Interfaces &amp; Fast Linker <span class="badge badge-wip">Next</span></h3>
     <ul>
-      <li>Finish <code>aarch64</code> NEON auto-vectorization and aggregate <code>sret</code> lowering.</li>
-      <li>Shrink <code>.text</code> size toward LLVM parity and close the <code>Tokenizer.next</code> gap.</li>
-      <li>Land Core <code>.zest</code> <code>View</code> + <code>Box</code> <code>interface</code> support (<code>zest-2f0</code>).</li>
-      <li>Land Winnow C++ exceptions and 3-way safety reporting (<code>zest-pdm</code>).</li>
-      <li>Hybrid parallel cold linker (from <code>mold</code>) + padded-atom incremental patching.</li>
+      <li>Finish <code>aarch64</code> NEON auto-vectorization and returning large structs by value (<code>sret</code>).</li>
+      <li>Shrink compiled code size (<code>.text</code>) toward LLVM parity and close the <code>Tokenizer.next</code> gap.</li>
+      <li>Land Go-style <code>interface</code> support for <code>View</code> and <code>Box</code> in <code>.zest</code>.</li>
+      <li>Land Winnow C++ exceptions and per-file safety migration reports.</li>
+      <li>Parallel cold linker (based on <code>mold</code>) plus fast incremental relinking.</li>
     </ul>
 
     <h3><code>v0.3.0</code> &mdash; Pure-Zest Static <code>libc</code> &amp; GPU Compute <span class="badge badge-wip">Planned</span></h3>
     <ul>
-      <li>Expand zero-<code>-lc</code> <code>musl</code> to full <code>libm</code>/<code>string</code>/<code>stdlib</code>/<code>stdio</code> verified against <code>libc-test</code>.</li>
-      <li>Ship <code>std.zest.gpu</code> (<code>ZestSSA</code> &rarr; SPIR-V / KFD + CPU simulator, <code>zest-h00</code>).</li>
+      <li>Expand zero-<code>-lc</code> <code>musl</code> to full <code>libm</code>, <code>string</code>, <code>stdlib</code>, and <code>stdio</code> verified against <code>libc-test</code>.</li>
+      <li>Ship <code>std.zest.gpu</code> (<code>ZestSSA</code> &rarr; SPIR-V / AMD KFD plus a CPU simulator).</li>
     </ul>
 
     <h3><code>v1.0</code> &mdash; Self-Hosted Verified Toolchain <span class="badge badge-wip">Target</span></h3>
     <ul>
-      <li>100% self-hosted, zero-LLVM, zero-C-toolchain stack: compiler, <code>ZestSSA</code>, hybrid linker, static <code>libc</code>.</li>
-      <li>Expanded Lean 4 equivalence proofs for Winnow lowering and full <code>ZestSSA</code> passes.</li>
+      <li>100% self-hosted, zero-LLVM, zero-C-toolchain stack: compiler, <code>ZestSSA</code> backend, parallel linker, and static <code>libc</code>.</li>
+      <li>Expanded Lean 4 equivalence proofs for Winnow C/C++ translation and full <code>ZestSSA</code> optimization passes.</li>
     </ul>
   </main>
 
