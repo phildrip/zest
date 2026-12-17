@@ -499,10 +499,21 @@ pub fn main(init: std.process.Init) !u8 {
     const archive_path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ cfg.out_dir, archive_name });
     switch (fmt) {
         .tar_xz => {
-            const xz_cmd = try std.fmt.allocPrint(arena, "xz -T{d} -{d}", .{ cfg.xz_threads, cfg.xz_level });
-            std.debug.print("Archiving {s} ({s})...\n", .{ archive_path, xz_cmd });
+            const tar_name = try std.fmt.allocPrint(arena, "{s}.tar", .{release_name});
+            const tar_path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ cfg.out_dir, tar_name });
+            // Remove any stale `.tar` or `.tar.xz` before archiving; two-step `tar` + `xz`
+            // is portable across both GNU tar (Linux) and Apple bsdtar (macOS), whereas
+            // `tar -I "xz -T..."` fails on Apple bsdtar.
+            out_dir.deleteFile(io, tar_name) catch {};
+            out_dir.deleteFile(io, archive_name) catch {};
+            errdefer out_dir.deleteFile(io, tar_name) catch {};
+
+            const xz_threads_flag = try std.fmt.allocPrint(arena, "-T{d}", .{cfg.xz_threads});
+            const xz_level_flag = try std.fmt.allocPrint(arena, "-{d}", .{cfg.xz_level});
+            std.debug.print("Archiving {s} (tar + xz {s} {s})...\n", .{ archive_path, xz_threads_flag, xz_level_flag });
+
             const tar_res = try std.process.run(gpa, io, .{
-                .argv = &.{ "tar", "-I", xz_cmd, "-cf", archive_path, "-C", cfg.out_dir, release_name },
+                .argv = &.{ "tar", "-cf", tar_path, "-C", cfg.out_dir, release_name },
                 .stdout_limit = .limited(64 * 1024),
                 .stderr_limit = .limited(64 * 1024),
             });
@@ -510,11 +521,33 @@ pub fn main(init: std.process.Init) !u8 {
             defer gpa.free(tar_res.stderr);
             switch (tar_res.term) {
                 .exited => |code| if (code != 0) {
+                    out_dir.deleteFile(io, tar_name) catch {};
                     std.debug.print("error: tar failed (exit {d}): {s}\n", .{ code, tar_res.stderr });
                     return 1;
                 },
                 else => {
+                    out_dir.deleteFile(io, tar_name) catch {};
                     std.debug.print("error: tar terminated abnormally\n", .{});
+                    return 1;
+                },
+            }
+
+            const xz_res = try std.process.run(gpa, io, .{
+                .argv = &.{ "xz", xz_threads_flag, xz_level_flag, "-f", tar_path },
+                .stdout_limit = .limited(64 * 1024),
+                .stderr_limit = .limited(64 * 1024),
+            });
+            defer gpa.free(xz_res.stdout);
+            defer gpa.free(xz_res.stderr);
+            switch (xz_res.term) {
+                .exited => |code| if (code != 0) {
+                    out_dir.deleteFile(io, tar_name) catch {};
+                    std.debug.print("error: xz failed (exit {d}): {s}\n", .{ code, xz_res.stderr });
+                    return 1;
+                },
+                else => {
+                    out_dir.deleteFile(io, tar_name) catch {};
+                    std.debug.print("error: xz terminated abnormally\n", .{});
                     return 1;
                 },
             }
@@ -803,6 +836,71 @@ test "target archive format selection and Windows x86_64 staging layout" {
     try stage.access(io, "bin/zest.exe", .{});
     try stage.access(io, "bin/zig.exe", .{});
     try stage.access(io, "lib/zig/std/zest/iocp.zig", .{});
+    try stage.access(io, "docs/index.md", .{});
+    try stage.access(io, "LICENSE", .{});
+    try stage.access(io, "README.md", .{});
+    try std.testing.expectError(error.FileNotFound, stage.access(io, "lib/zig/std/zest/test.zig", .{}));
+}
+
+test "aarch64-macos .tar.xz target naming and POSIX staging layout" {
+    const cfg = try parseArgs(&.{ "--version", "0.1.0", "--target", "aarch64-macos" });
+    try std.testing.expectEqualStrings("0.1.0", cfg.version.?);
+    try std.testing.expectEqualStrings("aarch64-macos", cfg.target);
+    try std.testing.expect(!isWindowsTarget(cfg.target));
+
+    const fmt = archiveFormatForTarget(cfg.target);
+    try std.testing.expectEqual(ArchiveFormat.tar_xz, fmt);
+    const archive_name = try std.fmt.allocPrint(
+        std.testing.allocator,
+        "zest-{s}-{s}{s}",
+        .{ cfg.version.?, cfg.target, fmt.extension() },
+    );
+    defer std.testing.allocator.free(archive_name);
+    try std.testing.expectEqualStrings("zest-0.1.0-aarch64-macos.tar.xz", archive_name);
+
+    var digest: [Sha256.digest_length]u8 = undefined;
+    Sha256.hash("zest-macos", &digest, .{});
+    const sums_line = try formatSha256SumsLine(std.testing.allocator, digest, archive_name);
+    defer std.testing.allocator.free(sums_line);
+    try std.testing.expect(std.mem.endsWith(u8, sums_line, "  zest-0.1.0-aarch64-macos.tar.xz\n"));
+
+    if (builtin.os.tag == .windows) return;
+
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var repo = try tmp.dir.createDirPathOpen(io, "repo", .{});
+    defer repo.close(io);
+    try repo.writeFile(io, .{ .sub_path = "LICENSE", .data = "MIT" });
+    try repo.writeFile(io, .{ .sub_path = "README.md", .data = "# Zest" });
+    try repo.writeFile(io, .{ .sub_path = "fake-macho-zig", .data = "\xcf\xfa\xed\xfe" });
+
+    var lib_dir = try repo.createDirPathOpen(io, "lib/std/zest", .{});
+    defer lib_dir.close(io);
+    try lib_dir.writeFile(io, .{ .sub_path = "kqueue.zig", .data = "pub const ok = true;\n" });
+    try lib_dir.writeFile(io, .{ .sub_path = "test.zig", .data = "excluded" });
+
+    var docs_dir = try repo.createDirPathOpen(io, "docs", .{});
+    defer docs_dir.close(io);
+    try docs_dir.writeFile(io, .{ .sub_path = "index.md", .data = "# Docs" });
+
+    var stage = try tmp.dir.createDirPathOpen(io, "macos_stage", .{});
+    defer stage.close(io);
+
+    const stats = try stageReleaseDir(io, repo, repo, "fake-macho-zig", stage, false);
+    try std.testing.expectEqual(@as(usize, 1), stats.lib_files);
+    try std.testing.expectEqual(@as(usize, 1), stats.docs_files);
+
+    const zest_stat = try stage.statFile(io, "bin/zest", .{});
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o755), zest_stat.permissions.toMode() & 0o777);
+
+    var link_buf: [64]u8 = undefined;
+    const link_len = try stage.readLink(io, "bin/zig", &link_buf);
+    try std.testing.expectEqualStrings("zest", link_buf[0..link_len]);
+
+    try stage.access(io, "bin/zest", .{});
+    try stage.access(io, "lib/zig/std/zest/kqueue.zig", .{});
     try stage.access(io, "docs/index.md", .{});
     try stage.access(io, "LICENSE", .{});
     try stage.access(io, "README.md", .{});

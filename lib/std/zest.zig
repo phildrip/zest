@@ -22,11 +22,16 @@ const native_endian = builtin.target.cpu.arch.endian();
 pub const SimIo = @import("zest/sim_io.zig").SimIo;
 
 /// Native M:N Linux `io_uring` async runtime with Core `.zest` scheduler and `PBUF_RING`.
-pub const Uring = @import("zest/uring.zig").Uring;
+pub const uring = @import("zest/uring.zig");
+pub const Uring = uring.Uring;
 
 /// Native Windows IOCP async reactor sharing Core `.zest` `FiberId` / `StackClass` primitives.
 pub const iocp = @import("zest/iocp.zig");
 pub const Iocp = iocp.Iocp;
+
+/// Native Darwin kqueue async reactor sharing Core `.zest` `FiberId` / `StackClass` primitives.
+pub const kqueue = @import("zest/kqueue.zig");
+pub const Kqueue = kqueue.Kqueue;
 
 /// Zero-privilege Go-style CPU (`SIGPROF`) and heap/allocator profiler emitting `.pb.gz` profiles.
 pub const pprof = @import("zest/pprof.zig");

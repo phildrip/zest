@@ -1,0 +1,136 @@
+name: CI & Release (macOS Apple Silicon aarch64)
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "zest-*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ci-macos-aarch64-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ZIG_BOOTSTRAP_VERSION: "0.17.1"
+  ZEST_JOBS: "6"
+
+jobs:
+  ci-macos-aarch64:
+    name: Build, Test & Package (aarch64-macos)
+    runs-on: macos-14
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Ensure xz is available for .tar.xz packaging
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v xz >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install xz
+          fi
+          xz --version
+
+      - name: Install bootstrap Zig ${{ env.ZIG_BOOTSTRAP_VERSION }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIG_TARBALL="zig-aarch64-macos-${ZIG_BOOTSTRAP_VERSION}.tar.xz"
+          ZIG_DIR="${RUNNER_TEMP}/zig-bootstrap"
+          mkdir -p "${ZIG_DIR}"
+          curl -fsSL "https://ziglang.org/download/${ZIG_BOOTSTRAP_VERSION}/${ZIG_TARBALL}" -o "${RUNNER_TEMP}/${ZIG_TARBALL}"
+          tar -xJf "${RUNNER_TEMP}/${ZIG_TARBALL}" -C "${ZIG_DIR}" --strip-components=1
+          echo "${ZIG_DIR}" >> "${GITHUB_PATH}"
+          "${ZIG_DIR}/zig" version
+
+      - name: Build self-hosted Zest compiler (ReleaseFast, stripped, ZestSSA)
+        shell: bash
+        run: |
+          set -euo pipefail
+          zig build -j"${ZEST_JOBS}" -Doptimize=ReleaseFast -Dstrip -Duse-llvm=false -Dno-langref
+          ./zig-out/bin/zig version
+          ./zig-out/bin/zig env
+
+      - name: Run ZestSSA unit tests (including AArch64 emitMir suite)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./zig-out/bin/zig test -j"${ZEST_JOBS}" src/zest_ssa/test.zig
+          ./zig-out/bin/zig build test-unit -j"${ZEST_JOBS}" -Duse-llvm=false -Dtest-filter="AArch64 emitMir"
+
+      - name: Run std.zest.kqueue live Darwin kqueue unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./zig-out/bin/zig test -j"${ZEST_JOBS}" --zig-lib-dir lib lib/std/zest/kqueue_test.zig
+
+      - name: Run benchmarks/kernels.zig bit-exact verification (ReleaseFast, ZestSSA)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZEST_SSA=1 ./zig-out/bin/zig run -OReleaseFast \
+            --dep kernels_core \
+            -Mroot=benchmarks/kernels.zig \
+            -Mkernels_core=benchmarks/kernels_core.zig
+
+      - name: Test & run pure-Zig macOS release packager (.tar.xz)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./zig-out/bin/zig test -j"${ZEST_JOBS}" scripts/package_release.zig
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "${GITHUB_REF_NAME:-}" == zest-* ]]; then
+            RELEASE_VERSION="${GITHUB_REF_NAME#zest-}"
+          else
+            RAW_VER="$(./zig-out/bin/zig version)"
+            RELEASE_VERSION="${RAW_VER%%+*}"
+          fi
+          ./zig-out/bin/zig run -OReleaseFast scripts/package_release.zig -- \
+            --version "${RELEASE_VERSION}" \
+            --target aarch64-macos \
+            --compiler ./zig-out/bin/zig \
+            --repo-root . \
+            --out-dir dist \
+            --xz-threads "${ZEST_JOBS}"
+          ls -lh dist/
+          cat dist/SHA256SUMS.txt
+
+      - name: Verify SHA256SUMS & smoke-test unpacked macOS tarball (zest init --zest)
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd dist && shasum -a 256 -c SHA256SUMS.txt)
+          UNPACK_DIR="${RUNNER_TEMP}/zest-unpacked"
+          rm -rf "${UNPACK_DIR}"
+          mkdir -p "${UNPACK_DIR}"
+          tar -xJf dist/zest-*-aarch64-macos.tar.xz -C "${UNPACK_DIR}" --strip-components=1
+
+          # Run with ZIG_LIB_DIR unset to prove the tarball is 100% self-contained.
+          unset ZIG_LIB_DIR
+          "${UNPACK_DIR}/bin/zest" version
+          "${UNPACK_DIR}/bin/zig" version
+
+          SMOKE_DIR="${RUNNER_TEMP}/zest-smoke"
+          rm -rf "${SMOKE_DIR}"
+          mkdir -p "${SMOKE_DIR}"
+          cd "${SMOKE_DIR}"
+          "${UNPACK_DIR}/bin/zest" init --zest
+          "${UNPACK_DIR}/bin/zest" build test -j"${ZEST_JOBS}"
+          "${UNPACK_DIR}/bin/zest" build run -j"${ZEST_JOBS}"
+
+      - name: Upload macOS Apple Silicon release tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zest-aarch64-macos-release
+          path: |
+            dist/zest-*-aarch64-macos.tar.xz
+            dist/SHA256SUMS.txt
+          retention-days: 14
