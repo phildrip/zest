@@ -19,10 +19,14 @@ const mach_licm = @import("mach_licm.zig");
 const regalloc = @import("regalloc.zig");
 const stack_budget = @import("stack_budget.zig");
 const func_cache = @import("func_cache.zig");
+const eval_mod = @import("eval.zig");
+const export_lean = @import("export_lean.zig");
 
 test {
     testing.refAllDecls(stack_budget);
     testing.refAllDecls(func_cache);
+    testing.refAllDecls(eval_mod);
+    testing.refAllDecls(export_lean);
 }
 
 const Func = ir.Func;
@@ -3697,200 +3701,10 @@ test "mem2reg: multi-round fixpoint promotes pointee slot after pointer-to-slot 
 // Exhaustive & Boundary Soundness Verifier for `range.zig` (Layer 2)
 // ============================================================================
 
-const EvalResult = union(enum) {
-    ok: u64,
-    trapped,
-
-    fn eql(a: EvalResult, b: EvalResult) bool {
-        return switch (a) {
-            .trapped => b == .trapped,
-            .ok => |va| b == .ok and b.ok == va,
-        };
-    }
-};
-
-fn maskBits(v: u64, bits: u16) u64 {
-    if (bits >= 64) return v;
-    if (bits == 0) return 0;
-    return v & ((@as(u64, 1) << @intCast(bits)) - 1);
-}
-
-fn sextBits(v: u64, bits: u16) i64 {
-    if (bits >= 64) return @bitCast(v);
-    if (bits == 0) return 0;
-    const sh: u6 = @intCast(64 - bits);
-    const s: i64 = @bitCast(maskBits(v, bits) << sh);
-    return s >> sh;
-}
-
-/// Pure SSA reference interpreter for exhaustive equivalence checking before vs. after optimization.
-fn evalSsaFunc(func: *const Func, entry_args: []const u64) EvalResult {
-    var vals: [256]u64 = @splat(0);
-    var stack_buf: [64]u8 align(16) = @splat(0);
-    std.debug.assert(func.insts.items.len <= vals.len);
-
-    var cur_bb = ir.BlockId.fromIndex(0);
-    const entry_params = func.blockConst(cur_bb).params.items;
-    std.debug.assert(entry_params.len == entry_args.len);
-    for (entry_params, entry_args) |pid, a| {
-        const bits = func.instConst(pid).ty.bitSize(func.target);
-        vals[pid.index()] = maskBits(a, bits);
-    }
-
-    var steps: usize = 0;
-    while (steps < 256) : (steps += 1) {
-        const blk = func.blockConst(cur_bb);
-        for (blk.insts.items) |iid| {
-            const inst = func.instConst(iid);
-            const bits = inst.ty.bitSize(func.target);
-            switch (inst.op) {
-                .iconst => vals[iid.index()] = maskBits(inst.data.imm64, bits),
-                .add => vals[iid.index()] = maskBits(vals[inst.data.bin.a.index()] +% vals[inst.data.bin.b.index()], bits),
-                .sub => vals[iid.index()] = maskBits(vals[inst.data.bin.a.index()] -% vals[inst.data.bin.b.index()], bits),
-                .mul => vals[iid.index()] = maskBits(vals[inst.data.bin.a.index()] *% vals[inst.data.bin.b.index()], bits),
-                .mul_hi_u => {
-                    const p: u128 = @as(u128, vals[inst.data.bin.a.index()]) * @as(u128, vals[inst.data.bin.b.index()]);
-                    vals[iid.index()] = @truncate(p >> 64);
-                },
-                .div_u => {
-                    const b = vals[inst.data.bin.b.index()];
-                    if (b == 0) return .trapped;
-                    vals[iid.index()] = maskBits(vals[inst.data.bin.a.index()] / b, bits);
-                },
-                .rem_u => {
-                    const b = vals[inst.data.bin.b.index()];
-                    if (b == 0) return .trapped;
-                    vals[iid.index()] = maskBits(vals[inst.data.bin.a.index()] % b, bits);
-                },
-                .bit_and => vals[iid.index()] = maskBits(vals[inst.data.bin.a.index()] & vals[inst.data.bin.b.index()], bits),
-                .bit_or => vals[iid.index()] = maskBits(vals[inst.data.bin.a.index()] | vals[inst.data.bin.b.index()], bits),
-                .bit_xor => vals[iid.index()] = maskBits(vals[inst.data.bin.a.index()] ^ vals[inst.data.bin.b.index()], bits),
-                .shl => {
-                    const sh: u6 = @intCast(vals[inst.data.bin.b.index()] & 63);
-                    vals[iid.index()] = maskBits(vals[inst.data.bin.a.index()] << sh, bits);
-                },
-                .shr_u => {
-                    const sh: u6 = @intCast(vals[inst.data.bin.b.index()] & 63);
-                    vals[iid.index()] = maskBits(vals[inst.data.bin.a.index()] >> sh, bits);
-                },
-                .clz => {
-                    const v = vals[inst.data.un.a.index()];
-                    vals[iid.index()] = switch (bits) {
-                        8 => @clz(@as(u8, @truncate(v))),
-                        16 => @clz(@as(u16, @truncate(v))),
-                        32 => @clz(@as(u32, @truncate(v))),
-                        64 => @clz(v),
-                        else => unreachable,
-                    };
-                },
-                .zext => vals[iid.index()] = maskBits(vals[inst.data.un.a.index()], bits),
-                .sext => {
-                    const sb = func.instConst(inst.data.un.a).ty.bitSize(func.target);
-                    vals[iid.index()] = maskBits(@bitCast(sextBits(vals[inst.data.un.a.index()], sb)), bits);
-                },
-                .trunc => vals[iid.index()] = maskBits(vals[inst.data.un.a.index()], bits),
-                .icmp => {
-                    const cb = func.instConst(inst.data.icmp.a).ty.bitSize(func.target);
-                    const ua = maskBits(vals[inst.data.icmp.a.index()], cb);
-                    const ub = maskBits(vals[inst.data.icmp.b.index()], cb);
-                    const sa = sextBits(ua, cb);
-                    const sb = sextBits(ub, cb);
-                    const r: bool = switch (inst.data.icmp.cond) {
-                        .eq => ua == ub,
-                        .ne => ua != ub,
-                        .ult => ua < ub,
-                        .ule => ua <= ub,
-                        .ugt => ua > ub,
-                        .uge => ua >= ub,
-                        .slt => sa < sb,
-                        .sle => sa <= sb,
-                        .sgt => sa > sb,
-                        .sge => sa >= sb,
-                    };
-                    vals[iid.index()] = if (r) 1 else 0;
-                },
-                .jmp => {
-                    const tgt = inst.data.jmp.target;
-                    const args = func.extraInsts(inst.data.jmp.args);
-                    const tparams = func.blockConst(tgt).params.items;
-                    var tmp: [16]u64 = undefined;
-                    for (args, 0..) |aid, k| tmp[k] = vals[aid.index()];
-                    for (tparams, 0..) |pid, k| vals[pid.index()] = tmp[k];
-                    cur_bb = tgt;
-                    break;
-                },
-                .br_if => {
-                    const br = func.getBrIf(inst.data.br_if.payload);
-                    const take = (vals[inst.data.br_if.cond.index()] & 1) != 0;
-                    const tgt = if (take) br.then_bb else br.else_bb;
-                    const args = func.extraInsts(if (take) br.then_args else br.else_args);
-                    const tparams = func.blockConst(tgt).params.items;
-                    var tmp: [16]u64 = undefined;
-                    for (args, 0..) |aid, k| tmp[k] = vals[aid.index()];
-                    for (tparams, 0..) |pid, k| vals[pid.index()] = tmp[k];
-                    cur_bb = tgt;
-                    break;
-                },
-                .br_table => {
-                    const view = func.getBrTable(inst.data.br_table.payload);
-                    const v = vals[inst.data.br_table.val.index()];
-                    var tgt = view.default_bb;
-                    var arg_range = view.default_args;
-                    for (0..view.case_count) |ci| {
-                        const c = view.caseAt(func, @intCast(ci));
-                        if (v >= c.lo and v <= c.hi) {
-                            tgt = c.target;
-                            arg_range = c.args;
-                            break;
-                        }
-                    }
-                    const args = func.extraInsts(arg_range);
-                    const tparams = func.blockConst(tgt).params.items;
-                    var tmp: [16]u64 = undefined;
-                    for (args, 0..) |aid, k| tmp[k] = vals[aid.index()];
-                    for (tparams, 0..) |pid, k| vals[pid.index()] = tmp[k];
-                    cur_bb = tgt;
-                    break;
-                },
-                .ret => {
-                    const rv = func.extraInsts(inst.data.ret.vals);
-                    return .{ .ok = if (rv.len > 0) vals[rv[0].index()] else 0 };
-                },
-                .ptr_add => {
-                    vals[iid.index()] = vals[inst.data.bin.a.index()] +% vals[inst.data.bin.b.index()];
-                },
-                .load => {
-                    const addr: usize = @intCast(vals[inst.data.load.ptr.index()] +% @as(u64, @bitCast(@as(i64, inst.data.load.off))));
-                    vals[iid.index()] = switch (inst.ty) {
-                        .i8 => @as(*const u8, @ptrFromInt(addr)).*,
-                        .i16 => @as(*const u16, @ptrFromInt(addr)).*,
-                        .i32 => @as(*const u32, @ptrFromInt(addr)).*,
-                        .i64, .ptr => @as(*const u64, @ptrFromInt(addr)).*,
-                        else => unreachable,
-                    };
-                },
-                .store => {
-                    const addr: usize = @intCast(vals[inst.data.store.ptr.index()] +% @as(u64, @bitCast(@as(i64, inst.data.store.off))));
-                    const v = vals[inst.data.store.val.index()];
-                    switch (func.instConst(inst.data.store.val).ty) {
-                        .i8 => @as(*u8, @ptrFromInt(addr)).* = @truncate(v),
-                        .i16 => @as(*u16, @ptrFromInt(addr)).* = @truncate(v),
-                        .i32 => @as(*u32, @ptrFromInt(addr)).* = @truncate(v),
-                        .i64, .ptr => @as(*u64, @ptrFromInt(addr)).* = v,
-                        else => unreachable,
-                    }
-                },
-                .stack_addr => {
-                    const base = @intFromPtr(&stack_buf) + @as(usize, inst.data.slot_off.slot.index()) * 16 + inst.data.slot_off.off;
-                    vals[iid.index()] = base;
-                },
-                .trap, .unreach => return .trapped,
-                else => unreachable,
-            }
-        }
-    }
-    unreachable;
-}
+const EvalResult = eval_mod.EvalResult;
+const maskBits = eval_mod.maskBits;
+const sextBits = eval_mod.sextBits;
+const evalSsaFunc = eval_mod.evalSsaFunc;
 
 /// Runs `range.run` on `opt_f`, verifies SSA integrity, and asserts `orig_f` and `opt_f`
 /// produce IDENTICAL `.ok(val)` or `.trapped` results across ALL 256×256 `u8` pairs!
