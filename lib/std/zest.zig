@@ -24,6 +24,10 @@ pub const SimIo = @import("zest/sim_io.zig").SimIo;
 /// Native M:N Linux `io_uring` async runtime with Core `.zest` scheduler and `PBUF_RING`.
 pub const Uring = @import("zest/uring.zig").Uring;
 
+/// Native Windows IOCP async reactor sharing Core `.zest` `FiberId` / `StackClass` primitives.
+pub const iocp = @import("zest/iocp.zig");
+pub const Iocp = iocp.Iocp;
+
 /// Zero-privilege Go-style CPU (`SIGPROF`) and heap/allocator profiler emitting `.pb.gz` profiles.
 pub const pprof = @import("zest/pprof.zig");
 

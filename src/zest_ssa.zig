@@ -717,7 +717,7 @@ fn x86MirToBlob(
                 wire[0] = @backingInt(d.r.fixes);
                 wire[1] = @backingInt(d.r.r1);
             },
-            .rr, .pseudo_set_z_and_np_r, .pseudo_set_nz_or_p_r => {
+            .rr, .pseudo_set_z_and_np_r, .pseudo_set_nz_or_p_r, .pseudo_probe_adjust_loop_rr => {
                 wire[0] = @backingInt(d.rr.fixes);
                 wire[1] = @backingInt(d.rr.r1);
                 wire[2] = @backingInt(d.rr.r2);
@@ -742,13 +742,13 @@ fn x86MirToBlob(
                 wire[3] = @backingInt(d.rrri.r3);
                 wire[4] = d.rrri.i;
             },
-            .rri_u, .rri_s => {
+            .rri_u, .rri_s, .pseudo_probe_adjust_setup_rri_s => {
                 wire[0] = @backingInt(d.rri.fixes);
                 wire[1] = @backingInt(d.rri.r1);
                 wire[2] = @backingInt(d.rri.r2);
                 std.mem.writeInt(u32, wire[4..8], d.rri.i, .little);
             },
-            .ri_s, .ri_u, .pseudo_cfi_rel_offset_ri_s => {
+            .ri_s, .ri_u, .pseudo_cfi_rel_offset_ri_s, .pseudo_probe_adjust_unrolled_ri_s => {
                 wire[0] = @backingInt(d.ri.fixes);
                 wire[1] = @backingInt(d.ri.r1);
                 std.mem.writeInt(u32, wire[4..8], d.ri.i, .little);
@@ -1182,7 +1182,7 @@ fn decodeInstData(op: X86Mir.Inst.Ops, wire: *const [func_cache.INST_DATA_WIRE_S
             .fixes = decodeFixes(wire[0]) orelse return null,
             .r1 = decodeReg(wire[1]) orelse return null,
         } },
-        .rr, .pseudo_set_z_and_np_r, .pseudo_set_nz_or_p_r => .{ .rr = .{
+        .rr, .pseudo_set_z_and_np_r, .pseudo_set_nz_or_p_r, .pseudo_probe_adjust_loop_rr => .{ .rr = .{
             .fixes = decodeFixes(wire[0]) orelse return null,
             .r1 = decodeReg(wire[1]) orelse return null,
             .r2 = decodeReg(wire[2]) orelse return null,
@@ -1207,13 +1207,13 @@ fn decodeInstData(op: X86Mir.Inst.Ops, wire: *const [func_cache.INST_DATA_WIRE_S
             .r3 = decodeReg(wire[3]) orelse return null,
             .i = wire[4],
         } },
-        .rri_u, .rri_s => .{ .rri = .{
+        .rri_u, .rri_s, .pseudo_probe_adjust_setup_rri_s => .{ .rri = .{
             .fixes = decodeFixes(wire[0]) orelse return null,
             .r1 = decodeReg(wire[1]) orelse return null,
             .r2 = decodeReg(wire[2]) orelse return null,
             .i = std.mem.readInt(u32, wire[4..8], .little),
         } },
-        .ri_s, .ri_u, .ri_64, .pseudo_cfi_rel_offset_ri_s => .{ .ri = .{
+        .ri_s, .ri_u, .ri_64, .pseudo_cfi_rel_offset_ri_s, .pseudo_probe_adjust_unrolled_ri_s => .{ .ri = .{
             .fixes = decodeFixes(wire[0]) orelse return null,
             .r1 = decodeReg(wire[1]) orelse return null,
             .i = std.mem.readInt(u32, wire[4..8], .little),

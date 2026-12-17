@@ -21,6 +21,7 @@ const stack_budget = @import("stack_budget.zig");
 const func_cache = @import("func_cache.zig");
 const eval_mod = @import("eval.zig");
 const export_lean = @import("export_lean.zig");
+const frame_layout = @import("arch/x86_64/frame_layout.zig");
 
 test {
     testing.refAllDecls(stack_budget);
@@ -9900,14 +9901,142 @@ test "zest-306: SysV CC hashes into func_cache key" {
     const sum = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = a, .b = b } });
     _ = try f.addRet(gpa, bb0, &.{sum});
 
-    // func_cache key MUST differ between .auto and .x86_64_sysv.
+    // func_cache key MUST differ between .auto, .sysv, and .win64.
     const cfg_base = defaultTestCacheConfig();
     var k_auto = try func_cache.computeKey(gpa, &f, cfg_base);
     defer k_auto.deinit(gpa);
-    f.is_sysv_cc = true;
+    f.abi_cc = .sysv;
     var k_sysv = try func_cache.computeKey(gpa, &f, cfg_base);
     defer k_sysv.deinit(gpa);
+    f.abi_cc = .win64;
+    var k_win64 = try func_cache.computeKey(gpa, &f, cfg_base);
+    defer k_win64.deinit(gpa);
     try testing.expect(!std.mem.eql(u8, &k_auto.digest, &k_sysv.digest));
+    try testing.expect(!std.mem.eql(u8, &k_auto.digest, &k_win64.digest));
+    try testing.expect(!std.mem.eql(u8, &k_sysv.digest, &k_win64.digest));
+}
+
+test "zest-8o9: Win64 ABI TargetDesc, regalloc callee-saved xmm6..xmm14, frame_layout & >4KB stack probe" {
+    const gpa = testing.allocator;
+
+    // 1. Verify exact Win64 TargetDesc register partition (mirrors `arch/x86_64/target.zig:win64_target_desc`).
+    const win64_desc: mach.TargetDesc = .{
+        .gp_allocatable = 0b11_1110_1111_1111, // bits 0..7 and 9..13 (excludes scratch bit 8 = r10)
+        .fp_allocatable = 0b0111_1111_1111_1111, // bits 0..14 (excludes scratch bit 15 = xmm15)
+        .gp_caller_saved = 0b00_0010_1100_1011, // rax, rdx, rcx, r8, r9, r11
+        .gp_callee_saved = 0b11_1100_0011_0100, // rbx, rsi, rdi, r14, r15, r12, r13
+        .fp_caller_saved = 0b0000_0000_0011_1111, // xmm0..xmm5
+        .fp_callee_saved = 0b0111_1111_1100_0000, // xmm6..xmm14
+        .scratch_gp = mach.PhysReg.fromIndex(8),
+        .scratch_fp = mach.PhysReg.fromIndex(15),
+    };
+    try win64_desc.validate();
+    try testing.expectEqual(@as(u32, 7), @popCount(win64_desc.gp_callee_saved));
+    try testing.expectEqual(@as(u32, 9), @popCount(win64_desc.fp_callee_saved));
+
+    // 2a. Regalloc on Win64: a leaf Win64 function with 8 simultaneously live FP values
+    //     allocates into callee-saved `xmm6..xmm14` and reports them in `used_callee_saved_fp`
+    //     so prologue/epilogue saves and restores them for Win64 callers.
+    {
+        var vf = mach.VFunc.init("win64_xmm_callee_saved_leaf", win64_desc);
+        defer vf.deinit(gpa);
+        const bb0 = try vf.addBlock(gpa);
+        var fregs: [8]mach.VReg = undefined;
+        for (0..8) |i| {
+            fregs[i] = try vf.addVReg(gpa, .fp, 8);
+            _ = try vf.appendInst(gpa, bb0, 1, &.{
+                .{ .vreg = fregs[i], .kind = .def },
+            }, .{});
+        }
+        var acc = fregs[0];
+        for (1..8) |i| {
+            const next = try vf.addVReg(gpa, .fp, 8);
+            _ = try vf.appendInst(gpa, bb0, 2, &.{
+                .{ .vreg = next, .kind = .def },
+                .{ .vreg = acc, .kind = .use },
+                .{ .vreg = fregs[i], .kind = .use },
+            }, .{});
+            acc = next;
+        }
+        _ = try vf.appendInst(gpa, bb0, 3, &.{
+            .{ .vreg = acc, .kind = .use, .constraint = .{ .fixed = mach.PhysReg.fromIndex(0) } },
+        }, .{ .flags = .{ .is_terminator = true } });
+
+        var alloc = try regalloc.allocate(gpa, &vf);
+        defer alloc.deinit(gpa);
+        try testing.expect(alloc.used_callee_saved_fp != 0);
+        try testing.expectEqual(@as(usize, 0), alloc.spill_slots.len);
+        try testing.expectEqual(@as(u64, 0), alloc.used_callee_saved_fp & win64_desc.fp_caller_saved);
+    }
+
+    // 2b. Regalloc on Win64 outgoing call: because upstream `CodeGen.zig` fallback Win64
+    //     callees do not preserve `xmm6..xmm15`, outgoing calls clobber all `xmm0..xmm15`
+    //     (`fp_allocatable | scratch_fp`) so any FP value live across the call is safely spilled.
+    {
+        var vf = mach.VFunc.init("win64_xmm_live_across_call", win64_desc);
+        defer vf.deinit(gpa);
+        const bb0 = try vf.addBlock(gpa);
+        const f0 = try vf.addVReg(gpa, .fp, 8);
+        const f1 = try vf.addVReg(gpa, .fp, 8);
+        const g0 = try vf.addVReg(gpa, .gp, 8);
+        // Win64 positional params: slot 0 = rcx (idx 3), slot 1 = xmm1 (idx 1)
+        _ = try vf.appendInst(gpa, bb0, 0, &.{
+            .{ .vreg = g0, .kind = .def, .constraint = .{ .fixed = mach.PhysReg.fromIndex(3) } },
+            .{ .vreg = f0, .kind = .def, .constraint = .{ .fixed = mach.PhysReg.fromIndex(1) } },
+        }, .{});
+        // Outgoing Win64 call conservatively clobbering all XMM0..XMM15 (`auto_call_clobbers_fp`).
+        _ = try vf.appendInst(gpa, bb0, 1, &.{
+            .{ .vreg = f1, .kind = .def, .constraint = .{ .fixed = mach.PhysReg.fromIndex(0) } },
+            .{ .vreg = g0, .kind = .use, .constraint = .{ .fixed = mach.PhysReg.fromIndex(3) } },
+        }, .{
+            .flags = .{ .is_call = true },
+            .clobbers_gp = win64_desc.gp_caller_saved | win64_desc.scratch_gp.mask(),
+            .clobbers_fp = win64_desc.fp_allocatable | win64_desc.scratch_fp.mask(),
+        });
+        const fsum = try vf.addVReg(gpa, .fp, 8);
+        _ = try vf.appendInst(gpa, bb0, 2, &.{
+            .{ .vreg = fsum, .kind = .def },
+            .{ .vreg = f0, .kind = .use },
+            .{ .vreg = f1, .kind = .use },
+        }, .{});
+        _ = try vf.appendInst(gpa, bb0, 3, &.{
+            .{ .vreg = fsum, .kind = .use, .constraint = .{ .fixed = mach.PhysReg.fromIndex(0) } },
+        }, .{ .flags = .{ .is_terminator = true } });
+
+        var alloc = try regalloc.allocate(gpa, &vf);
+        defer alloc.deinit(gpa);
+        try testing.expect(alloc.spill_slots.len >= 1);
+    }
+
+    // 3. FrameLayout: odd callee-saved GP (1 -> 8B) + 3 callee-saved XMMs (48B) + 32B Win64 shadow space
+    //    must place saved XMMs at 16B-aligned negative rbp offsets and reserve >= 32B call stack.
+    {
+        var f = Func.init("win64_frame", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        f.abi_cc = .win64;
+        f.call_stack_bytes = 32; // mandatory Win64 32B shadow space
+        _ = try f.addSlot(gpa, .{ .size = 8192, .alignment = 16 }); // > 4096B stack frame requiring Windows stack probe
+
+        var layout = try frame_layout.compute(gpa, &f, .{
+            .used_callee_saved_gp = @as(u64, 1) << 2, // rbx (1 GP -> 8B)
+            .used_callee_saved_fp = (@as(u64, 1) << 6) | (@as(u64, 1) << 7) | (@as(u64, 1) << 15), // xmm6, xmm7, xmm15
+            .has_calls = true,
+            .has_avx = false,
+            .needs_stack_probe = true,
+        });
+        defer layout.deinit(gpa);
+
+        try testing.expect(layout.has_frame);
+        try testing.expectEqual(@as(u8, 1), layout.saved_gp_count);
+        try testing.expectEqual(@as(u8, 3), layout.saved_fp_count);
+        // saved_bytes = 8 -> aligned to 16 -> first XMM slot at [rbp - 32], then -48, -64.
+        try testing.expectEqual(@as(i32, -32), layout.saved_fp_base_disp);
+        try testing.expectEqual(@as(i32, 0), @rem(layout.saved_fp_base_disp, 16));
+        try testing.expectEqual(@as(u32, 32), layout.call_stack_aligned);
+        // 8192B local slot must NOT fail with error.Unsupported when needs_stack_probe=true.
+        try testing.expect(layout.sub_rsp_bytes >= 8192 + 48);
+        try testing.expectEqual(@as(u32, 0), (layout.saved_bytes + layout.sub_rsp_bytes) % 16);
+    }
 }
 
 test "zest-68t: emitConstEqlBytes lowers 0..16B to overlapping unaligned loads and folds rodata immediates" {

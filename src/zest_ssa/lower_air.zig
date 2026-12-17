@@ -125,9 +125,11 @@ const LowerCtx = struct {
     fn_ret_abi: RetAbi,
     sret_ptr: InstId = .none,
 
-    /// Running `.auto` ABI counters for incoming `.arg` instructions.
+    /// Running ABI counters for incoming `.arg` instructions.
     arg_gp_left: usize,
     arg_fp_left: usize,
+    /// Positional slot index (`0..3` in registers, `4+` on stack) for `.win64` incoming args.
+    win64_arg_slot: usize = 0,
     arg_stack_off: u32 = 0,
 
     cur_bb: BlockId,
@@ -3080,7 +3082,7 @@ const LowerCtx = struct {
 
         // Under System V AMD64 C ABI, only support scalar GP/FP parameters that fit in registers
         // (avoids SysV aggregate eightbyte classification and stack-arg ABI edge cases).
-        if (self.func.is_sysv_cc) {
+        if (self.func.abi_cc == .sysv) {
             if (arg_ty.zigTypeTag(zcu) == .float) {
                 const sty = self.mapScalarType(arg_ty) orelse return self.fail("sysv_arg");
                 if (self.arg_fp_left == 0) return self.fail("sysv_arg");
@@ -3092,6 +3094,26 @@ const LowerCtx = struct {
             self.arg_gp_left -= 1;
             const p = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), sty);
             return .{ .scalar = p };
+        }
+
+        // Under Win64 C ABI (`callconv(.c)` / `.x86_64_win`), parameters use strict positional
+        // register pairing: slots 0..3 go in `rcx/xmm0`, `rdx/xmm1`, `r8/xmm2`, `r9/xmm3`;
+        // slots 4+ sit in 8-byte stack slots starting at `[rbp + 48]` (above the 32B home space).
+        // Non-scalar/aggregate >8B args (passed by hidden reference) fall back cleanly.
+        if (self.func.abi_cc == .win64) {
+            const sty = self.mapScalarType(arg_ty) orelse return self.fail("win64_arg");
+            if (sty.isVector()) return self.fail("win64_arg");
+            if (self.win64_arg_slot < 4) {
+                self.win64_arg_slot += 1;
+                const p = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), sty);
+                return .{ .scalar = p };
+            }
+            // Stack-passed Win64 arg: each parameter occupies an 8-byte aligned 8-byte slot.
+            const off = self.arg_stack_off;
+            self.arg_stack_off = std.math.add(u32, off, 8) catch return self.fail("win64_arg_ovf");
+            const ptr_id = try self.func.appendInst(self.gpa, self.cur_bb, .arg_addr, .ptr, .{ .param_index = off });
+            const al = arg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+            return self.emitLoadVal(ptr_id, 0, arg_ty, memFlagsForAlign(al, false));
         }
 
         // Float parameter: SSE reg if available, else stack.
@@ -4286,11 +4308,12 @@ const LowerCtx = struct {
         } else callee_ty;
         const fn_info = zcu.typeToFunc(fn_ty) orelse return self.fail("call_fn_info");
         const is_sysv_call = (fn_info.cc == .x86_64_sysv) and !self.any_error_tracing and self.zcu.getTarget().cpu.arch == .x86_64;
-        if (fn_info.is_var_args or (fn_info.cc != .auto and !is_sysv_call)) return self.fail("call_cc");
+        const is_win64_call = (fn_info.cc == .x86_64_win) and !self.any_error_tracing and self.zcu.getTarget().cpu.arch == .x86_64;
+        if (fn_info.is_var_args or (fn_info.cc != .auto and !is_sysv_call and !is_win64_call)) return self.fail("call_cc");
 
         const ret_ty: Type = .fromInterned(fn_info.return_type);
         const ret_abi = self.classifyRetAbi(ret_ty) orelse return self.fail("call_ret_abi");
-        if (is_sysv_call and ret_abi != .none and ret_abi != .scalar) return self.fail("call_cc");
+        if ((is_sysv_call or is_win64_call) and ret_abi != .none and ret_abi != .scalar) return self.fail("call_cc");
 
         var reg_args: std.ArrayListUnmanaged(InstId) = .empty;
         defer reg_args.deinit(self.gpa);
@@ -4307,9 +4330,12 @@ const LowerCtx = struct {
             try reg_args.append(self.gpa, callee_ptr);
         }
 
-        var gp_left: usize = if (is_sysv_call) 6 else if (self.any_error_tracing) 7 else 8;
-        var fp_left: usize = 8;
-        var stack_off: u64 = 0;
+        var gp_left: usize = if (is_sysv_call) 6 else if (is_win64_call) 4 else if (self.any_error_tracing) 7 else 8;
+        var fp_left: usize = if (is_win64_call) 4 else 8;
+        // Win64 mandates 32 bytes of caller-allocated shadow/home space at `[rsp + 0..32)`
+        // before every outgoing `call`, with stack args starting at `[rsp + 32]`.
+        var stack_off: u64 = if (is_win64_call) 32 else 0;
+        var win64_slot: usize = 0;
         var max_stack_align: u64 = 16;
 
         // Allocate sret slot and pass as first GP param if needed.
@@ -4332,7 +4358,7 @@ const LowerCtx = struct {
             const arg_ty = self.air.typeOf(arg_ref, ip);
             if (!arg_ty.hasRuntimeBits(zcu)) continue;
             if (arg_ty.isVector(zcu)) return self.fail("call_arg_vec");
-            if (is_sysv_call and self.mapScalarType(arg_ty) == null) return self.fail("call_cc");
+            if ((is_sysv_call or is_win64_call) and self.mapScalarType(arg_ty) == null) return self.fail("call_cc");
             const v = try self.lowerRef(arg_ref);
             try eval_args.append(self.gpa, .{ .ty = arg_ty, .val = v, .ref = arg_ref });
         }
@@ -4391,6 +4417,26 @@ const LowerCtx = struct {
         for (eval_args.items, 0..) |ea, arg_idx| {
             const is_nc = zest_call_all_nc or (arg_idx < 32 and ((callee_nc & (@as(u32, 1) << @intCast(arg_idx))) != 0));
             const arg_ty = ea.ty;
+            if (is_win64_call) {
+                if (ea.val != .scalar) return self.fail("call_win64_val");
+                if (win64_slot < 4) {
+                    win64_slot += 1;
+                    if (is_nc and reg_args.items.len < 32) {
+                        ssa_nc_mask |= @as(u32, 1) << @intCast(reg_args.items.len);
+                    }
+                    try reg_args.append(self.gpa, ea.val.scalar);
+                } else {
+                    // Win64 stack argument in 8-byte slot at `[rsp + 32 + (slot - 4) * 8]`.
+                    if (stack_off > std.math.maxInt(i32) - 64) return self.fail("call_stack_ovf");
+                    const dst_ptr = try self.func.appendInst(self.gpa, self.cur_bb, .call_arg_addr, .ptr, .{
+                        .param_index = @intCast(stack_off),
+                    });
+                    const param_align: u64 = arg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+                    try self.emitStoreVal(dst_ptr, 0, arg_ty, ea.val, memFlagsForAlign(param_align, false), false);
+                    stack_off = std.math.add(u64, stack_off, 8) catch return self.fail("call_stack_end_ovf");
+                }
+                continue;
+            }
             if (arg_ty.zigTypeTag(zcu) == .float) {
                 if (fp_left >= 1) {
                     fp_left -= 1;
@@ -4515,7 +4561,8 @@ pub fn lowerAirToSsa(
     const fn_ty: Type = .fromInterned(func_info.ty);
     const fn_info = zcu.typeToFunc(fn_ty) orelse return error.Unsupported;
     const is_sysv_cc = fn_info.cc == .x86_64_sysv and !opts.any_error_tracing;
-    if (fn_info.is_var_args or (fn_info.cc != .auto and !is_sysv_cc)) {
+    const is_win64_cc = fn_info.cc == .x86_64_win and !opts.any_error_tracing;
+    if (fn_info.is_var_args or (fn_info.cc != .auto and !is_sysv_cc and !is_win64_cc)) {
         if (opts.why_out) |w| w.* = "fn_cc";
         return error.Unsupported;
     }
@@ -4525,7 +4572,7 @@ pub fn lowerAirToSsa(
     const fqn = owner_nav_obj.fqn.toSlice(ip);
     var out = Func.init(fqn, target);
     errdefer out.deinit(gpa);
-    out.is_sysv_cc = is_sysv_cc;
+    out.abi_cc = if (is_sysv_cc) .sysv else if (is_win64_cc) .win64 else .auto;
 
     const is_extern = (owner_nav_obj.getExtern(ip) != null) or
         (if (owner_nav_obj.resolved) |r| r.is_extern_decl else false);
@@ -4553,14 +4600,16 @@ pub fn lowerAirToSsa(
         .vals = vals,
         .fn_ret_ty = ret_ty,
         .fn_ret_abi = .none,
-        .arg_gp_left = if (is_sysv_cc) 6 else if (opts.any_error_tracing) 7 else 8,
-        .arg_fp_left = 8,
+        .arg_gp_left = if (is_sysv_cc) 6 else if (is_win64_cc) 4 else if (opts.any_error_tracing) 7 else 8,
+        .arg_fp_left = if (is_win64_cc) 4 else 8,
+        // Win64 incoming stack args start above the caller's 32-byte home/shadow space (`[rbp + 48]`).
+        .arg_stack_off = if (is_win64_cc) 32 else 0,
         .cur_bb = entry_bb,
     };
     defer ctx.deinit();
 
     const ret_abi = ctx.classifyRetAbi(ret_ty) orelse return ctx.fail("fn_ret_abi");
-    if (is_sysv_cc and ret_abi != .none and ret_abi != .scalar) return ctx.fail("sysv_ret_abi");
+    if ((is_sysv_cc or is_win64_cc) and ret_abi != .none and ret_abi != .scalar) return ctx.fail("c_ret_abi");
     ctx.fn_ret_abi = ret_abi;
 
     switch (ret_abi) {

@@ -21,6 +21,8 @@ pub const LayoutError = error{
 pub const FrameInputs = struct {
     /// Bitmask of callee-saved GP registers used by the function (`alloc.used_callee_saved_gp`).
     used_callee_saved_gp: u64 = 0,
+    /// Bitmask of callee-saved FP/XMM registers saved in the prologue (Win64 `xmm6..xmm15`).
+    used_callee_saved_fp: u64 = 0,
     /// RA spill slots (`alloc.spill_slots`).
     spill_slots: []const regalloc.SpillSlotInfo = &.{},
     /// Optional per-IR-slot usage flags (`slot_used[i] == true` forces zero-size slots to
@@ -32,17 +34,17 @@ pub const FrameInputs = struct {
     has_arg_addr: bool = false,
     /// True iff targeting AVX (Zig `.auto` ABI requires 32-byte aligned `rsp` before calls).
     has_avx: bool = false,
-    /// True iff targeting Windows (4 KiB stack-probe ceiling in ZestSSA).
+    /// True iff targeting Windows (prologue emits stack probes for adjustments > 4 KiB).
     needs_stack_probe: bool = false,
 };
 
-/// Exact x86_64 SysV / Zig `.auto` ABI stack-frame layout computed before MIR emission.
+/// Exact x86_64 SysV / Win64 / Zig `.auto` ABI stack-frame layout computed before MIR emission.
 ///
-/// How: Lays out callee-saved GP pushes, IR `StackSlot`s, and RA `SpillSlot`s at negative
-/// `rbp`-relative offsets, enforces 16-byte frame alignment and optional AVX / over-aligned
-/// call-stack dynamic alignment, and exposes `totalStackBytes()` giving the exact worst-case
-/// stack bytes consumed by the function (including the 8-byte return address pushed by the
-/// caller's `call` instruction).
+/// How: Lays out callee-saved GP pushes, 16-byte aligned callee-saved XMM slots (Win64),
+/// IR `StackSlot`s, and RA `SpillSlot`s at negative `rbp`-relative offsets, enforces 16-byte
+/// frame alignment and optional AVX / over-aligned call-stack dynamic alignment, and exposes
+/// `totalStackBytes()` giving the exact worst-case stack bytes consumed by the function
+/// (including the 8-byte return address pushed by the caller's `call` instruction).
 pub const FrameLayout = struct {
     /// Negative `rbp`-relative displacement for each IR `StackSlot`.
     slot_disps: []i32,
@@ -50,11 +52,16 @@ pub const FrameLayout = struct {
     spill_disps: []i32,
     /// Number of callee-saved GP registers pushed in the prologue.
     saved_gp_count: u8,
+    /// Number of callee-saved XMM registers saved at 16B-aligned slots (Win64 `xmm6..xmm15`).
+    saved_fp_count: u8,
+    /// Negative `rbp`-relative displacement of the first saved XMM slot (`0` when `saved_fp_count == 0`).
+    /// Slot `k` (`0 <= k < saved_fp_count`) sits at `saved_fp_base_disp - k * 16` and is 16-byte aligned.
+    saved_fp_base_disp: i32,
     /// Total bytes pushed for callee-saved GP registers (`saved_gp_count * 8`).
     saved_bytes: u32,
-    /// Bytes subtracted from `rsp` for local slots, spill slots, and 16-byte alignment padding.
+    /// Bytes subtracted from `rsp` for saved XMM slots, local slots, spill slots, and 16-byte alignment padding.
     sub_rsp_bytes: u32,
-    /// Bytes subtracted from `rsp` for outgoing stack-passed call arguments.
+    /// Bytes subtracted from `rsp` for outgoing stack-passed call arguments (and Win64 32B shadow space).
     call_stack_aligned: u32,
     /// Worst-case bytes subtracted by `and rsp, -stack_align` when dynamic alignment is emitted.
     dynamic_align_pad_bytes: u32,
@@ -103,6 +110,7 @@ pub fn compute(
     inputs: FrameInputs,
 ) LayoutError!FrameLayout {
     const saved_gp_count: u8 = @intCast(@popCount(inputs.used_callee_saved_gp));
+    const saved_fp_count: u8 = @intCast(@popCount(inputs.used_callee_saved_fp));
     const saved_bytes: u32 = @as(u32, saved_gp_count) * 8;
 
     if (ssa_func.call_stack_align == 0 or ssa_func.call_stack_align > 64 or !std.math.isPowerOfTwo(ssa_func.call_stack_align)) {
@@ -117,10 +125,24 @@ pub fn compute(
     const spill_disps = try gpa.alloc(i32, inputs.spill_slots.len);
     errdefer gpa.free(spill_disps);
 
-    const max_stack_frame: u64 = if (inputs.needs_stack_probe) 4096 else 262144;
+    // Both POSIX and Windows support up to 256 KiB frames: on Windows (`needs_stack_probe`),
+    // `emit_mir.zig` emits page-by-page stack probes whenever `rsp` adjustment exceeds 4 KiB.
+    const max_stack_frame: u64 = 262144;
     // Track cursor in u64 so pathological huge slots cleanly return `error.Unsupported`
     // rather than overflowing u32/i32.
     var frame_cursor: u64 = saved_bytes;
+
+    // Reserve 16-byte aligned slots for Win64 callee-saved XMM registers (`xmm6..xmm15`).
+    // Because `rbp` is 16-byte aligned at entry (`push rbp; mov rbp, rsp`), any negative
+    // multiple of 16 relative to `rbp` is guaranteed 16-byte aligned for `(v)movdqa`.
+    var saved_fp_base_disp: i32 = 0;
+    if (saved_fp_count > 0) {
+        frame_cursor = std.mem.alignForward(u64, frame_cursor, 16);
+        saved_fp_base_disp = -@as(i32, @intCast(frame_cursor + 16));
+        frame_cursor += @as(u64, saved_fp_count) * 16;
+        if (frame_cursor - saved_bytes > max_stack_frame) return error.Unsupported;
+    }
+
     for (ssa_func.slots.items, 0..) |slot, i| {
         const is_used = if (inputs.slot_used) |su| su[i] else false;
         if (slot.size == 0 and !is_used) {
@@ -143,7 +165,7 @@ pub fn compute(
 
     const raw_local_bytes: u64 = frame_cursor - saved_bytes;
     const has_call_stack = ssa_func.call_stack_bytes > 0;
-    const has_frame = (saved_gp_count > 0) or (raw_local_bytes > 0) or inputs.has_calls or inputs.has_arg_addr or has_call_stack;
+    const has_frame = (saved_gp_count > 0) or (saved_fp_count > 0) or (raw_local_bytes > 0) or inputs.has_calls or inputs.has_arg_addr or has_call_stack;
     // Zig `.auto` ABI requires 32-byte aligned `rsp` before calls on AVX targets (callees may
     // allocate 32-byte aligned `@Vector` locals relative to `rbp`).
     const base_stack_align: u32 = if (inputs.has_avx) 32 else 16;
@@ -173,6 +195,8 @@ pub fn compute(
         .slot_disps = slot_disps,
         .spill_disps = spill_disps,
         .saved_gp_count = saved_gp_count,
+        .saved_fp_count = saved_fp_count,
+        .saved_fp_base_disp = saved_fp_base_disp,
         .saved_bytes = saved_bytes,
         .sub_rsp_bytes = @intCast(sub_rsp_bytes_u64),
         .call_stack_aligned = @intCast(call_stack_aligned_u64),

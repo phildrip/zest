@@ -548,12 +548,26 @@ pub const ParamDerefInfo = packed struct(u32) {
     align_log2: u4 = 0,
 };
 
+/// Calling convention ABI targeted by a ZestSSA function.
+///
+/// Why: Distinguishes Zig's internal `.auto` (`zigcc`) calling convention from
+/// platform C ABIs (`callconv(.c)` -> `.sysv` on ELF/Mach-O x86_64, `.win64` on
+/// Windows x86_64) so ISel, frame layout, MIR emission, and `func_cache` stay
+/// strictly ABI-exact.
+pub const AbiCc = enum(u2) {
+    /// Zig internal calling convention (`.auto` / `zigcc`).
+    auto = 0,
+    /// System V AMD64 C calling convention (`.x86_64_sysv`).
+    sysv = 1,
+    /// Microsoft x64 / Windows C calling convention (`.x86_64_win`).
+    win64 = 2,
+};
+
 pub const Func = struct {
     name: []const u8,
     target: TargetConfig,
-    /// True iff this function uses the System V AMD64 C calling convention (`callconv(.c)` / `.x86_64_sysv`)
-    /// rather than Zig's `.auto` (`zigcc`) calling convention.
-    is_sysv_cc: bool = false,
+    /// Calling convention ABI for this function (`.auto`, `.sysv`, or `.win64`).
+    abi_cc: AbiCc = .auto,
     /// True iff this function passed Core Zest (`-fzest` / `.zest`) verification with no
     /// analysis errors, enabling borrow/noalias/immutability optimizations in ZestSSA.
     /// Always `false` for plain Zig functions.

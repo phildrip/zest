@@ -412,11 +412,10 @@ pub fn select(
     if (func.blocks.items.len == 0) return error.Unsupported;
 
     // Validate live stack slots fit the rbp-relative 16B-aligned frame model.
-    // On targets requiring stack probing (e.g. Windows), stay under 1 guard page (3840B);
-    // on Linux/POSIX, allow up to 256 KiB stack frames.
+    // Both POSIX and Windows support up to 256 KiB frames (Windows prologues emit stack probes).
     // Note: non-escaping 32B vector slots promoted by `mem2reg` have `size == 0` and are skipped;
     // any surviving >16B-aligned slot falls back to `CodeGen` so `*align(32)` addresses stay exact.
-    const max_slot_frame: u64 = if (opts.needs_stack_probe) 3840 else 262144;
+    const max_slot_frame: u64 = 262144;
     var total_slot_bytes: u64 = 0;
     for (func.slots.items) |slot| {
         if (slot.size == 0) continue;
@@ -434,12 +433,14 @@ pub fn select(
         if (scalarRegClass(func.ret_types.items[0]) == null) return error.Unsupported;
     }
 
-    const target_desc = if (func.is_sysv_cc)
-        xtarget.sysv_target_desc
-    else if (opts.any_error_tracing)
-        xtarget.auto_target_desc_err_trace
-    else
-        xtarget.auto_target_desc;
+    const target_desc = switch (func.abi_cc) {
+        .sysv => xtarget.sysv_target_desc,
+        .win64 => xtarget.win64_target_desc,
+        .auto => if (opts.any_error_tracing)
+            xtarget.auto_target_desc_err_trace
+        else
+            xtarget.auto_target_desc,
+    };
 
     var out: IselResult = .{
         .vfunc = mach.VFunc.init(func.name, target_desc),
@@ -497,14 +498,16 @@ pub fn select(
     @memset(inst_vreg, .none);
 
     // Pre-allocate VRegs for all block parameters:
-    // - bb0 params are mapped to fixed `.auto` (or `.x86_64_sysv`) entry ABI regs via `entry_args`.
+    // - bb0 params are mapped to fixed `.auto`, `.x86_64_sysv`, or `.x86_64_win` entry ABI regs.
     // - bb1..bbN params become MBlock params.
-    const param_gprs: []const mach.PhysReg = if (func.is_sysv_cc)
-        &xtarget.sysv_int_param_regs
-    else if (opts.any_error_tracing)
-        xtarget.auto_int_param_regs[0..7]
-    else
-        &xtarget.auto_int_param_regs;
+    const param_gprs: []const mach.PhysReg = switch (func.abi_cc) {
+        .sysv => &xtarget.sysv_int_param_regs,
+        .win64 => &xtarget.win64_int_param_regs,
+        .auto => if (opts.any_error_tracing)
+            xtarget.auto_int_param_regs[0..7]
+        else
+            &xtarget.auto_int_param_regs,
+    };
     const max_gp_params: usize = param_gprs.len;
     {
         const entry_blk = func.blockConst(BlockId.fromIndex(0));
@@ -513,12 +516,21 @@ pub fn select(
 
         var gp_i: usize = 0;
         var fp_i: usize = 0;
+        var win64_pos: usize = 0;
         for (entry_blk.params.items) |pid| {
             const pty = func.instConst(pid).ty;
             if (pty == .v256 and !opts.has_avx2) return error.Unsupported;
             const rc = scalarRegClass(pty) orelse return error.Unsupported;
             const bs = scalarByteSize(pty) orelse return error.Unsupported;
-            const preg = switch (rc) {
+            const preg = if (func.abi_cc == .win64) blk: {
+                if (win64_pos >= 4) return error.Unsupported;
+                const r = switch (rc) {
+                    .gp => xtarget.win64_int_param_regs[win64_pos],
+                    .fp => xtarget.win64_fp_param_regs[win64_pos],
+                };
+                win64_pos += 1;
+                break :blk r;
+            } else switch (rc) {
                 .gp => blk: {
                     if (gp_i >= max_gp_params) return error.Unsupported;
                     const r = param_gprs[gp_i];
@@ -3019,19 +3031,31 @@ const Ctx = struct {
                     });
                 }
                 const is_sysv_call = inst.data.call.cc == @backingInt(std.builtin.CallingConvention.Tag.x86_64_sysv);
+                const is_win64_call = inst.data.call.cc == @backingInt(std.builtin.CallingConvention.Tag.x86_64_win);
                 const call_args = if (is_indirect) raw_args[1..] else raw_args;
                 const call_int_regs: []const mach.PhysReg = if (is_sysv_call)
                     &xtarget.sysv_int_param_regs
+                else if (is_win64_call)
+                    &xtarget.win64_int_param_regs
                 else if (self.opts.any_error_tracing)
                     xtarget.auto_int_param_regs[0..7]
                 else
                     &xtarget.auto_int_param_regs;
                 var gp_i: usize = 0;
                 var fp_i: usize = 0;
+                var win64_pos: usize = 0;
                 for (call_args) |arg_id| {
                     const arg_ty = self.func.instConst(arg_id).ty;
                     const arg_rc = scalarRegClass(arg_ty) orelse return error.Unsupported;
-                    const preg = switch (arg_rc) {
+                    const preg = if (is_win64_call) blk: {
+                        if (win64_pos >= 4) return error.Unsupported;
+                        const r = switch (arg_rc) {
+                            .gp => xtarget.win64_int_param_regs[win64_pos],
+                            .fp => xtarget.win64_fp_param_regs[win64_pos],
+                        };
+                        win64_pos += 1;
+                        break :blk r;
+                    } else switch (arg_rc) {
                         .gp => blk: {
                             if (gp_i >= call_int_regs.len) return error.Unsupported;
                             const r = call_int_regs[gp_i];
@@ -3054,16 +3078,23 @@ const Ctx = struct {
 
                 const clobbers_gp = if (is_sysv_call)
                     xtarget.sysv_call_clobbers_gp
+                else if (is_win64_call)
+                    xtarget.win64_call_clobbers_gp
                 else if (self.opts.any_error_tracing)
                     xtarget.auto_call_clobbers_gp_err_trace
                 else
                     xtarget.auto_call_clobbers_gp;
+                // Conservatively treat all outgoing calls (including `.x86_64_win`) as clobbering
+                // `xmm0..xmm15`: upstream `CodeGen.zig` fallback Win64 callees do not preserve
+                // `xmm6..xmm15`, and AVX2 upper 128-bit YMM lanes are volatile on Win64.
+                // (ZestSSA `.win64` callees still strictly save/restore `xmm6..xmm15` for external callers.)
+                const clobbers_fp = xtarget.auto_call_clobbers_fp;
                 self.out.has_calls = true;
                 if (is_indirect) {
                     _ = try vf.appendInst(self.gpa, mb, @backingInt(X86Op.call_indirect), ops.items, .{
                         .flags = .{ .is_call = true },
                         .clobbers_gp = clobbers_gp,
-                        .clobbers_fp = xtarget.auto_call_clobbers_fp,
+                        .clobbers_fp = clobbers_fp,
                     });
                 } else {
                     const nav_idx: u32 = @intCast(self.out.call_navs.items.len);
@@ -3072,7 +3103,7 @@ const Ctx = struct {
                         .flags = .{ .is_call = true },
                         .payload = nav_idx,
                         .clobbers_gp = clobbers_gp,
-                        .clobbers_fp = xtarget.auto_call_clobbers_fp,
+                        .clobbers_fp = clobbers_fp,
                     });
                 }
             },

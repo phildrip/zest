@@ -114,11 +114,41 @@ pub const sysv_int_param_regs = [6]PhysReg{
     gp.rdi, gp.rsi, gp.rdx, gp.rcx, gp.r8, gp.r9,
 };
 
-/// Full clobber mask for a `.auto` call (includes caller-saved allocatable + scratch).
+/// Microsoft x64 (Win64) C calling convention (`callconv(.c)` / `.x86_64_win`) on x86_64:
+/// - Caller-saved GP: rax, rdx, rcx, r8, r9, r11 (plus scratch r10)
+/// - Callee-saved GP: rbx, rsi, rdi, r12, r13, r14, r15
+/// - Caller-saved FP: xmm0..xmm5
+/// - Callee-saved FP: xmm6..xmm14 (plus scratch xmm15, saved/restored by `emit_mir` when touched)
+pub const win64_target_desc: TargetDesc = .{
+    .gp_allocatable = 0b11_1110_1111_1111, // bits 0..7 and 9..13 (excludes scratch bit 8 = r10)
+    .fp_allocatable = 0b0111_1111_1111_1111, // bits 0..14 (excludes scratch bit 15 = xmm15)
+    .gp_caller_saved = 0b00_0010_1100_1011, // rax, rdx, rcx, r8, r9, r11
+    .gp_callee_saved = 0b11_1100_0011_0100, // rbx, rsi, rdi, r14, r15, r12, r13
+    .fp_caller_saved = 0b0000_0000_0011_1111, // xmm0..xmm5
+    .fp_callee_saved = 0b0111_1111_1100_0000, // xmm6..xmm14
+    .scratch_gp = gp.r10,
+    .scratch_fp = fp.xmm15,
+};
+
+/// Win64 positional integer parameter registers (slots 0..3 -> `rcx, rdx, r8, r9`).
+pub const win64_int_param_regs = [4]PhysReg{
+    gp.rcx, gp.rdx, gp.r8, gp.r9,
+};
+
+/// Win64 positional FP/SSE parameter registers (slots 0..3 -> `xmm0, xmm1, xmm2, xmm3`).
+pub const win64_fp_param_regs = [4]PhysReg{
+    fp.xmm0, fp.xmm1, fp.xmm2, fp.xmm3,
+};
+
+/// Full clobber mask for a `.auto`, `.x86_64_sysv`, or `.x86_64_win` call (caller-saved + scratch).
 pub const auto_call_clobbers_gp: u64 = auto_target_desc.gp_caller_saved | gp.r10.mask();
 pub const auto_call_clobbers_gp_err_trace: u64 = auto_target_desc_err_trace.gp_caller_saved | gp.r10.mask();
 pub const sysv_call_clobbers_gp: u64 = sysv_target_desc.gp_caller_saved | gp.r10.mask();
+pub const win64_call_clobbers_gp: u64 = win64_target_desc.gp_caller_saved | gp.r10.mask();
 pub const auto_call_clobbers_fp: u64 = auto_target_desc.fp_caller_saved | fp.xmm15.mask();
+/// Win64 preserves lower 128 bits of `xmm6..xmm15`, so non-AVX2 callers only lose `xmm0..xmm5`.
+/// (AVX2 callers conservatively use `auto_call_clobbers_fp` because upper 128-bit YMM lanes are volatile.)
+pub const win64_call_clobbers_fp: u64 = win64_target_desc.fp_caller_saved;
 
 /// `.auto` integer parameter registers (shrinks by 1 when `any_error_tracing` reserves `r9`).
 pub const auto_int_param_regs = [8]PhysReg{

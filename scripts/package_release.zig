@@ -1,18 +1,20 @@
-//! Pure-Zig/Zest release packager for Zest v0.1.0+ Linux x86_64 tarballs.
+//! Pure-Zig/Zest release packager for Zest v0.1.0+ release archives
+//! (`x86_64-linux`, `aarch64-macos` `.tar.xz`, and `x86_64-windows` `.zip`).
 //!
 //! Stages a self-contained `zest-<version>-<target>/` tree containing:
-//!   - `bin/zest` (the compiled Zest binary, mode `0o755`)
-//!   - `bin/zig`  (relative symlink `zig -> zest` for drop-in Zig CLI compatibility)
+//!   - POSIX: `bin/zest` (mode `0o755`) + relative symlink `bin/zig -> zest`
+//!   - Windows: `bin/zest.exe` + `bin/zig.exe` (drop-in Zig CLI compatibility without symlinks)
 //!   - `lib/zig/` (standard library, compiler JIT tools, and `init` / `init-zest` templates,
 //!                 mirroring `build.zig`'s cache/testdata exclusions)
 //!   - `docs/`    (Diataxis user & reference documentation)
 //!   - `LICENSE` and `README.md`
 //!
-//! Compresses the staged directory into `zest-<version>-<target>.tar.xz` via `tar` + `xz`
-//! (capped to `<= 6` threads by default) and computes `SHA256SUMS.txt` in pure Zig via
+//! Compresses the staged directory into `zest-<version>-<target>.tar.xz` (POSIX) or
+//! `zest-<version>-<target>.zip` (Windows) and computes `SHA256SUMS.txt` in pure Zig via
 //! streaming `std.crypto.hash.sha2.Sha256` (zero whole-file allocation).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Dir = Io.Dir;
@@ -77,6 +79,30 @@ pub const ParseError = error{
     UnknownOption,
 };
 
+/// Release archive container format selected from the target triple.
+pub const ArchiveFormat = enum {
+    tar_xz,
+    zip,
+
+    /// File extension including leading dot (`".tar.xz"` or `".zip"`).
+    pub fn extension(self: ArchiveFormat) []const u8 {
+        return switch (self) {
+            .tar_xz => ".tar.xz",
+            .zip => ".zip",
+        };
+    }
+};
+
+/// Returns `true` iff `target` targets Windows (e.g. `"x86_64-windows"` or `"x86_64-windows-gnu"`).
+pub fn isWindowsTarget(target: []const u8) bool {
+    return std.mem.indexOf(u8, target, "windows") != null;
+}
+
+/// Returns the canonical release archive format for `target` (`.zip` for Windows, `.tar_xz` for Linux/macOS).
+pub fn archiveFormatForTarget(target: []const u8) ArchiveFormat {
+    return if (isWindowsTarget(target)) .zip else .tar_xz;
+}
+
 /// Validates a path-segment identifier (`--version` or `--target`) used in archive names.
 ///
 /// Rejects empty strings, path traversal (`..`, `/`, `\`), whitespace, and `+` because
@@ -103,17 +129,39 @@ pub fn stripBuildMetadata(ver: []const u8) []const u8 {
     return ver;
 }
 
+/// Returns `true` iff `c` is a POSIX or Windows path separator (`'/'` or `'\\'`).
+fn isAnyPathSep(c: u8) bool {
+    return c == '/' or c == '\\';
+}
+
+/// Returns `true` if normalized path `child` equals `parent` or resides strictly inside `parent`,
+/// treating both `'/'` and `'\\'` as path separators. When `case_insensitive` is `true`
+/// (Windows hosts), compares ASCII letters case-insensitively.
+pub fn isPathInsideEx(child: []const u8, parent: []const u8, case_insensitive: bool) bool {
+    const norm_child = std.mem.trimEnd(u8, child, "/\\");
+    const norm_parent = std.mem.trimEnd(u8, parent, "/\\");
+    if (norm_parent.len == 0) return true;
+    if (norm_child.len < norm_parent.len) return false;
+
+    for (norm_parent, 0..) |pc, i| {
+        const cc = norm_child[i];
+        if (isAnyPathSep(pc) and isAnyPathSep(cc)) continue;
+        if (case_insensitive) {
+            if (std.ascii.toLower(pc) != std.ascii.toLower(cc)) return false;
+        } else {
+            if (pc != cc) return false;
+        }
+    }
+    if (norm_child.len == norm_parent.len) return true;
+    return isAnyPathSep(norm_child[norm_parent.len]);
+}
+
 /// Returns `true` if normalized path `child` equals `parent` or resides strictly inside `parent`.
 ///
 /// Used to reject `--out-dir` pointing inside `<repo-root>/lib` or `<repo-root>/docs`,
-/// which would otherwise cause self-recursive directory staging.
+/// which would otherwise cause self-recursive directory staging on both POSIX and Windows.
 pub fn isPathInside(child: []const u8, parent: []const u8) bool {
-    const norm_child = std.mem.trimEnd(u8, child, "/");
-    const norm_parent = std.mem.trimEnd(u8, parent, "/");
-    if (norm_parent.len == 0) return true;
-    if (std.mem.eql(u8, norm_child, norm_parent)) return true;
-    if (norm_child.len <= norm_parent.len) return false;
-    return std.mem.startsWith(u8, norm_child, norm_parent) and norm_child[norm_parent.len] == '/';
+    return isPathInsideEx(child, parent, builtin.os.tag == .windows);
 }
 
 /// Parses and validates `argv[1..]` into a `Config`.
@@ -282,25 +330,35 @@ pub const StageStats = struct {
 
 /// Stages the complete `zest-<version>-<target>/` layout inside `stage_dir`.
 ///
-/// Sets `bin/zest` explicitly to POSIX mode `0o755` (`rwxr-xr-x`, never world-writable
-/// `0o777`). Separated from `tar` invocation so unit tests can verify the exact staged
-/// tree, symlink, permissions, and exclusions in milliseconds.
+/// For POSIX targets (`is_windows == false`), writes `bin/zest` (explicitly mode `0o755`
+/// on POSIX hosts) and a relative symlink `bin/zig -> zest`. For Windows targets
+/// (`is_windows == true`), writes `bin/zest.exe` and `bin/zig.exe` so ZIP extraction
+/// works without requiring Windows developer-mode symlink privileges. Separated from
+/// archive creation so unit tests can verify exact layout, permissions, and exclusions.
 pub fn stageReleaseDir(
     io: Io,
     repo_dir: Dir,
     compiler_dir: Dir,
     compiler_sub_path: []const u8,
     stage_dir: Dir,
+    is_windows: bool,
 ) !StageStats {
-    // 1. bin/zest (0o755) + bin/zig -> zest symlink
+    // 1. bin/zest(+zig) or bin/zest.exe(+zig.exe)
     var bin_dir = try stage_dir.createDirPathOpen(io, "bin", .{});
     defer bin_dir.close(io);
 
-    try compiler_dir.copyFile(compiler_sub_path, bin_dir, "zest", io, .{});
-    var zest_file = try bin_dir.openFile(io, "zest", .{});
-    defer zest_file.close(io);
-    try zest_file.setPermissions(io, Io.File.Permissions.fromMode(0o755));
-    try bin_dir.symLink(io, "zest", "zig", .{});
+    if (is_windows) {
+        try compiler_dir.copyFile(compiler_sub_path, bin_dir, "zest.exe", io, .{});
+        try compiler_dir.copyFile(compiler_sub_path, bin_dir, "zig.exe", io, .{});
+    } else {
+        try compiler_dir.copyFile(compiler_sub_path, bin_dir, "zest", io, .{});
+        if (builtin.os.tag != .windows) {
+            var zest_file = try bin_dir.openFile(io, "zest", .{});
+            defer zest_file.close(io);
+            try zest_file.setPermissions(io, Io.File.Permissions.fromMode(0o755));
+        }
+        try bin_dir.symLink(io, "zest", "zig", .{});
+    }
 
     // 2. lib/zig/ (excluding build caches, testdata fixtures, and lib-internal README.md/test.zig)
     var src_lib = try repo_dir.openDir(io, "lib", .{ .iterate = true });
@@ -393,8 +451,10 @@ pub fn main(init: std.process.Init) !u8 {
     else
         try queryCompilerVersion(arena, io, cfg.compiler);
 
+    const is_windows = isWindowsTarget(cfg.target);
+    const fmt = archiveFormatForTarget(cfg.target);
     const release_name = try std.fmt.allocPrint(arena, "zest-{s}-{s}", .{ version, cfg.target });
-    const tarball_name = try std.fmt.allocPrint(arena, "{s}.tar.xz", .{release_name});
+    const archive_name = try std.fmt.allocPrint(arena, "{s}{s}", .{ release_name, fmt.extension() });
 
     var repo_dir = try Dir.cwd().openDir(io, cfg.repo_root, .{});
     defer repo_dir.close(io);
@@ -416,46 +476,85 @@ pub fn main(init: std.process.Init) !u8 {
     // Clean any stale staging directory from a previous run so symlinks and files are fresh.
     out_dir.deleteTree(io, release_name) catch {};
 
-    // Scope `stage_dir` so its file descriptor is closed before `tar` and `deleteTree` run.
+    // Scope `stage_dir` so its file descriptor is closed before archiving and `deleteTree` run.
     const stats = blk: {
         var stage_dir = try out_dir.createDirPathOpen(io, release_name, .{});
         defer stage_dir.close(io);
 
         std.debug.print("Staging {s} into {s}/{s}...\n", .{ release_name, cfg.out_dir, release_name });
-        break :blk try stageReleaseDir(io, repo_dir, Dir.cwd(), cfg.compiler, stage_dir);
+        break :blk try stageReleaseDir(io, repo_dir, Dir.cwd(), cfg.compiler, stage_dir, is_windows);
     };
-    std.debug.print(
-        "Staged bin/zest (0o755) + bin/zig -> zest, {d} lib/zig files, {d} docs files, LICENSE, README.md.\n",
-        .{ stats.lib_files, stats.docs_files },
-    );
+    if (is_windows) {
+        std.debug.print(
+            "Staged bin/zest.exe + bin/zig.exe, {d} lib/zig files, {d} docs files, LICENSE, README.md.\n",
+            .{ stats.lib_files, stats.docs_files },
+        );
+    } else {
+        std.debug.print(
+            "Staged bin/zest (0o755) + bin/zig -> zest, {d} lib/zig files, {d} docs files, LICENSE, README.md.\n",
+            .{ stats.lib_files, stats.docs_files },
+        );
+    }
 
-    // Build tarball with `tar -I "xz -T<N> -<level>" -cf <tarball> -C <out_dir> <release_name>`.
-    const tarball_path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ cfg.out_dir, tarball_name });
-    const xz_cmd = try std.fmt.allocPrint(arena, "xz -T{d} -{d}", .{ cfg.xz_threads, cfg.xz_level });
-
-    std.debug.print("Archiving {s} ({s})...\n", .{ tarball_path, xz_cmd });
-    const tar_res = try std.process.run(gpa, io, .{
-        .argv = &.{ "tar", "-I", xz_cmd, "-cf", tarball_path, "-C", cfg.out_dir, release_name },
-        .stdout_limit = .limited(64 * 1024),
-        .stderr_limit = .limited(64 * 1024),
-    });
-    defer gpa.free(tar_res.stdout);
-    defer gpa.free(tar_res.stderr);
-
-    switch (tar_res.term) {
-        .exited => |code| if (code != 0) {
-            std.debug.print("error: tar failed (exit {d}): {s}\n", .{ code, tar_res.stderr });
-            return 1;
+    const archive_path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ cfg.out_dir, archive_name });
+    switch (fmt) {
+        .tar_xz => {
+            const xz_cmd = try std.fmt.allocPrint(arena, "xz -T{d} -{d}", .{ cfg.xz_threads, cfg.xz_level });
+            std.debug.print("Archiving {s} ({s})...\n", .{ archive_path, xz_cmd });
+            const tar_res = try std.process.run(gpa, io, .{
+                .argv = &.{ "tar", "-I", xz_cmd, "-cf", archive_path, "-C", cfg.out_dir, release_name },
+                .stdout_limit = .limited(64 * 1024),
+                .stderr_limit = .limited(64 * 1024),
+            });
+            defer gpa.free(tar_res.stdout);
+            defer gpa.free(tar_res.stderr);
+            switch (tar_res.term) {
+                .exited => |code| if (code != 0) {
+                    std.debug.print("error: tar failed (exit {d}): {s}\n", .{ code, tar_res.stderr });
+                    return 1;
+                },
+                else => {
+                    std.debug.print("error: tar terminated abnormally\n", .{});
+                    return 1;
+                },
+            }
         },
-        else => {
-            std.debug.print("error: tar terminated abnormally\n", .{});
-            return 1;
+        .zip => {
+            // Remove any stale zip so `zip` / `bsdtar` never appends into an old archive.
+            out_dir.deleteFile(io, archive_name) catch {};
+            std.debug.print("Archiving {s} (zip)...\n", .{archive_path});
+            const zip_res = if (builtin.os.tag == .windows)
+                // Windows 10/11 & GitHub Actions `windows-latest` ship `bsdtar` supporting `-a` (.zip).
+                try std.process.run(gpa, io, .{
+                    .argv = &.{ "tar", "-a", "-cf", archive_path, "-C", cfg.out_dir, release_name },
+                    .stdout_limit = .limited(64 * 1024),
+                    .stderr_limit = .limited(64 * 1024),
+                })
+            else
+                try std.process.run(gpa, io, .{
+                    .argv = &.{ "zip", "-rq", archive_name, release_name },
+                    .cwd = .{ .path = cfg.out_dir },
+                    .stdout_limit = .limited(64 * 1024),
+                    .stderr_limit = .limited(64 * 1024),
+                });
+            defer gpa.free(zip_res.stdout);
+            defer gpa.free(zip_res.stderr);
+            switch (zip_res.term) {
+                .exited => |code| if (code != 0) {
+                    std.debug.print("error: zip archive failed (exit {d}): {s}\n", .{ code, zip_res.stderr });
+                    return 1;
+                },
+                else => {
+                    std.debug.print("error: zip archive terminated abnormally\n", .{});
+                    return 1;
+                },
+            }
         },
     }
 
-    // Stream-hash the resulting tarball in pure Zig and write SHA256SUMS.txt.
-    const hash_info = try hashFileSha256(io, out_dir, tarball_name);
-    const sums_line = try formatSha256SumsLine(arena, hash_info.digest, tarball_name);
+    // Stream-hash the resulting archive in pure Zig and write SHA256SUMS.txt.
+    const hash_info = try hashFileSha256(io, out_dir, archive_name);
+    const sums_line = try formatSha256SumsLine(arena, hash_info.digest, archive_name);
     try out_dir.writeFile(io, .{
         .sub_path = "SHA256SUMS.txt",
         .data = sums_line,
@@ -466,7 +565,7 @@ pub fn main(init: std.process.Init) !u8 {
     }
 
     const size_mib = @as(f64, @floatFromInt(hash_info.size_bytes)) / (1024.0 * 1024.0);
-    std.debug.print("Created {s} ({d} bytes, {d:.2} MiB)\n", .{ tarball_path, hash_info.size_bytes, size_mib });
+    std.debug.print("Created {s} ({d} bytes, {d:.2} MiB)\n", .{ archive_path, hash_info.size_bytes, size_mib });
     std.debug.print("SHA256SUMS.txt: {s}", .{sums_line});
     return 0;
 }
@@ -537,6 +636,13 @@ test "stripBuildMetadata and isPathInside helpers" {
     try std.testing.expect(isPathInside("/repo/docs/out", "/repo/docs/"));
     try std.testing.expect(!isPathInside("/repo/library", "/repo/lib"));
     try std.testing.expect(!isPathInside("/repo/out", "/repo/lib"));
+
+    // Windows backslash paths & case-insensitive matching
+    try std.testing.expect(isPathInsideEx("C:\\repo\\lib\\out", "C:\\repo\\lib", true));
+    try std.testing.expect(isPathInsideEx("c:\\Repo\\Lib\\sub", "C:\\repo\\lib\\", true));
+    try std.testing.expect(isPathInsideEx("C:\\repo\\lib", "C:\\repo\\lib", true));
+    try std.testing.expect(!isPathInsideEx("C:\\repo\\lib2", "C:\\repo\\lib", true));
+    try std.testing.expect(!isPathInsideEx("C:\\repo\\out", "C:\\repo\\lib", true));
 }
 
 test "shouldExcludeEntry mirrors build.zig exclusions" {
@@ -587,6 +693,10 @@ test "formatSha256SumsLine matches standard sha256sum vectors" {
 }
 
 test "hashFileSha256 and stageReleaseDir end-to-end with 0o755 check" {
+    // Unprivileged Windows hosts disallow creating POSIX symlinks; Windows staging is
+    // covered unconditionally by `target archive format selection and Windows x86_64 staging layout`.
+    if (builtin.os.tag == .windows) return;
+
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -617,13 +727,15 @@ test "hashFileSha256 and stageReleaseDir end-to-end with 0o755 check" {
     var stage = try tmp.dir.createDirPathOpen(io, "stage", .{});
     defer stage.close(io);
 
-    const stats = try stageReleaseDir(io, repo, repo, "fake-zig", stage);
+    const stats = try stageReleaseDir(io, repo, repo, "fake-zig", stage, false);
     try std.testing.expectEqual(@as(usize, 1), stats.lib_files);
     try std.testing.expectEqual(@as(usize, 1), stats.docs_files);
 
     // Verify bin/zest has exact POSIX mode 0o755 (not world-writable 0o777).
-    const zest_stat = try stage.statFile(io, "bin/zest", .{});
-    try std.testing.expectEqual(@as(std.posix.mode_t, 0o755), zest_stat.permissions.toMode() & 0o777);
+    if (builtin.os.tag != .windows) {
+        const zest_stat = try stage.statFile(io, "bin/zest", .{});
+        try std.testing.expectEqual(@as(std.posix.mode_t, 0o755), zest_stat.permissions.toMode() & 0o777);
+    }
 
     // Verify bin/zig -> zest relative symlink.
     var link_buf: [64]u8 = undefined;
@@ -648,4 +760,51 @@ test "hashFileSha256 and stageReleaseDir end-to-end with 0o755 check" {
     var expected: [Sha256.digest_length]u8 = undefined;
     Sha256.hash("MIT", &expected, .{});
     try std.testing.expectEqualSlices(u8, &expected, &h.digest);
+}
+
+test "target archive format selection and Windows x86_64 staging layout" {
+    try std.testing.expect(isWindowsTarget("x86_64-windows"));
+    try std.testing.expect(isWindowsTarget("x86_64-windows-gnu"));
+    try std.testing.expect(!isWindowsTarget("x86_64-linux"));
+    try std.testing.expect(!isWindowsTarget("aarch64-macos"));
+
+    try std.testing.expectEqual(ArchiveFormat.zip, archiveFormatForTarget("x86_64-windows"));
+    try std.testing.expectEqualStrings(".zip", archiveFormatForTarget("x86_64-windows").extension());
+    try std.testing.expectEqual(ArchiveFormat.tar_xz, archiveFormatForTarget("x86_64-linux"));
+    try std.testing.expectEqual(ArchiveFormat.tar_xz, archiveFormatForTarget("aarch64-macos"));
+    try std.testing.expectEqualStrings(".tar.xz", archiveFormatForTarget("aarch64-macos").extension());
+
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var repo = try tmp.dir.createDirPathOpen(io, "repo", .{});
+    defer repo.close(io);
+    try repo.writeFile(io, .{ .sub_path = "LICENSE", .data = "MIT" });
+    try repo.writeFile(io, .{ .sub_path = "README.md", .data = "# Zest" });
+    try repo.writeFile(io, .{ .sub_path = "zig.exe", .data = "MZ-fake-pe" });
+
+    var lib_dir = try repo.createDirPathOpen(io, "lib/std/zest", .{});
+    defer lib_dir.close(io);
+    try lib_dir.writeFile(io, .{ .sub_path = "iocp.zig", .data = "pub const ok = true;\n" });
+    try lib_dir.writeFile(io, .{ .sub_path = "test.zig", .data = "excluded" });
+
+    var docs_dir = try repo.createDirPathOpen(io, "docs", .{});
+    defer docs_dir.close(io);
+    try docs_dir.writeFile(io, .{ .sub_path = "index.md", .data = "# Docs" });
+
+    var stage = try tmp.dir.createDirPathOpen(io, "win_stage", .{});
+    defer stage.close(io);
+
+    const stats = try stageReleaseDir(io, repo, repo, "zig.exe", stage, true);
+    try std.testing.expectEqual(@as(usize, 1), stats.lib_files);
+    try std.testing.expectEqual(@as(usize, 1), stats.docs_files);
+
+    try stage.access(io, "bin/zest.exe", .{});
+    try stage.access(io, "bin/zig.exe", .{});
+    try stage.access(io, "lib/zig/std/zest/iocp.zig", .{});
+    try stage.access(io, "docs/index.md", .{});
+    try stage.access(io, "LICENSE", .{});
+    try stage.access(io, "README.md", .{});
+    try std.testing.expectError(error.FileNotFound, stage.access(io, "lib/zig/std/zest/test.zig", .{}));
 }

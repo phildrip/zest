@@ -79,7 +79,8 @@ pub fn emitMir(
     const vfunc = &isel_res.vfunc;
     const num_blocks = vfunc.blocks.items.len;
 
-    // 1. Collect used callee-saved GP registers in deterministic ascending index order.
+    // 1. Collect used callee-saved GP registers and (for Win64) callee-saved XMM registers
+    //    in deterministic ascending index order.
     var saved_gp_buf: [14]Register = undefined;
     var saved_gp_len: usize = 0;
     {
@@ -93,6 +94,31 @@ pub fn emitMir(
     }
     const saved_gp = saved_gp_buf[0..saved_gp_len];
 
+    // On Win64, `xmm6..xmm15` are callee-saved. Because `emit_mir` and `regalloc` may use
+    // `xmm15` as an internal scratch register whenever FP/SIMD vregs exist, conservatively
+    // preserve `xmm15` too in any Win64 function that contains at least one `.fp` vreg.
+    var effective_used_callee_saved_fp = alloc.used_callee_saved_fp;
+    if (ssa_func.abi_cc == .win64) {
+        for (vfunc.vregs.items) |vr| {
+            if (vr.class == .fp) {
+                effective_used_callee_saved_fp |= xtarget.fp.xmm15.mask();
+                break;
+            }
+        }
+    }
+    var saved_fp_buf: [16]Register = undefined;
+    var saved_fp_len: usize = 0;
+    {
+        var m = effective_used_callee_saved_fp;
+        while (m != 0) {
+            const idx: u6 = @intCast(@ctz(m));
+            m &= m - 1;
+            saved_fp_buf[saved_fp_len] = xtarget.fpReg(PhysReg.fromIndex(idx));
+            saved_fp_len += 1;
+        }
+    }
+    const saved_fp = saved_fp_buf[0..saved_fp_len];
+
     // 2. Lay out local IR StackSlots and RA SpillSlots via the shared `frame_layout` pass
     //    so emitted prologue offsets and static stack-budget totals share a single source of truth.
     const slot_used = try gpa.alloc(bool, ssa_func.slots.items.len);
@@ -104,6 +130,7 @@ pub fn emitMir(
 
     var layout = try frame_layout.compute(gpa, ssa_func, .{
         .used_callee_saved_gp = alloc.used_callee_saved_gp,
+        .used_callee_saved_fp = effective_used_callee_saved_fp,
         .spill_slots = alloc.spill_slots,
         .slot_used = slot_used,
         .has_calls = isel_res.has_calls,
@@ -114,7 +141,9 @@ pub fn emitMir(
     defer layout.deinit(gpa);
 
     assert(layout.saved_gp_count == saved_gp.len);
+    assert(layout.saved_fp_count == saved_fp.len);
     const saved_bytes: i32 = @intCast(layout.saved_bytes);
+    const saved_fp_base_disp: i32 = layout.saved_fp_base_disp;
     const slot_disps = layout.slot_disps;
     const spill_disps = layout.spill_disps;
     const has_call_stack = ssa_func.call_stack_bytes > 0;
@@ -363,7 +392,9 @@ pub fn emitMir(
         .slot_disps = slot_disps,
         .spill_disps = spill_disps,
         .saved_gp = saved_gp,
+        .saved_fp = saved_fp,
         .saved_bytes = saved_bytes,
+        .saved_fp_base_disp = saved_fp_base_disp,
         .sub_rsp_bytes = sub_rsp_bytes,
         .call_stack_aligned = call_stack_aligned,
         .has_avx = has_avx,
@@ -390,18 +421,24 @@ pub fn emitMir(
             try e.asmR(.{ ._, .push }, reg);
         }
         if (needs_dynamic_align) {
-            if (sub_rsp_bytes > 0) {
-                try e.asmRI_s(.{ ._, .sub }, .rsp, @intCast(sub_rsp_bytes));
+            try e.emitSubRsp(sub_rsp_bytes, needs_stack_probe);
+            if (needs_stack_probe and sub_rsp_bytes > 0 and sub_rsp_bytes + stack_align + call_stack_aligned > 4096) {
+                // Touch the current stack page before dynamic alignment + outgoing call frame
+                // so the combined adjustment can never leap over Windows' 4 KiB guard page.
+                try e.asmMR(.{ ._, .@"test" }, regMem(.rsp, 0, .dword), .esp);
             }
             try e.asmRI_s(.{ ._, .@"and" }, .rsp, -@as(i32, @intCast(stack_align)));
-            if (call_stack_aligned > 0) {
-                try e.asmRI_s(.{ ._, .sub }, .rsp, @intCast(call_stack_aligned));
-            }
+            try e.emitSubRsp(call_stack_aligned, needs_stack_probe);
         } else {
             const total_sub: u32 = sub_rsp_bytes + call_stack_aligned;
-            if (total_sub > 0) {
-                try e.asmRI_s(.{ ._, .sub }, .rsp, @intCast(total_sub));
-            }
+            try e.emitSubRsp(total_sub, needs_stack_probe);
+        }
+        // Save Win64 callee-saved XMM registers (`xmm6..xmm15`) into their 16B-aligned
+        // `rbp`-relative slots after `rsp` is allocated and probed.
+        const xmm_mov_tag: Mir.Inst.FixedTag = if (has_avx) .{ .v_dqa, .mov } else .{ ._dqa, .mov };
+        for (saved_fp, 0..) |reg, fi| {
+            const disp = saved_fp_base_disp - @as(i32, @intCast(fi)) * 16;
+            try e.asmMR(xmm_mov_tag, rbpMem(disp, .xword), reg);
         }
     }
 
@@ -547,7 +584,9 @@ const Emitter = struct {
     slot_disps: []const i32,
     spill_disps: []const i32,
     saved_gp: []const Register,
+    saved_fp: []const Register,
     saved_bytes: i32,
+    saved_fp_base_disp: i32,
     sub_rsp_bytes: u32,
     call_stack_aligned: u32,
     has_avx: bool,
@@ -3281,8 +3320,45 @@ const Emitter = struct {
         }
     }
 
+    /// Subtracts `amount` bytes from `rsp`, emitting page-by-page Windows stack probes
+    /// via Zig's native MIR probe pseudos whenever `needs_stack_probe` is true and
+    /// `amount > 4096`. Uses `r10` (caller-saved and never a parameter register in `.auto`,
+    /// `.x86_64_sysv`, or `.x86_64_win`) as the loop counter for large frames (>= 20 KiB).
+    fn emitSubRsp(self: *Emitter, amount: u32, needs_stack_probe: bool) Allocator.Error!void {
+        if (amount == 0) return;
+        const page_size: u32 = 4096;
+        // Mirrors `src/codegen/x86_64/Lower.zig:pseudo_probe_adjust_unrolled_max_insts` (5).
+        const unrolled_max_pages: u32 = 5;
+        if (!needs_stack_probe or amount <= page_size) {
+            try self.asmRI_s(.{ ._, .sub }, .rsp, @intCast(amount));
+        } else if (amount < page_size * unrolled_max_pages) {
+            _ = try self.addInst(.{
+                .tag = .pseudo,
+                .ops = .pseudo_probe_adjust_unrolled_ri_s,
+                .data = .{ .ri = .{ .r1 = .rsp, .i = amount } },
+            });
+        } else {
+            _ = try self.addInst(.{
+                .tag = .pseudo,
+                .ops = .pseudo_probe_adjust_setup_rri_s,
+                .data = .{ .rri = .{ .r1 = .rsp, .r2 = .r10, .i = amount } },
+            });
+            _ = try self.addInst(.{
+                .tag = .pseudo,
+                .ops = .pseudo_probe_adjust_loop_rr,
+                .data = .{ .rr = .{ .r1 = .rsp, .r2 = .r10 } },
+            });
+        }
+    }
+
     fn emitEpilogueAndRet(self: *Emitter) Allocator.Error!void {
         if (self.has_frame) {
+            // Restore Win64 callee-saved XMM registers before releasing the stack frame.
+            const xmm_mov_tag: Mir.Inst.FixedTag = if (self.has_avx) .{ .v_dqa, .mov } else .{ ._dqa, .mov };
+            for (self.saved_fp, 0..) |reg, fi| {
+                const disp = self.saved_fp_base_disp - @as(i32, @intCast(fi)) * 16;
+                try self.asmRM(xmm_mov_tag, reg, rbpMem(disp, .xword));
+            }
             if (self.needs_dynamic_align) {
                 if (self.saved_bytes == 0) {
                     try self.asmRR(.{ ._, .mov }, .rsp, .rbp);
