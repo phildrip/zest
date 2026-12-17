@@ -110,3 +110,30 @@ Native Linux M:N `io_uring` runtime with Core `.zest` scheduler (`uring_sched.ze
 - Scheduling & sync: `yield()`, `sleep(timeout)`, `now(clock)`, `checkCancel()`, `futexWait(ptr, expected, timeout)`, `futexWaitUncancelable(ptr, expected)`, `futexWake(ptr, max_waiters)`.
 - Networking: `netListenIp(&addr, opts)`, `netAccept(fd)`, `netConnectIp(&addr, opts)`, `netRecvProvided(fd) !ProvidedPacket`, `netSend(fd, bytes)`, `netSendAll(fd, bytes)`, `netRead(fd, buf)`, `netWrite(fd, bytes)`, `netShutdown(fd, how)`, `netClose(fd)`.
 - **`ProvidedPacket`:** Linear leased `PBUF_RING` packet (`bytes()`, `len()`, `isEmpty()`, `isIncremental()`, `hasMore()`, `isReleased()`, `release()` / `deinit()`).
+
+---
+
+## Profiling (`std.zest.pprof`)
+
+Zero-privilege, libc-free Go-style CPU and heap/allocator profiler (`lib/std/zest/pprof.zig`) emitting standard Google `perftools.profiles.Profile` protobuf (`.pb`), RFC 1952 gzip-compressed protobuf (`.pb.gz`, directly consumable by `go tool pprof`), and built-in `pprof -top` text tables. Works under `perf_event_paranoid=4` and inside unprivileged containers.
+
+### `CpuProfile`
+Async-signal-safe Linux CPU sampler using `SIGPROF` + `ITIMER_PROF` with a lock-free static BSS ring buffer and safe monotonic frame-pointer unwinding (`x86`, `x86_64`, `aarch64`).
+
+- `CpuProfile.start(gpa, .{ .hz = 250, .symbolize = true }) !CpuProfile` — installs the `SIGPROF` handler and arms `ITIMER_PROF` (`1..4000` Hz).
+- `stop(*CpuProfile) !Profile` — disarms the timer, drains the ring buffer, resolves `/proc/self/maps` + `/proc/self/exe` ELF64 `.symtab`/`.strtab` symbols (graceful hex fallback when stripped), and returns an owned `Profile`.
+
+### `AllocProfiler`
+Thread-safe `std.mem.Allocator` wrapper tracking `alloc_objects`, `alloc_space`, `inuse_objects`, and `inuse_space` per call stack.
+
+- `AllocProfiler.init(backing, .{ .sample_rate = 0, .symbolize = true }) AllocProfiler` — `sample_rate == 0` records 100% exact allocations; `> 0` enables Go-style integer Poisson byte-interval sampling.
+- `allocator(*AllocProfiler) std.mem.Allocator` — returns the instrumented allocator interface.
+- `stats(*AllocProfiler) AllocProfiler.Totals` — aggregate allocation/in-use counters.
+- `snapshot(*AllocProfiler, gpa) !Profile` — captures a point-in-time heap `Profile`.
+- `deinit(*AllocProfiler) void` — releases internal tracking tables.
+
+### `Profile` Output
+- `writePb(w)` / `writePbGz(w)` — stream uncompressed `.pb` or gzip-compressed `.pb.gz`.
+- `writeFile(io, path)` — always writes a gzip-compressed `.pb.gz` profile directly to `path`.
+- `formatTop(w, max_entries)` — render a `pprof -top` summary table.
+- `deinit(*Profile)` — free profile buffers.

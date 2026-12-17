@@ -52,8 +52,8 @@ To verify your build end-to-end, run the Zest test suites sequentially:
 # CLI, cycle-safety, std.Io, structured async, and diagnostics
 ./zig-out/bin/zig run zest-tests/runner.zig -- --infra --compiler ./zig-out/bin/zig
 
-# std.zest & SimIo unit and chaos tests
-./zig-out/bin/zig test lib/std/std.zig --test-filter "zest"
+# std.zest, SimIo & pprof unit and chaos tests
+./zig-out/bin/zig test --zig-lib-dir lib lib/std/std.zig --test-filter "zest"
 ```
 
 ## Next Step

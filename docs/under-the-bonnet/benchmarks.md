@@ -5,7 +5,9 @@ Every number on this page is measured directly by the reproducible benchmark sui
 Reference hardware for all tables below:
 - **CPU:** AMD Ryzen 7 5700G (16 logical cores, 59.4 GiB RAM), `-mcpu=native`
 - **OS:** Linux 7.0.0 (`x86_64`)
-- **Compilers:** Zest `0.1.0-dev.157+zig.0.17.1` (`ZestSSA`), Upstream Zig `0.17.1` (`LLVM` & `-fno-llvm`), Rust `1.99.1` (`tokio 1.54.2`), Go `1.25.4`, Pure C (`gcc 15.2.0 -O3 -pthread`)
+- **Compilers:** Zest `0.1.0-dev.157+zig.0.17.1` (baseline tables below) through Wave P4 `0.1.0-dev.185+zig.0.17.1` (`ZestSSA`), Upstream Zig `0.17.1` (`LLVM` & `-fno-llvm`), Rust `1.99.1` (`tokio 1.54.2`), Go `1.25.4`, Pure C (`gcc 15.2.0 -O3 -pthread`)
+
+> **Wave P1–P4 Update (`2026-12-16`):** Subsequent `ZestSSA` optimization waves (loop rotation, scalar promotion, hot-path layout, counted unroll, `br_table` heuristics, and `bswap32`/BMI/AVX2 passes) lifted the 10-kernel `ReleaseFast` suite (`benchmarks/run_all.zig`) to **1.18× faster total runtime** and **1.28×–1.32× geomean speedup** vs Upstream Zig `0.17.1` LLVM, and achieved **3.6× faster cold compile time** (`39.2 s` vs `141.7 s`) with `0.98%` faster `hb-static.cc` runtime (`1.761 s` vs `1.778 s`) on 50k-LOC `winnow` (`benchmarks/winnow_vs_llvm.zig`). The detailed tables below reflect the pre-Wave-P1 baseline snapshot (`dev.157`).
 
 ---
 

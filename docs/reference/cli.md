@@ -9,6 +9,7 @@ Zest preserves the standard Zig 0.17.1 CLI (`zig ...`) and adds Core Zest checki
 | Command | Purpose |
 |---|---|
 | `zig build [steps] [options]` | Run `build.zig` (`-Doptimize=ReleaseSafe\|ReleaseFast`, `-Duse-llvm=false`). Set `.zest = true` on `std.Build.Module` to enable `-fzest` per module. |
+| `zest init [--zest \| -m]` | Initialize a new project. Pass `-z` / `--zest` to emit a Core `.zest` starter (`src/main.zest`, `src/root.zest`, `.zest = true`); default emits the standard Zig `.zig` template. |
 | `zig test [options] <file>` | Compile and run `test` blocks. `.zest` files are checked automatically; pass `-fzest` to check `.zig` files. |
 | `zig check [options] <file>` | Run full Sema + Core Zest static safety analysis without emitting a binary (`-fno-emit-bin` mode). Ideal for fast editor/CI feedback. |
 | `zig build-exe / build-lib / build-obj` | Compile an executable, library, or object directly (`-OReleaseFast`, `-OReleaseSafe`, `-fno-llvm`, `-fzest`). |
@@ -86,9 +87,9 @@ Key options:
 
 ---
 
-## Editor & LSP Support (ZLS)
+## Editor & LSP Support (`zest lsp` & ZLS)
 
-Zest does not ship a separate `zig lsp` subcommand. Instead, Zest deliberately keeps `builtin.zig_version == "0.17.1"` and `zig env`'s `.version == "0.17.1"` so **ZLS** (the Zig Language Server) works out of the box when pointed at the Zest binary.
+Zest ships a built-in Language Server via **`zest lsp`** / **`zig lsp`** (`Start Zest Language Server (JSON-RPC 2.0 over stdio)`), providing live Core Zest static safety diagnostics directly to editors. In addition, Zest keeps `builtin.zig_version == "0.17.1"` and `zig env`'s `.version == "0.17.1"` so **ZLS** (the Zig Language Server) also continues to work out of the box when pointed at the Zest binary.
 
 For Core Zest diagnostics in editors or CI, run:
 

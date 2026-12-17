@@ -65,6 +65,15 @@ Zest includes a cross-platform SSA backend (`src/zest_ssa/`, default-on for `x86
 
 When `-fzest` is active, the static exclusivity and immutability proofs feed directly into `ZestSSA` (enabling `noalias`, cross-call read-only LICM, `nocapture` guarded by `std.zest.Scope`, and overlap-check-free vectorization).
 
+### Verified Performance (Wave P1–P4)
+
+Measured on AMD Ryzen 7 5700G (Linux `x86_64`, `-mcpu=native`) with the pure-Zest harness [`benchmarks/run_all.zig`](benchmarks/run_all.zig) and [`benchmarks/winnow_vs_llvm.zig`](benchmarks/winnow_vs_llvm.zig):
+
+- **10-kernel `ReleaseFast` compute suite (Wave P4, `benchmarks/run_all.zig`):** `ZestSSA` reaches **1.18× faster total runtime** and **1.28×–1.32× geomean speedup** vs Upstream Zig `0.17.1` LLVM (10/10 bit-exact checksum parity).
+- **50k-LOC real-world compile speed (`winnow`, cold build, `-j6`):** **3.6× faster** than LLVM (`39.2 s` vs `141.7 s`) while matching or beating LLVM runtime (`hb-static.cc`: `0.98%` faster than LLVM, `1.761 s` vs `1.778 s`).
+- **Zero safety tax:** Enabling `-fzest` on `kernels_core.zig` adds zero runtime penalty and accelerates `matmul_f64` and `dot_f64` via static `noalias` proofs.
+- **Reproduce locally (zero Python required):** `./zig-out/bin/zig run -OReleaseFast benchmarks/run_all.zig` (or `--quick` / `--only safety`). See [docs/under-the-bonnet/benchmarks.md](docs/under-the-bonnet/benchmarks.md) for full methodology and tables.
+
 ---
 
 ## C and C++20 Translation
@@ -96,11 +105,13 @@ Defined in [lib/std/zest.zig](lib/std/zest.zig) and [lib/std/zest/sim_io.zig](li
 - `OwnedSlice(T)` — affine owned heap slice requiring `deinit` or move
 - `Mutex(T)` — data-owning mutex accessed exclusively via `withLock`
 - `Scope` / `scope` — structured concurrency scope joining all spawned tasks on exit
-- `Future(T)`, `TaskGroup`, `Channel(T, cap)`, `AsyncMutex(T)`, `selectFirst` — cancellation-safe, colorless structured async built on Zig 0.17's `std.Io`
+- `Future(T)`, `TaskGroup`, `Channel(T)`, `AsyncMutex(T)`, `selectFirst` — cancellation-safe, colorless structured async built on Zig 0.17's `std.Io`
 - `SimIo` — deterministic cooperative-fiber `std.Io` simulator with virtual time, seed-reproducible scheduling, fault/jitter injection, stack guard pages, and rolling `traceHash()`
 - `OutSlice(T)` — write-then-commit uninitialized output buffer
 - `BoundedArray(T, capacity)` — stack-allocated growable array with value semantics
 - `Pool(T, capacity)` / `PoolHandle(T, capacity)` / `Handle(T)` — generational handle pool for graph and list structures
+- `SlotMap(T)` / `Handle(T)` — growable SoA generational arena (`lib/std/zest/slot_map.zest`) with zero-ABA slot retirement
+- `pprof` — zero-privilege, libc-free Go-style `SIGPROF` CPU profiler (`CpuProfile`) and `AllocProfiler` emitting standard `go tool pprof` `.pb.gz` profiles (`lib/std/zest/pprof.zig`)
 - `pod` — alignment-safe, bounds-checked byte views for plain-old-data types
 - `splitAt` / `splitAtConst` — disjoint slice splitting verified by the borrow checker
 
@@ -194,6 +205,10 @@ Zest separates its own release version from its upstream Zig compatibility basel
 ./zig-out/bin/zig version
 ./zig-out/bin/zig env
 
+# Scaffold a new Core .zest project (build.zig with .zest = true, src/main.zest, src/root.zest)
+zest init --zest
+zest build test && zest build run
+
 # Check a .zest file without emitting a binary
 ./zig-out/bin/zig check path/to/file.zest
 
@@ -214,6 +229,23 @@ Zest separates its own release version from its upstream Zig compatibility basel
 In `build.zig`, set `.zest = true` on any `std.Build.Module` you want checked.
 
 ---
+
+## Installing v0.1.0 (Linux `x86_64`)
+
+Prebuilt self-contained release tarballs (`zest-<version>-x86_64-linux.tar.xz` + `SHA256SUMS.txt`) include `bin/zest` (with a `bin/zig -> zest` symlink), `lib/zig/`, `docs/`, `LICENSE`, and `README.md`:
+
+```bash
+sha256sum -c SHA256SUMS.txt
+tar -xJf zest-0.1.0-x86_64-linux.tar.xz
+export PATH="$PWD/zest-0.1.0-x86_64-linux/bin:$PATH"
+zest version
+```
+
+To package a local release tarball yourself (pure Zig, zero Python):
+
+```bash
+./zig-out/bin/zig run -OReleaseFast scripts/package_release.zig -- --out-dir dist
+```
 
 ## Building from Source
 
@@ -239,14 +271,14 @@ The compiler binary is written to `./zig-out/bin/zig`.
 See [zest-tests/README.md](zest-tests/README.md) for test directives and layout. Run suites sequentially:
 
 ```bash
-# Compile-pass / compile-fail safety corpus (34 files, 598 checks)
+# Compile-pass / compile-fail safety corpus (42 `.zest` files in zest-tests/cases/)
 ./zig-out/bin/zig run zest-tests/runner.zig -- --compiler ./zig-out/bin/zig
 
 # CLI, cycle-safety, std.Io, structured async, and diagnostic tests (43 tests)
 ./zig-out/bin/zig run zest-tests/runner.zig -- --infra --compiler ./zig-out/bin/zig
 
-# std.zest & SimIo unit and chaos tests (101 tests)
-./zig-out/bin/zig test lib/std/std.zig --test-filter "zest"
+# std.zest, SimIo & pprof unit and chaos tests
+./zig-out/bin/zig test --zig-lib-dir lib lib/std/std.zig --test-filter "zest"
 
 # Verify baseline cases compile under stock Zig 0.17.1
 ./zig-out/bin/zig run zest-tests/runner.zig -- --verify-baseline

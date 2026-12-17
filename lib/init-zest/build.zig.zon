@@ -1,0 +1,12 @@
+.{
+    .name = ._NAME,
+    .version = "0.1.0",
+    .fingerprint = .FINGERPRINT,
+    .minimum_zig_version = "_ZIGVER",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}

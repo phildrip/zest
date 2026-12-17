@@ -1,0 +1,15 @@
+//! Core Zest executable starter.
+
+const std = @import("std");
+const _NAME = @import(".NAME");
+
+/// Entry point demonstrating Core Zest safe heap ownership (`std.zest.OwnedSlice`).
+pub fn main() !void {
+    const total = try _NAME.sumRange(std.heap.page_allocator, 10);
+    std.debug.print("Hello from Zest! sum(1..10) = {d}\n", .{total});
+}
+
+test "main module sanity check" {
+    const total = try _NAME.sumRange(std.testing.allocator, 4);
+    try std.testing.expectEqual(@as(u64, 10), total);
+}

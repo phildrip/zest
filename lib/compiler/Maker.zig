@@ -2114,6 +2114,7 @@ const usage_init =
     \\
     \\Options:
     \\  -m, --minimal          Use minimal init template
+    \\  -z, --zest             Use Core Zest (.zest) starter template
     \\  -h, --help             Print this help and exit
     \\
     \\
@@ -2143,7 +2144,7 @@ fn cmdInit(gpa: Allocator, graph: *Graph, args: []const []const u8) !void {
     const io = graph.io;
     const default_build_zig_basename = std.zig.build_zig_basename;
 
-    var template: enum { example, minimal } = .example;
+    var template: enum { example, minimal, zest } = .example;
     {
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
@@ -2151,6 +2152,8 @@ fn cmdInit(gpa: Allocator, graph: *Graph, args: []const []const u8) !void {
             if (mem.startsWith(u8, arg, "-")) {
                 if (mem.eql(u8, arg, "-m") or mem.eql(u8, arg, "--minimal")) {
                     template = .minimal;
+                } else if (mem.eql(u8, arg, "-z") or mem.eql(u8, arg, "--zest")) {
+                    template = .zest;
                 } else if (mem.eql(u8, arg, "-h") or mem.eql(u8, arg, "--help")) {
                     try Io.File.stdout().writeStreamingAll(io, usage_init);
                     return process.cleanExit(io);
@@ -2172,7 +2175,7 @@ fn cmdInit(gpa: Allocator, graph: *Graph, args: []const []const u8) !void {
 
     switch (template) {
         .example => {
-            var templates = Templates.find(gpa, io, graph.zig_lib_directory);
+            var templates = Templates.find(gpa, io, graph.zig_lib_directory, "init");
             defer templates.deinit(io);
 
             const s = Dir.path.sep_str;
@@ -2198,6 +2201,36 @@ fn cmdInit(gpa: Allocator, graph: *Graph, args: []const []const u8) !void {
 
             if (ok_count == template_paths.len) {
                 log.info("see `zig build --help` for a menu of options", .{});
+            }
+            return process.cleanExit(io);
+        },
+        .zest => {
+            var templates = Templates.find(gpa, io, graph.zig_lib_directory, "init-zest");
+            defer templates.deinit(io);
+
+            const s = Dir.path.sep_str;
+            const template_paths = [_][]const u8{
+                default_build_zig_basename,
+                Package.Manifest.basename,
+                "src" ++ s ++ "main.zest",
+                "src" ++ s ++ "root.zest",
+            };
+            var ok_count: usize = 0;
+
+            for (template_paths) |template_path| {
+                if (templates.write(arena, io, Io.Dir.cwd(), sanitized_root_name, template_path, fingerprint)) |_| {
+                    log.info("created {s}", .{template_path});
+                    ok_count += 1;
+                } else |err| switch (err) {
+                    error.PathAlreadyExists => log.info("preserving already existing file: {s}", .{
+                        template_path,
+                    }),
+                    else => log.err("unable to write {s}: {t}", .{ template_path, err }),
+                }
+            }
+
+            if (ok_count == template_paths.len) {
+                log.info("see `zest build --help` for a menu of options", .{});
             }
             return process.cleanExit(io);
         },
@@ -4396,10 +4429,11 @@ const Templates = struct {
         });
     }
 
-    fn find(gpa: Allocator, io: Io, zig_lib_directory: Cache.Directory) Templates {
+    /// Opens a named project template subdirectory under `lib/` (e.g. `"init"` or `"init-zest"`).
+    fn find(gpa: Allocator, io: Io, zig_lib_directory: Cache.Directory, sub_path: []const u8) Templates {
         const template_path: Path = .{
             .root_dir = zig_lib_directory,
-            .sub_path = "init",
+            .sub_path = sub_path,
         };
         const template_dir = template_path.root_dir.handle.openDir(io, template_path.sub_path, .{}) catch |err|
             fatal("unable to open zig project template directory {f}: {t}", .{ template_path, err });

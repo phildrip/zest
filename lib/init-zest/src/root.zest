@@ -1,0 +1,32 @@
+//! Core Zest library module starter.
+//!
+//! Files ending in `.zest` are checked statically for affine ownership,
+//! borrowing exclusivity, definite initialization, and data-race freedom.
+
+const std = @import("std");
+
+/// Allocates a small owned buffer, fills it with `[1..n]`, and returns the sum.
+///
+/// Demonstrates `std.zest.OwnedSlice`: forgetting `defer buf.deinit(alloc)` is a
+/// compile-time leak error (`zest.core.leak`), and reading a borrowed slice after
+/// `deinit` is a compile-time use-after-free error (`zest.core.alias_conflict`).
+pub fn sumRange(alloc: std.mem.Allocator, n: usize) !u64 {
+    var buf = try std.zest.OwnedSlice(u64).init(alloc, n);
+    defer buf.deinit(alloc);
+
+    const items = buf.slice();
+    for (items, 0..) |*slot, i| {
+        slot.* = @as(u64, i) + 1;
+    }
+
+    var total: u64 = 0;
+    for (buf.constSlice()) |v| {
+        total += v;
+    }
+    return total;
+}
+
+test "sumRange computes triangular number safely" {
+    const total = try sumRange(std.testing.allocator, 10);
+    try std.testing.expectEqual(@as(u64, 55), total);
+}
