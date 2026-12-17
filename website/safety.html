@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Safety &amp; Verification — Zest</title>
   <meta name="description" content="Zest's 3-universe compile-time memory safety model (Value, Owner, View), .zest vs .zig boundary, and Lean 4 formal verification.">
-  <link rel="stylesheet" href="https://iosevka-webfonts.github.io/iosevka/Iosevka.css">
   <link rel="stylesheet" href="style.css">
+  <script defer src="zest.js"></script>
 </head>
 <body>
   <header class="site-header">
@@ -165,6 +165,28 @@
       <strong>Scope boundary:</strong> Non-null pointer checks, optional unwraps, slice bounds, integer overflow, and active union tags remain enforced by Zig's Debug and <code>ReleaseSafe</code> runtime checks (and are elided by <code>ZestSSA</code> where statically proven safe). Deadlocks, out-of-memory aborts, application logic errors, and unchecked <code>.zig</code> FFI code are outside the static proof.
     </div>
 
+    <h2 id="slotmap-demo-heading">Live Core <code>.zest</code> WASM: <code>SlotMap</code> ABA Immunity</h2>
+    <p>
+      Because Core <code>.zest</code> forbids storing borrows in heap graphs, cyclic and dynamic structures use generational <code>std.zest.SlotMap</code> handles. Each 32-bit <code>Handle</code> packs <code>(gen: u12 &lt;&lt; 20) | index: u20</code> (<code>gen == 0</code> reserved as invalid; slots reaching <code>gen = 4095</code> retire permanently). The interactive 16-slot table below runs <a href="wasm/zest_demo.zest"><code>zest_demo.zest</code></a> compiled to <code>wasm32-freestanding</code>.
+    </p>
+
+    <section class="demo-panel" id="slotmap-demo" aria-labelledby="slotmap-demo-heading">
+      <div class="demo-header">
+        <span class="demo-title">SlotMap(16) &middot; Handle = (gen: u12 &lt;&lt; 20) | idx: u20</span>
+        <span class="demo-meta" data-handle-bits>Waiting for wasm/zest_demo.wasm&hellip;</span>
+      </div>
+      <div class="demo-controls">
+        <button type="button" class="demo-btn" data-action="alloc" disabled>Alloc</button>
+        <button type="button" class="demo-btn" data-action="free" disabled>Free Selected / Oldest</button>
+        <button type="button" class="demo-btn demo-btn-danger" data-action="stale" disabled>Lookup Stale Handle</button>
+        <button type="button" class="demo-btn" data-action="reset" disabled>Reset</button>
+      </div>
+      <div class="slot-grid" data-slot-grid aria-label="16 SlotMap slots"></div>
+      <div class="demo-log" data-slot-log role="log" aria-live="polite">Initializing Core .zest WASM module&hellip;</div>
+      <p class="demo-status" data-slot-status></p>
+      <noscript><p class="demo-status">Enable JavaScript to run the live Core <code>.zest</code> WebAssembly demo. Source: <a href="wasm/zest_demo.zest"><code>wasm/zest_demo.zest</code></a>.</p></noscript>
+    </section>
+
     <h2>Lean 4 Formal Verification (<code>proofs/lean4/</code>)</h2>
     <p>
       Core safety invariants, data structures, and <code>ZestSSA</code> optimization soundness are mechanized in Lean 4 under <code>proofs/lean4/ZestProofs/</code>. Every theorem compiles with <strong>zero <code>sorry</code>s</strong>.
@@ -229,7 +251,7 @@
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <span>Zest v0.1.0 &middot; Fork of Zig 0.17.1 &middot; Static HTML, zero JS</span>
+      <span>Zest v0.1.0 &middot; Fork of Zig 0.17.1 &middot; Self-hosted assets, zero external requests</span>
       <div class="footer-links">
         <a href="index.html">Overview</a>
         <a href="safety.html">Safety</a>

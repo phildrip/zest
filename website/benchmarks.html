@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Benchmarks — Zest</title>
   <meta name="description" content="Measured ZestSSA vs LLVM compile-time and runtime benchmarks, Winnow C/C++20 translation results, async Uring/SimIo numbers, and known gaps.">
-  <link rel="stylesheet" href="https://iosevka-webfonts.github.io/iosevka/Iosevka.css">
   <link rel="stylesheet" href="style.css">
+  <script defer src="zest.js"></script>
 </head>
 <body>
   <header class="site-header">
@@ -236,7 +236,42 @@
       </ul>
     </div>
 
-    <h2>5. Reproducing Locally</h2>
+    <h2 id="wasm-bench-heading">5. Live Core <code>.zest</code> WASM Micro-Kernels</h2>
+    <p>
+      Run pure Core <code>.zest</code> (<a href="wasm/zest_demo.zest"><code>zest_demo.zest</code></a>, verified with <code>-fzest</code> and compiled to an 8.7 KB <code>wasm32-freestanding</code> binary) directly in your browser. Type any string below for live IEEE 802.3 CRC32 (<code>"123456789"</code> &rarr; <code>0xcbf43926</code>), 64-bit FNV-1a, and RFC 3629 UTF-8 validation, or benchmark 16 MiB of CRC32 throughput.
+    </p>
+
+    <section class="demo-panel" id="wasm-bench-demo" aria-labelledby="wasm-bench-heading">
+      <div class="demo-header">
+        <span class="demo-title">wasm/zest_demo.wasm &middot; Core .zest (64 KiB static buffer)</span>
+        <span class="demo-meta">zero allocations &middot; zero external deps</span>
+      </div>
+      <label class="demo-kv-label" for="wasm-input">Input text (encoded into WASM linear memory on each keystroke):</label>
+      <input id="wasm-input" class="demo-input" type="text" value="123456789" data-wasm-input spellcheck="false" autocomplete="off">
+      <div class="demo-outputs">
+        <div class="demo-kv">
+          <span class="demo-kv-label">CRC32 (IEEE 802.3)</span>
+          <span class="demo-kv-val" data-out-crc32>&mdash;</span>
+        </div>
+        <div class="demo-kv">
+          <span class="demo-kv-label">FNV-1a (64-bit)</span>
+          <span class="demo-kv-val" data-out-fnv1a>&mdash;</span>
+        </div>
+        <div class="demo-kv">
+          <span class="demo-kv-label">UTF-8 Validator</span>
+          <span class="demo-kv-val" data-out-utf8>&mdash;</span>
+        </div>
+      </div>
+      <div class="demo-controls">
+        <button type="button" class="demo-btn" data-action="bench-crc32" disabled>Run 16 MiB CRC32 in WASM</button>
+        <button type="button" class="demo-btn" data-action="invalid-utf8" disabled>Test Invalid UTF-8 (0xED 0xA0 0x80)</button>
+      </div>
+      <div class="demo-log" data-bench-out role="status" aria-live="polite">Click "Run 16 MiB CRC32 in WASM" to execute zest_bench_crc32(65536, 256).</div>
+      <p class="demo-status" data-bench-status></p>
+      <noscript><p class="demo-status">Enable JavaScript to run the live Core <code>.zest</code> WebAssembly kernels. Source: <a href="wasm/zest_demo.zest"><code>wasm/zest_demo.zest</code></a>.</p></noscript>
+    </section>
+
+    <h2>6. Reproducing Locally</h2>
     <p>
       The core suites are written in pure Zig/Zest with no Python required:
     </p>
@@ -262,7 +297,7 @@ python3 benchmarks/async_bench/run_async_bench.py --cache-dir .async_bench_cache
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <span>Zest v0.1.0 &middot; Fork of Zig 0.17.1 &middot; Static HTML, zero JS</span>
+      <span>Zest v0.1.0 &middot; Fork of Zig 0.17.1 &middot; Self-hosted assets, zero external requests</span>
       <div class="footer-links">
         <a href="index.html">Overview</a>
         <a href="safety.html">Safety</a>

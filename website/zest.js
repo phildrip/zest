@@ -1,0 +1,486 @@
+/* Zest website — subtle vanilla JS enhancements + Core .zest WASM demos.
+ * Zero frameworks, zero external requests; every page degrades cleanly without JS.
+ */
+(function () {
+  'use strict';
+
+  /* ------------------------------------------------------------------
+   * 1. Theme toggle (Auto / Light / Dark), persisted in localStorage
+   * ------------------------------------------------------------------ */
+  const THEME_KEY = 'zest-theme';
+  const THEMES = ['auto', 'light', 'dark'];
+  const THEME_LABELS = { auto: 'Theme: Auto', light: 'Theme: Light', dark: 'Theme: Dark' };
+
+  function readSavedTheme() {
+    try {
+      const v = window.localStorage.getItem(THEME_KEY);
+      return THEMES.indexOf(v) !== -1 ? v : 'auto';
+    } catch (_) {
+      return 'auto';
+    }
+  }
+
+  function applyTheme(mode) {
+    const root = document.documentElement;
+    if (mode === 'light' || mode === 'dark') {
+      root.setAttribute('data-theme', mode);
+    } else {
+      root.removeAttribute('data-theme');
+    }
+    try {
+      window.localStorage.setItem(THEME_KEY, mode);
+    } catch (_) {
+      // Storage may be disabled in private browsing; ignore.
+    }
+  }
+
+  function initThemeToggle() {
+    let current = readSavedTheme();
+    applyTheme(current);
+
+    const nav = document.querySelector('.site-nav');
+    if (!nav) return;
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'theme-toggle';
+    btn.textContent = THEME_LABELS[current];
+    btn.title = 'Cycle color theme (Auto, Light, Dark)';
+    btn.setAttribute('aria-label', THEME_LABELS[current]);
+
+    btn.addEventListener('click', function () {
+      const nextIdx = (THEMES.indexOf(current) + 1) % THEMES.length;
+      current = THEMES[nextIdx];
+      applyTheme(current);
+      btn.textContent = THEME_LABELS[current];
+      btn.setAttribute('aria-label', THEME_LABELS[current]);
+    });
+
+    nav.appendChild(btn);
+  }
+
+  /* ------------------------------------------------------------------
+   * 2. Subtle Copy button on <pre><code> blocks
+   * ------------------------------------------------------------------ */
+  function copyText(text) {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      return navigator.clipboard.writeText(text);
+    }
+    return new Promise(function (resolve, reject) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        if (ok) resolve();
+        else reject(new Error('copy failed'));
+      } catch (err) {
+        reject(err);
+      }
+    });
+  }
+
+  function initCopyButtons() {
+    const blocks = document.querySelectorAll('pre > code');
+    blocks.forEach(function (codeEl) {
+      const pre = codeEl.parentElement;
+      if (!pre) return;
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'copy-btn';
+      btn.textContent = 'Copy';
+      btn.setAttribute('aria-label', 'Copy code to clipboard');
+
+      let resetTimer = null;
+      btn.addEventListener('click', function () {
+        copyText(codeEl.textContent || '').then(function () {
+          btn.textContent = 'Copied';
+          btn.classList.add('copied');
+          if (resetTimer) window.clearTimeout(resetTimer);
+          resetTimer = window.setTimeout(function () {
+            btn.textContent = 'Copy';
+            btn.classList.remove('copied');
+          }, 1500);
+        }).catch(function () {
+          btn.textContent = 'Failed';
+          if (resetTimer) window.clearTimeout(resetTimer);
+          resetTimer = window.setTimeout(function () {
+            btn.textContent = 'Copy';
+          }, 1500);
+        });
+      });
+
+      pre.appendChild(btn);
+    });
+  }
+
+  /* ------------------------------------------------------------------
+   * 3. Shared lazy loader for wasm/zest_demo.wasm (Core .zest -> WASM)
+   * ------------------------------------------------------------------ */
+  let wasmPromise = null;
+
+  function loadWasm() {
+    if (wasmPromise) return wasmPromise;
+    wasmPromise = fetch('wasm/zest_demo.wasm')
+      .then(function (resp) {
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        if (typeof WebAssembly.instantiateStreaming === 'function') {
+          return WebAssembly.instantiateStreaming(resp.clone()).catch(function () {
+            return resp.arrayBuffer().then(function (buf) {
+              return WebAssembly.instantiate(buf);
+            });
+          });
+        }
+        return resp.arrayBuffer().then(function (buf) {
+          return WebAssembly.instantiate(buf);
+        });
+      })
+      .then(function (result) {
+        return result.instance.exports;
+      });
+    return wasmPromise;
+  }
+
+  function hex32(n) {
+    return '0x' + (n >>> 0).toString(16).padStart(8, '0');
+  }
+
+  function hex64(bi) {
+    return '0x' + BigInt.asUintN(64, bi).toString(16).padStart(16, '0');
+  }
+
+  /* ------------------------------------------------------------------
+   * 4. Interactive SlotMap ABA Visualizer (safety.html)
+   * ------------------------------------------------------------------ */
+  function initSlotMapDemo() {
+    const root = document.getElementById('slotmap-demo');
+    if (!root) return;
+
+    const gridEl = root.querySelector('[data-slot-grid]');
+    const handleEl = root.querySelector('[data-handle-bits]');
+    const logEl = root.querySelector('[data-slot-log]');
+    const statusEl = root.querySelector('[data-slot-status]');
+    const btnAlloc = root.querySelector('[data-action="alloc"]');
+    const btnFree = root.querySelector('[data-action="free"]');
+    const btnStale = root.querySelector('[data-action="stale"]');
+    const btnReset = root.querySelector('[data-action="reset"]');
+
+    const SLOT_COUNT = 16;
+    const INVALID_HANDLE = 0xFFFFFFFF;
+
+    let wasm = null;
+    let selectedIdx = 0;
+    let nextVal = 101;
+    let staleHandle = null;
+    let logLines = [];
+
+    function pushLog(msg, kind) {
+      logLines.unshift({ msg: msg, kind: kind || '' });
+      if (logLines.length > 8) logLines.length = 8;
+      logEl.textContent = '';
+      logLines.forEach(function (entry, i) {
+        const span = document.createElement('span');
+        if (entry.kind === 'ok') span.className = 'demo-log-ok';
+        else if (entry.kind === 'err') span.className = 'demo-log-err';
+        span.textContent = entry.msg + (i + 1 < logLines.length ? '\n' : '');
+        logEl.appendChild(span);
+      });
+    }
+
+    function formatHandle(h) {
+      const idx = h & 0xFFFFF;
+      const gen = (h >>> 20) & 0xFFF;
+      return hex32(h) + '  [(gen=' + gen + ' << 20) | idx=' + idx + ']';
+    }
+
+    function getSlot(idx) {
+      const packed = BigInt.asUintN(64, wasm.slotmap_slot_state(idx));
+      return {
+        occupied: ((packed >> 44n) & 1n) === 1n,
+        gen: Number((packed >> 32n) & 0xFFFn),
+        val: Number(packed & 0xFFFFFFFFn),
+      };
+    }
+
+    function render() {
+      gridEl.textContent = '';
+      let firstOccupied = -1;
+      for (let i = 0; i < SLOT_COUNT; i++) {
+        const s = getSlot(i);
+        if (s.occupied && firstOccupied === -1) firstOccupied = i;
+
+        const cell = document.createElement('button');
+        cell.type = 'button';
+        cell.className = 'slot-cell';
+        if (s.occupied) cell.classList.add('occupied');
+        if (s.gen === 0) cell.classList.add('retired');
+        if (i === selectedIdx) cell.classList.add('selected');
+
+        const head = document.createElement('span');
+        head.className = 'slot-cell-head';
+        const idxSpan = document.createElement('span');
+        idxSpan.textContent = '#' + i;
+        const genSpan = document.createElement('span');
+        genSpan.textContent = s.gen === 0 ? 'RET' : 'g' + s.gen;
+        head.appendChild(idxSpan);
+        head.appendChild(genSpan);
+
+        const valSpan = document.createElement('span');
+        valSpan.className = 'slot-cell-val';
+        valSpan.textContent = s.occupied ? 'val=' + s.val : (s.gen === 0 ? 'retired' : 'free');
+
+        cell.appendChild(head);
+        cell.appendChild(valSpan);
+        cell.addEventListener('click', function () {
+          selectedIdx = i;
+          render();
+        });
+        gridEl.appendChild(cell);
+      }
+
+      const sel = getSlot(selectedIdx);
+      if (sel.occupied) {
+        const h = (((sel.gen & 0xFFF) << 20) | (selectedIdx & 0xFFFFF)) >>> 0;
+        handleEl.textContent = 'Selected live Handle: ' + formatHandle(h);
+      } else if (staleHandle !== null) {
+        handleEl.textContent = 'Saved stale Handle: ' + formatHandle(staleHandle);
+      } else {
+        handleEl.textContent = 'Slot #' + selectedIdx + ' is empty (gen=' + sel.gen + ')';
+      }
+
+      btnFree.disabled = firstOccupied === -1;
+      btnStale.disabled = staleHandle === null;
+      if (staleHandle !== null) {
+        const sg = (staleHandle >>> 20) & 0xFFF;
+        const si = staleHandle & 0xFFFFF;
+        btnStale.textContent = 'Lookup Stale Handle (idx=' + si + ', g' + sg + ')';
+      } else {
+        btnStale.textContent = 'Lookup Stale Handle';
+      }
+    }
+
+    function seedInitialAbaScenario() {
+      wasm.slotmap_reset();
+      nextVal = 101;
+      logLines = [];
+
+      const h0 = wasm.slotmap_alloc(nextVal++) >>> 0;
+      wasm.slotmap_alloc(nextVal++);
+      wasm.slotmap_free(h0);
+      staleHandle = h0;
+      const h0New = wasm.slotmap_alloc(nextVal++) >>> 0;
+      selectedIdx = 0;
+
+      pushLog('alloc(103) -> ' + formatHandle(h0New) + '  (reused slot #0 at gen=2)', 'ok');
+      pushLog('free(' + hex32(h0) + ') -> 1  (slot #0 gen bumped 1 -> 2; stale handle saved)', 'ok');
+      pushLog('Ready: click "Lookup Stale Handle" to watch WASM reject ' + hex32(h0), '');
+      render();
+    }
+
+    btnAlloc.addEventListener('click', function () {
+      if (!wasm) return;
+      const val = nextVal++;
+      const h = wasm.slotmap_alloc(val) >>> 0;
+      if (h === INVALID_HANDLE) {
+        pushLog('slotmap_alloc(' + val + ') -> 0xffffffff  (ERR: map full)', 'err');
+      } else {
+        selectedIdx = h & 0xFFFFF;
+        pushLog('slotmap_alloc(' + val + ') -> ' + formatHandle(h), 'ok');
+      }
+      render();
+    });
+
+    btnFree.addEventListener('click', function () {
+      if (!wasm) return;
+      let targetIdx = selectedIdx;
+      let s = getSlot(targetIdx);
+      if (!s.occupied) {
+        targetIdx = -1;
+        for (let i = 0; i < SLOT_COUNT; i++) {
+          if (getSlot(i).occupied) {
+            targetIdx = i;
+            s = getSlot(i);
+            break;
+          }
+        }
+      }
+      if (targetIdx === -1) return;
+      const h = (((s.gen & 0xFFF) << 20) | (targetIdx & 0xFFFFF)) >>> 0;
+      const ok = wasm.slotmap_free(h) >>> 0;
+      if (ok === 1) {
+        staleHandle = h;
+        selectedIdx = targetIdx;
+        const after = getSlot(targetIdx);
+        pushLog(
+          'slotmap_free(' + hex32(h) + ') -> 1  (slot #' + targetIdx + ' gen ' + s.gen + ' -> ' + after.gen + ')',
+          'ok'
+        );
+      } else {
+        pushLog('slotmap_free(' + hex32(h) + ') -> 0  (ERR: stale handle)', 'err');
+      }
+      render();
+    });
+
+    btnStale.addEventListener('click', function () {
+      if (!wasm || staleHandle === null) return;
+      const h = staleHandle;
+      const idx = h & 0xFFFFF;
+      const gen = (h >>> 20) & 0xFFF;
+      const res = wasm.slotmap_get(h);
+      const cur = getSlot(idx);
+      if (res < 0n) {
+        pushLog(
+          'slotmap_get(' + hex32(h) + ') -> -1  (ERR: stale generation; handle g' + gen + ' != slot #' + idx + ' g' + cur.gen + ')',
+          'err'
+        );
+      } else {
+        pushLog('slotmap_get(' + hex32(h) + ') -> ' + res.toString(), 'ok');
+      }
+      selectedIdx = idx;
+      render();
+    });
+
+    btnReset.addEventListener('click', function () {
+      if (!wasm) return;
+      wasm.slotmap_reset();
+      nextVal = 101;
+      staleHandle = null;
+      selectedIdx = 0;
+      logLines = [];
+      pushLog('slotmap_reset() -> all 16 slots cleared to gen=1', '');
+      render();
+    });
+
+    loadWasm()
+      .then(function (exports) {
+        wasm = exports;
+        btnAlloc.disabled = false;
+        btnReset.disabled = false;
+        if (statusEl) statusEl.textContent = 'Loaded wasm/zest_demo.wasm (Core .zest compiled to wasm32-freestanding).';
+        seedInitialAbaScenario();
+      })
+      .catch(function (err) {
+        if (statusEl) {
+          statusEl.textContent = 'WASM unavailable (' + err.message + '). Serve website/ over HTTP (e.g. python3 -m http.server -d website) to run live.';
+        }
+      });
+  }
+
+  /* ------------------------------------------------------------------
+   * 5. Interactive Core .zest WASM Runner (benchmarks.html)
+   * ------------------------------------------------------------------ */
+  function initWasmBenchDemo() {
+    const root = document.getElementById('wasm-bench-demo');
+    if (!root) return;
+
+    const inputEl = root.querySelector('[data-wasm-input]');
+    const crcEl = root.querySelector('[data-out-crc32]');
+    const fnvEl = root.querySelector('[data-out-fnv1a]');
+    const utf8El = root.querySelector('[data-out-utf8]');
+    const benchBtn = root.querySelector('[data-action="bench-crc32"]');
+    const invalidBtn = root.querySelector('[data-action="invalid-utf8"]');
+    const benchOutEl = root.querySelector('[data-bench-out]');
+    const statusEl = root.querySelector('[data-bench-status]');
+
+    let wasm = null;
+    const encoder = new TextEncoder();
+
+    function getBufferView() {
+      const ptr = wasm.zest_buf_ptr() >>> 0;
+      const cap = wasm.zest_buf_cap() >>> 0;
+      return new Uint8Array(wasm.memory.buffer, ptr, cap);
+    }
+
+    function runInputKernels() {
+      if (!wasm) return;
+      const view = getBufferView();
+      const text = inputEl.value;
+      // Encode directly into WASM linear memory on a UTF-8 codepoint boundary
+      // (zero intermediate allocation, never splits a multi-byte sequence at 64 KiB).
+      const result = encoder.encodeInto(text, view);
+      const written = result.written;
+      const truncated = result.read < text.length;
+
+      const crc = wasm.zest_crc32(written) >>> 0;
+      const fnv = wasm.zest_fnv1a(written);
+      const valid = wasm.zest_utf8_valid(written) >>> 0;
+
+      crcEl.textContent = hex32(crc);
+      fnvEl.textContent = hex64(fnv);
+      const suffix = truncated
+        ? ' (truncated to ' + written + ' B)'
+        : ' (' + written + ' B)';
+      utf8El.textContent = (valid === 1 ? 'Valid UTF-8' : 'Invalid UTF-8') + suffix;
+    }
+
+    inputEl.addEventListener('input', runInputKernels);
+
+    if (invalidBtn) {
+      invalidBtn.addEventListener('click', function () {
+        if (!wasm) return;
+        const view = getBufferView();
+        // Write raw invalid UTF-8 bytes (UTF-16 surrogate U+D800: ED A0 80) directly into WASM memory.
+        view[0] = 0xED;
+        view[1] = 0xA0;
+        view[2] = 0x80;
+        const crc = wasm.zest_crc32(3) >>> 0;
+        const fnv = wasm.zest_fnv1a(3);
+        const valid = wasm.zest_utf8_valid(3) >>> 0;
+
+        crcEl.textContent = hex32(crc);
+        fnvEl.textContent = hex64(fnv);
+        utf8El.textContent = (valid === 1 ? 'Valid UTF-8' : 'Invalid UTF-8 (0xED 0xA0 0x80 surrogate)');
+      });
+    }
+
+    benchBtn.addEventListener('click', function () {
+      if (!wasm) return;
+      const view = getBufferView();
+      const len = view.length; // 65536 bytes (64 KiB)
+      const rounds = 256;      // 256 * 64 KiB = 16 MiB
+      for (let i = 0; i < len; i++) {
+        view[i] = (i * 31 + 7) & 0xFF;
+      }
+
+      const t0 = performance.now();
+      const checksum = wasm.zest_bench_crc32(len, rounds) >>> 0;
+      const elapsedMs = performance.now() - t0;
+      const mibPerSec = elapsedMs > 0 ? (16 / (elapsedMs / 1000)) : 0;
+
+      benchOutEl.textContent =
+        '16 MiB CRC32 in Core .zest WASM: ' +
+        elapsedMs.toFixed(2) + ' ms (' +
+        mibPerSec.toFixed(1) + ' MiB/s) · checksum ' + hex32(checksum);
+
+      // Restore current text input into scratch buffer so state stays consistent.
+      runInputKernels();
+    });
+
+    loadWasm()
+      .then(function (exports) {
+        wasm = exports;
+        benchBtn.disabled = false;
+        if (invalidBtn) invalidBtn.disabled = false;
+        if (statusEl) statusEl.textContent = 'Loaded wasm/zest_demo.wasm (Core .zest compiled to wasm32-freestanding).';
+        runInputKernels();
+      })
+      .catch(function (err) {
+        if (statusEl) {
+          statusEl.textContent = 'WASM unavailable (' + err.message + '). Serve website/ over HTTP (e.g. python3 -m http.server -d website) to run live.';
+        }
+      });
+  }
+
+  document.addEventListener('DOMContentLoaded', function () {
+    initThemeToggle();
+    initCopyButtons();
+    initSlotMapDemo();
+    initWasmBenchDemo();
+  });
+})();

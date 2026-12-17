@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Zest — Zig 0.17.1 with Compile-Time Safety and ZestSSA</title>
   <meta name="description" content="Zest is a fork of Zig 0.17.1 adding compile-time memory safety (-fzest), the zero-LLVM ZestSSA native backend, std.zest, Lean 4 proofs, and the Winnow C/C++20 translator.">
-  <link rel="stylesheet" href="https://iosevka-webfonts.github.io/iosevka/Iosevka.css">
   <link rel="stylesheet" href="style.css">
+  <script defer src="zest.js"></script>
 </head>
 <body>
   <header class="site-header">
@@ -213,11 +213,15 @@ zest build run</code></pre>
     <p>
       Full tables, honest gaps where LLVM still wins (such as binary <code>.text</code> size and <code>std.zig.Tokenizer.next</code>), and reproducible commands are on the <a href="benchmarks.html">Benchmarks</a> page.
     </p>
+
+    <div class="note">
+      <strong>Live in-browser Core <code>.zest</code> WASM:</strong> Try the generational <a href="safety.html#slotmap-demo"><code>SlotMap</code> ABA visualizer</a> or the <a href="benchmarks.html#wasm-bench-demo">CRC32 / FNV-1a / UTF-8 WASM runner</a> &mdash; both execute an 8.7 KB <code>wasm32-freestanding</code> binary compiled directly from <a href="wasm/zest_demo.zest"><code>zest_demo.zest</code></a>. This site loads zero external assets (self-hosted Iosevka WOFF2, local CSS/JS/WASM).
+    </div>
   </main>
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <span>Zest v0.1.0 &middot; Fork of Zig 0.17.1 &middot; Static HTML, zero JS</span>
+      <span>Zest v0.1.0 &middot; Fork of Zig 0.17.1 &middot; Self-hosted assets, zero external requests</span>
       <div class="footer-links">
         <a href="index.html">Overview</a>
         <a href="safety.html">Safety</a>

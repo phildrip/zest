@@ -1,0 +1,339 @@
+//! Pure Core Zest (`.zest`) demo kernels compiled to WebAssembly (`wasm32-freestanding`)
+//! for the Zest website's live interactive demos.
+//!
+//! Why: Keeping all state-machine logic and data-processing kernels inside a strict
+//! Core `.zest` file (verified by `-fzest` with zero raw pointers, zero mutable
+//! globals, and zero unsafe escape hatches) demonstrates Zest's file-level trust
+//! boundary: `wasm_abi.zig` owns only the thin `export fn` linear-memory ABI, while
+//! every algorithmic invariant is statically checked here.
+//!
+//! How:
+//! - `SlotMap` mirrors `lib/std/zest/slot_map.zest` and `proofs/lean4/ZestProofs/SlotMap.lean`:
+//!   each `Handle` packs `(index: u20, gen: u12)` into a `u32` (`gen == 0` reserved as
+//!   invalid), and slots reaching `max_gen` (`0xFFF`) retire permanently (`gen = 0`).
+//! - `crc32Update`, `fnv1a64`, and `utf8Valid` operate purely on bounded `[]const u8`
+//!   slices with zero allocations and compile-time-generated lookup tables.
+
+/// Number of slots in the interactive SlotMap visualizer.
+pub const slot_capacity: usize = 16;
+
+/// Maximum valid 12-bit generation (`2^12 - 1 = 4095`).
+/// Slots released at `max_gen` retire (`gen = 0`) rather than wrapping.
+pub const max_gen: u12 = 0xFFF;
+
+/// Sentinel returned by `SlotMap.alloc` when all slots are occupied or retired.
+pub const invalid_handle: u32 = 0xFFFF_FFFF;
+
+/// Packed 32-bit generational handle matching `std.zest.SlotMap.Handle`.
+/// Bit layout (little-endian): bits `0..19` = `index: u20`, bits `20..31` = `gen: u12`.
+pub const Handle = packed struct(u32) {
+    index: u20,
+    gen: u12,
+
+    /// Packs `(index, gen)` into the wire `u32` representation `(gen << 20) | index`.
+    pub fn pack(self: Handle) u32 {
+        return (@as(u32, self.gen) << 20) | @as(u32, self.index);
+    }
+
+    /// Unpacks a wire `u32` into `(index, gen)`.
+    pub fn unpack(raw: u32) Handle {
+        return .{
+            .index = @truncate(raw & 0x000F_FFFF),
+            .gen = @truncate(raw >> 20),
+        };
+    }
+};
+
+/// Compact per-slot metadata matching `lib/std/zest/slot_map.zest`.
+pub const SlotMeta = packed struct(u16) {
+    gen: u12,
+    occupied: bool,
+    _reserved: u3 = 0,
+};
+
+/// Fixed-capacity generational SlotMap (Value type — no heap pointers, no globals).
+///
+/// Why: Separating hot `meta` from `values` (SoA layout) mirrors `std.zest.SlotMap(T)`
+/// while keeping the entire structure a plain copyable `Value` in Core `.zest`.
+///
+/// How: Allocation scans for the lowest unoccupied, non-retired slot so the interactive
+/// demo deterministically reuses a freshly freed slot with a bumped generation, making
+/// ABA rejection immediately observable.
+pub const SlotMap = struct {
+    meta: [slot_capacity]SlotMeta,
+    values: [slot_capacity]u32,
+
+    /// Returns a freshly initialized SlotMap with all slots unoccupied at generation 1.
+    pub fn init() SlotMap {
+        return .{
+            .meta = @splat(.{ .gen = 1, .occupied = false }),
+            .values = @splat(0),
+        };
+    }
+
+    /// Resets all slots to unoccupied at generation 1 with zeroed payloads.
+    pub fn reset(self: *SlotMap) void {
+        var i: usize = 0;
+        while (i < slot_capacity) : (i += 1) {
+            self.meta[i] = .{ .gen = 1, .occupied = false };
+            self.values[i] = 0;
+        }
+    }
+
+    /// Allocates the first free non-retired slot, stores `val`, and returns its packed
+    /// `Handle` (`(gen << 20) | idx`), or `invalid_handle` (`0xFFFF_FFFF`) if full.
+    pub fn alloc(self: *SlotMap, val: u32) u32 {
+        var i: usize = 0;
+        while (i < slot_capacity) : (i += 1) {
+            const m = self.meta[i];
+            if (!m.occupied and m.gen != 0) {
+                self.meta[i].occupied = true;
+                self.values[i] = val;
+                const h: Handle = .{
+                    .index = @intCast(i),
+                    .gen = m.gen,
+                };
+                return h.pack();
+            }
+        }
+        return invalid_handle;
+    }
+
+    /// Frees the slot referenced by `raw_handle` if live and generation-matched.
+    /// Increments generation (or retires to `gen = 0` at `max_gen`) to prevent ABA.
+    /// Returns `true` if freed, `false` if stale, invalid, or out of range.
+    pub fn free(self: *SlotMap, raw_handle: u32) bool {
+        if (raw_handle == invalid_handle) return false;
+        const h = Handle.unpack(raw_handle);
+        if (h.gen == 0) return false;
+        const idx: usize = h.index;
+        if (idx >= slot_capacity) return false;
+
+        const m = self.meta[idx];
+        if (!m.occupied or m.gen != h.gen) return false;
+
+        self.meta[idx].occupied = false;
+        self.values[idx] = 0;
+        if (m.gen == max_gen) {
+            self.meta[idx].gen = 0;
+        } else {
+            self.meta[idx].gen = m.gen + 1;
+        }
+        return true;
+    }
+
+    /// Looks up `raw_handle`. Returns the stored `u32` value (`>= 0`) if the slot is
+    /// live and its generation matches, or `-1` if stale/ABA-rejected/invalid.
+    pub fn get(self: *const SlotMap, raw_handle: u32) i64 {
+        if (raw_handle == invalid_handle) return -1;
+        const h = Handle.unpack(raw_handle);
+        if (h.gen == 0) return -1;
+        const idx: usize = h.index;
+        if (idx >= slot_capacity) return -1;
+
+        const m = self.meta[idx];
+        if (!m.occupied or m.gen != h.gen) return -1;
+        return @as(i64, self.values[idx]);
+    }
+
+    /// Packs slot `idx` state into `(occupied << 44) | (gen << 32) | val` for host UI
+    /// inspection. Returns `0` for out-of-range indices.
+    pub fn slotState(self: *const SlotMap, idx: u32) u64 {
+        const i: usize = idx;
+        if (i >= slot_capacity) return 0;
+        const m = self.meta[i];
+        const occ: u64 = if (m.occupied) 1 else 0;
+        const gen: u64 = m.gen;
+        const val: u64 = self.values[i];
+        return (occ << 44) | (gen << 32) | val;
+    }
+};
+
+/// Compile-time IEEE 802.3 CRC32 (reflected polynomial `0xEDB88320`) lookup table.
+const crc32_table: [256]u32 = blk: {
+    @setEvalBranchQuota(4096);
+    var table: [256]u32 = @splat(0);
+    var i: u32 = 0;
+    while (i < 256) : (i += 1) {
+        var c: u32 = i;
+        var bit: u32 = 0;
+        while (bit < 8) : (bit += 1) {
+            if ((c & 1) != 0) {
+                c = (c >> 1) ^ 0xEDB8_8320;
+            } else {
+                c >>= 1;
+            }
+        }
+        table[i] = c;
+    }
+    break :blk table;
+};
+
+/// Updates a running IEEE 802.3 CRC32 state (`init_crc = 0`) over `data`.
+///
+/// Why: Separating `crc32Update` from `crc32` lets `benchCrc32` stream `rounds`
+/// contiguous passes without the optimizer being able to hoist or dead-code-eliminate
+/// the inner loop.
+pub fn crc32Update(prev_crc: u32, data: []const u8) u32 {
+    var crc: u32 = ~prev_crc;
+    for (data) |byte| {
+        const idx: u8 = @truncate(crc ^ byte);
+        crc = (crc >> 8) ^ crc32_table[idx];
+    }
+    return ~crc;
+}
+
+/// Computes the IEEE 802.3 CRC32 checksum of `data`.
+/// Standard check value: `crc32("123456789") == 0xCBF43926`.
+pub fn crc32(data: []const u8) u32 {
+    return crc32Update(0, data);
+}
+
+/// Runs `rounds` sequential IEEE CRC32 updates over `data`, returning the cumulative
+/// checksum of `data` repeated `rounds` times.
+pub fn benchCrc32(data: []const u8, rounds: u32) u32 {
+    var acc: u32 = 0;
+    var r: u32 = 0;
+    while (r < rounds) : (r += 1) {
+        acc = crc32Update(acc, data);
+    }
+    return acc;
+}
+
+/// Computes the 64-bit FNV-1a hash of `data`.
+/// Offset basis: `0xcbf29ce484222325`, prime: `0x00000100000001b3`.
+pub fn fnv1a64(data: []const u8) u64 {
+    var hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for (data) |byte| {
+        hash ^= byte;
+        hash *%= 0x0000_0100_0000_01b3;
+    }
+    return hash;
+}
+
+/// Validates that `data` is well-formed UTF-8 per RFC 3629.
+///
+/// How: Enforces exact byte-length prefixes, rejects overlong encodings (`0xC0..0xC1`,
+/// `E0 80..9F`, `F0 80..8F`), UTF-16 surrogate halves (`ED A0..BF`), and code points
+/// above `U+10FFFF` (`F4 90..BF`, `F5..FF`).
+pub fn utf8Valid(data: []const u8) bool {
+    var i: usize = 0;
+    while (i < data.len) {
+        const b0 = data[i];
+        if (b0 <= 0x7F) {
+            i += 1;
+            continue;
+        }
+        if (b0 >= 0xC2 and b0 <= 0xDF) {
+            if (i + 1 >= data.len) return false;
+            const b1 = data[i + 1];
+            if ((b1 & 0xC0) != 0x80) return false;
+            i += 2;
+            continue;
+        }
+        if (b0 >= 0xE0 and b0 <= 0xEF) {
+            if (i + 2 >= data.len) return false;
+            const b1 = data[i + 1];
+            const b2 = data[i + 2];
+            if ((b1 & 0xC0) != 0x80 or (b2 & 0xC0) != 0x80) return false;
+            if (b0 == 0xE0 and b1 < 0xA0) return false; // overlong 3-byte
+            if (b0 == 0xED and b1 >= 0xA0) return false; // UTF-16 surrogate
+            i += 3;
+            continue;
+        }
+        if (b0 >= 0xF0 and b0 <= 0xF4) {
+            if (i + 3 >= data.len) return false;
+            const b1 = data[i + 1];
+            const b2 = data[i + 2];
+            const b3 = data[i + 3];
+            if ((b1 & 0xC0) != 0x80 or (b2 & 0xC0) != 0x80 or (b3 & 0xC0) != 0x80) return false;
+            if (b0 == 0xF0 and b1 < 0x90) return false; // overlong 4-byte
+            if (b0 == 0xF4 and b1 > 0x8F) return false; // > U+10FFFF
+            i += 4;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+inline fn expect(ok: bool) void {
+    if (!ok) unreachable;
+}
+
+test "SlotMap ABA immunity, stale rejection, and retirement" {
+    var sm = SlotMap.init();
+
+    // Allocate slot 0 with value 42 -> gen = 1, idx = 0.
+    const h1 = sm.alloc(42);
+    expect(h1 == ((@as(u32, 1) << 20) | 0));
+    expect(sm.get(h1) == 42);
+
+    // Inspect packed state: occupied=1, gen=1, val=42.
+    const st1 = sm.slotState(0);
+    expect(((st1 >> 44) & 1) == 1);
+    expect(((st1 >> 32) & 0xFFF) == 1);
+    expect((st1 & 0xFFFF_FFFF) == 42);
+
+    // Free h1 -> succeeds, bumps gen to 2; double-free fails.
+    expect(sm.free(h1));
+    expect(!sm.free(h1));
+    expect(sm.get(h1) == -1);
+
+    // Reallocate -> reuses slot 0 with gen = 2 and new value 99.
+    const h2 = sm.alloc(99);
+    expect(h2 == ((@as(u32, 2) << 20) | 0));
+    expect(sm.get(h2) == 99);
+
+    // Stale handle h1 must be ABA-rejected on both get and free!
+    expect(sm.get(h1) == -1);
+    expect(!sm.free(h1));
+    expect(sm.get(h2) == 99);
+
+    // Generation retirement at max_gen prevents wrap-around ABA.
+    sm.meta[1] = .{ .gen = max_gen, .occupied = true };
+    sm.values[1] = 777;
+    const h_max = ((@as(u32, max_gen) << 20) | 1);
+    expect(sm.get(h_max) == 777);
+    expect(sm.free(h_max));
+    expect(sm.meta[1].gen == 0 and !sm.meta[1].occupied);
+    expect(sm.get(h_max) == -1);
+
+    // Out-of-bounds and invalid handles are safely rejected.
+    expect(sm.get(invalid_handle) == -1);
+    expect(!sm.free(invalid_handle));
+    expect(sm.get(0) == -1);
+    expect(sm.slotState(slot_capacity) == 0);
+
+    // Reset restores clean initial state.
+    sm.reset();
+    const h_after = sm.alloc(7);
+    expect(h_after == ((@as(u32, 1) << 20) | 0));
+    expect(sm.get(h_after) == 7);
+}
+
+test "CRC32, FNV-1a 64, and UTF-8 validation" {
+    // IEEE 802.3 CRC32 standard check value for "123456789".
+    expect(crc32("123456789") == 0xCBF4_3926);
+    expect(crc32("") == 0x0000_0000);
+    expect(benchCrc32("123456789", 1) == 0xCBF4_3926);
+    expect(benchCrc32("123456789", 2) == crc32("123456789123456789"));
+
+    // FNV-1a 64-bit standard vectors.
+    expect(fnv1a64("") == 0xcbf2_9ce4_8422_2325);
+    expect(fnv1a64("a") == 0xaf63_dc4c_8601_ec8c);
+    expect(fnv1a64("foobar") == 0x8594_4171_f739_67e8);
+
+    // Valid UTF-8 (ASCII, 2-byte, 3-byte, 4-byte emoji).
+    expect(utf8Valid(""));
+    expect(utf8Valid("123456789"));
+    expect(utf8Valid("Zest \xC3\xA9 \xE2\x9C\x93 \xF0\x9F\x9A\x80"));
+
+    // Invalid UTF-8 (stray continuation, overlong, surrogate, > U+10FFFF, truncated).
+    expect(!utf8Valid("\x80"));
+    expect(!utf8Valid("\xC0\xAF"));
+    expect(!utf8Valid("\xE0\x80\xAF"));
+    expect(!utf8Valid("\xED\xA0\x80"));
+    expect(!utf8Valid("\xF4\x90\x80\x80"));
+    expect(!utf8Valid("\xF0\x9F\x9A"));
+}
