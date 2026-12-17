@@ -30,6 +30,7 @@ const Value = @import("../Value.zig");
 const Zcu = @import("../Zcu.zig");
 const ZestCommon = @import("../zest_common.zig");
 const codegen = @import("../codegen.zig");
+const aarch64_abi = @import("../codegen/aarch64/abi.zig");
 
 const ir = @import("ir.zig");
 const Func = ir.Func;
@@ -109,6 +110,8 @@ const LowerCtx = struct {
     target: TargetConfig,
     any_error_tracing: bool,
     has_avx2: bool,
+    /// True iff the current function uses `.aarch64_aapcs_darwin` C calling convention.
+    is_darwin_aapcs64: bool = false,
     why_out: ?*?[]const u8,
 
     /// Lowered value for each `Air.Inst.Index`.
@@ -374,6 +377,65 @@ const LowerCtx = struct {
         };
     }
 
+    fn isAarch64(self: *const LowerCtx) bool {
+        return self.zcu.getTarget().cpu.arch == .aarch64;
+    }
+
+    /// Recursively detects any floating-point or SIMD vector element inside `ty`
+    /// (including nested structs, unions, arrays like `[2]f32`, and `@Vector(2, f32)`),
+    /// matching `codegen/aarch64/Select.zig:CallAbiIterator.homogeneousAggregateBaseType`
+    /// so HFAs/HVAs are never misclassified as GP `gp_agg`.
+    fn containsFloatOrVector(ty: Type, zcu: *Zcu, depth: u8) bool {
+        if (depth >= 16) return true; // Conservative bailout on deep nesting.
+        if (!ty.hasRuntimeBits(zcu)) return false;
+        return switch (ty.zigTypeTag(zcu)) {
+            .float, .vector => true,
+            .array => containsFloatOrVector(ty.childType(zcu), zcu, depth + 1),
+            .@"struct" => {
+                if (ty.containerLayout(zcu) == .@"packed") return false;
+                const count = ty.structFieldCount(zcu);
+                for (0..count) |fi| {
+                    if (containsFloatOrVector(ty.fieldType(fi, zcu), zcu, depth + 1)) return true;
+                }
+                return false;
+            },
+            .@"union" => {
+                if (ty.containerLayout(zcu) == .@"packed") return false;
+                const ip = &zcu.intern_pool;
+                const loaded = zcu.typeToUnion(ty) orelse return true;
+                for (loaded.field_types.get(ip)) |ft| {
+                    if (containsFloatOrVector(Type.fromInterned(ft), zcu, depth + 1)) return true;
+                }
+                return false;
+            },
+            else => false,
+        };
+    }
+
+    /// Returns true if `ty` is a non-GP aggregate on AArch64 (HFA, HVA, >8B memory/pair),
+    /// which must fall back to `Select.zig` rather than being packed into a single GP register.
+    fn isAarch64HfaOrMemory(self: *const LowerCtx, ty: Type) bool {
+        const tag = ty.zigTypeTag(self.zcu);
+        if (tag == .@"struct" or tag == .@"union" or tag == .array) {
+            if (containsFloatOrVector(ty, self.zcu, 0)) return true;
+            if (tag == .@"struct" or tag == .@"union") {
+                return switch (aarch64_abi.classifyType(ty, self.zcu)) {
+                    .float_array, .memory, .double_integer => true,
+                    .byval, .integer => false,
+                };
+            }
+        }
+        return false;
+    }
+
+    /// Darwin ARM64 C ABI (`.aarch64_aapcs_darwin`) requires callers to sign/zero-extend
+    /// `< 32`-bit integer/bool register arguments and callees to extend `< 32`-bit returns
+    /// to 32 bits. Return true if `ty` is a `< 32`-bit non-float scalar requiring extension.
+    fn isSub32IntScalar(self: *const LowerCtx, ty: Type) bool {
+        if (ty.zigTypeTag(self.zcu) == .float) return false;
+        return ty.abiSize(self.zcu) < 4;
+    }
+
     fn classifyRetAbi(self: *const LowerCtx, ret_ty: Type) ?RetAbi {
         const zcu = self.zcu;
         if (!ret_ty.hasRuntimeBits(zcu)) return .none;
@@ -384,8 +446,14 @@ const LowerCtx = struct {
         if (self.isSliceRep(ret_ty)) return .slice;
         if (self.mapScalarType(ret_ty) != null) return .scalar;
         const abi_size = ret_ty.abiSize(zcu);
-        if (self.is128Int(ret_ty)) return .sret;
+        if (self.is128Int(ret_ty)) return if (self.isAarch64()) null else .sret;
         if (!self.isSupportedMemType(ret_ty)) return null;
+        if (self.isAarch64()) {
+            // AArch64 uses `x8` for indirect `sret` and `v0..v3` for HFAs; defer both to `Select.zig`.
+            if (abi_size > self.target.ptrBytes()) return null;
+            if (self.isAarch64HfaOrMemory(ret_ty)) return null;
+            return .gp_agg;
+        }
         if (abi_size <= self.target.ptrBytes()) return .gp_agg;
         return .sret;
     }
@@ -3116,7 +3184,40 @@ const LowerCtx = struct {
             return self.emitLoadVal(ptr_id, 0, arg_ty, memFlagsForAlign(al, false));
         }
 
-        // Float parameter: SSE reg if available, else stack.
+        // Under AAPCS64 C ABI (`callconv(.c)` on AArch64), support scalar GP/FP parameters
+        // in `x0..x7` / `v0..v7`, plus 8-byte aligned stack slots on Linux AAPCS64.
+        // Under `.aarch64_aapcs_darwin`, sub-32-bit integer register args require caller
+        // extension and <8B stack args pack tightly, so both fall back cleanly to `Select.zig`.
+        if (self.func.abi_cc == .aapcs64) {
+            if (arg_ty.zigTypeTag(zcu) == .float) {
+                const sty = self.mapScalarType(arg_ty) orelse return self.fail("aapcs64_arg");
+                if (self.arg_fp_left >= 1) {
+                    self.arg_fp_left -= 1;
+                    return .{ .scalar = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), sty) };
+                }
+                if (self.is_darwin_aapcs64 and arg_ty.abiSize(zcu) < 8) return self.fail("aapcs64_darwin_stack");
+                const off = try self.allocIncomingStackArg(arg_ty);
+                const ptr_id = try self.func.appendInst(self.gpa, self.cur_bb, .arg_addr, .ptr, .{ .param_index = off });
+                const al = arg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+                return self.emitLoadVal(ptr_id, 0, arg_ty, memFlagsForAlign(al, false));
+            }
+            const sty = self.mapScalarType(arg_ty) orelse return self.fail("aapcs64_arg");
+            if (sty.isFloat() or sty.isVector()) return self.fail("aapcs64_arg");
+            if (self.arg_gp_left >= 1) {
+                if (self.is_darwin_aapcs64 and self.isSub32IntScalar(arg_ty)) return self.fail("aapcs64_darwin_sub32");
+                self.arg_gp_left -= 1;
+                const p = try self.func.addBlockParam(self.gpa, BlockId.fromIndex(0), sty);
+                if (sty == .ptr) self.recordZestPtrParamMeta(p, arg_ty);
+                return .{ .scalar = p };
+            }
+            if (self.is_darwin_aapcs64 and arg_ty.abiSize(zcu) < 8) return self.fail("aapcs64_darwin_stack");
+            const off = try self.allocIncomingStackArg(arg_ty);
+            const ptr_id = try self.func.appendInst(self.gpa, self.cur_bb, .arg_addr, .ptr, .{ .param_index = off });
+            const al = arg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+            return self.emitLoadVal(ptr_id, 0, arg_ty, memFlagsForAlign(al, false));
+        }
+
+        // Float parameter: SSE/FP reg if available, else stack.
         if (arg_ty.zigTypeTag(zcu) == .float) {
             const sty = self.mapScalarType(arg_ty) orelse return self.fail("arg_float_ty");
             if (self.arg_fp_left >= 1) {
@@ -3138,6 +3239,9 @@ const LowerCtx = struct {
                 self.recordZestPtrParamMeta(p, arg_ty);
                 return .{ .slice = .{ .ptr = p, .len = l } };
             }
+            // On AArch64, `Select.zig:CallAbiIterator.integers` splits a slice across `x7` + stack
+            // when `arg_gp_left == 1`; fall back cleanly instead of disagreeing on ABI.
+            if (self.isAarch64() and self.arg_gp_left == 1) return self.fail("a64_slice_split");
             const off = try self.allocIncomingStackArg(arg_ty);
             const ptr_id = try self.func.appendInst(self.gpa, self.cur_bb, .arg_addr, .ptr, .{ .param_index = off });
             return self.emitLoadVal(ptr_id, 0, arg_ty, memFlagsForAlign(self.target.ptrBytes(), false));
@@ -3157,8 +3261,10 @@ const LowerCtx = struct {
             return self.emitLoadVal(ptr_id, 0, arg_ty, memFlagsForAlign(al, false));
         }
 
-        // 128-bit integer parameter: always on stack in `.auto` (abiSize == 16 > 8).
+        // 128-bit integer parameter: always on stack in x86_64 `.auto` (abiSize == 16 > 8).
+        // On AArch64, `Select.zig` passes i128 in even GP register pairs (`x0:x1`, etc.); fall back.
         if (self.is128Int(arg_ty)) {
+            if (self.isAarch64()) return self.fail("a64_arg_i128");
             const off = try self.allocIncomingStackArg(arg_ty);
             const ptr_id = try self.func.appendInst(self.gpa, self.cur_bb, .arg_addr, .ptr, .{ .param_index = off });
             const al = arg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
@@ -3168,6 +3274,9 @@ const LowerCtx = struct {
         // Non-scalar `.mem` aggregate: <= 8B in GP reg if available, else stack!
         if (self.isSupportedMemType(arg_ty)) {
             const abi_size = arg_ty.abiSize(zcu);
+            if (self.isAarch64() and (abi_size > self.target.ptrBytes() or self.isAarch64HfaOrMemory(arg_ty))) {
+                return self.fail("a64_arg_agg");
+            }
             if (abi_size <= self.target.ptrBytes() and self.arg_gp_left >= 1) {
                 self.arg_gp_left -= 1;
                 const reg_sty = intTyForBytes(abi_size) orelse return self.fail("arg_gp_agg_sz");
@@ -3184,7 +3293,10 @@ const LowerCtx = struct {
 
     fn allocIncomingStackArg(self: *LowerCtx, param_ty: Type) LowerError!u32 {
         const zcu = self.zcu;
-        const param_align: u64 = param_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+        const natural_align: u64 = param_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+        // On AArch64 (`Select.zig:CallAbiIterator`), every stack-passed parameter aligns
+        // to at least 8 bytes (matching AAPCS64 stack slot stride).
+        const param_align: u64 = if (self.isAarch64()) @max(natural_align, 8) else natural_align;
         if (param_align == 0 or !std.math.isPowerOfTwo(param_align)) return self.fail("arg_stack_align");
         const aligned = std.mem.alignForward(u64, self.arg_stack_off, param_align);
         const end = std.math.add(u64, aligned, param_ty.abiSize(zcu)) catch return self.fail("arg_stack_ovf");
@@ -4309,11 +4421,15 @@ const LowerCtx = struct {
         const fn_info = zcu.typeToFunc(fn_ty) orelse return self.fail("call_fn_info");
         const is_sysv_call = (fn_info.cc == .x86_64_sysv) and !self.any_error_tracing and self.zcu.getTarget().cpu.arch == .x86_64;
         const is_win64_call = (fn_info.cc == .x86_64_win) and !self.any_error_tracing and self.zcu.getTarget().cpu.arch == .x86_64;
-        if (fn_info.is_var_args or (fn_info.cc != .auto and !is_sysv_call and !is_win64_call)) return self.fail("call_cc");
+        const is_aapcs64_call = (fn_info.cc == .aarch64_aapcs or fn_info.cc == .aarch64_aapcs_darwin) and !self.any_error_tracing and self.isAarch64();
+        if (fn_info.is_var_args or (fn_info.cc != .auto and !is_sysv_call and !is_win64_call and !is_aapcs64_call)) return self.fail("call_cc");
 
         const ret_ty: Type = .fromInterned(fn_info.return_type);
         const ret_abi = self.classifyRetAbi(ret_ty) orelse return self.fail("call_ret_abi");
-        if ((is_sysv_call or is_win64_call) and ret_abi != .none and ret_abi != .scalar) return self.fail("call_cc");
+        if ((is_sysv_call or is_win64_call or is_aapcs64_call) and ret_abi != .none and ret_abi != .scalar) return self.fail("call_cc");
+        if (fn_info.cc == .aarch64_aapcs_darwin and ret_abi == .scalar and self.isSub32IntScalar(ret_ty)) {
+            return self.fail("call_a64_darwin_sub32");
+        }
 
         var reg_args: std.ArrayListUnmanaged(InstId) = .empty;
         defer reg_args.deinit(self.gpa);
@@ -4358,7 +4474,10 @@ const LowerCtx = struct {
             const arg_ty = self.air.typeOf(arg_ref, ip);
             if (!arg_ty.hasRuntimeBits(zcu)) continue;
             if (arg_ty.isVector(zcu)) return self.fail("call_arg_vec");
-            if ((is_sysv_call or is_win64_call) and self.mapScalarType(arg_ty) == null) return self.fail("call_cc");
+            if ((is_sysv_call or is_win64_call or is_aapcs64_call) and self.mapScalarType(arg_ty) == null) return self.fail("call_cc");
+            if (self.isAarch64() and (self.is128Int(arg_ty) or (self.isSupportedMemType(arg_ty) and (arg_ty.abiSize(zcu) > self.target.ptrBytes() or self.isAarch64HfaOrMemory(arg_ty))))) {
+                return self.fail("call_a64_arg");
+            }
             const v = try self.lowerRef(arg_ref);
             try eval_args.append(self.gpa, .{ .ty = arg_ty, .val = v, .ref = arg_ref });
         }
@@ -4455,8 +4574,12 @@ const LowerCtx = struct {
                     try reg_args.append(self.gpa, ea.val.slice.len);
                     continue;
                 }
+                if (self.isAarch64() and gp_left == 1) return self.fail("call_a64_slice_split");
             } else if (self.mapScalarType(arg_ty) != null) {
                 if (gp_left >= 1) {
+                    if (fn_info.cc == .aarch64_aapcs_darwin and self.isSub32IntScalar(arg_ty)) {
+                        return self.fail("call_a64_darwin_sub32");
+                    }
                     gp_left -= 1;
                     if (ea.val != .scalar) return self.fail("call_scalar_val");
                     if (is_nc and reg_args.items.len < 32) {
@@ -4476,8 +4599,10 @@ const LowerCtx = struct {
             }
 
             if (is_sysv_call) return self.fail("call_cc");
+            if (fn_info.cc == .aarch64_aapcs_darwin and arg_ty.abiSize(zcu) < 8) return self.fail("call_a64_darwin_stack");
             // Stack-passed argument (large aggregate, u128, or reg overflow)!
-            const param_align: u64 = arg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+            const natural_align: u64 = arg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
+            const param_align: u64 = if (self.isAarch64()) @max(natural_align, 8) else natural_align;
             if (param_align == 0 or param_align > 64 or !std.math.isPowerOfTwo(param_align)) {
                 return self.fail("call_stack_align");
             }
@@ -4560,9 +4685,15 @@ pub fn lowerAirToSsa(
     const func_info = zcu.funcInfo(func_index);
     const fn_ty: Type = .fromInterned(func_info.ty);
     const fn_info = zcu.typeToFunc(fn_ty) orelse return error.Unsupported;
-    const is_sysv_cc = fn_info.cc == .x86_64_sysv and !opts.any_error_tracing;
-    const is_win64_cc = fn_info.cc == .x86_64_win and !opts.any_error_tracing;
-    if (fn_info.is_var_args or (fn_info.cc != .auto and !is_sysv_cc and !is_win64_cc)) {
+    const is_aarch64 = zcu.getTarget().cpu.arch == .aarch64;
+    if (is_aarch64 and opts.any_error_tracing) {
+        if (opts.why_out) |w| w.* = "a64_err_trace";
+        return error.Unsupported;
+    }
+    const is_sysv_cc = fn_info.cc == .x86_64_sysv and !opts.any_error_tracing and !is_aarch64;
+    const is_win64_cc = fn_info.cc == .x86_64_win and !opts.any_error_tracing and !is_aarch64;
+    const is_aapcs64_cc = (fn_info.cc == .aarch64_aapcs or fn_info.cc == .aarch64_aapcs_darwin) and !opts.any_error_tracing and is_aarch64;
+    if (fn_info.is_var_args or (fn_info.cc != .auto and !is_sysv_cc and !is_win64_cc and !is_aapcs64_cc)) {
         if (opts.why_out) |w| w.* = "fn_cc";
         return error.Unsupported;
     }
@@ -4572,7 +4703,7 @@ pub fn lowerAirToSsa(
     const fqn = owner_nav_obj.fqn.toSlice(ip);
     var out = Func.init(fqn, target);
     errdefer out.deinit(gpa);
-    out.abi_cc = if (is_sysv_cc) .sysv else if (is_win64_cc) .win64 else .auto;
+    out.abi_cc = if (is_sysv_cc) .sysv else if (is_win64_cc) .win64 else if (is_aapcs64_cc) .aapcs64 else .auto;
 
     const is_extern = (owner_nav_obj.getExtern(ip) != null) or
         (if (owner_nav_obj.resolved) |r| r.is_extern_decl else false);
@@ -4596,6 +4727,7 @@ pub fn lowerAirToSsa(
         .target = target,
         .any_error_tracing = opts.any_error_tracing,
         .has_avx2 = opts.has_avx2,
+        .is_darwin_aapcs64 = fn_info.cc == .aarch64_aapcs_darwin,
         .why_out = opts.why_out,
         .vals = vals,
         .fn_ret_ty = ret_ty,
@@ -4609,7 +4741,10 @@ pub fn lowerAirToSsa(
     defer ctx.deinit();
 
     const ret_abi = ctx.classifyRetAbi(ret_ty) orelse return ctx.fail("fn_ret_abi");
-    if ((is_sysv_cc or is_win64_cc) and ret_abi != .none and ret_abi != .scalar) return ctx.fail("c_ret_abi");
+    if ((is_sysv_cc or is_win64_cc or is_aapcs64_cc) and ret_abi != .none and ret_abi != .scalar) return ctx.fail("c_ret_abi");
+    if (ctx.is_darwin_aapcs64 and ret_abi == .scalar and ctx.isSub32IntScalar(ret_ty)) {
+        return ctx.fail("aapcs64_darwin_sub32");
+    }
     ctx.fn_ret_abi = ret_abi;
 
     switch (ret_abi) {

@@ -440,6 +440,7 @@ pub fn select(
             xtarget.auto_target_desc_err_trace
         else
             xtarget.auto_target_desc,
+        .aapcs64 => return error.Unsupported,
     };
 
     var out: IselResult = .{
@@ -507,6 +508,7 @@ pub fn select(
             xtarget.auto_int_param_regs[0..7]
         else
             &xtarget.auto_int_param_regs,
+        .aapcs64 => unreachable,
     };
     const max_gp_params: usize = param_gprs.len;
     {

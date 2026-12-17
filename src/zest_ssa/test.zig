@@ -22,6 +22,9 @@ const func_cache = @import("func_cache.zig");
 const eval_mod = @import("eval.zig");
 const export_lean = @import("export_lean.zig");
 const frame_layout = @import("arch/x86_64/frame_layout.zig");
+const a64_target = @import("arch/aarch64/target.zig");
+const a64_frame_layout = @import("arch/aarch64/frame_layout.zig");
+const a64_isel = @import("arch/aarch64/isel.zig");
 
 test {
     testing.refAllDecls(stack_budget);
@@ -12169,5 +12172,199 @@ test "licm: P4 Neon R1 findings (nested loop store sink, trap-load guards, min a
         defer cfg.deinit(gpa);
         _ = try licm.run(gpa, &f, &cfg);
         try verify_mod.verify(gpa, &f);
+    }
+}
+
+test "AArch64 Wave A1: TargetDesc excludes x18/x16/x17/fp/lr and validates AAPCS64 banks" {
+    const td = a64_target.aapcs64_target_desc;
+    try td.validate();
+    // x18 (Darwin platform register) MUST NEVER be allocatable or clobbered.
+    try testing.expectEqual(@as(u64, 0), td.gp_allocatable & a64_target.gp.x18.mask());
+    try testing.expectEqual(@as(u64, 0), a64_target.call_clobbers_gp & a64_target.gp.x18.mask());
+    // x16 (RA scratch), x17 (emitter scratch), x29 (fp), x30 (lr) excluded from allocatable GP.
+    try testing.expectEqual(@as(u64, 0), td.gp_allocatable & a64_target.gp.x16.mask());
+    try testing.expectEqual(@as(u64, 0), td.gp_allocatable & a64_target.gp.x17.mask());
+    try testing.expectEqual(@as(u64, 0), td.gp_allocatable & (@as(u64, 1) << 29));
+    try testing.expectEqual(@as(u64, 0), td.gp_allocatable & (@as(u64, 1) << 30));
+    // 26 allocatable GP (16 caller-saved x0..x15 + 10 callee-saved x19..x28).
+    try testing.expectEqual(@as(u7, 26), @popCount(td.gp_allocatable));
+    try testing.expectEqual(@as(u7, 16), @popCount(td.gp_caller_saved));
+    try testing.expectEqual(@as(u7, 10), @popCount(td.gp_callee_saved));
+    // 30 allocatable FP (22 caller-saved v0..v7, v16..v29 + 8 callee-saved v8..v15).
+    try testing.expectEqual(@as(u7, 30), @popCount(td.fp_allocatable));
+    try testing.expectEqual(@as(u7, 22), @popCount(td.fp_caller_saved));
+    try testing.expectEqual(@as(u7, 8), @popCount(td.fp_callee_saved));
+    try testing.expectEqual(@as(u64, 0), td.fp_allocatable & a64_target.fp.v30.mask());
+    try testing.expectEqual(@as(u64, 0), td.fp_allocatable & a64_target.fp.v31.mask());
+}
+
+test "AArch64 Wave A1: frame_layout enforces 16-byte alignment and non-overlapping positive offsets" {
+    const gpa = testing.allocator;
+
+    // 1. Frameless leaf: 0 bytes total frame.
+    {
+        var f = Func.init("a64_leaf", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        var layout = try a64_frame_layout.compute(gpa, &f, .{});
+        defer layout.deinit(gpa);
+        try testing.expect(!layout.has_frame);
+        try testing.expectEqual(@as(u32, 0), layout.total_frame_bytes);
+        try testing.expectEqual(@as(u32, 0), layout.totalStackBytes());
+        try testing.expectEqual(@as(u32, 16), try layout.incomingArgOffset(16));
+    }
+
+    // 2. Full frame with outgoing call stack, locals, spills, callee-saved GP & FP.
+    {
+        var f = Func.init("a64_full_frame", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        f.call_stack_bytes = 24; // rounds up to 32B
+        _ = try f.addSlot(gpa, .{ .size = 12, .alignment = 4 });
+        _ = try f.addSlot(gpa, .{ .size = 16, .alignment = 16 });
+        const spills = [_]regalloc.SpillSlotInfo{
+            .{ .size = 8, .alignment = 8 },
+            .{ .size = 4, .alignment = 4 },
+        };
+        const used_gp = a64_target.gp.x19.mask() | a64_target.gp.x20.mask() | a64_target.gp.x21.mask();
+        const used_fp = a64_target.fp.v8.mask() | a64_target.fp.v9.mask();
+        var layout = try a64_frame_layout.compute(gpa, &f, .{
+            .used_callee_saved_gp = used_gp,
+            .used_callee_saved_fp = used_fp,
+            .spill_slots = &spills,
+            .has_calls = true,
+        });
+        defer layout.deinit(gpa);
+        try testing.expect(layout.has_frame);
+        try testing.expectEqual(@as(u32, 0), layout.total_frame_bytes % 16);
+        try testing.expectEqual(@as(u32, 0), layout.fp_record_offset % 16);
+        try testing.expectEqual(@as(u32, 32), layout.call_stack_aligned);
+        try testing.expect(layout.slot_offsets[0] >= 32);
+        try testing.expectEqual(@as(u32, 0), layout.slot_offsets[1] % 16);
+        try testing.expect(layout.slot_offsets[1] >= layout.slot_offsets[0] + 12);
+        try testing.expect(layout.spill_offsets[0] >= layout.slot_offsets[1] + 16);
+        try testing.expect(layout.fp_save_offset >= layout.spill_offsets[1] + 4);
+        try testing.expect(layout.gp_save_offset >= layout.fp_save_offset + 16);
+        try testing.expect(layout.fp_record_offset >= layout.gp_save_offset + 24);
+        try testing.expectEqual(layout.fp_record_offset + 16, layout.total_frame_bytes);
+        try testing.expectEqual(layout.total_frame_bytes + 8, try layout.incomingArgOffset(8));
+    }
+
+    // 3. Over-aligned (>16B) stack slot cleanly returns error.Unsupported.
+    {
+        var f = Func.init("a64_overalign", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        _ = try f.addSlot(gpa, .{ .size = 32, .alignment = 32 });
+        try testing.expectError(error.Unsupported, a64_frame_layout.compute(gpa, &f, .{}));
+    }
+}
+
+test "AArch64 Wave A1: isel + regalloc on straight-line ALU, loop, br_table, and calls" {
+    const gpa = testing.allocator;
+
+    // 1. Loop with icmp+br_if fusion and immediate add.
+    {
+        var f = Func.init("a64_sum_loop", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const bb1 = try f.addBlock(gpa);
+        const bb2 = try f.addBlock(gpa);
+
+        const n = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        _ = try f.addJmp(gpa, bb0, bb1, &.{ c0, c0 });
+
+        const i = try f.addBlockParam(gpa, bb1, .i64);
+        const acc = try f.addBlockParam(gpa, bb1, .i64);
+        const next_acc = try f.appendInst(gpa, bb1, .add, .i64, .{ .bin = .{ .a = acc, .b = i } });
+        const next_i = try f.appendInst(gpa, bb1, .add, .i64, .{ .bin = .{ .a = i, .b = c1 } });
+        const cond = try f.appendInst(gpa, bb1, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = next_i, .b = n } });
+        _ = try f.addBrIf(gpa, bb1, cond, bb1, &.{ next_i, next_acc }, bb2, &.{next_acc});
+
+        const res = try f.addBlockParam(gpa, bb2, .i64);
+        _ = try f.addRet(gpa, bb2, &.{res});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        _ = try mach_licm.run(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        try testing.expectEqual(@as(usize, 0), alloc.spill_slots.len);
+        // Verify x18 was never allocated to any operand.
+        for (alloc.operand_regs) |pr| {
+            try testing.expect(pr != a64_target.gp.x18);
+        }
+    }
+
+    // 2. Call with live values across call -> uses callee-saved GP & FP regs, never x18.
+    {
+        var f = Func.init("a64_call_callee_saved", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .f64);
+        const bb0 = try f.addBlock(gpa);
+        const p0 = try f.addBlockParam(gpa, bb0, .i64);
+        const p1 = try f.addBlockParam(gpa, bb0, .f64);
+        const call_res = try f.addCall(gpa, bb0, .i64, .nav, 42, 0, &.{p0});
+        const sum_i = try f.appendInst(gpa, bb0, .add, .i64, .{ .bin = .{ .a = call_res, .b = p0 } });
+        const sum_f = try f.appendInst(gpa, bb0, .int_to_float_s, .f64, .{ .un = .{ .a = sum_i } });
+        const out_f = try f.appendInst(gpa, bb0, .fadd, .f64, .{ .bin = .{ .a = sum_f, .b = p1 } });
+        _ = try f.addRet(gpa, bb0, &.{out_f});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        try testing.expect(isel_res.has_calls);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        // Both `p0` (GP) and `p1` (FP) are live across the call, so RA allocates callee-saved GP & FP regs!
+        try testing.expect(alloc.used_callee_saved_gp != 0);
+        try testing.expect(alloc.used_callee_saved_fp != 0);
+        try testing.expectEqual(@as(u64, 0), alloc.used_callee_saved_gp & a64_target.gp.x18.mask());
+    }
+
+    // 3. br_table with single value and range cases.
+    {
+        var f = Func.init("a64_br_table", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i64);
+        const bb0 = try f.addBlock(gpa);
+        const bb_a = try f.addBlock(gpa);
+        const bb_b = try f.addBlock(gpa);
+        const bb_def = try f.addBlock(gpa);
+
+        const v = try f.addBlockParam(gpa, bb0, .i32);
+        const cases = [_]ir.Func.SwitchCaseInput{
+            .{ .lo = 0, .hi = 0, .target = bb_a, .args = &.{} },
+            .{ .lo = 10, .hi = 20, .target = bb_b, .args = &.{} },
+        };
+        _ = try f.addBrTable(gpa, bb0, v, bb_def, &.{}, &cases);
+
+        const ca = try f.addIconst(gpa, bb_a, .i64, 100);
+        _ = try f.addRet(gpa, bb_a, &.{ca});
+        const cb = try f.addIconst(gpa, bb_b, .i64, 200);
+        _ = try f.addRet(gpa, bb_b, &.{cb});
+        const cd = try f.addIconst(gpa, bb_def, .i64, 300);
+        _ = try f.addRet(gpa, bb_def, &.{cd});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        try testing.expectEqual(@as(usize, 1), isel_res.br_tables.items.len);
+        try testing.expectEqual(@as(usize, 2), isel_res.br_table_cases.items.len);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
     }
 }

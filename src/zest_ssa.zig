@@ -37,13 +37,19 @@ pub const x86_64 = struct {
     pub const frame_layout = @import("zest_ssa/arch/x86_64/frame_layout.zig");
     pub const emit_mir = @import("zest_ssa/arch/x86_64/emit_mir.zig");
 };
+pub const aarch64 = struct {
+    pub const target = @import("zest_ssa/arch/aarch64/target.zig");
+    pub const isel = @import("zest_ssa/arch/aarch64/isel.zig");
+    pub const frame_layout = @import("zest_ssa/arch/aarch64/frame_layout.zig");
+    pub const emit_mir = @import("zest_ssa/arch/aarch64/emit_mir.zig");
+};
 
 const X86Mir = @import("codegen/x86_64/Mir.zig");
 const X86Bits = @import("codegen/x86_64/bits.zig");
+const AArch64Mir = @import("codegen/aarch64/Mir.zig");
 
-/// Returns true iff ZestSSA will be attempted for `nav_index` on x86_64.
-/// Used by `codegen.legalizeFeatures` to preserve unscalarized `cmp_vector`
-/// instructions for ZestSSA SIMD lowering while keeping fallback legalization exact.
+/// Returns true iff ZestSSA will be attempted for `nav_index` on x86_64 or aarch64.
+/// Used by `codegen.legalizeFeatures` (on x86_64) and `tryGenerateX86_64`/`tryGenerateAarch64`.
 pub fn isEnabledFor(zcu: *Zcu, nav_index: InternPool.Nav.Index) bool {
     const comp = zcu.comp;
     const enabled = if (comp.environ_map.get("ZEST_SSA")) |v|
@@ -54,14 +60,28 @@ pub fn isEnabledFor(zcu: *Zcu, nav_index: InternPool.Nav.Index) bool {
     const mod = zcu.navFileScope(nav_index).mod orelse return false;
     if (mod.optimize_mode == .debug) return false;
     const target_res = &mod.resolved_target.result;
-    if (target_res.cpu.arch != .x86_64) return false;
-    if (target_res.cpu.has(.x86, .soft_float) or
-        !target_res.cpu.has(.x86, .sse2) or
-        !target_res.cpu.has(.x86, .cmov))
-    {
-        return false;
+    switch (target_res.cpu.arch) {
+        .x86_64 => {
+            if (target_res.cpu.has(.x86, .soft_float) or
+                !target_res.cpu.has(.x86, .sse2) or
+                !target_res.cpu.has(.x86, .cmov))
+            {
+                return false;
+            }
+            return true;
+        },
+        .aarch64 => {
+            if (!target_res.cpu.has(.aarch64, .fp_armv8) or
+                !target_res.cpu.has(.aarch64, .neon))
+            {
+                return false;
+            }
+            // `codegen/aarch64/Mir.zig:emitReloc` supports ELF and Mach-O linkers.
+            if (target_res.ofmt != .elf and target_res.ofmt != .macho) return false;
+            return true;
+        },
+        else => return false,
     }
-    return true;
 }
 
 pub fn tryGenerateX86_64(
@@ -446,6 +466,263 @@ pub fn tryGenerateX86_64(
             ssa_func.insts.items.len,
             ssa_cfg.loops.len,
             emit_res.mir.instructions.len,
+            alloc.spill_slots.len,
+        });
+    }
+
+    return emit_res.mir;
+}
+
+/// Recomputes `ssa_cfg` exception-safely: allocates the new CFG before freeing
+/// the old one so an OOM can never leave a freed `ssa_cfg` to be double-freed by `defer`.
+fn recomputeCfg(gpa: Allocator, ssa_func: *const ir.Func, ssa_cfg: *cfg.Cfg) Allocator.Error!void {
+    const new_cfg = try cfg.Cfg.compute(gpa, ssa_func);
+    ssa_cfg.deinit(gpa);
+    ssa_cfg.* = new_cfg;
+}
+
+/// Attempts to compile `func_index` on AArch64 through ZestSSA's target-independent
+/// SSA middle-end, shared register allocator, and native `codegen/aarch64/Mir.zig`
+/// emitter. Returns `null` on any unsupported AIR/IR/ABI pattern so `codegen.zig`
+/// falls back cleanly to Zig's native `stage2_aarch64` `Select.zig`.
+pub fn tryGenerateAarch64(
+    lf: *link.File,
+    pt: Zcu.PerThread,
+    func_index: InternPool.Index,
+    air: *const Air,
+) Allocator.Error!?AArch64Mir {
+    _ = lf;
+    const zcu = pt.zcu;
+    const comp = zcu.comp;
+    const func_info = zcu.funcInfo(func_index);
+    if (!isEnabledFor(zcu, func_info.owner_nav)) return null;
+    const mod = zcu.navFileScope(func_info.owner_nav).mod.?;
+    const target_res = &mod.resolved_target.result;
+    if (target_res.cpu.arch != .aarch64) return null;
+
+    const ssa_target: ir.TargetConfig = .{
+        .ptr_bits = @intCast(target_res.ptrBitWidth()),
+        .endian = target_res.cpu.arch.endian(),
+    };
+
+    const gpa = zcu.gpa;
+    const ip = &zcu.intern_pool;
+    const fqn = ip.getNav(func_info.owner_nav).fqn.toSlice(ip);
+
+    if (comp.environ_map.get("ZEST_SSA_ONLY_FN")) |only_pat| {
+        if (only_pat.len > 0 and std.mem.indexOf(u8, fqn, only_pat) == null) return null;
+    }
+
+    const trace_matched = if (comp.environ_map.get("ZEST_SSA_TRACE_FN")) |pat|
+        pat.len > 0 and std.mem.indexOf(u8, fqn, pat) != null
+    else
+        false;
+    const print_stats = if (comp.environ_map.get("ZEST_SSA_STATS")) |v|
+        std.mem.eql(u8, v, "1")
+    else
+        false;
+    const budget_mode = stackBudgetMode(comp.environ_map);
+
+    var lower_why: ?[]const u8 = null;
+    var ssa_func = lower_air.lowerAirToSsa(gpa, pt, func_index, air, ssa_target, .{
+        .any_error_tracing = comp.config.any_error_tracing,
+        .has_avx2 = false,
+        .why_out = if (trace_matched or print_stats) &lower_why else null,
+    }) catch |err| switch (err) {
+        error.Unsupported => {
+            if (trace_matched or print_stats) {
+                logLine(zcu, "ZEST_SSA fallback (lower_air: {s}): {s}\n", .{ lower_why orelse "unknown", fqn });
+            }
+            return null;
+        },
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    defer ssa_func.deinit(gpa);
+
+    const run_verify = std.debug.runtime_safety or (if (comp.environ_map.get("ZEST_SSA_VERIFY")) |v|
+        std.mem.eql(u8, v, "1")
+    else
+        false);
+
+    if (run_verify) {
+        verify.verify(gpa, &ssa_func) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                logVerifyFailure(zcu, fqn, &ssa_func, err);
+                @panic("ZestSSA verify failed on lowered AIR (aarch64)");
+            },
+        };
+    }
+
+    // Target-independent SSA optimization pipeline (mem2reg, simplify_cfg, gvn, range, licm, schedule).
+    // Note: `func_cache` currently serializes `X86Mir` and is bypassed on AArch64 so x86_64 & aarch64
+    // cache entries can never collide.
+    var ssa_cfg = try cfg.Cfg.compute(gpa, &ssa_func);
+    defer ssa_cfg.deinit(gpa);
+
+    const m2r_stats = try mem2reg.run(gpa, &ssa_func, &ssa_cfg);
+    const scfg1 = try simplify_cfg.run(gpa, &ssa_func);
+    if (scfg1.changedAny()) {
+        try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+    }
+    const gvn_stats = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+    if (gvn_stats.dce_removed > 0 and ssa_func.slots.items.len > 0) {
+        _ = try mem2reg.run(gpa, &ssa_func, &ssa_cfg);
+    }
+    const scfg2 = try simplify_cfg.run(gpa, &ssa_func);
+    if (scfg2.changedAny()) {
+        try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+    }
+    if (try simplify_cfg.lowerConstEqlBytesCalls(gpa, &ssa_func) > 0) {
+        _ = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+        const scfg_eq = try simplify_cfg.run(gpa, &ssa_func);
+        if (scfg_eq.changedAny()) {
+            try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+        }
+    }
+    const range1 = try range.run(gpa, &ssa_func, &ssa_cfg);
+    if (range1.changedAny()) {
+        const scfg_r1 = try simplify_cfg.run(gpa, &ssa_func);
+        if (scfg_r1.changedAny()) {
+            try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+        }
+        const gvn_r1 = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+        if (gvn_r1.changedAny()) {
+            const scfg_g1 = try simplify_cfg.run(gpa, &ssa_func);
+            if (scfg_g1.changedAny()) {
+                try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+            }
+        }
+    }
+    var licm_changed_any = false;
+    var post_licm_changed = range1.changedAny();
+    var licm_round: usize = 0;
+    while (licm_round < 3) : (licm_round += 1) {
+        const licm_stats = try licm.run(gpa, &ssa_func, &ssa_cfg);
+        if (!licm_stats.changedAny()) break;
+        licm_changed_any = true;
+        const scfg3 = try simplify_cfg.run(gpa, &ssa_func);
+        if (scfg3.changedAny()) {
+            try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+            post_licm_changed = true;
+        }
+        const gvn2 = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+        if (gvn2.changedAny()) {
+            post_licm_changed = true;
+            const scfg4 = try simplify_cfg.run(gpa, &ssa_func);
+            if (scfg4.changedAny()) {
+                try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+            }
+        }
+        const range2 = try range.run(gpa, &ssa_func, &ssa_cfg);
+        if (range2.changedAny()) {
+            post_licm_changed = true;
+            const scfg_r2 = try simplify_cfg.run(gpa, &ssa_func);
+            if (scfg_r2.changedAny()) {
+                try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+            }
+        }
+        if (licm_stats.loops_unswitched == 0 and licm_stats.diamonds_hoisted == 0 and !range2.changedAny()) break;
+    }
+
+    if (try licm.rotateLoops(gpa, &ssa_func, &ssa_cfg) > 0) {
+        post_licm_changed = true;
+        const gvn_rot = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+        const scfg_rot = try simplify_cfg.run(gpa, &ssa_func);
+        if (gvn_rot.changedAny() or scfg_rot.changedAny()) {
+            try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+        }
+    }
+
+    if (try licm.unrollCountedLoops(gpa, &ssa_func, &ssa_cfg) > 0) {
+        post_licm_changed = true;
+        const gvn_u = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+        const scfg_u = try simplify_cfg.run(gpa, &ssa_func);
+        if (gvn_u.changedAny() or scfg_u.changedAny()) {
+            try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+        }
+        const licm_u = try licm.run(gpa, &ssa_func, &ssa_cfg);
+        if (licm_u.changedAny()) {
+            const scfg_u2 = try simplify_cfg.run(gpa, &ssa_func);
+            if (scfg_u2.changedAny()) {
+                try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+            }
+        }
+    }
+
+    const sunk_insts = try licm.sinkPureInsts(gpa, &ssa_func, &ssa_cfg);
+    if (sunk_insts > 0) post_licm_changed = true;
+    const sched_stats = try schedule.run(gpa, &ssa_func);
+    if (sched_stats.blocks_scheduled > 0) post_licm_changed = true;
+
+    if (run_verify and (m2r_stats.slots_promoted > 0 or scfg1.changedAny() or gvn_stats.changedAny() or scfg2.changedAny() or licm_changed_any or post_licm_changed)) {
+        verify.verify(gpa, &ssa_func) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                logVerifyFailure(zcu, fqn, &ssa_func, err);
+                @panic("ZestSSA verify failed after middle-end passes (aarch64)");
+            },
+        };
+    }
+
+    if (trace_matched) {
+        dumpTraceSsa(zcu, fqn, &ssa_func, &ssa_cfg);
+    }
+
+    var isel_res = aarch64.isel.select(gpa, &ssa_func, &ssa_cfg, .{
+        .any_error_tracing = comp.config.any_error_tracing,
+    }) catch |err| switch (err) {
+        error.Unsupported => {
+            if (trace_matched or print_stats) {
+                logLine(zcu, "ZEST_SSA fallback (a64_isel): {s}\n", .{fqn});
+            }
+            return null;
+        },
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    defer isel_res.deinit(gpa);
+
+    _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+    _ = try mach_licm.run(gpa, &isel_res.vfunc);
+
+    var alloc = regalloc.allocate(gpa, &isel_res.vfunc) catch |err| switch (err) {
+        error.InsufficientRegisters => {
+            if (trace_matched or print_stats) {
+                logLine(zcu, "ZEST_SSA fallback (a64_regalloc): {s}\n", .{fqn});
+            }
+            return null;
+        },
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            logLine(zcu, "!!! ZEST_SSA A64 REGALLOC FAILED ({s}) on {s} !!!\n", .{ @errorName(err), fqn });
+            @panic("ZestSSA regalloc failed on selected aarch64 VFunc");
+        },
+    };
+    defer alloc.deinit(gpa);
+
+    var emit_res = aarch64.emit_mir.emitMir(gpa, ip, &ssa_func, &isel_res, &alloc) catch |err| switch (err) {
+        error.Unsupported => {
+            if (trace_matched or print_stats) {
+                logLine(zcu, "ZEST_SSA fallback (a64_emit_mir): {s}\n", .{fqn});
+            }
+            return null;
+        },
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    errdefer emit_res.mir.deinit(gpa);
+
+    if (budget_mode != .off) {
+        try recordStackBudget(gpa, zcu, comp, func_info.owner_nav, fqn, &ssa_func, emit_res.total_stack_bytes, budget_mode);
+    }
+
+    if (print_stats or trace_matched) {
+        const mir_insts = emit_res.mir.prologue.len + emit_res.mir.body.len + emit_res.mir.epilogue.len;
+        logLine(zcu, "ZEST_SSA compiled (aarch64): {s} (blocks={d}, insts={d}, loops={d}, mir={d}, spills={d})\n", .{
+            fqn,
+            ssa_func.blocks.items.len,
+            ssa_func.insts.items.len,
+            ssa_cfg.loops.len,
+            mir_insts,
             alloc.spill_slots.len,
         });
     }
@@ -1440,5 +1717,9 @@ test {
     _ = func_cache;
     _ = x86_64.isel;
     _ = x86_64.emit_mir;
+    _ = aarch64.target;
+    _ = aarch64.frame_layout;
+    _ = aarch64.isel;
+    _ = aarch64.emit_mir;
     _ = @import("codegen/x86_64/encoder.zig");
 }

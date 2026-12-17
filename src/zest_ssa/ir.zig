@@ -561,6 +561,8 @@ pub const AbiCc = enum(u2) {
     sysv = 1,
     /// Microsoft x64 / Windows C calling convention (`.x86_64_win`).
     win64 = 2,
+    /// ARM64 Procedure Call Standard (`.aarch64_aapcs` / `.aarch64_aapcs_darwin`).
+    aapcs64 = 3,
 };
 
 pub const Func = struct {

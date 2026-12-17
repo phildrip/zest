@@ -189,6 +189,11 @@ pub fn generateFunction(
         .stage2_spirv,
         => |backend| {
             dev.check(devFeatureForBackend(backend));
+            if (backend == .stage2_aarch64) {
+                if (try ZestSsa.tryGenerateAarch64(lf, pt, func_index, air)) |ssa_mir| {
+                    return .{ .aarch64 = ssa_mir };
+                }
+            }
             if (backend == .stage2_x86_64) {
                 if (try ZestSsa.tryGenerateX86_64(lf, pt, func_index, air)) |ssa_mir| {
                     return .{ .x86_64 = ssa_mir };
