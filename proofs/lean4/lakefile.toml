@@ -1,0 +1,6 @@
+name = "zest_proofs"
+version = "0.1.0"
+defaultTargets = ["ZestProofs"]
+
+[[lean_lib]]
+name = "ZestProofs"
