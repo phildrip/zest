@@ -6,7 +6,7 @@ A reproducible, scientifically fair showcase comparing **Zest** (`ZestSSA` `-fno
 
 - **Identical source code, target CPU & optimization modes:** Pillar 1 compiles the exact same `benchmarks/kernels.zig` + `benchmarks/kernels_core.zig` with `-mcpu=native` and `-fstrip` under Upstream Zig (`LLVM` and `-fno-llvm`), Zest (`ZestSSA`), and Zest Core (`-fzest` applied to `kernels_core`), in both `ReleaseSafe` and `ReleaseFast`.
 - **Pure-compute timing:** All `mmap` allocations, page-faulting buffer initializations, and `munmap` teardowns happen strictly outside the timed region so every reported timing measures pure compute.
-- **Anti-DCE, anti-hoisting & bit-exact parity:** Every kernel mutates live input data per iteration (verified via `objdump` so LLVM cannot hoist repeated kernel calls out of loops) and folds its computation into a deterministic 64-bit checksum. `benchmarks/run_all.py` hard-fails if any compiler or optimization mode disagrees on any of the 10 checksums.
+- **Anti-DCE, anti-hoisting & bit-exact parity:** Every kernel mutates live input data per iteration (verified via `objdump` so LLVM cannot hoist repeated kernel calls out of loops) and folds its computation into a deterministic 64-bit checksum. `benchmarks/run_all.zig` hard-fails if any compiler or optimization mode disagrees on any of the 10 checksums.
 - **Clean project compile times (warm toolchain cache):** Global toolchain caches (`libcompiler_rt.a` for Zig/Zest, `libc++`/`libc++abi`/`libunwind` for `zig c++`, and the translator binary for `zig translate-cpp`) are pre-warmed once inside an isolated cache directory (never touching `~/.cache/zig`); each measured build runs against a freshly wiped local `--cache-dir` (median of 3 builds in full mode, 1 in `--quick`). Runtime measurements run 1 warmup followed by 5 timed runs (2 in `--quick`), reporting the median per kernel.
 - **Loop vectorization disclosure:** Upstream Zig 0.17.1 ships with LLVM `LoopVectorization = false` (`llvm/llvm-project#186922`), whereas ZestSSA enables AVX2 loop vectorization out of the box. Accordingly, `ZestSSA` vs `LLVM` reflects out-of-the-box Zig 0.17.1 codegen (including loop vectorization on `saxpy_f32`/`matmul_f64`), while `Zest -fzest` vs `ZestSSA` isolates the incremental impact of static Core Zest `noalias`/immutability proofs.
 - **Honest reporting:** All 10 kernels, `-fstrip` and `.text` sizes, and areas where LLVM currently beats ZestSSA (`crc32_stream`, `sha256_bench`, `ReleaseFast` `dot_f64`, and ELF binary / `.text` code size) are reported verbatim without cherry-picking.
@@ -17,28 +17,28 @@ From the repository root (zero hardcoded paths; auto-discovers `./zig-out/bin/zi
 
 ```bash
 # Full benchmark run (3 clean project compiles, 1 warmup + 5 timed runs)
-python3 benchmarks/run_all.py
+./zig-out/bin/zig run -OReleaseFast benchmarks/run_all.zig
 
 # Fast CI / smoke verification (1 clean project compile, 1 warmup + 2 timed runs)
-python3 benchmarks/run_all.py --quick
+./zig-out/bin/zig run -OReleaseFast benchmarks/run_all.zig -- --quick
 
 # Explicit compiler paths & JSON/Markdown output
-python3 benchmarks/run_all.py \
+./zig-out/bin/zig run -OReleaseFast benchmarks/run_all.zig -- \
   --zest ./zig-out/bin/zig \
   --zest-lib ./lib \
-  --upstream-zig /path/to/zig-0.17.1 \
+  --upstream /path/to/zig-0.17.1 \
   --cache-dir .zig-cache/bench-work \
   --md-out results.md \
   --json-out results.json
 
 # Run selected pillar(s) (`kernels`, `safety`, `async`, or `cpp`)
 # Note: `--only async` does not require upstream Zig to be installed.
-python3 benchmarks/run_all.py --only async
+./zig-out/bin/zig run -OReleaseFast benchmarks/run_all.zig -- --only async
 ```
 
 ## Layout
 
-- [`run_all.py`](run_all.py) — Portable harness running all 4 pillars with strict parity, diagnostic, and invariant assertions.
+- [`run_all.zig`](run_all.zig) — Pure Zig/Zest 0.17.1 portable harness running all 4 pillars with strict parity, diagnostic, ELF `.text` sizing, and invariant assertions.
 - [`kernels.zig`](kernels.zig) + [`kernels_core.zig`](kernels_core.zig) — Pillar 1: 10-kernel numerical & systems benchmark suite (100% Core-Zest-clean and stock Zig 0.17.1 compatible, pure-compute timed).
 - [`safety_showcase/`](safety_showcase/) — Pillar 2: 7 Zig memory/aliasing/uninit/data-race bugs that compile silently under upstream Zig 0.17.1 but fail statically under Zest `-fzest` (each asserted against its exact `zest.*` diagnostic), plus `08_async_leaked_future.zest` and runnable safe counterpart `09_safe_zest_counterpart.zest`.
 - [`async_simio_demo.zest`](async_simio_demo.zest) — Pillar 3: 100% Core `.zest` structured async + `SimIo` deterministic simulation (50 chaos seeds × 24+ virtual hours, verifying exact commutative cluster checksum on every schedule) with `PROT_NONE` guard pages, `0xA5` stack watermark telemetry, and `ZEST_STACK_BUDGET=summary` static call-graph stack budgets.
@@ -48,7 +48,7 @@ python3 benchmarks/run_all.py --only async
 
 ## Verified Reference Results
 
-Measured with `python3 benchmarks/run_all.py` (full mode: 3 clean local-cache compiles with warm toolchain cache, 1 warmup + 5 timed pure-compute runs):
+Measured with `./zig-out/bin/zig run -OReleaseFast benchmarks/run_all.zig` (full mode: 3 clean local-cache compiles with warm toolchain cache, 1 warmup + 5 timed pure-compute runs):
 
 - **CPU:** AMD Ryzen 7 5700G with Radeon Graphics (16 logical cores, 59.4 GiB RAM)
 - **OS:** Linux 7.0.0 (`x86_64`)
