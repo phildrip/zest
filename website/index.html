@@ -47,7 +47,20 @@
 
   <main class="container">
     <section class="page-section">
+      <h2>Why Zest?</h2>
+      <p>
+        Systems programmers usually have to choose between C or Zig (simple, fast to compile, full control, but manual memory safety) and Rust (strong compile-time safety, but complex lifetime syntax and slow LLVM builds).
+      </p>
+      <p>
+        Zest starts from Zig <code>0.17.1</code>, adds compile-time memory safety without lifetime annotations, and replaces LLVM with our own fast native compiler backend. You can mix safe <code>.zest</code> files freely with existing <code>.zig</code> and C/C++ code.
+      </p>
+    </section>
+
+    <section class="page-section">
       <h2>What Zest Looks Like</h2>
+      <p>
+        This 12-line program allocates an owned buffer, splits it into two safe non-overlapping halves, writes into an uninitialized stack array, and frees everything with zero leaks.
+      </p>
       <div class="code-block">
         <div class="code-block-header">
           <span>example.zest</span>

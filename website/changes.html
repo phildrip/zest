@@ -37,6 +37,14 @@
   </section>
 
   <main class="container">
+    <h2>Relationship to Zig</h2>
+    <p>
+      If you already write Zig, everything you know still works here. Existing <code>.zig</code> files, build scripts, and Zig packages compile unchanged on Zest.
+    </p>
+    <p>
+      Compile-time memory safety is opt-in per file: rename a file to <code>.zest</code> (or pass <code>-fzest</code>) whenever you want the checker, so you can adopt safety gradually one file at a time.
+    </p>
+
     <h2>What Changed From Zig 0.17.1</h2>
     <p>
       Zest adds compile-time memory safety (<code>-fzest</code>), our own zero-LLVM compiler backend (<code>ZestSSA</code>), the <code>std.zest</code> standard library, 50 Lean 4 proofs, the Winnow C/C++20 translator, and cleaner shared-library exports (<code>111 &rarr; 14</code> exported symbols).

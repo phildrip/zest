@@ -37,6 +37,14 @@
   </section>
 
   <main class="container">
+    <h2>The Idea</h2>
+    <p>
+      Rust needs lifetime annotations because references can be stored almost anywhere &mdash; inside structs, collections, or deep call chains &mdash; so the compiler has to ask you how long each one lives.
+    </p>
+    <p>
+      Zest avoids that complexity by keeping temporary borrows strictly scoped to function calls. You get Rust-style compile-time guarantees against use-after-free, leaks, and data races, while keeping Zig's direct, readable syntax.
+    </p>
+
     <h2>Memory Safety Without Lifetime Annotations</h2>
     <p>
       Zest splits every type into three simple categories: plain values, owned memory, and temporary borrows. Because those categories stay separate, the compiler proves safety locally without lifetime syntax. Regular <code>.zig</code> files stay unchecked behind a strict per-file boundary.
@@ -107,7 +115,10 @@
 
     <h2 id="slotmap-demo-heading">Try It Live: Stale-Handle Protection (<code>SlotMap</code>)</h2>
     <p>
-      When a slot is freed and reused, old handles must never point to new data. Each 32-bit <code>Handle</code> packs a 12-bit generation counter and a 20-bit index (<code>(gen &lt;&lt; 20) | idx</code>; <code>gen == 0</code> is invalid, and a slot retires permanently at <code>gen = 4095</code>). Run <a href="wasm/zest_demo.zest"><code>zest_demo.zest</code></a> live in WebAssembly below:
+      A stale-handle bug happens when an object is freed, its memory slot is reused for something new, and old code still accesses it through the previous reference &mdash; a classic use-after-free.
+    </p>
+    <p>
+      <code>SlotMap</code> prevents this by packing a 12-bit generation counter and a 20-bit index into each 32-bit <code>Handle</code> (<code>(gen &lt;&lt; 20) | idx</code>; <code>gen == 0</code> is invalid, and a slot retires permanently at <code>gen = 4095</code>). Run <a href="wasm/zest_demo.zest"><code>zest_demo.zest</code></a> live in WebAssembly below:
     </p>
 
     <section class="demo-panel" id="slotmap-demo" aria-labelledby="slotmap-demo-heading">

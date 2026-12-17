@@ -37,6 +37,14 @@
   </section>
 
   <main class="container">
+    <h2>Why Replace LLVM?</h2>
+    <p>
+      LLVM produces great machine code, but it is huge and slow to compile &mdash; turning clean builds into multi-minute waits and pulling in a heavy C++ dependency.
+    </p>
+    <p>
+      Zest ships its own native optimizing backend (<code>ZestSSA</code>), written in Zig, to keep compile times fast while matching or beating LLVM on real code. Try a compiled <code>.zest</code> binary in your browser below, then inspect the native numbers.
+    </p>
+
     <h2 id="wasm-bench-heading">Try It Live: Zest Running in WebAssembly</h2>
     <p>
       Runs <a href="wasm/zest_demo.zest"><code>zest_demo.zest</code></a> &mdash; checked with <code>-fzest</code> and compiled to an 8.7 KB <code>wasm32-freestanding</code> binary &mdash; directly in your browser.
@@ -120,7 +128,7 @@
 
     <h2>C/C++20 to Zest: Full Type-Check &amp; Compilation</h2>
     <p>
-      Winnow, our C and C++20 translator, converts real-world C/C++ codebases into safe <code>.zest</code> code. Every module below passes full type-checking and semantic analysis.
+      Winnow is Zest's companion migration tool for converting existing C and C++20 codebases into safe <code>.zest</code> code without a manual rewrite. Every real-world module below translates and passes full type-checking and semantic analysis.
     </p>
     <div class="table-wrap">
       <table>
