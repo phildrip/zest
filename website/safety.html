@@ -31,7 +31,7 @@
     <div class="container hero-inner">
       <h1>Compile-Time Safety &amp; Formal Proofs</h1>
       <p class="lead">
-        Files ending in <code>.zest</code> (or built with <code>-fzest</code>) catch memory bugs, overlapping mutable borrows, uninitialized reads, and data races at compile time &mdash; with no garbage collector and no lifetime annotations.
+        Files ending in <code>.zest</code> (or <code>.zig</code> files compiled with <code>-fzest</code>) catch memory bugs, overlapping mutable borrows, uninitialized reads, and data races at compile time &mdash; with no garbage collector and no lifetime annotations.
       </p>
     </div>
   </section>
@@ -109,7 +109,7 @@
         <text x="594" y="220" fill="var(--text-muted)" font-size="11">No inline unsafe{}</text>
       </svg>
       <figcaption class="diagram-caption">
-        Need graphs or cycles? Store nodes in a generational <code>std.zest.SlotMap</code> and connect them with plain-value handles instead of raw pointers.
+        Instead of inline <code>unsafe {}</code> blocks, low-level FFI and syscalls live in separate <code>.zig</code> files. Proven non-overlapping borrows (including <code>OutSlice(T)</code>, a write-only output buffer) also help <code>ZestSSA</code> (our compiler backend) emit faster code. Need graphs or cycles? Store nodes in a generational <code>std.zest.SlotMap</code> and connect them with plain-value handles instead of raw pointers.
       </figcaption>
     </figure>
 
@@ -118,12 +118,12 @@
       A stale-handle bug happens when an object is freed, its memory slot is reused for something new, and old code still accesses it through the previous reference &mdash; a classic use-after-free.
     </p>
     <p>
-      <code>SlotMap</code> prevents this by packing a 12-bit generation counter and a 20-bit index into each 32-bit <code>Handle</code> (<code>(gen &lt;&lt; 20) | idx</code>; <code>gen == 0</code> is invalid, and a slot retires permanently at <code>gen = 4095</code>). Run <a href="wasm/zest_demo.zest"><code>zest_demo.zest</code></a> live in WebAssembly below:
+      <code>SlotMap</code> prevents this by packing a 12-bit generation counter and a 20-bit slot index into each 32-bit <code>Handle</code> (<code>gen == 0</code> is reserved as invalid). When a slot reaches generation <code>4095</code>, it retires permanently so the counter can never wrap around and accidentally match an old handle. Run <a href="wasm/zest_demo.zest"><code>zest_demo.zest</code></a> live in WebAssembly below:
     </p>
 
     <section class="demo-panel" id="slotmap-demo" aria-labelledby="slotmap-demo-heading">
       <div class="demo-header">
-        <span class="demo-title">SlotMap(16) &middot; Handle = (gen: u12 &lt;&lt; 20) | idx: u20</span>
+        <span class="demo-title">SlotMap(16) &middot; Handle = (gen: 12-bit &lt;&lt; 20) | idx: 20-bit</span>
         <span class="demo-meta" data-handle-bits>Waiting for wasm/zest_demo.wasm&hellip;</span>
       </div>
       <div class="demo-controls">
@@ -140,7 +140,7 @@
 
     <h2>Bugs Caught at Compile Time</h2>
     <p>
-      Our safety suite (<code>benchmarks/run_all.zig -- --only safety</code>) catches <strong>8 / 8</strong> memory, aliasing, uninitialized-read, data-race, and async-leak bugs at compile time (0 / 7 in Zig <code>ReleaseSafe</code>), while <code>09_safe_zest_counterpart</code> compiles and passes.
+      Our safety suite (<code>benchmarks/run_all.zig -- --only safety</code>) catches all <strong>8</strong> safety bugs (memory, aliasing, uninitialized reads, data races, and leaked async futures) at compile time &mdash; compared to 0 of the 7 applicable checks in Zig's runtime-checked <code>ReleaseSafe</code> mode &mdash; while a valid safe counterpart program (<code>09_safe_zest_counterpart</code>) compiles and passes.
     </p>
 
     <details class="disclosure">
@@ -194,7 +194,7 @@
               <tr>
                 <td class="mono">08_async_leaked_future</td>
                 <td><span class="badge badge-wip">N/A</span></td>
-                <td><span class="badge badge-pass">Compile error</span> (affine future)</td>
+                <td><span class="badge badge-pass">Compile error</span> (unawaited future)</td>
               </tr>
               <tr>
                 <td class="mono">09_safe_zest_counterpart</td>
@@ -211,30 +211,30 @@
       <summary>The 7 Safety Rules &amp; What Is Checked at Runtime</summary>
       <div class="disclosure-body">
         <ol>
-          <li><strong>Three separate categories:</strong> Raw C pointers (<code>[*]T</code>, <code>[*c]T</code>, <code>*anyopaque</code>), <code>allowzero</code>, untagged unions, runtime function pointers, double pointers (<code>**T</code>), and structs that mix <code>Owner</code> and <code>View</code> are disallowed in <code>.zest</code>.</li>
+          <li><strong>Strict type categories:</strong> Unchecked raw pointers &mdash; unbounded pointers (<code>[*]T</code>), C pointers (<code>[*c]T</code>), type-erased pointers (<code>*anyopaque</code>), nullable-zero pointers (<code>allowzero</code>), and pointer-to-pointer indirection (<code>**T</code>) &mdash; plus untagged unions, runtime function pointers, and structs that mix <code>Owner</code> and <code>View</code> are disallowed in <code>.zest</code>.</li>
           <li><strong>Borrows stay temporary:</strong> A <code>View</code> cannot be stored in globals, heap containers, or <code>Owner</code> structs.</li>
           <li><strong>Simple return borrows:</strong> A returned <code>View</code> must borrow from the first parameter (or static literals, <code>null</code>, or errors) &mdash; no lifetime annotations needed.</li>
           <li><strong>Structured concurrency:</strong> Raw <code>std.Thread</code> is disallowed; use <code>std.zest.Scope</code>, <code>TaskGroup</code>, <code>Future</code>, or <code>Channel</code> so tasks cannot outlive their data.</li>
           <li><strong>Safe mutable globals:</strong> Mutable globals must use <code>std.atomic.Value</code> or <code>std.zest.Mutex(T)</code>.</li>
           <li><strong>Explicit file boundary:</strong> Checked <code>.zest</code> files cannot call <code>extern</code>, C bindings, or unchecked <code>.zig</code> directly.</li>
-          <li><strong>Fail-closed checker:</strong> Any internal compiler operation not explicitly proven safe is rejected by default.</li>
+          <li><strong>Fail-closed checker:</strong> Any language construct or compiler IR operation not explicitly proven safe is rejected rather than silently allowed.</li>
         </ol>
         <div class="note">
-          <strong>Runtime checks &amp; limits:</strong> Null, bounds, integer overflow, and union-tag checks still use Zig's Debug and <code>ReleaseSafe</code> runtime checks (removed by <code>ZestSSA</code> when proven unnecessary). Deadlocks, out-of-memory aborts, logic bugs, and unchecked <code>.zig</code> FFI code are outside the compile-time proof.
+          <strong>Runtime checks &amp; limits:</strong> Null-dereference, slice-bounds, integer-overflow, and union-tag checks are still enforced at runtime in <code>Debug</code> and <code>ReleaseSafe</code> builds (and removed by <code>ZestSSA</code> when proven unnecessary); <code>ReleaseFast</code> disables those runtime checks for maximum speed. Deadlocks, out-of-memory aborts, logic bugs, and unchecked <code>.zig</code> FFI code are outside the compile-time proof.
         </div>
       </div>
     </details>
 
     <h2>Formal Proofs in Lean 4 (<code>proofs/lean4/</code>)</h2>
     <p>
-      The core safety rules, <code>SlotMap</code> handles, async fiber scheduler, and <code>ZestSSA</code> compiler optimizations are machine-checked in Lean 4 with zero unproven assumptions (<code>sorry</code>s).
+      The core safety rules, <code>SlotMap</code> handles, async fiber scheduler, and <code>ZestSSA</code> compiler optimizations are machine-checked in the Lean 4 proof assistant with zero unproven <code>sorry</code> placeholders. The <code>zest_verify</code> tool seals each verified build artifact with a BLAKE3-hashed proof receipt linking the compiled output to its checked proof inputs.
     </p>
 
     <ul class="stat-chips" aria-label="Lean 4 verification metrics">
       <li class="stat-chip"><strong>50</strong><span>Lean 4 theorems</span></li>
-      <li class="stat-chip"><strong>0</strong><span><code>sorry</code>s</span></li>
-      <li class="stat-chip"><strong>233 / 233</strong><span>backend diff tests</span></li>
-      <li class="stat-chip"><strong>BLAKE3</strong><span><code>zest_verify</code> receipts</span></li>
+      <li class="stat-chip"><strong>0</strong><span><code>sorry</code> placeholders</span></li>
+      <li class="stat-chip"><strong>233 / 233</strong><span>differential tests (<code>ZestSSA</code> vs reference evaluator)</span></li>
+      <li class="stat-chip"><strong>BLAKE3</strong><span>proof receipts (<code>zest_verify</code>)</span></li>
     </ul>
 
     <details class="disclosure" style="margin-top: 1rem;">
@@ -263,7 +263,7 @@
               </tr>
               <tr>
                 <td class="mono">SsaIr.lean &amp; SsaValidation.lean</td>
-                <td><code>ZestSSA</code> intermediate representation semantics and translation-validation checks.</td>
+                <td><code>ZestSSA</code> intermediate representation semantics and translation-validation checks (verifying optimizations preserve behavior).</td>
               </tr>
               <tr>
                 <td class="mono">ZestSSA.lean</td>
@@ -271,7 +271,7 @@
               </tr>
               <tr>
                 <td class="mono">Generated.lean &amp; GeneratedProofs.lean</td>
-                <td>Compiler-exported proof checks sealed with <code>zest_verify</code> BLAKE3 receipts.</td>
+                <td>Compiler-exported proof checks sealed with BLAKE3-hashed proof receipts (<code>zest_verify</code>).</td>
               </tr>
             </tbody>
           </table>

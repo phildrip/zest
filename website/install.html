@@ -39,16 +39,17 @@
   <main class="container">
     <h2>What You're Installing</h2>
     <p>
-      <code>zest</code> is a single self-contained compiler binary &mdash; with no LLVM and no external linker needed &mdash; that compiles both safe <code>.zest</code> and standard <code>.zig</code> code. It includes the standard library and <code>zest init --zest</code> so you can scaffold and run a working project in seconds.
+      <code>zest</code> is a single self-contained compiler binary that compiles both safe <code>.zest</code> and standard <code>.zig</code> code, with no LLVM or external linker needed. It includes the standard library and <code>zest init --zest</code> so you can scaffold and run a working project in seconds.
     </p>
 
     <h2>Prebuilt Downloads</h2>
+    <p>Download the archive and <code>SHA256SUMS.txt</code> from the release page, then verify and unpack:</p>
     <div data-os-tabs>
       <section class="os-panel" id="os-linux" data-os-panel="linux" data-os-label="Linux">
         <h3 class="os-panel-heading">Linux (<code>x86_64</code>)</h3>
         <div class="os-panel-meta">
           <span>Archive: <code>zest-0.1.0-x86_64-linux.tar.xz</code></span>
-          <span>Async I/O: <code>io_uring</code> (Linux 5.19+ for buffer rings) + <code>pprof</code> profiler</span>
+          <span>Async I/O: <code>io_uring</code> (Linux 5.19+ recommended) + <code>pprof</code> profiler</span>
         </div>
         <div class="code-block">
           <div class="code-block-header">
@@ -66,7 +67,7 @@ zest version</code></pre>
         <h3 class="os-panel-heading">macOS (<code>aarch64</code> / Apple Silicon)</h3>
         <div class="os-panel-meta">
           <span>Archive: <code>zest-0.1.0-aarch64-macos.tar.xz</code></span>
-          <span>Async I/O: <code>kqueue</code> &middot; Native Apple Silicon Mach-O (<code>x18</code> reserved)</span>
+          <span>Async I/O: <code>kqueue</code> &middot; Native Apple Silicon binary</span>
         </div>
         <div class="code-block">
           <div class="code-block-header">
@@ -84,7 +85,7 @@ zest version</code></pre>
         <h3 class="os-panel-heading">Windows (<code>x86_64</code>)</h3>
         <div class="os-panel-meta">
           <span>Archive: <code>zest-0.1.0-x86_64-windows.zip</code></span>
-          <span>Async I/O: <code>IOCP</code> &middot; Native Win64 COFF (<code>bin\zest.exe</code>)</span>
+          <span>Async I/O: <code>IOCP</code> &middot; Native Windows binary (<code>bin\zest.exe</code>)</span>
         </div>
         <div class="code-block">
           <div class="code-block-header">
@@ -111,23 +112,25 @@ zest init --zest
 zest build run</code></pre>
     </div>
     <p class="muted">
-      <code>zest version</code> reports <code>0.1.0+zig.0.17.1</code>; <code>builtin.zig_version</code> stays <code>0.17.1</code> so existing Zig packages and ZLS work unchanged.
+      <code>zest version</code> reports <code>0.1.0+zig.0.17.1</code>; <code>builtin.zig_version</code> stays <code>0.17.1</code> so existing Zig packages and the Zig Language Server (ZLS) work unchanged.
     </p>
 
     <h2>Build From Source &amp; Run Tests</h2>
+    <p>
+      Requires Zig <code>0.17.1</code> (or Zest) in <code>PATH</code> and a local clone of the repo. Building from source outputs <code>./zig-out/bin/zig</code> (packaged as <code>zest</code> in prebuilt releases).
+    </p>
     <details class="disclosure">
       <summary>Build the Compiler From Source (No LLVM, ~35s)</summary>
       <div class="disclosure-body">
-        <p>Requires an existing Zig <code>0.17.1</code> (or Zest) binary in <code>PATH</code>. No LLVM needed.</p>
         <div class="code-block">
           <div class="code-block-header">
             <span>shell</span>
             <span>Native ZestSSA backend</span>
           </div>
-          <pre><code># ReleaseFast compiler (native ZestSSA backend)
+          <pre><code># Optimized ReleaseFast compiler (native ZestSSA backend; skip HTML docs with -Dno-langref)
 zig build -Doptimize=ReleaseFast -Duse-llvm=false -Dno-langref
 
-# Safety-checked compiler (for bug reports)
+# Runtime-checked ReleaseSafe compiler (recommended for bug reports; skip HTML docs with -Dno-langref)
 zig build -Doptimize=ReleaseSafe -Duse-llvm=false -Dno-langref
 
 ./zig-out/bin/zig version</code></pre>
@@ -143,14 +146,14 @@ zig build -Doptimize=ReleaseSafe -Duse-llvm=false -Dno-langref
             <span>shell</span>
             <span>Safety tests, std.zest tests, and Lean 4</span>
           </div>
-          <pre><code># Static safety corpus + infra tests
+          <pre><code># Static safety test suite + compiler infrastructure tests
 ./zig-out/bin/zig run zest-tests/runner.zig -- --compiler ./zig-out/bin/zig
 ./zig-out/bin/zig run zest-tests/runner.zig -- --infra --compiler ./zig-out/bin/zig
 
-# std.zest, SimIo &amp; pprof unit/chaos tests
+# std.zest, SimIo (deterministic I/O simulator) &amp; pprof unit/chaos tests
 ./zig-out/bin/zig test --zig-lib-dir lib lib/std/std.zig --test-filter "zest"
 
-# Optional: verify Lean 4 proofs (50 theorems, 0 sorrys)
+# Optional: verify Lean 4 formal proofs (50 theorems, 0 skipped proofs)
 cd proofs/lean4 &amp;&amp; lake build</code></pre>
         </div>
       </div>

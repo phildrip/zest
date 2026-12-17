@@ -38,9 +38,9 @@
         <a class="btn btn-secondary" href="safety.html">Explore Safety</a>
       </div>
       <ul class="stat-chips" aria-label="Verified v0.1.0 measurements">
-        <li class="stat-chip"><strong>1.18&times;</strong><span>vs LLVM</span></li>
+        <li class="stat-chip"><strong>1.18&times;</strong><span>vs LLVM (kernels)</span></li>
         <li class="stat-chip"><strong>3.6&times;</strong><span>faster builds</span></li>
-        <li class="stat-chip"><strong>50</strong><span>Lean 4 proofs</span></li>
+        <li class="stat-chip"><strong>50</strong><span>Lean 4 formal proofs</span></li>
       </ul>
     </div>
   </section>
@@ -49,17 +49,17 @@
     <section class="page-section">
       <h2>Why Zest?</h2>
       <p>
-        Systems programmers usually have to choose between C or Zig (simple, fast to compile, full control, but manual memory safety) and Rust (strong compile-time safety, but complex lifetime syntax and slow LLVM builds).
+        Systems programmers usually face a trade-off. C and Zig are simple, fast to compile, and give full control, but leave memory safety up to you. Rust delivers strong compile-time safety, but at the cost of lifetime syntax and slow LLVM builds.
       </p>
       <p>
-        Zest starts from Zig <code>0.17.1</code>, adds compile-time memory safety without lifetime annotations, and replaces LLVM with our own fast native compiler backend. You can mix safe <code>.zest</code> files freely with existing <code>.zig</code> and C/C++ code.
+        Zest starts from Zig <code>0.17.1</code>, adds compile-time memory safety without lifetime annotations, and replaces LLVM with <code>ZestSSA</code>, our own fast native compiler backend. You can mix safe <code>.zest</code> files and existing <code>.zig</code> or C/C++ code in the same project, separated by an explicit file boundary.
       </p>
     </section>
 
     <section class="page-section">
       <h2>What Zest Looks Like</h2>
       <p>
-        This 12-line program allocates an owned buffer, splits it into two safe non-overlapping halves, writes into an uninitialized stack array, and frees everything with zero leaks.
+        This short program allocates an owned buffer, splits it into two safe non-overlapping halves, fills a write-only stack buffer (<code>OutSlice</code>), and frees everything with zero leaks.
       </p>
       <div class="code-block">
         <div class="code-block-header">
@@ -90,17 +90,17 @@ pub fn main() !void {
         <li class="platform-row">
           <span class="platform-target">Linux x86_64</span>
           <span class="badge badge-pass">Full</span>
-          <span class="platform-detail">Native <code>ZestSSA</code> backend (ELF + AVX2), <code>io_uring</code> async I/O, <code>pprof</code> profiler</span>
+          <span class="platform-detail">Native <code>ZestSSA</code> backend (Linux ELF, AVX2), <code>io_uring</code> async I/O, <code>pprof</code> CPU profiler</span>
         </li>
         <li class="platform-row">
           <span class="platform-target">Windows x86_64</span>
           <span class="badge badge-pass">Full</span>
-          <span class="platform-detail">Native <code>ZestSSA</code> backend (Win64 COFF, 10/10 bit-exact), <code>IOCP</code> async I/O</span>
+          <span class="platform-detail">Native <code>ZestSSA</code> backend (Win64 native binaries, 10/10 kernels bit-exact), <code>IOCP</code> async I/O</span>
         </li>
         <li class="platform-row">
           <span class="platform-target">macOS aarch64</span>
           <span class="badge badge-pass">Full</span>
-          <span class="platform-detail">Native <code>ZestSSA</code> backend (Mach-O, 9/9 scalar kernels), <code>kqueue</code> async I/O</span>
+          <span class="platform-detail">Native <code>ZestSSA</code> backend (macOS Mach-O, 9/9 scalar kernels bit-exact), <code>kqueue</code> async I/O</span>
         </li>
       </ul>
     </section>

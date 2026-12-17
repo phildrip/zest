@@ -363,7 +363,7 @@
         wasm = exports;
         btnAlloc.disabled = false;
         btnReset.disabled = false;
-        if (statusEl) statusEl.textContent = 'Loaded wasm/zest_demo.wasm (Core .zest compiled to wasm32-freestanding).';
+        if (statusEl) statusEl.textContent = 'Loaded wasm/zest_demo.wasm (checked .zest code compiled to standalone WebAssembly).';
         seedInitialAbaScenario();
       })
       .catch(function (err) {
@@ -455,7 +455,7 @@
       const mibPerSec = elapsedMs > 0 ? (16 / (elapsedMs / 1000)) : 0;
 
       benchOutEl.textContent =
-        '16 MiB CRC32 in Core .zest WASM: ' +
+        '16 MiB CRC32 in .zest WASM: ' +
         elapsedMs.toFixed(2) + ' ms (' +
         mibPerSec.toFixed(1) + ' MiB/s) · checksum ' + hex32(checksum);
 
@@ -468,7 +468,7 @@
         wasm = exports;
         benchBtn.disabled = false;
         if (invalidBtn) invalidBtn.disabled = false;
-        if (statusEl) statusEl.textContent = 'Loaded wasm/zest_demo.wasm (Core .zest compiled to wasm32-freestanding).';
+        if (statusEl) statusEl.textContent = 'Loaded wasm/zest_demo.wasm (checked .zest code compiled to standalone WebAssembly).';
         runInputKernels();
       })
       .catch(function (err) {
