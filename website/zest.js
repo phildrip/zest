@@ -32,14 +32,15 @@
     } catch (_) {
       // Storage may be disabled in private browsing; ignore.
     }
+    window.dispatchEvent(new CustomEvent('zest:themechange', { detail: { mode: mode } }));
   }
 
   function initThemeToggle() {
     let current = readSavedTheme();
     applyTheme(current);
 
-    const nav = document.querySelector('.site-nav');
-    if (!nav) return;
+    const mount = document.querySelector('.header-top') || document.querySelector('.site-nav');
+    if (!mount) return;
 
     const btn = document.createElement('button');
     btn.type = 'button';
@@ -56,7 +57,7 @@
       btn.setAttribute('aria-label', THEME_LABELS[current]);
     });
 
-    nav.appendChild(btn);
+    mount.appendChild(btn);
   }
 
   /* ------------------------------------------------------------------
@@ -477,10 +478,114 @@
       });
   }
 
+  /* ------------------------------------------------------------------
+   * 6. Progressive-enhancement OS Tabs (install.html)
+   * ------------------------------------------------------------------ */
+  function detectOs() {
+    const plat = (
+      (navigator.userAgentData && navigator.userAgentData.platform) ||
+      navigator.platform ||
+      ''
+    ).toLowerCase();
+    const ua = (navigator.userAgent || '').toLowerCase();
+
+    if (plat.indexOf('win') !== -1 || ua.indexOf('windows') !== -1) {
+      return 'windows';
+    }
+    if (
+      (plat.indexOf('mac') !== -1 || ua.indexOf('macintosh') !== -1) &&
+      ua.indexOf('iphone') === -1 &&
+      ua.indexOf('ipad') === -1 &&
+      ua.indexOf('android') === -1
+    ) {
+      return 'macos';
+    }
+    /* Default to Linux on Linux, Android, and unknown platforms. */
+    return 'linux';
+  }
+
+  function initOsTabs() {
+    const root = document.querySelector('[data-os-tabs]');
+    if (!root) return;
+
+    const panels = Array.prototype.slice.call(root.querySelectorAll('[data-os-panel]'));
+    if (panels.length === 0) return;
+
+    const tabList = document.createElement('div');
+    tabList.className = 'os-tablist';
+    tabList.setAttribute('role', 'tablist');
+    tabList.setAttribute('aria-label', 'Operating system');
+
+    const tabs = [];
+
+    function selectOs(osId, focusTab) {
+      tabs.forEach(function (tab) {
+        const active = tab.getAttribute('data-os-tab') === osId;
+        tab.setAttribute('aria-selected', active ? 'true' : 'false');
+        tab.tabIndex = active ? 0 : -1;
+        if (active && focusTab) tab.focus();
+      });
+      panels.forEach(function (panel) {
+        const active = panel.getAttribute('data-os-panel') === osId;
+        panel.hidden = !active;
+      });
+    }
+
+    panels.forEach(function (panel) {
+      const osId = panel.getAttribute('data-os-panel');
+      const label = panel.getAttribute('data-os-label') || osId;
+      const tabId = 'os-tab-' + osId;
+      const panelId = panel.id || ('os-panel-' + osId);
+      panel.id = panelId;
+      panel.setAttribute('role', 'tabpanel');
+      panel.setAttribute('aria-labelledby', tabId);
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.id = tabId;
+      btn.className = 'os-tab';
+      btn.textContent = label;
+      btn.setAttribute('role', 'tab');
+      btn.setAttribute('data-os-tab', osId);
+      btn.setAttribute('aria-controls', panelId);
+
+      btn.addEventListener('click', function () {
+        selectOs(osId, false);
+      });
+
+      btn.addEventListener('keydown', function (e) {
+        const idx = tabs.indexOf(btn);
+        if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+          e.preventDefault();
+          const dir = e.key === 'ArrowRight' ? 1 : -1;
+          const next = tabs[(idx + dir + tabs.length) % tabs.length];
+          selectOs(next.getAttribute('data-os-tab'), true);
+        } else if (e.key === 'Home') {
+          e.preventDefault();
+          selectOs(tabs[0].getAttribute('data-os-tab'), true);
+        } else if (e.key === 'End') {
+          e.preventDefault();
+          selectOs(tabs[tabs.length - 1].getAttribute('data-os-tab'), true);
+        }
+      });
+
+      tabs.push(btn);
+      tabList.appendChild(btn);
+    });
+
+    root.classList.add('os-tabs-ready');
+    root.insertBefore(tabList, root.firstChild);
+
+    const detected = detectOs();
+    const valid = panels.some(function (p) { return p.getAttribute('data-os-panel') === detected; });
+    selectOs(valid ? detected : panels[0].getAttribute('data-os-panel'), false);
+  }
+
   document.addEventListener('DOMContentLoaded', function () {
     initThemeToggle();
     initCopyButtons();
     initSlotMapDemo();
     initWasmBenchDemo();
+    initOsTabs();
   });
 })();

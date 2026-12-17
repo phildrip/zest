@@ -11,10 +11,12 @@
 <body>
   <header class="site-header">
     <div class="container header-inner">
-      <a class="brand" href="index.html">
-        <span class="brand-name">zest</span>
-        <span class="brand-ver">v0.1.0 (Zig 0.17.1)</span>
-      </a>
+      <div class="header-top">
+        <a class="brand" href="index.html">
+          <span class="brand-name">zest</span>
+          <span class="brand-ver">v0.1.0 &middot; Zig 0.17.1</span>
+        </a>
+      </div>
       <nav class="site-nav" aria-label="Primary">
         <a href="index.html">Overview</a>
         <a href="safety.html">Safety</a>
@@ -28,147 +30,122 @@
   <main class="container">
     <h1>Install Zest <code>v0.1.0</code></h1>
     <p class="lead">
-      Prebuilt release archives are published for Linux <code>x86_64</code>, macOS <code>aarch64</code> (Apple Silicon), and Windows <code>x86_64</code>. Each archive bundles the compiler binary, <code>lib/std</code> (including <code>std.zest</code>), and checksums in <code>SHA256SUMS.txt</code>.
+      Prebuilt archives bundle the compiler, <code>lib/std</code> (with <code>std.zest</code>), and <code>SHA256SUMS.txt</code>. Zero LLVM required.
     </p>
 
-    <h2>Release Archives</h2>
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>Platform</th>
-            <th>Archive</th>
-            <th>Async Reactor</th>
-            <th>Notes</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td>Linux <code>x86_64</code></td>
-            <td class="mono">zest-0.1.0-x86_64-linux.tar.xz</td>
-            <td class="mono">std.zest.uring</td>
-            <td>Kernel 5.19+ recommended for <code>PBUF_RING</code>; includes <code>std.zest.pprof</code>.</td>
-          </tr>
-          <tr>
-            <td>macOS <code>aarch64</code></td>
-            <td class="mono">zest-0.1.0-aarch64-macos.tar.xz</td>
-            <td class="mono">std.zest.kqueue</td>
-            <td>Apple Silicon native Mach-O + <code>ZestSSA</code> (<code>x18</code> reserved).</td>
-          </tr>
-          <tr>
-            <td>Windows <code>x86_64</code></td>
-            <td class="mono">zest-0.1.0-x86_64-windows.zip</td>
-            <td class="mono">std.zest.iocp</td>
-            <td>Contains <code>bin\zest.exe</code>; Win64 ABI + COFF native codegen.</td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
-
-    <h2>Linux (<code>x86_64</code>)</h2>
-    <div class="code-block">
-      <div class="code-block-header">
-        <span>bash</span>
-        <span>Download, verify SHA256SUMS.txt, and unpack</span>
-      </div>
-      <pre><code># Verify the downloaded release archive against SHA256SUMS.txt
-sha256sum -c SHA256SUMS.txt --ignore-missing
-
-# Extract and add to PATH
+    <h2>Prebuilt Release Archive</h2>
+    <div data-os-tabs>
+      <section class="os-panel" id="os-linux" data-os-panel="linux" data-os-label="Linux">
+        <h3 class="os-panel-heading">Linux (<code>x86_64</code>)</h3>
+        <div class="os-panel-meta">
+          <span>Archive: <code>zest-0.1.0-x86_64-linux.tar.xz</code></span>
+          <span>Reactor: <code>std.zest.uring</code> (kernel 5.19+ for <code>PBUF_RING</code>) + <code>pprof</code></span>
+        </div>
+        <div class="code-block">
+          <div class="code-block-header">
+            <span>bash</span>
+            <span>Verify SHA256SUMS.txt and unpack</span>
+          </div>
+          <pre><code>sha256sum -c SHA256SUMS.txt --ignore-missing
 tar -xf zest-0.1.0-x86_64-linux.tar.xz
 export PATH="$PWD/zest-0.1.0-x86_64-linux/bin:$PATH"
-
 zest version</code></pre>
-    </div>
+        </div>
+      </section>
 
-    <h2>macOS (<code>aarch64</code> / Apple Silicon)</h2>
-    <div class="code-block">
-      <div class="code-block-header">
-        <span>zsh</span>
-        <span>Verify SHA256SUMS.txt and unpack</span>
-      </div>
-      <pre><code># Verify the archive checksum
-shasum -a 256 -c SHA256SUMS.txt --ignore-missing
-
-# Extract and add to PATH
+      <section class="os-panel" id="os-macos" data-os-panel="macos" data-os-label="macOS">
+        <h3 class="os-panel-heading">macOS (<code>aarch64</code> / Apple Silicon)</h3>
+        <div class="os-panel-meta">
+          <span>Archive: <code>zest-0.1.0-aarch64-macos.tar.xz</code></span>
+          <span>Reactor: <code>std.zest.kqueue</code> &middot; Native Mach-O (<code>x18</code> reserved)</span>
+        </div>
+        <div class="code-block">
+          <div class="code-block-header">
+            <span>zsh</span>
+            <span>Verify SHA256SUMS.txt and unpack</span>
+          </div>
+          <pre><code>shasum -a 256 -c SHA256SUMS.txt --ignore-missing
 tar -xf zest-0.1.0-aarch64-macos.tar.xz
 export PATH="$PWD/zest-0.1.0-aarch64-macos/bin:$PATH"
-
 zest version</code></pre>
-    </div>
+        </div>
+      </section>
 
-    <h2>Windows (<code>x86_64</code>)</h2>
-    <div class="code-block">
-      <div class="code-block-header">
-        <span>powershell</span>
-        <span>Verify checksum, extract, and check zest.exe</span>
-      </div>
-      <pre><code># Compare archive hash against SHA256SUMS.txt
-Get-FileHash .\zest-0.1.0-x86_64-windows.zip -Algorithm SHA256
+      <section class="os-panel" id="os-windows" data-os-panel="windows" data-os-label="Windows">
+        <h3 class="os-panel-heading">Windows (<code>x86_64</code>)</h3>
+        <div class="os-panel-meta">
+          <span>Archive: <code>zest-0.1.0-x86_64-windows.zip</code></span>
+          <span>Reactor: <code>std.zest.iocp</code> &middot; Win64 ABI + COFF (<code>bin\zest.exe</code>)</span>
+        </div>
+        <div class="code-block">
+          <div class="code-block-header">
+            <span>powershell</span>
+            <span>Verify checksum, extract, and run zest.exe</span>
+          </div>
+          <pre><code>Get-FileHash .\zest-0.1.0-x86_64-windows.zip -Algorithm SHA256
 Get-Content .\SHA256SUMS.txt
-
-# Extract and add bin directory to PATH
 Expand-Archive .\zest-0.1.0-x86_64-windows.zip -DestinationPath .\zest
 $env:PATH = "$PWD\zest\zest-0.1.0-x86_64-windows\bin;$env:PATH"
-
 zest.exe version</code></pre>
+        </div>
+      </section>
     </div>
 
-    <h2>Create Your First Core <code>.zest</code> Project</h2>
-    <p>
-      <code>zest init --zest</code> scaffolds a project with <code>.zest = true</code> enabled on its root module and a starter <code>.zest</code> entry point.
-    </p>
+    <h2>First Core <code>.zest</code> Project</h2>
     <div class="code-block">
       <div class="code-block-header">
         <span>shell</span>
-        <span>Scaffold, verify version, and run</span>
+        <span>Scaffold with .zest = true and run</span>
       </div>
       <pre><code>mkdir hello-zest &amp;&amp; cd hello-zest
 zest init --zest
 zest build run</code></pre>
     </div>
     <p class="muted">
-      Dual versioning: <code>zest version</code> reports <code>0.1.0+zig.0.17.1</code>, while <code>builtin.zig_version</code> and <code>zest env</code>'s <code>.version</code> stay at <code>0.17.1</code> for full compatibility with existing Zig packages and ZLS.
+      <code>zest version</code> reports <code>0.1.0+zig.0.17.1</code>; <code>builtin.zig_version</code> stays <code>0.17.1</code> for full Zig package &amp; ZLS compatibility.
     </p>
 
-    <h2>Building from Source (Zero LLVM)</h2>
-    <p>
-      Bootstrapping from source requires an existing Zig <code>0.17.1</code> (or Zest) binary in <code>PATH</code>. No LLVM installation is needed.
-    </p>
-    <div class="code-block">
-      <div class="code-block-header">
-        <span>shell</span>
-        <span>Build self-hosted compiler with ZestSSA</span>
-      </div>
-      <pre><code># ReleaseFast compiler (native ZestSSA backend, ~35s on Ryzen 7 5700G)
+    <h2>Build from Source &amp; Verify</h2>
+    <details class="disclosure">
+      <summary>Build Self-Hosted Compiler from Source (Zero LLVM, ~35s)</summary>
+      <div class="disclosure-body">
+        <p>Requires an existing Zig <code>0.17.1</code> (or Zest) binary in <code>PATH</code>. No LLVM needed.</p>
+        <div class="code-block">
+          <div class="code-block-header">
+            <span>shell</span>
+            <span>Native ZestSSA build</span>
+          </div>
+          <pre><code># ReleaseFast compiler (native ZestSSA backend)
 zig build -Doptimize=ReleaseFast -Duse-llvm=false -Dno-langref
 
-# Safety-checked compiler (useful when reporting compiler bugs)
+# Safety-checked compiler (for bug reports)
 zig build -Doptimize=ReleaseSafe -Duse-llvm=false -Dno-langref
 
-# Built binary is written to ./zig-out/bin/zig
-./zig-out/bin/zig version
-./zig-out/bin/zig env</code></pre>
-    </div>
-
-    <h3>Running the Verification Suites</h3>
-    <div class="code-block">
-      <div class="code-block-header">
-        <span>shell</span>
-        <span>Static safety corpus, std.zest tests, and Lean 4 proofs</span>
+./zig-out/bin/zig version</code></pre>
+        </div>
       </div>
-      <pre><code># Static safety corpus (compile-pass and compile-fail checks)
-./zig-out/bin/zig run zest-tests/runner.zig -- --compiler ./zig-out/bin/zig
+    </details>
 
-# CLI, cycle-safety, std.Io, structured async, and diagnostics
+    <details class="disclosure">
+      <summary>Run Verification Suites &amp; Lean 4 Proofs</summary>
+      <div class="disclosure-body">
+        <div class="code-block">
+          <div class="code-block-header">
+            <span>shell</span>
+            <span>Safety corpus, std.zest tests, and Lean 4</span>
+          </div>
+          <pre><code># Static safety corpus + infra tests
+./zig-out/bin/zig run zest-tests/runner.zig -- --compiler ./zig-out/bin/zig
 ./zig-out/bin/zig run zest-tests/runner.zig -- --infra --compiler ./zig-out/bin/zig
 
-# std.zest, SimIo &amp; pprof unit and chaos tests
+# std.zest, SimIo &amp; pprof unit/chaos tests
 ./zig-out/bin/zig test --zig-lib-dir lib lib/std/std.zig --test-filter "zest"
 
-# Optional: verify Lean 4 formal proofs (50 theorems, 0 sorrys)
+# Optional: verify Lean 4 proofs (50 theorems, 0 sorrys)
 cd proofs/lean4 &amp;&amp; lake build</code></pre>
-    </div>
+        </div>
+      </div>
+    </details>
   </main>
 
   <footer class="site-footer">

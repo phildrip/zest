@@ -3,18 +3,20 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Zest — Zig 0.17.1 with Compile-Time Safety and ZestSSA</title>
-  <meta name="description" content="Zest is a fork of Zig 0.17.1 adding compile-time memory safety (-fzest), the zero-LLVM ZestSSA native backend, std.zest, Lean 4 proofs, and the Winnow C/C++20 translator.">
+  <title>Zest — Memory-Safe Zig 0.17.1 Fork with ZestSSA</title>
+  <meta name="description" content="A memory-safe Zig 0.17.1 fork: compile-time 3-universe safety, native ZestSSA codegen, zero GC, zero LLVM.">
   <link rel="stylesheet" href="style.css">
   <script defer src="zest.js"></script>
 </head>
 <body>
   <header class="site-header">
     <div class="container header-inner">
-      <a class="brand" href="index.html">
-        <span class="brand-name">zest</span>
-        <span class="brand-ver">v0.1.0 (Zig 0.17.1)</span>
-      </a>
+      <div class="header-top">
+        <a class="brand" href="index.html">
+          <span class="brand-name">zest</span>
+          <span class="brand-ver">v0.1.0 &middot; Zig 0.17.1</span>
+        </a>
+      </div>
       <nav class="site-nav" aria-label="Primary">
         <a href="index.html" aria-current="page">Overview</a>
         <a href="safety.html">Safety</a>
@@ -25,198 +27,92 @@
     </div>
   </header>
 
+  <section class="hero" aria-label="Introduction">
+    <div class="container hero-inner">
+      <h1>Zest</h1>
+      <p class="lead">
+        A memory-safe Zig 0.17.1 fork: compile-time 3-universe safety, native <code>ZestSSA</code> codegen, zero GC, zero LLVM.
+      </p>
+      <div class="hero-actions">
+        <a class="btn btn-primary" href="install.html">Install v0.1.0</a>
+        <a class="btn btn-secondary" href="safety.html">Explore Safety</a>
+      </div>
+      <ul class="stat-chips" aria-label="Verified v0.1.0 measurements">
+        <li class="stat-chip"><strong>1.18&times;</strong><span>vs LLVM</span></li>
+        <li class="stat-chip"><strong>3.6&times;</strong><span>faster builds</span></li>
+        <li class="stat-chip"><strong>50</strong><span>Lean 4 proofs</span></li>
+      </ul>
+    </div>
+  </section>
+
   <main class="container">
-    <h1>Zest</h1>
-    <p class="lead">
-      Zest is a fork of Zig 0.17.1 adding compile-time memory safety (<code>-fzest</code> / <code>.zest</code>) with zero GC and zero lifetime annotations, a fast native SSA backend (<code>ZestSSA</code>) with zero LLVM dependency, and the Winnow C/C++20-to-Core-<code>.zest</code> translator. Standard <code>.zig</code> files continue to compile identically to upstream Zig 0.17.1.
-    </p>
-
-    <div class="action-links">
-      <a href="install.html">Install v0.1.0</a>
-      <a href="safety.html">Safety model &amp; Lean 4 proofs</a>
-      <a href="benchmarks.html">Measured benchmarks</a>
-      <a href="changes.html">Diff vs Zig 0.17.1 &amp; roadmap</a>
-    </div>
-
-    <div class="metrics" aria-label="Verified v0.1.0 measurements">
-      <div class="metric">
-        <span class="metric-val">1.18&times;</span>
-        <span class="metric-label">10-kernel runtime vs LLVM (135.1 ms vs 159.0 ms)</span>
-      </div>
-      <div class="metric">
-        <span class="metric-val">3.6&times;</span>
-        <span class="metric-label">Cold compile on 50k-LOC Winnow (39.2 s vs 141.7 s)</span>
-      </div>
-      <div class="metric">
-        <span class="metric-val">8 / 8</span>
-        <span class="metric-label">Safety bugs caught statically (0 / 7 in Zig ReleaseSafe)</span>
-      </div>
-      <div class="metric">
-        <span class="metric-val">50</span>
-        <span class="metric-label">Lean 4 theorems, 0 sorrys, 233/233 ZestSSA diff cases</span>
-      </div>
-    </div>
-
-    <h2>Core <code>.zest</code> in 20 Lines</h2>
-    <p>
-      Files ending in <code>.zest</code> (or <code>.zig</code> modules compiled with <code>-fzest</code>) enforce a 3-universe type wall (<code>Value</code>, <code>Owner</code>, <code>View</code>), affine ownership, disjoint borrow checking, definite initialization, and structured concurrency at compile time.
-    </p>
-
-    <div class="code-block">
-      <div class="code-block-header">
-        <span>example.zest</span>
-        <span>Core Zest &middot; zero lifetime annotations</span>
-      </div>
-      <pre><code>const std = @import("std");
-
-fn fillHeader(out: *std.zest.OutSlice(u8), tag: u8) !void {
-    try out.append(tag);
-    try out.appendSlice("ZEST");
-}
+    <section class="page-section">
+      <h2>Core <code>.zest</code> in 12 Lines</h2>
+      <div class="code-block">
+        <div class="code-block-header">
+          <span>example.zest</span>
+          <span>zero lifetime annotations &middot; <code>.zig</code> files stay 100% compatible</span>
+        </div>
+        <pre><code>const std = @import("std");
 
 pub fn main() !void {
     const alloc = std.heap.page_allocator;
-    var owned = try std.zest.OwnedSlice(u32).init(alloc, 8);
-    defer owned.deinit(alloc); // affine: forgetting deinit or double-freeing is a compile error
+    var buf = try std.zest.OwnedSlice(u32).init(alloc, 8);
+    defer buf.deinit(alloc); // affine Owner: missing or double deinit is a compile error
 
-    for (owned.slice(), 0..) |*slot, i| slot.* = @intCast((i + 1) * 10);
-
-    const parts = try std.zest.splitAt(u32, owned.slice(), 4);
-    parts.left[0] += parts.right[0]; // disjoint mutable halves verified statically
+    for (buf.slice(), 0..) |*s, i| s.* = @intCast((i + 1) * 10);
+    const parts = try std.zest.splitAt(u32, buf.slice(), 4);
+    parts.left[0] += parts.right[0]; // disjoint mutable Views proven at compile time
 
     var raw: [16]u8 = undefined;
-    var out = std.zest.OutSlice(u8).init(&amp;raw);
-    try fillHeader(&amp;out, 1); // out.written() only exposes the initialized prefix
+    var out = std.zest.OutSlice(u8).init(&amp;raw); // only initialized prefix is readable
+    try out.appendSlice("ZEST");
 }</code></pre>
-    </div>
-
-    <h2>What Zest Includes</h2>
-    <div class="grid-2">
-      <div class="card">
-        <h3>Compile-time safety (<code>-fzest</code>)</h3>
-        <p>5-pass static checker covering use-after-free, double-free, leaks, dangling returns, aliasing conflicts, uninitialized reads, data races, and leaked async futures. Strict file-level boundary between checked <code>.zest</code> and unchecked <code>.zig</code>. <a href="safety.html">Details &rarr;</a></p>
       </div>
-      <div class="card">
-        <h3><code>ZestSSA</code> native backend</h3>
-        <p>Pure-Zig SSA optimizer, register allocator, and BLAKE3 MIR cache with zero LLVM dependency. Uses <code>-fzest</code> exclusivity proofs directly for <code>noalias</code>, LICM, and AVX2 vectorization. <a href="benchmarks.html">Benchmarks &rarr;</a></p>
-      </div>
-      <div class="card">
-        <h3><code>std.zest</code> batteries</h3>
-        <p><code>Arena</code>, generational <code>SlotMap</code>, <code>OwnedSlice</code>, <code>OutSlice</code>, native async reactors (<code>io_uring</code> / <code>IOCP</code> / <code>kqueue</code>), <code>SimIo</code> deterministic fiber simulation, and libc-free <code>pprof</code> CPU/allocation profiling.</p>
-      </div>
-      <div class="card">
-        <h3>Lean 4 proofs &amp; Winnow</h3>
-        <p><code>proofs/lean4/</code> proves 50 theorems with 0 <code>sorry</code>s plus 233/233 differential <code>ZestSSA</code> cases and BLAKE3 receipts. <strong>Winnow</strong> translates C/C++20 into Core <code>.zest</code> at 100% Honest Deep Sema across 22 libraries.</p>
-      </div>
-    </div>
+    </section>
 
-    <h2>Platform Support Matrix (<code>v0.1.0</code>)</h2>
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>Target</th>
-            <th><code>-fzest</code></th>
-            <th><code>ZestSSA</code> Native Backend</th>
-            <th>Async Reactor</th>
-            <th>Distribution</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td class="mono">x86_64-linux</td>
-            <td><span class="badge badge-pass">Full</span></td>
-            <td>ELF, AVX2/BMI, 1.18&times; vs LLVM on 10 kernels, 3.6&times; faster Winnow compile</td>
-            <td class="mono">std.zest.uring</td>
-            <td class="mono">CI + .tar.xz</td>
-          </tr>
-          <tr>
-            <td class="mono">x86_64-windows</td>
-            <td><span class="badge badge-pass">Full</span></td>
-            <td>Win64 ABI + COFF, 1,485 functions on <code>kernels.exe</code>, 10/10 bit-exact</td>
-            <td class="mono">std.zest.iocp</td>
-            <td class="mono">CI + .zip (zest.exe)</td>
-          </tr>
-          <tr>
-            <td class="mono">aarch64-macos</td>
-            <td><span class="badge badge-pass">Full</span></td>
-            <td>Mach-O, <code>x18</code> reserved, cross-compiled &amp; verified; 9/9 bit-exact scalar kernels verified live on Cortex-A76 <code>aarch64-linux</code> silicon</td>
-            <td class="mono">std.zest.kqueue</td>
-            <td class="mono">CI + .tar.xz</td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
-    <p class="muted">
-      Note: <code>std.zest.pprof</code> (<code>SIGPROF</code> CPU + <code>AllocProfiler</code>) ships on Linux <code>x86_64</code>. <code>ZestSSA</code> <code>aarch64</code> NEON vectorization and <code>sret</code> are in progress; see <a href="changes.html">Changes &amp; Roadmap</a>.
-    </p>
+    <section class="page-section">
+      <h2>Platform Status (<code>v0.1.0</code>)</h2>
+      <ul class="platform-strip">
+        <li class="platform-row">
+          <span class="platform-target">Linux x86_64</span>
+          <span class="badge badge-pass">Full</span>
+          <span class="platform-detail"><code>ZestSSA</code> ELF + AVX2, <code>std.zest.uring</code>, <code>pprof</code></span>
+        </li>
+        <li class="platform-row">
+          <span class="platform-target">Windows x86_64</span>
+          <span class="badge badge-pass">Full</span>
+          <span class="platform-detail"><code>ZestSSA</code> Win64 COFF (10/10 bit-exact), <code>std.zest.iocp</code></span>
+        </li>
+        <li class="platform-row">
+          <span class="platform-target">macOS aarch64</span>
+          <span class="badge badge-pass">Full</span>
+          <span class="platform-detail"><code>ZestSSA</code> Mach-O (<code>x18</code> reserved, 9/9 scalar kernels), <code>kqueue</code></span>
+        </li>
+      </ul>
+    </section>
 
-    <h2>Quick Start</h2>
-    <div class="code-block">
-      <div class="code-block-header">
-        <span>shell</span>
-        <span>Initialize and run a Core .zest project</span>
+    <section class="page-section">
+      <h2>Explore</h2>
+      <div class="nav-cards">
+        <a class="nav-card" href="safety.html">
+          <span class="nav-card-title">Safety &amp; Lean 4 <span class="nav-card-arrow">&rarr;</span></span>
+          <span class="nav-card-desc">3-universe type wall, 8/8 static catches, 50 Lean 4 proofs, and live WASM <code>SlotMap</code> visualizer.</span>
+        </a>
+        <a class="nav-card" href="benchmarks.html">
+          <span class="nav-card-title">Benchmarks &amp; WASM <span class="nav-card-arrow">&rarr;</span></span>
+          <span class="nav-card-desc">Live Core <code>.zest</code> WASM micro-runner, <code>ZestSSA</code> vs LLVM numbers, Winnow 100%, and known gaps.</span>
+        </a>
+        <a class="nav-card" href="changes.html">
+          <span class="nav-card-title">Changes &amp; Roadmap <span class="nav-card-arrow">&rarr;</span></span>
+          <span class="nav-card-desc">Plain diff against Zig 0.17.1, current rough edges, and the <code>v0.1.0</code> &rarr; <code>v1.0</code> plan.</span>
+        </a>
+        <a class="nav-card" href="install.html">
+          <span class="nav-card-title">Install <span class="nav-card-arrow">&rarr;</span></span>
+          <span class="nav-card-desc">Prebuilt archives for Linux, macOS, and Windows, checksums, and zero-LLVM source builds.</span>
+        </a>
       </div>
-      <pre><code>mkdir hello-zest &amp;&amp; cd hello-zest
-zest init --zest
-zest build run</code></pre>
-    </div>
-    <p>
-      See <a href="install.html">Install</a> for Linux, macOS, and Windows release archives, <code>SHA256SUMS.txt</code> verification, and building from source without LLVM.
-    </p>
-
-    <h2>Verified Benchmark Summary</h2>
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>Workload</th>
-            <th>Zest (<code>ZestSSA</code> / Winnow)</th>
-            <th>Baseline</th>
-            <th>Result</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td>10-kernel <code>ReleaseFast</code> suite</td>
-            <td class="mono">135.1 ms</td>
-            <td class="mono">159.0 ms (Zig 0.17.1 LLVM)</td>
-            <td><strong>1.18&times; faster</strong> (10/10 bit-exact)</td>
-          </tr>
-          <tr>
-            <td>50k-LOC Winnow cold build</td>
-            <td class="mono">39.2 s</td>
-            <td class="mono">141.7 s (Zig 0.17.1 LLVM)</td>
-            <td><strong>3.6&times; faster</strong></td>
-          </tr>
-          <tr>
-            <td><code>hb-static.cc</code> runtime (Winnow)</td>
-            <td class="mono">1.761 s</td>
-            <td class="mono">1.778 s (Zig 0.17.1 LLVM)</td>
-            <td><strong>0.98% faster</strong></td>
-          </tr>
-          <tr>
-            <td>Winnow 22 real-world C/C++ libs</td>
-            <td class="mono">2,031 / 2,031</td>
-            <td>Honest Deep Sema</td>
-            <td><strong>100%</strong> (ICU, PDFium, OpenCV, HarfBuzz, Tesseract&hellip;)</td>
-          </tr>
-          <tr>
-            <td>Winnow TernFS / <code>mold</code> / <code>musl</code></td>
-            <td class="mono">76/76 &middot; 51/51 &middot; 248/248</td>
-            <td>Honest Deep Sema</td>
-            <td><strong>100%</strong> (<code>musl</code>: 12/12 zero-<code>-lc</code> runtime tests)</td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
-    <p>
-      Full tables, honest gaps where LLVM still wins (such as binary <code>.text</code> size and <code>std.zig.Tokenizer.next</code>), and reproducible commands are on the <a href="benchmarks.html">Benchmarks</a> page.
-    </p>
-
-    <div class="note">
-      <strong>Live in-browser Core <code>.zest</code> WASM:</strong> Try the generational <a href="safety.html#slotmap-demo"><code>SlotMap</code> ABA visualizer</a> or the <a href="benchmarks.html#wasm-bench-demo">CRC32 / FNV-1a / UTF-8 WASM runner</a> &mdash; both execute an 8.7 KB <code>wasm32-freestanding</code> binary compiled directly from <a href="wasm/zest_demo.zest"><code>zest_demo.zest</code></a>. This site loads zero external assets (self-hosted Iosevka WOFF2, local CSS/JS/WASM).
-    </div>
+    </section>
   </main>
 
   <footer class="site-footer">

@@ -4,17 +4,19 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Benchmarks — Zest</title>
-  <meta name="description" content="Measured ZestSSA vs LLVM compile-time and runtime benchmarks, Winnow C/C++20 translation results, async Uring/SimIo numbers, and known gaps.">
+  <meta name="description" content="Live Core .zest WASM micro-kernels, measured ZestSSA vs LLVM compile-time and runtime benchmarks, Winnow 100% Deep Sema, and known gaps.">
   <link rel="stylesheet" href="style.css">
   <script defer src="zest.js"></script>
 </head>
 <body>
   <header class="site-header">
     <div class="container header-inner">
-      <a class="brand" href="index.html">
-        <span class="brand-name">zest</span>
-        <span class="brand-ver">v0.1.0 (Zig 0.17.1)</span>
-      </a>
+      <div class="header-top">
+        <a class="brand" href="index.html">
+          <span class="brand-name">zest</span>
+          <span class="brand-ver">v0.1.0 &middot; Zig 0.17.1</span>
+        </a>
+      </div>
       <nav class="site-nav" aria-label="Primary">
         <a href="index.html">Overview</a>
         <a href="safety.html">Safety</a>
@@ -28,217 +30,12 @@
   <main class="container">
     <h1>Benchmarks</h1>
     <p class="lead">
-      Every figure below is directly measured by the in-repo benchmark harnesses with bit-exact checksum verification. Where upstream LLVM still wins, those gaps are reported alongside the wins.
-    </p>
-    <p class="muted">
-      Reference Linux host: AMD Ryzen 7 5700G (16 logical cores, 59.4 GiB RAM), Linux <code>x86_64</code>, <code>-mcpu=native</code>. Baseline compiler: Upstream Zig <code>0.17.1</code> (LLVM).
+      Measured directly by in-repo harnesses with bit-exact checksum verification on Ryzen 7 5700G (Linux <code>x86_64</code>, <code>-mcpu=native</code>) against upstream Zig <code>0.17.1</code> (LLVM).
     </p>
 
-    <h2>1. <code>ZestSSA</code> vs Upstream Zig 0.17.1 (LLVM)</h2>
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>Benchmark</th>
-            <th class="num">Zest (<code>ZestSSA</code>)</th>
-            <th class="num">Zig 0.17.1 (LLVM)</th>
-            <th>Comparison</th>
-            <th>Verification</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td>10-kernel <code>ReleaseFast</code> total runtime</td>
-            <td class="num">135.1 ms</td>
-            <td class="num">159.0 ms</td>
-            <td><strong>1.18&times; faster</strong> (1.28&times;&ndash;1.32&times; geomean)</td>
-            <td>10 / 10 bit-exact</td>
-          </tr>
-          <tr>
-            <td>50k-LOC Winnow cold compile (<code>-j6</code>)</td>
-            <td class="num">39.2 s</td>
-            <td class="num">141.7 s</td>
-            <td><strong>3.6&times; faster</strong></td>
-            <td>Zero LLVM dependency</td>
-          </tr>
-          <tr>
-            <td>Self-host compiler build</td>
-            <td class="num">~35 s</td>
-            <td class="num">13m 21s</td>
-            <td><strong>~22&times; faster</strong></td>
-            <td><code>-Duse-llvm=false</code></td>
-          </tr>
-          <tr>
-            <td>Winnow runtime on <code>hb-static.cc</code></td>
-            <td class="num">1.761 s</td>
-            <td class="num">1.778 s</td>
-            <td><strong>0.98% faster</strong></td>
-            <td>Identical output</td>
-          </tr>
-          <tr>
-            <td>Clean HTTP server build (<code>-fzest</code>)</td>
-            <td class="num">998.7 ms</td>
-            <td class="num">12,029.7 ms</td>
-            <td><strong>12.0&times; faster</strong></td>
-            <td>Golden hash match</td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
-    <p class="muted">
-      Enabling <code>-fzest</code> on <code>benchmarks/kernels_core.zig</code> adds zero runtime penalty and accelerates <code>matmul_f64</code> and <code>dot_f64</code> via static <code>noalias</code> proofs.
-    </p>
-
-    <h3>Cross-Platform <code>ZestSSA</code> Verification</h3>
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>Target</th>
-            <th>Format / ABI</th>
-            <th>Verified Result</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td class="mono">x86_64-linux</td>
-            <td>ELF / SysV ABI</td>
-            <td>10 / 10 bit-exact kernels; 1.18&times; faster than LLVM; BLAKE3 MIR cache (-35% incremental codegen, 22 ms <code>-fincremental</code>).</td>
-          </tr>
-          <tr>
-            <td class="mono">x86_64-windows</td>
-            <td>COFF / Win64 ABI</td>
-            <td>1,485 functions compiled in <code>kernels.exe</code>; 10 / 10 bit-exact checksum parity.</td>
-          </tr>
-          <tr>
-            <td class="mono">aarch64-macos / linux</td>
-            <td>Mach-O &amp; ELF / AAPCS64</td>
-            <td><code>x18</code> reserved for macOS; 9 / 9 bit-exact scalar kernels verified on real Cortex-A76 silicon.</td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
-
-    <h2>2. Winnow C/C++20 &rarr; Core <code>.zest</code> Translation</h2>
+    <h2 id="wasm-bench-heading">Live Core <code>.zest</code> WASM Micro-Kernels</h2>
     <p>
-      <strong>Honest Deep Sema</strong> means every translated module passes full Zig/Zest semantic analysis (not just syntax checking).
-    </p>
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>Corpus / Codebase</th>
-            <th>Scale</th>
-            <th class="num">Honest Deep Sema</th>
-            <th>Notes</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td>22 real-world C/C++ libraries</td>
-            <td>ICU, PDFium, OpenCV, HarfBuzz, Tesseract, etc.</td>
-            <td class="num"><strong>2,031 / 2,031 (100%)</strong></td>
-            <td>Zero-JSON flat binary Clang AST bridge</td>
-          </tr>
-          <tr>
-            <td>XTX Markets TernFS</td>
-            <td>238k LOC (C/C++)</td>
-            <td class="num"><strong>76 / 76 (100%)</strong></td>
-            <td>Distributed filesystem codebase</td>
-          </tr>
-          <tr>
-            <td><code>rui314/mold</code> v2.42.1</td>
-            <td>101k LOC (C++20)</td>
-            <td class="num"><strong>51 / 51 (100%)</strong></td>
-            <td>High-speed parallel linker</td>
-          </tr>
-          <tr>
-            <td><code>musl</code> static libc</td>
-            <td>248 modules (C99)</td>
-            <td class="num"><strong>248 / 248 (100%)</strong></td>
-            <td>12 / 12 zero-<code>-lc</code> runtime tests passing</td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
-
-    <h2>3. Async I/O (<code>std.zest.Uring</code>) &amp; Deterministic Simulation (<code>SimIo</code>)</h2>
-    <p>
-      Minimal keep-alive HTTP/1.1 server pinned to cores 0&ndash;3 with load generator on cores 4&ndash;7 at concurrency <code>C = 2048</code> (0 errors, golden hash verified):
-    </p>
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>Runtime</th>
-            <th class="num">Throughput (req/s)</th>
-            <th class="num">p50 (&micro;s)</th>
-            <th class="num">p99 (&micro;s)</th>
-            <th class="num">Peak RSS (MiB)</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td><strong>Zest (<code>-fzest</code> + ZestSSA, <code>Uring</code> 4W)</strong></td>
-            <td class="num"><strong>251,710</strong></td>
-            <td class="num">8,128</td>
-            <td class="num"><strong>13,440</strong></td>
-            <td class="num"><strong>23.94</strong></td>
-          </tr>
-          <tr>
-            <td>Zest (<code>-fzest</code> + ZestSSA, <code>Threaded</code>)</td>
-            <td class="num">210,373</td>
-            <td class="num">9,728</td>
-            <td class="num">14,208</td>
-            <td class="num">537.79</td>
-          </tr>
-          <tr>
-            <td>Upstream Zig 0.17.1 (LLVM, <code>Threaded</code>)</td>
-            <td class="num">218,903</td>
-            <td class="num">9,216</td>
-            <td class="num">14,208</td>
-            <td class="num">536.84</td>
-          </tr>
-          <tr>
-            <td>Rust (<code>tokio</code>, 4W <code>epoll</code>)</td>
-            <td class="num">270,441</td>
-            <td class="num">7,488</td>
-            <td class="num">15,616</td>
-            <td class="num">13.03</td>
-          </tr>
-          <tr>
-            <td>Go (<code>goroutines</code>, 4P <code>epoll</code>)</td>
-            <td class="num">239,672</td>
-            <td class="num">8,448</td>
-            <td class="num">14,464</td>
-            <td class="num">20.33</td>
-          </tr>
-          <tr>
-            <td>Pure C (4W <code>epoll</code> <code>SO_REUSEPORT</code>)</td>
-            <td class="num">258,100</td>
-            <td class="num">7,808</td>
-            <td class="num">14,592</td>
-            <td class="num">17.43</td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
-    <p>
-      <strong>Deterministic simulation (<code>benchmarks/async_simio_demo.zest</code>):</strong> 50 chaos seeds &times; 24 virtual hours (1,200 virtual hours, 300 fibers, 15,684 context switches) complete in <strong>14.16&ndash;15.27 ms</strong> wall-clock time with exact seed replay and 7,648 B peak fiber stack watermark (<code>PROT_NONE</code> guard pages + static <code>ZEST_STACK_BUDGET</code>).
-    </p>
-
-    <h2>4. Known Gaps (Where LLVM Still Wins)</h2>
-    <div class="note">
-      <ul>
-        <li><strong>Binary <code>.text</code> size on large builds:</strong> 50k-LOC <code>winnow</code> emits <code>15.99 MB</code> <code>.text</code> under <code>ZestSSA</code> vs <code>5.56 MB</code> under LLVM (function outlining/dedup and tighter unroll heuristics are tracked for v0.2.0).</li>
-        <li><strong><code>std.zig.Tokenizer.next</code>:</strong> <code>795 ms</code> vs <code>741 ms</code> under LLVM (<code>+7.4%</code>).</li>
-        <li><strong><code>aarch64</code> vectorization &amp; <code>sret</code>:</strong> 9/9 scalar kernels are bit-exact on Cortex-A76, while NEON auto-vectorization and large aggregate <code>sret</code> lowering are still in progress.</li>
-      </ul>
-    </div>
-
-    <h2 id="wasm-bench-heading">5. Live Core <code>.zest</code> WASM Micro-Kernels</h2>
-    <p>
-      Run pure Core <code>.zest</code> (<a href="wasm/zest_demo.zest"><code>zest_demo.zest</code></a>, verified with <code>-fzest</code> and compiled to an 8.7 KB <code>wasm32-freestanding</code> binary) directly in your browser. Type any string below for live IEEE 802.3 CRC32 (<code>"123456789"</code> &rarr; <code>0xcbf43926</code>), 64-bit FNV-1a, and RFC 3629 UTF-8 validation, or benchmark 16 MiB of CRC32 throughput.
+      Runs <a href="wasm/zest_demo.zest"><code>zest_demo.zest</code></a> (verified with <code>-fzest</code>, compiled to an 8.7 KB <code>wasm32-freestanding</code> binary) directly in your browser.
     </p>
 
     <section class="demo-panel" id="wasm-bench-demo" aria-labelledby="wasm-bench-heading">
@@ -271,16 +68,198 @@
       <noscript><p class="demo-status">Enable JavaScript to run the live Core <code>.zest</code> WebAssembly kernels. Source: <a href="wasm/zest_demo.zest"><code>wasm/zest_demo.zest</code></a>.</p></noscript>
     </section>
 
-    <h2>6. Reproducing Locally</h2>
-    <p>
-      The core suites are written in pure Zig/Zest with no Python required:
+    <h2><code>ZestSSA</code> vs Upstream Zig 0.17.1 (LLVM)</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Workload</th>
+            <th class="num">ZestSSA / LLVM</th>
+            <th>Result</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>10-kernel <code>ReleaseFast</code> runtime</td>
+            <td class="num">135.1 ms / 159.0 ms</td>
+            <td><strong>1.18&times; faster</strong> (10/10 bit-exact)</td>
+          </tr>
+          <tr>
+            <td>50k-LOC Winnow cold build (<code>-j6</code>)</td>
+            <td class="num">39.2 s / 141.7 s</td>
+            <td><strong>3.6&times; faster</strong> (zero LLVM)</td>
+          </tr>
+          <tr>
+            <td>Self-host compiler build</td>
+            <td class="num">~35 s / 13m 21s</td>
+            <td><strong>~22&times; faster</strong></td>
+          </tr>
+          <tr>
+            <td>Winnow runtime on <code>hb-static.cc</code></td>
+            <td class="num">1.761 s / 1.778 s</td>
+            <td><strong>0.98% faster</strong> (identical output)</td>
+          </tr>
+          <tr>
+            <td>Clean HTTP server build (<code>-fzest</code>)</td>
+            <td class="num">998.7 ms / 12.03 s</td>
+            <td><strong>12.0&times; faster</strong></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="muted">
+      Enabling <code>-fzest</code> adds zero runtime penalty and accelerates <code>matmul_f64</code> &amp; <code>dot_f64</code> via static <code>noalias</code> proofs.
     </p>
-    <div class="code-block">
-      <div class="code-block-header">
-        <span>shell</span>
-        <span>Reproduce benchmarks locally</span>
+
+    <h2>Winnow C/C++20 &rarr; Core <code>.zest</code> (100% Deep Sema)</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Corpus / Codebase</th>
+            <th>Scale</th>
+            <th class="num">Deep Sema</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>22 C/C++ libraries</td>
+            <td>ICU, PDFium, OpenCV, HarfBuzz, Tesseract&hellip;</td>
+            <td class="num"><strong>2,031 / 2,031</strong></td>
+          </tr>
+          <tr>
+            <td>XTX Markets TernFS</td>
+            <td>238k LOC (C/C++)</td>
+            <td class="num"><strong>76 / 76</strong></td>
+          </tr>
+          <tr>
+            <td><code>rui314/mold</code> v2.42.1</td>
+            <td>101k LOC (C++20)</td>
+            <td class="num"><strong>51 / 51</strong></td>
+          </tr>
+          <tr>
+            <td><code>musl</code> static libc</td>
+            <td>248 C99 modules (12/12 zero-<code>-lc</code> tests)</td>
+            <td class="num"><strong>248 / 248</strong></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h2>Extended Data, Known Gaps &amp; Reproduction</h2>
+
+    <details class="disclosure">
+      <summary>Async I/O (<code>std.zest.Uring</code>) &amp; <code>SimIo</code> Simulation</summary>
+      <div class="disclosure-body">
+        <p>
+          Keep-alive HTTP/1.1 pinned to cores 0&ndash;3, load generator on cores 4&ndash;7, concurrency <code>C = 2048</code> (0 errors, golden hash verified):
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Runtime</th>
+                <th class="num">req/s</th>
+                <th class="num">p99 (&micro;s)</th>
+                <th class="num">RSS (MiB)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Zest (<code>Uring</code> 4W, ZestSSA)</strong></td>
+                <td class="num"><strong>251,710</strong></td>
+                <td class="num"><strong>13,440</strong></td>
+                <td class="num"><strong>23.94</strong></td>
+              </tr>
+              <tr>
+                <td>Zest (<code>Threaded</code>, ZestSSA)</td>
+                <td class="num">210,373</td>
+                <td class="num">14,208</td>
+                <td class="num">537.79</td>
+              </tr>
+              <tr>
+                <td>Zig 0.17.1 (<code>Threaded</code>, LLVM)</td>
+                <td class="num">218,903</td>
+                <td class="num">14,208</td>
+                <td class="num">536.84</td>
+              </tr>
+              <tr>
+                <td>Rust (<code>tokio</code> 4W <code>epoll</code>)</td>
+                <td class="num">270,441</td>
+                <td class="num">15,616</td>
+                <td class="num">13.03</td>
+              </tr>
+              <tr>
+                <td>Go (4P <code>epoll</code>)</td>
+                <td class="num">239,672</td>
+                <td class="num">14,464</td>
+                <td class="num">20.33</td>
+              </tr>
+              <tr>
+                <td>Pure C (4W <code>epoll</code>)</td>
+                <td class="num">258,100</td>
+                <td class="num">14,592</td>
+                <td class="num">17.43</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="muted">
+          <strong><code>SimIo</code> (<code>async_simio_demo.zest</code>):</strong> 50 chaos seeds &times; 24 virtual hours (300 fibers, 15,684 context switches) finish in <strong>14.16&ndash;15.27 ms</strong> with exact seed replay and 7,648 B peak fiber stack watermark.
+        </p>
       </div>
-      <pre><code># Full 4-pillar suite (compile time, 10 kernels, static safety, SimIo, translate-cpp)
+    </details>
+
+    <details class="disclosure">
+      <summary>Cross-Platform <code>ZestSSA</code> Verification</summary>
+      <div class="disclosure-body">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Target</th>
+                <th>Verified Result</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td class="mono">x86_64-linux</td>
+                <td>ELF / SysV ABI; 10/10 bit-exact kernels; BLAKE3 MIR cache (-35% incremental codegen, 22 ms <code>-fincremental</code>).</td>
+              </tr>
+              <tr>
+                <td class="mono">x86_64-windows</td>
+                <td>COFF / Win64 ABI; 1,485 functions in <code>kernels.exe</code>; 10/10 bit-exact parity.</td>
+              </tr>
+              <tr>
+                <td class="mono">aarch64-macos / linux</td>
+                <td>Mach-O &amp; ELF / AAPCS64; <code>x18</code> reserved; 9/9 bit-exact scalar kernels verified live on Cortex-A76 silicon.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </details>
+
+    <details class="disclosure">
+      <summary>Known Gaps (Where LLVM Still Wins)</summary>
+      <div class="disclosure-body">
+        <ul>
+          <li><strong>Binary <code>.text</code> size:</strong> 50k-LOC <code>winnow</code> emits <code>15.99 MB</code> <code>.text</code> under <code>ZestSSA</code> vs <code>5.56 MB</code> under LLVM (outlining/dedup tracked for <code>v0.2.0</code>).</li>
+          <li><strong><code>std.zig.Tokenizer.next</code>:</strong> <code>795 ms</code> vs <code>741 ms</code> under LLVM (<code>+7.4%</code>).</li>
+          <li><strong><code>aarch64</code> NEON &amp; <code>sret</code>:</strong> 9/9 scalar kernels are bit-exact on Cortex-A76; NEON auto-vectorization and large aggregate <code>sret</code> lowering are in progress.</li>
+        </ul>
+      </div>
+    </details>
+
+    <details class="disclosure">
+      <summary>Reproducing Locally (Shell Commands)</summary>
+      <div class="disclosure-body">
+        <div class="code-block">
+          <div class="code-block-header">
+            <span>shell</span>
+            <span>Pure Zig/Zest suites (no Python required for core pillars)</span>
+          </div>
+          <pre><code># Full 4-pillar suite (compile time, 10 kernels, static safety, SimIo, translate-cpp)
 ./zig-out/bin/zig run -OReleaseFast benchmarks/run_all.zig
 
 # Fast smoke pass or single pillar
@@ -292,7 +271,9 @@
 
 # 5-way async HTTP &amp; micro-suite (Zest, Zig, Rust, Go, C)
 python3 benchmarks/async_bench/run_async_bench.py --cache-dir .async_bench_cache</code></pre>
-    </div>
+        </div>
+      </div>
+    </details>
   </main>
 
   <footer class="site-footer">

@@ -4,17 +4,19 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Safety &amp; Verification — Zest</title>
-  <meta name="description" content="Zest's 3-universe compile-time memory safety model (Value, Owner, View), .zest vs .zig boundary, and Lean 4 formal verification.">
+  <meta name="description" content="Zest's 3-universe compile-time memory safety model (Value, Owner, View), .zest vs .zig boundary, live WASM SlotMap demo, and Lean 4 formal verification.">
   <link rel="stylesheet" href="style.css">
   <script defer src="zest.js"></script>
 </head>
 <body>
   <header class="site-header">
     <div class="container header-inner">
-      <a class="brand" href="index.html">
-        <span class="brand-name">zest</span>
-        <span class="brand-ver">v0.1.0 (Zig 0.17.1)</span>
-      </a>
+      <div class="header-top">
+        <a class="brand" href="index.html">
+          <span class="brand-name">zest</span>
+          <span class="brand-ver">v0.1.0 &middot; Zig 0.17.1</span>
+        </a>
+      </div>
       <nav class="site-nav" aria-label="Primary">
         <a href="index.html">Overview</a>
         <a href="safety.html" aria-current="page">Safety</a>
@@ -26,148 +28,82 @@
   </header>
 
   <main class="container">
-    <h1>Compile-Time Safety &amp; Formal Verification</h1>
+    <h1>Compile-Time Safety &amp; Lean 4 Proofs</h1>
     <p class="lead">
-      Zest enforces memory safety, definite initialization, borrow exclusivity, and data-race freedom at compile time without garbage collection and without lifetime annotations. Safety is checked unconditionally on <code>.zest</code> files and on <code>.zig</code> modules opted in via <code>-fzest</code> (or <code>.zest = true</code> in <code>build.zig</code>).
+      Files ending in <code>.zest</code> (or <code>-fzest</code> modules) enforce memory safety, borrow exclusivity, definite initialization, and data-race freedom at compile time &mdash; zero GC and zero lifetime annotations.
     </p>
 
     <h2>The 3-Universe Type Wall</h2>
     <p>
-      Instead of general lifetime polymorphism, Core Zest partitions every type into one of three disjoint universes. Keeping these universes separate allows a fast, local 5-pass AIR checker to prove soundness without annotating function signatures.
+      Core Zest partitions every type into three disjoint universes so a local 5-pass AIR checker proves soundness without lifetime polymorphism. The trust boundary is per-file: checked <code>.zest</code> vs unchecked <code>.zig</code>.
     </p>
 
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>Universe</th>
-            <th>Examples</th>
-            <th>Rules</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td class="mono"><strong>Value</strong></td>
-            <td class="mono">u32, f64, bool, [N]T, BoundedArray, Handle(T), POD structs</td>
-            <td>Plain copyable data with no pointers and no heap ownership. Freely copied, returned, and stored anywhere.</td>
-          </tr>
-          <tr>
-            <td class="mono"><strong>Owner</strong></td>
-            <td class="mono">OwnedSlice(T), Box(T), SlotMap(T), ArrayList, HashMap, Arena, Scope, Future(T)</td>
-            <td>Affine resource ownership. Must be moved or released via <code>deinit</code> along every control-flow and error-return path. No aliasing copies, no double-free, no leaks.</td>
-          </tr>
-          <tr>
-            <td class="mono"><strong>View</strong></td>
-            <td class="mono">*T, *const T, []T, []const T, OutSlice(T)</td>
-            <td>Second-class temporary borrows. Cannot be stored in globals, heap containers, or <code>Owner</code> structs, and cannot be reassigned through <code>var</code> bindings.</td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
+    <figure class="diagram-wrap">
+      <svg class="diagram-svg" viewBox="0 0 760 250" role="img" aria-label="3-Universe Type Wall diagram: Checked .zest module contains Value, Owner, and View universes separated by a hard wall from unchecked .zig modules">
+        <!-- Checked .zest outer box -->
+        <rect x="8" y="10" width="532" height="230" rx="6" fill="var(--bg)" stroke="var(--pass-fg)" stroke-width="1.5"/>
+        <text x="24" y="34" fill="var(--pass-fg)" font-size="13" font-weight="700">.zest / -fzest (5-pass static safety)</text>
 
-    <h3>Seven Deliberate Restrictions</h3>
-    <ol>
-      <li><strong>Disjoint universes:</strong> No <code>[*]T</code>, <code>[*c]T</code>, <code>*anyopaque</code>, <code>allowzero</code>, untagged unions, runtime function pointers, <code>**T</code>, recursive pointer cycles, or structs mixing <code>Owner</code> and <code>View</code> fields.</li>
-      <li><strong>Second-class borrows:</strong> References and slices cannot escape into heap objects or <code>Owner</code> structs; use generational <code>std.zest.SlotMap</code> / <code>Handle(T)</code> for graphs and cyclic structures.</li>
-      <li><strong>Single-source return borrow:</strong> A returned <code>View</code> must provably borrow from parameter 0 (or static literals / <code>null</code> / errors).</li>
-      <li><strong>Structured concurrency:</strong> Raw <code>std.Thread</code> is disallowed. Concurrent work uses <code>std.zest.Scope</code> or cancellation-safe <code>TaskGroup</code> / <code>Future</code> / <code>Channel</code> / <code>AsyncMutex</code>.</li>
-      <li><strong>Restricted mutable globals:</strong> Mutable module-level state is restricted to <code>std.atomic.Value</code> and <code>std.zest.Mutex(T)</code>.</li>
-      <li><strong>Strict module boundary:</strong> Checked <code>.zest</code> modules cannot call <code>extern</code>, OS/C bindings, or unchecked <code>.zig</code> user modules directly.</li>
-      <li><strong>Fail-closed AIR allowlist:</strong> Any low-level AIR operation not explicitly proven safe and allowlisted is rejected by default.</li>
-    </ol>
+        <!-- Value box -->
+        <rect x="24" y="50" width="154" height="142" rx="4" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1"/>
+        <text x="36" y="74" fill="var(--text)" font-size="13" font-weight="700">Value</text>
+        <text x="36" y="96" fill="var(--text-muted)" font-size="11">u32, f64, [N]T</text>
+        <text x="36" y="113" fill="var(--text-muted)" font-size="11">Handle(T), POD</text>
+        <line x1="36" y1="126" x2="166" y2="126" stroke="var(--border)" stroke-width="1"/>
+        <text x="36" y="146" fill="var(--text)" font-size="11">Copyable data</text>
+        <text x="36" y="163" fill="var(--text)" font-size="11">No ptrs / heap</text>
+        <text x="36" y="180" fill="var(--text)" font-size="11">Store anywhere</text>
 
-    <h2>The <code>.zest</code> vs <code>.zig</code> Boundary</h2>
-    <p>
-      Zest does not introduce an inline <code>unsafe { ... }</code> block inside safe files. Instead, the trust boundary is at the <strong>file / module level</strong>:
-    </p>
-    <ul>
-      <li><strong><code>.zest</code> files (and <code>-fzest</code> modules):</strong> Checked unconditionally by all 5 static passes. Safe for application logic, parsers, protocols, and translated C/C++ libraries.</li>
-      <li><strong>Plain <code>.zig</code> files:</strong> Compile identically to upstream Zig 0.17.1. Used for audited FFI bindings, kernel syscalls, inline assembly, and low-level runtime primitives (such as <code>std.zest.uring</code>, <code>iocp</code>, and <code>kqueue</code>).</li>
-    </ul>
-    <p>
-      When <code>-fzest</code> is active, the static exclusivity and immutability proofs feed directly into <code>ZestSSA</code>, enabling <code>noalias</code> optimization, cross-call read-only LICM, and overlap-check-free vectorization with zero runtime safety tax.
-    </p>
+        <!-- Owner box -->
+        <rect x="196" y="50" width="158" height="142" rx="4" fill="var(--surface)" stroke="var(--accent)" stroke-width="1.25"/>
+        <text x="208" y="74" fill="var(--accent)" font-size="13" font-weight="700">Owner</text>
+        <text x="208" y="96" fill="var(--text-muted)" font-size="11">OwnedSlice, Box</text>
+        <text x="208" y="113" fill="var(--text-muted)" font-size="11">SlotMap, Arena</text>
+        <line x1="208" y1="126" x2="342" y2="126" stroke="var(--border)" stroke-width="1"/>
+        <text x="208" y="146" fill="var(--text)" font-size="11">Affine resource</text>
+        <text x="208" y="163" fill="var(--text)" font-size="11">Must move/deinit</text>
+        <text x="208" y="180" fill="var(--text)" font-size="11">No alias copies</text>
 
-    <h2>Static Safety Benchmark (<code>8 / 8</code> Caught)</h2>
-    <p>
-      Measured by <code>benchmarks/run_all.zig -- --only safety</code> against <code>benchmarks/safety_showcase/</code>:
-    </p>
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>Case</th>
-            <th>Bug Class</th>
-            <th>Zig 0.17.1 (<code>ReleaseSafe</code>)</th>
-            <th>Zest (<code>-fzest</code> / <code>.zest</code>)</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td class="mono">01_use_after_free</td>
-            <td>Use after <code>deinit</code></td>
-            <td><span class="badge badge-gap">Compiles (UB)</span></td>
-            <td><span class="badge badge-pass">Compile error</span></td>
-          </tr>
-          <tr>
-            <td class="mono">02_double_free</td>
-            <td>Duplicate <code>deinit</code></td>
-            <td><span class="badge badge-gap">Compiles (UB)</span></td>
-            <td><span class="badge badge-pass">Compile error</span> (<code>double_free</code>)</td>
-          </tr>
-          <tr>
-            <td class="mono">03_memory_leak</td>
-            <td>Missing <code>deinit</code> on return</td>
-            <td><span class="badge badge-gap">Compiles (leaks)</span></td>
-            <td><span class="badge badge-pass">Compile error</span> (<code>leak</code>)</td>
-          </tr>
-          <tr>
-            <td class="mono">04_dangling_return</td>
-            <td>Returning stack reference</td>
-            <td><span class="badge badge-gap">Compiles (UB)</span></td>
-            <td><span class="badge badge-pass">Compile error</span> (<code>return_borrow</code>)</td>
-          </tr>
-          <tr>
-            <td class="mono">05_aliasing_clobber</td>
-            <td>Overlapping mutable borrows</td>
-            <td><span class="badge badge-gap">Compiles (UB)</span></td>
-            <td><span class="badge badge-pass">Compile error</span> (<code>alias_conflict</code>)</td>
-          </tr>
-          <tr>
-            <td class="mono">06_uninit_read</td>
-            <td>Reading <code>undefined</code> buffer</td>
-            <td><span class="badge badge-gap">Compiles (UB)</span></td>
-            <td><span class="badge badge-pass">Compile error</span> (<code>zest.uninit.read</code>)</td>
-          </tr>
-          <tr>
-            <td class="mono">07_data_race</td>
-            <td>Unsynchronized shared mutation</td>
-            <td><span class="badge badge-gap">Compiles (UB)</span></td>
-            <td><span class="badge badge-pass">Compile error</span> (<code>global_mut</code>)</td>
-          </tr>
-          <tr>
-            <td class="mono">08_async_leaked_future</td>
-            <td>Unawaited / uncanceled <code>Future</code></td>
-            <td><span class="badge badge-wip">N/A</span></td>
-            <td><span class="badge badge-pass">Compile error</span> (affine future)</td>
-          </tr>
-          <tr>
-            <td class="mono">09_safe_zest_counterpart</td>
-            <td>Safe Core <code>.zest</code> implementation</td>
-            <td>&mdash;</td>
-            <td><span class="badge badge-pass">Compiles &amp; passes</span></td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
+        <!-- View box -->
+        <rect x="372" y="50" width="152" height="142" rx="4" fill="var(--surface)" stroke="var(--link)" stroke-width="1.25"/>
+        <text x="384" y="74" fill="var(--link)" font-size="13" font-weight="700">View</text>
+        <text x="384" y="96" fill="var(--text-muted)" font-size="11">*T, []T, []const T</text>
+        <text x="384" y="113" fill="var(--text-muted)" font-size="11">OutSlice(T)</text>
+        <line x1="384" y1="126" x2="512" y2="126" stroke="var(--border)" stroke-width="1"/>
+        <text x="384" y="146" fill="var(--text)" font-size="11">2nd-class borrow</text>
+        <text x="384" y="163" fill="var(--text)" font-size="11">Disjoint mutably</text>
+        <text x="384" y="180" fill="var(--text)" font-size="11">Cannot escape</text>
 
-    <div class="note">
-      <strong>Scope boundary:</strong> Non-null pointer checks, optional unwraps, slice bounds, integer overflow, and active union tags remain enforced by Zig's Debug and <code>ReleaseSafe</code> runtime checks (and are elided by <code>ZestSSA</code> where statically proven safe). Deadlocks, out-of-memory aborts, application logic errors, and unchecked <code>.zig</code> FFI code are outside the static proof.
-    </div>
+        <!-- Borrow arrow Owner -> View -->
+        <line x1="354" y1="120" x2="370" y2="120" stroke="var(--text-muted)" stroke-width="1.25"/>
+        <polygon points="370,120 364,116 364,124" fill="var(--text-muted)"/>
+
+        <!-- Footer rule inside .zest -->
+        <text x="24" y="220" fill="var(--text-muted)" font-size="11">No Owner+View mixing &middot; Borrow exclusivity feeds ZestSSA noalias directly</text>
+
+        <!-- Hard file-level boundary wall -->
+        <line x1="560" y1="14" x2="560" y2="236" stroke="var(--border-strong)" stroke-width="2" stroke-dasharray="5 4"/>
+
+        <!-- Unchecked .zig box -->
+        <rect x="578" y="10" width="174" height="230" rx="6" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1.25"/>
+        <text x="594" y="34" fill="var(--text)" font-size="13" font-weight="700">.zig (unchecked)</text>
+        <text x="594" y="64" fill="var(--text-muted)" font-size="11">Identical to</text>
+        <text x="594" y="81" fill="var(--text-muted)" font-size="11">Zig 0.17.1</text>
+        <line x1="594" y1="98" x2="736" y2="98" stroke="var(--border)" stroke-width="1"/>
+        <text x="594" y="120" fill="var(--text)" font-size="11">&bull; Audited FFI / C</text>
+        <text x="594" y="140" fill="var(--text)" font-size="11">&bull; Syscalls / asm</text>
+        <text x="594" y="160" fill="var(--text)" font-size="11">&bull; uring / iocp</text>
+        <text x="594" y="180" fill="var(--text)" font-size="11">&bull; kqueue runtime</text>
+        <text x="594" y="220" fill="var(--text-muted)" font-size="11">No inline unsafe{}</text>
+      </svg>
+      <figcaption class="diagram-caption">
+        Graphs and cyclic structures stay in <code>Owner</code> + <code>Value</code> via generational <code>std.zest.SlotMap</code> handles instead of raw pointers.
+      </figcaption>
+    </figure>
 
     <h2 id="slotmap-demo-heading">Live Core <code>.zest</code> WASM: <code>SlotMap</code> ABA Immunity</h2>
     <p>
-      Because Core <code>.zest</code> forbids storing borrows in heap graphs, cyclic and dynamic structures use generational <code>std.zest.SlotMap</code> handles. Each 32-bit <code>Handle</code> packs <code>(gen: u12 &lt;&lt; 20) | index: u20</code> (<code>gen == 0</code> reserved as invalid; slots reaching <code>gen = 4095</code> retire permanently). The interactive 16-slot table below runs <a href="wasm/zest_demo.zest"><code>zest_demo.zest</code></a> compiled to <code>wasm32-freestanding</code>.
+      Each 32-bit <code>Handle</code> packs <code>(gen: u12 &lt;&lt; 20) | idx: u20</code> (<code>gen == 0</code> reserved invalid; slots hitting <code>gen = 4095</code> retire permanently). Tap below to run <a href="wasm/zest_demo.zest"><code>zest_demo.zest</code></a> live in <code>wasm32-freestanding</code>.
     </p>
 
     <section class="demo-panel" id="slotmap-demo" aria-labelledby="slotmap-demo-heading">
@@ -187,66 +123,146 @@
       <noscript><p class="demo-status">Enable JavaScript to run the live Core <code>.zest</code> WebAssembly demo. Source: <a href="wasm/zest_demo.zest"><code>wasm/zest_demo.zest</code></a>.</p></noscript>
     </section>
 
-    <h2>Lean 4 Formal Verification (<code>proofs/lean4/</code>)</h2>
+    <h2>Static Safety Benchmark &amp; Rules</h2>
     <p>
-      Core safety invariants, data structures, and <code>ZestSSA</code> optimization soundness are mechanized in Lean 4 under <code>proofs/lean4/ZestProofs/</code>. Every theorem compiles with <strong>zero <code>sorry</code>s</strong>.
+      <code>benchmarks/run_all.zig -- --only safety</code> catches <strong>8 / 8</strong> memory, aliasing, uninit, race, and async-leak bugs at compile time (0 / 7 in Zig <code>ReleaseSafe</code>), while <code>09_safe_zest_counterpart</code> compiles and passes.
     </p>
 
-    <div class="metrics">
-      <div class="metric">
-        <span class="metric-val">50</span>
-        <span class="metric-label">Machine-checked Lean 4 theorems</span>
+    <details class="disclosure">
+      <summary>8 / 8 Static Safety Benchmark Table (<code>benchmarks/safety_showcase/</code>)</summary>
+      <div class="disclosure-body">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Case</th>
+                <th>Zig 0.17.1 (<code>ReleaseSafe</code>)</th>
+                <th>Zest (<code>-fzest</code>)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td class="mono">01_use_after_free</td>
+                <td><span class="badge badge-gap">Compiles (UB)</span></td>
+                <td><span class="badge badge-pass">Compile error</span></td>
+              </tr>
+              <tr>
+                <td class="mono">02_double_free</td>
+                <td><span class="badge badge-gap">Compiles (UB)</span></td>
+                <td><span class="badge badge-pass">Compile error</span> (<code>double_free</code>)</td>
+              </tr>
+              <tr>
+                <td class="mono">03_memory_leak</td>
+                <td><span class="badge badge-gap">Compiles (leaks)</span></td>
+                <td><span class="badge badge-pass">Compile error</span> (<code>leak</code>)</td>
+              </tr>
+              <tr>
+                <td class="mono">04_dangling_return</td>
+                <td><span class="badge badge-gap">Compiles (UB)</span></td>
+                <td><span class="badge badge-pass">Compile error</span> (<code>return_borrow</code>)</td>
+              </tr>
+              <tr>
+                <td class="mono">05_aliasing_clobber</td>
+                <td><span class="badge badge-gap">Compiles (UB)</span></td>
+                <td><span class="badge badge-pass">Compile error</span> (<code>alias_conflict</code>)</td>
+              </tr>
+              <tr>
+                <td class="mono">06_uninit_read</td>
+                <td><span class="badge badge-gap">Compiles (UB)</span></td>
+                <td><span class="badge badge-pass">Compile error</span> (<code>zest.uninit.read</code>)</td>
+              </tr>
+              <tr>
+                <td class="mono">07_data_race</td>
+                <td><span class="badge badge-gap">Compiles (UB)</span></td>
+                <td><span class="badge badge-pass">Compile error</span> (<code>global_mut</code>)</td>
+              </tr>
+              <tr>
+                <td class="mono">08_async_leaked_future</td>
+                <td><span class="badge badge-wip">N/A</span></td>
+                <td><span class="badge badge-pass">Compile error</span> (affine future)</td>
+              </tr>
+              <tr>
+                <td class="mono">09_safe_zest_counterpart</td>
+                <td>&mdash;</td>
+                <td><span class="badge badge-pass">Compiles &amp; passes</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
       </div>
-      <div class="metric">
-        <span class="metric-val">0</span>
-        <span class="metric-label"><code>sorry</code> placeholders</span>
-      </div>
-      <div class="metric">
-        <span class="metric-val">233 / 233</span>
-        <span class="metric-label">Differential <code>ZestSSA</code> cases verified</span>
-      </div>
-      <div class="metric">
-        <span class="metric-val">BLAKE3</span>
-        <span class="metric-label"><code>zest_verify</code> cryptographic receipts</span>
-      </div>
-    </div>
+    </details>
 
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>Lean 4 Module</th>
-            <th>Scope</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td class="mono">CoreSafety.lean</td>
-            <td>3-universe type wall (<code>Value</code> / <code>Owner</code> / <code>View</code>), affine linearity, borrow exclusivity, and non-escaping return soundness.</td>
-          </tr>
-          <tr>
-            <td class="mono">SlotMap.lean</td>
-            <td>Generational handle safety and zero-ABA slot retirement invariants for <code>std.zest.SlotMap</code>.</td>
-          </tr>
-          <tr>
-            <td class="mono">UringSched.lean</td>
-            <td>Structured fiber scheduler progress and cancellation safety invariants.</td>
-          </tr>
-          <tr>
-            <td class="mono">SsaIr.lean &amp; SsaValidation.lean</td>
-            <td><code>ZestSSA</code> IR operational semantics and translation-validation checks.</td>
-          </tr>
-          <tr>
-            <td class="mono">ZestSSA.lean</td>
-            <td>Algebraic, bit-level, and CFG optimization equivalence theorems.</td>
-          </tr>
-          <tr>
-            <td class="mono">Generated.lean &amp; GeneratedProofs.lean</td>
-            <td>Machine-generated proof obligations exported from the compiler and sealed with <code>zest_verify</code> BLAKE3 receipts.</td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
+    <details class="disclosure">
+      <summary>Seven Deliberate Restrictions &amp; Scope Boundary</summary>
+      <div class="disclosure-body">
+        <ol>
+          <li><strong>Disjoint universes:</strong> No <code>[*]T</code>, <code>[*c]T</code>, <code>*anyopaque</code>, <code>allowzero</code>, untagged unions, runtime fn pointers, <code>**T</code>, or structs mixing <code>Owner</code> and <code>View</code>.</li>
+          <li><strong>Second-class borrows:</strong> Views cannot escape into globals, heap containers, or <code>Owner</code> structs.</li>
+          <li><strong>Single-source return borrow:</strong> A returned <code>View</code> must borrow from parameter 0 (or static literals / <code>null</code> / errors).</li>
+          <li><strong>Structured concurrency:</strong> Raw <code>std.Thread</code> is disallowed; use <code>std.zest.Scope</code> or <code>TaskGroup</code> / <code>Future</code> / <code>Channel</code>.</li>
+          <li><strong>Restricted mutable globals:</strong> Only <code>std.atomic.Value</code> and <code>std.zest.Mutex(T)</code>.</li>
+          <li><strong>Strict module boundary:</strong> Checked <code>.zest</code> cannot call <code>extern</code>, C bindings, or unchecked <code>.zig</code> directly.</li>
+          <li><strong>Fail-closed AIR allowlist:</strong> Any AIR op not explicitly proven safe is rejected by default.</li>
+        </ol>
+        <div class="note">
+          <strong>Scope boundary:</strong> Null/bounds/overflow/union-tag checks remain Zig Debug &amp; <code>ReleaseSafe</code> runtime checks (elided by <code>ZestSSA</code> when proven). Deadlocks, OOM aborts, logic bugs, and unchecked <code>.zig</code> FFI are outside the static proof.
+        </div>
+      </div>
+    </details>
+
+    <h2>Lean 4 Formal Verification (<code>proofs/lean4/</code>)</h2>
+    <p>
+      Core safety invariants, <code>SlotMap</code>, fiber scheduling, and <code>ZestSSA</code> optimization soundness are mechanized in Lean 4 with zero <code>sorry</code>s.
+    </p>
+
+    <ul class="stat-chips" aria-label="Lean 4 verification metrics">
+      <li class="stat-chip"><strong>50</strong><span>Lean 4 theorems</span></li>
+      <li class="stat-chip"><strong>0</strong><span><code>sorry</code>s</span></li>
+      <li class="stat-chip"><strong>233 / 233</strong><span>ZestSSA diff cases</span></li>
+      <li class="stat-chip"><strong>BLAKE3</strong><span><code>zest_verify</code> receipts</span></li>
+    </ul>
+
+    <details class="disclosure" style="margin-top: 1rem;">
+      <summary>Lean 4 Proof Modules (6 files in <code>proofs/lean4/ZestProofs/</code>)</summary>
+      <div class="disclosure-body">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Module</th>
+                <th>Scope</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td class="mono">CoreSafety.lean</td>
+                <td>3-universe type wall, affine linearity, borrow exclusivity, non-escaping return soundness.</td>
+              </tr>
+              <tr>
+                <td class="mono">SlotMap.lean</td>
+                <td>Generational handle safety and zero-ABA slot retirement invariants.</td>
+              </tr>
+              <tr>
+                <td class="mono">UringSched.lean</td>
+                <td>Structured fiber scheduler progress and cancellation safety invariants.</td>
+              </tr>
+              <tr>
+                <td class="mono">SsaIr.lean &amp; SsaValidation.lean</td>
+                <td><code>ZestSSA</code> IR operational semantics and translation-validation checks.</td>
+              </tr>
+              <tr>
+                <td class="mono">ZestSSA.lean</td>
+                <td>Algebraic, bit-level, and CFG optimization equivalence theorems.</td>
+              </tr>
+              <tr>
+                <td class="mono">Generated.lean &amp; GeneratedProofs.lean</td>
+                <td>Compiler-exported proof obligations sealed with <code>zest_verify</code> BLAKE3 receipts.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </details>
   </main>
 
   <footer class="site-footer">
