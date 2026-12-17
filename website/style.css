@@ -240,11 +240,11 @@ a:hover {
   border-color: var(--border-strong);
 }
 
-/* Hero (index.html) with subtle WebGL2 Voronoi Parallax Field */
+/* Shared Page Hero Band (all 5 pages) */
 .hero {
   position: relative;
   overflow: hidden;
-  padding: 3.25rem 0 3rem;
+  padding: 2.75rem 0 2.5rem;
   border-bottom: 1px solid var(--border);
   background: var(--bg);
 }
@@ -256,18 +256,22 @@ a:hover {
 
 .hero h1 {
   margin: 0 0 0.75rem;
-  font-size: clamp(2.25rem, 5vw, 3rem);
-  line-height: 1.1;
+  font-size: clamp(2rem, 4.8vw, 2.75rem);
+  line-height: 1.12;
   letter-spacing: -0.025em;
   text-wrap: balance;
 }
 
 .hero .lead {
-  font-size: 1.125rem;
+  font-size: 1.08rem;
   line-height: 1.55;
-  max-width: 58ch;
-  margin: 0 0 1.5rem;
+  max-width: 62ch;
+  margin: 0;
   color: var(--text);
+}
+
+.hero .lead + .hero-actions {
+  margin-top: 1.5rem;
 }
 
 .hero-actions {
@@ -387,6 +391,7 @@ h2 {
   border-bottom: 1px solid var(--border);
 }
 
+main > h2:first-child,
 .page-section > h2:first-child {
   margin-top: 0;
 }

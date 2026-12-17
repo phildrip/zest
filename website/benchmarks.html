@@ -27,12 +27,16 @@
     </div>
   </header>
 
-  <main class="container">
-    <h1>Benchmarks</h1>
-    <p class="lead">
-      Measured with our in-repo harnesses on a Ryzen 7 5700G (Linux <code>x86_64</code>, <code>-mcpu=native</code>) against upstream Zig <code>0.17.1</code> (LLVM), with bit-exact output checksums on every run.
-    </p>
+  <section class="hero" aria-label="Introduction">
+    <div class="container hero-inner">
+      <h1>Benchmarks</h1>
+      <p class="lead">
+        Measured with our in-repo harnesses on a Ryzen 7 5700G (Linux <code>x86_64</code>, <code>-mcpu=native</code>) against upstream Zig <code>0.17.1</code> (LLVM), with bit-exact output checksums on every run.
+      </p>
+    </div>
+  </section>
 
+  <main class="container">
     <h2 id="wasm-bench-heading">Try It Live: Zest Running in WebAssembly</h2>
     <p>
       Runs <a href="wasm/zest_demo.zest"><code>zest_demo.zest</code></a> &mdash; checked with <code>-fzest</code> and compiled to an 8.7 KB <code>wasm32-freestanding</code> binary &mdash; directly in your browser.

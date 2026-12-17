@@ -27,12 +27,16 @@
     </div>
   </header>
 
-  <main class="container">
-    <h1>Changes vs Zig 0.17.1 &amp; Roadmap</h1>
-    <p class="lead">
-      Zest is an independent fork of Zig <code>0.17.1</code> (respecting upstream's policy against AI-assisted contributions). It keeps <code>builtin.zig_version == 0.17.1</code> so existing Zig packages and ZLS work out of the box.
-    </p>
+  <section class="hero" aria-label="Introduction">
+    <div class="container hero-inner">
+      <h1>Changes vs Zig 0.17.1 &amp; Roadmap</h1>
+      <p class="lead">
+        Zest is an independent fork of Zig <code>0.17.1</code> (respecting upstream's policy against AI-assisted contributions). It keeps <code>builtin.zig_version == 0.17.1</code> so existing Zig packages and ZLS work out of the box.
+      </p>
+    </div>
+  </section>
 
+  <main class="container">
     <h2>What Changed From Zig 0.17.1</h2>
     <p>
       Zest adds compile-time memory safety (<code>-fzest</code>), our own zero-LLVM compiler backend (<code>ZestSSA</code>), the <code>std.zest</code> standard library, 50 Lean 4 proofs, the Winnow C/C++20 translator, and cleaner shared-library exports (<code>111 &rarr; 14</code> exported symbols).

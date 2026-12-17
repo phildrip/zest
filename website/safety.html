@@ -27,12 +27,16 @@
     </div>
   </header>
 
-  <main class="container">
-    <h1>Compile-Time Safety &amp; Formal Proofs</h1>
-    <p class="lead">
-      Files ending in <code>.zest</code> (or built with <code>-fzest</code>) catch memory bugs, overlapping mutable borrows, uninitialized reads, and data races at compile time &mdash; with no garbage collector and no lifetime annotations.
-    </p>
+  <section class="hero" aria-label="Introduction">
+    <div class="container hero-inner">
+      <h1>Compile-Time Safety &amp; Formal Proofs</h1>
+      <p class="lead">
+        Files ending in <code>.zest</code> (or built with <code>-fzest</code>) catch memory bugs, overlapping mutable borrows, uninitialized reads, and data races at compile time &mdash; with no garbage collector and no lifetime annotations.
+      </p>
+    </div>
+  </section>
 
+  <main class="container">
     <h2>Memory Safety Without Lifetime Annotations</h2>
     <p>
       Zest splits every type into three simple categories: plain values, owned memory, and temporary borrows. Because those categories stay separate, the compiler proves safety locally without lifetime syntax. Regular <code>.zig</code> files stay unchecked behind a strict per-file boundary.
