@@ -24,6 +24,9 @@ pub const SimIo = @import("zest/sim_io.zig").SimIo;
 /// Native M:N Linux `io_uring` async runtime with Core `.zest` scheduler and `PBUF_RING`.
 pub const Uring = @import("zest/uring.zig").Uring;
 
+/// Zero-privilege Go-style CPU (`SIGPROF`) and heap/allocator profiler emitting `.pb.gz` profiles.
+pub const pprof = @import("zest/pprof.zig");
+
 /// A generational handle referencing a slot inside `Pool(T, capacity)`.
 ///
 /// Parameterizing by both `T` and `capacity` isolates handle types across pools
@@ -3608,6 +3611,7 @@ test {
     _ = @import("zest/arena_test.zig");
     _ = @import("zest/slot_map.zest");
     _ = @import("zest/slot_map_test.zig");
+    _ = @import("zest/pprof_test.zig");
     if (builtin.os.tag == .linux) {
         _ = @import("zest/uring_test.zig");
     }
