@@ -135,7 +135,7 @@
         </div>
         <h3>Mixed-Load HTTP/1.1 (<code>C = 2048</code>, 90% fast / 9% medium / 1% heavy)</h3>
         <p class="muted">
-          Deterministic per-connection mix (<code>--mix 90:64,9:2000,1:200000</code>): 90% trivial requests, 9% medium work, and 1% heavy CPU spikes (~300&nbsp;&micro;s) that test scheduler fairness and head-of-line tail latency. All 5 runtimes verify bit-exact checksums across all 3 tiers with 0 errors. At <code>C = 2048</code>, Rust <code>tokio</code> edges out raw throughput (+5.5%), while Zest's <code>std.zest.Uring</code> delivers the lowest p99 (2.2&times; lower than <code>tokio</code>) and p99.9 (2.6&times; lower) of all five runtimes. At <code>C = 64</code> and <code>C = 512</code>, Zest leads in both throughput (<code>270.1k</code> / <code>267.0k req/s</code>) and tail latency.
+          Deterministic per-connection mix (<code>--mix 90:64,9:2000,1:200000</code>): 90% trivial requests, 9% medium work, and 1% heavy CPU spikes (~300&nbsp;&micro;s). Every response is verified bit-for-bit across all three tiers with 0 errors. At <code>C = 64</code> and <code>C = 512</code>, Zest leads in both throughput (<code>270.1k</code> / <code>267.0k req/s</code>) and tail latency. At <code>C = 2048</code>, the numbers reflect a scheduler trade-off: Rust <code>tokio</code>'s LIFO slot keeps reusing hot connections in cache for 5.5% higher throughput, which leaves queued connections waiting longer (<code>32.5 ms</code> p99, <code>46.6 ms</code> p99.9). Zest's <code>io_uring</code> ring drains completions in FIFO order, giving the lowest p99 (<code>14.6 ms</code>) and p99.9 (<code>17.9 ms</code>) of the five runtimes.
         </p>
         <div class="table-wrap">
           <table>
