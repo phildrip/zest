@@ -649,6 +649,9 @@ pub const SwitchAction = struct {
         group_await: usize,
         group_cancel: usize,
         futex_wait: FutexWaitArgs,
+        /// Tagged `RecvStream` address (`align(8)`): bit 0 = `cancelable`.
+        multishot_wait: usize,
+        migrate_worker: u16,
         destroy: void,
         exit: void,
     };
@@ -901,6 +904,7 @@ pub const CqeUserdata = struct {
     pub const tag_fiber_io: u2 = 0;
     pub const tag_fiber_cancel: u2 = 1;
     pub const tag_fiber_pbuf: u2 = 2;
+    pub const tag_multishot: u2 = 3;
 
     pub const Decoded = union(enum) {
         unused,
@@ -912,6 +916,7 @@ pub const CqeUserdata = struct {
         fiber_io: FiberId,
         fiber_cancel: FiberId,
         fiber_pbuf: FiberId,
+        multishot_recv: usize,
     };
 
     /// Encodes a normal fiber I/O completion `user_data`.
@@ -932,6 +937,14 @@ pub const CqeUserdata = struct {
         return (@as(u64, id.toU32()) << 2) | tag_fiber_pbuf;
     }
 
+    /// Encodes a multishot `RECV` completion `user_data` targeting an 8-byte-aligned
+    /// `RecvStream` address (`addr >= 16` and `addr & 7 == 0`).
+    pub fn encodeMultishotRecv(rx_addr: usize) u64 {
+        assert(rx_addr >= 16);
+        assert((rx_addr & 0b111) == 0);
+        return @as(u64, rx_addr) | tag_multishot;
+    }
+
     /// Decodes a raw CQE `user_data` word into a strongly typed `Decoded` event.
     pub fn decode(raw: u64) Decoded {
         switch (raw) {
@@ -943,13 +956,17 @@ pub const CqeUserdata = struct {
             exit => return .exit,
             else => {
                 const tag: u2 = @truncate(raw & 0b11);
+                if (tag == tag_multishot) {
+                    const addr: usize = @intCast(raw & ~@as(u64, 0b111));
+                    return .{ .multishot_recv = addr };
+                }
                 const id = FiberId.fromU32(@truncate(raw >> 2));
                 assert(id.isValid());
                 return switch (tag) {
                     tag_fiber_io => .{ .fiber_io = id },
                     tag_fiber_cancel => .{ .fiber_cancel = id },
                     tag_fiber_pbuf => .{ .fiber_pbuf = id },
-                    3 => .unused,
+                    tag_multishot => unreachable,
                 };
             },
         }
@@ -999,6 +1016,15 @@ test "uring_sched: FiberId bit packing, generation wrap, and CqeUserdata disjoin
         else => return error.TestFailed,
     }
     try expectTrue(CqeUserdata.decode(CqeUserdata.exit) == .exit);
+
+    // Multishot recv tag (tag 3) on 8-byte-aligned addresses.
+    const rx_addr: usize = 0x7FFF_1234_5678_0000;
+    const ms_recv_ud = CqeUserdata.encodeMultishotRecv(rx_addr);
+    try expectTrue(ms_recv_ud >= 16);
+    switch (CqeUserdata.decode(ms_recv_ud)) {
+        .multishot_recv => |a| try expectTrue(a == rx_addr),
+        else => return error.TestFailed,
+    }
 }
 
 test "uring_sched: StackClass budget selection matches stack_budget.zig" {

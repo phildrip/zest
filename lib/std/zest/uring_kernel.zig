@@ -121,6 +121,11 @@ pub const FiberSlot = struct {
     /// Atomic mirror of `meta.gen` updated with `.release` on alloc/free so
     /// cross-thread `.fiber_cancel` CQEs check generation without a data race.
     atomic_gen: std.atomic.Value(u32) = .init(1),
+    /// Encoded `CqeUserdata.encodeMultishotRecv(rx_addr)` while this fiber is
+    /// cancelably parked inside `RecvStream.nextRaw()` (`0` otherwise), so
+    /// `requestCancel` / `.fiber_cancel` can cancel the armed multishot SQE
+    /// purely by kernel `user_data` lookup without dereferencing stack memory.
+    multishot_rx_ud: std.atomic.Value(u64) = .init(0),
     meta: sched.FiberSlotMeta = .{},
 
     /// Returns the exclusive upper byte address (`base + size`) of this fiber's
@@ -731,6 +736,7 @@ pub const KernelOptions = struct {
     guard_pages: bool = (builtin.mode == .debug),
     enable_pbuf_ring: bool = true,
     force_non_incremental_pbuf: bool = false,
+    eager_workers: bool = false,
 };
 
 /// Runtime observability snapshot.
@@ -774,6 +780,7 @@ pub const Kernel = struct {
 
     active_fibers: std.atomic.Value(u64),
     total_spawns: std.atomic.Value(u64),
+    next_multishot_worker: std.atomic.Value(u32),
     prev_tls_self: ?*Worker,
 
     /// Fully defined, zero-initialized placeholder for Core `.zest` `Uring.uninit`.
@@ -799,6 +806,7 @@ pub const Kernel = struct {
         .futex_buckets = @splat(.{}),
         .active_fibers = .init(0),
         .total_spawns = .init(0),
+        .next_multishot_worker = .init(0),
         .prev_tls_self = null,
     };
 
@@ -847,21 +855,36 @@ pub const Kernel = struct {
     /// recursion bloat on small fiber stacks in Debug builds).
     fn initRing(entries: u16, base_flags: u32, wq_fd: ?u32) !IoUring {
         var params: linux.io_uring_params = undefined;
+        // Prefer Linux 6.1+ `DEFER_TASKRUN | SINGLE_ISSUER | TASKRUN_FLAG` (zero
+        // IPIs / zero task_work on unrelated syscalls), falling back to
+        // `COOP_TASKRUN` on Linux 5.19–6.0 and plain rings on older kernels.
+        const defer_flags = (base_flags & ~@as(u32, linux.IORING_SETUP_COOP_TASKRUN)) |
+            linux.IORING_SETUP_DEFER_TASKRUN |
+            linux.IORING_SETUP_SINGLE_ISSUER |
+            linux.IORING_SETUP_TASKRUN_FLAG;
         @memset(std.mem.asBytes(&params), 0);
-        params.flags = base_flags | linux.IORING_SETUP_TASKRUN_FLAG;
+        params.flags = defer_flags;
         params.wq_fd = wq_fd orelse 0;
-        return IoUring.init_params(entries, &params) catch |err| switch (err) {
+        return IoUring.init_params(entries, &params) catch |err0| switch (err0) {
             error.SystemOutdated, error.ArgumentsInvalid => {
                 @memset(std.mem.asBytes(&params), 0);
-                params.flags = base_flags;
+                params.flags = base_flags | linux.IORING_SETUP_TASKRUN_FLAG;
                 params.wq_fd = wq_fd orelse 0;
-                return IoUring.init_params(entries, &params) catch |err2| switch (err2) {
+                return IoUring.init_params(entries, &params) catch |err| switch (err) {
                     error.SystemOutdated, error.ArgumentsInvalid => {
-                        const stripped = base_flags & ~@as(u32, linux.IORING_SETUP_COOP_TASKRUN | linux.IORING_SETUP_SINGLE_ISSUER);
                         @memset(std.mem.asBytes(&params), 0);
-                        params.flags = stripped;
+                        params.flags = base_flags;
                         params.wq_fd = wq_fd orelse 0;
-                        return IoUring.init_params(entries, &params);
+                        return IoUring.init_params(entries, &params) catch |err2| switch (err2) {
+                            error.SystemOutdated, error.ArgumentsInvalid => {
+                                const stripped = base_flags & ~@as(u32, linux.IORING_SETUP_COOP_TASKRUN | linux.IORING_SETUP_SINGLE_ISSUER);
+                                @memset(std.mem.asBytes(&params), 0);
+                                params.flags = stripped;
+                                params.wq_fd = wq_fd orelse 0;
+                                return IoUring.init_params(entries, &params);
+                            },
+                            else => |e| return e,
+                        };
                     },
                     else => |e| return e,
                 };
@@ -905,6 +928,7 @@ pub const Kernel = struct {
             .futex_buckets = @splat(.{}),
             .active_fibers = .init(0),
             .total_spawns = .init(0),
+            .next_multishot_worker = .init(0),
             .prev_tls_self = Worker.tls_self,
         };
 
@@ -947,6 +971,20 @@ pub const Kernel = struct {
         w0.idle_search_index = 1;
         w0.steal_ready_search_index = 1;
         Worker.tls_self = w0;
+
+        if (options.eager_workers and max_workers > 1) {
+            var idx: u32 = 1;
+            while (idx < max_workers) : (idx += 1) {
+                if (!self.trySpawnWorker(.invalid)) break;
+            }
+            const spawned = self.active_workers.load(.acquire);
+            var w_i: u32 = 1;
+            while (w_i < spawned) : (w_i += 1) {
+                while (!self.workers[w_i].ring_enabled.load(.acquire)) {
+                    std.atomic.spinLoopHint();
+                }
+            }
+        }
     }
 
     fn initWorkerFields(w: *Worker, idx: u16) void {
@@ -1054,6 +1092,7 @@ pub const Kernel = struct {
         const slot = self.slab.slotPtr(idx);
         slot.cancel_status.store(sched.CancelStatusWord.unrequested, .monotonic);
         slot.awaiter.store(sched.FiberId.invalid.toU32(), .monotonic);
+        slot.multishot_rx_ud.store(0, .monotonic);
         const id = slot.meta.markAllocated(@intCast(idx), class);
         slot.atomic_gen.store(slot.meta.gen, .release);
         _ = self.active_fibers.fetchAdd(1, .monotonic);
@@ -1355,8 +1394,12 @@ pub const Kernel = struct {
         }
 
         if (action.kind != .none) {
-            @branchHint(.unlikely);
-            self.handlePendingAction(worker, action);
+            if (action.kind == .multishot_wait) {
+                self.handleMultishotWait(worker, action.old_id, action.kind.multishot_wait);
+            } else {
+                @branchHint(.unlikely);
+                self.handlePendingAction(worker, action);
+            }
         }
         if (worker.needs_wakeup_submit) {
             @branchHint(.unlikely);
@@ -1414,6 +1457,38 @@ pub const Kernel = struct {
                 }
             },
             .futex_wait => |wait| self.handleFutexWait(worker, action.old_id, wait),
+            .multishot_wait => |wait| self.handleMultishotWait(worker, action.old_id, wait),
+            .migrate_worker => |target_idx| {
+                const id = action.old_id;
+                const target = &self.workers[target_idx];
+                self.slab.slotPtr(id.index()).meta.state = .ready;
+                const prev_raw = target.runnext.swap(id.toU32(), .seq_cst);
+                if (prev_raw != 0) {
+                    worker.pushLocal(self, sched.FiberId.fromU32(prev_raw));
+                }
+                if (target.parked.load(.seq_cst) and
+                    target.parked.cmpxchgStrong(true, false, .acq_rel, .monotonic) == null)
+                {
+                    _ = self.parked_threads.fetchSub(1, .seq_cst);
+                    worker.enqueue().* = .{
+                        .opcode = .MSG_RING,
+                        .flags = linux.IOSQE_CQE_SKIP_SUCCESS,
+                        .ioprio = 0,
+                        .fd = target.io_uring.fd,
+                        .off = sched.CqeUserdata.wakeup,
+                        .addr = @backingInt(linux.IORING_MSG_RING_COMMAND.DATA),
+                        .len = 0,
+                        .rw_flags = 0,
+                        .user_data = sched.CqeUserdata.wakeup,
+                        .buf_index = 0,
+                        .personality = 0,
+                        .splice_fd_in = 0,
+                        .addr3 = 0,
+                        .resv = 0,
+                    };
+                    worker.submitCold();
+                }
+            },
             .destroy => self.destroyFiber(worker, action.old_id),
             .exit => self.handleExit(worker),
         }
@@ -1605,7 +1680,9 @@ pub const Kernel = struct {
         }
         const nw = &self.workers[new_idx];
         initWorkerFields(nw, @intCast(new_idx));
-        nw.runnext.store(first.toU32(), .monotonic);
+        if (first.isValid()) {
+            nw.runnext.store(first.toU32(), .monotonic);
+        }
         nw.io_uring = initRing(
             @as(u16, 1) << self.log2_ring_entries,
             linux.IORING_SETUP_ATTACH_WQ |
@@ -1828,6 +1905,25 @@ pub const Kernel = struct {
                                 .addr3 = 0,
                                 .resv = 0,
                             };
+                            const rx_ud = slot.multishot_rx_ud.load(.acquire);
+                            if (rx_ud != 0) {
+                                worker.enqueue().* = .{
+                                    .opcode = .ASYNC_CANCEL,
+                                    .flags = linux.IOSQE_CQE_SKIP_SUCCESS,
+                                    .ioprio = 0,
+                                    .fd = 0,
+                                    .off = 0,
+                                    .addr = rx_ud,
+                                    .len = 0,
+                                    .rw_flags = 0,
+                                    .user_data = sched.CqeUserdata.wakeup,
+                                    .buf_index = 0,
+                                    .personality = 0,
+                                    .splice_fd_in = 0,
+                                    .addr3 = 0,
+                                    .resv = 0,
+                                };
+                            }
                             res.needs_submit = true;
                         }
                     }
@@ -1847,6 +1943,9 @@ pub const Kernel = struct {
                     self.recordPbufCqe(worker, slot, cqe);
                     slot.meta.state = .ready;
                     self.recordReapedFiber(worker, ready_id, res, allow_direct_first, allow_local_fifo, parked_snapshot);
+                },
+                .multishot_recv => |rx_addr| {
+                    self.handleMultishotRecvCqe(worker, rx_addr, cqe, res, allow_direct_first, allow_local_fifo, parked_snapshot);
                 },
             }
         }
@@ -2178,6 +2277,25 @@ pub const Kernel = struct {
                 .addr3 = 0,
                 .resv = 0,
             };
+            const rx_ud = slot.multishot_rx_ud.load(.acquire);
+            if (rx_ud != 0) {
+                worker.enqueue().* = .{
+                    .opcode = .ASYNC_CANCEL,
+                    .flags = linux.IOSQE_CQE_SKIP_SUCCESS,
+                    .ioprio = 0,
+                    .fd = 0,
+                    .off = 0,
+                    .addr = rx_ud,
+                    .len = 0,
+                    .rw_flags = 0,
+                    .user_data = sched.CqeUserdata.wakeup,
+                    .buf_index = 0,
+                    .personality = 0,
+                    .splice_fd_in = 0,
+                    .addr3 = 0,
+                    .resv = 0,
+                };
+            }
         } else {
             worker.enqueue().* = .{
                 .opcode = .MSG_RING,
@@ -2766,6 +2884,520 @@ pub const Kernel = struct {
         fallback_buf: ?[]u8,
     };
 
+    /// Compact 12-byte completion entry buffered inside `RecvStream` when a
+    /// persistent `IORING_RECV_MULTISHOT` CQE arrives.
+    pub const RecvStreamEntry = struct {
+        res: i32 = 0,
+        bid: u16 = 0,
+        offset: u16 = 0,
+        owner_worker: u16 = 0,
+        /// Packed bits: bit 0 = `has_buffer`, bit 1 = `has_more_buf`, bits 2..3 = `PbufMode`.
+        meta_flags: u8 = 0,
+        _pad: u8 = 0,
+
+        inline fn makeBuffer(
+            len: u16,
+            bid: u16,
+            offset: u16,
+            owner_worker: u16,
+            mode: sched.PbufMode,
+            has_more_buf: bool,
+        ) RecvStreamEntry {
+            const mf: u8 = 1 |
+                (@as(u8, @intFromBool(has_more_buf)) << 1) |
+                (@as(u8, @backingInt(mode)) << 2);
+            return .{
+                .res = len,
+                .bid = bid,
+                .offset = offset,
+                .owner_worker = owner_worker,
+                .meta_flags = mf,
+            };
+        }
+
+        inline fn makeStatus(res: i32, owner_worker: u16, mode: sched.PbufMode) RecvStreamEntry {
+            return .{
+                .res = res,
+                .owner_worker = owner_worker,
+                .meta_flags = @as(u8, @backingInt(mode)) << 2,
+            };
+        }
+
+        inline fn hasBuffer(self: RecvStreamEntry) bool {
+            return (self.meta_flags & 1) != 0;
+        }
+
+        inline fn hasMoreBuf(self: RecvStreamEntry) bool {
+            return (self.meta_flags & 2) != 0;
+        }
+
+        inline fn pbufMode(self: RecvStreamEntry) sched.PbufMode {
+            return @enumFromInt(@as(u8, self.meta_flags >> 2));
+        }
+    };
+
+    const RecvStreamOverflow = struct {
+        mutex: OsMutex = .init,
+        head: usize = 0,
+        items: std.ArrayListUnmanaged(RecvStreamEntry) = .empty,
+    };
+
+    /// Persistent `IORING_RECV_MULTISHOT` receive stream backed by a worker's
+    /// `IORING_REGISTER_PBUF_RING`.
+    ///
+    /// Why: Eliminates per-request `IORING_OP_RECV` SQE submission, `CancelRegion`
+    /// atomic churn, and kernel poll re-arming by keeping a single multishot RECV
+    /// armed across the lifetime of a socket connection until `!IORING_CQE_F_MORE`.
+    /// Compact 64-byte layout fits in a single cache line and keeps 8 KiB
+    /// connection fiber stacks strictly within 1 OS page (4 KiB RSS).
+    ///
+    /// Pinning invariant: Once `nextRaw()` arms the multishot SQE, `RecvStream`
+    /// MUST stay at a stable memory address until `deinit()` returns (which
+    /// cancels any armed SQE and waits for the terminal `!IORING_CQE_F_MORE` CQE).
+    pub const RecvStream = struct {
+        const ring_cap: u32 = 2;
+        const ring_mask: u32 = ring_cap - 1;
+        /// Two-phase parking bit in `waiter` (bit 32, strictly disjoint from all
+        /// 32 bits of `FiberId`). While set, `handleMultishotRecvCqe` swaps
+        /// `waiter` to `0` to signal arrival WITHOUT scheduling the fiber yet,
+        /// preventing stack UAF on `RecvStream` and `cancel_status` races while
+        /// `handleMultishotWait` finishes its Dekker check.
+        const waiter_parking_bit: u64 = 1 << 32;
+
+        kernel: *Kernel,
+        overflow: std.atomic.Value(?*RecvStreamOverflow) = .init(null),
+        /// Packed `{ waiter_parking_bit: bit 32, fiber_id: bits 0..31 }` (`0` = none).
+        waiter: std.atomic.Value(u64) = .init(0),
+        fd: fd_t,
+        head: std.atomic.Value(u32) = .init(0),
+        tail: std.atomic.Value(u32) = .init(0),
+        owner_worker: u16 = 0,
+        armed: std.atomic.Value(bool) = .init(false),
+        has_overflow: std.atomic.Value(bool) = .init(false),
+        terminal_oom: std.atomic.Value(bool) = .init(false),
+        multishot_unsupported: bool = false,
+        ring: [ring_cap]RecvStreamEntry = undefined,
+
+        comptime {
+            assert(@alignOf(RecvStream) >= 8);
+        }
+
+        pub fn init(kernel: *Kernel, fd: fd_t) RecvStream {
+            return .{ .kernel = kernel, .fd = fd };
+        }
+
+        /// Full `.seq_cst` Dekker check (sound on x86_64, aarch64, and riscv64).
+        inline fn hasQueued(self: *const RecvStream) bool {
+            if (self.head.load(.seq_cst) != self.tail.load(.seq_cst)) return true;
+            if (self.has_overflow.load(.seq_cst)) return true;
+            return self.terminal_oom.load(.seq_cst);
+        }
+
+        fn pushEntryFromOwner(self: *RecvStream, entry: RecvStreamEntry) error{OutOfMemory}!void {
+            if (!self.has_overflow.load(.monotonic)) {
+                const t = self.tail.load(.monotonic);
+                const h = self.head.load(.acquire);
+                if (t -% h < ring_cap) {
+                    @branchHint(.likely);
+                    self.ring[t & ring_mask] = entry;
+                    self.tail.store(t +% 1, .seq_cst);
+                    return;
+                }
+            }
+            return self.pushOverflowCold(entry);
+        }
+
+        noinline fn pushOverflowCold(self: *RecvStream, entry: RecvStreamEntry) error{OutOfMemory}!void {
+            @branchHint(.cold);
+            const ov = self.overflow.load(.acquire) orelse blk: {
+                const fresh = self.kernel.allocator().create(RecvStreamOverflow) catch return error.OutOfMemory;
+                fresh.* = .{};
+                self.overflow.store(fresh, .release);
+                break :blk fresh;
+            };
+            ov.mutex.lock();
+            defer ov.mutex.unlock();
+            ov.items.append(self.kernel.allocator(), entry) catch return error.OutOfMemory;
+            self.has_overflow.store(true, .seq_cst);
+        }
+
+        inline fn popEntry(self: *RecvStream) ?RecvStreamEntry {
+            const h = self.head.load(.monotonic);
+            const t = self.tail.load(.acquire);
+            if (h != t) {
+                @branchHint(.likely);
+                const entry = self.ring[h & ring_mask];
+                self.head.store(h +% 1, .release);
+                return entry;
+            }
+            if (self.has_overflow.load(.acquire)) {
+                return self.popOverflowCold();
+            }
+            return null;
+        }
+
+        noinline fn popOverflowCold(self: *RecvStream) ?RecvStreamEntry {
+            @branchHint(.cold);
+            const ov = self.overflow.load(.acquire) orelse {
+                self.has_overflow.store(false, .seq_cst);
+                return null;
+            };
+            ov.mutex.lock();
+            defer ov.mutex.unlock();
+            if (ov.head >= ov.items.items.len) {
+                self.has_overflow.store(false, .seq_cst);
+                return null;
+            }
+            const entry = ov.items.items[ov.head];
+            ov.head += 1;
+            if (ov.head >= ov.items.items.len) {
+                ov.items.clearRetainingCapacity();
+                ov.head = 0;
+                self.has_overflow.store(false, .seq_cst);
+            }
+            return entry;
+        }
+
+        noinline fn armCold(self: *RecvStream, initial_worker: *Worker) *Worker {
+            @branchHint(.cold);
+            var worker = initial_worker;
+            const active = self.kernel.active_workers.load(.acquire);
+            if (active > 1) {
+                const target_idx: u16 = @intCast(self.kernel.next_multishot_worker.fetchAdd(1, .monotonic) % active);
+                if (target_idx != worker.index and self.kernel.workers[target_idx].ring_enabled.load(.acquire)) {
+                    self.kernel.yieldSwitchFrom(worker, null, .{ .migrate_worker = target_idx });
+                    worker = Worker.current();
+                }
+            }
+            _ = worker.pbuf.drainReturns();
+            self.owner_worker = worker.index;
+            self.armed.store(true, .seq_cst);
+            worker.enqueue().* = .{
+                .opcode = .RECV,
+                .flags = linux.IOSQE_BUFFER_SELECT,
+                .ioprio = linux.IORING_RECV_MULTISHOT,
+                .fd = self.fd,
+                .off = 0,
+                .addr = 0,
+                .len = 0,
+                .rw_flags = 0,
+                .user_data = sched.CqeUserdata.encodeMultishotRecv(@intFromPtr(self)),
+                .buf_index = pbuf_group_id,
+                .personality = 0,
+                .splice_fd_in = 0,
+                .addr3 = 0,
+                .resv = 0,
+            };
+            return worker;
+        }
+
+        noinline fn fallbackRecvCold(self: *RecvStream) !?RawProvidedRecv {
+            @branchHint(.cold);
+            const fb = try self.kernel.recvProvidedRaw(self.fd);
+            return if (fb.data.len == 0) null else fb;
+        }
+
+        noinline fn disarmCancelCold(self: *RecvStream, slot: *FiberSlot) void {
+            slot.multishot_rx_ud.store(0, .release);
+            const owner_fd = self.kernel.workers[self.owner_worker].io_uring.fd;
+            _ = changeCancelAwaiting(slot, sched.CancelAwaiting.fromIoUringFd(owner_fd), sched.CancelAwaiting.nothing);
+        }
+
+        /// Receives the next packet from the persistent multishot stream (zero
+        /// SQE submission while armed!), returning `null` on clean peer EOF.
+        /// Gracefully falls back to one-shot `recvProvidedRaw` if `PBUF_RING`
+        /// or `IORING_RECV_MULTISHOT` is unavailable.
+        pub fn nextRaw(self: *RecvStream) !?RawProvidedRecv {
+            var nobufs_retries: u8 = 0;
+            while (true) {
+                if (self.popEntry()) |entry| {
+                    if (entry.hasBuffer()) {
+                        @branchHint(.likely);
+                        const len: u16 = @intCast(entry.res);
+                        const owner = &self.kernel.workers[entry.owner_worker];
+                        const slice = owner.pbuf.sliceFor(entry.bid, entry.offset, len);
+                        const handle = sched.ProvidedPacketHandle.initLive(
+                            entry.owner_worker,
+                            entry.bid,
+                            entry.offset,
+                            len,
+                            entry.pbufMode(),
+                            entry.hasMoreBuf(),
+                        );
+                        return .{ .handle = handle, .data = slice, .fallback_buf = null };
+                    }
+                    switch (linux.errno(entry.res)) {
+                        .SUCCESS => {
+                            assert(entry.res == 0);
+                            return null;
+                        },
+                        .INTR, .CANCELED => {
+                            if (self.terminal_oom.load(.seq_cst)) return error.SystemResources;
+                            try self.kernel.checkCancel();
+                            continue;
+                        },
+                        .OPNOTSUPP, .INVAL => {
+                            self.multishot_unsupported = true;
+                            return self.fallbackRecvCold();
+                        },
+                        .NOBUFS => {
+                            _ = Worker.current().pbuf.drainReturns();
+                            if (nobufs_retries < 1) {
+                                nobufs_retries += 1;
+                                continue;
+                            }
+                            return self.fallbackRecvCold();
+                        },
+                        .CONNRESET => return error.ConnectionResetByPeer,
+                        .NOTCONN, .PIPE => return error.SocketUnconnected,
+                        .TIMEDOUT => return error.ConnectionTimedOut,
+                        .NETDOWN => return error.NetworkDown,
+                        .NOMEM => return error.SystemResources,
+                        .ACCES => return error.AccessDenied,
+                        else => |e| return posix.unexpectedErrno(e),
+                    }
+                }
+
+                if (self.terminal_oom.load(.seq_cst)) {
+                    return error.SystemResources;
+                }
+                try self.kernel.checkCancel();
+                if (self.multishot_unsupported) {
+                    return self.fallbackRecvCold();
+                }
+                var worker = Worker.current();
+                if (worker.pbuf.mode == .fallback_recv) {
+                    return self.fallbackRecvCold();
+                }
+                if (!self.armed.load(.seq_cst)) {
+                    worker = self.armCold(worker);
+                }
+                self.kernel.yieldSwitchFrom(worker, null, .{ .multishot_wait = @intFromPtr(self) | 1 });
+                // Disarm cancellation registration if woken by CQE (self-reclaim in
+                // `handleMultishotWait` already cleared `multishot_rx_ud` to 0).
+                const resumed_worker = Worker.current();
+                const slot = self.kernel.slab.slotPtr(resumed_worker.current_fiber.index());
+                if (slot.multishot_rx_ud.load(.monotonic) != 0) {
+                    self.disarmCancelCold(slot);
+                }
+            }
+        }
+
+        /// Cancels any still-armed multishot SQE, waits for the terminal
+        /// `!IORING_CQE_F_MORE` CQE so `self` is never UAF'd, and releases any
+        /// unread `PBUF_RING` leases.
+        pub fn deinit(self: *RecvStream) void {
+            if (self.armed.load(.seq_cst)) {
+                self.cancelAndDrainCold();
+            }
+            while (self.popEntry()) |entry| {
+                if (entry.hasBuffer()) {
+                    self.kernel.releasePbufLease(entry.owner_worker, entry.bid);
+                }
+            }
+            if (self.overflow.load(.acquire)) |ov| {
+                ov.items.deinit(self.kernel.allocator());
+                self.kernel.allocator().destroy(ov);
+                self.overflow.store(null, .release);
+            }
+        }
+
+        /// Migrates to `self.owner_worker` before issuing `ASYNC_CANCEL` directly
+        /// on its `SINGLE_ISSUER` ring, eliminating cross-worker `MSG_RING` cancel
+        /// ABA hazards on recycled stack addresses.
+        noinline fn cancelAndDrainCold(self: *RecvStream) void {
+            @branchHint(.cold);
+            var worker = Worker.current();
+            while (worker.index != self.owner_worker) {
+                self.kernel.yieldSwitchFrom(worker, null, .{ .migrate_worker = self.owner_worker });
+                worker = Worker.current();
+            }
+            if (self.armed.load(.seq_cst)) {
+                worker.enqueue().* = .{
+                    .opcode = .ASYNC_CANCEL,
+                    .flags = linux.IOSQE_CQE_SKIP_SUCCESS,
+                    .ioprio = 0,
+                    .fd = 0,
+                    .off = 0,
+                    .addr = sched.CqeUserdata.encodeMultishotRecv(@intFromPtr(self)),
+                    .len = 0,
+                    .rw_flags = 0,
+                    .user_data = sched.CqeUserdata.wakeup,
+                    .buf_index = 0,
+                    .personality = 0,
+                    .splice_fd_in = 0,
+                    .addr3 = 0,
+                    .resv = 0,
+                };
+                worker.submitCold();
+            }
+
+            while (self.armed.load(.seq_cst)) {
+                while (self.popEntry()) |entry| {
+                    if (entry.hasBuffer()) {
+                        self.kernel.releasePbufLease(entry.owner_worker, entry.bid);
+                    }
+                }
+                if (!self.armed.load(.seq_cst)) break;
+                self.kernel.yieldSwitch(null, .{ .multishot_wait = @intFromPtr(self) });
+            }
+        }
+    };
+
+    /// Two-phase `PARKING_BIT` Dekker parking for `RecvStream.waiter` AFTER
+    /// `contextSwitch` has saved `waiter_id`'s registers.
+    ///
+    /// How:
+    /// 1. Registers `CancelAwaiting` + `multishot_rx_ud` BEFORE touching `rx.waiter`
+    ///    so an already-canceled fiber reschedules immediately with zero race.
+    /// 2. Publishes `waiter_id | waiter_parking_bit` with `.seq_cst`. While
+    ///    `waiter_parking_bit` is set, `handleMultishotRecvCqe` swaps `rx.waiter`
+    ///    to `0` WITHOUT scheduling `waiter_id`, guaranteeing `rx` cannot be
+    ///    destroyed or `cancel_status` touched by `waiter_id` while we finish
+    ///    the Dekker check.
+    /// 3. Commits parking via `cmpxchgStrong(parking_word, waiter_id, .seq_cst)`.
+    ///    On success, this worker never touches `rx` or `slot` again; on failure
+    ///    (CQE arrived mid-park), this worker disarms cancel and reschedules `waiter_id`.
+    noinline fn handleMultishotWait(
+        self: *Kernel,
+        worker: *Worker,
+        waiter_id: sched.FiberId,
+        tagged_rx: usize,
+    ) void {
+        const rx_addr = tagged_rx & ~@as(usize, 1);
+        const want_cancelable = (tagged_rx & 1) != 0;
+        const rx: *RecvStream = @ptrFromInt(rx_addr);
+        const slot = self.slab.slotPtr(waiter_id.index());
+        slot.meta.state = .parked_io;
+        const cancelable = want_cancelable and !slot.meta.cancel_protection.isBlocked();
+        const owner_fd: fd_t = if (cancelable) self.workers[rx.owner_worker].io_uring.fd else 0;
+
+        if (cancelable) {
+            slot.multishot_rx_ud.store(sched.CqeUserdata.encodeMultishotRecv(rx_addr), .release);
+            if (changeCancelAwaiting(slot, sched.CancelAwaiting.nothing, sched.CancelAwaiting.fromIoUringFd(owner_fd))) {
+                _ = changeCancelAwaiting(slot, sched.CancelAwaiting.fromIoUringFd(owner_fd), sched.CancelAwaiting.nothing);
+                slot.multishot_rx_ud.store(0, .release);
+                slot.meta.state = .ready;
+                if (self.schedule(worker, waiter_id, waiter_id)) worker.submitCold();
+                return;
+            }
+        }
+
+        const id_word: u64 = waiter_id.toU32();
+        const parking_word: u64 = id_word | RecvStream.waiter_parking_bit;
+        rx.waiter.store(parking_word, .seq_cst);
+
+        if (rx.hasQueued() or !rx.armed.load(.seq_cst)) {
+            _ = rx.waiter.swap(0, .seq_cst);
+            if (cancelable) {
+                _ = changeCancelAwaiting(slot, sched.CancelAwaiting.fromIoUringFd(owner_fd), sched.CancelAwaiting.nothing);
+                slot.multishot_rx_ud.store(0, .release);
+            }
+            slot.meta.state = .ready;
+            if (self.schedule(worker, waiter_id, waiter_id)) worker.submitCold();
+            return;
+        }
+
+        if (rx.waiter.cmpxchgStrong(parking_word, id_word, .seq_cst, .seq_cst) != null) {
+            // Producer swapped `rx.waiter` to `0` while `waiter_parking_bit` was set,
+            // so producer did NOT schedule `waiter_id`; we uniquely own disarm + wake!
+            if (cancelable) {
+                _ = changeCancelAwaiting(slot, sched.CancelAwaiting.fromIoUringFd(owner_fd), sched.CancelAwaiting.nothing);
+                slot.multishot_rx_ud.store(0, .release);
+            }
+            slot.meta.state = .ready;
+            if (self.schedule(worker, waiter_id, waiter_id)) worker.submitCold();
+        }
+    }
+
+    fn handleMultishotRecvCqe(
+        self: *Kernel,
+        worker: *Worker,
+        rx_addr: usize,
+        cqe: linux.io_uring_cqe,
+        res: *CqeDrainResult,
+        allow_direct_first: bool,
+        allow_local_fifo: bool,
+        parked_snapshot: u32,
+    ) void {
+        const rx: *RecvStream = @ptrFromInt(rx_addr);
+        const still_armed = (cqe.flags & linux.IORING_CQE_F_MORE) != 0;
+        const has_buf = (cqe.flags & linux.IORING_CQE_F_BUFFER) != 0;
+
+        if (cqe.res > 0 and has_buf) {
+            const bid: u16 = @intCast(cqe.flags >> 16);
+            const bytes_len: u16 = @intCast(cqe.res);
+            const has_more_buf = (cqe.flags & linux.IORING_CQE_F_BUF_MORE) != 0;
+            const offset = worker.pbuf.heads.consumeCqe(bid, bytes_len, has_more_buf);
+            _ = worker.pbuf.lease_state[bid].fetchAdd(sched.PbufLeaseWord.cqeRecvDelta(has_more_buf), .acq_rel);
+            worker.pbuf.local_served.store(worker.pbuf.local_served.load(.monotonic) + 1, .monotonic);
+            const entry = RecvStreamEntry.makeBuffer(
+                bytes_len,
+                bid,
+                offset,
+                worker.index,
+                worker.pbuf.mode,
+                has_more_buf,
+            );
+            rx.pushEntryFromOwner(entry) catch {
+                // Graceful overflow OOM recovery: release the newly-leased buffer,
+                // record terminal OOM, and cancel the armed multishot SQE so the
+                // fiber surfaces `error.SystemResources` cleanly with zero leaks!
+                self.releasePbufLease(worker.index, bid);
+                rx.terminal_oom.store(true, .seq_cst);
+                if (still_armed) {
+                    worker.enqueue().* = .{
+                        .opcode = .ASYNC_CANCEL,
+                        .flags = linux.IOSQE_CQE_SKIP_SUCCESS,
+                        .ioprio = 0,
+                        .fd = 0,
+                        .off = 0,
+                        .addr = sched.CqeUserdata.encodeMultishotRecv(rx_addr),
+                        .len = 0,
+                        .rw_flags = 0,
+                        .user_data = sched.CqeUserdata.wakeup,
+                        .buf_index = 0,
+                        .personality = 0,
+                        .splice_fd_in = 0,
+                        .addr3 = 0,
+                        .resv = 0,
+                    };
+                    res.needs_submit = true;
+                }
+            };
+        } else {
+            if (has_buf) {
+                const bid: u16 = @intCast(cqe.flags >> 16);
+                const has_more_buf = (cqe.flags & linux.IORING_CQE_F_BUF_MORE) != 0;
+                if (!has_more_buf) {
+                    worker.pbuf.heads.resetBid(bid);
+                    const prev = worker.pbuf.lease_state[bid].fetchAdd(sched.PbufLeaseWord.sealed_bit, .acq_rel);
+                    if (sched.PbufLeaseWord.sealOnlyShouldReplenish(prev)) {
+                        worker.pbuf.lease_state[bid].store(0, .release);
+                        worker.pbuf.replenishLocal(bid);
+                    }
+                }
+            }
+            rx.pushEntryFromOwner(RecvStreamEntry.makeStatus(cqe.res, worker.index, worker.pbuf.mode)) catch {
+                rx.terminal_oom.store(true, .seq_cst);
+            };
+        }
+
+        if (!still_armed) {
+            rx.armed.store(false, .seq_cst);
+        }
+
+        const w_raw = rx.waiter.swap(0, .seq_cst);
+        if (w_raw != 0 and (w_raw & RecvStream.waiter_parking_bit) == 0) {
+            const ready_id = sched.FiberId.fromU32(@truncate(w_raw));
+            const slot = self.slab.slotPtr(ready_id.index());
+            assert(slot.meta.gen == ready_id.gen());
+            assert(slot.meta.queue_next == sched.none_index);
+            slot.meta.state = .ready;
+            self.recordReapedFiber(worker, ready_id, res, allow_direct_first, allow_local_fifo, parked_snapshot);
+        }
+    }
+
     /// Performs a zero-copy `PBUF_RING` `RECV` on `fd`. Returns a live
     /// `ProvidedPacketHandle` + slice (or `.empty` on EOF). Automatically falls
     /// back cleanly to a regular `RECV` when `PBUF_RING` is unavailable or
@@ -2907,10 +3539,32 @@ pub const Kernel = struct {
 
     pub fn sendSingle(self: *Kernel, fd: fd_t, bytes: []const u8) !usize {
         if (bytes.len == 0) return 0;
+        const capped = @min(bytes.len, 0xfffff000);
+        // Optimistic non-blocking send fast path: avoids SQE submission, CQE
+        // reaping, CancelRegion atomics, and a full fiber context switch when
+        // the kernel socket send buffer already has space (the common case for
+        // small/medium writes), falling back to `IORING_OP_SEND` on `EAGAIN`.
+        try self.checkCancel();
+        while (true) {
+            const rc = linux.sendto(fd, bytes.ptr, capped, linux.MSG.NOSIGNAL | linux.MSG.DONTWAIT, null, 0);
+            switch (linux.errno(rc)) {
+                .SUCCESS => return @intCast(rc),
+                .INTR => continue,
+                .AGAIN => break,
+                .CONNRESET => return error.ConnectionResetByPeer,
+                .NOBUFS, .NOMEM => return error.SystemResources,
+                .PIPE, .NOTCONN => return error.SocketUnconnected,
+                .AFNOSUPPORT => return error.AddressFamilyUnsupported,
+                .HOSTUNREACH => return error.HostUnreachable,
+                .NETUNREACH => return error.NetworkUnreachable,
+                .TIMEDOUT => return error.ConnectionTimedOut,
+                .NETDOWN => return error.NetworkDown,
+                else => |e| return posix.unexpectedErrno(e),
+            }
+        }
         var worker = Worker.current();
         var cr = CancelRegion.initWithWorker(self, worker);
         defer cr.deinit();
-        const capped = @min(bytes.len, 0xfffff000);
         while (true) {
             try cr.awaitTarget(sched.CancelAwaiting.fromIoUringFd(worker.io_uring.fd));
             worker.enqueue().* = .{

@@ -342,6 +342,39 @@ pub const Uring = struct {
     // Direct Zero-VTable Networking APIs (including PBUF_RING `netRecvProvided`)
     // =========================================================================
 
+    /// Persistent `IORING_RECV_MULTISHOT` receive stream backed by a worker's
+    /// `IORING_REGISTER_PBUF_RING` (zero per-request SQE resubmission while armed).
+    ///
+    /// Pinning invariant: Keep `RecvStream` at a stable address (e.g. local `var`
+    /// with `defer rx.deinit();`) from the first `next()` until `deinit()` returns.
+    pub const RecvStream = struct {
+        raw: Kernel.RecvStream,
+
+        /// Receives the next zero-copy `ProvidedPacket`, or `null` on clean peer EOF.
+        /// Always pair a returned packet with `defer pkt.release();`.
+        pub inline fn next(self: *RecvStream) !?ProvidedPacket {
+            const res = (try self.raw.nextRaw()) orelse return null;
+            return .{
+                .handle = res.handle,
+                .data = res.data,
+                .kernel = self.raw.kernel,
+                .fallback_buf = res.fallback_buf,
+            };
+        }
+
+        /// Cancels any still-armed multishot SQE, awaits the terminal CQE, and
+        /// releases any unread `PBUF_RING` leases.
+        pub inline fn deinit(self: *RecvStream) void {
+            self.raw.deinit();
+        }
+    };
+
+    /// Creates a persistent `IORING_RECV_MULTISHOT` receive stream for `fd`.
+    /// Pair with `defer rx.deinit();` and call `rx.next()` in a loop.
+    pub inline fn netRecvStream(self: *Uring, fd: net.Socket.Handle) RecvStream {
+        return .{ .raw = Kernel.RecvStream.init(&self.kernel, fd) };
+    }
+
     /// Receives bytes from `fd` into a kernel-selected per-worker `PBUF_RING`
     /// buffer (zero per-fiber idle read buffer on stack!). Always pair with
     /// `defer pkt.release();`.

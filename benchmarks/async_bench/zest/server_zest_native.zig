@@ -29,7 +29,7 @@ fn setTcpNoDelay(fd: std.posix.socket_t) void {
 /// Fits completely inside Page 1 of an 8 KiB fiber stack (zero heap allocations
 /// on normal HTTP/1.1 keep-alive headers).
 const PartialBuf = struct {
-    inline_buf: [256]u8 = undefined,
+    inline_buf: [128]u8 = undefined,
     heap_buf: ?[]u8 = null,
     len: usize = 0,
 
@@ -93,13 +93,11 @@ fn handleConnection(rt: *Uring, fd: std.Io.net.Socket.Handle) void {
     var resp_buf: [core.response_len]u8 = undefined;
     var partial: PartialBuf = .{};
     defer partial.deinit();
+    var rx = rt.netRecvStream(fd);
+    defer rx.deinit();
 
     while (true) {
-        var pkt = rt.netRecvProvided(fd) catch return;
-        if (pkt.isEmpty()) {
-            pkt.release();
-            return;
-        }
+        var pkt = (rx.next() catch return) orelse return;
 
         // Hot path (no leftover partial bytes): parse straight out of PBUF_RING!
         if (partial.len == 0) {
@@ -177,6 +175,7 @@ pub fn main() !void {
         .log2_ring_entries = 11,
         .guard_pages = false,
         .enable_pbuf_ring = true,
+        .eager_workers = true,
     });
     defer rt.deinit();
 

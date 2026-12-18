@@ -1124,3 +1124,505 @@ test "std.zest.Uring: TaskHandle defer cancel() is idempotent after await() (Neo
     // Repeated cancel() after cancel() also returns cached error.Canceled cleanly.
     try testing.expectError(error.Canceled, h2.cancel());
 }
+
+test "std.zest.Uring: RecvStream multishot keep-alive echo, pipelined >2 overflow queue, and clean null EOF" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+
+    var rt: Uring = .uninit;
+    try initTestUring(&rt, testing.allocator, .{
+        .thread_limit = 3,
+        .default_stack_class = .small_8k,
+        .log2_ring_entries = 8,
+        .enable_pbuf_ring = true,
+        .eager_workers = true,
+    });
+    defer rt.deinit();
+    const io = rt.io();
+
+    const bind_addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    const listen_sock = try rt.netListenIp(&bind_addr, .{ .reuse_address = true, .kernel_backlog = 32 });
+    defer rt.netClose(listen_sock.handle);
+
+    // 1. Multi-connection keep-alive echo + clean null EOF across 4 workers.
+    const num_conns: usize = 8;
+    const msgs_per_conn: usize = 6;
+    const Echo = struct {
+        fn handleConn(u: *Uring, fd: std.Io.net.Socket.Handle) void {
+            defer u.netClose(fd);
+            var rx = u.netRecvStream(fd);
+            defer rx.deinit();
+            while (true) {
+                var pkt = (rx.next() catch return) orelse return; // null == clean EOF
+                var tmp: [64]u8 = undefined;
+                const n = @min(pkt.len(), tmp.len);
+                @memcpy(tmp[0..n], pkt.bytes()[0..n]);
+                pkt.release();
+                u.netSendAll(fd, tmp[0..n]) catch return;
+            }
+        }
+        fn acceptLoop(u: *Uring, lfd: std.Io.net.Socket.Handle, count: usize) !void {
+            var g: std.Io.Group = .init;
+            defer g.cancel(u.io());
+            for (0..count) |_| {
+                const c = try u.netAccept(lfd);
+                try u.spawnGroupSized(&g, .small_8k, handleConn, .{ u, c.handle });
+            }
+            try g.await(u.io());
+        }
+        fn clientTask(u: *Uring, addr: std.Io.net.IpAddress, cid: usize) !void {
+            const sock = try u.netConnectIp(&addr, .{ .mode = .stream });
+            defer u.netClose(sock.handle);
+            var send_buf: [32]u8 = undefined;
+            var recv_buf: [32]u8 = undefined;
+            for (0..msgs_per_conn) |m| {
+                const msg = std.fmt.bufPrint(&send_buf, "ms-{d}-{d}!", .{ cid, m }) catch unreachable;
+                try u.netSendAll(sock.handle, msg);
+                var got: usize = 0;
+                while (got < msg.len) {
+                    const n = try u.netRead(sock.handle, recv_buf[got..msg.len]);
+                    if (n == 0) return error.UnexpectedEof;
+                    got += n;
+                }
+                try testing.expectEqualStrings(msg, recv_buf[0..msg.len]);
+            }
+            try u.netShutdown(sock.handle, .send);
+        }
+    };
+
+    var srv = try rt.spawnSized(.medium_8k, Echo.acceptLoop, .{ &rt, listen_sock.handle, num_conns });
+    var cg: std.Io.Group = .init;
+    defer cg.cancel(io);
+    for (0..num_conns) |cid| {
+        try rt.spawnGroupSized(&cg, .medium_8k, struct {
+            fn run(u: *Uring, addr: std.Io.net.IpAddress, id: usize) void {
+                Echo.clientTask(u, addr, id) catch |err| @panic(@errorName(err));
+            }
+        }.run, .{ &rt, listen_sock.address, cid });
+    }
+    try cg.await(io);
+    try srv.await();
+
+    // 2. Pipelined burst (>2 unread CQEs) exercising `RecvStreamOverflow` FIFO + EOF.
+    {
+        var acc = try rt.spawnSized(.medium_8k, Uring.netAccept, .{ &rt, listen_sock.handle });
+        const client = try rt.netConnectIp(&listen_sock.address, .{ .mode = .stream });
+        defer rt.netClose(client.handle);
+        const server = try acc.await();
+        defer rt.netClose(server.handle);
+
+        var gate: std.atomic.Value(u32) = .init(0);
+        var reader = try rt.spawnSized(.large_16k, struct {
+            fn run(u: *Uring, sfd: std.Io.net.Socket.Handle, g: *std.atomic.Value(u32)) !usize {
+                var rx = u.netRecvStream(sfd);
+                defer rx.deinit();
+                // Receive first priming chunk so multishot SQE is armed!
+                var first = (try rx.next()) orelse return error.UnexpectedEof;
+                var total: usize = first.len();
+                first.release();
+                // Wait while client sends 6 separate bursts (triggering >2 CQE overflow!).
+                while (g.load(.acquire) == 0) {
+                    try u.sleep(.{ .duration = .{ .raw = .fromMilliseconds(1), .clock = .awake } });
+                }
+                while (try rx.next()) |raw_pkt| {
+                    var pkt = raw_pkt;
+                    defer pkt.release();
+                    total += pkt.len();
+                }
+                return total;
+            }
+        }.run, .{ &rt, server.handle, &gate });
+
+        try rt.netSendAll(client.handle, "prime");
+        for (0..6) |_| {
+            try rt.sleep(.{ .duration = .{ .raw = .fromMilliseconds(2), .clock = .awake } });
+            try rt.netSendAll(client.handle, "0123456789");
+        }
+        try rt.netShutdown(client.handle, .send);
+        try rt.sleep(.{ .duration = .{ .raw = .fromMilliseconds(5), .clock = .awake } });
+        gate.store(1, .release);
+
+        const got_total = try reader.await();
+        try testing.expectEqual(@as(usize, 5 + 6 * 10), got_total);
+    }
+
+    const st = rt.stats();
+    try testing.expect(st.pbuf_packets_served >= num_conns * msgs_per_conn);
+    try testing.expectEqual(st.pbuf_packets_served, st.pbuf_packets_returned);
+}
+
+test "std.zest.Uring: RecvStream early deinit cancels armed multishot SQE (same-worker and cross-worker)" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const Runner = struct {
+        fn run(workers: usize) !void {
+            var rt: Uring = .uninit;
+            try initTestUring(&rt, testing.allocator, .{
+                .thread_limit = workers,
+                .default_stack_class = .medium_8k,
+                .log2_ring_entries = 6,
+                .enable_pbuf_ring = true,
+                .eager_workers = (workers > 0),
+            });
+            defer rt.deinit();
+
+            const bind_addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+            const listen_sock = try rt.netListenIp(&bind_addr, .{ .reuse_address = true });
+            defer rt.netClose(listen_sock.handle);
+
+            for (0..4) |_| {
+                var acc = try rt.spawnSized(.medium_8k, Uring.netAccept, .{ &rt, listen_sock.handle });
+                const client = try rt.netConnectIp(&listen_sock.address, .{ .mode = .stream });
+                defer rt.netClose(client.handle);
+                const server = try acc.await();
+                defer rt.netClose(server.handle);
+
+                var task = try rt.spawnSized(.medium_8k, struct {
+                    fn serveEarlyExit(u: *Uring, sfd: std.Io.net.Socket.Handle) !void {
+                        var rx = u.netRecvStream(sfd);
+                        defer rx.deinit();
+                        // Receive 1 packet -> multishot SQE stays armed (`IORING_CQE_F_MORE`)!
+                        var pkt = (try rx.next()) orelse return error.UnexpectedEof;
+                        try testing.expectEqualStrings("hello", pkt.bytes());
+                        pkt.release();
+                        // Yield several times to encourage cross-worker migration before `defer rx.deinit()`.
+                        for (0..8) |_| u.yield();
+                        // Return early while client STILL holds socket open -> `rx.deinit()` MUST cancel!
+                    }
+                }.serveEarlyExit, .{ &rt, server.handle });
+
+                try rt.netSendAll(client.handle, "hello");
+                try task.await();
+            }
+
+            const st = rt.stats();
+            try testing.expectEqual(st.pbuf_packets_served, st.pbuf_packets_returned);
+        }
+    };
+
+    // Same-worker cancel (`thread_limit = 0`).
+    try Runner.run(0);
+    // Cross-worker `MSG_RING` cancel (`thread_limit = 3`).
+    try Runner.run(3);
+}
+
+test "std.zest.Uring: RecvStream cancellation wakes fiber parked in rx.next() cleanly" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+
+    var rt: Uring = .uninit;
+    try initTestUring(&rt, testing.allocator, .{
+        .thread_limit = 3,
+        .default_stack_class = .medium_8k,
+        .log2_ring_entries = 6,
+        .enable_pbuf_ring = true,
+        .eager_workers = true,
+    });
+    defer rt.deinit();
+    const io = rt.io();
+
+    const bind_addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    const listen_sock = try rt.netListenIp(&bind_addr, .{ .reuse_address = true });
+    defer rt.netClose(listen_sock.handle);
+
+    // 1. Direct `TaskHandle.cancel()` while parked inside `rx.next()`.
+    {
+        var acc = try rt.spawnSized(.medium_8k, Uring.netAccept, .{ &rt, listen_sock.handle });
+        const client = try rt.netConnectIp(&listen_sock.address, .{ .mode = .stream });
+        defer rt.netClose(client.handle);
+        const server = try acc.await();
+        defer rt.netClose(server.handle);
+
+        var parked = try rt.spawnSized(.medium_8k, struct {
+            fn waitRecv(u: *Uring, sfd: std.Io.net.Socket.Handle) !void {
+                var rx = u.netRecvStream(sfd);
+                defer rx.deinit();
+                if (try rx.next()) |raw_pkt| {
+                    var pkt = raw_pkt;
+                    pkt.release();
+                }
+            }
+        }.waitRecv, .{ &rt, server.handle });
+
+        // Give the fiber time to arm multishot RECV and park in `rx.next()`.
+        try rt.sleep(.{ .duration = .{ .raw = .fromMilliseconds(5), .clock = .awake } });
+        const res = parked.cancel();
+        try testing.expectError(error.Canceled, res);
+    }
+
+    // 2. `std.zest.selectFirst` race cancelling a parked `rx.next()` arm.
+    {
+        var acc = try rt.spawnSized(.medium_8k, Uring.netAccept, .{ &rt, listen_sock.handle });
+        const client = try rt.netConnectIp(&listen_sock.address, .{ .mode = .stream });
+        defer rt.netClose(client.handle);
+        const server = try acc.await();
+        defer rt.netClose(server.handle);
+
+        var saw_cancel: std.atomic.Value(u32) = .init(0);
+        const Arms = struct {
+            fn fastTimer(inner_io: std.Io) std.Io.Cancelable!u32 {
+                try inner_io.sleep(.fromMilliseconds(5), .awake);
+                return 99;
+            }
+            fn slowRecv(u: *Uring, sfd: std.Io.net.Socket.Handle, flag: *std.atomic.Value(u32)) std.Io.Cancelable!u32 {
+                var rx = u.netRecvStream(sfd);
+                defer rx.deinit();
+                _ = rx.next() catch |err| switch (err) {
+                    error.Canceled => {
+                        flag.store(1, .release);
+                        return error.Canceled;
+                    },
+                    else => return 0,
+                };
+                return 1;
+            }
+        };
+
+        const winner = try std.zest.selectFirst(io, .{
+            .timer = .{ Arms.fastTimer, .{io} },
+            .recv = .{ Arms.slowRecv, .{ &rt, server.handle, &saw_cancel } },
+        });
+        switch (winner) {
+            .timer => |r| try testing.expectEqual(@as(u32, 99), try r),
+            .recv => return error.TestUnexpectedResult,
+        }
+        try testing.expectEqual(@as(u32, 1), saw_cancel.load(.acquire));
+    }
+
+    const st = rt.stats();
+    try testing.expectEqual(st.pbuf_packets_served, st.pbuf_packets_returned);
+}
+
+test "std.zest.Uring: optimistic sendSingle EAGAIN fallback to IORING_OP_SEND preserves byte integrity" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+
+    var rt: Uring = .uninit;
+    try initTestUring(&rt, testing.allocator, .{
+        .thread_limit = 1,
+        .default_stack_class = .medium_8k,
+        .log2_ring_entries = 6,
+    });
+    defer rt.deinit();
+
+    const bind_addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    const listen_sock = try rt.netListenIp(&bind_addr, .{ .reuse_address = true });
+    defer rt.netClose(listen_sock.handle);
+
+    var acc = try rt.spawnSized(.medium_8k, Uring.netAccept, .{ &rt, listen_sock.handle });
+    const client = try rt.netConnectIp(&listen_sock.address, .{ .mode = .stream });
+    defer rt.netClose(client.handle);
+    const server = try acc.await();
+    defer rt.netClose(server.handle);
+
+    // Shrink socket buffers so a 512 KiB write is guaranteed to fill the kernel
+    // send buffer, hit `EAGAIN` on optimistic `sendto(MSG_DONTWAIT)`, and fall
+    // back seamlessly to `IORING_OP_SEND`.
+    const small_buf: c_int = 16 * 1024;
+    _ = linux.setsockopt(client.handle, linux.SOL.SOCKET, linux.SO.SNDBUF, std.mem.asBytes(&small_buf), @sizeOf(c_int));
+    _ = linux.setsockopt(server.handle, linux.SOL.SOCKET, linux.SO.RCVBUF, std.mem.asBytes(&small_buf), @sizeOf(c_int));
+
+    const payload_len: usize = 512 * 1024;
+    const send_buf = try testing.allocator.alloc(u8, payload_len);
+    defer testing.allocator.free(send_buf);
+    for (send_buf, 0..) |*b, i| {
+        b.* = @truncate((i *% 31 +% 17) ^ (i >> 8));
+    }
+
+    var writer = try rt.spawnSized(.medium_8k, struct {
+        fn run(u: *Uring, fd: std.Io.net.Socket.Handle, data: []const u8) !void {
+            try u.netSendAll(fd, data);
+            try u.netShutdown(fd, .send);
+        }
+    }.run, .{ &rt, client.handle, send_buf });
+
+    // Brief delay so writer fills SO_SNDBUF and enters `IORING_OP_SEND` fallback!
+    try rt.sleep(.{ .duration = .{ .raw = .fromMilliseconds(5), .clock = .awake } });
+
+    const recv_buf = try testing.allocator.alloc(u8, payload_len);
+    defer testing.allocator.free(recv_buf);
+    var total: usize = 0;
+    while (total < payload_len) {
+        const n = try rt.netRead(server.handle, recv_buf[total..]);
+        if (n == 0) break;
+        total += n;
+    }
+    try writer.await();
+    try testing.expectEqual(payload_len, total);
+    try testing.expectEqualSlices(u8, send_buf, recv_buf);
+}
+
+test "std.zest.Uring: RecvStream concurrent next/cancel/deinit stress across 4 workers (R1 #1)" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+
+    var rt: Uring = .uninit;
+    try initTestUring(&rt, testing.allocator, .{
+        .thread_limit = 3,
+        .default_stack_class = .medium_8k,
+        .log2_ring_entries = 8,
+        .enable_pbuf_ring = true,
+        .eager_workers = true,
+    });
+    defer rt.deinit();
+
+    const bind_addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    const listen_sock = try rt.netListenIp(&bind_addr, .{ .reuse_address = true, .kernel_backlog = 32 });
+    defer rt.netClose(listen_sock.handle);
+
+    const Race = struct {
+        fn reader(u: *Uring, sfd: std.Io.net.Socket.Handle) u32 {
+            var rx = u.netRecvStream(sfd);
+            defer rx.deinit();
+            var got: u32 = 0;
+            while (got < 4) : (got += 1) {
+                var pkt = (rx.next() catch return got) orelse return got;
+                pkt.release();
+            }
+            return got;
+        }
+        fn sender(u: *Uring, cfd: std.Io.net.Socket.Handle) void {
+            for (0..4) |_| {
+                u.netSendAll(cfd, "ping") catch return;
+                u.yield();
+            }
+        }
+    };
+
+    for (0..24) |_| {
+        var acc = try rt.spawnSized(.medium_8k, Uring.netAccept, .{ &rt, listen_sock.handle });
+        const client = try rt.netConnectIp(&listen_sock.address, .{ .mode = .stream });
+        defer rt.netClose(client.handle);
+        const server = try acc.await();
+        defer rt.netClose(server.handle);
+
+        var r_h = try rt.spawnSized(.medium_8k, Race.reader, .{ &rt, server.handle });
+        var s_h = try rt.spawnSized(.small_8k, Race.sender, .{ &rt, client.handle });
+        // Race `TaskHandle.cancel()` directly against live multishot CQE arrivals!
+        rt.yield();
+        _ = r_h.cancel();
+        s_h.await();
+    }
+
+    const st = rt.stats();
+    try testing.expectEqual(st.pbuf_packets_served, st.pbuf_packets_returned);
+}
+
+test "std.zest.Uring: RecvStream rapid cross-worker early-deinit stack-reuse ABA stress (R1 #2)" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+
+    var rt: Uring = .uninit;
+    try initTestUring(&rt, testing.allocator, .{
+        .thread_limit = 3,
+        .default_stack_class = .medium_8k,
+        .log2_ring_entries = 8,
+        .enable_pbuf_ring = true,
+        .eager_workers = true,
+    });
+    defer rt.deinit();
+
+    const bind_addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    const listen_sock = try rt.netListenIp(&bind_addr, .{ .reuse_address = true, .kernel_backlog = 32 });
+    defer rt.netClose(listen_sock.handle);
+
+    var acc = try rt.spawnSized(.medium_8k, Uring.netAccept, .{ &rt, listen_sock.handle });
+    const client = try rt.netConnectIp(&listen_sock.address, .{ .mode = .stream });
+    defer rt.netClose(client.handle);
+    const server = try acc.await();
+    defer rt.netClose(server.handle);
+
+    // Re-arm and early-deinit `RecvStream` at the EXACT same stack address 16 times
+    // in a row while yielding across workers. Without migrating to `owner_worker`
+    // before `ASYNC_CANCEL`, a stale `MSG_RING` cancel could spuriously cancel the
+    // next iteration's freshly-armed `RecvStream`!
+    var worker_task = try rt.spawnSized(.medium_8k, struct {
+        fn loop(u: *Uring, sfd: std.Io.net.Socket.Handle) !void {
+            for (0..16) |_| {
+                var rx = u.netRecvStream(sfd);
+                defer rx.deinit();
+                var pkt = (try rx.next()) orelse return error.UnexpectedEof;
+                try testing.expectEqualStrings("aba!", pkt.bytes());
+                pkt.release();
+                try u.netSendAll(sfd, "ok");
+                for (0..4) |_| u.yield();
+            }
+        }
+    }.loop, .{ &rt, server.handle });
+
+    var ack: [2]u8 = undefined;
+    for (0..16) |_| {
+        try rt.netSendAll(client.handle, "aba!");
+        var got: usize = 0;
+        while (got < 2) {
+            const n = try rt.netRead(client.handle, ack[got..]);
+            if (n == 0) return error.UnexpectedEof;
+            got += n;
+        }
+        try testing.expectEqualStrings("ok", &ack);
+    }
+    try worker_task.await();
+
+    const st = rt.stats();
+    try testing.expectEqual(st.pbuf_packets_served, st.pbuf_packets_returned);
+}
+
+test "std.zest.Uring: RecvStream overflow OOM recovers gracefully without panic or PBUF_RING leak (R1 #4)" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+
+    // Wrap `testing.allocator` in a `FailingAllocator` whose limit we tighten
+    // right after `Uring.init` + fiber spawn so ONLY `RecvStreamOverflow` alloc fails!
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = std.math.maxInt(usize) });
+
+    var rt: Uring = .uninit;
+    try initTestUring(&rt, failing.allocator(), .{
+        .thread_limit = 0, // single worker for deterministic overflow
+        .default_stack_class = .large_16k,
+        .log2_ring_entries = 6,
+        .enable_pbuf_ring = true,
+    });
+    defer rt.deinit();
+
+    const bind_addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    const listen_sock = try rt.netListenIp(&bind_addr, .{ .reuse_address = true });
+    defer rt.netClose(listen_sock.handle);
+
+    var acc = try rt.spawnSized(.large_16k, Uring.netAccept, .{ &rt, listen_sock.handle });
+    const client = try rt.netConnectIp(&listen_sock.address, .{ .mode = .stream });
+    defer rt.netClose(client.handle);
+    const server = try acc.await();
+    defer rt.netClose(server.handle);
+
+    var gate: std.atomic.Value(u32) = .init(0);
+    var reader = try rt.spawnSized(.large_16k, struct {
+        fn run(u: *Uring, sfd: std.Io.net.Socket.Handle, g: *std.atomic.Value(u32)) !void {
+            var rx = u.netRecvStream(sfd);
+            defer rx.deinit();
+            var first = (try rx.next()) orelse return error.UnexpectedEof;
+            first.release();
+            while (g.load(.acquire) == 0) {
+                try u.sleep(.{ .duration = .{ .raw = .fromMilliseconds(1), .clock = .awake } });
+            }
+            // Drain the 2 inline ring slots; then the overflow OOM must surface `error.SystemResources`!
+            while (true) {
+                var pkt = (try rx.next()) orelse return;
+                pkt.release();
+            }
+        }
+    }.run, .{ &rt, server.handle, &gate });
+
+    try rt.netSendAll(client.handle, "prime");
+    try rt.sleep(.{ .duration = .{ .raw = .fromMilliseconds(3), .clock = .awake } });
+
+    // Arm OOM right before sending 5 distinct bursts (> 2-slot inline ring!).
+    failing.fail_index = failing.alloc_index;
+
+    for (0..5) |_| {
+        try rt.netSendAll(client.handle, "overflow!!");
+        try rt.sleep(.{ .duration = .{ .raw = .fromMilliseconds(2), .clock = .awake } });
+    }
+    gate.store(1, .release);
+
+    const res = reader.await();
+    try testing.expectError(error.SystemResources, res);
+
+    // Restore allocator limit for clean teardown; verify 0 PBUF_RING leaks!
+    failing.fail_index = std.math.maxInt(usize);
+    const st = rt.stats();
+    try testing.expectEqual(st.pbuf_packets_served, st.pbuf_packets_returned);
+}
