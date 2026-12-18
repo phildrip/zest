@@ -1,0 +1,113 @@
+name: Website Build & Deploy
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "website/**"
+      - ".github/workflows/website.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "website/**"
+      - ".github/workflows/website.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build & Verify Website
+    runs-on: ubuntu-latest
+    env:
+      ZIG_VERSION: "0.17.1"
+      ZEST_JOBS: "4"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install bootstrap Zig 0.17.1
+        run: |
+          curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" -o zig.tar.xz
+          tar -xf zig.tar.xz
+          echo "${PWD}/zig-x86_64-linux-${ZIG_VERSION}" >> "${GITHUB_PATH}"
+
+      - name: Build Zest compiler (zero-LLVM)
+        run: |
+          zig build -j"${ZEST_JOBS}" -Doptimize=ReleaseFast -Dstrip -Duse-llvm=false -Dno-langref
+
+      - name: Build & test website via website/build.zig
+        working-directory: website
+        run: |
+          ../zig-out/bin/zig build -j"${ZEST_JOBS}" test
+          ../zig-out/bin/zig build -j"${ZEST_JOBS}"
+
+      - name: Verify JS, WASM exports, HTML structure, and zero external URLs
+        run: |
+          node --check website/zig-out/site/zest.js
+          if grep -rnE "https?://" website/zig-out/site/ --exclude="*.wasm" --exclude="*.woff2"; then
+            echo "ERROR: external URL found in built site"
+            exit 1
+          fi
+          node -e '
+            const fs = require("fs");
+            (async () => {
+              const bytes = fs.readFileSync("website/zig-out/site/wasm/zest_demo.wasm");
+              const { instance } = await WebAssembly.instantiate(bytes);
+              const w = instance.exports;
+              w.slotmap_reset();
+              const h1 = w.slotmap_alloc(42) >>> 0;
+              if (w.slotmap_get(h1) !== 42n) throw new Error("slotmap_get failed");
+              if ((w.slotmap_free(h1) >>> 0) !== 1) throw new Error("slotmap_free failed");
+              if (w.slotmap_get(h1) !== -1n) throw new Error("ABA rejection failed");
+              const src = "const std = @import(\"std\"); // hi\npub fn main() void {}";
+              const view = new Uint8Array(w.memory.buffer, w.zest_buf_ptr() >>> 0, w.zest_buf_cap() >>> 0);
+              const { written } = new TextEncoder().encodeInto(src, view);
+              const n = w.zest_lex_zig(written) >>> 0;
+              if (n < 6) throw new Error("zest_lex_zig failed: " + n);
+              console.log("WASM smoke OK: tokens=" + n + " bytes=" + bytes.length);
+            })();
+          '
+          python3 -c '
+          from html.parser import HTMLParser
+          import glob
+          VOID = {"meta","link","br","hr","img","input","source","col","area","base","embed","param","track","wbr"}
+          class P(HTMLParser):
+              def __init__(self): super().__init__(); self.st=[]; self.errs=[]
+              def handle_starttag(self,t,a):
+                  if t not in VOID: self.st.append(t)
+              def handle_endtag(self,t):
+                  if t in VOID: return
+                  if not self.st or self.st[-1]!=t: self.errs.append((t,self.st[-3:]))
+                  else: self.st.pop()
+          for p in sorted(glob.glob("website/zig-out/site/*.html")):
+              pr = P(); pr.feed(open(p).read())
+              assert not pr.errs and not pr.st, (p, pr.errs, pr.st)
+          print("HTML balance OK")
+          '
+
+      - name: Upload GitHub Pages artifact
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: website/zig-out/site
+
+  deploy:
+    name: Deploy to GitHub Pages
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

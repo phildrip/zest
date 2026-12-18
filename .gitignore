@@ -23,3 +23,8 @@ zig-out/
 .beads-credential-key
 .beads/proxieddb/
 *.gate.lock*
+
+# Built website WebAssembly artifact (rebuilt by website/wasm/build.sh and CI)
+website/wasm/zest_demo.wasm
+website/zig-out/
+website/.zig-cache/
