@@ -43,6 +43,14 @@ html[data-theme="light"] {
   --wip-fg: #724500;
   --gap-bg: #f5e9e9;
   --gap-fg: #7b2222;
+  --tok-kw: #3b5f8a;
+  --tok-ty: #2a6b6e;
+  --tok-fn: #285d7c;
+  --tok-bi: #7c4674;
+  --tok-str: #3e6b2c;
+  --tok-num: #9e4726;
+  --tok-cm: #5c6576;
+  --tok-flag: #825a08;
   --font-sans: system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
   --font-mono: 'Iosevka', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --max-width: 54rem;
@@ -74,6 +82,14 @@ html[data-theme="light"] {
     --wip-fg: #ecc069;
     --gap-bg: #2e1b1b;
     --gap-fg: #f09c9c;
+    --tok-kw: #81a1c1;
+    --tok-ty: #8fbcbb;
+    --tok-fn: #88c0d0;
+    --tok-bi: #b48ead;
+    --tok-str: #a3be8c;
+    --tok-num: #d08770;
+    --tok-cm: #616e88;
+    --tok-flag: #ebcb8b;
     color-scheme: dark;
   }
 }
@@ -101,6 +117,14 @@ html[data-theme="dark"] {
   --wip-fg: #ecc069;
   --gap-bg: #2e1b1b;
   --gap-fg: #f09c9c;
+  --tok-kw: #81a1c1;
+  --tok-ty: #8fbcbb;
+  --tok-fn: #88c0d0;
+  --tok-bi: #b48ead;
+  --tok-str: #a3be8c;
+  --tok-num: #d08770;
+  --tok-cm: #616e88;
+  --tok-flag: #ebcb8b;
   color-scheme: dark;
 }
 
@@ -527,6 +551,40 @@ pre code {
   margin: 0;
   border: 0;
   border-radius: 0;
+}
+
+/* Syntax Highlighting (Nord palette) */
+.tok-kw {
+  color: var(--tok-kw);
+}
+
+.tok-ty {
+  color: var(--tok-ty);
+}
+
+.tok-fn {
+  color: var(--tok-fn);
+}
+
+.tok-bi {
+  color: var(--tok-bi);
+}
+
+.tok-str {
+  color: var(--tok-str);
+}
+
+.tok-num {
+  color: var(--tok-num);
+}
+
+.tok-cm {
+  color: var(--tok-cm);
+  font-style: italic;
+}
+
+.tok-flag {
+  color: var(--tok-flag);
 }
 
 /* Platform Status Strip (index.html) */

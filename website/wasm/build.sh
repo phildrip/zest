@@ -8,10 +8,10 @@ ROOT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 ZIG="${ZIG:-${ROOT_DIR}/zig-out/bin/zig}"
 
 echo "==> Running Core .zest (-fzest) unit tests..."
-"${ZIG}" test -j6 -fzest "${SCRIPT_DIR}/zest_demo.zest"
+"${ZIG}" test -j4 -fzest "${SCRIPT_DIR}/zest_demo.zest"
 
 echo "==> Compiling zest_demo.wasm (wasm32-freestanding, ReleaseSmall)..."
-"${ZIG}" build-exe -j6 \
+"${ZIG}" build-exe -j4 \
   -target wasm32-freestanding \
   -fno-entry \
   -rdynamic \

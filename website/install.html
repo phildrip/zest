@@ -51,7 +51,7 @@
             <span>bash</span>
             <span>Verify SHA256SUMS.txt and unpack</span>
           </div>
-          <pre><code>sha256sum -c SHA256SUMS.txt --ignore-missing
+          <pre><code class="lang-sh">sha256sum -c SHA256SUMS.txt --ignore-missing
 tar -xf zest-0.1.0-x86_64-linux.tar.xz
 export PATH="$PWD/zest-0.1.0-x86_64-linux/bin:$PATH"
 zest version</code></pre>
@@ -69,7 +69,7 @@ zest version</code></pre>
             <span>zsh</span>
             <span>Verify SHA256SUMS.txt and unpack</span>
           </div>
-          <pre><code>shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+          <pre><code class="lang-sh">shasum -a 256 -c SHA256SUMS.txt --ignore-missing
 tar -xf zest-0.1.0-aarch64-macos.tar.xz
 export PATH="$PWD/zest-0.1.0-aarch64-macos/bin:$PATH"
 zest version</code></pre>
@@ -87,7 +87,7 @@ zest version</code></pre>
             <span>powershell</span>
             <span>Verify checksum, extract, and run zest.exe</span>
           </div>
-          <pre><code>Get-FileHash .\zest-0.1.0-x86_64-windows.zip -Algorithm SHA256
+          <pre><code class="lang-ps">Get-FileHash .\zest-0.1.0-x86_64-windows.zip -Algorithm SHA256
 Get-Content .\SHA256SUMS.txt
 Expand-Archive .\zest-0.1.0-x86_64-windows.zip -DestinationPath .\zest
 $env:PATH = "$PWD\zest\zest-0.1.0-x86_64-windows\bin;$env:PATH"
@@ -105,7 +105,7 @@ zest.exe version</code></pre>
         <span>shell</span>
         <span>Scaffold and run a .zest project</span>
       </div>
-      <pre><code>mkdir hello-zest &amp;&amp; cd hello-zest
+      <pre><code class="lang-sh">mkdir hello-zest &amp;&amp; cd hello-zest
 zest init --zest
 zest build run</code></pre>
     </div>
@@ -125,7 +125,7 @@ zest build run</code></pre>
             <span>shell</span>
             <span>Native ZestSSA backend</span>
           </div>
-          <pre><code># Optimized ReleaseFast compiler (native ZestSSA backend; skip HTML docs with -Dno-langref)
+          <pre><code class="lang-sh"># Optimized ReleaseFast compiler (native ZestSSA backend; skip HTML docs with -Dno-langref)
 zig build -Doptimize=ReleaseFast -Duse-llvm=false -Dno-langref
 
 # Runtime-checked ReleaseSafe compiler (recommended for bug reports; skip HTML docs with -Dno-langref)
@@ -144,7 +144,7 @@ zig build -Doptimize=ReleaseSafe -Duse-llvm=false -Dno-langref
             <span>shell</span>
             <span>Safety tests, std.zest tests, and Lean 4</span>
           </div>
-          <pre><code># Static safety test suite + compiler infrastructure tests
+          <pre><code class="lang-sh"># Static safety test suite + compiler infrastructure tests
 ./zig-out/bin/zig run zest-tests/runner.zig -- --compiler ./zig-out/bin/zig
 ./zig-out/bin/zig run zest-tests/runner.zig -- --infra --compiler ./zig-out/bin/zig
 

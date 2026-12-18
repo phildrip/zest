@@ -64,9 +64,9 @@
       <div class="code-block">
         <div class="code-block-header">
           <span>example.zest</span>
-          <span>no lifetime annotations &middot; <code>.zig</code> files work unchanged</span>
+          <span>no lifetime annotations &middot; highlighted by Zest's lexer in WASM</span>
         </div>
-        <pre><code>const std = @import("std");
+        <pre><code class="lang-zest">const std = @import("std");
 
 pub fn main() !void {
     const alloc = std.heap.page_allocator;

@@ -581,9 +581,205 @@
     selectOs(valid ? detected : panels[0].getAttribute('data-os-panel'), false);
   }
 
+  /* ------------------------------------------------------------------
+   * 7. Syntax Highlighting: Zest's std.zig.Tokenizer in WASM + Shell
+   * ------------------------------------------------------------------ */
+  const ZIG_TOK_CLASSES = {
+    1: 'tok-kw',
+    2: 'tok-bi',
+    3: 'tok-ty',
+    4: 'tok-str',
+    5: 'tok-num',
+    6: 'tok-cm',
+    7: 'tok-fn',
+  };
+
+  function highlightZestBlock(codeEl, wasm, encoder, decoder) {
+    const text = codeEl.textContent || '';
+    if (!text) return;
+
+    const bufPtr = wasm.zest_buf_ptr() >>> 0;
+    const bufCap = wasm.zest_buf_cap() >>> 0;
+    const bufView = new Uint8Array(wasm.memory.buffer, bufPtr, bufCap);
+    const encoded = encoder.encodeInto(text, bufView);
+    const written = encoded.written;
+
+    const count = wasm.zest_lex_zig(written) >>> 0;
+    const tokPtr = wasm.zest_tok_ptr() >>> 0;
+    const bytes = new Uint8Array(wasm.memory.buffer, bufPtr, written);
+    const toks = new Uint32Array(wasm.memory.buffer, tokPtr, count * 3);
+
+    const frag = document.createDocumentFragment();
+    let cursor = 0;
+
+    for (let i = 0; i < count; i++) {
+      const start = toks[i * 3];
+      const end = toks[i * 3 + 1];
+      const kind = toks[i * 3 + 2];
+      if (start < cursor || end > written || end <= start) continue;
+
+      if (start > cursor) {
+        frag.appendChild(document.createTextNode(decoder.decode(bytes.subarray(cursor, start))));
+      }
+      const cls = ZIG_TOK_CLASSES[kind];
+      const tokText = decoder.decode(bytes.subarray(start, end));
+      if (cls) {
+        const span = document.createElement('span');
+        span.className = cls;
+        span.textContent = tokText;
+        frag.appendChild(span);
+      } else {
+        frag.appendChild(document.createTextNode(tokText));
+      }
+      cursor = end;
+    }
+
+    if (cursor < written) {
+      frag.appendChild(document.createTextNode(decoder.decode(bytes.subarray(cursor, written))));
+    }
+    if (encoded.read < text.length) {
+      frag.appendChild(document.createTextNode(text.slice(encoded.read)));
+    }
+
+    codeEl.textContent = '';
+    codeEl.appendChild(frag);
+  }
+
+  function highlightShellBlock(codeEl) {
+    const text = codeEl.textContent || '';
+    if (!text) return;
+
+    const frag = document.createDocumentFragment();
+    const lines = text.split('\n');
+
+    function appendSpan(cls, str) {
+      const span = document.createElement('span');
+      span.className = cls;
+      span.textContent = str;
+      frag.appendChild(span);
+    }
+
+    lines.forEach(function (line, lineIdx) {
+      let i = 0;
+      const n = line.length;
+      let plainStart = 0;
+
+      function flushPlain(end) {
+        if (end > plainStart) {
+          frag.appendChild(document.createTextNode(line.slice(plainStart, end)));
+        }
+      }
+
+      while (i < n) {
+        const ch = line[i];
+        const atWordBoundary = i === 0 || /\s/.test(line[i - 1]);
+
+        // Line comment: `#...` at start of line or preceded by whitespace
+        if (ch === '#' && atWordBoundary) {
+          flushPlain(i);
+          appendSpan('tok-cm', line.slice(i));
+          plainStart = n;
+          break;
+        }
+
+        // Quoted strings: "..." or '...'
+        if (ch === '"' || ch === "'") {
+          const quote = ch;
+          let j = i + 1;
+          while (j < n && line[j] !== quote) {
+            if (quote === '"' && line[j] === '\\' && j + 1 < n) j += 2;
+            else j += 1;
+          }
+          if (j < n) j += 1;
+          flushPlain(i);
+          appendSpan('tok-str', line.slice(i, j));
+          i = j;
+          plainStart = i;
+          continue;
+        }
+
+        // Environment / shell variables: `$env:PATH`, `$PWD`, `${VAR}`
+        if (ch === '$' && i + 1 < n && /[A-Za-z_{]/.test(line[i + 1])) {
+          let j = i + 1;
+          if (line[j] === '{') {
+            while (j < n && line[j] !== '}') j += 1;
+            if (j < n) j += 1;
+          } else {
+            while (j < n && /[A-Za-z0-9_:]/.test(line[j])) j += 1;
+          }
+          flushPlain(i);
+          appendSpan('tok-bi', line.slice(i, j));
+          i = j;
+          plainStart = i;
+          continue;
+        }
+
+        // CLI flags: `--flag`, `-O...`, `-D...`, `-c`, `-xf`, `-Algorithm`
+        if (ch === '-' && atWordBoundary && i + 1 < n && /[A-Za-z-]/.test(line[i + 1])) {
+          let j = i + 1;
+          while (j < n && !/\s/.test(line[j]) && line[j] !== '=' && line[j] !== '"' && line[j] !== "'") {
+            j += 1;
+          }
+          if (j > i + 1 || line[i + 1] === '-') {
+            flushPlain(i);
+            appendSpan('tok-flag', line.slice(i, j));
+            i = j;
+            plainStart = i;
+            continue;
+          }
+        }
+
+        // Shell operators/keywords (`&&`, `export`, `cd`) at word boundary
+        if (atWordBoundary) {
+          const rest = line.slice(i);
+          const kwMatch = rest.match(/^(?:export|cd)(?=\s|$)|^&&(?=\s|$)/);
+          if (kwMatch) {
+            flushPlain(i);
+            appendSpan('tok-kw', kwMatch[0]);
+            i += kwMatch[0].length;
+            plainStart = i;
+            continue;
+          }
+        }
+
+        i += 1;
+      }
+
+      flushPlain(n);
+      if (lineIdx + 1 < lines.length) {
+        frag.appendChild(document.createTextNode('\n'));
+      }
+    });
+
+    codeEl.textContent = '';
+    codeEl.appendChild(frag);
+  }
+
+  function initSyntaxHighlighting() {
+    const shellBlocks = document.querySelectorAll('pre > code.lang-sh, pre > code.lang-ps');
+    shellBlocks.forEach(highlightShellBlock);
+
+    const zestBlocks = document.querySelectorAll('pre > code.lang-zest');
+    if (zestBlocks.length === 0) return;
+
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+    loadWasm()
+      .then(function (wasm) {
+        if (typeof wasm.zest_lex_zig !== 'function') return;
+        zestBlocks.forEach(function (codeEl) {
+          highlightZestBlock(codeEl, wasm, encoder, decoder);
+        });
+      })
+      .catch(function () {
+        // Degrade silently to plain monospace code if WASM cannot be loaded.
+      });
+  }
+
   document.addEventListener('DOMContentLoaded', function () {
     initThemeToggle();
     initCopyButtons();
+    initSyntaxHighlighting();
     initSlotMapDemo();
     initWasmBenchDemo();
     initOsTabs();
