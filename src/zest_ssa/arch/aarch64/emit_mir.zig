@@ -215,8 +215,76 @@ const Emitter = struct {
         return fpAlias(pr).d();
     }
 
+    inline fn fpQ(pr: PhysReg) Register {
+        return fpAlias(pr).q();
+    }
+
+    inline fn fpV16B(pr: PhysReg) Register {
+        return fpAlias(pr).@"16b"();
+    }
+
     inline fn fpForBytes(pr: PhysReg, byte_size: u8) Register {
-        return if (byte_size == 4) fpS(pr) else fpD(pr);
+        return switch (byte_size) {
+            4 => fpS(pr),
+            8 => fpD(pr),
+            16 => fpQ(pr),
+            else => unreachable,
+        };
+    }
+
+    inline fn vecElemSize(elem: ir.VecElem) u2 {
+        return switch (elem) {
+            .i8 => 0,
+            .i16 => 1,
+            .i32, .f32 => 2,
+            .i64, .f64 => 3,
+        };
+    }
+
+    /// Emits a full 128-bit vector move (`orr vD.16b, vS.16b, vS.16b`); skips self-moves.
+    fn emitVMov(self: *Emitter, dst: PhysReg, src: PhysReg) Allocator.Error!void {
+        if (dst == src) return;
+        try self.emit(.orr(fpV16B(dst), fpV16B(src), .{ .register = fpV16B(src) }));
+    }
+
+    /// Encodes an Advanced SIMD three-same integer instruction with `Q = 1` (128-bit lanes).
+    inline fn neonIntThreeSame(base_q1: u32, size: u2, dst: PhysReg, lhs: PhysReg, rhs: PhysReg) Instruction {
+        const word = base_q1 |
+            (@as(u32, size) << 22) |
+            (@as(u32, rhs.index()) << 16) |
+            (@as(u32, lhs.index()) << 5) |
+            @as(u32, dst.index());
+        return @bitCast(word);
+    }
+
+    /// Encodes an Advanced SIMD three-same FP instruction (`Q = 1`, `sz` at bit 22: `0`=`4s`, `1`=`2d`).
+    inline fn neonFpThreeSame(base_q1: u32, is_f64: bool, dst: PhysReg, lhs: PhysReg, rhs: PhysReg) Instruction {
+        const word = base_q1 |
+            (@as(u32, @intFromBool(is_f64)) << 22) |
+            (@as(u32, rhs.index()) << 16) |
+            (@as(u32, lhs.index()) << 5) |
+            @as(u32, dst.index());
+        return @bitCast(word);
+    }
+
+    /// Encodes an Advanced SIMD across-lanes reduction instruction (`Q = 1`, `size` in `0..2`).
+    inline fn neonAcrossLanes(base_q1: u32, size: u2, dst: PhysReg, src: PhysReg) Instruction {
+        assert(size <= 2);
+        const word = base_q1 |
+            (@as(u32, size) << 22) |
+            (@as(u32, src.index()) << 5) |
+            @as(u32, dst.index());
+        return @bitCast(word);
+    }
+
+    /// Encodes `SSHLL`/`USHLL` with shift `#0` (aliases `SXTL`/`UXTL`) for `immh` in `{1, 2, 4}`.
+    inline fn neonWidenZero(signed: bool, immh: u4, dst: PhysReg, src: PhysReg) Instruction {
+        const base: u32 = if (signed) 0x0f00_a400 else 0x2f00_a400;
+        const word = base |
+            (@as(u32, immh) << 19) |
+            (@as(u32, src.index()) << 5) |
+            @as(u32, dst.index());
+        return @bitCast(word);
     }
 
     inline fn scratchX() Register {
@@ -519,7 +587,10 @@ const Emitter = struct {
                 if (m.dst == m.src) return;
                 switch (m.class) {
                     .gp => try self.emit(.orr(gpX(m.dst), .xzr, .{ .register = gpX(m.src) })),
-                    .fp => try self.emit(.fmov(fpForBytes(m.dst, m.byte_size), .{ .register = fpForBytes(m.src, m.byte_size) })),
+                    .fp => if (m.byte_size == 16)
+                        try self.emitVMov(m.dst, m.src)
+                    else
+                        try self.emit(.fmov(fpForBytes(m.dst, m.byte_size), .{ .register = fpForBytes(m.src, m.byte_size) })),
                 }
             },
             .load_spill => |ls| {
@@ -570,8 +641,13 @@ const Emitter = struct {
             },
             .fp => {
                 const r = fpForBytes(dst, byte_size);
-                const max_off: u32 = if (byte_size == 4) 16380 else 32760;
-                const al: u32 = if (byte_size == 4) 4 else 8;
+                const max_off: u32 = switch (byte_size) {
+                    4 => 16380,
+                    8 => 32760,
+                    16 => 65520,
+                    else => unreachable,
+                };
+                const al: u32 = byte_size;
                 if (sp_off <= max_off and (sp_off % al == 0)) {
                     try self.emit(.ldr(r, .{ .unsigned_offset = .{ .base = .sp, .offset = @intCast(sp_off) } }));
                 } else {
@@ -616,8 +692,13 @@ const Emitter = struct {
             },
             .fp => {
                 const r = fpForBytes(src, byte_size);
-                const max_off: u32 = if (byte_size == 4) 16380 else 32760;
-                const al: u32 = if (byte_size == 4) 4 else 8;
+                const max_off: u32 = switch (byte_size) {
+                    4 => 16380,
+                    8 => 32760,
+                    16 => 65520,
+                    else => unreachable,
+                };
+                const al: u32 = byte_size;
                 if (sp_off <= max_off and (sp_off % al == 0)) {
                     try self.emit(.str(r, .{ .unsigned_offset = .{ .base = .sp, .offset = @intCast(sp_off) } }));
                 } else {
@@ -658,6 +739,9 @@ const Emitter = struct {
             },
             .sym_addr => {
                 try self.emitSymAddr(dst, self.isel.syms.items[vi.payload]);
+            },
+            .vzero => {
+                try self.emit(.movi(fpV16B(dst), 0, .{ .lsl = 0 }));
             },
             else => return error.Unsupported,
         }
@@ -823,6 +907,7 @@ const Emitter = struct {
             2 => 8190,
             4 => 16380,
             8 => 32760,
+            16 => 65520,
             else => unreachable,
         };
         const al: i64 = byte_size;
@@ -870,11 +955,14 @@ const Emitter = struct {
                 const vinfo = vf.vregInfo(vops[0].vreg);
                 switch (vinfo.class) {
                     .gp => try self.emit(.orr(gpX(dst), .xzr, .{ .register = gpX(src) })),
-                    .fp => try self.emit(.fmov(fpForBytes(dst, vinfo.byte_size), .{ .register = fpForBytes(src, vinfo.byte_size) })),
+                    .fp => if (vinfo.byte_size == 16)
+                        try self.emitVMov(dst, src)
+                    else
+                        try self.emit(.fmov(fpForBytes(dst, vinfo.byte_size), .{ .register = fpForBytes(src, vinfo.byte_size) })),
                 }
             },
 
-            .mov_imm, .fconst_f32, .fconst_f64, .stack_addr, .arg_addr, .call_arg_addr, .sym_addr => {
+            .mov_imm, .fconst_f32, .fconst_f64, .stack_addr, .arg_addr, .call_arg_addr, .sym_addr, .vzero => {
                 try self.emitRemat(vid, pregs[0]);
             },
 
@@ -884,7 +972,7 @@ const Emitter = struct {
                 const base = pregs[1];
                 const bs = a64_isel.scalarByteSize(mp.ty).?;
                 const addr = try self.emitMemAddr(base, mp.off, bs);
-                if (mp.ty == .f32 or mp.ty == .f64) {
+                if (mp.ty == .f32 or mp.ty == .f64 or mp.ty == .v128) {
                     const r = fpForBytes(dst, bs);
                     switch (addr.kind) {
                         .unsigned => try self.emit(.ldr(r, .{ .unsigned_offset = .{ .base = addr.reg, .offset = addr.u_off } })),
@@ -924,7 +1012,7 @@ const Emitter = struct {
                 const val = pregs[1];
                 const bs = a64_isel.scalarByteSize(mp.ty).?;
                 const addr = try self.emitMemAddr(base, mp.off, bs);
-                if (mp.ty == .f32 or mp.ty == .f64) {
+                if (mp.ty == .f32 or mp.ty == .f64 or mp.ty == .v128) {
                     const r = fpForBytes(val, bs);
                     switch (addr.kind) {
                         .unsigned => try self.emit(.str(r, .{ .unsigned_offset = .{ .base = addr.reg, .offset = addr.u_off } })),
@@ -1573,7 +1661,9 @@ const Emitter = struct {
                     if (dst != src) {
                         try self.emit(.orr(gpX(dst), .xzr, .{ .register = gpX(src) }));
                     }
-                } else if (a64_isel.scalarRegClass(cp.src_ty) == .fp and a64_isel.scalarRegClass(cp.dst_ty) == .fp) {
+                } else if (cp.src_ty == .v128 and cp.dst_ty == .v128) {
+                    try self.emitVMov(dst, src);
+                } else if (a64_isel.scalarRegClass(cp.src_ty) == .fp and a64_isel.scalarRegClass(cp.dst_ty) == .fp and cp.src_ty != .v128 and cp.dst_ty != .v128) {
                     if (dst != src) {
                         const bs = a64_isel.scalarByteSize(cp.dst_ty).?;
                         try self.emit(.fmov(fpForBytes(dst, bs), .{ .register = fpForBytes(src, bs) }));
@@ -1813,6 +1903,395 @@ const Emitter = struct {
 
             .trap => {
                 try self.emit(.brk(0x1));
+            },
+
+            // ----------------------------------------------------------------
+            // NEON 128-bit vector operations (`v128`)
+            // ----------------------------------------------------------------
+
+            .vsplat => {
+                const elem: ir.VecElem = @fromBackingInt(@as(u8, @intCast(vi.payload)));
+                const dst = fpAlias(pregs[0]);
+                const src = pregs[1];
+                switch (elem) {
+                    .i8 => try self.emit(.dup(dst.@"16b"(), gpW(src))),
+                    .i16 => try self.emit(.dup(dst.@"8h"(), gpW(src))),
+                    .i32 => try self.emit(.dup(dst.@"4s"(), gpW(src))),
+                    .i64 => try self.emit(.dup(dst.@"2d"(), gpX(src))),
+                    .f32 => try self.emit(.dup(dst.@"4s"(), .{ .alias = fpAlias(src), .format = .{ .element = .{ .size = .single, .index = 0 } } })),
+                    .f64 => try self.emit(.dup(dst.@"2d"(), .{ .alias = fpAlias(src), .format = .{ .element = .{ .size = .double, .index = 0 } } })),
+                }
+            },
+
+            .vbin => {
+                const vop: ir.VecBinOp = @fromBackingInt(@as(u8, @intCast(vi.payload >> 8)));
+                const elem: ir.VecElem = @fromBackingInt(@as(u8, @intCast(vi.payload & 0xff)));
+                const dst = pregs[0];
+                const lhs = pregs[1];
+                const rhs = pregs[2];
+                const sz = vecElemSize(elem);
+                const is_fp = (elem == .f32 or elem == .f64);
+                const is_f64 = (elem == .f64);
+                switch (vop) {
+                    .add => try self.emit(if (is_fp)
+                        neonFpThreeSame(0x4e20_d400, is_f64, dst, lhs, rhs)
+                    else
+                        neonIntThreeSame(0x4e20_8400, sz, dst, lhs, rhs)),
+                    .sub => try self.emit(if (is_fp)
+                        neonFpThreeSame(0x4ea0_d400, is_f64, dst, lhs, rhs)
+                    else
+                        neonIntThreeSame(0x6e20_8400, sz, dst, lhs, rhs)),
+                    .mul => {
+                        if (is_fp) {
+                            try self.emit(neonFpThreeSame(0x6e20_dc00, is_f64, dst, lhs, rhs));
+                        } else if (elem != .i64) {
+                            try self.emit(neonIntThreeSame(0x4e20_9c00, sz, dst, lhs, rhs));
+                        } else return error.Unsupported;
+                    },
+                    .bit_and => try self.emit(.@"and"(fpV16B(dst), fpV16B(lhs), .{ .register = fpV16B(rhs) })),
+                    .bit_or => try self.emit(.orr(fpV16B(dst), fpV16B(lhs), .{ .register = fpV16B(rhs) })),
+                    .bit_xor => try self.emit(.eor(fpV16B(dst), fpV16B(lhs), .{ .register = fpV16B(rhs) })),
+                    .smin, .smax, .umin, .umax => {
+                        if (is_fp) return error.Unsupported;
+                        if (elem != .i64) {
+                            const base: u32 = switch (vop) {
+                                .smax => 0x4e20_6400,
+                                .smin => 0x4e20_6c00,
+                                .umax => 0x6e20_6400,
+                                .umin => 0x6e20_6c00,
+                                else => unreachable,
+                            };
+                            try self.emit(neonIntThreeSame(base, sz, dst, lhs, rhs));
+                        } else {
+                            // NEON lacks `SMIN`/`SMAX`/`UMIN`/`UMAX v.2d`; write directly into
+                            // `dst` when disjoint from `lhs`/`rhs` (saving an `orr`), else stage in `v30`.
+                            const cmp_dst = if (dst != lhs and dst != rhs) dst else a64_target.emitter_scratch_fp;
+                            const cmp_inst = switch (vop) {
+                                .smin => neonIntThreeSame(0x4e20_3400, 3, cmp_dst, rhs, lhs), // cmgt rhs, lhs
+                                .smax => neonIntThreeSame(0x4e20_3400, 3, cmp_dst, lhs, rhs), // cmgt lhs, rhs
+                                .umin => neonIntThreeSame(0x6e20_3400, 3, cmp_dst, rhs, lhs), // cmhi rhs, lhs
+                                .umax => neonIntThreeSame(0x6e20_3400, 3, cmp_dst, lhs, rhs), // cmhi lhs, rhs
+                                else => unreachable,
+                            };
+                            try self.emit(cmp_inst);
+                            try self.emit(.bsl(fpV16B(cmp_dst), fpV16B(lhs), fpV16B(rhs)));
+                            try self.emitVMov(dst, cmp_dst);
+                        }
+                    },
+                }
+            },
+
+            .vreduce => {
+                const rop: ir.VecRedOp = @fromBackingInt(@as(u8, @intCast(vi.payload >> 8)));
+                const elem: ir.VecElem = @fromBackingInt(@as(u8, @intCast(vi.payload & 0xff)));
+                const dst = pregs[0];
+                const src = pregs[1];
+                const vtmp = a64_target.emitter_scratch_fp; // v30
+                const va_tmp = fpAlias(vtmp);
+                const va_src = fpAlias(src);
+
+                switch (rop) {
+                    .add => switch (elem) {
+                        .i8 => {
+                            try self.emit(.addv(va_tmp.b(), va_src.@"16b"()));
+                            try self.emit(.umov(gpW(dst), .{ .alias = va_tmp, .format = .{ .element = .{ .size = .byte, .index = 0 } } }));
+                        },
+                        .i16 => {
+                            try self.emit(.addv(va_tmp.h(), va_src.@"8h"()));
+                            try self.emit(.umov(gpW(dst), .{ .alias = va_tmp, .format = .{ .element = .{ .size = .half, .index = 0 } } }));
+                        },
+                        .i32 => {
+                            try self.emit(.addv(va_tmp.s(), va_src.@"4s"()));
+                            try self.emit(.umov(gpW(dst), .{ .alias = va_tmp, .format = .{ .element = .{ .size = .single, .index = 0 } } }));
+                        },
+                        .i64 => {
+                            try self.emit(.addp(va_tmp.d(), va_src.@"2d"(), .scalar));
+                            try self.emit(.fmov(gpX(dst), .{ .register = va_tmp.d() }));
+                        },
+                        .f32, .f64 => return error.Unsupported,
+                    },
+                    .smin, .smax, .umin, .umax => {
+                        if (elem == .f32 or elem == .f64) return error.Unsupported;
+                        if (elem == .i64) {
+                            const cc: ConditionCode = switch (rop) {
+                                .smin => .lt,
+                                .smax => .gt,
+                                .umin => .lo,
+                                .umax => .hi,
+                                else => unreachable,
+                            };
+                            try self.emit(.umov(gpX(dst), .{ .alias = va_src, .format = .{ .element = .{ .size = .double, .index = 0 } } }));
+                            try self.emit(.umov(scratchX(), .{ .alias = va_src, .format = .{ .element = .{ .size = .double, .index = 1 } } }));
+                            try self.emit(.subs(.xzr, gpX(dst), .{ .register = scratchX() }));
+                            try self.emit(.csel(gpX(dst), gpX(dst), scratchX(), cc));
+                        } else {
+                            const sz = vecElemSize(elem);
+                            const base: u32 = switch (rop) {
+                                .smax => 0x4e30_a800,
+                                .smin => 0x4e31_a800,
+                                .umax => 0x6e30_a800,
+                                .umin => 0x6e31_a800,
+                                else => unreachable,
+                            };
+                            try self.emit(neonAcrossLanes(base, sz, vtmp, src));
+                            const elem_sz: Register.ScalarSize = switch (elem) {
+                                .i8 => .byte,
+                                .i16 => .half,
+                                .i32 => .single,
+                                else => unreachable,
+                            };
+                            try self.emit(.umov(gpW(dst), .{ .alias = va_tmp, .format = .{ .element = .{ .size = elem_sz, .index = 0 } } }));
+                        }
+                    },
+                    .bit_and, .bit_or, .bit_xor => {
+                        if (elem == .f32 or elem == .f64) return error.Unsupported;
+                        const xd = gpX(dst);
+                        const wd = gpW(dst);
+                        try self.emit(.umov(xd, .{ .alias = va_src, .format = .{ .element = .{ .size = .double, .index = 0 } } }));
+                        try self.emit(.umov(scratchX(), .{ .alias = va_src, .format = .{ .element = .{ .size = .double, .index = 1 } } }));
+                        try self.emit(switch (rop) {
+                            .bit_and => .@"and"(xd, xd, .{ .register = scratchX() }),
+                            .bit_or => .orr(xd, xd, .{ .register = scratchX() }),
+                            .bit_xor => .eor(xd, xd, .{ .register = scratchX() }),
+                            else => unreachable,
+                        });
+                        if (elem != .i64) {
+                            try self.emit(.ubfm(scratchX(), xd, .{ .immr = 32, .imms = 63, .N = .doubleword }));
+                            try self.emit(switch (rop) {
+                                .bit_and => .@"and"(wd, wd, .{ .register = scratchW() }),
+                                .bit_or => .orr(wd, wd, .{ .register = scratchW() }),
+                                .bit_xor => .eor(wd, wd, .{ .register = scratchW() }),
+                                else => unreachable,
+                            });
+                        }
+                        if (elem == .i16 or elem == .i8) {
+                            try self.emit(.ubfm(scratchW(), wd, .{ .immr = 16, .imms = 31, .N = .word }));
+                            try self.emit(switch (rop) {
+                                .bit_and => .@"and"(wd, wd, .{ .register = scratchW() }),
+                                .bit_or => .orr(wd, wd, .{ .register = scratchW() }),
+                                .bit_xor => .eor(wd, wd, .{ .register = scratchW() }),
+                                else => unreachable,
+                            });
+                        }
+                        if (elem == .i8) {
+                            try self.emit(.ubfm(scratchW(), wd, .{ .immr = 8, .imms = 31, .N = .word }));
+                            try self.emit(switch (rop) {
+                                .bit_and => .@"and"(wd, wd, .{ .register = scratchW() }),
+                                .bit_or => .orr(wd, wd, .{ .register = scratchW() }),
+                                .bit_xor => .eor(wd, wd, .{ .register = scratchW() }),
+                                else => unreachable,
+                            });
+                            try self.emit(.ubfm(wd, wd, .{ .immr = 0, .imms = 7, .N = .word }));
+                        } else if (elem == .i16) {
+                            try self.emit(.ubfm(wd, wd, .{ .immr = 0, .imms = 15, .N = .word }));
+                        }
+                    },
+                }
+            },
+
+            .vextract => {
+                const lane: u4 = @intCast(vi.payload >> 8);
+                const elem: ir.VecElem = @fromBackingInt(@as(u8, @intCast(vi.payload & 0xff)));
+                const dst = pregs[0];
+                const src = pregs[1];
+                const va_src = fpAlias(src);
+                switch (elem) {
+                    .i8 => try self.emit(.umov(gpW(dst), .{ .alias = va_src, .format = .{ .element = .{ .size = .byte, .index = lane } } })),
+                    .i16 => try self.emit(.umov(gpW(dst), .{ .alias = va_src, .format = .{ .element = .{ .size = .half, .index = lane } } })),
+                    .i32 => try self.emit(.umov(gpW(dst), .{ .alias = va_src, .format = .{ .element = .{ .size = .single, .index = lane } } })),
+                    .i64 => try self.emit(.umov(gpX(dst), .{ .alias = va_src, .format = .{ .element = .{ .size = .double, .index = lane } } })),
+                    .f32 => {
+                        if (lane == 0 and dst == src) return;
+                        try self.emit(.dup(fpS(dst), .{ .alias = va_src, .format = .{ .element = .{ .size = .single, .index = lane } } }));
+                    },
+                    .f64 => {
+                        if (lane == 0 and dst == src) return;
+                        try self.emit(.dup(fpD(dst), .{ .alias = va_src, .format = .{ .element = .{ .size = .double, .index = lane } } }));
+                    },
+                }
+            },
+
+            .vinsert => {
+                const lane: u4 = @intCast(vi.payload >> 8);
+                const elem: ir.VecElem = @fromBackingInt(@as(u8, @intCast(vi.payload & 0xff)));
+                const dst = pregs[0];
+                const vec = pregs[1];
+                var val = pregs[2];
+                // Defensively preserve `val` if an untied caller ever aliased `dst == val` with `dst != vec` on float lanes.
+                if ((elem == .f32 or elem == .f64) and dst != vec and dst == val) {
+                    const vtmp = a64_target.emitter_scratch_fp;
+                    try self.emitVMov(vtmp, val);
+                    val = vtmp;
+                }
+                try self.emitVMov(dst, vec);
+                const va_dst = fpAlias(dst);
+                switch (elem) {
+                    .i8 => try self.emit(.ins(.{ .alias = va_dst, .format = .{ .element = .{ .size = .byte, .index = lane } } }, gpW(val))),
+                    .i16 => try self.emit(.ins(.{ .alias = va_dst, .format = .{ .element = .{ .size = .half, .index = lane } } }, gpW(val))),
+                    .i32 => try self.emit(.ins(.{ .alias = va_dst, .format = .{ .element = .{ .size = .single, .index = lane } } }, gpW(val))),
+                    .i64 => try self.emit(.ins(.{ .alias = va_dst, .format = .{ .element = .{ .size = .double, .index = lane } } }, gpX(val))),
+                    .f32 => try self.emit(.ins(
+                        .{ .alias = va_dst, .format = .{ .element = .{ .size = .single, .index = lane } } },
+                        .{ .alias = fpAlias(val), .format = .{ .element = .{ .size = .single, .index = 0 } } },
+                    )),
+                    .f64 => try self.emit(.ins(
+                        .{ .alias = va_dst, .format = .{ .element = .{ .size = .double, .index = lane } } },
+                        .{ .alias = fpAlias(val), .format = .{ .element = .{ .size = .double, .index = 0 } } },
+                    )),
+                }
+            },
+
+            .vload_ext => {
+                const vl = self.isel.vload_ext_ops.items[vi.payload];
+                const dst = pregs[0];
+                const base = pregs[1];
+                const load_bytes: u8 = @intCast(16 * vl.src_elem.byteSize() / vl.dst_elem.byteSize());
+                const addr = try self.emitMemAddr(base, vl.off, load_bytes);
+                const ld_reg = switch (load_bytes) {
+                    2 => fpAlias(dst).h(),
+                    4 => fpAlias(dst).s(),
+                    8 => fpAlias(dst).d(),
+                    else => return error.Unsupported,
+                };
+                switch (addr.kind) {
+                    .unsigned => try self.emit(.ldr(ld_reg, .{ .unsigned_offset = .{ .base = addr.reg, .offset = addr.u_off } })),
+                    .unscaled => try self.emit(.ldur(ld_reg, addr.reg, addr.s_off)),
+                    .zero => try self.emit(.ldr(ld_reg, .{ .base = addr.reg })),
+                }
+                // Chain `SXTL`/`UXTL` in place from `src_elem` up to `dst_elem`.
+                var cur_bytes = vl.src_elem.byteSize();
+                const dst_bytes = vl.dst_elem.byteSize();
+                while (cur_bytes < dst_bytes) : (cur_bytes *= 2) {
+                    const immh: u4 = switch (cur_bytes) {
+                        1 => 0b0001, // 8b -> 8h
+                        2 => 0b0010, // 4h -> 4s
+                        4 => 0b0100, // 2s -> 2d
+                        else => return error.Unsupported,
+                    };
+                    try self.emit(neonWidenZero(vl.signed, immh, dst, dst));
+                }
+            },
+
+            .vfma => {
+                const elem: ir.VecElem = @fromBackingInt(@as(u8, @intCast(vi.payload)));
+                const is_f64 = (elem == .f64);
+                const dst = pregs[0];
+                const a_r = pregs[1];
+                const b_r = pregs[2];
+                const c_r = pregs[3];
+                if (dst == c_r) {
+                    try self.emit(neonFpThreeSame(0x4e20_cc00, is_f64, dst, a_r, b_r));
+                } else if (dst == a_r or dst == b_r) {
+                    const vtmp = a64_target.emitter_scratch_fp; // v30
+                    try self.emitVMov(vtmp, c_r);
+                    try self.emit(neonFpThreeSame(0x4e20_cc00, is_f64, vtmp, a_r, b_r));
+                    try self.emitVMov(dst, vtmp);
+                } else {
+                    try self.emitVMov(dst, c_r);
+                    try self.emit(neonFpThreeSame(0x4e20_cc00, is_f64, dst, a_r, b_r));
+                }
+            },
+
+            .vcmp => {
+                const elem: ir.VecElem = @fromBackingInt(@as(u8, @intCast(vi.payload & 0x0f)));
+                const is_float = ((vi.payload >> 4) & 1) != 0;
+                const cond_raw: u8 = @intCast(vi.payload >> 8);
+                const dst = pregs[0];
+                const lhs = pregs[1];
+                const rhs = pregs[2];
+                const vtmp = a64_target.emitter_scratch_fp; // v30
+                if (!is_float) {
+                    const cond: ICmpCond = @fromBackingInt(cond_raw);
+                    const sz = vecElemSize(elem);
+                    switch (cond) {
+                        .eq => try self.emit(neonIntThreeSame(0x6e20_8c00, sz, dst, lhs, rhs)),
+                        .ne => {
+                            try self.emit(neonIntThreeSame(0x6e20_8c00, sz, dst, lhs, rhs));
+                            try self.emit(.not(fpV16B(dst), fpV16B(dst)));
+                        },
+                        .sgt => try self.emit(neonIntThreeSame(0x4e20_3400, sz, dst, lhs, rhs)),
+                        .sge => try self.emit(neonIntThreeSame(0x4e20_3c00, sz, dst, lhs, rhs)),
+                        .slt => try self.emit(neonIntThreeSame(0x4e20_3400, sz, dst, rhs, lhs)),
+                        .sle => try self.emit(neonIntThreeSame(0x4e20_3c00, sz, dst, rhs, lhs)),
+                        .ugt => try self.emit(neonIntThreeSame(0x6e20_3400, sz, dst, lhs, rhs)),
+                        .uge => try self.emit(neonIntThreeSame(0x6e20_3c00, sz, dst, lhs, rhs)),
+                        .ult => try self.emit(neonIntThreeSame(0x6e20_3400, sz, dst, rhs, lhs)),
+                        .ule => try self.emit(neonIntThreeSame(0x6e20_3c00, sz, dst, rhs, lhs)),
+                    }
+                } else {
+                    // NEON `FCMEQ`/`FCMGT`/`FCMGE` all return 0 on NaN (ordered).
+                    // Compound predicates (`one`, `ueq`, `ord`, `uno`) stage the first
+                    // comparison in `v30` so `dst == lhs` or `dst == rhs` stays exact.
+                    const cond: FCmpCond = @fromBackingInt(cond_raw);
+                    const is_f64 = (elem == .f64);
+                    switch (cond) {
+                        .oeq => try self.emit(neonFpThreeSame(0x4e20_e400, is_f64, dst, lhs, rhs)),
+                        .ogt => try self.emit(neonFpThreeSame(0x6ea0_e400, is_f64, dst, lhs, rhs)),
+                        .oge => try self.emit(neonFpThreeSame(0x6e20_e400, is_f64, dst, lhs, rhs)),
+                        .olt => try self.emit(neonFpThreeSame(0x6ea0_e400, is_f64, dst, rhs, lhs)),
+                        .ole => try self.emit(neonFpThreeSame(0x6e20_e400, is_f64, dst, rhs, lhs)),
+                        .one => {
+                            try self.emit(neonFpThreeSame(0x6ea0_e400, is_f64, vtmp, lhs, rhs));
+                            try self.emit(neonFpThreeSame(0x6ea0_e400, is_f64, dst, rhs, lhs));
+                            try self.emit(.orr(fpV16B(dst), fpV16B(dst), .{ .register = fpV16B(vtmp) }));
+                        },
+                        .ord => {
+                            try self.emit(neonFpThreeSame(0x6e20_e400, is_f64, vtmp, lhs, rhs));
+                            try self.emit(neonFpThreeSame(0x6ea0_e400, is_f64, dst, rhs, lhs));
+                            try self.emit(.orr(fpV16B(dst), fpV16B(dst), .{ .register = fpV16B(vtmp) }));
+                        },
+                        .uno => {
+                            try self.emit(neonFpThreeSame(0x6e20_e400, is_f64, vtmp, lhs, rhs));
+                            try self.emit(neonFpThreeSame(0x6ea0_e400, is_f64, dst, rhs, lhs));
+                            try self.emit(.orr(fpV16B(dst), fpV16B(dst), .{ .register = fpV16B(vtmp) }));
+                            try self.emit(.not(fpV16B(dst), fpV16B(dst)));
+                        },
+                        .une => {
+                            try self.emit(neonFpThreeSame(0x4e20_e400, is_f64, dst, lhs, rhs));
+                            try self.emit(.not(fpV16B(dst), fpV16B(dst)));
+                        },
+                        .ule => {
+                            try self.emit(neonFpThreeSame(0x6ea0_e400, is_f64, dst, lhs, rhs));
+                            try self.emit(.not(fpV16B(dst), fpV16B(dst)));
+                        },
+                        .ult => {
+                            try self.emit(neonFpThreeSame(0x6e20_e400, is_f64, dst, lhs, rhs));
+                            try self.emit(.not(fpV16B(dst), fpV16B(dst)));
+                        },
+                        .uge => {
+                            try self.emit(neonFpThreeSame(0x6ea0_e400, is_f64, dst, rhs, lhs));
+                            try self.emit(.not(fpV16B(dst), fpV16B(dst)));
+                        },
+                        .ugt => {
+                            try self.emit(neonFpThreeSame(0x6e20_e400, is_f64, dst, rhs, lhs));
+                            try self.emit(.not(fpV16B(dst), fpV16B(dst)));
+                        },
+                        .ueq => {
+                            try self.emit(neonFpThreeSame(0x6ea0_e400, is_f64, vtmp, lhs, rhs));
+                            try self.emit(neonFpThreeSame(0x6ea0_e400, is_f64, dst, rhs, lhs));
+                            try self.emit(.orr(fpV16B(dst), fpV16B(dst), .{ .register = fpV16B(vtmp) }));
+                            try self.emit(.not(fpV16B(dst), fpV16B(dst)));
+                        },
+                    }
+                }
+            },
+
+            .vselect => {
+                const dst = pregs[0];
+                const mask_r = pregs[1];
+                const t_r = pregs[2];
+                const f_r = pregs[3];
+                if (dst == mask_r) {
+                    try self.emit(.bsl(fpV16B(dst), fpV16B(t_r), fpV16B(f_r)));
+                } else if (dst == t_r or dst == f_r) {
+                    const vtmp = a64_target.emitter_scratch_fp; // v30
+                    try self.emitVMov(vtmp, mask_r);
+                    try self.emit(.bsl(fpV16B(vtmp), fpV16B(t_r), fpV16B(f_r)));
+                    try self.emitVMov(dst, vtmp);
+                } else {
+                    try self.emitVMov(dst, mask_r);
+                    try self.emit(.bsl(fpV16B(dst), fpV16B(t_r), fpV16B(f_r)));
+                }
             },
         }
     }
@@ -2116,4 +2595,733 @@ test "AArch64 emitMir: emitCmpRegs normalizes rhs into w17 before overwriting w1
     // Instruction 0 MUST read `w16` into `w17` BEFORE instruction 1 writes `w16`!
     try testing.expectEqual(Instruction.ubfm(.w17, .w16, .{ .immr = 0, .imms = 7, .N = .word }), bodyFwdAt(&res.mir, 0));
     try testing.expectEqual(Instruction.ubfm(.w16, .w0, .{ .immr = 0, .imms = 7, .N = .word }), bodyFwdAt(&res.mir, 1));
+}
+
+// ============================================================================
+// NEON `emitMir` unit tests
+// ============================================================================
+
+const vec_loop_mod = @import("../../vec_loop.zig");
+const simplify_cfg_mod = @import("../../simplify_cfg.zig");
+const mach_licm_mod = @import("../../mach_licm.zig");
+
+fn instWord(inst: Instruction) u32 {
+    return @bitCast(inst);
+}
+
+fn emitTestFunc(gpa: Allocator, f: *const ir.Func) !struct { isel: IselResult, alloc: regalloc.AllocResult, mir: Mir } {
+    var cfg = try cfg_mod.Cfg.compute(gpa, f);
+    defer cfg.deinit(gpa);
+    var isel_res = try a64_isel.select(gpa, f, &cfg, .{});
+    errdefer isel_res.deinit(gpa);
+    _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+    var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+    errdefer alloc.deinit(gpa);
+    var res = try emitMir(gpa, null, f, &isel_res, &alloc);
+    errdefer res.mir.deinit(gpa);
+    return .{ .isel = isel_res, .alloc = alloc, .mir = res.mir };
+}
+
+fn findOp(vf: *const mach.VFunc, target_op: A64Op) ?mach.VInst {
+    for (vf.insts.items) |vi| {
+        if (@as(A64Op, @fromBackingInt(vi.arch_op)) == target_op) return vi;
+    }
+    return null;
+}
+
+test "AArch64 emitMir NEON: vzero, vsplat, vbin (incl. i64 minmax alias & disjoint), vreduce, vextract/vinsert" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    // 1. `vzero` direct + remat emits `movi vD.16b, #0`.
+    {
+        var f = ir.Func.init("t_vzero", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const vz = try f.appendInst(gpa, bb0, .vzero, .v128, .{ .none = {} });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p, .val = vz, .off = 0, .flags = ir.MemFlags.fromAlign(16) } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        var e = try emitTestFunc(gpa, &f);
+        defer {
+            e.mir.deinit(gpa);
+            e.alloc.deinit(gpa);
+            e.isel.deinit(gpa);
+        }
+        const v0 = bodyFwdAt(&e.mir, 0);
+        try testing.expectEqual(@as(u32, 0x4f00_e400), instWord(v0) & 0xffff_ffe0);
+        // Also check `emitRemat` directly.
+        var layout = try frame_layout.compute(gpa, &f, .{});
+        defer layout.deinit(gpa);
+        var em: Emitter = .{ .gpa = gpa, .ip = null, .ssa_func = &f, .isel = &e.isel, .alloc = &e.alloc, .layout = &layout };
+        defer em.deinit();
+        const vz_vid = mach.VInstId.fromIndex(1);
+        try em.emitRemat(vz_vid, a64_target.fp.v5);
+        try testing.expectEqual(Instruction.movi(Register.Alias.v5.@"16b"(), 0, .{ .lsl = 0 }), em.body_fwd.items[0]);
+    }
+
+    // 2. `vsplat` for all 6 element types.
+    inline for ([_]ir.VecElem{ .i8, .i16, .i32, .i64, .f32, .f64 }) |elem| {
+        var f = ir.Func.init("t_vsplat", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const s = try f.addBlockParam(gpa, bb0, elem.scalarType());
+        const vs = try f.appendInst(gpa, bb0, .vsplat, .v128, .{ .vsplat = .{ .elem = elem, .a = s } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p, .val = vs, .off = 0, .flags = ir.MemFlags.fromAlign(16) } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        var e = try emitTestFunc(gpa, &f);
+        defer {
+            e.mir.deinit(gpa);
+            e.alloc.deinit(gpa);
+            e.isel.deinit(gpa);
+        }
+        try testing.expect(e.mir.body.len == 2);
+        const dup_w = instWord(bodyFwdAt(&e.mir, 0));
+        // `DUP (general)` has bits 31..21 = 0x4e00_0000 >> 21, `imm4` = 0001; `DUP (element)` has `imm4` = 0000.
+        try testing.expectEqual(@as(u32, 0x4e00_0400), dup_w & 0xffe0_0400);
+    }
+
+    // 3. `vbin` `i64` minmax: disjoint `dst != lhs && dst != rhs` omits trailing `orr`; aliased `dst == lhs` uses `v30`.
+    for ([_]ir.VecBinOp{ .smin, .smax, .umin, .umax }) |vop| {
+        var f = ir.Func.init("t_vbin_i64_mm", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const va = try f.appendInst(gpa, bb0, .load, .v128, .{ .load = .{ .ptr = p, .off = 0, .flags = ir.MemFlags.fromAlign(16) } });
+        const vb = try f.appendInst(gpa, bb0, .load, .v128, .{ .load = .{ .ptr = p, .off = 16, .flags = ir.MemFlags.fromAlign(16) } });
+        const vc = try f.appendInst(gpa, bb0, .vbin, .v128, .{ .vbin = .{ .op = vop, .elem = .i64, .a = va, .b = vb } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p, .val = vc, .off = 32, .flags = ir.MemFlags.fromAlign(16) } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        var e = try emitTestFunc(gpa, &f);
+        defer {
+            e.mir.deinit(gpa);
+            e.alloc.deinit(gpa);
+            e.isel.deinit(gpa);
+        }
+        const vi = findOp(&e.isel.vfunc, .vbin).?;
+
+        // Disjoint: `dst = v4, lhs = v1, rhs = v2` -> exactly 2 instructions (`cmgt`/`cmhi` + `bsl`) into `v4`!
+        e.alloc.operand_regs[vi.operands.start + 0] = a64_target.fp.v4;
+        e.alloc.operand_regs[vi.operands.start + 1] = a64_target.fp.v1;
+        e.alloc.operand_regs[vi.operands.start + 2] = a64_target.fp.v2;
+        var res_d = try emitMir(gpa, null, &f, &e.isel, &e.alloc);
+        defer res_d.mir.deinit(gpa);
+        // load, load, cmgt/cmhi, bsl, store => 5 instructions (NO trailing orr!).
+        try testing.expectEqual(@as(usize, 5), res_d.mir.body.len);
+        try testing.expectEqual(@as(u32, 4), instWord(bodyFwdAt(&res_d.mir, 2)) & 0x1f);
+        try testing.expectEqual(Instruction.bsl(Register.Alias.v4.@"16b"(), Register.Alias.v1.@"16b"(), Register.Alias.v2.@"16b"()), bodyFwdAt(&res_d.mir, 3));
+
+        // Aliased: `dst = v1, lhs = v1, rhs = v2` -> 3 instructions via `v30` (`cmgt`/`cmhi` + `bsl` + `orr`)!
+        e.alloc.operand_regs[vi.operands.start + 0] = a64_target.fp.v1;
+        var res_a = try emitMir(gpa, null, &f, &e.isel, &e.alloc);
+        defer res_a.mir.deinit(gpa);
+        try testing.expectEqual(@as(usize, 6), res_a.mir.body.len);
+        try testing.expectEqual(@as(u32, 30), instWord(bodyFwdAt(&res_a.mir, 2)) & 0x1f);
+        try testing.expectEqual(Instruction.bsl(Register.Alias.v30.@"16b"(), Register.Alias.v1.@"16b"(), Register.Alias.v2.@"16b"()), bodyFwdAt(&res_a.mir, 3));
+        try testing.expectEqual(Instruction.orr(Register.Alias.v1.@"16b"(), Register.Alias.v30.@"16b"(), .{ .register = Register.Alias.v30.@"16b"() }), bodyFwdAt(&res_a.mir, 4));
+    }
+
+    // 4. `vbin` remaining integer & float ops.
+    {
+        const Spec = struct { op: ir.VecBinOp, elem: ir.VecElem, expect_mask: u32, expect_val: u32 };
+        const specs = [_]Spec{
+            .{ .op = .add, .elem = .i8, .expect_mask = 0xffe0_fc00, .expect_val = 0x4e20_8400 },
+            .{ .op = .sub, .elem = .i16, .expect_mask = 0xffe0_fc00, .expect_val = 0x6e60_8400 },
+            .{ .op = .mul, .elem = .i32, .expect_mask = 0xffe0_fc00, .expect_val = 0x4ea0_9c00 },
+            .{ .op = .smin, .elem = .i16, .expect_mask = 0xffe0_fc00, .expect_val = 0x4e60_6c00 },
+            .{ .op = .smax, .elem = .i32, .expect_mask = 0xffe0_fc00, .expect_val = 0x4ea0_6400 },
+            .{ .op = .umin, .elem = .i8, .expect_mask = 0xffe0_fc00, .expect_val = 0x6e20_6c00 },
+            .{ .op = .umax, .elem = .i16, .expect_mask = 0xffe0_fc00, .expect_val = 0x6e60_6400 },
+            .{ .op = .add, .elem = .f32, .expect_mask = 0xffe0_fc00, .expect_val = 0x4e20_d400 },
+            .{ .op = .sub, .elem = .f64, .expect_mask = 0xffe0_fc00, .expect_val = 0x4ee0_d400 },
+            .{ .op = .mul, .elem = .f64, .expect_mask = 0xffe0_fc00, .expect_val = 0x6e60_dc00 },
+        };
+        for (specs) |sp| {
+            var f = ir.Func.init("t_vbin", .{ .ptr_bits = 64, .endian = .little });
+            defer f.deinit(gpa);
+            const bb0 = try f.addBlock(gpa);
+            const p = try f.addBlockParam(gpa, bb0, .ptr);
+            const va = try f.appendInst(gpa, bb0, .load, .v128, .{ .load = .{ .ptr = p, .off = 0, .flags = ir.MemFlags.fromAlign(16) } });
+            const vb = try f.appendInst(gpa, bb0, .load, .v128, .{ .load = .{ .ptr = p, .off = 16, .flags = ir.MemFlags.fromAlign(16) } });
+            const vc = try f.appendInst(gpa, bb0, .vbin, .v128, .{ .vbin = .{ .op = sp.op, .elem = sp.elem, .a = va, .b = vb } });
+            _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p, .val = vc, .off = 32, .flags = ir.MemFlags.fromAlign(16) } });
+            _ = try f.addRet(gpa, bb0, &.{});
+            var e = try emitTestFunc(gpa, &f);
+            defer {
+                e.mir.deinit(gpa);
+                e.alloc.deinit(gpa);
+                e.isel.deinit(gpa);
+            }
+            try testing.expectEqual(sp.expect_val, instWord(bodyFwdAt(&e.mir, 2)) & sp.expect_mask);
+        }
+    }
+
+    // 5. `vreduce` across all 8 `VecRedOp`s and all 4 integer widths (`i8..i64`).
+    for ([_]ir.VecElem{ .i8, .i16, .i32, .i64 }) |elem| {
+        for ([_]ir.VecRedOp{ .add, .bit_and, .bit_or, .bit_xor, .smin, .smax, .umin, .umax }) |rop| {
+            var f = ir.Func.init("t_vred", .{ .ptr_bits = 64, .endian = .little });
+            defer f.deinit(gpa);
+            try f.addRetType(gpa, elem.scalarType());
+            const bb0 = try f.addBlock(gpa);
+            const p = try f.addBlockParam(gpa, bb0, .ptr);
+            const v = try f.appendInst(gpa, bb0, .load, .v128, .{ .load = .{ .ptr = p, .off = 0, .flags = ir.MemFlags.fromAlign(16) } });
+            const r = try f.appendInst(gpa, bb0, .vreduce, elem.scalarType(), .{ .vred = .{ .op = rop, .elem = elem, .a = v } });
+            _ = try f.addRet(gpa, bb0, &.{r});
+            var e = try emitTestFunc(gpa, &f);
+            defer {
+                e.mir.deinit(gpa);
+                e.alloc.deinit(gpa);
+                e.isel.deinit(gpa);
+            }
+            try testing.expect(e.mir.body.len >= 3);
+            if (rop == .add and elem == .i64) {
+                try testing.expectEqual(Instruction.addp(Register.Alias.v30.d(), Register.Alias.v0.@"2d"(), .scalar), bodyFwdAt(&e.mir, 1));
+            } else if (rop == .smax and elem == .i32) {
+                try testing.expectEqual(@as(u32, 0x4eb0_a81e), instWord(bodyFwdAt(&e.mir, 1))); // smaxv s30, v0.4s
+            } else if (rop == .umin and elem == .i8) {
+                try testing.expectEqual(@as(u32, 0x6e31_a81e), instWord(bodyFwdAt(&e.mir, 1))); // uminv b30, v0.16b
+            } else if (rop == .bit_xor and elem == .i8) {
+                // Must end with byte zero-mask `ubfm w0, w0, #0, #7`.
+                try testing.expectEqual(Instruction.ubfm(.w0, .w0, .{ .immr = 0, .imms = 7, .N = .word }), bodyFwdAt(&e.mir, e.mir.body.len - 1));
+            }
+        }
+    }
+
+    // 6. `vextract` (incl. `lane == 0` float self-extract no-op) & `vinsert` (incl. `dst != vec && dst == val` on float).
+    {
+        var f = ir.Func.init("t_vext_f64_noop", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .f64);
+        const bb0 = try f.addBlock(gpa);
+        const v = try f.addBlockParam(gpa, bb0, .v128);
+        const x = try f.appendInst(gpa, bb0, .vextract, .f64, .{ .vextract = .{ .elem = .f64, .lane = 0, .a = v } });
+        _ = try f.addRet(gpa, bb0, &.{x});
+        var e = try emitTestFunc(gpa, &f);
+        defer {
+            e.mir.deinit(gpa);
+            e.alloc.deinit(gpa);
+            e.isel.deinit(gpa);
+        }
+        const vi = findOp(&e.isel.vfunc, .vextract).?;
+        e.alloc.operand_regs[vi.operands.start + 0] = a64_target.fp.v0;
+        e.alloc.operand_regs[vi.operands.start + 1] = a64_target.fp.v0;
+        var res = try emitMir(gpa, null, &f, &e.isel, &e.alloc);
+        defer res.mir.deinit(gpa);
+        try testing.expectEqual(@as(usize, 0), res.mir.body.len);
+    }
+    {
+        var f = ir.Func.init("t_vins_f32_alias", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const val = try f.addBlockParam(gpa, bb0, .f32);
+        const vec = try f.appendInst(gpa, bb0, .load, .v128, .{ .load = .{ .ptr = p, .off = 0, .flags = ir.MemFlags.fromAlign(16) } });
+        const ins = try f.appendInst(gpa, bb0, .vinsert, .v128, .{ .vinsert = .{ .elem = .f32, .lane = 2, .vec = vec, .val = val } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p, .val = ins, .off = 16, .flags = ir.MemFlags.fromAlign(16) } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        var e = try emitTestFunc(gpa, &f);
+        defer {
+            e.mir.deinit(gpa);
+            e.alloc.deinit(gpa);
+            e.isel.deinit(gpa);
+        }
+        const vi = findOp(&e.isel.vfunc, .vinsert).?;
+        // Force `dst == val == v0` and `vec == v2` (`dst != vec && dst == val`).
+        e.alloc.operand_regs[vi.operands.start + 0] = a64_target.fp.v0;
+        e.alloc.operand_regs[vi.operands.start + 1] = a64_target.fp.v2;
+        e.alloc.operand_regs[vi.operands.start + 2] = a64_target.fp.v0;
+        var res = try emitMir(gpa, null, &f, &e.isel, &e.alloc);
+        defer res.mir.deinit(gpa);
+        // load, orr v30<-v0, orr v0<-v2, ins v0.s[2]<-v30.s[0], store => 5 insts.
+        try testing.expectEqual(@as(usize, 5), res.mir.body.len);
+        try testing.expectEqual(Instruction.orr(Register.Alias.v30.@"16b"(), Register.Alias.v0.@"16b"(), .{ .register = Register.Alias.v0.@"16b"() }), bodyFwdAt(&res.mir, 1));
+        try testing.expectEqual(Instruction.orr(Register.Alias.v0.@"16b"(), Register.Alias.v2.@"16b"(), .{ .register = Register.Alias.v2.@"16b"() }), bodyFwdAt(&res.mir, 2));
+        try testing.expectEqual(Instruction.ins(
+            .{ .alias = .v0, .format = .{ .element = .{ .size = .single, .index = 2 } } },
+            .{ .alias = .v30, .format = .{ .element = .{ .size = .single, .index = 0 } } },
+        ), bodyFwdAt(&res.mir, 3));
+    }
+}
+
+test "AArch64 emitMir NEON: all 6 vload_ext pairs, vfma/vselect/vcmp aliasing, 16B move/spill/mem" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    // 1. All 6 widening pairs (signed & unsigned) + unsigned/unscaled/large offsets.
+    const Pair = struct { src: ir.VecElem, dst: ir.VecElem, steps: usize };
+    const pairs = [_]Pair{
+        .{ .src = .i8, .dst = .i16, .steps = 1 },
+        .{ .src = .i8, .dst = .i32, .steps = 2 },
+        .{ .src = .i8, .dst = .i64, .steps = 3 },
+        .{ .src = .i16, .dst = .i32, .steps = 1 },
+        .{ .src = .i16, .dst = .i64, .steps = 2 },
+        .{ .src = .i32, .dst = .i64, .steps = 1 },
+    };
+    const offs = [_]i32{ 16, -7, 40001 };
+    for (pairs) |pair| {
+        for ([_]bool{ false, true }) |signed| {
+            for (offs) |off| {
+                var f = ir.Func.init("t_vload_ext", .{ .ptr_bits = 64, .endian = .little });
+                defer f.deinit(gpa);
+                const bb0 = try f.addBlock(gpa);
+                const p = try f.addBlockParam(gpa, bb0, .ptr);
+                const vl = try f.appendInst(gpa, bb0, .vload_ext, .v128, .{ .vload_ext = .{
+                    .src_elem = pair.src,
+                    .dst_elem = pair.dst,
+                    .signed = signed,
+                    .flags = ir.MemFlags.fromAlign(1),
+                    .ptr = p,
+                    .off = off,
+                } });
+                _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p, .val = vl, .off = 0, .flags = ir.MemFlags.fromAlign(16) } });
+                _ = try f.addRet(gpa, bb0, &.{});
+                var e = try emitTestFunc(gpa, &f);
+                defer {
+                    e.mir.deinit(gpa);
+                    e.alloc.deinit(gpa);
+                    e.isel.deinit(gpa);
+                }
+                // Check `sshll`/`ushll #0` widening opcode prefix sits immediately before the final `str q`.
+                const want_hi: u32 = if (signed) 0x0f00_a400 else 0x2f00_a400;
+                const base_idx = e.mir.body.len - 1 - pair.steps;
+                for (0..pair.steps) |s_i| {
+                    const w = instWord(bodyFwdAt(&e.mir, base_idx + s_i));
+                    try testing.expectEqual(want_hi, w & 0xffc0_fc00);
+                }
+                // For large offset `40001` (> 32760), `x17` scratch materialization precedes the load.
+                if (off == 40001) {
+                    try testing.expect(base_idx >= 3);
+                }
+            }
+        }
+    }
+
+    // 2. `vfma` forced aliasing (`dst == a` and `dst == b`) stages `c` in `v30`.
+    {
+        var f = ir.Func.init("t_vfma_alias", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const va = try f.appendInst(gpa, bb0, .load, .v128, .{ .load = .{ .ptr = p, .off = 0, .flags = ir.MemFlags.fromAlign(16) } });
+        const vb = try f.appendInst(gpa, bb0, .load, .v128, .{ .load = .{ .ptr = p, .off = 16, .flags = ir.MemFlags.fromAlign(16) } });
+        const vc = try f.appendInst(gpa, bb0, .load, .v128, .{ .load = .{ .ptr = p, .off = 32, .flags = ir.MemFlags.fromAlign(16) } });
+        const fm = try f.appendInst(gpa, bb0, .vfma, .v128, .{ .vfma = .{ .elem = .f32, .a = va, .b = vb, .c = vc } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p, .val = fm, .off = 48, .flags = ir.MemFlags.fromAlign(16) } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        var e = try emitTestFunc(gpa, &f);
+        defer {
+            e.mir.deinit(gpa);
+            e.alloc.deinit(gpa);
+            e.isel.deinit(gpa);
+        }
+        const vi = findOp(&e.isel.vfunc, .vfma).?;
+        for ([_]struct { d: mach.PhysReg, a: mach.PhysReg, b: mach.PhysReg, c: mach.PhysReg }{
+            .{ .d = a64_target.fp.v1, .a = a64_target.fp.v1, .b = a64_target.fp.v2, .c = a64_target.fp.v3 },
+            .{ .d = a64_target.fp.v2, .a = a64_target.fp.v1, .b = a64_target.fp.v2, .c = a64_target.fp.v3 },
+        }) |case| {
+            e.alloc.operand_regs[vi.operands.start + 0] = case.d;
+            e.alloc.operand_regs[vi.operands.start + 1] = case.a;
+            e.alloc.operand_regs[vi.operands.start + 2] = case.b;
+            e.alloc.operand_regs[vi.operands.start + 3] = case.c;
+            var res = try emitMir(gpa, null, &f, &e.isel, &e.alloc);
+            defer res.mir.deinit(gpa);
+            // 3 loads, orr v30<-v3, fmla v30, v1, v2, orr dst<-v30, store => 7 insts.
+            try testing.expectEqual(@as(usize, 7), res.mir.body.len);
+            try testing.expectEqual(Instruction.orr(Register.Alias.v30.@"16b"(), Register.Alias.v3.@"16b"(), .{ .register = Register.Alias.v3.@"16b"() }), bodyFwdAt(&res.mir, 3));
+            try testing.expectEqual(@as(u32, 0x4e22_cc3e), instWord(bodyFwdAt(&res.mir, 4))); // fmla v30.4s, v1.4s, v2.4s
+        }
+    }
+
+    // 3. `vselect` forced aliasing (`dst == t` and `dst == f`) stages `mask` in `v30`.
+    {
+        var f = ir.Func.init("t_vsel_alias", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const vm = try f.appendInst(gpa, bb0, .load, .v128, .{ .load = .{ .ptr = p, .off = 0, .flags = ir.MemFlags.fromAlign(16) } });
+        const vt = try f.appendInst(gpa, bb0, .load, .v128, .{ .load = .{ .ptr = p, .off = 16, .flags = ir.MemFlags.fromAlign(16) } });
+        const vf = try f.appendInst(gpa, bb0, .load, .v128, .{ .load = .{ .ptr = p, .off = 32, .flags = ir.MemFlags.fromAlign(16) } });
+        const vs = try f.appendInst(gpa, bb0, .vselect, .v128, .{ .vselect = .{ .elem = .i32, .mask = vm, .t = vt, .f = vf } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p, .val = vs, .off = 48, .flags = ir.MemFlags.fromAlign(16) } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        var e = try emitTestFunc(gpa, &f);
+        defer {
+            e.mir.deinit(gpa);
+            e.alloc.deinit(gpa);
+            e.isel.deinit(gpa);
+        }
+        const vi = findOp(&e.isel.vfunc, .vselect).?;
+        for ([_]mach.PhysReg{ a64_target.fp.v2, a64_target.fp.v3 }) |dst_r| {
+            e.alloc.operand_regs[vi.operands.start + 0] = dst_r;
+            e.alloc.operand_regs[vi.operands.start + 1] = a64_target.fp.v1;
+            e.alloc.operand_regs[vi.operands.start + 2] = a64_target.fp.v2;
+            e.alloc.operand_regs[vi.operands.start + 3] = a64_target.fp.v3;
+            var res = try emitMir(gpa, null, &f, &e.isel, &e.alloc);
+            defer res.mir.deinit(gpa);
+            try testing.expectEqual(@as(usize, 7), res.mir.body.len);
+            try testing.expectEqual(Instruction.orr(Register.Alias.v30.@"16b"(), Register.Alias.v1.@"16b"(), .{ .register = Register.Alias.v1.@"16b"() }), bodyFwdAt(&res.mir, 3));
+            try testing.expectEqual(Instruction.bsl(Register.Alias.v30.@"16b"(), Register.Alias.v2.@"16b"(), Register.Alias.v3.@"16b"()), bodyFwdAt(&res.mir, 4));
+        }
+    }
+
+    // 4. All 10 `ICmpCond` & all 14 `FCmpCond` `vcmp` ops (plus forced `dst == lhs`/`rhs` on compound FP preds).
+    inline for ([_]ICmpCond{ .eq, .ne, .slt, .sle, .sgt, .sge, .ult, .ule, .ugt, .uge }) |ic| {
+        var f = ir.Func.init("t_vcmp_i", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const va = try f.appendInst(gpa, bb0, .load, .v128, .{ .load = .{ .ptr = p, .off = 0, .flags = ir.MemFlags.fromAlign(16) } });
+        const vb = try f.appendInst(gpa, bb0, .load, .v128, .{ .load = .{ .ptr = p, .off = 16, .flags = ir.MemFlags.fromAlign(16) } });
+        const vc = try f.appendInst(gpa, bb0, .vcmp, .v128, .{ .vcmp = .{ .elem = .i32, .is_float = false, .cond = @backingInt(ic), .a = va, .b = vb } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p, .val = vc, .off = 32, .flags = ir.MemFlags.fromAlign(16) } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        var e = try emitTestFunc(gpa, &f);
+        defer {
+            e.mir.deinit(gpa);
+            e.alloc.deinit(gpa);
+            e.isel.deinit(gpa);
+        }
+        try testing.expectEqual(@as(usize, if (ic == .ne) 5 else 4), e.mir.body.len);
+    }
+    inline for ([_]FCmpCond{ .oeq, .one, .olt, .ole, .ogt, .oge, .ord, .ueq, .une, .ult, .ule, .ugt, .uge, .uno }) |fc| {
+        var f = ir.Func.init("t_vcmp_f", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const va = try f.appendInst(gpa, bb0, .load, .v128, .{ .load = .{ .ptr = p, .off = 0, .flags = ir.MemFlags.fromAlign(16) } });
+        const vb = try f.appendInst(gpa, bb0, .load, .v128, .{ .load = .{ .ptr = p, .off = 16, .flags = ir.MemFlags.fromAlign(16) } });
+        const vc = try f.appendInst(gpa, bb0, .vcmp, .v128, .{ .vcmp = .{ .elem = .f64, .is_float = true, .cond = @backingInt(fc), .a = va, .b = vb } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p, .val = vc, .off = 32, .flags = ir.MemFlags.fromAlign(16) } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        var e = try emitTestFunc(gpa, &f);
+        defer {
+            e.mir.deinit(gpa);
+            e.alloc.deinit(gpa);
+            e.isel.deinit(gpa);
+        }
+        const vi = findOp(&e.isel.vfunc, .vcmp).?;
+        const is_compound = (fc == .one or fc == .ord or fc == .uno or fc == .ueq);
+        if (is_compound) {
+            for ([_]mach.PhysReg{ a64_target.fp.v1, a64_target.fp.v2 }) |dst_r| {
+                e.alloc.operand_regs[vi.operands.start + 0] = dst_r;
+                e.alloc.operand_regs[vi.operands.start + 1] = a64_target.fp.v1;
+                e.alloc.operand_regs[vi.operands.start + 2] = a64_target.fp.v2;
+                var res = try emitMir(gpa, null, &f, &e.isel, &e.alloc);
+                defer res.mir.deinit(gpa);
+                // First compare writes `v30`, second writes `dst_r`, then `orr dst, dst, v30` (+ `not` for `uno`/`ueq`).
+                try testing.expectEqual(@as(u32, 30), instWord(bodyFwdAt(&res.mir, 2)) & 0x1f);
+                try testing.expectEqual(@as(u32, dst_r.index()), instWord(bodyFwdAt(&res.mir, 3)) & 0x1f);
+                const r_d = if (dst_r == a64_target.fp.v1) Register.Alias.v1.@"16b"() else Register.Alias.v2.@"16b"();
+                try testing.expectEqual(Instruction.orr(r_d, r_d, .{ .register = Register.Alias.v30.@"16b"() }), bodyFwdAt(&res.mir, 4));
+            }
+        }
+    }
+
+    // 5. 16-byte `emitEdit(.move_reg)`, `emitSpLoad`/`emitSpStore` (`<= 65520` and `> 65520`), and `v128` `load`/`store` offsets.
+    {
+        var f = ir.Func.init("t_v128_mem_edits", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const v0 = try f.appendInst(gpa, bb0, .load, .v128, .{ .load = .{ .ptr = p, .off = 32, .flags = ir.MemFlags.fromAlign(16) } });
+        const v1 = try f.appendInst(gpa, bb0, .load, .v128, .{ .load = .{ .ptr = p, .off = -16, .flags = ir.MemFlags.fromAlign(16) } });
+        const v2 = try f.appendInst(gpa, bb0, .load, .v128, .{ .load = .{ .ptr = p, .off = 70000, .flags = ir.MemFlags.fromAlign(16) } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p, .val = v0, .off = 64, .flags = ir.MemFlags.fromAlign(16) } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p, .val = v1, .off = -32, .flags = ir.MemFlags.fromAlign(16) } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p, .val = v2, .off = 70016, .flags = ir.MemFlags.fromAlign(16) } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        var e = try emitTestFunc(gpa, &f);
+        defer {
+            e.mir.deinit(gpa);
+            e.alloc.deinit(gpa);
+            e.isel.deinit(gpa);
+        }
+        // Check `ldr q` unsigned, `ldur q` unscaled, `add`/`mov`+`ldr q` large offset.
+        try testing.expectEqual(Instruction.ldr(Register.Alias.v0.q(), .{ .unsigned_offset = .{ .base = .x0, .offset = 32 } }), bodyFwdAt(&e.mir, 0));
+        try testing.expectEqual(Instruction.ldur(Register.Alias.v1.q(), .x0, -16), bodyFwdAt(&e.mir, 1));
+        var layout = try frame_layout.compute(gpa, &f, .{});
+        defer layout.deinit(gpa);
+        var em: Emitter = .{ .gpa = gpa, .ip = null, .ssa_func = &f, .isel = &e.isel, .alloc = &e.alloc, .layout = &layout };
+        defer em.deinit();
+        try em.emitEdit(.{ .move_reg = .{ .class = .fp, .dst = a64_target.fp.v4, .src = a64_target.fp.v2, .byte_size = 16 } });
+        try testing.expectEqual(Instruction.orr(Register.Alias.v4.@"16b"(), Register.Alias.v2.@"16b"(), .{ .register = Register.Alias.v2.@"16b"() }), em.body_fwd.items[0]);
+        try em.emitSpLoad(.fp, a64_target.fp.v3, 16, 65520);
+        try testing.expectEqual(Instruction.ldr(Register.Alias.v3.q(), .{ .unsigned_offset = .{ .base = .sp, .offset = 65520 } }), em.body_fwd.items[1]);
+        try em.emitSpStore(.fp, a64_target.fp.v3, 16, 65520);
+        try testing.expectEqual(Instruction.str(Register.Alias.v3.q(), .{ .unsigned_offset = .{ .base = .sp, .offset = 65520 } }), em.body_fwd.items[2]);
+        const pre_large = em.body_fwd.items.len;
+        try em.emitSpLoad(.fp, a64_target.fp.v3, 16, 65536);
+        try testing.expectEqual(Instruction.ldr(Register.Alias.v3.q(), .{ .base = .x17 }), em.body_fwd.items[em.body_fwd.items.len - 1]);
+        try testing.expect(em.body_fwd.items.len - pre_large >= 3);
+        const pre_large_s = em.body_fwd.items.len;
+        try em.emitSpStore(.fp, a64_target.fp.v3, 16, 65536);
+        try testing.expectEqual(Instruction.str(Register.Alias.v3.q(), .{ .base = .x17 }), em.body_fwd.items[em.body_fwd.items.len - 1]);
+        try testing.expect(em.body_fwd.items.len - pre_large_s >= 3);
+    }
+}
+
+test "AArch64 emitMir NEON: full vec_loop -> emitMir (red, saxpy fma, SLP dot, vload_ext+vselect) and q spill across call" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const neon_cfg: vec_loop_mod.VecConfig = .{
+        .vec_bytes = 16,
+        .unroll_factor = 4,
+        .has_int_mul_i16 = true,
+        .has_int_mul_i32 = true,
+        .has_float_vec = true,
+        .has_int_minmax = true,
+        .has_load_ext = true,
+        .has_fma = true,
+        .has_vselect = true,
+    };
+
+    // 1. Reduction (`i32` add).
+    {
+        var f = ir.Func.init("t_vl_red", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_body = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+        const base = try f.addBlockParam(gpa, bb0, .ptr);
+        const n = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        const csh2 = try f.addIconst(gpa, bb0, .i64, 2);
+        const z32 = try f.addIconst(gpa, bb0, .i32, 0);
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{ c0, z32 });
+        const iv = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const acc = try f.addBlockParam(gpa, bb_hdr, .i32);
+        const cond = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = iv, .b = n } });
+        _ = try f.addBrIf(gpa, bb_hdr, cond, bb_body, &.{}, bb_exit, &.{});
+        const off = try f.appendInst(gpa, bb_body, .shl, .i64, .{ .bin = .{ .a = iv, .b = csh2 } });
+        const ptr = try f.appendInst(gpa, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = base, .b = off } });
+        const ld = try f.appendInst(gpa, bb_body, .load, .i32, .{ .load = .{ .ptr = ptr, .off = 0, .flags = ir.MemFlags.fromAlign(4) } });
+        const acc_n = try f.appendInst(gpa, bb_body, .add, .i32, .{ .bin = .{ .a = acc, .b = ld } });
+        const iv_n = try f.appendInst(gpa, bb_body, .add, .i64, .{ .bin = .{ .a = iv, .b = c1 } });
+        _ = try f.addJmp(gpa, bb_body, bb_hdr, &.{ iv_n, acc_n });
+        _ = try f.addRet(gpa, bb_exit, &.{acc});
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try vec_loop_mod.run(gpa, &f, &cfg, neon_cfg);
+        try testing.expectEqual(@as(u32, 1), st.reductions_vectorized);
+        _ = try simplify_cfg_mod.run(gpa, &f);
+        cfg.deinit(gpa);
+        cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        _ = try mach_licm_mod.run(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        var res = try emitMir(gpa, null, &f, &isel_res, &alloc);
+        defer res.mir.deinit(gpa);
+        var saw_addv = false;
+        for (res.mir.body) |inst| {
+            if ((instWord(inst) & 0xffff_fc00) == 0x4eb1_b800) saw_addv = true; // addv s*, v*.4s
+        }
+        try testing.expect(saw_addv);
+    }
+
+    // 2. `f32` SAXPY FMA.
+    {
+        var f = ir.Func.init("t_vl_saxpy", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_body = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+        const x = try f.addBlockParam(gpa, bb0, .ptr);
+        const y = try f.addBlockParam(gpa, bb0, .ptr);
+        const a = try f.addBlockParam(gpa, bb0, .f32);
+        const n = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        const csh2 = try f.addIconst(gpa, bb0, .i64, 2);
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{c0});
+        const iv = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const cond = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = iv, .b = n } });
+        _ = try f.addBrIf(gpa, bb_hdr, cond, bb_body, &.{}, bb_exit, &.{});
+        const off = try f.appendInst(gpa, bb_body, .shl, .i64, .{ .bin = .{ .a = iv, .b = csh2 } });
+        const px = try f.appendInst(gpa, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = x, .b = off } });
+        const py = try f.appendInst(gpa, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = y, .b = off } });
+        const lx = try f.appendInst(gpa, bb_body, .load, .f32, .{ .load = .{ .ptr = px, .off = 0, .flags = ir.MemFlags.fromAlign(4) } });
+        const ly = try f.appendInst(gpa, bb_body, .load, .f32, .{ .load = .{ .ptr = py, .off = 0, .flags = ir.MemFlags.fromAlign(4) } });
+        const fm = try f.appendInst(gpa, bb_body, .fma, .f32, .{ .fma = .{ .a = a, .b = lx, .c = ly } });
+        _ = try f.appendInst(gpa, bb_body, .store, .void, .{ .store = .{ .ptr = py, .val = fm, .off = 0, .flags = ir.MemFlags.fromAlign(4) } });
+        const iv_n = try f.appendInst(gpa, bb_body, .add, .i64, .{ .bin = .{ .a = iv, .b = c1 } });
+        _ = try f.addJmp(gpa, bb_body, bb_hdr, &.{iv_n});
+        _ = try f.addRet(gpa, bb_exit, &.{});
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try vec_loop_mod.run(gpa, &f, &cfg, neon_cfg);
+        try testing.expectEqual(@as(u32, 1), st.maps_vectorized);
+        _ = try simplify_cfg_mod.run(gpa, &f);
+        cfg.deinit(gpa);
+        cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        _ = try mach_licm_mod.run(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        var res = try emitMir(gpa, null, &f, &isel_res, &alloc);
+        defer res.mir.deinit(gpa);
+        var saw_fmla = false;
+        for (res.mir.body) |inst| {
+            if ((instWord(inst) & 0xffe0_fc00) == 0x4e20_cc00) saw_fmla = true; // fmla v*.4s
+        }
+        try testing.expect(saw_fmla);
+    }
+
+    // 3. `f64` SLP 2-lane dot + `vload_ext`+`vselect` map.
+    {
+        var f = ir.Func.init("t_vl_slp_dot", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .f64);
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_body = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+        const a_ptr = try f.addBlockParam(gpa, bb0, .ptr);
+        const b_ptr = try f.addBlockParam(gpa, bb0, .ptr);
+        const n = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        const c2 = try f.addIconst(gpa, bb0, .i64, 2);
+        const csh3 = try f.addIconst(gpa, bb0, .i64, 3);
+        const f0 = try f.addFconst(gpa, bb0, .f64, 0);
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{ c0, f0, f0 });
+        const iv = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const s0 = try f.addBlockParam(gpa, bb_hdr, .f64);
+        const s1 = try f.addBlockParam(gpa, bb_hdr, .f64);
+        const cond = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = iv, .b = n } });
+        _ = try f.addBrIf(gpa, bb_hdr, cond, bb_body, &.{}, bb_exit, &.{ s0, s1 });
+        const sh0 = try f.appendInst(gpa, bb_body, .shl, .i64, .{ .bin = .{ .a = iv, .b = csh3 } });
+        const pa0 = try f.appendInst(gpa, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = a_ptr, .b = sh0 } });
+        const pb0 = try f.appendInst(gpa, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = b_ptr, .b = sh0 } });
+        const la0 = try f.appendInst(gpa, bb_body, .load, .f64, .{ .load = .{ .ptr = pa0, .off = 0, .flags = ir.MemFlags.fromAlign(8) } });
+        const lb0 = try f.appendInst(gpa, bb_body, .load, .f64, .{ .load = .{ .ptr = pb0, .off = 0, .flags = ir.MemFlags.fromAlign(8) } });
+        const p0 = try f.appendInst(gpa, bb_body, .fmul, .f64, .{ .bin = .{ .a = la0, .b = lb0 } });
+        const ns0 = try f.appendInst(gpa, bb_body, .fadd, .f64, .{ .bin = .{ .a = s0, .b = p0 } });
+        const iv1 = try f.appendInst(gpa, bb_body, .add, .i64, .{ .bin = .{ .a = iv, .b = c1 } });
+        const sh1 = try f.appendInst(gpa, bb_body, .shl, .i64, .{ .bin = .{ .a = iv1, .b = csh3 } });
+        const pa1 = try f.appendInst(gpa, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = a_ptr, .b = sh1 } });
+        const pb1 = try f.appendInst(gpa, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = b_ptr, .b = sh1 } });
+        const la1 = try f.appendInst(gpa, bb_body, .load, .f64, .{ .load = .{ .ptr = pa1, .off = 0, .flags = ir.MemFlags.fromAlign(8) } });
+        const lb1 = try f.appendInst(gpa, bb_body, .load, .f64, .{ .load = .{ .ptr = pb1, .off = 0, .flags = ir.MemFlags.fromAlign(8) } });
+        const p1 = try f.appendInst(gpa, bb_body, .fmul, .f64, .{ .bin = .{ .a = la1, .b = lb1 } });
+        const ns1 = try f.appendInst(gpa, bb_body, .fadd, .f64, .{ .bin = .{ .a = s1, .b = p1 } });
+        const iv_n = try f.appendInst(gpa, bb_body, .add, .i64, .{ .bin = .{ .a = iv, .b = c2 } });
+        _ = try f.addJmp(gpa, bb_body, bb_hdr, &.{ iv_n, ns0, ns1 });
+        const es0 = try f.addBlockParam(gpa, bb_exit, .f64);
+        const es1 = try f.addBlockParam(gpa, bb_exit, .f64);
+        const total = try f.appendInst(gpa, bb_exit, .fadd, .f64, .{ .bin = .{ .a = es0, .b = es1 } });
+        _ = try f.addRet(gpa, bb_exit, &.{total});
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try vec_loop_mod.run(gpa, &f, &cfg, neon_cfg);
+        try testing.expectEqual(@as(u32, 1), st.slp_vectorized);
+        _ = try simplify_cfg_mod.run(gpa, &f);
+        cfg.deinit(gpa);
+        cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        _ = try mach_licm_mod.run(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        var res = try emitMir(gpa, null, &f, &isel_res, &alloc);
+        defer res.mir.deinit(gpa);
+        var saw_fadd_2d = false;
+        for (res.mir.body) |inst| {
+            if ((instWord(inst) & 0xffe0_fc00) == 0x4e60_d400) saw_fadd_2d = true;
+        }
+        try testing.expect(saw_fadd_2d);
+    }
+    {
+        var f = ir.Func.init("t_vl_widen_sel", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_body = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+        const src = try f.addBlockParam(gpa, bb0, .ptr);
+        const dst = try f.addBlockParam(gpa, bb0, .ptr);
+        const n = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        const csh2 = try f.addIconst(gpa, bb0, .i64, 2);
+        const thresh = try f.addIconst(gpa, bb0, .i32, 10);
+        const z32 = try f.addIconst(gpa, bb0, .i32, 0);
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{c0});
+        const iv = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const cond = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = iv, .b = n } });
+        _ = try f.addBrIf(gpa, bb_hdr, cond, bb_body, &.{}, bb_exit, &.{});
+        const ps = try f.appendInst(gpa, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = src, .b = iv } });
+        const lb = try f.appendInst(gpa, bb_body, .load, .i8, .{ .load = .{ .ptr = ps, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+        const ext = try f.appendInst(gpa, bb_body, .sext, .i32, .{ .un = .{ .a = lb } });
+        const gt = try f.appendInst(gpa, bb_body, .icmp, .i1, .{ .icmp = .{ .cond = .sgt, .a = ext, .b = thresh } });
+        const sel = try f.appendInst(gpa, bb_body, .select, .i32, .{ .select = .{ .cond = gt, .t = ext, .f = z32 } });
+        const doff = try f.appendInst(gpa, bb_body, .shl, .i64, .{ .bin = .{ .a = iv, .b = csh2 } });
+        const pd = try f.appendInst(gpa, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = dst, .b = doff } });
+        _ = try f.appendInst(gpa, bb_body, .store, .void, .{ .store = .{ .ptr = pd, .val = sel, .off = 0, .flags = ir.MemFlags.fromAlign(4) } });
+        const iv_n = try f.appendInst(gpa, bb_body, .add, .i64, .{ .bin = .{ .a = iv, .b = c1 } });
+        _ = try f.addJmp(gpa, bb_body, bb_hdr, &.{iv_n});
+        _ = try f.addRet(gpa, bb_exit, &.{});
+        var cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try vec_loop_mod.run(gpa, &f, &cfg, neon_cfg);
+        try testing.expectEqual(@as(u32, 1), st.maps_vectorized);
+        _ = try simplify_cfg_mod.run(gpa, &f);
+        cfg.deinit(gpa);
+        cfg = try cfg_mod.Cfg.compute(gpa, &f);
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        _ = try mach_licm_mod.run(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        var res = try emitMir(gpa, null, &f, &isel_res, &alloc);
+        defer res.mir.deinit(gpa);
+        var saw_sshll = false;
+        var saw_bsl = false;
+        for (res.mir.body) |inst| {
+            const w = instWord(inst);
+            if ((w & 0xffc0_fc00) == 0x0f00_a400) saw_sshll = true;
+            if ((w & 0xffe0_fc00) == 0x6e60_1c00) saw_bsl = true;
+        }
+        try testing.expect(saw_sshll);
+        try testing.expect(saw_bsl);
+    }
+
+    // 4. `str q` / `ldr q` spill/reload around a call with zero `d8..d15` prologue saves.
+    {
+        var f = ir.Func.init("t_q_spill_call", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const vp = try f.addBlockParam(gpa, bb0, .v128);
+        _ = try f.addCall(gpa, bb0, .void, .nav, 55, 0, &.{p});
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p, .val = vp, .off = 0, .flags = ir.MemFlags.fromAlign(16) } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        var e = try emitTestFunc(gpa, &f);
+        defer {
+            e.mir.deinit(gpa);
+            e.alloc.deinit(gpa);
+            e.isel.deinit(gpa);
+        }
+        try testing.expectEqual(@as(u64, 0), e.alloc.used_callee_saved_fp);
+        var saw_str_q = false;
+        var saw_ldr_q = false;
+        for (e.mir.body) |inst| {
+            const w = instWord(inst);
+            if ((w & 0xffc0_03e0) == 0x3d80_03e0) saw_str_q = true; // str q*, [sp, #off]
+            if ((w & 0xffc0_03e0) == 0x3dc0_03e0) saw_ldr_q = true; // ldr q*, [sp, #off]
+        }
+        try testing.expect(saw_str_q);
+        try testing.expect(saw_ldr_q);
+    }
 }

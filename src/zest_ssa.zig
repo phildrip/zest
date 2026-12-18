@@ -621,8 +621,43 @@ pub fn tryGenerateAarch64(
             if (scfg_r2.changedAny()) {
                 try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
             }
+            if (scfg_r2.blocks_removed > 0) {
+                const m2r_post2 = try mem2reg.run(gpa, &ssa_func, &ssa_cfg);
+                if (m2r_post2.slots_promoted > 0) {
+                    const scfg_m2 = try simplify_cfg.run(gpa, &ssa_func);
+                    if (scfg_m2.changedAny()) {
+                        try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+                    }
+                }
+            }
+            const gvn_r2 = try gvn.run(gpa, &ssa_func, &ssa_cfg);
+            if (gvn_r2.changedAny()) {
+                const scfg_g2 = try simplify_cfg.run(gpa, &ssa_func);
+                if (scfg_g2.changedAny()) {
+                    try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
+                }
+            }
         }
         if (licm_stats.loops_unswitched == 0 and licm_stats.diamonds_hoisted == 0 and !range2.changedAny()) break;
+    }
+
+    // AArch64 NEON auto-vectorization (`v128`, 30 allocatable FP/NEON registers).
+    const vec_cfg: vec_loop.VecConfig = .{
+        .vec_bytes = 16,
+        .unroll_factor = 4,
+        .has_int_mul_i16 = true,
+        .has_int_mul_i32 = true,
+        .has_float_vec = true,
+        .has_int_minmax = true,
+        .has_load_ext = true,
+        .has_fma = true,
+        .has_vselect = true,
+    };
+    const vec_stats = try vec_loop.run(gpa, &ssa_func, &ssa_cfg, vec_cfg);
+    if (vec_stats.changedAny()) {
+        post_licm_changed = true;
+        _ = try simplify_cfg.run(gpa, &ssa_func);
+        try recomputeCfg(gpa, &ssa_func, &ssa_cfg);
     }
 
     if (try licm.rotateLoops(gpa, &ssa_func, &ssa_cfg) > 0) {

@@ -122,6 +122,11 @@ pub const TargetDesc = struct {
     fp_caller_saved: u64,
     /// Callee-saved subset of `fp_allocatable`.
     fp_callee_saved: u64,
+    /// Extra FP registers clobbered across calls only for wide vector values
+    /// (`byte_size > 8`, e.g. `v8..v15` on AAPCS64 where callees preserve only
+    /// the lower 64 bits `d8..d15`). Applied to live-across-call spilling and
+    /// reload-cache invalidation without polluting `used_callee_saved_fp`.
+    fp_call_clobbers_wide: u64 = 0,
     /// Reserved GP scratch register (NOT in `gp_allocatable`) used exclusively
     /// by `regalloc` for parallel-copy cycle breaking and spill-to-spill transfers.
     scratch_gp: PhysReg,
@@ -163,6 +168,7 @@ pub const TargetDesc = struct {
         if ((self.gp_caller_saved | self.gp_callee_saved) != self.gp_allocatable) return error.InvalidTargetDesc;
         if ((self.fp_caller_saved & self.fp_callee_saved) != 0) return error.InvalidTargetDesc;
         if ((self.fp_caller_saved | self.fp_callee_saved) != self.fp_allocatable) return error.InvalidTargetDesc;
+        if ((self.fp_call_clobbers_wide & ~self.fp_allocatable) != 0) return error.InvalidTargetDesc;
         if (!self.scratch_gp.isValid() or !self.scratch_fp.isValid()) return error.InvalidTargetDesc;
         if ((self.gp_allocatable & self.scratch_gp.mask()) != 0) return error.InvalidTargetDesc;
         if ((self.fp_allocatable & self.scratch_fp.mask()) != 0) return error.InvalidTargetDesc;

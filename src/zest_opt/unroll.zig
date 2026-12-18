@@ -560,12 +560,23 @@ const UnrollCtx = struct {
         const zcu = uctx.zcu;
         const ip = &zcu.intern_pool;
         const target = zcu.getTarget();
-        if (target.cpu.arch != .x86_64) return null;
+        const ssa_enabled = if (zcu.comp.environ_map.get("ZEST_SSA")) |v|
+            !std.mem.eql(u8, v, "0")
+        else
+            true;
+        const is_aarch64_neon = target.cpu.arch == .aarch64 and
+            target.cpu.has(.aarch64, .fp_armv8) and
+            target.cpu.has(.aarch64, .neon);
+        // Only treat AArch64 NEON integer reductions as vectorizable when ZestSSA
+        // is active, so `ZEST_SSA=0` never enters the x86-oriented AIR vector path.
+        if (target.cpu.arch != .x86_64 and !(ssa_enabled and is_aarch64_neon)) return null;
 
         const elem_ty = red.elem_ty;
         if (elem_ty.zigTypeTag(zcu) != .int) return null;
         const elem_bits = elem_ty.intInfo(zcu).bits;
-        if (elem_bits == 64) {
+        if (is_aarch64_neon) {
+            if (elem_bits != 8 and elem_bits != 16 and elem_bits != 32 and elem_bits != 64) return null;
+        } else if (elem_bits == 64) {
             if (!target.cpu.has(.x86, .avx2)) return null;
         } else if (elem_bits == 32) {
             if (!target.cpu.has(.x86, .sse2)) return null;
@@ -1303,14 +1314,18 @@ const UnrollCtx = struct {
         else
             null;
 
-        // When ZestSSA is active, leave vectorizable reductions and simple branchless
-        // elementwise store maps un-unrolled at AIR level so `zest_ssa/vec_loop.zig`
-        // can emit full 4x-unrolled AVX2/SSE2 vector loops after `range` & `licm`.
+        // When ZestSSA is active on x86_64 or AArch64 NEON, leave vectorizable reductions
+        // and simple branchless elementwise store maps un-unrolled at AIR level so
+        // `zest_ssa/vec_loop.zig` can emit full 4x-unrolled vector loops after `range` & `licm`.
         const ssa_enabled = if (zcu.comp.environ_map.get("ZEST_SSA")) |v|
             !std.mem.eql(u8, v, "0")
         else
             true;
-        if (ssa_enabled and zcu.getTarget().cpu.arch == .x86_64) {
+        const target = zcu.getTarget();
+        const is_aarch64_neon = target.cpu.arch == .aarch64 and
+            target.cpu.has(.aarch64, .fp_armv8) and
+            target.cpu.has(.aarch64, .neon);
+        if (ssa_enabled and (target.cpu.arch == .x86_64 or is_aarch64_neon)) {
             if (vec_red_opt != null) return false;
             if (num_reds == 0 and uctx.isSimpleElementwiseStoreLoop(i_alloc, inc_store, iter_body_copy)) {
                 return false;

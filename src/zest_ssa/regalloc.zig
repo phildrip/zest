@@ -167,9 +167,16 @@ const ClobberPoint = struct {
     pos: u32,
     mask_gp: u64,
     mask_fp: u64,
+    /// Call-only clobbers affecting wide FP vregs (`byte_size > 8`, e.g. AAPCS64 `v8..v15`).
+    mask_fp_wide: u64 = 0,
     avoid_gp: u64 = 0,
     avoid_fp: u64 = 0,
 };
+
+/// Returns the clobber mask applicable to a vreg of class `rc` and width `byte_size`.
+inline fn clobberMaskFor(rc: RegClass, byte_size: u8, mask_gp: u64, mask_fp: u64, mask_fp_wide: u64) u64 {
+    return if (rc == .gp) mask_gp else (mask_fp | (if (byte_size > 8) mask_fp_wide else 0));
+}
 
 const LiveSeg = struct {
     start: u32,
@@ -378,12 +385,14 @@ pub fn allocate(gpa: Allocator, vfunc: *VFunc) AllocError!AllocResult {
             }
             const eff_clobbers_gp = (if (skip_call_clobber) 0 else inst.clobbers_gp) | (if (inst.flags.is_terminator) avoid_gp else 0);
             const eff_clobbers_fp = (if (skip_call_clobber) 0 else inst.clobbers_fp) | (if (inst.flags.is_terminator) avoid_fp else 0);
-            if (eff_clobbers_gp != 0 or eff_clobbers_fp != 0 or avoid_gp != 0 or avoid_fp != 0) {
+            const eff_clobbers_fp_wide = if (skip_call_clobber or !inst.flags.is_call) 0 else vfunc.target.fp_call_clobbers_wide;
+            if (eff_clobbers_gp != 0 or eff_clobbers_fp != 0 or eff_clobbers_fp_wide != 0 or avoid_gp != 0 or avoid_fp != 0) {
                 // 3-point layout: pos = use/early_def start, pos + 1 = clobber, pos + 2 = def.
                 try clobbers.append(gpa, .{
                     .pos = cursor + 1,
                     .mask_gp = eff_clobbers_gp,
                     .mask_fp = eff_clobbers_fp,
+                    .mask_fp_wide = eff_clobbers_fp_wide,
                     .avoid_gp = avoid_gp,
                     .avoid_fp = avoid_fp,
                 });
@@ -1164,6 +1173,7 @@ fn runSegmentedGreedyAlloc(
         pos: u32,
         mask_gp: u64,
         mask_fp: u64,
+        mask_fp_wide: u64,
         avoid_gp: u64,
         avoid_fp: u64,
     };
@@ -1204,7 +1214,7 @@ fn runSegmentedGreedyAlloc(
                 while (ci < blk_clobbers.len and blk_clobbers[ci].pos < clob_pos) : (ci += 1) {}
                 if (ci >= blk_clobbers.len or blk_clobbers[ci].pos != clob_pos) continue;
                 const cp = blk_clobbers[ci];
-                if ((cp.mask_gp | cp.mask_fp) == 0) continue;
+                if ((cp.mask_gp | cp.mask_fp | cp.mask_fp_wide) == 0) continue;
 
                 // Ensure no early_def and no VReg is both used and defined at this call.
                 const ops = vfunc.instOperands(iid);
@@ -1231,6 +1241,7 @@ fn runSegmentedGreedyAlloc(
                     .pos = pos,
                     .mask_gp = cp.mask_gp,
                     .mask_fp = cp.mask_fp,
+                    .mask_fp_wide = cp.mask_fp_wide,
                     .avoid_gp = cp.avoid_gp,
                     .avoid_fp = cp.avoid_fp,
                 };
@@ -1403,9 +1414,10 @@ fn runSegmentedGreedyAlloc(
                 while (j_last > 0 and e < call_splits[j_last - 1].pos + 2) : (j_last -= 1) {}
 
                 if (j_first < j_last) {
+                    const v_bs = vfunc.vregs.items[vi].byte_size;
                     var any_rc_clobber = false;
                     for (j_first..j_last) |cj| {
-                        const cm = if (rc == .gp) call_splits[cj].mask_gp else call_splits[cj].mask_fp;
+                        const cm = clobberMaskFor(rc, v_bs, call_splits[cj].mask_gp, call_splits[cj].mask_fp, call_splits[cj].mask_fp_wide);
                         if (cm != 0) {
                             any_rc_clobber = true;
                             break;
@@ -1425,7 +1437,7 @@ fn runSegmentedGreedyAlloc(
                             var seg_avoid: u64 = 0;
                             for (blk_clobbers) |cp| {
                                 if (cp.pos > seg_s and cp.pos < seg_e) {
-                                    seg_forb |= if (rc == .gp) cp.mask_gp else cp.mask_fp;
+                                    seg_forb |= clobberMaskFor(rc, v_bs, cp.mask_gp, cp.mask_fp, cp.mask_fp_wide);
                                     seg_avoid |= if (rc == .gp) cp.avoid_gp else cp.avoid_fp;
                                 }
                             }
@@ -1458,7 +1470,7 @@ fn runSegmentedGreedyAlloc(
                                         .start = cs.pos + 1,
                                         .end = cs.pos + 1,
                                         .use_weight = 0,
-                                        .forb = if (rc == .gp) cs.mask_gp else cs.mask_fp,
+                                        .forb = clobberMaskFor(rc, v_bs, cs.mask_gp, cs.mask_fp, cs.mask_fp_wide),
                                         .avoid = if (rc == .gp) cs.avoid_gp else cs.avoid_fp,
                                         .is_def_block = false,
                                         .is_block_first = false,
@@ -1475,11 +1487,12 @@ fn runSegmentedGreedyAlloc(
             }
 
             if (!did_sub_split) {
+                const v_bs = vfunc.vregs.items[vi].byte_size;
                 var forb: u64 = 0;
                 var avoid: u64 = 0;
                 for (blk_clobbers) |cp| {
                     if (cp.pos > s and cp.pos < e) {
-                        forb |= if (rc == .gp) cp.mask_gp else cp.mask_fp;
+                        forb |= clobberMaskFor(rc, v_bs, cp.mask_gp, cp.mask_fp, cp.mask_fp_wide);
                         avoid |= if (rc == .gp) cp.avoid_gp else cp.avoid_fp;
                     }
                 }
@@ -3096,6 +3109,21 @@ fn optimizeBlockSpillReloads(
             }
         }
 
+        /// Invalidates cached FP spill reloads wider than 8 bytes (e.g. AAPCS64
+        /// `v8..v15` across calls) without evicting preserved 64-bit `d8..d15` values.
+        fn invalidateWideFpMask(self: *@This(), mask: u64) void {
+            var m = mask;
+            const ci = @backingInt(RegClass.fp);
+            while (m != 0) {
+                const idx: usize = @ctz(m);
+                m &= m - 1;
+                if (self.size[ci][idx] > 8) {
+                    self.slot[ci][idx] = .none;
+                    self.origin_edit[ci][idx] = NO_ORIGIN;
+                }
+            }
+        }
+
         fn invalidateSlot(self: *@This(), s: SpillSlot) void {
             for (0..2) |ci| {
                 for (0..64) |ri| {
@@ -3263,6 +3291,9 @@ fn optimizeBlockSpillReloads(
             }
             cache.invalidateMask(.gp, inst.clobbers_gp);
             cache.invalidateMask(.fp, inst.clobbers_fp);
+            if (inst.flags.is_call and vfunc.target.fp_call_clobbers_wide != 0) {
+                cache.invalidateWideFpMask(vfunc.target.fp_call_clobbers_wide);
+            }
             cache.invalidateReg(.gp, vfunc.target.scratch_gp);
             cache.invalidateReg(.fp, vfunc.target.scratch_fp);
 
@@ -3370,6 +3401,7 @@ const LegalizeCtx = struct {
         var live_through_fp: u64 = 0;
         var non_split_lt_gp: u64 = 0;
         var non_split_lt_fp: u64 = 0;
+        var non_split_lt_fp_wide: u64 = 0;
         // Also track max byte size of any live-through vreg per phys reg (for exact save/restore width).
         var lt_size_gp: [64]u8 = @splat(8);
         var lt_size_fp: [64]u8 = @splat(8);
@@ -3416,6 +3448,7 @@ const LegalizeCtx = struct {
                     } else {
                         live_through_fp |= r.mask();
                         non_split_lt_fp |= r.mask();
+                        if (info.byte_size > 8) non_split_lt_fp_wide |= r.mask();
                         lt_size_fp[r.index()] = @max(lt_size_fp[r.index()], info.byte_size);
                     }
                 }
@@ -3650,7 +3683,9 @@ const LegalizeCtx = struct {
         // Any steady-state live-through register written by pre_copies, defs, or inst clobbers
         // must be saved before pre_copies and restored in after_inst.
         const save_gp = non_split_lt_gp & (pre_dst_gp | used_def_gp | inst.clobbers_gp);
-        const save_fp = non_split_lt_fp & (pre_dst_fp | used_def_fp | inst.clobbers_fp);
+        const wide_call_clob_fp = if (inst.flags.is_call) target.fp_call_clobbers_wide else 0;
+        const save_fp = (non_split_lt_fp & (pre_dst_fp | used_def_fp | inst.clobbers_fp)) |
+            (non_split_lt_fp_wide & wide_call_clob_fp);
 
         if (inst.flags.is_terminator and (save_gp != 0 or save_fp != 0)) {
             return error.InsufficientRegisters;
@@ -3671,7 +3706,7 @@ const LegalizeCtx = struct {
                     const conflict_mask = if (info.class == .gp)
                         (pre_dst_gp | used_def_gp | inst.clobbers_gp | (if (!slt.loc_in.eql(slt.loc_mid)) used_use_gp else 0))
                     else
-                        (pre_dst_fp | used_def_fp | inst.clobbers_fp | (if (!slt.loc_in.eql(slt.loc_mid)) used_use_fp else 0));
+                        (pre_dst_fp | used_def_fp | inst.clobbers_fp | (if (info.byte_size > 8) wide_call_clob_fp else 0) | (if (!slt.loc_in.eql(slt.loc_mid)) used_use_fp else 0));
                     if ((rb & conflict_mask) != 0) {
                         // `r` cannot hold `vreg` across this call (collides with call operand/clobber);
                         // route `loc_in -> save_slot` before the call and `save_slot -> loc_out` after!

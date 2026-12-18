@@ -7,9 +7,11 @@
 //! exercise full ISel + regalloc in milliseconds.
 //!
 //! How: Exploits AArch64's orthogonal 3-address register file (zero two-address
-//! `tied` constraints), fuses `icmp`/`fcmp` into `br_if` and `select`, folds 12-bit
-//! immediate arithmetic and constant shift counts, and conservatively returns
-//! `error.Unsupported` for unmodeled types (`i128`, vectors) or ops (atomics) so
+//! `tied` constraints on scalar ops; `.tied` only on in-place NEON `vinsert`,
+//! `vfma`, and `vselect`), fuses `icmp`/`fcmp` into `br_if` and `select`, folds
+//! 12-bit immediate arithmetic and constant shift counts, supports 128-bit NEON
+//! (`v128`) vectors, and conservatively returns `error.Unsupported` for unmodeled
+//! types (`i128`, `v256`) or ops (atomics, `vmovemask`, `vshufb`) so
 //! `ZestSsa.tryGenerateAarch64` falls back safely to Zig's native `Select.zig`.
 
 const std = @import("std");
@@ -149,6 +151,28 @@ pub const A64Op = enum(u16) {
     call_direct, // payload = CallPayload index
     call_indirect, // payload = CallPayload index; first `.use` is callee ptr
 
+    // SIMD vectors (NEON `v128`)
+    /// Zero 128-bit vector register (`movi vD.16b, #0`), rematerializable.
+    vzero,
+    /// Broadcast scalar lane into all lanes of `v128` (`dup`). Payload = `VecElem`.
+    vsplat,
+    /// Element-wise binary NEON op. Payload = `(VecBinOp << 8) | VecElem`.
+    vbin,
+    /// Horizontal integer reduction to scalar GP reg. Payload = `(VecRedOp << 8) | VecElem`.
+    vreduce,
+    /// Extract scalar lane from `v128`. Payload = `(lane << 8) | VecElem`.
+    vextract,
+    /// Insert scalar into `v128` lane (def tied to use[0]=vec). Payload = `(lane << 8) | VecElem`.
+    vinsert,
+    /// Contiguous widening integer load into `v128`. Payload = index into `vload_ext_ops`.
+    vload_ext,
+    /// Packed `f32`/`f64` fused multiply-add `(a * b) + c` (def tied to use[2]=c). Payload = `VecElem`.
+    vfma,
+    /// Lane-wise compare -> all-1s/all-0s mask. Payload = `(cond << 8) | (is_float << 4) | VecElem`.
+    vcmp,
+    /// Lane-wise blend `mask ? t : f` (`bsl`, def tied to use[0]=mask). Payload = `VecElem`.
+    vselect,
+
     // Terminators
     jmp, // payload = target MBlockId
     br_if, // payload = BrIfPayload index; ops = [use(cond)]
@@ -201,6 +225,14 @@ pub const CallPayload = struct {
     sym_kind: SymKind,
     sym_id: u32,
     ret_count: u8,
+};
+
+pub const VLoadExtPayload = struct {
+    src_elem: ir.VecElem,
+    dst_elem: ir.VecElem,
+    signed: bool,
+    flags: MemFlags,
+    off: i32,
 };
 
 pub const BrIfPayload = struct {
@@ -257,6 +289,7 @@ pub const IselResult = struct {
     fcmps: std.ArrayListUnmanaged(FCmpPayload) = .empty,
     casts: std.ArrayListUnmanaged(CastPayload) = .empty,
     calls: std.ArrayListUnmanaged(CallPayload) = .empty,
+    vload_ext_ops: std.ArrayListUnmanaged(VLoadExtPayload) = .empty,
     br_ifs: std.ArrayListUnmanaged(BrIfPayload) = .empty,
     br_cmps: std.ArrayListUnmanaged(BrCmpPayload) = .empty,
     br_cmp_imms: std.ArrayListUnmanaged(BrCmpImmPayload) = .empty,
@@ -281,6 +314,7 @@ pub const IselResult = struct {
         self.fcmps.deinit(gpa);
         self.casts.deinit(gpa);
         self.calls.deinit(gpa);
+        self.vload_ext_ops.deinit(gpa);
         self.br_ifs.deinit(gpa);
         self.br_cmps.deinit(gpa);
         self.br_cmp_imms.deinit(gpa);
@@ -292,12 +326,13 @@ pub const IselResult = struct {
     }
 };
 
-/// Maps an SSA `ScalarType` to its AArch64 `RegClass`, or `null` if unsupported in Wave A1.
+/// Maps an SSA `ScalarType` to its AArch64 `RegClass`, or `null` if unsupported.
+/// `v128` shares the 32-register NEON/FP bank (`.fp`); `v256` stays unsupported on NEON.
 pub fn scalarRegClass(ty: ScalarType) ?RegClass {
     return switch (ty) {
         .i1, .i8, .i16, .i32, .i64, .ptr => .gp,
-        .f32, .f64 => .fp,
-        .void, .i128, .v128, .v256 => null,
+        .f32, .f64, .v128 => .fp,
+        .void, .i128, .v256 => null,
     };
 }
 
@@ -308,7 +343,8 @@ pub fn scalarByteSize(ty: ScalarType) ?u8 {
         .i16 => 2,
         .i32, .f32 => 4,
         .i64, .f64, .ptr => 8,
-        .void, .i128, .v128, .v256 => null,
+        .v128 => 16,
+        .void, .i128, .v256 => null,
     };
 }
 
@@ -564,6 +600,10 @@ const Ctx = struct {
                         .{ .vreg = dst, .kind = .def },
                     }, .{ .flags = .{ .is_hoistable = true, .is_remat = true } });
                     vf.insts.items[vid.index()].payload = idx;
+                } else if (inst.ty == .v128) {
+                    _ = try vf.appendInst(gpa, mb, @backingInt(A64Op.vzero), &.{
+                        .{ .vreg = dst, .kind = .def },
+                    }, .{ .flags = .{ .is_hoistable = true, .is_remat = true } });
                 } else {
                     const idx: u32 = @intCast(self.out.imms.items.len);
                     try self.out.imms.append(gpa, 0);
@@ -973,7 +1013,7 @@ const Ctx = struct {
             },
 
             .select => {
-                if (scalarRegClass(inst.ty) == null) return error.Unsupported;
+                if (scalarRegClass(inst.ty) == null or inst.ty == .v128) return error.Unsupported;
                 const dst = try self.defVReg(iid);
                 const t_vr = try self.useVReg(inst.data.select.t);
                 const f_vr = try self.useVReg(inst.data.select.f);
@@ -1040,6 +1080,10 @@ const Ctx = struct {
                 const src_id = inst.data.un.a;
                 const src_ty = self.func.instConst(src_id).ty;
                 if (scalarRegClass(src_ty) == null or scalarRegClass(inst.ty) == null) return error.Unsupported;
+                // Only identity `v128 <-> v128` bitcasts are supported on NEON.
+                if ((src_ty == .v128 or inst.ty == .v128) and (inst.op != .bitcast or src_ty != .v128 or inst.ty != .v128)) {
+                    return error.Unsupported;
+                }
                 const dst = try self.defVReg(iid);
                 const src = try self.useVReg(src_id);
                 if (inst.op == .ptr_to_int or inst.op == .int_to_ptr) {
@@ -1153,6 +1197,8 @@ const Ctx = struct {
                 const vi = &vf.insts.items[vid.index()];
                 vi.payload = idx;
                 vi.clobbers_gp = a64_target.call_clobbers_gp;
+                // Wide `v128` call-clobbering of `v8..v15` is modeled by `TargetDesc.fp_call_clobbers_wide`
+                // in `regalloc`, keeping scalar `d8..d15` callee-saved and avoiding spurious saves.
                 vi.clobbers_fp = a64_target.call_clobbers_fp;
             },
 
@@ -1313,17 +1359,194 @@ const Ctx = struct {
                 _ = try vf.appendInst(gpa, mb, @backingInt(A64Op.trap), &.{}, .{ .flags = .{ .is_terminator = true } });
             },
 
-            // Vector ops are deferred to Wave A2 (NEON auto-vectorization).
-            .vzero,
-            .vsplat,
-            .vbin,
-            .vreduce,
-            .vextract,
-            .vinsert,
-            .vload_ext,
-            .vfma,
-            .vcmp,
-            .vselect,
+            // NEON 128-bit vector operations (`v128`).
+            .vzero => {
+                if (inst.ty != .v128) return error.Unsupported;
+                const dst = try self.defVReg(iid);
+                _ = try vf.appendInst(gpa, mb, @backingInt(A64Op.vzero), &.{
+                    .{ .vreg = dst, .kind = .def },
+                }, .{ .flags = .{ .is_hoistable = true, .is_remat = true } });
+            },
+
+            .vsplat => {
+                const vs = inst.data.vsplat;
+                if (inst.ty != .v128 or self.func.instConst(vs.a).ty != vs.elem.scalarType()) return error.Unsupported;
+                const dst = try self.defVReg(iid);
+                const src = try self.useVReg(vs.a);
+                const vid = try vf.appendInst(gpa, mb, @backingInt(A64Op.vsplat), &.{
+                    .{ .vreg = dst, .kind = .def },
+                    .{ .vreg = src, .kind = .use },
+                }, .{ .flags = .{ .is_hoistable = true } });
+                vf.insts.items[vid.index()].payload = @backingInt(vs.elem);
+            },
+
+            .vbin => {
+                const vb = inst.data.vbin;
+                if (inst.ty != .v128 or
+                    self.func.instConst(vb.a).ty != .v128 or
+                    self.func.instConst(vb.b).ty != .v128)
+                {
+                    return error.Unsupported;
+                }
+                if (vb.elem == .f32 or vb.elem == .f64) {
+                    switch (vb.op) {
+                        .add, .sub, .mul => {},
+                        else => return error.Unsupported,
+                    }
+                }
+                // ARMv8-A NEON has no 64-bit integer lane multiply (`MUL v.2d`).
+                if (vb.op == .mul and vb.elem == .i64) return error.Unsupported;
+                const dst = try self.defVReg(iid);
+                const a_v = try self.useVReg(vb.a);
+                const b_v = try self.useVReg(vb.b);
+                const vid = try vf.appendInst(gpa, mb, @backingInt(A64Op.vbin), &.{
+                    .{ .vreg = dst, .kind = .def },
+                    .{ .vreg = a_v, .kind = .use },
+                    .{ .vreg = b_v, .kind = .use },
+                }, .{ .flags = .{ .is_hoistable = true } });
+                vf.insts.items[vid.index()].payload = (@as(u32, @backingInt(vb.op)) << 8) | @backingInt(vb.elem);
+            },
+
+            .vreduce => {
+                const vr = inst.data.vred;
+                if (self.func.instConst(vr.a).ty != .v128) return error.Unsupported;
+                if (vr.elem == .f32 or vr.elem == .f64) return error.Unsupported;
+                if (inst.ty != vr.elem.scalarType()) return error.Unsupported;
+                const dst = try self.defVReg(iid);
+                const src = try self.useVReg(vr.a);
+                const vid = try vf.appendInst(gpa, mb, @backingInt(A64Op.vreduce), &.{
+                    .{ .vreg = dst, .kind = .def },
+                    .{ .vreg = src, .kind = .use },
+                }, .{ .flags = .{ .is_hoistable = true } });
+                vf.insts.items[vid.index()].payload = (@as(u32, @backingInt(vr.op)) << 8) | @backingInt(vr.elem);
+            },
+
+            .vextract => {
+                const vx = inst.data.vextract;
+                if (self.func.instConst(vx.a).ty != .v128) return error.Unsupported;
+                if (inst.ty != vx.elem.scalarType()) return error.Unsupported;
+                if (vx.lane >= 16 / vx.elem.byteSize()) return error.Unsupported;
+                const dst = try self.defVReg(iid);
+                const src = try self.useVReg(vx.a);
+                const vid = try vf.appendInst(gpa, mb, @backingInt(A64Op.vextract), &.{
+                    .{ .vreg = dst, .kind = .def },
+                    .{ .vreg = src, .kind = .use },
+                }, .{ .flags = .{ .is_hoistable = true } });
+                vf.insts.items[vid.index()].payload = (@as(u32, vx.lane) << 8) | @backingInt(vx.elem);
+            },
+
+            .vinsert => {
+                const vin = inst.data.vinsert;
+                if (inst.ty != .v128 or self.func.instConst(vin.vec).ty != .v128) return error.Unsupported;
+                if (self.func.instConst(vin.val).ty != vin.elem.scalarType()) return error.Unsupported;
+                if (vin.lane >= 16 / vin.elem.byteSize()) return error.Unsupported;
+                const dst = try self.defVReg(iid);
+                const vec_v = try self.useVReg(vin.vec);
+                const val_v = try self.useVReg(vin.val);
+                // `INS Vd.T[lane], Rn` updates `Vd` in place; tie def to `vec` to avoid copies.
+                const vid = try vf.appendInst(gpa, mb, @backingInt(A64Op.vinsert), &.{
+                    .{ .vreg = dst, .kind = .def, .constraint = .{ .tied = 1 } },
+                    .{ .vreg = vec_v, .kind = .use },
+                    .{ .vreg = val_v, .kind = .use },
+                }, .{ .flags = .{ .is_hoistable = true } });
+                vf.insts.items[vid.index()].payload = (@as(u32, vin.lane) << 8) | @backingInt(vin.elem);
+            },
+
+            .vload_ext => {
+                const vl = inst.data.vload_ext;
+                if (inst.ty != .v128 or vl.flags.is_atomic or self.func.instConst(vl.ptr).ty != .ptr) return error.Unsupported;
+                if (vl.src_elem == .f32 or vl.src_elem == .f64 or vl.dst_elem == .f32 or vl.dst_elem == .f64) return error.Unsupported;
+                if (vl.src_elem.byteSize() >= vl.dst_elem.byteSize()) return error.Unsupported;
+                const dst = try self.defVReg(iid);
+                const base = try self.useVReg(vl.ptr);
+                const idx: u32 = @intCast(self.out.vload_ext_ops.items.len);
+                try self.out.vload_ext_ops.append(gpa, .{
+                    .src_elem = vl.src_elem,
+                    .dst_elem = vl.dst_elem,
+                    .signed = vl.signed,
+                    .flags = vl.flags,
+                    .off = vl.off,
+                });
+                const vid = try vf.appendInst(gpa, mb, @backingInt(A64Op.vload_ext), &.{
+                    .{ .vreg = dst, .kind = .def },
+                    .{ .vreg = base, .kind = .use },
+                }, .{});
+                vf.insts.items[vid.index()].payload = idx;
+            },
+
+            .vfma => {
+                const vfm = inst.data.vfma;
+                if (inst.ty != .v128 or (vfm.elem != .f32 and vfm.elem != .f64) or
+                    self.func.instConst(vfm.a).ty != .v128 or
+                    self.func.instConst(vfm.b).ty != .v128 or
+                    self.func.instConst(vfm.c).ty != .v128)
+                {
+                    return error.Unsupported;
+                }
+                const dst = try self.defVReg(iid);
+                const a_v = try self.useVReg(vfm.a);
+                const b_v = try self.useVReg(vfm.b);
+                const c_v = try self.useVReg(vfm.c);
+                // `FMLA Vd.T, Vn.T, Vm.T` accumulates `Vd += Vn * Vm`; tie def to `c` (operand 3).
+                const vid = try vf.appendInst(gpa, mb, @backingInt(A64Op.vfma), &.{
+                    .{ .vreg = dst, .kind = .def, .constraint = .{ .tied = 3 } },
+                    .{ .vreg = a_v, .kind = .use },
+                    .{ .vreg = b_v, .kind = .use },
+                    .{ .vreg = c_v, .kind = .use },
+                }, .{ .flags = .{ .is_hoistable = true } });
+                vf.insts.items[vid.index()].payload = @backingInt(vfm.elem);
+            },
+
+            .vcmp => {
+                const vc = inst.data.vcmp;
+                if (inst.ty != .v128 or
+                    self.func.instConst(vc.a).ty != .v128 or
+                    self.func.instConst(vc.b).ty != .v128)
+                {
+                    return error.Unsupported;
+                }
+                if (vc.is_float) {
+                    if (vc.elem != .f32 and vc.elem != .f64) return error.Unsupported;
+                    if (vc.cond >= @typeInfo(FCmpCond).@"enum".field_names.len) return error.Unsupported;
+                } else {
+                    if (vc.elem == .f32 or vc.elem == .f64) return error.Unsupported;
+                    if (vc.cond >= @typeInfo(ICmpCond).@"enum".field_names.len) return error.Unsupported;
+                }
+                const dst = try self.defVReg(iid);
+                const a_v = try self.useVReg(vc.a);
+                const b_v = try self.useVReg(vc.b);
+                const vid = try vf.appendInst(gpa, mb, @backingInt(A64Op.vcmp), &.{
+                    .{ .vreg = dst, .kind = .def },
+                    .{ .vreg = a_v, .kind = .use },
+                    .{ .vreg = b_v, .kind = .use },
+                }, .{ .flags = .{ .is_hoistable = true } });
+                vf.insts.items[vid.index()].payload = (@as(u32, vc.cond) << 8) | (@as(u32, @intFromBool(vc.is_float)) << 4) | @backingInt(vc.elem);
+            },
+
+            .vselect => {
+                const vs = inst.data.vselect;
+                if (inst.ty != .v128 or
+                    self.func.instConst(vs.mask).ty != .v128 or
+                    self.func.instConst(vs.t).ty != .v128 or
+                    self.func.instConst(vs.f).ty != .v128)
+                {
+                    return error.Unsupported;
+                }
+                const dst = try self.defVReg(iid);
+                const mask_v = try self.useVReg(vs.mask);
+                const t_v = try self.useVReg(vs.t);
+                const f_v = try self.useVReg(vs.f);
+                // `BSL Vd.16b, Vn.16b, Vm.16b` overwrites `mask` in place; tie def to `mask` (operand 1).
+                const vid = try vf.appendInst(gpa, mb, @backingInt(A64Op.vselect), &.{
+                    .{ .vreg = dst, .kind = .def, .constraint = .{ .tied = 1 } },
+                    .{ .vreg = mask_v, .kind = .use },
+                    .{ .vreg = t_v, .kind = .use },
+                    .{ .vreg = f_v, .kind = .use },
+                }, .{ .flags = .{ .is_hoistable = true } });
+                vf.insts.items[vid.index()].payload = @backingInt(vs.elem);
+            },
+
+            // x86-specific SIMD ops are not currently lowered on AArch64.
             .vmovemask,
             .vshufb,
             => return error.Unsupported,

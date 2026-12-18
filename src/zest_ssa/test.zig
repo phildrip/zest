@@ -12368,3 +12368,524 @@ test "AArch64 Wave A1: isel + regalloc on straight-line ALU, loop, br_table, and
         defer alloc.deinit(gpa);
     }
 }
+
+test "AArch64 NEON: v128 regClass/byteSize, vec_loop -> isel + regalloc, and AAPCS64 v8..v15 call-clobber safety" {
+    const gpa = testing.allocator;
+
+    // 1. v128 maps to 16-byte .fp; v256 remains unsupported on AArch64 NEON.
+    try testing.expectEqual(@as(?mach.RegClass, .fp), a64_isel.scalarRegClass(.v128));
+    try testing.expectEqual(@as(?u8, 16), a64_isel.scalarByteSize(.v128));
+    try testing.expectEqual(@as(?mach.RegClass, null), a64_isel.scalarRegClass(.v256));
+    try testing.expectEqual(@as(?u8, null), a64_isel.scalarByteSize(.v256));
+
+    // 2. End-to-end vec_loop (v128) -> AArch64 isel -> regalloc on integer reduction + float FMA map.
+    {
+        var f = Func.init("a64_neon_vec_ops", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+        const bb0 = try f.addBlock(gpa);
+        const p_a = try f.addBlockParam(gpa, bb0, .ptr);
+        const p_b = try f.addBlockParam(gpa, bb0, .ptr);
+        const p_dst = try f.addBlockParam(gpa, bb0, .ptr);
+        const s_f = try f.addBlockParam(gpa, bb0, .f32);
+        const s_i = try f.addBlockParam(gpa, bb0, .i32);
+
+        const vz = try f.appendInst(gpa, bb0, .vzero, .v128, .{ .none = {} });
+        const vs_f = try f.appendInst(gpa, bb0, .vsplat, .v128, .{ .vsplat = .{ .elem = .f32, .a = s_f } });
+        const vs_i = try f.appendInst(gpa, bb0, .vsplat, .v128, .{ .vsplat = .{ .elem = .i32, .a = s_i } });
+        const va = try f.appendInst(gpa, bb0, .load, .v128, .{ .load = .{ .ptr = p_a, .off = 0, .flags = ir.MemFlags.fromAlign(4) } });
+        const vb = try f.appendInst(gpa, bb0, .load, .v128, .{ .load = .{ .ptr = p_b, .off = 16, .flags = ir.MemFlags.fromAlign(4) } });
+        const vfma = try f.appendInst(gpa, bb0, .vfma, .v128, .{ .vfma = .{ .elem = .f32, .a = va, .b = vs_f, .c = vb } });
+        const vmask = try f.appendInst(gpa, bb0, .vcmp, .v128, .{ .vcmp = .{ .elem = .f32, .is_float = true, .cond = @intFromEnum(ir.FCmpCond.ogt), .a = vfma, .b = vz } });
+        const vsel = try f.appendInst(gpa, bb0, .vselect, .v128, .{ .vselect = .{ .elem = .f32, .mask = vmask, .t = vfma, .f = vb } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p_dst, .val = vsel, .off = 0, .flags = ir.MemFlags.fromAlign(4) } });
+
+        const vext = try f.appendInst(gpa, bb0, .vload_ext, .v128, .{
+            .vload_ext = .{ .src_elem = .i8, .dst_elem = .i32, .signed = false, .flags = ir.MemFlags.fromAlign(1), .ptr = p_a, .off = 32 },
+        });
+        const vadd = try f.appendInst(gpa, bb0, .vbin, .v128, .{ .vbin = .{ .op = .add, .elem = .i32, .a = vext, .b = vs_i } });
+        const vmm = try f.appendInst(gpa, bb0, .vbin, .v128, .{ .vbin = .{ .op = .smax, .elem = .i32, .a = vadd, .b = vs_i } });
+        const vins = try f.appendInst(gpa, bb0, .vinsert, .v128, .{ .vinsert = .{ .elem = .i32, .lane = 2, .vec = vmm, .val = s_i } });
+        const lane1 = try f.appendInst(gpa, bb0, .vextract, .i32, .{ .vextract = .{ .elem = .i32, .lane = 1, .a = vins } });
+        const red = try f.appendInst(gpa, bb0, .vreduce, .i32, .{ .vred = .{ .op = .add, .elem = .i32, .a = vins } });
+        const out = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = red, .b = lane1 } });
+        _ = try f.addRet(gpa, bb0, &.{out});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // 3. AAPCS64 upper-64-bit safety: a v128 live across a call MUST be spilled (NOT kept in v8..v15,
+    // because AAPCS64 callees only preserve d8..d15 and are free to clobber bits 64..127 of v8..v15).
+    {
+        var f = Func.init("a64_neon_v128_across_call", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .i32);
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const v0 = try f.appendInst(gpa, bb0, .load, .v128, .{ .load = .{ .ptr = p, .off = 0, .flags = ir.MemFlags.fromAlign(16) } });
+        const c = try f.addCall(gpa, bb0, .i32, .nav, 99, 0, &.{p});
+        const r = try f.appendInst(gpa, bb0, .vreduce, .i32, .{ .vred = .{ .op = .add, .elem = .i32, .a = v0 } });
+        const sum = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = r, .b = c } });
+        _ = try f.addRet(gpa, bb0, &.{sum});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        // Must have a 16-byte spill slot for `v0` across the call and zero bogus d8..d15 saves!
+        var has_16b_spill = false;
+        for (alloc.spill_slots) |ss| {
+            if (ss.size == 16 and ss.alignment == 16) has_16b_spill = true;
+        }
+        try testing.expect(has_16b_spill);
+        try testing.expectEqual(@as(u64, 0), alloc.used_callee_saved_fp);
+    }
+}
+
+test "AArch64 NEON: full vec_loop -> a64_isel -> regalloc (reduction, saxpy fma, SLP dot, vload_ext + vselect)" {
+    const gpa = testing.allocator;
+    const neon_cfg: vec_loop.VecConfig = .{
+        .vec_bytes = 16,
+        .unroll_factor = 4,
+        .has_int_mul_i16 = true,
+        .has_int_mul_i32 = true,
+        .has_float_vec = true,
+        .has_int_minmax = true,
+        .has_load_ext = true,
+        .has_fma = true,
+        .has_vselect = true,
+    };
+
+    // 1. Contiguous integer reductions across widths and ops (4x unrolled `v128`).
+    const RedSpec = struct { ty: ir.ScalarType, shift: u64, op: ir.Opcode };
+    const red_specs = [_]RedSpec{
+        .{ .ty = .i8, .shift = 0, .op = .bit_xor },
+        .{ .ty = .i16, .shift = 1, .op = .bit_or },
+        .{ .ty = .i32, .shift = 2, .op = .add },
+        .{ .ty = .i64, .shift = 3, .op = .add },
+    };
+    for (red_specs) |sp| {
+        var f = Func.init("a64_neon_red", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, sp.ty);
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_body = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const base = try f.addBlockParam(gpa, bb0, .ptr);
+        const limit = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        const init_acc = try f.addIconst(gpa, bb0, sp.ty, 0);
+        const csh = if (sp.shift > 0) try f.addIconst(gpa, bb0, .i64, sp.shift) else ir.InstId.none;
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{ c0, init_acc });
+
+        const iv = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const acc = try f.addBlockParam(gpa, bb_hdr, sp.ty);
+        const cond = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = iv, .b = limit } });
+        _ = try f.addBrIf(gpa, bb_hdr, cond, bb_body, &.{}, bb_exit, &.{});
+
+        const off = if (sp.shift > 0) try f.appendInst(gpa, bb_body, .shl, .i64, .{ .bin = .{ .a = iv, .b = csh } }) else iv;
+        const ptr = try f.appendInst(gpa, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = base, .b = off } });
+        const ld = try f.appendInst(gpa, bb_body, .load, sp.ty, .{ .load = .{ .ptr = ptr, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+        const acc_next = try f.appendInst(gpa, bb_body, sp.op, sp.ty, .{ .bin = .{ .a = acc, .b = ld } });
+        const iv_next = try f.appendInst(gpa, bb_body, .add, .i64, .{ .bin = .{ .a = iv, .b = c1 } });
+        _ = try f.addJmp(gpa, bb_body, bb_hdr, &.{ iv_next, acc_next });
+        _ = try f.addRet(gpa, bb_exit, &.{acc});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try vec_loop.run(gpa, &f, &cfg, neon_cfg);
+        try testing.expectEqual(@as(u32, 1), st.loops_vectorized);
+        try testing.expectEqual(@as(u32, 1), st.reductions_vectorized);
+        _ = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+        cfg.deinit(gpa);
+        cfg = try Cfg.compute(gpa, &f);
+
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        _ = try mach_licm.run(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // 2. `f32` SAXPY store-map loop with packed FMA (`y[i] = a * x[i] + y[i]`).
+    {
+        var f = Func.init("a64_neon_saxpy_f32", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_body = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const x_ptr = try f.addBlockParam(gpa, bb0, .ptr);
+        const y_ptr = try f.addBlockParam(gpa, bb0, .ptr);
+        const a_val = try f.addBlockParam(gpa, bb0, .f32);
+        const n = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        const csh2 = try f.addIconst(gpa, bb0, .i64, 2);
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{c0});
+
+        const iv = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const cond = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = iv, .b = n } });
+        _ = try f.addBrIf(gpa, bb_hdr, cond, bb_body, &.{}, bb_exit, &.{});
+
+        const off = try f.appendInst(gpa, bb_body, .shl, .i64, .{ .bin = .{ .a = iv, .b = csh2 } });
+        const px = try f.appendInst(gpa, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = x_ptr, .b = off } });
+        const py = try f.appendInst(gpa, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = y_ptr, .b = off } });
+        const lx = try f.appendInst(gpa, bb_body, .load, .f32, .{ .load = .{ .ptr = px, .off = 0, .flags = ir.MemFlags.fromAlign(4) } });
+        const ly = try f.appendInst(gpa, bb_body, .load, .f32, .{ .load = .{ .ptr = py, .off = 0, .flags = ir.MemFlags.fromAlign(4) } });
+        const res = try f.appendInst(gpa, bb_body, .fma, .f32, .{ .fma = .{ .a = a_val, .b = lx, .c = ly } });
+        _ = try f.appendInst(gpa, bb_body, .store, .void, .{ .store = .{ .ptr = py, .val = res, .off = 0, .flags = ir.MemFlags.fromAlign(4) } });
+        const iv_next = try f.appendInst(gpa, bb_body, .add, .i64, .{ .bin = .{ .a = iv, .b = c1 } });
+        _ = try f.addJmp(gpa, bb_body, bb_hdr, &.{iv_next});
+        _ = try f.addRet(gpa, bb_exit, &.{});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try vec_loop.run(gpa, &f, &cfg, neon_cfg);
+        try testing.expectEqual(@as(u32, 1), st.loops_vectorized);
+        try testing.expectEqual(@as(u32, 1), st.maps_vectorized);
+        _ = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+        cfg.deinit(gpa);
+        cfg = try Cfg.compute(gpa, &f);
+
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var saw_vfma = false;
+        for (isel_res.vfunc.insts.items) |vi| {
+            if (@as(a64_isel.A64Op, @fromBackingInt(vi.arch_op)) == .vfma) saw_vfma = true;
+        }
+        try testing.expect(saw_vfma);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        _ = try mach_licm.run(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // 3. `f64` SLP 2-lane dot product (`vzero`, `vinsert`, `vfma`, `vextract`).
+    {
+        var f = Func.init("a64_neon_dot_f64_slp", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .f64);
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_body = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const a_ptr = try f.addBlockParam(gpa, bb0, .ptr);
+        const b_ptr = try f.addBlockParam(gpa, bb0, .ptr);
+        const n = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        const c2 = try f.addIconst(gpa, bb0, .i64, 2);
+        const csh3 = try f.addIconst(gpa, bb0, .i64, 3);
+        const f0 = try f.addFconst(gpa, bb0, .f64, 0);
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{ c0, f0, f0 });
+
+        const iv = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const s0 = try f.addBlockParam(gpa, bb_hdr, .f64);
+        const s1 = try f.addBlockParam(gpa, bb_hdr, .f64);
+        const cond = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = iv, .b = n } });
+        _ = try f.addBrIf(gpa, bb_hdr, cond, bb_body, &.{}, bb_exit, &.{ s0, s1 });
+
+        const sh0 = try f.appendInst(gpa, bb_body, .shl, .i64, .{ .bin = .{ .a = iv, .b = csh3 } });
+        const pa0 = try f.appendInst(gpa, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = a_ptr, .b = sh0 } });
+        const pb0 = try f.appendInst(gpa, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = b_ptr, .b = sh0 } });
+        const la0 = try f.appendInst(gpa, bb_body, .load, .f64, .{ .load = .{ .ptr = pa0, .off = 0, .flags = ir.MemFlags.fromAlign(8) } });
+        const lb0 = try f.appendInst(gpa, bb_body, .load, .f64, .{ .load = .{ .ptr = pb0, .off = 0, .flags = ir.MemFlags.fromAlign(8) } });
+        const p0 = try f.appendInst(gpa, bb_body, .fmul, .f64, .{ .bin = .{ .a = la0, .b = lb0 } });
+        const ns0 = try f.appendInst(gpa, bb_body, .fadd, .f64, .{ .bin = .{ .a = s0, .b = p0 } });
+
+        const iv1 = try f.appendInst(gpa, bb_body, .add, .i64, .{ .bin = .{ .a = iv, .b = c1 } });
+        const sh1 = try f.appendInst(gpa, bb_body, .shl, .i64, .{ .bin = .{ .a = iv1, .b = csh3 } });
+        const pa1 = try f.appendInst(gpa, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = a_ptr, .b = sh1 } });
+        const pb1 = try f.appendInst(gpa, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = b_ptr, .b = sh1 } });
+        const la1 = try f.appendInst(gpa, bb_body, .load, .f64, .{ .load = .{ .ptr = pa1, .off = 0, .flags = ir.MemFlags.fromAlign(8) } });
+        const lb1 = try f.appendInst(gpa, bb_body, .load, .f64, .{ .load = .{ .ptr = pb1, .off = 0, .flags = ir.MemFlags.fromAlign(8) } });
+        const p1 = try f.appendInst(gpa, bb_body, .fmul, .f64, .{ .bin = .{ .a = la1, .b = lb1 } });
+        const ns1 = try f.appendInst(gpa, bb_body, .fadd, .f64, .{ .bin = .{ .a = s1, .b = p1 } });
+        const iv_next = try f.appendInst(gpa, bb_body, .add, .i64, .{ .bin = .{ .a = iv, .b = c2 } });
+        _ = try f.addJmp(gpa, bb_body, bb_hdr, &.{ iv_next, ns0, ns1 });
+
+        const es0 = try f.addBlockParam(gpa, bb_exit, .f64);
+        const es1 = try f.addBlockParam(gpa, bb_exit, .f64);
+        const total = try f.appendInst(gpa, bb_exit, .fadd, .f64, .{ .bin = .{ .a = es0, .b = es1 } });
+        _ = try f.addRet(gpa, bb_exit, &.{total});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try vec_loop.run(gpa, &f, &cfg, neon_cfg);
+        try testing.expectEqual(@as(u32, 1), st.loops_vectorized);
+        try testing.expectEqual(@as(u32, 1), st.slp_vectorized);
+        _ = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+        cfg.deinit(gpa);
+        cfg = try Cfg.compute(gpa, &f);
+
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        _ = try mach_licm.run(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+
+    // 4. `i8 -> i32` widened load + `smax` + branchless `vcmp`/`vselect` store-map loop.
+    {
+        var f = Func.init("a64_neon_widen_select", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_hdr = try f.addBlock(gpa);
+        const bb_body = try f.addBlock(gpa);
+        const bb_exit = try f.addBlock(gpa);
+
+        const src = try f.addBlockParam(gpa, bb0, .ptr);
+        const dst = try f.addBlockParam(gpa, bb0, .ptr);
+        const n = try f.addBlockParam(gpa, bb0, .i64);
+        const c0 = try f.addIconst(gpa, bb0, .i64, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i64, 1);
+        const csh2 = try f.addIconst(gpa, bb0, .i64, 2);
+        const thresh = try f.addIconst(gpa, bb0, .i32, 10);
+        const zero32 = try f.addIconst(gpa, bb0, .i32, 0);
+        _ = try f.addJmp(gpa, bb0, bb_hdr, &.{c0});
+
+        const iv = try f.addBlockParam(gpa, bb_hdr, .i64);
+        const cond = try f.appendInst(gpa, bb_hdr, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = iv, .b = n } });
+        _ = try f.addBrIf(gpa, bb_hdr, cond, bb_body, &.{}, bb_exit, &.{});
+
+        const ps = try f.appendInst(gpa, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = src, .b = iv } });
+        const lb = try f.appendInst(gpa, bb_body, .load, .i8, .{ .load = .{ .ptr = ps, .off = 0, .flags = ir.MemFlags.fromAlign(1) } });
+        const ext = try f.appendInst(gpa, bb_body, .sext, .i32, .{ .un = .{ .a = lb } });
+        const gt = try f.appendInst(gpa, bb_body, .icmp, .i1, .{ .icmp = .{ .cond = .sgt, .a = ext, .b = thresh } });
+        const sel = try f.appendInst(gpa, bb_body, .select, .i32, .{ .select = .{ .cond = gt, .t = ext, .f = zero32 } });
+        const doff = try f.appendInst(gpa, bb_body, .shl, .i64, .{ .bin = .{ .a = iv, .b = csh2 } });
+        const pd = try f.appendInst(gpa, bb_body, .ptr_add, .ptr, .{ .bin = .{ .a = dst, .b = doff } });
+        _ = try f.appendInst(gpa, bb_body, .store, .void, .{ .store = .{ .ptr = pd, .val = sel, .off = 0, .flags = ir.MemFlags.fromAlign(4) } });
+        const iv_next = try f.appendInst(gpa, bb_body, .add, .i64, .{ .bin = .{ .a = iv, .b = c1 } });
+        _ = try f.addJmp(gpa, bb_body, bb_hdr, &.{iv_next});
+        _ = try f.addRet(gpa, bb_exit, &.{});
+
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        const st = try vec_loop.run(gpa, &f, &cfg, neon_cfg);
+        try testing.expectEqual(@as(u32, 1), st.loops_vectorized);
+        try testing.expectEqual(@as(u32, 1), st.maps_vectorized);
+        _ = try simplify_cfg.run(gpa, &f);
+        try verify_mod.verify(gpa, &f);
+        cfg.deinit(gpa);
+        cfg = try Cfg.compute(gpa, &f);
+
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var saw_vload_ext = false;
+        var saw_vcmp = false;
+        var saw_vselect = false;
+        for (isel_res.vfunc.insts.items) |vi| {
+            switch (@as(a64_isel.A64Op, @fromBackingInt(vi.arch_op))) {
+                .vload_ext => saw_vload_ext = true,
+                .vcmp => saw_vcmp = true,
+                .vselect => saw_vselect = true,
+                else => {},
+            }
+        }
+        try testing.expect(saw_vload_ext);
+        try testing.expect(saw_vcmp);
+        try testing.expect(saw_vselect);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        _ = try mach_licm.run(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+    }
+}
+
+test "AArch64 NEON: isel edge-case guards and tied-operand constraints" {
+    const gpa = testing.allocator;
+
+    // 1. `vbin.mul` on `.i64` must be rejected cleanly (no `MUL v.2d` on NEON).
+    {
+        var f = Func.init("a64_reject_v64_mul", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const v = try f.appendInst(gpa, bb0, .load, .v128, .{ .load = .{ .ptr = p, .off = 0, .flags = ir.MemFlags.fromAlign(16) } });
+        const m = try f.appendInst(gpa, bb0, .vbin, .v128, .{ .vbin = .{ .op = .mul, .elem = .i64, .a = v, .b = v } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p, .val = m, .off = 0, .flags = ir.MemFlags.fromAlign(16) } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        try testing.expectError(error.Unsupported, a64_isel.select(gpa, &f, &cfg, .{}));
+    }
+
+    // 2. Scalar `select` on `.v128` must be rejected cleanly (`fcsel` cannot select `q` regs).
+    {
+        var f = Func.init("a64_reject_scalar_v128_sel", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const c = try f.addBlockParam(gpa, bb0, .i1);
+        const v = try f.appendInst(gpa, bb0, .load, .v128, .{ .load = .{ .ptr = p, .off = 0, .flags = ir.MemFlags.fromAlign(16) } });
+        const z = try f.appendInst(gpa, bb0, .vzero, .v128, .{ .none = {} });
+        const s = try f.appendInst(gpa, bb0, .select, .v128, .{ .select = .{ .cond = c, .t = v, .f = z } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p, .val = s, .off = 0, .flags = ir.MemFlags.fromAlign(16) } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        try testing.expectError(error.Unsupported, a64_isel.select(gpa, &f, &cfg, .{}));
+    }
+
+    // 3. Mixed `v128 <-> f64` bitcast rejected; identity `v128 <-> v128` bitcast accepted.
+    {
+        var f = Func.init("a64_reject_mixed_bitcast", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const v = try f.appendInst(gpa, bb0, .load, .v128, .{ .load = .{ .ptr = p, .off = 0, .flags = ir.MemFlags.fromAlign(16) } });
+        const b = try f.appendInst(gpa, bb0, .bitcast, .f64, .{ .un = .{ .a = v } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p, .val = b, .off = 0, .flags = ir.MemFlags.fromAlign(8) } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        try testing.expectError(error.Unsupported, a64_isel.select(gpa, &f, &cfg, .{}));
+    }
+
+    // 4. `.v128` entry block_param live across a call sets `clobbers_fp == 0xffff_ffff` and spills 16B/16-align.
+    {
+        var f = Func.init("a64_v128_param_call", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const vp = try f.addBlockParam(gpa, bb0, .v128);
+        _ = try f.addCall(gpa, bb0, .void, .nav, 77, 0, &.{p});
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p, .val = vp, .off = 0, .flags = ir.MemFlags.fromAlign(16) } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        var checked_call = false;
+        for (isel_res.vfunc.insts.items) |vi| {
+            if (vi.flags.is_call) {
+                try testing.expectEqual(a64_target.call_clobbers_fp, vi.clobbers_fp);
+                checked_call = true;
+            }
+        }
+        try testing.expect(checked_call);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        var has_16b_spill = false;
+        for (alloc.spill_slots) |ss| {
+            if (ss.size == 16 and ss.alignment == 16) has_16b_spill = true;
+        }
+        try testing.expect(has_16b_spill);
+        // No bogus `d8..d15` prologue/epilogue saves when only a `v128` crosses the call.
+        try testing.expectEqual(@as(u64, 0), alloc.used_callee_saved_fp);
+    }
+
+    // 4b. Scalar `f64` live across a call alongside a `v128` live across the call:
+    //     `v128` spills to a 16B/16-align slot while `f64` stays in `d8..d15` with zero 8B FP spills.
+    {
+        var f = Func.init("a64_v128_and_f64_across_call", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        try f.addRetType(gpa, .f64);
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const vp = try f.addBlockParam(gpa, bb0, .v128);
+        const fs = try f.addBlockParam(gpa, bb0, .f64);
+        _ = try f.addCall(gpa, bb0, .void, .nav, 78, 0, &.{p});
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p, .val = vp, .off = 0, .flags = ir.MemFlags.fromAlign(16) } });
+        _ = try f.addRet(gpa, bb0, &.{fs});
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        _ = try mach.splitCriticalEdges(gpa, &isel_res.vfunc);
+        var alloc = try regalloc.allocate(gpa, &isel_res.vfunc);
+        defer alloc.deinit(gpa);
+        var has_16b_spill = false;
+        var has_8b_spill = false;
+        for (alloc.spill_slots) |ss| {
+            if (ss.size == 16 and ss.alignment == 16) has_16b_spill = true;
+            if (ss.size == 8) has_8b_spill = true;
+        }
+        try testing.expect(has_16b_spill);
+        try testing.expect(!has_8b_spill);
+        try testing.expect(alloc.used_callee_saved_fp != 0);
+    }
+
+    // 4c. Float `vbin` with integer-only op (`smax`) must be rejected cleanly by ISel.
+    {
+        var f = Func.init("a64_reject_fp_smax", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const v = try f.appendInst(gpa, bb0, .load, .v128, .{ .load = .{ .ptr = p, .off = 0, .flags = ir.MemFlags.fromAlign(16) } });
+        const bad = try f.appendInst(gpa, bb0, .vbin, .v128, .{ .vbin = .{ .op = .smax, .elem = .f32, .a = v, .b = v } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p, .val = bad, .off = 0, .flags = ir.MemFlags.fromAlign(16) } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+        try testing.expectError(error.Unsupported, a64_isel.select(gpa, &f, &cfg, .{}));
+    }
+
+    // 5. Verify exact `.tied` constraints on `vfma` (c=3), `vinsert` (vec=1), `vselect` (mask=1).
+    {
+        var f = Func.init("a64_neon_tied_check", .{ .ptr_bits = 64, .endian = .little });
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const p = try f.addBlockParam(gpa, bb0, .ptr);
+        const s = try f.addBlockParam(gpa, bb0, .f32);
+        const va = try f.appendInst(gpa, bb0, .load, .v128, .{ .load = .{ .ptr = p, .off = 0, .flags = ir.MemFlags.fromAlign(16) } });
+        const vb = try f.appendInst(gpa, bb0, .load, .v128, .{ .load = .{ .ptr = p, .off = 16, .flags = ir.MemFlags.fromAlign(16) } });
+        const vc = try f.appendInst(gpa, bb0, .load, .v128, .{ .load = .{ .ptr = p, .off = 32, .flags = ir.MemFlags.fromAlign(16) } });
+        const fm = try f.appendInst(gpa, bb0, .vfma, .v128, .{ .vfma = .{ .elem = .f32, .a = va, .b = vb, .c = vc } });
+        const ins = try f.appendInst(gpa, bb0, .vinsert, .v128, .{ .vinsert = .{ .elem = .f32, .lane = 1, .vec = fm, .val = s } });
+        const msk = try f.appendInst(gpa, bb0, .vcmp, .v128, .{ .vcmp = .{ .elem = .f32, .is_float = true, .cond = @backingInt(ir.FCmpCond.one), .a = ins, .b = va } });
+        const sel = try f.appendInst(gpa, bb0, .vselect, .v128, .{ .vselect = .{ .elem = .f32, .mask = msk, .t = ins, .f = vb } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p, .val = sel, .off = 48, .flags = ir.MemFlags.fromAlign(16) } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try verify_mod.verify(gpa, &f);
+        var cfg = try Cfg.compute(gpa, &f);
+        defer cfg.deinit(gpa);
+
+        var isel_res = try a64_isel.select(gpa, &f, &cfg, .{});
+        defer isel_res.deinit(gpa);
+        const vf = &isel_res.vfunc;
+        for (vf.insts.items) |vi| {
+            const ops = vf.operands.items[vi.operands.start .. vi.operands.start + vi.operands.len];
+            switch (@as(a64_isel.A64Op, @fromBackingInt(vi.arch_op))) {
+                .vfma => try testing.expectEqual(mach.RegConstraint{ .tied = 3 }, ops[0].constraint),
+                .vinsert => try testing.expectEqual(mach.RegConstraint{ .tied = 1 }, ops[0].constraint),
+                .vselect => try testing.expectEqual(mach.RegConstraint{ .tied = 1 }, ops[0].constraint),
+                else => {},
+            }
+        }
+    }
+}

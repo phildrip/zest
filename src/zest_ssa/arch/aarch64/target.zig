@@ -129,6 +129,9 @@ pub const aapcs64_target_desc: TargetDesc = .{
     .gp_callee_saved = 0x0000_0000_1ff8_0000, // x19..x28
     .fp_caller_saved = 0x0000_0000_3fff_00ff, // v0..v7, v16..v29
     .fp_callee_saved = 0x0000_0000_0000_ff00, // v8..v15 (d8..d15)
+    // AAPCS64 callees preserve only d8..d15 (bits 0..63), so wide v128 values
+    // (`byte_size > 8`) cannot survive a call in v8..v15 without spilling.
+    .fp_call_clobbers_wide = 0x0000_0000_0000_ff00, // v8..v15
     .scratch_gp = gp.x16,
     .scratch_fp = fp.v31,
 };
@@ -169,4 +172,5 @@ comptime {
     // Guarantee `x17` (emitter scratch) and `v30` (emitter FP scratch) are excluded from RA.
     std.debug.assert((aapcs64_target_desc.gp_allocatable & gp.x17.mask()) == 0);
     std.debug.assert((aapcs64_target_desc.fp_allocatable & fp.v30.mask()) == 0);
+    std.debug.assert(aapcs64_target_desc.fp_call_clobbers_wide == aapcs64_target_desc.fp_callee_saved);
 }
