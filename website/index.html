@@ -87,17 +87,17 @@ pub fn main() !void {
         <li class="platform-row">
           <span class="platform-target">Linux x86_64</span>
           <span class="badge badge-pass">Full</span>
-          <span class="platform-detail"><code>ZestSSA</code> ELF backend with AVX2, <code>io_uring</code> async I/O, <code>pprof</code> CPU profiler</span>
+          <span class="platform-detail"><code>io_uring</code> async I/O, <code>pprof</code> profiler</span>
         </li>
         <li class="platform-row">
           <span class="platform-target">Windows x86_64</span>
           <span class="badge badge-pass">Full</span>
-          <span class="platform-detail"><code>ZestSSA</code> Win64 backend, 10/10 kernels bit-exact, <code>IOCP</code> async I/O</span>
+          <span class="platform-detail"><code>IOCP</code> async I/O</span>
         </li>
         <li class="platform-row">
-          <span class="platform-target">macOS aarch64</span>
+          <span class="platform-target">macOS Apple Silicon</span>
           <span class="badge badge-pass">Full</span>
-          <span class="platform-detail"><code>ZestSSA</code> Mach-O backend, 9/9 scalar kernels bit-exact, <code>kqueue</code> async I/O</span>
+          <span class="platform-detail"><code>kqueue</code> async I/O (NEON SIMD in progress)</span>
         </li>
       </ul>
     </section>
