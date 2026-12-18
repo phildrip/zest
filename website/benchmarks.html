@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Benchmarks — Zest</title>
-  <meta name="description" content="Live WebAssembly runner, ZestSSA build and runtime numbers vs LLVM, C/C++20 translation results, async I/O throughput, and known gaps.">
+  <meta name="description" content="ZestSSA build and runtime numbers vs LLVM and Rust, async I/O throughput, deterministic SimIo simulation, and known gaps.">
   <link rel="stylesheet" href="style.css">
   <script defer src="zest.js"></script>
 </head>
@@ -39,7 +39,7 @@
   <main class="container">
     <h2>Compiler Backend vs LLVM</h2>
     <p>
-      Release builds use <code>ZestSSA</code>, Zest's pure-Zig optimizing backend, in place of LLVM.
+      A compiler backend turns your program into CPU machine instructions. Most native languages, including Zig and Rust, rely on LLVM for this step: it generates fast code, but it is a huge dependency that slows down builds. Zest replaces LLVM with <code>ZestSSA</code>, its own smaller backend written in Zig.
     </p>
     <div class="table-wrap">
       <table>
@@ -75,10 +75,13 @@
       </table>
     </div>
     <p class="muted">
-      Enabling <code>-fzest</code> adds zero runtime overhead. It speeds up <code>matmul_f64</code> and <code>dot_f64</code> because the checker proves pointer parameters do not alias.
+      Enabling <code>-fzest</code> adds zero runtime overhead. It speeds up <code>matmul_f64</code> and <code>dot_f64</code> because the safety checker proves pointer parameters do not overlap, letting the backend optimize memory loads.
     </p>
 
     <h2>Details &amp; Reproduction</h2>
+    <p>
+      Native async I/O (such as Linux <code>io_uring</code>) lets a server handle thousands of simultaneous network connections on a handful of CPU threads instead of one OS thread per connection. <code>SimIo</code> lets you test that async code deterministically in memory without real sockets or clocks, replaying failures from a seed.
+    </p>
 
     <details class="disclosure">
       <summary>Async I/O Server (<code>std.zest.Uring</code>) &amp; Deterministic Simulation (<code>SimIo</code>)</summary>
@@ -216,7 +219,7 @@
             <tbody>
               <tr>
                 <td class="mono">x86_64-linux</td>
-                <td>ELF / SysV ABI. 10/10 bit-exact kernels. BLAKE3-hashed incremental cache cuts rebuild codegen by 35%, 22 ms with <code>-fincremental</code>.</td>
+                <td>ELF / SysV ABI. 10/10 bit-exact kernels. BLAKE3 (fast content hash) incremental cache cuts rebuild codegen by 35%, 22 ms with <code>-fincremental</code>.</td>
               </tr>
               <tr>
                 <td class="mono">x86_64-windows</td>
@@ -236,9 +239,9 @@
       <summary>Where LLVM Still Wins</summary>
       <div class="disclosure-body">
         <ul>
-          <li><strong>Code size (<code>.text</code>):</strong> <code>ZestSSA</code> binaries are currently larger than LLVM's due to aggressive inlining and no code outlining yet. Code outlining is planned for <code>v0.2.0</code>.</li>
-          <li><strong>Zig lexer (<code>std.zig.Tokenizer.next</code>):</strong> <code>795 ms</code> vs <code>741 ms</code> under LLVM, <code>+7.4%</code> slower.</li>
-          <li><strong><code>aarch64</code> NEON SIMD and <code>sret</code>:</strong> 9/9 scalar kernels are bit-exact on Cortex-A76. NEON auto-vectorization and large by-value struct returns are in progress.</li>
+          <li><strong>Code size (<code>.text</code>, compiled machine-code size on disk):</strong> <code>ZestSSA</code> binaries are currently larger than LLVM's due to aggressive inlining and no code outlining yet. Code outlining is planned for <code>v0.2.0</code>.</li>
+          <li><strong>Zig lexer (<code>std.zig.Tokenizer.next</code>, source-text lexing):</strong> <code>795 ms</code> vs <code>741 ms</code> under LLVM, <code>+7.4%</code> slower.</li>
+          <li><strong><code>aarch64</code> NEON SIMD (ARM vector instructions that process multiple numbers per CPU cycle) and <code>sret</code> (returning large structs by value):</strong> 9/9 scalar kernels are bit-exact on Cortex-A76. NEON auto-vectorization and large by-value struct returns are in progress.</li>
         </ul>
       </div>
     </details>

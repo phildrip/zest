@@ -31,7 +31,7 @@
     <div class="container hero-inner">
       <h1>Compile-Time Safety &amp; Formal Proofs</h1>
       <p class="lead">
-        Files ending in <code>.zest</code>, or <code>.zig</code> files compiled with <code>-fzest</code>, reject use-after-free, leaks, overlapping mutable borrows, uninitialized reads, and data races at compile time.
+        Files ending in <code>.zest</code>, or <code>.zig</code> files compiled with <code>-fzest</code>, catch memory bugs and data races before your program runs, without a garbage collector or lifetime syntax.
       </p>
     </div>
   </section>
@@ -39,10 +39,10 @@
   <main class="container">
     <h2>Three Type Categories</h2>
     <p>
-      Every type in a <code>.zest</code> file belongs to one of three categories: plain values, single-owner resources, or temporary borrows. Borrows stay scoped to function calls and cannot be stored in structs, globals, or heap containers, so the compiler checks them locally without lifetime syntax.
+      Languages without a garbage collector make it easy to free memory too early, free it twice, or let two threads write the same memory at once. Zest prevents these bugs by separating every type in a <code>.zest</code> file into three categories: plain data (<code>Value</code>), owned heap memory (<code>Owner</code>), and temporary references (<code>View</code>) that cannot outlive a function call.
     </p>
     <p>
-      Regular <code>.zig</code> files remain unchecked behind a per-file boundary.
+      Because temporary references cannot be stored in structs, globals, or heap containers, the compiler checks them locally with no lifetime annotations. Regular <code>.zig</code> files remain unchecked behind a strict per-file boundary.
     </p>
 
     <figure class="diagram-wrap">
@@ -104,13 +104,16 @@
         <text x="594" y="220" fill="var(--text-muted)" font-size="11">No inline unsafe{}</text>
       </svg>
       <figcaption class="diagram-caption">
-        Low-level FFI and syscalls live in separate <code>.zig</code> files rather than inline <code>unsafe {}</code> blocks. Non-overlapping borrows and write-only <code>OutSlice(T)</code> buffers also give <code>ZestSSA</code> aliasing guarantees for code generation. Graphs and cycles use generational handles in <code>std.zest.SlotMap</code> instead of raw pointers.
+        Low-level C bindings and OS syscalls live in separate <code>.zig</code> files rather than inline <code>unsafe {}</code> blocks. Because the compiler proves references do not overlap, <code>ZestSSA</code> can also generate faster machine code. Long-lived graphs and cycles use safe integer handles in <code>std.zest.SlotMap</code> instead of raw pointers.
       </figcaption>
     </figure>
 
-    <h2 id="slotmap-demo-heading">Live Demo: <code>SlotMap</code> Stale-Handle Protection</h2>
+    <h2 id="slotmap-demo-heading">Handles Instead of Pointers: <code>SlotMap</code> (Live Demo)</h2>
     <p>
-      When a freed slot is reused, old references to it must fail rather than read the new object. <code>SlotMap</code> packs a 12-bit generation counter and a 20-bit index into each 32-bit <code>Handle</code>. Generation <code>0</code> is reserved as invalid, and any slot that reaches generation <code>4095</code> retires permanently so counters never wrap. Below is <a href="wasm/zest_demo.zest"><code>zest_demo.zest</code></a> compiled to WebAssembly:
+      Without a garbage collector, storing raw pointers in a long-lived table or graph is dangerous: if an item is deleted and a new item reuses that memory slot, an old pointer silently reads or corrupts the wrong data. A <code>SlotMap</code> stores items in a flat array and hands out small 32-bit integer IDs (<strong>handles</strong>) instead of pointers. Each handle packs a slot index plus a version number (generation) that increments every time that slot is freed, so any old handle is immediately rejected even after the slot is reused.
+    </p>
+    <p>
+      Below is <a href="wasm/zest_demo.zest"><code>zest_demo.zest</code></a> compiled to WebAssembly (12-bit generation and 20-bit index; generation <code>0</code> is invalid, and slots reaching <code>4095</code> retire permanently so versions never wrap). Click <strong>Lookup Stale Handle</strong> below to see the compiled Zest code reject an old handle to slot #0 after a new item took its place.
     </p>
 
     <section class="demo-panel" id="slotmap-demo" aria-labelledby="slotmap-demo-heading">
@@ -131,6 +134,9 @@
     </section>
 
     <h2>Bugs Caught at Compile Time</h2>
+    <p>
+      The test suite checks eight common low-level bug classes: reading freed memory (use-after-free), freeing twice (double-free), leaking memory, returning a reference to dead stack data, modifying overlapping slices, reading uninitialized memory, unsynchronized shared globals (data races), and forgetting to await a background task.
+    </p>
     <p>
       Running <code>benchmarks/run_all.zig -- --only safety</code> rejects all <strong>8</strong> test bugs at compile time, compared to 0 of the 7 applicable cases in Zig's <code>ReleaseSafe</code> mode. The valid counterpart <code>09_safe_zest_counterpart</code> compiles and passes.
     </p>
@@ -219,7 +225,10 @@
 
     <h2>Formal Proofs in Lean 4</h2>
     <p>
-      The safety rules, <code>SlotMap</code> handles, async fiber scheduler, and <code>ZestSSA</code> optimizations are machine-checked in <code>proofs/lean4/</code> with zero <code>sorry</code> placeholders. <code>zest_verify</code> seals verified build artifacts with a BLAKE3-hashed proof receipt.
+      Lean 4 is a proof assistant that mathematically checks theorems, like a compiler for math. Zest uses it in <code>proofs/lean4/</code> to prove that its core safety rules prevent use-after-free, double-free, and data races, that <code>SlotMap</code> handles cannot collide, and that key optimizer rewrites preserve exact program behavior.
+    </p>
+    <p>
+      In Lean, <code>sorry</code> is a placeholder for an unfinished proof; Zest has zero. The <code>zest_verify</code> tool seals verified build artifacts with a BLAKE3 (fast content hash) proof receipt.
     </p>
 
     <ul class="stat-chips" aria-label="Lean 4 verification metrics">

@@ -31,7 +31,7 @@
     <div class="container hero-inner">
       <h1>Changes &amp; Roadmap</h1>
       <p class="lead">
-        Zest is an independent fork of Zig <code>0.17.1</code>, respecting upstream's policy against AI-assisted contributions. Existing <code>.zig</code> files, build scripts, packages, and ZLS work unchanged because <code>builtin.zig_version</code> stays compatible. Adopt <code>.zest</code> safety one file at a time.
+        Zig is a modern C-like systems language focused on explicit control over memory and hardware. Zest is an independent fork of Zig <code>0.17.1</code> (respecting upstream's policy against AI-assisted contributions) that adds compile-time memory safety, a faster non-LLVM backend, and built-in async and profiling tools while keeping existing <code>.zig</code> code working.
       </p>
     </div>
   </section>
@@ -39,7 +39,10 @@
   <main class="container">
     <h2>What Changed From Zig</h2>
     <p>
-      Zest adds opt-in compile-time memory safety via <code>-fzest</code>, the zero-LLVM <code>ZestSSA</code> backend, the <code>std.zest</code> standard library, 50 Lean 4 proofs, and tighter ELF symbol visibility that cuts shared-library exports from 111 to 14.
+      Existing <code>.zig</code> files, build scripts, packages, and ZLS work unchanged because <code>builtin.zig_version</code> stays compatible, so you can adopt <code>.zest</code> safety one file at a time.
+    </p>
+    <p>
+      Zest adds opt-in compile-time memory safety via <code>-fzest</code>, the zero-LLVM <code>ZestSSA</code> backend, the <code>std.zest</code> standard library, 50 Lean 4 proofs, and tighter ELF symbol visibility (shared libraries only expose public functions instead of leaking internal helpers), cutting dynamic exports from 111 to 14.
     </p>
 
     <details class="disclosure">
@@ -56,7 +59,7 @@
             <tbody>
               <tr>
                 <td><strong>Compiler Backend</strong></td>
-                <td>Pure-Zig optimizing backend <code>ZestSSA</code> with a BLAKE3-hashed incremental cache and no LLVM. Targets Linux <code>x86_64</code> (1.18&times; faster kernels and 12.8&times; faster clean HTTP server builds vs LLVM), Linux <code>aarch64</code>, Windows <code>x86_64</code>, and macOS <code>aarch64</code>. WebAssembly (<code>wasm32</code>) and other architectures use Zig's built-in non-LLVM backends, while <code>-fzest</code> safety runs on every Zig target.</td>
+                <td>Pure-Zig optimizing backend <code>ZestSSA</code> with a BLAKE3 (fast content hash) incremental cache and no LLVM. Targets Linux <code>x86_64</code> (1.18&times; faster kernels and 12.8&times; faster clean HTTP server builds vs LLVM), Linux <code>aarch64</code>, Windows <code>x86_64</code>, and macOS <code>aarch64</code>. WebAssembly (<code>wasm32</code>) and other architectures use Zig's built-in non-LLVM backends, while <code>-fzest</code> safety runs on every Zig target.</td>
               </tr>
               <tr>
                 <td><strong>Compile-Time Safety</strong></td>
@@ -72,7 +75,7 @@
               </tr>
               <tr>
                 <td><strong>Shared-Library Exports</strong></td>
-                <td>Fixed ELF symbol visibility so shared libraries export only intended public symbols, cutting dynamic exports from 111 to 14 with 0 leaked <code>compiler_rt</code> symbols.</td>
+                <td>Fixed ELF symbol visibility so shared libraries only expose intended public functions instead of leaking internal helpers, cutting dynamic exports from 111 to 14 with 0 leaked <code>compiler_rt</code> symbols.</td>
               </tr>
               <tr>
                 <td><strong>Versioning</strong></td>
@@ -86,11 +89,11 @@
 
     <h2>What Is Still Rough</h2>
     <ul>
-      <li><strong><code>aarch64</code> NEON SIMD and <code>sret</code>:</strong> 9/9 scalar kernels pass bit-exact on Cortex-A76. NEON auto-vectorization and large by-value struct returns are in progress.</li>
-      <li><strong>Code size (<code>.text</code>):</strong> <code>ZestSSA</code> binaries are currently larger than LLVM's. Code outlining and deduplication are planned.</li>
-      <li><strong>Zig lexer (<code>std.zig.Tokenizer.next</code>):</strong> Currently <code>+7.4%</code> slower than LLVM at <code>795 ms</code> vs <code>741 ms</code>.</li>
+      <li><strong><code>aarch64</code> NEON SIMD (ARM vector instructions) and <code>sret</code> (returning large structs by value):</strong> 9/9 scalar kernels pass bit-exact on Cortex-A76. NEON auto-vectorization and large by-value struct returns are in progress.</li>
+      <li><strong>Code size (<code>.text</code>, compiled machine-code size on disk):</strong> <code>ZestSSA</code> binaries are currently larger than LLVM's. Code outlining and deduplication are planned.</li>
+      <li><strong>Zig lexer (<code>std.zig.Tokenizer.next</code>, source-text lexing):</strong> Currently <code>+7.4%</code> slower than LLVM at <code>795 ms</code> vs <code>741 ms</code>.</li>
       <li><strong>Interfaces:</strong> Go-style <code>interface</code> dynamic dispatch for <code>View</code> and <code>Box</code> is designed, not yet landed.</li>
-      <li><strong>GPU compute:</strong> <code>std.zest.gpu</code> via SPIR-V and AMD KFD is planned for <code>v0.3.0</code>.</li>
+      <li><strong>GPU compute:</strong> <code>std.zest.gpu</code> via SPIR-V (portable GPU shader format) and AMD KFD is planned for <code>v0.3.0</code>.</li>
     </ul>
 
     <h2>Roadmap</h2>
@@ -114,7 +117,7 @@
     <h3><code>v0.3.0</code> &mdash; Pure-Zest Static <code>libc</code> &amp; GPU Compute <span class="badge badge-wip">Planned</span></h3>
     <ul>
       <li>Expand standalone static <code>libc</code> without <code>-lc</code> to full <code>libm</code>, <code>string</code>, <code>stdlib</code>, and <code>stdio</code> verified against <code>libc-test</code>.</li>
-      <li>Ship <code>std.zest.gpu</code> for SPIR-V and AMD KFD, plus a CPU simulator.</li>
+      <li>Ship <code>std.zest.gpu</code> for SPIR-V (portable GPU shader format) and AMD KFD, plus a CPU simulator.</li>
     </ul>
 
     <h3><code>v1.0</code> &mdash; Self-Hosted Verified Toolchain <span class="badge badge-wip">Target</span></h3>

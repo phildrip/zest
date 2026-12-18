@@ -44,7 +44,7 @@
         <h3 class="os-panel-heading">Linux (<code>x86_64</code>)</h3>
         <div class="os-panel-meta">
           <span>Archive: <code>zest-0.1.0-x86_64-linux.tar.xz</code></span>
-          <span>Async I/O: <code>io_uring</code> (Linux 5.19+ recommended) + <code>pprof</code> profiler</span>
+          <span>Native async I/O: <code>io_uring</code> (Linux 5.19+ recommended) + <code>pprof</code> CPU profiler</span>
         </div>
         <div class="code-block">
           <div class="code-block-header">
@@ -62,7 +62,7 @@ zest version</code></pre>
         <h3 class="os-panel-heading">macOS (<code>aarch64</code> / Apple Silicon)</h3>
         <div class="os-panel-meta">
           <span>Archive: <code>zest-0.1.0-aarch64-macos.tar.xz</code></span>
-          <span>Async I/O: <code>kqueue</code> &middot; Native Apple Silicon binary</span>
+          <span>Native async I/O: <code>kqueue</code> &middot; Native Apple Silicon binary</span>
         </div>
         <div class="code-block">
           <div class="code-block-header">
@@ -80,7 +80,7 @@ zest version</code></pre>
         <h3 class="os-panel-heading">Windows (<code>x86_64</code>)</h3>
         <div class="os-panel-meta">
           <span>Archive: <code>zest-0.1.0-x86_64-windows.zip</code></span>
-          <span>Async I/O: <code>IOCP</code> &middot; Native Windows binary (<code>bin\zest.exe</code>)</span>
+          <span>Native async I/O: <code>IOCP</code> &middot; Native Windows binary (<code>bin\zest.exe</code>)</span>
         </div>
         <div class="code-block">
           <div class="code-block-header">
@@ -97,6 +97,9 @@ zest.exe version</code></pre>
     </div>
 
     <h2>Create Your First Project</h2>
+    <p>
+      <code>zest init --zest</code> creates a minimal starter project with a build script and one memory-checked <code>.zest</code> source file.
+    </p>
     <div class="code-block">
       <div class="code-block-header">
         <span>shell</span>
