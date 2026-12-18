@@ -99,15 +99,15 @@ pub fn main() !void {
           <tbody>
             <tr>
               <td>HTTP server build (clean)</td>
-              <td class="num"><strong>1.00 s</strong></td>
-              <td class="num">12.03 s</td>
-              <td class="num">2.26 s</td>
+              <td class="num"><strong>0.95 s</strong></td>
+              <td class="num">12.22 s</td>
+              <td class="num">2.27 s</td>
             </tr>
             <tr>
-              <td>Async suite build (clean)</td>
-              <td class="num"><strong>1.09 s</strong></td>
-              <td class="num">12.85 s</td>
-              <td class="num">2.72 s</td>
+              <td>1-fn edit release rebuild</td>
+              <td class="num"><strong>1.46 s</strong> (22 ms <code>--watch</code>)</td>
+              <td class="num">12.24 s</td>
+              <td class="num">2.26 s</td>
             </tr>
             <tr>
               <td>50k-LOC cold build (<code>-j6</code>)</td>
@@ -123,27 +123,27 @@ pub fn main() !void {
             </tr>
             <tr>
               <td>Async channel ring (200k hops)</td>
-              <td class="num"><strong>11.1 ms</strong></td>
-              <td class="num">100.4 ms</td>
+              <td class="num"><strong>11.2 ms</strong></td>
+              <td class="num">99.1 ms</td>
               <td class="num">13.7 ms</td>
             </tr>
             <tr>
               <td>Async task fanout (50k tasks)</td>
-              <td class="num"><strong>11.9 ms</strong></td>
-              <td class="num">7.15 ms</td>
-              <td class="num">15.9 ms</td>
+              <td class="num"><strong>12.2 ms</strong></td>
+              <td class="num">7.31 ms</td>
+              <td class="num">18.2 ms</td>
             </tr>
             <tr>
-              <td>HTTP/1.1 p99 at C=2048</td>
-              <td class="num"><strong>13.4 ms</strong></td>
-              <td class="num">14.2 ms</td>
-              <td class="num">15.6 ms</td>
+              <td>HTTP/1.1 C=2048 p99 / RSS</td>
+              <td class="num"><strong>14.6 ms</strong> / <strong>12.5 MiB</strong></td>
+              <td class="num">15.0 ms / 536.9 MiB</td>
+              <td class="num">15.1 ms / 13.1 MiB</td>
             </tr>
             <tr>
               <td>HTTP/1.1 throughput (C=2048)</td>
-              <td class="num">251.7k/s</td>
-              <td class="num">218.9k/s</td>
-              <td class="num"><strong>270.4k/s</strong></td>
+              <td class="num">235.2k/s</td>
+              <td class="num">210.6k/s</td>
+              <td class="num"><strong>253.5k/s</strong></td>
             </tr>
           </tbody>
         </table>
