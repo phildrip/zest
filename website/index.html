@@ -85,9 +85,9 @@ pub fn main() !void {
       <h2>Supported Platforms</h2>
       <ul class="platform-strip">
         <li class="platform-row">
-          <span class="platform-target">Linux x86_64</span>
+          <span class="platform-target">Linux x86_64 &amp; aarch64</span>
           <span class="badge badge-pass">Full</span>
-          <span class="platform-detail"><code>io_uring</code> async I/O, <code>pprof</code> profiler</span>
+          <span class="platform-detail"><code>io_uring</code> async I/O, <code>pprof</code> profiler (prebuilt <code>x86_64</code> archive)</span>
         </li>
         <li class="platform-row">
           <span class="platform-target">Windows x86_64</span>
@@ -100,6 +100,9 @@ pub fn main() !void {
           <span class="platform-detail"><code>kqueue</code> async I/O (NEON SIMD in progress)</span>
         </li>
       </ul>
+      <p class="muted">
+        Compile-time safety (<code>-fzest</code>) works on every Zig target. WebAssembly (<code>wasm32</code>) and other architectures compile via Zig's built-in non-LLVM backends.
+      </p>
     </section>
 
     <section class="page-section">

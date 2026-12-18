@@ -56,7 +56,7 @@
             <tbody>
               <tr>
                 <td><strong>Compiler Backend</strong></td>
-                <td>Pure-Zig optimizing backend <code>ZestSSA</code> with a BLAKE3-hashed incremental cache and no LLVM. Targets Linux <code>x86_64</code> at 1.18&times; faster kernels and 3.6&times; faster Winnow builds vs LLVM, plus Windows <code>x86_64</code> and macOS <code>aarch64</code>.</td>
+                <td>Pure-Zig optimizing backend <code>ZestSSA</code> with a BLAKE3-hashed incremental cache and no LLVM. Targets Linux <code>x86_64</code> (1.18&times; faster kernels and 3.6&times; faster Winnow builds vs LLVM), Linux <code>aarch64</code>, Windows <code>x86_64</code>, and macOS <code>aarch64</code>. WebAssembly (<code>wasm32</code>) and other architectures use Zig's built-in non-LLVM backends, while <code>-fzest</code> safety runs on every Zig target.</td>
               </tr>
               <tr>
                 <td><strong>Compile-Time Safety</strong></td>
