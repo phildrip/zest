@@ -57,24 +57,19 @@
             <td><strong>1.18&times; faster</strong>, 10/10 bit-exact</td>
           </tr>
           <tr>
-            <td>50k-LOC Winnow C/C++ translator cold build, <code>-j6</code></td>
-            <td class="num">39.2 s / 141.7 s</td>
-            <td><strong>3.6&times; faster</strong></td>
-          </tr>
-          <tr>
             <td>Self-host compiler build</td>
             <td class="num">~35 s / 13m 21s</td>
             <td><strong>~22&times; faster</strong></td>
           </tr>
           <tr>
-            <td>Winnow translating HarfBuzz <code>hb-static.cc</code></td>
-            <td class="num">1.761 s / 1.778 s</td>
-            <td><strong>0.98% faster</strong>, identical output</td>
+            <td>Clean HTTP server build, <code>-fzest</code></td>
+            <td class="num">952.5 ms / 12.22 s</td>
+            <td><strong>12.8&times; faster</strong></td>
           </tr>
           <tr>
-            <td>Clean HTTP server build, <code>-fzest</code></td>
-            <td class="num">998.7 ms / 12.03 s</td>
-            <td><strong>12.0&times; faster</strong></td>
+            <td>Clean async suite build, <code>-fzest</code></td>
+            <td class="num">1.09 s / 12.98 s</td>
+            <td><strong>11.9&times; faster</strong></td>
           </tr>
         </tbody>
       </table>
@@ -82,44 +77,6 @@
     <p class="muted">
       Enabling <code>-fzest</code> adds zero runtime overhead. It speeds up <code>matmul_f64</code> and <code>dot_f64</code> because the checker proves pointer parameters do not alias.
     </p>
-
-    <h2>C/C++20 Translation</h2>
-    <p>
-      Winnow translates C and C++20 codebases into Zest. Every module below translates and passes full type-checking and semantic analysis.
-    </p>
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>Codebase</th>
-            <th>Scale</th>
-            <th class="num">Full Type-Check</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td>22 C/C++ libraries</td>
-            <td>ICU, PDFium, OpenCV, HarfBuzz, Tesseract&hellip;</td>
-            <td class="num"><strong>2,031 / 2,031</strong></td>
-          </tr>
-          <tr>
-            <td>XTX Markets TernFS</td>
-            <td>238k LOC, C/C++</td>
-            <td class="num"><strong>76 / 76</strong></td>
-          </tr>
-          <tr>
-            <td><code>rui314/mold</code> v2.42.1</td>
-            <td>101k LOC, C++20</td>
-            <td class="num"><strong>51 / 51</strong></td>
-          </tr>
-          <tr>
-            <td><code>musl</code> static libc</td>
-            <td>248 C99 modules, 12/12 tests passing without <code>-lc</code></td>
-            <td class="num"><strong>248 / 248</strong></td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
 
     <h2>Details &amp; Reproduction</h2>
 
@@ -279,7 +236,7 @@
       <summary>Where LLVM Still Wins</summary>
       <div class="disclosure-body">
         <ul>
-          <li><strong>Code size (<code>.text</code>):</strong> 50k-LOC Winnow emits <code>15.99 MB</code> under <code>ZestSSA</code> vs <code>5.56 MB</code> under LLVM. Code outlining is planned for <code>v0.2.0</code>.</li>
+          <li><strong>Code size (<code>.text</code>):</strong> <code>ZestSSA</code> binaries are currently larger than LLVM's due to aggressive inlining and no code outlining yet. Code outlining is planned for <code>v0.2.0</code>.</li>
           <li><strong>Zig lexer (<code>std.zig.Tokenizer.next</code>):</strong> <code>795 ms</code> vs <code>741 ms</code> under LLVM, <code>+7.4%</code> slower.</li>
           <li><strong><code>aarch64</code> NEON SIMD and <code>sret</code>:</strong> 9/9 scalar kernels are bit-exact on Cortex-A76. NEON auto-vectorization and large by-value struct returns are in progress.</li>
         </ul>
@@ -295,15 +252,12 @@
             <span>shell</span>
             <span>In-repo benchmark harnesses</span>
           </div>
-          <pre><code># Full benchmark suite (compile time, 10 kernels, safety checks, SimIo, C++ translation)
+          <pre><code># Full benchmark suite (compile time, 10 kernels, safety checks, SimIo)
 ./zig-out/bin/zig run -OReleaseFast benchmarks/run_all.zig
 
 # Fast smoke pass or single pillar
 ./zig-out/bin/zig run -OReleaseFast benchmarks/run_all.zig -- --quick
 ./zig-out/bin/zig run -OReleaseFast benchmarks/run_all.zig -- --only safety
-
-# 50k-LOC Winnow compile &amp; runtime comparison vs LLVM
-./zig-out/bin/zig run -OReleaseFast benchmarks/winnow_vs_llvm.zig
 
 # 5-way async HTTP &amp; micro-suite (Zest, Zig, Rust, Go, C)
 python3 benchmarks/async_bench/run_async_bench.py --cache-dir .async_bench_cache</code></pre>

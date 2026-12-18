@@ -39,7 +39,7 @@
       </div>
       <ul class="stat-chips" aria-label="Verified v0.1.0 measurements">
         <li class="stat-chip"><strong>1.18&times;</strong><span>vs LLVM (kernels)</span></li>
-        <li class="stat-chip"><strong>3.6&times;</strong><span>faster builds</span></li>
+        <li class="stat-chip"><strong>12&times;</strong><span>faster builds vs Zig</span></li>
         <li class="stat-chip"><strong>50</strong><span>Lean 4 formal proofs</span></li>
       </ul>
     </div>
@@ -110,9 +110,9 @@ pub fn main() !void {
               <td class="num">2.26 s</td>
             </tr>
             <tr>
-              <td>50k-LOC cold build (<code>-j6</code>)</td>
-              <td class="num"><strong>39.2 s</strong></td>
-              <td class="num">141.7 s</td>
+              <td>Self-host compiler build</td>
+              <td class="num"><strong>~35 s</strong></td>
+              <td class="num">13m 21s</td>
               <td class="num">&mdash;</td>
             </tr>
             <tr>
@@ -186,7 +186,7 @@ pub fn main() !void {
         </a>
         <a class="nav-card" href="benchmarks.html">
           <span class="nav-card-title">Benchmarks <span class="nav-card-arrow">&rarr;</span></span>
-          <span class="nav-card-desc">Compiler backend numbers vs LLVM &amp; Rust, async I/O, C/C++ translation, and known gaps.</span>
+          <span class="nav-card-desc">Compiler backend numbers vs LLVM &amp; Rust, async I/O, build times, and known gaps.</span>
         </a>
         <a class="nav-card" href="changes.html">
           <span class="nav-card-title">Changes &amp; Roadmap <span class="nav-card-arrow">&rarr;</span></span>
