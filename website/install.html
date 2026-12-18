@@ -14,7 +14,7 @@
       <div class="header-top">
         <a class="brand" href="index.html">
           <span class="brand-name">zest</span>
-          <span class="brand-ver">v0.1.0 &middot; Zig 0.17.1</span>
+          <span class="brand-ver">v0.1.0</span>
         </a>
       </div>
       <nav class="site-nav" aria-label="Primary">
@@ -31,19 +31,14 @@
     <div class="container hero-inner">
       <h1>Install Zest <code>v0.1.0</code></h1>
       <p class="lead">
-        Prebuilt downloads bundle the compiler, standard library (with <code>std.zest</code>), and <code>SHA256SUMS.txt</code>. No LLVM required.
+        Single compiler binary with the standard library, <code>std.zest</code>, and <code>SHA256SUMS.txt</code>. No LLVM or external linker required.
       </p>
     </div>
   </section>
 
   <main class="container">
-    <h2>What You're Installing</h2>
-    <p>
-      <code>zest</code> is a single self-contained compiler binary that compiles both safe <code>.zest</code> and standard <code>.zig</code> code, with no LLVM or external linker needed. It includes the standard library and <code>zest init --zest</code> so you can scaffold and run a working project in seconds.
-    </p>
-
     <h2>Prebuilt Downloads</h2>
-    <p>Download the archive and <code>SHA256SUMS.txt</code> from the release page, then verify and unpack:</p>
+    <p>Download the archive and <code>SHA256SUMS.txt</code> for your platform, then verify and unpack:</p>
     <div data-os-tabs>
       <section class="os-panel" id="os-linux" data-os-panel="linux" data-os-label="Linux">
         <h3 class="os-panel-heading">Linux (<code>x86_64</code>)</h3>
@@ -105,22 +100,22 @@ zest.exe version</code></pre>
     <div class="code-block">
       <div class="code-block-header">
         <span>shell</span>
-        <span>Create a safe .zest project and run it</span>
+        <span>Scaffold and run a .zest project</span>
       </div>
       <pre><code>mkdir hello-zest &amp;&amp; cd hello-zest
 zest init --zest
 zest build run</code></pre>
     </div>
     <p class="muted">
-      <code>zest version</code> reports <code>0.1.0+zig.0.17.1</code>; <code>builtin.zig_version</code> stays <code>0.17.1</code> so existing Zig packages and the Zig Language Server (ZLS) work unchanged.
+      <code>zest</code> compiles both <code>.zest</code> and <code>.zig</code> files. See <a href="changes.html">Changes</a> for versioning and Zig compatibility details.
     </p>
 
     <h2>Build From Source &amp; Run Tests</h2>
     <p>
-      Requires Zig <code>0.17.1</code> (or Zest) in <code>PATH</code> and a local clone of the repo. Building from source outputs <code>./zig-out/bin/zig</code> (packaged as <code>zest</code> in prebuilt releases).
+      Requires a compatible Zig or Zest compiler in <code>PATH</code> and a local clone of the repository. Building from source produces <code>./zig-out/bin/zig</code>, which is packaged as <code>zest</code> in release archives.
     </p>
     <details class="disclosure">
-      <summary>Build the Compiler From Source (No LLVM, ~35s)</summary>
+      <summary>Build the Compiler From Source (~35s)</summary>
       <div class="disclosure-body">
         <div class="code-block">
           <div class="code-block-header">
@@ -162,7 +157,7 @@ cd proofs/lean4 &amp;&amp; lake build</code></pre>
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <span>Zest v0.1.0 &middot; Fork of Zig 0.17.1 &middot; Self-hosted assets, zero external requests</span>
+      <span>Zest v0.1.0 &middot; Self-hosted assets, zero external requests</span>
       <div class="footer-links">
         <a href="index.html">Overview</a>
         <a href="safety.html">Safety</a>

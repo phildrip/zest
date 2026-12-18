@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Safety &amp; Proofs — Zest</title>
-  <meta name="description" content="How Zest prevents use-after-free, leaks, and data races at compile time without lifetime annotations or a garbage collector — plus 50 Lean 4 proofs and a live browser demo.">
+  <meta name="description" content="Compile-time memory safety in .zest files without lifetime annotations, 8/8 safety suite results, 50 Lean 4 proofs, and a live SlotMap WebAssembly demo.">
   <link rel="stylesheet" href="style.css">
   <script defer src="zest.js"></script>
 </head>
@@ -14,7 +14,7 @@
       <div class="header-top">
         <a class="brand" href="index.html">
           <span class="brand-name">zest</span>
-          <span class="brand-ver">v0.1.0 &middot; Zig 0.17.1</span>
+          <span class="brand-ver">v0.1.0</span>
         </a>
       </div>
       <nav class="site-nav" aria-label="Primary">
@@ -31,23 +31,18 @@
     <div class="container hero-inner">
       <h1>Compile-Time Safety &amp; Formal Proofs</h1>
       <p class="lead">
-        Files ending in <code>.zest</code> (or <code>.zig</code> files compiled with <code>-fzest</code>) catch memory bugs, overlapping mutable borrows, uninitialized reads, and data races at compile time &mdash; with no garbage collector and no lifetime annotations.
+        Files ending in <code>.zest</code>, or <code>.zig</code> files compiled with <code>-fzest</code>, reject use-after-free, leaks, overlapping mutable borrows, uninitialized reads, and data races at compile time.
       </p>
     </div>
   </section>
 
   <main class="container">
-    <h2>The Idea</h2>
+    <h2>Three Type Categories</h2>
     <p>
-      Rust needs lifetime annotations because references can be stored almost anywhere &mdash; inside structs, collections, or deep call chains &mdash; so the compiler has to ask you how long each one lives.
+      Every type in a <code>.zest</code> file belongs to one of three categories: plain values, single-owner resources, or temporary borrows. Borrows stay scoped to function calls and cannot be stored in structs, globals, or heap containers, so the compiler checks them locally without lifetime syntax.
     </p>
     <p>
-      Zest avoids that complexity by keeping temporary borrows strictly scoped to function calls. You get Rust-style compile-time guarantees against use-after-free, leaks, and data races, while keeping Zig's direct, readable syntax.
-    </p>
-
-    <h2>Memory Safety Without Lifetime Annotations</h2>
-    <p>
-      Zest splits every type into three simple categories: plain values, owned memory, and temporary borrows. Because those categories stay separate, the compiler proves safety locally without lifetime syntax. Regular <code>.zig</code> files stay unchecked behind a strict per-file boundary.
+      Regular <code>.zig</code> files remain unchecked behind a per-file boundary.
     </p>
 
     <figure class="diagram-wrap">
@@ -99,8 +94,8 @@
         <!-- Unchecked .zig box -->
         <rect x="578" y="10" width="174" height="230" rx="6" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1.25"/>
         <text x="594" y="34" fill="var(--text)" font-size="13" font-weight="700">.zig (unchecked)</text>
-        <text x="594" y="64" fill="var(--text-muted)" font-size="11">Identical to</text>
-        <text x="594" y="81" fill="var(--text-muted)" font-size="11">Zig 0.17.1</text>
+        <text x="594" y="64" fill="var(--text-muted)" font-size="11">Unchanged</text>
+        <text x="594" y="81" fill="var(--text-muted)" font-size="11">Zig semantics</text>
         <line x1="594" y1="98" x2="736" y2="98" stroke="var(--border)" stroke-width="1"/>
         <text x="594" y="120" fill="var(--text)" font-size="11">&bull; Audited C / FFI</text>
         <text x="594" y="140" fill="var(--text)" font-size="11">&bull; Syscalls / asm</text>
@@ -109,16 +104,13 @@
         <text x="594" y="220" fill="var(--text-muted)" font-size="11">No inline unsafe{}</text>
       </svg>
       <figcaption class="diagram-caption">
-        Instead of inline <code>unsafe {}</code> blocks, low-level FFI and syscalls live in separate <code>.zig</code> files. Proven non-overlapping borrows (including <code>OutSlice(T)</code>, a write-only output buffer) also help <code>ZestSSA</code> (our compiler backend) emit faster code. Need graphs or cycles? Store nodes in a generational <code>std.zest.SlotMap</code> and connect them with plain-value handles instead of raw pointers.
+        Low-level FFI and syscalls live in separate <code>.zig</code> files rather than inline <code>unsafe {}</code> blocks. Non-overlapping borrows and write-only <code>OutSlice(T)</code> buffers also give <code>ZestSSA</code> aliasing guarantees for code generation. Graphs and cycles use generational handles in <code>std.zest.SlotMap</code> instead of raw pointers.
       </figcaption>
     </figure>
 
-    <h2 id="slotmap-demo-heading">Try It Live: Stale-Handle Protection (<code>SlotMap</code>)</h2>
+    <h2 id="slotmap-demo-heading">Live Demo: <code>SlotMap</code> Stale-Handle Protection</h2>
     <p>
-      A stale-handle bug happens when an object is freed, its memory slot is reused for something new, and old code still accesses it through the previous reference &mdash; a classic use-after-free.
-    </p>
-    <p>
-      <code>SlotMap</code> prevents this by packing a 12-bit generation counter and a 20-bit slot index into each 32-bit <code>Handle</code> (<code>gen == 0</code> is reserved as invalid). When a slot reaches generation <code>4095</code>, it retires permanently so the counter can never wrap around and accidentally match an old handle. Run <a href="wasm/zest_demo.zest"><code>zest_demo.zest</code></a> live in WebAssembly below:
+      When a freed slot is reused, old references to it must fail rather than read the new object. <code>SlotMap</code> packs a 12-bit generation counter and a 20-bit index into each 32-bit <code>Handle</code>. Generation <code>0</code> is reserved as invalid, and any slot that reaches generation <code>4095</code> retires permanently so counters never wrap. Below is <a href="wasm/zest_demo.zest"><code>zest_demo.zest</code></a> compiled to WebAssembly:
     </p>
 
     <section class="demo-panel" id="slotmap-demo" aria-labelledby="slotmap-demo-heading">
@@ -140,7 +132,7 @@
 
     <h2>Bugs Caught at Compile Time</h2>
     <p>
-      Our safety suite (<code>benchmarks/run_all.zig -- --only safety</code>) catches all <strong>8</strong> safety bugs (memory, aliasing, uninitialized reads, data races, and leaked async futures) at compile time &mdash; compared to 0 of the 7 applicable checks in Zig's runtime-checked <code>ReleaseSafe</code> mode &mdash; while a valid safe counterpart program (<code>09_safe_zest_counterpart</code>) compiles and passes.
+      Running <code>benchmarks/run_all.zig -- --only safety</code> rejects all <strong>8</strong> test bugs at compile time, compared to 0 of the 7 applicable cases in Zig's <code>ReleaseSafe</code> mode. The valid counterpart <code>09_safe_zest_counterpart</code> compiles and passes.
     </p>
 
     <details class="disclosure">
@@ -151,7 +143,7 @@
             <thead>
               <tr>
                 <th>Case</th>
-                <th>Zig 0.17.1 (<code>ReleaseSafe</code>)</th>
+                <th>Zig (<code>ReleaseSafe</code>)</th>
                 <th>Zest (<code>-fzest</code>)</th>
               </tr>
             </thead>
@@ -208,26 +200,26 @@
     </details>
 
     <details class="disclosure">
-      <summary>The 7 Safety Rules &amp; What Is Checked at Runtime</summary>
+      <summary>The 7 Safety Rules &amp; Runtime Checks</summary>
       <div class="disclosure-body">
         <ol>
-          <li><strong>Strict type categories:</strong> Unchecked raw pointers &mdash; unbounded pointers (<code>[*]T</code>), C pointers (<code>[*c]T</code>), type-erased pointers (<code>*anyopaque</code>), nullable-zero pointers (<code>allowzero</code>), and pointer-to-pointer indirection (<code>**T</code>) &mdash; plus untagged unions, runtime function pointers, and structs that mix <code>Owner</code> and <code>View</code> are disallowed in <code>.zest</code>.</li>
-          <li><strong>Borrows stay temporary:</strong> A <code>View</code> cannot be stored in globals, heap containers, or <code>Owner</code> structs.</li>
-          <li><strong>Simple return borrows:</strong> A returned <code>View</code> must borrow from the first parameter (or static literals, <code>null</code>, or errors) &mdash; no lifetime annotations needed.</li>
-          <li><strong>Structured concurrency:</strong> Raw <code>std.Thread</code> is disallowed; use <code>std.zest.Scope</code>, <code>TaskGroup</code>, <code>Future</code>, or <code>Channel</code> so tasks cannot outlive their data.</li>
-          <li><strong>Safe mutable globals:</strong> Mutable globals must use <code>std.atomic.Value</code> or <code>std.zest.Mutex(T)</code>.</li>
-          <li><strong>Explicit file boundary:</strong> Checked <code>.zest</code> files cannot call <code>extern</code>, C bindings, or unchecked <code>.zig</code> directly.</li>
-          <li><strong>Fail-closed checker:</strong> Any language construct or compiler IR operation not explicitly proven safe is rejected rather than silently allowed.</li>
+          <li><strong>Strict type categories:</strong> Raw pointer forms <code>[*]T</code>, <code>[*c]T</code>, <code>*anyopaque</code>, <code>allowzero</code>, and <code>**T</code> are disallowed in <code>.zest</code>, along with untagged unions, runtime function pointers, and structs that mix <code>Owner</code> and <code>View</code>.</li>
+          <li><strong>Temporary borrows:</strong> A <code>View</code> cannot be stored in globals, heap containers, or <code>Owner</code> structs.</li>
+          <li><strong>Single-source return borrows:</strong> A returned <code>View</code> must borrow from the first parameter, static literals, <code>null</code>, or an error.</li>
+          <li><strong>Structured concurrency:</strong> Raw <code>std.Thread</code> is disallowed. Tasks use <code>std.zest.Scope</code>, <code>TaskGroup</code>, <code>Future</code>, or <code>Channel</code> so they cannot outlive borrowed data.</li>
+          <li><strong>Synchronized mutable globals:</strong> Mutable globals must use <code>std.atomic.Value</code> or <code>std.zest.Mutex(T)</code>.</li>
+          <li><strong>File boundary:</strong> Checked <code>.zest</code> files cannot call <code>extern</code>, C bindings, or unchecked <code>.zig</code> directly.</li>
+          <li><strong>Fail-closed checker:</strong> Any language construct or IR operation not explicitly proven safe is rejected.</li>
         </ol>
         <div class="note">
-          <strong>Runtime checks &amp; limits:</strong> Null-dereference, slice-bounds, integer-overflow, and union-tag checks are still enforced at runtime in <code>Debug</code> and <code>ReleaseSafe</code> builds (and removed by <code>ZestSSA</code> when proven unnecessary); <code>ReleaseFast</code> disables those runtime checks for maximum speed. Deadlocks, out-of-memory aborts, logic bugs, and unchecked <code>.zig</code> FFI code are outside the compile-time proof.
+          <strong>Runtime checks and scope:</strong> Null dereferences, slice bounds, integer overflow, and union tags are checked at runtime in <code>Debug</code> and <code>ReleaseSafe</code> builds, and elided by <code>ZestSSA</code> when proven safe. <code>ReleaseFast</code> disables those runtime checks. Deadlocks, out-of-memory aborts, logic errors, and unchecked <code>.zig</code> FFI code are outside the compile-time proof.
         </div>
       </div>
     </details>
 
-    <h2>Formal Proofs in Lean 4 (<code>proofs/lean4/</code>)</h2>
+    <h2>Formal Proofs in Lean 4</h2>
     <p>
-      The core safety rules, <code>SlotMap</code> handles, async fiber scheduler, and <code>ZestSSA</code> compiler optimizations are machine-checked in the Lean 4 proof assistant with zero unproven <code>sorry</code> placeholders. The <code>zest_verify</code> tool seals each verified build artifact with a BLAKE3-hashed proof receipt linking the compiled output to its checked proof inputs.
+      The safety rules, <code>SlotMap</code> handles, async fiber scheduler, and <code>ZestSSA</code> optimizations are machine-checked in <code>proofs/lean4/</code> with zero <code>sorry</code> placeholders. <code>zest_verify</code> seals verified build artifacts with a BLAKE3-hashed proof receipt.
     </p>
 
     <ul class="stat-chips" aria-label="Lean 4 verification metrics">
@@ -255,7 +247,7 @@
               </tr>
               <tr>
                 <td class="mono">SlotMap.lean</td>
-                <td>Generational handle safety and permanent slot retirement (no stale-handle reuse).</td>
+                <td>Generational handle safety and permanent slot retirement.</td>
               </tr>
               <tr>
                 <td class="mono">UringSched.lean</td>
@@ -263,7 +255,7 @@
               </tr>
               <tr>
                 <td class="mono">SsaIr.lean &amp; SsaValidation.lean</td>
-                <td><code>ZestSSA</code> intermediate representation semantics and translation-validation checks (verifying optimizations preserve behavior).</td>
+                <td><code>ZestSSA</code> IR semantics and translation-validation checks.</td>
               </tr>
               <tr>
                 <td class="mono">ZestSSA.lean</td>
@@ -271,7 +263,7 @@
               </tr>
               <tr>
                 <td class="mono">Generated.lean &amp; GeneratedProofs.lean</td>
-                <td>Compiler-exported proof checks sealed with BLAKE3-hashed proof receipts (<code>zest_verify</code>).</td>
+                <td>Compiler-exported proof checks sealed with BLAKE3-hashed <code>zest_verify</code> receipts.</td>
               </tr>
             </tbody>
           </table>
@@ -282,7 +274,7 @@
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <span>Zest v0.1.0 &middot; Fork of Zig 0.17.1 &middot; Self-hosted assets, zero external requests</span>
+      <span>Zest v0.1.0 &middot; Self-hosted assets, zero external requests</span>
       <div class="footer-links">
         <a href="index.html">Overview</a>
         <a href="safety.html">Safety</a>

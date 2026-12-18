@@ -14,7 +14,7 @@
       <div class="header-top">
         <a class="brand" href="index.html">
           <span class="brand-name">zest</span>
-          <span class="brand-ver">v0.1.0 &middot; Zig 0.17.1</span>
+          <span class="brand-ver">v0.1.0</span>
         </a>
       </div>
       <nav class="site-nav" aria-label="Primary">
@@ -47,60 +47,57 @@
 
   <main class="container">
     <section class="page-section">
-      <h2>Why Zest?</h2>
+      <h2>Overview</h2>
       <p>
-        Systems programmers usually face a trade-off. C and Zig are simple, fast to compile, and give full control, but leave memory safety up to you. Rust delivers strong compile-time safety, but at the cost of lifetime syntax and slow LLVM builds.
-      </p>
-      <p>
-        Zest starts from Zig <code>0.17.1</code>, adds compile-time memory safety without lifetime annotations, and replaces LLVM with <code>ZestSSA</code>, our own fast native compiler backend. You can mix safe <code>.zest</code> files and existing <code>.zig</code> or C/C++ code in the same project, separated by an explicit file boundary.
+        Zest adds compile-time memory safety to <code>.zest</code> files without lifetime annotations, and compiles native code with <code>ZestSSA</code> instead of LLVM. Existing <code>.zig</code> files and C/C++ code continue to work in the same project across an explicit file boundary.
       </p>
     </section>
 
     <section class="page-section">
-      <h2>What Zest Looks Like</h2>
+      <h2>Example</h2>
       <p>
-        This short program allocates an owned buffer, splits it into two safe non-overlapping halves, fills a write-only stack buffer (<code>OutSlice</code>), and frees everything with zero leaks.
+        Allocating an owned buffer, splitting it into non-overlapping mutable halves, and writing into an uninitialized stack buffer:
       </p>
       <div class="code-block">
         <div class="code-block-header">
           <span>example.zest</span>
-          <span>no lifetime annotations &middot; existing <code>.zig</code> files work unchanged</span>
+          <span>no lifetime annotations &middot; <code>.zig</code> files work unchanged</span>
         </div>
         <pre><code>const std = @import("std");
 
 pub fn main() !void {
     const alloc = std.heap.page_allocator;
     var buf = try std.zest.OwnedSlice(u32).init(alloc, 8);
-    defer buf.deinit(alloc); // owned memory: forgetting or double-freeing is a compile error
+    defer buf.deinit(alloc); // owned: missing or duplicate free is a compile error
 
     for (buf.slice(), 0..) |*s, i| s.* = @intCast((i + 1) * 10);
     const parts = try std.zest.splitAt(u32, buf.slice(), 4);
-    parts.left[0] += parts.right[0]; // compiler proves the two mutable halves never overlap
+    parts.left[0] += parts.right[0]; // compiler proves the two halves do not overlap
 
     var raw: [16]u8 = undefined;
-    var out = std.zest.OutSlice(u8).init(&amp;raw); // uninitialized bytes cannot be read until written
+    var out = std.zest.OutSlice(u8).init(&amp;raw); // write-only until initialized
     try out.appendSlice("ZEST");
 }</code></pre>
       </div>
     </section>
 
     <section class="page-section">
-      <h2>Supported Platforms (<code>v0.1.0</code>)</h2>
+      <h2>Supported Platforms</h2>
       <ul class="platform-strip">
         <li class="platform-row">
           <span class="platform-target">Linux x86_64</span>
           <span class="badge badge-pass">Full</span>
-          <span class="platform-detail">Native <code>ZestSSA</code> backend (Linux ELF, AVX2), <code>io_uring</code> async I/O, <code>pprof</code> CPU profiler</span>
+          <span class="platform-detail"><code>ZestSSA</code> ELF backend with AVX2, <code>io_uring</code> async I/O, <code>pprof</code> CPU profiler</span>
         </li>
         <li class="platform-row">
           <span class="platform-target">Windows x86_64</span>
           <span class="badge badge-pass">Full</span>
-          <span class="platform-detail">Native <code>ZestSSA</code> backend (Win64 native binaries, 10/10 kernels bit-exact), <code>IOCP</code> async I/O</span>
+          <span class="platform-detail"><code>ZestSSA</code> Win64 backend, 10/10 kernels bit-exact, <code>IOCP</code> async I/O</span>
         </li>
         <li class="platform-row">
           <span class="platform-target">macOS aarch64</span>
           <span class="badge badge-pass">Full</span>
-          <span class="platform-detail">Native <code>ZestSSA</code> backend (macOS Mach-O, 9/9 scalar kernels bit-exact), <code>kqueue</code> async I/O</span>
+          <span class="platform-detail"><code>ZestSSA</code> Mach-O backend, 9/9 scalar kernels bit-exact, <code>kqueue</code> async I/O</span>
         </li>
       </ul>
     </section>
@@ -110,19 +107,19 @@ pub fn main() !void {
       <div class="nav-cards">
         <a class="nav-card" href="safety.html">
           <span class="nav-card-title">Safety &amp; Proofs <span class="nav-card-arrow">&rarr;</span></span>
-          <span class="nav-card-desc">Memory safety without lifetime annotations, 8/8 bugs caught at compile time, 50 Lean 4 proofs, and a live browser demo.</span>
+          <span class="nav-card-desc">Compile-time memory safety, 8/8 bugs caught, 50 Lean 4 proofs, and a live browser demo.</span>
         </a>
         <a class="nav-card" href="benchmarks.html">
           <span class="nav-card-title">Benchmarks &amp; WASM <span class="nav-card-arrow">&rarr;</span></span>
-          <span class="nav-card-desc">Live WebAssembly demo, build and runtime speed vs LLVM, C/C++ translation results, and honest gaps.</span>
+          <span class="nav-card-desc">Live WebAssembly runner, compiler backend numbers vs LLVM, C/C++ translation, and known gaps.</span>
         </a>
         <a class="nav-card" href="changes.html">
           <span class="nav-card-title">Changes &amp; Roadmap <span class="nav-card-arrow">&rarr;</span></span>
-          <span class="nav-card-desc">What changed from Zig 0.17.1, what is still rough, and the plan from <code>v0.1.0</code> to <code>v1.0</code>.</span>
+          <span class="nav-card-desc">What changed from Zig, what is still rough, and the plan from <code>v0.1.0</code> to <code>v1.0</code>.</span>
         </a>
         <a class="nav-card" href="install.html">
           <span class="nav-card-title">Install <span class="nav-card-arrow">&rarr;</span></span>
-          <span class="nav-card-desc">Prebuilt downloads for Linux, macOS, and Windows, checksums, and building from source without LLVM.</span>
+          <span class="nav-card-desc">Prebuilt downloads for Linux, macOS, and Windows, checksums, and building from source.</span>
         </a>
       </div>
     </section>
@@ -130,7 +127,7 @@ pub fn main() !void {
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <span>Zest v0.1.0 &middot; Fork of Zig 0.17.1 &middot; Self-hosted assets, zero external requests</span>
+      <span>Zest v0.1.0 &middot; Self-hosted assets, zero external requests</span>
       <div class="footer-links">
         <a href="index.html">Overview</a>
         <a href="safety.html">Safety</a>
