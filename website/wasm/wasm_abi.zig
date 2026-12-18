@@ -11,28 +11,22 @@
 const std = @import("std");
 const demo = @import("zest_demo.zest");
 
-/// Size of the static linear-memory scratch buffer shared with JavaScript (64 KiB).
-const buf_capacity: usize = 65536;
+/// Size of the static linear-memory scratch buffer shared with JavaScript (16 KiB).
+const buf_capacity: usize = 16384;
 
 /// Maximum number of highlighted token spans emitted by `zest_lex_zig`.
-const tok_capacity: usize = 2048;
+const tok_capacity: usize = 512;
 
 /// Module-level SlotMap instance backing the interactive ABA visualizer.
 var slot_map: demo.SlotMap = demo.SlotMap.init();
 
-/// Static 64 KiB scratch buffer (+1 byte sentinel slot for `[:0]const u8` lexing)
-/// written by JS (`Uint8Array` view over WASM memory) and read by Core `.zest`
-/// kernels and `std.zig.Tokenizer`.
-var scratch_buf: [buf_capacity + 1]u8 = @splat(0);
+/// Static 16 KiB scratch buffer (+1 byte sentinel slot for `[:0]const u8` lexing)
+/// written by JS (`Uint8Array` view over WASM memory) and read by `std.zig.Tokenizer`.
+var scratch_buf: [buf_capacity + 1]u8 = undefined;
 
 /// Flat static token output buffer storing `[start, end, kind]` u32 byte-offset triples
 /// with zero heap allocations.
 var tok_buf: [tok_capacity * 3]u32 = undefined;
-
-fn boundedSlice(len: u32) []const u8 {
-    const n: usize = @min(@as(usize, len), buf_capacity);
-    return scratch_buf[0..n];
-}
 
 /// Resets the 16-slot `SlotMap` to its initial empty state (all slots `gen = 1`).
 pub export fn slotmap_reset() void {
@@ -60,34 +54,14 @@ pub export fn slotmap_slot_state(idx: u32) u64 {
     return slot_map.slotState(idx);
 }
 
-/// Returns the linear-memory pointer to the 64 KiB scratch buffer.
+/// Returns the linear-memory pointer to the 16 KiB scratch buffer.
 pub export fn zest_buf_ptr() [*]u8 {
     return &scratch_buf;
 }
 
-/// Returns the scratch buffer capacity in bytes (`65536`).
+/// Returns the scratch buffer capacity in bytes (`16384`).
 pub export fn zest_buf_cap() u32 {
     return @intCast(buf_capacity);
-}
-
-/// Computes IEEE 802.3 CRC32 over `scratch_buf[0..min(len, 65536)]`.
-pub export fn zest_crc32(len: u32) u32 {
-    return demo.crc32(boundedSlice(len));
-}
-
-/// Computes 64-bit FNV-1a over `scratch_buf[0..min(len, 65536)]`.
-pub export fn zest_fnv1a(len: u32) u64 {
-    return demo.fnv1a64(boundedSlice(len));
-}
-
-/// Validates UTF-8 over `scratch_buf[0..min(len, 65536)]`. Returns `1` if valid, `0` otherwise.
-pub export fn zest_utf8_valid(len: u32) u32 {
-    return if (demo.utf8Valid(boundedSlice(len))) 1 else 0;
-}
-
-/// Runs `rounds` sequential IEEE CRC32 passes over `scratch_buf[0..min(len, 65536)]`.
-pub export fn zest_bench_crc32(len: u32, rounds: u32) u32 {
-    return demo.benchCrc32(boundedSlice(len), rounds);
 }
 
 /// Highlight token kind codes written into `tok_buf` as `[start, end, kind]` triples.
