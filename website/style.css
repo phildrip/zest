@@ -153,7 +153,7 @@ a:hover {
 .container {
   max-width: var(--max-width);
   margin: 0 auto;
-  padding: 0 1.25rem;
+  padding-inline: 1.25rem;
 }
 
 /* Header & Navigation */
@@ -167,7 +167,7 @@ a:hover {
   align-items: center;
   justify-content: space-between;
   gap: 0.75rem 1.5rem;
-  padding: 0.85rem 0;
+  padding-block: 0.85rem;
 }
 
 .header-top {
@@ -358,7 +358,7 @@ a:hover {
 
 /* Main Content */
 main {
-  padding: 2.5rem 0 4rem;
+  padding-block: 2.5rem 4rem;
 }
 
 .page-section {
@@ -1052,7 +1052,7 @@ td.mono {
     flex-direction: column;
     align-items: stretch;
     gap: 0.55rem;
-    padding: 0.75rem 0;
+    padding-block: 0.75rem;
   }
 
   .header-top {
@@ -1096,7 +1096,7 @@ td.mono {
   }
 
   main {
-    padding: 2rem 0 3rem;
+    padding-block: 2rem 3rem;
   }
 
   h2 {
@@ -1112,7 +1112,7 @@ td.mono {
 
 @media (max-width: 440px) {
   .container {
-    padding: 0 1rem;
+    padding-inline: 1rem;
   }
 
   .site-nav {
