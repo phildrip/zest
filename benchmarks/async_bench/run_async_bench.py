@@ -56,6 +56,49 @@ WORKLOAD_LINE_RE = re.compile(
     r"^WORKLOAD\s+(\S+)\s+ms=([0-9.]+)\s+ops=(\d+)\s+checksum=(0x[0-9a-fA-F]{16})(?:\s+vmhwm_kib=(\d+))?$"
 )
 
+HTTP_SERVER_META: list[tuple[str, str]] = [
+    ("zest_native", "Zest (`-fzest` + ZestSSA, native `std.zest.Uring`)"),
+    ("zest_uring", "Zest (`-fzest` + ZestSSA, `Uring` 4W)"),
+    ("zest_threaded", "Zest (`-fzest` + ZestSSA, `Threaded`)"),
+    ("zig", "Upstream Zig 0.17.1 (LLVM, `Threaded`)"),
+    ("rust", "Rust (`tokio`, 4W `epoll`)"),
+    ("go", "Go (`goroutines`, 4P `epoll`)"),
+    ("c", "Pure C (4W `epoll` `SO_REUSEPORT`)"),
+]
+
+HTTP_LANG_TO_TOOLCHAIN: dict[str, str] = {
+    "zest_native": "zest",
+    "zest_uring": "zest",
+    "zest_threaded": "zest",
+    "zig": "zig",
+    "rust": "rust",
+    "go": "go",
+    "c": "c",
+}
+
+
+def parse_langs_filter(raw: str | None) -> list[str] | None:
+    """Validates and deduplicates a comma-separated --langs filter while preserving order.
+    Why: distinguishes omitted (--langs not passed -> None) from explicit empty/whitespace
+    strings so `--langs "   "` fails loudly instead of silently running all languages."""
+    if raw is None:
+        return None
+    valid = {k for k, _ in HTTP_SERVER_META}
+    selected: list[str] = []
+    seen: set[str] = set()
+    for token in raw.split(","):
+        name = token.strip()
+        if not name:
+            continue
+        if name not in valid:
+            raise ValueError(f"Unknown language {name!r} in --langs; valid choices: {', '.join(k for k, _ in HTTP_SERVER_META)}")
+        if name not in seen:
+            seen.add(name)
+            selected.append(name)
+    if not selected:
+        raise ValueError("--langs filter produced an empty selection")
+    return selected
+
 
 def clean_dir(path: Path) -> Path:
     if path.exists():
@@ -386,243 +429,306 @@ def build_all_and_time(
     cache_dir: Path,
     env: dict[str, str],
     clean_build_runs: int,
+    needed_toolchains: set[str] | None = None,
+    build_http: bool = True,
+    build_runtime: bool = True,
 ) -> tuple[dict[str, dict[str, Path]], dict[str, dict[str, float]]]:
-    """Warms toolchain caches once, then times clean local builds for all 5 languages
-    and builds the shared Go load generator."""
+    """Warms toolchain caches once, then times clean local builds for selected
+    languages/targets and builds the shared Go load generator."""
     bins_dir = ensure_dir(cache_dir / "bins")
     bins: dict[str, dict[str, Path]] = {}
     build_ms: dict[str, dict[str, float]] = {}
 
-    # 0. Shared Go load generator.
+    def wants(toolchain: str) -> bool:
+        return needed_toolchains is None or toolchain in needed_toolchains
+
+    # 0. Shared Go load generator (run inside loadgen module directory).
     loadgen_bin = bins_dir / "loadgen"
     lg_proc, _ = run_cmd_timed(
-        [str(tools["go"]), "build", "-o", str(loadgen_bin), str(BENCH_DIR / "loadgen" / "loadgen.go")],
+        [str(tools["go"]), "build", "-o", str(loadgen_bin), "."],
         env=env,
+        cwd=BENCH_DIR / "loadgen",
     )
     if lg_proc.returncode != 0:
         raise RuntimeError(f"Failed to build loadgen:\n{lg_proc.stderr}")
     bins["loadgen"] = {"bin": loadgen_bin}
 
     # 1. Zest (`-fzest` + `-fno-llvm` ZestSSA, `-OReleaseFast -mcpu=native`).
-    zest_gcache = ensure_dir(cache_dir / "zest_gcache")
-    zest_server_bin = bins_dir / "server_zest"
-    zest_runtime_bin = bins_dir / "runtime_zest"
+    if wants("zest"):
+        zest_gcache = ensure_dir(cache_dir / "zest_gcache")
+        zest_server_bin = bins_dir / "server_zest"
+        zest_native_server_bin = bins_dir / "server_zest_native"
+        zest_runtime_bin = bins_dir / "runtime_zest"
 
-    def zest_argv(lcache: Path, target: str) -> list[str]:
-        argv = [
-            str(tools["zest"]),
-            "build-exe",
-            "-OReleaseFast",
-            "-mcpu=native",
-            "-fno-llvm",
-            "--cache-dir",
-            str(lcache),
-            "--global-cache-dir",
-            str(zest_gcache),
-        ]
-        if tools["zest_lib"] is not None:
-            argv.extend(["--zig-lib-dir", str(tools["zest_lib"])])
-        if target == "server":
-            argv.extend([
-                f"-femit-bin={zest_server_bin}",
-                "--dep",
-                "server_core",
-                f"-Mroot={BENCH_DIR / 'zest' / 'server_zest.zig'}",
-                "-fzest",
-                f"-Mserver_core={BENCH_DIR / 'zest' / 'server_core.zest'}",
-            ])
-        else:
-            argv.extend([
-                f"-femit-bin={zest_runtime_bin}",
-                "--dep",
-                "runtime_core",
-                f"-Mroot={BENCH_DIR / 'zest' / 'runtime_zest.zig'}",
-                "-fzest",
-                f"-Mruntime_core={BENCH_DIR / 'zest' / 'runtime_core.zest'}",
-            ])
-        return argv
+        def zest_argv(lcache: Path, target: str) -> list[str]:
+            argv = [
+                str(tools["zest"]),
+                "build-exe",
+                "-OReleaseFast",
+                "-mcpu=native",
+                "-fno-llvm",
+                "--cache-dir",
+                str(lcache),
+                "--global-cache-dir",
+                str(zest_gcache),
+            ]
+            if tools["zest_lib"] is not None:
+                argv.extend(["--zig-lib-dir", str(tools["zest_lib"])])
+            if target == "server":
+                argv.extend([
+                    f"-femit-bin={zest_server_bin}",
+                    "--dep",
+                    "server_core",
+                    f"-Mroot={BENCH_DIR / 'zest' / 'server_zest.zig'}",
+                    "-fzest",
+                    f"-Mserver_core={BENCH_DIR / 'zest' / 'server_core.zest'}",
+                ])
+            elif target == "server_native":
+                argv.extend([
+                    f"-femit-bin={zest_native_server_bin}",
+                    "--dep",
+                    "server_core",
+                    f"-Mroot={BENCH_DIR / 'zest' / 'server_zest_native.zig'}",
+                    "-fzest",
+                    f"-Mserver_core={BENCH_DIR / 'zest' / 'server_core.zest'}",
+                ])
+            else:
+                argv.extend([
+                    f"-femit-bin={zest_runtime_bin}",
+                    "--dep",
+                    "runtime_core",
+                    f"-Mroot={BENCH_DIR / 'zest' / 'runtime_zest.zig'}",
+                    "-fzest",
+                    f"-Mruntime_core={BENCH_DIR / 'zest' / 'runtime_core.zest'}",
+                ])
+            return argv
 
-    # Warm Zest global cache once.
-    for target in ("server", "runtime"):
-        p, _ = run_cmd_timed(zest_argv(clean_dir(cache_dir / f"zest_warm_{target}"), target), env=env)
-        if p.returncode != 0:
-            raise RuntimeError(f"Zest {target} build failed:\n{p.stderr}")
+        zest_targets: list[str] = []
+        if build_http:
+            zest_targets.extend(["server", "server_native"])
+        if build_runtime:
+            zest_targets.append("runtime")
 
-    zest_times: dict[str, float] = {}
-    for target in ("server", "runtime"):
-        samples = []
-        for r in range(clean_build_runs):
-            p, dt = run_cmd_timed(zest_argv(clean_dir(cache_dir / f"zest_lcache_{target}_{r}"), target), env=env)
+        # Warm Zest global cache once.
+        for target in zest_targets:
+            p, _ = run_cmd_timed(zest_argv(clean_dir(cache_dir / f"zest_warm_{target}"), target), env=env)
             if p.returncode != 0:
-                raise RuntimeError(f"Zest {target} clean build failed:\n{p.stderr}")
-            samples.append(dt)
-        zest_times[target] = round(statistics.median(samples), 1)
-    bins["zest"] = {"server": zest_server_bin, "runtime": zest_runtime_bin}
-    build_ms["zest"] = zest_times
+                raise RuntimeError(f"Zest {target} build failed:\n{p.stderr}")
+
+        zest_times: dict[str, float] = {}
+        for target in zest_targets:
+            samples = []
+            for r in range(clean_build_runs):
+                p, dt = run_cmd_timed(zest_argv(clean_dir(cache_dir / f"zest_lcache_{target}_{r}"), target), env=env)
+                if p.returncode != 0:
+                    raise RuntimeError(f"Zest {target} clean build failed:\n{p.stderr}")
+                samples.append(dt)
+            zest_times[target] = round(statistics.median(samples), 1)
+        bins["zest"] = {
+            "server": zest_server_bin,
+            "server_native": zest_native_server_bin,
+            "runtime": zest_runtime_bin,
+        }
+        build_ms["zest"] = zest_times
 
     # 2. Upstream Zig 0.17.1 (LLVM `-OReleaseFast -mcpu=native`).
-    zig_gcache = ensure_dir(cache_dir / "zig_gcache")
-    zig_server_bin = bins_dir / "server_zig"
-    zig_runtime_bin = bins_dir / "runtime_zig"
+    if wants("zig"):
+        zig_gcache = ensure_dir(cache_dir / "zig_gcache")
+        zig_server_bin = bins_dir / "server_zig"
+        zig_runtime_bin = bins_dir / "runtime_zig"
 
-    def zig_argv(lcache: Path, target: str) -> list[str]:
-        out_bin = zig_server_bin if target == "server" else zig_runtime_bin
-        src = BENCH_DIR / "zig" / ("server.zig" if target == "server" else "runtime_bench.zig")
-        return [
-            str(tools["upstream_zig"]),
-            "build-exe",
-            "-OReleaseFast",
-            "-mcpu=native",
-            "--cache-dir",
-            str(lcache),
-            "--global-cache-dir",
-            str(zig_gcache),
-            f"-femit-bin={out_bin}",
-            str(src),
-        ]
+        def zig_argv(lcache: Path, target: str) -> list[str]:
+            out_bin = zig_server_bin if target == "server" else zig_runtime_bin
+            src = BENCH_DIR / "zig" / ("server.zig" if target == "server" else "runtime_bench.zig")
+            return [
+                str(tools["upstream_zig"]),
+                "build-exe",
+                "-OReleaseFast",
+                "-mcpu=native",
+                "--cache-dir",
+                str(lcache),
+                "--global-cache-dir",
+                str(zig_gcache),
+                f"-femit-bin={out_bin}",
+                str(src),
+            ]
 
-    for target in ("server", "runtime"):
-        p, _ = run_cmd_timed(zig_argv(clean_dir(cache_dir / f"zig_warm_{target}"), target), env=env)
-        if p.returncode != 0:
-            raise RuntimeError(f"Upstream Zig {target} build failed:\n{p.stderr}")
+        zig_targets: list[str] = []
+        if build_http:
+            zig_targets.append("server")
+        if build_runtime:
+            zig_targets.append("runtime")
 
-    zig_times: dict[str, float] = {}
-    for target in ("server", "runtime"):
-        samples = []
-        for r in range(clean_build_runs):
-            p, dt = run_cmd_timed(zig_argv(clean_dir(cache_dir / f"zig_lcache_{target}_{r}"), target), env=env)
+        for target in zig_targets:
+            p, _ = run_cmd_timed(zig_argv(clean_dir(cache_dir / f"zig_warm_{target}"), target), env=env)
             if p.returncode != 0:
-                raise RuntimeError(f"Upstream Zig {target} clean build failed:\n{p.stderr}")
-            samples.append(dt)
-        zig_times[target] = round(statistics.median(samples), 1)
-    bins["zig"] = {"server": zig_server_bin, "runtime": zig_runtime_bin}
-    build_ms["zig"] = zig_times
+                raise RuntimeError(f"Upstream Zig {target} build failed:\n{p.stderr}")
+
+        zig_times: dict[str, float] = {}
+        for target in zig_targets:
+            samples = []
+            for r in range(clean_build_runs):
+                p, dt = run_cmd_timed(zig_argv(clean_dir(cache_dir / f"zig_lcache_{target}_{r}"), target), env=env)
+                if p.returncode != 0:
+                    raise RuntimeError(f"Upstream Zig {target} clean build failed:\n{p.stderr}")
+                samples.append(dt)
+            zig_times[target] = round(statistics.median(samples), 1)
+        bins["zig"] = {"server": zig_server_bin, "runtime": zig_runtime_bin}
+        build_ms["zig"] = zig_times
 
     # 3. Rust (`tokio`, `-C target-cpu=native`, release profile).
-    rust_env = env.copy()
-    rust_env["RUSTFLAGS"] = "-C target-cpu=native"
-    rust_manifest = BENCH_DIR / "rust" / "Cargo.toml"
+    if wants("rust"):
+        rust_env = env.copy()
+        rust_env["RUSTFLAGS"] = "-C target-cpu=native"
+        rust_manifest = BENCH_DIR / "rust" / "Cargo.toml"
 
-    # Warm crate & dependency build once.
-    p, _ = run_cmd_timed(
-        [str(tools["cargo"]), "build", "--release", "--manifest-path", str(rust_manifest)],
-        env=rust_env,
-    )
-    if p.returncode != 0:
-        raise RuntimeError(f"Rust build failed (rc={p.returncode}):\n{p.stdout}\n{p.stderr}")
+        rust_targets: list[tuple[str, str]] = []
+        if build_http:
+            rust_targets.append(("server", "server"))
+        if build_runtime:
+            rust_targets.append(("runtime", "runtime_bench"))
 
-    rust_times: dict[str, float] = {}
-    for target, bin_name in (("server", "server"), ("runtime", "runtime_bench")):
-        samples = []
-        for _ in range(clean_build_runs):
-            cp, _ = run_cmd_timed(
-                [
-                    str(tools["cargo"]),
-                    "clean",
-                    "-p",
-                    "async_bench_rust",
-                    "--release",
-                    "--manifest-path",
-                    str(rust_manifest),
-                ],
-                env=rust_env,
-            )
-            if cp.returncode != 0:
-                raise RuntimeError(f"Rust cargo clean failed:\n{cp.stderr}")
-            bp, dt = run_cmd_timed(
-                [
-                    str(tools["cargo"]),
-                    "build",
-                    "--release",
-                    "--bin",
-                    bin_name,
-                    "--manifest-path",
-                    str(rust_manifest),
-                ],
-                env=rust_env,
-            )
-            if bp.returncode != 0:
-                raise RuntimeError(f"Rust {bin_name} build failed:\n{bp.stderr}")
-            samples.append(dt)
-        rust_times[target] = round(statistics.median(samples), 1)
+        # Warm crate & dependency build once.
+        warm_cmd = [str(tools["cargo"]), "build", "--release", "--manifest-path", str(rust_manifest)]
+        if len(rust_targets) == 1:
+            warm_cmd.extend(["--bin", rust_targets[0][1]])
+        p, _ = run_cmd_timed(warm_cmd, env=rust_env)
+        if p.returncode != 0:
+            raise RuntimeError(f"Rust build failed (rc={p.returncode}):\n{p.stdout}\n{p.stderr}")
 
-    # Ensure both binaries exist after per-bin clean+build loops.
-    p, _ = run_cmd_timed(
-        [str(tools["cargo"]), "build", "--release", "--manifest-path", str(rust_manifest)],
-        env=rust_env,
-    )
-    if p.returncode != 0:
-        raise RuntimeError(f"Rust final build failed:\n{p.stderr}")
-    rust_target_release = Path(rust_env["CARGO_TARGET_DIR"]) / "release"
-    bins["rust"] = {
-        "server": rust_target_release / "server",
-        "runtime": rust_target_release / "runtime_bench",
-    }
-    build_ms["rust"] = rust_times
+        rust_times: dict[str, float] = {}
+        for target, bin_name in rust_targets:
+            samples = []
+            for _ in range(clean_build_runs):
+                cp, _ = run_cmd_timed(
+                    [
+                        str(tools["cargo"]),
+                        "clean",
+                        "-p",
+                        "async_bench_rust",
+                        "--release",
+                        "--manifest-path",
+                        str(rust_manifest),
+                    ],
+                    env=rust_env,
+                )
+                if cp.returncode != 0:
+                    raise RuntimeError(f"Rust cargo clean failed:\n{cp.stderr}")
+                bp, dt = run_cmd_timed(
+                    [
+                        str(tools["cargo"]),
+                        "build",
+                        "--release",
+                        "--bin",
+                        bin_name,
+                        "--manifest-path",
+                        str(rust_manifest),
+                    ],
+                    env=rust_env,
+                )
+                if bp.returncode != 0:
+                    raise RuntimeError(f"Rust {bin_name} build failed:\n{bp.stderr}")
+                samples.append(dt)
+            rust_times[target] = round(statistics.median(samples), 1)
+
+        # Ensure selected binaries exist after per-bin clean+build loops.
+        final_cmd = [str(tools["cargo"]), "build", "--release", "--manifest-path", str(rust_manifest)]
+        if len(rust_targets) == 1:
+            final_cmd.extend(["--bin", rust_targets[0][1]])
+        p, _ = run_cmd_timed(final_cmd, env=rust_env)
+        if p.returncode != 0:
+            raise RuntimeError(f"Rust final build failed:\n{p.stderr}")
+        rust_target_release = Path(rust_env["CARGO_TARGET_DIR"]) / "release"
+        bins["rust"] = {
+            "server": rust_target_release / "server",
+            "runtime": rust_target_release / "runtime_bench",
+        }
+        build_ms["rust"] = rust_times
 
     # 4. Go (`1.25.x`, warm stdlib GOCACHE, clean local package compile via copied module dir).
-    go_server_bin = bins_dir / "server_go"
-    go_runtime_bin = bins_dir / "runtime_go"
-    for pkg, out_bin in (("./server", go_server_bin), ("./runtime_bench", go_runtime_bin)):
-        p, _ = run_cmd_timed(
-            [str(tools["go"]), "build", "-o", str(out_bin), pkg],
-            env=env,
-            cwd=BENCH_DIR / "go",
-        )
-        if p.returncode != 0:
-            raise RuntimeError(f"Go {pkg} build failed:\n{p.stderr}")
+    if wants("go"):
+        go_server_bin = bins_dir / "server_go"
+        go_runtime_bin = bins_dir / "runtime_go"
+        go_targets: list[tuple[str, str, Path]] = []
+        if build_http:
+            go_targets.append(("server", "./server", go_server_bin))
+        if build_runtime:
+            go_targets.append(("runtime", "./runtime_bench", go_runtime_bin))
 
-    go_times: dict[str, float] = {}
-    for target, pkg, out_bin in (
-        ("server", "./server", go_server_bin),
-        ("runtime", "./runtime_bench", go_runtime_bin),
-    ):
-        samples = []
-        for r in range(clean_build_runs):
-            # Copy module into a fresh temp directory with a unique module path so Go
-            # compiles the project package cleanly while reusing the warm stdlib GOCACHE.
-            scratch_go = clean_dir(cache_dir / f"go_clean_{target}_{r}")
-            shutil.copytree(BENCH_DIR / "go", scratch_go, dirs_exist_ok=True)
-            (scratch_go / "go.mod").write_text(f"module async_bench_go_run_{target}_{r}\n\ngo 1.25\n")
-            p, dt = run_cmd_timed(
+        for _, pkg, out_bin in go_targets:
+            p, _ = run_cmd_timed(
                 [str(tools["go"]), "build", "-o", str(out_bin), pkg],
                 env=env,
-                cwd=scratch_go,
+                cwd=BENCH_DIR / "go",
             )
             if p.returncode != 0:
-                raise RuntimeError(f"Go {target} clean build failed:\n{p.stderr}")
-            samples.append(dt)
-        go_times[target] = round(statistics.median(samples), 1)
-    bins["go"] = {"server": go_server_bin, "runtime": go_runtime_bin}
-    build_ms["go"] = go_times
+                raise RuntimeError(f"Go {pkg} build failed:\n{p.stderr}")
+
+        go_times: dict[str, float] = {}
+        for target, pkg, out_bin in go_targets:
+            samples = []
+            for r in range(clean_build_runs):
+                # Copy module into a fresh temp directory with a unique module path so Go
+                # compiles the project package cleanly while reusing the warm stdlib GOCACHE.
+                scratch_go = clean_dir(cache_dir / f"go_clean_{target}_{r}")
+                shutil.copytree(BENCH_DIR / "go", scratch_go, dirs_exist_ok=True)
+                (scratch_go / "go.mod").write_text(f"module async_bench_go_run_{target}_{r}\n\ngo 1.25\n")
+                p, dt = run_cmd_timed(
+                    [str(tools["go"]), "build", "-o", str(out_bin), pkg],
+                    env=env,
+                    cwd=scratch_go,
+                )
+                if p.returncode != 0:
+                    raise RuntimeError(f"Go {target} clean build failed:\n{p.stderr}")
+                samples.append(dt)
+            go_times[target] = round(statistics.median(samples), 1)
+        bins["go"] = {"server": go_server_bin, "runtime": go_runtime_bin}
+        build_ms["go"] = go_times
 
     # 5. Pure C (`cc -O3 -march=native -pthread`).
-    c_server_bin = bins_dir / "server_c"
-    c_runtime_bin = bins_dir / "runtime_c"
-    c_times: dict[str, float] = {}
-    for target, src_name, out_bin in (
-        ("server", "server.c", c_server_bin),
-        ("runtime", "runtime_bench.c", c_runtime_bin),
-    ):
-        src = BENCH_DIR / "c" / src_name
-        argv = [*tools["cc"], "-O3", "-march=native", "-pthread", "-o", str(out_bin), str(src)]
-        # Warm once (OS page cache / driver startup).
-        p, _ = run_cmd_timed(argv, env=env)
-        if p.returncode != 0:
-            raise RuntimeError(f"C {target} build failed:\n{p.stderr}")
-        samples = []
-        for _ in range(clean_build_runs):
-            if out_bin.exists():
-                out_bin.unlink()
-            p, dt = run_cmd_timed(argv, env=env)
+    if wants("c"):
+        c_server_bin = bins_dir / "server_c"
+        c_runtime_bin = bins_dir / "runtime_c"
+        c_targets: list[tuple[str, str, Path]] = []
+        if build_http:
+            c_targets.append(("server", "server.c", c_server_bin))
+        if build_runtime:
+            c_targets.append(("runtime", "runtime_bench.c", c_runtime_bin))
+
+        c_times: dict[str, float] = {}
+        for target, src_name, out_bin in c_targets:
+            src = BENCH_DIR / "c" / src_name
+            argv = [*tools["cc"], "-O3", "-march=native", "-pthread", "-o", str(out_bin), str(src)]
+            # Warm once (OS page cache / driver startup).
+            p, _ = run_cmd_timed(argv, env=env)
             if p.returncode != 0:
-                raise RuntimeError(f"C {target} clean build failed:\n{p.stderr}")
-            samples.append(dt)
-        c_times[target] = round(statistics.median(samples), 1)
-    bins["c"] = {"server": c_server_bin, "runtime": c_runtime_bin}
-    build_ms["c"] = c_times
+                raise RuntimeError(f"C {target} build failed:\n{p.stderr}")
+            samples = []
+            for _ in range(clean_build_runs):
+                if out_bin.exists():
+                    out_bin.unlink()
+                p, dt = run_cmd_timed(argv, env=env)
+                if p.returncode != 0:
+                    raise RuntimeError(f"C {target} clean build failed:\n{p.stderr}")
+                samples.append(dt)
+            c_times[target] = round(statistics.median(samples), 1)
+        bins["c"] = {"server": c_server_bin, "runtime": c_runtime_bin}
+        build_ms["c"] = c_times
 
     return bins, build_ms
+
+
+def validate_http_result(data: dict[str, Any], lang: str, conns: int) -> None:
+    """Verifies loadgen reported zero errors, positive total requests, and non-empty
+    requests and checksums on every tier in --mix mode."""
+    if data.get("errors", 1) != 0 or data.get("requests", 0) == 0:
+        raise RuntimeError(f"Invalid HTTP result for {lang} C={conns}: {data}")
+    for idx, tr in enumerate(data.get("tiers", [])):
+        if tr.get("requests", 0) == 0 or not tr.get("checksum"):
+            raise RuntimeError(
+                f"Invalid mixed-load tier[{idx}] result for {lang} C={conns}: "
+                f"requests={tr.get('requests')} checksum={tr.get('checksum')!r}"
+            )
 
 
 def run_http_tier(
@@ -635,6 +741,7 @@ def run_http_tier(
     work_n: int,
     pin_info: dict[str, Any],
     env: dict[str, str],
+    mix_spec: str = "",
 ) -> dict[str, Any]:
     """Starts a fresh server process on an ephemeral port, drives load from
     pinned loadgen cores, measures VmHWM before shutdown, and guarantees cleanup."""
@@ -682,25 +789,24 @@ def run_http_tier(
 
         lg_env = env.copy()
         lg_env["GOMAXPROCS"] = "4"
-        lg_argv = pin_argv(
-            pin_info,
-            "loadgen_cores",
-            [
-                str(loadgen_bin),
-                "--addr",
-                f"127.0.0.1:{port}",
-                "--conns",
-                str(conns),
-                "--warmup-ms",
-                str(warmup_ms),
-                "--duration-ms",
-                str(duration_ms),
-                "--n",
-                str(work_n),
-                "--procs",
-                "4",
-            ],
-        )
+        lg_cmd = [
+            str(loadgen_bin),
+            "--addr",
+            f"127.0.0.1:{port}",
+            "--conns",
+            str(conns),
+            "--warmup-ms",
+            str(warmup_ms),
+            "--duration-ms",
+            str(duration_ms),
+            "--procs",
+            "4",
+        ]
+        if mix_spec:
+            lg_cmd.extend(["--mix", mix_spec])
+        else:
+            lg_cmd.extend(["--n", str(work_n)])
+        lg_argv = pin_argv(pin_info, "loadgen_cores", lg_cmd)
         lg_timeout = max(30.0, (warmup_ms + duration_ms) / 1000.0 + 30.0)
         lg_proc = subprocess.run(lg_argv, env=lg_env, text=True, capture_output=True, timeout=lg_timeout)
         vmhwm_mib = read_proc_vmhwm_mib(srv.pid)
@@ -711,8 +817,7 @@ def run_http_tier(
                 f"stdout={lg_proc.stdout.strip()} stderr={lg_proc.stderr.strip()}"
             )
         data = json.loads(lg_proc.stdout.strip().splitlines()[-1])
-        if data.get("errors", 1) != 0 or data.get("requests", 0) == 0:
-            raise RuntimeError(f"Invalid HTTP result for {lang} C={conns}: {data}")
+        validate_http_result(data, lang, conns)
         data["vmhwm_mib"] = round(vmhwm_mib, 2) if vmhwm_mib is not None else None
         return data
     finally:
@@ -734,20 +839,30 @@ def run_http_suite(
     pin_info: dict[str, Any],
     env: dict[str, str],
     quick: bool,
+    mix_spec: str = "",
+    selected_langs: list[str] | None = None,
 ) -> dict[str, Any]:
     tiers = [64, 512] if quick else [64, 512, 2048]
     warmup_ms = 500 if quick else 1000
     duration_ms = 2000 if quick else 5000
     work_n = 64
 
-    server_configs = [
-        ("zest_uring", [str(bins["zest"]["server"]), "--mode", "uring"]),
-        ("zest_threaded", [str(bins["zest"]["server"]), "--mode", "threaded"]),
-        ("zig", [str(bins["zig"]["server"])]),
-        ("rust", [str(bins["rust"]["server"])]),
-        ("go", [str(bins["go"]["server"])]),
-        ("c", [str(bins["c"]["server"])]),
-    ]
+    all_server_cmds: dict[str, list[str]] = {}
+    if "zest" in bins:
+        all_server_cmds["zest_native"] = [str(bins["zest"]["server_native"])]
+        all_server_cmds["zest_uring"] = [str(bins["zest"]["server"]), "--mode", "uring"]
+        all_server_cmds["zest_threaded"] = [str(bins["zest"]["server"]), "--mode", "threaded"]
+    if "zig" in bins:
+        all_server_cmds["zig"] = [str(bins["zig"]["server"])]
+    if "rust" in bins:
+        all_server_cmds["rust"] = [str(bins["rust"]["server"])]
+    if "go" in bins:
+        all_server_cmds["go"] = [str(bins["go"]["server"])]
+    if "c" in bins:
+        all_server_cmds["c"] = [str(bins["c"]["server"])]
+
+    order = selected_langs if selected_langs is not None else [k for k, _ in HTTP_SERVER_META]
+    server_configs = [(key, all_server_cmds[key]) for key in order]
     results: dict[str, dict[str, Any]] = {key: {} for key, _ in server_configs}
     golden_checksum: str | None = None
 
@@ -764,6 +879,7 @@ def run_http_suite(
                 work_n=work_n,
                 pin_info=pin_info,
                 env=env,
+                mix_spec=mix_spec,
             )
             cs = res["checksum"]
             if golden_checksum is None:
@@ -778,7 +894,7 @@ def run_http_suite(
                 flush=True,
             )
 
-    return {
+    out: dict[str, Any] = {
         "tiers": tiers,
         "warmup_ms": warmup_ms,
         "duration_ms": duration_ms,
@@ -786,6 +902,9 @@ def run_http_suite(
         "golden_checksum": golden_checksum,
         "results": results,
     }
+    if mix_spec:
+        out["mix"] = mix_spec
+    return out
 
 
 def parse_workload_output(stdout: str, expected_workload: str) -> tuple[float, int, str, int]:
@@ -927,20 +1046,18 @@ def render_markdown(report: dict[str, Any]) -> str:
         http = report["http"]
         lines.append("## Part A — Minimal Keep-Alive HTTP/1.1 Server (Pinned 4 Server Cores vs 4 Load-Gen Cores)")
         lines.append("")
+        req_desc = (
+            f"mixed workload `--mix {http['mix']}`"
+            if http.get("mix")
+            else f"`GET /work?n={http['work_n']} HTTP/1.1`"
+        )
         lines.append(
-            f"Identical raw-TCP `GET /work?n={http['work_n']} HTTP/1.1` keep-alive protocol, identical FNV-1a work loop, "
+            f"Identical raw-TCP {req_desc} keep-alive protocol, identical FNV-1a work loop, "
             f"`TCP_NODELAY=1`, `{http['warmup_ms']} ms` warmup + `{http['duration_ms']} ms` measurement per tier. "
             f"Every single response verified byte-for-byte against golden checksum `{http['golden_checksum']}` (0 errors)."
         )
         lines.append("")
-        lang_labels = [
-            ("zest_uring", "Zest (`-fzest` + ZestSSA, `Uring` 4W)"),
-            ("zest_threaded", "Zest (`-fzest` + ZestSSA, `Threaded`)"),
-            ("zig", "Upstream Zig 0.17.1 (LLVM, `Threaded`)"),
-            ("rust", "Rust (`tokio`, 4W `epoll`)"),
-            ("go", "Go (`goroutines`, 4P `epoll`)"),
-            ("c", "Pure C (4W `epoll` `SO_REUSEPORT`)"),
-        ]
+        lang_labels = [(k, lbl) for k, lbl in HTTP_SERVER_META if k in http["results"]]
         for conns in http["tiers"]:
             lines.append(f"### Concurrency C = {conns}")
             lines.append("")
@@ -954,6 +1071,20 @@ def render_markdown(report: dict[str, Any]) -> str:
                     f"{r['p999_us']:,.0f} | {rss_str} | `{r['checksum']}` |"
                 )
             lines.append("")
+
+            if http.get("mix"):
+                lines.append(f"#### Per-Tier Breakdown (C = {conns})")
+                lines.append("")
+                lines.append("| Language / Runtime | Tier `n` | Weight | Requests | p50 (µs) | p99 (µs) | p99.9 (µs) | Checksum |")
+                lines.append("|---|---:|---:|---:|---:|---:|---:|---|")
+                for key, label in lang_labels:
+                    r = http["results"][key][str(conns)]
+                    for tr in r.get("tiers", []):
+                        lines.append(
+                            f"| {label} | {tr['n']} | {tr['weight']} | {tr['requests']:,} | "
+                            f"{tr['p50_us']:,.0f} | {tr['p99_us']:,.0f} | {tr['p999_us']:,.0f} | `{tr['checksum']}` |"
+                        )
+                lines.append("")
 
     if "runtime" in report and report["runtime"] is not None:
         rt = report["runtime"]
@@ -1005,7 +1136,11 @@ def render_markdown(report: dict[str, Any]) -> str:
             ("c", "Pure C (`cc -O3 -march=native -pthread`)"),
         ]
         for key, label in build_labels:
-            lines.append(f"| {label} | {bm[key]['server']:,.1f} | {bm[key]['runtime']:,.1f} |")
+            if key not in bm:
+                continue
+            srv_str = f"{bm[key]['server']:,.1f}" if "server" in bm[key] else "n/a"
+            rt_str = f"{bm[key]['runtime']:,.1f}" if "runtime" in bm[key] else "n/a"
+            lines.append(f"| {label} | {srv_str} | {rt_str} |")
         lines.append("")
 
     lines.append("## Part C — Compile-Time Async Safety & Deterministic Simulation Matrix")
@@ -1022,7 +1157,8 @@ def render_markdown(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def main() -> int:
+def parse_cli_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, list[str] | None]:
+    """Parses and validates CLI flags, rejecting conflicting --http-only/--only and empty --langs."""
     parser = argparse.ArgumentParser(description="Run 5-way async benchmark suite (Zest vs Zig vs Rust vs Go vs C).")
     parser.add_argument("--zest", type=str, default=None, help="Path to Zest compiler binary")
     parser.add_argument("--zest-lib", type=str, default=None, help="Path to Zest std lib directory")
@@ -1038,10 +1174,41 @@ def main() -> int:
         help="Directory for all toolchain caches, build artifacts, and temp files",
     )
     parser.add_argument("--quick", action="store_true", help="Shorter run (C=64,512 x 2s; runtime 1+2 runs)")
-    parser.add_argument("--only", choices=["all", "http", "runtime"], default="all", help="Subset of benchmarks to run")
+    parser.add_argument("--only", choices=["all", "http", "runtime"], default=None, help="Subset of benchmarks to run (default: all)")
+    parser.add_argument("--mix", type=str, default="", help="Optional mixed-load spec passed to loadgen (e.g. 90:64,9:2000,1:200000)")
+    parser.add_argument("--http-only", action="store_true", help="Skip runtime micro-suite and run only HTTP benchmarks")
+    parser.add_argument(
+        "--langs",
+        type=str,
+        default=None,
+        help="Optional comma-separated HTTP server configs to run (e.g. zest_native,zig,rust,go,c)",
+    )
     parser.add_argument("--md-out", type=str, default=None, help="Optional path to write Markdown summary")
     parser.add_argument("--json-out", type=str, default=None, help="Optional path to write JSON results")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+
+    if args.http_only and args.only is not None:
+        parser.error("--http-only cannot be combined with --only")
+    if args.only is None:
+        args.only = "http" if args.http_only else "all"
+
+    try:
+        selected_langs = parse_langs_filter(args.langs)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    return args, selected_langs
+
+
+def main() -> int:
+    args, selected_langs = parse_cli_args()
+
+    run_http = args.only in ("all", "http")
+    run_runtime = (not args.http_only) and args.only in ("all", "runtime")
+
+    needed_toolchains: set[str] | None = None
+    if selected_langs is not None and not run_runtime:
+        needed_toolchains = {HTTP_LANG_TO_TOOLCHAIN[k] for k in selected_langs}
 
     cache_dir = ensure_dir(Path(args.cache_dir).resolve())
     env = base_env(cache_dir)
@@ -1058,17 +1225,33 @@ def main() -> int:
 
     clean_build_runs = 1 if args.quick else 3
     print(f"Building all 5 languages + loadgen (clean build median of {clean_build_runs})...", flush=True)
-    bins, build_ms = build_all_and_time(tools, cache_dir, env, clean_build_runs)
+    bins, build_ms = build_all_and_time(
+        tools,
+        cache_dir,
+        env,
+        clean_build_runs,
+        needed_toolchains=needed_toolchains,
+        build_http=run_http,
+        build_runtime=run_runtime,
+    )
     for lang, times in build_ms.items():
-        print(f"  [BUILD] {lang:5s}: server={times['server']:7.1f} ms | runtime={times['runtime']:7.1f} ms", flush=True)
+        parts = [f"{k}={v:7.1f} ms" for k, v in times.items()]
+        print(f"  [BUILD] {lang:5s}: {' | '.join(parts)}", flush=True)
 
     http_res = None
-    if args.only in ("all", "http"):
+    if run_http:
         print("\n=== Part A: Minimal Keep-Alive HTTP/1.1 Server ===", flush=True)
-        http_res = run_http_suite(bins, pin_info, env, quick=args.quick)
+        http_res = run_http_suite(
+            bins,
+            pin_info,
+            env,
+            quick=args.quick,
+            mix_spec=args.mix,
+            selected_langs=selected_langs,
+        )
 
     runtime_res = None
-    if args.only in ("all", "runtime"):
+    if run_runtime:
         print("\n=== Part B: Pure In-Process Async Runtime Micro-Suite ===", flush=True)
         runtime_res = run_runtime_suite(bins, pin_info, env, quick=args.quick)
 
