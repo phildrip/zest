@@ -37,41 +37,6 @@
   </section>
 
   <main class="container">
-    <h2 id="wasm-bench-heading">Live WebAssembly Runner</h2>
-    <p>
-      Runs <a href="wasm/zest_demo.zest"><code>zest_demo.zest</code></a>, checked with <code>-fzest</code> and compiled to a standalone 8.7 KB <code>wasm32-freestanding</code> binary.
-    </p>
-
-    <section class="demo-panel" id="wasm-bench-demo" aria-labelledby="wasm-bench-heading">
-      <div class="demo-header">
-        <span class="demo-title">wasm/zest_demo.wasm &middot; .zest (64 KiB static buffer)</span>
-        <span class="demo-meta">zero allocations &middot; zero external deps</span>
-      </div>
-      <label class="demo-kv-label" for="wasm-input">Input text (encoded into WASM linear memory on each keystroke):</label>
-      <input id="wasm-input" class="demo-input" type="text" value="123456789" data-wasm-input spellcheck="false" autocomplete="off">
-      <div class="demo-outputs">
-        <div class="demo-kv">
-          <span class="demo-kv-label">CRC32 (IEEE 802.3)</span>
-          <span class="demo-kv-val" data-out-crc32>&mdash;</span>
-        </div>
-        <div class="demo-kv">
-          <span class="demo-kv-label">FNV-1a (64-bit)</span>
-          <span class="demo-kv-val" data-out-fnv1a>&mdash;</span>
-        </div>
-        <div class="demo-kv">
-          <span class="demo-kv-label">UTF-8 Validator</span>
-          <span class="demo-kv-val" data-out-utf8>&mdash;</span>
-        </div>
-      </div>
-      <div class="demo-controls">
-        <button type="button" class="demo-btn" data-action="bench-crc32" disabled>Run 16 MiB CRC32 in WASM</button>
-        <button type="button" class="demo-btn" data-action="invalid-utf8" disabled>Test Invalid UTF-8 (0xED 0xA0 0x80)</button>
-      </div>
-      <div class="demo-log" data-bench-out role="status" aria-live="polite">Click "Run 16 MiB CRC32 in WASM" to hash a 64 KiB buffer 256 times (16 MiB total) in WASM.</div>
-      <p class="demo-status" data-bench-status></p>
-      <noscript><p class="demo-status">Enable JavaScript to run the live <code>.zest</code> WebAssembly demo. Source: <a href="wasm/zest_demo.zest"><code>wasm/zest_demo.zest</code></a>.</p></noscript>
-    </section>
-
     <h2>Compiler Backend vs LLVM</h2>
     <p>
       Release builds use <code>ZestSSA</code>, Zest's pure-Zig optimizing backend, in place of LLVM.
