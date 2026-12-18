@@ -87,7 +87,7 @@
       <summary>Async I/O Server (<code>std.zest.Uring</code>) &amp; Deterministic Simulation (<code>SimIo</code>)</summary>
       <div class="disclosure-body">
         <p>
-          Keep-alive HTTP/1.1 server pinned to cores 0&ndash;3 with load generator on cores 4&ndash;7 at concurrency <code>C = 2048</code>. All runs use 4 worker threads or <code>GOMAXPROCS=4</code>, report 0 errors, and verify response hashes. Upstream Zig <code>0.17.1</code>'s <code>std.Io.Uring</code> does not compile (<code>Io.Operation</code> is missing <code>net_accept</code>), so Zig is benchmarked with its shipping <code>Threaded</code> backend (blocking OS threads).
+          Keep-alive HTTP/1.1 server at concurrency <code>C = 2048</code>. The server process is restricted to cores 0&ndash;3 and the load generator to cores 4&ndash;7 (via <code>taskset</code>) so they do not share CPUs on a single machine; individual worker threads are not pinned to cores. All runs use 4 worker threads or <code>GOMAXPROCS=4</code>, report 0 errors, and verify response hashes. Upstream Zig <code>0.17.1</code>'s <code>std.Io.Uring</code> does not compile (<code>Io.Operation</code> is missing <code>net_accept</code>), so Zig is benchmarked with its shipping <code>Threaded</code> backend (blocking OS threads).
         </p>
         <div class="table-wrap">
           <table>
@@ -135,7 +135,7 @@
         </div>
         <h3>In-Process Async &amp; Clean / Incremental Build Times</h3>
         <p class="muted">
-          Pinned to 4 cores, median of 5 runtime runs / 3 builds (warm toolchain &amp; crate caches; Rust uses <code>tokio</code> with ThinLTO).
+          Restricted to 4 CPU cores (simulating a 4-vCPU box, not per-thread pinning), median of 5 runtime runs / 3 builds (warm toolchain &amp; crate caches; Rust uses <code>tokio</code> with ThinLTO).
         </p>
         <div class="table-wrap">
           <table>
