@@ -155,7 +155,7 @@ pub fn main() !void {
         </table>
       </div>
       <p class="muted">
-        Zest uses its own <code>ZestSSA</code> backend and Linux <code>io_uring</code> async I/O; Zig uses LLVM and blocking OS threads (<code>Threaded</code>); Rust uses <code>rustc 1.99.1</code> and <code>tokio</code> (warm crate cache, ThinLTO). <a href="benchmarks.html">Full methodology &amp; known gaps &rarr;</a>
+        Zest uses its own <code>ZestSSA</code> backend and Linux <code>io_uring</code> async I/O; Zig uses LLVM and its shipping <code>Threaded</code> backend (upstream Zig's <code>std.Io.Uring</code> does not compile); Rust uses <code>rustc 1.99.1</code> and <code>tokio</code> (warm crate cache, ThinLTO). <a href="benchmarks.html">Full methodology &amp; known gaps &rarr;</a>
       </p>
     </section>
 
