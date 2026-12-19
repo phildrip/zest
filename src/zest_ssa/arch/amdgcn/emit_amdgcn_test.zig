@@ -736,6 +736,156 @@ test "amdgcn: ELF64 .hsaco format, kernel descriptor, and negative guard tests" 
             .push_const_size = 0,
         }));
     }
+
+    // 10. Reject LDS overflow (> 65536 bytes) and address-space mismatches on `.shared`.
+    {
+        var f = Func.init("bad_lds_overflow", gpu_target);
+        defer f.deinit(gpa);
+        const slot = try f.addGpuSharedSlot(gpa, .{ .elem_ty = .f32, .len = 16385, .alignment = 4 });
+        const bb0 = try f.addBlock(gpa);
+        _ = try f.appendInst(gpa, bb0, .gpu_shared_ptr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try testing.expectError(error.Unsupported, emit_amdgcn.emitHsaco(gpa, &f, .{
+            .workgroup_size = .{ 64, 1, 1 },
+            .push_const_size = 0,
+        }));
+    }
+    {
+        var f = Func.init("bad_shared_as_global", gpu_target);
+        defer f.deinit(gpa);
+        const slot = try f.addGpuSharedSlot(gpa, .{ .elem_ty = .f32, .len = 16, .alignment = 4 });
+        const bb0 = try f.addBlock(gpa);
+        const sp = try f.appendInst(gpa, bb0, .gpu_shared_ptr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        _ = try f.appendInst(gpa, bb0, .load, .f32, .{ .load = .{ .ptr = sp, .off = 0, .flags = globalMemFlags(4) } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try testing.expectError(error.Unsupported, emit_amdgcn.emitHsaco(gpa, &f, .{
+            .workgroup_size = .{ 64, 1, 1 },
+            .push_const_size = 0,
+        }));
+    }
+
+    // 11. Adversarial Round 1 regressions:
+    //     - Defect #1: nested loops sharing an external exit block must not OOB `cfg.block_loop`.
+    //     - Defect #2: storing a `.shared` pointer value into memory must be rejected.
+    //     - Defect #3: `bitcast(i64 -> ptr)` mixed with `.shared` via `select` must be rejected.
+    //     - Defect #5: non-void return types must be rejected before `cloneWithSingleExit`.
+    //     - Defect #6: >= 18 sequential early returns must normalize cleanly without hitting a 16-split cap.
+    {
+        // Defect #1: outer loop L0 ({H0, H1, B1}) and inner loop L1 ({H1, B1}) both exit to M.
+        var f = Func.init("nested_shared_loop_exit", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_h0 = try f.addBlock(gpa);
+        const bb_h1 = try f.addBlock(gpa);
+        const bb_b1 = try f.addBlock(gpa);
+        const bb_m = try f.addBlock(gpa);
+
+        const c0_v = try f.appendInst(gpa, bb0, .gpu_push_const, .i32, .{ .gpu_push_const = 0 });
+        const z = try f.addIconst(gpa, bb0, .i32, 0);
+        const p0 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = c0_v, .b = z } });
+        _ = try f.addBrIf(gpa, bb0, p0, bb_h0, &.{}, bb_m, &.{});
+
+        _ = try f.addJmp(gpa, bb_h0, bb_h1, &.{});
+
+        const p1 = try f.appendInst(gpa, bb_h1, .icmp, .i1, .{ .icmp = .{ .cond = .ne, .a = c0_v, .b = z } });
+        _ = try f.addBrIf(gpa, bb_h1, p1, bb_b1, &.{}, bb_m, &.{});
+
+        const p2 = try f.appendInst(gpa, bb_b1, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = c0_v, .b = z } });
+        _ = try f.addBrIf(gpa, bb_b1, p2, bb_h1, &.{}, bb_h0, &.{});
+
+        _ = try f.addRet(gpa, bb_m, &.{});
+
+        // Must never OOB-crash; returns either valid HSACO or clean error.Unsupported.
+        if (emit_amdgcn.emitHsaco(gpa, &f, .{
+            .workgroup_size = .{ 64, 1, 1 },
+            .push_const_size = 4,
+        })) |hsaco| {
+            gpa.free(hsaco);
+        } else |err| {
+            try testing.expectEqual(error.Unsupported, err);
+        }
+    }
+    {
+        // Defect #2: storing a `.shared` pointer value into global memory escapes address space.
+        var f = Func.init("bad_store_shared_ptr", gpu_target);
+        defer f.deinit(gpa);
+        const slot = try f.addGpuSharedSlot(gpa, .{ .elem_ty = .f32, .len = 16, .alignment = 4 });
+        const bb0 = try f.addBlock(gpa);
+        const gbuf = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        const sp = try f.appendInst(gpa, bb0, .gpu_shared_ptr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = gbuf, .val = sp, .off = 0, .flags = globalMemFlags(8) } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try testing.expectError(error.Unsupported, emit_amdgcn.emitHsaco(gpa, &f, .{
+            .workgroup_size = .{ 64, 1, 1 },
+            .push_const_size = 8,
+        }));
+    }
+    {
+        // Defect #3: `bitcast(i64 -> ptr)` must be tracked as global so `select(cond, g2, sp)` rejects.
+        var f = Func.init("bad_bitcast_mixed_prov", gpu_target);
+        defer f.deinit(gpa);
+        const slot = try f.addGpuSharedSlot(gpa, .{ .elem_ty = .f32, .len = 16, .alignment = 4 });
+        const bb0 = try f.addBlock(gpa);
+        const g = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        const gi = try f.appendInst(gpa, bb0, .ptr_to_int, .i64, .{ .un = .{ .a = g } });
+        const g2 = try f.appendInst(gpa, bb0, .bitcast, .ptr, .{ .un = .{ .a = gi } });
+        const sp = try f.appendInst(gpa, bb0, .gpu_shared_ptr, .ptr, .{ .slot_off = .{ .slot = slot, .off = 0 } });
+        const tid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+        const z = try f.addIconst(gpa, bb0, .i32, 0);
+        const cond = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = tid, .b = z } });
+        const mux = try f.appendInst(gpa, bb0, .select, .ptr, .{ .select = .{ .cond = cond, .t = g2, .f = sp } });
+        var gen_fl = ir.MemFlags.fromAlign(4);
+        gen_fl.addr_space = .generic;
+        _ = try f.appendInst(gpa, bb0, .load, .f32, .{ .load = .{ .ptr = mux, .off = 0, .flags = gen_fl } });
+        _ = try f.addRet(gpa, bb0, &.{});
+        try testing.expectError(error.Unsupported, emit_amdgcn.emitHsaco(gpa, &f, .{
+            .workgroup_size = .{ 64, 1, 1 },
+            .push_const_size = 8,
+        }));
+    }
+    {
+        // Defect #5: non-void return function must be rejected rather than stripping return values.
+        var f = Func.init("bad_nonvoid_ret", gpu_target);
+        defer f.deinit(gpa);
+        try f.ret_types.append(gpa, .i32);
+        const bb0 = try f.addBlock(gpa);
+        const bb1 = try f.addBlock(gpa);
+        const bb2 = try f.addBlock(gpa);
+        const v0 = try f.addIconst(gpa, bb0, .i32, 1);
+        const v1 = try f.addIconst(gpa, bb0, .i32, 2);
+        const cond = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = v0, .b = v1 } });
+        _ = try f.addBrIf(gpa, bb0, cond, bb1, &.{}, bb2, &.{});
+        _ = try f.addRet(gpa, bb1, &.{v0});
+        _ = try f.addRet(gpa, bb2, &.{v1});
+        try testing.expectError(error.Unsupported, emit_amdgcn.emitHsaco(gpa, &f, .{
+            .workgroup_size = .{ 64, 1, 1 },
+            .push_const_size = 0,
+        }));
+    }
+    {
+        // Defect #6: 20 sequential early-return guards must normalize cleanly past the old 16-round cap.
+        var f = Func.init("many_early_returns", gpu_target);
+        defer f.deinit(gpa);
+        var cur_bb = try f.addBlock(gpa);
+        const x = try f.appendInst(gpa, cur_bb, .gpu_push_const, .i32, .{ .gpu_push_const = 0 });
+        for (0..20) |i| {
+            const ret_bb = try f.addBlock(gpa);
+            const next_bb = try f.addBlock(gpa);
+            const ci = try f.addIconst(gpa, cur_bb, .i32, i);
+            const cmp = try f.appendInst(gpa, cur_bb, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = x, .b = ci } });
+            _ = try f.addBrIf(gpa, cur_bb, cmp, ret_bb, &.{}, next_bb, &.{});
+            _ = try f.addRet(gpa, ret_bb, &.{});
+            cur_bb = next_bb;
+        }
+        _ = try f.addRet(gpa, cur_bb, &.{});
+        var compiled = try emit_amdgcn.emitHsacoWithStats(gpa, &f, .{
+            .workgroup_size = .{ 64, 1, 1 },
+            .push_const_size = 4,
+            .entry_name = "many_early_returns",
+        });
+        defer compiled.deinit(gpa);
+        try testing.expect(compiled.code_bytes >= 4);
+    }
 }
 
 test "amdgcn: golden gfx90c instruction encodings (cross-checked with llvm-mc)" {
@@ -805,6 +955,28 @@ test "amdgcn: golden gfx90c instruction encodings (cross-checked with llvm-mc)" 
     try testing.expectEqual([2]u32{ 0xdc548000, 0x027f0000 }, enc.globalLoad(enc.Global.load_dwordx2, 2, 0, 0x7f, 0));
     try testing.expectEqual([2]u32{ 0xdc708010, 0x007f0200 }, enc.globalStore(enc.Global.store_dword, 0, 2, 0x7f, 16));
     try testing.expectEqual([2]u32{ 0xdc748000, 0x007f0200 }, enc.globalStore(enc.Global.store_dwordx2, 0, 2, 0x7f, 0));
+
+    // DS (LDS) read/write, transcendental VOP1, IEEE fdiv VOP3, and VOP2-DPP max_f32 (bound_ctrl=false)
+    try testing.expectEqual([2]u32{ 0xd86c0000, 0x01000002 }, enc.dsRead(enc.Ds.read_b32, 1, 2, 0));
+    try testing.expectEqual([2]u32{ 0xd86c0010, 0x01000002 }, enc.dsRead(enc.Ds.read_b32, 1, 2, 16));
+    try testing.expectEqual([2]u32{ 0xd86cfffc, 0x01000002 }, enc.dsRead(enc.Ds.read_b32, 1, 2, 65532));
+    try testing.expectEqual([2]u32{ 0xd81a0000, 0x00000102 }, enc.dsWrite(enc.Ds.write_b32, 2, 1, 0));
+    try testing.expectEqual([2]u32{ 0xd81a0010, 0x00000102 }, enc.dsWrite(enc.Ds.write_b32, 2, 1, 16));
+    try testing.expectEqual([2]u32{ 0xd8740000, 0x01000002 }, enc.dsRead(enc.Ds.read_u8, 1, 2, 0));
+    try testing.expectEqual([2]u32{ 0xd8780000, 0x01000002 }, enc.dsRead(enc.Ds.read_u16, 1, 2, 0));
+    try testing.expectEqual([2]u32{ 0xd8ec0000, 0x02000004 }, enc.dsRead(enc.Ds.read_b64, 2, 4, 0));
+    try testing.expectEqual([2]u32{ 0xd83c0000, 0x00000102 }, enc.dsWrite(enc.Ds.write_b8, 2, 1, 0));
+    try testing.expectEqual([2]u32{ 0xd83e0000, 0x00000102 }, enc.dsWrite(enc.Ds.write_b16, 2, 1, 0));
+    try testing.expectEqual([2]u32{ 0xd89a0000, 0x00000204 }, enc.dsWrite(enc.Ds.write_b64, 4, 2, 0));
+    try testing.expectEqual(@as(u32, 0x7e024102), enc.vop1(enc.Vop1.exp_f32, 1, enc.vgpr(2)));
+    try testing.expectEqual(@as(u32, 0x7e024002), enc.vop1(enc.Vop1.exp_f32, 1, enc.sgpr(2)));
+    try testing.expectEqual(@as(u32, 0x7e024502), enc.vop1(enc.Vop1.rcp_f32, 1, enc.vgpr(2)));
+    try testing.expectEqual(@as(u32, 0x7e024702), enc.vop1(enc.Vop1.rcp_iflag_f32, 1, enc.vgpr(2)));
+    try testing.expectEqual([2]u32{ 0xd1e06a0a, 0x04060502 }, enc.vop3b(enc.Vop3.div_scale_f32, 10, @intCast(enc.src_vcc_lo), enc.vgpr(2), enc.vgpr(2), enc.vgpr(1)));
+    try testing.expectEqual([2]u32{ 0xd1e2000d, 0x0436170e }, enc.vop3a(enc.Vop3.div_fmas_f32, 13, enc.vgpr(14), enc.vgpr(11), enc.vgpr(13)));
+    try testing.expectEqual([2]u32{ 0xd1de0003, 0x0406050d }, enc.vop3a(enc.Vop3.div_fixup_f32, 3, enc.vgpr(13), enc.vgpr(2), enc.vgpr(1)));
+    try testing.expectEqual([2]u32{ 0xd1cb000c, 0x23ca170a }, enc.vop3aNeg(enc.Vop3.fma_f32, 12, enc.vgpr(10), enc.vgpr(11), enc.inlineConst(@bitCast(@as(f32, 1.0))).?, 0b001));
+    try testing.expectEqual([2]u32{ 0x160202fa, 0xff011101 }, enc.vop2Dpp(enc.Vop2.max_f32, 1, 1, 1, enc.Dpp.row_shr_1, 0xf, 0xf, false));
 }
 
 test "amdgcn: live gfx90c /dev/kfd suite (SAXPY, ReLU-scale, Q4_0 split-plane GEMV, edge cases)" {
@@ -1749,5 +1921,416 @@ test "amdgcn: live gfx90c /dev/kfd suite (SAXPY, ReLU-scale, Q4_0 split-plane GE
             try testing.expectEqual(exp, out_u32[lane]);
         }
         std.debug.print("[AMDGCN LIVE] latch_exit_reads_hdr_param (Defect #6): OK\n", .{});
+    }
+
+    // --- 7. Live Phase 1 Gemma-4 primitives: LDS (.shared), fexp, IEEE fdiv, exact div_u/rem_u,
+    //        subgroup fmax (all-negative & partial-wave), group_id_y/subgroup_id/num_subgroups,
+    //        and structured CFG normalizations (multi-early-ret, same-target br_if, shared loop exit). ---
+
+    // 7a. LDS `.shared` multi-slot (`[64]f32` + `[32]u32`), `ds_write_b32`/`ds_read_b32`, `s_barrier`.
+    {
+        var f = Func.init("lds_multi_slot", gpu_target);
+        defer f.deinit(gpa);
+        const slot_f = try f.addGpuSharedSlot(gpa, .{ .elem_ty = .f32, .len = 64, .alignment = 4 });
+        const slot_u = try f.addGpuSharedSlot(gpa, .{ .elem_ty = .i32, .len = 32, .alignment = 4 });
+
+        const bb0 = try f.addBlock(gpa);
+        const in_base = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        const out_base = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 8 });
+        const tid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+        const c63 = try f.addIconst(gpa, bb0, .i32, 63);
+        const c31 = try f.addIconst(gpa, bb0, .i32, 31);
+        const c1 = try f.addIconst(gpa, bb0, .i32, 1);
+        const c4_64 = try f.addIconst(gpa, bb0, .i64, 4);
+        const tid64 = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = tid } });
+        const byte_off = try f.appendInst(gpa, bb0, .mul, .i64, .{ .bin = .{ .a = tid64, .b = c4_64 } });
+
+        var sh_fl = ir.MemFlags.fromAlign(4);
+        sh_fl.addr_space = .shared;
+
+        const in_ptr = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = in_base, .b = byte_off } });
+        const val_f = try f.appendInst(gpa, bb0, .load, .f32, .{ .load = .{ .ptr = in_ptr, .off = 0, .flags = globalMemFlags(4) } });
+
+        const sf_base = try f.appendInst(gpa, bb0, .gpu_shared_ptr, .ptr, .{ .slot_off = .{ .slot = slot_f, .off = 0 } });
+        const sf_wr = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = sf_base, .b = byte_off } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = sf_wr, .val = val_f, .off = 0, .flags = sh_fl } });
+
+        const su_idx = try f.appendInst(gpa, bb0, .bit_and, .i32, .{ .bin = .{ .a = tid, .b = c31 } });
+        const su_off = try f.appendInst(gpa, bb0, .mul, .i64, .{ .bin = .{ .a = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = su_idx } }), .b = c4_64 } });
+        const su_base = try f.appendInst(gpa, bb0, .gpu_shared_ptr, .ptr, .{ .slot_off = .{ .slot = slot_u, .off = 0 } });
+        const su_wr = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = su_base, .b = su_off } });
+        const tag = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{ .a = su_idx, .b = c1 } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = su_wr, .val = tag, .off = 0, .flags = sh_fl } });
+
+        _ = try f.appendInst(gpa, bb0, .gpu_barrier, .void, .{ .gpu_barrier = .workgroup });
+
+        // Reverse-read slot_f[63 - tid] and add f32(slot_u[tid & 31]).
+        const rev = try f.appendInst(gpa, bb0, .sub, .i32, .{ .bin = .{ .a = c63, .b = tid } });
+        const rev_off = try f.appendInst(gpa, bb0, .mul, .i64, .{ .bin = .{ .a = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = rev } }), .b = c4_64 } });
+        const sf_rd = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = sf_base, .b = rev_off } });
+        const rd_f = try f.appendInst(gpa, bb0, .load, .f32, .{ .load = .{ .ptr = sf_rd, .off = 0, .flags = sh_fl } });
+        const rd_u = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = su_wr, .off = 0, .flags = sh_fl } });
+        const rd_uf = try f.appendInst(gpa, bb0, .int_to_float_u, .f32, .{ .un = .{ .a = rd_u } });
+        const sum_f = try f.appendInst(gpa, bb0, .fadd, .f32, .{ .bin = .{ .a = rd_f, .b = rd_uf } });
+
+        const out_ptr = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = out_base, .b = byte_off } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = out_ptr, .val = sum_f, .off = 0, .flags = globalMemFlags(4) } });
+        _ = try f.addRet(gpa, bb0, &.{});
+
+        try verify_mod.verify(gpa, &f);
+        var compiled = try emit_amdgcn.emitHsacoWithStats(gpa, &f, .{
+            .workgroup_size = .{ 64, 1, 1 },
+            .push_const_size = 16,
+            .entry_name = "lds_multi_slot",
+        });
+        defer compiled.deinit(gpa);
+        try testing.expectEqual(@as(u32, 64 * 4 + 32 * 4), compiled.group_segment_size);
+
+        const mod = try dev.loadHsaco(compiled.hsaco);
+        try live_mods.append(gpa, mod);
+        const kern = try live_mods.items[live_mods.items.len - 1].getKernel("lds_multi_slot");
+        try testing.expectEqual(@as(u32, 384), kern.group_segment_size);
+
+        const pages = try mmapHostPages(4096);
+        defer munmapHostPages(pages);
+        const in_f32: []f32 = @as([*]f32, @ptrCast(@alignCast(pages.ptr)))[0..64];
+        const out_f32: []f32 = @as([*]f32, @ptrCast(@alignCast(pages.ptr + 1024)))[0..64];
+        for (0..64) |i| in_f32[i] = @as(f32, @floatFromInt(i)) * 0.5 - 10.0;
+        @memset(out_f32, -999.0);
+        var gpu_buf = try dev.registerUserPtr(pages);
+        defer dev.freeBuffer(&gpu_buf);
+        const args: [2]u64 = .{ gpu_buf.va_addr, gpu_buf.va_addr + 1024 };
+        try dev.dispatchSync(kern, .{ 64, 1, 1 }, .{ 64, 1, 1 }, std.mem.asBytes(&args), false);
+        for (0..64) |i| {
+            const expected = in_f32[63 - i] + @as(f32, @floatFromInt((i & 31) + 1));
+            try testing.expectEqual(expected, out_f32[i]);
+        }
+        std.debug.print("[AMDGCN LIVE] lds_multi_slot (384B LDS, ds_read/write_b32 + s_barrier): OK\n", .{});
+    }
+
+    // 7b. Live `.fexp`, IEEE `.fdiv` (incl. `1.0 / +Inf == 0.0`, `1.0 / 0.0 == +Inf`, `0/0 == NaN`,
+    //     quick-GeGLU at `g = -100.0`), and exact `.div_u` / `.rem_u` across 64 adversarial pairs.
+    {
+        var f = Func.init("math_exp_fdiv_udiv", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const in_a = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        const in_b = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 8 });
+        const out_fdiv = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 16 });
+        const out_geglu = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 24 });
+        const in_ua = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 32 });
+        const in_ub = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 40 });
+        const out_uq = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 48 });
+        const out_ur = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 56 });
+
+        const tid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+        const c4_64 = try f.addIconst(gpa, bb0, .i64, 4);
+        const off = try f.appendInst(gpa, bb0, .mul, .i64, .{ .bin = .{ .a = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = tid } }), .b = c4_64 } });
+        const fl = globalMemFlags(4);
+
+        const fa = try f.appendInst(gpa, bb0, .load, .f32, .{ .load = .{ .ptr = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = in_a, .b = off } }), .off = 0, .flags = fl } });
+        const fb = try f.appendInst(gpa, bb0, .load, .f32, .{ .load = .{ .ptr = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = in_b, .b = off } }), .off = 0, .flags = fl } });
+        const fdiv_r = try f.appendInst(gpa, bb0, .fdiv, .f32, .{ .bin = .{ .a = fa, .b = fb } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = out_fdiv, .b = off } }), .val = fdiv_r, .off = 0, .flags = fl } });
+
+        // Quick-GeGLU sigmoid: `1.0 / (1.0 + exp(-1.702 * fa))`
+        const c_k = try f.addFconst(gpa, bb0, .f32, @as(u32, @bitCast(@as(f32, -1.702))));
+        const c_1 = try f.addFconst(gpa, bb0, .f32, @as(u32, @bitCast(@as(f32, 1.0))));
+        const prod = try f.appendInst(gpa, bb0, .fmul, .f32, .{ .bin = .{ .a = c_k, .b = fa } });
+        const ex = try f.appendInst(gpa, bb0, .fexp, .f32, .{ .un = .{ .a = prod } });
+        const denom = try f.appendInst(gpa, bb0, .fadd, .f32, .{ .bin = .{ .a = c_1, .b = ex } });
+        const sig = try f.appendInst(gpa, bb0, .fdiv, .f32, .{ .bin = .{ .a = c_1, .b = denom } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = out_geglu, .b = off } }), .val = sig, .off = 0, .flags = fl } });
+
+        // Exact u32 div_u & rem_u
+        const ua = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = in_ua, .b = off } }), .off = 0, .flags = fl } });
+        const ub = try f.appendInst(gpa, bb0, .load, .i32, .{ .load = .{ .ptr = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = in_ub, .b = off } }), .off = 0, .flags = fl } });
+        const uq = try f.appendInst(gpa, bb0, .div_u, .i32, .{ .bin = .{ .a = ua, .b = ub } });
+        const ur = try f.appendInst(gpa, bb0, .rem_u, .i32, .{ .bin = .{ .a = ua, .b = ub } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = out_uq, .b = off } }), .val = uq, .off = 0, .flags = fl } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = out_ur, .b = off } }), .val = ur, .off = 0, .flags = fl } });
+        _ = try f.addRet(gpa, bb0, &.{});
+
+        try verify_mod.verify(gpa, &f);
+        var compiled = try emit_amdgcn.emitHsacoWithStats(gpa, &f, .{
+            .workgroup_size = .{ 64, 1, 1 },
+            .push_const_size = 64,
+            .entry_name = "math_exp_fdiv_udiv",
+        });
+        defer compiled.deinit(gpa);
+        const mod = try dev.loadHsaco(compiled.hsaco);
+        try live_mods.append(gpa, mod);
+        const kern = try live_mods.items[live_mods.items.len - 1].getKernel("math_exp_fdiv_udiv");
+
+        const pages = try mmapHostPages(8192);
+        defer munmapHostPages(pages);
+        const fa_s: []f32 = @as([*]f32, @ptrCast(@alignCast(pages.ptr + 0)))[0..64];
+        const fb_s: []f32 = @as([*]f32, @ptrCast(@alignCast(pages.ptr + 256)))[0..64];
+        const fd_s: []f32 = @as([*]f32, @ptrCast(@alignCast(pages.ptr + 512)))[0..64];
+        const sg_s: []f32 = @as([*]f32, @ptrCast(@alignCast(pages.ptr + 768)))[0..64];
+        const ua_s: []u32 = @as([*]u32, @ptrCast(@alignCast(pages.ptr + 1024)))[0..64];
+        const ub_s: []u32 = @as([*]u32, @ptrCast(@alignCast(pages.ptr + 1280)))[0..64];
+        const uq_s: []u32 = @as([*]u32, @ptrCast(@alignCast(pages.ptr + 1536)))[0..64];
+        const ur_s: []u32 = @as([*]u32, @ptrCast(@alignCast(pages.ptr + 1792)))[0..64];
+
+        const fdiv_cases = [_][2]f32{
+            .{ 1.0, std.math.inf(f32) },
+            .{ 1.0, -std.math.inf(f32) },
+            .{ 1.0, 0.0 },
+            .{ -1.0, 0.0 },
+            .{ 0.0, 0.0 },
+            .{ -100.0, 3.0 }, // quick-GeGLU overflow -> exp(+170.2) = +Inf -> sig = 0.0!
+            .{ 100.0, 7.0 },
+            .{ 1.0e-40, 1.0e-40 }, // subnormals
+            .{ 1.0e38, 1.0e-38 }, // overflow
+            .{ 3.1415927, 2.7182817 },
+        };
+        const udiv_cases = [_][2]u32{
+            .{ 16, 8 },
+            .{ 16, 2 },
+            .{ 15, 2 },
+            .{ 0, 1 },
+            .{ 0xffff_ffff, 1 },
+            .{ 0xffff_ffff, 2 },
+            .{ 0xffff_ffff, 3 },
+            .{ 0xffff_ffff, 0xffff_ffff },
+            .{ 0xffff_fffe, 0xffff_ffff },
+            .{ 0x0100_0001, 0x0100_0001 },
+            .{ 0xffff_ffff, 0x0100_0001 },
+            .{ 0xffff_ffff, 0x0100_0000 },
+            .{ 0xffff_ffff, 0x00ff_ffff },
+            .{ 0xffff_ffff, 0x8000_007f },
+            .{ 0x8000_007f, 0x8000_007f },
+            .{ 0x8000_007e, 0x8000_007f },
+            .{ 123456789, 7 },
+            .{ 0x7fff_ffff, 65535 },
+            .{ 0x8000_0000, 65536 },
+            .{ 999999937, 999999929 },
+        };
+        for (0..64) |i| {
+            if (i < fdiv_cases.len) {
+                fa_s[i] = fdiv_cases[i][0];
+                fb_s[i] = fdiv_cases[i][1];
+            } else {
+                fa_s[i] = @as(f32, @floatFromInt(@as(i32, @intCast(i)) - 32)) * 0.25;
+                fb_s[i] = @as(f32, @floatFromInt(i + 1)) * 0.37;
+            }
+            if (i < udiv_cases.len) {
+                ua_s[i] = udiv_cases[i][0];
+                ub_s[i] = udiv_cases[i][1];
+            } else {
+                ua_s[i] = @as(u32, @intCast(i)) *% 2654435761 +% 17;
+                ub_s[i] = (@as(u32, @intCast(i)) *% 40503 +% 3) | 1;
+            }
+        }
+        var gpu_buf = try dev.registerUserPtr(pages);
+        defer dev.freeBuffer(&gpu_buf);
+        const args = [8]u64{
+            gpu_buf.va_addr + 0,
+            gpu_buf.va_addr + 256,
+            gpu_buf.va_addr + 512,
+            gpu_buf.va_addr + 768,
+            gpu_buf.va_addr + 1024,
+            gpu_buf.va_addr + 1280,
+            gpu_buf.va_addr + 1536,
+            gpu_buf.va_addr + 1792,
+        };
+        try dev.dispatchSync(kern, .{ 64, 1, 1 }, .{ 64, 1, 1 }, std.mem.asBytes(&args), false);
+
+        for (0..64) |i| {
+            const exp_fd = fa_s[i] / fb_s[i];
+            if (std.math.isNan(exp_fd)) {
+                try testing.expect(std.math.isNan(fd_s[i]));
+            } else {
+                try testing.expectEqual(@as(u32, @bitCast(exp_fd)), @as(u32, @bitCast(fd_s[i])));
+            }
+            if (!std.math.isNan(fa_s[i]) and !std.math.isInf(fa_s[i])) {
+                const exp_sig: f32 = 1.0 / (1.0 + @exp(-1.702 * fa_s[i]));
+                try testing.expect(!std.math.isNan(sg_s[i]));
+                try testing.expectApproxEqAbs(exp_sig, sg_s[i], 1e-5);
+            }
+            try testing.expectEqual(ua_s[i] / ub_s[i], uq_s[i]);
+            try testing.expectEqual(ua_s[i] % ub_s[i], ur_s[i]);
+        }
+        std.debug.print("[AMDGCN LIVE] math_exp_fdiv_udiv (IEEE fdiv bit-exact + fexp + exact u32 div/rem): OK\n", .{});
+    }
+
+    // 7c. Live `gpu_subgroup(.fmax)` on all-negative values AND partial wave (`grid = 13, wg = 64`),
+    //     plus `group_id_y`, `subgroup_id`, `num_subgroups` on 2D grid `(128, 4, 1)` with `wg = (128, 1, 1)`.
+    {
+        var f = Func.init("sg_fmax_and_builtins", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const out_base = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        const tid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+        const gy = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .group_id_y });
+        const sg_id = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .subgroup_id });
+        const n_sg = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .num_subgroups });
+
+        // All-negative per-lane float: `-100.0 + f32(tid) - f32(gy) * 100.0` (always strictly negative!)
+        const c_neg100 = try f.addFconst(gpa, bb0, .f32, @as(u32, @bitCast(@as(f32, -100.0))));
+        const tid_f = try f.appendInst(gpa, bb0, .int_to_float_u, .f32, .{ .un = .{ .a = tid } });
+        const gy_f = try f.appendInst(gpa, bb0, .int_to_float_u, .f32, .{ .un = .{ .a = gy } });
+        const gy_off = try f.appendInst(gpa, bb0, .fmul, .f32, .{ .bin = .{ .a = gy_f, .b = c_neg100 } });
+        const v0 = try f.appendInst(gpa, bb0, .fadd, .f32, .{ .bin = .{ .a = c_neg100, .b = tid_f } });
+        const neg_val = try f.appendInst(gpa, bb0, .fadd, .f32, .{ .bin = .{ .a = v0, .b = gy_off } });
+        const sg_max = try f.appendInst(gpa, bb0, .gpu_subgroup, .f32, .{ .gpu_subgroup = .{ .op = .fmax, .a = neg_val } });
+
+        // Pack result at `out[gy * 256 + tid * 2 + 0] = sg_max`, `+1 = f32(sg_id * 100 + n_sg * 10 + gy)`.
+        const c256 = try f.addIconst(gpa, bb0, .i32, 256);
+        const c2 = try f.addIconst(gpa, bb0, .i32, 2);
+        const c100 = try f.addIconst(gpa, bb0, .i32, 100);
+        const c10 = try f.addIconst(gpa, bb0, .i32, 10);
+        const c4_64 = try f.addIconst(gpa, bb0, .i64, 4);
+
+        const base_idx = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{
+            .a = try f.appendInst(gpa, bb0, .mul, .i32, .{ .bin = .{ .a = gy, .b = c256 } }),
+            .b = try f.appendInst(gpa, bb0, .mul, .i32, .{ .bin = .{ .a = tid, .b = c2 } }),
+        } });
+        const off = try f.appendInst(gpa, bb0, .mul, .i64, .{ .bin = .{ .a = try f.appendInst(gpa, bb0, .zext, .i64, .{ .un = .{ .a = base_idx } }), .b = c4_64 } });
+        const p0 = try f.appendInst(gpa, bb0, .ptr_add, .ptr, .{ .bin = .{ .a = out_base, .b = off } });
+        const meta = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{
+            .a = try f.appendInst(gpa, bb0, .add, .i32, .{ .bin = .{
+                .a = try f.appendInst(gpa, bb0, .mul, .i32, .{ .bin = .{ .a = sg_id, .b = c100 } }),
+                .b = try f.appendInst(gpa, bb0, .mul, .i32, .{ .bin = .{ .a = n_sg, .b = c10 } }),
+            } }),
+            .b = gy,
+        } });
+        const meta_f = try f.appendInst(gpa, bb0, .int_to_float_u, .f32, .{ .un = .{ .a = meta } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p0, .val = sg_max, .off = 0, .flags = globalMemFlags(4) } });
+        _ = try f.appendInst(gpa, bb0, .store, .void, .{ .store = .{ .ptr = p0, .val = meta_f, .off = 4, .flags = globalMemFlags(4) } });
+        _ = try f.addRet(gpa, bb0, &.{});
+
+        try verify_mod.verify(gpa, &f);
+        var compiled = try emit_amdgcn.emitHsacoWithStats(gpa, &f, .{
+            .workgroup_size = .{ 128, 1, 1 },
+            .push_const_size = 8,
+            .entry_name = "sg_fmax_and_builtins",
+        });
+        defer compiled.deinit(gpa);
+        // Verify `rsrc2` has `enable_sgpr_workgroup_id_y` (bit 8) set!
+        const rsrc2 = std.mem.readInt(u32, compiled.hsaco[0x100 + 0x34 ..][0..4], .little);
+        try testing.expect((rsrc2 & (1 << 8)) != 0);
+
+        const mod = try dev.loadHsaco(compiled.hsaco);
+        try live_mods.append(gpa, mod);
+        const kern = try live_mods.items[live_mods.items.len - 1].getKernel("sg_fmax_and_builtins");
+
+        const pages = try mmapHostPages(8192);
+        defer munmapHostPages(pages);
+        const out_f: []f32 = @as([*]f32, @ptrCast(@alignCast(pages.ptr)))[0..1024];
+        @memset(out_f, 999.0);
+        var gpu_buf = try dev.registerUserPtr(pages);
+        defer dev.freeBuffer(&gpu_buf);
+        const args: [1]u64 = .{gpu_buf.va_addr};
+        try dev.dispatchSync(kern, .{ 128, 4, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&args), false);
+
+        for (0..4) |gy_i| {
+            for (0..128) |tid_i| {
+                const sg_i = tid_i / 64;
+                const max_lane: f32 = @floatFromInt(sg_i * 64 + 63);
+                const exp_max: f32 = -100.0 + max_lane - @as(f32, @floatFromInt(gy_i)) * 100.0;
+                const exp_meta: f32 = @floatFromInt(sg_i * 100 + 2 * 10 + gy_i);
+                try testing.expectEqual(exp_max, out_f[gy_i * 256 + tid_i * 2 + 0]);
+                try testing.expectEqual(exp_meta, out_f[gy_i * 256 + tid_i * 2 + 1]);
+            }
+        }
+        // Also test partial wave (`grid_x = 13, wg = 64`) on all-negative values: max must be `-100 + 12 = -88.0`!
+        @memset(out_f, 999.0);
+        try dev.dispatchSync(kern, .{ 13, 1, 1 }, .{ 64, 1, 1 }, std.mem.asBytes(&args), false);
+        for (0..13) |tid_i| {
+            try testing.expectEqual(@as(f32, -88.0), out_f[tid_i * 2 + 0]);
+            try testing.expectEqual(@as(f32, 10.0), out_f[tid_i * 2 + 1]); // sg=0, n_sg=1, gy=0
+        }
+        std.debug.print("[AMDGCN LIVE] sg_fmax_and_builtins (all-neg & partial-wave fmax, group_id_y, sg_id, n_sg): OK\n", .{});
+    }
+
+    // 7d. Structured CFG normalizations: sequential early returns + same-target br_if + shared loop exit.
+    {
+        var f = Func.init("cfg_norm_suite", gpu_target);
+        defer f.deinit(gpa);
+        const bb0 = try f.addBlock(gpa);
+        const bb_ret1 = try f.addBlock(gpa);
+        const bb_chk2 = try f.addBlock(gpa);
+        const bb_ret2 = try f.addBlock(gpa);
+        const bb_mux = try f.addBlock(gpa);
+        const bb_if = try f.addBlock(gpa);
+        const bb_lh = try f.addBlock(gpa);
+        const bb_lb = try f.addBlock(gpa);
+        const bb_join = try f.addBlock(gpa);
+
+        const out_base = try f.appendInst(gpa, bb0, .gpu_push_const, .ptr, .{ .gpu_push_const = 0 });
+        const limit = try f.appendInst(gpa, bb0, .gpu_push_const, .i32, .{ .gpu_push_const = 8 });
+        const tid = try f.appendInst(gpa, bb0, .gpu_builtin, .i32, .{ .gpu_builtin = .local_id_x });
+        const c0 = try f.addIconst(gpa, bb0, .i32, 0);
+        const c1 = try f.addIconst(gpa, bb0, .i32, 1);
+        const c10 = try f.addIconst(gpa, bb0, .i32, 10);
+        const c20 = try f.addIconst(gpa, bb0, .i32, 20);
+        const c4_64 = try f.addIconst(gpa, bb0, .i64, 4);
+
+        const bad1 = try f.appendInst(gpa, bb0, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = limit, .b = c0 } });
+        _ = try f.addBrIf(gpa, bb0, bad1, bb_ret1, &.{}, bb_chk2, &.{});
+        _ = try f.addRet(gpa, bb_ret1, &.{});
+
+        const bad2 = try f.appendInst(gpa, bb_chk2, .icmp, .i1, .{ .icmp = .{ .cond = .uge, .a = tid, .b = limit } });
+        _ = try f.addBrIf(gpa, bb_chk2, bad2, bb_ret2, &.{}, bb_mux, &.{});
+        _ = try f.addRet(gpa, bb_ret2, &.{});
+
+        // Same-target br_if with differing args -> lowered to select + jmp.
+        const is_even = try f.appendInst(gpa, bb_mux, .icmp, .i1, .{ .icmp = .{ .cond = .eq, .a = try f.appendInst(gpa, bb_mux, .bit_and, .i32, .{ .bin = .{ .a = tid, .b = c1 } }), .b = c0 } });
+        _ = try f.addBrIf(gpa, bb_mux, is_even, bb_if, &.{c10}, bb_if, &.{c20});
+
+        // Shared loop exit: `if (tid < 4) { while (i < tid) sum += 1; } -> bb_join(sum)`.
+        const base_v = try f.addBlockParam(gpa, bb_if, .i32);
+        const c4 = try f.addIconst(gpa, bb_if, .i32, 4);
+        const do_loop = try f.appendInst(gpa, bb_if, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = tid, .b = c4 } });
+        _ = try f.addBrIf(gpa, bb_if, do_loop, bb_lh, &.{ c0, base_v }, bb_join, &.{base_v});
+
+        const li = try f.addBlockParam(gpa, bb_lh, .i32);
+        const ls = try f.addBlockParam(gpa, bb_lh, .i32);
+        const lkeep = try f.appendInst(gpa, bb_lh, .icmp, .i1, .{ .icmp = .{ .cond = .ult, .a = li, .b = tid } });
+        _ = try f.addBrIf(gpa, bb_lh, lkeep, bb_lb, &.{}, bb_join, &.{ls});
+
+        const nli = try f.appendInst(gpa, bb_lb, .add, .i32, .{ .bin = .{ .a = li, .b = c1 } });
+        const nls = try f.appendInst(gpa, bb_lb, .add, .i32, .{ .bin = .{ .a = ls, .b = c1 } });
+        _ = try f.addJmp(gpa, bb_lb, bb_lh, &.{ nli, nls });
+
+        const final_v = try f.addBlockParam(gpa, bb_join, .i32);
+        const off = try f.appendInst(gpa, bb_join, .mul, .i64, .{ .bin = .{ .a = try f.appendInst(gpa, bb_join, .zext, .i64, .{ .un = .{ .a = tid } }), .b = c4_64 } });
+        const p = try f.appendInst(gpa, bb_join, .ptr_add, .ptr, .{ .bin = .{ .a = out_base, .b = off } });
+        _ = try f.appendInst(gpa, bb_join, .store, .void, .{ .store = .{ .ptr = p, .val = final_v, .off = 0, .flags = globalMemFlags(4) } });
+        _ = try f.addRet(gpa, bb_join, &.{});
+
+        try verify_mod.verify(gpa, &f);
+        var compiled = try emit_amdgcn.emitHsacoWithStats(gpa, &f, .{
+            .workgroup_size = .{ 64, 1, 1 },
+            .push_const_size = 12,
+            .entry_name = "cfg_norm_suite",
+        });
+        defer compiled.deinit(gpa);
+        const mod = try dev.loadHsaco(compiled.hsaco);
+        try live_mods.append(gpa, mod);
+        const kern = try live_mods.items[live_mods.items.len - 1].getKernel("cfg_norm_suite");
+
+        const pages = try mmapHostPages(4096);
+        defer munmapHostPages(pages);
+        const out_u: []u32 = @as([*]u32, @ptrCast(@alignCast(pages.ptr)))[0..64];
+        @memset(out_u, 0xdeadbeef);
+        var gpu_buf = try dev.registerUserPtr(pages);
+        defer dev.freeBuffer(&gpu_buf);
+        const CfgArgs = extern struct { out_ptr: u64, lim: u32, pad: u32 = 0 };
+        const args: CfgArgs = .{ .out_ptr = gpu_buf.va_addr, .lim = 16 };
+        try dev.dispatchSync(kern, .{ 64, 1, 1 }, .{ 64, 1, 1 }, std.mem.asBytes(&args), false);
+
+        for (0..64) |lane| {
+            if (lane >= 16) {
+                try testing.expectEqual(@as(u32, 0xdeadbeef), out_u[lane]);
+            } else {
+                const base_val: u32 = if ((lane & 1) == 0) 10 else 20;
+                const extra: u32 = if (lane < 4) @intCast(lane) else 0;
+                try testing.expectEqual(base_val + extra, out_u[lane]);
+            }
+        }
+        std.debug.print("[AMDGCN LIVE] cfg_norm_suite (multi-ret + same-target br_if + shared loop exit): OK\n", .{});
     }
 }

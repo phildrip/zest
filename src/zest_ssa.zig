@@ -47,6 +47,9 @@ pub const aarch64 = struct {
 pub const spirv = struct {
     pub const emit_spv = @import("zest_ssa/arch/spirv/emit_spv.zig");
 };
+pub const amdgcn = struct {
+    pub const emit_amdgcn = @import("zest_ssa/arch/amdgcn/emit_amdgcn.zig");
+};
 
 const X86Mir = @import("codegen/x86_64/Mir.zig");
 const X86Bits = @import("codegen/x86_64/bits.zig");
@@ -789,12 +792,14 @@ pub fn tryGenerateAarch64(
 
 /// Attempts to compile a `spirv64-vulkan` `callconv(.spirv_kernel)` function directly
 /// through `lower_air -> verify -> mem2reg -> simplify_cfg -> gvn -> range -> licm ->
-/// gpu_uniformity.verify -> emit_spv.emit` into standalone SPIR-V 1.6 words stored on
-/// `SpirvMir.raw_spv`.
+/// gpu_uniformity.verify` into either:
+/// - standalone native `gfx90c` ELF64 `.hsaco` bytes on `SpirvMir.raw_bytes` when
+///   `ZEST_SSA_AMDGCN=1`, or
+/// - standalone SPIR-V 1.6 words on `SpirvMir.raw_spv` when `ZEST_SSA_SPIRV=1`.
 ///
-/// Gated by `ZEST_SSA_SPIRV=1` so existing `stage2_spirv` compilations stay untouched by
-/// default. Returns `null` on unsupported constructs, invalid push-constant layout, or
-/// uniformity rejections so `codegen.zig` falls back cleanly to `stage2_spirv`.
+/// Both backends are opt-in so default `stage2_spirv` compilations stay untouched.
+/// Returns `null` on unsupported constructs, invalid push-constant layout, register
+/// exhaustion, or uniformity rejections so `codegen.zig` falls back cleanly.
 pub fn tryGenerateSpirv(
     lf: *link.File,
     pt: Zcu.PerThread,
@@ -804,11 +809,16 @@ pub fn tryGenerateSpirv(
     _ = lf;
     const zcu = pt.zcu;
     const comp = zcu.comp;
-    const enabled = if (comp.environ_map.get("ZEST_SSA_SPIRV")) |v|
+    const use_amdgcn = if (comp.environ_map.get("ZEST_SSA_AMDGCN")) |v|
         std.mem.eql(u8, v, "1")
     else
         false;
-    if (!enabled) return null;
+    const use_spirv = if (comp.environ_map.get("ZEST_SSA_SPIRV")) |v|
+        std.mem.eql(u8, v, "1")
+    else
+        false;
+    if (!use_amdgcn and !use_spirv) return null;
+    if (use_amdgcn and use_spirv) return null; // Rejected loudly in `link/Spirv.zig:flush`.
 
     const func_info = zcu.funcInfo(func_index);
     const mod = zcu.navFileScope(func_info.owner_nav).mod orelse return null;
@@ -976,6 +986,56 @@ pub fn tryGenerateSpirv(
 
     // Uniformity was already verified directly above on the post-optimization CFG.
     var emit_why: ?[]const u8 = null;
+    if (use_amdgcn) {
+        const res = amdgcn.emit_amdgcn.emitHsacoWithStats(gpa, &ssa_func, .{
+            .workgroup_size = .{ wg.x, wg.y, wg.z },
+            .push_const_size = push_const_size,
+            .entry_name = entry_name,
+            .check_uniformity = false,
+            .why_out = if (trace_matched or print_stats) &emit_why else null,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Unsupported,
+            error.InvalidPushConstantOffset,
+            error.OutOfRegisters,
+            error.DivergentWorkgroupBarrier,
+            error.DivergentSubgroupOp,
+            => {
+                if (trace_matched or print_stats) {
+                    logLine(zcu, "ZEST_SSA fallback (emit_amdgcn: {s} ({s})): {s}\n", .{ @errorName(err), emit_why orelse "other", fqn });
+                }
+                return null;
+            },
+        };
+
+        if (print_stats or trace_matched) {
+            logLine(zcu, "ZEST_SSA compiled (amdgcn): {s} (blocks={d}, insts={d}, loops={d}, code={d}B, vgpr={d}, sgpr={d}, lds={d}B, push={d}, wg={d}x{d}x{d})\n", .{
+                fqn,
+                ssa_func.blocks.items.len,
+                ssa_func.insts.items.len,
+                ssa_cfg.loops.len,
+                res.code_bytes,
+                res.vgpr_count,
+                res.sgpr_count,
+                res.group_segment_size,
+                push_const_size,
+                wg.x,
+                wg.y,
+                wg.z,
+            });
+        }
+
+        return .{
+            .id_bound = 1,
+            .module = .empty,
+            .nav_refs = &.{},
+            .externs = &.{},
+            .entry_points = &.{},
+            .raw_spv = null,
+            .raw_bytes = res.hsaco,
+        };
+    }
+
     const spv_words = spirv.emit_spv.emit(gpa, &ssa_func, .{
         .workgroup_size = .{ wg.x, wg.y, wg.z },
         .push_const_size = push_const_size,

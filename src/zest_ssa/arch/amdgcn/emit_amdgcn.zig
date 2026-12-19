@@ -100,7 +100,9 @@ pub const EmitResult = struct {
 const sgpr_user_dispatch_lo: u7 = 0; // s[0:1]
 const sgpr_user_kernarg_lo: u7 = 2; // s[2:3]
 const sgpr_sys_wg_id_x: u7 = 4; // s4
-const sgpr_alloc_start: u8 = 5;
+const sgpr_sys_wg_id_y: u7 = 5; // s5 (allocated only when `enable_sgpr_workgroup_id_y = 1`)
+const sgpr_alloc_start_1d: u8 = 5;
+const sgpr_alloc_start_2d: u8 = 6;
 const sgpr_limit: u8 = 102; // s102..105 flat_scratch/xnack, s106..107 vcc, s126..127 exec
 
 const vgpr_sys_tid_x: u8 = 0; // v0
@@ -108,6 +110,7 @@ const vgpr_alloc_start: u16 = 1;
 const vgpr_limit: u16 = 256;
 
 const saddr_off: u7 = 0x7f;
+const max_lds_bytes: u32 = 65536; // 64 KiB hardware LDS limit per workgroup on gfx90c
 
 // `amdhsa` kernel descriptor fixed layout flags matching `gfx90c` (`saxpy.hsaco`).
 const kd_entry_byte_offset: i64 = 256;
@@ -115,6 +118,7 @@ const kd_vaddr: u64 = 0x100;
 const text_vaddr: u64 = 0x200;
 const rsrc1_float_flags: u32 = 0x00af0000; // ieee_mode=1, dx10_clamp=1, denorm_32=3, denorm_16_64=3
 const rsrc2_abi_flags: u32 = (4 << 1) | (1 << 7); // user_sgpr_count=4, enable_sgpr_workgroup_id_x=1
+const rsrc2_enable_wg_id_y: u32 = 1 << 8; // enable_sgpr_workgroup_id_y=1 (places workgroup_id_y in s5)
 const kd_props_flags: u32 = (1 << 1) | (1 << 3); // dispatch_ptr | kernarg_segment_ptr
 const elf_e_flags_gfx90c: u32 = 0x132; // EF_AMDGPU_MACH_AMDGCN_GFX90C | xnack any
 
@@ -235,6 +239,9 @@ pub const enc = struct {
         pub const cvt_f32_u32: u8 = 0x06;
         pub const cvt_u32_f32: u8 = 0x07;
         pub const cvt_i32_f32: u8 = 0x08;
+        pub const exp_f32: u8 = 0x20;
+        pub const rcp_f32: u8 = 0x22;
+        pub const rcp_iflag_f32: u8 = 0x23;
         pub const sqrt_f32: u8 = 0x27;
         pub const not_b32: u8 = 0x2b;
     };
@@ -283,6 +290,9 @@ pub const enc = struct {
         pub const bfe_u32: u10 = 0x1c8;
         pub const bfe_i32: u10 = 0x1c9;
         pub const fma_f32: u10 = 0x1cb;
+        pub const div_fixup_f32: u10 = 0x1de;
+        pub const div_scale_f32: u10 = 0x1e0;
+        pub const div_fmas_f32: u10 = 0x1e2;
         pub const mul_lo_u32: u10 = 0x285;
         pub const mul_hi_u32: u10 = 0x286;
         pub const mul_hi_i32: u10 = 0x287;
@@ -304,6 +314,18 @@ pub const enc = struct {
         pub const store_short: u8 = 0x1a;
         pub const store_dword: u8 = 0x1c;
         pub const store_dwordx2: u8 = 0x1d;
+    };
+
+    /// DS (LDS) opcodes (`bits 24..17` of word 0, `gds = 0`, verified against `llvm-mc -mcpu=gfx90c`).
+    pub const Ds = struct {
+        pub const write_b32: u8 = 0x0d;
+        pub const write_b8: u8 = 0x1e;
+        pub const write_b16: u8 = 0x1f;
+        pub const read_b32: u8 = 0x36;
+        pub const read_u8: u8 = 0x3a;
+        pub const read_u16: u8 = 0x3c;
+        pub const write_b64: u8 = 0x4d;
+        pub const read_b64: u8 = 0x76;
     };
 
     /// DPP 9-bit control constants used for zero-LDS Wave64 reductions.
@@ -389,9 +411,14 @@ pub const enc = struct {
 
     /// Encodes a 64-bit VOP3A instruction (no literals allowed in `src0/1/2`).
     pub inline fn vop3a(op: u10, vdst: u8, src0: u9, src1: u9, src2: u9) [2]u32 {
+        return vop3aNeg(op, vdst, src0, src1, src2, 0);
+    }
+
+    /// Encodes a 64-bit VOP3A instruction with per-source float negate modifiers (`neg_mask` bits `[2:0]` -> `w1[31:29]`).
+    pub inline fn vop3aNeg(op: u10, vdst: u8, src0: u9, src1: u9, src2: u9, neg_mask: u3) [2]u32 {
         assert(src0 != src_literal and src1 != src_literal and src2 != src_literal);
         const w0: u32 = (0b110100 << 26) | (@as(u32, op) << 16) | @as(u32, vdst);
-        const w1: u32 = (@as(u32, src2) << 18) | (@as(u32, src1) << 9) | @as(u32, src0);
+        const w1: u32 = (@as(u32, neg_mask) << 29) | (@as(u32, src2) << 18) | (@as(u32, src1) << 9) | @as(u32, src0);
         return .{ w0, w1 };
     }
 
@@ -425,6 +452,23 @@ pub const enc = struct {
         const off_u13: u13 = @bitCast(offset);
         const w0: u32 = (0b110111 << 26) | (@as(u32, op) << 18) | (0b10 << 14) | @as(u32, off_u13);
         const w1: u32 = (@as(u32, saddr) << 16) | (@as(u32, data) << 8) | @as(u32, vaddr);
+        return .{ w0, w1 };
+    }
+
+    /// Encodes a 64-bit GCN5 DS (LDS) read instruction (`gds = 0`, unsigned 16-bit byte offset).
+    ///
+    /// Why: On `gfx90c` (GCN5), DS instructions address the flat 64 KiB workgroup LDS byte
+    /// aperture without requiring `m0` bounds initialization and track completion via `lgkmcnt`.
+    pub inline fn dsRead(op: u8, vdst: u8, addr: u8, offset: u16) [2]u32 {
+        const w0: u32 = (0b110110 << 26) | (@as(u32, op) << 17) | @as(u32, offset);
+        const w1: u32 = (@as(u32, vdst) << 24) | @as(u32, addr);
+        return .{ w0, w1 };
+    }
+
+    /// Encodes a 64-bit GCN5 DS (LDS) write instruction (`gds = 0`, unsigned 16-bit byte offset).
+    pub inline fn dsWrite(op: u8, addr: u8, data0: u8, offset: u16) [2]u32 {
+        const w0: u32 = (0b110110 << 26) | (@as(u32, op) << 17) | @as(u32, offset);
+        const w1: u32 = (@as(u32, data0) << 8) | @as(u32, addr);
         return .{ w0, w1 };
     }
 
@@ -505,8 +549,539 @@ pub fn emitHsaco(gpa: Allocator, func: *const Func, opts: EmitOptions) EmitError
     return res.hsaco;
 }
 
-/// Compiles `func` into an ELF64 `.hsaco` image and returns register/code statistics.
-pub fn emitHsacoWithStats(gpa: Allocator, func: *const Func, opts: EmitOptions) EmitError!EmitResult {
+/// Precomputed flat LDS (group segment) layout for `func.gpu_shared_slots`.
+///
+/// Why: AMDGCN `gfx90c` exposes LDS as a single flat 64 KiB byte-addressed scratchpad per
+/// workgroup (`ds_read_*`/`ds_write_*`). Laying out all declared `GpuSharedSlot`s sequentially
+/// at compile time avoids dynamic offsets and populates `amdhsa.group_segment_fixed_size`.
+const SharedLayout = struct {
+    slot_offsets: []u32,
+    total_bytes: u32,
+
+    fn deinit(self: *SharedLayout, gpa: Allocator) void {
+        gpa.free(self.slot_offsets);
+        self.* = undefined;
+    }
+};
+
+/// Lays out `func.gpu_shared_slots` sequentially in LDS (at least 4-byte aligned, respecting
+/// each slot's element width and explicit alignment) and rejects totals exceeding 65536 bytes.
+fn layoutSharedSlots(gpa: Allocator, func: *const Func, opts: EmitOptions) EmitError!SharedLayout {
+    const n = func.gpu_shared_slots.items.len;
+    const offsets = try gpa.alloc(u32, n);
+    errdefer gpa.free(offsets);
+
+    var cursor: u64 = 0;
+    for (func.gpu_shared_slots.items, 0..) |slot, i| {
+        const elem_bytes: u64 = switch (slot.elem_ty) {
+            .i8, .i16, .i32, .i64, .f32, .ptr => slot.elem_ty.byteSize(func.target),
+            else => return failWhy(opts, error.Unsupported, "unsupported shared memory element type"),
+        };
+        const raw_align: u64 = if (slot.alignment == 0) 4 else slot.alignment;
+        if (!std.math.isPowerOfTwo(raw_align)) {
+            return failWhy(opts, error.Unsupported, "shared memory alignment must be power of two");
+        }
+        const eff_align: u64 = @max(@as(u64, 4), @max(raw_align, elem_bytes));
+        const base = std.mem.alignForward(u64, cursor, eff_align);
+        const bytes = std.math.mul(u64, slot.len, elem_bytes) catch {
+            return failWhy(opts, error.Unsupported, "shared memory size overflow");
+        };
+        const end = std.math.add(u64, base, bytes) catch {
+            return failWhy(opts, error.Unsupported, "shared memory size overflow");
+        };
+        if (end > max_lds_bytes) {
+            return failWhy(opts, error.Unsupported, "LDS exceeds 65536 bytes");
+        }
+        offsets[i] = @intCast(base);
+        cursor = end;
+    }
+    const total = std.mem.alignForward(u64, cursor, 4);
+    if (total > max_lds_bytes) {
+        return failWhy(opts, error.Unsupported, "LDS exceeds 65536 bytes");
+    }
+    return .{
+        .slot_offsets = offsets,
+        .total_bytes = @intCast(total),
+    };
+}
+
+/// Deep-copies `func` so structured CFG normalizations never mutate caller-owned IR.
+fn cloneFunc(gpa: Allocator, func: *const Func) Allocator.Error!Func {
+    var cloned = Func.init(func.name, func.target);
+    errdefer cloned.deinit(gpa);
+    try cloned.ret_types.appendSlice(gpa, func.ret_types.items);
+    try cloned.slots.appendSlice(gpa, func.slots.items);
+    try cloned.gpu_shared_slots.appendSlice(gpa, func.gpu_shared_slots.items);
+    try cloned.uavs.appendSlice(gpa, func.uavs.items);
+    try cloned.insts.appendSlice(gpa, func.insts.items);
+    try cloned.extra.appendSlice(gpa, func.extra.items);
+
+    try cloned.blocks.ensureTotalCapacity(gpa, func.blocks.items.len + 2);
+    for (func.blocks.items) |*blk| {
+        var b: ir.Block = .{};
+        errdefer b.deinit(gpa);
+        try b.params.appendSlice(gpa, blk.params.items);
+        try b.insts.appendSlice(gpa, blk.insts.items);
+        cloned.blocks.appendAssumeCapacity(b);
+    }
+    return cloned;
+}
+
+/// Clones `func` when it contains multiple `.ret` blocks, routing every `.ret` to a single
+/// synthetic exit block so early-return guards converge at a concrete post-dominator.
+///
+/// Why: Real Zig AIR emits multiple early `return`s for guard checks; unifying them lets
+/// `splitSharedZeroParamMerges` nest sequential guards without hitting shared-block failures.
+fn cloneWithSingleExit(gpa: Allocator, func: *const Func) Allocator.Error!?Func {
+    var ret_count: usize = 0;
+    for (func.blocks.items) |*blk| {
+        const tid = blk.terminator() orelse continue;
+        if (func.instConst(tid).op == .ret) ret_count += 1;
+    }
+    if (ret_count <= 1) return null;
+
+    var cloned = try cloneFunc(gpa, func);
+    errdefer cloned.deinit(gpa);
+
+    const exit_bb = try cloned.addBlock(gpa);
+    _ = try cloned.addRet(gpa, exit_bb, &.{});
+    for (cloned.blocks.items[0..func.blocks.items.len]) |*blk| {
+        const tid = blk.terminator() orelse continue;
+        const inst = cloned.instPtr(tid);
+        if (inst.op == .ret) {
+            inst.op = .jmp;
+            inst.data = .{ .jmp = .{ .target = exit_bb, .args = .empty } };
+        }
+    }
+    return cloned;
+}
+
+/// Returns true iff `func` contains any `br_if` whose true and false arms jump to the same block.
+fn hasSameTargetBrIf(func: *const Func) bool {
+    for (func.blocks.items) |*blk| {
+        const tid = blk.terminator() orelse continue;
+        const term = func.instConst(tid);
+        if (term.op != .br_if) continue;
+        const br = func.getBrIf(term.data.br_if.payload);
+        if (br.then_bb == br.else_bb) return true;
+    }
+    return false;
+}
+
+/// Rewrites `br_if cond, T(a...), T(b...)` into per-argument `select` + unconditional `jmp T(r...)`.
+///
+/// Why: Eliminates degenerate branch divergence (`v_cndmask_b32` instead of exec-mask save/flip)
+/// and ensures structured emission never collides identical `then`/`else` successor targets.
+fn lowerSameTargetBrIf(gpa: Allocator, func: *Func) EmitError!void {
+    var ta_copy: std.ArrayListUnmanaged(InstId) = .empty;
+    defer ta_copy.deinit(gpa);
+    var ea_copy: std.ArrayListUnmanaged(InstId) = .empty;
+    defer ea_copy.deinit(gpa);
+    var merged: std.ArrayListUnmanaged(InstId) = .empty;
+    defer merged.deinit(gpa);
+
+    for (0..func.blocks.items.len) |bi| {
+        const tid = func.blocks.items[bi].terminator() orelse continue;
+        const term = func.instConst(tid);
+        if (term.op != .br_if) continue;
+        const br = func.getBrIf(term.data.br_if.payload);
+        if (br.then_bb != br.else_bb) continue;
+        const cond = term.data.br_if.cond;
+        const target = br.then_bb;
+
+        ta_copy.clearRetainingCapacity();
+        ea_copy.clearRetainingCapacity();
+        merged.clearRetainingCapacity();
+        try ta_copy.appendSlice(gpa, func.extraInsts(br.then_args));
+        try ea_copy.appendSlice(gpa, func.extraInsts(br.else_args));
+        if (ta_copy.items.len != ea_copy.items.len) return error.Unsupported;
+
+        for (ta_copy.items, ea_copy.items) |a, b| {
+            if (a != b and func.instConst(a).ty != func.instConst(b).ty) {
+                return error.Unsupported;
+            }
+        }
+
+        const bb = BlockId.fromIndex(@intCast(bi));
+        _ = func.blocks.items[bi].insts.pop();
+        for (ta_copy.items, ea_copy.items) |a, b| {
+            if (a == b) {
+                try merged.append(gpa, a);
+            } else {
+                const ty = func.instConst(a).ty;
+                const sel = try func.appendInst(gpa, bb, .select, ty, .{
+                    .select = .{ .cond = cond, .t = a, .f = b },
+                });
+                try merged.append(gpa, sel);
+            }
+        }
+        _ = try func.addJmp(gpa, bb, target, merged.items);
+    }
+}
+
+/// Returns true iff `target` belongs to `loop_id` or one of its nested child loops.
+fn blockInLoopCfg(cfg: *const Cfg, target: BlockId, loop_id: LoopId) bool {
+    if (target.index() >= cfg.block_loop.len) return false;
+    var cur = cfg.block_loop[target.index()];
+    while (cur != .none) {
+        if (cur == loop_id) return true;
+        cur = cfg.loops[cur.index()].parent;
+    }
+    return false;
+}
+
+/// Inserts a dedicated forwarding trampoline whenever a natural loop exits directly into a
+/// block that also has reachable predecessors outside the loop (e.g. `if (c) { while (...) }`).
+///
+/// Why: Keeps each loop's `exit_bb` exclusively owned by that loop so `exit_bb` block params
+/// never collide with enclosing `if`/`else` merge block params or sibling loop headers.
+fn splitSharedLoopExits(
+    gpa: Allocator,
+    func_in: *const Func,
+    cloned_opt: *?Func,
+    cfg: *const Cfg,
+) EmitError!bool {
+    var changed = false;
+    var param_tys: std.ArrayListUnmanaged(ScalarType) = .empty;
+    defer param_tys.deinit(gpa);
+    var tramp_params: std.ArrayListUnmanaged(InstId) = .empty;
+    defer tramp_params.deinit(gpa);
+
+    for (cfg.loops, 0..) |loop, li| {
+        const lid = LoopId.fromIndex(@intCast(li));
+        const lblocks = cfg.loopBlocks(lid);
+        var merge_bb: ?BlockId = null;
+        var bad_exit = false;
+        const cur_func: *const Func = if (cloned_opt.*) |*nf| nf else func_in;
+        for (lblocks) |lb| {
+            const term = cur_func.instConst(cur_func.blockConst(lb).terminator().?);
+            const Ctx = struct { cfg: *const Cfg, lid: LoopId, merge: *?BlockId, bad: *bool };
+            var ctx: Ctx = .{ .cfg = cfg, .lid = lid, .merge = &merge_bb, .bad = &bad_exit };
+            try cur_func.forEachSuccEdge(term, &ctx, error{}, struct {
+                fn cb(c: *Ctx, target: BlockId, _: ir.ExtraRange) error{}!void {
+                    if (blockInLoopCfg(c.cfg, target, c.lid)) return;
+                    if (c.merge.*) |existing| {
+                        if (existing != target) c.bad.* = true;
+                    } else {
+                        c.merge.* = target;
+                    }
+                }
+            }.cb);
+            if (bad_exit) break;
+        }
+        if (bad_exit) continue;
+        const m_bb = merge_bb orelse continue;
+        const m_lid = cfg.block_loop[m_bb.index()];
+        const m_parent = if (m_lid != .none and cfg.loops[m_lid.index()].header == m_bb)
+            cfg.loops[m_lid.index()].parent
+        else
+            m_lid;
+        if (m_parent != loop.parent) continue;
+
+        var has_ext_pred = false;
+        for (cfg.preds(m_bb)) |p| {
+            if (cfg.isReachable(p) and !blockInLoopCfg(cfg, p, lid)) {
+                has_ext_pred = true;
+                break;
+            }
+        }
+        if (!has_ext_pred) continue;
+
+        if (cloned_opt.* == null) {
+            cloned_opt.* = try cloneFunc(gpa, func_in);
+        }
+        const nf = &cloned_opt.*.?;
+
+        param_tys.clearRetainingCapacity();
+        tramp_params.clearRetainingCapacity();
+        for (nf.blockConst(m_bb).params.items) |pid| {
+            try param_tys.append(gpa, nf.instConst(pid).ty);
+        }
+        const tramp = try nf.addBlock(gpa);
+        for (param_tys.items) |pty| {
+            try tramp_params.append(gpa, try nf.addBlockParam(gpa, tramp, pty));
+        }
+        _ = try nf.addJmp(gpa, tramp, m_bb, tramp_params.items);
+
+        for (lblocks) |lb| {
+            const tid = nf.blocks.items[lb.index()].terminator().?;
+            const term = nf.instPtr(tid);
+            switch (term.op) {
+                .jmp => {
+                    if (term.data.jmp.target == m_bb) term.data.jmp.target = tramp;
+                },
+                .br_if => {
+                    const p = term.data.br_if.payload;
+                    if (nf.extra.items[p] == @backingInt(m_bb)) nf.extra.items[p] = @backingInt(tramp);
+                    if (nf.extra.items[p + 3] == @backingInt(m_bb)) nf.extra.items[p + 3] = @backingInt(tramp);
+                },
+                else => {},
+            }
+        }
+        // Stop after one split so the caller recomputes `cfg` before visiting nested loops
+        // whose rewritten edges now target `tramp` (index >= old `cfg.block_loop.len`).
+        changed = true;
+        break;
+    }
+    return changed;
+}
+
+/// Nests sequential zero-parameter selection merges (such as `if (c1) return; if (c2) return;`)
+/// by introducing a dedicated forwarding trampoline block for the inner branch.
+///
+/// Why: After `cloneWithSingleExit` unifies every `.ret` into one exit block, consecutive
+/// early-return guards share that exit block as their immediate post-dominator; splitting the
+/// inner branch's merge ensures every hammock has a unique post-dominator for structured emission.
+fn splitSharedZeroParamMerges(
+    gpa: Allocator,
+    func_in: *const Func,
+    cloned_opt: *?Func,
+    cfg: *const Cfg,
+    ipdom: []const u32,
+) EmitError!bool {
+    const cur_func: *const Func = if (cloned_opt.*) |*nf| nf else func_in;
+    const n = cur_func.blocks.items.len;
+    const owner = try gpa.alloc(u32, n);
+    defer gpa.free(owner);
+    @memset(owner, std.math.maxInt(u32));
+
+    var changed = false;
+    for (cfg.rpo) |bb| {
+        const bi = bb.index();
+        const lid = cfg.block_loop[bi];
+        if (lid != .none and cfg.loops[lid.index()].header == bb) continue;
+        const term = cur_func.instConst(cur_func.blockConst(bb).terminator().?);
+        if (term.op != .br_if) continue;
+        const br = cur_func.getBrIf(term.data.br_if.payload);
+        if (br.then_bb == br.else_bb) continue;
+        if (lid != .none) {
+            const header = cfg.loops[lid.index()].header;
+            var exit_bb: ?BlockId = null;
+            for (cfg.loopBlocks(lid)) |lb| {
+                const lt = cur_func.instConst(cur_func.blockConst(lb).terminator().?);
+                if (lt.op == .jmp and !blockInLoopCfg(cfg, lt.data.jmp.target, lid)) {
+                    exit_bb = lt.data.jmp.target;
+                } else if (lt.op == .br_if) {
+                    const lbr = cur_func.getBrIf(lt.data.br_if.payload);
+                    if (!blockInLoopCfg(cfg, lbr.then_bb, lid)) exit_bb = lbr.then_bb;
+                    if (!blockInLoopCfg(cfg, lbr.else_bb, lid)) exit_bb = lbr.else_bb;
+                }
+            }
+            if (exit_bb) |m| {
+                if (br.then_bb == m or br.else_bb == m or br.then_bb == header or br.else_bb == header) continue;
+            }
+        }
+        const ip = ipdom[bi];
+        if (ip >= n) continue;
+        const m_bb = BlockId.fromIndex(ip);
+        if (owner[ip] == std.math.maxInt(u32)) {
+            owner[ip] = bi;
+            continue;
+        }
+        if (cur_func.blockConst(m_bb).params.items.len != 0) continue;
+        const prev_owner = BlockId.fromIndex(owner[ip]);
+        if (!cfg.strictlyDominates(prev_owner, bb)) continue;
+        if (cfg.block_loop[m_bb.index()] != lid) continue;
+
+        const in_dom = try gpa.alloc(bool, n);
+        defer gpa.free(in_dom);
+        @memset(in_dom, false);
+        for (cfg.rpo) |cand| {
+            if (cand == bb or cfg.strictlyDominates(bb, cand)) {
+                in_dom[cand.index()] = true;
+            }
+        }
+        var has_edge_to_merge = false;
+        var escapes_dom = false;
+        for (cfg.rpo) |cand| {
+            if (!in_dom[cand.index()]) continue;
+            const ctid = cur_func.blockConst(cand).terminator().?;
+            const cterm = cur_func.instConst(ctid);
+            switch (cterm.op) {
+                .jmp => {
+                    const tgt = cterm.data.jmp.target;
+                    if (tgt == m_bb) {
+                        has_edge_to_merge = true;
+                    } else if (!in_dom[tgt.index()]) {
+                        escapes_dom = true;
+                        break;
+                    }
+                },
+                .br_if => {
+                    const cbr = cur_func.getBrIf(cterm.data.br_if.payload);
+                    if (cbr.then_bb == m_bb) {
+                        has_edge_to_merge = true;
+                    } else if (!in_dom[cbr.then_bb.index()]) {
+                        escapes_dom = true;
+                        break;
+                    }
+                    if (cbr.else_bb == m_bb) {
+                        has_edge_to_merge = true;
+                    } else if (!in_dom[cbr.else_bb.index()]) {
+                        escapes_dom = true;
+                        break;
+                    }
+                },
+                else => {
+                    escapes_dom = true;
+                    break;
+                },
+            }
+        }
+        if (!has_edge_to_merge or escapes_dom) continue;
+
+        if (cloned_opt.* == null) {
+            cloned_opt.* = try cloneFunc(gpa, func_in);
+        }
+        const nf = &cloned_opt.*.?;
+        const tramp = try nf.addBlock(gpa);
+        _ = try nf.addJmp(gpa, tramp, m_bb, &.{});
+
+        for (cfg.rpo) |cand| {
+            if (!in_dom[cand.index()]) continue;
+            const ctid = nf.blocks.items[cand.index()].terminator().?;
+            const cterm = nf.instPtr(ctid);
+            switch (cterm.op) {
+                .jmp => {
+                    if (cterm.data.jmp.target == m_bb) cterm.data.jmp.target = tramp;
+                },
+                .br_if => {
+                    const p = cterm.data.br_if.payload;
+                    if (nf.extra.items[p] == @backingInt(m_bb)) nf.extra.items[p] = @backingInt(tramp);
+                    if (nf.extra.items[p + 3] == @backingInt(m_bb)) nf.extra.items[p + 3] = @backingInt(tramp);
+                },
+                else => {},
+            }
+        }
+        changed = true;
+        break;
+    }
+    return changed;
+}
+
+/// Computes static `.shared` vs `.global` pointer provenance for every SSA value in `func`.
+///
+/// Why: AMDGCN separates 64-bit flat global memory (`global_load`/`global_store`) from the
+/// 64 KiB workgroup LDS scratchpad (`ds_read`/`ds_write`). Rejecting mixed global+shared
+/// provenance guarantees every memory instruction targets a unique hardware address space.
+fn analyzePtrProvenance(
+    gpa: Allocator,
+    func: *const Func,
+    cfg: *const Cfg,
+    shared_layout: *const SharedLayout,
+    opts: EmitOptions,
+) EmitError![]bool {
+    const n_i = func.insts.items.len;
+    const is_shared = try gpa.alloc(bool, n_i);
+    errdefer gpa.free(is_shared);
+    @memset(is_shared, false);
+
+    const is_global = try gpa.alloc(bool, n_i);
+    defer gpa.free(is_global);
+    @memset(is_global, false);
+
+    // Seed direct pointer producers.
+    for (cfg.rpo) |bb| {
+        for (func.blockConst(bb).insts.items) |iid| {
+            const inst = func.instConst(iid);
+            switch (inst.op) {
+                .gpu_shared_ptr => {
+                    const so = inst.data.slot_off;
+                    if (so.slot.index() >= shared_layout.slot_offsets.len) {
+                        return failWhy(opts, error.Unsupported, "gpu_shared_ptr slot out of range");
+                    }
+                    const end = std.math.add(u64, shared_layout.slot_offsets[so.slot.index()], so.off) catch {
+                        return failWhy(opts, error.Unsupported, "gpu_shared_ptr offset overflow");
+                    };
+                    if (end > max_lds_bytes) {
+                        return failWhy(opts, error.Unsupported, "gpu_shared_ptr offset exceeds LDS");
+                    }
+                    is_shared[iid.index()] = true;
+                },
+                .gpu_push_const => {
+                    if (inst.ty == .ptr) is_global[iid.index()] = true;
+                },
+                .int_to_ptr => is_global[iid.index()] = true,
+                .bitcast => {
+                    if (inst.ty == .ptr) is_global[iid.index()] = true;
+                },
+                .load => {
+                    if (inst.ty == .ptr) is_global[iid.index()] = true;
+                },
+                else => {},
+            }
+        }
+    }
+
+    // Propagate through `ptr_add`, `select`, and block parameters to a fixed point.
+    var changed = true;
+    var guard: usize = 0;
+    while (changed and guard < n_i + 8) : (guard += 1) {
+        changed = false;
+        for (cfg.rpo) |bb| {
+            for (func.blockConst(bb).insts.items) |iid| {
+                const inst = func.instConst(iid);
+                switch (inst.op) {
+                    .ptr_add => {
+                        const base = inst.data.bin.a.index();
+                        if (is_shared[base] and !is_shared[iid.index()]) {
+                            is_shared[iid.index()] = true;
+                            changed = true;
+                        }
+                        if (is_global[base] and !is_global[iid.index()]) {
+                            is_global[iid.index()] = true;
+                            changed = true;
+                        }
+                    },
+                    .select => if (inst.ty == .ptr) {
+                        const t = inst.data.select.t.index();
+                        const f = inst.data.select.f.index();
+                        if ((is_shared[t] or is_shared[f]) and !is_shared[iid.index()]) {
+                            is_shared[iid.index()] = true;
+                            changed = true;
+                        }
+                        if ((is_global[t] or is_global[f]) and !is_global[iid.index()]) {
+                            is_global[iid.index()] = true;
+                            changed = true;
+                        }
+                    },
+                    else => {},
+                }
+            }
+            const term_id = func.blockConst(bb).terminator() orelse continue;
+            const term = func.instConst(term_id);
+            const PCtx = struct { func: *const Func, is_sh: []bool, is_gl: []bool, changed: *bool };
+            var pcx: PCtx = .{ .func = func, .is_sh = is_shared, .is_gl = is_global, .changed = &changed };
+            try func.forEachSuccEdge(term, &pcx, error{}, struct {
+                fn cb(x: *PCtx, tgt: BlockId, args_r: ExtraRange) error{}!void {
+                    const args = x.func.extraInsts(args_r);
+                    const params = x.func.blockConst(tgt).params.items;
+                    for (params, args) |pid, aid| {
+                        if (x.func.instConst(pid).ty != .ptr) continue;
+                        if (x.is_sh[aid.index()] and !x.is_sh[pid.index()]) {
+                            x.is_sh[pid.index()] = true;
+                            x.changed.* = true;
+                        }
+                        if (x.is_gl[aid.index()] and !x.is_gl[pid.index()]) {
+                            x.is_gl[pid.index()] = true;
+                            x.changed.* = true;
+                        }
+                    }
+                }
+            }.cb);
+        }
+    }
+
+    for (0..n_i) |idx| {
+        if (is_shared[idx] and is_global[idx]) {
+            return failWhy(opts, error.Unsupported, "mixed global and shared pointer provenance");
+        }
+    }
+    return is_shared;
+}
+
+/// Compiles `func_in` into an ELF64 `.hsaco` image and returns register/code statistics.
+pub fn emitHsacoWithStats(gpa: Allocator, func_in: *const Func, opts: EmitOptions) EmitError!EmitResult {
     if (opts.why_out) |p| p.* = null;
     if (opts.entry_name.len == 0) return failWhy(opts, error.Unsupported, "empty entry name");
     if (std.mem.indexOfScalar(u8, opts.entry_name, 0) != null) {
@@ -519,33 +1094,84 @@ pub fn emitHsacoWithStats(gpa: Allocator, func: *const Func, opts: EmitOptions) 
         @as(u64, opts.workgroup_size[1]) *
         @as(u64, opts.workgroup_size[2]);
     if (wg_total > 1024) return failWhy(opts, error.Unsupported, "workgroup size exceeds 1024");
-    if (func.blocks.items.len == 0) return failWhy(opts, error.Unsupported, "empty function");
-    if (func.target.ptr_bits != 64 or func.target.endian != .little) {
+    if (func_in.blocks.items.len == 0) return failWhy(opts, error.Unsupported, "empty function");
+    if (func_in.ret_types.items.len != 0) {
+        return failWhy(opts, error.Unsupported, "kernel must have void return type");
+    }
+    if (func_in.target.ptr_bits != 64 or func_in.target.endian != .little) {
         return failWhy(opts, error.Unsupported, "target must be 64-bit little-endian");
     }
-    if (func.gpu_shared_slots.items.len > 0) {
-        return failWhy(opts, error.Unsupported, "shared memory slots unsupported");
-    }
-    if (func.blocks.items[0].params.items.len > 0) {
+    if (func_in.blocks.items[0].params.items.len > 0) {
         return failWhy(opts, error.Unsupported, "kernel entry block must not have parameters");
     }
 
+    // Apply structured CFG normalizations matching `emit_spv.zig` before analysis so real
+    // Zig AIR kernels with multiple early returns, same-target muxes, and shared loop exits
+    // lower cleanly without mutating `func_in`.
+    var normalized_opt = try cloneWithSingleExit(gpa, func_in);
+    defer if (normalized_opt) |*nf| nf.deinit(gpa);
+    if (hasSameTargetBrIf(if (normalized_opt) |*nf| nf else func_in)) {
+        if (normalized_opt == null) {
+            normalized_opt = try cloneFunc(gpa, func_in);
+        }
+        try lowerSameTargetBrIf(gpa, &normalized_opt.?);
+    }
+    var func: *const Func = if (normalized_opt) |*nf| nf else func_in;
+
     var cfg = try Cfg.compute(gpa, func);
-    defer cfg.deinit(gpa);
+    var cfg_live = true;
+    defer if (cfg_live) cfg.deinit(gpa);
     if (cfg.is_irreducible) return failWhy(opts, error.Unsupported, "irreducible CFG");
 
-    const ipdom = try cfg_mod.computePostDom(gpa, func, &cfg);
-    defer gpa.free(ipdom);
+    // Split one shared loop exit per round and recompute `cfg` immediately so nested loops
+    // never index stale `cfg.block_loop` entries for newly appended trampoline blocks.
+    const max_loop_splits: usize = cfg.loops.len + 1;
+    var loop_split_rounds: usize = 0;
+    while (loop_split_rounds < max_loop_splits) : (loop_split_rounds += 1) {
+        if (!try splitSharedLoopExits(gpa, func_in, &normalized_opt, &cfg)) break;
+        func = &normalized_opt.?;
+        cfg.deinit(gpa);
+        cfg_live = false;
+        cfg = try Cfg.compute(gpa, func);
+        cfg_live = true;
+        if (cfg.is_irreducible) return failWhy(opts, error.Unsupported, "irreducible CFG");
+    }
 
-    var uni = try gpu_uniformity.analyzeWithPostDom(gpa, func, &cfg, ipdom);
+    var ipdom: ?[]u32 = try cfg_mod.computePostDom(gpa, func, &cfg);
+    defer if (ipdom) |sl| gpa.free(sl);
+
+    // Bound selection-merge splitting proportionally to original block count so kernels with
+    // arbitrarily many sequential early-return guards normalize cleanly.
+    const max_merge_splits: usize = func_in.blocks.items.len + 16;
+    var split_rounds: usize = 0;
+    while (split_rounds < max_merge_splits) : (split_rounds += 1) {
+        if (!try splitSharedZeroParamMerges(gpa, func_in, &normalized_opt, &cfg, ipdom.?)) break;
+        gpa.free(ipdom.?);
+        ipdom = null;
+        func = &normalized_opt.?;
+        cfg.deinit(gpa);
+        cfg_live = false;
+        cfg = try Cfg.compute(gpa, func);
+        cfg_live = true;
+        if (cfg.is_irreducible) return failWhy(opts, error.Unsupported, "irreducible CFG");
+        ipdom = try cfg_mod.computePostDom(gpa, func, &cfg);
+    }
+
+    var shared_layout = try layoutSharedSlots(gpa, func, opts);
+    defer shared_layout.deinit(gpa);
+
+    const ptr_is_shared = try analyzePtrProvenance(gpa, func, &cfg, &shared_layout, opts);
+    defer gpa.free(ptr_is_shared);
+
+    var uni = try gpu_uniformity.analyzeWithPostDom(gpa, func, &cfg, ipdom.?);
     defer uni.deinit(gpa);
     if (opts.check_uniformity) {
         try uni.check(func, &cfg);
     }
 
-    try validateSupportedIr(func, &cfg, opts);
+    try validateSupportedIr(func, &cfg, ptr_is_shared, opts);
 
-    var compiler = try Compiler.init(gpa, func, &cfg, ipdom, &uni, opts);
+    var compiler = try Compiler.init(gpa, func, &cfg, ipdom.?, &uni, &shared_layout, ptr_is_shared, opts);
     defer compiler.deinit();
 
     return compiler.compile();
@@ -566,7 +1192,7 @@ fn isSupportedType(ty: ScalarType) bool {
 
 /// Pre-validates opcodes, types, builtins, address spaces, and push-constant offsets
 /// so codegen fails cleanly before allocating registers or emitting machine words.
-fn validateSupportedIr(func: *const Func, cfg: *const Cfg, opts: EmitOptions) EmitError!void {
+fn validateSupportedIr(func: *const Func, cfg: *const Cfg, ptr_is_shared: []const bool, opts: EmitOptions) EmitError!void {
     const is_1d_wg = opts.workgroup_size[1] == 1 and opts.workgroup_size[2] == 1;
     for (cfg.rpo) |bb| {
         const blk = func.blockConst(bb);
@@ -582,7 +1208,7 @@ fn validateSupportedIr(func: *const Func, cfg: *const Cfg, opts: EmitOptions) Em
                 return failWhy(opts, error.Unsupported, "unsupported scalar type");
             }
             switch (inst.op) {
-                .iconst, .fconst, .undef => {},
+                .iconst, .fconst, .undef, .gpu_shared_ptr => {},
                 .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .shl, .shr_u, .shr_s, .neg, .bit_not => {
                     if (!inst.ty.isInt() or inst.ty == .i1) {
                         // Allow bitwise ops on `i1` (`mask64`).
@@ -592,8 +1218,13 @@ fn validateSupportedIr(func: *const Func, cfg: *const Cfg, opts: EmitOptions) Em
                         return failWhy(opts, error.Unsupported, "unsupported integer ALU type");
                     }
                 },
+                .div_u, .rem_u => {
+                    if (inst.ty != .i32 and inst.ty != .i16 and inst.ty != .i8) {
+                        return failWhy(opts, error.Unsupported, "only i8/i16/i32 div_u/rem_u supported");
+                    }
+                },
                 .ptr_add => {},
-                .fadd, .fsub, .fmul, .fneg, .fabs, .fma, .fsqrt, .fmin, .fmax => {
+                .fadd, .fsub, .fmul, .fdiv, .fneg, .fabs, .fma, .fsqrt, .fexp, .fmin, .fmax => {
                     if (inst.ty != .f32) return failWhy(opts, error.Unsupported, "only f32 float ALU supported");
                 },
                 .icmp => {
@@ -631,15 +1262,16 @@ fn validateSupportedIr(func: *const Func, cfg: *const Cfg, opts: EmitOptions) Em
                 .bitcast => {
                     const a_ty = func.instConst(inst.data.un.a).ty;
                     if (!isSupportedType(a_ty) or a_ty == .void or a_ty == .i1 or inst.ty == .i1 or
-                        a_ty.bitSize(func.target) != inst.ty.bitSize(func.target))
+                        a_ty.bitSize(func.target) != inst.ty.bitSize(func.target) or
+                        ptr_is_shared[inst.data.un.a.index()])
                     {
                         return failWhy(opts, error.Unsupported, "invalid bitcast operand types");
                     }
                 },
                 .ptr_to_int => {
                     const a_ty = func.instConst(inst.data.un.a).ty;
-                    if (a_ty != .ptr or inst.ty != .i64) {
-                        return failWhy(opts, error.Unsupported, "ptr_to_int requires ptr -> i64");
+                    if (a_ty != .ptr or inst.ty != .i64 or ptr_is_shared[inst.data.un.a.index()]) {
+                        return failWhy(opts, error.Unsupported, "ptr_to_int requires global ptr -> i64");
                     }
                 },
                 .int_to_ptr => {
@@ -662,8 +1294,12 @@ fn validateSupportedIr(func: *const Func, cfg: *const Cfg, opts: EmitOptions) Em
                 },
                 .load => {
                     const fl = inst.data.load.flags;
-                    if (fl.addr_space != .global and fl.addr_space != .generic) {
-                        return failWhy(opts, error.Unsupported, "only global/generic load supported");
+                    const p_shared = ptr_is_shared[inst.data.load.ptr.index()];
+                    switch (fl.addr_space) {
+                        .global => if (p_shared) return failWhy(opts, error.Unsupported, "shared ptr used in global load"),
+                        .shared => if (!p_shared) return failWhy(opts, error.Unsupported, "non-shared ptr used in shared load"),
+                        .generic => {},
+                        else => return failWhy(opts, error.Unsupported, "unsupported load address space"),
                     }
                     if (fl.is_atomic or fl.is_volatile) {
                         return failWhy(opts, error.Unsupported, "atomic/volatile load unsupported");
@@ -672,18 +1308,25 @@ fn validateSupportedIr(func: *const Func, cfg: *const Cfg, opts: EmitOptions) Em
                 },
                 .store => {
                     const fl = inst.data.store.flags;
-                    if (fl.addr_space != .global and fl.addr_space != .generic) {
-                        return failWhy(opts, error.Unsupported, "only global/generic store supported");
+                    const p_shared = ptr_is_shared[inst.data.store.ptr.index()];
+                    switch (fl.addr_space) {
+                        .global => if (p_shared) return failWhy(opts, error.Unsupported, "shared ptr used in global store"),
+                        .shared => if (!p_shared) return failWhy(opts, error.Unsupported, "non-shared ptr used in shared store"),
+                        .generic => {},
+                        else => return failWhy(opts, error.Unsupported, "unsupported store address space"),
                     }
                     if (fl.is_atomic or fl.is_volatile) {
                         return failWhy(opts, error.Unsupported, "atomic/volatile store unsupported");
+                    }
+                    if (ptr_is_shared[inst.data.store.val.index()]) {
+                        return failWhy(opts, error.Unsupported, "storing shared pointer value unsupported");
                     }
                     const v_ty = func.instConst(inst.data.store.val).ty;
                     if (v_ty == .i1) return failWhy(opts, error.Unsupported, "i1 memory store unsupported");
                 },
                 .gpu_builtin => switch (inst.data.gpu_builtin) {
-                    .group_id_x, .local_id_x, .workgroup_size_x, .subgroup_size => {},
-                    .global_id_x, .subgroup_lane_id => {
+                    .group_id_x, .group_id_y, .local_id_x, .workgroup_size_x, .subgroup_size => {},
+                    .global_id_x, .subgroup_lane_id, .subgroup_id, .num_subgroups => {
                         if (!is_1d_wg) return failWhy(opts, error.Unsupported, "2D/3D workgroup unsupported for builtin");
                     },
                     else => return failWhy(opts, error.Unsupported, "unsupported gpu_builtin"),
@@ -704,11 +1347,16 @@ fn validateSupportedIr(func: *const Func, cfg: *const Cfg, opts: EmitOptions) Em
                 },
                 .gpu_barrier => {},
                 .gpu_subgroup => {
-                    if (inst.data.gpu_subgroup.op != .fadd or inst.ty != .f32) {
-                        return failWhy(opts, error.Unsupported, "only gpu_subgroup(.fadd) f32 supported");
+                    if (inst.ty != .f32 or (inst.data.gpu_subgroup.op != .fadd and inst.data.gpu_subgroup.op != .fmax and inst.data.gpu_subgroup.op != .fmin)) {
+                        return failWhy(opts, error.Unsupported, "only gpu_subgroup(.fadd/.fmax/.fmin) f32 supported");
                     }
                 },
-                .jmp, .br_if, .ret, .trap, .unreach => {},
+                .ret => {
+                    if (inst.data.ret.vals.len != 0) {
+                        return failWhy(opts, error.Unsupported, "kernel ret must have no values");
+                    }
+                },
+                .jmp, .br_if, .trap, .unreach => {},
                 else => return failWhy(opts, error.Unsupported, "unsupported ZestSSA opcode for gfx90c"),
             }
         }
@@ -756,6 +1404,9 @@ const Compiler = struct {
     cfg: *const Cfg,
     ipdom: []const u32,
     uni: *const gpu_uniformity.UniformityResult,
+    shared_slot_offsets: []const u32,
+    group_segment_size: u32,
+    ptr_is_shared: []const bool,
     opts: EmitOptions,
 
     num_insts: u32,
@@ -786,6 +1437,7 @@ const Compiler = struct {
     sc_v0: u8 = 0, // even VGPR pair 0
     sc_v1: u8 = 0, // even VGPR pair 1
     sc_v2: u8 = 0, // even VGPR pair 2
+    sc_v3: u8 = 0, // even VGPR pair 3 (used by IEEE fdiv and exact u32 div/rem)
     total_sgprs: u32 = 0,
     total_vgprs: u32 = 0,
 
@@ -794,15 +1446,19 @@ const Compiler = struct {
     block_code_off: []u32,
     emitted_blocks: []bool,
 
-    // Pending `s_waitcnt` hazard state (conservative per-register + store-to-load flag).
+    // Pending `s_waitcnt` hazard state (conservative per-register + store-to-load flags).
     sgpr_lgkm_pending: [102]bool = @splat(false),
+    vgpr_lgkm_pending: [256]bool = @splat(false),
     vgpr_vm_pending: [256]bool = @splat(false),
+    store_lgkm_pending: bool = false,
     store_vm_pending: bool = false,
     any_lgkm_pending: bool = false,
     any_vm_pending: bool = false,
 
-    // Dedicated dominating SGPR holding `workgroup_size_x` (reserved iff any builtin needs it).
+    // Dedicated dominating SGPR holding `workgroup_size_x` (reserved iff any builtin needs it),
+    // and flag enabling `enable_sgpr_workgroup_id_y` (`s5`) in the `.kd` descriptor.
     uses_wg_size_x: bool = false,
+    uses_wg_id_y: bool = false,
     wg_size_x_sgpr: ?u7 = null,
 
     // Per-block active loop stack during emission.
@@ -826,6 +1482,8 @@ const Compiler = struct {
         cfg: *const Cfg,
         ipdom: []const u32,
         uni: *const gpu_uniformity.UniformityResult,
+        shared_layout: *const SharedLayout,
+        ptr_is_shared: []const bool,
         opts: EmitOptions,
     ) EmitError!Compiler {
         const num_insts: u32 = @intCast(func.insts.items.len);
@@ -875,6 +1533,9 @@ const Compiler = struct {
             .cfg = cfg,
             .ipdom = ipdom,
             .uni = uni,
+            .shared_slot_offsets = shared_layout.slot_offsets,
+            .group_segment_size = shared_layout.total_bytes,
+            .ptr_is_shared = ptr_is_shared,
             .opts = opts,
             .num_insts = num_insts,
             .num_blocks = num_blocks,
@@ -931,20 +1592,21 @@ const Compiler = struct {
         const code_bytes_len = std.math.cast(u32, self.code.items.len * 4) orelse {
             return failWhy(self.opts, error.Unsupported, "code buffer exceeds u32");
         };
-        const hsaco = try buildHsacoElf(
+        const hsaco = try buildHsacoElfWithAbi(
             self.gpa,
             self.opts.entry_name,
             self.code.items,
             self.opts.push_const_size,
-            0, // group_segment_size (DPP uses zero LDS)
+            self.group_segment_size,
             self.total_vgprs,
             self.total_sgprs,
+            self.uses_wg_id_y,
         );
         return .{
             .hsaco = hsaco,
             .vgpr_count = self.total_vgprs,
             .sgpr_count = self.total_sgprs,
-            .group_segment_size = 0,
+            .group_segment_size = self.group_segment_size,
             .code_bytes = code_bytes_len,
         };
     }
@@ -1044,19 +1706,21 @@ const Compiler = struct {
             }
             for (blk.insts.items) |iid| {
                 const inst = self.func.instConst(iid);
-                if (inst.op == .gpu_builtin and
-                    (inst.data.gpu_builtin == .workgroup_size_x or inst.data.gpu_builtin == .global_id_x))
-                {
-                    self.uses_wg_size_x = true;
+                if (inst.op == .gpu_builtin) {
+                    switch (inst.data.gpu_builtin) {
+                        .workgroup_size_x, .global_id_x, .num_subgroups => self.uses_wg_size_x = true,
+                        .group_id_y => self.uses_wg_id_y = true,
+                        else => {},
+                    }
                 }
                 if (inst.ty == .void or inst.ty == .i1) continue;
                 const force_vgpr = blk_div or
                     self.uni.val_uni[iid.index()] == .divergent or
                     switch (inst.op) {
-                        .load, .gpu_subgroup, .int_to_float_s, .int_to_float_u, .float_to_int_s, .float_to_int_u, .fsqrt, .fadd, .fsub, .fmul, .fneg, .fabs, .fma, .fmin, .fmax => true,
+                        .load, .gpu_subgroup, .int_to_float_s, .int_to_float_u, .float_to_int_s, .float_to_int_u, .fsqrt, .fexp, .fadd, .fsub, .fmul, .fdiv, .fneg, .fabs, .fma, .fmin, .fmax, .div_u, .rem_u => true,
                         .mul, .shl, .shr_u, .shr_s => inst.ty == .i64,
                         .gpu_builtin => switch (inst.data.gpu_builtin) {
-                            .global_id_x, .local_id_x, .subgroup_lane_id => true,
+                            .global_id_x, .local_id_x, .subgroup_lane_id, .subgroup_id => true,
                             else => false,
                         },
                         else => false,
@@ -1326,8 +1990,9 @@ const Compiler = struct {
         const n_i: usize = self.num_insts;
         const n_b: usize = self.num_blocks;
         const words: usize = (n_i + 63) / 64;
+        const sgpr_start: u16 = if (self.uses_wg_id_y) sgpr_alloc_start_2d else sgpr_alloc_start_1d;
         if (words == 0) {
-            try self.finalizeRegisterBudget(sgpr_alloc_start, vgpr_alloc_start);
+            try self.finalizeRegisterBudget(sgpr_start, vgpr_alloc_start);
             return;
         }
 
@@ -1548,8 +2213,7 @@ const Compiler = struct {
             }
         }
 
-        // Reserve 2 SGPRs if `global_id_x` or `workgroup_size_x` may lazily load `wg_size_x`.
-        const sgpr_hi = try self.linearScan(sgpr_intervals.items, sgpr_alloc_start, sgpr_limit);
+        const sgpr_hi = try self.linearScan(sgpr_intervals.items, sgpr_start, sgpr_limit);
         const vgpr_hi = try self.linearScan(vgpr_intervals.items, vgpr_alloc_start, vgpr_limit);
         try self.finalizeRegisterBudget(sgpr_hi, vgpr_hi);
     }
@@ -1655,13 +2319,14 @@ const Compiler = struct {
         self.total_sgprs = s_end;
 
         const v_base: u16 = (vgpr_hi + 1) & ~@as(u16, 1);
-        const v_end: u16 = v_base + 6;
+        const v_end: u16 = v_base + 8;
         if (v_end > vgpr_limit) {
             return failWhy(self.opts, error.OutOfRegisters, "VGPR scratch budget exceeded");
         }
         self.sc_v0 = @intCast(v_base);
         self.sc_v1 = @intCast(v_base + 2);
         self.sc_v2 = @intCast(v_base + 4);
+        self.sc_v3 = @intCast(v_base + 6);
         self.total_vgprs = v_end;
     }
 
@@ -1682,9 +2347,11 @@ const Compiler = struct {
     // --- Waitcnt & hazard tracking helpers ---
 
     fn flushLgkm(self: *Compiler) Allocator.Error!void {
-        if (!self.any_lgkm_pending) return;
+        if (!self.any_lgkm_pending and !self.store_lgkm_pending) return;
         try self.code.append(self.gpa, enc.sopp(enc.Sopp.waitcnt, enc.waitcntImm(0x3f, 7, 0)));
         @memset(&self.sgpr_lgkm_pending, false);
+        @memset(&self.vgpr_lgkm_pending, false);
+        self.store_lgkm_pending = false;
         self.any_lgkm_pending = false;
     }
 
@@ -1697,14 +2364,16 @@ const Compiler = struct {
     }
 
     fn flushAllWaits(self: *Compiler) Allocator.Error!void {
-        const need_lgkm = self.any_lgkm_pending;
+        const need_lgkm = self.any_lgkm_pending or self.store_lgkm_pending;
         const need_vm = self.any_vm_pending or self.store_vm_pending;
         if (!need_lgkm and !need_vm) return;
         const vmcnt: u6 = if (need_vm) 0 else 0x3f;
         const lgkmcnt: u4 = if (need_lgkm) 0 else 0xf;
         try self.code.append(self.gpa, enc.sopp(enc.Sopp.waitcnt, enc.waitcntImm(vmcnt, 7, lgkmcnt)));
         @memset(&self.sgpr_lgkm_pending, false);
+        @memset(&self.vgpr_lgkm_pending, false);
         @memset(&self.vgpr_vm_pending, false);
+        self.store_lgkm_pending = false;
         self.any_lgkm_pending = false;
         self.any_vm_pending = false;
         self.store_vm_pending = false;
@@ -1718,9 +2387,15 @@ const Compiler = struct {
     }
 
     fn waitVgpr(self: *Compiler, v: u8, width: u8) Allocator.Error!void {
-        if (!self.any_vm_pending) return;
-        if (self.vgpr_vm_pending[v] or (width == 2 and self.vgpr_vm_pending[v + 1])) {
-            try self.flushVm();
+        if (self.any_vm_pending) {
+            if (self.vgpr_vm_pending[v] or (width == 2 and self.vgpr_vm_pending[v + 1])) {
+                try self.flushVm();
+            }
+        }
+        if (self.any_lgkm_pending) {
+            if (self.vgpr_lgkm_pending[v] or (width == 2 and self.vgpr_lgkm_pending[v + 1])) {
+                try self.flushLgkm();
+            }
         }
     }
 
@@ -1737,6 +2412,12 @@ const Compiler = struct {
     fn markSgprLgkm(self: *Compiler, s: u7, width: u8) void {
         self.sgpr_lgkm_pending[s] = true;
         if (width == 2) self.sgpr_lgkm_pending[s + 1] = true;
+        self.any_lgkm_pending = true;
+    }
+
+    fn markVgprLgkm(self: *Compiler, v: u8, width: u8) void {
+        self.vgpr_lgkm_pending[v] = true;
+        if (width == 2) self.vgpr_lgkm_pending[v + 1] = true;
         self.any_lgkm_pending = true;
     }
 
@@ -2327,10 +3008,13 @@ const Compiler = struct {
             },
             .gpu_builtin => try self.emitBuiltin(inst.data.gpu_builtin, dst),
             .gpu_push_const => try self.emitPushConst(inst.ty, inst.data.gpu_push_const, dst),
+            .gpu_shared_ptr => try self.emitSharedPtr(inst.data.slot_off.slot, inst.data.slot_off.off, dst),
             .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .shl, .shr_u, .shr_s => try self.emitIntBin(inst, dst),
+            .div_u, .rem_u => try self.emitUdivRem(inst, dst),
             .neg, .bit_not => try self.emitIntUn(inst, dst),
             .ptr_add => try self.emitAdd64(dst, self.locs[inst.data.bin.a.index()], self.locs[inst.data.bin.b.index()]),
             .fadd, .fsub, .fmul, .fmin, .fmax => try self.emitFloatBin(inst, dst),
+            .fdiv => try self.emitFdiv(inst, dst),
             .fneg => {
                 const a = self.locs[inst.data.un.a.index()];
                 try self.waitLoc(a);
@@ -2363,19 +3047,32 @@ const Compiler = struct {
                 try self.waitLoc(a);
                 try self.code.append(self.gpa, enc.vop1(enc.Vop1.sqrt_f32, dst.reg, try self.locToSrc9(a)));
             },
+            .fexp => try self.emitFexp(inst, dst),
             .icmp => try self.emitICmp(inst, dst),
             .fcmp => try self.emitFCmp(inst, dst),
             .select => try self.emitSelect(inst, dst),
             .zext, .sext, .trunc, .bitcast, .ptr_to_int, .int_to_ptr, .int_to_float_s, .int_to_float_u, .float_to_int_s, .float_to_int_u => try self.emitCast(inst, dst),
-            .load => try self.emitGlobalLoad(inst, dst),
-            .store => try self.emitGlobalStore(inst),
+            .load => {
+                if (self.ptr_is_shared[inst.data.load.ptr.index()]) {
+                    try self.emitSharedLoad(inst, dst);
+                } else {
+                    try self.emitGlobalLoad(inst, dst);
+                }
+            },
+            .store => {
+                if (self.ptr_is_shared[inst.data.store.ptr.index()]) {
+                    try self.emitSharedStore(inst);
+                } else {
+                    try self.emitGlobalStore(inst);
+                }
+            },
             .gpu_barrier => {
                 try self.flushAllWaits();
                 if (inst.data.gpu_barrier == .workgroup) {
                     try self.code.append(self.gpa, enc.sopp(enc.Sopp.barrier, 0));
                 }
             },
-            .gpu_subgroup => try self.emitSubgroupFadd(inst.data.gpu_subgroup.a, dst),
+            .gpu_subgroup => try self.emitSubgroupReduce(inst.data.gpu_subgroup.op, inst.data.gpu_subgroup.a, dst),
             else => return failWhy(self.opts, error.Unsupported, "unhandled opcode during emission"),
         }
     }
@@ -2472,6 +3169,14 @@ const Compiler = struct {
                     try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, dst.reg, enc.sgpr(sgpr_sys_wg_id_x)));
                 }
             },
+            .group_id_y => {
+                assert(self.uses_wg_id_y);
+                if (dst.kind == .sgpr32) {
+                    try self.code.append(self.gpa, enc.sop1(enc.Sop1.mov_b32, @intCast(dst.reg), sgpr_sys_wg_id_y));
+                } else {
+                    try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, dst.reg, enc.sgpr(sgpr_sys_wg_id_y)));
+                }
+            },
             .local_id_x => {
                 try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, dst.reg, enc.vgpr(vgpr_sys_tid_x)));
             },
@@ -2491,6 +3196,23 @@ const Compiler = struct {
             .subgroup_lane_id => {
                 try self.code.append(self.gpa, enc.vop2(enc.Vop2.and_b32, dst.reg, enc.inlineConst(63).?, vgpr_sys_tid_x));
             },
+            .subgroup_id => {
+                // On Wave64 with 1D workgroup, wave index within workgroup is `local_id_x >> 6`.
+                try self.code.append(self.gpa, enc.vop2(enc.Vop2.lshrrev_b32, dst.reg, enc.inlineConst(6).?, vgpr_sys_tid_x));
+            },
+            .num_subgroups => {
+                // Dynamically computes `ceil(workgroup_size_x / 64)` from `dispatch_ptr.workgroup_size_x`.
+                const wg = self.wg_size_x_sgpr.?;
+                if (dst.kind == .sgpr32) {
+                    const d: u7 = @intCast(dst.reg);
+                    try self.code.append(self.gpa, enc.sop2(enc.Sop2.add_u32, d, wg, enc.inlineConst(63).?));
+                    try self.code.append(self.gpa, enc.sop2(enc.Sop2.lshr_b32, d, d, enc.inlineConst(6).?));
+                } else {
+                    try self.code.append(self.gpa, enc.sop2(enc.Sop2.add_u32, self.sc_s0, wg, enc.inlineConst(63).?));
+                    try self.code.append(self.gpa, enc.sop2(enc.Sop2.lshr_b32, self.sc_s0, self.sc_s0, enc.inlineConst(6).?));
+                    try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, dst.reg, enc.sgpr(self.sc_s0)));
+                }
+            },
             .subgroup_size => {
                 const c64 = enc.inlineConst(64).?;
                 if (dst.kind == .sgpr32) {
@@ -2500,6 +3222,149 @@ const Compiler = struct {
                 }
             },
             else => return failWhy(self.opts, error.Unsupported, "unsupported gpu_builtin"),
+        }
+    }
+
+    /// Materializes a `.shared` (LDS) pointer as its flat 32-bit byte offset zero-extended to 64 bits.
+    fn emitSharedPtr(self: *Compiler, slot: ir.SlotId, off: u32, dst: ValLoc) EmitError!void {
+        if (dst.kind == .none) return;
+        const base_off: u32 = self.shared_slot_offsets[slot.index()] + off;
+        switch (dst.kind) {
+            .sgpr64 => {
+                try self.emitMovImm32S(@intCast(dst.reg), base_off);
+                try self.emitMovImm32S(@intCast(dst.reg + 1), 0);
+            },
+            .vgpr64 => {
+                try self.emitMovLitV(dst.reg, base_off);
+                try self.emitMovLitV(dst.reg + 1, 0);
+            },
+            else => return failWhy(self.opts, error.Unsupported, "invalid gpu_shared_ptr destination"),
+        }
+    }
+
+    /// Emits `exp(x) = exp2(x * log2(e))` using `v_mul_f32` (`0x3fb8aa3b`) + `v_exp_f32`.
+    fn emitFexp(self: *Compiler, inst: *const Inst, dst: ValLoc) EmitError!void {
+        if (dst.kind == .none) return;
+        const a = self.locs[inst.data.un.a.index()];
+        try self.waitLoc(a);
+        const av = try self.toVgpr32(a, self.sc_v0);
+        try self.code.append(self.gpa, enc.vop2(enc.Vop2.mul_f32, self.sc_v0, enc.src_literal, @intCast(av - 256)));
+        try self.code.append(self.gpa, 0x3fb8_aa3b); // log2(e) = 1.4426950408889634
+        try self.code.append(self.gpa, enc.vop1(enc.Vop1.exp_f32, dst.reg, enc.vgpr(self.sc_v0)));
+    }
+
+    /// Emits full IEEE-754 exact `f32` division (`a / b`, <= 0.5 ULP) using GCN5's hardware
+    /// `v_div_scale_f32` / `v_rcp_f32` / `v_fma_f32` / `v_div_fmas_f32` / `v_div_fixup_f32` sequence.
+    ///
+    /// Why: Naive Newton-Raphson (`y * (2 - b * y)`) produces `NaN` when `b = +Inf` (e.g.
+    /// quick-GeGLU `1 / (1 + exp(-1.702 * -100))`), whereas `v_div_fixup_f32` handles `+Inf`,
+    /// `-Inf`, `0.0`, `NaN`, subnormals, and normal rounding bit-identically to IEEE-754.
+    fn emitFdiv(self: *Compiler, inst: *const Inst, dst: ValLoc) EmitError!void {
+        if (dst.kind == .none) return;
+        const a = self.locs[inst.data.bin.a.index()];
+        const b = self.locs[inst.data.bin.b.index()];
+        try self.waitLoc(a);
+        try self.waitLoc(b);
+        const va = try self.toVgpr32(a, self.sc_v0);
+        const vb = try self.toVgpr32(b, self.sc_v0 + 1);
+        const t0: u8 = self.sc_v1; // scaled b
+        const t1: u8 = self.sc_v1 + 1; // reciprocal
+        const t2: u8 = self.sc_v2; // rcp residual, then scaled a
+        const t3: u8 = self.sc_v2 + 1; // quotient
+        const t4: u8 = self.sc_v3; // quotient residual
+        const c1_f: u9 = enc.inlineConst(@bitCast(@as(f32, 1.0))).?;
+        const vcc: u7 = @intCast(enc.src_vcc_lo);
+
+        const s1 = enc.vop3b(enc.Vop3.div_scale_f32, t0, vcc, vb, vb, va);
+        try self.code.appendSlice(self.gpa, &s1);
+        try self.code.append(self.gpa, enc.vop1(enc.Vop1.rcp_f32, t1, enc.vgpr(t0)));
+        const s3 = enc.vop3aNeg(enc.Vop3.fma_f32, t2, enc.vgpr(t0), enc.vgpr(t1), c1_f, 0b001);
+        try self.code.appendSlice(self.gpa, &s3);
+        const s4 = enc.vop3a(enc.Vop3.fma_f32, t1, enc.vgpr(t2), enc.vgpr(t1), enc.vgpr(t1));
+        try self.code.appendSlice(self.gpa, &s4);
+        const s5 = enc.vop3b(enc.Vop3.div_scale_f32, t2, vcc, va, vb, va);
+        try self.code.appendSlice(self.gpa, &s5);
+        try self.code.append(self.gpa, enc.vop2(enc.Vop2.mul_f32, t3, enc.vgpr(t2), t1));
+        const s7 = enc.vop3aNeg(enc.Vop3.fma_f32, t4, enc.vgpr(t0), enc.vgpr(t3), enc.vgpr(t2), 0b001);
+        try self.code.appendSlice(self.gpa, &s7);
+        const s8 = enc.vop3a(enc.Vop3.fma_f32, t3, enc.vgpr(t4), enc.vgpr(t1), enc.vgpr(t3));
+        try self.code.appendSlice(self.gpa, &s8);
+        const s9 = enc.vop3aNeg(enc.Vop3.fma_f32, t4, enc.vgpr(t0), enc.vgpr(t3), enc.vgpr(t2), 0b001);
+        try self.code.appendSlice(self.gpa, &s9);
+        const s10 = enc.vop3a(enc.Vop3.div_fmas_f32, t3, enc.vgpr(t4), enc.vgpr(t1), enc.vgpr(t3));
+        try self.code.appendSlice(self.gpa, &s10);
+        const s11 = enc.vop3a(enc.Vop3.div_fixup_f32, dst.reg, enc.vgpr(t3), vb, va);
+        try self.code.appendSlice(self.gpa, &s11);
+    }
+
+    /// Emits branchless exact unsigned integer division (`.div_u`) or remainder (`.rem_u`) for
+    /// `i8`/`i16`/`i32` using `v_rcp_iflag_f32` + 1 integer Newton step + 2 exact corrections.
+    ///
+    /// How: Scaling `rcp(f32(b))` by `0x4f7ffffc` (`2^32 - 1024`) guarantees `y * b < 2^32`
+    /// strictly for every `b >= 1` despite `f32` conversion/reciprocal rounding, so the
+    /// integer Newton step `y += mul_hi(-y * b, y)` never overshoots `floor(2^32 / b)`.
+    /// Consequently `q = mul_hi(a, y)` satisfies `floor(a / b) - 2 <= q <= floor(a / b)`,
+    /// making two branchless `if (r >= b)` adjustments exact across the entire `u32` domain.
+    fn emitUdivRem(self: *Compiler, inst: *const Inst, dst: ValLoc) EmitError!void {
+        if (dst.kind == .none) return;
+        const a = self.locs[inst.data.bin.a.index()];
+        const b = self.locs[inst.data.bin.b.index()];
+        try self.waitLoc(a);
+        try self.waitLoc(b);
+        const va = try self.normalizeSub32V(a, inst.ty, false, self.sc_v0);
+        const vb = try self.normalizeSub32V(b, inst.ty, false, self.sc_v0 + 1);
+        const vb_idx: u8 = @intCast(vb - 256);
+
+        const y: u8 = self.sc_v1;
+        const tmp: u8 = self.sc_v1 + 1;
+        const q: u8 = self.sc_v2;
+        const r: u8 = self.sc_v2 + 1;
+        const adj: u8 = self.sc_v3;
+        const cond_s: u7 = self.sc_s0;
+
+        // 1. Initial reciprocal estimate `y = trunc((2^32 - 1024) * rcp_iflag(f32(b)))`.
+        try self.code.append(self.gpa, enc.vop1(enc.Vop1.cvt_f32_u32, y, vb));
+        try self.code.append(self.gpa, enc.vop1(enc.Vop1.rcp_iflag_f32, y, enc.vgpr(y)));
+        try self.code.append(self.gpa, enc.vop2(enc.Vop2.mul_f32, y, enc.src_literal, y));
+        try self.code.append(self.gpa, 0x4f7f_fffc); // 2^32 - 1024
+        try self.code.append(self.gpa, enc.vop1(enc.Vop1.cvt_u32_f32, y, enc.vgpr(y)));
+
+        // 2. Integer Newton refinement: `y += mul_hi(-y * b, y)`.
+        const w_yb = enc.vop3a(enc.Vop3.mul_lo_u32, tmp, enc.vgpr(y), vb, 0);
+        try self.code.appendSlice(self.gpa, &w_yb);
+        try self.code.append(self.gpa, enc.vop2(enc.Vop2.sub_u32, tmp, enc.src_zero, tmp));
+        const w_yc = enc.vop3a(enc.Vop3.mul_hi_u32, tmp, enc.vgpr(tmp), enc.vgpr(y), 0);
+        try self.code.appendSlice(self.gpa, &w_yc);
+        try self.code.append(self.gpa, enc.vop2(enc.Vop2.add_u32, y, enc.vgpr(y), tmp));
+
+        // 3. Initial quotient & exact non-negative remainder: `q = mul_hi(a, y); r = a - q * b`.
+        const w_q = enc.vop3a(enc.Vop3.mul_hi_u32, q, va, enc.vgpr(y), 0);
+        try self.code.appendSlice(self.gpa, &w_q);
+        const w_qb = enc.vop3a(enc.Vop3.mul_lo_u32, tmp, enc.vgpr(q), vb, 0);
+        try self.code.appendSlice(self.gpa, &w_qb);
+        try self.code.append(self.gpa, enc.vop2(enc.Vop2.sub_u32, r, va, tmp));
+
+        // 4. First branchless adjustment (`if (r >= b) { q += 1; r -= b; }`).
+        const c1 = enc.vopcE64(enc.vopcICmp32(.uge), cond_s, enc.vgpr(r), vb);
+        try self.code.appendSlice(self.gpa, &c1);
+        try self.code.append(self.gpa, enc.vop2(enc.Vop2.add_u32, adj, enc.inlineConst(1).?, q));
+        const q1 = enc.vop3a(enc.Vop3.cndmask_b32, q, enc.vgpr(q), enc.vgpr(adj), enc.sgpr(cond_s));
+        try self.code.appendSlice(self.gpa, &q1);
+        try self.code.append(self.gpa, enc.vop2(enc.Vop2.sub_u32, adj, enc.vgpr(r), vb_idx));
+        const r1 = enc.vop3a(enc.Vop3.cndmask_b32, r, enc.vgpr(r), enc.vgpr(adj), enc.sgpr(cond_s));
+        try self.code.appendSlice(self.gpa, &r1);
+
+        // 5. Second branchless adjustment producing final quotient or remainder directly in `dst`.
+        const c2 = enc.vopcE64(enc.vopcICmp32(.uge), cond_s, enc.vgpr(r), vb);
+        try self.code.appendSlice(self.gpa, &c2);
+        if (inst.op == .div_u) {
+            try self.code.append(self.gpa, enc.vop2(enc.Vop2.add_u32, adj, enc.inlineConst(1).?, q));
+            const q2 = enc.vop3a(enc.Vop3.cndmask_b32, dst.reg, enc.vgpr(q), enc.vgpr(adj), enc.sgpr(cond_s));
+            try self.code.appendSlice(self.gpa, &q2);
+        } else {
+            try self.code.append(self.gpa, enc.vop2(enc.Vop2.sub_u32, adj, enc.vgpr(r), vb_idx));
+            const r2 = enc.vop3a(enc.Vop3.cndmask_b32, dst.reg, enc.vgpr(r), enc.vgpr(adj), enc.sgpr(cond_s));
+            try self.code.appendSlice(self.gpa, &r2);
         }
     }
 
@@ -3144,23 +4009,98 @@ const Compiler = struct {
         self.store_vm_pending = true;
     }
 
-    /// Emits zero-LDS, zero-barrier exact Wave64 `gpu_subgroup(.fadd)` using DPP row
-    /// shift/broadcast + `v_readlane_b32` with GCN5 non-interlocked `s_nop` spacing.
+    /// Prepares a 32-bit VGPR LDS byte address and unsigned 16-bit immediate offset for DS ops.
+    fn prepareSharedAddr(self: *Compiler, ptr_loc: ValLoc, off: i32) EmitError!struct { vaddr: u8, imm16: u16 } {
+        try self.waitLoc(ptr_loc);
+        const lo_loc: ValLoc = switch (ptr_loc.kind) {
+            .sgpr64 => .{ .kind = .sgpr32, .reg = ptr_loc.reg },
+            .vgpr64 => .{ .kind = .vgpr32, .reg = ptr_loc.reg },
+            else => return failWhy(self.opts, error.Unsupported, "expected 64-bit shared pointer"),
+        };
+        if (off >= 0 and off <= std.math.maxInt(u16)) {
+            const vaddr: u8 = @intCast((try self.toVgpr32(lo_loc, self.sc_v2)) - 256);
+            return .{ .vaddr = vaddr, .imm16 = @intCast(off) };
+        }
+        const base_v: u8 = @intCast((try self.toVgpr32(lo_loc, self.sc_v2)) - 256);
+        try self.code.append(self.gpa, enc.vop2(enc.Vop2.add_u32, self.sc_v2, enc.src_literal, base_v));
+        try self.code.append(self.gpa, @bitCast(off));
+        return .{ .vaddr = self.sc_v2, .imm16 = 0 };
+    }
+
+    fn emitSharedLoad(self: *Compiler, inst: *const Inst, dst: ValLoc) EmitError!void {
+        if (dst.kind == .none) return;
+        // Order same-lane LDS store-to-load accesses strictly via `lgkmcnt(0)`.
+        if (self.store_lgkm_pending) try self.flushLgkm();
+        const ld = inst.data.load;
+        const addr = try self.prepareSharedAddr(self.locs[ld.ptr.index()], ld.off);
+        const op: u8 = switch (inst.ty) {
+            .i8 => enc.Ds.read_u8,
+            .i16 => enc.Ds.read_u16,
+            .i32, .f32 => enc.Ds.read_b32,
+            .i64, .ptr => enc.Ds.read_b64,
+            else => return failWhy(self.opts, error.Unsupported, "unsupported shared load type"),
+        };
+        const width: u8 = if (inst.ty == .i64 or inst.ty == .ptr) 2 else 1;
+        const w = enc.dsRead(op, dst.reg, addr.vaddr, addr.imm16);
+        try self.code.appendSlice(self.gpa, &w);
+        self.markVgprLgkm(dst.reg, width);
+    }
+
+    fn emitSharedStore(self: *Compiler, inst: *const Inst) EmitError!void {
+        const st = inst.data.store;
+        const val_ty = self.func.instConst(st.val).ty;
+        const val_loc = self.locs[st.val.index()];
+        try self.waitLoc(val_loc);
+        const addr = try self.prepareSharedAddr(self.locs[st.ptr.index()], st.off);
+        const data_v: u8 = switch (val_ty) {
+            .i64, .ptr => try self.toVgpr64(val_loc, self.sc_v0),
+            else => @intCast((try self.toVgpr32(val_loc, self.sc_v0)) - 256),
+        };
+        const op: u8 = switch (val_ty) {
+            .i8 => enc.Ds.write_b8,
+            .i16 => enc.Ds.write_b16,
+            .i32, .f32 => enc.Ds.write_b32,
+            .i64, .ptr => enc.Ds.write_b64,
+            else => return failWhy(self.opts, error.Unsupported, "unsupported shared store type"),
+        };
+        const w = enc.dsWrite(op, addr.vaddr, data_v, addr.imm16);
+        try self.code.appendSlice(self.gpa, &w);
+        self.store_lgkm_pending = true;
+        self.any_lgkm_pending = true;
+    }
+
+    /// Emits zero-LDS, zero-barrier exact Wave64 `gpu_subgroup(.fadd/.fmax/.fmin)` using DPP
+    /// row shift/broadcast + `v_readlane_b32` with GCN5 non-interlocked `s_nop` spacing.
     ///
-    /// Why: Pre-clears `v_tmp` to `+0.0` across all 64 lanes under `exec = -1` so partial
-    /// waves and inactive lanes never contribute stale VGPR garbage, then runs the 6-step
-    /// DPP tree reduction across all 4x16 rows so lane 63 holds the exact Wave64 sum.
-    fn emitSubgroupFadd(self: *Compiler, src_id: InstId, dst: ValLoc) EmitError!void {
+    /// Why: Pre-clears `v_tmp` to the op's identity (`+0.0` for `.fadd`, `-Inf` for `.fmax`,
+    /// `+Inf` for `.fmin`) across all 64 lanes under `exec = -1` so partial waves and inactive
+    /// lanes never contribute stale VGPR garbage. Uses `bound_ctrl = false` (disable lane
+    /// write on OOB) rather than `bound_ctrl = true` (return `0.0`), so `.fmax` on all-negative
+    /// values and `.fmin` on all-positive values never clamp toward `0.0`.
+    fn emitSubgroupReduce(self: *Compiler, op: ir.GpuSubgroupOp, src_id: InstId, dst: ValLoc) EmitError!void {
         if (dst.kind == .none) return;
         const src = self.locs[src_id.index()];
         try self.waitLoc(src);
         const tmp_v = self.sc_v2;
         const saved_exec = self.sc_s0;
-        const sum_s = self.sc_s1;
+        const res_s = self.sc_s1;
+
+        const dpp_op: u6 = switch (op) {
+            .fadd => enc.Vop2.add_f32,
+            .fmax => enc.Vop2.max_f32,
+            .fmin => enc.Vop2.min_f32,
+            else => return failWhy(self.opts, error.Unsupported, "unsupported gpu_subgroup op"),
+        };
+        const identity_bits: u32 = switch (op) {
+            .fadd => 0x0000_0000, // +0.0
+            .fmax => 0xff80_0000, // -Inf
+            .fmin => 0x7f80_0000, // +Inf
+            else => unreachable,
+        };
 
         try self.code.append(self.gpa, enc.sop1(enc.Sop1.mov_b64, saved_exec, enc.src_exec_lo));
         try self.code.append(self.gpa, enc.sop1(enc.Sop1.mov_b64, enc.src_exec_lo, enc.src_neg1));
-        try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, tmp_v, enc.src_zero));
+        try self.emitMovLitV(tmp_v, identity_bits);
         try self.code.append(self.gpa, enc.sop1(enc.Sop1.mov_b64, enc.src_exec_lo, saved_exec));
         try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, tmp_v, try self.locToSrc9(src)));
         try self.code.append(self.gpa, enc.sop1(enc.Sop1.mov_b64, enc.src_exec_lo, enc.src_neg1));
@@ -3176,15 +4116,15 @@ const Compiler = struct {
         for (steps) |st| {
             // GCN5/Vega hazard: VALU/DPP write -> DPP src0 read requires 2 wait states (`s_nop 1`).
             try self.code.append(self.gpa, enc.sopp(enc.Sopp.nop, 1));
-            const w = enc.vop2Dpp(enc.Vop2.add_f32, tmp_v, tmp_v, tmp_v, st.ctrl, st.row_mask, 0xf, true);
+            const w = enc.vop2Dpp(dpp_op, tmp_v, tmp_v, tmp_v, st.ctrl, st.row_mask, 0xf, false);
             try self.code.appendSlice(self.gpa, &w);
         }
         // GCN5/Vega hazard: VALU/DPP write -> `v_readlane_b32` src0 read requires 4 wait states (`s_nop 3`).
         try self.code.append(self.gpa, enc.sopp(enc.Sopp.nop, 3));
-        const rl = enc.vop3a(enc.Vop3.readlane_b32, sum_s, enc.vgpr(tmp_v), enc.inlineConst(63).?, 0);
+        const rl = enc.vop3a(enc.Vop3.readlane_b32, res_s, enc.vgpr(tmp_v), enc.inlineConst(63).?, 0);
         try self.code.appendSlice(self.gpa, &rl);
         try self.code.append(self.gpa, enc.sop1(enc.Sop1.mov_b64, enc.src_exec_lo, saved_exec));
-        try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, dst.reg, enc.sgpr(sum_s)));
+        try self.code.append(self.gpa, enc.vop1(enc.Vop1.mov_b32, dst.reg, enc.sgpr(res_s)));
     }
 };
 
@@ -3214,20 +4154,46 @@ pub fn buildHsacoElf(
     vgpr_count: u32,
     sgpr_count: u32,
 ) EmitError![]u8 {
+    return buildHsacoElfWithAbi(
+        gpa,
+        entry_name,
+        code_words,
+        kernarg_size,
+        group_segment_size,
+        vgpr_count,
+        sgpr_count,
+        false,
+    );
+}
+
+/// Packages a 64-byte `amdhsa` kernel descriptor (`vaddr = 0x100`) and `gfx90c` `.text`
+/// (`vaddr = 0x200`, `kernel_code_entry_byte_offset = 256`) into a standalone ELF64 `.hsaco`,
+/// optionally enabling `enable_sgpr_workgroup_id_y` (`s5`) in `COMPUTE_PGM_RSRC2`.
+pub fn buildHsacoElfWithAbi(
+    gpa: Allocator,
+    entry_name: []const u8,
+    code_words: []const u32,
+    kernarg_size: u32,
+    group_segment_size: u32,
+    vgpr_count: u32,
+    sgpr_count: u32,
+    enable_wg_id_y: bool,
+) EmitError![]u8 {
     if (entry_name.len == 0) return error.Unsupported;
     if (std.mem.indexOfScalar(u8, entry_name, 0) != null) return error.Unsupported;
-    if (vgpr_count > vgpr_limit or sgpr_count > sgpr_limit) return error.OutOfRegisters;
+    if (vgpr_count > vgpr_limit or sgpr_count > sgpr_limit or group_segment_size > max_lds_bytes) return error.OutOfRegisters;
 
     // Exact GCN5 (`gfx90c`) granule formulas: allocates `(g+1)*4` VGPRs and `(g+1)*8` SGPRs,
     // reserving +4 extra SGPRs (+2 `xnack_mask`, +2 `vcc`) matching `llvm-mc -mcpu=gfx90c`.
     const gran_vgpr: u32 = (@max(vgpr_count, 4) - 1) / 4;
     const gran_sgpr: u32 = (@max(sgpr_count + 4, 8) - 1) / 8;
-    const lds_padded = std.math.add(u32, group_segment_size, 511) catch return error.OutOfRegisters;
-    const lds_gran: u32 = if (group_segment_size == 0) 0 else lds_padded / 512;
-    if (gran_vgpr > 63 or gran_sgpr > 15 or lds_gran > 511) return error.OutOfRegisters;
+    if (gran_vgpr > 63 or gran_sgpr > 15) return error.OutOfRegisters;
 
+    // Matching `llvm-mc -mcpu=gfx90c`: `COMPUTE_PGM_RSRC2.LDS_SIZE` stays 0 for HSA code
+    // objects because CP MEC computes hardware LDS allocation from `AqlDispatchPacket.group_segment_size`
+    // (populated from `kd.group_segment_fixed_size` at `kd_off + 0x00`).
     const rsrc1: u32 = rsrc1_float_flags | (gran_sgpr << 6) | gran_vgpr;
-    const rsrc2: u32 = rsrc2_abi_flags | (lds_gran << 15);
+    const rsrc2: u32 = rsrc2_abi_flags | (if (enable_wg_id_y) rsrc2_enable_wg_id_y else 0);
 
     const code_bytes = std.math.mul(usize, code_words.len, 4) catch return error.OutOfMemory;
     const text_off: usize = @intCast(text_vaddr);
